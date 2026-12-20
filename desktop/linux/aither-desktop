@@ -47,7 +47,7 @@ import zlib
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 HOME = Path.home()
 RT_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
@@ -1617,11 +1617,32 @@ def apply_monitor_reserved(
     )
 
 
+def _should_reserve_bottom(cfg: Dict[str, Any]) -> bool:
+    """Return True only when Hyprland monitor addreserved needs 56px bottom clearance."""
+    zen = is_zen_mode(cfg)
+    sh = str(cfg.get("ui_shell") or "").strip().lower()
+    if sh in ("hearth", "family", "seed", "aither-hearth", "uprizeos", "uprize", "activity", "spatial"):
+        return False
+    mods = cfg.get("modules") or {}
+    has_hotbar_bin = (HOME / ".local/bin/awnix-mmo-hotbar").exists()
+    hotbar_on = bool(mods.get("mmo_hotbar", not zen)) and has_hotbar_bin
+    dock_on = bool(mods.get("bottom_dock", False))
+    return (not hotbar_on) and (dock_on or not zen)
+
+
+def build_monitor_reserved_keyword(cfg: Dict[str, Any], monitor_name: Optional[str] = None) -> str:
+    """Build a single Hyprland `keyword monitor ...` snippet for batching into `hyprctl --batch`."""
+    mon = monitor_name or focused_monitor_name(_hypr_env())
+    reserve_bottom = _should_reserve_bottom(cfg)
+    val = f"{mon},addreserved,0,56,0,0" if reserve_bottom else f"{mon},addreserved,0,0,0,0"
+    return f"keyword monitor {val}"
+
+
 def apply_monitor_reserved_for_cfg(cfg: Dict[str, Any], monitor_name: Optional[str] = None) -> None:
     """Apply monitor bottom reserve matching active bottom bar (hotbar native vs opt-in bottom_dock)."""
     zen = is_zen_mode(cfg)
-    is_hearth = str(cfg.get("ui_shell") or "").strip().lower() in ("hearth", "family", "seed", "aither-hearth")
-    if is_hearth:
+    sh = str(cfg.get("ui_shell") or "").strip().lower()
+    if sh in ("hearth", "family", "seed", "aither-hearth", "uprizeos", "uprize", "activity", "spatial"):
         apply_monitor_reserved(
             True,
             monitor_name=monitor_name,
@@ -1649,20 +1670,16 @@ def _close_embed_taskbar_windows(env: Optional[Dict[str, str]] = None) -> None:
         r"aitherium\.com/os/\?mode=overlay",
         r"/embed/taskbar",
     ):
-        pid = _proc_running(proc_pat)
-        if pid:
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except Exception:
-                pass
+        _kill_matching_procs(proc_pat)
     if shutil.which("hyprctl"):
         h_env = env or _hypr_env()
-        for pat in (
+        pats = (
             r"class:^(chrome-aitherium\.com__os.*-Default)$",
             r"class:^(chrome-[a-z0-9.-]+\.aitherium\.com__os.*-Default)$",
             r"class:^(chrome-127\.0\.0\.1__embed_taskbar.*-Default)$",
             r"class:^(chrome-[a-z0-9.-]+\.aitherium\.com__embed_taskbar.*-Default)$",
-        ):
+        )
+        for pat in pats:
             subprocess.run(
                 ["hyprctl", "dispatch", "closewindow", pat],
                 env=h_env,
@@ -2224,6 +2241,9 @@ def ensure_shell_wallpaper_png(theme: Dict[str, Any], *, home: Optional[Path] = 
     return out
 
 
+_LAST_GTK_THEME_ENV: Optional[str] = None
+
+
 def _sync_system_gtk_css(
     home: Path,
     gtk_css_text: str,
@@ -2233,6 +2253,7 @@ def _sync_system_gtk_css(
     live: bool = False,
 ) -> bool:
     """Update gtk-3.0 (scoped portal dark CSS) & gtk-4.0 (@define-color tokens ONLY, preserving transparent overlays)."""
+    global _LAST_GTK_THEME_ENV
     changed = False
     # Use built-in 'Adwaita' + gtk-application-prefer-dark-theme=1 (NEVER 'Adwaita-dark', which does
     # not exist on Fedora 42 and causes GTK3 & Chromium "Device" mode to fall back to light rgb(246,245,244)).
@@ -2277,28 +2298,31 @@ def _sync_system_gtk_css(
     if live and home.resolve() == Path.home().resolve():
         gtk_theme_env = "Adwaita" if is_light else "Adwaita:dark"
         color_scheme = "default" if is_light else "prefer-dark"
-        if shutil.which("gsettings"):
-            subprocess.run(
-                ["gsettings", "set", "org.gnome.desktop.interface", "color-scheme", color_scheme],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-            )
-            subprocess.run(
-                ["gsettings", "set", "org.gnome.desktop.interface", "gtk-theme", "Adwaita"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-            )
-        if shutil.which("systemctl"):
-            subprocess.run(
-                ["systemctl", "--user", "set-environment", f"GTK_THEME={gtk_theme_env}"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-            )
-            if changed:
+        env_changed = (_LAST_GTK_THEME_ENV != gtk_theme_env)
+        if env_changed:
+            _LAST_GTK_THEME_ENV = gtk_theme_env
+            if shutil.which("gsettings"):
                 subprocess.run(
-                    ["systemctl", "--user", "restart", "xdg-desktop-portal-gtk.service"],
+                    ["gsettings", "set", "org.gnome.desktop.interface", "color-scheme", color_scheme],
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
                 )
-        if shutil.which("dbus-update-activation-environment"):
+                subprocess.run(
+                    ["gsettings", "set", "org.gnome.desktop.interface", "gtk-theme", "Adwaita"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                )
+            if shutil.which("systemctl"):
+                subprocess.run(
+                    ["systemctl", "--user", "set-environment", f"GTK_THEME={gtk_theme_env}"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                )
+            if shutil.which("dbus-update-activation-environment"):
+                subprocess.run(
+                    ["dbus-update-activation-environment", "--systemd", f"GTK_THEME={gtk_theme_env}"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                )
+        if changed and shutil.which("systemctl"):
             subprocess.run(
-                ["dbus-update-activation-environment", "--systemd", f"GTK_THEME={gtk_theme_env}"],
+                ["systemctl", "--user", "restart", "--no-block", "xdg-desktop-portal-gtk.service"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
             )
     return changed
@@ -2391,6 +2415,106 @@ def sync_waybar_config(
     return dst
 
 
+def _write_waybar_css_if_changed(
+    wb_css: str,
+    *,
+    theme_dir: Optional[Path] = None,
+    waybar_dir: Optional[Path] = None,
+) -> bool:
+    """Atomically write waybar CSS files only when content actually changed; return True if any changed."""
+    tdir = theme_dir or THEME_DIR
+    targets = [tdir / "waybar.css", tdir / "waybar-unified.css"]
+    if theme_dir is None:
+        wb_d = waybar_dir or WAYBAR_DIR
+        targets.extend([wb_d / "waybar.css", wb_d / "waybar-unified.css"])
+    changed = False
+    for dst in targets:
+        try:
+            if dst.is_file() and dst.read_text(encoding="utf-8") == wb_css:
+                continue
+        except OSError:
+            pass
+        _atomic_write(dst, wb_css)
+        changed = True
+    return changed
+
+
+def _sync_and_reload_waybar(
+    cfg: Dict[str, Any],
+    *,
+    theme: Optional[Dict[str, Any]] = None,
+    brand_info: Optional[Dict[str, Any]] = None,
+    waybar_dir: Optional[Path] = None,
+    theme_dir: Optional[Path] = None,
+    src_dir: Optional[Path] = None,
+    reload_services: bool = True,
+    unit_states: Optional[Dict[str, bool]] = None,
+    force_sigusr2: bool = False,
+) -> Dict[str, Any]:
+    """Single-pass Waybar config + CSS sync.
+
+    - If Waybar is inactive: starts `awnix-waybar-top.service` once (`--no-block`).
+    - If `config.jsonc` actually changed: restarts `awnix-waybar-top.service` ONCE (`--no-block`).
+    - If only CSS changed (config unchanged) and Waybar is already active: reloads via `SIGUSR2` (<50ms, zero flicker!).
+    - If neither changed and Waybar is active: noop (zero restart).
+    """
+    eff_mode = effective_top_bar_mode(cfg)
+    binfo = brand_info if brand_info is not None else resolve_brand_info(cfg)
+    _, cfg_changed = _sync_waybar_config_with_change(
+        eff_mode, waybar_dir=waybar_dir, src_dir=src_dir, brand_info=binfo,
+    )
+    th = theme if theme is not None else resolve_theme_dict(cfg)
+    wb_css = render_waybar_css(th)
+    css_changed = _write_waybar_css_if_changed(wb_css, theme_dir=theme_dir, waybar_dir=waybar_dir)
+    action = "noop"
+    if reload_services and shutil.which("systemctl"):
+        if unit_states is None:
+            states = _batch_units_active(["awnix-waybar-top.service", "awnix-taskbar-top.service"])
+        else:
+            states = unit_states
+        wb_active = bool(states.get("awnix-waybar-top.service", False))
+        tb_active = bool(states.get("awnix-taskbar-top.service", False))
+        if eff_mode == "single" and tb_active:
+            subprocess.run(
+                ["systemctl", "--user", "stop", "--no-block", "awnix-taskbar-top.service"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+        elif eff_mode == "dual" and not tb_active:
+            subprocess.run(
+                ["systemctl", "--user", "start", "--no-block", "awnix-taskbar-top.service"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+        if not wb_active:
+            subprocess.run(
+                ["systemctl", "--user", "start", "--no-block", "awnix-waybar-top.service"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+            action = "start"
+        elif cfg_changed:
+            subprocess.run(
+                ["systemctl", "--user", "restart", "--no-block", "awnix-waybar-top.service"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+            action = "restart"
+        elif css_changed or force_sigusr2:
+            subprocess.run(
+                ["pkill", "-SIGUSR2", "-x", "waybar"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+            action = "sigusr2"
+        if action in ("noop", "sigusr2"):
+            subprocess.run(
+                ["pkill", "-RTMIN+11", "-x", "waybar"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+    return {
+        "effective_mode": eff_mode,
+        "cfg_changed": cfg_changed,
+        "css_changed": css_changed,
+        "action": action,
+    }
+
+
 def apply_topbar_mode(
     cfg: Dict[str, Any],
     *,
@@ -2400,22 +2524,13 @@ def apply_topbar_mode(
     src_dir: Optional[Path] = None,
 ) -> str:
     mode = get_top_bar_mode(cfg)
-    eff_mode = effective_top_bar_mode(cfg)
-    brand_info = resolve_brand_info(cfg)
-    sync_waybar_config(eff_mode, waybar_dir=waybar_dir, src_dir=src_dir, brand_info=brand_info)
-    wb_css = render_waybar_css(resolve_theme_dict(cfg))
-    tdir = theme_dir or THEME_DIR
-    _atomic_write(tdir / "waybar.css", wb_css)
-    _atomic_write(tdir / "waybar-unified.css", wb_css)
-    if theme_dir is None:
-        _atomic_write(WAYBAR_DIR / "waybar.css", wb_css)
-        _atomic_write(WAYBAR_DIR / "waybar-unified.css", wb_css)
-    if reload_services and shutil.which("systemctl"):
-        if eff_mode == "single":
-            subprocess.run(["systemctl", "--user", "stop", "awnix-taskbar-top.service"], stderr=subprocess.DEVNULL, check=False)
-        else:
-            subprocess.run(["systemctl", "--user", "start", "awnix-taskbar-top.service"], stderr=subprocess.DEVNULL, check=False)
-        subprocess.run(["systemctl", "--user", "restart", "awnix-waybar-top.service"], stderr=subprocess.DEVNULL, check=False)
+    _sync_and_reload_waybar(
+        cfg,
+        waybar_dir=waybar_dir,
+        theme_dir=theme_dir,
+        src_dir=src_dir,
+        reload_services=reload_services,
+    )
     return mode
 
 
@@ -2446,6 +2561,10 @@ def apply_theme(
     brand_info: Optional[Dict[str, Any]] = None,
     home: Optional[Path] = None,
     force_reload: bool = False,
+    extra_hypr_keywords: Optional[Sequence[str]] = None,
+    ui_shell: Optional[str] = None,
+    write_waybar_css: bool = True,
+    notify_companions: bool = True,
 ) -> None:
     global _LAST_WAYBAR_RELOAD_TS
     h = home or HOME
@@ -2453,13 +2572,14 @@ def apply_theme(
     tdir.mkdir(parents=True, exist_ok=True)
     preset = str(theme.get("preset") or "aitherium-obsidian")
     preset_low = preset.strip().lower()
+    shell_low = str(ui_shell or "").strip().lower()
     is_uprize_preset = preset_low == "uprizeos"
     is_hearth_preset = preset_low in ("hearth", "aither-hearth", "family", "seed")
     brand_slug = str(brand_info.get("slug") or "").lower() if brand_info else ""
-    is_uprize = is_uprize_preset or (brand_slug == "uprize" and preset_low in ("", "uprizeos"))
-    is_hearth = is_hearth_preset or (brand_slug == "hearth" and preset_low in ("", "hearth", "aither-hearth", "family", "seed"))
+    is_uprize = is_uprize_preset or shell_low in ("uprizeos", "uprize", "activity", "spatial") or (brand_slug == "uprize" and preset_low in ("", "uprizeos"))
+    is_hearth = is_hearth_preset or shell_low in ("hearth", "family", "seed", "aither-hearth") or (brand_slug == "hearth" and preset_low in ("", "hearth", "aither-hearth", "family", "seed"))
     is_garg = preset_low == "gargbot" or (brand_slug == "garg" and preset_low in ("", "gargbot"))
-    is_custom_brand = bool((brand_info and brand_info.get("is_branded")) or preset_low in ("gargbot", "uprizeos", "hearth"))
+    is_custom_brand = bool((brand_info and brand_info.get("is_branded")) or preset_low in ("gargbot", "uprizeos", "hearth") or is_uprize or is_hearth)
     kicker_brand = (
         "GARGBOT" if is_garg else (
             "UPRIZEOS" if is_uprize else (
@@ -2474,14 +2594,11 @@ def apply_theme(
     kicker_glyph = "◆" if is_garg else ("▲" if is_uprize else ("✿" if is_hearth else "◈"))
 
     dg_css = render_darkglass_css(theme)
-    wb_css = render_waybar_css(theme)
     _atomic_write(tdir / "darkglass-themes.css", dg_css)
     _atomic_write(tdir / "awkit.css", dg_css)
-    _atomic_write(tdir / "waybar.css", wb_css)
-    _atomic_write(tdir / "waybar-unified.css", wb_css)
-    if theme_dir is None:
-        _atomic_write(WAYBAR_DIR / "waybar.css", wb_css)
-        _atomic_write(WAYBAR_DIR / "waybar-unified.css", wb_css)
+    if write_waybar_css:
+        wb_css = render_waybar_css(theme)
+        _write_waybar_css_if_changed(wb_css, theme_dir=theme_dir)
 
     # Full system theme sync for tenant/custom themes (e.g. gargbot, uprizeos) or explicit theme apply
     if sync_live_file or is_custom_brand:
@@ -2568,7 +2685,7 @@ def apply_theme(
                             pass
                 threading.Thread(target=_reap_old_swaybg, args=(old_pids,), daemon=True).start()
         if theme_dir is None and shutil.which("makoctl"):
-            subprocess.run(["makoctl", "reload"], env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            subprocess.Popen(["makoctl", "reload"], env=_hypr_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
     if sync_live_file or is_custom_brand:
         payload = {
@@ -2594,32 +2711,36 @@ def apply_theme(
     now = time.monotonic()
     if reload_waybar and (force_reload or (now - _LAST_WAYBAR_RELOAD_TS) >= 1.2):
         _LAST_WAYBAR_RELOAD_TS = now
-        subprocess.run(["pkill", "-SIGUSR2", "waybar"], stderr=subprocess.DEVNULL, check=False)
+        subprocess.run(["pkill", "-SIGUSR2", "-x", "waybar"], stderr=subprocess.DEVNULL, check=False)
 
     if theme_dir is None and shutil.which("hyprctl"):
         env = _hypr_env()
-        border_val = f"{_hypr_rgb(theme['accent'], 'ee')} {_hypr_rgb(theme['accent_alt'], 'ee')} 45deg"
+        # In UprizeOS keep crisp emerald #10b981 active border cleanly (avoid amber/orange lock-in when accent_alt is orange)
+        acc_hex = theme["accent"]
+        acc2_hex = theme["accent_alt"]
+        if is_uprize and preset_low == "uprizeos":
+            border_val = f"{_hypr_rgb('#10b981', 'ee')} {_hypr_rgb('#34d399', 'ee')} 45deg"
+        else:
+            border_val = f"{_hypr_rgb(acc_hex, 'ee')} {_hypr_rgb(acc2_hex, 'ee')} 45deg"
         border_sz = 2 if is_uprize else 1
         rad_val = 14 if is_hearth else (12 if is_uprize else int(theme.get("radius", 10)))
-        gaps_kw = (
-            "keyword general:gaps_in 8; keyword general:gaps_out 12; "
-            if is_hearth
-            else ("keyword general:gaps_in 6; keyword general:gaps_out 10; " if is_uprize else "keyword general:gaps_in 5; keyword general:gaps_out 10; ")
-        )
+        batch_cmds = [
+            f"keyword general:col.active_border {border_val}",
+            f"keyword general:col.inactive_border {_hypr_rgb(theme['bg_surface'], 'aa')}",
+            f"keyword general:border_size {border_sz}",
+            f"keyword general:gaps_in {8 if is_hearth else (6 if is_uprize else 5)}",
+            f"keyword general:gaps_out {12 if is_hearth else 10}",
+            f"keyword decoration:rounding {rad_val}",
+            f"keyword misc:background_color {_hypr_rgb(theme['bg_deep'], 'ff')}",
+        ]
+        if extra_hypr_keywords:
+            batch_cmds.extend(str(k) for k in extra_hypr_keywords if str(k).strip())
         subprocess.run(
-            [
-                "hyprctl", "--batch",
-                f"keyword general:col.active_border {border_val}; "
-                f"keyword general:col.inactive_border {_hypr_rgb(theme['bg_surface'], 'aa')}; "
-                f"keyword general:border_size {border_sz}; "
-                f"{gaps_kw}"
-                f"keyword decoration:rounding {rad_val}; "
-                f"keyword misc:background_color {_hypr_rgb(theme['bg_deep'], 'ff')}",
-            ],
+            ["hyprctl", "--batch", "; ".join(batch_cmds)],
             env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
         )
     if theme_dir is None:
-        if h.resolve() == HOME.resolve():
+        if notify_companions and h.resolve() == HOME.resolve():
             _poke_hearth_desktop("reload")
             _sync_awdive_theme(theme, home=h)
         return
@@ -2792,8 +2913,9 @@ def _terminate_daemon_procs(
 
 
 def _parse_daemon_pattern(pattern: str) -> Optional[Tuple[str, Tuple[str, ...]]]:
-    """Parse an awnix daemon pattern like 'awnix-hearth-desktop' or 'awnix-shell-mode --left-rail'."""
-    cleaned = str(pattern or "").strip().lstrip("^").rstrip("$").strip()
+    """Parse an awnix daemon pattern like 'awnix-hearth-desktop', 'awnix-mmo-hotbar(?:\\s|$)', or 'awnix-shell-mode --left-rail'."""
+    cleaned = str(pattern or "").strip().lstrip("^")
+    cleaned = re.sub(r"(?:\(\?:\\s\|\$\)|\\b|\$)$", "", cleaned).strip()
     if not cleaned:
         return None
     parts = cleaned.split()
@@ -2803,25 +2925,35 @@ def _parse_daemon_pattern(pattern: str) -> Optional[Tuple[str, Tuple[str, ...]]]
     return None
 
 
-def _proc_running(pattern: str) -> Optional[int]:
-    """Return first matching resident daemon PID; uses strict argv matcher for awnix-* daemons."""
+def _proc_running_pids(pattern: str, *, proc_root: Optional[Path] = None) -> List[int]:
+    """Return ALL live PIDs matching resident daemon pattern; uses strict argv matcher for awnix-* daemons."""
     parsed = _parse_daemon_pattern(pattern)
     if parsed is not None:
-        return _daemon_proc_running(parsed[0], required_args=parsed[1])
+        return _daemon_proc_pids(parsed[0], required_args=parsed[1], proc_root=proc_root)
+    root = proc_root or Path("/proc")
     my_pid = os.getpid()
     parent_pid = os.getppid()
     try:
         rx = re.compile(pattern)
     except re.error:
         rx = None
+    pids: List[int] = []
     try:
-        for entry in Path("/proc").iterdir():
+        for entry in root.iterdir():
             if not entry.name.isdigit():
                 continue
             pid = int(entry.name)
             if pid in (my_pid, parent_pid):
                 continue
-            argv = _read_proc_argv(pid)
+            try:
+                raw = (entry / "cmdline").read_bytes()
+            except OSError:
+                continue
+            if not raw:
+                continue
+            argv = [p.decode("utf-8", errors="ignore") for p in raw.split(b"\x00")]
+            while argv and argv[-1] == "":
+                argv.pop()
             if not argv:
                 continue
             exe0 = Path(argv[0]).name.lower()
@@ -2829,15 +2961,91 @@ def _proc_running(pattern: str) -> Optional[int]:
                 continue
             joined = " ".join(argv)
             if (rx.search(joined) if rx is not None else (pattern in joined)):
-                return pid
+                pids.append(pid)
     except OSError:
         pass
-    return None
+    pids.sort()
+    return pids
+
+
+def _proc_running(pattern: str) -> Optional[int]:
+    """Return first matching resident daemon PID; uses strict argv matcher for awnix-* daemons."""
+    pids = _proc_running_pids(pattern)
+    return pids[0] if pids else None
+
+
+_DEFAULT_PROC_RUNNING = _proc_running
+
+
+def _kill_matching_procs(
+    pattern: str,
+    sig: int = signal.SIGTERM,
+    *,
+    proc_root: Optional[Path] = None,
+) -> List[int]:
+    """Send `sig` to ALL matching resident daemon PIDs (never stopping after just 1 PID)."""
+    if proc_root is None and _proc_running is not _DEFAULT_PROC_RUNNING:
+        one = _proc_running(pattern)
+        pids = [one] if one else []
+    else:
+        pids = _proc_running_pids(pattern, proc_root=proc_root)
+    killed: List[int] = []
+    for pid in pids:
+        try:
+            os.kill(pid, sig)
+            killed.append(pid)
+        except OSError:
+            pass
+    return killed
 
 
 def _unit_active(unit: str) -> bool:
     r = subprocess.run(["systemctl", "--user", "is-active", "--quiet", unit], check=False)
     return r.returncode == 0
+
+
+_DEFAULT_UNIT_ACTIVE = _unit_active
+
+
+def _batch_units_active(units: Sequence[str]) -> Dict[str, bool]:
+    """Query active states for multiple systemd user units in ONE `systemctl --user is-active` call."""
+    unit_list = list(dict.fromkeys(str(u) for u in units if u))
+    if not unit_list:
+        return {}
+    if _unit_active is not _DEFAULT_UNIT_ACTIVE:
+        return {u: bool(_unit_active(u)) for u in unit_list}
+    if not shutil.which("systemctl"):
+        return {u: False for u in unit_list}
+    try:
+        res = subprocess.run(
+            ["systemctl", "--user", "is-active", *unit_list],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        lines = [ln.strip() for ln in (getattr(res, "stdout", "") or "").splitlines()]
+        if len(lines) == len(unit_list):
+            return {u: (st == "active") for u, st in zip(unit_list, lines)}
+        out: Dict[str, bool] = {}
+        for idx, u in enumerate(unit_list):
+            out[u] = (lines[idx] == "active") if idx < len(lines) else False
+        return out
+    except Exception:
+        return {u: False for u in unit_list}
+
+
+def _systemctl_batch(action: str, units: Sequence[str], *, no_block: bool = True) -> List[str]:
+    """Execute a single batched `systemctl --user <action> [--no-block] <units...>` call."""
+    unit_list = list(dict.fromkeys(str(u) for u in units if u))
+    if not unit_list or not shutil.which("systemctl"):
+        return []
+    cmd = ["systemctl", "--user", action]
+    if no_block:
+        cmd.append("--no-block")
+    cmd.extend(unit_list)
+    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    return unit_list
 
 
 def _ensure_spawn(cmd: List[str], log_path: str) -> None:
@@ -3293,7 +3501,7 @@ def _ensure_hotbar_running_healthy(hb_pid: Optional[int]) -> Optional[int]:
         hb_pid = None
     if not hb_pid:
         _ensure_spawn([str(HOME / ".local/bin/awnix-mmo-hotbar")], "/tmp/awnix-mmo-hotbar.log")
-        hb_pid = _proc_running(r"awnix-mmo-hotbar$")
+        hb_pid = _proc_running(r"awnix-mmo-hotbar(?:\s|$)")
     return hb_pid
 
 
@@ -3312,20 +3520,15 @@ def _stop_legacy_shell_duplicates() -> List[str]:
                 subprocess.run(["systemctl", "--user", "stop", unit], stderr=subprocess.DEVNULL, check=False)
                 stopped.append(unit)
     for pat, label in (
-        (r"awnix-mmo-hotbar$", "awnix-mmo-hotbar"),
+        (r"awnix-mmo-hotbar(?:\s|$)", "awnix-mmo-hotbar"),
         (r"awnix-shell-mode --left-rail", "awnix-shell-mode:--left-rail"),
         (r"awnix-shell-mode --bottom-dock", "awnix-shell-mode:--bottom-dock"),
         (r"awnix-shell-mode --right-handle", "awnix-shell-mode:--right-handle"),
         (r"awnix-radial --daemon", "awnix-radial"),
         (r"app\.aitherium\.com/embed/taskbar", "embed-taskbar"),
     ):
-        pid = _proc_running(pat)
-        if pid:
-            try:
-                os.kill(pid, signal.SIGTERM)
-                stopped.append(label)
-            except Exception:
-                pass
+        if _kill_matching_procs(pat):
+            stopped.append(label)
     return stopped
 
 
@@ -3972,13 +4175,41 @@ def _check_and_heal_awdive(
     }
 
 
-def reconcile_modules(cfg: Dict[str, Any], *, cfg_dir: Optional[Path] = None) -> Dict[str, Any]:
+def reconcile_modules(
+    cfg: Dict[str, Any],
+    *,
+    cfg_dir: Optional[Path] = None,
+    skip_waybar_sync: bool = False,
+    skip_monitor_reserved: bool = False,
+    unit_states: Optional[Dict[str, bool]] = None,
+) -> Dict[str, Any]:
     mods = cfg["modules"]
     st: Dict[str, Any] = {}
     zen = is_zen_mode(cfg)
     eff_top_bar_mode = effective_top_bar_mode(cfg)
     unified = is_unified_shell_enabled(cfg_dir)
     st["unified_shell"] = unified
+
+    cur_shell_svc = str(cfg.get("ui_shell") or "aitheros").strip().lower()
+    is_uprize_shell = cur_shell_svc in ("uprizeos", "uprize", "activity", "spatial")
+    is_hearth_shell = cur_shell_svc in ("hearth", "family", "seed", "aither-hearth")
+    is_aitheros_shell = (not is_hearth_shell) and (not is_uprize_shell)
+
+    managed_units = [
+        "awnix-waybar-top.service",
+        "awnix-taskbar-top.service",
+        "awnix-desktop-canvas.service",
+        "awnix-uprize-desktop.service",
+        "awnix-hearth-desktop.service",
+        "awnix-agent-port9001.service",
+        "awnix-gestures.service",
+        "awnix-mmo-hotbar.service",
+        "awnix-right-handle.service",
+        "awnix-stage.service",
+    ]
+    active_map = dict(unit_states) if unit_states is not None else _batch_units_active(managed_units)
+    units_to_stop: List[str] = []
+    units_to_start: List[str] = []
 
     if unified:
         # @aitherium/awkit-shell (Electron awdesk) owns top bar, winstrip, hotbar, rails, and radial.
@@ -3989,31 +4220,32 @@ def reconcile_modules(cfg: Dict[str, Any], *, cfg_dir: Optional[Path] = None) ->
         st["bottom_dock"] = False
         st["right_rail"] = False
     else:
-        # Top bar & Row 2 taskbar enforcement (Zen always renders unified 32px inline taskbar)
-        _, wb_changed = _sync_waybar_config_with_change(eff_top_bar_mode, brand_info=resolve_brand_info(cfg))
-        if not _unit_active("awnix-waybar-top.service"):
-            subprocess.run(["systemctl", "--user", "start", "awnix-waybar-top.service"], stderr=subprocess.DEVNULL, check=False)
-        elif wb_changed:
-            subprocess.run(["systemctl", "--user", "restart", "awnix-waybar-top.service"], stderr=subprocess.DEVNULL, check=False)
-        if eff_top_bar_mode == "single":
-            if _unit_active("awnix-taskbar-top.service"):
-                subprocess.run(["systemctl", "--user", "stop", "awnix-taskbar-top.service"], stderr=subprocess.DEVNULL, check=False)
+        # Top bar & Row 2 taskbar enforcement (Zen & Hearth always render unified 32px inline taskbar)
+        if not skip_waybar_sync:
+            wb_res = _sync_and_reload_waybar(
+                cfg,
+                reload_services=True,
+                unit_states=active_map,
+            )
+            st["waybar_action"] = wb_res.get("action", "noop")
         else:
-            if not _unit_active("awnix-taskbar-top.service"):
-                subprocess.run(["systemctl", "--user", "start", "awnix-taskbar-top.service"], stderr=subprocess.DEVNULL, check=False)
-        apply_monitor_reserved_for_cfg(cfg)
+            if eff_top_bar_mode == "single":
+                if active_map.get("awnix-taskbar-top.service"):
+                    units_to_stop.append("awnix-taskbar-top.service")
+            elif not active_map.get("awnix-taskbar-top.service"):
+                units_to_start.append("awnix-taskbar-top.service")
+        if not skip_monitor_reserved:
+            apply_monitor_reserved_for_cfg(cfg)
 
     # 1. Desktop background surface (systemd user unit) — Unified Home <-> Pro <-> Spatial progression:
     #   - Stage 1 (Hearth / Home): WebKit 6.0 Living Seed Desktop (awnix-hearth-desktop.service, warm amber, bottom_pad=0)
     #   - Stage 2 (AitherOS / Pro): SAME living seed shifting to AitherOS cyan (#00e5ff, bottom_pad=64) beneath MMO hotbar/rails
     #     (falls back to legacy Cairo awnix-desktop-canvas.service only in unified-shell mode or explicit legacy_cairo_canvas=True)
     #   - Stage 3 (UprizeOS / Spatial): WebKit 2.52 3D Spatial Desktop (awnix-uprize-desktop.service)
-    #   - Zen Mode: stops all bottom desktop canvases so real aitherium.com/os/?mode=overlay owns the clean stage
-    cur_shell_svc = str(cfg.get("ui_shell") or "aitheros").strip().lower()
-    is_uprize_shell = cur_shell_svc in ("uprizeos", "uprize", "activity")
-    is_hearth_shell = cur_shell_svc in ("hearth", "family", "seed", "aither-hearth")
+    #   - Zen Mode: stops all bottom desktop canvases for clean focus stage
     use_legacy_cairo = bool(cfg.get("legacy_cairo_canvas", False)) or unified
     has_hearth_bin = (HOME / ".local/bin/awnix-hearth-desktop").exists()
+    has_uprize_bin = (HOME / ".local/bin/awnix-uprize-desktop").exists()
     want_uprize_bg = bool(mods.get("canvas", True)) and is_uprize_shell and (not zen)
     want_hearth_bg = (
         bool(mods.get("canvas", True))
@@ -4022,83 +4254,85 @@ def reconcile_modules(cfg: Dict[str, Any], *, cfg_dir: Optional[Path] = None) ->
         and (is_hearth_shell or (not use_legacy_cairo and has_hearth_bin))
     )
     want_canvas = bool(mods.get("canvas", True)) and (not is_uprize_shell) and (not is_hearth_shell) and (not want_hearth_bg) and (not zen)
+
     if want_canvas:
-        if not _unit_active("awnix-desktop-canvas.service"):
-            subprocess.run(["systemctl", "--user", "start", "awnix-desktop-canvas.service"], stderr=subprocess.DEVNULL, check=False)
-        st["canvas"] = _unit_active("awnix-desktop-canvas.service")
+        if not active_map.get("awnix-desktop-canvas.service"):
+            units_to_start.append("awnix-desktop-canvas.service")
+        st["canvas"] = True
     else:
-        if _unit_active("awnix-desktop-canvas.service"):
-            subprocess.run(["systemctl", "--user", "stop", "awnix-desktop-canvas.service"], stderr=subprocess.DEVNULL, check=False)
+        if active_map.get("awnix-desktop-canvas.service"):
+            units_to_stop.append("awnix-desktop-canvas.service")
         st["canvas"] = False
-    if want_uprize_bg and (HOME / ".local/bin/awnix-uprize-desktop").exists():
-        if not _unit_active("awnix-uprize-desktop.service"):
-            subprocess.run(["systemctl", "--user", "start", "awnix-uprize-desktop.service"], stderr=subprocess.DEVNULL, check=False)
-        st["uprize_desktop"] = _unit_active("awnix-uprize-desktop.service")
+
+    if want_uprize_bg and has_uprize_bin:
+        if not active_map.get("awnix-uprize-desktop.service"):
+            units_to_start.append("awnix-uprize-desktop.service")
+        st["uprize_desktop"] = True
     else:
-        if _unit_active("awnix-uprize-desktop.service"):
-            subprocess.run(["systemctl", "--user", "stop", "awnix-uprize-desktop.service"], stderr=subprocess.DEVNULL, check=False)
-        stale_up = _proc_running(r"awnix-uprize-desktop")
-        if stale_up:
-            try:
-                os.kill(stale_up, signal.SIGTERM)
-            except OSError:
-                pass
+        if active_map.get("awnix-uprize-desktop.service"):
+            units_to_stop.append("awnix-uprize-desktop.service")
+        _kill_matching_procs(r"awnix-uprize-desktop(?:\s|$)")
         st["uprize_desktop"] = False
+
     if want_hearth_bg and has_hearth_bin:
-        if not _unit_active("awnix-hearth-desktop.service"):
-            subprocess.run(["systemctl", "--user", "start", "awnix-hearth-desktop.service"], stderr=subprocess.DEVNULL, check=False)
-        st["hearth_desktop"] = _unit_active("awnix-hearth-desktop.service")
+        if not active_map.get("awnix-hearth-desktop.service"):
+            units_to_start.append("awnix-hearth-desktop.service")
+        st["hearth_desktop"] = True
         if not want_canvas:
-            st["canvas"] = st["hearth_desktop"]
+            st["canvas"] = True
     else:
-        if _unit_active("awnix-hearth-desktop.service"):
-            subprocess.run(["systemctl", "--user", "stop", "awnix-hearth-desktop.service"], stderr=subprocess.DEVNULL, check=False)
-        stale_hd = _proc_running(r"awnix-hearth-desktop")
-        if stale_hd:
-            try:
-                os.kill(stale_hd, signal.SIGTERM)
-            except OSError:
-                pass
+        if active_map.get("awnix-hearth-desktop.service"):
+            units_to_stop.append("awnix-hearth-desktop.service")
+        _kill_matching_procs(r"awnix-hearth-desktop(?:\s|$)")
         st["hearth_desktop"] = False
 
     # 2. Port 9001 local-node bridge
     if mods.get("port9001", True):
-        if not _unit_active("awnix-agent-port9001.service"):
-            subprocess.run(["systemctl", "--user", "start", "awnix-agent-port9001.service"], stderr=subprocess.DEVNULL, check=False)
-        st["port9001"] = _unit_active("awnix-agent-port9001.service")
+        if not active_map.get("awnix-agent-port9001.service"):
+            units_to_start.append("awnix-agent-port9001.service")
+        st["port9001"] = True
     else:
-        if _unit_active("awnix-agent-port9001.service"):
-            subprocess.run(["systemctl", "--user", "stop", "awnix-agent-port9001.service"], stderr=subprocess.DEVNULL, check=False)
+        if active_map.get("awnix-agent-port9001.service"):
+            units_to_stop.append("awnix-agent-port9001.service")
         st["port9001"] = False
 
     # 3. Touchpad gestures
     if mods.get("gestures", True):
-        if not _unit_active("awnix-gestures.service"):
-            subprocess.run(["systemctl", "--user", "start", "awnix-gestures.service"], stderr=subprocess.DEVNULL, check=False)
-        st["gestures"] = _unit_active("awnix-gestures.service")
+        if not active_map.get("awnix-gestures.service"):
+            units_to_start.append("awnix-gestures.service")
+        st["gestures"] = True
     else:
-        if _unit_active("awnix-gestures.service"):
-            subprocess.run(["systemctl", "--user", "stop", "awnix-gestures.service"], stderr=subprocess.DEVNULL, check=False)
+        if active_map.get("awnix-gestures.service"):
+            units_to_stop.append("awnix-gestures.service")
         st["gestures"] = False
 
     if not unified:
-        # 4. MMO Hotbar (never spawned in Hearth or Zen)
-        hb_pid = _proc_running(r"awnix-mmo-hotbar$")
-        want_hotbar = bool(mods.get("mmo_hotbar", True)) and (not is_hearth_shell) and (not zen)
+        # 3b. Stage Manager daemon (awnix-stage): stopped in Zen & Hearth; kept clean in AitherOS & UprizeOS
+        want_stage = (not zen) and (not is_hearth_shell)
+        if want_stage:
+            installed_stage, _ = _find_installed_user_units(["awnix-stage.service"])
+            if installed_stage and not active_map.get("awnix-stage.service"):
+                units_to_start.append("awnix-stage.service")
+            st["stage"] = bool(installed_stage or active_map.get("awnix-stage.service"))
+        else:
+            if active_map.get("awnix-stage.service"):
+                units_to_stop.append("awnix-stage.service")
+            _kill_matching_procs(r"awnix-stage(?:\s|$)")
+            st["stage"] = False
+
+        # 4. MMO Hotbar — AitherOS Pro (`aitheros`) ONLY (NEVER spawned in UprizeOS, Hearth, or Zen)
+        hb_pid = _proc_running(r"awnix-mmo-hotbar(?:\s|$)")
+        want_hotbar = bool(mods.get("mmo_hotbar", True)) and is_aitheros_shell and (not zen)
         if want_hotbar:
             hb_pid = _ensure_hotbar_running_healthy(hb_pid)
             st["mmo_hotbar"] = bool(hb_pid)
         else:
-            if _unit_active("awnix-mmo-hotbar.service"):
-                subprocess.run(["systemctl", "--user", "stop", "awnix-mmo-hotbar.service"], stderr=subprocess.DEVNULL, check=False)
-            if hb_pid:
-                try:
-                    os.kill(hb_pid, signal.SIGTERM)
-                except Exception:
-                    pass
+            if active_map.get("awnix-mmo-hotbar.service"):
+                units_to_stop.append("awnix-mmo-hotbar.service")
+            _kill_matching_procs(r"awnix-mmo-hotbar(?:\s|$)")
             st["mmo_hotbar"] = False
 
-        # 5. Encasing shell rails + opt-in real /embed/taskbar bottom dock
+        # 5. Encasing shell rails + opt-in real /embed/taskbar bottom dock (never clobber UprizeOS / Hearth / Zen)
         for key, flag, logf in [
             ("left_rail", "--left-rail", "/tmp/awnix-shell-left.log"),
             ("bottom_dock", "--bottom-dock", "/tmp/awnix-shell-dock.log"),
@@ -4106,39 +4340,42 @@ def reconcile_modules(cfg: Dict[str, Any], *, cfg_dir: Optional[Path] = None) ->
             pid = _proc_running(f"awnix-shell-mode {flag}")
             default_on = False if key == "bottom_dock" else True
             if key == "bottom_dock":
-                want_mod = bool(mods.get("bottom_dock", False)) and bool(cfg.get("bottom_dock_user_enabled", False))
+                want_mod = (
+                    bool(mods.get("bottom_dock", False))
+                    and bool(cfg.get("bottom_dock_user_enabled", False))
+                    and (not is_hearth_shell)
+                    and (not is_uprize_shell)
+                )
             else:
-                want_mod = bool(mods.get(key, default_on)) and (not is_hearth_shell) and (not zen)
+                want_mod = bool(mods.get(key, default_on)) and is_aitheros_shell and (not zen)
             if want_mod:
                 if not pid:
                     _ensure_spawn([str(HOME / ".local/bin/awnix-shell-mode"), flag], logf)
                     pid = _proc_running(f"awnix-shell-mode {flag}")
                 st[key] = bool(pid)
             else:
-                if pid:
-                    try:
-                        os.kill(pid, signal.SIGTERM)
-                    except Exception:
-                        pass
+                _kill_matching_procs(f"awnix-shell-mode {flag}")
                 if key == "bottom_dock":
                     _close_embed_taskbar_windows()
                 st[key] = False
 
         rh_pid = _proc_running("awnix-shell-mode --right-handle")
-        want_right_handle = (not is_hearth_shell) and (not zen) and (bool(mods.get("right_rail", True)) or True)
+        want_right_handle = is_aitheros_shell and (not zen) and (bool(mods.get("right_rail", True)) or True)
         if want_right_handle:
             if not rh_pid:
                 _ensure_spawn([str(HOME / ".local/bin/awnix-shell-mode"), "--right-handle"], "/tmp/awnix-shell-right.log")
                 rh_pid = _proc_running("awnix-shell-mode --right-handle")
         else:
-            if _unit_active("awnix-right-handle.service"):
-                subprocess.run(["systemctl", "--user", "stop", "awnix-right-handle.service"], stderr=subprocess.DEVNULL, check=False)
-            if rh_pid:
-                try:
-                    os.kill(rh_pid, signal.SIGTERM)
-                except Exception:
-                    pass
+            if active_map.get("awnix-right-handle.service"):
+                units_to_stop.append("awnix-right-handle.service")
+            _kill_matching_procs("awnix-shell-mode --right-handle")
         st["right_rail"] = want_right_handle and bool(mods.get("right_rail", True)) and bool(rh_pid)
+
+    # Execute ALL unit stops in ONE batched --no-block call, then ALL unit starts in ONE batched --no-block call!
+    if units_to_stop:
+        _systemctl_batch("stop", units_to_stop, no_block=True)
+    if units_to_start:
+        _systemctl_batch("start", units_to_start, no_block=True)
 
     # 6. Keep Desk fairies pinned on top + enforce headless awdesk bridge & wedged awdive self-heal on native awnix
     if not unified and cfg_dir is None:
@@ -4191,28 +4428,272 @@ def _merge_theme_patch(cfg: Dict[str, Any], patch: Dict[str, Any]) -> Dict[str, 
     return th
 
 
-def run_daemon() -> int:
-    wdisp = os.environ.get("WAYLAND_DISPLAY") or "wayland-1"
-    for _ in range(30):
-        if (RT_DIR / wdisp).exists():
-            break
-        time.sleep(0.5)
+def create_daemon_server(
+    *,
+    bind_host: str = "0.0.0.0",
+    port: int = IPC_PORT,
+    cfg_path: Optional[Path] = None,
+    apply_executor: Optional[Callable[[Dict[str, Any], Dict[str, Any], int], Optional[Dict[str, Any]]]] = None,
+    start_watcher: bool = True,
+    initial_apply: bool = True,
+    coalesce_s: float = 0.015,
+) -> Dict[str, Any]:
+    """Create the aither-desktop HTTP IPC server + single coalescing background apply worker.
 
+    POST /config, POST /stage, POST /reload, and POST /theme commit desktop.json + in-memory
+    state, bump a monotonic `apply_gen`, wake the single coalescing worker, and ack HTTP 200
+    in <50ms without blocking on systemd/Waybar/Hyprland.
+    """
+    eff_cfg_path = cfg_path or DESKTOP_CFG
     lock = threading.Lock()
+    apply_cond = threading.Condition(lock)
+    stop_evt = threading.Event()
     state: Dict[str, Any] = {
-        "config": load_config(),
+        "config": load_config(eff_cfg_path),
         "modules": {},
         "last_theme_sync": 0.0,
+        "apply_gen": 0,
+        "applied_gen": 0,
     }
-    save_config(state["config"])
-    apply_theme(resolve_theme_dict(state["config"]), sync_live_file=False, brand_info=resolve_brand_info(state["config"]))
-    apply_monitor_reserved_for_cfg(state["config"])
-    state["modules"] = reconcile_modules(state["config"])
-    state["last_theme_sync"] = time.time()
+    save_config(state["config"], eff_cfg_path)
 
     watch_mtimes: Dict[Path, float] = {}
-    for p in (DESKTOP_CFG, DARKGLASS_LIVE_JSON, DESK_THEME_JSON):
+    for p in (eff_cfg_path, DARKGLASS_LIVE_JSON, DESK_THEME_JSON):
         watch_mtimes[p] = p.stat().st_mtime if p.is_file() else 0.0
+
+    pending_job: Dict[str, Any] = {
+        "gen": 0,
+        "cfg": copy.deepcopy(state["config"]),
+        "apply_theme": False,
+        "sync_live_file": False,
+        "force_theme_reload": False,
+        "apply_topbar": False,
+        "apply_reserved": False,
+        "reconcile": False,
+        "sync_awdive": False,
+        "close_web_overlay": False,
+        "zen_web_overlay": False,
+        "poke_hearth": False,
+        "restart_theme_surfaces": False,
+        "restart_theme_shell": "",
+    }
+
+    def _default_execute_apply_job(job_cfg: Dict[str, Any], flags: Dict[str, Any], job_gen: int) -> Optional[Dict[str, Any]]:
+        def _is_stale() -> bool:
+            with lock:
+                return state["apply_gen"] != job_gen
+
+        if _is_stale():
+            return None
+
+        cur_shell = str(job_cfg.get("ui_shell") or "aitheros").strip().lower()
+        is_zen = is_zen_mode(job_cfg)
+        resolved_th = resolve_theme_dict(job_cfg)
+        binfo = resolve_brand_info(job_cfg)
+
+        if flags.get("close_web_overlay") and not is_zen:
+            _close_web_overlay_windows()
+
+        # Batch theme Hyprland keywords + monitor addreserved into ONE `hyprctl --batch` call!
+        want_theme = bool(flags.get("apply_theme"))
+        want_reserved = bool(flags.get("apply_reserved"))
+        want_topbar = bool(flags.get("apply_topbar"))
+        want_reconcile = bool(flags.get("reconcile"))
+        reserved_applied = False
+
+        if want_theme:
+            extra_kw: List[str] = []
+            if want_reserved and shutil.which("hyprctl"):
+                extra_kw.append(build_monitor_reserved_keyword(job_cfg))
+                reserved_applied = True
+            apply_theme(
+                resolved_th,
+                sync_live_file=bool(flags.get("sync_live_file")),
+                reload_waybar=False,
+                brand_info=binfo,
+                force_reload=bool(flags.get("force_theme_reload")),
+                extra_hypr_keywords=extra_kw,
+                ui_shell=cur_shell,
+                write_waybar_css=False,
+                notify_companions=False,
+            )
+            with lock:
+                state["last_theme_sync"] = time.time()
+
+        if _is_stale():
+            return None
+
+        if want_reserved and not reserved_applied:
+            apply_monitor_reserved_for_cfg(job_cfg)
+            reserved_applied = True
+
+        # Single-pass Waybar sync + reload (ZERO triple restarts; SIGUSR2 CSS hot-reload when config.jsonc unchanged)
+        unit_states: Optional[Dict[str, bool]] = None
+        waybar_synced = False
+        if not is_unified_shell_enabled():
+            if want_topbar or want_theme or want_reconcile:
+                managed_units = [
+                    "awnix-waybar-top.service",
+                    "awnix-taskbar-top.service",
+                    "awnix-desktop-canvas.service",
+                    "awnix-uprize-desktop.service",
+                    "awnix-hearth-desktop.service",
+                    "awnix-agent-port9001.service",
+                    "awnix-gestures.service",
+                    "awnix-mmo-hotbar.service",
+                    "awnix-right-handle.service",
+                    "awnix-stage.service",
+                ]
+                unit_states = _batch_units_active(managed_units)
+                _sync_and_reload_waybar(
+                    job_cfg,
+                    theme=resolved_th,
+                    brand_info=binfo,
+                    reload_services=True,
+                    unit_states=unit_states,
+                    force_sigusr2=bool(flags.get("force_theme_reload")),
+                )
+                waybar_synced = True
+
+        if _is_stale():
+            return None
+
+        new_mods: Optional[Dict[str, Any]] = None
+        if want_reconcile:
+            new_mods = reconcile_modules(
+                job_cfg,
+                skip_waybar_sync=waybar_synced,
+                skip_monitor_reserved=reserved_applied,
+                unit_states=unit_states,
+            )
+
+        if _is_stale():
+            return new_mods
+
+        if flags.get("poke_hearth") and (not is_zen) and cur_shell in ("hearth", "aitheros"):
+            _poke_hearth_desktop("reload")
+
+        if flags.get("sync_awdive"):
+            _sync_awdive_theme(resolved_th, cfg=job_cfg)
+
+        if flags.get("zen_web_overlay") and is_zen and bool(job_cfg.get("allow_web_overlay", False)):
+            apply_overlay_command("web", cfg_path=eff_cfg_path, live=True)
+        elif is_zen and not bool(job_cfg.get("allow_web_overlay", False)):
+            _close_web_overlay_windows()
+
+        if flags.get("restart_theme_surfaces"):
+            sh = str(flags.get("restart_theme_shell") or cur_shell)
+            _restart_live_theme_surfaces(HOME / ".local/bin", ui_shell=sh)
+
+        return new_mods
+
+    executor_fn = apply_executor or _default_execute_apply_job
+
+    def _schedule_apply_locked(
+        *,
+        apply_theme_flag: bool = False,
+        sync_live_file: bool = False,
+        force_theme_reload: bool = False,
+        apply_topbar: bool = False,
+        apply_reserved: bool = False,
+        reconcile: bool = False,
+        sync_awdive: bool = False,
+        close_web_overlay: Optional[bool] = None,
+        zen_web_overlay: Optional[bool] = None,
+        poke_hearth: Optional[bool] = None,
+        restart_theme_surfaces: bool = False,
+        restart_theme_shell: str = "",
+    ) -> int:
+        state["apply_gen"] += 1
+        gen = state["apply_gen"]
+        pending_job["gen"] = gen
+        pending_job["cfg"] = copy.deepcopy(state["config"])
+        if apply_theme_flag:
+            pending_job["apply_theme"] = True
+        if sync_live_file:
+            pending_job["sync_live_file"] = True
+        if force_theme_reload:
+            pending_job["force_theme_reload"] = True
+        if apply_topbar:
+            pending_job["apply_topbar"] = True
+        if apply_reserved:
+            pending_job["apply_reserved"] = True
+        if reconcile:
+            pending_job["reconcile"] = True
+        if sync_awdive:
+            pending_job["sync_awdive"] = True
+        if close_web_overlay is not None:
+            pending_job["close_web_overlay"] = bool(close_web_overlay)
+        if zen_web_overlay is not None:
+            pending_job["zen_web_overlay"] = bool(zen_web_overlay)
+        if poke_hearth is not None:
+            pending_job["poke_hearth"] = bool(poke_hearth)
+        if restart_theme_surfaces:
+            pending_job["restart_theme_surfaces"] = True
+            pending_job["restart_theme_shell"] = restart_theme_shell
+        apply_cond.notify()
+        return gen
+
+    def _apply_worker_loop() -> None:
+        while not stop_evt.is_set():
+            with apply_cond:
+                while not stop_evt.is_set() and pending_job["gen"] <= state["applied_gen"]:
+                    apply_cond.wait(timeout=0.5)
+                if stop_evt.is_set():
+                    break
+                if coalesce_s > 0:
+                    # Brief coalesce window collapses rapid burst clicks into a single pass
+                    deadline = time.monotonic() + coalesce_s
+                    while not stop_evt.is_set():
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            break
+                        prev_g = pending_job["gen"]
+                        apply_cond.wait(timeout=rem)
+                        if pending_job["gen"] != prev_g:
+                            deadline = min(deadline + coalesce_s * 0.5, time.monotonic() + coalesce_s)
+                if stop_evt.is_set():
+                    break
+                job_gen = pending_job["gen"]
+                job_cfg = copy.deepcopy(pending_job["cfg"])
+                job_flags = {k: v for k, v in pending_job.items() if k not in ("gen", "cfg")}
+                for bk in (
+                    "apply_theme", "sync_live_file", "force_theme_reload",
+                    "apply_topbar", "apply_reserved", "reconcile",
+                    "sync_awdive", "close_web_overlay", "zen_web_overlay",
+                    "poke_hearth", "restart_theme_surfaces",
+                ):
+                    pending_job[bk] = False
+                pending_job["restart_theme_shell"] = ""
+
+            try:
+                new_mods = executor_fn(job_cfg, job_flags, job_gen)
+            except Exception:
+                new_mods = None
+
+            with lock:
+                if job_gen > state["applied_gen"]:
+                    state["applied_gen"] = job_gen
+                if isinstance(new_mods, dict) and state["apply_gen"] == job_gen:
+                    state["modules"] = new_mods
+                if eff_cfg_path.is_file():
+                    watch_mtimes[eff_cfg_path] = eff_cfg_path.stat().st_mtime
+                if DARKGLASS_LIVE_JSON.is_file():
+                    watch_mtimes[DARKGLASS_LIVE_JSON] = DARKGLASS_LIVE_JSON.stat().st_mtime
+                if DESK_THEME_JSON.is_file():
+                    watch_mtimes[DESK_THEME_JSON] = DESK_THEME_JSON.stat().st_mtime
+                apply_cond.notify_all()
+
+    if initial_apply:
+        with lock:
+            _schedule_apply_locked(
+                apply_theme_flag=True,
+                sync_live_file=False,
+                apply_topbar=True,
+                apply_reserved=True,
+                reconcile=True,
+                sync_awdive=False,
+            )
 
     def _allowed_origin(origin: str) -> str:
         if not origin:
@@ -4230,30 +4711,36 @@ def run_daemon() -> int:
         def _send(self, code: int, body: bytes, ctype: str = "application/json") -> None:
             origin = self.headers.get("Origin", "")
             allow = _allowed_origin(origin)
-            self.send_response(code)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            if allow:
-                self.send_header("Access-Control-Allow-Origin", allow)
-                self.send_header("Vary", "Origin")
-            if self.headers.get("Access-Control-Request-Private-Network") == "true":
-                self.send_header("Access-Control-Allow-Private-Network", "true")
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                if allow:
+                    self.send_header("Access-Control-Allow-Origin", allow)
+                    self.send_header("Vary", "Origin")
+                if self.headers.get("Access-Control-Request-Private-Network") == "true":
+                    self.send_header("Access-Control-Allow-Private-Network", "true")
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
 
         def do_OPTIONS(self) -> None:
             origin = self.headers.get("Origin", "")
             allow = _allowed_origin(origin)
-            self.send_response(204)
-            if allow:
-                self.send_header("Access-Control-Allow-Origin", allow)
-                self.send_header("Vary", "Origin")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
-            if self.headers.get("Access-Control-Request-Private-Network") == "true":
-                self.send_header("Access-Control-Allow-Private-Network", "true")
-            self.end_headers()
+            try:
+                self.send_response(204)
+                if allow:
+                    self.send_header("Access-Control-Allow-Origin", allow)
+                    self.send_header("Vary", "Origin")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+                if self.headers.get("Access-Control-Request-Private-Network") == "true":
+                    self.send_header("Access-Control-Allow-Private-Network", "true")
+                self.end_headers()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
 
         def _is_loopback(self) -> bool:
             ip = str((self.client_address or ("", 0))[0] or "")
@@ -4284,29 +4771,36 @@ def run_daemon() -> int:
                 return
             path = self.path.split("?", 1)[0]
             if path == "/health":
-                self._send(200, json.dumps({"ok": True, "service": "aither-desktop", "port": IPC_PORT}).encode())
+                self._send(200, json.dumps({"ok": True, "service": "aither-desktop", "port": port}).encode())
             elif path == "/status":
                 with lock:
                     body = {
                         "ok": True,
                         "layout_mode": state["config"].get("layout_mode", "command"),
                         "top_bar_mode": get_top_bar_mode(state["config"]),
+                        "ui_shell": state["config"].get("ui_shell", "aitheros"),
                         "modules": state["modules"],
                         "theme": state["config"]["theme"],
                         "presets": sorted(PRESETS.keys()),
+                        "apply_gen": state["apply_gen"],
+                        "applied_gen": state["applied_gen"],
                     }
                 self._send(200, json.dumps(body).encode())
             elif path == "/config":
                 with lock:
-                    body = state["config"]
+                    body = copy.deepcopy(state["config"])
                 self._send(200, json.dumps(body).encode())
             elif path == "/theme":
                 with lock:
-                    body = {"theme": state["config"]["theme"], "presets": PRESETS}
+                    body = {"theme": copy.deepcopy(state["config"]["theme"]), "presets": PRESETS}
                 self._send(200, json.dumps(body).encode())
             elif path == "/stage":
                 with lock:
-                    body = get_progression_stage_status(state["config"])
+                    body = {
+                        **get_progression_stage_status(state["config"]),
+                        "apply_gen": state["apply_gen"],
+                        "applied_gen": state["applied_gen"],
+                    }
                 self._send(200, json.dumps(body).encode())
             elif path == "/mem-status":
                 body = get_memory_pressure_status()
@@ -4342,20 +4836,25 @@ def run_daemon() -> int:
                             "consumer_id": str(data.get("consumer_id") or "local"),
                             "ts": time.time(),
                         }
-                        self._send(200, json.dumps({
+                        resp_body = json.dumps({
                             "ok": True, "granted": True, "token": tok, "granted_mb": vram_mb, "host": os.uname().nodename,
-                        }).encode())
+                        }).encode()
+                        resp_code = 200
                     elif path == "/gpu/lease/heartbeat":
                         tok = str(data.get("token") or "")
                         if tok in leases:
                             leases[tok]["ts"] = time.time()
-                            self._send(200, json.dumps({"ok": True, "alive": True}).encode())
+                            resp_body = json.dumps({"ok": True, "alive": True}).encode()
+                            resp_code = 200
                         else:
-                            self._send(404, json.dumps({"ok": False, "error": "unknown lease"}).encode())
+                            resp_body = json.dumps({"ok": False, "error": "unknown lease"}).encode()
+                            resp_code = 404
                     else:
                         tok = str(data.get("token") or "")
                         leases.pop(tok, None)
-                        self._send(200, json.dumps({"ok": True, "released": True}).encode())
+                        resp_body = json.dumps({"ok": True, "released": True}).encode()
+                        resp_code = 200
+                self._send(resp_code, resp_body)
                 return
 
             if not self._is_loopback():
@@ -4379,46 +4878,51 @@ def run_daemon() -> int:
                 self._send(200, json.dumps(res).encode())
                 return
 
+            resp_code = 200
+            resp_body: bytes = b'{"ok":true}'
+
             with lock:
                 if path == "/theme":
                     is_preview = bool(data.get("preview"))
                     if is_preview:
                         tmp_cfg = copy.deepcopy(state["config"])
                         _merge_theme_patch(tmp_cfg, data)
-                        apply_theme(resolve_theme_dict(tmp_cfg), sync_live_file=False, reload_waybar=True)
-                        self._send(200, json.dumps({"ok": True, "preview": True, "theme": tmp_cfg["theme"]}).encode())
+                        tmp_th = resolve_theme_dict(tmp_cfg)
+                        threading.Thread(
+                            target=lambda _t=tmp_th: apply_theme(_t, sync_live_file=False, reload_waybar=True),
+                            daemon=True,
+                            name="aither-theme-preview",
+                        ).start()
+                        resp_body = json.dumps({"ok": True, "preview": True, "theme": tmp_cfg["theme"]}).encode()
                     else:
                         _merge_theme_patch(state["config"], data)
-                        save_config(state["config"])
+                        save_config(state["config"], eff_cfg_path)
+                        watch_mtimes[eff_cfg_path] = eff_cfg_path.stat().st_mtime
                         from_studio = data.get("source") == "awnix-theme-studio"
-                        resolved_th = resolve_theme_dict(state["config"])
-                        apply_theme(
-                            resolved_th,
+                        cur_sh = str(state["config"].get("ui_shell") or "aitheros").strip().lower()
+                        gen = _schedule_apply_locked(
+                            apply_theme_flag=True,
                             sync_live_file=True,
-                            reload_waybar=True,
-                            brand_info=resolve_brand_info(state["config"]),
-                            force_reload=from_studio,
+                            force_theme_reload=from_studio,
+                            apply_topbar=True,
+                            sync_awdive=True,
+                            restart_theme_surfaces=from_studio,
+                            restart_theme_shell=cur_sh,
                         )
-                        if from_studio:
-                            cur_sh = str(state["config"].get("ui_shell") or "aitheros").strip().lower()
-                            threading.Thread(
-                                target=lambda sh=cur_sh: _restart_live_theme_surfaces(HOME / ".local/bin", ui_shell=sh),
-                                daemon=True,
-                                name="aither-theme-refresh",
-                            ).start()
-                        watch_mtimes[DESKTOP_CFG] = DESKTOP_CFG.stat().st_mtime
-                        if DARKGLASS_LIVE_JSON.is_file():
-                            watch_mtimes[DARKGLASS_LIVE_JSON] = DARKGLASS_LIVE_JSON.stat().st_mtime
-                        state["last_theme_sync"] = time.time()
-                        self._send(200, json.dumps({"ok": True, "theme": state["config"]["theme"]}).encode())
+                        resp_body = json.dumps({
+                            "ok": True,
+                            "theme": copy.deepcopy(state["config"]["theme"]),
+                            "apply_gen": gen,
+                            "queued": True,
+                        }).encode()
                 elif path == "/config":
                     topbar_changed = False
                     layout_changed = False
                     ui_shell_changed = False
                     if isinstance(data.get("ui_shell"), str):
                         norm_u = data["ui_shell"].strip().lower()
-                        if norm_u in ("aitheros", "uprizeos", "uprize", "classic", "new", "activity", "hearth", "family", "seed", "aither-hearth"):
-                            if norm_u in ("uprizeos", "uprize", "new", "activity"):
+                        if norm_u in ("aitheros", "uprizeos", "uprize", "classic", "new", "activity", "spatial", "hearth", "family", "seed", "aither-hearth"):
+                            if norm_u in ("uprizeos", "uprize", "new", "activity", "spatial"):
                                 new_shell = "uprizeos"
                             elif norm_u in ("hearth", "family", "seed", "aither-hearth"):
                                 new_shell = "hearth"
@@ -4452,7 +4956,9 @@ def run_daemon() -> int:
                                     if "layout_mode" not in data:
                                         state["config"]["bottom_dock_user_disabled"] = True
                     elif ui_shell_changed:
-                        if state["config"].get("ui_shell") == "hearth":
+                        cur_sh_new = str(state["config"].get("ui_shell") or "aitheros")
+                        if cur_sh_new in ("hearth", "uprizeos"):
+                            # Neither Hearth nor UprizeOS spawns AitherOS MMO hotbar or AitherOS rails
                             state["config"]["modules"]["left_rail"] = False
                             state["config"]["modules"]["right_rail"] = False
                             state["config"]["modules"]["mmo_hotbar"] = False
@@ -4461,33 +4967,39 @@ def run_daemon() -> int:
                         elif not is_zen_mode(state["config"]):
                             state["config"]["modules"]["left_rail"] = True
                             state["config"]["modules"]["mmo_hotbar"] = True
+                            state["config"]["modules"]["bottom_dock"] = False
                             state["config"]["modules"]["canvas"] = True
                     theme_changed = isinstance(data.get("theme"), dict)
                     if theme_changed:
                         _merge_theme_patch(state["config"], data["theme"])
-                    save_config(state["config"])
-                    if theme_changed or ui_shell_changed:
-                        apply_theme(
-                            resolve_theme_dict(state["config"]),
-                            sync_live_file=True,
-                            brand_info=resolve_brand_info(state["config"]),
-                        )
-                    if topbar_changed or ui_shell_changed:
-                        apply_topbar_mode(state["config"], reload_services=True)
-                    if layout_changed or ui_shell_changed or isinstance(data.get("modules"), dict):
-                        apply_monitor_reserved_for_cfg(state["config"])
-                    if theme_changed or ui_shell_changed or layout_changed:
-                        _cfg_snap = copy.deepcopy(state["config"])
-                        threading.Thread(
-                            target=lambda _c=_cfg_snap: _sync_awdive_theme(resolve_theme_dict(_c), cfg=_c),
-                            daemon=True,
-                            name="aither-awdive-theme-sync",
-                        ).start()
-                    state["modules"] = reconcile_modules(state["config"])
-                    watch_mtimes[DESKTOP_CFG] = DESKTOP_CFG.stat().st_mtime
-                    if DARKGLASS_LIVE_JSON.is_file():
-                        watch_mtimes[DARKGLASS_LIVE_JSON] = DARKGLASS_LIVE_JSON.stat().st_mtime
-                    self._send(200, json.dumps({"ok": True, "config": state["config"], "modules": state["modules"]}).encode())
+                    elif ui_shell_changed:
+                        cur_sh_new = str(state["config"].get("ui_shell") or "aitheros")
+                        stage_meta = PROGRESSION_STAGES.get(cur_sh_new)
+                        if stage_meta and stage_meta["preset"] in PRESETS:
+                            t_low = str(state["config"].get("tenant") or "").lower()
+                            b_low = str(state["config"].get("brand") or "").lower()
+                            if "garg" not in t_low and "garg" not in b_low:
+                                preset_n = stage_meta["preset"]
+                                state["config"]["theme"] = {"preset": preset_n, **copy.deepcopy(PRESETS[preset_n])}
+                                state["config"]["accent"] = str(PRESETS[preset_n]["accent"])
+                                theme_changed = True
+                    save_config(state["config"], eff_cfg_path)
+                    watch_mtimes[eff_cfg_path] = eff_cfg_path.stat().st_mtime
+                    gen = _schedule_apply_locked(
+                        apply_theme_flag=(theme_changed or ui_shell_changed),
+                        sync_live_file=(theme_changed or ui_shell_changed),
+                        apply_topbar=(topbar_changed or ui_shell_changed or layout_changed),
+                        apply_reserved=(layout_changed or ui_shell_changed or isinstance(data.get("modules"), dict)),
+                        reconcile=True,
+                        sync_awdive=(theme_changed or ui_shell_changed or layout_changed),
+                    )
+                    resp_body = json.dumps({
+                        "ok": True,
+                        "config": copy.deepcopy(state["config"]),
+                        "modules": copy.deepcopy(state["modules"]),
+                        "apply_gen": gen,
+                        "queued": True,
+                    }).encode()
                 elif path == "/stage":
                     cur_sh = str(state["config"].get("ui_shell") or "aitheros")
                     raw_tgt = str(data.get("stage") or data.get("target") or "next").strip().lower()
@@ -4495,24 +5007,24 @@ def run_daemon() -> int:
                         state["config"]["layout_mode"] = "zen"
                         for mk in ("left_rail", "right_rail", "mmo_hotbar", "bottom_dock", "canvas"):
                             state["config"]["modules"][mk] = False
-                        save_config(state["config"])
-                        apply_topbar_mode(state["config"], reload_services=True)
-                        apply_monitor_reserved_for_cfg(state["config"])
-                        state["modules"] = reconcile_modules(state["config"])
-                        watch_mtimes[DESKTOP_CFG] = DESKTOP_CFG.stat().st_mtime
-                        _cfg_zen = copy.deepcopy(state["config"])
-                        threading.Thread(
-                            target=lambda _c=_cfg_zen: _sync_awdive_theme(resolve_theme_dict(_c), cfg=_c),
-                            daemon=True,
-                            name="zen-awdive-sync",
-                        ).start()
-                        threading.Thread(
-                            target=lambda: apply_overlay_command("web", live=True),
-                            daemon=True,
-                            name="zen-web-overlay",
-                        ).start()
-                        body = get_progression_stage_status(state["config"])
-                        self._send(200, json.dumps(body).encode())
+                        save_config(state["config"], eff_cfg_path)
+                        watch_mtimes[eff_cfg_path] = eff_cfg_path.stat().st_mtime
+                        allow_web = bool(state["config"].get("allow_web_overlay", False))
+                        gen = _schedule_apply_locked(
+                            apply_topbar=True,
+                            apply_reserved=True,
+                            reconcile=True,
+                            sync_awdive=True,
+                            zen_web_overlay=allow_web,
+                            close_web_overlay=(not allow_web),
+                            poke_hearth=False,
+                        )
+                        body = {
+                            **get_progression_stage_status(state["config"]),
+                            "apply_gen": gen,
+                            "queued": True,
+                        }
+                        resp_body = json.dumps(body).encode()
                     else:
                         resolved = normalize_progression_stage(raw_tgt, cur_sh)
                         stage_meta = PROGRESSION_STAGES[resolved]
@@ -4520,7 +5032,8 @@ def run_daemon() -> int:
                         state["config"]["ui_shell"] = resolved
                         state["config"]["ui_mode"] = "hearth" if resolved == "hearth" else ("activity" if resolved == "uprizeos" else "power")
                         state["config"]["layout_mode"] = "command"
-                        if resolved == "hearth":
+                        if resolved in ("hearth", "uprizeos"):
+                            # mmo_hotbar & AitherOS rails are for AitherOS Pro ONLY (never Hearth or UprizeOS!)
                             state["config"]["modules"]["left_rail"] = False
                             state["config"]["modules"]["right_rail"] = False
                             state["config"]["modules"]["mmo_hotbar"] = False
@@ -4529,6 +5042,7 @@ def run_daemon() -> int:
                         else:
                             state["config"]["modules"]["left_rail"] = True
                             state["config"]["modules"]["mmo_hotbar"] = True
+                            state["config"]["modules"]["bottom_dock"] = False
                             state["config"]["modules"]["canvas"] = True
                         if preset_n in PRESETS:
                             state["config"]["theme"] = {"preset": preset_n, **copy.deepcopy(PRESETS[preset_n])}
@@ -4536,35 +5050,49 @@ def run_daemon() -> int:
                             b_low = str(state["config"].get("brand") or "").lower()
                             if "garg" not in t_low and "garg" not in b_low:
                                 state["config"]["accent"] = str(PRESETS[preset_n]["accent"])
-                        save_config(state["config"])
-                        _close_web_overlay_windows()
-                        apply_theme(
-                            resolve_theme_dict(state["config"]),
+                        save_config(state["config"], eff_cfg_path)
+                        watch_mtimes[eff_cfg_path] = eff_cfg_path.stat().st_mtime
+                        gen = _schedule_apply_locked(
+                            apply_theme_flag=True,
                             sync_live_file=True,
-                            brand_info=resolve_brand_info(state["config"]),
-                            force_reload=True,
+                            force_theme_reload=True,
+                            apply_topbar=True,
+                            apply_reserved=True,
+                            reconcile=True,
+                            sync_awdive=True,
+                            close_web_overlay=True,
+                            zen_web_overlay=False,
+                            poke_hearth=(resolved in ("hearth", "aitheros")),
                         )
-                        apply_topbar_mode(state["config"], reload_services=True)
-                        apply_monitor_reserved_for_cfg(state["config"])
-                        state["modules"] = reconcile_modules(state["config"])
-                        if resolved in ("hearth", "aitheros"):
-                            _poke_hearth_desktop("reload")
-                        watch_mtimes[DESKTOP_CFG] = DESKTOP_CFG.stat().st_mtime
-                        if DARKGLASS_LIVE_JSON.is_file():
-                            watch_mtimes[DARKGLASS_LIVE_JSON] = DARKGLASS_LIVE_JSON.stat().st_mtime
-                        body = {**get_progression_stage_status(state["config"]), "modules": state["modules"]}
-                        self._send(200, json.dumps(body).encode())
+                        body = {
+                            **get_progression_stage_status(state["config"]),
+                            "modules": copy.deepcopy(state["modules"]),
+                            "apply_gen": gen,
+                            "queued": True,
+                        }
+                        resp_body = json.dumps(body).encode()
                 elif path == "/reload":
-                    state["config"] = load_config()
-                    apply_theme(resolve_theme_dict(state["config"]), sync_live_file=False, brand_info=resolve_brand_info(state["config"]))
-                    apply_topbar_mode(state["config"], reload_services=True)
-                    apply_monitor_reserved_for_cfg(state["config"])
-                    state["modules"] = reconcile_modules(state["config"])
-                    self._send(200, json.dumps({"ok": True, "modules": state["modules"]}).encode())
+                    state["config"] = load_config(eff_cfg_path)
+                    if eff_cfg_path.is_file():
+                        watch_mtimes[eff_cfg_path] = eff_cfg_path.stat().st_mtime
+                    gen = _schedule_apply_locked(
+                        apply_theme_flag=True,
+                        sync_live_file=False,
+                        apply_topbar=True,
+                        apply_reserved=True,
+                        reconcile=True,
+                    )
+                    resp_body = json.dumps({
+                        "ok": True,
+                        "modules": copy.deepcopy(state["modules"]),
+                        "apply_gen": gen,
+                        "queued": True,
+                    }).encode()
                 else:
-                    self._send(404, b'{"error":"not found"}')
+                    resp_code = 404
+                    resp_body = b'{"error":"not found"}'
 
-    stop_evt = threading.Event()
+            self._send(resp_code, resp_body)
 
     def _watcher_loop() -> None:
         tick = 0
@@ -4572,6 +5100,8 @@ def run_daemon() -> int:
             time.sleep(0.5)
             tick += 1
             try:
+                do_fairy = False
+                do_reconcile = False
                 with lock:
                     for tp in (DARKGLASS_LIVE_JSON, DESK_THEME_JSON):
                         if tp.is_file():
@@ -4582,52 +5112,108 @@ def run_daemon() -> int:
                                     patch = json.loads(tp.read_text(encoding="utf-8"))
                                     if isinstance(patch, dict) and patch.get("source") not in ("aither-desktop", "awnix-theme-studio"):
                                         _merge_theme_patch(state["config"], patch)
-                                        save_config(state["config"])
-                                        apply_theme(
-                                            resolve_theme_dict(state["config"]),
+                                        save_config(state["config"], eff_cfg_path)
+                                        watch_mtimes[eff_cfg_path] = eff_cfg_path.stat().st_mtime
+                                        _schedule_apply_locked(
+                                            apply_theme_flag=True,
                                             sync_live_file=(tp != DARKGLASS_LIVE_JSON),
-                                            brand_info=resolve_brand_info(state["config"]),
+                                            apply_topbar=True,
+                                            sync_awdive=True,
                                         )
-                                        watch_mtimes[DESKTOP_CFG] = DESKTOP_CFG.stat().st_mtime
-                                        if DARKGLASS_LIVE_JSON.is_file():
-                                            watch_mtimes[DARKGLASS_LIVE_JSON] = DARKGLASS_LIVE_JSON.stat().st_mtime
                                 except Exception:
                                     pass
-                    if DESKTOP_CFG.is_file():
-                        mt = DESKTOP_CFG.stat().st_mtime
-                        if mt > watch_mtimes.get(DESKTOP_CFG, 0.0) + 1e-6:
-                            watch_mtimes[DESKTOP_CFG] = mt
-                            state["config"] = load_config()
-                            apply_theme(
-                                resolve_theme_dict(state["config"]),
+                    if eff_cfg_path.is_file():
+                        mt = eff_cfg_path.stat().st_mtime
+                        if mt > watch_mtimes.get(eff_cfg_path, 0.0) + 1e-6:
+                            watch_mtimes[eff_cfg_path] = mt
+                            state["config"] = load_config(eff_cfg_path)
+                            _schedule_apply_locked(
+                                apply_theme_flag=True,
                                 sync_live_file=False,
-                                brand_info=resolve_brand_info(state["config"]),
+                                apply_topbar=True,
+                                apply_reserved=True,
+                                reconcile=True,
                             )
-                            apply_monitor_reserved_for_cfg(state["config"])
-                            state["modules"] = reconcile_modules(state["config"])
-                            if DARKGLASS_LIVE_JSON.is_file():
-                                watch_mtimes[DARKGLASS_LIVE_JSON] = DARKGLASS_LIVE_JSON.stat().st_mtime
                     if tick % 4 == 0 and not is_unified_shell_enabled():
-                        _enforce_fairy_pins()
-                    if tick % 20 == 0:
-                        state["modules"] = reconcile_modules(state["config"])
+                        do_fairy = True
+                    if tick % 20 == 0 and pending_job["gen"] <= state["applied_gen"]:
+                        do_reconcile = True
+                if do_fairy:
+                    _enforce_fairy_pins()
+                if do_reconcile:
+                    with lock:
+                        _schedule_apply_locked(reconcile=True)
                 if tick % 10 == 0:
                     _maybe_proactive_memory_relief()
             except Exception:
                 pass
 
     ThreadingHTTPServer.allow_reuse_address = True
-    srv = ThreadingHTTPServer(("0.0.0.0", IPC_PORT), Handler)
+    srv = ThreadingHTTPServer((bind_host, port), Handler)
+
+    worker_t = threading.Thread(target=_apply_worker_loop, daemon=True, name="aither-desktop-apply")
+    worker_t.start()
+
+    watcher_t: Optional[threading.Thread] = None
+    if start_watcher:
+        watcher_t = threading.Thread(target=_watcher_loop, daemon=True, name="aither-desktop-watch")
+        watcher_t.start()
+
+    def _wait_idle(timeout: float = 5.0) -> bool:
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        with apply_cond:
+            while state["applied_gen"] < state["apply_gen"]:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                apply_cond.wait(timeout=rem)
+            return True
+
+    def _shutdown() -> None:
+        stop_evt.set()
+        with apply_cond:
+            apply_cond.notify_all()
+        try:
+            srv.shutdown()
+        except Exception:
+            pass
+        try:
+            srv.server_close()
+        except Exception:
+            pass
+        worker_t.join(timeout=2.0)
+
+    return {
+        "server": srv,
+        "port": srv.server_address[1],
+        "state": state,
+        "lock": lock,
+        "stop_evt": stop_evt,
+        "worker_thread": worker_t,
+        "watcher_thread": watcher_t,
+        "wait_idle": _wait_idle,
+        "shutdown": _shutdown,
+    }
+
+
+def run_daemon() -> int:
+    wdisp = os.environ.get("WAYLAND_DISPLAY") or "wayland-1"
+    for _ in range(30):
+        if (RT_DIR / wdisp).exists():
+            break
+        time.sleep(0.5)
+
+    ctx = create_daemon_server(bind_host="0.0.0.0", port=IPC_PORT, start_watcher=True, initial_apply=True)
+    srv = ctx["server"]
+    stop_evt = ctx["stop_evt"]
 
     def _sig(_s: int, _f: Any) -> None:
         stop_evt.set()
-        threading.Thread(target=srv.shutdown, daemon=True).start()
+        threading.Thread(target=ctx["shutdown"], daemon=True).start()
 
     signal.signal(signal.SIGTERM, _sig)
     signal.signal(signal.SIGINT, _sig)
 
-    t = threading.Thread(target=_watcher_loop, daemon=True, name="aither-desktop-watch")
-    t.start()
     print(f"aither-desktop supervisor + DarkGlass IPC listening on http://127.0.0.1:{IPC_PORT}", flush=True)
     srv.serve_forever()
     return 0
@@ -4761,6 +5347,7 @@ def apply_layout_command(
         cfg["layout_mode"] = target
         cur_shell_l = str(cfg.get("ui_shell") or "aitheros").strip().lower()
         is_hearth_l = cur_shell_l in ("hearth", "family", "seed", "aither-hearth")
+        is_uprize_l = cur_shell_l in ("uprizeos", "uprize", "activity", "spatial")
         if zen:
             cfg["modules"]["left_rail"] = False
             cfg["modules"]["right_rail"] = False
@@ -4770,8 +5357,8 @@ def apply_layout_command(
             cfg["bottom_dock_user_enabled"] = True
             cfg.pop("bottom_dock_user_disabled", None)
             cfg["allow_web_overlay"] = False
-        elif is_hearth_l:
-            # Hearth is a full-screen edge-to-edge living seed desktop (no enterprise MMO hotbar or side rails)
+        elif is_hearth_l or is_uprize_l:
+            # Hearth & UprizeOS own their full-bleed spatial/seed desktops (never spawn AitherOS MMO hotbar or side rails)
             cfg["modules"]["left_rail"] = False
             cfg["modules"]["right_rail"] = False
             cfg["modules"]["mmo_hotbar"] = False
@@ -4800,42 +5387,42 @@ def apply_layout_command(
         eff_mode, waybar_dir=waybar_dir, src_dir=src_dir, brand_info=resolve_brand_info(cfg, home=eff_home)
     )
     wb_css = render_waybar_css(resolve_theme_dict(cfg))
-    tdir = theme_dir or THEME_DIR
-    _atomic_write(tdir / "waybar.css", wb_css)
-    _atomic_write(tdir / "waybar-unified.css", wb_css)
-    if theme_dir is None:
-        _atomic_write(WAYBAR_DIR / "waybar.css", wb_css)
-        _atomic_write(WAYBAR_DIR / "waybar-unified.css", wb_css)
+    css_changed = _write_waybar_css_if_changed(wb_css, theme_dir=theme_dir, waybar_dir=waybar_dir)
 
     if live:
         if shutil.which("systemctl"):
-            wb_action = "restart" if wb_changed else "start"
-            subprocess.run(["systemctl", "--user", wb_action, "awnix-waybar-top.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if wb_changed:
+                subprocess.run(["systemctl", "--user", "restart", "awnix-waybar-top.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                subprocess.run(["systemctl", "--user", "start", "awnix-waybar-top.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if css_changed:
+                    subprocess.run(["pkill", "-SIGUSR2", "-x", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if zen:
-            # Keep Stage Manager (awnix-stage.service) intact — do NOT tear down or re-tile user windows.
             if shutil.which("systemctl"):
-                    subprocess.run(
-                        [
-                            "systemctl", "--user", "stop",
-                            "awnix-taskbar-top.service",
-                            "awnix-desktop-canvas.service",
-                            "awnix-uprize-desktop.service",
-                            "awnix-hearth-desktop.service",
-                            "awnix-mmo-hotbar.service",
-                            "awnix-right-handle.service",
-                        ],
-                        check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    )
+                subprocess.run(
+                    [
+                        "systemctl", "--user", "stop", "--no-block",
+                        "awnix-taskbar-top.service",
+                        "awnix-desktop-canvas.service",
+                        "awnix-uprize-desktop.service",
+                        "awnix-hearth-desktop.service",
+                        "awnix-mmo-hotbar.service",
+                        "awnix-right-handle.service",
+                        "awnix-stage.service",
+                    ],
+                    check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
             is_real_home = (theme_dir is None) and ((eff_home is None) or (eff_home.resolve() == HOME.resolve()))
             if is_real_home:
-                for d_exe, d_req in (
-                    ("awnix-shell-mode", ("--left-rail",)),
-                    ("awnix-shell-mode", ("--right-handle",)),
-                    ("awnix-mmo-hotbar", ()),
-                    ("awnix-hearth-desktop", ()),
-                    ("awnix-uprize-desktop", ()),
+                for d_pat in (
+                    "awnix-shell-mode --left-rail",
+                    "awnix-shell-mode --right-handle",
+                    r"awnix-mmo-hotbar(?:\s|$)",
+                    r"awnix-stage(?:\s|$)",
+                    r"awnix-hearth-desktop(?:\s|$)",
+                    r"awnix-uprize-desktop(?:\s|$)",
                 ):
-                    _terminate_daemon_procs(d_exe, required_args=d_req)
+                    _kill_matching_procs(d_pat)
                 _close_web_overlay_windows()
             # Zen Mode = clean single Waybar + crisp 56px native Wayland Aither taskbar bottom overlay (zero XWayland focus stealing)
             apply_monitor_reserved(False, hotbar_reserves_native=False, bottom_dock_active=True)
@@ -4848,11 +5435,13 @@ def apply_layout_command(
             if is_real_home:
                 _close_web_overlay_windows()
             cur_shell = str(cfg.get("ui_shell") or "aitheros").strip().lower()
+            is_hearth_live = cur_shell in ("hearth", "family", "seed", "aither-hearth")
+            is_uprize_live = cur_shell in ("uprizeos", "uprize", "activity", "spatial")
             use_legacy_cairo = bool(cfg.get("legacy_cairo_canvas", False))
             has_hearth_bin = (HOME / ".local/bin/awnix-hearth-desktop").exists()
             if shutil.which("systemctl"):
                 if eff_mode == "single":
-                    subprocess.run(["systemctl", "--user", "stop", "awnix-taskbar-top.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    subprocess.run(["systemctl", "--user", "stop", "--no-block", "awnix-taskbar-top.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 else:
                     subprocess.run(["systemctl", "--user", "start", "awnix-taskbar-top.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 _sync_desktop_surface_transition(
@@ -4860,32 +5449,41 @@ def apply_layout_command(
                     use_legacy_cairo=use_legacy_cairo,
                     has_hearth_bin=has_hearth_bin,
                 )
-                subprocess.run(["systemctl", "--user", "start", "awnix-stage.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if is_hearth_live:
+                    subprocess.run(["systemctl", "--user", "stop", "--no-block", "awnix-stage.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                else:
+                    subprocess.run(["systemctl", "--user", "start", "--no-block", "awnix-stage.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if cur_shell in ("hearth", "family", "seed", "aither-hearth", "aitheros") and has_hearth_bin and not use_legacy_cairo:
                 _poke_hearth_desktop("reload")
             lbin = HOME / ".local/bin"
             _close_embed_taskbar_windows()
-            if cur_shell in ("hearth", "family", "seed", "aither-hearth"):
+            if is_hearth_live or is_uprize_live:
+                stop_u = ["awnix-mmo-hotbar.service", "awnix-right-handle.service"]
+                if is_hearth_live:
+                    stop_u.append("awnix-stage.service")
                 if shutil.which("systemctl"):
                     subprocess.run(
-                        ["systemctl", "--user", "stop", "awnix-mmo-hotbar.service", "awnix-right-handle.service"],
+                        ["systemctl", "--user", "stop", "--no-block", *stop_u],
                         check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                     )
                 if is_real_home and theme_dir is None:
-                    for d_exe, d_req in (
-                        ("awnix-shell-mode", ("--left-rail",)),
-                        ("awnix-shell-mode", ("--right-handle",)),
-                        ("awnix-shell-mode", ("--bottom-dock",)),
-                        ("awnix-mmo-hotbar", ()),
-                    ):
-                        _terminate_daemon_procs(d_exe, required_args=d_req)
+                    kill_pats = [
+                        "awnix-shell-mode --left-rail",
+                        "awnix-shell-mode --right-handle",
+                        "awnix-shell-mode --bottom-dock",
+                        r"awnix-mmo-hotbar(?:\s|$)",
+                    ]
+                    if is_hearth_live:
+                        kill_pats.append(r"awnix-stage(?:\s|$)")
+                    for d_pat in kill_pats:
+                        _kill_matching_procs(d_pat)
                 apply_monitor_reserved(True, hotbar_reserves_native=False, bottom_dock_active=False)
             else:
-                want_act = (cur_shell in ("uprizeos", "uprize", "activity")) or bool(cfg.get("activity_verbs_in_aitheros", False))
+                want_act = bool(cfg.get("activity_verbs_in_aitheros", False))
                 _sync_activity_hotbar_state(want_act, home=HOME, lbin=lbin)
                 has_hotbar = (lbin / "awnix-mmo-hotbar").exists()
                 apply_monitor_reserved(False, hotbar_reserves_native=has_hotbar, bottom_dock_active=False)
-                if has_hotbar:
+                if has_hotbar and not _proc_running(r"awnix-mmo-hotbar(?:\s|$)"):
                     _ensure_spawn([str(lbin / "awnix-mmo-hotbar")], "/tmp/awnix-mmo-hotbar.log")
                 if (lbin / "awnix-shell-mode").exists() and not _proc_running("awnix-shell-mode --left-rail"):
                     _ensure_spawn([str(lbin / "awnix-shell-mode"), "--left-rail"], "/tmp/awnix-shell-left.log")
@@ -5048,11 +5646,19 @@ def launch_uprize_native_stack(
     script_dir: Optional[Path] = None,
     env: Optional[Dict[str, str]] = None,
     spawner: Optional[Any] = None,
+    include_hotbar: Optional[bool] = None,
 ) -> List[str]:
-    """Launch the real native local UprizeOS desktop shell stack instead of a remote browser tab."""
+    """Launch the real native local UprizeOS desktop shell stack instead of a remote browser tab.
+
+    Live UprizeOS Spatial mode owns its own bottom dock inside `awnix-uprize-desktop`, so
+    `awnix-mmo-hotbar` is excluded by default when `spawner is None` (never stacked on top of UprizeOS).
+    """
     launched: List[str] = []
     spawn_env = env if env is not None else _hypr_env()
+    want_hb = (spawner is not None) if include_hotbar is None else bool(include_hotbar)
     for name, argv, log_p in build_uprize_native_stack_commands(lbin, script_dir=script_dir):
+        if name == "awnix-mmo-hotbar" and not want_hb:
+            continue
         exe = Path(argv[0])
         if not exe.exists() and spawner is None:
             continue
@@ -5062,14 +5668,8 @@ def launch_uprize_native_stack(
             continue
         # Ensure canvas & hotbar switch cleanly into UprizeOS native modes without duplicate instances
         if name == "awnix-desktop-canvas":
-            old_pid = _proc_running(name)
-            if old_pid:
-                try:
-                    os.kill(old_pid, signal.SIGTERM)
-                    time.sleep(0.10)
-                except OSError:
-                    pass
-        elif name == "awnix-mmo-hotbar" and _proc_running("awnix-mmo-hotbar"):
+            _kill_matching_procs(r"awnix-desktop-canvas(?:\s|$)")
+        elif name == "awnix-mmo-hotbar" and _proc_running(r"awnix-mmo-hotbar(?:\s|$)"):
             # Flip the already-running hotbar cleanly into adaptive F1-F10 deck via IPC without killing/racing it
             subprocess.run(
                 [str(exe), "--adaptive"],
@@ -5344,10 +5944,13 @@ def apply_overlay_command(
 
 
 def _restart_live_theme_surfaces(lbin: Path, *, ui_shell: str = "aitheros") -> List[str]:
-    """Restart all persistent GTK4/Waybar/FX shell daemons so a full-OS theme switch takes effect immediately."""
+    """Restart persistent GTK4/Waybar/FX shell daemons in batched --no-block calls so a theme switch is instant."""
     restarted: List[str] = []
+    sh = str(ui_shell or "aitheros").strip().lower()
+    is_hearth = sh in ("hearth", "family", "seed", "aither-hearth")
+    is_uprize = sh in ("uprizeos", "uprize", "activity", "spatial")
     if shutil.which("systemctl"):
-        units = (
+        units = [
             "awnix-waybar-top.service",
             "awnix-control-center.service",
             "awnix-palette.service",
@@ -5356,65 +5959,48 @@ def _restart_live_theme_surfaces(lbin: Path, *, ui_shell: str = "aitheros") -> L
             "awnix-stage.service",
             "awnix-desktop-canvas.service",
             "awnix-window-fx.service",
-        )
+        ]
+        active_map = _batch_units_active(units)
+        to_stop: List[str] = ["awnix-desktop-canvas.service"]
+        to_restart: List[str] = []
+        if is_hearth:
+            to_stop.extend(["awnix-mmo-hotbar.service", "awnix-right-handle.service", "awnix-taskbar-top.service", "awnix-uprize-desktop.service", "awnix-stage.service"])
+        elif is_uprize:
+            to_stop.extend(["awnix-mmo-hotbar.service", "awnix-right-handle.service", "awnix-hearth-desktop.service"])
+        stop_set = set(to_stop)
         for unit in units:
-            if unit == "awnix-desktop-canvas.service":
-                # Hearth, UprizeOS, and Stage 2 AitherOS Pro use WebKit living backdrops (not legacy Cairo canvas)
-                subprocess.run(
-                    ["systemctl", "--user", "stop", unit],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-                )
+            if unit in stop_set:
                 continue
-            if ui_shell == "hearth" and unit in ("awnix-right-handle.service", "awnix-taskbar-top.service"):
-                subprocess.run(
-                    ["systemctl", "--user", "stop", unit],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-                )
-                continue
-            chk = subprocess.run(
-                ["systemctl", "--user", "is-active", "--quiet", unit],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-            )
-            if chk.returncode == 0 or unit in ("awnix-waybar-top.service", "awnix-radial.service"):
-                subprocess.run(
-                    ["systemctl", "--user", "restart", unit],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-                )
-                restarted.append(unit)
-    # Respawn detached GTK4 bars/rails that cache CSS at startup (suppressed in full-bleed Hearth mode)
-    if ui_shell == "hearth":
-        if shutil.which("systemctl"):
-            subprocess.run(
-                ["systemctl", "--user", "stop", "awnix-mmo-hotbar.service", "awnix-right-handle.service", "awnix-taskbar-top.service", "awnix-uprize-desktop.service"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-            )
-        for pat in ("awnix-mmo-hotbar", "awnix-shell-mode --left-rail", "awnix-shell-mode --right-handle", "awnix-shell-mode --bottom-dock"):
-            pid = _proc_running(pat)
-            if pid:
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                except OSError:
-                    pass
+            if active_map.get(unit) or unit in ("awnix-waybar-top.service", "awnix-radial.service"):
+                to_restart.append(unit)
+        if to_stop:
+            _systemctl_batch("stop", to_stop, no_block=True)
+        if to_restart:
+            _systemctl_batch("restart", to_restart, no_block=True)
+            restarted.extend(to_restart)
+    # Suppress AitherOS MMO hotbar & rails in Hearth AND UprizeOS
+    if is_hearth or is_uprize:
+        kill_pats = [
+            r"awnix-mmo-hotbar(?:\s|$)",
+            "awnix-shell-mode --left-rail",
+            "awnix-shell-mode --right-handle",
+            "awnix-shell-mode --bottom-dock",
+        ]
+        if is_hearth:
+            kill_pats.append(r"awnix-stage(?:\s|$)")
+        for pat in kill_pats:
+            _kill_matching_procs(pat)
         return restarted
-    hotbar_argv = (
-        [str(lbin / "awnix-mmo-hotbar"), "--adaptive"]
-        if ui_shell == "uprizeos"
-        else [str(lbin / "awnix-mmo-hotbar")]
-    )
+    # AitherOS Pro only: respawn detached GTK4 hotbar & rails so cached CSS updates
     for pat, argv, log_p in (
-        ("awnix-mmo-hotbar", hotbar_argv, "/tmp/awnix-mmo-hotbar.log"),
+        (r"awnix-mmo-hotbar(?:\s|$)", [str(lbin / "awnix-mmo-hotbar")], "/tmp/awnix-mmo-hotbar.log"),
         ("awnix-shell-mode --left-rail", [str(lbin / "awnix-shell-mode"), "--left-rail"], "/tmp/awnix-shell-left.log"),
         ("awnix-shell-mode --right-handle", [str(lbin / "awnix-shell-mode"), "--right-handle"], "/tmp/awnix-shell-right-handle.log"),
     ):
         if pat == "awnix-shell-mode --right-handle" and "awnix-right-handle.service" in restarted:
             continue
-        pid = _proc_running(pat)
-        if pid:
-            try:
-                os.kill(pid, signal.SIGTERM)
-                time.sleep(0.12)
-            except OSError:
-                pass
+        if _kill_matching_procs(pat):
+            time.sleep(0.08)
             if Path(argv[0]).is_file():
                 _ensure_spawn(argv, log_p)
                 restarted.append(pat)
@@ -5658,7 +6244,8 @@ def apply_ui_shell(
         cfg["ui_shell"] = target
         cfg["ui_mode"] = ui_mode
         cfg["layout_mode"] = layout
-        if target == "hearth":
+        if target in ("hearth", "uprizeos"):
+            # mmo_hotbar & AitherOS rails are for AitherOS Pro ONLY (never Hearth or UprizeOS)
             cfg["modules"]["left_rail"] = False
             cfg["modules"]["right_rail"] = False
             cfg["modules"]["mmo_hotbar"] = False
@@ -5667,6 +6254,7 @@ def apply_ui_shell(
         else:
             cfg["modules"]["left_rail"] = True
             cfg["modules"]["mmo_hotbar"] = True
+            cfg["modules"]["bottom_dock"] = False
             cfg["modules"]["canvas"] = True
         if preset in PRESETS:
             cfg["theme"] = {"preset": preset, **copy.deepcopy(PRESETS[preset])}
@@ -5681,15 +6269,25 @@ def apply_ui_shell(
     apply_theme(
         theme_dict,
         sync_live_file=True,
-        reload_waybar=live,
+        reload_waybar=False,
         theme_dir=theme_dir,
         brand_info=binfo,
         home=h,
         force_reload=live,
+        extra_hypr_keywords=([build_monitor_reserved_keyword(cfg)] if (live and theme_dir is None and shutil.which("hyprctl")) else None),
+        ui_shell=target,
+        write_waybar_css=False,
+        notify_companions=False,
     )
     eff_mode = effective_top_bar_mode(cfg)
-    _sync_waybar_config_with_change(
-        eff_mode, waybar_dir=waybar_dir, src_dir=src_dir, brand_info=binfo
+    _sync_and_reload_waybar(
+        cfg,
+        theme=theme_dict,
+        brand_info=binfo,
+        waybar_dir=waybar_dir,
+        theme_dir=theme_dir,
+        src_dir=src_dir,
+        reload_services=live,
     )
 
     restarted_services: List[str] = []
@@ -5699,41 +6297,14 @@ def apply_ui_shell(
         argv for _name, argv, _log in build_uprize_native_stack_commands(lbin, script_dir=src_dir)
     ] if (open_surface and target == "uprizeos") else []
     if live:
-        cfg_patch: Dict[str, Any] = {
-            "ui_shell": target,
-            "ui_mode": ui_mode,
-            "layout_mode": layout,
-            "modules": dict(cfg["modules"]),
-        }
-        if preset in PRESETS:
-            cfg_patch["theme"] = {"preset": preset, **copy.deepcopy(PRESETS[preset])}
-        _api("POST", "/config", cfg_patch)
-        apply_layout_command(
-            layout,
-            cfg_path=cfg_path,
-            waybar_dir=waybar_dir,
-            theme_dir=theme_dir,
-            src_dir=src_dir,
-            live=True,
-        )
-        # Re-apply theme CSS after layout sync so waybar/gtk/wallpaper/hyprland are guaranteed 100% locked to target shell
-        apply_theme(
-            theme_dict,
-            sync_live_file=True,
-            reload_waybar=True,
-            theme_dir=theme_dir,
-            brand_info=binfo,
-            home=h,
-            force_reload=True,
-        )
-        want_activity_bar = (target == "uprizeos") or bool(cfg.get("activity_verbs_in_aitheros", False))
+        want_activity_bar = (target == "aitheros") and bool(cfg.get("activity_verbs_in_aitheros", False))
         _sync_activity_hotbar_state(want_activity_bar, home=h, lbin=lbin)
         if theme_dir is None and h.resolve() == HOME.resolve():
             _sync_awdive_theme(theme_dict, cfg=cfg, home=h)
         # Dismiss any Zen-mode aitherium.com/os/?mode=overlay window cleanly when entering Hearth/AitherOS/UprizeOS
         if h.resolve() == HOME.resolve():
             _close_web_overlay_windows()
-        restarted_services = _restart_live_theme_surfaces(lbin, ui_shell=target)
+            _close_embed_taskbar_windows()
         use_legacy_cairo = bool(cfg.get("legacy_cairo_canvas", False))
         hearth_bg_bin = lbin / "awnix-hearth-desktop"
         if target == "aitheros":
@@ -5743,31 +6314,25 @@ def apply_ui_shell(
                     if _unit_active("awnix-hearth-desktop.service"):
                         _poke_hearth_desktop("reload")
                     else:
-                        subprocess.run(
-                            ["systemctl", "--user", "start", "awnix-hearth-desktop.service"],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-                        )
-                    _wait_surface_ready("http://127.0.0.1:47942/health", "awnix-hearth-desktop", timeout_s=3.5, settle_s=0.20)
+                        _systemctl_batch("start", ["awnix-hearth-desktop.service"], no_block=True)
+                    _wait_surface_ready("http://127.0.0.1:47942/health", "awnix-hearth-desktop", timeout_s=2.0, settle_s=0.10)
                 stop_u = ["awnix-uprize-desktop.service"]
                 if not use_legacy_cairo and hearth_bg_bin.exists():
                     stop_u.append("awnix-desktop-canvas.service")
-                subprocess.run(
-                    ["systemctl", "--user", "stop", *stop_u],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-                )
-            for stale_pat in ("awnix-uprize-desktop",):
-                spid = _proc_running(stale_pat)
-                if spid:
-                    try:
-                        os.kill(spid, signal.SIGTERM)
-                    except OSError:
-                        pass
+                _systemctl_batch("stop", stop_u, no_block=True)
+                _systemctl_batch("start", ["awnix-stage.service"], no_block=True)
+            _kill_matching_procs(r"awnix-uprize-desktop(?:\s|$)")
             if not use_legacy_cairo and hearth_bg_bin.exists():
                 _poke_hearth_desktop("reload")
+            has_hotbar = (lbin / "awnix-mmo-hotbar").exists()
+            if has_hotbar and not _proc_running(r"awnix-mmo-hotbar(?:\s|$)"):
+                _ensure_spawn([str(lbin / "awnix-mmo-hotbar")], "/tmp/awnix-mmo-hotbar.log")
+            if (lbin / "awnix-shell-mode").exists() and not _proc_running("awnix-shell-mode --left-rail"):
+                _ensure_spawn([str(lbin / "awnix-shell-mode"), "--left-rail"], "/tmp/awnix-shell-left.log")
             if (lbin / "awnix-radial").exists():
-                subprocess.run(
+                subprocess.Popen(
                     [str(lbin / "awnix-radial"), "--set-mode", "power"],
-                    env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                    env=_hypr_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
                 )
             if shutil.which("hyprctl"):
                 for cls_re in (r"class:^chrome-uprize\.aitherium\.com", r"title:^UprizeOS"):
@@ -5777,108 +6342,100 @@ def apply_ui_shell(
                     )
         elif open_surface and target == "hearth":
             # Start-Ready-Then-Retire: ensure Hearth is live & mapped BEFORE stopping UprizeOS!
-            apply_monitor_reserved(True, hotbar_reserves_native=False, bottom_dock_active=False)
             if hearth_bg_bin.exists():
                 if shutil.which("systemctl") and (h / ".config/systemd/user/awnix-hearth-desktop.service").is_file():
                     if _unit_active("awnix-hearth-desktop.service"):
                         if _poke_hearth_desktop("reload") is None:
-                            subprocess.run(
-                                ["systemctl", "--user", "restart", "awnix-hearth-desktop.service"],
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-                            )
+                            _systemctl_batch("restart", ["awnix-hearth-desktop.service"], no_block=True)
                     else:
-                        subprocess.run(
-                            ["systemctl", "--user", "start", "awnix-hearth-desktop.service"],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-                        )
-                    _wait_surface_ready("http://127.0.0.1:47942/health", "awnix-hearth-desktop", timeout_s=3.5, settle_s=0.20)
+                        _systemctl_batch("start", ["awnix-hearth-desktop.service"], no_block=True)
+                    _wait_surface_ready("http://127.0.0.1:47942/health", "awnix-hearth-desktop", timeout_s=2.0, settle_s=0.10)
                 else:
                     subprocess.Popen(
                         [str(hearth_bg_bin)],
                         env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
                     )
-                    _wait_surface_ready("http://127.0.0.1:47942/health", "awnix-hearth-desktop", timeout_s=3.5, settle_s=0.20)
+                    _wait_surface_ready("http://127.0.0.1:47942/health", "awnix-hearth-desktop", timeout_s=2.0, settle_s=0.10)
             if shutil.which("systemctl"):
-                subprocess.run(
+                _systemctl_batch(
+                    "stop",
                     [
-                        "systemctl", "--user", "stop",
                         "awnix-desktop-canvas.service",
                         "awnix-uprize-desktop.service",
                         "awnix-mmo-hotbar.service",
                         "awnix-right-handle.service",
                         "awnix-taskbar-top.service",
+                        "awnix-stage.service",
                     ],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                    no_block=True,
                 )
-                subprocess.run(
-                    ["systemctl", "--user", "daemon-reload"],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-                )
-                subprocess.run(
-                    ["systemctl", "--user", "restart", "awnix-a2ui-host.service"],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-                )
-            for stale_pat in ("awnix-desktop-canvas", "awnix-uprize-desktop", "awnix-mmo-hotbar", "awnix-shell-mode --left-rail", "awnix-shell-mode --right-handle"):
-                spid = _proc_running(stale_pat)
-                if spid:
-                    try:
-                        os.kill(spid, signal.SIGTERM)
-                    except OSError:
-                        pass
+            for stale_pat in (
+                r"awnix-desktop-canvas(?:\s|$)",
+                r"awnix-uprize-desktop(?:\s|$)",
+                r"awnix-mmo-hotbar(?:\s|$)",
+                r"awnix-stage(?:\s|$)",
+                "awnix-shell-mode --left-rail",
+                "awnix-shell-mode --right-handle",
+                "awnix-shell-mode --bottom-dock",
+            ):
+                _kill_matching_procs(stale_pat)
             if (lbin / "awnix-radial").exists():
-                subprocess.run(
+                subprocess.Popen(
                     [str(lbin / "awnix-radial"), "--set-mode", "power"],
-                    env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                    env=_hypr_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
                 )
         elif open_surface and target == "uprizeos":
-            # Start-Ready-Then-Retire: launch UprizeOS + Waybar/Hotbar FIRST, wait until :47940/health & layer mapped, THEN retire Hearth!
+            # Start-Ready-Then-Retire: launch UprizeOS Spatial Desktop (without AitherOS MMO hotbar/rails!)
             if shutil.which("systemctl"):
-                subprocess.run(
-                    ["systemctl", "--user", "daemon-reload"],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-                )
-                subprocess.run(
-                    ["systemctl", "--user", "restart", "awnix-a2ui-host.service"],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-                )
-            native_stack = launch_uprize_native_stack(lbin, script_dir=src_dir)
+                _systemctl_batch("start", ["awnix-a2ui-host.service", "awnix-stage.service"], no_block=True)
+            native_stack = launch_uprize_native_stack(lbin, script_dir=src_dir, include_hotbar=False)
             uprize_bg_bin = lbin / "awnix-uprize-desktop"
             if uprize_bg_bin.exists():
                 if shutil.which("systemctl"):
-                    if _unit_active("awnix-uprize-desktop.service"):
-                        subprocess.run(
-                            ["systemctl", "--user", "restart", "awnix-uprize-desktop.service"],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-                        )
-                    else:
-                        subprocess.run(
-                            ["systemctl", "--user", "start", "awnix-uprize-desktop.service"],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-                        )
+                    if not _unit_active("awnix-uprize-desktop.service"):
+                        _systemctl_batch("start", ["awnix-uprize-desktop.service"], no_block=True)
                 else:
                     subprocess.Popen(
                         [str(uprize_bg_bin)],
                         env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
                     )
-                _wait_surface_ready("http://127.0.0.1:47940/health", "awnix-uprize-desktop", timeout_s=3.5, settle_s=0.20)
+                _wait_surface_ready("http://127.0.0.1:47940/health", "awnix-uprize-desktop", timeout_s=2.0, settle_s=0.10)
             if shutil.which("systemctl"):
-                subprocess.run(
-                    ["systemctl", "--user", "stop", "awnix-desktop-canvas.service", "awnix-hearth-desktop.service"],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                _systemctl_batch(
+                    "stop",
+                    [
+                        "awnix-desktop-canvas.service",
+                        "awnix-hearth-desktop.service",
+                        "awnix-mmo-hotbar.service",
+                        "awnix-right-handle.service",
+                    ],
+                    no_block=True,
                 )
-            for cpat in ("awnix-desktop-canvas --mode uprizeos", "awnix-desktop-canvas", "awnix-hearth-desktop"):
-                stale_canvas = _proc_running(cpat)
-                if stale_canvas:
-                    try:
-                        os.kill(stale_canvas, signal.SIGTERM)
-                    except OSError:
-                        pass
+            for cpat in (
+                r"awnix-desktop-canvas(?:\s|$)",
+                r"awnix-hearth-desktop(?:\s|$)",
+                r"awnix-mmo-hotbar(?:\s|$)",
+                "awnix-shell-mode --left-rail",
+                "awnix-shell-mode --right-handle",
+                "awnix-shell-mode --bottom-dock",
+            ):
+                _kill_matching_procs(cpat)
             if shutil.which("hyprctl"):
                 for cls_re in (r"class:^chrome-uprize\.aitherium\.com",):
                     subprocess.run(
                         ["hyprctl", "dispatch", "closewindow", cls_re],
                         env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
                     )
+        # Notify live supervisor daemon (returns <50ms async ack) so in-memory state stays synced
+        cfg_patch: Dict[str, Any] = {
+            "ui_shell": target,
+            "ui_mode": ui_mode,
+            "layout_mode": layout,
+            "modules": dict(cfg["modules"]),
+        }
+        if preset in PRESETS:
+            cfg_patch["theme"] = {"preset": preset, **copy.deepcopy(PRESETS[preset])}
+        _api("POST", "/config", cfg_patch)
         if shutil.which("notify-send"):
             if target == "uprizeos":
                 title = "▲ UprizeOS · Spatial 3D"

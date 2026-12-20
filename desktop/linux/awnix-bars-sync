@@ -559,6 +559,7 @@ def sync_boot_surfaces(
             stop_units.extend([
                 "awnix-mmo-hotbar.service",
                 "awnix-right-handle.service",
+                "awnix-stage.service",
                 "awnix-desktop-canvas.service",
                 "awnix-uprize-desktop.service",
             ])
@@ -568,12 +569,19 @@ def sync_boot_surfaces(
             stop_units.extend([
                 "awnix-mmo-hotbar.service",
                 "awnix-right-handle.service",
+                "awnix-stage.service",
                 "awnix-desktop-canvas.service",
                 "awnix-uprize-desktop.service",
                 "awnix-hearth-desktop.service",
             ])
         elif is_uprize:
-            stop_units.extend(["awnix-desktop-canvas.service", "awnix-hearth-desktop.service"])
+            # UprizeOS Spatial owns its own dock — NEVER spawn AitherOS MMO hotbar or rails
+            stop_units.extend([
+                "awnix-mmo-hotbar.service",
+                "awnix-right-handle.service",
+                "awnix-desktop-canvas.service",
+                "awnix-hearth-desktop.service",
+            ])
         else:
             # Stage 2 (AitherOS Pro): living cyan seed backdrop replaces legacy Cairo canvas
             stop_units.append("awnix-uprize-desktop.service")
@@ -583,7 +591,7 @@ def sync_boot_surfaces(
                 stop_units.append("awnix-hearth-desktop.service")
 
         subprocess.run(
-            ["systemctl", "--user", "stop", *stop_units],
+            ["systemctl", "--user", "stop", "--no-block", *stop_units],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
@@ -594,61 +602,55 @@ def sync_boot_surfaces(
         subprocess.run(["pkill", "-x", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
     stray_patterns: List[str] = []
-    if is_hearth or is_zen:
+    if is_hearth or is_zen or is_uprize:
         stray_patterns.extend([
             "awnix-mmo-hotbar",
             "awnix-shell-mode --left-rail",
             "awnix-shell-mode --right-handle",
             "awnix-shell-mode --bottom-dock",
         ])
+    if is_hearth or is_zen:
+        stray_patterns.append("awnix-stage")
     if is_uprize or is_zen or not use_living_seed:
         stray_patterns.append("awnix-hearth-desktop")
     if stray_patterns:
         actions["killed_pids"] = _terminate_stray_processes(stray_patterns)
 
-    if is_hearth or is_zen:
+    if is_hearth or is_zen or is_uprize:
         _clear_bottom_reserve()
         actions["cleared_bottom_reserve"] = True
 
     sleep_fn(0.25)
 
     unified_flag = (h / ".config" / "awnix" / "unified-shell").is_file() or os.environ.get("AWKIT_UNIFIED_SHELL") == "1"
+    start_batch: List[str] = []
     if has_systemctl and not unified_flag:
+        start_batch.append("awnix-waybar-top.service")
+
+    if has_systemctl and not is_zen and canvas_enabled:
+        if is_hearth or use_living_seed:
+            start_batch.append("awnix-hearth-desktop.service")
+        elif is_uprize and (h / ".local" / "bin" / "awnix-uprize-desktop").exists():
+            start_batch.append("awnix-uprize-desktop.service")
+
+    if has_systemctl and start_batch:
         subprocess.run(
-            ["systemctl", "--user", "start", "awnix-waybar-top.service"],
+            ["systemctl", "--user", "start", "--no-block", *start_batch],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
         )
-        actions["started_units"].append("awnix-waybar-top.service")
+        actions["started_units"].extend(start_batch)
 
-        if eff_mode == "dual":
-            sleep_fn(0.4)
-            subprocess.run(
-                ["systemctl", "--user", "start", "awnix-taskbar-top.service"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
-            actions["started_units"].append("awnix-taskbar-top.service")
-
-    if has_systemctl and not is_zen and canvas_enabled:
-        if is_hearth or use_living_seed:
-            subprocess.run(
-                ["systemctl", "--user", "start", "awnix-hearth-desktop.service"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
-            actions["started_units"].append("awnix-hearth-desktop.service")
-        elif is_uprize and (h / ".local" / "bin" / "awnix-uprize-desktop").exists():
-            subprocess.run(
-                ["systemctl", "--user", "start", "awnix-uprize-desktop.service"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
-            actions["started_units"].append("awnix-uprize-desktop.service")
+    if has_systemctl and not unified_flag and eff_mode == "dual":
+        sleep_fn(0.4)
+        subprocess.run(
+            ["systemctl", "--user", "start", "--no-block", "awnix-taskbar-top.service"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        actions["started_units"].append("awnix-taskbar-top.service")
 
     if home is None or h.resolve() == Path.home().resolve():
         actions["awdive_theme_synced"] = _sync_awdive_theme_boot(state)
