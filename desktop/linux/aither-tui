@@ -390,8 +390,9 @@ def ensure_config(
             '      - "aither-fusion-sovereign"',
             '      - "aither-fusion-balanced"',
             '      - "aither-fusion-max"',
-            '      - "aitherzeal-35b"',
-            '      - "aitherzeal-35b:ignis"',
+            '      - "aither-fusion-fast"',
+            '      - "aither-fusion-hybrid-deepseek"',
+            '      - "aither-fusion-hybrid-neon"',
             "display:",
             f"  skin: {_yaml_quote(skin)}",
             "plugins:",
@@ -445,7 +446,14 @@ def ensure_config(
                 and "127.0.0.1:10000" in str(endpoint.get("base_url") or "")
                 and bool(endpoint.get("model"))
             )
-            live_10k_models = list(endpoint.get("models") or ([endpoint["model"]] if live_10k else []))
+            _JUNK_LOCAL_ALIASES = frozenset({
+                "aither-vision", "aither-coding", "aither-small", "aither-orchestrator",
+                "deepseek-v4-flash-pool", "default", "aitherbits-4b", "aither-bits-4b",
+                "aitherbits-4b-omni", "aitherzeal-35b-5070", "aither-zeal-35b",
+            })
+            raw_10k_models = list(endpoint.get("models") or ([endpoint["model"]] if live_10k else []))
+            cleaned_10k_models = [m for m in raw_10k_models if str(m).strip().lower() not in _JUNK_LOCAL_ALIASES]
+            live_10k_models = cleaned_10k_models or ([raw_10k_models[0]] if raw_10k_models else [])
             if isinstance(cprovs, list):
                 local_10k_entry = next(
                     (
@@ -463,19 +471,24 @@ def ensure_config(
                         "ssl_verify": False,
                     }
                     if live_10k:
-                        local_entry["model"] = endpoint["model"]
+                        local_entry["model"] = live_10k_models[0]
                         local_entry["models"] = {mid: {} for mid in live_10k_models}
                     cprovs.insert(0, local_entry)
                     changed = True
                 elif live_10k:
                     live_lower = {m.lower() for m in live_10k_models}
+                    primary_10k = live_10k_models[0]
                     cur_entry_m = str(local_10k_entry.get("model") or "").strip()
-                    if cur_entry_m != endpoint["model"] and cur_entry_m.lower() not in live_lower:
-                        local_10k_entry["model"] = endpoint["model"]
+                    if cur_entry_m != primary_10k and cur_entry_m.lower() not in live_lower:
+                        local_10k_entry["model"] = primary_10k
+                        changed = True
+                    if "context_length" in local_10k_entry:
+                        # Never pin a stale hardcoded context_length; let live /v1/models max_model_len govern.
+                        local_10k_entry.pop("context_length", None)
                         changed = True
                     existing_models = local_10k_entry.get("models")
                     if isinstance(existing_models, dict):
-                        if any(str(k).lower() not in live_lower for k in existing_models) or endpoint["model"] not in existing_models:
+                        if any(str(k).lower() not in live_lower for k in existing_models) or primary_10k not in existing_models:
                             local_10k_entry["models"] = {mid: {} for mid in live_10k_models}
                             changed = True
                 has_spark_apex = any(
@@ -491,25 +504,38 @@ def ensure_config(
                         "models": ["aitherapex-552b"],
                     })
                     changed = True
-                has_fusion = any(
-                    isinstance(p, dict) and ("fusion.a30.services" in str(p.get("base_url") or "") or "Copilot Fusion" in str(p.get("name") or ""))
-                    for p in cprovs
+                _CLEAN_FUSION_PRESETS = [
+                    "aither-fusion-sovereign",
+                    "aither-fusion-balanced",
+                    "aither-fusion-max",
+                    "aither-fusion-fast",
+                    "aither-fusion-hybrid-deepseek",
+                    "aither-fusion-hybrid-neon",
+                ]
+                fusion_entry = next(
+                    (
+                        p
+                        for p in cprovs
+                        if isinstance(p, dict) and ("fusion.a30.services" in str(p.get("base_url") or "") or "Copilot Fusion" in str(p.get("name") or ""))
+                    ),
+                    None,
                 )
-                if not has_fusion:
+                if fusion_entry is None:
                     cprovs.append({
                         "name": "Aither Copilot Fusion (Sovereign $0)",
                         "base_url": fusion_url,
                         "api_key": "env:AITHER_AUTH_TOKEN",
                         "ssl_verify": True,
-                        "models": [
-                            "aither-fusion-sovereign",
-                            "aither-fusion-balanced",
-                            "aither-fusion-max",
-                            "aitherzeal-35b",
-                            "aitherzeal-35b:ignis",
-                        ],
+                        "models": list(_CLEAN_FUSION_PRESETS),
                     })
                     changed = True
+                else:
+                    f_models = fusion_entry.get("models")
+                    f_keys = list(f_models.keys()) if isinstance(f_models, dict) else (list(f_models) if isinstance(f_models, list) else [])
+                    if any(str(k).strip().lower() in _JUNK_LOCAL_ALIASES for k in f_keys):
+                        fusion_entry["models"] = list(_CLEAN_FUSION_PRESETS)
+                        fusion_entry["models_discovered"] = False
+                        changed = True
                 # Repair dead Spark :8124 fallback -> live local endpoint model
                 fb = doc.get("fallback_model")
                 if isinstance(fb, dict) and "100.64.0.1:8124" in str(fb.get("base_url") or "") and endpoint.get("live"):
