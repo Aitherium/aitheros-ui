@@ -77,8 +77,6 @@ IGNORED_CLASSES = {
     "chrome-127.0.0.1__embed_taskbar-Default",
     "chrome-hlmfknhcfhjjngckfpacgleffckpmphe__sidepanel.html-Default",
     "chrome-app.aitherium.com__embed_taskbar-Default",
-    "Desk",
-    "desk",
     "awnix-radial",
     "awnix-draw-type",
     "awnix-stage",
@@ -95,6 +93,38 @@ IGNORED_CLASSES = {
     "moonlight",
     "awbeam",
 }
+
+DESK_OVERLAY_TITLES = {
+    "",
+    "aither",
+    "aitheros",
+    "aither spirit",
+    "aither spirit trail",
+    "aither nudge",
+    "aither swarm",
+    "needs you",
+    "ask aither",
+    "aither quick menu",
+    "aither command",
+    "aither pinned fairy",
+    "aither taskbar",
+    "aither taskbar · open",
+}
+
+
+def is_desk_overlay_window(c: Dict[str, Any]) -> bool:
+    """True only for awdesk transparent overlay/fairy/nudge windows — NEVER real Desk apps (AitherShell, Browser, Phone, Console)."""
+    cls = str(c.get("class") or "").strip().lower()
+    if cls != "desk":
+        return False
+    title = str(c.get("title") or "").strip().lower()
+    init_title = str(c.get("initialTitle") or "").strip().lower()
+    for t in (title, init_title):
+        if t and ("aitheros online" in t or t.startswith("aitheros — ")):
+            return True
+    if title in DESK_OVERLAY_TITLES and (init_title in DESK_OVERLAY_TITLES or not init_title):
+        return True
+    return False
 
 APP_GLYPHS: Tuple[Tuple[str, str], ...] = (
     ("antigravity", "✦"),
@@ -580,7 +610,7 @@ def is_stageable_window(c: Dict[str, Any]) -> bool:
     if is_transient_popup(c):
         return False
     cls = str(c.get("class") or "")
-    if is_shell_ignored_class(cls):
+    if is_shell_ignored_class(cls) or is_desk_overlay_window(c):
         return False
     return bool(c.get("address"))
 
@@ -1192,12 +1222,13 @@ def maybe_auto_activate_stage() -> bool:
 
 
 def _is_shell_overlay_chrome(c: Dict[str, Any]) -> bool:
-    """True only for true shell chrome/HUD windows — NOT portals/modals and NOT awbeam/Moonlight."""
+    """True only for true shell chrome/HUD windows — NOT portals/modals, NOT awbeam, and NOT real Desk apps."""
+    if is_desk_overlay_window(c):
+        return True
     cls = str(c.get("class") or "").strip()
     cl = cls.lower()
     return (
         cl in (
-            "desk",
             "awnix-radial",
             "awnix-draw-type",
             "awnix-stage",

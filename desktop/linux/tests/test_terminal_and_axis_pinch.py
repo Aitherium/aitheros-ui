@@ -144,6 +144,52 @@ def test_awnix_terminal_tab_auto_groups_and_preserves_type():
     assert '"awnix-terminal-tab"' in fc
 
 
+def test_real_desk_apps_are_managed_not_ignored_as_fairy_overlays():
+    """Real awdesk apps (AitherShell, Aither Browser, Virtual Phone) MUST tile, appear in Stage Manager,
+    top bar, and z-order — never get crushed by blanket class:Desk fairy overlay rules."""
+    st = _load("awnix_stage_desk_app_test", "awnix-stage")
+    zo = _load("awnix_zorder_desk_app_test", "awnix-win-zorder")
+    ws = _load("awnix_strip_desk_app_test", "awnix-window-strip")
+
+    aithershell = {
+        "address": "0xabc1",
+        "mapped": True,
+        "pinned": False,
+        "floating": False,
+        "workspace": {"id": 1, "name": "1"},
+        "class": "Desk",
+        "initialClass": "Desk",
+        "title": "AitherShell — Shell",
+        "initialTitle": "AitherShell",
+        "size": [1280, 820],
+        "xwayland": True,
+    }
+    fairy = {
+        "address": "0xabc2",
+        "mapped": True,
+        "pinned": False,
+        "floating": True,
+        "workspace": {"id": 1, "name": "1"},
+        "class": "Desk",
+        "initialClass": "Desk",
+        "title": "AitherOS",
+        "initialTitle": "AitherOS",
+        "size": [240, 360],
+        "xwayland": True,
+    }
+
+    assert st.is_stageable_window(aithershell) is True
+    assert st.is_stageable_window(fairy) is False
+    assert zo._is_user_win(aithershell, 1) is True
+    assert zo._is_user_win(fairy, 1) is False
+    assert ws._is_desk_overlay(aithershell) is False
+    assert ws._is_desk_overlay(fairy) is True
+
+    core_conf = (LINUX_DIR / "hypr-conf.d" / "89-awnix-core-apps.conf").read_text(encoding="utf-8")
+    assert "windowrulev2 = tile, class:^(desk|Desk)$, initialTitle:^(AitherShell.*" in core_conf
+    assert "windowrulev2 = tile, class:^(desk|Desk)$, title:^(AitherShell.*" in core_conf
+
+
 def test_multitouch_pinch_tracker_detects_horizontal_and_vertical_3f_pinches_and_super_2f_pinch_wired():
     g = _load("awnix_gestures_mt_axis_test", "awnix-gestures")
 

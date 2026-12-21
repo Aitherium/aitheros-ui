@@ -196,10 +196,14 @@ function openTerminalWindow({ harness = "", cwd = "", attach = "", newTab = fals
 
   const win = new BrowserWindow({
     title: "AitherShell",
-    width: 1120,
-    height: 720,
-    minWidth: 520,
-    minHeight: 340,
+    width: 1280,
+    height: 820,
+    minWidth: 640,
+    minHeight: 420,
+    frame: true,
+    resizable: true,
+    maximizable: true,
+    minimizable: true,
     backgroundColor: "#07090f",
     autoHideMenuBar: true,
     show: true,

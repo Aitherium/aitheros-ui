@@ -140,6 +140,10 @@
     renderStrip();
     const t = tabs.get(id);
     if (t) {
+      if (!DOCK) {
+        const lbl = (t.info && t.info.label) ? String(t.info.label).trim() : "";
+        document.title = lbl && !/^aithershell/i.test(lbl) ? `AitherShell — ${lbl}` : "AitherShell";
+      }
       requestAnimationFrame(() => { fitTab(t); t.term.focus(); });
     }
   }

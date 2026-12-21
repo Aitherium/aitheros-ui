@@ -25,6 +25,7 @@ VISIBLE_SLOTS_COMPACT = 10
 
 IGNORE_TITLES = {
     "Aither",
+    "AitherOS",
     "Aither spirit",
     "Aither spirit trail",
     "Aither taskbar",
@@ -32,11 +33,14 @@ IGNORE_TITLES = {
     "Aither pinned fairy",
     "Aither swarm",
     "Aither nudge",
+    "Needs you",
+    "Ask Aither",
+    "Aither quick menu",
+    "Aither Command",
     "awconnect",
 }
 
 IGNORE_CLASSES = {
-    "desk",
     "awnix-stage",
     "awnix-radial",
     "awnix-palette",
@@ -49,8 +53,24 @@ IGNORE_CLASSES = {
     "xdg-desktop-portal-hyprland",
 }
 
+_DESK_OVERLAY_TITLES_LOW = {t.lower() for t in IGNORE_TITLES} | {""}
+
+
+def _is_desk_overlay(c: Dict[str, Any]) -> bool:
+    """True only for awdesk transparent overlay/fairy windows, NEVER full Desk apps (AitherShell, Browser, Phone, Console)."""
+    if str(c.get("class") or "").strip().lower() != "desk":
+        return False
+    t = str(c.get("title") or "").strip().lower()
+    it = str(c.get("initialTitle") or "").strip().lower()
+    for s in (t, it):
+        if s and ("aitheros online" in s or s.startswith("aitheros — ")):
+            return True
+    return t in _DESK_OVERLAY_TITLES_LOW and (it in _DESK_OVERLAY_TITLES_LOW or not it)
+
+
 ICON_MAP = (
     ("antigravity", "⚡"),
+    ("aithershell", "󰆍"),
     ("aitherone", "󰈙"),
     ("aitherium", "◈"),
     ("chromium", "󰊯"),
@@ -398,6 +418,7 @@ def _docked_clients(clients: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         if (
             c.get("pinned") is True
             or cls_low in IGNORE_CLASSES
+            or _is_desk_overlay(c)
             or title in IGNORE_TITLES
             or cls in IGNORE_TITLES
             or "copilot_sidepanel" in cls_low
@@ -474,7 +495,7 @@ def build_docked_pill_payload(
             continue
         cls = str(c.get("class") or "").strip()
         title = str(c.get("title") or "").strip()
-        if cls.lower() in IGNORE_CLASSES or title in IGNORE_TITLES or cls in IGNORE_TITLES:
+        if cls.lower() in IGNORE_CLASSES or _is_desk_overlay(c) or title in IGNORE_TITLES or cls in IGNORE_TITLES:
             continue
         active_by_ws.setdefault(ws_id, []).append(f"{_icon_for(cls, title)} {_clean_title(cls, title, 16)}")
     active_lines = [
@@ -590,6 +611,7 @@ def _sorted_windows(
         if (
             c.get("pinned") is True
             or cls_low in IGNORE_CLASSES
+            or _is_desk_overlay(c)
             or title in IGNORE_TITLES
             or cls in IGNORE_TITLES
             or "copilot_sidepanel" in cls_low
@@ -760,7 +782,7 @@ def minimize_active_window(
     title = str(aw.get("title") or cls or "Window")
     ws = aw.get("workspace") or {}
     ws_id = int(ws.get("id") or 0)
-    if not addr or cls.lower() in IGNORE_CLASSES or title in IGNORE_TITLES or aw.get("pinned") is True:
+    if not addr or cls.lower() in IGNORE_CLASSES or _is_desk_overlay(aw) or title in IGNORE_TITLES or aw.get("pinned") is True:
         return False
     if ws_id > 0:
         record_minimized_home(addr, ws_id, cls, title, homes_path=homes_path, conf_path=conf_path)

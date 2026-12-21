@@ -13,6 +13,14 @@ fi
 
 export AWDESK_NO_UPDATE=1
 export AWDESK_OBSCURA_URL="${AWDESK_OBSCURA_URL:-http://127.0.0.1:3000}"
+# Unify awdesk onto the canonical :8362 adk-harness daemon whenever it is live so
+# AitherShell desktop tabs, awcopilot browser tabs, /shell, and /context/live share ONE daemon
+# (prevents /etc/profile.d/awnix-user-ports.sh :10002 from splitting sessions & context bus).
+if [ -n "${AWDESK_HARNESS_URL:-}" ]; then
+    export AITHER_HARNESS_URL="$AWDESK_HARNESS_URL"
+elif command -v curl >/dev/null 2>&1 && curl -sf --max-time 0.4 http://127.0.0.1:8362/health >/dev/null 2>&1; then
+    export AITHER_HARNESS_URL="http://127.0.0.1:8362"
+fi
 if [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/awnix/unified-shell" ]; then
     export AWKIT_UNIFIED_SHELL="${AWKIT_UNIFIED_SHELL:-1}"
 else
