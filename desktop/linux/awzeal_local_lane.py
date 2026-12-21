@@ -449,10 +449,48 @@ def detect_gguf_arch(gguf_path: pathlib.Path) -> str:
     return ""
 
 
+SUPPORTED_GPU_ARCHS = ("qwen4exp", "mistral3", "qwen35", "qwen3")
+
+
+def _parse_positive_int(raw: Optional[str]) -> Optional[int]:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    try:
+        val = int(text)
+    except ValueError:
+        return None
+    return val if val >= 1 else None
+
+
+def _probe_gpu_vram_mib() -> int:
+    """Return total GPU VRAM in MiB via nvidia-smi (0 if unavailable)."""
+    env_vram = os.environ.get("AWZEAL_GPU_VRAM_MIB", "").strip()
+    if env_vram.isdigit():
+        return int(env_vram)
+    try:
+        r = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            return int(float(r.stdout.strip().splitlines()[0].strip()))
+    except Exception:
+        pass
+    return 0
+
+
 def _auto_mmproj_for_gguf(gguf_path: pathlib.Path, arch: str) -> Optional[pathlib.Path]:
     """Return a matching mmproj GGUF alongside ``gguf_path`` when applicable."""
+    if os.environ.get("AWZEAL_NO_MMPROJ", "").strip().lower() in {"1", "true", "yes", "on"}:
+        return None
     env_mm = os.environ.get("AWZEAL_GPU_MMPROJ", "").strip()
     if env_mm:
+        if env_mm.lower() in {"none", "off", "0", "false", "disabled"}:
+            return None
         p = pathlib.Path(env_mm).expanduser()
         return p if p.is_file() else None
     name_l = gguf_path.name.lower()
@@ -496,6 +534,20 @@ def build_gpu_dispatch_cmd(
     eff_kv = (kv_quant or os.environ.get("AWZEAL_GPU_KV_QUANT") or "tq2").strip()
     eff_port = str(port or os.environ.get("AWNIX_MODEL_PORT") or "10000").strip()
     arch = detect_gguf_arch(model_path)
+    if not arch and "aithergale" in model_path.name.lower():
+        arch = "nemochonk"
+    if arch and arch not in SUPPORTED_GPU_ARCHS:
+        supported_list = ", ".join(SUPPORTED_GPU_ARCHS)
+        detail = (
+            " (AitherGale-95B requires 32-40+ GiB VRAM/RAM and nemochonk SSM runtime support)"
+            if arch == "nemochonk"
+            else ""
+        )
+        raise ValueError(
+            f"Unsupported GGUF architecture '{arch}' for {model_path.name}{detail}. "
+            f"Supported local GPU architectures: {supported_list}. "
+            "Try aitherzeal-35b-128e (1M) or aitherzeal-35b-orchestrator (256K)."
+        )
     mmproj_path = _auto_mmproj_for_gguf(model_path, arch)
 
     if arch == "qwen4exp":
@@ -524,6 +576,28 @@ def build_gpu_dispatch_cmd(
             dyn_dir / "out-bonsai/libawzeal_qwen4_v2.so",
         )
         max_ctx = "1048576" if eff_ctx.lower() in {"", "auto"} else eff_ctx
+        # On 12 GiB GPUs (e.g. RTX 5070 laptop), 256E weights (8.81 GiB) are ~3.3 GiB larger
+        # than 128E (5.49 GiB). Use 1 active slot + 0.45 GiB headroom so 256E maximizes TQ2
+        # VRAM KV (~384K with Q8 mmproj, ~602K text-only), while 128E keeps 2 slots + full 1M.
+        vram_mib = _probe_gpu_vram_mib()
+        try:
+            file_gib = model_path.stat().st_size / (1024**3)
+        except OSError:
+            file_gib = 0.0
+        is_256e_tight_vram = (
+            0 < vram_mib <= 13500
+            and ("128e" not in model_path.name.lower())
+            and (file_gib >= 21.0 or "256e" in model_path.name.lower() or "v2.1" in model_path.name.lower())
+        )
+        env_slots = _parse_positive_int(os.environ.get("AWZEAL_GPU_SLOTS"))
+        if env_slots is None:
+            env_slots = _parse_positive_int(os.environ.get("AWZEAL_MAX_SLOTS"))
+        n_slots = str(env_slots if env_slots is not None else (1 if is_256e_tight_vram else 2))
+        headroom_gib = os.environ.get("AWZEAL_VRAM_HEADROOM_GIB", "").strip() or (
+            "0.45" if is_256e_tight_vram else "0.65"
+        )
+        if is_256e_tight_vram:
+            os.environ.setdefault("AWZEAL_PKV_MAX_ENTRIES", "2")
         cmd = [
             "/usr/bin/python3", "-u", str(serve_q4),
             "--gguf", str(model_path),
@@ -532,12 +606,12 @@ def build_gpu_dispatch_cmd(
             "--host", "127.0.0.1",
             "--port", eff_port,
             "--max-ctx", max_ctx,
-            "--n-slots", "2",
+            "--n-slots", n_slots,
             "--max-pages", "16384",
             "--kv-quant", eff_kv,
             "--ple-mode", "ssd-lru",
             "--ple-cache-mb", "2048",
-            "--vram-headroom-gib", "0.65",
+            "--vram-headroom-gib", headroom_gib,
         ]
         if mmproj_path is not None:
             cmd.extend(["--mmproj", str(mmproj_path)])
@@ -586,6 +660,9 @@ def build_gpu_dispatch_cmd(
     wm_dir = home / ".local/state/awnix/awzeal-gpu/worldmodel"
     edits_dir.mkdir(parents=True, exist_ok=True)
     wm_dir.mkdir(parents=True, exist_ok=True)
+    bonsai_slots = _parse_positive_int(os.environ.get("AWZEAL_GPU_SLOTS"))
+    if bonsai_slots is None:
+        bonsai_slots = _parse_positive_int(os.environ.get("AWZEAL_MAX_SLOTS"))
     cmd = [
         "/usr/bin/python3", "-u", str(serve_py),
         "--lib", cpu_lib,
@@ -598,7 +675,7 @@ def build_gpu_dispatch_cmd(
         "--ctx", eff_ctx,
         "--kv-quant", eff_kv,
         "--arena-mb", "0",
-        "--slots", "1",
+        "--slots", str(bonsai_slots if bonsai_slots is not None else 1),
         "--threads", "6",
         "--no-backchannel-prewarm",
         "--edits-dir", str(edits_dir),
@@ -741,7 +818,11 @@ def serve_gpu() -> int:
     ctx = str(os.environ.get("AWZEAL_GPU_CTX") or "auto").strip()
     kv_quant = (os.environ.get("AWZEAL_GPU_KV_QUANT") or "tq2").strip()
     port = str(os.environ.get("AWNIX_MODEL_PORT") or "10000").strip()
-    cmd = build_gpu_dispatch_cmd(model_path, alias=alias, ctx=ctx, kv_quant=kv_quant, port=port)
+    try:
+        cmd = build_gpu_dispatch_cmd(model_path, alias=alias, ctx=ctx, kv_quant=kv_quant, port=port)
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        print(f"awzeal_local_lane: {exc}", file=sys.stderr)
+        return 2
     engine = "awzeal-qwen4-v2" if "awzeal_qwen4_v2_serve.py" in str(cmd[2]) else "awzeal-core"
     sync_system_active_model(
         model_path, alias, engine=engine, ctx=ctx, kv_quant=kv_quant, backend="cuda", port=port

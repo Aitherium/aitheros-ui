@@ -7,6 +7,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -417,4 +418,167 @@ def test_gpu_model_units_and_omni_conflicts_include_local_gpu_and_loyal_6gb() ->
         "awzeal-loyal-6gb-5070.service",
     ):
         assert unit in conflicts_line, f"{unit} missing from omni Conflicts=: {conflicts_line}"
+
+
+# ── 6. build_gpu_dispatch_cmd(): unsupported-arch fail-fast, AWZEAL_MAX_SLOTS, AWZEAL_NO_MMPROJ ─
+
+
+def _write_minimal_gguf(path: Path, arch: str) -> Path:
+    """Write a minimal GGUF v3 header containing general.architecture=<arch>."""
+    key = b"general.architecture"
+    val = arch.encode("utf-8")
+    payload = (
+        b"GGUF"
+        + struct.pack("<IQQ", 3, 0, 1)
+        + struct.pack("<Q", len(key))
+        + key
+        + struct.pack("<IQ", 8, len(val))
+        + val
+    )
+    path.write_bytes(payload)
+    return path
+
+
+def _flag_value(cmd: list[str], flag: str) -> str:
+    idx = cmd.index(flag)
+    return cmd[idx + 1]
+
+
+def test_build_gpu_dispatch_cmd_fails_fast_on_unsupported_arch_and_dispatches_supported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    model_dir = tmp_path / "models"
+    model_dir.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AITHER_HOME", str(tmp_path / ".aither"))
+    monkeypatch.setenv("AWZEAL_MODEL_DIR", str(model_dir))
+    monkeypatch.setenv("AWZEAL_GPU_VRAM_MIB", "12231")
+    monkeypatch.delenv("AWZEAL_MAX_SLOTS", raising=False)
+    monkeypatch.delenv("AWZEAL_GPU_SLOTS", raising=False)
+    monkeypatch.delenv("AWZEAL_NO_MMPROJ", raising=False)
+    monkeypatch.delenv("AWZEAL_GPU_MMPROJ", raising=False)
+
+    lane_mod = _load_mod("awzeal_local_lane_arch_test", LANE_SCRIPT)
+
+    # 1. nemochonk (AitherGale-95B) fails fast with actionable ValueError
+    gale = _write_minimal_gguf(model_dir / "AitherGale-95B-MixedV3.gguf", "nemochonk")
+    with pytest.raises(ValueError) as exc_info:
+        lane_mod.build_gpu_dispatch_cmd(gale, alias="aithergale-95b-mixedv3")
+    msg = str(exc_info.value)
+    assert "nemochonk" in msg
+    for supported in ("qwen4exp", "mistral3", "qwen35", "qwen3"):
+        assert supported in msg
+    assert "aitherzeal-35b-128e" in msg
+    assert "aitherzeal-35b-orchestrator" in msg
+
+    # 2. Other unsupported GGUF architectures (e.g. llama) also fail fast instead of hitting awzeal_serve.py
+    llama = _write_minimal_gguf(model_dir / "Some-Llama-8B.gguf", "llama")
+    with pytest.raises(ValueError) as exc_llama:
+        lane_mod.build_gpu_dispatch_cmd(llama, alias="some-llama-8b")
+    assert "llama" in str(exc_llama.value)
+    assert "qwen4exp" in str(exc_llama.value)
+    assert "aitherzeal-35b-128e" in str(exc_llama.value)
+
+    # 3. serve_gpu() / main(["serve-gpu"]) prints error to stderr and returns exit code 2 (RestartPreventExitStatus=2)
+    monkeypatch.setenv("AWZEAL_GPU_MODEL", str(gale))
+    monkeypatch.setenv("AWZEAL_GPU_ALIAS", "aithergale-95b-mixedv3")
+    rc = lane_mod.main(["serve-gpu"])
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "nemochonk" in captured.err
+    assert "aitherzeal-35b-128e" in captured.err
+    assert not (tmp_path / ".config" / "awnix" / "model-lane.json").exists()
+
+    # 4. All 4 supported architectures dispatch to the right server
+    q4 = _write_minimal_gguf(model_dir / "AitherZeal-35B-v2-128E-PTQ1_0-MoTE.gguf", "qwen4exp")
+    cmd_q4 = lane_mod.build_gpu_dispatch_cmd(q4, alias="aitherzeal-35b-128e")
+    assert cmd_q4[2].endswith("awzeal_qwen4_v2_serve.py")
+
+    for arch, fname in (
+        ("mistral3", "AitherCore-8B-Hadamard-Mixed.gguf"),
+        ("qwen35", "AitherBits-4B-v3-Hadamard-PTQ2_A32.gguf"),
+        ("qwen3", "Bonsai-4B-Qwen3.gguf"),
+    ):
+        gguf = _write_minimal_gguf(model_dir / fname, arch)
+        cmd = lane_mod.build_gpu_dispatch_cmd(gguf, alias=gguf.stem.lower())
+        assert cmd[2].endswith("awzeal_serve.py"), f"{arch} should dispatch to awzeal_serve.py"
+
+
+def test_build_gpu_dispatch_cmd_honors_awzeal_max_slots_and_no_mmproj(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model_dir = tmp_path / "models"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    q4_128e = _write_minimal_gguf(model_dir / "AitherZeal-35B-v2-128E-PTQ1_0-MoTE.gguf", "qwen4exp")
+    q4_256e = _write_minimal_gguf(model_dir / "AitherZeal-35B-v2-256E-PTQ1_0-MoTE.gguf", "qwen4exp")
+    q4_mmproj = model_dir / "mmproj-Qwen4-35B-A3B-Q8_0.gguf"
+    q4_mmproj.write_bytes(b"GGUF-mmproj")
+    q35_4b = _write_minimal_gguf(model_dir / "AitherBits-4B-v3-Hadamard-PTQ2_A32.gguf", "qwen35")
+    q35_mmproj = model_dir / "Ternary-Bonsai-2-4B-mmproj-Q8_0.gguf"
+    q35_mmproj.write_bytes(b"GGUF-4b-mmproj")
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AITHER_HOME", str(tmp_path / ".aither"))
+    monkeypatch.setenv("AWZEAL_MODEL_DIR", str(model_dir))
+    monkeypatch.setenv("AWZEAL_GPU_VRAM_MIB", "12231")
+    monkeypatch.delenv("AWZEAL_MAX_SLOTS", raising=False)
+    monkeypatch.delenv("AWZEAL_GPU_SLOTS", raising=False)
+    monkeypatch.delenv("AWZEAL_NO_MMPROJ", raising=False)
+    monkeypatch.delenv("AWZEAL_GPU_MMPROJ", raising=False)
+    monkeypatch.delenv("AWZEAL_VRAM_HEADROOM_GIB", raising=False)
+
+    lane_mod = _load_mod("awzeal_local_lane_slots_test", LANE_SCRIPT)
+
+    # 1. Default when AWZEAL_MAX_SLOTS is unset: 128E -> 2 slots + mmproj attached
+    cmd_default = lane_mod.build_gpu_dispatch_cmd(q4_128e, alias="aitherzeal-35b-128e")
+    assert _flag_value(cmd_default, "--n-slots") == "2"
+    assert "--mmproj" in cmd_default
+    assert _flag_value(cmd_default, "--mmproj") == str(q4_mmproj)
+
+    # 2. AWZEAL_MAX_SLOTS=1 (from awzeal-local-gpu.service) -> --n-slots 1
+    monkeypatch.setenv("AWZEAL_MAX_SLOTS", "1")
+    cmd_slot1 = lane_mod.build_gpu_dispatch_cmd(q4_128e, alias="aitherzeal-35b-128e")
+    assert _flag_value(cmd_slot1, "--n-slots") == "1"
+
+    # 3. Larger valid positive integer AWZEAL_MAX_SLOTS=4 -> --n-slots 4
+    monkeypatch.setenv("AWZEAL_MAX_SLOTS", "4")
+    cmd_slot4 = lane_mod.build_gpu_dispatch_cmd(q4_128e, alias="aitherzeal-35b-128e")
+    assert _flag_value(cmd_slot4, "--n-slots") == "4"
+
+    # 4. Invalid AWZEAL_MAX_SLOTS values (0, negative, non-numeric) safely fall back to default 2
+    for bad in ("0", "-1", "abc", ""):
+        monkeypatch.setenv("AWZEAL_MAX_SLOTS", bad)
+        cmd_bad = lane_mod.build_gpu_dispatch_cmd(q4_128e, alias="aitherzeal-35b-128e")
+        assert _flag_value(cmd_bad, "--n-slots") == "2", f"bad AWZEAL_MAX_SLOTS={bad!r} should fall back to 2"
+
+    # 5. AWZEAL_GPU_SLOTS overrides AWZEAL_MAX_SLOTS when valid; invalid falls through to AWZEAL_MAX_SLOTS
+    monkeypatch.setenv("AWZEAL_MAX_SLOTS", "1")
+    monkeypatch.setenv("AWZEAL_GPU_SLOTS", "3")
+    assert _flag_value(lane_mod.build_gpu_dispatch_cmd(q4_128e), "--n-slots") == "3"
+    monkeypatch.setenv("AWZEAL_GPU_SLOTS", "0")
+    assert _flag_value(lane_mod.build_gpu_dispatch_cmd(q4_128e), "--n-slots") == "1"
+    monkeypatch.delenv("AWZEAL_GPU_SLOTS", raising=False)
+
+    # 6. 256E tight-VRAM auto-tune on 12 GiB GPU defaults to 1 slot + 0.45 GiB headroom when unset
+    monkeypatch.delenv("AWZEAL_MAX_SLOTS", raising=False)
+    cmd_256e = lane_mod.build_gpu_dispatch_cmd(q4_256e, alias="aitherzeal-35b-orchestrator")
+    assert _flag_value(cmd_256e, "--n-slots") == "1"
+    assert _flag_value(cmd_256e, "--vram-headroom-gib") == "0.45"
+    assert "--mmproj" in cmd_256e
+
+    # 7. AWZEAL_NO_MMPROJ=1 skips --mmproj cleanly on both qwen4exp (256E max KV) and qwen35 (4B omni)
+    monkeypatch.setenv("AWZEAL_NO_MMPROJ", "1")
+    cmd_256e_nomm = lane_mod.build_gpu_dispatch_cmd(q4_256e, alias="aitherzeal-35b-orchestrator")
+    assert "--mmproj" not in cmd_256e_nomm
+    cmd_4b_nomm = lane_mod.build_gpu_dispatch_cmd(q35_4b, alias="aitherbits-4b-v3-omni")
+    assert "--mmproj" not in cmd_4b_nomm
+
+    # 8. AWZEAL_NO_MMPROJ=0 re-enables auto mmproj; AWZEAL_GPU_MMPROJ=none also disables it
+    monkeypatch.setenv("AWZEAL_NO_MMPROJ", "0")
+    assert "--mmproj" in lane_mod.build_gpu_dispatch_cmd(q4_256e, alias="aitherzeal-35b-orchestrator")
+    assert _flag_value(lane_mod.build_gpu_dispatch_cmd(q35_4b), "--mmproj") == str(q35_mmproj)
+    monkeypatch.setenv("AWZEAL_GPU_MMPROJ", "none")
+    assert "--mmproj" not in lane_mod.build_gpu_dispatch_cmd(q4_256e, alias="aitherzeal-35b-orchestrator")
+
 
