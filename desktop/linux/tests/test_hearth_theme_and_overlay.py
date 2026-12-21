@@ -1179,3 +1179,13 @@ def test_memory_pressure_guard_relief_and_hearth_cpu_limits(tmp_path: Path):
     hj_txt = (HEARTH_WEB_DIR / "hearth.js").read_text(encoding="utf-8")
     assert "isAnimationPaused" in hj_txt
     assert "scheduleNextFrame" in hj_txt
+
+
+def test_tk_decision_card_floats_compactly_in_corner() -> None:
+    """Tk AitherOS Decision Card popups must NEVER tile full-screen on Hyprland."""
+    conf = CORE_APPS_CONF.read_text(encoding="utf-8")
+    assert "windowrulev2 = float, class:^(Tk|tk)$, title:^(AitherOS · .*)$" in conf
+    assert "windowrulev2 = size 660 640, class:^(Tk|tk)$, title:^(AitherOS · .*)$" in conf
+    assert "windowrulev2 = maxsize 680 740, class:^(Tk|tk)$, title:^(AitherOS · .*)$" in conf
+    assert "windowrulev2 = move 100%-w-20 56, class:^(Tk|tk)$, title:^(AitherOS · .*)$" in conf
+    assert "windowrulev2 = float, class:^(Tk|tk)$, initialTitle:^(AitherOS · .*)$" in conf
