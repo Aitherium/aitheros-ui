@@ -181,3 +181,12 @@ test("withFocus: attaches the session-focus record by session id, skips missing/
   assert.equal(focusFor("..\\escape", root), null);
   assert.equal(focusFor("a\\b", root), null);
 });
+
+test("resolveDaemonUrl: defaults to canonical :8362 even when bootc sets AITHER_HARNESS_URL=:10002", () => {
+  const { resolveDaemonUrl } = require("./sessions-client.cjs");
+  assert.equal(resolveDaemonUrl({}), "http://127.0.0.1:8362");
+  assert.equal(resolveDaemonUrl({ AITHER_HARNESS_URL: "http://127.0.0.1:10002" }), "http://127.0.0.1:8362");
+  assert.equal(resolveDaemonUrl({ AITHER_HARNESS_URL: "http://127.0.0.1:9999/" }), "http://127.0.0.1:9999");
+  assert.equal(resolveDaemonUrl({ AWDESK_HARNESS_URL: "http://127.0.0.1:8444/", AITHER_HARNESS_URL: "http://127.0.0.1:10002" }), "http://127.0.0.1:8444");
+  assert.equal(resolveDaemonUrl({ AITHER_HARNESS_URL: "http://127.0.0.1:10002", AWDESK_ALLOW_LEGACY_10002: "1" }), "http://127.0.0.1:10002");
+});

@@ -3341,6 +3341,17 @@ def _ensure_headless_awdesk_bridge() -> bool:
     env["AWDESK_DISABLE_CARD_TOASTS"] = "1"
     env["AWDESK_DISABLE_TRAY"] = "1"
     env["AWKIT_UNIFIED_SHELL"] = "0"
+    # Always target canonical :8362 (adk-harness.service) when live, overriding any inherited
+    # bootc session AITHER_HARNESS_URL=http://127.0.0.1:10002 so AitherShell, Sessions, and
+    # the Live Context Bar share the exact same daemon as awcopilot and awsh.
+    try:
+        import socket as _sock
+        with _sock.create_connection(("127.0.0.1", 8362), timeout=0.15):
+            env["AITHER_HARNESS_URL"] = "http://127.0.0.1:8362"
+            env["AWDESK_HARNESS_URL"] = "http://127.0.0.1:8362"
+            env["AWNIX_HARNESS_PORT"] = "8362"
+    except OSError:
+        pass
     launch_cmd = [str(desk_bin), f"--ozone-platform={env.get('AWDESK_OZONE_PLATFORM', 'x11')}", "--background"]
     if shutil.which("systemd-run"):
         # Place awdesk in its own transient user scope so restarting aither-desktop.service

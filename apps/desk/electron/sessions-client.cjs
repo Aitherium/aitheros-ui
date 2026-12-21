@@ -25,7 +25,17 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
-const DAEMON = process.env.AITHER_HARNESS_URL || "http://127.0.0.1:8362";
+function resolveDaemonUrl(env = process.env) {
+  const explicit = String((env && env.AWDESK_HARNESS_URL) || "").trim().replace(/\/+$/, "");
+  if (explicit) return explicit;
+  const raw = String((env && env.AITHER_HARNESS_URL) || "").trim().replace(/\/+$/, "");
+  // Never let bootc's legacy read-only :10002 unit hijack awdesk away from canonical :8362
+  // (adk-harness.service, which serves /context/live, /shell, and shared awcopilot sessions).
+  if (raw && (!/:10002$/.test(raw) || (env && env.AWDESK_ALLOW_LEGACY_10002 === "1"))) return raw;
+  return "http://127.0.0.1:8362";
+}
+
+const DAEMON = resolveDaemonUrl();
 
 function harnessToken() {
   if (process.env.AITHER_HARNESS_TOKEN) return process.env.AITHER_HARNESS_TOKEN.trim();
@@ -287,4 +297,4 @@ function sessionsBrief(result, { max = 15 } = {}) {
   );
 }
 
-module.exports = { listSessions, tailTranscript, harnessToken, sessionsBrief, focusFor, withFocus, withFocusAsync, withActions, VERBS, DAEMON };
+module.exports = { listSessions, tailTranscript, harnessToken, sessionsBrief, focusFor, withFocus, withFocusAsync, withActions, VERBS, DAEMON, resolveDaemonUrl };

@@ -88,3 +88,23 @@ def test_clamp_stacked_positions_fixes_electron_min_size_drift(monkeypatch):
     mod._clamp_stacked_positions({"0x2": (22, 76)}, wx=8, wy=76, ww=1904, wh=1056)
     assert fixups == ["dispatch movewindowpixel exact 22 76,address:0x2"]
 
+
+def test_open_browser_launches_aitherbrowser_with_awcopilot_and_default_profile(tmp_path: Path):
+    ob = _load("awnix-open-browser")
+    ext_dir = tmp_path / ".local/share/awconnect-awnix"
+    ext_dir.mkdir(parents=True)
+    (ext_dir / "manifest.json").write_text('{"name":"awcopilot"}', encoding="utf-8")
+
+    cmd = ob.build_browser_launch_cmd(["--new-window"], exe="chromium-browser", home=tmp_path, env={})
+    assert cmd[0] == "chromium-browser"
+    assert "--ozone-platform=wayland" in cmd
+    assert "--force-dark-mode" in cmd
+    assert "--profile-directory=Default" in cmd
+    assert f"--load-extension={ext_dir}" in cmd
+    assert "--new-window" in cmd
+
+    # Explicit non-Chromium browser bypasses Chromium-specific flags
+    custom_cmd = ob.build_browser_launch_cmd(["https://example.com"], exe="chuzz-gui", home=tmp_path, env={})
+    assert custom_cmd == ["chuzz-gui", "https://example.com"]
+
+

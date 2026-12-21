@@ -145,3 +145,46 @@ def test_hotbar_reserves_exclusive_zone_never_negative():
     assert 'ls.set_exclusive_zone(win, exclusive_zone_for_edge("bottom"))' in src
     assert "ls.set_exclusive_zone(win, exclusive_zone_for_edge(e))" in src
 
+
+def test_adaptive_apps_layer_excludes_keyboard_keys_and_migrates_legacy_slots():
+    m = _load_hotbar_mod()
+    cfg = _sample_cfg()
+    cfg["input2"] = [
+        {"key": "F2", "icon": "u", "label": "Up", "cmd": "~/.local/bin/awnix-touch-keys key Up", "match": ""},
+        {"key": "F5", "icon": "s", "label": "Space", "cmd": "~/.local/bin/awnix-touch-keys key space", "match": ""},
+    ]
+    t0 = 1_700_000_000.0
+    usage = {
+        "slot_space": {"count": 500.0, "last_ts": t0 - 10.0, "label": "Space"},
+        "slot_up": {"count": 400.0, "last_ts": t0 - 10.0, "label": "Up"},
+    }
+    ranked = m._rank_adaptive_layer1(cfg, usage, adaptive_mode=True, now=t0)
+    labels = [it["label"] for it in ranked]
+    assert "Space" not in labels and "Up" not in labels
+
+    # Stale persisted Web·AGY, foot, and bare chromium-browser slots migrate cleanly
+    s_web = {"key": "F2", "label": "Web·AGY", "cmd": "chromium-browser", "match": "chromium-browser", "pinned": True}
+    assert m._normalize_slot_cmd(s_web) is True
+    assert s_web["cmd"] == "~/.local/bin/awdesk terminal --awsh"
+    assert s_web["match"] == "aithershell"
+    assert "pinned" not in s_web
+
+    s_term = {"key": "F1", "label": "Terminal", "cmd": "foot", "match": "foot"}
+    assert m._normalize_slot_cmd(s_term) is True
+    assert s_term["cmd"] == "~/.local/bin/awdesk terminal"
+    assert s_term["match"] == "aithershell"
+
+    s_br = {"key": "F4", "label": "Browser", "cmd": "chromium-browser", "match": "chromium-browser"}
+    assert m._normalize_slot_cmd(s_br) is True
+    assert s_br["cmd"] == "~/.local/bin/awnix-open-browser"
+
+
+def test_hotbar_desk_overlay_filter_keeps_aithershell_and_hides_fairy():
+    m = _load_hotbar_mod()
+    assert m._is_desk_overlay_window({"class": "Desk", "title": "AitherOS", "workspace": {"name": "special:desk-nudge-muted"}}) is True
+    assert m._is_desk_overlay_window({"class": "Desk", "title": "Aither", "workspace": {"name": "1"}}) is True
+    assert m._is_desk_overlay_window({"class": "Desk", "title": "AitherShell — Terminal", "workspace": {"name": "1"}}) is False
+    assert m._is_desk_overlay_window({"class": "Desk", "title": "Aither Virtual Phone", "workspace": {"name": "1"}}) is False
+    assert m._short_label("Desk", "AitherShell — Terminal") == "AitherShell"
+
+

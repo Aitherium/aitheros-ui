@@ -108,11 +108,79 @@ def build_focus_batch_cmds(
     return cmds
 
 
-def _browser_bin() -> str:
+def _browser_bin(env: Optional[Dict[str, str]] = None) -> str:
+    e = env if env is not None else os.environ
+    explicit = str(e.get("AWNIX_BROWSER") or "").strip()
+    if explicit and Path(explicit).name not in ("awnix-browser", "awnix-open-browser") and shutil.which(explicit):
+        return explicit
     for b in ("chromium-browser", "chromium", "google-chrome"):
         if shutil.which(b):
             return b
     return "chromium-browser"
+
+
+def _resolve_awcopilot_ext_dir(
+    home: Optional[Path] = None,
+    env: Optional[Dict[str, str]] = None,
+) -> Optional[Path]:
+    """Resolve the live unpacked awcopilot/awconnect extension directory (manifest.json present)."""
+    e = env if env is not None else os.environ
+    h = home if home is not None else Path.home()
+    cands: List[Path] = []
+    env_dir = str(e.get("AWNIX_AWCONNECT_DIR") or "").strip()
+    if env_dir:
+        cands.append(Path(env_dir).expanduser())
+    cands.extend([
+        h / ".local/share/awconnect-awnix",
+        h / ".aither/awcopilot/current",
+        h / ".local/share/awconnect",
+        Path("/usr/share/awnix/awconnect"),
+    ])
+    for cand in cands:
+        try:
+            if (cand / "manifest.json").is_file():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def build_browser_launch_cmd(
+    extra_args: Optional[List[str]] = None,
+    *,
+    exe: Optional[str] = None,
+    ext_dir: Optional[Path] = None,
+    profile: str = "Default",
+    home: Optional[Path] = None,
+    env: Optional[Dict[str, str]] = None,
+) -> List[str]:
+    """Build the AitherBrowser launch command (Chromium Wayland + dark mode + Default profile + awcopilot).
+
+    Never spawns bare unconfigured Chromium or triggers the 'Who's using Chromium?' profile picker.
+    Respects an explicit non-Chromium $AWNIX_BROWSER if configured.
+    """
+    bin_name = exe or _browser_bin(env=env)
+    args = list(extra_args or [])
+    base = Path(bin_name).name.lower()
+    if base not in NORMAL_BROWSER_CLASSES:
+        return [bin_name, *args]
+    resolved_ext = ext_dir if ext_dir is not None else _resolve_awcopilot_ext_dir(home=home, env=env)
+    cmd = [
+        bin_name,
+        "--ozone-platform=wayland",
+        "--disable-features=WaylandLinuxDrmSyncobj,LocalNetworkAccessChecks",
+        "--enable-features=UseOzonePlatform,WebUIDarkMode",
+        "--force-dark-mode",
+        "--password-store=basic",
+        "--no-first-run",
+        "--no-default-browser-check",
+    ]
+    if profile:
+        cmd.append(f"--profile-directory={profile}")
+    if resolved_ext is not None:
+        cmd.append(f"--load-extension={resolved_ext}")
+    cmd.extend(args)
+    return cmd
 
 
 def _detached_cmd(cmd: List[str]) -> List[str]:
@@ -163,15 +231,15 @@ def main(argv: List[str]) -> int:
     exe = _browser_bin()
     if "--new-window" in argv:
         dismiss_active_special_workspace()
-        _spawn([exe, "--ozone-platform=wayland", "--new-window"])
+        _spawn(build_browser_launch_cmd(["--new-window"], exe=exe))
         return 0
     if "--incognito" in argv:
         dismiss_active_special_workspace()
-        _spawn([exe, "--ozone-platform=wayland", "--incognito"])
+        _spawn(build_browser_launch_cmd(["--incognito"], exe=exe))
         return 0
     if "--new-tab" in argv:
         dismiss_active_special_workspace()
-        _spawn([exe, "--ozone-platform=wayland", "--new-tab", "chrome://newtab"])
+        _spawn(build_browser_launch_cmd(["--new-tab", "chrome://newtab"], exe=exe))
         return 0
 
     clients = _hypr_json(["clients"]) or []
@@ -190,7 +258,7 @@ def main(argv: List[str]) -> int:
         return 0
 
     dismiss_active_special_workspace()
-    _spawn([exe, "--ozone-platform=wayland", "--new-window"])
+    _spawn(build_browser_launch_cmd(["--new-window"], exe=exe))
     return 0
 
 
