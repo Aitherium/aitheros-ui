@@ -3622,9 +3622,9 @@ _MEM_GUARD_LIMITS: Dict[str, Tuple[str, str]] = {
     "aitheros-addon-voice-cloner.service": ("1024M", "2048M"),
     "aitheros-addon-eusyra-relay.service": ("1024M", "2048M"),
     "awzeal-sana-local.service": ("1536M", "2560M"),
-    "aither-world-model.service": ("768M", "1280M"),
+    "aither-world-model.service": ("1280M", "2048M"),
     "aither-worldmodel-v2-fast.service": ("768M", "1280M"),
-    "aither-standby-github-runner.service": ("1024M", "2048M"),
+    "aither-standby-github-runner.service": ("2048M", "3072M"),
     "aither-shop-backend-standby.service": ("512M", "1024M"),
     "aither-shop-frontend-standby.service": ("512M", "1024M"),
     "aither-plutus-mirror.service": ("512M", "1024M"),
@@ -3719,12 +3719,14 @@ def get_memory_pressure_status(
         hard_triggers.append(f"mem_available={mem_avail_pct:.1f}%<8%")
     elif mem_avail_pct < 15.0:
         soft_triggers.append(f"mem_available={mem_avail_pct:.1f}%<15%")
-    if zram_used_pct >= 85.0:
+    if zram_used_pct >= 85.0 and mem_avail_pct < 15.0:
         hard_triggers.append(f"zram={zram_used_pct:.1f}%>=85%")
     elif zram_used_pct >= 70.0:
         soft_triggers.append(f"zram={zram_used_pct:.1f}%>=70%")
-    if psi_full_avg10 >= 15.0:
+    if psi_full_avg10 >= 15.0 and (mem_avail_pct < 15.0 or psi_full_avg60 >= 25.0):
         hard_triggers.append(f"psi_full_avg10={psi_full_avg10:.1f}%>=15%")
+    elif psi_full_avg10 >= 15.0:
+        soft_triggers.append(f"psi_full_avg10={psi_full_avg10:.1f}%>=15%")
     if psi_some_avg10 >= 25.0:
         soft_triggers.append(f"psi_some_avg10={psi_some_avg10:.1f}%>=25%")
 

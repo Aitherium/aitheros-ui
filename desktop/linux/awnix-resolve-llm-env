@@ -13,12 +13,13 @@ DISPLAY_MODEL=""
 OFFLINE="0"
 LOCAL_HAS_VISION="0"
 
-# 1. LOCAL FIRST: probe 127.0.0.1:10000/health and /v1/models
+# 1. LOCAL FIRST (GPU): probe 127.0.0.1:10000/health and /v1/models
 LOCAL_INFO="$(python3 - << 'PY' 2>/dev/null || true
 import json, urllib.request
 model = ""
 vision = "0"
 ok = "0"
+is_cpu = "0"
 try:
     with urllib.request.urlopen("http://127.0.0.1:10000/health", timeout=1.5) as r:
         d = json.loads(r.read().decode("utf-8", errors="replace"))
@@ -28,6 +29,10 @@ try:
         ef = (d.get("scheduler") or {}).get("engine_features") or {}
         if d.get("vision") or d.get("mmproj") or d.get("mmproj_ready") or ef.get("vision_ready"):
             vision = "1"
+        backend = str((d.get("aitherkvcache") or {}).get("backend") or "").strip().lower()
+        engine = str(d.get("engine") or "").strip().lower()
+        if backend == "cpu" or engine == "awzeal-bonsai-c":
+            is_cpu = "1"
 except Exception:
     pass
 if not model:
@@ -40,13 +45,14 @@ if not model:
             model = str(data[0].get("id") or "").strip()
     except Exception:
         pass
-print(f"{ok}|{model}|{vision}")
+print(f"{ok}|{model}|{vision}|{is_cpu}")
 PY
 )"
 
 LOCAL_OK="$(printf '%s' "$LOCAL_INFO" | cut -d'|' -f1)"
 LOCAL_MODEL="$(printf '%s' "$LOCAL_INFO" | cut -d'|' -f2)"
 LOCAL_HAS_VISION="$(printf '%s' "$LOCAL_INFO" | cut -d'|' -f3)"
+LOCAL_IS_CPU="$(printf '%s' "$LOCAL_INFO" | cut -d'|' -f4)"
 
 probe_remote_model() {
   python3 - "$1" << 'PY' 2>/dev/null || true
@@ -75,7 +81,8 @@ except Exception:
 PY
 }
 
-if [ "$LOCAL_OK" = "1" ]; then
+EXTRA_LINES=""
+if [ "$LOCAL_OK" = "1" ] && [ "$LOCAL_IS_CPU" = "0" ]; then
   LLM_URL="http://127.0.0.1:10000/v1"
   LLM_BASE="http://127.0.0.1:10000/v1"
   LOCAL_URL="http://127.0.0.1:10000"
@@ -95,6 +102,15 @@ elif REMOTE_SPARK_MODEL="$(probe_remote_model http://100.64.0.1:8124)" && [ -n "
   LOCAL_URL="http://100.64.0.1:8124"
   LLM_MODEL="$REMOTE_SPARK_MODEL"
   DISPLAY_MODEL="$REMOTE_SPARK_MODEL"
+  OFFLINE="0"
+  EXTRA_LINES="AITHER_APEX_LLM_URL=http://100.64.0.1:8131/v1
+AITHER_EMBED_URL=http://100.64.0.1:8229/v1"
+elif [ "$LOCAL_OK" = "1" ]; then
+  LLM_URL="http://127.0.0.1:10000/v1"
+  LLM_BASE="http://127.0.0.1:10000/v1"
+  LOCAL_URL="http://127.0.0.1:10000"
+  LLM_MODEL="${LOCAL_MODEL}"
+  DISPLAY_MODEL="${LOCAL_MODEL}"
   OFFLINE="0"
 else
   LLM_URL="http://127.0.0.1:10000/v1"
@@ -129,6 +145,10 @@ AITHER_LOCAL_LLM_URL=${LOCAL_URL}
 AITHER_OFFLINE=${OFFLINE}
 ${EMBED_LINES}
 INNER
+
+if [ -n "$EXTRA_LINES" ]; then
+  printf '%s\n' "$EXTRA_LINES" >> "$OUT"
+fi
 
 if [ -n "$LLM_MODEL" ]; then
   cat >> "$OUT" << INNER
