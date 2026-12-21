@@ -242,10 +242,10 @@ def test_topbar_aitherium_workspace_pill_unified_schema_and_popup_clamping():
             "modules": {"left_rail": False, "mmo_hotbar": False},
         }), encoding="utf-8")
 
-        # 1. Default unauthenticated standalone top-bar pill shows "◫ On This PC ▾"
-        #    (zero cloud/tenant leakage for strangers), while left-rail brand remains "Aither".
+        # 1. Default unauthenticated standalone top-bar pill reflects active OS mode ("✦ Zen ▾" in Zen)
+        #    with workspace="On This PC" (zero cloud/tenant leakage for strangers), while left-rail brand remains "Aither".
         pill0 = shell_mod.workspace_pill_payload(cfg_path=cfg_p, home=home)
-        assert pill0["text"] == "◫ On This PC ▾"
+        assert pill0["text"] == "✦ Zen ▾"
         assert pill0["workspace"] == "On This PC"
         assert pill0["oidc_issuer"] == ""
         assert pill0["standalone"] is True
@@ -270,7 +270,7 @@ def test_topbar_aitherium_workspace_pill_unified_schema_and_popup_clamping():
         assert cfg_after["brand"] == "GargBot"
 
         pill_garg = shell_mod.workspace_pill_payload(cfg_path=cfg_p, home=home)
-        assert pill_garg["text"] == "◫ GargBot ▾"
+        assert pill_garg["text"] == "✦ GargBot ▾"
         assert pill_garg["class"] == "garg"
 
         # 3. Mission Control server reads the same unified workspace + oidc_issuer and mirrors back to Aitherium
@@ -281,7 +281,16 @@ def test_topbar_aitherium_workspace_pill_unified_schema_and_popup_clamping():
         assert mc_back["slug"] == "aitherium"
         assert not (home / ".aither/desk-tenant.json").exists()
         assert json.loads(cfg_p.read_text(encoding="utf-8"))["layout_mode"] == "zen"
-        assert shell_mod.workspace_pill_payload(cfg_path=cfg_p, home=home)["text"] == "◫ Aitherium ▾"
+        pill_back = shell_mod.workspace_pill_payload(cfg_path=cfg_p, home=home)
+        assert pill_back["text"] == "✦ Zen ▾"
+        assert pill_back["workspace"] == "Aitherium"
+
+        # 3b. Notifications & Decisions dropdown source/text formatters never leak raw Python dicts or runaway floats
+        src_lbl = shell_mod._format_decision_source({"source": {"agent": "copilot-fusion", "host": "awnix0", "pid": 0}})
+        assert src_lbl == "copilot-fusion · awnix0"
+        assert "{" not in src_lbl
+        cleaned = shell_mod._clean_decision_text("Approve openai (~$10000000000000000109790636294404554174049) now")
+        assert "~est. cost" in cleaned and "100000000000" not in cleaned
 
         # 4. auth.json profiles surface in list_available_workspaces()
         (home / ".aither/auth.json").write_text(json.dumps({

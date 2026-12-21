@@ -171,7 +171,7 @@ PROGRESSION_STAGES: Dict[str, Dict[str, Any]] = {
         "id": "hearth",
         "ui_shell": "hearth",
         "glyph": "✿",
-        "label": "Hearth",
+        "label": "HomeOS",
         "role": "Home",
         "tagline": "Home · Start with a seed",
         "description": "Empty warm OLED seed canvas that grows only what you ask",
@@ -2379,8 +2379,9 @@ def _sync_waybar_config_with_change(
     fname = "waybar-unified.jsonc" if top_bar_mode == "single" else "waybar.jsonc"
     candidates = [
         (src_dir / fname) if src_dir else None,
-        SCRIPT_DIR / fname,
+        HOME / ".local/share/awnix" / fname,
         wb_dir / fname,
+        SCRIPT_DIR / fname,
         HOME / ".local/bin" / fname,
         Path("/usr/share/awnix/desktop") / fname,
     ]
@@ -3324,6 +3325,7 @@ def _ensure_headless_awdesk_bridge() -> bool:
     _wa_e, _wf_e = _desk_display_prefs()
     env["AWDESK_DISABLE_ORB"] = "0" if _wf_e else "1"
     env["AWDESK_DISABLE_CARD_TOASTS"] = "1"
+    env["AWDESK_DISABLE_TRAY"] = "1"
     env["AWKIT_UNIFIED_SHELL"] = "0"
     launch_cmd = [str(desk_bin), f"--ozone-platform={env.get('AWDESK_OZONE_PLATFORM', 'x11')}", "--background"]
     if shutil.which("systemd-run"):
@@ -4985,7 +4987,10 @@ def create_daemon_server(
                                 theme_changed = True
                     save_config(state["config"], eff_cfg_path)
                     watch_mtimes[eff_cfg_path] = eff_cfg_path.stat().st_mtime
-                    gen = _schedule_apply_locked(
+                    if DARKGLASS_LIVE_JSON.is_file():
+                        watch_mtimes[DARKGLASS_LIVE_JSON] = DARKGLASS_LIVE_JSON.stat().st_mtime
+                    skip_reload = bool(data.get("skip_reload", False))
+                    gen = 0 if skip_reload else _schedule_apply_locked(
                         apply_theme_flag=(theme_changed or ui_shell_changed),
                         sync_live_file=(theme_changed or ui_shell_changed),
                         apply_topbar=(topbar_changed or ui_shell_changed or layout_changed),
@@ -4998,7 +5003,7 @@ def create_daemon_server(
                         "config": copy.deepcopy(state["config"]),
                         "modules": copy.deepcopy(state["modules"]),
                         "apply_gen": gen,
-                        "queued": True,
+                        "queued": not skip_reload,
                     }).encode()
                 elif path == "/stage":
                     cur_sh = str(state["config"].get("ui_shell") or "aitheros")
@@ -5332,6 +5337,7 @@ def apply_layout_command(
     src_dir: Optional[Path] = None,
     home: Optional[Path] = None,
     live: bool = True,
+    sync_daemon: bool = True,
 ) -> Dict[str, Any]:
     """Switch between Zen (minimal) and Command (desktop) preserving active theme."""
     norm = target_layout.strip().lower()
@@ -5394,9 +5400,8 @@ def apply_layout_command(
             if wb_changed:
                 subprocess.run(["systemctl", "--user", "restart", "awnix-waybar-top.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             else:
-                subprocess.run(["systemctl", "--user", "start", "awnix-waybar-top.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                if css_changed:
-                    subprocess.run(["pkill", "-SIGUSR2", "-x", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                # Waybar reloads style.css live on SIGUSR2 (~20ms, zero top-bar teardown)
+                _reload_waybar_smooth(force_restart=False)
         if zen:
             if shutil.which("systemctl"):
                 subprocess.run(
@@ -5490,9 +5495,10 @@ def apply_layout_command(
                 if shutil.which("notify-send"):
                     subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "1800", "-h", "string:x-canonical-private-synchronous:layout-theme", "◫ Command Cockpit", "Left sidebar + MMO hotbar restored"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-        res = _api("POST", "/config", {"layout_mode": target, "modules": cfg["modules"]})
-        if res is None:
-            apply_theme(resolve_theme_dict(cfg), sync_live_file=False)
+        if sync_daemon:
+            res = _api("POST", "/config", {"layout_mode": target, "modules": cfg["modules"]})
+            if res is None:
+                apply_theme(resolve_theme_dict(cfg), sync_live_file=False)
         if theme_dir is None and (eff_home is None or eff_home.resolve() == HOME.resolve()):
             _sync_awdive_theme(resolve_theme_dict(cfg), cfg=cfg, home=eff_home)
         subprocess.run(["pkill", "-RTMIN+11", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -5943,41 +5949,72 @@ def apply_overlay_command(
     return {"ok": False, "error": f"unknown overlay action: {act}"}
 
 
+def _reload_waybar_smooth(*, force_restart: bool = False) -> None:
+    """Live-reload Waybar CSS via SIGUSR2 (~20ms, zero bar teardown/flicker) instead of full systemd restart."""
+    if not shutil.which("systemctl"):
+        return
+    if _unit_active("awnix-waybar-top.service"):
+        if force_restart:
+            subprocess.run(
+                ["systemctl", "--user", "--no-block", "restart", "awnix-waybar-top.service"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+        else:
+            subprocess.run(
+                ["systemctl", "--user", "kill", "-s", "USR2", "awnix-waybar-top.service"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+    else:
+        subprocess.run(
+            ["systemctl", "--user", "--no-block", "start", "awnix-waybar-top.service"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        )
+
+
 def _restart_live_theme_surfaces(lbin: Path, *, ui_shell: str = "aitheros") -> List[str]:
-    """Restart persistent GTK4/Waybar/FX shell daemons in batched --no-block calls so a theme switch is instant."""
+    """Smoothly refresh theme surfaces: Waybar via SIGUSR2 (zero flicker), background overlays async (--no-block), Stage Manager untouched."""
     restarted: List[str] = []
     sh = str(ui_shell or "aitheros").strip().lower()
     is_hearth = sh in ("hearth", "family", "seed", "aither-hearth")
     is_uprize = sh in ("uprizeos", "uprize", "activity", "spatial")
     if shutil.which("systemctl"):
+        # 1. Waybar: instant SIGUSR2 CSS live-reload (never tears down the top bar or jumps windows)
+        _reload_waybar_smooth(force_restart=False)
+        restarted.append("awnix-waybar-top.service")
+
+        # 2. Batched non-blocking stops/restarts for popups & shell-isolated units (Stage Manager untouched in non-Hearth)
         units = [
-            "awnix-waybar-top.service",
             "awnix-control-center.service",
             "awnix-palette.service",
             "awnix-radial.service",
             "awnix-right-handle.service",
-            "awnix-stage.service",
             "awnix-desktop-canvas.service",
-            "awnix-window-fx.service",
         ]
         active_map = _batch_units_active(units)
-        to_stop: List[str] = ["awnix-desktop-canvas.service"]
-        to_restart: List[str] = []
+        to_stop: List[str] = []
+        if active_map.get("awnix-desktop-canvas.service"):
+            to_stop.append("awnix-desktop-canvas.service")
         if is_hearth:
             to_stop.extend(["awnix-mmo-hotbar.service", "awnix-right-handle.service", "awnix-taskbar-top.service", "awnix-uprize-desktop.service", "awnix-stage.service"])
         elif is_uprize:
             to_stop.extend(["awnix-mmo-hotbar.service", "awnix-right-handle.service", "awnix-hearth-desktop.service"])
         stop_set = set(to_stop)
-        for unit in units:
+        bg_restart: List[str] = []
+        for unit in (
+            "awnix-control-center.service",
+            "awnix-palette.service",
+            "awnix-radial.service",
+            "awnix-right-handle.service",
+        ):
             if unit in stop_set:
                 continue
-            if active_map.get(unit) or unit in ("awnix-waybar-top.service", "awnix-radial.service"):
-                to_restart.append(unit)
+            if active_map.get(unit):
+                bg_restart.append(unit)
         if to_stop:
             _systemctl_batch("stop", to_stop, no_block=True)
-        if to_restart:
-            _systemctl_batch("restart", to_restart, no_block=True)
-            restarted.extend(to_restart)
+        if bg_restart:
+            _systemctl_batch("restart", bg_restart, no_block=True)
+            restarted.extend(bg_restart)
     # Suppress AitherOS MMO hotbar & rails in Hearth AND UprizeOS
     if is_hearth or is_uprize:
         kill_pats = [
@@ -5999,11 +6036,12 @@ def _restart_live_theme_surfaces(lbin: Path, *, ui_shell: str = "aitheros") -> L
     ):
         if pat == "awnix-shell-mode --right-handle" and "awnix-right-handle.service" in restarted:
             continue
-        if _kill_matching_procs(pat):
-            time.sleep(0.08)
-            if Path(argv[0]).is_file():
-                _ensure_spawn(argv, log_p)
-                restarted.append(pat)
+        pid = _proc_running(pat)
+        # All three bars/rails watch darkglass-live.json and hot-reload GTK4 CSS live in <10ms:
+        # only spawn if missing so mode transitions have ZERO teardown/respawn flicker!
+        if not pid and Path(argv[0]).is_file():
+            _ensure_spawn(argv, log_p)
+            restarted.append(pat)
     return restarted
 
 
@@ -6063,7 +6101,7 @@ def build_awdive_theme_payload(
             kicker_brand = "ZEN"
         kicker_glyph = "✦"
     elif ui_shell == "hearth":
-        brand_name = "✿ Hearth"
+        brand_name = "✿ HomeOS"
         kicker_brand = "HEARTH"
         kicker_glyph = "✿"
     elif ui_shell == "uprizeos":
@@ -6432,16 +6470,17 @@ def apply_ui_shell(
             "ui_mode": ui_mode,
             "layout_mode": layout,
             "modules": dict(cfg["modules"]),
+            "skip_reload": True,
         }
         if preset in PRESETS:
             cfg_patch["theme"] = {"preset": preset, **copy.deepcopy(PRESETS[preset])}
-        _api("POST", "/config", cfg_patch)
+        threading.Thread(target=_api, args=("POST", "/config", cfg_patch), daemon=True).start()
         if shutil.which("notify-send"):
             if target == "uprizeos":
                 title = "▲ UprizeOS · Spatial 3D"
                 body = "Grown into UprizeOS 3D BeadSpace, Globe, emerald glass & Activity Rings"
             elif target == "hearth":
-                title = "✿ Hearth · Home Seed"
+                title = "✿ HomeOS · Hearth Seed"
                 body = "Warm OLED seed canvas — grows only what you ask, 100% local"
             else:
                 title = "◈ AitherOS · Pro Expanded"
@@ -6791,6 +6830,19 @@ def main(argv: List[str]) -> int:
     p_bk.add_argument("--fallback", default="", help="Optional fallback backend id")
     p_bk.add_argument("--probe", action="store_true", help="Probe backend reachability when listing")
     p_bk.add_argument("--dry-run", action="store_true", help="Preview switch without mutating config")
+    p_mc = sub.add_parser("mesh", help="Inspect, configure, or reconcile the AitherMesh node controller (Tailscale rejoin, RPC pool, failover standby)")
+    p_mc.add_argument("action", nargs="?", default="status", choices=["status", "set", "reconcile"])
+    p_mc.add_argument("--enabled", choices=["on", "off"], default=None, help="Enable or disable automated mesh reconciliation")
+    p_mc.add_argument("--auto-rejoin", choices=["on", "off"], default=None, help="Auto-run tailscale up when Headscale becomes reachable again")
+    p_mc.add_argument("--rpc", choices=["auto", "on", "off"], default=None, help="Multi-node llama.cpp RPC pool (:50054) mode")
+    p_mc.add_argument("--standby", choices=["auto", "force_on", "off"], default=None, help="Failover standby 5-service stack mode (mail :8205 is never touched)")
+    p_mc.add_argument("--primary-peers", default=None, help="Comma-separated primary mesh peer IPs/hostnames (e.g. 100.64.0.1,100.64.0.2)")
+    p_mc.add_argument("--headscale", default=None, help="Headscale coordination URL (default https://hs.aitherium.com)")
+    p_mc.add_argument("--grace", type=int, default=None, help="Anti-flap grace seconds before shedding standby after primary returns")
+    p_mc.add_argument("--vram-ceiling", type=int, default=None, help="GPU VRAM percent ceiling above which auto RPC pool yields")
+    p_mc.add_argument("--interval", type=int, default=None, help="Background reconcile interval in seconds (10..600)")
+    p_mc.add_argument("--reconcile", action="store_true", help="Run an immediate reconcile pass after saving policy")
+    p_mc.add_argument("--dry-run", action="store_true", help="Preview reconcile actions without changing services")
     args = ap.parse_args(argv)
 
     if args.cmd == "daemon":
@@ -7017,6 +7069,64 @@ def main(argv: List[str]) -> int:
                 st = _bk_mod.list_backends(probe=False)
                 tgt = str((st or {}).get("active_backend_id") or "awzeal-local")
             res = _bk_mod.probe_backend(tgt)
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
+    if args.cmd == "mesh":
+        _mc_mod = None
+        for _cand in (
+            Path(__file__).resolve().parent / "awnix_mesh_controller.py",
+            HOME / ".local/bin/awnix_mesh_controller.py",
+            HOME / ".local/share/awnix/awnix_mesh_controller.py",
+            Path("/usr/share/awnix/desktop/awnix_mesh_controller.py"),
+        ):
+            if _cand.is_file():
+                try:
+                    import importlib.util as _ilu
+                    _sp = _ilu.spec_from_file_location("awnix_mesh_controller", str(_cand))
+                    if _sp and _sp.loader:
+                        _m = _ilu.module_from_spec(_sp)
+                        _sp.loader.exec_module(_m)
+                        _mc_mod = _m
+                        break
+                except Exception:
+                    continue
+        if _mc_mod is None:
+            print(json.dumps({"ok": False, "error": "awnix_mesh_controller_unavailable"}, indent=2))
+            return 1
+        act = str(args.action or "status").strip().lower()
+        if act == "status":
+            res = _mc_mod.get_controller_status()
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
+        if act == "reconcile":
+            res = _mc_mod.reconcile_mesh_controller(dry_run=bool(getattr(args, "dry_run", False)))
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
+        if act == "set":
+            upd: Dict[str, Any] = {}
+            if getattr(args, "enabled", None) is not None:
+                upd["enabled"] = args.enabled == "on"
+            if getattr(args, "auto_rejoin", None) is not None:
+                upd["tailscale_auto_rejoin"] = args.auto_rejoin == "on"
+            if getattr(args, "rpc", None) is not None:
+                upd["rpc_pool_mode"] = args.rpc
+            if getattr(args, "standby", None) is not None:
+                upd["standby_failover_mode"] = args.standby
+            if getattr(args, "primary_peers", None) is not None:
+                upd["primary_peers"] = args.primary_peers
+            if getattr(args, "headscale", None) is not None:
+                upd["headscale_url"] = args.headscale
+            if getattr(args, "grace", None) is not None:
+                upd["standby_return_grace_s"] = int(args.grace)
+            if getattr(args, "vram_ceiling", None) is not None:
+                upd["rpc_max_vram_pct"] = int(args.vram_ceiling)
+            if getattr(args, "interval", None) is not None:
+                upd["reconcile_interval_s"] = int(args.interval)
+            pol = _mc_mod.save_policy(upd)
+            if getattr(args, "reconcile", False):
+                res = _mc_mod.reconcile_mesh_controller(dry_run=bool(getattr(args, "dry_run", False)))
+            else:
+                res = {"ok": True, "policy_path": str(_mc_mod.policy_path()), "policy": pol}
             print(json.dumps(res, indent=2))
             return 0 if res.get("ok") else 1
     if args.cmd in ("enable", "disable"):

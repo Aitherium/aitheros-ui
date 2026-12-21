@@ -913,7 +913,7 @@ def collect_hearth_snapshot(models_dir: Optional[Path] = None, *, force: bool = 
 SHELL_PROFILES: Dict[str, Dict[str, Any]] = {
     "hearth": {
         "stage": "hearth",
-        "label": "Hearth",
+        "label": "HomeOS",
         "tier": "Home",
         "subtitle": "Start with a seed",
         "bottom_pad": 0,
@@ -3105,7 +3105,9 @@ def _init_layershell_bottom(win: Any, top_margin: int, bottom_margin: int) -> No
     LayerShell.set_layer(win, LayerShell.Layer.BOTTOM)
     # -1 ignores Waybar/bar exclusive zones so Hearth extends 100% edge-to-edge (0, 0, W, H)!
     LayerShell.set_exclusive_zone(win, -1)
-    LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND)
+    # Start NONE so Layer.BOTTOM never steals XWayland/app keyboard focus under Hyprland follow_mouse=2;
+    # click-on-desktop temporarily enables ON_DEMAND and occlusion/focus-leave immediately drops back to NONE.
+    LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.NONE)
     for edge in (LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM, LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT):
         LayerShell.set_anchor(win, edge, True)
     if top_margin > 0:
@@ -3384,6 +3386,38 @@ if _WEBKIT_AVAILABLE:
             webview.connect("web-process-terminated", _on_terminated)
             # Suppress WebKit's bare browser context menu; hearth.js renders the full desktop context menu.
             webview.connect("context-menu", lambda *_a: True)
+
+            # Dynamic LayerShell keyboard focus: NONE by default so XWayland/Wayland apps NEVER lose
+            # keyboard input on click under follow_mouse=2; only grant ON_DEMAND when clicking directly
+            # on the desktop itself, and immediately drop back to NONE on focus-leave.
+            if LayerShell is not None:
+                _kb_click = Gtk.GestureClick()
+                _kb_click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+                _kb_click.connect(
+                    "pressed",
+                    lambda *_a: LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND),
+                )
+                webview.add_controller(_kb_click)
+                _ctx_click = Gtk.GestureClick()
+                _ctx_click.set_button(3)
+                _ctx_click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+                def _on_rclick(_g: Any, _n: int, rx: float, ry: float) -> None:
+                    LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND)
+                    try:
+                        webview.evaluate_javascript(
+                            f"window.__hearthOpenCtxMenu && window.__hearthOpenCtxMenu({int(rx)}, {int(ry)});",
+                            -1, None, None, None, None, None,
+                        )
+                    except Exception:
+                        pass
+                _ctx_click.connect("pressed", _on_rclick)
+                webview.add_controller(_ctx_click)
+                _kb_focus = Gtk.EventControllerFocus()
+                _kb_focus.connect(
+                    "leave",
+                    lambda *_a: LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.NONE),
+                )
+                win.add_controller(_kb_focus)
 
             win.set_child(webview)
             self.win = win
@@ -4014,16 +4048,31 @@ if _GTK_AVAILABLE:
             canvas.set_vexpand(True)
             self.canvas = canvas
 
-            def _get_bg_surface(w: int, h: int) -> Any:
-                if self._bg_cache_surface is not None and self._bg_cache_size == (w, h):
+            self._active_profile: Dict[str, Any] = load_active_shell_profile()
+            self._bg_cache_stage: str = ""
+            self._profile_tick: int = 0
+
+            def _get_bg_surface(w: int, h: int, stage: str) -> Any:
+                if self._bg_cache_surface is not None and self._bg_cache_size == (w, h) and self._bg_cache_stage == stage:
                     return self._bg_cache_surface
                 surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, max(1, w), max(1, h))
                 bcr = cairo.Context(surf)
                 pat = cairo.RadialGradient(w * 0.50, h * 0.47, 12.0, w * 0.50, h * 0.48, max(w, h) * 0.64)
-                pat.add_color_stop_rgba(0.0, 0.082, 0.048, 0.032, 1.0)
-                pat.add_color_stop_rgba(0.32, 0.036, 0.023, 0.017, 1.0)
-                pat.add_color_stop_rgba(0.70, 0.016, 0.012, 0.010, 1.0)
-                pat.add_color_stop_rgba(1.0, 0.008, 0.006, 0.006, 1.0)
+                if stage == "aitheros":
+                    pat.add_color_stop_rgba(0.0, 0.035, 0.094, 0.149, 1.0)
+                    pat.add_color_stop_rgba(0.32, 0.024, 0.047, 0.078, 1.0)
+                    pat.add_color_stop_rgba(0.70, 0.020, 0.031, 0.059, 1.0)
+                    pat.add_color_stop_rgba(1.0, 0.020, 0.027, 0.047, 1.0)
+                elif stage == "uprizeos":
+                    pat.add_color_stop_rgba(0.0, 0.031, 0.118, 0.110, 1.0)
+                    pat.add_color_stop_rgba(0.35, 0.020, 0.051, 0.063, 1.0)
+                    pat.add_color_stop_rgba(0.72, 0.016, 0.027, 0.039, 1.0)
+                    pat.add_color_stop_rgba(1.0, 0.012, 0.018, 0.028, 1.0)
+                else:
+                    pat.add_color_stop_rgba(0.0, 0.082, 0.048, 0.032, 1.0)
+                    pat.add_color_stop_rgba(0.32, 0.036, 0.023, 0.017, 1.0)
+                    pat.add_color_stop_rgba(0.70, 0.016, 0.012, 0.010, 1.0)
+                    pat.add_color_stop_rgba(1.0, 0.008, 0.006, 0.006, 1.0)
                 bcr.set_source(pat)
                 bcr.rectangle(0, 0, w, h)
                 bcr.fill()
@@ -4031,21 +4080,90 @@ if _GTK_AVAILABLE:
                 step = 34
                 cx_g, cy_g = w * 0.50, h * 0.48
                 max_d = max(1.0, math.hypot(cx_g, cy_g))
+                dot_rgb = (0.0, 0.88, 1.0) if stage == "aitheros" else ((0.20, 0.83, 0.60) if stage == "uprizeos" else (0.96, 0.72, 0.46))
                 for gx in range(17, w, step):
                     dx = gx - cx_g
                     for gy in range(17, h, step):
                         dist = math.hypot(dx, gy - cy_g) / max_d
-                        alpha = max(0.015, 0.085 * ((1.0 - min(1.0, dist)) ** 1.6))
-                        bcr.set_source_rgba(0.96, 0.72, 0.46, alpha)
-                        bcr.arc(gx, gy, 0.95, 0, math.tau)
+                        alpha = max(0.012, 0.075 * ((1.0 - min(1.0, dist)) ** 1.6))
+                        bcr.set_source_rgba(dot_rgb[0], dot_rgb[1], dot_rgb[2], alpha)
+                        bcr.arc(gx, gy, 0.9, 0, math.tau)
+                        bcr.fill()
+                if stage in ("aitheros", "uprizeos"):
+                    for si in range(72):
+                        sx = ((si * 197 + 41) % max(1, w))
+                        sy = ((si * 131 + 29) % max(1, h))
+                        sr = 0.7 + (si % 3) * 0.45
+                        if stage == "aitheros":
+                            scol = (0.96, 0.45, 0.71, 0.42) if si % 3 == 0 else (0.40, 0.94, 1.0, 0.48)
+                        else:
+                            scol = (0.55, 0.36, 0.96, 0.44) if si % 3 == 0 else (0.20, 0.83, 0.60, 0.48)
+                        bcr.set_source_rgba(*scol)
+                        bcr.arc(sx, sy, sr, 0, math.tau)
                         bcr.fill()
                 self._bg_cache_surface = surf
                 self._bg_cache_size = (w, h)
+                self._bg_cache_stage = stage
                 return surf
 
+            def _draw_cairo_flame(cr: Any, fx: float, fy: float, t: float, mode: str) -> None:
+                """Multi-layer animated flame in Cairo (HomeOS warm hearth vs AitherOS electric cyan-blue + neon pink)."""
+                is_aither = (mode == "aitheros")
+                flick1 = math.sin(t * 5.2) * 3.8 + math.cos(t * 8.4) * 1.6
+                flick2 = math.cos(t * 6.3 + 0.9) * 2.8
+                breath = 1.0 + 0.06 * math.sin(t * 3.8)
+                # Outer aura
+                aura = cairo.RadialGradient(fx, fy - 12.0, 2.0, fx, fy - 12.0, 74.0 * breath)
+                if is_aither:
+                    aura.add_color_stop_rgba(0.0, 0.96, 0.45, 0.71, 0.42)
+                    aura.add_color_stop_rgba(0.45, 0.0, 0.89, 1.0, 0.22)
+                    aura.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.0)
+                else:
+                    aura.add_color_stop_rgba(0.0, 1.0, 0.82, 0.36, 0.44)
+                    aura.add_color_stop_rgba(0.45, 0.95, 0.48, 0.24, 0.20)
+                    aura.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.0)
+                cr.set_source(aura)
+                cr.arc(fx, fy - 12.0, 74.0 * breath, 0, math.tau)
+                cr.fill()
+
+                def _tongue(scale: float, sway: float, h_px: float, w_px: float, stops: list) -> None:
+                    cr.save()
+                    cr.translate(fx, fy + 16.0)
+                    cr.scale(scale * breath, scale * breath)
+                    cr.move_to(0.0, 0.0)
+                    cr.curve_to(-w_px, -h_px * 0.16, -w_px * 0.82 + sway * 0.4, -h_px * 0.62, sway, -h_px)
+                    cr.curve_to(w_px * 0.82 + sway * 0.4, -h_px * 0.62, w_px, -h_px * 0.16, 0.0, 0.0)
+                    lg = cairo.LinearGradient(0.0, 0.0, sway, -h_px)
+                    for pos_s, rgba in stops:
+                        lg.add_color_stop_rgba(pos_s, *rgba)
+                    cr.set_source(lg)
+                    cr.fill()
+                    cr.restore()
+
+                if is_aither:
+                    _tongue(1.08, flick1, 78.0, 32.0, [(0.0, (0.0, 0.72, 1.0, 0.90)), (0.55, (0.93, 0.28, 0.60, 0.82)), (1.0, (0.96, 0.45, 0.71, 0.05))])
+                    _tongue(0.78, -flick2, 60.0, 22.0, [(0.0, (0.0, 0.90, 1.0, 0.95)), (0.60, (0.55, 0.36, 0.96, 0.88)), (1.0, (0.96, 0.45, 0.71, 0.10))])
+                    _tongue(0.48, flick1 * 0.5, 42.0, 13.0, [(0.0, (1.0, 1.0, 1.0, 0.98)), (0.55, (0.40, 0.94, 1.0, 0.92)), (1.0, (0.98, 0.66, 0.83, 0.20))])
+                else:
+                    _tongue(1.06, flick1, 74.0, 30.0, [(0.0, (0.88, 0.34, 0.16, 0.90)), (0.52, (0.96, 0.60, 0.28, 0.86)), (1.0, (1.0, 0.82, 0.36, 0.06))])
+                    _tongue(0.76, -flick2, 56.0, 21.0, [(0.0, (0.98, 0.64, 0.26, 0.95)), (0.60, (1.0, 0.84, 0.40, 0.90)), (1.0, (1.0, 0.95, 0.72, 0.14))])
+                    _tongue(0.46, flick1 * 0.45, 38.0, 12.0, [(0.0, (1.0, 0.99, 0.92, 0.98)), (0.60, (1.0, 0.90, 0.56, 0.92)), (1.0, (1.0, 0.98, 0.84, 0.25))])
+
+                # Rising sparks
+                for sp_i in range(8):
+                    prog = ((t * 0.65 + sp_i * 0.125) % 1.0)
+                    sx = fx + math.sin(t * 2.8 + sp_i * 1.9) * (10.0 + prog * 18.0)
+                    sy = fy - 8.0 - prog * 96.0
+                    sa = (1.0 - prog) * 0.85
+                    col = ((0.96, 0.45, 0.71, sa) if sp_i % 2 == 0 else (0.0, 0.90, 1.0, sa)) if is_aither else (1.0, 0.84, 0.46, sa)
+                    cr.set_source_rgba(*col)
+                    cr.arc(sx, sy, 1.4 + (1.0 - prog) * 1.6, 0, math.tau)
+                    cr.fill()
+
             def _draw_bg(_area: Any, cr: Any, w: int, h: int) -> None:
-                # Blit pre-rendered radial OLED void + dot-grid in a single C call
-                cr.set_source_surface(_get_bg_surface(w, h), 0, 0)
+                stage = str((self._active_profile or {}).get("stage") or "hearth").lower()
+                # Blit pre-rendered radial OLED void + dot-grid/starfield in a single C call
+                cr.set_source_surface(_get_bg_surface(w, h, stage), 0, 0)
                 cr.paint()
 
                 ph = self.phase
@@ -4055,47 +4173,92 @@ if _GTK_AVAILABLE:
 
                 if is_empty_seed:
                     cx, cy = w * 0.50, h * 0.48
+                    if stage == "aitheros":
+                        for rr, alpha, col in ((360.0, 0.055, (0.0, 0.90, 1.0)), (235.0, 0.08, (0.96, 0.45, 0.71)), (128.0, 0.13, (0.0, 0.90, 1.0))):
+                            cr.arc(cx, cy, rr, 0, math.tau)
+                            cr.set_source_rgba(col[0], col[1], col[2], alpha)
+                            cr.set_line_width(1.0)
+                            cr.stroke()
+                        # Back half of dual cyan/pink planetary rings
+                        cr.save()
+                        cr.translate(cx, cy + 6.0)
+                        cr.rotate(-0.32)
+                        cr.scale(1.0, 0.35)
+                        cr.arc(0, 0, 86.0, math.pi, math.tau)
+                        cr.set_source_rgba(0.0, 0.90, 1.0, 0.56)
+                        cr.set_line_width(1.8)
+                        cr.stroke()
+                        cr.arc(0, 0, 74.0, math.pi, math.tau)
+                        cr.set_source_rgba(0.96, 0.45, 0.71, 0.46)
+                        cr.set_line_width(1.2)
+                        cr.stroke()
+                        cr.restore()
+                        # Obsidian crescent planet with cyan/pink rim light
+                        pgrad = cairo.RadialGradient(cx - 14.0, cy - 8.0, 4.0, cx, cy + 6.0, 38.0)
+                        pgrad.add_color_stop_rgba(0.0, 0.07, 0.14, 0.23, 0.85)
+                        pgrad.add_color_stop_rgba(0.65, 0.04, 0.055, 0.11, 0.94)
+                        pgrad.add_color_stop_rgba(1.0, 0.93, 0.28, 0.60, 0.36)
+                        cr.set_source(pgrad)
+                        cr.arc(cx, cy + 6.0, 38.0, 0, math.tau)
+                        cr.fill()
+                        cr.arc(cx, cy + 6.0, 38.0, math.pi * 0.92, math.pi * 1.68)
+                        cr.set_source_rgba(0.40, 0.94, 1.0, 0.76)
+                        cr.set_line_width(1.8)
+                        cr.stroke()
+                        # Pink & blue plasma flame at planet heart
+                        _draw_cairo_flame(cr, cx, cy - 4.0, ph, "aitheros")
+                        # Front half of rings + orbiting moon
+                        cr.save()
+                        cr.translate(cx, cy + 6.0)
+                        cr.rotate(-0.32)
+                        cr.scale(1.0, 0.35)
+                        cr.arc(0, 0, 86.0, 0.0, math.pi)
+                        cr.set_source_rgba(0.0, 0.90, 1.0, 0.64)
+                        cr.set_line_width(1.8)
+                        cr.stroke()
+                        cr.arc(0, 0, 74.0, 0.0, math.pi)
+                        cr.set_source_rgba(0.96, 0.45, 0.71, 0.52)
+                        cr.set_line_width(1.2)
+                        cr.stroke()
+                        mx_p = math.cos(ph * 0.72) * 86.0
+                        my_p = math.sin(ph * 0.72) * 86.0
+                        cr.arc(mx_p, my_p, 8.0, 0, math.tau)
+                        cr.set_source_rgba(0.96, 0.45, 0.71, 0.88)
+                        cr.fill()
+                        cr.restore()
+                        return
+
+                    if stage == "uprizeos":
+                        # 3-arm emerald/cyan/violet spiral galaxy
+                        gcore = cairo.RadialGradient(cx, cy, 2.0, cx, cy, 190.0)
+                        gcore.add_color_stop_rgba(0.0, 0.85, 1.0, 0.95, 0.55)
+                        gcore.add_color_stop_rgba(0.28, 0.20, 0.83, 0.60, 0.26)
+                        gcore.add_color_stop_rgba(0.65, 0.55, 0.36, 0.96, 0.12)
+                        gcore.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.0)
+                        cr.set_source(gcore)
+                        cr.arc(cx, cy, 190.0, 0, math.tau)
+                        cr.fill()
+                        for arm in range(3):
+                            base_a = arm * (math.tau / 3.0) + ph * 0.22
+                            for pt in range(28):
+                                frac = pt / 28.0
+                                r_arm = 12.0 + frac * 170.0
+                                a_arm = base_a + frac * 3.1
+                                px = cx + math.cos(a_arm) * r_arm
+                                py = cy + math.sin(a_arm) * r_arm * 0.62
+                                col = (0.20, 0.83, 0.60) if arm == 0 else ((0.0, 0.90, 1.0) if arm == 1 else (0.55, 0.36, 0.96))
+                                cr.set_source_rgba(col[0], col[1], col[2], (1.0 - frac) * 0.82)
+                                cr.arc(px, py, 1.4 + (1.0 - frac) * 2.6, 0, math.tau)
+                                cr.fill()
+                        return
+
                     for rr, alpha in ((360.0, 0.045), (235.0, 0.075), (125.0, 0.12)):
                         cr.arc(cx, cy, rr, 0, math.tau)
                         cr.set_source_rgba(0.96, 0.66, 0.38, alpha)
                         cr.set_line_width(1.0)
                         cr.stroke()
 
-                    outer = cairo.RadialGradient(cx, cy, 4.0, cx, cy, 175.0)
-                    outer.add_color_stop_rgba(0.0, 1.0, 0.86, 0.58, 0.36 + 0.06 * math.sin(ph))
-                    outer.add_color_stop_rgba(0.28, 0.96, 0.62, 0.34, 0.18)
-                    outer.add_color_stop_rgba(0.65, 0.85, 0.42, 0.25, 0.05)
-                    outer.add_color_stop_rgba(1.0, 0.02, 0.01, 0.01, 0.0)
-                    cr.set_source(outer)
-                    cr.arc(cx, cy, 175.0, 0, math.tau)
-                    cr.fill()
-
-                    cr.save()
-                    cr.translate(cx, cy)
-                    cr.rotate(-0.34)
-                    cr.scale(1.0, 0.40)
-                    cr.arc(0, 0, 68.0, 0, math.tau)
-                    cr.set_source_rgba(1.0, 0.84, 0.54, 0.68)
-                    cr.set_line_width(1.8)
-                    cr.stroke()
-                    sx = math.cos(ph * 0.80) * 68.0
-                    sy = math.sin(ph * 0.80) * 68.0
-                    cr.arc(sx, sy, 10.5, 0, math.tau)
-                    cr.set_source_rgba(0.96, 0.62, 0.34, 0.28)
-                    cr.fill()
-                    cr.arc(sx, sy, 5.2, 0, math.tau)
-                    cr.set_source_rgba(1.0, 0.90, 0.65, 0.98)
-                    cr.fill()
-                    cr.restore()
-
-                    inner = cairo.RadialGradient(cx - 2.0, cy - 2.0, 1.0, cx, cy, 24.0)
-                    inner.add_color_stop_rgba(0.0, 1.0, 0.99, 0.95, 1.0)
-                    inner.add_color_stop_rgba(0.45, 1.0, 0.84, 0.46, 0.96)
-                    inner.add_color_stop_rgba(0.85, 0.96, 0.58, 0.32, 0.72)
-                    inner.add_color_stop_rgba(1.0, 0.88, 0.42, 0.25, 0.0)
-                    cr.set_source(inner)
-                    cr.arc(cx, cy, 24.0, 0, math.tau)
-                    cr.fill()
+                    _draw_cairo_flame(cr, cx, cy, ph, "hearth")
 
                     for step_i in range(10, 0, -1):
                         t_p = ph * 0.55 - step_i * 0.07
@@ -4106,12 +4269,23 @@ if _GTK_AVAILABLE:
                         cr.fill()
                     fx = cx + math.cos(ph * 0.55) * 188.0 + math.sin(ph * 1.1) * 24.0
                     fy = cy + math.sin(ph * 0.55 * 1.3) * 86.0 - 28.0
-                    fglow = cairo.RadialGradient(fx, fy, 1.0, fx, fy, 20.0)
-                    fglow.add_color_stop_rgba(0.0, 1.0, 0.97, 0.86, 0.96)
-                    fglow.add_color_stop_rgba(0.4, 1.0, 0.82, 0.44, 0.44)
+                    # Fluttering fairy wings
+                    w_flap = 0.45 + 0.35 * math.sin(ph * 7.5)
+                    for side in (-1.0, 1.0):
+                        cr.save()
+                        cr.translate(fx, fy)
+                        cr.rotate(side * (0.42 + w_flap * 0.35))
+                        cr.scale(1.0, 0.48)
+                        cr.arc(side * 9.0, -2.0, 8.5, 0, math.tau)
+                        cr.set_source_rgba(1.0, 0.92, 0.72, 0.55)
+                        cr.fill()
+                        cr.restore()
+                    fglow = cairo.RadialGradient(fx, fy, 1.0, fx, fy, 18.0)
+                    fglow.add_color_stop_rgba(0.0, 1.0, 0.98, 0.90, 0.98)
+                    fglow.add_color_stop_rgba(0.4, 1.0, 0.82, 0.44, 0.46)
                     fglow.add_color_stop_rgba(1.0, 0.96, 0.62, 0.34, 0.0)
                     cr.set_source(fglow)
-                    cr.arc(fx, fy, 20.0, 0, math.tau)
+                    cr.arc(fx, fy, 18.0, 0, math.tau)
                     cr.fill()
                     return
 
@@ -4259,6 +4433,7 @@ if _GTK_AVAILABLE:
 
             bot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
             bot.set_valign(Gtk.Align.END)
+            bot.set_margin_bottom(int((self._active_profile or {}).get("bottom_pad") or 0))
 
             menu_btn = Gtk.MenuButton()
             menu_btn.add_css_class("hearth-local-badge")
@@ -4281,7 +4456,7 @@ if _GTK_AVAILABLE:
             _pop_act("◈ AitherMesh & Models", lambda: self.set_scene("mesh" if self.state.get("scene") != "mesh" else ("cards" if self.state.get("cards") else "seed")))
             _pop_act("✿ Plant Starter Family Spaces", self._plant_starters)
             _pop_act("◎ Reset to Empty Seed", self._reset_to_seed)
-            _pop_act("✿ Hearth (Home · Seed)", lambda: _spawn_detached(resolve_hearth_action("shell.switch", {"target": "hearth"}) or []))
+            _pop_act("✿ HomeOS (Hearth · Seed)", lambda: _spawn_detached(resolve_hearth_action("shell.switch", {"target": "hearth"}) or []))
             _pop_act("◈ AitherOS (Expanded Command)", lambda: _spawn_detached(resolve_hearth_action("shell.switch", {"target": "aitheros"}) or []))
             _pop_act("▲ UprizeOS (Spatial · 3D)", lambda: _spawn_detached(resolve_hearth_action("shell.switch", {"target": "uprizeos"}) or []))
             _pop_act("✦ Zen Mode (aitherium.com/os)", lambda: _spawn_detached(resolve_hearth_action("shell.switch", {"target": "zen"}) or []))
@@ -4363,6 +4538,13 @@ if _GTK_AVAILABLE:
                 if self._is_occluded:
                     return True
                 self.phase += 0.065
+                self._profile_tick += 1
+                if self._profile_tick % 10 == 0:
+                    prof = load_active_shell_profile()
+                    if prof.get("stage") != (self._active_profile or {}).get("stage") or prof.get("bottom_pad") != (self._active_profile or {}).get("bottom_pad"):
+                        self._active_profile = prof
+                        self._bg_cache_surface = None
+                        bot.set_margin_bottom(int(prof.get("bottom_pad") or 0))
                 if self.canvas is not None:
                     self.canvas.queue_draw()
                 return True
@@ -4417,7 +4599,7 @@ def _run_self_test() -> int:
                         headers={"Content-Type": "application/json"} if raw is not None else {},
                         method=method,
                     )
-                    with urllib.request.urlopen(req, timeout=10.0) as resp:
+                    with urllib.request.urlopen(req, timeout=30.0) as resp:
                         return json.loads(resp.read().decode("utf-8"))
 
                 h_res = _req("GET", "/health")

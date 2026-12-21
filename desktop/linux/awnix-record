@@ -207,7 +207,8 @@ def _cmd_notify_saved(final_path: str, summary: str) -> int:
     if not shutil.which("notify-send"):
         return 0
     title = _saved_notification_title(final_path)
-    body = summary or Path(final_path).name
+    friendly_path = str(final_path).replace(str(Path.home()), "~") if final_path else str(OUT_DIR).replace(str(Path.home()), "~")
+    body = f"{summary}\nSaved to: {friendly_path}" if summary else f"Saved to: {friendly_path}"
     try:
         res = subprocess.run(
             [
@@ -215,11 +216,13 @@ def _cmd_notify_saved(final_path: str, summary: str) -> int:
                 "-a",
                 "awnix-record",
                 "-t",
-                "5000",
+                "7500",
                 "-A",
                 "play=Play",
                 "-A",
-                "folder=Folder",
+                "folder=Open Folder",
+                "-A",
+                "copy=Copy Path",
                 title,
                 body,
             ],
@@ -231,7 +234,7 @@ def _cmd_notify_saved(final_path: str, summary: str) -> int:
             check=False,
         )
         if res.returncode != 0:
-            _notify(title, body, timeout_ms=5000)
+            _notify(title, body, timeout_ms=7000)
             return 0
         act = (res.stdout or "").strip().lower()
         if act == "play" and final_path:
@@ -239,8 +242,10 @@ def _cmd_notify_saved(final_path: str, summary: str) -> int:
         elif act == "folder":
             folder = str(Path(final_path).parent) if final_path else str(OUT_DIR)
             _open_folder(folder)
+        elif act == "copy" and final_path:
+            _wl_copy_payload(final_path.encode("utf-8"), mime_type="text/plain;charset=utf-8")
     except Exception:
-        _notify(title, body, timeout_ms=5000)
+        _notify(title, body, timeout_ms=7000)
     return 0
 
 

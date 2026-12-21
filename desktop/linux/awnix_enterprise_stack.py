@@ -1810,7 +1810,7 @@ def a2a_delegate(
     status = "queued_local"
     reply = ""
 
-    # Best-effort live dispatch to local awsh-agent (:10001/chat) when reachable & tokenized
+    # Best-effort live dispatch to local awsh-agent (:10001/chat), with instant local :10000 fallback
     agent_base = _clean_url(os.environ.get("AWSH_AGENT_URL")) or DEFAULT_AWSH_AGENT_URL
     tok_p = home_dir / ".aither" / "daemon-token"
     tok = tok_p.read_text(encoding="utf-8", errors="ignore").strip() if tok_p.is_file() else ""
@@ -1820,12 +1820,38 @@ def a2a_delegate(
             f"{agent_base}/chat",
             home_dir,
             payload={"message": f"[A2A delegate -> {clean_agent} | ws={clean_ws}] {clean_prompt}", "session_id": f"a2a-{tid}"},
-            headers={"X-Aither-Local-Token": tok},
-            timeout=3.0,
+            headers={"X-Aither-Local-Token": tok, "Authorization": f"Bearer {tok}"},
+            timeout=6.0,
         )
         if r["status"] in (200, 201) and isinstance(r.get("body"), dict):
-            reply = str(r["body"].get("reply") or r["body"].get("response") or r["body"].get("text") or "").strip()[:1000]
-            status = "dispatched"
+            reply = str(r["body"].get("reply") or r["body"].get("response") or r["body"].get("text") or "").strip()[:1200]
+            if reply:
+                status = "dispatched"
+
+    if status != "dispatched":
+        llm_base = _clean_url(os.environ.get("AWZEAL_URL")) or "http://127.0.0.1:10000"
+        lr = _http(
+            "POST",
+            f"{llm_base}/v1/chat/completions",
+            home_dir,
+            payload={
+                "model": "default",
+                "messages": [
+                    {"role": "system", "content": f"You are {clean_agent}, a specialist agent in AitherOS (workspace: {clean_ws}). Reply concisely with your immediate action plan or answer."},
+                    {"role": "user", "content": clean_prompt},
+                ],
+                "max_tokens": 220,
+                "temperature": 0.2,
+            },
+            timeout=12.0,
+        )
+        if lr["status"] == 200 and isinstance(lr.get("body"), dict):
+            choices = lr["body"].get("choices") or []
+            if choices and isinstance(choices[0], dict):
+                msg = choices[0].get("message") or {}
+                reply = str(msg.get("content") or "").strip()[:1200]
+                if reply:
+                    status = "dispatched"
 
     try:
         with _LEDGER_LOCK:
@@ -1916,13 +1942,55 @@ def skydive_dispatch(
     model_dir = Path(os.environ.get("AWZEAL_MODEL_DIR") or (home_dir / ".local" / "share" / "awnix" / "models"))
     skydive_gguf = (model_dir / "AitherBits-4B-v3-Hadamard-PTQ2_A32.gguf").is_file()
     molmo_lora = (model_dir / "AitherBits-4B-v3-MolmoWeb2-LoRA.gguf").is_file()
-    ob_st = obscura_status_and_task(url=url, action=("extract_text" if url else "status"), home=home_dir, obscura_url=obscura_url)
-    dispatched = bool(url and ob_st.get("ok"))
+    target_url = str(url or "").strip()
+    if not target_url and clean_task:
+        m_url = re.search(r"https?://[^\s\"'<>]+", clean_task)
+        if m_url:
+            target_url = m_url.group(0)
+        else:
+            low = clean_task.lower()
+            if "fairies.space" in low:
+                target_url = "https://fairies.space"
+            elif "aitherium" in low:
+                target_url = "https://aitherium.com"
+            elif "github" in low:
+                target_url = "https://github.com"
+            elif "arxiv" in low:
+                target_url = "https://arxiv.org"
+            else:
+                target_url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote_plus(clean_task[:120])}"
+
+    ob_st = obscura_status_and_task(url=target_url, action=("extract_text" if target_url else "status"), home=home_dir, obscura_url=obscura_url)
+    dispatched = bool(target_url and ob_st.get("ok"))
+    ground_plan = ""
+    if dispatched and clean_task:
+        llm_base = _clean_url(os.environ.get("AWZEAL_URL")) or "http://127.0.0.1:10000"
+        page_ctx = str(ob_st.get("text") or "")[:1200]
+        gr = _http(
+            "POST",
+            f"{llm_base}/v1/chat/completions",
+            home_dir,
+            payload={
+                "model": "default",
+                "messages": [
+                    {"role": "system", "content": "You are AitherSkyDive (4B-Omni + Obscura browser agent). Given the user goal and extracted page text, return a crisp 2-3 bullet action summary or answer."},
+                    {"role": "user", "content": f"Goal: {clean_task}\nURL: {target_url}\nPage excerpt:\n{page_ctx}"},
+                ],
+                "max_tokens": 180,
+                "temperature": 0.1,
+            },
+            timeout=10.0,
+        )
+        if gr["status"] == 200 and isinstance(gr.get("body"), dict):
+            ch = gr["body"].get("choices") or []
+            if ch and isinstance(ch[0], dict):
+                ground_plan = str((ch[0].get("message") or {}).get("content") or "").strip()[:800]
+
     return {
-        "ok": True if (not url or dispatched) else False,
+        "ok": True if (not target_url or dispatched) else False,
         "target": "skydive",
         "task": clean_task,
-        "url": url or ob_st.get("url") or DEFAULT_OBSCURA_URL,
+        "url": target_url or ob_st.get("url") or DEFAULT_OBSCURA_URL,
         "engine": "skydive-4b-omni+obscura",
         "reachable": bool(ob_st.get("reachable")),
         "dispatched": dispatched,
@@ -1932,6 +2000,7 @@ def skydive_dispatch(
             "obscura_session": bool(ob_st.get("session_active")),
             "text_preview": str(ob_st.get("text") or "")[:500],
             "links_count": len(ob_st.get("links") or []),
+            "grounding_plan": ground_plan,
         },
         "error": str(ob_st.get("error") or ""),
     }

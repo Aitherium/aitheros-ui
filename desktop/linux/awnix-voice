@@ -462,7 +462,7 @@ PY
 
     # 1.0. Native 5090 awzeal TRT Chatterbox-Turbo / Kokoro (/v1/audio/speech) FIRST.
     awzeal_url="${AWNIX_AWZEAL_URL:-${AITHER_AWZEAL_AUDIO_URL:-$(load_voice_cfg_field awzeal_url)}}"
-    [ -n "$awzeal_url" ] || awzeal_url="http://100.64.0.2:8098"
+    [ -n "$awzeal_url" ] || awzeal_url="http://127.0.0.1:10000"
     case "$(printf '%s' "$awzeal_url" | tr '[:upper:]' '[:lower:]')" in
         0|off|none|false|disabled) awzeal_url="" ;;
     esac
@@ -1946,7 +1946,7 @@ cmd_stt_serve() {
     mkdir -p "$wcache" 2>/dev/null || wcache="/tmp/awnix-whisper-cache"
     mkdir -p "$wcache" 2>/dev/null || true
     exec "$py" - "$port" "$wcache" "$VOICE_DIR/whisper" "$VOICE_DIR" <<'PY'
-import base64, json, os, pathlib, re, sys, tempfile, threading, time, urllib.error, urllib.request
+import base64, ctypes, gc, json, os, pathlib, re, sys, tempfile, threading, time, urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from faster_whisper import WhisperModel
 
@@ -1960,12 +1960,25 @@ if not model_name:
         model_name = "base.en"
 snap_baked = os.path.join(baked, f"models--Systran--faster-whisper-{model_name}")
 snap_cache = os.path.join(wcache, f"models--Systran--faster-whisper-{model_name}")
-t0 = time.monotonic()
 stt_device = "cpu"
 stt_compute = "int8"
 want_dev = os.environ.get("AWNIX_STT_DEVICE", "auto").strip().lower()
 model_root = wcache if os.path.isdir(snap_cache) else (baked if os.path.isdir(snap_baked) else wcache)
 local_only = os.path.isdir(snap_cache) or os.path.isdir(snap_baked)
+IDLE_UNLOAD_S = float(os.environ.get("AWNIX_STT_IDLE_UNLOAD_S", "180.0"))
+EAGER_LOAD = os.environ.get("AWNIX_STT_EAGER_LOAD", "0").strip().lower() in ("1", "true", "yes")
+model = None
+load_s = 0.0
+last_stt_used = 0.0
+lock = threading.Lock()
+
+
+def _malloc_trim() -> None:
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
 
 def _gpu_has_stt_headroom(min_free_mib: int = 2048, min_total_mib: int = 14000) -> bool:
     """Avoid putting Whisper on CUDA on <=12 GiB laptop GPUs where local LLMs fill VRAM and cause CUDA OOM."""
@@ -1982,31 +1995,68 @@ def _gpu_has_stt_headroom(min_free_mib: int = 2048, min_total_mib: int = 14000) 
             if len(parts) == 2:
                 free_mib, total_mib = parts
                 if total_mib < min_total_mib or free_mib < min_free_mib:
-                    print(
-                        f"[awnix-stt] GPU headroom tight (free={free_mib}MiB total={total_mib}MiB); using CPU int8 to prevent LLM VRAM contention/OOM",
-                        flush=True,
-                    )
                     return False
     except Exception:
         pass
     return True
 
-if want_dev == "cuda" or (want_dev == "auto" and _gpu_has_stt_headroom()):
-    try:
-        import ctranslate2
-        if ctranslate2.get_cuda_device_count() > 0:
-            model = WhisperModel(model_name, device="cuda", compute_type="int8_float16", download_root=model_root, local_files_only=local_only)
-            stt_device = "cuda"
-            stt_compute = "int8_float16"
-        else:
-            raise RuntimeError("no cuda devices")
-    except Exception as _cuda_exc:
-        print(f"[awnix-stt] local CUDA init skipped ({_cuda_exc}); falling back to CPU int8", flush=True)
+
+def _ensure_model():
+    """Lazy-load fallback faster-whisper only when awzeal :10000 STT is unavailable (keeps idle RAM ~100 MiB)."""
+    global model, stt_device, stt_compute, load_s, last_stt_used
+    if model is not None:
+        last_stt_used = time.monotonic()
+        return model
+    t0 = time.monotonic()
+    if want_dev == "cuda" or (want_dev == "auto" and _gpu_has_stt_headroom()):
+        try:
+            import ctranslate2
+            if ctranslate2.get_cuda_device_count() > 0:
+                model = WhisperModel(model_name, device="cuda", compute_type="int8_float16", download_root=model_root, local_files_only=local_only)
+                stt_device = "cuda"
+                stt_compute = "int8_float16"
+            else:
+                raise RuntimeError("no cuda devices")
+        except Exception as _cuda_exc:
+            print(f"[awnix-stt] local CUDA init skipped ({_cuda_exc}); falling back to CPU int8", flush=True)
+            model = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=threads, download_root=model_root, local_files_only=local_only)
+            stt_device = "cpu"
+            stt_compute = "int8"
+    else:
         model = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=threads, download_root=model_root, local_files_only=local_only)
-else:
-    model = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=threads, download_root=model_root, local_files_only=local_only)
-load_s = round(time.monotonic() - t0, 3)
-lock = threading.Lock()
+        stt_device = "cpu"
+        stt_compute = "int8"
+    load_s = round(time.monotonic() - t0, 3)
+    last_stt_used = time.monotonic()
+    print(f"[awnix-stt] loaded fallback WhisperModel({model_name}, device={stt_device}, load_s={load_s})", flush=True)
+    return model
+
+
+def _idle_evict_loop() -> None:
+    global model
+    if IDLE_UNLOAD_S <= 0:
+        return
+    while True:
+        time.sleep(min(30.0, max(5.0, IDLE_UNLOAD_S / 4.0)))
+        if model is None:
+            continue
+        if (time.monotonic() - last_stt_used) < IDLE_UNLOAD_S:
+            continue
+        if lock.acquire(blocking=False):
+            try:
+                if model is not None and (time.monotonic() - last_stt_used) >= IDLE_UNLOAD_S:
+                    model = None
+                    gc.collect()
+                    _malloc_trim()
+                    print(f"[awnix-stt] evicted idle fallback WhisperModel after {int(IDLE_UNLOAD_S)}s", flush=True)
+            finally:
+                lock.release()
+
+
+if EAGER_LOAD:
+    with lock:
+        _ensure_model()
+threading.Thread(target=_idle_evict_loop, daemon=True, name="stt-idle-evict").start()
 
 # Pre-warm local fallback ONNX voice (~100ms synth when remote Chatterbox-Turbo is unreachable)
 tts_voice = None
@@ -2028,12 +2078,12 @@ except Exception:
     tts_voice = None
 
 
-AWZEAL_URL = (os.environ.get("AWNIX_AWZEAL_URL") or os.environ.get("AITHER_AWZEAL_AUDIO_URL") or "http://100.64.0.2:8098").strip().rstrip("/")
+AWZEAL_URL = (os.environ.get("AWNIX_AWZEAL_URL") or os.environ.get("AITHER_AWZEAL_AUDIO_URL") or "http://127.0.0.1:10000").strip().rstrip("/")
 if AWZEAL_URL.lower() in ("0", "off", "none", "false", "disabled"):
     AWZEAL_URL = ""
 AWZEAL_COOLDOWN_S = float(os.environ.get("AWNIX_AWZEAL_COOLDOWN_S", "30.0"))
 AWZEAL_TIMEOUT_S = float(os.environ.get("AWNIX_AWZEAL_TIMEOUT_S", "25.0"))
-AWZEAL_STT_OFFLOAD_MIN_BYTES = int(os.environ.get("AWNIX_STT_OFFLOAD_MIN_BYTES", "384000"))  # ~12s at 16kHz s16le
+AWZEAL_STT_OFFLOAD_MIN_BYTES = int(os.environ.get("AWNIX_STT_OFFLOAD_MIN_BYTES", "0"))  # try awzeal-core :10000 STT first for all clips
 AWZEAL_STT_TIMEOUT_S = float(os.environ.get("AWNIX_AWZEAL_STT_TIMEOUT_S", "8.0"))
 _awzeal_down_until = 0.0
 _awzeal_stt_down_until = 0.0
@@ -2265,7 +2315,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.startswith("/health"):
-            self._send_json(200, {"ok": True, "model": model_name, "device": stt_device, "compute_type": stt_compute, "threads": threads, "load_s": load_s, "warm_tts": tts_voice is not None, "awzeal_url": AWZEAL_URL, "awzeal_timeout_s": AWZEAL_TIMEOUT_S})
+            self._send_json(200, {"ok": True, "model": model_name, "model_loaded": model is not None, "idle_unload_s": IDLE_UNLOAD_S, "device": stt_device, "compute_type": stt_compute, "threads": threads, "load_s": load_s, "warm_tts": tts_voice is not None, "awzeal_url": AWZEAL_URL, "awzeal_timeout_s": AWZEAL_TIMEOUT_S})
             return
         self._send_json(404, {"error": "not found"})
 
@@ -2357,8 +2407,9 @@ class Handler(BaseHTTPRequestHandler):
                 fh.write(audio)
                 tmp = fh.name
             with lock:
+                mdl = _ensure_model()
                 try:
-                    segs, _ = model.transcribe(
+                    segs, _ = mdl.transcribe(
                         tmp,
                         beam_size=1,
                         vad_filter=True,

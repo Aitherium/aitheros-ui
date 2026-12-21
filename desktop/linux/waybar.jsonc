@@ -4,28 +4,22 @@
     "height": 30,
     "spacing": 2,
     "modules-left": [
-        "custom/menu",
+        "custom/workspace",
         "custom/files",
         "custom/terminal",
         "hyprland/workspaces",
-        "custom/ws-add",
-        "custom/workspace"
+        "custom/ws-add"
     ],
-    "modules-center": [
-        "clock"
-    ],
+    "modules-center": [],
     "modules-right": [
-        "custom/awdive",
-        "custom/layout",
         "custom/recording",
         "custom/mesh-pill",
+        "custom/inbox",
         "custom/trio",
-        "custom/calm",
         "custom/sysops",
         "custom/device",
-        "custom/inbox",
-        "custom/mode",
-        "tray"
+        "tray",
+        "clock"
     ],
     "custom/menu": {
         "exec": "python3 -c \"import json,os; p=os.path.expanduser('~/.config/awnix/desktop.json'); d=json.load(open(p)) if os.path.isfile(p) else {}; b=str(d.get('brand') or 'aitheros').strip(); cls='garg' if str(d.get('tenant') or '').startswith('tnt_garg') else 'aither'; print(json.dumps({'text':f'◈ {b}','class':cls,'tooltip':f'{b} Launcher (Super+Space) · Right-click: Radial (Alt+Space)'}))\" 2>/dev/null || echo '{\"text\":\"◈ aitheros\",\"class\":\"aither\",\"tooltip\":\"Aitherium Launcher\"}'",
@@ -77,8 +71,10 @@
             "class<Desk|desk|aitheros>": " ✦"
         },
         "on-click": "activate",
-        "on-scroll-up": "hyprctl dispatch workspace r-1",
-        "on-scroll-down": "hyprctl dispatch workspace r+1"
+        "on-scroll-left": "hyprctl dispatch workspace r-1",
+        "on-scroll-right": "hyprctl dispatch workspace r+1",
+        "on-scroll-up": "$HOME/.local/bin/awnix-window-strip cycle-up",
+        "on-scroll-down": "$HOME/.local/bin/awnix-window-strip cycle-down"
     },
     "custom/ws-add": {
         "format": "+",
@@ -88,6 +84,7 @@
     "custom/workspace": {
         "exec": "$HOME/.local/bin/awnix-shell-mode workspace-pill",
         "return-type": "json",
+        "tooltip": false,
         "interval": 5,
         "signal": 11,
         "on-click": "$HOME/.local/bin/awnix-shell-mode workspace-menu",

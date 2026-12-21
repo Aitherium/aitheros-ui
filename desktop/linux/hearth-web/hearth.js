@@ -439,7 +439,7 @@
           highlight: "#ffcf5c",
         },
       });
-      setTemporaryHeadline("Returning to Hearth Seed…", 2200);
+      setTemporaryHeadline("Returning to HomeOS · Hearth Seed…", 2200);
     } else if (t === "zen") {
       spawnShockwave(origin.x, origin.y, 210, anim.theme.hi);
       setTemporaryHeadline("Entering Zen Mode (aitherium.com/os)…", 2200);
@@ -4579,10 +4579,10 @@
 
   function renderDesktopContextMenu(e) {
     if (!ctxMenuEl) return;
-    e.preventDefault();
-    e.stopPropagation();
+    if (e && typeof e.preventDefault === "function") e.preventDefault();
+    if (e && typeof e.stopPropagation === "function") e.stopPropagation();
 
-    const target = e.target;
+    const target = (e && e.target) || document.elementFromPoint((e && e.clientX) || 0, (e && e.clientY) || 0) || document.body;
     const editable = target && target.closest ? target.closest("input, textarea, [contenteditable='true']") : null;
     const cardEl = target && target.closest ? target.closest("[data-card-id], .space-card") : null;
     const selText = (window.getSelection ? String(window.getSelection() || "") : "").trim();
@@ -4663,6 +4663,13 @@
     ctxMenuEl.style.top = `${Math.round(top)}px`;
   }
 
+  window.__hearthOpenCtxMenu = function (x, y) {
+    renderDesktopContextMenu({
+      clientX: Number(x) || 200,
+      clientY: Number(y) || 200,
+      target: document.elementFromPoint(Number(x) || 200, Number(y) || 200) || document.body,
+    });
+  };
   document.addEventListener("contextmenu", renderDesktopContextMenu);
   document.addEventListener("pointerdown", (e) => {
     if (ctxMenuEl && !ctxMenuEl.hidden && !ctxMenuEl.contains(e.target)) {

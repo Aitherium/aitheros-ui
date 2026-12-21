@@ -2983,7 +2983,9 @@ def _init_layershell_bottom(win: Any, top_margin: int, bottom_margin: int) -> No
     LayerShell.set_layer(win, LayerShell.Layer.BOTTOM)
     LayerShell.set_namespace(win, "awnix-uprize-desktop")
     LayerShell.set_exclusive_zone(win, -1)
-    LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND)
+    # Start NONE so Layer.BOTTOM never steals XWayland/app keyboard focus under Hyprland follow_mouse=2;
+    # click-on-desktop temporarily enables ON_DEMAND and focus-leave immediately drops back to NONE.
+    LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.NONE)
     for edge in (
         LayerShell.Edge.TOP,
         LayerShell.Edge.BOTTOM,
@@ -3757,6 +3759,22 @@ if _WEBKIT_AVAILABLE:
                     return True
 
             webview.connect("context-menu", _on_context_menu)
+
+            # Dynamic LayerShell keyboard focus: NONE by default so apps never lose keyboard input on click.
+            if LayerShell is not None:
+                _kb_click = Gtk.GestureClick()
+                _kb_click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+                _kb_click.connect(
+                    "pressed",
+                    lambda *_a: LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND),
+                )
+                webview.add_controller(_kb_click)
+                _kb_focus = Gtk.EventControllerFocus()
+                _kb_focus.connect(
+                    "leave",
+                    lambda *_a: LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.NONE),
+                )
+                win.add_controller(_kb_focus)
 
             def _on_decide_policy(_wv: Any, decision: Any, decision_type: Any) -> bool:
                 if decision_type == WebKit.PolicyDecisionType.RESPONSE:

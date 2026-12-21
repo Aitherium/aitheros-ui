@@ -113,7 +113,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "swipe_3f_fallback_min_dist": 115.0,
     "swipe_3f_down_commit_dist": 62.0,
     "swipe_3f_up": "fullscreen-isolate", # "fullscreen-isolate" | "maximize" | "overview"
-    "allow_diagonals": False,           # False eliminates accidental diagonal fires during 3F/4F swipes
+    "swipe_4f_lr_mode": "carry",         # "carry" (move active app to prev/next desktop) | "layers" (cycle window layers)
+    "hold_2f_drag": True,                # Hold 2 fingers steady (~280ms) then slide to drag window around
+    "hold_2f_drag_delay_s": 0.28,
+    "hold_2f_drag_still_px": 55.0,
+    "drag_2f_gain": 1.35,
+    "hold_3f_layer_scrub": True,         # Hold 3 fingers briefly then slide Up/Down to scrub window layers forward/backward
+    "allow_diagonals": False,            # False eliminates accidental diagonal fires during 3F/4F swipes
     "pinch_3f_resize": True,
     "pinch_3f_snap_max_scale": 1.55,
     "pinch_3f_min_delta_r": 42.0,
@@ -1844,12 +1850,12 @@ def trigger_swipe(
             if not _stage_ipc({"cmd": "toggle"}):
                 hypr_dispatch("exec", f"{_bin('awnix-stage')} toggle")
         elif d in ("L", "R"):
-            if _load_layout_mode() == "cascade" and STAGE_SOCK.exists():
-                cmd = "next" if d == "R" else "prev"
-                resp = _stage_ipc({"cmd": cmd})
-                if resp and resp.get("ok"):
-                    return
-            _osd("→ Carry Window Next Desktop" if d == "R" else "← Carry Window Prev Desktop")
+            mode_4f_lr = str(cfg.get("swipe_4f_lr_mode") or "carry").strip().lower()
+            if mode_4f_lr == "layers":
+                cycle_window_layer(1 if d == "R" else -1)
+                return
+            # Carry active app/window to Next / Previous numbered desktop (even when Stage Manager is ON!)
+            _osd("→ Carry App Next Desktop" if d == "R" else "← Carry App Prev Desktop")
             hypr_dispatch("movetoworkspace", "r+1" if d == "R" else "r-1")
         elif d == "UR":
             _snap_active_half("right")
@@ -2334,6 +2340,10 @@ def main() -> int:
     swipe_super_held = False
     scrub_active = False
     scrub_accum = 0.0
+    layer_scrub_active = False
+    layer_scrub_accum = 0.0
+    carry_4f_active = False
+    carry_4f_accum = 0.0
     hold_3f_ts = 0.0
     pinch_fingers = 0
     pinch_scale = 1.0
@@ -2392,6 +2402,27 @@ def main() -> int:
                         _enqueue(lambda d=delta: _scrubber_ipc({"cmd": "scrub", "delta": d}))
                 elif not _is_mt_pinch_suppressed():
                     swipe_minimizer.update(dx, dy, step_dy)
+            elif fingers >= 4 and not swipe_super_held:
+                # Continuous 4-finger horizontal drag: carry active app fluidly across desktops (1 -> 2 -> 3 -> 4)
+                mode_4f = str(load_config().get("swipe_4f_lr_mode") or "carry").strip().lower()
+                if mode_4f != "layers":
+                    if not carry_4f_active and abs(dx) >= 65.0 and abs(dx) > abs(dy) * 1.45:
+                        carry_4f_active = True
+                        step_d = 1 if dx > 0 else -1
+                        carry_4f_accum = 0.0
+                        _enqueue(lambda d=step_d: (
+                            _osd("→ Carry App Next Desktop" if d > 0 else "← Carry App Prev Desktop"),
+                            hypr_dispatch("movetoworkspace", "r+1" if d > 0 else "r-1"),
+                        ))
+                    elif carry_4f_active:
+                        carry_4f_accum += step_dx
+                        while abs(carry_4f_accum) >= 95.0:
+                            step_d = 1 if carry_4f_accum > 0 else -1
+                            carry_4f_accum -= step_d * 95.0
+                            _enqueue(lambda d=step_d: (
+                                _osd("→ Carry App Next Desktop" if d > 0 else "← Carry App Prev Desktop"),
+                                hypr_dispatch("movetoworkspace", "r+1" if d > 0 else "r-1"),
+                            ))
             continue
 
         m = SWIPE_END_RE.search(line)
@@ -2409,6 +2440,10 @@ def main() -> int:
                 scrub_active = False
                 scrub_accum = 0.0
                 hold_3f_ts = 0.0
+                last_fire = now
+            elif carry_4f_active:
+                carry_4f_active = False
+                carry_4f_accum = 0.0
                 last_fire = now
             elif not cancelled and fingers >= 3 and (now - last_fire) > 0.22:
                 swipe_minimizer.reset()
