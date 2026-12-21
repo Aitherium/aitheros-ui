@@ -104,7 +104,23 @@ def test_open_browser_launches_aitherbrowser_with_awcopilot_and_default_profile(
     assert "--new-window" in cmd
 
     # Explicit non-Chromium browser bypasses Chromium-specific flags
-    custom_cmd = ob.build_browser_launch_cmd(["https://example.com"], exe="chuzz-gui", home=tmp_path, env={})
+    custom_cmd = ob.build_browser_launch_cmd(
+        ["--new-window", "https://example.com"], exe="chuzz-gui", home=tmp_path, env={}
+    )
     assert custom_cmd == ["chuzz-gui", "https://example.com"]
+    assert ob.build_browser_launch_cmd(
+        ["--new-tab", "chrome://newtab"], exe="/home/wzns/.local/bin/chuzz-gui", home=tmp_path, env={}
+    ) == ["/home/wzns/.local/bin/chuzz-gui"]
+
+
+def test_find_normal_browser_window_matches_chuzz_empty_wayland_class():
+    ob = _load("awnix-open-browser")
+    clients = [
+        {"address": "0x1", "class": "chromium-browser", "title": "Chromium", "mapped": True, "focusHistoryID": 0},
+        {"address": "0x2", "class": "", "title": "Chuzz", "mapped": True, "focusHistoryID": 1},
+    ]
+    assert ob.find_normal_browser_window(clients, exe="chromium-browser")["address"] == "0x1"
+    assert ob.find_normal_browser_window(clients, exe="/home/wzns/.local/bin/chuzz-gui")["address"] == "0x2"
+
 
 

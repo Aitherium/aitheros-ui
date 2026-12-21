@@ -18,6 +18,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 NORMAL_BROWSER_CLASSES = {"chromium-browser", "chromium", "google-chrome"}
+CHUZZ_BROWSER_NAMES = {"chuzz", "chuzz-gui"}
+CHROMIUM_ONLY_ARGS = {"--new-window", "--new-tab", "--incognito", "chrome://newtab"}
 
 
 def _hypr_env() -> Dict[str, str]:
@@ -47,14 +49,24 @@ def _hypr_json(cmd: List[str]) -> Any:
         return None
 
 
-def find_normal_browser_window(clients: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    """Return the most recently focused normal Chromium window (strictly excluding chrome-* --app= windows)."""
+def find_normal_browser_window(
+    clients: List[Dict[str, Any]],
+    *,
+    exe: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Return the most recently focused normal browser window (strictly excluding chrome-* --app= windows)."""
+    target = Path(exe).name.lower() if exe else ""
+    want_chuzz = target in CHUZZ_BROWSER_NAMES
     matches = []
     for c in clients or []:
         if not isinstance(c, dict) or c.get("mapped") is False:
             continue
         cls = str(c.get("class") or "").strip().lower()
-        if cls in NORMAL_BROWSER_CLASSES:
+        title = str(c.get("title") or "").strip().lower()
+        if want_chuzz:
+            if cls in CHUZZ_BROWSER_NAMES or (not cls and title.startswith("chuzz")):
+                matches.append(c)
+        elif cls in NORMAL_BROWSER_CLASSES:
             matches.append(c)
     if not matches:
         return None
@@ -163,7 +175,8 @@ def build_browser_launch_cmd(
     args = list(extra_args or [])
     base = Path(bin_name).name.lower()
     if base not in NORMAL_BROWSER_CLASSES:
-        return [bin_name, *args]
+        filtered = [a for a in args if a not in CHROMIUM_ONLY_ARGS]
+        return [bin_name, *filtered]
     resolved_ext = ext_dir if ext_dir is not None else _resolve_awcopilot_ext_dir(home=home, env=env)
     cmd = [
         bin_name,
@@ -229,21 +242,27 @@ def dismiss_active_special_workspace(monitors: Optional[List[Dict[str, Any]]] = 
 
 def main(argv: List[str]) -> int:
     exe = _browser_bin()
+    urls = [a for a in argv[1:] if a and not a.startswith("-")]
     if "--new-window" in argv:
         dismiss_active_special_workspace()
-        _spawn(build_browser_launch_cmd(["--new-window"], exe=exe))
+        _spawn(build_browser_launch_cmd(["--new-window", *urls], exe=exe))
         return 0
     if "--incognito" in argv:
         dismiss_active_special_workspace()
-        _spawn(build_browser_launch_cmd(["--incognito"], exe=exe))
+        _spawn(build_browser_launch_cmd(["--incognito", *urls], exe=exe))
         return 0
     if "--new-tab" in argv:
         dismiss_active_special_workspace()
-        _spawn(build_browser_launch_cmd(["--new-tab", "chrome://newtab"], exe=exe))
+        tab_args = ["--new-tab", *(urls or ["chrome://newtab"])]
+        _spawn(build_browser_launch_cmd(tab_args, exe=exe))
+        return 0
+    if urls:
+        dismiss_active_special_workspace()
+        _spawn(build_browser_launch_cmd(urls, exe=exe))
         return 0
 
     clients = _hypr_json(["clients"]) or []
-    existing = find_normal_browser_window(clients)
+    existing = find_normal_browser_window(clients, exe=exe)
     if existing and existing.get("address"):
         active_ws = int((_hypr_json(["activeworkspace"]) or {}).get("id") or 1)
         cmds = build_focus_batch_cmds(existing, active_ws, layout_mode=read_layout_mode())
