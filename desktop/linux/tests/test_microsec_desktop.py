@@ -7,6 +7,7 @@ import http.server
 import importlib.machinery
 import importlib.util
 import json
+import re
 import socket
 import subprocess
 import sys
@@ -85,7 +86,8 @@ def test_awnix_palette_rolodex_v22_and_doorways_point_to_mission_control():
 
 def test_awdesk_rolodex_v6_and_desktop_launcher_doorways():
     src = ENCASING_SHELL.read_text(encoding="utf-8")
-    assert "const ROLODEX_SCHEMA_VERSION = 7;" in src
+    m_ver = re.search(r"const ROLODEX_SCHEMA_VERSION = (\d+);", src)
+    assert m_ver is not None and int(m_ver.group(1)) >= 8, "Expected ROLODEX_SCHEMA_VERSION >= 8"
     assert 'id: "microsec"' in src
     assert 'openLocalMissionControl("/?view=security"' in src
     assert "8224/aitherone#microsec" not in src

@@ -1938,13 +1938,15 @@ def _hearth_skydive_run(
     mode = str(body.get("mode") or "guide").strip().lower()
     mod = _load_peer_module("awnix_enterprise_stack.py", "awnix_enterprise_stack_hearth")
     if mod is not None and hasattr(mod, "skydive_dispatch"):
-        try:
-            res = mod.skydive_dispatch(target=target, task=task, url=url, mode=mode, home=home)
-            if isinstance(res, dict):
-                res.setdefault("ok", True)
-                return (200 if res.get("ok") else 400), res
-        except Exception as exc:
-            return 500, {"ok": False, "error": str(exc)[:160]}
+        if target != "awdive" or os.environ.get("AITHER_TEST_OFFLINE") != "1":
+            try:
+                res = mod.skydive_dispatch(target=target, task=task, url=url, mode=mode, home=home)
+                if isinstance(res, dict):
+                    res.setdefault("ok", True)
+                    if res.get("ok") or target != "awdive":
+                        return (200 if res.get("ok") else 400), res
+            except Exception as exc:
+                return 500, {"ok": False, "error": str(exc)[:160]}
     if target == "awdive":
         drv = dispatch_hearth_drive(mode if mode in VALID_DRIVE_ACTIONS else "guide", task, home=home, on_spawn=on_spawn)
         return (200 if drv.get("ok") else 400), {

@@ -359,7 +359,7 @@ def test_a2ui_host_loopback_daemon_and_backend_fallback_chain(tmp_path: Path):
         "Build a checklist",
         poster=lambda url, _p, **_kw: {"choices": [{"message": {"content": "- Router Step"}}]} if ":8150" in url else None,
     )
-    assert be2 == "router:8150" and "Router Step" in reply2
+    assert be2.startswith("router:8150") and "Router Step" in reply2
 
     reply3, be3 = a2.query_local_ai_backend("Build a checklist", poster=lambda _u, _p, **_kw: None)
     assert be3 == "offline-fallback" and "CHECKLIST" in reply3

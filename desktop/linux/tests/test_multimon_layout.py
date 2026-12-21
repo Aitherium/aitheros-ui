@@ -195,7 +195,8 @@ class TestShellModeMultiMonitor(unittest.TestCase):
         batch_calls = [c[1] for c in calls if len(c) >= 2 and c[0] == "--batch"]
         self.assertTrue(batch_calls, "Expected a --batch hyprctl move/resize call")
         self.assertIn("dispatch movewindowpixel exact 4624 30,address:0xabc123", batch_calls[0])
-        self.assertIn("dispatch resizewindowpixel exact 416 1714,address:0xabc123", batch_calls[0])
+        expected_h = 1800 - 30 - self.shell.BOTTOM_DOCK_H
+        self.assertIn(f"dispatch resizewindowpixel exact 416 {expected_h},address:0xabc123", batch_calls[0])
         reserve_calls = [c for c in calls if c[:2] == ("keyword", "monitor")]
         self.assertTrue(reserve_calls, "Expected monitor addreserved call")
         self.assertEqual(reserve_calls[-1][2], "eDP-2,addreserved,0,0,0,416")

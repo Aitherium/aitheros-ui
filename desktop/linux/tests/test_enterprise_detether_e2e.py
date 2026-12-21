@@ -510,10 +510,11 @@ def test_m5_mcp_to_ui_hearth_uprize_cp2_bridges_and_hygiene(tmp_path: Path, monk
 
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("AITHER_NEXUS_URL", nx_base)
-    # Hermetic: bridges must never drive the live desktop (:9452), live Obscura (:3000) or live AitherMail (:8205)
+    # Hermetic: bridges must never drive the live desktop (:9452), live Obscura (:3000), live AitherMail (:8205), or live awzeal (:10000)
     monkeypatch.setenv("AWDIVE_URL", "http://127.0.0.1:1")
     monkeypatch.setenv("AWDIVE_LOCAL_URL", "http://127.0.0.1:1")
     monkeypatch.setenv("AITHER_OBSCURA_URL", "http://127.0.0.1:1")
+    monkeypatch.setenv("AWZEAL_URL", "http://127.0.0.1:1")
     if hasattr(up, "AWDIVE_LOCAL_URL"):
         monkeypatch.setattr(up, "AWDIVE_LOCAL_URL", "http://127.0.0.1:1")
     monkeypatch.setattr(hd, "NEXUS_BASE_URL", nx_base)
@@ -873,7 +874,7 @@ def test_m8_backends_routing_security_and_m8b_zero_hole_desktop(tmp_path: Path, 
     assert "set_background_color" in up_src
     assert "--awnix-top-inset" in up_src and "--awnix-bottom-inset" in up_src
     up_svc = (LINUX_DIR / "awnix-uprize-desktop.service").read_text(encoding="utf-8")
-    assert "KillMode=process" in up_svc and "MemoryHigh=512M" in up_svc and "MemoryMax=900M" in up_svc and "CPUQuota=60%" in up_svc
+    assert "KillMode=control-group" in up_svc and "MemoryHigh=512M" in up_svc and "MemoryMax=900M" in up_svc and "CPUQuota=120%" in up_svc
     assert "/run/user/1000" not in up_svc
 
     hd_src = HEARTH_BIN.read_text(encoding="utf-8")

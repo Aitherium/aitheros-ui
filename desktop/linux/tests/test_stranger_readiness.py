@@ -60,7 +60,9 @@ def test_stranger_zero_account_standalone_defaults_and_signed_in_parity(tmp_path
     assert brand_ad["portal_url"] == ""
 
     pill = sm.workspace_pill_payload(cfg_path=cfg_p, home=stranger_home)
-    assert pill["text"] == "◫ On This PC ▾"
+    assert pill["text"] == "◈ AitherOS ▾"
+    assert pill["workspace"] == "On This PC"
+    assert "On This PC (Standalone)" in pill["tooltip"]
     assert pill["standalone"] is True
     assert pill["oidc_issuer"] == ""
     for leaked in ("tnt_aitherium", "Garg", "David", "idp.aitherium.com"):

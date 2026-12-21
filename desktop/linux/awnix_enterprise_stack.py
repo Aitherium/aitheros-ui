@@ -1942,7 +1942,8 @@ def skydive_dispatch(
     model_dir = Path(os.environ.get("AWZEAL_MODEL_DIR") or (home_dir / ".local" / "share" / "awnix" / "models"))
     skydive_gguf = (model_dir / "AitherBits-4B-v3-Hadamard-PTQ2_A32.gguf").is_file()
     molmo_lora = (model_dir / "AitherBits-4B-v3-MolmoWeb2-LoRA.gguf").is_file()
-    target_url = str(url or "").strip()
+    explicit_url = str(url or "").strip()
+    target_url = explicit_url
     if not target_url and clean_task:
         m_url = re.search(r"https?://[^\s\"'<>]+", clean_task)
         if m_url:
@@ -1987,7 +1988,7 @@ def skydive_dispatch(
                 ground_plan = str((ch[0].get("message") or {}).get("content") or "").strip()[:800]
 
     return {
-        "ok": True if (not target_url or dispatched) else False,
+        "ok": True if (not explicit_url or dispatched) else False,
         "target": "skydive",
         "task": clean_task,
         "url": target_url or ob_st.get("url") or DEFAULT_OBSCURA_URL,
@@ -2608,12 +2609,20 @@ def _self_test() -> int:
             assert m2["http_status"] == 503 and m2["error"] == "aithermail_offline", m2
             m3 = aithermail_send("buyer@example.com", "Proposal", "Hello team", confirm_token=m1["confirm_token"], confirm=True, home=h, mail_url="http://127.0.0.1:9")
             assert m3["http_status"] == 403 and m3["error"] == "invalid_or_used_token", m3
-            a2a = a2a_delegate("@atlas", "Prepare Q2 architecture brief", workspace="acme", deal_id=c["deal"]["id"], home=h)
-            assert a2a["ok"] and a2a["bead"]["cluster"] == "a2a:workforce", a2a
-            g2 = get_beadspace_enterprise_graph(home=h)
-            assert g2["summary"]["a2a_tasks"] == 1 and any(n["kind"] == "a2a_task" for n in g2["nodes"]), g2["summary"]
-            sd = skydive_dispatch("skydive", task="Inspect CRM", home=h, obscura_url="http://127.0.0.1:9")
-            assert sd["ok"] and sd["target"] == "skydive" and sd["reachable"] is False, sd
+            prev_awzeal = os.environ.get("AWZEAL_URL")
+            os.environ["AWZEAL_URL"] = "http://127.0.0.1:9"
+            try:
+                a2a = a2a_delegate("@atlas", "Prepare Q2 architecture brief", workspace="acme", deal_id=c["deal"]["id"], home=h)
+                assert a2a["ok"] and a2a["bead"]["cluster"] == "a2a:workforce", a2a
+                g2 = get_beadspace_enterprise_graph(home=h)
+                assert g2["summary"]["a2a_tasks"] == 1 and any(n["kind"] == "a2a_task" for n in g2["nodes"]), g2["summary"]
+                sd = skydive_dispatch("skydive", task="Inspect CRM", home=h, obscura_url="http://127.0.0.1:9")
+                assert sd["ok"] and sd["target"] == "skydive" and sd["reachable"] is False, sd
+            finally:
+                if prev_awzeal is None:
+                    os.environ.pop("AWZEAL_URL", None)
+                else:
+                    os.environ["AWZEAL_URL"] = prev_awzeal
 
             # M7 Proton Suite checks (SoD, Breakglass exclusion, secret-shape rejection, offline honesty)
             ps = get_proton_status(home=h, force_refresh=True)

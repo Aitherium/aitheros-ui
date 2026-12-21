@@ -51,7 +51,7 @@ def test_trio_sysops_device_pills_escape_pango_markup():
         sysops = sm.sysops_pill_payload()
     _assert_valid_pango_tooltip(sysops)
     assert "aw* Living OS Spine" in sysops["tooltip"]
-    assert "aw* Spine &amp; Launchers" in sysops["tooltip"]
+    assert "Spine &amp; Mission Control" in sysops["tooltip"]
     assert "dual &amp; &lt;fast&gt;" in sysops["tooltip"]
 
     with mock.patch.object(sm, "_read_net_summary", return_value=("", "AT&T <5G>", True)), \

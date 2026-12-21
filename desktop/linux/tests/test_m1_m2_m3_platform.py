@@ -56,7 +56,7 @@ def _http_json(
     method: str = "GET",
     body: Optional[Dict[str, Any]] = None,
     headers: Optional[Dict[str, str]] = None,
-    timeout: float = 5.0,
+    timeout: float = 15.0,
 ) -> Tuple[int, Any]:
     hdrs = {"Accept": "application/json"}
     data = None

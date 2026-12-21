@@ -343,7 +343,8 @@ def test_r2_unbranded_aitherium_pill_and_obsidian_mark_no_fedora_glyph():
         )
         assert p1.returncode == 0, f"workspace-pill failed: {p1.stderr}"
         out1 = json.loads(p1.stdout.strip())
-        assert "On This PC" in out1["text"], f"Expected standalone top-bar pill to display On This PC, got {out1}"
+        assert out1["text"] == "◈ AitherOS ▾", f"Expected unified standalone pill text, got {out1}"
+        assert out1.get("workspace") == "On This PC" and "On This PC (Standalone)" in out1.get("tooltip", ""), f"Expected standalone workspace metadata On This PC, got {out1}"
         assert out1.get("standalone") is True
 
         prof_unbranded = shell_mod.load_brand_profile(

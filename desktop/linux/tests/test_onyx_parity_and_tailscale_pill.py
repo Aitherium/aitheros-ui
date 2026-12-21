@@ -27,7 +27,7 @@ def test_device_and_sysops_pills_show_live_tailscale_status():
          mock.patch.object(sm, "_read_bt_summary", return_value=(True, 0)), \
          mock.patch.object(sm, "_read_battery_info", return_value=(93, "Discharging")):
         dev = sm.device_pill_payload()
-    assert "◈ 3" in dev["text"], dev
+    assert "Mesh .3" in dev["text"], dev
     assert "100.64.0.3" in dev["tooltip"] and "6/7 peers" in dev["tooltip"], dev
 
     with mock.patch.object(sm, "_read_net_summary", return_value=("\uf1eb", "Wi-Fi", True)), \
@@ -35,7 +35,7 @@ def test_device_and_sysops_pills_show_live_tailscale_status():
          mock.patch.object(sm, "_read_bt_summary", return_value=(False, 0)), \
          mock.patch.object(sm, "_read_battery_info", return_value=(80, "Charging")):
         dev_off = sm.device_pill_payload()
-    assert "◈ Off" in dev_off["text"] and "Disconnected" in dev_off["tooltip"], dev_off
+    assert "Mesh Off" in dev_off["text"] and "Disconnected" in dev_off["tooltip"], dev_off
 
     with mock.patch.object(sm, "_read_hw_telemetry", return_value=(12.0, 32.0, 37, 48)), \
          mock.patch.object(sm, "_read_active_posture", return_value="creator"), \

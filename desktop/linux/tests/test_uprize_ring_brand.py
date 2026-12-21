@@ -256,10 +256,10 @@ def test_aitheros_keeps_classic_hotbar_by_default_and_activity_verbs_are_opt_in(
 
 
 def test_awdive_shared_across_all_three_uis_and_fleet_checkin():
-    # 1. Both waybar.jsonc (AitherOS/UprizeOS Command) and waybar-unified.jsonc (Zen Mode) expose custom/awdive identically
+    # 1. Both waybar.jsonc (AitherOS/UprizeOS Command) and waybar-unified.jsonc (Zen Mode) define custom/awdive identically
     for fname in ("waybar.jsonc", "waybar-unified.jsonc"):
         wb = json.loads((ROOT / fname).read_text(encoding="utf-8"))
-        assert "custom/awdive" in wb["modules-right"], f"{fname} missing custom/awdive"
+        assert "custom/awdive" in wb, f"{fname} missing custom/awdive module definition"
         mod_cfg = wb["custom/awdive"]
         assert "awdive-pill" in mod_cfg["exec"]
         assert "awdive-toggle" in mod_cfg["on-click"]

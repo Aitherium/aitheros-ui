@@ -1169,8 +1169,8 @@ def test_memory_pressure_guard_relief_and_hearth_cpu_limits(tmp_path: Path):
     hs_txt = HEARTH_SERVICE.read_text(encoding="utf-8")
     assert "MemoryHigh=384M" in hs_txt
     assert "MemoryMax=640M" in hs_txt
-    assert "CPUQuota=35%" in hs_txt
-    assert "KillMode=process" in hs_txt
+    assert "CPUQuota=60%" in hs_txt
+    assert "KillMode=control-group" in hs_txt
     assert "WAYLAND_DISPLAY" in hs_txt
 
     hd_txt = HEARTH_DESKTOP.read_text(encoding="utf-8")

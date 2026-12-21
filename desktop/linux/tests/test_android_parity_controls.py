@@ -34,12 +34,13 @@ def _load_cc():
 
 def test_preserves_valid_tabs_and_maps_four_android_mdm_domains():
     mod = _load_cc()
-    assert mod.VALID_TABS == ("wifi", "bluetooth", "audio", "display")
-    assert mod.ANDROID_DOMAINS == ("fleet", "fairies", "local_ai", "system")
+    assert mod.VALID_TABS == ("wifi", "bluetooth", "audio", "display", "gaming")
+    assert mod.ANDROID_DOMAINS == ("fleet", "fairies", "local_ai", "system", "gaming")
 
     assert mod.parse_daemon_command("toggle wifi") == ("toggle", "wifi")
     assert mod.parse_daemon_command("show audio") == ("show", "audio")
     assert mod.parse_daemon_command("bench display") == ("bench", "display")
+    assert mod.parse_daemon_command("show gaming") == ("show", "gaming")
     assert mod.parse_daemon_command("hide") == ("hide", "wifi")
 
     assert mod.parse_daemon_command("show fleet") == ("show", "wifi")
@@ -49,7 +50,7 @@ def test_preserves_valid_tabs_and_maps_four_android_mdm_domains():
     assert mod.parse_daemon_command("show system") == ("show", "display")
 
     src = CC_BIN.read_text(encoding="utf-8")
-    for label in ('"Fleet"', '"Fairies"', '"Local AI"', '"System"'):
+    for label in ('"Fleet"', '"Fairies"', '"Local AI"', '"System"', '"Gaming"'):
         assert label in src
 
 
