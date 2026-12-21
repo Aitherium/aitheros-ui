@@ -2723,7 +2723,27 @@ function createEncasingShell({
       openLocalMissionControl("/ops", /mission control|ops|127\.0\.0\.1:9446\/ops/i, { width: 1360, height: 880, title: "Mission Control · Ops", key: "ops" });
       return;
     }
-    if (cmd === "app.openaw") { openNativeAppWindow("https://openaw.org/", /openaw/i, { width: 1280, height: 840, title: "openAW", key: "openaw" }); return; }
+    if (cmd === "app.openaw" || cmd.startsWith("app.openaw:")) {
+      let openawUrl = "https://www.openaw.org/";
+      try {
+        const homeDir = os.homedir();
+        const explicitSlug = cmd.startsWith("app.openaw:") ? cmd.slice("app.openaw:".length).trim().toLowerCase() : "";
+        const oawFile = path.join(homeDir, ".aither", "openaw.json");
+        const wsFile = path.join(homeDir, ".aither", "active-workspace.json");
+        const oawCfg = fs.existsSync(oawFile) ? JSON.parse(fs.readFileSync(oawFile, "utf8")) : {};
+        const wsCfg = fs.existsSync(wsFile) ? JSON.parse(fs.readFileSync(wsFile, "utf8")) : {};
+        const origin = String(oawCfg.origin || "https://www.openaw.org").replace(/\/+$/, "");
+        const tenantMap = (oawCfg.tenant_world_map && typeof oawCfg.tenant_world_map === "object") ? oawCfg.tenant_world_map : {};
+        const activeSlug = explicitSlug || (wsCfg.tenant_id && tenantMap[wsCfg.tenant_id]) || oawCfg.active_world || "";
+        if (/^https?:\/\//i.test(origin)) {
+          openawUrl = activeSlug && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(activeSlug)
+            ? `${origin}/#p=${encodeURIComponent(activeSlug)}`
+            : `${origin}/`;
+        }
+      } catch { /* fallback to default openaw.org */ }
+      openNativeAppWindow(openawUrl, /openaw/i, { width: 1280, height: 840, title: "openAW", key: "openaw" });
+      return;
+    }
     if (cmd === "app.ctrlctr") {
       openLocalMissionControl("/settings", /settings|127\.0\.0\.1:9446\/settings/i, { width: 1160, height: 800, title: "AitherOS Settings", key: "settings" });
       return;
