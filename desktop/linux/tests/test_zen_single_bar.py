@@ -259,7 +259,8 @@ def test_zen_mode_stops_mmo_hotbar_and_closes_redundant_embed_taskbar():
         assert "awnix-mmo-hotbar.service" in flat_stopped
         assert "awnix-right-handle.service" in flat_stopped
         assert "awnix-taskbar-top.service" in flat_stopped
-        assert "awnix-stage.service" in flat_stopped
+        # Zen Mode hides heavy sidebars/hotbar/overlays but MUST keep Stage Manager (awnix-stage.service) alive!
+        assert "awnix-stage.service" not in flat_stopped
         # Zen Mode is truly Clean Fullscreen: 0 bottom reserve + closes redundant embed/os web taskbar windows.
         assert ["hyprctl", "keyword", "monitor", "eDP-1,addreserved,0,0,0,0"] in calls
         assert any(

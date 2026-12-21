@@ -89,8 +89,8 @@ def test_hotbar_adaptive_pattern_and_multi_pid_kill(tmp_path: Path, monkeypatch:
         ("aitheros", "command", True, True, True),
         ("uprizeos", "command", False, False, True),
         ("hearth", "command", False, False, False),
-        ("aitheros", "zen", False, False, False),
-        ("uprizeos", "zen", False, False, False),
+        ("aitheros", "zen", False, False, True),
+        ("uprizeos", "zen", False, False, True),
         ("hearth", "zen", False, False, False),
     ],
 )
@@ -259,17 +259,31 @@ def test_awnix_bars_sync_uprizeos_stops_hotbar_and_zen_hearth_stop_stage(tmp_pat
     assert "awnix-waybar-top.service" in start_cmds[0]
     assert "awnix-uprize-desktop.service" in start_cmds[0]
 
-    # Zen & Hearth stop awnix-stage.service and kill stray awnix-stage
-    for st in (
+    # Hearth stops awnix-stage.service (and kills stray awnix-stage), whereas Zen Mode on AitherOS/UprizeOS
+    # MUST keep awnix-stage.service alive so Stage Manager never gets murdered mid-session!
+    killed_pats.clear()
+    hearth_act = bs.sync_boot_surfaces(
         {"ui_shell": "hearth", "is_zen": False, "top_bar_mode": "single", "canvas_enabled": True, "brand": "Hearth"},
+        home=tmp_path,
+        script_dir=LINUX_DIR,
+        sleep_fn=lambda _s: None,
+    )
+    assert "awnix-stage.service" in hearth_act["stopped_units"]
+    assert "awnix-mmo-hotbar.service" in hearth_act["stopped_units"]
+    assert "awnix-stage" in killed_pats
+    assert "awnix-mmo-hotbar" in killed_pats
+
+    killed_pats.clear()
+    zen_act = bs.sync_boot_surfaces(
         {"ui_shell": "aitheros", "is_zen": True, "top_bar_mode": "single", "canvas_enabled": True, "brand": "AitherOS"},
-    ):
-        killed_pats.clear()
-        act = bs.sync_boot_surfaces(st, home=tmp_path, script_dir=LINUX_DIR, sleep_fn=lambda _s: None)
-        assert "awnix-stage.service" in act["stopped_units"]
-        assert "awnix-mmo-hotbar.service" in act["stopped_units"]
-        assert "awnix-stage" in killed_pats
-        assert "awnix-mmo-hotbar" in killed_pats
+        home=tmp_path,
+        script_dir=LINUX_DIR,
+        sleep_fn=lambda _s: None,
+    )
+    assert "awnix-stage.service" not in zen_act["stopped_units"]
+    assert "awnix-stage" not in killed_pats
+    assert "awnix-mmo-hotbar.service" in zen_act["stopped_units"]
+    assert "awnix-mmo-hotbar" in killed_pats
 
 
 # ── 3. UprizeOS Hyprland emerald #10b981 active border & batched hyprctl ──────────────

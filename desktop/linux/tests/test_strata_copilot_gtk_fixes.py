@@ -307,7 +307,7 @@ def test_uprizeos_native_stack_in_fleet_checkin_and_stage_off_on_zen():
     ad_src = (LINUX_DIR / "aither-desktop").read_text(encoding="utf-8")
     assert "launch_uprize_native_stack" in ad_src
     assert '"awnix-stage.service"' in ad_src
-    assert "want_stage = (not zen) and (not is_hearth_shell)" in ad_src
+    assert "want_stage = not is_hearth_shell" in ad_src
     fc_src = (LINUX_DIR / "awnix-fleet-checkin").read_text(encoding="utf-8")
     assert '"awnix-a2ui-host"' in fc_src
     assert "AITHER_HARNESS_ALLOWED_ORIGINS=" in fc_src

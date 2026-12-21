@@ -1620,14 +1620,17 @@ def apply_monitor_reserved(
 def _should_reserve_bottom(cfg: Dict[str, Any]) -> bool:
     """Return True only when Hyprland monitor addreserved needs 56px bottom clearance."""
     zen = is_zen_mode(cfg)
+    if zen:
+        # Zen Mode never renders a bottom dock/hotbar; keep 0px bottom reserve unconditionally.
+        return False
     sh = str(cfg.get("ui_shell") or "").strip().lower()
     if sh in ("hearth", "family", "seed", "aither-hearth", "uprizeos", "uprize", "activity", "spatial"):
         return False
     mods = cfg.get("modules") or {}
     has_hotbar_bin = (HOME / ".local/bin/awnix-mmo-hotbar").exists()
-    hotbar_on = bool(mods.get("mmo_hotbar", not zen)) and has_hotbar_bin
-    dock_on = bool(mods.get("bottom_dock", False))
-    return (not hotbar_on) and (dock_on or not zen)
+    hotbar_on = bool(mods.get("mmo_hotbar", True)) and has_hotbar_bin
+    dock_on = bool(mods.get("bottom_dock", False)) and bool(cfg.get("bottom_dock_user_enabled", False))
+    return (not hotbar_on) and (dock_on or True)
 
 
 def build_monitor_reserved_keyword(cfg: Dict[str, Any], monitor_name: Optional[str] = None) -> str:
@@ -1642,7 +1645,7 @@ def apply_monitor_reserved_for_cfg(cfg: Dict[str, Any], monitor_name: Optional[s
     """Apply monitor bottom reserve matching active bottom bar (hotbar native vs opt-in bottom_dock)."""
     zen = is_zen_mode(cfg)
     sh = str(cfg.get("ui_shell") or "").strip().lower()
-    if sh in ("hearth", "family", "seed", "aither-hearth", "uprizeos", "uprize", "activity", "spatial"):
+    if zen or sh in ("hearth", "family", "seed", "aither-hearth", "uprizeos", "uprize", "activity", "spatial"):
         apply_monitor_reserved(
             True,
             monitor_name=monitor_name,
@@ -1653,7 +1656,7 @@ def apply_monitor_reserved_for_cfg(cfg: Dict[str, Any], monitor_name: Optional[s
     mods = cfg.get("modules") or {}
     has_hotbar_bin = (HOME / ".local/bin/awnix-mmo-hotbar").exists()
     hotbar_on = bool(mods.get("mmo_hotbar", not zen)) and has_hotbar_bin
-    dock_on = bool(mods.get("bottom_dock", False))
+    dock_on = bool(mods.get("bottom_dock", False)) and bool(cfg.get("bottom_dock_user_enabled", False))
     apply_monitor_reserved(
         zen,
         monitor_name=monitor_name,
@@ -4311,8 +4314,9 @@ def reconcile_modules(
         st["gestures"] = False
 
     if not unified:
-        # 3b. Stage Manager daemon (awnix-stage): stopped in Zen & Hearth; kept clean in AitherOS & UprizeOS
-        want_stage = (not zen) and (not is_hearth_shell)
+        # 3b. Stage Manager daemon (awnix-stage): active in AitherOS, UprizeOS, AND Zen Mode;
+        # only Hearth stops Stage Manager (gracefully restoring staged windows first).
+        want_stage = not is_hearth_shell
         if want_stage:
             installed_stage, _ = _find_installed_user_units(["awnix-stage.service"])
             if installed_stage and not active_map.get("awnix-stage.service"):
@@ -4320,6 +4324,7 @@ def reconcile_modules(
             st["stage"] = bool(installed_stage or active_map.get("awnix-stage.service"))
         else:
             if active_map.get("awnix-stage.service"):
+                _graceful_stop_stage(home=HOME)
                 units_to_stop.append("awnix-stage.service")
             _kill_matching_procs(r"awnix-stage(?:\s|$)")
             st["stage"] = False
@@ -5405,30 +5410,42 @@ def apply_layout_command(
                 # Waybar reloads style.css live on SIGUSR2 (~20ms, zero top-bar teardown)
                 _reload_waybar_smooth(force_restart=False)
         if zen:
+            cur_shell_zen = str(cfg.get("ui_shell") or "aitheros").strip().lower()
+            is_hearth_zen = cur_shell_zen in ("hearth", "family", "seed", "aither-hearth")
+            is_real_home = (theme_dir is None) and ((eff_home is None) or (eff_home.resolve() == HOME.resolve()))
             if shutil.which("systemctl"):
+                zen_stop_units = [
+                    "awnix-taskbar-top.service",
+                    "awnix-desktop-canvas.service",
+                    "awnix-uprize-desktop.service",
+                    "awnix-hearth-desktop.service",
+                    "awnix-mmo-hotbar.service",
+                    "awnix-right-handle.service",
+                ]
+                if is_hearth_zen:
+                    if is_real_home:
+                        _graceful_stop_stage(home=eff_home or HOME)
+                    zen_stop_units.append("awnix-stage.service")
                 subprocess.run(
-                    [
-                        "systemctl", "--user", "stop", "--no-block",
-                        "awnix-taskbar-top.service",
-                        "awnix-desktop-canvas.service",
-                        "awnix-uprize-desktop.service",
-                        "awnix-hearth-desktop.service",
-                        "awnix-mmo-hotbar.service",
-                        "awnix-right-handle.service",
-                        "awnix-stage.service",
-                    ],
+                    ["systemctl", "--user", "stop", "--no-block", *zen_stop_units],
                     check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
-            is_real_home = (theme_dir is None) and ((eff_home is None) or (eff_home.resolve() == HOME.resolve()))
+                if not is_hearth_zen:
+                    subprocess.run(
+                        ["systemctl", "--user", "start", "--no-block", "awnix-stage.service"],
+                        check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
             if is_real_home:
-                for d_pat in (
+                zen_kill_pats = [
                     "awnix-shell-mode --left-rail",
                     "awnix-shell-mode --right-handle",
                     r"awnix-mmo-hotbar(?:\s|$)",
-                    r"awnix-stage(?:\s|$)",
                     r"awnix-hearth-desktop(?:\s|$)",
                     r"awnix-uprize-desktop(?:\s|$)",
-                ):
+                ]
+                if is_hearth_zen:
+                    zen_kill_pats.append(r"awnix-stage(?:\s|$)")
+                for d_pat in zen_kill_pats:
                     _kill_matching_procs(d_pat)
                 _close_web_overlay_windows()
             _close_embed_taskbar_windows()
@@ -5456,6 +5473,8 @@ def apply_layout_command(
                     has_hearth_bin=has_hearth_bin,
                 )
                 if is_hearth_live:
+                    if is_real_home and theme_dir is None:
+                        _graceful_stop_stage(home=eff_home or HOME)
                     subprocess.run(["systemctl", "--user", "stop", "--no-block", "awnix-stage.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 else:
                     subprocess.run(["systemctl", "--user", "start", "--no-block", "awnix-stage.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -5756,6 +5775,25 @@ def _list_web_overlay_window_addrs(env: Optional[Dict[str, str]] = None) -> List
         return addrs
     except Exception:
         return []
+
+
+def _graceful_stop_stage(home: Optional[Path] = None) -> None:
+    """Restore any windows parked in special:stage-* and set layout-mode to tile BEFORE stopping awnix-stage."""
+    h = home or HOME
+    stage_bin = h / ".local" / "bin" / "awnix-stage"
+    if not stage_bin.is_file():
+        return
+    try:
+        subprocess.run(
+            [str(stage_bin), "off"],
+            env=_hypr_env(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=2.0,
+        )
+    except Exception:
+        pass
 
 
 def _close_web_overlay_windows(env: Optional[Dict[str, str]] = None) -> int:
@@ -6396,6 +6434,7 @@ def apply_ui_shell(
                     )
                     _wait_surface_ready("http://127.0.0.1:47942/health", "awnix-hearth-desktop", timeout_s=2.0, settle_s=0.10)
             if shutil.which("systemctl"):
+                _graceful_stop_stage(home=h)
                 _systemctl_batch(
                     "stop",
                     [

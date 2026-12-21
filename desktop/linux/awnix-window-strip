@@ -528,6 +528,7 @@ def restore_docked_windows(
     else:
         targets = docked_on_cur if docked_on_cur else docked
 
+    stage_on = _stage_mode_active()
     cmds: List[str] = []
     restored_addrs: List[str] = []
     last_addr = ""
@@ -542,6 +543,9 @@ def restore_docked_windows(
         last_target_ws = target_ws
         restored_addrs.append(addr)
         cmds.append(f"dispatch movetoworkspacesilent {target_ws},address:{addr}")
+        cmds.append(f"dispatch setprop address:{addr} alpha 1.00 lock")
+        if not stage_on and c.get("floating"):
+            cmds.append(f"dispatch settiled address:{addr}")
     for m in mons if isinstance(mons, list) else []:
         sp = str((m.get("specialWorkspace") or {}).get("name") or "")
         if sp in DOCKED_SPECIAL_NAMES:
@@ -998,6 +1002,7 @@ def main(argv: List[str]) -> int:
             return 0
         if w["ws_id"] < 0:
             batch_cmds.append(f"dispatch movetoworkspacesilent {target_ws},address:{addr}")
+            batch_cmds.append(f"dispatch setprop address:{addr} alpha 1.00 lock")
             if not stage_on and w.get("floating"):
                 batch_cmds.append(f"dispatch settiled address:{addr}")
             if target_ws != cur_ws:

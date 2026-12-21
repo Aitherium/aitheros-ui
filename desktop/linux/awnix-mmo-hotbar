@@ -2727,8 +2727,14 @@ def _direct_dock_action(act: str, *, target_addr: str = "") -> Dict[str, Any]:
             sz = aw.get("size") or [0, 0]
             if len(at) >= 2 and len(sz) >= 2:
                 _fire_window_fx_direct(float(at[0]), float(at[1]), float(sz[0]), float(sz[1]), "out", snap=True)
+            if int(aw.get("fullscreen") or 0) > 0 or int(aw.get("fullscreenClient") or 0) > 0:
+                _hyprctl("--batch", f"dispatch focuswindow address:{addr} ; dispatch fullscreenstate 0 0")
             _hyprctl("dispatch", "movetoworkspacesilent", f"special:hotbar,address:{addr}")
         _close_special_hotbar_direct()
+        try:
+            subprocess.Popen(["pkill", "-RTMIN+15", "-x", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
         _osd("⬇ Minimized to Dock", f"↓{_short_label(cls, title)} → DOCK")
         return {"ok": True, "fallback": True, "action": act, "address": addr}
 
