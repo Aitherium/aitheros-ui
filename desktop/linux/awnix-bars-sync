@@ -196,6 +196,7 @@ def read_desktop_state(desktop_cfg: Optional[Path] = None) -> Dict[str, Any]:
         "canvas_enabled": True,
         "legacy_cairo_canvas": False,
         "brand": "",
+        "bottom_dock_user_disabled": False,
         "modules": {},
     }
     if not p.is_file():
@@ -227,6 +228,7 @@ def read_desktop_state(desktop_cfg: Optional[Path] = None) -> Dict[str, Any]:
             "canvas_enabled": bool(mods.get("canvas", True)),
             "legacy_cairo_canvas": bool(d.get("legacy_cairo_canvas", False)),
             "brand": str(d.get("brand") or "").strip(),
+            "bottom_dock_user_disabled": bool(d.get("bottom_dock_user_disabled", False)),
             "modules": dict(mods),
         }
     except Exception:
@@ -613,14 +615,21 @@ def sync_boot_surfaces(
     if shutil.which("pkill"):
         subprocess.run(["pkill", "-x", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
+    zen_wants_dock = (
+        is_zen
+        and (not is_hearth)
+        and (not is_uprize)
+        and (not bool(state.get("bottom_dock_user_disabled", False)))
+    )
     stray_patterns: List[str] = []
     if is_hearth or is_zen or is_uprize:
         stray_patterns.extend([
             "awnix-mmo-hotbar",
             "awnix-shell-mode --left-rail",
             "awnix-shell-mode --right-handle",
-            "awnix-shell-mode --bottom-dock",
         ])
+        if not zen_wants_dock:
+            stray_patterns.append("awnix-shell-mode --bottom-dock")
     if is_hearth:
         stray_patterns.append("awnix-stage")
     if is_uprize or is_zen or not use_living_seed:
@@ -628,7 +637,7 @@ def sync_boot_surfaces(
     if stray_patterns:
         actions["killed_pids"] = _terminate_stray_processes(stray_patterns)
 
-    if is_hearth or is_zen or is_uprize:
+    if is_hearth or is_uprize or (is_zen and not zen_wants_dock):
         _clear_bottom_reserve()
         actions["cleared_bottom_reserve"] = True
 

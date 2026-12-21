@@ -460,10 +460,13 @@ def load_config(cfg_path: Optional[Path] = None) -> Dict[str, Any]:
                     for mk, mv in raw["modules"].items():
                         merged_mods[mk] = bool(mv)
                     cfg["modules"] = merged_mods
-                # Never force the redundant /embed/taskbar bottom_dock unless the user explicitly opted in:
-                # Top unified Waybar owns windows/launcher/Wi-Fi/clock in Zen Mode (Clean Fullscreen),
-                # and awnix-mmo-hotbar owns the bottom strip in Command Cockpit Mode.
-                if cfg["modules"].get("bottom_dock", False) and not cfg.get("bottom_dock_user_enabled"):
+                # Never force the redundant /embed/taskbar bottom_dock in Command/Hearth/Uprize unless user opted in.
+                # In Zen Mode on AitherOS, bottom_dock hosts the aitherium.com/os taskbar by default unless disabled.
+                if (
+                    not is_zen_mode(cfg)
+                    and cfg["modules"].get("bottom_dock", False)
+                    and not cfg.get("bottom_dock_user_enabled")
+                ):
                     cfg["modules"]["bottom_dock"] = False
                 if isinstance(raw.get("theme"), str):
                     # Preserve legacy string theme (e.g. "gargbot") verbatim!
@@ -1876,6 +1879,7 @@ beam-thickness=2
 clipboard-copy=Control+Shift+c XF86Copy Control+Insert
 clipboard-paste=Control+Shift+v XF86Paste Shift+Insert
 primary-paste=none
+spawn-terminal=Control+Shift+t Control+Shift+n
 
 [mouse-bindings]
 primary-paste=none
@@ -4357,7 +4361,7 @@ def reconcile_modules(
             default_on = False if key == "bottom_dock" else True
             if key == "bottom_dock":
                 want_mod = (
-                    bool(mods.get("bottom_dock", False))
+                    bool(mods.get("bottom_dock", zen))
                     and (zen or bool(cfg.get("bottom_dock_user_enabled", False)))
                     and (not bool(cfg.get("bottom_dock_user_disabled", False)))
                     and (not is_hearth_shell)

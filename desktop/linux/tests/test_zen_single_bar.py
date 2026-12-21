@@ -407,10 +407,16 @@ def test_tenant_taskbar_url_and_hypr_rules():
         cfg = home / ".config" / "awnix" / "desktop.json"
         cfg.parent.mkdir(parents=True)
         cfg.write_text(json.dumps({"brand": "Aitherium", "tenant": "tnt_aitherium"}), encoding="utf-8")
-        assert sm.resolve_taskbar_url(cfg_path=cfg, home=home) == "https://aitherium.com/os/?mode=overlay&desk=1&host=awnix"
+        assert sm.resolve_taskbar_url(cfg_path=cfg, home=home) == "https://app.aitherium.com/embed/taskbar?host=awnix"
 
         cfg.write_text(json.dumps({"brand": "GargBot", "tenant": "tnt_garg", "portal_url": "https://garg.aitherium.com"}), encoding="utf-8")
-        assert sm.resolve_taskbar_url(cfg_path=cfg, home=home) == "https://garg.aitherium.com/os/?mode=overlay&desk=1&host=awnix"
+        assert sm.resolve_taskbar_url(cfg_path=cfg, home=home) == "https://garg.aitherium.com/embed/taskbar/?host=awnix"
+
+    sm_src = (LINUX_DIR / "awnix-shell-mode").read_text(encoding="utf-8")
+    assert "is_os_overlay and bool(addr) and active_addr == addr" not in sm_src, (
+        "Never expand bottom dock to 1920x640 on focus (causes solid white wall in Wayland Chromium)"
+    )
+    assert "mint_external_handoff_url" in sm_src
 
     assert sm._is_taskbar_class("chrome-127.0.0.1__embed_taskbar-Default") is True
     assert sm._is_taskbar_class("chrome-app.aitherium.com__embed_taskbar-Default") is True

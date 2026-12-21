@@ -284,6 +284,26 @@ def test_awnix_bars_sync_uprizeos_stops_hotbar_and_zen_hearth_stop_stage(tmp_pat
     assert "awnix-stage" not in killed_pats
     assert "awnix-mmo-hotbar.service" in zen_act["stopped_units"]
     assert "awnix-mmo-hotbar" in killed_pats
+    # Zen Mode on AitherOS keeps bottom AitherOS taskbar alive across reboots unless explicitly disabled!
+    assert "awnix-shell-mode --bottom-dock" not in killed_pats
+    assert zen_act["cleared_bottom_reserve"] is False
+
+    killed_pats.clear()
+    zen_disabled_act = bs.sync_boot_surfaces(
+        {
+            "ui_shell": "aitheros",
+            "is_zen": True,
+            "top_bar_mode": "single",
+            "canvas_enabled": True,
+            "brand": "AitherOS",
+            "bottom_dock_user_disabled": True,
+        },
+        home=tmp_path,
+        script_dir=LINUX_DIR,
+        sleep_fn=lambda _s: None,
+    )
+    assert "awnix-shell-mode --bottom-dock" in killed_pats
+    assert zen_disabled_act["cleared_bottom_reserve"] is True
 
 
 # ── 3. UprizeOS Hyprland emerald #10b981 active border & batched hyprctl ──────────────

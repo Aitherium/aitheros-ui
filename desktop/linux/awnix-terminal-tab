@@ -122,18 +122,38 @@ def _hypr_activewindow() -> Dict[str, Any]:
         return {}
 
 
-def open_new_tab(*, force_awsh: bool = False, dry_run: bool = False) -> int:
+def _hypr_clients() -> List[Dict[str, Any]]:
+    try:
+        raw = subprocess.check_output(["hyprctl", "clients", "-j"], text=True, timeout=2.0)
+        data = json.loads(raw or "[]")
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _hypr_activeworkspace_id() -> int:
+    try:
+        raw = subprocess.check_output(["hyprctl", "activeworkspace", "-j"], text=True, timeout=2.0)
+        data = json.loads(raw or "{}")
+        return int(data.get("id") or 1)
+    except Exception:
+        return 1
+
+
+def open_new_tab(*, force_awsh: bool = False, split: bool = False, dry_run: bool = False) -> int:
     win = _hypr_activewindow()
     in_term = is_terminal_window(win)
     want_awsh = force_awsh or (in_term and is_awsh_window(win))
     cwd = resolve_terminal_cwd(int(win.get("pid") or 0)) if in_term else str(Path.home())
-    need_group = should_toggle_group(win)
-    exec_cmd = build_spawn_exec_cmd(cwd=cwd, want_awsh=want_awsh)
+    need_group = (not split) and should_toggle_group(win)
+    base_cmd = build_spawn_exec_cmd(cwd=cwd, want_awsh=want_awsh)
+    exec_cmd = f"[group new lock] {base_cmd}" if split else base_cmd
 
     if dry_run:
         print(json.dumps({
             "in_terminal": in_term,
             "need_togglegroup": need_group,
+            "split": split,
             "want_awsh": want_awsh,
             "cwd": cwd,
             "exec_cmd": exec_cmd,
@@ -143,8 +163,50 @@ def open_new_tab(*, force_awsh: bool = False, dry_run: bool = False) -> int:
     if not shutil.which("hyprctl"):
         return 1
     if need_group:
-        subprocess.run(["hyprctl", "dispatch", "togglegroup"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(
+            ["hyprctl", "--batch", "dispatch togglegroup;dispatch lockactivegroup lock"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
     subprocess.run(["hyprctl", "dispatch", "exec", exec_cmd], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return 0
+
+
+def adopt_existing_terminals(*, dry_run: bool = False) -> int:
+    """Wrap any already-open ungrouped terminals into locked Hyprland tab groups without losing focus."""
+    orig_win = _hypr_activewindow()
+    orig_addr = str(orig_win.get("address") or "")
+    orig_ws = _hypr_activeworkspace_id()
+    targets = [
+        c
+        for c in _hypr_clients()
+        if is_terminal_window(c)
+        and should_toggle_group(c)
+        and int((c.get("workspace") or {}).get("id") or 0) > 0
+        and c.get("address")
+    ]
+    if dry_run:
+        print(json.dumps({"adopted": [c["address"] for c in targets]}))
+        return 0
+    if not targets or not shutil.which("hyprctl"):
+        return 0
+    cmds: List[str] = []
+    for c in targets:
+        addr = str(c["address"])
+        cmds.append(f"dispatch focuswindow address:{addr}")
+        cmds.append("dispatch togglegroup")
+        cmds.append("dispatch lockactivegroup lock")
+    if orig_addr:
+        cmds.append(f"dispatch focuswindow address:{orig_addr}")
+    elif orig_ws > 0:
+        cmds.append(f"dispatch workspace {orig_ws}")
+    subprocess.run(
+        ["hyprctl", "--batch", ";".join(cmds)],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
     return 0
 
 
@@ -174,14 +236,16 @@ def _self_test() -> int:
 
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="1-key native multi-tab terminal launcher for Hyprland")
-    ap.add_argument("action", nargs="?", default="new", choices=("new", "self-test"))
+    ap.add_argument("action", nargs="?", default="new", choices=("new", "split", "adopt", "self-test"))
     ap.add_argument("--awsh", action="store_true", help="Open a new awsh tab regardless of active terminal type")
     ap.add_argument("--dry-run", action="store_true", help="Print planned action as JSON without dispatching")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args(argv)
     if args.self_test or args.action == "self-test":
         return _self_test()
-    return open_new_tab(force_awsh=args.awsh, dry_run=args.dry_run)
+    if args.action == "adopt":
+        return adopt_existing_terminals(dry_run=args.dry_run)
+    return open_new_tab(force_awsh=args.awsh, split=(args.action == "split"), dry_run=args.dry_run)
 
 
 if __name__ == "__main__":

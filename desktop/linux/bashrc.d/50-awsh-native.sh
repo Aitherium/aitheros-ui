@@ -43,4 +43,19 @@ if [ -n "${BASH_VERSION:-}" ]; then
     complete -W "status health open show app overlay decisions cards fleet speak start --background --help" awdesk
     complete -W "status update component awsh doctor calm security" awnix
     complete -W "status daemon toggle on off pause resume --waybar --json --self-test" awnix-calm
+
+    # Emit OSC 7 (CWD inheritance for foot Ctrl+Shift+T new tabs) and OSC 0 (meaningful Hyprland tab titles)
+    case "$-" in
+        *i*)
+            __awnix_term_osc() {
+                local _dir="${PWD/#$HOME/\~}"
+                printf '\033]7;file://%s%s\033\\' "${HOSTNAME:-localhost}" "${PWD}"
+                printf '\033]0;%s\007' "${_dir}"
+            }
+            case ";${PROMPT_COMMAND:-};" in
+                *";__awnix_term_osc;"*) ;;
+                *) PROMPT_COMMAND="__awnix_term_osc${PROMPT_COMMAND:+;${PROMPT_COMMAND}}" ;;
+            esac
+            ;;
+    esac
 fi

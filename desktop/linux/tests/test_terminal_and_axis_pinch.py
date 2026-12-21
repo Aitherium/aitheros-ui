@@ -53,6 +53,9 @@ def test_foot_ini_typography_padding_leading_and_contrast_in_both_renderers():
         assert "line-height=" not in rendered, f"{label} must NOT hardcode px line-height (clips descenders on HiDPI and Ctrl+= zoom)"
         assert "[scrollback]" in rendered and "lines=15000" in rendered, f"{label} missing scrollback config"
         assert "[cursor]" in rendered, f"{label} missing crisp cursor section"
+        assert "spawn-terminal=Control+Shift+t Control+Shift+n" in rendered, (
+            f"{label} must bind Ctrl+Shift+T to spawn-terminal for 1-key tabbed terminals"
+        )
         assert "00e5ff" in rendered, f"{label} must preserve theme accent"
         # bright3 must be distinct yellow/warn, NOT identical to cyan accent
         assert "bright3=00e5ff" not in rendered, f"{label} must not collapse bright3 yellow onto cyan accent"
@@ -124,10 +127,15 @@ def test_awnix_terminal_tab_auto_groups_and_preserves_type():
     assert tt._self_test() == 0
 
     conf = (LINUX_DIR / "hypr-conf.d" / "88-awnix-terminal-tabs.conf").read_text(encoding="utf-8")
+    assert "unbind = SUPER, T" in conf, "Must unbind vendor bindings.conf SUPER+T (awnix-theme pick) collision"
     assert "bind = SUPER, T, exec, $HOME/.local/bin/awnix-terminal-tab new" in conf
+    assert "windowrulev2 = group set lock invade, class:^(foot|footclient|awnix-awsh|awnix-aither-tui|awnix-pwsh|awcode)$" in conf
     assert "bind = SUPER ALT, Right, changegroupactive, f" in conf
     assert "bind = SUPER ALT, Left, changegroupactive, b" in conf
     assert "height = 28" in conf
+
+    bashrc = (LINUX_DIR / "bashrc.d" / "50-awsh-native.sh").read_text(encoding="utf-8")
+    assert "__awnix_term_osc" in bashrc and "\\033]7;file://" in bashrc and "\\033]0;" in bashrc
 
     fc = (LINUX_DIR / "awnix-fleet-checkin").read_text(encoding="utf-8")
     assert '"awnix-terminal-tab"' in fc
