@@ -847,7 +847,7 @@ function createEncasingShell({
   });
   const notesPath = path.join(os.homedir(), ".aither", "notes.md");
   const rolodexPath = path.join(os.homedir(), ".aither", "rolodex.json");
-  const ROLODEX_SCHEMA_VERSION = 7;
+  const ROLODEX_SCHEMA_VERSION = 8;
   const DEFAULT_DESK_ROLODEX = [
     { id: "darkmatters", title: "Dark Matters", subtitle: "The Lattice Realm — private RPG & 3D world (local :8799 or fleet)", kind: "app", target: "darkmatters", deck: "Play", favorite: true, openMode: "window", adminOnly: true, order: 0 },
     { id: "saga-studio", title: "Saga + World Studio", subtitle: "Worlds, Play, DarkMatter × Iris × Genie 4", kind: "app", target: "saga", deck: "Play", favorite: true, openMode: "window", order: 1 },
@@ -868,7 +868,7 @@ function createEncasingShell({
     { id: "openaw", title: "openAW.org", subtitle: "Open agentic collaboration & public/private projects", kind: "url", target: "https://www.openaw.org/", deck: "Ops", favorite: false, openMode: "tab", order: 16 },
     { id: "demos-hall", title: "Demos Hall", subtitle: "Living OS public demos & local AI", kind: "url", target: "https://demo.aitherium.com/", deck: "Play", favorite: false, openMode: "tab", order: 17 },
     { id: "obsidian-company-brain", title: "Obsidian Company Brain", subtitle: "Interactive Knowledge Graph Vault (People · Projects · Certs · Packs)", kind: "app", target: "obsidian", deck: "Ops", favorite: true, openMode: "window", order: 18 },
-    { id: "certtracker", title: "CertTracker & Resume Forge", subtitle: "Employee Certs, TC, 3-Source Epoch Rebuild & SF330 DOCX/PDF Resumes (:8792)", kind: "url", target: "http://127.0.0.1:8792/", deck: "Ops", favorite: true, openMode: "window", order: 19 },
+    { id: "gargtracker", title: "GargTracker & Resume Forge", subtitle: "Employee Certs, TC, 3-Source Epoch Rebuild & SF330 DOCX/PDF Resumes (:8792)", kind: "url", target: "http://127.0.0.1:8792/", deck: "Ops", favorite: true, openMode: "window", order: 19 },
     { id: "microsec", title: "Aither MicroSec", subtitle: "Mission Control → Security (:9446/?view=security) — zero-libc SOC, awseal signed rules, enforcement mode & patch sync", kind: "app", target: "microsec", deck: "Ops", favorite: true, openMode: "window", order: 20 },
     { id: "aither-chat", title: "AitherChat", subtitle: "Local-first AitherChat powered by awsh-agent (:10001/chat)", kind: "app", target: "chat", deck: "Ops", favorite: true, openMode: "window", order: 21 },
     { id: "decisions", title: "Decisions Inbox", subtitle: "Local-first Decision Cards Queue backed by awdesk (:47931 / :9446/decisions)", kind: "app", target: "decisions", deck: "Ops", favorite: true, openMode: "window", order: 22 },
@@ -890,12 +890,16 @@ function createEncasingShell({
     for (let i = 0; i < raw.length && out.length < 120; i++) {
       const r = raw[i];
       if (!r || typeof r !== "object") continue;
-      const id = String(r.id || `item-${i}`).trim().slice(0, 64);
+      let id = String(r.id || `item-${i}`).trim().slice(0, 64);
       const title = String(r.title || "").trim().slice(0, 80);
       const target = String(r.target || "").trim().slice(0, 512);
-      if (!id || !title || !target || seen.has(id)) continue;
-      seen.add(id);
       let nextTitle = title;
+      if (id === "certtracker") {
+        id = "gargtracker";
+        if (nextTitle === "CertTracker & Resume Forge") nextTitle = "GargTracker & Resume Forge";
+      }
+      if (!id || !nextTitle || !target || seen.has(id)) continue;
+      seen.add(id);
       let nextSub = typeof r.subtitle === "string" ? r.subtitle.trim().slice(0, 140) : "";
       let nextTarget = target;
       let nextKind = r.kind === "url" ? "url" : "app";
@@ -2808,14 +2812,14 @@ function createEncasingShell({
       if (t === "chat" || t === "aither-chat") { dispatchAction("chat.open"); return; }
       if (t === "skills") { dispatchAction("app.skills"); return; }
       if (t === "settings") { dispatchAction("settings.open"); return; }
-      if (t === "certtracker") { dispatchAction("app.certtracker"); return; }
+      if (t === "gargtracker" || t === "certtracker") { dispatchAction("app.gargtracker"); return; }
       if (t === "obsidian") { dispatchAction("app.obsidian"); return; }
       if (t === "microsec") { dispatchAction("app.microsec"); return; }
       openLocalMissionControl(`/?app=${encodeURIComponent(t)}`, new RegExp(t, "i"), { width: 1320, height: 860, standalone: true });
       return;
     }
     if (cmd === "app.gargbot") { openGargbot(); return; }
-    if (cmd === "app.certtracker") { openStandaloneApp("http://127.0.0.1:8792/", /certtracker|resume forge/i, { width: 1320, height: 860, title: "CertTracker & Resume Forge" }); return; }
+    if (cmd === "app.gargtracker" || cmd === "app.certtracker") { openStandaloneApp("http://127.0.0.1:8792/", /gargtracker|certtracker|resume forge/i, { width: 1320, height: 860, title: "GargTracker & Resume Forge" }); return; }
     if (cmd === "app.microsec") {
       openLocalMissionControl("/?view=security", /microsec|security|127\.0\.0\.1:9446/i, {
         width: 1320,

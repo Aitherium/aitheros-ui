@@ -370,29 +370,40 @@ def test_workspace_switch_resets_full_theme_dict_and_handles_negative_monitor_of
     assert dock_open[1] >= 32 and dock_open[1] + dock_open[3] == 1080
 
 
-def test_rolodex_registers_obsidian_company_brain_and_certtracker():
-    """Obsidian Company Brain and CertTracker & Resume Forge are registered in DEFAULT_AWNIX_ROLODEX (v15+)."""
+def test_rolodex_registers_obsidian_company_brain_and_gargtracker():
+    """Obsidian Company Brain and GargTracker & Resume Forge are registered in DEFAULT_AWNIX_ROLODEX (v24+)."""
     palette_mod = _load("awnix_palette_garg_apps", ROOT / "awnix-palette")
-    assert palette_mod.ROLODEX_SCHEMA_VERSION >= 15
+    assert palette_mod.ROLODEX_SCHEMA_VERSION >= 24
 
     by_id = {it["id"]: it for it in palette_mod.DEFAULT_AWNIX_ROLODEX}
     assert "obsidian-company-brain" in by_id
     assert by_id["obsidian-company-brain"]["title"] == "Obsidian Company Brain"
     assert by_id["obsidian-company-brain"]["target"] == "obsidian"
 
-    assert "certtracker" in by_id
-    assert by_id["certtracker"]["title"] == "CertTracker & Resume Forge"
-    assert by_id["certtracker"]["target"] == "http://127.0.0.1:8792/"
+    assert "gargtracker" in by_id
+    assert by_id["gargtracker"]["title"] == "GargTracker & Resume Forge"
+    assert by_id["gargtracker"]["target"] == "http://127.0.0.1:8792/"
 
     # Both must remain visible on customer tenants (e.g. GargBot) and migrate from v14
     migrated = palette_mod.migrate_rolodex_list([], version=14, customer_tenant=True)
     mig_ids = {it["id"] for it in migrated}
-    assert {"obsidian-company-brain", "certtracker"} <= mig_ids
+    assert {"obsidian-company-brain", "gargtracker"} <= mig_ids
+
+    # Legacy saved certtracker entry upgrades in-place to gargtracker without duplication
+    upgraded = palette_mod.migrate_rolodex_list(
+        [{"id": "certtracker", "title": "CertTracker & Resume Forge", "kind": "url", "target": "http://127.0.0.1:8792/", "deck": "Ops"}],
+        version=23,
+        customer_tenant=True,
+    )
+    gt_entries = [it for it in upgraded if it["id"] == "gargtracker"]
+    assert len(gt_entries) == 1
+    assert gt_entries[0]["title"] == "GargTracker & Resume Forge"
+    assert not any(it["id"] == "certtracker" for it in upgraded)
 
     obs_cmd = palette_mod.rolodex_cmd_for_item(by_id["obsidian-company-brain"])
-    cert_cmd = palette_mod.rolodex_cmd_for_item(by_id["certtracker"])
+    gt_cmd = palette_mod.rolodex_cmd_for_item(by_id["gargtracker"])
     assert "obsidian" in obs_cmd
-    assert "http://127.0.0.1:8792/" in cert_cmd
+    assert "http://127.0.0.1:8792/" in gt_cmd
 
 
 def test_gargbot_topbar_mode_switch_and_slate_gold_tokens():
