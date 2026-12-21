@@ -427,8 +427,325 @@ def build_serve_cmd(lane_id: Optional[str] = None) -> List[str]:
     return cmd
 
 
+def detect_gguf_arch(gguf_path: pathlib.Path) -> str:
+    """Read ``general.architecture`` from a GGUF header (fast 64 KiB peek, fails soft to '')."""
+    import struct
+
+    try:
+        with gguf_path.open("rb") as fh:
+            head = fh.read(65536)
+        key = b"general.architecture"
+        idx = head.find(key)
+        if idx == -1:
+            return ""
+        off = idx + len(key)
+        vtype = struct.unpack_from("<I", head, off)[0]
+        if vtype == 8:  # GGUF_TYPE_STRING
+            slen = struct.unpack_from("<Q", head, off + 4)[0]
+            if 0 < slen < 128:
+                return head[off + 12 : off + 12 + slen].decode("utf-8", "replace").strip().lower()
+    except Exception:
+        return ""
+    return ""
+
+
+def _auto_mmproj_for_gguf(gguf_path: pathlib.Path, arch: str) -> Optional[pathlib.Path]:
+    """Return a matching mmproj GGUF alongside ``gguf_path`` when applicable."""
+    env_mm = os.environ.get("AWZEAL_GPU_MMPROJ", "").strip()
+    if env_mm:
+        p = pathlib.Path(env_mm).expanduser()
+        return p if p.is_file() else None
+    name_l = gguf_path.name.lower()
+    mdir = gguf_path.parent
+    cands: List[str] = []
+    if arch == "qwen4exp" or "aitherzeal" in name_l or "qwen4" in name_l:
+        cands = ["mmproj-Qwen4-35B-A3B-Q8_0.gguf"]
+    elif "aitherbits-4b" in name_l or "bonsai-2-4b" in name_l:
+        cands = ["Ternary-Bonsai-2-4B-mmproj-Q8_0.gguf"]
+    elif "bonsai-2.5-27b" in name_l:
+        cands = ["Ternary-Bonsai-2.5-27B-mmproj-Q8_0.gguf"]
+    for c in cands:
+        p = mdir / c
+        if p.is_file():
+            return p
+    return None
+
+
+def build_gpu_dispatch_cmd(
+    gguf_path: Optional[pathlib.Path] = None,
+    *,
+    alias: Optional[str] = None,
+    ctx: Optional[str] = None,
+    kv_quant: Optional[str] = None,
+    port: Optional[str] = None,
+) -> List[str]:
+    """Build the universal GPU server command for ANY on-disk GGUF by inspecting its GGUF header."""
+    home = _home()
+    dyn_dir = home / "awzeal-dyn"
+    models_dir = _models_dir()
+
+    raw_model = str(gguf_path) if gguf_path is not None else (os.environ.get("AWZEAL_GPU_MODEL") or "").strip()
+    if not raw_model:
+        raw_model = str(models_dir / "AitherZeal-35B-v2-128E-PTQ1_0-MoTE.gguf")
+    model_path = pathlib.Path(raw_model).expanduser()
+    if not model_path.is_file():
+        raise FileNotFoundError(f"AWZEAL_GPU_MODEL not found: {model_path}")
+
+    eff_alias = (alias or os.environ.get("AWZEAL_GPU_ALIAS") or model_path.stem).strip()
+    eff_ctx = str(ctx or os.environ.get("AWZEAL_GPU_CTX") or "auto").strip()
+    eff_kv = (kv_quant or os.environ.get("AWZEAL_GPU_KV_QUANT") or "tq2").strip()
+    eff_port = str(port or os.environ.get("AWNIX_MODEL_PORT") or "10000").strip()
+    arch = detect_gguf_arch(model_path)
+    mmproj_path = _auto_mmproj_for_gguf(model_path, arch)
+
+    if arch == "qwen4exp":
+        serve_q4 = next(
+            (
+                p
+                for p in (
+                    dyn_dir / "awzeal_qwen4_v2_serve.py",
+                    home / "dev/awzeal-core-swarm/python/awzeal_qwen4_v2_serve.py",
+                    pathlib.Path("/opt/awzeal/awzeal_qwen4_v2_serve.py"),
+                )
+                if p.is_file()
+            ),
+            dyn_dir / "awzeal_qwen4_v2_serve.py",
+        )
+        lib_q4 = next(
+            (
+                p
+                for p in (
+                    dyn_dir / "out-bonsai/libawzeal_qwen4_v2.so",
+                    home / "dev/awzeal-core-swarm/build/libawzeal_qwen4_v2.so",
+                    pathlib.Path("/opt/awzeal/out-bonsai/libawzeal_qwen4_v2.so"),
+                )
+                if p.is_file()
+            ),
+            dyn_dir / "out-bonsai/libawzeal_qwen4_v2.so",
+        )
+        max_ctx = "1048576" if eff_ctx.lower() in {"", "auto"} else eff_ctx
+        cmd = [
+            "/usr/bin/python3", "-u", str(serve_q4),
+            "--gguf", str(model_path),
+            "--lib", str(lib_q4),
+            "--model-id", eff_alias,
+            "--host", "127.0.0.1",
+            "--port", eff_port,
+            "--max-ctx", max_ctx,
+            "--n-slots", "2",
+            "--max-pages", "16384",
+            "--kv-quant", eff_kv,
+            "--ple-mode", "ssd-lru",
+            "--ple-cache-mb", "2048",
+            "--vram-headroom-gib", "0.65",
+        ]
+        if mmproj_path is not None:
+            cmd.extend(["--mmproj", str(mmproj_path)])
+        return cmd
+
+    serve_py = next(
+        (
+            p
+            for p in (
+                pathlib.Path(os.environ.get("AWNIX_AWZEAL_SERVE_PY", "")) if os.environ.get("AWNIX_AWZEAL_SERVE_PY") else pathlib.Path("/nonexistent"),
+                home / "dev/awzeal-core-swarm/python/awzeal_serve.py",
+                dyn_dir / "awzeal_serve.py",
+                pathlib.Path("/opt/awzeal/awzeal_serve.py"),
+            )
+            if p.is_file()
+        ),
+        dyn_dir / "awzeal_serve.py",
+    )
+    cpu_lib = next(
+        (
+            str(p)
+            for p in (
+                home / "dev/awzeal-core-swarm/build/libawzeal_bonsai.so",
+                home / ".local/lib/awzeal/libawzeal_bonsai.so",
+                dyn_dir / "out-bonsai/libawzeal_bonsai.so",
+                pathlib.Path("/opt/awzeal/out-bonsai/libawzeal_bonsai.so"),
+            )
+            if p.is_file()
+        ),
+        "/opt/awzeal/out-bonsai/libawzeal_bonsai.so",
+    )
+    cuda_lib = next(
+        (
+            str(p)
+            for p in (
+                home / "dev/awzeal-core-swarm/build/libawzeal_cuda.so",
+                home / ".local/lib/awzeal/libawzeal_cuda.so",
+                dyn_dir / "out-bonsai/libawzeal_cuda.so",
+                pathlib.Path("/opt/awzeal/out-bonsai/libawzeal_cuda.so"),
+            )
+            if p.is_file()
+        ),
+        "",
+    )
+    edits_dir = home / ".local/state/awnix/awzeal-gpu/edits"
+    wm_dir = home / ".local/state/awnix/awzeal-gpu/worldmodel"
+    edits_dir.mkdir(parents=True, exist_ok=True)
+    wm_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "/usr/bin/python3", "-u", str(serve_py),
+        "--lib", cpu_lib,
+        "--model", str(model_path),
+        "--alias", eff_alias,
+        "--extra-aliases", "",
+        "--compat-aliases", "default",
+        "--host", "127.0.0.1",
+        "--port", eff_port,
+        "--ctx", eff_ctx,
+        "--kv-quant", eff_kv,
+        "--arena-mb", "0",
+        "--slots", "1",
+        "--threads", "6",
+        "--no-backchannel-prewarm",
+        "--edits-dir", str(edits_dir),
+        "--world-model-dir", str(wm_dir),
+    ]
+    if cuda_lib:
+        cmd.extend(["--cuda-lib", cuda_lib])
+    if mmproj_path is not None:
+        cmd.extend(["--mmproj", str(mmproj_path)])
+    return cmd
+
+
+def _atomic_write_json(path: pathlib.Path, data: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def sync_system_active_model(
+    model_path: pathlib.Path,
+    alias: str,
+    *,
+    engine: str = "awzeal-core",
+    ctx: str = "auto",
+    kv_quant: str = "tq2",
+    backend: str = "cuda",
+    unit: str = "awzeal-local-gpu.service",
+    port: str = "10000",
+) -> Dict[str, Any]:
+    """Synchronize the active local model across all AitherOS/awnix system state files.
+
+    Updates:
+      - ~/.config/awnix/model-lane.json (Control Center / Mission Control / Desktop / Hearth)
+      - ~/.aither/model-posture.json (awzeal-model-posture / Waybar)
+      - ~/.config/aither/active-posture.json (awnix posture / fleet status)
+      - ~/.aither/config.json (awdk / adk local inference model + URL)
+    Best-effort & atomic per file; never aborts model startup on a single file error.
+    """
+    from datetime import datetime, timezone
+
+    home = _home()
+    aither_dir = pathlib.Path(os.environ.get("AITHER_HOME") or str(home / ".aither")).expanduser()
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    local_url = f"http://127.0.0.1:{port}/v1"
+    updated: List[str] = []
+
+    def _read_json(p: pathlib.Path) -> Dict[str, Any]:
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            return raw if isinstance(raw, dict) else {}
+        except Exception:
+            return {}
+
+    # 1. ~/.config/awnix/model-lane.json
+    try:
+        lane_path = _state_file()
+        lane_doc = _read_json(lane_path)
+        lane_doc.update({
+            "lane": alias,
+            "model_id": alias,
+            "gguf": str(model_path),
+            "engine": engine,
+            "backend": backend,
+            "ctx": ctx,
+            "kv_quant": kv_quant,
+            "unit": unit,
+            "url": local_url,
+            "updated_at": now_iso,
+        })
+        _atomic_write_json(lane_path, lane_doc)
+        updated.append(str(lane_path))
+    except Exception:
+        pass
+
+    # 2. ~/.aither/model-posture.json
+    try:
+        posture_path = aither_dir / "model-posture.json"
+        posture_doc = _read_json(posture_path)
+        posture_doc.update({
+            "engine": engine,
+            "model_id": alias,
+            "gguf_file": model_path.name,
+            "unit": unit,
+            "backend": backend,
+            "updated_at": now_iso,
+        })
+        _atomic_write_json(posture_path, posture_doc)
+        updated.append(str(posture_path))
+    except Exception:
+        pass
+
+    # 3. ~/.config/aither/active-posture.json
+    try:
+        active_path = pathlib.Path(
+            os.environ.get("AWPOOL_STATE_FILE") or str(home / ".config/aither/active-posture.json")
+        ).expanduser()
+        active_doc = _read_json(active_path)
+        active_doc.update({
+            "llm_url": local_url,
+            "awzeal_engine": engine,
+            "awzeal_model_id": alias,
+            "awzeal_unit": unit,
+            "applied_at": now_iso,
+        })
+        _atomic_write_json(active_path, active_doc)
+        updated.append(str(active_path))
+    except Exception:
+        pass
+
+    # 4. ~/.aither/config.json (awdk / adk)
+    try:
+        cfg_path = aither_dir / "config.json"
+        if cfg_path.is_file():
+            cfg_doc = _read_json(cfg_path)
+            cfg_doc["model"] = alias
+            cfg_doc["inference_model"] = alias
+            cfg_doc["local_inference_url"] = local_url
+            _atomic_write_json(cfg_path, cfg_doc)
+            updated.append(str(cfg_path))
+    except Exception:
+        pass
+
+    return {"ok": True, "model_id": alias, "gguf": str(model_path), "updated": updated}
+
+
 def serve() -> int:
     cmd = build_serve_cmd()
+    os.execv(cmd[0], cmd)
+    return 0
+
+
+def serve_gpu() -> int:
+    models_dir = _models_dir()
+    raw_model = (os.environ.get("AWZEAL_GPU_MODEL") or "").strip() or str(
+        models_dir / "AitherZeal-35B-v2-128E-PTQ1_0-MoTE.gguf"
+    )
+    model_path = pathlib.Path(raw_model).expanduser()
+    alias = (os.environ.get("AWZEAL_GPU_ALIAS") or model_path.stem).strip()
+    ctx = str(os.environ.get("AWZEAL_GPU_CTX") or "auto").strip()
+    kv_quant = (os.environ.get("AWZEAL_GPU_KV_QUANT") or "tq2").strip()
+    port = str(os.environ.get("AWNIX_MODEL_PORT") or "10000").strip()
+    cmd = build_gpu_dispatch_cmd(model_path, alias=alias, ctx=ctx, kv_quant=kv_quant, port=port)
+    engine = "awzeal-qwen4-v2" if "awzeal_qwen4_v2_serve.py" in str(cmd[2]) else "awzeal-core"
+    sync_system_active_model(
+        model_path, alias, engine=engine, ctx=ctx, kv_quant=kv_quant, backend="cuda", port=port
+    )
     os.execv(cmd[0], cmd)
     return 0
 
@@ -437,6 +754,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if not args or args[0] == "serve":
         return serve()
+    if args[0] == "serve-gpu":
+        return serve_gpu()
     if args[0] == "status":
         print(json.dumps(status_dict(), indent=2))
         return 0
@@ -448,7 +767,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         print(json.dumps(res))
         return 0 if res.get("ok") else 1
-    print("Usage: awzeal_local_lane.py [serve|status|use <lane_id> [--no-restart] [--dry-run]]", file=sys.stderr)
+    print("Usage: awzeal_local_lane.py [serve|serve-gpu|status|use <lane_id> [--no-restart] [--dry-run]]", file=sys.stderr)
     return 2
 
 

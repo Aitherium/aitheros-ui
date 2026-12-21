@@ -1,5 +1,5 @@
 [Unit]
-Description=AitherMesh awzeal CUDA GPU Server (AitherCore/AitherBits Hadamard on dGPU, :10000)
+Description=AitherMesh Universal awzeal Local GPU Server (loads ANY selected GGUF on :10000)
 Conflicts=awzeal-35b-128e-omni.service awzeal-v2-5070.service awzeal-orchestrator.service awzeal-aitherbits-4b-omni.service awzeal-aitherbits-4b.service awzeal-loyal-6gb-5070.service awnix-model.service
 After=default.target
 
@@ -7,14 +7,22 @@ After=default.target
 Type=simple
 Environment=LD_LIBRARY_PATH=/usr/local/cuda/lib64:/usr/local/cuda/targets/x86_64-linux/lib:%h/dev/awzeal-core-swarm/build:%h/awzeal-dyn/out-bonsai:/opt/awzeal/out-bonsai
 Environment=PYTHONPATH=%h/.local/share/awzeal-shim
-Environment=AWZEAL_GPU_MODEL=%h/.local/share/awnix/models/AitherCore-14B-Hadamard-Mixed.gguf
-Environment=AWZEAL_GPU_ALIAS=aithercore-14b-mixed
+Environment=AWZEAL_GPU_MODEL=%h/.local/share/awnix/models/AitherZeal-35B-v2-128E-PTQ1_0-MoTE.gguf
+Environment=AWZEAL_GPU_ALIAS=aitherzeal-35b-v2-128e
 Environment=AWZEAL_GPU_CTX=auto
 Environment=AWZEAL_GPU_KV_QUANT=tq2
 Environment=AWZEAL_MAX_SLOTS=1
 Environment=AWZEAL_BACKCHANNEL_PREWARM=0
+Environment=AWZEAL_PREFIX_KV=1
+Environment=AWZEAL_PKV_MIN_TOKENS=64
+Environment=AWZEAL_PKV_MAX_ENTRIES=4
+Environment=AWZEAL_PKV_DIR=%h/.local/state/awzeal/pkv-cache
+Environment=AWZEAL_PKV_MAX_DISK_GIB=8
+Environment=AWZEAL_SPEC_K=4
+Environment=AWZEAL_MMPROJ_Q8_RESIDENT=1
+Environment=AWZEAL_MMPROJ_RELEASE_SCRATCH=1
 EnvironmentFile=-%h/.aither/awzeal-gpu.env
-ExecStart=/usr/bin/sh -ec 'SERVE="%h/dev/awzeal-core-swarm/python/awzeal_serve.py"; [ -f "$$SERVE" ] || SERVE="%h/awzeal-dyn/awzeal_serve.py"; [ -f "$$SERVE" ] || SERVE="/opt/awzeal/awzeal_serve.py"; LIB="%h/dev/awzeal-core-swarm/build/libawzeal_bonsai.so"; [ -f "$$LIB" ] || LIB="%h/.local/lib/awzeal/libawzeal_bonsai.so"; [ -f "$$LIB" ] || LIB="%h/awzeal-dyn/out-bonsai/libawzeal_bonsai.so"; [ -f "$$LIB" ] || LIB="/opt/awzeal/out-bonsai/libawzeal_bonsai.so"; CLIB="%h/dev/awzeal-core-swarm/build/libawzeal_cuda.so"; [ -f "$$CLIB" ] || CLIB="%h/awzeal-dyn/out-bonsai/libawzeal_cuda.so"; [ -f "$$CLIB" ] || CLIB="/opt/awzeal/out-bonsai/libawzeal_cuda.so"; mkdir -p "%h/.local/state/awnix/awzeal-gpu/edits" "%h/.local/state/awnix/awzeal-gpu/worldmodel"; exec /usr/bin/python3 -u "$$SERVE" --lib "$$LIB" --cuda-lib "$$CLIB" --model "$$AWZEAL_GPU_MODEL" --alias "$$AWZEAL_GPU_ALIAS" --host 127.0.0.1 --port 10000 --ctx "$$AWZEAL_GPU_CTX" --kv-quant "$$AWZEAL_GPU_KV_QUANT" --arena-mb 0 --slots 1 --threads 6 --no-backchannel-prewarm --edits-dir "%h/.local/state/awnix/awzeal-gpu/edits" --world-model-dir "%h/.local/state/awnix/awzeal-gpu/worldmodel"'
+ExecStart=/usr/bin/python3 -u %h/.local/bin/awzeal_local_lane.py serve-gpu
 Restart=on-failure
 RestartSec=5
 RestartPreventExitStatus=2
