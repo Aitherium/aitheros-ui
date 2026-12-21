@@ -62,6 +62,20 @@
   .home-actions button:hover { background: var(--surface-900, var(--panel)); }
   .home-hint { margin: 0; font-size: 11.5px; color: var(--muted); }
   #status { position: absolute; right: 10px; bottom: 6px; font-size: 11px; color: var(--destructive); }
+  /* Obsidian Live Context Bar: always-on Browser + Desktop metadata + opt-in Full DOM/Screen toggles + Browser handoff. */
+  .ctxbar { flex: none; min-height: 28px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    padding: 3px 10px; background: #080b12; border-bottom: 1px solid var(--line); font-size: 11px; color: var(--muted); }
+  .ctxbar .pill { display: inline-flex; align-items: center; gap: 5px; max-width: 340px; padding: 2px 8px;
+    border-radius: 999px; border: 1px solid var(--line); background: rgba(17,22,36,.85); color: var(--fg);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ctxbar .pill .dot { width: 6px; height: 6px; border-radius: 50%; background: #475569; flex: none; }
+  .ctxbar .pill.live .dot { background: var(--success, #3c9); box-shadow: 0 0 6px var(--success, #3c9); }
+  .ctxbar .spacer { flex: 1; }
+  .ctxbar .pill-btn { height: 21px; padding: 0 8px; border-radius: 999px; border: 1px solid var(--line);
+    background: none; color: var(--muted); cursor: pointer; font: inherit; font-size: 10.5px; }
+  .ctxbar .pill-btn:hover { color: var(--fg); border-color: var(--primary); }
+  .ctxbar .pill-btn.on { background: rgba(56,189,248,.14); border-color: var(--primary); color: var(--primary); }
+  body.dock .ctxbar { display: none; }
   /* ?dock=1: the browser's bottom dock. Closed it is only this strip (32 px, browser-rail
      DOCK_STRIP_HEIGHT): every daemon session as a tab, the running count, the toggle. */
   .docktools { display: none; }
@@ -93,6 +107,14 @@
     </div>
   </div>
   <div id="menu" hidden role="menu"></div>
+  <div class="ctxbar" id="ctxbar" aria-label="Live browser and desktop context">
+    <span class="pill" id="ctx-browser" title="Live active browser tab"><span class="dot"></span><span id="ctx-browser-text">Browser: idle</span></span>
+    <span class="pill" id="ctx-desktop" title="Live active desktop window"><span class="dot"></span><span id="ctx-desktop-text">Desktop: connecting…</span></span>
+    <span class="spacer"></span>
+    <button type="button" class="pill-btn" id="ctx-toggle-dom" title="Opt-in full page DOM &amp; screenshot capture">Full DOM: OFF</button>
+    <button type="button" class="pill-btn" id="ctx-toggle-screen" title="Opt-in desktop screen capture">Screen: OFF</button>
+    <button type="button" class="pill-btn" id="ctx-open-browser" title="Continue this live session in the browser web shell (:8362/shell)">↗ Browser</button>
+  </div>
   <div id="panes">
     <div id="empty"><div class="home">
       <div class="home-next"><span class="home-kicker">Next</span><span><b>Open a shell</b> — pick a harness, or resume a session.</span></div>

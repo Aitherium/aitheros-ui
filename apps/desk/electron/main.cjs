@@ -1996,8 +1996,17 @@ function handleBridgeEvent(event) {
     showOverlay();
   } else if (event.type === "awconnect.page") {
     // "Send page to desk": the command agent gets it as context (page-context.cjs),
+    // mirror to the unified :8362/context/browser bus so awsh/terminal agents see it too,
     // and the avatar says in a bubble what it now has.
     require("./page-context.cjs").setPage(event);
+    try {
+      void require("./browser-context-push.cjs").postHarnessContext({
+        url: event.url,
+        title: event.title || "",
+        selection: event.selection || "",
+        source: "awconnect.page",
+      }).catch(() => {});
+    } catch { /* non-fatal */ }
     showOverlay();
     sendBubble("slot0", `Got the page: ${event.title || event.url}`, { muted: true, durationMs: 4000 });
     return;
@@ -6547,7 +6556,7 @@ function runCommand(id, arg, { surface = "menu", slotId = null } = {}) {
     // The ONE ring at the cursor (Ctrl+Alt+Q, the palette): the fairy flies there and
     // the ring opens around it, the same ring Alt+Space and the desktop right-click use.
     case "quick.open": return void orbWindow.openRing({ hold: false });
-    case "terminal.open": return void browserWindow.openInternal("terminal", null, { askAgent: browserAskAgent });
+    case "terminal.open": return void require("./terminal-window.cjs").openTerminalWindow();
     // The local toolkit (toolkit.cjs, owner 2026-11-13): windows, region flow, send,
     // interact mode. Each case returns the module's verdict.
     case "sketch.new":
@@ -8168,7 +8177,7 @@ function wireConsoleHost(legacy) {
         isOpen: () => false,
       },
       terminal: {
-        open: () => browserWindow.openInternal("terminal", null, { askAgent: browserAskAgent }),
+        open: () => require("./terminal-window.cjs").openTerminalWindow(),
         close: () => {},
         isOpen: () => false,
       },
@@ -11025,6 +11034,7 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
         browserWindow.createBrowserWindow({ askAgent: browserAskAgent, url: verdict.url });
         return { ok: true, url: verdict.url };
       },
+      terminalHandler: (opts) => require("./terminal-window.cjs").openTerminalWindow(opts || {}),
       // card: the credential card a remote "Open secure prompt" tap named (phone, /decide,
       // awconnect via the harness daemon). Without it the Inbox opened on whatever card it
       // showed last and the masked field the owner asked for was not in front (2026-11-01).

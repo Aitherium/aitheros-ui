@@ -10,7 +10,9 @@
  * reach these channels even if a preload were mis-wired.
  */
 
+const path = require("node:path");
 const { createTerminalClient } = require("./terminal-client.cjs");
+const { DAEMON } = require("./sessions-client.cjs");
 
 function electron() {
   return require("electron");
@@ -18,6 +20,7 @@ function electron() {
 
 let wired = false;
 let clientImpl = null;
+let termWin = null;
 /**
  * The browser window's dock verbs (browser-window.cjs installs {run(action, arg)}):
  * open/close/toggle the bottom dock, pop a session out to a full terminal tab.
@@ -123,6 +126,20 @@ function terminalHandlers(c = client(), { isTerminal = fromTerminalPage, dock = 
       note(id, "detach");
       return { ok: true };
     }),
+    "desk:terminal-context-live": guard(() => c.contextLive({ compact: true })),
+    "desk:terminal-capture-mode": guard((_e, patch) => c.setCaptureMode(patch || {})),
+    "desk:terminal-open-in-browser": guard((_e, id) => {
+      const cleanId = String(id || "").trim();
+      const target = cleanId
+        ? `${DAEMON}/shell?attach=${encodeURIComponent(cleanId)}`
+        : `${DAEMON}/shell`;
+      try {
+        void electron().shell.openExternal(target);
+        return { ok: true, url: target };
+      } catch (error) {
+        return { ok: false, error: String((error && error.message) || error) };
+      }
+    }),
   };
 }
 
@@ -133,4 +150,86 @@ function ensureTerminalIpc() {
   for (const [channel, handler] of Object.entries(terminalHandlers())) ipcMain.handle(channel, handler);
 }
 
-module.exports = { ensureTerminalIpc, fromTerminalPage, setDockHost, setSessionWatcher, terminalHandlers };
+/**
+ * Open or focus the dedicated native Electron AitherShell window (`aither://terminal/`).
+ * Bypasses `browser-window.cjs` shell.openExternal punts so the owner always gets a real,
+ * multi-tab obsidian xterm.js desktop terminal backed by :8362.
+ */
+function openTerminalWindow({ harness = "", cwd = "", attach = "", newTab = false } = {}) {
+  ensureTerminalIpc();
+  const { BrowserWindow } = electron();
+  const internal = require("./browser-internal.cjs");
+  const browserWindow = require("./browser-window.cjs");
+  if (typeof browserWindow.ensureInternalSession === "function") {
+    browserWindow.ensureInternalSession();
+  }
+
+  const cleanHarness = String(harness || "").trim();
+  const cleanCwd = String(cwd || "").trim();
+  const cleanAttach = String(attach || "").trim();
+  const wantNewTab = Boolean(newTab);
+
+  if (termWin && !termWin.isDestroyed()) {
+    if (termWin.isMinimized()) termWin.restore();
+    termWin.show();
+    termWin.focus();
+    if (cleanAttach || cleanHarness || wantNewTab) {
+      try {
+        termWin.webContents.send("desk:terminal-command", {
+          attach: cleanAttach,
+          harness: cleanHarness,
+          cwd: cleanCwd,
+          newTab: wantNewTab,
+        });
+      } catch { /* window still loading */ }
+    }
+    return { ok: true, reused: true, windowId: termWin.id };
+  }
+
+  const params = new URLSearchParams();
+  if (cleanAttach) params.set("attach", cleanAttach);
+  else if (cleanHarness) params.set("harness", cleanHarness);
+  else if (wantNewTab) params.set("harness", "terminal");
+  else params.set("autostart", "terminal");
+  if (cleanCwd) params.set("cwd", cleanCwd);
+  const url = `aither://terminal/${params.toString() ? "?" + params.toString() : ""}`;
+
+  const win = new BrowserWindow({
+    title: "AitherShell",
+    width: 1120,
+    height: 720,
+    minWidth: 520,
+    minHeight: 340,
+    backgroundColor: "#07090f",
+    autoHideMenuBar: true,
+    show: true,
+    webPreferences: {
+      partition: internal.INTERNAL_PARTITION,
+      preload: path.join(__dirname, "terminal-preload.cjs"),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+  termWin = win;
+  win.on("closed", () => {
+    if (termWin === win) termWin = null;
+  });
+  win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  void win.loadURL(url).catch(() => {});
+  return { ok: true, reused: false, windowId: win.id, url };
+}
+
+function getTerminalWindow() {
+  return termWin && !termWin.isDestroyed() ? termWin : null;
+}
+
+module.exports = {
+  ensureTerminalIpc,
+  fromTerminalPage,
+  getTerminalWindow,
+  openTerminalWindow,
+  setDockHost,
+  setSessionWatcher,
+  terminalHandlers,
+};

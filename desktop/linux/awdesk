@@ -38,6 +38,8 @@ Usage:
   awdesk fleet [--json]       Open Fleet Control window (or print /fleet/status JSON)
   awdesk phone [open|status|qr|apps|launch <pkg>]
                               Control Aither Virtual Phone Twin & Phone Link (:47931 / :47938)
+  awdesk terminal [--awsh|--bash|--attach <id>|--cwd <dir>|--new-tab]
+                              Open native Electron AitherShell (:8362 multi-tab terminal, foot fallback)
   awdesk speak <text...>      Speak a message through the Desk avatar / AitherVoice
   awdesk start [args...]      Launch the Electron binary directly (e.g. --background)
   awdesk --help | -h          Show this help
@@ -335,6 +337,71 @@ PY
                 exit 2
                 ;;
         esac
+        ;;
+    terminal|shell)
+        shift || true
+        harness=""
+        attach=""
+        cwd=""
+        new_tab="0"
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --awsh) harness="awsh" ;;
+                --bash|--shell) harness="terminal" ;;
+                --aither) harness="aither" ;;
+                --new-tab) new_tab="1" ;;
+                --attach)
+                    shift || true
+                    attach="${1:-}"
+                    ;;
+                --cwd)
+                    shift || true
+                    cwd="${1:-}"
+                    ;;
+                -h|--help)
+                    echo "Usage: awdesk terminal [--awsh|--bash|--aither|--new-tab|--attach <session_id>|--cwd <dir>]"
+                    exit 0
+                    ;;
+            esac
+            shift || true
+        done
+        if ! _bridge_alive; then
+            desk_bin="$(_find_desk_bin || true)"
+            if [ -n "$desk_bin" ]; then
+                nohup "$desk_bin" --ozone-platform="${AWDESK_OZONE_PLATFORM:-x11}" --background >/dev/null 2>&1 &
+                i=0
+                while [ "$i" -lt 20 ]; do
+                    _bridge_alive && break
+                    sleep 0.2
+                    i=$((i + 1))
+                done
+            fi
+        fi
+        if _bridge_alive; then
+            payload="$(python3 - "$harness" "$attach" "$cwd" "$new_tab" <<'PY'
+import json, sys
+harness, attach, cwd, new_tab = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "1"
+body = {}
+if harness:
+    body["harness"] = harness
+if attach:
+    body["attach"] = attach
+if cwd:
+    body["cwd"] = cwd
+if new_tab:
+    body["new_tab"] = True
+print(json.dumps(body))
+PY
+)"
+            if _bridge_call POST /terminal/open "$payload" >/dev/null 2>&1; then
+                exit 0
+            fi
+        fi
+        # Rescue fallback: never strand the user without a terminal if awdesk is unavailable.
+        if [ "$harness" = "awsh" ]; then
+            exec foot --app-id=awnix-awsh --title=awsh -e "${HOME}/.local/bin/awsh"
+        fi
+        exec foot
         ;;
     speak)
         shift || true

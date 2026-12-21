@@ -128,7 +128,10 @@ def test_awnix_terminal_tab_auto_groups_and_preserves_type():
 
     conf = (LINUX_DIR / "hypr-conf.d" / "88-awnix-terminal-tabs.conf").read_text(encoding="utf-8")
     assert "unbind = SUPER, T" in conf, "Must unbind vendor bindings.conf SUPER+T (awnix-theme pick) collision"
-    assert "bind = SUPER, T, exec, $HOME/.local/bin/awnix-terminal-tab new" in conf
+    assert "bind = SUPER, T, exec, $HOME/.local/bin/awdesk terminal --new-tab" in conf
+    assert "bind = SUPER, Return, exec, $HOME/.local/bin/awdesk terminal" in conf
+    assert "bind = SUPER, A, exec, $HOME/.local/bin/awdesk terminal --awsh" in conf
+    assert "bind = SUPER ALT SHIFT, Return, exec, foot" in conf
     assert "windowrulev2 = group set lock invade, class:^(foot|footclient|awnix-awsh|awnix-aither-tui|awnix-pwsh|awcode)$" in conf
     assert "bind = SUPER ALT, Right, changegroupactive, f" in conf
     assert "bind = SUPER ALT, Left, changegroupactive, b" in conf

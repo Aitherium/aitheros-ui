@@ -6950,6 +6950,7 @@ module.exports = {
   setAgentsHost,
   setShellHost,
   refreshShell,
+  ensureInternalSession,
   avatarSlotRect,
   getWindow: () => (win && !win.isDestroyed() ? win : null),
   /** Popped-out tab windows, for the window manager: key pop:<host> -> window. */

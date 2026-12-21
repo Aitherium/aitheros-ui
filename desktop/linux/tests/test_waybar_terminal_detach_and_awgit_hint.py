@@ -30,9 +30,11 @@ def test_waybar_terminal_and_calendar_launchers_detached_via_hyprctl_exec():
             cmd = term[key]
             assert cmd.startswith("hyprctl dispatch exec -- "), (
                 f"{fname} custom/terminal.{key} must detach via 'hyprctl dispatch exec -- ' "
-                f"so Waybar reloads never SIGHUP active foot/awsh terminals; got {cmd!r}"
+                f"so Waybar reloads never SIGHUP active terminals; got {cmd!r}"
             )
-            assert "foot" in cmd
+        assert "awdesk terminal" in term["on-click"]
+        assert "awdesk terminal --awsh" in term["on-click-middle"]
+        assert "foot" in term["on-click-right"]
         cal_cmd = cfg["clock"]["on-click"]
         assert cal_cmd.startswith("hyprctl dispatch exec -- "), (
             f"{fname} clock.on-click must detach via 'hyprctl dispatch exec -- '; got {cal_cmd!r}"

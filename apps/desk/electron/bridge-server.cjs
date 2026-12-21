@@ -700,6 +700,9 @@ function createBridgeServer({
   // Browser (awconnect's "Open in Aither Browser"). Same class as /console/open: it
   // raises a window, it does not let anything drive one.
   browserHandler = null,
+  // POST /terminal/open {harness?, cwd?, attach?, new_tab?}: raise or focus the native
+  // Electron AitherShell window (`aither://terminal/`). Allowed from loopback & pinned awconnect.
+  terminalHandler = null,
   // POST /chrome/next + POST /chrome/result: awconnect's half of chrome-bridge.cjs
   // (agents driving an owner-APPROVED Chrome tab). The pinned extension ONLY: a
   // local page or process answering here could feed an agent forged page content.
@@ -1081,6 +1084,54 @@ function createBridgeServer({
           if (response.headersSent) return;
           const status = error?.code === "BODY_TOO_LARGE" ? 413 : error?.code === "INVALID_JSON" ? 400 : 500;
           response.writeHead(status, { "content-type": "application/json" });
+          response.end(JSON.stringify({ ok: false, error: error?.message || String(error) }));
+        });
+      return;
+    }
+
+    if (request.url === "/terminal/open" || request.url.startsWith("/terminal/open?")) {
+      if (!deskOriginAllowed(origin)) {
+        response.writeHead(403);
+        response.end();
+        return;
+      }
+      const cors = origin
+        ? { "access-control-allow-origin": origin, vary: "Origin" }
+        : {};
+      if (request.method === "OPTIONS") {
+        response.writeHead(204, {
+          ...cors,
+          "access-control-allow-methods": "POST, OPTIONS",
+          "access-control-allow-headers": "content-type",
+        });
+        response.end();
+        return;
+      }
+      if (request.method !== "POST") {
+        response.writeHead(405, { ...cors, allow: "POST, OPTIONS" });
+        response.end();
+        return;
+      }
+      if (terminalHandler == null) {
+        response.writeHead(404, { ...cors, "content-type": "application/json" });
+        response.end(JSON.stringify({ ok: false, error: "terminal handler unavailable" }));
+        return;
+      }
+      readJsonBody(request)
+        .then((body) => terminalHandler({
+          harness: typeof body?.harness === "string" ? body.harness.trim().slice(0, 48) : "",
+          cwd: typeof body?.cwd === "string" ? body.cwd.trim().slice(0, 1024) : "",
+          attach: typeof body?.attach === "string" ? body.attach.trim().slice(0, 80) : "",
+          newTab: Boolean(body?.new_tab || body?.newTab),
+        }))
+        .then((result) => {
+          response.writeHead(200, { ...cors, "content-type": "application/json" });
+          response.end(JSON.stringify(result ?? { ok: true }));
+        })
+        .catch((error) => {
+          if (response.headersSent) return;
+          const status = error?.code === "BODY_TOO_LARGE" ? 413 : error?.code === "INVALID_JSON" ? 400 : 500;
+          response.writeHead(status, { ...cors, "content-type": "application/json" });
           response.end(JSON.stringify({ ok: false, error: error?.message || String(error) }));
         });
       return;

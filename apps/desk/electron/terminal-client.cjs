@@ -19,10 +19,23 @@
 const { DAEMON, harnessToken } = require("./sessions-client.cjs");
 
 /** The harnesses a tab may start, in the order the "+" menu lists them. */
-const HARNESS_ORDER = Object.freeze(["terminal", "claude", "aither", "codex", "gemini", "opencode", "aider"]);
+const HARNESS_ORDER = Object.freeze([
+  "terminal", "awsh", "aither-tui", "aither", "awdk", "antigravity",
+  "claude", "codex", "gemini", "opencode", "aider",
+]);
 const HARNESS_LABELS = Object.freeze({
-  terminal: "Shell", claude: "Claude Code", aither: "Aither", codex: "Codex",
-  gemini: "Gemini", opencode: "OpenCode", aider: "Aider", node: "Node shell",
+  terminal: "Shell",
+  awsh: "Aither Shell (awsh)",
+  "aither-tui": "Aither TUI",
+  aither: "Aither",
+  awdk: "awdk Agent",
+  antigravity: "Antigravity",
+  claude: "Claude Code",
+  codex: "Codex",
+  gemini: "Gemini",
+  opencode: "OpenCode",
+  aider: "Aider",
+  node: "Node shell",
 });
 const SESSION_ID = /^[A-Za-z0-9_-]{1,80}$/;
 const MAX_INPUT = 64 * 1024;
@@ -260,6 +273,21 @@ function createTerminalClient({ fetchImpl = globalThis.fetch, base = DAEMON, tok
     async close(id) {
       if (!validId(id)) return { ok: false, error: "bad session id" };
       return call("DELETE", `/sessions/${id}`);
+    },
+    /** Read live Browser + Desktop context from :8362/context/live. */
+    async contextLive({ compact = true } = {}) {
+      const r = await call("GET", `/context/live?compact=${compact ? 1 : 0}`, undefined, { timeoutMs: 2500 });
+      if (!r.ok) return r;
+      return { ok: true, ...(r.data || {}) };
+    },
+    /** Toggle full-DOM or desktop screen capture mode on :8362/context/capture-mode. */
+    async setCaptureMode(patch = {}) {
+      const body = {};
+      if (patch && typeof patch.browser_full_dom === "boolean") body.browser_full_dom = patch.browser_full_dom;
+      if (patch && typeof patch.computer_screen_enabled === "boolean") body.computer_screen_enabled = patch.computer_screen_enabled;
+      const r = await call("POST", "/context/capture-mode", body, { timeoutMs: 3000 });
+      if (!r.ok) return r;
+      return { ok: true, ...(r.data || {}) };
     },
     /**
      * Follow a session's events from `since`. Calls onEvent(event) per daemon event

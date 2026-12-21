@@ -378,10 +378,127 @@
   });
 
   $("add").onclick = () => void openMenu();
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape") $("menu").hidden = true; });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") $("menu").hidden = true;
+    if (DOCK) return;
+    if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "t") {
+      e.preventDefault();
+      const cur = tabs.get(active);
+      void startDirect("terminal", (cur && cur.info && cur.info.cwd) || "");
+    } else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "a") {
+      e.preventDefault();
+      const cur = tabs.get(active);
+      void startDirect("awsh", (cur && cur.info && cur.info.cwd) || "");
+    } else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "w" && active) {
+      e.preventDefault();
+      void closeTab(active);
+    } else if (e.ctrlKey && e.key === "Tab" && tabs.size > 1) {
+      e.preventDefault();
+      const ids = [...tabs.keys()];
+      const idx = ids.indexOf(active);
+      const next = ids[(idx + (e.shiftKey ? -1 : 1) + ids.length) % ids.length];
+      show(next);
+    }
+  });
   document.addEventListener("mousedown", (e) => {
     if (!$("menu").hidden && !$("menu").contains(e.target) && e.target !== $("add")) $("menu").hidden = true;
   });
+
+  async function startDirect(harness, cwd = "") {
+    status("Starting " + harness + "\u2026");
+    const r = await api.create({ harness: harness || "terminal", cwd: cwd || "", rows: 30, cols: 100 });
+    if (!r || !r.ok) return status((r && r.error) || "could not start");
+    status("");
+    addTab(r.session);
+    if (DOCK) void refresh();
+  }
+
+  // ── Live Browser + Desktop Context Bar ─────────────────────────────────────────────
+  let captureMode = { browser_full_dom: false, computer_screen_enabled: false };
+  async function pollContext() {
+    if (DOCK || typeof api.contextLive !== "function") return;
+    const r = await api.contextLive();
+    if (!r || !r.ok) return;
+    if (r.capture_mode) {
+      captureMode = r.capture_mode;
+      const domBtn = $("ctx-toggle-dom");
+      const scrBtn = $("ctx-toggle-screen");
+      if (domBtn) {
+        domBtn.textContent = "Full DOM: " + (captureMode.browser_full_dom ? "ON" : "OFF");
+        domBtn.classList.toggle("on", Boolean(captureMode.browser_full_dom));
+      }
+      if (scrBtn) {
+        scrBtn.textContent = "Screen: " + (captureMode.computer_screen_enabled ? "ON" : "OFF");
+        scrBtn.classList.toggle("on", Boolean(captureMode.computer_screen_enabled));
+      }
+    }
+    const bPill = $("ctx-browser");
+    const bText = $("ctx-browser-text");
+    if (bPill && bText) {
+      if (r.browser && (r.browser.title || r.browser.url)) {
+        bPill.classList.add("live");
+        bText.textContent = "Browser: " + (r.browser.title || r.browser.origin || r.browser.url);
+        bPill.title = r.browser.url || r.browser.title || "";
+      } else {
+        bPill.classList.remove("live");
+        bText.textContent = "Browser: idle";
+        bPill.title = "Open a tab in Chromium/awcopilot to stream live browser context";
+      }
+    }
+    const dPill = $("ctx-desktop");
+    const dText = $("ctx-desktop-text");
+    if (dPill && dText) {
+      if (r.desktop && (r.desktop.active_app || r.desktop.active_title)) {
+        dPill.classList.add("live");
+        const ws = r.desktop.workspace != null && r.desktop.workspace !== "" ? " · WS " + r.desktop.workspace : "";
+        dText.textContent = "Desktop: " + (r.desktop.active_app || r.desktop.active_title) + ws;
+        dPill.title = (r.desktop.active_app || "") + " — " + (r.desktop.active_title || "");
+      } else {
+        dPill.classList.remove("live");
+        dText.textContent = "Desktop: offline";
+      }
+    }
+  }
+
+  if (!DOCK) {
+    const domBtn = $("ctx-toggle-dom");
+    const scrBtn = $("ctx-toggle-screen");
+    const broBtn = $("ctx-open-browser");
+    if (domBtn && typeof api.setCaptureMode === "function") {
+      domBtn.onclick = async () => {
+        await api.setCaptureMode({ browser_full_dom: !captureMode.browser_full_dom });
+        void pollContext();
+      };
+    }
+    if (scrBtn && typeof api.setCaptureMode === "function") {
+      scrBtn.onclick = async () => {
+        await api.setCaptureMode({ computer_screen_enabled: !captureMode.computer_screen_enabled });
+        void pollContext();
+      };
+    }
+    if (broBtn && typeof api.openInBrowser === "function") {
+      broBtn.onclick = async () => {
+        const r = await api.openInBrowser(active || "");
+        if (r && !r.ok) status(r.error || "could not open browser shell");
+      };
+    }
+    if (typeof api.onCommand === "function") {
+      api.onCommand(async (cmd) => {
+        if (!cmd || typeof cmd !== "object") return;
+        if (cmd.attach) {
+          if (tabs.has(cmd.attach)) return show(cmd.attach);
+          const l = await api.list();
+          const s = ((l && l.ok && l.sessions) || []).find((row) => row.id === cmd.attach);
+          if (s) return addTab(s);
+        }
+        if (cmd.harness || cmd.newTab) {
+          await startDirect(cmd.harness || "terminal", cmd.cwd || "");
+        }
+      });
+    }
+    void pollContext();
+    setInterval(() => void pollContext(), 3000);
+  }
 
   let resizeTimer = null;
   new ResizeObserver(() => {
@@ -431,12 +548,19 @@
 
   // Reopen the tabs this page had, if their sessions are still known to the daemon.
   (async () => {
+    const autostart = query.get("autostart");
     await startFromQuery();
     const want = remembered();
     const l = await api.list();
     if (DOCK) { daemonUp = Boolean(l && l.ok); known = (l && l.ok && l.sessions) || []; }
     const byId = new Map(((l && l.ok && l.sessions) || []).map((s) => [s.id, s]));
     for (const id of want) if (byId.has(id) && !tabs.has(id)) addTab(byId.get(id));
+    // If launched via `awdesk terminal` with zero restored tabs, drop directly into a live shell.
+    if (!DOCK && tabs.size === 0 && autostart) {
+      const running = [...byId.values()].filter((s) => s.state !== "exited");
+      if (running.length) addTab(running[0]);
+      else await startDirect(autostart, query.get("cwd") || "");
+    }
     renderStrip();
   })();
 })();

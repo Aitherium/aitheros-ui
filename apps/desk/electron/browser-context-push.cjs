@@ -20,9 +20,11 @@
  */
 
 const { bearer } = require("./gateway-mcp.cjs");
+const { DAEMON, harnessToken } = require("./sessions-client.cjs");
 
 const GENESIS_BRIDGE_URL = String(process.env.DESK_GENESIS_BRIDGE_URL || "http://127.0.0.1:3000/api/bridge/genesis")
   .replace(/\/+$/, "");
+const HARNESS_CONTEXT_URL = String(process.env.DESK_HARNESS_CONTEXT_URL || `${DAEMON}/context/browser`);
 const PUSH_PATH = "/browser/agent-context/push";
 const SOURCE = "aither-browser";
 const MAX_JSONLD = 5;
@@ -115,8 +117,33 @@ function buildPush(page, { trigger = "page_loaded", dwellMs = 0, now = () => new
   };
 }
 
+/** POST one push to :8362/context/browser (best-effort, fail-soft). */
+function postHarnessContext(body, { url = HARNESS_CONTEXT_URL, token = harnessToken(), request = null } = {}) {
+  return new Promise((resolve) => {
+    const data = Buffer.from(JSON.stringify(body));
+    const headers = { "Content-Type": "application/json", "Content-Length": data.length };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    let req;
+    try {
+      const http = request || require("node:http");
+      req = http.request(url, { method: "POST", headers, timeout: 2500 }, (res) => {
+        res.resume();
+        res.on("end", () => resolve({ ok: res.statusCode >= 200 && res.statusCode < 300, status: res.statusCode }));
+      });
+    } catch (error) {
+      return resolve({ ok: false, status: 0, reason: String(error && error.message || error) });
+    }
+    req.on("timeout", () => req.destroy(new Error("timeout")));
+    req.on("error", (error) => resolve({ ok: false, status: 0, reason: String(error && error.message || error) }));
+    req.end(data);
+  });
+}
+
 /** POST one push. Resolves {ok, status}, never rejects. */
-function postPush(body, { url = GENESIS_BRIDGE_URL + PUSH_PATH, token = bearer(), request = null } = {}) {
+function postPush(body, { url = GENESIS_BRIDGE_URL + PUSH_PATH, token = bearer(), request = null, mirrorHarness = true } = {}) {
+  if (mirrorHarness && !request) {
+    void postHarnessContext(body).catch(() => {});
+  }
   return new Promise((resolve) => {
     if (!token) return resolve({ ok: false, status: 0, reason: "no session bearer" });
     const data = Buffer.from(JSON.stringify(body));
@@ -140,4 +167,7 @@ function postPush(body, { url = GENESIS_BRIDGE_URL + PUSH_PATH, token = bearer()
   });
 }
 
-module.exports = { CONTEXT_SCRIPT, GENESIS_BRIDGE_URL, PUSH_PATH, SOURCE, buildPush, enabled, postPush, pushable };
+module.exports = {
+  CONTEXT_SCRIPT, GENESIS_BRIDGE_URL, HARNESS_CONTEXT_URL, PUSH_PATH, SOURCE,
+  buildPush, enabled, postHarnessContext, postPush, pushable,
+};
