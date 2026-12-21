@@ -119,6 +119,20 @@ def test_pinch_resizer_locks_width_only_and_height_only():
         assert osds[-1].startswith("↕ "), f"Vertical OSD should show ↕ icon, got {osds[-1]!r}"
 
 
+def test_awnix_terminal_tab_auto_groups_and_preserves_type():
+    tt = _load("awnix_terminal_tab_test", "awnix-terminal-tab")
+    assert tt._self_test() == 0
+
+    conf = (LINUX_DIR / "hypr-conf.d" / "88-awnix-terminal-tabs.conf").read_text(encoding="utf-8")
+    assert "bind = SUPER, T, exec, $HOME/.local/bin/awnix-terminal-tab new" in conf
+    assert "bind = SUPER ALT, Right, changegroupactive, f" in conf
+    assert "bind = SUPER ALT, Left, changegroupactive, b" in conf
+    assert "height = 28" in conf
+
+    fc = (LINUX_DIR / "awnix-fleet-checkin").read_text(encoding="utf-8")
+    assert '"awnix-terminal-tab"' in fc
+
+
 def test_multitouch_pinch_tracker_detects_horizontal_and_vertical_3f_pinches_and_super_2f_pinch_wired():
     g = _load("awnix_gestures_mt_axis_test", "awnix-gestures")
 

@@ -74,7 +74,7 @@ def test_aither_desktop_preserves_unknown_keys_and_string_theme():
         assert saved_zen["brand"] == "GargBot"
         assert saved_zen["modules"]["left_rail"] is False
         assert saved_zen["modules"]["mmo_hotbar"] is False
-        assert saved_zen["modules"]["bottom_dock"] is True
+        assert saved_zen["modules"]["bottom_dock"] is False
         assert saved_zen["modules"]["canvas"] is False
 
         # Toggling back to Command restores rail/hotbar/canvas without spawning redundant bottom_dock!
@@ -260,8 +260,12 @@ def test_zen_mode_stops_mmo_hotbar_and_closes_redundant_embed_taskbar():
         assert "awnix-right-handle.service" in flat_stopped
         assert "awnix-taskbar-top.service" in flat_stopped
         assert "awnix-stage.service" in flat_stopped
-        # Zen Mode uses clean single Waybar + 56px native Wayland bottom taskbar reserve.
-        assert ["hyprctl", "keyword", "monitor", "eDP-1,addreserved,0,56,0,0"] in calls
+        # Zen Mode is truly Clean Fullscreen: 0 bottom reserve + closes redundant embed/os web taskbar windows.
+        assert ["hyprctl", "keyword", "monitor", "eDP-1,addreserved,0,0,0,0"] in calls
+        assert any(
+            c[:3] == ["hyprctl", "dispatch", "closewindow"] and "aitherium\\.com__os" in c[3]
+            for c in calls
+        ), f"Zen Mode must close redundant aitherium.com/os web taskbar window, got {calls}"
 
 
 def test_waybar_unified_right_bar_matches_dual_bar_and_windows_parity():

@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""awnix-terminal-tab — 1-key native multi-tab terminal helper for Hyprland + foot/awsh.
+
+When invoked via `SUPER+T` (`awnix-terminal-tab new`):
+  - If the active window is a terminal (`foot`, `awnix-awsh`, `awnix-aither-tui`, `awnix-pwsh`, `awcode`):
+    1. Resolves the active child shell's working directory from `/proc`.
+    2. If the terminal is not yet in a Hyprland tab group, enables `togglegroup`
+       so the Obsidian tab bar appears immediately.
+    3. Opens a new matching tab (`awsh` when inside `awnix-awsh` or `--awsh`,
+       else `foot`) in the same working directory directly inside that group.
+  - Otherwise opens a fresh `foot` terminal (or `awsh` with `--awsh`).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+TERMINAL_CLASSES = frozenset({
+    "foot",
+    "footclient",
+    "awnix-awsh",
+    "awnix-aither-tui",
+    "awnix-pwsh",
+    "awcode",
+})
+AWSH_CLASSES = frozenset({"awnix-awsh", "awnix-aither-tui", "awcode"})
+
+
+def is_terminal_window(win: Optional[Dict[str, Any]]) -> bool:
+    if not isinstance(win, dict):
+        return False
+    cls = str(win.get("class") or win.get("initialClass") or "").strip().lower()
+    return cls in TERMINAL_CLASSES
+
+
+def is_awsh_window(win: Optional[Dict[str, Any]]) -> bool:
+    if not isinstance(win, dict):
+        return False
+    cls = str(win.get("class") or win.get("initialClass") or "").strip().lower()
+    if cls in AWSH_CLASSES:
+        return True
+    title = str(win.get("title") or "").strip().lower()
+    return title == "awsh" or title.startswith("awsh ") or "aither tui" in title
+
+
+def resolve_terminal_cwd(pid: int, *, fallback: Optional[Path] = None) -> str:
+    """Resolve the active foreground child shell's working directory via `/proc`."""
+    default_dir = str(fallback or Path.home())
+    if not isinstance(pid, int) or pid <= 1:
+        return default_dir
+
+    def _children(p: int) -> List[int]:
+        out: List[int] = []
+        task_dir = Path(f"/proc/{p}/task")
+        try:
+            for tid in task_dir.iterdir():
+                cfile = tid / "children"
+                if cfile.is_file():
+                    for tok in cfile.read_text(encoding="utf-8", errors="ignore").split():
+                        if tok.isdigit():
+                            out.append(int(tok))
+        except OSError:
+            pass
+        return out
+
+    # Walk down to the deepest direct shell/process child (max 4 hops) for live CWD.
+    cur = pid
+    chain = [pid]
+    for _ in range(4):
+        kids = _children(cur)
+        if not kids:
+            break
+        cur = kids[-1]
+        chain.append(cur)
+
+    for candidate in reversed(chain):
+        try:
+            cwd = os.readlink(f"/proc/{candidate}/cwd")
+            if cwd and Path(cwd).is_dir():
+                return cwd
+        except OSError:
+            continue
+    return default_dir
+
+
+def build_spawn_exec_cmd(
+    *,
+    cwd: str,
+    want_awsh: bool,
+    home: Optional[Path] = None,
+) -> str:
+    """Return the shell command string passed to `hyprctl dispatch exec`."""
+    h = home or Path.home()
+    quoted_cwd = shlex.quote(cwd)
+    if want_awsh:
+        awsh_bin = h / ".local" / "bin" / "awsh"
+        bin_path = str(awsh_bin) if awsh_bin.exists() else (shutil.which("awsh") or "awsh")
+        return f"foot --app-id=awnix-awsh --title=awsh -D {quoted_cwd} -e {shlex.quote(bin_path)}"
+    return f"foot -D {quoted_cwd}"
+
+
+def should_toggle_group(win: Optional[Dict[str, Any]]) -> bool:
+    if not is_terminal_window(win):
+        return False
+    grouped = (win or {}).get("grouped")
+    return not (isinstance(grouped, list) and len(grouped) > 0)
+
+
+def _hypr_activewindow() -> Dict[str, Any]:
+    try:
+        raw = subprocess.check_output(["hyprctl", "activewindow", "-j"], text=True, timeout=2.0)
+        data = json.loads(raw or "{}")
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def open_new_tab(*, force_awsh: bool = False, dry_run: bool = False) -> int:
+    win = _hypr_activewindow()
+    in_term = is_terminal_window(win)
+    want_awsh = force_awsh or (in_term and is_awsh_window(win))
+    cwd = resolve_terminal_cwd(int(win.get("pid") or 0)) if in_term else str(Path.home())
+    need_group = should_toggle_group(win)
+    exec_cmd = build_spawn_exec_cmd(cwd=cwd, want_awsh=want_awsh)
+
+    if dry_run:
+        print(json.dumps({
+            "in_terminal": in_term,
+            "need_togglegroup": need_group,
+            "want_awsh": want_awsh,
+            "cwd": cwd,
+            "exec_cmd": exec_cmd,
+        }))
+        return 0
+
+    if not shutil.which("hyprctl"):
+        return 1
+    if need_group:
+        subprocess.run(["hyprctl", "dispatch", "togglegroup"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["hyprctl", "dispatch", "exec", exec_cmd], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return 0
+
+
+def _self_test() -> int:
+    ungrp = {"class": "foot", "title": "foot", "pid": os.getpid(), "grouped": []}
+    grp = {"class": "awnix-awsh", "title": "awsh", "pid": os.getpid(), "grouped": ["0x1", "0x2"]}
+    browser = {"class": "chromium-browser", "title": "Web", "pid": 1, "grouped": []}
+
+    assert is_terminal_window(ungrp) is True
+    assert is_terminal_window(grp) is True
+    assert is_terminal_window(browser) is False
+    assert should_toggle_group(ungrp) is True
+    assert should_toggle_group(grp) is False
+    assert should_toggle_group(browser) is False
+    assert is_awsh_window(grp) is True
+    assert is_awsh_window(ungrp) is False
+
+    cmd_foot = build_spawn_exec_cmd(cwd="/tmp", want_awsh=False)
+    cmd_awsh = build_spawn_exec_cmd(cwd="/tmp", want_awsh=True)
+    assert cmd_foot == "foot -D /tmp", cmd_foot
+    assert "foot --app-id=awnix-awsh" in cmd_awsh and "-D /tmp" in cmd_awsh, cmd_awsh
+    cwd = resolve_terminal_cwd(os.getpid())
+    assert Path(cwd).is_dir(), cwd
+    print("awnix-terminal-tab self-test PASS")
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="1-key native multi-tab terminal launcher for Hyprland")
+    ap.add_argument("action", nargs="?", default="new", choices=("new", "self-test"))
+    ap.add_argument("--awsh", action="store_true", help="Open a new awsh tab regardless of active terminal type")
+    ap.add_argument("--dry-run", action="store_true", help="Print planned action as JSON without dispatching")
+    ap.add_argument("--self-test", action="store_true")
+    args = ap.parse_args(argv)
+    if args.self_test or args.action == "self-test":
+        return _self_test()
+    return open_new_tab(force_awsh=args.awsh, dry_run=args.dry_run)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
