@@ -22,6 +22,7 @@ import json
 import mimetypes
 import os
 import pathlib
+import re
 import shutil
 import socket
 import socketserver
@@ -330,16 +331,67 @@ def _file_kind(p: Path, is_dir: bool) -> str:
     return "file"
 
 
-def _safe_path(raw: Optional[str]) -> Path:
-    if not raw:
-        return HOME
+def _normalize_raw_path(raw: Optional[str]) -> Tuple[str, Optional[str]]:
+    """Trim whitespace/quotes, strip file:// URIs (URL-decoding), and normalize slashes."""
+    if raw is None:
+        return "", None
+    s = str(raw).strip()
+    if "\x00" in s:
+        return "", "Invalid path (contains NUL byte)"
+    while len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+        s = s[1:-1].strip()
+    if s.lower().startswith("file://"):
+        rest = s[7:]
+        if rest.lower().startswith("localhost/"):
+            rest = rest[len("localhost"):]
+        s = urllib.parse.unquote(rest).strip()
+        while len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+            s = s[1:-1].strip()
+    if not s:
+        return "", None
+    s = re.sub(r"/+", "/", s)
+    if len(s) > 1 and s.endswith("/"):
+        s = s.rstrip("/") or "/"
+    return s, None
+
+
+def _resolve_user_path(raw: Optional[str], base: Optional[str] = None) -> Tuple[Optional[Path], Optional[str]]:
+    """Normalize and resolve a user-entered path (supporting ~, file://, quotes, and optional base dir)."""
+    cleaned, err = _normalize_raw_path(raw)
+    if err:
+        return None, err
+    home = Path.home()
+    if not cleaned:
+        return home.resolve(strict=False), None
     try:
-        p = Path(raw).expanduser()
-        if not p.is_absolute():
-            p = HOME / p
-        return p.resolve(strict=False)
-    except Exception:
-        return HOME
+        p = Path(cleaned).expanduser()
+    except RuntimeError as exc:
+        return None, f"Invalid path: {exc}"
+    if cleaned.startswith("~") and str(p).startswith("~"):
+        return None, f"Unknown home directory in path: {cleaned}"
+    if not p.is_absolute():
+        base_root = home
+        if base:
+            b_clean, b_err = _normalize_raw_path(base)
+            if not b_err and b_clean:
+                try:
+                    bp = Path(b_clean).expanduser()
+                    if bp.is_absolute() and bp.is_dir():
+                        base_root = bp
+                except Exception:
+                    pass
+        p = base_root / p
+    try:
+        return p.resolve(strict=False), None
+    except Exception as exc:
+        return None, f"Invalid path: {exc}"
+
+
+def _safe_path(raw: Optional[str]) -> Path:
+    resolved, err = _resolve_user_path(raw)
+    if err or resolved is None:
+        return Path.home().resolve(strict=False)
+    return resolved
 
 
 def _tcp_open(ip: str, port: int, timeout: float = 0.45) -> bool:
@@ -437,12 +489,88 @@ def get_mesh_peers(force: bool = False) -> Dict[str, Any]:
     return data
 
 
-def list_directory(path_str: str, show_hidden: bool = False, query: str = "", sort_by: str = "name", desc: bool = False) -> Dict[str, Any]:
-    target = _safe_path(path_str)
-    if not target.exists():
-        return {"ok": False, "error": f"Path not found: {target}", "path": str(target), "items": []}
-    if not target.is_dir():
-        target = target.parent
+def _stat_item(p: Path, name: Optional[str] = None, is_link: Optional[bool] = None) -> Dict[str, Any]:
+    item_name = name if name is not None else p.name
+    try:
+        st = p.stat()
+        is_dir = stat.S_ISDIR(st.st_mode)
+        size = 0 if is_dir else st.st_size
+        mtime = st.st_mtime
+        mode = stat.filemode(st.st_mode)
+    except Exception:
+        is_dir = False
+        size = 0
+        mtime = 0.0
+        mode = "??????????"
+    kind = _file_kind(p, is_dir)
+    return {
+        "name": item_name,
+        "path": str(p),
+        "is_dir": is_dir,
+        "is_archive": (not is_dir) and _is_archive_path(p),
+        "is_link": p.is_symlink() if is_link is None else is_link,
+        "kind": kind,
+        "ext": p.suffix.lower().lstrip("."),
+        "size": size,
+        "size_h": "—" if is_dir else _human_size(size),
+        "mtime": mtime,
+        "mtime_h": datetime.datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M") if mtime else "",
+        "mode": mode,
+    }
+
+
+def resolve_path_info(path_str: str, base_dir: str = "") -> Tuple[int, Dict[str, Any]]:
+    """Resolve a path for the editable address bar, distinguishing directories, files, and missing paths."""
+    resolved, err = _resolve_user_path(path_str, base=base_dir)
+    if err or resolved is None:
+        return 400, {"ok": False, "error": err or f"Invalid path: {path_str}", "path": path_str}
+    if not resolved.exists():
+        return 404, {"ok": False, "error": f"Path not found: {resolved}", "path": str(resolved)}
+    if resolved.is_dir():
+        return 200, {
+            "ok": True,
+            "path": str(resolved),
+            "dir": str(resolved),
+            "is_dir": True,
+            "is_file": False,
+            "selected_path": None,
+            "selected_item": None,
+        }
+    return 200, {
+        "ok": True,
+        "path": str(resolved),
+        "dir": str(resolved.parent),
+        "is_dir": False,
+        "is_file": True,
+        "selected_path": str(resolved),
+        "selected_item": _stat_item(resolved),
+    }
+
+
+def list_directory(
+    path_str: str,
+    show_hidden: bool = False,
+    query: str = "",
+    sort_by: str = "name",
+    desc: bool = False,
+    base_dir: str = "",
+) -> Dict[str, Any]:
+    orig_target, err = _resolve_user_path(path_str, base=base_dir)
+    if err or orig_target is None:
+        return {"ok": False, "error": err or f"Invalid path: {path_str}", "path": path_str, "status_code": 400, "items": []}
+    if not orig_target.exists():
+        return {"ok": False, "error": f"Path not found: {orig_target}", "path": str(orig_target), "status_code": 404, "items": []}
+
+    is_file_target = False
+    selected_path: Optional[str] = None
+    selected_item: Optional[Dict[str, Any]] = None
+    if orig_target.is_dir():
+        target = orig_target
+    else:
+        is_file_target = True
+        selected_path = str(orig_target)
+        selected_item = _stat_item(orig_target)
+        target = orig_target.parent
 
     q = query.strip().lower()
     items: List[Dict[str, Any]] = []
@@ -450,10 +578,12 @@ def list_directory(path_str: str, show_hidden: bool = False, query: str = "", so
         with os.scandir(target) as it:
             for entry in it:
                 name = entry.name
-                if not show_hidden and name.startswith("."):
-                    continue
-                if q and q not in name.lower():
-                    continue
+                entry_is_selected = bool(selected_path and entry.path == selected_path)
+                if not entry_is_selected:
+                    if not show_hidden and name.startswith("."):
+                        continue
+                    if q and q not in name.lower():
+                        continue
                 try:
                     st = entry.stat(follow_symlinks=True)
                     is_dir = stat.S_ISDIR(st.st_mode)
@@ -482,7 +612,7 @@ def list_directory(path_str: str, show_hidden: bool = False, query: str = "", so
                     "mode": mode,
                 })
     except PermissionError:
-        return {"ok": False, "error": f"Permission denied: {target}", "path": str(target), "items": []}
+        return {"ok": False, "error": f"Permission denied: {target}", "path": str(target), "status_code": 403, "items": []}
 
     def sort_key(x: Dict[str, Any]):
         if sort_by == "mtime":
@@ -500,6 +630,10 @@ def list_directory(path_str: str, show_hidden: bool = False, query: str = "", so
         files = [x for x in items if not x["is_dir"]]
         items = dirs + files
 
+    sliced_items = items[:1500]
+    if selected_item is not None and not any(x["path"] == selected_path for x in sliced_items):
+        sliced_items.insert(0, selected_item)
+
     # Build breadcrumbs
     parts: List[Dict[str, str]] = []
     cur = target
@@ -508,18 +642,20 @@ def list_directory(path_str: str, show_hidden: bool = False, query: str = "", so
         label = "/" if str(anc) == "/" else anc.name
         parts.append({"label": label, "path": str(anc)})
 
+    home = Path.home()
+    inbox_dir = home / "Downloads" / "StrataInbox"
     drive_root = _drive_dir()
     places = [
-        {"label": "Home", "icon": "⌂", "path": str(HOME)},
+        {"label": "Home", "icon": "⌂", "path": str(home)},
         {"label": "AitherDrive", "icon": "❖", "path": str(drive_root), "pinned": True},
-        {"label": "Screenshots", "icon": "◫", "path": str(HOME / "Screenshots")},
-        {"label": "Videos", "icon": "▶", "path": str(HOME / "Videos")},
-        {"label": "Downloads", "icon": "↓", "path": str(HOME / "Downloads")},
-        {"label": "Strata Inbox", "icon": "◈", "path": str(INBOX_DIR)},
-        {"label": "Pictures", "icon": "▣", "path": str(HOME / "Pictures")},
-        {"label": "Artcraft", "icon": "✦", "path": str(HOME / "Artcraft")},
-        {"label": "Aither Boards", "icon": "▦", "path": str(HOME / "Aither Boards")},
-        {"label": "awzeal-omni", "icon": "⚡", "path": str(HOME / "awzeal-omni")},
+        {"label": "Screenshots", "icon": "◫", "path": str(home / "Screenshots")},
+        {"label": "Videos", "icon": "▶", "path": str(home / "Videos")},
+        {"label": "Downloads", "icon": "↓", "path": str(home / "Downloads")},
+        {"label": "Strata Inbox", "icon": "◈", "path": str(inbox_dir)},
+        {"label": "Pictures", "icon": "▣", "path": str(home / "Pictures")},
+        {"label": "Artcraft", "icon": "✦", "path": str(home / "Artcraft")},
+        {"label": "Aither Boards", "icon": "▦", "path": str(home / "Aither Boards")},
+        {"label": "awzeal-omni", "icon": "⚡", "path": str(home / "awzeal-omni")},
         {"label": "Filesystem /", "icon": "/", "path": "/"},
     ]
     places = [pl for pl in places if pl.get("pinned") or Path(pl["path"]).exists()]
@@ -527,11 +663,15 @@ def list_directory(path_str: str, show_hidden: bool = False, query: str = "", so
     return {
         "ok": True,
         "path": str(target),
+        "requested_path": str(orig_target),
+        "is_file": is_file_target,
+        "selected_path": selected_path,
+        "selected_item": selected_item,
         "parent": str(target.parent) if target.parent != target else str(target),
         "breadcrumbs": parts,
         "places": places,
         "count": len(items),
-        "items": items[:1500],
+        "items": sliced_items,
     }
 
 
@@ -992,6 +1132,24 @@ def _wl_copy_text(text: str) -> Tuple[bool, str]:
         except (OSError, subprocess.TimeoutExpired) as exc:
             return False, str(exc)
 
+    xsel = shutil.which("xsel", path=env.get("PATH"))
+    if xsel and env.get("DISPLAY"):
+        try:
+            res = subprocess.run(
+                [xsel, "--clipboard", "--input"],
+                input=text.encode("utf-8"),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                env=env,
+                timeout=3.0,
+                check=False,
+            )
+            if res.returncode == 0:
+                return True, ""
+            return False, res.stderr.decode("utf-8", errors="replace").strip() or f"xsel exited {res.returncode}"
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, str(exc)
+
     return False, "wl-copy is not installed"
 
 
@@ -1089,21 +1247,76 @@ HTML_PAGE = r"""<!doctype html>
   .btn.danger:hover { background: rgba(251,113,133,0.16); border-color: rgba(251,113,133,0.5); color: var(--red); }
   .btn.active { background: rgba(0,229,255,0.18); border-color: var(--cyan); color: var(--cyan); }
 
-  .crumbs {
-    flex: 1; min-width: 140px; display: flex; align-items: center; gap: 2px;
-    background: #060911; border: 1px solid var(--line); border-radius: 8px;
-    padding: 3px 8px; overflow-x: auto; scrollbar-width: none;
+  .path-bar-wrap {
+    position: relative; flex: 1; min-width: 180px; display: flex; align-items: center;
   }
+  .path-bar {
+    flex: 1; min-width: 0; height: 30px; display: flex; align-items: center; gap: 4px;
+    background: #060911; border: 1px solid var(--line); border-radius: 8px;
+    padding: 2px 4px 2px 8px; transition: border-color .14s ease, box-shadow .14s ease;
+  }
+  .path-bar:hover { border-color: rgba(148,163,184,0.34); }
+  .path-bar.editing {
+    border-color: var(--cyan);
+    box-shadow: 0 0 0 1px rgba(0,229,255,0.22);
+  }
+  .path-bar.error {
+    border-color: var(--red);
+    box-shadow: 0 0 0 1px rgba(251,113,133,0.34);
+  }
+  .crumbs {
+    flex: 1; min-width: 0; height: 100%; display: flex; align-items: center; gap: 2px;
+    overflow-x: auto; scrollbar-width: none; cursor: text;
+  }
+  .path-bar.editing .crumbs { display: none; }
   .crumb {
     padding: 2px 6px; border-radius: 5px; cursor: pointer; color: #CBD5E1;
     white-space: nowrap; font-size: 12px;
   }
   .crumb:hover { background: rgba(0,229,255,0.12); color: var(--cyan); }
-  .crumb-sep { color: #475569; font-size: 11px; }
+  .crumb-sep { color: #475569; font-size: 11px; cursor: text; }
   .path-edit {
-    flex: 1; background: transparent; border: none; color: var(--cyan);
-    outline: none; font-family: "JetBrains Mono", monospace; font-size: 12px;
+    display: none; flex: 1; min-width: 0; width: 100%; height: 100%;
+    background: transparent; border: none; color: #F8FAFC; outline: none;
+    font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 12px;
+    padding: 0 2px; user-select: text; -webkit-user-select: text;
   }
+  .path-edit::placeholder { color: #64748B; }
+  .path-bar.editing .path-edit { display: block; }
+  .path-actions {
+    display: flex; align-items: center; gap: 3px; flex-shrink: 0;
+  }
+  .path-act-btn {
+    background: rgba(255,255,255,0.04); color: var(--muted);
+    border: 1px solid transparent; border-radius: 5px;
+    padding: 2px 7px; font-size: 11px; line-height: 1.35; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;
+    transition: all .12s ease; font-family: inherit;
+  }
+  .path-act-btn:hover {
+    background: rgba(0,229,255,0.12); border-color: rgba(0,229,255,0.38); color: var(--cyan);
+  }
+  .path-act-btn.go-btn, .path-act-btn.cancel-btn { display: none; }
+  .path-bar.editing .path-act-btn.go-btn {
+    display: inline-flex; background: rgba(0,229,255,0.16);
+    border-color: rgba(0,229,255,0.45); color: var(--cyan); font-weight: 600;
+  }
+  .path-bar.editing .path-act-btn.go-btn:hover { background: rgba(0,229,255,0.28); color: #FFF; }
+  .path-bar.editing .path-act-btn.cancel-btn { display: inline-flex; padding: 2px 6px; }
+  .path-bar.editing #btn-path-edit { display: none; }
+  .path-act-btn.copied {
+    background: rgba(52,211,153,0.18) !important;
+    border-color: rgba(52,211,153,0.55) !important;
+    color: var(--green) !important;
+  }
+  .path-error {
+    display: none; position: absolute; left: 0; top: calc(100% + 5px); max-width: 100%;
+    background: rgba(24, 10, 16, 0.98); border: 1px solid rgba(251,113,133,0.65);
+    color: #FDA4AF; padding: 5px 10px; border-radius: 7px; font-size: 11px;
+    box-shadow: 0 10px 26px rgba(0,0,0,0.72); z-index: 120;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .path-error.show { display: block; }
   .search {
     width: 190px; background: #060911; border: 1px solid var(--line);
     border-radius: 8px; color: var(--text); padding: 6px 10px; font-size: 12px; outline: none;
@@ -1291,6 +1504,20 @@ HTML_PAGE = r"""<!doctype html>
   .kv { display: grid; grid-template-columns: 82px 1fr; gap: 5px 8px; font-size: 11.5px; }
   .kv .k { color: var(--muted); }
   .kv .v { color: #E2E8F0; word-break: break-all; }
+  .insp-path-wrap { display: flex; align-items: flex-start; gap: 6px; min-width: 0; }
+  .insp-path-text {
+    flex: 1; min-width: 0; word-break: break-all;
+    user-select: text; -webkit-user-select: text; cursor: text;
+  }
+  .insp-copy-btn {
+    flex-shrink: 0; background: rgba(255,255,255,0.04); border: 1px solid var(--line);
+    border-radius: 5px; color: var(--muted); padding: 1px 6px; font-size: 10.5px; cursor: pointer;
+    transition: all .12s ease; font-family: inherit; white-space: nowrap;
+  }
+  .insp-copy-btn:hover { border-color: var(--cyan); color: var(--cyan); background: rgba(0,229,255,0.12); }
+  .insp-copy-btn.copied {
+    border-color: rgba(52,211,153,0.55); color: var(--green); background: rgba(52,211,153,0.16);
+  }
   .act-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
   .mesh-send {
     background: var(--card); border: 1px solid var(--line); border-radius: 9px;
@@ -1410,7 +1637,20 @@ HTML_PAGE = r"""<!doctype html>
     <button class="btn" id="btn-back" title="Back">←</button>
     <button class="btn" id="btn-up" title="Parent folder">↑</button>
     <button class="btn" id="btn-refresh" title="Refresh">↻</button>
-    <div class="crumbs" id="crumbs" title="Double-click to type path"></div>
+    <div class="path-bar-wrap" id="path-bar-wrap">
+      <div class="path-bar" id="path-bar" title="Click empty space or press Ctrl+L to edit or paste path">
+        <div class="crumbs" id="crumbs"></div>
+        <input class="path-edit mono" id="path-input" type="text" spellcheck="false" autocomplete="off"
+               aria-label="Current directory path" placeholder="Paste or type path… (Enter to go, Esc to cancel)" />
+        <div class="path-actions">
+          <button class="path-act-btn go-btn" id="btn-path-go" type="button" title="Go to path (Enter)">Go</button>
+          <button class="path-act-btn cancel-btn" id="btn-path-cancel" type="button" title="Cancel editing (Esc)">✕</button>
+          <button class="path-act-btn" id="btn-path-edit" type="button" title="Edit or paste path (Ctrl+L)">✎</button>
+          <button class="path-act-btn copy-btn" id="btn-path-copy" type="button" title="Copy current path (Ctrl+Shift+C)">⎘ Copy</button>
+        </div>
+      </div>
+      <div class="path-error mono" id="path-error" role="alert" aria-live="polite"></div>
+    </div>
     <input class="search" id="search" placeholder="Filter files… (Ctrl+F)" />
     <button class="btn" id="btn-grid">▦ Grid</button>
     <button class="btn" id="btn-list">☰ List</button>
@@ -1544,6 +1784,9 @@ HTML_PAGE = r"""<!doctype html>
 <script>
 const state = {
   path: "",
+  breadcrumbs: [],
+  pathEditing: false,
+  pathError: "",
   history: [],
   items: [],
   selected: null,
@@ -1556,6 +1799,109 @@ const state = {
   tiers: null,
   tierFilter: "all",
 };
+
+function escHtml(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function normalizePathInput(raw) {
+  let s = String(raw || "").trim();
+  while (s.length >= 2 && ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))) {
+    s = s.slice(1, -1).trim();
+  }
+  if (/^file:\/\//i.test(s)) {
+    let rest = s.replace(/^file:\/\//i, "");
+    if (/^localhost\//i.test(rest)) {
+      rest = rest.slice("localhost".length);
+    }
+    try {
+      rest = decodeURIComponent(rest);
+    } catch (_) {}
+    s = rest.trim();
+    while (s.length >= 2 && ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))) {
+      s = s.slice(1, -1).trim();
+    }
+  }
+  s = s.replace(/\/+/g, "/");
+  if (s.length > 1 && s.endsWith("/")) {
+    s = s.replace(/\/+$/, "") || "/";
+  }
+  return s;
+}
+
+async function copyTextToClipboard(text) {
+  const val = String(text || "");
+  if (!val) return { ok: false, error: "Nothing to copy" };
+  let browserOk = false;
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(val);
+      browserOk = true;
+    } catch (_) {}
+  }
+  let backendOk = false;
+  let backendErr = "";
+  try {
+    const r = await api("/api/clipboard", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({text: val}),
+    });
+    backendOk = !!(r && r.ok);
+    if (!backendOk && r && r.error) backendErr = r.error;
+  } catch (e) {
+    backendErr = String(e || "");
+  }
+  if (browserOk || backendOk) {
+    return { ok: true, via: backendOk ? (browserOk ? "browser+backend" : "backend") : "browser" };
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = val;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand && document.execCommand("copy");
+    document.body.removeChild(ta);
+    if (ok) return { ok: true, via: "execCommand" };
+  } catch (_) {}
+  return { ok: false, error: backendErr || "Clipboard copy failed" };
+}
+
+function flashCopiedButton(btn, copiedLabel, defaultLabel) {
+  if (!btn) return;
+  clearTimeout(btn._copyTimer);
+  btn.classList.add("copied");
+  btn.textContent = copiedLabel || "✓ Copied!";
+  btn._copyTimer = setTimeout(() => {
+    btn.classList.remove("copied");
+    btn.textContent = defaultLabel || btn.dataset.defaultLabel || "⎘ Copy";
+  }, 1500);
+}
+
+async function copyPathWithFeedback(pathStr, btnEl, defaultLabel) {
+  const val = String(pathStr || "").trim();
+  if (!val) {
+    toast("No path to copy");
+    return false;
+  }
+  const res = await copyTextToClipboard(val);
+  if (res.ok) {
+    if (btnEl) flashCopiedButton(btnEl, "✓ Copied!", defaultLabel || btnEl.textContent);
+    toast(`Copied! ${val}`);
+    return true;
+  }
+  toast(res.error || "Clipboard copy failed");
+  return false;
+}
 
 function toast(msg) {
   const t = document.getElementById("toast");
@@ -1714,38 +2060,181 @@ function makeItemDraggable(el, it) {
   }
 }
 
+function setPathError(msg) {
+  state.pathError = String(msg || "");
+  const bar = document.getElementById("path-bar");
+  const errEl = document.getElementById("path-error");
+  if (bar) bar.classList.toggle("error", !!state.pathError);
+  if (errEl) {
+    errEl.textContent = state.pathError ? `⚠ ${state.pathError}` : "";
+    errEl.classList.toggle("show", !!state.pathError);
+  }
+}
+
+function clearPathError() {
+  if (state.pathError) setPathError("");
+}
+
+function enterPathEdit(prefill) {
+  const bar = document.getElementById("path-bar");
+  const inp = document.getElementById("path-input");
+  if (!bar || !inp) return;
+  state.pathEditing = true;
+  clearPathError();
+  bar.classList.add("editing");
+  inp.value = prefill !== undefined ? String(prefill) : (state.path || "");
+  inp.focus();
+  inp.select();
+}
+
+function exitPathEdit(restoreFocus) {
+  const bar = document.getElementById("path-bar");
+  const inp = document.getElementById("path-input");
+  state.pathEditing = false;
+  clearPathError();
+  if (bar) bar.classList.remove("editing");
+  if (inp) {
+    inp.value = state.path || "";
+    if (!restoreFocus && document.activeElement === inp) inp.blur();
+  }
+}
+
+async function submitPathInput() {
+  const inp = document.getElementById("path-input");
+  if (!inp) return;
+  const normalized = normalizePathInput(inp.value);
+  if (!normalized) {
+    exitPathEdit(false);
+    return;
+  }
+  inp.value = normalized;
+  clearPathError();
+  const ok = await loadDir(normalized, { pushHistory: true, fromPathBar: true });
+  if (!ok) {
+    inp.focus();
+  }
+}
+
 function renderCrumbs(crumbs) {
+  state.breadcrumbs = crumbs || [];
   const el = document.getElementById("crumbs");
+  if (!el) return;
   el.innerHTML = "";
-  crumbs.forEach((c, idx) => {
+  state.breadcrumbs.forEach((c, idx) => {
     const sp = document.createElement("span");
     sp.className = "crumb mono";
     sp.textContent = c.label;
-    sp.onclick = () => navigate(c.path);
+    sp.onclick = (e) => {
+      e.stopPropagation();
+      navigate(c.path);
+    };
     attachDropTarget(sp, () => c.path, null);
     el.appendChild(sp);
-    if (idx < crumbs.length - 1) {
+    if (idx < state.breadcrumbs.length - 1) {
       const sep = document.createElement("span");
       sep.className = "crumb-sep";
       sep.textContent = "/";
       el.appendChild(sep);
     }
   });
-  el.ondblclick = () => {
-    el.innerHTML = "";
-    const inp = document.createElement("input");
-    inp.className = "path-edit";
-    inp.value = state.path;
-    inp.onkeydown = (e) => {
-      if (e.key === "Enter") navigate(inp.value);
-      if (e.key === "Escape") loadDir(state.path);
-    };
-    inp.onblur = () => loadDir(state.path);
-    el.appendChild(inp);
-    inp.focus();
-    inp.select();
-  };
+  el.scrollLeft = el.scrollWidth;
+  const inp = document.getElementById("path-input");
+  if (inp && !state.pathEditing) {
+    inp.value = state.path || "";
+  }
 }
+
+(function initPathBar() {
+  const bar = document.getElementById("path-bar");
+  const crumbs = document.getElementById("crumbs");
+  const inp = document.getElementById("path-input");
+  const btnEdit = document.getElementById("btn-path-edit");
+  const btnCopy = document.getElementById("btn-path-copy");
+  const btnGo = document.getElementById("btn-path-go");
+  const btnCancel = document.getElementById("btn-path-cancel");
+  if (!bar || !inp) return;
+
+  if (btnCopy) btnCopy.dataset.defaultLabel = "⎘ Copy";
+
+  // Prevent action buttons from stealing focus/triggering blur before click runs
+  [btnEdit, btnCopy, btnGo, btnCancel].forEach((b) => {
+    if (!b) return;
+    b.addEventListener("mousedown", (e) => e.preventDefault());
+  });
+
+  // Clicking empty space in the path bar or breadcrumbs switches straight to edit mode
+  bar.addEventListener("click", (e) => {
+    if (state.pathEditing) return;
+    if (e.target.closest(".crumb, .path-actions, button, input")) return;
+    enterPathEdit();
+  });
+
+  if (crumbs) {
+    crumbs.addEventListener("dblclick", (e) => {
+      e.stopPropagation();
+      enterPathEdit();
+    });
+  }
+
+  bar.addEventListener("dblclick", (e) => {
+    if (e.target.closest(".path-actions, button, input")) return;
+    e.stopPropagation();
+    enterPathEdit();
+  });
+
+  if (btnEdit) {
+    btnEdit.addEventListener("click", (e) => {
+      e.stopPropagation();
+      enterPathEdit();
+    });
+  }
+
+  if (btnCopy) {
+    btnCopy.addEventListener("click", (e) => {
+      e.stopPropagation();
+      copyPathWithFeedback(state.path, btnCopy, "⎘ Copy");
+    });
+  }
+
+  if (btnGo) {
+    btnGo.addEventListener("click", (e) => {
+      e.stopPropagation();
+      submitPathInput();
+    });
+  }
+
+  if (btnCancel) {
+    btnCancel.addEventListener("click", (e) => {
+      e.stopPropagation();
+      exitPathEdit(false);
+    });
+  }
+
+  inp.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      e.stopPropagation();
+      submitPathInput();
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      exitPathEdit(false);
+    }
+  });
+
+  inp.addEventListener("input", () => {
+    clearPathError();
+  });
+
+  inp.addEventListener("blur", () => {
+    if (!state.pathEditing) return;
+    const raw = inp.value.trim();
+    const norm = normalizePathInput(raw);
+    if (!state.pathError && (!raw || raw === state.path || norm === state.path)) {
+      exitPathEdit(false);
+    }
+  });
+})();
 
 function renderPlaces(places) {
   const el = document.getElementById("places");
@@ -1951,11 +2440,23 @@ async function selectItem(it) {
   document.getElementById("insp-name").textContent = it.name;
   document.getElementById("insp-kind").textContent = it.is_dir ? "FOLDER" : (it.ext || it.kind).toUpperCase();
   document.getElementById("insp-kv").innerHTML = `
-    <div class="k">Path</div><div class="v mono">${it.path}</div>
-    <div class="k">Size</div><div class="v mono">${it.size_h}</div>
-    <div class="k">Modified</div><div class="v mono">${it.mtime_h}</div>
-    <div class="k">Perms</div><div class="v mono">${it.mode}</div>
+    <div class="k">Path</div>
+    <div class="v mono insp-path-wrap">
+      <span class="insp-path-text" title="Click Copy or press Ctrl+Shift+C">${escHtml(it.path)}</span>
+      <button class="insp-copy-btn" id="insp-copy-path" type="button" title="Copy item path (Ctrl+Shift+C)">⎘</button>
+    </div>
+    <div class="k">Size</div><div class="v mono">${escHtml(it.size_h)}</div>
+    <div class="k">Modified</div><div class="v mono">${escHtml(it.mtime_h)}</div>
+    <div class="k">Perms</div><div class="v mono">${escHtml(it.mode)}</div>
   `;
+  const inspCopyBtn = document.getElementById("insp-copy-path");
+  if (inspCopyBtn) {
+    inspCopyBtn.dataset.defaultLabel = "⎘";
+    inspCopyBtn.onclick = (e) => {
+      e.stopPropagation();
+      copyPathWithFeedback(it.path, inspCopyBtn, "⎘");
+    };
+  }
   const pb = document.getElementById("preview-box");
   if (it.kind === "image") {
     pb.innerHTML = `<img src="/api/raw?path=${encodeURIComponent(it.path)}" />`;
@@ -2065,12 +2566,8 @@ function showContextMenu(x, y, item) {
       const r = await api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"copy", path: item.path})});
       toast(r.msg || r.error);
     });
-    addBtn("📋", "Copy Full Path", "", "", async () => {
-      const r = await api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"copy_path", path: item.path})});
-      if (!r.ok && navigator.clipboard && navigator.clipboard.writeText) {
-        try { await navigator.clipboard.writeText(item.path); toast(`Copied path ${item.path}`); return; } catch (_) {}
-      }
-      toast(r.msg || r.error);
+    addBtn("📋", "Copy Full Path", "Ctrl+Shift+C", "", async () => {
+      await copyPathWithFeedback(item.path, document.getElementById("insp-copy-path"), "⎘");
     });
     addBtn("✎", "Rename…", "F2", "", () => document.getElementById("btn-rename").click());
     addBtn("⧉", "Duplicate", "", "", () => document.getElementById("btn-dup").click());
@@ -2089,12 +2586,8 @@ function showContextMenu(x, y, item) {
     addSep();
     addBtn("↻", "Refresh", "", "", () => loadDir(state.path));
     addBtn("·", state.hidden ? "Hide Dotfiles" : "Show Hidden Files", "", "", () => { state.hidden = !state.hidden; loadDir(state.path); });
-    addBtn("📋", "Copy Current Path", "", "", async () => {
-      const r = await api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"copy_path", path: state.path})});
-      if (!r.ok && navigator.clipboard && navigator.clipboard.writeText) {
-        try { await navigator.clipboard.writeText(state.path); toast(`Copied path ${state.path}`); return; } catch (_) {}
-      }
-      toast(r.msg || r.error);
+    addBtn("📋", "Copy Current Path", "Ctrl+Shift+C", "", async () => {
+      await copyPathWithFeedback(state.path, document.getElementById("btn-path-copy"), "⎘ Copy");
     });
   }
 
@@ -2125,31 +2618,68 @@ async function openItem(it) {
   toast(r.msg || r.error || "Opened");
 }
 
-async function loadDir(path) {
+async function loadDir(path, opts) {
+  const options = opts || {};
   const qs = new URLSearchParams({
     path: path || "",
     hidden: state.hidden ? "1" : "0",
-    q: state.query,
+    q: options.fromPathBar ? "" : state.query,
     sort: state.sort,
     desc: state.desc ? "1" : "0",
   });
-  const d = await api("/api/ls?" + qs.toString());
-  if (!d.ok) {
-    toast(d.error || "Failed to list directory");
-    return;
+  if (options.fromPathBar && state.path) {
+    qs.set("base", state.path);
+  }
+  let d;
+  try {
+    d = await api("/api/ls?" + qs.toString());
+  } catch (e) {
+    const errMsg = `Unable to reach Strata server: ${e}`;
+    if (options.fromPathBar) setPathError(errMsg);
+    toast(errMsg);
+    return false;
+  }
+  if (!d || !d.ok) {
+    const errMsg = (d && d.error) || "Failed to list directory";
+    if (options.fromPathBar) setPathError(errMsg);
+    toast(errMsg);
+    return false;
+  }
+  if (options.pushHistory && state.path && state.path !== d.path) {
+    state.history.push(state.path);
+  }
+  if (options.fromPathBar && state.query) {
+    state.query = "";
+    const sqEl = document.getElementById("search");
+    if (sqEl) sqEl.value = "";
   }
   state.path = d.path;
   state.items = d.items || [];
   state.selected = null;
+  exitPathEdit(false);
   renderCrumbs(d.breadcrumbs || []);
   renderPlaces(d.places || []);
   renderItems();
   document.getElementById("status-left").textContent = `${d.count} items · ${d.path}`;
+
+  if (d.is_file && (d.selected_path || d.selected_item)) {
+    const targetItem = state.items.find(x => x.path === d.selected_path) || d.selected_item;
+    if (targetItem) {
+      await selectItem(targetItem);
+      requestAnimationFrame(() => {
+        const selEl = document.querySelector("#content .sel");
+        if (selEl && typeof selEl.scrollIntoView === "function") {
+          selEl.scrollIntoView({ block: "nearest", behavior: "smooth" });
+        }
+      });
+      toast(`Selected ${targetItem.name}`);
+    }
+  }
+  return true;
 }
 
 function navigate(path) {
-  if (state.path && state.path !== path) state.history.push(state.path);
-  loadDir(path);
+  return loadDir(path, { pushHistory: true });
 }
 
 async function loadMesh(force = false) {
@@ -2327,12 +2857,31 @@ document.getElementById("content").addEventListener("scroll", () => hideContextM
 
 // Keyboard shortcuts
 document.addEventListener("keydown", (e) => {
+  const key = (e.key || "").toLowerCase();
   if (e.key === "Escape") {
     hideContextMenu();
+    if (state.pathEditing) {
+      e.preventDefault();
+      exitPathEdit(false);
+    }
+    return;
+  }
+  if (((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && key === "l") || (e.altKey && !e.ctrlKey && !e.metaKey && key === "d")) {
+    e.preventDefault();
+    enterPathEdit();
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && key === "c") {
+    e.preventDefault();
+    if (!state.pathEditing && state.selected && state.selected.path) {
+      copyPathWithFeedback(state.selected.path, document.getElementById("insp-copy-path"), "⎘");
+    } else {
+      copyPathWithFeedback(state.path, document.getElementById("btn-path-copy"), "⎘ Copy");
+    }
     return;
   }
   const inInput = ["INPUT", "TEXTAREA"].includes(document.activeElement?.tagName || "");
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+  if ((e.ctrlKey || e.metaKey) && key === "f") {
     e.preventDefault();
     document.getElementById("search").focus();
   } else if (e.key === "Backspace" && !inInput) {
@@ -2354,7 +2903,7 @@ document.addEventListener("keydown", (e) => {
   bar.style.userSelect = "none";
   let dragging = false, lastSend = 0, pid = null;
   bar.addEventListener("pointerdown", (e) => {
-    if (e.button !== 0 || e.target.closest("button,input,select,a,.crumb")) return;
+    if (e.button !== 0 || e.target.closest("button,input,select,a,.crumb,.crumbs,.path-bar,.path-bar-wrap")) return;
     dragging = true;
     pid = e.pointerId;
     bar.style.cursor = "grabbing";
@@ -2377,7 +2926,7 @@ document.addEventListener("keydown", (e) => {
   bar.addEventListener("pointerup", endDrag);
   bar.addEventListener("pointercancel", endDrag);
   bar.addEventListener("dblclick", (e) => {
-    if (e.target.closest("button,input,select,a,.crumb")) return;
+    if (e.target.closest("button,input,select,a,.crumb,.crumbs,.path-bar,.path-bar-wrap")) return;
     fetch("/api/win/fullscreen", {method:"POST", body:"{}"}).catch(() => {});
   });
 })();
@@ -2563,13 +3112,23 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, get_strata_tiers(force=force))
             return
 
-        if parsed.path == "/api/ls":
+        if parsed.path in ("/api/ls", "/api/list"):
             path = (qs.get("path") or [""])[0]
+            base_dir = (qs.get("base") or [""])[0]
             hidden = (qs.get("hidden") or ["0"])[0] == "1"
             q = (qs.get("q") or [""])[0]
             sort_by = (qs.get("sort") or ["name"])[0]
             desc = (qs.get("desc") or ["0"])[0] == "1"
-            self._send_json(200, list_directory(path, hidden, q, sort_by, desc))
+            res = list_directory(path, hidden, q, sort_by, desc, base_dir=base_dir)
+            status = 200 if res.get("ok") else int(res.get("status_code") or 404)
+            self._send_json(status, res)
+            return
+
+        if parsed.path == "/api/resolve":
+            path = (qs.get("path") or [""])[0]
+            base_dir = (qs.get("base") or [""])[0]
+            code, payload = resolve_path_info(path, base_dir=base_dir)
+            self._send_json(code, payload)
             return
 
         if parsed.path == "/api/mesh":
@@ -2727,6 +3286,30 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
             code, payload = tokengate_ask(str(data.get("path") or ""), str(data.get("question") or ""))
             self._send_json(code, payload)
             return
+        if parsed.path == "/api/clipboard":
+            try:
+                n = int(self.headers.get("Content-Length", "0"))
+                if n > 1024 * 1024:
+                    self._send_json(413, {"ok": False, "error": "Clipboard payload too large"})
+                    return
+                data = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+            except Exception:
+                self._send_json(400, {"ok": False, "error": "Invalid JSON body"})
+                return
+            if not isinstance(data, dict):
+                self._send_json(400, {"ok": False, "error": "Invalid JSON body"})
+                return
+            raw_text = data.get("text") if data.get("text") is not None else data.get("path")
+            if not isinstance(raw_text, str) or not raw_text:
+                self._send_json(400, {"ok": False, "error": "Missing clipboard text"})
+                return
+            ok, err = _wl_copy_text(raw_text)
+            if ok:
+                self._send_json(200, {"ok": True, "text": raw_text, "msg": f"Copied path {raw_text}"})
+            else:
+                self._send_json(500, {"ok": False, "error": f"Clipboard copy failed: {err}"})
+            return
+
         if parsed.path != "/api/action":
             self._send_json(404, {"ok": False, "error": "Not found"})
             return
