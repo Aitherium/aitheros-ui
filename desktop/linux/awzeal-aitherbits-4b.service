@@ -1,0 +1,24 @@
+[Unit]
+Description=AitherBits-4B v3 Hadamard PTQ2_A32 (CPU 0 MiB VRAM, :10000)
+Conflicts=awzeal-v2-5070.service awzeal-35b-128e-omni.service awzeal-aitherbits-4b-omni.service awzeal-orchestrator.service awzeal-local-gpu.service awzeal-loyal-6gb-5070.service awnix-model.service
+After=default.target
+ConditionPathExists=%h/.local/share/awnix/models/AitherBits-4B-v3-Hadamard-PTQ2_A32.gguf
+
+[Service]
+Type=simple
+Environment=CUDA_VISIBLE_DEVICES=
+Environment=AWZEAL_ORCH_MODEL=%h/.local/share/awnix/models/AitherBits-4B-v3-Hadamard-PTQ2_A32.gguf
+Environment=AWZEAL_ORCH_ALIAS=aitherbits-4b-v3-omni
+Environment=AWZEAL_ORCH_EXTRA_ALIASES=aitherbits-4b
+Environment=AWZEAL_ORCH_COMPAT_ALIASES=
+Environment=AWZEAL_ORCH_CTX=131072
+Environment=AWZEAL_ORCH_KV_QUANT=tq2
+Environment=AWZEAL_ORCH_USE_GPU=0
+ExecStart=%h/.local/bin/awzeal-orchestrator-serve
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=2
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

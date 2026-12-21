@@ -1,0 +1,20 @@
+[Unit]
+Description=AitherMesh Local SANA-Sprint 0.6B Image Service (awnix0 RTX 5070 on-demand)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/awzeal-omni
+Environment=LD_LIBRARY_PATH=%h/awzeal-omni/trtlibs/tensorrt_libs:/usr/local/cuda/lib64
+Environment=AWZEAL_SANA_HOST=0.0.0.0
+Environment=AWZEAL_SANA_PORT=8796
+Environment=AWZEAL_SANA_PLAN=%h/awzeal-omni/out-bonsai/sana-sprint-0.6b-sm120.plan
+Environment=AWZEAL_SANA_LIB=%h/awzeal-omni/out-bonsai/libawzeal_sana.so
+Environment=AWZEAL_SANA_TEXT_ENC_PLAN=/var/lib/awzeal/sana-text-enc/trt/text_enc.plan
+Environment=AWZEAL_SANA_TOKENIZER_JSON=/var/lib/awzeal/sana-text-enc/tokenizer/tokenizer.json
+ExecStart=/usr/bin/python3 %h/awzeal-omni/awzeal_sana_server.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

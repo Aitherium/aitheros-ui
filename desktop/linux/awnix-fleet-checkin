@@ -148,6 +148,7 @@ BIN_FILES: Tuple[str, ...] = (
     "awnix_sso.py",
     "awnix_vision_predict.py",
     "awzeal-model-posture",
+    "awzeal-orchestrator-serve",
     "awzeal_local_lane.py",
     "dreams_sense_viewer.py",
     "hyprland-share-picker",
@@ -190,8 +191,12 @@ SYSTEMD_USER_FILES: Tuple[str, ...] = (
     "awnix-window-fx.service",
     "awsh-harness-tailnet.service",
     "awzeal-aitherbits-4b-omni.service",
+    "awzeal-aitherbits-4b.service",
     "awzeal-35b-128e-omni.service",
     "awzeal-local-gpu.service",
+    "awzeal-loyal-6gb-5070.service",
+    "awzeal-orchestrator.service",
+    "awzeal-sana-local.service",
     "awzeal-v2-5070.service",
 )
 WAYBAR_FILES: Tuple[str, ...] = (
@@ -272,6 +277,10 @@ ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
     ("xdg-desktop-portal-hyprland.service", frozenset({"10-awnix-picker.conf"})),
     ("awsh-agent.service", frozenset({"awsh_fast_runner.py"})),
     ("awsh-harness-tailnet.service", frozenset({"awnix-harness-tailnet", "awsh-harness-tailnet.service"})),
+    (
+        "awzeal-orchestrator.service",
+        frozenset({"awzeal-orchestrator-serve", "awzeal-orchestrator.service", "30-usage-ledger-shim.conf", "99-tq2-256k.conf"}),
+    ),
     (
         "awnix-waybar-top.service",
         frozenset(
@@ -3239,13 +3248,14 @@ def run_checkin(
             aither_one_active = was_active
 
         # Auto-enable & start local GPU model on boot/checkin while strictly respecting active-posture.json
-        # (never revert skydive-4b-omni, zeal-35b-128e-omni, full-27b/llama-server, creator, or quiet back to v2-5070).
+        # (never revert skydive-4b-omni, zeal-35b-128e-omni, awzeal-local-gpu, full-27b/llama-server, creator, or quiet back to v2-5070).
         def _resolve_local_llm_unit(home_dir: Path) -> str:
             u_dir = home_dir / ".config" / "systemd" / "user"
             m_dir = home_dir / ".local" / "share" / "awnix" / "models"
             posture_name = ""
             awzeal_posture = ""
             engine_name = ""
+            awzeal_unit = ""
             try:
                 pp = home_dir / ".config" / "aither" / "active-posture.json"
                 if pp.is_file():
@@ -3253,18 +3263,24 @@ def run_checkin(
                     posture_name = str(pdoc.get("posture") or "").strip().lower()
                     awzeal_posture = str(pdoc.get("awzeal_posture") or "").strip().lower()
                     engine_name = str(pdoc.get("awzeal_engine") or "").strip().lower()
+                    awzeal_unit = str(pdoc.get("awzeal_unit") or "").strip()
             except Exception:
                 pass
             if posture_name in ("quiet", "mesh-only") or awzeal_posture == "mesh-only":
                 return ""
             if awzeal_posture == "media-orchestrator-4b" or posture_name == "creator":
                 return ""
+            if awzeal_unit == "awzeal-local-gpu.service" and (u_dir / "awzeal-local-gpu.service").is_file():
+                return "awzeal-local-gpu.service"
             if awzeal_posture == "skydive-4b-omni" or posture_name == "skydive-4b-omni":
                 if (m_dir / "AitherBits-4B-v3-Hadamard-PTQ2_A32.gguf").is_file() and (u_dir / "awzeal-aitherbits-4b-omni.service").is_file():
                     return "awzeal-aitherbits-4b-omni.service"
                 return ""
             if awzeal_posture == "zeal-35b-128e-omni" or posture_name == "zeal-35b-128e-omni":
-                if (m_dir / "AitherZeal-35B-128E-v3-Hadamard-Zipf.gguf").is_file() and (u_dir / "awzeal-35b-128e-omni.service").is_file():
+                if (
+                    (m_dir / "AitherZeal-35B-128E-v3-Hadamard-Zipf.gguf").is_file()
+                    or (m_dir / "AitherZeal-35B-v2-128E-PTQ1_0-MoTE.gguf").is_file()
+                ) and (u_dir / "awzeal-35b-128e-omni.service").is_file():
                     return "awzeal-35b-128e-omni.service"
                 return ""
             if awzeal_posture == "full-27b" or engine_name == "llama-server" or posture_name == "dual-spirit":
@@ -3277,11 +3293,17 @@ def run_checkin(
 
         desired_llm_unit = _resolve_local_llm_unit(h)
         if desired_llm_unit:
-            rc_az, out_az, _ = run_cmd(["systemctl", "--user", "is-active", desired_llm_unit], timeout=10, env=s_env)
-            if rc_az != 0 or out_az.strip() != "active":
-                rc_az_en, _, _ = run_cmd(["systemctl", "--user", "enable", "--now", desired_llm_unit], timeout=15, env=s_env)
-                if rc_az_en == 0:
-                    reloaded_units.append(f"{desired_llm_unit}(started)")
+            skip_llm_start = False
+            if desired_llm_unit != "awzeal-local-gpu.service":
+                rc_lg, out_lg, _ = run_cmd(["systemctl", "--user", "is-active", "awzeal-local-gpu.service"], timeout=10, env=s_env)
+                if rc_lg == 0 and out_lg.strip() == "active":
+                    skip_llm_start = True
+            if not skip_llm_start:
+                rc_az, out_az, _ = run_cmd(["systemctl", "--user", "is-active", desired_llm_unit], timeout=10, env=s_env)
+                if rc_az != 0 or out_az.strip() != "active":
+                    rc_az_en, _, _ = run_cmd(["systemctl", "--user", "enable", "--now", desired_llm_unit], timeout=15, env=s_env)
+                    if rc_az_en == 0:
+                        reloaded_units.append(f"{desired_llm_unit}(started)")
 
         # Auto-enable awnix-timezone-sync.timer so traveling laptops keep local timezone synced automatically
         if (h / ".config" / "systemd" / "user" / "awnix-timezone-sync.timer").is_file():

@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+# awzeal-orchestrator-serve — Unified awzeal-core posture launcher (:10000).
+#
+# Defaults to CPU-only AitherBits-4B-v3-Omni (0 MiB dGPU VRAM) for Media Hub / fallback safety.
+# Honors ~/.aither/awzeal-posture.env for AWZEAL_ORCH_MODEL, AWZEAL_ORCH_MMPROJ, AWZEAL_ORCH_ALIAS,
+# AWZEAL_ORCH_EXTRA_ALIASES, AWZEAL_ORCH_COMPAT_ALIASES, AWZEAL_ORCH_CTX, AWZEAL_ORCH_KV_QUANT,
+# AWZEAL_ORCH_LORA, and AWZEAL_ORCH_USE_GPU (0 = pure CPU / 0 MiB VRAM; 1 = CUDA if lib exists).
+
+set -euo pipefail
+
+AITHER_HOME="${AITHER_HOME:-$HOME/.aither}"
+MODEL_DIR="${AWZEAL_MODEL_DIR:-$HOME/.local/share/awnix/models}"
+ENV_FILE="${AITHER_HOME}/awzeal-posture.env"
+
+if [[ -f "$ENV_FILE" ]]; then
+  # shellcheck disable=SC1090
+  source "$ENV_FILE"
+fi
+
+DEFAULT_MODEL="${MODEL_DIR}/AitherBits-4B-v3-Hadamard-PTQ2_A32.gguf"
+if [[ ! -s "$DEFAULT_MODEL" ]]; then
+  DEFAULT_MODEL="${MODEL_DIR}/Ternary-Bonsai-2-4B-PTQ1_0.gguf"
+fi
+MODEL_PATH="${AWZEAL_ORCH_MODEL:-$DEFAULT_MODEL}"
+MMPROJ_PATH="${AWZEAL_ORCH_MMPROJ:-}"
+LORA_PATH="${AWZEAL_ORCH_LORA:-}"
+USE_GPU="${AWZEAL_ORCH_USE_GPU:-0}"
+PORT="${AWNIX_MODEL_PORT:-10000}"
+CTX="${AWZEAL_ORCH_CTX:-131072}"
+KV_QUANT="${AWZEAL_ORCH_KV_QUANT:-tq2}"
+SLOTS="${AWZEAL_ORCH_SLOTS:-1}"
+THREADS="${AWZEAL_ORCH_THREADS:-6}"
+ARENA_MB="${AWZEAL_ORCH_ARENA_MB:-0}"
+
+if [[ ! -s "$MODEL_PATH" ]]; then
+  echo "awzeal-orchestrator-serve: model not found at ${MODEL_PATH}" >&2
+  exit 2
+fi
+
+export OMP_WAIT_POLICY="${OMP_WAIT_POLICY:-PASSIVE}"
+export GOMP_SPINCOUNT="${GOMP_SPINCOUNT:-0}"
+
+SHIM_DIR="${HOME}/.local/share/awzeal-shim"
+if [[ -d "$SHIM_DIR" ]]; then
+  export PYTHONPATH="${SHIM_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
+fi
+
+AWZEAL_SERVE_PY="${AWNIX_AWZEAL_SERVE_PY:-}"
+if [[ -z "$AWZEAL_SERVE_PY" || ! -f "$AWZEAL_SERVE_PY" ]]; then
+  for cand_py in \
+    "${HOME}/dev/awzeal-core-swarm/python/awzeal_serve.py" \
+    "${HOME}/awzeal-dyn/awzeal_serve.py" \
+    "/opt/awzeal/awzeal_serve.py"; do
+    if [[ -f "$cand_py" ]]; then
+      AWZEAL_SERVE_PY="$cand_py"
+      break
+    fi
+  done
+fi
+AWZEAL_BIN="${AWNIX_AWZEAL_BIN:-/usr/bin/awzeal-serve}"
+AWZEAL_CPU_LIB="${AWZEAL_CPU_LIB:-}"
+if [[ -z "$AWZEAL_CPU_LIB" || ! -f "$AWZEAL_CPU_LIB" ]]; then
+  for cand_lib in \
+    "${HOME}/.local/lib/awzeal/libawzeal_bonsai.so" \
+    "${HOME}/dev/awzeal-core-swarm/build/libawzeal_bonsai.so" \
+    "${HOME}/awzeal-dyn/out-bonsai/libawzeal_bonsai.so" \
+    "/opt/awzeal/out-bonsai/libawzeal_bonsai.so"; do
+    if [[ -f "$cand_lib" ]]; then
+      AWZEAL_CPU_LIB="$cand_lib"
+      break
+    fi
+  done
+fi
+
+AWZEAL_CUDA_LIB="${AWZEAL_CUDA_LIB:-}"
+if [[ "$USE_GPU" == "1" ]]; then
+  if [[ -z "$AWZEAL_CUDA_LIB" || ! -f "$AWZEAL_CUDA_LIB" ]]; then
+    for cand_cuda in \
+      "${HOME}/.local/lib/awzeal/libawzeal_cuda.so" \
+      "${HOME}/dev/awzeal-core-swarm/build/libawzeal_cuda.so" \
+      "${HOME}/awzeal-dyn/out-bonsai/libawzeal_cuda.so" \
+      "/opt/awzeal/out-bonsai/libawzeal_cuda.so"; do
+      if [[ -f "$cand_cuda" ]]; then
+        AWZEAL_CUDA_LIB="$cand_cuda"
+        break
+      fi
+    done
+  fi
+  if [[ -n "$AWZEAL_CUDA_LIB" && -f "$AWZEAL_CUDA_LIB" ]]; then
+    unset CUDA_VISIBLE_DEVICES || true
+  else
+    export CUDA_VISIBLE_DEVICES=""
+  fi
+else
+  export CUDA_VISIBLE_DEVICES=""
+  AWZEAL_CUDA_LIB=""
+fi
+
+ALIAS="${AWZEAL_ORCH_ALIAS:-aitherbits-4b-v3-omni}"
+EXTRA_ALIASES="${AWZEAL_ORCH_EXTRA_ALIASES-}"
+COMPAT_ALIASES="${AWZEAL_ORCH_COMPAT_ALIASES-aitherbits-4b,aither-bits-4b,aitherbits-4b-omni,bonsai-selfhost,bonsai2-4b}"
+
+if [[ "${AWZEAL_FORCE_LLAMA_SERVER:-0}" != "1" && -n "$AWZEAL_CPU_LIB" && -f "$AWZEAL_CPU_LIB" ]]; then
+  STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/awnix/awzeal-orch"
+  mkdir -p "${STATE_DIR}/edits" "${STATE_DIR}/worldmodel"
+  EXTRA_CMD_ARGS=()
+  if [[ -n "$AWZEAL_CUDA_LIB" && -f "$AWZEAL_CUDA_LIB" ]]; then
+    EXTRA_CMD_ARGS+=(--cuda-lib "$AWZEAL_CUDA_LIB")
+    if [[ -n "$MMPROJ_PATH" && -s "$MMPROJ_PATH" ]]; then
+      EXTRA_CMD_ARGS+=(--mmproj "$MMPROJ_PATH")
+    fi
+  fi
+  if [[ -n "$LORA_PATH" && -s "$LORA_PATH" ]]; then
+    EXTRA_CMD_ARGS+=(--lora "$LORA_PATH")
+  fi
+  if [[ -n "$AWZEAL_SERVE_PY" && -f "$AWZEAL_SERVE_PY" ]]; then
+    exec /usr/bin/python3 -u "$AWZEAL_SERVE_PY" \
+      --lib "$AWZEAL_CPU_LIB" \
+      --model "$MODEL_PATH" \
+      --alias "$ALIAS" \
+      --extra-aliases "$EXTRA_ALIASES" \
+      --compat-aliases "$COMPAT_ALIASES" \
+      --host 127.0.0.1 \
+      --port "$PORT" \
+      --ctx "$CTX" \
+      --kv-quant "$KV_QUANT" \
+      --arena-mb "$ARENA_MB" \
+      --slots "$SLOTS" \
+      --threads "$THREADS" \
+      --edits-dir "${STATE_DIR}/edits" \
+      --world-model-dir "${STATE_DIR}/worldmodel" \
+      "${EXTRA_CMD_ARGS[@]}"
+  elif [[ -x "$AWZEAL_BIN" ]]; then
+    exec "$AWZEAL_BIN" \
+      --lib "$AWZEAL_CPU_LIB" \
+      --model "$MODEL_PATH" \
+      --alias "$ALIAS" \
+      --extra-aliases "$EXTRA_ALIASES" \
+      --compat-aliases "$COMPAT_ALIASES" \
+      --host 127.0.0.1 \
+      --port "$PORT" \
+      --ctx "$CTX" \
+      --arena-mb "$ARENA_MB" \
+      --slots "$SLOTS" \
+      --threads "$THREADS" \
+      --edits-dir "${STATE_DIR}/edits" \
+      --world-model-dir "${STATE_DIR}/worldmodel" \
+      "${EXTRA_CMD_ARGS[@]}"
+  fi
+fi
+
+LLAMA_BIN=""
+for cand in \
+  "${AWNIX_LLAMA_SERVER:-}" \
+  /opt/bonsai/bin/llama-prism-*/llama-server \
+  "$HOME/.aither/bonsai/"*"/llama-server" \
+  "$(command -v llama-server 2>/dev/null || true)"; do
+  if [[ -n "$cand" && -x "$cand" ]]; then
+    LLAMA_BIN="$cand"
+    break
+  fi
+done
+
+if [[ -z "$LLAMA_BIN" ]]; then
+  echo "awzeal-orchestrator-serve: neither awzeal-serve nor PrismML llama-server found" >&2
+  exit 2
+fi
+
+LLAMA_ARGS=()
+if [[ -n "$MMPROJ_PATH" && -s "$MMPROJ_PATH" ]]; then
+  LLAMA_ARGS+=(--mmproj "$MMPROJ_PATH")
+fi
+exec "$LLAMA_BIN" \
+  -m "$MODEL_PATH" \
+  --host 127.0.0.1 \
+  --port "$PORT" \
+  --device none \
+  -ngl 0 \
+  -c "$CTX" \
+  -np 1 \
+  -t "$THREADS" \
+  --jinja \
+  --alias "$ALIAS" \
+  --reasoning-budget 2048 \
+  "${LLAMA_ARGS[@]}"

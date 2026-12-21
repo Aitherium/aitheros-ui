@@ -1,0 +1,30 @@
+[Unit]
+Description=Loyal 6GB (Qwen 3.8 27B TQ1_0 + explicit-post Hadamard, 5.79 GiB VRAM) on RTX 5070 (awzeal sm120, loopback :10000)
+Conflicts=awzeal-v2-5070.service awzeal-35b-128e-omni.service awzeal-aitherbits-4b-omni.service awzeal-aitherbits-4b.service awzeal-local-gpu.service awzeal-orchestrator.service awnix-model.service
+After=default.target
+ConditionPathExists=%h/.local/share/awnix/models/loyal-6gb.gguf
+
+[Service]
+Type=simple
+Environment=LD_LIBRARY_PATH=/usr/local/cuda/lib64:/usr/local/cuda/targets/x86_64-linux/lib:%h/awzeal-dyn/out-bonsai
+Environment=AWZEAL_MAX_SLOTS=1
+Environment=AWZEAL_TQ1_REPACK=1
+Environment=AWZEAL_KV_FP16=0
+Environment=AWZEAL_BACKCHANNEL_PREWARM=0
+ExecStart=/usr/bin/python3 -u %h/awzeal-dyn/awzeal_serve.py \
+  --lib %h/awzeal-dyn/out-bonsai/libawzeal_bonsai.so \
+  --cuda-lib %h/awzeal-dyn/out-bonsai/libawzeal_cuda.so \
+  --model %h/.local/share/awnix/models/loyal-6gb.gguf \
+  --alias loyal-6gb \
+  --extra-aliases loyal-27b,loyal-6gb-tq1,loyal6gb,default \
+  --host 127.0.0.1 \
+  --port 10000 \
+  --ctx 4096 \
+  --arena-mb 256 \
+  --slots 1 \
+  --no-backchannel-prewarm
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

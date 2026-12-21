@@ -1,0 +1,24 @@
+[Unit]
+Description=AitherMesh awzeal-core CPU Orchestrator (AitherBits-4B-v3-Omni, 0 MiB dGPU VRAM)
+Conflicts=awnix-model.service awzeal-v2-5070.service awzeal-35b-128e-omni.service awzeal-aitherbits-4b-omni.service awzeal-aitherbits-4b.service awzeal-local-gpu.service awzeal-loyal-6gb-5070.service
+After=default.target
+
+[Service]
+Type=simple
+Environment=CUDA_VISIBLE_DEVICES=
+Environment=OMP_WAIT_POLICY=PASSIVE
+Environment=GOMP_SPINCOUNT=0
+Environment=AWZEAL_MAX_SLOTS=1
+Environment=AWZEAL_ORCH_CTX=32768
+Environment=AWZEAL_ORCH_ARENA_MB=1280
+Environment=AWZEAL_ORCH_THREADS=6
+EnvironmentFile=-%h/.aither/awzeal-posture.env
+Nice=5
+ExecStart=%h/.local/bin/awzeal-orchestrator-serve
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=2
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
