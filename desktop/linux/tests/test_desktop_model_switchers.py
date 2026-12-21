@@ -391,3 +391,30 @@ def test_aither_tui_prunes_unreachable_spark_8131(tmp_path: Path) -> None:
     urls = [p.get("base_url") for p in doc["custom_providers"]]
     assert "http://100.64.0.1:8131/v1" not in urls
     assert doc["model"]["default"] == "gemini-4-hydrogen"
+
+
+# ── 5. GPU_MODEL_UNITS lease-yield coverage & omni unit Conflicts= ───────────
+
+
+def test_gpu_model_units_and_omni_conflicts_include_local_gpu_and_loyal_6gb() -> None:
+    posture_src = POSTURE_SCRIPT.read_text(encoding="utf-8")
+    gpu_line = next(ln for ln in posture_src.splitlines() if ln.startswith("GPU_MODEL_UNITS="))
+    for unit in (
+        "awzeal-v2-5070.service",
+        "awzeal-35b-128e-omni.service",
+        "awzeal-local-gpu.service",
+        "awzeal-aitherbits-4b-omni.service",
+        "awzeal-loyal-6gb-5070.service",
+    ):
+        assert unit in gpu_line, f"{unit} missing from GPU_MODEL_UNITS: {gpu_line}"
+
+    omni_unit = (LINUX_DIR / "awzeal-aitherbits-4b-omni.service").read_text(encoding="utf-8")
+    conflicts_line = next(ln for ln in omni_unit.splitlines() if ln.startswith("Conflicts="))
+    for unit in (
+        "awzeal-35b-128e-omni.service",
+        "awzeal-aitherbits-4b.service",
+        "awzeal-local-gpu.service",
+        "awzeal-loyal-6gb-5070.service",
+    ):
+        assert unit in conflicts_line, f"{unit} missing from omni Conflicts=: {conflicts_line}"
+
