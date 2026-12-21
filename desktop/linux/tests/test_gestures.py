@@ -246,17 +246,24 @@ def test_super_3f_down_closes_targeted_user_window_and_respects_long_super_hold(
     assert g._is_super_held() is False
     assert st.read_text(encoding="utf-8").strip() == "0"
 
-    # 2. Super + 3F Down closes the targeted user window via safe closewindow address:<addr>
+    # 2. By default (super_3f_down_close=False), Super + 3F Down must NEVER kill/close apps
     dispatches = []
     monkeypatch.setattr(g, "load_config", lambda: dict(g.DEFAULT_CONFIG))
     monkeypatch.setattr(g, "_osd", lambda _msg: None)
+    monkeypatch.setattr(g, "_has_workspace_fullscreen", lambda: False)
     monkeypatch.setattr(
         g,
         "_resolve_active_user_window",
         lambda prefer_cursor=True: {"address": "0xfeedface", "class": "foot", "title": "Terminal"},
     )
     with mock.patch.object(g, "hypr_dispatch", side_effect=lambda cmd, arg="": dispatches.append((cmd, arg))):
-        # Works even when Super was released right before SWIPE_END via super_held_override=True
+        g.trigger_swipe(3, 4.0, 120.0, super_held_override=True)
+    assert not any(cmd in ("closewindow", "killactive") for cmd, _ in dispatches), dispatches
+
+    # 2b. Explicit opt-in (super_3f_down_close=True) still closes the targeted user window safely
+    dispatches.clear()
+    monkeypatch.setattr(g, "load_config", lambda: {**g.DEFAULT_CONFIG, "super_3f_down_close": True})
+    with mock.patch.object(g, "hypr_dispatch", side_effect=lambda cmd, arg="": dispatches.append((cmd, arg))):
         g.trigger_swipe(3, 4.0, 120.0, super_held_override=True)
     assert ("closewindow", "address:0xfeedface") in dispatches, dispatches
 

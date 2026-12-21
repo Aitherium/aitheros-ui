@@ -137,6 +137,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "pinch_3f_min_delta_r": 42.0,
     "hold_min_duration_s": 0.42,
     "hold_3f_voice": False,              # Never fire Voice Dictate from accidental bare 3F touchpad rests; require Super+3F Hold unless opted in
+    "super_3f_down_close": False,        # Never silently kill apps (Antigravity/Browser) on accidental Super+3F down swipe; opt-in only
     "rune_double_tap_enabled": False,    # Disabled by default to prevent false Rune arming on Super+<key>
     "osd_enabled": True,
 }
@@ -2389,7 +2390,7 @@ def trigger_swipe(
                     "fi'",
                 )
             elif d == "D":
-                if bool(cfg.get("super_3f_down_close", True)) and dy > 0 and dist >= 44.0:
+                if bool(cfg.get("super_3f_down_close", False)) and dy > 0 and dist >= 44.0:
                     _close_target_user_window()
                 elif _has_workspace_fullscreen():
                     hypr_dispatch("exec", f"{_bin('awnix-layout-mode')} exit-fullscreen")
