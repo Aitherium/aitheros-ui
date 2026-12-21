@@ -16,6 +16,7 @@ CHECKIN_SCRIPT = LINUX_DIR / "awnix-fleet-checkin"
 DROPINS_DIR = LINUX_DIR / "systemd-dropins"
 
 EXPECTED_AWZEAL_UNITS = (
+    "awzeal-gpu-sleep-guard.service",
     "awzeal-local-gpu.service",
     "awzeal-orchestrator.service",
     "awzeal-35b-128e-omni.service",
@@ -171,3 +172,138 @@ def test_fleet_checkin_never_stomps_active_awzeal_local_gpu(
     )
     assert rc == 0
     assert not any("awzeal-v2-5070.service" in cmd for cmd in enabled_or_started)
+
+
+def _load_sleep_guard(name: str = "awzeal_gpu_sleep_guard_mod"):
+    guard_path = LINUX_DIR / "awzeal-gpu-sleep-guard"
+    loader = importlib.machinery.SourceFileLoader(name, str(guard_path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def test_gpu_sleep_guard_portability_and_logind_inhibit_delay() -> None:
+    guard = LINUX_DIR / "awzeal-gpu-sleep-guard"
+    assert guard.is_file()
+    assert (guard.stat().st_mode & 0o111) != 0
+    raw = guard.read_bytes()
+    assert b"\r" not in raw
+    assert "/home/wzns" not in raw.decode("utf-8")
+
+    unit = (LINUX_DIR / "awzeal-gpu-sleep-guard.service").read_text(encoding="utf-8")
+    assert "ExecStart=%h/.local/bin/awzeal-gpu-sleep-guard daemon" in unit
+    assert "WantedBy=default.target" in unit
+
+    checkin = _load_checkin("fc_sleep_guard_manifest")
+    assert "awzeal-gpu-sleep-guard" in checkin.BIN_FILES
+    assert "awzeal-gpu-sleep-guard.service" in checkin.SYSTEMD_USER_FILES
+
+    logind_conf = (LINUX_DIR / "60-awnix-power.conf").read_text(encoding="utf-8")
+    assert "InhibitDelayMaxSec=15" in logind_conf
+
+
+def test_gpu_sleep_guard_prepare_sleep_and_resume_roundtrip(tmp_path: Path) -> None:
+    mod = _load_sleep_guard("sg_roundtrip")
+    calls: List[List[str]] = []
+    drained: List[Tuple[str, float]] = []
+    active_set = {"awzeal-local-gpu.service", "awzeal-orchestrator.service"}
+
+    def fake_run(argv: Sequence[str], timeout_s: float = 10.0) -> Tuple[int, str, str]:
+        calls.append(list(argv))
+        if "is-active" in argv:
+            u = argv[-1]
+            return (0, "active", "") if u in active_set else (3, "inactive", "")
+        if "stop" in argv:
+            for u in argv[argv.index("stop") + 1 :]:
+                active_set.discard(u)
+            return (0, "", "")
+        if "start" in argv:
+            active_set.add(argv[-1])
+            return (0, "", "")
+        return (0, "", "")
+
+    def fake_drain(url: str, timeout_s: float) -> Tuple[bool, str]:
+        drained.append((url, timeout_s))
+        return True, "http_200"
+
+    # 1. Pre-sleep stops & runtime-masks GPU unit (never CPU orchestrator!)
+    res_sleep = mod.prepare_sleep(
+        home=tmp_path,
+        run_cmd=fake_run,
+        drain_fn=fake_drain,
+        boot_id="boot-aaa",
+    )
+    assert res_sleep["ok"] is True
+    assert res_sleep["status"] == "stopped_and_masked"
+    assert res_sleep["units"] == ["awzeal-local-gpu.service"]
+    assert len(drained) == 1 and drained[0][0].endswith("/v1/gpu/drain")
+    assert ["systemctl", "--user", "stop", "awzeal-local-gpu.service"] in calls
+    assert ["systemctl", "--user", "mask", "--runtime", "awzeal-local-gpu.service"] in calls
+    assert not any("awzeal-orchestrator.service" in c for c in calls if "stop" in c or "mask" in c)
+
+    # 2. Resume on same boot_id unmasks and restarts awzeal-local-gpu.service
+    calls.clear()
+    slept: List[float] = []
+    res_wake = mod.handle_resume(
+        home=tmp_path,
+        settle_delay_s=1.5,
+        run_cmd=fake_run,
+        sleep_fn=lambda s: slept.append(s),
+        boot_id="boot-aaa",
+    )
+    assert res_wake["ok"] is True
+    assert res_wake["status"] == "restored"
+    assert res_wake["restored_units"] == ["awzeal-local-gpu.service"]
+    assert slept == [1.5]
+    assert ["systemctl", "--user", "unmask", "--runtime", "awzeal-local-gpu.service"] in calls
+    assert ["systemctl", "--user", "start", "--no-block", "awzeal-local-gpu.service"] in calls
+
+
+def test_gpu_sleep_guard_respects_external_lease_reboot_and_crash_reconcile(tmp_path: Path) -> None:
+    mod = _load_sleep_guard("sg_edges")
+    st_path = mod.state_file_path(tmp_path)
+    st_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # 1. Active external render lease -> resume unmasks but does NOT start GPU unit
+    (tmp_path / ".aither").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".aither" / "awzeal-gpu-lease.json").write_text(
+        json.dumps({"state": "active", "reason": "blender-render"}), encoding="utf-8"
+    )
+    st_path.write_text(
+        json.dumps({"state": "suspended", "boot_id": "boot-1", "units": ["awzeal-local-gpu.service"]}),
+        encoding="utf-8",
+    )
+    calls: List[List[str]] = []
+
+    def fake_run(argv: Sequence[str], timeout_s: float = 10.0) -> Tuple[int, str, str]:
+        calls.append(list(argv))
+        return (3, "inactive", "") if "is-active" in argv else (0, "", "")
+
+    res_leased = mod.handle_resume(home=tmp_path, settle_delay_s=0.0, run_cmd=fake_run, boot_id="boot-1")
+    assert res_leased["status"] == "restored_unmasked_leased"
+    assert res_leased["restored_units"] == []
+    assert ["systemctl", "--user", "unmask", "--runtime", "awzeal-local-gpu.service"] in calls
+    assert not any("start" in c for c in calls)
+
+    # 2. Boot ID changed (rebooted) -> resume clears stale state without touching systemd
+    calls.clear()
+    st_path.write_text(
+        json.dumps({"state": "suspended", "boot_id": "boot-1", "units": ["awzeal-local-gpu.service"]}),
+        encoding="utf-8",
+    )
+    res_reboot = mod.handle_resume(home=tmp_path, settle_delay_s=0.0, run_cmd=fake_run, boot_id="boot-2")
+    assert res_reboot["status"] == "cleared_after_reboot"
+    assert calls == []
+
+    # 3. Startup reconcile unmasks units left masked by a crash on same boot_id
+    calls.clear()
+    st_path.write_text(
+        json.dumps({"state": "suspended", "boot_id": "boot-2", "units": ["awzeal-35b-128e-omni.service"]}),
+        encoding="utf-8",
+    )
+    res_rec = mod.reconcile_on_startup(home=tmp_path, run_cmd=fake_run, boot_id="boot-2")
+    assert res_rec["status"] == "recovered_unmasked"
+    assert ["systemctl", "--user", "unmask", "--runtime", "awzeal-35b-128e-omni.service"] in calls
+

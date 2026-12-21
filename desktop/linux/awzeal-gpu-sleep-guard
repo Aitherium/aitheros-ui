@@ -1,0 +1,570 @@
+#!/usr/bin/env python3
+"""awzeal-gpu-sleep-guard — Suspend/Resume VRAM Guard for resident GPU awzeal units.
+
+Holds a systemd-logind ``sleep`` delay inhibitor (``PrepareForSleep``). Before the
+kernel suspends (``PrepareForSleep(true)``), drains and stops any active GPU awzeal
+systemd user units (freeing 100% of dGPU VRAM before NVIDIA NVRM saves VRAM state,
+preventing ``NV_ERR_NO_MEMORY`` -> ``Xid 31`` -> ``Xid 154`` crashes) and runtime-masks
+them while suspended. On wake (``PrepareForSleep(false)``), unmasks and restores the
+exact GPU units that were active prior to suspend (unless an explicit media/render
+GPU lease is active).
+
+Usage:
+  awzeal-gpu-sleep-guard daemon
+  awzeal-gpu-sleep-guard prepare-sleep [--dry-run] [--json]
+  awzeal-gpu-sleep-guard resume [--dry-run] [--json]
+  awzeal-gpu-sleep-guard status [--json]
+"""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+import urllib.request
+
+# Resident dGPU model units (CPU awzeal-orchestrator.service & awzeal-aitherbits-4b.service
+# hold 0 MiB dGPU VRAM and are intentionally never stopped on suspend).
+GPU_AWZEAL_UNITS: Tuple[str, ...] = (
+    "awzeal-local-gpu.service",
+    "awzeal-35b-128e-omni.service",
+    "awzeal-v2-5070.service",
+    "awzeal-aitherbits-4b-omni.service",
+    "awzeal-loyal-6gb-5070.service",
+    "awzeal-sana-local.service",
+    "awnix-model.service",
+)
+
+PORT_10000_GPU_UNITS = frozenset({
+    "awzeal-local-gpu.service",
+    "awzeal-35b-128e-omni.service",
+    "awzeal-v2-5070.service",
+    "awzeal-aitherbits-4b-omni.service",
+    "awzeal-loyal-6gb-5070.service",
+    "awnix-model.service",
+})
+
+RunCmd = Callable[[Sequence[str], float], Tuple[int, str, str]]
+DrainFn = Callable[[str, float], Tuple[bool, str]]
+
+
+def _home(home: Optional[Path] = None) -> Path:
+    if home is not None:
+        return Path(home).expanduser()
+    return Path(os.environ.get("HOME") or str(Path.home())).expanduser()
+
+
+def state_file_path(home: Optional[Path] = None) -> Path:
+    env_override = (os.environ.get("AWZEAL_SLEEP_GUARD_STATE") or "").strip()
+    if env_override and home is None:
+        return Path(env_override).expanduser()
+    return _home(home) / ".local" / "state" / "awnix" / "awzeal-sleep-guard.json"
+
+
+def _aither_home(home: Optional[Path] = None) -> Path:
+    env_ah = (os.environ.get("AITHER_HOME") or "").strip()
+    if env_ah and home is None:
+        return Path(env_ah).expanduser()
+    return _home(home) / ".aither"
+
+
+def current_boot_id() -> str:
+    env_bid = (os.environ.get("AWZEAL_FAKE_BOOT_ID") or "").strip()
+    if env_bid:
+        return env_bid
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _read_json(path: Path) -> Dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        return doc if isinstance(doc, dict) else {}
+    except Exception:
+        return {}
+
+
+def _atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def default_run_cmd(argv: Sequence[str], timeout_s: float = 10.0) -> Tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            list(argv),
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        return proc.returncode, (proc.stdout or "").strip(), (proc.stderr or "").strip()
+    except subprocess.TimeoutExpired as exc:
+        return 124, "", f"timeout after {timeout_s}s: {exc}"
+    except OSError as exc:
+        return 127, "", str(exc)
+
+
+def default_drain_gpu(drain_url: str, timeout_s: float = 0.8) -> Tuple[bool, str]:
+    body = json.dumps({"ttl_s": 15, "reason": "suspend"}).encode("utf-8")
+    req = urllib.request.Request(
+        drain_url,
+        data=body,
+        headers={"Content-Type": "application/json", "User-Agent": "awzeal-gpu-sleep-guard/1.0"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            return (200 <= resp.status < 300), f"http_{resp.status}"
+    except Exception as exc:
+        return False, type(exc).__name__
+
+
+def list_active_gpu_units(
+    units: Sequence[str] = GPU_AWZEAL_UNITS,
+    *,
+    run_cmd: RunCmd = default_run_cmd,
+) -> List[str]:
+    active: List[str] = []
+    for unit in units:
+        rc, out, _ = run_cmd(["systemctl", "--user", "is-active", unit], 2.0)
+        state = out.strip().lower()
+        if (rc == 0 and state == "active") or state in ("active", "activating", "reloading"):
+            active.append(unit)
+    return active
+
+
+def has_active_external_gpu_lease(home: Optional[Path] = None) -> Tuple[bool, str]:
+    ah = _aither_home(home)
+    for fname in ("awzeal-gpu-lease.json", "media-hub-gpu-lease.json"):
+        doc = _read_json(ah / fname)
+        if str(doc.get("state") or "").strip().lower() == "active":
+            return True, fname
+    return False, ""
+
+
+def prepare_sleep(
+    *,
+    home: Optional[Path] = None,
+    dry_run: bool = False,
+    reason: str = "prepare-for-sleep",
+    units: Sequence[str] = GPU_AWZEAL_UNITS,
+    run_cmd: RunCmd = default_run_cmd,
+    drain_fn: DrainFn = default_drain_gpu,
+    boot_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Drain, stop, and runtime-mask all active GPU awzeal units before suspend."""
+    st_path = state_file_path(home)
+    bid = current_boot_id() if boot_id is None else boot_id
+    active = list_active_gpu_units(units, run_cmd=run_cmd)
+    now = _utc_now()
+
+    if not active:
+        prev = _read_json(st_path)
+        if prev.get("state") == "suspended" and prev.get("boot_id") == bid and prev.get("units"):
+            return {
+                "ok": True,
+                "action": "prepare-sleep",
+                "status": "already_suspended",
+                "units": list(prev.get("units") or []),
+                "dry_run": dry_run,
+            }
+        return {
+            "ok": True,
+            "action": "prepare-sleep",
+            "status": "no_active_gpu_units",
+            "units": [],
+            "dry_run": dry_run,
+        }
+
+    port = (os.environ.get("AWNIX_MODEL_PORT") or "10000").strip()
+    drain_url = (os.environ.get("AWZEAL_DRAIN_URL") or f"http://127.0.0.1:{port}/v1/gpu/drain").strip()
+    try:
+        drain_timeout = max(0.1, float(os.environ.get("AWZEAL_SLEEP_DRAIN_TIMEOUT_S") or "0.8"))
+    except ValueError:
+        drain_timeout = 0.8
+    try:
+        stop_timeout = max(2.0, float(os.environ.get("AWZEAL_SLEEP_STOP_TIMEOUT_S") or "10.0"))
+    except ValueError:
+        stop_timeout = 10.0
+
+    record: Dict[str, Any] = {
+        "state": "suspended",
+        "boot_id": bid,
+        "suspended_at": now,
+        "reason": reason,
+        "units": list(active),
+        "drain_status": "skipped",
+    }
+
+    if dry_run:
+        record["ok"] = True
+        record["action"] = "prepare-sleep"
+        record["status"] = "dry_run"
+        record["dry_run"] = True
+        return record
+
+    # Persist suspended unit list BEFORE stopping so a crash mid-suspend still knows what to unmask.
+    _atomic_write_json(st_path, record)
+
+    if any(u in PORT_10000_GPU_UNITS for u in active):
+        _, drain_status = drain_fn(drain_url, drain_timeout)
+        record["drain_status"] = drain_status
+
+    # Blocking batched stop guarantees every GPU process exits & releases VRAM before logind suspends.
+    rc_stop, _, err_stop = run_cmd(["systemctl", "--user", "stop", *active], stop_timeout)
+    rc_mask, _, err_mask = run_cmd(["systemctl", "--user", "mask", "--runtime", *active], 5.0)
+    record["stop_rc"] = rc_stop
+    record["mask_rc"] = rc_mask
+    if err_stop:
+        record["stop_err"] = err_stop[:240]
+    if err_mask:
+        record["mask_err"] = err_mask[:240]
+    _atomic_write_json(st_path, record)
+
+    return {
+        "ok": rc_stop == 0,
+        "action": "prepare-sleep",
+        "status": "stopped_and_masked",
+        "units": list(active),
+        "drain_status": record["drain_status"],
+        "stop_rc": rc_stop,
+        "mask_rc": rc_mask,
+        "dry_run": False,
+    }
+
+
+def handle_resume(
+    *,
+    home: Optional[Path] = None,
+    dry_run: bool = False,
+    settle_delay_s: Optional[float] = None,
+    units: Sequence[str] = GPU_AWZEAL_UNITS,
+    run_cmd: RunCmd = default_run_cmd,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    boot_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Unmask and restart the exact GPU awzeal units stopped before suspend."""
+    st_path = state_file_path(home)
+    bid = current_boot_id() if boot_id is None else boot_id
+    doc = _read_json(st_path)
+    saved_units = [str(u) for u in (doc.get("units") or []) if str(u).strip()]
+
+    if doc.get("state") != "suspended" or not saved_units:
+        return {
+            "ok": True,
+            "action": "resume",
+            "status": "nothing_to_restore",
+            "restored_units": [],
+            "dry_run": dry_run,
+        }
+
+    saved_bid = str(doc.get("boot_id") or "")
+    if saved_bid and bid and saved_bid != bid:
+        if not dry_run:
+            doc.update({
+                "state": "cleared_after_reboot",
+                "cleared_at": _utc_now(),
+                "current_boot_id": bid,
+            })
+            _atomic_write_json(st_path, doc)
+        return {
+            "ok": True,
+            "action": "resume",
+            "status": "cleared_after_reboot",
+            "restored_units": [],
+            "dry_run": dry_run,
+        }
+
+    if settle_delay_s is None:
+        try:
+            settle_delay_s = max(0.0, float(os.environ.get("AWZEAL_SLEEP_RESUME_DELAY_S") or "2.0"))
+        except ValueError:
+            settle_delay_s = 2.0
+
+    if dry_run:
+        return {
+            "ok": True,
+            "action": "resume",
+            "status": "dry_run",
+            "restored_units": saved_units,
+            "dry_run": True,
+        }
+
+    if settle_delay_s > 0.0:
+        sleep_fn(settle_delay_s)
+
+    # Always unmask unconditionally so a unit is never stranded runtime-masked.
+    rc_unmask, _, err_unmask = run_cmd(["systemctl", "--user", "unmask", "--runtime", *saved_units], 5.0)
+
+    leased, lease_src = has_active_external_gpu_lease(home)
+    if leased:
+        doc.update({
+            "state": "restored_unmasked_leased",
+            "restored_at": _utc_now(),
+            "lease_source": lease_src,
+            "restored_units": [],
+            "unmask_rc": rc_unmask,
+        })
+        _atomic_write_json(st_path, doc)
+        return {
+            "ok": True,
+            "action": "resume",
+            "status": "restored_unmasked_leased",
+            "lease_source": lease_src,
+            "unmasked_units": saved_units,
+            "restored_units": [],
+            "dry_run": False,
+        }
+
+    # Avoid starting conflicting :10000 GPU units if user already started one manually on wake.
+    already_active = set(list_active_gpu_units(units, run_cmd=run_cmd))
+    has_active_10000 = bool(already_active & PORT_10000_GPU_UNITS)
+
+    started: List[str] = []
+    skipped: List[str] = []
+    for unit in saved_units:
+        if unit in already_active or (unit in PORT_10000_GPU_UNITS and has_active_10000):
+            skipped.append(unit)
+            continue
+        rc_st, _, _ = run_cmd(["systemctl", "--user", "start", "--no-block", unit], 10.0)
+        if rc_st == 0:
+            started.append(unit)
+            if unit in PORT_10000_GPU_UNITS:
+                has_active_10000 = True
+
+    doc.update({
+        "state": "restored",
+        "restored_at": _utc_now(),
+        "unmask_rc": rc_unmask,
+        "restored_units": started,
+        "skipped_units": skipped,
+    })
+    if err_unmask:
+        doc["unmask_err"] = err_unmask[:240]
+    _atomic_write_json(st_path, doc)
+
+    return {
+        "ok": True,
+        "action": "resume",
+        "status": "restored",
+        "unmasked_units": saved_units,
+        "restored_units": started,
+        "skipped_units": skipped,
+        "dry_run": False,
+    }
+
+
+def reconcile_on_startup(
+    *,
+    home: Optional[Path] = None,
+    run_cmd: RunCmd = default_run_cmd,
+    boot_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Unmask any units left runtime-masked by a previous crash on the same boot."""
+    st_path = state_file_path(home)
+    bid = current_boot_id() if boot_id is None else boot_id
+    doc = _read_json(st_path)
+    saved_units = [str(u) for u in (doc.get("units") or []) if str(u).strip()]
+    if doc.get("state") != "suspended" or not saved_units:
+        return {"ok": True, "action": "reconcile", "status": "clean", "unmasked_units": []}
+
+    saved_bid = str(doc.get("boot_id") or "")
+    if saved_bid and bid and saved_bid != bid:
+        doc.update({
+            "state": "cleared_after_reboot",
+            "cleared_at": _utc_now(),
+            "current_boot_id": bid,
+        })
+        _atomic_write_json(st_path, doc)
+        return {"ok": True, "action": "reconcile", "status": "cleared_after_reboot", "unmasked_units": []}
+
+    run_cmd(["systemctl", "--user", "unmask", "--runtime", *saved_units], 5.0)
+    doc.update({
+        "state": "recovered_unmasked",
+        "recovered_at": _utc_now(),
+        "unmasked_units": saved_units,
+    })
+    _atomic_write_json(st_path, doc)
+    return {"ok": True, "action": "reconcile", "status": "recovered_unmasked", "unmasked_units": saved_units}
+
+
+def run_daemon() -> int:
+    try:
+        from gi.repository import Gio, GLib  # type: ignore
+    except Exception as exc:
+        print(f"[awzeal-gpu-sleep-guard] PyGObject Gio/GLib unavailable: {exc}", file=sys.stderr, flush=True)
+        return 1
+
+    rec = reconcile_on_startup()
+    if rec.get("status") != "clean":
+        print(f"[awzeal-gpu-sleep-guard] startup reconcile: {json.dumps(rec)}", flush=True)
+
+    loop = GLib.MainLoop()
+    stop_evt = threading.Event()
+    inhibit_fd: List[Optional[int]] = [None]
+    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+
+    def _acquire_lock() -> None:
+        if inhibit_fd[0] is not None:
+            return
+        try:
+            params = GLib.Variant(
+                "(ssss)",
+                (
+                    "sleep",
+                    "awzeal-gpu-sleep-guard",
+                    "Stop GPU awzeal units before suspend to prevent NVRM NV_ERR_NO_MEMORY / Xid 154",
+                    "delay",
+                ),
+            )
+            _, fd_list = bus.call_with_unix_fd_list_sync(
+                "org.freedesktop.login1",
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+                "Inhibit",
+                params,
+                GLib.VariantType.new("(h)"),
+                Gio.DBusCallFlags.NONE,
+                3000,
+                None,
+                None,
+            )
+            if fd_list is not None and fd_list.get_length() > 0:
+                inhibit_fd[0] = fd_list.get(0)
+                print("[awzeal-gpu-sleep-guard] acquired logind sleep delay inhibitor", flush=True)
+        except Exception as exc:
+            print(f"[awzeal-gpu-sleep-guard] inhibit lock failed: {exc}", file=sys.stderr, flush=True)
+
+    def _release_lock() -> None:
+        fd = inhibit_fd[0]
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            inhibit_fd[0] = None
+
+    def _on_prepare_for_sleep(_conn, _sender, _path, _iface, _sig, params) -> None:
+        going_to_sleep = bool(params.unpack()[0])
+        if going_to_sleep:
+            print("[awzeal-gpu-sleep-guard] PrepareForSleep(true) -> stopping active GPU awzeal units", flush=True)
+            try:
+                res = prepare_sleep(reason="prepare-for-sleep")
+                print(f"[awzeal-gpu-sleep-guard] pre-sleep result: {json.dumps(res)}", flush=True)
+            except Exception as exc:
+                print(f"[awzeal-gpu-sleep-guard] pre-sleep error: {exc}", file=sys.stderr, flush=True)
+            finally:
+                _release_lock()
+        else:
+            print("[awzeal-gpu-sleep-guard] PrepareForSleep(false) -> woke from sleep; re-acquiring inhibitor & restoring", flush=True)
+            _acquire_lock()
+
+            def _resume_worker() -> None:
+                try:
+                    res = handle_resume()
+                    print(f"[awzeal-gpu-sleep-guard] resume result: {json.dumps(res)}", flush=True)
+                except Exception as exc:
+                    print(f"[awzeal-gpu-sleep-guard] resume error: {exc}", file=sys.stderr, flush=True)
+
+            threading.Thread(target=_resume_worker, daemon=True).start()
+
+    def _on_signal(_signum: int, _frame: Any) -> None:
+        stop_evt.set()
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+
+    _acquire_lock()
+    sub_id = bus.signal_subscribe(
+        "org.freedesktop.login1",
+        "org.freedesktop.login1.Manager",
+        "PrepareForSleep",
+        "/org/freedesktop/login1",
+        None,
+        Gio.DBusSignalFlags.NONE,
+        _on_prepare_for_sleep,
+    )
+
+    def _check_stop() -> bool:
+        if stop_evt.is_set():
+            loop.quit()
+            return False
+        return True
+
+    GLib.timeout_add(500, _check_stop)
+    try:
+        loop.run()
+    finally:
+        try:
+            bus.signal_unsubscribe(sub_id)
+        except Exception:
+            pass
+        _release_lock()
+    return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Suspend/resume VRAM guard for GPU awzeal units")
+    sub = parser.add_subparsers(dest="cmd")
+
+    sub.add_parser("daemon", help="Hold logind sleep delay inhibitor and guard GPU units across suspend/resume")
+
+    p_prep = sub.add_parser("prepare-sleep", help="One-shot pre-suspend stop + runtime-mask of active GPU units")
+    p_prep.add_argument("--dry-run", action="store_true")
+    p_prep.add_argument("--json", action="store_true")
+
+    p_res = sub.add_parser("resume", help="One-shot post-resume unmask + start of saved GPU units")
+    p_res.add_argument("--dry-run", action="store_true")
+    p_res.add_argument("--json", action="store_true")
+
+    p_st = sub.add_parser("status", help="Show sleep-guard state and currently active GPU units")
+    p_st.add_argument("--json", action="store_true")
+
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    cmd = args.cmd or "status"
+
+    if cmd == "daemon":
+        return run_daemon()
+    if cmd == "prepare-sleep":
+        res = prepare_sleep(dry_run=bool(args.dry_run))
+        print(json.dumps(res, indent=2) if args.json else f"awzeal-gpu-sleep-guard: {res['status']} units={res['units']}")
+        return 0 if res.get("ok") else 1
+    if cmd == "resume":
+        res = handle_resume(dry_run=bool(args.dry_run))
+        print(json.dumps(res, indent=2) if args.json else f"awzeal-gpu-sleep-guard: {res['status']} restored={res['restored_units']}")
+        return 0 if res.get("ok") else 1
+
+    st = _read_json(state_file_path())
+    active = list_active_gpu_units()
+    leased, lease_src = has_active_external_gpu_lease()
+    out = {
+        "ok": True,
+        "state_file": str(state_file_path()),
+        "saved_state": st,
+        "active_gpu_units": active,
+        "external_gpu_lease": {"active": leased, "source": lease_src},
+    }
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
