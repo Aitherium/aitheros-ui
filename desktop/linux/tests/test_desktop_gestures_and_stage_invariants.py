@@ -221,15 +221,25 @@ def test_hearth_calls_graceful_stage_off_before_stopping_stage(monkeypatch: pyte
     assert calls == [[str(stage_bin), "off"]]
 
 
-def test_zen_mode_never_reserves_56px_bottom_void_even_with_stale_bottom_dock_flag():
+def test_zen_mode_reserves_bottom_for_active_bottom_dock_and_clears_when_disabled():
     ad = _load("aither_desktop_zen_reserve_mod", "aither-desktop")
-    stale_zen_cfg = {
+    active_zen_cfg = {
         "schema": 1,
         "ui_shell": "aitheros",
         "layout_mode": "zen",
         "bottom_dock_user_enabled": True,
         "modules": {"bottom_dock": True, "mmo_hotbar": False},
     }
-    assert ad._should_reserve_bottom(stale_zen_cfg) is False
-    assert ad.build_monitor_reserved_keyword(stale_zen_cfg, monitor_name="eDP-1") == "keyword monitor eDP-1,addreserved,0,0,0,0"
+    assert ad._should_reserve_bottom(active_zen_cfg) is True
+    assert ad.build_monitor_reserved_keyword(active_zen_cfg, monitor_name="eDP-1") == "keyword monitor eDP-1,addreserved,0,56,0,0"
+
+    disabled_zen_cfg = {
+        "schema": 1,
+        "ui_shell": "aitheros",
+        "layout_mode": "zen",
+        "bottom_dock_user_disabled": True,
+        "modules": {"bottom_dock": False, "mmo_hotbar": False},
+    }
+    assert ad._should_reserve_bottom(disabled_zen_cfg) is False
+    assert ad.build_monitor_reserved_keyword(disabled_zen_cfg, monitor_name="eDP-1") == "keyword monitor eDP-1,addreserved,0,0,0,0"
 

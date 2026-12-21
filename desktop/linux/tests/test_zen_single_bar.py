@@ -74,7 +74,7 @@ def test_aither_desktop_preserves_unknown_keys_and_string_theme():
         assert saved_zen["brand"] == "GargBot"
         assert saved_zen["modules"]["left_rail"] is False
         assert saved_zen["modules"]["mmo_hotbar"] is False
-        assert saved_zen["modules"]["bottom_dock"] is False
+        assert saved_zen["modules"]["bottom_dock"] is True
         assert saved_zen["modules"]["canvas"] is False
 
         # Toggling back to Command restores rail/hotbar/canvas without spawning redundant bottom_dock!
@@ -259,14 +259,29 @@ def test_zen_mode_stops_mmo_hotbar_and_closes_redundant_embed_taskbar():
         assert "awnix-mmo-hotbar.service" in flat_stopped
         assert "awnix-right-handle.service" in flat_stopped
         assert "awnix-taskbar-top.service" in flat_stopped
-        # Zen Mode hides heavy sidebars/hotbar/overlays but MUST keep Stage Manager (awnix-stage.service) alive!
+        # Zen Mode keeps Stage Manager alive and reserves 56px bottom for the AitherOS Taskbar.
         assert "awnix-stage.service" not in flat_stopped
-        # Zen Mode is truly Clean Fullscreen: 0 bottom reserve + closes redundant embed/os web taskbar windows.
+        assert ["hyprctl", "keyword", "monitor", "eDP-1,addreserved,0,56,0,0"] in calls
+
+        # When the user explicitly disables bottom_dock, Zen Mode clears bottom reserve and closes taskbar windows.
+        calls.clear()
+        cfg_dis = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg_dis["bottom_dock_user_disabled"] = True
+        cfg_path.write_text(json.dumps(cfg_dis), encoding="utf-8")
+        with mock.patch.object(ad.shutil, "which", side_effect=lambda c: f"/usr/bin/{c}"), \
+             mock.patch.object(ad.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(ad.subprocess, "check_output", return_value=""), \
+             mock.patch.object(ad.subprocess, "Popen", return_value=mock.Mock()), \
+             mock.patch.object(ad, "focused_monitor_name", return_value="eDP-1"), \
+             mock.patch.object(ad, "_api", return_value={"ok": True}):
+            ad.apply_layout_command(
+                "zen", cfg_path=cfg_path, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR, live=True,
+            )
         assert ["hyprctl", "keyword", "monitor", "eDP-1,addreserved,0,0,0,0"] in calls
         assert any(
             c[:3] == ["hyprctl", "dispatch", "closewindow"] and "aitherium\\.com__os" in c[3]
             for c in calls
-        ), f"Zen Mode must close redundant aitherium.com/os web taskbar window, got {calls}"
+        ), f"Zen Mode with bottom_dock disabled must close aitherium.com/os taskbar window, got {calls}"
 
 
 def test_waybar_unified_right_bar_matches_dual_bar_and_windows_parity():

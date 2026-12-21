@@ -1620,16 +1620,19 @@ def apply_monitor_reserved(
 def _should_reserve_bottom(cfg: Dict[str, Any]) -> bool:
     """Return True only when Hyprland monitor addreserved needs 56px bottom clearance."""
     zen = is_zen_mode(cfg)
-    if zen:
-        # Zen Mode never renders a bottom dock/hotbar; keep 0px bottom reserve unconditionally.
-        return False
     sh = str(cfg.get("ui_shell") or "").strip().lower()
     if sh in ("hearth", "family", "seed", "aither-hearth", "uprizeos", "uprize", "activity", "spatial"):
         return False
     mods = cfg.get("modules") or {}
     has_hotbar_bin = (HOME / ".local/bin/awnix-mmo-hotbar").exists()
-    hotbar_on = bool(mods.get("mmo_hotbar", True)) and has_hotbar_bin
-    dock_on = bool(mods.get("bottom_dock", False)) and bool(cfg.get("bottom_dock_user_enabled", False))
+    hotbar_on = bool(mods.get("mmo_hotbar", not zen)) and has_hotbar_bin
+    dock_on = (
+        bool(mods.get("bottom_dock", False))
+        and (zen or bool(cfg.get("bottom_dock_user_enabled", False)))
+        and (not bool(cfg.get("bottom_dock_user_disabled", False)))
+    )
+    if zen:
+        return dock_on
     return (not hotbar_on) and (dock_on or True)
 
 
@@ -1642,10 +1645,10 @@ def build_monitor_reserved_keyword(cfg: Dict[str, Any], monitor_name: Optional[s
 
 
 def apply_monitor_reserved_for_cfg(cfg: Dict[str, Any], monitor_name: Optional[str] = None) -> None:
-    """Apply monitor bottom reserve matching active bottom bar (hotbar native vs opt-in bottom_dock)."""
+    """Apply monitor bottom reserve matching active bottom bar (hotbar native vs bottom_dock taskbar)."""
     zen = is_zen_mode(cfg)
     sh = str(cfg.get("ui_shell") or "").strip().lower()
-    if zen or sh in ("hearth", "family", "seed", "aither-hearth", "uprizeos", "uprize", "activity", "spatial"):
+    if sh in ("hearth", "family", "seed", "aither-hearth", "uprizeos", "uprize", "activity", "spatial"):
         apply_monitor_reserved(
             True,
             monitor_name=monitor_name,
@@ -1655,8 +1658,12 @@ def apply_monitor_reserved_for_cfg(cfg: Dict[str, Any], monitor_name: Optional[s
         return
     mods = cfg.get("modules") or {}
     has_hotbar_bin = (HOME / ".local/bin/awnix-mmo-hotbar").exists()
-    hotbar_on = bool(mods.get("mmo_hotbar", not zen)) and has_hotbar_bin
-    dock_on = bool(mods.get("bottom_dock", False)) and bool(cfg.get("bottom_dock_user_enabled", False))
+    hotbar_on = (not zen) and bool(mods.get("mmo_hotbar", True)) and has_hotbar_bin
+    dock_on = (
+        bool(mods.get("bottom_dock", False))
+        and (zen or bool(cfg.get("bottom_dock_user_enabled", False)))
+        and (not bool(cfg.get("bottom_dock_user_disabled", False)))
+    )
     apply_monitor_reserved(
         zen,
         monitor_name=monitor_name,
@@ -4351,8 +4358,8 @@ def reconcile_modules(
             if key == "bottom_dock":
                 want_mod = (
                     bool(mods.get("bottom_dock", False))
-                    and bool(cfg.get("bottom_dock_user_enabled", False))
-                    and (not zen)
+                    and (zen or bool(cfg.get("bottom_dock_user_enabled", False)))
+                    and (not bool(cfg.get("bottom_dock_user_disabled", False)))
                     and (not is_hearth_shell)
                     and (not is_uprize_shell)
                 )
@@ -4958,10 +4965,10 @@ def create_daemon_server(
                         for k, v in data["modules"].items():
                             state["config"]["modules"][k] = bool(v)
                             if k == "bottom_dock":
-                                if bool(v) and "layout_mode" not in data:
+                                if bool(v):
                                     state["config"]["bottom_dock_user_enabled"] = True
                                     state["config"].pop("bottom_dock_user_disabled", None)
-                                elif not bool(v):
+                                else:
                                     state["config"].pop("bottom_dock_user_enabled", None)
                                     if "layout_mode" not in data:
                                         state["config"]["bottom_dock_user_disabled"] = True
@@ -5018,8 +5025,12 @@ def create_daemon_server(
                     raw_tgt = str(data.get("stage") or data.get("target") or "next").strip().lower()
                     if raw_tgt == "zen":
                         state["config"]["layout_mode"] = "zen"
-                        for mk in ("left_rail", "right_rail", "mmo_hotbar", "bottom_dock", "canvas"):
+                        want_dock = not bool(state["config"].get("bottom_dock_user_disabled", False))
+                        for mk in ("left_rail", "right_rail", "mmo_hotbar", "canvas"):
                             state["config"]["modules"][mk] = False
+                        state["config"]["modules"]["bottom_dock"] = want_dock
+                        if want_dock:
+                            state["config"]["bottom_dock_user_enabled"] = True
                         save_config(state["config"], eff_cfg_path)
                         watch_mtimes[eff_cfg_path] = eff_cfg_path.stat().st_mtime
                         allow_web = bool(state["config"].get("allow_web_overlay", False))
@@ -5363,12 +5374,15 @@ def apply_layout_command(
         is_hearth_l = cur_shell_l in ("hearth", "family", "seed", "aither-hearth")
         is_uprize_l = cur_shell_l in ("uprizeos", "uprize", "activity", "spatial")
         if zen:
+            want_dock = (not is_hearth_l) and (not is_uprize_l) and (not bool(cfg.get("bottom_dock_user_disabled", False)))
             cfg["modules"]["left_rail"] = False
             cfg["modules"]["right_rail"] = False
             cfg["modules"]["mmo_hotbar"] = False
-            cfg["modules"]["bottom_dock"] = False
+            cfg["modules"]["bottom_dock"] = want_dock
             cfg["modules"]["canvas"] = False
-            cfg["bottom_dock_user_enabled"] = False
+            cfg["bottom_dock_user_enabled"] = want_dock
+            if want_dock:
+                cfg.pop("bottom_dock_user_disabled", None)
             cfg["allow_web_overlay"] = False
         elif is_hearth_l or is_uprize_l:
             # Hearth & UprizeOS own their full-bleed spatial/seed desktops (never spawn AitherOS MMO hotbar or side rails)
@@ -5448,11 +5462,19 @@ def apply_layout_command(
                 for d_pat in zen_kill_pats:
                     _kill_matching_procs(d_pat)
                 _close_web_overlay_windows()
-            _close_embed_taskbar_windows()
-            # Zen Mode = true Clean Fullscreen (single unified top Waybar, 0 bottom reserve, no redundant web taskbar strip)
-            apply_monitor_reserved(True, hotbar_reserves_native=False, bottom_dock_active=False)
-            if shutil.which("notify-send"):
-                subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "2000", "-h", "string:x-canonical-private-synchronous:layout-theme", "✦ Zen Mode Active", "Clean single top bar · Super+Shift+A to return"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            want_dock_zen = bool(cfg.get("modules", {}).get("bottom_dock", False)) and (not is_hearth_zen) and (not bool(cfg.get("bottom_dock_user_disabled", False)))
+            if want_dock_zen:
+                # Zen Mode = single unified top Waybar + crisp 52px native Wayland AitherOS Taskbar bottom dock
+                apply_monitor_reserved(False, hotbar_reserves_native=False, bottom_dock_active=True)
+                if is_real_home:
+                    apply_overlay_command("taskbar-on", cfg_path=cfg_path, home=eff_home, live=True)
+                if shutil.which("notify-send"):
+                    subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "2000", "-h", "string:x-canonical-private-synchronous:layout-theme", "✦ Zen Mode Active", "Clean bar + AitherOS Taskbar · Super+Shift+A to return"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                _close_embed_taskbar_windows()
+                apply_monitor_reserved(True, hotbar_reserves_native=False, bottom_dock_active=False)
+                if shutil.which("notify-send"):
+                    subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "2000", "-h", "string:x-canonical-private-synchronous:layout-theme", "✦ Zen Mode Active", "Clean single top bar · Super+Shift+A to return"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         else:
             is_real_home = (eff_home is None) or (eff_home.resolve() == HOME.resolve())
             if is_real_home:
