@@ -139,7 +139,8 @@ def test_portal_dialog_geometry_keeps_confirm_modals_compact_and_above_hotbar():
     assert fy >= wy and fy + fh <= wy + wh
 
     conf = (LINUX_DIR / "awnix-user.conf").read_text(encoding="utf-8")
-    assert "maxsize 76% 70%" in conf
+    assert "size 1020 680" in conf
+    assert "minsize 720 480" in conf
     assert "maxsize 540 260" in conf
 
 
@@ -305,7 +306,8 @@ def test_window_strip_filters_fairy_and_scopes_unified_to_active_desktop(monkeyp
 def test_uprizeos_native_stack_in_fleet_checkin_and_stage_off_on_zen():
     ad_src = (LINUX_DIR / "aither-desktop").read_text(encoding="utf-8")
     assert "launch_uprize_native_stack" in ad_src
-    assert '[str(stage_bin), "off"]' in ad_src
+    assert '"awnix-stage.service"' in ad_src
+    assert "want_stage = (not zen) and (not is_hearth_shell)" in ad_src
     fc_src = (LINUX_DIR / "awnix-fleet-checkin").read_text(encoding="utf-8")
     assert '"awnix-a2ui-host"' in fc_src
     assert "AITHER_HARNESS_ALLOWED_ORIGINS=" in fc_src
@@ -314,7 +316,7 @@ def test_uprizeos_native_stack_in_fleet_checkin_and_stage_off_on_zen():
 def test_timezone_engine_manual_auto_sync_and_waybar_calendar_wiring(tmp_path):
     import json
     cc = _load_script("awnix_cc_tz_test", "awnix-control-center")
-    assert cc.VALID_TABS == ("wifi", "bluetooth", "audio", "display")
+    assert cc.VALID_TABS == ("wifi", "bluetooth", "audio", "display", "gaming")
     assert cc.normalize_tab_or_domain("time") == "display"
     assert cc.normalize_tab_or_domain("timezone") == "display"
     assert cc.is_valid_iana_timezone("America/New_York") is True

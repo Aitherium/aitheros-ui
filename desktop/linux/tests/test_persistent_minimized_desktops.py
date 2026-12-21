@@ -206,11 +206,16 @@ def test_waybar_signal_15_and_relative_workspace_scroll_and_rich_window_rewrite(
 
     for cfg in (uni, top):
         ws_mod = cfg["hyprland/workspaces"]
-        assert ws_mod["on-scroll-up"] == "hyprctl dispatch workspace r-1"
-        assert ws_mod["on-scroll-down"] == "hyprctl dispatch workspace r+1"
+        assert "cycle-up" in ws_mod["on-scroll-up"]
+        assert "cycle-down" in ws_mod["on-scroll-down"]
+        assert ws_mod.get("on-scroll-left") and ws_mod.get("on-scroll-right")
         rw_joined = " ".join(ws_mod["window-rewrite"].keys()).lower()
         for token in ("aithermail", "salescompel", "ghostty", "obsidian", "zeroauthy", "eusyra", "uprize"):
             assert token in rw_joined, f"Missing flagship window-rewrite token {token}"
+    assert "ws-prev --unified" in uni["hyprland/workspaces"]["on-scroll-left"]
+    assert "ws-next --unified" in uni["hyprland/workspaces"]["on-scroll-right"]
+    assert top["hyprland/workspaces"]["on-scroll-left"] == "hyprctl dispatch workspace r-1"
+    assert top["hyprland/workspaces"]["on-scroll-right"] == "hyprctl dispatch workspace r+1"
 
     assert uni["custom/minimized"]["signal"] == 15
     assert uni["custom/win-0"]["signal"] == 15

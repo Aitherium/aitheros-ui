@@ -63,7 +63,7 @@ def test_aither_desktop_preserves_unknown_keys_and_string_theme():
         assert loaded["theme"] == "gargbot"
         assert loaded["left_rail_width"] == 248
 
-        # Toggling to Zen MUST preserve string "gargbot" theme, unknown keys, and disable redundant bottom_dock!
+        # Toggling to Zen MUST preserve string "gargbot" theme, unknown keys, and enable the native 56px bottom dock!
         res_zen = ad.apply_layout_command(
             "zen", cfg_path=cfg_path, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR, live=False,
         )
@@ -74,7 +74,7 @@ def test_aither_desktop_preserves_unknown_keys_and_string_theme():
         assert saved_zen["brand"] == "GargBot"
         assert saved_zen["modules"]["left_rail"] is False
         assert saved_zen["modules"]["mmo_hotbar"] is False
-        assert saved_zen["modules"]["bottom_dock"] is False
+        assert saved_zen["modules"]["bottom_dock"] is True
         assert saved_zen["modules"]["canvas"] is False
 
         # Toggling back to Command restores rail/hotbar/canvas without spawning redundant bottom_dock!
@@ -144,9 +144,16 @@ def test_waybar_configs_parity_and_click_handlers():
         assert "aither-desktop toggle-layout" in cfg["custom/layout"]["on-click"]
         assert "awnix-shell-mode workspace-pill" in cfg["custom/workspace"]["exec"]
         assert "awnix-shell-mode workspace-menu" in cfg["custom/workspace"]["on-click"]
-        assert "awnix-control-center" in cfg["custom/workspace"]["on-click-right"]
 
-    assert "\uf30a" not in WAYBAR_UNIFIED_JSONC.read_text(encoding="utf-8")
+    assert "awnix-control-center" in dual["custom/workspace"]["on-click-right"]
+    assert "awnix-palette" in uni["custom/workspace"]["on-click-right"]
+    assert "awnix-radial" in uni["custom/workspace"]["on-click-middle"]
+    assert "layer-next --unified" in uni["custom/nav-left"]["on-click"]
+    assert "awnix-stage toggle" in uni["custom/nav-left"]["on-click-right"]
+    uni_raw = WAYBAR_UNIFIED_JSONC.read_text(encoding="utf-8")
+    assert "move-prev" not in uni_raw and "move-next" not in uni_raw
+
+    assert "\uf30a" not in uni_raw
     assert "◈" in uni["custom/menu"]["format"]
 
     css_uni = WAYBAR_UNIFIED_CSS.read_text(encoding="utf-8")
@@ -195,6 +202,7 @@ def test_m1_all_files_portability_brand_and_lf_endings():
     m1_files = [
         LINUX_DIR / "awnix-control-center",
         LINUX_DIR / "awnix-control-center.service",
+        LINUX_DIR / "awnode.service",
         LINUX_DIR / "awnix-theme-studio",
         LINUX_DIR / "awnix-theme-studio.desktop",
         LINUX_DIR / "awnix-theme",
@@ -251,12 +259,9 @@ def test_zen_mode_stops_mmo_hotbar_and_closes_redundant_embed_taskbar():
         assert "awnix-mmo-hotbar.service" in flat_stopped
         assert "awnix-right-handle.service" in flat_stopped
         assert "awnix-taskbar-top.service" in flat_stopped
-        # Zen Mode is truly Clean Fullscreen: 0 bottom reserve + closes both local (:9446) and tenant embed_taskbar windows.
-        assert ["hyprctl", "keyword", "monitor", "eDP-1,addreserved,0,0,0,0"] in calls
-        assert any(
-            c[:3] == ["hyprctl", "dispatch", "closewindow"] and "127\\.0\\.0\\.1__embed_taskbar" in c[3]
-            for c in calls
-        ), f"Zen Mode must close redundant local 127.0.0.1 embed_taskbar window, got {calls}"
+        assert "awnix-stage.service" in flat_stopped
+        # Zen Mode uses clean single Waybar + 56px native Wayland bottom taskbar reserve.
+        assert ["hyprctl", "keyword", "monitor", "eDP-1,addreserved,0,56,0,0"] in calls
 
 
 def test_waybar_unified_right_bar_matches_dual_bar_and_windows_parity():
@@ -382,10 +387,10 @@ def test_tenant_taskbar_url_and_hypr_rules():
         cfg = home / ".config" / "awnix" / "desktop.json"
         cfg.parent.mkdir(parents=True)
         cfg.write_text(json.dumps({"brand": "Aitherium", "tenant": "tnt_aitherium"}), encoding="utf-8")
-        assert sm.resolve_taskbar_url(cfg_path=cfg, home=home) == "http://127.0.0.1:9446/embed/taskbar?host=awnix"
+        assert sm.resolve_taskbar_url(cfg_path=cfg, home=home) == "https://aitherium.com/os/?mode=overlay&desk=1&host=awnix"
 
         cfg.write_text(json.dumps({"brand": "GargBot", "tenant": "tnt_garg", "portal_url": "https://garg.aitherium.com"}), encoding="utf-8")
-        assert sm.resolve_taskbar_url(cfg_path=cfg, home=home) == "https://garg.aitherium.com/embed/taskbar/?host=awnix"
+        assert sm.resolve_taskbar_url(cfg_path=cfg, home=home) == "https://garg.aitherium.com/os/?mode=overlay&desk=1&host=awnix"
 
     assert sm._is_taskbar_class("chrome-127.0.0.1__embed_taskbar-Default") is True
     assert sm._is_taskbar_class("chrome-app.aitherium.com__embed_taskbar-Default") is True

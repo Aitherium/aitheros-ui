@@ -53,6 +53,7 @@ def test_stage_manager_cascade_bounds_avoid_waybar_and_hotbar(monkeypatch):
             ]
         return []
 
+    monkeypatch.setattr(lm, "_stage_ipc", lambda *_a, **_k: None)
     monkeypatch.setattr(lm, "hypr_json", fake_hypr_json)
     monkeypatch.setattr(lm, "hypr_batch", lambda cmds: captured.extend(cmds))
 
