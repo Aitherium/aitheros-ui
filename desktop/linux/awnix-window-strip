@@ -237,12 +237,17 @@ def release_minimized_homes(
             del homes[na]
             changed = True
     if live_clients is not None:
+        now = time.time()
         tracked_addrs = {_norm_addr(c.get("address")) for c in _docked_clients(live_clients)}
         for c in live_clients:
             if isinstance(c, dict) and str((c.get("workspace") or {}).get("name") or "").startswith("special:stage-"):
                 tracked_addrs.add(_norm_addr(c.get("address")))
         for k in list(homes.keys()):
             if k not in tracked_addrs:
+                # Never prune a freshly recorded minimized window while movetoworkspacesilent is still in flight
+                rec_ts = float((homes.get(k) or {}).get("ts") or 0.0)
+                if rec_ts > 0.0 and (now - rec_ts) < 3.5:
+                    continue
                 del homes[k]
                 changed = True
     if changed:
@@ -608,7 +613,8 @@ def _sorted_windows(
         )
         if scope_active_ws and active_ws > 0:
             if is_minimized:
-                if home_ws != active_ws:
+                # Never hide orphaned minimized windows (home_ws == 0) across all desktops
+                if home_ws > 0 and home_ws != active_ws:
                     continue
             elif ws_id != active_ws and ws_name != stage_ws_for_active:
                 continue

@@ -561,8 +561,11 @@ def sync_boot_surfaces(
             stage_bin = h / ".local" / "bin" / "awnix-stage"
             if stage_bin.is_file():
                 try:
+                    env = dict(os.environ)
+                    env["AWNIX_STAGE_SUSPEND"] = "1"
                     subprocess.run(
                         [str(stage_bin), "off"],
+                        env=env,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         check=False,

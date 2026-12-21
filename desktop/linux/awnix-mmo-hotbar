@@ -2721,8 +2721,6 @@ def _direct_dock_action(act: str, *, target_addr: str = "") -> Dict[str, Any]:
             ws_name = str((cand.get("workspace") or {}).get("name") or "")
         if ws_name != "special:hotbar":
             home_ws_id = int((aw.get("workspace") or {}).get("id") or 0)
-            if home_ws_id > 0:
-                _record_minimized_home(addr, home_ws_id, cls, title)
             at = aw.get("at") or [0, 0]
             sz = aw.get("size") or [0, 0]
             if len(at) >= 2 and len(sz) >= 2:
@@ -2730,6 +2728,8 @@ def _direct_dock_action(act: str, *, target_addr: str = "") -> Dict[str, Any]:
             if int(aw.get("fullscreen") or 0) > 0 or int(aw.get("fullscreenClient") or 0) > 0:
                 _hyprctl("--batch", f"dispatch focuswindow address:{addr} ; dispatch fullscreenstate 0 0")
             _hyprctl("dispatch", "movetoworkspacesilent", f"special:hotbar,address:{addr}")
+            if home_ws_id > 0:
+                _record_minimized_home(addr, home_ws_id, cls, title)
         _close_special_hotbar_direct()
         try:
             subprocess.Popen(["pkill", "-RTMIN+15", "-x", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -4277,13 +4277,13 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
                 return
             if ws_name != "special:hotbar":
                 home_ws_id = int((aw.get("workspace") or {}).get("id") or 0)
-                if home_ws_id > 0:
-                    _record_minimized_home(addr, home_ws_id, cls, title)
                 at = aw.get("at") or [0, 0]
                 sz = aw.get("size") or [0, 0]
                 if len(at) >= 2 and len(sz) >= 2:
                     _fire_window_fx_hotbar(float(at[0]), float(at[1]), float(sz[0]), float(sz[1]), "out", snap=True)
                 _hyprctl("dispatch", "movetoworkspacesilent", f"special:hotbar,address:{addr}")
+                if home_ws_id > 0:
+                    _record_minimized_home(addr, home_ws_id, cls, title)
             _close_special_hotbar_if_open()
             state["docked"] = [d for d in state["docked"] if d["address"] != addr]
             state["docked"].insert(0, {"address": addr, "class": cls, "title": title})

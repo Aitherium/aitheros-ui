@@ -188,14 +188,14 @@ def _osd(title: str, body: str = "") -> None:
 def _load_mode() -> str:
     try:
         if STATE_FILE.is_file():
-            m = str(json.loads(STATE_FILE.read_text(encoding="utf-8")).get("mode") or "tile")
+            m = str(json.loads(STATE_FILE.read_text(encoding="utf-8")).get("mode") or "cascade").strip().lower()
             if m == "stage":
                 return "cascade"
             if m in VALID_MODES:
                 return m
     except Exception:
         pass
-    return "tile"
+    return "cascade"
 
 
 def _save_mode(mode: str) -> None:

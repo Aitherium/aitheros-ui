@@ -478,3 +478,85 @@ def test_stage_manager_two_phase_batching_and_restore_retile():
         assert any("setfloating address:0x1" in c for c in batches[0])
         assert any("resizewindowpixel exact" in c and "address:0x1" in c for c in batches[1])
         assert any("movewindowpixel exact" in c and "address:0x1" in c for c in batches[1])
+
+
+def test_gentle_3f_drag_minimize_auto_stage_activation_and_grouped_tabs(tmp_path, monkeypatch):
+    import json
+
+    # 1. Gentle 3F downward drag (dy=54, slight early diagonal drift dx=16) commits to Stage Manager without hijack
+    g = _load("awnix_gestures_gentle_min_test", "awnix-gestures")
+    batches = []
+    parked_ipc = []
+    with mock.patch.object(g, "_scrubber_is_visible", return_value=False), \
+         mock.patch.object(g, "_has_workspace_fullscreen", return_value=False), \
+         mock.patch.object(g, "_load_layout_mode", return_value="cascade"), \
+         mock.patch.object(g, "_stage_ipc", side_effect=lambda p: parked_ipc.append(p) or {"ok": True}), \
+         mock.patch.object(g, "_resolve_active_user_window", return_value={
+             "address": "0xagy", "class": "antigravity", "floating": True,
+             "fullscreen": 0, "fullscreenClient": 0, "at": [240, 42], "size": [1485, 917],
+             "workspace": {"id": 1, "name": "1"},
+         }), \
+         mock.patch.object(g, "_work_area", return_value=(8, 40, 1904, 1092)), \
+         mock.patch.object(g, "_hypr_batch", side_effect=lambda cmds: batches.append(list(cmds))), \
+         mock.patch.object(g.time, "sleep", lambda _s: None):
+        sm = g.SwipeDownMinimizer()
+        sm.begin()
+        assert sm.update(16.0, 18.0, 3.0) is True, "gentle drag with slight early dx must engage"
+        assert sm.update(18.0, 54.0, 3.0) is True
+        # Minor finger-lift jitter at bottom (no >=10px rebound) must NOT abort commit
+        assert sm.update(18.0, 52.0, -2.0) is True
+        assert sm.end(cancelled=False) is True
+        assert {"cmd": "park", "addr": "0xagy"} in parked_ipc
+
+    # 2. Vertical 3F drag with slight trailing finger is NOT hijacked by MultiTouchPinchTracker
+    mt = g.MultiTouchPinchTracker(g.PinchResizer())
+    assert mt.feed([(500, 300), (900, 300), (1300, 300)], now=1.0) is None
+    assert mt.feed([(500, 520), (900, 530), (1300, 460)], now=1.05) is None
+    assert mt.latched is False
+
+    # 3. Auto-activation of Stage Manager (unless user manually chose tile or shell is hearth)
+    st = _load("awnix_stage_auto_act_test", "awnix-stage")
+    state_file = tmp_path / "layout-mode.json"
+    cfg_file = tmp_path / "stage-manager.json"
+    staged_calls = []
+    monkeypatch.setattr(st, "STATE_FILE", state_file)
+    monkeypatch.setattr(st, "STAGE_CFG_FILE", cfg_file)
+    monkeypatch.setattr(st, "_active_ui_shell", lambda: "aitheros")
+    monkeypatch.setattr(st, "stage_workspace", lambda *a, **k: staged_calls.append(True) or {"ok": True})
+
+    # Missing layout-mode.json defaults to cascade & auto-activates
+    assert st.load_layout_mode() == "cascade"
+    assert st.maybe_auto_activate_stage() is True
+    assert len(staged_calls) == 1
+
+    # Stale non-manual tile (e.g. old `awnix-stage off`) auto-activates back to cascade
+    state_file.write_text(json.dumps({"mode": "tile"}), encoding="utf-8")
+    assert st.maybe_auto_activate_stage() is True
+    assert st.load_layout_mode() == "cascade"
+
+    # Explicit manual tile (4F Down / Tile button) is strictly respected
+    st.save_layout_mode("tile", manual=True)
+    assert st.maybe_auto_activate_stage() is False
+    assert st.load_layout_mode() == "tile"
+
+    # 4. Tabbed foot terminal (`grouped`) is deduplicated to 1 logical window so Stage Manager never rips tabs apart
+    grouped_clients = [
+        {"address": "0xtab1", "class": "foot", "title": "tab1", "mapped": True, "workspace": {"id": 1, "name": "1"}, "focusHistoryID": 0, "grouped": ["0xtab1", "0xtab2"]},
+        {"address": "0xtab2", "class": "foot", "title": "tab2", "mapped": True, "workspace": {"id": 1, "name": "1"}, "focusHistoryID": 1, "grouped": ["0xtab1", "0xtab2"]},
+    ]
+    act, stg = st.collect_workspace_stage_state(1, grouped_clients)
+    assert [c["address"] for c in act] == ["0xtab1"] and stg == []
+
+    # 5. minimized-homes race guard: fresh record-home (<3.5s) is never wiped by RTMIN+15 docked-pill,
+    #    and orphaned minimized windows (home_ws=0) stay visible across desktops
+    ws = _load("awnix_ws_race_test", "awnix-window-strip")
+    homes_p = tmp_path / "minimized-homes.json"
+    conf_p = tmp_path / "persistent-ws.conf"
+    ws.record_minimized_home("0xagy", 3, "antigravity", "Aitherium", homes_path=homes_p, conf_path=conf_p, apply_hypr=False)
+    live_before_move = [{"address": "0xagy", "workspace": {"id": 3, "name": "3"}, "class": "antigravity", "title": "Aitherium"}]
+    after_prune = ws.release_minimized_homes(live_clients=live_before_move, homes_path=homes_p, conf_path=conf_p, apply_hypr=False)
+    assert "0xagy" in after_prune, "freshly recorded home_ws must survive in-flight RTMIN+15 prune"
+
+    orphan_clients = [{"address": "0xorphan", "class": "antigravity", "title": "Aitherium", "mapped": True, "pinned": False, "floating": True, "workspace": {"id": -97, "name": "special:hotbar"}, "at": [0, 0], "size": [1400, 900]}]
+    vis = ws._sorted_windows(active_ws=1, scope_active_ws=True, clients=orphan_clients, homes={})
+    assert [w["address"] for w in vis] == ["0xorphan"], "orphaned minimized window must stay visible in top strip"

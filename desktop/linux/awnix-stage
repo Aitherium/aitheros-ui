@@ -281,28 +281,54 @@ def _osd(title: str, body: str = "") -> None:
         pass
 
 
-def load_layout_mode() -> str:
+def _read_layout_state_raw() -> Dict[str, Any]:
     try:
         if STATE_FILE.is_file():
-            m = str(json.loads(STATE_FILE.read_text(encoding="utf-8")).get("mode") or "tile").strip().lower()
-            if m == "stage":
-                return "cascade"
-            if m in ("tile", "cascade", "zen", "activity"):
-                return m
+            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
     except Exception:
         pass
-    return "tile"
+    return {}
 
 
-def save_layout_mode(mode: str) -> None:
+def load_layout_mode() -> str:
+    data = _read_layout_state_raw()
+    if data:
+        m = str(data.get("mode") or "cascade").strip().lower()
+        if m == "stage":
+            return "cascade"
+        if m in ("tile", "cascade", "zen", "activity"):
+            return m
+    # Fresh / unconfigured installs default to Stage Manager ON automatically
+    return "cascade"
+
+
+def save_layout_mode(mode: str, *, manual: Optional[bool] = None) -> None:
     if mode == "stage":
         mode = "cascade"
     if mode not in ("tile", "cascade", "zen", "activity"):
         mode = "tile"
+    prev = _read_layout_state_raw()
+    payload: Dict[str, Any] = {"mode": mode}
+    if manual is not None:
+        payload["manual"] = bool(manual)
+    elif mode == "tile" and prev.get("manual"):
+        payload["manual"] = True
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
     tmp = STATE_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"mode": mode}), encoding="utf-8")
+    tmp.write_text(json.dumps(payload), encoding="utf-8")
     os.replace(tmp, STATE_FILE)
+
+
+def _active_ui_shell() -> str:
+    cfg_p = Path.home() / ".config/awnix/desktop.json"
+    try:
+        if cfg_p.is_file():
+            return str(json.loads(cfg_p.read_text(encoding="utf-8")).get("ui_shell") or "").strip().lower()
+    except Exception:
+        pass
+    return ""
 
 
 def load_stage_config() -> Dict[str, Any]:
@@ -312,6 +338,7 @@ def load_stage_config() -> Dict[str, Any]:
         "max_visible_cards": 6,
         "capture_thumbnails": True,
         "auto_park_on_open": True,
+        "auto_activate": True,
     }
     try:
         if STAGE_CFG_FILE.is_file():
@@ -784,7 +811,23 @@ def collect_workspace_stage_state(
             active_wins.append(c)
     active_wins.sort(key=lambda c: int(c.get("focusHistoryID") if c.get("focusHistoryID") is not None else 999))
     staged_wins.sort(key=lambda c: int(c.get("focusHistoryID") if c.get("focusHistoryID") is not None else 999))
-    return active_wins, staged_wins
+
+    # Deduplicate Hyprland tab groups (e.g. tabbed foot terminals sharing `grouped`):
+    # keep only the most recently focused tab per group so Stage Manager never rips tabs apart!
+    def _dedup_tab_groups(wins: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        seen_group_members: set[str] = set()
+        out: List[Dict[str, Any]] = []
+        for c in wins:
+            addr = str(c.get("address") or "")
+            if addr in seen_group_members:
+                continue
+            grp = [str(g) for g in (c.get("grouped") or []) if g]
+            if len(grp) > 1:
+                seen_group_members.update(grp)
+            out.append(c)
+        return out
+
+    return _dedup_tab_groups(active_wins), _dedup_tab_groups(staged_wins)
 
 
 def _has_open_modal_on_ws(ws_id: int, clients: List[Dict[str, Any]]) -> bool:
@@ -963,7 +1006,11 @@ def stage_workspace(
 
     if phase1:
         hypr_batch(phase1)
-        time.sleep(0.05)
+        has_fs = any(
+            int(c.get("fullscreen") or 0) > 0 or int(c.get("fullscreenClient") or 0) > 0
+            for c in (to_park + target_active[:2])
+        )
+        time.sleep(0.07 if has_fs else 0.05)
     if phase2:
         hypr_batch(phase2)
     _touch_self()
@@ -1125,6 +1172,23 @@ def restore_all_staged_windows(*, retile: bool = True) -> Dict[str, Any]:
     _save_manifest([])
     _notify_waybar_strip()
     return {"ok": True, "restored": len(restored), "addresses": restored}
+
+
+def maybe_auto_activate_stage() -> bool:
+    """Activate Stage Manager (`cascade`) automatically unless user manually chose `tile` or active shell is Hearth."""
+    cfg = load_stage_config()
+    if not bool(cfg.get("auto_activate", True)):
+        return False
+    if _active_ui_shell() == "hearth":
+        return False
+    raw = _read_layout_state_raw()
+    mode = load_layout_mode()
+    if mode == "tile" and raw.get("manual") is True:
+        return False
+    if mode != "cascade":
+        save_layout_mode("cascade", manual=False)
+    stage_workspace()
+    return True
 
 
 def _is_shell_overlay_chrome(c: Dict[str, Any]) -> bool:
@@ -1963,7 +2027,7 @@ def _run_daemon() -> int:
 
         def _exit_to_tile(_b: Any) -> None:
             def _do() -> None:
-                save_layout_mode("tile")
+                save_layout_mode("tile", manual=True)
                 restore_all_staged_windows(retile=True)
                 _osd("◫ Auto-Tile", "Restored all staged windows")
             _async_action(_do)
@@ -2019,19 +2083,24 @@ def _run_daemon() -> int:
                                             if _has_open_modal_on_ws(ws_now, cls_now):
                                                 return
                                             act_w, stg_w = collect_workspace_stage_state(ws_now, cls_now)
-                                            # If this workspace has un-staged/tiled windows while Stage Manager is active,
-                                            # stage it cleanly so the left strip and Stage Frame work on every workspace.
-                                            # Also re-frame a lone tiled window when staged windows exist on this WS so it
-                                            # doesn't sit at x=8 and hide the Stage Strip!
+                                            # If this workspace has un-staged/tiled windows or overlapping floating windows
+                                            # while Stage Manager is active, stage it cleanly so the left strip and Stage Frame
+                                            # work on every workspace. Also re-frame any lone window covering the Stage Strip when
+                                            # staged windows exist on this WS so it never hides the Stage Strip!
                                             has_tiled = any(not c.get("floating") for c in act_w)
+                                            strip_right_now = STRIP_MARGIN_L + int(load_stage_config().get("strip_width") or STRIP_W)
                                             lone_tiled_hiding_staged = (
                                                 len(act_w) == 1
                                                 and len(stg_w) > 0
-                                                and has_tiled
                                                 and int(act_w[0].get("fullscreen") or 0) == 0
                                                 and int(act_w[0].get("fullscreenClient") or 0) == 0
+                                                and (has_tiled or int((act_w[0].get("at") or [0, 0])[0] or 0) < (strip_right_now - 24))
                                             )
-                                            if (len(act_w) >= 2 and (len(stg_w) == 0 or len(act_w) > 2 or has_tiled)) or lone_tiled_hiding_staged:
+                                            two_overlapping = (
+                                                len(act_w) == 2
+                                                and (_rects_overlap(act_w[0], act_w[1], min_overlap_px=24) or has_tiled)
+                                            )
+                                            if len(act_w) > 2 or (len(act_w) == 2 and (len(stg_w) == 0 or two_overlapping)) or lone_tiled_hiding_staged:
                                                 stage_workspace(ws_now)
                                                 GLib.idle_add(lambda: (_schedule_refresh(force=True, delay_ms=40), False)[1])
                                         except Exception:
@@ -2134,9 +2203,16 @@ def _run_daemon() -> int:
                                     elif load_layout_mode() == "cascade" and ocls.strip() and not is_shell_ignored_class(ocls):
                                         if load_stage_config().get("auto_park_on_open", True):
                                             def _stage_new(a: str = oaddr) -> None:
-                                                time.sleep(0.10)
-                                                cls_list = hypr_json(["clients"]) or []
-                                                cur = next((c for c in cls_list if str(c.get("address") or "") == a), None)
+                                                cur = None
+                                                for delay in (0.10, 0.16, 0.28):
+                                                    time.sleep(delay)
+                                                    cls_list = hypr_json(["clients"]) or []
+                                                    cand = next((c for c in cls_list if str(c.get("address") or "") == a), None)
+                                                    if cand and cand.get("mapped", True):
+                                                        cur = cand
+                                                        break
+                                                    if cand is None and delay > 0.15:
+                                                        return
                                                 if not cur or not is_stageable_window(cur):
                                                     return
                                                 cur_ws = int((cur.get("workspace") or {}).get("id") or 0)
@@ -2158,9 +2234,9 @@ def _run_daemon() -> int:
                                     continue
                                 last_addr = addr
                                 last_addr_ts = now
-                                # Ignore our own layout bursts for 0.65s
+                                # Ignore our own layout bursts briefly without eating real user clicks
                                 try:
-                                    if STAMP_FILE.exists() and (time.time() - float(STAMP_FILE.read_text().strip() or 0)) < 0.65:
+                                    if STAMP_FILE.exists() and (time.time() - float(STAMP_FILE.read_text().strip() or 0)) < 0.20:
                                         continue
                                 except Exception:
                                     pass
@@ -2230,7 +2306,7 @@ def _run_daemon() -> int:
                 GLib.idle_add(lambda: (_schedule_refresh(force=True, delay_ms=10), False)[1])
                 return {"ok": True}
             if cmd == "on":
-                save_layout_mode("cascade")
+                save_layout_mode("cascade", manual=True)
                 res = stage_workspace(focus_addr=str(msg.get("addr") or ""))
                 if int(res.get("staged_count") or 0) == 0:
                     state["peek_until"] = time.monotonic() + 3.5
@@ -2239,10 +2315,12 @@ def _run_daemon() -> int:
                     _osd("◧ Stage Manager ON", f"{res.get('staged_count', 0)} staged · click strip to swap, + to pair")
                 return res
             if cmd == "off":
-                save_layout_mode("tile")
+                suspend = bool(msg.get("suspend"))
+                if not suspend:
+                    save_layout_mode("tile", manual=True)
                 res = restore_all_staged_windows(retile=True)
                 GLib.idle_add(lambda: (_schedule_refresh(force=True, delay_ms=10), False)[1])
-                if msg.get("announce", True):
+                if not suspend and msg.get("announce", True):
                     _osd("◫ Auto-Tile", "Stage Manager off · all windows restored")
                 return res
             if cmd == "toggle":
@@ -2312,6 +2390,16 @@ def _run_daemon() -> int:
         threading.Thread(target=_socket2_watcher, daemon=True).start()
         threading.Thread(target=_ipc_server, daemon=True).start()
         win.set_visible(False)
+
+        def _startup_auto_stage() -> None:
+            time.sleep(0.18)
+            try:
+                if maybe_auto_activate_stage():
+                    GLib.idle_add(lambda: (_schedule_refresh(force=True, delay_ms=40), False)[1])
+            except Exception:
+                pass
+
+        threading.Thread(target=_startup_auto_stage, daemon=True).start()
         _schedule_refresh(force=True, delay_ms=150)
 
     def _on_term(_sig: int, _frame: Any) -> None:
@@ -2390,6 +2478,8 @@ def main(argv: List[str]) -> int:
     if cmd in ("toggle", "on", "off", "promote", "pair", "park", "next", "prev", "peek", "refresh", "autohide"):
         _ensure_daemon_running()
         payload: Dict[str, Any] = {"cmd": cmd}
+        if cmd == "off" and os.environ.get("AWNIX_STAGE_SUSPEND") == "1":
+            payload["suspend"] = True
         if cmd in ("promote", "pair", "park") and len(argv) > 2:
             payload["addr"] = argv[2]
         elif cmd == "autohide" and len(argv) > 2:
@@ -2400,10 +2490,11 @@ def main(argv: List[str]) -> int:
         if res is None:
             # Direct fallback even if daemon couldn't start
             if cmd == "on" or (cmd == "toggle" and load_layout_mode() != "cascade"):
-                save_layout_mode("cascade")
+                save_layout_mode("cascade", manual=True)
                 res = stage_workspace()
             elif cmd == "off" or cmd == "toggle":
-                save_layout_mode("tile")
+                if not payload.get("suspend"):
+                    save_layout_mode("tile", manual=True)
                 res = restore_all_staged_windows(retile=True)
             elif cmd == "promote":
                 res = stage_workspace(focus_addr=payload.get("addr", ""))

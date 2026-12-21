@@ -5804,15 +5804,17 @@ def _list_web_overlay_window_addrs(env: Optional[Dict[str, str]] = None) -> List
 
 
 def _graceful_stop_stage(home: Optional[Path] = None) -> None:
-    """Restore any windows parked in special:stage-* and set layout-mode to tile BEFORE stopping awnix-stage."""
+    """Restore any windows parked in special:stage-* BEFORE stopping awnix-stage (preserving Stage Manager preference)."""
     h = home or HOME
     stage_bin = h / ".local" / "bin" / "awnix-stage"
     if not stage_bin.is_file():
         return
     try:
+        env = dict(_hypr_env())
+        env["AWNIX_STAGE_SUSPEND"] = "1"
         subprocess.run(
             [str(stage_bin), "off"],
-            env=_hypr_env(),
+            env=env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
