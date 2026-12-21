@@ -253,15 +253,25 @@ def release_minimized_homes(
     return homes
 
 
+VALID_LAYERS = ("ws", "stage", "all")
+
+
 def _load_state() -> Dict[str, Any]:
     try:
         if STATE_FILE.exists():
             d = json.loads(STATE_FILE.read_text(encoding="utf-8"))
             if isinstance(d, dict):
-                return {"offset": max(0, int(d.get("offset", 0))), "compact": bool(d.get("compact", False))}
+                lyr = str(d.get("layer") or "ws").strip().lower()
+                if lyr not in VALID_LAYERS:
+                    lyr = "ws"
+                return {
+                    "offset": max(0, int(d.get("offset", 0))),
+                    "compact": bool(d.get("compact", False)),
+                    "layer": lyr,
+                }
     except Exception:
         pass
-    return {"offset": 0, "compact": False}
+    return {"offset": 0, "compact": False, "layer": "ws"}
 
 
 def _save_state(st: Dict[str, Any]) -> None:
@@ -353,6 +363,19 @@ def _stage_mode_active() -> bool:
 
 
 DOCKED_SPECIAL_NAMES = frozenset({"special:hotbar", "special:minimized"})
+STAGE_WS_PREFIX = "special:stage-"
+
+
+def _parse_stage_ws_id(ws_name: str) -> int:
+    """Return home workspace ID (>0) for `special:stage-<N>`, else 0."""
+    s = str(ws_name or "")
+    if not s.startswith(STAGE_WS_PREFIX):
+        return 0
+    try:
+        wid = int(s[len(STAGE_WS_PREFIX) :].strip())
+        return wid if wid > 0 else 0
+    except ValueError:
+        return 0
 
 
 def _docked_clients(clients: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -568,7 +591,17 @@ def _sorted_windows(
             continue
         addr = str(c.get("address") or "")
         is_minimized = ws_name in DOCKED_SPECIAL_NAMES
-        home_ws = int((home_map.get(_norm_addr(addr)) or {}).get("home_ws") or 0) if is_minimized else (ws_id if ws_id > 0 else 0)
+        stage_ws = _parse_stage_ws_id(ws_name)
+        is_staged = stage_ws > 0
+        home_ws = (
+            stage_ws
+            if is_staged
+            else (
+                int((home_map.get(_norm_addr(addr)) or {}).get("home_ws") or 0)
+                if is_minimized
+                else (ws_id if ws_id > 0 else 0)
+            )
+        )
         if scope_active_ws and active_ws > 0:
             if is_minimized:
                 if home_ws != active_ws:
@@ -581,12 +614,18 @@ def _sorted_windows(
         y = int(at[1]) if len(at) > 1 else 0
         w_px = int(sz[0]) if len(sz) > 0 else 0
         h_px = int(sz[1]) if len(sz) > 1 else 0
-        effective_ws = home_ws if (is_minimized and home_ws > 0) else (ws_id if ws_id > 0 else 999)
+        effective_ws = (
+            stage_ws
+            if is_staged
+            else (home_ws if (is_minimized and home_ws > 0) else (ws_id if ws_id > 0 else 999))
+        )
         visible.append({
             "address": addr,
             "ws_id": ws_id,
             "ws_name": ws_name,
             "home_ws": home_ws,
+            "staged": is_staged,
+            "stage_ws": stage_ws,
             "minimized": is_minimized,
             "x": x,
             "y": y,
@@ -595,7 +634,9 @@ def _sorted_windows(
             "floating": bool(c.get("floating")),
             "class": cls,
             "title": title,
-            "sort_key": (effective_ws, 1 if is_minimized else 0, x, y, addr),
+            # Group active + staged windows under their real workspace and keep stable slot order by address
+            # so clicking/promoting a staged window never shuffles pills out from under the cursor.
+            "sort_key": (effective_ws, 1 if is_minimized else 0, addr),
         })
     visible.sort(key=lambda w: w["sort_key"])
     return visible
@@ -622,18 +663,35 @@ def format_slot_payload(
 ) -> Dict[str, Any]:
     addr = w["address"]
     is_min = bool(w.get("minimized")) or w["ws_name"] in DOCKED_SPECIAL_NAMES
-    hws = int(w.get("home_ws") or 0)
+    stage_ws = _parse_stage_ws_id(str(w.get("ws_name") or ""))
+    is_staged = stage_ws > 0
+    hws = int(w.get("home_ws") or 0) or stage_ws
     if is_min:
         ws_badge = f"{hws}⬇" if hws > 0 else "⬇"
+    elif is_staged:
+        ws_badge = str(stage_ws)
     else:
         ws_badge = str(w["ws_id"]) if w["ws_id"] > 0 else ("⬇" if w["ws_name"].startswith("special:") else "✦")
     ico = _icon_for(w["class"], w["title"])
     if compact:
         text = f"{ws_badge}·{ico}"
     elif unified:
-        max_ch = 16 if n_vis <= 2 else (13 if n_vis == 3 else 11)
-        short = _clean_title(w["class"], w["title"], max_ch if is_min else (max_ch + 2))
-        text = f"⬇ {ico} {short}" if is_min else f"{ico} {short}"
+        is_active = bool(addr and addr == active_addr and not is_min and not is_staged)
+        other_ws = (not is_min) and (not is_staged) and (int(w.get("ws_id") or 0) > 0) and (int(w.get("ws_id") or 0) != active_ws)
+        other_staged = is_staged and active_ws > 0 and stage_ws != active_ws
+        other_min = is_min and hws > 0 and active_ws > 0 and hws != active_ws
+        max_ch = 15 if n_vis <= 2 else (12 if n_vis == 3 else 10)
+        short = _clean_title(w["class"], w["title"], max_ch if (is_min or is_staged or other_ws) else (max_ch + 2))
+        if is_min:
+            text = f"{hws}·⬇ {ico} {short}" if other_min else f"⬇ {ico} {short}"
+        elif is_staged:
+            text = f"{stage_ws}·◧ {ico} {short}" if other_staged else f"◧ {ico} {short}"
+        elif other_ws:
+            text = f"{w['ws_id']}·{ico} {short}"
+        elif is_active:
+            text = f"● {ico} {short}"
+        else:
+            text = f"{ico} {short}"
     else:
         max_ch = 24 if n_vis <= 4 else (16 if n_vis == 5 else 13)
         short = _clean_title(w["class"], w["title"], max_ch)
@@ -643,12 +701,14 @@ def format_slot_payload(
         cls_list.append("compact")
     if unified:
         cls_list.append("unified")
-    if addr and addr == active_addr and not is_min:
+    if addr and addr == active_addr and not is_min and not is_staged:
         cls_list.append("active")
     elif is_min or w["ws_id"] < 0:
         cls_list.append("shelved")
         if is_min:
             cls_list.append("minimized")
+        if is_staged:
+            cls_list.append("staged")
     elif w["ws_id"] == active_ws:
         cls_list.append("same-ws")
     else:
@@ -659,8 +719,14 @@ def format_slot_payload(
             f"[{desk_lbl} · Minimized] {w['title']} ({w['class']})\n"
             f"Left-click: Restore to {desk_lbl} · Middle: Close"
         )
+    elif is_staged:
+        action_hint = f"Jump to WS {stage_ws} & focus" if (active_ws > 0 and stage_ws != active_ws) else "Bring to Active Stage"
+        raw_tip = (
+            f"[WS {stage_ws} · Staged] {w['title']} ({w['class']})\n"
+            f"Left-click: {action_hint} · Right: minimize · Middle: close"
+        )
     else:
-        tip_extra = " (shelved — click to restore here)" if w["ws_id"] < 0 else ""
+        tip_extra = " (shelved — click to restore)" if w["ws_id"] < 0 else ""
         raw_tip = (
             f"[WS {ws_badge}] {w['title']} ({w['class']}) @ ({w['x']},{w['y']}){tip_extra}\n"
             "Left: focus/restore · Scroll: pan bar · Right: minimize · Middle: close"
@@ -729,17 +795,82 @@ def main(argv: List[str]) -> int:
     st = _load_state()
     aws = _hypr_json("activeworkspace") or {}
     cur_ws = int(aws.get("id") or 0)
-    wins = _sorted_windows(active_ws=cur_ws, scope_active_ws=unified)
+    layer = str(st.get("layer") or "ws")
+    if layer not in VALID_LAYERS:
+        layer = "ws"
+    if layer == "all":
+        wins = _sorted_windows(active_ws=cur_ws, scope_active_ws=False)
+    elif layer == "stage":
+        all_ws_wins = _sorted_windows(active_ws=cur_ws, scope_active_ws=False)
+        wins = [w for w in all_ws_wins if str(w.get("ws_name") or "").startswith("special:stage-") or int(w.get("ws_id") or 0) == cur_ws]
+    else:
+        wins = _sorted_windows(active_ws=cur_ws, scope_active_ws=unified)
     max_slots = VISIBLE_SLOTS_UNIFIED if unified else (VISIBLE_SLOTS_COMPACT if st["compact"] else VISIBLE_SLOTS_NORMAL)
     sliced, off, max_off, _cap = _clamped_window_slice(wins, st, max_slots=max_slots)
 
+    if action == "layer-next":
+        idx_l = VALID_LAYERS.index(layer)
+        st["layer"] = VALID_LAYERS[(idx_l + 1) % len(VALID_LAYERS)]
+        st["offset"] = 0
+        _save_state(st)
+        _notify_waybar_strip()
+        return 0
+    if action == "layer-prev":
+        idx_l = VALID_LAYERS.index(layer)
+        st["layer"] = VALID_LAYERS[(idx_l - 1) % len(VALID_LAYERS)]
+        st["offset"] = 0
+        _save_state(st)
+        _notify_waybar_strip()
+        return 0
+
+    def _scroll_debounced(tag: str, cooldown_s: float = 0.34) -> bool:
+        """Prevent 2-finger touchpad smooth scroll from flying through 10 desktops/apps at once."""
+        cd_file = Path.home() / ".cache/awnix/window-strip-scroll.ts"
+        now = time.time()
+        try:
+            d = json.loads(cd_file.read_text(encoding="utf-8")) if cd_file.exists() else {}
+            if not isinstance(d, dict):
+                d = {}
+            if (now - float(d.get(tag, 0.0))) < cooldown_s:
+                return True
+            d[tag] = now
+            cd_file.parent.mkdir(parents=True, exist_ok=True)
+            cd_file.write_text(json.dumps(d), encoding="utf-8")
+        except Exception:
+            pass
+        return False
+
+    if action in ("ws-prev", "ws-next"):
+        if _scroll_debounced("ws", 0.36):
+            return 0
+        subprocess.run(["hyprctl", "dispatch", "workspace", "r-1" if action == "ws-prev" else "r+1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        _notify_waybar_strip()
+        return 0
+    if action in ("cycle-up", "cycle-down"):
+        if _scroll_debounced("cycle", 0.34):
+            return 0
+        # Vertical scroll on workspaces: cycle Stage Manager / apps on current desktop
+        stage_bin = Path.home() / ".local/bin/awnix-stage"
+        if _stage_mode_active() and stage_bin.exists():
+            subprocess.run([str(stage_bin), "prev" if action == "cycle-up" else "next"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            _notify_waybar_strip()
+            return 0
+        subprocess.run(["hyprctl", "dispatch", "cyclenext", "prev" if action == "cycle-up" else ""], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        _notify_waybar_strip()
+        return 0
     if action == "scroll-left":
-        st["offset"] = max(0, off - 1)
+        if _scroll_debounced("page", 0.30):
+            return 0
+        step = max_slots if unified else 1
+        st["offset"] = max(0, off - step) if off > 0 else max_off
         _save_state(st)
         _notify_waybar_strip()
         return 0
     if action == "scroll-right":
-        st["offset"] = min(max_off, off + 1)
+        if _scroll_debounced("page", 0.30):
+            return 0
+        step = max_slots if unified else 1
+        st["offset"] = (off + step) if (off + step) <= max_off else 0
         _save_state(st)
         _notify_waybar_strip()
         return 0
@@ -750,15 +881,33 @@ def main(argv: List[str]) -> int:
         _notify_waybar_strip()
         return 0
     if action == "nav-left":
-        if off > 0:
-            print(json.dumps({"text": f"◀ {off}", "tooltip": f"Scroll left ({off} hidden)", "class": "nav"}))
-        else:
-            print(json.dumps({"text": "", "class": "empty"}))
+        total_pages = max(1, (len(wins) + max_slots - 1) // max_slots)
+        cur_page = min(total_pages, (off // max_slots) + 1)
+        stage_on = _stage_mode_active()
+        lyr_badge = {
+            "ws": f"◫ WS {cur_ws}" if cur_ws > 0 else "◫ WS",
+            "stage": "◧ Staged",
+            "all": "◎ All WS",
+        }.get(layer, "◫ WS")
+        lyr_desc = {
+            "ws": f"This Desktop (WS {cur_ws})" if cur_ws > 0 else "This Desktop",
+            "stage": "Staged Windows",
+            "all": "All Desktops",
+        }.get(layer, "This Desktop")
+        pg_s = f" {cur_page}/{total_pages}" if total_pages > 1 else ""
+        cls = ["nav", "active"] if (layer != "ws" or stage_on) else ["nav"]
+        tip = (
+            f"Window Bar · Showing: {lyr_desc} · Page {cur_page}/{total_pages} ({len(wins)} windows)\n"
+            f"Stage Manager: {'ON' if stage_on else 'OFF'}\n"
+            "Left-click: Switch view (This WS → Staged → All WS)\n"
+            "Right-click: Toggle Stage Manager · Scroll: Flip page"
+        )
+        print(json.dumps({"text": f"{lyr_badge}{pg_s}", "tooltip": tip, "class": cls}))
         return 0
     if action == "nav-right":
         rem = len(wins) - (off + len(sliced))
         if rem > 0:
-            print(json.dumps({"text": f"+{rem} ▶", "tooltip": f"Scroll right ({rem} more windows)", "class": "nav"}))
+            print(json.dumps({"text": f"+{rem} ▶", "tooltip": f"Next page ({rem} more windows) · Right-click: Previous Layer", "class": "nav"}))
         else:
             print(json.dumps({"text": "", "class": "empty"}))
         return 0
@@ -786,6 +935,14 @@ def main(argv: List[str]) -> int:
     w = sliced[idx]
     addr = w["address"]
 
+    if action in ("move-prev", "move-next") and addr:
+        if _scroll_debounced("move", 0.42):
+            return 0
+        target_ws = max(1, (cur_ws if cur_ws > 0 else 1) + (-1 if action == "move-prev" else 1))
+        subprocess.run(["hyprctl", "dispatch", "movetoworkspace", f"{target_ws},address:{addr}"], check=False)
+        _notify_waybar_strip()
+        return 0
+
     if action == "slot":
         aw = _hypr_json("activewindow") or {}
         payload = format_slot_payload(
@@ -808,24 +965,50 @@ def main(argv: List[str]) -> int:
             or cls_low.startswith("org.freedesktop.impl.portal.")
             or cls_low in ("zenity", "kdialog", "com.moonlight_stream.moonlight", "moonlight", "awbeam")
         )
+        stage_ws = _parse_stage_ws_id(str(w.get("ws_name") or ""))
+        target_ws = (
+            w["ws_id"]
+            if w["ws_id"] > 0
+            else (stage_ws if stage_ws > 0 else (int(w.get("home_ws") or 0) or (cur_ws if cur_ws > 0 else 1)))
+        )
         batch_cmds: List[str] = []
         if stage_on and not is_stage_exempt and stage_bin.exists():
-            if w["ws_id"] > 0 and w["ws_id"] != cur_ws:
-                subprocess.run(["hyprctl", "dispatch", "workspace", str(w["ws_id"])], check=False)
-            elif w["ws_id"] < 0 and not w["ws_name"].startswith("special:stage-"):
-                target_ws = cur_ws if cur_ws > 0 else 1
-                subprocess.run(["hyprctl", "dispatch", "movetoworkspacesilent", f"{target_ws},address:{addr}"], check=False)
-            subprocess.run([str(stage_bin), "promote", addr], check=False)
+            if w["ws_id"] < 0 and not stage_ws:
+                subprocess.run(
+                    ["hyprctl", "dispatch", "movetoworkspacesilent", f"{target_ws},address:{addr}"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+                release_minimized_homes([addr])
+            if target_ws > 0 and target_ws != cur_ws:
+                subprocess.run(
+                    ["hyprctl", "dispatch", "workspace", str(target_ws)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+            subprocess.run(
+                [str(stage_bin), "promote", addr],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            _notify_waybar_strip()
             return 0
         if w["ws_id"] < 0:
-            target_ws = int(w.get("home_ws") or 0) or (cur_ws if cur_ws > 0 else 1)
             batch_cmds.append(f"dispatch movetoworkspacesilent {target_ws},address:{addr}")
             if not stage_on and w.get("floating"):
                 batch_cmds.append(f"dispatch settiled address:{addr}")
             if target_ws != cur_ws:
                 batch_cmds.append(f"dispatch workspace {target_ws}")
         elif w["ws_id"] > 0 and w["ws_id"] != cur_ws:
-            subprocess.run(["hyprctl", "dispatch", "workspace", str(w["ws_id"])], check=False)
+            subprocess.run(
+                ["hyprctl", "dispatch", "workspace", str(w["ws_id"])],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
         # If focusing a tiled window while Stage Manager is OFF and a stray floating app overlaps it,
         # retile the covering floating window so it cannot stay plastered over the clicked app.
         if not stage_on and not w.get("floating"):
@@ -839,17 +1022,20 @@ def main(argv: List[str]) -> int:
                     batch_cmds.append(f"dispatch settiled address:{other['address']}")
         batch_cmds.append(f"dispatch alterzorder top,address:{addr}")
         batch_cmds.append(f"dispatch focuswindow address:{addr}")
-        subprocess.run(["hyprctl", "--batch", " ; ".join(batch_cmds)], check=False)
+        subprocess.run(["hyprctl", "--batch", " ; ".join(batch_cmds)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
         if w["ws_id"] < 0:
             release_minimized_homes([addr])
+        _notify_waybar_strip()
     elif action == "minimize" and addr:
         if w["ws_id"] > 0:
             record_minimized_home(addr, w["ws_id"], w.get("class", ""), w.get("title", ""))
-        subprocess.run(["hyprctl", "dispatch", "movetoworkspacesilent", f"special:minimized,address:{addr}"], check=False)
+        subprocess.run(["hyprctl", "dispatch", "movetoworkspacesilent", f"special:minimized,address:{addr}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        _notify_waybar_strip()
     elif action == "close" and addr:
-        subprocess.run(["hyprctl", "dispatch", "closewindow", f"address:{addr}"], check=False)
+        subprocess.run(["hyprctl", "dispatch", "closewindow", f"address:{addr}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
         if w["ws_id"] < 0:
             release_minimized_homes([addr])
+        _notify_waybar_strip()
     return 0
 
 

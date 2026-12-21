@@ -36,6 +36,7 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -234,6 +235,27 @@ def _touch_self() -> None:
         pass
 
 
+_LAST_WAYBAR_NOTIFY_TS: float = 0.0
+
+
+def _notify_waybar_strip(*, min_interval_s: float = 0.04) -> None:
+    """Trigger immediate (<20ms) Waybar top-bar window-strip refresh via RTMIN+15."""
+    global _LAST_WAYBAR_NOTIFY_TS
+    now = time.monotonic()
+    if (now - _LAST_WAYBAR_NOTIFY_TS) < min_interval_s:
+        return
+    _LAST_WAYBAR_NOTIFY_TS = now
+    if shutil.which("pkill"):
+        try:
+            subprocess.Popen(
+                ["pkill", "-RTMIN+15", "-x", "waybar"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+
+
 def _osd(title: str, body: str = "") -> None:
     try:
         args = [
@@ -375,11 +397,15 @@ _FILE_CHOOSER_PREFIXES = (
     "open folder",
     "select file",
     "select files",
+    "select folder",
     "save file",
     "save as",
     "choose file",
     "choose files",
     "file upload",
+    "upload file",
+    "attach file",
+    "export file",
     "all files",
 )
 
@@ -422,7 +448,64 @@ def is_portal_or_modal(c: Dict[str, Any]) -> bool:
         or cls in ("zenity", "kdialog")
     ):
         return True
+    for key in ("title", "initialTitle"):
+        tlow = str(c.get(key) or "").strip().lower()
+        if tlow and any(tlow.startswith(p) for p in _FILE_CHOOSER_PREFIXES):
+            return True
     return bool(c.get("modal"))
+
+
+def _open_portal_dialogs_for_ws(
+    clients: List[Dict[str, Any]],
+    ws_id: int,
+    exclude_addr: str = "",
+) -> List[Dict[str, Any]]:
+    """Find all active file-chooser / portal / modal dialogs on ws_id or trapped in special:stage-<ws_id>."""
+    sw_name = stage_ws_name(ws_id)
+    out: List[Dict[str, Any]] = []
+    for c in clients:
+        if not isinstance(c, dict) or not c.get("mapped", True):
+            continue
+        addr = str(c.get("address") or "")
+        if not addr or addr == exclude_addr:
+            continue
+        if not is_portal_or_modal(c):
+            continue
+        ws = c.get("workspace") or {}
+        c_ws_id = int(ws.get("id") or 0)
+        c_ws_name = str(ws.get("name") or "")
+        if c_ws_id == ws_id or c_ws_name == sw_name or c.get("pinned"):
+            out.append(c)
+    return out
+
+
+def _keep_portals_on_top_cmds(
+    portals: List[Dict[str, Any]],
+    ws_id: int,
+    wa: Tuple[int, int, int, int],
+    *,
+    focus_top: bool = False,
+) -> List[str]:
+    """Generate Hyprland batch commands to keep file selectors un-parked, pinned, clamped, and strictly on top."""
+    cmds: List[str] = []
+    for p in portals:
+        paddr = str(p.get("address") or "")
+        if not paddr:
+            continue
+        p_ws = p.get("workspace") or {}
+        if int(p_ws.get("id") or 0) != ws_id and not p.get("pinned"):
+            cmds.append(f"dispatch movetoworkspacesilent {ws_id},address:{paddr}")
+        if not p.get("floating"):
+            cmds.append(f"dispatch setfloating address:{paddr}")
+        if not p.get("pinned"):
+            cmds.append(f"dispatch pin address:{paddr}")
+        cmds.extend(_clamp_floating_window_cmds(p, wa))
+        cmds.append(f"dispatch alterzorder top,address:{paddr}")
+    if focus_top and portals:
+        top_addr = str(portals[-1].get("address") or "")
+        if top_addr:
+            cmds.append(f"dispatch focuswindow address:{top_addr}")
+    return cmds
 
 
 def is_shell_ignored_class(cls: str) -> bool:
@@ -441,15 +524,19 @@ def is_shell_ignored_class(cls: str) -> bool:
 
 
 def is_transient_popup(c: Dict[str, Any]) -> bool:
-    """True for right-click context menus, tooltips, dropdowns, and unnamed XWayland popups."""
+    """True for right-click context menus, tooltips, dropdowns, and unnamed XWayland popups.
+
+    Never treat native Wayland user windows with a known class (e.g. foot, chromium-browser,
+    antigravity) as transient popups just because their title is momentarily empty while updating.
+    """
     cls = str(c.get("class") or "").strip()
+    if not cls:
+        return True
     title = str(c.get("title") or "").strip()
     init_title = str(c.get("initialTitle") or "").strip()
-    if not cls or (not title and not init_title):
-        return True
     sz = c.get("size") or [0, 0]
     w, h = int(sz[0] or 0), int(sz[1] or 0)
-    if c.get("xwayland") and (not title or (c.get("floating") and 0 < w < 260 and 0 < h < 220)):
+    if c.get("xwayland") and ((not title and not init_title) or (c.get("floating") and 0 < w < 260 and 0 < h < 220)):
         return True
     return False
 
@@ -723,6 +810,25 @@ def _save_manifest(clients: List[Dict[str, Any]]) -> None:
         pass
 
 
+def _resolve_window_home_ws(
+    addr: str,
+    clients: List[Dict[str, Any]],
+) -> Tuple[Optional[int], Optional[Dict[str, Any]]]:
+    """Resolve the real workspace ID (`>0`) that `addr` belongs to (active WS or `special:stage-<N>`)."""
+    target = next((c for c in clients if isinstance(c, dict) and str(c.get("address") or "") == addr), None)
+    if not target:
+        return None, None
+    wobj = target.get("workspace") or {}
+    cid = int(wobj.get("id") or 0)
+    cname = str(wobj.get("name") or "")
+    if cid > 0:
+        return cid, target
+    stage_wid = parse_stage_ws_id(cname)
+    if stage_wid is not None and stage_wid > 0:
+        return stage_wid, target
+    return None, target
+
+
 def stage_workspace(
     ws_id: Optional[int] = None,
     *,
@@ -734,19 +840,43 @@ def stage_workspace(
     - 1 primary window (or 2 paired windows) placed cleanly beside the left Stage Strip
     - All other windows on `ws_id` parked at FULL native resolution in `special:stage-<ws_id>`
     - Fullscreen state is always cleared cleanly so maximized Electron/Chromium windows never get stuck!
+    - When `ws_id` is None and `focus_addr` lives on another workspace or `special:stage-<N>`,
+      automatically switches to `<N>` and promotes `focus_addr` there instead of silently no-oping.
     """
     _touch_self()
     aw_ws = hypr_json(["activeworkspace"]) or {}
-    if ws_id is None:
-        ws_id = int(aw_ws.get("id") or 1)
+    active_ws_id = int(aw_ws.get("id") or 1)
     clients = hypr_json(["clients"]) or []
+    pre_cmds: List[str] = []
+    if ws_id is None:
+        ws_id = active_ws_id
+        if focus_addr:
+            home_ws, target_client = _resolve_window_home_ws(focus_addr, clients)
+            if home_ws is not None and home_ws > 0:
+                ws_id = home_ws
+            elif target_client is not None:
+                # Rescuing a minimized/docked window (special:minimized / special:hotbar) onto current workspace
+                t_ws_name = str((target_client.get("workspace") or {}).get("name") or "")
+                if t_ws_name in ("special:minimized", "special:hotbar"):
+                    pre_cmds.append(f"dispatch movetoworkspacesilent {ws_id},address:{focus_addr}")
+                    target_client = dict(target_client)
+                    target_client["workspace"] = {"id": ws_id, "name": str(ws_id)}
+                    clients = [
+                        target_client if str(c.get("address") or "") == focus_addr else c
+                        for c in clients
+                    ]
+    if ws_id > 0 and active_ws_id > 0 and ws_id != active_ws_id and focus_addr:
+        pre_cmds.append(f"dispatch workspace {ws_id}")
     if _has_open_modal_on_ws(ws_id, clients):
         return {"ok": False, "reason": "modal_open", "workspace": ws_id}
 
     active_wins, staged_wins = collect_workspace_stage_state(ws_id, clients)
     all_ws_wins = active_wins + staged_wins
     if not all_ws_wins:
+        if pre_cmds:
+            hypr_batch(pre_cmds)
         _save_manifest(clients)
+        _notify_waybar_strip()
         return {"ok": True, "workspace": ws_id, "active": [], "staged": []}
 
     # Resolve target active set (1 primary, or 2 paired)
@@ -774,12 +904,13 @@ def stage_workspace(
     total_staged = len(staged_wins) + len(to_park) - sum(1 for c in staged_wins if str(c["address"]) in active_set)
 
     # Capture thumbnails of windows about to be parked BEFORE moving them off-screen
-    if capture_thumbs:
+    # (only when staging the currently visible workspace so we never capture another WS's pixels!)
+    if capture_thumbs and ws_id == active_ws_id:
         for c in to_park:
             capture_window_thumbnail(c)
 
     sw_name = stage_ws_name(ws_id)
-    phase1: List[str] = []
+    phase1: List[str] = list(pre_cmds)
     phase2: List[str] = []
 
     # Phase 1: Park unfocused windows cleanly into special:stage-<ws> (clearing fullscreen first),
@@ -838,6 +969,7 @@ def stage_workspace(
     _touch_self()
     post_clients = hypr_json(["clients"]) or clients
     _save_manifest(post_clients)
+    _notify_waybar_strip()
     return {
         "ok": True,
         "workspace": ws_id,
@@ -879,6 +1011,7 @@ def park_active_window(addr: str = "") -> Dict[str, Any]:
     hypr_batch(cmds)
     _touch_self()
     _save_manifest(hypr_json(["clients"]) or clients)
+    _notify_waybar_strip()
     _, title = clean_app_label(str(target.get("class") or ""), str(target.get("title") or ""))
     _osd("◧ Parked to Stage", title)
     return {"ok": True, "parked": taddr, "workspace": ws_id}
@@ -990,6 +1123,7 @@ def restore_all_staged_windows(*, retile: bool = True) -> Dict[str, Any]:
             )
     _touch_self()
     _save_manifest([])
+    _notify_waybar_strip()
     return {"ok": True, "restored": len(restored), "addresses": restored}
 
 
@@ -1071,23 +1205,21 @@ def auto_raise_window(addr: str) -> None:
     if not target:
         return
 
-    open_portals = [c for c in ws_clients if is_portal_or_modal(c) and str(c["address"]) != addr]
+    open_portals = _open_portal_dialogs_for_ws(clients, ws_id, exclude_addr=addr)
     wa = work_area(include_strip=False)
 
-    # 1. Clicked a portal / modal dialog directly (e.g. Open Files picker): ALWAYS raise + clamp!
+    # 1. Clicked a portal / modal dialog directly (e.g. Open Files picker): ALWAYS pin + raise + clamp!
     if is_portal_or_modal(target):
-        cmds = _clamp_floating_window_cmds(target, wa)
-        cmds.append(f"dispatch alterzorder top,address:{addr}")
+        cmds = _keep_portals_on_top_cmds([target], ws_id, wa, focus_top=False)
         hypr_batch(cmds)
         return
 
-    # 2. Clicked a floating app window: clamp into work_area, raise it, then keep any open portal on TOP!
+    # 2. Clicked a floating app window: clamp into work_area, raise it, then keep any open file picker pinned & on TOP!
     if target.get("floating"):
         cmds = _clamp_floating_window_cmds(target, wa)
         cmds.append(f"dispatch alterzorder top,address:{addr}")
-        for p in open_portals:
-            cmds.extend(_clamp_floating_window_cmds(p, wa))
-            cmds.append(f"dispatch alterzorder top,address:{p['address']}")
+        if open_portals:
+            cmds.extend(_keep_portals_on_top_cmds(open_portals, ws_id, wa, focus_top=True))
         hypr_batch(cmds)
         return
 
@@ -1120,14 +1252,14 @@ def auto_raise_window(addr: str) -> None:
                 cmds.append(f"dispatch alterzorder top,address:{p['address']}")
             hypr_batch(cmds)
     elif open_portals:
-        cmds = [f"dispatch alterzorder top,address:{p['address']}" for p in open_portals]
+        cmds = _keep_portals_on_top_cmds(open_portals, ws_id, wa, focus_top=True)
         hypr_batch(cmds)
 
 
 def enforce_stage_on_focus(addr: str) -> None:
     """Enforce Stage Manager discipline whenever focus changes in `cascade` mode.
 
-    - Portal/modal dialogs stay raised & clamped on top (never park their parent!).
+    - Portal/modal dialogs stay pinned, raised & clamped on top (never park their parent!).
     - Focusing a staged window or one of >=2 overlapping unpaired stageable windows parks background
       windows cleanly into `special:stage-<ws>` via `stage_workspace`.
     - Clean non-overlapping 2-window side-by-side pairs stay paired without being broken apart.
@@ -1143,26 +1275,16 @@ def enforce_stage_on_focus(addr: str) -> None:
 
     wa_no_strip = work_area(include_strip=False)
     if is_portal_or_modal(target):
-        cmds = _clamp_floating_window_cmds(target, wa_no_strip)
-        cmds.append(f"dispatch alterzorder top,address:{addr}")
+        cmds = _keep_portals_on_top_cmds([target], ws_id, wa_no_strip, focus_top=False)
         hypr_batch(cmds)
         return
 
-    open_portals = [
-        c for c in clients
-        if isinstance(c, dict)
-        and c.get("mapped", True)
-        and is_portal_or_modal(c)
-        and int((c.get("workspace") or {}).get("id") or 0) == ws_id
-        and c.get("address")
-    ]
+    open_portals = _open_portal_dialogs_for_ws(clients, ws_id, exclude_addr=addr)
     if open_portals:
-        # Never park windows while a modal/file-chooser is open, but clamp & keep portal on top!
+        # Never park windows while a modal/file-chooser is open — keep file picker pinned, on top, and focused!
         cmds = _clamp_floating_window_cmds(target, wa_no_strip)
         cmds.append(f"dispatch alterzorder top,address:{addr}")
-        for p in open_portals:
-            cmds.extend(_clamp_floating_window_cmds(p, wa_no_strip))
-            cmds.append(f"dispatch alterzorder top,address:{p['address']}")
+        cmds.extend(_keep_portals_on_top_cmds(open_portals, ws_id, wa_no_strip, focus_top=True))
         hypr_batch(cmds)
         return
 
@@ -1884,6 +2006,7 @@ def _run_daemon() -> int:
                             line, buf = buf.split("\n", 1)
                             if line.startswith(("workspace>>", "workspacev2>>", "focusedmon>>", "fullscreen>>", "closewindow>>", "movewindow>>", "movewindowv2>>")):
                                 GLib.idle_add(lambda: (_schedule_refresh(delay_ms=55), False)[1])
+                                _notify_waybar_strip()
                                 if line.startswith(("workspace>>", "workspacev2>>")) and load_layout_mode() == "cascade":
                                     def _stage_visited_ws() -> None:
                                         time.sleep(0.10)
@@ -1898,8 +2021,17 @@ def _run_daemon() -> int:
                                             act_w, stg_w = collect_workspace_stage_state(ws_now, cls_now)
                                             # If this workspace has un-staged/tiled windows while Stage Manager is active,
                                             # stage it cleanly so the left strip and Stage Frame work on every workspace.
+                                            # Also re-frame a lone tiled window when staged windows exist on this WS so it
+                                            # doesn't sit at x=8 and hide the Stage Strip!
                                             has_tiled = any(not c.get("floating") for c in act_w)
-                                            if len(act_w) >= 2 and (len(stg_w) == 0 or len(act_w) > 2 or has_tiled):
+                                            lone_tiled_hiding_staged = (
+                                                len(act_w) == 1
+                                                and len(stg_w) > 0
+                                                and has_tiled
+                                                and int(act_w[0].get("fullscreen") or 0) == 0
+                                                and int(act_w[0].get("fullscreenClient") or 0) == 0
+                                            )
+                                            if (len(act_w) >= 2 and (len(stg_w) == 0 or len(act_w) > 2 or has_tiled)) or lone_tiled_hiding_staged:
                                                 stage_workspace(ws_now)
                                                 GLib.idle_add(lambda: (_schedule_refresh(force=True, delay_ms=40), False)[1])
                                         except Exception:
@@ -1974,25 +2106,32 @@ def _run_daemon() -> int:
                                                     sz = cur.get("size") or [rw, rh]
                                                     cw, ch = int(sz[0] or rw), int(sz[1] or rh)
                                                     cx, cy = int(at[0] or rx), int(at[1] or ry)
-                                                    # Clamp oversized or offscreen/under-hotbar dialogs cleanly back to center
+                                                    # Ensure dialog stays pinned above its parent window and clamped inside work_area
+                                                    need_pin = not bool(cur.get("pinned"))
                                                     too_big = cw > rw + 40 or ch > rh + 40
                                                     off_bot = (cy + ch) > (ay + ah) or cy < ay
                                                     off_side = (cx + cw) > (ax + aw) or cx < ax
-                                                    if too_big or off_bot or off_side:
+                                                    if need_pin or too_big or off_bot or off_side:
                                                         _touch_self()
-                                                        fw = min(cw, rw) if not too_big else rw
-                                                        fh = min(ch, rh) if not too_big else rh
-                                                        fx = ax + max(0, (aw - fw) // 2)
-                                                        fy = ay + max(0, (ah - fh) // 2)
-                                                        hypr_batch([
-                                                            f"dispatch resizewindowpixel exact {fw} {fh},address:{a}",
-                                                            f"dispatch movewindowpixel exact {fx} {fy},address:{a}",
-                                                            f"dispatch alterzorder top,address:{a}",
-                                                        ])
+                                                        rcmds = []
+                                                        if not cur.get("floating"):
+                                                            rcmds.append(f"dispatch setfloating address:{a}")
+                                                        if need_pin:
+                                                            rcmds.append(f"dispatch pin address:{a}")
+                                                        if too_big or off_bot or off_side:
+                                                            fw = min(cw, rw) if not too_big else rw
+                                                            fh = min(ch, rh) if not too_big else rh
+                                                            fx = ax + max(0, (aw - fw) // 2)
+                                                            fy = ay + max(0, (ah - fh) // 2)
+                                                            rcmds.append(f"dispatch resizewindowpixel exact {fw} {fh},address:{a}")
+                                                            rcmds.append(f"dispatch movewindowpixel exact {fx} {fy},address:{a}")
+                                                        rcmds.append(f"dispatch alterzorder top,address:{a}")
+                                                        rcmds.append(f"dispatch focuswindow address:{a}")
+                                                        hypr_batch(rcmds)
                                                 except Exception:
                                                     return
                                         threading.Thread(target=_reclamp_dialog, daemon=True).start()
-                                    elif load_layout_mode() == "cascade" and ocls.strip() and otitle.strip() and not is_shell_ignored_class(ocls):
+                                    elif load_layout_mode() == "cascade" and ocls.strip() and not is_shell_ignored_class(ocls):
                                         if load_stage_config().get("auto_park_on_open", True):
                                             def _stage_new(a: str = oaddr) -> None:
                                                 time.sleep(0.10)
@@ -2000,11 +2139,15 @@ def _run_daemon() -> int:
                                                 cur = next((c for c in cls_list if str(c.get("address") or "") == a), None)
                                                 if not cur or not is_stageable_window(cur):
                                                     return
-                                                stage_workspace(focus_addr=a)
+                                                cur_ws = int((cur.get("workspace") or {}).get("id") or 0)
+                                                if cur_ws <= 0:
+                                                    return
+                                                stage_workspace(ws_id=cur_ws, focus_addr=a)
                                                 GLib.idle_add(lambda: (_schedule_refresh(force=True, delay_ms=40), False)[1])
                                             threading.Thread(target=_stage_new, daemon=True).start()
                                         else:
                                             GLib.idle_add(lambda: (_schedule_refresh(delay_ms=80), False)[1])
+                                            _notify_waybar_strip()
                             elif line.startswith("activewindowv2>>"):
                                 raw = line.split(">>", 1)[1].strip()
                                 if not raw or raw in ("0", ","):
@@ -2027,15 +2170,19 @@ def _run_daemon() -> int:
                                 elif mode == "cascade":
                                     enforce_stage_on_focus(addr)
                                     GLib.idle_add(lambda: (_schedule_refresh(delay_ms=60), False)[1])
+                                _notify_waybar_strip()
                 except OSError:
                     time.sleep(1.5)
 
-        # Autohide left-edge hover peek poller (only active when mode == cascade AND autohide == True!)
+        # Left-edge hover peek poller: works in autohide mode AND whenever pinned strip is hidden
+        # behind a wide/maximized window while staged windows exist (so staged windows are NEVER trapped!).
         def _autohide_peek_tick() -> bool:
             if load_layout_mode() != "cascade":
                 return True
             cfg = load_stage_config()
-            if not cfg.get("autohide", False):
+            autohide = bool(cfg.get("autohide", False))
+            hidden_with_staged = (not autohide) and (state["staged_count"] > 0) and (not state["visible"] or time.monotonic() < state["peek_until"])
+            if not autohide and not hidden_with_staged:
                 return True
             raw = hypr_socket_cmd("cursorpos", timeout=0.15)
             if raw and "," in raw:
@@ -2044,11 +2191,15 @@ def _run_daemon() -> int:
                     if cx <= 8 and not state["visible"]:
                         state["peek_until"] = time.monotonic() + 3.5
                         _schedule_refresh(force=True, delay_ms=10)
-                    elif state["visible"] and cx <= (STRIP_W + 24):
+                    elif state["visible"] and cx <= (STRIP_W + 24) and time.monotonic() < state["peek_until"]:
                         state["peek_until"] = time.monotonic() + 1.4
-                    elif state["visible"] and cx > (STRIP_W + 32) and time.monotonic() >= state["peek_until"]:
-                        state["visible"] = False
-                        win.set_visible(False)
+                    elif state["visible"] and cx > (STRIP_W + 32) and state["peek_until"] > 0.0 and time.monotonic() >= state["peek_until"]:
+                        state["peek_until"] = 0.0
+                        if autohide:
+                            state["visible"] = False
+                            win.set_visible(False)
+                        else:
+                            _schedule_refresh(force=True, delay_ms=10)
                 except ValueError:
                     pass
             return True
