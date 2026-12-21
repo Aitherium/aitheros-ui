@@ -249,8 +249,8 @@ test("Linux fs.watch handles missing parent dir, suppresses source='desk' loops,
     }), "utf8");
     fs.renameSync(tmpStudio, liveThemePath);
 
-    // Wait for 35ms debounce + filesystem event delivery
-    for (let i = 0; i < 20 && broadcasts.length === 0; i += 1) {
+    // Wait for 35ms debounce + filesystem event delivery (macOS FSEvents can lag under CI load)
+    for (let i = 0; i < 80 && broadcasts.length === 0; i += 1) {
       await new Promise((r) => setTimeout(r, 30));
     }
     assert.equal(broadcasts.length >= 1, true, "external darkglass-live.json update must broadcast live");

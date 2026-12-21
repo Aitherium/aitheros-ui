@@ -302,7 +302,10 @@ test("apps.list + apps.sync persist to mode-600 apps-cache.json and Desktop Anyw
 
     // Verify mode-600 disk cache + reload in a brand-new hub instance
     const cacheFile = path.join(dataDir, "phone-link", "apps-cache.json");
-    assert.equal(fs.statSync(cacheFile).mode & 0o777, 0o600);
+    assert.equal(fs.existsSync(cacheFile), true);
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(cacheFile).mode & 0o777, 0o600);
+    }
     const reloadedHub = createPhoneStreamHub({ dataDir });
     assert.deepEqual(reloadedHub.listApps().apps.map((a) => a.pkg), ["com.spotify.music", "com.whatsapp"]);
 

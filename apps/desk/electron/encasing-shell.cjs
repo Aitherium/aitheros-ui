@@ -1156,12 +1156,13 @@ function createEncasingShell({
     }
     themeWatchDir = watchDir;
     const watchingParentDir = path.resolve(watchDir) === path.resolve(targetDir);
+    const recursiveWatch = !watchingParentDir && process.platform === "darwin";
 
     const scheduleCheck = () => {
       if (themeWatchTimer) clearTimeout(themeWatchTimer);
       themeWatchTimer = setTimeout(() => {
         themeWatchTimer = null;
-        if (!watchingParentDir && fs.existsSync(targetDir)) {
+        if (!watchingParentDir && !recursiveWatch && fs.existsSync(targetDir)) {
           attachThemeWatcher();
         }
         applyLiveThemeUpdate();
@@ -1170,9 +1171,11 @@ function createEncasingShell({
     };
 
     try {
-      themeWatcher = fs.watch(watchDir, { persistent: false }, (_eventType, filename) => {
+      const watchOpts = recursiveWatch ? { persistent: false, recursive: true } : { persistent: false };
+      themeWatcher = fs.watch(watchDir, watchOpts, (_eventType, filename) => {
         if (watchingParentDir) {
-          if (filename && String(filename) !== targetBase) return;
+          const fname = filename ? String(filename) : "";
+          if (fname && fname !== targetBase && !fname.startsWith(`${targetBase}.`)) return;
         }
         scheduleCheck();
       });

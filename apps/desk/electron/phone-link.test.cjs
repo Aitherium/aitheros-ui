@@ -483,7 +483,10 @@ test("zero-account offline LAN QR pairing: pairs with body.pub + Ed25519 sig + s
     assert.equal(pinRow.model, "Pixel 10 Pro");
     assert.equal(pinRow.trustMode, "local-qr");
     const phonesFile = path.join(dataDir, "phone-link", "phones.json");
-    assert.equal(fs.statSync(phonesFile).mode & 0o777, 0o600);
+    assert.equal(fs.existsSync(phonesFile), true);
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(phonesFile).mode & 0o777, 0o600);
+    }
 
     // 6. Single-use: replaying the same code fails with 403
     const replayCode = await meshCall(port, "/link/pair-qr", {
