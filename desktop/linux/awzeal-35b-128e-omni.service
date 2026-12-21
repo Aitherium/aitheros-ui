@@ -1,38 +1,37 @@
 [Unit]
-Description=AitherZeal-35B 128E v3 Hadamard-Zipf Omni (Host-Mmap PLE + Native Audio + Vision on RTX 5070, awzeal-d :10000)
+Description=AitherZeal-35B v2 128E + Vision + 1M TQ2 KV + NVMe Prefix-KV + 2 GiB SSD-LRU PLE on RTX 5070 (awzeal sm120, loopback :10000)
 Conflicts=awzeal-orchestrator.service awnix-model.service awzeal-v2-5070.service awzeal-aitherbits-4b-omni.service awzeal-aitherbits-4b.service
 After=default.target
-ConditionPathExists=%h/.local/share/awnix/models/AitherZeal-35B-128E-v3-Hadamard-Zipf.gguf
+ConditionPathExists=%h/.local/share/awnix/models/AitherZeal-35B-v2-128E-PTQ1_0-MoTE.gguf
 
 [Service]
 Type=simple
-Environment=LD_LIBRARY_PATH=%h/awzeal-dyn/out-v3:%h/awzeal-dyn/out-bonsai:/usr/local/cuda/lib64:/usr/local/cuda/targets/x86_64-linux/lib:/opt/awzeal/out-bonsai
+Environment=LD_LIBRARY_PATH=/usr/local/cuda/lib64:/usr/local/cuda/targets/x86_64-linux/lib:%h/awzeal-dyn/out-bonsai:/opt/awzeal/out-bonsai
 Environment=AWZEAL_PREFIX_KV=1
 Environment=AWZEAL_PKV_MIN_TOKENS=64
 Environment=AWZEAL_PKV_MAX_ENTRIES=4
+Environment=AWZEAL_PKV_DIR=%h/.local/state/awzeal/pkv-cache
+Environment=AWZEAL_PKV_MAX_DISK_GIB=8
+Environment=AWZEAL_SPEC_K=4
 Environment=AWZEAL_MMPROJ_Q8_RESIDENT=1
 Environment=AWZEAL_MMPROJ_RELEASE_SCRATCH=1
 EnvironmentFile=-%h/.aither/awzeal-omni-35b-128e.env
-ExecStart=%h/.local/bin/awzeal-d \
-  --gguf %h/.local/share/awnix/models/AitherZeal-35B-128E-v3-Hadamard-Zipf.gguf \
-  --ple-file %h/.local/share/awnix/models/AitherZeal-35B-v3-PLE-PTQ2_A32.gguf \
-  --ple-mode mmap \
-  --no-ple-ram \
+ExecStart=/usr/bin/python3 -u %h/awzeal-dyn/awzeal_qwen4_v2_serve.py \
+  --gguf %h/.local/share/awnix/models/AitherZeal-35B-v2-128E-PTQ1_0-MoTE.gguf \
   --mmproj %h/.local/share/awnix/models/mmproj-Qwen4-35B-A3B-Q8_0.gguf \
-  --audio-proj %h/.local/share/awnix/models/AitherZeal-35B-128E-v3-WhisperSmall-AudioProj.audioproj.gguf \
-  --whisper-gguf %h/.local/share/awnix/models/whisper-small-q8_0.gguf \
-  --lib %h/awzeal-dyn/out-v3/libawzeal_qwen4_v2.so \
-  --model-id aitherzeal-35b-128e-omni \
+  --lib %h/awzeal-dyn/out-bonsai/libawzeal_qwen4_v2.so \
+  --model-id aitherzeal-35b-v2-128e \
   --host 127.0.0.1 \
   --port 10000 \
-  --max-ctx auto \
+  --max-ctx 1048576 \
   --n-slots 2 \
+  --max-pages 16384 \
   --kv-quant tq2 \
-  --vram-headroom-gib 0.85 \
-  $AWZEAL_OMNI_EXTRA_ARGS
-ExecStartPost=-/usr/bin/sh -c 'for i in $(seq 1 45); do curl -sf http://127.0.0.1:10000/health >/dev/null 2>&1 && break; sleep 1; done; curl -sf -m 5 -X POST http://127.0.0.1:10000/lora-adapters -H "Content-Type: application/json" -d "[{\"id\":0,\"scale\":1.0}]" >/dev/null 2>&1 || true'
+  --ple-mode ssd-lru \
+  --ple-cache-mb 2048 \
+  --vram-headroom-gib 0.65
 Restart=always
-RestartSec=8
+RestartSec=10
 
 [Install]
 WantedBy=default.target

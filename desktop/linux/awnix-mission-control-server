@@ -3764,16 +3764,112 @@ def _native_swarm_state() -> Dict[str, Any]:
 
 
 def _native_fusion_state() -> Dict[str, Any]:
-    local_router = _mc_local_json("http://127.0.0.1:8150/v1/models", timeout=0.8)
-    local_policy = _mc_local_json("http://127.0.0.1:8150/api/router/policy", timeout=0.8)
-    cloud_policy = _mc_cloud_json("/api/router/policy", timeout=3.0)
-    local_llm = _mc_local_json(f"http://127.0.0.1:{LLM_PORT}/v1/models", timeout=0.8)
+    import concurrent.futures as _cf
+
+    def _probe_local_policy() -> Dict[str, Any]:
+        pol = _mc_local_json("http://127.0.0.1:8150/api/router/policy", timeout=3.0)
+        if pol.get("ok"):
+            pol["source"] = "local_router_policy"
+            return pol
+        presets = _mc_local_json("http://127.0.0.1:8150/v1/fusion/presets", timeout=3.0)
+        if presets.get("ok"):
+            presets["source"] = "local_fusion_presets"
+            return presets
+        health = _mc_local_json("http://127.0.0.1:8150/health", timeout=3.0)
+        if health.get("ok"):
+            health["source"] = "local_router_health"
+            return health
+        return pol
+
+    def _probe_cloud_policy() -> Dict[str, Any]:
+        cp = _mc_cloud_json("/api/router/policy", timeout=3.0)
+        if cp.get("ok"):
+            cp["source"] = "app_router_policy"
+            return cp
+        mcp_models = _mc_cloud_json("https://mcp.aitherium.com/v1/models", timeout=3.5)
+        if mcp_models.get("ok"):
+            raw_data = mcp_models.get("data")
+            model_ids = (
+                [str(m.get("id")) for m in raw_data.get("data", []) if isinstance(m, dict) and m.get("id")]
+                if isinstance(raw_data, dict)
+                else []
+            )
+            return {
+                "ok": True,
+                "status": mcp_models.get("status", 200),
+                "source": "mcp_gateway_models",
+                "data": {"models": model_ids, "count": len(model_ids)},
+            }
+        return cp
+
+    with _cf.ThreadPoolExecutor(max_workers=6) as ex:
+        f_llm_models = ex.submit(_mc_local_json, f"http://127.0.0.1:{LLM_PORT}/v1/models", 3.0)
+        f_llm_health = ex.submit(_mc_local_json, f"http://127.0.0.1:{LLM_PORT}/health", 3.0)
+        f_router_models = ex.submit(_mc_local_json, "http://127.0.0.1:8150/v1/models", 3.0)
+        f_router_health = ex.submit(_mc_local_json, "http://127.0.0.1:8150/health", 3.0)
+        f_local_policy = ex.submit(_probe_local_policy)
+        f_cloud_policy = ex.submit(_probe_cloud_policy)
+
+        llm_models = f_llm_models.result()
+        llm_health = f_llm_health.result()
+        router_models = f_router_models.result()
+        router_health = f_router_health.result()
+        local_policy = f_local_policy.result()
+        cloud_policy = f_cloud_policy.result()
+
+    if llm_models.get("ok"):
+        local_llm = dict(llm_models)
+        if llm_health.get("ok"):
+            local_llm["health"] = llm_health.get("data")
+    elif llm_health.get("ok"):
+        hdata = llm_health.get("data") if isinstance(llm_health.get("data"), dict) else {}
+        hmodel = str(hdata.get("model") or "").strip()
+        local_llm = {
+            "ok": True,
+            "status": llm_health.get("status", 200),
+            "source": "health",
+            "data": {"object": "list", "data": ([{"id": hmodel}] if hmodel else [])},
+            "health": hdata,
+            "models_probe_error": llm_models.get("error"),
+        }
+    else:
+        local_llm = llm_models
+
+    if router_models.get("ok"):
+        local_router = dict(router_models)
+        if router_health.get("ok"):
+            local_router["health"] = router_health.get("data")
+    elif router_health.get("ok"):
+        hdata = router_health.get("data") if isinstance(router_health.get("data"), dict) else {}
+        presets_list = hdata.get("fusion_presets") if isinstance(hdata.get("fusion_presets"), list) else []
+        local_router = {
+            "ok": True,
+            "status": router_health.get("status", 200),
+            "source": "health",
+            "data": {"object": "list", "data": [{"id": str(m)} for m in presets_list]},
+            "health": hdata,
+            "models_probe_error": router_models.get("error"),
+        }
+    else:
+        local_router = router_models
+
+    if not cloud_policy.get("ok") and local_policy.get("ok"):
+        cloud_policy = {
+            "ok": True,
+            "status": 200,
+            "source": "local_policy_fallback",
+            "cloud_synced": False,
+            "cloud_error": cloud_policy.get("error"),
+            "data": local_policy.get("data"),
+        }
+
     return {
         "ok": True,
         "host": socket.gethostname(),
         "local_llm_port": LLM_PORT,
         "local_llm": local_llm,
         "local_router": local_router,
+        "local_router_health": router_health,
         "local_policy": local_policy,
         "cloud_policy": cloud_policy,
     }
@@ -6224,7 +6320,18 @@ def _dispatch_local_fusion_for_thread(card_id: str, prompt: str, threads_dir: Op
         with urllib.request.urlopen(req, timeout=25.0) as r:
             d = json.loads(r.read().decode("utf-8", errors="ignore"))
         reply_txt = str(d.get("reply") or d.get("response") or d.get("text") or "").strip()
-        backend = str(d.get("model") or "aitherzeal-35b-dgx")
+        fallback_model = "aitherzeal-35b-v2-128e"
+        for _pf in (Path.home() / ".aither/model-posture.json", Path.home() / ".config/aither/active-posture.json"):
+            try:
+                if _pf.is_file():
+                    _pdoc = json.loads(_pf.read_text(encoding="utf-8"))
+                    _cand = str(_pdoc.get("model_id") or _pdoc.get("awzeal_model_id") or "").strip()
+                    if _cand and _cand != "aitherzeal-35b-dgx":
+                        fallback_model = _cand
+                        break
+            except Exception:
+                pass
+        backend = str(d.get("model") or fallback_model)
     except Exception:
         # Fallback to local harness :8362/sessions
         try:

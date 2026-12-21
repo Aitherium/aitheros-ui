@@ -18,8 +18,6 @@ def test_v3_omni_systemd_units_portable_and_tuned() -> None:
         assert "/home/wzns" not in txt, f"{name} unit must use portable %h paths"
         assert "AWZEAL_PREFIX_KV=1" in txt
         assert "AWZEAL_PKV_MIN_TOKENS=64" in txt
-        assert "--audio-proj" in txt
-        assert "--whisper-gguf" in txt
         assert "--mmproj" in txt
         assert "--port 10000" in txt
         assert "awzeal-v2-5070.service" in txt  # Conflicts=
@@ -27,11 +25,19 @@ def test_v3_omni_systemd_units_portable_and_tuned() -> None:
     assert "AWZEAL_KV_FP16=1" in unit_4b
     assert "aitherbits-4b-v3-omni" in unit_4b
     assert "aither-grounder" in unit_4b
+    assert "--audio-proj" in unit_4b
+    assert "--whisper-gguf" in unit_4b
 
-    assert "--ple-file" in unit_35b
-    assert "--ple-mode mmap" in unit_35b
-    assert "--no-ple-ram" in unit_35b
-    assert "aitherzeal-35b-128e-omni" in unit_35b
+    # Base 35B 128E unit must reference real on-disk v2 128E files (no missing v3 filenames)
+    assert "AitherZeal-35B-128E-v3-Hadamard-Zipf.gguf" not in unit_35b
+    assert "AitherZeal-35B-v3-PLE-PTQ2_A32.gguf" not in unit_35b
+    assert "AitherZeal-35B-128E-v3-WhisperSmall-AudioProj.audioproj.gguf" not in unit_35b
+    assert "AitherZeal-35B-v2-128E-PTQ1_0-MoTE.gguf" in unit_35b
+    assert "mmproj-Qwen4-35B-A3B-Q8_0.gguf" in unit_35b
+    assert "aitherzeal-35b-v2-128e" in unit_35b
+    assert "--kv-quant tq2" in unit_35b
+    assert "--ple-mode ssd-lru" in unit_35b
+    assert "--max-ctx 1048576" in unit_35b
 
 
 def test_awzeal_model_posture_skydive_4b_and_35b_128e(tmp_path: Path) -> None:
@@ -129,11 +135,15 @@ def test_posture_switch_syncs_awsh_configs_and_evicts_stale_cache(tmp_path: Path
         encoding="utf-8",
     )
 
+    models_dir = tmp_path / "models"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    (models_dir / "AitherBits-4B-v3-Hadamard-PTQ2_A32.gguf").write_bytes(b"gguf")
+
     env = dict(os.environ)
     env.update({
         "HOME": str(tmp_path),
         "AITHER_HOME": str(aither_home),
-        "AWZEAL_MODEL_DIR": str(tmp_path / "models"),
+        "AWZEAL_MODEL_DIR": str(models_dir),
         "AWPOOL_STATE_FILE": str(tmp_path / ".config" / "aither" / "active-posture.json"),
         "AWZEAL_SKIP_SYSTEMCTL": "1",
         "AWZEAL_SKIP_WAYBAR_SIGNAL": "1",

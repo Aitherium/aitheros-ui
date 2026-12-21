@@ -342,6 +342,15 @@ def _read_aither_bearer(home: Path) -> str:
     return ""
 
 
+def _probe_mesh_peer(host: str, port: int, timeout: float = 0.35) -> bool:
+    """Fast non-blocking TCP reachability probe for AitherMesh peers (prevents 9s picker stalls when Mesh is Off)."""
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
 def ensure_config(
     *,
     home: Path,
@@ -349,6 +358,7 @@ def ensure_config(
     endpoint: Dict[str, Any],
     skin_override: str = "",
     reset: bool = False,
+    mesh_probe_fn: Optional[Any] = None,
 ) -> Path:
     """Create or safely reconcile ~/.aither/tui/config.yaml with zero personal credentials."""
     hdir = _tui_home(home)
@@ -491,18 +501,31 @@ def ensure_config(
                         if any(str(k).lower() not in live_lower for k in existing_models) or primary_10k not in existing_models:
                             local_10k_entry["models"] = {mid: {} for mid in live_10k_models}
                             changed = True
+                probe_peer = mesh_probe_fn or _probe_mesh_peer
+                spark_reachable = False
+                try:
+                    spark_reachable = bool(probe_peer("100.64.0.1", 8131))
+                except Exception:
+                    spark_reachable = False
                 has_spark_apex = any(
                     isinstance(p, dict) and "100.64.0.1:8131" in str(p.get("base_url") or "")
                     for p in cprovs
                 )
-                if not has_spark_apex:
+                if spark_reachable and not has_spark_apex:
                     cprovs.append({
                         "name": "DGX Spark AitherApex-552B (100.64.0.1:8131)",
                         "base_url": "http://100.64.0.1:8131/v1",
                         "api_key": "local-sovereign",
-                        "ssl_verify": False,
                         "models": ["aitherapex-552b"],
                     })
+                    changed = True
+                elif not spark_reachable and has_spark_apex:
+                    # Prune unreachable DGX Spark peer entry when Mesh is Off so /model never stalls 9s.
+                    cprovs[:] = [
+                        p
+                        for p in cprovs
+                        if not (isinstance(p, dict) and "100.64.0.1:8131" in str(p.get("base_url") or ""))
+                    ]
                     changed = True
                 _CLEAN_FUSION_PRESETS = [
                     "aither-fusion-sovereign",

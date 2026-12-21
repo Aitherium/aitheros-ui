@@ -134,6 +134,49 @@ _BLOCKED_NETWORKS = (
     ipaddress.ip_network("::/128"),              # Unspecified IPv6
 )
 
+POSTURE_TO_OPENAI_MODEL_ID: Dict[str, str] = {
+    "zeal-35b-128e-omni": "aitherzeal-35b-v2-128e",
+    "awzeal-35b-5070": "aitherzeal-35b-5070",
+    "zeal-35b-engineer": "aitherzeal-35b-engineer",
+    "aithercore-14b-molora": "aithercore-14b-mixed",
+    "aithercore-14b-mixed": "aithercore-14b-mixed",
+    "aithercore-8b": "aithercore-8b-mixed",
+    "aithercore-8b-mixed": "aithercore-8b-mixed",
+    "aithercore-3b": "aithercore-3b-ptq2",
+    "aithercore-3b-mixed": "aithercore-3b-mixed",
+    "skydive-4b-omni": "aitherbits-4b-v3-omni",
+    "media-orchestrator-4b": "aitherbits-4b-v3-omni",
+    "full-27b": "bonsai2.5-27b",
+    "unified-192g-app": "bonsai2.5-27b",
+    "aitherapex-552b": "aitherapex-552b",
+    "bonsai2-4b": "aitherbits-4b-v3-omni",
+}
+
+_LOCAL_DEFAULT_MODEL_ID = "aitherzeal-35b-v2-128e"
+_JUNK_DISCOVERED_MODELS: Set[str] = {
+    "default",
+    "bonsai-selfhost",
+    "bonsai-local",
+    "bonsai-2-4b-awzeal",
+    "aither-small",
+    "aither-orchestrator",
+    "aither-vision",
+    "aither-coding",
+    "deepseek-v4-flash-pool",
+}
+
+
+def normalize_local_model_id(raw_model: str, backend_id: str = "") -> str:
+    """Map desktop posture slugs and legacy aliases to canonical OpenAI model IDs for :10000/:8150."""
+    m = str(raw_model or "").strip()
+    if not m:
+        return ""
+    if backend_id and backend_id not in ("awzeal-local", "aither-router"):
+        return m
+    mapped = POSTURE_TO_OPENAI_MODEL_ID.get(m.lower())
+    return mapped if mapped else m
+
+
 BUILTIN_BACKENDS: List[Dict[str, Any]] = [
     # ── Local & Mesh ($0) ────────────────────────────────────────────────────
     {
@@ -143,13 +186,14 @@ BUILTIN_BACKENDS: List[Dict[str, Any]] = [
         "group": "local_mesh",
         "provider": "awzeal",
         "base_url": "http://127.0.0.1:10000/v1",
-        "model": "bonsai2-4b",
+        "model": _LOCAL_DEFAULT_MODEL_ID,
         "models": [
-            "bonsai2-4b",
-            "aithercore-3b",
-            "aithercore-8b",
-            "aithercore-14b-molora",
-            "zeal-35b-128e-omni",
+            "aitherzeal-35b-v2-128e",
+            "aithercore-14b-mixed",
+            "aithercore-8b-mixed",
+            "aitherbits-4b-v3-omni",
+            "aithercore-3b-mixed",
+            "bonsai2.5-27b",
         ],
         "billing_badge": "$0 Sovereign Local",
         "cost_label": "$0 Local",
@@ -165,7 +209,17 @@ BUILTIN_BACKENDS: List[Dict[str, Any]] = [
         "provider": "aither",
         "base_url": "http://127.0.0.1:8150/v1",
         "model": "auto",
-        "models": ["auto", "bonsai2-4b", "aithercore-8b", "zeal-35b-128e-omni"],
+        "models": [
+            "auto",
+            "aither-fusion-sovereign",
+            "aither-fusion-balanced",
+            "aither-fusion-fast",
+            "aither-fusion-max",
+            "aither-fusion-hybrid-deepseek",
+            "aither-fusion-hybrid-neon",
+            "aitherzeal-35b-v2-128e",
+            "aitherbits-4b-v3-omni",
+        ],
         "billing_badge": "$0 Sovereign Local",
         "cost_label": "$0 Local",
         "requires_key": False,
@@ -240,8 +294,14 @@ BUILTIN_BACKENDS: List[Dict[str, Any]] = [
         "group": "cloud_byok",
         "provider": "aitherium",
         "base_url": "https://mcp.aitherium.com/v1",
-        "model": "aither-gale-422b",
-        "models": ["aither-gale-422b", "aither-apex-552b", "aither-zeal-35b"],
+        "model": "aitherzeal-35b",
+        "models": [
+            "aitherzeal-35b",
+            "aitherbits-4b-v3-omni",
+            "aither-fusion-sovereign",
+            "aither-fusion-balanced",
+            "aither-fusion-max",
+        ],
         "billing_badge": "Metered Cloud",
         "cost_label": "Metered Cloud",
         "requires_key": True,
@@ -1217,11 +1277,12 @@ def _load_catalog(
         }
         # Live config-informed defaults
         if bid == "awzeal-local":
-            live_model = (
+            raw_live_model = (
                 str(posture_cfg.get("awzeal_model_id") or "").strip()
                 or str(aither_cfg.get("model") or "").strip()
                 or entry["model"]
             )
+            live_model = normalize_local_model_id(raw_live_model, bid) or _LOCAL_DEFAULT_MODEL_ID
             entry["model"] = live_model
             if live_model and live_model not in entry["models"]:
                 entry["models"].insert(0, live_model)
@@ -1256,7 +1317,7 @@ def _load_catalog(
                 if ok_u:
                     entry["base_url"] = norm_u
             if ov.get("model"):
-                m = str(ov["model"]).strip()
+                m = normalize_local_model_id(str(ov["model"]).strip(), bid)
                 if m:
                     entry["model"] = m
                     if m not in entry["models"]:
@@ -1428,6 +1489,16 @@ def list_backends(
                     for m in disc:
                         if m not in target["models"]:
                             target["models"].append(m)
+                    if bid == "awzeal-local" and disc:
+                        canonical_disc = [
+                            m for m in disc
+                            if str(m).strip().lower() not in _JUNK_DISCOVERED_MODELS
+                        ]
+                        live_primary = canonical_disc[0] if canonical_disc else disc[0]
+                        if live_primary:
+                            target["model"] = live_primary
+                            if live_primary not in target["models"]:
+                                target["models"].insert(0, live_primary)
                     if target["reachable"]:
                         target["status"] = "online"
                     elif target["requires_key"] and not target["key_configured"]:
@@ -1445,11 +1516,20 @@ def list_backends(
             pool.shutdown(wait=False)
 
         # Mark active & fallback flags and resolve active model
-        active_model = (
+        raw_active_model = (
             str(backends_cfg.get("active_model") or "").strip()
             or (str(aither_cfg.get("model") or "").strip() if active_id == "awzeal-local" else "")
             or str(active_item.get("model") or "")
         )
+        active_model = normalize_local_model_id(raw_active_model, active_id)
+        if active_id == "awzeal-local" and active_item["discovered_models"]:
+            canonical_disc = [
+                m for m in active_item["discovered_models"]
+                if str(m).strip().lower() not in _JUNK_DISCOVERED_MODELS
+            ]
+            live_primary = canonical_disc[0] if canonical_disc else active_item["discovered_models"][0]
+            if live_primary and (not active_model or active_model not in active_item["discovered_models"]):
+                active_model = live_primary
         if not active_model and active_item["discovered_models"]:
             active_model = active_item["discovered_models"][0]
 
@@ -1677,7 +1757,7 @@ def configure_backend(
             if norm_url:
                 ov["base_url"] = norm_url
             if model is not None and str(model).strip():
-                ov["model"] = str(model).strip()[:120]
+                ov["model"] = normalize_local_model_id(str(model).strip()[:120], bid)
             if label is not None and str(label).strip():
                 ov["label"] = str(label).strip()[:80]
             if enabled is not None:
@@ -1865,15 +1945,16 @@ def switch_backend(
                 "set one in keyring before sending cloud requests."
             )
 
-        # Resolve model
+        # Resolve model (map posture slugs -> real OpenAI model IDs for :10000/:8150)
         if model is not None and str(model).strip():
-            target_model = str(model).strip()[:120]
+            target_model = normalize_local_model_id(str(model).strip()[:120], target_id)
         elif backend_id is not None and target_id != cur_active["id"]:
-            target_model = str(target.get("model") or "")
+            target_model = normalize_local_model_id(str(target.get("model") or ""), target_id)
         else:
-            target_model = (
+            target_model = normalize_local_model_id(
                 str(backends_cfg.get("active_model") or "").strip()
-                or str(target.get("model") or "")
+                or str(target.get("model") or ""),
+                target_id,
             )
 
         fallback_item = by_id.get(target_fallback) if target_fallback else None
@@ -2135,7 +2216,7 @@ def _self_test() -> int:
                     "tenant_id": "test-tenant",
                     "username": "tester",
                     "inference_url": "http://127.0.0.1:10000/v1",
-                    "model": "bonsai2-4b",
+                    "model": "aitherzeal-35b-v2-128e",
                     "failover_inference_urls": ["http://100.64.0.1:8124/v1"],
                 },
                 mode=0o600,

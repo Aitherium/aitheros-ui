@@ -1637,7 +1637,7 @@
       : [
           { id: "aitherbits", name: "AitherBits", params: "4B", tier: "phone · laptop", ready: false, status: "Local / Mesh" },
           { id: "aitherzeal", name: "AitherZeal", params: "35B", tier: "your own GPU", ready: false, status: "Local / Mesh" },
-          { id: "aithergale", name: "AitherGale", params: "422B", tier: "on the mesh", ready: false, status: "On AitherMesh" },
+          { id: "aithergale", name: "AitherGale", params: "95B", tier: "on the mesh", ready: false, status: "On AitherMesh" },
           { id: "aitherapex", name: "AitherApex", params: "552B", tier: "on the mesh", ready: false, status: "On AitherMesh" },
         ];
 

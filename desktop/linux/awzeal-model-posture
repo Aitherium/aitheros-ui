@@ -295,7 +295,7 @@ write_posture() {
   local name="$1" engine="$2" model_id="$3" gguf="$4" vram_mb="$5" flags="$6"
   local mmproj="${7:-}" ctx="${8:-131072}" kv_quant="${9:-tq2}"
   local extra_aliases="${10:-}" compat_aliases="${11:-}"
-  local use_gpu="${12:-0}" lora_file="${13:-}" target_unit="${14:-$ORCH_UNIT}"
+  local use_gpu="${12:-0}" lora_file="${13:-}" target_unit="${14-$ORCH_UNIT}"
   local ts awnix_posture
   ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   awnix_posture="$(map_awnix_posture "$name")"
@@ -453,6 +453,7 @@ activate_unit_exclusive() {
     "$ORCH_UNIT"
     "awzeal-v2-5070.service"
     "awzeal-35b-128e-omni.service"
+    "awzeal-local-gpu.service"
     "awzeal-aitherbits-4b-omni.service"
     "awzeal-aitherbits-4b.service"
   )
@@ -1223,12 +1224,13 @@ for c in d.get("candidates", []):
     print(f"{mark} {c[\"posture\"]:22s} model={c.get(\"model_id\") or \"-\":24s} unit={c.get(\"unit\") or \"-\":32s} {avail}")
 '
     else
-      printf '%s' "$plan" | python3 - "$POSTURE_FILE" "$MODEL_DIR" "$CMD" <<'PY'
+      AWZEAL_PLAN_JSON="$plan" python3 - "$POSTURE_FILE" "$MODEL_DIR" "$CMD" <<'PY'
 import json
+import os
 import pathlib
 import sys
 
-plan = json.load(sys.stdin)
+plan = json.loads(os.environ.get("AWZEAL_PLAN_JSON") or "{}")
 posture_file = pathlib.Path(sys.argv[1]).expanduser()
 model_dir = pathlib.Path(sys.argv[2]).expanduser()
 cmd = sys.argv[3]

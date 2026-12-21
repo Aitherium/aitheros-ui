@@ -149,11 +149,22 @@ def test_doctor_aithermesh_accepts_spark_8131_and_tui_repairs_8124_fallback(tmp_
         home=home,
         tenant={"tenant_id": "tnt_aitherium", "skin": "aither", "plugins": ["aitheros", "wesyn"]},
         endpoint={"label": "Local", "base_url": "http://127.0.0.1:10000/v1", "root_url": "http://127.0.0.1:10000", "model": "aitherzeal-35b-5070", "ssl_verify": False, "live": True},
+        mesh_probe_fn=lambda host, port: host == "100.64.0.1" and port == 8131,
     )
     updated = cfg.read_text(encoding="utf-8")
     assert "http://127.0.0.1:10000/v1" in updated
     assert "http://100.64.0.1:8131/v1" in updated
     assert "http://100.64.0.1:8124/v1" not in updated
+
+    # When Mesh is Off / Spark :8131 is unreachable, prune the dead peer entry so /model never stalls.
+    tui.ensure_config(
+        home=home,
+        tenant={"tenant_id": "tnt_aitherium", "skin": "aither", "plugins": ["aitheros", "wesyn"]},
+        endpoint={"label": "Local", "base_url": "http://127.0.0.1:10000/v1", "root_url": "http://127.0.0.1:10000", "model": "aitherzeal-35b-5070", "ssl_verify": False, "live": True},
+        mesh_probe_fn=lambda _host, _port: False,
+    )
+    pruned = cfg.read_text(encoding="utf-8")
+    assert "http://100.64.0.1:8131/v1" not in pruned
 
 
 def test_v2_auth_json_profile_bearer_and_fusion_user_agent(tmp_path: Path):

@@ -1407,7 +1407,10 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/model-lane":
             try:
-                out = subprocess.check_output(["/usr/bin/python3", str(Path.home() / "awzeal-omni/awzeal_local_lane.py"), "status"], text=True, timeout=4)
+                lane_script = Path.home() / ".local/bin/awzeal_local_lane.py"
+                if not lane_script.is_file():
+                    lane_script = Path(__file__).resolve().parent / "awzeal_local_lane.py"
+                out = subprocess.check_output(["/usr/bin/python3", str(lane_script), "status"], text=True, timeout=6)
                 self._send(200, out.encode("utf-8"), "application/json")
             except Exception as exc:
                 self._send(500, json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"), "application/json")
@@ -1496,7 +1499,10 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/model-lane":
             lane = str(data.get("lane") or "").strip()
             try:
-                p_res = subprocess.run(["/usr/bin/python3", str(Path.home() / "awzeal-omni/awzeal_local_lane.py"), "use", lane], capture_output=True, text=True, timeout=8)
+                lane_script = Path.home() / ".local/bin/awzeal_local_lane.py"
+                if not lane_script.is_file():
+                    lane_script = Path(__file__).resolve().parent / "awzeal_local_lane.py"
+                p_res = subprocess.run(["/usr/bin/python3", str(lane_script), "use", lane], capture_output=True, text=True, timeout=15)
                 code = 200 if p_res.returncode == 0 else 409
                 body = (p_res.stdout or json.dumps({"ok": False, "error": p_res.stderr})).encode("utf-8")
                 self._send(code, body, "application/json")
