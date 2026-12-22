@@ -66,6 +66,22 @@ _AVATAR_CMD_MAP = {
 }
 
 
+def _genesis_bearer_token() -> str:
+    tok = (os.environ.get("AITHER_API_KEY") or "").strip()
+    if tok:
+        return tok
+    auth_file = AITHER_DIR / "auth.json"
+    if not auth_file.is_file():
+        return ""
+    try:
+        ad = json.loads(auth_file.read_text(encoding="utf-8", errors="replace"))
+        profs = ad.get("profiles") or {}
+        active = profs.get(ad.get("active_profile") or "") if isinstance(profs, dict) else None
+        return str((active or {}).get("access_token") or ad.get("access_token") or "").strip()
+    except Exception:
+        return ""
+
+
 def _http_json(
     method: str,
     url: str,
@@ -77,6 +93,10 @@ def _http_json(
     headers = {"Accept": "application/json"}
     if data is not None:
         headers["Content-Type"] = "application/json"
+    if url.startswith(GENESIS_URL):
+        tok = _genesis_bearer_token()
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
