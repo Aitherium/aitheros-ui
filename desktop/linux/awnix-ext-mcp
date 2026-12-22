@@ -1,0 +1,660 @@
+#!/usr/bin/env python3
+"""awnix-ext-mcp — Pure Python stdlib JSON-RPC 2.0 stdio MCP server for AitherOS OS Extensions.
+
+Exposes 6 native agent tools backed directly by `awnix_extensions` and
+`awnix-doctor --wm-smoke`:
+  1. `ext_list`     — List registered and bundled OS extensions
+  2. `ext_inspect`  — Inspect manifest, launch argv, desktop path, and compiled Hyprland rules
+  3. `ext_init`     — Scaffold a new OS extension directory + valid extension.json
+  4. `ext_register` — Transactionally register an extension manifest (with preflight + optional live WM smoke)
+  5. `ext_verify`   — Verify extension preflight requirements/smoke_cmd + optional live WM smoke gate
+  6. `ext_remove`   — Unregister a user extension, clean up its .desktop entry, and recompile Hyprland rules
+
+Usage:
+  awnix-ext-mcp                # Run JSON-RPC 2.0 MCP server over stdin/stdout
+  awnix-ext-mcp --self-test    # Exercise initialize, tools/list, and tools/call over real stdio pipes
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+_LOCAL_BIN = str(Path.home() / ".local" / "bin")
+if _LOCAL_BIN not in sys.path:
+    sys.path.insert(0, _LOCAL_BIN)
+
+import awnix_extensions as ext_reg  # noqa: E402
+
+
+SERVER_INFO: Dict[str, str] = {
+    "name": "awnix-ext-mcp",
+    "version": "1.0.0",
+}
+PROTOCOL_VERSION = "2024-11-05"
+
+MCP_TOOLS: List[Dict[str, Any]] = [
+    {
+        "name": "ext_list",
+        "description": "List registered AitherOS OS extensions (user registry + bundled defaults).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "user_only": {
+                    "type": "boolean",
+                    "description": "Return only user-registered extensions under ~/.local/share/awnix/extensions.",
+                    "default": False,
+                },
+                "home": {
+                    "type": "string",
+                    "description": "Optional override home directory (for isolated testing/staging).",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "ext_inspect",
+        "description": "Inspect a registered OS extension manifest, resolved source, launch argv, and compiled Hyprland rules.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "string",
+                    "description": "Extension slug id (e.g. capture-studio).",
+                },
+                "include_bundled": {
+                    "type": "boolean",
+                    "description": "Fall back to bundled manifests when not installed in user registry.",
+                    "default": True,
+                },
+                "home": {
+                    "type": "string",
+                    "description": "Optional override home directory.",
+                },
+            },
+            "required": ["id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "ext_init",
+        "description": "Scaffold a new ready-to-register AitherOS OS extension directory and valid extension.json.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "string",
+                    "description": "Lowercase extension slug matching ^[a-z0-9][a-z0-9-]{1,48}$.",
+                },
+                "name": {
+                    "type": "string",
+                    "description": "Human-readable display name.",
+                },
+                "runtime": {
+                    "type": "string",
+                    "enum": ["web-host", "electron-pane", "gtk4", "binary", "webapp"],
+                    "default": "web-host",
+                    "description": "Extension runtime surface.",
+                },
+                "out_dir": {
+                    "type": "string",
+                    "description": "Target directory to write the scaffold files into.",
+                },
+            },
+            "required": ["id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "ext_register",
+        "description": "Transactionally register an OS extension manifest, compile 95-awnix-extensions.conf, generate its .desktop entry, and verify (rolling back atomically on failure).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "manifest": {
+                    "type": "object",
+                    "description": "Inline schema-1 extension manifest object (mutually exclusive with manifest_path).",
+                },
+                "manifest_path": {
+                    "type": "string",
+                    "description": "Path to extension.json file to register.",
+                },
+                "verify": {
+                    "type": "boolean",
+                    "description": "Run preflight requires/smoke_cmd verification before committing.",
+                    "default": True,
+                },
+                "live_smoke": {
+                    "type": "boolean",
+                    "description": "Run live Hyprland WM smoke gate via awnix-doctor --wm-smoke.",
+                    "default": False,
+                },
+                "reload_hypr": {
+                    "type": "boolean",
+                    "description": "Reload Hyprland after compiling rules (defaults to false when an isolated home override is set).",
+                },
+                "include_bundled": {
+                    "type": "boolean",
+                    "description": "Include bundled manifests when compiling 95-awnix-extensions.conf.",
+                    "default": True,
+                },
+                "home": {
+                    "type": "string",
+                    "description": "Optional override home directory.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "ext_verify",
+        "description": "Verify a registered OS extension via preflight requires/smoke_cmd checks and optional live WM smoke gate (awnix-doctor --wm-smoke).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "string",
+                    "description": "Extension slug id to verify.",
+                },
+                "live_smoke": {
+                    "type": "boolean",
+                    "description": "Also execute live Hyprland WM smoke gate via awnix-doctor --wm-smoke --ext <id> --json.",
+                    "default": False,
+                },
+                "timeout_s": {
+                    "type": "number",
+                    "description": "Preflight timeout in seconds (default 8.0).",
+                    "default": 8.0,
+                },
+                "include_bundled": {
+                    "type": "boolean",
+                    "description": "Allow verifying bundled manifests.",
+                    "default": True,
+                },
+                "home": {
+                    "type": "string",
+                    "description": "Optional override home directory.",
+                },
+            },
+            "required": ["id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "ext_remove",
+        "description": "Unregister a user-installed OS extension, remove its .desktop entry, and recompile 95-awnix-extensions.conf.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "string",
+                    "description": "Extension slug id to remove.",
+                },
+                "reload_hypr": {
+                    "type": "boolean",
+                    "description": "Reload Hyprland after recompiling rules (defaults to false when an isolated home override is set).",
+                },
+                "include_bundled": {
+                    "type": "boolean",
+                    "description": "Include bundled manifests when recompiling 95-awnix-extensions.conf.",
+                    "default": True,
+                },
+                "home": {
+                    "type": "string",
+                    "description": "Optional override home directory.",
+                },
+            },
+            "required": ["id"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+TOOL_NAMES = tuple(t["name"] for t in MCP_TOOLS)
+
+
+def _opt_home(args: Dict[str, Any]) -> Optional[Path]:
+    raw = args.get("home")
+    if isinstance(raw, str) and raw.strip():
+        return Path(raw.strip()).expanduser()
+    return None
+
+
+def _default_reload_hypr(args: Dict[str, Any], home: Optional[Path]) -> bool:
+    if "reload_hypr" in args and args["reload_hypr"] is not None:
+        return bool(args["reload_hypr"])
+    if home is not None:
+        try:
+            return home.resolve() == Path.home().resolve()
+        except OSError:
+            return False
+    return True
+
+
+def dispatch_tool(name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Execute one of the 6 OS Extension MCP tools and return a JSON-serializable result dict."""
+    args = dict(arguments or {})
+    home = _opt_home(args)
+
+    if name == "ext_list":
+        user_only = bool(args.get("user_only", False))
+        exts = ext_reg.list_extensions(home=home, include_bundled=not user_only)
+        items: List[Dict[str, Any]] = []
+        for ext in exts:
+            user_mf = ext_reg.extension_manifest_path(ext["id"], home=home)
+            items.append(
+                {
+                    "id": ext["id"],
+                    "name": ext["name"],
+                    "role": ext["role"],
+                    "runtime": ext["runtime"],
+                    "app_id": ext.get("app_id", ""),
+                    "capabilities": list(ext.get("capabilities") or []),
+                    "source": "user" if user_mf.is_file() else "bundled",
+                    "launch_argv": ext_reg.build_launch_argv(ext),
+                }
+            )
+        return {"ok": True, "count": len(items), "extensions": items}
+
+    if name == "ext_inspect":
+        ext_id = str(args.get("id") or "").strip()
+        if not ext_id:
+            return {"ok": False, "error": "Missing required argument: id"}
+        include_bundled = bool(args.get("include_bundled", True))
+        manifest = ext_reg.get_extension(ext_id, home=home, include_bundled=include_bundled)
+        if manifest is None:
+            return {"ok": False, "id": ext_id, "error": f"Extension not found: {ext_id}"}
+        user_mf = ext_reg.extension_manifest_path(ext_id, home=home)
+        source = "user" if user_mf.is_file() else "bundled"
+        manifest_path = str(
+            user_mf if user_mf.is_file() else (ext_reg.default_bundled_dir() / f"{ext_id}.extension.json")
+        )
+        return {
+            "ok": True,
+            "id": ext_id,
+            "source": source,
+            "manifest_path": manifest_path,
+            "desktop_path": str(ext_reg.desktop_entry_path(ext_id, home=home)),
+            "hypr_conf_path": str(ext_reg.hypr_rules_path(home=home)),
+            "launch_argv": ext_reg.build_launch_argv(manifest),
+            "hypr_rules": ext_reg.render_extension_hypr_rules(manifest),
+            "manifest": manifest,
+        }
+
+    if name == "ext_init":
+        ext_id = str(args.get("id") or "").strip()
+        if not ext_id:
+            return {"ok": False, "error": "Missing required argument: id"}
+        display_name = str(args.get("name") or "")
+        runtime = str(args.get("runtime") or "web-host").strip()
+        out_dir = args.get("out_dir")
+        try:
+            return ext_reg.scaffold_extension(
+                ext_id,
+                name=display_name,
+                runtime=runtime,
+                out_dir=out_dir,
+            )
+        except ValueError as exc:
+            return {"ok": False, "id": ext_id, "error": str(exc)}
+
+    if name == "ext_register":
+        manifest_in: Any = args.get("manifest")
+        if manifest_in is None:
+            mp = args.get("manifest_path")
+            if isinstance(mp, str) and mp.strip():
+                manifest_in = Path(mp.strip()).expanduser()
+        if manifest_in is None:
+            return {"ok": False, "error": "Provide either 'manifest' (object) or 'manifest_path' (string)"}
+        verify = bool(args.get("verify", True))
+        live_smoke = bool(args.get("live_smoke", False))
+        include_bundled = bool(args.get("include_bundled", True))
+        reload_hypr = _default_reload_hypr(args, home)
+        return ext_reg.register_extension(
+            manifest_in,
+            verify=verify,
+            live_wm_smoke=live_smoke,
+            home=home,
+            reload_hypr=reload_hypr,
+            include_bundled=include_bundled,
+        )
+
+    if name == "ext_verify":
+        ext_id = str(args.get("id") or "").strip()
+        if not ext_id:
+            return {"ok": False, "error": "Missing required argument: id"}
+        include_bundled = bool(args.get("include_bundled", True))
+        manifest = ext_reg.get_extension(ext_id, home=home, include_bundled=include_bundled)
+        if manifest is None:
+            return {"ok": False, "id": ext_id, "error": f"Extension not found: {ext_id}"}
+        timeout_s = float(args.get("timeout_s") or 8.0)
+        pf = ext_reg.preflight_extension(manifest, timeout_s=timeout_s)
+        smoke: Optional[Dict[str, Any]] = None
+        overall_ok = bool(pf.get("ok"))
+        if overall_ok and bool(args.get("live_smoke", False)):
+            smoke = ext_reg._run_live_wm_smoke(ext_id, home=home)
+            overall_ok = bool(smoke.get("ok"))
+        return {
+            "ok": overall_ok,
+            "id": ext_id,
+            "preflight": pf,
+            "live_wm_smoke": smoke,
+        }
+
+    if name == "ext_remove":
+        ext_id = str(args.get("id") or "").strip()
+        if not ext_id:
+            return {"ok": False, "error": "Missing required argument: id"}
+        include_bundled = bool(args.get("include_bundled", True))
+        reload_hypr = _default_reload_hypr(args, home)
+        return ext_reg.unregister_extension(
+            ext_id,
+            home=home,
+            reload_hypr=reload_hypr,
+            include_bundled=include_bundled,
+        )
+
+    raise KeyError(f"Unknown tool: {name}")
+
+
+def handle_jsonrpc_message(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Process one decoded JSON-RPC 2.0 request/notification; return response dict or None for notifications."""
+    req_id = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+
+    if not isinstance(method, str) or not method:
+        if req_id is None:
+            return None
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32600, "message": "Invalid Request: missing method"},
+        }
+
+    if method == "notifications/initialized" or (method.startswith("notifications/") and req_id is None):
+        return None
+
+    try:
+        if method == "initialize":
+            result: Dict[str, Any] = {
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {"tools": {}},
+                "serverInfo": dict(SERVER_INFO),
+            }
+        elif method == "ping":
+            result = {}
+        elif method == "tools/list":
+            result = {"tools": MCP_TOOLS}
+        elif method == "tools/call":
+            tool_name = str(params.get("name") or "").strip()
+            tool_args = params.get("arguments")
+            if tool_args is not None and not isinstance(tool_args, dict):
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": "Invalid params: arguments must be an object"},
+                }
+            try:
+                out = dispatch_tool(tool_name, tool_args or {})
+            except KeyError as exc:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": str(exc).strip("'")},
+                }
+            result = {
+                "content": [{"type": "text", "text": json.dumps(out, indent=2, ensure_ascii=False)}],
+                "structuredContent": out,
+                "isError": not bool(out.get("ok", True)),
+            }
+        else:
+            if req_id is None:
+                return None
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32601, "message": f"Method not found: {method}"},
+            }
+        if req_id is None:
+            return None
+        return {"jsonrpc": "2.0", "id": req_id, "result": result}
+    except Exception as exc:
+        if req_id is None:
+            return None
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32000, "message": f"{type(exc).__name__}: {exc}"},
+        }
+
+
+def _read_framed_or_line_message(stream: Any) -> Tuple[Optional[str], bool]:
+    """Read one JSON-RPC message supporting both newline-delimited JSON and Content-Length framing.
+
+    Returns ``(payload_str_or_None_on_EOF, used_content_length_framing)``.
+    """
+    while True:
+        raw_line = stream.readline()
+        if not raw_line:
+            return None, False
+        line = raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, bytes) else raw_line
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.lower().startswith("content-length:"):
+            try:
+                length = int(stripped.split(":", 1)[1].strip())
+            except ValueError:
+                return "", True
+            # Consume remaining headers until blank line
+            while True:
+                hdr = stream.readline()
+                if not hdr:
+                    break
+                hstr = hdr.decode("utf-8", errors="replace") if isinstance(hdr, bytes) else hdr
+                if not hstr.strip():
+                    break
+            body = stream.read(length)
+            text = body.decode("utf-8", errors="replace") if isinstance(body, bytes) else body
+            return text, True
+        return stripped, False
+
+
+def _write_message(stream: Any, resp: Dict[str, Any], framed: bool) -> None:
+    encoded = json.dumps(resp, ensure_ascii=False).encode("utf-8")
+    if framed:
+        header = f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii")
+        if hasattr(stream, "buffer"):
+            stream.buffer.write(header + encoded)
+            stream.buffer.flush()
+        else:
+            stream.write((header + encoded).decode("utf-8"))
+            stream.flush()
+    else:
+        line = encoded + b"\n"
+        if hasattr(stream, "buffer"):
+            stream.buffer.write(line)
+            stream.buffer.flush()
+        else:
+            stream.write(line.decode("utf-8"))
+            stream.flush()
+
+
+def serve_stdio(in_stream: Any = None, out_stream: Any = None) -> int:
+    """Serve JSON-RPC 2.0 MCP requests over stdio until EOF."""
+    inp = in_stream if in_stream is not None else sys.stdin.buffer
+    outp = out_stream if out_stream is not None else sys.stdout
+    while True:
+        raw_payload, framed = _read_framed_or_line_message(inp)
+        if raw_payload is None:
+            break
+        if not raw_payload.strip():
+            continue
+        try:
+            msg = json.loads(raw_payload)
+        except json.JSONDecodeError as exc:
+            _write_message(
+                outp,
+                {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32700, "message": f"Parse error: {exc}"},
+                },
+                framed,
+            )
+            continue
+        if not isinstance(msg, dict):
+            _write_message(
+                outp,
+                {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32600, "message": "Invalid Request: expected JSON object"},
+                },
+                framed,
+            )
+            continue
+        resp = handle_jsonrpc_message(msg)
+        if resp is not None:
+            _write_message(outp, resp, framed)
+    return 0
+
+
+def run_self_test() -> int:
+    """Exercise initialize, tools/list, and tools/call over real stdio subprocess pipes."""
+    script_path = str(Path(__file__).resolve())
+    with tempfile.TemporaryDirectory(prefix="awnix-ext-mcp-selftest-") as td:
+        tmp = Path(td)
+        fake_home = tmp / "home"
+        fake_home.mkdir(parents=True, exist_ok=True)
+        scaffold_dir = tmp / "mcp-demo"
+
+        requests: List[Dict[str, Any]] = [
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "self-test", "version": "1.0"}},
+            },
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "ext_init",
+                    "arguments": {"id": "mcp-demo", "name": "MCP Demo", "runtime": "web-host", "out_dir": str(scaffold_dir)},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "ext_register",
+                    "arguments": {
+                        "manifest_path": str(scaffold_dir / "extension.json"),
+                        "verify": True,
+                        "live_smoke": False,
+                        "reload_hypr": False,
+                        "include_bundled": False,
+                        "home": str(fake_home),
+                    },
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"name": "ext_list", "arguments": {"user_only": True, "home": str(fake_home)}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {"name": "ext_inspect", "arguments": {"id": "mcp-demo", "home": str(fake_home)}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {"name": "ext_verify", "arguments": {"id": "mcp-demo", "live_smoke": False, "home": str(fake_home)}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "ext_remove",
+                    "arguments": {"id": "mcp-demo", "reload_hypr": False, "include_bundled": False, "home": str(fake_home)},
+                },
+            },
+        ]
+
+        stdin_blob = "".join(json.dumps(req) + "\n" for req in requests)
+        proc = subprocess.run(
+            [sys.executable, script_path],
+            input=stdin_blob,
+            capture_output=True,
+            text=True,
+            timeout=20.0,
+            check=False,
+        )
+        assert proc.returncode == 0, f"awnix-ext-mcp exited {proc.returncode}: {proc.stderr}"
+        responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+        by_id = {r["id"]: r for r in responses}
+        assert len(by_id) == 8, f"Expected 8 JSON-RPC responses, got {len(by_id)}"
+
+        # 1. initialize
+        init_res = by_id[1]["result"]
+        assert init_res["serverInfo"]["name"] == "awnix-ext-mcp"
+        assert "tools" in init_res["capabilities"]
+
+        # 2. tools/list
+        listed_names = [t["name"] for t in by_id[2]["result"]["tools"]]
+        assert listed_names == list(TOOL_NAMES) and len(listed_names) == 6
+
+        def _tool_payload(req_id: int) -> Dict[str, Any]:
+            res = by_id[req_id]["result"]
+            assert res["isError"] is False, f"Tool call id={req_id} returned error: {res}"
+            return json.loads(res["content"][0]["text"])
+
+        # 3-8. Full extension lifecycle over MCP stdio
+        p_init = _tool_payload(3)
+        assert p_init["ok"] is True and p_init["id"] == "mcp-demo"
+        p_reg = _tool_payload(4)
+        assert p_reg["ok"] is True and p_reg["rolled_back"] is False
+        p_list = _tool_payload(5)
+        assert p_list["ok"] is True and any(e["id"] == "mcp-demo" for e in p_list["extensions"])
+        p_insp = _tool_payload(6)
+        assert p_insp["ok"] is True and p_insp["source"] == "user" and p_insp["launch_argv"]
+        p_ver = _tool_payload(7)
+        assert p_ver["ok"] is True and p_ver["preflight"]["ok"] is True
+        p_rem = _tool_payload(8)
+        assert p_rem["ok"] is True and p_rem["removed_manifest"] is True
+
+    print(json.dumps({"ok": True, "tool": "awnix-ext-mcp", "tools": len(MCP_TOOLS), "checks": 8}, indent=2))
+    return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(prog="awnix-ext-mcp", description="AitherOS OS Extensions MCP Stdio Server")
+    parser.add_argument("--self-test", action="store_true", help="Run isolated JSON-RPC stdio self-test")
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.self_test:
+        return run_self_test()
+    return serve_stdio()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
