@@ -56,6 +56,7 @@ DESK_USER_APP_MARKERS = (
     "hearth",
     "canvas",
     "browser",
+    "popped out",
 )
 
 

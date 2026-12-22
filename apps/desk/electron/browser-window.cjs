@@ -4874,8 +4874,8 @@ function popOutTab(id) {
   const { BrowserWindow } = electron();
   const main = win.getBounds();
   const pop = new BrowserWindow({
-    width: 1000, height: 720, x: main.x + 60, y: main.y + 60, minWidth: 360, minHeight: 240,
-    title: view.webContents.getTitle() || "Aither", autoHideMenuBar: true, backgroundColor: "#0f1218",
+    width: 1200, height: 820, x: main.x + 60, y: main.y + 60, minWidth: 640, minHeight: 420,
+    title: `${view.webContents.getTitle() || "Aither"} \u2014 popped out`, autoHideMenuBar: true, backgroundColor: "#0f1218",
     webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
   });
   pop.loadURL("about:blank").catch(() => {});
