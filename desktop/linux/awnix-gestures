@@ -2,7 +2,8 @@
 """awnix-gestures -- Low-Latency Native Multi-Touch & Super-Layer Gesture Engine for awnix Hyprland.
 
   === STANDARD GESTURES (NO MODIFIER, ZERO DIAGONAL LANDMINES) ===
-  2F Scroll / Pinch / Swipe -> 100% Native in-app (never intercepted on normal move)
+  2F Scroll / Swipe         -> 100% Native in-app (never intercepted on normal move)
+  2F Pinch In / Out         -> Native in-app zoom, plus automatic Ctrl+= / Ctrl+- bridge for keyboard-zoom apps (Antigravity, VS Code, Cursor, Obsidian, Terminals, AitherShell)
   2F Hold (~280ms) + Drag   -> Grab & Smooth 60Hz Move Window (zero scroll bleed, auto-raises & floats in place)
   3F Left / Right           -> Native Hyprland 1:1 smooth workspace swipe
   3F Up                     -> Full Screen / Maximize active window (or hover MMO Bar to summon / recall docked app)
@@ -138,6 +139,57 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "drag_2f_gain": 1.35,
     "hold_3f_layer_scrub": True,         # Hold 3 fingers briefly then slide Up/Down to scrub window layers forward/backward
     "allow_diagonals": False,            # False eliminates accidental diagonal fires during 3F/4F swipes
+    "pinch_2f_zoom": True,               # Bridge 2F touchpad pinch -> Ctrl+= / Ctrl+- for keyboard-zoom-only apps (Antigravity, VS Code, Terminals, etc.)
+    "pinch_2f_zoom_step": 1.15,          # Multiplicative scale ratio per zoom step (out >= 1.15, in <= 1/1.15)
+    "pinch_2f_zoom_min_interval_s": 0.08,
+    "pinch_2f_zoom_mode": "allowlist",   # "allowlist" (safe default: only non-native-pinch apps) | "all_except_native"
+    "pinch_2f_zoom_classes": [
+        "antigravity",
+        "code",
+        "code-oss",
+        "vscodium",
+        "code-url-handler",
+        "cursor",
+        "windsurf",
+        "zed",
+        "dev.zed.zed",
+        "jetbrains-",
+        "obsidian",
+        "notion",
+        "discord",
+        "vesktop",
+        "slack",
+        "spotify",
+        "element",
+        "signal",
+        "kitty",
+        "ghostty",
+        "com.mitchellh.ghostty",
+        "alacritty",
+        "org.wezfurlong.wezterm",
+        "foot",
+        "konsole",
+        "org.gnome.console",
+    ],
+    "pinch_2f_zoom_exclude_classes": [
+        "chromium",
+        "chromium-browser",
+        "google-chrome",
+        "firefox",
+        "librewolf",
+        "zen",
+        "brave-browser",
+        "chuzz",
+        "blender",
+        "gimp",
+        "inkscape",
+        "krita",
+        "org.gnome.loupe",
+        "eog",
+        "evince",
+        "okular",
+        "chrome-127.0.0.1__capture-studio-default",
+    ],
     "pinch_3f_resize": True,
     "pinch_3f_snap_max_scale": 1.55,
     "pinch_3f_min_delta_r": 42.0,
@@ -1020,6 +1072,158 @@ def _should_libinput_pinch_resize(fingers: int) -> bool:
     if fingers == 3 and _EVDEV_MT_ACTIVE:
         return False
     return _should_pinch_resize(fingers)
+
+
+def _class_matches_pattern(cls_lower: str, pat_lower: str) -> bool:
+    """Match a Hyprland window class against a config pattern without loose substring false positives."""
+    if not cls_lower or not pat_lower:
+        return False
+    if cls_lower == pat_lower:
+        return True
+    if pat_lower.endswith("-"):
+        return cls_lower.startswith(pat_lower)
+    # Match dot-separated reverse-DNS app_ids like com.mitchellh.ghostty -> ghostty
+    if "." in cls_lower and cls_lower.rsplit(".", 1)[-1] == pat_lower:
+        return True
+    return False
+
+
+def should_pinch_2f_zoom(client: dict[str, Any] | None, cfg: dict[str, Any] | None = None) -> bool:
+    """Return True when 2-finger pinch on *client* should be bridged to Ctrl+= / Ctrl+- zoom shortcuts."""
+    c = cfg if cfg is not None else load_config()
+    if not bool(c.get("pinch_2f_zoom", True)):
+        return False
+    if not isinstance(client, dict) or not str(client.get("address") or "").strip():
+        return False
+    if _is_pinch_ignored_client(client):
+        return False
+
+    cls = str(client.get("class") or "").strip().lower()
+    icls = str(client.get("initialClass") or "").strip().lower()
+    title = str(client.get("title") or "").strip().lower()
+
+    excludes = [str(x).strip().lower() for x in (c.get("pinch_2f_zoom_exclude_classes") or []) if str(x).strip()]
+    for pat in excludes:
+        if _class_matches_pattern(cls, pat) or _class_matches_pattern(icls, pat):
+            return False
+    # Never double-zoom Chromium PWA / web-app windows or native browsers
+    if cls.startswith("chrome-") and "capture-studio" in cls:
+        return False
+
+    # Desk Electron host serves multiple apps: AitherBrowser has native webview pinch-zoom,
+    # whereas AitherShell / Terminal uses keyboard Ctrl+= / Ctrl+- zoom.
+    if cls == "desk" or icls == "desk":
+        if "aitherbrowser" in title:
+            return False
+        if "aithershell" in title or "terminal" in title:
+            return True
+        return str(c.get("pinch_2f_zoom_mode", "allowlist")).strip().lower() == "all_except_native"
+
+    mode = str(c.get("pinch_2f_zoom_mode", "allowlist")).strip().lower()
+    if mode == "all_except_native":
+        return True
+
+    allows = [str(x).strip().lower() for x in (c.get("pinch_2f_zoom_classes") or []) if str(x).strip()]
+    for pat in allows:
+        if _class_matches_pattern(cls, pat) or _class_matches_pattern(icls, pat):
+            return True
+    return False
+
+
+def _dispatch_pinch_zoom_shortcut(addr: str, direction: int) -> None:
+    """Send Ctrl+= (zoom in, direction > 0) or Ctrl+- (zoom out, direction < 0) to *addr* via Hyprland."""
+    key = "equal" if direction > 0 else "minus"
+    hypr_dispatch("sendshortcut", f"CTRL, {key}, address:{addr}")
+
+
+class Pinch2FZoomer:
+    """Smooth live 2-finger pinch -> Ctrl+= / Ctrl+- zoom bridge for keyboard-zoom-only apps."""
+
+    def __init__(
+        self,
+        *,
+        dispatch_fn: Any = None,
+        resolve_fn: Any = None,
+        cfg_fn: Any = None,
+        osd_fn: Any = None,
+    ) -> None:
+        self._dispatch_fn = dispatch_fn
+        self._resolve_fn = resolve_fn
+        self._cfg_fn = cfg_fn
+        self._osd_fn = osd_fn
+        self.reset()
+
+    def reset(self) -> None:
+        self.active: bool = False
+        self.addr: str = ""
+        self.cls: str = ""
+        self.title: str = ""
+        self.anchor_scale: float = 1.0
+        self.step_ratio: float = 1.15
+        self.min_interval_s: float = 0.08
+        self.last_step_ts: float = 0.0
+        self.last_osd_ts: float = 0.0
+        self.steps_fired: int = 0
+
+    def begin(self, target: dict[str, Any] | None = None) -> bool:
+        self.reset()
+        cfg = self._cfg_fn() if self._cfg_fn is not None else load_config()
+        win = target
+        if win is None:
+            resolver = self._resolve_fn or (lambda: _resolve_active_user_window(prefer_cursor=True))
+            win = resolver()
+        if not should_pinch_2f_zoom(win, cfg):
+            return False
+        assert isinstance(win, dict)
+        self.active = True
+        self.addr = str(win.get("address") or "")
+        self.cls = str(win.get("class") or "")
+        self.title = str(win.get("title") or "")
+        self.anchor_scale = 1.0
+        self.step_ratio = max(1.05, min(2.0, float(cfg.get("pinch_2f_zoom_step", 1.15))))
+        self.min_interval_s = max(0.02, min(0.5, float(cfg.get("pinch_2f_zoom_min_interval_s", 0.08))))
+        return True
+
+    def update(self, scale: float, *, now: float | None = None) -> int:
+        """Process a live 2F pinch scale update; returns +1 (zoom in), -1 (zoom out), or 0."""
+        if not self.active or not self.addr:
+            return 0
+        s = float(scale)
+        if s <= 0.05 or self.anchor_scale <= 0.05:
+            return 0
+        ts = time.monotonic() if now is None else float(now)
+        if self.last_step_ts > 0.0 and (ts - self.last_step_ts) < self.min_interval_s:
+            return 0
+
+        ratio = s / self.anchor_scale
+        direction = 0
+        if ratio >= self.step_ratio:
+            direction = 1
+        elif ratio <= (1.0 / self.step_ratio):
+            direction = -1
+        if direction == 0:
+            return 0
+
+        self.anchor_scale = s
+        self.last_step_ts = ts
+        self.steps_fired += 1
+        fn = self._dispatch_fn or _dispatch_pinch_zoom_shortcut
+        fn(self.addr, direction)
+        if (ts - self.last_osd_ts) >= 0.35:
+            self.last_osd_ts = ts
+            osd = self._osd_fn or _osd
+            osd("🔍 Zoom +" if direction > 0 else "🔍 Zoom −")
+        return direction
+
+    def end(self, *, cancelled: bool = False) -> int:
+        steps = self.steps_fired
+        if self.active and steps > 0:
+            print(
+                f"[gesture] pinch_2f_zoom end addr={self.addr} cls={self.cls!r} steps={steps} cancelled={cancelled}",
+                flush=True,
+            )
+        self.reset()
+        return steps
 
 
 def classify_pinch_axis(drx: float, dry: float, ratio: float = 1.9) -> str:
@@ -3729,7 +3933,9 @@ def main() -> int:
     pinch_scale = 1.0
     pinch_angle = 0.0
     pinch_resizing = False
+    pinch_2f_zooming = False
     pinch_resizer = PinchResizer()
+    pinch_2f_zoomer = Pinch2FZoomer()
     swipe_minimizer = SwipeDownMinimizer()
     swipe_closer = SwipeDownCloser()
     hold_fingers = 0
@@ -3932,7 +4138,14 @@ def main() -> int:
             pinch_scale = 1.0
             pinch_angle = 0.0
             pinch_resizing = _should_libinput_pinch_resize(pinch_fingers) and not _is_mt_pinch_suppressed() and not _is_2f_drag_active()
-            print(f"[gesture] pinch_begin {pinch_fingers}F resizing={pinch_resizing}", flush=True)
+            pinch_2f_zooming = (
+                pinch_fingers == 2
+                and not _is_mt_pinch_suppressed()
+                and not _is_2f_drag_active()
+                and not _is_super_held()
+                and pinch_2f_zoomer.begin()
+            )
+            print(f"[gesture] pinch_begin {pinch_fingers}F resizing={pinch_resizing} zoom2f={pinch_2f_zooming}", flush=True)
             if pinch_resizing:
                 pinch_resizer.begin()
             continue
@@ -3944,6 +4157,8 @@ def main() -> int:
             pinch_angle += float(m.group(3))
             if pinch_resizing and not _is_mt_pinch_suppressed():
                 pinch_resizer.update(pinch_scale, pinch_angle)
+            elif pinch_2f_zooming and pinch_fingers == 2 and not _is_2f_drag_active():
+                pinch_2f_zoomer.update(pinch_scale)
             continue
 
         m = PINCH_UPDATE_SIMPLE_RE.search(line)
@@ -3952,6 +4167,8 @@ def main() -> int:
             pinch_scale = float(m.group(2))
             if pinch_resizing and not _is_mt_pinch_suppressed():
                 pinch_resizer.update(pinch_scale, pinch_angle)
+            elif pinch_2f_zooming and pinch_fingers == 2 and not _is_2f_drag_active():
+                pinch_2f_zoomer.update(pinch_scale)
             continue
 
         m = PINCH_END_RE.search(line)
@@ -3959,6 +4176,10 @@ def main() -> int:
             cancelled = bool(m.group(2))
             now = time.monotonic()
             print(f"[gesture] pinch_end {pinch_fingers}F scale={pinch_scale:.2f} angle={pinch_angle:.1f} cancelled={cancelled}", flush=True)
+            if pinch_2f_zooming:
+                pinch_2f_zoomer.end(cancelled=cancelled)
+            else:
+                pinch_2f_zoomer.reset()
             if _is_mt_pinch_suppressed() or _is_2f_drag_active():
                 pinch_resizer.reset()
             else:
@@ -3973,6 +4194,7 @@ def main() -> int:
             pinch_scale = 1.0
             pinch_angle = 0.0
             pinch_resizing = False
+            pinch_2f_zooming = False
             continue
 
         m = HOLD_BEGIN_RE.search(line)
