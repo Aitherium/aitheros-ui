@@ -1442,8 +1442,8 @@ def rolodex_cmd_for_item(item: Dict[str, Any]) -> str:
         "studio": _open_web_cmd("http://127.0.0.1:9446/studio"),
         "image-studio": _open_web_cmd("http://127.0.0.1:9446/studio"),
         "ide": "antigravity" if shutil.which("antigravity") or (_bin / "antigravity").exists() else _open_web_cmd("https://aitherium.com/?app=ide"),
-        "terminal": "foot --app-id=awnix-awsh --title=awsh -e $HOME/.local/bin/awsh",
-        "aither-tui": f"foot --app-id=awnix-aither-tui --title='Aither TUI' -e {shlex.quote(str(_bin / 'aither-tui'))}" if (_bin / "aither-tui").exists() else "foot --app-id=awnix-aither-tui --title='Aither TUI' -e aither-tui",
+        "terminal": "~/.local/bin/awdesk terminal --awsh",
+        "aither-tui": "~/.local/bin/awdesk terminal --awsh",
         "swarm": _open_web_cmd("http://127.0.0.1:9446/swarm"),
         "fusion-center": _open_web_cmd("http://127.0.0.1:9446/fusion"),
         "ops-board": _open_web_cmd("http://127.0.0.1:9446/ops"),
@@ -3798,7 +3798,7 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
             chip.add_css_class("obsidian-chip" if mode == "all" else "obsidian-chip-active")
             if mode in ("command", "ask", "spirit"):
                 prompt_hint = {
-                    "command": f"Run `{term or '...'}` in foot terminal",
+                    "command": f"Run `{term or '...'}` in AitherShell",
                     "ask": f"Ask local model: {term or '...'}",
                     "spirit": f"Send to Spirit / awsh: {term or '...'}",
                 }[mode]
@@ -3987,10 +3987,10 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
                 if not term:
                     return
                 if mode == "command":
-                    run_item({"dispatch": "exec", "cmd": f"foot -e awnix-desktop-run {shlex.quote(term)}"})
+                    run_item({"dispatch": "exec", "cmd": f"~/.local/bin/awdesk terminal --cmd {shlex.quote(term)}"})
                     _dismiss()
                 elif mode == "spirit":
-                    run_item({"dispatch": "exec", "cmd": f"foot --app-id=awnix-awsh --title=awsh -e $HOME/.local/bin/awsh {shlex.quote(term)}"})
+                    run_item({"dispatch": "exec", "cmd": f"~/.local/bin/awdesk terminal --awsh --cmd {shlex.quote(term)}"})
                     _dismiss()
                 elif mode == "ask":
                     output_lbl.set_text("Asking local model…")
