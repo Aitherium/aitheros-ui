@@ -118,11 +118,17 @@ SWIPE_DOWN_COMMIT_DIST: float = 50.0
 SWIPE_DOWN_FLICK_MIN_DIST: float = 46.0
 SWIPE_DOWN_FLICK_PEAK_VY: float = 16.0
 SWIPE_DOWN_FLICK_END_VY: float = 6.0
+SWIPE_CLOSE_ENGAGE_DY: float = 10.0
+SWIPE_CLOSE_COMMIT_DIST: float = 40.0
+SWIPE_CLOSE_FLICK_MIN_DIST: float = 28.0
+SWIPE_CLOSE_FLICK_PEAK_VY: float = 12.0
+SWIPE_CLOSE_FLICK_END_VY: float = 4.0
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "swipe_min_dist": 38.0,
     "swipe_3f_fallback_min_dist": 68.0,
     "swipe_3f_down_commit_dist": 50.0,
+    "super_3f_down_close_commit_dist": 40.0,
     "swipe_3f_up": "fullscreen-isolate", # "fullscreen-isolate" | "maximize" | "overview"
     "swipe_4f_ud_mode": "stage_layers",  # "stage_layers" (4F Up/Down cycles Stage Manager & layers forward/back) | "legacy" (Mission Control / toggle Stage)
     "swipe_4f_lr_mode": "carry",         # "carry" (carry active app prev/next desktop) | "layers" (cycle window layers & Stage)
@@ -147,6 +153,7 @@ PINCH_IGNORED_CLASSES = {
     "chrome-127.0.0.1__embed_taskbar-Default",
     "chrome-hlmfknhcfhjjngckfpacgleffckpmphe__sidepanel.html-Default",
     "chrome-app.aitherium.com__embed_taskbar-Default",
+    "chrome-app.aitherium.com__api_auth_local-handoff-Default",
     "awnix-radial",
     "awnix-draw-type",
     "awnix-stage",
@@ -187,9 +194,17 @@ def _is_pinch_ignored_client(c: dict[str, Any] | None) -> bool:
     if not isinstance(c, dict):
         return True
     cls = str(c.get("class") or "")
-    if cls.lower() == "desk":
+    low_cls = cls.lower()
+    if low_cls == "desk":
         return _is_desk_chrome_window(c)
-    return cls in PINCH_IGNORED_CLASSES or cls.startswith("com.aitherium.awnix.osd")
+    if cls in PINCH_IGNORED_CLASSES or cls.startswith("com.aitherium.awnix.osd"):
+        return True
+    if "__embed_taskbar" in low_cls or "__copilot_sidepanel" in low_cls:
+        return True
+    title_low = str(c.get("title") or "").strip().lower()
+    if low_cls.startswith("chrome-") and title_low in ("aither taskbar", "aither taskbar · open"):
+        return True
+    return False
 
 _CFG_CACHE: dict[str, Any] = dict(DEFAULT_CONFIG)
 _CFG_MTIME: float = -1.0
@@ -768,6 +783,30 @@ def _resolve_active_user_window(*, prefer_cursor: bool = True) -> dict[str, Any]
     if not cands:
         return None
     cands.sort(key=lambda c: int(c.get("focusHistoryID") if c.get("focusHistoryID") is not None else 999))
+    return cands[0]
+
+
+def _resolve_user_window_on_workspace(ws_id: int) -> dict[str, Any] | None:
+    """Return the topmost real user window on a specific numbered workspace (fallback after native workspace_swipe drift)."""
+    if int(ws_id or 0) <= 0:
+        return None
+    clients = _hypr_json(["clients"]) or []
+    cands = [
+        c for c in clients
+        if isinstance(c, dict)
+        and int((c.get("workspace") or {}).get("id") or 0) == int(ws_id)
+        and c.get("mapped", True)
+        and not c.get("pinned")
+        and not _is_pinch_ignored_client(c)
+    ]
+    if not cands:
+        return None
+    cands.sort(
+        key=lambda c: (
+            0 if c.get("floating") else 1,
+            int(c.get("focusHistoryID") if c.get("focusHistoryID") is not None else 999),
+        )
+    )
     return cands[0]
 
 
@@ -1415,6 +1454,28 @@ class SwipeDownMinimizer:
         _touch_layout_self()
         _hypr_batch(restore_cmds)
 
+    def steal_engaged_state(self) -> dict[str, Any] | None:
+        """Atomically detach an in-flight minimize drag (e.g. when Super arrives 20-50ms late) so SwipeDownCloser can take over."""
+        with self._lock:
+            if not self.engaged:
+                self.reset()
+                return None
+            state = {
+                "addr": self.addr,
+                "orig_rect": self.orig_rect,
+                "cur_rect": self.cur_rect,
+                "cur_alpha": self.cur_alpha,
+                "was_floating": self.was_floating,
+                "fullscreen_only": self.fullscreen_only,
+                "work": self.work,
+                "dy": self.dy,
+                "max_dy": self.max_dy,
+                "peak_vy": self.peak_vy,
+                "last_vy": self.last_vy,
+            }
+            self.reset()
+            return state
+
     def end(self, cancelled: bool = False) -> bool:
         with self._lock:
             if not self.engaged:
@@ -1447,6 +1508,393 @@ class SwipeDownMinimizer:
             self._animate_glide_minimize(addr, cur_rect, orig_rect, work, cur_alpha, was_floating=was_floating)
         else:
             self._animate_spring_back(addr, cur_rect, orig_rect, cur_alpha, was_floating)
+        return True
+
+
+def plan_swipe_close_frame(
+    orig_rect: tuple[int, int, int, int],
+    work_area: tuple[int, int, int, int],
+    dy: float,
+    *,
+    engage_dy: float = SWIPE_CLOSE_ENGAGE_DY,
+    commit_dist: float = SWIPE_CLOSE_COMMIT_DIST,
+) -> tuple[int, int, int, int, float, float]:
+    """Compute live implode-toward-center preview geometry + opacity for Super + 3F Down close."""
+    ox, oy, ow, oh = orig_rect
+    wx, wy, ww, wh = work_area
+    eff_dy = max(0.0, float(dy) - float(engage_dy))
+    denom = max(18.0, float(commit_dist) - float(engage_dy))
+    progress = max(0.0, min(1.5, eff_dy / denom))
+
+    if progress < 1.0:
+        eased = progress ** 1.15
+        scale = 1.0 - 0.22 * eased
+        alpha = 1.0 - 0.52 * eased
+    else:
+        over = min(0.50, progress - 1.0)
+        scale = max(0.60, 0.78 - 0.30 * over)
+        alpha = max(0.24, 0.48 - 0.42 * over)
+
+    new_w = max(280, int(round(ow * scale)))
+    new_h = max(180, int(round(oh * scale)))
+    cx = ox + ow / 2.0
+    cy = oy + oh / 2.0 + min(36.0, 26.0 * min(1.25, progress))
+    new_x = max(wx + 2, min(wx + ww - new_w - 2, int(round(cx - new_w / 2.0))))
+    new_y = max(wy + 2, min(wy + wh - new_h - 2, int(round(cy - new_h / 2.0))))
+    return (new_x, new_y, new_w, new_h, round(alpha, 3), round(progress, 3))
+
+
+def should_commit_swipe_close(
+    dy: float,
+    peak_vy: float,
+    last_vy: float,
+    *,
+    cancelled: bool = False,
+    commit_dist: float = SWIPE_CLOSE_COMMIT_DIST,
+    flick_min_dist: float = SWIPE_CLOSE_FLICK_MIN_DIST,
+) -> bool:
+    """Commit gate for Super + 3F Down close: snappy on deliberate pull/flick, abortable by pulling back up."""
+    if cancelled:
+        return False
+    if float(last_vy) < -1.5:
+        return False
+    if float(dy) >= float(commit_dist):
+        return True
+    if (
+        float(dy) >= float(flick_min_dist)
+        and float(peak_vy) >= SWIPE_CLOSE_FLICK_PEAK_VY
+        and float(last_vy) >= SWIPE_CLOSE_FLICK_END_VY
+    ):
+        return True
+    return False
+
+
+class SwipeDownCloser:
+    """Live 60Hz animated Super + 3-finger downward drag-to-close controller.
+
+    - Visually scales the targeted window inward and fades opacity in real time so you
+      know immediately that Super registered and which app will close.
+    - Pulling back up before releasing springs cleanly back to exact original rect/tiling.
+    - Releasing past threshold implodes and dispatches targeted ``closewindow address:<addr>``,
+      and restores the window automatically if the app stays open on a "Save changes?" modal.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.reset()
+
+    def reset(self) -> None:
+        self.tracking = False
+        self.engaged = False
+        self.rejected = False
+        self.fullscreen_only = False
+        self.ws_before = 0
+        self.addr = ""
+        self.target: dict[str, Any] | None = None
+        self.title = "Window"
+        self.orig_rect = (0, 0, 0, 0)
+        self.cur_rect = (0, 0, 0, 0)
+        self.cur_alpha = 1.0
+        self.was_floating = False
+        self.work = (8, 40, 1904, 1092)
+        self.dy = 0.0
+        self.max_dy = 0.0
+        self.peak_vy = 0.0
+        self.last_vy = 0.0
+        self.last_apply = 0.0
+        self.commit_notified = False
+        self.commit_dist = SWIPE_CLOSE_COMMIT_DIST
+
+    def begin(self, *, ws_before: int = 0) -> None:
+        with self._lock:
+            self.reset()
+            self.tracking = True
+            self.ws_before = int(ws_before or 0)
+            cfg = load_config()
+            self.commit_dist = float(cfg.get("super_3f_down_close_commit_dist", SWIPE_CLOSE_COMMIT_DIST))
+
+    def adopt_from_minimizer(self, state: dict[str, Any], *, ws_before: int = 0) -> bool:
+        """Seamlessly hand off an already-engaged 3F minimize drag when Super registers mid-swipe."""
+        with self._lock:
+            self.reset()
+            addr = str(state.get("addr") or "").strip()
+            fs_only = bool(state.get("fullscreen_only"))
+            if not addr and not fs_only:
+                return False
+            self.tracking = True
+            self.ws_before = int(ws_before or 0)
+            cfg = load_config()
+            self.commit_dist = float(cfg.get("super_3f_down_close_commit_dist", SWIPE_CLOSE_COMMIT_DIST))
+            win = None
+            if addr:
+                for c in (_hypr_json(["clients"]) or []):
+                    if isinstance(c, dict) and str(c.get("address") or "") == addr:
+                        win = c
+                        break
+            if win is None:
+                win = _resolve_active_user_window(prefer_cursor=True) or (
+                    _resolve_user_window_on_workspace(self.ws_before) if self.ws_before > 0 else None
+                )
+            if not win or not win.get("address") or _is_pinch_ignored_client(win) or win.get("pinned"):
+                return False
+            self.target = dict(win)
+            self.addr = str(win["address"])
+            self.title = _short_win_title(win)
+            self.fullscreen_only = fs_only or _is_win_fullscreen(win)
+            self.orig_rect = tuple(state.get("orig_rect") or (0, 0, 0, 0))
+            self.cur_rect = tuple(state.get("cur_rect") or self.orig_rect)
+            self.cur_alpha = float(state.get("cur_alpha", 1.0))
+            self.was_floating = bool(state.get("was_floating", False))
+            self.work = tuple(state.get("work") or _work_area())
+            self.dy = float(state.get("dy", 0.0))
+            self.max_dy = float(state.get("max_dy", self.dy))
+            self.peak_vy = float(state.get("peak_vy", 0.0))
+            self.last_vy = float(state.get("last_vy", 0.0))
+            self.engaged = True
+            _osd(f"✕ Pull down to close {self.title}")
+            return True
+
+    def _engage(self) -> bool:
+        win = _resolve_active_user_window(prefer_cursor=True)
+        if not win and self.ws_before > 0:
+            win = _resolve_user_window_on_workspace(self.ws_before)
+        if not isinstance(win, dict) or not win.get("address") or _is_pinch_ignored_client(win) or win.get("pinned"):
+            self.rejected = True
+            return False
+        ws_name = str((win.get("workspace") or {}).get("name") or "")
+        if ws_name.startswith("special:"):
+            self.rejected = True
+            return False
+        self.target = dict(win)
+        self.addr = str(win["address"])
+        self.title = _short_win_title(win)
+        self.cur_alpha = 1.0
+        self.was_floating = bool(win.get("floating"))
+        self.work = _work_area()
+        if _is_win_fullscreen(win):
+            self.fullscreen_only = True
+            self.engaged = True
+            _osd(f"✕ Pull down to close {self.title}")
+            return True
+        sz = win.get("size") or [0, 0]
+        at = win.get("at") or [0, 0]
+        ow, oh = int(sz[0] or 0), int(sz[1] or 0)
+        ox, oy = int(at[0] or 0), int(at[1] or 0)
+        if ow < 80 or oh < 60:
+            self.rejected = True
+            return False
+        self.orig_rect = (ox, oy, ow, oh)
+        self.cur_rect = self.orig_rect
+        self.engaged = True
+
+        if not self.was_floating:
+            _touch_layout_self()
+            _hypr_batch([f"dispatch setfloating address:{self.addr}"])
+            time.sleep(0.022)
+            _hypr_batch([
+                f"dispatch resizewindowpixel exact {ow} {oh},address:{self.addr}",
+                f"dispatch movewindowpixel exact {ox} {oy},address:{self.addr}",
+                f"dispatch alterzorder top,address:{self.addr}",
+            ])
+        _osd(f"✕ Pull down to close {self.title}")
+        return True
+
+    def update(self, dx: float, dy: float, step_dy: float) -> bool:
+        with self._lock:
+            if not self.tracking or self.rejected:
+                return False
+            self.dy = float(dy)
+            if self.dy > self.max_dy:
+                self.max_dy = self.dy
+            self.last_vy = float(step_dy)
+            if float(step_dy) > self.peak_vy:
+                self.peak_vy = float(step_dy)
+
+            if not self.engaged:
+                if abs(dx) >= 28.0 and abs(dx) > max(1.0, abs(dy)) * 1.30:
+                    self.rejected = True
+                    return False
+                if dy < -14.0:
+                    self.rejected = True
+                    return False
+                if dy < SWIPE_CLOSE_ENGAGE_DY or dy <= abs(dx) * 0.80:
+                    return False
+                if not self._engage():
+                    return False
+
+            now = time.monotonic()
+            if (now - self.last_apply) < 0.016:
+                return True
+            self.last_apply = now
+
+            if self.fullscreen_only:
+                eff_dy = max(0.0, self.dy - SWIPE_CLOSE_ENGAGE_DY)
+                prog = max(0.0, min(1.5, eff_dy / max(18.0, self.commit_dist - SWIPE_CLOSE_ENGAGE_DY)))
+                alpha = max(0.28, round(1.0 - 0.58 * min(1.25, prog), 3))
+                self.cur_alpha = alpha
+                _touch_layout_self()
+                _hypr_batch([f"dispatch setprop address:{self.addr} alpha {alpha:.2f} lock"])
+                if prog >= 1.0 and not self.commit_notified:
+                    self.commit_notified = True
+                    _osd(f"✕ Release to close {self.title}")
+                return True
+
+            nx, ny, nw, nh, alpha, prog = plan_swipe_close_frame(
+                self.orig_rect, self.work, self.dy, commit_dist=self.commit_dist
+            )
+            self.cur_rect = (nx, ny, nw, nh)
+            self.cur_alpha = alpha
+            _touch_layout_self()
+            _hypr_batch([
+                f"dispatch resizewindowpixel exact {nw} {nh},address:{self.addr}",
+                f"dispatch movewindowpixel exact {nx} {ny},address:{self.addr}",
+                f"dispatch setprop address:{self.addr} alpha {alpha:.2f} lock",
+            ])
+            if prog >= 1.0 and not self.commit_notified:
+                self.commit_notified = True
+                _osd(f"✕ Release to close {self.title}")
+            return True
+
+    def _restore_window(
+        self,
+        addr: str,
+        orig_rect: tuple[int, int, int, int],
+        was_floating: bool,
+        fullscreen_only: bool,
+    ) -> None:
+        if not addr:
+            return
+        cmds = [f"dispatch setprop address:{addr} alpha 1.00 lock"]
+        if not fullscreen_only:
+            ox, oy, ow, oh = orig_rect
+            if was_floating and ow >= 80 and oh >= 60:
+                cmds.append(f"dispatch resizewindowpixel exact {ow} {oh},address:{addr}")
+                cmds.append(f"dispatch movewindowpixel exact {ox} {oy},address:{addr}")
+            elif not was_floating:
+                cmds.append(f"dispatch settiled address:{addr}")
+        cmds.append(f"dispatch focuswindow address:{addr}")
+        _touch_layout_self()
+        _hypr_batch(cmds)
+
+    def _animate_spring_back(
+        self,
+        addr: str,
+        cur_rect: tuple[int, int, int, int],
+        orig_rect: tuple[int, int, int, int],
+        cur_alpha: float,
+        was_floating: bool,
+        fullscreen_only: bool,
+    ) -> None:
+        if not addr:
+            return
+        if not fullscreen_only:
+            sx, sy, sw, sh = cur_rect
+            ox, oy, ow, oh = orig_rect
+            sa = cur_alpha
+            steps = 6
+            for i in range(1, steps + 1):
+                t = i / steps
+                e = 1.0 - (1.0 - t) ** 3
+                cx = int(round(sx + (ox - sx) * e))
+                cy = int(round(sy + (oy - sy) * e))
+                cw = int(round(sw + (ow - sw) * e))
+                ch = int(round(sh + (oh - sh) * e))
+                ca = sa + (1.0 - sa) * e
+                _touch_layout_self()
+                _hypr_batch([
+                    f"dispatch resizewindowpixel exact {cw} {ch},address:{addr}",
+                    f"dispatch movewindowpixel exact {cx} {cy},address:{addr}",
+                    f"dispatch setprop address:{addr} alpha {ca:.2f} lock",
+                ])
+                time.sleep(0.014)
+        self._restore_window(addr, orig_rect, was_floating, fullscreen_only)
+        _osd("↩ Close cancelled")
+
+    def _schedule_still_open_recovery(
+        self,
+        addr: str,
+        orig_rect: tuple[int, int, int, int],
+        was_floating: bool,
+        fullscreen_only: bool,
+    ) -> None:
+        """If the app stayed open (e.g. 'Save unsaved changes?' dialog), restore full size & opacity."""
+        def _check() -> None:
+            time.sleep(0.24)
+            clients = _hypr_json(["clients"]) or []
+            if any(isinstance(c, dict) and str(c.get("address") or "") == addr for c in clients):
+                print(f"[gesture] close_target still_open addr={addr} restoring_geometry", flush=True)
+                self._restore_window(addr, orig_rect, was_floating, fullscreen_only)
+        threading.Thread(target=_check, daemon=True).start()
+
+    def _animate_implode_close(
+        self,
+        target: dict[str, Any],
+        cur_rect: tuple[int, int, int, int],
+        orig_rect: tuple[int, int, int, int],
+        cur_alpha: float,
+        was_floating: bool,
+        fullscreen_only: bool,
+    ) -> None:
+        addr = str(target.get("address") or "")
+        if not addr:
+            return
+        if not fullscreen_only:
+            sx, sy, sw, sh = cur_rect
+            tw = max(220, int(round(orig_rect[2] * 0.56)))
+            th = max(140, int(round(orig_rect[3] * 0.56)))
+            tx = int(round(sx + (sw - tw) / 2.0))
+            ty = int(round(sy + (sh - th) / 2.0))
+            sa = cur_alpha
+            steps = 4
+            for i in range(1, steps + 1):
+                t = i / steps
+                e = t * t
+                cx = int(round(sx + (tx - sx) * e))
+                cy = int(round(sy + (ty - sy) * e))
+                cw = int(round(sw + (tw - sw) * e))
+                ch = int(round(sh + (th - sh) * e))
+                ca = max(0.12, sa + (0.12 - sa) * e)
+                _touch_layout_self()
+                _hypr_batch([
+                    f"dispatch resizewindowpixel exact {cw} {ch},address:{addr}",
+                    f"dispatch movewindowpixel exact {cx} {cy},address:{addr}",
+                    f"dispatch setprop address:{addr} alpha {ca:.2f} lock",
+                ])
+                time.sleep(0.012)
+        else:
+            _touch_layout_self()
+            _hypr_batch([f"dispatch setprop address:{addr} alpha 0.18 lock"])
+
+        _close_target_user_window(target=target)
+        self._schedule_still_open_recovery(addr, orig_rect, was_floating, fullscreen_only)
+
+    def end(self, cancelled: bool = False) -> bool:
+        with self._lock:
+            if not self.engaged:
+                self.reset()
+                return False
+            rebound_dy = self.max_dy - self.dy
+            effective_last_vy = self.last_vy if (rebound_dy >= 10.0 or self.last_vy >= 0.0) else 0.0
+            commit = should_commit_swipe_close(
+                self.dy,
+                self.peak_vy,
+                effective_last_vy,
+                cancelled=cancelled,
+                commit_dist=self.commit_dist,
+            )
+            fs_only = self.fullscreen_only
+            addr = self.addr
+            target = dict(self.target) if isinstance(self.target, dict) else {"address": addr, "title": self.title}
+            cur_rect = self.cur_rect
+            orig_rect = self.orig_rect
+            cur_alpha = self.cur_alpha
+            was_floating = self.was_floating
+            self.reset()
+
+        if commit:
+            self._animate_implode_close(target, cur_rect, orig_rect, cur_alpha, was_floating, fs_only)
+        else:
+            self._animate_spring_back(addr, cur_rect, orig_rect, cur_alpha, was_floating, fs_only)
         return True
 
 
@@ -2339,14 +2787,18 @@ def _scrubber_is_visible() -> bool:
     return bool(res and res.get("visible"))
 
 
-def _carry_target_window_workspace(delta: int, *, source: str = "4F") -> bool:
+def _carry_target_window_workspace(delta: int, *, source: str = "4F", ws_before: int = 0) -> bool:
     """Move the hovered/focused real user window to the next (+1) or previous (-1) numbered desktop.
 
     Explicitly targets ``address:<addr>`` so ``follow_mouse=2`` and unfocused overlays never cause
-    a silent no-op or move Desk/shell chrome; clamps cleanly at Desktop 1.
+    a silent no-op or move Desk/shell chrome; clamps cleanly at Desktop 1. If Hyprland's native
+    3F workspace_swipe already shifted onto an empty desktop while Super was held, falls back to
+    ``ws_before`` so the intended app still moves cleanly.
     """
     step = 1 if int(delta) >= 0 else -1
     target = _resolve_active_user_window(prefer_cursor=True)
+    if target is None and int(ws_before or 0) > 0:
+        target = _resolve_user_window_on_workspace(int(ws_before))
     if isinstance(target, dict) and target.get("address"):
         addr = str(target["address"])
         aw_ws = _hypr_json(["activeworkspace"]) or {}
@@ -2375,22 +2827,41 @@ def _carry_target_window_workspace(delta: int, *, source: str = "4F") -> bool:
     return True
 
 
-def _close_target_user_window() -> bool:
+def _close_target_user_window(target: dict[str, Any] | None = None, *, ws_before: int = 0) -> bool:
     """Safely close the topmost real user window under cursor (or focused active window).
 
     Uses targeted ``closewindow address:<addr>`` on a validated non-overlay user window so
-    desktop panels, Desk companion, and OSD surfaces can never be accidentally closed.
+    desktop panels, Desk companion, Zen taskbar, and OSD surfaces can never be accidentally closed.
     """
-    target = _resolve_active_user_window(prefer_cursor=True)
-    if not isinstance(target, dict):
+    win = target if isinstance(target, dict) else _resolve_active_user_window(prefer_cursor=True)
+    if win is None and int(ws_before or 0) > 0:
+        win = _resolve_user_window_on_workspace(int(ws_before))
+    if not isinstance(win, dict):
+        print(f"[gesture] close_target skip reason=no_user_window ws_before={ws_before}", flush=True)
+        _osd("✕ No app to close")
         return False
-    addr = str(target.get("address") or "").strip()
+    if _is_pinch_ignored_client(win) or win.get("pinned"):
+        print(
+            f"[gesture] close_target skip reason=protected_chrome addr={win.get('address')!r} cls={win.get('class')!r}",
+            flush=True,
+        )
+        return False
+    addr = str(win.get("address") or "").strip()
     if not addr:
+        print("[gesture] close_target skip reason=empty_addr", flush=True)
         return False
-    title = str(target.get("title") or target.get("class") or "Window").strip()
-    short_title = (title[:26] + "…") if len(title) > 27 else title
-    _osd(f"✕ Close {short_title}")
+    cls = str(win.get("class") or "")
+    ws_id = int((win.get("workspace") or {}).get("id") or 0)
+    short_title = _short_win_title(win)
+    print(f"[gesture] close_target addr={addr} cls={cls!r} title={short_title!r} ws={ws_id}", flush=True)
+    _osd(f"✕ Closed {short_title}")
     hypr_dispatch("closewindow", f"address:{addr}")
+    if STAGE_SOCK.exists():
+        _stage_ipc({"cmd": "refresh"})
+    try:
+        subprocess.Popen(["pkill", "-RTMIN+15", "-x", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
     return True
 
 
@@ -2405,14 +2876,20 @@ def trigger_swipe(
     cfg = load_config()
     dist = math.hypot(dx, dy)
     min_dist = float(cfg.get("swipe_min_dist", 38.0))
-    if dist < min_dist:
+    super_held = bool(super_held_override) if super_held_override is not None else _is_super_held()
+    # Allow crisp Super+3F downward flicks down to SWIPE_CLOSE_FLICK_MIN_DIST (28px)
+    if super_held and fingers == 3 and dy > 0 and dy >= abs(dx) * 0.80 and dist >= SWIPE_CLOSE_FLICK_MIN_DIST:
+        pass
+    elif dist < min_dist:
         return
 
-    super_held = bool(super_held_override) if super_held_override is not None else _is_super_held()
     allow_diag = bool(cfg.get("allow_diagonals", False)) and not super_held
-    d = _classify_swipe_dir(dx, dy, allow_diagonals=allow_diag)
-    if len(d) == 2 and dist < 56.0:
-        d = ("R" if dx > 0 else "L") if abs(dx) >= abs(dy) else ("D" if dy > 0 else "U")
+    if super_held and fingers == 3 and dy > 0 and dy >= abs(dx) * 0.80:
+        d = "D"
+    else:
+        d = _classify_swipe_dir(dx, dy, allow_diagonals=allow_diag)
+        if len(d) == 2 and dist < 56.0:
+            d = ("R" if dx > 0 else "L") if abs(dx) >= abs(dy) else ("D" if dy > 0 else "U")
 
     print(f"[gesture] swipe {'SUPER+' if super_held else ''}{fingers}F dir={d} dx={dx:.1f} dy={dy:.1f} dist={dist:.1f}", flush=True)
 
@@ -2420,9 +2897,9 @@ def trigger_swipe(
     if super_held:
         if fingers == 3:
             if d == "L":
-                _carry_target_window_workspace(-1, source="SUPER+3F")
+                _carry_target_window_workspace(-1, source="SUPER+3F", ws_before=ws_before)
             elif d == "R":
-                _carry_target_window_workspace(+1, source="SUPER+3F")
+                _carry_target_window_workspace(+1, source="SUPER+3F", ws_before=ws_before)
             elif d == "U":
                 _osd("↗ Mesh Send / Strata Files")
                 hypr_dispatch(
@@ -2437,8 +2914,9 @@ def trigger_swipe(
                     "fi'",
                 )
             elif d == "D":
-                if bool(cfg.get("super_3f_down_close", True)) and dy > 0 and dist >= 44.0:
-                    _close_target_user_window()
+                if bool(cfg.get("super_3f_down_close", True)):
+                    if dy > 0 and dist >= SWIPE_CLOSE_FLICK_MIN_DIST:
+                        _close_target_user_window(ws_before=ws_before)
                 elif _has_workspace_fullscreen():
                     hypr_dispatch("exec", f"{_bin('awnix-layout-mode')} exit-fullscreen")
                 else:
@@ -3151,14 +3629,25 @@ def main() -> int:
     pinch_resizing = False
     pinch_resizer = PinchResizer()
     swipe_minimizer = SwipeDownMinimizer()
+    swipe_closer = SwipeDownCloser()
     hold_fingers = 0
     hold_t0 = 0.0
     ptt_active = False
+    ptt_lock = threading.Lock()
+    ptt_timer: threading.Timer | None = None
     last_fire = 0.0
+
+    def _cancel_ptt_timer() -> None:
+        nonlocal ptt_timer
+        with ptt_lock:
+            if ptt_timer is not None:
+                ptt_timer.cancel()
+                ptt_timer = None
 
     for line in proc.stdout:
         m = SWIPE_BEGIN_RE.search(line)
         if m:
+            _cancel_ptt_timer()
             fingers = int(m.group(1))
             dx = dy = 0.0
             swipe_super_held = _is_super_held()
@@ -3167,13 +3656,22 @@ def main() -> int:
             if fingers == 3:
                 aw0 = _hypr_json(["activeworkspace"]) or {}
                 swipe_ws_begin = int(aw0.get("id") or 0) if isinstance(aw0, dict) else 0
-                if not swipe_super_held and not _is_mt_pinch_suppressed() and not dwell_b:
-                    swipe_minimizer.begin()
-                else:
+                if swipe_super_held:
                     swipe_minimizer.reset()
+                    if bool(load_config().get("super_3f_down_close", True)):
+                        swipe_closer.begin(ws_before=swipe_ws_begin)
+                    else:
+                        swipe_closer.reset()
+                else:
+                    swipe_closer.reset()
+                    if not _is_mt_pinch_suppressed() and not dwell_b:
+                        swipe_minimizer.begin()
+                    else:
+                        swipe_minimizer.reset()
             else:
                 swipe_ws_begin = 0
                 swipe_minimizer.reset()
+                swipe_closer.reset()
             scrub_active = False
             scrub_accum = 0.0
             layer_scrub_active = False
@@ -3191,8 +3689,27 @@ def main() -> int:
             dy += step_dy
             if not swipe_super_held and _is_super_held():
                 swipe_super_held = True
-                swipe_minimizer.reset()
-            if fingers == 3 and not swipe_super_held:
+                if fingers == 3 and bool(load_config().get("super_3f_down_close", True)):
+                    stolen = swipe_minimizer.steal_engaged_state()
+                    if stolen is not None:
+                        if not swipe_closer.adopt_from_minimizer(stolen, ws_before=swipe_ws_begin):
+                            swipe_closer._restore_window(
+                                str(stolen.get("addr") or ""),
+                                tuple(stolen.get("orig_rect") or (0, 0, 0, 0)),
+                                bool(stolen.get("was_floating", False)),
+                                bool(stolen.get("fullscreen_only", False)),
+                            )
+                            swipe_closer.reset()
+                    else:
+                        swipe_closer.begin(ws_before=swipe_ws_begin)
+                elif swipe_minimizer.engaged:
+                    _enqueue(lambda: swipe_minimizer.end(cancelled=True))
+                else:
+                    swipe_minimizer.reset()
+            if fingers == 3 and swipe_super_held:
+                if bool(load_config().get("super_3f_down_close", True)):
+                    swipe_closer.update(dx, dy, step_dy)
+            elif fingers == 3 and not swipe_super_held:
                 now = time.monotonic()
                 dwell_ok = _is_3f_hold_slide_ready(hold_3f_ts, hold_3f_end_ts, hold_3f_dur, now)
                 if not scrub_active and not layer_scrub_active and dwell_ok and abs(dx) >= 24.0 and abs(dx) > abs(dy) * 1.40:
@@ -3250,10 +3767,19 @@ def main() -> int:
             cancelled = bool(m.group(2))
             now = time.monotonic()
             super_snap = swipe_super_held or _is_super_held()
-            if swipe_minimizer.engaged and not super_snap:
+            if swipe_closer.engaged:
+                _c_snap = cancelled
+                _enqueue(lambda c=_c_snap: swipe_closer.end(cancelled=c))
+                swipe_minimizer.reset()
+                last_fire = now
+            elif swipe_minimizer.engaged and not super_snap:
                 _c_snap = cancelled
                 _enqueue(lambda c=_c_snap: swipe_minimizer.end(cancelled=c))
+                swipe_closer.reset()
                 last_fire = now
+            elif swipe_minimizer.engaged and super_snap:
+                _enqueue(lambda: swipe_minimizer.end(cancelled=True))
+                swipe_closer.reset()
             elif scrub_active:
                 cmd = "cancel" if cancelled else "commit"
                 _enqueue(lambda c=cmd: _scrubber_ipc({"cmd": c}))
@@ -3276,7 +3802,9 @@ def main() -> int:
                 last_fire = now
             elif not cancelled and fingers >= 3 and (now - last_fire) > 0.22:
                 swipe_minimizer.reset()
-                if not _is_mt_pinch_suppressed() and not _is_2f_drag_active():
+                swipe_closer.reset()
+                # Never let bare 3F-pinch / 2F-drag cooldowns swallow an explicit Super+3F/4F gesture!
+                if super_snap or (not _is_mt_pinch_suppressed() and not _is_2f_drag_active()):
                     f_snap, dx_snap, dy_snap, ws_snap = fingers, dx, dy, swipe_ws_begin
                     _enqueue(
                         lambda f=f_snap, x=dx_snap, y=dy_snap, w=ws_snap, sh=super_snap: trigger_swipe(
@@ -3286,6 +3814,7 @@ def main() -> int:
                     last_fire = now
             else:
                 swipe_minimizer.reset()
+                swipe_closer.reset()
             fingers = 0
             dx = dy = 0.0
             swipe_ws_begin = 0
@@ -3346,6 +3875,7 @@ def main() -> int:
 
         m = HOLD_BEGIN_RE.search(line)
         if m:
+            _cancel_ptt_timer()
             hold_fingers = int(m.group(1))
             hold_t0 = time.monotonic()
             if hold_fingers == 3 and not _is_super_held():
@@ -3353,20 +3883,37 @@ def main() -> int:
                 hold_3f_end_ts = 0.0
                 hold_3f_dur = 0.0
             if hold_fingers == 3 and _is_super_held():
-                ptt_active = True
-                _osd("◉ PTT Listening (release to send)")
-                _ptt_request("ptt_start")
+                # Delay PTT start by 260ms so settling 3 fingers for Super+3F Down/L/R/U swipes never hijacks voice PTT!
+                def _arm_ptt() -> None:
+                    nonlocal ptt_active, ptt_timer
+                    with ptt_lock:
+                        if ptt_timer is None:
+                            return
+                        ptt_timer = None
+                        if hold_fingers != 3 or not _is_super_held():
+                            return
+                        ptt_active = True
+                    _osd("◉ PTT Listening (release to send)")
+                    _ptt_request("ptt_start")
+
+                with ptt_lock:
+                    ptt_timer = threading.Timer(0.26, _arm_ptt)
+                    ptt_timer.daemon = True
+                    ptt_timer.start()
             continue
 
         m = HOLD_END_RE.search(line)
         if m:
+            _cancel_ptt_timer()
             cancelled = bool(m.group(2))
             now = time.monotonic()
             if hold_fingers == 3 and hold_3f_ts > 0.0:
                 hold_3f_end_ts = now
                 hold_3f_dur = now - hold_3f_ts
-            if ptt_active:
+            with ptt_lock:
+                was_ptt = ptt_active
                 ptt_active = False
+            if was_ptt:
                 if not cancelled:
                     _osd("✦ Sent to Voice Room")
                     _ptt_request("ptt_stop")
