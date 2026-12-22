@@ -4909,7 +4909,7 @@ def _run_left_rail() -> int:
             b.connect("clicked", lambda *_, c=cmd: _launch(c))
             return b, s, None
 
-        b_awsh, lbl_awsh, _ = _make_tile("<span foreground='#4ADE80'>●</span> <b>awsh</b>", "ready", "foot --app-id=awnix-awsh --title=awsh -e $HOME/.local/bin/awsh", "tile-awsh")
+        b_awsh, lbl_awsh, _ = _make_tile("<span foreground='#4ADE80'>●</span> <b>awsh</b>", "ready", "~/.local/bin/awdesk terminal --awsh", "tile-awsh")
         b_desk, _, _ = _make_tile("<b>⇄ Minimal</b>", "Sup+Sh+A", "aither-desktop toggle-layout", "tile-switch")
 
         grid.attach(b_awsh, 0, 0, 1, 1)
@@ -6819,7 +6819,7 @@ def _run_user_hub_popup() -> int:
         ws_actions.append(
             _hub_btn(
                 "Sign In (Optional)" if not signed_in else "Switch Account",
-                "foot --app-id=awnix-login --title='Aither Sign In' -e bash -lc 'adk login && adk mesh join; read -n 1 -s -r -p \"Press any key to close...\"'",
+                "~/.local/bin/awdesk terminal --title 'Aither Sign In' --cmd 'adk login && adk mesh join'",
                 "",
                 "Optionally connect an Aitherium account & workspace (RFC 8628 device flow)",
             )
@@ -6858,7 +6858,7 @@ def _run_user_hub_popup() -> int:
             _hub_btn(
                 "Device Settings",
                 _lbin("awnix-console-app"),
-                "foot --app-id=awnix-awsettings --title=awSettings -e bash -lc '/usr/local/bin/awsettings status; exec bash'",
+                "~/.local/bin/awdesk terminal --title 'awSettings' --cmd '/usr/local/bin/awsettings status'",
                 "Local Device Settings (:9444)",
             ),
             1, 0, 1, 1,
@@ -7405,7 +7405,7 @@ def _open_harness_cockpit(mode: str = "harness") -> int:
     if _probe_tcp_port(9446, timeout=0.25):
         _launch(f"{_lbin('awnix-open-app')} {shlex.quote(url)}")
         return 0
-    _launch("foot --app-id=awnix-awsh --title='awsh Harness' -e $HOME/.local/bin/awsh")
+    _launch("~/.local/bin/awdesk terminal --awsh")
     return 0
 
 
@@ -8980,7 +8980,7 @@ def _run_topbar_pulldown(kind: str) -> int:
             open_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
             open_row.set_homogeneous(True)
             for olbl, ocmd in (
-                (">_ aither-tui", f"foot --app-id=aither-tui --title='Aither TUI (awsh)' -e {shlex.quote(_lbin('aither-tui'))}"),
+                (">_ aither-tui", "~/.local/bin/awdesk terminal --awsh"),
                 ("◎ awdive", f"{_lbin('awnix-shell-mode')} awdive-toggle"),
                 ("⚡ Mission Ctrl", _lbin("awnix-mission-control")),
             ):
@@ -9911,7 +9911,7 @@ def _run_topbar_pulldown(kind: str) -> int:
             arow.set_homogeneous(True)
             b1 = Gtk.Button(label="Open awsh")
             b1.add_css_class("primary-pill")
-            b1.connect("clicked", lambda *_: (_launch("foot --app-id=awnix-awsh --title=awsh -e $HOME/.local/bin/awsh"), a.quit()))
+            b1.connect("clicked", lambda *_: (_launch("~/.local/bin/awdesk terminal --awsh"), a.quit()))
             b2 = Gtk.Button(label="Control Center")
             b2.add_css_class("user-action-btn")
             b2.connect("clicked", lambda *_: (_launch(_lbin("awnix-console-app")), a.quit()))
@@ -10413,7 +10413,7 @@ def _run_workspace_menu_popup() -> int:
         card.append(act_hdr)
 
         for lbl, cmd in (
-            ("Sign In / Switch Account", "foot --app-id=awnix-login --title='Aither Sign In' -e bash -lc 'adk login && adk mesh join; read -n 1 -s -r -p \"Press any key to close...\"'"),
+            ("Sign In / Switch Account", "~/.local/bin/awdesk terminal --title 'Aither Sign In' --cmd 'adk login && adk mesh join'"),
             ("Workspace Settings", f"{_lbin('awnix-open-app')} {shlex.quote(ws_url.rstrip('/') + '/workspace/settings')}"),
             ("Device Control Center", _lbin("awnix-control-center")),
         ):

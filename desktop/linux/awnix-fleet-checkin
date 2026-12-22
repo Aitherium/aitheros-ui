@@ -1841,7 +1841,13 @@ def _migrate_single_bar_omni_pills(live_cfg: Path, unified_src: Path) -> bool:
         isinstance(uni.get("custom/mesh-pill"), dict)
         and "custom/mesh-pill" not in m_right
     )
-    if (has_omni or not has_legacy) and not needs_mode_compact and not needs_mesh_pill:
+    term_cfg = cur.get("custom/terminal")
+    needs_terminal_purge = (
+        isinstance(uni.get("custom/terminal"), dict)
+        and isinstance(term_cfg, dict)
+        and "foot" in json.dumps(term_cfg).lower()
+    )
+    if (has_omni or not has_legacy) and not needs_mode_compact and not needs_mesh_pill and not needs_terminal_purge:
         return False
     if has_legacy and not has_omni:
         new_right: List[str] = []
@@ -1871,6 +1877,8 @@ def _migrate_single_bar_omni_pills(live_cfg: Path, unified_src: Path) -> bool:
         cur["custom/mesh-pill"] = uni["custom/mesh-pill"]
     if needs_mode_compact and "custom/mode" in uni:
         cur["custom/mode"] = uni["custom/mode"]
+    if needs_terminal_purge and "custom/terminal" in uni:
+        cur["custom/terminal"] = uni["custom/terminal"]
     _atomic_write_bytes(live_cfg, (json.dumps(cur, indent=4) + "\n").encode("utf-8"), 0o644)
     return True
 
