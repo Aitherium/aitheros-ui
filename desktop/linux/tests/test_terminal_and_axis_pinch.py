@@ -190,6 +190,12 @@ def test_real_desk_apps_are_managed_not_ignored_as_fairy_overlays():
     assert "windowrulev2 = tile, class:^(desk|Desk)$, initialTitle:^(AitherShell.*" in core_conf
     assert "windowrulev2 = tile, class:^(desk|Desk)$, title:^(AitherShell.*" in core_conf
 
+    # Universal rule: awnix-layout-mode must NEVER blanket-exclude class=="Desk" from fullscreen-isolate or Super+F
+    lm = _load("awnix_layout_desk_app_test", "awnix-layout-mode")
+    assert "Desk" not in lm.IGNORED_CLASSES and "desk" not in lm.IGNORED_CLASSES
+    assert lm.plan_fullscreen_isolate(aithershell, [aithershell], [{"id": 1, "windows": 1}])["action"] == "fullscreen_isolate"
+    assert lm.plan_fullscreen_isolate(fairy, [fairy], [{"id": 1, "windows": 1}])["action"] == "noop"
+
 
 def test_multitouch_pinch_tracker_detects_horizontal_and_vertical_3f_pinches_and_super_2f_pinch_wired():
     g = _load("awnix_gestures_mt_axis_test", "awnix-gestures")
