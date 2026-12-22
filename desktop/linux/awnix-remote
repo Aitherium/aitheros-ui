@@ -462,9 +462,41 @@ def collect_status() -> Dict[str, Any]:
             "running": wayvnc_up,
             "port": 5900,
         },
+        "xr": {
+            "running": _port_open(9455),
+            "port": 9455,
+            "hud_url": f"http://{mesh_ip or '127.0.0.1'}:9455/",
+        },
         "support_assist": get_active_assist(),
         "phone": _phonelink().get_status(),
     }
+
+
+_XR_VPOINTER: Optional[Any] = None
+
+
+def _virtual_pointer() -> Optional[Any]:
+    """Lazy-load zero-dependency Wayland zwlr_virtual_pointer_v1 from awnix_xr_input."""
+    global _XR_VPOINTER
+    if _XR_VPOINTER is not None:
+        return _XR_VPOINTER
+    import importlib.util as _ilu
+
+    for cand in (
+        Path(__file__).resolve().parent / "awnix_xr_input.py",
+        Path.home() / ".local" / "bin" / "awnix_xr_input.py",
+    ):
+        if cand.is_file():
+            try:
+                spec = _ilu.spec_from_file_location("awnix_xr_input_remote", str(cand))
+                if spec and spec.loader:
+                    mod = _ilu.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    _XR_VPOINTER = mod.WaylandVirtualPointer()
+                    return _XR_VPOINTER
+            except Exception:
+                continue
+    return None
 
 
 def dispatch_input(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -481,14 +513,29 @@ def dispatch_input(payload: Dict[str, Any]) -> Dict[str, Any]:
         tx = ox + int(round(nx * mw))
         ty = oy + int(round(ny * mh))
         _hyprctl("dispatch", "movecursor", str(tx), str(ty))
-        if action != "move" and shutil.which("ydotool"):
-            btn = "0xC1" if action == "rclick" else "0xC0"
-            subprocess.run(["ydotool", "click", btn], env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-            if action == "dblclick":
-                time.sleep(0.06)
+        if action != "move":
+            vp = _virtual_pointer()
+            if vp is not None:
+                btn_name = "right" if action == "rclick" else "left"
+                cnt = 2 if action == "dblclick" else 1
+                if vp.click(btn_name, count=cnt):
+                    return {"ok": True, "action": action, "x": tx, "y": ty, "click_backend": "zwlr_virtual_pointer_v1"}
+            if shutil.which("ydotool"):
+                btn = "0xC1" if action == "rclick" else "0xC0"
                 subprocess.run(["ydotool", "click", btn], env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-            return {"ok": True, "action": action, "x": tx, "y": ty, "click_backend": "ydotool"}
+                if action == "dblclick":
+                    time.sleep(0.06)
+                    subprocess.run(["ydotool", "click", btn], env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                return {"ok": True, "action": action, "x": tx, "y": ty, "click_backend": "ydotool"}
         return {"ok": True, "action": action, "x": tx, "y": ty, "click_backend": "cursor_only"}
+
+    if action == "scroll":
+        dx = float(payload.get("dx", 0.0))
+        dy = float(payload.get("dy", 0.0))
+        vp = _virtual_pointer()
+        if vp is not None and vp.scroll(dx=dx, dy=dy):
+            return {"ok": True, "action": "scroll", "dx": dx, "dy": dy, "backend": "zwlr_virtual_pointer_v1"}
+        return {"ok": False, "action": "scroll", "error": "virtual pointer unavailable"}
 
     if action == "workspace":
         ws = str(payload.get("workspace") or "1")
@@ -581,6 +628,7 @@ REMOTE_HTML = """<!doctype html>
   <button class="btn active" id="mode-desktop-btn" onclick="setMode('desktop')">◈ Desktop</button>
   <button class="btn" id="mode-phone-btn" onclick="setMode('phone')">📱 Phone Twin</button>
   <button class="btn" id="mode-split-btn" onclick="setMode('split')">◫ Split</button>
+  <a id="xr-link" class="btn" target="_blank" rel="noreferrer" href="#">🥽 XR Glass ↗</a>
   <a id="sun-link" class="btn" target="_blank" rel="noreferrer" href="#">Sunshine ↗</a>
   <span class="spacer"></span>
   <button class="btn" onclick="ws(1)">WS 1</button>
@@ -696,6 +744,7 @@ async function refreshStatus(){
     sp.textContent = s.sunshine.running ? 'Sunshine NVENC: LIVE (:47989)' : 'Sunshine: stopped';
     sp.className = 'pill ' + (s.sunshine.running ? 'ok' : '');
     document.getElementById('sun-link').href = s.sunshine.webui_url;
+    if (s.xr && s.xr.hud_url) document.getElementById('xr-link').href = s.xr.hud_url;
     if (s.phone) renderPhoneStatus(s.phone);
   }catch(e){}
 }

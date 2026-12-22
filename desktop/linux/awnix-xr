@@ -1,0 +1,1394 @@
+#!/usr/bin/env python3
+"""awnix-xr — Sovereign XREAL AR Glasses Supervisor, Display Profile & Spatial Computer-Use Hub (:9455).
+
+Prepares awnix & AitherOS for full gesture-driven computer use on XREAL glasses:
+  - XREAL Aura (Android XR + Compute Puck: USB-C Port 1 Full ADB + Port 2 DP-in + Wireless AitherMesh)
+  - XREAL Air / Air 2 / Air 2 Pro / Air 2 Ultra / XREAL One / One Pro / 1S (USB-C DP Alt Mode + HID IMU)
+
+Capabilities:
+  - USB (`VID 0x3318`) + `/dev/hidraw*` + Hyprland DRM/EDID + ADB XREAL hardware auto-detection
+  - Optical-See-Through OLED-Black Display Mode (`#000000` background so Micro-OLED prisms go physically
+    see-through around floating AitherOS windows, radial menus, runes, and stratagems) with non-destructive
+    theme snapshot & restore
+  - Virtual headless spatial monitor management (`XREAL-V1`, `XREAL-V2`)
+  - Fail-closed Tailnet + loopback HTTP API (`:9455`) + Unix socket IPC (`$XDG_RUNTIME_DIR/awnix-xr.sock`)
+  - Self-contained Optical-See-Through Spatial Glass HUD (Touchpad/Pinch, Live Desktop, Air-Runes,
+    4-Bank Stratagems, Automation Macros, Whisper Dictate & Aither Agent-Do)
+  - One-command XREAL Aura Compute Puck provisioning (`adb-bridge`, `install-android`, `pair`)
+"""
+from __future__ import annotations
+
+import argparse
+import http.server
+import json
+import os
+import secrets
+import shutil
+import signal
+import socket
+import socketserver
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+
+from awnix_xr_gestures import (
+    CFG_DIR,
+    DEFAULT_XR_CONFIG,
+    XR_CONFIG_FILE,
+    SpatialGestureBus,
+    load_xr_config,
+    save_xr_config,
+)
+from awnix_xr_input import HyprBridge, InputInjector, WaylandVirtualPointer, hypr_env, runtime_dir
+
+PORT = int(os.environ.get("AWNIX_XR_PORT", "9455"))
+XR_TOKEN_FILE = CFG_DIR / "xr-token"
+STATE_DIR = Path.home() / ".local" / "state" / "awnix"
+THEME_SNAPSHOT_FILE = STATE_DIR / "xr-pre-glasses-theme.json"
+XR_SOCK_NAME = "awnix-xr.sock"
+
+# Known XREAL (formerly Nreal) USB Vendor ID 0x3318 product catalog
+XREAL_USB_VID = "3318"
+XREAL_PID_MAP: Dict[str, str] = {
+    "0424": "XREAL Air",
+    "0428": "XREAL Air 2",
+    "0429": "XREAL Air 2 Pro",
+    "042a": "XREAL Air 2 Ultra",
+    "0435": "XREAL One",
+    "0436": "XREAL One Pro / Air",
+    "0437": "XREAL 1S",
+    "0500": "XREAL Aura",
+    "0501": "XREAL Aura Compute Puck",
+}
+
+XREAL_EDID_HINTS = ("xreal", "nreal", "aura", "mr glass", "air 2", "xreal one", "xreal 1s")
+
+
+def get_or_create_xr_token(token_file: Optional[Path] = None) -> str:
+    p = token_file or XR_TOKEN_FILE
+    try:
+        if p.is_file():
+            tok = p.read_text(encoding="utf-8").strip()
+            if len(tok) >= 24:
+                return tok
+    except OSError:
+        pass
+    tok = secrets.token_urlsafe(32)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(tok + "\n", encoding="utf-8")
+    tmp.chmod(0o600)
+    tmp.replace(p)
+    return tok
+
+
+def detect_mesh_ip() -> str:
+    try:
+        out = subprocess.check_output(["ip", "-4", "-o", "addr", "show"], text=True, timeout=2.0)
+        for line in out.splitlines():
+            for part in line.split():
+                if part.startswith("100.64.") and "/" in part:
+                    return part.split("/", 1)[0]
+    except Exception:
+        pass
+    return ""
+
+
+def detect_lan_ip() -> str:
+    try:
+        out = subprocess.check_output(["ip", "-4", "-o", "addr", "show", "scope", "global"], text=True, timeout=2.0)
+        for line in out.splitlines():
+            for part in line.split():
+                if "/" in part and not part.startswith("100.64.") and not part.startswith("127."):
+                    ip = part.split("/", 1)[0]
+                    if ip.startswith(("192.168.", "10.", "172.")):
+                        return ip
+    except Exception:
+        pass
+    return ""
+
+
+def _read_sysfs(p: Path) -> str:
+    try:
+        return p.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return ""
+
+
+def detect_xreal_usb(sys_usb_root: Optional[Path] = None) -> List[Dict[str, Any]]:
+    root = sys_usb_root or Path("/sys/bus/usb/devices")
+    found: List[Dict[str, Any]] = []
+    if not root.is_dir():
+        return found
+    for dev in sorted(root.iterdir()):
+        vid = _read_sysfs(dev / "idVendor").lower()
+        pid = _read_sysfs(dev / "idProduct").lower()
+        if not vid:
+            continue
+        mfg = _read_sysfs(dev / "manufacturer")
+        prod = _read_sysfs(dev / "product")
+        hay = f"{mfg} {prod}".lower()
+        is_xreal = (vid == XREAL_USB_VID) or any(h in hay for h in ("xreal", "nreal", "project aura", "xreal aura"))
+        if not is_xreal:
+            continue
+        model = XREAL_PID_MAP.get(pid) or prod or f"XREAL XR Device ({vid}:{pid})"
+        found.append({
+            "bus_id": dev.name,
+            "vid": vid,
+            "pid": pid,
+            "manufacturer": mfg or "XREAL",
+            "product": prod or model,
+            "model": model,
+            "is_aura_puck": ("aura" in hay) or pid in ("0500", "0501"),
+        })
+    return found
+
+
+def detect_xreal_hidraw(sys_hid_root: Optional[Path] = None) -> List[Dict[str, Any]]:
+    root = sys_hid_root or Path("/sys/class/hidraw")
+    found: List[Dict[str, Any]] = []
+    if not root.is_dir():
+        return found
+    for entry in sorted(root.iterdir()):
+        uevent = _read_sysfs(entry / "device" / "uevent")
+        if not uevent:
+            continue
+        low = uevent.lower()
+        if f":{XREAL_USB_VID}:" in low or f"0000{XREAL_USB_VID}" in low or "xreal" in low or "nreal" in low:
+            dev_node = f"/dev/{entry.name}"
+            found.append({
+                "node": dev_node,
+                "readable": os.access(dev_node, os.R_OK),
+                "writable": os.access(dev_node, os.W_OK),
+            })
+    return found
+
+
+def detect_xreal_monitors(monitors: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    matched: List[Dict[str, Any]] = []
+    for m in monitors or []:
+        if not isinstance(m, dict):
+            continue
+        desc = f"{m.get('make', '')} {m.get('model', '')} {m.get('description', '')} {m.get('name', '')}".lower()
+        if any(h in desc for h in XREAL_EDID_HINTS) or str(m.get("name") or "").startswith("XREAL-"):
+            matched.append({
+                "name": str(m.get("name") or ""),
+                "description": str(m.get("description") or ""),
+                "width": int(m.get("width") or 0),
+                "height": int(m.get("height") or 0),
+                "refresh": float(m.get("refreshRate") or 60.0),
+                "scale": float(m.get("scale") or 1.0),
+                "available_modes": list(m.get("availableModes") or []),
+                "virtual": str(m.get("name") or "").startswith("XREAL-"),
+            })
+    return matched
+
+
+def detect_adb_devices() -> List[Dict[str, Any]]:
+    if not shutil.which("adb"):
+        return []
+    try:
+        out = subprocess.check_output(["adb", "devices", "-l"], text=True, stderr=subprocess.DEVNULL, timeout=2.5)
+    except Exception:
+        return []
+    devices: List[Dict[str, Any]] = []
+    for line in out.splitlines()[1:]:
+        parts = line.strip().split()
+        if len(parts) < 2:
+            continue
+        serial, state = parts[0], parts[1]
+        meta = " ".join(parts[2:])
+        devices.append({
+            "serial": serial,
+            "state": state,
+            "meta": meta,
+            "is_xreal": any(h in meta.lower() for h in ("xreal", "aura", "xr")),
+        })
+    return devices
+
+
+def detect_xreal_hardware(hypr: Optional[HyprBridge] = None) -> Dict[str, Any]:
+    hb = hypr or HyprBridge()
+    mons = hb.monitors()
+    usb = detect_xreal_usb()
+    hid = detect_xreal_hidraw()
+    xr_mons = detect_xreal_monitors(mons)
+    adb = detect_adb_devices()
+    udev_installed = Path("/etc/udev/rules.d/99-awnix-xreal-glasses.rules").is_file()
+    return {
+        "connected": bool(usb or xr_mons or any(d.get("is_xreal") for d in adb)),
+        "usb": usb,
+        "hidraw": hid,
+        "monitors": xr_mons,
+        "all_monitors_count": len(mons),
+        "adb_installed": bool(shutil.which("adb")),
+        "adb_devices": adb,
+        "udev_rules_installed": udev_installed,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Optical-See-Through OLED-Black Display Mode Manager
+# ---------------------------------------------------------------------------
+
+class XrDisplayManager:
+    """Applies/restores Optical-See-Through OLED-Black theme & Hyprland XR monitor profiles."""
+
+    def __init__(self, hypr: HyprBridge, snapshot_file: Optional[Path] = None, config_path: Optional[Path] = None) -> None:
+        self.hypr = hypr
+        self.snapshot_file = snapshot_file or THEME_SNAPSHOT_FILE
+        self.config_path = config_path or XR_CONFIG_FILE
+        self._glasses_mode_active = self.snapshot_file.is_file()
+
+    @property
+    def active(self) -> bool:
+        return self._glasses_mode_active
+
+    def _select_mode(self, mon: Dict[str, Any], preferred: str, fallback: str) -> str:
+        avail = [str(m) for m in (mon.get("available_modes") or [])]
+        for want in (preferred, fallback, "1920x1200@120", "1920x1080@120", "1920x1200@60", "1920x1080@60"):
+            if not want:
+                continue
+            prefix = want.split("@")[0]
+            for cand in avail:
+                if cand.startswith(prefix) and ("120" in cand if "@120" in want else True):
+                    return want
+        return "preferred"
+
+    def apply_glasses_mode(self, *, monitor_name: str = "", oled_black: Optional[bool] = None, dry_run: bool = False) -> Dict[str, Any]:
+        cfg = load_xr_config(self.config_path)
+        dcfg = cfg.get("display") or {}
+        use_oled = bool(dcfg.get("oled_transparent_black", True) if oled_black is None else oled_black)
+
+        # Snapshot user's existing DarkGlass theme once so restore is lossless
+        if not self.snapshot_file.is_file():
+            snap: Dict[str, Any] = {"saved_at": time.time(), "theme": None}
+            live_theme = CFG_DIR / "theme" / "darkglass-live.json"
+            if live_theme.is_file():
+                try:
+                    snap["theme"] = json.loads(live_theme.read_text(encoding="utf-8"))
+                except Exception:
+                    pass
+            if not dry_run:
+                self.snapshot_file.parent.mkdir(parents=True, exist_ok=True)
+                self.snapshot_file.write_text(json.dumps(snap, indent=2) + "\n", encoding="utf-8")
+
+        applied_monitors: List[str] = []
+        mons = detect_xreal_monitors(self.hypr.monitors())
+        targets = [m for m in mons if not monitor_name or m["name"] == monitor_name]
+        scale = float(dcfg.get("scale", 1.0))
+        for m in targets:
+            mode = self._select_mode(m, str(dcfg.get("preferred_mode") or "1920x1200@120"), str(dcfg.get("fallback_mode") or "1920x1080@120"))
+            spec = f"{m['name']},{mode},auto,{scale:.2f}".rstrip("0").rstrip(".")
+            if not dry_run:
+                self.hypr.keyword("monitor", spec)
+            applied_monitors.append(spec)
+
+        # Optical-see-through Micro-OLED optimization:
+        # True #000000 black emits zero light through XREAL prisms, making non-window space physically transparent.
+        if use_oled and not dry_run:
+            self.hypr.batch([
+                "keyword decoration:blur:enabled false",
+                "keyword decoration:shadow:enabled false",
+                "keyword general:gaps_in 6",
+                "keyword general:gaps_out 10",
+                "keyword general:col.active_border rgba(00e5ffee)",
+                "keyword general:col.inactive_border rgba(1e293baa)",
+                "keyword misc:background_color 0x000000",
+            ])
+            # Notify aither-desktop DarkGlass IPC (:47936) if running
+            try:
+                body = json.dumps({
+                    "bg_deep": "#000000",
+                    "bg_base": "#000000",
+                    "bg_surface": "#05070b",
+                    "bg_elevated": "#0c121e",
+                    "accent": "#00e5ff",
+                    "opacity": 0.96,
+                }).encode("utf-8")
+                req = urllib.request.Request("http://127.0.0.1:47936/theme", data=body, headers={"Content-Type": "application/json"}, method="POST")
+                urllib.request.urlopen(req, timeout=1.0).close()
+            except Exception:
+                pass
+
+        self._glasses_mode_active = True
+        return {
+            "ok": True,
+            "glasses_mode": True,
+            "oled_transparent_black": use_oled,
+            "monitors_configured": applied_monitors,
+            "dry_run": dry_run,
+        }
+
+    def restore_desktop_mode(self, *, dry_run: bool = False) -> Dict[str, Any]:
+        restored_theme = False
+        if not dry_run:
+            self.hypr.batch([
+                "keyword decoration:blur:enabled true",
+                "keyword decoration:shadow:enabled true",
+            ])
+            if self.snapshot_file.is_file():
+                try:
+                    snap = json.loads(self.snapshot_file.read_text(encoding="utf-8"))
+                    th = snap.get("theme")
+                    if isinstance(th, dict):
+                        req = urllib.request.Request(
+                            "http://127.0.0.1:47936/theme",
+                            data=json.dumps(th).encode("utf-8"),
+                            headers={"Content-Type": "application/json"},
+                            method="POST",
+                        )
+                        urllib.request.urlopen(req, timeout=1.0).close()
+                        restored_theme = True
+                except Exception:
+                    pass
+                self.snapshot_file.unlink(missing_ok=True)
+        self._glasses_mode_active = False
+        return {"ok": True, "glasses_mode": False, "restored_theme": restored_theme, "dry_run": dry_run}
+
+    def add_virtual_monitor(self, name: str = "XREAL-V1") -> Dict[str, Any]:
+        clean = "".join(c for c in str(name or "XREAL-V1") if c.isalnum() or c in "-_")[:24] or "XREAL-V1"
+        ok = self.hypr.create_headless_output(clean)
+        if ok:
+            self.hypr.keyword("monitor", f"{clean},1920x1200@60,auto,1")
+        return {"ok": ok, "name": clean}
+
+    def remove_virtual_monitor(self, name: str = "XREAL-V1") -> Dict[str, Any]:
+        clean = "".join(c for c in str(name or "XREAL-V1") if c.isalnum() or c in "-_")[:24] or "XREAL-V1"
+        ok = self.hypr.remove_output(clean)
+        return {"ok": ok, "name": clean}
+
+
+# ---------------------------------------------------------------------------
+# Pairing & XREAL Aura Compute Puck ADB Provisioner
+# ---------------------------------------------------------------------------
+
+def build_pairing_info(port: int = PORT, token_file: Optional[Path] = None) -> Dict[str, Any]:
+    tok = get_or_create_xr_token(token_file)
+    mesh_ip = detect_mesh_ip()
+    lan_ip = detect_lan_ip()
+    host = mesh_ip or lan_ip or "127.0.0.1"
+    hostname = socket.gethostname()
+    params = urllib.parse.urlencode({
+        "v": "1",
+        "host": host,
+        "lan": lan_ip,
+        "mesh": mesh_ip,
+        "port": str(port),
+        "remote": "9449",
+        "sunshine": "47989",
+        "name": hostname,
+        "token": tok,
+    })
+    return {
+        "ok": True,
+        "hostname": hostname,
+        "host": host,
+        "mesh_ip": mesh_ip,
+        "lan_ip": lan_ip,
+        "port": port,
+        "pair_uri": f"aither://xr?{params}",
+        "hud_url": f"http://{host}:{port}/?token={urllib.parse.quote(tok)}",
+        "cable_hud_url": f"http://127.0.0.1:{port}/?token={urllib.parse.quote(tok)}",
+    }
+
+
+def setup_adb_reverse(serial: str = "", port: int = PORT) -> Dict[str, Any]:
+    if not shutil.which("adb"):
+        return {"ok": False, "error": "adb not installed (install android-tools to bridge XREAL Aura Compute Puck over USB-C Port 1)"}
+    base = ["adb"] + (["-s", serial] if serial else [])
+    forwards = [(port, port), (9449, 9449), (47937, 47937)]
+    results = []
+    all_ok = True
+    for rem, loc in forwards:
+        r = subprocess.run(base + ["reverse", f"tcp:{rem}", f"tcp:{loc}"], capture_output=True, text=True, check=False, timeout=5.0)
+        ok = r.returncode == 0
+        all_ok = all_ok and ok
+        results.append({"port": rem, "ok": ok, "detail": (r.stdout or r.stderr).strip()})
+    return {"ok": all_ok, "forwards": results}
+
+
+def install_android_on_puck(apk_path: str = "", serial: str = "", port: int = PORT) -> Dict[str, Any]:
+    if not shutil.which("adb"):
+        return {"ok": False, "error": "adb not installed (sudo dnf install android-tools)"}
+    base = ["adb"] + (["-s", serial] if serial else [])
+    apk = Path(apk_path).expanduser() if apk_path else None
+    if apk is None:
+        for cand in (
+            Path.home() / "dev" / "AitherOS" / "awdk" / "android" / "aither" / "build" / "aither.apk",
+            Path.home() / "Downloads" / "aither.apk",
+        ):
+            if cand.is_file():
+                apk = cand
+                break
+    install_res: Dict[str, Any] = {"skipped": True}
+    if apk and apk.is_file():
+        r = subprocess.run(base + ["install", "-r", str(apk)], capture_output=True, text=True, check=False, timeout=60.0)
+        install_res = {"ok": r.returncode == 0, "apk": str(apk), "output": (r.stdout or r.stderr).strip()}
+        if r.returncode != 0:
+            return {"ok": False, "install": install_res}
+    rev = setup_adb_reverse(serial=serial, port=port)
+    pair = build_pairing_info(port=port)
+    # Launch native XrGlassesActivity with cable-first pairing URI
+    cable_uri = pair["pair_uri"].replace(f"host={urllib.parse.quote(pair['host'])}", "host=127.0.0.1")
+    launch = subprocess.run(
+        base + ["shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", cable_uri, "com.aitherium.aither/.XrGlassesActivity"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10.0,
+    )
+    return {
+        "ok": rev.get("ok", False),
+        "install": install_res,
+        "adb_reverse": rev,
+        "launch_ok": launch.returncode == 0,
+        "launch_output": (launch.stdout or launch.stderr).strip(),
+        "pair_uri": pair["pair_uri"],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Optical-See-Through OLED-Black Spatial Computer-Use Web & Android XR HUD
+# ---------------------------------------------------------------------------
+
+XR_HUD_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"/>
+<title>◈ AitherOS XR — Spatial Computer-Use Glass HUD</title>
+<style>
+  /* Optical-See-Through Micro-OLED Theme: pure #000000 renders physically transparent on XREAL prisms */
+  :root{--bg:#000000;--glass:rgba(6,10,18,0.88);--card:rgba(10,16,28,0.92);--bd:rgba(0,229,255,0.34);--bd2:rgba(148,163,184,0.22);--fg:#F8FAFC;--muted:#94A3B8;--cyan:#00E5FF;--violet:#A78BFA;--green:#34D399;--amber:#FBBF24;--rose:#FB7185}
+  *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+  html,body{height:100%;background:var(--bg);color:var(--fg);font-family:Inter,system-ui,-apple-system,sans-serif;overflow:hidden;touch-action:none}
+  body{display:flex;flex-direction:column}
+  header{display:flex;align-items:center;gap:8px;padding:10px 14px;background:var(--glass);border-bottom:1px solid var(--bd);flex-wrap:wrap}
+  .brand{font-weight:800;font-size:14px;letter-spacing:.6px;color:var(--cyan)}
+  .pill{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:11px;padding:4px 9px;border-radius:999px;border:1px solid var(--bd2);background:rgba(0,0,0,0.65);color:var(--muted)}
+  .pill.ok{border-color:rgba(52,211,153,0.55);color:var(--green)}
+  .pill.cyan{border-color:var(--bd);color:var(--cyan)}
+  .tab{background:rgba(10,16,28,0.75);border:1px solid var(--bd2);color:var(--fg);border-radius:10px;padding:7px 13px;font-size:12.5px;font-weight:700;cursor:pointer}
+  .tab.active,.tab:hover{border-color:var(--cyan);background:rgba(0,229,255,0.16);color:var(--cyan)}
+  .spacer{flex:1}
+  main{flex:1;display:flex;overflow:hidden;position:relative;padding:12px;gap:12px}
+  .panel{display:none;flex:1;flex-direction:column;gap:10px;min-height:0;min-width:0}
+  .panel.active{display:flex}
+  .pad-area{flex:1;background:radial-gradient(circle at 50% 45%, rgba(0,229,255,0.09), rgba(0,0,0,0.92) 72%);border:1.5px solid var(--bd);border-radius:18px;position:relative;display:flex;align-items:center;justify-content:center;user-select:none;overflow:hidden}
+  .pad-hint{pointer-events:none;text-align:center;color:var(--muted);font-size:13px;line-height:1.7;padding:18px}
+  .pad-hint b{color:var(--cyan)}
+  .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  .btn{background:var(--card);border:1px solid var(--bd2);color:var(--fg);border-radius:10px;padding:9px 14px;font-size:12.5px;font-weight:700;cursor:pointer;display:inline-flex;align-items:center;gap:6px}
+  .btn:hover,.btn:active{border-color:var(--cyan);background:rgba(0,229,255,0.18);color:#fff}
+  .btn.primary{border-color:var(--cyan);background:rgba(0,229,255,0.18);color:var(--cyan)}
+  .btn.violet{border-color:rgba(167,139,250,0.55);color:var(--violet)}
+  .btn.rose{border-color:rgba(251,113,133,0.55);color:var(--rose)}
+  .btn.green{border-color:rgba(52,211,153,0.55);color:var(--green)}
+  canvas.ink{width:100%;height:100%;display:block;cursor:crosshair}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px;overflow-y:auto;padding-bottom:8px}
+  .card{background:var(--card);border:1px solid var(--bd2);border-radius:14px;padding:12px 14px;display:flex;flex-direction:column;gap:6px;cursor:pointer}
+  .card:hover{border-color:var(--cyan);box-shadow:0 0 18px rgba(0,229,255,0.14)}
+  .card-title{font-weight:800;font-size:13.5px;color:#fff}
+  .card-desc{font-size:11.5px;color:var(--muted);line-height:1.4}
+  .dpad{display:grid;grid-template-columns:repeat(3,84px);grid-template-rows:repeat(3,72px);gap:10px;justify-content:center;align-content:center;margin:8px 0}
+  .dpad button{font-size:26px;font-weight:800;border-radius:14px;background:var(--card);border:1.5px solid var(--bd);color:var(--cyan);cursor:pointer}
+  .dpad button:active{background:rgba(0,229,255,0.28)}
+  .desk-wrap{flex:1;display:flex;align-items:center;justify-content:center;border:1.5px solid var(--bd);border-radius:16px;overflow:hidden;background:#000}
+  #desk-img{max-width:100%;max-height:100%;object-fit:contain;cursor:crosshair}
+  footer{display:flex;gap:8px;padding:10px 14px;background:var(--glass);border-top:1px solid var(--bd);align-items:center;flex-wrap:wrap}
+  input[type=text]{flex:1;min-width:180px;background:#000;border:1px solid var(--bd);border-radius:10px;padding:9px 12px;color:#fff;font-size:13px;outline:none}
+  .seq-pill{font-family:"JetBrains Mono",monospace;font-size:18px;letter-spacing:4px;color:var(--cyan);min-height:28px}
+</style>
+</head>
+<body>
+<header>
+  <span class="brand">◈ AITHER XR</span>
+  <span id="host-pill" class="pill cyan">connecting…</span>
+  <span id="vp-pill" class="pill">pointer…</span>
+  <button class="tab active" onclick="showTab('pad',this)">✋ Spatial Pad</button>
+  <button class="tab" onclick="showTab('desk',this)">🖥 Live Desktop</button>
+  <button class="tab" onclick="showTab('rune',this)">✧ Air-Runes</button>
+  <button class="tab" onclick="showTab('strat',this)">⚡ Stratagems</button>
+  <button class="tab" onclick="showTab('auto',this)">⚙ Automations</button>
+  <span class="spacer"></span>
+  <button class="btn primary" onclick="g('voice.dictate')">🎙 Dictate</button>
+  <button class="btn violet" onclick="g('radial.open')">✦ Radial</button>
+  <button class="btn green" onclick="toggleGlassMode()" id="glass-btn">🥽 OLED Glass</button>
+</header>
+
+<main>
+  <!-- 1. Spatial Hand / Compute-Puck Touchpad -->
+  <section id="tab-pad" class="panel active">
+    <div class="row">
+      <button class="btn" onclick="g('workspace.prev')">◂ Prev WS</button>
+      <button class="btn" onclick="g('workspace.next')">Next WS ▸</button>
+      <button class="btn" onclick="g('window.snap_left')">◧ Snap L</button>
+      <button class="btn" onclick="g('window.snap_right')">◨ Snap R</button>
+      <button class="btn" onclick="g('window.maximize')">⛶ Maximize</button>
+      <button class="btn" onclick="g('window.minimize')">↓ Stage Park</button>
+      <button class="btn" onclick="g('stage.toggle')">◫ Stage</button>
+      <button class="btn" onclick="g('mission_control')">⊞ Mission</button>
+      <button class="btn" onclick="g('layer.next')">⇅ Layer</button>
+      <button class="btn" onclick="g('draw_type.open')">✎ Draw-Type</button>
+      <button class="btn" onclick="g('vision.ask')">👁 Vision</button>
+    </div>
+    <div id="pad" class="pad-area">
+      <div class="pad-hint">
+        <b>1F Slide</b> Move Cursor · <b>Tap</b> Click · <b>2-Tap</b> Double-Click · <b>Hold</b> Right-Click<br/>
+        <b>2F Slide</b> Smooth Scroll · <b>2F Pinch</b> Live Window Resize<br/>
+        <b>3F Swipe L/R</b> Workspaces · <b>3F Up</b> Maximize · <b>3F Down</b> Park to Stage<br/>
+        <b>4F Up</b> Mission Control · <b>4F Down</b> Toggle Stage Manager
+      </div>
+    </div>
+    <div class="row">
+      <button class="btn primary" onclick="g('pointer.click')">Left Click</button>
+      <button class="btn" onclick="g('pointer.rclick')">Right Click</button>
+      <button class="btn" onclick="g('pointer.dblclick')">Double Click</button>
+      <button class="btn" onclick="toggleGrab()" id="grab-btn">✋ Grab Window</button>
+      <button class="btn" onclick="g('media.brightness',{delta:-5})">☀ −</button>
+      <button class="btn" onclick="g('media.brightness',{delta:5})">☀ +</button>
+      <button class="btn" onclick="g('media.volume',{delta:-5})">🔊 −</button>
+      <button class="btn" onclick="g('media.volume',{delta:5})">🔊 +</button>
+      <button class="btn rose" onclick="g('window.close')">✕ Close Win</button>
+    </div>
+  </section>
+
+  <!-- 2. Live Desktop Stream -->
+  <section id="tab-desk" class="panel">
+    <div class="row">
+      <button class="btn primary" onclick="refreshDesk(true)">↻ Live Stream</button>
+      <button class="btn" onclick="g('workspace.goto',{workspace:'1'})">WS 1</button>
+      <button class="btn" onclick="g('workspace.goto',{workspace:'2'})">WS 2</button>
+      <button class="btn" onclick="g('workspace.goto',{workspace:'3'})">WS 3</button>
+      <button class="btn" onclick="g('workspace.goto',{workspace:'4'})">WS 4</button>
+      <button class="btn" onclick="g('exec.preset',{preset:'terminal'})">Terminal</button>
+      <a id="sunshine-a" class="btn green" target="_blank" rel="noreferrer" href="#">120Hz Sunshine ↗</a>
+    </div>
+    <div class="desk-wrap">
+      <img id="desk-img" alt="awnix Live Desktop"/>
+    </div>
+  </section>
+
+  <!-- 3. Air-Runes ($1 Unistroke Glyph Cast) -->
+  <section id="tab-rune" class="panel">
+    <div class="row" id="rune-chips"></div>
+    <div class="pad-area">
+      <canvas id="rune-canvas" class="ink"></canvas>
+    </div>
+    <div class="row">
+      <span id="rune-result" class="pill cyan">Draw any rune in one continuous stroke → release to cast</span>
+      <span class="spacer"></span>
+      <button class="btn" onclick="clearRune()">Clear</button>
+    </div>
+  </section>
+
+  <!-- 4. Tactical Air-Stratagems -->
+  <section id="tab-strat" class="panel">
+    <div class="row">
+      <button class="btn primary" onclick="setBank('command')">COMMAND</button>
+      <button class="btn violet" onclick="setBank('spirits')">SPIRITS</button>
+      <button class="btn" onclick="setBank('tactical')">TACTICAL</button>
+      <button class="btn rose" onclick="setBank('capture')">CAPTURE</button>
+      <span class="spacer"></span>
+      <span id="strat-seq" class="seq-pill"></span>
+      <button class="btn" onclick="stratReset()">Reset</button>
+    </div>
+    <div style="display:flex;gap:18px;flex:1;min-height:0;align-items:stretch;flex-wrap:wrap">
+      <div class="dpad">
+        <div></div><button onclick="stratDir('U')">↑</button><div></div>
+        <button onclick="stratDir('L')">←</button><button onclick="stratReset()" style="font-size:13px">CLR</button><button onclick="stratDir('R')">→</button>
+        <div></div><button onclick="stratDir('D')">↓</button><div></div>
+      </div>
+      <div id="strat-list" class="grid" style="flex:1"></div>
+    </div>
+  </section>
+
+  <!-- 5. Spatial Automations & Head IMU -->
+  <section id="tab-auto" class="panel">
+    <div class="row">
+      <button class="btn primary" onclick="g('imu.recenter')">◎ Recenter Head IMU</button>
+      <button class="btn green" onclick="g('decision.approve')">✓ Approve Card</button>
+      <button class="btn rose" onclick="g('decision.dismiss')">✕ Dismiss Card</button>
+      <button class="btn" onclick="displayAction('virtual-add')">+ Virtual XR Monitor</button>
+      <button class="btn" onclick="displayAction('virtual-remove')">− Virtual Monitor</button>
+    </div>
+    <div id="macro-grid" class="grid"></div>
+  </section>
+</main>
+
+<footer>
+  <input id="agent-input" type="text" placeholder="Ask Aither Agent-Do to operate your desktop, or prefix /type to type text…" onkeydown="if(event.key==='Enter')sendPrompt()"/>
+  <button class="btn primary" onclick="sendPrompt()">⚡ Agent Do</button>
+  <button class="btn" onclick="sendType()">⌨ Type</button>
+  <span id="toast" class="pill">ready</span>
+</footer>
+
+<script>
+const qs = new URLSearchParams(location.search);
+const XR_TOKEN = qs.get('token') || sessionStorage.getItem('aither_xr_token') || '';
+if (XR_TOKEN) sessionStorage.setItem('aither_xr_token', XR_TOKEN);
+let glassActive = false;
+let grabbing = false;
+
+async function api(path, body, method){
+  const headers = {'Content-Type':'application/json'};
+  if (XR_TOKEN) headers['X-Aither-XR-Token'] = XR_TOKEN;
+  const r = await fetch(path, {method: method || (body ? 'POST' : 'GET'), headers, body: body ? JSON.stringify(body) : undefined});
+  return r.json();
+}
+function toast(t){ document.getElementById('toast').textContent = t; }
+async function g(action, extra){
+  const res = await api('/api/xr/gesture', Object.assign({action}, extra || {}));
+  toast(res.ok ? ('✓ ' + action) : ('✕ ' + (res.error || action)));
+  return res;
+}
+function showTab(name, btn){
+  document.querySelectorAll('.panel').forEach(p=>p.classList.remove('active'));
+  document.querySelectorAll('header .tab').forEach(b=>b.classList.remove('active'));
+  document.getElementById('tab-'+name).classList.add('active');
+  if (btn) btn.classList.add('active');
+  if (name === 'desk') refreshDesk(true);
+  if (name === 'rune') resizeRuneCanvas();
+  if (name === 'strat') loadStrat();
+}
+async function toggleGlassMode(){
+  const res = await api('/api/xr/display', {mode: glassActive ? 'restore' : 'apply'});
+  glassActive = !!res.glasses_mode;
+  document.getElementById('glass-btn').textContent = glassActive ? '🥽 OLED Glass: ON' : '🥽 OLED Glass';
+  toast(glassActive ? 'OLED transparent black active' : 'Desktop theme restored');
+}
+async function displayAction(mode){
+  const res = await api('/api/xr/display', {mode});
+  toast(res.ok ? ('display: ' + mode) : ('err: ' + (res.error || mode)));
+}
+async function toggleGrab(){
+  grabbing = !grabbing;
+  document.getElementById('grab-btn').classList.toggle('primary', grabbing);
+  await g(grabbing ? 'window.grab_begin' : 'window.grab_end');
+}
+async function sendPrompt(){
+  const el = document.getElementById('agent-input');
+  const val = el.value.trim();
+  if (!val) return;
+  if (val.startsWith('/type ')) { await g('input.type', {text: val.slice(6)}); }
+  else { await g('agent.do', {prompt: val}); }
+  el.value = '';
+}
+async function sendType(){
+  const el = document.getElementById('agent-input');
+  const val = el.value;
+  if (!val) return;
+  await g('input.type', {text: val});
+  el.value = '';
+}
+
+// --- Multi-Touch / Compute-Puck Spatial Pad ---
+const pad = document.getElementById('pad');
+const touches = new Map();
+let padStart = null, lastPt = null, pinchStart = 0, pinchActive = false, longTimer = null, moved = false, lastTap = 0;
+
+pad.addEventListener('pointerdown', e => {
+  pad.setPointerCapture(e.pointerId);
+  touches.set(e.pointerId, {x:e.clientX, y:e.clientY});
+  moved = false;
+  if (touches.size === 1) {
+    padStart = {x:e.clientX, y:e.clientY, t:Date.now()};
+    lastPt = {x:e.clientX, y:e.clientY};
+    longTimer = setTimeout(()=>{ if(!moved && touches.size===1){ g('pointer.rclick'); moved=true; } }, 460);
+  } else {
+    clearTimeout(longTimer);
+    if (touches.size === 2) {
+      const pts = [...touches.values()];
+      pinchStart = Math.hypot(pts[1].x-pts[0].x, pts[1].y-pts[0].y);
+      pinchActive = false;
+    }
+    padStart = {x:e.clientX, y:e.clientY, t:Date.now(), count:touches.size};
+  }
+});
+
+pad.addEventListener('pointermove', e => {
+  if (!touches.has(e.pointerId)) return;
+  const prev = touches.get(e.pointerId);
+  const dx = e.clientX - prev.x, dy = e.clientY - prev.y;
+  touches.set(e.pointerId, {x:e.clientX, y:e.clientY});
+  if (Math.hypot(dx, dy) > 2) { moved = true; clearTimeout(longTimer); }
+  if (touches.size === 1) {
+    if (grabbing) { g('window.grab_move', {dx: e.clientX - padStart.x, dy: e.clientY - padStart.y}); }
+    else { g('pointer.rel', {dx, dy}); }
+  } else if (touches.size === 2) {
+    const pts = [...touches.values()];
+    const dist = Math.hypot(pts[1].x-pts[0].x, pts[1].y-pts[0].y);
+    if (pinchStart > 30 && Math.abs(dist - pinchStart) > 28) {
+      if (!pinchActive) { pinchActive = true; g('window.resize_begin'); }
+      g('window.resize_update', {scale: dist / pinchStart});
+    } else if (!pinchActive && Math.abs(dy) + Math.abs(dx) > 1.5) {
+      g('pointer.scroll', {dx: -dx*0.18, dy: -dy*0.18});
+    }
+  }
+});
+
+pad.addEventListener('pointerup', e => {
+  clearTimeout(longTimer);
+  const cnt = touches.size;
+  const cur = touches.get(e.pointerId) || {x:e.clientX, y:e.clientY};
+  touches.delete(e.pointerId);
+  if (pinchActive && touches.size < 2) { pinchActive = false; g('window.resize_end'); return; }
+  if (!moved && cnt === 1 && padStart) {
+    const now = Date.now();
+    if (now - lastTap < 280) { g('pointer.dblclick'); lastTap = 0; }
+    else { g('pointer.click'); lastTap = now; }
+    return;
+  }
+  if (padStart && cnt >= 3) {
+    const dx = cur.x - padStart.x, dy = cur.y - padStart.y;
+    if (Math.hypot(dx, dy) > 55) {
+      const horiz = Math.abs(dx) >= Math.abs(dy);
+      if (cnt === 3) {
+        if (horiz) g(dx > 0 ? 'workspace.prev' : 'workspace.next');
+        else g(dy < 0 ? 'window.maximize' : 'window.minimize');
+      } else if (cnt >= 4) {
+        if (horiz) g(dx > 0 ? 'layer.next' : 'layer.prev');
+        else g(dy < 0 ? 'mission_control' : 'stage.toggle');
+      }
+    }
+  }
+});
+
+// --- Live Desktop Image Click ---
+const deskImg = document.getElementById('desk-img');
+function refreshDesk(live){
+  deskImg.src = (live ? '/api/xr/desktop/stream.mjpeg?fps=6&q=68&t=' : '/api/xr/desktop/frame.jpg?q=76&t=') + Date.now();
+}
+deskImg.addEventListener('click', e => {
+  const r = deskImg.getBoundingClientRect();
+  g('pointer.click', {nx:(e.clientX-r.left)/r.width, ny:(e.clientY-r.top)/r.height});
+});
+deskImg.addEventListener('contextmenu', e => {
+  e.preventDefault();
+  const r = deskImg.getBoundingClientRect();
+  g('pointer.rclick', {nx:(e.clientX-r.left)/r.width, ny:(e.clientY-r.top)/r.height});
+});
+
+// --- Air-Rune $1 Canvas ---
+const rCanvas = document.getElementById('rune-canvas');
+const rCtx = rCanvas.getContext('2d');
+let rPts = [], rDrawing = false;
+function resizeRuneCanvas(){
+  const box = rCanvas.parentElement.getBoundingClientRect();
+  rCanvas.width = Math.max(300, box.width);
+  rCanvas.height = Math.max(220, box.height);
+}
+function clearRune(){ rPts = []; rCtx.clearRect(0,0,rCanvas.width,rCanvas.height); }
+rCanvas.addEventListener('pointerdown', e => {
+  resizeRuneCanvas();
+  clearRune();
+  rDrawing = true;
+  const r = rCanvas.getBoundingClientRect();
+  rPts = [[e.clientX-r.left, e.clientY-r.top]];
+});
+rCanvas.addEventListener('pointermove', e => {
+  if (!rDrawing) return;
+  const r = rCanvas.getBoundingClientRect();
+  const p = [e.clientX-r.left, e.clientY-r.top];
+  rPts.push(p);
+  rCtx.strokeStyle = '#00E5FF';
+  rCtx.lineWidth = 4;
+  rCtx.lineCap = 'round';
+  rCtx.shadowColor = '#00E5FF';
+  rCtx.shadowBlur = 12;
+  rCtx.beginPath();
+  const prev = rPts[rPts.length-2];
+  rCtx.moveTo(prev[0], prev[1]);
+  rCtx.lineTo(p[0], p[1]);
+  rCtx.stroke();
+});
+rCanvas.addEventListener('pointerup', async () => {
+  if (!rDrawing) return;
+  rDrawing = false;
+  const res = await api('/api/xr/rune', {points: rPts, execute: true});
+  document.getElementById('rune-result').textContent = res.matched
+    ? `✓ Cast ${res.glyph} ${res.name} (${Math.round(res.score*100)}%)`
+    : `No match (${Math.round((res.score||0)*100)}% closest: ${res.closest||'none'})`;
+  toast(res.matched ? ('Rune: ' + res.name) : 'Rune unmatched');
+});
+
+// --- Stratagems ---
+async function loadStrat(){
+  const s = await api('/api/xr/stratagem');
+  renderStrat(s);
+}
+function renderStrat(s){
+  document.getElementById('strat-seq').textContent = s.buffer_glyphs || ('[' + String(s.bank||'command').toUpperCase() + ']');
+  const box = document.getElementById('strat-list');
+  box.innerHTML = '';
+  for (const c of (s.candidates || [])) {
+    const d = document.createElement('div');
+    d.className = 'card';
+    d.innerHTML = `<div class="card-title">${c.icon||'⚡'} ${c.label}</div><div class="seq-pill" style="font-size:15px">${c.glyphs||''}</div><div class="card-desc">${c.desc||''}</div>`;
+    box.appendChild(d);
+  }
+}
+async function setBank(bank){ renderStrat(await api('/api/xr/stratagem', {bank})); }
+async function stratReset(){ renderStrat(await api('/api/xr/stratagem', {reset:true})); }
+async function stratDir(dir){
+  const res = await api('/api/xr/stratagem', {dir});
+  if (res.status === 'deploy' && res.deployed) toast('⚡ Deployed: ' + res.deployed.label);
+  loadStrat();
+}
+
+async function boot(){
+  try {
+    const st = await api('/api/xr/status');
+    document.getElementById('host-pill').textContent = `${st.hostname} (${st.mesh_ip||'local'}) · ${st.hardware.connected ? 'XREAL LIVE' : 'XR Ready'}`;
+    const vp = document.getElementById('vp-pill');
+    vp.textContent = st.virtual_pointer.ok ? 'Wayland Virtual Pointer: LIVE' : 'Pointer: fallback';
+    vp.className = 'pill ' + (st.virtual_pointer.ok ? 'ok' : '');
+    glassActive = !!st.glasses_mode;
+    document.getElementById('glass-btn').textContent = glassActive ? '🥽 OLED Glass: ON' : '🥽 OLED Glass';
+    document.getElementById('sunshine-a').href = `https://${st.mesh_ip || '127.0.0.1'}:47990`;
+
+    // Populate rune badges
+    const rc = document.getElementById('rune-chips');
+    rc.innerHTML = '';
+    for (const r of (st.runes || [])) {
+      const sp = document.createElement('span');
+      sp.className = 'pill cyan';
+      sp.textContent = `${r.glyph || '✦'} ${r.name}`;
+      rc.appendChild(sp);
+    }
+
+    // Populate automation macros
+    const mg = document.getElementById('macro-grid');
+    mg.innerHTML = '';
+    for (const [id, m] of Object.entries((st.config && st.config.macros) || {})) {
+      const c = document.createElement('div');
+      c.className = 'card';
+      c.onclick = () => api('/api/xr/macro', {id}).then(()=>toast('Macro: '+m.label));
+      c.innerHTML = `<div class="card-title">${m.icon||'⚡'} ${m.label}</div><div class="card-desc">${m.desc||''}</div>`;
+      mg.appendChild(c);
+    }
+  } catch (e) { toast('offline: ' + e.message); }
+}
+boot();
+setInterval(boot, 10000);
+</script>
+</body>
+</html>
+"""
+
+
+class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def create_xr_handler(
+    bus: SpatialGestureBus,
+    display_mgr: XrDisplayManager,
+    token: str,
+    port: int,
+) -> type:
+    class XrHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def _cors_origin(self) -> str:
+            origin = str(self.headers.get("Origin") or "").strip()
+            if not origin:
+                return ""
+            allowed_exact = (
+                "https://aitherium.com",
+                "https://app.aitherium.com",
+                "https://uprize.aitherium.com",
+                "https://aitherium.github.io",
+            )
+            if origin in allowed_exact or origin.startswith(("http://127.0.0.1:", "http://localhost:", "http://100.64.")):
+                return origin
+            return ""
+
+        def _send_cors(self) -> None:
+            orig = self._cors_origin()
+            if orig:
+                self.send_header("Access-Control-Allow-Origin", orig)
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Aither-XR-Token")
+                self.send_header("Vary", "Origin")
+
+        def _is_authorized(self, qs: Dict[str, List[str]]) -> bool:
+            # Loopback same-host requests from local HUD/tools are allowed; Tailnet requests require XR token
+            client_ip = str(self.client_address[0] or "")
+            got = str(self.headers.get("X-Aither-XR-Token") or (qs.get("token") or [""])[0] or "").strip()
+            if got and secrets.compare_digest(got, token):
+                return True
+            if client_ip in ("127.0.0.1", "::1"):
+                return True
+            return False
+
+        def _send_json(self, data: Dict[str, Any], code: int = 200) -> None:
+            raw = json.dumps(data).encode("utf-8")
+            self.send_response(code)
+            self._send_cors()
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_body(self) -> Dict[str, Any]:
+            clen = max(0, min(1_048_576, int(self.headers.get("Content-Length") or "0")))
+            if clen == 0:
+                return {}
+            raw = self.rfile.read(clen)
+            try:
+                val = json.loads(raw.decode("utf-8", errors="replace"))
+                return val if isinstance(val, dict) else {}
+            except Exception:
+                return {}
+
+        def _proxy_remote(self, sub_path: str, query: str) -> None:
+            url = f"http://127.0.0.1:9449/{sub_path}" + (f"?{query}" if query else "")
+            try:
+                with urllib.request.urlopen(url, timeout=4.0) as resp:
+                    ctype = resp.headers.get("Content-Type") or "application/octet-stream"
+                    self.send_response(resp.status)
+                    self._send_cors()
+                    self.send_header("Content-Type", ctype)
+                    self.end_headers()
+                    while True:
+                        chunk = resp.read(16384)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+            except Exception as exc:
+                self._send_json({"ok": False, "error": f"awnix-remote proxy unavailable: {exc}"}, 503)
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(204)
+            self._send_cors()
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+
+            if parsed.path in ("/", "/xr", "/hud"):
+                raw = XR_HUD_HTML.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+
+            if parsed.path == "/health":
+                self._send_json({"ok": True, "service": "awnix-xr", "port": port, "glasses_mode": display_mgr.active})
+                return
+
+            if parsed.path == "/api/xr/status":
+                vp_ok = bus.injector.pointer.is_available() if not bus.dry_run else True
+                self._send_json({
+                    "ok": True,
+                    "service": "awnix-xr",
+                    "hostname": socket.gethostname(),
+                    "mesh_ip": detect_mesh_ip(),
+                    "lan_ip": detect_lan_ip(),
+                    "port": port,
+                    "glasses_mode": display_mgr.active,
+                    "virtual_pointer": {"ok": vp_ok, "backend": "zwlr_virtual_pointer_v1" if vp_ok else "fallback"},
+                    "hardware": detect_xreal_hardware(bus.hypr),
+                    "runes": [
+                        {"id": r.get("id"), "name": r.get("name"), "glyph": r.get("glyph"), "cmd": r.get("cmd")}
+                        for r in bus.runes.load_runes()
+                    ],
+                    "stratagem": bus.stratagems.state(),
+                    "config": bus.config(),
+                    "recent_actions": list(bus.history)[-10:],
+                })
+                return
+
+            if parsed.path == "/api/xr/stratagem":
+                self._send_json({"ok": True, **bus.stratagems.state()})
+                return
+
+            if parsed.path == "/api/xr/config":
+                self._send_json({"ok": True, "config": bus.config()})
+                return
+
+            if parsed.path == "/api/xr/pair":
+                if not self._is_authorized(qs):
+                    self._send_json({"ok": False, "error": "unauthorized"}, 401)
+                    return
+                self._send_json(build_pairing_info(port=port))
+                return
+
+            if parsed.path == "/api/xr/desktop/stream.mjpeg":
+                if not self._is_authorized(qs):
+                    self._send_json({"ok": False, "error": "unauthorized"}, 401)
+                    return
+                self._proxy_remote("stream.mjpeg", parsed.query)
+                return
+
+            if parsed.path == "/api/xr/desktop/frame.jpg":
+                if not self._is_authorized(qs):
+                    self._send_json({"ok": False, "error": "unauthorized"}, 401)
+                    return
+                self._proxy_remote("frame.jpg", parsed.query)
+                return
+
+            self._send_json({"ok": False, "error": "not found"}, 404)
+
+        def do_POST(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+            if not self._is_authorized(qs):
+                self._send_json({"ok": False, "error": "unauthorized: missing or invalid X-Aither-XR-Token"}, 401)
+                return
+
+            body = self._read_body()
+            if parsed.path == "/api/xr/gesture":
+                self._send_json(bus.dispatch(body))
+                return
+
+            if parsed.path == "/api/xr/rune":
+                if body.get("teach"):
+                    self._send_json(bus.dispatch({"action": "rune.teach", **body}))
+                else:
+                    self._send_json(bus.dispatch({"action": "rune.stroke", **body}))
+                return
+
+            if parsed.path == "/api/xr/stratagem":
+                if body.get("reset"):
+                    self._send_json(bus.dispatch({"action": "stratagem.reset"}))
+                elif body.get("bank") and not body.get("dir"):
+                    self._send_json(bus.dispatch({"action": "stratagem.bank", "bank": body["bank"]}))
+                else:
+                    self._send_json(bus.dispatch({"action": "stratagem.dir", **body}))
+                return
+
+            if parsed.path == "/api/xr/macro":
+                if body.get("save"):
+                    self._send_json(bus.dispatch({"action": "macro.save", **body}))
+                else:
+                    self._send_json(bus.dispatch({"action": "macro.run", **body}))
+                return
+
+            if parsed.path == "/api/xr/imu":
+                if body.get("recenter"):
+                    self._send_json(bus.dispatch({"action": "imu.recenter"}))
+                else:
+                    self._send_json(bus.dispatch({"action": "imu.pose", **body}))
+                return
+
+            if parsed.path == "/api/xr/display":
+                mode = str(body.get("mode") or "apply").strip().lower()
+                if mode == "restore":
+                    self._send_json(display_mgr.restore_desktop_mode(dry_run=bus.dry_run))
+                elif mode == "virtual-add":
+                    self._send_json(display_mgr.add_virtual_monitor(str(body.get("name") or "XREAL-V1")))
+                elif mode == "virtual-remove":
+                    self._send_json(display_mgr.remove_virtual_monitor(str(body.get("name") or "XREAL-V1")))
+                else:
+                    self._send_json(display_mgr.apply_glasses_mode(
+                        monitor_name=str(body.get("monitor") or ""),
+                        oled_black=body.get("oled_black"),
+                        dry_run=bus.dry_run,
+                    ))
+                return
+
+            if parsed.path == "/api/xr/config":
+                saved = save_xr_config(body, bus.config_path)
+                self._send_json({"ok": True, "config": saved})
+                return
+
+            self._send_json({"ok": False, "error": "not found"}, 404)
+
+    return XrHandler
+
+
+def _start_unix_ipc_server(bus: SpatialGestureBus, display_mgr: XrDisplayManager) -> threading.Thread:
+    sock_path = runtime_dir() / XR_SOCK_NAME
+    sock_path.unlink(missing_ok=True)
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(sock_path))
+    os.chmod(sock_path, 0o600)
+    srv.listen(16)
+
+    def _serve() -> None:
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                break
+            try:
+                conn.settimeout(1.0)
+                raw = conn.recv(65536).decode("utf-8", errors="replace").strip()
+                if not raw:
+                    continue
+                req = json.loads(raw)
+                if not isinstance(req, dict):
+                    resp = {"ok": False, "error": "invalid payload"}
+                elif req.get("display_mode"):
+                    dm = str(req["display_mode"])
+                    resp = display_mgr.restore_desktop_mode() if dm == "restore" else display_mgr.apply_glasses_mode()
+                else:
+                    resp = bus.dispatch(req)
+                conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+            except Exception as exc:
+                try:
+                    conn.sendall((json.dumps({"ok": False, "error": str(exc)}) + "\n").encode("utf-8"))
+                except OSError:
+                    pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    t = threading.Thread(target=_serve, daemon=True, name="awnix-xr-unix-ipc")
+    t.start()
+    return t
+
+
+def serve_daemon(port: int = PORT) -> int:
+    bus = SpatialGestureBus()
+    display_mgr = XrDisplayManager(bus.hypr)
+    token = get_or_create_xr_token()
+    handler_cls = create_xr_handler(bus, display_mgr, token, port)
+
+    _start_unix_ipc_server(bus, display_mgr)
+
+    servers: List[ThreadingHTTPServer] = []
+    bind_hosts = ["127.0.0.1"]
+    mesh_ip = detect_mesh_ip()
+    if mesh_ip and mesh_ip not in bind_hosts:
+        bind_hosts.append(mesh_ip)
+
+    for host in bind_hosts:
+        try:
+            srv = ThreadingHTTPServer((host, port), handler_cls)
+            servers.append(srv)
+            threading.Thread(target=srv.serve_forever, daemon=True, name=f"awnix-xr-{host}").start()
+            print(f"awnix-xr listening on http://{host}:{port} (unix={runtime_dir() / XR_SOCK_NAME})", flush=True)
+        except OSError as exc:
+            print(f"awnix-xr bind {host}:{port} skipped: {exc}", flush=True)
+
+    if not servers:
+        print("awnix-xr: failed to bind any listener", file=sys.stderr)
+        return 1
+
+    stop_evt = threading.Event()
+
+    def _stop(_sig: int, _frame: Any) -> None:
+        stop_evt.set()
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+    # Background plug-and-play watcher: auto-apply Optical-See-Through OLED profile on XREAL hotplug
+    was_connected = False
+    while not stop_evt.is_set():
+        try:
+            cfg = bus.config()
+            if cfg.get("display", {}).get("auto_profile_on_plug", True):
+                hw = detect_xreal_hardware(bus.hypr)
+                now_connected = bool(hw.get("monitors"))
+                if now_connected and not was_connected and not display_mgr.active:
+                    display_mgr.apply_glasses_mode()
+                elif not now_connected and was_connected and display_mgr.active:
+                    display_mgr.restore_desktop_mode()
+                was_connected = now_connected
+        except Exception:
+            pass
+        stop_evt.wait(4.0)
+
+    for s in servers:
+        try:
+            s.shutdown()
+        except Exception:
+            pass
+    bus.injector.pointer.close()
+    (runtime_dir() / XR_SOCK_NAME).unlink(missing_ok=True)
+    return 0
+
+
+def run_self_test() -> int:
+    bus = SpatialGestureBus(dry_run=True)
+    # 1. Verify Wayland virtual pointer handshake live (0-delta noop, zero disturbance)
+    vp = WaylandVirtualPointer()
+    vp_res = vp.probe_noop()
+    vp.close()
+    # 2. Verify Air-Rune $1 match on procedural circle
+    runes = bus.runes.load_runes()
+    assert len(runes) >= 8, "expected starter runes"
+    circle_pts = runes[0]["templates"][0]
+    r_res = bus.dispatch({"action": "rune.stroke", "points": circle_pts, "execute": False})
+    assert r_res.get("matched") and r_res.get("score", 0) >= 0.90, f"rune self-test failed: {r_res}"
+    # 3. Verify Stratagem sequence dispatch (Call AitherChat: U R D D D)
+    for d in ("U", "R", "D", "D"):
+        step = bus.dispatch({"action": "stratagem.dir", "dir": d, "execute": False})
+        assert step.get("status") == "progress", f"stratagem step failed: {step}"
+    fin = bus.dispatch({"action": "stratagem.dir", "dir": "D", "execute": False})
+    assert fin.get("status") == "deploy", f"stratagem deploy failed: {fin}"
+    # 4. Verify IMU nod-to-approve detector (opt-in)
+    imu_cfg = dict(DEFAULT_XR_CONFIG["imu"], enabled=True, nod_approve_enabled=True)
+    bus.imu.recenter()
+    nod_ev = []
+    for idx, p in enumerate((0.0, 2.0, 12.5, 13.0, 6.0, 0.5)):
+        out = bus.imu.feed(yaw_deg=0.0, pitch_deg=p, roll_deg=0.0, imu_cfg=imu_cfg, now=100.0 + idx * 0.08)
+        nod_ev.extend(out.get("events") or [])
+    assert any(e.get("kind") == "decision.approve" for e in nod_ev), f"nod failed: {nod_ev}"
+    # 5. Verify macro execution
+    m_res = bus.dispatch({"action": "macro.run", "id": "glasses-focus-code"})
+    assert m_res.get("ok") and len(m_res.get("steps", [])) == 2, f"macro failed: {m_res}"
+    print(json.dumps({
+        "self_test": "PASS",
+        "virtual_pointer": vp_res,
+        "runes_loaded": len(runes),
+        "stratagems_loaded": len(bus.stratagems.manifest.get("stratagems") or []),
+        "udev_rules_installed": Path("/etc/udev/rules.d/99-awnix-xreal-glasses.rules").is_file(),
+    }, indent=2))
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(prog="awnix-xr", description="AitherOS / awnix XREAL AR Glasses Spatial OS Hub")
+    parser.add_argument("--self-test", action="store_true", help="Run offline + live Wayland virtual pointer self-test")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_serve = sub.add_parser("serve", help="Run awnix-xr HTTP + Unix IPC daemon")
+    p_serve.add_argument("--port", type=int, default=PORT)
+
+    sub.add_parser("status", help="Show XREAL hardware, display, pointer, and gesture readiness")
+    sub.add_parser("detect", help="Detect attached XREAL USB/HID/DRM/ADB devices")
+    sub.add_parser("doctor", help="Diagnose XREAL Aura & Air readiness on this awnix host")
+
+    p_pair = sub.add_parser("pair", help="Print aither://xr pairing URI and HUD URLs for XREAL Aura")
+    p_pair.add_argument("--port", type=int, default=PORT)
+
+    p_adb = sub.add_parser("adb-bridge", help="Configure adb reverse ports for USB-C wired XREAL Aura Compute Puck")
+    p_adb.add_argument("--serial", default="")
+    p_adb.add_argument("--port", type=int, default=PORT)
+
+    p_inst = sub.add_parser("install-android", help="Install AitherOS Android XR APK & pair XREAL Aura over USB-C Port 1")
+    p_inst.add_argument("--apk", default="")
+    p_inst.add_argument("--serial", default="")
+    p_inst.add_argument("--port", type=int, default=PORT)
+
+    p_disp = sub.add_parser("display", help="Manage Optical-See-Through OLED Glass display mode")
+    p_disp.add_argument("mode", choices=("apply", "restore", "virtual-add", "virtual-remove"))
+    p_disp.add_argument("--name", default="XREAL-V1")
+
+    p_gest = sub.add_parser("gesture", help="Dispatch a spatial gesture action")
+    p_gest.add_argument("action")
+    p_gest.add_argument("--json", dest="extra_json", default="{}")
+
+    p_macro = sub.add_parser("macro", help="List or run a spatial automation macro")
+    p_macro.add_argument("name", default="list", nargs="?")
+
+    args = parser.parse_args(argv)
+    if args.self_test:
+        return run_self_test()
+
+    cmd = args.cmd or "status"
+    if cmd == "serve":
+        return serve_daemon(port=args.port)
+
+    hb = HyprBridge()
+    if cmd in ("status", "detect"):
+        vp = WaylandVirtualPointer()
+        vp_info = vp.probe_noop()
+        vp.close()
+        out = {
+            "ok": True,
+            "hostname": socket.gethostname(),
+            "mesh_ip": detect_mesh_ip(),
+            "lan_ip": detect_lan_ip(),
+            "port": PORT,
+            "glasses_mode": THEME_SNAPSHOT_FILE.is_file(),
+            "virtual_pointer": vp_info,
+            "hardware": detect_xreal_hardware(hb),
+            "config_file": str(XR_CONFIG_FILE),
+        }
+        print(json.dumps(out, indent=2))
+        return 0
+
+    if cmd == "doctor":
+        hw = detect_xreal_hardware(hb)
+        vp = WaylandVirtualPointer()
+        vp_info = vp.probe_noop()
+        vp.close()
+        checks = {
+            "wayland_virtual_pointer": vp_info.get("ok", False),
+            "hyprland_ipc": bool(hb.monitors()),
+            "xreal_udev_rules": hw["udev_rules_installed"],
+            "awnix_gestures_present": (Path.home() / ".local/bin/awnix-gestures").is_file(),
+            "awnix_radial_present": (Path.home() / ".local/bin/awnix-radial").is_file(),
+            "awnix_stratagem_present": (Path.home() / ".local/bin/awnix-stratagem").is_file(),
+            "awnix_glyph_cast_present": (Path.home() / ".local/bin/awnix-glyph-cast").is_file(),
+            "awnix_agent_do_present": (Path.home() / ".local/bin/awnix-agent-do").is_file(),
+            "awnix_dictate_present": (Path.home() / ".local/bin/awnix-dictate").is_file(),
+            "adb_installed": hw["adb_installed"],
+            "xreal_connected_now": hw["connected"],
+        }
+        print(json.dumps({"ok": checks["wayland_virtual_pointer"] and checks["hyprland_ipc"], "checks": checks, "hardware": hw}, indent=2))
+        return 0 if checks["wayland_virtual_pointer"] else 1
+
+    if cmd == "pair":
+        print(json.dumps(build_pairing_info(port=args.port), indent=2))
+        return 0
+
+    if cmd == "adb-bridge":
+        res = setup_adb_reverse(serial=args.serial, port=args.port)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if cmd == "install-android":
+        res = install_android_on_puck(apk_path=args.apk, serial=args.serial, port=args.port)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if cmd == "display":
+        dm = XrDisplayManager(hb)
+        if args.mode == "apply":
+            res = dm.apply_glasses_mode()
+        elif args.mode == "restore":
+            res = dm.restore_desktop_mode()
+        elif args.mode == "virtual-add":
+            res = dm.add_virtual_monitor(args.name)
+        else:
+            res = dm.remove_virtual_monitor(args.name)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
+    bus = SpatialGestureBus()
+    if cmd == "gesture":
+        extra = json.loads(args.extra_json or "{}")
+        extra["action"] = args.action
+        res = bus.dispatch(extra)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if cmd == "macro":
+        if args.name == "list":
+            print(json.dumps(bus.config().get("macros") or {}, indent=2))
+            return 0
+        res = bus.dispatch({"action": "macro.run", "id": args.name})
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

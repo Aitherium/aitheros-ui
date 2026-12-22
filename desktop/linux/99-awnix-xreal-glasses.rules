@@ -1,0 +1,13 @@
+# Grant active graphical seat user rootless USB, HIDRAW (IMU / dimming / firmware),
+# and ADB access to XREAL AR glasses (Air / Air 2 / Air 2 Pro / Air 2 Ultra / One / 1S / Aura Compute Puck).
+# Install to: /etc/udev/rules.d/99-awnix-xreal-glasses.rules
+# Apply: sudo udevadm control --reload-rules && sudo udevadm trigger
+
+# XREAL (formerly Nreal) USB VID 0x3318 — all glasses & Compute Puck interfaces
+SUBSYSTEM=="usb", ATTR{idVendor}=="3318", MODE="0660", TAG+="uaccess"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3318", MODE="0660", TAG+="uaccess"
+
+# XREAL Aura Compute Puck / Android XR ADB debugging (Qualcomm 0x05c6, Google 0x18d1, XREAL 0x3318)
+SUBSYSTEM=="usb", ATTR{idVendor}=="3318", ATTR{bInterfaceClass}=="ff", ATTR{bInterfaceSubClass}=="42", ATTR{bInterfaceProtocol}=="01", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="05c6", ATTR{bInterfaceClass}=="ff", ATTR{bInterfaceSubClass}=="42", ATTR{bInterfaceProtocol}=="01", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="18d1", ATTR{bInterfaceClass}=="ff", ATTR{bInterfaceSubClass}=="42", ATTR{bInterfaceProtocol}=="01", MODE="0660", TAG+="uaccess"
