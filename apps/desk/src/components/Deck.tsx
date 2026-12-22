@@ -681,7 +681,7 @@ function AgentChatPane({
  * {message|error|reason} object yields its text; anything else becomes JSON. Capped, so a wall
  * of JSON cannot take the pane over.
  */
-export function reasonText(reason: unknown, fallback = 'unreachable'): string {
+function reasonText(reason: unknown, fallback = 'unreachable'): string {
   const cap = (s: string) => (s.length > 160 ? `${s.slice(0, 157)}…` : s);
   if (reason == null) return fallback;
   if (typeof reason === 'string') return cap(reason.trim() || fallback);

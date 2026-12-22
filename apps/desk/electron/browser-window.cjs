@@ -4782,24 +4782,6 @@ function tabForPane(paneId) {
  * pinned tabs in place. Reuses the pane's tab; `param` (a card id) reloads it on
  * that card. Returns false for a pane that does not exist.
  */
-function _externalUrlForPane(paneId, param = null) {
-  const id = typeof param === "string" && param ? param : null;
-  const map = {
-    cards: id ? `https://app.aitherium.com/decisions?card=${encodeURIComponent(id)}` : "https://app.aitherium.com/decisions",
-    settings: "https://app.aitherium.com/settings",
-    fleet: "https://pulse.aitherium.com/",
-    spend: "https://app.aitherium.com/workspace/spend",
-    sessions: "https://app.aitherium.com/workspace/agents",
-    desktop: "https://aitherium.com/os/",
-    space: "https://aitherium.com/os/",
-    canvas: "https://app.aitherium.com/studio",
-    forge: "https://app.aitherium.com/studio",
-    notebooks: "https://app.aitherium.com/workspace/one",
-    "local-ai": "https://app.aitherium.com/settings/fusion",
-  };
-  return map[String(paneId || "").toLowerCase()] || "https://app.aitherium.com/";
-}
-
 function openInternal(paneId, param = null, opts = {}) {
   if (process.env.AITHER_DISABLE_ELECTRON_BROWSER === "1") {
     return false;

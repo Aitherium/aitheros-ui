@@ -1,7 +1,7 @@
 "use strict";
 
 const assert = require("node:assert/strict");
-const crypto = require("node:crypto");
+const nodeCrypto = require("node:crypto");
 const fs = require("node:fs");
 const http = require("node:http");
 const os = require("node:os");
@@ -16,12 +16,12 @@ const browserWindow = require("../electron/browser-window.cjs");
 const { createBridgeServer } = require("../electron/bridge-server.cjs");
 
 function encryptV10(plaintext, { hostKey = "" } = {}) {
-  const key = crypto.pbkdf2Sync("peanuts", "saltysalt", 1, 16, "sha1");
+  const key = nodeCrypto.pbkdf2Sync("peanuts", "saltysalt", 1, 16, "sha1");
   const iv = Buffer.alloc(16, 0x20);
   const body = hostKey
-    ? Buffer.concat([crypto.createHash("sha256").update(hostKey, "utf8").digest(), Buffer.from(plaintext, "utf8")])
+    ? Buffer.concat([nodeCrypto.createHash("sha256").update(hostKey, "utf8").digest(), Buffer.from(plaintext, "utf8")])
     : Buffer.from(plaintext, "utf8");
-  const cipher = crypto.createCipheriv("aes-128-cbc", key, iv);
+  const cipher = nodeCrypto.createCipheriv("aes-128-cbc", key, iv);
   return Buffer.concat([Buffer.from("v10", "ascii"), cipher.update(body), cipher.final()]);
 }
 

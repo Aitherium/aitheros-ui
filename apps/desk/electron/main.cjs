@@ -10970,7 +10970,7 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
           text: `${String(title).slice(0, 140)}${summary ? ` — ${String(summary).slice(0, 180)}` : ""}`,
           source: "browser:decide",
         });
-        return { ok: true, queued: true, title, url, openCardsCount: Array.isArray(q && q.cards) ? q.cards.length : 0 };
+        return { ok: true, queued: true, title, urgency, url, openCardsCount: Array.isArray(q && q.cards) ? q.cards.length : 0 };
       },
       rails(opts = {}) {
         return browserWindow.setRailsState(opts || {});
@@ -11169,6 +11169,7 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
           return { ok: true, action: "open-url", url: verdict.url };
         }
         if (act === "files") {
+          const os = require("node:os");
           if (process.platform === "linux") {
             const { spawn } = require("node:child_process");
             const strata = path.join(os.homedir(), ".local", "bin", "awnix-strata-files");
