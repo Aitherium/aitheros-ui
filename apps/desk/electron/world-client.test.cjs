@@ -77,7 +77,7 @@ test("only public read routes are ever requested", async () => {
   await client.layers();
   await client.pins();
   for (const call of f.calls) {
-    assert.match(call.url, /^https:\/\/shadowbroker\.aitherium\.com\/api\/ai\//);
+    assert.match(call.url, /^https:\/\/aithernet\.aitherium\.com\/api\/ai\//);
     assert.equal(call.init.method, undefined);
   }
 });
@@ -85,6 +85,6 @@ test("only public read routes are ever requested", async () => {
 test("pinLine and mapUrl render a pin for a room or a page", () => {
   const line = world.pinLine({ label: "Port", kind: "ship", lat: 44.6166, lng: 33.5254 });
   assert.equal(line, "- Port [ship] (44.6166, 33.5254)");
-  assert.equal(world.mapUrl({ lat: 44.6166, lng: 33.5254 }), "https://shadowbroker.aitherium.com/?lat=44.6166&lng=33.5254");
-  assert.equal(world.mapUrl({}), "https://shadowbroker.aitherium.com");
+  assert.equal(world.mapUrl({ lat: 44.6166, lng: 33.5254 }), "https://aithernet.aitherium.com/?lat=44.6166&lng=33.5254");
+  assert.equal(world.mapUrl({}), "https://aithernet.aitherium.com");
 });

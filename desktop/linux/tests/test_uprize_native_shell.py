@@ -305,8 +305,8 @@ def test_desktop_canvas_beadspace_and_3d_planet_earth_globe():
     assert live_bs["awsh_sessions"] == 2
     assert "AitherZeal-35B" in live_bs["llm_model"]
 
-    # ShadowBroker :8240 poller: offline fallback + live threat markers
-    off_sb = cv.poll_shadowbroker_globe(fetcher=lambda _u, _t: None)
+    # AitherNet :8240 poller: offline fallback + live threat markers
+    off_sb = cv.poll_aithernet_globe(fetcher=lambda _u, _t: None)
     assert off_sb["online"] is False
     assert off_sb["source"] == "offline_fallback"
     assert len(off_sb["markers"]) >= 5
@@ -322,9 +322,9 @@ def test_desktop_canvas_beadspace_and_3d_planet_earth_globe():
             return {"ok": True}
         return None
 
-    live_sb = cv.poll_shadowbroker_globe(fetcher=fake_sb)
+    live_sb = cv.poll_aithernet_globe(fetcher=fake_sb)
     assert live_sb["online"] is True
-    assert live_sb["source"] == "shadowbroker:8240"
+    assert live_sb["source"] == "aithernet:8240"
     assert live_sb["markers"][0]["label"] == "Zurich Anomaly"
 
     # 3D Planet Earth projection, rotation & clickable marker hit-testing

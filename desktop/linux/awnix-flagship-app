@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""awnix-flagship-app — Native launcher for AitherOS flagship agent, studio, engine, game & AitherNet apps.
+
+Ensures `awnix-mission-control.service` (:9446) is live and hosts the target app
+via `awnix-host --id <id> --url http://127.0.0.1:9446/apps/<id>/` so every app
+receives a guaranteed-unique Wayland `app_id`, live DarkGlass theme tokens, and
+capability-enforced OS bridge APIs.
+
+Supports `--check-runtime` for declarative extension `smoke_cmd` verification.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import List, Optional
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+import awnix_agent_apps as apps_mod  # noqa: E402
+
+
+def _port_open(port: int, timeout: float = 0.4) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _ensure_mission_control() -> bool:
+    if _port_open(9446):
+        return True
+    subprocess.run(
+        ["systemctl", "--user", "start", "awnix-mission-control.service"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    for _ in range(25):
+        if _port_open(9446):
+            return True
+        time.sleep(0.12)
+    mc_bin = Path.home() / ".local" / "bin" / "awnix-mission-control-server"
+    if not mc_bin.is_file():
+        mc_bin = Path(_SCRIPT_DIR) / "awnix-mission-control-server"
+    if mc_bin.is_file():
+        py_bin = shutil.which("python3.11") or shutil.which("python3") or sys.executable
+        subprocess.Popen(
+            [py_bin, str(mc_bin)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+        for _ in range(25):
+            if _port_open(9446):
+                return True
+            time.sleep(0.12)
+    return False
+
+
+def _find_awnix_host() -> str:
+    for cand in (
+        Path.home() / ".local" / "bin" / "awnix-host",
+        Path(_SCRIPT_DIR) / "awnix-host",
+    ):
+        if cand.is_file():
+            return str(cand)
+    return shutil.which("awnix-host") or ""
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="Launch an AitherOS flagship agent or studio app")
+    ap.add_argument("app_id", choices=sorted(apps_mod.FLAGSHIP_APPS.keys()))
+    ap.add_argument("--check-runtime", action="store_true", help="Verify runtime prerequisites and exit")
+    ap.add_argument("--dry-run", action="store_true", help="Print resolved launch command without executing")
+    ap.add_argument("--direct-engine", action="store_true", help="For darkmatter-engine, auto-start :8480 before launching")
+    args = ap.parse_args(argv)
+
+    spec = apps_mod.FLAGSHIP_APPS[args.app_id]
+    host_bin = _find_awnix_host()
+    if args.check_runtime:
+        payload = {
+            "ok": bool(host_bin),
+            "app_id": args.app_id,
+            "title": spec["title"],
+            "awnix_host": host_bin,
+            "mission_control_9446": _port_open(9446),
+        }
+        print(json.dumps(payload, indent=2))
+        return 0 if payload["ok"] else 1
+
+    url = f"http://127.0.0.1:9446/apps/{args.app_id}/"
+    py_bin = shutil.which("python3.11") or shutil.which("python3") or sys.executable
+    cmd = [py_bin, host_bin, "--id", args.app_id, "--url", url, "--title", spec["title"]]
+
+    if args.dry_run:
+        print(json.dumps({"ok": True, "app_id": args.app_id, "cmd": cmd, "url": url}, indent=2))
+        return 0
+
+    if not host_bin:
+        print("awnix-flagship-app: awnix-host not found", file=sys.stderr)
+        return 1
+
+    if not _ensure_mission_control():
+        print("awnix-flagship-app: mission-control (:9446) did not start", file=sys.stderr)
+        return 1
+
+    if args.app_id == "darkmatter-engine" and args.direct_engine:
+        apps_mod.start_darkmatter_engine(8480)
+
+    os.execv(cmd[0], cmd)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

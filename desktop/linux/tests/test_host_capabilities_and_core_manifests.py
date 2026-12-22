@@ -32,15 +32,25 @@ EXTENSIONS_DIR = LINUX_DIR / "extensions"
 CORE_APPS_CONF = LINUX_DIR / "hypr-conf.d" / "89-awnix-core-apps.conf"
 
 EXPECTED_BUNDLED_IDS = (
+    "aithernet",
+    "atlas",
     "capture-bar",
     "capture-studio",
     "control-center",
+    "dark-matters",
+    "darkmatter-engine",
+    "demi",
     "doctor",
+    "eusyra-studio",
+    "hera",
+    "iris",
     "manual",
     "mission-control",
     "record-studio",
+    "saga",
     "strata-files",
     "theme-studio",
+    "vera",
 )
 
 

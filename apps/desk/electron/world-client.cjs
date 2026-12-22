@@ -25,7 +25,8 @@
  * Pure except the injected fetch, so every verb is asserted under node --test.
  */
 
-const DEFAULT_BASE = "https://shadowbroker.aitherium.com";
+const DEFAULT_BASE = "https://aithernet.aitherium.com";
+const LEGACY_BASE = "https://shadowbroker.aitherium.com";
 const TIMEOUT_MS = 20_000;
 const MAX_PINS = 5_000;
 
@@ -36,7 +37,7 @@ function createClient({ base = DEFAULT_BASE, fetchImpl, timeoutMs = TIMEOUT_MS }
   const root = str(base).replace(/\/+$/, "") || DEFAULT_BASE;
 
   async function get(path) {
-    if (typeof fetchImpl !== "function") return { ok: false, error: "no fetch for ShadowBroker" };
+    if (typeof fetchImpl !== "function") return { ok: false, error: "no fetch for AitherNet" };
     let res;
     const timer = typeof AbortController === "function" ? new AbortController() : null;
     const timed = timer ? setTimeout(() => timer.abort(), timeoutMs) : null;
@@ -47,17 +48,17 @@ function createClient({ base = DEFAULT_BASE, fetchImpl, timeoutMs = TIMEOUT_MS }
       });
     } catch (error) {
       const why = (error && error.name === "AbortError") ? `no answer in ${timeoutMs} ms` : ((error && error.message) || String(error));
-      return { ok: false, unreachable: true, error: `ShadowBroker did not answer (${why})` };
+      return { ok: false, unreachable: true, error: `AitherNet did not answer (${why})` };
     } finally {
       if (timed) clearTimeout(timed);
     }
-    if (res.status === 404) return { ok: false, error: "ShadowBroker has no such route" };
-    if (!res.ok) return { ok: false, status: res.status, error: `ShadowBroker answered ${res.status}` };
+    if (res.status === 404) return { ok: false, error: "AitherNet has no such route" };
+    if (!res.ok) return { ok: false, status: res.status, error: `AitherNet answered ${res.status}` };
     let json;
     try {
       json = await res.json();
     } catch {
-      return { ok: false, error: "ShadowBroker answered with something that is not JSON" };
+      return { ok: false, error: "AitherNet answered with something that is not JSON" };
     }
     return { ok: true, data: json };
   }
@@ -68,7 +69,7 @@ function createClient({ base = DEFAULT_BASE, fetchImpl, timeoutMs = TIMEOUT_MS }
     if (!r.ok) return r;
     const raw = r.data;
     const list = Array.isArray(raw) ? raw : (isObj(raw) && Array.isArray(raw.layers) ? raw.layers : null);
-    if (!list) return { ok: false, error: "ShadowBroker's layer route has an unfamiliar shape" };
+    if (!list) return { ok: false, error: "AitherNet's layer route has an unfamiliar shape" };
     const out = list.map((item) => (isObj(item)
       ? { id: str(item.id || item.key || item.name), label: str(item.label || item.name || item.id), on: item.enabled !== false }
       : { id: String(item), label: String(item), on: true })).filter((l) => l.id);
@@ -81,7 +82,7 @@ function createClient({ base = DEFAULT_BASE, fetchImpl, timeoutMs = TIMEOUT_MS }
     if (!r.ok) return r;
     const raw = r.data;
     const list = Array.isArray(raw) ? raw : (isObj(raw) && Array.isArray(raw.pins) ? raw.pins : null);
-    if (!list) return { ok: false, error: "ShadowBroker's pin route has an unfamiliar shape" };
+    if (!list) return { ok: false, error: "AitherNet's pin route has an unfamiliar shape" };
     const capped = list.slice(0, MAX_PINS);
     const out = capped.map((p, i) => {
       const pin = isObj(p) ? p : {};
@@ -136,4 +137,4 @@ function mapUrl(pin, base = DEFAULT_BASE) {
   return `${root}/?lat=${Number(p.lat)}&lng=${Number(p.lng)}`;
 }
 
-module.exports = { createClient, pinLine, mapUrl, DEFAULT_BASE };
+module.exports = { createClient, pinLine, mapUrl, DEFAULT_BASE, LEGACY_BASE };

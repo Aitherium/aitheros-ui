@@ -56,6 +56,19 @@ NEW_WAVE_CORE_IDS = (
     "aither-voice",
 )
 
+FLAGSHIP_AGENT_STUDIO_IDS = (
+    "atlas",
+    "iris",
+    "saga",
+    "demi",
+    "vera",
+    "hera",
+    "eusyra-studio",
+    "darkmatter-engine",
+    "dark-matters",
+    "aithernet",
+)
+
 
 def _sample_manifest(ext_id: str, **overrides: Any) -> Dict[str, Any]:
     doc: Dict[str, Any] = {
@@ -387,9 +400,9 @@ def test_expanded_bundled_manifests_count_validity_uniqueness_and_hypr_compilati
     manifest_files = sorted(EXTENSIONS_DIR.glob("*.extension.json"))
     found_ids = [p.name.removesuffix(".extension.json") for p in manifest_files]
 
-    assert 18 <= len(manifest_files) <= 22, f"Expected 18-22 bundled core manifests, found {len(manifest_files)}: {found_ids}"
-    for req_id in (*ORIGINAL_CORE_IDS, *NEW_WAVE_CORE_IDS):
-        assert req_id in found_ids, f"Missing expected core manifest: {req_id}.extension.json"
+    assert len(manifest_files) >= 30, f"Expected >= 30 bundled core + flagship manifests, found {len(manifest_files)}: {found_ids}"
+    for req_id in (*ORIGINAL_CORE_IDS, *NEW_WAVE_CORE_IDS, *FLAGSHIP_AGENT_STUDIO_IDS):
+        assert req_id in found_ids, f"Missing expected core/flagship manifest: {req_id}.extension.json"
 
     seen_ids: set[str] = set()
     seen_classes: Dict[str, str] = {}
