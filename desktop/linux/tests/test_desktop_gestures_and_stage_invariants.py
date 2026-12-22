@@ -111,6 +111,11 @@ def test_3f_down_minimize_restores_geometry_and_tiling_and_never_toggles_stage(m
     monkeypatch.setattr(g, "STAGE_SOCK", tmp_path / "missing-stage.sock")
     monkeypatch.setattr(g, "_touch_layout_self", lambda: None)
     monkeypatch.setattr(g, "_hypr_batch", lambda cmds: batches.append(list(cmds)))
+    monkeypatch.setattr(
+        g,
+        "_hypr_json",
+        lambda _args: [{"address": "0xwin1", "workspace": {"id": -66, "name": "special:hotbar"}, "floating": True}],
+    )
     monkeypatch.setattr(g.time, "sleep", lambda _s: None)
     monkeypatch.setattr(
         g.subprocess,
@@ -128,11 +133,14 @@ def test_3f_down_minimize_restores_geometry_and_tiling_and_never_toggles_stage(m
         was_floating=False,
     )
     assert any("awnix-mmo-hotbar" in c[0] and c[1:] == ["send-active", "0xwin1"] for c in subproc_calls)
-    # Final batch after moving off-screen MUST restore opacity and retile tiled windows!
+    # Final batch after moving to special:hotbar MUST restore opacity + full orig geometry and
+    # NEVER dispatch `settiled` into special:hotbar (Hyprland 0.45+ immediately ejects special
+    # windows back onto the active workspace on `settiled`!).
     assert batches[-1] == [
         "dispatch setprop address:0xwin1 alpha 1.00 lock",
-        "dispatch settiled address:0xwin1",
-    ], f"Expected retile + alpha restore after minimize, got {batches[-1]}"
+        "dispatch resizewindowpixel exact 1898 1146,address:0xwin1",
+        "dispatch movewindowpixel exact 11 43,address:0xwin1",
+    ], f"Expected full-size + alpha restore (without settiled) after minimize, got {batches[-1]}"
 
     # Stage Manager ON: restores orig_rect + alpha 1.00 BEFORE calling _stage_ipc(park)
     batches.clear()

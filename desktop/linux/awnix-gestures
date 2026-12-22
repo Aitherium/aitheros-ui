@@ -1439,8 +1439,15 @@ class SwipeDownMinimizer:
 
         _LAST_MIN_TS = time.monotonic()
         print(f"[gesture] swipe_down_min mode=dock addr={addr} was_floating={was_floating}", flush=True)
-        # Move locked window into special:hotbar/minimized, then restore its full geometry/tiling + opacity
-        # so recalling it later NEVER leaves a 34%-shrunk floating box at the bottom of the screen!
+        # Move locked window into special:hotbar/minimized, then restore its full geometry + opacity
+        # while parked in special:hotbar so recalling it later NEVER leaves a 34%-shrunk box!
+        # CRITICAL HYPRLAND 0.45+ INVARIANT:
+        # NEVER dispatch `settiled` on a window parked in `special:hotbar` / `special:minimized`!
+        # In Hyprland 0.45+, `settiled` on a special-workspace window immediately ejects it back
+        # onto the active regular workspace (`movewindowv2>>addr,active_ws`), causing EVERY tiled /
+        # newly created window to pop right back open 6ms after minimizing!
+        # Retiling happens cleanly on recall (`awnix-mmo-hotbar` / `awnix-window-strip`) AFTER
+        # moving the window back onto a real numbered workspace.
         try:
             subprocess.run(
                 [_bin("awnix-mmo-hotbar"), "send-active", addr],
@@ -1452,12 +1459,26 @@ class SwipeDownMinimizer:
             )
         except Exception:
             hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} send-active {addr}")
-        restore_cmds = [f"dispatch setprop address:{addr} alpha 1.00 lock"]
-        if was_floating:
-            restore_cmds.append(f"dispatch resizewindowpixel exact {ow} {oh},address:{addr}")
-            restore_cmds.append(f"dispatch movewindowpixel exact {ox} {oy},address:{addr}")
-        else:
-            restore_cmds.append(f"dispatch settiled address:{addr}")
+
+        # Fail-safe verification: regardless of app class or whether awnix-mmo-hotbar knew about
+        # the window, guarantee `addr` actually landed in `special:hotbar` / `special:minimized`.
+        try:
+            clients_after = _hypr_json(["clients"]) or []
+            cur_win = next(
+                (c for c in clients_after if isinstance(c, dict) and str(c.get("address") or "") == addr),
+                None,
+            )
+            cur_ws_name = str(((cur_win or {}).get("workspace") or {}).get("name") or "")
+            if cur_win is not None and not cur_ws_name.startswith("special:"):
+                _hypr_batch([f"dispatch movetoworkspacesilent special:hotbar,address:{addr}"])
+        except Exception:
+            pass
+
+        restore_cmds = [
+            f"dispatch setprop address:{addr} alpha 1.00 lock",
+            f"dispatch resizewindowpixel exact {ow} {oh},address:{addr}",
+            f"dispatch movewindowpixel exact {ox} {oy},address:{addr}",
+        ]
         _touch_layout_self()
         _hypr_batch(restore_cmds)
 
