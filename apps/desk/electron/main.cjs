@@ -10907,6 +10907,7 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
             open: Boolean(browserWindow.isBrowserWindowOpen()),
             activeUrl: tab.url,
             activeTitle: tab.title,
+            panelMode: tab.panelMode || "connect",
             avatarHiddenByOs: browserWindow.isAvatarHiddenByOs(),
           },
           obscura,
@@ -11127,6 +11128,17 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
       chuzzBridge,
       protonBridge,
       browserStack,
+      copilotSessionProvider: async () => {
+        const tok = await browserWindow.onlineToken().catch(() => "");
+        const { harnessToken } = require("./sessions-client.cjs");
+        const acct = typeof desktopAccount === "function" ? desktopAccount() : null;
+        return {
+          authenticated: Boolean(tok),
+          token: tok || "",
+          harness_token: typeof harnessToken === "function" ? (harnessToken() || "") : "",
+          user: acct && acct.user ? acct.user : null,
+        };
+      },
       socialAutomation,
       browserHandler: (url) => {
         const verdict = browserPolicy.sanitizeUrl(url);

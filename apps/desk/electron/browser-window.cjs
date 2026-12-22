@@ -2813,13 +2813,56 @@ function setRailsState({ railCollapsed, panelCollapsed, dockOpen, shellMode } = 
   };
 }
 
+let panelSurfaceMode = "connect";
+
+/**
+ * Upgrade the right-hand assistant panel to the real full awcopilot UI
+ * (:9446 on awnix, or awdesk's own :47931/copilot/ cross-platform bridge) while
+ * keeping ASSISTANT_PANEL as the instant zero-dependency fallback.
+ */
+async function mountAwcopilotPanel(view) {
+  if (!alive(view)) return { ok: false, mode: "connect" };
+  const host = require("./copilot-panel-host.cjs");
+  const bridgePort = Number(process.env.DESK_BRIDGE_PORT || 47931);
+  const targetUrl = await host.resolveAwcopilotUrl({ env: process.env, bridgePort }).catch(() => null);
+  if (!targetUrl || !alive(view)) return { ok: false, mode: "connect" };
+  const wc = view.webContents;
+  // Allow loopback /copilot/ navigations; route external links straight into a new AitherBrowser tab!
+  wc.removeAllListeners("will-navigate");
+  wc.on("will-navigate", (event, nextUrl) => {
+    if (host.isCopilotPanelUrl(nextUrl)) return;
+    event.preventDefault();
+    if (/^https?:\/\//i.test(String(nextUrl || ""))) openTab("you", nextUrl, { activate: true });
+  });
+  wc.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(String(url || ""))) openTab("you", url, { activate: true });
+    return { action: "deny" };
+  });
+  // awcopilot's 6-tab bar looks crisp at 1.05x on HiDPI without clipping tab titles.
+  const copilotZoom = resolveBrowserBaseZoom() > 1.05 ? 1.05 : 1.0;
+  const applyZoom = () => {
+    try { if (!wc.isDestroyed()) wc.setZoomFactor(copilotZoom); } catch { /* closing */ }
+  };
+  wc.on("dom-ready", applyZoom);
+  try {
+    await wc.loadURL(targetUrl);
+    applyZoom();
+    panelSurfaceMode = "awcopilot";
+    return { ok: true, mode: "awcopilot", url: targetUrl };
+  } catch {
+    panelSurfaceMode = "connect";
+    return { ok: false, mode: "connect" };
+  }
+}
+
 function getActiveTabInfo() {
   const view = activeView();
-  if (!view) return { open: Boolean(win && !win.isDestroyed()), url: "", title: "" };
+  if (!view) return { open: Boolean(win && !win.isDestroyed()), url: "", title: "", panelMode: panelSurfaceMode };
   return {
     open: true,
     url: view.webContents.getURL() || "",
     title: view.webContents.getTitle() || "",
+    panelMode: panelSurfaceMode,
   };
 }
 
@@ -4093,6 +4136,7 @@ function railState() {
     // Reveal the non-primary destinations (the rail's "More destinations").
     allSections: Boolean(p.railAllSections),
     docked,
+    avatarHiddenByOs: isAvatarHiddenByOs(),
     slot: rects ? rects.avatar : null,
     // The owner's arrangement (desk-layout arrangeRail) BEFORE the five-row cap, so
     // "+N more" applies to the rail they arranged. Pinned is always a primary section.
@@ -5246,6 +5290,7 @@ function createBrowserWindow({ askAgent: ask = null, url = null, home = true } =
   stageDragging = false;
   panelView = createAssistantPanel(WebContentsView);
   win.contentView.addChildView(panelView);
+  void mountAwcopilotPanel(panelView);
   win.on("resize", layout);
   win.on("resized", layout);
   // A docked avatar is an owned window: it follows the browser, so every geometry
@@ -6119,6 +6164,77 @@ function wireIpc() {
   ipcMain.handle("desk:browser-import-chromium", async (event, opts) => {
     if (!fromPanel(event)) return { ok: false };
     return importFromChromiumProfile(opts && typeof opts === "object" ? opts : {});
+  });
+  // Native awcopilot panel bridge (connect-panel-preload.cjs -> window.chrome.tabs / scripting / identity)
+  ipcMain.handle("desk:copilot-tabs-query", (event, queryInfo) => {
+    if (!fromPanel(event)) return [];
+    const host = require("./copilot-panel-host.cjs");
+    const list = tabs ? tabs.tabs.map((t) => {
+      const v = viewOf(t.id);
+      return {
+        id: t.id,
+        active: t.id === tabs.active,
+        pinned: Boolean(t.pinned),
+        url: alive(v) ? (v.webContents.getURL() || "") : "",
+        title: alive(v) ? (v.webContents.getTitle() || t.label || "") : (t.label || ""),
+        loading: alive(v) ? Boolean(v.webContents.isLoading()) : false,
+      };
+    }) : [];
+    return host.formatChromeTabs(list, { activeOnly: Boolean(queryInfo && queryInfo.active) });
+  });
+  ipcMain.handle("desk:copilot-tab-create", (event, opts) => {
+    if (!fromPanel(event)) return { ok: false };
+    const raw = String((opts && opts.url) || "").trim();
+    if (!policy.isNavigable(raw)) return { ok: false, error: "only http(s) URLs may open in a tab" };
+    const opened = openTab("you", raw, { activate: !(opts && opts.active === false) });
+    return opened && opened.ok ? { id: opened.id, url: raw, active: true, windowId: 1 } : { ok: false };
+  });
+  ipcMain.handle("desk:copilot-read-tab", async (event, tabId) => {
+    if (!fromPanel(event)) return { ok: false, reason: "not the browser panel" };
+    const id = tabId != null && Number.isFinite(Number(tabId)) ? Number(tabId) : (tabs ? tabs.active : null);
+    const view = id != null ? viewOf(id) : activeView();
+    if (!alive(view)) return { ok: false, reason: "no active tab" };
+    const url = view.webContents.getURL() || "";
+    const title = view.webContents.getTitle() || "";
+    if (!policy.isNavigable(url)) return { ok: true, url, title, text: "", selection: "" };
+    try {
+      const readCode = `(() => {
+        const sel = String(window.getSelection ? window.getSelection() : "").trim().slice(0, 8000);
+        const raw = document.body ? String(document.body.innerText || "") : "";
+        const text = raw.replace(/\\n{3,}/g, "\\n\\n").trim().slice(0, 24000);
+        return { ok: true, url: location.href, title: document.title || "", text, selection: sel };
+      })()`;
+      const result = await view.webContents.executeJavaScriptInIsolatedWorld(ISOLATED_WORLD_ID, [{ code: readCode }], false);
+      return result && typeof result === "object" ? result : { ok: true, url, title, text: "", selection: "" };
+    } catch (err) {
+      return { ok: false, reason: String((err && err.message) || err) };
+    }
+  });
+  ipcMain.handle("desk:copilot-capture-tab", async (event) => {
+    if (!fromPanel(event)) return null;
+    const view = activeView();
+    if (!alive(view)) return null;
+    try {
+      const img = await view.webContents.capturePage();
+      if (!img || img.isEmpty()) return null;
+      return img.toDataURL();
+    } catch {
+      return null;
+    }
+  });
+  ipcMain.handle("desk:copilot-desk-session", async (event) => {
+    if (!fromPanel(event)) return {};
+    try {
+      const tok = await onlineToken();
+      const { harnessToken } = require("./sessions-client.cjs");
+      return {
+        authenticated: Boolean(tok),
+        token: tok || "",
+        harness_token: typeof harnessToken === "function" ? (harnessToken() || "") : "",
+      };
+    } catch {
+      return {};
+    }
   });
   // Downloads: the panel shows the shelf; "Show" opens only a FINISHED file's folder.
   ipcMain.on("desk:browser-downloads-clear", (event) => {
