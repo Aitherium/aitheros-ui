@@ -1942,6 +1942,7 @@ function createBridgeServer({
 
     if (
       request.url === "/browser/engines"
+      || request.url === "/browser/tabs"
       || request.url === "/browser/browse"
       || request.url === "/browser/find"
       || request.url === "/browser/decide"
@@ -1983,6 +1984,16 @@ function createBridgeServer({
       if (request.url === "/browser/engines") {
         if (request.method !== "GET") { response.writeHead(405, { ...cors, allow: "GET" }); response.end(); return; }
         Promise.resolve().then(() => browserStack.engines()).then(replyJson, replyErr);
+        return;
+      }
+      if (request.url === "/browser/tabs") {
+        if (request.method !== "GET") { response.writeHead(405, { ...cors, allow: "GET" }); response.end(); return; }
+        if (typeof browserStack.tabs !== "function") {
+          response.writeHead(404, { ...cors, "content-type": "application/json" });
+          response.end(JSON.stringify({ ok: false, error: "browser tabs unavailable" }));
+          return;
+        }
+        Promise.resolve().then(() => browserStack.tabs()).then(replyJson, replyErr);
         return;
       }
       if (request.method !== "POST") { response.writeHead(405, { ...cors, allow: "POST" }); response.end(); return; }

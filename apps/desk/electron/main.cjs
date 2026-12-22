@@ -10931,6 +10931,18 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
           },
         };
       },
+      tabs() {
+        const tab = browserWindow.getActiveTabInfo();
+        const tabs = typeof browserWindow.ownerTabs === "function" ? browserWindow.ownerTabs() : [];
+        return {
+          ok: true,
+          open: Boolean(browserWindow.isBrowserWindowOpen()),
+          activeUrl: tab.url,
+          activeTitle: tab.title,
+          panelMode: tab.panelMode || "connect",
+          tabs,
+        };
+      },
       async browse({ url = "", engine = "auto", mode = "markdown", openGui = false } = {}) {
         const target = String(url || "").trim();
         const eng = String(engine || "auto").trim().toLowerCase();
@@ -11234,7 +11246,25 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
         if (mode === "overlay") {
           const verdict = requestLivingDesktop();
           if (!verdict.ok) return { ...verdict, opened: null, ...desktopStatus() };
-        } else if (mode === "app") showDesktopApp();
+        } else if (mode === "app") {
+          // Owner 2026-12-22: `awdesk open` / POST /desktop/app MUST raise the real native
+          // AitherDesk outer shell / AitherBrowser workspace (left rail, tabs, awcopilot panel,
+          // Decisions & Avatar), NEVER living-desktop-window's hosted aitherium.com/os/ page
+          // (which could restore GobboNet instead of AitherDesk).
+          const bw = browserWindow.createBrowserWindow({ askAgent: browserAskAgent });
+          const tab = browserWindow.getActiveTabInfo();
+          return {
+            ok: Boolean(bw),
+            opened: bw ? "app" : null,
+            surface: "aitherdesk",
+            browser: {
+              open: Boolean(browserWindow.isBrowserWindowOpen()),
+              activeUrl: tab.url,
+              activeTitle: tab.title,
+            },
+            ...desktopStatus(),
+          };
+        }
         return { ok: true, opened: mode === "status" ? null : mode, ...desktopStatus() };
       },
       orbContextHandler: async (action, body) => {

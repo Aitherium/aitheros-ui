@@ -390,6 +390,19 @@ def _ensure_awdesk_bridge() -> bool:
     return False
 
 
+def _awdesk_aitherbrowser_open() -> bool:
+    """Return True if the live awdesk bridge confirms its native AitherBrowser window is open."""
+    try:
+        with urllib.request.urlopen(AWDESK_BRIDGE_URL.rstrip("/") + "/browser/engines", timeout=1.5) as resp:
+            if not (200 <= resp.status < 300):
+                return False
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            ab = data.get("aitherbrowser") if isinstance(data, dict) else None
+            return bool(isinstance(ab, dict) and ab.get("open"))
+    except Exception:
+        return False
+
+
 def _open_in_aitherbrowser(urls: List[str], *, new_tab: bool = False, private: bool = False) -> bool:
     # Hard anti-recursion guard: never re-enter awdesk if spawned via xdg-open from awdesk
     if int(os.environ.get("AWNIX_BROWSER_REENTRY") or "0") >= 1:
@@ -409,15 +422,19 @@ def _open_in_aitherbrowser(urls: List[str], *, new_tab: bool = False, private: b
         ok = _awdesk_post("/commands/run", {"id": "browser.open"})
     if not ok:
         return False
-    # Under Hyprland, verify that an Aither Browser window actually mapped instead of
-    # blindly trusting a 200 OK from a bridge that silently no-opped.
+    # Under Hyprland, wait up to 5.0s for a cold-starting AitherBrowser window to map
+    # (never timing out at 1.5s and falsely falling back to standalone Chuzz), and focus it
+    # so cross-workspace or minimized AitherBrowser windows immediately come into view.
     if shutil.which("hyprctl"):
-        for _ in range(15):
+        for _ in range(50):
             clients = _hypr_json(["clients"]) or []
             win = find_aitherbrowser_window(clients)
             if win and win.get("address"):
+                _focus_window(win)
                 return True
             time.sleep(0.1)
+        if _awdesk_aitherbrowser_open():
+            return True
         return False
     return True
 
@@ -554,7 +571,28 @@ def main(argv: List[str]) -> int:
                 return 0
         if _open_in_aitherbrowser(urls, new_tab=want_new_tab, private=want_incognito):
             return 0
-        # Fallback if awdesk bridge binary is absent: Chuzz -> Chromium
+        # Explicit --aitherbrowser MUST NEVER silently spawn standalone Chuzz or bare Chromium.
+        if forced_exe == "aitherbrowser":
+            if shutil.which("notify-send"):
+                try:
+                    subprocess.Popen(
+                        [
+                            "notify-send",
+                            "-a",
+                            "AitherBrowser",
+                            "-t",
+                            "4000",
+                            "AitherBrowser unavailable",
+                            "Could not reach AitherDesk (:47931). Start awdesk --background.",
+                        ],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                except Exception:
+                    pass
+            sys.stderr.write("awnix-open-browser: AitherBrowser inside AitherDesk (:47931) unavailable\n")
+            return 1
+        # Fallback only when implicit default and awdesk bridge binary is absent: Chuzz -> Chromium
         chuzz = shutil.which("chuzz-gui") or str(Path.home() / ".local/bin/chuzz-gui")
         exe = chuzz if Path(chuzz).is_file() else (shutil.which("chromium-browser") or "chromium-browser")
 
