@@ -1739,6 +1739,10 @@ def _collect_artifact_plan(
                         is_themed = False
                 if not is_themed:
                     plan.append((src, theme_wb, 0o644, "waybar", "theme/waybar.css"))
+            if name in ("waybar-unified.jsonc", "waybar.jsonc"):
+                legacy_share_wb = home / ".local" / "share" / "awnix" / name
+                if legacy_share_wb.is_file():
+                    plan.append((src, legacy_share_wb, 0o644, "waybar", f"share-awnix/{name}"))
 
     for name in HYPR_USER_FILES:
         src = source_linux_dir / name
