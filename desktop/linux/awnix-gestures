@@ -124,6 +124,9 @@ SWIPE_CLOSE_COMMIT_DIST: float = 40.0
 SWIPE_CLOSE_FLICK_MIN_DIST: float = 28.0
 SWIPE_CLOSE_FLICK_PEAK_VY: float = 12.0
 SWIPE_CLOSE_FLICK_END_VY: float = 4.0
+SWIPE_CLOSE_CONFIRM_WINDOW_S: float = 2.5
+SWIPE_CLOSE_CONFIRM_MIN_GAP_S: float = 0.20
+SWIPE_CLOSE_ARMED_ALPHA: float = 0.88
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "swipe_min_dist": 38.0,
@@ -196,6 +199,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "hold_min_duration_s": 0.42,
     "hold_3f_voice": False,              # Never fire Voice Dictate from accidental bare 3F touchpad rests; require Super+3F Hold unless opted in
     "super_3f_down_close": True,         # Super + 3F Down closes the targeted real user window (never desktop/Desk/shell chrome)
+    "super_3f_down_double_swipe_close": True,  # Require a 2nd Super + 3F Down swipe on the same window within the confirm window before closing
+    "super_3f_down_close_confirm_window_s": SWIPE_CLOSE_CONFIRM_WINDOW_S,
+    "super_3f_down_close_min_gap_s": SWIPE_CLOSE_CONFIRM_MIN_GAP_S,
     "rune_double_tap_enabled": False,    # Disabled by default to prevent false Rune arming on Super+<key>
     "osd_enabled": True,
 }
@@ -454,13 +460,13 @@ def _bin(name: str) -> str:
     return str(p) if p.exists() else name
 
 
-def _osd(msg: str) -> None:
+def _osd(msg: str, *, timeout_ms: int = 900) -> None:
     if not load_config().get("osd_enabled", True):
         return
     try:
         subprocess.Popen(
             [
-                "notify-send", "-a", "awnix-gesture", "-t", "900",
+                "notify-send", "-a", "awnix-gesture", "-t", str(max(200, int(timeout_ms))),
                 "-h", "string:x-canonical-private-synchronous:gesture",
                 "Gesture", msg,
             ],
@@ -1853,6 +1859,177 @@ def should_commit_swipe_close(
     return False
 
 
+class CloseConfirmGate:
+    """Two-step double-swipe close confirmation gate for Super + 3F Down.
+
+    Prevents accidental single-swipe app kills:
+    - 1st Super + 3F Down arms the targeted window (subtle dim + OSD prompt).
+    - 2nd deliberate Super + 3F Down on the SAME window after min_gap_s and within
+      window_s confirms and closes it.
+    - Disarms cleanly on timeout, another gesture, or targeting a different window,
+      restoring window opacity to 1.00.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.armed_addr: str = ""
+        self.armed_title: str = ""
+        self.armed_at: float = 0.0
+        self._timer: threading.Timer | None = None
+
+    def _cancel_timer_locked(self) -> None:
+        if self._timer is not None:
+            try:
+                self._timer.cancel()
+            except Exception:
+                pass
+            self._timer = None
+
+    def _restore_alpha(self, addr: str) -> None:
+        if not addr:
+            return
+        _touch_layout_self()
+        _hypr_batch([f"dispatch setprop address:{addr} alpha 1.00 lock"])
+
+    def _apply_armed_visual(self, addr: str) -> None:
+        if not addr:
+            return
+        _touch_layout_self()
+        _hypr_batch([f"dispatch setprop address:{addr} alpha {SWIPE_CLOSE_ARMED_ALPHA:.2f} lock"])
+
+    def is_armed(self, addr: str = "", *, now: float | None = None, cfg: dict[str, Any] | None = None) -> bool:
+        now_t = time.monotonic() if now is None else float(now)
+        c = cfg if cfg is not None else load_config()
+        if not bool(c.get("super_3f_down_double_swipe_close", True)):
+            return False
+        window_s = max(0.4, float(c.get("super_3f_down_close_confirm_window_s", SWIPE_CLOSE_CONFIRM_WINDOW_S)))
+        expired_addr = ""
+        with self._lock:
+            if not self.armed_addr:
+                return False
+            if (now_t - self.armed_at) > window_s:
+                expired_addr = self.armed_addr
+                self.armed_addr = ""
+                self.armed_title = ""
+                self.armed_at = 0.0
+                self._cancel_timer_locked()
+            else:
+                return (not addr) or (self.armed_addr == str(addr))
+        if expired_addr:
+            self._restore_alpha(expired_addr)
+        return False
+
+    def disarm(self, reason: str = "manual", *, restore_visual: bool = True) -> bool:
+        prev_addr = ""
+        with self._lock:
+            if not self.armed_addr:
+                return False
+            prev_addr = self.armed_addr
+            self.armed_addr = ""
+            self.armed_title = ""
+            self.armed_at = 0.0
+            self._cancel_timer_locked()
+        if restore_visual and prev_addr:
+            self._restore_alpha(prev_addr)
+        print(f"[gesture] close_arm disarmed addr={prev_addr} reason={reason}", flush=True)
+        return True
+
+    def reset(self) -> None:
+        with self._lock:
+            self.armed_addr = ""
+            self.armed_title = ""
+            self.armed_at = 0.0
+            self._cancel_timer_locked()
+
+    def _on_timer_expire(self, expected_addr: str, expected_at: float) -> None:
+        restore_addr = ""
+        with self._lock:
+            if self.armed_addr == expected_addr and self.armed_at == expected_at:
+                restore_addr = self.armed_addr
+                self.armed_addr = ""
+                self.armed_title = ""
+                self.armed_at = 0.0
+                self._timer = None
+        if restore_addr:
+            self._restore_alpha(restore_addr)
+            print(f"[gesture] close_arm expired addr={restore_addr}", flush=True)
+
+    def evaluate(
+        self,
+        target: dict[str, Any],
+        *,
+        now: float | None = None,
+        cfg: dict[str, Any] | None = None,
+        schedule_timer: bool = True,
+    ) -> tuple[str, dict[str, Any]]:
+        """Evaluate a committed Super + 3F Down close gesture on a validated user window.
+
+        Returns ("arm" | "close" | "ignore", info).
+        """
+        addr = str(target.get("address") or "").strip()
+        title = _short_win_title(target)
+        c = cfg if cfg is not None else load_config()
+        if not bool(c.get("super_3f_down_double_swipe_close", True)):
+            self.disarm("disabled")
+            return ("close", {"confirmed": False, "addr": addr, "title": title})
+
+        now_t = time.monotonic() if now is None else float(now)
+        window_s = max(0.4, float(c.get("super_3f_down_close_confirm_window_s", SWIPE_CLOSE_CONFIRM_WINDOW_S)))
+        min_gap_s = max(0.0, float(c.get("super_3f_down_close_min_gap_s", SWIPE_CLOSE_CONFIRM_MIN_GAP_S)))
+        restore_prev = ""
+        action = "arm"
+        info: dict[str, Any] = {"addr": addr, "title": title, "window_s": window_s}
+
+        with self._lock:
+            if self.armed_addr and (now_t - self.armed_at) > window_s:
+                restore_prev = self.armed_addr
+                self.armed_addr = ""
+                self.armed_title = ""
+                self.armed_at = 0.0
+                self._cancel_timer_locked()
+
+            if self.armed_addr == addr:
+                elapsed = now_t - self.armed_at
+                if elapsed < min_gap_s:
+                    return ("ignore", {"addr": addr, "title": title, "elapsed": elapsed})
+                self.armed_addr = ""
+                self.armed_title = ""
+                self.armed_at = 0.0
+                self._cancel_timer_locked()
+                action = "close"
+                info = {"confirmed": True, "addr": addr, "title": title}
+            else:
+                if self.armed_addr and self.armed_addr != addr:
+                    restore_prev = self.armed_addr
+                    self._cancel_timer_locked()
+                self.armed_addr = addr
+                self.armed_title = title
+                self.armed_at = now_t
+                if schedule_timer:
+                    t = threading.Timer(window_s, self._on_timer_expire, args=(addr, now_t))
+                    t.daemon = True
+                    self._timer = t
+                    t.start()
+                action = "arm"
+                info = {"addr": addr, "title": title, "window_s": window_s}
+
+        if restore_prev and restore_prev != addr:
+            self._restore_alpha(restore_prev)
+
+        if action == "arm":
+            self._apply_armed_visual(addr)
+            arm_msg = f"✕ Swipe ↓ again to close {title}"
+            try:
+                _osd(arm_msg, timeout_ms=int(round(window_s * 1000)))
+            except TypeError:
+                _osd(arm_msg)
+            print(f"[gesture] close_arm armed addr={addr} title={title!r} window_s={window_s:.2f}", flush=True)
+        return (action, info)
+
+
+_CLOSE_CONFIRM_GATE = CloseConfirmGate()
+
+
 class SwipeDownCloser:
     """Live 60Hz animated Super + 3-finger downward drag-to-close controller.
 
@@ -1935,7 +2112,8 @@ class SwipeDownCloser:
             self.peak_vy = float(state.get("peak_vy", 0.0))
             self.last_vy = float(state.get("last_vy", 0.0))
             self.engaged = True
-            _osd(f"✕ Pull down to close {self.title}")
+            armed_now = _CLOSE_CONFIRM_GATE.is_armed(self.addr)
+            _osd(f"✕ Pull down to confirm close: {self.title}" if armed_now else f"✕ Pull down to arm close: {self.title}")
             return True
 
     def _engage(self) -> bool:
@@ -1955,10 +2133,16 @@ class SwipeDownCloser:
         self.cur_alpha = 1.0
         self.was_floating = bool(win.get("floating"))
         self.work = _work_area()
+        armed_now = _CLOSE_CONFIRM_GATE.is_armed(self.addr)
+        engage_msg = (
+            f"✕ Pull down to confirm close: {self.title}"
+            if armed_now
+            else f"✕ Pull down to arm close: {self.title}"
+        )
         if _is_win_fullscreen(win):
             self.fullscreen_only = True
             self.engaged = True
-            _osd(f"✕ Pull down to close {self.title}")
+            _osd(engage_msg)
             return True
         sz = win.get("size") or [0, 0]
         at = win.get("at") or [0, 0]
@@ -1980,7 +2164,7 @@ class SwipeDownCloser:
                 f"dispatch movewindowpixel exact {ox} {oy},address:{self.addr}",
                 f"dispatch alterzorder top,address:{self.addr}",
             ])
-        _osd(f"✕ Pull down to close {self.title}")
+        _osd(engage_msg)
         return True
 
     def update(self, dx: float, dy: float, step_dy: float) -> bool:
@@ -2020,7 +2204,14 @@ class SwipeDownCloser:
                 _hypr_batch([f"dispatch setprop address:{self.addr} alpha {alpha:.2f} lock"])
                 if prog >= 1.0 and not self.commit_notified:
                     self.commit_notified = True
-                    _osd(f"✕ Release to close {self.title}")
+                    armed_now = _CLOSE_CONFIRM_GATE.is_armed(self.addr) or not bool(
+                        load_config().get("super_3f_down_double_swipe_close", True)
+                    )
+                    _osd(
+                        f"✕ Release to CLOSE {self.title}"
+                        if armed_now
+                        else f"✕ Release to arm close ({self.title}) — swipe again"
+                    )
                 return True
 
             nx, ny, nw, nh, alpha, prog = plan_swipe_close_frame(
@@ -2036,7 +2227,14 @@ class SwipeDownCloser:
             ])
             if prog >= 1.0 and not self.commit_notified:
                 self.commit_notified = True
-                _osd(f"✕ Release to close {self.title}")
+                armed_now = _CLOSE_CONFIRM_GATE.is_armed(self.addr) or not bool(
+                    load_config().get("super_3f_down_double_swipe_close", True)
+                )
+                _osd(
+                    f"✕ Release to CLOSE {self.title}"
+                    if armed_now
+                    else f"✕ Release to arm close ({self.title}) — swipe again"
+                )
             return True
 
     def _restore_window(
@@ -2045,10 +2243,12 @@ class SwipeDownCloser:
         orig_rect: tuple[int, int, int, int],
         was_floating: bool,
         fullscreen_only: bool,
+        *,
+        final_alpha: float = 1.0,
     ) -> None:
         if not addr:
             return
-        cmds = [f"dispatch setprop address:{addr} alpha 1.00 lock"]
+        cmds = [f"dispatch setprop address:{addr} alpha {float(final_alpha):.2f} lock"]
         if not fullscreen_only:
             ox, oy, ow, oh = orig_rect
             if was_floating and ow >= 80 and oh >= 60:
@@ -2068,9 +2268,13 @@ class SwipeDownCloser:
         cur_alpha: float,
         was_floating: bool,
         fullscreen_only: bool,
+        *,
+        final_alpha: float = 1.0,
+        osd_msg: str | None = "↩ Close cancelled",
     ) -> None:
         if not addr:
             return
+        target_a = float(final_alpha)
         if not fullscreen_only:
             sx, sy, sw, sh = cur_rect
             ox, oy, ow, oh = orig_rect
@@ -2083,7 +2287,7 @@ class SwipeDownCloser:
                 cy = int(round(sy + (oy - sy) * e))
                 cw = int(round(sw + (ow - sw) * e))
                 ch = int(round(sh + (oh - sh) * e))
-                ca = sa + (1.0 - sa) * e
+                ca = sa + (target_a - sa) * e
                 _touch_layout_self()
                 _hypr_batch([
                     f"dispatch resizewindowpixel exact {cw} {ch},address:{addr}",
@@ -2091,8 +2295,9 @@ class SwipeDownCloser:
                     f"dispatch setprop address:{addr} alpha {ca:.2f} lock",
                 ])
                 time.sleep(0.014)
-        self._restore_window(addr, orig_rect, was_floating, fullscreen_only)
-        _osd("↩ Close cancelled")
+        self._restore_window(addr, orig_rect, was_floating, fullscreen_only, final_alpha=target_a)
+        if osd_msg:
+            _osd(osd_msg)
 
     def _schedule_still_open_recovery(
         self,
@@ -2176,8 +2381,34 @@ class SwipeDownCloser:
             self.reset()
 
         if commit:
-            self._animate_implode_close(target, cur_rect, orig_rect, cur_alpha, was_floating, fs_only)
+            action, _info = _CLOSE_CONFIRM_GATE.evaluate(target)
+            if action == "close":
+                self._animate_implode_close(target, cur_rect, orig_rect, cur_alpha, was_floating, fs_only)
+            elif action == "arm":
+                self._animate_spring_back(
+                    addr,
+                    cur_rect,
+                    orig_rect,
+                    cur_alpha,
+                    was_floating,
+                    fs_only,
+                    final_alpha=SWIPE_CLOSE_ARMED_ALPHA,
+                    osd_msg=None,
+                )
+            else:
+                self._animate_spring_back(
+                    addr,
+                    cur_rect,
+                    orig_rect,
+                    cur_alpha,
+                    was_floating,
+                    fs_only,
+                    final_alpha=SWIPE_CLOSE_ARMED_ALPHA if _CLOSE_CONFIRM_GATE.is_armed(addr) else 1.0,
+                    osd_msg=None,
+                )
         else:
+            if _CLOSE_CONFIRM_GATE.is_armed(addr):
+                _CLOSE_CONFIRM_GATE.disarm("cancelled", restore_visual=False)
             self._animate_spring_back(addr, cur_rect, orig_rect, cur_alpha, was_floating, fs_only)
         return True
 
@@ -3156,6 +3387,43 @@ def _close_target_user_window(target: dict[str, Any] | None = None, *, ws_before
     return True
 
 
+def _request_close_target_user_window(
+    target: dict[str, Any] | None = None,
+    *,
+    ws_before: int = 0,
+    now: float | None = None,
+    schedule_timer: bool = True,
+) -> str:
+    """Apply double-swipe close confirmation before closing the topmost user window.
+
+    Returns "armed" | "closed" | "ignored" | "skipped".
+    """
+    win = target if isinstance(target, dict) else _resolve_active_user_window(prefer_cursor=True)
+    if win is None and int(ws_before or 0) > 0:
+        win = _resolve_user_window_on_workspace(int(ws_before))
+    if not isinstance(win, dict):
+        _CLOSE_CONFIRM_GATE.disarm("no-target")
+        print(f"[gesture] close_target skip reason=no_user_window ws_before={ws_before}", flush=True)
+        _osd("✕ No app to close")
+        return "skipped"
+    if not _is_closable_client(win):
+        _CLOSE_CONFIRM_GATE.disarm("protected")
+        print(
+            f"[gesture] close_target skip reason=protected_chrome addr={win.get('address')!r} cls={win.get('class')!r}",
+            flush=True,
+        )
+        return "skipped"
+    addr = str(win.get("address") or "").strip()
+    if not addr:
+        return "skipped"
+    action, _info = _CLOSE_CONFIRM_GATE.evaluate(win, now=now, schedule_timer=schedule_timer)
+    if action == "arm":
+        return "armed"
+    if action == "ignore":
+        return "ignored"
+    return "closed" if _close_target_user_window(target=win, ws_before=ws_before) else "skipped"
+
+
 def trigger_swipe(
     fingers: int,
     dx: float,
@@ -3184,6 +3452,9 @@ def trigger_swipe(
 
     print(f"[gesture] swipe {'SUPER+' if super_held else ''}{fingers}F dir={d} dx={dx:.1f} dy={dy:.1f} dist={dist:.1f}", flush=True)
 
+    if not (super_held and fingers == 3 and d == "D"):
+        _CLOSE_CONFIRM_GATE.disarm("other-gesture")
+
     # === SUPER + 3F / 4F LAYER ===
     if super_held:
         if fingers == 3:
@@ -3207,7 +3478,7 @@ def trigger_swipe(
             elif d == "D":
                 if bool(cfg.get("super_3f_down_close", True)):
                     if dy > 0 and dist >= SWIPE_CLOSE_FLICK_MIN_DIST:
-                        _close_target_user_window(ws_before=ws_before)
+                        _request_close_target_user_window(ws_before=ws_before)
                 elif _has_workspace_fullscreen():
                     hypr_dispatch("exec", f"{_bin('awnix-layout-mode')} exit-fullscreen")
                 else:

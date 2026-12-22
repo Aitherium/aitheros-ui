@@ -7,11 +7,15 @@
          Detent-accumulated cycle through tabs (activates prev/next tab + smooth
          scrollIntoView so the active tab never jumps off-screen).
      - 2-finger swipe DOWN (deltaY > threshold, |deltaY| > |deltaX|) on a tab:
-         Closes that hovered/target tab with anti-accidental threshold + cooldown
-         so one flick closes ONE tab (never a cascade) and respects pinned tabs.
+         Two-step double-swipe close confirmation by default:
+           1) 1st swipe DOWN arms that hovered tab (visual highlight + hint).
+           2) 2nd deliberate swipe DOWN on the same tab after a finger-lift pause
+              and within closeConfirmWindowMs confirms and closes it.
+         Single-flick kinetic coasting never self-confirms, and pinned tabs are
+         refused immediately on the first swipe.
      - 2-finger swipe UP (deltaY < -threshold, |deltaY| > |deltaX|) on tab bar:
          Opens a new tab (with cooldown so one flick opens ONE tab).
-     - Middle-click on any tab: closes that tab (respecting pinned tabs).
+     - Middle-click on any tab: closes that tab immediately (respecting pinned tabs).
      - Double-click on empty tab bar space: opens a new tab.
      - e.preventDefault() on handled wheel events so the page below never scrolls.
 
@@ -28,6 +32,10 @@
     stepCooldownMs: 85,
     verticalCooldownMs: 450,
     axisSwitchGuardMs: 180,
+    requireDoubleSwipeClose: true,
+    closeConfirmWindowMs: 2000,
+    closeConfirmMinGapMs: 260,
+    closeConfirmPauseMs: 110,
     wrap: true,
   });
 
@@ -71,6 +79,24 @@
     var lockedAxis = null; // "x" | "y" | null
     var lastStepAt = -1;
     var lastVerticalAt = -1;
+    var armedCloseTabId = null;
+    var armedCloseAt = -1;
+    var armedCloseGestureEnded = false;
+
+    function disarmClose(reason) {
+      if (armedCloseTabId === null) return null;
+      var prevId = armedCloseTabId;
+      armedCloseTabId = null;
+      armedCloseAt = -1;
+      armedCloseGestureEnded = false;
+      var res = {
+        type: "close-disarmed",
+        targetId: prevId,
+        reason: reason || "manual",
+      };
+      if (typeof cfg.onCloseDisarmed === "function") cfg.onCloseDisarmed(res);
+      return res;
+    }
 
     function reset() {
       accX = 0;
@@ -79,6 +105,9 @@
       lockedAxis = null;
       lastStepAt = -1;
       lastVerticalAt = -1;
+      armedCloseTabId = null;
+      armedCloseAt = -1;
+      armedCloseGestureEnded = false;
     }
 
     function state() {
@@ -89,6 +118,9 @@
         lastEventAt: lastEventAt,
         lastStepAt: lastStepAt,
         lastVerticalAt: lastVerticalAt,
+        armedCloseTabId: armedCloseTabId,
+        armedCloseAt: armedCloseAt,
+        armedCloseGestureEnded: armedCloseGestureEnded,
       };
     }
 
@@ -117,7 +149,18 @@
         ? ev.now
         : (Number.isFinite(ev.timeStamp) && ev.timeStamp > 0 ? ev.timeStamp : Date.now());
 
-      if (lastEventAt >= 0 && (now - lastEventAt) > cfg.idleResetMs) {
+      var gapMs = lastEventAt >= 0 ? (now - lastEventAt) : Infinity;
+
+      if (armedCloseTabId !== null) {
+        if ((now - armedCloseAt) > cfg.closeConfirmWindowMs) {
+          disarmClose("expired");
+        } else if (!armedCloseGestureEnded && gapMs >= cfg.closeConfirmPauseMs) {
+          armedCloseGestureEnded = true;
+          accY = 0;
+        }
+      }
+
+      if (lastEventAt >= 0 && gapMs > cfg.idleResetMs) {
         accX = 0;
         accY = 0;
         lockedAxis = null;
@@ -167,6 +210,8 @@
         var targetId = cycleTabId(list, ev.activeTabId, dir, { wrap: cfg.wrap });
         if (targetId == null) return null;
 
+        if (armedCloseTabId !== null) disarmClose("other-gesture");
+
         var cycleResult = {
           type: "cycle",
           dir: dir,
@@ -179,7 +224,17 @@
 
       // Vertical axis
       if (!isVert) return null;
-      if (lastVerticalAt >= 0 && (now - lastVerticalAt) < cfg.verticalCooldownMs) return null;
+      if (armedCloseTabId !== null) {
+        // Ignore continuous kinetic inertia from swipe 1 until the user lifts/pauses fingers.
+        if (!armedCloseGestureEnded) return null;
+        if (dy > 0) {
+          if ((now - armedCloseAt) < cfg.closeConfirmMinGapMs) return null;
+        } else if (lastVerticalAt >= 0 && (now - lastVerticalAt) < cfg.verticalCooldownMs) {
+          return null;
+        }
+      } else if (lastVerticalAt >= 0 && (now - lastVerticalAt) < cfg.verticalCooldownMs) {
+        return null;
+      }
       if ((dy > 0 && accY < 0) || (dy < 0 && accY > 0)) accY = 0;
       accY += dy;
 
@@ -189,22 +244,50 @@
         lastVerticalAt = now;
         var closeTarget = ev.hoveredTabId != null ? ev.hoveredTabId : null;
         if (closeTarget == null) {
+          if (armedCloseTabId !== null) disarmClose("no-target");
           return { type: "noop", reason: "no-target" };
         }
         if (ev.hoveredPinned) {
+          if (armedCloseTabId !== null) disarmClose("switched");
           var blocked = { type: "close-blocked", reason: "pinned", targetId: closeTarget };
           if (typeof cfg.onCloseBlocked === "function") cfg.onCloseBlocked(blocked);
           return blocked;
         }
-        var closeRes = { type: "close", targetId: closeTarget };
-        if (typeof cfg.onClose === "function") cfg.onClose(closeRes);
-        return closeRes;
+        if (!cfg.requireDoubleSwipeClose) {
+          var singleCloseRes = { type: "close", targetId: closeTarget, confirmed: false };
+          if (typeof cfg.onClose === "function") cfg.onClose(singleCloseRes);
+          return singleCloseRes;
+        }
+        if (
+          armedCloseTabId !== null &&
+          String(armedCloseTabId) === String(closeTarget) &&
+          (now - armedCloseAt) <= cfg.closeConfirmWindowMs
+        ) {
+          armedCloseTabId = null;
+          armedCloseAt = -1;
+          armedCloseGestureEnded = false;
+          var closeRes = { type: "close", targetId: closeTarget, confirmed: true };
+          if (typeof cfg.onClose === "function") cfg.onClose(closeRes);
+          return closeRes;
+        }
+        if (armedCloseTabId !== null) disarmClose("switched");
+        armedCloseTabId = closeTarget;
+        armedCloseAt = now;
+        armedCloseGestureEnded = false;
+        var armRes = {
+          type: "close-arm",
+          targetId: closeTarget,
+          confirmWindowMs: cfg.closeConfirmWindowMs,
+        };
+        if (typeof cfg.onCloseArm === "function") cfg.onCloseArm(armRes);
+        return armRes;
       }
 
       if (accY <= -cfg.verticalThreshold) {
         accY = 0;
         accX = 0;
         lastVerticalAt = now;
+        if (armedCloseTabId !== null) disarmClose("other-gesture");
         var newRes = { type: "new-tab" };
         if (typeof cfg.onNewTab === "function") cfg.onNewTab(newRes);
         return newRes;
@@ -215,6 +298,7 @@
 
     return {
       onWheel: onWheel,
+      disarmClose: disarmClose,
       reset: reset,
       state: state,
       config: cfg,
@@ -272,6 +356,28 @@
       return null;
     };
 
+    var armedTimer = null;
+    var armedEl = null;
+
+    function clearArmedDom() {
+      if (armedTimer) {
+        clearTimeout(armedTimer);
+        armedTimer = null;
+      }
+      if (armedEl && armedEl.classList) {
+        armedEl.classList.remove("gesture-close-armed");
+        if (armedEl.dataset) delete armedEl.dataset.closeArmed;
+      }
+      armedEl = null;
+      if (typeof stripEl.querySelectorAll === "function") {
+        var leftovers = stripEl.querySelectorAll(tabSelector + ".gesture-close-armed");
+        for (var i = 0; i < leftovers.length; i += 1) {
+          if (leftovers[i] && leftovers[i].classList) leftovers[i].classList.remove("gesture-close-armed");
+          if (leftovers[i] && leftovers[i].dataset) delete leftovers[i].dataset.closeArmed;
+        }
+      }
+    }
+
     var engine = createTabGestureEngine(Object.assign({}, opts.engineOptions || {}, {
       onCycle: function (res) {
         if (typeof opts.onCycle === "function") opts.onCycle(res.targetId, res.dir, res);
@@ -285,7 +391,27 @@
         if (typeof requestAnimationFrame === "function") requestAnimationFrame(focusTarget);
         else focusTarget();
       },
+      onCloseArm: function (res) {
+        clearArmedDom();
+        var el = findTabEl(res.targetId);
+        if (el && el.classList) {
+          el.classList.add("gesture-close-armed");
+          if (el.dataset) el.dataset.closeArmed = "1";
+          armedEl = el;
+        }
+        var windowMs = res.confirmWindowMs || engine.config.closeConfirmWindowMs;
+        armedTimer = setTimeout(function () {
+          armedTimer = null;
+          engine.disarmClose("expired");
+        }, windowMs);
+        if (typeof opts.onCloseArm === "function") opts.onCloseArm(res.targetId, windowMs, res);
+      },
+      onCloseDisarmed: function (res) {
+        clearArmedDom();
+        if (typeof opts.onCloseDisarmed === "function") opts.onCloseDisarmed(res.targetId, res.reason, res);
+      },
       onClose: function (res) {
+        clearArmedDom();
         if (typeof opts.onClose === "function") opts.onClose(res.targetId, res);
       },
       onCloseBlocked: function (res) {
@@ -314,8 +440,12 @@
         hoveredPinned: hoveredPinned,
         activeTabId: getActiveTabId(),
         tabIds: getTabIds(),
-        now: Date.now(),
+        now: Number.isFinite(e.now) ? e.now : Date.now(),
       });
+    }
+
+    function onClick() {
+      engine.disarmClose("click");
     }
 
     function onMouseDown(e) {
@@ -329,6 +459,7 @@
       var tabEl = e.target && typeof e.target.closest === "function" ? e.target.closest(tabSelector) : null;
       if (!tabEl) return;
       e.preventDefault();
+      engine.disarmClose("middle-click");
       var id = getTabId(tabEl);
       if (id == null) return;
       if (isPinned(tabEl, id)) {
@@ -345,10 +476,12 @@
       var onButton = e.target && typeof e.target.closest === "function" && e.target.closest("button, input, select, textarea");
       if (onTab || onButton) return;
       if (typeof opts.isEmptyTarget === "function" && !opts.isEmptyTarget(e.target)) return;
+      engine.disarmClose("other-gesture");
       if (typeof opts.onNewTab === "function") opts.onNewTab({ type: "new-tab", via: "dblclick" });
     }
 
     stripEl.addEventListener("wheel", onWheelDom, { passive: false });
+    stripEl.addEventListener("click", onClick);
     stripEl.addEventListener("mousedown", onMouseDown);
     stripEl.addEventListener("auxclick", onAuxClick);
     if (opts.enableDblClickNewTab !== false) {
@@ -361,7 +494,9 @@
     }
 
     function detach() {
+      clearArmedDom();
       stripEl.removeEventListener("wheel", onWheelDom);
+      stripEl.removeEventListener("click", onClick);
       stripEl.removeEventListener("mousedown", onMouseDown);
       stripEl.removeEventListener("auxclick", onAuxClick);
       stripEl.removeEventListener("dblclick", onDblClick);

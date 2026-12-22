@@ -72,37 +72,113 @@ test("dominant-axis filtering ignores ambiguous diagonal jitter and locks axis m
   assert.equal(r.targetId, "t2");
 });
 
-test("2-finger swipe DOWN on a tab closes that hovered tab once (anti-cascade cooldown + pinned protection)", () => {
+test("2-finger swipe DOWN requires deliberate double-swipe confirmation within window (blocks single-flick inertia)", () => {
+  const armed = [];
+  const disarmed = [];
   const closed = [];
   const blocked = [];
   const engine = createTabGestureEngine({
     verticalThreshold: 60,
     verticalCooldownMs: 450,
-    onClose: (r) => closed.push(r.targetId),
+    closeConfirmWindowMs: 2000,
+    closeConfirmMinGapMs: 260,
+    closeConfirmPauseMs: 110,
+    onCloseArm: (r) => armed.push(r),
+    onCloseDisarmed: (r) => disarmed.push(r),
+    onClose: (r) => closed.push(r),
     onCloseBlocked: (r) => blocked.push(r),
   });
   const tabIds = [10, 20, 30];
 
-  // Small vertical jitter under threshold does not close
+  // Small vertical jitter under threshold does not arm or close
   assert.equal(engine.onWheel({ deltaX: 0, deltaY: 30, hoveredTabId: 20, activeTabId: 10, tabIds, now: 1000 }), null);
-  // Crossing threshold closes the HOVERED tab (20), even when active tab is 10
-  const r1 = engine.onWheel({ deltaX: 2, deltaY: 35, hoveredTabId: 20, activeTabId: 10, tabIds, now: 1016 });
-  assert.deepEqual(r1, { type: "close", targetId: 20 });
 
-  // Trackpad momentum tail inside cooldown NEVER cascades into closing a second tab
-  assert.equal(engine.onWheel({ deltaX: 0, deltaY: 80, hoveredTabId: 30, activeTabId: 10, tabIds: [10, 30], now: 1100 }), null);
-  assert.equal(engine.onWheel({ deltaX: 0, deltaY: 80, hoveredTabId: 30, activeTabId: 10, tabIds: [10, 30], now: 1400 }), null);
-  assert.deepEqual(closed, [20]);
+  // 1st swipe DOWN arms the HOVERED tab (20), does NOT close it yet
+  const rArm = engine.onWheel({ deltaX: 2, deltaY: 35, hoveredTabId: 20, activeTabId: 10, tabIds, now: 1016 });
+  assert.deepEqual(rArm, { type: "close-arm", targetId: 20, confirmWindowMs: 2000 });
+  assert.equal(closed.length, 0);
+  assert.equal(armed.length, 1);
+  assert.equal(engine.state().armedCloseTabId, 20);
 
-  // After cooldown, swiping down on a PINNED tab is refused (close-blocked)
-  const rPin = engine.onWheel({ deltaX: 0, deltaY: 75, hoveredTabId: 10, hoveredPinned: true, activeTabId: 10, tabIds: [10, 30], now: 1600 });
+  // Continuous kinetic inertia tail (every 16ms for 600ms+) NEVER self-confirms close
+  for (let t = 1032; t <= 1640; t += 16) {
+    assert.equal(engine.onWheel({ deltaX: 0, deltaY: 35, hoveredTabId: 20, activeTabId: 10, tabIds, now: t }), null);
+  }
+  assert.equal(closed.length, 0, "continuous single-flick momentum must never confirm close");
+
+  // Finger-lift pause (>= 110ms) + 2nd deliberate swipe DOWN on SAME tab within window confirms close
+  assert.equal(engine.onWheel({ deltaX: 0, deltaY: 35, hoveredTabId: 20, activeTabId: 10, tabIds, now: 1850 }), null);
+  const rConfirm = engine.onWheel({ deltaX: 0, deltaY: 35, hoveredTabId: 20, activeTabId: 10, tabIds, now: 1866 });
+  assert.deepEqual(rConfirm, { type: "close", targetId: 20, confirmed: true });
+  assert.deepEqual(closed.map((c) => c.targetId), [20]);
+  assert.equal(engine.state().armedCloseTabId, null);
+
+  // Momentum tail after confirmed close does NOT arm or close the next tab
+  assert.equal(engine.onWheel({ deltaX: 0, deltaY: 80, hoveredTabId: 30, activeTabId: 10, tabIds: [10, 30], now: 1950 }), null);
+  assert.equal(engine.onWheel({ deltaX: 0, deltaY: 80, hoveredTabId: 30, activeTabId: 10, tabIds: [10, 30], now: 2200 }), null);
+  assert.equal(engine.state().armedCloseTabId, null);
+  assert.deepEqual(closed.map((c) => c.targetId), [20]);
+
+  // Swiping down on a PINNED tab is refused immediately on 1st swipe (never arms)
+  const rPin = engine.onWheel({ deltaX: 0, deltaY: 75, hoveredTabId: 10, hoveredPinned: true, activeTabId: 10, tabIds: [10, 30], now: 2500 });
   assert.deepEqual(rPin, { type: "close-blocked", reason: "pinned", targetId: 10 });
   assert.equal(blocked.length, 1);
 
-  // After cooldown, swiping down over empty tab bar space (hoveredTabId: null) is a safe noop
-  const rEmpty = engine.onWheel({ deltaX: 0, deltaY: 80, hoveredTabId: null, activeTabId: 10, tabIds: [10, 30], now: 2200 });
+  // Swiping down over empty tab bar space (hoveredTabId: null) is a safe noop
+  const rEmpty = engine.onWheel({ deltaX: 0, deltaY: 80, hoveredTabId: null, activeTabId: 10, tabIds: [10, 30], now: 3100 });
   assert.deepEqual(rEmpty, { type: "noop", reason: "no-target" });
-  assert.deepEqual(closed, [20]);
+  assert.deepEqual(closed.map((c) => c.targetId), [20]);
+  assert.equal(disarmed.length, 0);
+});
+
+test("double-swipe close disarms cleanly on expiry, tab switch, horizontal cycle, and swipe UP", () => {
+  const disarmed = [];
+  const closed = [];
+  const engine = createTabGestureEngine({
+    verticalThreshold: 60,
+    horizontalThreshold: 48,
+    closeConfirmWindowMs: 1500,
+    closeConfirmMinGapMs: 260,
+    closeConfirmPauseMs: 110,
+    onCloseDisarmed: (r) => disarmed.push(r),
+    onClose: (r) => closed.push(r.targetId),
+  });
+  const tabIds = ["a", "b", "c"];
+
+  // 1) Expiry: arm "a" at t=1000, wait past 1500ms -> t=2700 disarms expired & re-arms (does NOT close!)
+  assert.equal(engine.onWheel({ deltaX: 0, deltaY: 70, hoveredTabId: "a", activeTabId: "a", tabIds, now: 1000 }).type, "close-arm");
+  const rExpired = engine.onWheel({ deltaX: 0, deltaY: 70, hoveredTabId: "a", activeTabId: "a", tabIds, now: 2700 });
+  assert.equal(rExpired.type, "close-arm");
+  assert.deepEqual(disarmed[0], { type: "close-disarmed", targetId: "a", reason: "expired" });
+  assert.equal(closed.length, 0);
+
+  // 2) Different tab: armed on "a" at t=2700, pause + swipe down on "b" at t=3100 -> disarms "a", arms "b"
+  const rSwitch = engine.onWheel({ deltaX: 0, deltaY: 70, hoveredTabId: "b", activeTabId: "a", tabIds, now: 3100 });
+  assert.deepEqual(rSwitch, { type: "close-arm", targetId: "b", confirmWindowMs: 1500 });
+  assert.deepEqual(disarmed[1], { type: "close-disarmed", targetId: "a", reason: "switched" });
+  assert.equal(closed.length, 0);
+
+  // 3) Horizontal cycle disarms "b"
+  const rCycle = engine.onWheel({ deltaX: 60, deltaY: 0, hoveredTabId: "b", activeTabId: "a", tabIds, now: 3500 });
+  assert.equal(rCycle.type, "cycle");
+  assert.deepEqual(disarmed[2], { type: "close-disarmed", targetId: "b", reason: "other-gesture" });
+
+  // 4) Swipe UP new-tab disarms an armed tab
+  assert.equal(engine.onWheel({ deltaX: 0, deltaY: 70, hoveredTabId: "c", activeTabId: "b", tabIds, now: 4100 }).type, "close-arm");
+  const rUp = engine.onWheel({ deltaX: 0, deltaY: -70, hoveredTabId: "c", activeTabId: "b", tabIds, now: 4700 });
+  assert.equal(rUp.type, "new-tab");
+  assert.deepEqual(disarmed[3], { type: "close-disarmed", targetId: "c", reason: "other-gesture" });
+  assert.equal(closed.length, 0);
+
+  // 5) Opt-out requireDoubleSwipeClose: false preserves immediate single-swipe close
+  const immediateClosed = [];
+  const fastEngine = createTabGestureEngine({
+    requireDoubleSwipeClose: false,
+    onClose: (r) => immediateClosed.push(r),
+  });
+  const rFast = fastEngine.onWheel({ deltaX: 0, deltaY: 70, hoveredTabId: "a", activeTabId: "a", tabIds, now: 100 });
+  assert.deepEqual(rFast, { type: "close", targetId: "a", confirmed: false });
+  assert.equal(immediateClosed.length, 1);
 });
 
 test("2-finger swipe UP on the tab bar opens ONE new tab with cooldown, and ctrl/meta wheel is ignored", () => {
@@ -167,10 +243,12 @@ test("attachTabGestures wires preventDefault, middle-click close, dblclick new-t
     getTabIds: () => [1, 2],
     getActiveTabId: () => 1,
     onCycle: (id, dir) => events.push(["cycle", id, dir]),
+    onCloseArm: (id) => events.push(["arm", id]),
+    onCloseDisarmed: (id, reason) => events.push(["disarm", id, reason]),
     onClose: (id) => events.push(["close", id]),
     onCloseBlocked: (id, reason) => events.push(["blocked", id, reason]),
     onNewTab: () => events.push(["new-tab"]),
-    engineOptions: { horizontalThreshold: 40, verticalThreshold: 50 },
+    engineOptions: { horizontalThreshold: 40, verticalThreshold: 50, closeConfirmWindowMs: 2000 },
   });
 
   // Wheel horizontal calls preventDefault() and cycles + scrolls smoothly into view
@@ -179,6 +257,7 @@ test("attachTabGestures wires preventDefault, middle-click close, dblclick new-t
     deltaX: 55,
     deltaY: 0,
     target: tab1,
+    now: 1000,
     preventDefault: () => { prevented = true; },
   });
   assert.equal(prevented, true, "wheel over tab strip prevents page scroll underneath");
@@ -188,40 +267,65 @@ test("attachTabGestures wires preventDefault, middle-click close, dblclick new-t
   assert.equal(scrolled[0].arg.inline, "nearest");
   assert.equal(scrolled[0].arg.behavior, "smooth");
 
-  // Middle-click on unpinned tab2 closes it; middle-click on pinned tab1 is blocked
+  // 1st 2-finger swipe DOWN arms tab2 with .gesture-close-armed (does NOT close)
+  listeners.get("wheel")({ deltaX: 0, deltaY: 60, target: tab2, now: 1500, preventDefault: () => {} });
+  assert.deepEqual(events[1], ["arm", 2]);
+  assert.equal(tab2.classList.contains("gesture-close-armed"), true);
+  assert.equal(tab2.dataset.closeArmed, "1");
+
+  // 2nd 2-finger swipe DOWN on tab2 within window confirms close & clears armed class
+  listeners.get("wheel")({ deltaX: 0, deltaY: 60, target: tab2, now: 1900, preventDefault: () => {} });
+  assert.deepEqual(events[2], ["close", 2]);
+  assert.equal(tab2.classList.contains("gesture-close-armed"), false);
+  assert.equal(tab2.dataset.closeArmed, undefined);
+
+  // Clicking on the strip disarms an armed tab
+  listeners.get("wheel")({ deltaX: 0, deltaY: 60, target: tab2, now: 2600, preventDefault: () => {} });
+  assert.equal(tab2.classList.contains("gesture-close-armed"), true);
+  listeners.get("click")({});
+  assert.equal(tab2.classList.contains("gesture-close-armed"), false);
+  assert.deepEqual(events[4], ["disarm", 2, "click"]);
+
+  // Middle-click on unpinned tab2 closes it immediately; middle-click on pinned tab1 is blocked
   listeners.get("auxclick")({ button: 1, target: tab2, preventDefault: () => {} });
   listeners.get("auxclick")({ button: 1, target: tab1, preventDefault: () => {} });
-  assert.deepEqual(events[1], ["close", 2]);
-  assert.deepEqual(events[2], ["blocked", 1, "pinned"]);
+  assert.deepEqual(events[5], ["close", 2]);
+  assert.deepEqual(events[6], ["blocked", 1, "pinned"]);
 
   // Double-click on empty strip opens a new tab; double-click on a tab does NOT
   listeners.get("dblclick")({ target: { closest: () => null } });
   listeners.get("dblclick")({ target: tab2 });
-  assert.deepEqual(events[3], ["new-tab"]);
-  assert.equal(events.length, 4);
+  assert.deepEqual(events[7], ["new-tab"]);
+  assert.equal(events.length, 8);
 
   binding.detach();
   assert.equal(listeners.size, 0);
   assert.equal(DEFAULTS.horizontalThreshold, 48);
   assert.equal(DEFAULTS.verticalThreshold, 60);
+  assert.equal(DEFAULTS.requireDoubleSwipeClose, true);
+  assert.equal(DEFAULTS.closeConfirmWindowMs, 2000);
 });
 
-test("both browser-chrome.html and terminal.html wire tab-gestures.js and Tab Manager UI", () => {
+test("both browser-chrome.html and terminal.html wire tab-gestures.js, double-swipe close UI, and Tab Manager UI", () => {
   const browserHtml = fs.readFileSync(path.join(__dirname, "browser-chrome.html"), "utf8");
   const termHtml = fs.readFileSync(path.join(__dirname, "terminal.html"), "utf8");
   const termPage = fs.readFileSync(path.join(__dirname, "terminal-page.js"), "utf8");
 
   assert.match(browserHtml, /<script src="tab-gestures\.js"><\/script>/);
   assert.match(browserHtml, /attachTabGestures/);
+  assert.match(browserHtml, /gesture-close-armed/);
+  assert.match(browserHtml, /onCloseArm/);
   assert.match(browserHtml, /id="tabmanager"/);
   assert.match(browserHtml, /id="tabs-scroll-left"/);
   assert.match(browserHtml, /id="tabs-scroll-right"/);
   assert.match(browserHtml, /id="tabsall-count"/);
 
   assert.match(termHtml, /<script src="tab-gestures\.js"><\/script>/);
+  assert.match(termHtml, /gesture-close-armed/);
   assert.match(termHtml, /id="tabmanager"/);
   assert.match(termHtml, /id="tab-ctx-menu"/);
   assert.match(termHtml, /id="strip-scroll-left"/);
   assert.match(termHtml, /id="strip-scroll-right"/);
   assert.match(termPage, /attachTabGestures/);
+  assert.match(termPage, /onCloseArm/);
 });
