@@ -282,21 +282,35 @@ test("attachTabGestures wires preventDefault, middle-click close, dblclick new-t
   // Clicking on the strip disarms an armed tab
   listeners.get("wheel")({ deltaX: 0, deltaY: 60, target: tab2, now: 2600, preventDefault: () => {} });
   assert.equal(tab2.classList.contains("gesture-close-armed"), true);
+  // Simulating a tab-strip DOM rebuild (e.g. title/badge update) -> syncArmedDom() restores highlight
+  tab2.classList.remove("gesture-close-armed");
+  delete tab2.dataset.closeArmed;
+  assert.equal(binding.syncArmedDom(), true);
+  assert.equal(tab2.classList.contains("gesture-close-armed"), true);
+  assert.equal(tab2.dataset.closeArmed, "1");
   listeners.get("click")({});
   assert.equal(tab2.classList.contains("gesture-close-armed"), false);
   assert.deepEqual(events[4], ["disarm", 2, "click"]);
 
+  // If the armed tab disappears on re-render, syncArmedDom() disarms cleanly ("gone")
+  listeners.get("wheel")({ deltaX: 0, deltaY: 60, target: tab2, now: 3200, preventDefault: () => {} });
+  const origQueryAll = stripEl.querySelectorAll;
+  stripEl.querySelectorAll = () => [tab1];
+  assert.equal(binding.syncArmedDom(), false);
+  assert.deepEqual(events[6], ["disarm", 2, "gone"]);
+  stripEl.querySelectorAll = origQueryAll;
+
   // Middle-click on unpinned tab2 closes it immediately; middle-click on pinned tab1 is blocked
   listeners.get("auxclick")({ button: 1, target: tab2, preventDefault: () => {} });
   listeners.get("auxclick")({ button: 1, target: tab1, preventDefault: () => {} });
-  assert.deepEqual(events[5], ["close", 2]);
-  assert.deepEqual(events[6], ["blocked", 1, "pinned"]);
+  assert.deepEqual(events[7], ["close", 2]);
+  assert.deepEqual(events[8], ["blocked", 1, "pinned"]);
 
   // Double-click on empty strip opens a new tab; double-click on a tab does NOT
   listeners.get("dblclick")({ target: { closest: () => null } });
   listeners.get("dblclick")({ target: tab2 });
-  assert.deepEqual(events[7], ["new-tab"]);
-  assert.equal(events.length, 8);
+  assert.deepEqual(events[9], ["new-tab"]);
+  assert.equal(events.length, 10);
 
   binding.detach();
   assert.equal(listeners.size, 0);

@@ -359,11 +359,7 @@
     var armedTimer = null;
     var armedEl = null;
 
-    function clearArmedDom() {
-      if (armedTimer) {
-        clearTimeout(armedTimer);
-        armedTimer = null;
-      }
+    function clearArmedClasses() {
       if (armedEl && armedEl.classList) {
         armedEl.classList.remove("gesture-close-armed");
         if (armedEl.dataset) delete armedEl.dataset.closeArmed;
@@ -376,6 +372,32 @@
           if (leftovers[i] && leftovers[i].dataset) delete leftovers[i].dataset.closeArmed;
         }
       }
+    }
+
+    function clearArmedDom() {
+      if (armedTimer) {
+        clearTimeout(armedTimer);
+        armedTimer = null;
+      }
+      clearArmedClasses();
+    }
+
+    function syncArmedDom() {
+      var st = engine.state();
+      if (st.armedCloseTabId === null) {
+        clearArmedClasses();
+        return false;
+      }
+      var el = findTabEl(st.armedCloseTabId);
+      if (!el) {
+        engine.disarmClose("gone");
+        return false;
+      }
+      clearArmedClasses();
+      if (el.classList) el.classList.add("gesture-close-armed");
+      if (el.dataset) el.dataset.closeArmed = "1";
+      armedEl = el;
+      return true;
     }
 
     var engine = createTabGestureEngine(Object.assign({}, opts.engineOptions || {}, {
@@ -481,7 +503,7 @@
     }
 
     stripEl.addEventListener("wheel", onWheelDom, { passive: false });
-    stripEl.addEventListener("click", onClick);
+    stripEl.addEventListener("click", onClick, true);
     stripEl.addEventListener("mousedown", onMouseDown);
     stripEl.addEventListener("auxclick", onAuxClick);
     if (opts.enableDblClickNewTab !== false) {
@@ -496,14 +518,14 @@
     function detach() {
       clearArmedDom();
       stripEl.removeEventListener("wheel", onWheelDom);
-      stripEl.removeEventListener("click", onClick);
+      stripEl.removeEventListener("click", onClick, true);
       stripEl.removeEventListener("mousedown", onMouseDown);
       stripEl.removeEventListener("auxclick", onAuxClick);
       stripEl.removeEventListener("dblclick", onDblClick);
       if (dblTarget) dblTarget.removeEventListener("dblclick", onDblClick);
     }
 
-    return { engine: engine, detach: detach };
+    return { engine: engine, syncArmedDom: syncArmedDom, detach: detach };
   }
 
   var api = Object.freeze({
