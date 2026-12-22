@@ -385,7 +385,7 @@ CONTEXT_DECKS: Dict[str, List[List[Dict[str, str]]]] = {
             {"key": "F4",  "id": "dk_a2ui",     "icon": "\uf0e7", "color": "#C084FC", "label": "AI Window",  "desc": "Spawn a native Dynamic AI OS Window",            "cmd": "~/.local/bin/awnix-a2ui-host prompt"},
             {"key": "F5",  "id": "dk_files",    "icon": "\uf07c", "color": "#38BDF8", "label": "Files",      "desc": "Open local AitherStrata Files",                  "cmd": "~/.local/bin/awnix-strata-files"},
             {"key": "F6",  "id": "dk_term",     "icon": "\uf120", "color": "#22D3EE", "label": "Terminal",   "desc": "Open native AitherShell",                        "cmd": "~/.local/bin/awdesk terminal"},
-            {"key": "F7",  "id": "dk_browser",  "icon": "\uf0ac", "color": "#60A5FA", "label": "Browser",    "desc": "Open native local browser",                      "cmd": "~/.local/bin/awnix-open-browser"},
+            {"key": "F7",  "id": "dk_browser",  "icon": "\uf0ac", "color": "#60A5FA", "label": "Browser",    "desc": "Open native AitherBrowser in AitherDesk",        "cmd": "~/.local/bin/awnix-open-browser --aitherbrowser"},
             {"key": "F8",  "id": "dk_voice",    "icon": "\uf130", "color": "#FB7185", "label": "Voice",      "desc": "Toggle local Aither voice assistant",            "cmd": "~/.local/bin/awnix-voice toggle"},
             {"key": "F9",  "id": "dk_rolodex",  "icon": "\uf02e", "color": "#F59E0B", "label": "Rolodex",    "desc": "Open synced Rolodex launcher",                   "cmd": "~/.local/bin/awnix-palette --rolodex"},
             {"key": "F10", "id": "dk_settings", "icon": "\uf013", "color": "#94A3B8", "label": "Settings",   "desc": "Open native Aither Settings",                    "cmd": "~/.local/bin/awnix-settings"},
@@ -953,7 +953,7 @@ DEFAULT_PAGES: Dict[str, List[Dict[str, str]]] = {
         {"key": "F1",  "icon": "\uf0e7", "color": "#FACC15", "label": "AGY",      "cmd": "antigravity", "match": "antigravity"},
         {"key": "F2",  "icon": "\uf14e", "color": "#00E5FF", "label": "CmdCtr",   "cmd": "~/.local/bin/awnix-mission-control", "match": "command center"},
         {"key": "F3",  "icon": "\uf544", "color": "#22D3EE", "label": "awsh",     "cmd": "~/.local/bin/awdesk terminal --awsh", "match": "aithershell"},
-        {"key": "F4",  "icon": "\uf0ac", "color": "#60A5FA", "label": "Browser",  "cmd": "~/.local/bin/awnix-open-browser", "match": ""},
+        {"key": "F4",  "icon": "\uf0ac", "color": "#60A5FA", "label": "Browser",  "cmd": "~/.local/bin/awnix-open-browser --aitherbrowser", "match": ""},
         {"key": "F5",  "icon": "\uf07c", "color": "#38BDF8", "label": "Strata",   "cmd": "~/.local/bin/awnix-strata-files", "match": "strata"},
         {"key": "F6",  "icon": "\uf008", "color": "#F472B6", "label": "Iris",     "cmd": "~/.local/bin/awnix-iris", "match": "ext_iris"},
         {"key": "F7",  "icon": "\uf303", "color": "#FBBF24", "label": "Draw",     "cmd": "~/.local/bin/awnix-kids-draw", "match": "awnix-kids-draw"},
@@ -1857,7 +1857,7 @@ def _normalize_slot_cmd(slot: Dict[str, str]) -> bool:
         slot.pop("pinned", None)
         changed = True
     elif cmd in ("chromium-browser", "chromium", "google-chrome") and lbl.lower() in ("browser", "aitherbrowser", "web"):
-        slot["cmd"] = "~/.local/bin/awnix-open-browser"
+        slot["cmd"] = "~/.local/bin/awnix-open-browser --aitherbrowser"
         slot["match"] = ""
         changed = True
     # Auto-migrate any saved legacy `foot` terminal slots onto native AitherShell (`awdesk terminal`)
