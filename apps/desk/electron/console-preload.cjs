@@ -61,6 +61,8 @@ if (href.includes("settings.html")) {
   require("./bricks-preload.cjs");
 } else if (href.includes("/local-ai.html")) {
   require("./local-ai-preload.cjs");
+} else if (href.includes("/business.html")) {
+  require("./business-preload.cjs");
 } else if (href.includes("/extensions.html")) {
   require("./extensions-preload.cjs");
 } else if (href.includes("/projects.html")) {

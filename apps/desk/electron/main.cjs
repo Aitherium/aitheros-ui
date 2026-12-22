@@ -5727,6 +5727,9 @@ require("./bricks-window.cjs").ensureBricksIpc();
 // Local AI (aither://local-ai): a Bonsai model on this computer via adk bonsai-local, and
 // the chat that keeps working when the workspace or its model cannot be reached.
 require("./local-ai-window.cjs").ensureLocalAiIpc();
+// Aither Business Desk (aither://business): non-technical onboarding, local AitherCore
+// sizing, .WORKFORCE Managed Agent Twin planner, and local Claude/Anthropic migration.
+require("./business-window.cjs").ensureBusinessIpc();
 // Windows: every desk window on any monitor, saved arrangements (aither://windows). Named
 // windows here; any other desk window is listed by its title. The avatar is listed only
 // while it floats -- docked, the browser places it.

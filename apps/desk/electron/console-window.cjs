@@ -225,6 +225,12 @@ const PANES = Object.freeze([
     id: "local-ai", label: "Local AI", hint: "An AI model on this computer; chat when offline", section: "System", icon: "server",
     kind: "file", file: "local-ai.html",
   }),
+  // Aither Business Desk: non-technical 4-screen onboarding, AitherOne, local AitherCore models,
+  // aitherium .WORKFORCE Managed Agent Twins on platform of choice, and 5-minute Claude migration.
+  Object.freeze({
+    id: "business", label: "Business Desk", hint: "Private AI Staff, AitherOne Office, AitherCore & .WORKFORCE Twins", section: "System", icon: "briefcase",
+    kind: "file", file: "business.html",
+  }),
   // The Aither Browser's own library, like edge://history and friends (owner, 2026-11-13,
   // "close the gaps"): what you visited, your bookmarks, your downloads, what each site
   // may use, and clearing it all. One page script (library-page.js) and one bridge
