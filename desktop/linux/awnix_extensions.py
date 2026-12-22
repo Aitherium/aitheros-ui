@@ -701,6 +701,41 @@ def _load_manifest_file(path: Path) -> Optional[Dict[str, Any]]:
     return norm
 
 
+def _resolve_manifest_path(
+    ext_id: str,
+    home: Optional[Union[str, Path]] = None,
+    *,
+    include_bundled: bool = True,
+    bundled_dir: Optional[Union[str, Path]] = None,
+) -> Tuple[Optional[Path], Optional[str]]:
+    """Resolve the on-disk manifest path and source ('user' or 'bundled') for an extension id."""
+    if not isinstance(ext_id, str) or not EXT_ID_RE.match(ext_id):
+        return None, None
+
+    user_mf = extension_manifest_path(ext_id, home)
+    if user_mf.is_file():
+        return user_mf, "user"
+
+    if include_bundled:
+        bdir = Path(bundled_dir) if bundled_dir is not None else default_bundled_dir()
+        bundled_flat = bdir / f"{ext_id}.extension.json"
+        if bundled_flat.is_file():
+            return bundled_flat, "bundled"
+        bundled_nested = bdir / ext_id / "extension.json"
+        if bundled_nested.is_file():
+            return bundled_nested, "bundled"
+        if bdir.is_dir():
+            for mf in sorted(bdir.glob("*.extension.json")):
+                norm = _load_manifest_file(mf)
+                if norm is not None and norm["id"] == ext_id:
+                    return mf, "bundled"
+            for mf in sorted(bdir.glob("*/extension.json")):
+                norm = _load_manifest_file(mf)
+                if norm is not None and norm["id"] == ext_id:
+                    return mf, "bundled"
+    return None, None
+
+
 def list_extensions(
     home: Optional[Union[str, Path]] = None,
     *,
@@ -718,6 +753,10 @@ def list_extensions(
         bdir = Path(bundled_dir) if bundled_dir is not None else default_bundled_dir()
         if bdir.is_dir():
             for mf in sorted(bdir.glob("*.extension.json")):
+                norm = _load_manifest_file(mf)
+                if norm is not None:
+                    by_id[norm["id"]] = norm
+            for mf in sorted(bdir.glob("*/extension.json")):
                 norm = _load_manifest_file(mf)
                 if norm is not None:
                     by_id[norm["id"]] = norm
@@ -739,26 +778,15 @@ def get_extension(
     include_bundled: bool = True,
     bundled_dir: Optional[Union[str, Path]] = None,
 ) -> Optional[Dict[str, Any]]:
-    if not isinstance(ext_id, str) or not EXT_ID_RE.match(ext_id):
+    mf_path, _source = _resolve_manifest_path(
+        ext_id,
+        home=home,
+        include_bundled=include_bundled,
+        bundled_dir=bundled_dir,
+    )
+    if mf_path is None:
         return None
-
-    user_mf = extension_manifest_path(ext_id, home)
-    if user_mf.is_file():
-        norm = _load_manifest_file(user_mf)
-        if norm is not None:
-            return norm
-
-    if include_bundled:
-        bdir = Path(bundled_dir) if bundled_dir is not None else default_bundled_dir()
-        bundled_mf = bdir / f"{ext_id}.extension.json"
-        if bundled_mf.is_file():
-            return _load_manifest_file(bundled_mf)
-        if bdir.is_dir():
-            for mf in sorted(bdir.glob("*.extension.json")):
-                norm = _load_manifest_file(mf)
-                if norm is not None and norm["id"] == ext_id:
-                    return norm
-    return None
+    return _load_manifest_file(mf_path)
 
 
 _HYPR_REGEX_META_RE = re.compile(r"([\\.^$*+?()\[\]{}|])")
@@ -1311,6 +1339,483 @@ def sign_extension(
         "manifest_path": str(mf_path),
         "sig_path": str(sig_path),
         "provenance": prov,
+    }
+
+
+def _discover_extension_entries(
+    home: Optional[Union[str, Path]] = None,
+    *,
+    include_bundled: bool = True,
+    bundled_dir: Optional[Union[str, Path]] = None,
+) -> List[Tuple[str, Path, str]]:
+    """Return sorted ``(ext_id, manifest_path, source)`` entries including invalid files on disk."""
+    entries: Dict[str, Tuple[Path, str]] = {}
+
+    if include_bundled:
+        bdir = Path(bundled_dir) if bundled_dir is not None else default_bundled_dir()
+        if bdir.is_dir():
+            for mf in sorted(bdir.glob("*.extension.json")):
+                if not mf.is_file():
+                    continue
+                norm = _load_manifest_file(mf)
+                eid = norm["id"] if norm is not None else mf.name[: -len(".extension.json")]
+                entries[eid] = (mf, "bundled")
+            for mf in sorted(bdir.glob("*/extension.json")):
+                if not mf.is_file():
+                    continue
+                norm = _load_manifest_file(mf)
+                eid = norm["id"] if norm is not None else mf.parent.name
+                entries[eid] = (mf, "bundled")
+
+    udir = extensions_dir(home)
+    if udir.is_dir():
+        for mf in sorted(udir.glob("*/extension.json")):
+            if not mf.is_file():
+                continue
+            norm = _load_manifest_file(mf)
+            eid = norm["id"] if norm is not None else mf.parent.name
+            entries[eid] = (mf, "user")
+
+    return [(eid, entries[eid][0], entries[eid][1]) for eid in sorted(entries.keys())]
+
+
+def verify_extension(
+    ext_id: str,
+    *,
+    home: Optional[Union[str, Path]] = None,
+    include_bundled: bool = True,
+    bundled_dir: Optional[Union[str, Path]] = None,
+    require_signed: bool = False,
+    live_wm_smoke: bool = False,
+    timeout_s: float = 8.0,
+    expect_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Verify a single installed or bundled extension (schema, signature, preflight, optional live WM smoke)."""
+    mf_path, source = _resolve_manifest_path(
+        ext_id,
+        home=home,
+        include_bundled=include_bundled,
+        bundled_dir=bundled_dir,
+    )
+    if mf_path is None:
+        return {
+            "ok": False,
+            "id": str(ext_id),
+            "error": f"Extension not found: {ext_id}",
+        }
+
+    raw, load_err = _load_manifest_input(mf_path)
+    if load_err is not None or raw is None:
+        err = load_err or f"Invalid manifest JSON: {mf_path}"
+        return {
+            "ok": False,
+            "id": str(ext_id),
+            "source": source,
+            "manifest_path": str(mf_path),
+            "error": err,
+            "preflight": {"ok": False, "id": str(ext_id), "checks": [], "errors": [err]},
+            "signature": {
+                "ok": False,
+                "status": "invalid_manifest",
+                "signed": False,
+                "manifest_path": str(mf_path),
+                "error": err,
+            },
+            "live_wm_smoke": None,
+        }
+
+    ok_val, val_errs, norm = validate_manifest(raw)
+    if not ok_val or norm is None:
+        err = "; ".join(val_errs) or "Manifest validation failed"
+        return {
+            "ok": False,
+            "id": str(ext_id),
+            "source": source,
+            "manifest_path": str(mf_path),
+            "error": err,
+            "preflight": {"ok": False, "id": str(ext_id), "checks": [], "errors": list(val_errs)},
+            "signature": {
+                "ok": False,
+                "status": "invalid_manifest",
+                "signed": False,
+                "manifest_path": str(mf_path),
+                "error": err,
+            },
+            "live_wm_smoke": None,
+        }
+
+    sig_res = verify_extension_signature(mf_path, require_signed=require_signed, expect_key=expect_key)
+    pf = preflight_extension(norm, timeout_s=timeout_s)
+    smoke: Optional[Dict[str, Any]] = None
+    overall_ok = bool(pf["ok"]) and bool(sig_res["ok"])
+    if overall_ok and live_wm_smoke:
+        smoke = _run_live_wm_smoke(norm["id"], home=home)
+        overall_ok = bool(smoke.get("ok"))
+
+    return {
+        "ok": overall_ok,
+        "id": norm["id"],
+        "source": source,
+        "manifest_path": str(mf_path),
+        "preflight": pf,
+        "signature": sig_res,
+        "live_wm_smoke": smoke,
+    }
+
+
+def verify_all_extensions(
+    *,
+    home: Optional[Union[str, Path]] = None,
+    include_bundled: bool = True,
+    bundled_dir: Optional[Union[str, Path]] = None,
+    require_signed: bool = False,
+    live_wm_smoke: bool = False,
+    timeout_s: float = 8.0,
+    expect_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Batch-verify all registered (and optionally bundled) extensions in deterministic sorted order."""
+    discovered = _discover_extension_entries(
+        home=home,
+        include_bundled=include_bundled,
+        bundled_dir=bundled_dir,
+    )
+    results: List[Dict[str, Any]] = []
+    passed = 0
+    failed = 0
+
+    for eid, mf_path, source in discovered:
+        raw, load_err = _load_manifest_input(mf_path)
+        if load_err is not None or raw is None:
+            err = load_err or f"Invalid manifest JSON: {mf_path}"
+            rec: Dict[str, Any] = {
+                "ok": False,
+                "id": eid,
+                "source": source,
+                "manifest_path": str(mf_path),
+                "error": err,
+                "preflight": {"ok": False, "id": eid, "checks": [], "errors": [err]},
+                "signature": {
+                    "ok": False,
+                    "status": "invalid_manifest",
+                    "signed": False,
+                    "manifest_path": str(mf_path),
+                    "error": err,
+                },
+                "live_wm_smoke": None,
+            }
+        else:
+            ok_val, val_errs, norm = validate_manifest(raw)
+            if not ok_val or norm is None:
+                err = "; ".join(val_errs) or "Manifest validation failed"
+                rec = {
+                    "ok": False,
+                    "id": eid,
+                    "source": source,
+                    "manifest_path": str(mf_path),
+                    "error": err,
+                    "preflight": {"ok": False, "id": eid, "checks": [], "errors": list(val_errs)},
+                    "signature": {
+                        "ok": False,
+                        "status": "invalid_manifest",
+                        "signed": False,
+                        "manifest_path": str(mf_path),
+                        "error": err,
+                    },
+                    "live_wm_smoke": None,
+                }
+            else:
+                sig_res = verify_extension_signature(mf_path, require_signed=require_signed, expect_key=expect_key)
+                pf = preflight_extension(norm, timeout_s=timeout_s)
+                smoke: Optional[Dict[str, Any]] = None
+                overall_ok = bool(pf["ok"]) and bool(sig_res["ok"])
+                if overall_ok and live_wm_smoke:
+                    smoke = _run_live_wm_smoke(norm["id"], home=home)
+                    overall_ok = bool(smoke.get("ok"))
+                rec = {
+                    "ok": overall_ok,
+                    "id": norm["id"],
+                    "source": source,
+                    "manifest_path": str(mf_path),
+                    "preflight": pf,
+                    "signature": sig_res,
+                    "live_wm_smoke": smoke,
+                }
+
+        results.append(rec)
+        if rec["ok"]:
+            passed += 1
+        else:
+            failed += 1
+
+    return {
+        "ok": failed == 0,
+        "all": True,
+        "total": len(results),
+        "passed": passed,
+        "failed": failed,
+        "results": results,
+    }
+
+
+def sign_all_extensions(
+    *,
+    home: Optional[Union[str, Path]] = None,
+    key_path: Optional[Union[str, Path]] = None,
+    signer: str = "",
+) -> Dict[str, Any]:
+    """Batch-sign every user-registered extension under ``~/.local/share/awnix/extensions/*/extension.json``."""
+    udir = extensions_dir(home)
+    ids: List[str] = []
+    if udir.is_dir():
+        for mf in sorted(udir.glob("*/extension.json")):
+            if mf.is_file():
+                ids.append(mf.parent.name)
+
+    results: List[Dict[str, Any]] = []
+    signed_count = 0
+    failed_count = 0
+    for ext_id in ids:
+        res = sign_extension(ext_id, home=home, key_path=key_path, signer=signer)
+        results.append(res)
+        if res.get("ok"):
+            signed_count += 1
+        else:
+            failed_count += 1
+
+    return {
+        "ok": failed_count == 0,
+        "all": True,
+        "total": len(results),
+        "signed": signed_count,
+        "failed": failed_count,
+        "results": results,
+    }
+
+
+def _build_awseal_v1_seal(
+    priv_key: Any,
+    files_map: Mapping[str, str],
+    *,
+    subject: str,
+    created: Optional[str] = None,
+    meta: Optional[Mapping[str, Any]] = None,
+) -> Tuple[str, Dict[str, Any]]:
+    """Build a wire-compatible ``awseal`` v1 Ed25519 seal document using ``cryptography``."""
+    from datetime import datetime, timezone
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    clean_files = {str(k): str(v).lower() for k, v in sorted(files_map.items())}
+    files_canonical = json.dumps(clean_files, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    t_digest = hashlib.sha256(files_canonical).hexdigest()
+
+    pub_hex = priv_key.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    ).hex()
+
+    created_ts = (created or "").strip() or datetime.now(timezone.utc).isoformat(timespec="seconds")
+    payload: Dict[str, Any] = {
+        "version": 1,
+        "tree_digest": t_digest,
+        "files": clean_files,
+        "created": created_ts,
+        "subject": str(subject),
+        "meta": dict(meta or {}),
+    }
+    payload_bytes = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    sig_hex = priv_key.sign(payload_bytes).hex()
+
+    # Fail-closed cryptographic self-verify
+    Ed25519PublicKey.from_public_bytes(bytes.fromhex(pub_hex)).verify(bytes.fromhex(sig_hex), payload_bytes)
+
+    seal_doc = dict(payload)
+    seal_doc["public_key"] = pub_hex
+    seal_doc["signature"] = sig_hex
+    return pub_hex, seal_doc
+
+
+def sign_bundled_manifests(
+    src_dir: Optional[Union[str, Path]] = None,
+    out_dir: Union[str, Path] = "",
+    *,
+    key_hex: Optional[str] = None,
+    key_path: Optional[Union[str, Path]] = None,
+    signer: str = "aitheros-ui-release",
+    created: Optional[str] = None,
+    meta: Optional[Mapping[str, Any]] = None,
+    allow_unsigned_fallback: bool = False,
+) -> Dict[str, Any]:
+    """Stage and Ed25519-sign every bundled ``*.extension.json`` into ``<out_dir>/<id>/{extension.json,awseal.json}``.
+
+    Reuses either a 32-byte raw Ed25519 hex seed (``key_hex``, e.g. ``AITHER_PACK_SIGNING_KEY``
+    in GitHub Actions) or a PEM key file / ``awseal`` CLI (``key_path``). When no signing key
+    is available and ``allow_unsigned_fallback=True`` (e.g. fork PRs without secrets), stages
+    validated unsigned manifests cleanly instead of failing.
+    """
+    src = Path(src_dir).expanduser() if src_dir is not None else default_bundled_dir()
+    if not src.is_dir():
+        return {"ok": False, "signed": False, "error": f"Bundled extensions directory not found: {src}"}
+    if not str(out_dir or "").strip():
+        return {"ok": False, "signed": False, "error": "out_dir is required for sign_bundled_manifests"}
+    dst_root = Path(out_dir).expanduser()
+    dst_root.mkdir(parents=True, exist_ok=True)
+
+    manifest_files = sorted(src.glob("*.extension.json"))
+    if not manifest_files:
+        return {"ok": False, "signed": False, "error": f"No *.extension.json files found in {src}"}
+
+    # Validate all manifests and enforce zero cross-manifest id/class collisions up front
+    validated: List[Tuple[Path, Dict[str, Any]]] = []
+    seen_ids: set[str] = set()
+    seen_classes: Dict[str, str] = {}
+    for mf in manifest_files:
+        raw, load_err = _load_manifest_input(mf)
+        if load_err is not None or raw is None:
+            return {"ok": False, "signed": False, "error": load_err or f"Invalid JSON: {mf}"}
+        ok_v, errs_v, norm = validate_manifest(raw)
+        if not ok_v or norm is None:
+            return {"ok": False, "signed": False, "error": f"{mf.name}: {'; '.join(errs_v)}"}
+        eid = norm["id"]
+        if eid in seen_ids:
+            return {"ok": False, "signed": False, "error": f"Duplicate bundled extension id: {eid}"}
+        seen_ids.add(eid)
+        for cls in [norm["app_id"]] + list(norm.get("alt_classes") or []):
+            low = cls.lower()
+            if low in seen_classes:
+                return {
+                    "ok": False,
+                    "signed": False,
+                    "error": f"Class '{cls}' collides between '{seen_classes[low]}' and '{eid}'",
+                }
+            seen_classes[low] = eid
+        validated.append((mf, norm))
+
+    priv_key: Any = None
+    seed_clean = (key_hex or "").strip()
+    if seed_clean:
+        try:
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+            raw_seed = bytes.fromhex(seed_clean)
+            if len(raw_seed) != 32:
+                return {
+                    "ok": False,
+                    "signed": False,
+                    "error": f"Ed25519 seed hex must decode to 32 bytes (got {len(raw_seed)})",
+                }
+            priv_key = Ed25519PrivateKey.from_private_bytes(raw_seed)
+        except Exception as exc:
+            return {"ok": False, "signed": False, "error": f"Failed to load Ed25519 seed key: {exc}"}
+    elif key_path is not None:
+        kp = Path(key_path).expanduser()
+        if not kp.is_file():
+            if not allow_unsigned_fallback:
+                return {"ok": False, "signed": False, "error": f"Signing key file not found: {kp}"}
+        else:
+            try:
+                from cryptography.hazmat.primitives import serialization
+
+                priv_key = serialization.load_pem_private_key(kp.read_bytes(), password=None)
+            except Exception as exc:
+                return {"ok": False, "signed": False, "error": f"Failed to load PEM signing key {kp}: {exc}"}
+
+    if priv_key is None:
+        if not allow_unsigned_fallback:
+            return {
+                "ok": False,
+                "signed": False,
+                "error": "No Ed25519 signing key provided (pass key_hex or key_path)",
+            }
+        results_uns: List[Dict[str, Any]] = []
+        for _mf, norm in validated:
+            eid = norm["id"]
+            ext_out = dst_root / eid
+            ext_out.mkdir(parents=True, exist_ok=True)
+            mf_dst = ext_out / "extension.json"
+            stale_sig = ext_out / DEFAULT_SIG_FILE
+            if stale_sig.exists():
+                stale_sig.unlink(missing_ok=True)
+            clean_doc = {k: v for k, v in norm.items() if k != "provenance"}
+            _atomic_write_text(mf_dst, json.dumps(clean_doc, indent=2) + "\n")
+            results_uns.append(
+                {
+                    "ok": True,
+                    "id": eid,
+                    "status": "unsigned",
+                    "manifest_path": str(mf_dst),
+                    "sig_path": None,
+                }
+            )
+        return {
+            "ok": True,
+            "all": True,
+            "signed": False,
+            "fallback": "unsigned_no_secret",
+            "total": len(results_uns),
+            "count": len(results_uns),
+            "failed": 0,
+            "public_key": "",
+            "results": results_uns,
+        }
+
+    from cryptography.hazmat.primitives import serialization
+
+    pub_hex = priv_key.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    ).hex()
+    signer_val = (signer or "").strip() or "aitheros-ui-release"
+
+    results: List[Dict[str, Any]] = []
+    for _mf, norm in validated:
+        eid = norm["id"]
+        ext_out = dst_root / eid
+        ext_out.mkdir(parents=True, exist_ok=True)
+        mf_dst = ext_out / "extension.json"
+        sig_dst = ext_out / DEFAULT_SIG_FILE
+
+        canonical_sha = _manifest_canonical_sha256(norm)
+        prov: Dict[str, str] = {
+            "signer": signer_val,
+            "key_id": pub_hex,
+            "sha256": canonical_sha,
+            "sig_file": DEFAULT_SIG_FILE,
+        }
+        signed_doc = dict(norm)
+        signed_doc["provenance"] = prov
+        mf_text = json.dumps(signed_doc, indent=2) + "\n"
+        _atomic_write_text(mf_dst, mf_text)
+
+        mf_sha = hashlib.sha256(mf_dst.read_bytes()).hexdigest()
+        _pub, seal_doc = _build_awseal_v1_seal(
+            priv_key,
+            {"extension.json": mf_sha},
+            subject=eid,
+            created=created,
+            meta=meta,
+        )
+        _atomic_write_text(sig_dst, json.dumps(seal_doc, indent=2, sort_keys=True) + "\n")
+        results.append(
+            {
+                "ok": True,
+                "id": eid,
+                "status": "signed",
+                "manifest_path": str(mf_dst),
+                "sig_path": str(sig_dst),
+                "provenance": prov,
+            }
+        )
+
+    return {
+        "ok": True,
+        "all": True,
+        "signed": True,
+        "total": len(results),
+        "count": len(results),
+        "failed": 0,
+        "public_key": pub_hex,
+        "results": results,
     }
 
 
@@ -1960,7 +2465,11 @@ __all__ = [
     "build_launch_argv",
     "generate_desktop_entry",
     "preflight_extension",
+    "verify_extension",
+    "verify_all_extensions",
     "sign_extension",
+    "sign_all_extensions",
+    "sign_bundled_manifests",
     "verify_extension_signature",
     "register_extension",
     "unregister_extension",
