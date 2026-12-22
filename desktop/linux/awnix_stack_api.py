@@ -12,11 +12,13 @@ consumed by:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import shutil
 import signal
+import sqlite3
 import subprocess
 import time
 import urllib.error
@@ -26,13 +28,24 @@ from typing import Any, Dict, List, Optional, Tuple
 
 AWDESK_URL = (os.environ.get("AWDESK_BRIDGE_URL") or f"http://127.0.0.1:{os.environ.get('AWDESK_BRIDGE_PORT', '47931')}").rstrip("/")
 HARNESS_URL = (os.environ.get("AITHER_HARNESS_URL") or "http://127.0.0.1:8362").rstrip("/")
+if HARNESS_URL.endswith(":10002"):
+    HARNESS_URL = "http://127.0.0.1:8362"
 OBSCURA_URL = (os.environ.get("AWDESK_OBSCURA_URL") or "http://127.0.0.1:3000").rstrip("/")
 
 CFG_DIR = Path.home() / ".config/awnix"
+STATE_DIR = Path.home() / ".local/state/awnix"
+AITHER_DIR = Path.home() / ".aither"
 RAILS_CFG_PATH = CFG_DIR / "rails.json"
 BROWSER_CFG_PATH = CFG_DIR / "browser.json"
 DESKTOP_CFG_PATH = Path.home() / ".config/aither/desktop.json"
 LAYOUT_MODE_PATH = CFG_DIR / "layout-mode.json"
+ATTENTION_LEASE_PATH = STATE_DIR / "attention-lease.json"
+ATTENTION_ACK_PATH = STATE_DIR / "attention-acks.json"
+AWDECIDE_DB_PATH = Path(os.environ.get("AWDECIDE_DB") or str(AITHER_DIR / "awdecide.db"))
+AWASK_DIR = AITHER_DIR / "decisions"
+AWRUN_DIR = Path(os.environ.get("AWRUN_DIR") or str(AITHER_DIR / "awrun"))
+AWLERT_DIR = Path(os.environ.get("AWLERT_DIR") or str(AITHER_DIR / "awlert"))
+BRIEFS_INDEX_PATH = AITHER_DIR / "briefs/index.json"
 RT_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
 
 VALID_RAIL_MODES = ("desk", "edge", "float")
@@ -232,10 +245,201 @@ def _desktop_rails_running() -> bool:
     return False
 
 
+_AWDECIDE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS decisions (
+    id TEXT PRIMARY KEY,
+    ts REAL NOT NULL,
+    key TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    value TEXT,
+    probability REAL NOT NULL,
+    backend TEXT NOT NULL,
+    state_sha TEXT NOT NULL,
+    outcome INTEGER,
+    brier REAL,
+    resolved_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_decisions_resolved ON decisions(resolved_at);
+"""
+
+
+def _attention_fingerprint(source: str, kind: str, key: str) -> str:
+    raw = f"{source.strip().lower()}|{kind.strip().lower()}|{key.strip().lower()}".encode("utf-8", "replace")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def sync_awask_to_awdecide(
+    *,
+    decisions_dir: Optional[Path] = None,
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Idempotently mirror ~/.aither/decisions/d-*.json into ~/.aither/awdecide.db.
+
+    Fixes the chronic 'awdecide Brier Ledger: resolved 0 / pending 0' split by
+    recording open awask cards as pending rows and answered/closed cards as
+    resolved Brier claims (comparing the owner's chosen key against the card's
+    recommended/default prior). Safe to call on every poll — pure idempotent
+    INSERT/UPDATE keyed by card id.
+    """
+    ddir = decisions_dir if decisions_dir is not None else AWASK_DIR
+    dbp = db_path if db_path is not None else AWDECIDE_DB_PATH
+    synced_new = 0
+    synced_resolved = 0
+    if not ddir.is_dir():
+        return {"ok": True, "synced_new": 0, "synced_resolved": 0, "db": str(dbp)}
+    try:
+        dbp.parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(str(dbp), timeout=2.0)
+        con.executescript(_AWDECIDE_SCHEMA)
+        existing = {
+            row[0]: row[1]
+            for row in con.execute("SELECT id, outcome FROM decisions").fetchall()
+        }
+        for fp in sorted(ddir.glob("d-*.json")):
+            try:
+                card = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
+            except Exception:
+                continue
+            if not isinstance(card, dict):
+                continue
+            cid = str(card.get("id") or fp.stem).strip()
+            if not cid:
+                continue
+            status = str(card.get("status") or "open").strip().lower()
+            kind = str(card.get("kind") or "decision").strip().lower()
+            title = str(card.get("title") or card.get("headline") or cid).strip()
+            dedupe_key = str(card.get("dedupe_key") or title[:80]).strip()
+            opts = [o for o in (card.get("options") or []) if isinstance(o, dict)]
+            rec_key = ""
+            for o in opts:
+                if o.get("recommended"):
+                    rec_key = str(o.get("key") or "").strip()
+                    break
+            prior_val = rec_key or str(card.get("default_key") or card.get("default") or "approve").strip()
+            # Calibrated prior confidence: recommended card options start at 0.72,
+            # credential prompts at 0.80, plain open cards without recommendation at 0.55.
+            prior_p = 0.80 if kind == "credential" else (0.72 if rec_key else 0.55)
+            created_ts = float(card.get("created_at") or fp.stat().st_mtime)
+            state_sha = hashlib.sha256(f"{cid}:{title}:{prior_val}".encode("utf-8", "replace")).hexdigest()[:16]
+
+            ans_choice = str(card.get("answered_choice") or card.get("answer") or "").strip()
+            ans_at = card.get("answered_at") or card.get("closed_at") or card.get("updated_at")
+            outcome: Optional[int] = None
+            brier: Optional[float] = None
+            resolved_at: Optional[float] = None
+            if status == "answered":
+                if kind == "credential":
+                    outcome = 1
+                elif ans_choice and prior_val:
+                    outcome = 1 if ans_choice.lower() == prior_val.lower() else 0
+                else:
+                    outcome = 1
+                brier = (prior_p - outcome) ** 2
+                resolved_at = float(ans_at) if isinstance(ans_at, (int, float)) else time.time()
+            elif status in ("cancelled", "expired"):
+                outcome = 0
+                brier = (prior_p - 0) ** 2
+                resolved_at = float(ans_at) if isinstance(ans_at, (int, float)) else time.time()
+
+            if cid not in existing:
+                con.execute(
+                    "INSERT OR IGNORE INTO decisions "
+                    "(id, ts, key, kind, value, probability, backend, state_sha, outcome, brier, resolved_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (cid, created_ts, dedupe_key, kind, prior_val, prior_p, "awask-bridge",
+                     state_sha, outcome, brier, resolved_at),
+                )
+                synced_new += 1
+                if outcome is not None:
+                    synced_resolved += 1
+            elif existing[cid] is None and outcome is not None:
+                con.execute(
+                    "UPDATE decisions SET outcome=?, brier=?, resolved_at=? WHERE id=? AND outcome IS NULL",
+                    (outcome, brier, resolved_at, cid),
+                )
+                synced_resolved += 1
+        con.commit()
+        con.close()
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "db": str(dbp)}
+    return {"ok": True, "synced_new": synced_new, "synced_resolved": synced_resolved, "db": str(dbp)}
+
+
+def read_attention_lease(path: Optional[Path] = None) -> Dict[str, Any]:
+    """Read which UI surface currently holds primary interactive Decision focus."""
+    p = path if path is not None else ATTENTION_LEASE_PATH
+    default_surface = "awcopilot"
+    if p.is_file():
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                exp = float(raw.get("expires_at") or 0)
+                if exp <= 0 or exp > time.time():
+                    return {
+                        "primary_surface": str(raw.get("surface") or default_surface),
+                        "compact_left_rail": bool(raw.get("compact_left_rail", True)),
+                        "suppress_desk_toasts": bool(raw.get("suppress_desk_toasts", True)),
+                        "updated_at": raw.get("updated_at", 0),
+                        "expires_at": exp,
+                    }
+        except Exception:
+            pass
+    return {
+        "primary_surface": default_surface,
+        "compact_left_rail": True,
+        "suppress_desk_toasts": True,
+        "updated_at": 0,
+        "expires_at": 0,
+    }
+
+
+def set_attention_lease(payload: Dict[str, Any], path: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+    surface = str(payload.get("surface") or "awcopilot").strip().lower()
+    if surface not in ("awcopilot", "awdesk", "left_rail", "awsh", "portal", "none"):
+        return 400, {"ok": False, "error": f"invalid attention surface '{surface}'"}
+    ttl = max(30, min(int(payload.get("ttl_s") or 600), 86400))
+    now = time.time()
+    rec = {
+        "surface": surface,
+        "compact_left_rail": bool(payload.get("compact_left_rail", surface == "awcopilot")),
+        "suppress_desk_toasts": bool(payload.get("suppress_desk_toasts", surface in ("awcopilot", "left_rail"))),
+        "updated_at": round(now, 3),
+        "expires_at": round(now + ttl, 3),
+    }
+    _atomic_write_json(path if path is not None else ATTENTION_LEASE_PATH, rec)
+    return 200, {"ok": True, **rec}
+
+
+def _read_attention_acks(path: Optional[Path] = None) -> Dict[str, float]:
+    p = path if path is not None else ATTENTION_ACK_PATH
+    if p.is_file():
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                now = time.time()
+                return {str(k): float(v) for k, v in raw.items() if isinstance(v, (int, float)) and float(v) > now}
+        except Exception:
+            pass
+    return {}
+
+
+def ack_attention_item(payload: Dict[str, Any], path: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+    fp = str(payload.get("fingerprint") or payload.get("id") or "").strip()
+    if not fp:
+        return 400, {"ok": False, "error": "fingerprint or id required"}
+    ttl = max(60, min(int(payload.get("ttl_s") or 3600), 7 * 86400))
+    acks = _read_attention_acks(path=path)
+    acks[fp] = round(time.time() + ttl, 3)
+    _atomic_write_json(path if path is not None else ATTENTION_ACK_PATH, acks)
+    return 200, {"ok": True, "fingerprint": fp, "muted_until": acks[fp]}
+
+
 def get_decisions_payload() -> Dict[str, Any]:
-    """Return merged awask Decision Cards + awdecide Brier reliability summary."""
+    """Return merged awask Decision Cards + synced awdecide Brier reliability summary."""
+    sync_awask_to_awdecide()
     cards: List[Dict[str, Any]] = []
-    seen: set[str] = set()
+    seen_ids: set[str] = set()
+    seen_fps: set[str] = set()
     for base, path in ((AWDESK_URL, "/decisions"), (HARNESS_URL, "/decisions")):
         ok, data = _http_json("GET", f"{base}{path}", timeout=1.5)
         if not ok:
@@ -244,20 +448,30 @@ def get_decisions_payload() -> Dict[str, Any]:
         for c in items or []:
             if not isinstance(c, dict):
                 continue
-            cid = str(c.get("id") or "")
-            if cid and cid in seen:
+            cid = str(c.get("id") or "").strip()
+            fp = _attention_fingerprint("awask", str(c.get("kind") or "decision"), str(c.get("dedupe_key") or c.get("title") or cid))
+            if (cid and cid in seen_ids) or fp in seen_fps:
                 continue
             if cid:
-                seen.add(cid)
-            cards.append(c)
+                seen_ids.add(cid)
+            seen_fps.add(fp)
+            cards.append({**c, "fingerprint": fp, "source_brick": "awask"})
 
     reliability_text = ""
+    reliability_json: Dict[str, Any] = {}
     reliability_ok = False
     awdecide_bin = shutil.which("awdecide") or str(Path.home() / ".local/bin/awdecide")
     if Path(awdecide_bin).is_file():
         rc, out, err = _run_cli([awdecide_bin, "reliability"], timeout=3.0)
         reliability_ok = rc == 0
         reliability_text = out or err
+        if rc == 0 and out:
+            try:
+                parsed = json.loads(out)
+                if isinstance(parsed, dict):
+                    reliability_json = parsed
+            except Exception:
+                pass
     return {
         "ok": True,
         "decisions": cards,
@@ -266,7 +480,292 @@ def get_decisions_payload() -> Dict[str, Any]:
             "installed": Path(awdecide_bin).is_file(),
             "ok": reliability_ok,
             "reliability": reliability_text,
+            "summary": reliability_json,
         },
+    }
+
+
+def get_attention_payload() -> Dict[str, Any]:
+    """Unified deduplicated Attention Bus merging awask + awdecide + awlert + failing awrise wakes."""
+    decs = get_decisions_payload()
+    routines = get_routines_payload()
+    lease = read_attention_lease()
+    acks = _read_attention_acks()
+
+    items: List[Dict[str, Any]] = []
+    seen_fps: set[str] = set()
+    for c in decs.get("decisions") or []:
+        fp = str(c.get("fingerprint") or _attention_fingerprint("awask", str(c.get("kind") or "decision"), str(c.get("id") or "")))
+        seen_fps.add(fp)
+        items.append({
+            "id": str(c.get("id") or ""),
+            "fingerprint": fp,
+            "kind": str(c.get("kind") or "decision"),
+            "source": "awask",
+            "urgency": str(c.get("urgency") or "normal"),
+            "title": str(c.get("title") or c.get("summary") or c.get("id") or "Decision"),
+            "summary": str(c.get("summary") or ""),
+            "created_at": c.get("created_at"),
+            "options": c.get("options") or [],
+            "acked": fp in acks,
+            "action_surface": lease["primary_surface"],
+        })
+
+    # Coalesce failing awrise wakes into deduplicated alert items (1 per failing wake)
+    for r in routines.get("routines") or []:
+        fails = int(r.get("consecutive_failures") or 0)
+        if fails <= 0:
+            continue
+        name = str(r.get("name") or "wake")
+        fp = _attention_fingerprint("awrise", "wake_failure", name)
+        if fp in seen_fps:
+            continue
+        seen_fps.add(fp)
+        items.append({
+            "id": f"wake:{name}",
+            "fingerprint": fp,
+            "kind": "wake_failure",
+            "source": "awrise",
+            "urgency": "high" if fails >= 3 else "normal",
+            "title": f"Wake '{name}' failing ({fails}x)",
+            "summary": str(r.get("last_reason") or r.get("last_state") or "failure")[:180],
+            "created_at": r.get("last_started"),
+            "options": [],
+            "acked": fp in acks,
+            "action_surface": lease["primary_surface"],
+        })
+
+    awlert_status: Dict[str, Any] = {"installed": False, "awdit_ok": False}
+    awlert_bin = shutil.which("awlert") or str(Path.home() / ".local/bin/awlert")
+    if Path(awlert_bin).is_file():
+        rc, out, _ = _run_cli([awlert_bin, "status"], timeout=2.5)
+        if rc == 0 and out:
+            try:
+                parsed = json.loads(out)
+                if isinstance(parsed, dict):
+                    awlert_status = {"installed": True, **parsed}
+            except Exception:
+                awlert_status = {"installed": True, "awdit_ok": False}
+
+    active_items = [it for it in items if not it.get("acked")]
+    return {
+        "ok": True,
+        "count": len(active_items),
+        "total_count": len(items),
+        "decision_count": decs["count"],
+        "failing_wakes": routines["failing_count"],
+        "items": active_items,
+        "decisions": decs["decisions"],
+        "awdecide": decs["awdecide"],
+        "awlert": awlert_status,
+        "lease": lease,
+    }
+
+
+def get_work_payload() -> Dict[str, Any]:
+    """Instant (<50ms) unified local-first work stream: awrun + awflow + awrise + tracked threads."""
+    rows: List[Dict[str, Any]] = []
+
+    # 1. Active & failing awrise wakes (surface failing wakes first so EXPEDITIONS · RUNS never hides failures!)
+    routines = get_routines_payload()
+    failing_wakes = [r for r in (routines.get("routines") or []) if int(r.get("consecutive_failures") or 0) > 0]
+    for r in failing_wakes[:6]:
+        name = str(r.get("name") or "wake")
+        fails = int(r.get("consecutive_failures") or 0)
+        rows.append({
+            "id": f"wake:{name}",
+            "full_id": f"wake:{name}",
+            "kind": "awrise",
+            "title": name,
+            "owner": "awrise",
+            "pending_gates": 0,
+            "status_raw": "failing",
+            "status": f"failing {fails}x · every {r.get('every') or '?'}",
+            "url": "http://127.0.0.1:9446/expeditions",
+        })
+
+    # 2. Live awrun queue (direct file read — <5ms, never spawns slow subprocesses)
+    awrun_counts = {"queued": 0, "running": 0, "suspended": 0, "done": 0}
+    if AWRUN_DIR.is_dir():
+        for bucket in ("running", "claimed", "queued", "suspended"):
+            bdir = AWRUN_DIR / bucket
+            if not bdir.is_dir():
+                continue
+            for jf in sorted(bdir.glob("*.json"))[:10]:
+                try:
+                    rec = json.loads(jf.read_text(encoding="utf-8", errors="replace"))
+                except Exception:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                rid = str(rec.get("id") or jf.stem)
+                st = "running" if bucket == "claimed" else bucket
+                awrun_counts[st] = awrun_counts.get(st, 0) + 1
+                rows.append({
+                    "id": rid[:12],
+                    "full_id": rid,
+                    "kind": "awrun",
+                    "title": str(rec.get("name") or rec.get("command") or rid)[:96],
+                    "owner": str(rec.get("owner") or "awrun"),
+                    "pending_gates": 0,
+                    "status_raw": st,
+                    "status": f"awrun · {st} · p{rec.get('priority', 50)}",
+                    "url": "http://127.0.0.1:9446/expeditions",
+                })
+
+    # 3. Live awflow journals (/data/workflows and ~/.aither/flows)
+    awflow_count = 0
+    for fdir in (Path("/data/workflows"), AITHER_DIR / "flows"):
+        if not fdir.is_dir():
+            continue
+        for jf in sorted(fdir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)[:8]:
+            awflow_count += 1
+            fid = jf.stem
+            rows.append({
+                "id": fid[:12],
+                "full_id": fid,
+                "kind": "awflow",
+                "title": fid,
+                "owner": "awflow",
+                "pending_gates": 0,
+                "status_raw": "journaled",
+                "status": "awflow · journaled",
+                "url": "http://127.0.0.1:9446/expeditions",
+            })
+
+    # 4. Upcoming scheduled awrise wakes (next due soonest) when no failures dominate
+    healthy_wakes = sorted(
+        [r for r in (routines.get("routines") or []) if r.get("enabled", True) and int(r.get("consecutive_failures") or 0) == 0],
+        key=lambda r: float(r.get("due_in_s") if r.get("due_in_s") is not None else 999999),
+    )
+    for r in healthy_wakes[:4]:
+        name = str(r.get("name") or "wake")
+        due_s = r.get("due_in_s")
+        due_lbl = f"due {int(due_s // 60)}m" if isinstance(due_s, (int, float)) and due_s >= 60 else (f"due {int(due_s)}s" if isinstance(due_s, (int, float)) else "scheduled")
+        rows.append({
+            "id": f"wake:{name}",
+            "full_id": f"wake:{name}",
+            "kind": "awrise",
+            "title": name,
+            "owner": "awrise",
+            "pending_gates": 0,
+            "status_raw": "scheduled",
+            "status": f"wake · {r.get('last_state') or 'ready'} · {due_lbl}",
+            "url": "http://127.0.0.1:9446/expeditions",
+        })
+
+    return {
+        "ok": True,
+        "count": len(rows),
+        "failing_wakes": len(failing_wakes),
+        "awrun": awrun_counts,
+        "awflow_count": awflow_count,
+        "awrise_count": routines["count"],
+        "items": rows,
+    }
+
+
+def get_notebooks_payload() -> Dict[str, Any]:
+    """Offline-first local Agent Notebooks (.anb) index + seal status."""
+    rows: List[Dict[str, Any]] = []
+    readable = False
+    if BRIEFS_INDEX_PATH.is_file():
+        try:
+            raw = json.loads(BRIEFS_INDEX_PATH.read_text(encoding="utf-8", errors="replace"))
+            readable = True
+            entries = raw.get("entries") if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+            if isinstance(entries, dict):
+                entries = list(entries.values())
+            for e in (entries or [])[:50]:
+                if isinstance(e, dict):
+                    rows.append(e)
+        except Exception:
+            pass
+    nb_dir = AITHER_DIR / "notebooks"
+    local_anb = sorted(nb_dir.glob("*.anb.json"), key=lambda p: p.stat().st_mtime, reverse=True) if nb_dir.is_dir() else []
+    seen_nb = {str(r.get("notebook") or r.get("id") or "") for r in rows}
+    for fp in local_anb[:30]:
+        try:
+            doc = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            continue
+        nid = str(doc.get("id") or fp.stem.replace(".anb", ""))
+        if nid in seen_nb:
+            continue
+        seen_nb.add(nid)
+        rows.append({
+            "notebook": nid,
+            "name": str(doc.get("name") or nid),
+            "created": str(doc.get("created_at") or ""),
+            "status": str(doc.get("status") or "sealed" if doc.get("seal") else "local"),
+            "sealed": bool(doc.get("seal")),
+            "source_kind": str(doc.get("source_kind") or "local"),
+            "path": str(fp),
+        })
+    return {
+        "ok": True,
+        "index_path": str(BRIEFS_INDEX_PATH),
+        "index_readable": readable,
+        "count": len(rows),
+        "notebooks": rows[:50],
+    }
+
+
+def get_audit_payload() -> Dict[str, Any]:
+    """Live awdit hash-chain + awseal pubkey + awlert verification summary."""
+    awlert_bin = shutil.which("awlert") or str(Path.home() / ".local/bin/awlert")
+    awseal_bin = shutil.which("awseal") or str(Path.home() / ".local/bin/awseal")
+    status: Dict[str, Any] = {}
+    tail_lines: List[str] = []
+    if Path(awlert_bin).is_file():
+        rc, out, _ = _run_cli([awlert_bin, "status"], timeout=2.5)
+        if rc == 0 and out:
+            try:
+                status = json.loads(out)
+            except Exception:
+                pass
+        rc2, out2, _ = _run_cli([awlert_bin, "tail", "-n", "10"], timeout=2.5)
+        if rc2 == 0 and out2:
+            tail_lines = [l for l in out2.splitlines() if l.strip()][-10:]
+    pubkey = str(status.get("awseal_pubkey") or "")
+    if not pubkey and Path(awseal_bin).is_file():
+        rc, out, _ = _run_cli([awseal_bin, "pubkey"], timeout=2.0)
+        if rc == 0:
+            pubkey = out.strip()
+    return {
+        "ok": True,
+        "awdit_ok": bool(status.get("awdit_ok", False)),
+        "awdit_records": status.get("awdit_records"),
+        "awseal_pubkey": pubkey,
+        "awlert": status,
+        "recent": tail_lines,
+    }
+
+
+def get_twins_payload() -> Dict[str, Any]:
+    """Live managed agent digital twins (awrun ps) + local workspace bindings."""
+    deployments: List[Dict[str, Any]] = []
+    dep_dir = AWRUN_DIR / "deployments"
+    if dep_dir.is_dir():
+        for jf in sorted(dep_dir.glob("*.json")):
+            try:
+                rec = json.loads(jf.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(rec, dict):
+                    deployments.append(rec)
+            except Exception:
+                continue
+    ws_active: Dict[str, Any] = {}
+    ws_file = AITHER_DIR / "active-workspace.json"
+    if ws_file.is_file():
+        try:
+            ws_active = json.loads(ws_file.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            pass
+    return {
+        "ok": True,
+        "count": len(deployments),
+        "deployments": deployments,
+        "active_workspace": ws_active,
     }
 
 
@@ -286,6 +785,7 @@ def answer_decision(payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
     ):
         ok, res = _http_json("POST", url, body, timeout=2.5)
         if ok:
+            sync_awask_to_awdecide()
             return 200, {"ok": True, "delivered": True, "result": res}
 
     # Final fallback: awask CLI if installed
@@ -296,6 +796,7 @@ def answer_decision(payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
             cmd.extend(["--note", note])
         rc, out, err = _run_cli(cmd, timeout=4.0)
         if rc == 0:
+            sync_awask_to_awdecide()
             return 200, {"ok": True, "delivered": True, "output": out}
         return 502, {"ok": False, "error": err or out or "awask failed"}
     return 502, {"ok": False, "error": "could not deliver decision answer to awdesk or harness"}
@@ -463,6 +964,11 @@ def get_stack_summary() -> Dict[str, Any]:
     _, desk_desktop = _http_json("GET", f"{AWDESK_URL}/desktop/status", timeout=1.5)
     decs = get_decisions_payload()
     routines = get_routines_payload()
+    work = get_work_payload()
+    notebooks = get_notebooks_payload()
+    audit = get_audit_payload()
+    twins = get_twins_payload()
+    lease = read_attention_lease()
     settings = get_settings_payload()
     browser = read_browser_status()
     rails = read_rails_config()
@@ -490,6 +996,35 @@ def get_stack_summary() -> Dict[str, Any]:
             "cards": decs["decisions"][:12],
             "awdecide": decs["awdecide"],
         },
+        "attention": {
+            "primary_surface": lease["primary_surface"],
+            "compact_left_rail": lease["compact_left_rail"],
+            "suppress_desk_toasts": lease["suppress_desk_toasts"],
+            "open_decisions": decs["count"],
+            "failing_wakes": routines["failing_count"],
+        },
+        "work": {
+            "count": work["count"],
+            "failing_wakes": work["failing_wakes"],
+            "awrun": work["awrun"],
+            "awflow_count": work["awflow_count"],
+            "awrise_count": work["awrise_count"],
+            "items": work["items"][:12],
+        },
+        "notebooks": {
+            "count": notebooks["count"],
+            "index_readable": notebooks["index_readable"],
+            "recent": notebooks["notebooks"][:8],
+        },
+        "audit": {
+            "awdit_ok": audit["awdit_ok"],
+            "awdit_records": audit["awdit_records"],
+            "awseal_pubkey": audit["awseal_pubkey"][:16] if audit["awseal_pubkey"] else "",
+        },
+        "twins": {
+            "count": twins["count"],
+            "deployments": twins["deployments"][:8],
+        },
         "routines": {
             "installed": routines["installed"],
             "count": routines["count"],
@@ -507,6 +1042,8 @@ def get_stack_summary() -> Dict[str, Any]:
             "zenMode": zen_mode,
             "zenTaskbarOwned": bool(zen_mode and zen_dock),
             "suppressExtensionLivingOsDock": True,
+            "primaryDecisionSurface": lease["primary_surface"],
+            "compactLeftRail": lease["compact_left_rail"],
             "host": "awnix",
         },
     }
@@ -515,6 +1052,16 @@ def get_stack_summary() -> Dict[str, Any]:
 def dispatch_get(path: str) -> Optional[Tuple[int, Dict[str, Any]]]:
     if path == "/api/stack/summary":
         return 200, get_stack_summary()
+    if path == "/api/stack/attention":
+        return 200, get_attention_payload()
+    if path == "/api/stack/work":
+        return 200, get_work_payload()
+    if path == "/api/stack/notebooks":
+        return 200, get_notebooks_payload()
+    if path == "/api/stack/audit":
+        return 200, get_audit_payload()
+    if path == "/api/stack/twins":
+        return 200, get_twins_payload()
     if path == "/api/stack/decisions":
         return 200, get_decisions_payload()
     if path == "/api/stack/routines":
@@ -529,6 +1076,10 @@ def dispatch_get(path: str) -> Optional[Tuple[int, Dict[str, Any]]]:
 
 
 def dispatch_post(path: str, data: Dict[str, Any]) -> Optional[Tuple[int, Dict[str, Any]]]:
+    if path == "/api/stack/attention/lease":
+        return set_attention_lease(data)
+    if path == "/api/stack/attention/ack":
+        return ack_attention_item(data)
     if path == "/api/stack/desk/cmd":
         cid = str(data.get("id") or "").strip()
         if not cid:

@@ -4325,7 +4325,11 @@ def _run_left_rail() -> int:
                 lbl.set_markup("<span foreground='#64748B' size='x-small'>Approved runs &amp; expeditions track here.</span>")
                 exp_list_box.append(lbl)
                 return
-            exp_badge.set_markup(f"<span foreground='#4ADE80' size='x-small'>{len(exps)} tracked</span>")
+            failing_cnt = sum(1 for it in exps if str(it.get("status_raw") or "") == "failing")
+            if failing_cnt > 0:
+                exp_badge.set_markup(f"<span foreground='#FB7185' size='x-small'>{failing_cnt} failing · {len(exps)} live</span>")
+            else:
+                exp_badge.set_markup(f"<span foreground='#4ADE80' size='x-small'>{len(exps)} tracked</span>")
             for item in exps[:6]:
                 eb = Gtk.Button()
                 eb.add_css_class("nav-btn")
@@ -4346,8 +4350,10 @@ def _run_left_rail() -> int:
                 t_norm = re.sub(r"^Investigate:\s*[-—]*\s*(?:NEW|FIXED|ALERT|WARN)?\s*:?\s*", "", t_norm, flags=re.I)
                 t_norm = re.sub(r"^\s*[-:—|]+\s*", "", t_norm).strip() or t_raw
                 t_clean = truncate_word_boundary(t_norm, 64)
+                st_raw = str(item.get("status_raw") or "active").lower()
+                dot_col = "#FB7185" if st_raw == "failing" else ("#38BDF8" if st_raw in ("scheduled", "journaled") else "#22C55E")
                 eb.set_tooltip_text(f"{t_norm} ({item.get('id') or ''})" if item.get("id") else t_norm)
-                t_lbl.set_markup(f"<span foreground='#22C55E'>●</span> <b>{GLib.markup_escape_text(t_clean)}</b>")
+                t_lbl.set_markup(f"<span foreground='{dot_col}'>●</span> <b>{GLib.markup_escape_text(t_clean)}</b>")
                 s_lbl = Gtk.Label()
                 s_lbl.set_xalign(0.0)
                 s_lbl.set_ellipsize(Pango.EllipsizeMode.END)
@@ -4556,12 +4562,33 @@ def _run_left_rail() -> int:
             threading.Thread(target=_run, daemon=True).start()
 
         def _fetch_open_needs_you() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-            """Return (open_cards, recent_history_and_alerts) from app.aitherium.com/api/decisions + local desk/harness + fairy alert log."""
+            """Return (open_cards, recent_history_and_alerts) via unified /api/stack/attention first."""
             open_cards: List[Dict[str, Any]] = []
             seen_ids = set()
-            # 1) Authoritative AitherOS /decide queue (app.aitherium.com/api/decisions)
+            # 0) Unified deduplicated Attention Bus (:9446/api/stack/attention)
+            try:
+                req = urllib.request.Request("http://127.0.0.1:9446/api/stack/attention", headers={"Accept": "application/json"})
+                with urllib.request.urlopen(req, timeout=1.5) as r:
+                    att = json.loads(r.read().decode("utf-8", errors="replace"))
+                    if isinstance(att, dict) and att.get("ok"):
+                        lease = att.get("lease") if isinstance(att.get("lease"), dict) else {}
+                        brier = ((att.get("awdecide") or {}).get("summary") or {}) if isinstance(att.get("awdecide"), dict) else {}
+                        for c in (att.get("decisions") or []):
+                            cid = str(c.get("id") or "")
+                            if isinstance(c, dict) and cid not in seen_ids:
+                                seen_ids.add(cid)
+                                open_cards.append({
+                                    **c,
+                                    "_compact_left_rail": bool(lease.get("compact_left_rail", True)),
+                                    "_primary_surface": str(lease.get("primary_surface") or "awcopilot"),
+                                    "_brier_resolved": brier.get("resolved"),
+                                    "_brier_pending": brier.get("pending"),
+                                })
+            except Exception:
+                pass
+            # 1) Fallback: Authoritative AitherOS /decide queue only if local Attention Bus returned none
             ctok = _read_cloud_bearer()
-            if ctok:
+            if ctok and not open_cards:
                 try:
                     req = urllib.request.Request(
                         "https://app.aitherium.com/api/decisions?status=open&order=queue&limit=20",
@@ -4576,17 +4603,18 @@ def _run_left_rail() -> int:
                                 open_cards.append(c)
                 except Exception:
                     pass
-            # 2) Local awdesk bridge (:47931) & harness (:10002 / :8362)
-            try:
-                with urllib.request.urlopen("http://127.0.0.1:47931/decisions", timeout=1.0) as r:
-                    d = json.loads(r.read().decode("utf-8", errors="replace"))
-                    for c in (d.get("decisions") or []):
-                        cid = str(c.get("id") or "")
-                        if isinstance(c, dict) and str(c.get("status") or "open") == "open" and cid not in seen_ids:
-                            seen_ids.add(cid)
-                            open_cards.append(c)
-            except Exception:
-                pass
+            # 2) Fallback: Local awdesk bridge (:47931) only if Attention Bus unreachable
+            if not open_cards:
+                try:
+                    with urllib.request.urlopen("http://127.0.0.1:47931/decisions", timeout=1.0) as r:
+                        d = json.loads(r.read().decode("utf-8", errors="replace"))
+                        for c in (d.get("decisions") or []):
+                            cid = str(c.get("id") or "")
+                            if isinstance(c, dict) and str(c.get("status") or "open") == "open" and cid not in seen_ids:
+                                seen_ids.add(cid)
+                                open_cards.append(c)
+                except Exception:
+                    pass
             # 3) Fairy alert history + deduplicated recent answered decisions
             history: List[Dict[str, Any]] = []
             seen_hist = set()
@@ -4678,77 +4706,109 @@ def _run_left_rail() -> int:
                 today_list_box.append(ok_lbl)
             else:
                 today_badge.set_markup(f"<span foreground='#FACC15' size='x-small'>● {n} waiting</span>")
-            # Auto-expand the first card when nothing is selected so you immediately see full context & actions!
-            open_ids = {str(c.get("id") or "") for c in cards}
-            if cards and expanded_card_id["id"] not in open_ids:
-                expanded_card_id["id"] = str(cards[0].get("id") or "")
 
-            for c in cards[:5]:
-                title = str(c.get("title") or c.get("summary") or c.get("id") or "Decision").strip()
-                cid = str(c.get("id") or "")
-                age_s = _fmt_card_age(c.get("created_at"))
-                reason = _extract_card_reason(c)
-                opts = [o for o in (c.get("options") or []) if isinstance(o, dict) and o.get("key")]
-                is_exp = (expanded_card_id["id"] == cid)
+            # Deduplication role split: when awcopilot owns the primary interactive Decision Desk,
+            # render a crisp compact summary + 1-line jump links here instead of duplicating full
+            # multi-paragraph cards and duplicate inline option forms across both rails!
+            compact_mode = bool(cards and cards[0].get("_compact_left_rail", True))
+            if compact_mode and cards:
+                b_res = cards[0].get("_brier_resolved")
+                b_pen = cards[0].get("_brier_pending")
+                brier_line = f" · Brier {b_res}✓/{b_pen}⏳" if (b_res is not None and b_pen is not None) else ""
+                sum_btn = Gtk.Button()
+                sum_btn.add_css_class("nav-btn")
+                sum_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                sl1 = Gtk.Label()
+                sl1.set_xalign(0.0)
+                sl1.set_markup(f"<span foreground='#38BDF8' size='x-small'><b>✦ Action Desk: awcopilot</b>{GLib.markup_escape_text(brier_line)}</span>")
+                sum_box.append(sl1)
+                for c in cards[:4]:
+                    ct = str(c.get("title") or c.get("summary") or c.get("id") or "Decision").strip()
+                    cage = _fmt_card_age(c.get("created_at"))
+                    urg_col = "#FB7185" if str(c.get("urgency") or "") == "critical" else "#FACC15"
+                    cl = Gtk.Label()
+                    cl.set_xalign(0.0)
+                    cl.set_ellipsize(Pango.EllipsizeMode.END)
+                    cl.set_max_width_chars(28)
+                    age_t = f" ({cage})" if cage else ""
+                    cl.set_markup(f"<span foreground='{urg_col}' size='x-small'>●</span> <span size='x-small'>{GLib.markup_escape_text(ct[:52])}{GLib.markup_escape_text(age_t)}</span>")
+                    sum_box.append(cl)
+                sum_btn.set_child(sum_box)
+                sum_btn.set_tooltip_text("Click to open Decisions in awcopilot / Obsidian Decision Center (deduplicated)")
+                sum_btn.connect("clicked", lambda *_: _launch(f"{_lbin('awnix-open-app')} http://127.0.0.1:9446/decisions"))
+                today_list_box.append(sum_btn)
+            else:
+                # Auto-expand the first card when nothing is selected so you immediately see full context & actions!
+                open_ids = {str(c.get("id") or "") for c in cards}
+                if cards and expanded_card_id["id"] not in open_ids:
+                    expanded_card_id["id"] = str(cards[0].get("id") or "")
 
-                card_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
-                card_wrap.add_css_class("card")
+                for c in cards[:5]:
+                    title = str(c.get("title") or c.get("summary") or c.get("id") or "Decision").strip()
+                    cid = str(c.get("id") or "")
+                    age_s = _fmt_card_age(c.get("created_at"))
+                    reason = _extract_card_reason(c)
+                    opts = [o for o in (c.get("options") or []) if isinstance(o, dict) and o.get("key")]
+                    is_exp = (expanded_card_id["id"] == cid)
 
-                ib = Gtk.Button()
-                ib.add_css_class("nav-btn")
-                ib.set_size_request(0, -1)
-                hdr_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-                il = Gtk.Label()
-                il.set_xalign(0.0)
-                il.set_wrap(True)
-                il.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-                il.set_max_width_chars(28)
-                urg_col = "#FB7185" if str(c.get("urgency") or "") == "critical" else "#FACC15"
-                age_tag = f" <span foreground='#64748B' size='x-small'>· {age_s}</span>" if age_s else ""
-                il.set_markup(f"<span foreground='{urg_col}'>●</span> <b>{GLib.markup_escape_text(title[:110])}</b>{age_tag}")
-                hdr_col.append(il)
-                if reason:
-                    rl = Gtk.Label()
-                    rl.set_xalign(0.0)
-                    rl.set_wrap(True)
-                    rl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-                    rl.set_max_width_chars(28)
-                    rl.set_markup(f"<span foreground='#94A3B8' size='x-small'>{GLib.markup_escape_text(reason)}</span>")
-                    hdr_col.append(rl)
-                ib.set_child(hdr_col)
-                ib.set_tooltip_text(f"{title}\n{reason}\nLeft-click: Toggle options · Right-click: Fairy reads aloud")
-                def _tog_card(_b, _cid=cid, _p=payload):
-                    expanded_card_id["id"] = "" if expanded_card_id["id"] == _cid else _cid
-                    _render_needs_you(_p)
-                ib.connect("clicked", _tog_card)
-                irc = Gtk.GestureClick.new()
-                irc.set_button(3)
-                irc.connect("pressed", lambda *_a, _cid=cid: _launch(f"{_lbin('awnix-fairy-voice')} --read-card {_cid}"))
-                ib.add_controller(irc)
-                card_wrap.append(ib)
+                    card_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+                    card_wrap.add_css_class("card")
 
-                if is_exp and opts:
-                    orow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
-                    for o in opts[:2]:
-                        ok_key = str(o.get("key") or "")
-                        ok_lbl = str(o.get("label") or ok_key).strip()
-                        if len(ok_lbl) > 16:
-                            ok_lbl = ok_lbl[:15] + "…"
-                        ob = Gtk.Button(label=ok_lbl)
-                        ob.set_hexpand(True)
-                        ob.set_size_request(0, -1)
-                        ob.add_css_class("user-action-btn")
-                        cons = str(o.get("consequence") or "").strip()
-                        ob.set_tooltip_text(f"{o.get('label') or ok_key}" + (f" — {cons}" if cons else ""))
-                        ob.connect("clicked", lambda *_, _cid=cid, _k=ok_key: _answer_card_inline(_cid, _k))
-                        orow.append(ob)
-                    rb_btn = Gtk.Button(label="🔊")
-                    rb_btn.add_css_class("user-action-btn")
-                    rb_btn.set_tooltip_text("Have Aither summarize & read this card aloud")
-                    rb_btn.connect("clicked", lambda *_, _cid=cid: _launch(f"{_lbin('awnix-fairy-voice')} --read-card {_cid}"))
-                    orow.append(rb_btn)
-                    card_wrap.append(orow)
-                today_list_box.append(card_wrap)
+                    ib = Gtk.Button()
+                    ib.add_css_class("nav-btn")
+                    ib.set_size_request(0, -1)
+                    hdr_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                    il = Gtk.Label()
+                    il.set_xalign(0.0)
+                    il.set_wrap(True)
+                    il.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                    il.set_max_width_chars(28)
+                    urg_col = "#FB7185" if str(c.get("urgency") or "") == "critical" else "#FACC15"
+                    age_tag = f" <span foreground='#64748B' size='x-small'>· {age_s}</span>" if age_s else ""
+                    il.set_markup(f"<span foreground='{urg_col}'>●</span> <b>{GLib.markup_escape_text(title[:110])}</b>{age_tag}")
+                    hdr_col.append(il)
+                    if reason:
+                        rl = Gtk.Label()
+                        rl.set_xalign(0.0)
+                        rl.set_wrap(True)
+                        rl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                        rl.set_max_width_chars(28)
+                        rl.set_markup(f"<span foreground='#94A3B8' size='x-small'>{GLib.markup_escape_text(reason)}</span>")
+                        hdr_col.append(rl)
+                    ib.set_child(hdr_col)
+                    ib.set_tooltip_text(f"{title}\n{reason}\nLeft-click: Toggle options · Right-click: Fairy reads aloud")
+                    def _tog_card(_b, _cid=cid, _p=payload):
+                        expanded_card_id["id"] = "" if expanded_card_id["id"] == _cid else _cid
+                        _render_needs_you(_p)
+                    ib.connect("clicked", _tog_card)
+                    irc = Gtk.GestureClick.new()
+                    irc.set_button(3)
+                    irc.connect("pressed", lambda *_a, _cid=cid: _launch(f"{_lbin('awnix-fairy-voice')} --read-card {_cid}"))
+                    ib.add_controller(irc)
+                    card_wrap.append(ib)
+
+                    if is_exp and opts:
+                        orow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
+                        for o in opts[:2]:
+                            ok_key = str(o.get("key") or "")
+                            ok_lbl = str(o.get("label") or ok_key).strip()
+                            if len(ok_lbl) > 16:
+                                ok_lbl = ok_lbl[:15] + "…"
+                            ob = Gtk.Button(label=ok_lbl)
+                            ob.set_hexpand(True)
+                            ob.set_size_request(0, -1)
+                            ob.add_css_class("user-action-btn")
+                            cons = str(o.get("consequence") or "").strip()
+                            ob.set_tooltip_text(f"{o.get('label') or ok_key}" + (f" — {cons}" if cons else ""))
+                            ob.connect("clicked", lambda *_, _cid=cid, _k=ok_key: _answer_card_inline(_cid, _k))
+                            orow.append(ob)
+                        rb_btn = Gtk.Button(label="🔊")
+                        rb_btn.add_css_class("user-action-btn")
+                        rb_btn.set_tooltip_text("Have Aither summarize & read this card aloud")
+                        rb_btn.connect("clicked", lambda *_, _cid=cid: _launch(f"{_lbin('awnix-fairy-voice')} --read-card {_cid}"))
+                        orow.append(rb_btn)
+                        card_wrap.append(orow)
+                    today_list_box.append(card_wrap)
 
             if history:
                 hlbl = Gtk.Label()
