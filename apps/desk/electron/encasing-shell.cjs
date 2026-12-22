@@ -847,7 +847,7 @@ function createEncasingShell({
   });
   const notesPath = path.join(os.homedir(), ".aither", "notes.md");
   const rolodexPath = path.join(os.homedir(), ".aither", "rolodex.json");
-  const ROLODEX_SCHEMA_VERSION = 8;
+  const ROLODEX_SCHEMA_VERSION = 9;
   const DEFAULT_DESK_ROLODEX = [
     { id: "darkmatters", title: "Dark Matters", subtitle: "The Lattice Realm — private RPG & 3D world (local :8799 or fleet)", kind: "app", target: "darkmatters", deck: "Play", favorite: true, openMode: "window", adminOnly: true, order: 0 },
     { id: "saga-studio", title: "Saga + World Studio", subtitle: "Worlds, Play, DarkMatter × Iris × Genie 4", kind: "app", target: "saga", deck: "Play", favorite: true, openMode: "window", order: 1 },
@@ -858,7 +858,7 @@ function createEncasingShell({
     { id: "aitherone", title: "AitherOne", subtitle: "Unified docs, notebooks, knowledge, mail, CRM, slides & canvas (:8224)", kind: "app", target: "aitherone", deck: "Create", favorite: true, openMode: "window", order: 6 },
     { id: "artcraft", title: "ArtCraft Studio", subtitle: "Sovereign local 2D/3D AI creative studio (:9446/studio)", kind: "app", target: "artcraft", deck: "Create", favorite: true, openMode: "window", order: 7 },
     { id: "world-studio-web", title: "World Studio", subtitle: "Compile Saga bibles -> 3D + Genie 4 live worlds (:9446/studio)", kind: "app", target: "studio", deck: "Create", favorite: true, openMode: "window", order: 8 },
-    { id: "ide-copilot", title: "Copilot IDE", subtitle: "Code, Terminal, Git, Models & Research on your device", kind: "app", target: "ide", deck: "Ops", favorite: true, openMode: "window", order: 9 },
+    { id: "ide-copilot", title: "Antigravity", subtitle: "Code, Terminal, Git, Models & Research on your device", kind: "app", target: "ide", deck: "Ops", favorite: true, openMode: "window", order: 9 },
     { id: "aeon-shell", title: "AEON · AWSH", subtitle: "Chat, Messenger, Company Room & Shell workbench", kind: "app", target: "terminal", deck: "Ops", favorite: true, openMode: "window", order: 10 },
     { id: "fusion-center", title: "Fusion Center", subtitle: "Native Local Aither Router presets, model tiers & spend policies (:9446/fusion)", kind: "app", target: "fusion", deck: "Ops", favorite: true, openMode: "window", adminOnly: true, order: 11 },
     { id: "swarm-board", title: "Swarm Board", subtitle: "Live multi-agent runs and coordination (:9446/swarm)", kind: "app", target: "swarm", deck: "Ops", favorite: true, openMode: "window", order: 12 },
@@ -897,6 +897,9 @@ function createEncasingShell({
       if (id === "certtracker") {
         id = "gargtracker";
         if (nextTitle === "CertTracker & Resume Forge") nextTitle = "GargTracker & Resume Forge";
+      }
+      if (id === "ide-copilot" && /^copilot ide\b/i.test(nextTitle)) {
+        nextTitle = "Antigravity";
       }
       if (!id || !nextTitle || !target || seen.has(id)) continue;
       seen.add(id);
