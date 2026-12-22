@@ -404,8 +404,17 @@ def check_microsec_shield(
     """Check #9: verify 0-lib static awzeal-microsec binary, awseal rules seal, active mode & rule count."""
     rdir = rules_dir or Path(os.environ.get("AITHER_MICROSEC_RULES_DIR", "/etc/aither/microsec-rules"))
     mfile = mode_file or Path(os.environ.get("AITHER_MICROSEC_MODE_FILE", str(rdir.parent / f"{rdir.name}.mode.json")))
-    bpath = bin_path or Path(os.environ.get("AITHER_MICROSEC_BIN", "/usr/local/bin/awzeal-microsec"))
     h = home or Path.home()
+    if bin_path is not None:
+        bpath = bin_path
+    else:
+        env_bin = os.environ.get("AITHER_MICROSEC_BIN", "").strip()
+        if env_bin:
+            bpath = Path(env_bin)
+        else:
+            sys_bin = Path("/usr/local/bin/awzeal-microsec")
+            user_bin = h / ".local/bin/awzeal-microsec"
+            bpath = sys_bin if sys_bin.is_file() else (user_bin if user_bin.is_file() else sys_bin)
 
     bin_present, bin_static, bin_size = _inspect_microsec_elf(bpath)
     manifest: Dict[str, Any] = {}
