@@ -62,6 +62,84 @@ function stopStream(key) {
   streams.delete(key);
 }
 
+const MIN_ZOOM = 0.7;
+const MAX_ZOOM = 2.5;
+const ZOOM_STEP = 0.1;
+
+/**
+ * Default zoom factor for standalone AitherShell windows.
+ * On Linux XWayland with Hyprland `force_zero_scaling = true` on HiDPI panels
+ * (e.g. 2560x1600 @ 1.333x reported to Electron as width>=2200, scaleFactor=1),
+ * 1.0 renders tiny 1:1 physical pixels — default to 1.35 so UI + xterm match native scale.
+ */
+function defaultTerminalZoom({ platform = process.platform, displayWidth = 0, scaleFactor = 1 } = {}) {
+  const sf = Number(scaleFactor) || 1;
+  const w = Number(displayWidth) || 0;
+  if (platform === "linux" && sf <= 1.05 && w >= 2200) {
+    return w >= 3200 ? 1.6 : 1.35;
+  }
+  return 1.0;
+}
+
+function clampZoom(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return 1.0;
+  return Math.round(Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, n)) * 100) / 100;
+}
+
+function nextZoomFactor(current, action, base = 1.0) {
+  const cur = clampZoom(Number.isFinite(Number(current)) ? Number(current) : base);
+  const act = String(action || "").trim().toLowerCase();
+  if (act === "in" || act === "plus" || act === "+") return clampZoom(cur + ZOOM_STEP);
+  if (act === "out" || act === "minus" || act === "-") return clampZoom(cur - ZOOM_STEP);
+  if (act === "reset" || act === "0") return clampZoom(base);
+  const parsed = Number(act);
+  if (Number.isFinite(parsed) && parsed > 0) return clampZoom(parsed);
+  return cur;
+}
+
+function zoomActionForInput(input) {
+  if (!input || input.type !== "keyDown") return null;
+  if (!(input.control || input.meta) || input.alt) return null;
+  const key = String(input.key || "");
+  const code = String(input.code || "");
+  if (key === "=" || key === "+" || code === "Equal" || code === "NumpadAdd") return "in";
+  if (key === "-" || key === "_" || code === "Minus" || code === "NumpadSubtract") return "out";
+  if (key === "0" || code === "Digit0" || code === "Numpad0") return "reset";
+  return null;
+}
+
+function resolveSenderBaseZoom() {
+  try {
+    const scr = electron().screen;
+    const disp = scr && typeof scr.getPrimaryDisplay === "function" ? scr.getPrimaryDisplay() : null;
+    if (disp) {
+      return defaultTerminalZoom({
+        platform: process.platform,
+        displayWidth: (disp.size && disp.size.width) || 0,
+        scaleFactor: disp.scaleFactor || 1,
+      });
+    }
+  } catch { /* headless / tests */ }
+  return 1.0;
+}
+
+function applyTerminalZoom(webContents, action, base = resolveSenderBaseZoom()) {
+  if (!webContents || (typeof webContents.isDestroyed === "function" && webContents.isDestroyed())) {
+    return { ok: false, error: "terminal window unavailable" };
+  }
+  const cur = typeof webContents.getZoomFactor === "function" ? webContents.getZoomFactor() : base;
+  const next = nextZoomFactor(cur, action, base);
+  if (typeof webContents.setZoomFactor === "function") webContents.setZoomFactor(next);
+  const pct = Math.round((next / (base || 1.0)) * 100);
+  try {
+    if (typeof webContents.send === "function") {
+      webContents.send("desk:terminal-zoom-changed", { factor: next, base, pct });
+    }
+  } catch { /* ignore */ }
+  return { ok: true, factor: next, base, pct };
+}
+
 /** The handler table, pure over an injected client so it is testable without Electron. */
 function terminalHandlers(c = client(), { isTerminal = fromTerminalPage, dock = () => dockHost, onSession = () => sessionWatcher } = {}) {
   const guard = (fn) => async (event, ...args) => {
@@ -128,6 +206,15 @@ function terminalHandlers(c = client(), { isTerminal = fromTerminalPage, dock = 
     }),
     "desk:terminal-context-live": guard(() => c.contextLive({ compact: true })),
     "desk:terminal-capture-mode": guard((_e, patch) => c.setCaptureMode(patch || {})),
+    "desk:terminal-zoom": guard((event, action) => {
+      const act = String(action || "get").trim().toLowerCase();
+      const base = resolveSenderBaseZoom();
+      if (act === "get") {
+        const cur = typeof event.sender.getZoomFactor === "function" ? event.sender.getZoomFactor() : base;
+        return { ok: true, factor: clampZoom(cur), base, pct: Math.round((clampZoom(cur) / (base || 1.0)) * 100) };
+      }
+      return applyTerminalZoom(event.sender, act, base);
+    }),
     "desk:terminal-open-in-browser": guard((_e, id) => {
       const cleanId = String(id || "").trim();
       const target = cleanId
@@ -194,6 +281,7 @@ function openTerminalWindow({ harness = "", cwd = "", attach = "", newTab = fals
   if (cleanCwd) params.set("cwd", cleanCwd);
   const url = `aither://terminal/${params.toString() ? "?" + params.toString() : ""}`;
 
+  const baseZoom = resolveSenderBaseZoom();
   const win = new BrowserWindow({
     title: "AitherShell",
     width: 1280,
@@ -213,12 +301,24 @@ function openTerminalWindow({ harness = "", cwd = "", attach = "", newTab = fals
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      zoomFactor: baseZoom,
     },
   });
   termWin = win;
+  win.webContents.on("before-input-event", (event, input) => {
+    const zAct = zoomActionForInput(input);
+    if (!zAct) return;
+    event.preventDefault();
+    applyTerminalZoom(win.webContents, zAct, baseZoom);
+  });
   win.on("focus", () => {
     if (!win.isDestroyed()) {
       try { win.webContents.focus(); } catch { /* ignore */ }
+    }
+  });
+  win.webContents.once("dom-ready", () => {
+    if (!win.isDestroyed()) {
+      try { win.webContents.setZoomFactor(baseZoom); } catch { /* ignore */ }
     }
   });
   win.webContents.once("did-finish-load", () => {
@@ -240,11 +340,15 @@ function getTerminalWindow() {
 }
 
 module.exports = {
+  applyTerminalZoom,
+  defaultTerminalZoom,
   ensureTerminalIpc,
   fromTerminalPage,
   getTerminalWindow,
+  nextZoomFactor,
   openTerminalWindow,
   setDockHost,
   setSessionWatcher,
   terminalHandlers,
+  zoomActionForInput,
 };

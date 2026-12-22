@@ -2,7 +2,14 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { terminalHandlers, fromTerminalPage } = require("./terminal-window.cjs");
+const {
+  applyTerminalZoom,
+  defaultTerminalZoom,
+  fromTerminalPage,
+  nextZoomFactor,
+  terminalHandlers,
+  zoomActionForInput,
+} = require("./terminal-window.cjs");
 
 const sender = (url) => ({ id: 7, getURL: () => url, send() {}, once() {}, isDestroyed: () => false });
 
@@ -69,4 +76,46 @@ test("Ctrl+` (or Cmd+`) alone toggles the dock; popout refuses a bad id", () => 
   assert.equal(bw.isDockKey({ type: "keyDown", code: "Backquote" }), false);
   assert.equal(bw.dockAction("popout", "../../etc").ok, false);
   assert.equal(bw.dockAction("rm -rf").ok, false);
+});
+
+test("HiDPI default zoom & symmetric Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0 shortcuts", async () => {
+  // Linux XWayland HiDPI (2560x1600 @ force_zero_scaling) defaults to 1.35 instead of tiny 1.0
+  assert.equal(defaultTerminalZoom({ platform: "linux", displayWidth: 2560, scaleFactor: 1 }), 1.35);
+  assert.equal(defaultTerminalZoom({ platform: "linux", displayWidth: 3840, scaleFactor: 1 }), 1.6);
+  assert.equal(defaultTerminalZoom({ platform: "linux", displayWidth: 1920, scaleFactor: 1 }), 1.0);
+  assert.equal(defaultTerminalZoom({ platform: "win32", displayWidth: 2560, scaleFactor: 1.5 }), 1.0);
+
+  // Ctrl+=, Ctrl++, Ctrl+Shift+=, NumpadAdd all zoom IN; Ctrl+- zooms OUT; Ctrl+0 resets
+  assert.equal(zoomActionForInput({ type: "keyDown", control: true, key: "=", code: "Equal" }), "in");
+  assert.equal(zoomActionForInput({ type: "keyDown", control: true, shift: true, key: "+", code: "Equal" }), "in");
+  assert.equal(zoomActionForInput({ type: "keyDown", control: true, key: "+", code: "NumpadAdd" }), "in");
+  assert.equal(zoomActionForInput({ type: "keyDown", control: true, key: "-", code: "Minus" }), "out");
+  assert.equal(zoomActionForInput({ type: "keyDown", control: true, key: "0", code: "Digit0" }), "reset");
+  assert.equal(zoomActionForInput({ type: "keyUp", control: true, key: "=", code: "Equal" }), null);
+
+  // Symmetric step out then back in returns cleanly to base
+  let z = 1.35;
+  z = nextZoomFactor(z, "out", 1.35);
+  assert.equal(z, 1.25);
+  z = nextZoomFactor(z, "in", 1.35);
+  assert.equal(z, 1.35);
+  z = nextZoomFactor(2.0, "reset", 1.35);
+  assert.equal(z, 1.35);
+
+  // applyTerminalZoom updates webContents & emits zoom-changed payload
+  let cur = 1.35;
+  const emitted = [];
+  const fakeWc = {
+    isDestroyed: () => false,
+    getZoomFactor: () => cur,
+    setZoomFactor: (v) => { cur = v; },
+    send: (ch, payload) => emitted.push([ch, payload]),
+  };
+  const rOut = applyTerminalZoom(fakeWc, "out", 1.35);
+  assert.equal(rOut.ok, true);
+  assert.equal(rOut.factor, 1.25);
+  const rIn = applyTerminalZoom(fakeWc, "in", 1.35);
+  assert.equal(rIn.factor, 1.35);
+  assert.equal(rIn.pct, 100);
+  assert.equal(emitted.length, 2);
 });
