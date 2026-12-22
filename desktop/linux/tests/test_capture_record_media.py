@@ -297,9 +297,9 @@ def test_awnix_media_viewer_range_streaming_security_gallery_and_selftest(tmp_pa
 
     # CLI --check-runtime & --self-test
     r_rt = subprocess.run([sys.executable, str(MEDIA_VIEWER_BIN), "--check-runtime"], capture_output=True, text=True, check=False)
-    if importlib.util.find_spec("gi") is not None:
+    if importlib.util.find_spec("gi") is not None or mv._find_chromium_app_bin():
         assert r_rt.returncode == 0, r_rt.stderr
-        assert "WebKit" in r_rt.stdout
+        assert ("WebKit" in r_rt.stdout) or ("Chromium" in r_rt.stdout)
     else:
         assert r_rt.returncode == 1 and "UNAVAILABLE" in r_rt.stderr
     r_st = subprocess.run([sys.executable, str(MEDIA_VIEWER_BIN), "--self-test"], capture_output=True, text=True, check=False)
@@ -440,3 +440,124 @@ def test_awnix_record_auto_open_encoding_status_clipboard_and_dbus_env(tmp_path:
     assert rec._cmd_stop(emit_json=True, no_open=False) == 0
     stop_auto = json.loads(capsys.readouterr().out)
     assert stop_auto["ok"] is True and stop_auto["opened"] is True and opened_paths == [str(demo_gif)]
+
+
+def test_capture_studio_settings_staging_markup_canvas_and_record_review(tmp_path: Path, monkeypatch):
+    import base64
+
+    cfg = _load_mod("awnix_capture_settings_test", LINUX_DIR / "awnix_capture_settings.py")
+    mv = _load_mod("awnix_media_viewer_studio_test", MEDIA_VIEWER_BIN)
+    rec = _load_mod("awnix_record_studio_test", RECORD_BIN)
+    cap = _load_mod("awnix_capture_studio_test", CAPTURE_BIN)
+
+    # 1. Shared capture settings persistence & mirror to record.json
+    custom_shots = tmp_path / "CustomShots"
+    custom_recs = tmp_path / "CustomRecs"
+    saved_cfg = cfg.save_capture_settings(
+        {
+            "screenshots_dir": str(custom_shots),
+            "recordings_dir": str(custom_recs),
+            "save_mode": "prompt",
+            "quality": "lossless",
+            "countdown_s": 3,
+            "auto_pin_desktop_canvas": True,
+        },
+        home=tmp_path,
+    )
+    assert saved_cfg["save_mode"] == "prompt"
+    assert saved_cfg["quality"] == "lossless"
+    assert saved_cfg["countdown_s"] == 3
+    reloaded = cfg.load_capture_settings(home=tmp_path)
+    assert reloaded["screenshots_dir"] == str(custom_shots)
+    assert reloaded["recordings_dir"] == str(custom_recs)
+    assert (tmp_path / ".config" / "awnix" / "record.json").is_file()
+
+    # 2. Stage -> Commit -> Dual Canvas pin (Desktop Canvas JSON + AitherDesk Board JSON)
+    raw_png = tmp_path / "raw.png"
+    raw_png.write_bytes(_minimal_png(24, 16))
+    stage_dir = tmp_path / "rt-stage"
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(stage_dir))
+    staged = cfg.stage_capture_file(raw_png, prefix="demo", ext=".png")
+    assert staged.is_file() and cfg.is_staged_path(staged)
+
+    pin_desk = cfg.pin_to_desktop_canvas(staged, title="Demo Pin", home=tmp_path, ensure_running=False)
+    assert pin_desk["ok"] is True
+    dc_doc = json.loads((tmp_path / ".config" / "awnix" / "desktop-canvas.json").read_text(encoding="utf-8"))
+    assert any(it.get("kind") == "image" and it.get("name") == "Demo Pin" for it in dc_doc["pins"])
+
+    pin_board = cfg.pin_to_aither_board(staged, title="Demo Board", home=tmp_path)
+    assert pin_board["ok"] is True
+    board_doc = json.loads((tmp_path / "Aither Boards" / "capture-board.json").read_text(encoding="utf-8"))
+    assert board_doc["version"] == 2 and any(it.get("type") == "image" for it in board_doc["items"])
+
+    # 3. Live MediaViewerServer Studio API: /api/settings, /api/save-annotated, /api/commit-capture, /api/pin-canvas, /api/discard-capture
+    srv = mv.MediaViewerServer(port=0, home=tmp_path, initial_file=staged, review_mode=True, staged=True, start_annotate=True)
+    base = srv.start().rstrip("/")
+    try:
+        with urllib.request.urlopen(f"{base}/api/bootstrap", timeout=3.0) as r:
+            boot = json.loads(r.read().decode("utf-8"))
+            assert boot["ok"] is True and boot["review_mode"] is True and boot["staged"] is True and boot["start_annotate"] is True
+
+        def _post(ep: str, body: dict) -> dict:
+            req = urllib.request.Request(
+                f"{base}{ep}",
+                data=json.dumps(body).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=4.0) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        # Update settings over HTTP
+        s_res = _post("/api/settings", {"save_mode": "review", "screenshots_dir": str(custom_shots)})
+        assert s_res["ok"] is True and s_res["settings"]["save_mode"] == "review"
+
+        # Save flattened annotated PNG to custom folder
+        b64_png = "data:image/png;base64," + base64.b64encode(_minimal_png(20, 12)).decode("ascii")
+        ann_res = _post(
+            "/api/save-annotated",
+            {"path": str(staged), "data_url": b64_png, "dest_dir": str(custom_shots), "filename": "annotated-demo.png", "copy": False},
+        )
+        assert ann_res["ok"] is True and Path(ann_res["path"]).is_file()
+        assert Path(ann_res["path"]).parent.resolve() == custom_shots.resolve()
+
+        # Commit a second staged file + discard a third staged file
+        staged2 = cfg.stage_capture_file(raw_png, prefix="commit", ext=".png")
+        cm_res = _post("/api/commit-capture", {"path": str(staged2), "dest_dir": str(custom_shots), "filename": "committed.png", "copy": False})
+        assert cm_res["ok"] is True and Path(cm_res["path"]).is_file() and not staged2.exists()
+
+        staged3 = cfg.stage_capture_file(raw_png, prefix="discard", ext=".png")
+        dc_res = _post("/api/discard-capture", {"path": str(staged3)})
+        assert dc_res["ok"] is True and not staged3.exists()
+    finally:
+        srv.stop()
+
+    # 4. awnix-record: Gallery command passes --gallery --tab recordings, quality adjusts bitrate/CRF, staged stop opens Studio
+    gal_cmd = rec.build_gallery_launch_cmd(tab="recordings")
+    assert "--gallery" in gal_cmd and "--tab" in gal_cmd and "recordings" in gal_cmd
+    q_std = rec.select_wf_codec_plan({"h264_nvenc", "libx264", "aac"}, has_nvidia=True, quality="standard")
+    q_max = rec.select_wf_codec_plan({"h264_nvenc", "libx264", "aac"}, has_nvidia=True, quality="lossless")
+    assert q_std[0]["codec_params"] != q_max[0]["codec_params"]
+
+    studio_calls = []
+    monkeypatch.setattr(rec, "_open_capture_studio", lambda p, **kw: studio_calls.append((p, kw)) or True)
+    monkeypatch.setattr(rec, "_wl_copy_file", lambda _p: True)
+    monkeypatch.setattr(rec, "_clear_state", lambda: None)
+    monkeypatch.setattr(rec, "_pid_alive", lambda _pid: False)
+    monkeypatch.setattr(rec, "verify_recording_file", lambda _p: {"ok": True, "size_bytes": 9999, "duration_s": 3.2})
+    monkeypatch.setattr(
+        rec,
+        "_read_state",
+        lambda: {"pid": 99999999, "output": str(raw_png), "gif": False, "staged": True, "save_mode": "prompt", "started_at": time.time() - 3},
+    )
+    assert rec._cmd_stop(emit_json=False, no_open=False) == 0
+    assert len(studio_calls) == 1 and studio_calls[0][1]["staged"] is True and studio_calls[0][1]["prompt_save"] is True
+
+    # 5. awnix-capture: finalize_capture_output honors review / prompt / auto modes
+    cfg.save_capture_settings({"save_mode": "review", "screenshots_dir": str(custom_shots), "copy_to_clipboard": False}, home=tmp_path)
+    fin_rev = cap.finalize_capture_output(raw_png, home_dir=tmp_path)
+    assert fin_rev["action"] == "studio_review" and fin_rev["staged"] is True
+
+    cfg.save_capture_settings({"save_mode": "auto", "screenshots_dir": str(custom_shots), "copy_to_clipboard": False, "open_studio_after_capture": False}, home=tmp_path)
+    fin_auto = cap.finalize_capture_output(raw_png, home_dir=tmp_path)
+    assert fin_auto["action"] == "notify_saved" and Path(fin_auto["path"]).parent.resolve() == custom_shots.resolve()

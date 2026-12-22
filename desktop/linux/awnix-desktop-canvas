@@ -58,7 +58,23 @@ except Exception:  # pragma: no cover - headless CI without GTK4/LayerShell
     _GTK_AVAILABLE = False
 
 STATE_PATH = Path.home() / ".config/awnix/desktop-canvas.json"
-SCREENSHOT_DIRS = [Path.home() / "Screenshots", Path.home() / "Pictures"]
+SCREENSHOT_DIRS = [Path.home() / "Pictures" / "Screenshots", Path.home() / "Screenshots", Path.home() / "Pictures"]
+
+
+def _configured_screenshot_dirs() -> List[Path]:
+    dirs: List[Path] = []
+    try:
+        import awnix_capture_settings as _acs  # type: ignore
+        cfg = _acs.load_capture_settings()
+        sd = Path(str(cfg.get("screenshots_dir") or "")).expanduser()
+        if str(sd):
+            dirs.append(sd)
+    except Exception:
+        pass
+    for d in SCREENSHOT_DIRS:
+        if d not in dirs:
+            dirs.append(d)
+    return dirs
 
 INK_COLORS: List[Tuple[str, str, Tuple[float, float, float]]] = [
     ("white", "#F1F5F9", (0.95, 0.96, 0.98)),
@@ -223,7 +239,7 @@ def _save_state(st: Dict[str, Any]) -> None:
 
 def _latest_screenshot() -> Optional[Path]:
     cands: List[Path] = []
-    for d in SCREENSHOT_DIRS:
+    for d in _configured_screenshot_dirs():
         if d.is_dir():
             for ext in ("*.png", "*.jpg", "*.jpeg", "*.webp"):
                 cands.extend(d.glob(ext))
@@ -833,7 +849,31 @@ class DesktopCanvasApp(_GtkAppBase):
         win.present()
 
         threading.Thread(target=self._poll_telemetry_loop, daemon=True).start()
+        self._last_state_mtime: float = STATE_PATH.stat().st_mtime if STATE_PATH.is_file() else 0.0
         GLib.timeout_add(33, self._physics_and_bead_tick)
+        GLib.timeout_add(1100, self._poll_external_pins)
+
+    def _poll_external_pins(self) -> bool:
+        """Hot-mount new pins added externally by Aither Capture Studio / awnix-capture without restarting Canvas."""
+        try:
+            if not STATE_PATH.is_file():
+                return True
+            mt = STATE_PATH.stat().st_mtime
+            if mt <= self._last_state_mtime:
+                return True
+            self._last_state_mtime = mt
+            fresh = _load_state()
+            existing_ids = set(self.pin_widgets.keys())
+            for p in list(fresh.get("pins") or []):
+                pid = str(p.get("id") or "")
+                if not pid or pid in existing_ids:
+                    continue
+                if p.get("kind") in ("link", "text") or Path(p.get("path", "")).is_file():
+                    self.state.setdefault("pins", []).append(p)
+                    self._mount_pin(p, pop=True)
+        except Exception:
+            pass
+        return True
 
     def _toggle_bead_space(self) -> None:
         self.bead_space = not self.bead_space
@@ -1794,6 +1834,18 @@ class DesktopCanvasApp(_GtkAppBase):
             b_zoom.connect("clicked", _toggle_zoom)
             hdr.append(b_zoom)
 
+            b_markup = Gtk.Button(label="Markup")
+            b_markup.add_css_class("sticky-mini")
+            b_markup.set_tooltip_text("Annotate & markup in Aither Capture Studio")
+            def _open_markup(*_a):
+                mv = Path.home() / ".local/bin/awnix-media-viewer"
+                if mv.is_file():
+                    _spawn([str(mv), "--review", "--annotate", pin["path"]])
+                else:
+                    _spawn(["xdg-open", pin["path"]])
+            b_markup.connect("clicked", _open_markup)
+            hdr.append(b_markup)
+
             b_open = Gtk.Button(label="Iris")
             b_open.add_css_class("sticky-mini")
             b_open.set_tooltip_text("Open screenshot in Iris Media Director")
@@ -1808,7 +1860,14 @@ class DesktopCanvasApp(_GtkAppBase):
         elif kind == "link":
             b_open = Gtk.Button(label="Open")
             b_open.add_css_class("sticky-mini")
-            b_open.connect("clicked", lambda *_: _spawn(["xdg-open", str(pin.get("target") or "")]))
+            def _open_link(*_a):
+                tgt = str(pin.get("target") or "")
+                mv = Path.home() / ".local/bin/awnix-media-viewer"
+                if mv.is_file() and Path(tgt).is_file() and Path(tgt).suffix.lower() in (".mp4", ".webm", ".mkv", ".mov", ".gif", ".png", ".jpg", ".jpeg", ".webp"):
+                    _spawn([str(mv), tgt])
+                else:
+                    _spawn(["xdg-open", tgt])
+            b_open.connect("clicked", _open_link)
             hdr.append(b_open)
 
         b_del = Gtk.Button(label="x")
