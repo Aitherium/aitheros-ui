@@ -19,7 +19,64 @@
 
 const nodeFs = require("node:fs");
 const path = require("node:path");
-const { randomBytes } = require("node:crypto");
+const { createCipheriv, createDecipheriv, randomBytes } = require("node:crypto");
+
+const SOVEREIGN_PREFIX = Buffer.from("agcm1:", "ascii");
+
+/**
+ * Wrap Electron safeStorage so Linux desktops without gnome-keyring/kwallet still
+ * get real AES-256-GCM encryption at rest using an owner-only (0600) 32-byte key file
+ * instead of silently refusing to save/import passwords.
+ */
+function createSovereignSafeStorage(electronSafeStorage, keyFile, { fsImpl = nodeFs } = {}) {
+  const osReady = () => {
+    try { return Boolean(electronSafeStorage && electronSafeStorage.isEncryptionAvailable()); } catch { return false; }
+  };
+  let cachedKey = null;
+  function loadOrCreateKey() {
+    if (cachedKey) return cachedKey;
+    fsImpl.mkdirSync(path.dirname(keyFile), { recursive: true });
+    if (fsImpl.existsSync(keyFile)) {
+      const raw = fsImpl.readFileSync(keyFile);
+      if (raw.length === 32) { cachedKey = raw; return cachedKey; }
+    }
+    const key = randomBytes(32);
+    fsImpl.writeFileSync(keyFile, key, { mode: 0o600 });
+    try { fsImpl.chmodSync(keyFile, 0o600); } catch { /* Windows */ }
+    cachedKey = key;
+    return cachedKey;
+  }
+  return {
+    isEncryptionAvailable() {
+      if (osReady()) return true;
+      return Boolean(keyFile);
+    },
+    encryptString(plain) {
+      if (osReady()) return electronSafeStorage.encryptString(plain);
+      const key = loadOrCreateKey();
+      const iv = randomBytes(12);
+      const cipher = createCipheriv("aes-256-gcm", key, iv);
+      const ct = Buffer.concat([cipher.update(String(plain), "utf8"), cipher.final()]);
+      const tag = cipher.getAuthTag();
+      return Buffer.concat([SOVEREIGN_PREFIX, iv, tag, ct]);
+    },
+    decryptString(buf) {
+      const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+      if (b.length > SOVEREIGN_PREFIX.length + 28 && b.subarray(0, SOVEREIGN_PREFIX.length).equals(SOVEREIGN_PREFIX)) {
+        const key = loadOrCreateKey();
+        const off = SOVEREIGN_PREFIX.length;
+        const iv = b.subarray(off, off + 12);
+        const tag = b.subarray(off + 12, off + 28);
+        const ct = b.subarray(off + 28);
+        const decipher = createDecipheriv("aes-256-gcm", key, iv);
+        decipher.setAuthTag(tag);
+        return Buffer.concat([decipher.update(ct), decipher.final()]).toString("utf8");
+      }
+      if (osReady()) return electronSafeStorage.decryptString(b);
+      throw new Error("cannot decrypt entry without OS keyring");
+    },
+  };
+}
 
 const VERSION = 1;
 const MAX_ENTRIES = 2000;
@@ -379,6 +436,7 @@ module.exports = {
   captureScriptFor,
   decodeCaptured,
   newCaptureKey,
+  createSovereignSafeStorage,
   createVault,
   normalizeOrigin,
   shouldOffer,
