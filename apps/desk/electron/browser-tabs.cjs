@@ -112,6 +112,92 @@ class TabSet {
   }
 
   /**
+   * Reorder a tab to `toIndex`, preserving the pinned-at-front invariant:
+   * pinned tabs only reorder among pinned tabs, unpinned tabs only among unpinned.
+   */
+  move(id, toIndex) {
+    const from = this.tabs.findIndex((t) => t.id === id);
+    if (from < 0) return { ok: false, error: `no tab ${id}` };
+    const tab = this.tabs[from];
+    const pinnedCount = this.tabs.filter((t) => t.pinned).length;
+    const min = tab.pinned ? 0 : pinnedCount;
+    const max = tab.pinned ? Math.max(0, pinnedCount - 1) : Math.max(min, this.tabs.length - 1);
+    const clamped = Math.max(min, Math.min(max, Math.floor(Number(toIndex) || 0)));
+    if (clamped === from) return { ok: true, id, index: from };
+    this.tabs.splice(from, 1);
+    this.tabs.splice(clamped, 0, tab);
+    return { ok: true, id, index: clamped };
+  }
+
+  /**
+   * Reorder tab `id` before or after `targetId` (respecting the pinned/unpinned boundary).
+   */
+  moveRelative(id, targetId, position = "before") {
+    if (id === targetId) {
+      const at = this.tabs.findIndex((t) => t.id === id);
+      return at < 0 ? { ok: false, error: `no tab ${id}` } : { ok: true, id, index: at };
+    }
+    const from = this.tabs.findIndex((t) => t.id === id);
+    const target = this.tabs.findIndex((t) => t.id === targetId);
+    if (from < 0) return { ok: false, error: `no tab ${id}` };
+    if (target < 0) return { ok: false, error: `no tab ${targetId}` };
+    let desired = position === "after" ? target + 1 : target;
+    if (from < desired) desired -= 1;
+    return this.move(id, desired);
+  }
+
+  /**
+   * Pin or unpin an owner tab, keeping pinned tabs contiguous at the front of the strip.
+   */
+  pin(id, pinned = true) {
+    const from = this.tabs.findIndex((t) => t.id === id);
+    if (from < 0) return { ok: false, error: `no tab ${id}` };
+    const tab = this.tabs[from];
+    const want = Boolean(pinned);
+    if (want && tab.by !== "you") {
+      return { ok: false, error: "only owner tabs can be pinned" };
+    }
+    if (tab.pinned === want) return { ok: true, id, pinned: tab.pinned, index: from };
+    this.tabs.splice(from, 1);
+    tab.pinned = want;
+    const pinnedCount = this.tabs.filter((t) => t.pinned).length;
+    // Pinning lands at the end of the pinned prefix; unpinning lands first among unpinned.
+    this.tabs.splice(pinnedCount, 0, tab);
+    return { ok: true, id, pinned: tab.pinned, index: pinnedCount };
+  }
+
+  /**
+   * Compute closable (unpinned, permitted for `by`) tab IDs for a bulk-close verb:
+   * "left" | "right" | "others" | "all", optionally scoped to a subset (e.g. active stage).
+   */
+  closeIdsFor(kind, anchorId = null, { filter = null, by = "you" } = {}) {
+    const visible = typeof filter === "function" ? this.tabs.filter(filter) : this.tabs.slice();
+    const canClose = (t) => !t.pinned && (by !== "agent" || t.by === "agent");
+    if (kind === "all") return visible.filter(canClose).map((t) => t.id);
+    const idx = visible.findIndex((t) => t.id === anchorId);
+    if (idx < 0) return [];
+    if (kind === "left") return visible.slice(0, idx).filter(canClose).map((t) => t.id);
+    if (kind === "right") return visible.slice(idx + 1).filter(canClose).map((t) => t.id);
+    if (kind === "others") return visible.filter((t) => t.id !== anchorId && canClose(t)).map((t) => t.id);
+    return [];
+  }
+
+  closeBulk(kind, anchorId = null, { filter = null, by = "you" } = {}) {
+    const ids = this.closeIdsFor(kind, anchorId, { filter, by });
+    const closed = [];
+    for (const id of ids) {
+      const r = this.close(id, by);
+      if (r.ok) closed.push(id);
+    }
+    return { ok: true, closed, active: this.active };
+  }
+
+  closeToLeft(id, by = "you", opts = {}) { return this.closeBulk("left", id, { ...opts, by }); }
+  closeToRight(id, by = "you", opts = {}) { return this.closeBulk("right", id, { ...opts, by }); }
+  closeOthers(id, by = "you", opts = {}) { return this.closeBulk("others", id, { ...opts, by }); }
+  closeAll(by = "you", opts = {}) { return this.closeBulk("all", null, { ...opts, by }); }
+
+  /**
    * The owner shares (url = the page it shows now) or withdraws (url = null) one of
    * THEIR web tabs with the agent. Agent tabs are already visible; console pages
    * (internal/hosted/extension) are the desk itself and are never shared.

@@ -109,6 +109,29 @@ function zoomActionForInput(input) {
   return null;
 }
 
+/**
+ * Tab management shortcuts for standalone AitherShell windows so Chromium never
+ * hijacks Ctrl+W (window close) or Ctrl+Tab before the tab strip handles them.
+ * @returns {null | {action: string, arg?: number}}
+ */
+function tabShortcutForInput(input) {
+  if (!input || input.type !== "keyDown") return null;
+  if (!(input.control || input.meta) || input.alt) return null;
+  const key = String(input.key || "");
+  const lower = key.toLowerCase();
+  if (key === "Tab") return { action: input.shift ? "prev-tab" : "next-tab" };
+  if (input.shift) {
+    if (lower === "t") return { action: "reopen-closed" };
+    if (lower === "a") return { action: "tab-search" };
+    if (lower === "w") return { action: "close-tab" };
+    return null;
+  }
+  if (lower === "t") return { action: "new-tab" };
+  if (lower === "w") return { action: "close-tab" };
+  if (/^[1-9]$/.test(key)) return { action: "tab-index", arg: Number(key) };
+  return null;
+}
+
 function resolveSenderBaseZoom() {
   try {
     const scr = electron().screen;
@@ -307,9 +330,18 @@ function openTerminalWindow({ harness = "", cwd = "", attach = "", newTab = fals
   termWin = win;
   win.webContents.on("before-input-event", (event, input) => {
     const zAct = zoomActionForInput(input);
-    if (!zAct) return;
-    event.preventDefault();
-    applyTerminalZoom(win.webContents, zAct, baseZoom);
+    if (zAct) {
+      event.preventDefault();
+      applyTerminalZoom(win.webContents, zAct, baseZoom);
+      return;
+    }
+    const tAct = tabShortcutForInput(input);
+    if (tAct) {
+      event.preventDefault();
+      try {
+        win.webContents.send("desk:terminal-command", { tabAction: tAct.action, arg: tAct.arg });
+      } catch { /* window still loading */ }
+    }
   });
   win.on("focus", () => {
     if (!win.isDestroyed()) {
@@ -349,6 +381,7 @@ module.exports = {
   openTerminalWindow,
   setDockHost,
   setSessionWatcher,
+  tabShortcutForInput,
   terminalHandlers,
   zoomActionForInput,
 };

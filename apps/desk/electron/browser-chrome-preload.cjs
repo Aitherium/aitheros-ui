@@ -38,9 +38,17 @@ contextBridge.exposeInMainWorld("aitherBrowser", {
   bookmarkFolder: (name) => ipcRenderer.invoke("desk:browser-bookmark-folder", String(name ?? "")),
   activateTab: (id) => ipcRenderer.send("desk:browser-tab-activate", Number(id)),
   closeTab: (id) => ipcRenderer.send("desk:browser-tab-close", Number(id)),
+  reorderTab: (id, targetId, position = "before") =>
+    ipcRenderer.invoke("desk:browser-tab-reorder", Number(id), Number(targetId), String(position || "before")),
+  pinTab: (id, pinned) => ipcRenderer.invoke("desk:browser-tab-pin", Number(id), Boolean(pinned)),
+  duplicateTab: (id) => ipcRenderer.invoke("desk:browser-tab-duplicate", Number(id)),
+  closeBulk: (kind, anchorId) =>
+    ipcRenderer.invoke("desk:browser-tab-close-bulk", String(kind || ""), anchorId == null ? null : Number(anchorId)),
+  reopenClosed: (index = 0) => ipcRenderer.invoke("desk:browser-tab-reopen-closed", Number(index) || 0),
+  tabManagerOpen: (open) => ipcRenderer.invoke("desk:browser-tab-manager", Boolean(open)),
   popOut: (id) => ipcRenderer.invoke("desk:browser-tab-popout", Number(id)),
   dock: (id) => ipcRenderer.invoke("desk:browser-tab-dock", Number(id)),
-  /** A tab's right-click menu (Pin to canvas, split, pop out / dock back, close), drawn by main. */
+  /** A tab's right-click menu (Activate, Duplicate, Pin, Split, Pop out, Bulk close, Reopen), drawn by main. */
   tabMenu: (id) => ipcRenderer.invoke("desk:browser-tab-menu", Number(id)),
   /**
    * Split panes: {op:"split"|"drop", id, side} | {op:"close"|"focus", index} |
@@ -87,6 +95,11 @@ contextBridge.exposeInMainWorld("aitherBrowser", {
     const handler = () => listener();
     ipcRenderer.on("desk:browser-focus-address", handler);
     return () => ipcRenderer.off("desk:browser-focus-address", handler);
+  },
+  onTabSearchToggle: (listener) => {
+    const handler = () => listener();
+    ipcRenderer.on("desk:browser-tab-search-toggle", handler);
+    return () => ipcRenderer.off("desk:browser-tab-search-toggle", handler);
   },
   takeOver: () => ipcRenderer.send("desk:browser-takeover"),
   handBack: () => ipcRenderer.send("desk:browser-handback"),

@@ -166,3 +166,82 @@ test("the all-tabs menu: every tab by the name the strip shows, active checked, 
   assert.ok(rows[4].label.startsWith("(popped out) G") && rows[4].label.endsWith("…") && rows[4].label.length <= 64);
   assert.deepEqual(allTabsMenuRows(null), []);
 });
+
+test("tab reordering (move / moveRelative) preserves the pinned-at-front partition", () => {
+  const tabs = new TabSet();
+  const p1 = tabs.add("you", { kind: "internal", pinned: true, key: "inbox" }).id;
+  const p2 = tabs.add("you", { kind: "hosted", pinned: true, key: "online" }).id;
+  const w1 = tabs.add("you").id;
+  const w2 = tabs.add("you").id;
+  const w3 = tabs.add("you").id;
+
+  // Move unpinned w3 before w1 -> lands right after pinned tabs
+  assert.equal(tabs.moveRelative(w3, w1, "before").ok, true);
+  assert.deepEqual(tabs.snapshot().tabs.map((t) => t.id), [p1, p2, w3, w1, w2]);
+
+  // Attempting to move unpinned w2 before pinned p1 clamps to first unpinned slot
+  assert.equal(tabs.moveRelative(w2, p1, "before").ok, true);
+  assert.deepEqual(tabs.snapshot().tabs.map((t) => t.id), [p1, p2, w2, w3, w1]);
+
+  // Moving pinned p2 before pinned p1 reorders within pinned prefix only
+  assert.equal(tabs.moveRelative(p2, p1, "before").ok, true);
+  assert.deepEqual(tabs.snapshot().tabs.map((t) => t.id), [p2, p1, w2, w3, w1]);
+
+  // Attempting to move pinned p2 after unpinned w1 clamps to end of pinned prefix
+  assert.equal(tabs.moveRelative(p2, w1, "after").ok, true);
+  assert.deepEqual(tabs.snapshot().tabs.map((t) => t.id), [p1, p2, w2, w3, w1]);
+});
+
+test("pin / unpin repositions owner tabs cleanly and refuses agent tabs", () => {
+  const tabs = new TabSet();
+  const p1 = tabs.add("you", { pinned: true, key: "inbox" }).id;
+  const w1 = tabs.add("you").id;
+  const w2 = tabs.add("you").id;
+  const ag = tabs.add("agent").id;
+
+  assert.equal(tabs.pin(ag, true).ok, false, "agent tabs cannot be pinned");
+  assert.equal(tabs.pin(w2, true).ok, true);
+  assert.deepEqual(tabs.snapshot().tabs.map((t) => t.id), [p1, w2, w1, ag]);
+  assert.equal(tabs.get(w2).pinned, true);
+  assert.equal(tabs.close(w2, "you").ok, false, "pinned tab cannot be closed");
+
+  assert.equal(tabs.pin(w2, false).ok, true);
+  assert.deepEqual(tabs.snapshot().tabs.map((t) => t.id), [p1, w2, w1, ag]);
+  assert.equal(tabs.get(w2).pinned, false);
+  assert.equal(tabs.close(w2, "you").ok, true, "unpinned tab can now be closed");
+});
+
+test("bulk close (left, right, others, all) skips pinned tabs and respects stage filters", () => {
+  const tabs = new TabSet();
+  const pin = tabs.add("you", { pinned: true, key: "inbox" }).id;
+  const t1 = tabs.add("you").id;
+  const t2 = tabs.add("you").id;
+  const t3 = tabs.add("you").id;
+  const t4 = tabs.add("you").id;
+
+  assert.deepEqual(tabs.closeIdsFor("left", t3), [t1, t2]);
+  assert.deepEqual(tabs.closeIdsFor("right", t2), [t3, t4]);
+  assert.deepEqual(tabs.closeIdsFor("others", t2), [t1, t3, t4]);
+  assert.deepEqual(tabs.closeIdsFor("all"), [t1, t2, t3, t4]);
+
+  // Close to right of t2 closes t3 and t4, keeps pin, t1, t2
+  const rRight = tabs.closeToRight(t2);
+  assert.deepEqual(rRight.closed, [t3, t4]);
+  assert.deepEqual(tabs.snapshot().tabs.map((t) => t.id), [pin, t1, t2]);
+
+  // Close to left of t2 closes t1, keeps pin and t2
+  const rLeft = tabs.closeToLeft(t2);
+  assert.deepEqual(rLeft.closed, [t1]);
+  assert.deepEqual(tabs.snapshot().tabs.map((t) => t.id), [pin, t2]);
+
+  // Add two more, test closeOthers and closeAll
+  const t5 = tabs.add("you").id;
+  const t6 = tabs.add("you").id;
+  const rOthers = tabs.closeOthers(t5);
+  assert.deepEqual(rOthers.closed, [t2, t6]);
+  assert.deepEqual(tabs.snapshot().tabs.map((t) => t.id), [pin, t5]);
+
+  const rAll = tabs.closeAll();
+  assert.deepEqual(rAll.closed, [t5]);
+  assert.deepEqual(tabs.snapshot().tabs.map((t) => t.id), [pin]);
+});
