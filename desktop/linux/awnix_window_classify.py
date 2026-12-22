@@ -86,16 +86,7 @@ def is_desk_chrome_window(
     ).strip().lower()
     hay = f"{title} {init_title}"
 
-    if any(marker in hay for marker in DESK_USER_APP_MARKERS):
-        return False
-
-    for t in (title, init_title):
-        if t and ("aitheros online" in t or t.startswith("aitheros — ")):
-            return True
-
-    if title in DESK_CHROME_TITLES and (init_title in DESK_CHROME_TITLES or not init_title):
-        return True
-
+    w, h = 0, 0
     if isinstance(client, Mapping):
         sz = client.get("size") or [0, 0]
         try:
@@ -103,6 +94,21 @@ def is_desk_chrome_window(
             h = int(sz[1] or 0) if len(sz) >= 2 else 0
         except (TypeError, ValueError):
             w, h = 0, 0
+
+    is_full_app_size = w > 560 or h > 640
+
+    if any(marker in hay for marker in DESK_USER_APP_MARKERS):
+        return False
+
+    if not is_full_app_size:
+        for t in (title, init_title):
+            if t and ("aitheros online" in t or t.startswith("aitheros — ")):
+                return True
+
+    if title in DESK_CHROME_TITLES and (init_title in DESK_CHROME_TITLES or not init_title):
+        return True
+
+    if isinstance(client, Mapping):
         if client.get("floating") and 0 < w <= 460 and 0 < h <= 560:
             return True
 

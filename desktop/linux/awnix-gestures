@@ -176,16 +176,23 @@ except Exception:
             return False
         t = str(title_override or (c.get("title") if isinstance(c, dict) else "") or "").strip().lower()
         it = str((c.get("initialTitle") if isinstance(c, dict) else "") or "").strip().lower()
+        w, h = 0, 0
+        if isinstance(c, dict):
+            sz = c.get("size") or [0, 0]
+            try:
+                w, h = int(sz[0] or 0), int(sz[1] or 0)
+            except (TypeError, ValueError):
+                w, h = 0, 0
         if any(m in f"{t} {it}" for m in ("aithershell", "terminal", "settings", "decisions", "inbox", "stage &", "cast &", "fleet", "phone", "console", "strata", "browser")):
             return False
-        for s in (t, it):
-            if s and ("aitheros online" in s or s.startswith("aitheros — ")):
-                return True
+        if not (w > 560 or h > 640):
+            for s in (t, it):
+                if s and ("aitheros online" in s or s.startswith("aitheros — ")):
+                    return True
         if t in ("", "aither", "aitheros", "aitheros overlay", "aitheros orb", "aitheros fairy", "aitheros toast", "aitheros osd", "aither desk", "aither spirit", "aither spirit trail", "aither nudge", "aither swarm", "needs you", "ask aither", "aither quick menu", "aither command", "aither pinned fairy", "aither taskbar", "aither taskbar · open", "desk"):
             return True
         if isinstance(c, dict):
-            sz = c.get("size") or [0, 0]
-            if c.get("floating") and 0 < int(sz[0] or 0) <= 460 and 0 < int(sz[1] or 0) <= 560:
+            if c.get("floating") and 0 < w <= 460 and 0 < h <= 560:
                 return True
         return False
 

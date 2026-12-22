@@ -62,9 +62,15 @@ def _is_desk_overlay(c: Dict[str, Any]) -> bool:
         return False
     t = str(c.get("title") or "").strip().lower()
     it = str(c.get("initialTitle") or "").strip().lower()
-    for s in (t, it):
-        if s and ("aitheros online" in s or s.startswith("aitheros — ")):
-            return True
+    sz = c.get("size") or [0, 0]
+    try:
+        w, h = int(sz[0] or 0), int(sz[1] or 0)
+    except (TypeError, ValueError):
+        w, h = 0, 0
+    if not (w > 560 or h > 640):
+        for s in (t, it):
+            if s and ("aitheros online" in s or s.startswith("aitheros — ")):
+                return True
     return t in _DESK_OVERLAY_TITLES_LOW and (it in _DESK_OVERLAY_TITLES_LOW or not it)
 
 
