@@ -39,10 +39,12 @@ import mimetypes
 import os
 import re
 import secrets
+import shutil
 import signal
 import socket
 import socketserver
 import ssl
+import struct
 import subprocess
 import sys
 import threading
@@ -79,6 +81,8 @@ GITHUB_PAGES_URLS = (GITHUB_PAGES_UPRIZE_URL, GITHUB_PAGES_FALLBACK_URL, GITHUB_
 DEFAULT_UPRIZE_URL = os.environ.get("UPRIZE_DESKTOP_URL", "").strip()
 DATA_DIR = Path.home() / ".local/share/awnix/uprize-desktop-webkit"
 CACHE_DIR = Path.home() / ".cache/awnix/uprize-desktop-webkit"
+CHROMIUM_DATA_DIR = Path.home() / ".local/share/awnix/uprize-desktop-chromium"
+NATIVE_CAIRO_ANIM_INTERVAL_MS = 250
 RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
 SOCK_PATH = RUNTIME_DIR / "awnix-uprize-desktop.sock"
 
@@ -117,10 +121,17 @@ NATIVE_BRIDGE_INJECT_JS = """
   if (window.uprizeNative) return;
   function invoke(action, payload) {
     try {
+      const msg = JSON.stringify({ action: String(action || ""), payload: payload || {} });
       const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.uprizeOS;
-      if (!handler) return false;
-      handler.postMessage(JSON.stringify({ action: String(action || ""), payload: payload || {} }));
-      return true;
+      if (handler) {
+        handler.postMessage(msg);
+        return true;
+      }
+      if (typeof window.__uprizeCdpBridge === "function") {
+        window.__uprizeCdpBridge(msg);
+        return true;
+      }
+      return false;
     } catch (_err) {
       return false;
     }
@@ -151,12 +162,12 @@ try:
     gi.require_version("Gtk", "4.0")
     gi.require_version("Gdk", "4.0")
     gi.require_version("Gtk4LayerShell", "1.0")
-    from gi.repository import Gdk, GLib, Gtk, Gtk4LayerShell as LayerShell  # noqa: E402
+    from gi.repository import Gdk, Gio, GLib, Gtk, Gtk4LayerShell as LayerShell  # noqa: E402
 
     _GTK_AVAILABLE = True
 except Exception as _gexc:  # pragma: no cover - headless CI without GTK4
     cairo = None  # type: ignore[assignment]
-    Gdk = GLib = Gtk = LayerShell = None  # type: ignore[assignment]
+    Gdk = Gio = GLib = Gtk = LayerShell = None  # type: ignore[assignment]
     _GTK_AVAILABLE = False
     _GTK_IMPORT_ERROR = str(_gexc)
 
@@ -2685,10 +2696,16 @@ class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 class UprizeLocalWebServer:
     """Loopback HTTP server hosting the local UprizeOS static export + sovereign /api/* routes."""
 
-    def __init__(self, web_dir: Optional[Path] = None, port: int = DEFAULT_LOCAL_PORT) -> None:
+    def __init__(
+        self,
+        web_dir: Optional[Path] = None,
+        port: int = DEFAULT_LOCAL_PORT,
+        runtime_info: Optional[Dict[str, Any]] = None,
+    ) -> None:
         self.web_dir = web_dir.resolve() if web_dir is not None else None
         self.requested_port = int(port)
         self.port: int = 0
+        self.runtime_info: Dict[str, Any] = runtime_info if runtime_info is not None else {}
         self._srv: Optional[_ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
 
@@ -2716,7 +2733,10 @@ class UprizeLocalWebServer:
                         self.send_header("Vary", "Origin")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
-                self.wfile.write(raw)
+                try:
+                    self.wfile.write(raw)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
 
             def _platform_dispatch(self, method: str) -> bool:
                 """Serve Checkpoint 1 platform endpoints (loopback-guarded). Returns True when handled."""
@@ -2780,7 +2800,10 @@ class UprizeLocalWebServer:
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
-                self.wfile.write(raw)
+                try:
+                    self.wfile.write(raw)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
 
             def do_OPTIONS(self) -> None:
                 parsed_o = urllib.parse.urlparse(self.path)
@@ -2816,14 +2839,17 @@ class UprizeLocalWebServer:
                 parsed = urllib.parse.urlparse(self.path)
                 path_clean = parsed.path or "/"
                 if path_clean == "/health":
-                    self._send_json({
+                    health_doc: Dict[str, Any] = {
                         "ok": True,
                         "service": "awnix-uprize-desktop",
                         "ready": True,
                         "port": outer.port,
                         "web_ready": bool(outer.web_dir and (outer.web_dir / "index.html").is_file()),
                         "web_dir": str(outer.web_dir or ""),
-                    })
+                    }
+                    if outer.runtime_info:
+                        health_doc.update(outer.runtime_info)
+                    self._send_json(health_doc)
                     return
                 if path_clean == "/api/platform-pulse":
                     snap = collect_os_snapshot()
@@ -2929,7 +2955,10 @@ class UprizeLocalWebServer:
                 )
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
-                self.wfile.write(raw)
+                try:
+                    self.wfile.write(raw)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
 
             def do_POST(self) -> None:
                 if self._platform_dispatch("POST"):
@@ -3001,6 +3030,1007 @@ def build_embed_css(keep_web_bars: bool = False) -> str:
     if keep_web_bars:
         return "html, body { background-color: #030508 !important; overflow: hidden !important; }\n"
     return EMBED_HIDE_DUPLICATE_BARS_CSS
+
+
+def resolve_chromium_binary(explicit: str = "") -> Optional[str]:
+    """Locate a Chromium/Chrome executable suitable for headless GPU WebGL2 LayerShell rendering."""
+    raw = str(explicit or os.environ.get("UPRIZE_CHROMIUM_BIN", "")).strip()
+    if raw:
+        p = Path(raw).expanduser()
+        if p.is_file() and os.access(str(p), os.X_OK):
+            return str(p)
+        found = shutil.which(raw)
+        if found:
+            return found
+    for direct in (
+        "/usr/lib64/chromium-browser/chromium-browser",
+        "/usr/lib/chromium/chromium",
+        "/usr/lib/chromium-browser/chromium-browser",
+    ):
+        if os.path.isfile(direct) and os.access(direct, os.X_OK):
+            return direct
+    for name in ("chromium-browser", "chromium", "google-chrome-stable", "google-chrome"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def select_desktop_renderer(
+    *,
+    native_fallback: bool = False,
+    webkit_available: Optional[bool] = None,
+    gtk_available: Optional[bool] = None,
+    chromium_bin: Optional[str] = None,
+    target_mode: str = "local",
+    target_url: str = "",
+) -> str:
+    """Choose the UprizeOS LayerShell renderer without regressing to 2D Cairo when WebKit is absent.
+
+    Order:
+      1. `--native-fallback` explicitly requested -> `native-cairo`
+      2. No reachable web bundle / URL (`target_mode == "native"` or empty URL) -> `native-cairo`
+      3. WebKitGTK 6.0 installed -> `webkit`
+      4. GPU-accelerated Chromium available -> `chromium-webgl`
+      5. Last resort (neither WebKit nor Chromium installed) -> `native-cairo`
+    """
+    gtk_ok = _GTK_AVAILABLE if gtk_available is None else bool(gtk_available)
+    if not gtk_ok:
+        return "unavailable"
+    if native_fallback:
+        return "native-cairo"
+    if target_mode == "native" or not str(target_url or "").strip():
+        return "native-cairo"
+    wk_ok = _WEBKIT_AVAILABLE if webkit_available is None else bool(webkit_available)
+    if wk_ok:
+        return "webkit"
+    resolved_chr = resolve_chromium_binary() if chromium_bin is None else (str(chromium_bin).strip() or None)
+    if resolved_chr:
+        return "chromium-webgl"
+    return "native-cairo"
+
+
+def build_chromium_webgl_argv(
+    chromium_bin: str,
+    cdp_port: int,
+    user_data_dir: Path,
+    *,
+    width: int = 1920,
+    height: int = 1200,
+    initial_url: str = "about:blank",
+) -> List[str]:
+    """Build GPU-accelerated headless Chromium flags for WebGL2 CDP LayerShell rendering."""
+    w = max(640, int(width or 1920))
+    h = max(400, int(height or 1200))
+    return [
+        str(chromium_bin),
+        "--headless=new",
+        f"--remote-debugging-port={int(cdp_port)}",
+        f"--user-data-dir={str(user_data_dir)}",
+        f"--window-size={w},{h}",
+        "--hide-scrollbars",
+        "--mute-audio",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-extensions",
+        "--disable-sync",
+        "--disable-component-update",
+        "--disable-background-networking",
+        "--disable-default-apps",
+        "--disable-translate",
+        "--metrics-recording-only",
+        "--enable-webgl",
+        "--ignore-gpu-blocklist",
+        "--use-gl=angle",
+        "--use-angle=gl-egl",
+        "--ozone-platform=headless",
+        str(initial_url or "about:blank"),
+    ]
+
+
+def build_chromium_embed_inject_js(keep_web_bars: bool = False) -> str:
+    """Return startup JS that injects the native OS bridge, embed CSS, and adaptive WebGL rAF pacer."""
+    css_json = json.dumps(build_embed_css(keep_web_bars=keep_web_bars))
+    return (
+        NATIVE_BRIDGE_INJECT_JS
+        + "\n(() => {\n"
+        + f"  const CSS_TEXT = {css_json};\n"
+        + "  function ensureStyle() {\n"
+        + "    try {\n"
+        + "      const root = document.head || document.documentElement;\n"
+        + "      if (!root) return;\n"
+        + "      let st = document.getElementById('awnix-uprize-embed-css');\n"
+        + "      if (!st) {\n"
+        + "        st = document.createElement('style');\n"
+        + "        st.id = 'awnix-uprize-embed-css';\n"
+        + "        root.appendChild(st);\n"
+        + "      }\n"
+        + "      if (st.textContent !== CSS_TEXT) st.textContent = CSS_TEXT;\n"
+        + "    } catch (_e) {}\n"
+        + "  }\n"
+        + "  ensureStyle();\n"
+        + "  document.addEventListener('DOMContentLoaded', ensureStyle);\n"
+        + "  window.addEventListener('load', ensureStyle);\n"
+        + "  if (typeof window.__uprizeSetFps !== 'function' && typeof window.requestAnimationFrame === 'function') {\n"
+        + "    const nativeRaf = window.requestAnimationFrame.bind(window);\n"
+        + "    const nativeCaf = window.cancelAnimationFrame.bind(window);\n"
+        + "    let targetFps = 24;\n"
+        + "    let lastRun = 0;\n"
+        + "    let seq = 1;\n"
+        + "    let timerId = 0;\n"
+        + "    let rafId = 0;\n"
+        + "    const pending = new Map();\n"
+        + "    function flush(ts) {\n"
+        + "      rafId = 0;\n"
+        + "      timerId = 0;\n"
+        + "      if (targetFps <= 0 || pending.size === 0) return;\n"
+        + "      lastRun = performance.now();\n"
+        + "      const batch = Array.from(pending.entries());\n"
+        + "      pending.clear();\n"
+        + "      for (const [, cb] of batch) {\n"
+        + "        try { cb(ts); } catch (_err) {}\n"
+        + "      }\n"
+        + "    }\n"
+        + "    function schedule() {\n"
+        + "      if (targetFps <= 0 || pending.size === 0 || rafId || timerId) return;\n"
+        + "      const minGap = 1000 / Math.max(1, targetFps);\n"
+        + "      const wait = Math.max(0, minGap - (performance.now() - lastRun));\n"
+        + "      if (wait <= 4) {\n"
+        + "        rafId = nativeRaf(flush);\n"
+        + "      } else {\n"
+        + "        timerId = window.setTimeout(() => {\n"
+        + "          timerId = 0;\n"
+        + "          if (targetFps > 0 && pending.size > 0 && !rafId) rafId = nativeRaf(flush);\n"
+        + "        }, wait);\n"
+        + "      }\n"
+        + "    }\n"
+        + "    window.requestAnimationFrame = function(cb) {\n"
+        + "      const id = seq++;\n"
+        + "      pending.set(id, cb);\n"
+        + "      schedule();\n"
+        + "      return id;\n"
+        + "    };\n"
+        + "    window.cancelAnimationFrame = function(id) {\n"
+        + "      pending.delete(id);\n"
+        + "    };\n"
+        + "    window.__uprizeSetFps = function(fps) {\n"
+        + "      const next = Math.max(0, Number(fps) || 0);\n"
+        + "      if (next === targetFps) return;\n"
+        + "      targetFps = next;\n"
+        + "      if (targetFps <= 0) {\n"
+        + "        if (timerId) { window.clearTimeout(timerId); timerId = 0; }\n"
+        + "        if (rafId) { nativeCaf(rafId); rafId = 0; }\n"
+        + "      } else {\n"
+        + "        schedule();\n"
+        + "      }\n"
+        + "    };\n"
+        + "  }\n"
+        + "})();\n"
+    )
+
+
+def _detect_primary_monitor_logical_size() -> Tuple[int, int]:
+    """Query Hyprland for the focused monitor's logical (width, height) in pixels."""
+    try:
+        mons = _awnix_wm.hypr_json(["monitors"]) if _awnix_wm is not None else json.loads(
+            subprocess.check_output(["hyprctl", "monitors", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=0.6) or "[]"
+        )
+        if isinstance(mons, list) and mons:
+            mon = next((m for m in mons if isinstance(m, dict) and m.get("focused")), mons[0])
+            if isinstance(mon, dict):
+                if _awnix_wm is not None and hasattr(_awnix_wm, "_monitor_logical_rect"):
+                    _mx, _my, mw, mh, _res = _awnix_wm._monitor_logical_rect(mon)
+                    return (max(640, int(mw)), max(400, int(mh)))
+                sc = float(mon.get("scale") or 1.0) or 1.0
+                mw = max(640, int(round(float(mon.get("width") or 1920) / sc)))
+                mh = max(400, int(round(float(mon.get("height") or 1200) / sc)))
+                return (mw, mh)
+    except Exception:
+        pass
+    return (1920, 1200)
+
+
+def is_desktop_occluded(
+    clients: Optional[List[Dict[str, Any]]] = None,
+    *,
+    active_ws: Optional[int] = None,
+    monitor_size: Tuple[int, int] = (1920, 1200),
+) -> bool:
+    """Return True when a mapped user window on the active workspace covers >= 78% of the desktop."""
+    try:
+        ws_id = active_ws
+        if ws_id is None:
+            aws = _awnix_wm.hypr_json(["activeworkspace"]) if _awnix_wm is not None else json.loads(
+                subprocess.check_output(["hyprctl", "activeworkspace", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=0.5) or "{}"
+            )
+            ws_id = int((aws or {}).get("id") or 0)
+        if not ws_id or ws_id <= 0:
+            return False
+        cl_list = clients
+        if cl_list is None:
+            cl_list = _awnix_wm.list_clients() if _awnix_wm is not None else json.loads(
+                subprocess.check_output(["hyprctl", "clients", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=0.5) or "[]"
+            )
+        mw = max(1, int(monitor_size[0] or 1920))
+        mh = max(1, int(monitor_size[1] or 1200))
+        mon_area = float(mw * mh)
+        for cl in (cl_list or []):
+            if not isinstance(cl, dict) or not cl.get("mapped", True) or cl.get("hidden"):
+                continue
+            cws = cl.get("workspace") or {}
+            try:
+                cws_id = int(cws.get("id") or 0)
+            except (TypeError, ValueError):
+                cws_id = 0
+            if cws_id != ws_id:
+                continue
+            if _awnix_wm is not None:
+                if not _awnix_wm.classify_window(cl).get("manageable"):
+                    continue
+            if cl.get("fullscreen"):
+                return True
+            sz = cl.get("size") or [0, 0]
+            try:
+                w = max(0, int(sz[0] or 0))
+                h = max(0, int(sz[1] or 0))
+            except (TypeError, ValueError, IndexError):
+                w, h = 0, 0
+            if (w * h) / mon_area >= 0.78:
+                return True
+    except Exception:
+        return False
+    return False
+
+
+class _LoopbackWebSocket:
+    """Minimal pure-stdlib RFC 6455 loopback WebSocket client for Chrome DevTools Protocol."""
+
+    _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+    def __init__(self, ws_url: str, timeout: float = 5.0) -> None:
+        parsed = urllib.parse.urlparse(ws_url)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme != "ws" or host not in _LOOPBACK_HOSTS:
+            raise ValueError(f"Refusing non-loopback CDP WebSocket URL: {ws_url}")
+        port = int(parsed.port or 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        sock = socket.create_connection((host, port), timeout=timeout)
+        sock.settimeout(timeout)
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        sock.sendall(req.encode("ascii"))
+        buf = bytearray()
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                sock.close()
+                raise ConnectionError("EOF during CDP WebSocket handshake")
+            buf.extend(chunk)
+            if len(buf) > 65536:
+                sock.close()
+                raise ConnectionError("Oversized CDP WebSocket handshake")
+        hdr_end = buf.index(b"\r\n\r\n")
+        hdr_bytes = bytes(buf[:hdr_end])
+        extra = bytes(buf[hdr_end + 4:])
+        status_line = hdr_bytes.split(b"\r\n", 1)[0].decode("latin1", errors="ignore")
+        if " 101 " not in status_line:
+            sock.close()
+            raise ConnectionError(f"Unexpected CDP WebSocket status: {status_line}")
+        expected_accept = base64.b64encode(hashlib.sha1((key + self._WS_GUID).encode("ascii")).digest()).decode("ascii")
+        if expected_accept.encode("ascii") not in hdr_bytes:
+            sock.close()
+            raise ConnectionError("Invalid Sec-WebSocket-Accept header")
+        self._sock = sock
+        self._rx_buf = bytearray(extra)
+        self._send_lock = threading.Lock()
+        self._closed = False
+
+    def _recv_exact(self, n: int) -> bytes:
+        while len(self._rx_buf) < n:
+            chunk = self._sock.recv(max(4096, n - len(self._rx_buf)))
+            if not chunk:
+                raise EOFError("WebSocket closed")
+            self._rx_buf.extend(chunk)
+        out = bytes(self._rx_buf[:n])
+        del self._rx_buf[:n]
+        return out
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        if self._closed:
+            raise ConnectionError("WebSocket closed")
+        mask = os.urandom(4)
+        length = len(payload)
+        hdr = bytearray([0x80 | (opcode & 0x0F)])
+        if length < 126:
+            hdr.append(0x80 | length)
+        elif length < 65536:
+            hdr.append(0x80 | 126)
+            hdr.extend(struct.pack("!H", length))
+        else:
+            hdr.append(0x80 | 127)
+            hdr.extend(struct.pack("!Q", length))
+        hdr.extend(mask)
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+        with self._send_lock:
+            self._sock.sendall(bytes(hdr) + masked)
+
+    def send_text(self, text: str) -> None:
+        self._send_frame(0x1, text.encode("utf-8"))
+
+    def recv_text(self, timeout: float = 0.5) -> Optional[str]:
+        self._sock.settimeout(timeout)
+        fragments: List[bytes] = []
+        cur_opcode: Optional[int] = None
+        while True:
+            try:
+                b0, b1 = self._recv_exact(2)
+            except socket.timeout:
+                if not fragments:
+                    return None
+                continue
+            fin = bool(b0 & 0x80)
+            opcode = b0 & 0x0F
+            masked = bool(b1 & 0x80)
+            length = b1 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._recv_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._recv_exact(8))[0]
+            mask_key = self._recv_exact(4) if masked else b""
+            payload = self._recv_exact(length) if length else b""
+            if masked and payload:
+                payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+            if opcode == 0x8:  # Close
+                self.close()
+                raise EOFError("WebSocket close frame received")
+            if opcode == 0x9:  # Ping -> Pong
+                try:
+                    self._send_frame(0xA, payload)
+                except Exception:
+                    pass
+                continue
+            if opcode == 0xA:  # Pong
+                continue
+            if opcode != 0x0:
+                cur_opcode = opcode
+                fragments = [payload]
+            else:
+                fragments.append(payload)
+            if fin:
+                data = b"".join(fragments)
+                if cur_opcode == 0x1:
+                    return data.decode("utf-8", errors="replace")
+                return data.decode("utf-8", errors="ignore")
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+        try:
+            self._sock.close()
+        except Exception:
+            pass
+
+
+def _cleanup_stale_chromium_locks(profile_dir: Path) -> None:
+    """Remove orphaned Chromium Singleton* lockfiles whose owning PID is no longer alive."""
+    lock = profile_dir / "SingletonLock"
+    if lock.is_symlink() or lock.exists():
+        alive = False
+        try:
+            target = os.readlink(lock)
+            pid_s = target.rsplit("-", 1)[-1]
+            if pid_s.isdigit():
+                os.kill(int(pid_s), 0)
+                alive = True
+        except Exception:
+            alive = False
+        if not alive:
+            for name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+                try:
+                    (profile_dir / name).unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+
+def _make_pdeathsig_preexec() -> Callable[[], None]:
+    """Ensure child Chromium is placed in its own process group AND receives SIGTERM if parent dies."""
+    def _setup() -> None:
+        os.setsid()
+        try:
+            libc = ctypes.CDLL("libc.so.6")
+            libc.prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG = 1
+        except Exception:
+            pass
+    return _setup
+
+
+class _ChromiumWebGLBackend:
+    """GPU-accelerated headless Chromium CDP backend feeding frames & events for LayerShell.BOTTOM."""
+
+    def __init__(
+        self,
+        chromium_bin: str,
+        initial_url: str,
+        *,
+        keep_web_bars: bool = False,
+        local_url: str = "",
+        width: int = 1920,
+        height: int = 1200,
+        on_frame: Optional[Callable[[bytes], None]] = None,
+        on_bridge_msg: Optional[Callable[[str, Dict[str, Any]], None]] = None,
+        on_fatal_fallback: Optional[Callable[[str], None]] = None,
+        runtime_info: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        self.chromium_bin = chromium_bin
+        self.keep_web_bars = keep_web_bars
+        self._local_url = local_url
+        self._current_url = str(initial_url or "")
+        self._tried_urls: List[str] = [self._current_url] if self._current_url else []
+        self.width = max(640, int(width or 1920))
+        self.height = max(400, int(height or 1200))
+        self._on_frame = on_frame
+        self._on_bridge_msg = on_bridge_msg
+        self._on_fatal_fallback = on_fatal_fallback
+        self._runtime_info = runtime_info if runtime_info is not None else {}
+
+        self._proc: Optional[subprocess.Popen[Any]] = None
+        self._ws: Optional[_LoopbackWebSocket] = None
+        self._stop_ev = threading.Event()
+        self._wake_ev = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._ack_thread: Optional[threading.Thread] = None
+        self._cmd_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._next_id = 0
+        self._pending_calls: Dict[int, Tuple[threading.Event, List[Dict[str, Any]]]] = {}
+
+        self._screencast_running = False
+        self._screencast_every_nth = 2
+        self._applied_raf_fps: int = -1
+        self._pending_ack_session: Optional[int] = None
+        self._pending_ack_at: float = 0.0
+        self._ambient_next_at: float = 0.0
+        self._interactive_until: float = time.monotonic() + 4.0
+        self._pointer_inside: bool = False
+        self._occluded: bool = False
+        self._frames_received: int = 0
+        self._loaded_at: float = 0.0
+        self._profile_dir = CHROMIUM_DATA_DIR
+
+    def _next_fallback_url(self) -> str:
+        cands: List[str] = []
+        if self._local_url:
+            cands.append(self._local_url)
+        cands.extend(GITHUB_PAGES_URLS)
+        for cand in cands:
+            if cand and cand not in self._tried_urls:
+                self._tried_urls.append(cand)
+                return cand
+        return ""
+
+    def _cdp_send(self, method: str, params: Optional[Dict[str, Any]] = None, *, wait: bool = False, timeout: float = 3.0) -> Optional[Dict[str, Any]]:
+        ws = self._ws
+        if ws is None or self._stop_ev.is_set():
+            return None
+        with self._cmd_lock:
+            self._next_id += 1
+            mid = self._next_id
+            ev = threading.Event() if wait else None
+            box: List[Dict[str, Any]] = []
+            if wait and ev is not None:
+                self._pending_calls[mid] = (ev, box)
+        try:
+            ws.send_text(json.dumps({"id": mid, "method": method, "params": params or {}}))
+        except Exception:
+            if wait:
+                with self._cmd_lock:
+                    self._pending_calls.pop(mid, None)
+            return None
+        if not wait or ev is None:
+            return None
+        ev.wait(timeout=timeout)
+        with self._cmd_lock:
+            self._pending_calls.pop(mid, None)
+        return box[0] if box else None
+
+    def start(self) -> bool:
+        """Start Chromium + CDP in the current thread (blocking until connected, spawns rx/ack loops)."""
+        ok = self._boot_process_and_cdp()
+        if not ok:
+            return False
+        self._thread = threading.Thread(target=self._rx_loop, name="uprize-cdp-rx", daemon=True)
+        self._thread.start()
+        self._ack_thread = threading.Thread(target=self._ack_loop, name="uprize-cdp-pace", daemon=True)
+        self._ack_thread.start()
+        return True
+
+    def start_in_supervisor_thread(self) -> None:
+        """Spawn Chromium, connect CDP, and run _rx_loop all on ONE persistent thread.
+
+        CRITICAL LINUX DETAIL: `PR_SET_PDEATHSIG` is bound to the spawning thread (not the process).
+        Running Popen + _rx_loop on the same persistent thread keeps Chromium alive until stop()
+        or process exit, while guaranteeing instant kernel SIGTERM if this process crashes/SIGKILLs.
+        """
+        def _supervisor() -> None:
+            if not self._boot_process_and_cdp():
+                if not self._stop_ev.is_set() and self._on_fatal_fallback is not None:
+                    self._on_fatal_fallback("chromium-start-failed")
+                return
+            self._ack_thread = threading.Thread(target=self._ack_loop, name="uprize-cdp-pace", daemon=True)
+            self._ack_thread.start()
+            self._rx_loop()
+
+        self._thread = threading.Thread(target=_supervisor, name="uprize-cdp-supervisor", daemon=True)
+        self._thread.start()
+
+    def _boot_process_and_cdp(self) -> bool:
+        self._stop_ev.clear()
+        self._profile_dir.mkdir(parents=True, exist_ok=True)
+        _cleanup_stale_chromium_locks(self._profile_dir)
+
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.bind(("127.0.0.1", 0))
+        cdp_port = int(s.getsockname()[1])
+        s.close()
+
+        argv = build_chromium_webgl_argv(
+            self.chromium_bin,
+            cdp_port,
+            self._profile_dir,
+            width=self.width,
+            height=self.height,
+            initial_url="about:blank",
+        )
+        try:
+            self._proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                preexec_fn=_make_pdeathsig_preexec(),
+            )
+        except OSError as exc:
+            print(f"[awnix-uprize-desktop] failed to launch chromium WebGL backend: {exc}", file=sys.stderr, flush=True)
+            return False
+
+        self._runtime_info.update({
+            "renderer": "chromium-webgl-layershell",
+            "chromium_pid": self._proc.pid,
+            "target_url": self._current_url,
+            "webgl": False,
+        })
+
+        ws_url = ""
+        deadline = time.monotonic() + 12.0
+        while time.monotonic() < deadline and not self._stop_ev.is_set():
+            if self._proc.poll() is not None:
+                break
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{cdp_port}/json", timeout=0.6) as resp:
+                    targets = json.loads(resp.read().decode("utf-8", errors="ignore") or "[]")
+                    for t in targets:
+                        if isinstance(t, dict) and t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
+                            ws_url = str(t["webSocketDebuggerUrl"])
+                            break
+                if ws_url:
+                    break
+            except Exception:
+                time.sleep(0.1)
+
+        if not ws_url:
+            self.stop()
+            return False
+
+        try:
+            self._ws = _LoopbackWebSocket(ws_url, timeout=5.0)
+        except Exception as exc:
+            print(f"[awnix-uprize-desktop] CDP WebSocket connect failed: {exc}", file=sys.stderr, flush=True)
+            self.stop()
+            return False
+
+        self._cdp_send("Page.enable", wait=False)
+        self._cdp_send("Runtime.enable", wait=False)
+        self._cdp_send("Emulation.setDeviceMetricsOverride", {
+            "width": self.width,
+            "height": self.height,
+            "deviceScaleFactor": 1,
+            "mobile": False,
+        }, wait=False)
+        self._cdp_send("Runtime.addBinding", {"name": "__uprizeCdpBridge"}, wait=False)
+        self._cdp_send(
+            "Page.addScriptToEvaluateOnNewDocument",
+            {"source": build_chromium_embed_inject_js(keep_web_bars=self.keep_web_bars)},
+            wait=False,
+        )
+        self._start_screencast()
+        self._cdp_send("Page.navigate", {"url": self._current_url}, wait=False)
+        return True
+
+    def _start_screencast(self, every_nth: int = 2) -> None:
+        nth = max(1, int(every_nth))
+        with self._state_lock:
+            if self._screencast_running and self._screencast_every_nth == nth:
+                return
+            need_restart = self._screencast_running
+            self._screencast_running = True
+            self._screencast_every_nth = nth
+            self._pending_ack_session = None
+        if need_restart:
+            self._cdp_send("Page.stopScreencast", wait=False)
+        self._cdp_send("Page.startScreencast", {
+            "format": "jpeg",
+            "quality": 80,
+            "maxWidth": self.width,
+            "maxHeight": self.height,
+            "everyNthFrame": nth,
+        }, wait=False)
+
+    def _stop_screencast(self) -> None:
+        with self._state_lock:
+            if not self._screencast_running:
+                return
+            self._screencast_running = False
+            self._pending_ack_session = None
+        self._cdp_send("Page.stopScreencast", wait=False)
+
+    def _desired_screencast_mode(self) -> str:
+        """Return 'interactive', 'ambient', or 'paused' (occluded & idle)."""
+        now = time.monotonic()
+        with self._state_lock:
+            frames = self._frames_received
+            loaded_at = self._loaded_at
+            interactive = self._pointer_inside or (now < self._interactive_until)
+            occluded = self._occluded
+        if frames < 3 or (loaded_at > 0 and (now - loaded_at) < 3.0):
+            return "interactive"
+        if interactive:
+            return "interactive"
+        if occluded:
+            return "paused"
+        return "ambient"
+
+    def _set_page_raf_fps(self, fps: int) -> None:
+        val = max(0, int(fps))
+        if self._applied_raf_fps == val:
+            return
+        self._applied_raf_fps = val
+        self._cdp_send(
+            "Runtime.evaluate",
+            {"expression": f"typeof window.__uprizeSetFps==='function'&&window.__uprizeSetFps({val});"},
+            wait=False,
+        )
+
+    def _ack_loop(self) -> None:
+        while not self._stop_ev.is_set():
+            mode = self._desired_screencast_mode()
+            if mode == "paused":
+                self._set_page_raf_fps(0)
+                if self._screencast_running:
+                    self._stop_screencast()
+                self._wake_ev.wait(timeout=0.5)
+                self._wake_ev.clear()
+                continue
+
+            if mode == "ambient":
+                self._set_page_raf_fps(1)
+                now = time.monotonic()
+                sess_to_ack: Optional[int] = None
+                with self._state_lock:
+                    if self._pending_ack_session is not None:
+                        sess_to_ack = self._pending_ack_session
+                        self._pending_ack_session = None
+                        self._ambient_next_at = now + 1.0
+                    next_at = self._ambient_next_at
+                if sess_to_ack is not None:
+                    self._cdp_send("Page.screencastFrameAck", {"sessionId": sess_to_ack}, wait=False)
+                    self._stop_screencast()
+                    continue
+                if now < next_at:
+                    if self._screencast_running:
+                        self._stop_screencast()
+                    self._wake_ev.wait(timeout=max(0.02, next_at - now))
+                    self._wake_ev.clear()
+                    continue
+                if not self._screencast_running:
+                    self._start_screencast(every_nth=1)
+                self._wake_ev.wait(timeout=0.35)
+                self._wake_ev.clear()
+                continue
+
+            # Interactive mode: keep WebGL2 + screencast smooth and responsive
+            self._set_page_raf_fps(15)
+            if not self._screencast_running or self._screencast_every_nth != 2:
+                self._start_screencast(every_nth=2)
+            sess_to_ack = None
+            wait_s = 0.2
+            with self._state_lock:
+                if self._pending_ack_session is not None:
+                    elapsed = time.monotonic() - self._pending_ack_at
+                    if elapsed >= 0.06:
+                        sess_to_ack = self._pending_ack_session
+                        self._pending_ack_session = None
+                    else:
+                        wait_s = max(0.01, 0.06 - elapsed)
+            if sess_to_ack is not None:
+                self._cdp_send("Page.screencastFrameAck", {"sessionId": sess_to_ack}, wait=False)
+                continue
+            self._wake_ev.wait(timeout=wait_s)
+            self._wake_ev.clear()
+
+    def _probe_page_health(self) -> None:
+        res = self._cdp_send("Runtime.evaluate", {
+            "expression": (
+                "(() => {"
+                " const c = document.createElement('canvas');"
+                " const gl = c.getContext('webgl2') || c.getContext('webgl');"
+                " const dbg = gl && gl.getExtension('WEBGL_debug_renderer_info');"
+                " return {"
+                "  url: location.href,"
+                "  webgl2: !!document.createElement('canvas').getContext('webgl2'),"
+                "  renderer: dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '') : (gl ? String(gl.getParameter(gl.RENDERER) || '') : ''),"
+                "  text: document.body ? String(document.body.innerText || '').slice(0, 600) : ''"
+                " };"
+                "})()"
+            ),
+            "returnByValue": True,
+        }, wait=True, timeout=2.5)
+        val = (((res or {}).get("result") or {}).get("result") or {}).get("value")
+        if not isinstance(val, dict):
+            return
+        cur_u = str(val.get("url") or "").strip()
+        if cur_u and cur_u != "about:blank":
+            self._current_url = cur_u
+            self._runtime_info["target_url"] = cur_u
+        self._runtime_info["webgl"] = bool(val.get("webgl2"))
+        if val.get("renderer"):
+            self._runtime_info["webgl_renderer"] = str(val["renderer"])
+        if _is_maintenance_text(str(val.get("text") or "")):
+            nxt = self._next_fallback_url()
+            if nxt:
+                print(f"[awnix-uprize-desktop] chromium fallback (maintenance page) -> {nxt}", file=sys.stderr, flush=True)
+                self._current_url = nxt
+                self._cdp_send("Page.navigate", {"url": nxt}, wait=False)
+            elif self._on_fatal_fallback is not None:
+                self._on_fatal_fallback("maintenance page detected")
+
+    def _rx_loop(self) -> None:
+        while not self._stop_ev.is_set():
+            ws = self._ws
+            if ws is None:
+                break
+            try:
+                raw = ws.recv_text(timeout=0.5)
+            except EOFError:
+                if not self._stop_ev.is_set() and self._on_fatal_fallback is not None:
+                    self._on_fatal_fallback("chromium-cdp-disconnected")
+                break
+            except Exception:
+                if self._stop_ev.is_set():
+                    break
+                time.sleep(0.05)
+                continue
+            if not raw:
+                continue
+            try:
+                msg = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(msg, dict):
+                continue
+            mid = msg.get("id")
+            if mid is not None:
+                with self._cmd_lock:
+                    pend = self._pending_calls.get(int(mid))
+                if pend is not None:
+                    pend[1].append(msg)
+                    pend[0].set()
+                continue
+            method = str(msg.get("method") or "")
+            params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+            if method == "Page.screencastFrame":
+                b64 = params.get("data")
+                sess_id = params.get("sessionId")
+                if isinstance(b64, str) and b64:
+                    try:
+                        frame_bytes = base64.b64decode(b64)
+                    except Exception:
+                        frame_bytes = b""
+                    if frame_bytes and self._on_frame is not None:
+                        with self._state_lock:
+                            self._frames_received += 1
+                        self._on_frame(frame_bytes)
+                if sess_id is not None:
+                    with self._state_lock:
+                        self._pending_ack_session = int(sess_id)
+                        self._pending_ack_at = time.monotonic()
+                    self._wake_ev.set()
+            elif method == "Runtime.bindingCalled":
+                if params.get("name") == "__uprizeCdpBridge":
+                    payload_s = str(params.get("payload") or "")
+                    if is_trusted_bridge_origin(self._current_url):
+                        try:
+                            doc = json.loads(payload_s)
+                        except ValueError:
+                            doc = None
+                        if isinstance(doc, dict) and self._on_bridge_msg is not None:
+                            self._on_bridge_msg(str(doc.get("action") or ""), doc.get("payload") if isinstance(doc.get("payload"), dict) else {})
+            elif method == "Page.frameNavigated":
+                frame = params.get("frame") if isinstance(params.get("frame"), dict) else {}
+                if not frame.get("parentId"):
+                    furl = str(frame.get("url") or "").strip()
+                    if furl and furl != "about:blank":
+                        self._current_url = furl
+                        self._runtime_info["target_url"] = furl
+            elif method == "Page.loadEventFired":
+                with self._state_lock:
+                    self._loaded_at = time.monotonic()
+                    self._applied_raf_fps = -1
+                self.mark_interactive(4.0)
+                threading.Thread(target=self._probe_page_health, daemon=True).start()
+
+    def mark_interactive(self, duration: float = 2.5) -> None:
+        with self._state_lock:
+            self._interactive_until = max(self._interactive_until, time.monotonic() + max(0.5, float(duration)))
+        self._wake_ev.set()
+
+    def set_pointer_inside(self, inside: bool) -> None:
+        with self._state_lock:
+            changed = self._pointer_inside != bool(inside)
+            self._pointer_inside = bool(inside)
+            if inside:
+                self._interactive_until = max(self._interactive_until, time.monotonic() + 2.0)
+        if changed or inside:
+            self._wake_ev.set()
+
+    def set_occluded(self, occluded: bool) -> None:
+        with self._state_lock:
+            changed = self._occluded != bool(occluded)
+            self._occluded = bool(occluded)
+        if changed:
+            self._wake_ev.set()
+
+    def resize(self, width: int, height: int) -> None:
+        w = max(640, int(width or 0))
+        h = max(400, int(height or 0))
+        if abs(w - self.width) < 2 and abs(h - self.height) < 2:
+            return
+        self.width = w
+        self.height = h
+        self._cdp_send("Emulation.setDeviceMetricsOverride", {
+            "width": w,
+            "height": h,
+            "deviceScaleFactor": 1,
+            "mobile": False,
+        }, wait=False)
+        if self._screencast_running:
+            self._stop_screencast()
+            self._start_screencast()
+        self.mark_interactive(1.5)
+
+    def dispatch_mouse(
+        self,
+        event_type: str,
+        x: float,
+        y: float,
+        *,
+        button: str = "none",
+        buttons: int = 0,
+        click_count: int = 0,
+        delta_x: float = 0.0,
+        delta_y: float = 0.0,
+    ) -> None:
+        params: Dict[str, Any] = {
+            "type": event_type,
+            "x": float(x),
+            "y": float(y),
+            "button": button,
+            "buttons": int(buttons),
+        }
+        if click_count > 0:
+            params["clickCount"] = int(click_count)
+        if event_type == "mouseWheel":
+            params["deltaX"] = float(delta_x)
+            params["deltaY"] = float(delta_y)
+        self._cdp_send("Input.dispatchMouseEvent", params, wait=False)
+        self.mark_interactive(2.2)
+
+    def dispatch_key(
+        self,
+        event_type: str,
+        *,
+        key: str = "",
+        code: str = "",
+        text: str = "",
+        vk: int = 0,
+        modifiers: int = 0,
+    ) -> None:
+        params: Dict[str, Any] = {
+            "type": event_type,
+            "modifiers": int(modifiers),
+        }
+        if key:
+            params["key"] = key
+        if code:
+            params["code"] = code
+        if text:
+            params["text"] = text
+            params["unmodifiedText"] = text
+        if vk:
+            params["windowsVirtualKeyCode"] = int(vk)
+            params["nativeVirtualKeyCode"] = int(vk)
+        self._cdp_send("Input.dispatchKeyEvent", params, wait=False)
+        self.mark_interactive(2.2)
+
+    def insert_text(self, text: str) -> None:
+        if text:
+            self._cdp_send("Input.insertText", {"text": text}, wait=False)
+            self.mark_interactive(2.2)
+
+    def dispatch_scene(self, scene: str) -> None:
+        js = f"window.dispatchEvent(new CustomEvent('uprize:scene', {{ detail: {json.dumps({'scene': scene})} }}));"
+        self._cdp_send("Runtime.evaluate", {"expression": js}, wait=False)
+        self.mark_interactive(3.0)
+
+    def push_os_state(self, snap: Dict[str, Any]) -> None:
+        if not is_trusted_bridge_origin(self._current_url):
+            return
+        js = f"window.dispatchEvent(new CustomEvent('uprize:os-state', {{ detail: {json.dumps(snap)} }}));"
+        self._cdp_send("Runtime.evaluate", {"expression": js}, wait=False)
+
+    def reload(self) -> None:
+        self._cdp_send("Page.reload", {"ignoreCache": True}, wait=False)
+        self.mark_interactive(3.5)
+
+    def stop(self) -> None:
+        self._stop_ev.set()
+        self._wake_ev.set()
+        ws = self._ws
+        self._ws = None
+        if ws is not None:
+            try:
+                ws.send_text(json.dumps({"id": 999999, "method": "Browser.close", "params": {}}))
+            except Exception:
+                pass
+            ws.close()
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except Exception:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            try:
+                proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+        self._runtime_info["chromium_pid"] = None
 
 
 def _init_layershell_bottom(win: Any, top_margin: int, bottom_margin: int) -> None:
@@ -3161,9 +4191,16 @@ if _GTK_AVAILABLE:
     class UprizeNativeSpatialApp(Gtk.Application):
         """Zero-dependency native GTK4+Cairo LayerShell.BOTTOM UprizeOS Spatial Desktop."""
 
-        def __init__(self, args: argparse.Namespace) -> None:
+        def __init__(
+            self,
+            args: argparse.Namespace,
+            *,
+            runtime_info: Optional[Dict[str, Any]] = None,
+        ) -> None:
             super().__init__(application_id="org.uprizeos.desktop.layer")
             self.args = args
+            self._runtime_info = runtime_info if runtime_info is not None else {}
+            self._runtime_info.update({"renderer": "native-cairo", "webgl": False})
             self.win: Optional[Gtk.Window] = None
             self.scene: str = "beadspace"
             self.phase: float = 0.0
@@ -3174,6 +4211,10 @@ if _GTK_AVAILABLE:
             self.scene_btns: Dict[str, Gtk.Button] = {}
             self.canvas: Optional[Gtk.DrawingArea] = None
             self.ctrl_srv: Optional[_ControlSocketServer] = None
+            self._bg_cache_key: Tuple[int, int, str] = (0, 0, "")
+            self._bg_cache_surface: Optional[Any] = None
+            self._occluded: bool = False
+            self._monitor_size: Tuple[int, int] = _detect_primary_monitor_logical_size()
 
         def set_scene(self, scene: str) -> None:
             sc = str(scene or "beadspace").strip().lower()
@@ -3232,9 +4273,14 @@ if _GTK_AVAILABLE:
             canvas.set_vexpand(True)
             self.canvas = canvas
 
-            def _draw_bg(_da: Any, cr: Any, w: int, h: int) -> None:
+            def _ensure_bg_cache(w: int, h: int, scene: str) -> Any:
+                key = (int(w), int(h), str(scene))
+                if self._bg_cache_surface is not None and self._bg_cache_key == key:
+                    return self._bg_cache_surface
+                surf = cairo.ImageSurface(cairo.FORMAT_RGB24, max(1, int(w)), max(1, int(h)))
+                bcr = cairo.Context(surf)
                 grad = cairo.RadialGradient(w * 0.5, h * 0.42, 40, w * 0.5, h * 0.5, max(w, h) * 0.75)
-                if self.scene == "globe":
+                if scene == "globe":
                     grad.add_color_stop_rgb(0.0, 0.03, 0.11, 0.14)
                     grad.add_color_stop_rgb(0.55, 0.02, 0.05, 0.08)
                     grad.add_color_stop_rgb(1.0, 0.015, 0.024, 0.038)
@@ -3242,34 +4288,46 @@ if _GTK_AVAILABLE:
                     grad.add_color_stop_rgb(0.0, 0.03, 0.12, 0.09)
                     grad.add_color_stop_rgb(0.55, 0.02, 0.045, 0.065)
                     grad.add_color_stop_rgb(1.0, 0.015, 0.022, 0.032)
-                cr.set_source(grad)
-                cr.rectangle(0, 0, w, h)
-                cr.fill()
+                bcr.set_source(grad)
+                bcr.rectangle(0, 0, w, h)
+                bcr.fill()
 
-                cr.set_source_rgba(0.06, 0.73, 0.51, 0.045)
-                cr.set_line_width(1.0)
+                bcr.set_source_rgba(0.06, 0.73, 0.51, 0.045)
+                bcr.set_line_width(1.0)
                 step = 64
                 for x in range(0, w, step):
-                    cr.move_to(x, 0)
-                    cr.line_to(x, h)
+                    bcr.move_to(x, 0)
+                    bcr.line_to(x, h)
                 for y in range(0, h, step):
-                    cr.move_to(0, y)
-                    cr.line_to(w, y)
-                cr.stroke()
+                    bcr.move_to(0, y)
+                    bcr.line_to(w, y)
+                bcr.stroke()
+
+                cx_c, cy_c = w * 0.5, h * 0.48
+                rx_c = max(460.0, w * 0.36)
+                ry_c = max(320.0, h * 0.38)
+                for idx, scale_r in enumerate((0.62, 0.82, 1.0)):
+                    bcr.save()
+                    bcr.translate(cx_c, cy_c)
+                    bcr.scale(rx_c * scale_r, ry_c * scale_r)
+                    bcr.arc(0, 0, 1.0, 0, math.tau)
+                    bcr.restore()
+                    bcr.set_source_rgba(0.06, 0.73, 0.51, 0.24 - idx * 0.05)
+                    bcr.set_line_width(1.3)
+                    bcr.stroke()
+                self._bg_cache_key = key
+                self._bg_cache_surface = surf
+                return surf
+
+            def _draw_bg(_da: Any, cr: Any, w: int, h: int) -> None:
+                surf = _ensure_bg_cache(w, h, self.scene)
+                cr.set_source_surface(surf, 0, 0)
+                cr.paint()
 
                 cx, cy = w * 0.5, h * 0.48
                 ph = self.phase
                 rx_outer = max(460.0, w * 0.36)
                 ry_outer = max(320.0, h * 0.38)
-                for idx, scale_r in enumerate((0.62, 0.82, 1.0)):
-                    cr.save()
-                    cr.translate(cx, cy)
-                    cr.scale(rx_outer * scale_r, ry_outer * scale_r)
-                    cr.arc(0, 0, 1.0, 0, math.tau)
-                    cr.restore()
-                    cr.set_source_rgba(0.06, 0.73, 0.51, 0.24 - idx * 0.05)
-                    cr.set_line_width(1.3)
-                    cr.stroke()
 
                 if self.scene == "globe":
                     gr = min(w, h) * 0.28
@@ -3552,31 +4610,444 @@ if _GTK_AVAILABLE:
                 return True
 
             def _anim_tick() -> bool:
-                self.phase += 0.03
+                if self._occluded:
+                    return True
+                self.phase += 0.08
                 if self.canvas is not None:
                     self.canvas.queue_draw()
+                return True
+
+            def _poll_occlusion() -> bool:
+                def _occ_worker() -> None:
+                    self._occluded = is_desktop_occluded(monitor_size=self._monitor_size)
+                threading.Thread(target=_occ_worker, daemon=True).start()
                 return True
 
             self.ctrl_srv = _ControlSocketServer(self._handle_ctrl)
             self.ctrl_srv.start()
             _refresh_snapshot()
+            _poll_occlusion()
             GLib.timeout_add(2000, _refresh_snapshot)
-            GLib.timeout_add(45, _anim_tick)
+            GLib.timeout_add(2000, _poll_occlusion)
+            GLib.timeout_add(NATIVE_CAIRO_ANIM_INTERVAL_MS, _anim_tick)
             win.present()
 
         def do_shutdown(self) -> None:
             if self.ctrl_srv is not None:
                 self.ctrl_srv.stop()
+            if self.win is not None:
+                try:
+                    self.win.destroy()
+                except Exception:
+                    pass
+                self.win = None
+            Gtk.Application.do_shutdown(self)
+
+    _CDP_SPECIAL_KEYS: Dict[str, Tuple[str, str, int, str]] = {
+        "Return": ("Enter", "Enter", 13, "\r"),
+        "KP_Enter": ("Enter", "NumpadEnter", 13, "\r"),
+        "BackSpace": ("Backspace", "Backspace", 8, ""),
+        "Tab": ("Tab", "Tab", 9, "\t"),
+        "ISO_Left_Tab": ("Tab", "Tab", 9, ""),
+        "Escape": ("Escape", "Escape", 27, ""),
+        "Delete": ("Delete", "Delete", 46, ""),
+        "Left": ("ArrowLeft", "ArrowLeft", 37, ""),
+        "Up": ("ArrowUp", "ArrowUp", 38, ""),
+        "Right": ("ArrowRight", "ArrowRight", 39, ""),
+        "Down": ("ArrowDown", "ArrowDown", 40, ""),
+        "Home": ("Home", "Home", 36, ""),
+        "End": ("End", "End", 35, ""),
+        "Page_Up": ("PageUp", "PageUp", 33, ""),
+        "Page_Down": ("PageDown", "PageDown", 34, ""),
+        "space": (" ", "Space", 32, " "),
+    }
+
+    class UprizeChromiumWebGLApp(Gtk.Application):
+        """True LayerShell.BOTTOM 3D WebGL2 UprizeOS desktop powered by headless GPU Chromium + CDP."""
+
+        def __init__(
+            self,
+            args: argparse.Namespace,
+            *,
+            chromium_bin: str,
+            local_url: str = "",
+            runtime_info: Optional[Dict[str, Any]] = None,
+        ) -> None:
+            super().__init__(application_id="org.uprizeos.desktop.layer")
+            self.args = args
+            self._chromium_bin = chromium_bin
+            self._local_url = local_url
+            self._runtime_info = runtime_info if runtime_info is not None else {}
+            self._need_native_fallback = False
+            self.win: Optional[Gtk.Window] = None
+            self.picture: Optional[Gtk.Picture] = None
+            self.ctrl_srv: Optional[_ControlSocketServer] = None
+            self._backend: Optional[_ChromiumWebGLBackend] = None
+            self._monitor_size: Tuple[int, int] = _detect_primary_monitor_logical_size()
+            self._latest_frame_lock = threading.Lock()
+            self._latest_frame: Optional[bytes] = None
+            self._frame_scheduled: bool = False
+            self._last_xy: Tuple[float, float] = (0.0, 0.0)
+            self._last_move_ts: float = 0.0
+            self._pressed_buttons: int = 0
+            self._ctx_popover: Optional[Gtk.PopoverMenu] = None
+
+        def _handle_ctrl(self, raw: str) -> None:
+            parts = raw.strip().split(None, 1)
+            if not parts:
+                return
+            cmd = parts[0].lower()
+            arg = parts[1].strip() if len(parts) > 1 else ""
+            if cmd == "scene" and arg:
+                if self._backend is not None:
+                    self._backend.dispatch_scene(arg)
+            elif cmd == "reload":
+                self.reload_page()
+
+        def reload_page(self) -> None:
+            if self._backend is not None:
+                self._backend.reload()
+
+        def _schedule_frame_paint(self, frame_bytes: bytes) -> None:
+            with self._latest_frame_lock:
+                self._latest_frame = frame_bytes
+                if self._frame_scheduled:
+                    return
+                self._frame_scheduled = True
+            GLib.idle_add(self._apply_latest_frame)
+
+        def _apply_latest_frame(self) -> bool:
+            with self._latest_frame_lock:
+                data = self._latest_frame
+                self._latest_frame = None
+                self._frame_scheduled = False
+            if data and self.picture is not None:
+                try:
+                    tex = Gdk.Texture.new_from_bytes(GLib.Bytes.new(data))
+                    self.picture.set_paintable(tex)
+                except Exception:
+                    pass
+            return False
+
+        def _handle_bridge_msg(self, action: str, payload: Dict[str, Any]) -> None:
+            argv = resolve_bridge_action(action, payload)
+            if argv:
+                _spawn_detached(argv)
+
+        def _handle_fatal_fallback(self, reason: str) -> None:
+            print(f"[awnix-uprize-desktop] chromium WebGL fallback triggered ({reason})", file=sys.stderr, flush=True)
+            self._need_native_fallback = True
+            GLib.idle_add(lambda: (self.quit(), False)[1])
+
+        def _build_context_menu(self, win: Gtk.ApplicationWindow) -> Gtk.PopoverMenu:
+            lbin = Path.home() / ".local" / "bin"
+            term_bin = lbin / "awnix-terminal"
+            term_cmd = [str(term_bin)] if term_bin.exists() else ["kitty"]
+            menu = Gio.Menu()
+            sections: List[List[Tuple[str, str, Optional[List[str]]]]] = [
+                [
+                    ("ctx-term", "New Terminal", term_cmd),
+                    ("ctx-browser", "New Browser", [str(lbin / "awnix-browser")]),
+                    ("ctx-files", "Open Files (Strata)", [str(lbin / "awnix-strata-files")]),
+                    ("ctx-palette", "Ask Aither / Command Palette", [str(lbin / "awnix-palette")]),
+                ],
+                [
+                    ("ctx-shot", "Screenshot", [str(lbin / "awnix-capture")]),
+                    ("ctx-rec", "Screen Record", [str(lbin / "awnix-record")]),
+                    ("ctx-drive", "AitherDrive (Screen Agent)", [str(lbin / "awnix-shell-mode"), "awdive-toggle"]),
+                ],
+                [
+                    ("ctx-hearth", "Switch Mode: Hearth", [str(lbin / "aither-desktop"), "set-ui", "hearth", "--open"]),
+                    ("ctx-aitheros", "Switch Mode: AitherOS", [str(lbin / "aither-desktop"), "set-ui", "aitheros", "--open"]),
+                    ("ctx-zen", "Switch Mode: Zen", [str(lbin / "aither-desktop"), "set-layout", "zen"]),
+                ],
+                [
+                    ("ctx-theme", "Theme Studio & Wallpaper", [str(lbin / "awnix-theme-studio")]),
+                    ("ctx-stage", "Toggle Stage Manager", [str(lbin / "awnix-stage"), "toggle"]),
+                    ("ctx-cc", "Display & Control Center", [str(lbin / "awnix-control-center")]),
+                    ("ctx-care", "System Care & Ops", [str(lbin / "awnix-settings"), "--tab", "care"]),
+                    ("ctx-reload", "Reload Desktop", None),
+                ],
+            ]
+            for sec_items in sections:
+                sec = Gio.Menu()
+                for name, label, argv in sec_items:
+                    act = Gio.SimpleAction.new(name, None)
+                    if argv is None:
+                        act.connect("activate", lambda *_a: self.reload_page())
+                    else:
+                        act.connect("activate", lambda *_a, c=argv: _spawn_detached(c))
+                    win.add_action(act)
+                    sec.append(label, f"win.{name}")
+                menu.append_section(None, sec)
+            pop = Gtk.PopoverMenu.new_from_model(menu)
+            pop.set_has_arrow(False)
+            pop.set_parent(win)
+            return pop
+
+        @staticmethod
+        def _gdk_mods_to_cdp(state: Any) -> int:
+            mods = 0
+            try:
+                if state & Gdk.ModifierType.ALT_MASK:
+                    mods |= 1
+                if state & Gdk.ModifierType.CONTROL_MASK:
+                    mods |= 2
+                if state & Gdk.ModifierType.SUPER_MASK:
+                    mods |= 4
+                if state & Gdk.ModifierType.SHIFT_MASK:
+                    mods |= 8
+            except Exception:
+                pass
+            return mods
+
+        def do_activate(self) -> None:
+            if self.win is not None:
+                self.win.present()
+                return
+
+            win = Gtk.ApplicationWindow(application=self)
+            win.set_title("UprizeOS Spatial Desktop")
+            win.set_decorated(False)
+            try:
+                bg_css = Gtk.CssProvider()
+                bg_css.load_from_data(b"window, .background { background-color: #030508; }\n")
+                disp = Gdk.Display.get_default()
+                if disp is not None:
+                    Gtk.StyleContext.add_provider_for_display(
+                        disp, bg_css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+                    )
+            except Exception:
+                pass
+            _init_layershell_bottom(win, self.args.top_margin, self.args.bottom_margin)
+
+            pic = Gtk.Picture()
+            pic.set_hexpand(True)
+            pic.set_vexpand(True)
+            pic.set_can_shrink(True)
+            pic.set_focusable(True)
+            pic.set_can_focus(True)
+            if hasattr(Gtk, "ContentFit"):
+                pic.set_content_fit(Gtk.ContentFit.FILL)
+            self.picture = pic
+            win.set_child(pic)
+            self.win = win
+            self._ctx_popover = self._build_context_menu(win)
+
+            init_w, init_h = self._monitor_size
+            backend = _ChromiumWebGLBackend(
+                self._chromium_bin,
+                str(self.args.url or ""),
+                keep_web_bars=bool(self.args.keep_web_bars),
+                local_url=self._local_url,
+                width=init_w,
+                height=init_h,
+                on_frame=self._schedule_frame_paint,
+                on_bridge_msg=self._handle_bridge_msg,
+                on_fatal_fallback=self._handle_fatal_fallback,
+                runtime_info=self._runtime_info,
+            )
+            self._backend = backend
+
+            def _scale_xy(x: float, y: float) -> Tuple[float, float]:
+                ww = max(1, pic.get_width() or win.get_width() or backend.width)
+                wh = max(1, pic.get_height() or win.get_height() or backend.height)
+                return (x * (backend.width / float(ww)), y * (backend.height / float(wh)))
+
+            # Pointer hover & drag forwarding
+            motion = Gtk.EventControllerMotion()
+
+            def _on_enter(_ctrl: Any, x: float, y: float) -> None:
+                sx, sy = _scale_xy(x, y)
+                self._last_xy = (sx, sy)
+                backend.set_pointer_inside(True)
+                backend.dispatch_mouse("mouseMoved", sx, sy, buttons=self._pressed_buttons)
+
+            def _on_motion(_ctrl: Any, x: float, y: float) -> None:
+                now = time.monotonic()
+                sx, sy = _scale_xy(x, y)
+                self._last_xy = (sx, sy)
+                if now - self._last_move_ts >= 0.033:
+                    self._last_move_ts = now
+                    backend.dispatch_mouse("mouseMoved", sx, sy, buttons=self._pressed_buttons)
+
+            def _on_leave(_ctrl: Any) -> None:
+                backend.set_pointer_inside(False)
+
+            motion.connect("enter", _on_enter)
+            motion.connect("motion", _on_motion)
+            motion.connect("leave", _on_leave)
+            pic.add_controller(motion)
+
+            # Click & right-click desktop context menu
+            click = Gtk.GestureClick()
+            click.set_button(0)
+
+            def _btn_info(btn_num: int) -> Tuple[str, int]:
+                if btn_num == 1:
+                    return ("left", 1)
+                if btn_num == 2:
+                    return ("middle", 4)
+                if btn_num == 3:
+                    return ("right", 2)
+                return ("none", 0)
+
+            def _on_pressed(gest: Any, n_press: int, x: float, y: float) -> None:
+                btn_num = int(gest.get_current_button())
+                if btn_num == 3 and self._ctx_popover is not None:
+                    rect = Gdk.Rectangle()
+                    rect.x = int(x)
+                    rect.y = int(y)
+                    rect.width = 1
+                    rect.height = 1
+                    self._ctx_popover.set_pointing_to(rect)
+                    self._ctx_popover.popup()
+                    return
+                if LayerShell is not None:
+                    LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND)
+                pic.grab_focus()
+                sx, sy = _scale_xy(x, y)
+                self._last_xy = (sx, sy)
+                bname, bmask = _btn_info(btn_num)
+                self._pressed_buttons |= bmask
+                backend.dispatch_mouse("mousePressed", sx, sy, button=bname, buttons=self._pressed_buttons, click_count=max(1, int(n_press)))
+
+            def _on_released(gest: Any, n_press: int, x: float, y: float) -> None:
+                btn_num = int(gest.get_current_button())
+                if btn_num == 3:
+                    return
+                sx, sy = _scale_xy(x, y)
+                self._last_xy = (sx, sy)
+                bname, bmask = _btn_info(btn_num)
+                self._pressed_buttons &= ~bmask
+                backend.dispatch_mouse("mouseReleased", sx, sy, button=bname, buttons=self._pressed_buttons, click_count=max(1, int(n_press)))
+
+            click.connect("pressed", _on_pressed)
+            click.connect("released", _on_released)
+            pic.add_controller(click)
+
+            # Scroll forwarding
+            scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.BOTH_AXES)
+
+            def _on_scroll(_ctrl: Any, dx: float, dy: float) -> bool:
+                sx, sy = self._last_xy
+                backend.dispatch_mouse("mouseWheel", sx, sy, delta_x=dx * 60.0, delta_y=dy * 60.0)
+                return True
+
+            scroll.connect("scroll", _on_scroll)
+            pic.add_controller(scroll)
+
+            # Keyboard forwarding (when desktop clicked & focused)
+            key_ctrl = Gtk.EventControllerKey()
+
+            def _on_key_pressed(_ctrl: Any, keyval: int, _keycode: int, state: Any) -> bool:
+                mods = self._gdk_mods_to_cdp(state)
+                kname = Gdk.keyval_name(keyval) or ""
+                if (mods & 2) and kname.lower() == "v":
+                    try:
+                        clip_txt = subprocess.check_output(["wl-paste", "--no-newline"], text=True, stderr=subprocess.DEVNULL, timeout=0.4)
+                        if clip_txt:
+                            backend.insert_text(clip_txt)
+                            return True
+                    except Exception:
+                        pass
+                if kname in _CDP_SPECIAL_KEYS:
+                    key_s, code_s, vk, txt = _CDP_SPECIAL_KEYS[kname]
+                    backend.dispatch_key("rawKeyDown" if not txt else "keyDown", key=key_s, code=code_s, text=txt, vk=vk, modifiers=mods)
+                    return True
+                uni = Gdk.keyval_to_unicode(keyval)
+                if uni >= 32:
+                    ch = chr(uni)
+                    vk = ord(ch.upper()) if len(ch) == 1 and ch.isascii() else 0
+                    backend.dispatch_key("keyDown", key=ch, text="" if (mods & 2) else ch, vk=vk, modifiers=mods)
+                    return True
+                return False
+
+            def _on_key_released(_ctrl: Any, keyval: int, _keycode: int, state: Any) -> None:
+                mods = self._gdk_mods_to_cdp(state)
+                kname = Gdk.keyval_name(keyval) or ""
+                if kname in _CDP_SPECIAL_KEYS:
+                    key_s, code_s, vk, _txt = _CDP_SPECIAL_KEYS[kname]
+                    backend.dispatch_key("keyUp", key=key_s, code=code_s, vk=vk, modifiers=mods)
+                    return
+                uni = Gdk.keyval_to_unicode(keyval)
+                if uni >= 32:
+                    ch = chr(uni)
+                    vk = ord(ch.upper()) if len(ch) == 1 and ch.isascii() else 0
+                    backend.dispatch_key("keyUp", key=ch, vk=vk, modifiers=mods)
+
+            key_ctrl.connect("key-pressed", _on_key_pressed)
+            key_ctrl.connect("key-released", _on_key_released)
+            pic.add_controller(key_ctrl)
+
+            # Focus leave immediately drops keyboard mode back to NONE so normal apps never lose input
+            if LayerShell is not None:
+                kb_focus = Gtk.EventControllerFocus()
+                kb_focus.connect(
+                    "leave",
+                    lambda *_a: LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.NONE),
+                )
+                win.add_controller(kb_focus)
+
+            # Launch headless GPU Chromium on one persistent supervisor/rx thread so GTK maps instantly
+            # and Linux PR_SET_PDEATHSIG stays bound for the full backend lifetime.
+            backend.start_in_supervisor_thread()
+
+            def _sync_state_and_size() -> bool:
+                ww = pic.get_width() or win.get_width()
+                wh = pic.get_height() or win.get_height()
+                if ww >= 640 and wh >= 400 and (ww != backend.width or wh != backend.height):
+                    self._monitor_size = (ww, wh)
+                    threading.Thread(target=lambda _w=ww, _h=wh: backend.resize(_w, _h), daemon=True).start()
+
+                def _worker() -> None:
+                    occluded = is_desktop_occluded(monitor_size=self._monitor_size)
+                    backend.set_occluded(occluded)
+                    snap = collect_os_snapshot()
+                    backend.push_os_state(snap)
+
+                threading.Thread(target=_worker, daemon=True).start()
+                return True
+
+            self.ctrl_srv = _ControlSocketServer(self._handle_ctrl)
+            self.ctrl_srv.start()
+            GLib.timeout_add(1500, _sync_state_and_size)
+            win.present()
+
+        def do_shutdown(self) -> None:
+            if self.ctrl_srv is not None:
+                self.ctrl_srv.stop()
+            if self._backend is not None:
+                self._backend.stop()
+                self._backend = None
+            if self.win is not None:
+                try:
+                    self.win.destroy()
+                except Exception:
+                    pass
+                self.win = None
             Gtk.Application.do_shutdown(self)
 
 
 if _WEBKIT_AVAILABLE:
 
     class UprizeDesktopApp(Gtk.Application):
-        def __init__(self, args: argparse.Namespace, *, local_url: str = "") -> None:
+        def __init__(
+            self,
+            args: argparse.Namespace,
+            *,
+            local_url: str = "",
+            runtime_info: Optional[Dict[str, Any]] = None,
+        ) -> None:
             super().__init__(application_id="org.uprizeos.desktop.layer")
             self.args = args
             self._local_url = local_url
+            self._runtime_info = runtime_info if runtime_info is not None else {}
+            self._runtime_info.update({
+                "renderer": "webkit-layershell",
+                "webgl": True,
+                "target_url": str(args.url or ""),
+            })
             self._current_url = str(args.url or "")
             self._tried_urls: List[str] = [self._current_url] if self._current_url else []
             self._need_native_fallback = False
@@ -3878,6 +5349,12 @@ if _WEBKIT_AVAILABLE:
         def do_shutdown(self) -> None:
             if self.ctrl_srv is not None:
                 self.ctrl_srv.stop()
+            if self.win is not None:
+                try:
+                    self.win.destroy()
+                except Exception:
+                    pass
+                self.win = None
             Gtk.Application.do_shutdown(self)
 
 
@@ -4477,7 +5954,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"OK: WebKit {WebKit.get_major_version()}.{WebKit.get_minor_version()} + Gtk4LayerShell")
             return 0
         if _GTK_AVAILABLE:
-            print("OK: Native GTK4 + Gtk4LayerShell Spatial Fallback (WebKit 6.0 optional)")
+            chr_bin = resolve_chromium_binary()
+            if chr_bin:
+                print(f"OK: Chromium WebGL2 + Gtk4LayerShell (WebKit 6.0 optional; chromium={chr_bin})")
+            else:
+                print("OK: Native GTK4 + Gtk4LayerShell Spatial Fallback (WebKit 6.0 & Chromium optional)")
             return 0
         print(f"UNAVAILABLE: {_GTK_IMPORT_ERROR}", file=sys.stderr)
         return 1
@@ -4485,11 +5966,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     explicit_web_dir = Path(args.web_dir).expanduser() if getattr(args, "web_dir", "") else None
     web_dir = resolve_local_web_dir(explicit_web_dir)
 
-    local_srv: Optional[UprizeLocalWebServer] = None
-    local_url = ""
-    if web_dir is not None or getattr(args, "serve_only", False):
-        local_srv = UprizeLocalWebServer(web_dir=web_dir, port=getattr(args, "port", DEFAULT_LOCAL_PORT))
-        local_url = local_srv.start()
+    runtime_info: Dict[str, Any] = {
+        "renderer": "serve-only" if getattr(args, "serve_only", False) else "starting",
+        "webgl": False,
+        "webgl_renderer": "",
+        "target_url": "",
+        "chromium_pid": None,
+    }
+    local_srv: Optional[UprizeLocalWebServer] = UprizeLocalWebServer(
+        web_dir=web_dir,
+        port=getattr(args, "port", DEFAULT_LOCAL_PORT),
+        runtime_info=runtime_info,
+    )
+    local_url = local_srv.start()
 
     if getattr(args, "serve_only", False):
         print(json.dumps({
@@ -4517,37 +6006,81 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         return 2
 
-    try:
-        if args.native_fallback or not _WEBKIT_AVAILABLE:
-            app = UprizeNativeSpatialApp(args)
-            return int(app.run([]))
-
-        mode, target_url = resolve_uprize_target(
-            args.url,
-            web_dir=web_dir,
-            local_server_url=local_url,
-        )
-        if mode == "native" or not target_url:
-            app = UprizeNativeSpatialApp(args)
-            return int(app.run([]))
-
-        args.url = target_url
-        app = UprizeDesktopApp(args, local_url=local_url if web_dir is not None else "")
-
+    def _run_app_with_signals(app_obj: Any) -> int:
         def _handle_usr1(_signum: int, _frame: Any) -> None:
-            if hasattr(app, "reload_page"):
-                GLib.idle_add(app.reload_page)
+            if hasattr(app_obj, "reload_page"):
+                GLib.idle_add(app_obj.reload_page)
 
         try:
             signal.signal(signal.SIGUSR1, _handle_usr1)
         except ValueError:
             pass
+        try:
+            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda: (app_obj.quit(), False)[1])
+            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, lambda: (app_obj.quit(), False)[1])
+        except Exception:
+            pass
+        return int(app_obj.run([]))
 
-        rc = int(app.run([]))
-        if getattr(app, "_need_native_fallback", False):
-            fb_app = UprizeNativeSpatialApp(args)
-            return int(fb_app.run([]))
-        return rc
+    try:
+        mode, target_url = resolve_uprize_target(
+            args.url,
+            web_dir=web_dir,
+            local_server_url=local_url if web_dir is not None else "",
+        )
+        chromium_bin = resolve_chromium_binary()
+        renderer = select_desktop_renderer(
+            native_fallback=bool(args.native_fallback),
+            webkit_available=_WEBKIT_AVAILABLE,
+            gtk_available=_GTK_AVAILABLE,
+            chromium_bin=chromium_bin or "",
+            target_mode=mode,
+            target_url=target_url,
+        )
+        if renderer == "native-cairo":
+            app = UprizeNativeSpatialApp(args, runtime_info=runtime_info)
+            return _run_app_with_signals(app)
+
+        args.url = target_url
+        runtime_info["target_url"] = target_url
+
+        if renderer == "webkit":
+            app = UprizeDesktopApp(
+                args,
+                local_url=local_url if web_dir is not None else "",
+                runtime_info=runtime_info,
+            )
+            rc = _run_app_with_signals(app)
+            if getattr(app, "_need_native_fallback", False):
+                if chromium_bin:
+                    chr_app = UprizeChromiumWebGLApp(
+                        args,
+                        chromium_bin=chromium_bin,
+                        local_url=local_url if web_dir is not None else "",
+                        runtime_info=runtime_info,
+                    )
+                    rc2 = _run_app_with_signals(chr_app)
+                    if not getattr(chr_app, "_need_native_fallback", False):
+                        return rc2
+                fb_app = UprizeNativeSpatialApp(args, runtime_info=runtime_info)
+                return _run_app_with_signals(fb_app)
+            return rc
+
+        if renderer == "chromium-webgl" and chromium_bin:
+            chr_app = UprizeChromiumWebGLApp(
+                args,
+                chromium_bin=chromium_bin,
+                local_url=local_url if web_dir is not None else "",
+                runtime_info=runtime_info,
+            )
+            rc = _run_app_with_signals(chr_app)
+            if getattr(chr_app, "_need_native_fallback", False):
+                fb_app = UprizeNativeSpatialApp(args, runtime_info=runtime_info)
+                return _run_app_with_signals(fb_app)
+            return rc
+
+        fb_app = UprizeNativeSpatialApp(args, runtime_info=runtime_info)
+        return _run_app_with_signals(fb_app)
     finally:
         if local_srv is not None:
             local_srv.stop()
