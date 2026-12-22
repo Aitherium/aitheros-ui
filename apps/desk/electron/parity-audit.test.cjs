@@ -535,9 +535,8 @@ test("voice-synth.cjs targets https://127.0.0.1:8084/voice/synthesize (chatterbo
     Number(vs.MIN_PRIMARY_TIMEOUT_MS) >= 35000,
     `MIN_PRIMARY_TIMEOUT_MS must be >= 35000ms for cold CUDA load, got ${vs.MIN_PRIMARY_TIMEOUT_MS}`,
   );
-
-  const vb = require("./unified/voice-bridge.cjs");
-  assert.equal(vb.DEFAULT_VOICE, "chatterbox:aither", "unified/voice-bridge.cjs DEFAULT_VOICE must be chatterbox:aither");
+  // Shell Reconciliation Phase 1 retired the duplicate electron/unified/ fork onto main.cjs + voice-synth.cjs.
+  assert.equal(fs.existsSync(path.join(ELECTRON_DIR, "unified", "unified-main.cjs")), false);
 });
 
 test("singular fairy defaults (swarm:false, cluster:false) and no corner snap-back in orb-window.cjs swarmDrag", () => {

@@ -139,8 +139,14 @@ function originAllowed(origin) {
 }
 
 // The desk surfaces the pinned awconnect extension may also use.
+const FIRST_PARTY_SHELL_ORIGIN = /^https:\/\/(?:[a-z0-9-]+\.)?aitherium\.com$/i;
+
 function deskOriginAllowed(origin, env = process.env) {
   return originAllowed(origin) || extensionOriginAllowed(origin, env);
+}
+
+function shellOriginAllowed(origin, env = process.env) {
+  return deskOriginAllowed(origin, env) || (typeof origin === "string" && FIRST_PARTY_SHELL_ORIGIN.test(origin));
 }
 
 // Mutating routes (POST /fleet/<verb> except open, POST /command) need a bearer.
@@ -701,8 +707,10 @@ function createBridgeServer({
   // raises a window, it does not let anything drive one.
   browserHandler = null,
   // POST /terminal/open {harness?, cwd?, attach?, new_tab?}: raise or focus the native
-  // Electron AitherShell window (`aither://terminal/`). Allowed from loopback & pinned awconnect.
+  // Electron AitherShell window (`aither://terminal/`). Allowed from loopback, pinned awconnect, & *.aitherium.com.
   terminalHandler = null,
+  // POST /cmd {action?, cmd?, url?}: canonical Shell Contract v1 command bridge across Win/Mac/Linux.
+  cmdHandler = null,
   // POST /chrome/next + POST /chrome/result: awconnect's half of chrome-bridge.cjs
   // (agents driving an owner-APPROVED Chrome tab). The pinned extension ONLY: a
   // local page or process answering here could feed an agent forged page content.
@@ -1090,13 +1098,17 @@ function createBridgeServer({
     }
 
     if (request.url === "/terminal/open" || request.url.startsWith("/terminal/open?")) {
-      if (!deskOriginAllowed(origin)) {
+      if (!shellOriginAllowed(origin, env)) {
         response.writeHead(403);
         response.end();
         return;
       }
       const cors = origin
-        ? { "access-control-allow-origin": origin, vary: "Origin" }
+        ? {
+            "access-control-allow-origin": origin,
+            "access-control-allow-private-network": "true",
+            vary: "Origin",
+          }
         : {};
       if (request.method === "OPTIONS") {
         response.writeHead(204, {
@@ -1126,6 +1138,59 @@ function createBridgeServer({
         }))
         .then((result) => {
           response.writeHead(200, { ...cors, "content-type": "application/json" });
+          response.end(JSON.stringify(result ?? { ok: true }));
+        })
+        .catch((error) => {
+          if (response.headersSent) return;
+          const status = error?.code === "BODY_TOO_LARGE" ? 413 : error?.code === "INVALID_JSON" ? 400 : 500;
+          response.writeHead(status, { ...cors, "content-type": "application/json" });
+          response.end(JSON.stringify({ ok: false, error: error?.message || String(error) }));
+        });
+      return;
+    }
+
+    if (request.url === "/cmd" || request.url.startsWith("/cmd?")) {
+      if (!shellOriginAllowed(origin, env)) {
+        response.writeHead(403);
+        response.end();
+        return;
+      }
+      const cors = origin
+        ? {
+            "access-control-allow-origin": origin,
+            "access-control-allow-private-network": "true",
+            vary: "Origin",
+          }
+        : {};
+      if (request.method === "OPTIONS") {
+        response.writeHead(204, {
+          ...cors,
+          "access-control-allow-methods": "POST, OPTIONS",
+          "access-control-allow-headers": "content-type",
+        });
+        response.end();
+        return;
+      }
+      if (request.method !== "POST") {
+        response.writeHead(405, { ...cors, allow: "POST, OPTIONS" });
+        response.end();
+        return;
+      }
+      if (cmdHandler == null) {
+        response.writeHead(404, { ...cors, "content-type": "application/json" });
+        response.end(JSON.stringify({ ok: false, error: "cmd handler unavailable" }));
+        return;
+      }
+      readJsonBody(request)
+        .then((body) => cmdHandler({
+          action: typeof body?.action === "string" ? body.action.trim().slice(0, 48) : "",
+          cmd: typeof body?.cmd === "string" ? body.cmd.trim().slice(0, 48) : "",
+          url: typeof body?.url === "string" ? body.url.trim().slice(0, 2048) : "",
+          cwd: typeof body?.cwd === "string" ? body.cwd.trim().slice(0, 1024) : "",
+        }))
+        .then((result) => {
+          const ok = !result || result.ok !== false;
+          response.writeHead(ok ? 200 : 400, { ...cors, "content-type": "application/json" });
           response.end(JSON.stringify(result ?? { ok: true }));
         })
         .catch((error) => {

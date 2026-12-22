@@ -11035,6 +11035,46 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
         return { ok: true, url: verdict.url };
       },
       terminalHandler: (opts) => require("./terminal-window.cjs").openTerminalWindow(opts || {}),
+      cmdHandler: (req) => {
+        const act = String((req && (req.action || req.cmd)) || "").trim().toLowerCase();
+        const cwd = String((req && req.cwd) || "").trim();
+        const rawUrl = String((req && req.url) || "").trim();
+        if (act === "terminal" || act === "shell") {
+          return require("./terminal-window.cjs").openTerminalWindow({ harness: "terminal", cwd });
+        }
+        if (act === "awsh") {
+          return require("./terminal-window.cjs").openTerminalWindow({ harness: "awsh", cwd });
+        }
+        if (act === "browser") {
+          browserWindow.createBrowserWindow({ askAgent: browserAskAgent });
+          return { ok: true, action: "browser" };
+        }
+        if (act === "open-url" && rawUrl) {
+          const verdict = browserPolicy.sanitizeUrl(rawUrl);
+          if (!verdict.ok) return { ok: false, error: verdict.reason };
+          browserWindow.createBrowserWindow({ askAgent: browserAskAgent, url: verdict.url });
+          return { ok: true, action: "open-url", url: verdict.url };
+        }
+        if (act === "files") {
+          if (process.platform === "linux") {
+            const { spawn } = require("node:child_process");
+            const strata = path.join(os.homedir(), ".local", "bin", "awnix-strata-files");
+            try {
+              const child = spawn(fs.existsSync(strata) ? strata : "xdg-open", fs.existsSync(strata) ? [] : [cwd || os.homedir()], { detached: true, stdio: "ignore" });
+              child.unref();
+              return { ok: true, action: "files" };
+            } catch (err) {
+              return { ok: false, error: String((err && err.message) || err) };
+            }
+          }
+          void shell.openPath(cwd || os.homedir());
+          return { ok: true, action: "files" };
+        }
+        if (act === "settings" || act === "console" || act === "user-hub") {
+          return { ok: openConsole(act === "settings" ? "settings" : "inbox") !== false, action: act };
+        }
+        return { ok: false, error: `unsupported action: ${act || "(empty)"}` };
+      },
       // card: the credential card a remote "Open secure prompt" tap named (phone, /decide,
       // awconnect via the harness daemon). Without it the Inbox opened on whatever card it
       // showed last and the masked field the owner asked for was not in front (2026-11-01).
