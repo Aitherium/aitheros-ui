@@ -275,3 +275,130 @@ def test_super_3f_down_closes_targeted_user_window_and_respects_long_super_hold(
     with mock.patch.object(g, "hypr_dispatch", side_effect=lambda cmd, arg="": dispatches.append((cmd, arg))):
         g.trigger_swipe(3, 0.0, 120.0, super_held_override=False)
     assert not any(cmd in ("closewindow", "killactive") for cmd, _ in dispatches), dispatches
+
+
+def test_swipe_down_closer_live_implode_cancel_handoff_and_zen_taskbar_protection(monkeypatch):
+    g = _load_gestures()
+
+    # 1. Zen taskbar (local-handoff / Aither taskbar) and Desk chrome are ALWAYS protected from close/gestures
+    zen_taskbar = {
+        "address": "0xbar",
+        "class": "chrome-app.aitherium.com__api_auth_local-handoff-Default",
+        "title": "Aither taskbar",
+        "pinned": False,
+        "workspace": {"id": 2, "name": "2"},
+    }
+    desk_shell = {
+        "address": "0xshell",
+        "class": "Desk",
+        "title": "AitherOS — AI that runs on hardware you own",
+        "initialTitle": "AitherOS — AI that runs on hardware you own",
+        "pinned": False,
+        "workspace": {"id": 2, "name": "2"},
+    }
+    aither_browser = {
+        "address": "0xbrow",
+        "class": "Desk",
+        "title": "AgentVS SecBench — AitherBrowser",
+        "initialTitle": "AitherBrowser",
+        "floating": True,
+        "at": [100, 80],
+        "size": [1400, 900],
+        "pinned": False,
+        "workspace": {"id": 2, "name": "2"},
+    }
+    assert g._is_pinch_ignored_client(zen_taskbar) is True
+    assert g._is_pinch_ignored_client(desk_shell) is True
+    assert g._is_pinch_ignored_client(aither_browser) is False
+
+    dispatches: list[tuple[str, str]] = []
+    batches: list[list[str]] = []
+    monkeypatch.setattr(g, "load_config", lambda: dict(g.DEFAULT_CONFIG))
+    monkeypatch.setattr(g, "_osd", lambda _m: None)
+    monkeypatch.setattr(g, "_touch_layout_self", lambda: None)
+    monkeypatch.setattr(g, "_work_area", lambda: (8, 40, 1904, 1092))
+    monkeypatch.setattr(g, "_hypr_batch", lambda cmds: batches.append(list(cmds)))
+    monkeypatch.setattr(g, "hypr_dispatch", lambda cmd, arg="": dispatches.append((cmd, arg)))
+    monkeypatch.setattr(g.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(g, "_stage_ipc", lambda *_a, **_k: None)
+
+    # Protected chrome is never closed even if passed directly
+    assert g._close_target_user_window(target=zen_taskbar) is False
+    assert g._close_target_user_window(target=desk_shell) is False
+    assert not dispatches
+
+    # 2. SwipeDownCloser: deliberate pull closes target & schedules still-open recovery; pull-back cancels & restores
+    monkeypatch.setattr(g, "_resolve_active_user_window", lambda prefer_cursor=True: dict(aither_browser))
+    monkeypatch.setattr(g, "_hypr_json", lambda args: [dict(aither_browser)] if args == ["clients"] else [])
+
+    closer = g.SwipeDownCloser()
+    closer.begin(ws_before=2)
+    assert closer.update(4.0, 14.0, 14.0) is True
+    assert closer.engaged is True
+    # Pull back up before lifting -> cancels close and springs back cleanly!
+    closer.update(4.0, 20.0, 6.0)
+    closer.update(4.0, 8.0, -12.0)
+    assert closer.end(cancelled=False) is True
+    assert not dispatches
+    assert any("alpha 1.00 lock" in c for c in batches[-1])
+
+    # Deliberate downward pull -> implodes and dispatches closewindow address:0xbrow
+    batches.clear()
+    dispatches.clear()
+    monkeypatch.setattr(closer, "_schedule_still_open_recovery", lambda *_a, **_k: None)
+    closer.begin(ws_before=2)
+    assert closer.update(10.0, 16.0, 16.0) is True
+    closer.last_apply = 0.0
+    assert closer.update(14.0, 52.0, 18.0) is True
+    assert closer.end(cancelled=False) is True
+    assert ("closewindow", "address:0xbrow") in dispatches
+
+    # 3. Seamless handoff when Super arrives 30ms late after SwipeDownMinimizer already engaged
+    batches.clear()
+    dispatches.clear()
+    tiled_app = {
+        "address": "0xide",
+        "class": "antigravity",
+        "title": "Antigravity",
+        "floating": False,
+        "at": [11, 40],
+        "size": [1898, 1092],
+        "pinned": False,
+        "workspace": {"id": 2, "name": "2"},
+    }
+    monkeypatch.setattr(g, "_resolve_active_user_window", lambda prefer_cursor=True: dict(tiled_app))
+    monkeypatch.setattr(g, "_hypr_json", lambda args: [dict(tiled_app)] if args == ["clients"] else [])
+    monkeypatch.setattr(g, "_scrubber_is_visible", lambda: False)
+    monkeypatch.setattr(g, "_has_workspace_fullscreen", lambda: False)
+
+    sm = g.SwipeDownMinimizer()
+    sm.begin()
+    assert sm.update(0.0, 18.0, 18.0) is True
+    assert sm.engaged is True
+    stolen = sm.steal_engaged_state()
+    assert stolen is not None and stolen["addr"] == "0xide" and sm.engaged is False
+
+    closer2 = g.SwipeDownCloser()
+    monkeypatch.setattr(closer2, "_schedule_still_open_recovery", lambda *_a, **_k: None)
+    assert closer2.adopt_from_minimizer(stolen, ws_before=2) is True
+    closer2.last_apply = 0.0
+    assert closer2.update(6.0, 48.0, 14.0) is True
+    assert closer2.end(cancelled=False) is True
+    assert ("closewindow", "address:0xide") in dispatches
+
+    # 4. Forgiving Super+3F Down cone (slight diagonal wrist drift) closes instead of carrying or centering
+    dispatches.clear()
+    g.trigger_swipe(3, 24.0, 34.0, ws_before=2, super_held_override=True)
+    assert ("closewindow", "address:0xide") in dispatches
+    assert not any("snap center" in arg or cmd == "movetoworkspace" for cmd, arg in dispatches)
+
+    # 5. ws_before fallback recovers target when Hyprland native workspace_swipe drifted onto an empty workspace
+    dispatches.clear()
+    monkeypatch.setattr(g, "_resolve_active_user_window", lambda prefer_cursor=True: None)
+    monkeypatch.setattr(
+        g,
+        "_hypr_json",
+        lambda args: [dict(tiled_app)] if args == ["clients"] else ({"id": 3, "name": "3"} if args == ["activeworkspace"] else []),
+    )
+    g.trigger_swipe(3, 120.0, 0.0, ws_before=2, super_held_override=True)
+    assert ("movetoworkspace", "3,address:0xide") in dispatches
