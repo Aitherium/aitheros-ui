@@ -89,7 +89,7 @@ RAW_HYPRCTL_ACTION_RE = re.compile(
     r"|hyprctl\s+--batch[^\n]*\b(?:" + "|".join(WM_WINDOW_ACTIONS) + r")\b"
 )
 
-# All 15 Wave-3 migrated holdout scripts in desktop/linux/ that must delegate cleanly to `awnix_wm`
+# All 16 Wave-3 migrated holdout scripts in desktop/linux/ that must delegate cleanly to `awnix_wm`
 # with zero raw `hyprctl dispatch <window_action>` subprocess calls remaining.
 WAVE3_MIGRATED_HOLDOUTS = (
     "awnix-browser-menu",
@@ -106,6 +106,7 @@ WAVE3_MIGRATED_HOLDOUTS = (
     "awnix-uprize-desktop",
     "awnix-voice",
     "awnix-window-fx",
+    "awnix_xr_gestures.py",
     "voice_room/cognitive_console.py",
 )
 
@@ -875,4 +876,87 @@ def test_wave3_fleet_checkin_closes_panels_via_awnix_wm(monkeypatch):
         env={},
     ) == 1
     assert closed_direct == [("0xtb1", True)]
+
+
+def test_wave3_xr_gestures_guards_panels_and_special_workspaces_via_awnix_wm(tmp_path: Path):
+    import awnix_xr_gestures as xrg
+
+    assert xrg._awnix_wm is not None
+    batches: List[List[str]] = []
+
+    class _FakeHypr:
+        def __init__(self, active: Dict[str, Any]):
+            self._active = active
+
+        def active_window(self) -> Dict[str, Any]:
+            return dict(self._active)
+
+        def work_area(self) -> tuple[int, int, int, int]:
+            return (0, 32, 1920, 1048)
+
+        def batch(self, cmds: List[str]) -> bool:
+            batches.append(list(cmds))
+            return True
+
+        def dispatch(self, *_args: str) -> bool:
+            return True
+
+    # 1. AR air-pinch grab refuses protected OS panel
+    panel_sess = xrg.SpatialWindowSession(
+        _FakeHypr({
+            "address": "0xpanelxr",
+            "class": "chrome-127.0.0.1__embed_taskbar-Default",
+            "title": "Aither Taskbar",
+            "at": [0, 1020],
+            "size": [1920, 56],
+            "workspace": {"id": 1, "name": "1"},
+        })
+    )
+    res_panel = panel_sess.grab_begin()
+    assert res_panel["ok"] is False and "protected_panel" in res_panel["error"]
+    assert not batches
+
+    # 2. AR air-pinch grab refuses window parked in special:hotbar
+    sp_sess = xrg.SpatialWindowSession(
+        _FakeHypr({
+            "address": "0xspxr",
+            "class": "chromium-browser",
+            "title": "Docked",
+            "at": [100, 100],
+            "size": [900, 600],
+            "workspace": {"id": -66, "name": "special:hotbar"},
+        })
+    )
+    res_sp = sp_sess.grab_begin()
+    assert res_sp["ok"] is False and res_sp["error"] == "window_in_special_workspace"
+    assert not batches
+
+    # 3. AR air-pinch grab succeeds on manageable user app and end() focuses via awnix_wm
+    app_sess = xrg.SpatialWindowSession(
+        _FakeHypr({
+            "address": "0xappxr",
+            "class": "chromium-browser",
+            "title": "Docs",
+            "at": [100, 100],
+            "size": [900, 600],
+            "floating": False,
+            "workspace": {"id": 1, "name": "1"},
+        })
+    )
+    assert app_sess.grab_begin()["ok"] is True
+    assert app_sess.end()["ok"] is True
+    assert any("focuswindow address:0xappxr" in c for c in batches[-1])
+
+    # 4. SpatialGestureBus window.close refuses protected OS panel via awnix_wm.close_window
+    batches.clear()
+    fake_inj = mock.Mock(hypr=_FakeHypr({
+        "address": "0xpanelxr",
+        "class": "chrome-127.0.0.1__embed_taskbar-Default",
+        "title": "Aither Taskbar",
+        "workspace": {"id": 1, "name": "1"},
+    }))
+    bus = xrg.SpatialGestureBus(injector=fake_inj, config_path=tmp_path / "xr.json", dry_run=False)
+    res_close = bus.dispatch({"action": "window.close"})
+    assert res_close["ok"] is False and res_close.get("closed") is False
+    assert not batches
 
