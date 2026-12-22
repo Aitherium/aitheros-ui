@@ -1,6 +1,29 @@
 # AitherOS UI (`aitheros-ui`)
 
-The **single canonical cross-OS desktop UI & shell repository** for **AitherOS** across Linux (`awnix`), cross-platform Desktop (`apps/desk` — Windows 11, Linux, macOS), and Web (`awkit`) — uniting the DarkGlass design system, workspace switching, native AitherMesh & Network Management, Window Materialization FX, Decision Cards, and multi-tenant branding with zero multi-repo drift.
+The **single canonical cross-OS desktop UI & shell repository** for **AitherOS** across Linux (`awnix`), cross-platform Desktop (`apps/desk` — Windows 11, Linux, macOS), and Web (`awkit`) — uniting the DarkGlass design system, **Hearth** (calm non-technical shell), **Aither Business Desk** (`aither://business`), **AitherOne**, Decision Cards, and multi-tenant branding with zero multi-repo drift.
+
+> **Why `opencopilot` / `awdk` / `awsh` had no screenshots:** Those repos are the headless open-source runtime, router, and security engine. **`aitheros-ui` is the unified graphical face** across Windows, macOS, and Linux — built for non-technical business teams as well as engineers.
+
+## Live UI Showcase
+
+| Calm Non-Technical Shell (**Hearth · `$0` Local Only**) | Business Workflows (**SalesCompel CRM + AitherOne Proposals**) |
+| :---: | :---: |
+| ![Hearth calm local AI desktop with Local Only $0 toggle and AitherCore model sizing](docs/screenshots/hearth-local-ai.png) | ![SalesCompel Sovereign CRM Kanban wired to AitherOne Proposals, Visuals, and Email](docs/screenshots/salescompel-crm-aitherone.png) |
+
+| Privacy & Governance (**Personal ↔ Company Brain + Decision Cards**) | Agent Workforce (**`.WORKFORCE` Twins + Dynamic MCP-to-UI**) |
+| :---: | :---: |
+| ![Personal vs Company Memory isolation with Decision Card gate](docs/screenshots/company-brain-decision-gate.png) | ![.WORKFORCE Agent BeadSpace and Dynamic MCP-to-UI Forms](docs/screenshots/workforce-mcp-ui.png) |
+
+## Deterministic Sandbox & Blast-Radius Security
+
+LLMs are probabilistic; containment must be mechanical. Every agent surface in `aitheros-ui` enforces six hard blast-radius boundaries:
+
+1. **Isolated Execution & Dual-Profile Browser (`awrun` + `AitherBrowser`):** Agents execute inside isolated container/namespace sandboxes. `AitherBrowser` runs two strictly separated Chromium profiles — agents can never access your logged-in human session cookies or tabs.
+2. **Fail-Closed Network Egress (`awwall`):** Local-Only mode locks external endpoints via deterministic `OUTPUT DROP` egress allowlists (`AITHER_OFFLINE=1` / `0 bytes` cloud egress). Even a prompt-injected agent cannot exfiltrate data.
+3. **Real-Time AI Firewall & Zero-Libc Security (`opencopilot shield` + `AitherMicroSec`):** `<2ms` prompt-injection & PII/secret redaction plus a `14.8 KB` static ELF / `13.5 KB` WASM deterministic security triage runtime.
+4. **Human-in-the-Loop Side-Effect Gate (`Decision Cards` / `HTTP 428`):** Agents can read, extract, and draft inside their sandbox, but external sends, invoice exports, and Personal → Company memory promotions fail closed until a human clicks **Approve**.
+5. **Zero Raw Credentials in Context (`ZeroAuthy` + `Lockbox`):** Per-agent OIDC/RBAC identities and ephemeral secret leases — agents never hold raw passwords or long-lived API keys.
+6. **Signed Audit Receipts (`awseal` + `.anb`):** Every run produces a tamper-evident, replayable `.anb` Agent Notebook sealed with Ed25519 recording model SHA-256, tool calls, approval actor, and `cloud_egress_bytes`.
 
 > **Target `v1.0.0` (January 1, 2027):** See **[ROADMAP-v1.0.md](ROADMAP-v1.0.md)** for milestone status across M1–M4.
 
