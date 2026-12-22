@@ -41,14 +41,23 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+for _wm_dir in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
+    _wm_s = str(_wm_dir)
+    if _wm_dir.is_dir() and _wm_s not in sys.path:
+        sys.path.insert(0, _wm_s)
+try:
+    import awnix_wm as _awnix_wm
+except Exception:
+    _awnix_wm = None
+
 RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
 SOCK_PATH = RUNTIME_DIR / "awnix-desktop-scrubber.sock"
 STAGE_SOCK = RUNTIME_DIR / "awnix-stage.sock"
 LAYOUT_STATE_FILE = Path.home() / ".config/awnix/layout-mode.json"
 MINIMIZED_HOMES_FILE = Path.home() / ".local/state/awnix/minimized-homes.json"
-STAGE_WS_PREFIX = "special:stage-"
+STAGE_WS_PREFIX = _awnix_wm.STAGE_WS_PREFIX if _awnix_wm is not None else "special:stage-"
 
-IGNORED_CLASSES = {
+_FALLBACK_IGNORED_CLASSES = {
     "chrome-127.0.0.1__copilot_sidepanel.html-Default",
     "chrome-127.0.0.1__embed_taskbar-Default",
     "chrome-hlmfknhcfhjjngckfpacgleffckpmphe__sidepanel.html-Default",
@@ -75,6 +84,18 @@ except Exception:
             return False
         t = str(title_override or (c.get("title") if isinstance(c, dict) else "") or "").strip().lower()
         return not any(m in t for m in ("aithershell", "terminal", "settings", "decisions", "inbox", "stage &", "cast &", "fleet", "phone", "console", "strata", "browser"))
+
+
+def _is_ignored_client(c: Dict[str, Any]) -> bool:
+    """Delegate window classification to canonical `awnix_wm.classify_window` (zero diverged ignore lists)."""
+    if _awnix_wm is not None:
+        return not bool(_awnix_wm.classify_window(c).get("manageable", True))
+    cls = str(c.get("class") or "")
+    if cls in _FALLBACK_IGNORED_CLASSES or cls.startswith("com.aitherium.awnix.osd") or _is_desk_chrome_window(c):
+        return True
+    cl = cls.lower()
+    return "__embed_taskbar" in cl or "__copilot_sidepanel" in cl
+
 
 SPECIAL_STAGE_NAMES = {"special:hotbar", "special:minimized", "special:stage"}
 
@@ -106,6 +127,8 @@ APP_ICONS: Dict[str, str] = {
 
 
 def _hypr_signature() -> str:
+    if _awnix_wm is not None:
+        return _awnix_wm.hypr_signature()
     sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") or ""
     if sig and (RUNTIME_DIR / "hypr" / sig / ".socket.sock").exists():
         return sig
@@ -119,10 +142,11 @@ def _hypr_signature() -> str:
 
 
 def _hypr_env() -> Dict[str, str]:
-    env = dict(os.environ)
-    sig = _hypr_signature()
-    if sig:
-        env["HYPRLAND_INSTANCE_SIGNATURE"] = sig
+    env = _awnix_wm.hypr_env() if _awnix_wm is not None else dict(os.environ)
+    if _awnix_wm is None:
+        sig = _hypr_signature()
+        if sig:
+            env["HYPRLAND_INSTANCE_SIGNATURE"] = sig
     if "WAYLAND_DISPLAY" not in env:
         for sock in sorted(RUNTIME_DIR.glob("wayland-*")):
             if not sock.name.endswith(".lock"):
@@ -132,6 +156,8 @@ def _hypr_env() -> Dict[str, str]:
 
 
 def _hypr_socket(payload: str, timeout: float = 0.6) -> Optional[str]:
+    if _awnix_wm is not None:
+        return _awnix_wm.hypr_socket(payload, timeout=timeout)
     sig = _hypr_signature()
     if not sig:
         return None
@@ -160,6 +186,8 @@ def _hypr_socket(payload: str, timeout: float = 0.6) -> Optional[str]:
 
 
 def hypr_json(cmd: List[str]) -> Any:
+    if _awnix_wm is not None:
+        return _awnix_wm.hypr_json(cmd)
     raw = _hypr_socket("j/" + " ".join(cmd))
     if raw is not None:
         try:
@@ -180,6 +208,9 @@ def hypr_json(cmd: List[str]) -> Any:
 
 
 def hypr_dispatch(action: str, arg: str = "") -> None:
+    if _awnix_wm is not None:
+        _awnix_wm.hypr_dispatch(action, arg)
+        return
     payload = f"dispatch {action} {arg}".strip()
     if _hypr_socket(payload, timeout=0.6) is not None:
         return
@@ -199,6 +230,8 @@ def hypr_dispatch(action: str, arg: str = "") -> None:
 
 
 def _stage_mode_active() -> bool:
+    if _awnix_wm is not None and LAYOUT_STATE_FILE.is_file():
+        return _awnix_wm.load_layout_mode() in ("cascade", "stage")
     try:
         if LAYOUT_STATE_FILE.is_file():
             m = str(json.loads(LAYOUT_STATE_FILE.read_text(encoding="utf-8")).get("mode") or "tile").lower()
@@ -264,6 +297,8 @@ def _norm_addr(addr: Any) -> str:
 
 
 def _load_minimized_homes() -> Dict[str, Dict[str, Any]]:
+    if _awnix_wm is not None and MINIMIZED_HOMES_FILE == (Path.home() / ".local/state/awnix/minimized-homes.json"):
+        return _awnix_wm.load_minimized_homes()
     try:
         if MINIMIZED_HOMES_FILE.is_file():
             raw = json.loads(MINIMIZED_HOMES_FILE.read_text(encoding="utf-8", errors="ignore"))
@@ -276,6 +311,9 @@ def _load_minimized_homes() -> Dict[str, Dict[str, Any]]:
 
 def _release_minimized_home(addr: str) -> None:
     if not addr:
+        return
+    if _awnix_wm is not None:
+        _awnix_wm.release_minimized_home(addr)
         return
     ws_strip = Path.home() / ".local/bin/awnix-window-strip"
     if ws_strip.is_file():
@@ -322,9 +360,7 @@ def build_desktop_cards(
         if not c.get("mapped", True):
             continue
         cls = str(c.get("class") or "")
-        if cls in IGNORED_CLASSES or cls.startswith("com.aitherium.awnix.osd") or _is_desk_chrome_window(c):
-            continue
-        if "__embed_taskbar" in cls.lower() or "__copilot_sidepanel" in cls.lower():
+        if _is_ignored_client(c):
             continue
         ws_obj = c.get("workspace") or {}
         ws_id = int(ws_obj.get("id") or 0)
@@ -826,28 +862,35 @@ def _run_daemon() -> int:
             if card["kind"] == "stage":
                 # NEVER open special:hotbar as a phantom overlay — restore its windows onto a REAL numbered workspace!
                 target_ws = _pick_real_restore_ws(prefer_empty=(len(card.get("windows") or []) >= 2))
-                last_addr = ""
-                for w in (card.get("windows") or []):
-                    addr = str(w.get("address") or "")
-                    if addr:
-                        last_addr = addr
+                wins_to_restore = [w for w in (card.get("windows") or []) if str(w.get("address") or "")]
+                last_addr = str(wins_to_restore[-1].get("address") or "") if wins_to_restore else ""
+                if _awnix_wm is not None and wins_to_restore:
+                    for w in wins_to_restore:
+                        addr = str(w.get("address") or "")
+                        _awnix_wm.restore_window(addr, target_ws=target_ws, focus=(addr == last_addr))
+                else:
+                    for w in wins_to_restore:
+                        addr = str(w.get("address") or "")
                         hypr_dispatch("movetoworkspacesilent", f"{target_ws},address:{addr}")
                         _release_minimized_home(addr)
-                hypr_dispatch("workspace", str(target_ws))
-                if last_addr:
-                    hypr_dispatch("focuswindow", f"address:{last_addr}")
+                    hypr_dispatch("workspace", str(target_ws))
+                    if last_addr:
+                        hypr_dispatch("focuswindow", f"address:{last_addr}")
             else:
                 target_ws = int(card["id"])
-                min_wins = [w for w in (card.get("windows") or []) if w.get("minimized")]
+                min_wins = [w for w in (card.get("windows") or []) if w.get("minimized") and str(w.get("address") or "")]
                 all_minimized = bool(min_wins) and len(min_wins) == len(card.get("windows") or [])
-                last_addr = ""
+                last_addr = str(min_wins[-1].get("address") or "") if min_wins else ""
                 if all_minimized:
+                    if _awnix_wm is not None:
+                        for w in min_wins:
+                            addr = str(w.get("address") or "")
+                            _awnix_wm.restore_window(addr, target_ws=target_ws, focus=(addr == last_addr))
+                        return
                     for w in min_wins:
                         addr = str(w.get("address") or "")
-                        if addr:
-                            last_addr = addr
-                            hypr_dispatch("movetoworkspacesilent", f"{target_ws},address:{addr}")
-                            _release_minimized_home(addr)
+                        hypr_dispatch("movetoworkspacesilent", f"{target_ws},address:{addr}")
+                        _release_minimized_home(addr)
                 hypr_dispatch("workspace", str(target_ws))
                 if last_addr:
                     hypr_dispatch("focuswindow", f"address:{last_addr}")
@@ -858,30 +901,48 @@ def _run_daemon() -> int:
             if card["kind"] == "stage":
                 target_ws = _pick_real_restore_ws(prefer_empty=False)
                 if addr:
+                    if _awnix_wm is not None:
+                        _awnix_wm.restore_window(addr, target_ws=target_ws, focus=True)
+                    else:
+                        hypr_dispatch("movetoworkspacesilent", f"{target_ws},address:{addr}")
+                        hypr_dispatch("workspace", str(target_ws))
+                        hypr_dispatch("focuswindow", f"address:{addr}")
+                        _release_minimized_home(addr)
+                return
+            target_ws = int(card["id"])
+            if w.get("minimized") and addr:
+                if _awnix_wm is not None:
+                    _awnix_wm.restore_window(addr, target_ws=target_ws, focus=True)
+                else:
                     hypr_dispatch("movetoworkspacesilent", f"{target_ws},address:{addr}")
                     hypr_dispatch("workspace", str(target_ws))
                     hypr_dispatch("focuswindow", f"address:{addr}")
                     _release_minimized_home(addr)
                 return
-            target_ws = int(card["id"])
-            if w.get("minimized") and addr:
-                hypr_dispatch("movetoworkspacesilent", f"{target_ws},address:{addr}")
-                hypr_dispatch("workspace", str(target_ws))
-                hypr_dispatch("focuswindow", f"address:{addr}")
-                _release_minimized_home(addr)
-                return
-            hypr_dispatch("workspace", str(target_ws))
             if w.get("staged") and addr:
+                hypr_dispatch("workspace", str(target_ws))
                 if not _stage_ipc({"cmd": "promote", "addr": addr}):
-                    hypr_dispatch("movetoworkspacesilent", f"{target_ws},address:{addr}")
-                    hypr_dispatch("focuswindow", f"address:{addr}")
+                    if _awnix_wm is not None:
+                        _awnix_wm.restore_window(addr, target_ws=target_ws, focus=True)
+                    else:
+                        hypr_dispatch("movetoworkspacesilent", f"{target_ws},address:{addr}")
+                        hypr_dispatch("focuswindow", f"address:{addr}")
             elif addr:
-                hypr_dispatch("focuswindow", f"address:{addr}")
+                if _awnix_wm is not None:
+                    _awnix_wm.focus_or_raise(addr, switch_to_window_ws=True)
+                else:
+                    hypr_dispatch("workspace", str(target_ws))
+                    hypr_dispatch("focuswindow", f"address:{addr}")
+            else:
+                hypr_dispatch("workspace", str(target_ws))
 
         def _close_window(addr: str) -> None:
             if not addr:
                 return
-            hypr_dispatch("closewindow", f"address:{addr}")
+            if _awnix_wm is not None:
+                _awnix_wm.close_window(addr)
+            else:
+                hypr_dispatch("closewindow", f"address:{addr}")
             GLib.timeout_add(90, lambda: (_rebuild_cards(), False)[1])
 
         def _toggle_stage() -> None:
