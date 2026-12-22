@@ -3,8 +3,9 @@
 
 Verbs:
   awnix-ext init <id> [--name N] [--runtime web-host|gtk4|binary] [--out-dir DIR] [--json]
-  awnix-ext register <manifest.json> [--no-verify] [--live-smoke] [--no-reload] [--json]
-  awnix-ext verify <id> [--live-smoke] [--json]
+  awnix-ext register <manifest.json> [--no-verify] [--live-smoke] [--require-signed] [--no-reload] [--json]
+  awnix-ext verify <id> [--live-smoke] [--require-signed] [--json]
+  awnix-ext sign <id> [--key-path PATH] [--signer NAME] [--json]
   awnix-ext remove <id> [--no-reload] [--json]
   awnix-ext list [--user-only] [--json]
   awnix-ext inspect <id> [--json]
@@ -60,6 +61,7 @@ def _cmd_register(args: argparse.Namespace) -> int:
         Path(args.manifest),
         verify=not args.no_verify,
         live_wm_smoke=bool(args.live_smoke),
+        require_signed=bool(args.require_signed),
         reload_hypr=not args.no_reload,
     )
     if args.json:
@@ -75,6 +77,25 @@ def _cmd_register(args: argparse.Namespace) -> int:
     return 0 if res["ok"] else 1
 
 
+def _cmd_sign(args: argparse.Namespace) -> int:
+    res = ext_reg.sign_extension(
+        args.id,
+        key_path=args.key_path,
+        signer=args.signer or "",
+    )
+    if args.json:
+        _print_json(res)
+    else:
+        if res["ok"]:
+            print(f"Signed extension '{res['id']}' -> {res['sig_path']}")
+            prov = res.get("provenance") or {}
+            if prov.get("key_id"):
+                print(f"  Key ID: {prov['key_id']}")
+        else:
+            print(f"error: {res.get('error')}", file=sys.stderr)
+    return 0 if res["ok"] else 1
+
+
 def _cmd_verify(args: argparse.Namespace) -> int:
     manifest = ext_reg.get_extension(args.id)
     if manifest is None:
@@ -85,9 +106,13 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             print(f"error: {err['error']}", file=sys.stderr)
         return 1
 
+    user_mf = ext_reg.extension_manifest_path(args.id)
+    mf_path = user_mf if user_mf.is_file() else (ext_reg.default_bundled_dir() / f"{args.id}.extension.json")
+    sig_res = ext_reg.verify_extension_signature(mf_path, require_signed=bool(args.require_signed))
+
     pf = ext_reg.preflight_extension(manifest)
     smoke = None
-    overall_ok = bool(pf["ok"])
+    overall_ok = bool(pf["ok"]) and bool(sig_res["ok"])
     if overall_ok and args.live_smoke:
         smoke = ext_reg._run_live_wm_smoke(args.id)
         overall_ok = bool(smoke.get("ok"))
@@ -96,6 +121,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         "ok": overall_ok,
         "id": args.id,
         "preflight": pf,
+        "signature": sig_res,
         "live_wm_smoke": smoke,
     }
     if args.json:
@@ -103,6 +129,9 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     else:
         status = "PASS" if overall_ok else "FAIL"
         print(f"[{status}] {args.id}")
+        sig_mark = "OK" if sig_res["ok"] else "ERR"
+        sig_detail = sig_res.get("error") or sig_res.get("detail") or sig_res.get("status", "ok")
+        print(f"  [{sig_mark}] signature ({sig_res.get('status', 'unknown')}): {sig_detail}")
         for chk in pf.get("checks", []):
             mark = "OK" if chk["ok"] else "ERR"
             print(f"  [{mark}] {chk['kind']} {chk['target']}: {chk['detail']}")
@@ -342,13 +371,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_reg.add_argument("manifest", help="Path to extension.json")
     p_reg.add_argument("--no-verify", action="store_true", help="Skip preflight requires/smoke_cmd verification")
     p_reg.add_argument("--live-smoke", action="store_true", help="Run live WM smoke gate via awnix-doctor")
+    p_reg.add_argument("--require-signed", action="store_true", help="Fail closed unless extension carries a valid awseal signature")
     p_reg.add_argument("--no-reload", action="store_true", help="Skip Hyprland reload after compilation")
     p_reg.add_argument("--json", action="store_true")
 
     p_ver = sub.add_parser("verify", help="Verify an installed/bundled extension")
     p_ver.add_argument("id")
     p_ver.add_argument("--live-smoke", action="store_true")
+    p_ver.add_argument("--require-signed", action="store_true", help="Fail closed unless extension carries a valid awseal signature")
     p_ver.add_argument("--json", action="store_true")
+
+    p_sgn = sub.add_parser("sign", help="Sign a registered extension directory with awseal Ed25519 provenance")
+    p_sgn.add_argument("id")
+    p_sgn.add_argument("--key-path", default=None, help="Optional path to Ed25519 signing key")
+    p_sgn.add_argument("--signer", default="", help="Optional signer identifier")
+    p_sgn.add_argument("--json", action="store_true")
 
     p_rem = sub.add_parser("remove", help="Unregister an extension and recompile Hyprland rules")
     p_rem.add_argument("id")
@@ -386,6 +423,7 @@ def main(argv: Sequence[str]) -> int:
         "init": _cmd_init,
         "register": _cmd_register,
         "verify": _cmd_verify,
+        "sign": _cmd_sign,
         "remove": _cmd_remove,
         "list": _cmd_list,
         "inspect": _cmd_inspect,
