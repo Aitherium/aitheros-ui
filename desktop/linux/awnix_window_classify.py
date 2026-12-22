@@ -14,6 +14,7 @@ from typing import Any, Mapping, Optional
 
 DESK_CHROME_TITLES = frozenset({
     "",
+    "aither",
     "aitheros",
     "aitheros overlay",
     "aitheros orb",
@@ -21,6 +22,17 @@ DESK_CHROME_TITLES = frozenset({
     "aitheros toast",
     "aitheros osd",
     "aither desk",
+    "aither spirit",
+    "aither spirit trail",
+    "aither nudge",
+    "aither swarm",
+    "needs you",
+    "ask aither",
+    "aither quick menu",
+    "aither command",
+    "aither pinned fairy",
+    "aither taskbar",
+    "aither taskbar · open",
     "desk",
 })
 
@@ -37,7 +49,6 @@ DESK_USER_APP_MARKERS = (
     "console",
     "strata",
     "mission control",
-    "aitheros online",
     "notebooks",
     "boards",
     "localai",
@@ -78,7 +89,11 @@ def is_desk_chrome_window(
     if any(marker in hay for marker in DESK_USER_APP_MARKERS):
         return False
 
-    if title in DESK_CHROME_TITLES:
+    for t in (title, init_title):
+        if t and ("aitheros online" in t or t.startswith("aitheros — ")):
+            return True
+
+    if title in DESK_CHROME_TITLES and (init_title in DESK_CHROME_TITLES or not init_title):
         return True
 
     if isinstance(client, Mapping):
