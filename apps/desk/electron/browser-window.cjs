@@ -1877,7 +1877,13 @@ function syncAllCosmetics() {
 let vaultImpl = null;
 function passwordsMod() { return require("./browser-passwords.cjs"); }
 function getVault() {
-  if (!vaultImpl) vaultImpl = passwordsMod().createVault({ file: userDataPath("browser-passwords.json"), safeStorage: electron().safeStorage });
+  if (!vaultImpl) {
+    const pm = passwordsMod();
+    const storage = typeof pm.createSovereignSafeStorage === "function"
+      ? pm.createSovereignSafeStorage(electron().safeStorage, userDataPath("browser-vault.key"))
+      : electron().safeStorage;
+    vaultImpl = pm.createVault({ file: userDataPath("browser-passwords.json"), safeStorage: storage });
+  }
   return vaultImpl;
 }
 

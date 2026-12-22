@@ -10914,7 +10914,9 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
           proton,
           awfind: {
             ok: true,
-            url: searchClient.resolveSearchUrl(),
+            url: typeof searchClient.resolveSearchUrl === "function"
+              ? searchClient.resolveSearchUrl()
+              : (searchClient.DEFAULT_SEARCH_URL || "http://127.0.0.1:8114"),
           },
           awdecide: {
             ok: true,

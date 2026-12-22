@@ -64,7 +64,7 @@ function probeTcp(host, port, timeoutMs = 600) {
   });
 }
 
-function probeAitherMail(baseUrl = "https://127.0.0.1:8205", timeoutMs = 1200) {
+function probeAitherMailOnce(baseUrl, timeoutMs = 1200) {
   return new Promise((resolve) => {
     let parsed;
     try { parsed = new URL(`${String(baseUrl).replace(/\/+$/, "")}/health`); } catch {
@@ -84,13 +84,14 @@ function probeAitherMail(baseUrl = "https://127.0.0.1:8205", timeoutMs = 1200) {
           const data = JSON.parse(body || "{}");
           resolve({
             ok: res.statusCode >= 200 && res.statusCode < 300,
+            url: `${parsed.protocol}//${parsed.host}`,
             status: res.statusCode,
             service: data.service || "Mail",
             healthy: data.status === "healthy" || (res.statusCode >= 200 && res.statusCode < 300),
             uptimeSeconds: Number(data.uptime_seconds || 0),
           });
         } catch {
-          resolve({ ok: res.statusCode >= 200 && res.statusCode < 300, status: res.statusCode });
+          resolve({ ok: res.statusCode >= 200 && res.statusCode < 300, url: `${parsed.protocol}//${parsed.host}`, status: res.statusCode });
         }
       });
     });
@@ -98,6 +99,16 @@ function probeAitherMail(baseUrl = "https://127.0.0.1:8205", timeoutMs = 1200) {
     req.on("error", (err) => resolve({ ok: false, error: err && err.message ? err.message : String(err) }));
     req.end();
   });
+}
+
+async function probeAitherMail(baseUrl = "https://127.0.0.1:8205", timeoutMs = 1200) {
+  const first = await probeAitherMailOnce(baseUrl, timeoutMs);
+  if (first.ok) return first;
+  if (/^https:\/\//i.test(String(baseUrl)) && /EPROTO|WRONG_VERSION_NUMBER|ECONNRESET/i.test(String(first.error || ""))) {
+    const httpFallback = await probeAitherMailOnce(String(baseUrl).replace(/^https:\/\//i, "http://"), timeoutMs);
+    if (httpFallback.ok) return httpFallback;
+  }
+  return first;
 }
 
 function runExec(bin, args, { execFileImpl = childProcess.execFile, timeoutMs = 5000, env = process.env } = {}) {
