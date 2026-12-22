@@ -12,6 +12,7 @@
 #   awnix-voice status [--waybar]   show ready / listening / thinking / speaking state
 set -u
 
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}/awnix-voice"
 PID_FILE="$RUNTIME_DIR/rec.pid"
 WATCH_PID_FILE="$RUNTIME_DIR/vad.pid"
@@ -936,16 +937,48 @@ run_os_action() {
                 hypr_exec "wofi --show drun" && echo "Opened app launcher." && return 0
             fi ;;
         *"close window"*|*"close this"*|*"kill window"*|*"close app"*)
-            if command -v hyprctl >/dev/null 2>&1; then
-                hyprctl dispatch killactive >/dev/null 2>&1 && echo "Closed active window." && return 0
+            py=$(voice_python)
+            if "$py" - "$SCRIPT_DIR" <<'PY' >/dev/null 2>&1
+import pathlib, sys
+script_dir = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(".")
+for d in (script_dir, pathlib.Path.home() / ".local" / "bin"):
+    s = str(d)
+    if d.is_dir() and s not in sys.path:
+        sys.path.insert(0, s)
+import awnix_wm as wm
+aw = wm.hypr_json(["activewindow"]) or {}
+addr = str(aw.get("address") or "").strip() if isinstance(aw, dict) else ""
+if not addr:
+    raise SystemExit(1)
+res = wm.close_window(addr, client=aw)
+raise SystemExit(0 if res.get("closed") else 1)
+PY
+            then
+                echo "Closed active window." && return 0
             fi ;;
         *"fullscreen"*|*"maximize"*|*"full screen"*)
             if command -v hyprctl >/dev/null 2>&1; then
                 hyprctl dispatch fullscreen 0 >/dev/null 2>&1 && echo "Toggled fullscreen." && return 0
             fi ;;
         *"float window"*|*"toggle float"*|*"tile window"*|*"floating"*)
-            if command -v hyprctl >/dev/null 2>&1; then
-                hyprctl dispatch togglefloating >/dev/null 2>&1 && echo "Toggled floating window." && return 0
+            py=$(voice_python)
+            if "$py" - "$SCRIPT_DIR" <<'PY' >/dev/null 2>&1
+import pathlib, sys
+script_dir = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(".")
+for d in (script_dir, pathlib.Path.home() / ".local" / "bin"):
+    s = str(d)
+    if d.is_dir() and s not in sys.path:
+        sys.path.insert(0, s)
+import awnix_wm as wm
+aw = wm.hypr_json(["activewindow"]) or {}
+if not isinstance(aw, dict) or not aw.get("address"):
+    raise SystemExit(1)
+if wm.is_special_workspace(aw) or not wm.classify_window(aw).get("manageable"):
+    raise SystemExit(1)
+raise SystemExit(0 if wm.hypr_dispatch("togglefloating") else 1)
+PY
+            then
+                echo "Toggled floating window." && return 0
             fi ;;
         *"next window"*|*"switch window"*|*"focus next"*)
             if command -v hyprctl >/dev/null 2>&1; then
@@ -1234,20 +1267,31 @@ button.v-primary {
         )
 
         def _minimize(_b=None) -> None:
-            if shutil.which("hyprctl") and os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
-                res = subprocess.run(
-                    [
-                        "hyprctl",
-                        "dispatch",
-                        "movetoworkspacesilent",
-                        "special:minimized,class:^(com\\.aitherium\\.awnix\\.voice|awnix-voice|awnix-voice-card)$",
-                    ],
-                    check=False,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                if res.returncode == 0:
-                    return
+            try:
+                _cands = [pathlib.Path.home() / ".local" / "bin"]
+                _sd = os.environ.get("AWNIX_SCRIPT_DIR")
+                if _sd:
+                    _cands.insert(0, pathlib.Path(_sd))
+                for _d in _cands:
+                    _s = str(_d)
+                    if _d.is_dir() and _s not in sys.path:
+                        sys.path.insert(0, _s)
+                import awnix_wm as _wm  # type: ignore
+
+                _voice_classes = {"com.aitherium.awnix.voice", "awnix-voice", "awnix-voice-card"}
+                for _c in _wm.list_clients():
+                    _cls = str(_c.get("class") or _c.get("initialClass") or "").strip().lower()
+                    _addr = str(_c.get("address") or "").strip()
+                    if _cls in _voice_classes and _addr:
+                        _res = _wm.minimize_window(
+                            _addr,
+                            use_hotbar_ipc=False,
+                            target_special="special:minimized",
+                        )
+                        if _res.get("ok"):
+                            return
+            except Exception:
+                pass
             win.minimize()
 
         min_btn = Gtk.Button(label="—")
@@ -1387,7 +1431,7 @@ show_voice_card() {
         [ -n "$old_pid" ] && kill "$old_pid" >/dev/null 2>&1 || true
     fi
     py=$(command -v python3 || voice_python)
-    nohup "$py" "$card_py" "$kind" "$tr_file" "$rp_file" "$TTS_PID_FILE" </dev/null >/dev/null 2>&1 &
+    AWNIX_SCRIPT_DIR="$SCRIPT_DIR" nohup "$py" "$card_py" "$kind" "$tr_file" "$rp_file" "$TTS_PID_FILE" </dev/null >/dev/null 2>&1 &
     echo "$!" > "$dpid_file"
 }
 

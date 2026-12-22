@@ -61,6 +61,15 @@ try:
 except OSError:
     pass
 
+for _wm_dir in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
+    _wm_s = str(_wm_dir)
+    if _wm_dir.is_dir() and _wm_s not in sys.path:
+        sys.path.insert(0, _wm_s)
+try:
+    import awnix_wm as _awnix_wm
+except Exception:
+    _awnix_wm = None
+
 DEFAULT_LOCAL_PORT = int(os.environ.get("UPRIZE_LOCAL_PORT", "47940"))
 LOCAL_WEB_DIR_NAME = "uprizeos-web"
 GITHUB_PAGES_UPRIZE_URL = "https://uprize.aitherium.com/"
@@ -378,7 +387,7 @@ def resolve_bridge_action(
     if act == "window.focus":
         addr = str(p.get("address") or "").strip()
         if _HEX_ADDR_RE.match(addr):
-            return ["hyprctl", "dispatch", "focuswindow", f"address:{addr}"]
+            return [sys.executable, str(Path(__file__).resolve()), "--wm-focus", addr]
         return None
 
     if act == "a2ui.spawn":
@@ -683,11 +692,14 @@ def collect_os_snapshot() -> Dict[str, Any]:
     active_ws = 1
     active_app = ""
     try:
-        ws_raw = subprocess.check_output(["hyprctl", "workspaces", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=0.6)
-        aws_raw = subprocess.check_output(["hyprctl", "activeworkspace", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=0.6)
-        aws_obj = json.loads(aws_raw or "{}")
-        active_ws = int(aws_obj.get("id") or 1)
-        for ws in sorted(json.loads(ws_raw or "[]"), key=lambda x: int(x.get("id") or 0)):
+        ws_list = _awnix_wm.hypr_json(["workspaces"]) if _awnix_wm is not None else json.loads(
+            subprocess.check_output(["hyprctl", "workspaces", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=0.6) or "[]"
+        )
+        aws_obj = _awnix_wm.hypr_json(["activeworkspace"]) if _awnix_wm is not None else json.loads(
+            subprocess.check_output(["hyprctl", "activeworkspace", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=0.6) or "{}"
+        )
+        active_ws = int((aws_obj or {}).get("id") or 1)
+        for ws in sorted((ws_list or []), key=lambda x: int(x.get("id") or 0)):
             wid = int(ws.get("id") or 0)
             if wid > 0:
                 workspaces.append({
@@ -699,16 +711,22 @@ def collect_os_snapshot() -> Dict[str, Any]:
     except (OSError, subprocess.SubprocessError, ValueError):
         pass
     try:
-        cl_raw = subprocess.check_output(["hyprctl", "clients", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=0.6)
-        aw_raw = subprocess.check_output(["hyprctl", "activewindow", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=0.6)
-        aw_obj = json.loads(aw_raw or "{}")
-        active_addr = str(aw_obj.get("address") or "")
-        active_app = str(aw_obj.get("class") or "")
-        for cl in json.loads(cl_raw or "[]"):
+        clients_list = _awnix_wm.list_clients() if _awnix_wm is not None else json.loads(
+            subprocess.check_output(["hyprctl", "clients", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=0.6) or "[]"
+        )
+        aw_obj = _awnix_wm.hypr_json(["activewindow"]) if _awnix_wm is not None else json.loads(
+            subprocess.check_output(["hyprctl", "activewindow", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=0.6) or "{}"
+        )
+        active_addr = str((aw_obj or {}).get("address") or "")
+        active_app = str((aw_obj or {}).get("class") or "")
+        for cl in (clients_list or []):
             if not cl.get("mapped"):
                 continue
             cls = str(cl.get("class") or "")
-            if cls.lower() in ("desk", "waybar"):
+            if _awnix_wm is not None:
+                if not _awnix_wm.classify_window(cl).get("manageable"):
+                    continue
+            elif cls.lower() in ("desk", "waybar"):
                 continue
             addr = str(cl.get("address") or "")
             windows.append({
@@ -875,6 +893,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--check-runtime",
         action="store_true",
         help="Verify GTK4 + Gtk4LayerShell (+ optional WebKit 6.0) availability and exit",
+    )
+    ap.add_argument(
+        "--wm-focus",
+        default="",
+        help="Focus/restore a Hyprland window address via canonical awnix_wm kernel and exit",
     )
     ap.add_argument(
         "--self-test",
@@ -4426,8 +4449,20 @@ def _self_test_platform_bridge() -> Dict[str, Any]:
             pass
 
 
+def focus_window_via_wm(addr: str) -> Dict[str, Any]:
+    clean = str(addr or "").strip()
+    if not _HEX_ADDR_RE.match(clean):
+        return {"ok": False, "error": "invalid_address"}
+    if _awnix_wm is not None:
+        return _awnix_wm.focus_or_raise(clean, switch_to_window_ws=True)
+    return {"ok": False, "error": "awnix_wm_unavailable"}
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
+    if getattr(args, "wm_focus", ""):
+        res = focus_window_via_wm(args.wm_focus)
+        return 0 if res.get("ok") else 1
     if getattr(args, "self_test", False):
         return run_self_test()
     if args.scene:

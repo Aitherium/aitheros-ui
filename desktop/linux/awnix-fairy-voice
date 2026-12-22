@@ -47,6 +47,15 @@ import wave
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
+for _wm_dir in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
+    _wm_s = str(_wm_dir)
+    if _wm_dir.is_dir() and _wm_s not in sys.path:
+        sys.path.insert(0, _wm_s)
+try:
+    import awnix_wm as _awnix_wm
+except Exception:
+    _awnix_wm = None
+
 STT_URL = f"http://127.0.0.1:{os.environ.get('AWNIX_STT_PORT', '10004')}/v1/audio/transcriptions"
 DESK_BASE = os.environ.get("AWDESK_URL", "http://127.0.0.1:47931").rstrip("/")
 DESK_DECISIONS_URL = f"{DESK_BASE}/decisions"
@@ -3683,6 +3692,8 @@ def _hyprctl(*args: str, timeout: float = 1.5) -> str:
 
 
 def _hypr_clients() -> List[Dict[str, Any]]:
+    if _awnix_wm is not None:
+        return _awnix_wm.list_clients()
     try:
         raw = _hyprctl("clients", "-j", timeout=1.5)
         data = json.loads(raw or "[]")
@@ -3691,12 +3702,25 @@ def _hypr_clients() -> List[Dict[str, Any]]:
         return []
 
 
+def _focus_window_via_wm(addr: str) -> None:
+    clean = str(addr or "").strip()
+    if not clean:
+        return
+    if _awnix_wm is not None:
+        _awnix_wm.focus_or_raise(clean, switch_to_window_ws=True)
+        return
+    _hyprctl("dispatch", "focuswindow", f"address:{clean}")
+
+
 def _hypr_windows_summary(limit: int = 8) -> str:
     out: List[str] = []
     for c in _hypr_clients():
         cls = str(c.get("class") or "")
         title = str(c.get("title") or "")
-        if cls.lower() == "desk":
+        if _awnix_wm is not None:
+            if not _awnix_wm.classify_window(c).get("manageable"):
+                continue
+        elif cls.lower() == "desk":
             continue
         out.append(f"{cls}: {title[:42]}")
         if len(out) >= limit:
@@ -3715,7 +3739,10 @@ def _match_hypr_window(target: str, clients: Optional[List[Dict[str, Any]]] = No
     for c in items:
         cls = str(c.get("class") or "").lower()
         title = str(c.get("title") or "").lower()
-        if cls == "desk":
+        if _awnix_wm is not None:
+            if not _awnix_wm.classify_window(c).get("manageable"):
+                continue
+        elif cls == "desk":
             continue
         score = 0
         if t in cls:
@@ -3789,7 +3816,7 @@ def _inject_prompt_to_window(text: str, target_addr: str = "", *, submit: bool =
 
     target = f"address:{target_addr}" if target_addr else "activewindow"
     if target_addr:
-        _hyprctl("dispatch", "focuswindow", target)
+        _focus_window_via_wm(target_addr)
         time.sleep(0.08)
     _hyprctl("dispatch", "sendshortcut", f"CTRL, V, {target}")
     if submit:
@@ -3839,7 +3866,7 @@ def _execute_voice_desktop_intent(intent: Dict[str, Any]) -> Tuple[bool, str]:
         target = str(intent.get("target") or "")
         win = _match_hypr_window(target)
         if win and win.get("address"):
-            _hyprctl("dispatch", "focuswindow", f"address:{win['address']}")
+            _focus_window_via_wm(str(win["address"]))
             return True, f"Switched to {win.get('title') or target}."
         return False, f"I didn't see an open {target} window."
 
@@ -3851,7 +3878,7 @@ def _execute_voice_desktop_intent(intent: Dict[str, Any]) -> Tuple[bool, str]:
             win = _match_hypr_window(session)
         addr = str((win or {}).get("address") or "")
         if addr:
-            _hyprctl("dispatch", "focuswindow", f"address:{addr}")
+            _focus_window_via_wm(addr)
             time.sleep(0.12)
         tab_title = _cdp_activate_tab(session) if session else None
         prompt_txt = str(intent.get("prompt") or "")
@@ -5514,14 +5541,26 @@ def _surface_visual_fairy_bubble(
         pass
     # Also raise any Desk avatar / nudge window to top so the fairy stays visually present!
     try:
-        out = subprocess.check_output(["hyprctl", "clients", "-j"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=1.0)
-        for c in json.loads(out or "[]"):
-            if str(c.get("class") or "").lower() == "desk" and "nudge" in str(c.get("title") or "").lower() and c.get("address"):
-                subprocess.Popen(
-                    ["hyprctl", "dispatch", "alterzorder", f"top,address:{c['address']}"],
-                    env=env,
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                )
+        clients = _awnix_wm.list_clients() if _awnix_wm is not None else json.loads(
+            subprocess.check_output(["hyprctl", "clients", "-j"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=1.0) or "[]"
+        )
+        raise_cmds = [
+            f"dispatch alterzorder top,address:{c['address']}"
+            for c in clients
+            if str(c.get("class") or "").lower() == "desk"
+            and "nudge" in str(c.get("title") or "").lower()
+            and c.get("address")
+        ]
+        if raise_cmds:
+            if _awnix_wm is not None:
+                _awnix_wm.hypr_batch(raise_cmds)
+            else:
+                for cmd in raise_cmds:
+                    subprocess.Popen(
+                        ["hyprctl", "--batch", cmd],
+                        env=env,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
     except Exception:
         pass
 

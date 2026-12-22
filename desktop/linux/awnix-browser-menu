@@ -24,6 +24,15 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+for _wm_dir in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
+    _wm_s = str(_wm_dir)
+    if _wm_dir.is_dir() and _wm_s not in sys.path:
+        sys.path.insert(0, _wm_s)
+try:
+    import awnix_wm as _awnix_wm
+except Exception:
+    _awnix_wm = None
+
 RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
 PID_FILE = RUNTIME_DIR / "awnix-browser-menu.pid"
 
@@ -68,7 +77,7 @@ MENU_SECTIONS: List[Tuple[str, List[Dict[str, str]]]] = [
 
 
 def _hypr_env() -> Dict[str, str]:
-    env = dict(os.environ)
+    env = _awnix_wm.hypr_env() if _awnix_wm is not None else dict(os.environ)
     if "HYPRLAND_INSTANCE_SIGNATURE" not in env:
         rt = Path(env.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "hypr"
         if rt.is_dir():
@@ -84,6 +93,8 @@ def _hypr_env() -> Dict[str, str]:
 
 
 def hypr_json(cmd: List[str]) -> Any:
+    if _awnix_wm is not None:
+        return _awnix_wm.hypr_json(cmd)
     try:
         out = subprocess.check_output(
             ["hyprctl", *cmd, "-j"],
@@ -98,6 +109,9 @@ def hypr_json(cmd: List[str]) -> Any:
 
 
 def hypr_dispatch(action: str, arg: str = "") -> None:
+    if _awnix_wm is not None:
+        _awnix_wm.hypr_dispatch(action, arg)
+        return
     cmd = ["hyprctl", "dispatch", action]
     if arg:
         cmd.append(arg)
@@ -111,6 +125,16 @@ def hypr_dispatch(action: str, arg: str = "") -> None:
         )
     except Exception:
         pass
+
+
+def focus_window_addr(addr: str) -> None:
+    clean = str(addr or "").strip()
+    if not clean:
+        return
+    if _awnix_wm is not None:
+        _awnix_wm.focus_or_raise(clean)
+        return
+    hypr_dispatch("focuswindow", f"address:{clean}")
 
 
 def is_browser_class(cls: str) -> bool:
@@ -292,7 +316,7 @@ def execute_menu_item(item: Dict[str, str], active_win: Optional[Dict[str, Any]]
 
     if kind == "shortcut":
         if addr:
-            hypr_dispatch("focuswindow", f"address:{addr}")
+            focus_window_addr(addr)
             hypr_dispatch("sendshortcut", f"{arg}, address:{addr}")
         else:
             hypr_dispatch("sendshortcut", f"{arg},")
@@ -324,7 +348,7 @@ def execute_menu_item(item: Dict[str, str], active_win: Optional[Dict[str, Any]]
             _osd("⎘ Copied Page URL", url[:90])
         elif addr:
             # Fallback: send Ctrl+L then Ctrl+C to active browser window
-            hypr_dispatch("focuswindow", f"address:{addr}")
+            focus_window_addr(addr)
             hypr_dispatch("sendshortcut", f"CTRL, L, address:{addr}")
             hypr_dispatch("sendshortcut", f"CTRL, C, address:{addr}")
             _osd("⎘ Copy URL Sent", "Focused address bar & copied")

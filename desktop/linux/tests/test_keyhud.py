@@ -95,12 +95,20 @@ def test_keyhud_execute_and_cli_json_and_selftest(capsys):
         cmd = popen_mock.call_args[0][0]
         assert "$HOME" not in cmd[2]
 
-    with mock.patch("subprocess.run") as run_mock:
-        run_mock.return_value = mock.Mock(returncode=0)
+    assert kh._awnix_wm is not None
+    with mock.patch.object(kh._awnix_wm, "hypr_dispatch", return_value=True) as disp_mock:
         ok2 = kh.execute_binding({"dispatcher": "workspace", "arg": "2"})
         assert ok2 is True
-        run_mock.assert_called_once()
-        assert run_mock.call_args[0][0] == ["hyprctl", "dispatch", "workspace", "2"]
+        disp_mock.assert_called_once_with("workspace", "2")
+
+    with mock.patch.object(
+        kh._awnix_wm,
+        "hypr_json",
+        return_value={"address": "0xsp9", "workspace": {"id": -66, "name": "special:hotbar"}},
+    ), mock.patch.object(kh._awnix_wm, "hypr_dispatch", return_value=True) as disp_mock2:
+        # Must NEVER dispatch settiled onto a window parked in special:*
+        assert kh.execute_binding({"dispatcher": "settiled", "arg": ""}) is False
+        disp_mock2.assert_not_called()
 
     res = subprocess.run([sys.executable, str(KEYHUD_BIN), "--self-test"], capture_output=True, text=True, check=True)
     assert json.loads(res.stdout)["ok"] is True

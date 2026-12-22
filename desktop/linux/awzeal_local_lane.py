@@ -378,7 +378,7 @@ def build_serve_cmd(lane_id: Optional[str] = None) -> List[str]:
         return cmd
 
     serve_py = pathlib.Path(
-        os.environ.get("AWNIX_AWZEAL_SERVE_PY") or "/home/wzns/dev/awzeal-core-swarm/python/awzeal_serve.py"
+        os.environ.get("AWNIX_AWZEAL_SERVE_PY") or str(home / "dev/awzeal-core-swarm/python/awzeal_serve.py")
     )
     if not serve_py.is_file():
         serve_py = dyn_dir / "awzeal_serve.py"
@@ -387,7 +387,7 @@ def build_serve_cmd(lane_id: Optional[str] = None) -> List[str]:
             str(p)
             for p in (
                 home / ".local/lib/awzeal/libawzeal_bonsai.so",
-                pathlib.Path("/home/wzns/dev/awzeal-core-swarm/build/libawzeal_bonsai.so"),
+                home / "dev/awzeal-core-swarm/build/libawzeal_bonsai.so",
                 pathlib.Path("/opt/awzeal/out-bonsai/libawzeal_bonsai.so"),
             )
             if p.is_file()

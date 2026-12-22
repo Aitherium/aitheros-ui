@@ -49,12 +49,27 @@ if [ -n "$VIEW" ]; then
     exit 0
 fi
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 if [ "$FORCE_NEW" -eq 0 ] && command -v hyprctl >/dev/null 2>&1; then
-    RECALL_CMD="$(hyprctl clients -j 2>/dev/null | python3 -c '
-import json, subprocess, sys
+    RECALL_STATUS="$(python3 - "$SCRIPT_DIR" <<'PY' 2>/dev/null || true
+import json, pathlib, subprocess, sys
+
+script_dir = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(".")
+for _wm_dir in (script_dir, pathlib.Path.home() / ".local" / "bin"):
+    _wm_s = str(_wm_dir)
+    if _wm_dir.is_dir() and _wm_s not in sys.path:
+        sys.path.insert(0, _wm_s)
 try:
-    cs = json.load(sys.stdin)
+    import awnix_wm as _awnix_wm
 except Exception:
+    _awnix_wm = None
+
+try:
+    cs = json.loads(subprocess.check_output(["hyprctl", "clients", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=1.2) or "[]")
+except Exception:
+    cs = []
+if not isinstance(cs, list):
     cs = []
 try:
     aw = json.loads(subprocess.check_output(["hyprctl", "activeworkspace", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=1.0) or "{}")
@@ -63,27 +78,61 @@ except Exception:
     active_ws = 1
 if active_ws <= 0:
     active_ws = 1
+
+
+def _cli_batch(cmds):
+    clean = [str(c).strip() for c in cmds if str(c or "").strip()]
+    if not clean:
+        return True
+    res = subprocess.run(
+        ["hyprctl", "--batch", " ; ".join(clean)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    return res.returncode == 0
+
+
 for c in cs:
+    if not isinstance(c, dict):
+        continue
+    if _awnix_wm is not None:
+        info = _awnix_wm.classify_window(c)
+        if info.get("role") in ("panel", "chrome"):
+            continue
     cls = str(c.get("class") or "").lower()
     title = str(c.get("title") or "").lower()
     # Match root Command Center ONLY (not /chat, /copilot, /decisions, /brain, /calendar, /tasks)
     is_root_cls = cls in ("chrome-127.0.0.1__-default", "awnix-app-127-0-0-1-9446")
     is_root_title = ("command center" in title or "mission control" in title) and "aitherchat" not in title and "chat" not in cls and "copilot" not in cls
     if is_root_cls or ("127.0.0.1" in cls and is_root_title):
-        addr = str(c.get("address") or "")
-        ws_id = int((c.get("workspace") or {}).get("id") or 0)
-        ws_name = str((c.get("workspace") or {}).get("name") or "")
-        if addr:
-            print(f"{addr}|{active_ws}|{ws_id}|{ws_name}")
-            break
-' 2>/dev/null || true)"
-    if [ -n "$RECALL_CMD" ]; then
-        IFS='|' read -r ADDR ACTIVE_WS WS_ID WS_NAME <<< "$RECALL_CMD"
-        if [ "$WS_ID" != "$ACTIVE_WS" ] || [[ "$WS_NAME" == special:* ]]; then
-            hyprctl --batch "dispatch movetoworkspacesilent ${ACTIVE_WS},address:${ADDR}; dispatch focuswindow address:${ADDR}; dispatch alterzorder top,address:${ADDR}" >/dev/null 2>&1 || true
-        else
-            hyprctl --batch "dispatch focuswindow address:${ADDR}; dispatch alterzorder top,address:${ADDR}" >/dev/null 2>&1 || true
-        fi
+        addr = str(c.get("address") or "").strip()
+        if not addr:
+            continue
+        if _awnix_wm is not None:
+            if _awnix_wm.is_special_workspace(c):
+                _awnix_wm.restore_window(
+                    addr,
+                    target_ws=active_ws,
+                    retile_if_tile_mode=True,
+                    focus=True,
+                    clients=cs,
+                    active_ws=active_ws,
+                    _hypr_batch_fn=_cli_batch,
+                )
+            else:
+                _awnix_wm.focus_or_raise(
+                    addr,
+                    move_to_active_ws=True,
+                    clients=cs,
+                    active_ws=active_ws,
+                    _hypr_batch_fn=_cli_batch,
+                )
+            print("RECALLED")
+        break
+PY
+)"
+    if [ "$RECALL_STATUS" = "RECALLED" ]; then
         exit 0
     fi
 fi
@@ -95,9 +144,34 @@ if command -v hyprctl >/dev/null 2>&1; then
 fi
 chromium-browser --ozone-platform=wayland --disable-pinch --app="http://127.0.0.1:9446/" >/dev/null 2>&1 &
 if command -v hyprctl >/dev/null 2>&1; then
-    python3 - "$ACTIVE_WS" <<'PY' >/dev/null 2>&1 &
-import json, subprocess, sys, time
+    python3 - "$ACTIVE_WS" "$SCRIPT_DIR" <<'PY' >/dev/null 2>&1 &
+import json, pathlib, subprocess, sys, time
+
 target_ws = int(sys.argv[1]) if len(sys.argv) > 1 else 1
+script_dir = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else pathlib.Path(".")
+for _wm_dir in (script_dir, pathlib.Path.home() / ".local" / "bin"):
+    _wm_s = str(_wm_dir)
+    if _wm_dir.is_dir() and _wm_s not in sys.path:
+        sys.path.insert(0, _wm_s)
+try:
+    import awnix_wm as _awnix_wm
+except Exception:
+    _awnix_wm = None
+
+
+def _cli_batch(cmds):
+    clean = [str(c).strip() for c in cmds if str(c or "").strip()]
+    if not clean:
+        return True
+    res = subprocess.run(
+        ["hyprctl", "--batch", " ; ".join(clean)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    return res.returncode == 0
+
+
 for _ in range(25):
     time.sleep(0.12)
     try:
@@ -105,16 +179,34 @@ for _ in range(25):
     except Exception:
         continue
     for c in cs:
+        if not isinstance(c, dict):
+            continue
+        if _awnix_wm is not None and _awnix_wm.classify_window(c).get("role") in ("panel", "chrome"):
+            continue
         cls = str(c.get("class") or "").lower()
         if cls in ("chrome-127.0.0.1__-default", "awnix-app-127-0-0-1-9446"):
-            addr = str(c.get("address") or "")
-            ws_name = str((c.get("workspace") or {}).get("name") or "")
+            addr = str(c.get("address") or "").strip()
             ws_id = int((c.get("workspace") or {}).get("id") or 0)
-            if addr and (ws_name.startswith("special:") or ws_id != target_ws):
-                subprocess.run(
-                    ["hyprctl", "--batch", f"dispatch movetoworkspacesilent {target_ws},address:{addr}; dispatch focuswindow address:{addr}; dispatch alterzorder top,address:{addr}"],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-                )
+            in_special = _awnix_wm.is_special_workspace(c) if _awnix_wm is not None else str((c.get("workspace") or {}).get("name") or "").startswith("special:")
+            if addr and _awnix_wm is not None:
+                if in_special:
+                    _awnix_wm.restore_window(
+                        addr,
+                        target_ws=target_ws,
+                        retile_if_tile_mode=False,
+                        focus=True,
+                        clients=cs,
+                        active_ws=target_ws,
+                        _hypr_batch_fn=_cli_batch,
+                    )
+                elif ws_id != target_ws:
+                    _awnix_wm.focus_or_raise(
+                        addr,
+                        move_to_active_ws=True,
+                        clients=cs,
+                        active_ws=target_ws,
+                        _hypr_batch_fn=_cli_batch,
+                    )
             sys.exit(0)
 PY
 fi
