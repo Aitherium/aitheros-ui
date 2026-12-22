@@ -92,20 +92,24 @@ BIN_FILES: Tuple[str, ...] = (
     "awnix-dictate",
     "awnix-doctor",
     "awnix-execd",
+    "awnix-ext",
     "awnix-fairy-voice",
     "awnix-fleet-checkin",
     "awnix-gestures",
     "awnix-gobbonet",
     "awnix-harness-tailnet",
+    "awnix-host",
     "awnix-install",
     "awnix-keyhud",
     "awnix-kids-draw",
     "awnix_activity_rings.py",
     "awnix_calendar_store.py",
     "awnix_capture_settings.py",
+    "awnix_extensions.py",
     "awnix_stack_api.py",
     "awnix_studio_native.py",
     "awnix_window_classify.py",
+    "awnix_wm.py",
     "awnix-layout-mode",
     "awnix-magnify",
     "awnix-manual",
@@ -226,6 +230,7 @@ PWSH_PROFILE_SUBDIR = "pwsh"
 SYSTEMD_DROPINS_SUBDIR = "systemd-dropins"
 TOKENS_SUBDIR = "tokens"
 PACKS_SUBDIR = "packs"
+EXTENSIONS_SUBDIR = "extensions"
 DESKTOP_GLOB = "*.desktop"
 UI_SUBDIR = "aitherone-ui"
 HEARTH_WEB_SUBDIR = "hearth-web"
@@ -278,14 +283,14 @@ ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
     ("awnix-contextd.service", frozenset({"awnix-contextd", "awnix-contextd.service", "awnix_vision_predict.py"})),
     ("awnix-control-center.service", frozenset({"awnix-control-center", "awnix-control-center.service", "awnix_mesh_controller.py"})),
     ("awnix-mission-control.service", frozenset({"awnix-mission-control-server", "awnix-mission-control.service", "awnix_mesh_controller.py"})),
-    ("awnix-gestures.service", frozenset({"awnix-gestures", "awnix-gestures.service", "awnix_window_classify.py"})),
+    ("awnix-gestures.service", frozenset({"awnix-gestures", "awnix-gestures.service", "awnix_window_classify.py", "awnix_wm.py"})),
     ("awnix-idle.service", frozenset({"awnix-power", "awnix-idle.service"})),
     ("awnix-power-guard.service", frozenset({"awnix-power", "awnix-power-guard.service"})),
     ("awnix-palette.service", frozenset({"awnix-palette", "awnix-palette.service"})),
     ("awnix-radial.service", frozenset({"awnix-radial", "awnix-radial.service"})),
-    ("awnix-right-handle.service", frozenset({"awnix-shell-mode", "awnix-right-handle.service", "awnix_window_classify.py"})),
-    ("awnix-snapshot.service", frozenset({"awnix-snapshot", "awnix-snapshot.service", "awnix_window_classify.py"})),
-    ("awnix-stage.service", frozenset({"awnix-stage", "awnix-stage.service", "awnix-layout-mode", "awnix_window_classify.py"})),
+    ("awnix-right-handle.service", frozenset({"awnix-shell-mode", "awnix-right-handle.service", "awnix_window_classify.py", "awnix_wm.py"})),
+    ("awnix-snapshot.service", frozenset({"awnix-snapshot", "awnix-snapshot.service", "awnix_window_classify.py", "awnix_wm.py"})),
+    ("awnix-stage.service", frozenset({"awnix-stage", "awnix-stage.service", "awnix-layout-mode", "awnix_window_classify.py", "awnix_wm.py"})),
     ("awnix-window-fx.service", frozenset({"awnix-window-fx", "awnix-window-fx.service"})),
     ("xdg-desktop-portal-hyprland.service", frozenset({"10-awnix-picker.conf"})),
     ("awsh-agent.service", frozenset({"awsh_fast_runner.py"})),
@@ -1479,6 +1484,87 @@ def sync_git_checkout(
     return True, prev_rev, out_h.strip(), "ok"
 
 
+_EXT_ID_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,48}$")
+
+
+def _is_skipped_bin_candidate(name: str) -> bool:
+    if not name or name.startswith(".") or name.endswith("~"):
+        return True
+    low = name.lower()
+    if low.startswith("test_") or low.endswith(("_test.py", "_test.sh", "-test.py", ".test.py")):
+        return True
+    if any(tok in low for tok in (".bak", ".orig", ".old", ".tmp", ".swp", ".swo", ".pyc", ".pyo")):
+        return True
+    if low.endswith(("-bak", "_bak", "-backup", "_backup", "-orig", "_orig")):
+        return True
+    return False
+
+
+def _has_shebang(path: Path) -> bool:
+    try:
+        with path.open("rb") as fh:
+            return fh.read(2) == b"#!"
+    except OSError:
+        return False
+
+
+def _discover_managed_bins(source_linux_dir: Path) -> List[str]:
+    """Return managed bin/helper relative names under ``source_linux_dir``.
+
+    Combines explicit ``BIN_FILES`` entries present in ``source_linux_dir``
+    with dynamic discovery of executable ``awnix-*`` scripts/binaries and
+    ``awnix_*.py`` helper modules (skipping tests, backups, units, and assets)
+    so newly added OS extensions automatically converge across the fleet.
+    """
+    if not source_linux_dir.is_dir():
+        return []
+    found: List[str] = []
+    seen: set[str] = set()
+
+    for name in BIN_FILES:
+        src = source_linux_dir / name
+        if src.is_file() and name not in seen:
+            found.append(name)
+            seen.add(name)
+
+    for entry in sorted(source_linux_dir.iterdir(), key=lambda p: p.name):
+        if not entry.is_file():
+            continue
+        name = entry.name
+        if name in seen or _is_skipped_bin_candidate(name):
+            continue
+        if name.startswith("awnix_") and name.endswith(".py"):
+            found.append(name)
+            seen.add(name)
+            continue
+        if name.startswith("awnix-"):
+            if entry.suffix.lower() not in ("", ".sh", ".py"):
+                continue
+            if os.access(entry, os.X_OK) or _has_shebang(entry):
+                found.append(name)
+                seen.add(name)
+    return found
+
+
+def _resolve_extension_manifest_id(manifest_path: Path) -> Optional[str]:
+    """Extract and validate an extension slug from ``*.extension.json``."""
+    name = manifest_path.name
+    if name.startswith(".") or not name.endswith(".extension.json"):
+        return None
+    ext_id = ""
+    try:
+        doc = json.loads(manifest_path.read_text(encoding="utf-8", errors="replace"))
+        if isinstance(doc, dict) and isinstance(doc.get("id"), str):
+            ext_id = doc["id"].strip()
+    except Exception:
+        ext_id = ""
+    if not ext_id:
+        ext_id = name[: -len(".extension.json")].strip()
+    if not _EXT_ID_SLUG_RE.fullmatch(ext_id):
+        return None
+    return ext_id
+
+
 def _collect_artifact_plan(
     source_linux_dir: Path,
     home: Path,
@@ -1502,7 +1588,7 @@ def _collect_artifact_plan(
     pwsh_dir = home / ".config" / "powershell"
     tokens_dir = home / ".config" / "awnix" / "tokens"
 
-    for name in BIN_FILES:
+    for name in _discover_managed_bins(source_linux_dir):
         src = source_linux_dir / name
         if src.is_file():
             plan.append((src, bin_dir / name, 0o755, "bin", f"bin/{name}"))
@@ -1608,6 +1694,25 @@ def _collect_artifact_plan(
             for src in sorted(pack_dir.iterdir()):
                 if src.is_file() and src.name != ".DS_Store":
                     plan.append((src, packs_dst / pack_dir.name / src.name, 0o644, "packs", f"packs/{pack_dir.name}/{src.name}"))
+
+    ext_src_dir = source_linux_dir / EXTENSIONS_SUBDIR
+    if ext_src_dir.is_dir():
+        ext_dst_root = home / ".local" / "share" / "awnix" / "extensions"
+        for src in sorted(ext_src_dir.glob("*.extension.json")):
+            if not src.is_file():
+                continue
+            ext_id = _resolve_extension_manifest_id(src)
+            if not ext_id:
+                continue
+            plan.append(
+                (
+                    src,
+                    ext_dst_root / ext_id / "extension.json",
+                    0o644,
+                    "extensions",
+                    f"extensions/{ext_id}/extension.json",
+                )
+            )
 
     return plan
 
