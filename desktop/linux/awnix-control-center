@@ -56,6 +56,8 @@ DOMAIN_TAB_MAP = {
     "awsettings": "aither",
     "browser": "aither",
     "rails": "aither",
+    "extensions": "aither",
+    "ext": "aither",
     "fleet": "wifi",
     "network": "wifi",
     "phone": "wifi",
@@ -3670,6 +3672,203 @@ def build_css(theme: Dict[str, Any]) -> bytes:
     """.encode("utf-8")
 
 
+def _load_extensions_module() -> Any:
+    """Safely import awnix_extensions from sibling dir or ~/.local/bin."""
+    try:
+        for cand in (str(Path(__file__).resolve().parent), str(Path.home() / ".local" / "bin")):
+            if cand and cand not in sys.path:
+                sys.path.insert(0, cand)
+        import awnix_extensions as _ext  # type: ignore[import-not-found]
+        return _ext
+    except Exception:
+        return None
+
+
+def _default_ext_reload(home: Optional[Path], reload_hypr: Optional[bool]) -> bool:
+    if reload_hypr is not None:
+        return bool(reload_hypr)
+    if home is None:
+        return True
+    try:
+        return Path(home).expanduser().resolve() == Path.home().resolve()
+    except OSError:
+        return False
+
+
+def list_os_extensions(
+    *,
+    home: Optional[Path] = None,
+    include_bundled: bool = True,
+    bundled_dir: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """Return registered OS extensions with role, capabilities, source, and launch metadata."""
+    ext_mod = _load_extensions_module()
+    if ext_mod is None:
+        return []
+    try:
+        exts = ext_mod.list_extensions(
+            home=home,
+            include_bundled=include_bundled,
+            bundled_dir=bundled_dir,
+        )
+    except Exception:
+        return []
+    out: List[Dict[str, Any]] = []
+    for ext in exts:
+        if not isinstance(ext, dict):
+            continue
+        eid = str(ext.get("id") or "").strip()
+        if not eid:
+            continue
+        user_mf = ext_mod.extension_manifest_path(eid, home=home)
+        is_user = user_mf.is_file()
+        try:
+            argv = ext_mod.build_launch_argv(ext)
+        except Exception:
+            argv = [_resolve_bin("awnix-ext"), "launch", eid]
+        out.append({
+            "id": eid,
+            "name": str(ext.get("name") or eid),
+            "role": str(ext.get("role") or "app"),
+            "runtime": str(ext.get("runtime") or "binary"),
+            "app_id": str(ext.get("app_id") or ""),
+            "capabilities": list(ext.get("capabilities") or []),
+            "source": "user" if is_user else "bundled",
+            "removable": is_user,
+            "launch_argv": list(argv),
+            "manifest": ext,
+        })
+    return out
+
+
+def launch_os_extension(
+    ext_id: str,
+    *,
+    home: Optional[Path] = None,
+    include_bundled: bool = True,
+    bundled_dir: Optional[Path] = None,
+    spawner: Optional[Callable[[List[str]], Any]] = None,
+) -> Dict[str, Any]:
+    """Launch a registered OS extension via awnix_extensions.build_launch_argv."""
+    ext_mod = _load_extensions_module()
+    if ext_mod is None:
+        return {"ok": False, "id": ext_id, "error": "awnix_extensions unavailable"}
+    manifest = ext_mod.get_extension(
+        ext_id,
+        home=home,
+        include_bundled=include_bundled,
+        bundled_dir=bundled_dir,
+    )
+    if manifest is None:
+        return {"ok": False, "id": ext_id, "error": f"Extension not found: {ext_id}"}
+    argv = list(ext_mod.build_launch_argv(manifest))
+    if not argv:
+        argv = [_resolve_bin("awnix-ext"), "launch", ext_id]
+    elif "/" not in argv[0]:
+        argv[0] = _resolve_bin(argv[0])
+    (spawner or _launch_detached)(argv)
+    return {"ok": True, "id": ext_id, "argv": argv}
+
+
+def verify_os_extension(
+    ext_id: str,
+    *,
+    live_smoke: bool = False,
+    home: Optional[Path] = None,
+    include_bundled: bool = True,
+    bundled_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Verify an OS extension via preflight checks and optional live WM smoke gate."""
+    ext_mod = _load_extensions_module()
+    if ext_mod is None:
+        return {"ok": False, "id": ext_id, "summary": "awnix_extensions unavailable"}
+    manifest = ext_mod.get_extension(
+        ext_id,
+        home=home,
+        include_bundled=include_bundled,
+        bundled_dir=bundled_dir,
+    )
+    if manifest is None:
+        return {"ok": False, "id": ext_id, "summary": f"Extension not found: {ext_id}"}
+    pf = ext_mod.preflight_extension(manifest)
+    smoke = None
+    overall_ok = bool(pf.get("ok"))
+    if overall_ok and live_smoke:
+        smoke = ext_mod._run_live_wm_smoke(ext_id, home=home)
+        overall_ok = bool(smoke.get("ok"))
+    if overall_ok:
+        chk_n = len(pf.get("checks") or [])
+        suffix = " + live WM smoke" if live_smoke else ""
+        summary = f"PASS · {ext_id} ({chk_n} check(s){suffix})"
+    else:
+        errs = list(pf.get("errors") or [])
+        if smoke and not smoke.get("ok"):
+            errs.append(str(smoke.get("error") or "live WM smoke failed"))
+        summary = f"FAIL · {ext_id}: {'; '.join(errs) or 'verification failed'}"
+    return {
+        "ok": overall_ok,
+        "id": ext_id,
+        "summary": summary,
+        "preflight": pf,
+        "live_wm_smoke": smoke,
+    }
+
+
+def compile_os_extension_rules(
+    *,
+    home: Optional[Path] = None,
+    reload_hypr: Optional[bool] = None,
+    include_bundled: bool = True,
+    bundled_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Compile all registered OS extensions into ~/.config/hypr/conf.d/95-awnix-extensions.conf."""
+    ext_mod = _load_extensions_module()
+    if ext_mod is None:
+        return {"ok": False, "error": "awnix_extensions unavailable"}
+    do_reload = _default_ext_reload(home, reload_hypr)
+    out_path = ext_mod.compile_hypr_rules(
+        home=home,
+        reload=do_reload,
+        include_bundled=include_bundled,
+        bundled_dir=bundled_dir,
+    )
+    count = len(ext_mod.list_extensions(home=home, include_bundled=include_bundled, bundled_dir=bundled_dir))
+    return {
+        "ok": True,
+        "hypr_conf_path": str(out_path),
+        "reloaded": do_reload,
+        "extension_count": count,
+        "summary": f"Compiled {count} extension(s) → {out_path.name}",
+    }
+
+
+def remove_os_extension(
+    ext_id: str,
+    *,
+    home: Optional[Path] = None,
+    reload_hypr: Optional[bool] = None,
+    include_bundled: bool = True,
+    bundled_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Remove a user-registered OS extension and recompile 95-awnix-extensions.conf."""
+    ext_mod = _load_extensions_module()
+    if ext_mod is None:
+        return {"ok": False, "id": ext_id, "error": "awnix_extensions unavailable"}
+    do_reload = _default_ext_reload(home, reload_hypr)
+    res = ext_mod.unregister_extension(
+        ext_id,
+        home=home,
+        reload_hypr=do_reload,
+        include_bundled=include_bundled,
+        bundled_dir=bundled_dir,
+    )
+    if res.get("ok"):
+        res["summary"] = f"Removed '{ext_id}' and recompiled Hyprland rules"
+    else:
+        res["summary"] = str(res.get("error") or f"Could not remove '{ext_id}'")
+    return res
+
+
 def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
     _ensure_wayland_hypr_env()
     os.environ.setdefault("GDK_DISABLE", "vulkan")
@@ -3722,6 +3921,8 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
         "phone_qr_open": False,
         "phone_qr_data": None,
         "phone_status_msg": "",
+        "ext_status": "",
+        "ext_busy": False,
     }
 
     def _on_activate(a: Gtk.Application) -> None:
@@ -3825,7 +4026,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
             "audio": "Local AI · Worker Lending, KVHolder & Audio (3)",
             "display": "System · Hearth Consent, Wear Palette & Display (4)",
             "gaming": "Gaming · SteamOS Game Mode, RTX 5070 & Proton (5)",
-            "aither": "Aither Stack · awdesk, awavatar, Decisions, Routines, Browser, Rails & awsettings (6)",
+            "aither": "Aither Stack · awdesk, awavatar, Decisions, Routines, Browser, Rails, OS Extensions & awsettings (6)",
         }
 
         # Single Body ScrolledWindow (ZERO nested ScrolledWindows — eliminates GTK4 0x0 child allocation bug!)
@@ -5909,6 +6110,129 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                     kl.add_css_class("cc-sub")
                     body_box.append(kl)
 
+                os_exts = list_os_extensions()
+                _add_divider()
+                _section_lbl(f"OS EXTENSIONS ({len(os_exts)})")
+
+                ext_hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                ext_compile_btn = Gtk.Button(label="Compile Rules")
+                ext_compile_btn.add_css_class("cc-pill")
+                ext_compile_btn.add_css_class("accent")
+                ext_compile_btn.set_hexpand(True)
+                ext_compile_btn.set_tooltip_text("Compile all registered OS extensions into 95-awnix-extensions.conf and reload Hyprland")
+
+                def _on_compile_ext_rules(_b: Any = None) -> None:
+                    res = compile_os_extension_rules()
+                    state["ext_status"] = str(res.get("summary") or res.get("error") or "")
+                    _render_tab()
+
+                ext_compile_btn.connect("clicked", _on_compile_ext_rules)
+                ext_refresh_btn = Gtk.Button(label="Refresh")
+                ext_refresh_btn.add_css_class("cc-pill")
+                ext_refresh_btn.connect("clicked", lambda *_: _render_tab())
+                ext_hdr_row.append(ext_compile_btn)
+                ext_hdr_row.append(ext_refresh_btn)
+                body_box.append(ext_hdr_row)
+
+                if state.get("ext_status"):
+                    ext_st_lbl = Gtk.Label(label=str(state["ext_status"]))
+                    ext_st_lbl.set_xalign(0.0)
+                    ext_st_lbl.set_wrap(True)
+                    ext_st_lbl.add_css_class("cc-sub")
+                    body_box.append(ext_st_lbl)
+
+                if not os_exts:
+                    empty_ext = Gtk.Label(label="No OS extensions registered yet (use `awnix-ext init` or `awnix-ext-mcp`).")
+                    empty_ext.set_xalign(0.0)
+                    empty_ext.set_wrap(True)
+                    empty_ext.add_css_class("cc-sub")
+                    body_box.append(empty_ext)
+                else:
+                    for ext in os_exts:
+                        eid = str(ext["id"])
+                        ecard = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+                        ecard.add_css_class("cc-row")
+
+                        etop = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                        ename = Gtk.Label(label=str(ext["name"]))
+                        ename.set_xalign(0.0)
+                        ename.set_hexpand(True)
+                        ename.set_ellipsize(Pango.EllipsizeMode.END)
+                        ename.add_css_class("cc-row-title")
+                        etop.append(ename)
+
+                        role_badge = Gtk.Label(label=str(ext["role"]).upper())
+                        role_badge.add_css_class("cc-badge")
+                        etop.append(role_badge)
+
+                        src_badge = Gtk.Label(label=str(ext["source"]).upper())
+                        src_badge.add_css_class("cc-badge")
+                        etop.append(src_badge)
+                        ecard.append(etop)
+
+                        caps_list = list(ext.get("capabilities") or [])
+                        meta_txt = f"{eid} · {ext['runtime']}"
+                        if caps_list:
+                            meta_txt += " · " + " ".join(f"[{c}]" for c in caps_list[:6])
+                        emeta = Gtk.Label(label=meta_txt)
+                        emeta.set_xalign(0.0)
+                        emeta.set_wrap(True)
+                        emeta.add_css_class("cc-sub")
+                        ecard.append(emeta)
+
+                        eacts = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+
+                        btn_launch = Gtk.Button(label="Launch")
+                        btn_launch.add_css_class("cc-pill")
+                        btn_launch.connect(
+                            "clicked",
+                            lambda _b, _id=eid: (launch_os_extension(_id), _hide_window()),
+                        )
+                        eacts.append(btn_launch)
+
+                        def _run_verify_async(target_id: str, live: bool) -> None:
+                            state["ext_status"] = f"Running {'live WM smoke' if live else 'preflight'} for {target_id}…"
+                            _render_tab()
+
+                            def _worker() -> None:
+                                res = verify_os_extension(target_id, live_smoke=live)
+                                def _finish() -> bool:
+                                    state["ext_status"] = str(res.get("summary") or "")
+                                    _render_tab()
+                                    return False
+                                GLib.idle_add(_finish)
+
+                            threading.Thread(target=_worker, daemon=True).start()
+
+                        btn_pf = Gtk.Button(label="Verify")
+                        btn_pf.add_css_class("cc-pill")
+                        btn_pf.set_tooltip_text(f"Run preflight checks for {eid}")
+                        btn_pf.connect("clicked", lambda _b, _id=eid: _run_verify_async(_id, False))
+                        eacts.append(btn_pf)
+
+                        btn_smoke = Gtk.Button(label="Live Smoke")
+                        btn_smoke.add_css_class("cc-pill")
+                        btn_smoke.set_tooltip_text(f"Run live Hyprland WM smoke gate for {eid}")
+                        btn_smoke.connect("clicked", lambda _b, _id=eid: _run_verify_async(_id, True))
+                        eacts.append(btn_smoke)
+
+                        btn_rem = Gtk.Button(label="Remove")
+                        btn_rem.add_css_class("cc-pill")
+                        if not ext.get("removable"):
+                            btn_rem.set_sensitive(False)
+                            btn_rem.set_tooltip_text("Bundled default extension (read-only)")
+                        else:
+                            btn_rem.set_tooltip_text(f"Unregister {eid} and recompile Hyprland rules")
+                            def _on_remove_ext(_b: Any, _id: str = eid) -> None:
+                                res = remove_os_extension(_id)
+                                state["ext_status"] = str(res.get("summary") or "")
+                                _render_tab()
+                            btn_rem.connect("clicked", _on_remove_ext)
+                        eacts.append(btn_rem)
+
+                        ecard.append(eacts)
+                        body_box.append(ecard)
+
             if vadj is not None and prev_scroll_y > 0:
                 GLib.idle_add(lambda _v=prev_scroll_y: (vadj.set_value(_v), False)[1])
 
@@ -5993,6 +6317,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 Gdk.KEY_3: "audio",
                 Gdk.KEY_4: "display",
                 Gdk.KEY_5: "gaming",
+                Gdk.KEY_6: "aither",
             }
             if keyval in tab_keys:
                 state["active_tab"] = tab_keys[keyval]

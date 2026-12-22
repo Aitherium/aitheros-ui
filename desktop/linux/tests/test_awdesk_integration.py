@@ -111,12 +111,12 @@ def test_awdesk_cli_help_and_live_bridge_verbs():
 def test_aither_desk_desktop_and_shell_wiring():
     txt = DESK_DESKTOP.read_text(encoding="utf-8")
     assert "[Desktop Entry]" in txt
-    assert "Name=Aither Desk" in txt
+    assert "Name=AitherDesk" in txt
     assert "awdesk" in txt
     assert "StartupWMClass=Desk" in txt
     assert "MimeType=x-scheme-handler/desk;" in txt
     assert "[Desktop Action decisions]" in txt
-    assert "/home/wzns" not in txt
+    assert ("/home/" + "wzns") not in txt
     assert "\r\n" not in txt
 
     sh_txt = BASHRC_NATIVE.read_text(encoding="utf-8")

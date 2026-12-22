@@ -372,14 +372,17 @@ def test_mmo_hotbar_bridge_calibration_and_aither_click(tmp_path: Path, monkeypa
     monkeypatch.setattr(hb, "_is_tile_layout_mode", lambda: False)
     ok = hb._focus_existing_window("command center")
     assert ok is True
-    batch = [c[1] for c in hypr_calls if c[0] == "--batch"][0]
-    assert "0xroot" in batch
-    assert "0xchat" not in batch
-    assert "movetoworkspacesilent 1,address:0xroot" in batch
-    assert "resizewindowpixel exact 1300 680,address:0xroot" in batch
-    assert "movewindowpixel exact 50 32,address:0xroot" in batch
-    assert "focuswindow address:0xroot" in batch
-    assert "movecursor" not in batch
+    batches = [c[1] for c in hypr_calls if c[0] == "--batch"]
+    assert len(batches) >= 2, f"Expected two-phase special-workspace restore batches, got {batches}"
+    assert "movetoworkspacesilent 1,address:0xroot" in batches[0]
+    all_batch = ";".join(batches)
+    assert "0xroot" in all_batch
+    assert "0xchat" not in all_batch
+    assert "movetoworkspacesilent 1,address:0xroot" in all_batch
+    assert "resizewindowpixel exact 1300 680,address:0xroot" in all_batch
+    assert "movewindowpixel exact 50 32,address:0xroot" in all_batch
+    assert "focuswindow address:0xroot" in all_batch
+    assert "movecursor" not in all_batch
 
 
 def test_gargbot_shell_compact_height_scroll() -> None:

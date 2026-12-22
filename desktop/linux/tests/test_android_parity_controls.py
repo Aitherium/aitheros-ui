@@ -34,13 +34,14 @@ def _load_cc():
 
 def test_preserves_valid_tabs_and_maps_four_android_mdm_domains():
     mod = _load_cc()
-    assert mod.VALID_TABS == ("wifi", "bluetooth", "audio", "display", "gaming")
-    assert mod.ANDROID_DOMAINS == ("fleet", "fairies", "local_ai", "system", "gaming")
+    assert mod.VALID_TABS == ("wifi", "bluetooth", "audio", "display", "gaming", "aither")
+    assert mod.ANDROID_DOMAINS == ("fleet", "fairies", "local_ai", "system", "gaming", "aither")
 
     assert mod.parse_daemon_command("toggle wifi") == ("toggle", "wifi")
     assert mod.parse_daemon_command("show audio") == ("show", "audio")
     assert mod.parse_daemon_command("bench display") == ("bench", "display")
     assert mod.parse_daemon_command("show gaming") == ("show", "gaming")
+    assert mod.parse_daemon_command("show aither") == ("show", "aither")
     assert mod.parse_daemon_command("hide") == ("hide", "wifi")
 
     assert mod.parse_daemon_command("show fleet") == ("show", "wifi")

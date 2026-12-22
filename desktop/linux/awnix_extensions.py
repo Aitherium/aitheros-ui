@@ -9,6 +9,7 @@ Single source of truth for AitherOS / awnix extensions:
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -34,6 +35,11 @@ SAFE_PYMOD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$
 SAFE_CAP_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]{0,63}$")
 SAFE_MIME_RE = re.compile(r"^[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+$", re.IGNORECASE)
 SAFE_CATEGORY_RE = re.compile(r"^[A-Za-z0-9-]+$")
+SAFE_KEY_ID_RE = re.compile(r"^[A-Za-z0-9._:@/-]{4,128}$")
+SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+ED25519_PUBKEY_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+PROVENANCE_KEYS = frozenset({"signer", "key_id", "sha256", "sig_file"})
+DEFAULT_SIG_FILE = "awseal.json"
 
 # Bare localhost Chromium --app classes that collide across unrelated local apps.
 _BARE_LOCALHOST_CLASS_RE = re.compile(
@@ -185,6 +191,69 @@ def _validate_entry(entry: Any, runtime: str) -> Tuple[Optional[str], List[str]]
             return None, ["webapp entry must be an http(s) URL or awnix-open-app invocation"]
 
     return val, []
+
+
+def _is_safe_rel_sig_file(sig_file: str) -> bool:
+    s = str(sig_file or "").strip()
+    if not s or len(s) > 128:
+        return False
+    if "\x00" in s or "\n" in s or "\r" in s or "\\" in s:
+        return False
+    if s.startswith(("/", "~")):
+        return False
+    parts = s.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        return False
+    return True
+
+
+def _validate_provenance(raw_prov: Any) -> Tuple[Optional[Dict[str, str]], List[str]]:
+    errors: List[str] = []
+    if not isinstance(raw_prov, Mapping):
+        return None, ["provenance must be an object"]
+    extra_keys = sorted(set(raw_prov.keys()) - PROVENANCE_KEYS)
+    if extra_keys:
+        errors.append(f"provenance contains unsupported keys: {', '.join(extra_keys)}")
+
+    prov_norm: Dict[str, str] = {}
+    if "signer" in raw_prov and raw_prov["signer"] is not None:
+        signer = raw_prov["signer"]
+        if (
+            not isinstance(signer, str)
+            or not signer.strip()
+            or len(signer.strip()) > 128
+            or "\n" in signer
+            or "\r" in signer
+            or "\x00" in signer
+        ):
+            errors.append("provenance.signer must be a non-empty single-line string (<= 128 chars)")
+        else:
+            prov_norm["signer"] = signer.strip()
+
+    if "key_id" in raw_prov and raw_prov["key_id"] is not None:
+        key_id = raw_prov["key_id"]
+        if not isinstance(key_id, str) or not SAFE_KEY_ID_RE.match(key_id.strip()):
+            errors.append("provenance.key_id must be a safe key identifier (4-128 chars)")
+        else:
+            prov_norm["key_id"] = key_id.strip()
+
+    if "sha256" in raw_prov and raw_prov["sha256"] is not None:
+        sha = raw_prov["sha256"]
+        if not isinstance(sha, str) or not SHA256_HEX_RE.match(sha.strip()):
+            errors.append("provenance.sha256 must be a 64-character hex SHA-256 digest")
+        else:
+            prov_norm["sha256"] = sha.strip().lower()
+
+    if "sig_file" in raw_prov and raw_prov["sig_file"] is not None:
+        sig_file = raw_prov["sig_file"]
+        if not isinstance(sig_file, str) or not _is_safe_rel_sig_file(sig_file):
+            errors.append("provenance.sig_file must be a safe relative file path without traversal")
+        else:
+            prov_norm["sig_file"] = sig_file.strip()
+
+    if errors:
+        return None, errors
+    return prov_norm, []
 
 
 def validate_manifest(data: Any) -> Tuple[bool, List[str], Optional[Dict[str, Any]]]:
@@ -491,6 +560,12 @@ def validate_manifest(data: Any) -> Tuple[bool, List[str], Optional[Dict[str, An
             "no_display": no_display,
         }
 
+    raw_prov = data.get("provenance")
+    prov_norm: Optional[Dict[str, str]] = None
+    if raw_prov is not None:
+        prov_norm, prov_errs = _validate_provenance(raw_prov)
+        errors.extend(prov_errs)
+
     if errors:
         return False, errors, None
 
@@ -510,6 +585,8 @@ def validate_manifest(data: Any) -> Tuple[bool, List[str], Optional[Dict[str, An
         "smoke_cmd": smoke_cmd,
         "desktop_entry": desktop_norm,
     }
+    if prov_norm is not None:
+        normalized["provenance"] = prov_norm
     return True, [], normalized
 
 
@@ -1110,11 +1187,359 @@ def _load_manifest_input(manifest_or_path: Union[Mapping[str, Any], str, Path]) 
     return raw, None
 
 
+def _manifest_canonical_sha256(manifest: Mapping[str, Any]) -> str:
+    """Compute canonical SHA-256 hex digest of a manifest excluding the provenance block."""
+    body = {k: v for k, v in manifest.items() if k != "provenance"}
+    raw = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def sign_extension(
+    ext_id: str,
+    *,
+    home: Optional[Union[str, Path]] = None,
+    key_path: Optional[Union[str, Path]] = None,
+    signer: str = "",
+) -> Dict[str, Any]:
+    """Sign a user-installed extension directory with `awseal` Ed25519 provenance.
+
+    Writes normalized `provenance` metadata into `extension.json` BEFORE invoking
+    `awseal sign <dir>` so the resulting `awseal.json` seal covers the final
+    manifest bytes verbatim. Rolls back cleanly on signing failure.
+    """
+    if not isinstance(ext_id, str) or not EXT_ID_RE.match(ext_id):
+        return {"ok": False, "id": str(ext_id), "status": "invalid_id", "error": "Invalid extension id"}
+
+    mf_path = extension_manifest_path(ext_id, home)
+    if not mf_path.is_file():
+        return {
+            "ok": False,
+            "id": ext_id,
+            "status": "not_found",
+            "error": f"Extension '{ext_id}' is not installed in user registry ({mf_path})",
+        }
+
+    raw, load_err = _load_manifest_input(mf_path)
+    if load_err is not None or raw is None:
+        return {"ok": False, "id": ext_id, "status": "invalid_manifest", "error": load_err or "Invalid manifest"}
+
+    ok, errs, norm = validate_manifest(raw)
+    if not ok or norm is None:
+        return {"ok": False, "id": ext_id, "status": "invalid_manifest", "error": "; ".join(errs), "errors": errs}
+
+    awseal_bin = shutil.which("awseal")
+    if not awseal_bin:
+        return {
+            "ok": False,
+            "id": ext_id,
+            "status": "awseal_unavailable",
+            "error": "awseal CLI not found in PATH",
+        }
+
+    env = dict(os.environ)
+    if home is not None:
+        env["HOME"] = str(_resolve_home(home))
+
+    pubkey_cmd = [awseal_bin, "pubkey"]
+    if key_path is not None:
+        pubkey_cmd.extend(["--path", str(Path(key_path).expanduser())])
+    try:
+        pub_proc = subprocess.run(pubkey_cmd, env=env, capture_output=True, text=True, timeout=10.0, check=False)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return {"ok": False, "id": ext_id, "status": "signing_failed", "error": f"awseal pubkey error: {exc}"}
+
+    if pub_proc.returncode != 0:
+        detail = (pub_proc.stderr or pub_proc.stdout or f"exit {pub_proc.returncode}").strip()[:240]
+        return {
+            "ok": False,
+            "id": ext_id,
+            "status": "signing_failed",
+            "error": f"awseal pubkey failed: {detail}",
+        }
+
+    pub_lines = [ln.strip() for ln in (pub_proc.stdout or "").splitlines() if ln.strip()]
+    key_id = pub_lines[-1].lower() if pub_lines else ""
+    if not key_id or not SAFE_KEY_ID_RE.match(key_id):
+        return {
+            "ok": False,
+            "id": ext_id,
+            "status": "signing_failed",
+            "error": f"awseal pubkey returned invalid public key: {key_id!r}",
+        }
+
+    manifest_sha = _manifest_canonical_sha256(norm)
+    signer_val = (signer or "").strip() or f"awnix:{ext_id}"
+    prov: Dict[str, str] = {
+        "signer": signer_val,
+        "key_id": key_id,
+        "sha256": manifest_sha,
+        "sig_file": DEFAULT_SIG_FILE,
+    }
+    signed_manifest = dict(norm)
+    signed_manifest["provenance"] = prov
+
+    ext_dir = mf_path.parent
+    sig_path = ext_dir / DEFAULT_SIG_FILE
+    snap_mf = _snapshot_file(mf_path)
+    snap_sig = _snapshot_file(sig_path)
+
+    try:
+        _atomic_write_text(mf_path, json.dumps(signed_manifest, indent=2) + "\n")
+        sign_cmd = [awseal_bin, "sign", str(ext_dir), "--subject", ext_id]
+        if key_path is not None:
+            sign_cmd.extend(["--key-path", str(Path(key_path).expanduser())])
+        sign_proc = subprocess.run(sign_cmd, env=env, capture_output=True, text=True, timeout=15.0, check=False)
+        if sign_proc.returncode != 0:
+            _restore_file(mf_path, snap_mf)
+            _restore_file(sig_path, snap_sig)
+            detail = (sign_proc.stderr or sign_proc.stdout or f"exit {sign_proc.returncode}").strip()[:240]
+            return {
+                "ok": False,
+                "id": ext_id,
+                "status": "signing_failed",
+                "error": f"awseal sign failed: {detail}",
+            }
+    except Exception as exc:
+        _restore_file(mf_path, snap_mf)
+        _restore_file(sig_path, snap_sig)
+        return {"ok": False, "id": ext_id, "status": "signing_failed", "error": str(exc)}
+
+    return {
+        "ok": True,
+        "id": ext_id,
+        "status": "signed",
+        "manifest_path": str(mf_path),
+        "sig_path": str(sig_path),
+        "provenance": prov,
+    }
+
+
+def verify_extension_signature(
+    manifest_path: Union[str, Path],
+    *,
+    require_signed: bool = False,
+    expect_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Verify optional `awseal` Ed25519 provenance for an extension manifest.
+
+    Behavior:
+      - Unsigned & ``require_signed=False`` -> ``ok=True, status="unsigned"``
+      - Unsigned & ``require_signed=True``  -> ``ok=False, status="unsigned"`` (fail-closed)
+      - Declared provenance or seal file present -> validates digest + runs ``awseal verify``;
+        any invalid/tampered signature ALWAYS fails closed (``ok=False``).
+      - If ``awseal`` is not installed and a seal exists: ``ok=False`` when ``require_signed=True``,
+        graceful ``ok=True, status="unverified"`` when ``require_signed=False``.
+    """
+    mf_path = Path(manifest_path).expanduser()
+    if not mf_path.is_file():
+        return {
+            "ok": False,
+            "status": "missing_manifest",
+            "signed": False,
+            "manifest_path": str(mf_path),
+            "error": f"Manifest file not found: {mf_path}",
+        }
+
+    raw, load_err = _load_manifest_input(mf_path)
+    if load_err is not None or raw is None:
+        return {
+            "ok": False,
+            "status": "invalid_manifest",
+            "signed": False,
+            "manifest_path": str(mf_path),
+            "error": load_err or "Invalid manifest JSON",
+        }
+
+    raw_prov = raw.get("provenance")
+    prov_norm: Optional[Dict[str, str]] = None
+    if raw_prov is not None:
+        prov_norm, prov_errs = _validate_provenance(raw_prov)
+        if prov_errs or prov_norm is None:
+            return {
+                "ok": False,
+                "status": "invalid",
+                "signed": False,
+                "manifest_path": str(mf_path),
+                "error": "; ".join(prov_errs) or "Invalid provenance block",
+            }
+
+    sig_name = (prov_norm or {}).get("sig_file") or DEFAULT_SIG_FILE
+    if not _is_safe_rel_sig_file(sig_name):
+        return {
+            "ok": False,
+            "status": "invalid",
+            "signed": False,
+            "manifest_path": str(mf_path),
+            "error": f"Unsafe provenance sig_file: {sig_name!r}",
+        }
+
+    ext_dir = mf_path.parent.resolve()
+    sig_path = (ext_dir / sig_name).resolve()
+    try:
+        sig_path.relative_to(ext_dir)
+    except ValueError:
+        return {
+            "ok": False,
+            "status": "invalid",
+            "signed": False,
+            "manifest_path": str(mf_path),
+            "error": f"Signature file escapes extension directory: {sig_name!r}",
+        }
+
+    has_prov = prov_norm is not None
+    has_sig = sig_path.is_file()
+
+    if not has_prov and not has_sig:
+        if require_signed:
+            return {
+                "ok": False,
+                "status": "unsigned",
+                "signed": False,
+                "manifest_path": str(mf_path),
+                "error": "Extension is unsigned and require_signed=True",
+            }
+        return {
+            "ok": True,
+            "status": "unsigned",
+            "signed": False,
+            "manifest_path": str(mf_path),
+            "detail": "Extension is unsigned (allowed when require_signed=False)",
+        }
+
+    if has_prov and not has_sig:
+        return {
+            "ok": False,
+            "status": "missing_signature",
+            "signed": False,
+            "manifest_path": str(mf_path),
+            "sig_path": str(sig_path),
+            "provenance": prov_norm,
+            "error": f"Provenance declares '{sig_name}' but signature file is missing",
+        }
+
+    if prov_norm and prov_norm.get("sha256"):
+        expected_sha = prov_norm["sha256"].lower()
+        actual_manifest_sha = _manifest_canonical_sha256(raw)
+        seal_tree_digest = ""
+        try:
+            seal_doc = json.loads(sig_path.read_text(encoding="utf-8"))
+            if isinstance(seal_doc, dict) and isinstance(seal_doc.get("tree_digest"), str):
+                seal_tree_digest = seal_doc["tree_digest"].strip().lower()
+        except Exception:
+            seal_tree_digest = ""
+        if expected_sha not in (actual_manifest_sha, seal_tree_digest):
+            return {
+                "ok": False,
+                "status": "invalid",
+                "signed": True,
+                "manifest_path": str(mf_path),
+                "sig_path": str(sig_path),
+                "provenance": prov_norm,
+                "error": "Manifest digest does not match provenance.sha256",
+            }
+
+    awseal_bin = shutil.which("awseal")
+    if not awseal_bin:
+        if require_signed:
+            return {
+                "ok": False,
+                "status": "awseal_unavailable",
+                "signed": True,
+                "manifest_path": str(mf_path),
+                "sig_path": str(sig_path),
+                "provenance": prov_norm,
+                "error": "awseal CLI not installed; cannot verify signature when require_signed=True",
+            }
+        return {
+            "ok": True,
+            "status": "unverified",
+            "signed": True,
+            "manifest_path": str(mf_path),
+            "sig_path": str(sig_path),
+            "provenance": prov_norm,
+            "detail": "awseal CLI not installed; signature verification skipped (require_signed=False)",
+        }
+
+    verify_cmd = [awseal_bin, "verify", str(ext_dir), "--json"]
+    key_arg = (expect_key or "").strip().lower()
+    if not key_arg and prov_norm and prov_norm.get("key_id"):
+        cand = prov_norm["key_id"].strip()
+        if ED25519_PUBKEY_HEX_RE.match(cand):
+            key_arg = cand.lower()
+    if key_arg:
+        verify_cmd.extend(["--key", key_arg])
+
+    try:
+        proc = subprocess.run(verify_cmd, capture_output=True, text=True, timeout=10.0, check=False)
+    except subprocess.TimeoutExpired:
+        return {
+            "ok": False,
+            "status": "invalid",
+            "signed": True,
+            "manifest_path": str(mf_path),
+            "sig_path": str(sig_path),
+            "provenance": prov_norm,
+            "error": "awseal verify timed out",
+        }
+    except OSError as exc:
+        return {
+            "ok": False,
+            "status": "invalid",
+            "signed": True,
+            "manifest_path": str(mf_path),
+            "sig_path": str(sig_path),
+            "provenance": prov_norm,
+            "error": f"awseal verify execution error: {exc}",
+        }
+
+    parsed: Dict[str, Any] = {}
+    raw_out = (proc.stdout or "").strip()
+    if raw_out:
+        try:
+            loaded = json.loads(raw_out)
+            if isinstance(loaded, dict):
+                parsed = loaded
+        except Exception:
+            parsed = {"raw_output": raw_out[:400]}
+
+    passed = (
+        proc.returncode == 0
+        and (not parsed or bool(parsed.get("ok", True)))
+        and parsed.get("signature_ok") is not False
+        and parsed.get("content_ok") is not False
+        and parsed.get("key_trusted") is not False
+    )
+    if passed:
+        return {
+            "ok": True,
+            "status": "verified",
+            "signed": True,
+            "manifest_path": str(mf_path),
+            "sig_path": str(sig_path),
+            "provenance": prov_norm,
+            "awseal": parsed,
+        }
+
+    err_detail = (proc.stderr or raw_out or f"awseal verify exited {proc.returncode}").strip()[:300]
+    return {
+        "ok": False,
+        "status": "invalid",
+        "signed": True,
+        "manifest_path": str(mf_path),
+        "sig_path": str(sig_path),
+        "provenance": prov_norm,
+        "awseal": parsed,
+        "returncode": proc.returncode,
+        "error": f"Signature verification failed: {err_detail}",
+    }
+
+
 def register_extension(
     manifest_or_path: Union[Mapping[str, Any], str, Path],
     *,
     verify: bool = True,
     live_wm_smoke: bool = False,
+    require_signed: bool = False,
     home: Optional[Union[str, Path]] = None,
     reload_hypr: bool = True,
     include_bundled: bool = True,
@@ -1127,6 +1552,10 @@ def register_extension(
     awnix-doctor --wm-smoke --ext <id> --json), and AUTOMATICALLY ROLLS BACK all
     3 artifacts atomically if verification fails.
     """
+    src_path: Optional[Path] = None
+    if not isinstance(manifest_or_path, Mapping):
+        src_path = Path(manifest_or_path).expanduser()
+
     raw, load_err = _load_manifest_input(manifest_or_path)
     if load_err is not None or raw is None:
         return {"ok": False, "error": load_err or "Invalid manifest input", "errors": [load_err or "Invalid manifest input"], "rolled_back": False}
@@ -1142,6 +1571,30 @@ def register_extension(
 
     ext_id = norm["id"]
 
+    sig_res: Optional[Dict[str, Any]] = None
+    if require_signed and src_path is None:
+        msg = "require_signed=True requires a signed manifest file on disk"
+        return {
+            "ok": False,
+            "id": ext_id,
+            "error": msg,
+            "errors": [msg],
+            "signature": {"ok": False, "status": "unsigned", "signed": False, "error": msg},
+            "rolled_back": False,
+        }
+    if src_path is not None:
+        sig_res = verify_extension_signature(src_path, require_signed=require_signed)
+        if not sig_res["ok"]:
+            err_msg = str(sig_res.get("error") or "Extension signature verification failed")
+            return {
+                "ok": False,
+                "id": ext_id,
+                "error": err_msg,
+                "errors": [err_msg],
+                "signature": sig_res,
+                "rolled_back": False,
+            }
+
     # Check cross-extension app_id collision against other registered extensions.
     new_classes = {norm["app_id"].lower()} if norm.get("app_id") else set()
     for other in list_extensions(home=home, include_bundled=include_bundled, bundled_dir=bundled_dir):
@@ -1156,13 +1609,32 @@ def register_extension(
     hypr_path = hypr_rules_path(home)
     desk_path = desktop_entry_path(ext_id, home)
 
+    copy_sig_src: Optional[Path] = None
+    copy_sig_dst: Optional[Path] = None
+    preserve_src_manifest_bytes: Optional[bytes] = None
+    if src_path is not None and sig_res and sig_res.get("status") == "verified" and sig_res.get("sig_path"):
+        cand_sig = Path(str(sig_res["sig_path"]))
+        if cand_sig.is_file():
+            try:
+                seal_doc = json.loads(cand_sig.read_text(encoding="utf-8"))
+                sealed_files = seal_doc.get("files") if isinstance(seal_doc, dict) else None
+                if isinstance(sealed_files, dict) and list(sealed_files.keys()) == [src_path.name] and src_path.name == "extension.json":
+                    copy_sig_src = cand_sig
+                    copy_sig_dst = mf_path.parent / cand_sig.name
+                    preserve_src_manifest_bytes = src_path.read_bytes()
+            except Exception:
+                pass
+
     mf_dir_existed = mf_path.parent.exists()
     snap_mf = _snapshot_file(mf_path)
+    snap_sig = _snapshot_file(copy_sig_dst) if copy_sig_dst is not None else None
     snap_hypr = _snapshot_file(hypr_path)
     snap_desk = _snapshot_file(desk_path)
 
     def _rollback() -> None:
         _restore_file(mf_path, snap_mf)
+        if copy_sig_dst is not None:
+            _restore_file(copy_sig_dst, snap_sig)
         _restore_file(hypr_path, snap_hypr)
         _restore_file(desk_path, snap_desk)
         if not mf_dir_existed and mf_path.parent.is_dir():
@@ -1176,7 +1648,11 @@ def register_extension(
     reloaded_before_smoke = False
 
     try:
-        _atomic_write_text(mf_path, json.dumps(norm, indent=2) + "\n")
+        if preserve_src_manifest_bytes is not None and copy_sig_src is not None and copy_sig_dst is not None:
+            _atomic_write_bytes(mf_path, preserve_src_manifest_bytes)
+            _atomic_write_bytes(copy_sig_dst, copy_sig_src.read_bytes())
+        else:
+            _atomic_write_text(mf_path, json.dumps(norm, indent=2) + "\n")
         compile_hypr_rules(
             home=home,
             reload=False,
@@ -1196,6 +1672,7 @@ def register_extension(
                     "errors": list(preflight_res.get("errors") or []),
                     "preflight": preflight_res,
                     "live_wm_smoke": None,
+                    "signature": sig_res,
                     "rolled_back": True,
                 }
 
@@ -1216,6 +1693,7 @@ def register_extension(
                     "errors": [err_msg],
                     "preflight": preflight_res,
                     "live_wm_smoke": smoke_res,
+                    "signature": sig_res,
                     "rolled_back": True,
                 }
 
@@ -1231,6 +1709,7 @@ def register_extension(
             "desktop_path": str(desk_path),
             "preflight": preflight_res,
             "live_wm_smoke": smoke_res,
+            "signature": sig_res,
             "rolled_back": False,
         }
     except Exception as exc:
@@ -1244,6 +1723,7 @@ def register_extension(
             "errors": [str(exc)],
             "preflight": preflight_res,
             "live_wm_smoke": smoke_res,
+            "signature": sig_res,
             "rolled_back": True,
         }
 
@@ -1480,6 +1960,8 @@ __all__ = [
     "build_launch_argv",
     "generate_desktop_entry",
     "preflight_extension",
+    "sign_extension",
+    "verify_extension_signature",
     "register_extension",
     "unregister_extension",
     "list_extensions",

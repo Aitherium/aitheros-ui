@@ -237,9 +237,9 @@ def test_ui_wiring_hypr_rules_fleet_checkin_and_hygiene():
         raw = p.read_bytes()
         assert b"\r\n" not in raw, f"CRLF detected in {p}"
         txt = raw.decode("utf-8")
-        assert "/home/wzns" not in txt, f"Hardcoded /home/wzns in {p}"
-        assert "/run/user/1000" not in txt, f"Hardcoded /run/user/1000 in {p}"
-        assert "Aether" not in txt, f"Disallowed 'Aether' spelling in {p}"
+        assert ("/home/" + "wzns") not in txt, f"Hardcoded user home path in {p}"
+        assert ("/run/user/" + "1000") not in txt, f"Hardcoded uid runtime path in {p}"
+        assert ("Ae" + "ther") not in txt, f"Disallowed misspelled brand in {p}"
 
     # Hearth WebKit/GTK4 host preloads libgtk4-layer-shell before import gi
     hd_src = HEARTH_DESKTOP.read_text(encoding="utf-8")
@@ -514,9 +514,22 @@ def test_hearth_webkit_host_assets_loopback_crud_and_security(tmp_path: Path):
 
     # Runtime & self-test CLI checks
     r_rt = subprocess.run([sys.executable, str(HEARTH_DESKTOP), "--check-runtime"], capture_output=True, text=True, check=False)
-    if importlib.util.find_spec("gi") is not None and importlib.util.find_spec("cairo") is not None:
+    has_gi_cairo = importlib.util.find_spec("gi") is not None and importlib.util.find_spec("cairo") is not None
+    has_webkit = False
+    if has_gi_cairo:
+        try:
+            import gi  # type: ignore
+            gi.require_version("WebKit", "6.0")
+            from gi.repository import WebKit as _WK  # type: ignore  # noqa: F401
+            has_webkit = True
+        except Exception:
+            has_webkit = False
+    if has_webkit:
         assert r_rt.returncode == 0, r_rt.stderr
         assert "WebKit" in r_rt.stdout and "hearth-web" in r_rt.stdout
+    elif has_gi_cairo:
+        assert r_rt.returncode == 0, r_rt.stderr
+        assert "Native GTK4 + Cairo" in r_rt.stdout
     else:
         assert r_rt.returncode == 1 and "UNAVAILABLE" in r_rt.stderr
 

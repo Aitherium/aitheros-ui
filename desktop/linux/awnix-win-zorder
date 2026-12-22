@@ -31,12 +31,21 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+for _wm_dir in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
+    _wm_s = str(_wm_dir)
+    if _wm_dir.is_dir() and _wm_s not in sys.path:
+        sys.path.insert(0, _wm_s)
+try:
+    import awnix_wm as _awnix_wm
+except Exception:
+    _awnix_wm = None
+
 RT_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
 STACK_STATE_FILE = RT_DIR / "awnix-zorder-stack.json"
 STAGE_SOCK = RT_DIR / "awnix-stage.sock"
 LAYOUT_MODE_FILE = Path.home() / ".config/awnix/layout-mode.json"
 
-IGNORED_CLASSES = {
+_FALLBACK_IGNORED_CLASSES = {
     "chrome-127.0.0.1__copilot_sidepanel.html-Default",
     "chrome-127.0.0.1__embed_taskbar-Default",
     "chrome-hlmfknhcfhjjngckfpacgleffckpmphe__sidepanel.html-Default",
@@ -66,6 +75,8 @@ except Exception:
 
 
 def _hypr_signature() -> str:
+    if _awnix_wm is not None:
+        return _awnix_wm.hypr_signature()
     sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") or ""
     if sig and (RT_DIR / "hypr" / sig / ".socket.sock").exists():
         return sig
@@ -79,6 +90,8 @@ def _hypr_signature() -> str:
 
 
 def _hypr_env() -> Dict[str, str]:
+    if _awnix_wm is not None:
+        return _awnix_wm.hypr_env()
     env = dict(os.environ)
     sig = _hypr_signature()
     if sig:
@@ -87,6 +100,8 @@ def _hypr_env() -> Dict[str, str]:
 
 
 def _hypr_socket(payload: str, timeout: float = 0.6) -> Optional[str]:
+    if _awnix_wm is not None:
+        return _awnix_wm.hypr_socket(payload, timeout=timeout)
     sig = _hypr_signature()
     if not sig:
         return None
@@ -115,6 +130,8 @@ def _hypr_socket(payload: str, timeout: float = 0.6) -> Optional[str]:
 
 
 def hypr_json(cmd: List[str]) -> Any:
+    if _awnix_wm is not None:
+        return _awnix_wm.hypr_json(cmd)
     raw = _hypr_socket("j/" + " ".join(cmd), timeout=0.6)
     if raw is not None:
         try:
@@ -133,6 +150,9 @@ def hypr_json(cmd: List[str]) -> Any:
 
 def hypr_batch(cmds: List[str]) -> None:
     if not cmds:
+        return
+    if _awnix_wm is not None:
+        _awnix_wm.hypr_batch(cmds)
         return
     if _hypr_socket("[[BATCH]]" + " ; ".join(cmds), timeout=0.8) is not None:
         return
@@ -153,6 +173,14 @@ def _osd(msg: str) -> None:
 
 
 def _load_layout_mode() -> str:
+    if _awnix_wm is not None and LAYOUT_MODE_FILE.is_file():
+        try:
+            m = str(json.loads(LAYOUT_MODE_FILE.read_text(encoding="utf-8")).get("mode") or "").lower()
+            if m:
+                return "cascade" if m == "stage" else m
+        except Exception:
+            pass
+        return _awnix_wm.load_layout_mode()
     try:
         if LAYOUT_MODE_FILE.is_file():
             m = str(json.loads(LAYOUT_MODE_FILE.read_text(encoding="utf-8")).get("mode") or "tile").lower()
@@ -182,6 +210,8 @@ def _stage_ipc(payload: Dict[str, Any], timeout: float = 0.35) -> Optional[Dict[
 
 
 def _is_portal_win(c: Dict[str, Any]) -> bool:
+    if _awnix_wm is not None:
+        return _awnix_wm.classify_window(c).get("role") == "modal"
     cls = str(c.get("class") or "").lower()
     return (
         "xdg-desktop-portal" in cls
@@ -193,10 +223,16 @@ def _is_portal_win(c: Dict[str, Any]) -> bool:
 def _is_user_win(c: Dict[str, Any], ws_id: int) -> bool:
     if not isinstance(c, dict) or not c.get("mapped", True) or c.get("pinned"):
         return False
+    if _awnix_wm is not None and _awnix_wm.is_special_workspace(c):
+        return False
     if int((c.get("workspace") or {}).get("id") or 0) != ws_id:
         return False
+    if _awnix_wm is not None:
+        if not _awnix_wm.classify_window(c).get("manageable", True):
+            return False
+        return bool(c.get("address"))
     cls = str(c.get("class") or "")
-    if cls in IGNORED_CLASSES or cls.startswith("com.aitherium.awnix.osd") or _is_desk_chrome_window(c):
+    if cls in _FALLBACK_IGNORED_CLASSES or cls.startswith("com.aitherium.awnix.osd") or _is_desk_chrome_window(c):
         return False
     return bool(c.get("address"))
 
