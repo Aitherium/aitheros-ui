@@ -173,16 +173,16 @@ function openTerminalWindow({ harness = "", cwd = "", attach = "", newTab = fals
     if (termWin.isMinimized()) termWin.restore();
     termWin.show();
     termWin.focus();
-    if (cleanAttach || cleanHarness || wantNewTab) {
-      try {
-        termWin.webContents.send("desk:terminal-command", {
-          attach: cleanAttach,
-          harness: cleanHarness,
-          cwd: cleanCwd,
-          newTab: wantNewTab,
-        });
-      } catch { /* window still loading */ }
-    }
+    try { termWin.webContents.focus(); } catch { /* ignore */ }
+    try {
+      termWin.webContents.send("desk:terminal-command", {
+        attach: cleanAttach,
+        harness: cleanHarness,
+        cwd: cleanCwd,
+        newTab: wantNewTab,
+        ensureLive: !cleanAttach && !cleanHarness && !wantNewTab,
+      });
+    } catch { /* window still loading */ }
     return { ok: true, reused: true, windowId: termWin.id };
   }
 
@@ -216,6 +216,17 @@ function openTerminalWindow({ harness = "", cwd = "", attach = "", newTab = fals
     },
   });
   termWin = win;
+  win.on("focus", () => {
+    if (!win.isDestroyed()) {
+      try { win.webContents.focus(); } catch { /* ignore */ }
+    }
+  });
+  win.webContents.once("did-finish-load", () => {
+    if (!win.isDestroyed()) {
+      win.focus();
+      try { win.webContents.focus(); } catch { /* ignore */ }
+    }
+  });
   win.on("closed", () => {
     if (termWin === win) termWin = null;
   });

@@ -5510,6 +5510,94 @@ def _is_desk_overlay(cls_name: str, title: str) -> bool:
     )
 
 
+def route_taskbar_popover_action(
+    local_cx: Optional[int],
+    mon_w: int,
+) -> Optional[str]:
+    """Map an opaque Chromium taskbar popover open event to a native transparent GTK4 popup.
+
+    Because Wayland Chromium `--app=` windows are opaque (`#050507`), resizing the 52px
+    bottom strip upward into a ~720x560 rectangle paints a huge solid-black dead zone and
+    crushes the taskbar bar width. Routing popover clicks to native transparent LayerShell
+    popups keeps the taskbar locked at full width x 52px with zero black box.
+    """
+    mw = max(1, int(mon_w))
+    if local_cx is None:
+        return "user-hub"
+    ratio = float(local_cx) / float(mw)
+    if ratio <= 0.08:
+        return "palette"
+    if 0.74 <= ratio <= 0.875:
+        return "user-hub"
+    if ratio > 0.875:
+        return "hud"
+    if ratio >= 0.65:
+        return "hud"
+    return "palette"
+
+
+def _dispatch_taskbar_cmd(data: Dict[str, Any]) -> Dict[str, Any]:
+    """Dispatch a POST /cmd request from /embed/taskbar?host=awnix to native awnix apps/popups."""
+    act = str(data.get("action") or data.get("cmd") or "").strip().lower()
+    raw_url = str(data.get("url") or "").strip()
+
+    def _resolve_portal_url(u: str) -> str:
+        if u.startswith("/"):
+            base = str(load_brand_profile().get("portal_url") or "https://app.aitherium.com").rstrip("/")
+            return f"{base}{u}"
+        if u.startswith("https://") or u.startswith("http://127.0.0.1") or u.startswith("http://localhost"):
+            return u
+        return ""
+
+    if raw_url and act in ("", "open-url", "open", "url"):
+        target = _resolve_portal_url(raw_url)
+        if target:
+            _launch(f"{shlex.quote(_lbin('awnix-open-browser'))} {shlex.quote(target)}")
+            return {"ok": True, "action": "open-url", "url": target}
+        return {"ok": False, "error": "invalid url"}
+
+    if act == "artcraft":
+        ac = _lbin("artcraft")
+        if Path(ac).is_file() or shutil.which("artcraft"):
+            _launch(shlex.quote(ac))
+        else:
+            target = _resolve_portal_url("/solo?app=artcraft")
+            _launch(f"{shlex.quote(_lbin('awnix-open-browser'))} {shlex.quote(target)}")
+    elif act == "browser":
+        _launch(shlex.quote(_lbin("awnix-open-browser")))
+    elif act == "files":
+        _launch(shlex.quote(_lbin("awnix-strata-files")))
+    elif act == "awsh":
+        _launch(f"{shlex.quote(_lbin('awdesk'))} terminal --awsh")
+    elif act == "terminal":
+        _launch(f"{shlex.quote(_lbin('awdesk'))} terminal")
+    elif act == "record":
+        _launch(shlex.quote(_lbin("awnix-record")))
+    elif act == "capture":
+        _launch(f"{shlex.quote(_lbin('awnix-capture'))} bar")
+    elif act == "gallery":
+        _launch(f"{shlex.quote(_lbin('awnix-media-viewer'))} --gallery")
+    elif act == "radial":
+        _launch(shlex.quote(_lbin("awnix-radial")))
+    elif act in ("palette", "start", "launcher"):
+        _launch(shlex.quote(_lbin("awnix-palette")))
+    elif act in ("user-hub", "account", "profile"):
+        _launch(f"{shlex.quote(_lbin('awnix-shell-mode'))} user-hub")
+    elif act in ("hud", "calendar", "clock", "models", "gpu"):
+        _launch(f"{shlex.quote(_lbin('awnix-shell-mode'))} hud")
+    elif act in ("copilot", "chat"):
+        _launch(f"{shlex.quote(_lbin('awnix-shell-mode'))} copilot")
+    elif act in ("settings", "control-center"):
+        _launch(shlex.quote(_lbin("awnix-control-center")))
+    elif act == "toggle-left":
+        _signal_pid(LEFT_PID_FILE, signal.SIGUSR1)
+    elif act == "toggle-right":
+        _signal_pid(RIGHT_HANDLE_PID_FILE, signal.SIGUSR1)
+    elif act:
+        return {"ok": False, "error": f"unknown action: {act}"}
+    return {"ok": True, "action": act}
+
+
 def _start_window_bridge() -> None:
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -5518,21 +5606,35 @@ def _start_window_bridge() -> None:
             clients = json.loads(_hyprctl("clients", "-j") or "[]")
             active = json.loads(_hyprctl("activewindow", "-j") or "{}")
             active_addr = str(active.get("address") or "")
+            active_ws = _active_workspace_id()
+            stage_ws_name = f"special:stage-{active_ws}" if active_ws > 0 else ""
             out: List[Dict[str, Any]] = []
             for c in clients:
+                if c.get("pinned") is True or c.get("mapped") is False:
+                    continue
                 cls_name = str(c.get("class") or "")
                 title = str(c.get("title") or cls_name or "window").strip()
-                ws_id = (c.get("workspace") or {}).get("id", 0)
-                if _is_awconnect_class(cls_name) or _is_taskbar_class(cls_name) or _is_desk_overlay(cls_name, title):
+                ws = c.get("workspace") or {}
+                ws_id = int(ws.get("id") or 0)
+                ws_name = str(ws.get("name") or "")
+                if (
+                    _is_awconnect_class(cls_name)
+                    or _is_taskbar_class(cls_name)
+                    or _is_desk_overlay(cls_name, title)
+                    or title.startswith("Aither taskbar")
+                    or "local-handoff" in cls_name.lower()
+                ):
                     continue
-                if ws_id < 0:
+                if active_ws > 0 and ws_id != active_ws and ws_name != stage_ws_name:
+                    continue
+                if ws_id < 0 and ws_name != stage_ws_name:
                     continue
                 addr = str(c.get("address") or "")
                 out.append({
                     "address": addr,
                     "class": cls_name,
                     "title": title,
-                    "workspace": ws_id,
+                    "workspace": active_ws if ws_name == stage_ws_name else ws_id,
                     "focused": addr == active_addr,
                 })
             return out[:12]
@@ -5560,7 +5662,17 @@ def _start_window_bridge() -> None:
             self.end_headers()
 
         def do_GET(self):
-            if self.path.split("?", 1)[0] == "/windows":
+            path = self.path.split("?", 1)[0]
+            if path == "/health":
+                body = json.dumps({"ok": True, "service": "awnix-taskbar-bridge", "port": WIN_BRIDGE_PORT}).encode("utf-8")
+                self.send_response(200)
+                self._cors()
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if path == "/windows":
                 body = json.dumps({"ok": True, "windows": _list_windows()}).encode("utf-8")
                 self.send_response(200)
                 self._cors()
@@ -5582,26 +5694,15 @@ def _start_window_bridge() -> None:
                 data = {}
             path = self.path.split("?", 1)[0]
             addr = str(data.get("address") or "")
+            res: Dict[str, Any] = {"ok": True}
             if path == "/focus" and addr.startswith("0x"):
                 _hyprctl("dispatch", "focuswindow", f"address:{addr}")
             elif path == "/close" and addr.startswith("0x"):
                 _hyprctl("dispatch", "closewindow", f"address:{addr}")
             elif path == "/cmd":
-                act = str(data.get("action") or "")
-                if act == "record":
-                    _launch("awnix-record")
-                elif act == "capture":
-                    _launch("awnix-capture", "bar")
-                elif act == "gallery":
-                    _launch("awnix-media-viewer", "--gallery")
-                elif act == "radial":
-                    _launch("awnix-radial")
-                elif act == "toggle-left":
-                    _signal_pid(LEFT_PID_FILE, signal.SIGUSR1)
-                elif act == "toggle-right":
-                    _signal_pid(RIGHT_HANDLE_PID_FILE, signal.SIGUSR1)
-            body = b'{"ok":true}'
-            self.send_response(200)
+                res = _dispatch_taskbar_cmd(data)
+            body = json.dumps(res).encode("utf-8")
+            self.send_response(200 if res.get("ok", True) else 400)
             self._cors()
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -5856,24 +5957,33 @@ def _run_bottom_dock() -> int:
             title = str(info.get("title") or "").strip()
             mon_name, mx, my, mw, mh = _get_monitor_rect()
 
-            # Expand ONLY when <Taskbar/> opens a real popover (`Aither taskbar · open` title handshake).
-            # Never expand full-width on mere window focus (that caused a 1920x640 opaque white wall in Wayland Chromium).
+            # NEVER blow up the opaque Wayland Chromium taskbar window into a 720x560 solid-black
+            # wall or crush its width when an in-DOM popover (AccountMenu/Start/Clock) opens.
+            # Keep the bottom taskbar permanently locked at full monitor width x BOTTOM_DOCK_H, and
+            # route popover open events (`Aither taskbar · open`) to native transparent GTK4 popups!
             is_open = (title == "Aither taskbar · open")
             left_r, top_h, _right_r, _bot_r = _get_monitor_reserved(mon_name)
-            if is_open:
-                if not last_open or open_box[2] == 0:
-                    cx: Optional[int] = None
-                    try:
-                        pos = _hyprctl("cursorpos").strip()
-                        if "," in pos:
-                            cx = int(pos.split(",")[0].strip())
-                    except Exception:
-                        pass
-                    open_box = compute_bottom_dock_rect(mx, my, mw, mh, is_open=True, left_r=left_r, top_h=top_h, cursor_x=cx)
-                wx, wy, ww, wh = open_box
-            else:
-                open_box = (0, 0, 0, 0)
-                wx, wy, ww, wh = compute_bottom_dock_rect(mx, my, mw, mh, is_open=False, left_r=left_r, top_h=top_h)
+            if is_open and not last_open:
+                cx: Optional[int] = None
+                try:
+                    pos = _hyprctl("cursorpos").strip()
+                    if "," in pos:
+                        cx = int(pos.split(",")[0].strip())
+                except Exception:
+                    pass
+                local_cx = (cx - mx) if cx is not None else None
+                routed = route_taskbar_popover_action(local_cx, mw)
+                # Dismiss the hidden in-DOM popover inside Chromium so document.title returns cleanly.
+                if addr:
+                    _hyprctl("dispatch", "sendshortcut", f",Escape,address:{addr}")
+                if routed:
+                    _dispatch_taskbar_cmd({"action": routed})
+                last_open = True
+            elif not is_open:
+                last_open = False
+
+            open_box = (0, 0, 0, 0)
+            wx, wy, ww, wh = compute_bottom_dock_rect(mx, my, mw, mh, is_open=False, left_r=left_r, top_h=top_h)
             want_geom = (wx, wy, ww, wh)
 
             at = info.get("at") or [0, 0]
@@ -5889,20 +5999,16 @@ def _run_bottom_dock() -> int:
             need_float = not info.get("floating")
 
             settled_already = (last_settled == (obs_dock, want_geom))
-            if is_open != last_open or want_geom != last_geom or (drifted and not settled_already) or need_pin or need_float:
+            if want_geom != last_geom or (drifted and not settled_already) or need_pin or need_float:
                 cmds = []
                 if need_float:
                     cmds.append(f"dispatch setfloating address:{addr}")
                 if need_pin:
                     cmds.append(f"dispatch pin address:{addr}")
-                # Move UP first, then resize, then re-pin coordinates so Hyprland never expands downward off-screen!
                 cmds.append(f"dispatch movewindowpixel exact {wx} {wy},address:{addr}")
                 cmds.append(f"dispatch resizewindowpixel exact {ww} {wh},address:{addr}")
                 cmds.append(f"dispatch movewindowpixel exact {wx} {wy},address:{addr}")
-                if is_open:
-                    cmds.append(f"dispatch alterzorder top,address:{addr}")
                 _hyprctl("--batch", ";".join(cmds))
-                last_open = is_open
                 last_geom = want_geom
                 post_tb = _taskbar_client_info()
                 if post_tb:
