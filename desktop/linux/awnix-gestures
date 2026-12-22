@@ -167,6 +167,16 @@ PINCH_IGNORED_CLASSES = {
     "kdialog",
 }
 
+for _wm_dir in (Path(__file__).resolve().parent, Path.home() / ".local/bin"):
+    _wm_s = str(_wm_dir)
+    if _wm_dir.is_dir() and _wm_s not in sys.path:
+        sys.path.insert(0, _wm_s)
+
+try:
+    import awnix_wm as _awnix_wm
+except Exception:
+    _awnix_wm = None
+
 try:
     from awnix_window_classify import is_desk_chrome_window as _is_desk_chrome_window
 except Exception:
@@ -200,6 +210,8 @@ except Exception:
 def _is_pinch_ignored_client(c: dict[str, Any] | None) -> bool:
     if not isinstance(c, dict):
         return True
+    if _awnix_wm is not None:
+        return not bool(_awnix_wm.classify_window(c).get("manageable", True))
     cls = str(c.get("class") or "")
     low_cls = cls.lower()
     if low_cls == "desk":
@@ -1439,15 +1451,24 @@ class SwipeDownMinimizer:
 
         _LAST_MIN_TS = time.monotonic()
         print(f"[gesture] swipe_down_min mode=dock addr={addr} was_floating={was_floating}", flush=True)
-        # Move locked window into special:hotbar/minimized, then restore its full geometry + opacity
-        # while parked in special:hotbar so recalling it later NEVER leaves a 34%-shrunk box!
-        # CRITICAL HYPRLAND 0.45+ INVARIANT:
-        # NEVER dispatch `settiled` on a window parked in `special:hotbar` / `special:minimized`!
-        # In Hyprland 0.45+, `settiled` on a special-workspace window immediately ejects it back
-        # onto the active regular workspace (`movewindowv2>>addr,active_ws`), causing EVERY tiled /
-        # newly created window to pop right back open 6ms after minimizing!
-        # Retiling happens cleanly on recall (`awnix-mmo-hotbar` / `awnix-window-strip`) AFTER
-        # moving the window back onto a real numbered workspace.
+        # Delegate dock minimize to canonical awnix_wm kernel (guarantees fail-safe special:hotbar
+        # landing, restores full orig_rect + alpha 1.00, and NEVER retiles inside special:*).
+        if _awnix_wm is not None:
+            _awnix_wm.minimize_window(
+                addr,
+                orig_rect=(ox, oy, ow, oh),
+                record_home=True,
+                use_hotbar_ipc=True,
+                _hypr_json_fn=_hypr_json,
+                _hypr_batch_fn=_hypr_batch,
+                _hypr_dispatch_fn=hypr_dispatch,
+                _run_fn=subprocess.run,
+                _touch_layout_fn=_touch_layout_self,
+                _hotbar_bin=_bin("awnix-mmo-hotbar"),
+                _env_fn=_hypr_env,
+            )
+            return
+
         try:
             subprocess.run(
                 [_bin("awnix-mmo-hotbar"), "send-active", addr],
@@ -1460,8 +1481,6 @@ class SwipeDownMinimizer:
         except Exception:
             hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} send-active {addr}")
 
-        # Fail-safe verification: regardless of app class or whether awnix-mmo-hotbar knew about
-        # the window, guarantee `addr` actually landed in `special:hotbar` / `special:minimized`.
         try:
             clients_after = _hypr_json(["clients"]) or []
             cur_win = next(
@@ -2882,8 +2901,13 @@ def _close_target_user_window(target: dict[str, Any] | None = None, *, ws_before
     ws_id = int((win.get("workspace") or {}).get("id") or 0)
     short_title = _short_win_title(win)
     print(f"[gesture] close_target addr={addr} cls={cls!r} title={short_title!r} ws={ws_id}", flush=True)
+    if _awnix_wm is not None:
+        res = _awnix_wm.close_window(addr, client=win, _hypr_dispatch_fn=hypr_dispatch)
+        if not res.get("ok"):
+            return False
+    else:
+        hypr_dispatch("closewindow", f"address:{addr}")
     _osd(f"✕ Closed {short_title}")
-    hypr_dispatch("closewindow", f"address:{addr}")
     if STAGE_SOCK.exists():
         _stage_ipc({"cmd": "refresh"})
     try:

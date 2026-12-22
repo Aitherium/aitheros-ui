@@ -35,6 +35,15 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+for _wm_dir in (Path(__file__).resolve().parent, Path.home() / ".local/bin"):
+    _wm_s = str(_wm_dir)
+    if _wm_dir.is_dir() and _wm_s not in sys.path:
+        sys.path.insert(0, _wm_s)
+try:
+    import awnix_wm as _awnix_wm
+except Exception:
+    _awnix_wm = None
+
 RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
 STATE_FILE = Path.home() / ".config/awnix/layout-mode.json"
 STAMP_FILE = RUNTIME_DIR / "awnix-layout-self.ts"
@@ -290,9 +299,30 @@ def _is_shell_ignored_class(cls: str) -> bool:
     )
 
 
+def _is_special_ws(c: Dict[str, Any]) -> bool:
+    if _awnix_wm is not None:
+        return _awnix_wm.is_special_workspace(c)
+    ws = c.get("workspace") or {}
+    ws_name = str(ws.get("name") or "").strip()
+    try:
+        ws_id = int(ws.get("id") or 0)
+    except (TypeError, ValueError):
+        ws_id = 0
+    return ws_name.startswith("special:") or ws_id < 0
+
+
 def _is_user_win(c: Dict[str, Any], ws_id: int) -> bool:
-    if int((c.get("workspace") or {}).get("id") or 0) != ws_id:
+    if not isinstance(c, dict):
         return False
+    if _is_special_ws(c):
+        return False
+    c_ws_id = int((c.get("workspace") or {}).get("id") or 0)
+    if c_ws_id <= 0 or c_ws_id != ws_id:
+        return False
+    if not c.get("mapped", True):
+        return False
+    if _awnix_wm is not None:
+        return bool(_awnix_wm.classify_window(c).get("manageable", True))
     if _is_portal_or_modal(c):
         return False
     if c.get("pinned"):
@@ -300,7 +330,7 @@ def _is_user_win(c: Dict[str, Any], ws_id: int) -> bool:
     cls = str(c.get("class") or "")
     if _is_shell_ignored_class(cls):
         return False
-    return bool(c.get("mapped", True))
+    return True
 
 
 def _is_fullscreen_win(c: Optional[Dict[str, Any]]) -> bool:
@@ -349,22 +379,33 @@ def apply_tile() -> int:
         for c in clients
     ):
         return 0
-    cmds: List[str] = []
+    stage_move_cmds: List[str] = []
+    tile_cmds: List[str] = []
     # Restore any windows parked in per-workspace special:stage-<ws> back to their home workspace
+    # in two phases so Hyprland 0.45+ never receives `settiled` while a window is still in `special:*`.
+    # Crucially, skip all other `special:*` workspaces (such as `special:hotbar` / `special:minimized`)!
     restored_count = 0
     for c in clients:
+        if not isinstance(c, dict):
+            continue
         ws_name = str((c.get("workspace") or {}).get("name") or "")
         home_ws = _parse_stage_ws_id(ws_name)
         if home_ws is not None and c.get("address"):
             addr = str(c["address"])
-            cmds.append(f"dispatch movetoworkspacesilent {home_ws},address:{addr}")
-            cmds.append(f"dispatch settiled address:{addr}")
+            stage_move_cmds.append(f"dispatch movetoworkspacesilent {home_ws},address:{addr}")
+            tile_cmds.append(f"dispatch settiled address:{addr}")
             restored_count += 1
     wins = [c for c in clients if _is_user_win(c, ws_id)]
     for c in wins:
-        if c.get("floating"):
-            cmds.append(f"dispatch settiled address:{c['address']}")
-    hypr_batch(cmds)
+        if _is_special_ws(c):
+            continue
+        if c.get("floating") and c.get("address"):
+            tile_cmds.append(f"dispatch settiled address:{c['address']}")
+    if stage_move_cmds:
+        hypr_batch(stage_move_cmds)
+        time.sleep(0.025)
+    if tile_cmds:
+        hypr_batch(tile_cmds)
     _stage_ipc({"cmd": "refresh"}, timeout=0.2)
     _touch_self()
     return len(wins) + restored_count
@@ -992,8 +1033,45 @@ def apply_toggle_fullscreen() -> Dict[str, Any]:
     return {"action": "noop", "targets": []}
 
 
+def _self_test() -> int:
+    assert _awnix_wm is not None, "awnix_wm module must be importable from awnix-layout-mode"
+    # 1. Default-universal unknown app classification + chrome/panel/special exclusions
+    assert _is_user_win({"address": "0x1", "class": "brand-new-unknown-app", "mapped": True, "workspace": {"id": 2, "name": "2"}}, 2) is True
+    assert _is_user_win({"address": "0x2", "class": "Desk", "title": "AitherShell — Terminal", "mapped": True, "workspace": {"id": 2, "name": "2"}}, 2) is True
+    assert _is_user_win({"address": "0x3", "class": "Desk", "title": "Aither spirit", "mapped": True, "workspace": {"id": 2, "name": "2"}}, 2) is False
+    assert _is_user_win({"address": "0x4", "class": "chrome-127.0.0.1__embed_taskbar-Default", "mapped": True, "workspace": {"id": 2, "name": "2"}}, 2) is False
+    assert _is_user_win({"address": "0x5", "class": "foot", "mapped": True, "workspace": {"id": -66, "name": "special:hotbar"}}, -66) is False
+    assert _is_user_win({"address": "0x6", "class": "foot", "mapped": True, "workspace": {"id": -67, "name": "special:minimized"}}, -67) is False
+
+    # 2. apply_tile MUST skip special:hotbar / special:minimized windows (zero settiled on special:*)
+    global hypr_json, hypr_batch, _stage_ipc, _touch_self
+    orig_json, orig_batch, orig_stage, orig_touch = hypr_json, hypr_batch, _stage_ipc, _touch_self
+    dispatched_batches: List[List[str]] = []
+    fake_clients = [
+        {"address": "0xreal", "class": "brand-new-app", "floating": True, "mapped": True, "workspace": {"id": 3, "name": "3"}},
+        {"address": "0xdocked", "class": "foot", "floating": True, "mapped": True, "workspace": {"id": -66, "name": "special:hotbar"}},
+        {"address": "0xmin", "class": "chromium-browser", "floating": True, "mapped": True, "workspace": {"id": -67, "name": "special:minimized"}},
+    ]
+    try:
+        hypr_json = lambda cmd: {"id": 3, "name": "3"} if cmd == ["activeworkspace"] else (fake_clients if cmd == ["clients"] else [])
+        hypr_batch = lambda cmds: dispatched_batches.append(list(cmds))
+        _stage_ipc = lambda *_a, **_kw: None
+        _touch_self = lambda: None
+        apply_tile()
+    finally:
+        hypr_json, hypr_batch, _stage_ipc, _touch_self = orig_json, orig_batch, orig_stage, orig_touch
+    flat_cmds = [c for b in dispatched_batches for c in b]
+    assert "dispatch settiled address:0xreal" in flat_cmds, f"expected real window retiled: {flat_cmds}"
+    assert not any("0xdocked" in c or "0xmin" in c for c in flat_cmds), f"special:* windows must NEVER be retiled: {flat_cmds}"
+
+    print("awnix-layout-mode --self-test: PASS (awnix_wm classify + special:* retile guard + 2-phase stage restore)")
+    return 0
+
+
 def main() -> int:
     cmd = sys.argv[1] if len(sys.argv) > 1 else "cycle"
+    if cmd == "--self-test":
+        return _self_test()
     if cmd == "watch":
         return watch_loop()
     if cmd == "exit-fullscreen":

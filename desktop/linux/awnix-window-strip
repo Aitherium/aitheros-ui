@@ -16,6 +16,15 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set
 
+for _wm_dir in (Path(__file__).resolve().parent, Path.home() / ".local/bin"):
+    _wm_s = str(_wm_dir)
+    if _wm_dir.is_dir() and _wm_s not in sys.path:
+        sys.path.insert(0, _wm_s)
+try:
+    import awnix_wm as _awnix_wm
+except Exception:
+    _awnix_wm = None
+
 STATE_FILE = Path.home() / ".cache/awnix/window-strip-state.json"
 MINIMIZED_HOMES_FILE = Path.home() / ".local/state/awnix/minimized-homes.json"
 MINIMIZED_WS_CONF = Path.home() / ".config/hypr/conf.d/79-awnix-minimized-workspaces.conf"
@@ -412,6 +421,27 @@ def _parse_stage_ws_id(ws_name: str) -> int:
         return 0
 
 
+def _is_strip_ignored_client(c: Dict[str, Any]) -> bool:
+    if not isinstance(c, dict):
+        return True
+    if _awnix_wm is not None:
+        info = _awnix_wm.classify_window(c)
+        if not info.get("manageable", True):
+            return True
+    title = str(c.get("title") or "").strip()
+    cls = str(c.get("class") or "").strip()
+    cls_low = cls.lower()
+    return bool(
+        c.get("pinned") is True
+        or cls_low in IGNORE_CLASSES
+        or _is_desk_overlay(c)
+        or title in IGNORE_TITLES
+        or cls in IGNORE_TITLES
+        or "copilot_sidepanel" in cls_low
+        or "embed_taskbar" in cls_low
+    )
+
+
 def _docked_clients(clients: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Return real user windows parked in special:hotbar or special:minimized."""
     out: List[Dict[str, Any]] = []
@@ -421,18 +451,7 @@ def _docked_clients(clients: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         ws_name = str((c.get("workspace") or {}).get("name") or "")
         if ws_name not in DOCKED_SPECIAL_NAMES:
             continue
-        title = str(c.get("title") or "").strip()
-        cls = str(c.get("class") or "").strip()
-        cls_low = cls.lower()
-        if (
-            c.get("pinned") is True
-            or cls_low in IGNORE_CLASSES
-            or _is_desk_overlay(c)
-            or title in IGNORE_TITLES
-            or cls in IGNORE_TITLES
-            or "copilot_sidepanel" in cls_low
-            or "embed_taskbar" in cls_low
-        ):
+        if _is_strip_ignored_client(c):
             continue
         out.append(c)
     return out
@@ -564,34 +583,68 @@ def restore_docked_windows(
         targets = docked_on_cur if docked_on_cur else docked
 
     stage_on = _stage_mode_active()
-    cmds: List[str] = []
     restored_addrs: List[str] = []
-    last_addr = ""
-    last_target_ws = cur_ws
-    for c in targets:
-        addr = str(c.get("address") or "")
-        if not addr:
-            continue
-        hws = int((homes.get(_norm_addr(addr)) or {}).get("home_ws") or 0)
-        target_ws = cur_ws if one else (hws if hws > 0 else cur_ws)
-        last_addr = addr
-        last_target_ws = target_ws
-        restored_addrs.append(addr)
-        cmds.append(f"dispatch movetoworkspacesilent {target_ws},address:{addr}")
-        cmds.append(f"dispatch setprop address:{addr} alpha 1.00 lock")
-        if not stage_on and c.get("floating"):
-            cmds.append(f"dispatch settiled address:{addr}")
-    for m in mons if isinstance(mons, list) else []:
-        sp = str((m.get("specialWorkspace") or {}).get("name") or "")
-        if sp in DOCKED_SPECIAL_NAMES:
-            cmds.append(f"dispatch togglespecialworkspace {sp.split(':', 1)[1]}")
-    if last_target_ws != cur_ws and last_target_ws > 0:
-        cmds.append(f"dispatch workspace {last_target_ws}")
-    if last_addr:
-        cmds.append(f"dispatch alterzorder top,address:{last_addr}")
-        cmds.append(f"dispatch focuswindow address:{last_addr}")
-    if cmds:
-        subprocess.run(["hyprctl", "--batch", " ; ".join(cmds)], check=False)
+    if _awnix_wm is not None:
+        def _strip_batch(batch_cmds: List[str]) -> bool:
+            if batch_cmds:
+                subprocess.run(["hyprctl", "--batch", " ; ".join(batch_cmds)], check=False)
+            return True
+
+        for idx_t, c in enumerate(targets):
+            addr = str(c.get("address") or "")
+            if not addr:
+                continue
+            hws = int((homes.get(_norm_addr(addr)) or {}).get("home_ws") or 0)
+            target_ws = cur_ws if one else (hws if hws > 0 else cur_ws)
+            restored_addrs.append(addr)
+            _awnix_wm.restore_window(
+                addr,
+                target_ws=target_ws,
+                retile_if_tile_mode=not stage_on,
+                focus=(idx_t == len(targets) - 1),
+                clients=clients,
+                active_ws=cur_ws,
+                _hypr_batch_fn=_strip_batch,
+                _sleep_fn=time.sleep,
+                _load_homes_fn=lambda: homes,
+                _release_home_fn=lambda _a: None,
+                _layout_mode_fn=lambda: "cascade" if stage_on else "tile",
+            )
+        close_special_cmds: List[str] = []
+        for m in mons if isinstance(mons, list) else []:
+            sp = str((m.get("specialWorkspace") or {}).get("name") or "")
+            if sp in DOCKED_SPECIAL_NAMES:
+                close_special_cmds.append(f"dispatch togglespecialworkspace {sp.split(':', 1)[1]}")
+        if close_special_cmds:
+            subprocess.run(["hyprctl", "--batch", " ; ".join(close_special_cmds)], check=False)
+    else:
+        cmds: List[str] = []
+        last_addr = ""
+        last_target_ws = cur_ws
+        for c in targets:
+            addr = str(c.get("address") or "")
+            if not addr:
+                continue
+            hws = int((homes.get(_norm_addr(addr)) or {}).get("home_ws") or 0)
+            target_ws = cur_ws if one else (hws if hws > 0 else cur_ws)
+            last_addr = addr
+            last_target_ws = target_ws
+            restored_addrs.append(addr)
+            cmds.append(f"dispatch movetoworkspacesilent {target_ws},address:{addr}")
+            cmds.append(f"dispatch setprop address:{addr} alpha 1.00 lock")
+            if not stage_on and c.get("floating"):
+                cmds.append(f"dispatch settiled address:{addr}")
+        for m in mons if isinstance(mons, list) else []:
+            sp = str((m.get("specialWorkspace") or {}).get("name") or "")
+            if sp in DOCKED_SPECIAL_NAMES:
+                cmds.append(f"dispatch togglespecialworkspace {sp.split(':', 1)[1]}")
+        if last_target_ws != cur_ws and last_target_ws > 0:
+            cmds.append(f"dispatch workspace {last_target_ws}")
+        if last_addr:
+            cmds.append(f"dispatch alterzorder top,address:{last_addr}")
+            cmds.append(f"dispatch focuswindow address:{last_addr}")
+        if cmds:
+            subprocess.run(["hyprctl", "--batch", " ; ".join(cmds)], check=False)
     if restored_addrs:
         release_minimized_homes(restored_addrs, homes_path=homes_path, conf_path=conf_path)
     return len(targets)
@@ -617,15 +670,7 @@ def _sorted_windows(
         ws = c.get("workspace") or {}
         ws_name = str(ws.get("name") or "")
         ws_id = int(ws.get("id") or 0)
-        if (
-            c.get("pinned") is True
-            or cls_low in IGNORE_CLASSES
-            or _is_desk_overlay(c)
-            or title in IGNORE_TITLES
-            or cls in IGNORE_TITLES
-            or "copilot_sidepanel" in cls_low
-            or "embed_taskbar" in cls_low
-        ):
+        if _is_strip_ignored_client(c):
             continue
         if ws_name in ("special:desk-nudge-muted", "special:awnix-right", "special:awnix-left") or c.get("mapped") is False:
             continue
@@ -791,8 +836,21 @@ def minimize_active_window(
     title = str(aw.get("title") or cls or "Window")
     ws = aw.get("workspace") or {}
     ws_id = int(ws.get("id") or 0)
-    if not addr or cls.lower() in IGNORE_CLASSES or _is_desk_overlay(aw) or title in IGNORE_TITLES or aw.get("pinned") is True:
+    if not addr or _is_strip_ignored_client(aw):
         return False
+    if _awnix_wm is not None:
+        res = _awnix_wm.minimize_window(
+            addr,
+            record_home=True,
+            use_hotbar_ipc=False,
+            target_special="special:minimized",
+            _hypr_json_fn=lambda args: [aw] if args == ["clients"] else [],
+            _hypr_batch_fn=lambda batch_cmds: subprocess.run(["hyprctl", "--batch", " ; ".join(batch_cmds)], check=False) if batch_cmds else None,
+            _record_home_fn=lambda a, w_id, c_s, t_s: record_minimized_home(
+                a, w_id, c_s, t_s, homes_path=homes_path, conf_path=conf_path
+            ),
+        )
+        return bool(res.get("ok"))
     if ws_id > 0:
         record_minimized_home(addr, ws_id, cls, title, homes_path=homes_path, conf_path=conf_path)
     subprocess.run(["hyprctl", "dispatch", "movetoworkspacesilent", f"special:minimized,address:{addr}"], check=False)
@@ -1044,6 +1102,26 @@ def main(argv: List[str]) -> int:
             )
             _notify_waybar_strip()
             return 0
+        if w["ws_id"] < 0 and _awnix_wm is not None:
+            _awnix_wm.restore_window(
+                addr,
+                target_ws=target_ws,
+                retile_if_tile_mode=not stage_on,
+                focus=True,
+                active_ws=cur_ws,
+                _hypr_json_fn=lambda args: _hypr_json(args[0]) if args else None,
+                _hypr_batch_fn=lambda cmds_b: subprocess.run(
+                    ["hyprctl", "--batch", " ; ".join(cmds_b)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                ) if cmds_b else None,
+                _sleep_fn=time.sleep,
+                _release_home_fn=lambda a: release_minimized_homes([a]),
+                _layout_mode_fn=lambda: "cascade" if stage_on else "tile",
+            )
+            _notify_waybar_strip()
+            return 0
         if w["ws_id"] < 0:
             batch_cmds.append(f"dispatch movetoworkspacesilent {target_ws},address:{addr}")
             batch_cmds.append(f"dispatch setprop address:{addr} alpha 1.00 lock")
@@ -1076,14 +1154,53 @@ def main(argv: List[str]) -> int:
             release_minimized_homes([addr])
         _notify_waybar_strip()
     elif action == "minimize" and addr:
-        if w["ws_id"] > 0:
-            record_minimized_home(addr, w["ws_id"], w.get("class", ""), w.get("title", ""))
-        subprocess.run(["hyprctl", "dispatch", "movetoworkspacesilent", f"special:minimized,address:{addr}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        if _awnix_wm is not None:
+            _awnix_wm.minimize_window(
+                addr,
+                record_home=(w["ws_id"] > 0),
+                use_hotbar_ipc=False,
+                target_special="special:minimized",
+                _hypr_json_fn=lambda args: [{
+                    "address": addr,
+                    "class": w.get("class", ""),
+                    "title": w.get("title", ""),
+                    "workspace": {"id": w["ws_id"], "name": w.get("ws_name", "")},
+                }] if args == ["clients"] else [],
+                _hypr_batch_fn=lambda cmds_b: subprocess.run(
+                    ["hyprctl", "--batch", " ; ".join(cmds_b)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                ) if cmds_b else None,
+                _record_home_fn=lambda a, w_id, c_s, t_s: record_minimized_home(a, w_id, c_s, t_s),
+            )
+        else:
+            if w["ws_id"] > 0:
+                record_minimized_home(addr, w["ws_id"], w.get("class", ""), w.get("title", ""))
+            subprocess.run(["hyprctl", "dispatch", "movetoworkspacesilent", f"special:minimized,address:{addr}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
         _notify_waybar_strip()
     elif action == "close" and addr:
-        subprocess.run(["hyprctl", "dispatch", "closewindow", f"address:{addr}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-        if w["ws_id"] < 0:
-            release_minimized_homes([addr])
+        if _awnix_wm is not None:
+            _awnix_wm.close_window(
+                addr,
+                client={
+                    "address": addr,
+                    "class": w.get("class", ""),
+                    "title": w.get("title", ""),
+                    "workspace": {"id": w["ws_id"], "name": w.get("ws_name", "")},
+                },
+                _hypr_batch_fn=lambda cmds_b: subprocess.run(
+                    ["hyprctl", "--batch", " ; ".join(cmds_b)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                ) if cmds_b else None,
+                _release_home_fn=lambda a: release_minimized_homes([a]),
+            )
+        else:
+            subprocess.run(["hyprctl", "dispatch", "closewindow", f"address:{addr}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            if w["ws_id"] < 0:
+                release_minimized_homes([addr])
         _notify_waybar_strip()
     return 0
 
