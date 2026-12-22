@@ -4,8 +4,8 @@
 Verbs:
   awnix-ext init <id> [--name N] [--runtime web-host|gtk4|binary] [--out-dir DIR] [--json]
   awnix-ext register <manifest.json> [--no-verify] [--live-smoke] [--require-signed] [--no-reload] [--json]
-  awnix-ext verify <id> [--live-smoke] [--require-signed] [--json]
-  awnix-ext sign <id> [--key-path PATH] [--signer NAME] [--json]
+  awnix-ext verify (<id> | --all [--user-only]) [--live-smoke] [--require-signed] [--json]
+  awnix-ext sign (<id> | --all [--out-dir DIR [--bundled-dir DIR]]) [--key-path PATH] [--signer NAME] [--json]
   awnix-ext remove <id> [--no-reload] [--json]
   awnix-ext list [--user-only] [--json]
   awnix-ext inspect <id> [--json]
@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -78,6 +79,57 @@ def _cmd_register(args: argparse.Namespace) -> int:
 
 
 def _cmd_sign(args: argparse.Namespace) -> int:
+    if args.all and args.id:
+        err = {"ok": False, "error": "Cannot specify both an extension <id> and --all"}
+        if args.json:
+            _print_json(err)
+        else:
+            print(f"error: {err['error']}", file=sys.stderr)
+        return 2
+    if not args.all and not args.id:
+        err = {"ok": False, "error": "Provide an extension <id> or pass --all"}
+        if args.json:
+            _print_json(err)
+        else:
+            print(f"error: {err['error']}", file=sys.stderr)
+        return 2
+
+    if args.all:
+        if args.out_dir:
+            eff_key_path = args.key_path
+            if eff_key_path is None:
+                env_kp = os.environ.get("AWSEAL_KEY_PATH", "").strip()
+                if env_kp:
+                    eff_key_path = env_kp
+                else:
+                    default_kp = Path.home() / ".aither" / "awseal" / "signing.key"
+                    if default_kp.is_file():
+                        eff_key_path = str(default_kp)
+            res = ext_reg.sign_bundled_manifests(
+                src_dir=args.bundled_dir,
+                out_dir=args.out_dir,
+                key_path=eff_key_path,
+                signer=args.signer or "aitheros-ui-release",
+            )
+        else:
+            res = ext_reg.sign_all_extensions(
+                key_path=args.key_path,
+                signer=args.signer or "",
+            )
+        if args.json:
+            _print_json(res)
+        else:
+            if not res.get("results") and not res.get("ok"):
+                print(f"error: {res.get('error')}", file=sys.stderr)
+                return 1
+            for item in res.get("results") or []:
+                status = "SIGNED" if item.get("ok") else "FAIL"
+                detail = item.get("sig_path") or item.get("error") or item.get("status", "")
+                print(f"[{status}] {item.get('id', '?')}: {detail}")
+            signed_n = int(res.get("signed") if isinstance(res.get("signed"), int) and not isinstance(res.get("signed"), bool) else res.get("count", 0))
+            print(f"Summary: {signed_n}/{res.get('total', 0)} signed ({res.get('failed', 0)} failed)")
+        return 0 if res.get("ok") else 1
+
     res = ext_reg.sign_extension(
         args.id,
         key_path=args.key_path,
@@ -96,49 +148,75 @@ def _cmd_sign(args: argparse.Namespace) -> int:
     return 0 if res["ok"] else 1
 
 
+def _print_verify_result(payload: Dict[str, Any]) -> None:
+    overall_ok = bool(payload.get("ok"))
+    status = "PASS" if overall_ok else "FAIL"
+    print(f"[{status}] {payload.get('id', '?')}")
+    sig_res = payload.get("signature") or {}
+    if sig_res:
+        sig_mark = "OK" if sig_res.get("ok") else "ERR"
+        sig_detail = sig_res.get("error") or sig_res.get("detail") or sig_res.get("status", "ok")
+        print(f"  [{sig_mark}] signature ({sig_res.get('status', 'unknown')}): {sig_detail}")
+    pf = payload.get("preflight") or {}
+    for chk in pf.get("checks", []):
+        mark = "OK" if chk["ok"] else "ERR"
+        print(f"  [{mark}] {chk['kind']} {chk['target']}: {chk['detail']}")
+    if payload.get("error") and not pf.get("checks"):
+        print(f"  [ERR] manifest: {payload['error']}")
+    smoke = payload.get("live_wm_smoke")
+    if smoke is not None:
+        mark = "OK" if smoke.get("ok") else "ERR"
+        print(f"  [{mark}] live_wm_smoke: {smoke.get('error') or 'passed'}")
+
+
 def _cmd_verify(args: argparse.Namespace) -> int:
-    manifest = ext_reg.get_extension(args.id)
-    if manifest is None:
-        err = {"ok": False, "id": args.id, "error": f"Extension not found: {args.id}"}
+    if args.all and args.id:
+        err = {"ok": False, "error": "Cannot specify both an extension <id> and --all"}
         if args.json:
             _print_json(err)
         else:
             print(f"error: {err['error']}", file=sys.stderr)
+        return 2
+    if not args.all and not args.id:
+        err = {"ok": False, "error": "Provide an extension <id> or pass --all"}
+        if args.json:
+            _print_json(err)
+        else:
+            print(f"error: {err['error']}", file=sys.stderr)
+        return 2
+
+    if args.all:
+        batch = ext_reg.verify_all_extensions(
+            include_bundled=not args.user_only,
+            require_signed=bool(args.require_signed),
+            live_wm_smoke=bool(args.live_smoke),
+        )
+        if args.json:
+            _print_json(batch)
+        else:
+            for item in batch.get("results") or []:
+                _print_verify_result(item)
+            print(f"Summary: {batch['passed']}/{batch['total']} passed ({batch['failed']} failed)")
+        return 0 if batch["ok"] else 1
+
+    payload = ext_reg.verify_extension(
+        args.id,
+        include_bundled=not args.user_only,
+        require_signed=bool(args.require_signed),
+        live_wm_smoke=bool(args.live_smoke),
+    )
+    if not payload.get("ok") and "preflight" not in payload:
+        if args.json:
+            _print_json(payload)
+        else:
+            print(f"error: {payload.get('error')}", file=sys.stderr)
         return 1
 
-    user_mf = ext_reg.extension_manifest_path(args.id)
-    mf_path = user_mf if user_mf.is_file() else (ext_reg.default_bundled_dir() / f"{args.id}.extension.json")
-    sig_res = ext_reg.verify_extension_signature(mf_path, require_signed=bool(args.require_signed))
-
-    pf = ext_reg.preflight_extension(manifest)
-    smoke = None
-    overall_ok = bool(pf["ok"]) and bool(sig_res["ok"])
-    if overall_ok and args.live_smoke:
-        smoke = ext_reg._run_live_wm_smoke(args.id)
-        overall_ok = bool(smoke.get("ok"))
-
-    payload: Dict[str, Any] = {
-        "ok": overall_ok,
-        "id": args.id,
-        "preflight": pf,
-        "signature": sig_res,
-        "live_wm_smoke": smoke,
-    }
     if args.json:
         _print_json(payload)
     else:
-        status = "PASS" if overall_ok else "FAIL"
-        print(f"[{status}] {args.id}")
-        sig_mark = "OK" if sig_res["ok"] else "ERR"
-        sig_detail = sig_res.get("error") or sig_res.get("detail") or sig_res.get("status", "ok")
-        print(f"  [{sig_mark}] signature ({sig_res.get('status', 'unknown')}): {sig_detail}")
-        for chk in pf.get("checks", []):
-            mark = "OK" if chk["ok"] else "ERR"
-            print(f"  [{mark}] {chk['kind']} {chk['target']}: {chk['detail']}")
-        if smoke is not None:
-            mark = "OK" if smoke.get("ok") else "ERR"
-            print(f"  [{mark}] live_wm_smoke: {smoke.get('error') or 'passed'}")
-    return 0 if overall_ok else 1
+        _print_verify_result(payload)
+    return 0 if payload["ok"] else 1
 
 
 def _cmd_remove(args: argparse.Namespace) -> int:
@@ -375,14 +453,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_reg.add_argument("--no-reload", action="store_true", help="Skip Hyprland reload after compilation")
     p_reg.add_argument("--json", action="store_true")
 
-    p_ver = sub.add_parser("verify", help="Verify an installed/bundled extension")
-    p_ver.add_argument("id")
+    p_ver = sub.add_parser("verify", help="Verify one or all installed/bundled extensions")
+    p_ver.add_argument("id", nargs="?", default=None, help="Extension slug id (omit when using --all)")
+    p_ver.add_argument("--all", action="store_true", help="Verify all installed and bundled extensions")
+    p_ver.add_argument("--user-only", action="store_true", help="With --all, verify only user-registered extensions")
     p_ver.add_argument("--live-smoke", action="store_true")
     p_ver.add_argument("--require-signed", action="store_true", help="Fail closed unless extension carries a valid awseal signature")
     p_ver.add_argument("--json", action="store_true")
 
-    p_sgn = sub.add_parser("sign", help="Sign a registered extension directory with awseal Ed25519 provenance")
-    p_sgn.add_argument("id")
+    p_sgn = sub.add_parser("sign", help="Sign one or all extension directories with awseal Ed25519 provenance")
+    p_sgn.add_argument("id", nargs="?", default=None, help="Extension slug id (omit when using --all)")
+    p_sgn.add_argument("--all", action="store_true", help="Sign all user-registered extensions (or bundled manifests with --out-dir)")
+    p_sgn.add_argument("--out-dir", default=None, help="With --all, stage and sign bundled manifests into DIR/<id>/")
+    p_sgn.add_argument("--bundled-dir", default=None, help="Optional source directory of bundled *.extension.json files")
     p_sgn.add_argument("--key-path", default=None, help="Optional path to Ed25519 signing key")
     p_sgn.add_argument("--signer", default="", help="Optional signer identifier")
     p_sgn.add_argument("--json", action="store_true")
