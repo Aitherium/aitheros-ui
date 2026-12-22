@@ -41,10 +41,12 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-for _wm_dir in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
-    _wm_s = str(_wm_dir)
-    if _wm_dir.is_dir() and _wm_s not in sys.path:
-        sys.path.insert(0, _wm_s)
+_wm_self_dir = str(Path(__file__).resolve().parent)
+if _wm_self_dir not in sys.path:
+    sys.path.insert(0, _wm_self_dir)
+_wm_local_bin = Path.home() / ".local" / "bin"
+if _wm_local_bin.is_dir() and str(_wm_local_bin) not in sys.path:
+    sys.path.append(str(_wm_local_bin))
 try:
     import awnix_wm as _awnix_wm
 except Exception:
@@ -54,7 +56,11 @@ RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()
 SOCK_PATH = RUNTIME_DIR / "awnix-desktop-scrubber.sock"
 STAGE_SOCK = RUNTIME_DIR / "awnix-stage.sock"
 LAYOUT_STATE_FILE = Path.home() / ".config/awnix/layout-mode.json"
-MINIMIZED_HOMES_FILE = Path.home() / ".local/state/awnix/minimized-homes.json"
+MINIMIZED_HOMES_FILE = getattr(
+    _awnix_wm,
+    "MINIMIZED_HOMES_FILE",
+    Path.home() / ".local/state/awnix/minimized-homes.json",
+)
 STAGE_WS_PREFIX = _awnix_wm.STAGE_WS_PREFIX if _awnix_wm is not None else "special:stage-"
 
 _FALLBACK_IGNORED_CLASSES = {
@@ -297,8 +303,12 @@ def _norm_addr(addr: Any) -> str:
 
 
 def _load_minimized_homes() -> Dict[str, Dict[str, Any]]:
-    if _awnix_wm is not None and MINIMIZED_HOMES_FILE == (Path.home() / ".local/state/awnix/minimized-homes.json"):
-        return _awnix_wm.load_minimized_homes()
+    if _awnix_wm is not None and hasattr(_awnix_wm, "load_minimized_homes"):
+        default_p = getattr(_awnix_wm, "MINIMIZED_HOMES_FILE", Path.home() / ".local/state/awnix/minimized-homes.json")
+        if MINIMIZED_HOMES_FILE == default_p:
+            return _awnix_wm.load_minimized_homes()
+        if hasattr(_awnix_wm, "save_minimized_homes"):
+            return _awnix_wm.load_minimized_homes(path=MINIMIZED_HOMES_FILE)
     try:
         if MINIMIZED_HOMES_FILE.is_file():
             raw = json.loads(MINIMIZED_HOMES_FILE.read_text(encoding="utf-8", errors="ignore"))
@@ -369,10 +379,14 @@ def build_desktop_cards(
         addr = str(c.get("address") or "")
         stage_home = _parse_stage_ws_id(ws_name)
         is_docked_min = (
-            ws_name in SPECIAL_STAGE_NAMES
-            or ws_name.startswith("special:hotbar")
-            or ws_name.startswith("special:minimized")
-        )
+            _awnix_wm.is_docked_minimized_workspace(c)
+            if (_awnix_wm is not None and hasattr(_awnix_wm, "is_docked_minimized_workspace"))
+            else (
+                ws_name in SPECIAL_STAGE_NAMES
+                or ws_name.startswith("special:hotbar")
+                or ws_name.startswith("special:minimized")
+            )
+        ) or ws_name == "special:stage"
         min_home = 0
         if is_docked_min:
             try:

@@ -35,10 +35,12 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-for _wm_dir in (Path(__file__).resolve().parent, Path.home() / ".local/bin"):
-    _wm_s = str(_wm_dir)
-    if _wm_dir.is_dir() and _wm_s not in sys.path:
-        sys.path.insert(0, _wm_s)
+_wm_self_dir = str(Path(__file__).resolve().parent)
+if _wm_self_dir not in sys.path:
+    sys.path.insert(0, _wm_self_dir)
+_wm_local_bin = Path.home() / ".local/bin"
+if _wm_local_bin.is_dir() and str(_wm_local_bin) not in sys.path:
+    sys.path.append(str(_wm_local_bin))
 try:
     import awnix_wm as _awnix_wm
 except Exception:
@@ -398,6 +400,8 @@ def apply_tile() -> int:
     # in two phases so Hyprland 0.45+ never receives `settiled` while a window is still in `special:*`.
     # Crucially, skip all other `special:*` workspaces (such as `special:hotbar` / `special:minimized`)!
     restored_count = 0
+    restored_addrs: List[str] = []
+    reanchor_cmds: List[str] = []
     for c in clients:
         if not isinstance(c, dict):
             continue
@@ -407,6 +411,9 @@ def apply_tile() -> int:
             addr = str(c["address"])
             stage_move_cmds.append(f"dispatch movetoworkspacesilent {home_ws},address:{addr}")
             tile_cmds.append(f"dispatch settiled address:{addr}")
+            if home_ws != ws_id:
+                reanchor_cmds.append(f"dispatch movetoworkspacesilent {home_ws},address:{addr}")
+            restored_addrs.append(addr)
             restored_count += 1
     wins = [c for c in clients if _is_user_win(c, ws_id)]
     for c in wins:
@@ -418,8 +425,15 @@ def apply_tile() -> int:
         hypr_batch(stage_move_cmds)
         time.sleep(0.025)
     if tile_cmds:
-        hypr_batch(tile_cmds)
+        hypr_batch(tile_cmds + reanchor_cmds)
+    if restored_addrs and _awnix_wm is not None and hasattr(_awnix_wm, "release_minimized_homes"):
+        try:
+            _awnix_wm.release_minimized_homes(restored_addrs)
+        except Exception:
+            pass
     _stage_ipc({"cmd": "refresh"}, timeout=0.2)
+    if _awnix_wm is not None and hasattr(_awnix_wm, "notify_waybar_strip"):
+        _awnix_wm.notify_waybar_strip()
     _touch_self()
     return len(wins) + restored_count
 
@@ -864,6 +878,8 @@ def plan_fullscreen_isolate(
     active_win: Optional[Dict[str, Any]],
     clients: List[Dict[str, Any]],
     workspaces: Optional[List[Dict[str, Any]]] = None,
+    *,
+    minimized_homes: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Pure planner for fullscreen-isolate:
     - Enforces ONE universal rule via `awnix_wm.classify_window`: EVERY manageable app (including
@@ -899,13 +915,27 @@ def plan_fullscreen_isolate(
     for c in (clients or []):
         if not isinstance(c, dict) or not c.get("mapped", True):
             continue
-        wid = int((c.get("workspace") or {}).get("id") or 0)
+        ws_obj = c.get("workspace") or {}
+        wid = int(ws_obj.get("id") or 0)
         if wid > 0 and _is_manageable_client(c):
             occupied_ws.add(wid)
+        else:
+            stage_wid = _parse_stage_ws_id(str(ws_obj.get("name") or ""))
+            if stage_wid is not None and stage_wid > 0:
+                occupied_ws.add(stage_wid)
     for ws in (workspaces or []):
         wid = int(ws.get("id") or 0)
         if wid > 0 and int(ws.get("windows") or 0) > 0:
             occupied_ws.add(wid)
+    if minimized_homes:
+        for info in minimized_homes.values():
+            if isinstance(info, dict):
+                try:
+                    hws = int(info.get("home_ws") or 0)
+                except (TypeError, ValueError):
+                    hws = 0
+                if hws > 0:
+                    occupied_ws.add(hws)
 
     cmds: List[str] = []
     target_ws: int | None = None
@@ -942,7 +972,8 @@ def apply_fullscreen_isolate(target_addr: str = "") -> Dict[str, Any]:
     workspaces = hypr_json(["workspaces"]) or []
     ws_id = int(aws.get("id") or 0) if isinstance(aws, dict) else 0
     target = _resolve_target_client(target_addr, aw, clients, active_ws_id=ws_id or None)
-    plan = plan_fullscreen_isolate(target, clients, workspaces)
+    homes = _awnix_wm.load_minimized_homes() if _awnix_wm is not None else None
+    plan = plan_fullscreen_isolate(target, clients, workspaces, minimized_homes=homes)
     if plan["cmds"]:
         hypr_batch(plan["cmds"])
         _touch_self()

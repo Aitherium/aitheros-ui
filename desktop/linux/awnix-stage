@@ -114,10 +114,12 @@ DESK_OVERLAY_TITLES = {
 }
 
 
-for _wm_dir in (Path(__file__).resolve().parent, Path.home() / ".local/bin"):
-    _wm_s = str(_wm_dir)
-    if _wm_dir.is_dir() and _wm_s not in sys.path:
-        sys.path.insert(0, _wm_s)
+_wm_self_dir = str(Path(__file__).resolve().parent)
+if _wm_self_dir not in sys.path:
+    sys.path.insert(0, _wm_self_dir)
+_wm_local_bin = Path.home() / ".local/bin"
+if _wm_local_bin.is_dir() and str(_wm_local_bin) not in sys.path:
+    sys.path.append(str(_wm_local_bin))
 
 try:
     import awnix_wm as _awnix_wm
@@ -890,6 +892,43 @@ def collect_workspace_stage_state(
     return _dedup_tab_groups(active_wins), _dedup_tab_groups(staged_wins)
 
 
+def _is_docked_minimized(c: Any) -> bool:
+    if _awnix_wm is not None and hasattr(_awnix_wm, "is_docked_minimized_workspace"):
+        return _awnix_wm.is_docked_minimized_workspace(c)
+    ws_name = str((c.get("workspace") or {}).get("name") or "") if isinstance(c, dict) else str(c or "")
+    return ws_name in ("special:hotbar", "special:minimized") or ws_name.startswith(("special:hotbar", "special:minimized"))
+
+
+def collect_workspace_minimized_state(
+    ws_id: int,
+    clients: Optional[List[Dict[str, Any]]] = None,
+    homes: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """Return all manageable minimized apps (`special:hotbar` / `special:minimized`) belonging to `ws_id`,
+    plus any unhomed/orphaned minimized apps so NO minimized app can ever vanish in Stage Manager.
+    """
+    if clients is None:
+        clients = hypr_json(["clients"]) or []
+    if _awnix_wm is not None and hasattr(_awnix_wm, "minimized_windows_for_workspace"):
+        return _awnix_wm.minimized_windows_for_workspace(clients, ws_id, homes=homes, include_orphans=True)
+    out: List[Dict[str, Any]] = []
+    home_map = homes or {}
+    for c in clients:
+        if not isinstance(c, dict) or not _is_docked_minimized(c):
+            continue
+        if not is_stageable_window(c):
+            continue
+        addr = str(c.get("address") or "").strip().lower()
+        hws = int((home_map.get(addr) or {}).get("home_ws") or 0)
+        if hws == ws_id or hws <= 0:
+            rec = dict(c)
+            rec["home_ws"] = hws
+            rec["orphaned"] = hws <= 0
+            rec["minimized"] = True
+            out.append(rec)
+    return out
+
+
 def _has_open_modal_on_ws(ws_id: int, clients: List[Dict[str, Any]]) -> bool:
     return any(
         is_portal_or_modal(c)
@@ -916,8 +955,9 @@ def _save_manifest(clients: List[Dict[str, Any]]) -> None:
 def _resolve_window_home_ws(
     addr: str,
     clients: List[Dict[str, Any]],
+    homes: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Tuple[Optional[int], Optional[Dict[str, Any]]]:
-    """Resolve the real workspace ID (`>0`) that `addr` belongs to (active WS or `special:stage-<N>`)."""
+    """Resolve the real workspace ID (`>0`) that `addr` belongs to (active WS, `special:stage-<N>`, or minimized home)."""
     target = next((c for c in clients if isinstance(c, dict) and str(c.get("address") or "") == addr), None)
     if not target:
         return None, None
@@ -929,7 +969,60 @@ def _resolve_window_home_ws(
     stage_wid = parse_stage_ws_id(cname)
     if stage_wid is not None and stage_wid > 0:
         return stage_wid, target
+    if _is_docked_minimized(target):
+        home_map = homes if homes is not None else (_awnix_wm.load_minimized_homes() if _awnix_wm is not None else {})
+        norm = str(addr or "").strip().lower()
+        if norm and not norm.startswith("0x"):
+            norm = f"0x{norm}"
+        hws = int((home_map.get(norm) or {}).get("home_ws") or 0)
+        if hws > 0:
+            return hws, target
     return None, target
+
+
+def restore_minimized_onto_stage(
+    addr: str,
+    *,
+    ws_id: Optional[int] = None,
+    pair: bool = False,
+) -> Dict[str, Any]:
+    """Restore a minimized window cleanly via `awnix_wm.restore_window()` and bring it onto Active Stage."""
+    clean_addr = str(addr or "").strip()
+    if not clean_addr:
+        return {"ok": False, "reason": "missing_addr"}
+    clients = hypr_json(["clients"]) or []
+    aw_ws = hypr_json(["activeworkspace"]) or {}
+    active_ws_id = int(aw_ws.get("id") or 1)
+    homes = _awnix_wm.load_minimized_homes() if _awnix_wm is not None else {}
+    resolved_ws, target_client = _resolve_window_home_ws(clean_addr, clients, homes=homes)
+    dest_ws = int(ws_id or resolved_ws or active_ws_id or 1)
+    if _awnix_wm is not None:
+        _awnix_wm.restore_window(
+            clean_addr,
+            target_ws=dest_ws,
+            retile_if_tile_mode=False,
+            focus=False,
+            clients=clients,
+            active_ws=active_ws_id,
+            _hypr_batch_fn=hypr_batch,
+            _sleep_fn=time.sleep,
+            _load_homes_fn=lambda: homes,
+            _layout_mode_fn=lambda: "cascade",
+        )
+    else:
+        cmds = [f"dispatch movetoworkspacesilent {dest_ws},address:{clean_addr}"]
+        if dest_ws != active_ws_id:
+            cmds.append(f"dispatch workspace {dest_ws}")
+        cmds.append(f"dispatch setprop address:{clean_addr} alpha 1.00 lock")
+        hypr_batch(cmds)
+        time.sleep(0.025)
+    if pair:
+        res = pair_window_onto_stage(clean_addr)
+    else:
+        res = stage_workspace(dest_ws, focus_addr=clean_addr)
+    if isinstance(res, dict):
+        res["restored_from_minimized"] = True
+    return res
 
 
 def stage_workspace(
@@ -943,44 +1036,67 @@ def stage_workspace(
     - 1 primary window (or 2 paired windows) placed cleanly beside the left Stage Strip
     - All other windows on `ws_id` parked at FULL native resolution in `special:stage-<ws_id>`
     - Fullscreen state is always cleared cleanly so maximized Electron/Chromium windows never get stuck!
-    - When `ws_id` is None and `focus_addr` lives on another workspace or `special:stage-<N>`,
-      automatically switches to `<N>` and promotes `focus_addr` there instead of silently no-oping.
+    - When `ws_id` is None and `focus_addr` lives on another workspace, `special:stage-<N>`, or
+      `special:hotbar`/`special:minimized`, resolves its home desktop and promotes it cleanly.
     """
     _touch_self()
     aw_ws = hypr_json(["activeworkspace"]) or {}
     active_ws_id = int(aw_ws.get("id") or 1)
     clients = hypr_json(["clients"]) or []
+    homes = _awnix_wm.load_minimized_homes() if _awnix_wm is not None else {}
     pre_cmds: List[str] = []
+    restored_min_addr = ""
     if ws_id is None:
         ws_id = active_ws_id
         if focus_addr:
-            home_ws, target_client = _resolve_window_home_ws(focus_addr, clients)
+            home_ws, target_client = _resolve_window_home_ws(focus_addr, clients, homes=homes)
             if home_ws is not None and home_ws > 0:
                 ws_id = home_ws
-            elif target_client is not None:
-                # Rescuing a minimized/docked window (special:minimized / special:hotbar) onto current workspace
-                t_ws_name = str((target_client.get("workspace") or {}).get("name") or "")
-                if t_ws_name in ("special:minimized", "special:hotbar"):
-                    pre_cmds.append(f"dispatch movetoworkspacesilent {ws_id},address:{focus_addr}")
-                    target_client = dict(target_client)
-                    target_client["workspace"] = {"id": ws_id, "name": str(ws_id)}
-                    clients = [
-                        target_client if str(c.get("address") or "") == focus_addr else c
-                        for c in clients
-                    ]
+            if target_client is not None and _is_docked_minimized(target_client):
+                # Rescuing a minimized/docked window (special:minimized / special:hotbar) onto its home/active WS
+                pre_cmds.append(f"dispatch movetoworkspacesilent {ws_id},address:{focus_addr}")
+                restored_min_addr = focus_addr
+                target_client = dict(target_client)
+                target_client["workspace"] = {"id": ws_id, "name": str(ws_id)}
+                clients = [
+                    target_client if str(c.get("address") or "") == focus_addr else c
+                    for c in clients
+                ]
+    elif focus_addr:
+        target_client = next((c for c in clients if isinstance(c, dict) and str(c.get("address") or "") == focus_addr), None)
+        if target_client is not None and _is_docked_minimized(target_client):
+            pre_cmds.append(f"dispatch movetoworkspacesilent {ws_id},address:{focus_addr}")
+            restored_min_addr = focus_addr
+            target_client = dict(target_client)
+            target_client["workspace"] = {"id": ws_id, "name": str(ws_id)}
+            clients = [
+                target_client if str(c.get("address") or "") == focus_addr else c
+                for c in clients
+            ]
     if ws_id > 0 and active_ws_id > 0 and ws_id != active_ws_id and focus_addr:
         pre_cmds.append(f"dispatch workspace {ws_id}")
     if _has_open_modal_on_ws(ws_id, clients):
         return {"ok": False, "reason": "modal_open", "workspace": ws_id}
 
     active_wins, staged_wins = collect_workspace_stage_state(ws_id, clients)
+    minimized_wins = [
+        c for c in collect_workspace_minimized_state(ws_id, clients, homes=homes)
+        if str(c.get("address") or "") != restored_min_addr
+    ]
     all_ws_wins = active_wins + staged_wins
     if not all_ws_wins:
         if pre_cmds:
             hypr_batch(pre_cmds)
         _save_manifest(clients)
         _notify_waybar_strip()
-        return {"ok": True, "workspace": ws_id, "active": [], "staged": []}
+        return {
+            "ok": True,
+            "workspace": ws_id,
+            "active": [],
+            "staged": [],
+            "staged_count": 0,
+            "minimized_count": len(minimized_wins),
+        }
 
     # Resolve target active set (1 primary, or 2 paired)
     by_addr = {str(c["address"]): c for c in all_ws_wins}
@@ -1005,6 +1121,7 @@ def stage_workspace(
     active_set = {str(c["address"]) for c in target_active}
     to_park = [c for c in active_wins if str(c["address"]) not in active_set]
     total_staged = len(staged_wins) + len(to_park) - sum(1 for c in staged_wins if str(c["address"]) in active_set)
+    total_strip_items = max(0, total_staged) + len(minimized_wins)
 
     # Capture thumbnails of windows about to be parked BEFORE moving them off-screen
     # (only when staging the currently visible workspace so we never capture another WS's pixels!)
@@ -1025,7 +1142,7 @@ def stage_workspace(
         phase1.append(f"dispatch movetoworkspacesilent {sw_name},address:{addr}")
 
     # Phase 2: Place active window(s) into the crisp Stage Frame beside the Stage Strip
-    wa = work_area(include_strip=(total_staged > 0))
+    wa = work_area(include_strip=(total_strip_items > 0))
     wx, wy, ww, wh = wa
     gap = 10
     if len(target_active) == 1:
@@ -1037,11 +1154,13 @@ def stage_workspace(
         if not c.get("floating"):
             phase1.append(f"dispatch setfloating address:{addr}")
         # Subtle breathing room on 1-window stage (still >96% of frame)
-        pad_x = 6 if total_staged > 0 else 10
+        pad_x = 6 if total_strip_items > 0 else 10
         sw = max(480, ww - pad_x * 2)
         sh = max(320, wh - 6)
         sx = wx + pad_x
         sy = wy + 2
+        if restored_min_addr and addr == restored_min_addr:
+            phase2.append(f"dispatch setprop address:{addr} alpha 1.00 lock")
         phase2.append(f"dispatch resizewindowpixel exact {sw} {sh},address:{addr}")
         phase2.append(f"dispatch movewindowpixel exact {sx} {sy},address:{addr}")
         phase2.append(f"dispatch alterzorder top,address:{addr}")
@@ -1059,6 +1178,8 @@ def stage_workspace(
                 phase1.append(f"dispatch setfloating address:{addr}")
             sx = wx + 4 + idx * (pair_w + gap)
             sy = wy + 2
+            if restored_min_addr and addr == restored_min_addr:
+                phase2.append(f"dispatch setprop address:{addr} alpha 1.00 lock")
             phase2.append(f"dispatch resizewindowpixel exact {pair_w} {pair_h},address:{addr}")
             phase2.append(f"dispatch movewindowpixel exact {sx} {sy},address:{addr}")
             phase2.append(f"dispatch alterzorder top,address:{addr}")
@@ -1073,6 +1194,11 @@ def stage_workspace(
         time.sleep(0.07 if has_fs else 0.05)
     if phase2:
         hypr_batch(phase2)
+    if restored_min_addr and _awnix_wm is not None:
+        try:
+            _awnix_wm.release_minimized_home(restored_min_addr)
+        except Exception:
+            pass
     _touch_self()
     post_clients = hypr_json(["clients"]) or clients
     _save_manifest(post_clients)
@@ -1082,6 +1208,7 @@ def stage_workspace(
         "workspace": ws_id,
         "active": [str(c["address"]) for c in target_active[:2]],
         "staged_count": max(0, total_staged),
+        "minimized_count": len(minimized_wins),
     }
 
 
@@ -1101,16 +1228,20 @@ def park_active_window(addr: str = "") -> Dict[str, Any]:
     taddr = str(target["address"])
     tcls = str(target.get("class") or "")
     ttitle = str(target.get("title") or "")
-    ws_strip = Path.home() / ".local/bin/awnix-window-strip"
-    if ws_id > 0 and ws_strip.is_file():
-        subprocess.run(
-            [str(ws_strip), "record-home", taddr, str(ws_id), tcls, ttitle],
-            env=_hypr_env(),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=1.5,
-            check=False,
-        )
+    if ws_id > 0:
+        if _awnix_wm is not None:
+            _awnix_wm.record_minimized_home(taddr, ws_id, tcls, ttitle)
+        else:
+            ws_strip = Path.home() / ".local/bin/awnix-window-strip"
+            if ws_strip.is_file():
+                subprocess.run(
+                    [str(ws_strip), "record-home", taddr, str(ws_id), tcls, ttitle],
+                    env=_hypr_env(),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=1.5,
+                    check=False,
+                )
     capture_window_thumbnail(target)
     sw_name = stage_ws_name(ws_id)
     cmds = _unfullscreen_cmds(target)
@@ -1270,10 +1401,13 @@ def restore_all_staged_windows(*, retile: bool = True) -> Dict[str, Any]:
     Uses two-phase Hyprland batching so `settiled` reliably lands after `movetoworkspacesilent`.
     """
     _touch_self()
+    aw_ws = hypr_json(["activeworkspace"]) or {}
+    cur_active_ws = int(aw_ws.get("id") or 0) if isinstance(aw_ws, dict) else 0
     clients = hypr_json(["clients"]) or []
     restored: List[str] = []
     move_cmds: List[str] = []
     retile_cmds: List[str] = []
+    reanchor_cmds: List[str] = []
     seen_addrs: set[str] = set()
     for c in clients:
         ws_name = str((c.get("workspace") or {}).get("name") or "")
@@ -1286,34 +1420,43 @@ def restore_all_staged_windows(*, retile: bool = True) -> Dict[str, Any]:
         move_cmds.append(f"dispatch movetoworkspacesilent {home_ws},address:{addr}")
         if retile:
             retile_cmds.append(f"dispatch settiled address:{addr}")
+            # Hyprland 0.45+ `settiled` pulls inactive-WS floating windows onto the active workspace;
+            # immediately re-anchor onto `home_ws` so exiting Stage Manager never teleports apps across desktops!
+            if cur_active_ws <= 0 or home_ws != cur_active_ws:
+                reanchor_cmds.append(f"dispatch movetoworkspacesilent {home_ws},address:{addr}")
             seen_addrs.add(addr)
         restored.append(addr)
     if retile:
         # Retile floating stageable windows across ALL normal workspaces (ws_id > 0),
-        # not only the active workspace, so leaving Stage Manager / entering Zen Mode
-        # never leaves apps like Strata or Terminal stuck floating over tiled windows.
+        # re-anchoring inactive-workspace windows back to their own `ws_id` right after `settiled`.
         for c in clients:
             addr = str(c.get("address") or "")
             ws_id = int((c.get("workspace") or {}).get("id") or 0)
             if addr and addr not in seen_addrs and ws_id > 0 and is_stageable_window(c) and c.get("floating"):
                 retile_cmds.append(f"dispatch settiled address:{addr}")
+                if cur_active_ws <= 0 or ws_id != cur_active_ws:
+                    reanchor_cmds.append(f"dispatch movetoworkspacesilent {ws_id},address:{addr}")
                 seen_addrs.add(addr)
     if move_cmds:
         hypr_batch(move_cmds)
         if retile_cmds:
             time.sleep(0.05)
     if retile_cmds:
-        hypr_batch(retile_cmds)
-    ws_strip = Path.home() / ".local/bin/awnix-window-strip"
-    if restored and ws_strip.is_file():
-        for raddr in restored:
-            subprocess.Popen(
-                [str(ws_strip), "release-home", raddr],
-                env=_hypr_env(),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
+        hypr_batch(retile_cmds + reanchor_cmds)
+    if restored:
+        if _awnix_wm is not None:
+            _awnix_wm.release_minimized_homes(restored)
+        else:
+            ws_strip = Path.home() / ".local/bin/awnix-window-strip"
+            if ws_strip.is_file():
+                for raddr in restored:
+                    subprocess.Popen(
+                        [str(ws_strip), "release-home", raddr],
+                        env=_hypr_env(),
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
     _touch_self()
     _save_manifest([])
     _notify_waybar_strip()
@@ -1711,6 +1854,27 @@ window, .background {
     background-color: #121722;
     border-color: rgba(0, 229, 255, 0.48);
 }
+.stage-card.minimized {
+    background-color: rgba(245, 158, 11, 0.08);
+    border: 1px dashed rgba(245, 158, 11, 0.46);
+}
+.stage-card.minimized:hover {
+    background-color: rgba(245, 158, 11, 0.16);
+    border-color: rgba(245, 158, 11, 0.85);
+}
+.stage-sec-lbl.minimized {
+    color: #F59E0B;
+}
+.stage-min-badge {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 8.5px;
+    font-weight: 700;
+    color: #F59E0B;
+    background-color: rgba(245, 158, 11, 0.14);
+    border: 1px solid rgba(245, 158, 11, 0.36);
+    border-radius: 4px;
+    padding: 1px 4px;
+}
 .stage-thumb-frame {
     background-color: #07080B;
     border: 1px solid rgba(255, 255, 255, 0.07);
@@ -1960,6 +2124,7 @@ def _run_daemon() -> int:
             "visible": False,
             "ws_id": 1,
             "staged_count": 0,
+            "minimized_count": 0,
             "active_addrs": [],
             "peek_until": 0.0,
             "refresh_pending": False,
@@ -2011,6 +2176,8 @@ def _run_daemon() -> int:
             ws_id = int(aw_ws.get("id") or 1)
             clients = hypr_json(["clients"]) or []
             active_wins, staged_wins = collect_workspace_stage_state(ws_id, clients)
+            minimized_wins = collect_workspace_minimized_state(ws_id, clients)
+            strip_total = len(staged_wins) + len(minimized_wins)
 
             # Hide completely when any active window is fullscreen/maximized (fullscreen 1/2 or fullscreenClient)
             # OR overlaps the left Stage Strip zone (unless actively edge-peeking).
@@ -2023,11 +2190,12 @@ def _run_daemon() -> int:
                 peek_active=peek_active,
             )
             should_show = (not hide_for_window) and (
-                (not autohide and len(staged_wins) > 0) or peek_active
+                (not autohide and strip_total > 0) or peek_active
             )
 
             state["ws_id"] = ws_id
             state["staged_count"] = len(staged_wins)
+            state["minimized_count"] = len(minimized_wins)
             state["active_addrs"] = [str(c["address"]) for c in active_wins]
 
             if not should_show:
@@ -2041,6 +2209,7 @@ def _run_daemon() -> int:
                 "auto": autohide,
                 "active": [(c.get("address"), c.get("title")) for c in active_wins],
                 "staged": [(c.get("address"), c.get("title"), _thumb_path(str(c.get("address") or "")).stat().st_mtime if _thumb_path(str(c.get("address") or "")).is_file() else 0) for c in staged_wins],
+                "minimized": [(c.get("address"), c.get("title"), c.get("home_ws"), c.get("orphaned")) for c in minimized_wins],
             })
             if not force and state["visible"] and render_key == state["last_render_key"]:
                 return False
@@ -2048,7 +2217,10 @@ def _run_daemon() -> int:
 
             _update_top_margin()
             ws_pill.set_text(f"WS {ws_id}")
-            staged_sec_lbl.set_text(f"STAGED  ·  {len(staged_wins)}")
+            if minimized_wins:
+                staged_sec_lbl.set_text(f"STAGED · {len(staged_wins)}  |  ⬇ {len(minimized_wins)}")
+            else:
+                staged_sec_lbl.set_text(f"STAGED  ·  {len(staged_wins)}")
 
             _clear_box(active_box)
             if not active_wins:
@@ -2076,7 +2248,7 @@ def _run_daemon() -> int:
 
             _clear_box(cards_box)
             max_cards = int(cfg.get("max_visible_cards") or 6)
-            if not staged_wins:
+            if not staged_wins and not minimized_wins:
                 eh = Gtk.Label(label="Open another app or click Park", xalign=0.0)
                 eh.add_css_class("stage-empty-hint")
                 eh.set_wrap(True)
@@ -2133,7 +2305,12 @@ def _run_daemon() -> int:
                     btn_x.add_css_class("stage-mini-btn")
                     btn_x.add_css_class("danger")
                     btn_x.set_tooltip_text("Close window")
-                    btn_x.connect("clicked", lambda _b, a=addr: _async_action(lambda: hypr_batch([f"dispatch closewindow address:{a}"])))
+                    btn_x.connect(
+                        "clicked",
+                        lambda _b, a=addr: _async_action(
+                            lambda: _awnix_wm.close_window(a) if _awnix_wm is not None else hypr_batch([f"dispatch closewindow address:{a}"])
+                        ),
+                    )
                     foot.append(btn_x)
 
                     card.append(foot)
@@ -2163,9 +2340,93 @@ def _run_daemon() -> int:
                     cards_box.append(card)
 
                 if len(staged_wins) > max_cards:
-                    more = Gtk.Label(label=f"+{len(staged_wins) - max_cards} more in Overview", xalign=0.0)
+                    more = Gtk.Label(label=f"+{len(staged_wins) - max_cards} more staged", xalign=0.0)
                     more.add_css_class("stage-empty-hint")
                     cards_box.append(more)
+
+                if minimized_wins:
+                    mlbl = Gtk.Label(label=f"MINIMIZED  ·  {len(minimized_wins)}", xalign=0.0)
+                    mlbl.add_css_class("stage-sec-lbl")
+                    mlbl.add_css_class("minimized")
+                    cards_box.append(mlbl)
+                    for mc in minimized_wins[:max_cards]:
+                        maddr = str(mc["address"])
+                        mcls = str(mc.get("class") or "")
+                        mapp, mtitle = clean_app_label(mcls, str(mc.get("title") or ""), max_len=19)
+                        is_orphan = bool(mc.get("orphaned"))
+                        mcard = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+                        mcard.add_css_class("stage-card")
+                        mcard.add_css_class("minimized")
+                        mcard.set_tooltip_text(
+                            f"Minimized (unhomed) — click to restore to WS {ws_id}"
+                            if is_orphan
+                            else f"Minimized on WS {ws_id} — click to restore"
+                        )
+
+                        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+                        mbadge = Gtk.Label(label="⬇ UNHOMED" if is_orphan else "⬇ MINIMIZED", xalign=0.0)
+                        mbadge.add_css_class("stage-min-badge")
+                        top_row.append(mbadge)
+                        malbl = Gtk.Label(label=f"{glyph_for_class(mcls)} {mapp}", xalign=0.0)
+                        malbl.add_css_class("stage-card-app")
+                        malbl.set_ellipsize(Pango.EllipsizeMode.END)
+                        malbl.set_hexpand(True)
+                        top_row.append(malbl)
+                        mcard.append(top_row)
+
+                        mfoot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+                        mtlbl = Gtk.Label(label=mtitle, xalign=0.0)
+                        mtlbl.add_css_class("stage-card-title")
+                        mtlbl.set_ellipsize(Pango.EllipsizeMode.END)
+                        mtlbl.set_hexpand(True)
+                        mfoot.append(mtlbl)
+
+                        mbtn_pair = Gtk.Button(label="+")
+                        mbtn_pair.add_css_class("stage-mini-btn")
+                        mbtn_pair.set_tooltip_text("Restore & pair side-by-side onto Active Stage")
+                        mbtn_pair.connect(
+                            "clicked",
+                            lambda _b, a=maddr: _async_action(lambda: restore_minimized_onto_stage(a, ws_id=state["ws_id"], pair=True)),
+                        )
+                        mfoot.append(mbtn_pair)
+
+                        mbtn_x = Gtk.Button(label="✕")
+                        mbtn_x.add_css_class("stage-mini-btn")
+                        mbtn_x.add_css_class("danger")
+                        mbtn_x.set_tooltip_text("Close minimized window")
+                        mbtn_x.connect(
+                            "clicked",
+                            lambda _b, a=maddr: _async_action(
+                                lambda: _awnix_wm.close_window(a) if _awnix_wm is not None else hypr_batch([f"dispatch closewindow address:{a}"])
+                            ),
+                        )
+                        mfoot.append(mbtn_x)
+                        mcard.append(mfoot)
+
+                        mclick = Gtk.GestureClick.new()
+
+                        def _on_min_click(gesture: Any, _n: int, _x: float, _y: float, a: str = maddr) -> None:
+                            ev = gesture.get_current_event()
+                            shift = False
+                            if ev is not None:
+                                try:
+                                    shift = bool(ev.get_modifier_state() & Gdk.ModifierType.SHIFT_MASK)
+                                except Exception:
+                                    shift = False
+                            _async_action(lambda: restore_minimized_onto_stage(a, ws_id=state["ws_id"], pair=shift))
+
+                        mclick.connect("pressed", _on_min_click)
+                        top_row.add_controller(mclick)
+                        mt_click = Gtk.GestureClick.new()
+                        mt_click.connect("pressed", _on_min_click)
+                        mtlbl.add_controller(mt_click)
+
+                        cards_box.append(mcard)
+
+                    if len(minimized_wins) > max_cards:
+                        mmore = Gtk.Label(label=f"+{len(minimized_wins) - max_cards} more minimized", xalign=0.0)
+                        mmore.add_css_class("stage-empty-hint")
+                        cards_box.append(mmore)
 
             state["visible"] = True
             win.set_visible(True)
@@ -2255,15 +2516,17 @@ def _run_daemon() -> int:
                                             if _has_open_modal_on_ws(ws_now, cls_now):
                                                 return
                                             act_w, stg_w = collect_workspace_stage_state(ws_now, cls_now)
+                                            min_w = collect_workspace_minimized_state(ws_now, cls_now)
+                                            strip_n = len(stg_w) + len(min_w)
                                             # If this workspace has un-staged/tiled windows or overlapping floating windows
                                             # while Stage Manager is active, stage it cleanly so the left strip and Stage Frame
                                             # work on every workspace. Also re-frame any lone window covering the Stage Strip when
-                                            # staged windows exist on this WS so it never hides the Stage Strip!
+                                            # staged or minimized windows exist on this WS so it never hides the Stage Strip!
                                             has_tiled = any(not c.get("floating") for c in act_w)
                                             strip_right_now = STRIP_MARGIN_L + int(load_stage_config().get("strip_width") or STRIP_W)
                                             lone_tiled_hiding_staged = (
                                                 len(act_w) == 1
-                                                and len(stg_w) > 0
+                                                and strip_n > 0
                                                 and int(act_w[0].get("fullscreen") or 0) == 0
                                                 and int(act_w[0].get("fullscreenClient") or 0) == 0
                                                 and (has_tiled or int((act_w[0].get("at") or [0, 0])[0] or 0) < (strip_right_now - 24))
@@ -2272,7 +2535,7 @@ def _run_daemon() -> int:
                                                 len(act_w) == 2
                                                 and (_rects_overlap(act_w[0], act_w[1], min_overlap_px=24) or has_tiled)
                                             )
-                                            if len(act_w) > 2 or (len(act_w) == 2 and (len(stg_w) == 0 or two_overlapping)) or lone_tiled_hiding_staged:
+                                            if len(act_w) > 2 or (len(act_w) == 2 and (strip_n == 0 or two_overlapping)) or lone_tiled_hiding_staged:
                                                 stage_workspace(ws_now)
                                                 GLib.idle_add(lambda: (_schedule_refresh(force=True, delay_ms=40), False)[1])
                                         except Exception:
@@ -2290,7 +2553,8 @@ def _run_daemon() -> int:
                                             if _has_open_modal_on_ws(ws_now, cls_now):
                                                 return
                                             act_w, stg_w = collect_workspace_stage_state(ws_now, cls_now)
-                                            if len(stg_w) == 0 and len(act_w) == 1:
+                                            min_w = collect_workspace_minimized_state(ws_now, cls_now)
+                                            if len(stg_w) == 0 and len(min_w) == 0 and len(act_w) == 1:
                                                 c0 = act_w[0]
                                                 if c0.get("floating") and int(c0.get("fullscreen") or 0) == 0:
                                                     at0 = c0.get("at") or [0, 0]
@@ -2429,7 +2693,8 @@ def _run_daemon() -> int:
                 return True
             cfg = load_stage_config()
             autohide = bool(cfg.get("autohide", False))
-            hidden_with_staged = (not autohide) and (state["staged_count"] > 0) and (not state["visible"] or time.monotonic() < state["peek_until"])
+            strip_items = int(state.get("staged_count") or 0) + int(state.get("minimized_count") or 0)
+            hidden_with_staged = (not autohide) and (strip_items > 0) and (not state["visible"] or time.monotonic() < state["peek_until"])
             if not autohide and not hidden_with_staged:
                 return True
             raw = hypr_socket_cmd("cursorpos", timeout=0.15)
@@ -2460,12 +2725,23 @@ def _run_daemon() -> int:
             if cmd == "ping":
                 return {"ok": True, "pid": os.getpid()}
             if cmd == "status":
+                aw_ws_now = hypr_json(["activeworkspace"]) or {}
+                ws_now = int(aw_ws_now.get("id") or state["ws_id"] or 1)
+                cls_now = hypr_json(["clients"]) or []
+                act_now, stg_now = collect_workspace_stage_state(ws_now, cls_now)
+                min_now = collect_workspace_minimized_state(ws_now, cls_now)
+                state["ws_id"] = ws_now
+                state["staged_count"] = len(stg_now)
+                state["minimized_count"] = len(min_now)
+                state["active_addrs"] = [str(c["address"]) for c in act_now]
                 return {
                     "ok": True,
                     "active": load_layout_mode() == "cascade",
                     "mode": load_layout_mode(),
-                    "workspace": state["ws_id"],
-                    "staged_count": state["staged_count"],
+                    "workspace": ws_now,
+                    "staged_count": len(stg_now),
+                    "minimized_count": len(min_now),
+                    "minimized": [str(c["address"]) for c in min_now],
                     "active_stage": state["active_addrs"],
                     "strip_visible": state["visible"],
                     "autohide": bool(load_stage_config().get("autohide", False)),
@@ -2480,11 +2756,21 @@ def _run_daemon() -> int:
             if cmd == "on":
                 save_layout_mode("cascade", manual=True)
                 res = stage_workspace(focus_addr=str(msg.get("addr") or ""))
-                if int(res.get("staged_count") or 0) == 0:
+                if (int(res.get("staged_count") or 0) + int(res.get("minimized_count") or 0)) == 0:
                     state["peek_until"] = time.monotonic() + 3.5
                 GLib.idle_add(lambda: (_schedule_refresh(force=True, delay_ms=30), False)[1])
                 if msg.get("announce", True):
-                    _osd("◧ Stage Manager ON", f"{res.get('staged_count', 0)} staged · click strip to swap, + to pair")
+                    _osd(
+                        "◧ Stage Manager ON",
+                        f"{res.get('staged_count', 0)} staged · {res.get('minimized_count', 0)} minimized · click strip to swap",
+                    )
+                return res
+            if cmd == "restore-minimized":
+                res = restore_minimized_onto_stage(
+                    str(msg.get("addr") or ""),
+                    pair=bool(msg.get("pair")),
+                )
+                GLib.idle_add(lambda: (_schedule_refresh(force=True, delay_ms=30), False)[1])
                 return res
             if cmd == "off":
                 suspend = bool(msg.get("suspend"))
@@ -2634,13 +2920,17 @@ def main(argv: List[str]) -> int:
         if not res:
             aw_ws = hypr_json(["activeworkspace"]) or {}
             ws_id = int(aw_ws.get("id") or 1)
-            active_w, staged_w = collect_workspace_stage_state(ws_id)
+            clients = hypr_json(["clients"]) or []
+            active_w, staged_w = collect_workspace_stage_state(ws_id, clients)
+            min_w = collect_workspace_minimized_state(ws_id, clients)
             res = {
                 "ok": True,
                 "active": load_layout_mode() == "cascade",
                 "mode": load_layout_mode(),
                 "workspace": ws_id,
                 "staged_count": len(staged_w),
+                "minimized_count": len(min_w),
+                "minimized": [str(c["address"]) for c in min_w],
                 "active_stage": [str(c["address"]) for c in active_w],
                 "strip_visible": False,
                 "autohide": bool(load_stage_config().get("autohide", False)),
