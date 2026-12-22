@@ -6452,7 +6452,10 @@ function runCommand(id, arg, { surface = "menu", slotId = null } = {}) {
     // launcher; a tray/palette click keeps the search page's launcher.
     case "search.universal":
       return void encasingShell.toggleLauncher();
-    case "browser.open": return void browserWindow.createBrowserWindow({ askAgent: browserAskAgent });
+    case "browser.open": {
+      const opened = Boolean(browserWindow.createBrowserWindow({ askAgent: browserAskAgent }));
+      return { opened };
+    }
     case "inference.open": {
       // Sign-in must land the cookie in the living-desktop PARTITION, which
       // opening the overlay does (it syncs the portal session on open).
@@ -11031,8 +11034,9 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
       browserHandler: (url) => {
         const verdict = browserPolicy.sanitizeUrl(url);
         if (!verdict.ok) return { ok: false, error: verdict.reason };
-        browserWindow.createBrowserWindow({ askAgent: browserAskAgent, url: verdict.url });
-        return { ok: true, url: verdict.url };
+        const bw = browserWindow.createBrowserWindow({ askAgent: browserAskAgent, url: verdict.url });
+        if (!bw) return { ok: false, opened: false, error: "AitherBrowser window unavailable" };
+        return { ok: true, opened: true, url: verdict.url };
       },
       terminalHandler: (opts) => require("./terminal-window.cjs").openTerminalWindow(opts || {}),
       cmdHandler: (req) => {

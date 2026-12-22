@@ -54,6 +54,49 @@ def test_open_browser_defaults_to_aitherbrowser_and_supports_chuzz(tmp_path):
     assert chuzz_cmd == ["/home/wzns/.local/bin/chuzz-gui", "https://example.com"]
 
 
+def test_open_browser_reentry_guard_and_opened_false_rejection(monkeypatch):
+    ob = _load_script("awnix-open-browser")
+
+    # Anti-recursion guard: never re-enter awdesk bridge if AWNIX_BROWSER_REENTRY >= 1
+    monkeypatch.setenv("AWNIX_BROWSER_REENTRY", "1")
+    called = []
+    monkeypatch.setattr(ob, "_ensure_awdesk_bridge", lambda: called.append(True) or True)
+    assert ob._open_in_aitherbrowser(["https://aitherium.com"]) is False
+    assert called == []
+
+    # _awdesk_post must reject {"ok": true, "opened": false} and {"verdict": {"opened": false}}
+    class _FakeResp:
+        def __init__(self, body: str):
+            self.status = 200
+            self._body = body.encode("utf-8")
+        def read(self):
+            return self._body
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(ob.urllib.request, "urlopen", lambda req, timeout=2.5: _FakeResp('{"ok": true, "opened": false}'))
+    assert ob._awdesk_post("/browser/open", {"url": "https://aitherium.com"}) is False
+
+    monkeypatch.setattr(ob.urllib.request, "urlopen", lambda req, timeout=2.5: _FakeResp('{"ok": true, "verdict": {"opened": false}}'))
+    assert ob._awdesk_post("/commands/run", {"id": "browser.open"}) is False
+
+    monkeypatch.setattr(ob.urllib.request, "urlopen", lambda req, timeout=2.5: _FakeResp('{"ok": true, "opened": true}'))
+    assert ob._awdesk_post("/browser/open", {"url": "https://aitherium.com"}) is True
+
+
+def test_palette_exposes_distinct_working_browser_entries():
+    txt = (LINUX_DIR / "awnix-palette").read_text(encoding="utf-8")
+    assert '"id": "ctrl-aitherbrowser"' in txt
+    assert 'awnix-open-browser --aitherbrowser' in txt
+    assert '"id": "ctrl-chuzz"' in txt
+    assert 'awnix-open-browser --chuzz' in txt
+    assert '"id": "ctrl-chromium"' in txt
+    assert 'awnix-open-browser --chromium' in txt
+    assert txt.count('"id": "ctrl-aitherbrowser"') == 1
+
+
 def test_stack_api_rails_config_and_mode_cycle(tmp_path):
     import awnix_stack_api as sa
 

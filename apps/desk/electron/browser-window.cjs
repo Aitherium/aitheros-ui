@@ -4405,9 +4405,8 @@ function _externalUrlForPane(paneId, param = null) {
 }
 
 function openInternal(paneId, param = null, opts = {}) {
-  if (process.env.AITHER_USE_LEGACY_ELECTRON_BROWSER !== "1") {
-    try { void electron().shell.openExternal(_externalUrlForPane(paneId, param)); } catch { /* ignore */ }
-    return true;
+  if (process.env.AITHER_DISABLE_ELECTRON_BROWSER === "1") {
+    return false;
   }
   const pane = internal.paneById(paneId);
   if (!pane) return false;
@@ -4421,10 +4420,8 @@ function openInternal(paneId, param = null, opts = {}) {
  */
 function openInternalUrl(url, opts = {}) {
   const parsed = internal.parseInternalUrl(url);
-  if (process.env.AITHER_USE_LEGACY_ELECTRON_BROWSER !== "1") {
-    const paneId = parsed ? parsed.paneId : "";
-    try { void electron().shell.openExternal(_externalUrlForPane(paneId, null)); } catch { /* ignore */ }
-    return true;
+  if (process.env.AITHER_DISABLE_ELECTRON_BROWSER === "1") {
+    return false;
   }
   const pane = parsed && internal.paneById(parsed.paneId);
   if (!pane) return false;
@@ -4875,16 +4872,12 @@ function scheduleContextPush(id) {
  * @param {{askAgent?: (prompt: string) => Promise<{ok?: boolean, reply?: string}>, url?: string}} [opts]
  */
 function createBrowserWindow({ askAgent: ask = null, url = null, home = true } = {}) {
-  // Pure Chromium + awcopilot (owner 2026-12-04: retire Electron AitherBrowser).
-  // Never resurrect the legacy Electron browser window unless explicitly forced.
-  if (process.env.AITHER_USE_LEGACY_ELECTRON_BROWSER !== "1") {
-    const target = url ? policy.sanitizeUrl(url) : null;
-    const ext = (target && target.ok && /^https?:\/\//i.test(target.url))
-      ? target.url
-      : (home ? "https://app.aitherium.com/" : null);
-    if (ext) {
-      try { void electron().shell.openExternal(ext); } catch { /* ignore */ }
-    }
+  // Native Electron AitherBrowser is enabled by default so awnix-open-browser &
+  // default-web-browser (`aither-browser.desktop`) open a real browser window
+  // instead of looping back into `shell.openExternal()` -> `xdg-open` forever.
+  // Opt out explicitly with AITHER_DISABLE_ELECTRON_BROWSER=1 (returns null so
+  // callers report opened:false and fall back cleanly without spawning a loop).
+  if (process.env.AITHER_DISABLE_ELECTRON_BROWSER === "1") {
     return null;
   }
   if (typeof ask === "function") askAgent = ask;
