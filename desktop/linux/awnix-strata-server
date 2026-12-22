@@ -3351,8 +3351,8 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
 
             if act == "terminal":
                 d = p if p.is_dir() else p.parent
-                _launch_detached(["foot", "--working-directory", str(d)])
-                self._send_json(200, {"ok": True, "msg": f"Opened terminal in {d}"})
+                _launch_detached([str(Path.home() / ".local/bin/awdesk"), "terminal", "--cwd", str(d)])
+                self._send_json(200, {"ok": True, "msg": f"Opened AitherShell in {d}"})
                 return
 
             if act == "copy":
@@ -3457,7 +3457,7 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
             if act == "ssh":
                 host = str(data.get("host") or "").strip()
                 label = str(data.get("label") or host)
-                _launch_detached(["foot", "--title", f"SSH {label}", "-e", "ssh", host])
+                _launch_detached([str(Path.home() / ".local/bin/awdesk"), "terminal", "--title", f"SSH {label}", "--cmd", f"ssh {host}"])
                 self._send_json(200, {"ok": True, "msg": f"Opened SSH to {label}"})
                 return
 

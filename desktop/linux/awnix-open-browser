@@ -1,11 +1,22 @@
 #!/usr/bin/env python3
-"""awnix-open-browser — Focus-or-Launch normal Chromium browser (excludes --app= windows).
+"""awnix-open-browser — Sovereign Default Browser Dispatcher (AitherBrowser in awdesk + Obscura + Chuzz).
+
+Default posture (persisted in ~/.config/awnix/browser.json):
+  - default:       "aitherbrowser" (native Electron AitherBrowser inside AitherDesk :47931)
+  - agent_engine:  "obscura"       (stealth browser daemon :3000 bridged into awdesk :47931/obscura/*)
+  - secondary:     "chuzz"         (native Rust Chuzz browser ~/.local/bin/chuzz-gui)
 
 Usage:
-  awnix-open-browser                # Focus existing normal Chromium window, or launch one if none exists
-  awnix-open-browser --new-tab      # Open a new tab in normal Chromium
-  awnix-open-browser --new-window   # Explicitly open a new Chromium window
-  awnix-open-browser --incognito    # Open an Incognito Chromium window
+  awnix-open-browser                         # Focus or launch default browser (AitherBrowser)
+  awnix-open-browser <url>                   # Open URL in AitherBrowser owner tab (or active default)
+  awnix-open-browser --new-tab [url]         # Open a new tab
+  awnix-open-browser --new-window [url]      # Open a new window
+  awnix-open-browser --incognito [url]       # Open a private/incognito tab
+  awnix-open-browser --aitherbrowser [url]   # Force AitherBrowser inside awdesk
+  awnix-open-browser --chuzz [url]           # Force native Rust Chuzz browser
+  awnix-open-browser --chromium [url]        # Force legacy Chromium Wayland browser
+  awnix-open-browser --set-default <engine>  # Persist default: aitherbrowser | chuzz | chromium
+  awnix-open-browser --status                # Print JSON status (default, Obscura, Chuzz)
 """
 from __future__ import annotations
 
@@ -14,12 +25,46 @@ import os
 import shutil
 import subprocess
 import sys
+import time
+import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 NORMAL_BROWSER_CLASSES = {"chromium-browser", "chromium", "google-chrome"}
 CHUZZ_BROWSER_NAMES = {"chuzz", "chuzz-gui"}
+AITHER_BROWSER_NAMES = {"aitherbrowser", "aither-browser", "awdesk", "desk"}
 CHROMIUM_ONLY_ARGS = {"--new-window", "--new-tab", "--incognito", "chrome://newtab"}
+BROWSER_CFG_PATH = Path.home() / ".config/awnix/browser.json"
+AWDESK_BRIDGE_URL = os.environ.get("AWDESK_BRIDGE_URL") or f"http://127.0.0.1:{os.environ.get('AWDESK_BRIDGE_PORT', '47931')}"
+
+
+def read_browser_config(cfg_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Load ~/.config/awnix/browser.json with sovereign AitherBrowser + Obscura + Chuzz defaults."""
+    defaults: Dict[str, Any] = {
+        "default": "aitherbrowser",
+        "agent_engine": "obscura",
+        "secondary": "chuzz",
+        "obscura_url": os.environ.get("AWDESK_OBSCURA_URL", "http://127.0.0.1:3000"),
+    }
+    p = cfg_path if cfg_path is not None else BROWSER_CFG_PATH
+    if p.is_file():
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                defaults.update(raw)
+        except Exception:
+            pass
+    if str(defaults.get("default") or "").lower() not in ("aitherbrowser", "chuzz", "chromium"):
+        defaults["default"] = "aitherbrowser"
+    return defaults
+
+
+def save_browser_config(cfg: Dict[str, Any], cfg_path: Optional[Path] = None) -> None:
+    p = cfg_path if cfg_path is not None else BROWSER_CFG_PATH
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, p)
 
 
 def _hypr_env() -> Dict[str, str]:
@@ -49,6 +94,22 @@ def _hypr_json(cmd: List[str]) -> Any:
         return None
 
 
+def find_aitherbrowser_window(clients: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Return the most recently focused Desk AitherBrowser window (excluding AitherShell/avatar chrome)."""
+    matches = []
+    for c in clients or []:
+        if not isinstance(c, dict) or c.get("mapped") is False:
+            continue
+        cls = str(c.get("class") or "").strip().lower()
+        title = str(c.get("title") or "").strip().lower()
+        if cls == "desk" and ("browser" in title or "aither browser" in title or "aitherbrowser" in title):
+            matches.append(c)
+    if not matches:
+        return None
+    matches.sort(key=lambda c: int(c.get("focusHistoryID") if c.get("focusHistoryID") is not None else 999))
+    return matches[0]
+
+
 def find_normal_browser_window(
     clients: List[Dict[str, Any]],
     *,
@@ -56,6 +117,8 @@ def find_normal_browser_window(
 ) -> Optional[Dict[str, Any]]:
     """Return the most recently focused normal browser window (strictly excluding chrome-* --app= windows)."""
     target = Path(exe).name.lower() if exe else ""
+    if target in AITHER_BROWSER_NAMES:
+        return find_aitherbrowser_window(clients)
     want_chuzz = target in CHUZZ_BROWSER_NAMES
     matches = []
     for c in clients or []:
@@ -101,7 +164,7 @@ def build_focus_batch_cmds(
     active_ws: int,
     layout_mode: str = "tile",
 ) -> List[str]:
-    """Build Hyprland batch commands to focus an existing normal Chromium window.
+    """Build Hyprland batch commands to focus an existing browser window.
     Only emits `settiled` when layout_mode == 'tile' — NEVER breaks Stage Manager (`cascade`/`stage`)!
     """
     addr = str(existing.get("address") or "")
@@ -120,11 +183,22 @@ def build_focus_batch_cmds(
     return cmds
 
 
-def _browser_bin(env: Optional[Dict[str, str]] = None) -> str:
+def _browser_bin(env: Optional[Dict[str, str]] = None, cfg_path: Optional[Path] = None) -> str:
     e = env if env is not None else os.environ
     explicit = str(e.get("AWNIX_BROWSER") or "").strip()
-    if explicit and Path(explicit).name not in ("awnix-browser", "awnix-open-browser") and shutil.which(explicit):
-        return explicit
+    if explicit and Path(explicit).name not in ("awnix-browser", "awnix-open-browser"):
+        if explicit.lower() in AITHER_BROWSER_NAMES:
+            return "aitherbrowser"
+        if shutil.which(explicit) or Path(explicit).is_file():
+            return explicit
+    cfg = read_browser_config(cfg_path=cfg_path)
+    default_eng = str(cfg.get("default") or "aitherbrowser").strip().lower()
+    if default_eng == "aitherbrowser":
+        return "aitherbrowser"
+    if default_eng == "chuzz":
+        chuzz = shutil.which("chuzz-gui") or str(Path.home() / ".local/bin/chuzz-gui")
+        if Path(chuzz).is_file():
+            return chuzz
     for b in ("chromium-browser", "chromium", "google-chrome"):
         if shutil.which(b):
             return b
@@ -166,14 +240,28 @@ def build_browser_launch_cmd(
     home: Optional[Path] = None,
     env: Optional[Dict[str, str]] = None,
 ) -> List[str]:
-    """Build the AitherBrowser launch command (Chromium Wayland + dark mode + Default profile + awcopilot).
+    """Build browser launch command (AitherBrowser via awdesk, Chuzz, or legacy Chromium Wayland).
 
     Never spawns bare unconfigured Chromium or triggers the 'Who's using Chromium?' profile picker.
-    Respects an explicit non-Chromium $AWNIX_BROWSER if configured.
     """
     bin_name = exe or _browser_bin(env=env)
     args = list(extra_args or [])
     base = Path(bin_name).name.lower()
+    if base in AITHER_BROWSER_NAMES:
+        awdesk_bin = str((home or Path.home()) / ".local/bin/awdesk")
+        if not Path(awdesk_bin).is_file():
+            awdesk_bin = shutil.which("awdesk") or "awdesk"
+        cmd = [awdesk_bin, "browser"]
+        for a in args:
+            if a == "--incognito":
+                cmd.append("--private")
+            elif a == "--new-tab":
+                cmd.append("--new-tab")
+            elif a in ("--new-window", "chrome://newtab"):
+                continue
+            elif a:
+                cmd.append(a)
+        return cmd
     if base not in NORMAL_BROWSER_CLASSES:
         filtered = [a for a in args if a not in CHROMIUM_ONLY_ARGS]
         return [bin_name, *filtered]
@@ -197,7 +285,7 @@ def build_browser_launch_cmd(
 
 
 def _detached_cmd(cmd: List[str]) -> List[str]:
-    """Run Chromium in its own transient systemd user scope so shell service restarts never kill it."""
+    """Run browser in its own transient systemd user scope so shell service restarts never kill it."""
     if shutil.which("systemd-run"):
         return ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--", *cmd]
     return list(cmd)
@@ -212,6 +300,63 @@ def _spawn(cmd: List[str]) -> None:
         stderr=subprocess.DEVNULL,
         start_new_session=True,
     )
+
+
+def _awdesk_post(path: str, body: Dict[str, Any], timeout: float = 2.5) -> bool:
+    url = AWDESK_BRIDGE_URL.rstrip("/") + path
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return 200 <= resp.status < 300
+    except Exception:
+        return False
+
+
+def _awdesk_alive() -> bool:
+    try:
+        with urllib.request.urlopen(AWDESK_BRIDGE_URL.rstrip("/") + "/health", timeout=1.0) as resp:
+            return 200 <= resp.status < 300
+    except Exception:
+        return False
+
+
+def _ensure_awdesk_bridge() -> bool:
+    if _awdesk_alive():
+        return True
+    for cand in (
+        Path.home() / ".local/share/awdesk/current/aitheros",
+        Path.home() / ".local/share/awdesk/current/desk",
+        Path("/opt/awdesk/desk"),
+    ):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            _spawn([str(cand), f"--ozone-platform={os.environ.get('AWDESK_OZONE_PLATFORM', 'x11')}", "--background"])
+            for _ in range(25):
+                time.sleep(0.2)
+                if _awdesk_alive():
+                    return True
+            break
+    return False
+
+
+def _open_in_aitherbrowser(urls: List[str], *, new_tab: bool = False, private: bool = False) -> bool:
+    if not _ensure_awdesk_bridge():
+        return False
+    if urls:
+        ok = False
+        for u in urls:
+            if _awdesk_post("/browser/open", {"url": u}):
+                ok = True
+        return ok
+    if private:
+        return _awdesk_post("/commands/run", {"id": "browser.tab.private"})
+    if new_tab:
+        return _awdesk_post("/commands/run", {"id": "browser.tab.new"})
+    return _awdesk_post("/commands/run", {"id": "browser.open"})
 
 
 def dismiss_active_special_workspace(monitors: Optional[List[Dict[str, Any]]] = None) -> Optional[str]:
@@ -240,18 +385,85 @@ def dismiss_active_special_workspace(monitors: Optional[List[Dict[str, Any]]] = 
     return short
 
 
+def _focus_window(existing: Dict[str, Any]) -> None:
+    active_ws = int((_hypr_json(["activeworkspace"]) or {}).get("id") or 1)
+    cmds = build_focus_batch_cmds(existing, active_ws, layout_mode=read_layout_mode())
+    if cmds:
+        subprocess.run(
+            ["hyprctl", "--batch", " ; ".join(cmds)],
+            env=_hypr_env(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+        )
+
+
 def main(argv: List[str]) -> int:
-    exe = _browser_bin()
+    if "--status" in argv or "--obscura-status" in argv:
+        cfg = read_browser_config()
+        obs: Dict[str, Any] = {"reachable": False}
+        try:
+            with urllib.request.urlopen(AWDESK_BRIDGE_URL.rstrip("/") + "/obscura/status", timeout=2.0) as r:
+                obs = json.loads(r.read().decode("utf-8"))
+        except Exception:
+            pass
+        chuzz = shutil.which("chuzz-gui") or (str(Path.home() / ".local/bin/chuzz-gui") if (Path.home() / ".local/bin/chuzz-gui").is_file() else "")
+        print(json.dumps({**cfg, "chuzz_bin": chuzz, "obscura": obs}, indent=2))
+        return 0
+
+    if "--set-default" in argv:
+        idx = argv.index("--set-default")
+        val = argv[idx + 1].strip().lower() if idx + 1 < len(argv) else ""
+        if val not in ("aitherbrowser", "chuzz", "chromium"):
+            sys.stderr.write("Usage: awnix-open-browser --set-default <aitherbrowser|chuzz|chromium>\n")
+            return 2
+        cfg = read_browser_config()
+        cfg["default"] = val
+        save_browser_config(cfg)
+        print(json.dumps(cfg, indent=2))
+        return 0
+
+    forced_exe: Optional[str] = None
+    if "--aitherbrowser" in argv:
+        forced_exe = "aitherbrowser"
+    elif "--chuzz" in argv:
+        forced_exe = shutil.which("chuzz-gui") or str(Path.home() / ".local/bin/chuzz-gui")
+    elif "--chromium" in argv:
+        for b in ("chromium-browser", "chromium", "google-chrome"):
+            if shutil.which(b):
+                forced_exe = b
+                break
+        forced_exe = forced_exe or "chromium-browser"
+
+    exe = forced_exe or _browser_bin()
     urls = [a for a in argv[1:] if a and not a.startswith("-")]
-    if "--new-window" in argv:
+    want_new_window = "--new-window" in argv
+    want_incognito = "--incognito" in argv or "--private" in argv
+    want_new_tab = "--new-tab" in argv
+
+    if Path(exe).name.lower() in AITHER_BROWSER_NAMES:
+        dismiss_active_special_workspace()
+        if not urls and not want_new_tab and not want_incognito and not want_new_window:
+            clients = _hypr_json(["clients"]) or []
+            existing = find_aitherbrowser_window(clients)
+            if existing and existing.get("address"):
+                _focus_window(existing)
+                return 0
+        if _open_in_aitherbrowser(urls, new_tab=want_new_tab, private=want_incognito):
+            return 0
+        # Fallback if awdesk bridge binary is absent: Chuzz -> Chromium
+        chuzz = shutil.which("chuzz-gui") or str(Path.home() / ".local/bin/chuzz-gui")
+        exe = chuzz if Path(chuzz).is_file() else (shutil.which("chromium-browser") or "chromium-browser")
+
+    if want_new_window:
         dismiss_active_special_workspace()
         _spawn(build_browser_launch_cmd(["--new-window", *urls], exe=exe))
         return 0
-    if "--incognito" in argv:
+    if want_incognito:
         dismiss_active_special_workspace()
         _spawn(build_browser_launch_cmd(["--incognito", *urls], exe=exe))
         return 0
-    if "--new-tab" in argv:
+    if want_new_tab:
         dismiss_active_special_workspace()
         tab_args = ["--new-tab", *(urls or ["chrome://newtab"])]
         _spawn(build_browser_launch_cmd(tab_args, exe=exe))
@@ -264,16 +476,7 @@ def main(argv: List[str]) -> int:
     clients = _hypr_json(["clients"]) or []
     existing = find_normal_browser_window(clients, exe=exe)
     if existing and existing.get("address"):
-        active_ws = int((_hypr_json(["activeworkspace"]) or {}).get("id") or 1)
-        cmds = build_focus_batch_cmds(existing, active_ws, layout_mode=read_layout_mode())
-        if cmds:
-            subprocess.run(
-                ["hyprctl", "--batch", " ; ".join(cmds)],
-                env=_hypr_env(),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=1.5,
-            )
+        _focus_window(existing)
         return 0
 
     dismiss_active_special_workspace()

@@ -54,33 +54,15 @@ IGNORED_CLASSES = {
     "kdialog",
 }
 
-DESK_OVERLAY_TITLES = {
-    "",
-    "aither",
-    "aitheros",
-    "aither spirit",
-    "aither spirit trail",
-    "aither nudge",
-    "aither swarm",
-    "needs you",
-    "ask aither",
-    "aither quick menu",
-    "aither command",
-    "aither pinned fairy",
-    "aither taskbar",
-    "aither taskbar · open",
-}
-
-
-def _is_desk_overlay(c: Dict[str, Any]) -> bool:
-    if str(c.get("class") or "").strip().lower() != "desk":
-        return False
-    t = str(c.get("title") or "").strip().lower()
-    it = str(c.get("initialTitle") or "").strip().lower()
-    for s in (t, it):
-        if s and ("aitheros online" in s or s.startswith("aitheros — ")):
-            return True
-    return t in DESK_OVERLAY_TITLES and (it in DESK_OVERLAY_TITLES or not it)
+try:
+    from awnix_window_classify import is_desk_chrome_window as _is_desk_chrome_window
+except Exception:
+    def _is_desk_chrome_window(c: Optional[Dict[str, Any]] = None, *, cls_override: str = "", title_override: str = "") -> bool:
+        raw_cls = str(cls_override or (c.get("class") if isinstance(c, dict) else "") or "").strip().lower()
+        if raw_cls != "desk":
+            return False
+        t = str(title_override or (c.get("title") if isinstance(c, dict) else "") or "").strip().lower()
+        return not any(m in t for m in ("aithershell", "terminal", "settings", "decisions", "inbox", "stage &", "cast &", "fleet", "phone", "console", "strata", "browser"))
 
 
 def _hypr_signature() -> str:
@@ -214,7 +196,7 @@ def _is_user_win(c: Dict[str, Any], ws_id: int) -> bool:
     if int((c.get("workspace") or {}).get("id") or 0) != ws_id:
         return False
     cls = str(c.get("class") or "")
-    if cls in IGNORED_CLASSES or cls.startswith("com.aitherium.awnix.osd") or _is_desk_overlay(c):
+    if cls in IGNORED_CLASSES or cls.startswith("com.aitherium.awnix.osd") or _is_desk_chrome_window(c):
         return False
     return bool(c.get("address"))
 

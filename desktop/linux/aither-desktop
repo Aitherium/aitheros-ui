@@ -4381,6 +4381,21 @@ def reconcile_modules(
             else:
                 want_mod = bool(mods.get(key, default_on)) and is_aitheros_shell and (not zen)
             if want_mod:
+                if key == "bottom_dock":
+                    # Single-taskbar Zen invariant: stop mmo_hotbar + Row 2 taskbar + clear any duplicate awdesk overlay
+                    _kill_matching_procs(r"awnix-mmo-hotbar(?:\s|$)")
+                    if active_map.get("awnix-taskbar-top.service"):
+                        units_to_stop.append("awnix-taskbar-top.service")
+                    try:
+                        _req = urllib.request.Request(
+                            "http://127.0.0.1:47931/commands/run",
+                            data=json.dumps({"id": "desk.overlays.clear"}).encode("utf-8"),
+                            headers={"Content-Type": "application/json"},
+                            method="POST",
+                        )
+                        urllib.request.urlopen(_req, timeout=0.6).read()
+                    except Exception:
+                        pass
                 if not pid:
                     _ensure_spawn([str(HOME / ".local/bin/awnix-shell-mode"), flag], logf)
                     pid = _proc_running(f"awnix-shell-mode {flag}")

@@ -1,0 +1,553 @@
+#!/usr/bin/env python3
+"""awnix_stack_api — Unified local stack bridge for AitherOS desktop surfaces (:9446 /api/stack/*).
+
+Melts awdesk, awavatar, awask, awdecide, awrise/awroutine, awsettings, AitherBrowser +
+Obscura + Chuzz, and Left/Right OS rail attachment modes into ONE fast loopback API
+consumed by:
+  - awcopilot right-hand rail (`awconnect-next`)
+  - awcopilot browser extension (for deconfliction via `chromeOwnership.desktopRailsOwned`)
+  - Left Aither rail (`awnix-shell-mode`)
+  - `awnix-control-center` (`--tab aither`)
+  - `awsh` / `awdesk` CLI verbs
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+AWDESK_URL = (os.environ.get("AWDESK_BRIDGE_URL") or f"http://127.0.0.1:{os.environ.get('AWDESK_BRIDGE_PORT', '47931')}").rstrip("/")
+HARNESS_URL = (os.environ.get("AITHER_HARNESS_URL") or "http://127.0.0.1:8362").rstrip("/")
+OBSCURA_URL = (os.environ.get("AWDESK_OBSCURA_URL") or "http://127.0.0.1:3000").rstrip("/")
+
+CFG_DIR = Path.home() / ".config/awnix"
+RAILS_CFG_PATH = CFG_DIR / "rails.json"
+BROWSER_CFG_PATH = CFG_DIR / "browser.json"
+DESKTOP_CFG_PATH = Path.home() / ".config/aither/desktop.json"
+LAYOUT_MODE_PATH = CFG_DIR / "layout-mode.json"
+RT_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+
+VALID_RAIL_MODES = ("desk", "edge", "float")
+VALID_BROWSERS = ("aitherbrowser", "chuzz", "chromium")
+
+_AVATAR_CMD_MAP = {
+    "toggle": "avatar.toggle",
+    "dock": "avatar.dock",
+    "frame": "avatar.frame-all",
+    "stage": "stage.open",
+    "cast": "cast.open",
+    "row": "stage.row",
+    "arc": "stage.arc",
+    "pair": "stage.pair",
+    "focus": "stage.focus",
+    "reset": "stage.reset",
+}
+
+
+def _http_json(
+    method: str,
+    url: str,
+    body: Optional[Dict[str, Any]] = None,
+    *,
+    timeout: float = 2.0,
+) -> Tuple[bool, Any]:
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {"Accept": "application/json"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                return True, json.loads(raw) if raw else {}
+            except Exception:
+                return True, {"raw": raw}
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace")
+        try:
+            err = json.loads(raw) if raw else {"error": f"HTTP {e.code}"}
+        except Exception:
+            err = {"error": raw or f"HTTP {e.code}"}
+        return False, err
+    except Exception as exc:
+        return False, {"error": str(exc)}
+
+
+def _run_cli(cmd: List[str], *, timeout: float = 4.0) -> Tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+    except FileNotFoundError:
+        return 127, "", f"not found: {cmd[0]}"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"timeout after {timeout}s"
+    except Exception as exc:
+        return 1, "", str(exc)
+
+
+def _atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def read_rails_config(path: Optional[Path] = None) -> Dict[str, Any]:
+    p = path if path is not None else RAILS_CFG_PATH
+    cfg: Dict[str, Any] = {
+        "left_mode": "desk",
+        "right_mode": "desk",
+        "updated_at": 0,
+    }
+    if p.is_file():
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                if raw.get("left_mode") in VALID_RAIL_MODES:
+                    cfg["left_mode"] = raw["left_mode"]
+                if raw.get("right_mode") in VALID_RAIL_MODES:
+                    cfg["right_mode"] = raw["right_mode"]
+                if isinstance(raw.get("updated_at"), (int, float)):
+                    cfg["updated_at"] = raw["updated_at"]
+        except Exception:
+            pass
+    return cfg
+
+
+def _signal_shell_rails() -> None:
+    """Rails watch ~/.config/awnix/rails.json mtime directly (<250ms) so SIGUSR1 toggle is never hijacked."""
+    return None
+
+
+def set_rails_mode(payload: Dict[str, Any], path: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+    cur = read_rails_config(path=path)
+    side = str(payload.get("side") or "").strip().lower()
+    mode = str(payload.get("mode") or "").strip().lower()
+    if side in ("left", "right", "both", "all"):
+        targets = ["left", "right"] if side in ("both", "all") else [side]
+        for s in targets:
+            k = f"{s}_mode"
+            if mode == "toggle":
+                cur[k] = VALID_RAIL_MODES[(VALID_RAIL_MODES.index(cur[k]) + 1) % len(VALID_RAIL_MODES)]
+            elif mode in VALID_RAIL_MODES:
+                cur[k] = mode
+            else:
+                return 400, {"ok": False, "error": f"invalid rail mode '{mode}'"}
+    else:
+        for k in ("left_mode", "right_mode"):
+            if k in payload:
+                v = str(payload[k] or "").strip().lower()
+                if v == "toggle":
+                    cur[k] = VALID_RAIL_MODES[(VALID_RAIL_MODES.index(cur[k]) + 1) % len(VALID_RAIL_MODES)]
+                elif v in VALID_RAIL_MODES:
+                    cur[k] = v
+                else:
+                    return 400, {"ok": False, "error": f"invalid {k} '{v}'"}
+    cur["updated_at"] = round(time.time(), 3)
+    _atomic_write_json(path if path is not None else RAILS_CFG_PATH, cur)
+    _signal_shell_rails()
+    return 200, {"ok": True, **cur}
+
+
+def read_browser_status(cfg_path: Optional[Path] = None) -> Dict[str, Any]:
+    p = cfg_path if cfg_path is not None else BROWSER_CFG_PATH
+    cfg: Dict[str, Any] = {
+        "default": "aitherbrowser",
+        "agent_engine": "obscura",
+        "secondary": "chuzz",
+        "obscura_url": OBSCURA_URL,
+    }
+    if p.is_file():
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                cfg.update(raw)
+        except Exception:
+            pass
+    obs_ok, obs = _http_json("GET", f"{AWDESK_URL}/obscura/status", timeout=1.5)
+    chuzz_bin = shutil.which("chuzz-gui") or (
+        str(Path.home() / ".local/bin/chuzz-gui")
+        if (Path.home() / ".local/bin/chuzz-gui").is_file()
+        else ""
+    )
+    xdg_def = ""
+    if shutil.which("xdg-settings"):
+        rc, out, _ = _run_cli(["xdg-settings", "get", "default-web-browser"], timeout=1.5)
+        if rc == 0:
+            xdg_def = out
+    return {
+        "ok": True,
+        "default": cfg.get("default", "aitherbrowser"),
+        "xdg_default": xdg_def or "aither-browser.desktop",
+        "agent_engine": cfg.get("agent_engine", "obscura"),
+        "secondary": cfg.get("secondary", "chuzz"),
+        "chuzz_installed": bool(chuzz_bin),
+        "chuzz_bin": chuzz_bin,
+        "obscura": obs if obs_ok and isinstance(obs, dict) else {"ok": False, "reachable": False, "url": OBSCURA_URL},
+    }
+
+
+def _read_zen_state() -> Tuple[bool, bool]:
+    """Return (is_zen_mode, zen_bottom_dock_owned)."""
+    zen = False
+    bottom_dock = False
+    if DESKTOP_CFG_PATH.is_file():
+        try:
+            raw = json.loads(DESKTOP_CFG_PATH.read_text(encoding="utf-8"))
+            lm = str(raw.get("layout_mode") or "").strip().lower()
+            mods = raw.get("modules") if isinstance(raw.get("modules"), dict) else {}
+            zen = lm in ("zen", "minimal") or (
+                not mods.get("left_rail", True) and not mods.get("mmo_hotbar", True)
+            )
+            bottom_dock = bool(mods.get("bottom_dock", zen)) and not bool(raw.get("bottom_dock_user_disabled", False))
+        except Exception:
+            pass
+    return zen, bottom_dock
+
+
+def _desktop_rails_running() -> bool:
+    for pf in (RT_DIR / "awnix-shell-left.pid", RT_DIR / "awnix-shell-right-handle.pid"):
+        if pf.is_file():
+            try:
+                pid = int(pf.read_text(encoding="utf-8").strip())
+                if pid > 1 and Path(f"/proc/{pid}").exists():
+                    return True
+            except Exception:
+                continue
+    return False
+
+
+def get_decisions_payload() -> Dict[str, Any]:
+    """Return merged awask Decision Cards + awdecide Brier reliability summary."""
+    cards: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    for base, path in ((AWDESK_URL, "/decisions"), (HARNESS_URL, "/decisions")):
+        ok, data = _http_json("GET", f"{base}{path}", timeout=1.5)
+        if not ok:
+            continue
+        items = data.get("decisions") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        for c in items or []:
+            if not isinstance(c, dict):
+                continue
+            cid = str(c.get("id") or "")
+            if cid and cid in seen:
+                continue
+            if cid:
+                seen.add(cid)
+            cards.append(c)
+
+    reliability_text = ""
+    reliability_ok = False
+    awdecide_bin = shutil.which("awdecide") or str(Path.home() / ".local/bin/awdecide")
+    if Path(awdecide_bin).is_file():
+        rc, out, err = _run_cli([awdecide_bin, "reliability"], timeout=3.0)
+        reliability_ok = rc == 0
+        reliability_text = out or err
+    return {
+        "ok": True,
+        "decisions": cards,
+        "count": len(cards),
+        "awdecide": {
+            "installed": Path(awdecide_bin).is_file(),
+            "ok": reliability_ok,
+            "reliability": reliability_text,
+        },
+    }
+
+
+def answer_decision(payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    cid = str(payload.get("id") or "").strip()
+    choice = str(payload.get("choice") or "").strip()
+    note = str(payload.get("note") or "").strip()
+    if not cid or not choice:
+        return 400, {"ok": False, "error": "id and choice required"}
+
+    # Try awdesk bridge first (works without extension pairing), then harness daemon (:8362)
+    body = {"id": cid, "choice": choice, "note": note}
+    for url in (
+        f"{AWDESK_URL}/decisions/{cid}/answer",
+        f"{AWDESK_URL}/decisions/answer",
+        f"{HARNESS_URL}/decisions/{cid}/answer",
+    ):
+        ok, res = _http_json("POST", url, body, timeout=2.5)
+        if ok:
+            return 200, {"ok": True, "delivered": True, "result": res}
+
+    # Final fallback: awask CLI if installed
+    awask_bin = shutil.which("awask") or str(Path.home() / ".local/bin/awask")
+    if Path(awask_bin).is_file():
+        cmd = [awask_bin, "answer", cid, choice]
+        if note:
+            cmd.extend(["--note", note])
+        rc, out, err = _run_cli(cmd, timeout=4.0)
+        if rc == 0:
+            return 200, {"ok": True, "delivered": True, "output": out}
+        return 502, {"ok": False, "error": err or out or "awask failed"}
+    return 502, {"ok": False, "error": "could not deliver decision answer to awdesk or harness"}
+
+
+def get_routines_payload() -> Dict[str, Any]:
+    """Return live awrise/awroutine schedules."""
+    awrise_bin = shutil.which("awrise") or str(Path.home() / ".local/bin/awrise")
+    routines: List[Dict[str, Any]] = []
+    if Path(awrise_bin).is_file():
+        rc, out, _ = _run_cli([awrise_bin, "list", "--json"], timeout=3.5)
+        if rc == 0 and out:
+            try:
+                parsed = json.loads(out)
+                if isinstance(parsed, dict):
+                    for name, meta in parsed.items():
+                        if isinstance(meta, dict):
+                            routines.append({"name": name, **meta})
+                elif isinstance(parsed, list):
+                    routines = [x for x in parsed if isinstance(x, dict)]
+            except Exception:
+                pass
+    if not routines:
+        ok, data = _http_json("GET", f"{AWDESK_URL}/wakes", timeout=1.5)
+        if ok and isinstance(data, dict):
+            raw = data.get("wakes") or data.get("jobs") or []
+            if isinstance(raw, list):
+                routines = [x for x in raw if isinstance(x, dict)]
+    failing = [r for r in routines if int(r.get("consecutive_failures") or 0) > 0]
+    return {
+        "ok": True,
+        "installed": Path(awrise_bin).is_file(),
+        "count": len(routines),
+        "failing_count": len(failing),
+        "routines": routines,
+    }
+
+
+def run_routine_action(payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    action = str(payload.get("action") or "").strip().lower()
+    name = str(payload.get("name") or "").strip()
+    if action not in ("run", "enable", "disable", "explain"):
+        return 400, {"ok": False, "error": "action must be run|enable|disable|explain"}
+    if not name or not re.match(r"^[A-Za-z0-9._:-]{1,96}$", name):
+        return 400, {"ok": False, "error": "invalid routine name"}
+    awrise_bin = shutil.which("awrise") or str(Path.home() / ".local/bin/awrise")
+    if not Path(awrise_bin).is_file():
+        return 503, {"ok": False, "error": "awrise not installed"}
+    if action == "run":
+        subprocess.Popen(
+            [awrise_bin, "run", name],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return 200, {"ok": True, "action": "run", "name": name, "started": True}
+    rc, out, err = _run_cli([awrise_bin, action, name], timeout=4.0)
+    return (200 if rc == 0 else 500), {"ok": rc == 0, "action": action, "name": name, "output": out, "error": err}
+
+
+def get_settings_payload() -> Dict[str, Any]:
+    """Return live awsettings key/value entries and sync status."""
+    awsettings_bin = shutil.which("awsettings") or str(Path.home() / ".local/bin/awsettings")
+    items: List[Dict[str, str]] = []
+    status_lines: List[str] = []
+    installed = Path(awsettings_bin).is_file()
+    if installed:
+        rc, out, _ = _run_cli([awsettings_bin, "list"], timeout=3.0)
+        if rc == 0 and out:
+            for ln in out.splitlines():
+                if "=" in ln:
+                    k, v = ln.split("=", 1)
+                    items.append({"key": k.strip(), "value": v.strip()})
+        _, st_out, st_err = _run_cli([awsettings_bin, "status"], timeout=3.0)
+        status_lines = [s for s in (st_out + "\n" + st_err).splitlines() if s.strip()][:6]
+    return {
+        "ok": True,
+        "installed": installed,
+        "items": items,
+        "status": status_lines,
+    }
+
+
+def run_settings_action(payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    action = str(payload.get("action") or "").strip().lower()
+    awsettings_bin = shutil.which("awsettings") or str(Path.home() / ".local/bin/awsettings")
+    if action == "open":
+        cc = Path.home() / ".local/bin/awnix-control-center"
+        if cc.is_file():
+            subprocess.Popen([str(cc), "--tab", "aither"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            return 200, {"ok": True, "opened": "awnix-control-center"}
+        ok, res = _http_json("POST", f"{AWDESK_URL}/commands/run", {"id": "settings.open"}, timeout=2.0)
+        return (200 if ok else 502), {"ok": ok, "result": res}
+    if action == "sync":
+        ok, res = _http_json("POST", f"{AWDESK_URL}/commands/run", {"id": "aw.settings.sync"}, timeout=2.5)
+        return (200 if ok else 502), {"ok": ok, "result": res}
+    if action == "set":
+        key = str(payload.get("key") or "").strip()
+        val = str(payload.get("value") or "").strip()
+        if not key or not re.match(r"^[A-Za-z0-9._-]{1,96}$", key):
+            return 400, {"ok": False, "error": "invalid setting key"}
+        if not Path(awsettings_bin).is_file():
+            return 503, {"ok": False, "error": "awsettings not installed"}
+        rc, out, err = _run_cli([awsettings_bin, "set", key, val], timeout=4.0)
+        return (200 if rc == 0 else 500), {"ok": rc == 0, "key": key, "value": val, "output": out, "error": err}
+    return 400, {"ok": False, "error": "action must be set|sync|open"}
+
+
+def run_avatar_action(payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    action = str(payload.get("action") or "").strip().lower()
+    if action == "speak":
+        text = str(payload.get("text") or "").strip()
+        if not text:
+            return 400, {"ok": False, "error": "text required"}
+        ok, res = _http_json("POST", f"{AWDESK_URL}/speak", {"text": text}, timeout=3.0)
+        return (200 if ok else 502), {"ok": ok, "result": res}
+    cid = _AVATAR_CMD_MAP.get(action)
+    if not cid:
+        return 400, {"ok": False, "error": f"unknown avatar action '{action}'"}
+    ok, res = _http_json("POST", f"{AWDESK_URL}/commands/run", {"id": cid}, timeout=2.5)
+    return (200 if ok else 502), {"ok": ok, "command": cid, "result": res}
+
+
+def run_browser_action(payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    action = str(payload.get("action") or "open").strip().lower()
+    url = str(payload.get("url") or "").strip()
+    if action == "default":
+        engine = str(payload.get("engine") or "").strip().lower()
+        if engine not in VALID_BROWSERS:
+            return 400, {"ok": False, "error": f"engine must be one of {VALID_BROWSERS}"}
+        cur = read_browser_status()
+        cfg = {
+            "default": engine,
+            "agent_engine": cur.get("agent_engine", "obscura"),
+            "secondary": cur.get("secondary", "chuzz"),
+            "obscura_url": OBSCURA_URL,
+        }
+        _atomic_write_json(BROWSER_CFG_PATH, cfg)
+        return 200, {"ok": True, **cfg}
+    if action == "obscura-sync":
+        ok, res = _http_json("POST", f"{AWDESK_URL}/obscura/sync-session", {}, timeout=3.0)
+        return (200 if ok else 502), {"ok": ok, "result": res}
+    if action == "obscura-chrome":
+        ok, res = _http_json("POST", f"{AWDESK_URL}/obscura/sync-from-chrome", {}, timeout=3.0)
+        return (200 if ok else 502), {"ok": ok, "result": res}
+    if action == "chuzz":
+        chuzz_bin = shutil.which("chuzz-gui") or str(Path.home() / ".local/bin/chuzz-gui")
+        if not Path(chuzz_bin).is_file():
+            return 404, {"ok": False, "error": "chuzz-gui not found"}
+        cmd = [chuzz_bin, url] if url else [chuzz_bin]
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return 200, {"ok": True, "launched": "chuzz-gui", "url": url}
+    if action == "open":
+        if url:
+            ok, res = _http_json("POST", f"{AWDESK_URL}/browser/open", {"url": url}, timeout=2.5)
+            return (200 if ok else 502), {"ok": ok, "result": res}
+        ok, res = _http_json("POST", f"{AWDESK_URL}/commands/run", {"id": "browser.open"}, timeout=2.5)
+        return (200 if ok else 502), {"ok": ok, "result": res}
+    return 400, {"ok": False, "error": f"unknown browser action '{action}'"}
+
+
+def get_stack_summary() -> Dict[str, Any]:
+    """Single aggregated snapshot of the unified AitherOS local stack for all desktop & browser surfaces."""
+    desk_ok, desk_health = _http_json("GET", f"{AWDESK_URL}/health", timeout=1.5)
+    _, desk_desktop = _http_json("GET", f"{AWDESK_URL}/desktop/status", timeout=1.5)
+    decs = get_decisions_payload()
+    routines = get_routines_payload()
+    settings = get_settings_payload()
+    browser = read_browser_status()
+    rails = read_rails_config()
+    zen_mode, zen_dock = _read_zen_state()
+    rails_running = _desktop_rails_running()
+    stage = (desk_health.get("stage") or {}) if isinstance(desk_health, dict) else {}
+    return {
+        "ok": True,
+        "awdesk": {
+            "online": bool(desk_ok and isinstance(desk_health, dict) and desk_health.get("ok")),
+            "url": AWDESK_URL,
+            "phase": ((desk_health.get("lastState") or {}).get("phase") if isinstance(desk_health, dict) else None),
+            "activity": ((desk_health.get("lastState") or {}).get("activity") if isinstance(desk_health, dict) else None),
+            "memory_mb": ((desk_health.get("memory") or {}).get("totalMb") if isinstance(desk_health, dict) else None),
+            "desktop": desk_desktop if isinstance(desk_desktop, dict) else {},
+        },
+        "awavatar": {
+            "cli_installed": bool(shutil.which("awavatar")),
+            "desk_avatar": desk_health.get("avatar") if isinstance(desk_health, dict) else None,
+            "on_stage": stage.get("onStage") or [],
+            "speaking": bool(stage.get("speaking")),
+        },
+        "decisions": {
+            "open_count": decs["count"],
+            "cards": decs["decisions"][:12],
+            "awdecide": decs["awdecide"],
+        },
+        "routines": {
+            "installed": routines["installed"],
+            "count": routines["count"],
+            "failing_count": routines["failing_count"],
+            "items": routines["routines"][:20],
+        },
+        "settings": settings,
+        "browser": browser,
+        "rails": {
+            **rails,
+            "running": rails_running,
+        },
+        "chromeOwnership": {
+            "desktopRailsOwned": bool(rails_running or desk_ok),
+            "zenMode": zen_mode,
+            "zenTaskbarOwned": bool(zen_mode and zen_dock),
+            "suppressExtensionLivingOsDock": True,
+            "host": "awnix",
+        },
+    }
+
+
+def dispatch_get(path: str) -> Optional[Tuple[int, Dict[str, Any]]]:
+    if path == "/api/stack/summary":
+        return 200, get_stack_summary()
+    if path == "/api/stack/decisions":
+        return 200, get_decisions_payload()
+    if path == "/api/stack/routines":
+        return 200, get_routines_payload()
+    if path == "/api/stack/settings":
+        return 200, get_settings_payload()
+    if path == "/api/stack/browser":
+        return 200, read_browser_status()
+    if path == "/api/stack/rails":
+        return 200, {"ok": True, **read_rails_config(), "running": _desktop_rails_running()}
+    return None
+
+
+def dispatch_post(path: str, data: Dict[str, Any]) -> Optional[Tuple[int, Dict[str, Any]]]:
+    if path == "/api/stack/desk/cmd":
+        cid = str(data.get("id") or "").strip()
+        if not cid:
+            return 400, {"ok": False, "error": "id required"}
+        body: Dict[str, Any] = {"id": cid}
+        if isinstance(data.get("args"), dict) and data["args"]:
+            body["args"] = data["args"]
+        ok, res = _http_json("POST", f"{AWDESK_URL}/commands/run", body, timeout=2.5)
+        return (200 if ok else 502), {"ok": ok, "id": cid, "result": res}
+    if path == "/api/stack/avatar":
+        return run_avatar_action(data)
+    if path == "/api/stack/decisions/answer":
+        return answer_decision(data)
+    if path == "/api/stack/routines/action":
+        return run_routine_action(data)
+    if path == "/api/stack/settings/action":
+        return run_settings_action(data)
+    if path == "/api/stack/browser/action":
+        return run_browser_action(data)
+    if path == "/api/stack/rails/mode":
+        return set_rails_mode(data)
+    return None

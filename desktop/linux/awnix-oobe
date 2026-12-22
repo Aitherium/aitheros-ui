@@ -1030,7 +1030,10 @@ def _launch_checked(argv: List[str]) -> Tuple[bool, str]:
 
 
 def _terminal_argv(title: str, shell_cmd: str) -> Optional[List[str]]:
-    for term in ("foot", "kitty", "alacritty", "ghostty"):
+    awdesk_bin = Path.home() / ".local/bin/awdesk"
+    if awdesk_bin.is_file():
+        return [str(awdesk_bin), "terminal", "--title", title, "--cmd", shell_cmd]
+    for term in ("kitty", "alacritty", "ghostty"):
         tbin = shutil.which(term)
         if not tbin:
             continue

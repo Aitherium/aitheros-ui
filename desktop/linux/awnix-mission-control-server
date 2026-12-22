@@ -307,12 +307,21 @@ IGNORED_CLASSES = {
     "chrome-127.0.0.1__embed_taskbar-Default",
     "chrome-hlmfknhcfhjjngckfpacgleffckpmphe__sidepanel.html-Default",
     "chrome-app.aitherium.com__embed_taskbar-Default",
-    "Desk",
     "awnix-radial",
     "awnix-draw-type",
     "awnix-stage",
     "awnix-palette",
 }
+
+try:
+    from awnix_window_classify import is_desk_chrome_window as _is_desk_chrome_window
+except Exception:
+    def _is_desk_chrome_window(c: Optional[Dict[str, Any]] = None, *, cls_override: str = "", title_override: str = "") -> bool:
+        raw_cls = str(cls_override or (c.get("class") if isinstance(c, dict) else "") or "").strip().lower()
+        if raw_cls != "desk":
+            return False
+        t = str(title_override or (c.get("title") if isinstance(c, dict) else "") or "").strip().lower()
+        return not any(m in t for m in ("aithershell", "terminal", "settings", "decisions", "inbox", "stage &", "cast &", "fleet", "phone", "console", "strata", "browser"))
 
 
 def _hypr_env() -> Dict[str, str]:
@@ -415,7 +424,7 @@ def _get_windows() -> Dict[str, Any]:
     wins: List[Dict[str, Any]] = []
     for c in clients:
         cls = str(c.get("class") or "")
-        if cls in IGNORED_CLASSES or cls.startswith("com.aitherium.awnix.osd") or "127.0.0.1__9446" in cls:
+        if cls in IGNORED_CLASSES or cls.startswith("com.aitherium.awnix.osd") or "127.0.0.1__9446" in cls or _is_desk_chrome_window(c):
             continue
         ws_obj = c.get("workspace") or {}
         ws_id = int(ws_obj.get("id") or 0)
@@ -6055,7 +6064,7 @@ def _answer_decision(card_id: str, choice: str) -> tuple[bool, str]:
             if choice == "open_portal":
                 subprocess.Popen(["xdg-open", garg_portal], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 return True, f"opened {garg_portal}"
-            subprocess.Popen(["foot", "-e", "bash", "-lc", "adk login; echo 'Press Enter to close'; read"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.Popen([str(Path.home() / ".local/bin/awdesk"), "terminal", "--title", "adk login", "--cmd", "adk login"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return True, "launched adk login"
         except Exception as exc:
             return False, f"launch error: {exc}"
@@ -9434,8 +9443,8 @@ def render_taskbar_embed_html() -> str:
         <button class="app-tile" onclick="runCmd('$HOME/.local/bin/awnix-mission-control')"><b>Mission Control</b><span>Local ops, chat &amp; telemetry</span></button>
         <button class="app-tile" onclick="runCmd('$HOME/.local/bin/awnix-aitherone')"><b>AitherOne</b><span>Docs, notes, sheets &amp; mail</span></button>
         <button class="app-tile" onclick="runCmd('$HOME/.local/bin/awnix-strata-files')"><b>Files (Strata)</b><span>Local &amp; mesh storage</span></button>
-        <button class="app-tile" onclick="runCmd('$HOME/.local/bin/awnix-open-browser')"><b>Aither Browser</b><span>Wayland Chromium</span></button>
-        <button class="app-tile" onclick="runCmd('foot')"><b>Terminal</b><span>Local shell &amp; awdk</span></button>
+        <button class="app-tile" onclick="runCmd('$HOME/.local/bin/awnix-open-browser')"><b>AitherBrowser</b><span>awdesk + Obscura</span></button>
+        <button class="app-tile" onclick="runCmd('$HOME/.local/bin/awdesk terminal')"><b>AitherShell</b><span>Multi-tab shell &amp; awsh</span></button>
         <button class="app-tile" onclick="runCmd('$HOME/.local/bin/awnix-control-center --tab wifi')"><b>Wi-Fi &amp; Mesh</b><span>Networks &amp; AitherMesh</span></button>
         <button class="app-tile" onclick="runCmd('$HOME/.local/bin/awnix-palette')"><b>Rolodex Launcher</b><span>All apps &amp; commands</span></button>
         <button class="app-tile" onclick="runCmd('$HOME/.local/bin/awnix-theme-studio')"><b>Theme Studio</b><span>Obsidian &amp; display themes</span></button>
@@ -9466,7 +9475,7 @@ def render_taskbar_embed_html() -> str:
       <button class="pin-btn" onclick="runCmd('$HOME/.local/bin/awnix-aitherone')" title="AitherOne">AitherOne</button>
       <button class="pin-btn" onclick="runCmd('$HOME/.local/bin/awnix-strata-files')" title="Files">Files</button>
       <button class="pin-btn" onclick="runCmd('$HOME/.local/bin/awnix-open-browser')" title="Browser">Browser</button>
-      <button class="pin-btn" onclick="runCmd('foot')" title="Terminal">Term</button>
+      <button class="pin-btn" onclick="runCmd('$HOME/.local/bin/awdesk terminal')" title="AitherShell Terminal">Term</button>
     </div>
     <div class="sep"></div>
     <div class="wins" id="wins"></div>
@@ -9600,12 +9609,44 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
     ) -> None:
         self._send(code, json.dumps(obj).encode("utf-8"), "application/json", extra_headers=extra_headers)
 
+    def _stack_cors_headers(self) -> Dict[str, str]:
+        origin = (self.headers.get("Origin") or "").strip()
+        allow = "http://127.0.0.1:9446"
+        if origin.startswith(("http://127.0.0.1:", "http://localhost:", "chrome-extension://", "moz-extension://", "aither://")):
+            allow = origin
+        return {
+            "Access-Control-Allow-Origin": allow,
+            "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization",
+            "Vary": "Origin",
+        }
+
+    def do_OPTIONS(self) -> None:
+        parsed_u = urllib.parse.urlparse(self.path)
+        if parsed_u.path.startswith("/api/stack/"):
+            self._send(204, b"", "text/plain", extra_headers=self._stack_cors_headers())
+            return
+        self._send(204, b"", "text/plain")
+
     def do_HEAD(self) -> None:
         self.do_GET()
 
     def do_GET(self) -> None:
         parsed_u = urllib.parse.urlparse(self.path)
         p = parsed_u.path
+        if p.startswith("/api/stack/"):
+            try:
+                _sdir = str(Path(__file__).resolve().parent)
+                if _sdir not in sys.path:
+                    sys.path.insert(0, _sdir)
+                import awnix_stack_api as _stack_api  # type: ignore
+                res = _stack_api.dispatch_get(p)
+                if res is not None:
+                    self._json(res[0], res[1], extra_headers=self._stack_cors_headers())
+                    return
+            except Exception as exc:
+                self._json(500, {"ok": False, "error": str(exc)}, extra_headers=self._stack_cors_headers())
+                return
         if p in ("/", "/index.html"):
             qs = urllib.parse.parse_qs(parsed_u.query)
             view = ((qs.get("view") or [""])[0]).strip().lower()
@@ -10321,6 +10362,20 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             self._json(200, {"ok": True})
             return
 
+        if p.startswith("/api/stack/"):
+            try:
+                _sdir = str(Path(__file__).resolve().parent)
+                if _sdir not in sys.path:
+                    sys.path.insert(0, _sdir)
+                import awnix_stack_api as _stack_api  # type: ignore
+                res = _stack_api.dispatch_post(p, data if isinstance(data, dict) else {})
+                if res is not None:
+                    self._json(res[0], res[1], extra_headers=self._stack_cors_headers())
+                    return
+            except Exception as exc:
+                self._json(500, {"ok": False, "error": str(exc)}, extra_headers=self._stack_cors_headers())
+                return
+
         if p == "/api/decisions/close":
             try:
                 subprocess.run(
@@ -10383,7 +10438,7 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             if not re.match(r"^[a-z0-9_-]{1,32}$", agent):
                 self._json(400, {"ok": False, "error": "invalid agent name"})
                 return
-            _spawn(["foot", f"--title=awsh · {agent}", "-e", "awsh", "--agent", agent])
+            _spawn([str(Path.home() / ".local/bin/awdesk"), "terminal", "--agent", agent])
             self._json(200, {"ok": True, "agent": agent})
             return
 
@@ -10557,7 +10612,7 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             if act == "ssh":
                 host = str(data.get("host") or "")
                 label = str(data.get("label") or host)
-                _spawn(["foot", "--title", f"SSH {label}", "-e", "ssh", host])
+                _spawn([str(Path.home() / ".local/bin/awdesk"), "terminal", "--title", f"SSH {label}", "--cmd", f"ssh {host}"])
                 self._json(200, {"ok": True})
                 return
 

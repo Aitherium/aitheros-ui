@@ -53,8 +53,6 @@ IGNORED_CLASSES = {
     "chrome-127.0.0.1__embed_taskbar-Default",
     "chrome-hlmfknhcfhjjngckfpacgleffckpmphe__sidepanel.html-Default",
     "chrome-app.aitherium.com__embed_taskbar-Default",
-    "Desk",
-    "desk",
     "awnix-radial",
     "awnix-draw-type",
     "awnix-stage",
@@ -67,6 +65,16 @@ IGNORED_CLASSES = {
     "zenity",
     "kdialog",
 }
+
+try:
+    from awnix_window_classify import is_desk_chrome_window as _is_desk_chrome_window
+except Exception:
+    def _is_desk_chrome_window(c: Optional[Dict[str, Any]] = None, *, cls_override: str = "", title_override: str = "") -> bool:
+        raw_cls = str(cls_override or (c.get("class") if isinstance(c, dict) else "") or "").strip().lower()
+        if raw_cls != "desk":
+            return False
+        t = str(title_override or (c.get("title") if isinstance(c, dict) else "") or "").strip().lower()
+        return not any(m in t for m in ("aithershell", "terminal", "settings", "decisions", "inbox", "stage &", "cast &", "fleet", "phone", "console", "strata", "browser"))
 
 SPECIAL_STAGE_NAMES = {"special:hotbar", "special:minimized", "special:stage"}
 
@@ -314,7 +322,7 @@ def build_desktop_cards(
         if not c.get("mapped", True):
             continue
         cls = str(c.get("class") or "")
-        if cls in IGNORED_CLASSES or cls.startswith("com.aitherium.awnix.osd"):
+        if cls in IGNORED_CLASSES or cls.startswith("com.aitherium.awnix.osd") or _is_desk_chrome_window(c):
             continue
         if "__embed_taskbar" in cls.lower() or "__copilot_sidepanel" in cls.lower():
             continue
