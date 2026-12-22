@@ -626,6 +626,36 @@ def unpin_from_hotbar_inplace(
     return changed
 
 
+def _import_awnix_extensions() -> Any:
+    """Safely import sibling awnix_extensions module (returns None if unavailable)."""
+    script_dir = str(Path(__file__).resolve().parent)
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    try:
+        import awnix_extensions  # type: ignore
+
+        return awnix_extensions
+    except Exception:
+        return None
+
+
+def _webapp_extension_id(slug: str) -> str:
+    clean = re.sub(r"[^a-z0-9-]+", "-", (slug or "").lower()).strip("-")
+    ext_id = f"webapp-{clean or 'app'}"[:49].rstrip("-")
+    return ext_id if len(ext_id) >= 2 else "webapp-app"
+
+
+def _resolve_ext_home(
+    config_dir: Optional[Path],
+    data_dir: Optional[Path],
+) -> Tuple[Optional[Path], bool]:
+    """Derive isolated home dir when custom config/data dirs are supplied (test mode)."""
+    if config_dir is None and data_dir is None:
+        return None, True
+    base = data_dir.parent if data_dir is not None else config_dir.parent  # type: ignore[union-attr]
+    return base, False
+
+
 def _launch_webapp(url: str, slug: str) -> None:
     env = _hypr_env()
     local_open = Path.home() / ".local/bin/awnix-open-app"
@@ -732,6 +762,54 @@ def install_webapp(
     if launch:
         _launch_webapp(norm_url, slug)
 
+    ext_id = _webapp_extension_id(slug)
+    ext_registered = False
+    ext_hypr_conf = ""
+    ext_mod = _import_awnix_extensions()
+    if ext_mod is not None:
+        ext_home, reload_hypr = _resolve_ext_home(config_dir, data_dir)
+        alt_classes = [f"awnix-app-{slug.lower()}"] if slug.lower() != slug else []
+        ext_manifest: Dict[str, Any] = {
+            "schema": 1,
+            "id": ext_id,
+            "name": final_name,
+            "role": "app",
+            "runtime": "webapp",
+            "entry": norm_url,
+            "app_id": f"awnix-app-{slug}",
+            "alt_classes": alt_classes,
+            "window": {
+                "floating": False,
+                "min_width": 640,
+                "min_height": 420,
+                "opacity": 1.0,
+                "bordersize": 1,
+            },
+            "single_instance": True,
+            "capabilities": ["webapp"],
+            "requires": [],
+            "desktop_entry": {
+                "categories": ["Network", "WebApp"],
+                "terminal": False,
+                "icon": str(icon_path),
+                "mime_types": [],
+                "comment": norm_url,
+                "no_display": True,
+            },
+        }
+        try:
+            ext_res = ext_mod.register_extension(
+                ext_manifest,
+                verify=True,
+                live_wm_smoke=False,
+                home=ext_home,
+                reload_hypr=reload_hypr,
+            )
+            ext_registered = bool(ext_res.get("ok"))
+            ext_hypr_conf = str(ext_res.get("hypr_conf_path") or "")
+        except Exception:
+            ext_registered = False
+
     return {
         "ok": True,
         "slug": slug,
@@ -743,6 +821,9 @@ def install_webapp(
         "desktop": str(desktop_path),
         "pinned_hotbar_slot": pinned_slot,
         "launched": bool(launch),
+        "extension_id": ext_id,
+        "extension_registered": ext_registered,
+        "extension_hypr_conf": ext_hypr_conf,
     }
 
 
@@ -783,13 +864,28 @@ def remove_webapp(
     removed_rolodex = remove_rolodex_entry(paths["rolodex"], slug)
     restored_hotbar = unpin_from_hotbar_inplace(paths["hotbar"], paths["hotbar_backups"], slug)
 
+    removed_extension = False
+    ext_mod = _import_awnix_extensions()
+    if ext_mod is not None:
+        ext_home, reload_hypr = _resolve_ext_home(config_dir, data_dir)
+        try:
+            unreg = ext_mod.unregister_extension(
+                _webapp_extension_id(slug),
+                home=ext_home,
+                reload_hypr=reload_hypr,
+            )
+            removed_extension = bool(unreg.get("ok"))
+        except Exception:
+            removed_extension = False
+
     return {
-        "ok": removed_desktop or removed_rolodex or restored_hotbar or removed_icons > 0,
+        "ok": removed_desktop or removed_rolodex or restored_hotbar or removed_icons > 0 or removed_extension,
         "slug": slug,
         "removed_desktop": removed_desktop,
         "removed_icons": removed_icons,
         "removed_rolodex": removed_rolodex,
         "restored_hotbar": restored_hotbar,
+        "removed_extension": removed_extension,
     }
 
 
