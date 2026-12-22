@@ -779,6 +779,62 @@ PY
         fi
     fi
 
+    # 3b. Cloud failover (https://app.aitherium.com/api/voice/synthesize) ONLY when all local TTS failed.
+    if [ "$spoken" -eq 0 ] && [ "${AWNIX_VOICE_CLOUD_FALLBACK:-1}" != "0" ]; then
+        if "$py" - "$text" "$OUT_WAV" <<'PY' 2>/dev/null
+import base64, json, os, pathlib, shutil, subprocess, sys, urllib.request
+text, out_wav = sys.argv[1:3]
+auth_p = pathlib.Path.home() / ".aither" / "auth.json"
+if not auth_p.is_file():
+    sys.exit(1)
+ad = json.loads(auth_p.read_text(encoding="utf-8"))
+prof = (ad.get("profiles") or {}).get(ad.get("active_profile") or "") or {}
+tok = str(prof.get("access_token") or "").strip()
+if not tok:
+    sys.exit(1)
+base = (os.environ.get("AWNIX_CLOUD_VOICE_BASE") or "https://app.aitherium.com").rstrip("/")
+req = urllib.request.Request(
+    f"{base}/api/voice/synthesize",
+    data=json.dumps({"text": text}).encode("utf-8"),
+    headers={
+        "Content-Type": "application/json",
+        "User-Agent": "AitherVoice/1.0 (Linux; awnix0)",
+        "Cookie": f"aither_auth_token={tok}",
+        "Authorization": f"Bearer {tok}",
+    },
+    method="POST",
+)
+with urllib.request.urlopen(req, timeout=15) as resp:
+    data = json.loads(resp.read().decode("utf-8"))
+b64 = data.get("audio_base64") or data.get("audio_b64") or ""
+if not b64:
+    sys.exit(1)
+raw = base64.b64decode(b64.split(",", 1)[-1])
+if len(raw) < 64:
+    sys.exit(1)
+if raw[:4] == b"RIFF":
+    pathlib.Path(out_wav).write_bytes(raw)
+elif shutil.which("ffmpeg"):
+    tmp_mp3 = out_wav + ".cloud.mp3"
+    pathlib.Path(tmp_mp3).write_bytes(raw)
+    res = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", tmp_mp3, out_wav], check=False)
+    try:
+        os.unlink(tmp_mp3)
+    except OSError:
+        pass
+    if res.returncode != 0 or not pathlib.Path(out_wav).is_file():
+        sys.exit(1)
+else:
+    sys.exit(1)
+PY
+        then
+            if [ -s "$OUT_WAV" ]; then
+                play_wav "$OUT_WAV" || true
+                spoken=1
+            fi
+        fi
+    fi
+
     # 4. Lightweight female system fallback (espeak-ng en+f3) + visual notification.
     if [ "$spoken" -eq 0 ] && command -v espeak-ng >/dev/null 2>&1; then
         stop_tts
@@ -852,6 +908,48 @@ PY
     # 3. Local whisper-cli (whisper.cpp) against the catalogued ggml-base.en-q8_0.bin.
     if command -v whisper-cli >/dev/null 2>&1 && [ -s "$VOICE_DIR/ggml-base.en-q8_0.bin" ]; then
         txt=$(whisper-cli -m "$VOICE_DIR/ggml-base.en-q8_0.bin" -f "$wav" -nt 2>/dev/null | tr '\n' ' ' | sed 's/  */ /g; s/^ //; s/ $//')
+        [ -n "$txt" ] && { printf '%s\n' "$txt"; return 0; }
+    fi
+
+    # 4. Cloud failover (https://app.aitherium.com/api/voice/hear) ONLY when all local STT engines fail.
+    if [ "${AWNIX_VOICE_CLOUD_FALLBACK:-1}" != "0" ]; then
+        txt=$("$py" - "$wav" <<'PY' 2>/dev/null
+import json, os, pathlib, sys, urllib.request
+wav = pathlib.Path(sys.argv[1])
+auth_p = pathlib.Path.home() / ".aither" / "auth.json"
+if not wav.is_file() or not auth_p.is_file():
+    sys.exit(1)
+ad = json.loads(auth_p.read_text(encoding="utf-8"))
+prof = (ad.get("profiles") or {}).get(ad.get("active_profile") or "") or {}
+tok = str(prof.get("access_token") or "").strip()
+if not tok:
+    sys.exit(1)
+base = (os.environ.get("AWNIX_CLOUD_VOICE_BASE") or "https://app.aitherium.com").rstrip("/")
+boundary = "----AwnixCloudSttBoundary"
+body = (
+    f"--{boundary}\r\n"
+    f'Content-Disposition: form-data; name="audio"; filename="{wav.name}"\r\n'
+    f"Content-Type: audio/wav\r\n\r\n"
+).encode("utf-8") + wav.read_bytes() + f"\r\n--{boundary}--\r\n".encode("utf-8")
+req = urllib.request.Request(
+    f"{base}/api/voice/hear",
+    data=body,
+    headers={
+        "Content-Type": f"multipart/form-data; boundary={boundary}",
+        "User-Agent": "AitherVoice/1.0 (Linux; awnix0)",
+        "Cookie": f"aither_auth_token={tok}",
+        "Authorization": f"Bearer {tok}",
+    },
+    method="POST",
+)
+with urllib.request.urlopen(req, timeout=15) as resp:
+    d = json.loads(resp.read().decode("utf-8"))
+t = str(d.get("text") or d.get("transcript") or "").strip()
+if not t:
+    sys.exit(1)
+print(t)
+PY
+)
         [ -n "$txt" ] && { printf '%s\n' "$txt"; return 0; }
     fi
 
@@ -1470,7 +1568,7 @@ ask_reply_text() {
     [ -n "$bat_pct" ] && bat_info="${bat_pct}%" || bat_info="AC"
     act_win=$(hyprctl activewindow 2>/dev/null | awk -F": " "/title:/ {print \$2; exit}" | head -c 80)
     reply=$("$py" - "$MODEL_PORT" "$prompt" "$cur_posture" "$mem_avail" "$HISTORY_JSON" "$now_local" "$bat_info" "$act_win" <<'PY' 2>/dev/null
-import json, pathlib, re, sys, time, urllib.request
+import json, os, pathlib, re, sys, time, urllib.request
 port, prompt, posture, mem, hist_file, now_local, bat_info, act_win = sys.argv[1:9]
 hp = pathlib.Path(hist_file)
 turns = []
@@ -1496,7 +1594,7 @@ msgs = [
 msgs.extend(turns)
 msgs.append({"role": "user", "content": prompt})
 payload = {
-    "model": "bonsai-selfhost",
+    "model": os.environ.get("AWNIX_VOICE_MODEL", "aitherbits-4b-v3-omni"),
     "messages": msgs,
     "max_tokens": 140,
     "temperature": 0.2,
@@ -1552,6 +1650,7 @@ ask_voice_room_json() {
     PYTHONPATH="$vr_lib${PYTHONPATH:+:$PYTHONPATH}" "$py" -c 'import sys; from voice_room.room import _cli; raise SystemExit(_cli(sys.argv[1:]))' \
         --prompt "$prompt" \
         --port "$MODEL_PORT" \
+        --model "${AWNIX_VOICE_MODEL:-aitherbits-4b-v3-omni}" \
         --max-tokens "${AWNIX_VOICE_MAX_TOKENS:-110}" \
         --history "$HISTORY_JSON" \
         --now-local "$now_local" \
@@ -1560,6 +1659,64 @@ ask_voice_room_json() {
         --posture "$cur_posture" \
         --active-window "$act_win" \
         --host "$host_name" 2>/dev/null
+}
+
+route_via_harness() {
+    prompt="$1"
+    [ -n "$prompt" ] || return 1
+    py=$(voice_python)
+    "$py" - "$prompt" <<'PY' 2>/dev/null
+import json, os, pathlib, sys, urllib.request
+prompt = sys.argv[1]
+tok = (os.environ.get("AITHER_HARNESS_TOKEN") or "").strip()
+if not tok:
+    for tp in (
+        pathlib.Path.home() / ".aither" / "harness_token",
+        pathlib.Path.home() / ".aither" / "daemon-token",
+    ):
+        if tp.is_file():
+            try:
+                tok = tp.read_text(encoding="utf-8").strip()
+                if tok:
+                    break
+            except OSError:
+                pass
+headers = {"Content-Type": "application/json"}
+if tok:
+    headers["Authorization"] = f"Bearer {tok}"
+payload = json.dumps({
+    "text": prompt,
+    "surface": "awnix-voice",
+    "capture": "push-to-talk",
+    "speaker_verified": True,
+}).encode("utf-8")
+bases = []
+if os.environ.get("AWNIX_VOICE_HARNESS_URL"):
+    bases.append(os.environ["AWNIX_VOICE_HARNESS_URL"].rstrip("/"))
+bases.append("http://127.0.0.1:8362")
+if os.environ.get("AITHER_HARNESS_URL"):
+    u = os.environ["AITHER_HARNESS_URL"].rstrip("/")
+    if u not in bases:
+        bases.append(u)
+if "http://127.0.0.1:10002" not in bases:
+    bases.append("http://127.0.0.1:10002")
+for base in bases:
+    try:
+        req = urllib.request.Request(f"{base}/voice/route", data=payload, headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=2.5) as resp:
+            if resp.status != 200:
+                continue
+            d = json.loads(resp.read().decode("utf-8"))
+        kind = str(d.get("kind") or "").strip().lower()
+        spoken = str(d.get("spoken_reply") or d.get("display_reply") or "").strip()
+        if kind and kind != "delegate" and spoken:
+            print(spoken)
+            sys.exit(0)
+        sys.exit(1)
+    except Exception:
+        continue
+sys.exit(1)
+PY
 }
 
 cmd_ask() {
@@ -1572,6 +1729,18 @@ cmd_ask() {
         vlog INFO "reply [os-action]: $act_reply"
         show_voice_card "reply" "$prompt" "$act_reply"
         [ "${AWNIX_VOICE_NO_SPEAK:-0}" = "1" ] || cmd_say "$act_reply"
+        return 0
+    fi
+
+    # Deterministic cross-session / decision-card voice router (:8362 /voice/route)
+    if hr_reply=$(route_via_harness "$prompt") && [ -n "$hr_reply" ]; then
+        vlog INFO "reply [harness-voice-router]: $hr_reply"
+        show_voice_card "reply" "$prompt" "$hr_reply"
+        if [ "${AWNIX_VOICE_NO_SPEAK:-0}" = "1" ]; then
+            printf '%s\n' "$hr_reply"
+        else
+            cmd_say "$hr_reply"
+        fi
         return 0
     fi
 
