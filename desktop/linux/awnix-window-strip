@@ -279,6 +279,9 @@ def release_minimized_homes(
 
 
 VALID_LAYERS = ("ws", "stage", "all")
+# Left-click cycling stays strictly scoped to the current desktop (`ws` <-> `stage`) so users
+# never accidentally dump cross-desktop windows into the top bar.
+CYCLE_LAYERS = ("ws", "stage")
 
 
 def _load_state() -> Dict[str, Any]:
@@ -833,23 +836,30 @@ def main(argv: List[str]) -> int:
     if layer == "all":
         wins = _sorted_windows(active_ws=cur_ws, scope_active_ws=False)
     elif layer == "stage":
-        all_ws_wins = _sorted_windows(active_ws=cur_ws, scope_active_ws=False)
-        wins = [w for w in all_ws_wins if str(w.get("ws_name") or "").startswith("special:stage-") or int(w.get("ws_id") or 0) == cur_ws]
+        cur_ws_wins = _sorted_windows(active_ws=cur_ws, scope_active_ws=True)
+        stage_ws_name = f"special:stage-{cur_ws}" if cur_ws > 0 else ""
+        wins = [w for w in cur_ws_wins if str(w.get("ws_name") or "") == stage_ws_name or int(w.get("ws_id") or 0) == cur_ws]
     else:
-        wins = _sorted_windows(active_ws=cur_ws, scope_active_ws=unified)
+        wins = _sorted_windows(active_ws=cur_ws, scope_active_ws=True)
     max_slots = VISIBLE_SLOTS_UNIFIED if unified else (VISIBLE_SLOTS_COMPACT if st["compact"] else VISIBLE_SLOTS_NORMAL)
     sliced, off, max_off, _cap = _clamped_window_slice(wins, st, max_slots=max_slots)
 
     if action == "layer-next":
-        idx_l = VALID_LAYERS.index(layer)
-        st["layer"] = VALID_LAYERS[(idx_l + 1) % len(VALID_LAYERS)]
+        if layer not in CYCLE_LAYERS:
+            st["layer"] = "ws"
+        else:
+            idx_l = CYCLE_LAYERS.index(layer)
+            st["layer"] = CYCLE_LAYERS[(idx_l + 1) % len(CYCLE_LAYERS)]
         st["offset"] = 0
         _save_state(st)
         _notify_waybar_strip()
         return 0
     if action == "layer-prev":
-        idx_l = VALID_LAYERS.index(layer)
-        st["layer"] = VALID_LAYERS[(idx_l - 1) % len(VALID_LAYERS)]
+        if layer not in CYCLE_LAYERS:
+            st["layer"] = "ws"
+        else:
+            idx_l = CYCLE_LAYERS.index(layer)
+            st["layer"] = CYCLE_LAYERS[(idx_l - 1) % len(CYCLE_LAYERS)]
         st["offset"] = 0
         _save_state(st)
         _notify_waybar_strip()
@@ -931,7 +941,7 @@ def main(argv: List[str]) -> int:
         tip = (
             f"Window Bar · Showing: {lyr_desc} · Page {cur_page}/{total_pages} ({len(wins)} windows)\n"
             f"Stage Manager: {'ON' if stage_on else 'OFF'}\n"
-            "Left-click: Switch view (This WS → Staged → All WS)\n"
+            "Left-click: Switch view (This WS ↔ Staged)\n"
             "Right-click: Toggle Stage Manager · Scroll: Flip page"
         )
         print(json.dumps({"text": f"{lyr_badge}{pg_s}", "tooltip": tip, "class": cls}))

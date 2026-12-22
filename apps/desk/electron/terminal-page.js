@@ -14,9 +14,11 @@
   const DOCK = query.get("dock") === "1";
   // The dock and the full page are one origin: each remembers its own open tabs.
   const OPEN_KEY = DOCK ? "aither.terminal.dock.open" : "aither.terminal.open";
-  /** id -> { term, fit, pane, info, seq } -- the sessions this page has attached. */
+  /** id -> { term, fit, pane, info, seq, respawning, userClosed } -- the sessions this page has attached. */
   const tabs = new Map();
   let active = null;
+  let lastAutoRespawnAt = 0;
+  const INTERACTIVE_HARNESSES = new Set(["terminal", "awsh", "aither-tui"]);
   /** Dock: the daemon's whole list, as last read, and whether it answered. */
   let known = [];
   let daemonUp = true;
@@ -134,10 +136,25 @@
     } catch { /* a hidden pane has no size yet */ }
   }
 
+  function updateReconnectBar() {
+    const bar = $("reconnect-bar");
+    if (!bar) return;
+    const t = tabs.get(active);
+    const showBar = Boolean(!DOCK && t && t.info && t.info.state === "exited");
+    bar.hidden = !showBar;
+    if (showBar) {
+      const msg = $("reconnect-msg");
+      if (msg) {
+        msg.textContent = `${t.info.label || "Shell"} disconnected — press Enter or click Reconnect for a fresh live shell.`;
+      }
+    }
+  }
+
   function show(id) {
     active = id;
     for (const [tid, t] of tabs) t.pane.hidden = tid !== id;
     renderStrip();
+    updateReconnectBar();
     const t = tabs.get(id);
     if (t) {
       if (!DOCK) {
@@ -148,22 +165,105 @@
     }
   }
 
+  async function respawnTab(oldId, { reason = "reconnecting fresh shell" } = {}) {
+    const t = tabs.get(oldId);
+    if (!t || t.respawning) return false;
+    t.respawning = true;
+    const harness = (t.info && t.info.harness && INTERACTIVE_HARNESSES.has(t.info.harness))
+      ? t.info.harness
+      : "terminal";
+    const cwd = (t.info && t.info.cwd) || "";
+    status(`Reconnecting ${harness}\u2026`);
+    const r = await api.create({ harness, cwd, rows: (t.term && t.term.rows) || 30, cols: (t.term && t.term.cols) || 100 });
+    t.respawning = false;
+    if (!r || !r.ok || !r.session) {
+      status((r && r.error) || "could not reconnect shell");
+      updateReconnectBar();
+      return false;
+    }
+    status("");
+    const wasActive = active === oldId;
+    await detachTab(oldId);
+    addTab(r.session);
+    if (wasActive) show(r.session.id);
+    if (DOCK) void refresh();
+    return true;
+  }
+
+  function markTabDead(id, { reason = "", autoRespawn = false } = {}) {
+    const t = tabs.get(id);
+    if (!t) return;
+    const alreadyExited = t.info.state === "exited";
+    t.info.state = "exited";
+    renderStrip();
+    updateReconnectBar();
+    if (!alreadyExited) {
+      const note = reason ? ` (${reason})` : "";
+      t.term.write(`\r\n\x1b[33m[AitherShell] Session disconnected${note}.\x1b[0m\r\n`);
+    }
+    const now = Date.now();
+    const canAuto = autoRespawn && !DOCK && !t.userClosed && INTERACTIVE_HARNESSES.has(t.info.harness || "terminal")
+      && (now - lastAutoRespawnAt) >= 4000;
+    if (canAuto) {
+      lastAutoRespawnAt = now;
+      t.term.write("\x1b[2m[AitherShell] Starting a fresh live shell…\x1b[0m\r\n");
+      void respawnTab(id, { reason });
+    }
+  }
+
   function addTab(info) {
     if (tabs.has(info.id)) return show(info.id);
     const pane = document.createElement("div");
     pane.className = "pane";
     pane.hidden = true;
     $("panes").appendChild(pane);
-    const term = new window.Terminal({ fontFamily: "Cascadia Mono, Consolas, monospace", fontSize: 13,
+    const term = new window.Terminal({ fontFamily: "JetBrains Mono, Cascadia Mono, Fira Code, Consolas, monospace", fontSize: 14,
       cursorBlink: true, scrollback: 10000, allowProposedApi: false, theme: theme() });
     const fit = new window.FitAddon.FitAddon();
     term.loadAddon(fit);
     term.open(pane);
-    const t = { term, fit, pane, info: { ...info }, seq: 0 };
+    const t = { term, fit, pane, info: { ...info }, seq: 0, respawning: false, userClosed: false };
     tabs.set(info.id, t);
+    // Ensure clicking anywhere inside the terminal pane immediately grabs keyboard focus (XWayland + Wayland).
+    pane.addEventListener("mousedown", () => {
+      if (active === info.id) term.focus();
+    });
+    // Let tab-management shortcuts bubble to document and support standard Linux Ctrl+Shift+C / Ctrl+Shift+V.
+    term.attachCustomKeyEventHandler((e) => {
+      if (e.type !== "keydown") return true;
+      const k = (e.key || "").toLowerCase();
+      if (e.ctrlKey && e.shiftKey && (k === "t" || k === "a" || k === "w")) return false;
+      if (e.ctrlKey && e.key === "Tab") return false;
+      if (e.ctrlKey && e.shiftKey && k === "c") {
+        const sel = term.getSelection();
+        if (sel && navigator.clipboard && navigator.clipboard.writeText) {
+          void navigator.clipboard.writeText(sel).catch(() => {});
+          return false;
+        }
+      }
+      if (e.ctrlKey && e.shiftKey && k === "v") {
+        if (navigator.clipboard && navigator.clipboard.readText) {
+          void navigator.clipboard.readText().then((txt) => {
+            if (txt && t.info.state !== "exited") void api.input(info.id, txt);
+          }).catch(() => {});
+          return false;
+        }
+      }
+      return true;
+    });
     term.onData((data) => {
-      if (t.info.state === "exited") return;
-      void api.input(info.id, data).then((r) => { if (r && !r.ok) status(r.error); });
+      if (t.info.state === "exited") {
+        if (data === "\r" || data === "\n") void respawnTab(info.id, { reason: "user requested reconnect" });
+        return;
+      }
+      void api.input(info.id, data).then((r) => {
+        if (!r || r.ok) return;
+        const err = String(r.error || "");
+        status(err);
+        if (r.status === 404 || /not found|no such session|exited|closed|gone/i.test(err)) {
+          markTabDead(info.id, { reason: "awsh daemon restarted", autoRespawn: true });
+        }
+      });
     });
     // since=0: the daemon replays the session's stream, so an attach shows its scrollback.
     void api.attach(info.id, 0);
@@ -182,7 +282,7 @@
     remember();
     if (active === id) {
       const next = [...tabs.keys()].pop();
-      if (next) show(next); else { active = null; renderStrip(); }
+      if (next) show(next); else { active = null; renderStrip(); updateReconnectBar(); }
     } else renderStrip();
   }
 
@@ -190,16 +290,57 @@
     const t = tabs.get(id);
     const info = t ? t.info : known.find((s) => s.id === id);
     if (!info) return;
+    if (t) t.userClosed = true;
     if (info.state !== "exited") await api.close(id);
     if (t) await detachTab(id);
     if (DOCK) { known = known.filter((s) => s.id !== id); renderStrip(); void refresh(); }
+  }
+
+  async function reconcileLiveSessions({ ensureLive = false } = {}) {
+    if (DOCK) return;
+    const l = await api.list();
+    if (!l || !l.ok) return;
+    const byId = new Map((l.sessions || []).map((s) => [s.id, s]));
+    for (const [id, t] of [...tabs.entries()]) {
+      const live = byId.get(id);
+      if (!live) {
+        markTabDead(id, { reason: "awsh daemon restarted", autoRespawn: id === active });
+      } else if (live.state === "exited" && t.info.state !== "exited") {
+        markTabDead(id, { reason: "session exited", autoRespawn: false });
+      }
+    }
+    if (ensureLive) {
+      const cur = tabs.get(active);
+      if (!cur) {
+        await startDirect("terminal", "");
+      } else if (cur.info.state === "exited") {
+        await respawnTab(active, { reason: "reopened dead window" });
+      } else {
+        requestAnimationFrame(() => { fitTab(cur); cur.term.focus(); });
+      }
+    }
   }
 
   api.onEvent((id, payload) => {
     const t = tabs.get(id);
     if (!t || !payload) return;
     if (payload.type === "end") {
-      if (t.info.state !== "exited" && payload.error) status(`${t.info.label}: ${payload.error}`);
+      if (t.info.state !== "exited") {
+        if (payload.error) status(`${t.info.label}: ${payload.error}`);
+        // Confirm with :8362 whether the session disappeared (e.g. daemon restart) and recover automatically.
+        void api.list().then((l) => {
+          if (!l || !l.ok) {
+            markTabDead(id, { reason: "awsh daemon unreachable", autoRespawn: false });
+            return;
+          }
+          const found = (l.sessions || []).find((s) => s.id === id);
+          if (!found) {
+            markTabDead(id, { reason: "awsh daemon restarted", autoRespawn: id === active });
+          } else if (found.state === "exited") {
+            markTabDead(id, { reason: "session exited", autoRespawn: false });
+          }
+        });
+      }
       return;
     }
     const ev = payload.event || {};
@@ -211,6 +352,7 @@
       const code = ev.data && ev.data.exit_code != null ? ev.data.exit_code : "";
       t.term.write(`\r\n\x1b[2m[session ended${code !== "" ? `, exit ${code}` : ""}]\x1b[0m\r\n`);
       renderStrip();
+      updateReconnectBar();
     } else if (ev.kind === "session.error" && ev.text) {
       t.term.write(`\r\n\x1b[31m${ev.text}\x1b[0m\r\n`);
     }
@@ -497,11 +639,26 @@
         }
         if (cmd.harness || cmd.newTab) {
           await startDirect(cmd.harness || "terminal", cmd.cwd || "");
+        } else if (cmd.ensureLive) {
+          await reconcileLiveSessions({ ensureLive: true });
         }
       });
     }
+    const reconnectBtn = $("reconnect-btn");
+    if (reconnectBtn) {
+      reconnectBtn.onclick = () => {
+        if (active) void respawnTab(active, { reason: "reconnect button" });
+        else void startDirect("terminal", "");
+      };
+    }
+    window.addEventListener("focus", () => {
+      const t = tabs.get(active);
+      if (t) requestAnimationFrame(() => { fitTab(t); t.term.focus(); });
+      void reconcileLiveSessions({ ensureLive: false });
+    });
     void pollContext();
     setInterval(() => void pollContext(), 3000);
+    setInterval(() => void reconcileLiveSessions({ ensureLive: false }), 8000);
   }
 
   let resizeTimer = null;
