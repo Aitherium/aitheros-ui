@@ -167,10 +167,12 @@ PINCH_IGNORED_CLASSES = {
     "kdialog",
 }
 
-for _wm_dir in (Path(__file__).resolve().parent, Path.home() / ".local/bin"):
-    _wm_s = str(_wm_dir)
-    if _wm_dir.is_dir() and _wm_s not in sys.path:
-        sys.path.insert(0, _wm_s)
+_wm_self_dir = str(Path(__file__).resolve().parent)
+if _wm_self_dir not in sys.path:
+    sys.path.insert(0, _wm_self_dir)
+_wm_local_bin = Path.home() / ".local/bin"
+if _wm_local_bin.is_dir() and str(_wm_local_bin) not in sys.path:
+    sys.path.append(str(_wm_local_bin))
 
 try:
     import awnix_wm as _awnix_wm
@@ -3066,14 +3068,24 @@ def trigger_swipe(
             if _is_cursor_on_bottom_hotbar(cy):
                 hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} summon {cx}")
                 return
-            # 2) Recently minimized/parked via 3F Down (<= 10s) OR active workspace empty while docked/staged -> recall!
+            # 2) Recently minimized/parked via 3F Down (<= 10s) OR active workspace empty while minimized/staged on THIS desktop -> recall!
             clients = _hypr_json(["clients"]) or []
-            has_docked = any(
-                str((c.get("workspace") or {}).get("name") or "") in ("special:hotbar", "special:minimized")
-                for c in clients
-                if isinstance(c, dict)
-            )
             active_ws_id = int(((_hypr_json(["activeworkspace"]) or {}).get("id")) or 1)
+            docked_all = [
+                c for c in clients
+                if isinstance(c, dict)
+                and (
+                    _awnix_wm.is_docked_minimized_workspace(c)
+                    if (_awnix_wm is not None and hasattr(_awnix_wm, "is_docked_minimized_workspace"))
+                    else str((c.get("workspace") or {}).get("name") or "") in ("special:hotbar", "special:minimized")
+                )
+            ]
+            docked_here = (
+                _awnix_wm.minimized_windows_for_workspace(clients, active_ws_id, include_orphans=True)
+                if (_awnix_wm is not None and hasattr(_awnix_wm, "minimized_windows_for_workspace"))
+                else docked_all
+            )
+            has_docked = bool(docked_all)
             stage_ws_name_cur = f"special:stage-{active_ws_id}"
             staged_on_ws = [
                 c for c in clients
@@ -3086,7 +3098,7 @@ def trigger_swipe(
                 and not _is_pinch_ignored_client(c)
             ]
             recent_min = (time.monotonic() - _LAST_MIN_TS) <= 10.0
-            if has_docked and (recent_min or not ws_user_windows):
+            if (has_docked and recent_min) or (docked_here and not ws_user_windows):
                 _LAST_MIN_TS = 0.0
                 hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} recall")
                 return
@@ -3119,7 +3131,7 @@ def trigger_swipe(
                 cmd = f"{_bin('awnix-layout-mode')} fullscreen-isolate {addr}".strip()
                 hypr_dispatch("exec", cmd)
                 return
-            if has_docked:
+            if docked_here:
                 hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} recall-all")
             return
 

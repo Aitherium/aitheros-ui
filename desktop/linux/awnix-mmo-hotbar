@@ -51,10 +51,12 @@ RT_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
 PID_FILE = RT_DIR / "awnix-mmo-hotbar.pid"
 SOCK_PATH = RT_DIR / "awnix-mmo-hotbar.sock"
 
-for _wm_dir in (Path(__file__).resolve().parent, Path.home() / ".local/bin"):
-    _wm_s = str(_wm_dir)
-    if _wm_dir.is_dir() and _wm_s not in sys.path:
-        sys.path.insert(0, _wm_s)
+_wm_self_dir = str(Path(__file__).resolve().parent)
+if _wm_self_dir not in sys.path:
+    sys.path.insert(0, _wm_self_dir)
+_wm_local_bin = Path.home() / ".local/bin"
+if _wm_local_bin.is_dir() and str(_wm_local_bin) not in sys.path:
+    sys.path.append(str(_wm_local_bin))
 try:
     import awnix_wm as _awnix_wm
 except Exception:
@@ -1577,7 +1579,32 @@ def _focus_window_respecting_stage(
     # When Stage Manager is active and target is a stageable app window, ALWAYS promote via awnix-stage
     # so the outgoing app parks cleanly to the Stage Strip instead of piling up behind the new app!
     if stage_on and not _is_stage_exempt_client(c) and stage_bin.is_file():
-        if ws_name.startswith("special:hotbar") or ws_name.startswith("special:minimized") or (move_to_active_ws and ws_id != active_ws and not ws_name.startswith("special:stage-")):
+        is_docked_min = (
+            _awnix_wm.is_docked_minimized_workspace(c)
+            if _awnix_wm is not None
+            else (ws_name.startswith("special:hotbar") or ws_name.startswith("special:minimized"))
+        )
+        if is_docked_min:
+            hws = int((_load_minimized_homes().get(_norm_min_addr(addr)) or {}).get("home_ws") or 0)
+            dest_ws = hws if (hws > 0 and not move_to_active_ws) else active_ws
+            if _awnix_wm is not None:
+                _awnix_wm.restore_window(
+                    addr,
+                    target_ws=dest_ws,
+                    retile_if_tile_mode=False,
+                    focus=False,
+                    clients=all_clients,
+                    active_ws=active_ws,
+                    _hypr_batch_fn=lambda batch_cmds: _hyprctl("--batch", ";".join(batch_cmds)) if batch_cmds else "",
+                    _sleep_fn=time.sleep,
+                    _load_homes_fn=_load_minimized_homes,
+                    _release_home_fn=_release_minimized_home,
+                    _layout_mode_fn=lambda: "cascade",
+                )
+            else:
+                _hyprctl("dispatch", "movetoworkspacesilent", f"{dest_ws},address:{addr}")
+                _release_minimized_home(addr)
+        elif move_to_active_ws and ws_id != active_ws and not ws_name.startswith("special:stage-"):
             _hyprctl("dispatch", "movetoworkspacesilent", f"{active_ws},address:{addr}")
         elif switch_to_window_ws and ws_id > 0 and ws_id != active_ws:
             _hyprctl("dispatch", "workspace", str(ws_id))
@@ -2701,7 +2728,11 @@ def _close_special_hotbar_direct() -> bool:
     return False
 
 
-MINIMIZED_HOMES_FILE = Path.home() / ".local/state/awnix/minimized-homes.json"
+MINIMIZED_HOMES_FILE = getattr(
+    _awnix_wm,
+    "MINIMIZED_HOMES_FILE",
+    Path.home() / ".local/state/awnix/minimized-homes.json",
+)
 
 
 def _norm_min_addr(addr: Any) -> str:
@@ -2712,6 +2743,12 @@ def _norm_min_addr(addr: Any) -> str:
 
 
 def _load_minimized_homes() -> Dict[str, Dict[str, Any]]:
+    if _awnix_wm is not None and hasattr(_awnix_wm, "load_minimized_homes"):
+        default_p = getattr(_awnix_wm, "MINIMIZED_HOMES_FILE", Path.home() / ".local/state/awnix/minimized-homes.json")
+        if MINIMIZED_HOMES_FILE == default_p:
+            return _awnix_wm.load_minimized_homes()
+        if hasattr(_awnix_wm, "save_minimized_homes"):
+            return _awnix_wm.load_minimized_homes(path=MINIMIZED_HOMES_FILE)
     try:
         if MINIMIZED_HOMES_FILE.is_file():
             raw = json.loads(MINIMIZED_HOMES_FILE.read_text(encoding="utf-8", errors="ignore"))
@@ -2724,6 +2761,13 @@ def _load_minimized_homes() -> Dict[str, Dict[str, Any]]:
 
 def _record_minimized_home(addr: str, home_ws: int, cls: str = "", title: str = "") -> None:
     if not addr or int(home_ws or 0) <= 0:
+        return
+    if _awnix_wm is not None and hasattr(_awnix_wm, "record_minimized_home"):
+        default_p = getattr(_awnix_wm, "MINIMIZED_HOMES_FILE", Path.home() / ".local/state/awnix/minimized-homes.json")
+        if MINIMIZED_HOMES_FILE == default_p or not hasattr(_awnix_wm, "save_minimized_homes"):
+            _awnix_wm.record_minimized_home(addr, int(home_ws), cls, title)
+        else:
+            _awnix_wm.record_minimized_home(addr, int(home_ws), cls, title, homes_path=MINIMIZED_HOMES_FILE)
         return
     ws_strip = Path.home() / ".local/bin/awnix-window-strip"
     if ws_strip.is_file():
@@ -2745,6 +2789,13 @@ def _record_minimized_home(addr: str, home_ws: int, cls: str = "", title: str = 
 
 def _release_minimized_home(addr: str) -> None:
     if not addr:
+        return
+    if _awnix_wm is not None and hasattr(_awnix_wm, "release_minimized_home"):
+        default_p = getattr(_awnix_wm, "MINIMIZED_HOMES_FILE", Path.home() / ".local/state/awnix/minimized-homes.json")
+        if MINIMIZED_HOMES_FILE == default_p or not hasattr(_awnix_wm, "save_minimized_homes"):
+            _awnix_wm.release_minimized_home(addr)
+        else:
+            _awnix_wm.release_minimized_home(addr, homes_path=MINIMIZED_HOMES_FILE)
         return
     ws_strip = Path.home() / ".local/bin/awnix-window-strip"
     if ws_strip.is_file():

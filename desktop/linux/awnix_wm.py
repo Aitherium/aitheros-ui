@@ -13,18 +13,22 @@ Single authority for:
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 VALID_ROLES = frozenset({"app", "utility", "hud", "panel", "chrome", "modal"})
 DOCKED_SPECIAL_NAMES = frozenset({"special:hotbar", "special:minimized"})
 STAGE_WS_PREFIX = "special:stage-"
+MINIMIZED_HOMES_FILE = Path.home() / ".local" / "state" / "awnix" / "minimized-homes.json"
+MINIMIZED_WS_CONF = Path.home() / ".config" / "hypr" / "conf.d" / "79-awnix-minimized-workspaces.conf"
 
 _RATIONAL_SCALES: Tuple[Tuple[int, int], ...] = (
     (4, 3),
@@ -173,6 +177,16 @@ def _norm_addr(addr: Any) -> str:
     return s if s.startswith("0x") else f"0x{s}"
 
 
+def _workspace_name_of(client_or_ws: Any) -> str:
+    if isinstance(client_or_ws, str):
+        return client_or_ws.strip()
+    if isinstance(client_or_ws, Mapping):
+        ws = client_or_ws.get("workspace") if "workspace" in client_or_ws else client_or_ws
+        if isinstance(ws, Mapping):
+            return str(ws.get("name") or "").strip()
+    return ""
+
+
 def is_special_workspace(client_or_ws: Any) -> bool:
     """Return True if a client dict, workspace dict, or workspace name is in `special:*`."""
     if isinstance(client_or_ws, str):
@@ -189,6 +203,30 @@ def is_special_workspace(client_or_ws: Any) -> bool:
             except (TypeError, ValueError):
                 pass
     return False
+
+
+def is_docked_minimized_workspace(client_or_ws: Any) -> bool:
+    """Return True iff `client_or_ws` is in `special:hotbar` or `special:minimized`."""
+    if not is_special_workspace(client_or_ws):
+        return False
+    name = _workspace_name_of(client_or_ws)
+    return (
+        name in DOCKED_SPECIAL_NAMES
+        or name.startswith("special:hotbar")
+        or name.startswith("special:minimized")
+    )
+
+
+def parse_stage_ws_id(ws_name: Any) -> int:
+    """Return home workspace ID (>0) for `special:stage-<N>`, else 0."""
+    s = _workspace_name_of(ws_name) if isinstance(ws_name, Mapping) else str(ws_name or "").strip()
+    if not s.startswith(STAGE_WS_PREFIX):
+        return 0
+    try:
+        wid = int(s[len(STAGE_WS_PREFIX):].strip())
+        return wid if wid > 0 else 0
+    except ValueError:
+        return 0
 
 
 # ── Direct Hyprland Socket & CLI IPC ────────────────────────────────────────
@@ -628,43 +666,177 @@ def load_layout_mode(home: Optional[Path | str] = None) -> str:
     return "cascade"
 
 
-def _minimized_homes_path(home: Optional[Path | str] = None) -> Path:
+def minimized_homes_path(home: Optional[Path | str] = None) -> Path:
     return _home_path(home) / ".local" / "state" / "awnix" / "minimized-homes.json"
 
 
-def _atomic_write_json(path: Path, data: Any) -> None:
+def _minimized_homes_path(home: Optional[Path | str] = None) -> Path:
+    return minimized_homes_path(home)
+
+
+def minimized_ws_conf_path(home: Optional[Path | str] = None) -> Path:
+    return _home_path(home) / ".config" / "hypr" / "conf.d" / "79-awnix-minimized-workspaces.conf"
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{time.monotonic_ns()}")
+    tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, path)
 
 
-def load_minimized_homes(home: Optional[Path | str] = None) -> Dict[str, Dict[str, Any]]:
-    p = _minimized_homes_path(home)
+def _atomic_write_json(path: Path, data: Any) -> None:
+    _atomic_write_text(path, json.dumps(data, indent=2, sort_keys=True) + "\n")
+
+
+def _with_homes_lock(path: Path, fn: Callable[[], Any]) -> Any:
+    """Serialize read-modify-write mutations of `minimized-homes.json` across daemons."""
+    lock_p = path.with_name(f".{path.name}.lock")
+    try:
+        lock_p.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock_p, "a+", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                return fn()
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        return fn()
+
+
+def notify_waybar_strip() -> None:
+    """Trigger immediate (<20ms) Waybar refresh on custom/minimized & custom/win-* via RTMIN+15."""
+    if shutil.which("pkill"):
+        try:
+            subprocess.Popen(
+                ["pkill", "-RTMIN+15", "-x", "waybar"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+
+
+def _parse_minimized_homes_dict(raw: Any) -> Dict[str, Dict[str, Any]]:
+    if not isinstance(raw, Mapping):
+        return {}
+    out: Dict[str, Dict[str, Any]] = {}
+    for k, v in raw.items():
+        nk = _norm_addr(k)
+        if not nk or not isinstance(v, Mapping):
+            continue
+        try:
+            hws = int(v.get("home_ws") or 0)
+        except (TypeError, ValueError):
+            hws = 0
+        if hws > 0:
+            out[nk] = {
+                "home_ws": hws,
+                "class": str(v.get("class") or ""),
+                "title": str(v.get("title") or ""),
+                "ts": float(v.get("ts") or 0.0),
+            }
+    return out
+
+
+def load_minimized_homes(
+    home: Optional[Path | str] = None,
+    *,
+    path: Optional[Path | str] = None,
+) -> Dict[str, Dict[str, Any]]:
+    p = Path(path) if path is not None else minimized_homes_path(home)
     try:
         if p.is_file():
             raw = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
-            if isinstance(raw, dict):
-                out: Dict[str, Dict[str, Any]] = {}
-                for k, v in raw.items():
-                    nk = _norm_addr(k)
-                    if not nk or not isinstance(v, dict):
-                        continue
-                    try:
-                        hws = int(v.get("home_ws") or 0)
-                    except (TypeError, ValueError):
-                        hws = 0
-                    if hws > 0:
-                        out[nk] = {
-                            "home_ws": hws,
-                            "class": str(v.get("class") or ""),
-                            "title": str(v.get("title") or ""),
-                            "ts": float(v.get("ts") or 0.0),
-                        }
-                return out
+            return _parse_minimized_homes_dict(raw)
     except Exception:
         pass
     return {}
+
+
+def save_minimized_homes(
+    homes: Mapping[str, Mapping[str, Any]],
+    *,
+    home: Optional[Path | str] = None,
+    path: Optional[Path | str] = None,
+) -> bool:
+    p = Path(path) if path is not None else minimized_homes_path(home)
+    try:
+        _atomic_write_json(p, _parse_minimized_homes_dict(homes))
+        return True
+    except Exception:
+        return False
+
+
+def sync_persistent_minimized_workspaces(
+    homes: Mapping[str, Mapping[str, Any]],
+    *,
+    conf_path: Optional[Path | str] = None,
+    home: Optional[Path | str] = None,
+    apply_hypr: bool = True,
+    _which_fn: Optional[Callable[[str], Optional[str]]] = None,
+    _run_fn: Optional[Callable[..., Any]] = None,
+) -> Set[int]:
+    """Keep every desktop (>1) owning >=1 minimized/staged window persistent in Hyprland, and release once empty."""
+    cp = Path(conf_path) if conf_path is not None else minimized_ws_conf_path(home)
+    want_ws: Set[int] = set()
+    for info in (homes or {}).values():
+        if not isinstance(info, Mapping):
+            continue
+        try:
+            wid = int(info.get("home_ws") or 0)
+        except (TypeError, ValueError):
+            wid = 0
+        if wid > 1:
+            want_ws.add(wid)
+
+    prev_ws: Set[int] = set()
+    try:
+        if cp.is_file():
+            for m in re.finditer(
+                r"^\s*workspace\s*=\s*(\d+)\s*,\s*persistent\s*:\s*true",
+                cp.read_text(encoding="utf-8", errors="ignore"),
+                re.M,
+            ):
+                wid = int(m.group(1))
+                if wid > 1:
+                    prev_ws.add(wid)
+    except Exception:
+        pass
+
+    lines = [
+        "# Managed dynamically by awnix_wm — keeps desktops persistent while they own minimized apps.",
+    ]
+    for wid in sorted(want_ws):
+        lines.append(f"workspace = {wid}, persistent:true")
+    content = "\n".join(lines) + "\n"
+    try:
+        if not cp.is_file() or cp.read_text(encoding="utf-8", errors="ignore") != content:
+            _atomic_write_text(cp, content)
+    except Exception:
+        pass
+
+    which_fn = _which_fn or shutil.which
+    run_fn = _run_fn or subprocess.run
+    if apply_hypr and which_fn("hyprctl"):
+        added = want_ws - prev_ws
+        removed = prev_ws - want_ws
+        for wid in sorted(added):
+            run_fn(
+                ["hyprctl", "keyword", "workspace", f"{wid}, persistent:true"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        if removed:
+            # Hyprland 0.45.x only drops removed workspace rules on reload; only reload when unpinning.
+            run_fn(
+                ["hyprctl", "reload"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+    return want_ws
 
 
 def _find_helper_bin(name: str, home: Optional[Path | str] = None) -> Optional[str]:
@@ -687,6 +859,11 @@ def record_minimized_home(
     title: str = "",
     *,
     home: Optional[Path | str] = None,
+    homes_path: Optional[Path | str] = None,
+    conf_path: Optional[Path | str] = None,
+    apply_hypr: Optional[bool] = None,
+    _which_fn: Optional[Callable[[str], Optional[str]]] = None,
+    _run_fn: Optional[Callable[..., Any]] = None,
 ) -> bool:
     na = _norm_addr(addr)
     try:
@@ -695,65 +872,182 @@ def record_minimized_home(
         ws_id = 0
     if not na or ws_id <= 0:
         return False
-    if home is None:
-        strip_bin = _find_helper_bin("awnix-window-strip")
-        if strip_bin:
-            try:
-                r = subprocess.run(
-                    [strip_bin, "record-home", addr, str(ws_id), str(cls or ""), str(title or "")],
-                    env=hypr_env(),
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=1.5,
-                    check=False,
-                )
-                if r.returncode == 0:
-                    return True
-            except Exception:
-                pass
-    homes = load_minimized_homes(home=home)
-    homes[na] = {
-        "home_ws": ws_id,
-        "class": str(cls or ""),
-        "title": str(title or ""),
-        "ts": time.time(),
-    }
-    try:
-        _atomic_write_json(_minimized_homes_path(home), homes)
+    hp = Path(homes_path) if homes_path is not None else minimized_homes_path(home)
+    do_hypr = (home is None and homes_path is None and conf_path is None) if apply_hypr is None else bool(apply_hypr)
+
+    def _mutate() -> bool:
+        homes = load_minimized_homes(path=hp)
+        homes[na] = {
+            "home_ws": ws_id,
+            "class": str(cls or ""),
+            "title": str(title or ""),
+            "ts": time.time(),
+        }
+        if not save_minimized_homes(homes, path=hp):
+            return False
+        if do_hypr or conf_path is not None:
+            sync_persistent_minimized_workspaces(
+                homes,
+                conf_path=conf_path,
+                home=home,
+                apply_hypr=do_hypr,
+                _which_fn=_which_fn,
+                _run_fn=_run_fn,
+            )
+        if do_hypr:
+            notify_waybar_strip()
         return True
-    except Exception:
-        return False
+
+    return bool(_with_homes_lock(hp, _mutate))
 
 
-def release_minimized_home(addr: str, *, home: Optional[Path | str] = None) -> bool:
+def release_minimized_homes(
+    addrs: Sequence[str] = (),
+    *,
+    live_clients: Optional[List[Dict[str, Any]]] = None,
+    home: Optional[Path | str] = None,
+    homes_path: Optional[Path | str] = None,
+    conf_path: Optional[Path | str] = None,
+    apply_hypr: Optional[bool] = None,
+    grace_s: float = 3.5,
+    _which_fn: Optional[Callable[[str], Optional[str]]] = None,
+    _run_fn: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Atomically remove restored/closed addresses (and stale non-docked/non-staged entries) under file lock."""
+    hp = Path(homes_path) if homes_path is not None else minimized_homes_path(home)
+    do_hypr = (home is None and homes_path is None and conf_path is None) if apply_hypr is None else bool(apply_hypr)
+
+    def _mutate() -> Dict[str, Dict[str, Any]]:
+        homes = load_minimized_homes(path=hp)
+        changed = False
+        for a in addrs:
+            na = _norm_addr(a)
+            if na and na in homes:
+                del homes[na]
+                changed = True
+        if live_clients is not None:
+            now = time.time()
+            tracked_addrs: Set[str] = set()
+            for c in live_clients:
+                if not isinstance(c, Mapping):
+                    continue
+                if is_docked_minimized_workspace(c):
+                    if classify_window(c, home=home).get("manageable", True):
+                        tracked_addrs.add(_norm_addr(c.get("address")))
+                elif parse_stage_ws_id(c) > 0:
+                    tracked_addrs.add(_norm_addr(c.get("address")))
+            for k in list(homes.keys()):
+                if k not in tracked_addrs:
+                    rec_ts = float((homes.get(k) or {}).get("ts") or 0.0)
+                    if rec_ts > 0.0 and (now - rec_ts) < grace_s:
+                        continue
+                    del homes[k]
+                    changed = True
+        if changed:
+            save_minimized_homes(homes, path=hp)
+        if do_hypr or conf_path is not None:
+            cp = Path(conf_path) if conf_path is not None else minimized_ws_conf_path(home)
+            if changed or cp.is_file():
+                sync_persistent_minimized_workspaces(
+                    homes,
+                    conf_path=conf_path,
+                    home=home,
+                    apply_hypr=do_hypr,
+                    _which_fn=_which_fn,
+                    _run_fn=_run_fn,
+                )
+        if changed and do_hypr:
+            notify_waybar_strip()
+        return homes
+
+    return _with_homes_lock(hp, _mutate)
+
+
+def release_minimized_home(
+    addr: str,
+    *,
+    home: Optional[Path | str] = None,
+    homes_path: Optional[Path | str] = None,
+    conf_path: Optional[Path | str] = None,
+    apply_hypr: Optional[bool] = None,
+) -> bool:
     na = _norm_addr(addr)
     if not na:
         return False
-    if home is None:
-        strip_bin = _find_helper_bin("awnix-window-strip")
-        if strip_bin:
-            try:
-                r = subprocess.run(
-                    [strip_bin, "release-home", addr],
-                    env=hypr_env(),
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=1.5,
-                    check=False,
-                )
-                if r.returncode == 0:
-                    return True
-            except Exception:
-                pass
-    homes = load_minimized_homes(home=home)
-    if na in homes:
-        del homes[na]
-        try:
-            _atomic_write_json(_minimized_homes_path(home), homes)
-            return True
-        except Exception:
-            return False
-    return False
+    hp = Path(homes_path) if homes_path is not None else minimized_homes_path(home)
+    existed = na in load_minimized_homes(path=hp)
+    release_minimized_homes(
+        [na],
+        home=home,
+        homes_path=hp,
+        conf_path=conf_path,
+        apply_hypr=apply_hypr,
+    )
+    return existed
+
+
+def minimized_windows_by_workspace(
+    clients: Sequence[Mapping[str, Any]],
+    homes: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    *,
+    home: Optional[Path | str] = None,
+) -> Dict[int, List[Dict[str, Any]]]:
+    """Group ALL manageable minimized apps (`special:hotbar` & `special:minimized`) by `home_ws` (`0` = orphaned)."""
+    home_map = load_minimized_homes(home=home) if homes is None else _parse_minimized_homes_dict(homes)
+    by_ws: Dict[int, List[Dict[str, Any]]] = {}
+    for c in clients or ():
+        if not isinstance(c, Mapping):
+            continue
+        if c.get("mapped") is False:
+            continue
+        if not is_docked_minimized_workspace(c):
+            continue
+        info = classify_window(c, home=home)
+        if not info.get("manageable"):
+            continue
+        addr = str(c.get("address") or "").strip()
+        if not addr:
+            continue
+        na = _norm_addr(addr)
+        hws = int((home_map.get(na) or {}).get("home_ws") or 0)
+        rec = dict(c)
+        rec["home_ws"] = hws
+        rec["orphaned"] = hws <= 0
+        rec["minimized"] = True
+        by_ws.setdefault(hws, []).append(rec)
+    for wid in by_ws:
+        by_ws[wid].sort(key=lambda w: _norm_addr(w.get("address")))
+    return by_ws
+
+
+def minimized_windows_for_workspace(
+    clients: Sequence[Mapping[str, Any]],
+    ws_id: int,
+    homes: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    *,
+    include_orphans: bool = True,
+    home: Optional[Path | str] = None,
+) -> List[Dict[str, Any]]:
+    """Return all manageable minimized windows belonging to `ws_id` (plus unhomed orphans if `include_orphans=True`).
+
+    ZERO BLACK-HOLE GUARANTEE:
+    Any real manageable app parked in `special:hotbar` / `special:minimized` without a recorded
+    `home_ws` entry is NEVER silently dropped — it surfaces with `orphaned=True` so the user
+    can always see and restore it with a single click.
+    """
+    by_ws = minimized_windows_by_workspace(clients, homes=homes, home=home)
+    target_ws = int(ws_id or 0)
+    if target_ws <= 0:
+        out: List[Dict[str, Any]] = []
+        for wid in sorted(k for k in by_ws.keys() if k > 0):
+            out.extend(by_ws[wid])
+        if include_orphans and 0 in by_ws:
+            out.extend(by_ws[0])
+        return out
+    out = list(by_ws.get(target_ws, ()))
+    if include_orphans and 0 in by_ws:
+        out.extend(by_ws[0])
+    return out
 
 
 # ── Core Window Operations (Hyprland 0.45+ Safe) ────────────────────────────
@@ -764,6 +1058,7 @@ def minimize_window(
     *,
     orig_rect: Optional[Tuple[int, int, int, int]] = None,
     record_home: bool = True,
+    home_ws: Optional[int] = None,
     use_hotbar_ipc: bool = True,
     target_special: str = "special:hotbar",
     home: Optional[Path | str] = None,
@@ -796,6 +1091,27 @@ def minimize_window(
     run_fn = _run_fn or subprocess.run
     env_fn = _env_fn or hypr_env
     rec_fn = _record_home_fn or (lambda a, w, c, t: record_minimized_home(a, w, c, t, home=home))
+
+    pre_ws_id = int(home_ws or 0)
+    pre_cls = ""
+    pre_title = ""
+    if record_home and pre_ws_id <= 0 and use_hotbar_ipc and _hypr_json_fn is None:
+        try:
+            pre_clients = h_json(["clients"]) or []
+            if isinstance(pre_clients, list):
+                pre_win = next(
+                    (
+                        c for c in pre_clients
+                        if isinstance(c, dict) and str(c.get("address") or "").strip() == clean_addr
+                    ),
+                    None,
+                )
+                if pre_win is not None:
+                    pre_ws_id = int((pre_win.get("workspace") or {}).get("id") or 0)
+                    pre_cls = str(pre_win.get("class") or "")
+                    pre_title = str(pre_win.get("title") or "")
+        except Exception:
+            pass
 
     hotbar_ok = False
     method = "direct"
@@ -836,6 +1152,7 @@ def minimize_window(
         cur_win = None
 
     failsafe_used = False
+    home_recorded = False
     if cur_win is not None:
         # Respect non-minimizable chrome/panel/modal windows when full metadata is present
         has_meta = bool(cur_win.get("class") or cur_win.get("title") or cur_win.get("pinned") or cur_win.get("modal"))
@@ -853,21 +1170,41 @@ def minimize_window(
 
         cur_ws_name = str((cur_win.get("workspace") or {}).get("name") or "")
         if not cur_ws_name.startswith("special:"):
-            home_ws_id = int((cur_win.get("workspace") or {}).get("id") or 0)
+            home_ws_id = int((cur_win.get("workspace") or {}).get("id") or 0) or pre_ws_id
             if record_home and home_ws_id > 0:
                 try:
                     rec_fn(
                         clean_addr,
                         home_ws_id,
-                        str(cur_win.get("class") or ""),
-                        str(cur_win.get("title") or ""),
+                        str(cur_win.get("class") or pre_cls or ""),
+                        str(cur_win.get("title") or pre_title or ""),
                     )
+                    home_recorded = True
                 except Exception:
                     pass
             h_batch([f"dispatch movetoworkspacesilent {special},address:{clean_addr}"])
             failsafe_used = True
             method = "failsafe_direct" if use_hotbar_ipc else "direct"
+        elif record_home and pre_ws_id > 0:
+            # Guarantee canonical home_ws is recorded even if hotbar IPC skipped or raced recording.
+            try:
+                if _norm_addr(clean_addr) not in load_minimized_homes(home=home):
+                    rec_fn(
+                        clean_addr,
+                        pre_ws_id,
+                        str(cur_win.get("class") or pre_cls or ""),
+                        str(cur_win.get("title") or pre_title or ""),
+                    )
+                    home_recorded = True
+            except Exception:
+                pass
     elif not use_hotbar_ipc or not hotbar_ok:
+        if record_home and pre_ws_id > 0:
+            try:
+                rec_fn(clean_addr, pre_ws_id, pre_cls, pre_title)
+                home_recorded = True
+            except Exception:
+                pass
         h_batch([f"dispatch movetoworkspacesilent {special},address:{clean_addr}"])
         failsafe_used = True
         method = "failsafe_direct" if use_hotbar_ipc else "direct"
@@ -887,6 +1224,8 @@ def minimize_window(
         except Exception:
             pass
     h_batch(restore_cmds)
+    if home is None and _hypr_batch_fn is None:
+        notify_waybar_strip()
 
     return {
         "ok": True,
@@ -895,6 +1234,7 @@ def minimize_window(
         "target_special": special,
         "method": method,
         "failsafe_used": failsafe_used,
+        "home_recorded": home_recorded,
         "restore_cmds": restore_cmds,
     }
 
@@ -905,6 +1245,7 @@ def restore_window(
     target_ws: Optional[int] = None,
     retile_if_tile_mode: bool = True,
     focus: bool = True,
+    switch_ws: bool = True,
     home: Optional[Path | str] = None,
     clients: Optional[List[Dict[str, Any]]] = None,
     active_ws: Optional[int] = None,
@@ -956,14 +1297,20 @@ def restore_window(
     if target_ws is not None and int(target_ws) > 0:
         dest_ws = int(target_ws)
     else:
-        homes = homes_fn() or {}
-        hws = int((homes.get(_norm_addr(clean_addr)) or {}).get("home_ws") or 0)
-        dest_ws = hws if hws > 0 else cur_active_ws
+        stage_ws = parse_stage_ws_id(cur_win) if cur_win is not None else 0
+        if stage_ws > 0:
+            dest_ws = stage_ws
+        else:
+            homes = homes_fn() or {}
+            hws = int((homes.get(_norm_addr(clean_addr)) or {}).get("home_ws") or 0)
+            dest_ws = hws if hws > 0 else cur_active_ws
 
     # Phase 1: move window off special workspace onto real destination workspace first
     phase1: List[str] = [f"dispatch movetoworkspacesilent {dest_ws},address:{clean_addr}"]
-    if dest_ws != cur_active_ws:
+    switched_ws = False
+    if switch_ws and dest_ws != cur_active_ws:
         phase1.append(f"dispatch workspace {dest_ws}")
+        switched_ws = True
     h_batch(phase1)
     if sleep_s > 0:
         sleep_fn(sleep_s)
@@ -988,6 +1335,11 @@ def restore_window(
     phase2: List[str] = []
     if should_retile:
         phase2.append(f"dispatch settiled address:{clean_addr}")
+        # Hyprland 0.45+ `settiled` pulls an inactive-WS floating window onto the currently active WS;
+        # when restoring silently onto an inactive workspace (`switch_ws=False`), immediately re-anchor
+        # the now-tiled window onto `dest_ws` in the same batch!
+        if not switched_ws and dest_ws != cur_active_ws:
+            phase2.append(f"dispatch movetoworkspacesilent {dest_ws},address:{clean_addr}")
     if extra_phase2_cmds:
         phase2.extend(str(c).strip() for c in extra_phase2_cmds if str(c or "").strip())
     phase2.append(f"dispatch setprop address:{clean_addr} alpha 1.00 lock")
@@ -995,6 +1347,8 @@ def restore_window(
         phase2.append(f"dispatch alterzorder top,address:{clean_addr}")
         phase2.append(f"dispatch focuswindow address:{clean_addr}")
     h_batch(phase2)
+    if home is None and _hypr_batch_fn is None:
+        notify_waybar_strip()
 
     return {
         "ok": True,
