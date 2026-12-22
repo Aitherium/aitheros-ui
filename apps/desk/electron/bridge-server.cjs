@@ -5,6 +5,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
+const businessFlavor = require("./business-flavor.cjs");
 
 // 47931, not 47831 (2026-09-06). 47831 sits inside a Windows reserved TCP exclusion
 // range (47736-47835, one of 107 on the owner's host; Hyper-V/WSL claims them and they
@@ -699,6 +700,9 @@ function createBridgeServer({
   // POST /swarm/speak?agent=<id> with an audio/* body = that audio, streamed, in the agent's
   // own body. Same trust class as /speak: a desk origin, loopback only.
   swarmHandler = null,
+  // Aither Business Desk flavor bridge (business-flavor.cjs):
+  // GET /business/status, POST /business/configure, POST /business/twins/plan, POST /business/migrate-claude.
+  businessAitherHome = null,
   // POST /console/open {pane?, card?}: raise the Aither Console on a pane (default inbox);
   // card focuses that decision card in the Inbox (a remote "Open secure prompt" tap).
   consoleHandler = null,
@@ -2210,6 +2214,61 @@ function createBridgeServer({
           const status = error?.code === "BODY_TOO_LARGE" ? 413 : 400;
           response.writeHead(status, { "content-type": "application/json" });
           response.end(JSON.stringify({ ok: false, error: String((error && error.message) || error) }));
+        });
+      return;
+    }
+
+    if (request.url === "/business/status" || request.url.startsWith("/business/")) {
+      if (!deskOriginAllowed(origin)) {
+        response.writeHead(403);
+        response.end();
+        return;
+      }
+      const url = new URL(request.url, "http://127.0.0.1");
+      const replyBiz = (status, body) => {
+        if (response.headersSent) return;
+        response.writeHead(status, { "content-type": "application/json" });
+        response.end(JSON.stringify(body));
+      };
+      if (request.method === "GET" && url.pathname === "/business/status") {
+        const ramGb = url.searchParams.has("ram_gb") ? Number(url.searchParams.get("ram_gb")) : null;
+        const vramGb = url.searchParams.has("vram_gb") ? Number(url.searchParams.get("vram_gb")) : null;
+        replyBiz(200, businessFlavor.getBusinessStatus({ aitherHome: businessAitherHome, ramGb, vramGb }));
+        return;
+      }
+      if (request.method !== "POST") {
+        response.writeHead(405, { allow: "GET, POST" });
+        response.end();
+        return;
+      }
+      if (denyUnlessBearer(request, response, token)) return;
+      readJsonBody(request)
+        .then((body) => {
+          const b = body && typeof body === "object" ? body : {};
+          if (url.pathname === "/business/configure") {
+            return replyBiz(200, businessFlavor.configureBusiness(b, { aitherHome: businessAitherHome }));
+          }
+          if (url.pathname === "/business/twins/plan") {
+            return replyBiz(
+              200,
+              businessFlavor.buildTwinDeploymentPlan({
+                platformId: b.platform_id || b.platformId || "desktop_self_hosted",
+                businessName: b.business_name || b.businessName || "My Business",
+                workspaceSlug: b.workspace_slug || b.workspaceSlug || "",
+                departments: b.departments || null,
+                privacyMode: b.privacy_mode || b.privacyMode || "sovereign",
+                cloudProvider: b.cloud_provider || b.cloudProvider || "hetzner",
+              }),
+            );
+          }
+          if (url.pathname === "/business/migrate-claude") {
+            return replyBiz(200, businessFlavor.migrateClaudeInline(b, { aitherHome: businessAitherHome }));
+          }
+          return replyBiz(404, { ok: false, error: `unknown business route: ${url.pathname}` });
+        })
+        .catch((error) => {
+          const status = error?.code === "BODY_TOO_LARGE" ? 413 : 400;
+          replyBiz(status, { ok: false, error: error?.message || String(error) });
         });
       return;
     }

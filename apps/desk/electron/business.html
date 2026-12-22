@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline' file:; script-src file:; img-src data:;" />
+<title>Aither Business Desk</title>
+<link rel="stylesheet" href="aither-tokens.css" />
+<style>
+  /* aither://business -- 4-screen zero-terminal Business Desk onboarding & live hub. */
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg, #07090f); color: var(--fg, #edf1f8); font: 13px/1.5 var(--font-sans, system-ui, sans-serif); }
+  body { display: flex; flex-direction: column; }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 18px; border-bottom: 1px solid var(--line, rgba(255,255,255,.1)); background: var(--panel, #0d111b); }
+  .brand { font-weight: 700; font-size: 15px; display: flex; align-items: center; gap: 8px; }
+  .pill { font-size: 11px; padding: 3px 9px; border-radius: 999px; background: rgba(52,211,153,.14); color: #a7f3d0; border: 1px solid rgba(52,211,153,.3); }
+  .steps { display: flex; gap: 6px; padding: 10px 18px; border-bottom: 1px solid var(--line, rgba(255,255,255,.08)); background: rgba(255,255,255,.015); flex-wrap: wrap; }
+  .step-btn { padding: 6px 12px; border-radius: 9px; border: 1px solid var(--line, rgba(255,255,255,.12)); background: transparent; color: var(--muted, #9aa4b6); cursor: pointer; font: inherit; font-size: 12px; font-weight: 600; }
+  .step-btn[aria-selected="true"] { background: rgba(34,211,238,.14); color: #e0f7fa; border-color: rgba(34,211,238,.55); }
+  main { flex: 1; overflow-y: auto; padding: 20px; max-width: 980px; width: 100%; margin: 0 auto; }
+  section.pane { display: none; }
+  section.pane.active { display: block; }
+  h1 { margin: 0 0 6px; font-size: 20px; }
+  p.sub { margin: 0 0 16px; color: var(--muted, #9aa4b6); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
+  .card { padding: 14px; border-radius: 12px; border: 1px solid var(--line, rgba(255,255,255,.1)); background: var(--panel, #0d111b); text-align: left; color: inherit; cursor: pointer; }
+  .card.selected { border-color: rgba(34,211,238,.7); background: rgba(34,211,238,.09); }
+  .card h3 { margin: 0 0 4px; font-size: 14px; }
+  .card .price { font-weight: 700; color: #34d399; margin-bottom: 4px; }
+  .card p { margin: 0; font-size: 12px; color: var(--muted, #9aa4b6); }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 14px; }
+  input[type="text"], input[type="number"], textarea { background: #05070c; border: 1px solid var(--line, rgba(255,255,255,.14)); color: var(--fg, #fff); border-radius: 8px; padding: 8px 10px; font: inherit; }
+  textarea { width: 100%; font-family: var(--font-mono, monospace); font-size: 12px; }
+  .btn { padding: 8px 14px; border-radius: 9px; border: 1px solid var(--line, rgba(255,255,255,.16)); background: var(--btn, #182032); color: var(--fg, #fff); cursor: pointer; font: inherit; font-weight: 600; font-size: 12px; text-decoration: none; display: inline-flex; align-items: center; gap: 6px; }
+  .btn-primary { background: #22d3ee; color: #041017; border-color: transparent; }
+  .btn-ok { background: #34d399; color: #04150e; border-color: transparent; }
+  .box { padding: 14px; border-radius: 12px; border: 1px solid var(--line, rgba(255,255,255,.1)); background: var(--panel, #0d111b); margin-top: 12px; }
+  .status { margin-top: 10px; font-size: 12px; color: #34d399; min-height: 18px; }
+  .status.err { color: #f87171; }
+  .decision-card { border-color: rgba(251,191,36,.45); background: rgba(251,191,36,.07); }
+</style>
+</head>
+<body>
+  <header>
+    <div class="brand">◆ Aither Business Desk <span class="pill" id="privacy-pill">🔒 Private on This PC ($0) · 0 bytes cloud</span></div>
+    <div id="savings-pill" class="pill">Zero Anthropic Lock-In</div>
+  </header>
+
+  <nav class="steps" role="tablist" aria-label="Business Desk setup steps">
+    <button type="button" class="step-btn" data-step="1" role="tab" aria-selected="true">1. Hosting &amp; Privacy</button>
+    <button type="button" class="step-btn" data-step="2" role="tab" aria-selected="false">2. Private AitherCore Brain</button>
+    <button type="button" class="step-btn" data-step="3" role="tab" aria-selected="false">3. Switch from Claude</button>
+    <button type="button" class="step-btn" data-step="4" role="tab" aria-selected="false">4. Morning Brief &amp; AitherOne</button>
+  </nav>
+
+  <main>
+    <!-- Step 1 -->
+    <section class="pane active" id="step-1">
+      <h1>Choose Where Your AI Staff Runs</h1>
+      <p class="sub">Start free on your own computer with 0 bytes leaving your office — or connect an Office Box, your own cloud server, or an Aitherium Managed Sovereign Twin.</p>
+      <div class="row">
+        <label>Company name <input id="biz-name" type="text" value="My Business" /></label>
+        <label>Team seats <input id="biz-seats" type="number" min="1" max="500" value="5" style="width:84px" /></label>
+      </div>
+      <div class="grid" id="platform-grid" style="margin-top:14px"></div>
+      <div class="row">
+        <button type="button" class="btn btn-primary" id="btn-save-step1">Save &amp; Check My Computer →</button>
+      </div>
+      <div class="status" id="status-1" role="status"></div>
+    </section>
+
+    <!-- Step 2 -->
+    <section class="pane" id="step-2">
+      <h1>Your Private AitherCore Local Brain</h1>
+      <p class="sub">No model names to memorize, no terminal commands. We match your hardware to our open-weight Aither model family automatically.</p>
+      <div class="box">
+        <strong id="model-title">Checking hardware…</strong>
+        <p class="sub" id="model-desc" style="margin-top:6px"></p>
+        <div id="model-ladder" class="grid" style="margin-top:10px"></div>
+      </div>
+      <div class="row">
+        <button type="button" class="btn btn-primary" data-goto="3">Continue to Optional Claude Migration →</button>
+      </div>
+    </section>
+
+    <!-- Step 3 -->
+    <section class="pane" id="step-3">
+      <h1>Switch from Claude in 5 Minutes (100% Local)</h1>
+      <p class="sub">Paste your CLAUDE.md, Claude Projects JSON, or claude_desktop_config.json. Everything stays on your disk; OpenCopilot Shield automatically redacts API keys &amp; SSNs.</p>
+      <textarea id="claude-input" rows="7" placeholder="Paste CLAUDE.md business rules, Claude projects.json, or claude_desktop_config.json here (optional)..."></textarea>
+      <div class="row">
+        <button type="button" class="btn btn-primary" id="btn-migrate-claude">Import into Company Brain &amp; AitherOne</button>
+        <button type="button" class="btn" data-goto="4">Skip for Now →</button>
+      </div>
+      <div class="status" id="status-3" role="status"></div>
+    </section>
+
+    <!-- Step 4 -->
+    <section class="pane" id="step-4">
+      <h1>Morning Brief &amp; Connected Workspaces</h1>
+      <p class="sub">Your AI staff (aitherium .WORKFORCE) works inside AitherOne and pauses before any external send or accounting export.</p>
+      <div class="box decision-card" id="sample-card">
+        <strong>Needs Your OK · Sample Morning Approval Card</strong>
+        <p class="sub" style="margin-top:4px">Plutus extracted 3 vendor invoices ($1,420 total, 0 duplicates) and Vera drafted 2 client proposals in AitherOne. Ready to approve?</p>
+        <div class="row">
+          <button type="button" class="btn btn-ok" id="btn-approve-sample">✓ Approve &amp; Seal Local Receipt (.anb)</button>
+          <button type="button" class="btn" id="btn-defer-sample">Review Later</button>
+        </div>
+        <div class="status" id="status-4" role="status"></div>
+      </div>
+      <div class="box">
+        <strong>Open Your Connected Workspaces (openaw.org + Aitherium)</strong>
+        <div class="row" id="workspace-links"></div>
+      </div>
+    </section>
+  </main>
+
+  <script src="business-page.js"></script>
+</body>
+</html>
