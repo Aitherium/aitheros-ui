@@ -487,5 +487,27 @@ def test_tenant_taskbar_url_and_hypr_rules():
         assert "--tab display" in wb["custom/mode"]["on-click"]
 
 
+def test_waybar_and_aither_desktop_boot_ordering_immune_to_legacy_awnix_theme_clobber():
+    """Prevent post-reboot unstyled Waybar flash:
+    1) aither-desktop.service must NOT block on awsh-agent.service (20s+ boot delay).
+    2) awnix-waybar-top.service waits for Wayland + aither-desktop.service and loads
+       ~/.config/waybar/waybar.css so legacy `awnix-theme ensure` cannot clobber its stylesheet.
+    """
+    ad_unit = (LINUX_DIR / "aither-desktop.service").read_text(encoding="utf-8")
+    wb_unit = WAYBAR_SERVICE.read_text(encoding="utf-8")
+
+    after_lines = [ln for ln in ad_unit.splitlines() if ln.startswith("After=")]
+    assert after_lines, "aither-desktop.service must declare After="
+    assert all("awsh-agent.service" not in ln for ln in after_lines), (
+        f"aither-desktop.service must not wait on slow awsh-agent.service: {after_lines}"
+    )
+
+    assert "After=graphical-session.target aither-desktop.service" in wb_unit
+    assert "WAYLAND_DISPLAY=wayland-1" in wb_unit
+    assert "%t/wayland-1" in wb_unit
+    assert "-s %h/.config/waybar/waybar.css" in wb_unit
+    assert "-s %h/.config/awnix/theme/waybar.css" not in wb_unit
+
+
 
 
