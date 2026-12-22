@@ -6,6 +6,7 @@ const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
 const businessFlavor = require("./business-flavor.cjs");
+const relayMessenger = require("./relay-messenger.cjs");
 
 // 47931, not 47831 (2026-09-06). 47831 sits inside a Windows reserved TCP exclusion
 // range (47736-47835, one of 107 on the owner's host; Hyper-V/WSL claims them and they
@@ -700,9 +701,11 @@ function createBridgeServer({
   // POST /swarm/speak?agent=<id> with an audio/* body = that audio, streamed, in the agent's
   // own body. Same trust class as /speak: a desk origin, loopback only.
   swarmHandler = null,
-  // Aither Business Desk flavor bridge (business-flavor.cjs):
-  // GET /business/status, POST /business/configure, POST /business/twins/plan, POST /business/migrate-claude.
+  // Aither Business Desk flavor bridge (business-flavor.cjs + relay-messenger.cjs):
+  // GET /business/status, POST /business/{configure,twins/plan,migrate-claude},
+  // GET|POST /business/relay/{buddies,presence,messages,dms,forums,aitherchat}.
   businessAitherHome = null,
+  businessRelayOpts = null,
   // POST /console/open {pane?, card?}: raise the Aither Console on a pane (default inbox);
   // card focuses that decision card in the Inbox (a remote "Open secure prompt" tap).
   consoleHandler = null,
@@ -2245,6 +2248,85 @@ function createBridgeServer({
         const ramGb = url.searchParams.has("ram_gb") ? Number(url.searchParams.get("ram_gb")) : null;
         const vramGb = url.searchParams.has("vram_gb") ? Number(url.searchParams.get("vram_gb")) : null;
         replyBiz(200, businessFlavor.getBusinessStatus({ aitherHome: businessAitherHome, ramGb, vramGb }));
+        return;
+      }
+      if (url.pathname.startsWith("/business/relay/")) {
+        if (denyUnlessBearer(request, response, token)) return;
+        const rOpts = { aitherHome: businessAitherHome, ...(businessRelayOpts || {}) };
+        if (request.method === "GET") {
+          Promise.resolve()
+            .then(async () => {
+              if (url.pathname === "/business/relay/buddies") {
+                return replyBiz(200, await relayMessenger.fetchBuddyList(rOpts));
+              }
+              if (url.pathname === "/business/relay/messages") {
+                const ch = url.searchParams.get("channel") || "#general";
+                const limit = url.searchParams.has("limit") ? Number(url.searchParams.get("limit")) : 40;
+                return replyBiz(200, await relayMessenger.fetchChannelMessages(ch, { ...rOpts, limit }));
+              }
+              if (url.pathname === "/business/relay/dms") {
+                return replyBiz(200, await relayMessenger.listDmPartners(rOpts));
+              }
+              const dmMatch = /^\/business\/relay\/dms\/([^/]+)$/.exec(url.pathname);
+              if (dmMatch) {
+                const partner = decodeURIComponent(dmMatch[1]);
+                const limit = url.searchParams.has("limit") ? Number(url.searchParams.get("limit")) : 50;
+                return replyBiz(200, await relayMessenger.fetchDmMessages(partner, { ...rOpts, limit }));
+              }
+              if (url.pathname === "/business/relay/forums/categories") {
+                return replyBiz(200, await relayMessenger.listForumCategories(rOpts));
+              }
+              const catMatch = /^\/business\/relay\/forums\/categories\/([^/]+)\/threads$/.exec(url.pathname);
+              if (catMatch) {
+                return replyBiz(200, await relayMessenger.listForumThreads(decodeURIComponent(catMatch[1]), rOpts));
+              }
+              const thMatch = /^\/business\/relay\/forums\/threads\/([^/]+)$/.exec(url.pathname);
+              if (thMatch) {
+                return replyBiz(200, await relayMessenger.readForumThread(decodeURIComponent(thMatch[1]), rOpts));
+              }
+              return replyBiz(404, { ok: false, error: `unknown business relay route: ${url.pathname}` });
+            })
+            .catch((error) => {
+              replyBiz(400, { ok: false, error: error?.message || String(error) });
+            });
+          return;
+        }
+        if (request.method !== "POST") {
+          response.writeHead(405, { allow: "GET, POST" });
+          response.end();
+          return;
+        }
+        readJsonBody(request)
+          .then(async (body) => {
+            const b = body && typeof body === "object" ? body : {};
+            if (url.pathname === "/business/relay/presence") {
+              return replyBiz(200, await relayMessenger.setAimPresence(b, rOpts));
+            }
+            if (url.pathname === "/business/relay/messages") {
+              return replyBiz(200, await relayMessenger.sendChannelMessage(b.channel || "#general", b.content || "", rOpts));
+            }
+            if (url.pathname === "/business/relay/dms") {
+              return replyBiz(200, await relayMessenger.sendDm(b.partner || b.to_nick || "", b.content || "", rOpts));
+            }
+            if (url.pathname === "/business/relay/forums/threads") {
+              return replyBiz(200, await relayMessenger.createForumThread(b, rOpts));
+            }
+            const replyMatch = /^\/business\/relay\/forums\/threads\/([^/]+)\/posts$/.exec(url.pathname);
+            if (replyMatch) {
+              return replyBiz(
+                200,
+                await relayMessenger.replyForumThread(decodeURIComponent(replyMatch[1]), b.content || "", rOpts),
+              );
+            }
+            if (url.pathname === "/business/relay/aitherchat") {
+              return replyBiz(200, await relayMessenger.sendAitherChat(b, rOpts));
+            }
+            return replyBiz(404, { ok: false, error: `unknown business relay route: ${url.pathname}` });
+          })
+          .catch((error) => {
+            const status = error?.code === "BODY_TOO_LARGE" ? 413 : 400;
+            replyBiz(status, { ok: false, error: error?.message || String(error) });
+          });
         return;
       }
       if (request.method !== "POST") {

@@ -8,6 +8,7 @@
 const path = require("node:path");
 const { fileURLToPath } = require("node:url");
 const business = require("./business-flavor.cjs");
+const relayMessenger = require("./relay-messenger.cjs");
 
 const OWN_HTML = path.join(__dirname, "business.html").toLowerCase();
 
@@ -57,6 +58,71 @@ function businessHandlers(opts = {}) {
     ),
     "desk:business-migrate-claude": guard((payload) =>
       business.migrateClaudeInline(payload || {}, { aitherHome: opts.aitherHome || null })
+    ),
+    "desk:business-relay-buddies": guard(() =>
+      relayMessenger.fetchBuddyList({ aitherHome: opts.aitherHome || null, ...(opts.relayOpts || {}) })
+    ),
+    "desk:business-relay-presence": guard((payload) =>
+      relayMessenger.setAimPresence(payload || {}, { aitherHome: opts.aitherHome || null, ...(opts.relayOpts || {}) })
+    ),
+    "desk:business-relay-messages": guard((params) =>
+      relayMessenger.fetchChannelMessages(params?.channel || "#general", {
+        aitherHome: opts.aitherHome || null,
+        limit: params?.limit,
+        ...(opts.relayOpts || {}),
+      })
+    ),
+    "desk:business-relay-send": guard((payload) =>
+      relayMessenger.sendChannelMessage(payload?.channel || "#general", payload?.content || "", {
+        aitherHome: opts.aitherHome || null,
+        ...(opts.relayOpts || {}),
+      })
+    ),
+    "desk:business-relay-dms": guard((params) => {
+      const rOpts = { aitherHome: opts.aitherHome || null, ...(opts.relayOpts || {}) };
+      if (params?.partner) {
+        return relayMessenger.fetchDmMessages(params.partner, { ...rOpts, limit: params?.limit });
+      }
+      return relayMessenger.listDmPartners(rOpts);
+    }),
+    "desk:business-relay-send-dm": guard((payload) =>
+      relayMessenger.sendDm(payload?.partner || payload?.to_nick || "", payload?.content || "", {
+        aitherHome: opts.aitherHome || null,
+        ...(opts.relayOpts || {}),
+      })
+    ),
+    "desk:business-relay-forum-categories": guard(() =>
+      relayMessenger.listForumCategories({ aitherHome: opts.aitherHome || null, ...(opts.relayOpts || {}) })
+    ),
+    "desk:business-relay-forum-threads": guard((params) =>
+      relayMessenger.listForumThreads(params?.category_id || params?.category || "general", {
+        aitherHome: opts.aitherHome || null,
+        ...(opts.relayOpts || {}),
+      })
+    ),
+    "desk:business-relay-forum-read": guard((params) =>
+      relayMessenger.readForumThread(params?.thread_id || "", {
+        aitherHome: opts.aitherHome || null,
+        ...(opts.relayOpts || {}),
+      })
+    ),
+    "desk:business-relay-forum-create": guard((payload) =>
+      relayMessenger.createForumThread(payload || {}, {
+        aitherHome: opts.aitherHome || null,
+        ...(opts.relayOpts || {}),
+      })
+    ),
+    "desk:business-relay-forum-reply": guard((payload) =>
+      relayMessenger.replyForumThread(payload?.thread_id || "", payload?.content || "", {
+        aitherHome: opts.aitherHome || null,
+        ...(opts.relayOpts || {}),
+      })
+    ),
+    "desk:business-aitherchat": guard((payload) =>
+      relayMessenger.sendAitherChat(payload || {}, {
+        aitherHome: opts.aitherHome || null,
+        ...(opts.relayOpts || {}),
+      })
     ),
   };
 }

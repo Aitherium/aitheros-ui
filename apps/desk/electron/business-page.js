@@ -207,5 +207,270 @@
         if (s4) s4.textContent = "Deferred to your Approval Queue — nothing was sent or exported.";
       });
     }
+
+    // ── Step 5: AitherRelay AOL Messenger + Forums + DMs + AitherChat ──────
+    let aimMode = "channel"; // "channel" | "dm" | "forum" | "aitherchat"
+    let aimTarget = "#general";
+    let aimThreadId = "";
+    const aitherChatHistory = [];
+
+    function setRelayStatus(msg, isErr) {
+      const s5 = document.getElementById("status-5");
+      if (!s5) return;
+      s5.classList.toggle("err", Boolean(isErr));
+      s5.textContent = msg || "";
+    }
+
+    function renderFeedRows(rows, emptyText) {
+      const feed = document.getElementById("aim-feed");
+      if (!feed) return;
+      feed.textContent = "";
+      if (!rows || rows.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "aim-msg";
+        empty.textContent = emptyText || "Nothing here yet.";
+        feed.appendChild(empty);
+        return;
+      }
+      for (const r of rows) {
+        const div = document.createElement("div");
+        div.className = "aim-msg";
+        if (r.tag) {
+          const tag = document.createElement("span");
+          tag.className = "aim-tag";
+          tag.textContent = r.tag;
+          div.appendChild(tag);
+        }
+        const who = document.createElement("strong");
+        who.textContent = `${r.who}: `;
+        div.appendChild(who);
+        div.appendChild(document.createTextNode(r.body || ""));
+        if (typeof r.onClick === "function") {
+          div.style.cursor = "pointer";
+          div.addEventListener("click", r.onClick);
+        }
+        feed.appendChild(div);
+      }
+    }
+
+    async function loadActiveAimView() {
+      const titleEl = document.getElementById("aim-active-title");
+      const toggleBtn = document.getElementById("btn-mode-toggle");
+      if (aimMode === "channel") {
+        if (titleEl) titleEl.textContent = `Room ${aimTarget}`;
+        if (toggleBtn) { toggleBtn.style.display = "inline-flex"; toggleBtn.textContent = "Switch to Forum Board"; }
+        if (!api || typeof api.relayMessages !== "function") return;
+        const res = await api.relayMessages({ channel: aimTarget });
+        renderFeedRows(
+          (res?.messages || []).map((m) => ({
+            tag: m.is_agent || m.agent ? "AI" : "Human",
+            who: m.nick || m.author || "member",
+            body: m.content || m.text || "",
+          })),
+          res?.ok ? `No messages in ${aimTarget} yet.` : (res?.error || "AitherRelay offline"),
+        );
+      } else if (aimMode === "dm") {
+        if (titleEl) titleEl.textContent = `Direct Message @${aimTarget}`;
+        if (toggleBtn) toggleBtn.style.display = "none";
+        if (!api || typeof api.relayDms !== "function") return;
+        const res = await api.relayDms({ partner: aimTarget });
+        renderFeedRows(
+          (res?.messages || []).map((m) => ({
+            tag: m.is_agent || m.agent ? "AI" : "DM",
+            who: m.from_nick || m.nick || "member",
+            body: m.content || m.text || "",
+          })),
+          res?.ok ? `Start a 1:1 DM with @${aimTarget}.` : (res?.error || "DMs unavailable"),
+        );
+      } else if (aimMode === "forum") {
+        if (toggleBtn) { toggleBtn.style.display = "inline-flex"; toggleBtn.textContent = "Take to Room Chat"; }
+        if (aimThreadId && api && typeof api.relayForumRead === "function") {
+          const res = await api.relayForumRead({ thread_id: aimThreadId });
+          if (titleEl) titleEl.textContent = `Forum [${aimTarget}] · ${res?.thread?.title || aimThreadId}`;
+          renderFeedRows(
+            (res?.posts || []).map((p) => ({
+              tag: p.is_agent ? "AI" : "Post",
+              who: p.author || "member",
+              body: p.content || "",
+            })),
+            "No replies yet. Type below to reply.",
+          );
+        } else if (api && typeof api.relayForumThreads === "function") {
+          if (titleEl) titleEl.textContent = `Forum Board · ${aimTarget}`;
+          const res = await api.relayForumThreads({ category_id: aimTarget });
+          renderFeedRows(
+            (res?.threads || []).map((t) => ({
+              tag: `${Number(t.replies || 0)} replies`,
+              who: t.title || t.id,
+              body: `by ${t.author || "member"} (click to read)`,
+              onClick: () => {
+                aimThreadId = String(t.id || "");
+                loadActiveAimView();
+              },
+            })),
+            "No threads yet. Type 'Title | Body' below to start one.",
+          );
+        }
+      } else if (aimMode === "aitherchat") {
+        if (titleEl) titleEl.textContent = "✦ AitherChat (Local-First AI)";
+        if (toggleBtn) toggleBtn.style.display = "none";
+        renderFeedRows(
+          aitherChatHistory.map((m) => ({
+            tag: m.role === "user" ? "You" : "Aither",
+            who: m.role === "user" ? "You" : "AitherChat",
+            body: m.content,
+          })),
+          "Ask AitherChat anything — runs local-first on your AitherCore models.",
+        );
+      }
+    }
+
+    async function loadBuddyList() {
+      const box = document.getElementById("aim-buddy-list");
+      if (!box) return;
+      let snap = {
+        online: false,
+        aim_status: "online",
+        away_message: "",
+        channels: [{ name: "#company" }, { name: "#general" }, { name: "#agents" }],
+        people: [],
+        agents: [],
+        forum_categories: [
+          { id: "general", name: "General" },
+          { id: "ideas", name: "Ideas" },
+          { id: "support", name: "Support" },
+          { id: "agents", name: "Agents" },
+        ],
+      };
+      if (api && typeof api.relayBuddies === "function") {
+        try {
+          const live = await api.relayBuddies();
+          if (live) snap = live;
+        } catch (err) {
+          setRelayStatus(String(err?.message || err), true);
+        }
+      }
+      const sel = document.getElementById("aim-status-select");
+      const awayEl = document.getElementById("aim-away-input");
+      if (sel && snap.aim_status) sel.value = snap.aim_status;
+      if (awayEl && typeof snap.away_message === "string") awayEl.value = snap.away_message;
+
+      box.textContent = "";
+      const addSection = (title, items) => {
+        const hdr = document.createElement("div");
+        hdr.className = "aim-sec";
+        hdr.textContent = title;
+        box.appendChild(hdr);
+        for (const it of items) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "aim-item" + (it.mode === aimMode && it.key === aimTarget ? " active" : "");
+          const dot = document.createElement("span");
+          dot.className = `dot ${it.status || "online"}`;
+          btn.appendChild(dot);
+          btn.appendChild(document.createTextNode(it.label));
+          btn.addEventListener("click", () => {
+            aimMode = it.mode;
+            aimTarget = it.key;
+            aimThreadId = "";
+            loadBuddyList();
+            loadActiveAimView();
+          });
+          box.appendChild(btn);
+        }
+      };
+
+      addSection("AitherChat", [{ mode: "aitherchat", key: "aitherchat", label: "✦ AitherChat Assistant", status: "online" }]);
+      const chs = Array.isArray(snap.channels) && snap.channels.length ? snap.channels : [{ name: "#company" }, { name: "#general" }, { name: "#agents" }];
+      addSection("Rooms & Channels", chs.map((c) => ({ mode: "channel", key: c.name, label: c.name, status: "online" })));
+      if (Array.isArray(snap.people) && snap.people.length) {
+        addSection("People (Humans)", snap.people.map((p) => ({ mode: "dm", key: p.nick, label: `@${p.nick}`, status: p.status || (p.online ? "online" : "offline") })));
+      }
+      if (Array.isArray(snap.agents) && snap.agents.length) {
+        addSection("AI Staff (Agents)", snap.agents.map((a) => ({ mode: "dm", key: a.nick, label: `@${a.nick} [AI]`, status: a.status || (a.online ? "online" : "offline") })));
+      }
+      addSection("Forum Boards", (snap.forum_categories || []).map((c) => ({ mode: "forum", key: c.id, label: c.name || c.id, status: "online" })));
+      setRelayStatus(snap.online ? `Connected to AitherRelay as ${snap.nick}` : (snap.error || "AitherRelay offline — showing local roster"), !snap.online);
+    }
+
+    const refreshRelayBtn = document.getElementById("btn-relay-refresh");
+    if (refreshRelayBtn) refreshRelayBtn.addEventListener("click", () => { loadBuddyList(); loadActiveAimView(); });
+
+    const aimStatusSel = document.getElementById("aim-status-select");
+    if (aimStatusSel) {
+      aimStatusSel.addEventListener("change", async () => {
+        if (!api || typeof api.relayPresence !== "function") return;
+        const awayEl = document.getElementById("aim-away-input");
+        await api.relayPresence({ status: aimStatusSel.value, away_message: awayEl ? awayEl.value : "" });
+        setRelayStatus(`Presence set to ${aimStatusSel.value.toUpperCase()}`, false);
+      });
+    }
+
+    const modeToggleBtn = document.getElementById("btn-mode-toggle");
+    if (modeToggleBtn) {
+      modeToggleBtn.addEventListener("click", () => {
+        if (aimMode === "channel") {
+          aimMode = "forum";
+          aimTarget = aimTarget.replace(/^[#@]+/, "").replace(/-forum$/, "").toLowerCase() || "general";
+          aimThreadId = "";
+        } else if (aimMode === "forum") {
+          aimMode = "channel";
+          aimTarget = `#${aimTarget}`;
+          aimThreadId = "";
+        }
+        loadActiveAimView();
+      });
+    }
+
+    const sendAimBtn = document.getElementById("btn-aim-send");
+    if (sendAimBtn) {
+      sendAimBtn.addEventListener("click", async () => {
+        const input = document.getElementById("aim-compose-input");
+        const text = String(input?.value || "").trim();
+        if (!text) return;
+        if (input) input.value = "";
+        try {
+          if (aimMode === "channel" && api?.relaySendMessage) {
+            const res = await api.relaySendMessage({ channel: aimTarget, content: text });
+            setRelayStatus(res?.ok ? `Sent to ${aimTarget}` : (res?.error || "Send failed"), !res?.ok);
+          } else if (aimMode === "dm" && api?.relaySendDm) {
+            const res = await api.relaySendDm({ partner: aimTarget, content: text });
+            setRelayStatus(res?.ok ? `DM sent to @${aimTarget}` : (res?.error || "DM failed"), !res?.ok);
+          } else if (aimMode === "forum") {
+            if (aimThreadId && api?.relayForumReply) {
+              const res = await api.relayForumReply({ thread_id: aimThreadId, content: text });
+              setRelayStatus(res?.ok ? "Reply posted" : (res?.error || "Reply failed"), !res?.ok);
+            } else if (api?.relayForumCreate) {
+              const parts = text.includes("|") ? text.split("|") : [text.slice(0, 80), text];
+              const res = await api.relayForumCreate({
+                category_id: aimTarget,
+                title: String(parts[0] || "").trim(),
+                content: String(parts.slice(1).join("|") || parts[0] || "").trim(),
+              });
+              setRelayStatus(res?.ok ? "Forum thread created" : (res?.error || "Thread failed"), !res?.ok);
+            }
+          } else if (aimMode === "aitherchat" && api?.aitherChat) {
+            aitherChatHistory.push({ role: "user", content: text });
+            const res = await api.aitherChat({ prompt: text, history: aitherChatHistory.slice(0, -1) });
+            if (res?.ok && res.reply) {
+              aitherChatHistory.push({ role: "assistant", content: res.reply });
+              setRelayStatus(`AitherChat replied (${res.source})`, false);
+            } else {
+              setRelayStatus(res?.error || "AitherChat unavailable", true);
+            }
+          }
+          await loadActiveAimView();
+        } catch (err) {
+          setRelayStatus(String(err?.message || err), true);
+        }
+      });
+    }
+
+    document.querySelectorAll('.step-btn[data-step="5"]').forEach((btn) => {
+      btn.addEventListener("click", () => {
+        loadBuddyList();
+        loadActiveAimView();
+      });
+    });
   });
 })();
