@@ -3071,15 +3071,20 @@ def trigger_swipe(
             if up_mode == "maximize":
                 aw = _resolve_active_user_window()
                 if aw:
+                    addr = str(aw.get("address") or "")
                     if _is_win_fullscreen(aw):
                         hypr_dispatch("exec", f"{_bin('awnix-layout-mode')} exit-fullscreen")
                     else:
+                        if addr:
+                            hypr_dispatch("focuswindow", f"address:{addr}")
                         hypr_dispatch("fullscreen", "1")
                     return
             # Default: fullscreen-isolate (push other windows to next free desktop & fullscreen active)
             aw = _resolve_active_user_window()
             if aw:
-                hypr_dispatch("exec", f"{_bin('awnix-layout-mode')} fullscreen-isolate")
+                addr = str(aw.get("address") or "")
+                arg = f" {addr}" if addr else ""
+                hypr_dispatch("exec", f"{_bin('awnix-layout-mode')} fullscreen-isolate{arg}")
                 return
             if has_docked:
                 hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} recall-all")
