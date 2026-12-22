@@ -8149,6 +8149,11 @@ function wireConsoleHost(legacy) {
         close: () => {},
         isOpen: () => false,
       },
+      business: {
+        open: () => browserWindow.openInternal("business", null, { askAgent: browserAskAgent }),
+        close: () => {},
+        isOpen: () => false,
+      },
       extensions: {
         open: () => browserWindow.openInternal("extensions", null, { askAgent: browserAskAgent }),
         close: () => {},

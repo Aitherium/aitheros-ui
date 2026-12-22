@@ -37,6 +37,24 @@
   .status { margin-top: 10px; font-size: 12px; color: #34d399; min-height: 18px; }
   .status.err { color: #f87171; }
   .decision-card { border-color: rgba(251,191,36,.45); background: rgba(251,191,36,.07); }
+  .aim-shell { display: grid; grid-template-columns: 240px 1fr; gap: 12px; margin-top: 12px; min-height: 400px; }
+  @media (max-width: 720px) { .aim-shell { grid-template-columns: 1fr; } }
+  .aim-rail { border-radius: 12px; border: 1px solid var(--line, rgba(255,255,255,.1)); background: var(--panel, #0d111b); padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+  .aim-sec { font-size: 10px; text-transform: uppercase; letter-spacing: .08em; color: #67e8f9; margin-top: 6px; font-weight: 700; }
+  .aim-item { width: 100%; text-align: left; padding: 6px 8px; border-radius: 8px; border: 1px solid transparent; background: transparent; color: #e2e8f0; cursor: pointer; font: inherit; font-size: 12px; display: flex; align-items: center; gap: 6px; }
+  .aim-item:hover { background: rgba(255,255,255,.05); }
+  .aim-item.active { border-color: rgba(34,211,238,.45); background: rgba(34,211,238,.12); color: #cffafe; }
+  .dot { width: 8px; height: 8px; border-radius: 999px; display: inline-block; flex-shrink: 0; }
+  .dot.online { background: #34d399; }
+  .dot.away { background: #fbbf24; }
+  .dot.busy { background: #fb7185; }
+  .dot.offline { background: rgba(255,255,255,.25); }
+  .aim-main { border-radius: 12px; border: 1px solid var(--line, rgba(255,255,255,.1)); background: var(--panel, #0d111b); padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+  .aim-feed { flex: 1; overflow-y: auto; max-height: 280px; border-radius: 8px; background: #05070c; border: 1px solid var(--line, rgba(255,255,255,.08)); padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+  .aim-msg { font-size: 12px; line-height: 1.45; border-bottom: 1px solid rgba(255,255,255,.05); padding-bottom: 6px; }
+  .aim-msg strong { color: #67e8f9; }
+  .aim-tag { font-size: 10px; padding: 1px 5px; border-radius: 4px; background: rgba(34,211,238,.14); color: #a5f3fc; margin-right: 4px; }
+  select { background: #05070c; border: 1px solid var(--line, rgba(255,255,255,.14)); color: var(--fg, #fff); border-radius: 8px; padding: 6px 8px; font: inherit; font-size: 12px; }
 </style>
 </head>
 <body>
@@ -50,6 +68,7 @@
     <button type="button" class="step-btn" data-step="2" role="tab" aria-selected="false">2. Private AitherCore Brain</button>
     <button type="button" class="step-btn" data-step="3" role="tab" aria-selected="false">3. Switch from Claude</button>
     <button type="button" class="step-btn" data-step="4" role="tab" aria-selected="false">4. Morning Brief &amp; AitherOne</button>
+    <button type="button" class="step-btn" data-step="5" role="tab" aria-selected="false">5. Messenger · Forums · DMs · AitherChat</button>
   </nav>
 
   <main>
@@ -110,6 +129,40 @@
       <div class="box">
         <strong>Open Your Connected Workspaces (openaw.org + Aitherium)</strong>
         <div class="row" id="workspace-links"></div>
+      </div>
+    </section>
+
+    <!-- Step 5: AitherRelay AOL Messenger + Forums + DMs + AitherChat -->
+    <section class="pane" id="step-5">
+      <h1>AitherRelay Messenger, Forums, DMs &amp; AitherChat</h1>
+      <p class="sub">Message humans and AI staff side by side — AOL-style Buddy List, 1:1 Direct Messages, threaded company Forums, and local-first AitherChat.</p>
+      <div class="aim-shell">
+        <aside class="aim-rail" aria-label="AIM Buddy List">
+          <div class="row" style="margin-top:0">
+            <select id="aim-status-select" aria-label="AIM presence status">
+              <option value="online">● Online</option>
+              <option value="away">◐ Away</option>
+              <option value="busy">⊘ Busy</option>
+            </select>
+            <button type="button" class="btn" id="btn-relay-refresh">Refresh</button>
+          </div>
+          <input id="aim-away-input" type="text" placeholder="Away message (optional)…" />
+          <div id="aim-buddy-list"></div>
+        </aside>
+        <div class="aim-main">
+          <div class="row" style="margin-top:0; justify-content:space-between">
+            <strong id="aim-active-title">Room #general</strong>
+            <div class="row" style="margin-top:0">
+              <button type="button" class="btn" id="btn-mode-toggle">Switch to Forum Board</button>
+            </div>
+          </div>
+          <div class="aim-feed" id="aim-feed" role="log" aria-live="polite"></div>
+          <div class="row" style="margin-top:0">
+            <input id="aim-compose-input" type="text" style="flex:1" placeholder="Write a message, DM, 'Title | Body' forum thread, or AitherChat prompt…" />
+            <button type="button" class="btn btn-primary" id="btn-aim-send">Send</button>
+          </div>
+          <div class="status" id="status-5" role="status"></div>
+        </div>
       </div>
     </section>
   </main>

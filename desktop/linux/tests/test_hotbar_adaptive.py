@@ -176,7 +176,7 @@ def test_adaptive_apps_layer_excludes_keyboard_keys_and_migrates_legacy_slots():
 
     s_br = {"key": "F4", "label": "Browser", "cmd": "chromium-browser", "match": "chromium-browser"}
     assert m._normalize_slot_cmd(s_br) is True
-    assert s_br["cmd"] == "~/.local/bin/awnix-open-browser"
+    assert s_br["cmd"] == "~/.local/bin/awnix-open-browser --aitherbrowser"
 
 
 def test_hotbar_desk_overlay_filter_keeps_aithershell_and_hides_fairy():
