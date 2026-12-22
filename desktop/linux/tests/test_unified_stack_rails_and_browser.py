@@ -152,3 +152,43 @@ def test_no_foot_execs_in_desktop_files_hypr_waybar_or_awdesk():
             if s.startswith("#") or "window-rewrite" in s or "class<foot" in s or "foot fallback removed" in s:
                 continue
             assert "exec foot" not in s and "Exec=foot" not in s and "dispatch exec -- foot" not in s, f"foot exec leaked in {rel}: {s}"
+
+
+def test_awask_to_awdecide_sync_and_attention_lease(tmp_path):
+    import sqlite3
+    import awnix_stack_api as sa
+
+    ddir = tmp_path / "decisions"
+    ddir.mkdir()
+    (ddir / "d-open1.json").write_text(json.dumps({
+        "id": "d-open1", "status": "open", "kind": "credential",
+        "title": "Store BMC token", "created_at": 1700000000,
+    }), encoding="utf-8")
+    (ddir / "d-ans1.json").write_text(json.dumps({
+        "id": "d-ans1", "status": "answered", "kind": "decision",
+        "title": "Deploy fix", "default_key": "yes", "answered_choice": "yes",
+        "options": [{"key": "yes", "recommended": True}, {"key": "no"}],
+        "created_at": 1700000001, "answered_at": 1700000100,
+    }), encoding="utf-8")
+    dbp = tmp_path / "awdecide.db"
+    res = sa.sync_awask_to_awdecide(decisions_dir=ddir, db_path=dbp)
+    assert res["ok"] is True
+    assert res["synced_new"] == 2
+    assert res["synced_resolved"] == 1
+    # Second pass is strictly idempotent
+    res2 = sa.sync_awask_to_awdecide(decisions_dir=ddir, db_path=dbp)
+    assert res2["synced_new"] == 0 and res2["synced_resolved"] == 0
+
+    con = sqlite3.connect(str(dbp))
+    rows = {r[0]: r[1] for r in con.execute("SELECT id, outcome FROM decisions").fetchall()}
+    con.close()
+    assert rows == {"d-open1": None, "d-ans1": 1}
+
+    lp = tmp_path / "lease.json"
+    code, lres = sa.set_attention_lease({"surface": "awcopilot", "ttl_s": 120}, path=lp)
+    assert code == 200 and lres["compact_left_rail"] is True
+    assert sa.read_attention_lease(path=lp)["primary_surface"] == "awcopilot"
+
+    ap = tmp_path / "acks.json"
+    acode, ares = sa.ack_attention_item({"fingerprint": "fp1234", "ttl_s": 300}, path=ap)
+    assert acode == 200 and ares["fingerprint"] == "fp1234"

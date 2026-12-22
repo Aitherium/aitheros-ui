@@ -9972,14 +9972,17 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             return
         if p == "/api/expeditions":
             exps = []
-            # Prepend active tracked decision work threads so EXPEDITIONS · RUNS lights up immediately!
+            seen_ids = set()
+            # 1) Prepend active tracked decision work threads so EXPEDITIONS · RUNS lights up immediately!
             try:
                 for tr in _threads_list()[:10]:
+                    cid = str(tr["card_id"])
+                    seen_ids.add(cid)
                     badges = " · ".join(tr.get("sync_badges") or [])
                     st_txt = f"{tr['status']} · {badges}" if badges else tr["status"]
                     exps.append({
-                        "id": tr["card_id"][:10],
-                        "full_id": tr["card_id"],
+                        "id": cid[:10],
+                        "full_id": cid,
                         "kind": "thread",
                         "title": tr["title"][:96],
                         "owner": "david",
@@ -9990,17 +9993,33 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                     })
             except Exception:
                 pass
+            # 2) Non-blocking cached Genesis expeditions (never block GTK left rail behind a 12s MCP call)
             try:
                 qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                 st_mode = (qs.get("status") or ["active"])[0].strip().lower()
-                args: Dict[str, Any] = {"limit": 25} if st_mode == "all" else {"status": "active", "limit": 20}
-                ok, parsed, err = _mcp_call_raw("expedition_list", args, timeout=12.0)
-                if not ok:
-                    self._json(200, {"ok": len(exps) > 0, "count": len(exps), "expeditions": exps, "error": err[:160]})
-                    return
-                rows = parsed.get("expeditions") if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
-                if not isinstance(rows, list):
-                    rows = []
+                now_ts = time.time()
+                cache_attr = "_exp_mcp_cache"
+                cache = getattr(self.server, cache_attr, None)
+                if not isinstance(cache, dict):
+                    cache = {"rows": [], "ts": 0.0, "inflight": False}
+                    setattr(self.server, cache_attr, cache)
+                if (now_ts - float(cache.get("ts") or 0.0)) > 20.0 and not cache.get("inflight"):
+                    cache["inflight"] = True
+                    def _bg_refresh(_mode=st_mode, _c=cache):
+                        try:
+                            args_bg: Dict[str, Any] = {"limit": 25} if _mode == "all" else {"status": "active", "limit": 20}
+                            ok_bg, parsed_bg, _ = _mcp_call_raw("expedition_list", args_bg, timeout=4.0)
+                            if ok_bg:
+                                rows_bg = parsed_bg.get("expeditions") if isinstance(parsed_bg, dict) else (parsed_bg if isinstance(parsed_bg, list) else [])
+                                if isinstance(rows_bg, list):
+                                    _c["rows"] = rows_bg
+                        except Exception:
+                            pass
+                        finally:
+                            _c["ts"] = time.time()
+                            _c["inflight"] = False
+                    threading.Thread(target=_bg_refresh, daemon=True).start()
+                rows = cache.get("rows") or []
                 def _is_noise(e: dict) -> int:
                     own = str(e.get("owner") or "").lower()
                     ttl = str(e.get("title") or "")
@@ -10009,13 +10028,18 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                 noise_rows = [e for e in rows if _is_noise(e) == 1]
                 owner_rows.sort(key=lambda e: str(e.get("updated_at") or ""), reverse=True)
                 noise_rows.sort(key=lambda e: str(e.get("updated_at") or ""), reverse=True)
-                for e in (owner_rows + noise_rows)[:20]:
+                for e in (owner_rows + noise_rows)[:15]:
                     fid = str(e.get("id") or "").strip()
+                    if fid and fid in seen_ids:
+                        continue
+                    if fid:
+                        seen_ids.add(fid)
                     gates = int(e.get("pending_gates") or 0)
                     st = str(e.get("status") or "active")
                     exps.append({
                         "id": fid[:8],
                         "full_id": fid,
+                        "kind": "expedition",
                         "title": str(e.get("title") or fid or "Expedition")[:96],
                         "owner": str(e.get("owner") or ""),
                         "pending_gates": gates,
@@ -10023,10 +10047,22 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                         "status": f"{st} · {gates} gate{'s' if gates > 1 else ''}" if gates > 0 else st,
                         "url": f"http://127.0.0.1:{PORT}/expeditions?id={urllib.parse.quote(fid, safe='')}" if fid else f"http://127.0.0.1:{PORT}/expeditions",
                     })
-            except Exception as exc:
-                self._json(200, {"ok": False, "count": 0, "expeditions": [], "error": str(exc)[:160]})
-                return
-            self._json(200, {"ok": True, "count": len(exps), "expeditions": exps})
+            except Exception:
+                pass
+            # 3) Merge instant local work stream (failing/scheduled awrise wakes + awrun queue + awflow journals)
+            try:
+                if _stack_api is not None:
+                    work = _stack_api.get_work_payload()
+                    for w in (work.get("items") or []):
+                        fid = str(w.get("full_id") or w.get("id") or "")
+                        if fid and fid in seen_ids:
+                            continue
+                        if fid:
+                            seen_ids.add(fid)
+                        exps.append(w)
+            except Exception:
+                pass
+            self._json(200, {"ok": True, "count": len(exps), "expeditions": exps[:25]})
             return
         if p.startswith("/api/expeditions/") and p.count("/") == 3:
             exp_id = urllib.parse.unquote(p[len("/api/expeditions/"):]).strip()

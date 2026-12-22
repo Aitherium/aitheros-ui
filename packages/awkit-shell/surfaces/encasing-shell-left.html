@@ -379,49 +379,23 @@
         stEl.className = "warn";
         stEl.textContent = `● ${inb.length} waiting`;
         list.innerHTML = "";
-        for (const item of inb.slice(0, 5)) {
-          const card = document.createElement("div");
-          card.className = "d-card";
-          const title = document.createElement("div");
-          title.className = "d-title";
-          const dot = document.createElement("span");
-          dot.className = "d-dot";
-          dot.textContent = "●";
-          const tt = document.createElement("span");
-          tt.textContent = String(item.title || item.summary || item.id || "Decision");
-          title.append(dot, tt);
-          card.appendChild(title);
-          if (item.summary && item.summary !== item.title) {
-            const sum = document.createElement("div");
-            sum.className = "d-sum";
-            sum.textContent = String(item.summary);
-            card.appendChild(sum);
-          }
-          const opts = Array.isArray(item.options) ? item.options.slice(0, 2) : [];
-          if (opts.length) {
-            const row = document.createElement("div");
-            row.className = "d-acts";
-            for (const o of opts) {
-              const b = document.createElement("button");
-              b.className = "d-opt" + (o.recommended ? " pri" : "");
-              b.textContent = String(o.label || o.key);
-              b.title = String(o.consequence || o.label || o.key);
-              b.addEventListener("click", async () => {
-                b.disabled = true;
-                b.textContent = "Sending…";
-                try {
-                  await api.answerCard?.(item.id, o.key);
-                  setTimeout(refresh, 400);
-                } catch {
-                  b.disabled = false;
-                }
-              });
-              row.appendChild(b);
-            }
-            card.appendChild(row);
-          }
-          list.appendChild(card);
+        // Deduplication: render compact summary jump-card when awcopilot owns the interactive Decision Desk
+        const compactSummary = document.createElement("div");
+        compactSummary.className = "d-card";
+        compactSummary.style.cursor = "pointer";
+        compactSummary.title = "Open interactive Decision Cards & Brier Ledger in awcopilot";
+        const hdr = document.createElement("div");
+        hdr.className = "d-title";
+        hdr.innerHTML = `<span class="d-dot" style="color:#38BDF8">✦</span><span>Action Desk: awcopilot</span>`;
+        compactSummary.appendChild(hdr);
+        for (const item of inb.slice(0, 4)) {
+          const line = document.createElement("div");
+          line.className = "d-sum";
+          line.textContent = `● ${String(item.title || item.summary || item.id || "Decision").slice(0, 56)}`;
+          compactSummary.appendChild(line);
         }
+        compactSummary.addEventListener("click", () => api.run?.("inbox.open"));
+        list.appendChild(compactSummary);
       } else {
         stEl.className = "ok";
         stEl.textContent = "● all clear";
