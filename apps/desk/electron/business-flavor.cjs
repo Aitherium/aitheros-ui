@@ -15,7 +15,7 @@
  * Pure Node (no electron import at load) so every invariant runs under `node --test`.
  */
 
-const crypto = require("node:crypto");
+const nodeCrypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -566,7 +566,7 @@ function migrateClaudeInline(payload = {}, { aitherHome = null, env = process.en
     fs.mkdirSync(dir, { recursive: true });
     const file = path.join(dir, `${slug}.md`);
     fs.writeFileSync(file, markdown, "utf8");
-    const sha = crypto.createHash("sha256").update(markdown, "utf8").digest("hex").slice(0, 16);
+    const sha = nodeCrypto.createHash("sha256").update(markdown, "utf8").digest("hex").slice(0, 16);
     written.push({ kind, collection, title, path: file, sha256_short: sha });
   };
 

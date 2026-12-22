@@ -2161,16 +2161,49 @@ cmd_stt_serve() {
     exec "$py" - "$port" "$wcache" "$VOICE_DIR/whisper" "$VOICE_DIR" <<'PY'
 import base64, ctypes, gc, json, os, pathlib, re, sys, tempfile, threading, time, urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+# numpy's bundled OpenBLAS (mel features) otherwise spins one busy-wait thread per core
+# (24 on awnix0) on every clip; CTranslate2 has its own cpu_threads pool below.
+for _blas_var in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_blas_var, "1")
 from faster_whisper import WhisperModel
 
 port, wcache, baked, voice_dir = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
 model_name = os.environ.get("AWNIX_STT_MODEL", "").strip()
-threads = min(8, os.cpu_count() or 4)
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        v = int(str(os.environ.get(name, "") or "").strip() or default)
+        return v if v > 0 else default
+    except ValueError:
+        return default
+
+
+# CPU budget (2026-12-22 perf fix): the old min(8, cpu_count) pinned 8 OpenMP threads on
+# EVERY clip, so each ambient fairy utterance burst to ~400% CPU and the daemon averaged
+# ~49% CPU all day. Full dictation gets <=4 threads; ambient wake-gating gets <=2.
+threads = _env_int("AWNIX_STT_THREADS", max(1, min(4, (os.cpu_count() or 4) // 4)))
+AMBIENT_THREADS = _env_int("AWNIX_STT_AMBIENT_THREADS", max(1, min(2, threads)))
 if not model_name:
     if os.path.isdir(os.path.join(wcache, "models--Systran--faster-whisper-small.en")):
         model_name = "small.en"
     else:
         model_name = "base.en"
+# Ambient tier = always-on wake-word gating (awnix-fairy-voice hears every room utterance).
+# It never needs small.en accuracy: base.en is ~3x cheaper and the caller re-asks the full
+# tier once a wake word is heard.
+AMBIENT_MODEL = (os.environ.get("AWNIX_STT_AMBIENT_MODEL", "base.en").strip() or "base.en")
+AMBIENT_MIN_RMS = float(os.environ.get("AWNIX_STT_AMBIENT_MIN_RMS", "60"))
+AMBIENT_TIER_NAMES = ("ambient", "wake", "wakeword", "background")
+
+
+def _model_root_for(name: str) -> tuple:
+    sb = os.path.join(baked, f"models--Systran--faster-whisper-{name}")
+    sc = os.path.join(wcache, f"models--Systran--faster-whisper-{name}")
+    root = wcache if os.path.isdir(sc) else (baked if os.path.isdir(sb) else wcache)
+    return root, (os.path.isdir(sc) or os.path.isdir(sb))
+
+
 snap_baked = os.path.join(baked, f"models--Systran--faster-whisper-{model_name}")
 snap_cache = os.path.join(wcache, f"models--Systran--faster-whisper-{model_name}")
 stt_device = "cpu"
@@ -2178,12 +2211,85 @@ stt_compute = "int8"
 want_dev = os.environ.get("AWNIX_STT_DEVICE", "auto").strip().lower()
 model_root = wcache if os.path.isdir(snap_cache) else (baked if os.path.isdir(snap_baked) else wcache)
 local_only = os.path.isdir(snap_cache) or os.path.isdir(snap_baked)
+ambient_root, ambient_local_only = _model_root_for(AMBIENT_MODEL)
+if AMBIENT_MODEL != model_name and not ambient_local_only and local_only:
+    # Never download on the hot path: fall back to the full model when base.en is absent.
+    AMBIENT_MODEL, ambient_root, ambient_local_only = model_name, model_root, local_only
 IDLE_UNLOAD_S = float(os.environ.get("AWNIX_STT_IDLE_UNLOAD_S", "180.0"))
 EAGER_LOAD = os.environ.get("AWNIX_STT_EAGER_LOAD", "0").strip().lower() in ("1", "true", "yes")
 model = None
+ambient_model = None
 load_s = 0.0
 last_stt_used = 0.0
+last_ambient_used = 0.0
 lock = threading.Lock()
+ambient_lock = threading.Lock()
+stt_stats = {"full": 0, "ambient": 0, "ambient_gated": 0, "awzeal": 0}
+
+
+def _pcm_rms(audio_bytes: bytes) -> float:
+    """RMS of a PCM16 WAV (or raw PCM16) clip; -1.0 when it cannot be read."""
+    import array as _array, io as _io, math as _math, wave as _wave
+    try:
+        if audio_bytes[:4] == b"RIFF":
+            with _wave.open(_io.BytesIO(audio_bytes), "rb") as wf:
+                if wf.getsampwidth() != 2:
+                    return -1.0
+                raw = wf.readframes(wf.getnframes())
+        else:
+            raw = audio_bytes
+        raw = raw[: len(raw) - (len(raw) % 2)]
+        if not raw:
+            return 0.0
+        arr = _array.array("h")
+        arr.frombytes(raw)
+        if sys.byteorder != "little":
+            arr.byteswap()
+        step = max(1, len(arr) // 32000)  # sample <=32k points: O(1) cost on long clips
+        pts = arr[::step]
+        return _math.sqrt(sum(s * s for s in pts) / max(1, len(pts)))
+    except Exception:
+        return -1.0
+
+
+def _resolve_tier(headers, query: str, form_tier: str) -> str:
+    raw = (form_tier or headers.get("X-Awnix-Stt-Tier") or "").strip().lower()
+    if not raw and query:
+        m = re.search(r"(?:^|&)tier=([A-Za-z_-]+)", query)
+        raw = (m.group(1) if m else "").lower()
+    return "ambient" if raw in AMBIENT_TIER_NAMES else "full"
+
+
+def _transcribe_kwargs(tier: str, prompt: str) -> dict:
+    kw = {
+        "beam_size": 1,
+        "vad_filter": True,
+        "vad_parameters": {"min_silence_duration_ms": 900},
+        "initial_prompt": prompt or None,
+        # No cross-window conditioning: avoids hallucination loops that re-decode forever.
+        "condition_on_previous_text": False,
+    }
+    if tier == "ambient":
+        # No temperature-fallback re-decodes on room noise (the default retries up to 6x).
+        kw["temperature"] = 0.0
+        kw["without_timestamps"] = True
+    else:
+        kw["temperature"] = [0.0, 0.2, 0.4]
+    return kw
+
+
+def _ensure_ambient_model():
+    """Lazy-load the cheap wake-gating model (base.en, <=2 threads, CPU int8)."""
+    global ambient_model, last_ambient_used
+    if AMBIENT_MODEL == model_name:
+        return None  # same model: share the full tier instance
+    if ambient_model is None:
+        t0 = time.monotonic()
+        ambient_model = WhisperModel(AMBIENT_MODEL, device="cpu", compute_type="int8", cpu_threads=AMBIENT_THREADS,
+                                     num_workers=1, download_root=ambient_root, local_files_only=ambient_local_only)
+        print(f"[awnix-stt] loaded ambient WhisperModel({AMBIENT_MODEL}, threads={AMBIENT_THREADS}, load_s={round(time.monotonic() - t0, 3)})", flush=True)
+    last_ambient_used = time.monotonic()
+    return ambient_model
 
 
 def _malloc_trim() -> None:
@@ -2246,11 +2352,21 @@ def _ensure_model():
 
 
 def _idle_evict_loop() -> None:
-    global model
+    global model, ambient_model
     if IDLE_UNLOAD_S <= 0:
         return
     while True:
         time.sleep(min(30.0, max(5.0, IDLE_UNLOAD_S / 4.0)))
+        if ambient_model is not None and (time.monotonic() - last_ambient_used) >= IDLE_UNLOAD_S:
+            if ambient_lock.acquire(blocking=False):
+                try:
+                    if ambient_model is not None and (time.monotonic() - last_ambient_used) >= IDLE_UNLOAD_S:
+                        ambient_model = None
+                        gc.collect()
+                        _malloc_trim()
+                        print(f"[awnix-stt] evicted idle ambient WhisperModel after {int(IDLE_UNLOAD_S)}s", flush=True)
+                finally:
+                    ambient_lock.release()
         if model is None:
             continue
         if (time.monotonic() - last_stt_used) < IDLE_UNLOAD_S:
@@ -2298,6 +2414,10 @@ AWZEAL_COOLDOWN_S = float(os.environ.get("AWNIX_AWZEAL_COOLDOWN_S", "30.0"))
 AWZEAL_TIMEOUT_S = float(os.environ.get("AWNIX_AWZEAL_TIMEOUT_S", "25.0"))
 AWZEAL_STT_OFFLOAD_MIN_BYTES = int(os.environ.get("AWNIX_STT_OFFLOAD_MIN_BYTES", "0"))  # try awzeal-core :10000 STT first for all clips
 AWZEAL_STT_TIMEOUT_S = float(os.environ.get("AWNIX_AWZEAL_STT_TIMEOUT_S", "8.0"))
+# A posture whose awzeal-d does not serve /v1/audio/transcriptions answers 404: that is not
+# "down for 30 s", it is "not there" -- stop asking for 10 minutes (and say so once).
+AWZEAL_STT_UNSUPPORTED_COOLDOWN_S = float(os.environ.get("AWNIX_AWZEAL_STT_UNSUPPORTED_COOLDOWN_S", "600.0"))
+_awzeal_stt_unsupported_logged = False
 _awzeal_down_until = 0.0
 _awzeal_stt_down_until = 0.0
 _awzeal_lock = threading.Lock()
@@ -2358,13 +2478,14 @@ def _post_awzeal_stt_chunk(chunk_bytes: bytes, prompt: str = "") -> str:
 
 def _transcribe_awzeal_cuda(audio_bytes: bytes, prompt: str = "") -> str:
     """Fast RTX 5090 CUDA Whisper offload for long clips (>12s) with 24s chunking; fail-soft to local CPU small.en."""
-    global _awzeal_stt_down_until
+    global _awzeal_stt_down_until, _awzeal_stt_unsupported_logged
     if not AWZEAL_URL or len(audio_bytes) < AWZEAL_STT_OFFLOAD_MIN_BYTES:
         return ""
     now = time.monotonic()
     with _awzeal_lock:
         if now < _awzeal_stt_down_until:
             return ""
+    cooldown = AWZEAL_COOLDOWN_S
     try:
         chunks = _split_wav_chunks(audio_bytes, max_chunk_s=24.0)
         parts: list[str] = []
@@ -2378,10 +2499,16 @@ def _transcribe_awzeal_cuda(audio_bytes: bytes, prompt: str = "") -> str:
             with _awzeal_lock:
                 _awzeal_stt_down_until = 0.0
             return joined
+    except urllib.error.HTTPError as exc:
+        if exc.code in (404, 405, 501):
+            cooldown = AWZEAL_STT_UNSUPPORTED_COOLDOWN_S
+            if not _awzeal_stt_unsupported_logged:
+                _awzeal_stt_unsupported_logged = True
+                print(f"[awnix-stt] awzeal {AWZEAL_URL} has no /v1/audio/transcriptions (HTTP {exc.code}); local CPU tiers for {int(cooldown)}s", flush=True)
     except Exception:
         pass
     with _awzeal_lock:
-        _awzeal_stt_down_until = time.monotonic() + AWZEAL_COOLDOWN_S
+        _awzeal_stt_down_until = time.monotonic() + cooldown
     return ""
 
 
@@ -2528,7 +2655,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.startswith("/health"):
-            self._send_json(200, {"ok": True, "model": model_name, "model_loaded": model is not None, "idle_unload_s": IDLE_UNLOAD_S, "device": stt_device, "compute_type": stt_compute, "threads": threads, "load_s": load_s, "warm_tts": tts_voice is not None, "awzeal_url": AWZEAL_URL, "awzeal_timeout_s": AWZEAL_TIMEOUT_S})
+            self._send_json(200, {"ok": True, "model": model_name, "model_loaded": model is not None, "idle_unload_s": IDLE_UNLOAD_S, "device": stt_device, "compute_type": stt_compute, "threads": threads, "load_s": load_s, "warm_tts": tts_voice is not None, "awzeal_url": AWZEAL_URL, "awzeal_timeout_s": AWZEAL_TIMEOUT_S,
+                                  "ambient_model": AMBIENT_MODEL, "ambient_threads": AMBIENT_THREADS, "ambient_loaded": ambient_model is not None, "stats": dict(stt_stats)})
             return
         self._send_json(404, {"error": "not found"})
 
@@ -2600,59 +2728,85 @@ class Handler(BaseHTTPRequestHandler):
         if not audio:
             self._send_json(400, {"error": "missing audio file"})
             return
+        tier = _resolve_tier(self.headers, self.path.partition("?")[2], _extract_multipart_field(ctype, body, "tier"))
+        verbose = _extract_multipart_field(ctype, body, "response_format").lower() == "verbose_json"
         t_req = time.monotonic()
+        if tier == "ambient":
+            rms = _pcm_rms(audio)
+            if 0.0 <= rms < AMBIENT_MIN_RMS:
+                stt_stats["ambient_gated"] += 1
+                self._send_json(200, {"text": "", "segments": [], "elapsed_ms": 0, "backend": "energy_gate", "tier": tier, "rms": round(rms, 1)})
+                return
         # Local RTX 5070 CUDA Whisper is ALWAYS primary when active (ZERO 5090 offload!).
         # Only consider 5090 offload if local CUDA is unavailable AND clip > 12s.
         if stt_device != "cuda":
             offloaded_txt = _transcribe_awzeal_cuda(audio, prompt=prompt)
             if offloaded_txt:
+                stt_stats["awzeal"] += 1
                 self._send_json(200, {
                     "text": offloaded_txt,
                     "elapsed_ms": int((time.monotonic() - t_req) * 1000),
                     "prompt_used": bool(prompt),
                     "backend": "awzeal_cuda_whisper",
                     "device": "remote_cuda",
+                    "tier": tier,
                 })
                 return
         tmp = None
+        seg_list = []
         try:
             with tempfile.NamedTemporaryFile(prefix="awnix-stt-", suffix=".wav", delete=False) as fh:
                 fh.write(audio)
                 tmp = fh.name
-            with lock:
-                mdl = _ensure_model()
-                try:
-                    segs, _ = mdl.transcribe(
-                        tmp,
-                        beam_size=1,
-                        vad_filter=True,
-                        vad_parameters={"min_silence_duration_ms": 900},
-                        initial_prompt=prompt or None,
-                    )
-                    text = " ".join(s.text.strip() for s in segs).strip()
-                except Exception as _stt_exc:
-                    if stt_device == "cuda" and any(k in str(_stt_exc).lower() for k in ("cuda", "out of memory", "cudnn", "cublas", "launch")):
-                        print(f"[awnix-stt] CUDA transcribe failed ({_stt_exc}); hot-switching permanently to CPU int8", flush=True)
-                        model = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=threads, download_root=model_root, local_files_only=local_only)
-                        stt_device = "cpu"
-                        stt_compute = "int8"
-                        segs, _ = model.transcribe(
-                            tmp,
-                            beam_size=1,
-                            vad_filter=True,
-                            vad_parameters={"min_silence_duration_ms": 900},
-                            initial_prompt=prompt or None,
-                        )
-                        text = " ".join(s.text.strip() for s in segs).strip()
-                    else:
-                        raise
-            self._send_json(200, {
+            kw = _transcribe_kwargs(tier, prompt)
+            amb = None
+            if tier == "ambient":
+                with ambient_lock:
+                    amb = _ensure_ambient_model()
+                    if amb is not None:
+                        segs, _ = amb.transcribe(tmp, **kw)
+                        seg_list = list(segs)
+                        text = " ".join(s.text.strip() for s in seg_list).strip()
+                stt_stats["ambient"] += 1
+            if amb is None:
+                if tier != "ambient":
+                    stt_stats["full"] += 1
+                with lock:
+                    mdl = _ensure_model()
+                    try:
+                        segs, _ = mdl.transcribe(tmp, **kw)
+                        seg_list = list(segs)
+                        text = " ".join(s.text.strip() for s in seg_list).strip()
+                    except Exception as _stt_exc:
+                        if stt_device == "cuda" and any(k in str(_stt_exc).lower() for k in ("cuda", "out of memory", "cudnn", "cublas", "launch")):
+                            print(f"[awnix-stt] CUDA transcribe failed ({_stt_exc}); hot-switching permanently to CPU int8", flush=True)
+                            model = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=threads, download_root=model_root, local_files_only=local_only)
+                            stt_device = "cpu"
+                            stt_compute = "int8"
+                            segs, _ = model.transcribe(tmp, **kw)
+                            seg_list = list(segs)
+                            text = " ".join(s.text.strip() for s in seg_list).strip()
+                        else:
+                            raise
+            out = {
                 "text": text,
                 "elapsed_ms": int((time.monotonic() - t_req) * 1000),
                 "prompt_used": bool(prompt),
-                "backend": "local_cuda_whisper" if stt_device == "cuda" else "local_whisper_cpu",
-                "device": stt_device,
-            })
+                "backend": "local_cuda_whisper" if (stt_device == "cuda" and amb is None) else "local_whisper_cpu",
+                "device": stt_device if amb is None else "cpu",
+                "tier": tier,
+                "model": AMBIENT_MODEL if amb is not None else model_name,
+            }
+            if verbose:
+                # OpenAI verbose_json: callers (awnix-fairy-voice) drop low-confidence clips on these.
+                out["segments"] = [{
+                    "start": round(float(getattr(s, "start", 0.0) or 0.0), 2),
+                    "end": round(float(getattr(s, "end", 0.0) or 0.0), 2),
+                    "text": str(getattr(s, "text", "") or "").strip(),
+                    "avg_logprob": float(getattr(s, "avg_logprob", 0.0) or 0.0),
+                    "no_speech_prob": float(getattr(s, "no_speech_prob", 0.0) or 0.0),
+                } for s in seg_list]
+            self._send_json(200, out)
         except Exception as exc:
             self._send_json(500, {"error": str(exc)})
         finally:

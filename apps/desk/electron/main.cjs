@@ -9416,6 +9416,11 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
             try { void ses.clearCache(); } catch { /* best effort */ }
           }
         },
+        // CPU runaway: a renderer hot for a minute with none of its tabs on screen
+        // (tab-discard.cjs pickCpuActions) -- hidden tabs discarded, protected ones frozen.
+        cpuReclaim: (hot) => {
+          try { return browserWindow.relieveBusyRenderers(hot.map((h) => h.pid)); } catch { return null; }
+        },
         notify: (body) => {
           try { if (Notification.isSupported()) new Notification({ title: PRODUCT_NAME, body }).show(); } catch { /* no toast */ }
         },
@@ -11233,7 +11238,20 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
           processes: list.length,
           // Per-process detail: the watchdog's numbers, by pid and type. A utility
           // process (the avatar-library seed) is visible here as its own row.
-          list: list.map((m) => ({ pid: m.pid, type: m.type, mb: mb(m) })),
+          // Which tab a renderer paints, and its cumulative CPU seconds: "which tab is burning
+          // CPU" is answerable from /health without CDP (2026-12-22 awnix0 hidden-tab runaway).
+          list: (() => {
+            let byPid = new Map();
+            try { for (const r of browserWindow.tabRenderers()) if (!byPid.has(r.pid)) byPid.set(r.pid, r); } catch { byPid = new Map(); }
+            return list.map((m) => {
+              const row = { pid: m.pid, type: m.type, mb: mb(m) };
+              const cpuS = m.cpu && Number(m.cpu.cumulativeCPUUsage);
+              if (Number.isFinite(cpuS)) row.cpuS = Math.round(cpuS);
+              const tab = byPid.get(m.pid);
+              if (tab) Object.assign(row, { tab: tab.id, url: tab.url, active: tab.active, frozen: tab.frozen });
+              return row;
+            });
+          })(),
           at: Date.now(),
         };
       },

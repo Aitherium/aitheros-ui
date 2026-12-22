@@ -224,3 +224,26 @@ test("the watchdog wiring starts the GPU guard too", () => {
   assert.equal(verdict.kill, true);
   w.stop();
 });
+
+// CPU guard (awnix0 2026-12-22): hot renderers are handed to the browser once per streak.
+test("createCpuGuard hands sustained hot renderers to act() and restarts their streak", () => {
+  const wd = require("./resource-watchdog.cjs");
+  const { createCpuTracker, CPU_BUSY_SAMPLES } = require("./tab-discard.cjs");
+  let t = 0;
+  let cpu = 0;
+  const calls = [];
+  const logs = [];
+  const guard = wd.createCpuGuard({
+    sample: () => [{ pid: 42, type: "Tab", cpu: { cumulativeCPUUsage: cpu } }],
+    act: (hot) => { calls.push(hot.map((h) => h.pid)); return { discard: [9], freeze: [] }; },
+    log: (l) => logs.push(l),
+    tracker: createCpuTracker({ now: () => t }),
+  });
+  guard.tick();
+  for (let i = 0; i < CPU_BUSY_SAMPLES; i += 1) { t += 15_000; cpu += 15 * 1.5; guard.tick(); }
+  assert.deepEqual(calls, [[42]]);
+  assert.match(logs.join("\n"), /cpu-guard: hot renderer\(s\) 42@\d+% -- discarded 1, froze 0/);
+  t += 15_000; cpu += 15 * 1.5; guard.tick();
+  assert.equal(calls.length, 1, "not handed over again on the very next sample");
+  assert.deepEqual(wd.createCpuGuard({ sample: () => [], act: null }).tick(), { hot: [], acted: null });
+});

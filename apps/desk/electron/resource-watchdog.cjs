@@ -22,6 +22,7 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
+const { createCpuTracker } = require("./tab-discard.cjs");
 
 const BUDGETS = Object.freeze({
   customer: Object.freeze({ mainSoftMb: 350, mainHardMb: 1500, totalSoftMb: 900, totalHardMb: 3000 }),
@@ -299,7 +300,7 @@ function relaunchAfterCooldown({ execPath = process.execPath, args = process.arg
 
 /** Electron wiring for the memory guard. */
 function startResourceWatchdog({ app, posture, reclaim, notify = () => {}, log = (l) => console.log(`[desk] watchdog: ${l}`),
-  intervalMs = SAMPLE_MS, hold = () => false }) {
+  intervalMs = SAMPLE_MS, hold = () => false, cpuReclaim = null }) {
   const budget = posture && posture.customer ? BUDGETS.customer : BUDGETS.owner;
   const restarts = restartLog(path.join(app.getPath("userData"), "self-restarts.json"));
   const dog = createWatchdog({
@@ -340,12 +341,41 @@ function startResourceWatchdog({ app, posture, reclaim, notify = () => {}, log =
     try { gpu.tick(); } catch (error) { log(`gpu-guard failed: ${error?.message || error}`); }
   }, GPU_SAMPLE_MS);
   if (typeof gpuTimer.unref === "function") gpuTimer.unref();
+  // CPU guard: memory was the only thing watched, so a hidden tab could burn 140 % CPU for
+  // 40 minutes while the log said "soft: reclaiming" (awnix0, 2026-12-22).
+  const cpu = createCpuGuard({ sample: () => app.getAppMetrics(), act: cpuReclaim, log });
+  const cpuTimer = cpuReclaim ? setInterval(() => {
+    try { cpu.tick(); } catch (error) { log(`cpu-guard failed: ${error?.message || error}`); }
+  }, intervalMs) : null;
+  if (cpuTimer && typeof cpuTimer.unref === "function") cpuTimer.unref();
   return {
     budget,
     tick: dog.tick,
     gpuTick: gpu.tick,
-    stop: () => { clearInterval(timer); clearInterval(gpuTimer); },
+    cpuTick: cpu.tick,
+    stop: () => { clearInterval(timer); clearInterval(gpuTimer); if (cpuTimer) clearInterval(cpuTimer); },
   };
+}
+
+/**
+ * Renderers hot for CPU_BUSY_SAMPLES samples in a row (tab-discard createCpuTracker) are
+ * handed to `act(hot)` -- the browser decides which of their tabs are hidden and safe to
+ * discard or freeze. Each hot renderer's streak restarts after it is handed over.
+ */
+function createCpuGuard({ sample, act, log = () => {}, tracker = createCpuTracker() }) {
+  function tick() {
+    if (typeof act !== "function") return { hot: [], acted: null };
+    const hot = tracker.tick(sample());
+    if (!hot.length) return { hot, acted: null };
+    let acted = null;
+    try { acted = act(hot); } catch (error) { log(`cpu-guard: act failed: ${error?.message || error}`); }
+    for (const h of hot) tracker.reset(h.pid);
+    const n = acted ? (acted.discard || []).length + (acted.freeze || []).length : 0;
+    log(`cpu-guard: hot renderer(s) ${hot.map((h) => `${h.pid}@${h.pct}%`).join(", ")}`
+      + (n ? ` -- discarded ${(acted.discard || []).length}, froze ${(acted.freeze || []).length} hidden tab(s)` : " -- nothing hidden to relieve"));
+    return { hot, acted };
+  }
+  return { tick };
 }
 
 /** Electron wiring for the hang guard: a utility process that outlives a stuck main thread. */
@@ -368,6 +398,6 @@ function startHangWatchdog({ utilityProcess, log = (l) => console.log(`[desk] ha
 module.exports = {
   BUDGETS, COOLDOWN_RELAUNCH_MS, GPU_LIMIT_MB, GPU_MAX_KILLS_PER_HOUR, HANG_TIMEOUT_MS, MAX_RESTARTS_PER_HOUR,
   RUNAWAY_MB, RUNAWAY_FLOOR_MB, SAMPLE_MS,
-  assess, createGpuGuard, delayedRelaunchSpec, winQuoteArg, relaunchAfterCooldown, createWatchdog, gpuProcess, gpuVerdict, hangVerdict, restartLog,
+  assess, createCpuGuard, createGpuGuard, delayedRelaunchSpec, winQuoteArg, relaunchAfterCooldown, createWatchdog, gpuProcess, gpuVerdict, hangVerdict, restartLog,
   startHangWatchdog, startResourceWatchdog,
 };
