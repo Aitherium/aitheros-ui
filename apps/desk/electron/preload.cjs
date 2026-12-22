@@ -131,6 +131,22 @@ contextBridge.exposeInMainWorld("deskBridge", {
     board: () => ipcRenderer.invoke("desk:atlas-board"),
     digest: () => ipcRenderer.invoke("desk:atlas-digest"),
   },
+  // Local XR & Hand-Cam daemon (xr-client.cjs -> http://127.0.0.1:9455).
+  // Every verb answers {ok:true, ...} or {ok:false, error} -- never a throw.
+  xr: {
+    snapshot: () => ipcRenderer.invoke("desk:xr-snapshot"),
+    camToggle: (args) => ipcRenderer.invoke("desk:xr-cam-toggle", args && typeof args === "object" ? args : {}),
+    camConfig: (args) => ipcRenderer.invoke("desk:xr-cam-config", args && typeof args === "object" ? args : {}),
+    displayMode: (mode) => ipcRenderer.invoke("desk:xr-display-mode", String(mode || "apply")),
+    gesture: (action, extra) =>
+      ipcRenderer.invoke("desk:xr-gesture", String(action || ""), extra && typeof extra === "object" ? extra : {}),
+    macro: (id) => ipcRenderer.invoke("desk:xr-macro", String(id || "")),
+    whisper: (text, extra) =>
+      ipcRenderer.invoke("desk:xr-whisper", String(text || ""), extra && typeof extra === "object" ? extra : {}),
+    glance: (prompt) => ipcRenderer.invoke("desk:xr-glance", String(prompt || "")),
+    pairInfo: () => ipcRenderer.invoke("desk:xr-pair-info"),
+    adbBridge: (serial) => ipcRenderer.invoke("desk:xr-adb-bridge", String(serial || "")),
+  },
   // Push-to-talk (2026-08-29): renderer captures the mic, main writes the wav
   // to a temp file and runs it through the gateway's transcribe_audio tool.
   // Returns the transcript text, or an error string starting with "ERROR:".

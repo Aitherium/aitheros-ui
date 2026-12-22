@@ -7340,16 +7340,126 @@ def mic_pill_payload() -> Dict[str, str]:
     }
 
 
+def _xr_hub_token() -> str:
+    for cand in (
+        Path.home() / ".config" / "awxr" / "xr-token",
+        Path.home() / ".config" / "awnix" / "xr-token",
+    ):
+        if cand.is_file():
+            try:
+                tok = cand.read_text(encoding="utf-8", errors="ignore").strip()
+                if tok:
+                    return tok
+            except OSError:
+                pass
+    return ""
+
+
+def _xr_hub_request(
+    path: str,
+    body: Optional[Dict[str, Any]] = None,
+    *,
+    timeout: float = 0.25,
+) -> Optional[Dict[str, Any]]:
+    """Fail-soft loopback HTTP client for local awxr/awnix-xr daemon (:9455)."""
+    import urllib.request as _ureq
+    url = f"http://127.0.0.1:9455{path}"
+    headers = {"Content-Type": "application/json"}
+    tok = _xr_hub_token()
+    if tok:
+        headers["X-Aither-XR-Token"] = tok
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = _ureq.Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
+    try:
+        with _ureq.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(131072).decode("utf-8", errors="replace")
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def _xr_read_live_state(timeout: float = 0.16) -> Dict[str, Any]:
+    """Read compact XR + Hand-Cam status from local :9455 (fail-soft when offline)."""
+    health = _xr_hub_request("/health", None, timeout=timeout)
+    if not health or not health.get("ok"):
+        return {
+            "online": False,
+            "glasses_mode": False,
+            "cam_running": False,
+            "cam_device": "/dev/video0",
+            "cam_pose": "idle",
+            "cam_fps": 0.0,
+            "cam_mirror": True,
+            "cameras": [],
+            "native_vision_ready": False,
+            "phone_cam_cmd": (
+                "scrcpy --video-source=camera --camera-facing=front "
+                "--camera-size=640x480 --camera-fps=60 --no-audio --v4l2-sink=/dev/video2"
+            ),
+            "xreal_connected": False,
+        }
+    cam = _xr_hub_request("/api/xr/cam", None, timeout=timeout) or {}
+    st = _xr_hub_request("/api/xr/status", None, timeout=timeout) or {}
+    hw = st.get("hardware") if isinstance(st.get("hardware"), dict) else {}
+    return {
+        "online": True,
+        "glasses_mode": bool(health.get("glasses_mode", False)),
+        "cam_running": bool(cam.get("running", False)),
+        "cam_device": str(cam.get("device") or "/dev/video0"),
+        "cam_pose": str(cam.get("pose") or "idle"),
+        "cam_fps": float(cam.get("fps") or 0.0),
+        "cam_mirror": bool(cam.get("mirror_x", True)),
+        "cam_last_action": str(cam.get("last_action") or ""),
+        "cam_last_error": str(cam.get("last_error") or ""),
+        "cameras": list(cam.get("cameras") or []),
+        "native_vision_ready": bool(cam.get("native_vision_ready", False)),
+        "phone_cam_cmd": str(
+            cam.get("phone_cam_cmd")
+            or "scrcpy --video-source=camera --camera-facing=front --camera-size=640x480 --camera-fps=60 --no-audio --v4l2-sink=/dev/video2"
+        ),
+        "xreal_connected": bool(hw.get("connected", False)),
+    }
+
+
+def _xr_cam_toggle(device: Optional[str] = None) -> Dict[str, Any]:
+    body: Dict[str, Any] = {}
+    if device:
+        body["device"] = device
+    res = _xr_hub_request("/api/xr/cam/toggle", body, timeout=2.5)
+    subprocess.Popen(["pkill", "-RTMIN+10", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return res or {"ok": False, "error": "awxr daemon offline on :9455"}
+
+
+def _xr_glass_toggle() -> Dict[str, Any]:
+    health = _xr_hub_request("/health", None, timeout=0.4) or {}
+    want = "restore" if health.get("glasses_mode") else "apply"
+    res = _xr_hub_request("/api/xr/display", {"mode": want}, timeout=2.5)
+    subprocess.Popen(["pkill", "-RTMIN+10", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return res or {"ok": False, "error": "awxr daemon offline on :9455"}
+
+
 def trio_pill_payload() -> Dict[str, str]:
-    """Unified Senses & Audio Trio pill: Eye + Mic + Speaker % in one compact bar widget."""
+    """Unified Senses & Audio Trio pill: Eye (+ Hand/XR badge) + Mic + Speaker % in one compact bar widget."""
     out_vol, out_muted = _wpctl_vol("@DEFAULT_AUDIO_SINK@")
     _, mic_muted = _wpctl_vol("@DEFAULT_AUDIO_SOURCE@")
     fairy_on = _read_fairy_alerts_enabled()
     dictating = _is_dictate_running()
     vcfg = _read_vision_config()
     vlvl = _vision_level_of(vcfg)
+    xr = _xr_read_live_state(timeout=0.14)
+    cam_live = bool(xr.get("cam_running"))
+    glass_on = bool(xr.get("glasses_mode"))
 
     eye_icon = "󰈉" if vlvl == "off" else "󰈈"
+    xr_badge = ""
+    if cam_live and glass_on:
+        xr_badge = " ✋🥽"
+    elif cam_live:
+        xr_badge = " ✋"
+    elif glass_on:
+        xr_badge = " 🥽"
+
     if mic_muted:
         mic_icon = ""
     elif dictating:
@@ -7362,6 +7472,8 @@ def trio_pill_payload() -> Dict[str, str]:
 
     if mic_muted or out_muted:
         cls = "muted"
+    elif cam_live or glass_on:
+        cls = "full"
     elif not fairy_on:
         cls = "dnd"
     elif vlvl in ("full", "screen", "camera"):
@@ -7372,12 +7484,18 @@ def trio_pill_payload() -> Dict[str, str]:
     vis_lbl = {"off": "OFF", "ondemand": "On-Demand", "screen": "Screen", "camera": "Camera", "full": "Cam+Screen"}.get(vlvl, vlvl)
     mic_lbl = "MUTED" if mic_muted else ("Dictating" if dictating else ("Aither DND" if not fairy_on else "LIVE"))
     spk_lbl = "MUTED" if out_muted else f"{out_vol}%"
+    cam_lbl = (
+        f"LIVE ({xr.get('cam_device')} · {xr.get('cam_pose')})"
+        if cam_live
+        else ("Ready" if xr.get("online") else "Offline")
+    )
+    xr_lbl = "OLED Glass ON" if glass_on else ("XREAL Connected" if xr.get("xreal_connected") else "Standby")
     return {
-        "text": f"{eye_icon}  {mic_icon}  {spk_txt}",
+        "text": f"{eye_icon}{xr_badge}  {mic_icon}  {spk_txt}",
         "class": cls,
         "tooltip": _pango_escape(
-            f"Senses & Audio Trio · Vision: {vis_lbl} · Mic: {mic_lbl} · Volume: {spk_lbl}\n"
-            "Left: Omni Trio Menu | Right: Mute Mic | Middle: Mute Volume | Scroll: Volume ±5%"
+            f"Senses & Audio Trio · Vision: {vis_lbl} · Hand Cam: {cam_lbl} · XR: {xr_lbl} · Mic: {mic_lbl} · Volume: {spk_lbl}\n"
+            "Left: Omni Trio Menu (Audio · Mic · Vision · XR & Hands) | Right: Mute Mic | Middle: Mute Volume | Scroll: Volume ±5%"
         ),
     }
 
@@ -9105,10 +9223,10 @@ def _run_topbar_pulldown(kind: str) -> int:
             thdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             thdr_l = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
             thdr_l.set_hexpand(True)
-            tkick = Gtk.Label(label=f"◈ {kicker_brand} // AUDIO · MIC · VISION")
+            tkick = Gtk.Label(label=f"◈ {kicker_brand} // AUDIO · MIC · VISION · XR")
             tkick.add_css_class("pd-kicker")
             tkick.set_xalign(0.0)
-            ttitle = Gtk.Label(label="Senses & Audio")
+            ttitle = Gtk.Label(label="Senses, Audio & XR")
             ttitle.add_css_class("pd-title")
             ttitle.set_xalign(0.0)
             thdr_l.append(tkick)
@@ -9124,7 +9242,9 @@ def _run_topbar_pulldown(kind: str) -> int:
             thdr.append(thdr_r)
             card.append(thdr)
 
-            # Always-visible 3-button Quick-Kill / Mute strip (Speaker | Mic | Vision)
+            xr_init = _xr_read_live_state(timeout=0.25)
+
+            # Always-visible 4-button Quick-Kill strip (Speaker | Mic | Vision | Hand Cam)
             qrow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
             qrow.set_homogeneous(True)
 
@@ -9134,6 +9254,8 @@ def _run_topbar_pulldown(kind: str) -> int:
             q_mic.add_css_class("primary-pill" if mic_muted else "user-action-btn")
             q_vis = Gtk.Button(label="Vis Off" if cur_lvl == "off" else "Vis On")
             q_vis.add_css_class("primary-pill" if cur_lvl != "off" else "user-action-btn")
+            q_xr = Gtk.Button(label="✋ LIVE" if xr_init.get("cam_running") else "✋ Hands")
+            q_xr.add_css_class("primary-pill" if xr_init.get("cam_running") else "user-action-btn")
 
             def _q_toggle_spk(_b):
                 subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -9161,15 +9283,28 @@ def _run_topbar_pulldown(kind: str) -> int:
                 q_vis.remove_css_class("user-action-btn" if nl != "off" else "primary-pill")
                 _refresh_trio_header()
 
+            xr_refresh_cbs: List[Any] = []
+            def _q_toggle_xr(_b):
+                res = _xr_cam_toggle()
+                running_now = bool(res.get("running", False))
+                q_xr.set_label("✋ LIVE" if running_now else "✋ Hands")
+                q_xr.add_css_class("primary-pill" if running_now else "user-action-btn")
+                q_xr.remove_css_class("user-action-btn" if running_now else "primary-pill")
+                for cb in xr_refresh_cbs:
+                    cb()
+                _refresh_trio_header()
+
             q_spk.connect("clicked", _q_toggle_spk)
             q_mic.connect("clicked", _q_toggle_mic)
             q_vis.connect("clicked", _q_toggle_vis)
+            q_xr.connect("clicked", _q_toggle_xr)
             qrow.append(q_spk)
             qrow.append(q_mic)
             qrow.append(q_vis)
+            qrow.append(q_xr)
             card.append(qrow)
 
-            # 3-Tab Recessed Segmented Switcher: Audio | Mic & Voice | Vision
+            # 4-Tab Recessed Segmented Switcher: Audio | Mic & Voice | Vision | XR & Hands
             tab_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
             tab_row.set_homogeneous(True)
             tab_row.add_css_class("omni-seg")
@@ -9190,7 +9325,7 @@ def _run_topbar_pulldown(kind: str) -> int:
                         b.remove_css_class("omni-seg-active")
                         b.add_css_class("omni-seg-btn")
 
-            for tid, tlbl in (("audio", "Audio"), ("mic", "Mic & Voice"), ("vision", "Vision")):
+            for tid, tlbl in (("audio", "Audio"), ("mic", "Mic & Voice"), ("vision", "Vision"), ("xr", "XR & Hands")):
                 tb = Gtk.Button(label=tlbl)
                 tb.add_css_class("omni-seg-active" if tid == trio_init_tab else "omni-seg-btn")
                 tb.connect("clicked", lambda *_, _t=tid: _select_trio_tab(_t))
@@ -9466,7 +9601,178 @@ def _run_topbar_pulldown(kind: str) -> int:
             p_vis.append(crow_t)
             stack.add_named(p_vis, "vision")
 
-            stack.set_visible_child_name(trio_init_tab if trio_init_tab in ("audio", "mic", "vision") else "audio")
+            # --- TAB 4: XR & HANDS (Webcam / Phone-Cam Gestures + XREAL OLED Glass + Companion) ---
+            p_xr = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
+            xr_status_lbl = Gtk.Label()
+            xr_status_lbl.set_xalign(0.0)
+            xr_status_lbl.set_wrap(True)
+            xr_status_lbl.set_max_width_chars(44)
+            p_xr.append(xr_status_lbl)
+
+            _tab_sub(p_xr, "WEBCAM & PHONE-CAM HAND GESTURES")
+            xr_cam_btn = Gtk.Button()
+            xr_glass_btn = Gtk.Button()
+            xr_mirror_btn = Gtk.Button()
+            cam_dev_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+
+            def _refresh_xr_tab():
+                st = _xr_read_live_state(timeout=0.35)
+                if not st.get("online"):
+                    xr_status_lbl.set_markup(
+                        "<span foreground='#FB7185' size='small'><b>● awxr :9455 offline</b> — run <tt>systemctl --user start awnix-xr</tt></span>"
+                    )
+                else:
+                    c_txt = (
+                        f"Hand Cam LIVE ({st['cam_device']} · {st['cam_fps']:.0f} fps · {st['cam_pose']})"
+                        if st["cam_running"]
+                        else "Hand Cam OFF · Camera LED off"
+                    )
+                    g_txt = "OLED Glass ON" if st["glasses_mode"] else ("XREAL Connected" if st["xreal_connected"] else "Glasses Standby")
+                    xr_status_lbl.set_markup(
+                        f"<span foreground='#00E5FF' size='small'><b>● awxr :9455</b></span> "
+                        f"<span foreground='#94A3B8' size='x-small'>· {GLib.markup_escape_text(c_txt)} · {GLib.markup_escape_text(g_txt)}</span>"
+                    )
+                if st.get("cam_last_error"):
+                    xr_status_lbl.set_markup(
+                        f"<span foreground='#FBBF24' size='x-small'>⚠ {GLib.markup_escape_text(st['cam_last_error'][:110])}</span>"
+                    )
+
+                run_now = bool(st.get("cam_running"))
+                xr_cam_btn.set_label(
+                    f"✋ Hand Cam LIVE ({st.get('cam_device')}) — Click to Stop"
+                    if run_now
+                    else f"✋ Start Hand Cam ({st.get('cam_device')}) · CPU 0 VRAM"
+                )
+                xr_cam_btn.add_css_class("primary-pill" if run_now else "user-action-btn")
+                xr_cam_btn.remove_css_class("user-action-btn" if run_now else "primary-pill")
+                q_xr.set_label("✋ LIVE" if run_now else "✋ Hands")
+                q_xr.add_css_class("primary-pill" if run_now else "user-action-btn")
+                q_xr.remove_css_class("user-action-btn" if run_now else "primary-pill")
+
+                gl_now = bool(st.get("glasses_mode"))
+                xr_glass_btn.set_label("🥽 OLED Glass: ON (#000000)" if gl_now else "🥽 OLED Glass: OFF")
+                xr_glass_btn.add_css_class("primary-pill" if gl_now else "user-action-btn")
+                xr_glass_btn.remove_css_class("user-action-btn" if gl_now else "primary-pill")
+
+                mir_now = bool(st.get("cam_mirror", True))
+                xr_mirror_btn.set_label("⇄ Mirror: ON" if mir_now else "⇄ Mirror: OFF")
+                xr_mirror_btn.add_css_class("primary-pill" if mir_now else "user-action-btn")
+                xr_mirror_btn.remove_css_class("user-action-btn" if mir_now else "primary-pill")
+
+                child = cam_dev_box.get_first_child()
+                while child is not None:
+                    nxt = child.get_next_sibling()
+                    cam_dev_box.remove(child)
+                    child = nxt
+                cams = st.get("cameras") or []
+                cur_dev = str(st.get("cam_device") or "/dev/video0")
+                for cam_info in cams[:4]:
+                    cdev = str(cam_info.get("device") or "")
+                    cname = str(cam_info.get("name") or cdev)[:34]
+                    is_sel = cdev == cur_dev
+                    db = Gtk.Button(label=f"{'● ' if is_sel else '○ '}{cdev} — {cname}")
+                    db.add_css_class("primary-pill" if is_sel else "user-action-btn")
+                    def _pick_dev(_b, _d=cdev):
+                        _xr_hub_request("/api/xr/cam/config", {"device": _d}, timeout=1.5)
+                        _refresh_xr_tab()
+                    db.connect("clicked", _pick_dev)
+                    cam_dev_box.append(db)
+
+            xr_refresh_cbs.append(_refresh_xr_tab)
+
+            def _on_xr_cam_click(_b):
+                _xr_cam_toggle()
+                _refresh_xr_tab()
+
+            def _on_xr_glass_click(_b):
+                _xr_glass_toggle()
+                _refresh_xr_tab()
+
+            def _on_xr_mirror_click(_b):
+                cur_m = bool(_xr_read_live_state(timeout=0.3).get("cam_mirror", True))
+                _xr_hub_request("/api/xr/cam/config", {"mirror_x": not cur_m}, timeout=1.5)
+                _refresh_xr_tab()
+
+            xr_cam_btn.connect("clicked", _on_xr_cam_click)
+            xr_glass_btn.connect("clicked", _on_xr_glass_click)
+            xr_mirror_btn.connect("clicked", _on_xr_mirror_click)
+            p_xr.append(xr_cam_btn)
+
+            xr_tog_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            xr_tog_row.set_homogeneous(True)
+            xr_tog_row.append(xr_glass_btn)
+            xr_tog_row.append(xr_mirror_btn)
+            p_xr.append(xr_tog_row)
+
+            _tab_sub(p_xr, "CAMERA SOURCE (WEBCAM / PHONE CAM)")
+            p_xr.append(cam_dev_box)
+
+            phone_cmd_btn = Gtk.Button(label="📱 Copy Phone-Cam USB V4L2 Command (scrcpy)")
+            phone_cmd_btn.add_css_class("user-action-btn")
+            def _copy_phone_cmd(_b):
+                cmd_s = _xr_read_live_state(timeout=0.3).get("phone_cam_cmd", "")
+                if cmd_s:
+                    subprocess.run(["wl-copy"], input=cmd_s, text=True, stderr=subprocess.DEVNULL)
+                    xr_status_lbl.set_markup("<span foreground='#34D399' size='x-small'>✓ Copied Phone-Cam scrcpy V4L2 command to clipboard</span>")
+            phone_cmd_btn.connect("clicked", _copy_phone_cmd)
+            p_xr.append(phone_cmd_btn)
+
+            _tab_sub(p_xr, "XREAL GLASSES & SPATIAL HUD")
+            xrow1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            xrow1.set_homogeneous(True)
+            b_hud = Gtk.Button(label="Spatial HUD (:9455)")
+            b_hud.add_css_class("primary-pill")
+            b_hud.connect("clicked", lambda *_: (_launch(f"{_lbin('awnix-open-app')} http://127.0.0.1:9455/"), a.quit()))
+            b_uprize = Gtk.Button(label="UprizeOS XR (?xr=1)")
+            b_uprize.add_css_class("user-action-btn")
+            b_uprize.connect("clicked", lambda *_: (_launch(f"{_lbin('awnix-open-app')} https://uprize.aitherium.com/?xr=1"), a.quit()))
+            xrow1.append(b_hud)
+            xrow1.append(b_uprize)
+            p_xr.append(xrow1)
+
+            xrow2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            xrow2.set_homogeneous(True)
+            b_pair = Gtk.Button(label="Copy Pair URI")
+            b_pair.add_css_class("user-action-btn")
+            def _copy_pair(_b):
+                info = _xr_hub_request("/api/xr/pair", None, timeout=0.6) or {}
+                uri = str(info.get("pair_uri") or "")
+                if uri:
+                    subprocess.run(["wl-copy"], input=uri, text=True, stderr=subprocess.DEVNULL)
+                    xr_status_lbl.set_markup("<span foreground='#34D399' size='x-small'>✓ Copied aither://xr pairing URI to clipboard</span>")
+            b_pair.connect("clicked", _copy_pair)
+
+            b_adb = Gtk.Button(label="USB-C Bridge Puck")
+            b_adb.add_css_class("user-action-btn")
+            def _run_adb_bridge(_b):
+                r = _xr_hub_request("/api/xr/adb-bridge", {}, timeout=6.0) or {}
+                ok_s = "✓ ADB reverse :9455 active" if r.get("ok") else f"✕ {str(r.get('error') or 'No ADB puck detected')[:65]}"
+                col = "#34D399" if r.get("ok") else "#FB7185"
+                xr_status_lbl.set_markup(f"<span foreground='{col}' size='x-small'>{GLib.markup_escape_text(ok_s)}</span>")
+            b_adb.connect("clicked", _run_adb_bridge)
+
+            b_vmon = Gtk.Button(label="+ Virtual XR")
+            b_vmon.add_css_class("user-action-btn")
+            b_vmon.connect("clicked", lambda *_: (_xr_hub_request("/api/xr/display", {"mode": "virtual-add"}, timeout=2.0), _refresh_xr_tab()))
+            xrow2.append(b_pair)
+            xrow2.append(b_adb)
+            xrow2.append(b_vmon)
+            p_xr.append(xrow2)
+
+            cheat = Gtk.Label()
+            cheat.set_xalign(0.0)
+            cheat.set_wrap(True)
+            cheat.set_max_width_chars(46)
+            cheat.set_markup(
+                "<span foreground='#64748B' size='x-small'>"
+                "☝ Point Move · 🤏 Pinch Click/Drag · Mid R-Click · ✌ Peace Scroll · "
+                "✋ Flick WS/Max · 💍 Ring Rune · ✊ Fist Strat · 🤙 Shaka Voice</span>"
+            )
+            p_xr.append(cheat)
+            _refresh_xr_tab()
+            stack.add_named(p_xr, "xr")
+
+            stack.set_visible_child_name(trio_init_tab if trio_init_tab in ("audio", "mic", "vision", "xr") else "audio")
             card.append(stack)
 
         elif kind == "audio":
@@ -10949,6 +11255,15 @@ def main(argv: List[str]) -> int:
         return 0
     if cmd == "vision-toggle-off":
         return _vision_toggle_off()
+    if cmd == "xr-cam-toggle":
+        dev = argv[2] if len(argv) > 2 else None
+        res = _xr_cam_toggle(device=dev)
+        print(json.dumps(res))
+        return 0 if res.get("ok") else 1
+    if cmd == "xr-glass-toggle":
+        res = _xr_glass_toggle()
+        print(json.dumps(res))
+        return 0 if res.get("ok") else 1
     if cmd == "vision-look":
         prompt = " ".join(argv[2:]).strip() or "Briefly describe what you see right now."
         res = _vision_look(prompt=prompt)
