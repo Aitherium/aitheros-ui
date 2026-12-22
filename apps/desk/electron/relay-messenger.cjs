@@ -223,7 +223,7 @@ function httpJson(method, fullUrl, { body = null, headers = {}, timeoutMs = 4000
       res.on("data", (c) => chunks.push(c));
       res.on("end", () => {
         const text = Buffer.concat(chunks).toString("utf8");
-        let data = {};
+        let data;
         try {
           data = text.trim() ? JSON.parse(text) : {};
         } catch {
