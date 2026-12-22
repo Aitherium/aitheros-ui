@@ -400,11 +400,13 @@ def test_p06_gestures_2f_3f_4f_contracts_and_zero_polling(monkeypatch: pytest.Mo
     assert pr.end(1.60, 0.0) is True
     assert any(c == {"cmd": "snap", "pos": "max"} for c in stage_cmds)
 
-    # 4F Swipe Down toggles Stage Manager via awnix-stage
+    # 4F Swipe Up / Down cycles Stage Manager apps forward / backward (never toggles Stage Manager off!)
     stage_cmds.clear()
     with mock.patch.object(g, "_is_super_held", return_value=False):
+        g.trigger_swipe(4, 5.0, -160.0)
         g.trigger_swipe(4, 5.0, 160.0)
-    assert {"cmd": "toggle"} in stage_cmds
+    assert stage_cmds == [{"cmd": "next"}, {"cmd": "prev"}]
+    assert {"cmd": "toggle"} not in stage_cmds
 
     # Horizontal 3F parallel swipe NEVER latches MultiTouchPinchTracker
     batches.clear()

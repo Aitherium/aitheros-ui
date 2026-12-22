@@ -322,6 +322,8 @@ def test_awnix_win_zorder_cli_cycles_without_pingpong_and_stage_pairs_cycle(tmp_
 
     # awnix-stage cycle_staged_window handles 2 paired visible windows gracefully when 0 are staged
     st = _load("awnix_stage_pair_cycle_mod", "awnix-stage")
+    st._STAGE_CYCLE_RINGS.clear()
+    monkeypatch.setattr(st, "STAGE_RING_FILE", tmp_path / "stage-ring-pair.json")
     st_batches: list[list[str]] = []
     pair_clients = [
         {"address": "0x1", "class": "antigravity", "title": "IDE", "mapped": True, "floating": True, "workspace": {"id": 2, "name": "2"}, "focusHistoryID": 0},
@@ -333,3 +335,78 @@ def test_awnix_win_zorder_cli_cycles_without_pingpong_and_stage_pairs_cycle(tmp_
     res_p = st.cycle_staged_window(+1)
     assert res_p["ok"] is True and res_p["active"] == ["0x2"]
     assert any("dispatch alterzorder top,address:0x2" in c for b in st_batches for c in b)
+
+
+def test_4f_up_down_cycles_stage_manager_forward_and_backward_without_pingpong(tmp_path, monkeypatch):
+    """4F Swipe Up brings the next Stage Manager app forward (+1); 4F Swipe Down cycles backward (-1) across all apps."""
+    g = _load("awnix_gestures_4f_ud_mod", "awnix-gestures")
+    layer_dirs: list[int] = []
+    stage_cmds: list[dict[str, Any]] = []
+    monkeypatch.setattr(g, "load_config", lambda: dict(g.DEFAULT_CONFIG))
+    monkeypatch.setattr(g, "_is_super_held", lambda: False)
+    monkeypatch.setattr(g, "cycle_window_layer", lambda d=1: (layer_dirs.append(d), {"ok": True})[1])
+    monkeypatch.setattr(g, "_stage_ipc", lambda payload: (stage_cmds.append(payload), {"ok": True})[1])
+    monkeypatch.setattr(g, "hypr_dispatch", lambda *_a, **_k: None)
+    monkeypatch.setattr(g, "_osd", lambda _m: None)
+
+    assert g.DEFAULT_CONFIG["swipe_4f_ud_mode"] == "stage_layers"
+    # 4F Swipe Up (negative dy) = Forward (+1); 4F Swipe Down (positive dy) = Backward (-1)
+    g.trigger_swipe(4, 14.8, -87.4)
+    g.trigger_swipe(4, -8.0, 96.0)
+    assert layer_dirs == [1, -1]
+    assert not stage_cmds, "Default 4F Up/Down must route via cycle_window_layer, never toggle Stage Manager"
+
+    # Full 3-app Stage Manager ring in awnix-stage: A -> B -> C -> A forward, A -> C -> B -> A backward (zero ping-pong!)
+    st = _load("awnix_stage_ring_3apps_mod", "awnix-stage")
+    st._STAGE_CYCLE_RINGS.clear()
+    monkeypatch.setattr(st, "STAGE_RING_FILE", tmp_path / "stage-ring-3apps.json")
+    monkeypatch.setattr(st, "_osd", lambda *_a, **_k: None)
+
+    state = {
+        "active": "0xa",
+        "clients": [
+            {"address": "0xa", "class": "antigravity", "title": "Antigravity", "mapped": True, "floating": True, "workspace": {"id": 1, "name": "1"}, "focusHistoryID": 0},
+            {"address": "0xb", "class": "Desk", "title": "AitherShell — Terminal", "mapped": True, "floating": True, "workspace": {"id": -99, "name": "special:stage-1"}, "focusHistoryID": 1},
+            {"address": "0xc", "class": "chromium-browser", "title": "AitherBrowser", "mapped": True, "floating": True, "workspace": {"id": -99, "name": "special:stage-1"}, "focusHistoryID": 2},
+        ],
+    }
+
+    def fake_stage_workspace(ws_id=None, *, focus_addr="", **_kw):
+        old_active = state["active"]
+        state["active"] = focus_addr
+        for c in state["clients"]:
+            if c["address"] == focus_addr:
+                c["workspace"] = {"id": 1, "name": "1"}
+                c["focusHistoryID"] = 0
+            else:
+                c["workspace"] = {"id": -99, "name": "special:stage-1"}
+                # Simulate Hyprland focusHistoryID putting previously active window at ID 1 (the old ping-pong trap!)
+                c["focusHistoryID"] = 1 if c["address"] == old_active else 2
+        return {"ok": True, "workspace": 1, "active": [focus_addr], "staged_count": 2}
+
+    monkeypatch.setattr(
+        st,
+        "hypr_json",
+        lambda a: {"id": 1} if a == ["activeworkspace"] else ({"address": state["active"]} if a == ["activewindow"] else state["clients"]),
+    )
+    monkeypatch.setattr(st, "stage_workspace", fake_stage_workspace)
+
+    # Forward 3x (4F Up): A -> B -> C -> A (never ping-pongs A <-> B!)
+    assert st.cycle_staged_window(+1)["active"] == ["0xb"]
+    assert st.cycle_staged_window(+1)["active"] == ["0xc"]
+    assert st.cycle_staged_window(+1)["active"] == ["0xa"]
+
+    # Backward 3x (4F Down): A -> C -> B -> A
+    assert st.cycle_staged_window(-1)["active"] == ["0xc"]
+    assert st.cycle_staged_window(-1)["active"] == ["0xb"]
+    assert st.cycle_staged_window(-1)["active"] == ["0xa"]
+
+    # Vertical 4F swipe with slight natural finger splay must NOT false-latch MultiTouchPinchTracker
+    g._MT_PINCH_SUPPRESS_UNTIL = 0.0
+    mt = g.MultiTouchPinchTracker()
+    p0 = [(900.0, 1200.0), (1100.0, 1180.0), (1300.0, 1180.0), (1500.0, 1210.0)]
+    p1 = [(910.0, 820.0), (1105.0, 790.0), (1315.0, 795.0), (1525.0, 840.0)]
+    mt.feed(p0, now=10.00)
+    mt.feed(p0, now=10.04)
+    assert mt.feed(p1, now=10.08) is None
+    assert mt.latched is False

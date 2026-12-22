@@ -243,3 +243,23 @@ def test_zen_mode_reserves_bottom_for_active_bottom_dock_and_clears_when_disable
     assert ad._should_reserve_bottom(disabled_zen_cfg) is False
     assert ad.build_monitor_reserved_keyword(disabled_zen_cfg, monitor_name="eDP-1") == "keyword monitor eDP-1,addreserved,0,0,0,0"
 
+
+def test_4f_vertical_swipes_cycle_stage_manager_permanently(monkeypatch: pytest.MonkeyPatch):
+    """Anti-regression lock: 4F Swipe Up/Down MUST cycle Stage Manager forward/backward, never Mission Control or toggle."""
+    g = _load("awnix_gestures_4f_vertical_sentinel", "awnix-gestures")
+    assert g.DEFAULT_CONFIG["swipe_4f_ud_mode"] == "stage_layers"
+    stage_cmds: List[Dict[str, Any]] = []
+    dispatches: List[tuple[str, str]] = []
+    monkeypatch.setattr(g, "load_config", lambda: dict(g.DEFAULT_CONFIG))
+    monkeypatch.setattr(g, "_is_super_held", lambda: False)
+    monkeypatch.setattr(g, "_load_layout_mode", lambda: "cascade")
+    monkeypatch.setattr(g, "_stage_ipc", lambda p: (stage_cmds.append(p), {"ok": True})[1])
+    monkeypatch.setattr(g, "hypr_dispatch", lambda cmd, arg="": dispatches.append((cmd, arg)))
+    monkeypatch.setattr(g, "_osd", lambda *_a: None)
+
+    g.trigger_swipe(4, 6.0, -120.0)
+    g.trigger_swipe(4, -6.0, 120.0)
+    assert stage_cmds == [{"cmd": "next"}, {"cmd": "prev"}]
+    assert not dispatches
+
+

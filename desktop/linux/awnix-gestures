@@ -11,9 +11,8 @@
   3F Hold + Slide L / R     -> Live Desktop Scrubber
   3F Hold + Slide U / D     -> Live Window Layer Stack Scrubber (Up = Bring Forward / Down = Send Behind, Stage-aware)
   3F Hold (>=420ms)         -> Voice Dictate toggle (opt-in)
-  4F Up                     -> AitherOS Mission Control
-  4F Down                   -> Toggle Stage Manager (Auto-Tile <-> Stage Strip)
-  4F Left / Right           -> Cycle Window Layers Backward / Forward (or Staged Windows when Stage Manager ON)
+  4F Up / Down              -> Cycle Stage Manager / Window Layers Forward (Up) / Backward (Down)
+  4F Left / Right           -> Carry Active App Prev / Next Desktop (continuous 4F drag; optional layers)
   4F Pinch In / Out         -> Mission Overview (in) / Toggle Clean Desktop Zen (out)
   4F Hold (>=420ms)         -> MMO Hotbar Input & Nav Layer
 
@@ -113,19 +112,20 @@ _LAYER_STACK_LOCK = threading.Lock()
 _LAYER_STACKS: dict[int, list[str]] = {}
 _LAYER_LAST_CYCLE_TS: dict[int, float] = {}
 SWIPE_NATIVE_SETTLE_S: float = 0.06
-SWIPE_FALLBACK_MIN_DIST: float = 115.0
-SWIPE_DOWN_ENGAGE_DY: float = 18.0
-SWIPE_DOWN_COMMIT_DIST: float = 62.0
-SWIPE_DOWN_FLICK_MIN_DIST: float = 50.0
+SWIPE_FALLBACK_MIN_DIST: float = 68.0
+SWIPE_DOWN_ENGAGE_DY: float = 12.0
+SWIPE_DOWN_COMMIT_DIST: float = 50.0
+SWIPE_DOWN_FLICK_MIN_DIST: float = 46.0
 SWIPE_DOWN_FLICK_PEAK_VY: float = 16.0
 SWIPE_DOWN_FLICK_END_VY: float = 6.0
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "swipe_min_dist": 38.0,
-    "swipe_3f_fallback_min_dist": 115.0,
-    "swipe_3f_down_commit_dist": 62.0,
+    "swipe_3f_fallback_min_dist": 68.0,
+    "swipe_3f_down_commit_dist": 50.0,
     "swipe_3f_up": "fullscreen-isolate", # "fullscreen-isolate" | "maximize" | "overview"
-    "swipe_4f_lr_mode": "layers",        # "layers" (cycle window layers & Stage) | "carry" (move window to prev/next desktop)
+    "swipe_4f_ud_mode": "stage_layers",  # "stage_layers" (4F Up/Down cycles Stage Manager & layers forward/back) | "legacy" (Mission Control / toggle Stage)
+    "swipe_4f_lr_mode": "carry",         # "carry" (carry active app prev/next desktop) | "layers" (cycle window layers & Stage)
     "hold_2f_drag": True,                # Hold 2 fingers steady (~280ms) then slide to drag window around
     "hold_2f_drag_delay_s": 0.28,
     "hold_2f_drag_still_px": 55.0,
@@ -137,6 +137,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "pinch_3f_min_delta_r": 42.0,
     "hold_min_duration_s": 0.42,
     "hold_3f_voice": False,              # Never fire Voice Dictate from accidental bare 3F touchpad rests; require Super+3F Hold unless opted in
+    "super_3f_down_close": True,         # Super + 3F Down closes the targeted real user window (never desktop/Desk/shell chrome)
     "rune_double_tap_enabled": False,    # Disabled by default to prevent false Rune arming on Super+<key>
     "osd_enabled": True,
 }
@@ -170,7 +171,10 @@ except Exception:
         it = str((c.get("initialTitle") if isinstance(c, dict) else "") or "").strip().lower()
         if any(m in f"{t} {it}" for m in ("aithershell", "terminal", "settings", "decisions", "inbox", "stage &", "cast &", "fleet", "phone", "console", "strata", "browser")):
             return False
-        if t in ("", "aitheros", "aitheros overlay", "aitheros orb", "aitheros fairy", "aitheros toast", "aitheros osd", "aither desk", "desk"):
+        for s in (t, it):
+            if s and ("aitheros online" in s or s.startswith("aitheros — ")):
+                return True
+        if t in ("", "aither", "aitheros", "aitheros overlay", "aitheros orb", "aitheros fairy", "aitheros toast", "aitheros osd", "aither desk", "aither spirit", "aither spirit trail", "aither nudge", "aither swarm", "needs you", "ask aither", "aither quick menu", "aither command", "aither pinned fairy", "aither taskbar", "aither taskbar · open", "desk"):
             return True
         if isinstance(c, dict):
             sz = c.get("size") or [0, 0]
@@ -358,11 +362,11 @@ def _touch_layout_self() -> None:
 def _load_layout_mode() -> str:
     try:
         if LAYOUT_MODE_FILE.is_file():
-            m = str(json.loads(LAYOUT_MODE_FILE.read_text(encoding="utf-8")).get("mode") or "tile").lower()
+            m = str(json.loads(LAYOUT_MODE_FILE.read_text(encoding="utf-8")).get("mode") or "cascade").lower()
             return "cascade" if m == "stage" else m
     except Exception:
         pass
-    return "tile"
+    return "cascade"
 
 
 def _stage_ipc(payload: dict[str, Any], timeout: float = 0.4) -> dict[str, Any] | None:
@@ -1188,6 +1192,7 @@ class SwipeDownMinimizer:
         self.was_floating = False
         self.work = (8, 40, 1904, 1092)
         self.dy = 0.0
+        self.max_dy = 0.0
         self.peak_vy = 0.0
         self.last_vy = 0.0
         self.last_apply = 0.0
@@ -1252,18 +1257,20 @@ class SwipeDownMinimizer:
             if not self.tracking or self.rejected:
                 return False
             self.dy = float(dy)
+            if self.dy > self.max_dy:
+                self.max_dy = self.dy
             self.last_vy = float(step_dy)
             if float(step_dy) > self.peak_vy:
                 self.peak_vy = float(step_dy)
 
             if not self.engaged:
-                if abs(dx) >= 16.0 and abs(dx) > max(1.0, abs(dy)) * 0.9:
+                if abs(dx) >= 24.0 and abs(dx) > max(1.0, abs(dy)) * 1.15:
                     self.rejected = True
                     return False
                 if dy < -12.0:
                     self.rejected = True
                     return False
-                if dy < SWIPE_DOWN_ENGAGE_DY or dy <= abs(dx) * 1.65:
+                if dy < SWIPE_DOWN_ENGAGE_DY or dy <= abs(dx) * 1.05:
                     return False
                 if not self._engage():
                     return False
@@ -1318,11 +1325,20 @@ class SwipeDownMinimizer:
         _touch_layout_self()
         _hypr_batch(final_cmds)
 
-    def _animate_glide_minimize(self, addr: str, cur_rect: tuple[int, int, int, int], orig_rect: tuple[int, int, int, int], work: tuple[int, int, int, int], cur_alpha: float) -> None:
+    def _animate_glide_minimize(
+        self,
+        addr: str,
+        cur_rect: tuple[int, int, int, int],
+        orig_rect: tuple[int, int, int, int],
+        work: tuple[int, int, int, int],
+        cur_alpha: float,
+        was_floating: bool = False,
+    ) -> None:
         global _LAST_MIN_TS
         if not addr:
             return
         sx, sy, sw, sh = cur_rect
+        ox, oy, ow, oh = orig_rect
         wx, wy, ww, wh = work
         tw = max(240, int(round(orig_rect[2] * 0.34)))
         th = max(140, int(round(orig_rect[3] * 0.34)))
@@ -1346,25 +1362,70 @@ class SwipeDownMinimizer:
             ])
             time.sleep(0.015)
 
-        _hypr_batch([f"dispatch setprop address:{addr} alpha 1.00 lock"])
-
-        if _load_layout_mode() == "cascade" and STAGE_SOCK.exists():
+        if _load_layout_mode() == "cascade":
+            # Restore original full size + opacity BEFORE Stage Manager captures thumbnail & parks window!
+            _touch_layout_self()
+            _hypr_batch([
+                f"dispatch resizewindowpixel exact {ow} {oh},address:{addr}",
+                f"dispatch movewindowpixel exact {ox} {oy},address:{addr}",
+                f"dispatch setprop address:{addr} alpha 1.00 lock",
+            ])
             resp = _stage_ipc({"cmd": "park", "addr": addr})
             if resp and resp.get("ok"):
+                _LAST_MIN_TS = time.monotonic()
+                print(f"[gesture] swipe_down_min mode=stage addr={addr}", flush=True)
                 return
+            try:
+                r = subprocess.run(
+                    [_bin("awnix-stage"), "park", addr],
+                    env=_hypr_env(),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                    timeout=2.0,
+                )
+                if r.returncode == 0:
+                    _LAST_MIN_TS = time.monotonic()
+                    print(f"[gesture] swipe_down_min mode=stage-cli addr={addr}", flush=True)
+                    return
+            except Exception:
+                pass
+
         _LAST_MIN_TS = time.monotonic()
-        # Pass the EXACT locked window address so moving the window away from the cursor can NEVER minimize a different app!
-        hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} send-active {addr}")
+        print(f"[gesture] swipe_down_min mode=dock addr={addr} was_floating={was_floating}", flush=True)
+        # Move locked window into special:hotbar/minimized, then restore its full geometry/tiling + opacity
+        # so recalling it later NEVER leaves a 34%-shrunk floating box at the bottom of the screen!
+        try:
+            subprocess.run(
+                [_bin("awnix-mmo-hotbar"), "send-active", addr],
+                env=_hypr_env(),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=2.0,
+            )
+        except Exception:
+            hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} send-active {addr}")
+        restore_cmds = [f"dispatch setprop address:{addr} alpha 1.00 lock"]
+        if was_floating:
+            restore_cmds.append(f"dispatch resizewindowpixel exact {ow} {oh},address:{addr}")
+            restore_cmds.append(f"dispatch movewindowpixel exact {ox} {oy},address:{addr}")
+        else:
+            restore_cmds.append(f"dispatch settiled address:{addr}")
+        _touch_layout_self()
+        _hypr_batch(restore_cmds)
 
     def end(self, cancelled: bool = False) -> bool:
         with self._lock:
             if not self.engaged:
                 self.reset()
                 return False
+            rebound_dy = self.max_dy - self.dy
+            effective_last_vy = self.last_vy if (rebound_dy >= 10.0 or self.last_vy >= 0.0) else 0.0
             commit = should_commit_swipe_down(
                 self.dy,
                 self.peak_vy,
-                self.last_vy,
+                effective_last_vy,
                 cancelled=cancelled,
                 commit_dist=self.commit_dist,
             )
@@ -1383,7 +1444,7 @@ class SwipeDownMinimizer:
             return True
 
         if commit:
-            self._animate_glide_minimize(addr, cur_rect, orig_rect, work, cur_alpha)
+            self._animate_glide_minimize(addr, cur_rect, orig_rect, work, cur_alpha, was_floating=was_floating)
         else:
             self._animate_spring_back(addr, cur_rect, orig_rect, cur_alpha, was_floating)
         return True
@@ -1517,8 +1578,10 @@ class MultiTouchPinchTracker:
             min_dr = float(load_config().get("pinch_3f_min_delta_r", 42.0))
             ax_max = max(drx, dry)
             ax_scale_delta = max(abs(rx_scale - 1.0), abs(ry_scale - 1.0))
-            # Never steal a clear parallel 3F horizontal workspace swipe (where drx ≈ 0 and dx_c dominates)
+            # Never steal a clear parallel 3F horizontal workspace swipe OR vertical 3F minimize/fullscreen swipe
             if self.fingers == 3 and abs(dx_c) > abs(dy_c) * 1.65 and abs(dx_c) > max(dr, drx) * 1.65:
+                return None
+            if self.fingers == 3 and abs(dy_c) > abs(dx_c) * 1.50 and abs(dy_c) > max(dr, dry) * 1.50:
                 return None
             # For 4F gestures, require a true RADIAL pinch (both axes spreading/contracting, radial ΔR
             # dominating centroid translation ΔC). A 4-finger horizontal swipe routinely drifts 1 finger
@@ -2207,13 +2270,13 @@ def _is_3f_hold_slide_ready(
     hold_dur: float,
     now: float,
     *,
-    min_dwell: float = 0.10,
+    min_dwell: float = 0.28,
     grace_after_end: float = 0.45,
 ) -> bool:
     """True when the user held 3 fingers stationary long enough before sliding (no 0.90s timeout bug!).
 
     Note: libinput already waits ~150ms of stillness before emitting GESTURE_HOLD_BEGIN 3, so
-    min_dwell=0.10s corresponds to ~250ms total real human hold time.
+    min_dwell=0.28s corresponds to ~430ms deliberate hold — never stealing gentle 3F downward drags.
     """
     if hold_ts <= 0.0:
         return False
@@ -2276,6 +2339,42 @@ def _scrubber_is_visible() -> bool:
     return bool(res and res.get("visible"))
 
 
+def _carry_target_window_workspace(delta: int, *, source: str = "4F") -> bool:
+    """Move the hovered/focused real user window to the next (+1) or previous (-1) numbered desktop.
+
+    Explicitly targets ``address:<addr>`` so ``follow_mouse=2`` and unfocused overlays never cause
+    a silent no-op or move Desk/shell chrome; clamps cleanly at Desktop 1.
+    """
+    step = 1 if int(delta) >= 0 else -1
+    target = _resolve_active_user_window(prefer_cursor=True)
+    if isinstance(target, dict) and target.get("address"):
+        addr = str(target["address"])
+        aw_ws = _hypr_json(["activeworkspace"]) or {}
+        cur_ws = int((target.get("workspace") or {}).get("id") or aw_ws.get("id") or 1)
+        if cur_ws <= 0:
+            cur_ws = max(1, int(aw_ws.get("id") or 1))
+        dest_ws = max(1, cur_ws + step)
+        if dest_ws == cur_ws:
+            _osd("← Already on Desktop 1")
+            return False
+        _touch_layout_self()
+        _osd(f"→ Desktop {dest_ws}" if step > 0 else f"← Desktop {dest_ws}")
+        print(f"[gesture] carry {source} dir={'R' if step > 0 else 'L'} addr={addr} ws={cur_ws}->{dest_ws}", flush=True)
+        hypr_dispatch("movetoworkspace", f"{dest_ws},address:{addr}")
+        if STAGE_SOCK.exists():
+            _stage_ipc({"cmd": "refresh"})
+        try:
+            subprocess.Popen(["pkill", "-RTMIN+15", "-x", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+        return True
+    # Fallback when Hyprland window query is unavailable (e.g. headless tests or empty activewindow)
+    _osd("→ Carry App Next Desktop" if step > 0 else "← Carry App Prev Desktop")
+    print(f"[gesture] carry {source} dir={'R' if step > 0 else 'L'} fallback=r{'+1' if step > 0 else '-1'}", flush=True)
+    hypr_dispatch("movetoworkspace", "r+1" if step > 0 else "r-1")
+    return True
+
+
 def _close_target_user_window() -> bool:
     """Safely close the topmost real user window under cursor (or focused active window).
 
@@ -2321,11 +2420,9 @@ def trigger_swipe(
     if super_held:
         if fingers == 3:
             if d == "L":
-                _osd("← Carry Window Prev Desktop")
-                hypr_dispatch("movetoworkspace", "r-1")
+                _carry_target_window_workspace(-1, source="SUPER+3F")
             elif d == "R":
-                _osd("→ Carry Window Next Desktop")
-                hypr_dispatch("movetoworkspace", "r+1")
+                _carry_target_window_workspace(+1, source="SUPER+3F")
             elif d == "U":
                 _osd("↗ Mesh Send / Strata Files")
                 hypr_dispatch(
@@ -2389,8 +2486,11 @@ def trigger_swipe(
             if d == "L" and cur_ws <= 1:
                 return
             if ws_before <= 0 or cur_ws == ws_before:
+                print(f"[gesture] swipe 3F {d} fallback ws={cur_ws}->{'r+1' if d == 'R' else 'r-1'} (ws_before={ws_before})", flush=True)
                 hypr_dispatch("workspace", "r+1" if d == "R" else "r-1")
                 _osd("→ Next Desktop" if d == "R" else "← Prev Desktop")
+            else:
+                print(f"[gesture] swipe 3F {d} native_ok ws={ws_before}->{cur_ws}", flush=True)
             return
 
         if d == "U":
@@ -2403,7 +2503,7 @@ def trigger_swipe(
             if _is_cursor_on_bottom_hotbar(cy):
                 hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} summon {cx}")
                 return
-            # 2) Recently minimized via 3F Down (<= 10s) OR active workspace empty while docked -> recall!
+            # 2) Recently minimized/parked via 3F Down (<= 10s) OR active workspace empty while docked/staged -> recall!
             clients = _hypr_json(["clients"]) or []
             has_docked = any(
                 str((c.get("workspace") or {}).get("name") or "") in ("special:hotbar", "special:minimized")
@@ -2411,6 +2511,11 @@ def trigger_swipe(
                 if isinstance(c, dict)
             )
             active_ws_id = int(((_hypr_json(["activeworkspace"]) or {}).get("id")) or 1)
+            stage_ws_name_cur = f"special:stage-{active_ws_id}"
+            staged_on_ws = [
+                c for c in clients
+                if isinstance(c, dict) and str((c.get("workspace") or {}).get("name") or "") == stage_ws_name_cur
+            ]
             ws_user_windows = [
                 c for c in clients
                 if isinstance(c, dict)
@@ -2421,6 +2526,11 @@ def trigger_swipe(
             if has_docked and (recent_min or not ws_user_windows):
                 _LAST_MIN_TS = 0.0
                 hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} recall")
+                return
+            if staged_on_ws and (recent_min or not ws_user_windows):
+                _LAST_MIN_TS = 0.0
+                if not (_stage_ipc({"cmd": "promote", "addr": str(staged_on_ws[0].get("address") or "")}) or {}).get("ok"):
+                    hypr_dispatch("exec", f"{_bin('awnix-stage')} promote {staged_on_ws[0].get('address')}")
                 return
             # 3) Configurable 3F Up primary action (default: fullscreen-isolate active window!)
             up_mode = str(cfg.get("swipe_3f_up") or "fullscreen-isolate").strip().lower()
@@ -2467,9 +2577,6 @@ def trigger_swipe(
             if _has_workspace_fullscreen():
                 hypr_dispatch("exec", f"{_bin('awnix-layout-mode')} exit-fullscreen")
                 return
-            if STAGE_PID.exists():
-                hypr_dispatch("exec", f"{_bin('awnix-stage')} toggle")
-                return
             cur_aw = _hypr_json(["activewindow"]) or {}
             aw = _resolve_active_user_window(prefer_cursor=True) or cur_aw
             addr = str(aw.get("address") or "")
@@ -2490,8 +2597,9 @@ def trigger_swipe(
             if _load_layout_mode() == "cascade" and STAGE_SOCK.exists():
                 resp = _stage_ipc({"cmd": "park", "addr": addr})
                 if resp and resp.get("ok"):
+                    _LAST_MIN_TS = time.monotonic()
                     return
-            # In Auto-Tile mode -> Dock THAT EXACT target window to MMO Hotbar & remember for immediate 3F Up recall
+            # In Auto-Tile / Zen mode -> Dock THAT EXACT target window & remember for immediate 3F Up recall
             _LAST_MIN_TS = time.monotonic()
             hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} send-active {addr}")
             return
@@ -2511,25 +2619,26 @@ def trigger_swipe(
             hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} cycle-prev")
 
     elif fingers >= 4:
-        if d == "U":
-            _osd("✦ Mission Control")
-            hypr_dispatch("exec", _bin("awnix-mission-control"))
-        elif d == "D":
-            # 4F Swipe Down toggles Stage Manager cleanly (Tile <-> Stage Strip)
-            if not _stage_ipc({"cmd": "toggle"}):
-                hypr_dispatch("exec", f"{_bin('awnix-stage')} toggle")
+        if d in ("U", "D"):
+            mode_4f_ud = str(cfg.get("swipe_4f_ud_mode") or "stage_layers").strip().lower()
+            if mode_4f_ud != "legacy":
+                # 4F Swipe Up brings the next app in Stage Manager / layer stack forward (+1);
+                # 4F Swipe Down cycles backward (-1) without ever toggling Stage Manager off.
+                cycle_window_layer(1 if d == "U" else -1)
+                return
+            if d == "U":
+                _osd("✦ Mission Control")
+                hypr_dispatch("exec", _bin("awnix-mission-control"))
+            else:
+                if not _stage_ipc({"cmd": "toggle"}):
+                    hypr_dispatch("exec", f"{_bin('awnix-stage')} toggle")
         elif d in ("L", "R"):
-            mode_4f_lr = str(cfg.get("swipe_4f_lr_mode") or "layers").strip().lower()
-            if mode_4f_lr != "carry":
+            mode_4f_lr = str(cfg.get("swipe_4f_lr_mode") or "carry").strip().lower()
+            if mode_4f_lr == "layers":
                 cycle_window_layer(1 if d == "R" else -1)
                 return
-            if _load_layout_mode() == "cascade" and STAGE_SOCK.exists():
-                cmd = "next" if d == "R" else "prev"
-                resp = _stage_ipc({"cmd": cmd})
-                if resp and resp.get("ok"):
-                    return
-            _osd("→ Carry Window Next Desktop" if d == "R" else "← Carry Window Prev Desktop")
-            hypr_dispatch("movetoworkspace", "r+1" if d == "R" else "r-1")
+            # Carry active/hovered app forward or backward across numbered desktops (even when Stage Manager is ON!)
+            _carry_target_window_workspace(1 if d == "R" else -1, source="4F")
         elif d == "UR":
             _snap_active_half("right")
         elif d == "UL":
@@ -3031,6 +3140,8 @@ def main() -> int:
     scrub_accum = 0.0
     layer_scrub_active = False
     layer_scrub_accum = 0.0
+    carry_4f_active = False
+    carry_4f_accum = 0.0
     hold_3f_ts = 0.0
     hold_3f_end_ts = 0.0
     hold_3f_dur = 0.0
@@ -3067,6 +3178,8 @@ def main() -> int:
             scrub_accum = 0.0
             layer_scrub_active = False
             layer_scrub_accum = 0.0
+            carry_4f_active = False
+            carry_4f_accum = 0.0
             continue
 
         m = SWIPE_UPDATE_RE.search(line)
@@ -3115,6 +3228,21 @@ def main() -> int:
                         _enqueue(lambda d=step_dir: cycle_window_layer(d))
                 elif not dwell_ok and not _is_mt_pinch_suppressed() and not _is_2f_drag_active():
                     swipe_minimizer.update(dx, dy, step_dy)
+            elif fingers >= 4 and not swipe_super_held:
+                # Continuous 4-finger horizontal drag: carry active/hovered app fluidly across desktops (1 <-> 2 <-> 3 <-> 4)
+                mode_4f = str(load_config().get("swipe_4f_lr_mode") or "carry").strip().lower()
+                if mode_4f != "layers" and not _is_mt_pinch_suppressed():
+                    if not carry_4f_active and abs(dx) >= 48.0 and abs(dx) > abs(dy) * 1.35:
+                        carry_4f_active = True
+                        step_d = 1 if dx > 0 else -1
+                        carry_4f_accum = 0.0
+                        _enqueue(lambda d=step_d: _carry_target_window_workspace(d, source="4F-drag"))
+                    elif carry_4f_active:
+                        carry_4f_accum += step_dx
+                        while abs(carry_4f_accum) >= 85.0:
+                            step_d = 1 if carry_4f_accum > 0 else -1
+                            carry_4f_accum -= step_d * 85.0
+                            _enqueue(lambda d=step_d: _carry_target_window_workspace(d, source="4F-drag"))
             continue
 
         m = SWIPE_END_RE.search(line)
@@ -3141,6 +3269,10 @@ def main() -> int:
                 hold_3f_ts = 0.0
                 hold_3f_end_ts = 0.0
                 hold_3f_dur = 0.0
+                last_fire = now
+            elif carry_4f_active:
+                carry_4f_active = False
+                carry_4f_accum = 0.0
                 last_fire = now
             elif not cancelled and fingers >= 3 and (now - last_fire) > 0.22:
                 swipe_minimizer.reset()
@@ -3235,9 +3367,12 @@ def main() -> int:
                 hold_3f_dur = now - hold_3f_ts
             if ptt_active:
                 ptt_active = False
-                _osd("✦ Sent to Voice Room")
-                _ptt_request("ptt_stop")
-                last_fire = now
+                if not cancelled:
+                    _osd("✦ Sent to Voice Room")
+                    _ptt_request("ptt_stop")
+                    last_fire = now
+                else:
+                    _ptt_request("ptt_stop")
             elif not cancelled and hold_fingers >= 3 and hold_t0 > 0 and (now - last_fire) > 0.45:
                 hf, dur = hold_fingers, now - hold_t0
                 _enqueue(lambda: trigger_hold(hf, dur))

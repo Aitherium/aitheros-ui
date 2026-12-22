@@ -5,12 +5,11 @@
     "height": 32,
     "spacing": 0,
     "modules-left": [
-        "custom/menu",
+        "custom/workspace",
         "custom/files",
         "custom/terminal",
         "hyprland/workspaces",
         "custom/ws-add",
-        "custom/workspace",
         "custom/nav-left",
         "custom/win-0",
         "custom/win-1",
@@ -19,21 +18,16 @@
         "custom/nav-right",
         "custom/minimized"
     ],
-    "modules-center": [
-        "clock"
-    ],
+    "modules-center": [],
     "modules-right": [
-        "custom/awdive",
-        "custom/layout",
         "custom/recording",
         "custom/mesh-pill",
+        "custom/inbox",
         "custom/trio",
-        "custom/calm",
         "custom/sysops",
         "custom/device",
-        "custom/inbox",
-        "custom/mode",
-        "tray"
+        "tray",
+        "clock"
     ],
     "custom/menu": {
         "format": "◈ aitheros",
@@ -49,9 +43,9 @@
     "custom/terminal": {
         "format": "󰆍",
         "tooltip-format": "AitherShell — Left: Terminal | Middle: awsh | Right: New Tab",
-        "on-click": "$HOME/.local/bin/awdesk terminal",
-        "on-click-right": "$HOME/.local/bin/awdesk terminal --new-tab",
-        "on-click-middle": "$HOME/.local/bin/awdesk terminal --awsh"
+        "on-click": "hyprctl dispatch exec -- $HOME/.local/bin/awdesk terminal",
+        "on-click-right": "hyprctl dispatch exec -- $HOME/.local/bin/awdesk terminal --new-tab",
+        "on-click-middle": "hyprctl dispatch exec -- $HOME/.local/bin/awdesk terminal --awsh"
     },
     "custom/trio": {
         "exec": "$HOME/.local/bin/awnix-shell-mode trio-pill",
@@ -78,7 +72,7 @@
             "class<chrome-.*zeroauthy.*>": " 󰌋",
             "class<chrome-.*eusyra.*|chrome-.*comfy.*>": " 󰕧",
             "class<chrome-.*uprize.*>": " ✦",
-            "class<chrome-.*certtracker.*>": " 󰄬",
+            "class<chrome-.*(gargtracker|certtracker).*>": " 󰄬",
             "class<chrome-.*gobbo.*>": " 󰖟",
             "class<chrome-.*aitherium.*>": " ◈",
             "class<chromium-browser|chromium|google-chrome|brave-browser|firefox|chrome-.*>": " 󰊯",
@@ -95,8 +89,11 @@
             "class<Desk|desk|aitheros>": " ✦"
         },
         "on-click": "activate",
-        "on-scroll-up": "hyprctl dispatch workspace r-1",
-        "on-scroll-down": "hyprctl dispatch workspace r+1"
+        "smooth-scrolling-threshold": 4.0,
+        "on-scroll-left": "$HOME/.local/bin/awnix-window-strip ws-prev --unified",
+        "on-scroll-right": "$HOME/.local/bin/awnix-window-strip ws-next --unified",
+        "on-scroll-up": "$HOME/.local/bin/awnix-window-strip cycle-up --unified",
+        "on-scroll-down": "$HOME/.local/bin/awnix-window-strip cycle-down --unified"
     },
     "custom/ws-add": {
         "format": "+",
@@ -106,17 +103,20 @@
     "custom/workspace": {
         "exec": "$HOME/.local/bin/awnix-shell-mode workspace-pill",
         "return-type": "json",
-        "interval": 5,
+        "tooltip": false,
+        "interval": 2,
         "signal": 11,
         "on-click": "$HOME/.local/bin/awnix-shell-mode workspace-menu",
-        "on-click-right": "$HOME/.local/bin/awnix-control-center"
+        "on-click-right": "$HOME/.local/bin/awnix-palette",
+        "on-click-middle": "$HOME/.local/bin/awnix-radial"
     },
     "custom/nav-left": {
         "exec": "$HOME/.local/bin/awnix-window-strip nav-left --unified",
         "return-type": "json",
         "interval": 2,
         "signal": 15,
-        "on-click": "$HOME/.local/bin/awnix-window-strip scroll-left --unified",
+        "on-click": "$HOME/.local/bin/awnix-window-strip layer-next --unified",
+        "on-click-right": "$HOME/.local/bin/awnix-stage toggle",
         "on-scroll-up": "$HOME/.local/bin/awnix-window-strip scroll-left --unified",
         "on-scroll-down": "$HOME/.local/bin/awnix-window-strip scroll-right --unified"
     },
@@ -129,6 +129,8 @@
         "on-click": "$HOME/.local/bin/awnix-window-strip focus 0 --unified",
         "on-click-right": "$HOME/.local/bin/awnix-window-strip minimize 0 --unified",
         "on-click-middle": "$HOME/.local/bin/awnix-window-strip close 0 --unified",
+        "on-scroll-left": "$HOME/.local/bin/awnix-window-strip scroll-left --unified",
+        "on-scroll-right": "$HOME/.local/bin/awnix-window-strip scroll-right --unified",
         "on-scroll-up": "$HOME/.local/bin/awnix-window-strip scroll-left --unified",
         "on-scroll-down": "$HOME/.local/bin/awnix-window-strip scroll-right --unified"
     },
@@ -141,6 +143,8 @@
         "on-click": "$HOME/.local/bin/awnix-window-strip focus 1 --unified",
         "on-click-right": "$HOME/.local/bin/awnix-window-strip minimize 1 --unified",
         "on-click-middle": "$HOME/.local/bin/awnix-window-strip close 1 --unified",
+        "on-scroll-left": "$HOME/.local/bin/awnix-window-strip scroll-left --unified",
+        "on-scroll-right": "$HOME/.local/bin/awnix-window-strip scroll-right --unified",
         "on-scroll-up": "$HOME/.local/bin/awnix-window-strip scroll-left --unified",
         "on-scroll-down": "$HOME/.local/bin/awnix-window-strip scroll-right --unified"
     },
@@ -153,6 +157,8 @@
         "on-click": "$HOME/.local/bin/awnix-window-strip focus 2 --unified",
         "on-click-right": "$HOME/.local/bin/awnix-window-strip minimize 2 --unified",
         "on-click-middle": "$HOME/.local/bin/awnix-window-strip close 2 --unified",
+        "on-scroll-left": "$HOME/.local/bin/awnix-window-strip scroll-left --unified",
+        "on-scroll-right": "$HOME/.local/bin/awnix-window-strip scroll-right --unified",
         "on-scroll-up": "$HOME/.local/bin/awnix-window-strip scroll-left --unified",
         "on-scroll-down": "$HOME/.local/bin/awnix-window-strip scroll-right --unified"
     },
@@ -165,6 +171,8 @@
         "on-click": "$HOME/.local/bin/awnix-window-strip focus 3 --unified",
         "on-click-right": "$HOME/.local/bin/awnix-window-strip minimize 3 --unified",
         "on-click-middle": "$HOME/.local/bin/awnix-window-strip close 3 --unified",
+        "on-scroll-left": "$HOME/.local/bin/awnix-window-strip scroll-left --unified",
+        "on-scroll-right": "$HOME/.local/bin/awnix-window-strip scroll-right --unified",
         "on-scroll-up": "$HOME/.local/bin/awnix-window-strip scroll-left --unified",
         "on-scroll-down": "$HOME/.local/bin/awnix-window-strip scroll-right --unified"
     },
@@ -174,6 +182,7 @@
         "interval": 2,
         "signal": 15,
         "on-click": "$HOME/.local/bin/awnix-window-strip scroll-right --unified",
+        "on-click-right": "$HOME/.local/bin/awnix-window-strip layer-prev --unified",
         "on-scroll-up": "$HOME/.local/bin/awnix-window-strip scroll-left --unified",
         "on-scroll-down": "$HOME/.local/bin/awnix-window-strip scroll-right --unified"
     },
@@ -229,8 +238,9 @@
         "return-type": "json",
         "interval": 5,
         "signal": 9,
-        "on-click": "$HOME/.local/bin/awnix-shell-mode sysops",
-        "on-click-right": "$HOME/.local/bin/awnix-mission-control"
+        "on-click": "$HOME/.local/bin/awnix-shell-mode sysops-toggle",
+        "on-click-middle": "$HOME/.local/bin/awnix-calm toggle && pkill -RTMIN+9 waybar",
+        "on-click-right": "$HOME/.local/bin/awnix-shell-mode sysops"
     },
     "custom/voice": {
         "exec": "$HOME/.local/bin/awnix-shell-mode mic-pill",

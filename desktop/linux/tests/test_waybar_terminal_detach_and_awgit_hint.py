@@ -34,7 +34,8 @@ def test_waybar_terminal_and_calendar_launchers_detached_via_hyprctl_exec():
             )
         assert "awdesk terminal" in term["on-click"]
         assert "awdesk terminal --awsh" in term["on-click-middle"]
-        assert "foot" in term["on-click-right"]
+        assert "awdesk terminal --new-tab" in term["on-click-right"]
+        assert "foot" not in term["on-click-right"]
         cal_cmd = cfg["clock"]["on-click"]
         assert cal_cmd.startswith("hyprctl dispatch exec -- "), (
             f"{fname} clock.on-click must detach via 'hyprctl dispatch exec -- '; got {cal_cmd!r}"
