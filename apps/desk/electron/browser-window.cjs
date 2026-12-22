@@ -4092,9 +4092,9 @@ function ensureDock() {
 /** awconnect, built in: a row under Online that opens its own UI (browser-extensions.cjs). */
 function withAwconnectRow(sections, active) {
   const row = {
-    kind: "browser", id: "awconnect", label: "awconnect", icon: "globe", active: Boolean(active && active.kind === "extension"),
-    hint: awconnect.ok ? `The awconnect extension ${awconnect.version}, built into this browser`
-      : `awconnect is not loaded: ${awconnect.error}`,
+    kind: "browser", id: "awconnect", label: "awcopilot", icon: "globe", active: Boolean(active && active.kind === "extension"),
+    hint: awconnect.ok ? `awcopilot ${awconnect.version}, built into AitherBrowser`
+      : `awcopilot is not loaded: ${awconnect.error}`,
   };
   const online = sections.find((sec) => sec.name === "Online");
   if (online) {

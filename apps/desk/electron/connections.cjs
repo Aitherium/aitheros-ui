@@ -184,7 +184,7 @@ async function connections({ fetchJson = defaultFetchJson, linkStatus, awconnect
 
   const state = awconnect && awconnect.state;
   rows.push({
-    id: "awconnect", label: "awconnect browser extension",
+    id: "awconnect", label: "awcopilot browser extension",
     ok: state === "installed",
     detail: state ? state.replace(/_/g, " ") : "not checked yet",
     action: state === "installed" ? null : { id: "awconnect.setup", label: state ? "Fix" : "Check" },

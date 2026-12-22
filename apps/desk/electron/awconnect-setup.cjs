@@ -65,7 +65,7 @@ async function probeAwconnect(deps = {}) {
     const noAdk = /No module named|awconnect_setup|invalid choice/i.test(stderr);
     return {
       state: "unknown",
-      line: noAdk ? "Awconnect: needs awdk (pip install -U awdk)" : "Awconnect: status unavailable",
+      line: noAdk ? "awcopilot: needs awdk (pip install -U awdk)" : "awcopilot: status unavailable",
       hits: [], latest: null,
     };
   }
@@ -78,21 +78,21 @@ function statusLine(st) {
   const live = hits.find((h) => h.enabled) || hits[0] || null;
   const where = live ? `${live.browser_name} / ${live.profile}` : "";
   switch (st && st.state) {
-    case "installed": return `Awconnect: installed${live && live.version ? ` ${live.version}` : ""} (${where})`;
-    case "stale": return `Awconnect: stale ${live.version} (${where}) -- ${(st.latest && st.latest.version) || "update"} ready`;
-    case "disabled": return `Awconnect: disabled (${where})`;
-    case "not_installed": return "Awconnect: not installed";
-    default: return "Awconnect: status unavailable";
+    case "installed": return `awcopilot: installed${live && live.version ? ` ${live.version}` : ""} (${where})`;
+    case "stale": return `awcopilot: stale ${live.version} (${where}) -- ${(st.latest && st.latest.version) || "update"} ready`;
+    case "disabled": return `awcopilot: disabled (${where})`;
+    case "not_installed": return "awcopilot: not installed";
+    default: return "awcopilot: status unavailable";
   }
 }
 
 /** The command's label: what a click will DO given the last probe. */
 function setupLabel(st) {
   switch (st && st.state) {
-    case "installed": return "Awconnect: check again";
-    case "stale": return "Update Awconnect…";
-    case "disabled": return "Awconnect: open extensions to enable…";
-    default: return "Set up Awconnect…";
+    case "installed": return "awcopilot: check again";
+    case "stale": return "Update awcopilot…";
+    case "disabled": return "awcopilot: open extensions to enable…";
+    default: return "Set up awcopilot…";
   }
 }
 
