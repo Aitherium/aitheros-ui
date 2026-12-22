@@ -160,10 +160,24 @@ def test_flagship_catalog_and_state_and_local_persistence(tmp_path: Path):
     dec_id = h_res["broadcast"]["decision_id"]
     assert (tmp_path / ".aither" / "decisions" / f"{dec_id}.json").is_file()
 
-    # Agentic chat reports honest error when local :10001 is offline, and persists when online
+    # Agentic chat reports honest error when both :10001 and Fusion :8150 are offline
     with mock.patch.object(apps_mod, "_http_json", return_value={"ok": False, "status": 0, "error": "connection refused"}):
         c_code, c_res = apps_mod.agent_chat_send("atlas", {"message": "status"}, home=tmp_path)
         assert c_code == 502 and c_res["ok"] is False
+
+    # Agentic chat fails over to Fusion Router (:8150) when :10001 reports a wedged inflight turn
+    def _fake_failover(url, **_kw):
+        if url.endswith("/health"):
+            return {"ok": True, "status": 200, "data": {"chat": {"inflight": 1, "oldest_age_s": 42.0}}}
+        if url.endswith("/v1/chat/completions"):
+            return {"ok": True, "status": 200, "data": {"model": "aitherzeal-35b-dgx", "choices": [{"message": {"content": "Fusion standby online."}}]}}
+        return {"ok": False, "status": 503, "error": "should skip wedged primary"}
+
+    with mock.patch.object(apps_mod, "_http_json", side_effect=_fake_failover):
+        f_code, f_res = apps_mod.agent_chat_send("atlas", {"message": "status"}, home=tmp_path)
+        assert f_code == 200 and f_res["ok"] is True
+        assert f_res["reply"] == "Fusion standby online."
+        assert "fusion-router" in f_res["model"]
 
     with mock.patch.object(apps_mod, "_http_json", return_value={"ok": True, "status": 200, "data": {"reply": "All nodes green.", "model": "local-test"}}):
         c_code, c_res = apps_mod.agent_chat_send("atlas", {"message": "status"}, home=tmp_path)

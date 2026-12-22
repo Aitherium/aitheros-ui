@@ -589,6 +589,50 @@ def load_chat_history(app_id: str, home: Optional[Path] = None) -> List[Dict[str
     return data if isinstance(data, list) else []
 
 
+def _fusion_fallback_chat(
+    spec: Dict[str, Any],
+    agent_id: str,
+    full_prompt: str,
+    hist: List[Dict[str, Any]],
+) -> Tuple[bool, str, str, str]:
+    """Fail over to local Fusion Router (:8150 /v1/chat/completions) when :10001 is wedged or busy."""
+    fusion_base = os.environ.get("AWNIX_FUSION_URL", "http://127.0.0.1:8150").rstrip("/")
+    model_id = os.environ.get("AWNIX_FUSION_MODEL", "aitherzeal-35b-dgx").strip() or "aitherzeal-35b-dgx"
+    messages: List[Dict[str, str]] = [
+        {
+            "role": "system",
+            "content": (
+                f"You are {spec['name']} ({spec['title']}) inside AitherOS. "
+                f"Capabilities: {spec['subtitle']}. "
+                "Be direct, accurate, concise, and never fabricate tool results or online status."
+            ),
+        }
+    ]
+    for item in hist[-8:]:
+        r = str(item.get("role") or "")
+        t = str(item.get("text") or "").strip()
+        if r in ("user", "assistant") and t:
+            messages.append({"role": r, "content": t[:1500]})
+    messages.append({"role": "user", "content": full_prompt})
+
+    res = _http_json(
+        f"{fusion_base}/v1/chat/completions",
+        method="POST",
+        payload={"model": model_id, "messages": messages, "max_tokens": 768, "temperature": 0.4},
+        timeout=35.0,
+    )
+    if not res.get("ok"):
+        return False, "", "", str(res.get("error") or "Fusion router unreachable")
+    data = res.get("data") if isinstance(res.get("data"), dict) else {}
+    reply = ""
+    if isinstance(data.get("choices"), list) and data["choices"]:
+        reply = str(((data["choices"][0] or {}).get("message") or {}).get("content") or "").strip()
+    if not reply:
+        return False, "", "", "Fusion router returned an empty reply"
+    used_model = str(data.get("model") or model_id)
+    return True, reply, f"{used_model} (fusion-router)", ""
+
+
 def agent_chat_send(app_id: str, payload: Dict[str, Any], *, home: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
     spec = FLAGSHIP_APPS.get(app_id)
     if not spec:
@@ -611,27 +655,57 @@ def agent_chat_send(app_id: str, payload: Dict[str, Any], *, home: Optional[Path
     if context_note:
         full_prompt = f"[App Context: {spec['title']}]\n{context_note}\n\n[User Request]\n{message}"
 
-    t0 = time.perf_counter()
-    res = _http_json(
-        f"{agent_base}/chat",
-        method="POST",
-        payload={
-            "message": full_prompt,
-            "agent": agent_id,
-            "session_id": session_id,
-            "source": f"awnix-app:{app_id}",
-        },
-        headers=hdrs,
-        timeout=90.0,
-    )
-    elapsed_ms = int((time.perf_counter() - t0) * 1000)
-
     hist = load_chat_history(app_id, home=home)
+    t0 = time.perf_counter()
+
+    # Skip hanging on :10001 if its health reports a wedged inflight turn (>10s)
+    skip_primary_reason = ""
+    h_probe = _http_json(f"{agent_base}/health", timeout=1.2)
+    if h_probe.get("ok") and isinstance(h_probe.get("data"), dict):
+        chat_st = h_probe["data"].get("chat") or {}
+        if int(chat_st.get("inflight") or 0) > 0 and float(chat_st.get("oldest_age_s") or 0) > 10.0:
+            skip_primary_reason = f"awsh-agent busy (inflight={chat_st.get('inflight')}, age={chat_st.get('oldest_age_s')}s)"
+
+    if skip_primary_reason:
+        res: Dict[str, Any] = {"ok": False, "status": 503, "error": skip_primary_reason}
+    else:
+        res = _http_json(
+            f"{agent_base}/chat",
+            method="POST",
+            payload={
+                "message": full_prompt,
+                "agent": agent_id,
+                "session_id": session_id,
+                "source": f"awnix-app:{app_id}",
+            },
+            headers=hdrs,
+            timeout=14.0,
+        )
+
+    reply = ""
+    model = ""
+    if res.get("ok"):
+        data = res.get("data") if isinstance(res.get("data"), dict) else {}
+        reply = str(data.get("response") or data.get("reply") or data.get("content") or data.get("message") or "").strip()
+        if not reply and isinstance(data.get("choices"), list) and data["choices"]:
+            reply = str(((data["choices"][0] or {}).get("message") or {}).get("content") or "").strip()
+        model = str(data.get("model") or data.get("llm_backend") or "local-awsh-agent")
+
+    fusion_err = ""
+    if not reply:
+        f_ok, f_reply, f_model, fusion_err = _fusion_fallback_chat(spec, agent_id, full_prompt, hist)
+        if f_ok:
+            reply = f_reply
+            model = f_model
+
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
     ts = int(time.time())
     hist.append({"role": "user", "text": message, "agent": agent_id, "ts": ts})
 
-    if not res.get("ok"):
-        err_msg = str(res.get("error") or "Local awsh-agent (:10001) unreachable")
+    if not reply:
+        err_msg = str(res.get("error") or "Local awsh-agent (:10001) returned empty reply")
+        if fusion_err:
+            err_msg = f"{err_msg}; Fusion failover failed: {fusion_err}"
         _write_json_atomic(_agent_chat_sessions_path(app_id, home=home), hist[-60:])
         return 502, {
             "ok": False,
@@ -640,11 +714,6 @@ def agent_chat_send(app_id: str, payload: Dict[str, Any], *, home: Optional[Path
             "elapsed_ms": elapsed_ms,
         }
 
-    data = res.get("data") if isinstance(res.get("data"), dict) else {}
-    reply = str(data.get("response") or data.get("reply") or data.get("content") or data.get("message") or "").strip()
-    if not reply and isinstance(data.get("choices"), list) and data["choices"]:
-        reply = str(((data["choices"][0] or {}).get("message") or {}).get("content") or "").strip()
-    model = str(data.get("model") or data.get("llm_backend") or "local-awsh-agent")
     hist.append({"role": "assistant", "text": reply, "agent": agent_id, "model": model, "elapsed_ms": elapsed_ms, "ts": int(time.time())})
     _write_json_atomic(_agent_chat_sessions_path(app_id, home=home), hist[-60:])
     return 200, {
