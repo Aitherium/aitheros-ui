@@ -1,4 +1,4 @@
-/* global window, document, localStorage, getComputedStyle, requestAnimationFrame, ResizeObserver, setTimeout, clearTimeout, setInterval, URLSearchParams, location, history */
+/* global window, document, navigator, localStorage, getComputedStyle, requestAnimationFrame, ResizeObserver, setTimeout, clearTimeout, setInterval, URLSearchParams, location, history */
 /* aither://terminal -- the awsh layer's page (terminal.html). Talks only to
    window.aitherTerminal (terminal-preload.cjs); renders with the vendored xterm.js.
 
@@ -173,7 +173,8 @@
       ? t.info.harness
       : "terminal";
     const cwd = (t.info && t.info.cwd) || "";
-    status(`Reconnecting ${harness}\u2026`);
+    const why = reason ? ` (${reason})` : "";
+    status(`Reconnecting ${harness}${why}\u2026`);
     const r = await api.create({ harness, cwd, rows: (t.term && t.term.rows) || 30, cols: (t.term && t.term.cols) || 100 });
     t.respawning = false;
     if (!r || !r.ok || !r.session) {

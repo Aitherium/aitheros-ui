@@ -180,6 +180,59 @@ jobs:
           print('LF check passed')
           PY
 
+      - name: Sign bundled OS extension manifests (awseal Ed25519)
+        id: sign_extensions
+        if: steps.ring.outputs.should_run == 'true' && steps.ring.outputs.mode == 'build'
+        env:
+          AITHER_PACK_SIGNING_KEY: ${{ secrets.AITHER_PACK_SIGNING_KEY }}
+          TARGET_CHANNEL: ${{ steps.ring.outputs.channel }}
+          GIT_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import os, subprocess, sys
+          from pathlib import Path
+
+          sys.path.insert(0, str(Path("desktop/linux").resolve()))
+          import awnix_extensions as ext_reg
+
+          seed_hex = os.environ.get("AITHER_PACK_SIGNING_KEY", "").strip()
+          channel = os.environ.get("TARGET_CHANNEL", "beta").strip()
+          git_sha = os.environ.get("GIT_SHA", "").strip()
+          created = subprocess.check_output(
+              ["git", "show", "-s", "--format=%cI", "HEAD"], text=True
+          ).strip() or "1970-01-01T00:00:00+00:00"
+
+          out_dir = Path("dist-awpack/signed-extensions")
+          res = ext_reg.sign_bundled_manifests(
+              Path("desktop/linux/extensions"),
+              out_dir,
+              key_hex=seed_hex or None,
+              signer="aitheros-ui-release",
+              created=created,
+              meta={"channel": channel, "git_rev": git_sha},
+              allow_unsigned_fallback=True,
+          )
+          if not res.get("ok"):
+              raise SystemExit(f"FATAL: bundled extension manifest signing failed: {res.get('error')}")
+
+          signed_flag = "true" if res.get("signed") else "false"
+          if res.get("signed"):
+              print(
+                  f"Signed & verified {res['count']} bundled OS extension manifests "
+                  f"(awseal v1 Ed25519 pub={res['public_key'][:16]}...)"
+              )
+          else:
+              print(
+                  "::notice::AITHER_PACK_SIGNING_KEY secret absent (fork/PR context) — "
+                  f"staged {res['count']} validated unsigned OS extension manifests without awseal.json"
+              )
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as gh_out:
+              gh_out.write(f"signed={signed_flag}\n")
+              gh_out.write(f"count={res['count']}\n")
+              gh_out.write(f"public_key={res.get('public_key', '')}\n")
+          PY
+
       - name: Build & Ed25519-sign reproducible kind:ui tarball
         id: build
         if: steps.ring.outputs.should_run == 'true' && steps.ring.outputs.mode == 'build'
@@ -190,6 +243,8 @@ jobs:
           RUN_NUMBER: ${{ github.run_number }}
           GIT_SHA: ${{ github.sha }}
           GIT_REF: ${{ github.ref }}
+          EXTENSIONS_SIGNED: ${{ steps.sign_extensions.outputs.signed }}
+          EXTENSIONS_COUNT: ${{ steps.sign_extensions.outputs.count }}
         run: |
           python3 - <<'PY'
           import gzip, hashlib, io, json, os, tarfile
@@ -292,6 +347,17 @@ jobs:
                           if sub.is_file() and not sub.name.startswith(".") and "__pycache__" not in sub.parts:
                               entries.append((n, sub.relative_to(p).as_posix(), sub, 0o644))
 
+          signed_ext_dir = out_dir / "signed-extensions"
+          if signed_ext_dir.is_dir():
+              for sub in sorted(signed_ext_dir.rglob("*"), key=lambda x: x.as_posix()):
+                  if sub.is_file() and not sub.name.startswith("."):
+                      entries.append(("extensions", sub.relative_to(signed_ext_dir).as_posix(), sub, 0o644))
+          elif (root / "extensions").is_dir():
+              for sub in sorted((root / "extensions").glob("*.extension.json"), key=lambda x: x.name):
+                  if sub.is_file():
+                      ext_id = sub.name[:-len(".extension.json")]
+                      entries.append(("extensions", f"{ext_id}/extension.json", sub, 0o644))
+
           top = f"aitheros-ui-{ver}"
           manifest_files = []
           blobs = []
@@ -357,6 +423,8 @@ jobs:
               "sha256": tar_sha,
               "size_bytes": len(tar_bytes),
               "files_count": len(manifest_files),
+              "extensions_count": int(os.environ.get("EXTENSIONS_COUNT") or 0),
+              "extensions_signed": os.environ.get("EXTENSIONS_SIGNED", "").strip().lower() == "true",
               "public_key": pub_hex,
               "git_rev": git_sha,
               "git_ref": git_ref,

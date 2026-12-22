@@ -72,7 +72,7 @@ export default tseslint.config(
     },
   },
   {
-    files: ['electron/**/*.cjs', 'scripts/**/*.cjs'],
+    files: ['electron/**/*.cjs', 'scripts/**/*.cjs', 'test/**/*.cjs'],
     languageOptions: {
       globals: globals.node,
       sourceType: 'commonjs',
@@ -85,7 +85,7 @@ export default tseslint.config(
     // ESM siblings get node globals WITHOUT the commonjs wrapper — declaring
     // `const __dirname = ...` is correct runtime code in a real .mjs and must
     // not be reported as a redeclare of a builtin.
-    files: ['electron/**/*.mjs', 'scripts/**/*.mjs'],
+    files: ['electron/**/*.mjs', 'scripts/**/*.mjs', 'test/**/*.mjs'],
     languageOptions: {
       globals: globals.node,
     },

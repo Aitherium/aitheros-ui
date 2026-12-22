@@ -29,6 +29,7 @@ import socketserver
 import ssl
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -39,6 +40,15 @@ import urllib.request
 import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+for _wm_dir in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
+    _wm_s = str(_wm_dir)
+    if _wm_dir.is_dir() and _wm_s not in sys.path:
+        sys.path.insert(0, _wm_s)
+try:
+    import awnix_wm as _awnix_wm
+except Exception:
+    _awnix_wm = None
 
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("AWNIX_STRATA_PORT", "9445"))
@@ -2977,8 +2987,10 @@ def _strata_hypr_env() -> Dict[str, str]:
 
 
 def _strata_cursorpos(env: Dict[str, str]) -> Tuple[int, int]:
-    out = subprocess.check_output(["hyprctl", "cursorpos"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=0.5).strip()
-    a, b = out.split(",", 1)
+    out = (_awnix_wm.hypr_socket("cursorpos", timeout=0.5) if _awnix_wm is not None else None) or ""
+    if not out.strip():
+        out = subprocess.check_output(["hyprctl", "cursorpos"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=0.5).strip()
+    a, b = out.strip().split(",", 1)
     return int(a.strip()), int(b.strip())
 
 
@@ -2987,19 +2999,23 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
         pass
 
     def _handle_win_drag(self, path: str) -> None:
-        env = _strata_hypr_env()
+        env = _awnix_wm.hypr_env() if _awnix_wm is not None else _strata_hypr_env()
         try:
+            if _awnix_wm is None:
+                self._send_json(503, {"ok": False, "error": "awnix_wm unavailable"})
+                return
             if path == "/api/win/fullscreen":
-                subprocess.run(["hyprctl", "dispatch", "fullscreen", "1"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=0.6)
+                _awnix_wm.hypr_dispatch("fullscreen", "1")
                 self._send_json(200, {"ok": True})
                 return
             if path == "/api/win/drag_start":
-                aw = json.loads(subprocess.check_output(["hyprctl", "activewindow", "-j"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=0.6))
+                aw = _awnix_wm.hypr_json(["activewindow"]) or {}
                 addr = str(aw.get("address") or "")
                 at = aw.get("at") or [0, 0]
                 cx, cy = _strata_cursorpos(env)
                 if addr and not aw.get("floating"):
-                    subprocess.run(["hyprctl", "dispatch", "setfloating", f"address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=0.6)
+                    if not _awnix_wm.is_special_workspace(aw) and _awnix_wm.classify_window(aw).get("manageable"):
+                        _awnix_wm.hypr_dispatch("setfloating", f"address:{addr}")
                 _WIN_DRAG.update({"addr": addr, "ox": int(at[0]), "oy": int(at[1]), "cx": cx, "cy": cy})
                 self._send_json(200, {"ok": True})
                 return
@@ -3007,7 +3023,7 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
                 cx, cy = _strata_cursorpos(env)
                 nx = _WIN_DRAG["ox"] + (cx - _WIN_DRAG["cx"])
                 ny = max(30, _WIN_DRAG["oy"] + (cy - _WIN_DRAG["cy"]))
-                subprocess.run(["hyprctl", "dispatch", "movewindowpixel", "exact", str(nx), f"{ny},address:{_WIN_DRAG['addr']}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=0.5)
+                _awnix_wm.hypr_dispatch("movewindowpixel", f"exact {nx} {ny},address:{_WIN_DRAG['addr']}")
                 self._send_json(200, {"ok": True})
                 return
         except Exception as exc:
