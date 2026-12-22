@@ -214,15 +214,17 @@ let editingLayout = false;
  * SPLIT of the page area. They are different things.)
  */
 let stagingMenu = false;
+/** The Tab Manager / Search popover (#tabmanager) is open: page views step aside so it stays above them. */
+let tabManagerOpen = false;
 /**
  * A tab is being dragged onto the page area to split it (browser-chrome.html's tab
  * drag). The page views step aside for the gesture -- a view under the cursor would
  * swallow the drop -- and the chrome page draws the left/right drop zones.
  */
 let stageDragging = false;
-/** Page views give the chrome page the whole window (a drag, edit-layout, a split drag, the stage panel). */
+/** Page views give the chrome page the whole window (a drag, edit-layout, a split drag, the stage/tab manager panel). */
 function viewsAside() {
-  return dragging || editingLayout || stageDragging || stagingMenu;
+  return dragging || editingLayout || stageDragging || stagingMenu || (typeof tabManagerOpen !== "undefined" && tabManagerOpen);
 }
 
 /**
@@ -525,11 +527,14 @@ function tabList() {
     const view = viewOf(t.id);
     const tab = tabs.get(t.id) || {};
     const url = view ? view.webContents.getURL() : (discarded.get(t.id) || {}).url || "";
+    let audible = false;
+    try { audible = Boolean(view && view.webContents.isCurrentlyAudible()); } catch { /* gone */ }
     return {
       id: t.id,
       by: t.by,
       kind: t.kind || "web",
       pinned: Boolean(t.pinned),
+      systemPinned: Boolean(t.pinned && tab.key),
       label: tab.label || "",
       badge: tab.key === "inbox" && inbox.count > 0 ? inbox.count : 0,
       active: t.id === snap.active,
@@ -537,6 +542,7 @@ function tabList() {
       url,
       title: view ? view.webContents.getTitle() : (discarded.get(t.id) || {}).title || "",
       loading: view ? view.webContents.isLoading() : false,
+      audible,
       popped: popped.has(t.id),
       // The split pane this tab shows in (0, 1, 2), or -1 when the page is not split
       // or this tab is not one of its panes.
@@ -566,6 +572,7 @@ function state() {
     agent: gate.snapshot(),
     contextPush: lastContextPush,
     tabs: tabList(),
+    recentlyClosed: closedTabs.list(),
     // The stage switcher (left of the strip): every stage, the one you are in, and what
     // its workspace binding really means right now (stageScope().live / .reason).
     stages: { list: browserStages.list(getStages()), active: activeStageId(),
@@ -2628,6 +2635,12 @@ function runBrowserAction(action, arg, id = tabs.active) {
       const last = closedTabs.pop();
       if (last) openTab("you", last.url);
       return true;
+    }
+    case "tab-search": {
+      if (win && !win.isDestroyed()) {
+        try { win.webContents.focus(); } catch { /* ignore */ }
+      }
+      return sendToChrome("desk:browser-tab-search-toggle");
     }
     case "next-tab": case "prev-tab": {
       if (order.length > 1) showTab(order[(at + (action === "next-tab" ? 1 : -1) + order.length) % order.length]);
@@ -4977,13 +4990,78 @@ function closeTab(id, by = "you") {
     const next = tabs.tabs.find((t) => tabStage(t.id) === activeStageId() && !popped.has(t.id));
     if (next) tabs.activate(next.id);
   }
-  if (tabs.tabs.length === 0 && win && !win.isDestroyed()) openTab("you", homeUrl());
+  const hasActiveStageTab = tabs.tabs.some((t) => tabStage(t.id) === activeStageId());
+  if ((tabs.tabs.length === 0 || !hasActiveStageTab) && win && !win.isDestroyed()) {
+    openTab("you", homeUrl(), { activate: true, stage: activeStageId() });
+  }
   // The document follows the strip: a closed tab is not brought back by a later switch.
   captureStage(before && before.stage ? before.stage : activeStageId());
   layout();
   pushState();
   if (before && before.by === "you" && !before.private) touchSync();
   return { ok: true, closed: id, active: tabs.active };
+}
+
+/** Reorder a tab in the strip relative to `targetId` ("before" | "after"), respecting pinned tabs. */
+function reorderTab(id, targetId, position = "before") {
+  const res = tabs.moveRelative(Number(id), Number(targetId), position === "after" ? "after" : "before");
+  if (!res.ok) return res;
+  captureStage();
+  pushState();
+  return res;
+}
+
+/** Pin or unpin an owner tab (built-in console tabs with `key` remain pinned). */
+function pinTab(id, pinned = true) {
+  const tab = tabs.get(Number(id));
+  if (!tab) return { ok: false, error: `no tab ${id}` };
+  if (!pinned && tab.key) return { ok: false, error: "built-in console tabs stay pinned" };
+  const res = tabs.pin(Number(id), Boolean(pinned));
+  if (!res.ok) return res;
+  captureStage();
+  layout();
+  pushState();
+  return res;
+}
+
+/** Duplicate a tab right beside itself in the active stage. */
+function duplicateTab(id) {
+  const tab = tabs.get(Number(id));
+  if (!tab) return { ok: false, error: `no tab ${id}` };
+  const view = viewOf(tab.id);
+  const url = (view ? view.webContents.getURL() : (discarded.get(tab.id) || {}).url) || homeUrl();
+  const opened = openTab("you", url, { activate: true, after: tab.id, private: Boolean(tab.private) });
+  return opened.ok ? { ok: true, id: opened.id } : opened;
+}
+
+/** Bulk close ("left" | "right" | "others" | "all") unpinned tabs in the active stage.
+ *  If zero tabs remain in the active stage, spawns 1 fresh home tab rather than killing the window. */
+function closeTabsBulk(kind, anchorId = null) {
+  const stageId = activeStageId();
+  const ids = tabs.closeIdsFor(String(kind || ""), anchorId == null ? null : Number(anchorId), {
+    filter: (t) => tabStage(t.id) === stageId,
+    by: "you",
+  });
+  const closed = [];
+  for (const tid of ids) {
+    const r = closeTab(tid, "you");
+    if (r && r.ok) closed.push(tid);
+  }
+  const remaining = tabs.tabs.some((t) => tabStage(t.id) === stageId);
+  if (!remaining && win && !win.isDestroyed()) {
+    openTab("you", homeUrl(), { activate: true, stage: stageId });
+  }
+  return { ok: true, closed, active: tabs.active };
+}
+
+/** Reopen a recently closed tab by index (0 = most recent, Ctrl+Shift+T). */
+function reopenClosedTab(index = 0) {
+  const idx = Math.max(0, Math.floor(Number(index) || 0));
+  const entry = idx === 0 ? closedTabs.pop() : closedTabs.popAt(idx);
+  if (!entry) return { ok: false, error: "no recently closed tab" };
+  const opened = openTab("you", entry.url, { activate: true });
+  pushState();
+  return opened.ok ? { ok: true, id: opened.id, url: entry.url } : opened;
 }
 
 /** Move a tab's view into its own window (a floating pane you can put on any monitor). */
@@ -5074,6 +5152,10 @@ function showTab(id) {
   if (shown.ok) {
     layout();
     pushState();
+    const v = viewOf(id);
+    if (win && !win.isDestroyed() && win.isFocused() && v && !viewsAside() && !popped.has(id)) {
+      try { v.webContents.focus(); } catch { /* closing */ }
+    }
     scheduleContextPush(id);
   }
   return shown;
@@ -5407,6 +5489,7 @@ function createBrowserWindow({ askAgent: ask = null, url = null, home = true } =
   stage = null;
   splitGeometry = null;
   stageDragging = false;
+  tabManagerOpen = false;
   panelView = createAssistantPanel(WebContentsView);
   win.contentView.addChildView(panelView);
   void mountAwcopilotPanel(panelView);
@@ -6106,10 +6189,29 @@ function wireIpc() {
     if (layoutVerdict) return layoutVerdict;
     return { ok: false, error: "unknown rail action" };
   });
-  // A tab's right-click: Pin to canvas, pop out / dock back, close.
+  // A tab's right-click: Activate, Duplicate, Pin/Unpin, Split, Pop out, Bulk close, Reopen closed.
   ipcMain.handle("desk:browser-tab-menu", (event, id) => (fromChrome(event) ? tabMenu(Number(id)) : { ok: false }));
   // The all-tabs button beside +: the way to any tab once the strip scrolls.
   ipcMain.handle("desk:browser-tabs-menu", (event) => (fromChrome(event) ? tabsMenu() : { ok: false }));
+  ipcMain.handle("desk:browser-tab-reorder", (event, id, targetId, position) =>
+    (fromChrome(event) ? reorderTab(Number(id), Number(targetId), String(position || "before")) : { ok: false }));
+  ipcMain.handle("desk:browser-tab-pin", (event, id, pinned) =>
+    (fromChrome(event) ? pinTab(Number(id), Boolean(pinned)) : { ok: false }));
+  ipcMain.handle("desk:browser-tab-duplicate", (event, id) =>
+    (fromChrome(event) ? duplicateTab(Number(id)) : { ok: false }));
+  ipcMain.handle("desk:browser-tab-close-bulk", (event, kind, anchorId) =>
+    (fromChrome(event) ? closeTabsBulk(String(kind || ""), anchorId == null ? null : Number(anchorId)) : { ok: false }));
+  ipcMain.handle("desk:browser-tab-reopen-closed", (event, index) =>
+    (fromChrome(event) ? reopenClosedTab(Number(index) || 0) : { ok: false }));
+  ipcMain.handle("desk:browser-tab-manager", (event, open) => {
+    if (!fromChrome(event)) return { ok: false };
+    const want = open === true || open === "true";
+    if (want !== tabManagerOpen) {
+      tabManagerOpen = want;
+      layout();
+    }
+    return { ok: true, open: tabManagerOpen };
+  });
   // The stage switcher left of the strip (browser-stages.cjs): switch / create / rename /
   // move / delete / assign workspace. Only the browser's own chrome, like the strip.
   ipcMain.handle("desk:browser-stage", (event, action, arg) => {
@@ -6702,7 +6804,18 @@ function tabMenu(id) {
   // "Pin this tab to desktop" is desk-pins-ink's `pins.tab` command (a card on the real
   // desktop); the row is live only once the registry carries it.
   const desktopPin = Boolean(require("./command-registry.cjs").byId("pins.tab")) && Boolean(shellHost);
+  const stageFilter = (t) => tabStage(t.id) === activeStageId();
+  const leftIds = tabs.closeIdsFor("left", id, { filter: stageFilter });
+  const rightIds = tabs.closeIdsFor("right", id, { filter: stageFilter });
+  const otherIds = tabs.closeIdsFor("others", id, { filter: stageFilter });
+  const allIds = tabs.closeIdsFor("all", id, { filter: stageFilter });
+  const hasClosed = closedTabs.list().length > 0;
   const template = [
+    tabs.active !== id ? { label: "Activate tab", click: () => showTab(id) } : null,
+    { label: "Duplicate tab", click: () => duplicateTab(id) },
+    { label: tab.pinned ? "Unpin tab" : "Pin tab", enabled: tab.by === "you" && !tab.key,
+      click: () => pinTab(id, !tab.pinned) },
+    { type: "separator" },
     { label: "Pin to canvas", enabled: pinnable, click: () => void pinToCanvas(url, title) },
     { label: "Save to AitherOne page", enabled: Boolean(url) && !tab.private,
       click: () => { tabs.activate(id); void runBrowserAction("save-to-page", "", id); } },
@@ -6719,9 +6832,17 @@ function tabMenu(id) {
     stage ? { label: "Unsplit", click: () => unsplitStage() } : null,
     { type: "separator" },
     popped.has(id) ? { label: "Dock back into the browser", click: () => dockTab(id) }
-      : { label: "Pop out into its own window", click: () => popOutTab(id) },
+      : { label: "Pop out to new window", click: () => popOutTab(id) },
+    { type: "separator" },
+    { label: "Close tab", enabled: !tab.pinned, click: () => closeTab(id) },
+    { label: "Close tabs to the left", enabled: leftIds.length > 0, click: () => closeTabsBulk("left", id) },
+    { label: "Close tabs to the right", enabled: rightIds.length > 0, click: () => closeTabsBulk("right", id) },
+    { label: "Close other tabs", enabled: otherIds.length > 0, click: () => closeTabsBulk("others", id) },
+    { label: "Close all tabs", enabled: allIds.length > 0, click: () => closeTabsBulk("all", id) },
+    { type: "separator" },
+    { label: "Reopen last closed tab", accelerator: "CmdOrCtrl+Shift+T", enabled: hasClosed,
+      click: () => reopenClosedTab(0) },
   ].filter(Boolean);
-  if (!tab.pinned) template.push({ label: "Close tab", click: () => closeTab(id) });
   Menu.buildFromTemplate(template).popup({ window: win });
   return { ok: true };
 }

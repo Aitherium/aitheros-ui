@@ -213,15 +213,17 @@
      says more is there) and the all-tabs button lists every tab. + and the all-tabs
      button sit OUTSIDE the scroller, so they never scroll away. */
   #tabbar { position: relative; height: 34px; display: flex; align-items: flex-end; gap: 2px; padding: 4px 8px 0; background: var(--bg-deep, var(--bg)); }
-  .tabs { flex: 0 1 auto; min-width: 0; height: 30px; display: flex; align-items: flex-end; gap: 2px;
-    overflow-x: auto; overflow-y: hidden; scrollbar-width: none; overscroll-behavior-x: contain; }
-  .tabs.more-left { -webkit-mask-image: linear-gradient(to right, transparent, #000 28px); mask-image: linear-gradient(to right, transparent, #000 28px); }
-  .tabs.more-right { -webkit-mask-image: linear-gradient(to left, transparent, #000 28px); mask-image: linear-gradient(to left, transparent, #000 28px); }
-  .tabs.more-left.more-right { -webkit-mask-image: linear-gradient(to right, transparent, #000 28px, #000 calc(100% - 28px), transparent);
-    mask-image: linear-gradient(to right, transparent, #000 28px, #000 calc(100% - 28px), transparent); }
-  .tab { display: flex; align-items: center; gap: 6px; height: 30px; min-width: 112px; max-width: 220px; flex: 0 1 200px;
+  .tabs { flex: 1 1 auto; min-width: 0; height: 30px; display: flex; align-items: flex-end; gap: 2px;
+    overflow-x: auto; overflow-y: hidden; scrollbar-width: none; overscroll-behavior-x: contain; scroll-behavior: smooth; }
+  .tabs::-webkit-scrollbar { display: none; }
+  .tabs.more-left { -webkit-mask-image: linear-gradient(to right, transparent, #000 22px); mask-image: linear-gradient(to right, transparent, #000 22px); }
+  .tabs.more-right { -webkit-mask-image: linear-gradient(to left, transparent, #000 22px); mask-image: linear-gradient(to left, transparent, #000 22px); }
+  .tabs.more-left.more-right { -webkit-mask-image: linear-gradient(to right, transparent, #000 22px, #000 calc(100% - 22px), transparent);
+    mask-image: linear-gradient(to right, transparent, #000 22px, #000 calc(100% - 22px), transparent); }
+  .tab { position: relative; display: flex; align-items: center; gap: 6px; height: 30px; min-width: 120px; max-width: 220px; flex: 1 0 120px;
     padding: 0 6px 0 10px; border-radius: 8px 8px 0 0; border: 1px solid transparent; border-bottom: 0;
-    background: transparent; color: var(--muted); cursor: pointer; font: inherit; font-size: 12px; }
+    background: transparent; color: var(--muted); cursor: pointer; font: inherit; font-size: 12px;
+    transition: background .12s, border-color .12s, box-shadow .16s; user-select: none; }
   /* The extra controls (pop out, share) take a title's room only while the tab is hovered or
      focused. A popped tab keeps its dock-back arrow and a shared tab its lit mark: those are state. */
   .tab .x.pop, .tab .x.share:not(.on) { display: none; }
@@ -229,23 +231,71 @@
   .tab:hover .x.share, .tab:focus-within .x.share { display: block; }
   .tab:hover { background: var(--surface-900, var(--panel)); color: var(--fg); }
   .tab.active { background: var(--bg); border-color: var(--line); color: var(--fg); }
+  .tab.gesture-flash { box-shadow: inset 0 0 0 1px var(--primary, #7cd), 0 0 10px color-mix(in srgb, var(--primary, #7cd) 35%, transparent); }
+  .tab.gesture-blocked { box-shadow: inset 0 0 0 1px var(--warning, #fbbf24); }
+  .tab.drop-before::before, .tab.drop-after::after { content: ""; position: absolute; top: 3px; bottom: 3px; width: 2px;
+    border-radius: 2px; background: var(--primary, #7cd); box-shadow: 0 0 8px var(--primary, #7cd); pointer-events: none; }
+  .tab.drop-before::before { left: -2px; }
+  .tab.drop-after::after { right: -2px; }
   .tab .who { width: 7px; height: 7px; border-radius: 50%; flex: none; background: transparent; }
   .tab.agent .who { background: var(--agent-purple); }
+  .tab .pin-ic { flex: none; font-size: 10px; opacity: .78; line-height: 1; }
+  .tab .audio-ic { flex: none; font-size: 11px; color: var(--primary, #7cd); line-height: 1; }
   .tab .t { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: left; }
   .tab .x { width: 18px; height: 18px; border-radius: 4px; border: 0; background: none; color: inherit; cursor: pointer;
     line-height: 18px; padding: 0; flex: none; }
   .tab .x:hover { background: var(--surface-800, var(--line)); }
   .tab .x.share.on { color: var(--accent, #a78bfa); }
   .tab .signin { width: 14px; font-size: 11px; color: var(--warning); flex: none; }
-  .tab.pinned { flex: 0 0 auto; min-width: 0; padding-right: 10px; }
+  .tab.pinned { flex: 0 0 auto; min-width: 0; max-width: 150px; padding: 0 10px 0 8px; }
   .tab.aither .who { background: var(--primary, var(--fg)); opacity: .7; }
   .tab .badge { min-width: 18px; height: 16px; padding: 0 5px; border-radius: 8px; font-size: 10px; line-height: 16px;
     text-align: center; background: var(--destructive); color: var(--fg); flex: none; }
-  #newtab, #tabsall { height: 26px; width: 28px; margin-bottom: 2px; border-radius: 6px; border: 0; background: none;
+  .tab-scroll { height: 26px; width: 22px; margin-bottom: 2px; border-radius: 6px; border: 1px solid transparent; background: none;
+    color: var(--muted); cursor: pointer; font-size: 16px; line-height: 1; padding: 0; flex: none; display: inline-flex;
+    align-items: center; justify-content: center; }
+  .tab-scroll[hidden] { display: none; }
+  .tab-scroll:hover { color: var(--fg); background: var(--surface-900, var(--panel)); border-color: var(--line); }
+  #newtab { height: 26px; width: 28px; margin-bottom: 2px; border-radius: 6px; border: 0; background: none;
     color: var(--muted); cursor: pointer; font-size: 16px; flex: none; }
-  #tabsall { font-size: 13px; }
-  #tabsall[hidden] { display: none; }
-  #newtab:hover, #tabsall:hover { color: var(--fg); background: var(--surface-900, var(--panel)); }
+  #tabsall { height: 26px; min-width: 36px; padding: 0 7px; margin-bottom: 2px; border-radius: 6px; border: 1px solid var(--line);
+    background: var(--btn); color: var(--fg); cursor: pointer; font: inherit; font-size: 11.5px; flex: none;
+    display: inline-flex; align-items: center; justify-content: center; gap: 3px; }
+  #tabsall .caret { color: var(--muted); font-size: 10px; }
+  #newtab:hover { color: var(--fg); background: var(--surface-900, var(--panel)); }
+  #tabsall:hover, #tabsall[aria-expanded="true"] { border-color: var(--primary, #7cd); color: var(--fg); }
+  /* Tab Manager / Quick Search popover (Ctrl+Shift+A or ▾ button). Page views step aside while open. */
+  #tabmanager { position: absolute; top: 36px; right: 8px; z-index: 60; width: 390px; max-width: calc(100vw - 24px); max-height: 74vh;
+    display: flex; flex-direction: column; gap: 6px; padding: 8px; border: 1px solid var(--line); border-radius: 12px;
+    background: var(--bg-deep, var(--bg)); box-shadow: 0 14px 36px rgba(0, 0, 0, .55); font-size: 12px; }
+  #tabmanager[hidden] { display: none; }
+  #tabmanager .tm-head { display: flex; align-items: center; gap: 6px; }
+  #tabmanager input { flex: 1; min-width: 0; height: 28px; border-radius: 7px; border: 1px solid var(--line);
+    background: var(--panel); color: var(--fg); padding: 0 9px; font: inherit; font-size: 12px; }
+  #tabmanager input:focus { outline: none; border-color: var(--primary, #7cd); }
+  #tabmanager .tm-acts { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+  #tabmanager .tm-acts button { height: 24px; padding: 0 8px; border-radius: 6px; border: 1px solid var(--line);
+    background: var(--btn); color: var(--fg); cursor: pointer; font: inherit; font-size: 11px; }
+  #tabmanager .tm-acts button:hover:not(:disabled) { border-color: var(--primary, #7cd); }
+  #tabmanager .tm-acts button:disabled { opacity: .4; cursor: default; }
+  #tabmanager .tm-list { overflow-y: auto; display: flex; flex-direction: column; gap: 2px; max-height: 56vh; padding-right: 2px; }
+  #tabmanager .tm-sec { margin: 6px 4px 2px; font-size: 10px; font-weight: 600; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); }
+  #tabmanager .tm-row { display: flex; align-items: center; gap: 6px; padding: 5px 7px; border-radius: 7px; border: 1px solid transparent;
+    background: transparent; color: var(--fg); cursor: pointer; text-align: left; }
+  #tabmanager .tm-row:hover, #tabmanager .tm-row.sel { background: var(--surface-900, var(--panel)); border-color: var(--line); }
+  #tabmanager .tm-row.active { border-color: color-mix(in srgb, var(--primary, #7cd) 55%, var(--line));
+    background: color-mix(in srgb, var(--primary, #7cd) 12%, transparent); }
+  #tabmanager .tm-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--surface-500, #555); }
+  #tabmanager .tm-row.active .tm-dot { background: var(--primary, #7cd); }
+  #tabmanager .tm-row.agent .tm-dot { background: var(--agent-purple, #96f); }
+  #tabmanager .tm-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  #tabmanager .tm-title { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 500; }
+  #tabmanager .tm-sub { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 10.5px; color: var(--muted); }
+  #tabmanager .tm-badges { display: inline-flex; align-items: center; gap: 4px; flex: none; font-size: 10.5px; color: var(--muted); }
+  #tabmanager .tm-btn { width: 22px; height: 22px; border: 0; border-radius: 5px; background: none; color: var(--muted);
+    cursor: pointer; padding: 0; flex: none; display: inline-flex; align-items: center; justify-content: center; font-size: 12px; }
+  #tabmanager .tm-btn:hover { background: var(--surface-800, var(--line)); color: var(--fg); }
+  #tabmanager .tm-empty { padding: 10px 6px; color: var(--muted); text-align: center; font-size: 11.5px; }
   /* STAGES: the switcher, left of the tabs. The dot is the workspace binding: hollow =
      your own session, lit = this stage's workspace, amber = bound to a workspace this
      desk is not in (its tabs open in your own session; the tooltip says so). */
@@ -393,9 +443,23 @@
       </div>
       <div class="note" id="stage-note"></div>
     </div>
+    <button id="tabs-scroll-left" class="tab-scroll" hidden title="Scroll tabs left" aria-label="Scroll tabs left">&#8249;</button>
     <div id="tabs" class="tabs" role="tablist" aria-label="Tabs"></div>
-    <button id="newtab" title="New tab" aria-label="New tab">+</button>
-    <button id="tabsall" hidden title="All tabs" aria-label="All tabs" aria-haspopup="menu">&#8964;</button>
+    <button id="tabs-scroll-right" class="tab-scroll" hidden title="Scroll tabs right" aria-label="Scroll tabs right">&#8250;</button>
+    <button id="newtab" title="New tab (Ctrl+T)" aria-label="New tab">+</button>
+    <button id="tabsall" title="Search &amp; manage tabs (Ctrl+Shift+A)" aria-label="Search and manage tabs" aria-haspopup="dialog" aria-expanded="false"><span id="tabsall-count">0</span><span class="caret">&#9662;</span></button>
+    <div id="tabmanager" hidden role="dialog" aria-label="Tab manager">
+      <div class="tm-head">
+        <input id="tm-search" type="search" spellcheck="false" autocomplete="off" placeholder="Search open &amp; recently closed tabs…" aria-label="Search tabs" />
+      </div>
+      <div class="tm-acts">
+        <button id="tm-new" type="button" title="Open a new tab (Ctrl+T)">+ New</button>
+        <button id="tm-reopen" type="button" title="Reopen last closed tab (Ctrl+Shift+T)">↻ Reopen</button>
+        <button id="tm-close-others" type="button" title="Close all other unpinned tabs">Close others</button>
+        <button id="tm-close-all" type="button" title="Close all unpinned tabs">Close all</button>
+      </div>
+      <div id="tm-list" class="tm-list"></div>
+    </div>
   </div>
   <div class="bar">
     <button id="back" title="Back" aria-label="Back">&#8592;</button>
@@ -429,6 +493,7 @@
   <div id="bmbar" hidden role="toolbar" aria-label="Bookmarks bar"></div>
   </div>
 <script src="middle-drag.js"></script>
+<script src="tab-gestures.js"></script>
 <script>
   const api = window.aitherBrowser;
   const $ = (id) => document.getElementById(id);
@@ -484,6 +549,7 @@
       : (scope.reason || `Workspace ${scope.workspace}.`);
   };
   async function setStagePanel(open) {
+    if (open && tabManagerVisible) await setTabManager(false);
     stageOpen = Boolean(open);
     $("stagepanel").hidden = !stageOpen;
     $("stagebtn").setAttribute("aria-expanded", String(stageOpen));
@@ -748,61 +814,285 @@
   // Idle, the indicator dot IS the take-over control (the button shows while an agent drives).
   $("banner").onclick = (e) => { if ($("banner").classList.contains("idle") && e.target.tagName !== "BUTTON") api.takeOver(); };
 
-  // The strip scrolls once its tabs reach their minimum width. Then: the wheel scrolls it
-  // sideways, a faded edge says more is there, the all-tabs button (a menu main draws)
-  // reaches any tab, and the active tab is kept in view when it CHANGES -- never on every
-  // state push, which would yank the strip back while the owner scrolls through it.
+  // The strip scrolls once its tabs reach their minimum width (120px). Left/right scroll
+  // buttons + fade masks indicate overflow; 2-finger horizontal swipe cycles tabs cleanly,
+  // 2-finger down closes the hovered unpinned tab, 2-finger up opens a new tab, middle-click
+  // closes, double-click on empty strip opens a new tab, and Ctrl+Shift+A / ▾ opens Tab Manager.
+  let lastTabs = [];
+  let lastRecentlyClosed = [];
+  let tabManagerVisible = false;
+  let tmSelectedIdx = 0;
+
   function stripOverflow() {
     const strip = $("tabs");
     const over = strip.scrollWidth > strip.clientWidth + 1;
-    $("tabsall").hidden = !over;
-    strip.classList.toggle("more-left", over && strip.scrollLeft > 1);
-    strip.classList.toggle("more-right", over && strip.scrollLeft + strip.clientWidth < strip.scrollWidth - 1);
+    const moreLeft = over && strip.scrollLeft > 1;
+    const moreRight = over && strip.scrollLeft + strip.clientWidth < strip.scrollWidth - 1;
+    strip.classList.toggle("more-left", moreLeft);
+    strip.classList.toggle("more-right", moreRight);
+    $("tabs-scroll-left").hidden = !moreLeft;
+    $("tabs-scroll-right").hidden = !moreRight;
   }
   function keepInView(tab) {
+    if (window.AitherTabGestures && typeof window.AitherTabGestures.scrollTabIntoView === "function") {
+      window.AitherTabGestures.scrollTabIntoView(tab);
+      return;
+    }
     const strip = $("tabs");
     const r = tab.getBoundingClientRect();
     const s = strip.getBoundingClientRect();
     if (r.left < s.left) strip.scrollLeft -= s.left - r.left + 24;
     else if (r.right > s.right) strip.scrollLeft += r.right - s.right + 24;
   }
-  $("tabs").addEventListener("wheel", (e) => {
-    const strip = $("tabs");
-    if (strip.scrollWidth <= strip.clientWidth + 1) return;
-    const d = Math.abs(e.deltaY) > Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
-    if (!d) return;
-    e.preventDefault();
-    strip.scrollLeft += d;
-  }, { passive: false });
+  $("tabs-scroll-left").onclick = () => $("tabs").scrollBy({ left: -240, behavior: "smooth" });
+  $("tabs-scroll-right").onclick = () => $("tabs").scrollBy({ left: 240, behavior: "smooth" });
   $("tabs").addEventListener("scroll", stripOverflow, { passive: true });
   window.addEventListener("resize", stripOverflow);
-  $("tabsall").onclick = () => { if (typeof api.tabsMenu === "function") void api.tabsMenu(); };
+
+  if (window.AitherTabGestures && typeof window.AitherTabGestures.attachTabGestures === "function") {
+    window.AitherTabGestures.attachTabGestures($("tabs"), {
+      tabSelector: ".tab",
+      dblClickContainer: $("tabbar"),
+      getTabId: (el) => Number(el && el.dataset ? el.dataset.id : NaN),
+      isPinned: (el) => Boolean(el && el.classList && el.classList.contains("pinned")),
+      getTabIds: () => lastTabs.map((t) => t.id),
+      getActiveTabId: () => {
+        const cur = lastTabs.find((t) => t.active);
+        return cur ? cur.id : null;
+      },
+      onCycle: (targetId) => {
+        if (Number.isFinite(targetId)) api.activateTab(targetId);
+      },
+      onClose: (targetId) => {
+        if (Number.isFinite(targetId)) api.closeTab(targetId);
+      },
+      onCloseBlocked: () => {
+        $("err").textContent = "Pinned tab — unpin via right-click menu to close";
+      },
+      onNewTab: () => {
+        void api.newTab();
+      },
+    });
+  }
+
+  async function setTabManager(open) {
+    const want = Boolean(open);
+    if (want && stageOpen) await setStagePanel(false);
+    tabManagerVisible = want;
+    $("tabmanager").hidden = !want;
+    $("tabsall").setAttribute("aria-expanded", String(want));
+    if (typeof api.tabManagerOpen === "function") await api.tabManagerOpen(want);
+    if (want) {
+      $("tm-search").value = "";
+      tmSelectedIdx = 0;
+      renderTabManager();
+      requestAnimationFrame(() => { $("tm-search").focus(); });
+    }
+  }
+  const closeTabManager = () => { if (tabManagerVisible) void setTabManager(false); };
+  $("tabsall").onclick = (e) => { e.stopPropagation(); void setTabManager(!tabManagerVisible); };
+  $("tabsall").oncontextmenu = (e) => { e.preventDefault(); if (typeof api.tabsMenu === "function") void api.tabsMenu(); };
+  $("tabmanager").onclick = (e) => e.stopPropagation();
+  document.addEventListener("click", closeTabManager);
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && tabManagerVisible) {
+      e.preventDefault();
+      closeTabManager();
+    } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && String(e.key || "").toLowerCase() === "a") {
+      e.preventDefault();
+      void setTabManager(!tabManagerVisible);
+    }
+  });
+  if (typeof api.onTabSearchToggle === "function") {
+    api.onTabSearchToggle(() => void setTabManager(!tabManagerVisible));
+  }
+  $("tm-new").onclick = () => { closeTabManager(); void api.newTab(); };
+  $("tm-reopen").onclick = () => { closeTabManager(); if (typeof api.reopenClosed === "function") void api.reopenClosed(0); };
+  $("tm-close-others").onclick = () => {
+    const cur = lastTabs.find((t) => t.active);
+    if (cur && typeof api.closeBulk === "function") void api.closeBulk("others", cur.id);
+  };
+  $("tm-close-all").onclick = () => {
+    if (typeof api.closeBulk === "function") void api.closeBulk("all", null);
+    closeTabManager();
+  };
+  $("tm-search").addEventListener("input", () => { tmSelectedIdx = 0; renderTabManager(); });
+  $("tm-search").addEventListener("keydown", (e) => {
+    const rows = Array.from($("tm-list").querySelectorAll(".tm-row"));
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if (rows.length) { tmSelectedIdx = (tmSelectedIdx + 1) % rows.length; updateTmSelection(rows); }
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      if (rows.length) { tmSelectedIdx = (tmSelectedIdx - 1 + rows.length) % rows.length; updateTmSelection(rows); }
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      const pick = rows[tmSelectedIdx] || rows[0];
+      if (pick) pick.click();
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      closeTabManager();
+    }
+  });
+  function updateTmSelection(rows) {
+    rows.forEach((r, i) => r.classList.toggle("sel", i === tmSelectedIdx));
+    if (rows[tmSelectedIdx] && typeof rows[tmSelectedIdx].scrollIntoView === "function") {
+      rows[tmSelectedIdx].scrollIntoView({ block: "nearest" });
+    }
+  }
+  function renderTabManager() {
+    if (!tabManagerVisible) return;
+    const list = $("tm-list");
+    list.textContent = "";
+    const q = ($("tm-search").value || "").trim().toLowerCase();
+    const match = (title, url) => !q || `${title || ""} ${url || ""}`.toLowerCase().includes(q);
+    const openRows = lastTabs.filter((t) => match(t.pinned && t.label ? t.label : t.title, t.url));
+    const closedRows = (lastRecentlyClosed || [])
+      .map((item, idx) => ({ ...item, idx }))
+      .filter((item) => match(item.title, item.url));
+
+    const activeTab = lastTabs.find((t) => t.active);
+    const closableOthers = lastTabs.filter((t) => !t.pinned && (!activeTab || t.id !== activeTab.id)).length;
+    const closableAll = lastTabs.filter((t) => !t.pinned).length;
+    $("tm-reopen").disabled = !(lastRecentlyClosed && lastRecentlyClosed.length > 0);
+    $("tm-close-others").disabled = closableOthers === 0;
+    $("tm-close-all").disabled = closableAll === 0;
+
+    const addSec = (text) => {
+      const h = document.createElement("div");
+      h.className = "tm-sec";
+      h.textContent = text;
+      list.append(h);
+    };
+
+    addSec(`Open tabs (${openRows.length})`);
+    if (!openRows.length) {
+      const empty = document.createElement("div");
+      empty.className = "tm-empty";
+      empty.textContent = q ? "No matching open tabs." : "No open tabs.";
+      list.append(empty);
+    }
+    for (const t of openRows) {
+      const row = document.createElement("div");
+      row.className = "tm-row" + (t.active ? " active" : "") + (t.by === "agent" ? " agent" : "");
+      row.setAttribute("role", "button");
+      row.tabIndex = 0;
+      const dot = document.createElement("span");
+      dot.className = "tm-dot";
+      const main = document.createElement("div");
+      main.className = "tm-main";
+      const title = document.createElement("div");
+      title.className = "tm-title";
+      title.textContent = (t.pinned && t.label ? t.label : (t.title || t.url || "New tab"));
+      const sub = document.createElement("div");
+      sub.className = "tm-sub";
+      sub.textContent = t.url || (t.by === "agent" ? "Agent tab" : "");
+      main.append(title, sub);
+      const badges = document.createElement("span");
+      badges.className = "tm-badges";
+      if (t.loading) badges.textContent += "⟳ ";
+      if (t.audible) badges.textContent += "🔊 ";
+      if (t.pinned) badges.textContent += "📌";
+      row.append(dot, main, badges);
+      if (t.by === "you" && !t.systemPinned && typeof api.pinTab === "function") {
+        const pinBtn = document.createElement("button");
+        pinBtn.className = "tm-btn";
+        pinBtn.type = "button";
+        pinBtn.textContent = t.pinned ? "✕📌" : "📌";
+        pinBtn.title = t.pinned ? "Unpin tab" : "Pin tab";
+        pinBtn.onclick = (ev) => { ev.stopPropagation(); void api.pinTab(t.id, !t.pinned); };
+        row.append(pinBtn);
+      }
+      if (!t.pinned) {
+        const closeBtn = document.createElement("button");
+        closeBtn.className = "tm-btn";
+        closeBtn.type = "button";
+        closeBtn.textContent = "×";
+        closeBtn.title = "Close tab";
+        closeBtn.onclick = (ev) => { ev.stopPropagation(); api.closeTab(t.id); };
+        row.append(closeBtn);
+      }
+      row.onclick = () => { api.activateTab(t.id); closeTabManager(); };
+      list.append(row);
+    }
+
+    if (closedRows.length) {
+      addSec(`Recently closed (${closedRows.length})`);
+      for (const item of closedRows) {
+        const row = document.createElement("div");
+        row.className = "tm-row";
+        row.setAttribute("role", "button");
+        row.tabIndex = 0;
+        const dot = document.createElement("span");
+        dot.className = "tm-dot";
+        const main = document.createElement("div");
+        main.className = "tm-main";
+        const title = document.createElement("div");
+        title.className = "tm-title";
+        title.textContent = item.title || item.url || "Closed tab";
+        const sub = document.createElement("div");
+        sub.className = "tm-sub";
+        sub.textContent = item.url || "";
+        main.append(title, sub);
+        const reopenBadge = document.createElement("span");
+        reopenBadge.className = "tm-badges";
+        reopenBadge.textContent = "↻";
+        row.append(dot, main, reopenBadge);
+        row.onclick = () => {
+          if (typeof api.reopenClosed === "function") void api.reopenClosed(item.idx);
+          closeTabManager();
+        };
+        list.append(row);
+      }
+    }
+
+    const allRows = Array.from(list.querySelectorAll(".tm-row"));
+    if (tmSelectedIdx >= allRows.length) tmSelectedIdx = Math.max(0, allRows.length - 1);
+    updateTmSelection(allRows);
+  }
   let shownActive = null;
 
   // The strip. A purple dot marks an agent's tab; the agent never drives yours.
   function renderTabs(list) {
+    lastTabs = Array.isArray(list) ? list : [];
+    $("tabsall-count").textContent = String(lastTabs.length);
     const strip = $("tabs");
-    // A tab being dragged to split the page stays in the strip: rebuilding it would
+    // A tab being dragged to reorder or split stays in the strip: rebuilding it would
     // remove the element under the drag and starve its dragend.
     if (stagedId != null) return;
     for (const node of Array.from(strip.querySelectorAll(".tab"))) node.remove();
-    for (const t of list || []) {
+    for (const t of lastTabs) {
       const tab = document.createElement("div");
       tab.className = "tab" + (t.active ? " active" : "") + (t.by === "agent" ? " agent" : "")
         + (t.pinned ? " pinned" : "") + (t.kind === "internal" || t.kind === "hosted" ? " aither" : "")
-        + (t.private ? " private" : "") + (t.popped ? " popped" : "");
+        + (t.private ? " private" : "") + (t.popped ? " popped" : "") + (t.audible ? " audio" : "");
       tab.dataset.id = String(t.id);
       tab.setAttribute("role", "tab");
       tab.setAttribute("aria-selected", String(Boolean(t.active)));
       tab.title = (t.by === "agent" ? "Agent's tab: " : "") + (t.label || t.title || t.url || "New tab");
       const who = document.createElement("span");
       who.className = "who";
+      tab.append(who);
+      if (t.pinned) {
+        const pinIc = document.createElement("span");
+        pinIc.className = "pin-ic";
+        pinIc.textContent = "📌";
+        pinIc.setAttribute("aria-hidden", "true");
+        tab.append(pinIc);
+      }
       const label = document.createElement("span");
       label.className = "t";
       // A pinned tab keeps its NAME (Inbox, AitherOS Online, Workspace), whatever the page calls itself.
       label.textContent = t.pinned && t.label ? t.label
         : t.loading && !t.title ? "Loading…" : (t.title || t.url || "New tab"); // never innerHTML
-      tab.append(who, label);
+      tab.append(label);
+      if (t.audible) {
+        const audioIc = document.createElement("span");
+        audioIc.className = "audio-ic";
+        audioIc.textContent = "🔊";
+        audioIc.title = "Playing audio";
+        tab.append(audioIc);
+      }
       // Which split pane this tab shows in (1, 2, 3): the strip says where it lives.
       if (Number.isInteger(t.pane) && t.pane >= 0) {
         const pane = document.createElement("span");
@@ -849,7 +1139,7 @@
         tab.append(key);
       }
       if (t.popped) tab.style.opacity = "0.7";
-      // Pinned tabs are the console's front door: they do not close from the strip.
+      // Pinned tabs do not close directly from the strip (unpin via right-click menu first).
       if (!t.pinned) {
         const close = document.createElement("button");
         close.className = "x";
@@ -859,8 +1149,7 @@
         tab.append(close);
       }
       tab.onclick = () => api.activateTab(t.id);
-      tab.onauxclick = (e) => { if (e.button === 1) api.closeTab(t.id); };
-      // Drag a tab onto the page area's left or right half to split it there.
+      // Drag a tab along the strip to reorder it, or down onto the page area to split it.
       tab.draggable = true;
       tab.addEventListener("dragstart", (ev) => {
         stagedId = t.id;
@@ -870,17 +1159,50 @@
         }
         document.body.classList.add("stagedrag");
         showZones();
-        // The page views step aside for the gesture so the drop lands on this page.
+        // The page views step aside for the gesture so split drops land on this page.
         void api.split({ op: "drag", on: true });
       });
-      tab.addEventListener("dragend", () => {
+      tab.addEventListener("dragover", (ev) => {
+        if (stagedId == null || stagedId === t.id) return;
+        if (ev.dataTransfer && Array.from(ev.dataTransfer.types || []).includes("Files")) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (ev.dataTransfer) ev.dataTransfer.dropEffect = "move";
+        const rect = tab.getBoundingClientRect();
+        const after = ev.clientX >= rect.left + rect.width / 2;
+        tab.classList.toggle("drop-before", !after);
+        tab.classList.toggle("drop-after", after);
+      });
+      tab.addEventListener("dragleave", () => {
+        tab.classList.remove("drop-before", "drop-after");
+      });
+      tab.addEventListener("drop", (ev) => {
+        if (stagedId == null || stagedId === t.id) return;
+        if (ev.dataTransfer && Array.from(ev.dataTransfer.types || []).includes("Files")) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        const dragged = stagedId;
+        const rect = tab.getBoundingClientRect();
+        const pos = ev.clientX >= rect.left + rect.width / 2 ? "after" : "before";
+        tab.classList.remove("drop-before", "drop-after");
         stagedId = null;
         document.body.classList.remove("stagedrag");
         for (const z of Array.from($("stage").querySelectorAll(".pane-drop"))) z.classList.remove("over");
         if (!$("stage").querySelector(".pane-divider")) $("stage").hidden = true;
         void api.split({ op: "drag", on: false });
+        if (typeof api.reorderTab === "function") void api.reorderTab(dragged, t.id, pos);
       });
-      // Right-click (or the context-menu key on a focused tab): Pin to canvas, pop out, close.
+      tab.addEventListener("dragend", () => {
+        stagedId = null;
+        document.body.classList.remove("stagedrag");
+        for (const n of Array.from(strip.querySelectorAll(".tab.drop-before, .tab.drop-after"))) {
+          n.classList.remove("drop-before", "drop-after");
+        }
+        for (const z of Array.from($("stage").querySelectorAll(".pane-drop"))) z.classList.remove("over");
+        if (!$("stage").querySelector(".pane-divider")) $("stage").hidden = true;
+        void api.split({ op: "drag", on: false });
+      });
+      // Right-click (or the context-menu key on a focused tab): Activate, Duplicate, Pin, Bulk close, Reopen.
       tab.tabIndex = 0;
       tab.oncontextmenu = (e) => { e.preventDefault(); void api.tabMenu(t.id); };
       tab.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); api.activateTab(t.id); } };
@@ -891,6 +1213,7 @@
     if (active && activeId !== shownActive) keepInView(active);
     shownActive = activeId;
     stripOverflow();
+    if (tabManagerVisible) renderTabManager();
   }
   $("handback").onclick = () => api.handBack();
 
@@ -1614,6 +1937,7 @@
 
   function render(s) {
     if (!s) return;
+    lastRecentlyClosed = Array.isArray(s.recentlyClosed) ? s.recentlyClosed : [];
     renderRail(s.rail, s.tabs);
     pageArea = s.pageRect || null;
     renderSplit(s);

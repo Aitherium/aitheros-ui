@@ -61,6 +61,7 @@ function keyAction(input) {
   if (input.shift) {
     if (lower === "n") return { action: "inprivate" };
     if (lower === "t") return { action: "reopen-closed" };
+    if (lower === "a") return { action: "tab-search" };
     if (lower === "o") return { action: "bookmarks" };
     if (lower === "b") return { action: "bookmarks-bar" };
     if (key === "Delete") return { action: "clear-data" };
@@ -148,6 +149,11 @@ function createClosedTabs(max = 25) {
       return true;
     },
     pop() { return list.shift() || null; },
+    popAt(index) {
+      const idx = Math.floor(Number(index));
+      if (!Number.isFinite(idx) || idx < 0 || idx >= list.length) return null;
+      return list.splice(idx, 1)[0] || null;
+    },
     list() { return list.slice(); },
   };
 }

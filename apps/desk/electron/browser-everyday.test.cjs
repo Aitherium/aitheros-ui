@@ -17,6 +17,7 @@ test("the standard Edge keys map to browser actions", () => {
     [key("=", { control: true }), "zoom-in"], [key("+", { control: true, shift: true }), "zoom-in"],
     [key("-", { control: true }), "zoom-out"], [key("0", { control: true }), "zoom-reset"],
     [key("N", { control: true, shift: true }), "inprivate"], [key("T", { control: true, shift: true }), "reopen-closed"],
+    [key("A", { control: true, shift: true }), "tab-search"],
     [key("Tab", { control: true }), "next-tab"], [key("Tab", { control: true, shift: true }), "prev-tab"],
     [key("F5"), "reload"], [key("F3"), "find-next"], [key("F3", { shift: true }), "find-prev"],
     [key("ArrowLeft", { alt: true }), "back"], [key("ArrowRight", { alt: true }), "forward"],
@@ -92,8 +93,8 @@ test("recently closed keeps owner web tabs only, newest first", () => {
   closed.push({ by: "you", url: "https://1.test/" });
   closed.push({ by: "you", url: "https://2.test/" });
   closed.push({ by: "you", url: "https://3.test/" });
+  assert.equal(closed.popAt(1).url, "https://2.test/");
   assert.equal(closed.pop().url, "https://3.test/");
-  assert.equal(closed.pop().url, "https://2.test/");
   assert.equal(closed.pop(), null);
 });
 

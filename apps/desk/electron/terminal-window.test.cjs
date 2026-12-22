@@ -7,6 +7,7 @@ const {
   defaultTerminalZoom,
   fromTerminalPage,
   nextZoomFactor,
+  tabShortcutForInput,
   terminalHandlers,
   zoomActionForInput,
 } = require("./terminal-window.cjs");
@@ -118,4 +119,19 @@ test("HiDPI default zoom & symmetric Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0 shortcuts
   assert.equal(rIn.factor, 1.35);
   assert.equal(rIn.pct, 100);
   assert.equal(emitted.length, 2);
+});
+
+test("tabShortcutForInput maps standard tab management shortcuts consistently", () => {
+  const key = (k, mods = {}) => ({ type: "keyDown", key: k, ...mods });
+  assert.deepEqual(tabShortcutForInput(key("Tab", { control: true })), { action: "next-tab" });
+  assert.deepEqual(tabShortcutForInput(key("Tab", { control: true, shift: true })), { action: "prev-tab" });
+  assert.deepEqual(tabShortcutForInput(key("t", { control: true })), { action: "new-tab" });
+  assert.deepEqual(tabShortcutForInput(key("w", { control: true })), { action: "close-tab" });
+  assert.deepEqual(tabShortcutForInput(key("W", { control: true, shift: true })), { action: "close-tab" });
+  assert.deepEqual(tabShortcutForInput(key("T", { control: true, shift: true })), { action: "reopen-closed" });
+  assert.deepEqual(tabShortcutForInput(key("A", { control: true, shift: true })), { action: "tab-search" });
+  assert.deepEqual(tabShortcutForInput(key("1", { control: true })), { action: "tab-index", arg: 1 });
+  assert.deepEqual(tabShortcutForInput(key("9", { control: true })), { action: "tab-index", arg: 9 });
+  assert.equal(tabShortcutForInput({ type: "keyUp", key: "t", control: true }), null);
+  assert.equal(tabShortcutForInput(key("c", { control: true })), null);
 });

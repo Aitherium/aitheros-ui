@@ -13,25 +13,89 @@
   html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); color: var(--fg);
     font: 13px/1.4 var(--font-sans); }
   body { display: flex; flex-direction: column; }
-  .strip { flex: none; height: 38px; display: flex; align-items: flex-end; gap: 2px; padding: 4px 8px 0;
-    background: var(--bg-deep, var(--bg)); border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: none; }
-  /* Shrinkable: five chips of 240 px do not fit a narrow window, and a chip
-     scrolled out of sight is a session the owner cannot see. The label ellipsizes. */
-  .tab { display: flex; align-items: center; gap: 7px; height: 32px; max-width: 240px; min-width: 72px;
-    padding: 0 6px 0 10px;
-    border-radius: 8px 8px 0 0; border: 1px solid transparent; border-bottom: 0; background: none; color: var(--muted);
-    cursor: pointer; font: inherit; font-size: 12px; flex: 0 1 auto; }
+  .strip { position: relative; flex: none; height: 38px; display: flex; align-items: flex-end; gap: 2px; padding: 4px 8px 0;
+    background: var(--bg-deep, var(--bg)); border-bottom: 1px solid var(--line); }
+  .tabs { flex: 1 1 auto; min-width: 0; height: 34px; display: flex; align-items: flex-end; gap: 2px;
+    overflow-x: auto; overflow-y: hidden; scrollbar-width: none; overscroll-behavior-x: contain; scroll-behavior: smooth; }
+  .tabs::-webkit-scrollbar { display: none; }
+  .tabs.more-left { -webkit-mask-image: linear-gradient(to right, transparent, #000 22px); mask-image: linear-gradient(to right, transparent, #000 22px); }
+  .tabs.more-right { -webkit-mask-image: linear-gradient(to left, transparent, #000 22px); mask-image: linear-gradient(to left, transparent, #000 22px); }
+  .tabs.more-left.more-right { -webkit-mask-image: linear-gradient(to right, transparent, #000 22px, #000 calc(100% - 22px), transparent);
+    mask-image: linear-gradient(to right, transparent, #000 22px, #000 calc(100% - 22px), transparent); }
+  /* Readable minimum tab width: overflowing tabs scroll cleanly instead of crushing into slivers. */
+  .tab { position: relative; display: flex; align-items: center; gap: 7px; height: 32px; min-width: 120px; max-width: 220px;
+    padding: 0 6px 0 10px; border-radius: 8px 8px 0 0; border: 1px solid transparent; border-bottom: 0;
+    background: none; color: var(--muted); cursor: pointer; font: inherit; font-size: 12px; flex: 1 0 120px;
+    transition: background .12s, border-color .12s, box-shadow .16s; user-select: none; }
+  .tab.pinned { flex: 0 0 auto; min-width: 0; max-width: 150px; padding: 0 10px 0 8px; }
   .tab:hover { color: var(--fg); background: var(--surface-900, var(--panel)); }
   .tab.active { background: var(--bg); border-color: var(--line); color: var(--fg); }
+  .tab.gesture-flash { box-shadow: inset 0 0 0 1px var(--primary, #38bdf8), 0 0 10px rgba(56,189,248,.35); }
+  .tab.gesture-blocked { box-shadow: inset 0 0 0 1px var(--warning, #fbbf24); }
+  .tab.drop-before::before, .tab.drop-after::after { content: ""; position: absolute; top: 3px; bottom: 3px; width: 2px;
+    border-radius: 2px; background: var(--primary, #38bdf8); box-shadow: 0 0 8px var(--primary, #38bdf8); pointer-events: none; }
+  .tab.drop-before::before { left: -2px; }
+  .tab.drop-after::after { right: -2px; }
   .tab .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--success, #3c9); flex: none; }
   .tab.exited .dot { background: var(--surface-500, #666); }
-  .tab .t { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .tab .pin-ic { flex: none; font-size: 10px; opacity: .78; line-height: 1; }
+  .tab .t { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .tab .rename-input { flex: 1; min-width: 60px; height: 22px; padding: 0 5px; border-radius: 4px;
+    border: 1px solid var(--primary, #38bdf8); background: var(--bg); color: var(--fg); font: inherit; font-size: 12px; }
   .tab .x { flex: none; width: 18px; height: 18px; border: 0; border-radius: 4px; background: none; color: inherit; cursor: pointer; padding: 0; }
   .tab .x:hover { background: var(--surface-800, var(--line)); }
   /* The "+N" chip is a door, not a session: it reveals the folded tabs. */
   .tab.overflow { color: var(--primary); font-weight: 600; }
+  .strip-scroll { height: 28px; width: 22px; margin-bottom: 2px; border-radius: 6px; border: 1px solid transparent; background: none;
+    color: var(--muted); cursor: pointer; font-size: 16px; line-height: 1; padding: 0; flex: none; display: inline-flex;
+    align-items: center; justify-content: center; }
+  .strip-scroll[hidden] { display: none; }
+  .strip-scroll:hover { color: var(--fg); background: var(--surface-900, var(--panel)); border-color: var(--line); }
   #add { height: 28px; padding: 0 10px; margin-bottom: 2px; border-radius: 6px; border: 1px solid var(--line);
     background: var(--btn); color: var(--fg); cursor: pointer; font: inherit; font-size: 12px; flex: none; }
+  #add:hover { border-color: var(--primary, #38bdf8); }
+  #tabsall { height: 28px; min-width: 36px; padding: 0 8px; margin-bottom: 2px; border-radius: 6px; border: 1px solid var(--line);
+    background: var(--btn); color: var(--fg); cursor: pointer; font: inherit; font-size: 11.5px; flex: none;
+    display: inline-flex; align-items: center; justify-content: center; gap: 3px; }
+  #tabsall .caret { color: var(--muted); font-size: 10px; }
+  #tabsall:hover, #tabsall[aria-expanded="true"] { border-color: var(--primary, #38bdf8); }
+  #tabmanager { position: fixed; top: 40px; right: 8px; z-index: 30; width: 370px; max-width: calc(100vw - 16px); max-height: calc(100vh - 54px);
+    display: flex; flex-direction: column; gap: 6px; padding: 8px; border-radius: 11px; border: 1px solid var(--line);
+    background: var(--panel, var(--bg)); box-shadow: 0 14px 36px rgba(0,0,0,.55); font-size: 12px; }
+  #tabmanager[hidden] { display: none; }
+  #tabmanager input { width: 100%; height: 28px; border-radius: 7px; border: 1px solid var(--line);
+    background: var(--bg); color: var(--fg); padding: 0 9px; font: inherit; font-size: 12px; }
+  #tabmanager input:focus { outline: none; border-color: var(--primary, #38bdf8); }
+  #tabmanager .tm-acts { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+  #tabmanager .tm-acts button { height: 24px; padding: 0 8px; border-radius: 6px; border: 1px solid var(--line);
+    background: var(--btn); color: var(--fg); cursor: pointer; font: inherit; font-size: 11px; }
+  #tabmanager .tm-acts button:hover:not(:disabled) { border-color: var(--primary, #38bdf8); }
+  #tabmanager .tm-acts button:disabled { opacity: .4; cursor: default; }
+  #tabmanager .tm-list { overflow-y: auto; display: flex; flex-direction: column; gap: 2px; max-height: calc(100vh - 150px); }
+  #tabmanager .tm-sec { margin: 6px 4px 2px; font-size: 10px; font-weight: 600; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); }
+  #tabmanager .tm-row { display: flex; align-items: center; gap: 6px; padding: 5px 7px; border-radius: 7px; border: 1px solid transparent;
+    background: transparent; color: var(--fg); cursor: pointer; text-align: left; }
+  #tabmanager .tm-row:hover, #tabmanager .tm-row.sel { background: var(--surface-900, var(--line)); border-color: var(--line); }
+  #tabmanager .tm-row.active { border-color: rgba(56,189,248,.55); background: rgba(56,189,248,.12); }
+  #tabmanager .tm-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--success, #3c9); }
+  #tabmanager .tm-row.exited .tm-dot { background: var(--surface-500, #666); }
+  #tabmanager .tm-row.closed .tm-dot { background: var(--muted); }
+  #tabmanager .tm-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  #tabmanager .tm-title { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 500; }
+  #tabmanager .tm-sub { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 10.5px; color: var(--muted); }
+  #tabmanager .tm-btn { width: 22px; height: 22px; border: 0; border-radius: 5px; background: none; color: var(--muted);
+    cursor: pointer; padding: 0; flex: none; display: inline-flex; align-items: center; justify-content: center; font-size: 12px; }
+  #tabmanager .tm-btn:hover { background: var(--surface-800, var(--line)); color: var(--fg); }
+  #tabmanager .tm-empty { padding: 10px 6px; color: var(--muted); text-align: center; font-size: 11.5px; }
+  #tab-ctx-menu { position: fixed; z-index: 40; min-width: 215px; padding: 5px; border-radius: 9px;
+    border: 1px solid var(--line); background: var(--panel, var(--bg)); box-shadow: 0 12px 32px rgba(0,0,0,.55); font-size: 12px; }
+  #tab-ctx-menu[hidden] { display: none; }
+  #tab-ctx-menu button { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; height: 28px;
+    padding: 0 10px; border: 0; border-radius: 6px; background: none; color: var(--fg); cursor: pointer; font: inherit; text-align: left; }
+  #tab-ctx-menu button:hover:not(:disabled) { background: var(--surface-900, var(--line)); }
+  #tab-ctx-menu button:disabled { opacity: .38; cursor: default; }
+  #tab-ctx-menu button .kbd { font-size: 10.5px; color: var(--muted); }
+  #tab-ctx-menu .sep { height: 1px; margin: 4px 6px; background: var(--line); }
   #menu { position: fixed; top: 40px; left: 8px; z-index: 10; min-width: 260px; max-height: calc(100vh - 48px);
     overflow-y: auto; overscroll-behavior: contain; padding: 6px; border-radius: 10px;
     border: 1px solid var(--line); background: var(--panel, var(--bg)); box-shadow: 0 12px 30px rgba(0,0,0,.4); }
@@ -94,11 +158,14 @@
      DOCK_STRIP_HEIGHT): every daemon session as a tab, the running count, the toggle. */
   .docktools { display: none; }
   body.dock .strip { height: 32px; align-items: center; padding: 0 6px; gap: 3px; border-top: 1px solid var(--line); }
-  body.dock .tab { height: 24px; border-radius: 6px; border: 1px solid transparent; font-size: 11.5px; max-width: 200px; }
+  body.dock .tabs { height: 26px; align-items: center; }
+  body.dock .tab { height: 24px; border-radius: 6px; border: 1px solid transparent; font-size: 11.5px; min-width: 110px; max-width: 200px; }
   body.dock .tab.active { border-color: var(--line); background: var(--surface-900, var(--panel)); }
   body.dock .tab.mirror { opacity: .72; }
   body.dock .tab.mirror .dot { background: transparent; border: 1px solid var(--success, #3c9); }
-  body.dock #add { height: 24px; margin: 0; padding: 0 8px; font-size: 11.5px; }
+  body.dock #add, body.dock #tabsall, body.dock .strip-scroll { height: 24px; margin: 0; font-size: 11.5px; }
+  body.dock #add { padding: 0 8px; }
+  body.dock #tabmanager { top: 34px; }
   body.dock .docktools { display: flex; align-items: center; gap: 4px; margin-left: auto; flex: none; position: sticky; right: 0;
     background: var(--bg-deep, var(--bg)); padding-left: 6px; }
   body.dock .docktools button { height: 24px; min-width: 26px; padding: 0 6px; border-radius: 6px; border: 1px solid transparent;
@@ -111,8 +178,12 @@
 </style>
 </head>
 <body>
-  <div class="strip" id="strip" role="tablist" aria-label="Terminal sessions">
+  <div class="strip" id="strip">
+    <button id="strip-scroll-left" class="strip-scroll" hidden title="Scroll tabs left" aria-label="Scroll tabs left">&#8249;</button>
+    <div id="tabs" class="tabs" role="tablist" aria-label="Terminal sessions"></div>
+    <button id="strip-scroll-right" class="strip-scroll" hidden title="Scroll tabs right" aria-label="Scroll tabs right">&#8250;</button>
     <button id="add" title="New session: a shell, Claude Code, Aither, Codex...">+ New</button>
+    <button id="tabsall" title="Search &amp; manage tabs (Ctrl+Shift+A)" aria-label="Search and manage tabs" aria-haspopup="dialog" aria-expanded="false"><span id="tabsall-count">0</span><span class="caret">&#9662;</span></button>
     <div class="docktools">
       <span id="summary" role="status"></span>
       <button id="dock-detach" title="Detach: stop showing this session here (it keeps running)" aria-label="Detach">&#9167;</button>
@@ -121,6 +192,17 @@
     </div>
   </div>
   <div id="menu" hidden role="menu"></div>
+  <div id="tabmanager" hidden role="dialog" aria-label="Tab manager">
+    <input id="tm-search" type="search" spellcheck="false" autocomplete="off" placeholder="Search open &amp; recently closed tabs…" aria-label="Search terminal tabs" />
+    <div class="tm-acts">
+      <button id="tm-new" type="button" title="New shell tab (Ctrl+T)">+ New</button>
+      <button id="tm-reopen" type="button" title="Reopen last closed tab (Ctrl+Shift+T)">↻ Reopen</button>
+      <button id="tm-close-others" type="button" title="Close all other unpinned tabs">Close others</button>
+      <button id="tm-close-all" type="button" title="Close all unpinned tabs">Close all</button>
+    </div>
+    <div id="tm-list" class="tm-list"></div>
+  </div>
+  <div id="tab-ctx-menu" hidden role="menu" aria-label="Tab actions"></div>
   <div class="ctxbar" id="ctxbar" aria-label="Live browser and desktop context">
     <span class="pill" id="ctx-browser" title="Live active browser tab"><span class="dot"></span><span id="ctx-browser-text">Browser: idle</span></span>
     <span class="pill" id="ctx-desktop" title="Live active desktop window"><span class="dot"></span><span id="ctx-desktop-text">Desktop: connecting…</span></span>
@@ -152,6 +234,7 @@
   <script src="vendor/xterm/addon-fit.js"></script>
   <script src="terminal-dock-model.js"></script>
   <script src="terminal-strip.js"></script>
+  <script src="tab-gestures.js"></script>
   <script src="terminal-page.js"></script>
 </body>
 </html>
