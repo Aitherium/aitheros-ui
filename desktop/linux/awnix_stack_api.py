@@ -31,6 +31,7 @@ HARNESS_URL = (os.environ.get("AITHER_HARNESS_URL") or "http://127.0.0.1:8362").
 if HARNESS_URL.endswith(":10002"):
     HARNESS_URL = "http://127.0.0.1:8362"
 OBSCURA_URL = (os.environ.get("AWDESK_OBSCURA_URL") or "http://127.0.0.1:3000").rstrip("/")
+GENESIS_URL = (os.environ.get("AITHER_GENESIS_URL") or os.environ.get("GENESIS_URL") or "http://127.0.0.1:8001").rstrip("/")
 
 CFG_DIR = Path.home() / ".config/awnix"
 STATE_DIR = Path.home() / ".local/state/awnix"
@@ -292,9 +293,13 @@ def sync_awask_to_awdecide(
         con = sqlite3.connect(str(dbp), timeout=2.0)
         con.executescript(_AWDECIDE_SCHEMA)
         existing = {
-            row[0]: row[1]
-            for row in con.execute("SELECT id, outcome FROM decisions").fetchall()
+            row[0]: (row[1], row[2])
+            for row in con.execute("SELECT id, outcome, probability FROM decisions").fetchall()
         }
+        # First pass: compute empirical Laplace-smoothed per-bucket approval rates across
+        # historical cards so priors stay calibrated against actual owner behavior.
+        bucket_stats: Dict[str, List[int]] = {}
+        card_records: List[Tuple[str, Dict[str, Any], float]] = []
         for fp in sorted(ddir.glob("d-*.json")):
             try:
                 card = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
@@ -305,6 +310,31 @@ def sync_awask_to_awdecide(
             cid = str(card.get("id") or fp.stem).strip()
             if not cid:
                 continue
+            card_records.append((cid, card, fp.stat().st_mtime))
+            st_pre = str(card.get("status") or "open").strip().lower()
+            kd_pre = str(card.get("kind") or "decision").strip().lower()
+            opts_pre = [o for o in (card.get("options") or []) if isinstance(o, dict)]
+            has_rec = any(o.get("recommended") for o in opts_pre)
+            bkey = "credential" if kd_pre == "credential" else ("recommended" if has_rec else "plain")
+            if st_pre in ("answered", "cancelled", "expired"):
+                rec_k = next((str(o.get("key") or "").strip() for o in opts_pre if o.get("recommended")), "")
+                p_val = rec_k or str(card.get("default_key") or card.get("default") or "approve").strip()
+                a_ch = str(card.get("answered_choice") or card.get("answer") or "").strip()
+                hit = 0
+                if st_pre == "answered":
+                    if kd_pre == "credential" or not a_ch or not p_val or a_ch.lower() == p_val.lower():
+                        hit = 1
+                st_pair = bucket_stats.setdefault(bkey, [0, 0])
+                st_pair[0] += hit
+                st_pair[1] += 1
+
+        def _calibrated_prior(bkey: str) -> float:
+            hits, total = bucket_stats.get(bkey, [0, 0])
+            if total >= 3:
+                return round(max(0.05, min(0.95, (hits + 0.5) / (total + 1.0))), 4)
+            return {"credential": 0.40, "recommended": 0.52, "plain": 0.14}.get(bkey, 0.20)
+
+        for cid, card, mtime in card_records:
             status = str(card.get("status") or "open").strip().lower()
             kind = str(card.get("kind") or "decision").strip().lower()
             title = str(card.get("title") or card.get("headline") or cid).strip()
@@ -316,10 +346,9 @@ def sync_awask_to_awdecide(
                     rec_key = str(o.get("key") or "").strip()
                     break
             prior_val = rec_key or str(card.get("default_key") or card.get("default") or "approve").strip()
-            # Calibrated prior confidence: recommended card options start at 0.72,
-            # credential prompts at 0.80, plain open cards without recommendation at 0.55.
-            prior_p = 0.80 if kind == "credential" else (0.72 if rec_key else 0.55)
-            created_ts = float(card.get("created_at") or fp.stat().st_mtime)
+            bkey = "credential" if kind == "credential" else ("recommended" if rec_key else "plain")
+            prior_p = _calibrated_prior(bkey)
+            created_ts = float(card.get("created_at") or mtime)
             state_sha = hashlib.sha256(f"{cid}:{title}:{prior_val}".encode("utf-8", "replace")).hexdigest()[:16]
 
             ans_choice = str(card.get("answered_choice") or card.get("answer") or "").strip()
@@ -352,12 +381,20 @@ def sync_awask_to_awdecide(
                 synced_new += 1
                 if outcome is not None:
                     synced_resolved += 1
-            elif existing[cid] is None and outcome is not None:
-                con.execute(
-                    "UPDATE decisions SET outcome=?, brier=?, resolved_at=? WHERE id=? AND outcome IS NULL",
-                    (outcome, brier, resolved_at, cid),
-                )
-                synced_resolved += 1
+            else:
+                prev_out, prev_prob = existing[cid]
+                if prev_out is None and outcome is not None:
+                    con.execute(
+                        "UPDATE decisions SET probability=?, outcome=?, brier=?, resolved_at=? WHERE id=?",
+                        (prior_p, outcome, brier, resolved_at, cid),
+                    )
+                    synced_resolved += 1
+                elif prev_out is not None and abs(float(prev_prob or 0) - prior_p) > 0.05:
+                    new_brier = (prior_p - int(prev_out)) ** 2
+                    con.execute(
+                        "UPDATE decisions SET probability=?, brier=? WHERE id=? AND backend='awask-bridge'",
+                        (prior_p, new_brier, cid),
+                    )
         con.commit()
         con.close()
     except Exception as exc:
@@ -535,6 +572,40 @@ def get_attention_payload() -> Dict[str, Any]:
             "action_surface": lease["primary_surface"],
         })
 
+    # Merge pending Genesis expedition gates into the unified Attention Bus
+    ok_exp, exp_data = _http_json("GET", f"{GENESIS_URL}/expedition/list", timeout=1.5)
+    if ok_exp and isinstance(exp_data, dict):
+        exps = exp_data.get("expeditions") or exp_data.get("items") or []
+        for ex in (exps if isinstance(exps, list) else [])[:10]:
+            if not isinstance(ex, dict):
+                continue
+            eid = str(ex.get("id") or ex.get("expedition_id") or "").strip()
+            if not eid or int(ex.get("pending_gates") or 0) <= 0:
+                continue
+            ok_g, gdata = _http_json("GET", f"{GENESIS_URL}/expedition/{eid}/decisions", timeout=1.5)
+            gates = (gdata.get("decisions") or gdata.get("gates") or []) if ok_g and isinstance(gdata, dict) else []
+            for g in (gates if isinstance(gates, list) else [])[:5]:
+                if not isinstance(g, dict) or str(g.get("status") or "pending").lower() not in ("pending", "open"):
+                    continue
+                gid = str(g.get("id") or g.get("gate_id") or f"{eid}:gate")
+                fp = _attention_fingerprint("genesis", "expedition_gate", gid)
+                if fp in seen_fps:
+                    continue
+                seen_fps.add(fp)
+                items.append({
+                    "id": gid,
+                    "fingerprint": fp,
+                    "kind": "expedition_gate",
+                    "source": "genesis",
+                    "urgency": "high",
+                    "title": str(g.get("title") or f"Expedition gate {eid}"),
+                    "summary": str(g.get("summary") or g.get("reason") or "")[:180],
+                    "created_at": g.get("created_at"),
+                    "options": g.get("options") or [],
+                    "acked": fp in acks,
+                    "action_surface": lease["primary_surface"],
+                })
+
     awlert_status: Dict[str, Any] = {"installed": False, "awdit_ok": False}
     awlert_bin = shutil.which("awlert") or str(Path.home() / ".local/bin/awlert")
     if Path(awlert_bin).is_file():
@@ -700,14 +771,78 @@ def get_notebooks_payload() -> Dict[str, Any]:
             "status": str(doc.get("status") or "sealed" if doc.get("seal") else "local"),
             "sealed": bool(doc.get("seal")),
             "source_kind": str(doc.get("source_kind") or "local"),
+            "genesis_notebook_id": doc.get("genesis_notebook_id"),
+            "awshare": doc.get("awshare"),
             "path": str(fp),
         })
+    # Merge live Genesis notebooks (:8001/notebooks/) so remote & local notebooks share one list
+    genesis_count = 0
+    ok_gn, gn_data = _http_json("GET", f"{GENESIS_URL}/notebooks/", timeout=1.5)
+    if ok_gn:
+        glist = gn_data.get("notebooks") if isinstance(gn_data, dict) else (gn_data if isinstance(gn_data, list) else [])
+        for gn in (glist if isinstance(glist, list) else [])[:30]:
+            if not isinstance(gn, dict):
+                continue
+            gid = str(gn.get("id") or gn.get("notebook_id") or "").strip()
+            if not gid or gid in seen_nb:
+                continue
+            genesis_count += 1
+            seen_nb.add(gid)
+            rows.append({
+                "notebook": gid,
+                "name": str(gn.get("name") or gid),
+                "created": str(gn.get("created_at") or gn.get("updated_at") or ""),
+                "status": str(gn.get("status") or "genesis"),
+                "sealed": bool((gn.get("metadata") or {}).get("seal")),
+                "source_kind": "genesis",
+                "genesis_notebook_id": gid,
+            })
     return {
         "ok": True,
         "index_path": str(BRIEFS_INDEX_PATH),
         "index_readable": readable,
+        "genesis_count": genesis_count,
         "count": len(rows),
         "notebooks": rows[:50],
+    }
+
+
+def replay_notebook_action(payload: Dict[str, Any], notebook_id: str = "") -> Tuple[int, Dict[str, Any]]:
+    """Replay a sealed .anb notebook via awrun replay (or Genesis /notebooks/{id}/replay)."""
+    nid = (notebook_id or str(payload.get("notebook_id") or payload.get("id") or "")).strip()
+    if not nid or not re.match(r"^[A-Za-z0-9._:-]{1,128}$", nid):
+        return 400, {"ok": False, "error": "valid notebook_id required"}
+    awrun_bin = shutil.which("awrun") or str(Path.home() / ".local/bin/awrun")
+    if Path(awrun_bin).is_file():
+        cmd = [awrun_bin, "replay", nid, "--json"]
+        if payload.get("local_only"):
+            cmd.append("--local-only")
+        rc, out, err = _run_cli(cmd, timeout=8.0)
+        if out:
+            try:
+                parsed = json.loads(out)
+                if isinstance(parsed, dict):
+                    return (200 if parsed.get("ok") else 400), parsed
+            except Exception:
+                pass
+        return (200 if rc == 0 else 500), {"ok": rc == 0, "notebook_id": nid, "output": out, "error": err}
+    ok, res = _http_json("POST", f"{GENESIS_URL}/notebooks/{nid}/replay", {"base_run_id": "", "variables": {}, "keep_variant": True}, timeout=8.0)
+    return (200 if ok else 502), {"ok": ok, "mode": "genesis", "notebook_id": nid, "result": res}
+
+
+def get_kno_payload(query: str = "") -> Dict[str, Any]:
+    """Offline Aither World lookup via awkno CLI."""
+    awkno_bin = shutil.which("awkno") or str(Path.home() / ".local/bin/awkno")
+    if not Path(awkno_bin).is_file():
+        return {"ok": False, "installed": False, "query": query, "output": "awkno not installed"}
+    q = (query or "").strip()
+    cmd = [awkno_bin, "-k", q] if q else [awkno_bin, "--list"]
+    rc, out, err = _run_cli(cmd, timeout=4.0)
+    return {
+        "ok": rc == 0,
+        "installed": True,
+        "query": q,
+        "output": (out or err)[:4000],
     }
 
 
@@ -732,18 +867,21 @@ def get_audit_payload() -> Dict[str, Any]:
         rc, out, _ = _run_cli([awseal_bin, "pubkey"], timeout=2.0)
         if rc == 0:
             pubkey = out.strip()
+    decs_brier = get_decisions_payload().get("awdecide", {}).get("summary", {})
     return {
         "ok": True,
         "awdit_ok": bool(status.get("awdit_ok", False)),
         "awdit_records": status.get("awdit_records"),
         "awseal_pubkey": pubkey,
         "awlert": status,
+        "awdecide": decs_brier,
+        "brier_warning": bool(decs_brier and not decs_brier.get("beats_base_rate", True)),
         "recent": tail_lines,
     }
 
 
 def get_twins_payload() -> Dict[str, Any]:
-    """Live managed agent digital twins (awrun ps) + local workspace bindings."""
+    """Live managed agent digital twins (Genesis /v1/agent/managed/twins + awrun ps)."""
     deployments: List[Dict[str, Any]] = []
     dep_dir = AWRUN_DIR / "deployments"
     if dep_dir.is_dir():
@@ -754,6 +892,13 @@ def get_twins_payload() -> Dict[str, Any]:
                     deployments.append(rec)
             except Exception:
                 continue
+    genesis_twins: List[Dict[str, Any]] = []
+    ok_gt, gt_data = _http_json("GET", f"{GENESIS_URL}/v1/agent/managed/twins", timeout=1.5)
+    if ok_gt:
+        raw_t = gt_data.get("twins") if isinstance(gt_data, dict) else (gt_data if isinstance(gt_data, list) else [])
+        for tw in (raw_t if isinstance(raw_t, list) else [])[:30]:
+            if isinstance(tw, dict):
+                genesis_twins.append({**tw, "source": "genesis"})
     ws_active: Dict[str, Any] = {}
     ws_file = AITHER_DIR / "active-workspace.json"
     if ws_file.is_file():
@@ -763,8 +908,10 @@ def get_twins_payload() -> Dict[str, Any]:
             pass
     return {
         "ok": True,
-        "count": len(deployments),
+        "count": len(deployments) + len(genesis_twins),
         "deployments": deployments,
+        "genesis_twins": genesis_twins,
+        "genesis_count": len(genesis_twins),
         "active_workspace": ws_active,
     }
 
@@ -1049,7 +1196,7 @@ def get_stack_summary() -> Dict[str, Any]:
     }
 
 
-def dispatch_get(path: str) -> Optional[Tuple[int, Dict[str, Any]]]:
+def dispatch_get(path: str, query: str = "") -> Optional[Tuple[int, Dict[str, Any]]]:
     if path == "/api/stack/summary":
         return 200, get_stack_summary()
     if path == "/api/stack/attention":
@@ -1058,6 +1205,11 @@ def dispatch_get(path: str) -> Optional[Tuple[int, Dict[str, Any]]]:
         return 200, get_work_payload()
     if path == "/api/stack/notebooks":
         return 200, get_notebooks_payload()
+    if path == "/api/stack/kno":
+        import urllib.parse as _up
+        qs = _up.parse_qs(query or "")
+        q = (qs.get("q") or [""])[0]
+        return 200, get_kno_payload(q)
     if path == "/api/stack/audit":
         return 200, get_audit_payload()
     if path == "/api/stack/twins":
@@ -1080,6 +1232,13 @@ def dispatch_post(path: str, data: Dict[str, Any]) -> Optional[Tuple[int, Dict[s
         return set_attention_lease(data)
     if path == "/api/stack/attention/ack":
         return ack_attention_item(data)
+    if path == "/api/stack/notebooks/replay":
+        return replay_notebook_action(data)
+    if path.startswith("/api/stack/notebooks/") and path.endswith("/replay"):
+        nid = path[len("/api/stack/notebooks/"):-len("/replay")].strip("/")
+        return replay_notebook_action(data, notebook_id=nid)
+    if path == "/api/stack/kno":
+        return 200, get_kno_payload(str(data.get("q") or data.get("query") or ""))
     if path == "/api/stack/desk/cmd":
         cid = str(data.get("id") or "").strip()
         if not cid:
