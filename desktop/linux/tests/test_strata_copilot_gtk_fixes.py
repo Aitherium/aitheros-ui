@@ -316,7 +316,7 @@ def test_uprizeos_native_stack_in_fleet_checkin_and_stage_off_on_zen():
 def test_timezone_engine_manual_auto_sync_and_waybar_calendar_wiring(tmp_path):
     import json
     cc = _load_script("awnix_cc_tz_test", "awnix-control-center")
-    assert cc.VALID_TABS == ("wifi", "bluetooth", "audio", "display", "gaming")
+    assert cc.VALID_TABS == ("wifi", "bluetooth", "audio", "display", "gaming", "aither")
     assert cc.normalize_tab_or_domain("time") == "display"
     assert cc.normalize_tab_or_domain("timezone") == "display"
     assert cc.is_valid_iana_timezone("America/New_York") is True

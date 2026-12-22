@@ -1661,11 +1661,167 @@ def sync_rolodex_with_cloud(push_items: Optional[Sequence[Dict[str, Any]]] = Non
         return False, load_rolodex_items(cfg_dir=cfg_dir)
 
 
+def _extensions_module() -> Any:
+    try:
+        for cand in (str(Path(__file__).resolve().parent), str(Path.home() / ".local" / "bin")):
+            if cand and cand not in sys.path:
+                sys.path.insert(0, cand)
+        import awnix_extensions as _ext  # type: ignore[import-not-found]
+        return _ext
+    except Exception:
+        return None
+
+
+def _wm_module() -> Any:
+    try:
+        for cand in (str(Path(__file__).resolve().parent), str(Path.home() / ".local" / "bin")):
+            if cand and cand not in sys.path:
+                sys.path.insert(0, cand)
+        import awnix_wm as _wm  # type: ignore[import-not-found]
+        return _wm
+    except Exception:
+        return None
+
+
+def _format_extension_launch_cmd(ext: Dict[str, Any], ext_mod: Any) -> str:
+    ext_id = str(ext.get("id") or "").strip()
+    try:
+        argv = ext_mod.build_launch_argv(ext)
+        if isinstance(argv, (list, tuple)) and argv:
+            return shlex.join([str(a) for a in argv])
+    except Exception:
+        pass
+    return f"awnix-ext launch {shlex.quote(ext_id)}"
+
+
+def load_extension_items(
+    *,
+    home: Optional[Path] = None,
+    include_bundled: bool = True,
+    bundled_dir: Optional[Path] = None,
+    include_verify_actions: bool = True,
+) -> List[Dict[str, str]]:
+    """Dynamically load registered OS extensions from awnix_extensions.list_extensions()."""
+    ext_mod = _extensions_module()
+    if ext_mod is None:
+        return []
+    try:
+        exts = ext_mod.list_extensions(
+            home=home,
+            include_bundled=include_bundled,
+            bundled_dir=bundled_dir,
+        )
+    except Exception:
+        return []
+    items: List[Dict[str, str]] = []
+    for ext in exts:
+        if not isinstance(ext, dict):
+            continue
+        ext_id = str(ext.get("id") or "").strip()
+        name = str(ext.get("name") or ext_id).strip()
+        if not ext_id:
+            continue
+        role = str(ext.get("role") or "app").strip()
+        runtime = str(ext.get("runtime") or "binary").strip()
+        caps = [str(c).strip() for c in (ext.get("capabilities") or []) if str(c).strip()]
+        de = ext.get("desktop_entry") if isinstance(ext.get("desktop_entry"), dict) else {}
+        comment = str(de.get("comment") or de.get("generic_name") or "").strip()
+        parts = [ext_id, role, runtime]
+        if caps:
+            parts.append(" ".join(caps))
+        if comment:
+            parts.append(comment)
+        subtitle = " · ".join(parts)
+        launch_cmd = _format_extension_launch_cmd(ext, ext_mod)
+        verify_cmd = f"awnix-ext verify {shlex.quote(ext_id)}"
+        items.append({
+            "id": f"ext:{ext_id}",
+            "title": name,
+            "subtitle": subtitle,
+            "badge": "EXT",
+            "group": "Extensions",
+            "kind": "extension",
+            "dispatch": "exec",
+            "ext_id": ext_id,
+            "role": role,
+            "runtime": runtime,
+            "capabilities": " ".join(caps),
+            "cmd": launch_cmd,
+            "verify_cmd": verify_cmd,
+        })
+        if include_verify_actions:
+            v_parts = [f"Preflight verify {ext_id}", role, runtime]
+            if caps:
+                v_parts.append(" ".join(caps))
+            items.append({
+                "id": f"ext-verify:{ext_id}",
+                "title": f"Verify {name}",
+                "subtitle": " · ".join(v_parts),
+                "badge": "CHECK",
+                "group": "Extensions",
+                "kind": "extension-verify",
+                "dispatch": "exec",
+                "ext_id": ext_id,
+                "role": role,
+                "runtime": runtime,
+                "capabilities": " ".join(caps),
+                "cmd": verify_cmd,
+            })
+    return items
+
+
+def verify_extension_preflight(
+    ext_id: str,
+    *,
+    live_smoke: bool = False,
+    home: Optional[Path] = None,
+    include_bundled: bool = True,
+    bundled_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Run preflight (and optional live WM smoke) verification for a registered extension."""
+    ext_mod = _extensions_module()
+    if ext_mod is None:
+        return {"ok": False, "id": ext_id, "summary": "awnix_extensions module unavailable"}
+    manifest = ext_mod.get_extension(
+        ext_id,
+        home=home,
+        include_bundled=include_bundled,
+        bundled_dir=bundled_dir,
+    )
+    if manifest is None:
+        return {"ok": False, "id": ext_id, "summary": f"Extension not found: {ext_id}"}
+    pf = ext_mod.preflight_extension(manifest)
+    smoke = None
+    overall_ok = bool(pf.get("ok"))
+    if overall_ok and live_smoke:
+        smoke = ext_mod._run_live_wm_smoke(ext_id, home=home)
+        overall_ok = bool(smoke.get("ok"))
+    if overall_ok:
+        chk_n = len(pf.get("checks") or [])
+        suffix = " + live WM smoke" if live_smoke else ""
+        summary = f"[PASS] {ext_id}: {chk_n} preflight check(s){suffix}"
+    else:
+        errs = list(pf.get("errors") or [])
+        if smoke and not smoke.get("ok"):
+            errs.append(str(smoke.get("error") or "live WM smoke failed"))
+        summary = f"[FAIL] {ext_id}: {'; '.join(errs) or 'verification failed'}"
+    return {
+        "ok": overall_ok,
+        "id": ext_id,
+        "summary": summary,
+        "preflight": pf,
+        "live_wm_smoke": smoke,
+    }
+
+
 def build_catalog(
     *,
     bindings_path: Optional[Path] = None,
     app_dirs: Optional[Sequence[Path]] = None,
     rolodex_cfg_dir: Optional[Path] = None,
+    extensions_home: Optional[Path] = None,
+    include_bundled_extensions: bool = True,
+    extensions_bundled_dir: Optional[Path] = None,
 ) -> List[Dict[str, str]]:
     items: List[Dict[str, str]] = []
     for r in load_rolodex_items(cfg_dir=rolodex_cfg_dir):
@@ -1687,6 +1843,12 @@ def build_catalog(
             continue
         kind_tag = {"web": "WEB", "agent": "AGENT"}.get(q.get("kind", ""), "CMD")
         items.append({**q, "badge": kind_tag, "dispatch": "exec"})
+    for ext_it in load_extension_items(
+        home=extensions_home,
+        include_bundled=include_bundled_extensions,
+        bundled_dir=extensions_bundled_dir,
+    ):
+        items.append(ext_it)
     for a in load_desktop_apps(app_dirs):
         if _cust and is_internal_game_item(a):
             continue
@@ -1740,7 +1902,7 @@ def search_grouped(
         return mode, term, cap_groups([{"id": "files", "label": "Files", "items": hits}], cap=max(cap, 40))
     h_scores = _habit_scores_map() if not term else {}
     buckets: Dict[str, List[Tuple[int, int, Dict[str, str]]]] = {}
-    order = ("Rolodex", "Quick Controls", "Apps", "Keybindings", "Capture", "Themes", "System")
+    order = ("Rolodex", "Quick Controls", "Extensions", "Apps", "Keybindings", "Capture", "Themes", "System")
     for idx, item in enumerate(catalog):
         score = fuzzy_score(term, item["title"], item.get("subtitle", ""))
         if score <= 0:
@@ -2425,6 +2587,127 @@ def _active_workspace_id(active_ws_json: Optional[str] = None) -> str:
     return "e+0"
 
 
+def _restore_palette_window(
+    addr: str,
+    ws_id: str,
+    *,
+    dispatch_fn: Optional[Any] = None,
+    wm_mod: Optional[Any] = None,
+) -> bool:
+    """Restore a minimized awnix-palette window out of special:* via awnix_wm (with safe fallback)."""
+    clean_addr = str(addr or "").strip()
+    target = f"address:{clean_addr}" if clean_addr else "class:^(com\\.aitherium\\.awnix\\.palette|awnix-palette)$"
+    if dispatch_fn is not None:
+        dispatch_fn(["movetoworkspace", f"{ws_id},{target}"])
+        dispatch_fn(["focuswindow", target])
+        return True
+
+    wm = wm_mod if wm_mod is not None else _wm_module()
+    if wm is not None:
+        if clean_addr and hasattr(wm, "restore_window"):
+            try:
+                ws_int = int(ws_id) if str(ws_id).lstrip("-").isdigit() else None
+            except ValueError:
+                ws_int = None
+            try:
+                res = wm.restore_window(
+                    clean_addr,
+                    target_ws=ws_int,
+                    retile_if_tile_mode=False,
+                    focus=True,
+                )
+                if isinstance(res, dict) and res.get("ok"):
+                    return True
+            except Exception:
+                pass
+        if hasattr(wm, "hypr_batch"):
+            try:
+                if wm.hypr_batch([
+                    f"dispatch movetoworkspace {ws_id},{target}",
+                    f"dispatch focuswindow {target}",
+                ]):
+                    return True
+            except Exception:
+                pass
+
+    if shutil.which("hyprctl"):
+        subprocess.run(
+            ["hyprctl", "dispatch", "movetoworkspace", f"{ws_id},{target}"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        subprocess.run(
+            ["hyprctl", "dispatch", "focuswindow", target],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return True
+    return False
+
+
+def _minimize_palette_window(
+    *,
+    pid: Optional[int] = None,
+    wm_mod: Optional[Any] = None,
+    dispatch_fn: Optional[Any] = None,
+) -> bool:
+    """Minimize awnix-palette into special:minimized via awnix_wm (with safe fallback)."""
+    target_pid = os.getpid() if pid is None else int(pid)
+    cls_sel = "class:^(com\\.aitherium\\.awnix\\.palette|awnix-palette)$"
+    if dispatch_fn is not None:
+        dispatch_fn(["movetoworkspacesilent", f"special:minimized,{cls_sel}"])
+        return True
+
+    wm = wm_mod if wm_mod is not None else _wm_module()
+    if wm is not None:
+        addr = ""
+        try:
+            clients = wm.list_clients() if hasattr(wm, "list_clients") else []
+            for c in clients:
+                if not isinstance(c, dict):
+                    continue
+                if int(c.get("pid") or -1) == target_pid or str(c.get("class") or "") in (
+                    "com.aitherium.awnix.palette",
+                    "awnix-palette",
+                ):
+                    addr = str(c.get("address") or "").strip()
+                    if addr:
+                        break
+        except Exception:
+            addr = ""
+        if addr and hasattr(wm, "minimize_window"):
+            try:
+                res = wm.minimize_window(
+                    addr,
+                    target_special="special:minimized",
+                    use_hotbar_ipc=False,
+                    record_home=False,
+                )
+                if isinstance(res, dict) and res.get("ok"):
+                    return True
+            except Exception:
+                pass
+        if hasattr(wm, "hypr_batch"):
+            sel = f"address:{addr}" if addr else cls_sel
+            try:
+                if wm.hypr_batch([f"dispatch movetoworkspacesilent special:minimized,{sel}"]):
+                    return True
+            except Exception:
+                pass
+
+    if shutil.which("hyprctl"):
+        res = subprocess.run(
+            ["hyprctl", "dispatch", "movetoworkspacesilent", f"special:minimized,{cls_sel}"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return res.returncode == 0
+    return False
+
+
 def toggle_existing_palette(
     pid_path: Optional[Path] = None,
     *,
@@ -2433,6 +2716,7 @@ def toggle_existing_palette(
     clients_json: Optional[str] = None,
     active_ws_json: Optional[str] = None,
     dispatch_fn: Optional[Any] = None,
+    wm_mod: Optional[Any] = None,
 ) -> bool:
     """Toggle a live awnix-palette: restore if in special:minimized, else dismiss with SIGTERM."""
     p = pid_path or _palette_pid_path()
@@ -2456,22 +2740,10 @@ def toggle_existing_palette(
             pass
 
     client = _palette_client_state(pid, clients_json=clients_json)
-    if client is not None and client.get("workspace") == "special:minimized":
+    if client is not None and str(client.get("workspace") or "") in ("special:minimized", "special:hotbar"):
         ws_id = _active_workspace_id(active_ws_json)
         addr = client.get("address") or ""
-        target = f"address:{addr}" if addr else "class:^(com\\.aitherium\\.awnix\\.palette|awnix-palette)$"
-        def _run_dispatch(*args: str) -> None:
-            if dispatch_fn is not None:
-                dispatch_fn(list(args))
-            elif shutil.which("hyprctl"):
-                subprocess.run(
-                    ["hyprctl", "dispatch", *args],
-                    check=False,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-        _run_dispatch("movetoworkspace", f"{ws_id},{target}")
-        _run_dispatch("focuswindow", target)
+        _restore_palette_window(addr, ws_id, dispatch_fn=dispatch_fn, wm_mod=wm_mod)
         return True
 
     killer = kill_fn or os.kill
@@ -3248,20 +3520,8 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
         close_btn.set_tooltip_text("Close (Esc)")
 
         def minimize_window(_b: Any = None) -> None:
-            if shutil.which("hyprctl"):
-                res = subprocess.run(
-                    [
-                        "hyprctl",
-                        "dispatch",
-                        "movetoworkspacesilent",
-                        "special:minimized,class:^(com\\.aitherium\\.awnix\\.palette|awnix-palette)$",
-                    ],
-                    check=False,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                if res.returncode == 0:
-                    return
+            if _minimize_palette_window():
+                return
             win.minimize()
 
         min_btn.connect("clicked", minimize_window)
@@ -3409,6 +3669,27 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
                         s.set_ellipsize(Pango.EllipsizeMode.END)
                     vbox.append(s)
                 hbox.append(vbox)
+
+                if item.get("kind") == "extension" and item.get("ext_id"):
+                    vbtn = Gtk.Button(label="Verify")
+                    vbtn.add_css_class("obsidian-win-btn")
+                    vbtn.set_focusable(False)
+                    vbtn.set_valign(Gtk.Align.CENTER)
+                    vbtn.set_tooltip_text(f"Verify extension {item['ext_id']} preflight")
+                    _eid = str(item["ext_id"])
+
+                    def _on_verify_ext(_b: Any, eid: str = _eid) -> None:
+                        output_lbl.set_text(f"Verifying extension '{eid}'…")
+                        output_lbl.set_visible(True)
+
+                        def _vworker() -> None:
+                            vres = verify_extension_preflight(eid)
+                            GLib.idle_add(lambda: (output_lbl.set_text(str(vres.get("summary") or "")), False)[1])
+
+                        threading.Thread(target=_vworker, daemon=True).start()
+
+                    vbtn.connect("clicked", _on_verify_ext)
+                    hbox.append(vbtn)
 
                 if kbd_txt:
                     kl = Gtk.Label(label=kbd_txt, xalign=1.0)
@@ -3666,6 +3947,17 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
                     _copy_to_clipboard_and_paste(glyph, auto_paste=True)
                     _dismiss()
             elif act["kind"] == "item":
+                if act["item"].get("kind") == "extension-verify" and act["item"].get("ext_id"):
+                    eid = str(act["item"]["ext_id"])
+                    output_lbl.set_text(f"Verifying extension '{eid}'…")
+                    output_lbl.set_visible(True)
+
+                    def _verify_worker() -> None:
+                        vres = verify_extension_preflight(eid)
+                        GLib.idle_add(lambda: (output_lbl.set_text(str(vres.get("summary") or "")), False)[1])
+
+                    threading.Thread(target=_verify_worker, daemon=True).start()
+                    return
                 int_pg = _internal_mode_for_cmd(act["item"].get("cmd", ""))
                 if int_pg:
                     switch_page(int_pg)

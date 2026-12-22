@@ -50,8 +50,8 @@ def test_open_browser_defaults_to_aitherbrowser_and_supports_chuzz(tmp_path):
     cmd = ob.build_browser_launch_cmd(["https://aitherium.com"], exe="aitherbrowser")
     assert cmd[1:3] == ["browser", "https://aitherium.com"]
 
-    chuzz_cmd = ob.build_browser_launch_cmd(["--new-window", "https://example.com"], exe="/home/wzns/.local/bin/chuzz-gui")
-    assert chuzz_cmd == ["/home/wzns/.local/bin/chuzz-gui", "https://example.com"]
+    chuzz_cmd = ob.build_browser_launch_cmd(["--new-window", "https://example.com"], exe="/opt/test-user/.local/bin/chuzz-gui")
+    assert chuzz_cmd == ["/opt/test-user/.local/bin/chuzz-gui", "https://example.com"]
 
 
 def test_open_browser_reentry_guard_and_opened_false_rejection(monkeypatch):
@@ -90,11 +90,12 @@ def test_palette_exposes_distinct_working_browser_entries():
     txt = (LINUX_DIR / "awnix-palette").read_text(encoding="utf-8")
     assert '"id": "ctrl-aitherbrowser"' in txt
     assert 'awnix-open-browser --aitherbrowser' in txt
-    assert '"id": "ctrl-chuzz"' in txt
-    assert 'awnix-open-browser --chuzz' in txt
-    assert '"id": "ctrl-chromium"' in txt
-    assert 'awnix-open-browser --chromium' in txt
+    assert "Obscura stealth (:3000), Chuzz & Proton" in txt
     assert txt.count('"id": "ctrl-aitherbrowser"') == 1
+    # Deduplicated palette keeps a single sovereign AitherBrowser entry without redundant browser clones
+    assert '"id": "ctrl-chuzz"' not in txt
+    assert '"id": "ctrl-chromium"' not in txt
+    assert '"id": "ctrl-aitherbrowser-pilot"' not in txt
 
 
 def test_stack_api_rails_config_and_mode_cycle(tmp_path):

@@ -93,6 +93,7 @@ BIN_FILES: Tuple[str, ...] = (
     "awnix-doctor",
     "awnix-execd",
     "awnix-ext",
+    "awnix-ext-mcp",
     "awnix-fairy-voice",
     "awnix-fleet-checkin",
     "awnix-gestures",
@@ -2953,6 +2954,181 @@ def _is_broken_legacy_mcp_spec(spec: Any) -> bool:
     )
 
 
+def _load_extensions_module(
+    source_linux: Optional[Path] = None,
+    home: Optional[Path] = None,
+) -> Any:
+    """Dynamically load awnix_extensions from source_linux, sibling dir, or ~/.local/bin."""
+    import importlib.util
+
+    candidates: List[Path] = []
+    if source_linux is not None:
+        candidates.append(source_linux / "awnix_extensions.py")
+    if home is not None:
+        candidates.append(_home(home) / ".local" / "bin" / "awnix_extensions.py")
+    candidates.append(Path(__file__).resolve().parent / "awnix_extensions.py")
+    candidates.append(Path.home() / ".local" / "bin" / "awnix_extensions.py")
+
+    seen: set[str] = set()
+    for cand in candidates:
+        try:
+            key = str(cand.resolve())
+        except OSError:
+            key = str(cand)
+        if key in seen or not cand.is_file():
+            continue
+        seen.add(key)
+        try:
+            mod_name = f"_awnix_extensions_fc_{abs(hash(key))}"
+            spec = importlib.util.spec_from_file_location(mod_name, str(cand))
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                if hasattr(mod, "compile_hypr_rules"):
+                    return mod
+        except Exception:
+            continue
+    return None
+
+
+def compile_extension_hypr_rules(
+    home: Path,
+    *,
+    source_linux: Optional[Path] = None,
+    dry_run: bool = False,
+    reload_hypr: bool = False,
+    extensions_changed: bool = False,
+    run_cmd: Optional[Callable[..., Tuple[int, str, str]]] = None,
+) -> Dict[str, Any]:
+    """Compile ~/.local/share/awnix/extensions/*/extension.json -> ~/.config/hypr/conf.d/95-awnix-extensions.conf.
+
+    Uses ``awnix_extensions.compile_hypr_rules(home=..., reload=...)`` when importable,
+    falling back to ``awnix-ext compile-rules`` CLI. Never invokes live ``hyprctl reload``
+    when ``dry_run=True`` or ``home != Path.home()``.
+    """
+    h = _home(home)
+    ext_root = h / ".local" / "share" / "awnix" / "extensions"
+    conf_path = h / ".config" / "hypr" / "conf.d" / "95-awnix-extensions.conf"
+    is_live_home = h.resolve() == Path.home().resolve()
+    effective_reload = bool(reload_hypr and (not dry_run) and is_live_home)
+
+    manifests = sorted(ext_root.glob("*/extension.json")) if ext_root.is_dir() else []
+    if dry_run:
+        if not manifests and not extensions_changed and not conf_path.is_file():
+            return {
+                "ok": True,
+                "status": "skipped_no_extensions",
+                "compiled": False,
+                "changed": False,
+                "reloaded": False,
+                "path": str(conf_path),
+                "method": "dry_run",
+            }
+        return {
+            "ok": True,
+            "status": "would_compile",
+            "compiled": False,
+            "changed": bool(extensions_changed or not conf_path.is_file()),
+            "reloaded": False,
+            "path": str(conf_path),
+            "method": "dry_run",
+        }
+
+    if not manifests and not conf_path.is_file():
+        return {
+            "ok": True,
+            "status": "skipped_no_extensions",
+            "compiled": False,
+            "changed": False,
+            "reloaded": False,
+            "path": str(conf_path),
+            "method": "none",
+        }
+
+    prev_sha = ""
+    if conf_path.is_file():
+        try:
+            prev_sha = _sha256(conf_path.read_bytes())
+        except OSError:
+            prev_sha = ""
+
+    ext_mod = _load_extensions_module(source_linux=source_linux, home=h)
+    if ext_mod is not None:
+        try:
+            out_path = Path(
+                ext_mod.compile_hypr_rules(
+                    home=h,
+                    reload=effective_reload,
+                    include_bundled=False,
+                )
+            )
+            new_sha = _sha256(out_path.read_bytes()) if out_path.is_file() else ""
+            changed = new_sha != prev_sha
+            return {
+                "ok": True,
+                "status": "compiled" if changed else "up_to_date",
+                "compiled": True,
+                "changed": changed,
+                "reloaded": effective_reload,
+                "path": str(out_path),
+                "method": "module",
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "status": "error",
+                "compiled": False,
+                "changed": False,
+                "reloaded": False,
+                "path": str(conf_path),
+                "method": "module",
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+
+    # CLI fallback: ~/.local/bin/awnix-ext compile-rules
+    ext_bin: Optional[str] = None
+    for cand in (
+        h / ".local" / "bin" / "awnix-ext",
+        (source_linux / "awnix-ext") if source_linux is not None else None,
+        Path(__file__).resolve().parent / "awnix-ext",
+    ):
+        if cand is not None and cand.is_file():
+            ext_bin = str(cand)
+            break
+    if not ext_bin:
+        ext_bin = shutil.which("awnix-ext")
+    if not ext_bin:
+        return {
+            "ok": False,
+            "status": "skipped_no_compiler",
+            "compiled": False,
+            "changed": False,
+            "reloaded": False,
+            "path": str(conf_path),
+            "method": "none",
+        }
+
+    argv = [sys.executable, ext_bin, "compile-rules", "--json"]
+    if not effective_reload:
+        argv.append("--no-reload")
+    cli_env = dict(os.environ)
+    cli_env["HOME"] = str(h)
+    runner = run_cmd or _default_run_cmd
+    rc_c, out_c, err_c = runner(argv, timeout=15, env=cli_env)
+    new_sha = _sha256(conf_path.read_bytes()) if conf_path.is_file() else ""
+    changed = new_sha != prev_sha
+    return {
+        "ok": rc_c == 0,
+        "status": ("compiled" if changed else "up_to_date") if rc_c == 0 else f"error:{rc_c}",
+        "compiled": rc_c == 0,
+        "changed": changed,
+        "reloaded": bool(effective_reload and rc_c == 0),
+        "path": str(conf_path),
+        "method": "cli",
+        "detail": (err_c or out_c).strip()[:200],
+    }
+
+
 def sync_antigravity_mcp_config(home: Path, *, dry_run: bool = False) -> Tuple[bool, Path]:
     """Ensure Antigravity (`agy`) has working sovereign AitherOS MCP servers without clobbering user entries."""
     cfg_path = home / ".gemini" / "antigravity" / "mcp_config.json"
@@ -3204,6 +3380,7 @@ def run_checkin(
     hearth_web_changed = False
     wake_changed = False
     hypr_changed = False
+    extensions_changed = False
 
     for src, dst, mode, group, rel_label in plan:
         if dst.name == "config.jsonc" and top_bar_mode == "single":
@@ -3235,9 +3412,53 @@ def run_checkin(
             wake_changed = True
         if group in ("hypr", "hypr-conf.d"):
             hypr_changed = True
+        if group == "extensions":
+            extensions_changed = True
 
         if not dry_run:
             _atomic_write_bytes(dst, src_bytes, mode=mode)
+
+    ext_root_dir = h / ".local" / "share" / "awnix" / "extensions"
+    ext_conf_file = h / ".config" / "hypr" / "conf.d" / "95-awnix-extensions.conf"
+    has_user_exts = ext_root_dir.is_dir() and any(ext_root_dir.glob("*/extension.json"))
+    should_compile_exts = bool(
+        extensions_changed
+        or ("awnix_extensions.py" in changed_names and has_user_exts)
+        or (has_user_exts and not ext_conf_file.is_file())
+    )
+    if should_compile_exts:
+        is_live_home = h.resolve() == Path.home().resolve()
+        reload_ext_hypr = bool(
+            (not dry_run)
+            and is_live_home
+            and cfg.get("manage_services", True)
+            and (run_cmd is _default_run_cmd)
+        )
+        ext_rules_sync = compile_extension_hypr_rules(
+            h,
+            source_linux=source_linux,
+            dry_run=dry_run,
+            reload_hypr=reload_ext_hypr,
+            extensions_changed=extensions_changed,
+            run_cmd=run_cmd,
+        )
+        if ext_rules_sync.get("changed"):
+            if dry_run:
+                changed_files.append("hypr-conf.d/95-awnix-extensions.conf(would-compile)")
+            else:
+                changed_files.append("hypr-conf.d/95-awnix-extensions.conf")
+                if not ext_rules_sync.get("reloaded"):
+                    hypr_changed = True
+    else:
+        ext_rules_sync = {
+            "ok": True,
+            "status": "up_to_date" if has_user_exts else "skipped_no_extensions",
+            "compiled": False,
+            "changed": False,
+            "reloaded": False,
+            "path": str(ext_conf_file),
+            "method": "none",
+        }
 
     if top_bar_mode == "single" and not dry_run:
         if _migrate_single_bar_omni_pills(h / ".config" / "waybar" / "config.jsonc", source_linux / "waybar-unified.jsonc"):
@@ -3301,6 +3522,8 @@ def run_checkin(
         }
 
     reloaded_units: List[str] = []
+    if ext_rules_sync.get("reloaded"):
+        reloaded_units.append("hyprctl-reload")
     aither_one_active: Optional[bool] = None
 
     if cfg["manage_services"] and not dry_run and shutil.which("systemctl"):
@@ -3680,6 +3903,7 @@ def run_checkin(
         "awzeal_loras": lora_sync,
         "awdive": awdive_sync,
         "media_mime_defaults": media_mime_sync,
+        "extension_rules": ext_rules_sync,
         "awsettings_pull": awsettings_pull,
     }
 

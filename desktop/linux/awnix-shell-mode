@@ -50,6 +50,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+for _wm_dir in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
+    _wm_s = str(_wm_dir)
+    if _wm_dir.is_dir() and _wm_s not in sys.path:
+        sys.path.insert(0, _wm_s)
+try:
+    import awnix_wm as _awnix_wm
+except Exception:
+    _awnix_wm = None
+
 
 RT_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
 CFG_DIR = Path.home() / ".config/awnix"
@@ -127,6 +136,12 @@ def cycle_rail_attachment(side: str, cfg_path: Optional[Path] = None) -> str:
 
 def _is_desk_user_client(client: Dict[str, Any]) -> bool:
     """True for real AitherDesk app windows (AitherBrowser, AitherShell, Console), never avatar chrome."""
+    if _awnix_wm is not None:
+        cls = str(client.get("class") or "").strip().lower()
+        if cls != "desk":
+            return False
+        info = _awnix_wm.classify_window(client)
+        return info.get("role") == "app" and bool(info.get("manageable", True))
     try:
         _sdir = str(Path(__file__).resolve().parent)
         if _sdir not in sys.path:
@@ -2774,11 +2789,15 @@ def _hypr_env() -> Dict[str, str]:
     if not env.get("WAYLAND_DISPLAY"):
         env["WAYLAND_DISPLAY"] = "wayland-1"
     if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
-        hypr_dir = Path(rt) / "hypr"
-        if hypr_dir.is_dir():
-            entries = sorted(hypr_dir.iterdir())
-            if entries:
-                env["HYPRLAND_INSTANCE_SIGNATURE"] = entries[0].name
+        sig = _awnix_wm.hypr_signature() if _awnix_wm is not None else ""
+        if sig:
+            env["HYPRLAND_INSTANCE_SIGNATURE"] = sig
+        else:
+            hypr_dir = Path(rt) / "hypr"
+            if hypr_dir.is_dir():
+                entries = sorted(hypr_dir.iterdir())
+                if entries:
+                    env["HYPRLAND_INSTANCE_SIGNATURE"] = entries[0].name
     lb = str(Path.home() / ".local/bin")
     parts = [p for p in env.get("PATH", "/usr/local/bin:/usr/bin:/bin").split(":") if p and p != lb]
     env["PATH"] = ":".join([lb, *parts])
@@ -5579,6 +5598,10 @@ def _is_desk_overlay(cls_name: str, title: str) -> bool:
     if cls_name.strip().lower() != "desk":
         return False
     tl = (title or "").strip().lower()
+    if _awnix_wm is not None:
+        role = _awnix_wm.classify_window({"class": cls_name, "title": title}).get("role")
+        if role in ("chrome", "panel"):
+            return True
     return (
         tl in _DESK_OVERLAY_TITLES
         or tl.startswith("aither spirit")
@@ -5691,6 +5714,57 @@ def _focus_window_safely(addr: str) -> Dict[str, Any]:
             ws_obj = target.get("workspace") or {}
             ws_name = str(ws_obj.get("name") or "")
             ws_id = int(ws_obj.get("id") or 0)
+            is_special = (
+                _awnix_wm.is_special_workspace(target)
+                if _awnix_wm is not None
+                else (ws_id < 0 or ws_name.startswith(("special:hotbar", "special:minimized", "special:stage")))
+            )
+            if is_special:
+                rescued_from = ws_name or str(ws_id)
+                target_ws_id = active_ws
+
+        if _awnix_wm is not None:
+            def _dispatch_via_hyprctl(cmds: List[str]) -> bool:
+                for cmd in cmds:
+                    s = str(cmd or "").strip()
+                    if not s:
+                        continue
+                    if s.startswith("dispatch "):
+                        parts = s.split(" ", 2)
+                        if len(parts) == 3:
+                            _hyprctl("dispatch", parts[1], parts[2])
+                        elif len(parts) == 2:
+                            _hyprctl("dispatch", parts[1])
+                    else:
+                        _hyprctl("--batch", s)
+                return True
+
+            _awnix_wm.focus_or_raise(
+                addr,
+                move_to_active_ws=bool(rescued_from),
+                switch_to_window_ws=not bool(rescued_from),
+                clients=clients,
+                active_ws=active_ws,
+                _hypr_batch_fn=_dispatch_via_hyprctl,
+            )
+            if rescued_from:
+                mons = json.loads(_hyprctl("monitors", "-j") or "[]")
+                for m in mons:
+                    sp = str((m.get("specialWorkspace") or {}).get("name") or "")
+                    if sp.startswith(("special:hotbar", "special:minimized")):
+                        sp_short = sp.split("special:", 1)[-1]
+                        if sp_short:
+                            _hyprctl("dispatch", "togglespecialworkspace", sp_short)
+            out: Dict[str, Any] = {"ok": True, "address": addr}
+            if rescued_from:
+                out["rescued_from"] = rescued_from
+                out["workspace"] = target_ws_id
+            return out
+
+        if target:
+            ws_obj = target.get("workspace") or {}
+            ws_name = str(ws_obj.get("name") or "")
+            ws_id = int(ws_obj.get("id") or 0)
             if ws_id < 0 or ws_name.startswith(("special:hotbar", "special:minimized", "special:stage")):
                 rescued_from = ws_name or str(ws_id)
                 target_ws_id = active_ws
@@ -5707,7 +5781,7 @@ def _focus_window_safely(addr: str) -> Dict[str, Any]:
     except Exception:
         pass
     _hyprctl("dispatch", "focuswindow", f"address:{addr}")
-    out: Dict[str, Any] = {"ok": True, "address": addr}
+    out = {"ok": True, "address": addr}
     if rescued_from:
         out["rescued_from"] = rescued_from
         out["workspace"] = target_ws_id
@@ -5733,7 +5807,10 @@ def _start_window_bridge() -> None:
                 ws = c.get("workspace") or {}
                 ws_id = int(ws.get("id") or 0)
                 ws_name = str(ws.get("name") or "")
-                if (
+                if _awnix_wm is not None:
+                    if not _awnix_wm.classify_window(c).get("manageable", True) or title.startswith("Aither taskbar"):
+                        continue
+                elif (
                     _is_awconnect_class(cls_name)
                     or _is_taskbar_class(cls_name)
                     or _is_desk_overlay(cls_name, title)
@@ -5814,7 +5891,14 @@ def _start_window_bridge() -> None:
             if path == "/focus" and addr.startswith("0x"):
                 res = _focus_window_safely(addr)
             elif path == "/close" and addr.startswith("0x"):
-                _hyprctl("dispatch", "closewindow", f"address:{addr}")
+                if _awnix_wm is not None:
+                    res = _awnix_wm.close_window(
+                        addr,
+                        _hypr_json_fn=lambda args: json.loads(_hyprctl(*args, "-j") or "[]"),
+                        _hypr_dispatch_fn=lambda cmd, arg: _hyprctl("dispatch", cmd, arg),
+                    )
+                else:
+                    _hyprctl("dispatch", "closewindow", f"address:{addr}")
             elif path == "/cmd":
                 res = _dispatch_taskbar_cmd(data)
             body = json.dumps(res).encode("utf-8")

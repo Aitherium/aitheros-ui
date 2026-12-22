@@ -27,6 +27,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+for _wm_dir in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
+    _wm_s = str(_wm_dir)
+    if _wm_dir.is_dir() and _wm_s not in sys.path:
+        sys.path.insert(0, _wm_s)
+try:
+    import awnix_wm as _awnix_wm
+except Exception:
+    _awnix_wm = None
 
 STATE_DIR = Path.home() / ".local/state/awnix/snapshots"
 LATEST_FILE = STATE_DIR / "latest.json"
@@ -75,6 +83,11 @@ def _ensure_wayland_hypr_env() -> None:
             os.environ["WAYLAND_DISPLAY"] = cand.name
             break
     if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        if _awnix_wm is not None:
+            sig = _awnix_wm.hypr_signature()
+            if sig:
+                os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = sig
+                return
         hypr_dir = rt_dir / "hypr"
         if hypr_dir.is_dir():
             for cand in sorted(hypr_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
@@ -108,6 +121,8 @@ def load_snapshot_settings(power_cfg_path: Optional[Path] = None) -> Dict[str, A
 
 def _hypr_json(args: List[str], timeout: float = 2.5) -> Any:
     _ensure_wayland_hypr_env()
+    if _awnix_wm is not None:
+        return _awnix_wm.hypr_json(args)
     try:
         out = subprocess.check_output(
             ["hyprctl", *args, "-j"],
@@ -122,16 +137,21 @@ def _hypr_json(args: List[str], timeout: float = 2.5) -> Any:
 
 def is_overlay_window(client: Dict[str, Any]) -> bool:
     cls = str(client.get("class") or client.get("initialClass") or "").strip().lower()
-    title = str(client.get("title") or "").strip().lower()
     if not cls:
         return True
-    if cls in OVERLAY_EXACT_CLASSES or _is_desk_chrome_window(client):
+    if _awnix_wm is not None:
+        info = _awnix_wm.classify_window(client)
+        if not info.get("manageable", True):
+            return True
+    if cls in OVERLAY_EXACT_CLASSES:
         return True
     for sub in OVERLAY_CLASS_SUBSTRINGS:
         if sub in cls:
             return True
-    if title in ("aither spirit", "aither taskbar"):
-        return True
+    if _awnix_wm is None:
+        title = str(client.get("title") or "").strip().lower()
+        if _is_desk_chrome_window(client) or title in ("aither spirit", "aither taskbar"):
+            return True
     return False
 
 
@@ -518,14 +538,17 @@ def save_snapshot(
 
     ppid_map = _build_ppid_map()
     minimized_homes: Dict[str, Dict[str, Any]] = {}
-    try:
-        mh_p = Path.home() / ".local/state/awnix/minimized-homes.json"
-        if mh_p.is_file():
-            raw_mh = json.loads(mh_p.read_text(encoding="utf-8", errors="ignore"))
-            if isinstance(raw_mh, dict):
-                minimized_homes = {str(k).strip().lower(): v for k, v in raw_mh.items() if isinstance(v, dict)}
-    except Exception:
-        minimized_homes = {}
+    if _awnix_wm is not None:
+        minimized_homes = _awnix_wm.load_minimized_homes()
+    else:
+        try:
+            mh_p = Path.home() / ".local/state/awnix/minimized-homes.json"
+            if mh_p.is_file():
+                raw_mh = json.loads(mh_p.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(raw_mh, dict):
+                    minimized_homes = {str(k).strip().lower(): v for k, v in raw_mh.items() if isinstance(v, dict)}
+        except Exception:
+            minimized_homes = {}
     windows: List[Dict[str, Any]] = []
     cwds_seen: List[str] = []
 
@@ -552,12 +575,14 @@ def save_snapshot(
         addr_norm = addr_raw.strip().lower()
         if addr_norm and not addr_norm.startswith("0x"):
             addr_norm = f"0x{addr_norm}"
-        is_min_or_staged = ws_name in ("special:hotbar", "special:minimized") or ws_name.startswith("special:stage-")
+        stage_pref = _awnix_wm.STAGE_WS_PREFIX if _awnix_wm is not None else "special:stage-"
+        docked_names = _awnix_wm.DOCKED_SPECIAL_NAMES if _awnix_wm is not None else frozenset({"special:hotbar", "special:minimized"})
+        is_min_or_staged = ws_name in docked_names or ws_name.startswith(stage_pref)
         if is_min_or_staged:
             home_ws = 0
-            if ws_name.startswith("special:stage-"):
+            if ws_name.startswith(stage_pref):
                 try:
-                    home_ws = int(ws_name.split("special:stage-", 1)[1])
+                    home_ws = int(ws_name.split(stage_pref, 1)[1])
                 except ValueError:
                     home_ws = 0
             if home_ws <= 0:
@@ -883,24 +908,32 @@ def restore_snapshot(
     launched = 0
     for item in to_launch:
         exec_spec = f"[{item['rules']}] {item['cmd']}"
-        r = subprocess.run(
-            ["hyprctl", "dispatch", "exec", exec_spec],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-        if r.returncode == 0:
-            launched += 1
+        if _awnix_wm is not None:
+            if _awnix_wm.hypr_dispatch("exec", exec_spec):
+                launched += 1
+        else:
+            r = subprocess.run(
+                ["hyprctl", "dispatch", "exec", exec_spec],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            if r.returncode == 0:
+                launched += 1
         time.sleep(0.08)
 
     active_ws = str(snap.get("active_workspace_name") or snap.get("active_workspace_id") or "1")
-    if active_ws and not active_ws.startswith("special:"):
-        subprocess.run(
-            ["hyprctl", "dispatch", "workspace", active_ws],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
+    is_special_ws = _awnix_wm.is_special_workspace(active_ws) if _awnix_wm is not None else active_ws.startswith("special:")
+    if active_ws and not is_special_ws:
+        if _awnix_wm is not None:
+            _awnix_wm.hypr_dispatch("workspace", active_ws)
+        else:
+            subprocess.run(
+                ["hyprctl", "dispatch", "workspace", active_ws],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
 
     ws_count = len({p["workspace"] for p in to_launch}) or 1
     if launched > 0:
