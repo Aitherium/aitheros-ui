@@ -1,9 +1,136 @@
 "use strict";
 
-// Preload for the Aither Browser's CONNECT PANEL (connect-panel.html): awconnect's
-// side panel inside the desk's browser. This object is the whole contract the
-// panel speaks; main checks the sender of every call (browser-window.cjs fromPanel).
+// Preload for the Aither Browser's RIGHT PANEL (real awcopilot sidepanel OR
+// connect-panel.html fallback). Main checks the sender of every call (fromPanel).
 const { contextBridge, ipcRenderer } = require("electron");
+
+const tabListeners = new Set();
+ipcRenderer.on("desk:browser-state", (_event, payload) => {
+  for (const fn of tabListeners) {
+    try { fn(payload); } catch { /* listener error isolated */ }
+  }
+});
+
+const copilotBridge = {
+  queryTabs: (q) => ipcRenderer.invoke("desk:copilot-tabs-query", q || {}),
+  createTab: (opts) => ipcRenderer.invoke("desk:copilot-tab-create", opts || {}),
+  readTab: (tabId) => ipcRenderer.invoke("desk:copilot-read-tab", tabId == null ? null : Number(tabId)),
+  captureTab: () => ipcRenderer.invoke("desk:copilot-capture-tab"),
+  deskSession: () => ipcRenderer.invoke("desk:copilot-desk-session"),
+  onTabsChanged: (cb) => {
+    if (typeof cb === "function") tabListeners.add(cb);
+  },
+};
+
+function installAwcopilotBridge(b) {
+  const loc = globalThis.location;
+  if (!loc || !/^http:\/\/127\.0\.0\.1:(9446|47931)\/copilot\//i.test(String(loc.href || ""))) return;
+  if (!b) return;
+  const c = globalThis.chrome = globalThis.chrome || {};
+  if (c.__aitherBrowserNativeCopilot) return;
+  function mkEvent() {
+    const ls = [];
+    return {
+      addListener(fn) { if (typeof fn === "function" && !ls.includes(fn)) ls.push(fn); },
+      removeListener(fn) { const i = ls.indexOf(fn); if (i >= 0) ls.splice(i, 1); },
+      hasListener(fn) { return ls.includes(fn); },
+      _emit(...args) { ls.slice().forEach((fn) => { try { fn(...args); } catch { /* ignore */ } }); },
+    };
+  }
+  const onUpdated = mkEvent();
+  const onActivated = mkEvent();
+  const onRemoved = mkEvent();
+  let lastActiveId = null;
+  let lastUrl = "";
+  if (typeof b.onTabsChanged === "function") {
+    b.onTabsChanged((st) => {
+      const active = Array.isArray(st && st.tabs) ? st.tabs.find((t) => t && t.active) : null;
+      if (!active) return;
+      if (active.id !== lastActiveId) {
+        lastActiveId = active.id;
+        onActivated._emit({ tabId: active.id, windowId: 1 });
+      }
+      if (st.url && st.url !== lastUrl) {
+        lastUrl = st.url;
+        onUpdated._emit(active.id, { status: st.loading ? "loading" : "complete", url: st.url, title: st.title || "" }, {
+          id: active.id, windowId: 1, active: true, url: st.url, title: st.title || "", status: st.loading ? "loading" : "complete",
+        });
+      }
+    });
+  }
+  c.tabs = {
+    query(queryInfo, cb) {
+      const p = Promise.resolve(b.queryTabs(queryInfo || {})).then((rows) => (Array.isArray(rows) ? rows : []));
+      if (typeof cb === "function") p.then((rows) => { try { cb(rows); } catch { /* ignore */ } });
+      return p;
+    },
+    create(opts, cb) {
+      const p = Promise.resolve(b.createTab(opts || {})).then((tab) => tab || { id: 1, url: (opts && opts.url) || "" });
+      if (typeof cb === "function") p.then((tab) => { try { cb(tab); } catch { /* ignore */ } });
+      return p;
+    },
+    remove(_id, cb) { if (typeof cb === "function") cb(); return Promise.resolve(); },
+    captureVisibleTab(_winId, _opts, cb) {
+      const callback = typeof _opts === "function" ? _opts : typeof cb === "function" ? cb : null;
+      const p = Promise.resolve(b.captureTab()).then((dataUrl) => {
+        if (!dataUrl) throw new Error("no visible tab to capture");
+        return dataUrl;
+      });
+      if (callback) p.then((u) => callback(u), () => callback(undefined));
+      return p;
+    },
+    onUpdated,
+    onActivated,
+    onRemoved,
+  };
+  c.scripting = {
+    getRegisteredContentScripts: () => Promise.resolve([]),
+    registerContentScripts: () => Promise.resolve(),
+    unregisterContentScripts: () => Promise.resolve(),
+    executeScript(injection) {
+      const tabId = injection && injection.target ? injection.target.tabId : null;
+      return Promise.resolve(b.readTab(tabId)).then((res) => [{
+        frameId: 0,
+        result: res && typeof res === "object" ? res : { ok: false, reason: "tab-unreadable" },
+      }]);
+    },
+  };
+  c.windows = c.windows || {
+    WINDOW_ID_CURRENT: -2,
+    getCurrent(cb) { const w = { id: 1, focused: true }; if (typeof cb === "function") cb(w); return Promise.resolve(w); },
+    getAll(cb) { const ws = [{ id: 1, focused: true }]; if (typeof cb === "function") cb(ws); return Promise.resolve(ws); },
+    onFocusChanged: mkEvent(),
+  };
+  c.identity = c.identity || {};
+  c.identity.aitherDeskSession = () => Promise.resolve(b.deskSession()).catch(() => ({}));
+  c.runtime = c.runtime || {};
+  if (!c.runtime.onMessage) c.runtime.onMessage = mkEvent();
+  c.runtime.sendMessage = (msg, cb) => {
+    const type = msg && typeof msg === "object" ? String(msg.type || "") : "";
+    const p = type === "ux:context:list"
+      ? Promise.resolve(b.queryTabs({ currentWindow: true })).then((rows) => ({
+        ok: true,
+        handles: (Array.isArray(rows) ? rows : []).map((t) => ({
+          id: `tab:${t.id}`,
+          tabId: t.id,
+          kind: "tab",
+          title: t.title || t.url || "Tab",
+          url: t.url || "",
+          active: Boolean(t.active),
+        })),
+      }))
+      : Promise.resolve({ ok: false, standalone: true });
+    if (typeof cb === "function") p.then((res) => { try { cb(res); } catch { /* ignore */ } });
+    return p;
+  };
+  c.__aitherBrowserNativeCopilot = true;
+}
+
+if (contextBridge && typeof contextBridge.executeInMainWorld === "function") {
+  try {
+    contextBridge.executeInMainWorld({ func: installAwcopilotBridge, args: [copilotBridge] });
+  } catch { /* fallback shim handles non-bridge environments */ }
+}
 
 contextBridge.exposeInMainWorld("aitherAssist", {
   state: () => ipcRenderer.invoke("desk:browser-state"),

@@ -723,6 +723,8 @@ function createBridgeServer({
   protonBridge = null,
   // Unified AitherBrowser + Obscura + Chuzz + Proton + awfind + awdecide + awavatar stack.
   browserStack = null,
+  // Optional callback returning { authenticated, token, adk_token, harness_token, user } for embedded awcopilot.
+  copilotSessionProvider = null,
   // Local X feed engagement, posting, and GrokBot automation bridge (social-automation.cjs).
   socialAutomation = null,
   commandsHandler = null,
@@ -1896,6 +1898,46 @@ function createBridgeServer({
           .then(replyJson, replyErr);
         return;
       }
+    }
+
+    if (request.url && (request.url.startsWith("/copilot/") || request.url === "/api/copilot-session")) {
+      if (origin && !deskOriginAllowed(origin) && !/^http:\/\/127\.0\.0\.1:(9446|47931)$/.test(origin)) {
+        response.writeHead(403);
+        response.end();
+        return;
+      }
+      if (request.url === "/api/copilot-session") {
+        if (request.method !== "GET") { response.writeHead(405, { allow: "GET" }); response.end(); return; }
+        Promise.resolve()
+          .then(() => (typeof copilotSessionProvider === "function" ? copilotSessionProvider() : { authenticated: false, token: "" }))
+          .then((sess) => {
+            response.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+            response.end(JSON.stringify(sess || { authenticated: false, token: "" }));
+          })
+          .catch(() => {
+            response.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+            response.end(JSON.stringify({ authenticated: false, token: "" }));
+          });
+        return;
+      }
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        response.writeHead(405, { allow: "GET, HEAD" });
+        response.end();
+        return;
+      }
+      const asset = require("./copilot-panel-host.cjs").resolveCopilotAsset(request.url);
+      if (!asset) {
+        response.writeHead(404, { "content-type": "application/json" });
+        response.end(JSON.stringify({ ok: false, error: "awcopilot bundle not found on disk" }));
+        return;
+      }
+      response.writeHead(200, {
+        "content-type": asset.contentType,
+        "content-length": String(asset.body.length),
+        "cache-control": "no-store",
+      });
+      response.end(request.method === "HEAD" ? undefined : asset.body);
+      return;
     }
 
     if (
