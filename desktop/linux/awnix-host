@@ -41,7 +41,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-# Optional shared native helpers (GTK4 folder picker & Desktop Canvas / AitherBoard pinning)
+# Optional shared native helpers (GTK4 folder picker, Desktop Canvas pinning & extension registry)
 try:
     _SCRIPT_DIR = str(Path(__file__).resolve().parent)
     if _SCRIPT_DIR not in sys.path:
@@ -50,12 +50,37 @@ try:
 except Exception:
     _cap_settings = None  # type: ignore[assignment]
 
+try:
+    _SCRIPT_DIR_EXT = str(Path(__file__).resolve().parent)
+    if _SCRIPT_DIR_EXT not in sys.path:
+        sys.path.insert(0, _SCRIPT_DIR_EXT)
+    import awnix_extensions as _ext_reg  # type: ignore
+except Exception:
+    _ext_reg = None  # type: ignore[assignment]
+
 EXT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,48}$")
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 FORBIDDEN_HOME_DIRS = frozenset({".ssh", ".gnupg", ".aws", ".pki", ".kube", ".docker"})
 FORBIDDEN_SYS_PREFIXES = ("/etc", "/proc", "/sys", "/root", "/boot", "/dev")
 MAX_JSON_BODY_BYTES = 1024 * 1024  # 1 MiB
 MAX_PROXY_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB
+
+DEFAULT_SAFE_CAPABILITIES: Tuple[str, ...] = ("theme",)
+ALL_BRIDGE_CAPABILITIES: Tuple[str, ...] = (
+    "theme",
+    "clipboard",
+    "pick-folder",
+    "files",
+    "pin-canvas",
+    "canvas",
+    "notify",
+)
+ENDPOINT_CAPABILITIES: Dict[str, Tuple[str, Tuple[str, ...]]] = {
+    "/api/aither/copy": ("clipboard", ("clipboard",)),
+    "/api/aither/pick-folder": ("pick-folder", ("pick-folder", "files")),
+    "/api/aither/pin-canvas": ("pin-canvas", ("pin-canvas", "canvas")),
+    "/api/aither/notify": ("notify", ("notify",)),
+}
 
 MIME_OVERRIDES: Dict[str, str] = {
     ".html": "text/html; charset=utf-8",
@@ -320,19 +345,73 @@ def load_darkglass_theme(home: Optional[Path] = None) -> Dict[str, Any]:
     return theme
 
 
-def render_os_sdk_js(ext_id: str, title: str, theme: Dict[str, Any]) -> str:
+def normalize_capabilities(raw: Optional[Sequence[str]]) -> List[str]:
+    """Normalize a capability sequence into deduplicated lowercase tokens."""
+    out: List[str] = []
+    seen: set[str] = set()
+    if not raw:
+        return out
+    for item in raw:
+        tok = str(item or "").strip().lower()
+        if tok and tok not in seen:
+            seen.add(tok)
+            out.append(tok)
+    return out
+
+
+def parse_capabilities_csv(raw_csv: str) -> List[str]:
+    """Parse a comma-separated CLI `--capabilities` string into normalized tokens."""
+    return normalize_capabilities([part for part in str(raw_csv or "").split(",") if part.strip()])
+
+
+def resolve_extension_capabilities(
+    ext_id: str,
+    *,
+    home: Optional[Path] = None,
+    capabilities: Optional[Sequence[str]] = None,
+    allow_all_caps: bool = False,
+) -> Tuple[List[str], str]:
+    """Resolve effective OS bridge capabilities for an extension.
+
+    Priority:
+      1. ``allow_all_caps=True`` -> full bridge capability set
+      2. Explicit ``capabilities`` override -> normalized caller list
+      3. Registered/bundled manifest via ``awnix_extensions.get_extension(ext_id, home=home)``
+      4. Minimal safe default ``["theme"]`` (fail-closed for unregistered ad-hoc runs)
+    """
+    if allow_all_caps:
+        return list(ALL_BRIDGE_CAPABILITIES), "allow_all"
+    if capabilities is not None:
+        return normalize_capabilities(capabilities), "explicit"
+    if _ext_reg is not None:
+        try:
+            manifest = _ext_reg.get_extension(ext_id, home=home)
+        except Exception:
+            manifest = None
+        if isinstance(manifest, dict):
+            return normalize_capabilities(manifest.get("capabilities") or []), "manifest"
+    return list(DEFAULT_SAFE_CAPABILITIES), "default_safe"
+
+
+def render_os_sdk_js(
+    ext_id: str,
+    title: str,
+    theme: Dict[str, Any],
+    *,
+    capabilities: Optional[Sequence[str]] = None,
+) -> str:
     """Build the zero-dependency window.AitherOS browser SDK with auto DarkGlass CSS vars."""
     app_id = derive_app_id(ext_id)
-    init_meta = json.dumps(
-        {
-            "id": ext_id,
-            "appId": app_id,
-            "title": title,
-            "host": "awnix-host",
-            "theme": theme,
-        },
-        separators=(",", ":"),
-    )
+    meta_payload: Dict[str, Any] = {
+        "id": ext_id,
+        "appId": app_id,
+        "title": title,
+        "host": "awnix-host",
+        "theme": theme,
+    }
+    if capabilities is not None:
+        meta_payload["capabilities"] = list(capabilities)
+    init_meta = json.dumps(meta_payload, separators=(",", ":"))
     return (
         "(function () {\n"
         f"  const INIT = {init_meta};\n"
@@ -683,6 +762,9 @@ class AwnixHostServer:
         title: str = "",
         port: int = 0,
         home: Optional[Path] = None,
+        capabilities: Optional[Sequence[str]] = None,
+        allow_all_caps: bool = False,
+        enforce_capabilities: Optional[bool] = None,
         on_copy: Optional[Callable[[str], Dict[str, Any]]] = None,
         on_notify: Optional[Callable[[str, str, str, str], Dict[str, Any]]] = None,
         on_pick_folder: Optional[Callable[[str], Dict[str, Any]]] = None,
@@ -713,9 +795,44 @@ class AwnixHostServer:
         self.on_pick_folder = on_pick_folder
         self.on_pin_canvas = on_pin_canvas
 
+        self.allow_all_caps = bool(allow_all_caps)
+        resolved_caps, cap_source = resolve_extension_capabilities(
+            self.ext_id,
+            home=self.home,
+            capabilities=capabilities,
+            allow_all_caps=self.allow_all_caps,
+        )
+        has_injected_hooks = any(h is not None for h in (on_copy, on_notify, on_pick_folder, on_pin_canvas))
+        if enforce_capabilities is False:
+            self.allow_all_caps = True
+            self.capabilities: List[str] = list(ALL_BRIDGE_CAPABILITIES)
+            self.capability_source = "unrestricted_legacy"
+        elif enforce_capabilities is None and cap_source == "default_safe" and has_injected_hooks:
+            # Backward-compatible mode for in-process test harnesses that inject custom
+            # bridge callbacks without registering a manifest or passing capabilities.
+            self.allow_all_caps = True
+            self.capabilities = list(ALL_BRIDGE_CAPABILITIES)
+            self.capability_source = "injected_hooks_compat"
+        else:
+            self.capabilities = resolved_caps
+            self.capability_source = cap_source
+        self._cap_set = frozenset(self.capabilities)
+
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self.bound_port: int = 0
+
+    def check_capability(self, api_path: str) -> Tuple[bool, Optional[str]]:
+        """Check fail-closed whether this host grants the capability required for api_path."""
+        spec = ENDPOINT_CAPABILITIES.get(api_path)
+        if spec is None:
+            return True, None
+        primary_cap, accepted = spec
+        if self.allow_all_caps or "*" in self._cap_set:
+            return True, None
+        if any(cap in self._cap_set for cap in accepted):
+            return True, None
+        return False, primary_cap
 
     @property
     def base_url(self) -> str:
@@ -805,6 +922,7 @@ class AwnixHostServer:
                             "app_id": host_server.app_id,
                             "title": host_server.title,
                             "port": host_server.bound_port,
+                            "capabilities": list(host_server.capabilities),
                         },
                         head_only=head_only,
                     )
@@ -815,7 +933,12 @@ class AwnixHostServer:
                     return True
                 if api_path == "/api/aither/os-sdk.js":
                     theme = load_darkglass_theme(home=host_server.home)
-                    js_src = render_os_sdk_js(host_server.ext_id, host_server.title, theme)
+                    js_src = render_os_sdk_js(
+                        host_server.ext_id,
+                        host_server.title,
+                        theme,
+                        capabilities=host_server.capabilities,
+                    )
                     self._send_bytes(
                         HTTPStatus.OK,
                         js_src.encode("utf-8"),
@@ -826,6 +949,20 @@ class AwnixHostServer:
                 return False
 
             def _handle_api_post(self, api_path: str) -> bool:
+                if api_path in ENDPOINT_CAPABILITIES:
+                    allowed, denied_cap = host_server.check_capability(api_path)
+                    if not allowed:
+                        self._send_json(
+                            HTTPStatus.FORBIDDEN,
+                            {
+                                "ok": False,
+                                "error": "capability_denied",
+                                "capability": denied_cap,
+                                "ext_id": host_server.ext_id,
+                            },
+                        )
+                        return True
+
                 if api_path == "/api/aither/copy":
                     body, err = self._read_json_body()
                     if err is not None:
@@ -1352,6 +1489,23 @@ def run_self_test() -> int:
             code, _, body = _raw_http_request(port, "GET", "/api/aither/health")
             health = json.loads(body.decode("utf-8"))
             assert code == 200 and health["ok"] is True and health["id"] == ext_id and health["host"] == "awnix-host"
+            assert health.get("capabilities") == ["theme"], health
+
+            # 3b. Fail-closed capability enforcement on unregistered ad-hoc run
+            code, _, body = _raw_http_request(
+                port,
+                "POST",
+                "/api/aither/copy",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"text": "denied"}).encode("utf-8"),
+            )
+            denied_doc = json.loads(body.decode("utf-8"))
+            assert code == 403 and denied_doc == {
+                "ok": False,
+                "error": "capability_denied",
+                "capability": "clipboard",
+                "ext_id": ext_id,
+            }, (code, denied_doc)
 
             # 4. /api/aither/theme
             code, _, body = _raw_http_request(port, "GET", "/api/aither/theme")
@@ -1406,6 +1560,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--width", type=int, default=1200, help="Initial window width (default: 1200)")
     ap.add_argument("--height", type=int, default=800, help="Initial window height (default: 800)")
     ap.add_argument("--port", type=int, default=0, help="Loopback HTTP port (default: 0 = ephemeral)")
+    ap.add_argument(
+        "--capabilities",
+        default=None,
+        help="Comma-separated OS bridge capabilities override (e.g. theme,clipboard,notify)",
+    )
+    ap.add_argument(
+        "--allow-all-caps",
+        action="store_true",
+        help="Grant all OS bridge capabilities for ad-hoc local development",
+    )
     ap.add_argument("--serve-only", action="store_true", help="Serve loopback HTTP endpoints without launching a GUI window")
     ap.add_argument("--check-runtime", action="store_true", help="Verify Chromium or WebKitGTK 6.0 runtime availability")
     ap.add_argument("--self-test", action="store_true", help="Run end-to-end --serve-only routing, SDK, and security self-test")
@@ -1430,6 +1594,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("awnix-host: either --dir <static_html_dir> or --url <local_url> is required", file=sys.stderr)
         return 2
 
+    explicit_caps = parse_capabilities_csv(args.capabilities) if args.capabilities is not None else None
+
     try:
         server = AwnixHostServer(
             ext_id=args.ext_id,
@@ -1437,6 +1603,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             upstream_url=args.upstream_url or None,
             title=args.title,
             port=args.port,
+            capabilities=explicit_caps,
+            allow_all_caps=bool(args.allow_all_caps),
+            enforce_capabilities=True,
         )
     except ValueError as exc:
         print(f"awnix-host: {exc}", file=sys.stderr)
@@ -1466,6 +1635,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "url": app_url,
                     "base_url": server.base_url,
                     "port": server.bound_port,
+                    "capabilities": list(server.capabilities),
                 }
             ),
             flush=True,
