@@ -19,6 +19,7 @@ Features:
 from __future__ import annotations
 
 import argparse
+import base64
 from datetime import datetime
 import hashlib
 from http import HTTPStatus
@@ -38,6 +39,15 @@ import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 import urllib.parse
+
+# Shared capture/record settings, staging, native folder picker, and Canvas pinning helpers
+try:
+    _SCRIPT_DIR = str(Path(__file__).resolve().parent)
+    if _SCRIPT_DIR not in sys.path:
+        sys.path.insert(0, _SCRIPT_DIR)
+    import awnix_capture_settings as _cap_settings  # type: ignore
+except Exception:
+    _cap_settings = None  # type: ignore[assignment]
 
 APP_ID = "com.aitherium.AwnixMediaViewer"
 APP_TITLE = "Aither Media Viewer"
@@ -248,6 +258,39 @@ def media_mime_type(path: Path) -> str:
     return guess or "application/octet-stream"
 
 
+def _find_chromium_app_bin() -> str:
+    for cand in ("chromium-browser", "chromium", "google-chrome", "brave-browser"):
+        found = shutil.which(cand)
+        if found:
+            return found
+    return ""
+
+
+def _load_capture_settings(home: Optional[Path] = None) -> Dict[str, Any]:
+    if _cap_settings is not None:
+        return _cap_settings.load_capture_settings(home=home)
+    h = home or Path.home()
+    return {
+        "screenshots_dir": str(h / "Pictures" / "Screenshots"),
+        "recordings_dir": str(h / "Videos" / "Recordings"),
+        "save_mode": "review",
+        "open_studio_after_capture": True,
+        "copy_to_clipboard": True,
+        "countdown_s": 0,
+        "quality": "high",
+        "fps": 60,
+        "auto_pin_desktop_canvas": False,
+        "auto_pin_desk_board": False,
+        "recent_dirs": [],
+    }
+
+
+def _save_capture_settings(updates: Dict[str, Any], home: Optional[Path] = None) -> Dict[str, Any]:
+    if _cap_settings is not None:
+        return _cap_settings.save_capture_settings(updates, home=home)
+    return _load_capture_settings(home=home)
+
+
 def default_allowed_roots(home: Optional[Path] = None, extra_roots: Optional[Sequence[Path]] = None) -> List[Path]:
     h = (home or Path.home()).resolve()
     roots: List[Path] = [h, Path("/tmp").resolve(), Path("/var/tmp").resolve()]
@@ -257,6 +300,20 @@ def default_allowed_roots(home: Optional[Path] = None, extra_roots: Optional[Seq
         if rt_p.exists():
             roots.append(rt_p)
     except OSError:
+        pass
+    try:
+        cfg = _load_capture_settings(home=h)
+        for key in ("screenshots_dir", "recordings_dir"):
+            raw = str(cfg.get(key) or "").strip()
+            if raw:
+                p = Path(raw).expanduser()
+                if p.exists():
+                    roots.append(p.resolve())
+        for raw in cfg.get("recent_dirs") or []:
+            p = Path(str(raw)).expanduser()
+            if p.exists():
+                roots.append(p.resolve())
+    except Exception:
         pass
     for er in extra_roots or ():
         try:
@@ -546,9 +603,12 @@ def probe_media_metadata(path: Path) -> Dict[str, Any]:
 
 def gallery_directories(home: Optional[Path] = None) -> Dict[str, Path]:
     h = home or Path.home()
+    cfg = _load_capture_settings(home=h)
+    shots_dir = Path(str(cfg.get("screenshots_dir") or (h / "Pictures" / "Screenshots"))).expanduser()
+    recs_dir = Path(str(cfg.get("recordings_dir") or (h / "Videos" / "Recordings"))).expanduser()
     return {
-        "screenshots": h / "Pictures" / "Screenshots",
-        "recordings": h / "Videos" / "Recordings",
+        "screenshots": shots_dir,
+        "recordings": recs_dir,
         "videos": h / "Videos",
     }
 
@@ -978,6 +1038,207 @@ def convert_video_to_gif(
     }
 
 
+def trim_video_clip(
+    video_path: Path,
+    *,
+    start_s: float = 0.0,
+    end_s: float = 0.0,
+    dest_dir: Optional[str] = None,
+    filename: Optional[str] = None,
+    home: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Trim a video recording to [start_s, end_s] via ffmpeg with faststart MP4 output."""
+    if not shutil.which("ffmpeg"):
+        return {"ok": False, "error": "ffmpeg not installed"}
+    s0 = max(0.0, float(start_s))
+    s1 = float(end_s)
+    if s1 <= s0 + 0.15:
+        return {"ok": False, "error": "Trim range must be at least 0.15s"}
+    dur = s1 - s0
+    h = home or Path.home()
+    cfg = _load_capture_settings(home=h)
+    out_dir = Path(dest_dir).expanduser() if (dest_dir and str(dest_dir).strip()) else (
+        video_path.parent if os.access(video_path.parent, os.W_OK) else Path(cfg["recordings_dir"]).expanduser()
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if filename and str(filename).strip() and _cap_settings is not None:
+        fname = _cap_settings.sanitize_filename(str(filename), ".mp4")
+        out_path = _cap_settings.make_unique_path(out_dir, fname)
+    else:
+        ts = datetime.now().strftime("%H%M%S")
+        safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", video_path.stem)[:48] or "clip"
+        out_path = out_dir / f"{safe_stem}-trim-{ts}.mp4"
+
+    # Try clean libx264/h264_nvenc re-encode for frame-accurate trim; fallback to stream copy
+    cmds: List[List[str]] = [
+        [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-ss", f"{s0:.3f}", "-i", str(video_path), "-t", f"{dur:.3f}",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(out_path),
+        ],
+        [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-ss", f"{s0:.3f}", "-i", str(video_path), "-t", f"{dur:.3f}",
+            "-c", "copy", "-movflags", "+faststart", str(out_path),
+        ],
+    ]
+    last_err = "ffmpeg trim failed"
+    for cmd in cmds:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120.0, check=False)
+        if r.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 256:
+            meta = probe_media_metadata(out_path)
+            return {
+                "ok": True,
+                "output_path": str(out_path.resolve()),
+                "name": out_path.name,
+                "size": int(out_path.stat().st_size),
+                "duration": meta.get("duration"),
+            }
+        last_err = (r.stderr or last_err).strip()[:180]
+    return {"ok": False, "error": last_err}
+
+
+def save_annotated_png(
+    src_path: Path,
+    data_url: str,
+    *,
+    dest_dir: Optional[str] = None,
+    filename: Optional[str] = None,
+    overwrite: bool = False,
+    copy_clipboard: bool = True,
+    home: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Decode a data:image/png;base64,... canvas export and save atomically + copy to clipboard."""
+    raw_url = str(data_url or "").strip()
+    m = re.match(r"^data:image/(?:png|webp|jpeg);base64,(.+)$", raw_url, flags=re.DOTALL)
+    if not m:
+        return {"ok": False, "error": "Invalid image data URL"}
+    try:
+        img_bytes = base64.b64decode(m.group(1), validate=True)
+    except Exception:
+        return {"ok": False, "error": "Invalid base64 PNG payload"}
+    if not img_bytes or len(img_bytes) > 36_000_000:
+        return {"ok": False, "error": "Empty or oversized image payload"}
+
+    h = home or Path.home()
+    cfg = _load_capture_settings(home=h)
+    staged_src = bool(_cap_settings is not None and _cap_settings.is_staged_path(src_path))
+
+    if dest_dir and str(dest_dir).strip():
+        target_dir = Path(dest_dir).expanduser()
+    elif staged_src or not os.access(src_path.parent, os.W_OK):
+        target_dir = Path(cfg["screenshots_dir"]).expanduser()
+    else:
+        target_dir = src_path.parent
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    if filename and str(filename).strip():
+        fname = _cap_settings.sanitize_filename(str(filename), ".png") if _cap_settings is not None else Path(str(filename)).name
+    elif overwrite and not staged_src:
+        fname = src_path.name
+    else:
+        ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+        stem = src_path.stem if staged_src else f"{src_path.stem}-markup"
+        fname = f"{stem}.png" if staged_src else f"{stem}-{ts[-6:]}.png"
+
+    if overwrite and not staged_src and (target_dir / fname).resolve() == src_path.resolve():
+        out_path = src_path.resolve()
+    elif _cap_settings is not None:
+        out_path = _cap_settings.make_unique_path(target_dir, fname)
+    else:
+        out_path = target_dir / fname
+
+    tmp = out_path.with_suffix(".png.tmp")
+    tmp.write_bytes(img_bytes)
+    os.replace(tmp, out_path)
+
+    if staged_src:
+        try:
+            src_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    if target_dir.resolve() == (h / "Pictures" / "Screenshots").resolve():
+        try:
+            mirror = h / "Screenshots"
+            mirror.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(out_path, mirror / out_path.name)
+        except OSError:
+            pass
+
+    if _cap_settings is not None and str(target_dir) != cfg["screenshots_dir"]:
+        try:
+            _cap_settings.record_recent_dir(str(target_dir), home=h)
+        except Exception:
+            pass
+
+    copied = copy_media_to_clipboard(out_path).get("ok", False) if (copy_clipboard and home is None) else False
+    if home is None:
+        cb_bin = _resolve_local_bin("awnix-clipboard", home=h)
+        if cb_bin:
+            _spawn_detached([cb_bin, "store-image", str(out_path)])
+
+    return {
+        "ok": True,
+        "path": str(out_path.resolve()),
+        "dir": str(out_path.parent.resolve()),
+        "name": out_path.name,
+        "size": int(out_path.stat().st_size),
+        "copied": copied,
+    }
+
+
+def run_image_ocr(img_path: Path) -> Dict[str, Any]:
+    """Run tesseract OCR on an image and copy extracted text to clipboard."""
+    if not shutil.which("tesseract"):
+        return {"ok": False, "error": "tesseract not installed"}
+    try:
+        out = subprocess.check_output(
+            ["tesseract", str(img_path), "stdout", "--psm", "6"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=12.0,
+        ).strip()
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:140]}
+    if not out:
+        return {"ok": False, "error": "No text detected in capture"}
+    copied = False
+    wl = shutil.which("wl-copy")
+    if wl:
+        try:
+            p = subprocess.Popen([wl], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            assert p.stdin is not None
+            p.stdin.write(out.encode("utf-8"))
+            p.stdin.close()
+            copied = True
+        except Exception:
+            pass
+    return {"ok": True, "text": out, "copied": copied}
+
+
+def run_image_vision(img_path: Path, prompt: str = "") -> Dict[str, Any]:
+    """Ask Aither Vision about a captured screenshot using awnix-capture's vision pipeline."""
+    cap_p = Path(__file__).resolve().parent / "awnix-capture"
+    if not cap_p.is_file():
+        cap_p = Path.home() / ".local" / "bin" / "awnix-capture"
+    if not cap_p.is_file():
+        return {"ok": False, "error": "awnix-capture vision helper not found"}
+    try:
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("awnix_cap_vis_helper", str(cap_p))
+        spec = importlib.util.spec_from_loader("awnix_cap_vis_helper", loader)
+        assert spec is not None
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        q = str(prompt or "").strip() or "Describe what is shown in this capture and highlight any key details or errors concisely."
+        return dict(mod.ask_aither_vision(img_path, prompt=q))
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:180]}
+
+
 # --- Embedded Dark Glass Web UI ---
 
 VIEWER_HTML = r"""<!DOCTYPE html>
@@ -1379,6 +1640,139 @@ VIEWER_HTML = r"""<!DOCTYPE html>
     font: inherit; font-size: 11.5px; font-weight: 600;
   }
 
+  /* --- Post-Capture Review & Save Destination Ribbon --- */
+  .review-bar {
+    flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 8px 14px; flex-wrap: wrap;
+    background: linear-gradient(180deg, rgba(16, 20, 28, 0.96), rgba(10, 13, 18, 0.94));
+    border-bottom: 1px solid rgba(var(--accent-rgb), 0.28);
+    backdrop-filter: blur(18px); z-index: 28;
+  }
+  .review-left, .review-right { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; min-width: 0; }
+  .review-status {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 10px; border-radius: 999px;
+    font-family: var(--font-mono); font-size: 10.5px; font-weight: 700; letter-spacing: 0.04em;
+    background: rgba(251, 191, 36, 0.14); border: 1px solid rgba(251, 191, 36, 0.45); color: #fcd34d;
+  }
+  .review-status.saved {
+    background: rgba(52, 211, 153, 0.14); border-color: rgba(52, 211, 153, 0.45); color: #6ee7b7;
+  }
+  .review-input {
+    height: 30px; min-width: 190px; max-width: 260px; padding: 0 10px; border-radius: 9px;
+    background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.12);
+    color: var(--fg); font-family: var(--font-mono); font-size: 11.5px; outline: none;
+  }
+  .review-input:focus { border-color: var(--accent); background: rgba(var(--accent-rgb), 0.08); }
+  .review-dir-pill {
+    display: inline-flex; align-items: center; gap: 6px; max-width: 260px;
+    height: 30px; padding: 0 10px; border-radius: 9px; cursor: pointer;
+    background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.10);
+    color: var(--fg-dim); font-family: var(--font-mono); font-size: 11px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .review-dir-pill:hover { border-color: rgba(var(--accent-rgb), 0.48); color: var(--fg); }
+  .btn.save-cta {
+    background: linear-gradient(135deg, rgba(var(--accent-rgb), 0.30), rgba(var(--accent-rgb), 0.16));
+    border-color: rgba(var(--accent-rgb), 0.72); color: #fff; font-weight: 700;
+  }
+  .btn.save-cta:hover { background: rgba(var(--accent-rgb), 0.36); }
+  .btn.canvas-cta {
+    background: rgba(139, 92, 246, 0.16); border-color: rgba(167, 139, 250, 0.48); color: #e9d5ff;
+  }
+  .btn.canvas-cta:hover { background: rgba(139, 92, 246, 0.28); }
+
+  /* --- Full Built-In Markup & Annotation Canvas Studio --- */
+  .markup-bar {
+    flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 7px 12px; flex-wrap: wrap;
+    background: rgba(9, 11, 16, 0.94);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    backdrop-filter: blur(18px); z-index: 26;
+  }
+  .markup-group { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+  .mtool {
+    height: 30px; padding: 0 9px; border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.08); background: rgba(255, 255, 255, 0.04);
+    color: var(--fg-dim); font: 600 11.5px var(--font-sans); cursor: pointer;
+    display: inline-flex; align-items: center; gap: 5px; transition: all 120ms ease;
+  }
+  .mtool:hover { background: rgba(255, 255, 255, 0.10); color: var(--fg); border-color: rgba(var(--accent-rgb), 0.38); }
+  .mtool.active { background: rgba(var(--accent-rgb), 0.22); border-color: var(--accent); color: #fff; box-shadow: 0 0 12px rgba(var(--accent-rgb), 0.20); }
+  .swatch {
+    width: 19px; height: 19px; border-radius: 999px; border: 2px solid rgba(255, 255, 255, 0.24);
+    cursor: pointer; padding: 0; transition: transform 110ms ease;
+  }
+  .swatch:hover { transform: scale(1.15); border-color: rgba(255, 255, 255, 0.8); }
+  .swatch.active { border-color: #fff; box-shadow: 0 0 0 2px rgba(var(--accent-rgb), 0.65); }
+  .markup-wrap {
+    position: relative; display: flex; align-items: center; justify-content: center;
+    width: 100%; height: 100%; overflow: hidden;
+  }
+  #markup-canvas {
+    border-radius: 8px; box-shadow: 0 24px 72px rgba(0, 0, 0, 0.72);
+    cursor: crosshair; touch-action: none; max-width: calc(100% - 36px); max-height: calc(100% - 36px);
+  }
+  #markup-text-input {
+    position: absolute; z-index: 40; min-width: 160px; padding: 6px 10px; border-radius: 8px;
+    background: rgba(10, 12, 18, 0.94); border: 1.5px solid var(--accent); color: #fff;
+    font: 600 14px var(--font-sans); outline: none; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.65);
+  }
+
+  /* --- Video Trim Range Overlay --- */
+  .trim-range-bar {
+    position: absolute; top: 0; bottom: 0;
+    background: rgba(var(--accent-rgb), 0.28);
+    border-left: 2px solid var(--accent); border-right: 2px solid var(--accent);
+    pointer-events: none;
+  }
+  .trim-chip {
+    font-family: var(--font-mono); font-size: 11px; color: var(--accent);
+    padding: 3px 8px; border-radius: 8px;
+    background: rgba(var(--accent-rgb), 0.10); border: 1px solid rgba(var(--accent-rgb), 0.30);
+  }
+
+  /* --- Slide-Over Settings & Vision Drawers --- */
+  .studio-drawer {
+    position: fixed; top: 54px; right: 0; bottom: 0; width: 390px; max-width: 92vw;
+    background: rgba(9, 11, 16, 0.97); border-left: 1px solid rgba(var(--accent-rgb), 0.30);
+    backdrop-filter: blur(24px); box-shadow: -18px 0 54px rgba(0, 0, 0, 0.72);
+    z-index: 60; display: flex; flex-direction: column; overflow: hidden;
+  }
+  .drawer-head {
+    display: flex; align-items: center; justify-content: space-between; padding: 14px 16px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  }
+  .drawer-title { font-weight: 700; font-size: 13.5px; letter-spacing: 0.02em; }
+  .drawer-body { flex: 1 1 auto; overflow-y: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 14px; }
+  .set-sec { display: flex; flex-direction: column; gap: 7px; padding-bottom: 12px; border-bottom: 1px solid rgba(255, 255, 255, 0.06); }
+  .set-lbl { font-family: var(--font-mono); font-size: 10.5px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: 0.07em; }
+  .set-row { display: flex; align-items: center; gap: 6px; }
+  .set-input {
+    flex: 1 1 auto; height: 32px; padding: 0 10px; border-radius: 9px;
+    background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.11);
+    color: var(--fg); font-family: var(--font-mono); font-size: 11.5px; outline: none;
+  }
+  .set-input:focus { border-color: var(--accent); }
+  .seg-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+  .seg-btn {
+    height: 32px; border-radius: 9px; border: 1px solid rgba(255, 255, 255, 0.10);
+    background: rgba(255, 255, 255, 0.04); color: var(--fg-dim); font: 600 11.5px var(--font-sans); cursor: pointer;
+  }
+  .seg-btn.active { background: rgba(var(--accent-rgb), 0.20); border-color: var(--accent); color: #fff; }
+  .set-toggle {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 8px 10px; border-radius: 10px; background: rgba(255, 255, 255, 0.03);
+    border: 1px solid rgba(255, 255, 255, 0.07); cursor: pointer; font-size: 12.5px; color: var(--fg-dim);
+  }
+  .set-toggle input { width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer; }
+  .vision-out {
+    flex: 1 1 auto; white-space: pre-wrap; user-select: text; line-height: 1.55;
+    padding: 12px; border-radius: 10px; background: rgba(255, 255, 255, 0.035);
+    border: 1px solid rgba(255, 255, 255, 0.08); color: var(--fg); font-size: 12.5px;
+    overflow-y: auto; min-height: 180px;
+  }
+
   [hidden] { display: none !important; }
   ::-webkit-scrollbar { height: 6px; width: 6px; }
   ::-webkit-scrollbar-track { background: transparent; }
@@ -1390,7 +1784,7 @@ VIEWER_HTML = r"""<!DOCTYPE html>
   <header class="topbar">
     <div class="bar-group bar-left">
       <button id="btn-gallery" class="brand-pill" type="button" title="Toggle Media Gallery (G)">
-        <span id="brand-glyph" class="brand-glyph">✿</span>
+        <span id="brand-glyph" class="brand-glyph">◈</span>
         <span id="btn-gallery-label">Gallery</span>
       </button>
 
@@ -1409,40 +1803,102 @@ VIEWER_HTML = r"""<!DOCTYPE html>
     <div class="bar-group bar-right">
       <!-- Gallery actions -->
       <div id="actions-gallery" class="bar-group" hidden>
-        <button id="btn-take-shot" class="btn primary" type="button" title="Open Capture & Screenshot Bar">📷 Screenshot</button>
-        <button id="btn-start-rec" class="btn" type="button" title="Open Screen Recorder HUD">⏺ Record</button>
+        <button id="btn-take-shot" class="btn primary" type="button" title="Open Capture & Screenshot Bar">📷 Capture</button>
+        <button id="btn-start-rec" class="btn" type="button" title="Open Screen Recorder Studio">⏺ Record</button>
+        <button id="btn-open-canvas" class="btn canvas-cta" type="button" title="Open AitherOS Desktop Canvas">🎨 Canvas</button>
         <button id="btn-refresh" class="btn icon-only" type="button" title="Refresh gallery">↻</button>
       </div>
 
       <!-- Image actions -->
       <div id="actions-image" class="bar-group" hidden>
+        <button id="btn-markup-toggle" class="btn primary" type="button" title="Toggle Full Markup & Annotation Canvas (E)">✎ Markup</button>
+        <button id="btn-img-ocr" class="btn" type="button" title="Extract text via OCR (X)">⌗ OCR</button>
+        <button id="btn-img-vision" class="btn" type="button" title="Ask Aither Vision about this capture">✦ Ask Aither</button>
+        <span class="btn-sep"></span>
         <button id="btn-zoom-out" class="btn icon-only" type="button" title="Zoom out (-)">−</button>
         <button id="btn-zoom-fit" class="btn" type="button" title="Fit to window (0)">Fit</button>
         <button id="btn-zoom-100" class="btn" type="button" title="Actual size 100% (1)">100%</button>
         <button id="btn-zoom-in" class="btn icon-only" type="button" title="Zoom in (+)">+</button>
         <button id="btn-rotate" class="btn icon-only" type="button" title="Rotate 90° (R)">↻</button>
         <span class="btn-sep"></span>
-        <button id="btn-img-copy" class="btn" type="button" title="Copy image to clipboard">📋 Copy</button>
-        <button id="btn-img-annotate" class="btn" type="button" title="Annotate in Swappy">✎ Annotate</button>
+        <button id="btn-img-copy" class="btn" type="button" title="Copy image to clipboard (Ctrl+C)">📋 Copy</button>
+        <button id="btn-img-annotate" class="btn" type="button" title="External Swappy">Swappy</button>
       </div>
 
       <!-- Video / Audio actions -->
       <div id="actions-video" class="bar-group" hidden>
-        <button id="btn-vid-frame" class="btn" type="button" title="Capture current frame as PNG">📷 Frame</button>
-        <button id="btn-vid-gif" class="btn" type="button" title="Convert clip to GIF via ffmpeg">✨ To GIF</button>
+        <button id="btn-vid-frame" class="btn primary" type="button" title="Grab frame straight into Markup Canvas">📷 Frame → Markup</button>
+        <button id="btn-vid-trim" class="btn" type="button" title="Trim video to In/Out markers">✂ Trim</button>
+        <button id="btn-vid-gif" class="btn" type="button" title="Export GIF (uses In/Out range)">✨ To GIF</button>
         <button id="btn-vid-mpv" class="btn" type="button" title="Open in mpv">▶ mpv</button>
-        <button id="btn-vid-copy" class="btn" type="button" title="Copy file path">📋 Copy</button>
+        <button id="btn-vid-copy" class="btn" type="button" title="Copy file">📋 Copy</button>
       </div>
 
       <!-- Common viewer file actions -->
       <div id="actions-file-common" class="bar-group" hidden>
         <span class="btn-sep"></span>
-        <button id="btn-reveal" class="btn" type="button" title="Reveal in Strata Files">📂 Reveal</button>
-        <button id="btn-trash" class="btn danger icon-only" type="button" title="Move to Trash (Delete)">🗑</button>
+        <button id="btn-pin-desktop" class="btn canvas-cta" type="button" title="Pin capture onto AitherOS Desktop Canvas">📌 Desktop Canvas</button>
+        <button id="btn-pin-board" class="btn" type="button" title="Send capture into AitherDesk Board (aither://canvas)">🎨 Board</button>
+        <button id="btn-reveal" class="btn icon-only" type="button" title="Reveal in Strata Files">📂</button>
+        <button id="btn-trash" class="btn danger icon-only" type="button" title="Delete / Discard (Delete)">🗑</button>
         <button id="btn-fullscreen" class="btn icon-only" type="button" title="Toggle Fullscreen (F)">⛶</button>
       </div>
+
+      <button id="btn-settings" class="btn icon-only" type="button" title="Capture & Save Settings">⚙</button>
     </div>
   </header>
+
+  <!-- Post-Capture / Post-Recording Final Step Review & Save Ribbon -->
+  <section id="review-bar" class="review-bar" hidden>
+    <div class="review-left">
+      <span id="review-status" class="review-status">● UNSAVED CAPTURE</span>
+      <input id="review-filename" class="review-input" type="text" placeholder="filename.png" title="Output filename" />
+      <button id="review-dir-btn" class="review-dir-pill" type="button" title="Click to choose destination folder">📁 ~/Pictures/Screenshots</button>
+    </div>
+    <div class="review-right">
+      <button id="btn-review-save" class="btn save-cta" type="button" title="Save to destination (Ctrl+S)">💾 Save</button>
+      <button id="btn-review-save-as" class="btn" type="button" title="Pick folder and save">📁 Save As…</button>
+      <button id="btn-review-copy-path" class="btn" type="button" title="Copy saved file path">🔗 Copy Path</button>
+      <button id="btn-review-discard" class="btn danger" type="button" title="Discard capture without saving">✕ Discard</button>
+    </div>
+  </section>
+
+  <!-- Full Built-In Markup & Annotation Toolbar -->
+  <section id="markup-bar" class="markup-bar" hidden>
+    <div class="markup-group" id="markup-tools">
+      <button class="mtool" data-mtool="select" type="button" title="Select & move annotations (V)">↖ Select</button>
+      <button class="mtool active" data-mtool="arrow" type="button" title="Arrow (A)">↗ Arrow</button>
+      <button class="mtool" data-mtool="rect" type="button" title="Rectangle (R)">▢ Rect</button>
+      <button class="mtool" data-mtool="fillrect" type="button" title="Filled Box">◼ Fill</button>
+      <button class="mtool" data-mtool="ellipse" type="button" title="Ellipse (O)">◯ Circle</button>
+      <button class="mtool" data-mtool="line" type="button" title="Straight Line (L)">╱ Line</button>
+      <button class="mtool" data-mtool="pen" type="button" title="Freehand Pen (P)">✎ Pen</button>
+      <button class="mtool" data-mtool="highlight" type="button" title="Highlighter (H)">🖍 Highlight</button>
+      <button class="mtool" data-mtool="text" type="button" title="Text Callout (T)">T Text</button>
+      <button class="mtool" data-mtool="step" type="button" title="Auto-numbered Step Badge (N)">① Step</button>
+      <button class="mtool" data-mtool="blur" type="button" title="Pixelate / Redact sensitive text (B)">▦ Redact</button>
+      <button class="mtool" data-mtool="spotlight" type="button" title="Spotlight focus area (S)">◎ Spotlight</button>
+      <button class="mtool" data-mtool="crop" type="button" title="Interactive Crop (C)">⬚ Crop</button>
+    </div>
+    <div class="markup-group">
+      <button class="swatch active" data-color="#00E5FF" style="background:#00E5FF" title="Aither Cyan"></button>
+      <button class="swatch" data-color="#FB7185" style="background:#FB7185" title="Rose Red"></button>
+      <button class="swatch" data-color="#FBBF24" style="background:#FBBF24" title="Amber"></button>
+      <button class="swatch" data-color="#34D399" style="background:#34D399" title="Emerald"></button>
+      <button class="swatch" data-color="#A78BFA" style="background:#A78BFA" title="Violet"></button>
+      <button class="swatch" data-color="#FFFFFF" style="background:#FFFFFF" title="White"></button>
+      <button class="swatch" data-color="#0B0E14" style="background:#0B0E14" title="Obsidian"></button>
+      <input id="markup-color-custom" type="color" value="#00E5FF" style="width:24px;height:24px;border:none;background:transparent;cursor:pointer;" title="Custom color" />
+      <input id="markup-size" type="range" min="2" max="16" value="4" style="width:68px;accent-color:var(--accent);" title="Stroke width" />
+      <button id="btn-markup-frame" class="mtool" type="button" title="Toggle Dark Glass presentation frame & rounded corners">✦ Frame</button>
+      <button id="btn-markup-crop-apply" class="mtool active" type="button" hidden>✓ Apply Crop</button>
+      <button id="btn-markup-undo" class="mtool" type="button" title="Undo (Ctrl+Z)">↶</button>
+      <button id="btn-markup-redo" class="mtool" type="button" title="Redo (Ctrl+Shift+Z)">↷</button>
+      <button id="btn-markup-clear" class="mtool" type="button" title="Clear all annotations">Clear</button>
+      <button id="btn-markup-copy" class="mtool" type="button" title="Copy flattened annotated PNG">📋 Copy PNG</button>
+      <button id="btn-markup-save" class="btn save-cta" style="height:30px;" type="button" title="Flatten & save annotated PNG (Ctrl+S)">💾 Save Markup</button>
+    </div>
+  </section>
 
   <main class="stage-wrap">
     <!-- Gallery View -->
@@ -1452,9 +1908,9 @@ VIEWER_HTML = r"""<!DOCTYPE html>
       </div>
       <div id="gallery-grid" class="gallery-grid"></div>
       <div id="gallery-empty" class="empty-state" hidden>
-        <div class="empty-icon">✿</div>
+        <div class="empty-icon">◈</div>
         <div id="gallery-empty-title" style="font-size:15px;font-weight:600;">No media here yet</div>
-        <div style="font-size:12.5px;color:var(--muted);">Capture a screenshot or record your screen — it will appear here instantly.</div>
+        <div style="font-size:12.5px;color:var(--muted);">Capture a screenshot or record your screen — it will land in Capture Studio ready to annotate, trim, pin to Canvas, or save.</div>
         <div class="empty-actions">
           <button id="btn-empty-shot" class="btn primary" type="button">📷 Take Screenshot</button>
           <button id="btn-empty-rec" class="btn" type="button">⏺ Record Screen</button>
@@ -1462,10 +1918,14 @@ VIEWER_HTML = r"""<!DOCTYPE html>
       </div>
     </section>
 
-    <!-- Image Viewer Stage -->
+    <!-- Image Viewer + Built-In Markup Stage -->
     <section id="image-stage" class="image-stage" hidden>
       <button id="btn-img-prev" class="nav-arrow nav-prev" type="button" title="Previous (←)">‹</button>
       <img id="stage-img" alt="Media preview" draggable="false" />
+      <div id="markup-wrap" class="markup-wrap" hidden>
+        <canvas id="markup-canvas"></canvas>
+        <input id="markup-text-input" type="text" hidden placeholder="Type annotation… (Enter)" />
+      </div>
       <button id="btn-img-next" class="nav-arrow nav-next" type="button" title="Next (→)">›</button>
       <div id="zoom-pill" class="zoom-pill">Fit</div>
     </section>
@@ -1490,6 +1950,7 @@ VIEWER_HTML = r"""<!DOCTYPE html>
           <div id="scrub-track" class="scrub-track" title="Seek">
             <div class="scrub-rail">
               <div id="scrub-buf" class="scrub-buf"></div>
+              <div id="scrub-trim" class="trim-range-bar" hidden></div>
               <div id="scrub-fill" class="scrub-fill"></div>
             </div>
             <div id="scrub-thumb" class="scrub-thumb"></div>
@@ -1503,6 +1964,11 @@ VIEWER_HTML = r"""<!DOCTYPE html>
             <button id="btn-seek-fwd" class="btn" type="button" title="Forward 5s (→)">+5s</button>
             <button id="btn-frame-back" class="btn icon-only" type="button" title="Previous frame (,)">‹|</button>
             <button id="btn-frame-fwd" class="btn icon-only" type="button" title="Next frame (.)">|›</button>
+            <span class="btn-sep"></span>
+            <button id="btn-trim-in" class="btn" type="button" title="Set trim start at playhead ([)">[ In</button>
+            <button id="btn-trim-out" class="btn" type="button" title="Set trim end at playhead (])">Out ]</button>
+            <span id="trim-readout" class="trim-chip" hidden>0:00 – 0:00</span>
+            <button id="btn-trim-clear" class="btn icon-only" type="button" title="Reset trim markers" hidden>✕</button>
           </div>
           <div class="deck-right">
             <button id="btn-mute" class="btn icon-only" type="button" title="Mute / Unmute (M)">🔊</button>
@@ -1531,6 +1997,81 @@ VIEWER_HTML = r"""<!DOCTYPE html>
     </footer>
   </main>
 </div>
+
+<!-- Capture & Save Settings Drawer -->
+<aside id="settings-drawer" class="studio-drawer" hidden>
+  <div class="drawer-head">
+    <span class="drawer-title">⚙ Capture &amp; Save Settings</span>
+    <button id="btn-settings-close" class="btn icon-only" type="button">✕</button>
+  </div>
+  <div class="drawer-body">
+    <div class="set-sec">
+      <div class="set-lbl">After Capture / Save Behavior</div>
+      <div class="seg-row" id="set-save-mode">
+        <button class="seg-btn" data-savemode="review" type="button" title="Stage & open Review/Markup Studio before writing to disk">Review Studio</button>
+        <button class="seg-btn" data-savemode="prompt" type="button" title="Open Review Studio & prompt where to save">Prompt Save</button>
+        <button class="seg-btn" data-savemode="auto" type="button" title="Save automatically into default folder">Auto-Save</button>
+      </div>
+    </div>
+    <div class="set-sec">
+      <div class="set-lbl">Default Screenshots Folder</div>
+      <div class="set-row">
+        <input id="set-shots-dir" class="set-input" type="text" />
+        <button id="btn-browse-shots" class="btn" type="button">Browse…</button>
+      </div>
+    </div>
+    <div class="set-sec">
+      <div class="set-lbl">Default Recordings Folder</div>
+      <div class="set-row">
+        <input id="set-recs-dir" class="set-input" type="text" />
+        <button id="btn-browse-recs" class="btn" type="button">Browse…</button>
+      </div>
+    </div>
+    <div class="set-sec">
+      <div class="set-lbl">Recording Defaults</div>
+      <div class="set-row">
+        <span style="font-size:12px;color:var(--fg-dim);width:84px;">Countdown</span>
+        <div class="seg-row" style="flex:1" id="set-countdown">
+          <button class="seg-btn" data-cd="0" type="button">Off</button>
+          <button class="seg-btn" data-cd="3" type="button">3s</button>
+          <button class="seg-btn" data-cd="5" type="button">5s</button>
+        </div>
+      </div>
+      <div class="set-row">
+        <span style="font-size:12px;color:var(--fg-dim);width:84px;">Quality</span>
+        <div class="seg-row" style="flex:1" id="set-quality">
+          <button class="seg-btn" data-q="standard" type="button">Std</button>
+          <button class="seg-btn" data-q="high" type="button">High</button>
+          <button class="seg-btn" data-q="lossless" type="button">Lossless</button>
+        </div>
+      </div>
+    </div>
+    <div class="set-sec">
+      <div class="set-lbl">Workflow &amp; Canvas Automation</div>
+      <label class="set-toggle"><span>Open Studio after every capture</span><input id="set-open-studio" type="checkbox" /></label>
+      <label class="set-toggle"><span>Auto-copy capture to clipboard</span><input id="set-copy-clip" type="checkbox" /></label>
+      <label class="set-toggle"><span>Auto-pin screenshots to Desktop Canvas</span><input id="set-auto-canvas" type="checkbox" /></label>
+      <label class="set-toggle"><span>Auto-pin screenshots to AitherBoard</span><input id="set-auto-board" type="checkbox" /></label>
+    </div>
+    <button id="btn-settings-save" class="btn save-cta" type="button" style="height:36px;">💾 Save Preferences</button>
+  </div>
+</aside>
+
+<!-- Ask Aither Vision Drawer -->
+<aside id="vision-drawer" class="studio-drawer" hidden>
+  <div class="drawer-head">
+    <span class="drawer-title">✦ Ask Aither Vision</span>
+    <button id="btn-vision-close" class="btn icon-only" type="button">✕</button>
+  </div>
+  <div class="drawer-body">
+    <div class="set-row">
+      <input id="vision-prompt" class="set-input" type="text" placeholder="Ask about this screenshot…" />
+      <button id="btn-vision-ask" class="btn primary" type="button">Ask</button>
+    </div>
+    <div id="vision-out" class="vision-out">Click Ask to analyze the current screenshot with local Aither Vision.</div>
+    <button id="btn-vision-copy" class="btn" type="button">📋 Copy Answer</button>
+  </div>
+</aside>
 
 <div id="toast" class="toast" role="status" aria-live="polite">
   <span id="toast-msg"></span>
@@ -2093,8 +2634,30 @@ VIEWER_HTML = r"""<!DOCTYPE html>
     }
 
     dom.fileName.textContent = metaRes.name || filePath;
-    document.title = `${metaRes.name || "Media"} — Aither Media Viewer`;
+    document.title = `${metaRes.name || "Media"} — Aither Capture Studio`;
     renderMetaFooter(metaRes);
+    if (typeof studio !== "undefined") {
+      studio.trimIn = null;
+      studio.trimOut = null;
+      studio.items = [];
+      studio.redo = [];
+      studio.cropRect = null;
+      studio.appliedCrop = null;
+      studio.stepNum = 1;
+      if (metaRes.kind !== "image" && studio.markupOn) {
+        studio.markupOn = false;
+        markupBar.hidden = true;
+        markupWrap.hidden = true;
+        dom.stageImg.hidden = false;
+        dom.zoomPill.hidden = false;
+        $("btn-markup-toggle").classList.remove("active");
+      }
+      if (typeof reviewFilename !== "undefined" && reviewFilename) {
+        reviewFilename.value = metaRes.name || "";
+      }
+      if (typeof updateTrimUi === "function") updateTrimUi();
+      if (typeof updateReviewBar === "function") updateReviewBar();
+    }
 
     if (metaRes.kind === "image") {
       setModeUi("image");
@@ -2232,8 +2795,12 @@ VIEWER_HTML = r"""<!DOCTYPE html>
     btn.disabled = true;
     btn.textContent = "⏳ GIF…";
     const dur = Number.isFinite(dom.stageVideo.duration) ? dom.stageVideo.duration : 12;
-    const startS = dur <= 15 ? 0 : Math.max(0, Number(dom.stageVideo.currentTime || 0));
-    const clipDur = dur <= 15 ? dur : Math.min(12, Math.max(2, dur - startS));
+    const hasTrim = typeof studio !== "undefined" && (studio.trimIn !== null || studio.trimOut !== null);
+    const startS = hasTrim
+      ? Math.max(0, Number(studio.trimIn ?? 0))
+      : (dur <= 15 ? 0 : Math.max(0, Number(dom.stageVideo.currentTime || 0)));
+    const endS = hasTrim ? Number(studio.trimOut ?? dur) : (startS + (dur <= 15 ? dur : Math.min(12, Math.max(2, dur - startS))));
+    const clipDur = Math.max(0.5, Math.min(30, endS - startS));
     showToast("Converting clip to GIF…", "", null, 8000);
     try {
       const res = await api("/api/convert-gif", {
@@ -2292,19 +2859,884 @@ VIEWER_HTML = r"""<!DOCTYPE html>
     updateTransportUi();
   });
 
+  // --- Capture Studio, Markup Canvas, Trim, Settings & Canvas Pinning ---
+  const studio = {
+    reviewMode: false,
+    staged: false,
+    settings: {},
+    destDir: "",
+    markupOn: false,
+    tool: "arrow",
+    color: "#00E5FF",
+    strokeWidth: 4,
+    frameOn: false,
+    items: [],
+    redo: [],
+    draft: null,
+    draggingIdx: -1,
+    dragLast: null,
+    cropRect: null,
+    appliedCrop: null,
+    stepNum: 1,
+    trimIn: null,
+    trimOut: null,
+    baseImg: null,
+  };
+
+  const reviewBar = $("review-bar");
+  const reviewStatus = $("review-status");
+  const reviewFilename = $("review-filename");
+  const reviewDirBtn = $("review-dir-btn");
+  const markupBar = $("markup-bar");
+  const markupWrap = $("markup-wrap");
+  const markupCanvas = $("markup-canvas");
+  const mctx = markupCanvas.getContext("2d");
+  const markupTextInput = $("markup-text-input");
+  const settingsDrawer = $("settings-drawer");
+  const visionDrawer = $("vision-drawer");
+
+  function shortDir(p) {
+    const s = String(p || "");
+    return s.replace(/^\/home\/[^/]+|^\/var\/home\/[^/]+/, "~");
+  }
+
+  function updateReviewBar() {
+    const show = state.mode !== "gallery" && (studio.reviewMode || studio.staged || studio.markupOn);
+    reviewBar.hidden = !show;
+    if (!show) return;
+    const isImg = state.mode === "image";
+    const defDir = isImg
+      ? (studio.settings.screenshots_dir || "~/Pictures/Screenshots")
+      : (studio.settings.recordings_dir || "~/Videos/Recordings");
+    if (!studio.destDir) studio.destDir = defDir;
+    reviewDirBtn.textContent = `📁 ${shortDir(studio.destDir)}`;
+    reviewDirBtn.title = studio.destDir;
+    if (!reviewFilename.value && state.currentMeta?.name) {
+      reviewFilename.value = state.currentMeta.name;
+    }
+    if (studio.staged) {
+      reviewStatus.textContent = "● UNSAVED CAPTURE";
+      reviewStatus.classList.remove("saved");
+    } else if (studio.items.length > 0 || studio.appliedCrop || studio.frameOn) {
+      reviewStatus.textContent = "● UNSAVED MARKUP";
+      reviewStatus.classList.remove("saved");
+    } else {
+      reviewStatus.textContent = "✓ SAVED";
+      reviewStatus.classList.add("saved");
+    }
+  }
+
+  function syncSettingsUi() {
+    const s = studio.settings || {};
+    $("set-shots-dir").value = s.screenshots_dir || "";
+    $("set-recs-dir").value = s.recordings_dir || "";
+    $("set-open-studio").checked = s.open_studio_after_capture !== false;
+    $("set-copy-clip").checked = s.copy_to_clipboard !== false;
+    $("set-auto-canvas").checked = Boolean(s.auto_pin_desktop_canvas);
+    $("set-auto-board").checked = Boolean(s.auto_pin_desk_board);
+    document.querySelectorAll("#set-save-mode [data-savemode]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.savemode === (s.save_mode || "review"));
+    });
+    document.querySelectorAll("#set-countdown [data-cd]").forEach((b) => {
+      b.classList.toggle("active", Number(b.dataset.cd) === Number(s.countdown_s || 0));
+    });
+    document.querySelectorAll("#set-quality [data-q]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.q === (s.quality || "high"));
+    });
+  }
+
+  $("btn-settings").addEventListener("click", () => {
+    visionDrawer.hidden = true;
+    settingsDrawer.hidden = !settingsDrawer.hidden;
+    if (!settingsDrawer.hidden) syncSettingsUi();
+  });
+  $("btn-settings-close").addEventListener("click", () => { settingsDrawer.hidden = true; });
+  $("btn-vision-close").addEventListener("click", () => { visionDrawer.hidden = true; });
+
+  $("set-save-mode").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-savemode]");
+    if (!b) return;
+    studio.settings.save_mode = b.dataset.savemode;
+    syncSettingsUi();
+  });
+  $("set-countdown").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-cd]");
+    if (!b) return;
+    studio.settings.countdown_s = Number(b.dataset.cd || 0);
+    syncSettingsUi();
+  });
+  $("set-quality").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-q]");
+    if (!b) return;
+    studio.settings.quality = b.dataset.q;
+    syncSettingsUi();
+  });
+
+  $("btn-browse-shots").addEventListener("click", async () => {
+    const r = await api("/api/pick-folder", { method: "POST", body: JSON.stringify({ initial_dir: $("set-shots-dir").value }) });
+    if (r.ok && r.path) $("set-shots-dir").value = r.path;
+  });
+  $("btn-browse-recs").addEventListener("click", async () => {
+    const r = await api("/api/pick-folder", { method: "POST", body: JSON.stringify({ initial_dir: $("set-recs-dir").value }) });
+    if (r.ok && r.path) $("set-recs-dir").value = r.path;
+  });
+  $("btn-settings-save").addEventListener("click", async () => {
+    const payload = {
+      screenshots_dir: $("set-shots-dir").value.trim(),
+      recordings_dir: $("set-recs-dir").value.trim(),
+      save_mode: studio.settings.save_mode || "review",
+      countdown_s: Number(studio.settings.countdown_s || 0),
+      quality: studio.settings.quality || "high",
+      open_studio_after_capture: $("set-open-studio").checked,
+      copy_to_clipboard: $("set-copy-clip").checked,
+      auto_pin_desktop_canvas: $("set-auto-canvas").checked,
+      auto_pin_desk_board: $("set-auto-board").checked,
+    };
+    const r = await api("/api/settings", { method: "POST", body: JSON.stringify(payload) });
+    if (r.ok && r.settings) {
+      studio.settings = r.settings;
+      studio.destDir = state.mode === "image" ? r.settings.screenshots_dir : r.settings.recordings_dir;
+      syncSettingsUi();
+      updateReviewBar();
+      settingsDrawer.hidden = true;
+      showToast("Capture & save preferences saved");
+    } else {
+      showToast(r.error || "Could not save settings");
+    }
+  });
+
+  // --- Built-In HiDPI Markup & Annotation Engine ---
+  function getCropBounds() {
+    const img = studio.baseImg;
+    if (!img) return { x: 0, y: 0, w: 1, h: 1 };
+    if (studio.appliedCrop) return studio.appliedCrop;
+    return { x: 0, y: 0, w: img.naturalWidth || img.width || 1, h: img.naturalHeight || img.height || 1 };
+  }
+
+  function renderToContext(ctx, targetW, targetH, includeCropOverlay = true) {
+    const img = studio.baseImg;
+    if (!img) return;
+    const cb = getCropBounds();
+    const pad = studio.frameOn ? Math.round(Math.min(cb.w, cb.h) * 0.055) : 0;
+    const totalW = cb.w + pad * 2;
+    const totalH = cb.h + pad * 2;
+    ctx.save();
+    ctx.clearRect(0, 0, targetW, targetH);
+    ctx.scale(targetW / totalW, targetH / totalH);
+
+    if (studio.frameOn) {
+      const grad = ctx.createLinearGradient(0, 0, totalW, totalH);
+      grad.addColorStop(0, "#0b1220");
+      grad.addColorStop(0.5, "#111827");
+      grad.addColorStop(1, "#091821");
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, totalW, totalH);
+      const rad = Math.max(12, Math.round(pad * 0.45));
+      ctx.save();
+      ctx.shadowColor = "rgba(0,0,0,0.62)";
+      ctx.shadowBlur = Math.max(24, pad * 0.9);
+      ctx.shadowOffsetY = Math.max(8, pad * 0.3);
+      ctx.beginPath();
+      ctx.roundRect(pad, pad, cb.w, cb.h, rad);
+      ctx.fillStyle = "#000";
+      ctx.fill();
+      ctx.restore();
+      ctx.save();
+      ctx.beginPath();
+      ctx.roundRect(pad, pad, cb.w, cb.h, rad);
+      ctx.clip();
+      ctx.drawImage(img, cb.x, cb.y, cb.w, cb.h, pad, pad, cb.w, cb.h);
+      ctx.restore();
+    } else {
+      ctx.drawImage(img, cb.x, cb.y, cb.w, cb.h, 0, 0, cb.w, cb.h);
+    }
+
+    ctx.translate(pad, pad);
+    const allItems = studio.draft ? [...studio.items, studio.draft] : studio.items;
+
+    // Spotlights dim everything outside spotlight boxes first
+    const spotlights = allItems.filter((it) => it.type === "spotlight");
+    if (spotlights.length) {
+      ctx.save();
+      ctx.fillStyle = "rgba(4, 7, 12, 0.62)";
+      ctx.beginPath();
+      ctx.rect(0, 0, cb.w, cb.h);
+      for (const sp of spotlights) {
+        const rx = Math.min(sp.x1, sp.x2), ry = Math.min(sp.y1, sp.y2);
+        const rw = Math.abs(sp.x2 - sp.x1), rh = Math.abs(sp.y2 - sp.y1);
+        ctx.rect(rx + rw, ry, -rw, rh);
+      }
+      ctx.fill("evenodd");
+      for (const sp of spotlights) {
+        const rx = Math.min(sp.x1, sp.x2), ry = Math.min(sp.y1, sp.y2);
+        const rw = Math.abs(sp.x2 - sp.x1), rh = Math.abs(sp.y2 - sp.y1);
+        ctx.strokeStyle = sp.color || "#00E5FF";
+        ctx.lineWidth = Math.max(2, sp.width || 3);
+        ctx.strokeRect(rx, ry, rw, rh);
+      }
+      ctx.restore();
+    }
+
+    for (const it of allItems) {
+      if (it.type === "spotlight") continue;
+      ctx.save();
+      const sw = Math.max(2, Number(it.width || 4));
+      ctx.strokeStyle = it.color || "#00E5FF";
+      ctx.fillStyle = it.color || "#00E5FF";
+      ctx.lineWidth = sw;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+
+      if (it.type === "blur") {
+        const rx = Math.max(0, Math.floor(Math.min(it.x1, it.x2)));
+        const ry = Math.max(0, Math.floor(Math.min(it.y1, it.y2)));
+        const rw = Math.max(4, Math.floor(Math.abs(it.x2 - it.x1)));
+        const rh = Math.max(4, Math.floor(Math.abs(it.y2 - it.y1)));
+        const block = Math.max(10, sw * 3);
+        const tmpC = document.createElement("canvas");
+        tmpC.width = Math.max(2, Math.round(rw / block));
+        tmpC.height = Math.max(2, Math.round(rh / block));
+        const tctx = tmpC.getContext("2d");
+        tctx.imageSmoothingEnabled = true;
+        tctx.drawImage(img, cb.x + rx, cb.y + ry, rw, rh, 0, 0, tmpC.width, tmpC.height);
+        ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(tmpC, 0, 0, tmpC.width, tmpC.height, rx, ry, rw, rh);
+        ctx.strokeStyle = "rgba(255,255,255,0.22)";
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(rx, ry, rw, rh);
+      } else if (it.type === "rect" || it.type === "fillrect") {
+        const rx = Math.min(it.x1, it.x2), ry = Math.min(it.y1, it.y2);
+        const rw = Math.abs(it.x2 - it.x1), rh = Math.abs(it.y2 - it.y1);
+        if (it.type === "fillrect") {
+          ctx.globalAlpha = 0.85;
+          ctx.fillRect(rx, ry, rw, rh);
+        } else {
+          ctx.shadowColor = "rgba(0,0,0,0.45)";
+          ctx.shadowBlur = 6;
+          ctx.strokeRect(rx, ry, rw, rh);
+        }
+      } else if (it.type === "ellipse") {
+        const cx = (it.x1 + it.x2) / 2, cy = (it.y1 + it.y2) / 2;
+        const rx = Math.max(1, Math.abs(it.x2 - it.x1) / 2), ry = Math.max(1, Math.abs(it.y2 - it.y1) / 2);
+        ctx.shadowColor = "rgba(0,0,0,0.45)";
+        ctx.shadowBlur = 6;
+        ctx.beginPath();
+        ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      } else if (it.type === "line") {
+        ctx.beginPath();
+        ctx.moveTo(it.x1, it.y1);
+        ctx.lineTo(it.x2, it.y2);
+        ctx.stroke();
+      } else if (it.type === "arrow") {
+        const dx = it.x2 - it.x1, dy = it.y2 - it.y1;
+        const ang = Math.atan2(dy, dx);
+        const head = Math.max(16, sw * 4.4);
+        ctx.shadowColor = "rgba(0,0,0,0.5)";
+        ctx.shadowBlur = 8;
+        ctx.beginPath();
+        ctx.moveTo(it.x1, it.y1);
+        ctx.lineTo(it.x2 - Math.cos(ang) * head * 0.65, it.y2 - Math.sin(ang) * head * 0.65);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(it.x2, it.y2);
+        ctx.lineTo(it.x2 - head * Math.cos(ang - 0.44), it.y2 - head * Math.sin(ang - 0.44));
+        ctx.lineTo(it.x2 - head * Math.cos(ang + 0.44), it.y2 - head * Math.sin(ang + 0.44));
+        ctx.closePath();
+        ctx.fill();
+      } else if (it.type === "pen" || it.type === "highlight") {
+        const pts = it.pts || [];
+        if (pts.length > 1) {
+          if (it.type === "highlight") {
+            ctx.globalAlpha = 0.34;
+            ctx.lineWidth = Math.max(14, sw * 4.5);
+          }
+          ctx.beginPath();
+          ctx.moveTo(pts[0][0], pts[0][1]);
+          for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+          ctx.stroke();
+        }
+      } else if (it.type === "step") {
+        const r = Math.max(15, sw * 3.6);
+        ctx.shadowColor = "rgba(0,0,0,0.55)";
+        ctx.shadowBlur = 10;
+        ctx.beginPath();
+        ctx.arc(it.x1, it.y1, r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = "#080b12";
+        ctx.lineWidth = 2.5;
+        ctx.stroke();
+        ctx.fillStyle = it.color === "#FFFFFF" || it.color === "#FBBF24" || it.color === "#00E5FF" || it.color === "#34D399" ? "#07090e" : "#ffffff";
+        ctx.font = `800 ${Math.round(r * 1.15)}px Inter, sans-serif`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(String(it.num || 1), it.x1, it.y1 + 1);
+      } else if (it.type === "text" && it.text) {
+        const fs = Math.max(18, sw * 5);
+        ctx.font = `700 ${fs}px Inter, system-ui, sans-serif`;
+        const tw = ctx.measureText(it.text).width;
+        const padX = 10, padY = 6;
+        ctx.fillStyle = "rgba(8, 11, 16, 0.86)";
+        ctx.beginPath();
+        ctx.roundRect(it.x1 - padX, it.y1 - fs - padY + 4, tw + padX * 2, fs + padY * 2, 8);
+        ctx.fill();
+        ctx.strokeStyle = it.color || "#00E5FF";
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.fillStyle = it.color || "#00E5FF";
+        ctx.fillText(it.text, it.x1, it.y1);
+      }
+      ctx.restore();
+    }
+
+    if (includeCropOverlay && studio.cropRect) {
+      const cr = studio.cropRect;
+      const rx = Math.min(cr.x1, cr.x2), ry = Math.min(cr.y1, cr.y2);
+      const rw = Math.abs(cr.x2 - cr.x1), rh = Math.abs(cr.y2 - cr.y1);
+      ctx.save();
+      ctx.fillStyle = "rgba(0,0,0,0.52)";
+      ctx.beginPath();
+      ctx.rect(0, 0, cb.w, cb.h);
+      ctx.rect(rx + rw, ry, -rw, rh);
+      ctx.fill("evenodd");
+      ctx.strokeStyle = "#00E5FF";
+      ctx.lineWidth = 2.5;
+      ctx.setLineDash([7, 5]);
+      ctx.strokeRect(rx, ry, rw, rh);
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  function layoutMarkupCanvas() {
+    const img = studio.baseImg;
+    if (!img || !studio.markupOn) return;
+    const cb = getCropBounds();
+    const pad = studio.frameOn ? Math.round(Math.min(cb.w, cb.h) * 0.055) : 0;
+    const totalW = cb.w + pad * 2;
+    const totalH = cb.h + pad * 2;
+    const rect = dom.imageStage.getBoundingClientRect();
+    const maxW = Math.max(300, rect.width - 42);
+    const maxH = Math.max(220, rect.height - 42);
+    const sc = Math.min(1, maxW / totalW, maxH / totalH);
+    const dispW = Math.max(120, Math.round(totalW * sc));
+    const dispH = Math.max(90, Math.round(totalH * sc));
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    markupCanvas.style.width = `${dispW}px`;
+    markupCanvas.style.height = `${dispH}px`;
+    markupCanvas.width = Math.round(dispW * dpr);
+    markupCanvas.height = Math.round(dispH * dpr);
+    renderToContext(mctx, markupCanvas.width, markupCanvas.height, true);
+  }
+
+  function exportFlattenedDataUrl() {
+    const img = studio.baseImg;
+    if (!img) return "";
+    const cb = getCropBounds();
+    const pad = studio.frameOn ? Math.round(Math.min(cb.w, cb.h) * 0.055) : 0;
+    const out = document.createElement("canvas");
+    out.width = cb.w + pad * 2;
+    out.height = cb.h + pad * 2;
+    renderToContext(out.getContext("2d"), out.width, out.height, false);
+    return out.toDataURL("image/png");
+  }
+
+  function clientToImageCoords(e) {
+    const r = markupCanvas.getBoundingClientRect();
+    const cb = getCropBounds();
+    const pad = studio.frameOn ? Math.round(Math.min(cb.w, cb.h) * 0.055) : 0;
+    const totalW = cb.w + pad * 2;
+    const totalH = cb.h + pad * 2;
+    const x = ((e.clientX - r.left) / Math.max(1, r.width)) * totalW - pad;
+    const y = ((e.clientY - r.top) / Math.max(1, r.height)) * totalH - pad;
+    return [x, y];
+  }
+
+  function setMarkupMode(on) {
+    if (state.mode !== "image") on = false;
+    studio.markupOn = Boolean(on);
+    markupBar.hidden = !studio.markupOn;
+    markupWrap.hidden = !studio.markupOn;
+    dom.stageImg.hidden = studio.markupOn;
+    dom.zoomPill.hidden = studio.markupOn;
+    $("btn-markup-toggle").classList.toggle("active", studio.markupOn);
+    if (studio.markupOn) {
+      studio.baseImg = dom.stageImg;
+      layoutMarkupCanvas();
+      dom.shortcutsHint.textContent = "A Arrow · R Rect · O Circle · P Pen · H Highlight · T Text · N Step · B Redact · S Spotlight · C Crop · Ctrl+Z Undo · Ctrl+S Save";
+    } else {
+      dom.shortcutsHint.textContent = "E Markup · Scroll zoom · Drag pan · 0 Fit · 1 100% · R Rotate · ←/→ Step · F Fullscreen";
+      resetImageFit();
+    }
+    updateReviewBar();
+  }
+
+  function setMarkupTool(t) {
+    studio.tool = t;
+    document.querySelectorAll("#markup-tools [data-mtool]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.mtool === t);
+    });
+    markupCanvas.style.cursor = t === "select" ? "move" : (t === "text" ? "text" : "crosshair");
+  }
+
+  $("btn-markup-toggle").addEventListener("click", () => setMarkupMode(!studio.markupOn));
+  $("markup-tools").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-mtool]");
+    if (b) setMarkupTool(b.dataset.mtool);
+  });
+  markupBar.addEventListener("click", (e) => {
+    const sw = e.target.closest(".swatch");
+    if (!sw) return;
+    studio.color = sw.dataset.color;
+    $("markup-color-custom").value = studio.color;
+    markupBar.querySelectorAll(".swatch").forEach((s) => s.classList.toggle("active", s === sw));
+  });
+  $("markup-color-custom").addEventListener("input", (e) => {
+    studio.color = e.target.value;
+    markupBar.querySelectorAll(".swatch").forEach((s) => s.classList.remove("active"));
+  });
+  $("markup-size").addEventListener("input", (e) => { studio.strokeWidth = Number(e.target.value || 4); });
+  $("btn-markup-frame").addEventListener("click", () => {
+    studio.frameOn = !studio.frameOn;
+    $("btn-markup-frame").classList.toggle("active", studio.frameOn);
+    layoutMarkupCanvas();
+    updateReviewBar();
+  });
+  $("btn-markup-undo").addEventListener("click", () => {
+    if (!studio.items.length) return;
+    studio.redo.push(studio.items.pop());
+    layoutMarkupCanvas();
+    updateReviewBar();
+  });
+  $("btn-markup-redo").addEventListener("click", () => {
+    if (!studio.redo.length) return;
+    studio.items.push(studio.redo.pop());
+    layoutMarkupCanvas();
+    updateReviewBar();
+  });
+  $("btn-markup-clear").addEventListener("click", () => {
+    studio.items = [];
+    studio.redo = [];
+    studio.cropRect = null;
+    studio.appliedCrop = null;
+    studio.stepNum = 1;
+    $("btn-markup-crop-apply").hidden = true;
+    layoutMarkupCanvas();
+    updateReviewBar();
+  });
+  $("btn-markup-crop-apply").addEventListener("click", () => {
+    if (!studio.cropRect) return;
+    const cb = getCropBounds();
+    const rx = Math.max(0, Math.round(Math.min(studio.cropRect.x1, studio.cropRect.x2)));
+    const ry = Math.max(0, Math.round(Math.min(studio.cropRect.y1, studio.cropRect.y2)));
+    const rw = Math.max(16, Math.round(Math.abs(studio.cropRect.x2 - studio.cropRect.x1)));
+    const rh = Math.max(16, Math.round(Math.abs(studio.cropRect.y2 - studio.cropRect.y1)));
+    studio.appliedCrop = { x: cb.x + rx, y: cb.y + ry, w: Math.min(cb.w - rx, rw), h: Math.min(cb.h - ry, rh) };
+    studio.cropRect = null;
+    $("btn-markup-crop-apply").hidden = true;
+    setMarkupTool("arrow");
+    layoutMarkupCanvas();
+    updateReviewBar();
+    showToast(`Cropped to ${studio.appliedCrop.w} × ${studio.appliedCrop.h}`);
+  });
+
+  function hitTestItem(x, y) {
+    for (let i = studio.items.length - 1; i >= 0; i--) {
+      const it = studio.items[i];
+      if (it.pts && it.pts.length) {
+        if (it.pts.some(([px, py]) => Math.hypot(px - x, py - y) <= 18)) return i;
+      } else if (it.type === "step") {
+        if (Math.hypot(it.x1 - x, it.y1 - y) <= 26) return i;
+      } else if (it.type === "text") {
+        if (x >= it.x1 - 14 && x <= it.x1 + 260 && y >= it.y1 - 38 && y <= it.y1 + 14) return i;
+      } else {
+        const minX = Math.min(it.x1, it.x2) - 12, maxX = Math.max(it.x1, it.x2) + 12;
+        const minY = Math.min(it.y1, it.y2) - 12, maxY = Math.max(it.y1, it.y2) + 12;
+        if (x >= minX && x <= maxX && y >= minY && y <= maxY) return i;
+      }
+    }
+    return -1;
+  }
+
+  let pendingTextPt = null;
+  function commitInlineText() {
+    const val = markupTextInput.value.trim();
+    markupTextInput.hidden = true;
+    markupTextInput.value = "";
+    if (val && pendingTextPt) {
+      studio.items.push({ type: "text", x1: pendingTextPt[0], y1: pendingTextPt[1], text: val, color: studio.color, width: studio.strokeWidth });
+      studio.redo = [];
+      layoutMarkupCanvas();
+      updateReviewBar();
+    }
+    pendingTextPt = null;
+  }
+  markupTextInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); commitInlineText(); }
+    else if (e.key === "Escape") { markupTextInput.hidden = true; pendingTextPt = null; }
+  });
+  markupTextInput.addEventListener("blur", commitInlineText);
+
+  markupCanvas.addEventListener("pointerdown", (e) => {
+    if (!studio.markupOn) return;
+    const [ix, iy] = clientToImageCoords(e);
+    if (studio.tool === "step") {
+      studio.items.push({ type: "step", x1: ix, y1: iy, num: studio.stepNum++, color: studio.color, width: studio.strokeWidth });
+      studio.redo = [];
+      layoutMarkupCanvas();
+      updateReviewBar();
+      return;
+    }
+    if (studio.tool === "text") {
+      pendingTextPt = [ix, iy];
+      const wr = markupWrap.getBoundingClientRect();
+      markupTextInput.style.left = `${Math.max(12, Math.min(wr.width - 200, e.clientX - wr.left))}px`;
+      markupTextInput.style.top = `${Math.max(12, Math.min(wr.height - 48, e.clientY - wr.top - 16))}px`;
+      markupTextInput.hidden = false;
+      markupTextInput.focus();
+      return;
+    }
+    if (studio.tool === "select") {
+      const idx = hitTestItem(ix, iy);
+      studio.draggingIdx = idx;
+      studio.dragLast = [ix, iy];
+      if (idx >= 0) markupCanvas.setPointerCapture(e.pointerId);
+      return;
+    }
+    markupCanvas.setPointerCapture(e.pointerId);
+    if (studio.tool === "crop") {
+      studio.cropRect = { x1: ix, y1: iy, x2: ix, y2: iy };
+    } else if (studio.tool === "pen" || studio.tool === "highlight") {
+      studio.draft = { type: studio.tool, pts: [[ix, iy]], color: studio.color, width: studio.strokeWidth };
+    } else {
+      studio.draft = { type: studio.tool, x1: ix, y1: iy, x2: ix, y2: iy, color: studio.color, width: studio.strokeWidth };
+    }
+    layoutMarkupCanvas();
+  });
+
+  markupCanvas.addEventListener("pointermove", (e) => {
+    if (!studio.markupOn) return;
+    const [ix, iy] = clientToImageCoords(e);
+    if (studio.tool === "select" && studio.draggingIdx >= 0 && studio.dragLast) {
+      const dx = ix - studio.dragLast[0], dy = iy - studio.dragLast[1];
+      const it = studio.items[studio.draggingIdx];
+      if (it.pts) it.pts = it.pts.map(([px, py]) => [px + dx, py + dy]);
+      else {
+        it.x1 += dx; it.y1 += dy;
+        if (typeof it.x2 === "number") { it.x2 += dx; it.y2 += dy; }
+      }
+      studio.dragLast = [ix, iy];
+      layoutMarkupCanvas();
+      return;
+    }
+    if (studio.tool === "crop" && studio.cropRect && e.buttons) {
+      studio.cropRect.x2 = ix;
+      studio.cropRect.y2 = iy;
+      layoutMarkupCanvas();
+      return;
+    }
+    if (!studio.draft) return;
+    if (studio.draft.pts) studio.draft.pts.push([ix, iy]);
+    else { studio.draft.x2 = ix; studio.draft.y2 = iy; }
+    layoutMarkupCanvas();
+  });
+
+  markupCanvas.addEventListener("pointerup", () => {
+    if (studio.draggingIdx >= 0) {
+      studio.draggingIdx = -1;
+      studio.dragLast = null;
+      return;
+    }
+    if (studio.tool === "crop" && studio.cropRect) {
+      const rw = Math.abs(studio.cropRect.x2 - studio.cropRect.x1);
+      const rh = Math.abs(studio.cropRect.y2 - studio.cropRect.y1);
+      $("btn-markup-crop-apply").hidden = !(rw >= 16 && rh >= 16);
+      return;
+    }
+    if (!studio.draft) return;
+    const d = studio.draft;
+    studio.draft = null;
+    const valid = d.pts ? d.pts.length >= 2 : Math.hypot((d.x2 || 0) - d.x1, (d.y2 || 0) - d.y1) >= 4;
+    if (valid) {
+      studio.items.push(d);
+      studio.redo = [];
+      updateReviewBar();
+    }
+    layoutMarkupCanvas();
+  });
+
+  async function saveCurrentStudioItem(promptFolder = false) {
+    if (!state.currentPath) return;
+    let destDir = studio.destDir;
+    if (promptFolder) {
+      const p = await api("/api/pick-folder", { method: "POST", body: JSON.stringify({ initial_dir: destDir }) });
+      if (!p.ok || !p.path) return;
+      destDir = p.path;
+      studio.destDir = destDir;
+      updateReviewBar();
+    }
+    const fname = reviewFilename.value.trim();
+    const hasEdits = state.mode === "image" && studio.markupOn && (studio.items.length > 0 || studio.appliedCrop || studio.frameOn);
+    if (hasEdits) {
+      const dataUrl = exportFlattenedDataUrl();
+      const res = await api("/api/save-annotated", {
+        method: "POST",
+        body: JSON.stringify({
+          path: state.currentPath,
+          data_url: dataUrl,
+          dest_dir: destDir,
+          filename: fname,
+          overwrite: false,
+          copy: studio.settings.copy_to_clipboard !== false,
+        }),
+      });
+      if (res.ok) {
+        studio.staged = false;
+        studio.items = [];
+        studio.redo = [];
+        studio.appliedCrop = null;
+        studio.frameOn = false;
+        $("btn-markup-frame").classList.remove("active");
+        state.currentPath = res.path;
+        reviewFilename.value = res.name;
+        showToast(`Saved ${res.name}${res.copied ? " · Copied" : ""} → ${shortDir(res.dir)}`);
+        await openMediaFile(res.path, true);
+      } else {
+        showToast(res.error || "Save failed");
+      }
+      return;
+    }
+    const res = await api("/api/commit-capture", {
+      method: "POST",
+      body: JSON.stringify({
+        path: state.currentPath,
+        dest_dir: destDir,
+        filename: fname,
+        copy: studio.settings.copy_to_clipboard !== false,
+      }),
+    });
+    if (res.ok) {
+      studio.staged = false;
+      state.currentPath = res.path;
+      reviewFilename.value = res.name;
+      updateReviewBar();
+      showToast(`Saved ${res.name}${res.copied ? " · Copied" : ""} → ${shortDir(res.dir)}`);
+      await openMediaFile(res.path, true);
+    } else {
+      showToast(res.error || "Save failed");
+    }
+  }
+
+  $("btn-review-save").addEventListener("click", () => saveCurrentStudioItem(false));
+  $("btn-markup-save").addEventListener("click", () => saveCurrentStudioItem(false));
+  $("btn-review-save-as").addEventListener("click", () => saveCurrentStudioItem(true));
+  reviewDirBtn.addEventListener("click", async () => {
+    const p = await api("/api/pick-folder", { method: "POST", body: JSON.stringify({ initial_dir: studio.destDir }) });
+    if (p.ok && p.path) {
+      studio.destDir = p.path;
+      updateReviewBar();
+    }
+  });
+  $("btn-review-copy-path").addEventListener("click", async () => {
+    if (!state.currentPath) return;
+    const r = await api("/api/copy-path", { method: "POST", body: JSON.stringify({ path: state.currentPath }) });
+    showToast(r.ok ? "Copied file path" : (r.error || "Copy failed"));
+  });
+  $("btn-review-discard").addEventListener("click", async () => {
+    if (!state.currentPath) return;
+    const doomed = state.currentPath;
+    const r = await api("/api/discard-capture", { method: "POST", body: JSON.stringify({ path: doomed }) });
+    if (r.ok) {
+      studio.staged = false;
+      studio.reviewMode = false;
+      setMarkupMode(false);
+      showToast("Capture discarded");
+      await loadGallery(state.galleryTab);
+    } else {
+      showToast(r.error || "Could not discard");
+    }
+  });
+  $("btn-markup-copy").addEventListener("click", async () => {
+    if (!state.currentPath) return;
+    if (studio.items.length > 0 || studio.appliedCrop || studio.frameOn) {
+      await saveCurrentStudioItem(false);
+    } else {
+      await doCopy();
+    }
+  });
+
+  // --- OCR, Vision & Dual Canvas Pinning ---
+  $("btn-img-ocr").addEventListener("click", async () => {
+    if (!state.currentPath) return;
+    showToast("Running OCR…");
+    const r = await api("/api/ocr", { method: "POST", body: JSON.stringify({ path: state.currentPath }) });
+    showToast(r.ok ? `OCR copied (${r.text.length} chars)` : (r.error || "No text found"), "", null, 4200);
+  });
+
+  const runVision = async () => {
+    if (!state.currentPath) return;
+    $("vision-out").textContent = "Thinking with local Aither Vision…";
+    const r = await api("/api/vision", {
+      method: "POST",
+      body: JSON.stringify({ path: state.currentPath, prompt: $("vision-prompt").value.trim() }),
+    });
+    $("vision-out").textContent = r.answer || r.error || "Vision unavailable";
+  };
+  $("btn-img-vision").addEventListener("click", () => {
+    settingsDrawer.hidden = true;
+    visionDrawer.hidden = false;
+    runVision();
+  });
+  $("btn-vision-ask").addEventListener("click", runVision);
+  $("vision-prompt").addEventListener("keydown", (e) => { if (e.key === "Enter") runVision(); });
+  $("btn-vision-copy").addEventListener("click", () => {
+    navigator.clipboard?.writeText($("vision-out").textContent || "").catch(() => {});
+    showToast("Vision answer copied");
+  });
+
+  async function pinToCanvas(target) {
+    if (!state.currentPath) return;
+    if (state.mode === "image" && studio.markupOn && (studio.items.length > 0 || studio.appliedCrop || studio.frameOn)) {
+      await saveCurrentStudioItem(false);
+    }
+    const r = await api("/api/pin-canvas", {
+      method: "POST",
+      body: JSON.stringify({ path: state.currentPath, target, title: reviewFilename.value.trim() || state.currentMeta?.name || "" }),
+    });
+    if (r.ok) {
+      if (r.committed?.path) {
+        studio.staged = false;
+        state.currentPath = r.committed.path;
+        updateReviewBar();
+      }
+      const lbl = target === "board" ? "Pinned to AitherDesk Board (aither://canvas)" : "Pinned to AitherOS Desktop Canvas";
+      showToast(lbl, "Open Canvas", () => api("/api/open-canvas", { method: "POST", body: JSON.stringify({ target }) }), 5200);
+    } else {
+      showToast(r.error || "Pin to Canvas failed");
+    }
+  }
+  $("btn-pin-desktop").addEventListener("click", () => pinToCanvas("desktop"));
+  $("btn-pin-board").addEventListener("click", () => pinToCanvas("board"));
+  $("btn-open-canvas").addEventListener("click", () => {
+    api("/api/open-canvas", { method: "POST", body: JSON.stringify({ target: "desktop" }) });
+    showToast("Opening AitherOS Desktop Canvas");
+  });
+
+  // --- Video Trim Controls ---
+  function updateTrimUi() {
+    const dur = Number.isFinite(dom.stageVideo.duration) && dom.stageVideo.duration > 0 ? dom.stageVideo.duration : 0;
+    const tIn = studio.trimIn ?? 0;
+    const tOut = studio.trimOut ?? dur;
+    const active = dur > 0 && (studio.trimIn !== null || studio.trimOut !== null) && tOut > tIn + 0.15;
+    $("scrub-trim").hidden = !active;
+    $("trim-readout").hidden = !active;
+    $("btn-trim-clear").hidden = !active;
+    if (active) {
+      const p0 = (tIn / dur) * 100;
+      const p1 = (tOut / dur) * 100;
+      $("scrub-trim").style.left = `${p0}%`;
+      $("scrub-trim").style.width = `${Math.max(1, p1 - p0)}%`;
+      $("trim-readout").textContent = `${formatTime(tIn)} – ${formatTime(tOut)}`;
+    }
+  }
+  $("btn-trim-in").addEventListener("click", () => {
+    studio.trimIn = Number(dom.stageVideo.currentTime || 0);
+    if (studio.trimOut !== null && studio.trimOut <= studio.trimIn + 0.2) studio.trimOut = null;
+    updateTrimUi();
+  });
+  $("btn-trim-out").addEventListener("click", () => {
+    studio.trimOut = Number(dom.stageVideo.currentTime || 0);
+    if (studio.trimIn !== null && studio.trimIn >= studio.trimOut - 0.2) studio.trimIn = 0;
+    updateTrimUi();
+  });
+  $("btn-trim-clear").addEventListener("click", () => {
+    studio.trimIn = null;
+    studio.trimOut = null;
+    updateTrimUi();
+  });
+  $("btn-vid-trim").addEventListener("click", async () => {
+    if (!state.currentPath) return;
+    const dur = Number.isFinite(dom.stageVideo.duration) ? dom.stageVideo.duration : 0;
+    const s0 = studio.trimIn ?? 0;
+    const s1 = studio.trimOut ?? dur;
+    if (s1 <= s0 + 0.15) {
+      showToast("Set [ In and Out ] trim markers on the timeline first");
+      return;
+    }
+    showToast("Trimming video…", "", null, 8000);
+    const r = await api("/api/trim-video", {
+      method: "POST",
+      body: JSON.stringify({ path: state.currentPath, start_s: s0, end_s: s1, dest_dir: studio.destDir }),
+    });
+    if (r.ok) {
+      studio.trimIn = null;
+      studio.trimOut = null;
+      studio.staged = false;
+      updateTrimUi();
+      showToast(`Trimmed ${r.name} (${formatBytes(r.size)})`, "Open", () => openMediaFile(r.output_path, true), 5200);
+      await openMediaFile(r.output_path, true);
+    } else {
+      showToast(r.error || "Trim failed");
+    }
+  });
+
+  // Upgrade Frame Capture button -> opens grabbed frame straight into Markup Canvas!
+  const origFrameBtn = $("btn-vid-frame");
+  const newFrameBtn = origFrameBtn.cloneNode(true);
+  origFrameBtn.parentNode.replaceChild(newFrameBtn, origFrameBtn);
+  newFrameBtn.addEventListener("click", async () => {
+    if (!state.currentPath) return;
+    const t = Number(dom.stageVideo.currentTime || 0);
+    const res = await api("/api/capture-frame", { method: "POST", body: JSON.stringify({ path: state.currentPath, time_s: t }) });
+    if (res.ok) {
+      studio.reviewMode = true;
+      await openMediaFile(res.output_path, true);
+      setTimeout(() => setMarkupMode(true), 120);
+      showToast(`Captured frame → Markup Canvas (${res.name})`);
+    } else {
+      showToast(res.error || "Frame capture failed");
+    }
+  });
+
   // --- Keyboard Shortcuts ---
   document.addEventListener("keydown", (e) => {
     if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA" || e.target.tagName === "SELECT")) return;
     const k = e.key;
+    if ((e.ctrlKey || e.metaKey) && (k === "s" || k === "S")) { e.preventDefault(); saveCurrentStudioItem(false); return; }
+    if ((e.ctrlKey || e.metaKey) && (k === "c" || k === "C") && state.mode !== "gallery") {
+      e.preventDefault();
+      if (studio.markupOn && (studio.items.length || studio.appliedCrop || studio.frameOn)) $("btn-markup-copy").click();
+      else doCopy();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && (k === "z" || k === "Z") && studio.markupOn) {
+      e.preventDefault();
+      if (e.shiftKey) $("btn-markup-redo").click();
+      else $("btn-markup-undo").click();
+      return;
+    }
+    if (studio.markupOn && !e.ctrlKey && !e.metaKey) {
+      const tmap = { v: "select", a: "arrow", r: "rect", o: "ellipse", l: "line", p: "pen", h: "highlight", t: "text", n: "step", b: "blur", s: "spotlight", c: "crop" };
+      const low = k.toLowerCase();
+      if (tmap[low]) { e.preventDefault(); setMarkupTool(tmap[low]); return; }
+      if (low === "e") { e.preventDefault(); setMarkupMode(false); return; }
+      if (low === "x") { e.preventDefault(); $("btn-img-ocr").click(); return; }
+      if (k === "Escape") { e.preventDefault(); setMarkupMode(false); return; }
+      return;
+    }
     if (k === "f" || k === "F") { e.preventDefault(); toggleFullscreen(); return; }
     if (k === "g" || k === "G") { e.preventDefault(); dom.btnGallery.click(); return; }
     if (k === "Escape") {
+      if (!settingsDrawer.hidden) { settingsDrawer.hidden = true; return; }
+      if (!visionDrawer.hidden) { visionDrawer.hidden = true; return; }
       api("/api/window", { method: "POST", body: JSON.stringify({ action: "unfullscreen" }) });
       return;
     }
 
     if (state.mode === "image") {
-      if (k === "ArrowLeft") { e.preventDefault(); stepSibling(-1); }
+      if (k === "e" || k === "E") { e.preventDefault(); setMarkupMode(true); }
+      else if (k === "x" || k === "X") { e.preventDefault(); $("btn-img-ocr").click(); }
+      else if (k === "ArrowLeft") { e.preventDefault(); stepSibling(-1); }
       else if (k === "ArrowRight") { e.preventDefault(); stepSibling(1); }
       else if (k === "+" || k === "=") { e.preventDefault(); zoomImageTo(state.scale * 1.25); }
       else if (k === "-" || k === "_") { e.preventDefault(); zoomImageTo(state.scale / 1.25); }
@@ -2321,6 +3753,8 @@ VIEWER_HTML = r"""<!DOCTYPE html>
       }
     } else if (state.mode === "video" || state.mode === "audio") {
       if (k === " ") { e.preventDefault(); togglePlay(); }
+      else if (k === "[") { e.preventDefault(); $("btn-trim-in").click(); }
+      else if (k === "]") { e.preventDefault(); $("btn-trim-out").click(); }
       else if (k === "ArrowLeft") { e.preventDefault(); seekRelative(-5); }
       else if (k === "ArrowRight") { e.preventDefault(); seekRelative(5); }
       else if (k === ",") { e.preventDefault(); stepFrame(-1); }
@@ -2332,7 +3766,8 @@ VIEWER_HTML = r"""<!DOCTYPE html>
   });
 
   window.addEventListener("resize", () => {
-    if (state.mode === "image" && state.zoomMode === "fit") resetImageFit();
+    if (studio.markupOn) layoutMarkupCanvas();
+    else if (state.mode === "image" && state.zoomMode === "fit") resetImageFit();
   });
 
   window.addEventListener("media:theme", (ev) => {
@@ -2344,8 +3779,25 @@ VIEWER_HTML = r"""<!DOCTYPE html>
     const boot = await api("/api/bootstrap");
     if (boot && boot.ok) {
       applyTheme(boot.theme);
+      studio.settings = boot.settings || {};
+      studio.reviewMode = Boolean(boot.review_mode);
+      studio.staged = Boolean(boot.staged);
+      syncSettingsUi();
       if (boot.initial_file) {
         await openMediaFile(boot.initial_file, true);
+        reviewFilename.value = state.currentMeta?.name || "";
+        studio.destDir = state.mode === "image"
+          ? (studio.settings.screenshots_dir || "")
+          : (studio.settings.recordings_dir || "");
+        updateReviewBar();
+        if (state.mode === "image" && (boot.start_annotate || boot.review_mode)) {
+          const arm = () => setMarkupMode(true);
+          if (dom.stageImg.complete && dom.stageImg.naturalWidth > 0) arm();
+          else dom.stageImg.addEventListener("load", arm, { once: true });
+        }
+        if (boot.prompt_save) {
+          setTimeout(() => { reviewFilename.focus(); reviewFilename.select(); }, 220);
+        }
       } else {
         await loadGallery(boot.initial_tab || "screenshots");
       }
@@ -2364,7 +3816,7 @@ VIEWER_HTML = r"""<!DOCTYPE html>
 
 
 class MediaViewerServer:
-    """Loopback-only HTTP server for Aither Media Viewer with HTTP 206 Range streaming."""
+    """Loopback-only HTTP server for Aither Capture Studio & Media Viewer with HTTP 206 Range streaming."""
 
     def __init__(
         self,
@@ -2373,6 +3825,10 @@ class MediaViewerServer:
         home: Optional[Path] = None,
         initial_file: Optional[Path] = None,
         initial_tab: str = "screenshots",
+        review_mode: bool = False,
+        staged: bool = False,
+        prompt_save: bool = False,
+        start_annotate: bool = False,
         allowed_roots: Optional[Sequence[Path]] = None,
         on_window_action: Optional[Callable[[str], bool]] = None,
         on_launch_tool: Optional[Callable[[str, List[str]], bool]] = None,
@@ -2380,6 +3836,12 @@ class MediaViewerServer:
         self.home = (home or Path.home()).resolve()
         self.initial_file = initial_file.resolve() if initial_file is not None else None
         self.initial_tab = initial_tab if initial_tab in ("screenshots", "recordings", "videos") else "screenshots"
+        self.review_mode = bool(review_mode)
+        self.staged = bool(staged) or bool(
+            self.initial_file is not None and _cap_settings is not None and _cap_settings.is_staged_path(self.initial_file)
+        )
+        self.prompt_save = bool(prompt_save)
+        self.start_annotate = bool(start_annotate)
         extra = [self.initial_file.parent] if self.initial_file is not None else []
         self.allowed_roots = (
             [Path(r).resolve() for r in allowed_roots]
@@ -2394,6 +3856,14 @@ class MediaViewerServer:
         self.bound_port = 0
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
+
+    def _refresh_allowed_roots(self, extra: Optional[Sequence[Path]] = None) -> None:
+        fresh = default_allowed_roots(home=self.home, extra_roots=extra)
+        seen = {str(r) for r in self.allowed_roots}
+        for r in fresh:
+            if str(r) not in seen:
+                self.allowed_roots.append(r)
+                seen.add(str(r))
 
     def _validate_path(self, raw: str, *, require_media_ext: bool = True) -> Optional[Path]:
         return validate_local_media_path(
@@ -2436,12 +3906,12 @@ class MediaViewerServer:
                 if not head_only:
                     self.wfile.write(data)
 
-            def _read_json_body(self) -> Dict[str, Any]:
+            def _read_json_body(self, *, max_bytes: int = 1_048_576) -> Dict[str, Any]:
                 try:
                     n = int(self.headers.get("Content-Length") or "0")
                 except ValueError:
                     return {}
-                if n <= 0 or n > 1_048_576:
+                if n <= 0 or n > max_bytes:
                     return {}
                 try:
                     raw = self.rfile.read(n).decode("utf-8", errors="replace")
@@ -2535,25 +4005,38 @@ class MediaViewerServer:
                     return
 
                 if route == "/api/bootstrap":
+                    use_home = srv_ref.home
                     self._send_json(
                         HTTPStatus.OK,
                         {
                             "ok": True,
-                            "theme": load_active_darkglass_theme(home=srv_ref.home),
+                            "theme": load_active_darkglass_theme(home=use_home),
                             "initial_file": str(srv_ref.initial_file) if srv_ref.initial_file is not None else "",
                             "initial_tab": srv_ref.initial_tab,
+                            "review_mode": srv_ref.review_mode,
+                            "staged": srv_ref.staged,
+                            "prompt_save": srv_ref.prompt_save,
+                            "start_annotate": srv_ref.start_annotate,
+                            "settings": _load_capture_settings(home=use_home),
                             "tools": {
                                 "mpv": bool(shutil.which("mpv")),
                                 "swappy": bool(shutil.which("swappy")),
+                                "tesseract": bool(shutil.which("tesseract")),
                                 "wl_copy": bool(shutil.which("wl-copy")),
                                 "ffmpeg": bool(shutil.which("ffmpeg")),
                                 "ffprobe": bool(shutil.which("ffprobe")),
-                                "capture": bool(_resolve_local_bin("awnix-capture", home=srv_ref.home)),
-                                "record": bool(_resolve_local_bin("awnix-record", home=srv_ref.home)),
-                                "strata": bool(_resolve_local_bin("awnix-strata-files", home=srv_ref.home)),
+                                "capture": bool(_resolve_local_bin("awnix-capture", home=use_home)),
+                                "record": bool(_resolve_local_bin("awnix-record", home=use_home)),
+                                "strata": bool(_resolve_local_bin("awnix-strata-files", home=use_home)),
+                                "desktop_canvas": bool(_resolve_local_bin("awnix-desktop-canvas", home=use_home)),
+                                "chromium": bool(_find_chromium_app_bin()),
                             },
                         },
                     )
+                    return
+
+                if route == "/api/settings":
+                    self._send_json(HTTPStatus.OK, {"ok": True, "settings": _load_capture_settings(home=srv_ref.home)})
                     return
 
                 if route == "/api/gallery":
@@ -2639,12 +4122,47 @@ class MediaViewerServer:
                     return
                 parsed = urllib.parse.urlparse(self.path)
                 route = parsed.path
-                body = self._read_json_body()
+                max_b = 40_000_000 if route == "/api/save-annotated" else 1_048_576
+                body = self._read_json_body(max_bytes=max_b)
 
                 if route == "/api/window":
                     act = str(body.get("action") or "").strip().lower()
                     ok = bool(srv_ref.on_window_action(act)) if srv_ref.on_window_action else True
                     self._send_json(HTTPStatus.OK, {"ok": ok, "action": act})
+                    return
+
+                if route == "/api/settings":
+                    saved_cfg = _save_capture_settings(body, home=srv_ref.home)
+                    srv_ref._refresh_allowed_roots()
+                    self._send_json(HTTPStatus.OK, {"ok": True, "settings": saved_cfg})
+                    return
+
+                if route == "/api/pick-folder":
+                    init_dir = str(body.get("initial_dir") or srv_ref.home)
+                    if _cap_settings is None:
+                        self._send_json(HTTPStatus.OK, {"ok": False, "error": "Folder picker unavailable"})
+                        return
+                    chosen = _cap_settings.pick_folder_native(init_dir)
+                    if chosen:
+                        srv_ref._refresh_allowed_roots([Path(chosen)])
+                        self._send_json(HTTPStatus.OK, {"ok": True, "path": chosen})
+                    else:
+                        self._send_json(HTTPStatus.OK, {"ok": False, "cancelled": True})
+                    return
+
+                if route == "/api/open-canvas":
+                    target_canvas = str(body.get("target") or "desktop").strip().lower()
+                    if target_canvas == "board":
+                        awdesk_bin = _resolve_local_bin("awdesk", home=srv_ref.home)
+                        if awdesk_bin:
+                            ok = srv_ref._spawn("awdesk-canvas", [awdesk_bin, "browser", "aither://canvas"])
+                            self._send_json(HTTPStatus.OK, {"ok": ok, "target": "board"})
+                            return
+                        self._send_json(HTTPStatus.OK, {"ok": False, "error": "awdesk not found"})
+                        return
+                    # Desktop Canvas (awnix-desktop-canvas.service)
+                    ok = srv_ref._spawn("desktop-canvas", ["systemctl", "--user", "start", "awnix-desktop-canvas.service"])
+                    self._send_json(HTTPStatus.OK, {"ok": ok, "target": "desktop"})
                     return
 
                 if route == "/api/launch":
@@ -2676,6 +4194,143 @@ class MediaViewerServer:
 
                 if route == "/api/copy":
                     self._send_json(HTTPStatus.OK, copy_media_to_clipboard(vp))
+                    return
+
+                if route == "/api/copy-path":
+                    wl = shutil.which("wl-copy")
+                    if not wl:
+                        self._send_json(HTTPStatus.OK, {"ok": False, "error": "wl-copy not installed"})
+                        return
+                    try:
+                        p = subprocess.Popen([wl], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                        assert p.stdin is not None
+                        p.stdin.write(str(vp).encode("utf-8"))
+                        p.stdin.close()
+                        self._send_json(HTTPStatus.OK, {"ok": True, "detail": "Copied file path to clipboard"})
+                    except Exception as exc:
+                        self._send_json(HTTPStatus.OK, {"ok": False, "error": str(exc)[:140]})
+                    return
+
+                if route == "/api/commit-capture":
+                    use_home = srv_ref.home
+                    kind = classify_media_kind(vp)
+                    dest_dir = str(body.get("dest_dir") or "").strip() or None
+                    filename = str(body.get("filename") or "").strip() or None
+                    if _cap_settings is None:
+                        self._send_json(HTTPStatus.OK, {"ok": False, "error": "Capture settings module unavailable"})
+                        return
+                    res = _cap_settings.commit_media_file(
+                        vp,
+                        dest_dir=dest_dir,
+                        filename=filename,
+                        kind=("image" if kind == "image" else "video"),
+                        home=use_home,
+                    )
+                    if res.get("ok"):
+                        saved_p = Path(res["path"])
+                        srv_ref._refresh_allowed_roots([saved_p.parent])
+                        cfg = _load_capture_settings(home=use_home)
+                        if bool(body.get("copy", cfg.get("copy_to_clipboard", True))) and use_home == Path.home().resolve():
+                            res["copied"] = copy_media_to_clipboard(saved_p).get("ok", False)
+                        if use_home == Path.home().resolve() and kind == "image":
+                            cb_bin = _resolve_local_bin("awnix-clipboard", home=use_home)
+                            if cb_bin:
+                                srv_ref._spawn("clipboard", [cb_bin, "store-image", str(saved_p)])
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                if route == "/api/save-annotated":
+                    use_home = None if srv_ref.home == Path.home().resolve() else srv_ref.home
+                    res = save_annotated_png(
+                        vp,
+                        str(body.get("data_url") or ""),
+                        dest_dir=(str(body.get("dest_dir") or "").strip() or None),
+                        filename=(str(body.get("filename") or "").strip() or None),
+                        overwrite=bool(body.get("overwrite", False)),
+                        copy_clipboard=bool(body.get("copy", True)),
+                        home=use_home,
+                    )
+                    if res.get("ok") and res.get("dir"):
+                        srv_ref._refresh_allowed_roots([Path(res["dir"])])
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                if route == "/api/discard-capture":
+                    if _cap_settings is not None and _cap_settings.is_staged_path(vp):
+                        try:
+                            vp.unlink(missing_ok=True)
+                            self._send_json(HTTPStatus.OK, {"ok": True, "method": "staged-discard"})
+                            return
+                        except OSError as exc:
+                            self._send_json(HTTPStatus.OK, {"ok": False, "error": str(exc)[:140]})
+                            return
+                    use_home = None if srv_ref.home == Path.home().resolve() else srv_ref.home
+                    self._send_json(HTTPStatus.OK, move_to_trash(vp, home=use_home))
+                    return
+
+                if route == "/api/trim-video":
+                    use_home = None if srv_ref.home == Path.home().resolve() else srv_ref.home
+                    res = trim_video_clip(
+                        vp,
+                        start_s=float(body.get("start_s") or 0.0),
+                        end_s=float(body.get("end_s") or 0.0),
+                        dest_dir=(str(body.get("dest_dir") or "").strip() or None),
+                        filename=(str(body.get("filename") or "").strip() or None),
+                        home=use_home,
+                    )
+                    if res.get("ok") and res.get("output_path"):
+                        srv_ref._refresh_allowed_roots([Path(res["output_path"]).parent])
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                if route == "/api/ocr":
+                    self._send_json(HTTPStatus.OK, run_image_ocr(vp))
+                    return
+
+                if route == "/api/vision":
+                    self._send_json(HTTPStatus.OK, run_image_vision(vp, prompt=str(body.get("prompt") or "")))
+                    return
+
+                if route == "/api/pin-canvas":
+                    use_home = srv_ref.home
+                    if _cap_settings is None:
+                        self._send_json(HTTPStatus.OK, {"ok": False, "error": "Canvas bridge unavailable"})
+                        return
+                    # Commit staged captures first so the pinned card never points at an ephemeral /run/user file
+                    pin_path = vp
+                    committed = None
+                    if _cap_settings.is_staged_path(vp):
+                        committed = _cap_settings.commit_media_file(
+                            vp,
+                            kind=("image" if classify_media_kind(vp) == "image" else "video"),
+                            home=use_home,
+                        )
+                        if committed.get("ok"):
+                            pin_path = Path(committed["path"])
+                            srv_ref._refresh_allowed_roots([pin_path.parent])
+                    target_canvas = str(body.get("target") or "desktop").strip().lower()
+                    title = str(body.get("title") or pin_path.name)
+                    out_payload: Dict[str, Any] = {"ok": True, "path": str(pin_path)}
+                    if target_canvas in ("desktop", "both"):
+                        r_desk = _cap_settings.pin_to_desktop_canvas(
+                            pin_path,
+                            title=title,
+                            home=use_home,
+                            ensure_running=(use_home == Path.home().resolve()),
+                        )
+                        out_payload["desktop"] = r_desk
+                        if not r_desk.get("ok"):
+                            out_payload["ok"] = False
+                            out_payload["error"] = r_desk.get("error", "Desktop canvas pin failed")
+                    if target_canvas in ("board", "both"):
+                        r_board = _cap_settings.pin_to_aither_board(pin_path, home=use_home)
+                        out_payload["board"] = r_board
+                        if not r_board.get("ok") and target_canvas == "board":
+                            out_payload["ok"] = False
+                            out_payload["error"] = r_board.get("error", "AitherBoard pin failed")
+                    if committed and committed.get("ok"):
+                        out_payload["committed"] = committed
+                    self._send_json(HTTPStatus.OK, out_payload)
                     return
 
                 if route == "/api/annotate":
@@ -3021,16 +4676,88 @@ def run_self_test() -> int:
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="awnix-media-viewer",
-        description="Native AitherOS Dark Glass Media Player, Image Viewer & Gallery.",
+        description="Native AitherOS Dark Glass Capture Studio, Markup Canvas, Media Player & Gallery.",
     )
     ap.add_argument("target", nargs="?", default="", help="Optional media file or file:// URI to open")
     ap.add_argument("--gallery", action="store_true", help="Open directly in Gallery view")
+    ap.add_argument("--review", action="store_true", help="Open in post-capture Review & Markup Studio mode")
+    ap.add_argument("--staged", action="store_true", help="Mark target as an unsaved staged capture")
+    ap.add_argument("--prompt-save", action="store_true", help="Prompt/focus Save Destination controls on open")
+    ap.add_argument("--annotate", action="store_true", help="Open image directly in the built-in Markup Canvas")
     ap.add_argument("--tab", default="screenshots", choices=("screenshots", "recordings", "videos"), help="Initial Gallery tab")
     ap.add_argument("--port", type=int, default=0, help="Loopback HTTP port (0 = ephemeral)")
-    ap.add_argument("--serve-only", action="store_true", help="Run loopback media server without GTK window")
-    ap.add_argument("--check-runtime", action="store_true", help="Check GTK4 + WebKitGTK 6.0 + media tool availability")
+    ap.add_argument("--serve-only", action="store_true", help="Run loopback media server without GUI window")
+    ap.add_argument("--check-runtime", action="store_true", help="Check GTK4 / WebKitGTK 6.0 / Chromium app-mode availability")
     ap.add_argument("--self-test", action="store_true", help="Run non-GUI loopback HTTP 206 + security + gallery self-test")
     return ap
+
+
+def _run_chromium_app_window(chrome_bin: str, local_url: str, server: MediaViewerServer) -> int:
+    """Host Aither Capture Studio in a dedicated hardware-accelerated Chromium --app window (zero WebKitGTK dependency)."""
+    rt = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
+    prof_dir = rt / f"awnix-capture-studio-prof-{os.getpid()}"
+    prof_dir.mkdir(parents=True, exist_ok=True)
+    proc_box: Dict[str, Optional[subprocess.Popen]] = {"proc": None}
+
+    def _handle_win_action(action: str) -> bool:
+        p = proc_box.get("proc")
+        if action in ("close", "quit") and p is not None and p.poll() is None:
+            try:
+                p.terminate()
+            except OSError:
+                pass
+            return True
+        if action in ("toggle-fullscreen", "unfullscreen"):
+            try:
+                subprocess.Popen(
+                    ["hyprctl", "dispatch", "fullscreen", "0" if action == "unfullscreen" else "1"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except OSError:
+                pass
+            return True
+        return True
+
+    server.on_window_action = _handle_win_action
+    cmd = [
+        chrome_bin,
+        f"--app={local_url}",
+        f"--class={APP_ID}",
+        f"--user-data-dir={prof_dir}",
+        "--window-size=1340,860",
+        "--new-window",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-sync",
+        "--disable-features=TranslateUI",
+        "--ozone-platform-hint=auto",
+    ]
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        proc_box["proc"] = proc
+
+        def _sig_stop(*_: Any) -> None:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+
+        try:
+            signal.signal(signal.SIGTERM, _sig_stop)
+            signal.signal(signal.SIGINT, _sig_stop)
+        except ValueError:
+            pass
+        return int(proc.wait())
+    finally:
+        server.stop()
+        shutil.rmtree(prof_dir, ignore_errors=True)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -3040,14 +4767,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         return run_self_test()
 
     if args.check_runtime:
-        tools = {t: bool(shutil.which(t)) for t in ("ffmpeg", "ffprobe", "mpv", "swappy", "wl-copy", "gio")}
+        tools = {t: bool(shutil.which(t)) for t in ("ffmpeg", "ffprobe", "mpv", "swappy", "tesseract", "wl-copy", "gio")}
+        chrome_bin = _find_chromium_app_bin()
         if _GTK_AVAILABLE and _WEBKIT_AVAILABLE:
             print(
                 f"OK: WebKit {WebKit.get_major_version()}.{WebKit.get_minor_version()} + "
                 f"GTK4 Aither Media Viewer ready (tools={','.join(k for k, v in tools.items() if v)})"
             )
             return 0
-        err = _WEBKIT_IMPORT_ERROR or _GTK_IMPORT_ERROR or "GTK4/WebKitGTK 6.0 unavailable"
+        if chrome_bin:
+            print(
+                f"OK: Chromium app-mode ({Path(chrome_bin).name}) Aither Capture Studio ready "
+                f"(tools={','.join(k for k, v in tools.items() if v)})"
+            )
+            return 0
+        err = _WEBKIT_IMPORT_ERROR or _GTK_IMPORT_ERROR or "Neither WebKitGTK 6.0 nor Chromium is available"
         print(f"UNAVAILABLE: {err}", file=sys.stderr)
         return 1
 
@@ -3062,6 +4796,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         port=args.port,
         initial_file=initial_file,
         initial_tab=args.tab,
+        review_mode=bool(args.review),
+        staged=bool(args.staged),
+        prompt_save=bool(args.prompt_save),
+        start_annotate=bool(args.annotate),
     )
     local_url = srv.start()
 
@@ -3073,6 +4811,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "url": local_url,
                     "port": srv.bound_port,
                     "initial_file": str(initial_file or ""),
+                    "review_mode": srv.review_mode,
+                    "staged": srv.staged,
                 }
             ),
             flush=True,
@@ -3087,15 +4827,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if not (_GTK_AVAILABLE and _WEBKIT_AVAILABLE):
+        chrome_bin = _find_chromium_app_bin()
+        if chrome_bin:
+            return _run_chromium_app_window(chrome_bin, local_url, srv)
         srv.stop()
-        # Clean graceful fallback if WebKitGTK 6.0 is missing on a minimal host
         if initial_file is not None:
             kind = classify_media_kind(initial_file)
             if kind in ("video", "audio") and shutil.which("mpv"):
                 os.execvp("mpv", ["mpv", "--force-window=immediate", str(initial_file)])
             if kind == "image" and shutil.which("imv"):
                 os.execvp("imv", ["imv", str(initial_file)])
-        print(f"awnix-media-viewer requires GTK4 + WebKitGTK 6.0: {_WEBKIT_IMPORT_ERROR or _GTK_IMPORT_ERROR}", file=sys.stderr)
+        print(f"awnix-media-viewer requires WebKitGTK 6.0 or Chromium: {_WEBKIT_IMPORT_ERROR or _GTK_IMPORT_ERROR}", file=sys.stderr)
         return 2
 
     app = AwnixMediaViewerApp(args, local_url=local_url, server=srv)

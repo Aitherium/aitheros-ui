@@ -44,10 +44,19 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+try:
+    import awnix_capture_settings as _cap_cfg
+except Exception:
+    _cap_cfg = None  # type: ignore
+
 RT_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
 STATE_FILE = RT_DIR / "awnix-record.json"
 LOG_FILE = RT_DIR / "awnix-record.log"
-PREFS_FILE = Path.home() / ".config" / "awnix" / "record.json"
+_DEFAULT_PREFS_FILE = Path.home() / ".config" / "awnix" / "record.json"
+PREFS_FILE = _DEFAULT_PREFS_FILE
 DARKGLASS_LIVE_PATH = Path.home() / ".config" / "awnix" / "theme" / "darkglass-live.json"
 DESKTOP_CFG_PATH = Path.home() / ".config" / "awnix" / "desktop.json"
 OUT_DIR = Path.home() / "Videos" / "Recordings"
@@ -146,7 +155,7 @@ def _find_media_viewer() -> str:
 
 def _open_media_file(path: str) -> bool:
     viewer = _find_media_viewer()
-    cmd = [viewer, path] if viewer else ["xdg-open", path]
+    cmd = [viewer, "--review", path] if viewer else ["xdg-open", path]
     try:
         subprocess.Popen(
             cmd,
@@ -160,6 +169,64 @@ def _open_media_file(path: str) -> bool:
         return True
     except Exception:
         return False
+
+
+def _open_capture_studio(
+    path: str,
+    *,
+    review: bool = True,
+    staged: bool = False,
+    prompt_save: bool = False,
+    gallery: bool = False,
+    tab: str = "recordings",
+) -> bool:
+    viewer = _find_media_viewer()
+    if viewer:
+        cmd: List[str] = [viewer]
+        if gallery:
+            cmd.extend(["--gallery", "--tab", tab])
+        else:
+            if review:
+                cmd.append("--review")
+            if staged:
+                cmd.append("--staged")
+            if prompt_save:
+                cmd.append("--prompt-save")
+            if path:
+                cmd.append(path)
+    elif path:
+        cmd = ["xdg-open", path]
+    else:
+        cmd = ["xdg-open", str(_configured_recordings_dir())]
+    try:
+        subprocess.Popen(
+            cmd,
+            env=_hypr_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            start_new_session=True,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def _configured_recordings_dir() -> Path:
+    prefs = _load_prefs()
+    raw = str(prefs.get("recordings_dir") or "").strip()
+    if raw:
+        return Path(os.path.expanduser(raw))
+    return OUT_DIR
+
+
+def _short_dir_label(path_str: str) -> str:
+    home = str(Path.home())
+    s = str(path_str or "")
+    if home and s.startswith(home):
+        return "~" + s[len(home):]
+    return s
 
 
 def _open_folder(folder: str) -> None:
@@ -325,22 +392,38 @@ def _pid_alive(pid: int) -> bool:
 def _load_prefs() -> Dict[str, Any]:
     defaults: Dict[str, Any] = {
         "target": "screen",  # screen | window | region
-        "mode": "mp4",       # mp4 | replay | gif
+        "mode": "mp4",       # mp4 | webm | replay | gif
         "fps": 60,
+        "quality": "high",   # standard | high | lossless
+        "countdown_s": 0,    # 0 | 3 | 5
         "audio": True,
         "mic": False,
         "cursor": True,
         "auto_open": True,
+        "open_studio_after_capture": True,
+        "save_mode": "review",  # review | prompt | auto
+        "recordings_dir": str(OUT_DIR),
+        "screenshots_dir": str(Path.home() / "Pictures" / "Screenshots"),
+        "copy_to_clipboard": True,
         "replay_seconds": 30,
     }
-    if not PREFS_FILE.is_file():
-        return defaults
-    try:
-        raw = json.loads(PREFS_FILE.read_text(encoding="utf-8"))
-        if isinstance(raw, dict):
-            defaults.update({k: raw[k] for k in defaults if k in raw})
-    except Exception:
-        pass
+    # When PREFS_FILE is patched (e.g. unit tests), isolate to PREFS_FILE only
+    if PREFS_FILE == _DEFAULT_PREFS_FILE and _cap_cfg is not None:
+        try:
+            cfg = _cap_cfg.load_capture_settings()
+            for k in defaults:
+                if k in cfg:
+                    defaults[k] = cfg[k]
+            defaults["auto_open"] = bool(cfg.get("open_studio_after_capture", defaults["auto_open"]))
+        except Exception:
+            pass
+    if PREFS_FILE.is_file():
+        try:
+            raw = json.loads(PREFS_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                defaults.update({k: raw[k] for k in defaults if k in raw})
+        except Exception:
+            pass
     return defaults
 
 
@@ -352,6 +435,14 @@ def _save_prefs(prefs: Dict[str, Any]) -> None:
         tmp.replace(PREFS_FILE)
     except Exception:
         pass
+    if PREFS_FILE == _DEFAULT_PREFS_FILE and _cap_cfg is not None:
+        try:
+            patch = dict(prefs)
+            if "auto_open" in patch and "open_studio_after_capture" not in patch:
+                patch["open_studio_after_capture"] = bool(patch["auto_open"])
+            _cap_cfg.save_capture_settings(patch)
+        except Exception:
+            pass
 
 
 def _read_state() -> Optional[Dict[str, Any]]:
@@ -527,6 +618,7 @@ def select_wf_codec_plan(
     has_nvidia: Optional[bool] = None,
     has_vaapi: Optional[bool] = None,
     vaapi_device: Optional[str] = None,
+    quality: str = "high",
 ) -> List[Dict[str, Any]]:
     """Return ordered hardware + software encoding plans for `wf-recorder`.
 
@@ -549,13 +641,18 @@ def select_wf_codec_plan(
         resolved_vaapi_dev = "/dev/dri/renderD128"
     vaapi_ok = bool(resolved_vaapi_dev) if has_vaapi is None else bool(has_vaapi and resolved_vaapi_dev)
     audio_codec = "aac" if "aac" in encs else ("libopus" if "libopus" in encs else "")
+    q = str(quality or "high").strip().lower()
+    nvenc_br = {"standard": "5000000", "high": "10000000", "lossless": "22000000"}.get(q, "10000000")
+    x264_crf = {"standard": "24", "high": "19", "lossless": "12"}.get(q, "19")
+    openh_br = {"standard": "4000000", "high": "8000000", "lossless": "16000000"}.get(q, "8000000")
+    vpx_br = {"standard": "3000000", "high": "6000000", "lossless": "12000000"}.get(q, "6000000")
 
     plans: List[Dict[str, Any]] = []
     if nvidia_ok and "h264_nvenc" in encs:
         plans.append({
             "video_codec": "h264_nvenc",
             "pix_fmt": "yuv420p",
-            "codec_params": ["b=8000000"],
+            "codec_params": [f"b={nvenc_br}"],
             "audio_codec": audio_codec,
             "device": "",
             "label": "NVENC H.264",
@@ -573,7 +670,7 @@ def select_wf_codec_plan(
         plans.append({
             "video_codec": "libx264",
             "pix_fmt": "yuv420p",
-            "codec_params": ["preset=ultrafast", "crf=20"],
+            "codec_params": ["preset=ultrafast", f"crf={x264_crf}"],
             "audio_codec": audio_codec,
             "device": "",
             "label": "x264 H.264",
@@ -582,7 +679,7 @@ def select_wf_codec_plan(
         plans.append({
             "video_codec": "libopenh264",
             "pix_fmt": "yuv420p",
-            "codec_params": ["b=6000000"],
+            "codec_params": [f"b={openh_br}"],
             "audio_codec": audio_codec,
             "device": "",
             "label": "OpenH264",
@@ -591,7 +688,7 @@ def select_wf_codec_plan(
         plans.append({
             "video_codec": "libvpx",
             "pix_fmt": "yuv420p",
-            "codec_params": ["deadline=realtime", "cpu-used=8", "b=4000000"],
+            "codec_params": ["deadline=realtime", "cpu-used=8", f"b={vpx_br}"],
             "audio_codec": "libopus" if "libopus" in encs else audio_codec,
             "device": "",
             "label": "VP8 (libvpx)",
@@ -919,6 +1016,54 @@ def _spawn_and_verify(cmd: List[str], outfile: str, *, probe_s: float = 0.5) -> 
     return proc, ""
 
 
+def _convert_mp4_to_webm(mp4_path: str) -> str:
+    """Convert recorded MP4 to a crisp WebM (VP9/VP8 + Opus) clip when ffmpeg is available."""
+    ffmpeg = shutil.which("ffmpeg", path=_hypr_env().get("PATH", ""))
+    if not ffmpeg or not Path(mp4_path).is_file():
+        return mp4_path
+    webm_path = str(Path(mp4_path).with_suffix(".webm"))
+    encs = detect_ffmpeg_encoders()
+    vcodec = "libvpx-vp9" if "libvpx-vp9" in encs else ("libvpx" if "libvpx" in encs else "")
+    if not vcodec:
+        return mp4_path
+    acodec = "libopus" if "libopus" in encs else "copy"
+    r = subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-i",
+            mp4_path,
+            "-c:v",
+            vcodec,
+            "-deadline",
+            "realtime",
+            "-cpu-used",
+            "6",
+            "-b:v",
+            "5M",
+            "-c:a",
+            acodec,
+            webm_path,
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=120,
+        check=False,
+    )
+    if r.returncode == 0 and Path(webm_path).is_file() and Path(webm_path).stat().st_size > 0:
+        return webm_path
+    return mp4_path
+
+
+def _run_countdown(seconds: int) -> None:
+    cd = max(0, min(10, int(seconds or 0)))
+    if cd <= 0:
+        return
+    for rem in range(cd, 0, -1):
+        _notify(f"Recording starts in {rem}…", "Get ready — press Super+Shift+R or click ● REC to stop.", timeout_ms=950)
+        time.sleep(1.0)
+
+
 def _start_headless(
     *,
     target: str = "screen",
@@ -927,6 +1072,11 @@ def _start_headless(
     fps: int = 60,
     cursor: bool = True,
     gif: bool = False,
+    webm: bool = False,
+    quality: str = "high",
+    countdown_s: int = 0,
+    save_mode: str = "",
+    recordings_dir: str = "",
     replay_seconds: int = 0,
     outfile_override: str = "",
 ) -> Optional[Dict[str, Any]]:
@@ -935,14 +1085,31 @@ def _start_headless(
         _notify("No screen recorder found", "Install wf-recorder or gpu-screen-recorder.")
         return None
 
+    prefs = _load_prefs()
+    eff_save_mode = (save_mode or str(prefs.get("save_mode") or "review")).strip().lower()
+    if eff_save_mode not in ("review", "prompt", "auto"):
+        eff_save_mode = "review"
+    dest_dir = Path(os.path.expanduser(recordings_dir or str(prefs.get("recordings_dir") or OUT_DIR)))
+    staged = False
+
     if outfile_override:
         out_path = Path(outfile_override).expanduser()
         out_path.parent.mkdir(parents=True, exist_ok=True)
         outfile = str(out_path)
-    else:
-        OUT_DIR.mkdir(parents=True, exist_ok=True)
+        eff_save_mode = "auto"
+    elif replay_seconds > 0:
+        dest_dir.mkdir(parents=True, exist_ok=True)
         ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-        outfile = str(OUT_DIR / f"awnix-{ts}.mp4")
+        outfile = str(dest_dir / f"awnix-{ts}.mp4")
+    elif eff_save_mode in ("review", "prompt") and _cap_cfg is not None:
+        stage_root = _cap_cfg.staging_dir()
+        ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+        outfile = str(stage_root / f"awnix-{ts}.mp4")
+        staged = True
+    else:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+        outfile = str(dest_dir / f"awnix-{ts}.mp4")
 
     geom = ""
     if target == "region":
@@ -969,10 +1136,13 @@ def _start_headless(
         if not gsr_backends:
             _notify(
                 "Instant Replay requires gpu-screen-recorder",
-                f"Active backend ({backends[0]}) supports standard MP4/GIF recording.",
+                f"Active backend ({backends[0]}) supports standard MP4/GIF/WebM recording.",
             )
             return None
         backends = gsr_backends
+
+    if countdown_s > 0:
+        _run_countdown(countdown_s)
 
     want_audio = bool(audio or mic)
     audio_sources = discover_audio_sources() if want_audio else {"default_monitor": "", "default_mic": "", "available": False}
@@ -981,7 +1151,7 @@ def _start_headless(
 
     for backend in backends:
         if backend == "wf-recorder":
-            plans = select_wf_codec_plan()
+            plans = select_wf_codec_plan(quality=quality)
             for plan in plans:
                 audio_attempts: List[Tuple[bool, bool, str, bool]] = []
                 if want_audio:
@@ -1026,11 +1196,16 @@ def _start_headless(
                             "pid": proc.pid,
                             "started_at": time.time(),
                             "output": outfile,
+                            "dest_dir": str(dest_dir),
+                            "staged": staged,
+                            "save_mode": eff_save_mode,
+                            "quality": quality,
                             "target": target,
                             "audio": bool(a_flag),
                             "mic": bool(m_flag),
                             "fps": int(fps),
                             "gif": bool(gif),
+                            "webm": bool(webm),
                             "replay_seconds": 0,
                         }
                     last_err = err
@@ -1064,12 +1239,17 @@ def _start_headless(
                         "audio_fallback": is_audio_fallback,
                         "pid": proc.pid,
                         "started_at": time.time(),
-                        "output": str(OUT_DIR) if replay_seconds > 0 else outfile,
+                        "output": str(dest_dir) if replay_seconds > 0 else outfile,
+                        "dest_dir": str(dest_dir),
+                        "staged": staged,
+                        "save_mode": eff_save_mode,
+                        "quality": quality,
                         "target": target,
                         "audio": bool(a_flag),
                         "mic": bool(m_flag),
                         "fps": int(fps),
                         "gif": bool(gif),
+                        "webm": bool(webm),
                         "replay_seconds": int(replay_seconds),
                     }
                 last_err = err
@@ -1122,6 +1302,9 @@ def _cmd_stop(*, emit_json: bool = False, no_open: bool = False) -> int:
     pid = int(st.get("pid") or 0)
     outfile = str(st.get("output") or "")
     is_gif = bool(st.get("gif"))
+    is_webm = bool(st.get("webm"))
+    is_staged = bool(st.get("staged"))
+    st_save_mode = str(st.get("save_mode") or "").strip().lower()
     is_replay = int(st.get("replay_seconds") or 0) > 0
 
     if _pid_alive(pid):
@@ -1145,18 +1328,18 @@ def _cmd_stop(*, emit_json: bool = False, no_open: bool = False) -> int:
 
     if is_replay:
         _clear_state()
-        _notify("Instant Replay stopped", f"Clips saved in {OUT_DIR}")
+        _notify("Instant Replay stopped", f"Clips saved in {st.get('dest_dir') or OUT_DIR}")
         if emit_json:
-            print(json.dumps({"ok": True, "stopped": True, "replay": True, "output": str(OUT_DIR)}))
+            print(json.dumps({"ok": True, "stopped": True, "replay": True, "output": str(st.get("dest_dir") or OUT_DIR)}))
         return 0
 
-    # Keep Waybar visibly showing encoding progress during GIF conversion instead of vanishing silently
-    if is_gif and outfile:
+    # Keep Waybar visibly showing encoding progress during GIF/WebM conversion instead of vanishing silently
+    if (is_gif or is_webm) and outfile:
         _write_state({
             **st,
             "pid": os.getpid(),
             "encoding": True,
-            "encoding_format": "gif",
+            "encoding_format": "gif" if is_gif else "webm",
             "encoding_started_at": time.time(),
         })
     else:
@@ -1188,24 +1371,42 @@ def _cmd_stop(*, emit_json: bool = False, no_open: bool = False) -> int:
             _notify("Encoding GIF…", Path(outfile).name, timeout_ms=2500)
             final_path = _convert_mp4_to_gif(outfile)
             check = verify_recording_file(final_path)
+        elif is_webm and outfile:
+            _notify("Encoding WebM…", Path(outfile).name, timeout_ms=2500)
+            final_path = _convert_mp4_to_webm(outfile)
+            check = verify_recording_file(final_path)
     finally:
-        if is_gif and outfile:
+        if (is_gif or is_webm) and outfile:
             _clear_state()
 
     dur = float(check.get("duration_s") or 0.0)
     sz_str = _format_size(int(check.get("size_bytes") or 0))
     summary = f"{Path(final_path).name} · {dur:.1f}s · {sz_str}" if dur > 0 else f"{Path(final_path).name} · {sz_str}"
+    prefs = _load_prefs()
 
-    _spawn_saved_notification(final_path, summary)
-    copied = _wl_copy_file(final_path) if final_path else False
-    should_open = bool(_load_prefs().get("auto_open", True)) and not no_open
-    opened = _open_media_file(final_path) if (should_open and final_path) else False
+    if (is_staged or st_save_mode in ("review", "prompt")) and not no_open and final_path:
+        copied = _wl_copy_file(final_path) if prefs.get("copy_to_clipboard", True) else False
+        opened = _open_capture_studio(
+            final_path,
+            review=True,
+            staged=is_staged,
+            prompt_save=(st_save_mode == "prompt"),
+        )
+        if not opened:
+            _spawn_saved_notification(final_path, summary)
+    else:
+        _spawn_saved_notification(final_path, summary)
+        copied = _wl_copy_file(final_path) if final_path else False
+        should_open = bool(prefs.get("auto_open", True)) and not no_open
+        opened = _open_media_file(final_path) if (should_open and final_path) else False
 
     if emit_json:
         print(json.dumps({
             "ok": True,
             "stopped": True,
             "output": final_path,
+            "staged": is_staged,
+            "save_mode": st_save_mode or "auto",
             "copied": copied,
             "opened": opened,
             "verify": check,
@@ -1353,34 +1554,49 @@ window.awnix-rec-hud, window.awnix-rec-hud .background {{
     background-image: none;
 }}
 .rec-card {{
-    background-color: rgba({br}, {bg}, {bb}, 0.96);
+    background-color: rgba({br}, {bg}, {bb}, 0.965);
     background-image: none;
-    border: 1px solid rgba({ar}, {ag}, {ab}, 0.36);
-    border-radius: 16px;
-    padding: 14px 16px;
-    box-shadow: 0 18px 46px rgba(0, 0, 0, 0.76);
+    border: 1px solid rgba({ar}, {ag}, {ab}, 0.34);
+    border-top: 2px solid {accent};
+    border-radius: 18px;
+    padding: 18px 20px;
+    min-width: 560px;
+    box-shadow: 0 26px 68px rgba(0, 0, 0, 0.84);
     color: {fg};
 }}
 .rec-title {{
-    font-family: "Inter", sans-serif;
-    font-weight: 700;
-    font-size: 13px;
+    font-family: "Inter", "Noto Sans", sans-serif;
+    font-weight: 800;
+    font-size: 14px;
     color: {fg};
-    letter-spacing: 0.45px;
+    letter-spacing: 0.55px;
 }}
 .rec-sub {{
     font-family: "JetBrains Mono", monospace;
     font-size: 11px;
     color: {fg_dim};
 }}
+.rec-sec-kicker {{
+    font-family: "JetBrains Mono", monospace;
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 1.2px;
+    color: {fg_dim};
+    margin-top: 4px;
+}}
+.rec-divider {{
+    min-height: 1px;
+    background-color: rgba(255, 255, 255, 0.08);
+    margin: 2px 0;
+}}
 .rec-badge {{
     font-family: "JetBrains Mono", monospace;
     font-size: 10px;
     font-weight: 700;
-    padding: 2px 8px;
+    padding: 3px 10px;
     border-radius: 999px;
     background-color: rgba({ar}, {ag}, {ab}, 0.14);
-    border: 1px solid rgba({ar}, {ag}, {ab}, 0.38);
+    border: 1px solid rgba({ar}, {ag}, {ab}, 0.42);
     color: {accent};
 }}
 .rec-badge-warn {{
@@ -1389,42 +1605,71 @@ window.awnix-rec-hud, window.awnix-rec-hud .background {{
     color: {urgent};
 }}
 .rec-seg-btn {{
-    background-color: rgba({sr}, {sg}, {sb}, 0.92);
+    background-color: rgba({sr}, {sg}, {sb}, 0.94);
     background-image: none;
-    border: 1px solid {border};
-    border-radius: 9px;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 10px;
     color: {fg_dim};
-    font-family: "Inter", sans-serif;
+    font-family: "Inter", "Noto Sans", sans-serif;
     font-size: 12px;
     font-weight: 600;
-    padding: 6px 11px;
-    min-height: 28px;
+    padding: 7px 12px;
+    min-height: 32px;
     box-shadow: none;
 }}
 .rec-seg-btn:hover {{
-    border-color: rgba({ar}, {ag}, {ab}, 0.52);
+    background-color: rgba(255, 255, 255, 0.07);
+    border-color: rgba({ar}, {ag}, {ab}, 0.55);
     color: {fg};
 }}
 .rec-seg-btn.active {{
-    background-color: rgba({ar}, {ag}, {ab}, 0.18);
+    background-color: rgba({ar}, {ag}, {ab}, 0.19);
     border-color: {accent};
-    color: {accent};
+    color: #FFFFFF;
 }}
-.rec-seg-btn:focus, .rec-go-btn:focus, .rec-util-btn:focus {{
+.rec-seg-btn:focus, .rec-go-btn:focus, .rec-util-btn:focus, .rec-dir-btn:focus {{
     outline: none;
     box-shadow: none;
+}}
+.rec-dir-bar {{
+    background-color: rgba({sr}, {sg}, {sb}, 0.85);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 10px;
+    padding: 5px 8px 5px 12px;
+}}
+.rec-dir-path {{
+    font-family: "JetBrains Mono", monospace;
+    font-size: 11.5px;
+    color: {fg};
+}}
+.rec-dir-btn {{
+    background-color: rgba({ar}, {ag}, {ab}, 0.14);
+    background-image: none;
+    border: 1px solid rgba({ar}, {ag}, {ab}, 0.38);
+    border-radius: 8px;
+    color: {accent};
+    font-family: "Inter", "Noto Sans", sans-serif;
+    font-size: 11.5px;
+    font-weight: 700;
+    padding: 4px 11px;
+    min-height: 26px;
+}}
+.rec-dir-btn:hover {{
+    background-color: rgba({ar}, {ag}, {ab}, 0.24);
+    color: #FFFFFF;
 }}
 .rec-go-btn {{
     background-color: #E11D48;
     background-image: none;
     border: 1px solid #FB7185;
-    border-radius: 10px;
+    border-radius: 12px;
     color: #FFFFFF;
-    font-family: "Inter", sans-serif;
-    font-size: 13px;
-    font-weight: 700;
-    padding: 8px 18px;
-    min-height: 36px;
+    font-family: "Inter", "Noto Sans", sans-serif;
+    font-size: 13.5px;
+    font-weight: 800;
+    padding: 10px 20px;
+    min-height: 42px;
+    letter-spacing: 0.2px;
     box-shadow: none;
 }}
 .rec-go-btn:hover {{
@@ -1436,26 +1681,57 @@ window.awnix-rec-hud, window.awnix-rec-hud .background {{
     color: {fg};
 }}
 .rec-util-btn {{
-    background-color: rgba({sr}, {sg}, {sb}, 0.92);
+    background-color: rgba({sr}, {sg}, {sb}, 0.94);
     background-image: none;
     border: 1px solid {border};
-    border-radius: 9px;
+    border-radius: 10px;
     color: {fg_dim};
-    font-family: "Inter", sans-serif;
-    font-size: 11px;
+    font-family: "Inter", "Noto Sans", sans-serif;
+    font-size: 11.5px;
     font-weight: 600;
-    padding: 5px 10px;
+    padding: 7px 11px;
+    min-height: 32px;
     box-shadow: none;
 }}
 .rec-util-btn:hover {{
+    background-color: rgba(255, 255, 255, 0.07);
     border-color: {accent_alt};
     color: {fg};
+}}
+.rec-util-accent {{
+    border-color: rgba({ar}, {ag}, {ab}, 0.40);
+    color: {accent};
+}}
+.rec-close-btn {{
+    background-color: rgba(255, 255, 255, 0.04);
+    background-image: none;
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    border-radius: 8px;
+    color: {fg_dim};
+    font-size: 13px;
+    font-weight: 700;
+    min-width: 30px;
+    min-height: 30px;
+    padding: 0 8px;
+}}
+.rec-close-btn:hover {{
+    background-color: rgba(251, 113, 133, 0.16);
+    border-color: rgba(251, 113, 133, 0.55);
+    color: #FCA5A5;
 }}
 """
 
 
+def build_gallery_launch_cmd(tab: str = "recordings") -> List[str]:
+    """Return the exact command to launch Aither Capture Studio Gallery."""
+    viewer = _find_media_viewer()
+    if viewer:
+        return [viewer, "--gallery", "--tab", tab]
+    return ["xdg-open", str(_configured_recordings_dir())]
+
+
 def _launch_hud() -> int:
-    """Open the theme-adaptive Dark Glass GTK4 LayerShell recording HUD."""
+    """Open the flagship Dark Glass GTK4 LayerShell Capture & Recording Studio HUD."""
     try:
         import ctypes
         for lib in ("libgtk4-layer-shell.so.0", "libgtk4-layer-shell.so"):
@@ -1475,7 +1751,6 @@ def _launch_hud() -> int:
         except Exception:
             LayerShell = None
     except Exception:
-        # Headless fallback when GTK4 is unavailable
         st = _start_headless(target="screen", audio=True, fps=60)
         if st and not st.get("_cancelled"):
             _write_state(st)
@@ -1486,7 +1761,7 @@ def _launch_hud() -> int:
     prefs = _load_prefs()
     backends = detect_backends()
     theme = load_hud_theme()
-    codec_plans = select_wf_codec_plan()
+    codec_plans = select_wf_codec_plan(quality=str(prefs.get("quality") or "high"))
     primary_backend = backends[0] if backends else ""
     supports_replay = primary_backend in ("gpu-screen-recorder", "gpu-screen-recorder-flatpak")
     if prefs.get("mode") == "replay" and not supports_replay:
@@ -1508,7 +1783,7 @@ def _launch_hud() -> int:
             Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )
 
-        win = Gtk.ApplicationWindow(application=a, title="Aither Record")
+        win = Gtk.ApplicationWindow(application=a, title="Aither Capture & Record Studio")
         win.add_css_class("awnix-rec-hud")
         win.set_decorated(False)
         win.set_resizable(False)
@@ -1519,7 +1794,7 @@ def _launch_hud() -> int:
             LayerShell.set_namespace(win, "awnix-record-hud")
             LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND)
             LayerShell.set_anchor(win, LayerShell.Edge.BOTTOM, True)
-            LayerShell.set_margin(win, LayerShell.Edge.BOTTOM, 48)
+            LayerShell.set_margin(win, LayerShell.Edge.BOTTOM, 54)
 
         def _dismiss() -> None:
             try:
@@ -1528,18 +1803,24 @@ def _launch_hud() -> int:
                 pass
             win.close()
 
-        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=9)
         card.add_css_class("rec-card")
         win.set_child(card)
 
+        def _kicker(text: str) -> Gtk.Label:
+            lbl = Gtk.Label(label=text)
+            lbl.set_xalign(0.0)
+            lbl.add_css_class("rec-sec-kicker")
+            return lbl
+
         # Header row
-        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         title_box.set_hexpand(True)
-        lbl_t = Gtk.Label(label=f"{theme['kicker_glyph']} {theme['kicker_brand']} · RECORD")
+        lbl_t = Gtk.Label(label=f"{theme['kicker_glyph']} {theme['kicker_brand']} // CAPTURE & RECORD STUDIO")
         lbl_t.set_xalign(0.0)
         lbl_t.add_css_class("rec-title")
-        sub_txt = f"{codec_label} · {primary_backend}" if primary_backend else "No native recorder found"
+        sub_txt = f"{codec_label} · {primary_backend} · Esc to close · Enter to start" if primary_backend else "No native recorder found"
         lbl_s = Gtk.Label(label=sub_txt)
         lbl_s.set_xalign(0.0)
         lbl_s.add_css_class("rec-sub")
@@ -1549,17 +1830,24 @@ def _launch_hud() -> int:
 
         badge = Gtk.Label(label=codec_label.upper() if primary_backend else "UNAVAILABLE")
         badge.add_css_class("rec-badge")
+        badge.set_valign(Gtk.Align.CENTER)
         if not primary_backend:
             badge.add_css_class("rec-badge-warn")
         hdr.append(badge)
 
         close_btn = Gtk.Button(label="✕")
-        close_btn.add_css_class("rec-util-btn")
+        close_btn.add_css_class("rec-close-btn")
+        close_btn.set_valign(Gtk.Align.CENTER)
         close_btn.connect("clicked", lambda *_: _dismiss())
         hdr.append(close_btn)
         card.append(hdr)
 
-        # Target row: Screen | Window | Region
+        div0 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        div0.add_css_class("rec-divider")
+        card.append(div0)
+
+        # Section 1: Source
+        card.append(_kicker("CAPTURE SOURCE"))
         target_btns: Dict[str, Gtk.Button] = {}
         row_target = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         row_target.set_homogeneous(True)
@@ -1571,8 +1859,9 @@ def _launch_hud() -> int:
                     b.add_css_class("active")
                 else:
                     b.remove_css_class("active")
+            _save_prefs(prefs)
 
-        for key, label in (("screen", "🖥 Screen"), ("window", "▢ Window"), ("region", "⬚ Region")):
+        for key, label in (("screen", "🖥 Full Screen"), ("window", "▢ Active Window"), ("region", "⬚ Custom Region")):
             b = Gtk.Button(label=label)
             b.add_css_class("rec-seg-btn")
             b.connect("clicked", lambda _b, v=key: set_target(v))
@@ -1581,11 +1870,12 @@ def _launch_hud() -> int:
         set_target(str(prefs.get("target") or "screen"))
         card.append(row_target)
 
-        # Mode row: MP4 | GIF (and Replay 30s only when backend supports it)
+        # Section 2: Format & Quality
+        card.append(_kicker("FORMAT & ENCODING"))
         mode_btns: Dict[str, Gtk.Button] = {}
         row_mode = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         row_mode.set_homogeneous(True)
-        go_btn = Gtk.Button(label="● Record")
+        go_btn = Gtk.Button(label="● Start Recording")
         go_btn.add_css_class("rec-go-btn")
 
         def refresh_go_label() -> None:
@@ -1593,14 +1883,20 @@ def _launch_hud() -> int:
                 go_btn.set_label("Recorder Unavailable")
                 go_btn.set_sensitive(False)
                 return
+            cd = int(prefs.get("countdown_s") or 0)
+            cd_txt = f" ({cd}s countdown)" if cd > 0 else ""
             if prefs["mode"] == "replay":
                 go_btn.set_label(f"↺ Arm Replay ({prefs['replay_seconds']}s)")
                 go_btn.add_css_class("replay-mode")
             elif prefs["mode"] == "gif":
-                go_btn.set_label("● Record GIF")
+                go_btn.set_label(f"● Record GIF · {prefs['fps']}fps{cd_txt}")
+                go_btn.remove_css_class("replay-mode")
+            elif prefs["mode"] == "webm":
+                go_btn.set_label(f"● Record WebM · {prefs['fps']}fps{cd_txt}")
                 go_btn.remove_css_class("replay-mode")
             else:
-                go_btn.set_label(f"● Record MP4 · {prefs['fps']}fps")
+                q_lbl = str(prefs.get("quality") or "high").capitalize()
+                go_btn.set_label(f"● Start MP4 Recording · {prefs['fps']}fps · {q_lbl}{cd_txt}")
                 go_btn.remove_css_class("replay-mode")
 
         def set_mode(val: str) -> None:
@@ -1610,12 +1906,12 @@ def _launch_hud() -> int:
                     b.add_css_class("active")
                 else:
                     b.remove_css_class("active")
+            _save_prefs(prefs)
             refresh_go_label()
 
-        mode_specs: List[Tuple[str, str]] = [("mp4", "MP4")]
+        mode_specs: List[Tuple[str, str]] = [("mp4", "MP4 (H.264)"), ("gif", "GIF Loop"), ("webm", "WebM")]
         if supports_replay:
             mode_specs.append(("replay", "↺ Replay 30s"))
-        mode_specs.append(("gif", "GIF"))
         for key, label in mode_specs:
             b = Gtk.Button(label=label)
             b.add_css_class("rec-seg-btn")
@@ -1625,20 +1921,63 @@ def _launch_hud() -> int:
         set_mode(str(prefs.get("mode") or "mp4"))
         card.append(row_mode)
 
-        # Toggle row: FPS | Sys Audio | Mic | Cursor
+        # Controls row: FPS | Quality | Countdown | System Audio | Mic | Cursor
         row_opts = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
 
+        fps_cycle = (30, 60, 120)
         fps_btn = Gtk.Button(label=f"{prefs['fps']} FPS")
         fps_btn.add_css_class("rec-seg-btn")
         fps_btn.add_css_class("active")
 
         def toggle_fps(*_: Any) -> None:
-            prefs["fps"] = 30 if int(prefs["fps"]) == 60 else 60
-            fps_btn.set_label(f"{prefs['fps']} FPS")
+            cur = int(prefs.get("fps") or 60)
+            nxt = fps_cycle[(fps_cycle.index(cur) + 1) % len(fps_cycle)] if cur in fps_cycle else 60
+            prefs["fps"] = nxt
+            fps_btn.set_label(f"{nxt} FPS")
+            _save_prefs(prefs)
             refresh_go_label()
 
         fps_btn.connect("clicked", toggle_fps)
         row_opts.append(fps_btn)
+
+        q_cycle = ("standard", "high", "lossless")
+        q_labels = {"standard": "Q: Std", "high": "Q: High", "lossless": "Q: Max"}
+        q_btn = Gtk.Button(label=q_labels.get(str(prefs.get("quality") or "high"), "Q: High"))
+        q_btn.add_css_class("rec-seg-btn")
+        q_btn.add_css_class("active")
+
+        def toggle_quality(*_: Any) -> None:
+            cur = str(prefs.get("quality") or "high")
+            nxt = q_cycle[(q_cycle.index(cur) + 1) % len(q_cycle)] if cur in q_cycle else "high"
+            prefs["quality"] = nxt
+            q_btn.set_label(q_labels[nxt])
+            _save_prefs(prefs)
+            refresh_go_label()
+
+        q_btn.connect("clicked", toggle_quality)
+        row_opts.append(q_btn)
+
+        cd_cycle = (0, 3, 5)
+        cd_val = int(prefs.get("countdown_s") or 0)
+        cd_btn = Gtk.Button(label=f"⏱ {cd_val}s" if cd_val else "⏱ Instant")
+        cd_btn.add_css_class("rec-seg-btn")
+        if cd_val:
+            cd_btn.add_css_class("active")
+
+        def toggle_cd(*_: Any) -> None:
+            cur = int(prefs.get("countdown_s") or 0)
+            nxt = cd_cycle[(cd_cycle.index(cur) + 1) % len(cd_cycle)] if cur in cd_cycle else 0
+            prefs["countdown_s"] = nxt
+            cd_btn.set_label(f"⏱ {nxt}s" if nxt else "⏱ Instant")
+            if nxt:
+                cd_btn.add_css_class("active")
+            else:
+                cd_btn.remove_css_class("active")
+            _save_prefs(prefs)
+            refresh_go_label()
+
+        cd_btn.connect("clicked", toggle_cd)
+        row_opts.append(cd_btn)
 
         def _make_toggle(pref_key: str, on_lbl: str, off_lbl: str) -> Gtk.Button:
             b = Gtk.Button(label=on_lbl if prefs[pref_key] else off_lbl)
@@ -1653,6 +1992,7 @@ def _launch_hud() -> int:
                     b.add_css_class("active")
                 else:
                     b.remove_css_class("active")
+                _save_prefs(prefs)
 
             b.connect("clicked", _flip)
             return b
@@ -1660,13 +2000,86 @@ def _launch_hud() -> int:
         row_opts.append(_make_toggle("audio", "🔊 System", "🔇 Muted"))
         row_opts.append(_make_toggle("mic", "🎙 Mic On", "🎙 Mic Off"))
         row_opts.append(_make_toggle("cursor", "🖱 Cursor", "🖱 Hidden"))
-        auto_open_btn = _make_toggle("auto_open", "👁 Auto-open", "👁 No Open")
-        auto_open_btn.set_tooltip_text("Automatically open finished MP4/GIF in Aither Media Viewer")
-        auto_open_btn.connect("clicked", lambda *_: _save_prefs(prefs))
-        row_opts.append(auto_open_btn)
         card.append(row_opts)
 
-        # Primary action
+        # Section 3: Destination & After Capture Save Behavior
+        card.append(_kicker("AFTER CAPTURE & DEFAULT SAVE FOLDER"))
+        sm_btns: Dict[str, Gtk.Button] = {}
+        row_sm = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        row_sm.set_homogeneous(True)
+
+        def set_save_mode(val: str) -> None:
+            prefs["save_mode"] = val
+            prefs["open_studio_after_capture"] = True
+            prefs["auto_open"] = True
+            for k, b in sm_btns.items():
+                if k == val:
+                    b.add_css_class("active")
+                else:
+                    b.remove_css_class("active")
+            _save_prefs(prefs)
+
+        for key, label, tip in (
+            ("review", "✦ Review Studio", "Open Capture Studio after stop to preview, trim, export GIF, pin to Canvas, or save/discard"),
+            ("prompt", "📁 Prompt Where to Save", "Open Capture Studio and prompt for filename & save location"),
+            ("auto", "⚡ Auto-Save to Folder", "Save immediately into your default folder & copy file"),
+        ):
+            b = Gtk.Button(label=label)
+            b.set_tooltip_text(tip)
+            b.add_css_class("rec-seg-btn")
+            b.connect("clicked", lambda _b, v=key: set_save_mode(v))
+            sm_btns[key] = b
+            row_sm.append(b)
+        set_save_mode(str(prefs.get("save_mode") or "review"))
+        card.append(row_sm)
+
+        # Save folder bar with native Browse... picker
+        dir_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        dir_bar.add_css_class("rec-dir-bar")
+        cur_dir = str(prefs.get("recordings_dir") or OUT_DIR)
+        dir_lbl = Gtk.Label(label=f"📁 {_short_dir_label(cur_dir)}")
+        dir_lbl.set_xalign(0.0)
+        dir_lbl.set_hexpand(True)
+        dir_lbl.add_css_class("rec-dir-path")
+        dir_lbl.set_tooltip_text(cur_dir)
+        browse_btn = Gtk.Button(label="Browse…")
+        browse_btn.add_css_class("rec-dir-btn")
+
+        def on_browse_dir(*_: Any) -> None:
+            try:
+                dlg = Gtk.FileDialog()
+                dlg.set_title("Choose Default Recordings Folder")
+                try:
+                    from gi.repository import Gio
+                    init_p = Path(os.path.expanduser(str(prefs.get("recordings_dir") or OUT_DIR)))
+                    init_p.mkdir(parents=True, exist_ok=True)
+                    dlg.set_initial_folder(Gio.File.new_for_path(str(init_p)))
+                except Exception:
+                    pass
+
+                def _on_picked(d: Any, res: Any) -> None:
+                    try:
+                        f = d.select_folder_finish(res)
+                        if f is not None:
+                            p = f.get_path()
+                            if p:
+                                prefs["recordings_dir"] = p
+                                dir_lbl.set_label(f"📁 {_short_dir_label(p)}")
+                                dir_lbl.set_tooltip_text(p)
+                                _save_prefs(prefs)
+                    except Exception:
+                        pass
+
+                dlg.select_folder(win, None, _on_picked)
+            except Exception:
+                pass
+
+        browse_btn.connect("clicked", on_browse_dir)
+        dir_bar.append(dir_lbl)
+        dir_bar.append(browse_btn)
+        card.append(dir_bar)
+
+        # Primary action CTA
         def on_go(*_: Any) -> None:
             if not primary_backend:
                 return
@@ -1677,10 +2090,11 @@ def _launch_hud() -> int:
         go_btn.connect("clicked", on_go)
         card.append(go_btn)
 
-        # Footer utilities
+        # Footer utilities: Screenshot/Markup | Gallery | Desktop Canvas | Support
         foot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        shot_btn = Gtk.Button(label="📷 Screenshot / OCR")
+        shot_btn = Gtk.Button(label="📷 Capture & Markup")
         shot_btn.add_css_class("rec-util-btn")
+        shot_btn.add_css_class("rec-util-accent")
         shot_btn.set_hexpand(True)
 
         def on_shot(*_: Any) -> None:
@@ -1697,22 +2111,39 @@ def _launch_hud() -> int:
         dir_btn.add_css_class("rec-util-btn")
 
         def on_dir(*_: Any) -> None:
-            OUT_DIR.mkdir(parents=True, exist_ok=True)
-            viewer = _find_media_viewer()
-            launch_action["follow_cmd"] = [viewer] if viewer else ["xdg-open", str(OUT_DIR)]
+            _configured_recordings_dir().mkdir(parents=True, exist_ok=True)
+            launch_action["follow_cmd"] = build_gallery_launch_cmd(tab="recordings")
             _dismiss()
 
         dir_btn.connect("clicked", on_dir)
         foot.append(dir_btn)
 
+        canvas_btn = Gtk.Button(label="🎨 Canvas")
+        canvas_btn.add_css_class("rec-util-btn")
+        canvas_btn.set_tooltip_text("Open AitherOS Desktop Canvas")
+
+        def on_canvas(*_: Any) -> None:
+            if shutil.which("systemctl"):
+                launch_action["follow_cmd"] = ["systemctl", "--user", "start", "awnix-desktop-canvas.service"]
+            else:
+                dc = shutil.which("awnix-desktop-canvas", path=_hypr_env().get("PATH", "")) or str(
+                    Path.home() / ".local" / "bin" / "awnix-desktop-canvas"
+                )
+                launch_action["follow_cmd"] = [dc]
+            _dismiss()
+
+        canvas_btn.connect("clicked", on_canvas)
+        foot.append(canvas_btn)
+
         sup_btn = Gtk.Button(label="🎫 Support")
         sup_btn.add_css_class("rec-util-btn")
 
         def on_support(*_: Any) -> None:
+            rec_dir = _configured_recordings_dir()
             latest_rec = ""
-            if OUT_DIR.is_dir():
+            if rec_dir.is_dir():
                 clips = sorted(
-                    (p for p in OUT_DIR.iterdir() if p.suffix.lower() in (".mp4", ".gif", ".webm")),
+                    (p for p in rec_dir.iterdir() if p.suffix.lower() in (".mp4", ".gif", ".webm")),
                     key=lambda p: p.stat().st_mtime,
                     reverse=True,
                 )
@@ -1798,6 +2229,11 @@ def _launch_hud() -> int:
         fps=int(prefs.get("fps") or 60),
         cursor=bool(prefs.get("cursor", True)),
         gif=(prefs.get("mode") == "gif"),
+        webm=(prefs.get("mode") == "webm"),
+        quality=str(prefs.get("quality") or "high"),
+        countdown_s=int(prefs.get("countdown_s") or 0),
+        save_mode=str(prefs.get("save_mode") or "review"),
+        recordings_dir=str(prefs.get("recordings_dir") or OUT_DIR),
         replay_seconds=replay_s,
     )
     if st is None:
@@ -1893,9 +2329,9 @@ def main(argv: List[str]) -> int:
             return _cmd_stop(emit_json="--json" in argv, no_open="--no-open" in argv)
         return _launch_hud()
     if cmd in ("toggle", "start", "region", "replay-start") or cmd.startswith("-"):
-        allowed_value_flags = {"--fps", "--seconds", "--output", "--out"}
+        allowed_value_flags = {"--fps", "--seconds", "--output", "--out", "--quality", "--countdown", "--save-mode"}
         allowed_bool_flags = {
-            "--region", "--window", "--screen", "--audio", "--mic", "--gif", "--no-cursor", "--no-open", "--json"
+            "--region", "--window", "--screen", "--audio", "--mic", "--gif", "--webm", "--no-cursor", "--no-open", "--json"
         }
         i = 1
         while i < len(argv):
@@ -1907,7 +2343,8 @@ def main(argv: List[str]) -> int:
                 print(f"awnix-record: unknown option(s): {a}", file=sys.stderr)
                 print(
                     "Usage: awnix-record [hud|start|stop|status|toggle|region|replay-start|replay-save] "
-                    "[--region|--window|--screen] [--audio] [--mic] [--fps 30|60] [--gif] [--no-cursor] "
+                    "[--region|--window|--screen] [--audio] [--mic] [--fps 30|60|120] [--quality standard|high|lossless] "
+                    "[--countdown 0|3|5] [--save-mode review|prompt|auto] [--gif|--webm] [--no-cursor] "
                     "[--no-open] [--output PATH] [--waybar] [--json] [--self-test]",
                     file=sys.stderr,
                 )
@@ -1930,17 +2367,34 @@ def main(argv: List[str]) -> int:
                 _notify("Already recording", "Click ● REC Stop in top bar or press Super+Shift+R to stop.")
             return 0
 
+        prefs_cli = _load_prefs()
         target = "region" if (cmd == "region" or "--region" in argv) else ("window" if "--window" in argv else "screen")
         audio = "--audio" in argv
         mic = "--mic" in argv
         gif = "--gif" in argv
+        webm = "--webm" in argv
         cursor = "--no-cursor" not in argv
         emit_json = "--json" in argv
-        fps = 60
+        fps = int(prefs_cli.get("fps") or 60)
         if "--fps" in argv:
             idx = argv.index("--fps")
             if idx + 1 < len(argv) and argv[idx + 1].isdigit():
                 fps = int(argv[idx + 1])
+        quality = str(prefs_cli.get("quality") or "high")
+        if "--quality" in argv:
+            idx = argv.index("--quality")
+            if idx + 1 < len(argv):
+                quality = argv[idx + 1]
+        countdown_s = 0
+        if "--countdown" in argv:
+            idx = argv.index("--countdown")
+            if idx + 1 < len(argv) and argv[idx + 1].isdigit():
+                countdown_s = int(argv[idx + 1])
+        save_mode_cli = str(prefs_cli.get("save_mode") or "review")
+        if "--save-mode" in argv:
+            idx = argv.index("--save-mode")
+            if idx + 1 < len(argv):
+                save_mode_cli = argv[idx + 1]
         outfile_override = ""
         for flag in ("--output", "--out"):
             if flag in argv:
@@ -1962,6 +2416,11 @@ def main(argv: List[str]) -> int:
             fps=fps,
             cursor=cursor,
             gif=gif,
+            webm=webm,
+            quality=quality,
+            countdown_s=countdown_s,
+            save_mode=save_mode_cli,
+            recordings_dir=str(prefs_cli.get("recordings_dir") or OUT_DIR),
             replay_seconds=replay_s,
             outfile_override=outfile_override,
         )

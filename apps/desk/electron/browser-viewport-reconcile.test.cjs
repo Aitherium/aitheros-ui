@@ -27,6 +27,39 @@ test("reconcileContentBounds preserves native bounds when viewport is smaller or
   );
 });
 
+test("attachChildWindowResizer expands crushed XWayland pop-out WebContentsView to full innerWidth/innerHeight", async () => {
+  const listeners = new Map();
+  const appliedBounds = [];
+  const fakeWin = {
+    isDestroyed: () => false,
+    getContentBounds: () => ({ x: 0, y: 0, width: 220, height: 150 }),
+    getContentSize: () => [220, 150],
+    on: (ev, fn) => {
+      if (!listeners.has(ev)) listeners.set(ev, []);
+      listeners.get(ev).push(fn);
+    },
+    webContents: {
+      isDestroyed: () => false,
+      on: (ev, fn) => {
+        if (!listeners.has(`wc:${ev}`)) listeners.set(`wc:${ev}`, []);
+        listeners.get(`wc:${ev}`).push(fn);
+      },
+      executeJavaScript: async () => ({ width: 1200, height: 820 }),
+    },
+  };
+  const fakeView = {
+    webContents: { isDestroyed: () => false },
+    setBounds: (b) => appliedBounds.push(b),
+  };
+  const resizer = browserWindow.attachChildWindowResizer(fakeWin, fakeView);
+  await new Promise((r) => setTimeout(r, 25));
+  resizer.dispose();
+  assert.ok(
+    appliedBounds.some((b) => b.x === 0 && b.y === 0 && b.width === 1200 && b.height === 820),
+    `Expected reconciled 1200x820 bounds, got ${JSON.stringify(appliedBounds)}`,
+  );
+});
+
 test("resolveSecretPromptScript discovers Linux ~/dev/AitherOS secret_prompt.py", () => {
   const linuxHome = "/home/tester";
   const target = path.posix.join(linuxHome, "dev", "AitherOS", "AitherOS", "scripts", "secret_prompt.py");

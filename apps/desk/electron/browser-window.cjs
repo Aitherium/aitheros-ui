@@ -763,6 +763,77 @@ function schedulePostShowLayout() {
     showLayoutTimers.push(t);
   }
 }
+/** Keep a child WebContentsView filling a popped-out / detached BrowserWindow reliably,
+ *  even under Hyprland XWayland (`force_zero_scaling`) where `getContentBounds()` can lag
+ *  or clamp to initial/minimum dimensions while the mapped X11 window is larger. */
+function attachChildWindowResizer(hostWin, childView, { onResize = null } = {}) {
+  let lastViewport = null;
+  const timers = [];
+  const clearTimers = () => {
+    while (timers.length) clearTimeout(timers.pop());
+  };
+  const applyBounds = (vp = lastViewport) => {
+    if (!hostWin || hostWin.isDestroyed() || !alive(childView)) return;
+    let raw = hostWin.getContentBounds();
+    try {
+      const cs = typeof hostWin.getContentSize === "function" ? hostWin.getContentSize() : null;
+      if (Array.isArray(cs) && cs.length >= 2) {
+        raw = {
+          ...raw,
+          width: Math.max(Number(raw.width) || 0, Number(cs[0]) || 0),
+          height: Math.max(Number(raw.height) || 0, Number(cs[1]) || 0),
+        };
+      }
+    } catch { /* ignore */ }
+    const rect = reconcileContentBounds(raw, vp);
+    if (rect.width <= 0 || rect.height <= 0) return;
+    forgetPlacement(childView);
+    if (typeof childView.setVisible === "function") childView.setVisible(true);
+    childView.setBounds({ x: 0, y: 0, width: rect.width, height: rect.height });
+  };
+  const probeAndFit = () => {
+    if (!hostWin || hostWin.isDestroyed() || !alive(childView)) return;
+    applyBounds();
+    const wc = hostWin.webContents;
+    if (wc && typeof wc.isDestroyed === "function" && !wc.isDestroyed() && typeof wc.executeJavaScript === "function") {
+      Promise.resolve(wc.executeJavaScript("({width:window.innerWidth||0,height:window.innerHeight||0})", true))
+        .then((vp) => {
+          if (vp && Number(vp.width) > 0 && Number(vp.height) > 0) {
+            lastViewport = { width: Math.floor(Number(vp.width)), height: Math.floor(Number(vp.height)) };
+            applyBounds(lastViewport);
+          }
+        })
+        .catch(() => {});
+    }
+  };
+  const scheduleSettle = () => {
+    clearTimers();
+    for (const delay of [60, 180, 450]) {
+      const t = setTimeout(probeAndFit, delay);
+      if (typeof t.unref === "function") t.unref();
+      timers.push(t);
+    }
+  };
+  const onEvt = () => {
+    lastViewport = null;
+    probeAndFit();
+    if (typeof onResize === "function") onResize();
+  };
+  probeAndFit();
+  scheduleSettle();
+  for (const ev of ["resize", "resized", "show", "ready-to-show", "maximize", "unmaximize", "enter-full-screen", "leave-full-screen"]) {
+    hostWin.on(ev, onEvt);
+  }
+  if (hostWin.webContents && typeof hostWin.webContents.on === "function") {
+    hostWin.webContents.on("did-finish-load", () => {
+      probeAndFit();
+      scheduleSettle();
+    });
+  }
+  hostWin.on("closed", clearTimers);
+  return { fit: probeAndFit, dispose: clearTimers };
+}
+
 function placeView(view, visible, rect) {
   if (lastVisible.get(view) !== visible) {
     lastVisible.set(view, visible);
@@ -4881,15 +4952,7 @@ function popOutTab(id) {
   pop.loadURL("about:blank").catch(() => {});
   win.contentView.removeChildView(view);
   pop.contentView.addChildView(view);
-  const fit = () => {
-    if (pop.isDestroyed() || !alive(view)) return;
-    const { width, height } = pop.getContentBounds();
-    forgetPlacement(view);
-    view.setVisible(true);
-    view.setBounds({ x: 0, y: 0, width, height });
-  };
-  fit();
-  pop.on("resize", fit);
+  attachChildWindowResizer(pop, view);
   const retitle = () => { if (!pop.isDestroyed()) pop.setTitle(`${view.webContents.getTitle() || "Aither"} \u2014 popped out`); };
   view.webContents.on("page-title-updated", retitle);
   retitle();
@@ -6431,14 +6494,6 @@ function detachPane(pane) {
   w.loadURL("about:blank").catch(() => {});
   try { win.contentView.removeChildView(view); } catch { /* not a child */ }
   w.contentView.addChildView(view);
-  const fit = () => {
-    if (w.isDestroyed() || !alive(view)) return;
-    const { width, height } = w.getContentBounds();
-    forgetPlacement(view);
-    view.setVisible(true);
-    view.setBounds({ x: 0, y: 0, width, height });
-  };
-  fit();
   let saveTimer = null;
   const remember = () => {
     clearTimeout(saveTimer);
@@ -6446,7 +6501,7 @@ function detachPane(pane) {
       if (!w.isDestroyed()) setPrefs({ desk: deskLayout.withDetached(getPrefs().desk, pane, { bounds: w.getBounds() }) });
     }, 300);
   };
-  w.on("resize", () => { fit(); remember(); });
+  attachChildWindowResizer(w, view, { onResize: remember });
   w.on("move", remember);
   // Closed from its own title bar: the pane comes home (the window is the oracle).
   w.on("closed", () => { clearTimeout(saveTimer); attachPane(pane, { closing: true }); });
@@ -7428,6 +7483,7 @@ module.exports = {
     return () => geometryListeners.delete(listener);
   },
   reconcileContentBounds,
+  attachChildWindowResizer,
   isAvatarHiddenByOs,
   defaultBrowserZoom,
   setEngineBridges,

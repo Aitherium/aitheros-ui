@@ -33,6 +33,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+try:
+    import awnix_capture_settings as _cap_cfg
+except Exception:
+    _cap_cfg = None  # type: ignore
+
 
 VISION_ENDPOINTS: Tuple[Tuple[str, str], ...] = (
     ("http://100.64.0.1:8124/v1/chat/completions", os.environ.get("AWNIX_VISION_MODEL_DGX", "aitherzeal-35b-dgx")),
@@ -98,14 +106,27 @@ def launch_media_viewer(
     *,
     gallery: bool = False,
     tab: str = "screenshots",
+    review: bool = False,
+    staged: bool = False,
+    prompt_save: bool = False,
+    annotate: bool = False,
     home: Optional[Path] = None,
 ) -> str:
-    """Open an image, video, or Gallery in native awnix-media-viewer (falling back cleanly to xdg-open/imv)."""
+    """Open an image, video, Capture Studio review/markup, or Gallery in native awnix-media-viewer."""
     env = _hypr_env()
     mv = resolve_media_viewer_bin(home=home)
     if mv is not None:
         if target_path is not None and not gallery:
-            argv = [str(mv), str(target_path)]
+            argv = [str(mv)]
+            if review:
+                argv.append("--review")
+            if staged:
+                argv.append("--staged")
+            if prompt_save:
+                argv.append("--prompt-save")
+            if annotate:
+                argv.append("--annotate")
+            argv.append(str(target_path))
         else:
             safe_tab = tab if tab in ("screenshots", "recordings", "videos") else "screenshots"
             argv = [str(mv), "--gallery", "--tab", safe_tab]
@@ -522,26 +543,61 @@ def capture_monitor_png(mon: Dict[str, Any], out_png: Path) -> bool:
     return res.returncode == 0 and out_png.is_file()
 
 
+def _load_capture_prefs(home_dir: Optional[Path] = None) -> Dict[str, Any]:
+    if _cap_cfg is not None:
+        try:
+            return _cap_cfg.load_capture_settings(home=home_dir)
+        except Exception:
+            pass
+    h = home_dir or Path.home()
+    return {
+        "screenshots_dir": str(h / "Pictures" / "Screenshots"),
+        "recordings_dir": str(h / "Videos" / "Recordings"),
+        "save_mode": "review",
+        "open_studio_after_capture": True,
+        "copy_to_clipboard": True,
+        "auto_pin_desktop_canvas": False,
+        "auto_pin_desk_board": False,
+        "filename_prefix": "awnix",
+    }
+
+
 def save_and_register_capture(
     src_png: Path,
     home_dir: Optional[Path] = None,
     copy_clipboard: bool = True,
     register_cb: bool = True,
+    dest_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Save capture into ~/Pictures/Screenshots and ~/Screenshots, copy to wl-copy, and register with awnix-clipboard."""
+    """Save capture into configured screenshots_dir (default ~/Pictures/Screenshots + ~/Screenshots mirror), copy to wl-copy, and register with awnix-clipboard."""
     home = home_dir or Path.home()
+    prefs = _load_capture_prefs(home_dir=home)
+    prefix = str(prefs.get("filename_prefix") or "awnix").strip() or "awnix"
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-    name = f"awnix-{ts}.png"
-    pic_dir = home / "Pictures" / "Screenshots"
+    name = f"{prefix}-{ts}.png"
+
+    default_pic_dir = home / "Pictures" / "Screenshots"
+    if dest_dir is not None:
+        pic_dir = Path(dest_dir).expanduser()
+    else:
+        cfg_dir = str(prefs.get("screenshots_dir") or "").strip()
+        pic_dir = Path(os.path.expanduser(cfg_dir)) if cfg_dir else default_pic_dir
     scr_dir = home / "Screenshots"
     pic_dir.mkdir(parents=True, exist_ok=True)
-    scr_dir.mkdir(parents=True, exist_ok=True)
 
     pic_path = pic_dir / name
-    scr_path = scr_dir / name
+    n = 1
+    while pic_path.exists():
+        pic_path = pic_dir / f"{prefix}-{ts}-{n}.png"
+        n += 1
     data = src_png.read_bytes()
     pic_path.write_bytes(data)
-    scr_path.write_bytes(data)
+
+    scr_path = pic_path
+    if pic_dir.resolve() == default_pic_dir.resolve():
+        scr_dir.mkdir(parents=True, exist_ok=True)
+        scr_path = scr_dir / pic_path.name
+        scr_path.write_bytes(data)
 
     copied = _wl_copy_png(pic_path) if copy_clipboard else False
     registered = False
@@ -567,6 +623,95 @@ def save_and_register_capture(
         "screenshots_path": str(scr_path),
         "copied": copied,
         "clipboard_registered": registered,
+    }
+
+
+def finalize_capture_output(
+    src_png: Path,
+    *,
+    title: str = "Screenshot Captured",
+    force_annotate: bool = False,
+    force_pin_canvas: bool = False,
+    no_studio: bool = False,
+    home_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Post-capture final step honoring save_mode (review | prompt | auto) + Desktop Canvas / AitherBoard integration."""
+    home = home_dir or Path.home()
+    prefs = _load_capture_prefs(home_dir=home)
+    save_mode = str(prefs.get("save_mode") or "review").strip().lower()
+    if save_mode not in ("review", "prompt", "auto"):
+        save_mode = "review"
+    copy_clip = bool(prefs.get("copy_to_clipboard", True))
+
+    # Direct Pin-to-Canvas action: persist cleanly + pin live onto Desktop Canvas
+    if force_pin_canvas:
+        info = save_and_register_capture(src_png, home_dir=home, copy_clipboard=copy_clip)
+        saved_p = Path(info["pictures_path"])
+        pinned = None
+        if _cap_cfg is not None:
+            try:
+                pinned = _cap_cfg.pin_to_desktop_canvas(
+                    saved_p, title=saved_p.name, home=home, ensure_running=True
+                )
+            except Exception:
+                pinned = None
+        if prefs.get("auto_pin_desk_board") and _cap_cfg is not None:
+            try:
+                _cap_cfg.pin_to_aither_board(saved_p, title=saved_p.name, home=home)
+            except Exception:
+                pass
+        return {
+            "action": "pinned_canvas",
+            "path": saved_p,
+            "staged": False,
+            "save_mode": "auto",
+            "info": info,
+            "pinned": pinned,
+            "title": "Pinned to Desktop Canvas",
+        }
+
+    # Review / Prompt modes: stage into runtime dir, copy to clipboard immediately, and open Capture Studio!
+    if (save_mode in ("review", "prompt") or force_annotate) and not no_studio and _cap_cfg is not None and resolve_media_viewer_bin(home=home) is not None:
+        staged_p = _cap_cfg.stage_capture_file(
+            src_png,
+            prefix=str(prefs.get("filename_prefix") or "awnix"),
+            ext=".png",
+        )
+        copied = _wl_copy_png(staged_p) if copy_clip else False
+        return {
+            "action": "studio_review",
+            "path": staged_p,
+            "staged": True,
+            "save_mode": save_mode,
+            "prompt_save": save_mode == "prompt",
+            "annotate": True,
+            "copied": copied,
+            "title": title,
+        }
+
+    # Auto-save (or headless fallback): save straight to configured screenshots_dir
+    info = save_and_register_capture(src_png, home_dir=home, copy_clipboard=copy_clip)
+    saved_p = Path(info["pictures_path"])
+    if _cap_cfg is not None:
+        if prefs.get("auto_pin_desktop_canvas"):
+            try:
+                _cap_cfg.pin_to_desktop_canvas(saved_p, title=saved_p.name, home=home, ensure_running=True)
+            except Exception:
+                pass
+        if prefs.get("auto_pin_desk_board"):
+            try:
+                _cap_cfg.pin_to_aither_board(saved_p, title=saved_p.name, home=home)
+            except Exception:
+                pass
+    open_studio = bool(prefs.get("open_studio_after_capture", True)) and not no_studio and resolve_media_viewer_bin(home=home) is not None
+    return {
+        "action": "studio_auto" if open_studio else "notify_saved",
+        "path": saved_p,
+        "staged": False,
+        "save_mode": "auto",
+        "annotate": bool(force_annotate),
+        "info": info,
+        "title": title,
     }
 
 
@@ -701,15 +846,31 @@ def run_ocr(png_path: Path, allow_vision_fallback: bool = True) -> Dict[str, Any
     return {"ok": False, "text": "", "backend": backend}
 
 
-def launch_annotator(png_path: Path) -> str:
+def launch_annotator(
+    png_path: Path,
+    *,
+    staged: bool = False,
+    prompt_save: bool = False,
+) -> str:
+    """Launch built-in Aither Capture Studio Markup Canvas first, falling back to satty/swappy."""
     env = _hypr_env()
+    mv = resolve_media_viewer_bin()
+    if mv is not None:
+        launch_media_viewer(
+            png_path,
+            review=True,
+            staged=staged,
+            prompt_save=prompt_save,
+            annotate=True,
+        )
+        return "awnix-media-viewer"
     if shutil.which("satty"):
         subprocess.Popen(["satty", "-f", str(png_path)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         return "satty"
     if shutil.which("swappy"):
         subprocess.Popen(["swappy", "-f", str(png_path)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         return "swappy"
-    _notify("Annotator Missing", "Neither satty nor swappy is installed; image saved & copied.")
+    _notify("Annotator Missing", "Capture Studio / satty / swappy unavailable; image saved & copied.")
     return "none"
 
 
@@ -1361,12 +1522,22 @@ def _run_bar_overlay() -> int:
             if target_png is None:
                 _dismiss_overlay()
                 return
-            if action in ("region", "window", "screen"):
-                info = save_and_register_capture(target_png)
-                state["post_action"] = ("notify_saved", Path(info["pictures_path"]), "Screenshot Saved & Copied")
-            elif action == "annotate":
-                info = save_and_register_capture(target_png)
-                state["post_action"] = ("annotate", Path(info["pictures_path"]))
+            if action in ("region", "window", "screen", "annotate", "canvas"):
+                res = finalize_capture_output(
+                    target_png,
+                    title="Screenshot Captured",
+                    force_annotate=(action == "annotate"),
+                    force_pin_canvas=(action == "canvas"),
+                )
+                act = res["action"]
+                if act == "studio_review":
+                    state["post_action"] = ("studio_review", res["path"], bool(res.get("staged")), bool(res.get("prompt_save")), True)
+                elif act == "studio_auto":
+                    state["post_action"] = ("studio_auto", res["path"], bool(res.get("annotate")), res["title"])
+                elif act == "pinned_canvas":
+                    state["post_action"] = ("pinned_canvas", res["path"])
+                else:
+                    state["post_action"] = ("notify_saved", res["path"], "Screenshot Saved & Copied")
             elif action == "ocr":
                 save_and_register_capture(target_png, copy_clipboard=False)
                 state["post_action"] = ("ocr", target_png)
@@ -1379,6 +1550,10 @@ def _run_bar_overlay() -> int:
             if action == "screen":
                 _execute_action("screen", None)
                 return
+            if action == "delay3":
+                state["post_action"] = ("delay_screen", 3)
+                _dismiss_overlay()
+                return
             if action == "record":
                 state["post_action"] = ("record", state["rect"])
                 _dismiss_overlay()
@@ -1387,7 +1562,7 @@ def _run_bar_overlay() -> int:
                 state["post_action"] = ("gallery", None)
                 _dismiss_overlay()
                 return
-            if action in ("annotate", "ocr", "vision") and state["rect"] is not None:
+            if action in ("annotate", "canvas", "ocr", "vision") and state["rect"] is not None:
                 _execute_action(action, state["rect"])
                 return
             _set_tool(action)
@@ -1396,8 +1571,10 @@ def _run_bar_overlay() -> int:
             ("region", "Region"),
             ("window", "Window"),
             ("screen", "Screen"),
-            ("annotate", "Annotate"),
-            ("record", "Record"),
+            ("delay3", "⏱ 3s"),
+            ("annotate", "✎ Markup"),
+            ("canvas", "📌 Canvas"),
+            ("record", "⏺ Record"),
             ("ocr", "OCR"),
             ("vision", "Ask Aither"),
             ("color", "Color"),
@@ -1408,6 +1585,29 @@ def _run_bar_overlay() -> int:
             btn.connect("clicked", lambda _b, k=key: _on_pill_click(k))
             state["buttons"][key] = btn
             pill_bar.append(btn)
+
+        # Save-mode quick toggle right on the capture bar (Review Studio | Prompt Save | Auto-Save)
+        cur_sm = str(_load_capture_prefs().get("save_mode") or "review")
+        sm_order = ("review", "prompt", "auto")
+        sm_labels = {"review": "✦ Review", "prompt": "📁 Ask Save", "auto": "⚡ Auto"}
+        sm_btn = Gtk.Button(label=sm_labels.get(cur_sm, "✦ Review"))
+        sm_btn.add_css_class("cap-pill")
+        sm_btn.set_tooltip_text("Click to cycle post-capture behavior: Review Studio → Prompt Save → Auto-Save")
+        state["save_mode"] = cur_sm
+
+        def _cycle_save_mode(_b: Any) -> None:
+            cur = state.get("save_mode", "review")
+            nxt = sm_order[(sm_order.index(cur) + 1) % len(sm_order)] if cur in sm_order else "review"
+            state["save_mode"] = nxt
+            sm_btn.set_label(sm_labels[nxt])
+            if _cap_cfg is not None:
+                try:
+                    _cap_cfg.save_capture_settings({"save_mode": nxt})
+                except Exception:
+                    pass
+
+        sm_btn.connect("clicked", _cycle_save_mode)
+        pill_bar.append(sm_btn)
 
         cancel_b = Gtk.Button(label="Esc")
         cancel_b.add_css_class("cap-cancel")
@@ -1559,7 +1759,7 @@ def _run_bar_overlay() -> int:
             state["dragging"] = False
             rect_l = state["rect"]
             if rect_l and rect_l[2] >= 6 and rect_l[3] >= 6:
-                act = state["tool"] if state["tool"] in ("region", "annotate", "ocr", "vision") else "region"
+                act = state["tool"] if state["tool"] in ("region", "annotate", "canvas", "ocr", "vision") else "region"
                 _execute_action(act, rect_l)
 
         drag.connect("drag-begin", on_drag_begin)
@@ -1593,7 +1793,31 @@ def _run_bar_overlay() -> int:
     pa = state.get("post_action")
     if pa:
         kind = pa[0]
-        if kind == "notify_saved":
+        if kind == "studio_review":
+            time.sleep(0.08)
+            launch_media_viewer(pa[1], review=True, staged=pa[2], prompt_save=pa[3], annotate=pa[4])
+        elif kind == "studio_auto":
+            _notify_capture_saved(pa[1], pa[3])
+            time.sleep(0.08)
+            launch_media_viewer(pa[1], review=True, annotate=pa[2])
+        elif kind == "pinned_canvas":
+            _notify("Pinned to Desktop Canvas", f"{pa[1].name} pinned live — right-click card for Markup")
+        elif kind == "delay_screen":
+            secs = int(pa[1] or 3)
+            for rem in range(secs, 0, -1):
+                _notify(f"Screenshot in {rem}…", "Capturing focused screen after countdown")
+                time.sleep(1.0)
+            delayed_png = rt / "awnix-capture-delayed.png"
+            if capture_monitor_png(mon, delayed_png):
+                res = finalize_capture_output(delayed_png, title="Delayed Screen Capture")
+                if res["action"] == "studio_review":
+                    launch_media_viewer(res["path"], review=True, staged=True, prompt_save=bool(res.get("prompt_save")), annotate=True)
+                elif res["action"] == "studio_auto":
+                    _notify_capture_saved(res["path"], res["title"])
+                    launch_media_viewer(res["path"], review=True)
+                else:
+                    _notify_capture_saved(res["path"], res["title"])
+        elif kind == "notify_saved":
             _notify_capture_saved(pa[1], pa[2])
         elif kind == "annotate":
             time.sleep(0.08)
@@ -1763,26 +1987,39 @@ def main(argv: Sequence[str]) -> int:
         launched = launch_media_viewer(target, gallery=(target is None), tab="screenshots")
         return 0 if launched != "none" else 1
 
+    no_studio = "--no-studio" in argv
     mon = get_focused_monitor()
     rt = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
     tmp_png = rt / f"awnix-capture-{mode}.png"
 
+    def _finish_cli_capture(src_p: Path, title: str, *, force_annotate: bool = False) -> int:
+        res = finalize_capture_output(src_p, title=title, force_annotate=force_annotate, no_studio=no_studio)
+        if res["action"] == "studio_review":
+            launch_media_viewer(
+                res["path"],
+                review=True,
+                staged=True,
+                prompt_save=bool(res.get("prompt_save")),
+                annotate=True,
+            )
+        elif res["action"] == "studio_auto":
+            _notify_capture_saved(res["path"], title)
+            launch_media_viewer(res["path"], review=True, annotate=bool(res.get("annotate")))
+        else:
+            _notify_capture_saved(res["path"], title)
+        print(str(res["path"]))
+        return 0
+
     if mode == "screen":
         if not capture_monitor_png(mon, tmp_png):
             return 1
-        info = save_and_register_capture(tmp_png)
-        _notify_capture_saved(Path(info["pictures_path"]), "Screen Captured")
-        print(info["pictures_path"])
-        return 0
+        return _finish_cli_capture(tmp_png, "Screen Captured")
 
     if mode == "region":
         out = _capture_region_png(mon, tmp_png)
         if out is None:
             return 1
-        info = save_and_register_capture(out)
-        _notify_capture_saved(Path(info["pictures_path"]), "Region Captured")
-        print(info["pictures_path"])
-        return 0
+        return _finish_cli_capture(out, "Region Captured")
 
     if mode == "window":
         wins = get_monitor_windows(mon)
@@ -1811,10 +2048,7 @@ def main(argv: Sequence[str]) -> int:
             )
         else:
             tmp_png.write_bytes(full_tmp.read_bytes())
-        info = save_and_register_capture(tmp_png)
-        _notify_capture_saved(Path(info["pictures_path"]), "Window Captured")
-        print(info["pictures_path"])
-        return 0
+        return _finish_cli_capture(tmp_png, "Window Captured")
 
     if mode == "annotate":
         out = _capture_region_png(mon, tmp_png)
@@ -1822,11 +2056,7 @@ def main(argv: Sequence[str]) -> int:
             if not capture_monitor_png(mon, tmp_png):
                 return 1
             out = tmp_png
-        info = save_and_register_capture(out)
-        saved_p = Path(info["pictures_path"])
-        launch_annotator(saved_p)
-        print(str(saved_p))
-        return 0
+        return _finish_cli_capture(out, "Markup Capture", force_annotate=True)
 
     if mode == "ocr":
         out = _capture_region_png(mon, tmp_png)
