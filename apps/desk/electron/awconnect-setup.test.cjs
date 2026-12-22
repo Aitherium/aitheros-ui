@@ -43,10 +43,10 @@ test("status lines for every state", () => {
   assert.match(aw.statusLine({ state: "installed", hits: [hit()] }), /installed 3\.8\.0 \(Google Chrome \/ Default\)/);
   assert.match(aw.statusLine({ state: "stale", hits: [hit({ stale: true })], latest: { version: "3.9.0" } }), /stale 3\.8\.0.*3\.9\.0 ready/);
   assert.match(aw.statusLine({ state: "disabled", hits: [hit({ enabled: false })] }), /disabled/);
-  assert.equal(aw.statusLine({ state: "not_installed", hits: [] }), "Awconnect: not installed");
-  assert.equal(aw.setupLabel({ state: "not_installed" }), "Set up Awconnect…");
-  assert.equal(aw.setupLabel(null), "Set up Awconnect…");
-  assert.equal(aw.setupLabel({ state: "stale" }), "Update Awconnect…");
+  assert.equal(aw.statusLine({ state: "not_installed", hits: [] }), "awcopilot: not installed");
+  assert.equal(aw.setupLabel({ state: "not_installed" }), "Set up awcopilot…");
+  assert.equal(aw.setupLabel(null), "Set up awcopilot…");
+  assert.equal(aw.setupLabel({ state: "stale" }), "Update awcopilot…");
   assert.deepEqual(aw.awconnectTrayItems(null), []);
   assert.equal(aw.awconnectTrayItems({ state: "not_installed", hits: [] })[0].enabled, false);
 });

@@ -5377,6 +5377,42 @@ def _sync_desktop_surface_transition(
         )
 
 
+def _raise_zen_outer_shell_if_empty(*, port: int = 47931, timeout: float = 0.6) -> bool:
+    """In Zen Mode, if the active Hyprland workspace has no user app windows, raise AitherDesk/AitherBrowser
+    as the unified Zen outer shell (fail-soft; never steals focus when another app is already open)."""
+    try:
+        if not shutil.which("hyprctl"):
+            return False
+        aw_raw = subprocess.run(["hyprctl", "activeworkspace", "-j"], capture_output=True, text=True, timeout=1.0, check=False).stdout
+        aw_id = int((json.loads(aw_raw or "{}").get("id")) or 0)
+        if aw_id < 1:
+            return False
+        cl_raw = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True, timeout=1.0, check=False).stdout
+        for c in json.loads(cl_raw or "[]"):
+            if not isinstance(c, dict) or c.get("mapped") is False:
+                continue
+            ws_id = int(((c.get("workspace") or {}).get("id")) or 0)
+            if ws_id != aw_id:
+                continue
+            cls = str(c.get("class") or "").lower()
+            title = str(c.get("title") or "")
+            if "local-handoff" in cls or title.startswith("Aither taskbar"):
+                continue
+            return False  # workspace already has a real window; do not steal focus
+        import urllib.request
+        payload = json.dumps({"id": "browser.open"}).encode("utf-8")
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{int(port)}/commands/run",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return 200 <= int(getattr(resp, "status", 200)) < 300
+    except Exception:
+        return False
+
+
 def _sync_awdesk_browser_rails(shell_mode: str, *, port: int = 47931, timeout: float = 0.6) -> bool:
     """Tell awdesk AitherBrowser which OS shell mode is active ('zen' vs 'command').
 
@@ -5521,8 +5557,9 @@ def apply_layout_command(
                 apply_monitor_reserved(False, hotbar_reserves_native=False, bottom_dock_active=True)
                 if is_real_home:
                     apply_overlay_command("taskbar-on", cfg_path=cfg_path, home=eff_home, live=True)
+                    _raise_zen_outer_shell_if_empty()
                 if shutil.which("notify-send"):
-                    subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "2000", "-h", "string:x-canonical-private-synchronous:layout-theme", "✦ Zen Mode Active", "Clean bar + AitherOS Taskbar · Super+Shift+A to return"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "2000", "-h", "string:x-canonical-private-synchronous:layout-theme", "✦ Zen Outer Shell Active", "AitherDesk + AitherBrowser + awcopilot · Super+Shift+A for Command"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             else:
                 _close_embed_taskbar_windows()
                 apply_monitor_reserved(True, hotbar_reserves_native=False, bottom_dock_active=False)
