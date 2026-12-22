@@ -35,6 +35,15 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+for _wm_dir in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
+    _wm_s = str(_wm_dir)
+    if _wm_dir.is_dir() and _wm_s not in sys.path:
+        sys.path.insert(0, _wm_s)
+try:
+    import awnix_wm as _awnix_wm
+except Exception:
+    _awnix_wm = None
+
 RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
 CONTROL_SOCK = RUNTIME_DIR / "awnix-window-fx.sock"
 
@@ -338,6 +347,20 @@ class WindowBox:
     workspace_name: str = ""
 
 
+def _is_ignored_fx_client(client: Dict[str, Any]) -> bool:
+    cls = str(client.get("class") or client.get("initialClass") or "")
+    title = str(client.get("title") or client.get("initialTitle") or "")
+    if cls in IGNORED_CLASSES or title in IGNORED_TITLES:
+        return True
+    if _awnix_wm is not None:
+        info = _awnix_wm.classify_window(client)
+        # Keep animated sidepanels (e.g. awcopilot special:awnix-right) eligible for BAMF FX,
+        # while ignoring protected OS chrome, HUDs, and portal/modal overlays.
+        if info.get("role") in ("chrome", "modal", "hud"):
+            return True
+    return False
+
+
 class WindowGeometryCache:
     """Live address -> WindowBox cache so `closewindow` / `movewindowv2` know exact rects."""
 
@@ -352,7 +375,7 @@ class WindowGeometryCache:
                 continue
             cls = str(c.get("class") or c.get("initialClass") or "")
             title = str(c.get("title") or c.get("initialTitle") or "")
-            if cls in IGNORED_CLASSES or title in IGNORED_TITLES:
+            if _is_ignored_fx_client(c):
                 continue
             at = c.get("at") or [0, 0]
             size = c.get("size") or [0, 0]
@@ -865,6 +888,8 @@ def parse_burst_spec(spec: str) -> Tuple[float, float, float, float, str, str]:
 
 
 def _hypr_clients() -> List[Dict[str, Any]]:
+    if _awnix_wm is not None:
+        return _awnix_wm.list_clients()
     try:
         out = subprocess.check_output(
             ["hyprctl", "clients", "-j"],
@@ -1407,16 +1432,27 @@ def _run_daemon() -> int:
                                 if box is not None:
                                     is_hidden_special = (
                                         box.workspace_id < 0
-                                        or box.workspace_name.startswith("special:")
+                                        or (
+                                            _awnix_wm.is_special_workspace(box.workspace_name)
+                                            if _awnix_wm is not None
+                                            else box.workspace_name.startswith("special:")
+                                        )
                                     ) and box.workspace_name != "special:awnix-right"
                                     if box.workspace_name in ("special:hotbar", "special:minimized") or box.workspace_name.startswith("special:stage-"):
-                                        _ws_strip = Path.home() / ".local/bin/awnix-window-strip"
-                                        if _ws_strip.is_file():
-                                            subprocess.Popen(
-                                                [str(_ws_strip), "release-home", box.address],
-                                                stdout=subprocess.DEVNULL,
-                                                stderr=subprocess.DEVNULL,
-                                            )
+                                        if _awnix_wm is not None:
+                                            threading.Thread(
+                                                target=_awnix_wm.release_minimized_home,
+                                                args=(box.address,),
+                                                daemon=True,
+                                            ).start()
+                                        else:
+                                            _ws_strip = Path.home() / ".local/bin/awnix-window-strip"
+                                            if _ws_strip.is_file():
+                                                subprocess.Popen(
+                                                    [str(_ws_strip), "release-home", box.address],
+                                                    stdout=subprocess.DEVNULL,
+                                                    stderr=subprocess.DEVNULL,
+                                                )
                                     if (
                                         not is_hidden_special
                                         and box.cls not in IGNORED_CLASSES
@@ -1430,6 +1466,13 @@ def _run_daemon() -> int:
                                 ws_name = parts[2] if len(parts) > 2 else ""
 
                                 def _bg_record_home(a: str, wid: int, c: str, t: str) -> None:
+                                    if _awnix_wm is not None:
+                                        threading.Thread(
+                                            target=_awnix_wm.record_minimized_home,
+                                            args=(a, wid, c, t),
+                                            daemon=True,
+                                        ).start()
+                                        return
                                     _ws_strip = Path.home() / ".local/bin/awnix-window-strip"
                                     if _ws_strip.is_file():
                                         subprocess.Popen(
@@ -1439,6 +1482,13 @@ def _run_daemon() -> int:
                                         )
 
                                 def _bg_release_home(a: str) -> None:
+                                    if _awnix_wm is not None:
+                                        threading.Thread(
+                                            target=_awnix_wm.release_minimized_home,
+                                            args=(a,),
+                                            daemon=True,
+                                        ).start()
+                                        return
                                     _ws_strip = Path.home() / ".local/bin/awnix-window-strip"
                                     if _ws_strip.is_file():
                                         subprocess.Popen(

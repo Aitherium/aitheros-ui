@@ -36,6 +36,15 @@ RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()
 AWDESK_BRIDGE_PORT = 47931
 REAL_OVERLAY_URL = "https://aitherium.com/os/?mode=overlay"
 
+for _wm_dir in (SCRIPT_DIR, Path.home() / ".local" / "bin"):
+    _wm_s = str(_wm_dir)
+    if _wm_dir.is_dir() and _wm_s not in sys.path:
+        sys.path.insert(0, _wm_s)
+try:
+    import awnix_wm as _awnix_wm
+except Exception:
+    _awnix_wm = None
+
 _SHELL_PALETTE_DEFAULTS: Dict[str, Dict[str, str]] = {
     "aitheros": {
         "preset": "aitherium-obsidian",
@@ -311,18 +320,22 @@ def query_web_overlay_status(port: int = AWDESK_BRIDGE_PORT, timeout: float = 0.
 
 def list_web_overlay_window_addresses() -> List[str]:
     """Return Hyprland window addresses of any open Electron `aitherium.com/os/?mode=overlay` windows."""
-    if not shutil.which("hyprctl"):
+    if not shutil.which("hyprctl") and _awnix_wm is None:
         return []
     try:
-        raw = subprocess.check_output(
-            ["hyprctl", "clients", "-j"],
-            env=_hypr_env(),
-            text=True,
-            stderr=subprocess.DEVNULL,
-            timeout=0.8,
-        )
+        if _awnix_wm is not None:
+            clients = _awnix_wm.list_clients()
+        else:
+            raw = subprocess.check_output(
+                ["hyprctl", "clients", "-j"],
+                env=_hypr_env(),
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=0.8,
+            )
+            clients = json.loads(raw or "[]")
         addrs: List[str] = []
-        for cl in json.loads(raw or "[]"):
+        for cl in clients:
             if isinstance(cl, dict) and cl.get("mapped") and _is_real_web_overlay_window(cl):
                 addr = str(cl.get("address") or "").strip()
                 if addr.startswith("0x"):
@@ -343,17 +356,12 @@ def is_web_overlay_visible(status: Optional[Dict[str, Any]] = None) -> bool:
 def hide_web_overlay_windows() -> int:
     """Cleanly hide/close any visible Electron `aitherium.com/os/?mode=overlay` window on Hyprland."""
     addrs = list_web_overlay_window_addresses()
-    if not addrs or not shutil.which("hyprctl"):
+    if not addrs or _awnix_wm is None:
         return 0
-    env = _hypr_env()
     for addr in addrs:
-        subprocess.run(
-            ["hyprctl", "dispatch", "closewindow", f"address:{addr}"],
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
+        # Overlay windows carry class `aitherium.com__os` (classified as panel),
+        # so awnix-os-overlay explicitly authorizes closing its own owned overlay surface.
+        _awnix_wm.close_window(addr, force_allow_chrome=True)
     return len(addrs)
 
 
@@ -369,7 +377,11 @@ def is_taskbar_running() -> bool:
     """True when the real `awcopilot` `/embed/taskbar` bottom dock (`awnix-shell-mode --bottom-dock`) is active."""
     if _proc_pids(r"awnix-shell-mode --bottom-dock"):
         return True
-    if shutil.which("hyprctl"):
+    if _awnix_wm is not None:
+        for cl in _awnix_wm.list_clients():
+            if isinstance(cl, dict) and "embed_taskbar" in str(cl.get("class") or "").lower():
+                return True
+    elif shutil.which("hyprctl"):
         try:
             raw = subprocess.check_output(
                 ["hyprctl", "clients", "-j"],

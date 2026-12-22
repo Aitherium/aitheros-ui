@@ -51,6 +51,15 @@ import wave
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+for _wm_dir in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
+    _wm_s = str(_wm_dir)
+    if _wm_dir.is_dir() and _wm_s not in sys.path:
+        sys.path.insert(0, _wm_s)
+try:
+    import awnix_wm as _awnix_wm
+except Exception:
+    _awnix_wm = None
+
 RT_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
 PID_FILE = RT_DIR / "awnix-dictate.pid"
 STATE_FILE = RT_DIR / "awnix-dictate.state.json"
@@ -228,6 +237,16 @@ def _hyprctl(*args: str, timeout: float = 1.5) -> str:
         )
     except Exception:
         return ""
+
+
+def _focus_target_window(target_addr: str) -> None:
+    clean = str(target_addr or "").strip()
+    if not clean:
+        return
+    if _awnix_wm is not None:
+        _awnix_wm.focus_or_raise(clean)
+        return
+    _hyprctl("dispatch", "focuswindow", f"address:{clean}", timeout=1.0)
 
 
 def _signal_waybar() -> None:
@@ -497,7 +516,7 @@ def _inject_text(text: str, target_addr: str = "", target_class: str = "") -> No
         return
 
     if target_addr:
-        _hyprctl("dispatch", "focuswindow", f"address:{target_addr}", timeout=1.0)
+        _focus_target_window(target_addr)
     time.sleep(0.08)
 
     is_term = any(k in (target_class or "").lower() for k in TERM_CLASSES)
@@ -832,7 +851,7 @@ def _read_focused_field(target_addr: str) -> str:
     """Copy the current text field non-destructively so voice-edit commands can modify it."""
     env = _hypr_env()
     if target_addr:
-        _hyprctl("dispatch", "focuswindow", f"address:{target_addr}")
+        _focus_target_window(target_addr)
         time.sleep(0.04)
     _send_shortcut("CTRL", "a", target_addr)
     time.sleep(0.05)

@@ -47,10 +47,13 @@ def _aither_home() -> Path:
     cand = Path.home() / ".aither"
     if cand.exists():
         return cand
-    # WSL2 fallback when running under root inspecting Windows user home
-    win_cand = Path("/var/mnt/c/Users/wzns/.aither")
-    if win_cand.exists():
-        return win_cand
+    # WSL2 / dual-boot Windows home fallback when running under root inspecting Windows user home
+    user_name = os.environ.get("SUDO_USER") or os.environ.get("USER") or Path.home().name
+    if user_name:
+        for win_root in (Path("/var/mnt/c/Users"), Path("/mnt/c/Users")):
+            win_cand = win_root / user_name / ".aither"
+            if win_cand.exists():
+                return win_cand
     return cand
 
 

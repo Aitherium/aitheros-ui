@@ -56,6 +56,15 @@ VR_LIB = str(Path.home() / ".local/lib/awnix-voice-room")
 if os.path.isdir(VR_LIB) and VR_LIB not in sys.path:
     sys.path.insert(0, VR_LIB)
 
+for _wm_dir in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
+    _wm_s = str(_wm_dir)
+    if _wm_dir.is_dir() and _wm_s not in sys.path:
+        sys.path.insert(0, _wm_s)
+try:
+    import awnix_wm as _awnix_wm
+except Exception:
+    _awnix_wm = None
+
 try:
     from voice_room import a2a_mesh as _a2a_mesh  # type: ignore[import-not-found]
     from voice_room import cognitive_console as _cog  # type: ignore[import-not-found]
@@ -336,6 +345,8 @@ def _hypr_env() -> Dict[str, str]:
 
 
 def hypr_json(cmd: List[str]) -> Any:
+    if _awnix_wm is not None:
+        return _awnix_wm.hypr_json(cmd)
     try:
         out = subprocess.check_output(["hyprctl", *cmd, "-j"], env=_hypr_env(), text=True, stderr=subprocess.DEVNULL, timeout=1.2)
         return json.loads(out)
@@ -10126,25 +10137,33 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if p in ("/api/win/drag_start", "/api/win/drag_move", "/api/win/fullscreen"):
-            env = _hypr_env()
+            env = _awnix_wm.hypr_env() if _awnix_wm is not None else _hypr_env()
             try:
+                if _awnix_wm is None:
+                    self._json(503, {"ok": False, "error": "awnix_wm unavailable"})
+                    return
                 if p == "/api/win/fullscreen":
-                    subprocess.run(["hyprctl", "dispatch", "fullscreen", "1"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=0.6)
+                    _awnix_wm.hypr_dispatch("fullscreen", "1")
                 elif p == "/api/win/drag_start":
                     aw = hypr_json(["activewindow"]) or {}
                     addr = str(aw.get("address") or "")
                     at = aw.get("at") or [0, 0]
-                    cp = subprocess.check_output(["hyprctl", "cursorpos"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=0.5).strip()
+                    cp = (_awnix_wm.hypr_socket("cursorpos", timeout=0.5) or "").strip()
+                    if not cp:
+                        cp = subprocess.check_output(["hyprctl", "cursorpos"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=0.5).strip()
                     cx, cy = [int(v.strip()) for v in cp.split(",", 1)]
                     if addr and not aw.get("floating"):
-                        subprocess.run(["hyprctl", "dispatch", "setfloating", f"address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=0.6)
+                        if not _awnix_wm.is_special_workspace(aw) and _awnix_wm.classify_window(aw).get("manageable"):
+                            _awnix_wm.hypr_dispatch("setfloating", f"address:{addr}")
                     _MC_WIN_DRAG.update({"addr": addr, "ox": int(at[0]), "oy": int(at[1]), "cx": cx, "cy": cy})
                 elif p == "/api/win/drag_move" and _MC_WIN_DRAG.get("addr"):
-                    cp = subprocess.check_output(["hyprctl", "cursorpos"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=0.5).strip()
+                    cp = (_awnix_wm.hypr_socket("cursorpos", timeout=0.5) or "").strip()
+                    if not cp:
+                        cp = subprocess.check_output(["hyprctl", "cursorpos"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=0.5).strip()
                     cx, cy = [int(v.strip()) for v in cp.split(",", 1)]
                     nx = _MC_WIN_DRAG["ox"] + (cx - _MC_WIN_DRAG["cx"])
                     ny = max(30, _MC_WIN_DRAG["oy"] + (cy - _MC_WIN_DRAG["cy"]))
-                    subprocess.run(["hyprctl", "dispatch", "movewindowpixel", "exact", str(nx), f"{ny},address:{_MC_WIN_DRAG['addr']}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=0.5)
+                    _awnix_wm.hypr_dispatch("movewindowpixel", f"exact {nx} {ny},address:{_MC_WIN_DRAG['addr']}")
                 self._json(200, {"ok": True})
             except Exception as exc:
                 self._json(500, {"ok": False, "error": str(exc)})
@@ -10414,10 +10433,16 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
 
         if p == "/api/decisions/close":
             try:
-                subprocess.run(
-                    ["hyprctl", "dispatch", "closewindow", r"class:^chrome-127\.0\.0\.1__decisions-Default$"],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5, check=False,
-                )
+                if _awnix_wm is not None:
+                    closed_any = False
+                    for c in _awnix_wm.list_clients():
+                        if str(c.get("class") or "").strip().lower() == "chrome-127.0.0.1__decisions-default":
+                            addr = str(c.get("address") or "").strip()
+                            if addr:
+                                _awnix_wm.close_window(addr, client=c)
+                                closed_any = True
+                    if not closed_any:
+                        _awnix_wm.hypr_dispatch("closewindow", r"class:^chrome-127\.0\.0\.1__decisions-Default$")
             except OSError:
                 pass
             self._json(200, {"ok": True})
@@ -10623,15 +10648,23 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             addr = str(data.get("addr") or "")
             if act == "focus" and addr:
                 ws = int(data.get("ws") or 0)
-                if ws > 0:
-                    _spawn(["hyprctl", "--batch", f"dispatch workspace {ws} ; dispatch focuswindow address:{addr} ; dispatch alterzorder top,address:{addr}"])
+                if _awnix_wm is not None:
+                    threading.Thread(
+                        target=_awnix_wm.focus_or_raise,
+                        args=(addr,),
+                        kwargs={"move_to_active_ws": (ws <= 0), "switch_to_window_ws": (ws > 0)},
+                        daemon=True,
+                    ).start()
+                    self._json(200, {"ok": True})
                 else:
-                    _spawn([_mc_lbin("awnix-mmo-hotbar"), "recall"])
-                self._json(200, {"ok": True})
+                    self._json(503, {"ok": False, "error": "awnix_wm unavailable"})
                 return
             if act == "close" and addr:
-                _spawn(["hyprctl", "dispatch", "closewindow", f"address:{addr}"])
-                self._json(200, {"ok": True})
+                if _awnix_wm is not None:
+                    res = _awnix_wm.close_window(addr)
+                    self._json(200 if res.get("closed") else 403, res)
+                    return
+                self._json(503, {"ok": False, "error": "awnix_wm unavailable"})
                 return
             if act == "launch":
                 url = str(data.get("url") or "")

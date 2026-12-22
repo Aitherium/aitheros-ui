@@ -22,6 +22,15 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+for _wm_dir in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
+    _wm_s = str(_wm_dir)
+    if _wm_dir.is_dir() and _wm_s not in sys.path:
+        sys.path.insert(0, _wm_s)
+try:
+    import awnix_wm as _awnix_wm
+except Exception:
+    _awnix_wm = None
+
 TERMINAL_CLASSES = frozenset({
     "foot",
     "footclient",
@@ -114,6 +123,9 @@ def should_toggle_group(win: Optional[Dict[str, Any]]) -> bool:
 
 
 def _hypr_activewindow() -> Dict[str, Any]:
+    if _awnix_wm is not None:
+        data = _awnix_wm.hypr_json(["activewindow"])
+        return data if isinstance(data, dict) else {}
     try:
         raw = subprocess.check_output(["hyprctl", "activewindow", "-j"], text=True, timeout=2.0)
         data = json.loads(raw or "{}")
@@ -123,6 +135,8 @@ def _hypr_activewindow() -> Dict[str, Any]:
 
 
 def _hypr_clients() -> List[Dict[str, Any]]:
+    if _awnix_wm is not None:
+        return _awnix_wm.list_clients()
     try:
         raw = subprocess.check_output(["hyprctl", "clients", "-j"], text=True, timeout=2.0)
         data = json.loads(raw or "[]")
@@ -132,6 +146,10 @@ def _hypr_clients() -> List[Dict[str, Any]]:
 
 
 def _hypr_activeworkspace_id() -> int:
+    if _awnix_wm is not None:
+        data = _awnix_wm.hypr_json(["activeworkspace"])
+        if isinstance(data, dict):
+            return int(data.get("id") or 1)
     try:
         raw = subprocess.check_output(["hyprctl", "activeworkspace", "-j"], text=True, timeout=2.0)
         data = json.loads(raw or "{}")
@@ -160,6 +178,11 @@ def open_new_tab(*, force_awsh: bool = False, split: bool = False, dry_run: bool
         }))
         return 0
 
+    if _awnix_wm is not None:
+        if need_group:
+            _awnix_wm.hypr_batch(["dispatch togglegroup", "dispatch lockactivegroup lock"])
+        _awnix_wm.hypr_dispatch("exec", exec_cmd)
+        return 0
     if not shutil.which("hyprctl"):
         return 1
     if need_group:
@@ -178,35 +201,29 @@ def adopt_existing_terminals(*, dry_run: bool = False) -> int:
     orig_win = _hypr_activewindow()
     orig_addr = str(orig_win.get("address") or "")
     orig_ws = _hypr_activeworkspace_id()
+    all_clients = _hypr_clients()
     targets = [
         c
-        for c in _hypr_clients()
+        for c in all_clients
         if is_terminal_window(c)
         and should_toggle_group(c)
         and int((c.get("workspace") or {}).get("id") or 0) > 0
+        and (_awnix_wm is None or (not _awnix_wm.is_special_workspace(c) and _awnix_wm.classify_window(c)["manageable"]))
         and c.get("address")
     ]
     if dry_run:
         print(json.dumps({"adopted": [c["address"] for c in targets]}))
         return 0
-    if not targets or not shutil.which("hyprctl"):
+    if not targets or _awnix_wm is None:
         return 0
-    cmds: List[str] = []
     for c in targets:
         addr = str(c["address"])
-        cmds.append(f"dispatch focuswindow address:{addr}")
-        cmds.append("dispatch togglegroup")
-        cmds.append("dispatch lockactivegroup lock")
+        _awnix_wm.focus_or_raise(addr, clients=all_clients, active_ws=orig_ws)
+        _awnix_wm.hypr_batch(["dispatch togglegroup", "dispatch lockactivegroup lock"])
     if orig_addr:
-        cmds.append(f"dispatch focuswindow address:{orig_addr}")
+        _awnix_wm.focus_or_raise(orig_addr, clients=all_clients, active_ws=orig_ws)
     elif orig_ws > 0:
-        cmds.append(f"dispatch workspace {orig_ws}")
-    subprocess.run(
-        ["hyprctl", "--batch", ";".join(cmds)],
-        check=False,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+        _awnix_wm.hypr_dispatch("workspace", str(orig_ws))
     return 0
 
 

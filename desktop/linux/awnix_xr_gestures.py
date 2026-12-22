@@ -25,6 +25,7 @@ import math
 import os
 import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -32,13 +33,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
-try:
-    from awnix_xr_input import HyprBridge, InputInjector, hypr_env, runtime_dir
-except ImportError:
-    import sys
+for _wm_dir in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
+    _wm_s = str(_wm_dir)
+    if _wm_dir.is_dir() and _wm_s not in sys.path:
+        sys.path.insert(0, _wm_s)
 
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from awnix_xr_input import HyprBridge, InputInjector, hypr_env, runtime_dir
+from awnix_xr_input import HyprBridge, InputInjector, hypr_env, runtime_dir
+
+try:
+    import awnix_wm as _awnix_wm
+except Exception:
+    _awnix_wm = None
 
 
 CFG_DIR = Path.home() / ".config" / "awnix"
@@ -717,6 +722,12 @@ class SpatialWindowSession:
         addr = str(aw.get("address") or "")
         if not addr:
             return {"ok": False, "error": "no active window"}
+        if _awnix_wm is not None:
+            if _awnix_wm.is_special_workspace(aw):
+                return {"ok": False, "error": "window_in_special_workspace"}
+            info = _awnix_wm.classify_window(aw)
+            if not info.get("manageable"):
+                return {"ok": False, "error": f"protected_{info['role']}"}
         at = aw.get("at") or [0, 0]
         sz = aw.get("size") or [0, 0]
         if int(sz[0]) < 80 or int(sz[1]) < 60:
@@ -791,10 +802,13 @@ class SpatialWindowSession:
             self.mode = ""
             self.addr = ""
         if addr:
-            self.hypr.batch([
-                f"dispatch alterzorder top,address:{addr}",
-                f"dispatch focuswindow address:{addr}",
-            ])
+            if _awnix_wm is not None:
+                _awnix_wm.focus_or_raise(addr, clients=[], _hypr_batch_fn=self.hypr.batch)
+            else:
+                self.hypr.batch([
+                    f"dispatch alterzorder top,address:{addr}",
+                    f"dispatch focuswindow address:{addr}",
+                ])
         return {"ok": True, "ended": prev or "none"}
 
 
@@ -1021,10 +1035,23 @@ class SpatialGestureBus:
             return self._record(action, {"ok": True, "dry_run": True} if self.dry_run else {"ok": self.hypr.dispatch("fullscreen", "1")})
 
         if action == "window.minimize":
+            if not self.dry_run and _awnix_wm is not None:
+                aw = self.hypr.active_window()
+                if aw and not _awnix_wm.classify_window(aw).get("minimizable"):
+                    return self._record(action, {"ok": False, "error": "not_minimizable"})
             return self._record(action, self._spawn(f"{_bin_path('awnix-mmo-hotbar')} send-active"))
 
         if action == "window.close":
-            return self._record(action, {"ok": True, "dry_run": True} if self.dry_run else {"ok": self.hypr.dispatch("killactive")})
+            if self.dry_run:
+                return self._record(action, {"ok": True, "dry_run": True})
+            if _awnix_wm is not None:
+                aw = self.hypr.active_window()
+                addr = str(aw.get("address") or "").strip()
+                if not addr:
+                    return self._record(action, {"ok": False, "error": "no active window"})
+                res = _awnix_wm.close_window(addr, client=aw, _hypr_batch_fn=self.hypr.batch)
+                return self._record(action, res)
+            return self._record(action, {"ok": self.hypr.dispatch("killactive")})
 
         if action == "window.pip":
             if self.dry_run:
@@ -1061,7 +1088,13 @@ class SpatialGestureBus:
             return self._record(action, {"ok": True, "dry_run": True, "workspace": ws} if self.dry_run else {"ok": self.hypr.dispatch("workspace", ws), "workspace": ws})
         if action in ("workspace.carry_left", "workspace.carry_right"):
             target = "r-1" if action.endswith("left") else "r+1"
-            return self._record(action, {"ok": True, "dry_run": True} if self.dry_run else {"ok": self.hypr.dispatch("movetoworkspace", target)})
+            if self.dry_run:
+                return self._record(action, {"ok": True, "dry_run": True})
+            if _awnix_wm is not None:
+                aw = self.hypr.active_window()
+                if aw and (_awnix_wm.is_special_workspace(aw) or not _awnix_wm.classify_window(aw).get("manageable")):
+                    return self._record(action, {"ok": False, "error": "window_not_movable"})
+            return self._record(action, {"ok": self.hypr.dispatch("movetoworkspace", target)})
         if action == "workspace.scrubber_open":
             if self._scrubber_ipc({"cmd": "open"}):
                 return self._record(action, {"ok": True, "via": "scrubber_ipc"})

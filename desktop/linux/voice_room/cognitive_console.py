@@ -18,11 +18,21 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
+
+for _wm_dir in (Path(__file__).resolve().parent.parent, Path.home() / ".local" / "bin"):
+    _wm_s = str(_wm_dir)
+    if _wm_dir.is_dir() and _wm_s not in sys.path:
+        sys.path.insert(0, _wm_s)
+try:
+    import awnix_wm as _awnix_wm
+except Exception:
+    _awnix_wm = None
 
 
 SKILL_USAGE_FILE = Path.home() / ".local/state/awnix/skill-usage.json"
@@ -104,6 +114,8 @@ def resolve_real_model_name() -> str:
 
 
 def _hypr_env() -> Dict[str, str]:
+    if _awnix_wm is not None:
+        return _awnix_wm.hypr_env()
     env = dict(os.environ)
     rt = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
     env["XDG_RUNTIME_DIR"] = rt
@@ -116,6 +128,8 @@ def _hypr_env() -> Dict[str, str]:
 
 
 def _hypr_json(args: List[str]) -> Any:
+    if _awnix_wm is not None:
+        return _awnix_wm.hypr_json(args)
     try:
         out = subprocess.check_output(["hyprctl", *args, "-j"], env=_hypr_env(), text=True, stderr=subprocess.DEVNULL, timeout=1.2)
         return json.loads(out)
@@ -762,14 +776,23 @@ def run_task_action(payload: Dict[str, Any]) -> Dict[str, Any]:
         addr = str(payload.get("address") or "")
         if not addr.startswith("0x"):
             return {"ok": False, "error": "Invalid address"}
-        subprocess.Popen(["hyprctl", "dispatch", "focuswindow", f"address:{addr}"], env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return {"ok": True, "msg": f"Focused {addr}"}
+        if _awnix_wm is not None:
+            res = _awnix_wm.focus_or_raise(addr, switch_to_window_ws=True)
+            return {"ok": bool(res.get("ok")), "msg": f"Focused {addr}"}
+        return {"ok": False, "error": "awnix_wm unavailable"}
     if act == "close":
         addr = str(payload.get("address") or "")
         if not addr.startswith("0x"):
             return {"ok": False, "error": "Invalid address"}
-        subprocess.Popen(["hyprctl", "dispatch", "closewindow", f"address:{addr}"], env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return {"ok": True, "msg": f"Closed {addr}"}
+        if _awnix_wm is not None:
+            res = _awnix_wm.close_window(addr)
+            if not res.get("closed"):
+                return {
+                    "ok": False,
+                    "error": f"Refused to close protected {res.get('role', 'chrome')} window ({addr})",
+                }
+            return {"ok": True, "msg": f"Closed {addr}"}
+        return {"ok": False, "error": "awnix_wm unavailable"}
     if act == "restart_unit":
         unit = str(payload.get("unit") or "").strip()
         if unit not in SAFE_RESTART_UNITS:

@@ -31,6 +31,15 @@ except ImportError:  # pragma: no cover - Python <3.11 fallback
     except ImportError:
         tomllib = None  # type: ignore
 
+for _wm_dir in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
+    _wm_s = str(_wm_dir)
+    if _wm_dir.is_dir() and _wm_s not in sys.path:
+        sys.path.insert(0, _wm_s)
+try:
+    import awnix_wm as _awnix_wm
+except Exception:
+    _awnix_wm = None
+
 
 PLANES: Tuple[str, ...] = (
     "Window & Workspaces",
@@ -661,6 +670,9 @@ def resolve_bindings(
 
 
 def fetch_live_binds() -> List[Dict[str, Any]]:
+    if _awnix_wm is not None:
+        data = _awnix_wm.hypr_json(["binds"])
+        return data if isinstance(data, list) else []
     try:
         out = subprocess.check_output(
             ["hyprctl", "binds", "-j"],
@@ -747,13 +759,18 @@ def _expand_exec_cmd(raw_arg: str) -> str:
     return cleaned
 
 
+def _extract_address(arg: str) -> str:
+    m = re.search(r"address:(0x[^\s,;]+)", arg or "")
+    return m.group(1) if m else ""
+
+
 def execute_binding(entry: Dict[str, Any]) -> bool:
-    """Execute a resolved binding: exec via detached Popen, others via hyprctl dispatch."""
+    """Execute a resolved binding: exec via detached Popen, WM actions safely via `awnix_wm`."""
     dispatcher = str(entry.get("dispatcher") or "").strip()
     arg = str(entry.get("arg") or "").strip()
     if not dispatcher:
         return False
-    env = _hypr_env()
+    env = _awnix_wm.hypr_env() if _awnix_wm is not None else _hypr_env()
     if dispatcher == "exec":
         cmd = _expand_exec_cmd(arg)
         if not cmd:
@@ -767,6 +784,57 @@ def execute_binding(entry: Dict[str, Any]) -> bool:
             start_new_session=True,
         )
         return True
+
+    if _awnix_wm is not None:
+        disp_low = dispatcher.lower()
+        if disp_low == "closewindow":
+            addr = _extract_address(arg)
+            if addr:
+                res = _awnix_wm.close_window(addr)
+                return bool(res.get("closed"))
+            if arg == "activewindow" or not arg:
+                aw = _awnix_wm.hypr_json(["activewindow"])
+                aw_addr = str(aw.get("address") or "").strip() if isinstance(aw, dict) else ""
+                if aw_addr:
+                    return bool(_awnix_wm.close_window(aw_addr, client=aw).get("closed"))
+                return False
+        elif disp_low == "killactive":
+            aw = _awnix_wm.hypr_json(["activewindow"])
+            aw_addr = str(aw.get("address") or "").strip() if isinstance(aw, dict) else ""
+            if aw_addr:
+                return bool(_awnix_wm.close_window(aw_addr, client=aw).get("closed"))
+            return False
+        elif disp_low == "focuswindow":
+            addr = _extract_address(arg)
+            if addr:
+                res = _awnix_wm.focus_or_raise(addr, switch_to_window_ws=True)
+                return bool(res.get("ok"))
+        elif disp_low == "settiled":
+            # Hyprland 0.45+ safety invariant: never dispatch settiled on a window parked in special:*
+            addr = _extract_address(arg)
+            target_win: Optional[Dict[str, Any]] = None
+            if addr:
+                target_win = next(
+                    (c for c in _awnix_wm.list_clients() if str(c.get("address") or "").strip() == addr),
+                    None,
+                )
+            else:
+                aw = _awnix_wm.hypr_json(["activewindow"])
+                target_win = aw if isinstance(aw, dict) else None
+            if target_win is not None and _awnix_wm.is_special_workspace(target_win):
+                return False
+        elif disp_low == "movetoworkspacesilent" and arg.startswith(("special:hotbar", "special:minimized")):
+            sp = arg.split(",", 1)[0].strip()
+            addr = _extract_address(arg)
+            if not addr:
+                aw = _awnix_wm.hypr_json(["activewindow"])
+                addr = str(aw.get("address") or "").strip() if isinstance(aw, dict) else ""
+            if addr:
+                res = _awnix_wm.minimize_window(addr, target_special=sp, use_hotbar_ipc=False)
+                return bool(res.get("ok"))
+            return False
+        return bool(_awnix_wm.hypr_dispatch(dispatcher, arg))
+
     cmd_args = ["hyprctl", "dispatch", dispatcher]
     if arg:
         cmd_args.append(arg)
