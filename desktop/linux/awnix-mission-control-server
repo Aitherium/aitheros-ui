@@ -9779,6 +9779,23 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
         if p == "/draw":
             self._send(200, KIDS_DRAW_HTML.encode("utf-8"), "text/html; charset=utf-8")
             return
+        if p == "/api/aither/os-sdk.js":
+            self._send(200, b"window.AitherOS = window.AitherOS || { host: 'mission-control' };\n", "application/javascript; charset=utf-8")
+            return
+        if p == "/api/apps/catalog" or p.startswith("/apps/"):
+            try:
+                _adir = str(Path(__file__).resolve().parent)
+                if _adir not in sys.path:
+                    sys.path.insert(0, _adir)
+                import awnix_agent_apps as _aapps  # type: ignore
+                res = _aapps.dispatch_http_get(p, parsed_u.query)
+                if res is not None:
+                    code, body_bytes, ctype = res
+                    self._send(code, body_bytes, ctype)
+                    return
+            except Exception as exc:
+                self._json(500, {"ok": False, "error": str(exc)})
+                return
         if p == "/studio":
             try:
                 import awnix_studio_native as _sn
@@ -10447,6 +10464,20 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                 pass
             self._json(200, {"ok": True})
             return
+
+        if p.startswith("/apps/"):
+            try:
+                _adir = str(Path(__file__).resolve().parent)
+                if _adir not in sys.path:
+                    sys.path.insert(0, _adir)
+                import awnix_agent_apps as _aapps  # type: ignore
+                res = _aapps.dispatch_http_post(p, data if isinstance(data, dict) else {})
+                if res is not None:
+                    self._json(res[0], res[1])
+                    return
+            except Exception as exc:
+                self._json(500, {"ok": False, "error": str(exc)})
+                return
 
         if p == "/api/studio/sana/generate":
             import awnix_studio_native as _sn

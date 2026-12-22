@@ -53,7 +53,7 @@ function appOfTab(tab) {
   if (/\/workspace\/(one|room)/i.test(url)) return "app:pages";
   if (/^aither:\/\/search/i.test(url)) return "app:search";
   if (/^aither:\/\/(space|canvas)/i.test(url)) return "app:forge";
-  if (/shadowbroker\./i.test(url)) return "app:world";
+  if (/^(?:https?:\/\/)?(?:aithernet|shadowbroker)\./i.test(url)) return "app:world";
   if (/arc\.aitherium\.com|aithernet/i.test(url)) return "app:net";
   if (/\/spaces?(\/|$)/i.test(url)) return "app:spaces";
   if (/\/workspaces?(\/|$)/i.test(url)) return "app:workspaces";
@@ -66,7 +66,7 @@ function appOfTab(tab) {
  *   agents    [{id,label,kind,state,source}]      agent-roster-live rows
  *   routines  [{name,state,lastRun,nextDue}]      awrise jobs
  *   platform  {nodes, links}                      the U1 universe (space-client)
- *   pins      [{id,label,lat,lng}]                ShadowBroker pins (world-client)
+ *   pins      [{id,label,lat,lng}]                AitherNet pins (world-client)
  */
 function buildUniverse({ tabs = [], agents = [], routines = [], platform = null, pins = [], now = Date.now } = {}) {
   const at = new Date(now()).toISOString();
@@ -147,7 +147,7 @@ function buildUniverse({ tabs = [], agents = [], routines = [], platform = null,
     }
   }
 
-  // ── the World: ShadowBroker pins, if any were read ────────────────────────
+  // ── the World: AitherNet pins, if any were read ───────────────────────────
   for (const pin of (Array.isArray(pins) ? pins : []).filter(isObj)) {
     const id = `world:${str(pin.id) || str(pin.label)}`;
     push({

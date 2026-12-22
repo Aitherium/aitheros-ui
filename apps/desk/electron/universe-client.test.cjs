@@ -21,7 +21,7 @@ test("every open window appears exactly once, linked to its app", () => {
   const tabs = [
     { id: "a", url: "https://app.aitherium.com/companyroom", title: "Rooms" },
     { id: "b", url: "https://app.aitherium.com/workspace/one", title: "Pages" },
-    { id: "c", url: "https://shadowbroker.aitherium.com/", title: "World" },
+    { id: "c", url: "https://aithernet.aitherium.com/", title: "World" },
   ];
   const u = buildUniverse({ now: NOW, tabs });
   const wins = u.nodes.filter((n) => n.meta && n.meta.kind === "window");
@@ -110,6 +110,7 @@ test("appOfTab reads the desk's own vocabulary", () => {
   assert.equal(appOfTab({ url: "https://app.aitherium.com/companyroom" }), "app:rooms");
   assert.equal(appOfTab({ url: "https://app.aitherium.com/workspace/one" }), "app:pages");
   assert.equal(appOfTab({ url: "aither://search/?mode=q" }), "app:search");
+  assert.equal(appOfTab({ url: "https://aithernet.aitherium.com/" }), "app:world");
   assert.equal(appOfTab({ url: "https://shadowbroker.aitherium.com/" }), "app:world");
   assert.equal(appOfTab({ url: "https://arc.aitherium.com/aithernet" }), "app:net");
   assert.equal(appOfTab({ url: "https://aitherium.com/spaces/view" }), "app:spaces");

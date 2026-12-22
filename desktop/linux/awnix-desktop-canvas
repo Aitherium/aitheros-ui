@@ -347,7 +347,7 @@ FALLBACK_OSINT_MARKERS: List[Dict[str, Any]] = [
     },
     {
         "id": "eu-milano-soc",
-        "label": "Milano · ShadowBroker SOC",
+        "label": "Milano · AitherNet SOC",
         "lat": 45.46,
         "lon": 9.19,
         "severity": "high",
@@ -477,11 +477,11 @@ def poll_beadspace_telemetry(
     }
 
 
-def poll_shadowbroker_globe(
+def poll_aithernet_globe(
     fetcher: Optional[Callable[[str, float], Any]] = None,
     timeout: float = 0.9,
 ) -> Dict[str, Any]:
-    """Poll local ShadowBroker OSINT daemon (:8240) for 3D Planet Earth markers with clean offline fallback."""
+    """Poll local AitherNet OSINT daemon (:8240) for 3D Planet Earth markers with clean offline fallback."""
     get = fetcher or _fetch_json
     raw = get("http://127.0.0.1:8240/api/threats", timeout)
     if not isinstance(raw, (dict, list)):
@@ -517,17 +517,21 @@ def poll_shadowbroker_globe(
             "lon": lon_f,
             "severity": str(it.get("severity") or it.get("level") or "medium").lower(),
             "category": str(it.get("category") or it.get("kind") or "osint"),
-            "summary": str(it.get("summary") or it.get("description") or "Live ShadowBroker :8240 telemetry")[:120],
-            "source": "shadowbroker:8240",
+            "summary": str(it.get("summary") or it.get("description") or "Live AitherNet :8240 telemetry")[:120],
+            "source": "aithernet:8240",
         })
 
     if markers:
-        return {"online": True, "source": "shadowbroker:8240", "markers": markers}
+        return {"online": True, "source": "aithernet:8240", "markers": markers}
     return {
         "online": isinstance(health, dict),
-        "source": "shadowbroker:8240" if isinstance(health, dict) else "offline_fallback",
+        "source": "aithernet:8240" if isinstance(health, dict) else "offline_fallback",
         "markers": [dict(m) for m in FALLBACK_OSINT_MARKERS],
     }
+
+
+# Backwards-compat alias for external callers importing the legacy symbol
+poll_shadowbroker_globe = poll_aithernet_globe
 
 
 class PlanetEarthGlobe:
@@ -713,7 +717,7 @@ class DesktopCanvasApp(_GtkAppBase):
             try:
                 self.telemetry.update(poll_beadspace_telemetry(timeout=1.0))
                 if self.globe_enabled:
-                    self.globe.update_feed(poll_shadowbroker_globe(timeout=1.0))
+                    self.globe.update_feed(poll_aithernet_globe(timeout=1.0))
             except Exception:
                 pass
             time.sleep(3.5)
@@ -1375,7 +1379,7 @@ class DesktopCanvasApp(_GtkAppBase):
                     cr.line_to(px, py)
                 cr.stroke()
 
-        # Clickable ShadowBroker OSINT markers
+        # Clickable AitherNet OSINT markers
         sev_rgb = {
             "critical": (0.98, 0.44, 0.52),
             "high": (0.98, 0.58, 0.15),

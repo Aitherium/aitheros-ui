@@ -4659,13 +4659,11 @@ function roomsUrl() {
 }
 
 /**
- * The World room: ShadowBroker's own board, in the SAME pane. Owner 2026-11-24: "the
- * super cool chatrooms for relay and shadowbroker" -- one sidebar, two rooms, not two
- * windows. ShadowBroker is a hosted app of another project; the desk only frames it
- * (its frame-ancestors allowlist is what makes that work) and reads its public map
- * through world-client.cjs.
+ * The World room: AitherNet's own OSINT board (formerly ShadowBroker), in the SAME pane.
+ * One sidebar, two rooms, not two windows. The desk frames it (its frame-ancestors
+ * allowlist is what makes that work) and reads its public map through world-client.cjs.
  */
-const WORLD_URL = "https://shadowbroker.aitherium.com/";
+const WORLD_URL = "https://aithernet.aitherium.com/";
 // The AitherNet universe: every mesh, live (Veil /aithernet behind arc.aitherium.com).
 // Public and anonymous by design -- the owner's view is decided by the API on his session.
 const NET_URL = "https://arc.aitherium.com/";

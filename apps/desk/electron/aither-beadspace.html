@@ -112,7 +112,7 @@
   <div class="hud-box">
     <div class="title"><span class="pulse" id="titlePulse"></span> <span id="surfaceBrandTitle">AitherOS · BeadSpace &amp; Planet Earth</span></div>
     <div class="meta" id="gpuStats">Initializing WebGPU…</div>
-    <div class="meta" id="muxStats">Polling :8150 · :8126 · :8362 · :8240 ShadowBroker…</div>
+    <div class="meta" id="muxStats">Polling :8150 · :8126 · :8362 · :8240 AitherNet…</div>
   </div>
   <div class="controls-col">
     <div class="hud-box controls">
@@ -201,8 +201,8 @@ const BEADS = [
   { id: "watch", label: "AitherWatch :8082", role: "A2A v0.3 · health_check · Fleet Watchdog", pos: [0.05, 0.72, -0.45], color: "#34D399", links: ["awsh"], probed: false },
   { id: "awsh", label: "awsh :8362/:8363", role: "Local & Remote Harness Control Daemon", pos: [-0.95, -0.25, -0.42], color: "#22D3EE", links: ["awzeal-mux"], probed: true },
   { id: "demi", label: "Demiurge · 63 Agents", role: "Aitherium Roster + Composable aw* Bricks", pos: [0.98, -0.22, 0.38], color: "#A855F7", links: ["awzeal-mux"], probed: false },
-  { id: "shadowbroker-soc", label: "ShadowBroker SOC", role: "Autonomous SOC · 8 aw* Bricks (awdit Merkle + awseal Ed25519)", pos: [-0.72, 0.78, 0.48], color: "#FB7185", links: ["awzeal-mux", "sb-milano", "mcpgateway"], probed: true },
-  { id: "sb-milano", label: "OP-MILANO-SILK", role: "ShadowBroker IMF Dossier · Confidence 88% · Merkle 44771178", pos: [-1.18, 0.56, 0.12], color: "#F59E0B", links: ["shadowbroker-soc"], probed: false },
+  { id: "aithernet-soc", label: "AitherNet SOC", role: "Autonomous SOC · 8 aw* Bricks (awdit Merkle + awseal Ed25519)", pos: [-0.72, 0.78, 0.48], color: "#FB7185", links: ["awzeal-mux", "an-milano", "mcpgateway"], probed: true },
+  { id: "an-milano", label: "OP-MILANO-SILK", role: "AitherNet IMF Dossier · Confidence 88% · Merkle 44771178", pos: [-1.18, 0.56, 0.12], color: "#F59E0B", links: ["aithernet-soc"], probed: false },
   { id: "dgx-spark", label: "DGX Spark GB10", role: "AitherNet Universe · 100.64.0.1 · 121GB Unified Memory Pool", pos: [0.72, 0.82, 0.32], color: "#22D3EE", links: ["awzeal-35b", "awzeal-mux"], probed: false },
   { id: "awnix0", label: "awnix0 Framework", role: "AitherNet Universe · 100.64.0.3 · Linux Hyprland awkit-shell", pos: [1.16, 0.48, -0.36], color: "#34D399", links: ["awsh", "mcpgateway"], probed: false },
   { id: "awmobile", label: "awmobile Android", role: "AitherNet Universe · tunnel.aitherium.com · Floating Fairy RC", pos: [-0.08, -0.88, 0.52], color: "#A855F7", links: ["awsh", "pulse"], probed: false },
@@ -217,7 +217,7 @@ const LIVE = {
   atlas: { ok: false, data: null },
   awsh62: { ok: false, data: null },
   awsh63: { ok: false, data: null },
-  shadowbroker: null,
+  aithernet: null,
   globeFeed: { online: false, source: "offline_fallback", markers: [] },
   universe: null,
   quietSlept: 0,
@@ -233,7 +233,7 @@ let selectedGlobePinId = "eu-milano-soc";
 
 const FALLBACK_GLOBE_PINS = [
   { id: "us-east-core", label: "US-East · Aither Core", lat: 40.71, lon: -74.01, severity: "nominal", category: "mesh-node", summary: "Sovereign control plane standby (offline fallback)", source: "offline_fallback" },
-  { id: "eu-milano-soc", label: "Milano · ShadowBroker SOC", lat: 45.46, lon: 9.19, severity: "high", category: "osint-dossier", summary: "OP-MILANO-SILK corridor (local :8240 offline fallback)", source: "offline_fallback" },
+  { id: "eu-milano-soc", label: "Milano · AitherNet SOC", lat: 45.46, lon: 9.19, severity: "high", category: "osint-dossier", summary: "OP-MILANO-SILK corridor (local :8240 offline fallback)", source: "offline_fallback" },
   { id: "us-west-spark", label: "US-West · DGX Spark GB10", lat: 37.39, lon: -122.08, severity: "nominal", category: "compute-node", summary: "121GB unified memory local inference lane", source: "offline_fallback" },
   { id: "uk-london-relay", label: "London · AitherMesh Relay", lat: 51.51, lon: -0.13, severity: "medium", category: "telemetry", summary: "Encrypted WireGuard mesh peer monitor", source: "offline_fallback" },
   { id: "ap-tokyo-edge", label: "Tokyo · Edge Threat Sensor", lat: 35.68, lon: 139.69, severity: "medium", category: "threat-feed", summary: "APAC OSINT watchpoint (awaiting :8240)", source: "offline_fallback" },
@@ -744,14 +744,14 @@ function renderInspector(clearOutput = false) {
   if (metricsEl) metricsEl.textContent = metrics;
 }
 
-// ── Live Polling: :8150, :8127, :8126, :8182, :8362, :8363, :8240 ShadowBroker ─
+// ── Live Polling: :8150, :8127, :8126, :8182, :8362, :8363, :8240 AitherNet ───
 const ROUTER_BASE = "http://127.0.0.1:8150";
 const MUX_BASE = "http://127.0.0.1:8127";
 const ZEAL_BASE = "http://127.0.0.1:8126";
 const MCP_BASE = "http://127.0.0.1:8182";
 const AWSH_8362 = "http://127.0.0.1:8362";
 const AWSH_8363 = "http://127.0.0.1:8363";
-const SHADOWBROKER_BASE = "http://127.0.0.1:8240";
+const AITHERNET_BASE = "http://127.0.0.1:8240";
 
 const globeLayer = document.getElementById("globeLayer");
 const globePinEls = new Map();
@@ -813,10 +813,10 @@ function selectGlobePin(pinId) {
   }
 }
 
-async function pollShadowBrokerGlobe() {
+async function pollAitherNetGlobe() {
   const [threatsRes, healthRes] = await Promise.all([
-    probeJson(`${SHADOWBROKER_BASE}/api/threats`, 1400),
-    probeJson(`${SHADOWBROKER_BASE}/health`, 1400),
+    probeJson(`${AITHERNET_BASE}/api/threats`, 1400),
+    probeJson(`${AITHERNET_BASE}/health`, 1400),
   ]);
   const rawList = Array.isArray(threatsRes.data)
     ? threatsRes.data
@@ -829,22 +829,22 @@ async function pollShadowBrokerGlobe() {
     const lon = Number(it.lon ?? it.lng ?? it.longitude);
     if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
     parsed.push({
-      id: String(it.id || `sb-${i}`),
+      id: String(it.id || `an-${i}`),
       label: String(it.label || it.title || it.name || `Threat #${i + 1}`).slice(0, 36),
       lat: Math.max(-90, Math.min(90, lat)),
       lon: ((lon + 180) % 360) - 180,
       severity: String(it.severity || it.level || "medium").toLowerCase(),
       category: String(it.category || it.kind || "osint"),
-      summary: String(it.summary || it.description || "Live ShadowBroker :8240 alert").slice(0, 140),
-      source: "shadowbroker:8240",
+      summary: String(it.summary || it.description || "Live AitherNet :8240 alert").slice(0, 140),
+      source: "aithernet:8240",
     });
   }
   if (parsed.length > 0) {
-    LIVE.globeFeed = { online: true, source: "shadowbroker:8240", markers: parsed };
+    LIVE.globeFeed = { online: true, source: "aithernet:8240", markers: parsed };
   } else {
     LIVE.globeFeed = {
       online: Boolean(healthRes.ok),
-      source: healthRes.ok ? "shadowbroker:8240" : "offline_fallback",
+      source: healthRes.ok ? "aithernet:8240" : "offline_fallback",
       markers: FALLBACK_GLOBE_PINS.map((m) => ({ ...m })),
     };
   }
@@ -868,12 +868,12 @@ async function probeJson(url, timeoutMs = 1800) {
 }
 
 async function pollHealth() {
-  // Poll local Router (:8150) & ShadowBroker (:8240) alongside awzeal-mux/zeal/awsh with clean offline fallback
+  // Poll local Router (:8150) & AitherNet (:8240) alongside awzeal-mux/zeal/awsh with clean offline fallback
   const [snapRes, routerRes] = await Promise.all([
     probeJson(`${MUX_BASE}/v1/c2/snapshot`, 2400),
     probeJson(`${ROUTER_BASE}/health`, 1400),
   ]);
-  void pollShadowBrokerGlobe();
+  void pollAitherNetGlobe();
   LIVE.router = routerRes;
   setBeadVisualState("aither-router", routerRes.ok ? "up" : "warn", routerRes.ok ? "LIVE :8150" : "STANDBY");
   let muxRes, zealRes, mcpRes, h62, h63, atlasRes;
@@ -901,7 +901,7 @@ async function pollHealth() {
     atlasRes = { ok: Boolean(s.atlas?.ok), data: s.atlas?.data || null };
     h62 = { ok: Boolean(s.awsh_wsl?.ok), data: s.awsh_wsl?.data || { sessions: s.awsh_wsl?.sessions || 0 } };
     h63 = { ok: Boolean(s.awsh_win?.ok), data: s.awsh_win?.data || null };
-    LIVE.shadowbroker = s.shadowbroker || null;
+    LIVE.aithernet = s.aithernet || s.shadowbroker || null;
     LIVE.universe = s.aithernet_universe || null;
     LIVE.quietSlept = Number(s.quiet_mode?.slept_units || 0);
   } else {
@@ -925,9 +925,9 @@ async function pollHealth() {
   if (atlasRes && atlasRes.ok) {
     setBeadVisualState("atlas", "up", "A2A 0.3");
   }
-  if (LIVE.shadowbroker) {
-    const sbUp = LIVE.shadowbroker.state === "active";
-    setBeadVisualState("shadowbroker-soc", sbUp ? "up" : "warn", sbUp ? "SOC LIVE" : "SLEEPING");
+  if (LIVE.aithernet) {
+    const anUp = LIVE.aithernet.state === "active";
+    setBeadVisualState("aithernet-soc", anUp ? "up" : "warn", anUp ? "SOC LIVE" : "SLEEPING");
   }
 
   let unreachableCount = 0;

@@ -288,7 +288,7 @@ DEFAULT_ACTIVITY_VERBS: List[Dict[str, Any]] = [
         "children": [
             _node("news_brief", "Today's Brief", "5-bullet signal", "◫", prompt="Give me a crisp 5-bullet world and tech briefing with zero fluff"),
             _node("news_ai", "AI & Hardware", "Models & silicon", "⚡", prompt="What actually shipped in AI, local models, and hardware in the last 24 hours?"),
-            _node("news_world", "World Pulse", "ShadowBroker live", "◉", kind="app", app_id="shadowbroker", cmd="~/.local/bin/awnix-open-app 'https://app.aitherium.com/solo?app=shadowbroker'"),
+            _node("news_world", "World Pulse", "AitherNet live", "◉", kind="app", app_id="aithernet", cmd="~/.local/bin/awnix-aithernet"),
             _node("news_markets", "Markets Wire", "Macro & movers", "▤", prompt="Summarize today's major market moves and macro headlines"),
         ],
     },

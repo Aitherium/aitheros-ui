@@ -44,7 +44,7 @@ test("aither-beadspace.html renamed cleanly across all synced locations with zer
   assert.match(txt, /127\.0\.0\.1:8150/, "aither-beadspace.html must poll local :8150 router");
   assert.match(txt, /127\.0\.0\.1:8126/, "aither-beadspace.html must poll local :8126 AitherZeal");
   assert.match(txt, /127\.0\.0\.1:8362/, "aither-beadspace.html must poll local :8362 awsh");
-  assert.match(txt, /127\.0\.0\.1:8240/, "aither-beadspace.html must poll local :8240 ShadowBroker");
+  assert.match(txt, /127\.0\.0\.1:8240/, "aither-beadspace.html must poll local :8240 AitherNet");
   assert.match(txt, /FALLBACK_GLOBE_PINS/, "aither-beadspace.html must include offline fallback globe pins");
   assert.match(txt, /renderPlanetEarth/, "aither-beadspace.html must render 3D Planet Earth globe");
   assert.match(txt, /selectGlobePin/, "aither-beadspace.html must support clickable 3D globe pins");
