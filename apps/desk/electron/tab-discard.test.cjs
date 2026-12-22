@@ -147,3 +147,70 @@ test("browser-window restores a discarded tab when it is shown and wires the dis
   assert.match(src, /notifies:/);
   assert.match(src, /capturing:/);
 });
+
+// CPU runaway (awnix0 2026-12-22): a hidden tab's renderer burned ~140 % CPU for 40 minutes
+// while the memory-only watchdog changed nothing. A renderer hot for a minute with none of
+// its tabs on screen: discardable tabs are discarded, protected ones frozen.
+const { pickCpuActions, createCpuTracker, CPU_BUSY_PCT, CPU_BUSY_SAMPLES, CPU_MIN_HIDDEN_MS } = require("./tab-discard.cjs");
+
+test("a hot renderer whose tabs are all hidden: discardable tabs discarded, protected tabs frozen", () => {
+  const out = pickCpuActions([
+    tab(1, { active: true, pid: 100 }),
+    tab(2, { pid: 200 }),
+    tab(3, { pid: 200, pinned: true }),
+    tab(4, { pid: 200, notifies: true }),
+    tab(5, { pid: 200, by: "agent" }),
+    tab(6, { pid: 300 }),
+  ], { now: NOW, busyPids: [200] });
+  assert.deepEqual(out.discard, [2]);
+  assert.deepEqual(out.freeze, [3, 4, 5], "pinned, notifying and agent tabs keep their page: frozen, not closed");
+});
+
+test("a hot renderer that also paints a tab on screen is never touched", () => {
+  const out = pickCpuActions([tab(1, { active: true, pid: 200 }), tab(2, { pid: 200 }), tab(3, { popped: true, pid: 300 }), tab(4, { pid: 300 })],
+    { now: NOW, busyPids: [200, 300] });
+  assert.deepEqual(out, { discard: [], freeze: [] });
+});
+
+test("sound, camera/microphone, just-left, already frozen or discarded tabs are left alone", () => {
+  const out = pickCpuActions([
+    tab(1, { pid: 200, audible: true }), tab(2, { pid: 200, capturing: true }),
+    tab(3, { pid: 200, shownAt: NOW - CPU_MIN_HIDDEN_MS + 1000 }), tab(4, { pid: 200, frozen: true }), tab(5, { pid: 200, discarded: true }),
+  ], { now: NOW, busyPids: [200] });
+  assert.deepEqual(out, { discard: [], freeze: [] });
+  assert.deepEqual(pickCpuActions([tab(1, { pid: 200 })], { now: NOW, busyPids: [] }), { discard: [], freeze: [] });
+});
+
+test("the CPU tracker computes its own deltas from cumulativeCPUUsage and needs a sustained streak", () => {
+  let t = 0;
+  const tr = createCpuTracker({ now: () => t });
+  const sample = (cpuS, pid = 200) => [{ pid, type: "Tab", cpu: { cumulativeCPUUsage: cpuS, percentCPUUsage: 0 } },
+    { pid: 1, type: "Browser", cpu: { cumulativeCPUUsage: 999 } }];
+  assert.deepEqual(tr.tick(sample(0)), [], "the first sample only sets the baseline");
+  let cpu = 0;
+  let hot = [];
+  for (let i = 0; i < CPU_BUSY_SAMPLES; i += 1) {
+    t += 15_000; cpu += 15 * 1.4; // 140 % for 15 s
+    hot = tr.tick(sample(cpu));
+    if (i < CPU_BUSY_SAMPLES - 1) assert.deepEqual(hot, [], "not yet sustained");
+  }
+  assert.equal(hot.length, 1);
+  assert.equal(hot[0].pid, 200);
+  assert.ok(hot[0].pct >= CPU_BUSY_PCT);
+  tr.reset(200);
+  t += 15_000; cpu += 15 * 1.4;
+  assert.deepEqual(tr.tick(sample(cpu)), [], "after acting the streak starts over");
+  t += 15_000; cpu += 15 * 0.05; // cooled down
+  assert.deepEqual(tr.tick(sample(cpu)), []);
+});
+
+test("an idle renderer never trips the tracker and a gone renderer is forgotten", () => {
+  let t = 0;
+  const tr = createCpuTracker({ now: () => t });
+  let cpu = 0;
+  for (let i = 0; i < 10; i += 1) {
+    t += 15_000; cpu += 15 * 0.1;
+    assert.deepEqual(tr.tick([{ pid: 7, type: "Tab", cpu: { cumulativeCPUUsage: cpu } }]), []);
+  }
+  assert.deepEqual(tr.tick([]), []);
+});

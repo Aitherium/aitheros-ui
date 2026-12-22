@@ -903,7 +903,7 @@ function layout() {
       // Only panes whose tab is in the ACTIVE arrangement: a suspended arrangement's
       // split is never drawn over this one's.
       const shown = paneShown[i];
-      if (shown) shownAt.set(id, now);
+      if (shown) { shownAt.set(id, now); thawTab(id); }
       placeView(view, shown, geo.panes[i]);
     }
     // Every tab outside the stage is off screen (its place and address stay); a
@@ -916,7 +916,7 @@ function layout() {
       // Only the ACTIVE arrangement's active tab is on screen. A suspended arrangement's
       // views stay alive but placed hidden -- switching back is a filter change, not a reload.
       const shown = id === tabs.active && !viewsAside() && inActiveStage(id);
-      if (shown) shownAt.set(id, now);
+      if (shown) { shownAt.set(id, now); thawTab(id); }
       placeView(view, shown, rects.page);
     }
   }
@@ -1169,6 +1169,7 @@ function stageResize(index, x) {
 // ── Hidden tabs give their renderer back (tab-discard.cjs) ─────────────────────────
 const shownAt = new Map(); // tab id -> when it was last on screen
 const discarded = new Map(); // tab id -> { url, title }
+const frozen = new Map(); // tab id -> { attached: we attached the debugger to freeze it }
 let discardTimer = null;
 
 function tabFacts() {
@@ -1176,8 +1177,10 @@ function tabFacts() {
     const view = views.get(t.id);
     let audible = false;
     try { audible = alive(view) && view.webContents.isCurrentlyAudible(); } catch { /* gone */ }
+    let pid = 0;
+    try { pid = alive(view) ? Number(view.webContents.getOSProcessId()) || 0 : 0; } catch { /* gone */ }
     return { id: t.id, by: t.by, kind: t.kind, pinned: t.pinned, active: t.id === tabs.active || stageHas(t.id),
-      popped: popped.has(t.id),
+      popped: popped.has(t.id), pid, frozen: frozen.has(t.id),
       audible, discarded: discarded.has(t.id), shownAt: shownAt.get(t.id) || 0,
       // Never discarded: a site that may notify the owner, a page with the camera or microphone.
       notifies: alive(view) && siteNotifies(view.webContents.getURL(), t), capturing: mediaTabs.has(t.id) };
@@ -1237,6 +1240,78 @@ function restoreDiscarded(id) {
   if (alive(taskbarView)) win.contentView.addChildView(taskbarView);
   if (spec.kind === "hosted") void loadHostedTab(view, gone.url || spec.url).catch(() => {});
   else void loadInView(view, gone.url || spec.url).catch(() => {});
+}
+
+/**
+ * A protected hidden tab (pinned, notifies, unsaved, agent, aither://) whose renderer stays
+ * hot is FROZEN rather than discarded: the Page lifecycle "frozen" state stops its timers,
+ * animation frames and tasks, and keeps the page and its state. thawTab undoes it the
+ * moment the tab is on screen again (layout/pop-out call it). tab-discard.cjs pickCpuActions.
+ */
+function freezeTab(id) {
+  const view = views.get(id);
+  if (!alive(view) || frozen.has(id) || id === tabs.active || stageHas(id) || popped.has(id)) return false;
+  const dbg = view.webContents.debugger;
+  let attached = false;
+  try {
+    if (!dbg.isAttached()) { dbg.attach("1.3"); attached = true; }
+  } catch { return false; }
+  frozen.set(id, { attached });
+  dbg.sendCommand("Page.setWebLifecycleState", { state: "frozen" }).catch(() => {
+    frozen.delete(id);
+    try { if (attached && dbg.isAttached()) dbg.detach(); } catch { /* gone */ }
+  });
+  return true;
+}
+
+function thawTab(id) {
+  const was = frozen.get(id);
+  if (!was) return;
+  frozen.delete(id);
+  const view = views.get(id);
+  if (!alive(view)) return;
+  const dbg = view.webContents.debugger;
+  try {
+    if (!dbg.isAttached()) return; // detached elsewhere: Chromium thaws a page it can no longer reach
+    void dbg.sendCommand("Page.setWebLifecycleState", { state: "active" })
+      .catch(() => {})
+      .finally(() => { try { if (was.attached && dbg.isAttached()) dbg.detach(); } catch { /* gone */ } });
+  } catch { /* gone */ }
+}
+
+/**
+ * CPU runaway guard (main.cjs, resource-watchdog.cjs cpuReclaim): renderers that stayed hot
+ * for a minute. Hidden discardable tabs on them are discarded (unsaved input still kept),
+ * protected ones frozen. Returns what was picked.
+ */
+function relieveBusyRenderers(busyPids) {
+  if (!win || win.isDestroyed() || !tabs) return { discard: [], freeze: [] };
+  const picked = tabDiscard.pickCpuActions(tabFacts(), { now: Date.now(), busyPids });
+  const frozenNow = picked.freeze.filter((id) => freezeTab(id));
+  if (picked.discard.length) {
+    void tabDiscard.discardUnlessUnsaved(picked.discard, pageHasUnsaved, (id) => {
+      const view = views.get(id);
+      if (!alive(view) || !win || win.isDestroyed() || id === tabs.active || stageHas(id) || popped.has(id)) return;
+      const wc = view.webContents;
+      discarded.set(id, { url: wc.getURL(), title: wc.getTitle() });
+      views.delete(id);
+      frozen.delete(id);
+      try { win.contentView.removeChildView(view); } catch { /* already detached */ }
+      try { wc.close(); } catch { /* already closing */ }
+    }).then((r) => { if (r.discarded.length) pushState(); });
+  }
+  return { discard: picked.discard, freeze: frozenNow };
+}
+
+/** Which tab each renderer paints (for /health and the CPU guard's log). */
+function tabRenderers() {
+  if (!tabs) return [];
+  return tabFacts().filter((t) => t.pid).map((t) => {
+    const view = views.get(t.id);
+    let url = "";
+    try { url = alive(view) ? String(view.webContents.getURL()).slice(0, 120) : ""; } catch { /* gone */ }
+    return { id: t.id, pid: t.pid, url, active: t.active, frozen: t.frozen, pinned: Boolean(t.pinned) };
+  });
 }
 
 /**
@@ -4938,6 +5013,7 @@ function popOutTab(id) {
   retitle();
   pop.on("closed", () => dockTab(id, { closing: true }));
   popped.set(id, pop);
+  thawTab(id); // a popped-out tab is on screen: never frozen
   // The strip moves on to another tab OF THIS STAGE; the popped one keeps its place in
   // the list (a suspended stage's tab must not come on screen under this strip).
   const next = tabs.tabs.find((t) => t.id !== id && !popped.has(t.id) && tabStage(t.id) === activeStageId());
@@ -7295,6 +7371,9 @@ function isBrowserWindowOpen() {
 module.exports = {
   /** Memory pressure (resource-watchdog.cjs): close hidden tabs' renderers now. */
   discardHiddenTabs,
+  /** CPU runaway (resource-watchdog.cjs cpuReclaim): discard/freeze hidden tabs on hot renderers. */
+  relieveBusyRenderers,
+  tabRenderers,
   ASSISTANT_PANEL,
   CHROME_HEIGHT,
   classify,

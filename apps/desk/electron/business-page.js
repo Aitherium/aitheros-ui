@@ -1,3 +1,4 @@
+/* global window, document */
 /* aither://business -- 4-screen zero-terminal Business Desk onboarding & live hub. */
 (function () {
   "use strict";

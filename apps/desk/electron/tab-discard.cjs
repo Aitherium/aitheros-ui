@@ -117,7 +117,99 @@ async function discardUnlessUnsaved(ids, hasUnsaved, discard) {
   return { discarded, kept };
 }
 
+/**
+ * CPU runaway (2026-12-22, awnix0): one hidden tab's renderer burned ~140 % CPU for 40
+ * minutes (38 CPU-minutes, load 6-9, RTX idle) while the memory watchdog kept logging
+ * "soft: reclaiming" and changed nothing -- reclaim only ever looked at MEMORY and the
+ * tab was neither two hours old nor over the twelve-live limit. Hidden pages still run
+ * their timers, sockets and animation work, and under XWayland (--ozone-platform=x11)
+ * Chromium cannot always tell a parked window is covered.
+ *
+ * So a renderer that stays hot while NONE of its tabs is on screen is acted on:
+ *   discardable tab (the classic rules above)  -> discarded (renderer closed, address kept)
+ *   protected tab (pinned, notifies, unsaved, agent, aither://) -> FROZEN (Page lifecycle
+ *       "frozen": timers, rAF and tasks stop) and thawed the moment it is shown again.
+ * Never touched: a renderer shared with a tab on screen (it may be the visible one that
+ * is busy), a tab playing sound, a tab with the camera or microphone.
+ */
+const CPU_BUSY_PCT = 25; // a renderer above this ...
+const CPU_BUSY_SAMPLES = 4; // ... for this many samples in a row (15 s each: one minute)
+const CPU_MIN_HIDDEN_MS = 60 * 1000; // and the tab has been off screen at least this long
+
+/**
+ * @param {Array<{id, pid?: number, by, kind, pinned, active, popped, audible, discarded, shownAt,
+ *   notifies?: boolean, capturing?: boolean, unsaved?: boolean, frozen?: boolean}>} tabs
+ * @param {{now: number, busyPids: Iterable<number>, minHiddenMs?: number}} opts
+ * @returns {{discard: number[], freeze: number[]}}
+ */
+function pickCpuActions(tabs, { now, busyPids, minHiddenMs = CPU_MIN_HIDDEN_MS } = {}) {
+  const out = { discard: [], freeze: [] };
+  if (!Array.isArray(tabs)) return out;
+  const busy = new Set(Array.from(busyPids || [], Number).filter((p) => p > 0));
+  if (!busy.size) return out;
+  // A renderer that also paints a tab on screen is left alone: the visible one may be the busy one.
+  const onScreen = new Set(tabs.filter((t) => t && (t.active || t.popped) && Number(t.pid) > 0).map((t) => Number(t.pid)));
+  for (const t of tabs) {
+    if (!t || t.active || t.popped || t.discarded || t.frozen) continue;
+    const pid = Number(t.pid) || 0;
+    if (!pid || !busy.has(pid) || onScreen.has(pid)) continue;
+    if (t.audible || t.capturing) continue; // music, a call: the CPU is the point
+    if (now - (Number(t.shownAt) || 0) < minHiddenMs) continue;
+    const discardable = !t.pinned && t.by === "you" && DISCARDABLE_KINDS.has(t.kind || "web") && !keepReason(t);
+    (discardable ? out.discard : out.freeze).push(t.id);
+  }
+  return out;
+}
+
+/** Electron CPU metric -> cumulative CPU seconds when the build has it, else null. */
+function cumulativeCpuSeconds(m) {
+  const c = m && m.cpu;
+  const v = c && Number(c.cumulativeCPUUsage);
+  return Number.isFinite(v) && v >= 0 ? v : null;
+}
+
+/**
+ * Per-renderer CPU tracker over app.getAppMetrics()-shaped samples. It computes its OWN
+ * deltas from cumulativeCPUUsage (percentCPUUsage is "since the last call by anyone", and
+ * the memory and GPU guards sample too). Returns the pids hot for `samples` in a row.
+ */
+function createCpuTracker({ busyPct = CPU_BUSY_PCT, samples = CPU_BUSY_SAMPLES, now = Date.now } = {}) {
+  const last = new Map(); // pid -> { at, cpuS }
+  const streak = new Map(); // pid -> consecutive hot samples
+  return {
+    tick(metrics) {
+      const t = now();
+      const seen = new Set();
+      const hot = [];
+      for (const m of Array.isArray(metrics) ? metrics : []) {
+        if (!m || m.type !== "Tab") continue;
+        const pid = Number(m.pid) || 0;
+        if (!pid) continue;
+        seen.add(pid);
+        const cpuS = cumulativeCpuSeconds(m);
+        let pct = null;
+        if (cpuS !== null) {
+          const prev = last.get(pid);
+          last.set(pid, { at: t, cpuS });
+          if (prev && t > prev.at) pct = (100 * (cpuS - prev.cpuS) * 1000) / (t - prev.at);
+        } else if (m.cpu && Number.isFinite(Number(m.cpu.percentCPUUsage))) {
+          pct = Number(m.cpu.percentCPUUsage);
+        }
+        if (pct === null) continue;
+        const n = pct >= busyPct ? (streak.get(pid) || 0) + 1 : 0;
+        streak.set(pid, n);
+        if (n >= samples) hot.push({ pid, pct: Math.round(pct) });
+      }
+      for (const pid of Array.from(last.keys())) if (!seen.has(pid)) { last.delete(pid); streak.delete(pid); }
+      return hot;
+    },
+    /** Acted on: start counting again so one hot renderer is not hit every 15 s. */
+    reset(pid) { streak.delete(Number(pid)); },
+  };
+}
+
 module.exports = {
+  CPU_BUSY_PCT, CPU_BUSY_SAMPLES, CPU_MIN_HIDDEN_MS,
   DISCARDABLE_KINDS, IDLE_MS, KEEP_LIVE, MIN_HIDDEN_MS, PRESSURE_MIN_HIDDEN_MS, UNSAVED_SCRIPT,
-  discardUnlessUnsaved, keepReason, pickDiscards,
+  createCpuTracker, cumulativeCpuSeconds, discardUnlessUnsaved, keepReason, pickCpuActions, pickDiscards,
 };

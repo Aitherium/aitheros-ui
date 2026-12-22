@@ -6665,7 +6665,18 @@ def _judge_addressed_to_aither(
     return ("respond", "gate_fallback")
 
 
-def _transcribe_pcm(pcm_frames: List[bytes], *, snr_db: float = 20.0) -> str:
+def _transcribe_pcm(pcm_frames: List[bytes], *, snr_db: float = 20.0, tier: str = "full") -> str:
+    """Transcribe via awnix-stt :10004. tier="ambient" = always-on wake gating (cheap base.en,
+    <=2 threads, energy-gated); once it hears a wake word the clip is re-asked at the full tier."""
+    txt = _transcribe_pcm_tier(pcm_frames, snr_db=snr_db, tier=tier)
+    if tier == "ambient" and txt and _WAKE_RE.search(txt):
+        full = _transcribe_pcm_tier(pcm_frames, snr_db=snr_db, tier="full")
+        if full:
+            return full
+    return txt
+
+
+def _transcribe_pcm_tier(pcm_frames: List[bytes], *, snr_db: float = 20.0, tier: str = "full") -> str:
     tmp = None
     try:
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
@@ -6680,6 +6691,7 @@ def _transcribe_pcm(pcm_frames: List[bytes], *, snr_db: float = 20.0) -> str:
             "-F", f"file=@{tmp}",
             "-F", "model=whisper-1",
             "-F", "response_format=verbose_json",
+            "-F", f"tier={'ambient' if tier == 'ambient' else 'full'}",
         ]
         # Only pass a minimal spelling hint on clear speech so Whisper never hallucinates its own prompt on quiet noise
         if snr_db >= 6.0:
@@ -6849,7 +6861,11 @@ def _listen_one_utterance(max_wait_s: float = 10.0, active_convo: bool = False) 
                 return None
             print(f"[awnix-fairy-voice] acoustic pass (snr={snr_db}dB, d={est_d}m, bio={verdict})", flush=True)
             _LAST_ACOUSTIC["raw_pcm"] = raw_pcm
-            _tx = _transcribe_pcm(speech_frames, snr_db=snr_db)
+            _tx = _transcribe_pcm(
+                speech_frames,
+                snr_db=snr_db,
+                tier="full" if (active_convo or not REQUIRE_WAKEWORD) else "ambient",
+            )
             if _tx:
                 print(f"[awnix-fairy-voice] heard: {_tx[:80]!r} (wake={bool(_WAKE_START_RE.match(_tx.strip()))})", flush=True)
             elif (active_convo or not REQUIRE_WAKEWORD) and (not _is_stt_only_mode()) and _probe_local_audio_ready() is True:
