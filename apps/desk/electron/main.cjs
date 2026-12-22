@@ -203,6 +203,20 @@ const { systemSnapshot } = require("./system-client.cjs");
 // The Atlas program-manager board (Genesis /atlas/issues/board through the
 // gateway MCP door). Both verbs answer {ok:false, error} on failure.
 const { atlasBoard, atlasDigest, atlasPresence } = require("./atlas-client.cjs");
+// Local awxr / awnix-xr Spatial XR & Hand-Cam daemon (127.0.0.1:9455).
+const {
+  resolveXrBase,
+  xrSnapshot,
+  xrCamToggle,
+  xrCamConfig,
+  xrDisplayMode,
+  xrGesture,
+  xrMacro,
+  xrWhisper,
+  xrGlance,
+  xrPairInfo,
+  xrAdbBridge,
+} = require("./xr-client.cjs");
 // The fairy's swarm: who posted (relay) and who is active (presence). Pure helpers.
 const agentPresence = require("./agent-fairy.cjs");
 const { voiceSnapshot } = require("./voice-client.cjs");
@@ -6556,6 +6570,16 @@ function runCommand(id, arg, { surface = "menu", slotId = null } = {}) {
         : (recorder.isRecording() && recorder.stopRecording()));
     case "desk.overlays.clear":
       return void require("./overlay-guardian.cjs").clearStuckOverlays({ BrowserWindow, probeDom: true }).catch(() => {});
+    case "xr.cam-toggle":
+      return xrCamToggle();
+    case "xr.glass-toggle":
+      return xrSnapshot().then((snap) => xrDisplayMode(snap && snap.glasses_mode ? "restore" : "apply"));
+    case "xr.hud-open":
+      void shell.openExternal(`${resolveXrBase()}/`);
+      return { ok: true, did: `opened ${resolveXrBase()}/` };
+    case "xr.uprize-open":
+      void shell.openExternal("https://uprize.aitherium.com/?xr=1");
+      return { ok: true, did: "opened UprizeOS XR" };
     // Radial menu at the cursor: Ctrl+Alt+Q and the HOLD half of Alt+Space (the
     // launcher opens this same ring). Notes/whiteboards and the reversible right-
     // click menu live in their own modules; nothing here invents a second list.
@@ -9826,6 +9850,23 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
     // targets the owner the gateway already knows.
     ipcMain.handle("desk:atlas-board", () => atlasBoard());
     ipcMain.handle("desk:atlas-digest", () => atlasDigest());
+    // Local Spatial XR & Hand-Cam daemon (xr-client.cjs -> 127.0.0.1:9455).
+    ipcMain.handle("desk:xr-snapshot", () => xrSnapshot());
+    ipcMain.handle("desk:xr-cam-toggle", (_event, args) =>
+      xrCamToggle(args && typeof args === "object" ? args : {}));
+    ipcMain.handle("desk:xr-cam-config", (_event, args) =>
+      xrCamConfig(args && typeof args === "object" ? args : {}));
+    ipcMain.handle("desk:xr-display-mode", (_event, mode) =>
+      xrDisplayMode(typeof mode === "string" ? mode : "apply"));
+    ipcMain.handle("desk:xr-gesture", (_event, action, extra) =>
+      xrGesture(action, extra && typeof extra === "object" ? extra : {}));
+    ipcMain.handle("desk:xr-macro", (_event, id) => xrMacro(id));
+    ipcMain.handle("desk:xr-whisper", (_event, text, extra) =>
+      xrWhisper(text, extra && typeof extra === "object" ? extra : {}));
+    ipcMain.handle("desk:xr-glance", (_event, prompt) => xrGlance(prompt));
+    ipcMain.handle("desk:xr-pair-info", () => xrPairInfo());
+    ipcMain.handle("desk:xr-adb-bridge", (_event, serial) =>
+      xrAdbBridge(typeof serial === "string" ? serial : ""));
     ipcMain.handle("desk:run-command", (_event, id) => {
       try {
         runCommand(String(id || ""), undefined, { surface: "avatar" });

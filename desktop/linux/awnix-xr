@@ -1394,4 +1394,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    if os.environ.get("AWNIX_XR_NO_DELEGATE") != "1":
+        _awxr_bin = shutil.which("awxr") or str(Path.home() / ".local" / "bin" / "awxr")
+        if _awxr_bin and Path(_awxr_bin).is_file() and os.access(_awxr_bin, os.X_OK):
+            os.execv(_awxr_bin, [_awxr_bin, *sys.argv[1:]])
     raise SystemExit(main())
