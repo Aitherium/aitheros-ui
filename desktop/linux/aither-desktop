@@ -5377,6 +5377,29 @@ def _sync_desktop_surface_transition(
         )
 
 
+def _sync_awdesk_browser_rails(shell_mode: str, *, port: int = 47931, timeout: float = 0.6) -> bool:
+    """Tell awdesk AitherBrowser which OS shell mode is active ('zen' vs 'command').
+
+    In Command mode, the OS owns the separated Left Rail (Avatar + Needs You) and
+    Right Rail (awcopilot), so AitherBrowser collapses its redundant inner sidebars.
+    In Zen mode, AitherBrowser restores its self-contained workspace rails.
+    """
+    mode = "zen" if str(shell_mode or "").strip().lower() in ("zen", "minimal") else "command"
+    try:
+        import urllib.request
+        payload = json.dumps({"shellMode": mode}).encode("utf-8")
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{int(port)}/browser/rails",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return 200 <= int(getattr(resp, "status", 200)) < 300
+    except Exception:
+        return False
+
+
 def apply_layout_command(
     target_layout: str,
     *,
@@ -5568,6 +5591,7 @@ def apply_layout_command(
                     subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "1800", "-h", "string:x-canonical-private-synchronous:layout-theme", "◫ Command Cockpit", "Left sidebar + MMO hotbar restored"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
         if sync_daemon:
+            _sync_awdesk_browser_rails("zen" if zen else "command")
             res = _api("POST", "/config", {"layout_mode": target, "modules": cfg["modules"]})
             if res is None:
                 apply_theme(resolve_theme_dict(cfg), sync_live_file=False)

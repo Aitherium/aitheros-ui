@@ -42,6 +42,8 @@
  * tools -> browserAgent() -> the gate -> the driver below.
  */
 
+const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 const policy = require("./browser-policy.cjs");
 const internal = require("./browser-internal.cjs");
@@ -348,7 +350,90 @@ function hostOwner() {
 function hostSignedIn() {
   try { return !shellHost || typeof shellHost.signedIn !== "function" || Boolean(shellHost.signedIn()); } catch { return true; }
 }
+let engineBridges = { obscura: null, chuzz: null, proton: null };
+function setEngineBridges(bridges = {}) {
+  engineBridges = {
+    obscura: bridges && bridges.obscura ? bridges.obscura : engineBridges.obscura,
+    chuzz: bridges && bridges.chuzz ? bridges.chuzz : engineBridges.chuzz,
+    proton: bridges && bridges.proton ? bridges.proton : engineBridges.proton,
+  };
+}
+
+/**
+ * True when the Linux/Hyprland compositor explicitly mutes awdesk's separate
+ * `AitherOS` avatar window into `special:desk-nudge-muted` (or AWDESK_DISABLE_ORB=1).
+ * In that case reserving a 360px top-left avatar slot leaves a giant empty void.
+ */
+function isAvatarHiddenByOs({
+  env = process.env,
+  platform = process.platform,
+  fsImpl = fs,
+  home = os.homedir(),
+} = {}) {
+  if (platform !== "linux") return false;
+  if (env && String(env.AWDESK_FORCE_DOCKED_AVATAR || "").trim() === "1") return false;
+  const orbRaw = env && env.AWDESK_DISABLE_ORB;
+  if (orbRaw != null && ["1", "true", "yes", "on"].includes(String(orbRaw).trim().toLowerCase())) {
+    return true;
+  }
+  try {
+    const ruleFile = path.join(home, ".config", "hypr", "conf.d", "72-desk-avatar-clickthrough.conf");
+    if (fsImpl.existsSync(ruleFile)) {
+      const txt = fsImpl.readFileSync(ruleFile, "utf8");
+      if (/special:desk-nudge-muted/.test(txt) && /title:\^\(Aither\|AitherOS\)\$/.test(txt)) {
+        return true;
+      }
+    }
+  } catch { /* ignore */ }
+  return false;
+}
+
+/**
+ * Default zoom factor for AitherBrowser subviews (web pages, Connect panel, terminal dock).
+ * Under Linux XWayland + Hyprland `force_zero_scaling = true` on HiDPI panels
+ * (e.g. 2560x1600 @ 1.33x reported as width>=2200, scaleFactor=1), 1.0 renders tiny.
+ */
+function defaultBrowserZoom({ platform = process.platform, displayWidth = 0, scaleFactor = 1 } = {}) {
+  const sf = Number(scaleFactor) || 1;
+  const w = Number(displayWidth) || 0;
+  if (platform === "linux" && sf <= 1.05 && w >= 2200) {
+    return w >= 3200 ? 1.5 : 1.25;
+  }
+  return 1.0;
+}
+
+function resolveBrowserBaseZoom() {
+  try {
+    const scr = electron().screen;
+    const disp = scr && typeof scr.getPrimaryDisplay === "function" ? scr.getPrimaryDisplay() : null;
+    if (disp) {
+      return defaultBrowserZoom({
+        platform: process.platform,
+        displayWidth: (disp.size && disp.size.width) || 0,
+        scaleFactor: disp.scaleFactor || 1,
+      });
+    }
+  } catch { /* headless / tests */ }
+  return 1.0;
+}
+
+function applyDefaultViewZoom(wc) {
+  if (!wc || (typeof wc.isDestroyed === "function" && wc.isDestroyed())) return;
+  const z = resolveBrowserBaseZoom();
+  if (z <= 1.01) return;
+  const apply = () => {
+    try {
+      if (!wc.isDestroyed() && typeof wc.setZoomFactor === "function") wc.setZoomFactor(z);
+    } catch { /* closing */ }
+  };
+  apply();
+  if (typeof wc.on === "function") {
+    wc.on("dom-ready", apply);
+  }
+}
+
 function hostDocked() {
+  if (isAvatarHiddenByOs()) return false;
   try { return Boolean(shellHost && shellHost.docked()); } catch { return false; }
 }
 let pushTimer = null;
@@ -1101,6 +1186,7 @@ function createPageView(kind, target, hostedPartition, webPartition = PARTITION)
       webPartition, hostedPartition: target.partition || hostedPartition,
     }))),
   });
+  applyDefaultViewZoom(view.webContents);
   return view;
 }
 
@@ -2626,6 +2712,171 @@ async function importFromEdgeProfile(dir) {
   return r;
 }
 
+async function importFromChromiumProfile({
+  profileDir = "",
+  importCookies = true,
+  importPasswords = true,
+  syncObscura = false,
+  domainFilter = "",
+} = {}) {
+  const id = tabs ? tabs.active : null;
+  if (id != null) setNotice(id, { kind: "info", text: "Importing Chromium bookmarks, history, cookies & logins…" });
+  let ses = null;
+  try { ses = electron().session.fromPartition(PARTITION); } catch { /* headless */ }
+  let vault = null;
+  try { vault = getVault(); } catch { /* headless */ }
+  const r = await require("./browser-edge-import.cjs").importFromChromium({
+    profileDir: profileDir || undefined,
+    library: getLibrary(),
+    electronSession: ses,
+    vault,
+    obscuraBridge: engineBridges.obscura,
+    importCookies: importCookies !== false,
+    importPasswords: importPasswords !== false,
+    syncObscura: Boolean(syncObscura),
+    domainFilter: String(domainFilter || ""),
+  }).catch((error) => ({
+    ok: false,
+    bookmarks: 0,
+    history: 0,
+    cookiesImported: 0,
+    passwordsImported: 0,
+    errors: [String((error && error.message) || error)],
+  }));
+  if (id != null) {
+    setNotice(id, {
+      kind: "info",
+      text: `Chromium import: ${r.bookmarks || 0} bookmarks, ${r.history || 0} history, `
+        + `${r.cookiesImported || 0} cookies (${r.domains || 0} sites), ${r.passwordsImported || 0} saved logins`
+        + `${r.obscuraSynced ? " · synced to Obscura" : ""}`
+        + `${r.errors && r.errors.length ? ` · warnings: ${r.errors.join("; ")}` : ""}.`,
+    });
+  }
+  pushState();
+  return r;
+}
+
+/**
+ * Reconcile AitherBrowser's internal rails with the OS shell mode (Zen vs Command).
+ * - Command mode: OS owns Left Rail (Avatar + Needs You) & Right Rail (awcopilot),
+ *   so AitherBrowser collapses its duplicate inner left rail, right panel & terminal dock.
+ * - Zen mode: AitherBrowser restores its self-contained workspace rails.
+ */
+let savedZenRails = null;
+let lastShellMode = "zen";
+function setRailsState({ railCollapsed, panelCollapsed, dockOpen, shellMode } = {}) {
+  const p = getPrefs();
+  const patch = {};
+  const mode = typeof shellMode === "string" ? shellMode.trim().toLowerCase() : "";
+  if (mode === "command" || mode === "desktop") {
+    if (lastShellMode !== "command") {
+      savedZenRails = {
+        railCollapsed: Boolean(p.railCollapsed),
+        panelCollapsed: Boolean(p.panelCollapsed),
+        dockOpen: Boolean(p.dockOpen),
+      };
+    }
+    lastShellMode = "command";
+    patch.railCollapsed = railCollapsed != null ? Boolean(railCollapsed) : true;
+    patch.panelCollapsed = panelCollapsed != null ? Boolean(panelCollapsed) : true;
+    patch.dockOpen = dockOpen != null ? Boolean(dockOpen) : false;
+  } else if (mode === "zen" || mode === "minimal") {
+    lastShellMode = "zen";
+    const restore = savedZenRails || { railCollapsed: false, panelCollapsed: false, dockOpen: false };
+    patch.railCollapsed = railCollapsed != null ? Boolean(railCollapsed) : restore.railCollapsed;
+    patch.panelCollapsed = panelCollapsed != null ? Boolean(panelCollapsed) : restore.panelCollapsed;
+    patch.dockOpen = dockOpen != null ? Boolean(dockOpen) : false;
+  } else {
+    if (typeof railCollapsed === "boolean") patch.railCollapsed = railCollapsed;
+    if (typeof panelCollapsed === "boolean") patch.panelCollapsed = panelCollapsed;
+    if (typeof dockOpen === "boolean") patch.dockOpen = dockOpen;
+  }
+  if (Object.keys(patch).length) setPrefs(patch);
+  if (win && !win.isDestroyed()) {
+    layout();
+    pushState();
+    sendDockState();
+  }
+  const now = getPrefs();
+  return {
+    ok: true,
+    shellMode: mode || lastShellMode,
+    railCollapsed: Boolean(now.railCollapsed),
+    panelCollapsed: Boolean(now.panelCollapsed),
+    dockOpen: Boolean(now.dockOpen),
+  };
+}
+
+function getActiveTabInfo() {
+  const view = activeView();
+  if (!view) return { open: Boolean(win && !win.isDestroyed()), url: "", title: "" };
+  return {
+    open: true,
+    url: view.webContents.getURL() || "",
+    title: view.webContents.getTitle() || "",
+  };
+}
+
+function launchExternalChromium(url) {
+  const cp = require("node:child_process");
+  const target = String(url || "").trim();
+  if (process.platform === "linux") {
+    const helper = path.join(os.homedir(), ".local", "bin", "awnix-open-browser");
+    if (fs.existsSync(helper)) {
+      const child = cp.spawn(helper, ["--chromium", target], {
+        detached: true,
+        stdio: "ignore",
+        env: { ...process.env, AWNIX_BROWSER_REENTRY: "1" },
+      });
+      if (child && typeof child.unref === "function") child.unref();
+      return { ok: true, url: target, via: "awnix-open-browser --chromium" };
+    }
+    for (const bin of ["chromium", "chromium-browser", "google-chrome"]) {
+      try {
+        const child = cp.spawn(bin, [target], {
+          detached: true,
+          stdio: "ignore",
+          env: { ...process.env, AWNIX_BROWSER_REENTRY: "1" },
+        });
+        if (child && typeof child.unref === "function") child.unref();
+        return { ok: true, url: target, via: bin };
+      } catch { /* next */ }
+    }
+  }
+  return electron().shell.openExternal(target).then(() => ({ ok: true, url: target, via: "shell.openExternal" }));
+}
+
+function triggerDesktopCopilotRail() {
+  return new Promise((resolve) => {
+    const http = require("node:http");
+    const body = Buffer.from(JSON.stringify({ action: "copilot" }));
+    const req = http.request("http://127.0.0.1:47935/cmd", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Content-Length": body.length },
+      timeout: 1500,
+    }, (res) => {
+      res.resume();
+      res.on("end", () => resolve({ ok: res.statusCode >= 200 && res.statusCode < 300 }));
+    });
+    req.on("timeout", () => { req.destroy(); resolve({ ok: false, error: "desktop rail timed out" }); });
+    req.on("error", () => {
+      // Fallback: spawn awnix-shell-mode copilot directly on Linux
+      if (process.platform === "linux") {
+        const bin = path.join(os.homedir(), ".local", "bin", "awnix-shell-mode");
+        if (fs.existsSync(bin)) {
+          try {
+            const c = require("node:child_process").spawn(bin, ["copilot"], { detached: true, stdio: "ignore" });
+            if (c && typeof c.unref === "function") c.unref();
+            return resolve({ ok: true, via: "awnix-shell-mode" });
+          } catch { /* ignore */ }
+        }
+      }
+      resolve({ ok: false, error: "desktop awcopilot rail is not running" });
+    });
+    req.end(body);
+  });
+}
+
 async function makeDefaultBrowser() {
   const { app, shell } = electron();
   const id = tabs.active;
@@ -2672,6 +2923,8 @@ function browserMenu() {
   const zoom = wc ? Math.round(wc.getZoomFactor() * 100) : 100;
   let edgeProfiles = [];
   try { edgeProfiles = require("./browser-edge-import.cjs").edgeProfileDirs(); } catch { /* no Edge */ }
+  let chromiumProfiles = [];
+  try { chromiumProfiles = require("./browser-edge-import.cjs").chromiumProfileDirs(); } catch { /* no Chromium */ }
   const store = require("./browser-webstore.cjs").parseExtensionId(url);
   const { accounts, items: pwSubmenu } = savedPasswordItems(clipboard);
   const template = [
@@ -2697,6 +2950,25 @@ function browserMenu() {
       click: (item) => setPrefs({ translateOffer: item.checked }) },
     { label: "Read aloud", click: () => runBrowserAction("read-aloud") },
     { label: "Open in Edge", enabled: /^https?:/i.test(url) && Boolean(everyday.edgeExecutable()), click: () => runBrowserAction("open-edge") },
+    { label: "Open in Obscura (Stealth)", enabled: /^https?:/i.test(url) && Boolean(engineBridges.obscura), click: () => {
+      if (engineBridges.obscura) void engineBridges.obscura.call("browser_navigate", { url }).catch(() => {});
+    } },
+    { label: "Open in Chuzz (Rust/Blitz)", enabled: /^https?:/i.test(url) && Boolean(engineBridges.chuzz), click: () => {
+      if (engineBridges.chuzz) engineBridges.chuzz.openUrl(url);
+    } },
+    { label: "Proton", submenu: [
+      { label: "Proton Mail", click: () => openTab("you", "https://mail.proton.me") },
+      { label: "Proton Pass", click: () => openTab("you", "https://pass.proton.me") },
+      { label: "Proton Drive", click: () => openTab("you", "https://drive.proton.me") },
+      { label: "Proton Calendar", click: () => openTab("you", "https://calendar.proton.me") },
+      { type: "separator" },
+      { label: "Sync Proton Pass CLI → Vault", click: () => {
+        if (!engineBridges.proton) return;
+        void engineBridges.proton.syncPassToVault({ vault: getVault() }).then((r) => {
+          setNotice(id, { kind: "info", text: r.ok ? `Proton Pass: ${r.imported} logins synced to vault (${r.skipped} already saved).` : (r.error || "Proton Pass sync unavailable") });
+        });
+      } },
+    ] },
     { label: widevineMod.widevineMenuLabel(widevineMod.getWidevine().snapshot()), click: () => runBrowserAction("widevine-check") },
     { type: "separator" },
     { label: "Block ads and trackers", type: "checkbox", checked: ab.enabled(), click: (item) => { ab.setEnabled(item.checked); syncAllCosmetics(); pushState(); } },
@@ -2710,6 +2982,9 @@ function browserMenu() {
       click: () => { void ab.refresh({ force: true }).then(() => pushState()); } },
     { type: "separator" },
     { label: `Passwords (${accounts.length})`, submenu: pwSubmenu },
+    { label: "Import from Chromium (bookmarks, history, cookies & logins)", submenu: chromiumProfiles.length
+      ? chromiumProfiles.map((p) => ({ label: p.name, click: () => { void importFromChromiumProfile({ profileDir: p.dir, importCookies: true, importPasswords: true }); } }))
+      : [{ label: "No Chromium/Chrome profile found", enabled: false }] },
     { label: "Import from Edge", submenu: edgeProfiles.length
       ? edgeProfiles.map((p) => ({ label: `${p.name}: bookmarks and history`, click: () => { void importFromEdgeProfile(p.dir); } }))
       : [{ label: "No Edge profile found", enabled: false }] },
@@ -4840,13 +5115,30 @@ function agentSignIn(url, on) {
  */
 function scheduleContextPush(id) {
   if (!contextPush.enabled() || id !== tabs.active) return;
-  // BROWSER-5: the push feeds every agent's browser_context / browser_context_history,
-  // so an OWNER tab goes only when they shared it. Their own question about the page
-  // ("Ask about this page", desk:browser-ask) is the other door and needs no push.
-  if (!agentMaySee(id)) return;
   // Only WEB pages are "what the user is browsing"; a console page or the signed-in
   // desktop is the desk itself.
   if ((tabs.get(id) || {}).kind !== "web") return;
+  // Always mirror lightweight active-tab metadata (URL + title, zero DOM/field scraping)
+  // to the local awsh context bus (:8362/context/browser) so desktop awcopilot & AitherShell
+  // stay reconciled with AitherBrowser without needing duplicate sidebars.
+  const activeViewNow = viewOf(id);
+  if (activeViewNow) {
+    const rawUrl = activeViewNow.webContents.getURL();
+    if (contextPush.pushable(rawUrl)) {
+      try {
+        const parsed = new URL(rawUrl);
+        void contextPush.postHarnessContext(contextPush.buildPush({
+          url: parsed.href,
+          origin: parsed.origin,
+          pathname: parsed.pathname,
+          title: activeViewNow.webContents.getTitle() || parsed.hostname,
+        }, { trigger: "active_tab" })).catch(() => {});
+      } catch { /* ignore malformed url */ }
+    }
+  }
+  // BROWSER-5: full machine-layer push (OpenGraph, JSON-LD, forms) feeds every agent's
+  // browser_context / browser_context_history, so an OWNER tab goes only when shared.
+  if (!agentMaySee(id)) return;
   clearTimeout(pushTimer);
   pushTimer = setTimeout(async () => {
     // Only the tab on screen is "what the user is looking at".
@@ -4964,6 +5256,20 @@ function createBrowserWindow({ askAgent: ask = null, url = null, home = true } =
     });
   }
   win.once("ready-to-show", () => {
+    // Reconcile initial rail visibility with awnix OS layout mode (Command vs Zen) so
+    // launching AitherBrowser in Command mode never duplicates the OS Left/Right rails.
+    if (process.platform === "linux") {
+      try {
+        const cfgFile = path.join(os.homedir(), ".config", "awnix", "desktop.json");
+        if (fs.existsSync(cfgFile)) {
+          const dcfg = JSON.parse(fs.readFileSync(cfgFile, "utf8"));
+          const lm = String((dcfg && dcfg.layout_mode) || "").trim().toLowerCase();
+          if (lm === "command" || lm === "desktop") {
+            setRailsState({ shellMode: "command" });
+          }
+        }
+      } catch { /* optional on non-awnix hosts */ }
+    }
     ensureDock();
     ensureTaskbar();
     warmTenantEntitlement();
@@ -5062,6 +5368,7 @@ function createAssistantPanel(WebContentsView, panel = ASSISTANT_PANEL) {
   });
   view.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   view.webContents.on("will-navigate", (event) => event.preventDefault());
+  applyDefaultViewZoom(view.webContents);
   void view.webContents.loadFile(path.join(__dirname, panel.html));
   return view;
 }
@@ -5771,9 +6078,41 @@ function wireIpc() {
     if (!fromPanel(event)) return { ok: false };
     const view = activeView();
     const url = view ? view.webContents.getURL() : "";
-    if (!policy.isNavigable(url)) return { ok: false, error: "only http(s) pages open in Chrome" };
-    await electron().shell.openExternal(url);
-    return { ok: true, url };
+    if (!policy.isNavigable(url)) return { ok: false, error: "only http(s) pages open in Chromium" };
+    return launchExternalChromium(url);
+  });
+  ipcMain.handle("desk:browser-open-obscura", async (event) => {
+    if (!fromPanel(event)) return { ok: false };
+    if (!engineBridges.obscura) return { ok: false, error: "Obscura bridge unavailable" };
+    const view = activeView();
+    const url = view ? view.webContents.getURL() : "";
+    if (!policy.isNavigable(url)) return { ok: false, error: "open an http(s) page first" };
+    return engineBridges.obscura.call("browser_navigate", { url });
+  });
+  ipcMain.handle("desk:browser-open-chuzz", async (event) => {
+    if (!fromPanel(event)) return { ok: false };
+    if (!engineBridges.chuzz) return { ok: false, error: "Chuzz bridge unavailable" };
+    const view = activeView();
+    const url = view ? view.webContents.getURL() : "";
+    return engineBridges.chuzz.openUrl(policy.isNavigable(url) ? url : "");
+  });
+  ipcMain.handle("desk:browser-open-proton", async (event, service) => {
+    if (!fromPanel(event)) return { ok: false };
+    const targetUrl = engineBridges.proton
+      ? engineBridges.proton.serviceUrl(service)
+      : "https://mail.proton.me";
+    const opened = openTab("you", targetUrl, { activate: true });
+    return opened && opened.ok ? { ok: true, url: targetUrl } : { ok: false, error: (opened && opened.error) || "could not open Proton" };
+  });
+  ipcMain.handle("desk:browser-open-copilot", async (event) => {
+    if (!fromPanel(event)) return { ok: false };
+    const res = await triggerDesktopCopilotRail();
+    if (res && res.ok) setRailsState({ panelCollapsed: true });
+    return res;
+  });
+  ipcMain.handle("desk:browser-import-chromium", async (event, opts) => {
+    if (!fromPanel(event)) return { ok: false };
+    return importFromChromiumProfile(opts && typeof opts === "object" ? opts : {});
   });
   // Downloads: the panel shows the shelf; "Show" opens only a FINISHED file's folder.
   ipcMain.on("desk:browser-downloads-clear", (event) => {
@@ -6649,6 +6988,10 @@ function browserCommand(verb, arg = "", { askAgent: ask = null, surface = "menu"
       Menu.buildFromTemplate(savedPasswordItems(clipboard).items).popup({ window: win, x: 24, y: chromeHeight() + 8 });
       return { ok: true };
     }
+    case "import-chromium": {
+      raise();
+      return importFromChromiumProfile({ importCookies: true, importPasswords: true });
+    }
     case "import-edge": {
       raise();
       let profiles = [];
@@ -6963,4 +7306,10 @@ module.exports = {
     return () => geometryListeners.delete(listener);
   },
   reconcileContentBounds,
+  isAvatarHiddenByOs,
+  defaultBrowserZoom,
+  setEngineBridges,
+  setRailsState,
+  importFromChromiumProfile,
+  getActiveTabInfo,
 };

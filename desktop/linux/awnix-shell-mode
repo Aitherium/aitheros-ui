@@ -189,17 +189,21 @@ def compute_attached_left_margin(
     mon_rect: Tuple[int, int, int, int],
     width_px: int,
 ) -> int:
-    """Compute LayerShell LEFT margin to attach Left Rail snugly to Desk's left border."""
+    """Compute LayerShell LEFT margin to attach Left Rail snugly to Desk's left border.
+
+    If there is room to the left of Desk, snuggle directly to its left edge.
+    If there is NOT enough room (Desk starts closer than width_px + 4 to the left edge),
+    dock flush at the left screen edge (margin 0) rather than overlapping on top of Desk.
+    """
     if not desk_client:
         return 0
     mx, _my, mw, _mh = mon_rect
     at = desk_client.get("at") or [mx, 0]
     dx = int(at[0])
-    # Place directly to the left of Desk if there's room, otherwise flush at Desk's left edge
     margin = (dx - mx) - width_px - 4
     if margin < 0:
-        margin = max(0, min(dx - mx, max(0, mw - width_px)))
-    return max(0, margin)
+        return 0
+    return max(0, min(margin, max(0, mw - width_px)))
 
 
 def _is_awconnect_class(cls_name: Any) -> bool:
@@ -3176,15 +3180,16 @@ def _place_awconnect(
                 batch_cmds.append(f"dispatch movetoworkspacesilent {target_ws},address:{addr}")
             if not info.get("floating"):
                 batch_cmds.append(f"dispatch setfloating address:{addr}")
-            # When attached to a full-width Desk window, gently trim Desk's width so Copilot sits beside it cleanly
-            if mode == "desk" and desk_win:
+            # When summoning onto a full-width Desk window, trim Desk's width ONCE so Copilot sits beside it cleanly
+            # without entering a repeated resize fight with Hyprland/Stage Manager.
+            if mode == "desk" and desk_win and was_hidden:
                 d_addr = str(desk_win.get("address") or "")
                 d_at = desk_win.get("at") or [mx, ry]
                 d_sz = desk_win.get("size") or [mw, rh]
                 dx, dy, dw, dh = int(d_at[0]), int(d_at[1]), int(d_sz[0]), int(d_sz[1])
-                if d_addr and (dx + dw) > (rx - 4):
-                    new_dw = max(560, (rx - 6) - dx)
-                    if new_dw < dw:
+                if d_addr and (dx + dw) > (rx + 16):
+                    new_dw = max(800, (rx - 6) - dx)
+                    if new_dw < dw - 16:
                         batch_cmds.append(f"dispatch resizewindowpixel exact {new_dw} {dh},address:{d_addr}")
             if mode == "float":
                 # Float mode: only set initial floating geometry when summoning from hidden; allow user drag/resize freely
@@ -3753,7 +3758,9 @@ def _run_left_rail() -> int:
                     if int((c.get("workspace") or {}).get("id") or 0) != ws_id:
                         continue
                     cls = str(c.get("class") or "").lower()
-                    if cls in ("desk", "") or "taskbar" in cls or "sidepanel" in cls:
+                    if not cls or "taskbar" in cls or "sidepanel" in cls:
+                        continue
+                    if cls == "desk" and not _is_desk_user_client(c):
                         continue
                     at = c.get("at") or [0, 0]
                     sz = c.get("size") or [0, 0]
@@ -3779,10 +3786,8 @@ def _run_left_rail() -> int:
                     return False
                 if st["expanded"] and st["pinned"] and st["mode"] == "push":
                     actual_w = max(int(st["width"]), int(win.get_width() or 0), int(outer.get_allocated_width() or 0))
-                    if hasattr(ls, "auto_exclusive_zone_enable"):
-                        ls.auto_exclusive_zone_enable(win)
-                    else:
-                        ls.set_exclusive_zone(win, actual_w)
+                    ls.set_margin(win, ls.Edge.LEFT, 0)
+                    ls.set_exclusive_zone(win, actual_w)
                     st["last_ez"] = actual_w
             except Exception:
                 pass
@@ -3814,17 +3819,21 @@ def _run_left_rail() -> int:
                 win.set_size_request(w, -1)
                 win.set_default_size(w, 900)
                 if ls is not None and ls.is_supported():
-                    left_m = int(st.get("last_desk_margin") or 0) if st.get("attach") == "desk" else 0
+                    # CRITICAL: never combine a non-zero LEFT margin with a pushing exclusive_zone.
+                    # On Wayland wlr-layer-shell, auto_exclusive_zone includes margin (margin + width),
+                    # which shifts Desk right -> grows margin -> shrinks Desk in an infinite feedback loop.
+                    is_pushing = spec["layer"] == "top" and spec["exclusive_zone"] >= 180
+                    left_m = 0 if is_pushing else (int(st.get("last_desk_margin") or 0) if st.get("attach") == "desk" else 0)
                     ls.set_margin(win, ls.Edge.LEFT, left_m)
                     ls.set_layer(win, ls.Layer.TOP if spec["layer"] == "top" else ls.Layer.OVERLAY)
                     ls.set_keyboard_mode(win, ls.KeyboardMode.ON_DEMAND)
-                    if spec["layer"] == "top" and spec["exclusive_zone"] >= 180 and hasattr(ls, "auto_exclusive_zone_enable"):
-                        ls.auto_exclusive_zone_enable(win)
+                    if is_pushing:
+                        ls.set_exclusive_zone(win, w)
                     else:
                         ls.set_exclusive_zone(win, int(spec["exclusive_zone"]))
                     win.queue_resize()
                     st["last_layer"] = spec["layer"]
-                    st["last_ez"] = spec["exclusive_zone"]
+                    st["last_ez"] = w if is_pushing else spec["exclusive_zone"]
                 rev.set_reveal_child(True)
                 if was_collapsed:
                     rev_box.remove_css_class("rail-materialize")
@@ -4115,7 +4124,9 @@ def _run_left_rail() -> int:
                     dw = _find_active_desk_user_window()
                     if dw:
                         _, mx, my, mw, mh = _get_monitor_rect()
-                        margin = compute_attached_left_margin(dw, (mx, my, mw, mh), int(st["width"]))
+                        # In push mode the rail docks flush at margin=0 (never shift-loop against Hyprland reserved area)
+                        is_push = bool(st["pinned"] and st["mode"] == "push")
+                        margin = 0 if is_push else compute_attached_left_margin(dw, (mx, my, mw, mh), int(st["width"]))
                         if not st["expanded"] or margin != st.get("last_desk_margin"):
                             st["last_desk_margin"] = margin
                             st["expanded"] = True
@@ -4126,6 +4137,11 @@ def _run_left_rail() -> int:
                         st["last_desk_margin"] = 0
                         st["expanded"] = False
                         _apply_geometry(persist=False)
+                    elif st.get("last_desk_margin", 0) != 0:
+                        # Pinned on a workspace without an active Desk window: snap back to left screen edge (0)
+                        st["last_desk_margin"] = 0
+                        if ls is not None and ls.is_supported():
+                            ls.set_margin(win, ls.Edge.LEFT, 0)
             except Exception:
                 pass
             return True
@@ -5430,12 +5446,12 @@ def _run_right_awconnect_handle(start_open: bool = False) -> int:
                             sz = c.get("size") or [0, 0]
                             obs = (int(at[0]), int(at[1]), int(sz[0]), int(sz[1]))
                             eff_w = max(int(st["width"]), int(sz[0] or st["width"]))
-                            eff_x = mx + max(0, mw - eff_w)
+                            eff_x = want_x if desk_win else (mx + max(0, mw - eff_w))
                             target_sig = (eff_x, ry, eff_w, rh, bool(st["pinned"]))
                             drifted_right = (
-                                abs(obs[0] - eff_x) > 16
-                                or abs(obs[1] - ry) > 16
-                                or abs(obs[3] - rh) > 24
+                                abs(obs[0] - eff_x) > 24
+                                or abs(obs[1] - ry) > 24
+                                or abs(obs[3] - rh) > 32
                             )
                             if drifted_right and st.get("guard_settled") != (obs, target_sig):
                                 _place_awconnect(eff_w, visible=True, pinned=st["pinned"], monitor_name=mon_name)
@@ -5598,6 +5614,46 @@ def _dispatch_taskbar_cmd(data: Dict[str, Any]) -> Dict[str, Any]:
     return {"ok": True, "action": act}
 
 
+def _focus_window_safely(addr: str) -> Dict[str, Any]:
+    """Focus a window without trapping it inside a phantom special:hotbar / special:minimized overlay."""
+    if not addr or not addr.startswith("0x"):
+        return {"ok": False, "error": "bad address"}
+    rescued_from = ""
+    target_ws_id: Optional[int] = None
+    try:
+        clients = json.loads(_hyprctl("clients", "-j") or "[]")
+        aw = json.loads(_hyprctl("activeworkspace", "-j") or "{}")
+        active_ws = int(aw.get("id") or 1)
+        if active_ws < 1:
+            active_ws = 1
+        target = next((c for c in clients if str(c.get("address") or "").lower() == addr.lower()), None)
+        if target:
+            ws_obj = target.get("workspace") or {}
+            ws_name = str(ws_obj.get("name") or "")
+            ws_id = int(ws_obj.get("id") or 0)
+            if ws_id < 0 or ws_name.startswith(("special:hotbar", "special:minimized", "special:stage")):
+                rescued_from = ws_name or str(ws_id)
+                target_ws_id = active_ws
+                _hyprctl("dispatch", "movetoworkspacesilent", f"{active_ws},address:{addr}")
+                mons = json.loads(_hyprctl("monitors", "-j") or "[]")
+                for m in mons:
+                    sp = str((m.get("specialWorkspace") or {}).get("name") or "")
+                    if sp.startswith(("special:hotbar", "special:minimized")):
+                        sp_short = sp.split("special:", 1)[-1]
+                        if sp_short:
+                            _hyprctl("dispatch", "togglespecialworkspace", sp_short)
+            elif ws_id >= 1 and ws_id != active_ws:
+                _hyprctl("dispatch", "workspace", str(ws_id))
+    except Exception:
+        pass
+    _hyprctl("dispatch", "focuswindow", f"address:{addr}")
+    out: Dict[str, Any] = {"ok": True, "address": addr}
+    if rescued_from:
+        out["rescued_from"] = rescued_from
+        out["workspace"] = target_ws_id
+    return out
+
+
 def _start_window_bridge() -> None:
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -5696,7 +5752,7 @@ def _start_window_bridge() -> None:
             addr = str(data.get("address") or "")
             res: Dict[str, Any] = {"ok": True}
             if path == "/focus" and addr.startswith("0x"):
-                _hyprctl("dispatch", "focuswindow", f"address:{addr}")
+                res = _focus_window_safely(addr)
             elif path == "/close" and addr.startswith("0x"):
                 _hyprctl("dispatch", "closewindow", f"address:{addr}")
             elif path == "/cmd":

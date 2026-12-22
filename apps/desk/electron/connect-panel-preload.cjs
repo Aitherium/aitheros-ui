@@ -13,8 +13,15 @@ contextBridge.exposeInMainWorld("aitherAssist", {
   selection: () => ipcRenderer.invoke("desk:browser-selection"),
   /** Hand a task on this page to an agent (it works in its own tab). */
   task: (instruction) => ipcRenderer.invoke("desk:browser-task", String(instruction ?? "")),
-  /** The page on screen, in the owner's own browser (their signed-in Chrome). */
+  /** The page on screen, in the owner's own browser (their signed-in Chrome/Chromium). */
   openExternal: () => ipcRenderer.invoke("desk:browser-open-external"),
+  /** Open the active page in stealth Obscura (:3000), Rust/Blitz Chuzz, Proton, or desktop awcopilot. */
+  openObscura: () => ipcRenderer.invoke("desk:browser-open-obscura"),
+  openChuzz: () => ipcRenderer.invoke("desk:browser-open-chuzz"),
+  openProton: (service = "mail") => ipcRenderer.invoke("desk:browser-open-proton", String(service || "mail")),
+  openCopilot: () => ipcRenderer.invoke("desk:browser-open-copilot"),
+  /** One-click Chromium import (bookmarks, history, v10 cookies & saved logins). */
+  importChromium: (opts = {}) => ipcRenderer.invoke("desk:browser-import-chromium", opts || {}),
   /** The Agents tab: AGENTS_VIEW v1 (agents-panel.cjs) -- live sessions, open cards, the room. */
   agents: () => ipcRenderer.invoke("desk:browser-agents"),
   /** Answer an open card with one of ITS option keys (main re-checks both, then the Inbox's path). */

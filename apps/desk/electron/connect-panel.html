@@ -26,9 +26,10 @@
   #status { margin-top: 6px; font-size: 12px; color: var(--muted); }
   #status.turn { color: var(--warning); }
   #status.driving { color: var(--agent-purple); }
-  nav { display: flex; gap: 2px; padding: 6px 8px 0; border-bottom: 1px solid var(--line); }
-  nav button { border: 0; background: none; color: var(--muted); padding: 6px 10px; cursor: pointer; font: inherit;
-    border-bottom: 2px solid transparent; }
+  nav { display: flex; gap: 2px; padding: 6px 6px 0; border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: none; }
+  nav::-webkit-scrollbar { display: none; }
+  nav button { border: 0; background: none; color: var(--muted); padding: 6px 8px; cursor: pointer; font: inherit;
+    border-bottom: 2px solid transparent; white-space: nowrap; flex: none; font-size: 12px; }
   nav button[aria-selected="true"] { color: var(--fg); border-bottom-color: var(--brand, var(--agent-purple)); }
   nav .count { font-size: 10px; margin-left: 4px; color: var(--muted); }
   section { flex: 1; display: none; flex-direction: column; min-height: 0; }
@@ -51,7 +52,7 @@
     font-weight: 600; cursor: pointer; }
   .primary:disabled { opacity: .5; cursor: default; }
   #taskOut { flex: 1; overflow: auto; padding: 10px 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
-  .actions { display: flex; gap: 6px; padding: 8px 12px; border-top: 1px solid var(--line); }
+  .actions { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 10px; border-top: 1px solid var(--line); }
   #dllist { flex: 1; overflow: auto; padding: 8px 12px; }
   .dl { display: flex; gap: 8px; align-items: center; padding: 5px 0; font-size: 12px; }
   .dl .n { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -173,7 +174,12 @@ It works in its own tab with a purple dot. Captchas, passwords, payments and the
   </section>
 
   <div class="actions">
-    <button id="chrome" title="Open this page in your own browser (your signed-in Chrome)">Open in Chrome</button>
+    <button id="copilot" title="Hand off to desktop awcopilot rail (collapses duplicate side panel)">awcopilot</button>
+    <button id="obscura" title="Open this page in stealth Obscura (:3000)">Obscura</button>
+    <button id="chuzz" title="Open this page in Rust/Blitz Chuzz">Chuzz</button>
+    <button id="proton" title="Open Proton Mail / Bridge">Proton</button>
+    <button id="import-chromium" title="Import bookmarks, history, sessions & logins from Chromium">Import Chromium</button>
+    <button id="chrome" title="Open this page in external Chromium/Chrome">Chrome</button>
   </div>
 <script>
   const api = window.aitherAssist;
@@ -328,11 +334,56 @@ It works in its own tab with a purple dot. Captchas, passwords, payments and the
     }
   };
 
-  // Open in Chrome
+  // Sovereign engine + import bar
   $("chrome").onclick = async () => {
     const res = await api.openExternal();
-    if (!res || !res.ok) $("status").textContent = (res && res.error) || "could not open it in Chrome";
+    if (!res || !res.ok) $("status").textContent = (res && res.error) || "could not open in Chromium";
   };
+  if ($("copilot") && typeof api.openCopilot === "function") {
+    $("copilot").onclick = async () => {
+      const res = await api.openCopilot();
+      $("status").textContent = res && res.ok ? "Handed off to desktop awcopilot." : ((res && res.error) || "awcopilot unavailable");
+    };
+  }
+  if ($("obscura") && typeof api.openObscura === "function") {
+    $("obscura").onclick = async () => {
+      $("status").textContent = "Opening in Obscura…";
+      const res = await api.openObscura();
+      $("status").textContent = res && res.ok ? "Opened in stealth Obscura." : ((res && res.error) || "Obscura unavailable");
+    };
+  }
+  if ($("chuzz") && typeof api.openChuzz === "function") {
+    $("chuzz").onclick = async () => {
+      $("status").textContent = "Launching Chuzz…";
+      const res = await api.openChuzz();
+      $("status").textContent = res && res.ok ? "Opened in Chuzz (Rust/Blitz)." : ((res && res.error) || "Chuzz unavailable");
+    };
+  }
+  if ($("proton") && typeof api.openProton === "function") {
+    $("proton").onclick = async () => {
+      const res = await api.openProton("mail");
+      if (!res || !res.ok) $("status").textContent = (res && res.error) || "Proton unavailable";
+    };
+  }
+  if ($("import-chromium") && typeof api.importChromium === "function") {
+    $("import-chromium").onclick = async () => {
+      const btn = $("import-chromium");
+      btn.disabled = true;
+      $("status").textContent = "Importing Chromium bookmarks, history, cookies & logins…";
+      try {
+        const r = await api.importChromium({ importCookies: true, importPasswords: true });
+        if (r && r.ok) {
+          $("status").textContent = `Imported ${r.bookmarks || 0} bookmarks, ${r.history || 0} history, ${r.cookiesImported || 0} cookies (${r.domains || 0} sites), ${r.passwordsImported || 0} logins.`;
+        } else {
+          $("status").textContent = (r && r.errors && r.errors.length ? r.errors.join("; ") : (r && r.error)) || "Chromium import finished with warnings.";
+        }
+      } catch (e) {
+        $("status").textContent = String((e && e.message) || e);
+      } finally {
+        btn.disabled = false;
+      }
+    };
+  }
 
   // Downloads
   const STATE_TEXT = { progressing: "downloading", completed: "done", cancelled: "cancelled",
