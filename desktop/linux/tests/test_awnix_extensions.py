@@ -509,6 +509,40 @@ def test_awnix_appify_install_and_remove_registers_and_unregisters_extension(tmp
     assert "awnix-app-linear-app-aitherium-inbox" not in hypr_conf.read_text(encoding="utf-8")
 
 
+def test_scaffold_gtk4_app_id_matches_application_id_and_compiled_rules(tmp_path: Path):
+    out_dir = tmp_path / "pulse-meter"
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+
+    scaf = ext_reg.scaffold_extension("pulse-meter", name="Pulse Meter", runtime="gtk4", out_dir=out_dir)
+    assert scaf["ok"] is True
+    manifest = scaf["manifest"]
+    expected_app_id = "com.aitherium.ext.pulse_meter"
+    assert manifest["app_id"] == expected_app_id
+    assert "awnix-ext-pulse-meter" in manifest["alt_classes"]
+
+    script_src = (out_dir / "pulse-meter.py").read_text(encoding="utf-8")
+    assert f"application_id={expected_app_id!r}" in script_src
+
+    reg = ext_reg.register_extension(
+        scaf["manifest_path"],
+        verify=True,
+        home=fake_home,
+        reload_hypr=False,
+        include_bundled=False,
+    )
+    assert reg["ok"] is True
+    hypr_txt = Path(reg["hypr_conf_path"]).read_text(encoding="utf-8")
+    assert "com\\.aitherium\\.ext\\.pulse_meter" in hypr_txt
+    desk_txt = Path(reg["desktop_path"]).read_text(encoding="utf-8")
+    assert f"StartupWMClass={expected_app_id}" in desk_txt
+
+    # Digit-leading GTK4 extension id stays valid for GLib GApplication and matches manifest app_id
+    scaf_num = ext_reg.scaffold_extension("3d-lab", name="3D Lab", runtime="gtk4", out_dir=tmp_path / "3d-lab")
+    assert scaf_num["manifest"]["app_id"] == "com.aitherium.ext._3d_lab"
+    assert "application_id='com.aitherium.ext._3d_lab'" in (tmp_path / "3d-lab" / "3d-lab.py").read_text(encoding="utf-8")
+
+
 def test_hygiene_pure_lf_and_no_forbidden_literals():
     owned_files = [
         LINUX_DIR / "awnix_extensions.py",

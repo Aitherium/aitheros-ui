@@ -1315,6 +1315,7 @@ def scaffold_extension(
 
     created_files: List[str] = []
     app_id = derive_app_id(ext_id, runtime)
+    alt_classes: List[str] = []
     requires: List[Dict[str, str]] = []
     smoke_cmd: Optional[List[str]] = None
     capabilities: List[str] = []
@@ -1349,6 +1350,12 @@ def scaffold_extension(
         requires = [{"cmd": "python3"}]
         capabilities = ["theme", "clipboard", "notify"]
     elif runtime == "gtk4":
+        gtk_seg = ext_id.replace("-", "_")
+        if gtk_seg and gtk_seg[0].isdigit():
+            gtk_seg = f"_{gtk_seg}"
+        gtk_app_id = f"com.aitherium.ext.{gtk_seg}"
+        app_id = gtk_app_id
+        alt_classes = [f"awnix-ext-{ext_id}"]
         script_path = target_dir / f"{ext_id}.py"
         script_src = (
             "#!/usr/bin/env python3\n"
@@ -1362,7 +1369,7 @@ def scaffold_extension(
             "    import gi\n"
             "    gi.require_version('Gtk', '4.0')\n"
             "    from gi.repository import Gtk\n"
-            f"    app = Gtk.Application(application_id='com.aitherium.ext.{ext_id.replace('-', '_')}')\n"
+            f"    app = Gtk.Application(application_id={gtk_app_id!r})\n"
             "    def on_activate(a):\n"
             f"        win = Gtk.ApplicationWindow(application=a, title={display_name!r})\n"
             "        win.set_default_size(960, 640)\n"
@@ -1412,7 +1419,7 @@ def scaffold_extension(
         "runtime": runtime,
         "entry": entry,
         "app_id": app_id,
-        "alt_classes": [],
+        "alt_classes": alt_classes,
         "window": {
             "floating": True,
             "width": 1120,
