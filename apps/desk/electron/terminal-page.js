@@ -217,7 +217,7 @@
     pane.className = "pane";
     pane.hidden = true;
     $("panes").appendChild(pane);
-    const term = new window.Terminal({ fontFamily: "JetBrains Mono, Cascadia Mono, Fira Code, Consolas, monospace", fontSize: 14,
+    const term = new window.Terminal({ fontFamily: "JetBrains Mono, Cascadia Mono, Fira Code, Consolas, monospace", fontSize: 15,
       cursorBlink: true, scrollback: 10000, allowProposedApi: false, theme: theme() });
     const fit = new window.FitAddon.FitAddon();
     term.loadAddon(fit);
@@ -228,10 +228,17 @@
     pane.addEventListener("mousedown", () => {
       if (active === info.id) term.focus();
     });
-    // Let tab-management shortcuts bubble to document and support standard Linux Ctrl+Shift+C / Ctrl+Shift+V.
+    // Let tab-management & zoom shortcuts bubble cleanly and support standard Linux Ctrl+Shift+C / Ctrl+Shift+V.
     term.attachCustomKeyEventHandler((e) => {
       if (e.type !== "keydown") return true;
       const k = (e.key || "").toLowerCase();
+      const c = e.code || "";
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        if (k === "=" || k === "+" || k === "-" || k === "_" || k === "0"
+          || c === "Equal" || c === "Minus" || c === "Digit0" || c === "NumpadAdd" || c === "NumpadSubtract" || c === "Numpad0") {
+          return false;
+        }
+      }
       if (e.ctrlKey && e.shiftKey && (k === "t" || k === "a" || k === "w")) return false;
       if (e.ctrlKey && e.key === "Tab") return false;
       if (e.ctrlKey && e.shiftKey && k === "c") {
@@ -627,6 +634,41 @@
         const r = await api.openInBrowser(active || "");
         if (r && !r.ok) status(r.error || "could not open browser shell");
       };
+    }
+    const ZOOM_KEY = "aither.terminal.zoomFactor";
+    const applyZoomState = (st) => {
+      if (!st || !st.ok && st.factor == null) return;
+      const zReset = $("ctx-zoom-reset");
+      if (zReset && st.pct) zReset.textContent = `${st.pct}%`;
+      if (st.factor) {
+        try { localStorage.setItem(ZOOM_KEY, String(st.factor)); } catch { /* ignore */ }
+      }
+      const cur = tabs.get(active);
+      if (cur) requestAnimationFrame(() => fitTab(cur));
+    };
+    if (typeof api.zoom === "function") {
+      const zOut = $("ctx-zoom-out");
+      const zReset = $("ctx-zoom-reset");
+      const zIn = $("ctx-zoom-in");
+      if (zOut) zOut.onclick = () => void api.zoom("out").then(applyZoomState);
+      if (zReset) zReset.onclick = () => void api.zoom("reset").then(applyZoomState);
+      if (zIn) zIn.onclick = () => void api.zoom("in").then(applyZoomState);
+      if (typeof api.onZoom === "function") api.onZoom(applyZoomState);
+      $("panes").addEventListener("wheel", (e) => {
+        if (!e.ctrlKey && !e.metaKey) return;
+        e.preventDefault();
+        void api.zoom(e.deltaY < 0 ? "in" : "out").then(applyZoomState);
+      }, { passive: false });
+      try {
+        const savedZoom = Number(localStorage.getItem(ZOOM_KEY) || "0");
+        if (Number.isFinite(savedZoom) && savedZoom >= 0.7 && savedZoom <= 2.5) {
+          void api.zoom(String(savedZoom)).then(applyZoomState);
+        } else {
+          void api.zoom("get").then(applyZoomState);
+        }
+      } catch {
+        void api.zoom("get").then(applyZoomState);
+      }
     }
     if (typeof api.onCommand === "function") {
       api.onCommand(async (cmd) => {

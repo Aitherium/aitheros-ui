@@ -37,6 +37,13 @@ contextBridge.exposeInMainWorld("aitherTerminal", {
   setCaptureMode: (patch) => ipcRenderer.invoke("desk:terminal-capture-mode", patch || {}),
   /** Continue this live session inside the browser / awcopilot web shell (:8362/shell). */
   openInBrowser: (id) => ipcRenderer.invoke("desk:terminal-open-in-browser", String(id || "")),
+  /** Symmetric zoom controls ("in" | "out" | "reset" | "get" | numeric factor). */
+  zoom: (action) => ipcRenderer.invoke("desk:terminal-zoom", String(action || "get")),
+  onZoom: (listener) => {
+    const handler = (_event, state) => listener(state || {});
+    ipcRenderer.on("desk:terminal-zoom-changed", handler);
+    return () => ipcRenderer.off("desk:terminal-zoom-changed", handler);
+  },
   onCommand: (listener) => {
     const handler = (_event, cmd) => listener(cmd || {});
     ipcRenderer.on("desk:terminal-command", handler);
