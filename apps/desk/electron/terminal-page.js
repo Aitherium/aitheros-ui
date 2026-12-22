@@ -1086,6 +1086,7 @@
 
   // Wire shared 2-finger trackpad gestures + middle-click close + double-click new tab on strip.
   if (window.AitherTabGestures && typeof window.AitherTabGestures.attachTabGestures === "function") {
+    const closeArmHint = "Swipe ↓ again to close tab";
     window.AitherTabGestures.attachTabGestures($("tabs"), {
       tabSelector: ".tab",
       dblClickContainer: DOCK ? null : $("strip"),
@@ -1095,7 +1096,12 @@
       getTabIds: () => orderedVisibleIds(),
       getActiveTabId: () => active,
       onCycle: (targetId) => { if (targetId) activateById(targetId); },
-      onClose: (targetId) => { if (targetId) void closeTab(targetId); },
+      onCloseArm: () => status(closeArmHint),
+      onCloseDisarmed: () => { if ($("status").textContent === closeArmHint) status(""); },
+      onClose: (targetId) => {
+        if ($("status").textContent === closeArmHint) status("");
+        if (targetId) void closeTab(targetId);
+      },
       onCloseBlocked: () => status("Pinned tab — right-click to unpin before closing"),
       onNewTab: () => { void startDirect("terminal", activeCwd()); },
     });

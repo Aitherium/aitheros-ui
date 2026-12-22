@@ -246,15 +246,47 @@ def test_super_3f_down_closes_targeted_user_window_and_respects_long_super_hold(
     assert g._is_super_held() is False
     assert st.read_text(encoding="utf-8").strip() == "0"
 
-    # 2. By default (super_3f_down_close=True), Super + 3F Down closes the targeted user window
+    # 2. By default (super_3f_down_close=True, super_3f_down_double_swipe_close=True),
+    #    1st Super + 3F Down ARMS the targeted user window; 2nd deliberate swipe within window CLOSES it.
     dispatches = []
+    osd_msgs = []
+    batches = []
+    clock = [100.0]
+    g._CLOSE_CONFIRM_GATE.reset()
     monkeypatch.setattr(g, "load_config", lambda: dict(g.DEFAULT_CONFIG))
-    monkeypatch.setattr(g, "_osd", lambda _msg: None)
+    monkeypatch.setattr(g, "_osd", lambda msg, **_kw: osd_msgs.append(msg))
+    monkeypatch.setattr(g, "_touch_layout_self", lambda: None)
+    monkeypatch.setattr(g, "_hypr_batch", lambda cmds: batches.append(list(cmds)))
     monkeypatch.setattr(g, "_has_workspace_fullscreen", lambda: False)
+    monkeypatch.setattr(g.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(
         g,
         "_resolve_active_user_window",
         lambda prefer_cursor=True: {"address": "0xfeedface", "class": "foot", "title": "Terminal"},
+    )
+    with mock.patch.object(g, "hypr_dispatch", side_effect=lambda cmd, arg="": dispatches.append((cmd, arg))):
+        # 1st swipe arms only (no closewindow yet)
+        g.trigger_swipe(3, 4.0, 120.0, super_held_override=True)
+        assert not any(cmd in ("closewindow", "killactive") for cmd, _ in dispatches), dispatches
+        assert g._CLOSE_CONFIRM_GATE.is_armed("0xfeedface", now=clock[0]) is True
+        assert any("Swipe ↓ again to close" in m for m in osd_msgs), osd_msgs
+        # Same-swipe bounce (< min_gap_s) is ignored
+        clock[0] = 100.05
+        g.trigger_swipe(3, 4.0, 120.0, super_held_override=True)
+        assert not any(cmd in ("closewindow", "killactive") for cmd, _ in dispatches), dispatches
+        # 2nd deliberate swipe within window confirms & closes
+        clock[0] = 100.65
+        g.trigger_swipe(3, 4.0, 120.0, super_held_override=True)
+    assert ("closewindow", "address:0xfeedface") in dispatches, dispatches
+    assert g._CLOSE_CONFIRM_GATE.is_armed() is False
+
+    # 2a. Opt-out (super_3f_down_double_swipe_close=False) restores immediate single-swipe close
+    dispatches.clear()
+    g._CLOSE_CONFIRM_GATE.reset()
+    monkeypatch.setattr(
+        g,
+        "load_config",
+        lambda: {**g.DEFAULT_CONFIG, "super_3f_down_double_swipe_close": False},
     )
     with mock.patch.object(g, "hypr_dispatch", side_effect=lambda cmd, arg="": dispatches.append((cmd, arg))):
         g.trigger_swipe(3, 4.0, 120.0, super_held_override=True)
@@ -262,6 +294,7 @@ def test_super_3f_down_closes_targeted_user_window_and_respects_long_super_hold(
 
     # 2b. Explicit opt-out (super_3f_down_close=False) disables closing on Super + 3F Down
     dispatches.clear()
+    g._CLOSE_CONFIRM_GATE.reset()
     monkeypatch.setattr(g, "load_config", lambda: {**g.DEFAULT_CONFIG, "super_3f_down_close": False})
     with mock.patch.object(g, "hypr_dispatch", side_effect=lambda cmd, arg="": dispatches.append((cmd, arg))):
         g.trigger_swipe(3, 4.0, 120.0, super_held_override=True)
@@ -327,7 +360,11 @@ def test_swipe_down_closer_live_implode_cancel_handoff_and_zen_taskbar_protectio
     assert g._close_target_user_window(target=desk_shell) is False
     assert not dispatches
 
-    # 2. SwipeDownCloser: deliberate pull closes target & schedules still-open recovery; pull-back cancels & restores
+    # 2. SwipeDownCloser: 1st deliberate pull ARMS (springs back at armed alpha, no close);
+    #    2nd deliberate pull within window implodes & dispatches closewindow; pull-back cancels & restores.
+    clock = [200.0]
+    g._CLOSE_CONFIRM_GATE.reset()
+    monkeypatch.setattr(g.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(g, "_resolve_active_user_window", lambda prefer_cursor=True: dict(aither_browser))
     monkeypatch.setattr(g, "_hypr_json", lambda args: [dict(aither_browser)] if args == ["clients"] else [])
 
@@ -342,7 +379,7 @@ def test_swipe_down_closer_live_implode_cancel_handoff_and_zen_taskbar_protectio
     assert not dispatches
     assert any("alpha 1.00 lock" in c for c in batches[-1])
 
-    # Deliberate downward pull -> implodes and dispatches closewindow address:0xbrow
+    # 1st deliberate downward pull -> ARMS 0xbrow (springs back at armed alpha, does NOT close yet!)
     batches.clear()
     dispatches.clear()
     monkeypatch.setattr(closer, "_schedule_still_open_recovery", lambda *_a, **_k: None)
@@ -351,11 +388,24 @@ def test_swipe_down_closer_live_implode_cancel_handoff_and_zen_taskbar_protectio
     closer.last_apply = 0.0
     assert closer.update(14.0, 52.0, 18.0) is True
     assert closer.end(cancelled=False) is True
-    assert ("closewindow", "address:0xbrow") in dispatches
+    assert not dispatches
+    assert g._CLOSE_CONFIRM_GATE.is_armed("0xbrow", now=clock[0]) is True
 
-    # 3. Seamless handoff when Super arrives 30ms late after SwipeDownMinimizer already engaged
+    # 2nd deliberate downward pull within window -> implodes and dispatches closewindow address:0xbrow
+    clock[0] = 200.80
+    closer.begin(ws_before=2)
+    assert closer.update(10.0, 16.0, 16.0) is True
+    closer.last_apply = 0.0
+    assert closer.update(14.0, 52.0, 18.0) is True
+    assert closer.end(cancelled=False) is True
+    assert ("closewindow", "address:0xbrow") in dispatches
+    assert g._CLOSE_CONFIRM_GATE.is_armed() is False
+
+    # 3. Seamless handoff when Super arrives 30ms late after SwipeDownMinimizer already engaged:
+    #    1st drag arms 0xide; 2nd fast flick (even with slight diagonal wrist drift) confirms & closes 0xide!
     batches.clear()
     dispatches.clear()
+    g._CLOSE_CONFIRM_GATE.reset()
     tiled_app = {
         "address": "0xide",
         "class": "antigravity",
@@ -384,16 +434,35 @@ def test_swipe_down_closer_live_implode_cancel_handoff_and_zen_taskbar_protectio
     closer2.last_apply = 0.0
     assert closer2.update(6.0, 48.0, 14.0) is True
     assert closer2.end(cancelled=False) is True
-    assert ("closewindow", "address:0xide") in dispatches
+    assert not dispatches
+    assert g._CLOSE_CONFIRM_GATE.is_armed("0xide", now=clock[0]) is True
 
-    # 4. Forgiving Super+3F Down cone (slight diagonal wrist drift) closes instead of carrying or centering
-    dispatches.clear()
+    # 4. Forgiving Super+3F Down cone (slight diagonal wrist drift) confirms armed close instead of carrying/centering
+    clock[0] = 201.40
     g.trigger_swipe(3, 24.0, 34.0, ws_before=2, super_held_override=True)
     assert ("closewindow", "address:0xide") in dispatches
     assert not any("snap center" in arg or cmd == "movetoworkspace" for cmd, arg in dispatches)
 
-    # 5. ws_before fallback recovers target when Hyprland native workspace_swipe drifted onto an empty workspace
+    # 5. Window switch + expiry + other-gesture disarm on CloseConfirmGate
+    batches.clear()
     dispatches.clear()
+    gate = g.CloseConfirmGate()
+    a1, _ = gate.evaluate(tiled_app, now=300.0, schedule_timer=False)
+    assert a1 == "arm" and gate.is_armed("0xide", now=300.1) is True
+    # Switching target window disarms 0xide (restoring alpha 1.00) and arms 0xbrow instead of closing
+    a2, _ = gate.evaluate(aither_browser, now=300.6, schedule_timer=False)
+    assert a2 == "arm" and gate.is_armed("0xbrow", now=300.7) is True
+    assert any("address:0xide alpha 1.00 lock" in cmd for b in batches for cmd in b)
+    # Waiting past confirm window (2.5s) expires & re-arms instead of closing
+    a3, _ = gate.evaluate(aither_browser, now=304.0, schedule_timer=False)
+    assert a3 == "arm" and gate.is_armed("0xbrow", now=304.1) is True
+    # 2nd swipe within window confirms close
+    a4, _ = gate.evaluate(aither_browser, now=304.8, schedule_timer=False)
+    assert a4 == "close" and gate.is_armed(now=304.9) is False
+
+    # 6. ws_before fallback recovers target when Hyprland native workspace_swipe drifted onto an empty workspace
+    dispatches.clear()
+    g._CLOSE_CONFIRM_GATE.reset()
     monkeypatch.setattr(g, "_resolve_active_user_window", lambda prefer_cursor=True: None)
     monkeypatch.setattr(
         g,
