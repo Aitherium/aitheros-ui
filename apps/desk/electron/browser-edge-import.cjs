@@ -16,7 +16,7 @@
  * tests need neither Electron nor a real Edge.
  */
 
-const crypto = require("node:crypto");
+const nodeCrypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -398,7 +398,7 @@ function chromiumProfileDirs({
   return out;
 }
 
-const LINUX_V10_KEY = crypto.pbkdf2Sync("peanuts", "saltysalt", 1, 16, "sha1");
+const LINUX_V10_KEY = nodeCrypto.pbkdf2Sync("peanuts", "saltysalt", 1, 16, "sha1");
 const LINUX_V10_IV = Buffer.alloc(16, 0x20); // 16 ASCII spaces
 
 /**
@@ -420,10 +420,10 @@ function decryptLinuxV10Value(raw, { hostKey = "", key = LINUX_V10_KEY } = {}) {
     return buf.toString("utf8");
   }
   try {
-    const decipher = crypto.createDecipheriv("aes-128-cbc", key, LINUX_V10_IV);
+    const decipher = nodeCrypto.createDecipheriv("aes-128-cbc", key, LINUX_V10_IV);
     let plain = Buffer.concat([decipher.update(buf.subarray(3)), decipher.final()]);
     if (hostKey && plain.length >= 32) {
-      const expectedHash = crypto.createHash("sha256").update(String(hostKey), "utf8").digest();
+      const expectedHash = nodeCrypto.createHash("sha256").update(String(hostKey), "utf8").digest();
       if (plain.subarray(0, 32).equals(expectedHash)) {
         plain = plain.subarray(32);
       }
