@@ -9730,6 +9730,37 @@ def _run_topbar_pulldown(kind: str) -> int:
             xrow1.append(b_uprize)
             p_xr.append(xrow1)
 
+            xrow_guide = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            xrow_guide.set_homogeneous(True)
+            b_guide = Gtk.Button(label="✋ Gesture Guide")
+            b_guide.add_css_class("primary-pill")
+            b_guide.connect(
+                "clicked",
+                lambda *_: (_launch(f"{_lbin('awnix-open-app')} http://127.0.0.1:9455/?tab=guide"), a.quit()),
+            )
+            b_fb = Gtk.Button(label="📺 Feedback Overlay")
+            b_fb.add_css_class("user-action-btn")
+
+            def _toggle_xr_overlay(_b):
+                r = _xr_hub_request("/api/xr/overlay/toggle", {}, timeout=1.5) or {}
+                if r.get("ok"):
+                    on = bool(r.get("running"))
+                    col = "#34D399" if on else "#94A3B8"
+                    msg = "📺 Gesture feedback overlay ON" if on else "📺 Gesture feedback overlay OFF"
+                    xr_status_lbl.set_markup(
+                        f"<span foreground='{col}' size='x-small'>{GLib.markup_escape_text(msg)}</span>"
+                    )
+                else:
+                    xr_status_lbl.set_markup(
+                        "<span foreground='#FB7185' size='x-small'>✕ "
+                        f"{GLib.markup_escape_text(str(r.get('error') or 'overlay failed'))}</span>"
+                    )
+
+            b_fb.connect("clicked", _toggle_xr_overlay)
+            xrow_guide.append(b_guide)
+            xrow_guide.append(b_fb)
+            p_xr.append(xrow_guide)
+
             xrow2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
             xrow2.set_homogeneous(True)
             b_pair = Gtk.Button(label="Copy Pair URI")
@@ -9765,8 +9796,9 @@ def _run_topbar_pulldown(kind: str) -> int:
             cheat.set_max_width_chars(46)
             cheat.set_markup(
                 "<span foreground='#64748B' size='x-small'>"
-                "☝ Point Move · 🤏 Pinch Click/Drag · Mid R-Click · ✌ Peace Scroll · "
-                "✋ Flick WS/Max · 💍 Ring Rune · ✊ Fist Strat · 🤙 Shaka Voice</span>"
+                "☝ Absolute Point · 🤏 Pinch Click / Grab-Drag · 🖱 Mid-pinch or Right-Hand R-Click · ✌ Peace Scroll · "
+                "✋ Open Palm Flick Desktop/Min/Max · 🖐 3-Finger Carry/Layers · 🙌 2-Hand Resize · "
+                "💍 Ring Rune · ✊ Fist Strat · 🤙 Shaka Voice</span>"
             )
             p_xr.append(cheat)
             _refresh_xr_tab()
