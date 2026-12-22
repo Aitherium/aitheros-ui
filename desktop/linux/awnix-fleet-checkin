@@ -43,6 +43,15 @@ import urllib.error
 import urllib.request
 import zlib
 
+for _wm_dir in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
+    _wm_s = str(_wm_dir)
+    if _wm_dir.is_dir() and _wm_s not in sys.path:
+        sys.path.insert(0, _wm_s)
+try:
+    import awnix_wm as _awnix_wm
+except Exception:
+    _awnix_wm = None
+
 DEFAULT_REPO_URL = "https://github.com/Aitherium/aitheros-ui.git"
 DEFAULT_BRANCH = "main"
 DEFAULT_AWDIVE_REPO_URL = "https://github.com/Aitherium/awdive.git"
@@ -1442,6 +1451,49 @@ def _default_run_cmd(argv: Sequence[str], timeout: int = 45, env: Optional[Dict[
         return 124, "", f"timed out after {timeout}s"
     except OSError as exc:
         return 127, "", str(exc)
+
+
+def _close_windows_by_class_patterns(
+    patterns: Sequence[str],
+    *,
+    env: Dict[str, str],
+    run_cmd: Callable[..., Tuple[int, str, str]] = _default_run_cmd,
+) -> int:
+    """Close specific managed shell/panel windows by class regex cleanly via `awnix_wm.close_window`."""
+    if _awnix_wm is None:
+        return 0
+    compiled = [re.compile(p) for p in patterns]
+    if run_cmd is _default_run_cmd:
+        clients = _awnix_wm.list_clients()
+        dispatch_fn = None
+    else:
+        rc, out, _ = run_cmd(["hyprctl", "clients", "-j"], timeout=5, env=env)
+        try:
+            raw = json.loads(out or "[]") if rc == 0 else []
+            clients = [c for c in raw if isinstance(c, dict)] if isinstance(raw, list) else []
+        except Exception:
+            clients = []
+
+        def _dispatch_via_runner(cmd: str, arg: str) -> None:
+            run_cmd(["hyprctl", "dispatch", cmd, arg], timeout=5, env=env)
+
+        dispatch_fn = _dispatch_via_runner
+
+    closed = 0
+    for c in clients:
+        cls = str(c.get("class") or "")
+        addr = str(c.get("address") or "").strip()
+        if not addr or not any(rx.search(cls) for rx in compiled):
+            continue
+        res = _awnix_wm.close_window(
+            addr,
+            force_allow_chrome=True,
+            client=c,
+            _hypr_dispatch_fn=dispatch_fn,
+        )
+        if res.get("closed"):
+            closed += 1
+    return closed
 
 
 def sync_git_checkout(
@@ -3709,10 +3761,10 @@ def run_checkin(
                 reloaded_units.append(unit_name)
 
         if "awnix-mission-control-server" in changed_names and shutil.which("hyprctl"):
-            run_cmd(
-                ["hyprctl", "dispatch", "closewindow", r"class:^chrome-127\.0\.0\.1__copilot_sidepanel\.html-Default$"],
-                timeout=5,
+            _close_windows_by_class_patterns(
+                (r"^chrome-127\.0\.0\.1__copilot_sidepanel\.html-Default$",),
                 env=s_env,
+                run_cmd=run_cmd,
             )
 
         if (
@@ -3787,11 +3839,14 @@ def run_checkin(
                                 if sigs2:
                                     h_env2["HYPRLAND_INSTANCE_SIGNATURE"] = sigs2[0].name
                             if h_env2.get("HYPRLAND_INSTANCE_SIGNATURE"):
-                                for pat in (
-                                    r"class:^(chrome-127\.0\.0\.1__embed_taskbar.*-Default)$",
-                                    r"class:^(chrome-[a-z0-9.-]+\.aitherium\.com__embed_taskbar.*-Default)$",
-                                ):
-                                    run_cmd(["hyprctl", "dispatch", "closewindow", pat], timeout=5, env=h_env2)
+                                _close_windows_by_class_patterns(
+                                    (
+                                        r"^(chrome-127\.0\.0\.1__embed_taskbar.*-Default)$",
+                                        r"^(chrome-[a-z0-9.-]+\.aitherium\.com__embed_taskbar.*-Default)$",
+                                    ),
+                                    env=h_env2,
+                                    run_cmd=run_cmd,
+                                )
                     except Exception:
                         pass
                 if "awnix-layout-mode" in changed_names and (h / ".local" / "bin" / "awnix-layout-mode").is_file():

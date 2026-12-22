@@ -89,12 +89,13 @@ RAW_HYPRCTL_ACTION_RE = re.compile(
     r"|hyprctl\s+--batch[^\n]*\b(?:" + "|".join(WM_WINDOW_ACTIONS) + r")\b"
 )
 
-# All 14 Wave-3 migrated holdout scripts in desktop/linux/ that must delegate cleanly to `awnix_wm`
+# All 15 Wave-3 migrated holdout scripts in desktop/linux/ that must delegate cleanly to `awnix_wm`
 # with zero raw `hyprctl dispatch <window_action>` subprocess calls remaining.
 WAVE3_MIGRATED_HOLDOUTS = (
     "awnix-browser-menu",
     "awnix-dictate",
     "awnix-fairy-voice",
+    "awnix-fleet-checkin",
     "awnix-keyhud",
     "awnix-mission-control",
     "awnix-mission-control-server",
@@ -107,6 +108,21 @@ WAVE3_MIGRATED_HOLDOUTS = (
     "awnix-window-fx",
     "voice_room/cognitive_console.py",
 )
+
+# Require an actual Python import/loader of `awnix_wm` (never bare string literals like `"awnix_wm.py"` in manifests).
+REAL_WM_IMPORT_RE = re.compile(
+    r"(?:^|\n)\s*(?:import\s+awnix_wm\b|from\s+awnix_wm\s+import\b)"
+    r"|(?:import_module|_try_import_sibling_module|spec_from_file_location|SourceFileLoader)\s*\([^)]*[\"']awnix_wm"
+)
+
+
+def _has_real_awnix_wm_import(src: str) -> bool:
+    non_comment = "\n".join(
+        ln.split("#", 1)[0]
+        for ln in src.splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    )
+    return bool(REAL_WM_IMPORT_RE.search(non_comment))
 
 # ── (a) Repo-Wide Static Guards: ALL `desktop/linux/**` Window-Action Scripts Use `awnix_wm` ─
 
@@ -137,7 +153,7 @@ def test_all_core_wm_shell_scripts_reference_awnix_wm():
     if (LINUX_DIR / "awnix-stage-cascade").is_file():
         checked.append("awnix-stage-cascade")
 
-    assert len(checked) >= 27
+    assert len(checked) >= 28
     missing_files: List[str] = []
     missing_refs: List[str] = []
     for name in checked:
@@ -146,14 +162,19 @@ def test_all_core_wm_shell_scripts_reference_awnix_wm():
             missing_files.append(name)
             continue
         src = p.read_text(encoding="utf-8", errors="replace")
-        if "awnix_wm" not in src:
+        if not _has_real_awnix_wm_import(src):
             missing_refs.append(name)
     assert not missing_files, f"Core/Wave-3 WM scripts missing from desktop/linux/: {missing_files}"
-    assert not missing_refs, f"Core/Wave-3 WM scripts missing `awnix_wm` integration: {missing_refs}"
+    assert not missing_refs, f"Core/Wave-3 WM scripts missing real `awnix_wm` import/loader: {missing_refs}"
 
 
 def test_repo_wide_hyprctl_window_action_scripts_use_awnix_wm():
-    """Repo-wide enforcement: EVERY script under desktop/linux/** referencing Hyprland window actions must use awnix_wm."""
+    """Repo-wide enforcement: EVERY script under desktop/linux/** referencing Hyprland window actions must import awnix_wm."""
+    # Sanity check: bare string literals / manifest entries must NOT pass the real-import guard
+    assert _has_real_awnix_wm_import('INSTALL_FILES = ("awnix_wm.py",)\n# import awnix_wm\n') is False
+    assert _has_real_awnix_wm_import("import awnix_wm as _awnix_wm\n") is True
+    assert _has_real_awnix_wm_import('wm = _try_import_sibling_module("awnix_wm")\n') is True
+
     enforced_count = 0
     violations: List[str] = []
 
@@ -176,22 +197,22 @@ def test_repo_wide_hyprctl_window_action_scripts_use_awnix_wm():
         if not WM_ACTION_RE.search(non_comment):
             continue
         enforced_count += 1
-        if "awnix_wm" not in src:
+        if not _has_real_awnix_wm_import(src):
             actions = sorted({m.group(1) for m in WM_ACTION_RE.finditer(non_comment)})
-            violations.append(f"{rel}: raw Hyprland window actions without awnix_wm ({', '.join(actions)})")
+            violations.append(f"{rel}: raw Hyprland window actions without real awnix_wm import ({', '.join(actions)})")
 
     assert enforced_count >= 20, f"Expected >=20 guarded WM scripts across desktop/linux/**, scanned only {enforced_count}"
     assert not violations, "Repo-wide awnix_wm guard failures:\n" + "\n".join(violations)
 
 
 def test_wave3_migrated_holdouts_have_zero_raw_hyprctl_window_subprocesses():
-    """Ensure all 14 Wave-3 migrated holdout scripts delegate window actions via awnix_wm, not raw hyprctl subprocesses."""
+    """Ensure all 15 Wave-3 migrated holdout scripts delegate window actions via awnix_wm, not raw hyprctl subprocesses."""
     violations: List[str] = []
     for rel in WAVE3_MIGRATED_HOLDOUTS:
         p = LINUX_DIR / rel
         assert p.is_file(), f"Missing migrated script: {rel}"
         src = p.read_text(encoding="utf-8", errors="replace")
-        assert "awnix_wm" in src, f"{rel} must reference awnix_wm"
+        assert _has_real_awnix_wm_import(src), f"{rel} must import/load awnix_wm"
         for lineno, raw_line in enumerate(src.splitlines(), start=1):
             stripped = raw_line.strip()
             if not stripped or stripped.startswith("#"):
@@ -797,4 +818,61 @@ def test_wave3_python_holdouts_delegate_cleanly_to_awnix_wm(tmp_path: Path, monk
     assert "wm.close_window(" in v_src
     assert "_wm.minimize_window(" in v_src
     assert "wm.is_special_workspace(" in v_src
+
+
+def test_wave3_fleet_checkin_closes_panels_via_awnix_wm(monkeypatch):
+    fc = _load_script("awnix_fleet_checkin_w3_guard", "awnix-fleet-checkin")
+    assert fc._awnix_wm is not None
+    fc_calls: List[List[str]] = []
+
+    def _fake_fc_run(argv, **_kw):
+        fc_calls.append(list(argv))
+        if list(argv)[:2] == ["hyprctl", "clients"]:
+            return (
+                0,
+                json.dumps([
+                    {
+                        "address": "0xside1",
+                        "class": "chrome-127.0.0.1__copilot_sidepanel.html-Default",
+                        "title": "awcopilot",
+                    },
+                    {
+                        "address": "0xuser1",
+                        "class": "chromium-browser",
+                        "title": "User Docs",
+                    },
+                ]),
+                "",
+            )
+        return (0, "", "")
+
+    closed_cnt = fc._close_windows_by_class_patterns(
+        (r"^chrome-127\.0\.0\.1__copilot_sidepanel\.html-Default$",),
+        env={},
+        run_cmd=_fake_fc_run,
+    )
+    assert closed_cnt == 1
+    assert ["hyprctl", "dispatch", "closewindow", "address:0xside1"] in fc_calls
+    assert not any("0xuser1" in " ".join(c) for c in fc_calls)
+
+    # Default runner mode delegates directly to awnix_wm.list_clients + awnix_wm.close_window
+    closed_direct: List[tuple[str, bool]] = []
+    monkeypatch.setattr(
+        fc._awnix_wm,
+        "list_clients",
+        lambda: [
+            {"address": "0xtb1", "class": "chrome-127.0.0.1__embed_taskbar-Default", "title": "Aither Taskbar"},
+            {"address": "0xuser2", "class": "foot", "title": "foot"},
+        ],
+    )
+    monkeypatch.setattr(
+        fc._awnix_wm,
+        "close_window",
+        lambda addr, **kw: closed_direct.append((addr, bool(kw.get("force_allow_chrome")))) or {"ok": True, "closed": True},
+    )
+    assert fc._close_windows_by_class_patterns(
+        (r"^(chrome-127\.0\.0\.1__embed_taskbar.*-Default)$",),
+        env={},
+    ) == 1
+    assert closed_direct == [("0xtb1", True)]
 
