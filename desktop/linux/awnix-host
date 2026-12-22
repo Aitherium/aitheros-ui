@@ -1,0 +1,1496 @@
+#!/usr/bin/env python3
+"""awnix-host — Standard AitherOS UI Surface Host for self-extended apps.
+
+Provides any static web app (--dir) or local loopback web server (--url) with:
+- Loopback-only HTTP server (127.0.0.1) with strict same-origin/CSRF checks
+- Guaranteed-unique Wayland app_id routing: `/` -> `/ext/<id>/` so Chromium
+  always registers `chrome-127.0.0.1__ext_<id>-Default` (never colliding with
+  bare `chrome-127.0.0.1__-Default`)
+- Built-in OS bridge endpoints under `/api/aither/*`:
+    GET  /api/aither/health      -> host & extension health JSON
+    GET  /api/aither/theme       -> live DarkGlass theme tokens
+    GET  /api/aither/os-sdk.js   -> zero-dep window.AitherOS SDK + CSS vars
+    POST /api/aither/copy        -> Wayland clipboard via wl-copy
+    POST /api/aither/notify      -> desktop notification via notify-send
+    POST /api/aither/pick-folder -> native GTK4 folder dialog
+    POST /api/aither/pin-canvas  -> pin media/file onto Desktop Canvas / AitherBoard
+- Isolated ephemeral Chromium `--app=` profile under `$XDG_RUNTIME_DIR` with
+  clean lifecycle teardown on window close (and WebKitGTK 6.0 fallback).
+"""
+
+from __future__ import annotations
+
+import argparse
+import http.client
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import mimetypes
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+import urllib.error
+import urllib.parse
+import urllib.request
+
+# Optional shared native helpers (GTK4 folder picker & Desktop Canvas / AitherBoard pinning)
+try:
+    _SCRIPT_DIR = str(Path(__file__).resolve().parent)
+    if _SCRIPT_DIR not in sys.path:
+        sys.path.insert(0, _SCRIPT_DIR)
+    import awnix_capture_settings as _cap_settings  # type: ignore
+except Exception:
+    _cap_settings = None  # type: ignore[assignment]
+
+EXT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,48}$")
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+FORBIDDEN_HOME_DIRS = frozenset({".ssh", ".gnupg", ".aws", ".pki", ".kube", ".docker"})
+FORBIDDEN_SYS_PREFIXES = ("/etc", "/proc", "/sys", "/root", "/boot", "/dev")
+MAX_JSON_BODY_BYTES = 1024 * 1024  # 1 MiB
+MAX_PROXY_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB
+
+MIME_OVERRIDES: Dict[str, str] = {
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".ico": "image/x-icon",
+    ".woff": "font/woff",
+    ".woff2": "font/woff2",
+    ".ttf": "font/ttf",
+    ".wasm": "application/wasm",
+    ".txt": "text/plain; charset=utf-8",
+    ".md": "text/markdown; charset=utf-8",
+}
+
+_HOP_BY_HOP_HEADERS = frozenset(
+    {
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+    }
+)
+
+
+def validate_ext_id(ext_id: str) -> str:
+    """Validate and return a canonical extension slug, raising ValueError if invalid."""
+    slug = str(ext_id or "").strip()
+    if not slug or not EXT_ID_RE.fullmatch(slug):
+        raise ValueError(
+            f"Invalid extension id {ext_id!r}: must match {EXT_ID_RE.pattern} (lowercase alphanumeric and hyphens)"
+        )
+    return slug
+
+
+def derive_app_id(ext_id: str) -> str:
+    """Return the guaranteed-unique Chromium Wayland app_id for `/ext/<id>/`."""
+    slug = validate_ext_id(ext_id)
+    return f"chrome-127.0.0.1__ext_{slug}-Default"
+
+
+def validate_local_upstream_url(raw_url: str) -> str:
+    """Ensure `--url` points strictly to a local loopback HTTP(S) origin."""
+    url = str(raw_url or "").strip()
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"Upstream --url must use http or https scheme, got {parsed.scheme!r}")
+    if (parsed.hostname or "").lower() not in LOOPBACK_HOSTS:
+        raise ValueError(f"Upstream --url must target loopback (127.0.0.1/localhost/::1), got {parsed.hostname!r}")
+    return url
+
+
+def _runtime_dir() -> Path:
+    env_rt = (os.environ.get("XDG_RUNTIME_DIR") or "").strip()
+    if env_rt:
+        p = Path(env_rt).expanduser()
+        if p.is_dir():
+            return p
+    uid_rt = Path(f"/run/user/{os.getuid()}")
+    if uid_rt.is_dir():
+        return uid_rt
+    return Path(tempfile.gettempdir())
+
+
+def _find_chromium_bin() -> str:
+    for cand in ("chromium-browser", "chromium", "google-chrome", "brave-browser"):
+        found = shutil.which(cand)
+        if found:
+            return found
+    return ""
+
+
+def _probe_webkit_runtime() -> Tuple[bool, str]:
+    try:
+        import gi  # type: ignore
+
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("WebKit", "6.0")
+        from gi.repository import WebKit  # type: ignore
+
+        return True, f"WebKit {WebKit.get_major_version()}.{WebKit.get_minor_version()} + GTK4"
+    except Exception as exc:
+        return False, str(exc)
+
+
+# --- DarkGlass Theme Resolution ---
+
+
+def default_theme_for_shell(shell: str = "hearth") -> Dict[str, Any]:
+    s = str(shell or "hearth").strip().lower()
+    if s in ("aitheros", "obsidian", "pro"):
+        return {
+            "ui_shell": "aitheros",
+            "name": "AitherOS",
+            "kicker_brand": "AITHEROS",
+            "kicker_glyph": "◈",
+            "bg_deep": "#05070c",
+            "bg_base": "#070b14",
+            "bg_surface": "#0d1422",
+            "bg_elevated": "#131d30",
+            "fg": "#f0f8ff",
+            "fg_dim": "#b8cde0",
+            "muted": "#6e86a0",
+            "accent": "#00e5ff",
+            "accent_alt": "#8b5cf6",
+            "good": "#52e5a8",
+            "warn": "#fbbf24",
+            "urgent": "#f87171",
+            "border": "#1d2d44",
+            "radius": 14,
+        }
+    if s == "uprizeos":
+        return {
+            "ui_shell": "uprizeos",
+            "name": "UprizeOS",
+            "kicker_brand": "UPRIZEOS",
+            "kicker_glyph": "▲",
+            "bg_deep": "#030508",
+            "bg_base": "#050b0c",
+            "bg_surface": "#0b1617",
+            "bg_elevated": "#112224",
+            "fg": "#eefcf6",
+            "fg_dim": "#b5dcd0",
+            "muted": "#6e998c",
+            "accent": "#34d399",
+            "accent_alt": "#38bdf8",
+            "good": "#34d399",
+            "warn": "#fbbf24",
+            "urgent": "#f87171",
+            "border": "#183330",
+            "radius": 14,
+        }
+    return {
+        "ui_shell": "hearth",
+        "name": "Hearth",
+        "kicker_brand": "HEARTH",
+        "kicker_glyph": "✿",
+        "bg_deep": "#040303",
+        "bg_base": "#090706",
+        "bg_surface": "#120e0b",
+        "bg_elevated": "#1c1511",
+        "fg": "#fffaf5",
+        "fg_dim": "#decbc0",
+        "muted": "#8b776b",
+        "accent": "#f4a261",
+        "accent_alt": "#e07a5f",
+        "good": "#7ec8a0",
+        "warn": "#ffcf5c",
+        "urgent": "#f26d5b",
+        "border": "#2a201a",
+        "radius": 14,
+    }
+
+
+def _read_json_dict(path: Path) -> Dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def load_darkglass_theme(home: Optional[Path] = None) -> Dict[str, Any]:
+    """Load live DarkGlass tokens from desktop.json + theme/darkglass-live.json."""
+    h = (home or Path.home()).expanduser()
+    desktop_p = h / ".config" / "awnix" / "desktop.json"
+    darkglass_p = h / ".config" / "awnix" / "theme" / "darkglass-live.json"
+
+    desktop_doc = _read_json_dict(desktop_p)
+    live_doc = _read_json_dict(darkglass_p)
+
+    shell_hint = str(
+        live_doc.get("ui_shell")
+        or live_doc.get("preset")
+        or live_doc.get("id")
+        or desktop_doc.get("ui_shell")
+        or desktop_doc.get("shell")
+        or "hearth"
+    ).strip().lower()
+    theme = default_theme_for_shell(shell_hint)
+
+    token_keys = (
+        "ui_shell",
+        "name",
+        "kicker_brand",
+        "kicker_glyph",
+        "bg_deep",
+        "bg_base",
+        "bg_surface",
+        "bg_elevated",
+        "fg",
+        "fg_dim",
+        "muted",
+        "accent",
+        "accent_alt",
+        "good",
+        "warn",
+        "urgent",
+        "border",
+        "radius",
+    )
+
+    for src_doc in (desktop_doc, live_doc):
+        if not src_doc:
+            continue
+        for key in token_keys:
+            if src_doc.get(key) not in (None, ""):
+                theme[key] = src_doc[key]
+        if src_doc.get("accent_primary") and not src_doc.get("accent"):
+            theme["accent"] = src_doc["accent_primary"]
+        if src_doc.get("accent_secondary") and not src_doc.get("accent_alt"):
+            theme["accent_alt"] = src_doc["accent_secondary"]
+
+    radius_val = theme.get("radius", 14)
+    radius_css = f"{radius_val}px" if isinstance(radius_val, (int, float)) else str(radius_val)
+
+    mtime = 0.0
+    for p in (desktop_p, darkglass_p):
+        try:
+            if p.is_file():
+                mtime = max(mtime, float(p.stat().st_mtime))
+        except OSError:
+            pass
+
+    css_vars = {
+        "--bg-deep": str(theme["bg_deep"]),
+        "--bg-base": str(theme["bg_base"]),
+        "--bg-surface": str(theme["bg_surface"]),
+        "--bg-elevated": str(theme["bg_elevated"]),
+        "--fg": str(theme["fg"]),
+        "--fg-dim": str(theme["fg_dim"]),
+        "--muted": str(theme["muted"]),
+        "--accent": str(theme["accent"]),
+        "--accent-alt": str(theme["accent_alt"]),
+        "--good": str(theme["good"]),
+        "--warn": str(theme["warn"]),
+        "--urgent": str(theme["urgent"]),
+        "--border": str(theme["border"]),
+        "--radius": radius_css,
+    }
+    theme["ok"] = True
+    theme["mtime"] = mtime
+    theme["css_vars"] = css_vars
+    theme["sources"] = {
+        "desktop_json": desktop_p.is_file(),
+        "darkglass_live_json": darkglass_p.is_file(),
+    }
+    return theme
+
+
+def render_os_sdk_js(ext_id: str, title: str, theme: Dict[str, Any]) -> str:
+    """Build the zero-dependency window.AitherOS browser SDK with auto DarkGlass CSS vars."""
+    app_id = derive_app_id(ext_id)
+    init_meta = json.dumps(
+        {
+            "id": ext_id,
+            "appId": app_id,
+            "title": title,
+            "host": "awnix-host",
+            "theme": theme,
+        },
+        separators=(",", ":"),
+    )
+    return (
+        "(function () {\n"
+        f"  const INIT = {init_meta};\n"
+        "  function applyTheme(theme) {\n"
+        "    if (!theme || typeof theme !== 'object') return theme;\n"
+        "    const root = typeof document !== 'undefined' && document.documentElement;\n"
+        "    if (!root) return theme;\n"
+        "    const vars = theme.css_vars && typeof theme.css_vars === 'object' ? theme.css_vars : {};\n"
+        "    const fallbackMap = {\n"
+        "      '--bg-deep': theme.bg_deep,\n"
+        "      '--bg-base': theme.bg_base,\n"
+        "      '--bg-surface': theme.bg_surface,\n"
+        "      '--bg-elevated': theme.bg_elevated,\n"
+        "      '--fg': theme.fg,\n"
+        "      '--fg-dim': theme.fg_dim,\n"
+        "      '--muted': theme.muted,\n"
+        "      '--accent': theme.accent,\n"
+        "      '--accent-alt': theme.accent_alt,\n"
+        "      '--good': theme.good,\n"
+        "      '--warn': theme.warn,\n"
+        "      '--urgent': theme.urgent,\n"
+        "      '--border': theme.border,\n"
+        "      '--radius': typeof theme.radius === 'number' ? (theme.radius + 'px') : theme.radius,\n"
+        "    };\n"
+        "    const merged = Object.assign({}, fallbackMap, vars);\n"
+        "    for (const [k, v] of Object.entries(merged)) {\n"
+        "      if (v !== undefined && v !== null && v !== '') {\n"
+        "        root.style.setProperty(k, String(v));\n"
+        "      }\n"
+        "    }\n"
+        "    if (theme.ui_shell) {\n"
+        "      root.dataset.aitherShell = String(theme.ui_shell);\n"
+        "    }\n"
+        "    try {\n"
+        "      window.dispatchEvent(new CustomEvent('aither:theme', { detail: theme }));\n"
+        "    } catch (_) {}\n"
+        "    return theme;\n"
+        "  }\n"
+        "  async function _jsonReq(url, opts) {\n"
+        "    const res = await fetch(url, Object.assign({ credentials: 'same-origin' }, opts || {}));\n"
+        "    const data = await res.json().catch(() => ({ ok: false, error: 'Invalid JSON response' }));\n"
+        "    if (!res.ok && data && typeof data === 'object' && data.ok === undefined) {\n"
+        "      data.ok = false;\n"
+        "    }\n"
+        "    return data;\n"
+        "  }\n"
+        "  async function _post(path, payload) {\n"
+        "    return _jsonReq(path, {\n"
+        "      method: 'POST',\n"
+        "      headers: { 'Content-Type': 'application/json' },\n"
+        "      body: JSON.stringify(payload || {}),\n"
+        "    });\n"
+        "  }\n"
+        "  const AitherOS = {\n"
+        "    id: INIT.id,\n"
+        "    appId: INIT.appId,\n"
+        "    title: INIT.title,\n"
+        "    host: INIT.host,\n"
+        "    applyTheme,\n"
+        "    async health() {\n"
+        "      return _jsonReq('/api/aither/health');\n"
+        "    },\n"
+        "    async getTheme() {\n"
+        "      const th = await _jsonReq('/api/aither/theme');\n"
+        "      return applyTheme(th);\n"
+        "    },\n"
+        "    async pickFolder(initialDir) {\n"
+        "      const payload = typeof initialDir === 'string' ? { initial_dir: initialDir } : (initialDir || {});\n"
+        "      return _post('/api/aither/pick-folder', payload);\n"
+        "    },\n"
+        "    async copyText(text) {\n"
+        "      return _post('/api/aither/copy', { text: String(text == null ? '' : text) });\n"
+        "    },\n"
+        "    async pinCanvas(pathOrOpts, extraOpts) {\n"
+        "      let payload;\n"
+        "      if (typeof pathOrOpts === 'string') {\n"
+        "        payload = Object.assign({ path: pathOrOpts }, extraOpts || {});\n"
+        "      } else {\n"
+        "        payload = Object.assign({}, pathOrOpts || {});\n"
+        "      }\n"
+        "      return _post('/api/aither/pin-canvas', payload);\n"
+        "    },\n"
+        "    async notify(titleOrOpts, body, urgency) {\n"
+        "      let payload;\n"
+        "      if (titleOrOpts && typeof titleOrOpts === 'object') {\n"
+        "        payload = Object.assign({}, titleOrOpts);\n"
+        "      } else {\n"
+        "        payload = { title: String(titleOrOpts || INIT.title), body: String(body || '') };\n"
+        "        if (urgency) payload.urgency = String(urgency);\n"
+        "      }\n"
+        "      return _post('/api/aither/notify', payload);\n"
+        "    },\n"
+        "  };\n"
+        "  if (typeof window !== 'undefined') {\n"
+        "    window.AitherOS = AitherOS;\n"
+        "  }\n"
+        "  applyTheme(INIT.theme);\n"
+        "})();\n"
+    )
+
+
+# --- Security & Path Validation ---
+
+
+def is_trusted_request(headers: Any, *, expected_port: Optional[int] = None) -> bool:
+    """Enforce strict same-origin / loopback / CSRF protection."""
+    host_hdr = str(headers.get("Host") or "").strip()
+    if host_hdr:
+        parsed_host = urllib.parse.urlparse(f"http://{host_hdr}")
+        if (parsed_host.hostname or "").lower() not in LOOPBACK_HOSTS:
+            return False
+
+    sfs = str(headers.get("Sec-Fetch-Site") or "").strip().lower()
+    if sfs and sfs not in ("same-origin", "none"):
+        return False
+
+    origin = str(headers.get("Origin") or "").strip()
+    if origin:
+        parsed = urllib.parse.urlparse(origin)
+        if parsed.scheme not in ("http", "https"):
+            return False
+        if (parsed.hostname or "").lower() not in LOOPBACK_HOSTS:
+            return False
+        if expected_port is not None and parsed.port is not None and parsed.port != expected_port:
+            return False
+        if expected_port is not None and parsed.port is None and expected_port not in (80, 443):
+            return False
+
+    return True
+
+
+def has_path_traversal(raw_url_path: str) -> bool:
+    """Detect raw, percent-encoded, or double-encoded traversal attempts."""
+    if not raw_url_path:
+        return False
+    p0 = raw_url_path.split("?", 1)[0].split("#", 1)[0]
+    p1 = urllib.parse.unquote(p0)
+    p2 = urllib.parse.unquote(p1)
+    for cand in (p0, p1, p2):
+        if "\x00" in cand or "\\" in cand:
+            return True
+        if ".." in cand.split("/"):
+            return True
+    return False
+
+
+def resolve_static_asset(static_root: Path, rel_path: str) -> Tuple[Optional[Path], int]:
+    """Safely resolve a URL subpath inside static_root.
+
+    Returns ``(resolved_file, http_status)`` where status is 200 on valid file,
+    403 on traversal/escape, or 404 if missing.
+    """
+    if has_path_traversal(rel_path):
+        return None, HTTPStatus.FORBIDDEN
+    decoded = urllib.parse.unquote(rel_path).lstrip("/")
+    root_resolved = static_root.resolve()
+    candidate = root_resolved / decoded if decoded else root_resolved
+    try:
+        resolved = candidate.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        return None, HTTPStatus.FORBIDDEN
+
+    try:
+        resolved.relative_to(root_resolved)
+    except ValueError:
+        return None, HTTPStatus.FORBIDDEN
+
+    if resolved.is_dir():
+        idx = resolved / "index.html"
+        try:
+            idx_resolved = idx.resolve(strict=True)
+            idx_resolved.relative_to(root_resolved)
+            if idx_resolved.is_file():
+                return idx_resolved, HTTPStatus.OK
+            return None, HTTPStatus.NOT_FOUND
+        except ValueError:
+            return None, HTTPStatus.FORBIDDEN
+        except OSError:
+            return None, HTTPStatus.NOT_FOUND
+
+    if not resolved.exists():
+        return None, HTTPStatus.NOT_FOUND
+    if not resolved.is_file():
+        return None, HTTPStatus.FORBIDDEN
+    return resolved, HTTPStatus.OK
+
+
+def validate_pin_file_path(raw_path: str, *, home: Optional[Path] = None) -> Optional[Path]:
+    """Validate a local file path for Canvas pinning, blocking traversal and sensitive dirs."""
+    cleaned = str(raw_path or "").strip()
+    if cleaned.startswith("file://"):
+        cleaned = urllib.parse.unquote(urllib.parse.urlparse(cleaned).path)
+    if not cleaned or "\x00" in cleaned:
+        return None
+    if ".." in cleaned.replace("\\", "/").split("/"):
+        return None
+    try:
+        resolved = Path(cleaned).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if not resolved.is_file():
+        return None
+
+    r_str = str(resolved)
+    for pref in FORBIDDEN_SYS_PREFIXES:
+        if r_str == pref or r_str.startswith(pref + "/"):
+            return None
+
+    h_resolved = (home or Path.home()).expanduser().resolve()
+    try:
+        rel_home = resolved.relative_to(h_resolved)
+        if rel_home.parts and rel_home.parts[0] in FORBIDDEN_HOME_DIRS:
+            return None
+    except ValueError:
+        pass
+
+    allowed_roots: List[Path] = [h_resolved, Path("/tmp").resolve(), Path("/var/tmp").resolve()]
+    rt = _runtime_dir()
+    try:
+        if rt.exists():
+            allowed_roots.append(rt.resolve())
+    except OSError:
+        pass
+
+    for root in allowed_roots:
+        try:
+            resolved.relative_to(root)
+            return resolved
+        except ValueError:
+            continue
+    return None
+
+
+def _guess_mime(path: Path) -> str:
+    ext = path.suffix.lower()
+    if ext in MIME_OVERRIDES:
+        return MIME_OVERRIDES[ext]
+    guessed, _ = mimetypes.guess_type(str(path))
+    return guessed or "application/octet-stream"
+
+
+# --- OS Bridge Actions ---
+
+
+def copy_text_wayland(text: str) -> Dict[str, Any]:
+    wl_copy = shutil.which("wl-copy")
+    if not wl_copy:
+        return {"ok": False, "error": "wl-copy not installed"}
+    try:
+        proc = subprocess.Popen(
+            [wl_copy, "--type", "text/plain;charset=utf-8"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            start_new_session=True,
+        )
+        assert proc.stdin is not None
+        proc.stdin.write(text.encode("utf-8"))
+        proc.stdin.close()
+        return {"ok": True, "bytes": len(text.encode("utf-8"))}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:160]}
+
+
+def send_desktop_notification(
+    app_name: str,
+    title: str,
+    body: str = "",
+    *,
+    urgency: str = "normal",
+) -> Dict[str, Any]:
+    notify_bin = shutil.which("notify-send")
+    if not notify_bin:
+        return {"ok": False, "error": "notify-send not installed"}
+    urg = str(urgency or "normal").strip().lower()
+    if urg not in ("low", "normal", "critical"):
+        urg = "normal"
+    summary = (str(title or "").strip() or app_name)[:160]
+    msg = str(body or "").strip()[:1000]
+    cmd = [notify_bin, "-a", app_name[:80], "-u", urg, summary]
+    if msg:
+        cmd.append(msg)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=4.0, check=False)
+        if r.returncode == 0:
+            return {"ok": True, "app": app_name, "title": summary, "urgency": urg}
+        return {"ok": False, "error": (r.stderr or f"notify-send exit {r.returncode}").strip()[:160]}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:160]}
+
+
+def pick_folder_os(initial_dir: str = "") -> Dict[str, Any]:
+    if _cap_settings is None or not hasattr(_cap_settings, "pick_folder_native"):
+        return {"ok": False, "path": "", "error": "Native folder picker unavailable"}
+    chosen = _cap_settings.pick_folder_native(initial_dir=initial_dir)
+    if chosen:
+        return {"ok": True, "path": chosen}
+    return {"ok": False, "path": "", "cancelled": True}
+
+
+def pin_canvas_os(
+    file_path: Path,
+    *,
+    title: str = "",
+    target: str = "desktop",
+    home: Optional[Path] = None,
+) -> Dict[str, Any]:
+    if _cap_settings is None:
+        return {"ok": False, "error": "awnix_capture_settings unavailable"}
+    tgt = str(target or "desktop").strip().lower()
+    if tgt not in ("desktop", "board", "both"):
+        tgt = "desktop"
+    results: Dict[str, Any] = {}
+    ok_any = False
+    if tgt in ("desktop", "both"):
+        res_d = _cap_settings.pin_to_desktop_canvas(
+            file_path,
+            title=title,
+            home=home,
+            ensure_running=(home is None),
+        )
+        results["desktop"] = res_d
+        ok_any = ok_any or bool(res_d.get("ok"))
+    if tgt in ("board", "both"):
+        res_b = _cap_settings.pin_to_aither_board(
+            file_path,
+            title=title,
+            home=home,
+        )
+        results["board"] = res_b
+        ok_any = ok_any or bool(res_b.get("ok"))
+    return {"ok": ok_any, "target": tgt, "results": results}
+
+
+# --- Loopback Host HTTP Server ---
+
+
+class AwnixHostServer:
+    """Loopback-only HTTP host for static or proxied AitherOS UI extensions."""
+
+    def __init__(
+        self,
+        *,
+        ext_id: str,
+        static_dir: Optional[Path] = None,
+        upstream_url: Optional[str] = None,
+        title: str = "",
+        port: int = 0,
+        home: Optional[Path] = None,
+        on_copy: Optional[Callable[[str], Dict[str, Any]]] = None,
+        on_notify: Optional[Callable[[str, str, str, str], Dict[str, Any]]] = None,
+        on_pick_folder: Optional[Callable[[str], Dict[str, Any]]] = None,
+        on_pin_canvas: Optional[Callable[[Path, str, str], Dict[str, Any]]] = None,
+    ) -> None:
+        self.ext_id = validate_ext_id(ext_id)
+        self.app_id = derive_app_id(self.ext_id)
+        self.title = str(title or "").strip() or self.ext_id
+        self.home = Path(home).expanduser() if home is not None else None
+        self.requested_port = int(port)
+
+        if bool(static_dir) == bool(upstream_url):
+            raise ValueError("Specify exactly one of static_dir or upstream_url")
+
+        self.static_dir: Optional[Path] = None
+        self.upstream_url: Optional[str] = None
+        if static_dir is not None:
+            sd = Path(static_dir).expanduser().resolve()
+            if not sd.is_dir():
+                raise ValueError(f"Static directory does not exist: {sd}")
+            self.static_dir = sd
+        else:
+            assert upstream_url is not None
+            self.upstream_url = validate_local_upstream_url(upstream_url)
+
+        self.on_copy = on_copy
+        self.on_notify = on_notify
+        self.on_pick_folder = on_pick_folder
+        self.on_pin_canvas = on_pin_canvas
+
+        self._httpd: Optional[ThreadingHTTPServer] = None
+        self._thread: Optional[threading.Thread] = None
+        self.bound_port: int = 0
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self.bound_port}"
+
+    @property
+    def app_url(self) -> str:
+        return f"{self.base_url}/ext/{self.ext_id}/"
+
+    def start(self) -> str:
+        host_server = self
+        ext_prefix = f"/ext/{self.ext_id}"
+        ext_prefix_slash = f"{ext_prefix}/"
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def _send_bytes(
+                self,
+                status: int,
+                body: bytes,
+                content_type: str,
+                *,
+                extra_headers: Optional[Dict[str, str]] = None,
+                head_only: bool = False,
+            ) -> None:
+                self.send_response(int(status))
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Referrer-Policy", "no-referrer")
+                if extra_headers:
+                    for hk, hv in extra_headers.items():
+                        self.send_header(hk, hv)
+                self.end_headers()
+                if not head_only and body:
+                    self.wfile.write(body)
+
+            def _send_json(self, status: int, payload: Dict[str, Any], *, head_only: bool = False) -> None:
+                raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+                self._send_bytes(status, raw, "application/json; charset=utf-8", head_only=head_only)
+
+            def _read_json_body(self) -> Tuple[Optional[Dict[str, Any]], Optional[Tuple[int, str]]]:
+                raw_len = self.headers.get("Content-Length")
+                try:
+                    length = int(raw_len) if raw_len is not None else 0
+                except ValueError:
+                    return None, (HTTPStatus.BAD_REQUEST, "Invalid Content-Length")
+                if length < 0 or length > MAX_JSON_BODY_BYTES:
+                    return None, (HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Payload too large")
+                if length == 0:
+                    return {}, None
+                raw = self.rfile.read(length)
+                try:
+                    doc = json.loads(raw.decode("utf-8"))
+                except Exception:
+                    return None, (HTTPStatus.BAD_REQUEST, "Invalid JSON payload")
+                if not isinstance(doc, dict):
+                    return None, (HTTPStatus.BAD_REQUEST, "JSON body must be an object")
+                return doc, None
+
+            def _check_origin(self) -> bool:
+                if not is_trusted_request(self.headers, expected_port=host_server.bound_port):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Forbidden cross-origin request"})
+                    return False
+                return True
+
+            def _extract_api_path(self, path: str) -> Optional[str]:
+                if path.startswith("/api/aither/"):
+                    return path
+                if path.startswith(f"{ext_prefix_slash}api/aither/"):
+                    return path[len(ext_prefix) :]
+                return None
+
+            def _handle_api_get(self, api_path: str, *, head_only: bool = False) -> bool:
+                if api_path == "/api/aither/health":
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "id": host_server.ext_id,
+                            "host": "awnix-host",
+                            "app_id": host_server.app_id,
+                            "title": host_server.title,
+                            "port": host_server.bound_port,
+                        },
+                        head_only=head_only,
+                    )
+                    return True
+                if api_path == "/api/aither/theme":
+                    theme = load_darkglass_theme(home=host_server.home)
+                    self._send_json(HTTPStatus.OK, theme, head_only=head_only)
+                    return True
+                if api_path == "/api/aither/os-sdk.js":
+                    theme = load_darkglass_theme(home=host_server.home)
+                    js_src = render_os_sdk_js(host_server.ext_id, host_server.title, theme)
+                    self._send_bytes(
+                        HTTPStatus.OK,
+                        js_src.encode("utf-8"),
+                        "application/javascript; charset=utf-8",
+                        head_only=head_only,
+                    )
+                    return True
+                return False
+
+            def _handle_api_post(self, api_path: str) -> bool:
+                if api_path == "/api/aither/copy":
+                    body, err = self._read_json_body()
+                    if err is not None:
+                        self._send_json(err[0], {"ok": False, "error": err[1]})
+                        return True
+                    assert body is not None
+                    raw_text = body.get("text")
+                    if raw_text is None and "content" in body:
+                        raw_text = body.get("content")
+                    if not isinstance(raw_text, str):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing string 'text'"})
+                        return True
+                    if host_server.on_copy is not None:
+                        res = host_server.on_copy(raw_text)
+                    else:
+                        res = copy_text_wayland(raw_text)
+                    self._send_json(HTTPStatus.OK, res)
+                    return True
+
+                if api_path == "/api/aither/notify":
+                    body, err = self._read_json_body()
+                    if err is not None:
+                        self._send_json(err[0], {"ok": False, "error": err[1]})
+                        return True
+                    assert body is not None
+                    title = str(body.get("title") or host_server.title)
+                    msg = str(body.get("body") or body.get("message") or "")
+                    urgency = str(body.get("urgency") or "normal")
+                    app_tag = f"{host_server.title} ({host_server.ext_id})"
+                    if host_server.on_notify is not None:
+                        res = host_server.on_notify(app_tag, title, msg, urgency)
+                    else:
+                        res = send_desktop_notification(app_tag, title, msg, urgency=urgency)
+                    self._send_json(HTTPStatus.OK, res)
+                    return True
+
+                if api_path == "/api/aither/pick-folder":
+                    body, err = self._read_json_body()
+                    if err is not None:
+                        self._send_json(err[0], {"ok": False, "error": err[1]})
+                        return True
+                    assert body is not None
+                    initial_dir = str(body.get("initial_dir") or "")
+                    if host_server.on_pick_folder is not None:
+                        res = host_server.on_pick_folder(initial_dir)
+                    else:
+                        res = pick_folder_os(initial_dir)
+                    self._send_json(HTTPStatus.OK, res)
+                    return True
+
+                if api_path == "/api/aither/pin-canvas":
+                    body, err = self._read_json_body()
+                    if err is not None:
+                        self._send_json(err[0], {"ok": False, "error": err[1]})
+                        return True
+                    assert body is not None
+                    raw_path = str(body.get("path") or "").strip()
+                    if not raw_path:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing 'path'"})
+                        return True
+                    valid_p = validate_pin_file_path(raw_path, home=host_server.home)
+                    if valid_p is None:
+                        self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Invalid or forbidden file path"})
+                        return True
+                    pin_title = str(body.get("title") or valid_p.name)
+                    pin_target = str(body.get("target") or "desktop")
+                    if host_server.on_pin_canvas is not None:
+                        res = host_server.on_pin_canvas(valid_p, pin_title, pin_target)
+                    else:
+                        res = pin_canvas_os(valid_p, title=pin_title, target=pin_target, home=host_server.home)
+                    self._send_json(HTTPStatus.OK, res)
+                    return True
+
+                return False
+
+            def _proxy_upstream(self, method: str, subpath: str, query: str) -> None:
+                assert host_server.upstream_url is not None
+                up = urllib.parse.urlparse(host_server.upstream_url)
+                up_host = up.hostname or "127.0.0.1"
+                up_port = up.port or (443 if up.scheme == "https" else 80)
+                base_p = (up.path or "").rstrip("/")
+                rel_p = subpath.lstrip("/")
+                target_path = f"{base_p}/{rel_p}" if rel_p else (base_p + "/")
+                if query:
+                    target_path = f"{target_path}?{query}"
+
+                req_body: Optional[bytes] = None
+                raw_len = self.headers.get("Content-Length")
+                if raw_len is not None:
+                    try:
+                        nbytes = int(raw_len)
+                    except ValueError:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid Content-Length"})
+                        return
+                    if nbytes < 0 or nbytes > MAX_PROXY_BODY_BYTES:
+                        self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"ok": False, "error": "Body too large"})
+                        return
+                    if nbytes > 0:
+                        req_body = self.rfile.read(nbytes)
+
+                fwd_headers: Dict[str, str] = {}
+                for hk, hv in self.headers.items():
+                    low = hk.lower()
+                    if low in _HOP_BY_HOP_HEADERS or low in ("host", "origin", "sec-fetch-site"):
+                        continue
+                    fwd_headers[hk] = hv
+
+                conn: Optional[http.client.HTTPConnection] = None
+                try:
+                    if up.scheme == "https":
+                        conn = http.client.HTTPSConnection(up_host, up_port, timeout=15.0)
+                    else:
+                        conn = http.client.HTTPConnection(up_host, up_port, timeout=15.0)
+                    conn.request(method, target_path, body=req_body, headers=fwd_headers)
+                    resp = conn.getresponse()
+                    data = resp.read()
+                    ct = resp.getheader("Content-Type") or "application/octet-stream"
+                    extra: Dict[str, str] = {}
+                    for hk, hv in resp.getheaders():
+                        low = hk.lower()
+                        if low in _HOP_BY_HOP_HEADERS or low in (
+                            "content-length",
+                            "content-type",
+                            "cache-control",
+                            "x-content-type-options",
+                            "referrer-policy",
+                        ):
+                            continue
+                        extra[hk] = hv
+                    self._send_bytes(resp.status, data, ct, extra_headers=extra, head_only=(method == "HEAD"))
+                except Exception as exc:
+                    self._send_json(
+                        HTTPStatus.BAD_GATEWAY,
+                        {"ok": False, "error": f"Upstream loopback request failed: {exc}"},
+                        head_only=(method == "HEAD"),
+                    )
+                finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+
+            def _handle_read(self, *, head_only: bool = False) -> None:
+                if not self._check_origin():
+                    return
+                if has_path_traversal(self.path):
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"ok": False, "error": "Forbidden path traversal"},
+                        head_only=head_only,
+                    )
+                    return
+
+                parsed = urllib.parse.urlsplit(self.path)
+                path = parsed.path or "/"
+                query = parsed.query
+
+                # Redirect bare `/` and `/ext/<id>` -> `/ext/<id>/` for unique Chromium app_id
+                if path == "/" or path == ext_prefix:
+                    loc = f"{ext_prefix_slash}?{query}" if query else ext_prefix_slash
+                    self._send_bytes(
+                        HTTPStatus.FOUND,
+                        b"",
+                        "text/plain; charset=utf-8",
+                        extra_headers={"Location": loc},
+                        head_only=head_only,
+                    )
+                    return
+
+                api_path = self._extract_api_path(path)
+                if api_path is not None:
+                    if self._handle_api_get(api_path, head_only=head_only):
+                        return
+                    self._send_json(
+                        HTTPStatus.NOT_FOUND,
+                        {"ok": False, "error": f"Unknown API endpoint: {api_path}"},
+                        head_only=head_only,
+                    )
+                    return
+
+                if not path.startswith(ext_prefix_slash):
+                    self._send_json(
+                        HTTPStatus.NOT_FOUND,
+                        {"ok": False, "error": f"Extension route isolated to {ext_prefix_slash}"},
+                        head_only=head_only,
+                    )
+                    return
+
+                subpath = path[len(ext_prefix_slash) :]
+                if host_server.upstream_url is not None:
+                    self._proxy_upstream("HEAD" if head_only else "GET", subpath, query)
+                    return
+
+                assert host_server.static_dir is not None
+                asset, status = resolve_static_asset(host_server.static_dir, subpath)
+                if asset is None:
+                    self._send_json(
+                        status,
+                        {"ok": False, "error": "Forbidden" if status == HTTPStatus.FORBIDDEN else "Not found"},
+                        head_only=head_only,
+                    )
+                    return
+
+                try:
+                    data = asset.read_bytes()
+                except OSError:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": "Read error"}, head_only=head_only)
+                    return
+                self._send_bytes(HTTPStatus.OK, data, _guess_mime(asset), head_only=head_only)
+
+            def _handle_write(self, method: str) -> None:
+                if not self._check_origin():
+                    return
+                if has_path_traversal(self.path):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Forbidden path traversal"})
+                    return
+
+                parsed = urllib.parse.urlsplit(self.path)
+                path = parsed.path or "/"
+                query = parsed.query
+
+                api_path = self._extract_api_path(path)
+                if api_path is not None:
+                    if method == "POST" and self._handle_api_post(api_path):
+                        return
+                    self._send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"ok": False, "error": "Method not allowed"})
+                    return
+
+                if host_server.upstream_url is not None and path.startswith(ext_prefix_slash):
+                    subpath = path[len(ext_prefix_slash) :]
+                    self._proxy_upstream(method, subpath, query)
+                    return
+
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Endpoint not found"})
+
+            def do_GET(self) -> None:  # noqa: N802
+                self._handle_read(head_only=False)
+
+            def do_HEAD(self) -> None:  # noqa: N802
+                self._handle_read(head_only=True)
+
+            def do_POST(self) -> None:  # noqa: N802
+                self._handle_write("POST")
+
+            def do_PUT(self) -> None:  # noqa: N802
+                self._handle_write("PUT")
+
+            def do_PATCH(self) -> None:  # noqa: N802
+                self._handle_write("PATCH")
+
+            def do_DELETE(self) -> None:  # noqa: N802
+                self._handle_write("DELETE")
+
+        class _ReuseThreadingHTTPServer(ThreadingHTTPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        self._httpd = _ReuseThreadingHTTPServer(("127.0.0.1", self.requested_port), Handler)
+        self.bound_port = int(self._httpd.server_address[1])
+        self._thread = threading.Thread(target=self._httpd.serve_forever, name=f"awnix-host-{self.ext_id}", daemon=True)
+        self._thread.start()
+        return self.app_url
+
+    def stop(self) -> None:
+        httpd = self._httpd
+        self._httpd = None
+        if httpd is not None:
+            try:
+                httpd.shutdown()
+            except Exception:
+                pass
+            try:
+                httpd.server_close()
+            except Exception:
+                pass
+        t = self._thread
+        self._thread = None
+        if t is not None and t.is_alive():
+            t.join(timeout=2.0)
+
+
+# --- Window Launchers ---
+
+
+def build_chromium_cmd(
+    chrome_bin: str,
+    app_url: str,
+    *,
+    ext_id: str,
+    prof_dir: Path,
+    width: int = 1200,
+    height: int = 800,
+) -> List[str]:
+    w = max(320, int(width))
+    h = max(240, int(height))
+    app_id = derive_app_id(ext_id)
+    return [
+        chrome_bin,
+        f"--app={app_url}",
+        f"--class={app_id}",
+        f"--user-data-dir={prof_dir}",
+        f"--window-size={w},{h}",
+        "--new-window",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-sync",
+        "--disable-features=TranslateUI",
+        "--ozone-platform-hint=auto",
+    ]
+
+
+def _run_chromium_window(
+    chrome_bin: str,
+    server: AwnixHostServer,
+    *,
+    width: int = 1200,
+    height: int = 800,
+) -> int:
+    rt = _runtime_dir()
+    prof_dir = rt / f"awnix-host-{server.ext_id}-{os.getpid()}"
+    prof_dir.mkdir(parents=True, exist_ok=True)
+    cmd = build_chromium_cmd(
+        chrome_bin,
+        server.app_url,
+        ext_id=server.ext_id,
+        prof_dir=prof_dir,
+        width=width,
+        height=height,
+    )
+    proc: Optional[subprocess.Popen[Any]] = None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+        def _sig_stop(*_: Any) -> None:
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+
+        try:
+            signal.signal(signal.SIGTERM, _sig_stop)
+            signal.signal(signal.SIGINT, _sig_stop)
+        except ValueError:
+            pass
+
+        return int(proc.wait())
+    finally:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        server.stop()
+        shutil.rmtree(prof_dir, ignore_errors=True)
+
+
+def _run_webkit_window(
+    server: AwnixHostServer,
+    *,
+    width: int = 1200,
+    height: int = 800,
+) -> int:
+    import gi  # type: ignore
+
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("WebKit", "6.0")
+    from gi.repository import Gio, GLib, Gtk, WebKit  # type: ignore
+
+    slug_safe = re.sub(r"[^a-z0-9]", "", server.ext_id) or "ext"
+    gtk_app_id = f"com.aitherium.awnix.ext.{slug_safe}"
+
+    class _HostApp(Gtk.Application):
+        def __init__(self) -> None:
+            super().__init__(application_id=gtk_app_id, flags=Gio.ApplicationFlags.NON_UNIQUE)
+
+        def do_activate(self) -> None:  # noqa: N802
+            win = Gtk.ApplicationWindow(application=self, title=server.title)
+            win.set_default_size(max(320, int(width)), max(240, int(height)))
+            wv = WebKit.WebView()
+            win.set_child(wv)
+            wv.load_uri(server.app_url)
+            win.present()
+
+        def do_shutdown(self) -> None:  # noqa: N802
+            server.stop()
+            Gtk.Application.do_shutdown(self)
+
+    app = _HostApp()
+    try:
+        signal.signal(signal.SIGTERM, lambda *_: GLib.idle_add(app.quit))
+        signal.signal(signal.SIGINT, lambda *_: GLib.idle_add(app.quit))
+    except ValueError:
+        pass
+    try:
+        return int(app.run([]))
+    finally:
+        server.stop()
+
+
+# --- Diagnostics & Self-Test ---
+
+
+def check_runtime() -> Tuple[int, str]:
+    chrome_bin = _find_chromium_bin()
+    wk_ok, wk_detail = _probe_webkit_runtime()
+    tools = [t for t in ("wl-copy", "notify-send") if shutil.which(t)]
+    tools_str = ",".join(tools) if tools else "none"
+    if chrome_bin:
+        extra = f", {wk_detail}" if wk_ok else ""
+        return 0, f"OK: Chromium app-mode ({Path(chrome_bin).name}{extra}) ready for awnix-host (tools={tools_str})"
+    if wk_ok:
+        return 0, f"OK: {wk_detail} fallback ready for awnix-host (tools={tools_str})"
+    return 1, f"UNAVAILABLE: Neither Chromium nor WebKitGTK 6.0 found ({wk_detail})"
+
+
+def _raw_http_request(
+    port: int,
+    method: str,
+    raw_path: str,
+    *,
+    headers: Optional[Dict[str, str]] = None,
+    body: Optional[bytes] = None,
+) -> Tuple[int, Dict[str, str], bytes]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=4.0)
+    try:
+        conn.request(method, raw_path, body=body, headers=headers or {})
+        resp = conn.getresponse()
+        hdrs = {k.lower(): v for k, v in resp.getheaders()}
+        return resp.status, hdrs, resp.read()
+    finally:
+        conn.close()
+
+
+def run_self_test() -> int:
+    """Spin up an ephemeral --serve-only host and verify routing, bridge APIs, and security."""
+    ext_id = "selftest-app"
+    script_path = Path(__file__).resolve()
+
+    with tempfile.TemporaryDirectory(prefix="awnix-host-selftest-") as td:
+        tmp = Path(td)
+        app_dir = tmp / "web"
+        app_dir.mkdir(parents=True)
+        (app_dir / "index.html").write_text(
+            "<!doctype html><html><head><title>SelfTest</title>"
+            '<script src="/api/aither/os-sdk.js"></script></head>'
+            "<body><h1>AitherOS Host Self-Test</h1></body></html>\n",
+            encoding="utf-8",
+        )
+        fake_home = tmp / "home"
+        th_dir = fake_home / ".config" / "awnix" / "theme"
+        th_dir.mkdir(parents=True)
+        (fake_home / ".config" / "awnix" / "desktop.json").write_text(
+            json.dumps({"ui_shell": "aitheros"}) + "\n", encoding="utf-8"
+        )
+        (th_dir / "darkglass-live.json").write_text(
+            json.dumps({"ui_shell": "aitheros", "accent": "#00e5ff"}) + "\n", encoding="utf-8"
+        )
+
+        env = dict(os.environ)
+        env["HOME"] = str(fake_home)
+
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(script_path),
+                "--id",
+                ext_id,
+                "--dir",
+                str(app_dir),
+                "--title",
+                "SelfTest App",
+                "--port",
+                "0",
+                "--serve-only",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        try:
+            assert proc.stdout is not None
+            startup_line = ""
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() < deadline:
+                line = proc.stdout.readline()
+                if line:
+                    startup_line = line.strip()
+                    break
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.05)
+
+            if not startup_line:
+                err_out = proc.stderr.read() if proc.stderr else ""
+                raise RuntimeError(f"--serve-only failed to start: {err_out}")
+
+            boot = json.loads(startup_line)
+            assert boot.get("ok") is True, boot
+            port = int(boot["port"])
+            assert boot.get("app_id") == derive_app_id(ext_id), boot
+
+            # 1. Root redirects `/` -> `/ext/<id>/`
+            code, hdrs, _ = _raw_http_request(port, "GET", "/")
+            assert code == 302 and hdrs.get("location") == f"/ext/{ext_id}/", (code, hdrs)
+
+            # 2. Extension HTML served under `/ext/<id>/`
+            code, hdrs, body = _raw_http_request(port, "GET", f"/ext/{ext_id}/")
+            assert code == 200 and "text/html" in hdrs.get("content-type", ""), (code, hdrs)
+            assert b"AitherOS Host Self-Test" in body
+
+            # 3. /api/aither/health
+            code, _, body = _raw_http_request(port, "GET", "/api/aither/health")
+            health = json.loads(body.decode("utf-8"))
+            assert code == 200 and health["ok"] is True and health["id"] == ext_id and health["host"] == "awnix-host"
+
+            # 4. /api/aither/theme
+            code, _, body = _raw_http_request(port, "GET", "/api/aither/theme")
+            theme = json.loads(body.decode("utf-8"))
+            assert code == 200 and theme["ok"] is True and theme["accent"].lower() == "#00e5ff"
+            assert "--bg-deep" in theme["css_vars"] and "--accent" in theme["css_vars"]
+
+            # 5. /api/aither/os-sdk.js
+            code, hdrs, body = _raw_http_request(port, "GET", "/api/aither/os-sdk.js")
+            sdk_txt = body.decode("utf-8")
+            assert code == 200 and "javascript" in hdrs.get("content-type", "")
+            for tok in ("window.AitherOS", "getTheme", "pickFolder", "copyText", "pinCanvas", "notify", "--bg-deep", "--accent"):
+                assert tok in sdk_txt, f"Missing {tok} in os-sdk.js"
+
+            # 6. Cross-origin / cross-site CSRF -> 403
+            code, _, _ = _raw_http_request(port, "GET", "/api/aither/health", headers={"Origin": "https://evil.example"})
+            assert code == 403, f"Expected 403 for cross-origin, got {code}"
+            code, _, _ = _raw_http_request(port, "GET", "/api/aither/theme", headers={"Sec-Fetch-Site": "cross-site"})
+            assert code == 403, f"Expected 403 for cross-site, got {code}"
+
+            # 7. Path traversal -> 403
+            code, _, _ = _raw_http_request(port, "GET", f"/ext/{ext_id}/../../etc/passwd")
+            assert code == 403, f"Expected 403 for raw traversal, got {code}"
+            code, _, _ = _raw_http_request(port, "GET", f"/ext/{ext_id}/%2e%2e/%2e%2e/etc/passwd")
+            assert code == 403, f"Expected 403 for encoded traversal, got {code}"
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+
+    print("awnix-host --self-test: PASS")
+    return 0
+
+
+# --- CLI ---
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="awnix-host",
+        description="Standard AitherOS OS UI Surface Host (DarkGlass SDK, native bridge, unique Wayland app_id).",
+    )
+    ap.add_argument("--id", dest="ext_id", default="", help="Unique extension slug (e.g. my-tool)")
+    src_grp = ap.add_mutually_exclusive_group()
+    src_grp.add_argument("--dir", dest="static_dir", default="", help="Static HTML directory to serve under /ext/<id>/")
+    src_grp.add_argument("--url", dest="upstream_url", default="", help="Local loopback URL to proxy under /ext/<id>/")
+    ap.add_argument("--title", default="", help="Window title and notification app tag")
+    ap.add_argument("--width", type=int, default=1200, help="Initial window width (default: 1200)")
+    ap.add_argument("--height", type=int, default=800, help="Initial window height (default: 800)")
+    ap.add_argument("--port", type=int, default=0, help="Loopback HTTP port (default: 0 = ephemeral)")
+    ap.add_argument("--serve-only", action="store_true", help="Serve loopback HTTP endpoints without launching a GUI window")
+    ap.add_argument("--check-runtime", action="store_true", help="Verify Chromium or WebKitGTK 6.0 runtime availability")
+    ap.add_argument("--self-test", action="store_true", help="Run end-to-end --serve-only routing, SDK, and security self-test")
+    return ap
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_arg_parser().parse_args(list(argv) if argv is not None else None)
+
+    if args.self_test:
+        return run_self_test()
+
+    if args.check_runtime:
+        rc, msg = check_runtime()
+        print(msg, file=sys.stdout if rc == 0 else sys.stderr)
+        return rc
+
+    if not args.ext_id:
+        print("awnix-host: --id <ext-id> is required", file=sys.stderr)
+        return 2
+    if not args.static_dir and not args.upstream_url:
+        print("awnix-host: either --dir <static_html_dir> or --url <local_url> is required", file=sys.stderr)
+        return 2
+
+    try:
+        server = AwnixHostServer(
+            ext_id=args.ext_id,
+            static_dir=Path(args.static_dir) if args.static_dir else None,
+            upstream_url=args.upstream_url or None,
+            title=args.title,
+            port=args.port,
+        )
+    except ValueError as exc:
+        print(f"awnix-host: {exc}", file=sys.stderr)
+        return 2
+
+    app_url = server.start()
+
+    if args.serve_only:
+        stop_evt = threading.Event()
+
+        def _on_stop(*_: Any) -> None:
+            stop_evt.set()
+
+        try:
+            signal.signal(signal.SIGTERM, _on_stop)
+            signal.signal(signal.SIGINT, _on_stop)
+        except ValueError:
+            pass
+
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "id": server.ext_id,
+                    "app_id": server.app_id,
+                    "title": server.title,
+                    "url": app_url,
+                    "base_url": server.base_url,
+                    "port": server.bound_port,
+                }
+            ),
+            flush=True,
+        )
+        try:
+            while not stop_evt.is_set():
+                stop_evt.wait(timeout=1.0)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.stop()
+        return 0
+
+    chrome_bin = _find_chromium_bin()
+    if chrome_bin:
+        return _run_chromium_window(chrome_bin, server, width=args.width, height=args.height)
+
+    wk_ok, wk_detail = _probe_webkit_runtime()
+    if wk_ok:
+        return _run_webkit_window(server, width=args.width, height=args.height)
+
+    server.stop()
+    print(f"awnix-host: no browser runtime available ({wk_detail})", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

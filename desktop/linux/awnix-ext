@@ -1,0 +1,403 @@
+#!/usr/bin/env python3
+"""awnix-ext — CLI for the AitherOS Declarative OS Extension Registry.
+
+Verbs:
+  awnix-ext init <id> [--name N] [--runtime web-host|gtk4|binary] [--out-dir DIR] [--json]
+  awnix-ext register <manifest.json> [--no-verify] [--live-smoke] [--no-reload] [--json]
+  awnix-ext verify <id> [--live-smoke] [--json]
+  awnix-ext remove <id> [--no-reload] [--json]
+  awnix-ext list [--user-only] [--json]
+  awnix-ext inspect <id> [--json]
+  awnix-ext compile-rules [--no-reload] [--json]
+  awnix-ext launch <id> [--dry-run] [--json]
+  awnix-ext --self-test
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Dict, Sequence
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+import awnix_extensions as ext_reg  # noqa: E402
+
+
+def _print_json(payload: Any) -> None:
+    print(json.dumps(payload, indent=2))
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    try:
+        res = ext_reg.scaffold_extension(
+            args.id,
+            name=args.name or "",
+            runtime=args.runtime,
+            out_dir=args.out_dir,
+        )
+    except ValueError as exc:
+        if args.json:
+            _print_json({"ok": False, "error": str(exc)})
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        _print_json(res)
+    else:
+        print(f"Scaffolded extension '{res['id']}' ({res['runtime']}) -> {res['manifest_path']}")
+    return 0
+
+
+def _cmd_register(args: argparse.Namespace) -> int:
+    res = ext_reg.register_extension(
+        Path(args.manifest),
+        verify=not args.no_verify,
+        live_wm_smoke=bool(args.live_smoke),
+        reload_hypr=not args.no_reload,
+    )
+    if args.json:
+        _print_json(res)
+    else:
+        if res["ok"]:
+            print(f"Registered '{res['id']}' -> {res['manifest_path']}")
+            print(f"  Hyprland rules: {res['hypr_conf_path']}")
+            print(f"  Desktop entry:  {res['desktop_path']}")
+        else:
+            rb = " (rolled back)" if res.get("rolled_back") else ""
+            print(f"Registration failed{rb}: {res.get('error')}", file=sys.stderr)
+    return 0 if res["ok"] else 1
+
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+    manifest = ext_reg.get_extension(args.id)
+    if manifest is None:
+        err = {"ok": False, "id": args.id, "error": f"Extension not found: {args.id}"}
+        if args.json:
+            _print_json(err)
+        else:
+            print(f"error: {err['error']}", file=sys.stderr)
+        return 1
+
+    pf = ext_reg.preflight_extension(manifest)
+    smoke = None
+    overall_ok = bool(pf["ok"])
+    if overall_ok and args.live_smoke:
+        smoke = ext_reg._run_live_wm_smoke(args.id)
+        overall_ok = bool(smoke.get("ok"))
+
+    payload: Dict[str, Any] = {
+        "ok": overall_ok,
+        "id": args.id,
+        "preflight": pf,
+        "live_wm_smoke": smoke,
+    }
+    if args.json:
+        _print_json(payload)
+    else:
+        status = "PASS" if overall_ok else "FAIL"
+        print(f"[{status}] {args.id}")
+        for chk in pf.get("checks", []):
+            mark = "OK" if chk["ok"] else "ERR"
+            print(f"  [{mark}] {chk['kind']} {chk['target']}: {chk['detail']}")
+        if smoke is not None:
+            mark = "OK" if smoke.get("ok") else "ERR"
+            print(f"  [{mark}] live_wm_smoke: {smoke.get('error') or 'passed'}")
+    return 0 if overall_ok else 1
+
+
+def _cmd_remove(args: argparse.Namespace) -> int:
+    res = ext_reg.unregister_extension(args.id, reload_hypr=not args.no_reload)
+    if args.json:
+        _print_json(res)
+    else:
+        if res["ok"]:
+            print(f"Removed extension '{args.id}' and recompiled {res['hypr_conf_path']}")
+        else:
+            print(f"error: {res.get('error')}", file=sys.stderr)
+    return 0 if res["ok"] else 1
+
+
+def _cmd_list(args: argparse.Namespace) -> int:
+    exts = ext_reg.list_extensions(include_bundled=not args.user_only)
+    if args.json:
+        _print_json(exts)
+    else:
+        if not exts:
+            print("No OS extensions registered.")
+            return 0
+        for ext in exts:
+            print(f"{ext['id']:<24s}  {ext['role']:<8s}  {ext['runtime']:<13s}  {ext['name']}  ({ext['app_id']})")
+    return 0
+
+
+def _cmd_inspect(args: argparse.Namespace) -> int:
+    manifest = ext_reg.get_extension(args.id)
+    if manifest is None:
+        err = {"ok": False, "id": args.id, "error": f"Extension not found: {args.id}"}
+        if args.json:
+            _print_json(err)
+        else:
+            print(f"error: {err['error']}", file=sys.stderr)
+        return 1
+
+    user_mf = ext_reg.extension_manifest_path(args.id)
+    source = "user" if user_mf.is_file() else "bundled"
+    manifest_path = str(user_mf if user_mf.is_file() else (ext_reg.default_bundled_dir() / f"{args.id}.extension.json"))
+    info = {
+        "ok": True,
+        "source": source,
+        "manifest_path": manifest_path,
+        "desktop_path": str(ext_reg.desktop_entry_path(args.id)),
+        "hypr_conf_path": str(ext_reg.hypr_rules_path()),
+        "launch_argv": ext_reg.build_launch_argv(manifest),
+        "hypr_rules": ext_reg.render_extension_hypr_rules(manifest),
+        "manifest": manifest,
+    }
+    if args.json:
+        _print_json(info)
+    else:
+        print(f"Extension: {manifest['id']} ({manifest['name']})")
+        print(f"  Source:   {source} ({manifest_path})")
+        print(f"  Role:     {manifest['role']} | Runtime: {manifest['runtime']}")
+        print(f"  App ID:   {manifest['app_id']}")
+        if manifest["alt_classes"]:
+            print(f"  Alt Cls:  {', '.join(manifest['alt_classes'])}")
+        print(f"  Entry:    {manifest['entry']}")
+        print(f"  Launch:   {' '.join(info['launch_argv'])}")
+        print(f"  Desktop:  {info['desktop_path']}")
+        print("  Rules:")
+        for line in info["hypr_rules"]:
+            print(f"    {line}")
+    return 0
+
+
+def _cmd_compile_rules(args: argparse.Namespace) -> int:
+    out_path = ext_reg.compile_hypr_rules(reload=not args.no_reload)
+    payload = {
+        "ok": True,
+        "hypr_conf_path": str(out_path),
+        "reloaded": not args.no_reload,
+        "extension_count": len(ext_reg.list_extensions()),
+    }
+    if args.json:
+        _print_json(payload)
+    else:
+        print(f"Compiled {payload['extension_count']} extension(s) -> {out_path}")
+    return 0
+
+
+def _cmd_launch(args: argparse.Namespace) -> int:
+    manifest = ext_reg.get_extension(args.id)
+    if manifest is None:
+        err = {"ok": False, "id": args.id, "error": f"Extension not found: {args.id}"}
+        if args.json:
+            _print_json(err)
+        else:
+            print(f"error: {err['error']}", file=sys.stderr)
+        return 1
+
+    argv = ext_reg.build_launch_argv(manifest)
+    if not argv:
+        err = {"ok": False, "id": args.id, "error": "Empty launch command"}
+        if args.json:
+            _print_json(err)
+        else:
+            print(f"error: {err['error']}", file=sys.stderr)
+        return 1
+
+    resolved = ext_reg._resolve_executable(argv[0])
+    launch_argv = [resolved or argv[0]] + argv[1:]
+    if args.dry_run:
+        payload = {"ok": True, "id": args.id, "argv": launch_argv, "dry_run": True}
+        if args.json:
+            _print_json(payload)
+        else:
+            print(" ".join(launch_argv))
+        return 0
+
+    if resolved is None:
+        err = {"ok": False, "id": args.id, "error": f"Executable not found: {argv[0]}"}
+        if args.json:
+            _print_json(err)
+        else:
+            print(f"error: {err['error']}", file=sys.stderr)
+        return 1
+
+    env = ext_reg._hypr_env()
+    env["PATH"] = ext_reg._command_search_path()
+    try:
+        proc = subprocess.Popen(
+            launch_argv,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        err = {"ok": False, "id": args.id, "error": str(exc)}
+        if args.json:
+            _print_json(err)
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    payload = {"ok": True, "id": args.id, "pid": proc.pid, "argv": launch_argv}
+    if args.json:
+        _print_json(payload)
+    else:
+        print(f"Launched '{args.id}' (pid={proc.pid})")
+    return 0
+
+
+def run_self_test() -> int:
+    with tempfile.TemporaryDirectory(prefix="awnix-ext-selftest-") as td:
+        tmp = Path(td)
+        fake_home = tmp / "home"
+        fake_home.mkdir(parents=True, exist_ok=True)
+        scaffold_dir = tmp / "demo-tool"
+
+        # 1. Scaffold & validate
+        scaf = ext_reg.scaffold_extension("demo-tool", name="Demo Tool", runtime="web-host", out_dir=scaffold_dir)
+        assert scaf["ok"] and Path(scaf["manifest_path"]).is_file()
+        assert scaf["manifest"]["app_id"] == "chrome-127.0.0.1__ext_demo-tool-Default"
+
+        # 2. Bare localhost collision must be rejected
+        bad_manifest = dict(scaf["manifest"])
+        bad_manifest["app_id"] = "chrome-127.0.0.1__-Default"
+        ok_bad, errs_bad, _ = ext_reg.validate_manifest(bad_manifest)
+        assert not ok_bad and any("collides" in e for e in errs_bad)
+
+        # 3. Transactional register succeeds for valid extension
+        reg = ext_reg.register_extension(
+            scaf["manifest_path"],
+            verify=True,
+            live_wm_smoke=False,
+            home=fake_home,
+            reload_hypr=False,
+            include_bundled=False,
+        )
+        assert reg["ok"] and not reg["rolled_back"]
+        hypr_conf = Path(reg["hypr_conf_path"]).read_text(encoding="utf-8")
+        assert "\r\n" not in hypr_conf
+        assert "chrome-127\\.0\\.0\\.1__ext_demo-tool-Default" in hypr_conf
+        assert Path(reg["desktop_path"]).is_file()
+
+        # 4. Transactional rollback on failing smoke_cmd preserves prior artifacts byte-for-byte
+        prior_mf = Path(reg["manifest_path"]).read_bytes()
+        prior_hypr = Path(reg["hypr_conf_path"]).read_bytes()
+        prior_desk = Path(reg["desktop_path"]).read_bytes()
+
+        broken = dict(scaf["manifest"])
+        broken["name"] = "Broken Demo"
+        broken["smoke_cmd"] = [sys.executable, "-c", "import sys; sys.exit(3)"]
+        fail_reg = ext_reg.register_extension(
+            broken,
+            verify=True,
+            live_wm_smoke=False,
+            home=fake_home,
+            reload_hypr=False,
+            include_bundled=False,
+        )
+        assert (not fail_reg["ok"]) and fail_reg["rolled_back"]
+        assert Path(reg["manifest_path"]).read_bytes() == prior_mf
+        assert Path(reg["hypr_conf_path"]).read_bytes() == prior_hypr
+        assert Path(reg["desktop_path"]).read_bytes() == prior_desk
+
+        # 5. Unregister cleans up cleanly
+        unreg = ext_reg.unregister_extension("demo-tool", home=fake_home, reload_hypr=False, include_bundled=False)
+        assert unreg["ok"] and not Path(reg["manifest_path"]).exists() and not Path(reg["desktop_path"]).exists()
+
+        # 6. Bundled capture-studio.extension.json validates cleanly if present
+        cs_path = ext_reg.default_bundled_dir() / "capture-studio.extension.json"
+        if cs_path.is_file():
+            cs_data = json.loads(cs_path.read_text(encoding="utf-8"))
+            ok_cs, errs_cs, _ = ext_reg.validate_manifest(cs_data)
+            assert ok_cs, f"capture-studio.extension.json invalid: {errs_cs}"
+
+    _print_json({"ok": True, "tool": "awnix-ext", "checks": 6})
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="awnix-ext", description="AitherOS Declarative OS Extension Manager")
+    parser.add_argument("--self-test", action="store_true", help="Run isolated self-test suite")
+    sub = parser.add_subparsers(dest="verb")
+
+    p_init = sub.add_parser("init", help="Scaffold a new OS extension")
+    p_init.add_argument("id", help="Lowercase extension slug (^[a-z0-9][a-z0-9-]{1,48}$)")
+    p_init.add_argument("--name", default="", help="Human-readable extension name")
+    p_init.add_argument("--runtime", default="web-host", choices=["web-host", "gtk4", "binary"])
+    p_init.add_argument("--out-dir", default=None, help="Output directory (defaults to ./<id>)")
+    p_init.add_argument("--json", action="store_true")
+
+    p_reg = sub.add_parser("register", help="Transactionally register an extension manifest")
+    p_reg.add_argument("manifest", help="Path to extension.json")
+    p_reg.add_argument("--no-verify", action="store_true", help="Skip preflight requires/smoke_cmd verification")
+    p_reg.add_argument("--live-smoke", action="store_true", help="Run live WM smoke gate via awnix-doctor")
+    p_reg.add_argument("--no-reload", action="store_true", help="Skip Hyprland reload after compilation")
+    p_reg.add_argument("--json", action="store_true")
+
+    p_ver = sub.add_parser("verify", help="Verify an installed/bundled extension")
+    p_ver.add_argument("id")
+    p_ver.add_argument("--live-smoke", action="store_true")
+    p_ver.add_argument("--json", action="store_true")
+
+    p_rem = sub.add_parser("remove", help="Unregister an extension and recompile Hyprland rules")
+    p_rem.add_argument("id")
+    p_rem.add_argument("--no-reload", action="store_true")
+    p_rem.add_argument("--json", action="store_true")
+
+    p_lst = sub.add_parser("list", help="List registered OS extensions")
+    p_lst.add_argument("--user-only", action="store_true", help="Show only user-registered extensions")
+    p_lst.add_argument("--json", action="store_true")
+
+    p_ins = sub.add_parser("inspect", help="Inspect extension manifest, launch command, and compiled Hyprland rules")
+    p_ins.add_argument("id")
+    p_ins.add_argument("--json", action="store_true")
+
+    p_cmp = sub.add_parser("compile-rules", help="Compile all registered extensions to 95-awnix-extensions.conf")
+    p_cmp.add_argument("--no-reload", action="store_true")
+    p_cmp.add_argument("--json", action="store_true")
+
+    p_lch = sub.add_parser("launch", help="Launch a registered extension")
+    p_lch.add_argument("id")
+    p_lch.add_argument("--dry-run", action="store_true")
+    p_lch.add_argument("--json", action="store_true")
+
+    return parser
+
+
+def main(argv: Sequence[str]) -> int:
+    parser = build_parser()
+    args = parser.parse_args(list(argv[1:]))
+
+    if args.self_test:
+        return run_self_test()
+
+    dispatch = {
+        "init": _cmd_init,
+        "register": _cmd_register,
+        "verify": _cmd_verify,
+        "remove": _cmd_remove,
+        "list": _cmd_list,
+        "inspect": _cmd_inspect,
+        "compile-rules": _cmd_compile_rules,
+        "launch": _cmd_launch,
+    }
+    handler = dispatch.get(args.verb)
+    if handler is None:
+        parser.print_help()
+        return 0
+    return handler(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

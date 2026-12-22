@@ -51,6 +51,15 @@ RT_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
 PID_FILE = RT_DIR / "awnix-mmo-hotbar.pid"
 SOCK_PATH = RT_DIR / "awnix-mmo-hotbar.sock"
 
+for _wm_dir in (Path(__file__).resolve().parent, Path.home() / ".local/bin"):
+    _wm_s = str(_wm_dir)
+    if _wm_dir.is_dir() and _wm_s not in sys.path:
+        sys.path.insert(0, _wm_s)
+try:
+    import awnix_wm as _awnix_wm
+except Exception:
+    _awnix_wm = None
+
 
 def _load_activity_rings_mod():
     """Load sibling awnix_activity_rings.py even when hotbar is imported via SourceFileLoader."""
@@ -1519,10 +1528,17 @@ def _is_ignored_shell_client(c: Optional[Dict[str, Any]] = None, *, cls_override
     cls = str(cls_override or (c.get("class") if isinstance(c, dict) else "") or "")
     if cls in (AWCONNECT_CLASS, TASKBAR_CLASS):
         return True
+    if _awnix_wm is not None:
+        info = _awnix_wm.classify_window(c, cls_override=cls, title_override=title_override)
+        return not bool(info.get("manageable", True))
     return _is_desk_chrome_window(c, cls_override=cls, title_override=title_override)
 
 
 def _is_stage_exempt_client(c: Dict[str, Any]) -> bool:
+    if _awnix_wm is not None:
+        info = _awnix_wm.classify_window(c)
+        if not info.get("stageable", True):
+            return True
     cls = str(c.get("class") or "").strip().lower()
     return (
         _is_portal_or_modal_client(c)
@@ -1576,6 +1592,72 @@ def _focus_window_respecting_stage(
     pre_move_cmds: List[str] = []
     target_ws = active_ws
     was_in_special = ws_name.startswith("special:")
+    if was_in_special and _awnix_wm is not None:
+        hws = int((_load_minimized_homes().get(_norm_min_addr(addr)) or {}).get("home_ws") or 0)
+        dest_ws = hws if (hws > 0 and not move_to_active_ws) else active_ws
+        clamp_cmds: List[str] = []
+        if not _is_tile_layout_mode():
+            sz = c.get("size") or [0, 0]
+            at = c.get("at") or [0, 0]
+            try:
+                mons = json.loads(_hyprctl("monitors", "-j") or "[]")
+            except Exception:
+                mons = []
+            mon = _select_hypr_monitor(mons if isinstance(mons, list) else [], None)
+            if mon and isinstance(sz, list) and len(sz) >= 2 and isinstance(at, list) and len(at) >= 2:
+                sc = _snap_scale(float(mon.get("scale") or 1.0))
+                tr = int(mon.get("transform") or 0)
+                rw = mon.get("height") if (tr % 2 == 1) else mon.get("width")
+                rh = mon.get("width") if (tr % 2 == 1) else mon.get("height")
+                mw = max(320, int(round(float(rw or 1920) / sc)))
+                mh = max(240, int(round(float(rh or 1080) / sc)))
+                mx, my = int(mon.get("x") or 0), int(mon.get("y") or 0)
+                res = mon.get("reserved") or [0, 32, 0, 56]
+                left_r = max(0, int(res[0]) if len(res) > 0 else 0)
+                top_h = max(32, int(res[1]) if len(res) > 1 else 32)
+                right_r = max(0, int(res[2]) if len(res) > 2 else 0)
+                bot_r = max(0, int(res[3]) if len(res) > 3 else 0)
+                cw, ch = int(sz[0]), int(sz[1])
+                cx, cy = int(at[0]), int(at[1])
+                if cw > 0 and ch > 0:
+                    wx = mx + left_r
+                    wy = my + top_h
+                    ww = max(1, mw - left_r - right_r)
+                    wh = max(1, mh - top_h - bot_r)
+                    nw = min(cw, ww)
+                    nh = min(ch, wh)
+                    nx = max(wx, min(cx, wx + ww - nw))
+                    ny = max(wy, min(cy, wy + wh - nh))
+                    if nw != cw or nh != ch:
+                        clamp_cmds.append(f"dispatch resizewindowpixel exact {nw} {nh},address:{addr}")
+                    if nx != cx or ny != cy or nw != cw or nh != ch:
+                        clamp_cmds.append(f"dispatch movewindowpixel exact {nx} {ny},address:{addr}")
+        res = _awnix_wm.restore_window(
+            addr,
+            target_ws=dest_ws,
+            retile_if_tile_mode=True,
+            focus=True,
+            clients=all_clients,
+            active_ws=active_ws,
+            extra_phase2_cmds=clamp_cmds,
+            _hypr_batch_fn=lambda batch_cmds: _hyprctl("--batch", ";".join(batch_cmds)) if batch_cmds else "",
+            _sleep_fn=time.sleep,
+            _load_homes_fn=_load_minimized_homes,
+            _release_home_fn=_release_minimized_home,
+            _layout_mode_fn=lambda: "tile" if _is_tile_layout_mode() else "cascade",
+        )
+        dest_ws = int(res.get("target_ws") or dest_ws)
+        if not _is_portal_or_modal_client(c):
+            portal_cmds = [
+                f"dispatch alterzorder top,address:{str(p.get('address') or '')}"
+                for p in all_clients
+                if str(p.get("address") or "") and str(p.get("address") or "") != addr
+                and _is_portal_or_modal_client(p)
+                and int((p.get("workspace") or {}).get("id") or 0) == dest_ws
+            ]
+            if portal_cmds:
+                _hyprctl("--batch", ";".join(portal_cmds))
+        return True
     if was_in_special:
         hws = int((_load_minimized_homes().get(_norm_min_addr(addr)) or {}).get("home_ws") or 0)
         dest_ws = hws if (hws > 0 and not move_to_active_ws) else active_ws
@@ -2773,6 +2855,16 @@ def _direct_dock_action(act: str, *, target_addr: str = "") -> Dict[str, Any]:
             cls = str(cand.get("class") or "")
             title = str(cand.get("title") or cls or "window")
             ws_name = str((cand.get("workspace") or {}).get("name") or "")
+        def _hb_direct_batch(batch_cmds: List[str]) -> bool:
+            if len(batch_cmds) == 1 and batch_cmds[0].startswith("dispatch "):
+                parts = batch_cmds[0].split(None, 2)
+                if len(parts) == 3:
+                    _hyprctl(parts[0], parts[1], parts[2])
+                    return True
+            if batch_cmds:
+                _hyprctl("--batch", ";".join(batch_cmds))
+            return True
+
         if ws_name != "special:hotbar":
             home_ws_id = int((aw.get("workspace") or {}).get("id") or 0)
             if home_ws_id > 0:
@@ -2781,7 +2873,17 @@ def _direct_dock_action(act: str, *, target_addr: str = "") -> Dict[str, Any]:
             sz = aw.get("size") or [0, 0]
             if len(at) >= 2 and len(sz) >= 2:
                 _fire_window_fx_direct(float(at[0]), float(at[1]), float(sz[0]), float(sz[1]), "out", snap=True)
-            _hyprctl("dispatch", "movetoworkspacesilent", f"special:hotbar,address:{addr}")
+            if _awnix_wm is not None:
+                _awnix_wm.minimize_window(
+                    addr,
+                    record_home=False,
+                    use_hotbar_ipc=False,
+                    target_special="special:hotbar",
+                    _hypr_json_fn=lambda args: [aw] if args == ["clients"] else [],
+                    _hypr_batch_fn=_hb_direct_batch,
+                )
+            else:
+                _hyprctl("dispatch", "movetoworkspacesilent", f"special:hotbar,address:{addr}")
         _close_special_hotbar_direct()
         _osd("⬇ Minimized to Dock", f"↓{_short_label(cls, title)} → DOCK")
         return {"ok": True, "fallback": True, "action": act, "address": addr}
@@ -2791,7 +2893,11 @@ def _direct_dock_action(act: str, *, target_addr: str = "") -> Dict[str, Any]:
             active_ws = int(json.loads(_hyprctl("activeworkspace", "-j") or "{}").get("id") or 1)
         except Exception:
             active_ws = 1
-        ws_clients = [c for c in _list_hypr_clients() if int((c.get("workspace") or {}).get("id") or 0) == active_ws]
+        ws_clients = [
+            c for c in _list_hypr_clients()
+            if int((c.get("workspace") or {}).get("id") or 0) == active_ws
+            and not _is_ignored_shell_client(c)
+        ]
         for c in ws_clients:
             if c.get("address"):
                 _record_minimized_home(str(c["address"]), active_ws, str(c.get("class") or ""), str(c.get("title") or ""))
@@ -2806,8 +2912,9 @@ def _direct_dock_action(act: str, *, target_addr: str = "") -> Dict[str, Any]:
             active_ws = int(json.loads(_hyprctl("activeworkspace", "-j") or "{}").get("id") or 1)
         except Exception:
             active_ws = 1
+        all_clients = _list_hypr_clients()
         docked_clients = [
-            c for c in _list_hypr_clients()
+            c for c in all_clients
             if str((c.get("workspace") or {}).get("name") or "") in ("special:hotbar", "special:minimized")
         ]
         if not docked_clients:
@@ -2815,21 +2922,40 @@ def _direct_dock_action(act: str, *, target_addr: str = "") -> Dict[str, Any]:
         homes = _load_minimized_homes()
         on_active = [c for c in docked_clients if int((homes.get(_norm_min_addr(c.get("address"))) or {}).get("home_ws") or 0) == active_ws]
         targets = (on_active or docked_clients)[:1] if act == "recall" else (on_active or docked_clients)
-        cmds: List[str] = []
-        last_addr = ""
-        for t in targets:
-            taddr = str(t.get("address") or "")
-            if not taddr:
-                continue
-            last_addr = taddr
-            cmds.append(f"dispatch movetoworkspacesilent {active_ws},address:{taddr}")
-            if t.get("floating"):
-                cmds.append(f"dispatch settiled address:{taddr}")
-            _release_minimized_home(taddr)
-        if last_addr:
-            cmds.append(f"dispatch focuswindow address:{last_addr}")
-        if cmds:
-            _hyprctl("--batch", ";".join(cmds))
+        if _awnix_wm is not None:
+            for idx_t, t in enumerate(targets):
+                taddr = str(t.get("address") or "")
+                if not taddr:
+                    continue
+                _awnix_wm.restore_window(
+                    taddr,
+                    target_ws=active_ws,
+                    retile_if_tile_mode=True,
+                    focus=(idx_t == len(targets) - 1),
+                    clients=all_clients,
+                    active_ws=active_ws,
+                    _hypr_batch_fn=lambda batch_cmds: _hyprctl("--batch", ";".join(batch_cmds)) if batch_cmds else "",
+                    _sleep_fn=time.sleep,
+                    _load_homes_fn=lambda: homes,
+                    _release_home_fn=_release_minimized_home,
+                    _layout_mode_fn=lambda: "tile" if _is_tile_layout_mode() else "cascade",
+                )
+        else:
+            cmds: List[str] = []
+            last_addr = ""
+            for t in targets:
+                taddr = str(t.get("address") or "")
+                if not taddr:
+                    continue
+                last_addr = taddr
+                cmds.append(f"dispatch movetoworkspacesilent {active_ws},address:{taddr}")
+                if t.get("floating"):
+                    cmds.append(f"dispatch settiled address:{taddr}")
+                _release_minimized_home(taddr)
+            if last_addr:
+                cmds.append(f"dispatch focuswindow address:{last_addr}")
+            if cmds:
+                _hyprctl("--batch", ";".join(cmds))
         _close_special_hotbar_direct()
         if act == "recall" and targets:
             t0 = targets[0]
