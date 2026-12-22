@@ -10887,6 +10887,98 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
     // (TOKENGATE_URL overrides the default http://127.0.0.1:8172).
     const filesAgent = require("./files-access.cjs").createFilesAccess().agent;
     const obscuraBridge = require("./obscura-bridge.cjs").createObscuraBridge();
+    const chuzzBridge = require("./chuzz-bridge.cjs").createChuzzBridge();
+    const protonBridge = require("./proton-bridge.cjs").createProtonBridge();
+    browserWindow.setEngineBridges({ obscura: obscuraBridge, chuzz: chuzzBridge, proton: protonBridge });
+    const browserStack = {
+      async engines() {
+        const [obscura, chuzz, proton, decisions] = await Promise.all([
+          obscuraBridge.status().catch((err) => ({ ok: false, error: String(err && err.message || err) })),
+          Promise.resolve().then(() => chuzzBridge.status()).catch((err) => ({ ok: false, error: String(err && err.message || err) })),
+          protonBridge.status().catch((err) => ({ ok: false, error: String(err && err.message || err) })),
+          Promise.resolve().then(() => decisionCards.bridgeQueue({ endedOf: endedIdSet })).catch(() => ({ cards: [] })),
+        ]);
+        const tab = browserWindow.getActiveTabInfo();
+        const searchClient = require("./search-client.cjs");
+        return {
+          ok: true,
+          aitherbrowser: {
+            ok: true,
+            open: Boolean(browserWindow.isBrowserWindowOpen()),
+            activeUrl: tab.url,
+            activeTitle: tab.title,
+            avatarHiddenByOs: browserWindow.isAvatarHiddenByOs(),
+          },
+          obscura,
+          chuzz,
+          proton,
+          awfind: {
+            ok: true,
+            url: searchClient.resolveSearchUrl(),
+          },
+          awdecide: {
+            ok: true,
+            openCards: Array.isArray(decisions && decisions.cards) ? decisions.cards.length : 0,
+          },
+          awavatar: {
+            ok: true,
+            docked: Boolean(avatarDock && avatarDock.isDocked()),
+            wantsDock: Boolean(avatarDock && avatarDock.wantsDock()),
+            hiddenByOs: browserWindow.isAvatarHiddenByOs(),
+          },
+        };
+      },
+      async browse({ url = "", engine = "auto", mode = "markdown", openGui = false } = {}) {
+        const target = String(url || "").trim();
+        const eng = String(engine || "auto").trim().toLowerCase();
+        if (!/^https?:\/\//i.test(target)) return { ok: false, error: "browse requires an http(s) URL" };
+        if (eng === "chuzz") {
+          return openGui ? chuzzBridge.openUrl(target) : chuzzBridge.renderUrl(target, { mode });
+        }
+        if (eng === "aitherbrowser" || eng === "desk") {
+          const bw = browserWindow.createBrowserWindow({ askAgent: browserAskAgent, url: target });
+          return bw ? { ok: true, engine: "aitherbrowser", opened: true, url: target } : { ok: false, engine: "aitherbrowser", error: "window unavailable" };
+        }
+        // auto or obscura: prefer stealth Obscura MCP (:3000) for programmatic browse, falling back to Chuzz headless -> AitherBrowser
+        const nav = await obscuraBridge.call("browser_navigate", { url: target }).catch((err) => ({ ok: false, error: err.message }));
+        if (nav && nav.ok !== false) {
+          const readTool = mode === "snapshot" ? "browser_snapshot" : "browser_markdown";
+          const content = await obscuraBridge.call(readTool, {}).catch(() => null);
+          return { ok: true, engine: "obscura", url: target, nav, content };
+        }
+        if (eng === "obscura") return nav || { ok: false, engine: "obscura", error: "obscura unavailable" };
+        const viaChuzz = await chuzzBridge.renderUrl(target, { mode });
+        if (viaChuzz && viaChuzz.ok) return viaChuzz;
+        const bw = browserWindow.createBrowserWindow({ askAgent: browserAskAgent, url: target });
+        return bw ? { ok: true, engine: "aitherbrowser", opened: true, url: target } : { ok: false, error: "no browser engine answered" };
+      },
+      async find({ query = "", mode = "q", limit = 10 } = {}) {
+        const q = String(query || "").trim();
+        if (!q) return { ok: false, error: "query is required" };
+        const client = require("./search-client.cjs").createSearchClient();
+        return client.search(q, { mode: String(mode || "q"), limit: Number(limit) || 10 });
+      },
+      async decide({ title = "", summary = "", urgency = "normal", url = "" } = {}) {
+        const q = decisionCards.bridgeQueue({ endedOf: endedIdSet });
+        if (!title) return { ok: true, openCards: (q && q.cards) || [] };
+        // Surface via desk notification / decision event when an explicit ask is raised
+        handleBridgeEvent({
+          type: "speech",
+          text: `${String(title).slice(0, 140)}${summary ? ` — ${String(summary).slice(0, 180)}` : ""}`,
+          source: "browser:decide",
+        });
+        return { ok: true, queued: true, title, url, openCardsCount: Array.isArray(q && q.cards) ? q.cards.length : 0 };
+      },
+      rails(opts = {}) {
+        return browserWindow.setRailsState(opts || {});
+      },
+      importChromium(opts = {}) {
+        return browserWindow.importFromChromiumProfile(opts || {});
+      },
+      syncProtonPass() {
+        return protonBridge.syncPassToVault({ vault: browserWindow.getVault() });
+      },
+    };
     const socialAutomation = require("./social-automation.cjs").createSocialAutomation();
     const mcpHandler = createDeskMcpHandler({
       filesAccess: filesAgent,
@@ -11030,6 +11122,9 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
       // agent's -- sending a page here does not hand it to any agent.
       chromeBridge,
       obscuraBridge,
+      chuzzBridge,
+      protonBridge,
+      browserStack,
       socialAutomation,
       browserHandler: (url) => {
         const verdict = browserPolicy.sanitizeUrl(url);

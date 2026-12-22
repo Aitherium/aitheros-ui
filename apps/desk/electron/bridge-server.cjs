@@ -717,6 +717,12 @@ function createBridgeServer({
   chromeBridge = null,
   // Native loopback bridge to local Obscura MCP (:3000) (obscura-bridge.cjs).
   obscuraBridge = null,
+  // Native loopback bridge to local Rust/Blitz Chuzz (chuzz-bridge.cjs).
+  chuzzBridge = null,
+  // Native loopback bridge to sovereign Proton (AitherMail :8205, Proton Bridge, pass-cli).
+  protonBridge = null,
+  // Unified AitherBrowser + Obscura + Chuzz + Proton + awfind + awdecide + awavatar stack.
+  browserStack = null,
   // Local X feed engagement, posting, and GrokBot automation bridge (social-automation.cjs).
   socialAutomation = null,
   commandsHandler = null,
@@ -1768,6 +1774,194 @@ function createBridgeServer({
             });
           })
           .then(replyJson, replyErr);
+        return;
+      }
+    }
+
+    if (
+      request.url === "/chuzz/status"
+      || request.url === "/chuzz/open"
+      || request.url === "/chuzz/render"
+    ) {
+      if (!deskOriginAllowed(origin)) {
+        response.writeHead(403);
+        response.end();
+        return;
+      }
+      const cors = origin ? { "access-control-allow-origin": origin, vary: "Origin" } : {};
+      if (request.method === "OPTIONS") {
+        response.writeHead(204, {
+          ...cors,
+          "access-control-allow-methods": "GET, POST, OPTIONS",
+          "access-control-allow-headers": "content-type, authorization",
+        });
+        response.end();
+        return;
+      }
+      if (chuzzBridge == null) {
+        response.writeHead(404, { ...cors, "content-type": "application/json" });
+        response.end(JSON.stringify({ ok: false, error: "chuzz bridge unavailable" }));
+        return;
+      }
+      const replyJson = (resObj) => {
+        if (response.headersSent) return;
+        const ok = !resObj || resObj.ok !== false;
+        response.writeHead(ok ? 200 : 400, { ...cors, "content-type": "application/json" });
+        response.end(JSON.stringify(resObj ?? { ok: true }));
+      };
+      const replyErr = (error) => {
+        if (response.headersSent) return;
+        const status = error?.code === "BODY_TOO_LARGE" ? 413 : error?.code === "INVALID_JSON" ? 400 : 500;
+        response.writeHead(status, { ...cors, "content-type": "application/json" });
+        response.end(JSON.stringify({ ok: false, error: error?.message || String(error) }));
+      };
+      if (request.url === "/chuzz/status") {
+        if (request.method !== "GET") { response.writeHead(405, { ...cors, allow: "GET" }); response.end(); return; }
+        Promise.resolve().then(() => chuzzBridge.status()).then(replyJson, replyErr);
+        return;
+      }
+      if (request.method !== "POST") { response.writeHead(405, { ...cors, allow: "POST" }); response.end(); return; }
+      if (request.url === "/chuzz/open") {
+        readJsonBody(request)
+          .then((body) => chuzzBridge.openUrl(String(body?.url || ""), { compareEngines: Boolean(body?.compareEngines) }))
+          .then(replyJson, replyErr);
+        return;
+      }
+      if (request.url === "/chuzz/render") {
+        readJsonBody(request)
+          .then((body) => chuzzBridge.renderUrl(String(body?.url || ""), { mode: String(body?.mode || "text"), timeoutMs: Number(body?.timeoutMs) || 20000 }))
+          .then(replyJson, replyErr);
+        return;
+      }
+    }
+
+    if (
+      request.url === "/proton/status"
+      || request.url === "/proton/open"
+      || request.url === "/proton/pass/sync"
+    ) {
+      if (!deskOriginAllowed(origin)) {
+        response.writeHead(403);
+        response.end();
+        return;
+      }
+      const cors = origin ? { "access-control-allow-origin": origin, vary: "Origin" } : {};
+      if (request.method === "OPTIONS") {
+        response.writeHead(204, {
+          ...cors,
+          "access-control-allow-methods": "GET, POST, OPTIONS",
+          "access-control-allow-headers": "content-type, authorization",
+        });
+        response.end();
+        return;
+      }
+      if (protonBridge == null) {
+        response.writeHead(404, { ...cors, "content-type": "application/json" });
+        response.end(JSON.stringify({ ok: false, error: "proton bridge unavailable" }));
+        return;
+      }
+      const replyJson = (resObj) => {
+        if (response.headersSent) return;
+        const ok = !resObj || resObj.ok !== false;
+        response.writeHead(ok ? 200 : 400, { ...cors, "content-type": "application/json" });
+        response.end(JSON.stringify(resObj ?? { ok: true }));
+      };
+      const replyErr = (error) => {
+        if (response.headersSent) return;
+        const status = error?.code === "BODY_TOO_LARGE" ? 413 : error?.code === "INVALID_JSON" ? 400 : 500;
+        response.writeHead(status, { ...cors, "content-type": "application/json" });
+        response.end(JSON.stringify({ ok: false, error: error?.message || String(error) }));
+      };
+      if (request.url === "/proton/status") {
+        if (request.method !== "GET") { response.writeHead(405, { ...cors, allow: "GET" }); response.end(); return; }
+        Promise.resolve().then(() => protonBridge.status()).then(replyJson, replyErr);
+        return;
+      }
+      if (request.method !== "POST") { response.writeHead(405, { ...cors, allow: "POST" }); response.end(); return; }
+      if (request.url === "/proton/open") {
+        readJsonBody(request)
+          .then((body) => {
+            const url = protonBridge.serviceUrl(String(body?.service || "mail"));
+            if (browserHandler) return browserHandler(url);
+            return { ok: true, url };
+          })
+          .then(replyJson, replyErr);
+        return;
+      }
+      if (request.url === "/proton/pass/sync") {
+        readJsonBody(request)
+          .then(() => (browserStack && typeof browserStack.syncProtonPass === "function"
+            ? browserStack.syncProtonPass()
+            : { ok: false, error: "vault sync unavailable" }))
+          .then(replyJson, replyErr);
+        return;
+      }
+    }
+
+    if (
+      request.url === "/browser/engines"
+      || request.url === "/browser/browse"
+      || request.url === "/browser/find"
+      || request.url === "/browser/decide"
+      || request.url === "/browser/rails"
+      || request.url === "/browser/import-chromium"
+    ) {
+      if (!deskOriginAllowed(origin)) {
+        response.writeHead(403);
+        response.end();
+        return;
+      }
+      const cors = origin ? { "access-control-allow-origin": origin, vary: "Origin" } : {};
+      if (request.method === "OPTIONS") {
+        response.writeHead(204, {
+          ...cors,
+          "access-control-allow-methods": "GET, POST, OPTIONS",
+          "access-control-allow-headers": "content-type, authorization",
+        });
+        response.end();
+        return;
+      }
+      if (browserStack == null) {
+        response.writeHead(404, { ...cors, "content-type": "application/json" });
+        response.end(JSON.stringify({ ok: false, error: "browser stack unavailable" }));
+        return;
+      }
+      const replyJson = (resObj) => {
+        if (response.headersSent) return;
+        const ok = !resObj || resObj.ok !== false;
+        response.writeHead(ok ? 200 : 400, { ...cors, "content-type": "application/json" });
+        response.end(JSON.stringify(resObj ?? { ok: true }));
+      };
+      const replyErr = (error) => {
+        if (response.headersSent) return;
+        const status = error?.code === "BODY_TOO_LARGE" ? 413 : error?.code === "INVALID_JSON" ? 400 : 500;
+        response.writeHead(status, { ...cors, "content-type": "application/json" });
+        response.end(JSON.stringify({ ok: false, error: error?.message || String(error) }));
+      };
+      if (request.url === "/browser/engines") {
+        if (request.method !== "GET") { response.writeHead(405, { ...cors, allow: "GET" }); response.end(); return; }
+        Promise.resolve().then(() => browserStack.engines()).then(replyJson, replyErr);
+        return;
+      }
+      if (request.method !== "POST") { response.writeHead(405, { ...cors, allow: "POST" }); response.end(); return; }
+      if (request.url === "/browser/browse") {
+        readJsonBody(request).then((body) => browserStack.browse(body || {})).then(replyJson, replyErr);
+        return;
+      }
+      if (request.url === "/browser/find") {
+        readJsonBody(request).then((body) => browserStack.find(body || {})).then(replyJson, replyErr);
+        return;
+      }
+      if (request.url === "/browser/decide") {
+        readJsonBody(request).then((body) => browserStack.decide(body || {})).then(replyJson, replyErr);
+        return;
+      }
+      if (request.url === "/browser/rails") {
+        readJsonBody(request).then((body) => browserStack.rails(body || {})).then(replyJson, replyErr);
+        return;
+      }
+      if (request.url === "/browser/import-chromium") {
+        readJsonBody(request).then((body) => browserStack.importChromium(body || {})).then(replyJson, replyErr);
         return;
       }
     }

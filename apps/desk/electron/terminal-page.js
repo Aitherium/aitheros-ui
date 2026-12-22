@@ -418,7 +418,8 @@
       menu.append(b);
     };
     const cwd = document.createElement("input");
-    cwd.placeholder = "Folder (optional), e.g. C:\\Projects\\my-app";
+    const isWin = /Win/i.test(navigator.platform || navigator.userAgent || "");
+    cwd.placeholder = isWin ? "Folder (optional), e.g. C:\\Projects\\my-app" : "Folder (optional), e.g. ~/dev/my-app";
     cwd.spellcheck = false;
     head("Start");
     menu.append(cwd);
@@ -427,7 +428,17 @@
     if (!h || !h.ok) {
       head(h && h.error ? h.error : "The awsh daemon did not answer.");
     } else {
+      // Collapse redundant Aither shell aliases (aither-tui, aither, awdk) behind the
+      // single canonical Aither Shell (awsh) entry so the Start menu stays crisp.
+      const hasAwsh = h.harnesses.some((x) => x.id === "awsh");
+      const redundantAitherIds = new Set(["aither-tui", "aither", "awdk"]);
+      const primary = [];
+      const extraAither = [];
       for (const harness of h.harnesses) {
+        if (hasAwsh && redundantAitherIds.has(harness.id)) extraAither.push(harness);
+        else primary.push(harness);
+      }
+      const addHarnessItem = (harness) => {
         item(harness.label, "", async () => {
           status("Starting " + harness.label + "…");
           const r = await api.create({ harness: harness.id, cwd: cwd.value.trim(), rows: 30, cols: 100 });
@@ -436,6 +447,18 @@
           addTab(r.session);
           if (DOCK) void refresh();
         });
+      };
+      for (const harness of primary) addHarnessItem(harness);
+      if (extraAither.length) {
+        const moreBtn = document.createElement("button");
+        moreBtn.textContent = `More Aither modes (${extraAither.length})…`;
+        moreBtn.style.color = "var(--muted)";
+        moreBtn.style.fontSize = "11px";
+        moreBtn.onclick = () => {
+          moreBtn.remove();
+          for (const harness of extraAither) addHarnessItem(harness);
+        };
+        menu.append(moreBtn);
       }
     }
     // A shell on another machine: the daemon lists your ssh_config aliases and the

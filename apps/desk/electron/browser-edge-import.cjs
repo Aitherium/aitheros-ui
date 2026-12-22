@@ -16,6 +16,7 @@
  * tests need neither Electron nor a real Edge.
  */
 
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -336,14 +337,402 @@ async function importFromEdge({ profileDir, library, passwords, sqlite, historyL
   return out;
 }
 
+/**
+ * Discover Chromium, Google Chrome, and Brave profiles across Linux, macOS, and Windows.
+ * @param {{home?: string, localAppData?: string, platform?: string, fsImpl?: typeof fs}} [opts]
+ * @returns {{browser: string, name: string, dir: string}[]}
+ */
+function chromiumProfileDirs({
+  home = os.homedir(),
+  localAppData = process.env.LOCALAPPDATA,
+  platform = process.platform,
+  fsImpl = fs,
+} = {}) {
+  const roots = [];
+  if (platform === "linux") {
+    const cfg = process.env.XDG_CONFIG_HOME || path.join(home, ".config");
+    roots.push(
+      { browser: "Chromium", userData: path.join(cfg, "chromium") },
+      { browser: "Chrome", userData: path.join(cfg, "google-chrome") },
+      { browser: "Brave", userData: path.join(cfg, "BraveSoftware", "Brave-Browser") },
+    );
+  } else if (platform === "darwin") {
+    const base = path.join(home, "Library", "Application Support");
+    roots.push(
+      { browser: "Chromium", userData: path.join(base, "Chromium") },
+      { browser: "Chrome", userData: path.join(base, "Google", "Chrome") },
+      { browser: "Brave", userData: path.join(base, "BraveSoftware", "Brave-Browser") },
+    );
+  } else if (localAppData) {
+    roots.push(
+      { browser: "Chrome", userData: path.join(localAppData, "Google", "Chrome", "User Data") },
+      { browser: "Chromium", userData: path.join(localAppData, "Chromium", "User Data") },
+      { browser: "Brave", userData: path.join(localAppData, "BraveSoftware", "Brave-Browser", "User Data") },
+    );
+  }
+  const out = [];
+  for (const { browser, userData } of roots) {
+    let names = {};
+    try {
+      const state = JSON.parse(fsImpl.readFileSync(path.join(userData, "Local State"), "utf8"));
+      names = (state && state.profile && state.profile.info_cache) || {};
+    } catch { /* no Local State */ }
+    let entries;
+    try {
+      entries = fsImpl.readdirSync(userData, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const e of entries) {
+      if (!e.isDirectory()) continue;
+      if (e.name !== "Default" && !/^Profile \d+$/.test(e.name)) continue;
+      const dir = path.join(userData, e.name);
+      const hasAny = ["Bookmarks", "History", "Cookies", "Login Data"].some((f) => {
+        try { return fsImpl.existsSync(path.join(dir, f)); } catch { return false; }
+      });
+      if (!hasAny) continue;
+      const display = names[e.name] && typeof names[e.name].name === "string" && names[e.name].name.trim();
+      out.push({ browser, name: `${browser} · ${display || e.name}`, dir });
+    }
+  }
+  return out;
+}
+
+const LINUX_V10_KEY = crypto.pbkdf2Sync("peanuts", "saltysalt", 1, 16, "sha1");
+const LINUX_V10_IV = Buffer.alloc(16, 0x20); // 16 ASCII spaces
+
+/**
+ * Decrypt a Chromium Linux `v10` AES-128-CBC value in memory (zero logging).
+ * Strips Chromium >=130's 32-byte SHA-256(host_key) cookie prefix when present.
+ * @param {Buffer|Uint8Array|string} raw
+ * @param {{hostKey?: string, key?: Buffer}} [opts]
+ * @returns {string|null}
+ */
+function decryptLinuxV10Value(raw, { hostKey = "", key = LINUX_V10_KEY } = {}) {
+  if (raw == null) return null;
+  const buf = Buffer.isBuffer(raw) ? raw : raw instanceof Uint8Array ? Buffer.from(raw) : Buffer.from(String(raw), "utf8");
+  if (!buf.length) return "";
+  if (buf.length < 3) return buf.toString("utf8");
+  const prefix = buf.subarray(0, 3).toString("ascii");
+  if (prefix !== "v10") {
+    // Plain unencrypted or unsupported OS keyring (e.g. v11/DPAPI)
+    if (prefix === "v11" || prefix === "v20") return null;
+    return buf.toString("utf8");
+  }
+  try {
+    const decipher = crypto.createDecipheriv("aes-128-cbc", key, LINUX_V10_IV);
+    let plain = Buffer.concat([decipher.update(buf.subarray(3)), decipher.final()]);
+    if (hostKey && plain.length >= 32) {
+      const expectedHash = crypto.createHash("sha256").update(String(hostKey), "utf8").digest();
+      if (plain.subarray(0, 32).equals(expectedHash)) {
+        plain = plain.subarray(32);
+      }
+    }
+    return plain.toString("utf8");
+  } catch {
+    return null;
+  }
+}
+
+const CHROMIUM_SAMESITE = Object.freeze({
+  [-1]: "no_restriction",
+  0: "no_restriction",
+  1: "lax",
+  2: "strict",
+});
+
+/**
+ * Read and decrypt Linux `v10` cookies from a copy of Chromium's locked Cookies SQLite DB.
+ * Values are held strictly in memory and never logged.
+ */
+function readChromiumCookies(cookiesPath, { limit = 5000, domainFilter = "", sqlite, tmpRoot = os.tmpdir() } = {}) {
+  let lib = sqlite;
+  if (!lib) {
+    try { lib = require("node:sqlite"); } catch (err) {
+      return { ok: false, cookies: [], error: `node:sqlite unavailable: ${err.message}` };
+    }
+  }
+  if (!lib || typeof lib.DatabaseSync !== "function") return { ok: false, cookies: [], error: "node:sqlite unavailable" };
+  if (!cookiesPath || !fs.existsSync(cookiesPath)) return { ok: false, cookies: [], error: "Cookies file not found" };
+
+  let tmpDir = null;
+  let db = null;
+  try {
+    tmpDir = fs.mkdtempSync(path.join(tmpRoot, "aither-chromium-cookies-"));
+    const copy = path.join(tmpDir, "Cookies");
+    fs.copyFileSync(cookiesPath, copy);
+    for (const side of ["-wal", "-journal"]) {
+      if (fs.existsSync(cookiesPath + side)) fs.copyFileSync(cookiesPath + side, copy + side);
+    }
+    const hasWal = fs.existsSync(copy + "-wal");
+    db = new lib.DatabaseSync(copy, { readOnly: !hasWal });
+    const n = Math.max(1, Math.min(Number(limit) || 5000, 50000));
+    const stmt = db.prepare(
+      "SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly, samesite "
+      + "FROM cookies ORDER BY last_access_utc DESC LIMIT ?",
+    );
+    stmt.setReadBigInts(true);
+    const rows = stmt.all(n);
+    const filter = String(domainFilter || "").trim().toLowerCase().replace(/^\.+/, "");
+    const nowSec = Math.floor(Date.now() / 1000);
+    const cookies = [];
+    for (const r of rows) {
+      const hostKey = String(r.host_key || "").trim();
+      const name = String(r.name || "").trim();
+      if (!hostKey || !name) continue;
+      const bareHost = hostKey.replace(/^\.+/, "").toLowerCase();
+      if (filter && bareHost !== filter && !bareHost.endsWith(`.${filter}`)) continue;
+      let val = typeof r.value === "string" && r.value.length ? r.value : null;
+      if (val == null && r.encrypted_value && r.encrypted_value.length) {
+        val = decryptLinuxV10Value(r.encrypted_value, { hostKey });
+      }
+      if (val == null) continue;
+      const expMs = chromiumTimeToMs(r.expires_utc);
+      const expSec = expMs > 0 ? Math.floor(expMs / 1000) : 0;
+      if (expSec > 0 && expSec < nowSec) continue; // skip already-expired cookies
+      const secure = Number(r.is_secure) === 1;
+      const httpOnly = Number(r.is_httponly) === 1;
+      const sameSite = CHROMIUM_SAMESITE[Number(r.samesite)] || "lax";
+      const scheme = secure ? "https" : "http";
+      const cookiePath = String(r.path || "/") || "/";
+      const isHostPrefix = name.startsWith("__Host-");
+      const entry = {
+        url: `${scheme}://${bareHost}${cookiePath.startsWith("/") ? cookiePath : `/${cookiePath}`}`,
+        name,
+        value: val,
+        path: isHostPrefix ? "/" : cookiePath,
+        secure: isHostPrefix || name.startsWith("__Secure-") ? true : secure,
+        httpOnly,
+        sameSite: sameSite === "no_restriction" && !secure ? "lax" : sameSite,
+        hostKey,
+      };
+      // __Host- cookies MUST omit domain; domain cookies keep leading dot.
+      if (!isHostPrefix && hostKey.startsWith(".")) entry.domain = hostKey;
+      if (expSec > 0) entry.expirationDate = expSec;
+      cookies.push(entry);
+    }
+    return { ok: true, cookies };
+  } catch (err) {
+    return { ok: false, cookies: [], error: err.message };
+  } finally {
+    try { if (db) db.close(); } catch { /* closed */ }
+    if (tmpDir) {
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* reclaimed */ }
+    }
+  }
+}
+
+/**
+ * Read and decrypt Linux `v10` saved logins from a copy of Chromium's Login Data SQLite DB.
+ * Passwords stay strictly in memory and are never logged.
+ */
+function readChromiumLogins(loginDataPath, { limit = 500, sqlite, tmpRoot = os.tmpdir() } = {}) {
+  let lib = sqlite;
+  if (!lib) {
+    try { lib = require("node:sqlite"); } catch (err) {
+      return { ok: false, logins: [], error: `node:sqlite unavailable: ${err.message}` };
+    }
+  }
+  if (!lib || typeof lib.DatabaseSync !== "function") return { ok: false, logins: [], error: "node:sqlite unavailable" };
+  if (!loginDataPath || !fs.existsSync(loginDataPath)) return { ok: false, logins: [], error: "Login Data file not found" };
+
+  let tmpDir = null;
+  let db = null;
+  try {
+    tmpDir = fs.mkdtempSync(path.join(tmpRoot, "aither-chromium-logins-"));
+    const copy = path.join(tmpDir, "Login Data");
+    fs.copyFileSync(loginDataPath, copy);
+    for (const side of ["-wal", "-journal"]) {
+      if (fs.existsSync(loginDataPath + side)) fs.copyFileSync(loginDataPath + side, copy + side);
+    }
+    const hasWal = fs.existsSync(copy + "-wal");
+    db = new lib.DatabaseSync(copy, { readOnly: !hasWal });
+    const n = Math.max(1, Math.min(Number(limit) || 500, 10000));
+    const stmt = db.prepare(
+      "SELECT origin_url, username_value, password_value FROM logins WHERE blacklisted_by_user = 0 LIMIT ?",
+    );
+    const rows = stmt.all(n);
+    const logins = [];
+    for (const r of rows) {
+      const u = webUrl(r.origin_url);
+      if (!u) continue;
+      if (!r.password_value || !r.password_value.length) continue;
+      const password = decryptLinuxV10Value(r.password_value);
+      if (!password) continue;
+      logins.push({
+        origin: u.origin,
+        url: u.href,
+        username: String(r.username_value || ""),
+        password,
+      });
+    }
+    return { ok: true, logins };
+  } catch (err) {
+    return { ok: false, logins: [], error: err.message };
+  } finally {
+    try { if (db) db.close(); } catch { /* closed */ }
+    if (tmpDir) {
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* reclaimed */ }
+    }
+  }
+}
+
+/**
+ * Full zero-relogin migration from Chromium/Chrome/Brave into AitherBrowser:
+ * Bookmarks + History + live decrypted Cookies + saved Passwords (into encrypted vault)
+ * + optional Obscura session sync. Never prints secrets.
+ */
+async function importFromChromium({
+  profileDir,
+  library,
+  electronSession = null,
+  vault = null,
+  obscuraBridge = null,
+  importCookies = true,
+  importPasswords = true,
+  syncObscura = false,
+  domainFilter = "",
+  sqlite,
+  historyLimit = 5000,
+  cookieLimit = 5000,
+} = {}) {
+  const resolvedDir = profileDir || ((chromiumProfileDirs()[0] || {}).dir || "");
+  const errors = [];
+  const out = {
+    ok: false,
+    profileDir: resolvedDir,
+    bookmarks: 0,
+    history: 0,
+    cookiesFound: 0,
+    cookiesImported: 0,
+    cookiesSkipped: 0,
+    domains: 0,
+    passwordsFound: 0,
+    passwordsImported: 0,
+    passwordsSkipped: 0,
+    obscuraSynced: false,
+    errors,
+  };
+  if (!resolvedDir) {
+    errors.push("no Chromium profile found");
+    return out;
+  }
+
+  // 1. Bookmarks + History
+  if (library && typeof library.importEntries === "function") {
+    const base = await importFromEdge({ profileDir: resolvedDir, library, sqlite, historyLimit });
+    out.bookmarks = base.bookmarks;
+    out.history = base.history;
+    if (Array.isArray(base.errors)) errors.push(...base.errors);
+  }
+
+  // 2. Cookies -> live Electron session (+ optional Obscura stealth sync)
+  let decryptedCookies = [];
+  if (importCookies) {
+    const ckPath = path.join(resolvedDir, "Cookies");
+    if (fs.existsSync(ckPath)) {
+      const ckRes = readChromiumCookies(ckPath, { limit: cookieLimit, domainFilter, sqlite });
+      if (!ckRes.ok) {
+        errors.push(`cookies: ${ckRes.error}`);
+      } else {
+        decryptedCookies = ckRes.cookies;
+        out.cookiesFound = decryptedCookies.length;
+        const doms = new Set();
+        if (electronSession && electronSession.cookies && typeof electronSession.cookies.set === "function") {
+          for (const c of decryptedCookies) {
+            const payload = {
+              url: c.url,
+              name: c.name,
+              value: c.value,
+              path: c.path,
+              secure: c.secure,
+              httpOnly: c.httpOnly,
+              sameSite: c.sameSite,
+            };
+            if (c.domain) payload.domain = c.domain;
+            if (c.expirationDate) payload.expirationDate = c.expirationDate;
+            try {
+              await electronSession.cookies.set(payload);
+              out.cookiesImported++;
+              doms.add(c.hostKey.replace(/^\.+/, ""));
+            } catch {
+              out.cookiesSkipped++;
+            }
+          }
+          if (typeof electronSession.cookies.flushStore === "function") {
+            try { await electronSession.cookies.flushStore(); } catch { /* best-effort flush */ }
+          }
+        }
+        out.domains = doms.size;
+      }
+    }
+  }
+
+  // 3. Saved Logins -> AitherBrowser's encrypted safeStorage password vault
+  if (importPasswords && vault && typeof vault.add === "function") {
+    const ldPath = path.join(resolvedDir, "Login Data");
+    if (fs.existsSync(ldPath)) {
+      const ldRes = readChromiumLogins(ldPath, { sqlite });
+      if (!ldRes.ok) {
+        errors.push(`passwords: ${ldRes.error}`);
+      } else {
+        out.passwordsFound = ldRes.logins.length;
+        const existing = new Set(
+          (typeof vault.list === "function" ? vault.list() : [])
+            .map((e) => `${String(e.origin || "").toLowerCase()}|${String(e.username || "").toLowerCase()}`),
+        );
+        for (const r of ldRes.logins) {
+          const key = `${r.origin.toLowerCase()}|${r.username.toLowerCase()}`;
+          if (existing.has(key)) { out.passwordsSkipped++; continue; }
+          try {
+            const res = await vault.add({ origin: r.origin, username: r.username, password: r.password });
+            if (res === false || (res && res.ok === false)) out.passwordsSkipped++;
+            else { out.passwordsImported++; existing.add(key); }
+          } catch {
+            out.passwordsSkipped++;
+          }
+        }
+      }
+    }
+  }
+
+  // 4. Optional Obscura sync so stealth agent runs inherit signed-in sessions too
+  if (syncObscura && obscuraBridge && typeof obscuraBridge.syncSession === "function" && decryptedCookies.length) {
+    try {
+      const obscuraCookies = decryptedCookies.map((c) => ({
+        name: c.name,
+        value: c.value,
+        domain: c.domain || c.hostKey,
+        path: c.path,
+        secure: c.secure,
+        http_only: c.httpOnly,
+        same_site: c.sameSite === "strict" ? "Strict" : c.sameSite === "no_restriction" ? "None" : "Lax",
+        expires: c.expirationDate || null,
+      }));
+      const syncRes = await obscuraBridge.syncSession({ cookies: obscuraCookies, origins: [] }, { domainFilter, persistLocal: true });
+      out.obscuraSynced = Boolean(syncRes && syncRes.ok !== false);
+    } catch (err) {
+      errors.push(`obscura: ${err.message}`);
+    }
+  }
+
+  out.ok = errors.length === 0;
+  return out;
+}
+
 module.exports = {
   CHROMIUM_EPOCH_OFFSET_MS,
   chromiumTimeToMs,
   edgeProfileDirs,
+  chromiumProfileDirs,
+  decryptLinuxV10Value,
   parseBookmarks,
   readHistory,
+  readChromiumCookies,
+  readChromiumLogins,
   parseCsv,
   parsePasswordCsv,
   importPasswordCsv,
   importFromEdge,
+  importFromChromium,
 };
