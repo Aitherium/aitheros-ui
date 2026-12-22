@@ -53,7 +53,17 @@ OVERLAY_CLASS_SUBSTRINGS = (
     "embed_taskbar",
     "sidepanel.html",
 )
-OVERLAY_EXACT_CLASSES = {"desk", "wofi", "fuzzel", "rofi", "swaylock"}
+OVERLAY_EXACT_CLASSES = {"wofi", "fuzzel", "rofi", "swaylock"}
+
+try:
+    from awnix_window_classify import is_desk_chrome_window as _is_desk_chrome_window
+except Exception:
+    def _is_desk_chrome_window(c: Optional[Dict[str, Any]] = None, *, cls_override: str = "", title_override: str = "") -> bool:
+        raw_cls = str(cls_override or (c.get("class") if isinstance(c, dict) else "") or "").strip().lower()
+        if raw_cls != "desk":
+            return False
+        t = str(title_override or (c.get("title") if isinstance(c, dict) else "") or "").strip().lower()
+        return not any(m in t for m in ("aithershell", "terminal", "settings", "decisions", "inbox", "stage &", "cast &", "fleet", "phone", "console", "strata", "browser"))
 
 
 def _ensure_wayland_hypr_env() -> None:
@@ -115,7 +125,7 @@ def is_overlay_window(client: Dict[str, Any]) -> bool:
     title = str(client.get("title") or "").strip().lower()
     if not cls:
         return True
-    if cls in OVERLAY_EXACT_CLASSES:
+    if cls in OVERLAY_EXACT_CLASSES or _is_desk_chrome_window(client):
         return True
     for sub in OVERLAY_CLASS_SUBSTRINGS:
         if sub in cls:
@@ -370,7 +380,12 @@ def resolve_launch_cmd(win: Dict[str, Any]) -> str:
     cmdline = win.get("cmdline") or []
 
     if cls_low == "foot":
-        return f"foot -D {json.dumps(cwd)}" if cwd and Path(cwd).is_dir() else "foot"
+        return f"{Path.home() / '.local/bin/awdesk'} terminal --cwd {json.dumps(cwd)}" if cwd and Path(cwd).is_dir() else f"{Path.home() / '.local/bin/awdesk'} terminal"
+    if cls_low == "desk":
+        tlow = str(win.get("title") or "").lower()
+        if "aithershell" in tlow or "terminal" in tlow:
+            return f"{Path.home() / '.local/bin/awdesk'} terminal --cwd {json.dumps(cwd)}" if cwd and Path(cwd).is_dir() else f"{Path.home() / '.local/bin/awdesk'} terminal"
+        return f"{Path.home() / '.local/bin/awdesk'} open"
     if cls_low == "kitty":
         return f"kitty --directory {json.dumps(cwd)}" if cwd and Path(cwd).is_dir() else "kitty"
     if cls_low == "alacritty":

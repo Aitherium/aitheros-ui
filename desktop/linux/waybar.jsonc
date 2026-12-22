@@ -4,22 +4,28 @@
     "height": 30,
     "spacing": 2,
     "modules-left": [
-        "custom/workspace",
+        "custom/menu",
         "custom/files",
         "custom/terminal",
         "hyprland/workspaces",
-        "custom/ws-add"
+        "custom/ws-add",
+        "custom/workspace"
     ],
-    "modules-center": [],
+    "modules-center": [
+        "clock"
+    ],
     "modules-right": [
+        "custom/awdive",
+        "custom/layout",
         "custom/recording",
         "custom/mesh-pill",
-        "custom/inbox",
         "custom/trio",
+        "custom/calm",
         "custom/sysops",
         "custom/device",
-        "tray",
-        "clock"
+        "custom/inbox",
+        "custom/mode",
+        "tray"
     ],
     "custom/menu": {
         "exec": "python3 -c \"import json,os; p=os.path.expanduser('~/.config/awnix/desktop.json'); d=json.load(open(p)) if os.path.isfile(p) else {}; b=str(d.get('brand') or 'aitheros').strip(); cls='garg' if str(d.get('tenant') or '').startswith('tnt_garg') else 'aither'; print(json.dumps({'text':f'◈ {b}','class':cls,'tooltip':f'{b} Launcher (Super+Space) · Right-click: Radial (Alt+Space)'}))\" 2>/dev/null || echo '{\"text\":\"◈ aitheros\",\"class\":\"aither\",\"tooltip\":\"Aitherium Launcher\"}'",
@@ -35,10 +41,10 @@
     },
     "custom/terminal": {
         "format": "󰆍 term",
-        "tooltip-format": "AitherShell — Left: Terminal | Middle: awsh | Right: Rescue foot",
-        "on-click": "hyprctl dispatch exec -- $HOME/.local/bin/awdesk terminal",
-        "on-click-right": "hyprctl dispatch exec -- foot",
-        "on-click-middle": "hyprctl dispatch exec -- $HOME/.local/bin/awdesk terminal --awsh"
+        "tooltip-format": "AitherShell — Left: Terminal | Middle: awsh | Right: New Tab",
+        "on-click": "$HOME/.local/bin/awdesk terminal",
+        "on-click-right": "$HOME/.local/bin/awdesk terminal --new-tab",
+        "on-click-middle": "$HOME/.local/bin/awdesk terminal --awsh"
     },
     "hyprland/workspaces": {
         "format": "{id}{windows}",
@@ -54,7 +60,7 @@
             "class<chrome-.*zeroauthy.*>": " 󰌋",
             "class<chrome-.*eusyra.*|chrome-.*comfy.*>": " 󰕧",
             "class<chrome-.*uprize.*>": " ✦",
-            "class<chrome-.*(gargtracker|certtracker).*>": " 󰄬",
+            "class<chrome-.*certtracker.*>": " 󰄬",
             "class<chrome-.*gobbo.*>": " 󰖟",
             "class<chrome-.*aitherium.*>": " ◈",
             "class<chromium-browser|chromium|google-chrome|brave-browser|firefox|chrome-.*>": " 󰊯",
@@ -71,10 +77,8 @@
             "class<Desk|desk|aitheros>": " ✦"
         },
         "on-click": "activate",
-        "on-scroll-left": "hyprctl dispatch workspace r-1",
-        "on-scroll-right": "hyprctl dispatch workspace r+1",
-        "on-scroll-up": "$HOME/.local/bin/awnix-window-strip cycle-up",
-        "on-scroll-down": "$HOME/.local/bin/awnix-window-strip cycle-down"
+        "on-scroll-up": "hyprctl dispatch workspace r-1",
+        "on-scroll-down": "hyprctl dispatch workspace r+1"
     },
     "custom/ws-add": {
         "format": "+",
@@ -84,7 +88,6 @@
     "custom/workspace": {
         "exec": "$HOME/.local/bin/awnix-shell-mode workspace-pill",
         "return-type": "json",
-        "tooltip": false,
         "interval": 5,
         "signal": 11,
         "on-click": "$HOME/.local/bin/awnix-shell-mode workspace-menu",

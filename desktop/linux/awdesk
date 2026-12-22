@@ -1,8 +1,9 @@
 #!/bin/sh
 # awdesk -- native CLI + GUI launcher for AitherDesktop (awdesk :47931).
 # Prefers user-writable overlay (~/.local/share/awdesk/current) over /opt/awdesk,
-# and routes CLI verbs (status, open, overlay, decisions, fleet, speak) cleanly to
-# the running loopback bridge instead of spawning duplicate Electron instances.
+# and routes CLI verbs (status, open, overlay, terminal, browser, avatar, ask,
+# decide, routines/wakes, settings, rails, decisions, fleet, phone, speak) cleanly
+# to the running loopback bridge + unified aw* stack with zero `foot` spawns.
 set -u
 
 if [ -r /etc/profile.d/awnix-user-ports.sh ]; then
@@ -30,10 +31,13 @@ else
 fi
 
 AWDESK_BRIDGE_URL="${AWDESK_BRIDGE_URL:-http://127.0.0.1:${AWDESK_BRIDGE_PORT:-47931}}"
+AWNIX_MC_URL="${AWNIX_MC_URL:-http://127.0.0.1:9446}"
+BROWSER_CFG="${XDG_CONFIG_HOME:-$HOME/.config}/awnix/browser.json"
+RAILS_CFG="${XDG_CONFIG_HOME:-$HOME/.config}/awnix/rails.json"
 
 _usage() {
     cat <<'EOF'
-awdesk — Aither Desktop Companion, Avatar & Decision Cards (:47931)
+awdesk — Aither Desktop, Browser, Shell, Avatar, Decisions & Stack CLI (:47931)
 
 Usage:
   awdesk                      Raise running AitherDesk window (or launch if offline)
@@ -41,13 +45,25 @@ Usage:
   awdesk overlay              Request the Living Desktop overlay via :47931
   awdesk status | health [--json]
                               Query live bridge health and desktop surface status
-  awdesk decisions | cards [--json]
-                              Open native Decisions Inbox (or print JSON from :47931)
+  awdesk terminal [--awsh|--bash|--aither|--pwsh|--agent <name>|--attach <id>|--cwd <dir>|--cmd <cmd>|--new-tab]
+                              Open native Electron AitherShell (:8362 multi-tab terminal — zero foot)
+  awdesk browser [<url>|--new-tab|--private|--chuzz|--obscura|--status|--sync-session|--sync-chrome|--default <aitherbrowser|chuzz|chromium>]
+                              Open/manage AitherBrowser (in awdesk) + Obscura (:3000) + Chuzz
+  awdesk avatar [toggle|dock|stage|cast|frame|row|arc|pair|focus|reset|status]
+                              Control AitherDesk VRM avatar, stage & awavatar presence
+  awdesk decisions | ask | cards [list|open|now|answer <id> <choice>|--json]
+                              Open or answer Decision Cards (:47931 / awask)
+  awdesk decide [reliability|ask ...]
+                              Run typed awdecide ledger & decision probes
+  awdesk routines | wakes [list|run <name>|enable <name>|disable <name>|explain <name>]
+                              Inspect and drive awrise/awroutine schedules
+  awdesk settings [status|list|get <k>|set <k> <v>|sync|open]
+                              Inspect, sync, or open awsettings & Aither Stack settings
+  awdesk rails [status|left|right] [desk|edge|float|toggle]
+                              Attach Left/Right sidebars to AitherDesk, screen edge, or float
   awdesk fleet [--json]       Open Fleet Control window (or print /fleet/status JSON)
   awdesk phone [open|status|qr|apps|launch <pkg>]
                               Control Aither Virtual Phone Twin & Phone Link (:47931 / :47938)
-  awdesk terminal [--awsh|--bash|--attach <id>|--cwd <dir>|--new-tab]
-                              Open native Electron AitherShell (:8362 multi-tab terminal, foot fallback)
   awdesk speak <text...>      Speak a message through the Desk avatar / AitherVoice
   awdesk start [args...]      Launch the Electron binary directly (e.g. --background)
   awdesk --help | -h          Show this help
@@ -57,7 +73,7 @@ EOF
 _bridge_call() {
     # $1=METHOD $2=PATH $3=JSON_BODY(optional)
     python3 - "$AWDESK_BRIDGE_URL" "$1" "$2" "${3:-}" <<'PY'
-import json, sys, urllib.error, urllib.request
+import sys, urllib.error, urllib.request
 
 base, method, path, body = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 url = base.rstrip("/") + path
@@ -65,7 +81,7 @@ data = body.encode("utf-8") if body else None
 headers = {"Content-Type": "application/json"} if data is not None else {}
 req = urllib.request.Request(url, data=data, headers=headers, method=method)
 try:
-    with urllib.request.urlopen(req, timeout=2.5) as resp:
+    with urllib.request.urlopen(req, timeout=3.0) as resp:
         raw = resp.read().decode("utf-8", errors="replace")
         sys.stdout.write(raw)
         if raw and not raw.endswith("\n"):
@@ -101,6 +117,28 @@ _find_desk_bin() {
     return 1
 }
 
+_ensure_bridge() {
+    if _bridge_alive; then
+        return 0
+    fi
+    desk_bin="$(_find_desk_bin || true)"
+    if [ -z "$desk_bin" ]; then
+        return 1
+    fi
+    if command -v systemd-run >/dev/null 2>&1; then
+        systemd-run --user --scope --quiet --collect -- "$desk_bin" --ozone-platform="${AWDESK_OZONE_PLATFORM:-x11}" --background >/dev/null 2>&1 &
+    else
+        nohup "$desk_bin" --ozone-platform="${AWDESK_OZONE_PLATFORM:-x11}" --background >/dev/null 2>&1 &
+    fi
+    i=0
+    while [ "$i" -lt 30 ]; do
+        _bridge_alive && return 0
+        sleep 0.2
+        i=$((i + 1))
+    done
+    return 1
+}
+
 _launch_gui() {
     desk_bin="$(_find_desk_bin || true)"
     if [ -z "$desk_bin" ]; then
@@ -108,6 +146,26 @@ _launch_gui() {
         exit 1
     fi
     exec "$desk_bin" --ozone-platform="${AWDESK_OZONE_PLATFORM:-x11}" "$@"
+}
+
+_run_cmd() {
+    cid="$1"
+    args_json="${2:-{}}"
+    _ensure_bridge || { echo "awdesk: bridge offline ($AWDESK_BRIDGE_URL)" >&2; return 1; }
+    payload="$(python3 - "$cid" "$args_json" <<'PY'
+import json, sys
+cid, raw = sys.argv[1], sys.argv[2]
+try:
+    args = json.loads(raw) if raw else {}
+except Exception:
+    args = {}
+body = {"id": cid}
+if args:
+    body["args"] = args
+print(json.dumps(body))
+PY
+)"
+    _bridge_call POST /commands/run "$payload"
 }
 
 cmd="${1:-}"
@@ -139,6 +197,10 @@ try:
         dec_count = len(decs.get("decisions") or [])
     except Exception:
         dec_count = None
+    try:
+        obs = get("/obscura/status")
+    except Exception:
+        obs = {}
 except Exception as exc:
     out = {"ok": False, "bridge": base, "error": str(exc)}
     if want_json:
@@ -154,6 +216,7 @@ payload = {
     "activity": (h.get("lastState") or {}).get("activity"),
     "memory_mb": (h.get("memory") or {}).get("totalMb"),
     "decisions_open": dec_count,
+    "obscura": {"reachable": bool(obs.get("reachable")), "tools": obs.get("toolsCount", 0), "url": obs.get("url")},
     "desktop": {"opened": d.get("opened"), "url": d.get("url")},
 }
 if want_json:
@@ -161,41 +224,399 @@ if want_json:
 else:
     print(
         f"awdesk: online ({base}) | phase={payload['phase']} activity={payload['activity']} "
-        f"| decisions={payload['decisions_open']} | mem={payload['memory_mb']}MB"
+        f"| decisions={payload['decisions_open']} | obscura={'live('+str(payload['obscura']['tools'])+'t)' if payload['obscura']['reachable'] else 'offline'} "
+        f"| mem={payload['memory_mb']}MB"
     )
 PY
         exit $?
         ;;
     open|show|app)
-        if _bridge_alive; then
+        if _ensure_bridge; then
             _bridge_call POST /desktop/app >/dev/null
             exit $?
         fi
         _launch_gui
         ;;
     overlay)
-        if _bridge_alive; then
+        if _ensure_bridge; then
             _bridge_call POST /desktop/overlay
             exit $?
         fi
         _launch_gui
         ;;
-    decisions|cards)
+    decisions|ask|cards)
         shift || true
-        if [ "${1:-}" = "--json" ]; then
-            _bridge_call GET /decisions
+        sub="${1:-open}"
+        case "$sub" in
+            --json|list)
+                _bridge_call GET /decisions
+                exit $?
+                ;;
+            now)
+                _run_cmd inbox.now >/dev/null
+                exit $?
+                ;;
+            answer)
+                shift || true
+                cid="${1:-}"
+                choice="${2:-}"
+                note="${3:-}"
+                if [ -z "$cid" ] || [ -z "$choice" ]; then
+                    echo "Usage: awdesk ask answer <decision_id> <choice> [note]" >&2
+                    exit 2
+                fi
+                payload="$(python3 - "$cid" "$choice" "$note" <<'PY'
+import json, sys
+print(json.dumps({"id": sys.argv[1], "choice": sys.argv[2], "note": sys.argv[3]}))
+PY
+)"
+                python3 - "$AWNIX_MC_URL" "$AWDESK_BRIDGE_URL" "$payload" <<'PY'
+import json, sys, urllib.request
+mc, desk, raw = sys.argv[1].rstrip("/"), sys.argv[2].rstrip("/"), sys.argv[3]
+data = raw.encode("utf-8")
+for url in (mc + "/api/stack/decisions/answer", desk + "/decisions/answer"):
+    try:
+        req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=3.0) as r:
+            print(r.read().decode("utf-8", errors="replace"))
+            sys.exit(0)
+    except Exception:
+        continue
+sys.stderr.write("awdesk ask: failed to deliver answer\n")
+sys.exit(1)
+PY
+                exit $?
+                ;;
+            open|"")
+                if _ensure_bridge && _run_cmd inbox.open >/dev/null 2>&1; then
+                    exit 0
+                fi
+                if [ -x "${HOME}/.local/bin/awnix-decisions" ]; then
+                    exec "${HOME}/.local/bin/awnix-decisions"
+                fi
+                _launch_gui
+                ;;
+            *)
+                if [ -x "${HOME}/.local/bin/awnix-decisions" ]; then
+                    exec "${HOME}/.local/bin/awnix-decisions" "$@"
+                fi
+                _run_cmd inbox.open >/dev/null
+                exit $?
+                ;;
+        esac
+        ;;
+    decide)
+        shift || true
+        if command -v awdecide >/dev/null 2>&1; then
+            exec awdecide "$@"
+        elif [ -x "${HOME}/.local/bin/awdecide" ]; then
+            exec "${HOME}/.local/bin/awdecide" "$@"
+        fi
+        echo "awdesk decide: awdecide CLI not found in PATH" >&2
+        exit 1
+        ;;
+    routines|routine|wakes|wake)
+        shift || true
+        sub="${1:-list}"
+        if command -v awrise >/dev/null 2>&1; then
+            case "$sub" in
+                list|ls) shift || true; exec awrise list "$@" ;;
+                run) shift || true; exec awrise run "$@" ;;
+                enable) shift || true; exec awrise enable "$@" ;;
+                disable) shift || true; exec awrise disable "$@" ;;
+                explain) shift || true; exec awrise explain "$@" ;;
+                add) shift || true; exec awrise add "$@" ;;
+                *) exec awrise "$@" ;;
+            esac
+        fi
+        _bridge_call GET /wakes
+        exit $?
+        ;;
+    settings)
+        shift || true
+        sub="${1:-open}"
+        case "$sub" in
+            open)
+                if [ -x "${HOME}/.local/bin/awnix-control-center" ]; then
+                    exec "${HOME}/.local/bin/awnix-control-center" --tab aither
+                fi
+                _run_cmd settings.open >/dev/null
+                exit $?
+                ;;
+            sync)
+                _run_cmd aw.settings.sync >/dev/null 2>&1 || true
+                if command -v awsettings >/dev/null 2>&1; then
+                    exec awsettings status
+                fi
+                exit 0
+                ;;
+            *)
+                if command -v awsettings >/dev/null 2>&1; then
+                    exec awsettings "$@"
+                fi
+                echo "awdesk settings: awsettings CLI not found" >&2
+                exit 1
+                ;;
+        esac
+        ;;
+    avatar)
+        shift || true
+        sub="${1:-status}"
+        case "$sub" in
+            status)
+                python3 - "$AWDESK_BRIDGE_URL" <<'PY'
+import json, shutil, subprocess, sys, urllib.request
+base = sys.argv[1].rstrip("/")
+out = {"desk": {}, "awavatar_cli": bool(shutil.which("awavatar"))}
+try:
+    with urllib.request.urlopen(base + "/health", timeout=2.0) as r:
+        h = json.loads(r.read().decode("utf-8"))
+    out["desk"] = {"ok": h.get("ok"), "avatar": h.get("avatar"), "stage": {"onStage": (h.get("stage") or {}).get("onStage"), "speaking": (h.get("stage") or {}).get("speaking")}}
+except Exception as exc:
+    out["desk"] = {"ok": False, "error": str(exc)}
+print(json.dumps(out, indent=2))
+PY
+                exit $?
+                ;;
+            toggle) _run_cmd avatar.toggle ;;
+            dock) _run_cmd avatar.dock ;;
+            frame|frame-all) _run_cmd avatar.frame-all ;;
+            stage) _run_cmd stage.open ;;
+            cast) _run_cmd cast.open ;;
+            row) _run_cmd stage.row ;;
+            arc) _run_cmd stage.arc ;;
+            pair) _run_cmd stage.pair ;;
+            focus) _run_cmd stage.focus ;;
+            reset) _run_cmd stage.reset ;;
+            *)
+                echo "Usage: awdesk avatar [status|toggle|dock|frame|stage|cast|row|arc|pair|focus|reset]" >&2
+                exit 2
+                ;;
+        esac
+        exit $?
+        ;;
+    rails)
+        shift || true
+        python3 - "$RAILS_CFG" "$AWNIX_MC_URL" "$@" <<'PY'
+import json, os, shutil, subprocess, sys, urllib.request
+from pathlib import Path
+
+cfg_path = Path(sys.argv[1])
+mc_url = sys.argv[2].rstrip("/")
+args = sys.argv[3:]
+VALID = ("desk", "edge", "float")
+
+def load():
+    data = {"left_mode": "desk", "right_mode": "desk"}
+    if cfg_path.is_file():
+        try:
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                if raw.get("left_mode") in VALID:
+                    data["left_mode"] = raw["left_mode"]
+                if raw.get("right_mode") in VALID:
+                    data["right_mode"] = raw["right_mode"]
+        except Exception:
+            pass
+    return data
+
+def save(data):
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cfg_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, cfg_path)
+
+cur = load()
+if not args or args[0] in ("status", "--json"):
+    print(json.dumps(cur, indent=2))
+    sys.exit(0)
+
+side = args[0].lower()
+mode = args[1].lower() if len(args) > 1 else "toggle"
+targets = ["left", "right"] if side in ("both", "all") else ([side] if side in ("left", "right") else [])
+if not targets:
+    sys.stderr.write("Usage: awdesk rails [status|left|right|both] [desk|edge|float|toggle]\n")
+    sys.exit(2)
+
+for s in targets:
+    k = f"{s}_mode"
+    if mode == "toggle":
+        idx = (VALID.index(cur[k]) + 1) % len(VALID)
+        cur[k] = VALID[idx]
+    elif mode in VALID:
+        cur[k] = mode
+    else:
+        sys.stderr.write(f"Invalid rail mode '{mode}' (expected desk|edge|float|toggle)\n")
+        sys.exit(2)
+
+save(cur)
+try:
+    req = urllib.request.Request(
+        mc_url + "/api/stack/rails/mode",
+        data=json.dumps(cur).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    urllib.request.urlopen(req, timeout=1.5).read()
+except Exception:
+    pass
+print(json.dumps(cur, indent=2))
+PY
+        exit $?
+        ;;
+    browser)
+        shift || true
+        mode="open"
+        engine=""
+        set_default=""
+        url=""
+        private_tab=0
+        new_tab=0
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --chuzz) engine="chuzz" ;;
+                --chromium) engine="chromium" ;;
+                --aitherbrowser|--desk) engine="aitherbrowser" ;;
+                --obscura|--status) mode="status" ;;
+                --sync-session) mode="sync-session" ;;
+                --sync-chrome) mode="sync-chrome" ;;
+                --new-tab) new_tab=1 ;;
+                --private|--incognito) private_tab=1 ;;
+                --default)
+                    shift || true
+                    set_default="${1:-}"
+                    mode="set-default"
+                    ;;
+                -h|--help)
+                    echo "Usage: awdesk browser [<url>|--new-tab|--private|--chuzz|--chromium|--obscura|--status|--sync-session|--sync-chrome|--default <aitherbrowser|chuzz|chromium>]"
+                    exit 0
+                    ;;
+                -*) ;;
+                *)
+                    [ -z "$url" ] && url="$1"
+                    ;;
+            esac
+            shift || true
+        done
+
+        if [ "$mode" = "set-default" ]; then
+            python3 - "$BROWSER_CFG" "$set_default" <<'PY'
+import json, os, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+eng = sys.argv[2].strip().lower()
+if eng not in ("aitherbrowser", "chuzz", "chromium"):
+    sys.stderr.write(f"awdesk browser: invalid default '{eng}' (expected aitherbrowser|chuzz|chromium)\n")
+    sys.exit(2)
+cur = {"default": "aitherbrowser", "agent_engine": "obscura", "secondary": "chuzz", "obscura_url": "http://127.0.0.1:3000"}
+if p.is_file():
+    try:
+        cur.update(json.loads(p.read_text(encoding="utf-8")))
+    except Exception:
+        pass
+cur["default"] = eng
+p.parent.mkdir(parents=True, exist_ok=True)
+tmp = p.with_suffix(".json.tmp")
+tmp.write_text(json.dumps(cur, indent=2) + "\n", encoding="utf-8")
+os.replace(tmp, p)
+print(json.dumps(cur, indent=2))
+PY
             exit $?
         fi
-        if [ -x "${HOME}/.local/bin/awnix-decisions" ]; then
-            exec "${HOME}/.local/bin/awnix-decisions" "$@"
-        elif command -v awnix-decisions >/dev/null 2>&1; then
-            exec awnix-decisions "$@"
-        elif _bridge_alive; then
-            _bridge_call POST /desktop/app >/dev/null
+
+        if [ "$mode" = "status" ]; then
+            python3 - "$AWDESK_BRIDGE_URL" "$BROWSER_CFG" <<'PY'
+import json, shutil, subprocess, sys, urllib.request
+from pathlib import Path
+
+base = sys.argv[1].rstrip("/")
+cfg_p = Path(sys.argv[2])
+cfg = {"default": "aitherbrowser", "agent_engine": "obscura", "secondary": "chuzz", "obscura_url": "http://127.0.0.1:3000"}
+if cfg_p.is_file():
+    try:
+        cfg.update(json.loads(cfg_p.read_text(encoding="utf-8")))
+    except Exception:
+        pass
+try:
+    with urllib.request.urlopen(base + "/obscura/status", timeout=2.0) as r:
+        obs = json.loads(r.read().decode("utf-8"))
+except Exception as exc:
+    obs = {"ok": False, "reachable": False, "error": str(exc)}
+xdg_def = ""
+if shutil.which("xdg-settings"):
+    try:
+        xdg_def = subprocess.check_output(["xdg-settings", "get", "default-web-browser"], text=True, timeout=1.5).strip()
+    except Exception:
+        pass
+chuzz_bin = shutil.which("chuzz-gui") or (str(Path.home() / ".local/bin/chuzz-gui") if (Path.home() / ".local/bin/chuzz-gui").is_file() else "")
+print(json.dumps({
+    "default": cfg.get("default", "aitherbrowser"),
+    "xdg_default": xdg_def,
+    "agent_engine": cfg.get("agent_engine", "obscura"),
+    "secondary": cfg.get("secondary", "chuzz"),
+    "chuzz_installed": bool(chuzz_bin),
+    "chuzz_bin": chuzz_bin,
+    "obscura": obs,
+}, indent=2))
+PY
             exit $?
-        else
-            _launch_gui
         fi
+
+        if [ "$mode" = "sync-session" ]; then
+            _ensure_bridge || exit 1
+            _bridge_call POST /obscura/sync-session '{}'
+            exit $?
+        fi
+        if [ "$mode" = "sync-chrome" ]; then
+            _ensure_bridge || exit 1
+            _bridge_call POST /obscura/sync-from-chrome '{}'
+            exit $?
+        fi
+
+        if [ "$engine" = "chuzz" ]; then
+            chuzz_bin="$(command -v chuzz-gui 2>/dev/null || echo "${HOME}/.local/bin/chuzz-gui")"
+            if [ -x "$chuzz_bin" ]; then
+                if [ -n "$url" ]; then
+                    nohup "$chuzz_bin" "$url" >/dev/null 2>&1 &
+                else
+                    nohup "$chuzz_bin" >/dev/null 2>&1 &
+                fi
+                exit 0
+            fi
+            echo "awdesk browser: chuzz-gui not found" >&2
+            exit 1
+        fi
+
+        if [ "$engine" = "chromium" ]; then
+            exec "${HOME}/.local/bin/awnix-open-browser" --chromium ${url:+"$url"}
+        fi
+
+        # Default: AitherBrowser inside AitherDesk (:47931) backed by Obscura (:3000)
+        if _ensure_bridge; then
+            if [ -n "$url" ]; then
+                payload="$(python3 - "$url" <<'PY'
+import json, sys
+print(json.dumps({"url": sys.argv[1]}))
+PY
+)"
+                if _bridge_call POST /browser/open "$payload" >/dev/null 2>&1; then
+                    exit 0
+                fi
+            elif [ "$private_tab" = "1" ]; then
+                _run_cmd browser.tab.private >/dev/null 2>&1 && exit 0
+            elif [ "$new_tab" = "1" ]; then
+                _run_cmd browser.tab.new >/dev/null 2>&1 && exit 0
+            else
+                _run_cmd browser.open >/dev/null 2>&1 && exit 0
+            fi
+        fi
+        # Fallback to Chuzz if awdesk binary is absent
+        if [ -x "${HOME}/.local/bin/chuzz-gui" ]; then
+            nohup "${HOME}/.local/bin/chuzz-gui" ${url:+"$url"} >/dev/null 2>&1 &
+            exit 0
+        fi
+        echo "awdesk browser: AitherDesk bridge offline and no fallback available" >&2
+        exit 1
         ;;
     fleet)
         shift || true
@@ -203,7 +624,7 @@ PY
             _bridge_call GET /fleet/status
             exit $?
         fi
-        if _bridge_alive; then
+        if _ensure_bridge; then
             _bridge_call POST /fleet/open >/dev/null
             exit $?
         fi
@@ -215,7 +636,7 @@ PY
         case "$sub" in
             open)
                 shift || true
-                if _bridge_alive; then
+                if _ensure_bridge; then
                     _bridge_call POST /phone/open '{}'
                     exit $?
                 fi
@@ -321,18 +742,7 @@ import json, sys
 print(json.dumps({"pkg": sys.argv[1], "openPanel": True}))
 PY
 )"
-                if ! _bridge_alive; then
-                    desk_bin="$(_find_desk_bin || true)"
-                    if [ -n "$desk_bin" ]; then
-                        nohup "$desk_bin" --ozone-platform="${AWDESK_OZONE_PLATFORM:-x11}" --background >/dev/null 2>&1 &
-                        i=0
-                        while [ "$i" -lt 25 ]; do
-                            _bridge_alive && break
-                            sleep 0.2
-                            i=$((i + 1))
-                        done
-                    fi
-                fi
+                _ensure_bridge || true
                 _bridge_call POST /phone/app/open "$payload"
                 exit $?
                 ;;
@@ -351,44 +761,55 @@ PY
         harness=""
         attach=""
         cwd=""
+        title=""
+        cmd_str=""
         new_tab="0"
+        pwsh_flag="0"
         while [ $# -gt 0 ]; do
             case "$1" in
                 --awsh) harness="awsh" ;;
                 --bash|--shell) harness="terminal" ;;
                 --aither) harness="aither" ;;
+                --pwsh) pwsh_flag="1" ;;
                 --new-tab) new_tab="1" ;;
+                --agent)
+                    shift || true
+                    harness="awsh"
+                    if [ -n "${1:-}" ]; then
+                        cmd_str="awsh --agent ${1}"
+                        [ -z "$title" ] && title="awsh · ${1}"
+                    fi
+                    ;;
                 --attach)
                     shift || true
                     attach="${1:-}"
                     ;;
-                --cwd)
+                --cwd|--working-directory)
                     shift || true
                     cwd="${1:-}"
                     ;;
+                --title)
+                    shift || true
+                    title="${1:-}"
+                    ;;
+                --cmd|-e)
+                    shift || true
+                    cmd_str="${1:-}"
+                    ;;
                 -h|--help)
-                    echo "Usage: awdesk terminal [--awsh|--bash|--aither|--new-tab|--attach <session_id>|--cwd <dir>]"
+                    echo "Usage: awdesk terminal [--awsh|--bash|--aither|--pwsh|--agent <name>|--new-tab|--attach <session_id>|--cwd <dir>|--title <title>|--cmd <command>]"
                     exit 0
                     ;;
             esac
             shift || true
         done
-        if ! _bridge_alive; then
-            desk_bin="$(_find_desk_bin || true)"
-            if [ -n "$desk_bin" ]; then
-                nohup "$desk_bin" --ozone-platform="${AWDESK_OZONE_PLATFORM:-x11}" --background >/dev/null 2>&1 &
-                i=0
-                while [ "$i" -lt 20 ]; do
-                    _bridge_alive && break
-                    sleep 0.2
-                    i=$((i + 1))
-                done
+        if _ensure_bridge; then
+            if [ "$pwsh_flag" = "1" ]; then
+                _run_cmd terminal.pwsh >/dev/null 2>&1 && exit 0
             fi
-        fi
-        if _bridge_alive; then
-            payload="$(python3 - "$harness" "$attach" "$cwd" "$new_tab" <<'PY'
+            payload="$(python3 - "$harness" "$attach" "$cwd" "$new_tab" "$title" "$cmd_str" <<'PY'
 import json, sys
-harness, attach, cwd, new_tab = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "1"
+harness, attach, cwd, new_tab, title, cmd_str = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "1", sys.argv[5], sys.argv[6]
 body = {}
 if harness:
     body["harness"] = harness
@@ -398,18 +819,26 @@ if cwd:
     body["cwd"] = cwd
 if new_tab:
     body["new_tab"] = True
+if title:
+    body["title"] = title
+if cmd_str:
+    body["command"] = cmd_str
 print(json.dumps(body))
 PY
 )"
             if _bridge_call POST /terminal/open "$payload" >/dev/null 2>&1; then
                 exit 0
             fi
+            if _run_cmd terminal.open >/dev/null 2>&1; then
+                exit 0
+            fi
         fi
-        # Rescue fallback: never strand the user without a terminal if awdesk is unavailable.
-        if [ "$harness" = "awsh" ]; then
-            exec foot --app-id=awnix-awsh --title=awsh -e "${HOME}/.local/bin/awsh"
+        # Zero foot fallback: notify and exit cleanly if awdesk binary itself is missing.
+        if command -v notify-send >/dev/null 2>&1; then
+            notify-send -a AitherShell -t 4000 "AitherShell unavailable" "Could not reach awdesk bridge (:47931). Start awdesk --background." >/dev/null 2>&1 || true
         fi
-        exec foot
+        echo "awdesk terminal: AitherDesk bridge (:47931) unavailable (foot fallback removed)" >&2
+        exit 1
         ;;
     speak)
         shift || true
@@ -422,6 +851,7 @@ import json, sys
 print(json.dumps({"text": " ".join(sys.argv[1:])}))
 PY
 )"
+        _ensure_bridge || true
         _bridge_call POST /speak "$msg"
         exit $?
         ;;
@@ -430,7 +860,7 @@ PY
         _launch_gui "$@"
         ;;
     "")
-        if _bridge_alive; then
+        if _ensure_bridge; then
             _bridge_call POST /desktop/app >/dev/null
             exit $?
         fi

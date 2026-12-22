@@ -1,32 +1,48 @@
 #!/bin/sh
-# awnix-settings -- the awnix console as the desktop's Settings. On this image the
-# console listens on 127.0.0.1 ONLY (/usr/lib/awnix/console.d/desktop.conf), so nothing
-# on the network can reach it. Its sign-in code is root-only: pkexec asks for your
-# password once and the code goes to the clipboard, never to a file.
-#
-# Uses awnix-browser (respecting $BROWSER / lightest installed browser) and falls back
-# cleanly to the terminal Features & Setup TUI when no browser is installed — never
-# hardcoding a single browser.
+# awnix-settings -- Open unified AitherOS Settings & Stack Control Center.
+# Defaults directly to native awnix-control-center (--tab aither) with zero pkexec
+# clipboard friction and zero foot terminal dependency. Pass --console for legacy :9443.
 set -u
-tab=""
-if [ "${1:-}" = "--tab" ] && [ -n "${2:-}" ]; then
-    case "$2" in
-        *[!a-z0-9-]*) ;;
-        *) tab="$2" ;;
+
+want_console=0
+tab="aither"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --console) want_console=1 ;;
+        --tab)
+            shift || true
+            if [ -n "${1:-}" ]; then
+                case "$1" in
+                    *[!a-z0-9-]*) ;;
+                    *) tab="$1" ;;
+                esac
+            fi
+            ;;
+        -h|--help)
+            echo "Usage: awnix-settings [--tab aither|wifi|bluetooth|audio|display] [--console]"
+            exit 0
+            ;;
     esac
+    shift || true
+done
+
+if [ "$want_console" -eq 0 ]; then
+    if [ -x "${HOME}/.local/bin/awnix-control-center" ]; then
+        exec "${HOME}/.local/bin/awnix-control-center" --tab "$tab"
+    elif command -v awnix-control-center >/dev/null 2>&1; then
+        exec awnix-control-center --tab "$tab"
+    fi
 fi
+
+# Legacy :9443 awnix console fallback (opens inside AitherBrowser — zero foot!)
 url=$(/usr/libexec/awnix/awnix-console url 2>/dev/null) || url="https://127.0.0.1:9443/"
-if [ -n "$tab" ]; then
-    url="${url%/}/#/${tab}"
-fi
+[ -n "$tab" ] && [ "$tab" != "aither" ] && url="${url%/}/#/${tab}"
 note() { notify-send -a awnix -t 6000 "$@" >/dev/null 2>&1 || true; }
 if code=$(pkexec /usr/libexec/awnix/awnix-console code 2>/dev/null) && [ -n "$code" ]; then
     printf '%s' "$code" | wl-copy
     note "Settings" "Sign-in code copied. Paste it on the page."
-else
-    note "Settings" "Sign-in code: run  sudo awnix console code"
 fi
-if awnix-browser "$url"; then
-    exit 0
+if [ -x "${HOME}/.local/bin/awnix-open-browser" ]; then
+    exec "${HOME}/.local/bin/awnix-open-browser" "$url"
 fi
-exec foot --app-id=awnix-float --title=awnix-features -e awnix-desktop-run "sudo awnix-setup --features"
+exec "${HOME}/.local/bin/awdesk" browser "$url"

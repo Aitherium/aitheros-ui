@@ -40,9 +40,22 @@ except Exception:
     _available_timezones = None
 
 
-VALID_TABS = ("wifi", "bluetooth", "audio", "display", "gaming")
-ANDROID_DOMAINS = ("fleet", "fairies", "local_ai", "system", "gaming")
+VALID_TABS = ("wifi", "bluetooth", "audio", "display", "gaming", "aither")
+ANDROID_DOMAINS = ("fleet", "fairies", "local_ai", "system", "gaming", "aither")
 DOMAIN_TAB_MAP = {
+    "aither": "aither",
+    "stack": "aither",
+    "awdesk": "aither",
+    "desk": "aither",
+    "avatar": "aither",
+    "awavatar": "aither",
+    "routines": "aither",
+    "awrise": "aither",
+    "awroutine": "aither",
+    "settings": "aither",
+    "awsettings": "aither",
+    "browser": "aither",
+    "rails": "aither",
     "fleet": "wifi",
     "network": "wifi",
     "phone": "wifi",
@@ -68,6 +81,7 @@ TAB_DOMAIN_MAP = {
     "audio": "local_ai",
     "display": "system",
     "gaming": "gaming",
+    "aither": "aither",
 }
 MESH_TARGETS = ("auto", "dgx-spark", "pc", "awnix0", "optiplex", "phone")
 MESH_TARGET_LABELS = {
@@ -3804,13 +3818,14 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
         tab_bar.set_homogeneous(True)
         tab_btns: Dict[str, Gtk.Button] = {}
         tab_counts: Dict[str, Gtk.Label] = {}
-        tab_titles = {"wifi": "Fleet", "bluetooth": "Fairies", "audio": "Local AI", "display": "System", "gaming": "Gaming"}
+        tab_titles = {"wifi": "Fleet", "bluetooth": "Fairies", "audio": "Local AI", "display": "System", "gaming": "Gaming", "aither": "Stack"}
         tab_tips = {
             "wifi": "Wi-Fi Networks, AitherMesh & Device Link (1)",
             "bluetooth": "Fairies · Alerts, Voice Loop & Bluetooth (2)",
             "audio": "Local AI · Worker Lending, KVHolder & Audio (3)",
             "display": "System · Hearth Consent, Wear Palette & Display (4)",
             "gaming": "Gaming · SteamOS Game Mode, RTX 5070 & Proton (5)",
+            "aither": "Aither Stack · awdesk, awavatar, Decisions, Routines, Browser, Rails & awsettings (6)",
         }
 
         # Single Body ScrolledWindow (ZERO nested ScrolledWindows — eliminates GTK4 0x0 child allocation bug!)
@@ -5782,6 +5797,117 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                     gb.connect("clicked", lambda _b, _c=gcmd: (_launch_detached(_c), _hide_window()))
                     gm_grid.attach(gb, gi % 2, gi // 2, 1, 1)
                 body_box.append(gm_grid)
+
+            elif cur == "aither":
+                _sdir = str(Path(__file__).resolve().parent)
+                if _sdir not in sys.path:
+                    sys.path.insert(0, _sdir)
+                try:
+                    import awnix_stack_api as _sapi  # type: ignore
+                    snap = _sapi.get_stack_summary()
+                except Exception as exc:
+                    snap = {"ok": False, "error": str(exc)}
+
+                _section_lbl("AITHERDESK · AVATAR · DECISIONS")
+                desk_info = snap.get("awdesk") or {}
+                dec_info = snap.get("decisions") or {}
+                av_info = snap.get("awavatar") or {}
+                br_info = snap.get("browser") or {}
+                obs_info = br_info.get("obscura") or {}
+                rt_info = snap.get("routines") or {}
+                rails_info = snap.get("rails") or {}
+                set_info = snap.get("settings") or {}
+
+                st_line = (
+                    f"Desk: {'Online (' + str(desk_info.get('memory_mb', '?')) + 'MB)' if desk_info.get('online') else 'Offline'} · "
+                    f"Cards: {dec_info.get('open_count', 0)} · "
+                    f"Routines: {rt_info.get('count', 0)} ({rt_info.get('failing_count', 0)} fail) · "
+                    f"Obscura: {'Live (' + str(obs_info.get('toolsCount', 0)) + 't)' if obs_info.get('reachable') else 'Off'}"
+                )
+                slbl = Gtk.Label(label=st_line)
+                slbl.set_xalign(0.0)
+                slbl.set_wrap(True)
+                slbl.add_css_class("cc-sub")
+                body_box.append(slbl)
+
+                ak_grid = Gtk.Grid(column_spacing=6, row_spacing=6)
+                ak_grid.set_column_homogeneous(True)
+                ak_btns = [
+                    ("AitherShell Terminal", [_resolve_bin("awdesk"), "terminal"]),
+                    ("Decision Inbox (awask)", [_resolve_bin("awdesk"), "ask", "open"]),
+                    ("Toggle Avatar", [_resolve_bin("awdesk"), "avatar", "toggle"]),
+                    ("Stage & Cast", [_resolve_bin("awdesk"), "avatar", "stage"]),
+                ]
+                for ai, (albl, acmd) in enumerate(ak_btns):
+                    ab = Gtk.Button(label=albl)
+                    ab.add_css_class("cc-pill")
+                    ab.connect("clicked", lambda _b, _c=acmd: _launch_detached(_c))
+                    ak_grid.attach(ab, ai % 2, ai // 2, 1, 1)
+                body_box.append(ak_grid)
+
+                _section_lbl(f"SIDEBAR RAILS (LEFT: {str(rails_info.get('left_mode','desk')).upper()} · RIGHT: {str(rails_info.get('right_mode','desk')).upper()})")
+                rail_grid = Gtk.Grid(column_spacing=6, row_spacing=6)
+                rail_grid.set_column_homogeneous(True)
+                for ri, (rlbl, rside, rmode) in enumerate([
+                    ("Left → AitherDesk", "left", "desk"),
+                    ("Right → AitherDesk", "right", "desk"),
+                    ("Left → Screen Edge", "left", "edge"),
+                    ("Right → Screen Edge", "right", "edge"),
+                    ("Left → Float Window", "left", "float"),
+                    ("Right → Float Window", "right", "float"),
+                ]):
+                    rb = Gtk.Button(label=rlbl)
+                    rb.add_css_class("cc-pill")
+                    if rails_info.get(f"{rside}_mode") == rmode:
+                        rb.add_css_class("accent")
+                    rb.connect(
+                        "clicked",
+                        lambda _b, _s=rside, _m=rmode: (
+                            _launch_detached([_resolve_bin("awdesk"), "rails", _s, _m]),
+                            GLib.timeout_add(300, lambda: (_render_tab(), False)[1]),
+                        ),
+                    )
+                    rail_grid.attach(rb, ri % 2, ri // 2, 1, 1)
+                body_box.append(rail_grid)
+
+                _section_lbl(f"BROWSER STACK (DEFAULT: {str(br_info.get('default','aitherbrowser')).upper()})")
+                br_grid = Gtk.Grid(column_spacing=6, row_spacing=6)
+                br_grid.set_column_homogeneous(True)
+                for bi, (blbl, bcmd, is_act) in enumerate([
+                    ("Default: AitherBrowser", [_resolve_bin("awdesk"), "browser", "--default", "aitherbrowser"], br_info.get("default") == "aitherbrowser"),
+                    ("Default: Chuzz (Rust)", [_resolve_bin("awdesk"), "browser", "--default", "chuzz"], br_info.get("default") == "chuzz"),
+                    ("Open AitherBrowser", [_resolve_bin("awnix-open-browser"), "--aitherbrowser"], False),
+                    ("Launch Chuzz", [_resolve_bin("awnix-open-browser"), "--chuzz"], False),
+                    ("Sync Obscura Session", [_resolve_bin("awdesk"), "browser", "--sync-session"], False),
+                    ("Import Chrome → Obscura", [_resolve_bin("awdesk"), "browser", "--sync-chrome"], False),
+                ]):
+                    bb = Gtk.Button(label=blbl)
+                    bb.add_css_class("cc-pill")
+                    if is_act:
+                        bb.add_css_class("accent")
+                    bb.connect("clicked", lambda _b, _c=bcmd: (_launch_detached(_c), GLib.timeout_add(350, lambda: (_render_tab(), False)[1])))
+                    br_grid.attach(bb, bi % 2, bi // 2, 1, 1)
+                body_box.append(br_grid)
+
+                _section_lbl(f"AWSETTINGS ({len(set_info.get('items') or [])} KEYS) & ROUTINES ({rt_info.get('count', 0)})")
+                set_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                s_sync = Gtk.Button(label="Sync awsettings")
+                s_sync.add_css_class("cc-pill")
+                s_sync.set_hexpand(True)
+                s_sync.connect("clicked", lambda *_: _launch_detached([_resolve_bin("awdesk"), "settings", "sync"]))
+                s_wakes = Gtk.Button(label="Inspect awrise Wakes")
+                s_wakes.add_css_class("cc-pill")
+                s_wakes.set_hexpand(True)
+                s_wakes.connect("clicked", lambda *_: _launch_detached([_resolve_bin("awdesk"), "terminal", "--title", "awRise Wakes", "--cmd", "awrise list"]))
+                set_row.append(s_sync)
+                set_row.append(s_wakes)
+                body_box.append(set_row)
+
+                for it in (set_info.get("items") or [])[:8]:
+                    kl = Gtk.Label(label=f"  {it.get('key')} = {it.get('value')}")
+                    kl.set_xalign(0.0)
+                    kl.add_css_class("cc-sub")
+                    body_box.append(kl)
 
             if vadj is not None and prev_scroll_y > 0:
                 GLib.idle_add(lambda _v=prev_scroll_y: (vadj.set_value(_v), False)[1])

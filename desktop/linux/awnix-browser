@@ -1,0 +1,47 @@
+#!/bin/sh
+# awnix-browser -- Sovereign default browser launcher.
+# - Normal browsing & xdg-open URLs route to AitherBrowser inside AitherDesk (:47931)
+#   backed by Obscura (:3000) & Chuzz, honoring ~/.config/awnix/browser.json.
+# - Preserves SSO handoff URL minting for *.aitherium.com via `adk awconnect handoff-url`.
+# - Preserves Chromium `--app=` mode for embedded OS surface webapps (taskbar/sidepanel).
+set -u
+
+has_app_flag=0
+for arg in "$@"; do
+    case "$arg" in
+        --app=*) has_app_flag=1 ;;
+    esac
+done
+
+# Mint SSO handoff token for aitherium.com URLs when adk is available
+if [ "$#" -gt 0 ] && command -v adk >/dev/null 2>&1; then
+    n=$#
+    while [ "$n" -gt 0 ]; do
+        arg=$1
+        shift
+        case "$arg" in
+            --app=https://aitherium.com|--app=https://aitherium.com/*|--app=https://*.aitherium.com|--app=https://*.aitherium.com/*)
+                raw_u=${arg#--app=}
+                rewritten=$(adk awconnect handoff-url --url "$raw_u" --timeout 1.5 2>/dev/null || true)
+                [ -n "$rewritten" ] && arg="--app=$rewritten"
+                ;;
+            https://aitherium.com|https://aitherium.com/*|https://*.aitherium.com|https://*.aitherium.com/*)
+                rewritten=$(adk awconnect handoff-url --url "$arg" --timeout 1.5 2>/dev/null || true)
+                [ -n "$rewritten" ] && arg="$rewritten"
+                ;;
+        esac
+        set -- "$@" "$arg"
+        n=$((n - 1))
+    done
+fi
+
+# Embedded `--app=` OS webapps stay on Chromium Wayland cleanly
+if [ "$has_app_flag" -eq 1 ]; then
+    exec /usr/bin/awnix-browser "$@"
+fi
+
+# All normal browser launches go through awnix-open-browser (default: AitherBrowser in awdesk)
+if [ -x "${HOME}/.local/bin/awnix-open-browser" ]; then
+    exec "${HOME}/.local/bin/awnix-open-browser" "$@"
+fi
+exec /usr/bin/awnix-browser "$@"

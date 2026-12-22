@@ -1,0 +1,111 @@
+"""Tests for AitherShell Stage/Gesture classification, AitherBrowser+Obscura+Chuzz defaults,
+foot purge, awdesk-first dockable rails, and /api/stack chromeOwnership invariants."""
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+LINUX_DIR = Path(__file__).resolve().parent.parent
+if str(LINUX_DIR) not in sys.path:
+    sys.path.insert(0, str(LINUX_DIR))
+
+
+def _load_script(name: str):
+    path = LINUX_DIR / name
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def test_desk_window_classification_separates_aithershell_and_browser_from_avatar():
+    import awnix_window_classify as wc
+
+    avatar = {"class": "Desk", "title": "AitherOS", "size": [240, 360], "floating": True}
+    shell = {"class": "Desk", "title": "AitherShell — Terminal", "size": [1884, 1086], "floating": True}
+    browser = {"class": "Desk", "title": "Aither Browser — Aitherium", "size": [1400, 900], "floating": True}
+
+    assert wc.is_desk_chrome_window(avatar) is True
+    assert wc.is_desk_user_window(avatar) is False
+
+    assert wc.is_desk_chrome_window(shell) is False
+    assert wc.is_desk_user_window(shell) is True
+
+    assert wc.is_desk_chrome_window(browser) is False
+    assert wc.is_desk_user_window(browser) is True
+
+
+def test_open_browser_defaults_to_aitherbrowser_and_supports_chuzz(tmp_path):
+    ob = _load_script("awnix-open-browser")
+    cfg = ob.read_browser_config(cfg_path=tmp_path / "missing.json")
+    assert cfg["default"] == "aitherbrowser"
+    assert cfg["agent_engine"] == "obscura"
+    assert cfg["secondary"] == "chuzz"
+
+    cmd = ob.build_browser_launch_cmd(["https://aitherium.com"], exe="aitherbrowser")
+    assert cmd[1:3] == ["browser", "https://aitherium.com"]
+
+    chuzz_cmd = ob.build_browser_launch_cmd(["--new-window", "https://example.com"], exe="/home/wzns/.local/bin/chuzz-gui")
+    assert chuzz_cmd == ["/home/wzns/.local/bin/chuzz-gui", "https://example.com"]
+
+
+def test_stack_api_rails_config_and_mode_cycle(tmp_path):
+    import awnix_stack_api as sa
+
+    p = tmp_path / "rails.json"
+    assert sa.read_rails_config(p)["left_mode"] == "desk"
+    assert sa.read_rails_config(p)["right_mode"] == "desk"
+
+    code, res = sa.set_rails_mode({"side": "right", "mode": "toggle"}, path=p)
+    assert code == 200 and res["right_mode"] == "edge"
+    code, res = sa.set_rails_mode({"side": "right", "mode": "toggle"}, path=p)
+    assert code == 200 and res["right_mode"] == "float"
+    code, res = sa.set_rails_mode({"side": "left", "mode": "float"}, path=p)
+    assert code == 200 and res["left_mode"] == "float"
+    assert json.loads(p.read_text(encoding="utf-8"))["left_mode"] == "float"
+
+
+def test_shell_mode_desk_attachment_geometry():
+    sm = _load_script("awnix-shell-mode")
+    desk = {"at": [300, 40], "size": [1000, 900]}
+    rx, ry, rw, rh = sm.compute_attached_right_rect(desk, (0, 0, 1920, 1200), 416, 36, 56)
+    assert rx == 1304
+    assert ry == 40
+    assert rw == 416
+    assert rh == 900
+
+    # Full-width Desk clamps cleanly inside monitor right edge
+    wide = {"at": [18, 42], "size": [1884, 1086]}
+    rx2, _, rw2, _ = sm.compute_attached_right_rect(wide, (0, 0, 1920, 1200), 416, 36, 56)
+    assert rx2 + rw2 <= 1920
+
+    # Left margin snaps cleanly beside Desk
+    lm = sm.compute_attached_left_margin(desk, (0, 0, 1920, 1200), 248)
+    assert lm == 48
+
+
+def test_no_foot_execs_in_desktop_files_hypr_waybar_or_awdesk():
+    for rel in (
+        "awdesk",
+        "awnix-settings",
+        "awnix-awsh.desktop",
+        "aither-tui.desktop",
+        "awnix-awdk.desktop",
+        "awnix-awnode.desktop",
+        "awcode.desktop",
+        "waybar.jsonc",
+        "waybar-unified.jsonc",
+        "hypr-conf.d/88-awnix-terminal-tabs.conf",
+        "awnix-user.conf",
+    ):
+        txt = (LINUX_DIR / rel).read_text(encoding="utf-8")
+        for line in txt.splitlines():
+            s = line.strip()
+            if s.startswith("#") or "window-rewrite" in s or "class<foot" in s or "foot fallback removed" in s:
+                continue
+            assert "exec foot" not in s and "Exec=foot" not in s and "dispatch exec -- foot" not in s, f"foot exec leaked in {rel}: {s}"

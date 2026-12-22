@@ -80,6 +80,126 @@ AWCONNECT_CLASSES = (
 AWCONNECT_URL = "http://127.0.0.1:9446/copilot/sidepanel.html"
 HARNESS_PORTS = (8362, 10002)
 HARNESS_COCKPIT_URL = "http://127.0.0.1:9446/aeon"
+RAILS_CFG_FILE = CFG_DIR / "rails.json"
+LEFT_FLOAT_PID_FILE = RT_DIR / "awnix-shell-left-float.pid"
+VALID_RAIL_ATTACH_MODES = ("desk", "edge", "float")
+
+
+def load_rail_attachment(side: str, cfg_path: Optional[Path] = None) -> str:
+    """Read attachment mode ('desk' | 'edge' | 'float') for 'left' or 'right' rail. Default: 'desk'."""
+    p = cfg_path if cfg_path is not None else RAILS_CFG_FILE
+    key = "left_mode" if side == "left" else "right_mode"
+    if p.is_file():
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            val = str(raw.get(key) or "desk").strip().lower()
+            if val in VALID_RAIL_ATTACH_MODES:
+                return val
+        except Exception:
+            pass
+    return "desk"
+
+
+def save_rail_attachment(side: str, mode: str, cfg_path: Optional[Path] = None) -> str:
+    """Persist attachment mode ('desk' | 'edge' | 'float') for 'left' or 'right' rail."""
+    m = mode.strip().lower()
+    if m not in VALID_RAIL_ATTACH_MODES:
+        m = "desk"
+    p = cfg_path if cfg_path is not None else RAILS_CFG_FILE
+    cur = {"left_mode": load_rail_attachment("left", p), "right_mode": load_rail_attachment("right", p)}
+    cur["left_mode" if side == "left" else "right_mode"] = m
+    cur["updated_at"] = round(time.time(), 3)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(cur, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, p)
+    except Exception:
+        pass
+    return m
+
+
+def cycle_rail_attachment(side: str, cfg_path: Optional[Path] = None) -> str:
+    cur = load_rail_attachment(side, cfg_path=cfg_path)
+    nxt = VALID_RAIL_ATTACH_MODES[(VALID_RAIL_ATTACH_MODES.index(cur) + 1) % len(VALID_RAIL_ATTACH_MODES)]
+    return save_rail_attachment(side, nxt, cfg_path=cfg_path)
+
+
+def _is_desk_user_client(client: Dict[str, Any]) -> bool:
+    """True for real AitherDesk app windows (AitherBrowser, AitherShell, Console), never avatar chrome."""
+    try:
+        _sdir = str(Path(__file__).resolve().parent)
+        if _sdir not in sys.path:
+            sys.path.insert(0, _sdir)
+        from awnix_window_classify import is_desk_user_window  # type: ignore
+        return bool(is_desk_user_window(client))
+    except Exception:
+        cls = str(client.get("class") or "").strip().lower()
+        title = str(client.get("title") or "").strip().lower()
+        return cls == "desk" and any(
+            k in title for k in ("aithershell", "terminal", "browser", "settings", "decisions", "inbox", "console", "fleet", "phone")
+        )
+
+
+def _find_active_desk_user_window(clients: Optional[List[Dict[str, Any]]] = None, ws_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
+    """Find the most recently focused Desk user window on the active workspace."""
+    try:
+        all_c = clients if clients is not None else json.loads(_hyprctl("clients", "-j") or "[]")
+        cur_ws = ws_id if ws_id is not None else _active_workspace_id()
+    except Exception:
+        return None
+    matches: List[Dict[str, Any]] = []
+    for c in all_c or []:
+        if not isinstance(c, dict) or c.get("mapped") is False:
+            continue
+        if int((c.get("workspace") or {}).get("id") or -99) != cur_ws:
+            continue
+        if _is_desk_user_client(c):
+            matches.append(c)
+    if not matches:
+        return None
+    matches.sort(key=lambda c: int(c.get("focusHistoryID") if c.get("focusHistoryID") is not None else 999))
+    return matches[0]
+
+
+def compute_attached_right_rect(
+    desk_client: Dict[str, Any],
+    mon_rect: Tuple[int, int, int, int],
+    width_px: int,
+    top_h: int,
+    bot_h: int,
+) -> Tuple[int, int, int, int]:
+    """Compute (x, y, w, h) to attach Right Copilot snugly to the right side of a Desk window."""
+    mx, my, mw, mh = mon_rect
+    w = max(300, min(int(width_px), max(300, mw - 360)))
+    at = desk_client.get("at") or [mx, my + top_h]
+    sz = desk_client.get("size") or [mw, mh - top_h - bot_h]
+    dx, dy, dw, dh = int(at[0]), int(at[1]), int(sz[0]), int(sz[1])
+    # Snap flush to Desk right edge; if Desk already reaches monitor right edge, dock flush on right edge
+    rx = dx + dw + 4
+    if rx + w > mx + mw:
+        rx = mx + mw - w
+    ry = max(my + top_h, dy)
+    rh = max(360, min(dh, (my + mh - bot_h) - ry))
+    return rx, ry, w, rh
+
+
+def compute_attached_left_margin(
+    desk_client: Optional[Dict[str, Any]],
+    mon_rect: Tuple[int, int, int, int],
+    width_px: int,
+) -> int:
+    """Compute LayerShell LEFT margin to attach Left Rail snugly to Desk's left border."""
+    if not desk_client:
+        return 0
+    mx, _my, mw, _mh = mon_rect
+    at = desk_client.get("at") or [mx, 0]
+    dx = int(at[0])
+    # Place directly to the left of Desk if there's room, otherwise flush at Desk's left edge
+    margin = (dx - mx) - width_px - 4
+    if margin < 0:
+        margin = max(0, min(dx - mx, max(0, mw - width_px)))
+    return max(0, margin)
 
 
 def _is_awconnect_class(cls_name: Any) -> bool:
@@ -2992,11 +3112,27 @@ def _heal_blocked_awconnect(old_addr: str) -> Optional[Dict[str, Any]]:
 
 
 def _place_awconnect(
-    width_px: int, visible: bool = True, pinned: bool = True, monitor_name: Optional[str] = None
+    width_px: int,
+    visible: bool = True,
+    pinned: bool = True,
+    monitor_name: Optional[str] = None,
+    attach_mode: Optional[str] = None,
 ) -> int:
     mon, mx, my, mw, mh = _get_monitor_rect(monitor_name)
     top_h = _get_top_reserved(mon)
-    rx, ry, w, rh = _compute_right_panel_geometry(mx, my, mw, mh, width_px, top_h, BOTTOM_DOCK_H)
+    mode = (attach_mode or load_rail_attachment("right")).strip().lower()
+    if mode not in VALID_RAIL_ATTACH_MODES:
+        mode = "desk"
+    desk_win = _find_active_desk_user_window() if mode == "desk" else None
+    if mode == "float":
+        w = max(340, min(int(width_px), 560))
+        rh = max(480, min(mh - top_h - BOTTOM_DOCK_H - 80, 860))
+        rx = mx + max(40, (mw - w) // 2 + 120)
+        ry = my + top_h + 36
+    elif mode == "desk" and desk_win:
+        rx, ry, w, rh = compute_attached_right_rect(desk_win, (mx, my, mw, mh), width_px, top_h, BOTTOM_DOCK_H)
+    else:
+        rx, ry, w, rh = _compute_right_panel_geometry(mx, my, mw, mh, width_px, top_h, BOTTOM_DOCK_H)
     info = _awconnect_client_info()
     addr = str(info.get("address") or "") if info else ""
 
@@ -3015,8 +3151,6 @@ def _place_awconnect(
                 if info:
                     addr = str(info.get("address") or "")
                     break
-            # Wait briefly for Chromium to settle its initial title before checking for cold-start block
-            # (only relevant for legacy chrome-extension:// URLs, not local HTTP sidepanel).
             if addr and AWCONNECT_URL.startswith("chrome-extension://"):
                 time.sleep(0.65)
                 info = _awconnect_client_info() or info
@@ -3034,32 +3168,54 @@ def _place_awconnect(
         if addr and info:
             cur_ws = (info.get("workspace") or {}).get("id", 1)
             was_hidden = cur_ws < 0
+            target_ws = int((desk_win.get("workspace") or {}).get("id") or _active_workspace_id()) if desk_win else _active_workspace_id()
             batch_cmds: List[str] = []
-            if was_hidden:
+            if was_hidden or (mode in ("desk", "float") and cur_ws != target_ws):
                 if info.get("pinned"):
                     batch_cmds.append(f"dispatch pin address:{addr}")
-                batch_cmds.append(f"dispatch movetoworkspacesilent {_active_workspace_id()},address:{addr}")
+                batch_cmds.append(f"dispatch movetoworkspacesilent {target_ws},address:{addr}")
             if not info.get("floating"):
                 batch_cmds.append(f"dispatch setfloating address:{addr}")
-            # Move first, then resize, then move again so Hyprland never shifts downward around center.
-            batch_cmds.append(f"dispatch movewindowpixel exact {rx} {ry},address:{addr}")
-            batch_cmds.append(f"dispatch resizewindowpixel exact {w} {rh},address:{addr}")
-            batch_cmds.append(f"dispatch movewindowpixel exact {rx} {ry},address:{addr}")
-            if not info.get("pinned") or was_hidden:
-                batch_cmds.append(f"dispatch pin address:{addr}")
-            _hyprctl("--batch", ";".join(batch_cmds))
+            # When attached to a full-width Desk window, gently trim Desk's width so Copilot sits beside it cleanly
+            if mode == "desk" and desk_win:
+                d_addr = str(desk_win.get("address") or "")
+                d_at = desk_win.get("at") or [mx, ry]
+                d_sz = desk_win.get("size") or [mw, rh]
+                dx, dy, dw, dh = int(d_at[0]), int(d_at[1]), int(d_sz[0]), int(d_sz[1])
+                if d_addr and (dx + dw) > (rx - 4):
+                    new_dw = max(560, (rx - 6) - dx)
+                    if new_dw < dw:
+                        batch_cmds.append(f"dispatch resizewindowpixel exact {new_dw} {dh},address:{d_addr}")
+            if mode == "float":
+                # Float mode: only set initial floating geometry when summoning from hidden; allow user drag/resize freely
+                if info.get("pinned"):
+                    batch_cmds.append(f"dispatch pin address:{addr}")
+                if was_hidden:
+                    batch_cmds.append(f"dispatch movewindowpixel exact {rx} {ry},address:{addr}")
+                    batch_cmds.append(f"dispatch resizewindowpixel exact {w} {rh},address:{addr}")
+            else:
+                batch_cmds.append(f"dispatch movewindowpixel exact {rx} {ry},address:{addr}")
+                batch_cmds.append(f"dispatch resizewindowpixel exact {w} {rh},address:{addr}")
+                batch_cmds.append(f"dispatch movewindowpixel exact {rx} {ry},address:{addr}")
+                want_pin = mode == "edge"
+                if want_pin and (not info.get("pinned") or was_hidden):
+                    batch_cmds.append(f"dispatch pin address:{addr}")
+                elif (not want_pin) and info.get("pinned") and not was_hidden:
+                    batch_cmds.append(f"dispatch pin address:{addr}")
+            if batch_cmds:
+                _hyprctl("--batch", ";".join(batch_cmds))
             post = _awconnect_client_info()
             final_rx = rx
             if post and isinstance(post.get("size"), list) and len(post["size"]) == 2:
                 aw = int(post["size"][0] or w)
                 if aw >= 280:
                     actual_w = aw
-                    if actual_w != w:
+                    if mode == "edge" and actual_w != w:
                         final_rx = mx + max(0, mw - actual_w)
                         _hyprctl("--batch", f"dispatch movewindowpixel exact {final_rx} {ry},address:{addr}")
             if was_hidden:
                 _fire_window_fx(final_rx, ry, actual_w, rh, "in")
-        _set_right_reserve(actual_w if pinned else 0, monitor_name=mon)
+        _set_right_reserve(actual_w if (mode == "edge" and pinned) else 0, monitor_name=mon)
         return actual_w
     else:
         if addr and info:
@@ -3068,7 +3224,6 @@ def _place_awconnect(
                 at = info.get("at") or [rx, ry]
                 sz = info.get("size") or [w, rh]
                 _fire_window_fx(float(at[0]), float(at[1]), float(sz[0]), float(sz[1]), "out")
-            # Unpin FIRST and move cleanly to special:awnix-right so Hyprland truly hides it off workspace!
             batch_hide: List[str] = []
             if info.get("pinned"):
                 batch_hide.append(f"dispatch pin address:{addr}")
@@ -3494,6 +3649,7 @@ def _run_left_rail() -> int:
         st = {
             "pinned": bool(prefs["pinned"]),
             "mode": str(prefs["mode"]),
+            "attach": load_rail_attachment("left"),
             "expanded": bool(prefs["pinned"]),
             "width": int(prefs["width"]),
             "hide_timer": 0,
@@ -3501,6 +3657,8 @@ def _run_left_rail() -> int:
             "drag_start_w": int(prefs["width"]),
             "last_layer": None,
             "last_ez": None,
+            "last_rails_mtime": RAILS_CFG_FILE.stat().st_mtime if RAILS_CFG_FILE.is_file() else 0.0,
+            "last_desk_margin": 0,
         }
 
         outer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
@@ -3656,7 +3814,8 @@ def _run_left_rail() -> int:
                 win.set_size_request(w, -1)
                 win.set_default_size(w, 900)
                 if ls is not None and ls.is_supported():
-                    ls.set_margin(win, ls.Edge.LEFT, 0)
+                    left_m = int(st.get("last_desk_margin") or 0) if st.get("attach") == "desk" else 0
+                    ls.set_margin(win, ls.Edge.LEFT, left_m)
                     ls.set_layer(win, ls.Layer.TOP if spec["layer"] == "top" else ls.Layer.OVERLAY)
                     ls.set_keyboard_mode(win, ls.KeyboardMode.ON_DEMAND)
                     if spec["layer"] == "top" and spec["exclusive_zone"] >= 180 and hasattr(ls, "auto_exclusive_zone_enable"):
@@ -3881,7 +4040,100 @@ def _run_left_rail() -> int:
 
         min_btn.connect("clicked", _minimize)
 
+        attach_btn = Gtk.Button(label="⊞")
+        attach_btn.add_css_class("mini-btn")
+
+        def _sync_attach_btn():
+            am = st.get("attach", "desk")
+            if am == "desk":
+                attach_btn.set_label("⊞")
+                attach_btn.add_css_class("pinned")
+                attach_btn.set_tooltip_text("Attached to AitherDesk (click → Screen Edge → Float)")
+            elif am == "edge":
+                attach_btn.set_label("◧")
+                attach_btn.remove_css_class("pinned")
+                attach_btn.set_tooltip_text("Docked to Screen Left Edge (click → Float → AitherDesk)")
+            else:
+                attach_btn.set_label("❐")
+                attach_btn.add_css_class("pinned")
+                attach_btn.set_tooltip_text("Detached Floating Window (click → Attach to AitherDesk)")
+
+        def _apply_attach_mode(new_mode: str, persist: bool = True):
+            st["attach"] = new_mode
+            if persist:
+                save_rail_attachment("left", new_mode)
+                try:
+                    st["last_rails_mtime"] = RAILS_CFG_FILE.stat().st_mtime
+                except OSError:
+                    pass
+            _sync_attach_btn()
+            if new_mode == "float":
+                st["pinned"] = False
+                st["expanded"] = False
+                _apply_geometry(persist=False)
+                if not _pid_alive(LEFT_FLOAT_PID_FILE):
+                    _spawn_self("--left-float")
+            else:
+                _kill_pidfile(LEFT_FLOAT_PID_FILE)
+                if new_mode == "edge":
+                    st["last_desk_margin"] = 0
+                    if ls is not None and ls.is_supported():
+                        ls.set_margin(win, ls.Edge.LEFT, 0)
+                    st["expanded"] = True
+                    _apply_geometry(persist=False)
+                else:
+                    # 'desk' mode: expand immediately if a Desk user window is active, else tuck to 8px edge strip
+                    dw = _find_active_desk_user_window()
+                    if dw:
+                        _, mx, my, mw, mh = _get_monitor_rect()
+                        margin = compute_attached_left_margin(dw, (mx, my, mw, mh), int(st["width"]))
+                        st["last_desk_margin"] = margin
+                        st["expanded"] = True
+                        _apply_geometry(persist=False)
+                        if ls is not None and ls.is_supported():
+                            ls.set_margin(win, ls.Edge.LEFT, margin)
+                    else:
+                        st["last_desk_margin"] = 0
+                        st["expanded"] = False
+                        _apply_geometry(persist=False)
+
+        attach_btn.connect("clicked", lambda *_: _apply_attach_mode(
+            VALID_RAIL_ATTACH_MODES[(VALID_RAIL_ATTACH_MODES.index(st.get("attach", "desk")) + 1) % len(VALID_RAIL_ATTACH_MODES)]
+        ))
+        _sync_attach_btn()
+
+        def _watch_left_rail_attach() -> bool:
+            try:
+                if RAILS_CFG_FILE.is_file():
+                    mt = RAILS_CFG_FILE.stat().st_mtime
+                    if mt != st.get("last_rails_mtime"):
+                        st["last_rails_mtime"] = mt
+                        want = load_rail_attachment("left")
+                        if want != st.get("attach"):
+                            _apply_attach_mode(want, persist=False)
+                if st.get("attach") == "desk":
+                    dw = _find_active_desk_user_window()
+                    if dw:
+                        _, mx, my, mw, mh = _get_monitor_rect()
+                        margin = compute_attached_left_margin(dw, (mx, my, mw, mh), int(st["width"]))
+                        if not st["expanded"] or margin != st.get("last_desk_margin"):
+                            st["last_desk_margin"] = margin
+                            st["expanded"] = True
+                            _apply_geometry(persist=False)
+                            if ls is not None and ls.is_supported():
+                                ls.set_margin(win, ls.Edge.LEFT, margin)
+                    elif st["expanded"] and not st["pinned"]:
+                        st["last_desk_margin"] = 0
+                        st["expanded"] = False
+                        _apply_geometry(persist=False)
+            except Exception:
+                pass
+            return True
+
+        GLib.timeout_add(450, _watch_left_rail_attach)
+
         hdr.append(brand_btn)
+        hdr.append(attach_btn)
         hdr.append(mode_btn)
         hdr.append(pin_btn)
         hdr.append(min_btn)
@@ -3946,6 +4198,28 @@ def _run_left_rail() -> int:
         left_phone_rc.connect("pressed", lambda *_a: _open_phone_twin_action(show_qr=True))
         left_phone_btn.add_controller(left_phone_rc)
         av_card.append(left_phone_btn)
+
+        # Compact unified Aither Stack quick strip (AitherBrowser · Wakes · Settings · Avatar)
+        stack_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        stack_row.set_homogeneous(True)
+        for _slbl, _stip, _scmd in (
+            ("🌐", "AitherBrowser (awdesk + Obscura) · Right-click: Chuzz", f"{_lbin('awnix-open-browser')}"),
+            ("⏰", "Routines & Wakes (awrise / awroutine)", f"{_lbin('awdesk')} terminal --title 'awRise Routines' --cmd 'awrise list'"),
+            ("⚙", "Aither Stack Settings (awsettings + Control Center)", f"{_lbin('awnix-control-center')} --tab aither"),
+            ("✦", "Toggle AitherDesk VRM Avatar / Stage", f"{_lbin('awdesk')} avatar toggle"),
+        ):
+            sb = Gtk.Button(label=_slbl)
+            sb.add_css_class("mini-btn")
+            sb.set_hexpand(True)
+            sb.set_tooltip_text(_stip)
+            sb.connect("clicked", lambda *_, _c=_scmd: _launch(_c))
+            if _slbl == "🌐":
+                sb_rc = Gtk.GestureClick.new()
+                sb_rc.set_button(3)
+                sb_rc.connect("pressed", lambda *_a: _launch(f"{_lbin('awnix-open-browser')} --chuzz"))
+                sb.add_controller(sb_rc)
+            stack_row.append(sb)
+        av_card.append(stack_row)
 
         def _refresh_left_phone_pill() -> bool:
             def _bg() -> None:
@@ -4776,12 +5050,14 @@ def _run_right_awconnect_handle(start_open: bool = False) -> int:
         _init_open = bool(_init_info and int((_init_info.get("workspace") or {}).get("id", -1)) >= 0)
         st = {
             "pinned": False,
+            "attach": load_rail_attachment("right"),
             "visible": bool(start_open or _init_open),
             "width_idx": 0,
             "width": DEFAULT_RIGHT_W,
             "outside_ticks": 0,
             "entered_once": False,
             "opened_at": time.monotonic(),
+            "last_rails_mtime": RAILS_CFG_FILE.stat().st_mtime if RAILS_CFG_FILE.is_file() else 0.0,
         }
 
         hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
@@ -4900,7 +5176,12 @@ def _run_right_awconnect_handle(start_open: bool = False) -> int:
                 ls.set_margin(win, ls.Edge.TOP, top_h)
                 ls.set_margin(edge_win, ls.Edge.TOP, top_h)
             if st["visible"]:
-                actual_w = _place_awconnect(st["width"], visible=True, pinned=st["pinned"])
+                actual_w = _place_awconnect(
+                    st["width"],
+                    visible=True,
+                    pinned=st["pinned"],
+                    attach_mode=st.get("attach", "desk"),
+                )
                 if actual_w >= 280:
                     st["width"] = actual_w
                     # Flush awconnect all the way up to top_h (no redundant 30px header gap).
@@ -5020,6 +5301,18 @@ def _run_right_awconnect_handle(start_open: bool = False) -> int:
         # cursor stays outside right rail for >= 360ms).
         def _watch_autohide() -> bool:
             try:
+                if RAILS_CFG_FILE.is_file():
+                    mt = RAILS_CFG_FILE.stat().st_mtime
+                    if mt != st.get("last_rails_mtime"):
+                        st["last_rails_mtime"] = mt
+                        new_att = load_rail_attachment("right")
+                        if new_att != st.get("attach"):
+                            st["attach"] = new_att
+                            if new_att == "float":
+                                st["visible"] = True
+                                st["pinned"] = False
+                            if st["visible"]:
+                                _sync_handle()
                 live = _awconnect_client_info()
                 live_open = bool(live and int((live.get("workspace") or {}).get("id", -1)) >= 0)
                 if live_open and not st["visible"]:
@@ -5038,7 +5331,11 @@ def _run_right_awconnect_handle(start_open: bool = False) -> int:
                     return True
                 if not st["visible"]:
                     edge_win.set_visible(_right_edge_strip_enabled())
-                if st["pinned"] or not st["visible"]:
+                # Never auto-hide in 'float' mode, or in 'desk' mode while attached to a live Desk window
+                if st["pinned"] or not st["visible"] or st.get("attach") == "float":
+                    st["outside_ticks"] = 0
+                    return True
+                if st.get("attach") == "desk" and _find_active_desk_user_window() is not None:
                     st["outside_ticks"] = 0
                     return True
 
@@ -5107,14 +5404,20 @@ def _run_right_awconnect_handle(start_open: bool = False) -> int:
 
         # Geometry lock + Fairy Decision Card ("Aither nudge") unclip guard!
         def _guard_geometry() -> bool:
-            if st["visible"]:
+            if st["visible"] and st.get("attach", "desk") != "float":
                 try:
                     clients = json.loads(_hyprctl("clients", "-j") or "[]")
                     mon_name, mx, my, mw, mh = _get_monitor_rect()
                     top_h = _get_top_reserved(mon_name)
-                    want_x, ry, _, rh = _compute_right_panel_geometry(
-                        mx, my, mw, mh, st["width"], top_h, BOTTOM_DOCK_H
-                    )
+                    desk_win = _find_active_desk_user_window(clients) if st.get("attach") == "desk" else None
+                    if desk_win:
+                        want_x, ry, _, rh = compute_attached_right_rect(
+                            desk_win, (mx, my, mw, mh), st["width"], top_h, BOTTOM_DOCK_H
+                        )
+                    else:
+                        want_x, ry, _, rh = _compute_right_panel_geometry(
+                            mx, my, mw, mh, st["width"], top_h, BOTTOM_DOCK_H
+                        )
                     for c in clients:
                         cls = str(c.get("class") or "")
                         title = str(c.get("title") or "")
@@ -5316,10 +5619,100 @@ def _start_window_bridge() -> None:
     threading.Thread(target=_serve, daemon=True).start()
 
 
+def _run_left_float_window() -> int:
+    """Detached floating normal GTK4 window for the Left Aither Rail (movable, resizable, Stage Manager native)."""
+    _lock_fh = _acquire_single_instance_lock("awnix-shell-left-float")
+    if _lock_fh is None:
+        return 0
+    Gtk, Gdk, GdkPixbuf, Gio, GLib, _ls = _init_gtk()
+    LEFT_FLOAT_PID_FILE.write_text(str(os.getpid()))
+    app = Gtk.Application(
+        application_id=f"com.aitherium.awnix.shell.lfloat.p{os.getpid()}",
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
+
+    def _on_activate(a):
+        win = Gtk.ApplicationWindow(application=a)
+        win.set_title("Aither Prime · Floating Rail")
+        win.set_default_size(300, 620)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_margin_top(10)
+        box.set_margin_bottom(10)
+        box.set_margin_start(10)
+        box.set_margin_end(10)
+        box.add_css_class("rail-left")
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        lbl = Gtk.Label()
+        lbl.set_markup("<span foreground='#00E5FF'>●</span> <b>Aither Prime</b> <span foreground='#7D8A9D'>floating</span>")
+        lbl.set_xalign(0.0)
+        lbl.set_hexpand(True)
+        b_desk = Gtk.Button(label="⊞ Desk")
+        b_desk.add_css_class("mini-btn")
+        b_desk.set_tooltip_text("Re-attach Left Rail to AitherDesk")
+        b_desk.connect("clicked", lambda *_: (save_rail_attachment("left", "desk"), win.close()))
+        b_edge = Gtk.Button(label="◧ Edge")
+        b_edge.add_css_class("mini-btn")
+        b_edge.set_tooltip_text("Dock Left Rail to Left Screen Edge")
+        b_edge.connect("clicked", lambda *_: (save_rail_attachment("left", "edge"), win.close()))
+        hdr.append(lbl)
+        hdr.append(b_desk)
+        hdr.append(b_edge)
+        box.append(hdr)
+
+        actions = [
+            ("✦ Open awcopilot Rail", f"{_lbin('awnix-shell-mode')} copilot"),
+            ("🌐 Open AitherBrowser (Obscura)", f"{_lbin('awnix-open-browser')}"),
+            ("🦀 Open Chuzz Browser", f"{_lbin('awnix-open-browser')} --chuzz"),
+            ("🖥 Open AitherShell Terminal", f"{_lbin('awdesk')} terminal"),
+            ("📱 Virtual Phone Twin", f"{_lbin('awdesk')} phone open"),
+            ("🔔 Decision Inbox (awask)", f"{_lbin('awdesk')} ask open"),
+            ("⏰ Routines & Wakes (awrise)", f"{_lbin('awdesk')} terminal --title 'awRise Routines' --cmd 'awrise list'"),
+            ("⚙ Aither Stack Settings", f"{_lbin('awnix-control-center')} --tab aither"),
+            ("✦ Toggle Desk Avatar / Stage", f"{_lbin('awdesk')} avatar toggle"),
+            ("◈ Mission Control (:9446)", f"{_lbin('awnix-mission-control')}"),
+        ]
+        for label_txt, cmd_str in actions:
+            btn = Gtk.Button(label=label_txt)
+            btn.add_css_class("nav-btn")
+            btn.connect("clicked", lambda *_, _c=cmd_str: _launch(_c))
+            box.append(btn)
+
+        win.set_child(box)
+        win.present()
+
+    app.connect("activate", _on_activate)
+    try:
+        return app.run(None)
+    finally:
+        try:
+            LEFT_FLOAT_PID_FILE.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
 def _run_bottom_dock() -> int:
     _lock_fh = _acquire_single_instance_lock("awnix-shell-dock")
     if _lock_fh is None:
         return 0
+    # Zen Mode single-taskbar guard: never spawn bottom_dock alongside a live awnix-mmo-hotbar!
+    try:
+        ps_out = subprocess.check_output(["pgrep", "-f", "awnix-mmo-hotbar"], text=True, stderr=subprocess.DEVNULL).strip()
+        if ps_out:
+            return 0
+    except Exception:
+        pass
+    # Ensure awdesk doesn't simultaneously keep a duplicate Living Desktop overlay taskbar visible
+    try:
+        req = urllib.request.Request(
+            "http://127.0.0.1:47931/commands/run",
+            data=json.dumps({"id": "desk.overlays.clear"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        urllib.request.urlopen(req, timeout=0.8).read()
+    except Exception:
+        pass
     DOCK_PID_FILE.write_text(str(os.getpid()))
     _start_window_bridge()
     _toggle_plain_bottom_waybar(False)
@@ -10330,6 +10723,8 @@ def main(argv: List[str]) -> int:
             return 0
         _spawn_self("--user-hub")
         return 0
+    if cmd == "--left-float":
+        return _run_left_float_window()
     if cmd == "--right-handle":
         return _run_right_awconnect_handle(start_open="--open" in argv)
     if cmd == "--right-handle-open":
