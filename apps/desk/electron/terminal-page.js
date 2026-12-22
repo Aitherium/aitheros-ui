@@ -41,6 +41,7 @@
   let tabManagerVisible = false;
   let tmSelectedIdx = 0;
   let shownActiveTab = null;
+  let tabGestures = null;
 
   if (DOCK) document.body.classList.add("dock");
 
@@ -587,6 +588,7 @@
     if (activeEl && activeId !== shownActiveTab) keepTabInView(activeEl);
     shownActiveTab = activeId;
     updateStripOverflow();
+    if (tabGestures) tabGestures.syncArmedDom();
     if (tabManagerVisible) renderTabManager();
 
     $("empty").hidden = tabs.size > 0;
@@ -1087,7 +1089,7 @@
   // Wire shared 2-finger trackpad gestures + middle-click close + double-click new tab on strip.
   if (window.AitherTabGestures && typeof window.AitherTabGestures.attachTabGestures === "function") {
     const closeArmHint = "Swipe ↓ again to close tab";
-    window.AitherTabGestures.attachTabGestures($("tabs"), {
+    tabGestures = window.AitherTabGestures.attachTabGestures($("tabs"), {
       tabSelector: ".tab",
       dblClickContainer: DOCK ? null : $("strip"),
       enableDblClickNewTab: !DOCK,
@@ -1142,6 +1144,7 @@
   $("add").onclick = () => void openMenu();
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
+      if (tabGestures && tabGestures.engine) tabGestures.engine.disarmClose("escape");
       $("menu").hidden = true;
       closeTabManager();
       closeTabContextMenu();

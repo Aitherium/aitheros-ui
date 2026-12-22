@@ -26,7 +26,7 @@
   Super + 2F Twist          -> Live Window Opacity (35% .. 100%)
   Super + 3F Left / Right   -> Carry Active Window Prev / Next Desktop
   Super + 3F Up             -> Mesh Send clipboard / Strata Files
-  Super + 3F Down           -> Close Active Window
+  Super + 3F Down (×2)      -> Arm / Confirm Close Active Window (double-swipe within 2.5s)
   Super + 3F Hold           -> Push-to-Talk into Command Center Voice Room
   Super + 4F Left / Right   -> Cycle MMO Hotbar Layers
   Super + 4F Up / Down      -> Model Posture Picker / Sticky PIP Pin
@@ -1173,6 +1173,7 @@ class Pinch2FZoomer:
 
     def begin(self, target: dict[str, Any] | None = None) -> bool:
         self.reset()
+        _CLOSE_CONFIRM_GATE.disarm("other-gesture")
         cfg = self._cfg_fn() if self._cfg_fn is not None else load_config()
         win = target
         if win is None:
@@ -1281,6 +1282,7 @@ class PinchResizer:
 
     def begin(self) -> None:
         self.reset()
+        _CLOSE_CONFIRM_GATE.disarm("other-gesture")
         win = _resolve_active_user_window()
         if not win or not win.get("address"):
             return
@@ -1789,6 +1791,7 @@ class SwipeDownMinimizer:
             was_floating = self.was_floating
             self.reset()
 
+        _CLOSE_CONFIRM_GATE.disarm("other-gesture")
         if fs_only:
             if commit:
                 hypr_dispatch("exec", f"{_bin('awnix-layout-mode')} exit-fullscreen")
@@ -2407,8 +2410,8 @@ class SwipeDownCloser:
                     osd_msg=None,
                 )
         else:
-            if _CLOSE_CONFIRM_GATE.is_armed(addr):
-                _CLOSE_CONFIRM_GATE.disarm("cancelled", restore_visual=False)
+            if _CLOSE_CONFIRM_GATE.is_armed():
+                _CLOSE_CONFIRM_GATE.disarm("cancelled", restore_visual=(_CLOSE_CONFIRM_GATE.armed_addr != addr))
             self._animate_spring_back(addr, cur_rect, orig_rect, cur_alpha, was_floating, fs_only)
         return True
 
@@ -4292,6 +4295,7 @@ def main() -> int:
                 now = time.monotonic()
                 dwell_ok = _is_3f_hold_slide_ready(hold_3f_ts, hold_3f_end_ts, hold_3f_dur, now)
                 if not scrub_active and not layer_scrub_active and dwell_ok and abs(dx) >= 24.0 and abs(dx) > abs(dy) * 1.40:
+                    _CLOSE_CONFIRM_GATE.disarm("other-gesture")
                     swipe_minimizer.reset()
                     scrub_active = True
                     scrub_accum = 0.0
@@ -4304,6 +4308,7 @@ def main() -> int:
                     and abs(dy) >= 22.0
                     and abs(dy) > abs(dx) * 1.35
                 ):
+                    _CLOSE_CONFIRM_GATE.disarm("other-gesture")
                     swipe_minimizer.reset()
                     layer_scrub_active = True
                     layer_scrub_accum = 0.0
@@ -4329,6 +4334,7 @@ def main() -> int:
                 mode_4f = str(load_config().get("swipe_4f_lr_mode") or "carry").strip().lower()
                 if mode_4f != "layers" and not _is_mt_pinch_suppressed():
                     if not carry_4f_active and abs(dx) >= 48.0 and abs(dx) > abs(dy) * 1.35:
+                        _CLOSE_CONFIRM_GATE.disarm("other-gesture")
                         carry_4f_active = True
                         step_d = 1 if dx > 0 else -1
                         carry_4f_accum = 0.0

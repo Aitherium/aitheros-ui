@@ -460,6 +460,17 @@ def test_swipe_down_closer_live_implode_cancel_handoff_and_zen_taskbar_protectio
     a4, _ = gate.evaluate(aither_browser, now=304.8, schedule_timer=False)
     assert a4 == "close" and gate.is_armed(now=304.9) is False
 
+    # 5b. Non-close gestures (2F pinch zoom, 3F pinch resize) disarm _CLOSE_CONFIRM_GATE cleanly
+    g._CLOSE_CONFIRM_GATE.reset()
+    g._CLOSE_CONFIRM_GATE.evaluate(tiled_app, now=310.0, schedule_timer=False)
+    assert g._CLOSE_CONFIRM_GATE.is_armed("0xide", now=310.1) is True
+    g.PinchResizer().begin()
+    assert g._CLOSE_CONFIRM_GATE.is_armed(now=310.2) is False
+    g._CLOSE_CONFIRM_GATE.evaluate(tiled_app, now=311.0, schedule_timer=False)
+    assert g._CLOSE_CONFIRM_GATE.is_armed("0xide", now=311.1) is True
+    g.Pinch2FZoomer().begin(target=tiled_app)
+    assert g._CLOSE_CONFIRM_GATE.is_armed(now=311.2) is False
+
     # 6. ws_before fallback recovers target when Hyprland native workspace_swipe drifted onto an empty workspace
     dispatches.clear()
     g._CLOSE_CONFIRM_GATE.reset()

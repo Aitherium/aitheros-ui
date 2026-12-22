@@ -1164,3 +1164,37 @@ def test_uprize_desktop_cairo_cpu_calm_occlusion_health_and_loopback_ws(tmp_path
     assert b"\r\n" not in raw_conf
     assert "layerrule = noanim, ^awnix-uprize-desktop$" in raw_conf.decode("utf-8")
 
+
+def test_uprize_local_server_strips_uprizeos_basepath_for_next_chunks_and_api(tmp_path):
+    """Next.js static exports built with basePath='/uprizeos' MUST serve CSS/JS chunks & APIs 200 OK."""
+    import json
+    import urllib.request
+
+    ud = _load("uprize_desktop_basepath_test", "awnix-uprize-desktop")
+    web_dir = tmp_path / "uprizeos-web"
+    chunks = web_dir / "_next" / "static" / "chunks"
+    chunks.mkdir(parents=True)
+    (web_dir / "index.html").write_text(
+        '<!doctype html><link rel="stylesheet" href="/uprizeos/_next/static/chunks/app.css"/>',
+        encoding="utf-8",
+    )
+    (chunks / "app.css").write_text("body{background:#030508;color:#fff;}", encoding="utf-8")
+    (chunks / "app.js").write_text("console.log('uprize');", encoding="utf-8")
+
+    srv = ud.UprizeLocalWebServer(web_dir, port=0)
+    base = srv.start()
+    try:
+        with urllib.request.urlopen(f"{base}uprizeos/_next/static/chunks/app.css", timeout=3.0) as r:
+            assert r.status == 200
+            assert "text/css" in (r.headers.get("Content-Type") or "")
+            assert b"#030508" in r.read()
+        with urllib.request.urlopen(f"{base}uprizeos/_next/static/chunks/app.js", timeout=3.0) as r:
+            assert r.status == 200
+            assert "javascript" in (r.headers.get("Content-Type") or "")
+        with urllib.request.urlopen(f"{base}uprizeos/api/platform-pulse", timeout=3.0) as r:
+            assert r.status == 200
+            data = json.loads(r.read().decode("utf-8"))
+            assert data.get("ok") is True
+    finally:
+        srv.stop()
+
