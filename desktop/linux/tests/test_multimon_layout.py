@@ -189,7 +189,7 @@ class TestShellModeMultiMonitor(unittest.TestCase):
         with mock.patch.object(self.shell, "_hyprctl", side_effect=fake_hyprctl), mock.patch.object(
             self.shell, "_pid_alive", return_value=None
         ):
-            actual_w = self.shell._place_awconnect(416, visible=True, pinned=True)
+            actual_w = self.shell._place_awconnect(416, visible=True, pinned=True, attach_mode="edge")
 
         self.assertEqual(actual_w, 416)
         batch_calls = [c[1] for c in calls if len(c) >= 2 and c[0] == "--batch"]
@@ -200,6 +200,17 @@ class TestShellModeMultiMonitor(unittest.TestCase):
         reserve_calls = [c for c in calls if c[:2] == ("keyword", "monitor")]
         self.assertTrue(reserve_calls, "Expected monitor addreserved call")
         self.assertEqual(reserve_calls[-1][2], "eDP-2,addreserved,0,0,0,416")
+
+        # In desk-attached mode, monitor edge reserve stays 0 while placement still uses secondary monitor origin
+        calls.clear()
+        with mock.patch.object(self.shell, "_hyprctl", side_effect=fake_hyprctl), mock.patch.object(
+            self.shell, "_pid_alive", return_value=None
+        ):
+            desk_w = self.shell._place_awconnect(416, visible=True, pinned=True, attach_mode="desk")
+        self.assertEqual(desk_w, 416)
+        reserve_desk = [c for c in calls if c[:2] == ("keyword", "monitor")]
+        self.assertTrue(reserve_desk)
+        self.assertEqual(reserve_desk[-1][2], "eDP-2,addreserved,0,0,0,0")
 
 
 if __name__ == "__main__":

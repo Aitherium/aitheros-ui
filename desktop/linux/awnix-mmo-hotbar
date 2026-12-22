@@ -1524,6 +1524,9 @@ except Exception:
         return not any(m in t for m in ("aithershell", "terminal", "settings", "decisions", "inbox", "stage &", "cast &", "fleet", "phone", "console", "strata", "browser"))
 
 
+_is_desk_overlay_window = _is_desk_chrome_window
+
+
 def _is_ignored_shell_client(c: Optional[Dict[str, Any]] = None, *, cls_override: str = "", title_override: str = "") -> bool:
     cls = str(cls_override or (c.get("class") if isinstance(c, dict) else "") or "")
     if cls in (AWCONNECT_CLASS, TASKBAR_CLASS):
@@ -1843,6 +1846,19 @@ def _normalize_slot_cmd(slot: Dict[str, str]) -> bool:
         slot["icon"] = "\uf544"
         slot["cmd"] = "~/.local/bin/awdesk terminal --awsh"
         slot["match"] = "aithershell"
+        changed = True
+    elif lbl in ("Web·AGY", "Web-AGY") and cmd in ("chromium-browser", "chromium", "google-chrome"):
+        # Stale pinned Chromium tab masquerading as a duplicate Web-AGY app -> heal to native awsh.
+        slot["label"] = "awsh"
+        slot["icon"] = "\uf544"
+        slot["color"] = "#22D3EE"
+        slot["cmd"] = "~/.local/bin/awdesk terminal --awsh"
+        slot["match"] = "aithershell"
+        slot.pop("pinned", None)
+        changed = True
+    elif cmd in ("chromium-browser", "chromium", "google-chrome") and lbl.lower() in ("browser", "aitherbrowser", "web"):
+        slot["cmd"] = "~/.local/bin/awnix-open-browser"
+        slot["match"] = ""
         changed = True
     # Auto-migrate any saved legacy `foot` terminal slots onto native AitherShell (`awdesk terminal`)
     if cmd == "foot" or cmd.startswith("foot "):
@@ -2184,6 +2200,10 @@ def _short_label(cls_name: str, title: str) -> str:
         return "Picker"
     if "thunar" in cl:
         return "Files"
+    if "aithershell" in tl or "aithershell" in cl:
+        return "AitherShell"
+    if "virtual phone" in tl:
+        return "Phone"
     if "awsh" in cl:
         return "awsh"
     if "foot" in cl:
@@ -2342,16 +2362,32 @@ def _classify_heat_tier(score: float, max_score: float) -> str:
     return "normal"
 
 
+_NON_APP_CMD_PREFIXES = ("wtype ", "curl ", "hyprctl ")
+_NON_APP_CMD_MARKERS = ("awnix-touch-keys",)
+
+
+def _is_actual_app_slot(slot: Dict[str, Any]) -> bool:
+    """Return True if slot launches an actual desktop app/studio (never raw virtual keyboard keys)."""
+    cmd = str(slot.get("cmd") or "").strip().lower()
+    if not cmd:
+        return False
+    if any(cmd.startswith(p) for p in _NON_APP_CMD_PREFIXES):
+        return False
+    if any(m in cmd for m in _NON_APP_CMD_MARKERS):
+        return False
+    return True
+
+
 def _build_universal_pool(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Collect deduplicated slots across all layers (apps, controls, skills, spirits)."""
+    """Collect deduplicated real app & studio slots for APPS 1/2 (excludes touch keyboard keys & raw curls)."""
     seen: set[str] = set()
     pool: List[Dict[str, Any]] = []
-    for key in ("apps1", "apps2", "input1", "input2", "pillars", "spirits", "crew"):
+    for key in ("apps1", "apps2", "spirits"):
         items = cfg.get(key)
         if not isinstance(items, list):
             continue
         for pos, it in enumerate(items):
-            if not isinstance(it, dict):
+            if not isinstance(it, dict) or not _is_actual_app_slot(it):
                 continue
             sid = _slot_usage_id(it)
             if sid in seen:
@@ -2361,15 +2397,6 @@ def _build_universal_pool(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
             cp["_usage_id"] = sid
             cp["_default_rank"] = pos if key == "apps1" else (100 + len(pool))
             pool.append(cp)
-    for sk in ADAPTIVE_SKILL_POOL:
-        sid = _slot_usage_id(sk)
-        if sid in seen:
-            continue
-        seen.add(sid)
-        cp = dict(sk)
-        cp["_usage_id"] = sid
-        cp["_default_rank"] = 200 + len(pool)
-        pool.append(cp)
     return pool
 
 

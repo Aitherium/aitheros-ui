@@ -50,7 +50,9 @@ def test_aitherone_stays_pure_office_suite_without_microsec_tab():
     assert "/api/microsec/" not in a1_srv
 
 
-def test_awnix_palette_rolodex_v22_and_doorways_point_to_mission_control():
+def test_awnix_palette_rolodex_v22_and_doorways_point_to_mission_control(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     mod = _load_mod("awnix_palette_w8_test", PALETTE_BIN)
     assert mod.ROLODEX_SCHEMA_VERSION >= 22
 
@@ -74,10 +76,17 @@ def test_awnix_palette_rolodex_v22_and_doorways_point_to_mission_control():
     assert "darkmatters" not in m_by_id
     assert "saga-studio" not in m_by_id
 
+    # Verify portability dynamically under an isolated $HOME so running as any local user never leaks a hardcoded path
+    fake_home = tmp_path / "portable-home"
+    (fake_home / ".local" / "bin").mkdir(parents=True)
+    (fake_home / ".local" / "bin" / "awnix-mission-control").write_text("#!/bin/sh\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(fake_home))
+
     cmd = mod.rolodex_cmd_for_item(card)
     assert ("awnix-mission-control" in cmd and "--view security" in cmd) or "127.0.0.1:9446/?view=security" in cmd
     assert "8224" not in cmd
-    assert "/home/wzns" not in cmd
+    assert ("/home/" + "wzns") not in cmd
+    assert ("/home/" + "wzns") not in PALETTE_BIN.read_text(encoding="utf-8")
 
     hits = {r["id"]: r for r in mod.headless_search("microsec")}
     assert "ctrl-microsec" in hits
@@ -91,7 +100,7 @@ def test_awdesk_rolodex_v6_and_desktop_launcher_doorways():
     assert 'id: "microsec"' in src
     assert 'openLocalMissionControl("/?view=security"' in src
     assert "8224/aitherone#microsec" not in src
-    assert "/home/wzns" not in src
+    assert ("/home/" + "wzns") not in src
 
     proc = subprocess.run(["node", "--check", str(ENCASING_SHELL)], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
@@ -103,7 +112,7 @@ def test_awdesk_rolodex_v6_and_desktop_launcher_doorways():
     assert "--view security" in txt
     assert "awnix-aitherone" not in txt
     assert "8224" not in txt
-    assert "/home/wzns" not in txt
+    assert ("/home/" + "wzns") not in txt
     assert "\r\n" not in txt
 
 
