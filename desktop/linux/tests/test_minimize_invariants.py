@@ -184,3 +184,124 @@ def test_capture_studio_app_id_does_not_collide_with_command_center():
     gest_src = GESTURES_BIN.read_text(encoding="utf-8")
     glide_fn = gest_src.split("def _animate_glide_minimize(", 1)[1].split("def steal_engaged_state(", 1)[0]
     assert "dispatch settiled" not in glide_fn, "settiled must never reappear in _animate_glide_minimize"
+
+
+def test_live_aithershell_terminal_obeys_3f_up_3f_down_minimize_and_restore(monkeypatch, tmp_path: Path):
+    """Exact live AitherShell Terminal payload obeys 3F Up (fullscreen-isolate), 3F Down (minimize_window), and restore."""
+    gest = _load("awnix_gestures_live_term_test", GESTURES_BIN)
+    lm = _load("awnix_layout_live_term_test", LINUX_DIR / "awnix-layout-mode")
+
+    live_term_floating = {
+        "address": "0x5572dc283ea0",
+        "mapped": True,
+        "hidden": False,
+        "at": [8, 209],
+        "size": [1904, 754],
+        "workspace": {"id": 3, "name": "3"},
+        "floating": True,
+        "pseudo": False,
+        "monitor": 0,
+        "class": "Desk",
+        "title": "AitherShell — Terminal",
+        "initialClass": "Desk",
+        "initialTitle": "AitherShell",
+        "pid": 5097,
+        "xwayland": True,
+        "pinned": False,
+        "fullscreen": 0,
+        "fullscreenClient": 0,
+        "grouped": [],
+        "tags": [],
+        "swallowing": "0x0",
+        "focusHistoryID": 1,
+    }
+    live_term_tiled = {**live_term_floating, "floating": False}
+
+    assert gest._awnix_wm is not None
+    orig_min = gest._awnix_wm.minimize_window
+    for term_variant in (live_term_floating, live_term_tiled):
+        # 1. Classification: first-class manageable app
+        info = gest._awnix_wm.classify_window(term_variant)
+        assert info["role"] == "app" and info["manageable"] is True and info["minimizable"] is True
+        assert gest._is_pinch_ignored_client(term_variant) is False
+        assert gest._is_minimizable_client(term_variant) is True
+
+        # 2. 3F Swipe UP dispatches fullscreen-isolate with exact Terminal address (both floating & tiled!)
+        dispatches: list[tuple[str, str]] = []
+        monkeypatch.setattr(gest, "_is_super_held", lambda: False)
+        monkeypatch.setattr(gest, "_scrubber_is_visible", lambda: False)
+        monkeypatch.setattr(gest, "_cursor_pos", lambda: (500, 400))
+        monkeypatch.setattr(gest, "load_config", lambda: dict(gest.DEFAULT_CONFIG))
+        monkeypatch.setattr(
+            gest,
+            "_hypr_json",
+            lambda args, tv=term_variant: (
+                [{"focused": True, "width": 2560, "height": 1600, "scale": 1.33, "reserved": [0, 32, 0, 0]}]
+                if args == ["monitors"]
+                else {"id": 3, "name": "3"}
+                if args == ["activeworkspace"]
+                else dict(tv)
+                if args == ["activewindow"]
+                else [dict(tv)]
+                if args == ["clients"]
+                else []
+            ),
+        )
+        monkeypatch.setattr(gest, "hypr_dispatch", lambda cmd, arg="": dispatches.append((cmd, arg)))
+        gest._LAST_MIN_TS = 0.0
+        gest.trigger_swipe(3, 6.9, -110.4)
+        assert any(
+            cmd == "exec" and "awnix-layout-mode" in arg and "fullscreen-isolate" in arg and "0x5572dc283ea0" in arg
+            for cmd, arg in dispatches
+        ), f"3F swipe up ignored Terminal (floating={term_variant['floating']}): {dispatches}"
+
+        # And awnix-layout-mode plans real fullscreen_isolate (never noop!) on that exact client
+        plan = lm.plan_fullscreen_isolate(term_variant, [term_variant], [{"id": 3, "windows": 1}])
+        assert plan["action"] == "fullscreen_isolate"
+        assert "dispatch fullscreen 1" in plan["cmds"]
+
+        # 3. 3F Swipe DOWN engages SwipeDownMinimizer & dispatches awnix_wm.minimize_window without settiled
+        batches: list[list[str]] = []
+        min_calls: list[dict] = []
+        monkeypatch.setattr(gest, "_load_layout_mode", lambda: "tile")
+        monkeypatch.setattr(gest, "_has_workspace_fullscreen", lambda: False)
+        monkeypatch.setattr(gest, "_touch_layout_self", lambda: None)
+        monkeypatch.setattr(gest, "_hypr_batch", lambda cmds: batches.append(list(cmds)) or True)
+        monkeypatch.setattr(gest.time, "sleep", lambda _s: None)
+
+        def _spy_min(addr, **kw):
+            min_calls.append({"addr": addr, **kw})
+            kw["_run_fn"] = lambda *_a, **_k: mock.Mock(returncode=1)
+            kw["_hypr_json_fn"] = lambda _a: [dict(term_variant)]
+            kw["home"] = tmp_path
+            return orig_min(addr, **kw)
+
+        monkeypatch.setattr(gest._awnix_wm, "minimize_window", _spy_min)
+        ctrl = gest.SwipeDownMinimizer()
+        ctrl.begin()
+        assert ctrl.update(4.0, 28.0, 14.0) is True
+        assert ctrl.engaged is True and ctrl.addr == "0x5572dc283ea0"
+        ctrl.update(4.0, 90.0, 18.0)
+        assert ctrl.end(cancelled=False) is True
+        assert len(min_calls) == 1 and min_calls[0]["addr"] == "0x5572dc283ea0"
+        flat = [c for b in batches for c in b]
+        assert "dispatch movetoworkspacesilent special:hotbar,address:0x5572dc283ea0" in flat
+        # Ensure settiled never appears after movetoworkspacesilent special:hotbar
+        park_idx = flat.index("dispatch movetoworkspacesilent special:hotbar,address:0x5572dc283ea0")
+        assert not any("settiled" in c for c in flat[park_idx:])
+
+        # 4. Two-phase restore returns Terminal cleanly to workspace 3
+        restore_batches: list[list[str]] = []
+        parked_term = {**term_variant, "floating": True, "workspace": {"id": -97, "name": "special:hotbar"}}
+        res_restore = gest._awnix_wm.restore_window(
+            "0x5572dc283ea0",
+            home=tmp_path,
+            clients=[parked_term],
+            active_ws=3,
+            _hypr_batch_fn=lambda cmds: restore_batches.append(list(cmds)) or True,
+            _sleep_fn=lambda _s: None,
+            _layout_mode_fn=lambda: "tile",
+        )
+        assert res_restore["ok"] is True and res_restore["target_ws"] == 3
+        assert restore_batches[0] == ["dispatch movetoworkspacesilent 3,address:0x5572dc283ea0"]
+        assert "dispatch focuswindow address:0x5572dc283ea0" in restore_batches[1]

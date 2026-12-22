@@ -114,10 +114,6 @@ def _is_desk_chrome_local(
     if title in DESK_CHROME_TITLES and (init_title in DESK_CHROME_TITLES or not init_title):
         return True
 
-    if isinstance(client, Mapping):
-        if client.get("floating") and 0 < w <= 460 and 0 < h <= 560:
-            return True
-
     return False
 
 

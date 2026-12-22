@@ -93,6 +93,10 @@ DESK_CHROME_TITLES = frozenset({
     "aitheros fairy",
     "aitheros toast",
     "aitheros osd",
+    "aitheros window fx",
+    "aitheros stratagem caller",
+    "aither radial constellation",
+    "aither launcher",
     "aither desk",
     "aither spirit",
     "aither spirit trail",
@@ -111,7 +115,11 @@ DESK_CHROME_TITLES = frozenset({
 DESK_USER_APP_MARKERS = (
     "aithershell",
     "terminal",
+    "aitherbrowser",
+    "aither browser",
+    "aitherdesk",
     "settings",
+    "explore",
     "decisions",
     "inbox",
     "stage &",
@@ -128,6 +136,22 @@ DESK_USER_APP_MARKERS = (
     "hearth",
     "canvas",
     "browser",
+    "business",
+    "studio",
+    "capture",
+    "mail",
+    "calendar",
+    "chat",
+    "voice",
+    "search",
+    "aithernet",
+    "eusyra",
+    "iris",
+    "saga",
+    "vera",
+    "demi",
+    "hera",
+    "atlas",
     "popped out",
 )
 
@@ -383,10 +407,6 @@ def _is_desk_chrome_heuristic(
     if title in DESK_CHROME_TITLES and (init_title in DESK_CHROME_TITLES or not init_title):
         return True
 
-    if isinstance(client, Mapping):
-        if client.get("floating") and 0 < w <= 460 and 0 < h <= 560:
-            return True
-
     return False
 
 
@@ -568,6 +588,25 @@ def classify_window(
 
     # 8. DEFAULT-UNIVERSAL LAW: every unknown / brand-new window is a first-class app
     return _result("app")
+
+
+def is_manageable_app(
+    client: Optional[Mapping[str, Any]],
+    *,
+    home: Optional[Path | str] = None,
+    ext_roles: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    cls_override: str = "",
+    title_override: str = "",
+) -> bool:
+    """Return True iff `client` is a manageable user app window under the universal WM rule."""
+    info = classify_window(
+        client,
+        home=home,
+        ext_roles=ext_roles,
+        cls_override=cls_override,
+        title_override=title_override,
+    )
+    return bool(info.get("manageable"))
 
 
 # ── Minimized Home & Layout Mode Persistence ────────────────────────────────

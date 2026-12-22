@@ -593,3 +593,174 @@ def test_five_core_daemons_use_awnix_wm_and_honor_extension_roles(tmp_path: Path
     addrs = [w["address"] for w in wins]
     assert "0xh1" not in addrs
     assert "0xa1" in addrs and "0xu1" in addrs
+
+
+# ── Universal Desk App & Live AitherShell Terminal Regression Guards ─────────
+
+LIVE_AITHERSHELL_TERMINAL_CLIENT: Dict[str, Any] = {
+    "address": "0x5572dc283ea0",
+    "mapped": True,
+    "hidden": False,
+    "at": [8, 209],
+    "size": [1904, 754],
+    "workspace": {"id": 3, "name": "3"},
+    "floating": True,
+    "pseudo": False,
+    "monitor": 0,
+    "class": "Desk",
+    "title": "AitherShell — Terminal",
+    "initialClass": "Desk",
+    "initialTitle": "AitherShell",
+    "pid": 5097,
+    "xwayland": True,
+    "pinned": False,
+    "fullscreen": 0,
+    "fullscreenClient": 0,
+    "grouped": [],
+    "tags": [],
+    "swallowing": "0x0",
+    "focusHistoryID": 1,
+}
+
+
+def test_universal_wm_rule_classifies_live_aithershell_desk_apps_and_all_bundled_app_extensions():
+    """ONE universal rule: ALL real Desk Electron apps & bundled app extensions classify as manageable apps."""
+    # 1. Exact live AitherShell Terminal payload (floating AND tiled AND pinched-small)
+    for variant in (
+        LIVE_AITHERSHELL_TERMINAL_CLIENT,
+        {**LIVE_AITHERSHELL_TERMINAL_CLIENT, "floating": False},
+        {**LIVE_AITHERSHELL_TERMINAL_CLIENT, "floating": True, "size": [420, 480], "title": "vim main.py"},
+    ):
+        info = wm.classify_window(variant)
+        assert info["role"] == "app", f"AitherShell must classify as app: {info}"
+        assert info["manageable"] is True
+        assert info["stageable"] is True
+        assert info["minimizable"] is True
+        assert info["closable"] is True
+        assert wm.is_manageable_app(variant) is True
+
+    # 2. All other real Desk Electron user apps (including pinched-small floating windows!)
+    desk_apps = [
+        {"address": "0xd1", "class": "Desk", "initialClass": "Desk", "title": "XREAL AURA — AitherBrowser", "initialTitle": "Feed | LinkedIn — AitherBrowser", "floating": True, "size": [1830, 1056], "xwayland": True},
+        {"address": "0xd2", "class": "Desk", "title": "Aither Boards", "floating": False, "size": [1280, 820], "xwayland": True},
+        {"address": "0xd3", "class": "Desk", "title": "Settings", "floating": True, "size": [440, 500], "xwayland": True},
+        {"address": "0xd4", "class": "Desk", "title": "Explore", "floating": True, "size": [440, 500], "xwayland": True},
+        {"address": "0xd5", "class": "Desk", "title": "Fleet", "floating": False, "size": [1200, 800], "xwayland": True},
+        {"address": "0xd6", "class": "Desk", "title": "Notebooks", "floating": False, "size": [1200, 800], "xwayland": True},
+        {"address": "0xd7", "class": "Desk", "title": "Docs — popped out", "initialTitle": "Docs — popped out", "floating": True, "size": [450, 520], "xwayland": True},
+    ]
+    for app in desk_apps:
+        info = wm.classify_window(app)
+        assert info["role"] == "app" and info["manageable"] is True and info["minimizable"] is True, (
+            f"Desk user app misclassified: {app} -> {info}"
+        )
+        assert wm.is_manageable_app(app) is True
+
+    # 3. Genuine narrow Desk shell chrome overlays remain protected chrome
+    for chrome in (
+        {"address": "0xc1", "class": "Desk", "title": "Needs you", "initialTitle": "Needs you", "floating": True, "size": [285, 25], "xwayland": True},
+        {"address": "0xc2", "class": "Desk", "title": "AitherOS", "initialTitle": "AitherOS", "floating": True, "size": [240, 360], "xwayland": True},
+        {"address": "0xc3", "class": "Desk", "title": "AitherOS Window FX", "initialTitle": "AitherOS Window FX", "floating": True, "size": [1920, 1200], "xwayland": True},
+        {"address": "0xc4", "class": "Desk", "title": "Aither spirit", "floating": True, "size": [220, 260], "xwayland": True},
+    ):
+        info = wm.classify_window(chrome)
+        assert info["role"] == "chrome" and info["manageable"] is False and info["minimizable"] is False
+        assert wm.is_manageable_app(chrome) is False
+
+    # 4. Every bundled extension with role=="app" classifies as manageable app
+    ext_dir = LINUX_DIR / "extensions"
+    bundled = sorted(ext_dir.glob("*.extension.json"))
+    assert len(bundled) >= 20
+    app_ext_count = 0
+    for p in bundled:
+        manifest = json.loads(p.read_text(encoding="utf-8"))
+        if manifest.get("role") == "app" and manifest.get("app_id"):
+            app_ext_count += 1
+            info = wm.classify_window({"address": f"0x{app_ext_count}", "class": manifest["app_id"], "title": manifest.get("name", "")})
+            assert info["role"] == "app" and info["manageable"] is True and info["minimizable"] is True, (
+                f"Bundled app extension {p.name} misclassified: {info}"
+            )
+    assert app_ext_count >= 20
+
+
+def test_layout_mode_fullscreen_isolate_and_toggle_fullscreen_obey_universal_wm_rule_for_terminal(monkeypatch):
+    """Regression guard for the exact live bug where `awnix-layout-mode` IGNORED_CLASSES blanket-skipped `class=='Desk'`."""
+    lm = _load_script("awnix_layout_universal_term_test", "awnix-layout-mode")
+    assert "Desk" not in lm.IGNORED_CLASSES and "desk" not in lm.IGNORED_CLASSES
+
+    other_app = {
+        "address": "0x5572dc412560",
+        "mapped": True,
+        "floating": False,
+        "workspace": {"id": 3, "name": "3"},
+        "class": "antigravity",
+        "title": "Antigravity",
+        "pinned": False,
+        "fullscreen": 0,
+        "fullscreenClient": 0,
+    }
+    term_ws4 = {
+        **LIVE_AITHERSHELL_TERMINAL_CLIENT,
+        "address": "0x5572dc283eb0",
+        "workspace": {"id": 4, "name": "4"},
+    }
+    desk_chrome = {
+        "address": "0x5572dc40ae90",
+        "mapped": True,
+        "floating": True,
+        "workspace": {"id": 3, "name": "3"},
+        "class": "Desk",
+        "title": "Needs you",
+        "initialTitle": "Needs you",
+        "size": [285, 25],
+        "pinned": False,
+        "fullscreen": 0,
+        "fullscreenClient": 0,
+    }
+
+    # 1. Floating AND tiled AitherShell Terminal both fullscreen-isolate cleanly (never noop!)
+    for floating in (True, False):
+        term = {**LIVE_AITHERSHELL_TERMINAL_CLIENT, "floating": floating}
+        # Workspace 4 already holds another Terminal -> must NOT be treated as empty! Next free WS is 5.
+        plan = lm.plan_fullscreen_isolate(term, [term, other_app, term_ws4, desk_chrome], [{"id": 3, "windows": 3}])
+        assert plan["action"] == "fullscreen_isolate", f"Terminal (floating={floating}) was ignored: {plan}"
+        assert plan["moved"] == ["0x5572dc412560"]
+        assert plan["target_ws"] == 5, f"WS 4 holding AitherShell must count as occupied, got target_ws={plan['target_ws']}"
+        assert f"dispatch focuswindow address:{term['address']}" in plan["cmds"]
+        assert "dispatch fullscreen 1" in plan["cmds"]
+        if floating:
+            assert f"dispatch settiled address:{term['address']}" in plan["cmds"]
+        else:
+            assert not any("settiled" in c for c in plan["cmds"])
+
+    # 2. Desk chrome overlay (`Needs you`) is STILL refused by fullscreen-isolate
+    assert lm.plan_fullscreen_isolate(desk_chrome, [desk_chrome], [{"id": 3, "windows": 1}])["action"] == "noop"
+
+    # 3. apply_toggle_fullscreen (Super+F / F11) also works on AitherShell Terminal
+    batches: List[List[str]] = []
+    monkeypatch.setattr(lm, "hypr_json", lambda args: (
+        dict(LIVE_AITHERSHELL_TERMINAL_CLIENT) if args == ["activewindow"] else
+        {"id": 3, "name": "3"} if args == ["activeworkspace"] else
+        [dict(LIVE_AITHERSHELL_TERMINAL_CLIENT)] if args == ["clients"] else []
+    ))
+    monkeypatch.setattr(lm, "hypr_batch", lambda cmds: batches.append(list(cmds)))
+    monkeypatch.setattr(lm, "_touch_self", lambda: None)
+    monkeypatch.setattr(lm, "_osd", lambda *_a: None)
+    res_toggle = lm.apply_toggle_fullscreen()
+    assert res_toggle["action"] == "enter_fullscreen"
+    assert res_toggle["targets"] == ["0x5572dc283ea0"]
+    assert any("dispatch fullscreenstate 2 2" in c for b in batches for c in b)
+
+    # 4. apply_exit_fullscreen must not crash on `_work_area()` call when exiting fullscreen
+    fs_term = {**LIVE_AITHERSHELL_TERMINAL_CLIENT, "fullscreen": 1}
+    batches.clear()
+    monkeypatch.setattr(lm, "hypr_json", lambda args: (
+        dict(fs_term) if args == ["activewindow"] else
+        {"id": 3, "name": "3"} if args == ["activeworkspace"] else
+        [dict(LIVE_AITHERSHELL_TERMINAL_CLIENT)] if args == ["clients"] else
+        [{"focused": True, "width": 2560, "height": 1600, "scale": 1.33, "reserved": [0, 32, 0, 0]}] if args == ["monitors"] else []
+    ))
+    monkeypatch.setattr(lm.time, "sleep", lambda _s: None)
+    res_exit = lm.apply_exit_fullscreen()
+    assert res_exit["action"] == "exit_fullscreen"
+    assert res_exit["targets"] == ["0x5572dc283ea0"]

@@ -299,7 +299,12 @@ def _poll_active_window_into_spine() -> None:
         return
     cls_name = str(aw.get("class") or "")
     title = str(aw.get("title") or "")
-    if not cls_name or cls_name.lower() in ("desk", "chrome-app.aitherium.com__embed_taskbar-default"):
+    if not cls_name:
+        return
+    if _awnix_wm is not None:
+        if not bool(_awnix_wm.classify_window(aw).get("manageable", True)):
+            return
+    elif cls_name.lower() == "chrome-app.aitherium.com__embed_taskbar-default":
         return
     dom = _detect_domain(cls_name, title)
     with SPINE.lock:

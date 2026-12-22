@@ -207,23 +207,55 @@ except Exception:
         return False
 
 
-def _is_pinch_ignored_client(c: dict[str, Any] | None) -> bool:
+def _classify_client(c: dict[str, Any] | None) -> dict[str, Any]:
+    """Single universal window classifier delegating strictly to `awnix_wm.classify_window`."""
     if not isinstance(c, dict):
-        return True
+        return {"role": "chrome", "manageable": False, "stageable": False, "minimizable": False, "closable": False, "extension_id": None}
     if _awnix_wm is not None:
-        return not bool(_awnix_wm.classify_window(c).get("manageable", True))
+        return _awnix_wm.classify_window(c)
     cls = str(c.get("class") or "")
     low_cls = cls.lower()
-    if low_cls == "desk":
-        return _is_desk_chrome_window(c)
-    if cls in PINCH_IGNORED_CLASSES or cls.startswith("com.aitherium.awnix.osd"):
+    if c.get("pinned"):
+        return {"role": "hud", "manageable": False, "stageable": False, "minimizable": False, "closable": True, "extension_id": None}
+    if low_cls == "desk" and _is_desk_chrome_window(c):
+        return {"role": "chrome", "manageable": False, "stageable": False, "minimizable": False, "closable": False, "extension_id": None}
+    if (
+        cls in PINCH_IGNORED_CLASSES
+        or cls.startswith("com.aitherium.awnix.osd")
+        or "__embed_taskbar" in low_cls
+        or "__copilot_sidepanel" in low_cls
+        or (low_cls.startswith("chrome-") and str(c.get("title") or "").strip().lower() in ("aither taskbar", "aither taskbar · open"))
+    ):
+        return {"role": "chrome", "manageable": False, "stageable": False, "minimizable": False, "closable": False, "extension_id": None}
+    return {"role": "app", "manageable": True, "stageable": True, "minimizable": True, "closable": True, "extension_id": None}
+
+
+def _is_special_client(c: dict[str, Any] | None) -> bool:
+    if not isinstance(c, dict):
+        return False
+    if _awnix_wm is not None:
+        return bool(_awnix_wm.is_special_workspace(c))
+    ws = c.get("workspace") or {}
+    name = str(ws.get("name") or "").strip()
+    if name.startswith("special:"):
         return True
-    if "__embed_taskbar" in low_cls or "__copilot_sidepanel" in low_cls:
-        return True
-    title_low = str(c.get("title") or "").strip().lower()
-    if low_cls.startswith("chrome-") and title_low in ("aither taskbar", "aither taskbar · open"):
-        return True
-    return False
+    try:
+        return int(ws.get("id") or 0) < 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _is_pinch_ignored_client(c: dict[str, Any] | None) -> bool:
+    return not bool(_classify_client(c).get("manageable", False))
+
+
+def _is_minimizable_client(c: dict[str, Any] | None) -> bool:
+    return bool(_classify_client(c).get("minimizable", False))
+
+
+def _is_closable_client(c: dict[str, Any] | None) -> bool:
+    info = _classify_client(c)
+    return bool(info.get("manageable", False)) and bool(info.get("closable", False))
 
 _CFG_CACHE: dict[str, Any] = dict(DEFAULT_CONFIG)
 _CFG_MTIME: float = -1.0
@@ -789,7 +821,7 @@ def _resolve_active_user_window(*, prefer_cursor: bool = True) -> dict[str, Any]
             return hovered
     aw = _hypr_json(["activewindow"]) or {}
     addr = str(aw.get("address") or "")
-    if addr and not _is_pinch_ignored_client(aw) and not aw.get("pinned"):
+    if addr and not _is_special_client(aw) and not _is_pinch_ignored_client(aw):
         return aw
     cands = [
         c for c in clients
@@ -1272,11 +1304,10 @@ class SwipeDownMinimizer:
             self.engaged = True
             return True
         win = _resolve_active_user_window()
-        if not win or not win.get("address"):
+        if not win or not win.get("address") or not _is_minimizable_client(win):
             self.rejected = True
             return False
-        ws_name = str((win.get("workspace") or {}).get("name") or "")
-        if ws_name.startswith("special:"):
+        if _is_special_client(win):
             self.rejected = True
             return False
         if _is_win_fullscreen(win):
@@ -2538,6 +2569,8 @@ class TwoFingerHoldDragger:
 # ---------------------------------------------------------------------------
 
 def _is_portal_window(c: dict[str, Any]) -> bool:
+    if _awnix_wm is not None:
+        return _classify_client(c).get("role") == "modal"
     cls = str(c.get("class") or "").lower()
     return (
         "xdg-desktop-portal" in cls
@@ -2547,7 +2580,7 @@ def _is_portal_window(c: dict[str, Any]) -> bool:
 
 
 def _is_cycleable_user_window(c: dict[str, Any], ws_id: int) -> bool:
-    if not isinstance(c, dict) or not c.get("mapped", True) or c.get("pinned"):
+    if not isinstance(c, dict) or not c.get("mapped", True):
         return False
     if int((c.get("workspace") or {}).get("id") or 0) != ws_id:
         return False
@@ -2887,7 +2920,7 @@ def _close_target_user_window(target: dict[str, Any] | None = None, *, ws_before
         print(f"[gesture] close_target skip reason=no_user_window ws_before={ws_before}", flush=True)
         _osd("✕ No app to close")
         return False
-    if _is_pinch_ignored_client(win) or win.get("pinned"):
+    if not _is_closable_client(win):
         print(
             f"[gesture] close_target skip reason=protected_chrome addr={win.get('address')!r} cls={win.get('class')!r}",
             flush=True,
@@ -3071,15 +3104,20 @@ def trigger_swipe(
             if up_mode == "maximize":
                 aw = _resolve_active_user_window()
                 if aw:
+                    addr = str(aw.get("address") or "").strip()
                     if _is_win_fullscreen(aw):
                         hypr_dispatch("exec", f"{_bin('awnix-layout-mode')} exit-fullscreen")
+                    elif addr:
+                        _hypr_batch([f"dispatch focuswindow address:{addr}", "dispatch fullscreen 1"])
                     else:
                         hypr_dispatch("fullscreen", "1")
                     return
             # Default: fullscreen-isolate (push other windows to next free desktop & fullscreen active)
             aw = _resolve_active_user_window()
             if aw:
-                hypr_dispatch("exec", f"{_bin('awnix-layout-mode')} fullscreen-isolate")
+                addr = str(aw.get("address") or "").strip()
+                cmd = f"{_bin('awnix-layout-mode')} fullscreen-isolate {addr}".strip()
+                hypr_dispatch("exec", cmd)
                 return
             if has_docked:
                 hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} recall-all")
@@ -3116,7 +3154,7 @@ def trigger_swipe(
                 hypr_dispatch("togglespecialworkspace", ws_name.split(":", 1)[1])
                 _osd("↓ Dismissed Overlay")
                 return
-            if not addr or _is_pinch_ignored_client(aw):
+            if not addr or _is_pinch_ignored_client(aw) or not _is_minimizable_client(aw):
                 return
             if addr != str(cur_aw.get("address") or ""):
                 hypr_dispatch("focuswindow", f"address:{addr}")
