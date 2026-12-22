@@ -930,3 +930,237 @@ def test_fleet_checkin_restarts_uprize_desktop_only_when_active_and_web_changed(
     assert rec5["uprizeos_web"]["status"] == "offline"
     assert "awnix-uprize-desktop.service" not in restarted_units
     assert (fake_home / ".local" / "share" / "awnix" / "uprizeos-web" / "index.html").read_bytes() == b"<html>v3</html>"
+
+
+def test_uprize_desktop_selects_chromium_webgl_when_webkit_missing_and_honors_native_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Regression: absent WebKitGTK 6.0 on bootc must select Chromium WebGL2, NEVER 2D Cairo wireframe."""
+    ud = _load("awnix_uprize_no_webkit_webgl_test", "awnix-uprize-desktop")
+
+    # 1. Pure renderer selection matrix
+    assert ud.select_desktop_renderer(
+        native_fallback=False,
+        webkit_available=False,
+        gtk_available=True,
+        chromium_bin="/usr/bin/chromium-browser",
+        target_mode="local",
+        target_url="http://127.0.0.1:47940/",
+    ) == "chromium-webgl"
+
+    # Remote Pages fallback URL also uses Chromium WebGL when local bundle is missing
+    assert ud.select_desktop_renderer(
+        native_fallback=False,
+        webkit_available=False,
+        gtk_available=True,
+        chromium_bin="/usr/bin/chromium-browser",
+        target_mode="pages",
+        target_url="https://uprize.aitherium.com/",
+    ) == "chromium-webgl"
+
+    # Explicit --native-fallback still selects native-cairo
+    assert ud.select_desktop_renderer(
+        native_fallback=True,
+        webkit_available=False,
+        gtk_available=True,
+        chromium_bin="/usr/bin/chromium-browser",
+        target_mode="local",
+        target_url="http://127.0.0.1:47940/",
+    ) == "native-cairo"
+
+    # WebKit takes priority when installed
+    assert ud.select_desktop_renderer(
+        native_fallback=False,
+        webkit_available=True,
+        gtk_available=True,
+        chromium_bin="/usr/bin/chromium-browser",
+        target_mode="local",
+        target_url="http://127.0.0.1:47940/",
+    ) == "webkit"
+
+    # Only falls back to Cairo if NEITHER WebKit nor Chromium exists
+    assert ud.select_desktop_renderer(
+        native_fallback=False,
+        webkit_available=False,
+        gtk_available=True,
+        chromium_bin="",
+        target_mode="local",
+        target_url="http://127.0.0.1:47940/",
+    ) == "native-cairo"
+
+    # 2. Chromium WebGL2 flags & embed CSS/bridge injection contract
+    argv = ud.build_chromium_webgl_argv(
+        "/usr/lib64/chromium-browser/chromium-browser",
+        49123,
+        tmp_path / "profile",
+        width=1920,
+        height=1200,
+    )
+    assert "--headless=new" in argv
+    assert "--enable-webgl" in argv
+    assert "--ignore-gpu-blocklist" in argv
+    assert "--use-gl=angle" in argv
+    assert "--use-angle=gl-egl" in argv
+    assert "--ozone-platform=headless" in argv
+    assert "--remote-debugging-port=49123" in argv
+
+    inject_js = ud.build_chromium_embed_inject_js(keep_web_bars=False)
+    assert "window.uprizeNative" in inject_js
+    assert "__uprizeCdpBridge" in inject_js
+    assert "header[data-os-hit]" in inject_js
+    assert "footer[data-os-hit]" in inject_js
+    assert "display: none" in inject_js
+
+    # 3. End-to-end main() dispatch when WebKit is None and Chromium is present
+    web_dir = tmp_path / "uprizeos-web"
+    web_dir.mkdir(parents=True)
+    (web_dir / "index.html").write_text("<html><body>UprizeOS 3D</body></html>", encoding="utf-8")
+
+    chosen: List[tuple] = []
+
+    class _FakeChromiumApp:
+        def __init__(self, args, *, chromium_bin, local_url="", runtime_info=None):
+            self._need_native_fallback = False
+            chosen.append(("chromium-webgl", chromium_bin, str(args.url), local_url))
+            if runtime_info is not None:
+                runtime_info.update({"renderer": "chromium-webgl-layershell", "webgl": True})
+
+        def run(self, _argv):
+            return 0
+
+    class _FakeNativeApp:
+        def __init__(self, args, *, runtime_info=None):
+            chosen.append(("native-cairo", str(args.url)))
+            if runtime_info is not None:
+                runtime_info.update({"renderer": "native-cairo", "webgl": False})
+
+        def run(self, _argv):
+            return 0
+
+    monkeypatch.setattr(ud, "_GTK_AVAILABLE", True)
+    monkeypatch.setattr(ud, "_WEBKIT_AVAILABLE", False)
+    monkeypatch.setattr(ud, "WebKit", None)
+    monkeypatch.setattr(ud, "resolve_chromium_binary", lambda explicit="": "/usr/bin/chromium-browser")
+    monkeypatch.setattr(ud, "UprizeChromiumWebGLApp", _FakeChromiumApp, raising=False)
+    monkeypatch.setattr(ud, "UprizeNativeSpatialApp", _FakeNativeApp, raising=False)
+
+    # Default launch with WebKit=None -> MUST pick chromium-webgl (NOT native-cairo)
+    rc_webgl = ud.main(["--web-dir", str(web_dir), "--port", "0"])
+    assert rc_webgl == 0
+    assert len(chosen) == 1
+    assert chosen[0][0] == "chromium-webgl"
+    assert chosen[0][1] == "/usr/bin/chromium-browser"
+    assert chosen[0][2].startswith("http://127.0.0.1:")
+
+    # Explicit --native-fallback -> MUST still work and select native-cairo
+    chosen.clear()
+    rc_fb = ud.main(["--web-dir", str(web_dir), "--port", "0", "--native-fallback"])
+    assert rc_fb == 0
+    assert len(chosen) == 1
+    assert chosen[0][0] == "native-cairo"
+
+
+def test_uprize_desktop_cairo_cpu_calm_occlusion_health_and_loopback_ws(tmp_path: Path):
+    """Verify Cairo fallback CPU throttle, occlusion detection, /health renderer metadata, and stdlib WS."""
+    import base64
+    import hashlib
+    import struct
+
+    ud = _load("awnix_uprize_perf_ws_test", "awnix-uprize-desktop")
+
+    # 1. Cairo fallback timer is calm (>= 200ms) and caches static background surface
+    assert ud.NATIVE_CAIRO_ANIM_INTERVAL_MS >= 200
+    src = (LINUX_DIR / "awnix-uprize-desktop").read_text(encoding="utf-8")
+    assert "_bg_cache_surface" in src
+    assert "GLib.timeout_add(45," not in src
+
+    # 2. Occlusion detection (pauses background rendering when a large/fullscreen app covers desktop)
+    assert ud.is_desktop_occluded(
+        clients=[{"mapped": True, "workspace": {"id": 1}, "class": "antigravity", "title": "IDE", "size": [1890, 1090]}],
+        active_ws=1,
+        monitor_size=(1920, 1200),
+    ) is True
+    assert ud.is_desktop_occluded(
+        clients=[{"mapped": True, "workspace": {"id": 1}, "class": "antigravity", "title": "IDE", "size": [1890, 1090]}],
+        active_ws=2,
+        monitor_size=(1920, 1200),
+    ) is False
+    assert ud.is_desktop_occluded(
+        clients=[{"mapped": True, "workspace": {"id": 3}, "class": "Desk", "title": "AitherShell — Terminal", "size": [1200, 700]}],
+        active_ws=3,
+        monitor_size=(1920, 1200),
+    ) is False
+
+    # 3. /health exposes renderer & webgl status while preserving legacy keys
+    runtime_info = {"renderer": "chromium-webgl-layershell", "webgl": True, "webgl_renderer": "ANGLE (AMD Radeon 890M)"}
+    srv = ud.UprizeLocalWebServer(web_dir=None, port=0, runtime_info=runtime_info)
+    base = srv.start()
+    try:
+        with urllib.request.urlopen(base + "health", timeout=2.0) as r:
+            h = json.loads(r.read().decode("utf-8"))
+        assert h["ok"] is True
+        assert h["service"] == "awnix-uprize-desktop"
+        assert h["renderer"] == "chromium-webgl-layershell"
+        assert h["webgl"] is True
+    finally:
+        srv.stop()
+
+    # 4. Pure-stdlib _LoopbackWebSocket rejects non-loopback hosts and exchanges large frames cleanly
+    with pytest.raises(ValueError):
+        ud._LoopbackWebSocket("ws://evil.example.com:9222/devtools/page/1")
+
+    ws_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    ws_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    ws_srv.bind(("127.0.0.1", 0))
+    ws_port = ws_srv.getsockname()[1]
+    ws_srv.listen(1)
+    big_reply = "A" * 70000  # forces 64-bit RFC 6455 extended payload length
+
+    def _serve_ws():
+        conn, _ = ws_srv.accept()
+        try:
+            req = b""
+            while b"\r\n\r\n" not in req:
+                req += conn.recv(4096)
+            key = ""
+            for line in req.decode("latin1").split("\r\n"):
+                if line.lower().startswith("sec-websocket-key:"):
+                    key = line.split(":", 1)[1].strip()
+            acc = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+            conn.sendall(
+                f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n".encode()
+            )
+            # Read 1 masked client frame
+            h2 = conn.recv(2)
+            plen = h2[1] & 0x7F
+            mask = conn.recv(4)
+            data = conn.recv(plen)
+            decoded = bytes(b ^ mask[i & 3] for i, b in enumerate(data)).decode("utf-8")
+            assert decoded == "ping-uprize"
+            # Send 64-bit extended text frame back
+            raw = big_reply.encode("utf-8")
+            conn.sendall(bytes([0x81, 127]) + struct.pack("!Q", len(raw)) + raw)
+        finally:
+            conn.close()
+
+    t = threading.Thread(target=_serve_ws, daemon=True)
+    t.start()
+    try:
+        client = ud._LoopbackWebSocket(f"ws://127.0.0.1:{ws_port}/devtools/page/test", timeout=3.0)
+        try:
+            client.send_text("ping-uprize")
+            got = client.recv_text(timeout=3.0)
+            assert got == big_reply
+        finally:
+            client.close()
+    finally:
+        t.join(timeout=2.0)
+        ws_srv.close()
+
+    # 5. Dedicated Hyprland backdrop rule file is present and LF-clean
+    backdrop_conf = LINUX_DIR / "hypr-conf.d" / "91-uprize-backdrop.conf"
+    assert backdrop_conf.is_file()
+    raw_conf = backdrop_conf.read_bytes()
+    assert b"\r\n" not in raw_conf
+    assert "layerrule = noanim, ^awnix-uprize-desktop$" in raw_conf.decode("utf-8")
+
