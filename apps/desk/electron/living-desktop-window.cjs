@@ -1150,31 +1150,34 @@ function pushHostThread(threadId) {
 }
 
 // ── The AitherDesktop APP window ────────────────────────────────────────────────────
-// Owner, 2026-09-08: "one is an overlay that goes on top of the OS/browser, the
-// other is a fully AitherDesktop app ... the same AitherDesktop on aitherium.com".
-// The overlay above is the first. This is the second: a REAL framed, opaque,
-// maximisable window on the same aitherium.com desktop, shell `aither-desktop`
-// ("Desktop Anywhere" — Veil `shell-registry.tsx`, `@aitheros/desktop-core`
-// DesktopShell), reached by `?shell=` because `/desktop` is auth-gated in prod.
-// Same session partition as the overlay, so signing in once signs in both; same
-// navigation fence, so the window stays inside the aitherium family.
-const DESKTOP_APP_SHELL = "aither-desktop";
+// Shell Reconciliation Phase 1 (2026-12-21): NEVER force legacy `?shell=aither-desktop`
+// (which booted broken DesktopTerminal `Failed to fetch` + fake FileManagerPro inside
+// a real OS). Load the canonical Living OS / App Hub with `?host=awnix|desk` so
+// duplicate taskbars step aside and Terminal/Files delegate to the native host.
+const DESKTOP_APP_SHELL = "";
 let appWin = null;
 
-/** "" in a tenant workspace (the tenant's stamped shell), else Desktop Anywhere. */
+function nativeHostId() {
+  if (process.platform === "linux" && (process.env.HYPRLAND_INSTANCE_SIGNATURE || process.env.AWNIX_HOST === "1")) {
+    return "awnix";
+  }
+  return "desk";
+}
+
+/** "" on reconciled apex/tenant shells (no legacy ?shell=aither-desktop override). */
 function desktopAppShell() {
   return deskTenant.appWindowShell(TENANT, BASE_URL, DESKTOP_APP_SHELL);
 }
 
-// `app` opens one window on arrival: both desktop shells read `?app=<id>` once.
+// `app` opens one window on arrival; `?host=awnix|desk` tells Veil a local host owns OS chrome.
 function desktopAppUrl(app = "") {
   try {
     const url = new URL(BASE_URL);
     url.searchParams.delete("mode");
-    // A tenant workspace keeps its own shell (desk-tenant appWindowShell says why).
     const shellForApp = desktopAppShell();
     if (shellForApp) url.searchParams.set("shell", shellForApp);
     else url.searchParams.delete("shell");
+    if (!url.searchParams.get("host")) url.searchParams.set("host", nativeHostId());
     if (app) url.searchParams.set("app", app);
     return url.href;
   } catch {
@@ -1196,7 +1199,12 @@ function showDesktopApp({ app = "" } = {}) {
     return appWin;
   }
   ensureLocalGpuCors();
-  const { workArea } = screen.getPrimaryDisplay();
+  const { workArea, size, scaleFactor } = screen.getPrimaryDisplay();
+  const termWinMod = require("./terminal-window.cjs");
+  const appZoom = typeof termWinMod.defaultTerminalZoom === "function"
+    ? termWinMod.defaultTerminalZoom({ platform: process.platform, displayWidth: (size && size.width) || 0, scaleFactor: scaleFactor || 1 })
+    : 1.0;
+  const hostMode = nativeHostId();
   appWin = new BrowserWindow({
     width: Math.min(1440, workArea.width - 80),
     height: Math.min(900, workArea.height - 80),
@@ -1206,14 +1214,30 @@ function showDesktopApp({ app = "" } = {}) {
     frame: true,
     autoHideMenuBar: true,
     backgroundColor: "#0b0d12",
-    title: deskTenant.decorateTitle("AitherDesktop", TENANT),
+    title: deskTenant.decorateTitle("AitherOS Hub", TENANT),
     webPreferences: {
       partition: PARTITION,
       preload: path.join(__dirname, "living-desktop-preload.cjs"),
       sandbox: true,
       contextIsolation: true,
       nodeIntegration: false,
+      zoomFactor: appZoom,
     },
+  });
+  appWin.webContents.on("dom-ready", () => {
+    if (!appWin || appWin.isDestroyed()) return;
+    try { appWin.webContents.setZoomFactor(appZoom); } catch { /* ignore */ }
+    // Stamp data-host="desk" (and sessionStorage) pre-hydration so Veil immediately drops
+    // duplicate web taskbars & marketing chrome even before awnix-specific Veil builds deploy.
+    appWin.webContents
+      .executeJavaScript(
+        `try{document.documentElement.setAttribute('data-host',${JSON.stringify(hostMode)});` +
+          `sessionStorage.setItem('aither-host',${JSON.stringify(hostMode)});}catch(e){};true;`,
+      )
+      .catch(() => {});
+    appWin.webContents
+      .insertCSS("[data-os-dock],[data-site-nav],[data-site-footer],[data-chrome='ticker']{display:none !important;}:root{--os-dock-h:0px !important;}")
+      .catch(() => {});
   });
   appWin.webContents.setWindowOpenHandler(({ url }) => {
     if (isAitheriumFamily(url)) return chatPopout.openHandlerAnswer(url, popoutBase());

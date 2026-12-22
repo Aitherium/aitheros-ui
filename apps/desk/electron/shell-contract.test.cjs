@@ -1,0 +1,93 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const http = require("node:http");
+const path = require("node:path");
+
+const REPO_ROOT = path.resolve(__dirname, "..", "..", "..");
+const CONTRACT_PATH = path.join(REPO_ROOT, "packages", "shell-contract", "shell-contract.json");
+const { createBridgeServer } = require("./bridge-server.cjs");
+
+function requestServer(address, { path: reqPath, method = "GET", headers = {}, body = null }) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: address.address, port: address.port, path: reqPath, method, headers }, (res) => {
+      let data = "";
+      res.on("data", (chunk) => { data += chunk; });
+      res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: data }));
+    });
+    req.on("error", reject);
+    if (body != null) req.write(body);
+    req.end();
+  });
+}
+
+test("shell-contract.json is valid and aligns main.cjs, living-desktop-window.cjs, and retired unified fork", () => {
+  const contract = JSON.parse(fs.readFileSync(CONTRACT_PATH, "utf8"));
+  assert.equal(contract.version, "1.0.0");
+  assert.equal(contract.layers.shell.canonical_electron_entry, "apps/desk/electron/main.cjs");
+  assert.equal(contract.layers.shell.primary_bridge_port, 47931);
+  assert.equal(contract.layers.runtime.awsh_port, 8362);
+  assert.deepEqual(contract.native_desktop_hosts, ["desk", "awnix"]);
+
+  // Duplicate unified fork must stay retired (single canonical Electron entrypoint)
+  assert.equal(fs.existsSync(path.join(REPO_ROOT, "apps/desk/electron/unified/unified-main.cjs")), false);
+  assert.equal(fs.existsSync(path.join(REPO_ROOT, "apps/desk/src/unified/UnifiedApp.tsx")), false);
+
+  // living-desktop-window.cjs must NOT force legacy ?shell=aither-desktop (which booted broken /desktop Terminal)
+  const ldSrc = fs.readFileSync(path.join(__dirname, "living-desktop-window.cjs"), "utf8");
+  assert.match(ldSrc, /const DESKTOP_APP_SHELL = "";/);
+  assert.match(ldSrc, /url\.searchParams\.set\("host", nativeHostId\(\)\)/);
+});
+
+test("bridge-server /terminal/open and /cmd honor first-party *.aitherium.com origins with PNA and reject evil origins", async (context) => {
+  const calls = [];
+  const bridge = createBridgeServer({
+    port: 0,
+    onEvent: () => {},
+    bridgeToken: "t",
+    terminalHandler: (opts) => { calls.push(["terminal", opts]); return { ok: true, windowId: 1 }; },
+    cmdHandler: (req) => { calls.push(["cmd", req]); return { ok: true, action: req.action || req.cmd }; },
+  });
+  const address = await bridge.listen();
+  context.after(() => bridge.close());
+
+  // First-party app.aitherium.com preflight + POST /terminal/open succeeds with PNA header
+  const pre = await requestServer(address, {
+    path: "/terminal/open",
+    method: "OPTIONS",
+    headers: { origin: "https://app.aitherium.com" },
+  });
+  assert.equal(pre.status, 204);
+  assert.equal(pre.headers["access-control-allow-origin"], "https://app.aitherium.com");
+  assert.equal(pre.headers["access-control-allow-private-network"], "true");
+
+  const openTerm = await requestServer(address, {
+    path: "/terminal/open",
+    method: "POST",
+    headers: { origin: "https://aitherium.com", "content-type": "application/json" },
+    body: JSON.stringify({ harness: "awsh", cwd: "/tmp" }),
+  });
+  assert.equal(openTerm.status, 200);
+  assert.equal(JSON.parse(openTerm.body).ok, true);
+
+  const openFiles = await requestServer(address, {
+    path: "/cmd",
+    method: "POST",
+    headers: { origin: "https://app.aitherium.com", "content-type": "application/json" },
+    body: JSON.stringify({ action: "files", cmd: "files" }),
+  });
+  assert.equal(openFiles.status, 200);
+  assert.equal(JSON.parse(openFiles.body).action, "files");
+
+  // Untrusted origin stays 403 fail-closed
+  const evil = await requestServer(address, {
+    path: "/cmd",
+    method: "POST",
+    headers: { origin: "https://evil.example", "content-type": "application/json" },
+    body: JSON.stringify({ action: "files" }),
+  });
+  assert.equal(evil.status, 403);
+  assert.equal(calls.length, 2);
+});

@@ -1,0 +1,102 @@
+{
+  "$schema": "https://aitherium.com/schemas/shell-contract-v1.json",
+  "version": "1.0.0",
+  "status": "canonical",
+  "layers": {
+    "runtime": {
+      "owner": "AitherOS (awdk / awsh / awzeal / awnode)",
+      "awsh_port": 8362,
+      "mcp_gateway_port": 8182,
+      "awzeal_port": 10000,
+      "responsibilities": [
+        "PTY sessions (terminal, awsh, aither, claude, codex)",
+        "Unified browser + desktop context bus (/context/live)",
+        "Scoped memory (awm), decisions (awdecide), routines (awrise), settings (awsettings)",
+        "Local GPU inference (awzeal) and Aionyn OIDC identity"
+      ]
+    },
+    "shell": {
+      "owner": "aitheros-ui",
+      "canonical_electron_entry": "apps/desk/electron/main.cjs",
+      "retired_forks": [
+        "apps/desk/electron/unified/unified-main.cjs",
+        "apps/desk/src/unified/"
+      ],
+      "primary_bridge_port": 47931,
+      "linux_wm_taskbar_bridge_port": 47935,
+      "linux_wm_supervisor_port": 47936,
+      "responsibilities": [
+        "Cross-platform desktop companion (Windows, macOS, Linux): AitherShell, AitherBrowser, detachable Left/Right Rails, VRM Avatar, Decision Cards, Phone Twin",
+        "Linux awnix compositor adapter: Hyprland tiling, Stage Manager, touchpad gestures, Waybar, monitor reserves"
+      ]
+    },
+    "web": {
+      "owner": "AitherOS/apps/AitherVeil (aitherium.com / app.aitherium.com)",
+      "responsibilities": [
+        "App Hub & solo web apps (/solo?app=*) for all hosts",
+        "Full browser Living OS (/os) ONLY when no local awdesk/awnix host is active",
+        "Zero duplicate taskbar and native delegation for Terminal/Files/Browser when data-host is desk or awnix"
+      ]
+    }
+  },
+  "host_tokens": [
+    "desk",
+    "awnix",
+    "awconnect",
+    "android",
+    "android-os"
+  ],
+  "native_desktop_hosts": [
+    "desk",
+    "awnix"
+  ],
+  "native_delegated_apps": {
+    "terminal": {
+      "primary": "POST http://127.0.0.1:47931/terminal/open",
+      "fallback": "POST http://127.0.0.1:47935/cmd",
+      "cmd": "awsh"
+    },
+    "awsh": {
+      "primary": "POST http://127.0.0.1:47931/terminal/open",
+      "fallback": "POST http://127.0.0.1:47935/cmd",
+      "cmd": "awsh"
+    },
+    "files": {
+      "primary": "POST http://127.0.0.1:47935/cmd",
+      "fallback": "POST http://127.0.0.1:47931/cmd",
+      "cmd": "files"
+    },
+    "browser": {
+      "primary": "POST http://127.0.0.1:47935/cmd",
+      "fallback": "POST http://127.0.0.1:47931/cmd",
+      "cmd": "browser"
+    }
+  },
+  "cmd_verbs": [
+    "artcraft",
+    "browser",
+    "files",
+    "awsh",
+    "terminal",
+    "record",
+    "capture",
+    "gallery",
+    "radial",
+    "palette",
+    "user-hub",
+    "hud",
+    "copilot",
+    "chat",
+    "settings",
+    "open-url",
+    "toggle-left",
+    "toggle-right"
+  ],
+  "trusted_first_party_origins": [
+    "https://aitherium.com",
+    "https://app.aitherium.com",
+    "http://127.0.0.1:9446",
+    "http://localhost:9446",
+    "http://127.0.0.1:3000"
+  ]
+}
