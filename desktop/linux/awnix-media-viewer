@@ -3982,7 +3982,7 @@ class MediaViewerServer:
                 route = parsed.path
                 qs = urllib.parse.parse_qs(parsed.query)
 
-                if route in ("/", "/index.html"):
+                if route in ("/", "/index.html", "/capture-studio"):
                     self._send_bytes(
                         HTTPStatus.OK,
                         "text/html; charset=utf-8",
@@ -4720,9 +4720,10 @@ def _run_chromium_app_window(chrome_bin: str, local_url: str, server: MediaViewe
         return True
 
     server.on_window_action = _handle_win_action
+    studio_url = f"{local_url.rstrip('/')}/capture-studio"
     cmd = [
         chrome_bin,
-        f"--app={local_url}",
+        f"--app={studio_url}",
         f"--class={APP_ID}",
         f"--user-data-dir={prof_dir}",
         "--window-size=1340,860",

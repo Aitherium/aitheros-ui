@@ -1471,11 +1471,13 @@ def _matches_window_needle(c: Dict[str, Any], needle: str) -> bool:
     if needle in ("chromium-browser", "chromium", "google-chrome"):
         return cls in ("chromium-browser", "chromium", "google-chrome")
     if needle == "command center":
-        if cls in ("chrome-127.0.0.1__-default", "awnix-app-127-0-0-1-9446"):
-            return True
-        if any(sub in cls for sub in ("__chat", "__copilot", "__decisions", "__brain", "__calendar", "__tasks")):
+        if any(sub in title for sub in ("capture studio", "media viewer", "aitherchat")):
             return False
-        if "aitherchat" in title:
+        if cls == "awnix-app-127-0-0-1-9446":
+            return True
+        if cls == "chrome-127.0.0.1__-default" and ("command center" in title or "mission control" in title or "aitheros" in title):
+            return True
+        if any(sub in cls for sub in ("__chat", "__copilot", "__decisions", "__brain", "__calendar", "__tasks", "__capture-studio")):
             return False
         return ("command center" in title or "mission control" in title) and ("127.0.0.1" in cls or "awnix-app" in cls or not cls.startswith("chrome-"))
     return needle in hay
@@ -1571,13 +1573,15 @@ def _focus_window_respecting_stage(
         return True
 
     cmds: List[str] = []
+    pre_move_cmds: List[str] = []
     target_ws = active_ws
-    if ws_name.startswith("special:"):
+    was_in_special = ws_name.startswith("special:")
+    if was_in_special:
         hws = int((_load_minimized_homes().get(_norm_min_addr(addr)) or {}).get("home_ws") or 0)
         dest_ws = hws if (hws > 0 and not move_to_active_ws) else active_ws
-        cmds.append(f"dispatch movetoworkspacesilent {dest_ws},address:{addr}")
+        pre_move_cmds.append(f"dispatch movetoworkspacesilent {dest_ws},address:{addr}")
         if dest_ws != active_ws:
-            cmds.append(f"dispatch workspace {dest_ws}")
+            pre_move_cmds.append(f"dispatch workspace {dest_ws}")
         target_ws = dest_ws
         _release_minimized_home(addr)
     elif switch_to_window_ws and ws_id > 0 and ws_id != active_ws:
@@ -1588,11 +1592,17 @@ def _focus_window_respecting_stage(
     elif ws_id > 0:
         target_ws = ws_id
 
+    if pre_move_cmds:
+        # Two-phase restore out of special:hotbar/minimized BEFORE settiled/focus so Hyprland 0.45+
+        # never misroutes `settiled` onto the wrong workspace!
+        _hyprctl("--batch", ";".join(pre_move_cmds))
+        time.sleep(0.025)
+
     sz = c.get("size") or [999, 999]
     at = c.get("at") or [0, 0]
     is_explicit_tiled = ("floating" in c and not c.get("floating"))
     if _is_tile_layout_mode() and c.get("floating") and not _is_portal_or_modal_client(c) and (
-        retile_in_tile_mode or int(sz[0]) < 680 or int(sz[1]) < 460
+        retile_in_tile_mode or was_in_special or int(sz[0]) < 680 or int(sz[1]) < 460
     ):
         cmds.append(f"dispatch settiled address:{addr}")
     elif _is_tile_layout_mode() and is_explicit_tiled:
@@ -2750,7 +2760,7 @@ def _direct_dock_action(act: str, *, target_addr: str = "") -> Dict[str, Any]:
                 (
                     c for c in _list_hypr_clients()
                     if int((c.get("workspace") or {}).get("id") or 0) == active_ws
-                    and str(c.get("class") or "") not in ignored
+                    and not _is_ignored_shell_client(c)
                     and not c.get("pinned")
                 ),
                 None,
