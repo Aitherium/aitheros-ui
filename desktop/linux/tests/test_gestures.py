@@ -41,6 +41,7 @@ def test_3f_down_minimize_then_3f_up_restores_without_name_error():
         mock.patch.object(mod, "_hypr_json", side_effect=fake_hypr_json),
         mock.patch.object(mod, "hypr_dispatch", side_effect=lambda cmd, arg="": dispatches.append((cmd, arg))),
         mock.patch.object(mod, "STAGE_PID", Path("/nonexistent/stage.pid")),
+        mock.patch.object(mod, "STAGE_SOCK", Path("/nonexistent/stage.sock")),
     ):
         # 1. 3F Swipe Down minimizes active window and records _LAST_MIN_TS (must not NameError!)
         mod.trigger_swipe(3, 0.0, 140.0)
@@ -82,6 +83,7 @@ def test_3f_down_empty_or_ignored_focus_still_minimizes_real_window():
         mock.patch.object(mod, "_hypr_json", side_effect=fake_hypr_json),
         mock.patch.object(mod, "hypr_dispatch", side_effect=lambda cmd, arg="": dispatches.append((cmd, arg))),
         mock.patch.object(mod, "STAGE_PID", Path("/nonexistent/stage.pid")),
+        mock.patch.object(mod, "STAGE_SOCK", Path("/nonexistent/stage.sock")),
     ):
         mod.trigger_swipe(3, 0.0, 160.0)
         assert ("focuswindow", "address:0x222") in dispatches
@@ -482,3 +484,228 @@ def test_swipe_down_closer_live_implode_cancel_handoff_and_zen_taskbar_protectio
     )
     g.trigger_swipe(3, 120.0, 0.0, ws_before=2, super_held_override=True)
     assert ("movetoworkspace", "3,address:0xide") in dispatches
+
+
+def test_3f_up_does_not_get_stolen_by_disabled_hotbar_or_other_ws_minimize(monkeypatch):
+    g = _load_gestures()
+    dispatches: list[tuple[str, str]] = []
+    target_ws2 = {
+        "address": "0xws2app",
+        "class": "Tk",
+        "title": "Utility",
+        "workspace": {"id": 2, "name": "2"},
+        "floating": True,
+        "mapped": True,
+        "pinned": False,
+        "fullscreen": 0,
+        "fullscreenClient": 0,
+        "at": [18, 42],
+        "size": [680, 740],
+    }
+    staged_ws2 = {
+        "address": "0xstaged2",
+        "class": "firefox",
+        "title": "Docs",
+        "workspace": {"id": -97, "name": "special:stage-2"},
+        "floating": True,
+        "mapped": True,
+        "pinned": False,
+    }
+    monkeypatch.setattr(g, "load_config", lambda: dict(g.DEFAULT_CONFIG))
+    monkeypatch.setattr(g, "_scrubber_is_visible", lambda: False)
+    monkeypatch.setattr(g, "_is_mmo_hotbar_enabled", lambda: False)
+    monkeypatch.setattr(g, "_cursor_pos", lambda: (900, 1185))  # bottom 64px while hotbar is OFF
+    monkeypatch.setattr(g, "_resolve_active_user_window", lambda prefer_cursor=True: dict(target_ws2))
+    monkeypatch.setattr(
+        g,
+        "_hypr_json",
+        lambda args: (
+            [{"focused": True, "width": 2560, "height": 1600, "scale": 1.33, "reserved": [0, 32, 0, 0]}]
+            if args == ["monitors"]
+            else (
+                {"id": 2, "name": "2"}
+                if args == ["activeworkspace"]
+                else ([dict(target_ws2), dict(staged_ws2)] if args == ["clients"] else [])
+            )
+        ),
+    )
+    monkeypatch.setattr(g, "hypr_dispatch", lambda cmd, arg="": dispatches.append((cmd, arg)))
+    # Simulate a recent minimize on Desktop 1 — must NOT hijack 3F Up on Desktop 2!
+    g._LAST_MIN_TS = g.time.monotonic()
+    g._LAST_MIN_WS = 1
+    assert g._is_cursor_on_bottom_hotbar(1185) is False
+    g.trigger_swipe(3, 5.0, -90.0, super_held_override=False)
+    assert any(cmd == "exec" and "fullscreen-isolate 0xws2app" in arg for cmd, arg in dispatches), dispatches
+    assert not any("awnix-mmo-hotbar" in arg for _, arg in dispatches), dispatches
+
+
+def test_close_recovery_retries_focused_close_before_restoring_and_respects_modals(monkeypatch):
+    g = _load_gestures()
+    batches: list[list[str]] = []
+    restored: list[str] = []
+    monkeypatch.setattr(g.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(g, "_hypr_batch", lambda cmds: batches.append(list(cmds)))
+
+    # Case 1: Stubborn XWayland window closes on focused closewindow retry (no geometry restore!)
+    stubborn = {
+        "address": "0xstubborn",
+        "class": "com.aitherium.AwnixMediaViewer",
+        "title": "Capture Studio",
+        "workspace": {"id": 1, "name": "1"},
+        "mapped": True,
+    }
+    calls = {"n": 0}
+
+    def _clients_then_gone(args):
+        if args != ["clients"]:
+            return []
+        calls["n"] += 1
+        return [dict(stubborn)] if calls["n"] == 1 else []
+
+    monkeypatch.setattr(g, "_hypr_json", _clients_then_gone)
+
+    class _SyncThread:
+        def __init__(self, target=None, daemon=True):
+            self._target = target
+
+        def start(self):
+            if self._target:
+                self._target()
+
+    monkeypatch.setattr(g.threading, "Thread", _SyncThread)
+    closer = g.SwipeDownCloser()
+    monkeypatch.setattr(closer, "_restore_window", lambda addr, *_a, **_k: restored.append(addr))
+    closer._schedule_still_open_recovery("0xstubborn", (240, 42, 1666, 1146), True, False)
+    assert any("dispatch closewindow address:0xstubborn" in b for b in batches), batches
+    assert not restored, f"Closed window should not restore geometry: {restored}"
+
+    # Case 2: Open modal ("Save unsaved changes?") on same WS -> NO retry close, immediately restores geometry
+    batches.clear()
+    restored.clear()
+    modal = {
+        "address": "0xmodal",
+        "class": "xdg-desktop-portal-gtk",
+        "title": "Confirm",
+        "workspace": {"id": 1, "name": "1"},
+        "mapped": True,
+    }
+    monkeypatch.setattr(g, "_hypr_json", lambda args: [dict(stubborn), dict(modal)] if args == ["clients"] else [])
+    closer._schedule_still_open_recovery("0xstubborn", (240, 42, 1666, 1146), True, False)
+    assert not batches, f"Must not retry close while a modal is open: {batches}"
+    assert restored == ["0xstubborn"]
+
+
+def test_layout_mode_fullscreen_isolate_uses_two_phase_on_floating_and_verifies(monkeypatch):
+    lm_path = GESTURES_PATH.parent / "awnix-layout-mode"
+    loader = importlib.machinery.SourceFileLoader("awnix_layout_isolate_mod", str(lm_path))
+    spec = importlib.util.spec_from_loader("awnix_layout_isolate_mod", loader)
+    assert spec is not None and spec.loader is not None
+    lm = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lm)
+
+    floating_win = {
+        "address": "0xfloat1",
+        "class": "antigravity",
+        "title": "Antigravity",
+        "workspace": {"id": 3, "name": "3"},
+        "floating": True,
+        "mapped": True,
+        "pinned": False,
+        "fullscreen": 0,
+        "fullscreenClient": 0,
+    }
+    batches: list[list[str]] = []
+    client_queries = {"n": 0}
+
+    def _fake_json(cmd):
+        if cmd == ["activewindow"]:
+            return dict(floating_win)
+        if cmd == ["activeworkspace"]:
+            return {"id": 3, "name": "3"}
+        if cmd == ["workspaces"]:
+            return [{"id": 3, "windows": 1}]
+        if cmd == ["clients"]:
+            client_queries["n"] += 1
+            # First read: initial floating state; post-check read: simulate dropped fullscreen so retry fires!
+            return [dict(floating_win)]
+        return []
+
+    monkeypatch.setattr(lm, "hypr_json", _fake_json)
+    monkeypatch.setattr(lm, "hypr_batch", lambda cmds: batches.append(list(cmds)))
+    monkeypatch.setattr(lm, "_touch_self", lambda: None)
+    monkeypatch.setattr(lm, "_osd", lambda *_a, **_k: None)
+    monkeypatch.setattr(lm.time, "sleep", lambda _s: None)
+
+    plan = lm.apply_fullscreen_isolate(target_addr="0xfloat1")
+    assert plan["action"] == "fullscreen_isolate"
+    assert len(batches) == 3, f"Expected Phase1 settiled + Phase2 fullscreenstate + verify retry, got {batches}"
+    assert "dispatch settiled address:0xfloat1" in batches[0]
+    assert not any("fullscreen" in c for c in batches[0]), f"settiled & fullscreen must be split: {batches[0]}"
+    assert "dispatch fullscreenstate 1 0" in batches[1]
+    assert "dispatch fullscreenstate 1 0" in batches[2]
+
+
+def test_stage_park_explicit_addr_targets_own_ws_and_is_idempotent(monkeypatch):
+    st_path = GESTURES_PATH.parent / "awnix-stage"
+    loader = importlib.machinery.SourceFileLoader("awnix_stage_park_mod", str(st_path))
+    spec = importlib.util.spec_from_loader("awnix_stage_park_mod", loader)
+    assert spec is not None and spec.loader is not None
+    st = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(st)
+
+    tk_ws2 = {
+        "address": "0xtk2",
+        "class": "Tk",
+        "title": "Secret",
+        "workspace": {"id": 2, "name": "2"},
+        "floating": True,
+        "mapped": True,
+        "pinned": False,
+        "fullscreen": 0,
+        "fullscreenClient": 0,
+    }
+    hud_ws1 = {
+        "address": "0xhud1",
+        "class": "chrome-127.0.0.1__-Default",
+        "title": "HUD",
+        "workspace": {"id": 1, "name": "1"},
+        "floating": True,
+        "mapped": True,
+        "pinned": False,
+        "fullscreen": 0,
+        "fullscreenClient": 0,
+    }
+    batches: list[list[str]] = []
+    thumbs: list[str] = []
+    monkeypatch.setattr(st, "hypr_batch", lambda cmds: batches.append(list(cmds)))
+    monkeypatch.setattr(st, "capture_window_thumbnail", lambda w: thumbs.append(str(w["address"])))
+    monkeypatch.setattr(st, "_touch_self", lambda: None)
+    monkeypatch.setattr(st, "_save_manifest", lambda _c: None)
+    monkeypatch.setattr(st, "_notify_waybar_strip", lambda: None)
+    monkeypatch.setattr(st, "_osd", lambda *_a, **_k: None)
+    if st._awnix_wm is not None:
+        monkeypatch.setattr(st._awnix_wm, "record_minimized_home", lambda *_a, **_k: None)
+
+    # Active WS already shifted to 1 mid-animation, but explicit addr=0xtk2 lives on WS 2 -> park 0xtk2 into stage-2!
+    monkeypatch.setattr(
+        st,
+        "hypr_json",
+        lambda cmd: {"id": 1, "name": "1"} if cmd == ["activeworkspace"] else [dict(tk_ws2), dict(hud_ws1)],
+    )
+    res = st.park_active_window("0xtk2")
+    assert res["ok"] is True and res["parked"] == "0xtk2" and res["workspace"] == 2
+    assert any("movetoworkspacesilent special:stage-2,address:0xtk2" in c for b in batches for c in b), batches
+    assert not any("0xhud1" in c for b in batches for c in b), "Must NEVER park unrelated WS 1 window"
+    assert not thumbs, "Must NOT screenshot WS 1 when parking a WS 2 window"
+
+    # Second call after 0xtk2 is already in special:stage-2 -> idempotent no-op (never falls back to 0xhud1!)
+    batches.clear()
+    tk_parked = dict(tk_ws2, workspace={"id": -97, "name": "special:stage-2"})
+    monkeypatch.setattr(
+        st,
+        "hypr_json",
+        lambda cmd: {"id": 1, "name": "1"} if cmd == ["activeworkspace"] else [tk_parked, dict(hud_ws1)],
+    )
+    res2 = st.park_active_window("0xtk2")
+    assert res2["ok"] is True and res2.get("already_parked") is True and res2["workspace"] == 2
+    assert not batches, f"Already-parked window must not dispatch or park another app: {batches}"

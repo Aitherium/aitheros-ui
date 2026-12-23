@@ -4721,6 +4721,17 @@ def _run_chromium_app_window(chrome_bin: str, local_url: str, server: MediaViewe
 
     server.on_window_action = _handle_win_action
     studio_url = f"{local_url.rstrip('/')}/capture-studio"
+    child_env = dict(os.environ)
+    wd = child_env.get("WAYLAND_DISPLAY") or ""
+    if not wd and rt.is_dir():
+        for sock in sorted(rt.glob("wayland-*")):
+            if not sock.name.endswith(".lock") and sock.is_socket():
+                wd = sock.name
+                child_env["WAYLAND_DISPLAY"] = wd
+                break
+    use_wayland = bool(wd and (rt / wd).exists())
+    if use_wayland:
+        child_env.setdefault("XDG_SESSION_TYPE", "wayland")
     cmd = [
         chrome_bin,
         f"--app={studio_url}",
@@ -4732,11 +4743,12 @@ def _run_chromium_app_window(chrome_bin: str, local_url: str, server: MediaViewe
         "--no-default-browser-check",
         "--disable-sync",
         "--disable-features=TranslateUI",
-        "--ozone-platform-hint=auto",
+        "--ozone-platform=wayland" if use_wayland else "--ozone-platform-hint=auto",
     ]
     try:
         proc = subprocess.Popen(
             cmd,
+            env=child_env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

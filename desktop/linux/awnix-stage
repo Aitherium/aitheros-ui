@@ -55,6 +55,7 @@ STATE_FILE = Path.home() / ".config/awnix/layout-mode.json"
 STAGE_CFG_FILE = Path.home() / ".config/awnix/stage-manager.json"
 STAGE_MANIFEST_FILE = RUNTIME_DIR / "awnix-stage-state.json"
 STAGE_RING_FILE = RUNTIME_DIR / "awnix-stage-ring.json"
+EXPLICIT_PARKS_FILE = RUNTIME_DIR / "awnix-stage-explicit-parks.json"
 _STAGE_CYCLE_RINGS: Dict[int, List[str]] = {}
 _EXPLICIT_PARK_ADDRS: set[str] = set()
 
@@ -747,7 +748,7 @@ def capture_window_thumbnail(win: Dict[str, Any]) -> Optional[Path]:
             env=_hypr_env(),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=0.75,
+            timeout=0.30,
             check=True,
         )
         if tmp_path.is_file() and tmp_path.stat().st_size > 100:
@@ -1039,6 +1040,58 @@ def _release_stage_homes(addrs: List[str]) -> None:
         pass
 
 
+def _load_explicit_parks() -> set[str]:
+    out: set[str] = set(_EXPLICIT_PARK_ADDRS)
+    if hypr_batch is not _HYPR_BATCH_DEFAULT:
+        return out
+    try:
+        if EXPLICIT_PARKS_FILE.is_file():
+            raw = json.loads(EXPLICIT_PARKS_FILE.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(raw, list):
+                out.update(str(a).strip() for a in raw if str(a or "").strip())
+    except Exception:
+        pass
+    return out
+
+
+def _save_explicit_parks(addrs: set[str]) -> None:
+    if hypr_batch is not _HYPR_BATCH_DEFAULT:
+        return
+    try:
+        EXPLICIT_PARKS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = EXPLICIT_PARKS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(sorted(a for a in addrs if a)), encoding="utf-8")
+        os.replace(tmp, EXPLICIT_PARKS_FILE)
+    except OSError:
+        pass
+
+
+def _add_explicit_park(addr: str) -> None:
+    clean = str(addr or "").strip()
+    if not clean:
+        return
+    _EXPLICIT_PARK_ADDRS.add(clean)
+    merged = _load_explicit_parks()
+    merged.add(clean)
+    _save_explicit_parks(merged)
+
+
+def _discard_explicit_park(addr: str) -> None:
+    clean = str(addr or "").strip()
+    if not clean:
+        return
+    _EXPLICIT_PARK_ADDRS.discard(clean)
+    merged = _load_explicit_parks()
+    if clean in merged:
+        merged.discard(clean)
+        _save_explicit_parks(merged)
+
+
+def _clear_explicit_parks() -> None:
+    _EXPLICIT_PARK_ADDRS.clear()
+    _save_explicit_parks(set())
+
+
 def reconcile_orphaned_stage_workspaces(
     clients: Optional[List[Dict[str, Any]]] = None,
     *,
@@ -1047,9 +1100,9 @@ def reconcile_orphaned_stage_workspaces(
 ) -> List[Tuple[int, str]]:
     """Auto-promote a staged window back onto any real desktop left with 0 active windows after close/move.
 
-    Respects `_EXPLICIT_PARK_ADDRS` so clicking `Park` intentionally to see the canvas still works,
-    while moving or closing the last active app off a desktop NEVER strands auto-parked apps on an
-    invisible blank workspace.
+    Respects `_EXPLICIT_PARK_ADDRS` (persisted across daemon & CLI fallback via `EXPLICIT_PARKS_FILE`)
+    so explicitly parking a window via 3F Down or Stage Strip NEVER bounces back, while moving or
+    closing the last active app off a desktop NEVER strands auto-parked apps on an invisible blank workspace.
     """
     if load_layout_mode() != "cascade":
         return []
@@ -1058,7 +1111,7 @@ def reconcile_orphaned_stage_workspaces(
     if active_ws_id is None:
         aw_ws = hypr_json(["activeworkspace"]) or {}
         active_ws_id = int(aw_ws.get("id") or 0)
-    parks = _EXPLICIT_PARK_ADDRS if explicit_parks is None else explicit_parks
+    parks = _load_explicit_parks() if explicit_parks is None else explicit_parks
 
     stage_wids: set[int] = set()
     for c in clients or []:
@@ -1296,7 +1349,7 @@ def stage_workspace(
     _ = hypr_batch_ref
     active_set = {str(c["address"]) for c in target_active}
     for a in active_set:
-        _EXPLICIT_PARK_ADDRS.discard(a)
+        _discard_explicit_park(a)
     to_park = [c for c in active_wins if str(c["address"]) not in active_set]
     promoted_from_stage = [str(c["address"]) for c in staged_wins if str(c["address"]) in active_set]
     total_staged = len(staged_wins) + len(to_park) - len(promoted_from_stage)
@@ -1396,22 +1449,57 @@ def stage_workspace(
 
 
 def park_active_window(addr: str = "") -> Dict[str, Any]:
-    """Park the currently focused window onto this workspace's Stage Strip (exposing canvas or next app)."""
+    """Park the targeted (or currently focused) window onto its own workspace's Stage Strip.
+
+    When an explicit ``addr`` is supplied:
+    - Resolves ``addr`` across all live clients so a quick workspace switch during a 3F-down
+      glide animation NEVER parks an unrelated window on the newly active desktop.
+    - Returns idempotently if ``addr`` is already parked in ``special:stage-*`` or minimized,
+      and fails closed if ``addr`` no longer exists (never falling back to ``active_wins[0]``).
+    - Persists explicit-park membership across daemon and CLI fallback so
+      ``reconcile_orphaned_stage_workspaces`` never bounces the parked window right back out.
+    """
     _touch_self()
     aw_ws = hypr_json(["activeworkspace"]) or {}
-    ws_id = int(aw_ws.get("id") or 1)
+    active_ws_id = int(aw_ws.get("id") or 1)
     clients = hypr_json(["clients"]) or []
-    active_wins, _ = collect_workspace_stage_state(ws_id, clients)
-    if not active_wins:
-        return {"ok": False, "reason": "no_active_window"}
-    if not addr:
+    clean_addr = str(addr or "").strip()
+
+    target: Optional[Dict[str, Any]] = None
+    ws_id = active_ws_id
+
+    if clean_addr:
+        matched = next(
+            (c for c in clients if isinstance(c, dict) and str(c.get("address") or "").strip() == clean_addr),
+            None,
+        )
+        if matched is None:
+            return {"ok": False, "reason": "window_not_found", "address": clean_addr}
+        wobj = matched.get("workspace") or {}
+        cname = str(wobj.get("name") or "")
+        cid = int(wobj.get("id") or 0)
+        stage_wid = parse_stage_ws_id(cname)
+        if stage_wid is not None and stage_wid > 0:
+            _add_explicit_park(clean_addr)
+            return {"ok": True, "parked": clean_addr, "already_parked": True, "workspace": stage_wid}
+        if _is_docked_minimized(matched):
+            return {"ok": True, "parked": clean_addr, "already_parked": True, "workspace": active_ws_id}
+        if not is_stageable_window(matched):
+            return {"ok": False, "reason": "not_stageable", "address": clean_addr}
+        target = matched
+        ws_id = cid if cid > 0 else active_ws_id
+    else:
+        active_wins, _ = collect_workspace_stage_state(ws_id, clients)
+        if not active_wins:
+            return {"ok": False, "reason": "no_active_window"}
         aw = hypr_json(["activewindow"]) or {}
-        addr = str(aw.get("address") or "")
-    target = next((c for c in active_wins if str(c["address"]) == addr), active_wins[0])
+        aw_addr = str(aw.get("address") or "").strip()
+        target = next((c for c in active_wins if str(c["address"]) == aw_addr), active_wins[0])
+
     taddr = str(target["address"])
     tcls = str(target.get("class") or "")
     ttitle = str(target.get("title") or "")
-    _EXPLICIT_PARK_ADDRS.add(taddr)
+    _add_explicit_park(taddr)
     if ws_id > 0:
         if _awnix_wm is not None:
             _awnix_wm.record_minimized_home(taddr, ws_id, tcls, ttitle)
@@ -1426,7 +1514,8 @@ def park_active_window(addr: str = "") -> Dict[str, Any]:
                     timeout=1.5,
                     check=False,
                 )
-    capture_window_thumbnail(target)
+    if ws_id == active_ws_id:
+        capture_window_thumbnail(target)
     sw_name = stage_ws_name(ws_id)
     cmds = _unfullscreen_cmds(target)
     cmds.append(f"dispatch movetoworkspacesilent {sw_name},address:{taddr}")
@@ -1641,7 +1730,7 @@ def restore_all_staged_windows(*, retile: bool = True) -> Dict[str, Any]:
                         stderr=subprocess.DEVNULL,
                         start_new_session=True,
                     )
-    _EXPLICIT_PARK_ADDRS.clear()
+    _clear_explicit_parks()
     _touch_self()
     _save_manifest([])
     _notify_waybar_strip()
@@ -3103,23 +3192,31 @@ def _run_daemon() -> int:
             try:
                 srv.bind(str(SOCK_PATH))
                 os.chmod(SOCK_PATH, 0o600)
-                srv.listen(16)
+                srv.listen(32)
             except OSError:
                 return
-            while True:
-                try:
-                    conn, _ = srv.accept()
-                    with conn:
+
+            def _serve_client(conn: socket.socket) -> None:
+                with conn:
+                    try:
+                        conn.settimeout(1.5)
                         raw = conn.recv(4096).decode("utf-8", errors="ignore").strip()
                         if not raw:
-                            continue
+                            return
                         try:
                             msg = json.loads(raw.splitlines()[0])
                         except Exception:
                             conn.sendall(b'{"ok":false,"error":"bad_json"}\n')
-                            continue
+                            return
                         res = _handle_ipc_cmd(msg)
                         conn.sendall((json.dumps(res) + "\n").encode("utf-8"))
+                    except OSError:
+                        pass
+
+            while True:
+                try:
+                    conn, _ = srv.accept()
+                    threading.Thread(target=_serve_client, args=(conn,), daemon=True).start()
                 except OSError:
                     break
 
