@@ -11,6 +11,10 @@
  */
 
 const path = require("node:path");
+const {
+  installHyprlandMinimizeBridge,
+  restoreHyprlandWindow,
+} = require("./hyprland-minimize.cjs");
 const { createTerminalClient } = require("./terminal-client.cjs");
 const { DAEMON } = require("./sessions-client.cjs");
 
@@ -283,6 +287,7 @@ function openTerminalWindow({ harness = "", cwd = "", attach = "", newTab = fals
     if (termWin.isMinimized()) termWin.restore();
     termWin.show();
     termWin.focus();
+    restoreHyprlandWindow({ matchTitle: "AitherShell", matchClass: "Desk" });
     try { termWin.webContents.focus(); } catch { /* ignore */ }
     try {
       termWin.webContents.send("desk:terminal-command", {
@@ -328,6 +333,7 @@ function openTerminalWindow({ harness = "", cwd = "", attach = "", newTab = fals
     },
   });
   termWin = win;
+  installHyprlandMinimizeBridge(win, { matchTitle: "AitherShell", matchClass: "Desk" });
   win.webContents.on("before-input-event", (event, input) => {
     const zAct = zoomActionForInput(input);
     if (zAct) {
