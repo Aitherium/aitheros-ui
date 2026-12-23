@@ -3873,7 +3873,7 @@ def run_checkin(
         killed_detached = False
         for bin_name, pat in detached_restarts:
             if bin_name in changed_names:
-                run_cmd(["pkill", "-TERM", "-f", pat], timeout=5, env=s_env)
+                run_cmd(["pkill", "-u", str(os.getuid()), "-TERM", "-f", pat], timeout=5, env=s_env)
                 reloaded_units.append(f"pkill:{bin_name}")
                 killed_detached = True
         if killed_detached:

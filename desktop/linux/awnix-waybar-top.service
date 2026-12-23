@@ -1,6 +1,7 @@
 [Unit]
 Description=AitherOS Top Waybar (Aitherium Obsidian User Config)
 After=graphical-session.target aither-desktop.service
+ConditionUser=!root
 
 [Service]
 Type=simple
@@ -10,8 +11,8 @@ Environment=WAYLAND_DISPLAY=wayland-1
 Environment=GTK_USE_PORTAL=0
 ExecStartPre=/bin/sh -c 'for i in $$(seq 1 50); do [ -S "%t/wayland-1" ] && exit 0; for s in %t/wayland-*; do [ -S "$$s" ] && exit 0; done; sleep 0.2; done'
 ExecStartPre=/bin/sh -c '[ -s "%h/.config/waybar/waybar.css" ] || { mkdir -p "%h/.config/waybar" && [ -s "%h/.config/awnix/theme/waybar.css" ] && cp "%h/.config/awnix/theme/waybar.css" "%h/.config/waybar/waybar.css"; } || true'
-ExecStartPre=-/usr/bin/pkill -f "^/usr/bin/waybar -c .*/waybar/config\\.jsonc"
-ExecStartPre=-/usr/bin/pkill -f "^/usr/bin/waybar -c /usr/share/awnix/desktop/waybar\\.jsonc"
+ExecStartPre=-/usr/bin/pkill -u %U -f "^/usr/bin/waybar -c .*/waybar/config\\.jsonc"
+ExecStartPre=-/usr/bin/pkill -u %U -f "^/usr/bin/waybar -c /usr/share/awnix/desktop/waybar\\.jsonc"
 ExecStart=/usr/bin/waybar -c %h/.config/waybar/config.jsonc -s %h/.config/waybar/waybar.css
 Restart=always
 RestartSec=1
