@@ -57,8 +57,8 @@ def default_capture_settings(home: Optional[Path] = None) -> Dict[str, Any]:
         "schema": 1,
         "screenshots_dir": str(h / "Pictures" / "Screenshots"),
         "recordings_dir": str(h / "Videos" / "Recordings"),
-        "save_mode": "review",  # "review" | "prompt" | "auto"
-        "open_studio_after_capture": True,
+        "save_mode": "auto",  # "auto" | "review" | "prompt"
+        "open_studio_after_capture": False,
         "copy_to_clipboard": True,
         "countdown_s": 0,  # 0 | 3 | 5
         "quality": "high",  # "standard" | "high" | "lossless"
@@ -68,7 +68,7 @@ def default_capture_settings(home: Optional[Path] = None) -> Dict[str, Any]:
         "audio": True,
         "mic": False,
         "cursor": True,
-        "auto_open": True,
+        "auto_open": False,
         "replay_seconds": 30,
         "auto_pin_desktop_canvas": False,
         "auto_pin_desk_board": False,
@@ -113,8 +113,8 @@ def load_capture_settings(home: Optional[Path] = None) -> Dict[str, Any]:
 
     cfg["screenshots_dir"] = _normalize_dir(cfg.get("screenshots_dir"), h / "Pictures" / "Screenshots")
     cfg["recordings_dir"] = _normalize_dir(cfg.get("recordings_dir"), h / "Videos" / "Recordings")
-    sm = str(cfg.get("save_mode") or "review").strip().lower()
-    cfg["save_mode"] = sm if sm in VALID_SAVE_MODES else "review"
+    sm = str(cfg.get("save_mode") or "auto").strip().lower()
+    cfg["save_mode"] = sm if sm in VALID_SAVE_MODES else "auto"
     q = str(cfg.get("quality") or "high").strip().lower()
     cfg["quality"] = q if q in VALID_QUALITIES else "high"
     m = str(cfg.get("mode") or "mp4").strip().lower()
@@ -131,12 +131,12 @@ def load_capture_settings(home: Optional[Path] = None) -> Dict[str, Any]:
     except (TypeError, ValueError):
         fps = 60
     cfg["fps"] = fps if fps in (30, 60, 120) else 60
-    cfg["open_studio_after_capture"] = bool(cfg.get("open_studio_after_capture", True))
+    cfg["open_studio_after_capture"] = bool(cfg.get("open_studio_after_capture", False))
     cfg["copy_to_clipboard"] = bool(cfg.get("copy_to_clipboard", True))
     cfg["audio"] = bool(cfg.get("audio", True))
     cfg["mic"] = bool(cfg.get("mic", False))
     cfg["cursor"] = bool(cfg.get("cursor", True))
-    cfg["auto_open"] = bool(cfg.get("auto_open", True))
+    cfg["auto_open"] = bool(cfg.get("auto_open", False))
     cfg["auto_pin_desktop_canvas"] = bool(cfg.get("auto_pin_desktop_canvas", False))
     cfg["auto_pin_desk_board"] = bool(cfg.get("auto_pin_desk_board", False))
     prefix = re.sub(r"[^A-Za-z0-9._-]+", "-", str(cfg.get("filename_prefix") or "awnix")).strip("-") or "awnix"

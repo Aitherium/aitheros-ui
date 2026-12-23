@@ -285,6 +285,8 @@ def _cmd_notify_saved(final_path: str, summary: str) -> int:
                 "-t",
                 "7500",
                 "-A",
+                "default=Open",
+                "-A",
                 "play=Play",
                 "-A",
                 "folder=Open Folder",
@@ -304,7 +306,7 @@ def _cmd_notify_saved(final_path: str, summary: str) -> int:
             _notify(title, body, timeout_ms=7000)
             return 0
         act = (res.stdout or "").strip().lower()
-        if act == "play" and final_path:
+        if act in ("default", "play") and final_path:
             _open_media_file(final_path)
         elif act == "folder":
             folder = str(Path(final_path).parent) if final_path else str(OUT_DIR)
@@ -2008,21 +2010,25 @@ def _launch_hud() -> int:
         row_sm = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         row_sm.set_homogeneous(True)
 
-        def set_save_mode(val: str) -> None:
-            prefs["save_mode"] = val
-            prefs["open_studio_after_capture"] = True
-            prefs["auto_open"] = True
+        def _sync_save_mode_btns(val: str) -> None:
             for k, b in sm_btns.items():
                 if k == val:
                     b.add_css_class("active")
                 else:
                     b.remove_css_class("active")
+
+        def set_save_mode(val: str) -> None:
+            prefs["save_mode"] = val
+            should_open = val in ("review", "prompt")
+            prefs["open_studio_after_capture"] = should_open
+            prefs["auto_open"] = should_open
+            _sync_save_mode_btns(val)
             _save_prefs(prefs)
 
         for key, label, tip in (
             ("review", "✦ Review Studio", "Open Capture Studio after stop to preview, trim, export GIF, pin to Canvas, or save/discard"),
             ("prompt", "📁 Prompt Where to Save", "Open Capture Studio and prompt for filename & save location"),
-            ("auto", "⚡ Auto-Save to Folder", "Save immediately into your default folder & copy file"),
+            ("auto", "⚡ Auto-Save to Folder", "Save immediately into your default folder & copy file (toast notification only)"),
         ):
             b = Gtk.Button(label=label)
             b.set_tooltip_text(tip)
@@ -2030,7 +2036,7 @@ def _launch_hud() -> int:
             b.connect("clicked", lambda _b, v=key: set_save_mode(v))
             sm_btns[key] = b
             row_sm.append(b)
-        set_save_mode(str(prefs.get("save_mode") or "review"))
+        _sync_save_mode_btns(str(prefs.get("save_mode") or "auto"))
         card.append(row_sm)
 
         # Save folder bar with native Browse... picker
