@@ -535,6 +535,18 @@ def _stage_ipc(payload: dict[str, Any], timeout: float = 0.4) -> dict[str, Any] 
 _EVIOCGKEY = lambda n: (2 << 30) | (n << 16) | (ord("E") << 8) | 0x18
 _EVIOCGBIT = lambda ev, n: (2 << 30) | (n << 16) | (ord("E") << 8) | (0x20 + ev)
 _EVIOCGABS = lambda axis: (2 << 30) | (24 << 16) | (ord("E") << 8) | (0x40 + axis)
+_EVIOCGMTSLOTS = lambda n: (2 << 30) | (n << 16) | (ord("E") << 8) | 0x0A
+
+_EV_SYN, _EV_KEY, _EV_ABS = 0x00, 0x01, 0x03
+_SYN_REPORT, _SYN_DROPPED = 0x00, 0x03
+_ABS_MT_SLOT = 0x2F
+_ABS_MT_POSITION_X = 0x35
+_ABS_MT_POSITION_Y = 0x36
+_ABS_MT_TOOL_TYPE = 0x37
+_ABS_MT_TRACKING_ID = 0x39
+_MT_TOOL_FINGER = 0
+_MT_TOOL_PEN = 1
+_MT_TOOL_PALM = 2
 
 _KEY_LEFTMETA, _KEY_RIGHTMETA = 125, 126
 _KEY_LEFTSHIFT, _KEY_RIGHTSHIFT = 42, 54
@@ -3842,12 +3854,118 @@ def trigger_hold(fingers: int, duration_s: float) -> None:
 # Super + Touchpad Layer (Dynamic EVIOCGABS bounds, zero false rune triggers!)
 # ---------------------------------------------------------------------------
 
+class EvdevMtSlotState:
+    """Linux evdev MT Protocol B slot tracker with MT_TOOL_PALM filtering and SYN_DROPPED recovery.
+
+    Precision Touchpads (e.g. PixArt PIXA3854) report firmware-rejected palm/object contacts
+    via `ABS_MT_TOOL_TYPE = MT_TOOL_PALM (2)`. Filtering palm slots here prevents resting palms
+    or conductive edge contacts from poisoning raw 3F/4F pinch and 2F hold-drag tracking.
+    """
+
+    def __init__(self) -> None:
+        self.slot: int = 0
+        self.slots: dict[int, list[int]] = {}
+        self.slot_last_xy: dict[int, tuple[int, int]] = {}
+        self.slot_tool_type: dict[int, int] = {}
+        self._dropping: bool = False
+
+    def _read_mt_slots(self, fd: int, abs_code: int, n_slots: int) -> tuple[int, ...] | None:
+        buf = bytearray(struct.pack("<I" + "i" * n_slots, abs_code, *([0] * n_slots)))
+        try:
+            fcntl.ioctl(fd, _EVIOCGMTSLOTS(len(buf)), buf)
+        except OSError:
+            return None
+        return struct.unpack("<I" + "i" * n_slots, buf)[1:]
+
+    def sync_from_fd(self, fd: int) -> bool:
+        """Synchronize per-slot MT state directly from kernel evdev ioctls."""
+        self.slots.clear()
+        try:
+            raw = fcntl.ioctl(fd, _EVIOCGABS(_ABS_MT_SLOT), bytes(24))
+            cur_slot, mn, mx, _fuzz, _flat, _res = struct.unpack("6i", raw)
+        except OSError:
+            return False
+        n_slots = mx - mn + 1
+        if n_slots <= 0 or n_slots > 64:
+            return False
+        self.slot = cur_slot
+        tids = self._read_mt_slots(fd, _ABS_MT_TRACKING_ID, n_slots)
+        if tids is None:
+            return False
+        xs = self._read_mt_slots(fd, _ABS_MT_POSITION_X, n_slots)
+        ys = self._read_mt_slots(fd, _ABS_MT_POSITION_Y, n_slots)
+        tools = self._read_mt_slots(fd, _ABS_MT_TOOL_TYPE, n_slots)
+        for i in range(n_slots):
+            s = mn + i
+            x = xs[i] if xs is not None else -1
+            y = ys[i] if ys is not None else -1
+            if x >= 0 or y >= 0:
+                self.slot_last_xy[s] = (x, y)
+            self.slot_tool_type[s] = tools[i] if tools is not None else _MT_TOOL_FINGER
+            if tids[i] >= 0:
+                self.slots[s] = [x, y, tids[i]]
+        return True
+
+    def on_syn_dropped(self) -> None:
+        """Enter kernel SYN_DROPPED resync mode and clear potentially stale slots."""
+        self._dropping = True
+        self.slots.clear()
+
+    def finish_syn_drop(self, fd: int | None = None) -> None:
+        """Complete SYN_DROPPED recovery on the next SYN_REPORT."""
+        self._dropping = False
+        self.slots.clear()
+        if fd is not None:
+            self.sync_from_fd(fd)
+
+    @property
+    def is_dropping(self) -> bool:
+        return self._dropping
+
+    def process_abs(self, code: int, val: int) -> None:
+        if self._dropping:
+            return
+        if code == _ABS_MT_SLOT:
+            self.slot = val
+        elif code == _ABS_MT_TRACKING_ID:
+            if val == -1:
+                self.slots.pop(self.slot, None)
+            else:
+                lx, ly = self.slot_last_xy.get(self.slot, (-1, -1))
+                self.slots[self.slot] = [lx, ly, val]
+        elif code == _ABS_MT_TOOL_TYPE:
+            self.slot_tool_type[self.slot] = val
+        elif code == _ABS_MT_POSITION_X:
+            if self.slot not in self.slots:
+                _, ly = self.slot_last_xy.get(self.slot, (val, -1))
+                self.slots[self.slot] = [val, ly, 1]
+            else:
+                self.slots[self.slot][0] = val
+            self.slot_last_xy[self.slot] = (val, self.slots[self.slot][1])
+        elif code == _ABS_MT_POSITION_Y:
+            if self.slot not in self.slots:
+                lx, _ = self.slot_last_xy.get(self.slot, (-1, val))
+                self.slots[self.slot] = [lx, val, 1]
+            else:
+                self.slots[self.slot][1] = val
+            self.slot_last_xy[self.slot] = (self.slots[self.slot][0], val)
+
+    def active_items(self) -> list[tuple[int, tuple[int, int]]]:
+        return sorted(
+            (k, (v[0], v[1]))
+            for k, v in self.slots.items()
+            if v[0] >= 0 and v[1] >= 0 and self.slot_tool_type.get(k, _MT_TOOL_FINGER) != _MT_TOOL_PALM
+        )
+
+    def palm_slot_count(self) -> int:
+        return sum(1 for k in self.slots if self.slot_tool_type.get(k, _MT_TOOL_FINGER) == _MT_TOOL_PALM)
+
+
 def _super_touchpad_watcher(dev: str) -> None:
     """Passive raw MT touchpad watcher dedicated strictly to the Super + 1F/2F layer and axis-locked 3F/4F pinch."""
     global _EVDEV_MT_ACTIVE
-    EV_SYN, EV_KEY, EV_ABS = 0x00, 0x01, 0x03
+    EV_SYN, EV_KEY, EV_ABS = _EV_SYN, _EV_KEY, _EV_ABS
     BTN_LEFT, BTN_RIGHT = 0x110, 0x111
-    ABS_MT_SLOT, ABS_MT_POS_X, ABS_MT_POS_Y, ABS_MT_TRACKING_ID = 0x2F, 0x35, 0x36, 0x39
     fmt = "llHHi"
     ev_sz = struct.calcsize(fmt)
 
@@ -3867,9 +3985,8 @@ def _super_touchpad_watcher(dev: str) -> None:
             swipe_mid_px = max(160.0, tp_max_x * 0.08)
             print(f"[gesture] touchpad MT bounds {tp_max_x:.0f}x{tp_max_y:.0f} edges=[{left_edge_x:.0f}, {right_edge_x:.0f}]", flush=True)
 
-            slot = 0
-            slots: dict[int, list[int]] = {}
-            slot_last_xy: dict[int, tuple[int, int]] = {}
+            mt_state = EvdevMtSlotState()
+            mt_state.sync_from_fd(fd)
             mt_pinch = MultiTouchPinchTracker()
             drag_2f = TwoFingerHoldDragger()
             btn_down = False
@@ -3947,30 +4064,26 @@ def _super_touchpad_watcher(dev: str) -> None:
                             if armed_2f:
                                 _end_2f()
                     elif et == EV_ABS:
-                        if code == ABS_MT_SLOT:
-                            slot = val
-                        elif code == ABS_MT_TRACKING_ID:
-                            if val == -1:
-                                slots.pop(slot, None)
-                            else:
-                                lx, ly = slot_last_xy.get(slot, (-1, -1))
-                                slots[slot] = [lx, ly, val]
-                        elif code == ABS_MT_POS_X:
-                            if slot not in slots:
-                                _, ly = slot_last_xy.get(slot, (val, -1))
-                                slots[slot] = [val, ly, 1]
-                            else:
-                                slots[slot][0] = val
-                            slot_last_xy[slot] = (val, slots[slot][1])
-                        elif code == ABS_MT_POS_Y:
-                            if slot not in slots:
-                                lx, _ = slot_last_xy.get(slot, (-1, val))
-                                slots[slot] = [lx, val, 1]
-                            else:
-                                slots[slot][1] = val
-                            slot_last_xy[slot] = (slots[slot][0], val)
-                    elif et == EV_SYN and code == 0:
-                        active_items = sorted((k, (v[0], v[1])) for k, v in slots.items() if v[0] >= 0 and v[1] >= 0)
+                        mt_state.process_abs(code, val)
+                    elif et == EV_SYN and code == _SYN_DROPPED:
+                        mt_state.on_syn_dropped()
+                        stroke_1f.clear()
+                        stroke_armed = False
+                        if mt_pinch.latched:
+                            mt_pinch.finish()
+                        else:
+                            mt_pinch.reset()
+                        if drag_2f.is_latched():
+                            drag_2f.end()
+                        else:
+                            drag_2f.reset()
+                        if armed_2f:
+                            _end_2f()
+                        continue
+                    elif et == EV_SYN and code == _SYN_REPORT:
+                        if mt_state.is_dropping:
+                            mt_state.finish_syn_drop(fd)
+                        active_items = mt_state.active_items()
                         n_pts = len(active_items)
                         super_held = _is_super_held()
 
@@ -4208,7 +4321,24 @@ def _run_self_test() -> int:
     assert _read_mod_state(tmp_st) is False
     tmp_st.unlink(missing_ok=True)
 
-    print(f"awnix-gestures --self-test: PASS dev={dev} (direct-socket IPC + zero-polling + 3F-pinch unfullscreen + cardinal 3F/4F + dynamic EVIOCGABS + {len(runes)}/{len(runes)} runes)")
+    mt_test = EvdevMtSlotState()
+    mt_test.process_abs(_ABS_MT_SLOT, 0)
+    mt_test.process_abs(_ABS_MT_TRACKING_ID, 10)
+    mt_test.process_abs(_ABS_MT_TOOL_TYPE, _MT_TOOL_PALM)
+    mt_test.process_abs(_ABS_MT_POSITION_X, 200)
+    mt_test.process_abs(_ABS_MT_POSITION_Y, 1400)
+    mt_test.process_abs(_ABS_MT_SLOT, 1)
+    mt_test.process_abs(_ABS_MT_TRACKING_ID, 11)
+    mt_test.process_abs(_ABS_MT_TOOL_TYPE, _MT_TOOL_FINGER)
+    mt_test.process_abs(_ABS_MT_POSITION_X, 1200)
+    mt_test.process_abs(_ABS_MT_POSITION_Y, 800)
+    assert mt_test.active_items() == [(1, (1200, 800))], f"MT_TOOL_PALM leaked into active_items: {mt_test.active_items()}"
+    assert mt_test.palm_slot_count() == 1
+    mt_test.on_syn_dropped()
+    mt_test.finish_syn_drop()
+    assert mt_test.active_items() == [], f"SYN_DROPPED failed to clear stale slots: {mt_test.active_items()}"
+
+    print(f"awnix-gestures --self-test: PASS dev={dev} (direct-socket IPC + zero-polling + 3F-pinch unfullscreen + MT_TOOL_PALM filter + cardinal 3F/4F + dynamic EVIOCGABS + {len(runes)}/{len(runes)} runes)")
     return 0
 
 
