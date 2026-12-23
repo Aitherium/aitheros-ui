@@ -21,6 +21,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -158,23 +159,367 @@ def _open_screenshots_folder(pic_path: Path) -> None:
         subprocess.Popen(["xdg-open", str(folder)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
 
-def _run_interactive_notify_saved(pic_path: Path, title: str = "Screenshot Saved & Copied") -> int:
-    """Display interactive capture notification (View | Annotate | Copy | Folder) and handle action."""
-    if not shutil.which("notify-send"):
-        return 0
-    body = f"{pic_path.name} · ~/Pictures/Screenshots"
-    cmd = [
+def _build_notify_saved_cmd(pic_path: Path, title: str = "Screenshot Saved & Copied") -> List[str]:
+    """Build notify-send fallback command with default click action so left-clicking mako opens the viewer."""
+    parent_str = str(pic_path.parent).replace(str(Path.home()), "~")
+    body = f"{pic_path.name} · {parent_str}\nClick to open in Capture Studio"
+    return [
         "notify-send",
         "-a", "awnix-capture",
         "-t", "6500",
         "-i", str(pic_path),
+        "-A", "default=Open",
         "-A", "view=View",
-        "-A", "annotate=Annotate",
+        "-A", "annotate=Markup",
         "-A", "copy=Copy",
         "-A", "folder=Folder",
         title,
         body,
     ]
+
+
+def _build_capture_toast_css(th: Dict[str, Any]) -> bytes:
+    return f"""
+window.awnix-capture-toast {{
+    background-color: transparent;
+}}
+.cap-toast-card {{
+    background-color: rgba({th['dr']}, {th['dg']}, {th['db']}, 0.96);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-top: 2px solid {th['accent']};
+    border-radius: 14px;
+    padding: 11px 12px;
+    color: {th['fg']};
+    box-shadow: 0 20px 48px rgba(0, 0, 0, 0.78);
+    font-family: "Inter", "Noto Sans", sans-serif;
+}}
+.cap-toast-thumb {{
+    background-color: {th['bg_surface']};
+    border: 1px solid rgba({th['r']}, {th['g']}, {th['b']}, 0.35);
+    border-radius: 9px;
+}}
+.cap-toast-kicker {{
+    font-family: "JetBrains Mono", monospace;
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 1.3px;
+    color: {th['accent']};
+}}
+.cap-toast-title {{
+    font-family: "Inter", "Noto Sans", sans-serif;
+    font-size: 13px;
+    font-weight: 700;
+    color: {th['fg']};
+}}
+.cap-toast-sub {{
+    font-family: "JetBrains Mono", monospace;
+    font-size: 10.5px;
+    color: #94A3B8;
+}}
+button.cap-toast-primary {{
+    background-color: rgba({th['r']}, {th['g']}, {th['b']}, 0.18);
+    background-image: none;
+    color: {th['accent']};
+    border: 1px solid rgba({th['r']}, {th['g']}, {th['b']}, 0.60);
+    border-radius: 8px;
+    padding: 4px 10px;
+    font-size: 11.5px;
+    font-weight: 700;
+}}
+button.cap-toast-primary:hover {{
+    background-color: rgba({th['r']}, {th['g']}, {th['b']}, 0.30);
+    border-color: {th['accent']};
+    color: #FFFFFF;
+}}
+button.cap-toast-btn {{
+    background-color: {th['bg_surface']};
+    background-image: none;
+    color: #CBD5E1;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 8px;
+    padding: 4px 9px;
+    font-size: 11.5px;
+    font-weight: 600;
+}}
+button.cap-toast-btn:hover {{
+    border-color: rgba({th['r']}, {th['g']}, {th['b']}, 0.48);
+    color: #FFFFFF;
+}}
+button.cap-toast-close {{
+    background-color: rgba(255, 255, 255, 0.04);
+    background-image: none;
+    color: #94A3B8;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 7px;
+    font-size: 13px;
+    min-width: 24px;
+    min-height: 22px;
+    padding: 0 5px;
+}}
+button.cap-toast-close:hover {{
+    background-color: rgba(248, 113, 113, 0.16);
+    border-color: rgba(248, 113, 113, 0.55);
+    color: #FCA5A5;
+}}
+""".encode("utf-8")
+
+
+def show_capture_saved_toast(
+    pic_path: Path,
+    title: str = "Screenshot Saved & Copied",
+    *,
+    timeout_ms: int = 6500,
+) -> bool:
+    """Non-focus-stealing DarkGlass GTK4 LayerShell screenshot toast with thumbnail preview and 1-click viewer open."""
+    try:
+        Gdk, Gio, GLib, Gtk, layer_shell = _load_gtk4()
+    except Exception:
+        return False
+    if layer_shell is None or not layer_shell.is_supported():
+        return False
+
+    rt = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    pid_file = rt / "awnix-capture-toast.pid"
+    try:
+        if pid_file.is_file():
+            old_pid = int(pid_file.read_text(encoding="utf-8").strip() or "0")
+            if old_pid > 1 and old_pid != os.getpid():
+                os.kill(old_pid, signal.SIGTERM)
+    except Exception:
+        pass
+    try:
+        pid_file.write_text(str(os.getpid()), encoding="utf-8")
+    except Exception:
+        pass
+
+    mon = get_focused_monitor()
+    result: Dict[str, Any] = {"action": "", "timer_id": 0, "shown": False}
+    app = Gtk.Application(
+        application_id="com.aitherium.awnix.capture.toast",
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
+
+    def _clear_timer() -> None:
+        tid = int(result.get("timer_id") or 0)
+        if tid:
+            try:
+                GLib.source_remove(tid)
+            except Exception:
+                pass
+            result["timer_id"] = 0
+
+    def on_activate(a: Any) -> None:
+        dg = _resolve_capture_darkglass()
+        prov = Gtk.CssProvider()
+        prov.load_from_data(_build_capture_toast_css(dg))
+        disp = Gdk.Display.get_default()
+        if disp is not None:
+            Gtk.StyleContext.add_provider_for_display(
+                disp, prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+
+        win = Gtk.ApplicationWindow(application=a, title="Screenshot Saved")
+        win.add_css_class("awnix-capture-toast")
+        win.set_decorated(False)
+        win.set_resizable(False)
+        win.set_default_size(376, -1)
+
+        layer_shell.init_for_window(win)
+        layer_shell.set_namespace(win, "awnix-capture-toast")
+        layer_shell.set_layer(win, layer_shell.Layer.OVERLAY)
+        layer_shell.set_exclusive_zone(win, 0)
+        layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.NONE)
+        layer_shell.set_anchor(win, layer_shell.Edge.BOTTOM, True)
+        layer_shell.set_anchor(win, layer_shell.Edge.RIGHT, True)
+        layer_shell.set_margin(win, layer_shell.Edge.BOTTOM, 18)
+        layer_shell.set_margin(win, layer_shell.Edge.RIGHT, 18)
+        if disp is not None:
+            monitors_list = disp.get_monitors()
+            for idx in range(monitors_list.get_n_items()):
+                gm = monitors_list.get_item(idx)
+                if gm is not None and gm.get_connector() == mon["name"]:
+                    layer_shell.set_monitor(win, gm)
+                    break
+
+        def _close(action: str = "") -> bool:
+            _clear_timer()
+            if action:
+                result["action"] = action
+            win.set_visible(False)
+            win.close()
+            a.quit()
+            return False
+
+        def _arm_timer(ms: int) -> None:
+            _clear_timer()
+            if ms > 0:
+                result["timer_id"] = int(GLib.timeout_add(ms, lambda: _close("")))
+
+        try:
+            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda: _close(""))
+        except Exception:
+            pass
+
+        card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=11)
+        card.add_css_class("cap-toast-card")
+        win.set_child(card)
+
+        # Thumbnail preview (click opens Capture Studio)
+        thumb_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        thumb_box.add_css_class("cap-toast-thumb")
+        thumb_box.set_size_request(92, 62)
+        thumb_box.set_valign(Gtk.Align.CENTER)
+        if hasattr(Gtk, "Overflow"):
+            thumb_box.set_overflow(Gtk.Overflow.HIDDEN)
+        thumb_loaded = False
+        if pic_path.is_file():
+            try:
+                tex = Gdk.Texture.new_from_filename(str(pic_path))
+                pic = Gtk.Picture.new_for_paintable(tex)
+                pic.set_size_request(92, 62)
+                pic.set_can_shrink(True)
+                if hasattr(Gtk, "ContentFit"):
+                    pic.set_content_fit(Gtk.ContentFit.COVER)
+                thumb_box.append(pic)
+                thumb_loaded = True
+            except Exception:
+                thumb_loaded = False
+        if not thumb_loaded:
+            ph = Gtk.Label(label="▣")
+            ph.set_hexpand(True)
+            ph.set_vexpand(True)
+            thumb_box.append(ph)
+
+        thumb_click = Gtk.GestureClick()
+        thumb_click.set_button(1)
+        thumb_click.connect("released", lambda *_a: _close("view"))
+        thumb_box.add_controller(thumb_click)
+        card.append(thumb_box)
+
+        # Right column: kicker + close, title + subtitle, action pills
+        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        col.set_hexpand(True)
+        card.append(col)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        kicker = Gtk.Label(
+            label=f"{dg.get('kicker_glyph', '◈')} {dg['kicker_brand']} // SCREENSHOT",
+            xalign=0.0,
+        )
+        kicker.add_css_class("cap-toast-kicker")
+        kicker.set_hexpand(True)
+        close_btn = Gtk.Button(label="×")
+        close_btn.add_css_class("cap-toast-close")
+        close_btn.set_tooltip_text("Dismiss")
+        close_btn.connect("clicked", lambda _b: _close(""))
+        hdr.append(kicker)
+        hdr.append(close_btn)
+        col.append(hdr)
+
+        text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        try:
+            from gi.repository import Pango  # type: ignore
+            ellip_end = Pango.EllipsizeMode.END
+        except Exception:
+            ellip_end = None
+        t_lbl = Gtk.Label(label=title, xalign=0.0)
+        t_lbl.add_css_class("cap-toast-title")
+        if ellip_end is not None:
+            t_lbl.set_ellipsize(ellip_end)
+        t_lbl.set_max_width_chars(30)
+        sub_lbl = Gtk.Label(label=f"{pic_path.name} · Click to open", xalign=0.0)
+        sub_lbl.add_css_class("cap-toast-sub")
+        if ellip_end is not None:
+            sub_lbl.set_ellipsize(ellip_end)
+        sub_lbl.set_max_width_chars(34)
+        text_box.append(t_lbl)
+        text_box.append(sub_lbl)
+        body_click = Gtk.GestureClick()
+        body_click.set_button(1)
+        body_click.connect("released", lambda *_a: _close("view"))
+        text_box.add_controller(body_click)
+        col.append(text_box)
+
+        acts = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        acts.set_margin_top(3)
+        open_btn = Gtk.Button(label="Open")
+        open_btn.add_css_class("cap-toast-primary")
+        open_btn.set_tooltip_text("Open screenshot in Capture Studio")
+        open_btn.connect("clicked", lambda _b: _close("view"))
+
+        markup_btn = Gtk.Button(label="Markup")
+        markup_btn.add_css_class("cap-toast-btn")
+        markup_btn.set_tooltip_text("Open in Capture Studio Markup Canvas")
+        markup_btn.connect("clicked", lambda _b: _close("annotate"))
+
+        folder_btn = Gtk.Button(label="Folder")
+        folder_btn.add_css_class("cap-toast-btn")
+        folder_btn.set_tooltip_text("Reveal screenshot folder")
+        folder_btn.connect("clicked", lambda _b: _close("folder"))
+
+        acts.append(open_btn)
+        acts.append(markup_btn)
+        acts.append(folder_btn)
+        col.append(acts)
+
+        # Right-click anywhere on toast dismisses immediately
+        rclick = Gtk.GestureClick()
+        rclick.set_button(3)
+        rclick.connect("released", lambda *_a: _close(""))
+        card.add_controller(rclick)
+
+        # Pause auto-dismiss while hovering over toast
+        hover = Gtk.EventControllerMotion()
+        hover.connect("enter", lambda *_a: _clear_timer())
+        hover.connect("leave", lambda *_a: _arm_timer(min(2200, max(1200, int(timeout_ms)))))
+        card.add_controller(hover)
+
+        result["shown"] = True
+        _arm_timer(max(1200, int(timeout_ms)))
+        win.present()
+
+    def _safe_activate(a: Any) -> None:
+        try:
+            on_activate(a)
+        except Exception:
+            a.quit()
+
+    app.connect("activate", _safe_activate)
+    try:
+        app.run([])
+    finally:
+        _clear_timer()
+        try:
+            if pid_file.is_file() and pid_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                pid_file.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    chosen = str(result.get("action") or "").strip().lower()
+    if chosen in ("default", "view"):
+        launch_media_viewer(pic_path, review=True)
+    elif chosen == "annotate":
+        launch_annotator(pic_path)
+    elif chosen == "folder":
+        _open_screenshots_folder(pic_path)
+    return bool(result.get("shown"))
+
+
+def _run_interactive_notify_saved(pic_path: Path, title: str = "Screenshot Saved & Copied") -> int:
+    """Display non-interrupting screenshot toast (GTK4 LayerShell primary, mako/notify-send fallback)."""
+    backend = os.environ.get("AWNIX_CAPTURE_TOAST_BACKEND", "").strip().lower()
+    if backend != "notify":
+        try:
+            if show_capture_saved_toast(pic_path, title=title):
+                return 0
+        except Exception:
+            pass
+
+    if not shutil.which("notify-send"):
+        return 0
+    parent_str = str(pic_path.parent).replace(str(Path.home()), "~")
+    body = f"{pic_path.name} · {parent_str}"
+    cmd = _build_notify_saved_cmd(pic_path, title=title)
     try:
         res = subprocess.run(
             cmd,
@@ -188,8 +533,8 @@ def _run_interactive_notify_saved(pic_path: Path, title: str = "Screenshot Saved
             _notify(title, body, icon=str(pic_path))
             return 0
         chosen = (res.stdout or "").strip().lower()
-        if chosen == "view":
-            launch_media_viewer(pic_path)
+        if chosen in ("default", "view"):
+            launch_media_viewer(pic_path, review=True)
         elif chosen == "annotate":
             launch_annotator(pic_path)
         elif chosen == "copy":
@@ -553,8 +898,8 @@ def _load_capture_prefs(home_dir: Optional[Path] = None) -> Dict[str, Any]:
     return {
         "screenshots_dir": str(h / "Pictures" / "Screenshots"),
         "recordings_dir": str(h / "Videos" / "Recordings"),
-        "save_mode": "review",
-        "open_studio_after_capture": True,
+        "save_mode": "auto",
+        "open_studio_after_capture": False,
         "copy_to_clipboard": True,
         "auto_pin_desktop_canvas": False,
         "auto_pin_desk_board": False,
@@ -638,9 +983,9 @@ def finalize_capture_output(
     """Post-capture final step honoring save_mode (review | prompt | auto) + Desktop Canvas / AitherBoard integration."""
     home = home_dir or Path.home()
     prefs = _load_capture_prefs(home_dir=home)
-    save_mode = str(prefs.get("save_mode") or "review").strip().lower()
+    save_mode = str(prefs.get("save_mode") or "auto").strip().lower()
     if save_mode not in ("review", "prompt", "auto"):
-        save_mode = "review"
+        save_mode = "auto"
     copy_clip = bool(prefs.get("copy_to_clipboard", True))
 
     # Direct Pin-to-Canvas action: persist cleanly + pin live onto Desktop Canvas
@@ -703,7 +1048,7 @@ def finalize_capture_output(
                 _cap_cfg.pin_to_aither_board(saved_p, title=saved_p.name, home=home)
             except Exception:
                 pass
-    open_studio = bool(prefs.get("open_studio_after_capture", True)) and not no_studio and resolve_media_viewer_bin(home=home) is not None
+    open_studio = bool(prefs.get("open_studio_after_capture", False)) and not no_studio and resolve_media_viewer_bin(home=home) is not None
     return {
         "action": "studio_auto" if open_studio else "notify_saved",
         "path": saved_p,
@@ -1586,23 +1931,26 @@ def _run_bar_overlay() -> int:
             state["buttons"][key] = btn
             pill_bar.append(btn)
 
-        # Save-mode quick toggle right on the capture bar (Review Studio | Prompt Save | Auto-Save)
-        cur_sm = str(_load_capture_prefs().get("save_mode") or "review")
-        sm_order = ("review", "prompt", "auto")
-        sm_labels = {"review": "✦ Review", "prompt": "📁 Ask Save", "auto": "⚡ Auto"}
-        sm_btn = Gtk.Button(label=sm_labels.get(cur_sm, "✦ Review"))
+        # Save-mode quick toggle right on the capture bar (Auto-Save Toast | Review Studio | Prompt Save)
+        cur_sm = str(_load_capture_prefs().get("save_mode") or "auto")
+        sm_order = ("auto", "review", "prompt")
+        sm_labels = {"auto": "⚡ Toast", "review": "✦ Review", "prompt": "📁 Ask Save"}
+        sm_btn = Gtk.Button(label=sm_labels.get(cur_sm, "⚡ Toast"))
         sm_btn.add_css_class("cap-pill")
-        sm_btn.set_tooltip_text("Click to cycle post-capture behavior: Review Studio → Prompt Save → Auto-Save")
+        sm_btn.set_tooltip_text("Click to cycle post-capture behavior: Auto-Save + Toast → Review Studio → Prompt Save")
         state["save_mode"] = cur_sm
 
         def _cycle_save_mode(_b: Any) -> None:
-            cur = state.get("save_mode", "review")
-            nxt = sm_order[(sm_order.index(cur) + 1) % len(sm_order)] if cur in sm_order else "review"
+            cur = state.get("save_mode", "auto")
+            nxt = sm_order[(sm_order.index(cur) + 1) % len(sm_order)] if cur in sm_order else "auto"
             state["save_mode"] = nxt
             sm_btn.set_label(sm_labels[nxt])
             if _cap_cfg is not None:
                 try:
-                    _cap_cfg.save_capture_settings({"save_mode": nxt})
+                    _cap_cfg.save_capture_settings({
+                        "save_mode": nxt,
+                        "open_studio_after_capture": nxt in ("review", "prompt"),
+                    })
                 except Exception:
                     pass
 
@@ -1967,6 +2315,24 @@ def main(argv: Sequence[str]) -> int:
     if mode == "_notify-saved":
         if len(argv) >= 3:
             return _run_interactive_notify_saved(Path(argv[2]), argv[3] if len(argv) >= 4 else "Screenshot Saved & Copied")
+        return 0
+    if mode == "_toast-saved":
+        if len(argv) >= 3:
+            t_ms = 6500
+            title_arg = "Screenshot Saved & Copied"
+            extra_args = list(argv[3:])
+            if "--timeout-ms" in extra_args:
+                idx = extra_args.index("--timeout-ms")
+                if idx + 1 < len(extra_args):
+                    try:
+                        t_ms = int(extra_args[idx + 1])
+                    except ValueError:
+                        t_ms = 6500
+                    del extra_args[idx : idx + 2]
+            if extra_args:
+                title_arg = extra_args[0]
+            ok = show_capture_saved_toast(Path(argv[2]), title=title_arg, timeout_ms=t_ms)
+            return 0 if ok else _run_interactive_notify_saved(Path(argv[2]), title_arg)
         return 0
     if mode in ("-h", "--help"):
         print(__doc__.strip())

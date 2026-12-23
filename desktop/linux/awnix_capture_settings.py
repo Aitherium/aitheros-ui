@@ -25,6 +25,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
+SCHEMA_VERSION = 2
 VALID_SAVE_MODES = ("review", "prompt", "auto")
 VALID_QUALITIES = ("standard", "high", "lossless")
 VALID_FORMATS = ("mp4", "gif", "webm", "replay")
@@ -54,11 +55,11 @@ def staging_dir(rt_dir: Optional[Path] = None) -> Path:
 def default_capture_settings(home: Optional[Path] = None) -> Dict[str, Any]:
     h = home or Path.home()
     return {
-        "schema": 1,
+        "schema": SCHEMA_VERSION,
         "screenshots_dir": str(h / "Pictures" / "Screenshots"),
         "recordings_dir": str(h / "Videos" / "Recordings"),
-        "save_mode": "review",  # "review" | "prompt" | "auto"
-        "open_studio_after_capture": True,
+        "save_mode": "auto",  # "auto" | "review" | "prompt"
+        "open_studio_after_capture": False,
         "copy_to_clipboard": True,
         "countdown_s": 0,  # 0 | 3 | 5
         "quality": "high",  # "standard" | "high" | "lossless"
@@ -68,7 +69,7 @@ def default_capture_settings(home: Optional[Path] = None) -> Dict[str, Any]:
         "audio": True,
         "mic": False,
         "cursor": True,
-        "auto_open": True,
+        "auto_open": False,
         "replay_seconds": 30,
         "auto_pin_desktop_canvas": False,
         "auto_pin_desk_board": False,
@@ -103,18 +104,36 @@ def load_capture_settings(home: Optional[Path] = None) -> Dict[str, Any]:
             pass
 
     sp = settings_path(home=h)
+    migrated_v2 = False
     if sp.is_file():
         try:
             raw = json.loads(sp.read_text(encoding="utf-8", errors="ignore"))
             if isinstance(raw, dict):
                 cfg.update(raw)
+                try:
+                    raw_schema = int(raw.get("schema") or 1)
+                except (TypeError, ValueError):
+                    raw_schema = 1
+                if raw_schema < SCHEMA_VERSION:
+                    # One-time migration off legacy schema=1 intrusive auto-popup defaults
+                    if (
+                        str(raw.get("save_mode") or "").strip().lower() == "review"
+                        and bool(raw.get("open_studio_after_capture", True))
+                    ):
+                        cfg["save_mode"] = "auto"
+                        cfg["open_studio_after_capture"] = False
+                        cfg["auto_open"] = False
+                    cfg["schema"] = SCHEMA_VERSION
+                    migrated_v2 = True
         except Exception:
             pass
 
+    cfg["schema"] = SCHEMA_VERSION
+
     cfg["screenshots_dir"] = _normalize_dir(cfg.get("screenshots_dir"), h / "Pictures" / "Screenshots")
     cfg["recordings_dir"] = _normalize_dir(cfg.get("recordings_dir"), h / "Videos" / "Recordings")
-    sm = str(cfg.get("save_mode") or "review").strip().lower()
-    cfg["save_mode"] = sm if sm in VALID_SAVE_MODES else "review"
+    sm = str(cfg.get("save_mode") or "auto").strip().lower()
+    cfg["save_mode"] = sm if sm in VALID_SAVE_MODES else "auto"
     q = str(cfg.get("quality") or "high").strip().lower()
     cfg["quality"] = q if q in VALID_QUALITIES else "high"
     m = str(cfg.get("mode") or "mp4").strip().lower()
@@ -131,12 +150,12 @@ def load_capture_settings(home: Optional[Path] = None) -> Dict[str, Any]:
     except (TypeError, ValueError):
         fps = 60
     cfg["fps"] = fps if fps in (30, 60, 120) else 60
-    cfg["open_studio_after_capture"] = bool(cfg.get("open_studio_after_capture", True))
+    cfg["open_studio_after_capture"] = bool(cfg.get("open_studio_after_capture", False))
     cfg["copy_to_clipboard"] = bool(cfg.get("copy_to_clipboard", True))
     cfg["audio"] = bool(cfg.get("audio", True))
     cfg["mic"] = bool(cfg.get("mic", False))
     cfg["cursor"] = bool(cfg.get("cursor", True))
-    cfg["auto_open"] = bool(cfg.get("auto_open", True))
+    cfg["auto_open"] = bool(cfg.get("auto_open", False))
     cfg["auto_pin_desktop_canvas"] = bool(cfg.get("auto_pin_desktop_canvas", False))
     cfg["auto_pin_desk_board"] = bool(cfg.get("auto_pin_desk_board", False))
     prefix = re.sub(r"[^A-Za-z0-9._-]+", "-", str(cfg.get("filename_prefix") or "awnix")).strip("-") or "awnix"
@@ -151,6 +170,14 @@ def load_capture_settings(home: Optional[Path] = None) -> Dict[str, Any]:
         cfg["recent_dirs"] = dedup[:8]
     else:
         cfg["recent_dirs"] = []
+    if migrated_v2:
+        try:
+            sp.parent.mkdir(parents=True, exist_ok=True)
+            tmp = sp.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, sp)
+        except OSError:
+            pass
     return cfg
 
 
@@ -159,8 +186,9 @@ def save_capture_settings(updates: Dict[str, Any], *, home: Optional[Path] = Non
     cur = load_capture_settings(home=h)
     if isinstance(updates, dict):
         for k, v in updates.items():
-            if k in cur:
+            if k in cur and k != "schema":
                 cur[k] = v
+    cur["schema"] = SCHEMA_VERSION
     # Re-normalize
     sp = settings_path(home=h)
     sp.parent.mkdir(parents=True, exist_ok=True)

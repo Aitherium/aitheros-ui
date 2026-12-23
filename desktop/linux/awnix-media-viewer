@@ -273,8 +273,8 @@ def _load_capture_settings(home: Optional[Path] = None) -> Dict[str, Any]:
     return {
         "screenshots_dir": str(h / "Pictures" / "Screenshots"),
         "recordings_dir": str(h / "Videos" / "Recordings"),
-        "save_mode": "review",
-        "open_studio_after_capture": True,
+        "save_mode": "auto",
+        "open_studio_after_capture": False,
         "copy_to_clipboard": True,
         "countdown_s": 0,
         "quality": "high",
@@ -2010,7 +2010,7 @@ VIEWER_HTML = r"""<!DOCTYPE html>
       <div class="seg-row" id="set-save-mode">
         <button class="seg-btn" data-savemode="review" type="button" title="Stage & open Review/Markup Studio before writing to disk">Review Studio</button>
         <button class="seg-btn" data-savemode="prompt" type="button" title="Open Review Studio & prompt where to save">Prompt Save</button>
-        <button class="seg-btn" data-savemode="auto" type="button" title="Save automatically into default folder">Auto-Save</button>
+        <button class="seg-btn" data-savemode="auto" type="button" title="Save automatically to folder, copy to clipboard, and show clickable toast notification">Auto-Save</button>
       </div>
     </div>
     <div class="set-sec">
@@ -2930,12 +2930,12 @@ VIEWER_HTML = r"""<!DOCTYPE html>
     const s = studio.settings || {};
     $("set-shots-dir").value = s.screenshots_dir || "";
     $("set-recs-dir").value = s.recordings_dir || "";
-    $("set-open-studio").checked = s.open_studio_after_capture !== false;
+    $("set-open-studio").checked = Boolean(s.open_studio_after_capture);
     $("set-copy-clip").checked = s.copy_to_clipboard !== false;
     $("set-auto-canvas").checked = Boolean(s.auto_pin_desktop_canvas);
     $("set-auto-board").checked = Boolean(s.auto_pin_desk_board);
     document.querySelectorAll("#set-save-mode [data-savemode]").forEach((b) => {
-      b.classList.toggle("active", b.dataset.savemode === (s.save_mode || "review"));
+      b.classList.toggle("active", b.dataset.savemode === (s.save_mode || "auto"));
     });
     document.querySelectorAll("#set-countdown [data-cd]").forEach((b) => {
       b.classList.toggle("active", Number(b.dataset.cd) === Number(s.countdown_s || 0));
@@ -2984,7 +2984,7 @@ VIEWER_HTML = r"""<!DOCTYPE html>
     const payload = {
       screenshots_dir: $("set-shots-dir").value.trim(),
       recordings_dir: $("set-recs-dir").value.trim(),
-      save_mode: studio.settings.save_mode || "review",
+      save_mode: studio.settings.save_mode || "auto",
       countdown_s: Number(studio.settings.countdown_s || 0),
       quality: studio.settings.quality || "high",
       open_studio_after_capture: $("set-open-studio").checked,

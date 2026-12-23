@@ -561,3 +561,77 @@ def test_capture_studio_settings_staging_markup_canvas_and_record_review(tmp_pat
     cfg.save_capture_settings({"save_mode": "auto", "screenshots_dir": str(custom_shots), "copy_to_clipboard": False, "open_studio_after_capture": False}, home=tmp_path)
     fin_auto = cap.finalize_capture_output(raw_png, home_dir=tmp_path)
     assert fin_auto["action"] == "notify_saved" and Path(fin_auto["path"]).parent.resolve() == custom_shots.resolve()
+
+
+def test_screenshot_defaults_non_interrupting_toast_and_click_to_open(tmp_path: Path, monkeypatch):
+    cfg = _load_mod("awnix_capture_settings_toast_test", LINUX_DIR / "awnix_capture_settings.py")
+    cap = _load_mod("awnix_capture_toast_test", CAPTURE_BIN)
+
+    # 1. Fresh defaults save automatically and do NOT pop Capture Studio over the user's work
+    fresh_home = tmp_path / "fresh-home"
+    fresh_home.mkdir()
+    defaults = cfg.load_capture_settings(home=fresh_home)
+    assert defaults["schema"] == 2
+    assert defaults["save_mode"] == "auto"
+    assert defaults["open_studio_after_capture"] is False
+    assert defaults["auto_open"] is False
+
+    # 1b. Legacy schema=1 config with intrusive review+auto-open migrates once to toast mode,
+    #     while explicit opt-in after schema=2 is preserved.
+    legacy_home = tmp_path / "legacy-home"
+    legacy_cfg_p = legacy_home / ".config" / "awnix" / "capture-settings.json"
+    legacy_cfg_p.parent.mkdir(parents=True, exist_ok=True)
+    legacy_cfg_p.write_text(
+        json.dumps({"schema": 1, "save_mode": "review", "open_studio_after_capture": True, "auto_open": True}) + "\n",
+        encoding="utf-8",
+    )
+    migrated = cfg.load_capture_settings(home=legacy_home)
+    assert migrated["schema"] == 2
+    assert migrated["save_mode"] == "auto"
+    assert migrated["open_studio_after_capture"] is False
+    explicit = cfg.save_capture_settings({"save_mode": "review", "open_studio_after_capture": True}, home=legacy_home)
+    assert explicit["schema"] == 2 and explicit["save_mode"] == "review" and explicit["open_studio_after_capture"] is True
+    assert cfg.load_capture_settings(home=legacy_home)["save_mode"] == "review"
+
+    # 2. finalize_capture_output on fresh home saves screenshot + returns notify_saved (not studio_review/studio_auto)
+    raw_png = tmp_path / "shot.png"
+    raw_png.write_bytes(_minimal_png(32, 20))
+    monkeypatch.setattr(cap, "_wl_copy_png", lambda _p: True)
+    fin_default = cap.finalize_capture_output(raw_png, home_dir=fresh_home)
+    assert fin_default["action"] == "notify_saved"
+    assert fin_default["staged"] is False
+    assert Path(fin_default["path"]).is_file()
+
+    # 3. Explicit annotate/markup still opens Capture Studio Markup Canvas when requested
+    stage_dir = tmp_path / "rt-toast"
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(stage_dir))
+    fin_markup = cap.finalize_capture_output(raw_png, home_dir=fresh_home, force_annotate=True)
+    assert fin_markup["action"] == "studio_review" and fin_markup["annotate"] is True
+
+    # 4. Toast CSS + LayerShell focus-safety invariants + notify-send fallback default click action
+    th = cap._resolve_capture_darkglass(home=fresh_home)
+    css = cap._build_capture_toast_css(th).decode("utf-8")
+    assert "window.awnix-capture-toast" in css and "background-color: transparent" in css
+    src = CAPTURE_BIN.read_text(encoding="utf-8")
+    assert 'layer_shell.set_namespace(win, "awnix-capture-toast")' in src
+    assert "layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.NONE)" in src
+
+    cmd = cap._build_notify_saved_cmd(Path(fin_default["path"]), title="Region Captured")
+    assert "-A" in cmd and "default=Open" in cmd
+
+    # 5. Clicking 'default' on notify-send fallback opens Capture Studio on the saved screenshot
+    launched = []
+    monkeypatch.setenv("AWNIX_CAPTURE_TOAST_BACKEND", "notify")
+    monkeypatch.setattr(cap.shutil, "which", lambda c, **kw: f"/usr/bin/{c}" if c == "notify-send" else None)
+
+    class _FakeRunRes:
+        returncode = 0
+        stdout = "default\n"
+        stderr = ""
+
+    monkeypatch.setattr(cap.subprocess, "run", lambda *a, **kw: _FakeRunRes())
+    monkeypatch.setattr(cap, "launch_media_viewer", lambda p, **kw: launched.append((Path(p), kw)) or "awnix-media-viewer")
+    assert cap._run_interactive_notify_saved(Path(fin_default["path"]), "Region Captured") == 0
+    assert len(launched) == 1
+    assert launched[0][0] == Path(fin_default["path"])
+    assert launched[0][1].get("review") is True
