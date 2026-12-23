@@ -216,3 +216,62 @@ def test_aither_tui_and_resolve_llm_env_never_hardcode_unavailable_aitherzeal(tm
     assert reconciled["model"]["default"] == "aitherbits-4b-v3-omni"
     assert reconciled["custom_providers"][0]["model"] == "aitherbits-4b-v3-omni"
     assert list(reconciled["custom_providers"][0]["models"].keys()) == ["aitherbits-4b-v3-omni"]
+
+
+def test_aithercore_omni_units_postures_and_fleet_checkin(tmp_path: Path) -> None:
+    for size, expected_model, expected_vram in (
+        ("3b", "aithercore-3b-omni", 3400),
+        ("8b", "aithercore-8b-omni", 5200),
+        ("14b", "aithercore-14b-omni", 7800),
+    ):
+        unit = (LINUX_DIR / f"awzeal-aithercore-{size}-omni.service").read_text(encoding="utf-8")
+        assert "/home/wzns" not in unit
+        assert "AWZEAL_KV_FP16=1" in unit
+        assert "AWZEAL_MMPROJ_Q8_RESIDENT=1" in unit
+        assert f"AitherCore-{size.upper()}-Pixtral-mmproj-Q8_0.gguf" in unit
+        assert "--audio-proj" in unit
+        assert "--whisper-gguf" in unit
+        assert "libawzeal_cuda.so" in unit
+        assert f"--model-id {expected_model}" in unit
+
+    fc_src = (LINUX_DIR / "awnix-fleet-checkin").read_text(encoding="utf-8")
+    for size in ("3b", "8b", "14b"):
+        assert f'"awzeal-aithercore-{size}-omni.service"' in fc_src
+        assert f'awzeal_posture == "aithercore-{size}-omni"' in fc_src
+
+    script = LINUX_DIR / "awzeal-model-posture"
+    local_copy = tmp_path / "awzeal-model-posture"
+    local_copy.write_bytes(script.read_bytes().replace(b"\r\n", b"\n"))
+    local_copy.chmod(0o755)
+    model_dir = tmp_path / "models"
+    model_dir.mkdir(parents=True)
+    (model_dir / "AitherCore-3B-Hadamard-Mixed.gguf").write_bytes(b"gguf")
+    (model_dir / "AitherCore-3B-Omni-AudioVisionGUI-LoRA.gguf").write_bytes(b"lora")
+    (model_dir / "AitherCore-8B-Hadamard-Mixed.gguf").write_bytes(b"gguf")
+    (model_dir / "AitherCore-14B-Anima-Spine-v3-Hadamard-Mixed.gguf").write_bytes(b"gguf")
+
+    env = dict(os.environ)
+    env.update({
+        "HOME": str(tmp_path),
+        "AITHER_HOME": str(tmp_path / ".aither"),
+        "AWZEAL_MODEL_DIR": str(model_dir),
+        "AWPOOL_STATE_FILE": str(tmp_path / ".config" / "aither" / "active-posture.json"),
+        "AWZEAL_SKIP_SYSTEMCTL": "1",
+        "AWZEAL_SKIP_WAYBAR_SIGNAL": "1",
+    })
+    for size, expected_model, expected_vram in (
+        ("3b", "aithercore-3b-omni", 3400),
+        ("8b", "aithercore-8b-omni", 5200),
+        ("14b", "aithercore-14b-omni", 7800),
+    ):
+        r = subprocess.run([str(local_copy), "set", f"aithercore-{size}-omni"], env=env, capture_output=True, text=True, check=True)
+        assert f"aithercore-{size}-omni" in r.stdout
+        ap = json.loads((tmp_path / ".config" / "aither" / "active-posture.json").read_text(encoding="utf-8"))
+        assert ap["awzeal_posture"] == f"aithercore-{size}-omni"
+        assert ap["awzeal_model_id"] == expected_model
+        assert ap["expected_dgpu_vram_mb"] == expected_vram
+
+    env3 = (tmp_path / ".aither" / "awzeal-omni-aithercore-3b.env").read_text(encoding="utf-8")
+    assert "--lora" in env3 and "AitherCore-3B-Omni-AudioVisionGUI-LoRA.gguf" in env3
+    env14 = (tmp_path / ".aither" / "awzeal-omni-aithercore-14b.env").read_text(encoding="utf-8")
+    assert "AitherCore-14B-Anima-Spine-v3-Hadamard-Mixed.gguf" in env14

@@ -37,7 +37,7 @@ GPU_LEASE_FILE="${AWZEAL_GPU_LEASE_FILE:-$AITHER_HOME/awzeal-gpu-lease.json}"
 MEDIA_LEASE_FILE="$AITHER_HOME/media-hub-gpu-lease.json"
 DRAIN_URL="${AWZEAL_DRAIN_URL:-http://127.0.0.1:${AWNIX_MODEL_PORT}/v1/gpu/drain}"
 # Resident dGPU model units (the CPU 4B orchestrator holds 0 MiB VRAM and is never yielded)
-GPU_MODEL_UNITS=("awzeal-v2-5070.service" "awzeal-35b-128e-omni.service" "awzeal-local-gpu.service" "awzeal-aitherbits-4b-omni.service" "awzeal-loyal-6gb-5070.service" "$MODEL_UNIT")
+GPU_MODEL_UNITS=("awzeal-v2-5070.service" "awzeal-35b-128e-omni.service" "awzeal-local-gpu.service" "awzeal-aitherbits-4b-omni.service" "awzeal-aithercore-3b-omni.service" "awzeal-aithercore-8b-omni.service" "awzeal-aithercore-14b-omni.service" "awzeal-loyal-6gb-5070.service" "$MODEL_UNIT")
 
 DRY_RUN=0
 APPLY=0
@@ -63,7 +63,7 @@ while [[ $# -gt 0 ]]; do
     --apply) APPLY=1; shift ;;
     --json) JSON_OUT=1; shift ;;
     -h|--help)
-      echo "Usage: awzeal-model-posture <status [--json] | list [--json] | start | set <aithercore-3b|aithercore-3b-mixed|skydive-4b-omni|aithercore-8b|aithercore-8b-mixed|aithercore-14b-molora|aithercore-14b-mixed|zeal-35b-128e-omni|awzeal-35b-5070|zeal-35b-engineer|aitherapex-552b|media-orchestrator-4b|full-27b|unified-192g-app|mesh-only> | auto [--apply] [--json] | lease-yield [reason] [--json] | lease-restore [--json]> [--dry-run]"
+      echo "Usage: awzeal-model-posture <status [--json] | list [--json] | start | set <aithercore-3b|aithercore-3b-mixed|aithercore-3b-omni|skydive-4b-omni|aithercore-8b|aithercore-8b-mixed|aithercore-8b-omni|aithercore-14b-molora|aithercore-14b-mixed|aithercore-14b-omni|zeal-35b-128e-omni|awzeal-35b-5070|zeal-35b-engineer|aitherapex-552b|media-orchestrator-4b|full-27b|unified-192g-app|mesh-only> | auto [--apply] [--json] | lease-yield [reason] [--json] | lease-restore [--json]> [--dry-run]"
       exit 0
       ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
@@ -75,11 +75,14 @@ map_awnix_posture() {
     media-orchestrator-4b) echo "creator" ;;
     aithercore-3b)         echo "aithercore-3b" ;;
     aithercore-3b-mixed)   echo "aithercore-3b-mixed" ;;
+    aithercore-3b-omni)    echo "aithercore-3b-omni" ;;
     skydive-4b-omni)       echo "skydive-4b-omni" ;;
     aithercore-8b)         echo "aithercore-8b" ;;
     aithercore-8b-mixed)   echo "aithercore-8b-mixed" ;;
+    aithercore-8b-omni)    echo "aithercore-8b-omni" ;;
     aithercore-14b-molora) echo "aithercore-14b-molora" ;;
     aithercore-14b-mixed)  echo "aithercore-14b-mixed" ;;
+    aithercore-14b-omni)   echo "aithercore-14b-omni" ;;
     zeal-35b-128e-omni)    echo "zeal-35b-128e-omni" ;;
     zeal-35b-engineer)     echo "zeal-35b-engineer" ;;
     awzeal-35b-5070)       echo "local" ;;
@@ -456,6 +459,9 @@ activate_unit_exclusive() {
     "awzeal-local-gpu.service"
     "awzeal-aitherbits-4b-omni.service"
     "awzeal-aitherbits-4b.service"
+    "awzeal-aithercore-3b-omni.service"
+    "awzeal-aithercore-8b-omni.service"
+    "awzeal-aithercore-14b-omni.service"
   )
   # Always keep legacy awnix-model.service masked & stopped; never delegate to /usr/bin/awnix-model-serve
   apply_systemd mask --now "$MODEL_UNIT"
@@ -712,6 +718,16 @@ CANDIDATES = [
         "specialists": [], "headroom_note": "Bonsai 2.5 27B compatibility posture via awzeal-orchestrator.",
     },
     {
+        "posture": "aithercore-14b-omni", "family": "AitherCore", "tier_label": "AitherCore 14B Anima Omni",
+        "label": "AitherCore 14B Omni (Pixtral Vision + Whisper Audio + Anima Spine v3)", "needs_vram_mb": 7800, "needs_ram_gb": 12,
+        "gguf": ["AitherCore-14B-Anima-Spine-v3-Hadamard-Mixed.gguf", "AitherCore-14B-Hadamard-Mixed.gguf"],
+        "mmproj": "AitherCore-14B-Pixtral-mmproj-Q8_0.gguf", "model_id": "aithercore-14b-omni",
+        "pull_slug": "aithercore-14b-omni", "unit": "awzeal-aithercore-14b-omni.service",
+        "vendors": ["nvidia"], "license": "ORRL-1.0",
+        "loras": ["AitherCore-14B-Omni-AudioVisionGUI-LoRA.gguf", "AitherCore-14B-WhisperSmall-AudioProj.audioproj.gguf"],
+        "specialists": [], "headroom_note": "~7.8 GiB VRAM — flagship Western dense 14B Omni with native Pixtral vision + Whisper audio.",
+    },
+    {
         "posture": "aithercore-14b-molora", "family": "AitherCore", "tier_label": "AitherCore 14B MoLoRA",
         "label": "AitherCore 14B MoLoRA (scout · ignis · aither · auto)", "needs_vram_mb": 6900, "needs_ram_gb": 12,
         "gguf": ["AitherCore-14B-Hadamard-PTQ2_A32.gguf", "AitherCore-14B-Hadamard-Mixed.gguf"],
@@ -721,6 +737,16 @@ CANDIDATES = [
         "loras": ["AitherCore-14B-EmpiricalVerifier-LoRA.gguf"],
         "specialists": ["aithercore/scout", "aithercore/ignis", "aithercore/aither", "aithercore/auto"],
         "headroom_note": "~6.9 GiB VRAM — leaves ~5 GiB free for ArtCraft/ComfyUI coexistence on 12 GB laptops.",
+    },
+    {
+        "posture": "aithercore-8b-omni", "family": "AitherCore", "tier_label": "AitherCore 8B Omni",
+        "label": "AitherCore 8B Omni (Pixtral Vision + Whisper Audio)", "needs_vram_mb": 5200, "needs_ram_gb": 10,
+        "gguf": "AitherCore-8B-Hadamard-Mixed.gguf",
+        "mmproj": "AitherCore-8B-Pixtral-mmproj-Q8_0.gguf", "model_id": "aithercore-8b-omni",
+        "pull_slug": "aithercore-8b-omni", "unit": "awzeal-aithercore-8b-omni.service",
+        "vendors": ["nvidia"], "license": "ORRL-1.0",
+        "loras": ["AitherCore-8B-Omni-AudioVisionGUI-LoRA.gguf", "AitherCore-8B-WhisperSmall-AudioProj.audioproj.gguf"],
+        "specialists": [], "headroom_note": "~5.2 GiB VRAM — 8B dense Omni with native Pixtral vision + Whisper audio.",
     },
     {
         "posture": "aithercore-8b", "family": "AitherCore", "tier_label": "AitherCore 8B Daily",
@@ -744,6 +770,16 @@ CANDIDATES = [
             "AitherBits-4B-v3-WhisperBase-AudioProj.audioproj.gguf",
         ],
         "specialists": [], "headroom_note": "~2.6 GiB VRAM native audio/vision + MolmoWeb2 GUI grounder.",
+    },
+    {
+        "posture": "aithercore-3b-omni", "family": "AitherCore", "tier_label": "AitherCore 3B Omni SkyDive",
+        "label": "AitherCore 3B Omni (<0.7s Pixtral Vision + Whisper Audio)", "needs_vram_mb": 3400, "needs_ram_gb": 8,
+        "gguf": "AitherCore-3B-Hadamard-Mixed.gguf",
+        "mmproj": "AitherCore-3B-Pixtral-mmproj-Q8_0.gguf", "model_id": "aithercore-3b-omni",
+        "pull_slug": "aithercore-3b-omni", "unit": "awzeal-aithercore-3b-omni.service",
+        "vendors": ["nvidia"], "license": "ORRL-1.0",
+        "loras": ["AitherCore-3B-Omni-AudioVisionGUI-LoRA.gguf", "AitherCore-3B-WhisperBase-AudioProj.audioproj.gguf"],
+        "specialists": [], "headroom_note": "~3.4 GiB VRAM — 75 tok/s, 0.63s Pixtral Skydive + native Whisper audio.",
     },
     {
         "posture": "aithercore-3b-mixed", "family": "AitherCore", "tier_label": "AitherCore 3B Mixed",
@@ -1125,6 +1161,60 @@ case "$CMD" in
           "" "131072" "tq2" "aithercore-3b" "" "1" "" "$ORCH_UNIT"
         activate_unit_exclusive "$ORCH_UNIT"
         echo "awzeal-model-posture: switched to aithercore-3b-mixed (AitherCore-3B Mixed 1.77 GiB via ${ORCH_UNIT})"
+        ;;
+      aithercore-3b-omni)
+        gguf="$(require_gguf "aithercore-3b-omni" "aithercore-3b-omni" "AitherCore-3B-Hadamard-Mixed.gguf")" || exit $?
+        mmproj="$(resolve_optional_file "AitherCore-3B-Pixtral-mmproj-Q8_0.gguf")"
+        write_posture "aithercore-3b-omni" "awzeal-d" "aithercore-3b-omni" \
+          "$gguf" 3400 "--kv-fp16 --mmproj --audio-proj" \
+          "$mmproj" "8192" "fp16" "aithercore-3b,aither-grounder" "" "1" "" "awzeal-aithercore-3b-omni.service"
+        if [[ "$DRY_RUN" -eq 0 ]]; then
+          lora3="${MODEL_DIR}/AitherCore-3B-Omni-AudioVisionGUI-LoRA.gguf"
+          if [[ -s "$lora3" ]]; then
+            printf 'AWZEAL_OMNI_EXTRA_ARGS="--lora %s"\n' "$lora3" > "${AITHER_HOME}/awzeal-omni-aithercore-3b.env"
+          else
+            printf 'AWZEAL_OMNI_EXTRA_ARGS=""\n' > "${AITHER_HOME}/awzeal-omni-aithercore-3b.env"
+          fi
+        fi
+        activate_unit_exclusive "awzeal-aithercore-3b-omni.service"
+        echo "awzeal-model-posture: switched to aithercore-3b-omni (AitherCore-3B Omni: ~3.4 GiB VRAM, Pixtral Vision + Whisper Audio)"
+        ;;
+      aithercore-8b-omni)
+        gguf="$(require_gguf "aithercore-8b-omni" "aithercore-8b-omni" "AitherCore-8B-Hadamard-Mixed.gguf")" || exit $?
+        mmproj="$(resolve_optional_file "AitherCore-8B-Pixtral-mmproj-Q8_0.gguf")"
+        write_posture "aithercore-8b-omni" "awzeal-d" "aithercore-8b-omni" \
+          "$gguf" 5200 "--kv-fp16 --mmproj --audio-proj" \
+          "$mmproj" "8192" "fp16" "aithercore-8b" "" "1" "" "awzeal-aithercore-8b-omni.service"
+        if [[ "$DRY_RUN" -eq 0 ]]; then
+          lora8="${MODEL_DIR}/AitherCore-8B-Omni-AudioVisionGUI-LoRA.gguf"
+          if [[ -s "$lora8" ]]; then
+            printf 'AWZEAL_OMNI_EXTRA_ARGS="--lora %s"\n' "$lora8" > "${AITHER_HOME}/awzeal-omni-aithercore-8b.env"
+          else
+            printf 'AWZEAL_OMNI_EXTRA_ARGS=""\n' > "${AITHER_HOME}/awzeal-omni-aithercore-8b.env"
+          fi
+        fi
+        activate_unit_exclusive "awzeal-aithercore-8b-omni.service"
+        echo "awzeal-model-posture: switched to aithercore-8b-omni (AitherCore-8B Omni: ~5.2 GiB VRAM, Pixtral Vision + Whisper Audio)"
+        ;;
+      aithercore-14b-omni)
+        gguf="$(require_gguf "aithercore-14b-omni" "aithercore-14b-omni" "AitherCore-14B-Anima-Spine-v3-Hadamard-Mixed.gguf" "AitherCore-14B-Hadamard-Mixed.gguf")" || exit $?
+        mmproj="$(resolve_optional_file "AitherCore-14B-Pixtral-mmproj-Q8_0.gguf")"
+        write_posture "aithercore-14b-omni" "awzeal-d" "aithercore-14b-omni" \
+          "$gguf" 7800 "--kv-fp16 --mmproj --audio-proj" \
+          "$mmproj" "8192" "fp16" "aithercore-14b,aithercore-14b-anima" "" "1" "" "awzeal-aithercore-14b-omni.service"
+        if [[ "$DRY_RUN" -eq 0 ]]; then
+          lora14="${MODEL_DIR}/AitherCore-14B-Omni-AudioVisionGUI-LoRA.gguf"
+          {
+            printf 'AWZEAL_AITHERCORE_14B_GGUF="%s/%s"\n' "$MODEL_DIR" "$gguf"
+            if [[ -s "$lora14" ]]; then
+              printf 'AWZEAL_OMNI_EXTRA_ARGS="--lora %s"\n' "$lora14"
+            else
+              printf 'AWZEAL_OMNI_EXTRA_ARGS=""\n'
+            fi
+          } > "${AITHER_HOME}/awzeal-omni-aithercore-14b.env"
+        fi
+        activate_unit_exclusive "awzeal-aithercore-14b-omni.service"
+        echo "awzeal-model-posture: switched to aithercore-14b-omni (AitherCore-14B Anima Omni: ~7.8 GiB VRAM, Pixtral Vision + Whisper Audio)"
         ;;
       aithercore-8b)
         gguf="$(require_gguf "aithercore-8b" "aithercore-8b-ptq2" "AitherCore-8B-Hadamard-PTQ2_A32.gguf" "AitherCore-8B-Hadamard-Mixed.gguf")" || exit $?

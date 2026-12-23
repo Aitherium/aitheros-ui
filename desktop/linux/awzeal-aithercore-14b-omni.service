@@ -1,0 +1,36 @@
+[Unit]
+Description=AitherCore-14B Anima Omni (Spine-v3 Hadamard-Mixed + Native Pixtral Vision + Whisper-Small Audio on awzeal-d :10000)
+Conflicts=awzeal-orchestrator.service awnix-model.service awzeal-v2-5070.service awzeal-35b-128e-omni.service awzeal-aitherbits-4b-omni.service awzeal-aitherbits-4b.service awzeal-local-gpu.service awzeal-loyal-6gb-5070.service awzeal-aithercore-3b-omni.service awzeal-aithercore-8b-omni.service
+After=default.target
+ConditionPathExists=%h/.local/share/awnix/models/AitherCore-14B-Pixtral-mmproj-Q8_0.gguf
+
+[Service]
+Type=simple
+Environment=LD_LIBRARY_PATH=%h/awzeal-dyn/out-aithercore-omni:%h/awzeal-dyn/out-v3:%h/awzeal-dyn/out-bonsai:/usr/local/cuda/lib64:/usr/local/cuda/targets/x86_64-linux/lib:/opt/awzeal/out-bonsai
+Environment=AWZEAL_KV_FP16=1
+Environment=AWZEAL_PREFIX_KV=1
+Environment=AWZEAL_PKV_MIN_TOKENS=64
+Environment=AWZEAL_PKV_MAX_ENTRIES=4
+Environment=AWZEAL_MMPROJ_Q8_RESIDENT=1
+Environment=AWZEAL_MMPROJ_RELEASE_SCRATCH=1
+Environment=AWZEAL_AITHERCORE_14B_GGUF=%h/.local/share/awnix/models/AitherCore-14B-Anima-Spine-v3-Hadamard-Mixed.gguf
+EnvironmentFile=-%h/.aither/awzeal-omni-aithercore-14b.env
+ExecStart=%h/.local/bin/awzeal-d \
+  --gguf ${AWZEAL_AITHERCORE_14B_GGUF} \
+  --mmproj %h/.local/share/awnix/models/AitherCore-14B-Pixtral-mmproj-Q8_0.gguf \
+  --audio-proj %h/.local/share/awnix/models/AitherCore-14B-WhisperSmall-AudioProj.audioproj.gguf \
+  --whisper-gguf %h/.local/share/awnix/models/whisper-small-q8_0.gguf \
+  --lib %h/awzeal-dyn/out-aithercore-omni/libawzeal_cuda.so \
+  --model-id aithercore-14b-omni \
+  --extra-aliases aithercore-14b,aithercore-14b-mixed,aithercore-14b-anima,default \
+  --host 127.0.0.1 \
+  --port 10000 \
+  --max-ctx 8192 \
+  --n-slots 1 \
+  --vram-headroom-gib 0.75 \
+  $AWZEAL_OMNI_EXTRA_ARGS
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
