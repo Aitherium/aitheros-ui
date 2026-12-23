@@ -20,7 +20,7 @@ const path = require("node:path");
 const { spawn } = require("node:child_process");
 
 function defaultStripBin(home = os.homedir()) {
-  return path.join(home, ".local", "bin", "awnix-window-strip");
+  return path.posix.join(home, ".local", "bin", "awnix-window-strip");
 }
 
 function isHyprlandHost({
@@ -37,7 +37,7 @@ function isHyprlandHost({
   if (env && env.HYPRLAND_INSTANCE_SIGNATURE) return true;
   const rtDir = (env && env.XDG_RUNTIME_DIR) || (getuid ? `/run/user/${getuid()}` : "");
   if (!rtDir) return false;
-  const hyprDir = path.join(rtDir, "hypr");
+  const hyprDir = path.posix.join(rtDir, "hypr");
   try {
     if (!existsSync(hyprDir)) return false;
     const entries = readdirSync(hyprDir);
