@@ -571,9 +571,27 @@ def test_screenshot_defaults_non_interrupting_toast_and_click_to_open(tmp_path: 
     fresh_home = tmp_path / "fresh-home"
     fresh_home.mkdir()
     defaults = cfg.load_capture_settings(home=fresh_home)
+    assert defaults["schema"] == 2
     assert defaults["save_mode"] == "auto"
     assert defaults["open_studio_after_capture"] is False
     assert defaults["auto_open"] is False
+
+    # 1b. Legacy schema=1 config with intrusive review+auto-open migrates once to toast mode,
+    #     while explicit opt-in after schema=2 is preserved.
+    legacy_home = tmp_path / "legacy-home"
+    legacy_cfg_p = legacy_home / ".config" / "awnix" / "capture-settings.json"
+    legacy_cfg_p.parent.mkdir(parents=True, exist_ok=True)
+    legacy_cfg_p.write_text(
+        json.dumps({"schema": 1, "save_mode": "review", "open_studio_after_capture": True, "auto_open": True}) + "\n",
+        encoding="utf-8",
+    )
+    migrated = cfg.load_capture_settings(home=legacy_home)
+    assert migrated["schema"] == 2
+    assert migrated["save_mode"] == "auto"
+    assert migrated["open_studio_after_capture"] is False
+    explicit = cfg.save_capture_settings({"save_mode": "review", "open_studio_after_capture": True}, home=legacy_home)
+    assert explicit["schema"] == 2 and explicit["save_mode"] == "review" and explicit["open_studio_after_capture"] is True
+    assert cfg.load_capture_settings(home=legacy_home)["save_mode"] == "review"
 
     # 2. finalize_capture_output on fresh home saves screenshot + returns notify_saved (not studio_review/studio_auto)
     raw_png = tmp_path / "shot.png"

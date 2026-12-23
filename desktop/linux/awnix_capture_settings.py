@@ -25,6 +25,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
+SCHEMA_VERSION = 2
 VALID_SAVE_MODES = ("review", "prompt", "auto")
 VALID_QUALITIES = ("standard", "high", "lossless")
 VALID_FORMATS = ("mp4", "gif", "webm", "replay")
@@ -54,7 +55,7 @@ def staging_dir(rt_dir: Optional[Path] = None) -> Path:
 def default_capture_settings(home: Optional[Path] = None) -> Dict[str, Any]:
     h = home or Path.home()
     return {
-        "schema": 1,
+        "schema": SCHEMA_VERSION,
         "screenshots_dir": str(h / "Pictures" / "Screenshots"),
         "recordings_dir": str(h / "Videos" / "Recordings"),
         "save_mode": "auto",  # "auto" | "review" | "prompt"
@@ -103,13 +104,31 @@ def load_capture_settings(home: Optional[Path] = None) -> Dict[str, Any]:
             pass
 
     sp = settings_path(home=h)
+    migrated_v2 = False
     if sp.is_file():
         try:
             raw = json.loads(sp.read_text(encoding="utf-8", errors="ignore"))
             if isinstance(raw, dict):
                 cfg.update(raw)
+                try:
+                    raw_schema = int(raw.get("schema") or 1)
+                except (TypeError, ValueError):
+                    raw_schema = 1
+                if raw_schema < SCHEMA_VERSION:
+                    # One-time migration off legacy schema=1 intrusive auto-popup defaults
+                    if (
+                        str(raw.get("save_mode") or "").strip().lower() == "review"
+                        and bool(raw.get("open_studio_after_capture", True))
+                    ):
+                        cfg["save_mode"] = "auto"
+                        cfg["open_studio_after_capture"] = False
+                        cfg["auto_open"] = False
+                    cfg["schema"] = SCHEMA_VERSION
+                    migrated_v2 = True
         except Exception:
             pass
+
+    cfg["schema"] = SCHEMA_VERSION
 
     cfg["screenshots_dir"] = _normalize_dir(cfg.get("screenshots_dir"), h / "Pictures" / "Screenshots")
     cfg["recordings_dir"] = _normalize_dir(cfg.get("recordings_dir"), h / "Videos" / "Recordings")
@@ -151,6 +170,14 @@ def load_capture_settings(home: Optional[Path] = None) -> Dict[str, Any]:
         cfg["recent_dirs"] = dedup[:8]
     else:
         cfg["recent_dirs"] = []
+    if migrated_v2:
+        try:
+            sp.parent.mkdir(parents=True, exist_ok=True)
+            tmp = sp.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, sp)
+        except OSError:
+            pass
     return cfg
 
 
@@ -159,8 +186,9 @@ def save_capture_settings(updates: Dict[str, Any], *, home: Optional[Path] = Non
     cur = load_capture_settings(home=h)
     if isinstance(updates, dict):
         for k, v in updates.items():
-            if k in cur:
+            if k in cur and k != "schema":
                 cur[k] = v
+    cur["schema"] = SCHEMA_VERSION
     # Re-normalize
     sp = settings_path(home=h)
     sp.parent.mkdir(parents=True, exist_ok=True)
