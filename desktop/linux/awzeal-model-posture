@@ -1309,9 +1309,13 @@ case "$CMD" in
 import json, sys
 d = json.load(sys.stdin)
 for c in d.get("candidates", []):
-    avail = "available" if c.get("available") else f"missing ({c.get(\"install_hint\") or \"not on disk\"})"
+    hint = c.get("install_hint") or "not on disk"
+    avail = "available" if c.get("available") else f"missing ({hint})"
     mark = "*" if c.get("posture") == d.get("current") else " "
-    print(f"{mark} {c[\"posture\"]:22s} model={c.get(\"model_id\") or \"-\":24s} unit={c.get(\"unit\") or \"-\":32s} {avail}")
+    posture = c["posture"]
+    mid = c.get("model_id") or "-"
+    unit = c.get("unit") or "-"
+    print(f"{mark} {posture:22s} model={mid:24s} unit={unit:32s} {avail}")
 '
     else
       AWZEAL_PLAN_JSON="$plan" python3 - "$POSTURE_FILE" "$MODEL_DIR" "$CMD" <<'PY'

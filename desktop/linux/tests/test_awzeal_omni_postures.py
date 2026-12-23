@@ -275,3 +275,5 @@ def test_aithercore_omni_units_postures_and_fleet_checkin(tmp_path: Path) -> Non
     assert "--lora" in env3 and "AitherCore-3B-Omni-AudioVisionGUI-LoRA.gguf" in env3
     env14 = (tmp_path / ".aither" / "awzeal-omni-aithercore-14b.env").read_text(encoding="utf-8")
     assert "AitherCore-14B-Anima-Spine-v3-Hadamard-Mixed.gguf" in env14
+    rlist = subprocess.run([str(local_copy), "list"], env=env, capture_output=True, text=True, check=True)
+    assert "aithercore-3b-omni" in rlist.stdout and "aithercore-14b-omni" in rlist.stdout
