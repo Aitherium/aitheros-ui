@@ -64,12 +64,27 @@ if (-not $enabled) {
 }
 
 # Sync portable Desk preferences via awsettings (best-effort, non-blocking)
+# Canonical live preferences hub is https://app.aitherium.com/api/settings/preferences
+# (api.aitherium.com returns 404; dead local 127.0.0.1:3003 refuses connections).
 $awsettingsSync = "skipped"
 if (-not $DryRun) {
+  $canonicalPrefsUrl = "https://app.aitherium.com/api/settings/preferences"
+  $awCfgPath = Join-Path $HOME ".awsettings\config.json"
+  if (Test-Path $awCfgPath) {
+    try {
+      $awCfg = Get-Content -Path $awCfgPath -Raw | ConvertFrom-Json
+      $curUrl = [string]($awCfg.url)
+      if (-not $curUrl -or $curUrl -match "api\.aitherium\.com/api/settings/preferences|127\.0\.0\.1:3003") {
+        $awCfg | Add-Member -NotePropertyName url -NotePropertyValue $canonicalPrefsUrl -Force
+        [System.IO.File]::WriteAllText($awCfgPath, (($awCfg | ConvertTo-Json -Depth 5) + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+      }
+    } catch { }
+  }
   $awCmd = Get-Command awsettings -ErrorAction SilentlyContinue
   if ($awCmd) {
     try {
-      & $awCmd.Source --quiet --domain desk pull *> $null
+      $targetUrl = if ($env:AWSETTINGS_URL) { $env:AWSETTINGS_URL } else { $canonicalPrefsUrl }
+      & $awCmd.Source --url $targetUrl --quiet --domain desk pull *> $null
       $awsettingsSync = if ($LASTEXITCODE -eq 0) { "ok" } else { "error:$LASTEXITCODE" }
     } catch {
       $awsettingsSync = "error"

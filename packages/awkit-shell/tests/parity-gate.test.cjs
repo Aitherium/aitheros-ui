@@ -198,11 +198,12 @@ test("cross-OS parity gate: Linux Waybar Omni pills, wake-word manifest, and Fai
     assert.match(mainSrc, /function sendBubble[\s\S]{0,900}encasingShell\.showBubble\(/, "Windows sendBubble must use unified awnix0 Fairy Card");
   }
 
-  // 2. Linux Waybar right-side Omni pills match Windows encasing-shell-topbar.html
+  // 2. Linux Waybar consolidated top-left workspace+mode pill & right-side Omni pills match Windows encasing-shell-topbar.html
   const waybarJsonc = fs.readFileSync(path.join(syncTool.UI_ROOT, "desktop", "linux", "waybar.jsonc"), "utf8");
   const topbarHtml = fs.readFileSync(awkit.resolveSurfacePath("topbar"), "utf8");
+  const wsMenuHtml = fs.readFileSync(awkit.resolveSurfacePath("workspaceMenu"), "utf8");
   const omniPairs = [
-    ["custom/layout", 'id="layoutBtn"'],
+    ["custom/workspace", 'id="workspacePill"'],
     ["custom/recording", 'id="recBtn"'],
     ["custom/trio", 'id="trioPill"'],
     ["custom/sysops", 'id="sysopsPill"'],
@@ -214,6 +215,9 @@ test("cross-OS parity gate: Linux Waybar Omni pills, wake-word manifest, and Fai
     assert.ok(waybarJsonc.includes(`"${linuxMod}"`), `Linux waybar.jsonc missing ${linuxMod}`);
     assert.ok(topbarHtml.includes(winId), `Windows encasing-shell-topbar.html drifted from Linux ${linuxMod} (missing ${winId})`);
   }
+  assert.ok(!topbarHtml.includes('id="brandBtn"'), "Consolidated Windows topbar must not duplicate legacy #brandBtn beside #workspacePill");
+  assert.ok(!topbarHtml.includes('id="layoutBtn"'), "Consolidated Windows topbar must fold mode switching into slot-0 #workspacePill (matching awnix0)");
+  assert.match(wsMenuHtml, /HomeOS[\s\S]*AitherOS[\s\S]*UprizeOS[\s\S]*Zen Mode/, "Windows Dark Glass workspace-menu popover must expose 2x2 awnix0 Desktop Modes");
 
   // 3. Canonical aw* Bot Stack Contract (vertical + horizontal) wired into GargBot & Desk
   const botStackPath = path.join(syncTool.UI_ROOT, "packages", "awkit-shell", "shared", "aw-bot-stack-manifest.json");

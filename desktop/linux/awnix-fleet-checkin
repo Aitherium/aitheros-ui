@@ -3425,10 +3425,29 @@ def run_checkin(
 
     if not dry_run:
         # Best-effort portable Desk settings sync via awsettings (matches Windows fleet-checkin)
+        canonical_prefs_url = "https://app.aitherium.com/api/settings/preferences"
+        aw_cfg_path = h / ".awsettings" / "config.json"
+        if aw_cfg_path.is_file():
+            try:
+                aw_cfg = json.loads(aw_cfg_path.read_text(encoding="utf-8"))
+                cur_url = str(aw_cfg.get("url") or "")
+                if (
+                    isinstance(aw_cfg, dict)
+                    and (
+                        not cur_url
+                        or "api.aitherium.com/api/settings/preferences" in cur_url
+                        or "127.0.0.1:3003" in cur_url
+                    )
+                ):
+                    aw_cfg["url"] = canonical_prefs_url
+                    _atomic_write_json(aw_cfg_path, aw_cfg)
+            except Exception:
+                pass
         aw_bin = shutil.which("awsettings")
         awsettings_pull = "unavailable"
         if aw_bin:
-            rc_aw, _, _ = run_cmd([aw_bin, "--quiet", "--domain", "desk", "pull"], timeout=6)
+            target_url = (os.environ.get("AWSETTINGS_URL") or "").strip() or canonical_prefs_url
+            rc_aw, _, _ = run_cmd([aw_bin, "--url", target_url, "--quiet", "--domain", "desk", "pull"], timeout=6)
             if rc_aw == 0:
                 awsettings_pull = "ok"
             elif rc_aw == 2:

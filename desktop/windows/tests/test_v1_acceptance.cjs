@@ -209,14 +209,16 @@ function createMockAppBar() {
 
 // ── R1: Zen Mode, Tray Entry, #layoutBtn, Clamping & "Aither" Click Targets ───
 
-test("R1: Windows/Electron topbar exposes #layoutBtn, hotbar exposes Aither->app.cmdctr, and gargbot-shell clamps compact height", () => {
+test("R1: Windows/Electron topbar consolidates Mode & Workspace pill, hotbar exposes Aither->app.cmdctr, and gargbot-shell clamps compact height", () => {
   const topHtml = fs.readFileSync(path.join(WIN_DIR, "encasing-shell-topbar.html"), "utf8");
+  const wsMenuHtml = fs.readFileSync(path.join(WIN_DIR, "encasing-shell-workspace-menu.html"), "utf8");
   const hotbarHtml = fs.readFileSync(path.join(WIN_DIR, "encasing-shell-hotbar.html"), "utf8");
   const gargHtml = fs.readFileSync(path.join(WIN_DIR, "gargbot-shell.html"), "utf8");
 
-  assert.match(topHtml, /id="layoutBtn"/, "topbar must expose #layoutBtn Zen toggle pill");
-  assert.match(topHtml, /shell\.(zen|layout-toggle|set-layout)/, "topbar #layoutBtn must dispatch Zen layout action");
-  assert.match(topHtml, /id="brandBtn"[\s\S]*data-cmd="launcher\.open"/, "topbar brandBtn must open launcher");
+  assert.match(topHtml, /id="workspacePill"/, "topbar must expose consolidated #workspacePill at slot 0");
+  assert.match(topHtml, /updateConsolidatedPill/, "topbar must update consolidated pill across Zen/HomeOS/AitherOS/UprizeOS modes");
+  assert.match(topHtml, /launcher\.open/, "right-clicking consolidated #workspacePill must open launcher");
+  assert.match(wsMenuHtml, /api\.setLayout\?\.\("zen"\)/, "workspace-menu popover must dispatch Zen layout action");
   assert.match(hotbarHtml, /lb:\s*"Aither",\s*cmd:\s*"app\.cmdctr"/, "hotbar SPIRITS F1 Aither slot must target app.cmdctr");
   assert.match(hotbarHtml, /api\.run\?\.\(it\.cmd\)/, "hotbar slot click handler must dispatch it.cmd via api.run");
   assert.match(gargHtml, /overflow-y:\s*auto/i, "gargbot-shell.html must remain scrollable on compact heights");
@@ -325,12 +327,14 @@ test("R1: createEncasingShell Zen Mode unregisters AppBars, clamps openGargbot/o
 
 // ── R2: "Aitherium" Top-Bar Brand, Workspace Dropdown & Unified workspace.json ──
 
-test("R2: Topbar displays Aitherium workspace pill and openWorkspaceMenu dropdown + Settings contextmenu", () => {
+test("R2: Topbar displays consolidated Aitherium Mode & Workspace pill and Dark Glass openWorkspaceMenu popover", () => {
   const topHtml = fs.readFileSync(path.join(WIN_DIR, "encasing-shell-topbar.html"), "utf8");
+  const wsMenuHtml = fs.readFileSync(path.join(WIN_DIR, "encasing-shell-workspace-menu.html"), "utf8");
   assert.match(topHtml, /id="workspacePill"/);
   assert.match(topHtml, /id="workspaceName"[^>]*>Aitherium</, "Unbranded workspace pill must default to Aitherium");
   assert.match(topHtml, /api\.openWorkspaceMenu\?\.\(/, "Clicking workspace pill must invoke api.openWorkspaceMenu");
-  assert.match(topHtml, /workspacePill[\s\S]*contextmenu[\s\S]*settings\.open/, "Right-clicking workspace pill must open settings");
+  assert.match(topHtml, /contextmenu[\s\S]*launcher\.open/, "Right-clicking consolidated workspace pill must open Launcher (awnix0 parity)");
+  assert.match(wsMenuHtml, /settings\.open/, "Workspace popover Quick Actions must expose Workspace Settings");
 });
 
 test("R2: Unified ~/.aither/workspace.json schema (with oidc_issuer), bidirectional mirroring, and no layout_mode pollution", { skip: !hasDeskElectron() }, () => {
