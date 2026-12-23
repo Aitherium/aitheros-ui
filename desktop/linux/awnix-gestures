@@ -99,6 +99,7 @@ _RATIONAL_SCALES: tuple[tuple[int, int], ...] = (
 
 _WINDOW_OPACITY: dict[str, float] = {}
 _LAST_MIN_TS: float = 0.0
+_LAST_MIN_WS: int = 0
 _MT_PINCH_LOCK = threading.Lock()
 _MT_PINCH_ACTIVE: bool = False
 _MT_PINCH_SUPPRESS_UNTIL: float = 0.0
@@ -440,8 +441,14 @@ def hypr_dispatch(*args: str) -> None:
         return
     # Fast Unix socket path for non-exec dispatches; exec also works natively over socket!
     payload = "dispatch " + " ".join(clean)
-    if _hypr_socket(payload, timeout=0.6) is not None:
-        return
+    reply = _hypr_socket(payload, timeout=0.6)
+    if reply is not None:
+        r_clean = reply.strip()
+        if r_clean in ("", "ok"):
+            return
+        print(f"[gesture] hypr_dispatch socket_reply payload={payload!r} reply={r_clean!r}", flush=True)
+        if "no window found" in r_clean.lower():
+            return
     try:
         subprocess.run(
             ["hyprctl", "dispatch", *args],
@@ -495,11 +502,18 @@ def _load_layout_mode() -> str:
     return "cascade"
 
 
+_STAGE_MUTATING_CMDS = frozenset({
+    "park", "promote", "pair", "next", "prev", "on", "off", "toggle", "snap", "restore-minimized",
+})
+
+
 def _stage_ipc(payload: dict[str, Any], timeout: float = 0.4) -> dict[str, Any] | None:
     if not STAGE_SOCK.exists():
         return None
+    cmd = str(payload.get("cmd") or "").strip().lower()
+    eff_timeout = max(float(timeout), 1.25) if cmd in _STAGE_MUTATING_CMDS else float(timeout)
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(timeout)
+    s.settimeout(eff_timeout)
     try:
         s.connect(str(STAGE_SOCK))
         s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
@@ -824,13 +838,30 @@ def _cursor_pos() -> tuple[int, int]:
     return 0, 0
 
 
+def _is_mmo_hotbar_enabled() -> bool:
+    try:
+        cfg_p = Path.home() / ".config/awnix/desktop.json"
+        if cfg_p.is_file():
+            raw = json.loads(cfg_p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(raw, dict):
+                mods = raw.get("modules")
+                if isinstance(mods, dict) and "mmo_hotbar" in mods:
+                    return bool(mods["mmo_hotbar"])
+    except Exception:
+        pass
+    return False
+
+
 def _is_cursor_on_bottom_hotbar(cy: int) -> bool:
     mons = _hypr_json(["monitors"]) or []
     mon = next((m for m in mons if m.get("focused")), mons[0] if mons else None)
     if not mon:
-        return cy >= 1095
+        return _is_mmo_hotbar_enabled() and cy >= 1095
     _, my, _, mh, res = _monitor_logical_rect(mon)
-    bot_r = res[3] if len(res) > 3 else 56
+    bot_r = res[3] if len(res) > 3 else 0
+    # Never steal 3F Swipe Up in the bottom 64px when no bottom hotbar is active!
+    if bot_r < 24 and not _is_mmo_hotbar_enabled():
+        return False
     return cy >= (my + mh - max(64, bot_r + 16))
 
 
@@ -1637,9 +1668,11 @@ class SwipeDownMinimizer:
         cur_alpha: float,
         was_floating: bool = False,
     ) -> None:
-        global _LAST_MIN_TS
+        global _LAST_MIN_TS, _LAST_MIN_WS
         if not addr:
             return
+        _aw_cur = _hypr_json(["activeworkspace"])
+        min_ws_id = int(_aw_cur.get("id") or 0) if isinstance(_aw_cur, dict) else 0
         sx, sy, sw, sh = cur_rect
         ox, oy, ow, oh = orig_rect
         wx, wy, ww, wh = work
@@ -1676,6 +1709,7 @@ class SwipeDownMinimizer:
             resp = _stage_ipc({"cmd": "park", "addr": addr})
             if resp and resp.get("ok"):
                 _LAST_MIN_TS = time.monotonic()
+                _LAST_MIN_WS = int(resp.get("workspace") or min_ws_id or 0)
                 print(f"[gesture] swipe_down_min mode=stage addr={addr}", flush=True)
                 return
             try:
@@ -1689,12 +1723,14 @@ class SwipeDownMinimizer:
                 )
                 if r.returncode == 0:
                     _LAST_MIN_TS = time.monotonic()
+                    _LAST_MIN_WS = min_ws_id
                     print(f"[gesture] swipe_down_min mode=stage-cli addr={addr}", flush=True)
                     return
             except Exception:
                 pass
 
         _LAST_MIN_TS = time.monotonic()
+        _LAST_MIN_WS = min_ws_id
         print(f"[gesture] swipe_down_min mode=dock addr={addr} was_floating={was_floating}", flush=True)
         # Delegate dock minimize to canonical awnix_wm kernel (guarantees fail-safe special:hotbar
         # landing, restores full orig_rect + alpha 1.00, and NEVER retiles inside special:*).
@@ -2309,13 +2345,50 @@ class SwipeDownCloser:
         was_floating: bool,
         fullscreen_only: bool,
     ) -> None:
-        """If the app stayed open (e.g. 'Save unsaved changes?' dialog), restore full size & opacity."""
+        """Retry polite close once on slow/XWayland windows; restore geometry if an unsaved-changes modal kept it open."""
+        def _find_client() -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+            clients = [c for c in (_hypr_json(["clients"]) or []) if isinstance(c, dict)]
+            cur = next((c for c in clients if str(c.get("address") or "") == addr), None)
+            return cur, clients
+
+        def _has_modal_on_ws(clients: list[dict[str, Any]], ws_id: int) -> bool:
+            if ws_id <= 0:
+                return False
+            return any(
+                int((c.get("workspace") or {}).get("id") or 0) == ws_id
+                and c.get("mapped", True)
+                and _is_portal_window(c)
+                for c in clients
+            )
+
         def _check() -> None:
-            time.sleep(0.24)
-            clients = _hypr_json(["clients"]) or []
-            if any(isinstance(c, dict) and str(c.get("address") or "") == addr for c in clients):
-                print(f"[gesture] close_target still_open addr={addr} restoring_geometry", flush=True)
-                self._restore_window(addr, orig_rect, was_floating, fullscreen_only)
+            time.sleep(0.32)
+            cur, clients = _find_client()
+            if cur is None:
+                return
+            ws_id = int((cur.get("workspace") or {}).get("id") or 0)
+            if not _has_modal_on_ws(clients, ws_id):
+                # Some XWayland / Chromium --app windows ignore unfocused closewindow; focus + polite close once.
+                print(f"[gesture] close_target retry_focused addr={addr}", flush=True)
+                _hypr_batch([
+                    f"dispatch focuswindow address:{addr}",
+                    f"dispatch closewindow address:{addr}",
+                ])
+                time.sleep(0.28)
+                cur, clients = _find_client()
+                if cur is None:
+                    return
+                if not _has_modal_on_ws(clients, ws_id):
+                    _hypr_batch([
+                        f"dispatch focuswindow address:{addr}",
+                        "dispatch killactive",
+                    ])
+                    time.sleep(0.32)
+                    cur, _ = _find_client()
+                    if cur is None:
+                        return
+            print(f"[gesture] close_target still_open addr={addr} restoring_geometry", flush=True)
+            self._restore_window(addr, orig_rect, was_floating, fullscreen_only)
         threading.Thread(target=_check, daemon=True).start()
 
     def _animate_implode_close(
@@ -3377,6 +3450,7 @@ def _close_target_user_window(target: dict[str, Any] | None = None, *, ws_before
     if _awnix_wm is not None:
         res = _awnix_wm.close_window(addr, client=win, _hypr_dispatch_fn=hypr_dispatch)
         if not res.get("ok"):
+            print(f"[gesture] close_target rejected addr={addr} reason={res.get('reason') or res.get('error')!r}", flush=True)
             return False
     else:
         hypr_dispatch("closewindow", f"address:{addr}")
@@ -3434,7 +3508,7 @@ def trigger_swipe(
     ws_before: int = 0,
     super_held_override: bool | None = None,
 ) -> None:
-    global _LAST_MIN_TS
+    global _LAST_MIN_TS, _LAST_MIN_WS
     cfg = load_config()
     dist = math.hypot(dx, dy)
     min_dist = float(cfg.get("swipe_min_dist", 38.0))
@@ -3575,19 +3649,25 @@ def trigger_swipe(
                 and int((c.get("workspace") or {}).get("id") or 0) == active_ws_id
                 and not _is_pinch_ignored_client(c)
             ]
-            recent_min = (time.monotonic() - _LAST_MIN_TS) <= 10.0
+            recent_min = (time.monotonic() - _LAST_MIN_TS) <= 10.0 and (_LAST_MIN_WS <= 0 or _LAST_MIN_WS == active_ws_id)
             if (has_docked and recent_min) or (docked_here and not ws_user_windows):
                 _LAST_MIN_TS = 0.0
+                _LAST_MIN_WS = 0
+                print(f"[gesture] swipe_3f_up action=hotbar_recall ws={active_ws_id}", flush=True)
                 hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} recall")
                 return
             if staged_on_ws and (recent_min or not ws_user_windows):
                 _LAST_MIN_TS = 0.0
-                if not (_stage_ipc({"cmd": "promote", "addr": str(staged_on_ws[0].get("address") or "")}) or {}).get("ok"):
-                    hypr_dispatch("exec", f"{_bin('awnix-stage')} promote {staged_on_ws[0].get('address')}")
+                _LAST_MIN_WS = 0
+                st_addr = str(staged_on_ws[0].get("address") or "")
+                print(f"[gesture] swipe_3f_up action=stage_promote addr={st_addr} ws={active_ws_id}", flush=True)
+                if not (_stage_ipc({"cmd": "promote", "addr": st_addr}) or {}).get("ok"):
+                    hypr_dispatch("exec", f"{_bin('awnix-stage')} promote {st_addr}")
                 return
             # 3) Configurable 3F Up primary action (default: fullscreen-isolate active window!)
             up_mode = str(cfg.get("swipe_3f_up") or "fullscreen-isolate").strip().lower()
             if up_mode == "overview":
+                print(f"[gesture] swipe_3f_up action=overview ws={active_ws_id}", flush=True)
                 if not _scrubber_ipc({"cmd": "toggle"}, auto_start=True):
                     hypr_dispatch("exec", f"{_bin('awnix-desktop-scrubber')} toggle")
                 return
@@ -3595,10 +3675,11 @@ def trigger_swipe(
                 aw = _resolve_active_user_window()
                 if aw:
                     addr = str(aw.get("address") or "").strip()
+                    print(f"[gesture] swipe_3f_up action=maximize addr={addr} ws={active_ws_id}", flush=True)
                     if _is_win_fullscreen(aw):
                         hypr_dispatch("exec", f"{_bin('awnix-layout-mode')} exit-fullscreen")
                     elif addr:
-                        _hypr_batch([f"dispatch focuswindow address:{addr}", "dispatch fullscreen 1"])
+                        _hypr_batch([f"dispatch focuswindow address:{addr}", "dispatch fullscreenstate 1 0"])
                     else:
                         hypr_dispatch("fullscreen", "1")
                     return
@@ -3607,9 +3688,11 @@ def trigger_swipe(
             if aw:
                 addr = str(aw.get("address") or "").strip()
                 cmd = f"{_bin('awnix-layout-mode')} fullscreen-isolate {addr}".strip()
+                print(f"[gesture] swipe_3f_up action=fullscreen-isolate addr={addr} ws={active_ws_id}", flush=True)
                 hypr_dispatch("exec", cmd)
                 return
             if docked_here:
+                print(f"[gesture] swipe_3f_up action=hotbar_recall_all ws={active_ws_id}", flush=True)
                 hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} recall-all")
             return
 
@@ -3656,9 +3739,11 @@ def trigger_swipe(
                 resp = _stage_ipc({"cmd": "park", "addr": addr})
                 if resp and resp.get("ok"):
                     _LAST_MIN_TS = time.monotonic()
+                    _LAST_MIN_WS = int(resp.get("workspace") or (aw.get("workspace") or {}).get("id") or 0)
                     return
             # In Auto-Tile / Zen mode -> Dock THAT EXACT target window & remember for immediate 3F Up recall
             _LAST_MIN_TS = time.monotonic()
+            _LAST_MIN_WS = int((aw.get("workspace") or {}).get("id") or 0)
             hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} send-active {addr}")
             return
 

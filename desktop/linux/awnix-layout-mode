@@ -964,7 +964,13 @@ def plan_fullscreen_isolate(
 
 
 def apply_fullscreen_isolate(target_addr: str = "") -> Dict[str, Any]:
-    """Execute fullscreen-isolate on the targeted or active Hyprland workspace app."""
+    """Execute fullscreen-isolate on the targeted or active Hyprland workspace app.
+
+    Uses two-phase dispatch when transitioning a floating (e.g. Stage Manager) window to
+    tiled + maximized fullscreen because Hyprland 0.45+ drops `fullscreen` sent in the same
+    `[[BATCH]]` frame as `settiled`, and uses deterministic `fullscreenstate 1 0` with a
+    live post-dispatch verification retry so 3F Swipe Up never silently leaves `fullscreen=0`.
+    """
     _touch_self()
     aw = hypr_json(["activewindow"]) or {}
     aws = hypr_json(["activeworkspace"]) or {}
@@ -974,7 +980,42 @@ def apply_fullscreen_isolate(target_addr: str = "") -> Dict[str, Any]:
     target = _resolve_target_client(target_addr, aw, clients, active_ws_id=ws_id or None)
     homes = _awnix_wm.load_minimized_homes() if _awnix_wm is not None else None
     plan = plan_fullscreen_isolate(target, clients, workspaces, minimized_homes=homes)
-    if plan["cmds"]:
+    if plan["action"] == "fullscreen_isolate" and isinstance(target, dict) and target.get("address"):
+        taddr = str(target["address"])
+        move_cmds = [c for c in plan["cmds"] if c.startswith("dispatch movetoworkspacesilent ")]
+        if target.get("floating"):
+            phase1 = list(move_cmds) + [
+                f"dispatch settiled address:{taddr}",
+                f"dispatch focuswindow address:{taddr}",
+            ]
+            hypr_batch(phase1)
+            _touch_self()
+            time.sleep(0.035)
+            hypr_batch([
+                f"dispatch focuswindow address:{taddr}",
+                "dispatch fullscreenstate 1 0",
+            ])
+            _touch_self()
+        else:
+            hypr_batch(list(move_cmds) + [
+                f"dispatch focuswindow address:{taddr}",
+                "dispatch fullscreenstate 1 0",
+            ])
+            _touch_self()
+        # Verify 60ms later: if Hyprland dropped fullscreen during re-tiling or focus race, retry once.
+        time.sleep(0.06)
+        post_clients = hypr_json(["clients"]) or []
+        cur = next(
+            (c for c in post_clients if isinstance(c, dict) and str(c.get("address") or "") == taddr),
+            None,
+        )
+        if cur is not None and not _is_fullscreen_win(cur):
+            hypr_batch([
+                f"dispatch focuswindow address:{taddr}",
+                "dispatch fullscreenstate 1 0",
+            ])
+            _touch_self()
+    elif plan["cmds"]:
         hypr_batch(plan["cmds"])
         _touch_self()
     if plan["action"] == "unfullscreen":
