@@ -860,7 +860,7 @@ function createEncasingShell({
   });
   const notesPath = path.join(os.homedir(), ".aither", "notes.md");
   const rolodexPath = path.join(os.homedir(), ".aither", "rolodex.json");
-  const ROLODEX_SCHEMA_VERSION = 9;
+  const ROLODEX_SCHEMA_VERSION = 10;
   const DEFAULT_DESK_ROLODEX = [
     { id: "darkmatters", title: "Dark Matters", subtitle: "The Lattice Realm — private RPG & 3D world (local :8799 or fleet)", kind: "app", target: "darkmatters", deck: "Play", favorite: true, openMode: "window", adminOnly: true, order: 0 },
     { id: "saga-studio", title: "Saga + World Studio", subtitle: "Worlds, Play, DarkMatter × Iris × Genie 4", kind: "app", target: "saga", deck: "Play", favorite: true, openMode: "window", order: 1 },
@@ -894,6 +894,7 @@ function createEncasingShell({
     { id: "awcode", title: "AwCode IDE", subtitle: "Local-first agentic coding terminal backed by awcode / awsh", kind: "app", target: "ide", deck: "Ops", favorite: false, openMode: "window", order: 29 },
     { id: "salescompel", title: "SalesCompel CRM", subtitle: "Open-source Apache-2.0 sovereign CRM workspace", kind: "app", target: "salescompel", deck: "Ops", favorite: false, openMode: "window", order: 30 },
     { id: "zeroauthy", title: "ZeroAuthy IdP", subtitle: "Self-hosted Apache-2.0 OIDC, MFA & SSO identity provider", kind: "app", target: "zeroauthy", deck: "Ops", favorite: false, openMode: "window", order: 31 },
+    { id: "wallets", title: "Agent Wallets", subtitle: "Per-agent budgets, kill-switch, approvals, Plutus P&L & SaaS revenue", kind: "app", target: "wallets", deck: "Ops", favorite: true, openMode: "window", adminOnly: true, order: 32 },
   ];
 
   function migrateRolodexList(raw, ver = 1) {
@@ -3127,6 +3128,7 @@ function createEncasingShell({
       if (t === "gargtracker" || t === "certtracker") { dispatchAction("app.gargtracker"); return; }
       if (t === "obsidian") { dispatchAction("app.obsidian"); return; }
       if (t === "microsec") { dispatchAction("app.microsec"); return; }
+      if (t === "wallets" || t === "agent-wallets") { dispatchAction("app.wallets"); return; }
       openLocalMissionControl(`/?app=${encodeURIComponent(t)}`, new RegExp(t, "i"), { width: 1320, height: 860, standalone: true });
       return;
     }
@@ -3139,6 +3141,15 @@ function createEncasingShell({
         title: "Aither MicroSec",
         key: "microsec",
         standalone: true,
+      });
+      return;
+    }
+    if (cmd === "app.wallets" || cmd === "app.agent-wallets") {
+      openNativeAppWindow("https://app.aitherium.com/admin/wallets", /wallet|agent.?wallet/i, {
+        width: 1320,
+        height: 860,
+        title: "Agent Wallets",
+        key: "wallets",
       });
       return;
     }

@@ -1275,7 +1275,7 @@ def load_desktop_apps(app_dirs: Optional[Sequence[Path]] = None) -> List[Dict[st
     return apps
 
 
-ROLODEX_SCHEMA_VERSION = 25
+ROLODEX_SCHEMA_VERSION = 26
 ROLODEX_DECKS = ("Play", "Create", "Ops", "Custom")
 
 _PLATFORM_TENANTS = frozenset({"", "platform", "aither", "aitheros", "aitherium", "tnt_aitherium", "default", "local"})
@@ -1377,6 +1377,7 @@ DEFAULT_AWNIX_ROLODEX: List[Dict[str, Any]] = [
     {"id": "awbeam", "title": "awbeam (Remote Desktop)", "subtitle": "1-click RTX 5090 Windows desktop over AitherMesh — GPL-3.0 client brick (DESKTOP-EG38V5F)", "kind": "app", "target": "awbeam", "deck": "Ops", "favorite": True, "openMode": "window", "order": 33},
     {"id": "awcast", "title": "awcast (Host & Guest Share)", "subtitle": "awcast host console + awnboard/awiam/awbac/awshare gated remote access", "kind": "app", "target": "awcast", "deck": "Ops", "favorite": True, "openMode": "window", "order": 34},
     {"id": "remote-desktop", "title": "Remote Desktop (Home PC)", "subtitle": "1-click RTX 5090 Windows desktop over AitherMesh (awcast + awbeam)", "kind": "app", "target": "remote-desktop", "deck": "Ops", "favorite": True, "openMode": "window", "order": 35},
+    {"id": "wallets", "title": "Agent Wallets", "subtitle": "Per-agent budgets, kill-switch, approvals, Plutus P&L & SaaS revenue", "kind": "app", "target": "wallets", "deck": "Ops", "favorite": True, "openMode": "window", "adminOnly": True, "order": 36},
 ]
 
 
@@ -1438,6 +1439,8 @@ def rolodex_cmd_for_item(item: Dict[str, Any]) -> str:
         "agent-notebooks": f'{shlex.quote(str(_bin / "awnix-aitherone"))} "#agent-notebooks"' if _has_a1 else _open_web_cmd("http://127.0.0.1:8224/#agent-notebooks"),
         "lyrawiki": f'{shlex.quote(str(_bin / "awnix-aitherone"))} "#lyrawiki"' if _has_a1 else _open_web_cmd("http://127.0.0.1:8224/#lyrawiki"),
         "microsec": f'{shlex.quote(str(_bin / "awnix-mission-control"))} --view security' if _has_mc else _open_web_cmd("http://127.0.0.1:9446/?view=security"),
+        "wallets": _open_web_cmd("https://app.aitherium.com/admin/wallets?embed=1"),
+        "agent-wallets": _open_web_cmd("https://app.aitherium.com/admin/wallets?embed=1"),
         "artcraft": "artcraft",
         "studio": _open_web_cmd("http://127.0.0.1:9446/studio"),
         "image-studio": _open_web_cmd("http://127.0.0.1:9446/studio"),
