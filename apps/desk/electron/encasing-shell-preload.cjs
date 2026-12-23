@@ -122,4 +122,9 @@ contextBridge.exposeInMainWorld("aitherShell", {
   dispatchHarnessPrompt: (text, opts = {}) => ipcRenderer.invoke("aither-shell:harness-dispatch", { text: String(text || ""), ...(opts && typeof opts === "object" ? opts : {}) }),
   probeAwStack: () => ipcRenderer.invoke("aither-shell:aw-stack-probe"),
   runAwVerb: (verb, arg = "") => ipcRenderer.invoke("aither-shell:aw-verb", { verb: String(verb || ""), arg: String(arg || "") }),
+  relayRequest: (route, opts = {}) => ipcRenderer.invoke("aither-shell:relay", {
+    route: String(route || ""),
+    method: String((opts && opts.method) || "GET").toUpperCase(),
+    body: opts && opts.body !== undefined ? opts.body : undefined,
+  }),
 });

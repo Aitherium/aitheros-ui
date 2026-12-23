@@ -3440,6 +3440,33 @@ function createEncasingShell({
         return { ok: false, error: String(err?.message || err) };
       }
     });
+    ipcMain.handle("aither-shell:relay", async (_e, payload = {}) => {
+      try {
+        const p = payload && typeof payload === "object" ? payload : {};
+        const route = String(p.route || "").trim();
+        if (!route.startsWith("/business/relay/")) {
+          return { ok: false, error: "invalid relay route" };
+        }
+        const method = String(p.method || "GET").toUpperCase() === "POST" ? "POST" : "GET";
+        let tok = String(process.env.AITHER_HARNESS_TOKEN || "").trim();
+        if (!tok) {
+          try { tok = fs.readFileSync(path.join(homeDir, ".aither", "harness_token"), "utf8").trim(); } catch { /* ignore */ }
+        }
+        const headers = { "Content-Type": "application/json" };
+        if (tok) headers.Authorization = `Bearer ${tok}`;
+        const port = Number(process.env.AITHER_DESK_PORT) || 47931;
+        const res = await fetch(`http://127.0.0.1:${port}${route}`, {
+          method,
+          headers,
+          body: method === "POST" && p.body !== undefined ? JSON.stringify(p.body) : undefined,
+          signal: AbortSignal.timeout(4500),
+        });
+        const text = await res.text();
+        try { return JSON.parse(text); } catch { return { ok: res.ok, status: res.status, raw: text.slice(0, 240) }; }
+      } catch (err) {
+        return { ok: false, error: String(err?.message || err) };
+      }
+    });
     ipcMain.handle("aither-shell:pulse", () => fetchJson("https://pulse.aitherium.com/status", 3500));
     ipcMain.handle("aither-shell:input-state", () => { try { return getInputState(); } catch { return { mouse_mode: "browse" }; } });
     ipcMain.handle("aither-shell:list-windows", () => listWindowsCached());

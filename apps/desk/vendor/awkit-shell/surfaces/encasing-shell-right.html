@@ -497,15 +497,18 @@
     const ch = document.getElementById("relayChannelSel")?.value || "general";
     if (!feedEl) return;
     try {
+      const req = (route, opts) => (typeof api.relayRequest === "function"
+        ? api.relayRequest(route, opts).catch(() => null)
+        : fetch(`http://127.0.0.1:47931${route}`, opts).then((r) => r.json()).catch(() => null));
       const [bRes, mRes] = await Promise.all([
-        fetch("http://127.0.0.1:47931/business/relay/buddies").then((r) => r.json()).catch(() => null),
-        fetch(`http://127.0.0.1:47931/business/relay/messages?channel=${encodeURIComponent(ch)}&limit=25`).then((r) => r.json()).catch(() => null),
+        req("/business/relay/buddies", { method: "GET" }),
+        req(`/business/relay/messages?channel=${encodeURIComponent(ch)}&limit=25`, { method: "GET" }),
       ]);
       if (buddyEl && bRes) {
-        const list = Array.isArray(bRes.buddies) ? bRes.buddies : (Array.isArray(bRes.online) ? bRes.online : []);
+        const list = Array.isArray(bRes.buddies) ? bRes.buddies : (Array.isArray(bRes.people) ? [...(bRes.people || []), ...(bRes.agents || [])] : []);
         buddyEl.textContent = list.length
           ? `Online (${list.length}): ${list.slice(0, 6).map((b) => b.nick || b.name || b.id || b).join(", ")}`
-          : (bRes.ok === false ? `Relay offline (${bRes.error || "auth needed"})` : "No active buddies on channel");
+          : (bRes.ok === false ? `Relay offline (${bRes.error || bRes.relay_url || "connect relay"})` : "No active buddies on channel");
       }
       const msgs = Array.isArray(mRes?.messages) ? mRes.messages : [];
       feedEl.innerHTML = "";
@@ -536,11 +539,15 @@
     if (!text) return;
     inp.value = "";
     try {
-      await fetch("http://127.0.0.1:47931/business/relay/messages", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ channel: ch, text }),
-      });
+      if (typeof api.relayRequest === "function") {
+        await api.relayRequest("/business/relay/messages", { method: "POST", body: { channel: ch, text } });
+      } else {
+        await fetch("http://127.0.0.1:47931/business/relay/messages", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ channel: ch, text }),
+        });
+      }
       await refreshRelayPane();
     } catch {}
   }
