@@ -1086,18 +1086,49 @@
     return false;
   }
 
-  // Wire shared 2-finger trackpad gestures + middle-click close + double-click new tab on strip.
+  function visibleTerminalLines(term) {
+    if (!term || !term.buffer || !term.buffer.active) return [];
+    const buf = term.buffer.active;
+    const base = Number(buf.viewportY != null ? buf.viewportY : buf.baseY) || 0;
+    const rows = Number(term.rows) || 30;
+    const lines = [];
+    for (let y = base; y < base + rows; y += 1) {
+      const line = typeof buf.getLine === "function" ? buf.getLine(y) : null;
+      if (line && typeof line.translateToString === "function") {
+        lines.push(line.translateToString(true));
+      }
+    }
+    return lines;
+  }
+
+  function hasActiveInnerTabBar() {
+    const cur = active ? tabs.get(active) : null;
+    if (!cur || !cur.term || !window.AitherTabGestures) return false;
+    if (typeof window.AitherTabGestures.detectInnerTuiTabBar !== "function") return false;
+    return window.AitherTabGestures.detectInnerTuiTabBar(visibleTerminalLines(cur.term));
+  }
+
+  function cycleInnerTuiTab(dir) {
+    if (!active || typeof api.write !== "function") return false;
+    // Standard VT100 Ctrl+PageDown (\x1b[6;5~) / Ctrl+PageUp (\x1b[5;5~) -> awsh cycle_tab(±1)
+    api.write(active, dir > 0 ? "\x1b[6;5~" : "\x1b[5;5~");
+    return true;
+  }
+
+  // Wire shared 2-finger trackpad gestures + middle-click close + double-click new tab across the full strip.
   if (window.AitherTabGestures && typeof window.AitherTabGestures.attachTabGestures === "function") {
     const closeArmHint = "Swipe ↓ again to close tab";
-    tabGestures = window.AitherTabGestures.attachTabGestures($("tabs"), {
+    tabGestures = window.AitherTabGestures.attachTabGestures($("strip") || $("tabs"), {
       tabSelector: ".tab",
-      dblClickContainer: DOCK ? null : $("strip"),
       enableDblClickNewTab: !DOCK,
       getTabId: (el) => (el && el.dataset ? el.dataset.id : null),
       isPinned: (el) => Boolean(el && el.classList && el.classList.contains("pinned")),
       getTabIds: () => orderedVisibleIds(),
       getActiveTabId: () => active,
       onCycle: (targetId) => { if (targetId) activateById(targetId); },
+      onCycleFallback: (dir) => {
+        if (hasActiveInnerTabBar()) cycleInnerTuiTab(dir);
+      },
       onCloseArm: () => status(closeArmHint),
       onCloseDisarmed: () => { if ($("status").textContent === closeArmHint) status(""); },
       onClose: (targetId) => {
@@ -1107,6 +1138,64 @@
       onCloseBlocked: () => status("Pinned tab — right-click to unpin before closing"),
       onNewTab: () => { void startDirect("terminal", activeCwd()); },
     });
+  }
+
+  // Horizontal 2-finger touchpad swipe inside the terminal viewport (#panes):
+  // - Vertical scroll stays 100% untouched (native xterm.js scrollback).
+  // - Horizontal swipe cycles inner awsh TUI tabs when visible, else outer AitherShell tabs
+  //   (or forwards SGR horizontal wheel 66/67 when a mouse-tracking TUI is active).
+  if (
+    $("panes") &&
+    window.AitherTabGestures &&
+    typeof window.AitherTabGestures.createHorizontalPaneSwipe === "function"
+  ) {
+    const paneSwipe = window.AitherTabGestures.createHorizontalPaneSwipe({
+      horizontalThreshold: 52,
+      axisBias: 1.45,
+      stepCooldownMs: 140,
+    });
+    $("panes").addEventListener("wheel", (e) => {
+      if (e.ctrlKey || e.metaKey) return;
+      const cur = active ? tabs.get(active) : null;
+      const ids = orderedVisibleIds();
+      const innerTabs = hasActiveInnerTabBar();
+      const mouseMode = (cur && cur.term && cur.term.modes && cur.term.modes.mouseTrackingMode) || "none";
+      const canHandleHoriz = innerTabs || (ids.length >= 2 && mouseMode === "none") || mouseMode !== "none";
+      if (!canHandleHoriz) return;
+      const res = paneSwipe.onWheel({
+        deltaX: e.deltaX,
+        deltaY: e.deltaY,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+        now: Date.now(),
+      });
+      if (!res.consumed) return;
+      e.preventDefault();
+      if (!res.swipe) return;
+      const dir = res.swipe.dir;
+      if (innerTabs) {
+        cycleInnerTuiTab(dir);
+      } else if (ids.length >= 2 && mouseMode === "none") {
+        const nextId = window.AitherTabGestures.cycleTabId(ids, active, dir, { wrap: true });
+        if (nextId) {
+          activateById(nextId);
+          requestAnimationFrame(() => {
+            const tabEl = $("tabs") && Array.from($("tabs").querySelectorAll(".tab"))
+              .find((el) => el && el.dataset && el.dataset.id === String(nextId));
+            if (tabEl) window.AitherTabGestures.scrollTabIntoView(tabEl);
+          });
+        }
+      } else if (cur && cur.term && mouseMode !== "none" && typeof api.write === "function") {
+        // SGR horizontal wheel: button 66 = scroll left, button 67 = scroll right
+        const btn = dir > 0 ? 67 : 66;
+        const rect = cur.pane.getBoundingClientRect();
+        const cols = Math.max(1, Number(cur.term.cols) || 80);
+        const rows = Math.max(1, Number(cur.term.rows) || 24);
+        const col = Math.max(1, Math.min(cols, Math.floor(((e.clientX - rect.left) / Math.max(1, rect.width)) * cols) + 1));
+        const row = Math.max(1, Math.min(rows, Math.floor(((e.clientY - rect.top) / Math.max(1, rect.height)) * rows) + 1));
+        api.write(active, `\x1b[<${btn};${col};${row}M`);
+      }
+    }, { passive: false });
   }
 
   if ($("strip-scroll-left")) $("strip-scroll-left").onclick = () => $("tabs").scrollBy({ left: -240, behavior: "smooth" });
