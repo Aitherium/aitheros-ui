@@ -96,6 +96,10 @@ def _is_desk_overlay(c: Dict[str, Any]) -> bool:
 ICON_MAP = (
     ("antigravity", "⚡"),
     ("aithershell", "󰆍"),
+    ("aitherbrowser", "󰊯"),
+    ("aither browser", "󰊯"),
+    ("capture-studio", "󰄀"),
+    ("capture studio", "󰄀"),
     ("aitherone", "󰈙"),
     ("aitherium", "◈"),
     ("chromium", "󰊯"),
@@ -524,11 +528,32 @@ def _is_strip_ignored_client(c: Dict[str, Any]) -> bool:
     )
 
 
-def _docked_clients(clients: List[Dict[str, Any]], *, include_orphan_staged: Optional[bool] = None) -> List[Dict[str, Any]]:
-    """Return real user windows parked in special:hotbar or special:minimized
-    (plus any windows stranded in special:stage-<N> when Stage Manager is inactive)."""
+def _docked_clients(
+    clients: List[Dict[str, Any]],
+    *,
+    include_orphan_staged: Optional[bool] = None,
+    active_ws: int = 0,
+) -> List[Dict[str, Any]]:
+    """Return real user windows parked in special:hotbar or special:minimized, PLUS:
+    - ALL special:stage-<N> windows when Stage Manager is inactive (`include_orphan_staged=True`),
+    - ALL off-desktop special:stage-<N> windows (`N != active_ws`) even when Stage Manager is ON
+      (because Hyprland's workspaces bar and current-WS Stage Strip cannot show them!),
+    - special:stage-<active_ws> windows when active_ws has 0 visible active windows.
+    """
+    stage_on = _stage_mode_active()
     if include_orphan_staged is None:
-        include_orphan_staged = not _stage_mode_active()
+        include_orphan_staged = not stage_on
+
+    cur_ws = int(active_ws or 0)
+    cur_ws_has_active = False
+    if cur_ws > 0:
+        for c in clients:
+            if not isinstance(c, dict) or c.get("mapped") is False:
+                continue
+            if int((c.get("workspace") or {}).get("id") or 0) == cur_ws and not _is_strip_ignored_client(c):
+                cur_ws_has_active = True
+                break
+
     out: List[Dict[str, Any]] = []
     for c in clients:
         if not isinstance(c, dict):
@@ -537,8 +562,18 @@ def _docked_clients(clients: List[Dict[str, Any]], *, include_orphan_staged: Opt
             continue
         ws_name = str((c.get("workspace") or {}).get("name") or "")
         is_docked = _is_docked_minimized(c)
-        is_orphan_staged = bool(include_orphan_staged and _parse_stage_ws_id(ws_name) > 0)
-        if not (is_docked or is_orphan_staged):
+        stage_ws = _parse_stage_ws_id(ws_name)
+        is_visible_staged = False
+        if stage_ws > 0:
+            if include_orphan_staged:
+                is_visible_staged = True
+            elif cur_ws <= 0 or stage_ws != cur_ws:
+                # Off-desktop staged windows are invisible to hyprland/workspaces and current-WS Stage Strip!
+                is_visible_staged = True
+            elif not cur_ws_has_active:
+                # Current desktop has 0 active windows and only parked staged apps — keep them visible in pill!
+                is_visible_staged = True
+        if not (is_docked or is_visible_staged):
             continue
         if _is_strip_ignored_client(c):
             continue
@@ -553,8 +588,8 @@ def build_docked_pill_payload(
     *,
     active_ws: int = 0,
 ) -> Dict[str, Any]:
-    """Waybar custom/minimized payload showing ALL docked/minimized windows grouped by home desktop."""
-    docked = _docked_clients(clients)
+    """Waybar custom/minimized payload showing ALL docked/minimized AND off-desktop staged windows grouped by home desktop."""
+    docked = _docked_clients(clients, active_ws=active_ws)
     special_open = False
     for m in (monitors or []):
         if isinstance(m, dict):
@@ -592,23 +627,22 @@ def build_docked_pill_payload(
         ws_chunks.append(f"+{len(ordered_wids) - 3}ws")
     inline_hint = " ".join(ws_chunks)
 
-    # Rich grouped tooltip listing every minimized app by its desktop (active desktop highlighted first)
+    # Rich grouped tooltip listing every minimized/staged app by its desktop (active desktop highlighted first)
+    def _entry_label(c: Dict[str, Any]) -> str:
+        ico = _icon_for(str(c.get("class") or ""), str(c.get("title") or ""))
+        title = _clean_title(str(c.get("class") or ""), str(c.get("title") or ""), 22)
+        is_stg = _parse_stage_ws_id(str((c.get("workspace") or {}).get("name") or "")) > 0
+        suffix = " [staged]" if is_stg else ""
+        return f"{ico} {title}{suffix}"
+
     tip_lines: List[str] = []
     for wid in ordered_wids:
-        names = [
-            f"{_icon_for(str(c.get('class') or ''), str(c.get('title') or ''))} "
-            f"{_clean_title(str(c.get('class') or ''), str(c.get('title') or ''), 22)}"
-            for c in by_ws[wid][:6]
-        ]
+        names = [_entry_label(c) for c in by_ws[wid][:6]]
         more = f" +{len(by_ws[wid]) - 6} more" if len(by_ws[wid]) > 6 else ""
         tag = f"★ Desktop {wid} (Current): " if (cur_ws > 0 and wid == cur_ws) else f"• Desktop {wid}: "
         tip_lines.append(tag + " · ".join(names) + more)
     if 0 in by_ws:
-        names = [
-            f"{_icon_for(str(c.get('class') or ''), str(c.get('title') or ''))} "
-            f"{_clean_title(str(c.get('class') or ''), str(c.get('title') or ''), 22)}"
-            for c in by_ws[0][:6]
-        ]
+        names = [_entry_label(c) for c in by_ws[0][:6]]
         more = f" +{len(by_ws[0]) - 6} more" if len(by_ws[0]) > 6 else ""
         prefix = "• Unhomed (click to restore): " if tip_lines else ""
         tip_lines.append(prefix + " · ".join(names) + more)
@@ -634,6 +668,7 @@ def build_docked_pill_payload(
     active_section = ("\n\nActive desktops:\n" + "\n".join(active_lines)) if active_lines else ""
 
     n = len(docked)
+    has_min = any(_is_docked_minimized(c) for c in docked)
     has_here = (cur_ws > 0 and cur_ws in by_ws) or (0 in by_ws)
     if special_open:
         cls_out: Any = ["has-minimized", "urgent"]
@@ -647,6 +682,16 @@ def build_docked_pill_payload(
                 quote=False,
             ),
             "class": cls_out,
+        }
+    if not has_min:
+        return {
+            "text": f"◧ {n} · {inline_hint}" if inline_hint else f"◧ {n} staged",
+            "tooltip": html.escape(
+                f"{n} staged app(s) on other desktops:\n{summary_block}{active_section}\n\n"
+                "Left-click: Jump to desktop & open · Right-click: Open first · Middle-click: Desktop Overview",
+                quote=False,
+            ),
+            "class": ["has-minimized", "on-active-ws"] if has_here else ["has-minimized", "other-staged"],
         }
     return {
         "text": f"⬇ {n} · {inline_hint}" if inline_hint else f"⬇ {n} docked",
@@ -665,17 +710,17 @@ def restore_docked_windows(
     homes_path: Optional[Path] = None,
     conf_path: Optional[Path] = None,
 ) -> int:
-    """Move docked/minimized windows onto their home desktop (or active desktop) and release persistence once empty."""
+    """Move docked/minimized windows onto their home desktop (or jump to off-desktop staged windows) and release persistence once empty."""
     clients = _hypr_json("clients") or []
-    docked = _docked_clients(clients)
-    if not docked:
-        release_minimized_homes(live_clients=clients, homes_path=homes_path, conf_path=conf_path)
-        return 0
     mons = _hypr_json("monitors") or []
     aws = _hypr_json("activeworkspace") or {}
     cur_ws = int(aws.get("id") or 1)
     if cur_ws <= 0:
         cur_ws = 1
+    docked = _docked_clients(clients, active_ws=cur_ws)
+    if not docked:
+        release_minimized_homes(live_clients=clients, homes_path=homes_path, conf_path=conf_path)
+        return 0
 
     homes = load_minimized_homes(homes_path)
     def _home_of(c: Dict[str, Any]) -> int:
@@ -683,12 +728,34 @@ def restore_docked_windows(
         return sws if sws > 0 else int((homes.get(_norm_addr(c.get("address"))) or {}).get("home_ws") or 0)
 
     docked_on_cur = [c for c in docked if _home_of(c) == cur_ws]
-    if one:
+    stage_on = _stage_mode_active()
+
+    # If the pill is ONLY showing off-desktop staged apps across multiple desktops while Stage Manager is ON,
+    # open Mission Overview on left-click so the user can pick the exact desktop/app instead of unstaging everything at once.
+    if (
+        not one
+        and stage_on
+        and not docked_on_cur
+        and all(_parse_stage_ws_id(str((c.get("workspace") or {}).get("name") or "")) > 0 for c in docked)
+    ):
+        target_ws_set = {_home_of(c) for c in docked if _home_of(c) > 0}
+        if len(target_ws_set) > 1:
+            scrubber_bin = Path.home() / ".local/bin/awnix-desktop-scrubber"
+            if scrubber_bin.is_file():
+                subprocess.Popen(
+                    [str(scrubber_bin), "toggle"],
+                    env=_hypr_env(),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                return 0
+        # Single off-desktop staged workspace: jump to that workspace and promote its top staged app!
+        targets = docked[:1]
+    elif one:
         targets = (docked_on_cur or docked)[:1]
     else:
         targets = docked_on_cur if docked_on_cur else docked
-
-    stage_on = _stage_mode_active()
     restored_addrs: List[str] = []
     if _awnix_wm is not None:
         def _strip_batch(batch_cmds: List[str]) -> bool:
@@ -1276,11 +1343,27 @@ def main(argv: List[str]) -> int:
         if min_here:
             m_names = ", ".join(_clean_title(w["class"], w["title"], 18) for w in min_here[:4])
             min_line = f"\nMinimized here ({len(min_here)}): {m_names}"
+        all_ws_wins = _sorted_windows(active_ws=cur_ws, scope_active_ws=False)
+        other_by_ws: Dict[int, List[str]] = {}
+        for ow in all_ws_wins:
+            ows = int(ow.get("home_ws") or 0) or int(ow.get("ws_id") or 0)
+            if ows > 0 and ows != cur_ws:
+                tag = " [staged]" if ow.get("staged") else (" [min]" if ow.get("minimized") else "")
+                other_by_ws.setdefault(ows, []).append(
+                    f"{_icon_for(ow['class'], ow['title'])} {_clean_title(ow['class'], ow['title'], 16)}{tag}"
+                )
+        other_block = ""
+        if other_by_ws:
+            other_lines = [
+                f"• Desktop {wid}: " + " · ".join(other_by_ws[wid][:4]) + (f" +{len(other_by_ws[wid]) - 4}" if len(other_by_ws[wid]) > 4 else "")
+                for wid in sorted(other_by_ws.keys())
+            ]
+            other_block = "\n\nOther desktops:\n" + "\n".join(other_lines)
         tip = (
             f"Window Bar · Showing: {lyr_desc} · Page {cur_page}/{total_pages} ({len(wins)} windows)"
-            f"{min_line}\n"
+            f"{min_line}{other_block}\n"
             f"Stage Manager: {'ON' if stage_on else 'OFF'}\n"
-            "Left-click: Switch view (This WS ↔ Staged)\n"
+            "Left-click: Switch view (This WS ↔ Staged) · Middle-click: All Desktops Overview\n"
             "Right-click: Toggle Stage Manager · Scroll: Flip page"
         )
         print(json.dumps({"text": f"{lyr_badge}{pg_s}", "tooltip": html.escape(tip, quote=False), "class": cls}))
