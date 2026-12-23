@@ -1,0 +1,411 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Aitherium Workspace Switcher</title>
+<style>
+  :root {
+    --bg-base: #070a10;
+    --bg-surface: #0e131d;
+    --bg-card: rgba(12, 16, 26, 0.96);
+    --border-subtle: rgba(148, 163, 184, 0.18);
+    --text-primary: #f1f5f9;
+    --text-muted: #94a3b8;
+    --text-dim: #64748b;
+    --accent-primary: #00E5FF;
+    --accent-secondary: #8B5CF6;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    background: transparent;
+    color: var(--text-primary);
+    font-family: "Segoe UI", "Inter", system-ui, sans-serif;
+    font-size: 12px;
+    user-select: none;
+    overflow: hidden;
+  }
+  .shell {
+    width: 100%;
+    height: 100%;
+    padding: 4px;
+    display: flex;
+  }
+  .card {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px;
+    border-radius: 14px;
+    background: linear-gradient(165deg, rgba(13, 18, 29, 0.97), rgba(7, 10, 16, 0.98));
+    border: 1px solid color-mix(in srgb, var(--accent-primary) 34%, rgba(148, 163, 184, 0.2));
+    box-shadow: 0 18px 46px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    overflow-y: auto;
+  }
+  .card::-webkit-scrollbar { width: 5px; }
+  .card::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.25); border-radius: 4px; }
+  .hdr {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .kicker {
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 0.11em;
+    color: var(--accent-primary);
+    text-transform: uppercase;
+  }
+  .title {
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--text-primary);
+    margin-top: 2px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .hdr-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .status-pill {
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--accent-primary);
+    background: color-mix(in srgb, var(--accent-primary) 12%, rgba(15, 23, 42, 0.8));
+    border: 1px solid color-mix(in srgb, var(--accent-primary) 32%, transparent);
+    border-radius: 999px;
+    padding: 2px 8px;
+    max-width: 120px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .close-btn {
+    width: 22px;
+    height: 22px;
+    border-radius: 7px;
+    border: 1px solid var(--border-subtle);
+    background: rgba(30, 41, 59, 0.45);
+    color: var(--text-muted);
+    font-size: 13px;
+    line-height: 1;
+    cursor: pointer;
+    display: grid;
+    place-items: center;
+  }
+  .close-btn:hover { background: rgba(239, 68, 68, 0.2); color: #fecaca; border-color: rgba(239, 68, 68, 0.45); }
+  .div {
+    height: 1px;
+    background: linear-gradient(90deg, transparent, rgba(148, 163, 184, 0.2), transparent);
+    flex-shrink: 0;
+  }
+  .sec-hdr {
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 0.09em;
+    color: var(--text-dim);
+    text-transform: uppercase;
+    margin-top: 2px;
+  }
+  .ws-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: rgba(15, 23, 42, 0.55);
+    border: 1px solid var(--border-subtle);
+  }
+  .ws-meta-main {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    font-weight: 700;
+  }
+  .ws-meta-sub { font-size: 10.5px; color: var(--text-muted); }
+  .ws-meta-oidc { font-size: 9.5px; color: var(--text-dim); }
+  .btn {
+    width: 100%;
+    border-radius: 9px;
+    padding: 7px 10px;
+    font-size: 11.5px;
+    font-weight: 600;
+    text-align: left;
+    cursor: pointer;
+    transition: background 120ms ease, border-color 120ms ease, transform 80ms ease;
+    border: 1px solid var(--border-subtle);
+    background: rgba(22, 30, 46, 0.65);
+    color: var(--text-primary);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .btn:hover {
+    background: color-mix(in srgb, var(--accent-primary) 13%, rgba(30, 41, 59, 0.85));
+    border-color: color-mix(in srgb, var(--accent-primary) 42%, transparent);
+  }
+  .btn:active { transform: translateY(1px); }
+  .btn.primary {
+    background: color-mix(in srgb, var(--accent-primary) 18%, rgba(14, 24, 38, 0.92));
+    border-color: color-mix(in srgb, var(--accent-primary) 55%, transparent);
+    color: var(--accent-primary);
+    justify-content: center;
+    text-align: center;
+  }
+  .btn.active {
+    background: color-mix(in srgb, var(--accent-primary) 18%, rgba(14, 24, 38, 0.92));
+    border-color: color-mix(in srgb, var(--accent-primary) 58%, transparent);
+    color: #fff;
+  }
+  .ws-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .ws-row-sub {
+    font-size: 9.5px;
+    color: var(--text-dim);
+    font-weight: 500;
+  }
+  .modes-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+  .mode-btn {
+    justify-content: center;
+    text-align: center;
+    padding: 8px 6px;
+    font-size: 11.5px;
+  }
+  .actions-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .sync-msg {
+    font-size: 10px;
+    color: var(--accent-primary);
+    min-height: 14px;
+    display: none;
+  }
+  .sync-msg.show { display: block; }
+  .ftr {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 9.5px;
+    color: var(--text-dim);
+    padding-top: 2px;
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="card" id="card">
+    <div class="hdr">
+      <div style="min-width:0;flex:1">
+        <div class="kicker" id="kicker">◈ AITHER // WORKSPACE</div>
+        <div class="title" id="wsTitle">Aitherium</div>
+      </div>
+      <div class="hdr-right">
+        <span class="status-pill" id="tenantPill">● tnt_aitherium</span>
+        <button class="close-btn" id="closeBtn" title="Close (Esc)">×</button>
+      </div>
+    </div>
+    <div class="div"></div>
+
+    <div class="sec-hdr">ACTIVE WORKSPACE</div>
+    <div class="ws-meta">
+      <div class="ws-meta-main"><span id="wsGlyph" style="color:var(--accent-primary)">◈</span> <span id="wsMetaName">Aitherium</span></div>
+      <div class="ws-meta-sub" id="wsMetaSub">tnt_aitherium · app.aitherium.com</div>
+      <div class="ws-meta-oidc" id="wsMetaOidc">OIDC: idp.aitherium.com</div>
+    </div>
+    <button class="btn primary" id="portalBtn">Open Workspace Portal ↗</button>
+
+    <div class="sec-hdr">WORKSPACES &amp; PROFILES</div>
+    <div class="ws-list" id="wsList"></div>
+
+    <div class="sec-hdr">DESKTOP MODES · HOME ↔ COMMAND ↔ SPATIAL ↔ ZEN</div>
+    <div class="modes-grid" id="modesGrid">
+      <button class="btn mode-btn" data-mode="hearth" id="modeHearth" title="HomeOS (Hearth) — warm OLED seed canvas">✿ HomeOS</button>
+      <button class="btn mode-btn" data-mode="aitheros" id="modeAitheros" title="AitherOS — Command Cockpit with hotbar &amp; rails">◈ AitherOS</button>
+      <button class="btn mode-btn" data-mode="uprizeos" id="modeUprizeos" title="UprizeOS — Spatial 3D BeadSpace &amp; Activity Rings">▲ UprizeOS</button>
+      <button class="btn mode-btn" data-mode="zen" id="modeZen" title="Zen Mode — distraction-free slim top bar (Ctrl+Shift+A)">✦ Zen Mode</button>
+    </div>
+
+    <div class="sec-hdr">QUICK ACTIONS</div>
+    <div class="actions-list">
+      <button class="btn" id="syncBtn"><span>↻ Sync Workspace &amp; Mode Across Fleet</span></button>
+      <button class="btn" id="signinBtn"><span>Sign In / Switch Account</span><span>↗</span></button>
+      <button class="btn" id="wsSettingsBtn"><span>Workspace Settings</span><span>⚙</span></button>
+      <button class="btn" id="ctrlCenterBtn"><span>Device Control Center</span><span>⚙</span></button>
+    </div>
+    <div class="sync-msg" id="syncMsg"></div>
+
+    <div class="div"></div>
+    <div class="ftr">
+      <span>Esc Close · Click outside to dismiss</span>
+      <span>DARK GLASS</span>
+    </div>
+  </div>
+</div>
+<script>
+(() => {
+  const api = window.aitherShell || {};
+  let activePortalUrl = "https://app.aitherium.com";
+
+  function applyTheme(p) {
+    if (!p || typeof p !== "object") return;
+    const r = document.documentElement.style;
+    for (const [k, v] of Object.entries(p)) {
+      if (v && k !== "name" && k !== "id" && k !== "preset") {
+        r.setProperty("--" + k.replace(/_/g, "-"), String(v));
+      }
+    }
+  }
+
+  function closeSelf() {
+    api.closeWorkspaceMenu?.();
+  }
+
+  function renderWorkspaces(ws) {
+    if (!ws || typeof ws !== "object") return;
+    const rec = ws.activeRecord || {};
+    const display = ws.activeBrand || ws.active || "Aitherium";
+    const slug = String(ws.activeSlug || rec.slug || "aitherium").toLowerCase();
+    const tid = String(rec.tenant_id || "tnt_aitherium");
+    const portal = String(rec.portal_url || "https://app.aitherium.com").trim();
+    const oidc = String(rec.oidc_issuer || "https://idp.aitherium.com").trim();
+    const accent = String(rec.accent || "#00E5FF");
+    activePortalUrl = portal;
+
+    document.getElementById("wsTitle").textContent = display;
+    document.getElementById("tenantPill").textContent = "● " + tid;
+    document.getElementById("wsGlyph").style.color = accent;
+    document.getElementById("wsMetaName").textContent = display;
+    document.getElementById("wsMetaSub").textContent = `${tid} · ${portal.replace(/^https?:\/\//, "")}`;
+    document.getElementById("wsMetaOidc").textContent = `OIDC: ${oidc.replace(/^https?:\/\//, "")}`;
+
+    const list = document.getElementById("wsList");
+    list.innerHTML = "";
+    const items = Array.isArray(ws.workspaces) ? ws.workspaces : [];
+    for (const item of items.slice(0, 8)) {
+      const iSlug = String(item.slug || item.id || "").toLowerCase();
+      const iName = String(item.brand || item.name || item.slug || "Workspace");
+      const isCur = iSlug === slug || iName.toLowerCase() === display.toLowerCase();
+      const btn = document.createElement("button");
+      btn.className = "btn" + (isCur ? " active" : "");
+      const left = document.createElement("span");
+      left.textContent = (isCur ? "✓ " : "◈ ") + iName;
+      const right = document.createElement("span");
+      right.className = "ws-row-sub";
+      right.textContent = item.tenant_id || iSlug;
+      btn.append(left, right);
+      btn.addEventListener("click", async () => {
+        try { await api.setWorkspace?.(item.name || item.slug || iName); } catch { /* ignore */ }
+        closeSelf();
+      });
+      list.appendChild(btn);
+    }
+  }
+
+  function renderModes(st) {
+    if (!st || typeof st !== "object") return;
+    const isZen = Boolean(st.zen || st.layoutMode === "zen" || st.layout_mode === "zen");
+    const sh = String(st.ui_shell || st.uiShell || "aitheros").toLowerCase();
+    const isHearth = sh === "hearth" || sh === "homeos";
+    const isUprize = sh === "uprizeos" || sh === "uprize";
+    const isAith = !isHearth && !isUprize;
+
+    const map = [
+      ["modeHearth", isHearth && !isZen, "✿ HomeOS"],
+      ["modeAitheros", isAith && !isZen, "◈ AitherOS"],
+      ["modeUprizeos", isUprize && !isZen, "▲ UprizeOS"],
+      ["modeZen", isZen, "✦ Zen Mode"],
+    ];
+    for (const [id, active, baseLbl] of map) {
+      const el = document.getElementById(id);
+      if (!el) continue;
+      el.classList.toggle("active", active);
+      el.textContent = (active ? "✓ " : "") + baseLbl;
+    }
+  }
+
+  async function refresh() {
+    const [th, ws, st] = await Promise.all([
+      api.getTheme?.().catch(() => null),
+      api.getWorkspaces?.().catch(() => null),
+      api.getShellState?.().catch(() => null),
+    ]);
+    if (th) applyTheme(th);
+    if (ws) renderWorkspaces(ws);
+    if (st) renderModes(st);
+  }
+
+  document.getElementById("closeBtn")?.addEventListener("click", closeSelf);
+  document.getElementById("portalBtn")?.addEventListener("click", () => {
+    api.openWorkspacePortal?.(activePortalUrl);
+    closeSelf();
+  });
+  document.getElementById("modeHearth")?.addEventListener("click", async () => {
+    await api.setUiShell?.("hearth");
+    closeSelf();
+  });
+  document.getElementById("modeAitheros")?.addEventListener("click", async () => {
+    await api.setUiShell?.("aitheros");
+    closeSelf();
+  });
+  document.getElementById("modeUprizeos")?.addEventListener("click", async () => {
+    await api.setUiShell?.("uprizeos");
+    closeSelf();
+  });
+  document.getElementById("modeZen")?.addEventListener("click", async () => {
+    await api.setLayout?.("zen");
+    closeSelf();
+  });
+  document.getElementById("syncBtn")?.addEventListener("click", async () => {
+    const msg = document.getElementById("syncMsg");
+    if (msg) { msg.textContent = "Syncing with Aitherium cloud…"; msg.classList.add("show"); }
+    try {
+      const r = await api.syncCloudShellPrefs?.(null);
+      if (msg) msg.textContent = r && r.ok ? (r.applied ? "Synced & updated from fleet" : "Already in sync with fleet") : "Sync skipped (offline or signed out)";
+      await refresh();
+    } catch {
+      if (msg) msg.textContent = "Sync unavailable";
+    }
+  });
+  document.getElementById("signinBtn")?.addEventListener("click", () => {
+    api.openWorkspacePortal?.("https://app.aitherium.com/login");
+    closeSelf();
+  });
+  document.getElementById("wsSettingsBtn")?.addEventListener("click", () => {
+    api.run?.("settings.open");
+    closeSelf();
+  });
+  document.getElementById("ctrlCenterBtn")?.addEventListener("click", () => {
+    api.run?.("settings.open");
+    closeSelf();
+  });
+
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") { e.preventDefault(); closeSelf(); }
+  });
+  api.onTheme?.(applyTheme);
+  api.onWorkspaceChanged?.(renderWorkspaces);
+  api.onShellState?.(renderModes);
+  refresh();
+})();
+</script>
+</body>
+</html>

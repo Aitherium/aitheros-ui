@@ -15,6 +15,7 @@ const SURFACE_MAP = Object.freeze({
   hotbar: "encasing-shell-hotbar.html",
   winstrip: "encasing-shell-winstrip.html",
   topbar: "encasing-shell-topbar.html",
+  workspaceMenu: "encasing-shell-workspace-menu.html",
   left: "encasing-shell-left.html",
   right: "encasing-shell-right.html",
   bubble: "encasing-shell-bubble.html",

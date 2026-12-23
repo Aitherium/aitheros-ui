@@ -1337,3 +1337,154 @@ test("Windows local-first parity: all local OS apps auto-spawn desktop CJS launc
     try { fs.unlinkSync(tmpState); } catch { /* ignore */ }
   }
 });
+
+test("syncCloudShellPrefs converges stale GargBot/command Windows state to newer cloud Aitherium/zen/uprizeos and workspace-menu exposes awnix0 editions", async () => {
+  const { EventEmitter } = require("node:events");
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "aither-shell-sync-"));
+  const aitherDir = path.join(tmpHome, ".aither");
+  fs.mkdirSync(aitherDir, { recursive: true });
+  const tmpState = path.join(aitherDir, "encasing-shell-state.json");
+  // Seed stale local GargBot + command state
+  fs.writeFileSync(path.join(aitherDir, "workspace.json"), JSON.stringify({
+    schema_version: 1, id: "garg", name: "Garg", brand: "GargBot", slug: "garg",
+    tenant_id: "tnt_garg", accent: "#F4B740", theme: "gargbot", updated_at: "2026-12-12T04:47:40.000Z",
+  }), "utf8");
+  fs.writeFileSync(tmpState, JSON.stringify({
+    active: true, layout_mode: "command", ui_shell: "aitheros", updated_at: "2026-12-12T04:47:40.000Z",
+  }), "utf8");
+
+  // Seed auth.json with active_profile + stale legacy api.aitherium.com to prove active_profile wins
+  fs.writeFileSync(path.join(aitherDir, "auth.json"), JSON.stringify({
+    version: 2,
+    active_profile: "api.aitherium.com::tnt_aitherium",
+    profiles: {
+      "api.aitherium.com": { access_token: "stale_legacy_token", token_type: "bearer", issued_at: "2026-01-01T00:00:00Z" },
+      "api.aitherium.com::tnt_aitherium": { access_token: "fresh_active_profile_token", token_type: "bearer", issued_at: "2026-12-23T18:00:00Z", expires_at: "2099-01-01T00:00:00Z" },
+    },
+  }), "utf8");
+
+  const handlers = new Map();
+  const createdWins = [];
+  class FakeWin extends EventEmitter {
+    constructor(opts = {}) {
+      super();
+      this.opts = opts;
+      this.loadedFile = "";
+      this.destroyed = false;
+      this.webContents = { isDestroyed: () => false, send() {}, on() {}, once() {}, openDevTools() {} };
+      createdWins.push(this);
+    }
+    isDestroyed() { return this.destroyed; }
+    isVisible() { return !this.destroyed; }
+    destroy() { this.destroyed = true; }
+    close() { this.destroyed = true; }
+    show() {}
+    showInactive() {}
+    hide() {}
+    focus() {}
+    setBounds() {}
+    setAlwaysOnTop() {}
+    setSkipTaskbar() {}
+    setVisibleOnAllWorkspaces() {}
+    setIgnoreMouseEvents() {}
+    loadFile(f) { this.loadedFile = String(f || ""); return Promise.resolve(); }
+    loadURL() { return Promise.resolve(); }
+    getNativeWindowHandle() { return Buffer.alloc(8); }
+  }
+
+  const sh = createEncasingShell({
+    platform: "win32",
+    homeDir: tmpHome,
+    statePath: tmpState,
+    themePath: path.join(aitherDir, "darkglass-theme.json"),
+    winAppBar: {
+      isSupported: () => false,
+      registerWindow: async () => ({ ok: true }),
+      unregisterWindow: async () => ({ ok: true }),
+      unregisterAll: async () => ({ ok: true }),
+      restoreAll: async () => ({ ok: true }),
+      refitWindows: async () => {},
+      pinWindow: async () => {},
+      pinAll: async () => {},
+      setTaskbarAutoHide: async () => {},
+    },
+    electron: {
+      BrowserWindow: FakeWin,
+      WebContentsView: FakeWin,
+      ipcMain: { on() {}, handle(ch, fn) { handlers.set(ch, fn); } },
+      Menu: {
+        buildFromTemplate: () => ({ popup() {} }),
+      },
+      screen: { getPrimaryDisplay: () => ({ bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 0, width: 1920, height: 1040 } }) },
+      shell: { openExternal() {} },
+    },
+  });
+
+  try {
+    // 1) Pull newer cloud preferences.aither_shell -> converges workspace, layout_mode, and ui_shell
+    const calls = [];
+    const pullRes = await sh.syncCloudShellPrefs(null, {
+      fetchImpl: async (url, init) => {
+        calls.push({ url, method: init.method, auth: init.headers?.Authorization });
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            preferences: {
+              aither_shell: {
+                workspace_slug: "aitherium",
+                workspace_name: "Aitherium",
+                layout_mode: "zen",
+                ui_shell: "uprizeos",
+                updated_at: "2026-12-23T18:30:00.000Z",
+              },
+            },
+          }),
+        };
+      },
+    });
+    assert.equal(pullRes.ok, true);
+    assert.equal(pullRes.applied, true);
+    assert.equal(calls[0].url, "https://app.aitherium.com/api/settings/preferences");
+    assert.equal(calls[0].auth, "Bearer fresh_active_profile_token");
+    assert.equal(sh.getState().layout_mode, "zen");
+    assert.equal(sh.getState().ui_shell, "uprizeos");
+    const wsAfter = JSON.parse(fs.readFileSync(path.join(aitherDir, "workspace.json"), "utf8"));
+    assert.equal(wsAfter.slug, "aitherium");
+
+    // 2) Push Hearth shell edition and verify desktop.json mirror + PUT payload
+    const putCalls = [];
+    sh.setUiShell("hearth", { pushCloud: false });
+    assert.equal(sh.getState().ui_shell, "hearth");
+    const desktopJson = JSON.parse(fs.readFileSync(path.join(tmpHome, ".config", "awnix", "desktop.json"), "utf8"));
+    assert.equal(desktopJson.ui_shell, "hearth");
+    const pushRes = await sh.syncCloudShellPrefs({ ui_shell: "hearth" }, {
+      fetchImpl: async (url, init) => {
+        putCalls.push({ url, method: init.method, body: JSON.parse(init.body) });
+        return { ok: true, status: 200 };
+      },
+    });
+    assert.equal(pushRes.ok, true);
+    assert.equal(putCalls[0].method, "PUT");
+    assert.equal(putCalls[0].body.preferences.aither_shell.ui_shell, "hearth");
+
+    // 3) Workspace menu opens the anchored Engineering Dark Glass popover (encasing-shell-workspace-menu.html)
+    if (!handlers.has("aither-shell:workspace-menu")) {
+      await sh.openShell();
+    }
+    const openMenu = handlers.get("aither-shell:workspace-menu");
+    assert.ok(openMenu, "workspace-menu IPC handler must be registered");
+    await openMenu();
+    const wsPop = createdWins.find((w) => w.loadedFile.endsWith("encasing-shell-workspace-menu.html"));
+    assert.ok(wsPop, "workspace-menu must open Dark Glass encasing-shell-workspace-menu.html popover");
+    // Switching shell edition via IPC exits Zen and updates ui_shell (awnix0 parity)
+    const setShell = handlers.get("aither-shell:set-ui-shell");
+    assert.ok(setShell, "set-ui-shell IPC handler must be registered");
+    const stAfter = await setShell(null, "uprizeos");
+    assert.equal(stAfter.ui_shell, "uprizeos");
+    assert.equal(stAfter.layout_mode, "command");
+  } finally {
+    await sh.shutdown();
+    try { fs.rmSync(tmpHome, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+});

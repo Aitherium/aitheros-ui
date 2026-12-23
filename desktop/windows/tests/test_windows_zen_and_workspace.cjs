@@ -494,11 +494,14 @@ test("workbench-layout, preload, main.cjs tray/shortcuts, and awkit-shell surfac
     assert.match(mainSrc, /Super\+Shift\+A/);
   }
 
-  // 4. Surfaces expose Aitherium default pill, #layoutBtn, Wear palettes, .tile.active, and Aither click targets
+  // 4. Surfaces expose consolidated Mode+Workspace pill, Dark Glass popover, Wear palettes, .tile.active, and Aither click targets
   const topHtml = fs.readFileSync(path.join(UI_ROOT, "packages", "awkit-shell", "surfaces", "encasing-shell-topbar.html"), "utf8");
+  const wsMenuHtml = fs.readFileSync(path.join(UI_ROOT, "packages", "awkit-shell", "surfaces", "encasing-shell-workspace-menu.html"), "utf8");
   assert.match(topHtml, /id="workspaceName">Aitherium<\/span>/);
-  assert.match(topHtml, /id="layoutBtn"/);
-  assert.match(topHtml, /id="brandBtn"[^>]*data-cmd="launcher\.open"/);
+  assert.match(topHtml, /id="workspacePill"/);
+  assert.match(topHtml, /updateConsolidatedPill/);
+  assert.match(wsMenuHtml, /modeZen/);
+  assert.match(wsMenuHtml, /modeUprizeos/);
   assert.match(topHtml, /id:\s*"hearth"/);
   assert.match(topHtml, /id:\s*"gargbot"/);
 

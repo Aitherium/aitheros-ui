@@ -725,6 +725,7 @@ function createEncasingShell({
   let active = false;
   let ipcWired = false;
   let layoutMode = "command";
+  let uiShell = "aitheros";
   let pinPaused = false;
   let preZenShellState = null;
   const pinSettleTimers = new Set();
@@ -736,6 +737,13 @@ function createEncasingShell({
     return next;
   }
 
+  function normalizeUiShell(raw) {
+    const s = String(raw || "").trim().toLowerCase();
+    if (s === "hearth" || s === "homeos" || s === "family" || s === "seed" || s === "aither-hearth") return "hearth";
+    if (s === "uprizeos" || s === "uprize" || s === "activity" || s === "spatial") return "uprizeos";
+    return "aitheros";
+  }
+
   function loadSavedShellState() {
     try {
       if (fs.existsSync(statePath)) {
@@ -743,7 +751,7 @@ function createEncasingShell({
         if (parsed && typeof parsed === "object") return parsed;
       }
     } catch { /* ignore */ }
-    return { active: false, rightOpen: false, hotbarOpen: false, autoHideLeft: false, leftOverlay: false, autoHideRight: false, layout_mode: "command" };
+    return { active: false, rightOpen: false, hotbarOpen: false, autoHideLeft: false, leftOverlay: false, autoHideRight: false, layout_mode: "command", ui_shell: "aitheros" };
   }
 
   function saveShellState() {
@@ -757,6 +765,8 @@ function createEncasingShell({
         leftOverlay: Boolean(leftOverlay),
         autoHideRight: Boolean(autoHideRight),
         layout_mode: layoutMode,
+        ui_shell: uiShell,
+        updated_at: new Date().toISOString(),
       };
       if (layoutMode === "zen" && preZenShellState) {
         doc.preZen = preZenShellState;
@@ -825,6 +835,8 @@ function createEncasingShell({
       autoHideRight: Boolean(autoHideRight),
       layoutMode,
       layout_mode: layoutMode,
+      uiShell,
+      ui_shell: uiShell,
       zen: layoutMode === "zen",
       stayAwake: isStayAwakeActive(),
       platform: process.platform,
@@ -836,7 +848,7 @@ function createEncasingShell({
     saveShellState();
     const st = getState();
     try { onStateChange(st); } catch { /* ignore */ }
-    for (const w of [leftWin, topWin, gargbotWin]) {
+    for (const w of [leftWin, topWin, gargbotWin, workspaceMenuWin]) {
       try {
         if (w && !w.isDestroyed()) w.webContents.send("aither-shell:shell-state", st);
       } catch { /* ignore */ }
@@ -979,14 +991,37 @@ function createEncasingShell({
       if (sess?.accessToken) return String(sess.accessToken).trim();
     } catch { /* ignore */ }
     try {
-      const ap = path.join(os.homedir(), ".aither", "auth.json");
+      const baseHome = homeDir || os.homedir();
+      const ap = path.join(baseHome, ".aither", "auth.json");
       if (fs.existsSync(ap)) {
         const ad = JSON.parse(fs.readFileSync(ap, "utf8"));
         const profs = ad?.profiles || {};
-        for (const k of ["api.aitherium.com", String(ad?.active_profile || ""), "local"]) {
-          if (profs[k]?.access_token) return String(profs[k].access_token).trim();
+        const nowMs = Date.now();
+        const isUsable = (p) => {
+          if (!p || typeof p !== "object") return false;
+          const t = String(p.access_token || "").trim();
+          if (!t || t === "aither_root_local") return false;
+          const tt = String(p.token_type || "").toLowerCase();
+          if (tt === "local" || tt === "acta") return false;
+          if (p.expires_at) {
+            const expMs = Date.parse(String(p.expires_at));
+            if (Number.isFinite(expMs) && expMs <= nowMs) return false;
+          }
+          return true;
+        };
+        const activeKey = String(ad?.active_profile || "");
+        const ordered = [];
+        if (activeKey && activeKey !== "local" && profs[activeKey]) ordered.push(activeKey);
+        const others = Object.keys(profs)
+          .filter((k) => k !== activeKey && k !== "local")
+          .sort((a, b) => (Date.parse(String(profs[b]?.issued_at || "")) || 0) - (Date.parse(String(profs[a]?.issued_at || "")) || 0));
+        ordered.push(...others);
+        for (const k of ordered) {
+          if (isUsable(profs[k])) return String(profs[k].access_token).trim();
         }
-        if (ad?.access_token) return String(ad.access_token).trim();
+        if (ad?.access_token && String(ad.access_token).trim() !== "aither_root_local") {
+          return String(ad.access_token).trim();
+        }
       }
     } catch { /* ignore */ }
     return "";
@@ -1046,6 +1081,190 @@ function createEncasingShell({
       req.on("error", () => resolve({ ok: true, synced: false, items: fallback }));
       req.end();
     });
+  }
+
+  function readLocalShellPrefsSnapshot() {
+    const ws = loadAitherWorkspaces({ homeDir });
+    const saved = loadSavedShellState();
+    const curTheme = loadSavedTheme();
+    const updatedMs = Math.max(
+      Date.parse(String(ws.activeRecord?.updated_at || "")) || 0,
+      Date.parse(String(saved.updated_at || "")) || 0,
+    );
+    return {
+      workspace_slug: String(ws.activeSlug || "aitherium"),
+      workspace_name: String(ws.activeBrand || ws.active || "Aitherium"),
+      layout_mode: normalizeLayoutMode(layoutMode || saved.layout_mode) || "command",
+      ui_shell: normalizeUiShell(uiShell || saved.ui_shell),
+      theme_preset: String(curTheme?.preset || curTheme?.id || "aither"),
+      updated_at: updatedMs > 0 ? new Date(updatedMs).toISOString() : new Date().toISOString(),
+    };
+  }
+
+  function applyCloudShellPrefs(remote, { applyLayout = false } = {}) {
+    if (!remote || typeof remote !== "object") return { applied: false };
+    const remoteMs = Date.parse(String(remote.updated_at || "")) || 0;
+    const localSnap = readLocalShellPrefsSnapshot();
+    const localMs = Date.parse(String(localSnap.updated_at || "")) || 0;
+    if (remoteMs > 0 && localMs > 0 && remoteMs <= localMs) {
+      return { applied: false, reason: "local_newer_or_equal" };
+    }
+    let changed = false;
+    const nextWsName = String(remote.workspace_name || remote.workspace_slug || "").trim();
+    const nextWsSlug = String(remote.workspace_slug || "").trim().toLowerCase();
+    if (nextWsName && nextWsSlug && nextWsSlug !== localSnap.workspace_slug.toLowerCase()) {
+      const updated = saveActiveWorkspace(nextWsName, { homeDir });
+      try {
+        if (updated.activeSlug === "garg") {
+          setTheme(WEAR_PALETTES.gargbot);
+        } else if (String(loadSavedTheme()?.preset || "").toLowerCase() === "gargbot") {
+          setTheme(WEAR_PALETTES.aither);
+        }
+      } catch { /* ignore */ }
+      for (const w of [topWin, leftWin, hotbarWin]) {
+        try { if (w && !w.isDestroyed()) w.webContents.send("aither-shell:workspace-changed", updated); } catch { /* ignore */ }
+      }
+      changed = true;
+    }
+    if (remote.ui_shell) {
+      const nextShell = normalizeUiShell(remote.ui_shell);
+      if (nextShell !== uiShell) {
+        uiShell = nextShell;
+        changed = true;
+      }
+    }
+    if (remote.layout_mode) {
+      const nextLayout = normalizeLayoutMode(remote.layout_mode);
+      if (nextLayout && nextLayout !== layoutMode) {
+        if (applyLayout) {
+          void setLayout(nextLayout);
+        } else {
+          layoutMode = nextLayout;
+        }
+        changed = true;
+      }
+    }
+    if (changed) notifyState();
+    return { applied: changed, remote };
+  }
+
+  function syncCloudShellPrefs(pushPatch = null, { fetchImpl = null, applyLayout = false } = {}) {
+    if (!fetchImpl && (process.env.AITHER_TEST_OFFLINE === "1" || Boolean(process.env.NODE_TEST_CONTEXT))) {
+      return Promise.resolve({ ok: false, synced: false, reason: "offline_test" });
+    }
+    const reqFetch = fetchImpl || handoffFetch || null;
+    const tok = readCloudBearerToken();
+    if (!tok && !fetchImpl) {
+      return Promise.resolve({ ok: false, synced: false, reason: "no_token" });
+    }
+    const headers = {
+      Authorization: `Bearer ${tok || "test-token"}`,
+      Accept: "application/json",
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) awdesk-shell-sync/1.0",
+    };
+    const url = "https://app.aitherium.com/api/settings/preferences";
+    if (pushPatch && typeof pushPatch === "object") {
+      const merged = {
+        ...readLocalShellPrefsSnapshot(),
+        ...pushPatch,
+        updated_at: String(pushPatch.updated_at || new Date().toISOString()),
+      };
+      const payload = JSON.stringify({ preferences: { aither_shell: merged } });
+      if (typeof reqFetch === "function") {
+        return Promise.resolve(reqFetch(url, {
+          method: "PUT",
+          headers: { ...headers, "Content-Type": "application/json" },
+          body: payload,
+        })).then((res) => ({
+          ok: Boolean(res && res.ok !== false && (!res.status || (res.status >= 200 && res.status < 300))),
+          synced: Boolean(res && res.ok !== false && (!res.status || (res.status >= 200 && res.status < 300))),
+          pushed: merged,
+        })).catch(() => ({ ok: false, synced: false }));
+      }
+      return new Promise((resolve) => {
+        const body = Buffer.from(payload, "utf8");
+        const req = https.request({
+          hostname: "app.aitherium.com", port: 443, path: "/api/settings/preferences", method: "PUT", timeout: 4500,
+          headers: { ...headers, "Content-Type": "application/json", "Content-Length": body.length },
+        }, (res) => {
+          res.resume();
+          const ok = res.statusCode >= 200 && res.statusCode < 300;
+          resolve({ ok, synced: ok, pushed: merged });
+        });
+        req.on("timeout", () => { req.destroy(); resolve({ ok: false, synced: false }); });
+        req.on("error", () => resolve({ ok: false, synced: false }));
+        req.write(body);
+        req.end();
+      });
+    }
+    if (typeof reqFetch === "function") {
+      return Promise.resolve(reqFetch(url, { method: "GET", headers }))
+        .then(async (res) => {
+          if (!res || (res.status && (res.status < 200 || res.status >= 300))) {
+            return { ok: false, synced: false };
+          }
+          const data = typeof res.json === "function" ? await res.json() : res;
+          const remote = data?.preferences?.aither_shell;
+          if (remote && typeof remote === "object") {
+            const resApply = applyCloudShellPrefs(remote, { applyLayout });
+            return { ok: true, synced: true, ...resApply };
+          }
+          return { ok: true, synced: true, applied: false };
+        })
+        .catch(() => ({ ok: false, synced: false }));
+    }
+    return new Promise((resolve) => {
+      const req = https.request({
+        hostname: "app.aitherium.com", port: 443, path: "/api/settings/preferences", method: "GET", timeout: 4500, headers,
+      }, (res) => {
+        let out = "";
+        res.on("data", (c) => { out += c; });
+        res.on("end", () => {
+          if (res.statusCode < 200 || res.statusCode >= 300) {
+            resolve({ ok: false, synced: false });
+            return;
+          }
+          try {
+            const data = JSON.parse(out);
+            const remote = data?.preferences?.aither_shell;
+            if (remote && typeof remote === "object") {
+              const resApply = applyCloudShellPrefs(remote, { applyLayout });
+              resolve({ ok: true, synced: true, ...resApply });
+              return;
+            }
+          } catch { /* ignore */ }
+          resolve({ ok: true, synced: true, applied: false });
+        });
+      });
+      req.on("timeout", () => { req.destroy(); resolve({ ok: false, synced: false }); });
+      req.on("error", () => resolve({ ok: false, synced: false }));
+      req.end();
+    });
+  }
+
+  function setUiShell(shellId, { pushCloud = true } = {}) {
+    const next = normalizeUiShell(shellId);
+    uiShell = next;
+    try {
+      const desktopCfgFile = path.join(homeDir, ".config", "awnix", "desktop.json");
+      const cur = readJsonObjSafe(desktopCfgFile) || { schema: 1 };
+      cur.ui_shell = next;
+      cur.ui_mode = next === "uprizeos" ? "activity" : (next === "hearth" ? "family" : "workstation");
+      fs.mkdirSync(path.dirname(desktopCfgFile), { recursive: true });
+      fs.writeFileSync(desktopCfgFile, JSON.stringify(cur, null, 2) + "\n", "utf8");
+    } catch { /* ignore */ }
+    try {
+      if (next === "hearth") {
+        setTheme(WEAR_PALETTES.hearth);
+      } else if (String(loadSavedTheme()?.preset || "").toLowerCase() === "hearth") {
+        setTheme(WEAR_PALETTES.aither);
+      }
+    } catch { /* ignore */ }
+    notifyState();
+    if (pushCloud) {
+      void syncCloudShellPrefs({ ui_shell: next });
+    }
+    return getState();
   }
   let currentTheme = null;
   let themeWatcher = null;
@@ -1385,10 +1604,11 @@ function createEncasingShell({
   }
 
   function readDeskSession() {
+    const baseHome = homeDir || os.homedir();
     let bearerToken = "";
     try {
       const bearerPath = String(process.env.AITHER_SESSION_BEARER_FILE || "").trim()
-        || path.join(os.homedir(), ".aither", "session-bearer");
+        || path.join(baseHome, ".aither", "session-bearer");
       if (fs.existsSync(bearerPath)) {
         const raw = fs.readFileSync(bearerPath, "utf8").trim();
         if (raw && !/\s/.test(raw)) bearerToken = raw;
@@ -1401,7 +1621,7 @@ function createEncasingShell({
     let profile = "";
     let user = null;
     try {
-      const authPath = path.join(os.homedir(), ".aither", "auth.json");
+      const authPath = path.join(baseHome, ".aither", "auth.json");
       if (fs.existsSync(authPath)) {
         const rawText = fs.readFileSync(authPath, "utf8");
         try {
@@ -3083,8 +3303,26 @@ function createEncasingShell({
     ipcMain.handle("aither-shell:telemetry", () => telemetryReader());
     ipcMain.handle("aither-shell:volume", (_e, force) => readMasterVolume(Boolean(force)));
     ipcMain.handle("aither-shell:get-state", () => getState());
-    ipcMain.handle("aither-shell:set-layout", (_e, mode) => setLayout(mode));
-    ipcMain.handle("aither-shell:toggle-zen", () => toggleZen());
+    ipcMain.handle("aither-shell:set-layout", async (_e, mode) => {
+      const st = await setLayout(mode);
+      void syncCloudShellPrefs({ layout_mode: st.layout_mode });
+      return st;
+    });
+    ipcMain.handle("aither-shell:set-ui-shell", async (_e, shellId) => {
+      setUiShell(shellId, { pushCloud: false });
+      if (layoutMode === "zen") {
+        await setLayout("command");
+      }
+      const next = getState();
+      void syncCloudShellPrefs({ ui_shell: next.ui_shell, layout_mode: next.layout_mode });
+      return next;
+    });
+    ipcMain.handle("aither-shell:sync-shell-prefs", (_e, patch) => syncCloudShellPrefs(patch || null, { applyLayout: true }));
+    ipcMain.handle("aither-shell:toggle-zen", async () => {
+      const st = await toggleZen();
+      void syncCloudShellPrefs({ layout_mode: st.layout_mode });
+      return st;
+    });
     ipcMain.handle("aither-shell:toggle-left-overlay", () => toggleLeftOverlay());
     ipcMain.handle("aither-shell:set-left-overlay", (_e, enabled) => setLeftOverlay(Boolean(enabled)));
     ipcMain.handle("aither-shell:recording-state", () => {
@@ -3175,7 +3413,7 @@ function createEncasingShell({
       return "";
     };
     const broadcastWorkspace = (ws) => {
-      for (const w of [topWin, leftWin, hotbarWin]) {
+      for (const w of [topWin, leftWin, hotbarWin, workspaceMenuWin]) {
         try { if (w && !w.isDestroyed()) w.webContents.send("aither-shell:workspace-changed", ws); } catch { /* ignore */ }
       }
     };
@@ -3294,14 +3532,29 @@ function createEncasingShell({
       const ws = saveActiveWorkspace(nameOrId, { detectedHint: hint });
       applyWorkspaceSideEffects(ws);
       broadcastWorkspace(ws);
+      void syncCloudShellPrefs({ workspace_slug: ws.activeSlug, workspace_name: ws.activeBrand || ws.active });
       return ws;
+    });
+    ipcMain.on("aither-shell:workspace-menu-close", () => closeWorkspaceMenu());
+    ipcMain.on("aither-shell:workspace-open-portal", (_e, url) => {
+      const target = String(url || "").trim() || "https://app.aitherium.com";
+      openStandaloneApp(target, /login|auth/i.test(target) ? /login|auth/i : null, {
+        width: /login|auth/i.test(target) ? 1120 : 1280,
+        height: /login|auth/i.test(target) ? 780 : 840,
+        title: /login|auth/i.test(target) ? "Sign In · Aitherium" : "Aitherium Workspace",
+      });
     });
     ipcMain.handle("aither-shell:workspace-menu", async () => {
       const hint = await getDetectedWorkspaceHint();
       const ws = loadAitherWorkspaces({ detectedHint: hint });
+      if (BrowserWindow && screen) {
+        toggleWorkspaceMenuWindow();
+        return ws;
+      }
       if (Menu && typeof Menu.buildFromTemplate === "function") {
         const portalUrl = ws.activeRecord?.portal_url || "https://app.aitherium.com";
         const isZen = layoutMode === "zen";
+        const curShell = normalizeUiShell(uiShell);
         const template = [
           { label: `Active Workspace: ${ws.activeBrand || ws.active}`, enabled: false },
           { label: "Open Workspace Portal…", click: () => openStandaloneApp(portalUrl, null, { width: 1280, height: 840, title: ws.activeBrand || ws.active }) },
@@ -3314,16 +3567,19 @@ function createEncasingShell({
               const updated = saveActiveWorkspace(item.name, { detectedHint: hint });
               applyWorkspaceSideEffects(updated);
               broadcastWorkspace(updated);
+              void syncCloudShellPrefs({ workspace_slug: updated.activeSlug, workspace_name: updated.activeBrand || updated.active });
             },
           })),
           { type: "separator" },
-          { label: "Layout Mode", enabled: false },
-          { label: "✦ Zen Mode (Ctrl+Shift+A)", type: "radio", checked: isZen, click: () => void setLayout("zen") },
-          { label: "◫ Command Cockpit", type: "radio", checked: !isZen, click: () => void setLayout("command") },
+          { label: "Desktop Modes (awnix0 Parity)", enabled: false },
+          { label: "✿ HomeOS (Hearth)", type: "radio", checked: !isZen && curShell === "hearth", click: () => { setUiShell("hearth", { pushCloud: false }); if (layoutMode === "zen") void setLayout("command"); void syncCloudShellPrefs({ ui_shell: "hearth", layout_mode: "command" }); } },
+          { label: "◈ AitherOS (Workstation)", type: "radio", checked: !isZen && curShell === "aitheros", click: () => { setUiShell("aitheros", { pushCloud: false }); if (layoutMode === "zen") void setLayout("command"); void syncCloudShellPrefs({ ui_shell: "aitheros", layout_mode: "command" }); } },
+          { label: "▲ UprizeOS (Spatial 3D)", type: "radio", checked: !isZen && curShell === "uprizeos", click: () => { setUiShell("uprizeos", { pushCloud: false }); if (layoutMode === "zen") void setLayout("command"); void syncCloudShellPrefs({ ui_shell: "uprizeos", layout_mode: "command" }); } },
+          { label: "✦ Zen Mode (Ctrl+Shift+A)", type: "radio", checked: isZen, click: () => void setLayout("zen").then(() => syncCloudShellPrefs({ layout_mode: "zen" })) },
           { type: "separator" },
+          { label: "↻ Sync Workspace & Mode Across Fleet", click: () => void syncCloudShellPrefs(null, { applyLayout: true }) },
           { label: "Sign In / Switch Account…", click: () => openStandaloneApp("https://app.aitherium.com/login", /login|auth/i, { width: 1120, height: 780, title: "Sign In · Aitherium" }) },
           { label: "Workspace Settings…", click: () => dispatchAction("settings.open") },
-          { label: "awsettings (Local Config)…", click: () => dispatchAction("app.awsettings") },
         ];
         Menu.buildFromTemplate(template).popup();
       }
@@ -5153,8 +5409,13 @@ function createEncasingShell({
       autoHideLeft = Boolean(saved.autoHideLeft);
       leftOverlay = Boolean(saved.leftOverlay);
       autoHideRight = Boolean(saved.autoHideRight);
+      const diskDesk = readJsonObjSafe(path.join(homeDir, ".config", "awnix", "desktop.json")) || {};
+      uiShell = normalizeUiShell(saved.ui_shell || saved.uiShell || diskDesk.ui_shell);
       const savedLayout = normalizeLayoutMode(saved.layout_mode || saved.layoutMode) || "command";
       const shouldOpenShell = hasSavedFile ? Boolean(saved.active) : unifiedLinux;
+      if (process.env.AITHER_TEST_OFFLINE !== "1" && !process.env.NODE_TEST_CONTEXT) {
+        setTimeout(() => { void syncCloudShellPrefs(null, { applyLayout: true }); }, 2500).unref?.();
+      }
       if (savedLayout === "zen" && shouldOpenShell) {
         preZenShellState = (saved.preZen && typeof saved.preZen === "object") ? saved.preZen : null;
         await enterZenModeImpl();
@@ -5470,6 +5731,7 @@ function createEncasingShell({
     if (linuxDelegate("awnix-touch-keys", ["full"])) return;
     wireIpc();
     closeMissionControl();
+    closeWorkspaceMenu();
     for (const entry of Array.from(appWindows.values())) {
       try { if (entry?.win && !entry.win.isDestroyed()) entry.win.close(); } catch { /* ignore */ }
     }
@@ -5878,6 +6140,43 @@ function createEncasingShell({
     calendarWin.on("closed", () => { calendarWin = null; });
   }
 
+  let workspaceMenuWin = null;
+  function closeWorkspaceMenu() {
+    if (workspaceMenuWin && !workspaceMenuWin.isDestroyed()) {
+      try { workspaceMenuWin.close(); } catch { /* ignore */ }
+    }
+    workspaceMenuWin = null;
+  }
+  function toggleWorkspaceMenuWindow() {
+    if (!BrowserWindow || !screen) return;
+    if (workspaceMenuWin && !workspaceMenuWin.isDestroyed()) {
+      closeWorkspaceMenu();
+      return;
+    }
+    const disp = screen.getPrimaryDisplay();
+    const b = disp.bounds;
+    const wa = disp.workArea || b;
+    const w = Math.min(344, Math.max(260, wa.width - 16));
+    const h = Math.min(548, Math.max(320, wa.height - TOPBAR_HEIGHT - 16));
+    const x = b.x + 6;
+    const y = b.y + TOPBAR_HEIGHT + 4;
+    workspaceMenuWin = new BrowserWindow({
+      x, y, width: w, height: h,
+      frame: false, transparent: true, resizable: false, movable: false,
+      skipTaskbar: true, alwaysOnTop: true, hasShadow: false, focusable: true,
+      title: "Aitherium Workspace Switcher", backgroundColor: "#00000000",
+      webPreferences: {
+        preload: path.join(__dirname, "encasing-shell-preload.cjs"),
+        contextIsolation: true, nodeIntegration: false,
+      },
+    });
+    workspaceMenuWin.setAlwaysOnTop(true, "screen-saver");
+    workspaceMenuWin.loadFile(resolveAwkitSurface("encasing-shell-workspace-menu.html"));
+    workspaceMenuWin.once("ready-to-show", () => { try { workspaceMenuWin?.show(); workspaceMenuWin?.focus(); } catch { /* ignore */ } });
+    workspaceMenuWin.on("blur", () => { setTimeout(() => closeWorkspaceMenu(), 120); });
+    workspaceMenuWin.on("closed", () => { workspaceMenuWin = null; });
+  }
+
   let meshWin = null;
   function toggleMeshWindow() {
     if (!BrowserWindow || !screen) return;
@@ -6172,6 +6471,7 @@ function createEncasingShell({
       stratagemWin = null;
     }
     closeMissionControl();
+    closeWorkspaceMenu();
     for (const entry of Array.from(appWindows.values())) {
       try { if (entry?.win && !entry.win.isDestroyed()) entry.win.close(); } catch { /* ignore */ }
     }
@@ -6221,6 +6521,8 @@ function createEncasingShell({
     toggleShell,
     setLayout,
     toggleZen,
+    setUiShell,
+    syncCloudShellPrefs,
     dispatchAction,
     restoreSavedState,
     getState,

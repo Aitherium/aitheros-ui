@@ -51,11 +51,16 @@
   .ws-add { padding: 3px 6px; color: #64748B; font-weight: 700; font-size: 12px; }
   .ws-add:hover { color: var(--accent-primary, #00E5FF); background: #141A28; }
   .ws-pill {
-    padding: 3px 7px; border-radius: 5px; font-size: 11px; font-weight: 600;
-    color: #E2E8F0; background: #0E1320; border: 1px solid #1E293B;
-    max-width: 132px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    padding: 3px 9px; border-radius: 6px; font-size: 11px; font-weight: 700;
+    color: #E2E8F0; background: #0E1320; border: 1px solid color-mix(in srgb, var(--accent-primary, #00E5FF) 28%, #1E293B);
+    max-width: 148px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
-  .ws-pill:hover { border-color: var(--accent-primary, #00E5FF); color: #FFF; }
+  .ws-pill:hover { border-color: var(--accent-primary, #00E5FF); color: #FFF; background: #141A28; }
+  .ws-pill.zen {
+    color: var(--accent-primary, #00E5FF);
+    background: color-mix(in srgb, var(--accent-primary, #00E5FF) 14%, #090C12);
+    border-color: color-mix(in srgb, var(--accent-primary, #00E5FF) 55%, transparent);
+  }
   .ws-pill .ws-ic { color: var(--accent-primary, #00E5FF); }
   body.garg-mode {
     --bg-base: #0D1117;
@@ -151,7 +156,9 @@
 <body>
 <div class="bar">
   <div class="grp grp-left">
-    <button class="brand" id="brandBtn" data-cmd="launcher.open" title="Aither Launcher (Super) · Right-click: Radial Menu"><span class="brand-orb">✦</span> aitheros</button>
+    <button class="ws-pill" id="workspacePill" title="AitherOS Mode &amp; Workspace Switcher · Left-click: Switch Mode &amp; Workspace · Right-click: Launcher · Middle: Radial">
+      <span class="ws-ic" id="workspaceGlyph">◈</span> <span id="workspaceName">Aitherium</span> <span>▾</span>
+    </button>
     <button id="filesBtn" data-cmd="files.open" title="Files (Click: Aither Files · Right-click: AitherStrata :9445)">
       <svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><path d="M3 6a2 2 0 0 1 2-2h4.6l2 2H19a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6z"/></svg>
       <span class="btn-lbl">files</span>
@@ -164,15 +171,11 @@
       <button class="ws on" data-vdesk="1" title="Desktop 1">1</button>
       <button class="ws-add" id="vdeskAdd" title="New Virtual Desktop (Win+Ctrl+D)">+</button>
     </div>
-    <button class="ws-pill" id="workspacePill" title="AitherOS Workspace Switcher (Click: switch · Right-click: Workspace Settings)">
-      <span class="ws-ic">◫</span> <span id="workspaceName">Aitherium</span> <span>▾</span>
-    </button>
   </div>
 
   <button class="center" id="clock" data-cmd="app.calendar" title="Click: Calendar · Right-click: Mission Control Calendar (:9446/calendar)">--</button>
 
   <div class="grp grp-right">
-    <button class="layout-btn" id="layoutBtn" title="Command Cockpit — Click to enter Zen Mode (Ctrl+Shift+A)">◫</button>
     <button class="rec-pill" id="recBtn" title="Screen Recording Active — Click to Stop / Toggle">
       <span class="rec-dot"></span><span id="recLabel">REC</span>
     </button>
@@ -267,10 +270,6 @@
   });
 
   // Right-click & secondary actions (waybar.jsonc parity)
-  document.getElementById("brandBtn")?.addEventListener("contextmenu", (e) => {
-    e.preventDefault();
-    api.run?.("radial.open");
-  });
   document.getElementById("filesBtn")?.addEventListener("contextmenu", (e) => {
     e.preventDefault();
     api.run?.("app.strata");
@@ -484,16 +483,47 @@
     return slug === "garg" || slug === "gargbot" || name.includes("garg") || tid.includes("garg");
   }
 
+  let latestWorkspace = null;
+  let latestShellState = { layout_mode: "command", ui_shell: "aitheros", zen: false };
+
+  function updateConsolidatedPill() {
+    const pill = document.getElementById("workspacePill");
+    const glyphEl = document.getElementById("workspaceGlyph");
+    const lbl = document.getElementById("workspaceName");
+    const st = latestShellState || {};
+    const ws = latestWorkspace || {};
+    const isZen = Boolean(st.zen || st.layoutMode === "zen" || st.layout_mode === "zen");
+    const uiSh = String(st.ui_shell || st.uiShell || "aitheros").toLowerCase();
+    let modeGlyph = "◈";
+    let modeName = "AitherOS";
+    if (isZen) {
+      modeGlyph = "✦";
+      modeName = "Zen";
+    } else if (uiSh === "hearth" || uiSh === "homeos") {
+      modeGlyph = "✿";
+      modeName = "HomeOS";
+    } else if (uiSh === "uprizeos" || uiSh === "uprize") {
+      modeGlyph = "▲";
+      modeName = "UprizeOS";
+    }
+    const displayName = String(ws.activeBrand || ws.active || "Aitherium").trim();
+    const slug = String(ws.activeSlug || ws.slug || "aitherium").toLowerCase();
+    const isPlatform = ["aitherium", "aither", "aitheros", "platform", "local", ""].includes(slug)
+      && ["aitherium", "aither", "aitheros", ""].includes(displayName.toLowerCase());
+    if (glyphEl) glyphEl.textContent = modeGlyph;
+    if (lbl) lbl.textContent = isPlatform ? modeName : displayName;
+    if (pill) {
+      pill.classList.toggle("zen", isZen);
+      const det = ws.detected && ws.detected !== ws.active ? ` · detected: ${ws.detected}` : "";
+      pill.title = `${modeName} · Workspace: ${displayName}${det} · Left-click: Switch Mode & Workspace · Right-click: Launcher · Middle: Radial`;
+    }
+  }
+
   function renderWorkspace(ws, opts = {}) {
     if (!ws || !ws.active) return;
-    const lbl = document.getElementById("workspaceName");
-    const pill = document.getElementById("workspacePill");
+    latestWorkspace = ws;
+    updateConsolidatedPill();
     const displayName = ws.activeBrand || ws.active;
-    if (lbl) lbl.textContent = displayName;
-    if (pill) {
-      const det = ws.detected && ws.detected !== ws.active ? ` · detected: ${ws.detected}` : "";
-      pill.title = `Workspace: ${displayName}${det} (Click: switch · Right-click: Workspace Settings)`;
-    }
     const hubLbl = document.getElementById("userHubLabel");
     if (hubLbl && ws.userLabel) hubLbl.textContent = String(ws.userLabel).slice(0, 12);
 
@@ -518,38 +548,29 @@
   }
 
   function syncShellState(st) {
-    const btn = document.getElementById("layoutBtn");
-    if (!btn || !st || typeof st !== "object") return;
-    const isZen = Boolean(st.zen || st.layoutMode === "zen" || st.layout_mode === "zen");
-    btn.classList.toggle("zen", isZen);
-    btn.textContent = isZen ? "✦ Zen" : "◫";
-    btn.title = isZen
-      ? "Zen Mode active — Click to return to Command Cockpit (Ctrl+Shift+A)"
-      : "Command Cockpit — Click to enter Zen Mode (Ctrl+Shift+A)";
+    if (!st || typeof st !== "object") return;
+    latestShellState = st;
+    updateConsolidatedPill();
   }
 
-  document.getElementById("layoutBtn")?.addEventListener("click", async () => {
-    try {
-      if (typeof api.toggleZen === "function") {
-        const next = await api.toggleZen();
-        if (next) syncShellState(next);
-      } else {
-        api.run?.("shell.layout-toggle");
-      }
-    } catch {
-      api.run?.("shell.layout-toggle");
-    }
-  });
   api.onShellState?.(syncShellState);
   api.getShellState?.().then(syncShellState).catch(() => {});
 
-  document.getElementById("workspacePill")?.addEventListener("click", async () => {
+  const wsPillEl = document.getElementById("workspacePill");
+  wsPillEl?.addEventListener("click", async () => {
     const ws = await api.openWorkspaceMenu?.();
     if (ws) renderWorkspace(ws, { userSwitched: false });
   });
-  document.getElementById("workspacePill")?.addEventListener("contextmenu", (e) => {
+  wsPillEl?.addEventListener("contextmenu", (e) => {
     e.preventDefault();
-    api.run?.("settings.open");
+    api.run?.("launcher.open");
+  });
+  wsPillEl?.addEventListener("mousedown", (e) => { if (e.button === 1) e.preventDefault(); });
+  wsPillEl?.addEventListener("auxclick", (e) => {
+    if (e.button === 1) {
+      e.preventDefault();
+      api.run?.("radial.open");
+    }
   });
   api.onWorkspaceChanged?.((ws) => renderWorkspace(ws, { userSwitched: true }));
   api.onVirtualDesktopsChanged?.(renderVirtualDesktops);
