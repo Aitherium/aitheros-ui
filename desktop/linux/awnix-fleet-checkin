@@ -3610,9 +3610,11 @@ def run_checkin(
         if (legacy_env_removed or "60-awnix.conf" in changed_names) and canonical_env.is_file():
             cors_origins_val = ""
             for line in canonical_env.read_text(encoding="utf-8", errors="ignore").splitlines():
-                if line.startswith("CHROMIUM_USER_FLAGS="):
-                    val = line.split("=", 1)[1].replace("$HOME", str(h))
-                    run_cmd(["systemctl", "--user", "set-environment", f"CHROMIUM_USER_FLAGS={val}"], timeout=10, env=s_env)
+                if line.startswith(("CHROMIUM_USER_FLAGS=", "BROWSER=")):
+                    k, raw_v = line.split("=", 1)
+                    val = raw_v.strip().replace("$HOME", str(h))
+                    if val:
+                        run_cmd(["systemctl", "--user", "set-environment", f"{k}={val}"], timeout=10, env=s_env)
                 elif line.startswith(("GDK_DISABLE=", "AWDESK_DISABLE_ORB=", "AWDESK_DISABLE_CARD_TOASTS=", "AITHER_HARNESS_ALLOWED_ORIGINS=")):
                     k, v = line.split("=", 1)
                     v = v.strip()

@@ -211,3 +211,36 @@ def test_awdesk_open_raises_aitherdesk_never_gobbonet():
     # Bridge exposes GET /browser/tabs for live window/tab verification
     bridge_src = DESK_BRIDGE.read_text(encoding="utf-8")
     assert 'request.url === "/browser/tabs"' in bridge_src
+
+
+def test_wayland_browser_env_recovery_and_60_awnix_browser_override(tmp_path, monkeypatch):
+    """60-awnix.conf must override /etc/environment.d/60-awnix-browser.conf and launchers recover display sockets."""
+    import importlib.util
+    import socket as _socket
+
+    linux_dir = Path(__file__).resolve().parents[1]
+    env_conf = (linux_dir / "environment.d" / "60-awnix.conf").read_text(encoding="utf-8")
+    assert "BROWSER=$HOME/.local/bin/awnix-browser" in env_conf
+
+    browser_sh = (linux_dir / "awnix-browser").read_text(encoding="utf-8")
+    assert 'if [ -z "${WAYLAND_DISPLAY:-}" ]; then' in browser_sh
+    assert 'if [ -z "${DISPLAY:-}" ]; then' in browser_sh
+
+    checkin_src = (linux_dir / "awnix-fleet-checkin").read_text(encoding="utf-8")
+    assert '("CHROMIUM_USER_FLAGS=", "BROWSER=")' in checkin_src
+
+    spec = importlib.util.spec_from_file_location("awnix_wm_under_test", linux_dir / "awnix_wm.py")
+    assert spec and spec.loader
+    wm = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(wm)
+
+    sock_path = tmp_path / "wayland-1"
+    srv = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+    try:
+        srv.bind(str(sock_path))
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+        monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+        env = wm.hypr_env()
+        assert env.get("WAYLAND_DISPLAY") == "wayland-1"
+    finally:
+        srv.close()
