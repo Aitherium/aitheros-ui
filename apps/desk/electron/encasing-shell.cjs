@@ -624,6 +624,7 @@ function createEncasingShell({
   getInputState = () => ({ mouse_mode: "browse" }),
   cycleMouseMode = () => {},
   speakAloud = () => {},
+  openBrowser = null,
   openUrl = () => {},
   onStateChange = () => {},
   onThemeChange = null,
@@ -2567,9 +2568,19 @@ function createEncasingShell({
       cmd = "app.aitherone";
     }
     if (cmd === "browser.open") {
-      // Owner 2026-12-07: Electron AitherBrowser was retired in favor of Pure Chromium + awcopilot;
-      // prefer Chrome (not Edge!) pointed at the signed-in Living Desktop /os, or focus existing Chrome.
-      const osUrl = "https://app.aitherium.com/os";
+      // Native AitherBrowser inside AitherDesk first (Windows, Linux, macOS).
+      // Only fall back to external Chrome/Chromium/OS browser when explicitly disabled or unavailable.
+      const explicitUrl = (typeof arg === "string" && /^https?:\/\//i.test(arg.trim()))
+        ? arg.trim()
+        : (arg && typeof arg === "object" && typeof arg.url === "string" && /^https?:\/\//i.test(arg.url.trim())
+          ? arg.url.trim()
+          : "");
+      if (typeof openBrowser === "function") {
+        try {
+          if (openBrowser(explicitUrl || null)) return;
+        } catch { /* fall through to external fallback */ }
+      }
+      const osUrl = explicitUrl || "https://app.aitherium.com/os";
       const launchChromeOrExternal = (chromeExe) => {
         void mintExternalHandoffUrl(osUrl, { fetchImpl: handoffFetch || globalThis.fetch })
           .then((finalUrl) => {
@@ -2591,7 +2602,7 @@ function createEncasingShell({
           .catch(() => hyprAdapter.openBrowser(osUrl));
         return;
       }
-      if (process.platform === "win32") {
+      if (platform === "win32") {
         const chromePaths = [
           "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
           "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",

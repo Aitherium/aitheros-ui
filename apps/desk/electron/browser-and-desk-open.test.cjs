@@ -87,3 +87,55 @@ test("bridge-server GET /browser/tabs returns live AitherBrowser tabs & active U
   const wrongMethod = await requestJson(address, { path: "/browser/tabs", method: "POST", body: {} });
   assert.equal(wrongMethod.status, 405);
 });
+
+test("Windows encasing-shell browser.open launches native AitherBrowser via openBrowser (never external Chrome/Edge)", async () => {
+  const { EventEmitter } = require("node:events");
+  const os = require("node:os");
+  const { createEncasingShell } = require("./encasing-shell.cjs");
+
+  const tmpState = path.join(os.tmpdir(), `aither-win-browser-open-${Date.now()}.json`);
+  const nativeCalls = [];
+  const externalCalls = [];
+
+  class FakeWin extends EventEmitter {
+    constructor() { super(); this.destroyed = false; }
+    isDestroyed() { return this.destroyed; }
+    destroy() { this.destroyed = true; }
+    close() { this.destroyed = true; }
+  }
+
+  const sh = createEncasingShell({
+    platform: "win32",
+    electron: {
+      BrowserWindow: FakeWin,
+      WebContentsView: FakeWin,
+      ipcMain: { on() {}, handle() {} },
+      screen: { getPrimaryDisplay: () => ({ bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 0, width: 1920, height: 1040 } }) },
+      shell: { openExternal: (u) => externalCalls.push(u) },
+    },
+    openBrowser: (url) => { nativeCalls.push(url); return true; },
+    openUrl: (u) => externalCalls.push(u),
+    statePath: tmpState,
+  });
+
+  try {
+    sh.dispatchAction("browser.open");
+    sh.dispatchAction("browser.open", "https://aitherium.com/docs");
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(nativeCalls, [null, "https://aitherium.com/docs"]);
+    assert.deepEqual(externalCalls, [], "browser.open must not fall back to external Chrome/Edge when native AitherBrowser succeeds");
+  } finally {
+    await sh.shutdown();
+    try { fs.unlinkSync(tmpState); } catch { /* ignore */ }
+  }
+});
+
+test("main.cjs wires openBrowser and http(s) openUrl into native AitherBrowser inside createEncasingShell", () => {
+  const mainSrc = fs.readFileSync(path.join(__dirname, "main.cjs"), "utf8");
+  const start = mainSrc.indexOf("createEncasingShell({");
+  assert.notEqual(start, -1, "createEncasingShell call missing in main.cjs");
+  const block = mainSrc.slice(start, start + 2600);
+  assert.match(block, /openBrowser:\s*\(url\)\s*=>/);
+  assert.match(block, /browserWindow\.createBrowserWindow\(\{\s*askAgent:\s*browserAskAgent/);
+  assert.doesNotMatch(block, /retire Electron AitherBrowser/i);
+});
