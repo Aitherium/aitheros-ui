@@ -196,6 +196,7 @@
 
   <div class="tabs">
     <button class="tab active" data-tab="connect">Copilot</button>
+    <button class="tab" data-tab="relay">Relay</button>
     <button class="tab" data-tab="ops">C2 Ops</button>
     <button class="tab" data-tab="harness">Harness</button>
     <button class="tab" data-tab="spirits">Spirits</button>
@@ -208,9 +209,9 @@
   <div class="pane on" id="pane-connect">
     <div class="row">
       <button class="action-btn" data-cmd="input.dictate">🎙 Dictate</button>
+      <button class="action-btn" data-cmd="shell.voice-route" title="Route two-way voice via :8362 harness voice-router (Alt+V)">◉ Voice Route</button>
       <button class="action-btn" data-cmd="input.dictate-loop">∞ Loop Talk</button>
       <button class="action-btn" data-cmd="app.expeditions">✦ Expeditions</button>
-      <button class="action-btn" data-cmd="spirit.atlas">◈ Atlas PM</button>
     </div>
     <div class="thread" id="thread">
       <div class="msg sys">✦ AitherOS awcopilot active. Ask Aither below, use @agent /skill or /aw &lt;verb&gt;, click 🎙 Dictate to speak into any Windows app with real-time awzeal AI cleanup, or link another device.</div>
@@ -250,6 +251,11 @@
       </div>
       <div class="row">
         <button type="button" class="action-btn" data-cmd="app.aether-beadspace">✦ Aither BeadSpace</button>
+        <button type="button" class="action-btn" data-cmd="app.business">◈ Business Desk</button>
+      </div>
+      <div class="row">
+        <button type="button" class="action-btn" data-cmd="shell.xr">◎ XR Hub</button>
+        <button type="button" class="action-btn" data-cmd="shell.capture-markup">✎ Capture Markup</button>
       </div>
       <div class="muted">Ctrl+Alt+Shift+O toggles C2 Ops · Ctrl+Alt+Shift+C toggles awcopilot.</div>
     </div>
@@ -385,6 +391,33 @@
     <div class="card mono" id="procCard">Loading…</div>
   </div>
 
+  <!-- TAB 1B: AITHERRELAY MESSENGER (BUDDIES · CHANNELS · DMS · FORUMS) -->
+  <div class="pane" id="pane-relay">
+    <div class="card" style="gap:6px;">
+      <div class="row" style="align-items:center;justify-content:space-between;">
+        <b style="font-size:11.5px;">⇄ AitherRelay Messenger</b>
+        <button type="button" class="icon-btn" id="relayRefreshBtn" title="Refresh buddies &amp; messages">↻</button>
+      </div>
+      <div class="row">
+        <select id="relayChannelSel" style="flex:1;background:#0a0d14;color:#e5e7eb;border:1px solid rgba(255,255,255,.12);border-radius:6px;padding:4px 6px;font-size:11px;">
+          <option value="general">#general</option>
+          <option value="decisions">#decisions</option>
+          <option value="agents">#agents</option>
+          <option value="fleet">#fleet</option>
+        </select>
+        <button type="button" class="action-btn" style="flex:0 0 auto;" data-cmd="aw.relay">CLI</button>
+      </div>
+      <div class="muted" id="relayBuddySummary">Loading buddy list…</div>
+    </div>
+    <div class="thread" id="relayFeed" style="min-height:180px;">
+      <div class="msg sys">Select a channel or click ↻ to load AitherRelay messages.</div>
+    </div>
+    <div class="composer">
+      <input type="text" id="relayInput" placeholder="Message AitherRelay channel…" />
+      <button class="primary" id="relaySendBtn">Send</button>
+    </div>
+  </div>
+
   <!-- TAB 4: INBOX -->
   <div class="pane" id="pane-inbox">
     <div class="sec" id="inbTitle">PENDING DECISIONS</div>
@@ -409,6 +442,7 @@
   ];
   const MESH_TARGET_CHOICES = [
     ["auto", "Auto"],
+    ["aitheros-aws-core", "AWS Core"],
     ["dgx-spark", "DGX Spark"],
     ["pc", "PC 5090"],
     ["awnix0", "awnix0"],
@@ -440,11 +474,15 @@
 
   function selectTab(id) {
     const raw = String(id || "").trim().toLowerCase();
-    const norm = (raw === "chat" || raw === "messenger") ? "connect" : (raw === "aw" ? "harness" : raw);
+    const norm = (raw === "chat") ? "connect" : (raw === "messenger" || raw === "relay" ? "relay" : (raw === "aw" ? "harness" : raw));
     document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === norm));
     document.querySelectorAll(".pane").forEach((p) => p.classList.toggle("on", p.id === `pane-${norm}`));
-    if (raw === "chat" || raw === "messenger") {
+    if (raw === "chat") {
       setTimeout(() => { try { document.getElementById("chatInput")?.focus(); } catch {} }, 40);
+    }
+    if (norm === "relay") {
+      void refreshRelayPane();
+      setTimeout(() => { try { document.getElementById("relayInput")?.focus(); } catch {} }, 40);
     }
     if (norm === "harness") {
       void refreshHarness(false);
@@ -452,6 +490,64 @@
       stopAllLiveStreams();
     }
   }
+
+  async function refreshRelayPane() {
+    const buddyEl = document.getElementById("relayBuddySummary");
+    const feedEl = document.getElementById("relayFeed");
+    const ch = document.getElementById("relayChannelSel")?.value || "general";
+    if (!feedEl) return;
+    try {
+      const [bRes, mRes] = await Promise.all([
+        fetch("http://127.0.0.1:47931/business/relay/buddies").then((r) => r.json()).catch(() => null),
+        fetch(`http://127.0.0.1:47931/business/relay/messages?channel=${encodeURIComponent(ch)}&limit=25`).then((r) => r.json()).catch(() => null),
+      ]);
+      if (buddyEl && bRes) {
+        const list = Array.isArray(bRes.buddies) ? bRes.buddies : (Array.isArray(bRes.online) ? bRes.online : []);
+        buddyEl.textContent = list.length
+          ? `Online (${list.length}): ${list.slice(0, 6).map((b) => b.nick || b.name || b.id || b).join(", ")}`
+          : (bRes.ok === false ? `Relay offline (${bRes.error || "auth needed"})` : "No active buddies on channel");
+      }
+      const msgs = Array.isArray(mRes?.messages) ? mRes.messages : [];
+      feedEl.innerHTML = "";
+      if (!msgs.length) {
+        const empty = document.createElement("div");
+        empty.className = "msg sys";
+        empty.textContent = mRes?.ok === false ? `Could not load #${ch}: ${mRes.error || "unavailable"}` : `No recent messages in #${ch}.`;
+        feedEl.appendChild(empty);
+      } else {
+        for (const m of msgs.slice(-20)) {
+          const d = document.createElement("div");
+          d.className = "msg ai";
+          const who = m.sender || m.nick || m.author || "peer";
+          const txt = m.body || m.text || m.content || "";
+          d.textContent = `${who}: ${txt}`;
+          feedEl.appendChild(d);
+        }
+        feedEl.scrollTop = feedEl.scrollHeight;
+      }
+    } catch (e) {
+      if (buddyEl) buddyEl.textContent = `Relay error: ${e?.message || e}`;
+    }
+  }
+  async function sendRelayMsg() {
+    const inp = document.getElementById("relayInput");
+    const ch = document.getElementById("relayChannelSel")?.value || "general";
+    const text = (inp?.value || "").trim();
+    if (!text) return;
+    inp.value = "";
+    try {
+      await fetch("http://127.0.0.1:47931/business/relay/messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ channel: ch, text }),
+      });
+      await refreshRelayPane();
+    } catch {}
+  }
+  document.getElementById("relayRefreshBtn")?.addEventListener("click", () => void refreshRelayPane());
+  document.getElementById("relayChannelSel")?.addEventListener("change", () => void refreshRelayPane());
+  document.getElementById("relaySendBtn")?.addEventListener("click", () => void sendRelayMsg());
+  document.getElementById("relayInput")?.addEventListener("keydown", (e) => { if (e.key === "Enter") void sendRelayMsg(); });
   document.querySelectorAll(".tab").forEach((b) => b.addEventListener("click", () => selectTab(b.dataset.tab)));
   document.getElementById("jumpHarnessBtn")?.addEventListener("click", () => selectTab("harness"));
   api.onTab?.((t) => {

@@ -8884,9 +8884,32 @@ function startPhoneLink() {
     } catch { return ""; }
   };
 
+  const resolveFairyMeshPeers = () => {
+    const rawEnv = String(process.env.AWDESK_FAIRY_SYNC_PEERS || "").trim();
+    if (rawEnv) {
+      if (/^(off|none|0|false)$/i.test(rawEnv)) return [];
+      return rawEnv.split(",").map((s) => s.trim()).filter(Boolean);
+    }
+    const selfIps = new Set();
+    try {
+      const ifaces = require("node:os").networkInterfaces();
+      for (const rows of Object.values(ifaces || {})) {
+        for (const r of rows || []) {
+          if (r && r.family === "IPv4" && r.address) selfIps.add(r.address);
+        }
+      }
+    } catch { /* ignore */ }
+    // Mirror Phone Fairy cards to live sibling AitherMesh harness nodes (excluding self)
+    const knownMeshPeers = ["100.64.0.3", "100.64.0.2"];
+    return knownMeshPeers
+      .filter((ip) => !selfIps.has(ip))
+      .map((ip) => `http://${ip}:8362`);
+  };
+
   phoneNotifications = createPhoneNotifications({
     daemonBase: () => decisionCards.daemonBase(),
     tokenProvider: readHarnessToken,
+    meshPeersProvider: resolveFairyMeshPeers,
     onOpenPhone: (info) => void openVirtualPhoneApp(info),
     pushCommand: (deviceId, cmd) => (phoneStream ? phoneStream.pushNotifyCommand(deviceId, cmd) : false),
     onChanged: () => {

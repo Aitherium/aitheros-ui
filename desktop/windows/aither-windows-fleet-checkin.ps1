@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   aither-windows-fleet-checkin.ps1 — Windows parity counterpart to Linux awnix-fleet-checkin.
   Pulls Aitherium/aitheros-ui on schedule (15m timer + logon), runs sync-awkit-shell.cjs,
@@ -157,10 +157,38 @@ if (Test-Path $syncScript) {
   }
 }
 
+$rebuiltDist = $false
+$deskDir = Join-Path $RepoDir "apps\desk"
+$distIndex = Join-Path $deskDir "dist\index.html"
+$srcDir = Join-Path $deskDir "src"
+$needsBuild = $false
+if (Test-Path (Join-Path $deskDir "package.json")) {
+  if (-not (Test-Path $distIndex)) {
+    $needsBuild = $true
+  } elseif ($changed) {
+    $distMtime = (Get-Item $distIndex).LastWriteTimeUtc
+    $newerSrc = Get-ChildItem -Path $srcDir -Recurse -File -ErrorAction SilentlyContinue |
+      Where-Object { $_.LastWriteTimeUtc -gt $distMtime } |
+      Select-Object -First 1
+    if ($newerSrc) { $needsBuild = $true }
+  }
+}
+if ($needsBuild -and -not $DryRun) {
+  $npmCmd = Get-Command npm -ErrorAction SilentlyContinue
+  if ($npmCmd) {
+    Push-Location $deskDir
+    try {
+      & $npmCmd.Source run build *> $null
+      if ($LASTEXITCODE -eq 0) { $rebuiltDist = $true; $changed = $true }
+    } finally {
+      Pop-Location
+    }
+  }
+}
+
 $restarted = $false
 if ($changed -and -not $NoRestart -and -not $DryRun) {
   $deskElectron = Join-Path $RepoDir "apps\desk\node_modules\electron\dist\electron.exe"
-  $deskDir = Join-Path $RepoDir "apps\desk"
   $running = Get-CimInstance Win32_Process -Filter "Name='electron.exe'" -ErrorAction SilentlyContinue |
     Where-Object { $_.CommandLine -like "*aitheros-ui*desk*" -and $_.CommandLine -notlike "*--type=*" }
   if ($running -and (Test-Path $deskElectron)) {
@@ -180,7 +208,8 @@ Write-Receipt @{
   commit_after = $commitAfter
   remote_head = $remoteHead
   changed = $changed
+  rebuilt_dist = $rebuiltDist
   restarted_desk = $restarted
   awsettings_pull = $awsettingsSync
 }
-Write-Output "fleet-checkin: $(if ($changed) { "updated $commitBefore -> $commitAfter" } else { "up_to_date ($commitAfter)" }) restarted=$restarted awsettings=$awsettingsSync"
+Write-Output "fleet-checkin: $(if ($changed) { "updated $commitBefore -> $commitAfter" } else { "up_to_date ($commitAfter)" }) rebuilt_dist=$rebuiltDist restarted=$restarted awsettings=$awsettingsSync"

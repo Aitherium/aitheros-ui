@@ -28,20 +28,24 @@ const PROTON_SERVICES = Object.freeze({
   lumo: "https://lumo.proton.me",
 });
 
-function findPassCli({ env = process.env, home = os.homedir(), fsImpl = fs } = {}) {
+function findPassCli({ env = process.env, home = os.homedir(), fsImpl = fs, platform = process.platform } = {}) {
+  const isWin = platform === "win32";
+  const accessMode = isWin ? fs.constants.F_OK : fs.constants.X_OK;
+  const binNames = isWin ? ["pass-cli.exe", "pass-cli"] : ["pass-cli"];
   const candidates = [
     env.PROTON_PASS_CLI || "",
-    path.join(home, ".local", "bin", "pass-cli"),
+    ...binNames.map((b) => path.join(home, ".local", "bin", b)),
+    ...(isWin && env.LOCALAPPDATA ? [path.join(env.LOCALAPPDATA, "Programs", "ProtonPass", "pass-cli.exe")] : []),
     "/usr/local/bin/pass-cli",
     "/usr/bin/pass-cli",
   ];
   for (const dir of String(env.PATH || "").split(path.delimiter).filter(Boolean)) {
-    candidates.push(path.join(dir, "pass-cli"));
+    for (const b of binNames) candidates.push(path.join(dir, b));
   }
   for (const p of candidates) {
     if (!p) continue;
     try {
-      fsImpl.accessSync(p, fs.constants.X_OK);
+      fsImpl.accessSync(p, accessMode);
       return p;
     } catch { /* next */ }
   }

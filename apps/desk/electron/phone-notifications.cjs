@@ -136,13 +136,14 @@ function buildDecisionPayload(notif, { model = "Phone", serial = "" } = {}) {
 function createPhoneNotifications({
   daemonBase = () => "http://127.0.0.1:8362",
   tokenProvider = () => "",
+  meshPeersProvider = () => [],
   fetchImpl = globalThis.fetch,
   onOpenPhone = () => {},
   onChanged = () => {},
   pushCommand = null,
   now = () => Date.now(),
 } = {}) {
-  /** notifKey -> { notif, cardId, deviceId, model, serial, pushedAt } */
+  /** notifKey -> { notif, cardId, peerCards, deviceId, model, serial, pushedAt } */
   const byKey = new Map();
   /** cardId -> notifKey */
   const byCard = new Map();
@@ -150,20 +151,65 @@ function createPhoneNotifications({
   const queues = new Map();
   let seq = 0;
 
-  async function daemonJson(method, route, body) {
+  async function postJsonTo(baseUrl, method, route, body, extraHeaders = {}) {
     const token = String(tokenProvider() || "").trim();
-    const headers = { "content-type": "application/json" };
+    const headers = { "content-type": "application/json", ...extraHeaders };
     if (token) headers.authorization = `Bearer ${token}`;
-    const res = await fetchImpl(`${daemonBase()}${route}`, {
+    const cleanBase = String(baseUrl || "").replace(/\/+$/, "");
+    const res = await fetchImpl(`${cleanBase}${route}`, {
       method,
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
-      signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(5000) : undefined,
+      signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(2500) : undefined,
     });
     const text = await res.text();
     let json = null;
     try { json = text ? JSON.parse(text) : null; } catch { /* non-json */ }
     return { ok: res.ok, status: res.status, json };
+  }
+
+  async function daemonJson(method, route, body) {
+    return postJsonTo(daemonBase(), method, route, body);
+  }
+
+  function resolveMeshPeers() {
+    if (typeof meshPeersProvider !== "function") return [];
+    try {
+      const raw = meshPeersProvider();
+      if (!Array.isArray(raw)) return [];
+      const selfBase = String(daemonBase() || "").replace(/\/+$/, "");
+      return [...new Set(raw.map((u) => String(u || "").trim().replace(/\/+$/, "")))]
+        .filter((u) => /^https?:\/\//i.test(u) && u !== selfBase);
+    } catch {
+      return [];
+    }
+  }
+
+  async function mirrorPushToMeshPeers(payload, existingPeerCards) {
+    const peerCards = existingPeerCards instanceof Map ? existingPeerCards : new Map();
+    const peers = resolveMeshPeers();
+    if (!peers.length) return peerCards;
+    const mirrorPayload = { ...payload, via: "phone-link-mesh" };
+    await Promise.all(peers.map(async (peerBase) => {
+      try {
+        const r = await postJsonTo(peerBase, "POST", "/decisions", mirrorPayload, { "x-aither-fairy-hop": "1" });
+        if (r.ok && r.json) {
+          const pid = String(r.json.id || (r.json.decision && r.json.decision.id) || "");
+          if (pid) peerCards.set(peerBase, pid);
+        }
+      } catch { /* best-effort mesh fanout */ }
+    }));
+    return peerCards;
+  }
+
+  function cancelPeerCards(peerCards, note) {
+    if (!(peerCards instanceof Map) || !peerCards.size) return Promise.resolve();
+    return Promise.all([...peerCards.entries()].map(async ([peerBase, pid]) => {
+      if (!pid) return;
+      try {
+        await postJsonTo(peerBase, "POST", `/decisions/${encodeURIComponent(pid)}/cancel`, { note }, { "x-aither-fairy-hop": "1" });
+      } catch { /* best-effort */ }
+    }));
   }
 
   function enqueue(deviceId, cmd) {
@@ -181,11 +227,12 @@ function createPhoneNotifications({
     queues.set(id, q);
   }
 
-  async function push(raw, { deviceId = "", model = "Phone", serial = "" } = {}) {
+  async function push(raw, { deviceId = "", model = "Phone", serial = "", hop = 0 } = {}) {
     const notif = normalizeNotification(raw);
     if (!notif) return { ok: true, skipped: true };
     const payload = buildDecisionPayload(notif, { model, serial });
-    let cardId = (byKey.get(notif.key) && byKey.get(notif.key).cardId) || "";
+    const prev = byKey.get(notif.key);
+    let cardId = (prev && prev.cardId) || "";
     try {
       const r = await daemonJson("POST", "/decisions", payload);
       if (r.ok && r.json) {
@@ -193,7 +240,11 @@ function createPhoneNotifications({
       }
     } catch { /* daemon offline: still record locally for the Phone panel */ }
 
-    const rec = { notif, cardId, deviceId: String(deviceId || ""), model, serial, pushedAt: now() };
+    const peerCards = Number(hop) > 0
+      ? (prev && prev.peerCards instanceof Map ? prev.peerCards : new Map())
+      : await mirrorPushToMeshPeers(payload, prev && prev.peerCards);
+
+    const rec = { notif, cardId, peerCards, deviceId: String(deviceId || ""), model, serial, pushedAt: now() };
     byKey.set(notif.key, rec);
     if (cardId) byCard.set(cardId, notif.key);
     while (byKey.size > MAX_RECENT) {
@@ -203,7 +254,7 @@ function createPhoneNotifications({
       if (old && old.cardId) byCard.delete(old.cardId);
     }
     onChanged();
-    return { ok: true, cardId, key: notif.key };
+    return { ok: true, cardId, key: notif.key, mirroredPeers: peerCards.size };
   }
 
   async function removed(notifKey) {
@@ -218,6 +269,9 @@ function createPhoneNotifications({
           note: "Cleared on phone",
         });
       } catch { /* best-effort */ }
+    }
+    if (rec.peerCards && rec.peerCards.size) {
+      await cancelPeerCards(rec.peerCards, "Cleared on phone");
     }
     onChanged();
     return { ok: true, had: true, cardId: rec.cardId };
@@ -282,6 +336,9 @@ function createPhoneNotifications({
     } else {
       enqueue(rec.deviceId, { key, kind: "dismiss" });
     }
+    if (rec.peerCards && rec.peerCards.size) {
+      void cancelPeerCards(rec.peerCards, `Answered on peer desk: ${c}`);
+    }
     byCard.delete(String(cardId));
     byKey.delete(key);
     onChanged();
@@ -322,6 +379,18 @@ function createPhoneNotifications({
     return byCard.has(String(cardId || ""));
   }
 
+  function syncStatus() {
+    let mirroredCards = 0;
+    for (const r of byKey.values()) {
+      if (r.peerCards instanceof Map) mirroredCards += r.peerCards.size;
+    }
+    return {
+      active: byKey.size,
+      meshPeers: resolveMeshPeers(),
+      mirroredCards,
+    };
+  }
+
   return {
     push,
     removed,
@@ -330,6 +399,7 @@ function createPhoneNotifications({
     pollCommands,
     listActive,
     ownsCard,
+    syncStatus,
   };
 }
 

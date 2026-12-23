@@ -2421,6 +2421,61 @@ function createEncasingShell({
       return;
     }
     if (cmd === "shell.sidecar") { void toggleRight("connect"); return; }
+    if (cmd === "shell.relay" || cmd === "app.relay") { void openRight("relay"); return; }
+    if (cmd === "shell.xr" || cmd === "shell.handcam") {
+      const mode = cmd === "shell.handcam" ? "handcam" : "xr";
+      const targetUrl = mode === "handcam"
+        ? "https://app.aitherium.com/solo?app=xr&mode=handcam"
+        : "https://app.aitherium.com/solo?app=xr";
+      openNativeAppWindow(targetUrl, /app=xr/i, {
+        width: 1180,
+        height: 780,
+        title: mode === "handcam" ? "Aither XR · 21-pt Hand Cam" : "Aither XR Spatial Hub",
+        key: `xr-${mode}`,
+      });
+      return;
+    }
+    if (cmd === "app.business") {
+      openNativeAppWindow("http://127.0.0.1:47931/business", /127\.0\.0\.1:47931\/business/i, {
+        width: 1220,
+        height: 820,
+        title: "Aither Business Desk",
+        key: "business-desk",
+      });
+      return;
+    }
+    if (cmd === "shell.capture-markup" || cmd === "capture.markup") {
+      try { runCommand("capture.open"); } catch { /* ignore */ }
+      return;
+    }
+    if (cmd === "shell.voice-route" || cmd === "voice.route") {
+      const http = require("node:http");
+      const payload = JSON.stringify({ action: "toggle", source: "awdesk-overlay", platform: process.platform });
+      const req = http.request({
+        hostname: "127.0.0.1",
+        port: 8362,
+        path: "/sessions/voice-route",
+        method: "POST",
+        timeout: 2500,
+        headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload) },
+      }, (res) => {
+        res.resume();
+        const ok = res.statusCode >= 200 && res.statusCode < 300;
+        showBubble(
+          ok ? "Voice routed via :8362 harness voice-router (Alt+V)." : `Voice router returned HTTP ${res.statusCode} — falling back to local Dictate.`,
+          4000,
+          { title: "Voice Router", source: "voice", persistent: false, autoSpeak: false, sounds: false },
+        );
+        if (!ok) { try { void openDictate("once"); } catch { /* ignore */ } }
+      });
+      req.on("error", () => {
+        try { void openDictate("once"); } catch { /* ignore */ }
+      });
+      req.on("timeout", () => { req.destroy(); try { void openDictate("once"); } catch { /* ignore */ } });
+      req.write(payload);
+      req.end();
+      return;
+    }
     if (cmd === "shell.ops" || cmd === "shell.c2") { void openRight("ops"); return; }
     if (cmd === "shell.sidecar-close") { void closeRight(); return; }
     if (cmd === "shell.spirits") { void openRight("spirits"); return; }

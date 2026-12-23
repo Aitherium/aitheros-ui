@@ -3055,19 +3055,29 @@ function launchExternalChromium(url) {
 }
 
 function triggerDesktopCopilotRail() {
-  return new Promise((resolve) => {
+  const postCmd = (port) => new Promise((resolve) => {
     const http = require("node:http");
     const body = Buffer.from(JSON.stringify({ action: "copilot" }));
-    const req = http.request("http://127.0.0.1:47935/cmd", {
+    const req = http.request(`http://127.0.0.1:${port}/cmd`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "Content-Length": body.length },
-      timeout: 1500,
+      timeout: 1200,
     }, (res) => {
       res.resume();
-      res.on("end", () => resolve({ ok: res.statusCode >= 200 && res.statusCode < 300 }));
+      res.on("end", () => resolve({ ok: res.statusCode >= 200 && res.statusCode < 300, port }));
     });
-    req.on("timeout", () => { req.destroy(); resolve({ ok: false, error: "desktop rail timed out" }); });
-    req.on("error", () => {
+    req.on("timeout", () => { req.destroy(); resolve({ ok: false, error: `port ${port} timed out` }); });
+    req.on("error", () => resolve({ ok: false, error: `port ${port} unreachable` }));
+    req.end(body);
+  });
+
+  const primaryPort = process.platform === "linux" ? 47935 : (Number(process.env.AITHER_DESK_PORT) || 47931);
+  const fallbackPort = primaryPort === 47935 ? (Number(process.env.AITHER_DESK_PORT) || 47931) : 47935;
+
+  return postCmd(primaryPort).then((first) => {
+    if (first.ok) return first;
+    return postCmd(fallbackPort).then((second) => {
+      if (second.ok) return second;
       // Fallback: spawn awnix-shell-mode copilot directly on Linux
       if (process.platform === "linux") {
         const bin = path.join(os.homedir(), ".local", "bin", "awnix-shell-mode");
@@ -3075,13 +3085,12 @@ function triggerDesktopCopilotRail() {
           try {
             const c = require("node:child_process").spawn(bin, ["copilot"], { detached: true, stdio: "ignore" });
             if (c && typeof c.unref === "function") c.unref();
-            return resolve({ ok: true, via: "awnix-shell-mode" });
+            return { ok: true, via: "awnix-shell-mode" };
           } catch { /* ignore */ }
         }
       }
-      resolve({ ok: false, error: "desktop awcopilot rail is not running" });
+      return { ok: false, error: "desktop awcopilot rail is not running" };
     });
-    req.end(body);
   });
 }
 

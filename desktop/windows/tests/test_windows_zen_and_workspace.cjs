@@ -14,11 +14,11 @@ const DESK_ELECTRON_DIR = fs.existsSync(path.join(IN_REPO_ELECTRON, "encasing-sh
   : fs.existsSync("/var/mnt/d/desk/electron/encasing-shell.cjs")
     ? "/var/mnt/d/desk/electron"
     : path.resolve(UI_ROOT, "..", "desk", "electron");
-const HAS_DESK = fs.existsSync(path.join(DESK_ELECTRON_DIR, "encasing-shell.cjs"))
-  && fs.existsSync(path.join(DESK_ELECTRON_DIR, "unified", "workbench-layout.cjs"));
+const HAS_DESK = fs.existsSync(path.join(DESK_ELECTRON_DIR, "encasing-shell.cjs"));
+const HAS_WORKBENCH_LAYOUT = fs.existsSync(path.join(DESK_ELECTRON_DIR, "unified", "workbench-layout.cjs"));
 
 const encasingShellMod = HAS_DESK ? require(path.join(DESK_ELECTRON_DIR, "encasing-shell.cjs")) : null;
-const workbenchLayout = HAS_DESK ? require(path.join(DESK_ELECTRON_DIR, "unified", "workbench-layout.cjs")) : null;
+const workbenchLayout = HAS_WORKBENCH_LAYOUT ? require(path.join(DESK_ELECTRON_DIR, "unified", "workbench-layout.cjs")) : null;
 
 function createMockElectron({ width = 1920, height = 1080, workArea = null } = {}) {
   const handles = new Map();
@@ -468,17 +468,19 @@ test("broadcastTheme updates missionCtrlWin and openDictate honors continuous_vo
 
 test("workbench-layout, preload, main.cjs tray/shortcuts, and awkit-shell surfaces expose Zen & Aitherium parity", () => {
   if (HAS_DESK) {
-    // 1. workbench-layout supports Zen for both Aitherium and GargBot (customerSingleApp)
-    const wbZen = workbenchLayout.computeLayout({ mode: "workbench", width: 1440, height: 900, layout: { layoutMode: "zen" } });
-    assert.equal(wbZen.zen, true);
-    assert.equal(wbZen.rail, null);
-    assert.equal(wbZen.chat, null);
-    assert.equal(wbZen.browserChrome, null);
-    assert.deepEqual(wbZen.browserViews, [{ x: 0, y: 0, width: 1440, height: 900 }]);
+    // 1. Legacy workbench-layout (retired in Phase 1 shell reconciliation) checked only if present
+    if (workbenchLayout) {
+      const wbZen = workbenchLayout.computeLayout({ mode: "workbench", width: 1440, height: 900, layout: { layoutMode: "zen" } });
+      assert.equal(wbZen.zen, true);
+      assert.equal(wbZen.rail, null);
+      assert.equal(wbZen.chat, null);
+      assert.equal(wbZen.browserChrome, null);
+      assert.deepEqual(wbZen.browserViews, [{ x: 0, y: 0, width: 1440, height: 900 }]);
 
-    const gargZen = workbenchLayout.computeLayout({ mode: "desktop", width: 1280, height: 720, customerSingleApp: true, layout: { zen: true } });
-    assert.equal(gargZen.zen, true);
-    assert.deepEqual(gargZen.browserViews, [{ x: 0, y: 0, width: 1280, height: 720 }]);
+      const gargZen = workbenchLayout.computeLayout({ mode: "desktop", width: 1280, height: 720, customerSingleApp: true, layout: { zen: true } });
+      assert.equal(gargZen.zen, true);
+      assert.deepEqual(gargZen.browserViews, [{ x: 0, y: 0, width: 1280, height: 720 }]);
+    }
 
     // 2. encasing-shell-preload.cjs exposes setLayout & toggleZen
     const preloadSrc = fs.readFileSync(path.join(DESK_ELECTRON_DIR, "encasing-shell-preload.cjs"), "utf8");

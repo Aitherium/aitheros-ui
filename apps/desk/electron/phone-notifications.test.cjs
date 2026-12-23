@@ -82,3 +82,41 @@ test("push raises a decision card, answering queues reply/action back to phone, 
   assert.equal(rem.had, true);
   assert.ok(calls.some((c) => c.url.endsWith("/decisions/d-ph01/cancel")));
 });
+
+test("createPhoneNotifications mirrors Fairy cards across AitherMesh peers and cancels them on dismiss/answer without hop loops", async () => {
+  const calls = [];
+  const fetchImpl = async (url, opts) => {
+    calls.push({ url, method: opts.method, headers: opts.headers || {}, body: opts.body ? JSON.parse(opts.body) : null });
+    const id = url.includes("100.64.0.3") ? "d-peer-awnix0" : "d-local-5090";
+    return { ok: true, status: 200, text: async () => JSON.stringify({ id }) };
+  };
+
+  const mgr = createPhoneNotifications({
+    daemonBase: () => "http://127.0.0.1:8362",
+    meshPeersProvider: () => ["http://100.64.0.3:8362", "http://127.0.0.1:8362"],
+    fetchImpl,
+  });
+
+  const pushed = await mgr.push({
+    key: "mesh-n1",
+    pkg: "com.whatsapp",
+    app: "WhatsApp",
+    title: "David",
+    text: "Sync across mesh",
+  }, { deviceId: "fold-1" });
+
+  assert.equal(pushed.ok, true);
+  assert.equal(pushed.mirroredPeers, 1);
+  assert.equal(mgr.syncStatus().mirroredCards, 1);
+  assert.ok(calls.some((c) => c.url === "http://100.64.0.3:8362/decisions" && c.headers["x-aither-fairy-hop"] === "1"));
+
+  // Hop > 0 must NOT re-fanout to peers (loop guard)
+  const beforeHopCalls = calls.length;
+  await mgr.push({ key: "mesh-hop", pkg: "com.slack", app: "Slack", title: "Loop", text: "No echo" }, { deviceId: "fold-1", hop: 1 });
+  const hopPeerCalls = calls.slice(beforeHopCalls).filter((c) => c.url.includes("100.64.0.3"));
+  assert.equal(hopPeerCalls.length, 0);
+
+  // Removing cancels BOTH local and peer Fairy cards
+  await mgr.removed("mesh-n1");
+  assert.ok(calls.some((c) => c.url === "http://100.64.0.3:8362/decisions/d-peer-awnix0/cancel"));
+});

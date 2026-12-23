@@ -22,16 +22,24 @@ function isWebUrl(url) {
   }
 }
 
-function findExecutable(names, extraPaths = [], { env = process.env, fsImpl = fs } = {}) {
-  const candidates = [...extraPaths];
+function findExecutable(names, extraPaths = [], { env = process.env, fsImpl = fs, platform = process.platform } = {}) {
+  const isWin = platform === "win32";
+  const accessMode = isWin ? fs.constants.F_OK : fs.constants.X_OK;
+  const withExt = (n) => (isWin && n && !/\.(exe|cmd|bat)$/i.test(n) ? [n, `${n}.exe`] : [n]);
+  const candidates = [];
+  for (const ep of extraPaths) {
+    if (ep) candidates.push(...withExt(ep));
+  }
   const pathDirs = String(env.PATH || "").split(path.delimiter).filter(Boolean);
   for (const name of names) {
-    for (const dir of pathDirs) candidates.push(path.join(dir, name));
+    for (const candidateName of withExt(name)) {
+      for (const dir of pathDirs) candidates.push(path.join(dir, candidateName));
+    }
   }
   for (const p of candidates) {
     if (!p) continue;
     try {
-      fsImpl.accessSync(p, fs.constants.X_OK);
+      fsImpl.accessSync(p, accessMode);
       return p;
     } catch { /* try next */ }
   }
