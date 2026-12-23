@@ -187,6 +187,25 @@ if ($needsBuild -and -not $DryRun) {
 }
 
 $restarted = $false
+if (-not $DryRun) {
+  $deskStartCmd = Join-Path $deskDir "desk-start.cmd"
+  $startMenuDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Aitherium"
+  $browserLnk = Join-Path $startMenuDir "AitherBrowser.lnk"
+  if ((Test-Path $deskStartCmd) -and -not (Test-Path $browserLnk)) {
+    try {
+      if (-not (Test-Path $startMenuDir)) {
+        New-Item -ItemType Directory -Path $startMenuDir -Force | Out-Null
+      }
+      $wsh = New-Object -ComObject WScript.Shell
+      $sc = $wsh.CreateShortcut($browserLnk)
+      $sc.TargetPath = $deskStartCmd
+      $sc.Arguments = "--browser"
+      $sc.WorkingDirectory = $deskDir
+      $sc.Description = "Open native AitherBrowser inside AitherDesk"
+      $sc.Save()
+    } catch { }
+  }
+}
 if ($changed -and -not $NoRestart -and -not $DryRun) {
   $deskElectron = Join-Path $RepoDir "apps\desk\node_modules\electron\dist\electron.exe"
   $running = Get-CimInstance Win32_Process -Filter "Name='electron.exe'" -ErrorAction SilentlyContinue |

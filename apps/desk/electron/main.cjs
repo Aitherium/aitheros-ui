@@ -321,9 +321,27 @@ const encasingShell = require("./encasing-shell.cjs").createEncasingShell({
   pauseRecording: () => (recorder && typeof recorder.togglePause === "function" ? recorder.togglePause() : Promise.resolve()),
   shouldAutoSpeak: () => (typeof voiceAllMuted === "function" ? !voiceAllMuted() : true),
   ensureDesktopSession: (opts) => (typeof ensureDesktopSession === "function" ? ensureDesktopSession(opts) : Promise.resolve(false)),
+  openBrowser: (url) => {
+    const cleanUrl = (typeof url === "string" && url.trim()) ? url.trim() : null;
+    if (cleanUrl) {
+      const verdict = browserPolicy.sanitizeUrl(cleanUrl);
+      if (verdict.ok) {
+        return Boolean(browserWindow.createBrowserWindow({ askAgent: browserAskAgent, url: verdict.url }));
+      }
+    }
+    return Boolean(browserWindow.createBrowserWindow({ askAgent: browserAskAgent }));
+  },
   openUrl: (url) => {
-    // Pure Chromium + awcopilot first (owner 2026-12-04: retire Electron AitherBrowser).
-    try { void shell.openExternal(String(url || "")); } catch { /* ignore */ }
+    const raw = String(url || "").trim();
+    if (!raw) return;
+    if (/^https?:\/\//i.test(raw) && process.env.AITHER_DISABLE_ELECTRON_BROWSER !== "1") {
+      const verdict = browserPolicy.sanitizeUrl(raw);
+      if (verdict.ok) {
+        const bw = browserWindow.createBrowserWindow({ askAgent: browserAskAgent, url: verdict.url });
+        if (bw) return;
+      }
+    }
+    try { void shell.openExternal(raw); } catch { /* ignore */ }
   },
   onStateChange: (st) => {
     try { browserWindow.syncEncasingShell?.(Boolean(st && st.active)); } catch { /* ignore */ }
@@ -11465,7 +11483,17 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
     // kid desk whatever the adult gate says.
     try {
       require("./pins-window.cjs").configurePins({
-        openInBrowser: (url) => { shell.openExternal(url); return { ok: true, url }; },
+        openInBrowser: (url) => {
+          const raw = String(url || "").trim();
+          if (/^https?:\/\//i.test(raw) && process.env.AITHER_DISABLE_ELECTRON_BROWSER !== "1") {
+            const verdict = browserPolicy.sanitizeUrl(raw);
+            if (verdict.ok && browserWindow.createBrowserWindow({ askAgent: browserAskAgent, url: verdict.url })) {
+              return { ok: true, url: verdict.url, native: true };
+            }
+          }
+          shell.openExternal(raw);
+          return { ok: true, url: raw };
+        },
         launchApp: (src) => launchPinnedApp(src),
         onChange: () => { if (tray) refreshTrayMenu(); },
       });
