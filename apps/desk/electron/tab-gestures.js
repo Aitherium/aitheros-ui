@@ -208,7 +208,15 @@
 
         var list = Array.isArray(ev.tabIds) ? ev.tabIds : [];
         var targetId = cycleTabId(list, ev.activeTabId, dir, { wrap: cfg.wrap });
-        if (targetId == null) return null;
+        if (targetId == null) {
+          if (typeof cfg.onCycleFallback === "function") {
+            if (armedCloseTabId !== null) disarmClose("other-gesture");
+            var fbResult = { type: "cycle-fallback", dir: dir };
+            cfg.onCycleFallback(fbResult);
+            return fbResult;
+          }
+          return null;
+        }
 
         if (armedCloseTabId !== null) disarmClose("other-gesture");
 
@@ -413,6 +421,9 @@
         if (typeof requestAnimationFrame === "function") requestAnimationFrame(focusTarget);
         else focusTarget();
       },
+      onCycleFallback: function (res) {
+        if (typeof opts.onCycleFallback === "function") opts.onCycleFallback(res.dir, res);
+      },
       onCloseArm: function (res) {
         clearArmedDom();
         var el = findTabEl(res.targetId);
@@ -528,12 +539,111 @@
     return { engine: engine, syncArmedDom: syncArmedDom, detach: detach };
   }
 
+  /**
+   * Detect whether visible terminal viewport lines contain an active inner TUI tab bar
+   * (e.g. awsh / aither-tui's `◈ 1:Tab 1 ○  2:... [+]  ⚡ ... │ Ctrl+O cockpit` strip).
+   * Pure function for deterministic unit tests and zero false positives on normal shell output.
+   * @param {Array<string>} lines
+   * @returns {boolean}
+   */
+  function detectInnerTuiTabBar(lines) {
+    if (!Array.isArray(lines)) return false;
+    for (var i = 0; i < lines.length; i += 1) {
+      var line = String(lines[i] || "");
+      if (!line) continue;
+      if (line.indexOf("[+]") >= 0 && (/[◈⚡]/.test(line) || /\b\d+:/.test(line) || /cockpit/i.test(line))) {
+        return true;
+      }
+      if (/\b1:[^\r\n]{1,40}\b2:/.test(line) && (/[◈●○⚡]/.test(line) || line.indexOf("[+]") >= 0)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Horizontal-only 2-finger touchpad swipe detector for terminal viewports (`#panes`).
+   * Never intercepts vertical wheel events so xterm.js vertical scrollback stays 100% native.
+   */
+  function createHorizontalPaneSwipe(options) {
+    var opts = options || {};
+    var threshold = Number.isFinite(opts.horizontalThreshold) ? opts.horizontalThreshold : 52;
+    var axisBias = Number.isFinite(opts.axisBias) ? opts.axisBias : 1.45;
+    var stepCooldownMs = Number.isFinite(opts.stepCooldownMs) ? opts.stepCooldownMs : 140;
+    var idleResetMs = Number.isFinite(opts.idleResetMs) ? opts.idleResetMs : 220;
+    var accX = 0;
+    var lastEventAt = -1;
+    var lastStepAt = -1;
+    var locked = null; // "x" | "y" | null
+
+    function reset() {
+      accX = 0;
+      lastEventAt = -1;
+      lastStepAt = -1;
+      locked = null;
+    }
+
+    function onWheel(ev) {
+      if (!ev || ev.ctrlKey || ev.metaKey) return { consumed: false, swipe: null };
+      var dx = Number(ev.deltaX) || 0;
+      var dy = Number(ev.deltaY) || 0;
+      if (dx === 0 && dy === 0) return { consumed: false, swipe: null };
+
+      var now = Number.isFinite(ev.now)
+        ? ev.now
+        : (Number.isFinite(ev.timeStamp) && ev.timeStamp > 0 ? ev.timeStamp : Date.now());
+      if (lastEventAt >= 0 && (now - lastEventAt) > idleResetMs) {
+        accX = 0;
+        locked = null;
+      }
+      lastEventAt = now;
+
+      var absX = Math.abs(dx);
+      var absY = Math.abs(dy);
+      var isHoriz = absX > 0 && (absY === 0 || absX >= absY * axisBias);
+      var isVert = absY > 0 && (absX === 0 || absY >= absX * 1.1);
+
+      if (locked === null) {
+        if (isHoriz) locked = "x";
+        else if (isVert) locked = "y";
+        else return { consumed: false, swipe: null };
+      }
+      if (locked === "y") {
+        accX = 0;
+        return { consumed: false, swipe: null };
+      }
+      if (!isHoriz) {
+        return { consumed: false, swipe: null };
+      }
+
+      if (lastStepAt >= 0 && (now - lastStepAt) < stepCooldownMs) {
+        return { consumed: true, swipe: null };
+      }
+      if ((dx > 0 && accX < 0) || (dx < 0 && accX > 0)) accX = 0;
+      accX += dx;
+      if (Math.abs(accX) < threshold) {
+        return { consumed: true, swipe: null };
+      }
+
+      var dir = accX > 0 ? 1 : -1;
+      accX = 0;
+      lastStepAt = now;
+      var swipe = { type: "swipe", dir: dir };
+      if (typeof opts.onSwipe === "function") opts.onSwipe(swipe);
+      return { consumed: true, swipe: swipe };
+    }
+
+    return { onWheel: onWheel, reset: reset };
+  }
+
   var api = Object.freeze({
     DEFAULTS: DEFAULTS,
     cycleTabId: cycleTabId,
     createTabGestureEngine: createTabGestureEngine,
     attachTabGestures: attachTabGestures,
     scrollTabIntoView: scrollTabIntoView,
+    detectInnerTuiTabBar: detectInnerTuiTabBar,
+    createHorizontalPaneSwipe: createHorizontalPaneSwipe,
   });
 
   if (typeof module !== "undefined" && module.exports) module.exports = api;

@@ -11,6 +11,8 @@ const {
   cycleTabId,
   createTabGestureEngine,
   attachTabGestures,
+  detectInnerTuiTabBar,
+  createHorizontalPaneSwipe,
 } = globalThis.AitherTabGestures;
 
 test("cycleTabId supports both wrap (default) and clamp modes", () => {
@@ -340,6 +342,81 @@ test("both browser-chrome.html and terminal.html wire tab-gestures.js, double-sw
   assert.match(termHtml, /id="tab-ctx-menu"/);
   assert.match(termHtml, /id="strip-scroll-left"/);
   assert.match(termHtml, /id="strip-scroll-right"/);
-  assert.match(termPage, /attachTabGestures/);
+  assert.match(termPage, /attachTabGestures\(\$\("strip"\)/);
+  assert.match(termPage, /createHorizontalPaneSwipe/);
+  assert.match(termPage, /detectInnerTuiTabBar/);
   assert.match(termPage, /onCloseArm/);
+});
+
+test("detectInnerTuiTabBar recognizes awsh TUI tab strips and ignores plain shell output", () => {
+  assert.equal(
+    detectInnerTuiTabBar([
+      "some output",
+      " ◈ 1:Tab 1 ○  2:Continue previo... ○  3:Move work to DG... ●  [+]  ⚡ hybrid-deepseek │ Ctrl+O cockpit",
+    ]),
+    true,
+  );
+  assert.equal(
+    detectInnerTuiTabBar(["1:Tab 1 ○  2:Build fix ●  [+]"]),
+    true,
+  );
+  assert.equal(
+    detectInnerTuiTabBar([
+      "wzns@awnix0:~$ git status",
+      "On branch main",
+      "nothing to commit, working tree clean",
+    ]),
+    false,
+  );
+});
+
+test("createHorizontalPaneSwipe & onCycleFallback handle touchpad horizontal tab scrolling without blocking vertical scrollback", () => {
+  // 1) Engine onCycleFallback triggers when < 2 outer tabs exist (e.g. 1 AitherShell tab running multi-tab awsh)
+  const fallbackDirs = [];
+  const engine = createTabGestureEngine({
+    horizontalThreshold: 48,
+    onCycleFallback: (r) => fallbackDirs.push(r.dir),
+  });
+  const fb1 = engine.onWheel({ deltaX: 60, deltaY: 0, activeTabId: "only", tabIds: ["only"], now: 100 });
+  assert.deepEqual(fb1, { type: "cycle-fallback", dir: 1 });
+  const fb2 = engine.onWheel({ deltaX: -60, deltaY: 0, activeTabId: "only", tabIds: ["only"], now: 300 });
+  assert.deepEqual(fb2, { type: "cycle-fallback", dir: -1 });
+  assert.deepEqual(fallbackDirs, [1, -1]);
+
+  // 2) Horizontal pane swipe leaves vertical scrollback untouched (consumed: false)
+  const swipes = [];
+  const paneSwipe = createHorizontalPaneSwipe({
+    horizontalThreshold: 50,
+    axisBias: 1.45,
+    stepCooldownMs: 140,
+    onSwipe: (s) => swipes.push(s.dir),
+  });
+  const v1 = paneSwipe.onWheel({ deltaX: 4, deltaY: 45, now: 1000 });
+  assert.equal(v1.consumed, false);
+  assert.equal(v1.swipe, null);
+  // Locked vertical stays non-consuming even with slight horizontal jitter
+  const v2 = paneSwipe.onWheel({ deltaX: 25, deltaY: 12, now: 1020 });
+  assert.equal(v2.consumed, false);
+
+  // After idle reset, deliberate horizontal swipe right fires dir=+1 and consumes event
+  const h1 = paneSwipe.onWheel({ deltaX: 30, deltaY: 2, now: 1400 });
+  assert.equal(h1.consumed, true);
+  assert.equal(h1.swipe, null);
+  const h2 = paneSwipe.onWheel({ deltaX: 28, deltaY: 3, now: 1416 });
+  assert.equal(h2.consumed, true);
+  assert.deepEqual(h2.swipe, { type: "swipe", dir: 1 });
+
+  // Cooldown suppresses inertia tail
+  const hTail = paneSwipe.onWheel({ deltaX: 80, deltaY: 0, now: 1450 });
+  assert.equal(hTail.consumed, true);
+  assert.equal(hTail.swipe, null);
+
+  // After cooldown, swipe left fires dir=-1
+  const hLeft = paneSwipe.onWheel({ deltaX: -60, deltaY: 2, now: 1620 });
+  assert.deepEqual(hLeft.swipe, { type: "swipe", dir: -1 });
+  assert.deepEqual(swipes, [1, -1]);
+
+  // Ctrl+wheel (pinch zoom) is never consumed
+  const pinch = paneSwipe.onWheel({ deltaX: 90, deltaY: 0, ctrlKey: true, now: 1900 });
+  assert.equal(pinch.consumed, false);
 });
