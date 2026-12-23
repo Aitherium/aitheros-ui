@@ -249,11 +249,54 @@ def hypr_signature() -> str:
     return sig
 
 
+def wayland_display() -> str:
+    rt = runtime_dir()
+    wd = os.environ.get("WAYLAND_DISPLAY") or ""
+    if wd and (rt / wd).exists():
+        return wd
+    if rt.is_dir():
+        try:
+            cands = sorted(
+                (p for p in rt.glob("wayland-*") if not p.name.endswith(".lock") and p.is_socket()),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+        except OSError:
+            cands = []
+        if cands:
+            return cands[0].name
+    return wd
+
+
+def x11_display() -> str:
+    disp = os.environ.get("DISPLAY") or ""
+    if disp:
+        return disp
+    xdir = Path("/tmp/.X11-unix")
+    if xdir.is_dir():
+        try:
+            cands = sorted(
+                (p for p in xdir.glob("X*") if p.name[1:].isdigit()),
+                key=lambda p: int(p.name[1:]),
+            )
+        except OSError:
+            cands = []
+        if cands:
+            return f":{cands[0].name[1:]}"
+    return disp
+
+
 def hypr_env() -> Dict[str, str]:
     env = dict(os.environ)
     sig = hypr_signature()
     if sig:
         env["HYPRLAND_INSTANCE_SIGNATURE"] = sig
+    wd = wayland_display()
+    if wd:
+        env["WAYLAND_DISPLAY"] = wd
+    disp = x11_display()
+    if disp:
+        env["DISPLAY"] = disp
     return env
 
 
