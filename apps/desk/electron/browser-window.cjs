@@ -5499,6 +5499,8 @@ function createBrowserWindow({ askAgent: ask = null, url = null, home = true } =
   // change re-seats it (main listens through onGeometry). Surface-size transitions
   // also re-run layout() so Hyprland/XWayland never traps WebContentsViews at minSize.
   const relayoutEvents = new Set(["restore", "show", "maximize", "unmaximize", "enter-full-screen", "leave-full-screen"]);
+  const { installHyprlandMinimizeBridge } = require("./hyprland-minimize.cjs");
+  installHyprlandMinimizeBridge(win, { matchTitle: "AitherBrowser", matchClass: "Desk" });
   for (const evt of ["move", "minimize", "restore", "show", "hide", "maximize", "unmaximize", "enter-full-screen", "leave-full-screen"]) {
     win.on(evt, () => {
       if (relayoutEvents.has(evt)) {

@@ -1831,7 +1831,11 @@ function createWindow() {
   // which read as half-done (2026-08-25).
   ipcMain.on("desk:window-minimize", (event) => {
     const win = BrowserWindow.fromWebContents(event.sender);
-    if (win) win.minimize();
+    if (!win) return;
+    const { minimizeHyprlandWindow } = require("./hyprland-minimize.cjs");
+    const title = typeof win.getTitle === "function" ? String(win.getTitle() || "") : "";
+    if (minimizeHyprlandWindow({ matchTitle: title, matchClass: "Desk" })) return;
+    win.minimize();
   });
   ipcMain.on("desk:window-close", (event) => {
     // The Inbox/Chat page in an aither:// tab closes ITS TAB, never the whole browser.

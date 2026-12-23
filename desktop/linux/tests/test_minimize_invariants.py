@@ -305,3 +305,90 @@ def test_live_aithershell_terminal_obeys_3f_up_3f_down_minimize_and_restore(monk
         assert res_restore["ok"] is True and res_restore["target_ws"] == 3
         assert restore_batches[0] == ["dispatch movetoworkspacesilent 3,address:0x5572dc283ea0"]
         assert "dispatch focuswindow address:0x5572dc283ea0" in restore_batches[1]
+
+
+def test_aithershell_minimize_match_and_restore_match_stay_visible_on_home_desktop(tmp_path, monkeypatch):
+    """Minimizing AitherShell (class='Desk') via minimize-match pins its home desktop,
+    shows it on that desktop's Waybar slot & docked-pill, and restore-match brings it back."""
+    import importlib.machinery
+    import importlib.util
+
+    strip_path = Path(__file__).resolve().parent.parent / "awnix-window-strip"
+    loader = importlib.machinery.SourceFileLoader("awnix_window_strip_match_test", str(strip_path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    ws = importlib.util.module_from_spec(spec)
+    loader.exec_module(ws)
+
+    homes_file = tmp_path / "minimized-homes.json"
+    conf_file = tmp_path / "79-awnix-minimized-workspaces.conf"
+    term_win = {
+        "address": "0x55e6d7bd93e0",
+        "class": "Desk",
+        "initialTitle": "AitherShell",
+        "title": "AitherShell — awsh (Aither TUI v4)",
+        "workspace": {"id": 1, "name": "1"},
+        "at": [18, 42],
+        "size": [1884, 1146],
+        "floating": True,
+        "mapped": True,
+        "hidden": False,
+        "pinned": False,
+    }
+    calls: list[list[str]] = []
+    notified: list[int] = []
+    monkeypatch.setattr(ws.subprocess, "run", lambda argv, **_kw: calls.append(list(argv)))
+    monkeypatch.setattr(ws, "_notify_waybar_strip", lambda: notified.append(1))
+    monkeypatch.setattr(ws, "_stage_mode_active", lambda: False)
+
+    # 1. minimize-match parks AitherShell in special:minimized and records home_ws=1
+    ok = ws.minimize_matching_window(
+        "AitherShell",
+        "Desk",
+        clients=[term_win],
+        homes_path=homes_file,
+        conf_path=conf_file,
+    )
+    assert ok is True
+    homes = ws.load_minimized_homes(homes_file)
+    assert homes["0x55e6d7bd93e0"]["home_ws"] == 1
+    assert any("special:minimized,address:0x55e6d7bd93e0" in " ".join(c) for c in calls)
+    assert notified
+
+    # 2. Minimized AitherShell is immediately visible on WS 1's window strip AND docked-pill
+    parked = {**term_win, "workspace": {"id": -99, "name": "special:minimized"}}
+    wins_ws1 = ws._sorted_windows(active_ws=1, scope_active_ws=True, clients=[parked], homes=homes)
+    assert len(wins_ws1) == 1 and wins_ws1[0]["address"] == "0x55e6d7bd93e0" and wins_ws1[0]["minimized"] is True
+    slot0 = ws.format_slot_payload(wins_ws1[0], n_vis=1, compact=False, unified=True, active_addr="", active_ws=1)
+    assert "AitherShell" in slot0["text"] and "⬇" in slot0["text"]
+    pill = ws.build_docked_pill_payload([parked], [], homes=homes, active_ws=1)
+    assert "D1:" in pill["text"] and "AitherShell" in pill["tooltip"]
+
+    # 3. Orphaned special:stage-4 window also appears in docked-pill when Stage Manager is OFF
+    staged_orphan = {
+        "address": "0x55e6d80d0220",
+        "class": "chrome-127.0.0.1__capture-studio-Default",
+        "title": "Aither Capture Studio",
+        "workspace": {"id": -95, "name": "special:stage-4"},
+        "at": [100, 100],
+        "size": [1320, 840],
+        "floating": True,
+        "mapped": True,
+        "pinned": False,
+    }
+    pill_staged = ws.build_docked_pill_payload([staged_orphan], [], homes={}, active_ws=1)
+    assert "D4:" in pill_staged["text"]
+
+    # 4. restore-match moves AitherShell out of special:minimized onto active desktop 1 & releases home
+    calls.clear()
+    restored = ws.restore_matching_window(
+        "AitherShell",
+        "Desk",
+        clients=[parked],
+        active_ws=1,
+        homes_path=homes_file,
+        conf_path=conf_file,
+    )
+    assert restored is True
+    assert any("movetoworkspacesilent 1,address:0x55e6d7bd93e0" in " ".join(c) for c in calls)
+    assert "0x55e6d7bd93e0" not in ws.load_minimized_homes(homes_file)
