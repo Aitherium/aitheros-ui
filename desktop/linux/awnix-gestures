@@ -1671,7 +1671,8 @@ class SwipeDownMinimizer:
         global _LAST_MIN_TS, _LAST_MIN_WS
         if not addr:
             return
-        min_ws_id = int(((_hypr_json(["activeworkspace"]) or {}).get("id")) or 0)
+        _aw_cur = _hypr_json(["activeworkspace"])
+        min_ws_id = int(_aw_cur.get("id") or 0) if isinstance(_aw_cur, dict) else 0
         sx, sy, sw, sh = cur_rect
         ox, oy, ow, oh = orig_rect
         wx, wy, ww, wh = work
