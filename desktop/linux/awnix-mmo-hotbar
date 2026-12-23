@@ -966,7 +966,7 @@ DEFAULT_PAGES: Dict[str, List[Dict[str, str]]] = {
     "apps2": [
         {"key": "F1",  "icon": "\uf086", "color": "#00E5FF", "label": "AitherChat", "cmd": "~/.local/bin/awnix-open-app https://app.aitherium.com/workspace/chats", "match": ""},
         {"key": "F2",  "icon": "\uf03d", "color": "#F472B6", "label": "Eusyra",     "cmd": "~/.local/bin/awnix-eusyra-studio", "match": "ext_eusyra-studio"},
-        {"key": "F3",  "icon": "\uf03e", "color": "#FB923C", "label": "MediaForge", "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/studio?mode=media&embed=1&host=os'", "match": ""},
+        {"key": "F3",  "icon": "\uf03e", "color": "#FB923C", "label": "Iris Studio", "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/studio?mode=media&embed=1&host=os'", "match": ""},
         {"key": "F4",  "icon": "\uf21e", "color": "#FB7185", "label": "Pulse",      "cmd": "~/.local/bin/awnix-open-app 'https://pulse.aitherium.com/?embed=1&host=os'", "match": ""},
         {"key": "F5",  "icon": "\uf57d", "color": "#38BDF8", "label": "openAW",     "cmd": "~/.local/bin/awnix-open-app https://www.openaw.org/", "match": ""},
         {"key": "F6",  "icon": "\uf53f", "color": "#E879F9", "label": "Artcraft",   "cmd": "~/.local/bin/artcraft", "match": ""},
@@ -1917,10 +1917,10 @@ def _normalize_slot_cmd(slot: Dict[str, str]) -> bool:
 
 
 def _load_hotbar_manifest() -> Optional[Dict[str, Any]]:
-    """Load canonical tokens/hotbar-manifest.json (installed share path or repo-relative)."""
+    """Load canonical tokens/hotbar-manifest.json (repo-relative checkout first, then installed share)."""
     cands = [
-        Path.home() / ".local/share/aitheros-ui/tokens/hotbar-manifest.json",
         Path(__file__).resolve().parent.parent.parent / "tokens/hotbar-manifest.json",
+        Path.home() / ".local/share/aitheros-ui/tokens/hotbar-manifest.json",
     ]
     for p in cands:
         try:

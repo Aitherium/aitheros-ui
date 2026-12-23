@@ -279,27 +279,39 @@ test("encasing-shell-left, encasing-shell-right, and radial-constellation route 
   assert.ok(rightSrc.includes('["Lyra", "Deep Research", "#38BDF8", "spirit.lyra"]'));
   assert.ok(rightSrc.includes('["Saga", "Worlds & Story", "#FACC15", "spirit.saga"]'));
 
-  // Behavioral check for chat / messenger -> connect tab + focus chatInput
+  // Behavioral check for chat -> connect tab (#chatInput) and messenger -> relay tab (#relayInput)
   let tabCb = null;
   let focused;
+  let relayFocused;
   const connectTab = { dataset: { tab: "connect" }, classList: { _on: false, toggle(_c, v) { this._on = v; } }, addEventListener() {} };
   const spiritsTab = { dataset: { tab: "spirits" }, classList: { _on: false, toggle(_c, v) { this._on = v; } }, addEventListener() {} };
+  const relayTab = { dataset: { tab: "relay" }, classList: { _on: false, toggle(_c, v) { this._on = v; } }, addEventListener() {} };
   const connectPane = { id: "pane-connect", classList: { _on: false, toggle(_c, v) { this._on = v; } }, appendChild() {} };
   const spiritsPane = { id: "pane-spirits", classList: { _on: false, toggle(_c, v) { this._on = v; } }, appendChild() {} };
+  const relayPane = { id: "pane-relay", classList: { _on: false, toggle(_c, v) { this._on = v; } }, appendChild() {} };
   const chatInput = { value: "", focus() { focused = true; }, addEventListener() {} };
+  const relayInput = { value: "", focus() { relayFocused = true; }, addEventListener() {} };
   const dummy = { value: "", textContent: "", innerHTML: "", checked: false, classList: { toggle() {}, add() {}, remove() {} }, appendChild() {}, addEventListener() {} };
   const byId = {
     "pane-connect": connectPane,
     "pane-spirits": spiritsPane,
+    "pane-relay": relayPane,
     chatInput,
+    relayInput,
     thread: dummy,
     speakChk: dummy,
     notesBox: dummy,
   };
   vm.runInNewContext(rightScript, {
-    window: { aitherShell: { onTab: (cb) => { tabCb = cb; } }, addEventListener() {} },
+    window: {
+      aitherShell: {
+        onTab: (cb) => { tabCb = cb; },
+        relayRequest: async () => ({ ok: true, buddies: [], messages: [] }),
+      },
+      addEventListener() {},
+    },
     document: {
-      querySelectorAll: (sel) => (sel === ".tab" ? [connectTab, spiritsTab] : sel === ".pane" ? [connectPane, spiritsPane] : []),
+      querySelectorAll: (sel) => (sel === ".tab" ? [connectTab, spiritsTab, relayTab] : sel === ".pane" ? [connectPane, spiritsPane, relayPane] : []),
       getElementById: (id) => byId[id] || dummy,
       createElement: () => ({ ...dummy }),
     },
@@ -315,10 +327,11 @@ test("encasing-shell-left, encasing-shell-right, and radial-constellation route 
   assert.equal(connectTab.classList._on, true);
   assert.equal(connectPane.classList._on, true);
   assert.equal(focused, true, "chat tab alias must focus #chatInput");
-  focused = false;
+  relayFocused = false;
   tabCb("messenger");
-  assert.equal(connectTab.classList._on, true);
-  assert.equal(focused, true, "messenger tab alias must focus #chatInput");
+  assert.equal(relayTab.classList._on, true);
+  assert.equal(relayPane.classList._on, true);
+  assert.equal(relayFocused, true, "messenger tab alias must route to relay tab and focus #relayInput");
 
   const radialSrc = fs.readFileSync(path.join(__dirname, "radial-constellation.html"), "utf8");
   assert.ok(radialSrc.includes('id: "aither", name: "Aither", role: "Prime Orchestrator", color: [0, 229, 255], cmd: "app.cmdctr"'));

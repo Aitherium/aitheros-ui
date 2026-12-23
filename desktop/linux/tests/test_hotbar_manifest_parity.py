@@ -40,7 +40,7 @@ def test_hotbar_manifest_schema_valid():
     ]
     apps2 = data["layers"]["apps_2"]
     assert [it["label"] for it in apps2] == [
-        "AitherChat", "Eusyra", "MediaForge", "AitherOne", "openAW", "Artcraft", "CtrlCtr", "Audio", "Notes", "Dreams"
+        "AitherChat", "Eusyra", "Iris Studio", "AitherOne", "openAW", "Artcraft", "CtrlCtr", "Audio", "Notes", "Dreams"
     ]
     for it in apps1 + apps2:
         for req in ("key", "id", "label", "icon", "color", "linux_cmd", "win_cmd"):
