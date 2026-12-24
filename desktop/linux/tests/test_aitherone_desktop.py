@@ -829,3 +829,542 @@ def test_additive_sqlite_migration_on_legacy_db(tmp_path: Path, monkeypatch: pyt
     assert row["local_dirty"] == 0
     assert row["sync_state"] == "synced"
 
+
+def test_keep_crud_checklist_toggle_and_quick_capture(aitherone_env):
+    base, _mod, _up_port, _home = aitherone_env
+
+    # Create a checklist note
+    code, created = _http_json(
+        f"{base}/api/keep/notes",
+        method="POST",
+        payload={
+            "scope": "personal",
+            "kind": "checklist",
+            "title": "Launch Checklist",
+            "color": "emerald",
+            "labels": ["Release", "ops"],
+            "pinned": True,
+            "items": [
+                {"id": "itm-1", "text": "Run pytest", "checked": False, "sort_order": 0},
+                {"id": "itm-2", "text": "Push tags", "checked": False, "sort_order": 1},
+            ],
+        },
+    )
+    assert code == 201
+    note = created["note"]
+    nid = note["note_id"]
+    assert note["kind"] == "checklist"
+    assert note["color"] == "emerald"
+    assert note["labels"] == ["release", "ops"]
+    assert note["pinned"] is True
+    assert note["unchecked_count"] == 2
+    assert note["synced"] is False
+
+    # 1-tap checkbox toggle
+    code, toggled = _http_json(f"{base}/api/keep/notes/{nid}/toggle/itm-1", method="POST", payload={})
+    assert code == 200
+    assert toggled["note"]["items"][0]["checked"] is True
+    assert toggled["note"]["unchecked_count"] == 1
+
+    # PATCH note metadata (title, color, archive)
+    code, patched = _http_json(
+        f"{base}/api/keep/notes/{nid}",
+        method="PATCH",
+        payload={"title": "Release Checklist v2", "color": "amber", "archived": True},
+    )
+    assert code == 200
+    assert patched["note"]["title"] == "Release Checklist v2"
+    assert patched["note"]["color"] == "amber"
+    assert patched["note"]["archived"] is True
+    assert patched["note"]["pinned"] is False  # archiving unpins
+
+    # Default list excludes archived; archived=true returns it
+    code, active_list = _http_json(f"{base}/api/keep/notes")
+    assert code == 200
+    assert all(n["note_id"] != nid for n in active_list["notes"])
+
+    code, arch_list = _http_json(f"{base}/api/keep/notes?archived=true")
+    assert code == 200
+    assert any(n["note_id"] == nid for n in arch_list["notes"])
+
+    # Soft delete -> trash -> restore -> permanent delete
+    code, soft_del = _http_json(f"{base}/api/keep/notes/{nid}", method="DELETE")
+    assert code == 200
+    assert soft_del["deleted"] is True and soft_del["permanent"] is False
+
+    code, trash_list = _http_json(f"{base}/api/keep/notes?trashed=1")
+    assert code == 200
+    assert any(n["note_id"] == nid for n in trash_list["notes"])
+
+    code, restored = _http_json(f"{base}/api/keep/notes/{nid}/restore", method="POST", payload={})
+    assert code == 200
+    assert restored["note"]["deleted_at"] == ""
+
+    code, perm_del = _http_json(f"{base}/api/keep/notes/{nid}?permanent=1", method="DELETE")
+    assert code == 200
+    assert perm_del["permanent"] is True
+
+    code, after_purge = _http_json(f"{base}/api/keep/notes?include_trashed=1&archived=all")
+    assert all(n["note_id"] != nid for n in after_purge["notes"])
+
+    # Quick capture auto-detects checklist lines and title
+    code, quick = _http_json(
+        f"{base}/api/keep/quick",
+        method="POST",
+        payload={
+            "text": "Groceries\n- [ ] Milk\n- [x] Coffee\n- Bread",
+            "scope": "family",
+            "labels": ["home"],
+        },
+    )
+    assert code == 201
+    qn = quick["note"]
+    assert qn["kind"] == "checklist"
+    assert qn["scope"] == "family"
+    assert qn["title"] == "Groceries"
+    assert len(qn["items"]) == 3
+    assert qn["items"][1]["checked"] is True
+    assert qn["unchecked_count"] == 2
+
+
+def test_keep_workspace_scoping_and_promote_to_doc(aitherone_env):
+    base, _mod, _up_port, _home = aitherone_env
+
+    # Create notes across Personal, Family, ws_alpha, ws_beta
+    assert _http_json(f"{base}/api/keep/notes", method="POST", payload={"scope": "personal", "title": "Personal Idea", "body": "Private note"})[0] == 201
+    assert _http_json(f"{base}/api/keep/notes", method="POST", payload={"scope": "family", "title": "Family Trip", "body": "Pack jackets"})[0] == 201
+    code_a, ws_a = _http_json(
+        f"{base}/api/keep/notes",
+        method="POST",
+        payload={
+            "scope": "workspace",
+            "workspace_id": "ws_alpha",
+            "kind": "checklist",
+            "title": "Alpha Architecture Spec",
+            "body": "Core design points.",
+            "items": [
+                {"text": "SQLite local store", "checked": True},
+                {"text": "Mesh clipboard sync", "checked": False},
+            ],
+            "labels": ["arch", "alpha"],
+            "ocr_text": "Diagram label: AitherOne :8224",
+        },
+    )
+    assert code_a == 201
+    assert _http_json(
+        f"{base}/api/keep/notes",
+        method="POST",
+        payload={"scope": "workspace", "workspace_id": "ws_beta", "title": "Beta Secret", "body": "Isolated"},
+    )[0] == 201
+
+    # Workspace filter isolates strictly to ws_alpha
+    code, only_alpha = _http_json(f"{base}/api/keep/notes?scope=workspace&workspace_id=ws_alpha")
+    assert code == 200
+    assert [n["title"] for n in only_alpha["notes"]] == ["Alpha Architecture Spec"]
+
+    # All view scoped to ws_alpha includes personal + family + ws_alpha, excludes ws_beta
+    code, all_alpha = _http_json(f"{base}/api/keep/notes?workspace_id=ws_alpha")
+    assert code == 200
+    titles = {n["title"] for n in all_alpha["notes"]}
+    assert {"Personal Idea", "Family Trip", "Alpha Architecture Spec"} <= titles
+    assert "Beta Secret" not in titles
+
+    # Promote Keep checklist note to a real AitherOne Doc in aitherone.db
+    alpha_id = ws_a["note"]["note_id"]
+    code, promoted = _http_json(
+        f"{base}/api/keep/notes/{alpha_id}/to-doc",
+        method="POST",
+        payload={"project": "aitherium"},
+    )
+    assert code == 201
+    assert promoted["ok"] is True
+    doc_id = promoted["doc"]["id"]
+    assert promoted["doc"]["title"] == "Alpha Architecture Spec"
+    assert "- [x] SQLite local store" in promoted["markdown"]
+    assert "- [ ] Mesh clipboard sync" in promoted["markdown"]
+    assert "Diagram label: AitherOne :8224" in promoted["markdown"]
+
+    # Verify the promoted doc actually exists in AitherOne Docs API & DB
+    code, fetched_doc = _http_json(f"{base}/api/one/docs/{doc_id}")
+    assert code == 200
+    assert fetched_doc["doc"]["title"] == "Alpha Architecture Spec"
+    assert "- [x] SQLite local store" in fetched_doc["doc"]["content_md"]
+    assert len(fetched_doc["revisions"]) >= 1
+
+
+def test_keep_clipboard_search_and_from_clip_offline_fallback(aitherone_env, monkeypatch: pytest.MonkeyPatch):
+    base, _mod, _up_port, fake_home = aitherone_env
+
+    # Create a real local ~/.local/share/awnix/clipboard.db matching awnix-clipboard schema
+    clip_dir = fake_home / ".local" / "share" / "awnix"
+    clip_dir.mkdir(parents=True, exist_ok=True)
+    clip_db = clip_dir / "clipboard.db"
+    conn = sqlite3.connect(str(clip_db))
+    conn.execute(
+        """
+        CREATE TABLE history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            sha256 TEXT NOT NULL UNIQUE,
+            content TEXT NOT NULL,
+            preview TEXT NOT NULL,
+            pinned INTEGER NOT NULL DEFAULT 0,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO history (sha256, content, preview, pinned, created_at, updated_at) VALUES (?,?,?,?,?,?)",
+        ("sha_clip_001", "Deploy AitherKeep on awnix0", "Deploy AitherKeep on awnix0", 1, 1735000000.0, 1735000001.0),
+    )
+    conn.execute(
+        "INSERT INTO history (sha256, content, preview, pinned, created_at, updated_at) VALUES (?,?,?,?,?,?)",
+        ("sha_clip_002", "Unpinned scratch text", "Unpinned scratch text", 0, 1735000000.0, 1735000002.0),
+    )
+    conn.commit()
+    conn.close()
+
+    # Point mesh Strata to closed port + ensure no auth token -> falls back cleanly to local clipboard.db
+    monkeypatch.setenv("AITHER_CLIPBOARD_STRATA_URL", "http://127.0.0.1:1")
+    monkeypatch.setenv("XDG_DATA_HOME", str(fake_home / ".local" / "share"))
+    monkeypatch.delenv("OPENAW_PAT", raising=False)
+
+    code, res = _http_json(
+        f"{base}/api/keep/clipboard-search",
+        method="POST",
+        payload={"query": "AitherKeep", "pinned_only": True},
+    )
+    assert code == 200
+    assert res["ok"] is True
+    assert res["offline"] is True
+    assert res["source"] == "local-clipboard-db"
+    assert res["count"] == 1
+    assert res["items"][0]["sha256"] == "sha_clip_001"
+
+    # Promote local clip by sha256 alone via /api/keep/from-clip
+    code, clip_note = _http_json(
+        f"{base}/api/keep/from-clip",
+        method="POST",
+        payload={"sha256": "sha_clip_001", "scope": "workspace", "workspace_id": "aitherium"},
+    )
+    assert code == 201
+    assert clip_note["note"]["source_clip_sha256"] == "sha_clip_001"
+    assert "Deploy AitherKeep on awnix0" in clip_note["note"]["title"]
+    assert "clipboard" in clip_note["note"]["labels"]
+
+    # Also test inline OCR clip promotion
+    code, ocr_clip = _http_json(
+        f"{base}/api/keep/from-clip",
+        method="POST",
+        payload={
+            "sha256": "sha_img_999",
+            "title": "Whiteboard Capture",
+            "ocr_text": "Q1 OKRs: 100% local-first Keep",
+            "source_host": "dgx-spark",
+            "scope": "personal",
+        },
+    )
+    assert code == 201
+    assert ocr_clip["note"]["ocr_text"] == "Q1 OKRs: 100% local-first Keep"
+    assert "dgx-spark" in ocr_clip["note"]["labels"]
+
+    # Test live mesh Strata clipboard search when reachable
+    class _MockMeshClipboard(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            if self.path == "/clipboard/search":
+                raw = json.dumps({
+                    "ok": True,
+                    "items": [{"sha256": "sha_mesh_77", "kind": "text", "text": "Mesh synced clip", "preview": "Mesh synced clip", "source_host": "spark"}],
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    mesh_srv = _ThreadedServer(("127.0.0.1", 0), _MockMeshClipboard)
+    mesh_port = mesh_srv.server_address[1]
+    threading.Thread(target=mesh_srv.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv("AITHER_CLIPBOARD_STRATA_URL", f"http://127.0.0.1:{mesh_port}")
+        code, live_res = _http_json(f"{base}/api/keep/clipboard-search", method="POST", payload={"query": "Mesh"})
+        assert code == 200
+        assert live_res["source"] == "mesh-strata"
+        assert live_res["offline"] is False
+        assert live_res["items"][0]["sha256"] == "sha_mesh_77"
+    finally:
+        mesh_srv.shutdown()
+        mesh_srv.server_close()
+
+
+def test_keep_sync_online_and_offline_failsoft(aitherone_env, monkeypatch: pytest.MonkeyPatch):
+    base, _mod, _up_port, fake_home = aitherone_env
+    monkeypatch.delenv("OPENAW_PAT", raising=False)
+
+    # Create a local Keep note while offline/unauthenticated
+    code, created = _http_json(
+        f"{base}/api/keep/notes",
+        method="POST",
+        payload={"scope": "personal", "title": "Offline Draft", "body": "Queued for sync"},
+    )
+    assert code == 201
+    local_id = created["note"]["note_id"]
+
+    # 1. Fail-soft when no auth.json token exists
+    code, sync_no_auth = _http_json(f"{base}/api/keep/sync", method="POST", payload={})
+    assert code == 200
+    assert sync_no_auth["ok"] is True
+    assert sync_no_auth["offline"] is True
+    assert sync_no_auth["auth_required"] is True
+    assert sync_no_auth["outbox_pending"] >= 1
+
+    # Write ~/.aither/auth.json token
+    (fake_home / ".aither" / "auth.json").write_text(
+        json.dumps({"active_profile": "idp.aitherium.com", "profiles": {"idp.aitherium.com": {"access_token": "tok_keep_sync_99", "endpoint": "https://idp.aitherium.com"}}}),
+        encoding="utf-8",
+    )
+
+    # 2. Fail-soft when AITHER_APP_URL is unreachable
+    monkeypatch.setenv("AITHER_APP_URL", "http://127.0.0.1:1")
+    code, sync_offline = _http_json(f"{base}/api/keep/sync", method="POST", payload={})
+    assert code == 200
+    assert sync_offline["ok"] is True
+    assert sync_offline["offline"] is True
+    assert sync_offline["outbox_pending"] >= 1
+
+    # 3. Online bidirectional sync against mock AITHER_APP_URL/api/hearth/keep/*
+    remote_notes: Dict[str, Dict[str, Any]] = {
+        "note-remote-1": {
+            "note_id": "note-remote-1",
+            "scope": "family",
+            "workspace_id": "",
+            "kind": "note",
+            "title": "From Cloud Keep",
+            "body": "Pulled over sync",
+            "items": [],
+            "color": "indigo",
+            "labels": ["cloud"],
+            "pinned": True,
+            "archived": False,
+            "deleted_at": "",
+            "reminder_at": "",
+            "source_clip_sha256": "",
+            "created_at": "2026-12-24T12:00:00Z",
+            "updated_at": "2026-12-24T12:00:00Z",
+        }
+    }
+    recorded_calls: List[Tuple[str, str, str, str]] = []
+
+    class _MockKeepCloud(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def _send(self, obj: Any, status: int = 200) -> None:
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            recorded_calls.append(("GET", self.path, self.headers.get("Authorization") or "", self.headers.get("X-Workspace-ID") or ""))
+            if self.headers.get("Authorization") != "Bearer tok_keep_sync_99":
+                self._send({"ok": False}, 401)
+                return
+            if self.path.startswith("/api/hearth/keep/notes"):
+                self._send({"ok": True, "notes": list(remote_notes.values())})
+                return
+            self._send({"ok": False}, 404)
+
+        def do_POST(self) -> None:
+            recorded_calls.append(("POST", self.path, self.headers.get("Authorization") or "", self.headers.get("X-Workspace-ID") or ""))
+            if self.headers.get("Authorization") != "Bearer tok_keep_sync_99":
+                self._send({"ok": False}, 401)
+                return
+            ln = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(ln).decode("utf-8")) if ln > 0 else {}
+            if self.path == "/api/hearth/keep/notes":
+                rnid = "note-cloud-pushed-1"
+                obj = dict(body, note_id=rnid, created_at="2026-12-24T12:10:00Z", updated_at="2026-12-24T12:10:00Z")
+                remote_notes[rnid] = obj
+                self._send({"ok": True, "note": obj}, 200)
+                return
+            self._send({"ok": False}, 404)
+
+    cloud_srv = _ThreadedServer(("127.0.0.1", 0), _MockKeepCloud)
+    cloud_port = cloud_srv.server_address[1]
+    threading.Thread(target=cloud_srv.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv("AITHER_APP_URL", f"http://127.0.0.1:{cloud_port}")
+        code, sync_ok = _http_json(f"{base}/api/keep/sync", method="POST", payload={"workspace_id": "aitherium"})
+        assert code == 200
+        assert sync_ok["ok"] is True
+        assert sync_ok["offline"] is False
+        assert sync_ok["synced"] is True
+        assert sync_ok["pushed"] == 1
+        assert sync_ok["pulled"] >= 2
+        assert sync_ok["outbox_pending"] == 0
+
+        # Verify remote note pulled into local SQLite and local pushed note marked synced
+        code, listed = _http_json(f"{base}/api/keep/notes")
+        assert code == 200
+        by_title = {n["title"]: n for n in listed["notes"]}
+        assert "From Cloud Keep" in by_title
+        assert by_title["From Cloud Keep"]["synced"] is True
+        assert "Offline Draft" in by_title
+        assert by_title["Offline Draft"]["synced"] is True
+        assert by_title["Offline Draft"]["note_id"] == "note-cloud-pushed-1"
+        assert local_id != "note-cloud-pushed-1"
+        assert any(c[0] == "POST" and c[1] == "/api/hearth/keep/notes" and c[2] == "Bearer tok_keep_sync_99" and c[3] == "aitherium" for c in recorded_calls)
+        # Full-board pull uses X-Workspace-ID header (NEVER &workspace_id= query) so personal & family notes aren't dropped
+        assert any(c[0] == "GET" and c[1] == "/api/hearth/keep/notes?include_trashed=1" and c[3] == "aitherium" for c in recorded_calls)
+    finally:
+        cloud_srv.shutdown()
+        cloud_srv.server_close()
+
+
+def test_keep_sync_offline_create_patch_toggle_remaps_note_id(aitherone_env, monkeypatch: pytest.MonkeyPatch):
+    """Regression: offline create + patch + toggle replayed in a single sync must use remapped remote note_id."""
+    base, _mod, _up_port, fake_home = aitherone_env
+    monkeypatch.delenv("OPENAW_PAT", raising=False)
+    (fake_home / ".aither" / "auth.json").write_text(
+        json.dumps({"active_profile": "idp.aitherium.com", "profiles": {"idp.aitherium.com": {"access_token": "tok_remap_77", "endpoint": "https://idp.aitherium.com"}}}),
+        encoding="utf-8",
+    )
+
+    # 1. Offline create + offline patch + offline toggle before any sync
+    code, created = _http_json(
+        f"{base}/api/keep/notes",
+        method="POST",
+        payload={
+            "scope": "personal",
+            "kind": "checklist",
+            "title": "Offline Checklist",
+            "items": [{"id": "itm-a", "text": "Step A", "checked": False, "sort_order": 0}],
+        },
+    )
+    assert code == 201
+    local_id = created["note"]["note_id"]
+
+    code, _ = _http_json(
+        f"{base}/api/keep/notes/{local_id}",
+        method="PATCH",
+        payload={"title": "Offline Checklist Edited", "pinned": True},
+    )
+    assert code == 200
+
+    code, _ = _http_json(f"{base}/api/keep/notes/{local_id}/toggle/itm-a", method="POST", payload={})
+    assert code == 200
+
+    remote_store: Dict[str, Dict[str, Any]] = {}
+    calls: List[Tuple[str, str]] = []
+
+    class _MockRemapCloud(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def _send(self, obj: Any, status: int = 200) -> None:
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            calls.append(("GET", self.path))
+            if self.path.startswith("/api/hearth/keep/notes"):
+                self._send({"ok": True, "notes": list(remote_store.values())})
+                return
+            self._send({"ok": False}, 404)
+
+        def do_POST(self) -> None:
+            calls.append(("POST", self.path))
+            ln = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(ln).decode("utf-8")) if ln > 0 else {}
+            if self.path == "/api/hearth/keep/notes":
+                rnid = "note-server-remapped-1"
+                obj = dict(body, note_id=rnid, created_at="2026-12-24T13:00:00Z", updated_at="2026-12-24T13:00:00Z")
+                remote_store[rnid] = obj
+                self._send({"ok": True, "note": obj}, 200)
+                return
+            m = re.match(r"^/api/hearth/keep/notes/([^/]+)/toggle/([^/]+)$", self.path)
+            if m:
+                rnid, iid = m.group(1), m.group(2)
+                if rnid not in remote_store:
+                    self._send({"ok": False, "error": "not found"}, 404)
+                    return
+                for it in remote_store[rnid].get("items") or []:
+                    if it["id"] == iid:
+                        it["checked"] = not bool(it["checked"])
+                self._send({"ok": True, "note": remote_store[rnid]}, 200)
+                return
+            self._send({"ok": False}, 404)
+
+        def do_PATCH(self) -> None:
+            calls.append(("PATCH", self.path))
+            ln = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(ln).decode("utf-8")) if ln > 0 else {}
+            m = re.match(r"^/api/hearth/keep/notes/([^/]+)$", self.path)
+            if m and m.group(1) in remote_store:
+                remote_store[m.group(1)].update(body)
+                self._send({"ok": True, "note": remote_store[m.group(1)]}, 200)
+                return
+            self._send({"ok": False, "error": "not found"}, 404)
+
+    srv = _ThreadedServer(("127.0.0.1", 0), _MockRemapCloud)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv("AITHER_APP_URL", f"http://127.0.0.1:{port}")
+        code, sync_res = _http_json(f"{base}/api/keep/sync", method="POST", payload={})
+        assert code == 200
+        assert sync_res["ok"] is True
+        assert sync_res["synced"] is True
+        assert sync_res["pushed"] == 3
+        assert sync_res["outbox_pending"] == 0
+        assert sync_res["errors"] == []
+
+        # Confirm PATCH and toggle hit the remapped server note_id (never stale local_id)
+        assert ("PATCH", "/api/hearth/keep/notes/note-server-remapped-1") in calls
+        assert ("POST", "/api/hearth/keep/notes/note-server-remapped-1/toggle/itm-a") in calls
+        assert all(local_id not in path for _m, path in calls)
+
+        rn = remote_store["note-server-remapped-1"]
+        assert rn["title"] == "Offline Checklist Edited"
+        assert rn["pinned"] is True
+        assert rn["items"][0]["checked"] is True
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_keep_ui_assets_present_and_portable():
+    ui_dir = LINUX_DIR / "aitherone-ui"
+    html_txt = (ui_dir / "one.html").read_text(encoding="utf-8")
+    js_txt = (ui_dir / "one.js").read_text(encoding="utf-8")
+    css_txt = (ui_dir / "one.css").read_text(encoding="utf-8")
+
+    for name, txt in (("one.html", html_txt), ("one.js", js_txt), ("one.css", css_txt)):
+        assert "/home/wzns/" not in txt, f"Hardcoded /home/wzns/ found in {name}"
+
+    assert 'data-tab="keep"' in html_txt
+    assert 'id="panel-keep"' in html_txt
+    assert 'id="keep-clip-drawer"' in html_txt
+    assert 'id="btn-keep-sync"' in html_txt
+    assert '"keep"' in js_txt
+    assert "/api/keep/notes" in js_txt
+    assert "/api/keep/sync" in js_txt
+    assert "/api/keep/from-clip" in js_txt
+    assert "/api/keep/clipboard-search" in js_txt
+    assert "Promote to Doc" in js_txt
+    assert ".keep-masonry" in css_txt
+
+

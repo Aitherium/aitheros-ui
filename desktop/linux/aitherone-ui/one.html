@@ -41,6 +41,7 @@
     </div>
     <nav class="one-nav" role="tablist" aria-label="AitherOne office suite">
       <button class="one-tab active" role="tab" aria-selected="true" data-tab="notebooks" type="button">Docs &amp; Notes</button>
+      <button class="one-tab" role="tab" aria-selected="false" data-tab="keep" type="button">Keep</button>
       <button class="one-tab" role="tab" aria-selected="false" data-tab="sheets" type="button">Sheets</button>
       <button class="one-tab" role="tab" aria-selected="false" data-tab="slides" type="button">Slides</button>
       <button class="one-tab" role="tab" aria-selected="false" data-tab="databases" type="button">Tables</button>
@@ -200,6 +201,135 @@
           </form>
           <div id="out-comments" class="one-feed one-compact"></div>
         </div>
+      </div>
+    </section>
+
+    <!-- Tab 1b: Aither Keep + Mesh Clipboard KB -->
+    <section class="one-panel" id="panel-keep">
+      <div class="one-card keep-controls-card">
+        <div class="one-row-between">
+          <div>
+            <h2>Aither Keep · Local-First Notes &amp; Checklists</h2>
+            <p class="one-muted" style="margin-bottom:0">Instant SQLite capture across Personal, Family &amp; Active Workspace, with 1-click Promote to Doc &amp; Mesh Clipboard KB.</p>
+          </div>
+          <div class="one-btn-group">
+            <span id="keep-sync-indicator" class="one-pill one-pill-ok">SQLite Local · Synced</span>
+            <button type="button" id="btn-keep-sync" class="one-btn-ok">↻ Sync Now</button>
+            <button type="button" id="btn-keep-clip-toggle" class="one-btn-ghost">📋 Mesh Clipboard KB ▾</button>
+          </div>
+        </div>
+
+        <div class="keep-filter-bar">
+          <div class="one-seg" role="group" aria-label="Keep scope filter">
+            <button type="button" class="one-seg-btn active" data-keep-scope="">All</button>
+            <button type="button" class="one-seg-btn" data-keep-scope="personal">Personal</button>
+            <button type="button" class="one-seg-btn" data-keep-scope="family">Family</button>
+            <button type="button" class="one-seg-btn" data-keep-scope="workspace" id="btn-keep-scope-ws">Active Workspace</button>
+          </div>
+          <div class="one-seg" role="group" aria-label="Keep view filter">
+            <button type="button" class="one-seg-btn active" data-keep-view="active">Active</button>
+            <button type="button" class="one-seg-btn" data-keep-view="archived">Archived</button>
+            <button type="button" class="one-seg-btn" data-keep-view="trash">Trash</button>
+          </div>
+          <input id="inp-keep-search" type="search" placeholder="Search notes, checklists, labels, OCR…" aria-label="Search Keep notes">
+        </div>
+        <div id="keep-label-filters" class="keep-label-bar"></div>
+      </div>
+
+      <!-- Collapsible Mesh Clipboard KB Drawer -->
+      <div id="keep-clip-drawer" class="one-card keep-clip-drawer" hidden>
+        <div class="one-row-between">
+          <div>
+            <strong style="font-size:14px">Mesh Clipboard KB</strong>
+            <span id="keep-clip-source" class="one-pill">Idle</span>
+          </div>
+          <button type="button" id="btn-keep-clip-close" class="one-btn-ghost">Close ×</button>
+        </div>
+        <form id="form-keep-clip-search" class="one-row" style="margin-bottom:8px">
+          <input id="inp-clip-search" type="text" placeholder="Search mesh Strata clipboard or local ~/.local/share/awnix/clipboard.db…">
+          <label class="keep-inline-check"><input type="checkbox" id="chk-clip-pinned"> Pinned only</label>
+          <button type="submit" class="one-btn-ok">Search Clips</button>
+        </form>
+        <div id="out-keep-clips" class="keep-clip-list"></div>
+      </div>
+
+      <!-- Quick Note & Checklist Capture Bar -->
+      <form id="form-keep-capture" class="one-card keep-capture-card">
+        <div class="one-row-between" style="margin-bottom:8px">
+          <div class="one-btn-group">
+            <div class="one-seg" role="group" aria-label="Capture kind">
+              <button type="button" class="one-seg-btn active" data-keep-kind="note">Note</button>
+              <button type="button" class="one-seg-btn" data-keep-kind="checklist">Checklist</button>
+            </div>
+            <select id="sel-keep-capture-scope" aria-label="Note scope" class="one-tb-select">
+              <option value="personal">Personal</option>
+              <option value="family">Family</option>
+              <option value="workspace">Active Workspace</option>
+            </select>
+            <button type="button" id="btn-keep-capture-pin" class="one-tb-btn" title="Pin note">📌 Pin</button>
+          </div>
+          <div class="keep-color-dots" id="keep-capture-colors" role="radiogroup" aria-label="Note color">
+            <button type="button" class="keep-dot keep-dot-obsidian active" data-keep-color="obsidian" title="Obsidian"></button>
+            <button type="button" class="keep-dot keep-dot-indigo" data-keep-color="indigo" title="Indigo"></button>
+            <button type="button" class="keep-dot keep-dot-emerald" data-keep-color="emerald" title="Emerald"></button>
+            <button type="button" class="keep-dot keep-dot-amber" data-keep-color="amber" title="Amber"></button>
+            <button type="button" class="keep-dot keep-dot-rose" data-keep-color="rose" title="Rose"></button>
+            <button type="button" class="keep-dot keep-dot-slate" data-keep-color="slate" title="Slate"></button>
+          </div>
+        </div>
+        <div class="one-col" style="margin-bottom:0">
+          <input id="inp-keep-title" type="text" placeholder="Title (optional)">
+          <textarea id="inp-keep-body" rows="3" placeholder="Take a note… (or paste bullet lines with - or [ ] for automatic checklist)"></textarea>
+          <div class="one-row" style="margin-bottom:0">
+            <input id="inp-keep-labels" type="text" placeholder="Labels (comma-separated, e.g. ops, ideas)">
+            <input id="inp-keep-reminder" type="text" placeholder="Reminder ISO (optional, e.g. 2026-12-25T09:00Z)" style="flex:0 1 240px">
+            <button type="submit" id="btn-keep-save" class="one-btn-ok">Save to Keep</button>
+          </div>
+        </div>
+      </form>
+
+      <!-- Obsidian Masonry Keep Board -->
+      <div id="keep-pinned-wrap" hidden>
+        <div class="keep-section-label">Pinned</div>
+        <div id="keep-pinned-grid" class="keep-masonry"></div>
+      </div>
+      <div id="keep-others-wrap">
+        <div class="keep-section-label" id="keep-others-label">Notes</div>
+        <div id="keep-others-grid" class="keep-masonry"></div>
+      </div>
+
+      <!-- Inline Edit Dialog -->
+      <div id="keep-edit-overlay" class="keep-edit-overlay" hidden>
+        <form id="form-keep-edit" class="one-card keep-edit-dialog">
+          <div class="one-row-between">
+            <h2 style="margin:0">Edit Keep Note</h2>
+            <button type="button" id="btn-keep-edit-close" class="one-btn-ghost">Close ×</button>
+          </div>
+          <div class="one-col">
+            <input id="inp-keep-edit-title" type="text" placeholder="Title">
+            <textarea id="inp-keep-edit-body" rows="6" placeholder="Note body or checklist lines (- [ ] item)"></textarea>
+            <div class="one-row" style="margin-bottom:0">
+              <select id="sel-keep-edit-scope" aria-label="Edit scope">
+                <option value="personal">Personal</option>
+                <option value="family">Family</option>
+                <option value="workspace">Active Workspace</option>
+              </select>
+              <input id="inp-keep-edit-labels" type="text" placeholder="Labels (comma-separated)">
+              <input id="inp-keep-edit-reminder" type="text" placeholder="Reminder (optional)">
+            </div>
+            <div class="one-row-between" style="margin-bottom:0">
+              <div class="keep-color-dots" id="keep-edit-colors">
+                <button type="button" class="keep-dot keep-dot-obsidian" data-keep-edit-color="obsidian" title="Obsidian"></button>
+                <button type="button" class="keep-dot keep-dot-indigo" data-keep-edit-color="indigo" title="Indigo"></button>
+                <button type="button" class="keep-dot keep-dot-emerald" data-keep-edit-color="emerald" title="Emerald"></button>
+                <button type="button" class="keep-dot keep-dot-amber" data-keep-edit-color="amber" title="Amber"></button>
+                <button type="button" class="keep-dot keep-dot-rose" data-keep-edit-color="rose" title="Rose"></button>
+                <button type="button" class="keep-dot keep-dot-slate" data-keep-edit-color="slate" title="Slate"></button>
+              </div>
+              <button type="submit" class="one-btn-ok">Save Changes</button>
+            </div>
+          </div>
+        </form>
       </div>
     </section>
 
@@ -454,6 +584,10 @@
               <div class="one-item-meta">Formatting toolbar, Split View, inline images, side-by-side Revision &amp; Proposal Diffs, native .docx export &amp; import, .md / .doc / PDF &amp; 1-click Send to Blog Studio</div>
             </div>
             <div class="one-item">
+              <div class="one-item-title"><a href="#keep" data-tab="keep">Aither Keep &amp; Mesh Clipboard KB</a> <span class="one-pill one-pill-ok">Google Keep Replacement</span></div>
+              <div class="one-item-meta">Local-first SQLite notes &amp; checklists, Personal/Family/Workspace scopes, 1-tap checkbox toggles, Mesh Clipboard KB search, 1-click Promote to Doc &amp; fail-soft cloud sync</div>
+            </div>
+            <div class="one-item">
               <div class="one-item-title"><a href="#sheets" data-tab="sheets">AitherOne Sheets</a> <span class="one-pill one-pill-ok">Excel Replacement</span></div>
               <div class="one-item-meta">30 deterministic formulas (SUMIF, COUNTIF, VLOOKUP, INDEX/MATCH, IFERROR, MEDIAN), multi-tab workbooks, cell styles, Undo/Redo, TSV copy/paste, Obsidian SVG charts &amp; native .xlsx export/import</div>
             </div>
@@ -528,12 +662,13 @@
 
   <nav class="one-mobbar" aria-label="AitherOne mobile navigation">
     <button type="button" class="one-mob-item active" data-tab="notebooks"><b>📄</b><span>Docs</span></button>
+    <button type="button" class="one-mob-item" data-tab="keep"><b>📌</b><span>Keep</span></button>
     <button type="button" class="one-mob-item" data-tab="sheets"><b>▦</b><span>Sheets</span></button>
     <button type="button" class="one-mob-item" data-tab="slides"><b>▤</b><span>Slides</span></button>
-    <button type="button" class="one-mob-item" data-tab="proposals"><b>✓</b><span>Review</span></button>
     <details class="one-mob-more">
       <summary class="one-mob-item"><b>⋯</b><span>More</span></summary>
       <div class="one-mob-pop" role="menu">
+        <button type="button" data-tab="proposals">Agent Proposals</button>
         <button type="button" data-tab="databases">Tables / Databases</button>
         <button type="button" data-tab="graph">Suite &amp; MCP</button>
         <a href="/blogs">Dual-Blog Studio</a>

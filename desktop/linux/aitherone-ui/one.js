@@ -2,7 +2,7 @@
   "use strict";
 
   const $ = (id) => document.getElementById(id);
-  const VALID_TABS = new Set(["notebooks", "sheets", "slides", "databases", "proposals", "graph"]);
+  const VALID_TABS = new Set(["notebooks", "keep", "sheets", "slides", "databases", "proposals", "graph"]);
   const urlParams = new URLSearchParams(location.search || "");
   const initialProject = (urlParams.get("project") || "aitherium").toLowerCase().replace(/[^a-z0-9-]/g, "") || "aitherium";
 
@@ -12,6 +12,20 @@
     activeDocId: null,
     activeDocData: null,
     docMode: "edit", // "edit" | "split" | "preview"
+    keepNotes: [],
+    keepScope: "",
+    keepView: "active", // "active" | "archived" | "trash"
+    keepQuery: "",
+    keepLabel: "",
+    keepOutboxPending: 0,
+    keepCaptureKind: "note",
+    keepCaptureColor: "obsidian",
+    keepCapturePinned: false,
+    keepClipOpen: false,
+    keepClips: [],
+    keepClipSource: "",
+    keepEditingId: null,
+    keepEditColor: "obsidian",
     sheets: [],
     activeSheet: null,
     activeTabIdx: 0,
@@ -800,6 +814,9 @@
       const qs = STATE.project ? `?project=${encodeURIComponent(STATE.project)}` : "";
       try { history.replaceState(null, "", `${location.pathname}${qs}${nextHash}`); } catch (_) {}
     }
+    if (tab === "keep") {
+      loadKeepNotes();
+    }
   }
 
   function syncTabFromHash() {
@@ -847,7 +864,8 @@
 
     if (st.ok && st.data && st.data.counts) {
       const c = st.data.counts;
-      $("st-counts").textContent = `${c.docs} docs · ${c.sheets} sheets · ${c.slides} decks · ${c.databases} tables · ${c.pending_proposals} proposals`;
+      const keepTxt = typeof c.keep_notes === "number" ? ` · ${c.keep_notes} keep` : "";
+      $("st-counts").textContent = `${c.docs} docs${keepTxt} · ${c.sheets} sheets · ${c.slides} decks · ${c.databases} tables · ${c.pending_proposals} proposals`;
       const tools = st.data.mcp_tools || [];
       $("one-tool-count").textContent = String(tools.length);
       $("out-one-tools").innerHTML = tools.map((t) => `<li>${esc(t)}</li>`).join("");
@@ -891,6 +909,11 @@
 
     STATE.proposals = (props.ok && props.data && props.data.proposals) || [];
     renderProposals();
+
+    if ($("btn-keep-scope-ws")) {
+      $("btn-keep-scope-ws").textContent = `Workspace (${STATE.project})`;
+    }
+    await loadKeepNotes();
   }
 
   // ── Notebooks & Docs (Word Parity) ─────────────────────────────────────────
@@ -2457,6 +2480,574 @@
     showToast("Row added.");
     await openDatabase(STATE.activeDbId);
   });
+
+  // ── Aither Keep (Local-First Notes, Checklists, Sync & Mesh Clipboard KB) ──
+  const KEEP_COLORS = ["obsidian", "indigo", "emerald", "amber", "rose", "slate"];
+
+  function updateKeepSyncIndicator(statusText, cls = "one-pill-ok") {
+    const el = $("keep-sync-indicator");
+    if (!el) return;
+    el.textContent = statusText;
+    el.className = `one-pill ${cls}`;
+  }
+
+  async function loadKeepNotes() {
+    if (!$("panel-keep")) return;
+    const params = new URLSearchParams();
+    if (STATE.keepScope) params.set("scope", STATE.keepScope);
+    if (STATE.project) params.set("workspace_id", STATE.project);
+    if (STATE.keepQuery) params.set("q", STATE.keepQuery);
+    if (STATE.keepLabel) params.set("label", STATE.keepLabel);
+    if (STATE.keepView === "archived") {
+      params.set("archived", "true");
+    } else if (STATE.keepView === "trash") {
+      params.set("trashed", "1");
+    } else {
+      params.set("archived", "false");
+    }
+    const res = await apiJson(`/api/keep/notes?${params.toString()}`);
+    if (!res.ok || !res.data || !res.data.ok) return;
+    STATE.keepNotes = Array.isArray(res.data.notes) ? res.data.notes : [];
+    STATE.keepOutboxPending = Number(res.data.outbox_pending || 0);
+    if (STATE.keepOutboxPending > 0) {
+      updateKeepSyncIndicator(`● ${STATE.keepOutboxPending} Pending Sync`, "one-pill-warn");
+    } else {
+      updateKeepSyncIndicator("SQLite Local · Synced", "one-pill-ok");
+    }
+    renderKeepBoard();
+  }
+
+  function renderKeepLabelBar() {
+    const bar = $("keep-label-filters");
+    if (!bar) return;
+    const counts = new Map();
+    for (const n of STATE.keepNotes) {
+      for (const l of n.labels || []) {
+        counts.set(l, (counts.get(l) || 0) + 1);
+      }
+    }
+    if (STATE.keepLabel && !counts.has(STATE.keepLabel)) counts.set(STATE.keepLabel, 0);
+    if (!counts.size) {
+      bar.innerHTML = "";
+      return;
+    }
+    const chips = [
+      `<button type="button" class="keep-label-chip${!STATE.keepLabel ? " active" : ""}" data-keep-lbl="">All Labels</button>`
+    ];
+    for (const [lbl, cnt] of [...counts.entries()].sort((a, b) => b[1] - a[1])) {
+      chips.push(
+        `<button type="button" class="keep-label-chip${STATE.keepLabel === lbl ? " active" : ""}" data-keep-lbl="${esc(lbl)}">#${esc(lbl)} (${cnt})</button>`
+      );
+    }
+    bar.innerHTML = chips.join("");
+    bar.querySelectorAll("[data-keep-lbl]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        STATE.keepLabel = btn.dataset.keepLbl || "";
+        loadKeepNotes();
+      });
+    });
+  }
+
+  function renderKeepCardHtml(n) {
+    const color = KEEP_COLORS.includes(n.color) ? n.color : "obsidian";
+    const isTrash = Boolean(n.deleted_at);
+    const scopeLabel = n.scope === "workspace" ? `ws:${n.workspace_id || STATE.project}` : n.scope || "personal";
+    const badges = [
+      `<span class="one-pill">${esc(scopeLabel)}</span>`,
+      n.kind === "checklist" ? `<span class="one-pill one-pill-ok">${esc(n.unchecked_count || 0)} left</span>` : "",
+      n.source_clip_sha256 ? `<span class="one-pill one-pill-warn">CLIP</span>` : "",
+      !n.synced ? `<span class="one-pill one-pill-warn" title="Pending cloud sync">Local</span>` : ""
+    ].filter(Boolean).join("");
+
+    let contentHtml = "";
+    if (n.body) {
+      contentHtml += `<p class="keep-card-body">${esc(n.body)}</p>`;
+    }
+    if (Array.isArray(n.items) && n.items.length) {
+      contentHtml += `<ul class="keep-check-list">${n.items.map((it) => `
+        <li class="keep-check-item${it.checked ? " checked" : ""}">
+          <input type="checkbox" data-keep-toggle-note="${esc(n.note_id)}" data-keep-toggle-item="${esc(it.id)}"${it.checked ? " checked" : ""}${isTrash ? " disabled" : ""}>
+          <span>${esc(it.text)}</span>
+        </li>`).join("")}</ul>`;
+    }
+    if (n.ocr_text) {
+      contentHtml += `<div class="keep-card-ocr"><strong>OCR:</strong> ${esc(n.ocr_text.slice(0, 400))}</div>`;
+    }
+    const labelsHtml = (n.labels || []).length
+      ? `<div class="keep-card-meta">${n.labels.map((l) => `<button type="button" class="keep-label-chip" data-keep-card-lbl="${esc(l)}">#${esc(l)}</button>`).join("")}</div>`
+      : "";
+    const reminderHtml = n.reminder_at
+      ? `<div class="one-item-meta">⏰ ${esc(n.reminder_at)}</div>`
+      : "";
+
+    const dotsHtml = isTrash
+      ? ""
+      : `<div class="keep-color-dots">${KEEP_COLORS.map((c) => `<button type="button" class="keep-dot keep-dot-${c}${c === color ? " active" : ""}" data-keep-set-color="${c}" data-note-id="${esc(n.note_id)}" title="${c}"></button>`).join("")}</div>`;
+
+    const actionsHtml = isTrash
+      ? `<div class="one-btn-group">
+           <button type="button" class="keep-mini-btn ok" data-keep-act="restore" data-note-id="${esc(n.note_id)}">Restore</button>
+           <button type="button" class="keep-mini-btn bad" data-keep-act="purge" data-note-id="${esc(n.note_id)}">Delete Forever</button>
+         </div>`
+      : `<div class="one-btn-group">
+           <button type="button" class="keep-mini-btn" data-keep-act="edit" data-note-id="${esc(n.note_id)}">Edit</button>
+           <button type="button" class="keep-mini-btn" data-keep-act="pin" data-note-id="${esc(n.note_id)}">${n.pinned ? "Unpin" : "Pin"}</button>
+           <button type="button" class="keep-mini-btn" data-keep-act="archive" data-note-id="${esc(n.note_id)}">${n.archived ? "Unarchive" : "Archive"}</button>
+           <button type="button" class="keep-mini-btn ok" data-keep-act="to-doc" data-note-id="${esc(n.note_id)}">Promote to Doc →</button>
+           <button type="button" class="keep-mini-btn bad" data-keep-act="delete" data-note-id="${esc(n.note_id)}">Trash</button>
+         </div>`;
+
+    return `
+      <article class="keep-card keep-color-${color}" data-keep-note-id="${esc(n.note_id)}">
+        <div class="keep-card-hdr">
+          <h3 class="keep-card-title">${n.pinned ? "📌 " : ""}${esc(n.title || (n.kind === "checklist" ? "Checklist" : "Note"))}</h3>
+        </div>
+        <div class="keep-card-meta">${badges}</div>
+        ${contentHtml}
+        ${labelsHtml}
+        ${reminderHtml}
+        <div class="keep-card-actions">
+          ${dotsHtml}
+          ${actionsHtml}
+        </div>
+      </article>`;
+  }
+
+  function wireKeepCardEvents(rootEl) {
+    if (!rootEl) return;
+    rootEl.querySelectorAll("[data-keep-toggle-item]").forEach((cb) => {
+      cb.addEventListener("change", async () => {
+        const nid = cb.dataset.keepToggleNote;
+        const iid = cb.dataset.keepToggleItem;
+        const res = await apiJson(`/api/keep/notes/${encodeURIComponent(nid)}/toggle/${encodeURIComponent(iid)}`, { method: "POST" });
+        if (!res.ok) { showToast("Failed to toggle checklist item."); return; }
+        await loadKeepNotes();
+      });
+    });
+    rootEl.querySelectorAll("[data-keep-card-lbl]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        STATE.keepLabel = btn.dataset.keepCardLbl || "";
+        loadKeepNotes();
+      });
+    });
+    rootEl.querySelectorAll("[data-keep-set-color]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const nid = btn.dataset.noteId;
+        const color = btn.dataset.keepSetColor;
+        await apiJson(`/api/keep/notes/${encodeURIComponent(nid)}`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ color })
+        });
+        await loadKeepNotes();
+      });
+    });
+    rootEl.querySelectorAll("[data-keep-act]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const act = btn.dataset.keepAct;
+        const nid = btn.dataset.noteId;
+        const note = STATE.keepNotes.find((x) => x.note_id === nid);
+        if (!note) return;
+        if (act === "pin") {
+          await apiJson(`/api/keep/notes/${encodeURIComponent(nid)}`, {
+            method: "PATCH",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ pinned: !note.pinned })
+          });
+          await loadKeepNotes();
+        } else if (act === "archive") {
+          await apiJson(`/api/keep/notes/${encodeURIComponent(nid)}`, {
+            method: "PATCH",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ archived: !note.archived })
+          });
+          showToast(note.archived ? "Note unarchived." : "Note archived.");
+          await loadKeepNotes();
+        } else if (act === "delete") {
+          await apiJson(`/api/keep/notes/${encodeURIComponent(nid)}`, { method: "DELETE" });
+          showToast("Moved note to Trash.");
+          await loadKeepNotes();
+        } else if (act === "restore") {
+          await apiJson(`/api/keep/notes/${encodeURIComponent(nid)}/restore`, { method: "POST" });
+          showToast("Note restored from Trash.");
+          await loadKeepNotes();
+        } else if (act === "purge") {
+          await apiJson(`/api/keep/notes/${encodeURIComponent(nid)}?permanent=1`, { method: "DELETE" });
+          showToast("Note permanently deleted.");
+          await loadKeepNotes();
+        } else if (act === "to-doc") {
+          btn.disabled = true;
+          const res = await apiJson(`/api/keep/notes/${encodeURIComponent(nid)}/to-doc`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ project: STATE.project })
+          });
+          btn.disabled = false;
+          if (!res.ok || !res.data || !res.data.doc) {
+            showToast("Failed to promote Keep note to Doc.");
+            return;
+          }
+          STATE.activeDocId = res.data.doc.id;
+          showToast(`Promoted "${res.data.doc.title}" to AitherOne Doc.`);
+          await loadWorkspace();
+          activateTab("notebooks", true);
+          await openDoc(res.data.doc.id);
+        } else if (act === "edit") {
+          openKeepEditDialog(note);
+        }
+      });
+    });
+  }
+
+  function renderKeepBoard() {
+    renderKeepLabelBar();
+    const pinnedWrap = $("keep-pinned-wrap");
+    const pinnedGrid = $("keep-pinned-grid");
+    const othersGrid = $("keep-others-grid");
+    const othersLbl = $("keep-others-label");
+    if (!pinnedGrid || !othersGrid) return;
+
+    const list = STATE.keepNotes || [];
+    if (!list.length) {
+      pinnedWrap.hidden = true;
+      pinnedGrid.innerHTML = "";
+      othersLbl.textContent = STATE.keepView === "trash" ? "Trash" : STATE.keepView === "archived" ? "Archived" : "Notes";
+      othersGrid.innerHTML = `<div class="one-item">No Keep notes in this view yet. Capture a note or checklist above, or pull from Mesh Clipboard KB.</div>`;
+      return;
+    }
+
+    const pinned = STATE.keepView === "active" ? list.filter((n) => n.pinned) : [];
+    const others = STATE.keepView === "active" ? list.filter((n) => !n.pinned) : list;
+
+    if (pinned.length) {
+      pinnedWrap.hidden = false;
+      pinnedGrid.innerHTML = pinned.map(renderKeepCardHtml).join("");
+      wireKeepCardEvents(pinnedGrid);
+      othersLbl.textContent = "Others";
+    } else {
+      pinnedWrap.hidden = true;
+      pinnedGrid.innerHTML = "";
+      othersLbl.textContent = STATE.keepView === "trash" ? "Trash" : STATE.keepView === "archived" ? "Archived" : "Notes";
+    }
+
+    othersGrid.innerHTML = others.length ? others.map(renderKeepCardHtml).join("") : "";
+    wireKeepCardEvents(othersGrid);
+  }
+
+  function openKeepEditDialog(note) {
+    STATE.keepEditingId = note.note_id;
+    STATE.keepEditColor = KEEP_COLORS.includes(note.color) ? note.color : "obsidian";
+    $("inp-keep-edit-title").value = note.title || "";
+    if (note.kind === "checklist" && Array.isArray(note.items) && note.items.length) {
+      const lines = note.items.map((it) => `${it.checked ? "[x]" : "[ ]"} ${it.text}`);
+      $("inp-keep-edit-body").value = (note.body ? note.body + "\n" : "") + lines.join("\n");
+    } else {
+      $("inp-keep-edit-body").value = note.body || "";
+    }
+    $("sel-keep-edit-scope").value = note.scope || "personal";
+    $("inp-keep-edit-labels").value = (note.labels || []).join(", ");
+    $("inp-keep-edit-reminder").value = note.reminder_at || "";
+    document.querySelectorAll("[data-keep-edit-color]").forEach((d) => {
+      d.classList.toggle("active", d.dataset.keepEditColor === STATE.keepEditColor);
+    });
+    $("keep-edit-overlay").hidden = false;
+  }
+
+  async function syncKeepNow() {
+    const btn = $("btn-keep-sync");
+    if (btn) { btn.disabled = true; btn.textContent = "Syncing…"; }
+    updateKeepSyncIndicator("Syncing…", "one-pill-warn");
+    try {
+      const res = await apiJson("/api/keep/sync", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ workspace_id: STATE.project })
+      });
+      const d = res.data || {};
+      if (d.offline) {
+        updateKeepSyncIndicator(d.auth_required ? "Offline · Sign in (`adk login`)" : "Offline · Local SQLite", "one-pill-warn");
+        showToast(d.message || "Keep sync offline — notes saved locally.");
+      } else if (d.ok) {
+        updateKeepSyncIndicator(`Synced (↑${d.pushed || 0} ↓${d.pulled || 0})`, "one-pill-ok");
+        showToast(`Keep synced: pushed ${d.pushed || 0}, pulled ${d.pulled || 0}.`);
+      } else {
+        updateKeepSyncIndicator("Sync Error · Local Safe", "one-pill-bad");
+        showToast(d.error || "Keep sync failed.");
+      }
+      await loadKeepNotes();
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = "↻ Sync Now"; }
+    }
+  }
+
+  async function searchKeepClipboard() {
+    const out = $("out-keep-clips");
+    const srcEl = $("keep-clip-source");
+    if (!out) return;
+    out.innerHTML = `<div class="one-item">Searching Mesh Clipboard KB…</div>`;
+    const res = await apiJson("/api/keep/clipboard-search", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        query: ($("inp-clip-search") && $("inp-clip-search").value.trim()) || "",
+        pinned_only: Boolean($("chk-clip-pinned") && $("chk-clip-pinned").checked),
+        limit: 25
+      })
+    });
+    if (!res.ok || !res.data) {
+      out.innerHTML = `<div class="one-item">Clipboard KB search unavailable.</div>`;
+      return;
+    }
+    STATE.keepClips = Array.isArray(res.data.items) ? res.data.items : [];
+    STATE.keepClipSource = res.data.source || "local-clipboard-db";
+    if (srcEl) {
+      srcEl.textContent = res.data.offline ? `${STATE.keepClipSource} (offline)` : STATE.keepClipSource;
+      srcEl.className = `one-pill ${res.data.offline ? "one-pill-warn" : "one-pill-ok"}`;
+    }
+    if (!STATE.keepClips.length) {
+      out.innerHTML = `<div class="one-item">No matching clipboard entries found.</div>`;
+      return;
+    }
+    out.innerHTML = STATE.keepClips.map((c, idx) => {
+      const txt = c.preview || c.text || c.ocr_text || c.content || "";
+      return `
+        <div class="keep-clip-item">
+          <div class="one-row-between" style="margin-bottom:0">
+            <div>
+              <span class="one-pill">${esc(c.kind || "text")}</span>
+              ${c.source_host ? `<span class="one-pill">${esc(c.source_host)}</span>` : ""}
+              ${c.pinned ? `<span class="one-pill one-pill-ok">Pinned</span>` : ""}
+            </div>
+            <button type="button" class="keep-mini-btn ok" data-clip-promote-idx="${idx}">+ Keep Note</button>
+          </div>
+          <div class="keep-clip-preview">${esc(txt.slice(0, 260))}</div>
+          ${c.ocr_text && c.ocr_text !== txt ? `<div class="one-item-meta">OCR: ${esc(c.ocr_text.slice(0, 140))}</div>` : ""}
+        </div>`;
+    }).join("");
+
+    out.querySelectorAll("[data-clip-promote-idx]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const clip = STATE.keepClips[Number(btn.dataset.clipPromoteIdx)];
+        if (!clip) return;
+        btn.disabled = true;
+        const scope = STATE.keepScope || ($("sel-keep-capture-scope") && $("sel-keep-capture-scope").value) || "personal";
+        const res2 = await apiJson("/api/keep/from-clip", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            sha256: clip.sha256 || "",
+            text: clip.text || clip.content || clip.preview || "",
+            preview: clip.preview || "",
+            ocr_text: clip.ocr_text || "",
+            source_host: clip.source_host || "",
+            scope,
+            workspace_id: scope === "workspace" ? STATE.project : ""
+          })
+        });
+        btn.disabled = false;
+        if (!res2.ok) { showToast("Failed to promote clipboard item to Keep."); return; }
+        showToast("Clipboard item saved to Aither Keep.");
+        await loadKeepNotes();
+      });
+    });
+  }
+
+  // Keep UI event listeners
+  document.querySelectorAll("[data-keep-scope]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      STATE.keepScope = btn.dataset.keepScope || "";
+      document.querySelectorAll("[data-keep-scope]").forEach((b) => b.classList.toggle("active", b === btn));
+      if (STATE.keepScope && $("sel-keep-capture-scope")) {
+        $("sel-keep-capture-scope").value = STATE.keepScope;
+      }
+      loadKeepNotes();
+    });
+  });
+
+  document.querySelectorAll("[data-keep-view]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      STATE.keepView = btn.dataset.keepView || "active";
+      document.querySelectorAll("[data-keep-view]").forEach((b) => b.classList.toggle("active", b === btn));
+      loadKeepNotes();
+    });
+  });
+
+  if ($("inp-keep-search")) {
+    let keepSearchTimer = null;
+    $("inp-keep-search").addEventListener("input", () => {
+      clearTimeout(keepSearchTimer);
+      keepSearchTimer = setTimeout(() => {
+        STATE.keepQuery = $("inp-keep-search").value.trim();
+        loadKeepNotes();
+      }, 180);
+    });
+  }
+
+  document.querySelectorAll("[data-keep-kind]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      STATE.keepCaptureKind = btn.dataset.keepKind || "note";
+      document.querySelectorAll("[data-keep-kind]").forEach((b) => b.classList.toggle("active", b === btn));
+      const ta = $("inp-keep-body");
+      if (ta) {
+        ta.placeholder = STATE.keepCaptureKind === "checklist"
+          ? "One checklist item per line (prefix with [x] for already checked)…"
+          : "Take a note… (or paste bullet lines with - or [ ] for automatic checklist)";
+      }
+    });
+  });
+
+  document.querySelectorAll("[data-keep-color]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      STATE.keepCaptureColor = btn.dataset.keepColor || "obsidian";
+      document.querySelectorAll("[data-keep-color]").forEach((b) => b.classList.toggle("active", b === btn));
+    });
+  });
+
+  if ($("btn-keep-capture-pin")) {
+    $("btn-keep-capture-pin").addEventListener("click", () => {
+      STATE.keepCapturePinned = !STATE.keepCapturePinned;
+      $("btn-keep-capture-pin").classList.toggle("active", STATE.keepCapturePinned);
+    });
+  }
+
+  if ($("form-keep-capture")) {
+    $("form-keep-capture").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const title = $("inp-keep-title").value.trim();
+      const rawBody = $("inp-keep-body").value.trim();
+      if (!title && !rawBody) return;
+      const scope = ($("sel-keep-capture-scope") && $("sel-keep-capture-scope").value) || "personal";
+      const labels = $("inp-keep-labels").value.split(",").map((x) => x.trim()).filter(Boolean);
+      const reminderAt = $("inp-keep-reminder").value.trim();
+      const workspaceId = scope === "workspace" ? STATE.project : "";
+
+      let res;
+      if (STATE.keepCaptureKind === "checklist") {
+        const items = rawBody.split("\n").map((l) => l.trim()).filter(Boolean).map((line, idx) => {
+          const checked = /^\s*(?:[-*•]\s+)?(?:\[[xX]\]|[☑✓])\s*/.test(line);
+          const text = line.replace(/^\s*(?:(?:[-*•]\s+)?(?:\[[ xX]?\]|[☐☑✓])\s*|[-*•]\s+)/, "").trim();
+          return { text: text || line, checked, sort_order: idx };
+        });
+        res = await apiJson("/api/keep/notes", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            scope, workspace_id: workspaceId, kind: "checklist", title, body: "", items,
+            color: STATE.keepCaptureColor, labels, pinned: STATE.keepCapturePinned, reminder_at: reminderAt
+          })
+        });
+      } else if (rawBody && /^\s*([-*•]|\[[ xX]?\]|[☐☑✓])\s+/m.test(rawBody)) {
+        res = await apiJson("/api/keep/quick", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            text: rawBody, title, scope, workspace_id: workspaceId,
+            color: STATE.keepCaptureColor, labels, pinned: STATE.keepCapturePinned, reminder_at: reminderAt
+          })
+        });
+      } else {
+        res = await apiJson("/api/keep/notes", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            scope, workspace_id: workspaceId, kind: "note", title, body: rawBody, items: [],
+            color: STATE.keepCaptureColor, labels, pinned: STATE.keepCapturePinned, reminder_at: reminderAt
+          })
+        });
+      }
+      if (!res.ok) { showToast("Failed to save Keep note."); return; }
+      $("inp-keep-title").value = "";
+      $("inp-keep-body").value = "";
+      $("inp-keep-labels").value = "";
+      $("inp-keep-reminder").value = "";
+      STATE.keepCapturePinned = false;
+      if ($("btn-keep-capture-pin")) $("btn-keep-capture-pin").classList.remove("active");
+      showToast("Saved to Aither Keep.");
+      await loadKeepNotes();
+    });
+  }
+
+  if ($("btn-keep-sync")) {
+    $("btn-keep-sync").addEventListener("click", syncKeepNow);
+  }
+
+  if ($("btn-keep-clip-toggle")) {
+    $("btn-keep-clip-toggle").addEventListener("click", () => {
+      STATE.keepClipOpen = !STATE.keepClipOpen;
+      $("keep-clip-drawer").hidden = !STATE.keepClipOpen;
+      if (STATE.keepClipOpen) searchKeepClipboard();
+    });
+  }
+  if ($("btn-keep-clip-close")) {
+    $("btn-keep-clip-close").addEventListener("click", () => {
+      STATE.keepClipOpen = false;
+      $("keep-clip-drawer").hidden = true;
+    });
+  }
+  if ($("form-keep-clip-search")) {
+    $("form-keep-clip-search").addEventListener("submit", (e) => {
+      e.preventDefault();
+      searchKeepClipboard();
+    });
+  }
+
+  document.querySelectorAll("[data-keep-edit-color]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      STATE.keepEditColor = btn.dataset.keepEditColor || "obsidian";
+      document.querySelectorAll("[data-keep-edit-color]").forEach((b) => b.classList.toggle("active", b === btn));
+    });
+  });
+  if ($("btn-keep-edit-close")) {
+    $("btn-keep-edit-close").addEventListener("click", () => {
+      $("keep-edit-overlay").hidden = true;
+      STATE.keepEditingId = null;
+    });
+  }
+  if ($("form-keep-edit")) {
+    $("form-keep-edit").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!STATE.keepEditingId) return;
+      const note = STATE.keepNotes.find((x) => x.note_id === STATE.keepEditingId);
+      const title = $("inp-keep-edit-title").value.trim();
+      const rawBody = $("inp-keep-edit-body").value.trim();
+      const scope = $("sel-keep-edit-scope").value || "personal";
+      const labels = $("inp-keep-edit-labels").value.split(",").map((x) => x.trim()).filter(Boolean);
+      const reminderAt = $("inp-keep-edit-reminder").value.trim();
+      const payload = {
+        title, scope, workspace_id: scope === "workspace" ? STATE.project : "",
+        labels, reminder_at: reminderAt, color: STATE.keepEditColor
+      };
+      if (note && note.kind === "checklist") {
+        const items = [];
+        const bodyLines = [];
+        for (const line of rawBody.split("\n")) {
+          const t = line.trim();
+          if (!t) continue;
+          if (/^\s*(?:(?:[-*•]\s+)?(?:\[[ xX]?\]|[☐☑✓])\s*|[-*•]\s+)/.test(t)) {
+            const checked = /^\s*(?:[-*•]\s+)?(?:\[[xX]\]|[☑✓])\s*/.test(t);
+            const txt = t.replace(/^\s*(?:(?:[-*•]\s+)?(?:\[[ xX]?\]|[☐☑✓])\s*|[-*•]\s+)/, "").trim();
+            if (txt) items.push({ text: txt, checked, sort_order: items.length });
+          } else {
+            bodyLines.push(t);
+          }
+        }
+        payload.items = items;
+        payload.body = bodyLines.join("\n");
+      } else {
+        payload.body = rawBody;
+      }
+      const res = await apiJson(`/api/keep/notes/${encodeURIComponent(STATE.keepEditingId)}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      if (!res.ok) { showToast("Failed to update Keep note."); return; }
+      $("keep-edit-overlay").hidden = true;
+      STATE.keepEditingId = null;
+      showToast("Keep note updated.");
+      await loadKeepNotes();
+    });
+  }
 
   function syncDesktopDetails(selector, query = "(min-width: 761px)") {
     const el = document.querySelector(selector);

@@ -15,6 +15,7 @@ import base64
 import csv
 from email.parser import BytesParser
 from email.policy import default as _email_default_policy
+import hashlib
 import html
 import http.server
 import importlib.util
@@ -1383,6 +1384,39 @@ def init_db(conn: sqlite3.Connection) -> None:
             uploaded_by TEXT NOT NULL DEFAULT 'local',
             created_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS keep_notes (
+            note_id TEXT PRIMARY KEY,
+            scope TEXT NOT NULL DEFAULT 'personal',
+            workspace_id TEXT NOT NULL DEFAULT '',
+            kind TEXT NOT NULL DEFAULT 'note',
+            title TEXT NOT NULL DEFAULT '',
+            body TEXT NOT NULL DEFAULT '',
+            items_json TEXT NOT NULL DEFAULT '[]',
+            color TEXT NOT NULL DEFAULT 'obsidian',
+            labels_json TEXT NOT NULL DEFAULT '[]',
+            pinned INTEGER NOT NULL DEFAULT 0,
+            archived INTEGER NOT NULL DEFAULT 0,
+            deleted_at TEXT NOT NULL DEFAULT '',
+            reminder_at TEXT NOT NULL DEFAULT '',
+            ocr_text TEXT NOT NULL DEFAULT '',
+            source_clip_sha256 TEXT NOT NULL DEFAULT '',
+            synced INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_keep_notes_scope
+            ON keep_notes(scope, workspace_id, archived, pinned, updated_at);
+        CREATE TABLE IF NOT EXISTS keep_outbox (
+            id TEXT PRIMARY KEY,
+            note_id TEXT NOT NULL,
+            action TEXT NOT NULL,
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            attempts INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_keep_outbox_note
+            ON keep_outbox(note_id, created_at);
         """
     )
     # Additive SQLite migrations (safe on existing awnix/DESKTOP databases)
@@ -1403,6 +1437,11 @@ def init_db(conn: sqlite3.Connection) -> None:
     _ensure_col("sheets", "styles_json", "TEXT NOT NULL DEFAULT '{}'")
     _ensure_col("db_rows", "local_dirty", "INTEGER NOT NULL DEFAULT 0")
     _ensure_col("db_rows", "remote_id", "TEXT NOT NULL DEFAULT ''")
+    _ensure_col("keep_notes", "workspace_id", "TEXT NOT NULL DEFAULT ''")
+    _ensure_col("keep_notes", "deleted_at", "TEXT NOT NULL DEFAULT ''")
+    _ensure_col("keep_notes", "ocr_text", "TEXT NOT NULL DEFAULT ''")
+    _ensure_col("keep_notes", "source_clip_sha256", "TEXT NOT NULL DEFAULT ''")
+    _ensure_col("keep_notes", "synced", "INTEGER NOT NULL DEFAULT 0")
     ts = now_iso()
     user = os.environ.get("USER") or "owner"
     conn.execute(
@@ -1597,6 +1636,1011 @@ def _local_agent_token() -> str:
             if tok:
                 return tok
     return (os.environ.get("AITHER_LOCAL_TOKEN") or "").strip()
+
+
+# ── Local-First Aither Keep Store + Sync Bridge + Mesh Clipboard KB ─────────
+
+KEEP_VALID_SCOPES = frozenset({"personal", "family", "workspace"})
+KEEP_VALID_KINDS = frozenset({"note", "checklist"})
+KEEP_VALID_COLORS = frozenset({"obsidian", "indigo", "emerald", "amber", "rose", "slate"})
+_KEEP_BULLET_RE = re.compile(r"^\s*(?:(?:[-*•]\s+)?(?:\[[ xX]?\]|[☐☑✓])\s*|[-*•]\s+)")
+_KEEP_CHECKED_RE = re.compile(r"^\s*(?:[-*•]\s+)?(?:\[[xX]\]|[☑✓])\s*")
+_CLIPBOARD_STRATA_DEFAULT = "https://100.64.0.2:8136"
+
+
+def _keep_clean_labels(labels: Any) -> List[str]:
+    if isinstance(labels, str):
+        raw_list = [x.strip() for x in labels.split(",")]
+    elif isinstance(labels, (list, tuple, set)):
+        raw_list = list(labels)
+    else:
+        raw_list = []
+    out: List[str] = []
+    for raw in raw_list:
+        s = re.sub(r"[^a-z0-9._-]", "", str(raw or "").strip().lower())[:32]
+        if s and s not in out:
+            out.append(s)
+    return out[:20]
+
+
+def _keep_clean_items(items: Any) -> List[Dict[str, Any]]:
+    if not isinstance(items, (list, tuple)):
+        return []
+    out: List[Dict[str, Any]] = []
+    for idx, it in enumerate(items[:100]):
+        if isinstance(it, str):
+            txt = it.strip()[:300]
+            if not txt:
+                continue
+            out.append({
+                "id": f"itm-{uuid.uuid4().hex[:8]}",
+                "text": txt,
+                "checked": False,
+                "sort_order": idx,
+            })
+            continue
+        if not isinstance(it, dict):
+            continue
+        txt = str(it.get("text") or "").strip()[:300]
+        if not txt:
+            continue
+        item_id = str(it.get("id") or "").strip()[:48] or f"itm-{uuid.uuid4().hex[:8]}"
+        out.append({
+            "id": item_id,
+            "text": txt,
+            "checked": bool(it.get("checked", False)),
+            "sort_order": int(it.get("sort_order", idx)),
+        })
+    out.sort(key=lambda x: x["sort_order"])
+    return out
+
+
+def _keep_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
+    try:
+        items = json.loads(row["items_json"] or "[]")
+    except Exception:
+        items = []
+    try:
+        labels = json.loads(row["labels_json"] or "[]")
+    except Exception:
+        labels = []
+    items_list = items if isinstance(items, list) else []
+    unchecked_count = sum(1 for it in items_list if isinstance(it, dict) and not it.get("checked"))
+    return {
+        "note_id": row["note_id"],
+        "scope": row["scope"],
+        "workspace_id": row["workspace_id"],
+        "kind": row["kind"],
+        "title": row["title"],
+        "body": row["body"],
+        "items": items_list,
+        "unchecked_count": unchecked_count,
+        "color": row["color"],
+        "labels": labels if isinstance(labels, list) else [],
+        "pinned": bool(row["pinned"]),
+        "archived": bool(row["archived"]),
+        "deleted_at": row["deleted_at"],
+        "reminder_at": row["reminder_at"],
+        "ocr_text": row["ocr_text"],
+        "source_clip_sha256": row["source_clip_sha256"],
+        "synced": bool(row["synced"]),
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def _keep_enqueue_outbox(conn: sqlite3.Connection, note_id: str, action: str, payload: Dict[str, Any]) -> None:
+    conn.execute(
+        "INSERT INTO keep_outbox (id, note_id, action, payload_json, attempts, last_error, created_at) VALUES (?,?,?,?,0,'',?)",
+        (make_id("kob"), note_id, action, json.dumps(payload, separators=(",", ":")), now_iso()),
+    )
+
+
+def _keep_outbox_pending_count(conn: sqlite3.Connection) -> int:
+    row = conn.execute("SELECT COUNT(*) FROM keep_outbox").fetchone()
+    return int(row[0] or 0) if row else 0
+
+
+def _keep_parse_quick_text(raw_text: str, explicit_title: str = "") -> Tuple[str, str, str, List[Dict[str, Any]]]:
+    """Auto-parse quick capture text into (kind, title, body, items)."""
+    text = (raw_text or "").replace("\r\n", "\n").strip()
+    lines = [ln.rstrip() for ln in text.split("\n") if ln.strip()]
+    if not lines:
+        return "note", explicit_title.strip()[:160], "", []
+
+    bullet_lines: List[Tuple[int, str, bool]] = []
+    for idx, ln in enumerate(lines):
+        if _KEEP_BULLET_RE.match(ln):
+            checked = bool(_KEEP_CHECKED_RE.match(ln))
+            cleaned = _KEEP_BULLET_RE.sub("", ln).strip()
+            if cleaned:
+                bullet_lines.append((idx, cleaned, checked))
+
+    if bullet_lines:
+        title = explicit_title.strip()[:160]
+        if not title and bullet_lines[0][0] > 0:
+            title = lines[0].strip()[:160]
+        items = [
+            {
+                "id": f"itm-{uuid.uuid4().hex[:8]}",
+                "text": txt[:300],
+                "checked": chk,
+                "sort_order": i,
+            }
+            for i, (_li, txt, chk) in enumerate(bullet_lines[:100])
+        ]
+        non_bullet = [
+            ln for idx, ln in enumerate(lines)
+            if not _KEEP_BULLET_RE.match(ln) and not (idx == 0 and not explicit_title.strip() and bullet_lines[0][0] > 0)
+        ]
+        return "checklist", title, "\n".join(non_bullet).strip()[:8000], items
+
+    title = explicit_title.strip()[:160]
+    body = text[:8000]
+    if not title and len(lines) > 1 and len(lines[0]) <= 120:
+        title = lines[0].strip()[:160]
+        body = "\n".join(lines[1:]).strip()[:8000]
+    return "note", title, body, []
+
+
+def _keep_render_markdown(note: Dict[str, Any]) -> str:
+    title = str(note.get("title") or "").strip() or "Keep Note"
+    lines: List[str] = [f"# {title}", ""]
+    meta_parts: List[str] = [f"Scope: `{note.get('scope') or 'personal'}`"]
+    if note.get("workspace_id"):
+        meta_parts.append(f"Workspace: `{note['workspace_id']}`")
+    if note.get("labels"):
+        meta_parts.append("Labels: " + ", ".join(f"`#{lbl}`" for lbl in note["labels"]))
+    if note.get("reminder_at"):
+        meta_parts.append(f"Reminder: `{note['reminder_at']}`")
+    if note.get("source_clip_sha256"):
+        meta_parts.append(f"Clipboard SHA-256: `{str(note['source_clip_sha256'])[:16]}`")
+    lines.append("> " + " · ".join(meta_parts))
+    lines.append("")
+
+    body = str(note.get("body") or "").strip()
+    if body:
+        lines.append(body)
+        lines.append("")
+
+    items = note.get("items") or []
+    if items:
+        lines.append("## Checklist")
+        lines.append("")
+        for it in items:
+            mark = "x" if it.get("checked") else " "
+            lines.append(f"- [{mark}] {str(it.get('text') or '').strip()}")
+        lines.append("")
+
+    ocr = str(note.get("ocr_text") or "").strip()
+    if ocr:
+        lines.append("## Extracted OCR Text")
+        lines.append("")
+        lines.append(ocr)
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _resolve_local_clipboard_db_path() -> Path:
+    env_p = (os.environ.get("AWNIX_CLIPBOARD_DB") or "").strip()
+    if env_p:
+        return Path(env_p).expanduser()
+    xdg = (os.environ.get("XDG_DATA_HOME") or "").strip()
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".local" / "share")
+    return base / "awnix" / "clipboard.db"
+
+
+def _local_clipboard_query(
+    query: str = "",
+    *,
+    kind: str = "",
+    pinned_only: bool = False,
+    limit: int = 25,
+) -> List[Dict[str, Any]]:
+    cdb = _resolve_local_clipboard_db_path()
+    if not cdb.is_file():
+        return []
+    out: List[Dict[str, Any]] = []
+    needle = (query or "").strip().lower()
+    want_kind = (kind or "").strip().lower()
+    lim = max(1, min(int(limit or 25), 100))
+    conn = None
+    try:
+        conn = sqlite3.connect(str(cdb), timeout=3.0)
+        conn.row_factory = sqlite3.Row
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(history)").fetchall()}
+        if not cols:
+            return []
+        where = ["pinned = 1"] if pinned_only and "pinned" in cols else []
+        sql = "SELECT * FROM history"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY pinned DESC, updated_at DESC LIMIT ?" if "pinned" in cols else " ORDER BY rowid DESC LIMIT ?"
+        rows = conn.execute(sql, (lim * 4,)).fetchall()
+        for r in rows:
+            content = str(r["content"] or "") if "content" in cols else ""
+            preview = str(r["preview"] or content[:140]) if "preview" in cols else content[:140]
+            is_img = content.startswith("image:")
+            item_kind = "image" if is_img else "text"
+            if want_kind and want_kind != "all" and item_kind != want_kind:
+                continue
+            ocr_txt = str(r["ocr_text"] or "") if "ocr_text" in cols else ""
+            if needle:
+                hay = f"{content}\n{preview}\n{ocr_txt}".lower()
+                if needle not in hay:
+                    continue
+            raw_ts = r["updated_at"] if "updated_at" in cols else None
+            ts_str = ""
+            if isinstance(raw_ts, (int, float)) and raw_ts > 0:
+                ts_str = datetime.fromtimestamp(float(raw_ts), timezone.utc).isoformat().replace("+00:00", "Z")
+            elif isinstance(raw_ts, str):
+                ts_str = raw_ts
+            out.append({
+                "sha256": str(r["sha256"] or "") if "sha256" in cols else "",
+                "kind": item_kind,
+                "text": "" if is_img else content,
+                "content": content,
+                "preview": preview,
+                "ocr_text": ocr_txt,
+                "source_host": os.uname().nodename if hasattr(os, "uname") else "local",
+                "pinned": bool(r["pinned"]) if "pinned" in cols else False,
+                "updated_at": ts_str,
+                "source": "local-clipboard-db",
+            })
+            if len(out) >= lim:
+                break
+    except Exception:
+        return []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return out
+
+
+def _lookup_local_clip_by_sha(sha256: str) -> Optional[Dict[str, Any]]:
+    sha = (sha256 or "").strip()
+    if not sha:
+        return None
+    cdb = _resolve_local_clipboard_db_path()
+    if not cdb.is_file():
+        return None
+    conn = None
+    try:
+        conn = sqlite3.connect(str(cdb), timeout=3.0)
+        conn.row_factory = sqlite3.Row
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(history)").fetchall()}
+        if "sha256" not in cols:
+            return None
+        r = conn.execute("SELECT * FROM history WHERE sha256=? LIMIT 1", (sha,)).fetchone()
+        if not r:
+            return None
+        content = str(r["content"] or "") if "content" in cols else ""
+        preview = str(r["preview"] or content[:140]) if "preview" in cols else content[:140]
+        is_img = content.startswith("image:")
+        return {
+            "sha256": str(r["sha256"]),
+            "kind": "image" if is_img else "text",
+            "text": "" if is_img else content,
+            "content": content,
+            "preview": preview,
+            "ocr_text": str(r["ocr_text"] or "") if "ocr_text" in cols else "",
+            "source_host": os.uname().nodename if hasattr(os, "uname") else "local",
+            "pinned": bool(r["pinned"]) if "pinned" in cols else False,
+        }
+    except Exception:
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def keep_clipboard_search(body: Dict[str, Any]) -> Dict[str, Any]:
+    query = str(body.get("query") if body.get("query") is not None else (body.get("q") or "")).strip()[:1000]
+    kind = str(body.get("kind") or "").strip()
+    source_host = str(body.get("source_host") or "").strip()
+    pinned_only = bool(body.get("pinned_only"))
+    limit = max(1, min(int(body.get("limit") or 25), 100))
+
+    payload: Dict[str, Any] = {
+        "query": query,
+        "pinned_only": pinned_only,
+        "include_screenshots": body.get("include_screenshots", True) is not False,
+        "limit": limit,
+    }
+    if kind:
+        payload["kind"] = kind
+    if source_host:
+        payload["source_host"] = source_host
+
+    tok = _openaw_token()
+    local_tok = _local_agent_token()
+
+    # 1. Try Mesh Strata https://100.64.0.2:8136/clipboard/search (overrideable via AITHER_CLIPBOARD_STRATA_URL)
+    mesh_base = (os.environ.get("AITHER_CLIPBOARD_STRATA_URL") or _CLIPBOARD_STRATA_DEFAULT).strip().rstrip("/")
+    if mesh_base:
+        mesh_url = f"{mesh_base}/clipboard/search"
+        hdrs = {"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "awnix-aitherone/2.1"}
+        if tok:
+            hdrs["Authorization"] = f"Bearer {tok}"
+        if local_tok:
+            hdrs["X-Aither-Local-Token"] = local_tok
+        req = urllib.request.Request(mesh_url, data=json.dumps(payload).encode("utf-8"), headers=hdrs, method="POST")
+        ctx = _SSL_UNVERIFIED if mesh_url.startswith("https://") else None
+        try:
+            with urllib.request.urlopen(req, timeout=2.0, context=ctx) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                items = data.get("items") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+                if isinstance(items, list):
+                    return {
+                        "ok": True,
+                        "source": "mesh-strata",
+                        "offline": False,
+                        "items": items[:limit],
+                        "count": len(items[:limit]),
+                    }
+        except Exception:
+            pass
+
+    # 2. Try AITHER_APP_URL/api/clipboard/search when authenticated
+    if tok:
+        st_code, data = _app_proxy("POST", "/api/clipboard/search", payload, timeout=3.0)
+        if st_code == 200 and isinstance(data, dict) and isinstance(data.get("items"), list):
+            items = data["items"][:limit]
+            return {
+                "ok": True,
+                "source": "app-clipboard",
+                "offline": False,
+                "items": items,
+                "count": len(items),
+            }
+
+    # 3. Local ~/.local/share/awnix/clipboard.db fallback
+    local_items = _local_clipboard_query(query, kind=kind, pinned_only=pinned_only, limit=limit)
+    return {
+        "ok": True,
+        "source": "local-clipboard-db",
+        "offline": True,
+        "db_path": str(_resolve_local_clipboard_db_path()),
+        "items": local_items,
+        "count": len(local_items),
+    }
+
+
+def _keep_remote_http(
+    method: str,
+    path: str,
+    *,
+    payload: Optional[Dict[str, Any]] = None,
+    token: str,
+    workspace_id: str = "",
+    timeout: float = 8.0,
+) -> Tuple[int, Dict[str, Any], str]:
+    base = (os.environ.get("AITHER_APP_URL") or AITHER_APP_URL).strip().rstrip("/")
+    url = f"{base}{path}"
+    headers = {
+        "Accept": "application/json",
+        "Authorization": f"Bearer {token}",
+        "User-Agent": "awnix-aitherone-keep/2.1",
+    }
+    if workspace_id:
+        headers["X-Workspace-ID"] = workspace_id
+    data_bytes = None
+    if payload is not None and method.upper() in ("POST", "PUT", "PATCH"):
+        headers["Content-Type"] = "application/json"
+        data_bytes = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method.upper())
+    ctx = _SSL_UNVERIFIED if url.startswith("https://127.0.0.1") or url.startswith("https://localhost") else None
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            parsed = json.loads(raw) if raw.strip() else {"ok": True}
+            return resp.status, parsed if isinstance(parsed, dict) else {"ok": True, "data": parsed}, ""
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            parsed = {"ok": False, "error": raw[:300] or f"HTTP {exc.code}"}
+        return exc.code, parsed if isinstance(parsed, dict) else {"ok": False}, str(exc)
+    except Exception as exc:
+        return 0, {}, str(exc)
+
+
+def keep_list_notes(
+    *,
+    scope: str = "",
+    workspace_id: str = "",
+    q: str = "",
+    label: str = "",
+    archived: Optional[bool] = False,
+    trashed_only: bool = False,
+    include_trashed: bool = False,
+    pinned_first: bool = True,
+    limit: int = 200,
+) -> Dict[str, Any]:
+    clauses: List[str] = []
+    params: List[Any] = []
+
+    if trashed_only:
+        clauses.append("deleted_at != ''")
+    elif not include_trashed:
+        clauses.append("deleted_at = ''")
+        if archived is not None:
+            clauses.append("archived = ?")
+            params.append(1 if archived else 0)
+
+    sc = (scope or "").strip().lower()
+    ws = (workspace_id or "").strip()
+    if sc in KEEP_VALID_SCOPES:
+        clauses.append("scope = ?")
+        params.append(sc)
+        if sc == "workspace" and ws:
+            clauses.append("workspace_id = ?")
+            params.append(ws)
+    elif ws:
+        # "All" view scoped to active workspace: show personal + family + active workspace notes
+        clauses.append("(scope != 'workspace' OR workspace_id = '' OR workspace_id = ?)")
+        params.append(ws)
+
+    where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    order_sql = "pinned DESC, updated_at DESC" if pinned_first else "updated_at DESC"
+    lim = max(1, min(int(limit or 200), 500))
+
+    with _DB_LOCK:
+        c = db()
+        rows = c.execute(
+            f"SELECT * FROM keep_notes{where_sql} ORDER BY {order_sql} LIMIT ?",
+            [*params, lim],
+        ).fetchall()
+        pending = _keep_outbox_pending_count(c)
+
+    notes = [_keep_row_to_dict(r) for r in rows]
+    lbl_filter = (label or "").strip().lower()
+    if lbl_filter:
+        notes = [n for n in notes if lbl_filter in [x.lower() for x in n["labels"]]]
+    needle = (q or "").strip().lower()
+    if needle:
+        filtered: List[Dict[str, Any]] = []
+        for n in notes:
+            hay = " ".join([
+                n["title"],
+                n["body"],
+                n["ocr_text"],
+                " ".join(n["labels"]),
+                " ".join(str(it.get("text") or "") for it in n["items"]),
+            ]).lower()
+            if needle in hay:
+                filtered.append(n)
+        notes = filtered
+
+    return {"ok": True, "notes": notes, "count": len(notes), "outbox_pending": pending}
+
+
+def keep_create_note(body: Dict[str, Any], default_workspace: str = "") -> Tuple[int, Dict[str, Any]]:
+    sc = str(body.get("scope") or "personal").strip().lower()
+    if sc not in KEEP_VALID_SCOPES:
+        return 400, {"ok": False, "error": f"scope must be one of {sorted(KEEP_VALID_SCOPES)}"}
+    kd = str(body.get("kind") or "note").strip().lower()
+    if kd not in KEEP_VALID_KINDS:
+        return 400, {"ok": False, "error": f"kind must be one of {sorted(KEEP_VALID_KINDS)}"}
+    col = str(body.get("color") or "obsidian").strip().lower()
+    if col not in KEEP_VALID_COLORS:
+        col = "obsidian"
+    ws = str(body.get("workspace_id") or "").strip()
+    if sc == "workspace" and not ws:
+        ws = (default_workspace or str(body.get("project") or "aitherium")).strip()
+
+    title = str(body.get("title") or "").strip()[:160]
+    note_body = str(body.get("body") or "").strip()[:8000]
+    items = _keep_clean_items(body.get("items"))
+    labels = _keep_clean_labels(body.get("labels"))
+    pinned = 1 if body.get("pinned") else 0
+    reminder_at = str(body.get("reminder_at") or "").strip()[:64]
+    ocr_text = str(body.get("ocr_text") or "").strip()[:8000]
+    clip_sha = str(body.get("source_clip_sha256") or "").strip()[:128]
+    note_id = f"note-{uuid.uuid4().hex[:12]}"
+    ts = now_iso()
+
+    with _DB_LOCK:
+        c = db()
+        c.execute(
+            """
+            INSERT INTO keep_notes (
+                note_id, scope, workspace_id, kind, title, body, items_json, color,
+                labels_json, pinned, archived, deleted_at, reminder_at, ocr_text,
+                source_clip_sha256, synced, created_at, updated_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,0,'',?,?,?,0,?,?)
+            """,
+            (
+                note_id, sc, ws, kd, title, note_body,
+                json.dumps(items, separators=(",", ":")),
+                col,
+                json.dumps(labels, separators=(",", ":")),
+                pinned, reminder_at, ocr_text, clip_sha, ts, ts,
+            ),
+        )
+        _keep_enqueue_outbox(c, note_id, "create", {
+            "scope": sc,
+            "workspace_id": ws,
+            "kind": kd,
+            "title": title,
+            "body": note_body,
+            "items": items,
+            "color": col,
+            "labels": labels,
+            "pinned": bool(pinned),
+            "reminder_at": reminder_at,
+            "source_clip_sha256": clip_sha,
+        })
+        c.commit()
+        row = c.execute("SELECT * FROM keep_notes WHERE note_id=?", (note_id,)).fetchone()
+    return 201, {"ok": True, "note": _keep_row_to_dict(row)}
+
+
+def keep_patch_note(note_id: str, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    with _DB_LOCK:
+        c = db()
+        row = c.execute("SELECT * FROM keep_notes WHERE note_id=?", (note_id,)).fetchone()
+        if not row:
+            return 404, {"ok": False, "error": "Note not found"}
+
+        updates: Dict[str, Any] = {}
+        outbox_patch: Dict[str, Any] = {}
+
+        if "scope" in body and body["scope"] is not None:
+            sc = str(body["scope"]).strip().lower()
+            if sc not in KEEP_VALID_SCOPES:
+                return 400, {"ok": False, "error": f"scope must be one of {sorted(KEEP_VALID_SCOPES)}"}
+            updates["scope"] = sc
+            outbox_patch["scope"] = sc
+        if "workspace_id" in body and body["workspace_id"] is not None:
+            ws = str(body["workspace_id"]).strip()[:120]
+            updates["workspace_id"] = ws
+            outbox_patch["workspace_id"] = ws
+        if "kind" in body and body["kind"] is not None:
+            kd = str(body["kind"]).strip().lower()
+            if kd not in KEEP_VALID_KINDS:
+                return 400, {"ok": False, "error": f"kind must be one of {sorted(KEEP_VALID_KINDS)}"}
+            updates["kind"] = kd
+            outbox_patch["kind"] = kd
+        if "title" in body and body["title"] is not None:
+            t = str(body["title"]).strip()[:160]
+            updates["title"] = t
+            outbox_patch["title"] = t
+        if "body" in body and body["body"] is not None:
+            b = str(body["body"]).strip()[:8000]
+            updates["body"] = b
+            outbox_patch["body"] = b
+        if "items" in body and body["items"] is not None:
+            cl = _keep_clean_items(body["items"])
+            updates["items_json"] = json.dumps(cl, separators=(",", ":"))
+            outbox_patch["items"] = cl
+        if "color" in body and body["color"] is not None:
+            col = str(body["color"]).strip().lower()
+            if col not in KEEP_VALID_COLORS:
+                col = "obsidian"
+            updates["color"] = col
+            outbox_patch["color"] = col
+        if "labels" in body and body["labels"] is not None:
+            lbs = _keep_clean_labels(body["labels"])
+            updates["labels_json"] = json.dumps(lbs, separators=(",", ":"))
+            outbox_patch["labels"] = lbs
+        if "pinned" in body and body["pinned"] is not None:
+            updates["pinned"] = 1 if body["pinned"] else 0
+            outbox_patch["pinned"] = bool(body["pinned"])
+        if "archived" in body and body["archived"] is not None:
+            updates["archived"] = 1 if body["archived"] else 0
+            outbox_patch["archived"] = bool(body["archived"])
+            if body["archived"]:
+                updates["pinned"] = 0
+                outbox_patch["pinned"] = False
+        if "reminder_at" in body and body["reminder_at"] is not None:
+            rm = str(body["reminder_at"]).strip()[:64]
+            updates["reminder_at"] = rm
+            outbox_patch["reminder_at"] = rm
+        if "ocr_text" in body and body["ocr_text"] is not None:
+            updates["ocr_text"] = str(body["ocr_text"]).strip()[:8000]
+
+        ts = now_iso()
+        updates["synced"] = 0
+        updates["updated_at"] = ts
+        set_clause = ", ".join(f"{k}=?" for k in updates.keys())
+        c.execute(f"UPDATE keep_notes SET {set_clause} WHERE note_id=?", [*updates.values(), note_id])
+        if outbox_patch:
+            _keep_enqueue_outbox(c, note_id, "patch", outbox_patch)
+        c.commit()
+        updated = c.execute("SELECT * FROM keep_notes WHERE note_id=?", (note_id,)).fetchone()
+    return 200, {"ok": True, "note": _keep_row_to_dict(updated)}
+
+
+def keep_delete_note(note_id: str, *, permanent: bool = False) -> Tuple[int, Dict[str, Any]]:
+    with _DB_LOCK:
+        c = db()
+        row = c.execute("SELECT note_id, deleted_at FROM keep_notes WHERE note_id=?", (note_id,)).fetchone()
+        if not row:
+            return 404, {"ok": False, "error": "Note not found"}
+        ts = now_iso()
+        if permanent:
+            c.execute("DELETE FROM keep_notes WHERE note_id=?", (note_id,))
+        else:
+            c.execute(
+                "UPDATE keep_notes SET deleted_at=?, pinned=0, synced=0, updated_at=? WHERE note_id=?",
+                (ts, ts, note_id),
+            )
+        _keep_enqueue_outbox(c, note_id, "delete", {"permanent": bool(permanent)})
+        c.commit()
+    return 200, {"ok": True, "deleted": True, "permanent": bool(permanent), "note_id": note_id}
+
+
+def keep_toggle_item(note_id: str, item_id: str) -> Tuple[int, Dict[str, Any]]:
+    with _DB_LOCK:
+        c = db()
+        row = c.execute("SELECT * FROM keep_notes WHERE note_id=?", (note_id,)).fetchone()
+        if not row:
+            return 404, {"ok": False, "error": "Note not found"}
+        items = _safe_json_loads(row["items_json"], [])
+        found = False
+        for it in items:
+            if isinstance(it, dict) and str(it.get("id")) == item_id:
+                it["checked"] = not bool(it.get("checked"))
+                found = True
+                break
+        if not found:
+            return 404, {"ok": False, "error": "Checklist item not found"}
+        ts = now_iso()
+        c.execute(
+            "UPDATE keep_notes SET items_json=?, synced=0, updated_at=? WHERE note_id=?",
+            (json.dumps(items, separators=(",", ":")), ts, note_id),
+        )
+        _keep_enqueue_outbox(c, note_id, "toggle", {"item_id": item_id})
+        c.commit()
+        updated = c.execute("SELECT * FROM keep_notes WHERE note_id=?", (note_id,)).fetchone()
+    return 200, {"ok": True, "note": _keep_row_to_dict(updated)}
+
+
+def keep_restore_note(note_id: str) -> Tuple[int, Dict[str, Any]]:
+    with _DB_LOCK:
+        c = db()
+        row = c.execute("SELECT note_id FROM keep_notes WHERE note_id=?", (note_id,)).fetchone()
+        if not row:
+            return 404, {"ok": False, "error": "Note not found"}
+        ts = now_iso()
+        c.execute(
+            "UPDATE keep_notes SET deleted_at='', synced=0, updated_at=? WHERE note_id=?",
+            (ts, note_id),
+        )
+        _keep_enqueue_outbox(c, note_id, "restore", {})
+        c.commit()
+        updated = c.execute("SELECT * FROM keep_notes WHERE note_id=?", (note_id,)).fetchone()
+    return 200, {"ok": True, "note": _keep_row_to_dict(updated)}
+
+
+def keep_quick_capture(body: Dict[str, Any], default_workspace: str = "") -> Tuple[int, Dict[str, Any]]:
+    raw_text = str(body.get("text") or "").strip()
+    if not raw_text:
+        return 400, {"ok": False, "error": "text is required"}
+    source_url = str(body.get("source_url") or "").strip()
+    if source_url:
+        raw_text = f"{raw_text}\nSource: {source_url}"
+    kind, title, parsed_body, items = _keep_parse_quick_text(raw_text, str(body.get("title") or ""))
+    create_payload = {
+        "scope": body.get("scope") or "personal",
+        "workspace_id": body.get("workspace_id") or "",
+        "project": body.get("project") or default_workspace,
+        "kind": kind,
+        "title": title,
+        "body": parsed_body,
+        "items": items,
+        "color": body.get("color") or "obsidian",
+        "labels": body.get("labels") or [],
+        "pinned": bool(body.get("pinned")),
+        "reminder_at": body.get("reminder_at") or "",
+    }
+    return keep_create_note(create_payload, default_workspace=default_workspace)
+
+
+def keep_from_clip(body: Dict[str, Any], default_workspace: str = "") -> Tuple[int, Dict[str, Any]]:
+    clip_sha = str(body.get("sha256") or body.get("source_clip_sha256") or "").strip()[:128]
+    text_val = str(body.get("text") or body.get("content") or "").strip()
+    ocr_val = str(body.get("ocr_text") or "").strip()
+    preview_val = str(body.get("preview") or "").strip()
+    source_host = str(body.get("source_host") or "").strip()
+
+    if not text_val and not ocr_val and clip_sha:
+        found = _lookup_local_clip_by_sha(clip_sha)
+        if found:
+            text_val = found.get("text") or found.get("preview") or ""
+            ocr_val = found.get("ocr_text") or ""
+            preview_val = found.get("preview") or ""
+            source_host = source_host or str(found.get("source_host") or "")
+
+    combined = text_val or ocr_val or preview_val
+    if not combined:
+        return 400, {"ok": False, "error": "Clipboard text, ocr_text, or valid local sha256 is required"}
+
+    title = str(body.get("title") or "").strip()[:160]
+    if not title:
+        first_line = combined.splitlines()[0].strip()[:80]
+        title = first_line or (f"Clip from {source_host}" if source_host else "Clipboard Note")
+
+    labels = _keep_clean_labels(body.get("labels"))
+    if "clipboard" not in labels:
+        labels.append("clipboard")
+    if source_host:
+        host_lbl = re.sub(r"[^a-z0-9._-]", "", source_host.lower())[:32]
+        if host_lbl and host_lbl not in labels:
+            labels.append(host_lbl)
+
+    kind, parsed_title, parsed_body, items = _keep_parse_quick_text(combined, title)
+    if body.get("kind") in KEEP_VALID_KINDS:
+        kind = str(body["kind"])
+
+    create_payload = {
+        "scope": body.get("scope") or "personal",
+        "workspace_id": body.get("workspace_id") or "",
+        "project": body.get("project") or default_workspace,
+        "kind": kind,
+        "title": parsed_title or title,
+        "body": parsed_body if kind == "checklist" else combined[:8000],
+        "items": items if kind == "checklist" else [],
+        "color": body.get("color") or "indigo",
+        "labels": labels,
+        "pinned": bool(body.get("pinned", False)),
+        "ocr_text": ocr_val[:8000],
+        "source_clip_sha256": clip_sha or hashlib.sha256(combined.encode("utf-8")).hexdigest(),
+    }
+    return keep_create_note(create_payload, default_workspace=default_workspace)
+
+
+def keep_note_to_doc(note_id: str, *, project: str = "", actor: str = "local") -> Tuple[int, Dict[str, Any]]:
+    with _DB_LOCK:
+        c = db()
+        row = c.execute("SELECT * FROM keep_notes WHERE note_id=?", (note_id,)).fetchone()
+        if not row:
+            return 404, {"ok": False, "error": "Note not found"}
+        note = _keep_row_to_dict(row)
+        proj = slugify(project or note.get("workspace_id") or "aitherium")
+        doc_title = (note.get("title") or "").strip()[:140] or "Keep Note"
+        md = _keep_render_markdown(note)
+        did = make_id("doc")
+        sl = f"{slugify(doc_title)}-{did[-4:]}"
+        ts = now_iso()
+        c.execute(
+            "INSERT INTO docs (id, project_slug, slug, title, icon, content_md, version, created_by, updated_by, created_at, updated_at, local_dirty, remote_updated_at, sync_state) VALUES (?,?,?,?,?,?,?,?,?,?,?,1,'','local_only')",
+            (did, proj, sl, doc_title, "📝", md, 1, actor, actor, ts, ts),
+        )
+        c.execute(
+            "INSERT INTO doc_revisions (id, doc_id, version, title, content_md, edited_by, summary, created_at) VALUES (?,?,?,?,?,?,?,?)",
+            (make_id("rev"), did, 1, doc_title, md, actor, f"Promoted from Keep note {note_id}", ts),
+        )
+        c.commit()
+    _trigger_core8_background_sync("keep_to_doc")
+    return 201, {
+        "ok": True,
+        "note_id": note_id,
+        "markdown": md,
+        "doc": {
+            "id": did,
+            "project_slug": proj,
+            "slug": sl,
+            "title": doc_title,
+            "content_md": md,
+            "version": 1,
+            "local_dirty": 1,
+            "sync_state": "local_only",
+        },
+    }
+
+
+def keep_sync(workspace_id: str = "") -> Dict[str, Any]:
+    """Push pending local keep_outbox mutations and pull remote notes from AITHER_APP_URL/api/hearth/keep/notes.
+
+    Always fail-soft when offline or unauthenticated (returns HTTP 200 with offline=True).
+    """
+    tok = _openaw_token()
+    with _DB_LOCK:
+        pending_now = _keep_outbox_pending_count(db())
+    if not tok:
+        return {
+            "ok": True,
+            "offline": True,
+            "synced": False,
+            "auth_required": True,
+            "pushed": 0,
+            "pulled": 0,
+            "outbox_pending": pending_now,
+            "message": "Offline / not signed in — notes stored locally in SQLite. Run `adk login` to sync.",
+        }
+
+    pushed = 0
+    pulled = 0
+    errors: List[str] = []
+    offline = False
+
+    with _DB_LOCK:
+        c = db()
+        outbox_rows = [dict(r) for r in c.execute("SELECT * FROM keep_outbox ORDER BY created_at ASC").fetchall()]
+
+    remapped_ids: Dict[str, str] = {}
+    for ob in outbox_rows:
+        ob_id = ob["id"]
+        orig_nid = ob["note_id"]
+        nid = remapped_ids.get(orig_nid, orig_nid)
+        action = ob["action"]
+        payload = _safe_json_loads(ob["payload_json"], {})
+
+        if action == "create":
+            code, resp, err = _keep_remote_http("POST", "/api/hearth/keep/notes", payload=payload, token=tok, workspace_id=workspace_id)
+        elif action == "patch":
+            code, resp, err = _keep_remote_http("PATCH", f"/api/hearth/keep/notes/{urllib.parse.quote(nid)}", payload=payload, token=tok, workspace_id=workspace_id)
+        elif action == "toggle":
+            item_id = str(payload.get("item_id") or "")
+            code, resp, err = _keep_remote_http(
+                "POST",
+                f"/api/hearth/keep/notes/{urllib.parse.quote(nid)}/toggle/{urllib.parse.quote(item_id)}",
+                payload={},
+                token=tok,
+                workspace_id=workspace_id,
+            )
+        elif action == "delete":
+            suffix = "?permanent=1" if payload.get("permanent") else ""
+            code, resp, err = _keep_remote_http("DELETE", f"/api/hearth/keep/notes/{urllib.parse.quote(nid)}{suffix}", token=tok, workspace_id=workspace_id)
+        elif action == "restore":
+            code, resp, err = _keep_remote_http("POST", f"/api/hearth/keep/notes/{urllib.parse.quote(nid)}/restore", payload={}, token=tok, workspace_id=workspace_id)
+        else:
+            code, resp, err = 200, {"ok": True}, ""
+
+        if code == 0:
+            offline = True
+            with _DB_LOCK:
+                c = db()
+                c.execute("UPDATE keep_outbox SET attempts=attempts+1, last_error=? WHERE id=?", (err[:300], ob_id))
+                c.commit()
+            errors.append(f"offline pushing {action} {nid}: {err}")
+            break
+
+        if 200 <= code < 300 or (action == "delete" and code == 404):
+            pushed += 1
+            remote_note = resp.get("note") if isinstance(resp, dict) and isinstance(resp.get("note"), dict) else None
+            new_nid = str(remote_note.get("note_id") or "") if remote_note else ""
+            with _DB_LOCK:
+                c = db()
+                c.execute("DELETE FROM keep_outbox WHERE id=?", (ob_id,))
+                if action == "create" and new_nid and new_nid != nid:
+                    # Remap local note_id to server-assigned note_id for clean pull correlation
+                    old_nid = nid
+                    exists_remote = c.execute("SELECT 1 FROM keep_notes WHERE note_id=?", (new_nid,)).fetchone()
+                    if not exists_remote:
+                        c.execute("UPDATE keep_notes SET note_id=? WHERE note_id=?", (new_nid, old_nid))
+                        c.execute("UPDATE keep_outbox SET note_id=? WHERE note_id=?", (new_nid, old_nid))
+                        remapped_ids[old_nid] = new_nid
+                        remapped_ids[orig_nid] = new_nid
+                        nid = new_nid
+                rem_for_note = c.execute("SELECT COUNT(*) FROM keep_outbox WHERE note_id=?", (nid,)).fetchone()[0]
+                if rem_for_note == 0:
+                    c.execute("UPDATE keep_notes SET synced=1 WHERE note_id=?", (nid,))
+                c.commit()
+        else:
+            with _DB_LOCK:
+                c = db()
+                c.execute("UPDATE keep_outbox SET attempts=attempts+1, last_error=? WHERE id=?", (f"HTTP {code}: {err}"[:300], ob_id))
+                c.commit()
+            errors.append(f"HTTP {code} on {action} {nid}")
+
+    if not offline:
+        pull_path = "/api/hearth/keep/notes?include_trashed=1"
+        code, resp, err = _keep_remote_http("GET", pull_path, token=tok, workspace_id=workspace_id)
+        if code == 0:
+            offline = True
+            errors.append(f"offline pulling notes: {err}")
+        elif 200 <= code < 300 and isinstance(resp, dict):
+            remote_notes = resp.get("notes") or []
+            if isinstance(remote_notes, list):
+                with _DB_LOCK:
+                    c = db()
+                    dirty_ids = {
+                        r[0] for r in c.execute("SELECT DISTINCT note_id FROM keep_outbox").fetchall()
+                    }
+                    for rn in remote_notes:
+                        if not isinstance(rn, dict):
+                            continue
+                        rnid = str(rn.get("note_id") or "").strip()
+                        if not rnid or rnid in dirty_ids:
+                            continue
+                        sc = str(rn.get("scope") or "personal").lower()
+                        if sc not in KEEP_VALID_SCOPES:
+                            sc = "personal"
+                        kd = str(rn.get("kind") or "note").lower()
+                        if kd not in KEEP_VALID_KINDS:
+                            kd = "note"
+                        col = str(rn.get("color") or "obsidian").lower()
+                        if col not in KEEP_VALID_COLORS:
+                            col = "obsidian"
+                        items_j = json.dumps(_keep_clean_items(rn.get("items")), separators=(",", ":"))
+                        labels_j = json.dumps(_keep_clean_labels(rn.get("labels")), separators=(",", ":"))
+                        ocr_t = str(rn.get("ocr_text") or "")
+                        if not ocr_t and isinstance(rn.get("attachments"), list):
+                            ocr_t = "\n".join(
+                                str(a.get("ocr_text") or "").strip()
+                                for a in rn["attachments"]
+                                if isinstance(a, dict) and str(a.get("ocr_text") or "").strip()
+                            )
+                        ts_c = str(rn.get("created_at") or now_iso())
+                        ts_u = str(rn.get("updated_at") or ts_c)
+                        c.execute(
+                            """
+                            INSERT INTO keep_notes (
+                                note_id, scope, workspace_id, kind, title, body, items_json, color,
+                                labels_json, pinned, archived, deleted_at, reminder_at, ocr_text,
+                                source_clip_sha256, synced, created_at, updated_at
+                            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)
+                            ON CONFLICT(note_id) DO UPDATE SET
+                                scope=excluded.scope,
+                                workspace_id=excluded.workspace_id,
+                                kind=excluded.kind,
+                                title=excluded.title,
+                                body=excluded.body,
+                                items_json=excluded.items_json,
+                                color=excluded.color,
+                                labels_json=excluded.labels_json,
+                                pinned=excluded.pinned,
+                                archived=excluded.archived,
+                                deleted_at=excluded.deleted_at,
+                                reminder_at=excluded.reminder_at,
+                                ocr_text=CASE WHEN excluded.ocr_text != '' THEN excluded.ocr_text ELSE keep_notes.ocr_text END,
+                                source_clip_sha256=excluded.source_clip_sha256,
+                                synced=1,
+                                updated_at=excluded.updated_at
+                            """,
+                            (
+                                rnid, sc, str(rn.get("workspace_id") or ""), kd,
+                                str(rn.get("title") or "")[:160], str(rn.get("body") or "")[:8000],
+                                items_j, col, labels_j,
+                                1 if rn.get("pinned") else 0,
+                                1 if rn.get("archived") else 0,
+                                str(rn.get("deleted_at") or ""),
+                                str(rn.get("reminder_at") or ""),
+                                ocr_t[:8000],
+                                str(rn.get("source_clip_sha256") or ""),
+                                ts_c, ts_u,
+                            ),
+                        )
+                        pulled += 1
+                    c.commit()
+        elif code in (401, 403):
+            with _DB_LOCK:
+                pending_401 = _keep_outbox_pending_count(db())
+            return {
+                "ok": True,
+                "offline": True,
+                "synced": False,
+                "auth_required": True,
+                "pushed": pushed,
+                "pulled": pulled,
+                "outbox_pending": pending_401,
+                "errors": errors + [f"HTTP {code}"],
+            }
+        else:
+            errors.append(f"HTTP {code} pulling notes")
+
+    with _DB_LOCK:
+        remaining = _keep_outbox_pending_count(db())
+    return {
+        "ok": True,
+        "offline": offline,
+        "synced": not offline and len(errors) == 0,
+        "pushed": pushed,
+        "pulled": pulled,
+        "outbox_pending": remaining,
+        "errors": errors,
+    }
 
 
 def ask_local_spirit(spirit: str, prompt: str, context: str = "", session_id: str = "") -> Dict[str, Any]:
@@ -5882,6 +6926,34 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
             self._json(relay_list_messages(ch))
             return
 
+        if p == "/api/keep/notes":
+            sc = (qs.get("scope") or [""])[0]
+            ws = (qs.get("workspace_id") or [ws_hdr])[0]
+            q_val = (qs.get("q") or [""])[0]
+            lbl = (qs.get("label") or [""])[0]
+            arch_raw = (qs.get("archived") or ["false"])[0].strip().lower()
+            arch: Optional[bool]
+            if arch_raw in ("all", "any", ""):
+                arch = None
+            elif arch_raw in ("1", "true", "yes"):
+                arch = True
+            else:
+                arch = False
+            trashed_only = (qs.get("trashed") or qs.get("trashed_only") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+            include_trashed = (qs.get("include_trashed") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+            pinned_first = (qs.get("pinned_first") or ["1"])[0].strip().lower() not in ("0", "false", "no")
+            self._json(keep_list_notes(
+                scope=sc,
+                workspace_id=ws,
+                q=q_val,
+                label=lbl,
+                archived=arch,
+                trashed_only=trashed_only,
+                include_trashed=include_trashed,
+                pinned_first=pinned_first,
+            ))
+            return
+
         # ── Native Publish / Blog CMS / LyraWiki proxies (via ~/.aither/auth.json) ──
         if p == "/api/publish/social":
             st_code, data = _app_proxy("GET", "/api/social/share/items")
@@ -6024,6 +7096,7 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
                     "databases": c.execute("SELECT COUNT(*) FROM databases WHERE project_slug=?", (proj,)).fetchone()[0],
                     "pending_proposals": c.execute("SELECT COUNT(*) FROM doc_proposals WHERE project_slug=? AND status='pending'", (proj,)).fetchone()[0],
                     "media": c.execute("SELECT COUNT(*) FROM one_media WHERE project_slug=?", (proj,)).fetchone()[0],
+                    "keep_notes": c.execute("SELECT COUNT(*) FROM keep_notes WHERE deleted_at='' AND archived=0").fetchone()[0],
                 }
                 sync_snap = _get_sync_status_unlocked(c, proj)
                 self._json({
@@ -6503,6 +7576,54 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
             self._json(res, 201 if res.get("ok") else 400)
             return
 
+        # ── Local-First Aither Keep + Mesh Clipboard KB Routes ───────────────
+        ws_hdr = (self.headers.get("X-Aither-Workspace") or "").strip()
+        if p == "/api/keep/notes":
+            st_code, data = keep_create_note(body, default_workspace=ws_hdr)
+            self._json(data, st_code)
+            return
+
+        if p == "/api/keep/quick":
+            st_code, data = keep_quick_capture(body, default_workspace=ws_hdr)
+            self._json(data, st_code)
+            return
+
+        if p == "/api/keep/sync":
+            ws_sync = str(body.get("workspace_id") or ws_hdr or "").strip()
+            self._json(keep_sync(workspace_id=ws_sync), 200)
+            return
+
+        if p == "/api/keep/from-clip":
+            st_code, data = keep_from_clip(body, default_workspace=ws_hdr)
+            self._json(data, st_code)
+            return
+
+        if p == "/api/keep/clipboard-search":
+            self._json(keep_clipboard_search(body), 200)
+            return
+
+        m_keep_toggle = re.match(r"^/api/keep/notes/([^/]+)/toggle/([^/]+)$", p)
+        if m_keep_toggle:
+            nid = urllib.parse.unquote(m_keep_toggle.group(1))
+            iid = urllib.parse.unquote(m_keep_toggle.group(2))
+            st_code, data = keep_toggle_item(nid, iid)
+            self._json(data, st_code)
+            return
+
+        m_keep_restore = re.match(r"^/api/keep/notes/([^/]+)/restore$", p)
+        if m_keep_restore:
+            nid = urllib.parse.unquote(m_keep_restore.group(1))
+            st_code, data = keep_restore_note(nid)
+            self._json(data, st_code)
+            return
+
+        m_keep_todoc = re.match(r"^/api/keep/notes/([^/]+)/to-doc$", p)
+        if m_keep_todoc:
+            nid = urllib.parse.unquote(m_keep_todoc.group(1))
+            st_code, data = keep_note_to_doc(nid, project=str(body.get("project") or ""), actor=actor)
+            self._json(data, st_code)
+            return
+
         if p == "/api/publish/social":
             st_code, data = _app_proxy("POST", "/api/social/share/items", body)
             self._json(data, st_code)
@@ -6959,10 +8080,31 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
 
         self._json({"ok": False, "error": {"message": f"Not found: {p}"}}, 404)
 
+    def do_PATCH(self) -> None:
+        parsed = urllib.parse.urlsplit(self.path)
+        p = parsed.path
+        body = self._read_json()
+
+        m_keep = re.match(r"^/api/keep/notes/([^/]+)$", p)
+        if m_keep:
+            nid = urllib.parse.unquote(m_keep.group(1))
+            st_code, data = keep_patch_note(nid, body)
+            self._json(data, st_code)
+            return
+
+        self._json({"ok": False, "error": {"message": f"Not found: {p}"}}, 404)
+
     def do_DELETE(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         p = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
+        m_keep_del = re.match(r"^/api/keep/notes/([^/]+)$", p)
+        if m_keep_del:
+            nid = urllib.parse.unquote(m_keep_del.group(1))
+            perm = (qs.get("permanent") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+            st_code, data = keep_delete_note(nid, permanent=perm)
+            self._json(data, st_code)
+            return
         m_pub_del = re.match(r"^/api/publish/social/([^/]+)$", p)
         if m_pub_del:
             st_code, data = _app_proxy("DELETE", f"/api/social/share/items/{m_pub_del.group(1)}")
