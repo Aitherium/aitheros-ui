@@ -110,6 +110,8 @@ function tabRow(s) {
     label: String(s.title || HARNESS_LABELS[s.harness] || s.harness_label || s.harness || "session"),
     state: String(s.state || ""),
     cwd: String(s.cwd || ""),
+    owner: String(s.owner || ""),
+    transport: String(s.transport || ""),
     exitCode: s.exit_code == null ? null : Number(s.exit_code),
     createdAt: Number(s.created_at) || 0,
   };
@@ -212,10 +214,12 @@ function createTerminalClient({ fetchImpl = globalThis.fetch, base = DAEMON, tok
           label: String(s.name || s.title || HARNESS_LABELS[s.harness] || s.harness || "session").slice(0, 120),
           state: String(s.status || s.state || ""),
           cwd: String(s.cwd || ""),
+          owner: String(s.owner || ""),
+          transport: String(s.transport || ""),
           exitCode: s.exit_code == null ? null : Number(s.exit_code),
           // The /sessions/unified wire row (contract v1, adk daemon `_unified_row`)
           // carries last_activity_at and NEVER created_at: keying this on created_at
-          // left every daemon row at 0 and the picker in directory order.
+          // left every daemon row at 0 and the picker unordered.
           lastActivityAt: Number(s.last_activity_at) || 0,
         });
       }

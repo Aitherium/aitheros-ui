@@ -196,3 +196,28 @@ test("create node: the target rides to the daemon, a bad one never leaves the de
   await c.create({ harness: "terminal" });
   assert.equal("target" in calls[calls.length - 2].body, false);
 });
+
+test("tabRow preserves owner and transport; autostart never hijacks background awrise/http-stream wakes", async () => {
+  const { impl } = fakeFetch({ "GET /sessions": { body: { sessions: [
+    { id: "wake1", harness: "awdk", transport: "http-stream", state: "idle", title: "fix wake: worldmodel-dream-sync", owner: "awrise" },
+    { id: "wake2", harness: "awdk", transport: "http-stream", state: "idle", title: "[awrise:foo] run", owner: "" },
+    { id: "sh1", harness: "terminal", transport: "pty", state: "idle", title: "Shell", owner: "" },
+  ] } } });
+  const c = createTerminalClient({ fetchImpl: impl, base: "http://d", token: "t" });
+  const r = await c.list();
+  assert.equal(r.ok, true);
+  assert.equal(r.sessions[0].owner, "awrise");
+  assert.equal(r.sessions[0].transport, "http-stream");
+
+  const model = dockModel();
+  assert.equal(model.isNonPtySession(r.sessions[0]), true);
+  assert.equal(model.isBackgroundSession(r.sessions[0]), true);
+  assert.equal(model.isBackgroundSession(r.sessions[1]), true);
+  assert.equal(model.isNonPtySession(r.sessions[2]), false);
+  assert.equal(model.isBackgroundSession(r.sessions[2]), false);
+
+  // When only background/non-PTY sessions exist, autostart returns null so AitherShell spawns a fresh shell.
+  assert.equal(model.pickAutostartSession(r.sessions.slice(0, 2)), null);
+  // When an interactive PTY shell exists alongside background wakes, autostart picks the PTY shell.
+  assert.equal(model.pickAutostartSession(r.sessions).id, "sh1");
+});
