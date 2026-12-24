@@ -1010,25 +1010,45 @@ def read_aither_auth_token() -> Tuple[Optional[str], Optional[str]]:
         val = data.get(k)
         if isinstance(val, str) and val.strip():
             return val.strip(), None
+    profs = data.get("profiles")
+    if isinstance(profs, dict):
+        active = str(data.get("active_profile") or "").strip()
+        cand_keys: List[str] = []
+        for k in (active, "idp.aitherium.com"):
+            if k and k not in cand_keys:
+                cand_keys.append(k)
+        for k in profs.keys():
+            if k != "local" and k not in cand_keys:
+                cand_keys.append(k)
+        for pk in cand_keys:
+            prof = profs.get(pk)
+            if not isinstance(prof, dict):
+                continue
+            if str(prof.get("endpoint") or "").strip().lower() == "local":
+                continue
+            for tk in ("access_token", "token", "bearer", "id_token"):
+                val = prof.get(tk)
+                if isinstance(val, str) and val.strip():
+                    return val.strip(), None
     return None, None
 
 
 def _mesh_ssl_context(origin: str) -> Optional[ssl.SSLContext]:
     if not origin.startswith("https://"):
         return None
-    for ca in (
-        Path("/etc/aither/tls/ca-chain.pem"),
-        Path.home() / ".aither" / "tls" / "ca-chain.pem",
-        Path("/var/mnt/c/AitherOS-Fresh/AitherOS/Library/Data/tls/ca-chain.pem"),
-    ):
-        if ca.is_file():
-            try:
-                return ssl.create_default_context(cafile=str(ca))
-            except Exception:
-                pass
-    # Private WireGuard mesh IPs (100.64.x.x) or loopback with self-signed internal CA
     host = urllib.parse.urlsplit(origin).hostname or ""
     if host.startswith("100.64.") or host in ("127.0.0.1", "localhost"):
+        for ca in (
+            Path("/etc/aither/tls/ca-chain.pem"),
+            Path.home() / ".aither" / "tls" / "ca-chain.pem",
+            Path("/var/mnt/c/AitherOS-Fresh/AitherOS/Library/Data/tls/ca-chain.pem"),
+        ):
+            if ca.is_file():
+                try:
+                    return ssl.create_default_context(cafile=str(ca))
+                except Exception:
+                    pass
+        # Private WireGuard mesh IPs (100.64.x.x) or loopback with self-signed internal CA
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
@@ -1064,7 +1084,10 @@ def _mesh_http_json(
     bearer, internal_key = read_aither_auth_token()
     if not bearer and not internal_key:
         return None, None, "not_signed_in"
-    headers = {"Accept": "application/json"}
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": "awnix-clipboard/1.0",
+    }
     if bearer:
         headers["Authorization"] = f"Bearer {bearer}"
     if internal_key:
@@ -1078,6 +1101,7 @@ def _mesh_http_json(
         body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
     last_err = "no_endpoints"
+    fallback_http: Optional[Tuple[int, Dict[str, Any], str]] = None
     for origin, prefix in _mesh_endpoints(cfg):
         url = f"{origin}{prefix}{rel_path}"
         req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
@@ -1093,11 +1117,20 @@ def _mesh_http_json(
                 parsed = json.loads(err_body)
             except Exception:
                 parsed = {"error": err_body[:200] or f"HTTP {exc.code}"}
-            if exc.code in (400, 401, 403, 404, 413, 422):
-                return int(exc.code), parsed if isinstance(parsed, dict) else {"error": str(exc.code)}, origin
+            parsed_dict = parsed if isinstance(parsed, dict) else {"error": str(exc.code)}
+            if exc.code in (400, 413, 422):
+                return int(exc.code), parsed_dict, origin
+            if exc.code in (401, 403, 404):
+                # Allow fallback from direct mesh Strata (which requires internal key or
+                # endpoint token) to public Veil /api/clipboard/* (which accepts user Bearer).
+                fallback_http = (int(exc.code), parsed_dict, origin)
+                last_err = f"http_{exc.code}"
+                continue
             last_err = f"http_{exc.code}"
         except Exception as exc:
             last_err = f"{type(exc).__name__}:{exc}"
+    if fallback_http is not None:
+        return fallback_http
     return None, None, last_err
 
 
