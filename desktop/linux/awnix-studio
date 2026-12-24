@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""awnix-studio — Native local-first launcher for Aither Studio (Iris x Eusyra).
+
+Resolves the cross-device Aither Studio URL with ~/.aither/auth.json awareness
+(never bare 127.0.0.1 on Onyx Zero / fleet laptops):
+  - Signed-in Aitherium / AitherMesh sessions (~/.aither/auth.json) ->
+      https://iris.aitherium.com/studio?mode=media
+    (passed through awnix-open-app -> awnix_sso.py / adk awconnect handoff-url)
+  - Unauthenticated / external Creator License sessions ->
+      https://iris.a30.run
+  - Optional overrides: AITHER_STUDIO_URL env var, --aitherium, --public/--a30, --url
+
+100% portable Path.home() paths (zero hardcoded usernames), Python 3 stdlib only.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+from typing import Any, Dict, List, Optional, Sequence
+import urllib.parse
+
+PRIMARY_STUDIO_URL = "https://iris.aitherium.com/studio?mode=media"
+PUBLIC_STUDIO_URL = "https://iris.a30.run"
+APP_HINT = "aither-studio"
+APP_CLASS = "awnix-app-aither-studio"
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+
+
+def _load_sso_module() -> Any:
+    for cand in (str(_SCRIPT_DIR), str(Path.home() / ".local" / "bin")):
+        if cand and cand not in sys.path:
+            sys.path.insert(0, cand)
+    try:
+        import awnix_sso as _sso  # type: ignore[import-not-found]
+        return _sso
+    except Exception:
+        return None
+
+
+def has_aitherium_auth(home: Optional[Path] = None) -> bool:
+    """Return True when ~/.aither/auth.json holds a usable non-local Aitherium token."""
+    h = home or Path.home()
+    auth_path = h / ".aither" / "auth.json"
+    if not auth_path.is_file():
+        return False
+
+    sso = _load_sso_module()
+    if sso is not None and hasattr(sso, "read_auth_store_tokens"):
+        try:
+            tokens = sso.read_auth_store_tokens(auth_path=auth_path)
+            if tokens:
+                return True
+        except Exception:
+            pass
+
+    try:
+        data = json.loads(auth_path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return False
+    if not isinstance(data, dict):
+        return False
+
+    profs = data.get("profiles")
+    if isinstance(profs, dict):
+        for pname, pv in profs.items():
+            if str(pname or "").strip().lower() == "local":
+                continue
+            if not isinstance(pv, dict):
+                continue
+            tok = str(pv.get("access_token") or pv.get("token") or "").strip()
+            if not tok:
+                continue
+            ep = str(pv.get("endpoint") or pv.get("issuer") or pv.get("base_url") or "").strip().lower()
+            if ep and ("127.0.0.1" in ep or "localhost" in ep):
+                continue
+            return True
+
+    top_tok = str(data.get("access_token") or data.get("token") or "").strip()
+    return bool(top_tok)
+
+
+def _merge_uri_arg(base_url: str, raw_arg: str) -> str:
+    arg = str(raw_arg or "").strip()
+    if not arg:
+        return base_url
+    low = arg.lower()
+    if low.startswith("https://") or low.startswith("http://"):
+        parsed = urllib.parse.urlsplit(arg)
+        host = (parsed.hostname or "").lower()
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            return arg
+        return base_url
+    if low.startswith("aither-studio://"):
+        parsed = urllib.parse.urlsplit(arg)
+        tab = (parsed.netloc or parsed.path or "").strip("/")
+        qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+        if tab and "tab" not in qs:
+            qs["tab"] = [tab]
+        b = urllib.parse.urlsplit(base_url)
+        b_qs = urllib.parse.parse_qs(b.query, keep_blank_values=False)
+        b_qs.update(qs)
+        return urllib.parse.urlunsplit((b.scheme, b.netloc, b.path, urllib.parse.urlencode(b_qs, doseq=True), b.fragment))
+    if arg.startswith("?") or arg.startswith("&"):
+        b = urllib.parse.urlsplit(base_url)
+        b_qs = urllib.parse.parse_qs(b.query, keep_blank_values=False)
+        extra = urllib.parse.parse_qs(arg.lstrip("?&"), keep_blank_values=False)
+        b_qs.update(extra)
+        return urllib.parse.urlunsplit((b.scheme, b.netloc, b.path, urllib.parse.urlencode(b_qs, doseq=True), b.fragment))
+    if arg.startswith("#"):
+        b = urllib.parse.urlsplit(base_url)
+        return urllib.parse.urlunsplit((b.scheme, b.netloc, b.path, b.query, arg.lstrip("#")))
+    return base_url
+
+
+def resolve_studio_url(
+    *,
+    home: Optional[Path] = None,
+    raw_arg: str = "",
+    force_public: bool = False,
+    force_aitherium: bool = False,
+    override_url: str = "",
+    env: Optional[Dict[str, str]] = None,
+) -> str:
+    """Resolve the cross-device Aither Studio URL (never bare 127.0.0.1)."""
+    env_map = env if env is not None else os.environ
+    explicit = str(override_url or "").strip() or str(env_map.get("AITHER_STUDIO_URL") or "").strip()
+    if explicit and (explicit.startswith("https://") or explicit.startswith("http://")):
+        base = explicit
+    elif force_public:
+        base = PUBLIC_STUDIO_URL
+    elif force_aitherium:
+        base = PRIMARY_STUDIO_URL
+    else:
+        base = PRIMARY_STUDIO_URL if has_aitherium_auth(home=home) else PUBLIC_STUDIO_URL
+    return _merge_uri_arg(base, raw_arg)
+
+
+def _find_open_app(home: Optional[Path] = None) -> str:
+    h = home or Path.home()
+    for cand in (
+        h / ".local" / "bin" / "awnix-open-app",
+        _SCRIPT_DIR / "awnix-open-app",
+    ):
+        if cand.is_file():
+            return str(cand)
+    return shutil.which("awnix-open-app") or ""
+
+
+def build_launch_argv(url: str, *, home: Optional[Path] = None) -> List[str]:
+    open_app = _find_open_app(home=home)
+    if open_app:
+        return [open_app, url, APP_HINT]
+    browser = shutil.which("chromium-browser") or shutil.which("chromium") or "chromium-browser"
+    return [
+        browser,
+        "--ozone-platform=wayland",
+        "--disable-pinch",
+        f"--class={APP_CLASS}",
+        f"--app={url}",
+    ]
+
+
+def _run_self_test() -> int:
+    with tempfile.TemporaryDirectory(prefix="awnix-studio-selftest-") as td:
+        h_anon = Path(td) / "anon"
+        h_anon.mkdir(parents=True)
+        u_anon = resolve_studio_url(home=h_anon, env={})
+        assert u_anon == PUBLIC_STUDIO_URL, f"expected {PUBLIC_STUDIO_URL}, got {u_anon}"
+        assert "127.0.0.1" not in u_anon
+
+        h_auth = Path(td) / "auth"
+        (h_auth / ".aither").mkdir(parents=True)
+        (h_auth / ".aither" / "auth.json").write_text(
+            json.dumps({
+                "active_profile": "portal",
+                "profiles": {
+                    "portal": {
+                        "token": "tok_selftest_valid",
+                        "endpoint": "https://idp.aitherium.com",
+                        "tenant_id": "tnt_aitherium",
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+        u_auth = resolve_studio_url(home=h_auth, env={})
+        assert u_auth == PRIMARY_STUDIO_URL, f"expected {PRIMARY_STUDIO_URL}, got {u_auth}"
+        assert "127.0.0.1" not in u_auth
+
+        u_tab = resolve_studio_url(home=h_auth, raw_arg="aither-studio://film?project=demo", env={})
+        assert "iris.aitherium.com/studio" in u_tab and "mode=media" in u_tab and "tab=film" in u_tab
+
+        argv = build_launch_argv(u_auth, home=h_auth)
+        assert argv and u_auth in argv
+    print("PASS: awnix-studio self-test")
+    return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="Launch Aither Studio (Iris x Eusyra)")
+    ap.add_argument("target", nargs="?", default="", help="Optional URL, query, or aither-studio:// URI")
+    ap.add_argument("--url", default="", help="Explicit Studio URL override")
+    ap.add_argument("--public", "--a30", dest="public", action="store_true", help="Open public creator URL (https://iris.a30.run)")
+    ap.add_argument("--aitherium", action="store_true", help="Force Aitherium Studio URL (https://iris.aitherium.com/studio?mode=media)")
+    ap.add_argument("--print-url", action="store_true", help="Print resolved Studio URL and exit")
+    ap.add_argument("--dry-run", action="store_true", help="Print JSON launch plan and exit")
+    ap.add_argument("--self-test", action="store_true", help="Run built-in self-test and exit")
+    args = ap.parse_args(argv)
+
+    if args.self_test:
+        return _run_self_test()
+
+    url = resolve_studio_url(
+        raw_arg=args.target,
+        force_public=args.public,
+        force_aitherium=args.aitherium,
+        override_url=args.url,
+    )
+    if args.print_url:
+        print(url)
+        return 0
+
+    cmd = build_launch_argv(url)
+    if args.dry_run:
+        print(json.dumps({
+            "ok": True,
+            "app": APP_HINT,
+            "url": url,
+            "authenticated": has_aitherium_auth(),
+            "cmd": cmd,
+        }, indent=2))
+        return 0
+
+    try:
+        os.execvp(cmd[0], cmd)
+    except OSError:
+        res = subprocess.run(cmd, check=False)
+        return int(res.returncode)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
