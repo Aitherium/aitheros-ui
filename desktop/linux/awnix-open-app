@@ -140,6 +140,27 @@ case "$URL" in
         RAW_URL="$URL"
         HINT="${HINT:-aither-aac}"
         ;;
+    awxr-studio|awxr|awxr-studio://*)
+        XR_PORT="${AWNIX_XR_PORT:-9455}"
+        if ! curl -sf --max-time 0.6 "http://127.0.0.1:${XR_PORT}/health" >/dev/null 2>&1; then
+            if command -v systemctl >/dev/null 2>&1; then
+                systemctl --user start awnix-xr.service >/dev/null 2>&1 || true
+            fi
+            for _ in 1 2 3 4 5 6 7 8 9 10; do
+                curl -sf --max-time 0.3 "http://127.0.0.1:${XR_PORT}/health" >/dev/null 2>&1 && break
+                sleep 0.15
+            done
+        fi
+        case "$URL" in
+            awxr-studio://cam)       URL="http://127.0.0.1:${XR_PORT}/?tab=cam" ;;
+            awxr-studio://calibrate) URL="http://127.0.0.1:${XR_PORT}/?tab=calibrate" ;;
+            awxr-studio://guide)     URL="http://127.0.0.1:${XR_PORT}/?tab=guide" ;;
+            awxr-studio://live)      URL="http://127.0.0.1:${XR_PORT}/?tab=live" ;;
+            *)                       URL="http://127.0.0.1:${XR_PORT}/?tab=array" ;;
+        esac
+        RAW_URL="$URL"
+        HINT="${HINT:-awxr-studio}"
+        ;;
 esac
 
 SLUG=$(printf '%s' "$RAW_URL" | sed -E 's|^https?://||; s|[^a-zA-Z0-9]+|-|g; s|^-+||; s|-+$||' | cut -c1-40)

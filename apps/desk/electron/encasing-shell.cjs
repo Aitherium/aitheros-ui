@@ -860,7 +860,7 @@ function createEncasingShell({
   });
   const notesPath = path.join(os.homedir(), ".aither", "notes.md");
   const rolodexPath = path.join(os.homedir(), ".aither", "rolodex.json");
-  const ROLODEX_SCHEMA_VERSION = 12;
+  const ROLODEX_SCHEMA_VERSION = 13;
   const DEFAULT_DESK_ROLODEX = [
     { id: "darkmatters", title: "Dark Matters", subtitle: "The Lattice Realm — private RPG & 3D world (local :8799 or fleet)", kind: "app", target: "darkmatters", deck: "Play", favorite: true, openMode: "window", adminOnly: true, order: 0 },
     { id: "saga-studio", title: "Saga + World Studio", subtitle: "Worlds, Play, DarkMatter × Iris × Genie 4", kind: "app", target: "saga", deck: "Play", favorite: true, openMode: "window", order: 1 },
@@ -897,6 +897,7 @@ function createEncasingShell({
     { id: "wallets", title: "Agent Wallets", subtitle: "Per-agent budgets, kill-switch, approvals, Plutus P&L & SaaS revenue", kind: "app", target: "wallets", deck: "Ops", favorite: true, openMode: "window", adminOnly: true, order: 32 },
     { id: "aither-studio", title: "Aither Studio", subtitle: "Iris × Eusyra — Image, Video, Film, Audio & Creator Studio (iris.aitherium.com / iris.a30.run)", kind: "app", target: "aither-studio", deck: "Create", favorite: true, openMode: "window", order: 33 },
     { id: "aither-aac", title: "AitherAAC Voice Board", subtitle: "Free offline-first AAC voice board — touch, tremor hold, 1/2-switch scan & hands-free eye/head/mouth (:9470)", kind: "app", target: "aither-aac", deck: "Create", favorite: true, openMode: "window", order: 34 },
+    { id: "awxr-studio", title: "AWXR 360° Studio", subtitle: "360° Camera Array, Hand Gestures, Jutsus & Mocap Studio (:9455)", kind: "app", target: "awxr-studio", deck: "Create", favorite: true, openMode: "window", order: 35 },
   ];
 
   function migrateRolodexList(raw, ver = 1) {
@@ -2472,7 +2473,7 @@ function createEncasingShell({
           resolve(res.statusCode === 200);
         });
         req.on("error", () => resolve(false));
-        req.on("timeout", () => { try { req.destroy(); } catch {} resolve(false); });
+        req.on("timeout", () => { try { req.destroy(); } catch { /* ignore */ } resolve(false); });
       } catch {
         resolve(false);
       }
@@ -3199,6 +3200,7 @@ function createEncasingShell({
       if (t === "wallets" || t === "agent-wallets") { dispatchAction("app.wallets"); return; }
       if (t === "aither-studio") { dispatchAction("app.aither-studio"); return; }
       if (t === "aither-aac" || t === "aac") { dispatchAction("app.aither-aac"); return; }
+      if (t === "awxr-studio" || t === "awxr" || t === "360-studio") { dispatchAction("app.awxr-studio"); return; }
       openLocalMissionControl(`/?app=${encodeURIComponent(t)}`, new RegExp(t, "i"), { width: 1320, height: 860, standalone: true });
       return;
     }
@@ -3234,6 +3236,17 @@ function createEncasingShell({
     }
     if (cmd === "app.aither-aac" || cmd === "app.aac") {
       openLocalAac("/");
+      return;
+    }
+    if (cmd === "app.awxr-studio" || cmd === "app.awxr") {
+      const xrPort = Number(process.env.AWNIX_XR_PORT || 9455) || 9455;
+      openStandaloneApp(`http://127.0.0.1:${xrPort}/?tab=array`, /awxr|127\.0\.0\.1:9455/i, {
+        width: 1380,
+        height: 880,
+        title: "AWXR 360° Studio",
+        key: "awxr-studio",
+        standalone: true,
+      });
       return;
     }
     if (cmd === "app.obsidian") { openExternalUrl("obsidian://open?path=E%3A%5CAither-Media%5Cgarg-company-brain%5Cobsidian-vault"); return; }

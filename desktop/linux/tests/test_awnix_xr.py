@@ -259,3 +259,33 @@ def test_awnix_xr_self_test_cli():
     data = json.loads(proc.stdout)
     assert data["self_test"] == "PASS"
     assert data["runes_loaded"] >= 8
+
+
+def test_awxr_studio_native_app_launcher_and_rolodex():
+    desktop_path = LINUX_DIR / "awxr-studio.desktop"
+    raw = desktop_path.read_bytes()
+    assert b"\r\n" not in raw
+    txt = raw.decode("utf-8")
+    assert "Name=AWXR 360° Studio" in txt
+    assert "Exec=awnix-open-app awxr-studio" in txt
+    assert "StartupWMClass=awnix-app-awxr-studio" in txt
+
+    open_app = (LINUX_DIR / "awnix-open-app").read_text(encoding="utf-8")
+    assert "awxr-studio|awxr|awxr-studio://*" in open_app
+
+    pal = (LINUX_DIR / "awnix-palette").read_text(encoding="utf-8")
+    assert "ctrl-awxr-studio" in pal
+    assert '"id": "awxr-studio"' in pal
+
+    shell_mode = (LINUX_DIR / "awnix-shell-mode").read_text(encoding="utf-8")
+    assert "AWXR 360° Studio" in shell_mode
+
+    repo_root = LINUX_DIR.parent.parent
+    for rel in (
+        "apps/desk/electron/encasing-shell-launcher.html",
+        "apps/desk/vendor/awkit-shell/surfaces/encasing-shell-launcher.html",
+        "desktop/windows/encasing-shell-launcher.html",
+        "packages/awkit-shell/surfaces/encasing-shell-launcher.html",
+    ):
+        assert 'cmd: "app.awxr-studio"' in (repo_root / rel).read_text(encoding="utf-8"), rel
+
