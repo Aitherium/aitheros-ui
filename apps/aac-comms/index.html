@@ -1,0 +1,1057 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="calm-dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no" />
+  <meta name="theme-color" content="#0b1220" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="description" content="Free, offline-first, privacy-first AAC communication board for nonverbal children." />
+  <title>AitherAAC — Free Open AAC Voice</title>
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+  <link rel="apple-touch-icon" href="./icon.svg" />
+  <style>
+    :root {
+      --bg: #0b1220;
+      --surface: #111c30;
+      --surface-2: #182742;
+      --border: #25385c;
+      --text: #f8fafc;
+      --text-muted: #94a3b8;
+      --shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+      --focus-ring: #38bdf8;
+      --scan-row-ring: #fde047;
+      --scan-cell-ring: #22d3ee;
+      --dwell-color: #38bdf8;
+      --speak-bg: #10b981;
+      --speak-text: #042f2e;
+      --radius-tile: 16px;
+      --radius-pill: 12px;
+      --tile-border-w: 2.5px;
+
+      /* Fitzgerald Key — Calm Dark */
+      --fk-pronoun-bg: #2a2410;
+      --fk-pronoun-border: #eab308;
+      --fk-pronoun-chip: #423714;
+      --fk-verb-bg: #0f291e;
+      --fk-verb-border: #22c55e;
+      --fk-verb-chip: #143b2a;
+      --fk-descriptor-bg: #11223d;
+      --fk-descriptor-border: #3b82f6;
+      --fk-descriptor-chip: #1a345c;
+      --fk-noun-bg: #311e10;
+      --fk-noun-border: #f97316;
+      --fk-noun-chip: #4a2c16;
+      --fk-category-bg: #331d14;
+      --fk-category-border: #fb923c;
+      --fk-category-chip: #4d2a1b;
+      --fk-social-bg: #311528;
+      --fk-social-border: #ec4899;
+      --fk-social-chip: #4a1e3c;
+      --fk-urgent-bg: #3f1318;
+      --fk-urgent-border: #ef4444;
+      --fk-urgent-chip: #5e1921;
+    }
+
+    html[data-theme="soft-pastel"] {
+      --bg: #f8f5ef;
+      --surface: #ffffff;
+      --surface-2: #f1ece3;
+      --border: #d9d0c1;
+      --text: #1e293b;
+      --text-muted: #5b6778;
+      --shadow: 0 4px 12px rgba(30, 41, 59, 0.08);
+      --focus-ring: #0284c7;
+      --scan-row-ring: #d97706;
+      --scan-cell-ring: #0284c7;
+      --dwell-color: #0284c7;
+      --speak-bg: #16a34a;
+      --speak-text: #ffffff;
+
+      --fk-pronoun-bg: #fef9c3;
+      --fk-pronoun-border: #ca8a04;
+      --fk-pronoun-chip: #fef08a;
+      --fk-verb-bg: #dcfce7;
+      --fk-verb-border: #16a34a;
+      --fk-verb-chip: #bbf7d0;
+      --fk-descriptor-bg: #dbeafe;
+      --fk-descriptor-border: #2563eb;
+      --fk-descriptor-chip: #bfdbfe;
+      --fk-noun-bg: #ffedd5;
+      --fk-noun-border: #ea580c;
+      --fk-noun-chip: #fed7aa;
+      --fk-category-bg: #fde68a;
+      --fk-category-border: #d97706;
+      --fk-category-chip: #fcd34d;
+      --fk-social-bg: #fce7f3;
+      --fk-social-border: #db2777;
+      --fk-social-chip: #fbcfe8;
+      --fk-urgent-bg: #fee2e2;
+      --fk-urgent-border: #dc2626;
+      --fk-urgent-chip: #fecaca;
+    }
+
+    html[data-theme="cvi-high-contrast"] {
+      --bg: #000000;
+      --surface: #0a0a0a;
+      --surface-2: #141414;
+      --border: #ffe600;
+      --text: #ffe600;
+      --text-muted: #fff59d;
+      --shadow: none;
+      --focus-ring: #00ffff;
+      --scan-row-ring: #00ffff;
+      --scan-cell-ring: #ff00ff;
+      --dwell-color: #ffe600;
+      --speak-bg: #ffe600;
+      --speak-text: #000000;
+      --tile-border-w: 4px;
+
+      --fk-pronoun-bg: #000000;
+      --fk-pronoun-border: #ffe600;
+      --fk-pronoun-chip: #262200;
+      --fk-verb-bg: #000000;
+      --fk-verb-border: #00ff66;
+      --fk-verb-chip: #002910;
+      --fk-descriptor-bg: #000000;
+      --fk-descriptor-border: #00d9ff;
+      --fk-descriptor-chip: #002229;
+      --fk-noun-bg: #000000;
+      --fk-noun-border: #ff9900;
+      --fk-noun-chip: #2b1a00;
+      --fk-category-bg: #140c00;
+      --fk-category-border: #ffaa00;
+      --fk-category-chip: #2e1d00;
+      --fk-social-bg: #000000;
+      --fk-social-border: #ff4fd8;
+      --fk-social-chip: #2b0022;
+      --fk-urgent-bg: #240000;
+      --fk-urgent-border: #ff2e2e;
+      --fk-urgent-chip: #420000;
+    }
+
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--text);
+      font-family: "Atkinson Hyperlegible", "Nunito", "Segoe UI", system-ui, -apple-system, sans-serif;
+    }
+
+    .aac-shell {
+      display: flex;
+      flex-direction: column;
+      height: 100dvh;
+      width: 100%;
+      padding:
+        max(8px, env(safe-area-inset-top))
+        max(10px, env(safe-area-inset-right))
+        max(8px, env(safe-area-inset-bottom))
+        max(10px, env(safe-area-inset-left));
+      gap: 8px;
+    }
+
+    /* 1. Urgent Safety Strip + Top Utility */
+    .top-bar {
+      display: flex;
+      align-items: stretch;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .urgent-strip {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 6px;
+      flex: 1;
+      min-width: 0;
+    }
+
+    .urgent-btn {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      padding: 6px 4px;
+      border-radius: var(--radius-pill);
+      border: var(--tile-border-w) solid var(--fk-urgent-border);
+      background: var(--fk-urgent-bg);
+      color: var(--text);
+      font-weight: 800;
+      font-size: clamp(10px, 1.45vw, 14px);
+      letter-spacing: 0.02em;
+      white-space: nowrap;
+      cursor: pointer;
+      min-height: 44px;
+      transition: transform 90ms ease, filter 120ms ease;
+      overflow: hidden;
+    }
+
+    .urgent-btn:active,
+    .urgent-btn.is-fired {
+      transform: scale(0.96);
+      filter: brightness(1.22);
+    }
+
+    .top-controls {
+      display: flex;
+      align-items: stretch;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .pause-rest-btn {
+      position: relative;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      padding: 6px 10px;
+      border-radius: var(--radius-pill);
+      border: 3px solid var(--focus-ring);
+      background: var(--surface-2);
+      color: var(--text);
+      font-weight: 800;
+      font-size: 12px;
+      white-space: nowrap;
+      cursor: pointer;
+      min-height: 44px;
+      min-width: 96px;
+      overflow: hidden;
+    }
+
+    .pause-rest-btn.visible {
+      display: flex;
+    }
+
+    .pause-rest-btn.is-paused {
+      border-color: #f59e0b;
+      background: #451a03;
+      color: #fde68a;
+      box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.45);
+    }
+
+    .caregiver-btn {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: var(--radius-pill);
+      border: 2px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-weight: 700;
+      font-size: 13px;
+      cursor: pointer;
+      min-height: 44px;
+      overflow: hidden;
+    }
+
+    .caregiver-btn .hold-fill {
+      position: absolute;
+      inset: 0;
+      width: 0%;
+      background: rgba(56, 189, 248, 0.35);
+      pointer-events: none;
+      transition: width 40ms linear;
+    }
+
+    /* 2. Sentence Strip + Mode Toolbar */
+    .sentence-bar {
+      display: flex;
+      align-items: stretch;
+      gap: 8px;
+      background: var(--surface);
+      border: 2px solid var(--border);
+      border-radius: var(--radius-tile);
+      padding: 8px;
+      flex-shrink: 0;
+      min-height: 68px;
+      box-shadow: var(--shadow);
+    }
+
+    .sentence-tokens {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      overflow-x: auto;
+      overflow-y: hidden;
+      min-width: 0;
+      padding: 2px 4px;
+      scrollbar-width: thin;
+    }
+
+    .sentence-placeholder {
+      color: var(--text-muted);
+      font-size: clamp(14px, 2vw, 18px);
+      font-weight: 600;
+      padding-left: 6px;
+    }
+
+    .sentence-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: 12px;
+      border: 2px solid var(--chip-border, var(--border));
+      background: var(--chip-bg, var(--surface-2));
+      color: var(--text);
+      font-weight: 800;
+      font-size: clamp(14px, 2.2vw, 19px);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .sentence-chip img {
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
+      object-fit: cover;
+    }
+
+    .sentence-actions {
+      display: flex;
+      align-items: stretch;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .action-btn {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      border-radius: var(--radius-pill);
+      border: 2px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      font-weight: 800;
+      font-size: clamp(13px, 1.9vw, 16px);
+      padding: 0 14px;
+      min-height: 48px;
+      cursor: pointer;
+      transition: transform 90ms ease;
+    }
+
+    .action-btn:active {
+      transform: scale(0.96);
+    }
+
+    .action-btn.speak-btn {
+      background: var(--speak-bg);
+      color: var(--speak-text);
+      border-color: transparent;
+      padding: 0 18px;
+      font-size: clamp(14px, 2.1vw, 18px);
+    }
+
+    /* Quick Access / Status Ribbon */
+    .ribbon {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      flex-shrink: 0;
+      font-size: 12px;
+    }
+
+    .ribbon-group {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
+    }
+
+    .pill-btn {
+      border: 1.5px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      border-radius: 999px;
+      padding: 5px 10px;
+      font-weight: 700;
+      font-size: 12px;
+      cursor: pointer;
+    }
+
+    .pill-btn.active {
+      background: var(--focus-ring);
+      color: #031525;
+      border-color: var(--focus-ring);
+    }
+
+    .status-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--surface-2);
+      border: 1.5px solid var(--border);
+      color: var(--text);
+      font-weight: 700;
+      font-size: 12px;
+    }
+
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #22c55e;
+    }
+
+    .status-dot.paused {
+      background: #f59e0b;
+    }
+
+    /* 3. Main Motor-Planning Tile Grid */
+    .board-stage {
+      position: relative;
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .aac-grid {
+      flex: 1;
+      min-height: 0;
+      display: grid;
+      grid-template-columns: repeat(var(--cols, 6), minmax(0, 1fr));
+      grid-template-rows: repeat(var(--rows, 4), minmax(0, 1fr));
+      gap: clamp(6px, 1.1vw, 12px);
+    }
+
+    .aac-tile {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      padding: 6px;
+      border-radius: var(--radius-tile);
+      border: var(--tile-border-w) solid var(--tile-border, var(--border));
+      background: var(--tile-bg, var(--surface));
+      color: var(--text);
+      cursor: pointer;
+      box-shadow: var(--shadow);
+      overflow: hidden;
+      transition: transform 90ms ease, box-shadow 120ms ease, filter 120ms ease;
+      min-width: 0;
+      min-height: 0;
+      touch-action: manipulation;
+    }
+
+    .aac-tile:active,
+    .aac-tile.is-fired {
+      transform: scale(0.95);
+      filter: brightness(1.18);
+    }
+
+    .aac-tile.is-masked {
+      visibility: hidden;
+      pointer-events: none;
+    }
+
+    .aac-tile.is-empty {
+      background: transparent;
+      border: 2px dashed rgba(148, 163, 184, 0.16);
+      box-shadow: none;
+      pointer-events: none;
+    }
+
+    .aac-tile[data-role="pronoun"] { --tile-bg: var(--fk-pronoun-bg); --tile-border: var(--fk-pronoun-border); }
+    .aac-tile[data-role="verb"] { --tile-bg: var(--fk-verb-bg); --tile-border: var(--fk-verb-border); }
+    .aac-tile[data-role="descriptor"] { --tile-bg: var(--fk-descriptor-bg); --tile-border: var(--fk-descriptor-border); }
+    .aac-tile[data-role="noun"] { --tile-bg: var(--fk-noun-bg); --tile-border: var(--fk-noun-border); }
+    .aac-tile[data-role="category"] { --tile-bg: var(--fk-category-bg); --tile-border: var(--fk-category-border); }
+    .aac-tile[data-role="social"] { --tile-bg: var(--fk-social-bg); --tile-border: var(--fk-social-border); }
+    .aac-tile[data-role="urgent"] { --tile-bg: var(--fk-urgent-bg); --tile-border: var(--fk-urgent-border); }
+
+    /* Motor-planning pinned core indicator */
+    .core-pin {
+      position: absolute;
+      top: 6px;
+      left: 7px;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--tile-border);
+      opacity: 0.85;
+    }
+
+    .folder-tab {
+      position: absolute;
+      top: 5px;
+      right: 7px;
+      font-size: 11px;
+      font-weight: 800;
+      opacity: 0.85;
+    }
+
+    .audio-badge {
+      position: absolute;
+      bottom: 5px;
+      right: 7px;
+      font-size: 11px;
+      opacity: 0.85;
+    }
+
+    .tile-emoji {
+      font-size: clamp(22px, 4.4vw, 44px);
+      line-height: 1.05;
+      pointer-events: none;
+    }
+
+    .aac-grid[data-grid="2x2"] .tile-emoji {
+      font-size: clamp(44px, 9vw, 84px);
+    }
+
+    .aac-grid[data-grid="3x3"] .tile-emoji {
+      font-size: clamp(34px, 6.5vw, 62px);
+    }
+
+    .tile-photo {
+      width: min(64%, 92px);
+      height: min(56%, 76px);
+      object-fit: cover;
+      border-radius: 10px;
+      border: 2px solid rgba(255, 255, 255, 0.25);
+      pointer-events: none;
+    }
+
+    .tile-label {
+      font-weight: 800;
+      font-size: clamp(12px, 1.9vw, 19px);
+      text-align: center;
+      line-height: 1.15;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      padding: 0 4px;
+      pointer-events: none;
+    }
+
+    .aac-grid[data-grid="2x2"] .tile-label {
+      font-size: clamp(22px, 3.6vw, 34px);
+    }
+
+    .aac-grid[data-grid="3x3"] .tile-label {
+      font-size: clamp(18px, 2.8vw, 26px);
+    }
+
+    html[data-theme="cvi-high-contrast"] .tile-label {
+      font-size: clamp(15px, 2.3vw, 23px);
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+    }
+
+    /* Switch Scanning Highlights */
+    .aac-tile.scan-row {
+      box-shadow: 0 0 0 4px var(--scan-row-ring) inset, 0 0 16px rgba(253, 224, 71, 0.35);
+    }
+
+    .aac-tile.scan-cell {
+      box-shadow: 0 0 0 5px var(--scan-cell-ring) inset, 0 0 24px rgba(34, 211, 238, 0.65);
+      transform: scale(1.03);
+      z-index: 2;
+    }
+
+    /* Hold-to-Select & Eye Dwell Ring SVG */
+    .dwell-ring-svg {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 90ms ease;
+    }
+
+    .aac-tile.is-dwelling .dwell-ring-svg,
+    .urgent-btn.is-dwelling .dwell-ring-svg,
+    .pause-rest-btn.is-dwelling .dwell-ring-svg,
+    .aac-tile.is-holding .dwell-ring-svg {
+      opacity: 1;
+    }
+
+    .aac-tile.is-dwelling {
+      box-shadow: 0 0 0 4px var(--dwell-color), 0 0 28px rgba(255, 230, 0, 0.45);
+      z-index: 3;
+    }
+
+    /* Gaze Reticle Overlay */
+    .gaze-reticle {
+      position: fixed;
+      top: 0;
+      left: 0;
+      width: 56px;
+      height: 56px;
+      margin-left: -28px;
+      margin-top: -28px;
+      pointer-events: none;
+      z-index: 900;
+      display: none;
+      will-change: transform;
+    }
+
+    .gaze-reticle.visible {
+      display: block;
+    }
+
+    /* Speech Live Feedback Banner */
+    .speech-toast {
+      position: fixed;
+      bottom: max(18px, env(safe-area-inset-bottom));
+      left: 50%;
+      transform: translateX(-50%) translateY(20px);
+      background: var(--speak-bg);
+      color: var(--speak-text);
+      font-weight: 900;
+      font-size: clamp(16px, 2.5vw, 22px);
+      padding: 10px 22px;
+      border-radius: 999px;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 160ms ease, transform 160ms ease;
+      z-index: 950;
+      max-width: 90vw;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .speech-toast.show {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
+
+    /* Mini camera preview for Eye/Head mode */
+    .cam-preview {
+      position: fixed;
+      bottom: 12px;
+      right: 12px;
+      width: 112px;
+      height: 84px;
+      border-radius: 12px;
+      border: 2px solid var(--focus-ring);
+      object-fit: cover;
+      transform: scaleX(-1);
+      z-index: 800;
+      display: none;
+      background: #000;
+    }
+
+    .cam-preview.visible {
+      display: block;
+    }
+
+    /* Caregiver Modal & PIN Prompt */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(2, 6, 23, 0.78);
+      backdrop-filter: blur(6px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      z-index: 1000;
+    }
+
+    .modal-backdrop.open {
+      display: flex;
+    }
+
+    .modal-card {
+      width: min(820px, 100%);
+      max-height: 90dvh;
+      display: flex;
+      flex-direction: column;
+      background: var(--surface);
+      color: var(--text);
+      border: 2px solid var(--border);
+      border-radius: 20px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6);
+      overflow: hidden;
+    }
+
+    .modal-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 18px;
+      border-bottom: 1.5px solid var(--border);
+      background: var(--surface-2);
+    }
+
+    .modal-header h2 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 800;
+    }
+
+    .modal-tabs {
+      display: flex;
+      gap: 6px;
+      padding: 10px 16px;
+      border-bottom: 1.5px solid var(--border);
+      overflow-x: auto;
+      flex-shrink: 0;
+    }
+
+    .tab-btn {
+      border: 1.5px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      padding: 8px 14px;
+      border-radius: 10px;
+      font-weight: 700;
+      font-size: 13px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .tab-btn.active {
+      background: var(--focus-ring);
+      color: #041320;
+      border-color: var(--focus-ring);
+    }
+
+    .modal-body {
+      padding: 16px 18px;
+      overflow-y: auto;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+
+    .field-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 12px;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-size: 13px;
+      font-weight: 700;
+    }
+
+    .field input[type="text"],
+    .field input[type="password"],
+    .field input[type="url"],
+    .field select {
+      background: var(--bg);
+      color: var(--text);
+      border: 1.5px solid var(--border);
+      border-radius: 10px;
+      padding: 9px 11px;
+      font-size: 14px;
+      font-weight: 600;
+    }
+
+    .field input[type="range"] {
+      width: 100%;
+      accent-color: var(--focus-ring);
+    }
+
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .btn-primary {
+      background: var(--speak-bg);
+      color: var(--speak-text);
+      border: none;
+      border-radius: 10px;
+      padding: 9px 15px;
+      font-weight: 800;
+      font-size: 13px;
+      cursor: pointer;
+    }
+
+    .btn-secondary {
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1.5px solid var(--border);
+      border-radius: 10px;
+      padding: 9px 14px;
+      font-weight: 700;
+      font-size: 13px;
+      cursor: pointer;
+    }
+
+    .btn-danger {
+      background: #7f1d1d;
+      color: #fecaca;
+      border: 1.5px solid #ef4444;
+      border-radius: 10px;
+      padding: 9px 14px;
+      font-weight: 700;
+      font-size: 13px;
+      cursor: pointer;
+    }
+
+    .tile-manager-list {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+      gap: 8px;
+      max-height: 220px;
+      overflow-y: auto;
+      padding: 4px;
+      border: 1.5px solid var(--border);
+      border-radius: 12px;
+      background: var(--bg);
+    }
+
+    .tile-manager-item {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 7px 9px;
+      border-radius: 10px;
+      border: 1.5px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+      text-align: left;
+    }
+
+    .tile-manager-item.selected {
+      border-color: var(--focus-ring);
+      box-shadow: 0 0 0 2px var(--focus-ring);
+    }
+
+    .tile-manager-item.is-hidden {
+      opacity: 0.45;
+      text-decoration: line-through;
+    }
+
+    .qr-box {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      padding: 12px;
+      border-radius: 14px;
+      border: 1.5px solid var(--border);
+      background: var(--bg);
+      flex-wrap: wrap;
+    }
+
+    .qr-box img {
+      width: 128px;
+      height: 128px;
+      border-radius: 10px;
+      background: #ffffff;
+      padding: 6px;
+    }
+
+    .hint-text {
+      font-size: 12px;
+      color: var(--text-muted);
+      line-height: 1.45;
+      margin: 0;
+    }
+
+    @media (max-width: 640px) {
+      .aac-shell {
+        gap: 6px;
+        padding:
+          max(6px, env(safe-area-inset-top))
+          max(6px, env(safe-area-inset-right))
+          max(6px, env(safe-area-inset-bottom))
+          max(6px, env(safe-area-inset-left));
+      }
+      .urgent-btn {
+        flex-direction: column;
+        gap: 1px;
+        padding: 4px 2px;
+        font-size: 10px;
+      }
+      .sentence-bar {
+        min-height: 58px;
+        padding: 6px;
+      }
+      .action-btn {
+        padding: 0 10px;
+        min-height: 44px;
+      }
+      .caregiver-btn span.label-text {
+        display: none;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="aac-shell" id="aac-shell">
+    <!-- Top Urgent Safety Strip + Pause/Rest + Caregiver Lock -->
+    <header class="top-bar" aria-label="Safety and Controls">
+      <div class="urgent-strip" id="urgent-strip" role="group" aria-label="Urgent Safety Strip"></div>
+      <div class="top-controls">
+        <button
+          type="button"
+          class="pause-rest-btn"
+          id="pause-rest-btn"
+          data-aac-target="__pause_rest__"
+          aria-label="Hands-free Pause and Rest target"
+        >
+          <span id="pause-rest-label">👁️ REST</span>
+          <svg class="dwell-ring-svg" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+            <rect class="dwell-track" x="3" y="3" width="94" height="94" rx="12" fill="none" stroke="rgba(255,255,255,0.2)" stroke-width="5" />
+            <rect class="dwell-progress" x="3" y="3" width="94" height="94" rx="12" fill="none" stroke="var(--dwell-color)" stroke-width="6" pathLength="100" stroke-dasharray="100" stroke-dashoffset="100" />
+          </svg>
+        </button>
+        <button
+          type="button"
+          class="caregiver-btn"
+          id="caregiver-btn"
+          title="Hold 3 seconds to open Caregiver Editor"
+          aria-label="Caregiver Mode — Hold 3 seconds to unlock"
+        >
+          <span class="hold-fill" id="caregiver-hold-fill"></span>
+          <span>🔒</span>
+          <span class="label-text" id="caregiver-btn-text">Caregiver</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Sentence Strip Builder -->
+    <section class="sentence-bar" aria-label="Sentence Builder">
+      <div class="sentence-tokens" id="sentence-tokens" role="status" aria-live="polite">
+        <span class="sentence-placeholder">Tap words to build a sentence…</span>
+      </div>
+      <div class="sentence-actions">
+        <button type="button" class="action-btn speak-btn" id="btn-speak" data-aac-target="__speak__" aria-label="Speak sentence">
+          🔊 <span>Speak</span>
+        </button>
+        <button type="button" class="action-btn" id="btn-undo" data-aac-target="__undo__" aria-label="Undo last word">
+          ↩️
+        </button>
+        <button type="button" class="action-btn" id="btn-clear" data-aac-target="__clear__" aria-label="Clear sentence">
+          🗑️
+        </button>
+      </div>
+    </section>
+
+    <!-- Compact Adaptive Ribbon -->
+    <div class="ribbon" aria-label="Quick Board Controls">
+      <div class="ribbon-group" id="ribbon-breadcrumb">
+        <span class="status-badge" id="category-badge">🏠 Home · Core Fixed</span>
+        <span class="status-badge" id="access-status-badge">
+          <span class="status-dot" id="access-status-dot"></span>
+          <span id="access-status-text">Touch</span>
+        </span>
+      </div>
+      <div class="ribbon-group">
+        <button type="button" class="pill-btn" data-quick-grid="2x2">2×2</button>
+        <button type="button" class="pill-btn" data-quick-grid="3x3">3×3</button>
+        <button type="button" class="pill-btn" data-quick-grid="4x4">4×4</button>
+        <button type="button" class="pill-btn" data-quick-grid="6x4">6×4</button>
+        <button type="button" class="pill-btn" id="btn-speak-mode">Sentence</button>
+        <button type="button" class="pill-btn" id="btn-access-cycle">Access: Touch</button>
+        <button type="button" class="pill-btn" id="btn-theme-cycle">Theme</button>
+      </div>
+    </div>
+
+    <!-- Motor-Planning AAC Grid -->
+    <main class="board-stage">
+      <div class="aac-grid" id="aac-grid" role="grid" aria-label="AAC Communication Board"></div>
+    </main>
+  </div>
+
+  <!-- Live Eye/Head Gaze Reticle SVG -->
+  <svg class="gaze-reticle" id="gaze-reticle" viewBox="0 0 64 64" aria-hidden="true">
+    <circle cx="32" cy="32" r="24" fill="rgba(0,0,0,0.35)" stroke="rgba(255,255,255,0.4)" stroke-width="3" />
+    <circle
+      id="gaze-reticle-ring"
+      cx="32"
+      cy="32"
+      r="24"
+      fill="none"
+      stroke="var(--dwell-color)"
+      stroke-width="6"
+      stroke-linecap="round"
+      transform="rotate(-90 32 32)"
+      pathLength="100"
+      stroke-dasharray="100"
+      stroke-dashoffset="100"
+    />
+    <circle cx="32" cy="32" r="5" fill="var(--dwell-color)" />
+  </svg>
+
+  <video class="cam-preview" id="cam-preview" autoplay playsinline muted></video>
+  <div class="speech-toast" id="speech-toast" role="alert" aria-live="assertive"></div>
+
+  <!-- Caregiver PIN Modal -->
+  <div class="modal-backdrop" id="pin-modal" role="dialog" aria-modal="true" aria-labelledby="pin-modal-title">
+    <div class="modal-card" style="max-width: 360px;">
+      <div class="modal-header">
+        <h2 id="pin-modal-title">🔒 Caregiver PIN</h2>
+        <button type="button" class="btn-secondary" id="pin-close-btn">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="hint-text">Enter your 4-digit caregiver PIN to edit boards and settings.</p>
+        <div class="field">
+          <label for="pin-input">4-Digit PIN</label>
+          <input type="password" id="pin-input" maxlength="4" inputmode="numeric" placeholder="••••" />
+        </div>
+        <p class="hint-text" id="pin-error" style="color: #f87171; min-height: 18px;"></p>
+        <div class="btn-row">
+          <button type="button" class="btn-primary" id="pin-submit-btn">Unlock</button>
+          <button type="button" class="btn-secondary" id="pin-cancel-btn">Cancel</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Caregiver Editor Modal -->
+  <div class="modal-backdrop" id="caregiver-modal" role="dialog" aria-modal="true" aria-labelledby="caregiver-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="caregiver-title">🛠️ Caregiver Studio — Offline &amp; Private</h2>
+        <button type="button" class="btn-secondary" id="caregiver-close-btn">Done ✓</button>
+      </div>
+      <nav class="modal-tabs" role="tablist">
+        <button type="button" class="tab-btn active" data-tab="tiles">Tiles &amp; Photos</button>
+        <button type="button" class="tab-btn" data-tab="access">Access &amp; Voice</button>
+        <button type="button" class="tab-btn" data-tab="appearance">Theme &amp; Safety</button>
+        <button type="button" class="tab-btn" data-tab="backup">Backup &amp; Phone QR</button>
+      </nav>
+      <div class="modal-body" id="caregiver-body"></div>
+    </div>
+  </div>
+
+  <script type="module" src="./aacApp.mjs"></script>
+</body>
+</html>

@@ -1,0 +1,675 @@
+#!/usr/bin/env python3
+"""
+awnix-aac — Zero-dependency local + LAN PWA server & QR pairing launcher for AitherAAC.
+
+Serves /var/mnt/d/aitheros-ui/apps/aac-comms (or sibling apps/aac-comms) over HTTP/HTTPS
+with zero external Python dependencies so any phone, tablet, Chromebook, or PC on home
+Wi-Fi can scan the QR code, install the offline-first AAC PWA, and communicate forever
+with zero internet and zero cloud lock-in.
+"""
+from __future__ import annotations
+
+import argparse
+import functools
+import http.server
+import json
+import mimetypes
+import os
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+import webbrowser
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+DEFAULT_PORT = 8785
+
+# Exact ISO/IEC 18004 EC-Level L single-block parameters for Versions 1..5
+_QR_VERSION_SPECS: List[Tuple[int, int, int, int, List[int]]] = [
+    # (version, size, data_codewords, ec_codewords, alignment_centers)
+    (1, 21, 19, 7, []),
+    (2, 25, 34, 10, [6, 18]),
+    (3, 29, 55, 15, [6, 22]),
+    (4, 33, 80, 20, [6, 26]),
+    (5, 37, 108, 26, [6, 30]),
+]
+
+
+def _gf_tables() -> Tuple[List[int], List[int]]:
+    exp = [0] * 512
+    log = [0] * 256
+    val = 1
+    for i in range(255):
+        exp[i] = val
+        log[val] = i
+        val <<= 1
+        if val & 0x100:
+            val ^= 0x11D
+    for i in range(255, 512):
+        exp[i] = exp[i - 255]
+    return exp, log
+
+
+_GF_EXP, _GF_LOG = _gf_tables()
+
+
+def _gf_mul(a: int, b: int) -> int:
+    if a == 0 or b == 0:
+        return 0
+    return _GF_EXP[_GF_LOG[a] + _GF_LOG[b]]
+
+
+def _rs_generator(degree: int) -> List[int]:
+    poly = [1]
+    for i in range(degree):
+        factor = [1, _GF_EXP[i]]
+        nxt = [0] * (len(poly) + 1)
+        for pi, pv in enumerate(poly):
+            for fi, fv in enumerate(factor):
+                nxt[pi + fi] ^= _gf_mul(pv, fv)
+        poly = nxt
+    return poly
+
+
+def _rs_encode(data: List[int], ec_count: int) -> List[int]:
+    gen = _rs_generator(ec_count)
+    buf = list(data) + [0] * ec_count
+    for i in range(len(data)):
+        coef = buf[i]
+        if coef != 0:
+            for j in range(1, len(gen)):
+                buf[i + j] ^= _gf_mul(gen[j], coef)
+    return buf[len(data) :]
+
+
+def _qr_matrix(payload: str) -> List[List[bool]]:
+    raw = payload.encode("utf-8")
+    spec = None
+    for cand in _QR_VERSION_SPECS:
+        # Byte mode header = 4 bits mode + 8 bits len = 12 bits; +4 terminator = 2 bytes overhead
+        if len(raw) + 2 <= cand[2]:
+            spec = cand
+            break
+    if spec is None:
+        raw = raw[:104]
+        spec = _QR_VERSION_SPECS[-1]
+
+    _ver, size, data_cw, ec_cw, align_centers = spec
+
+    # Build bit stream: Byte mode (0100), 8-bit length, payload bytes, terminator, pad bytes
+    bits: List[int] = []
+
+    def push_bits(value: int, count: int) -> None:
+        for shift in range(count - 1, -1, -1):
+            bits.append((value >> shift) & 1)
+
+    push_bits(0b0100, 4)
+    push_bits(len(raw), 8)
+    for b in raw:
+        push_bits(b, 8)
+    max_bits = data_cw * 8
+    term = min(4, max_bits - len(bits))
+    push_bits(0, term)
+    while len(bits) % 8 != 0:
+        bits.append(0)
+
+    data_bytes: List[int] = []
+    for i in range(0, len(bits), 8):
+        byte_val = 0
+        for j in range(8):
+            byte_val = (byte_val << 1) | bits[i + j]
+        data_bytes.append(byte_val)
+
+    pad_cycle = (0xEC, 0x11)
+    pad_idx = 0
+    while len(data_bytes) < data_cw:
+        data_bytes.append(pad_cycle[pad_idx % 2])
+        pad_idx += 1
+
+    ec_bytes = _rs_encode(data_bytes, ec_cw)
+    all_bytes = data_bytes + ec_bytes
+    stream_bits: List[int] = []
+    for byte_val in all_bytes:
+        for shift in range(7, -1, -1):
+            stream_bits.append((byte_val >> shift) & 1)
+
+    grid: List[List[Optional[bool]]] = [[None] * size for _ in range(size)]
+    reserved: List[List[bool]] = [[False] * size for _ in range(size)]
+
+    def set_func(r: int, c: int, val: bool) -> None:
+        if 0 <= r < size and 0 <= c < size:
+            grid[r][c] = val
+            reserved[r][c] = True
+
+    # Finder patterns + separators
+    def draw_finder(top: int, left: int) -> None:
+        for dr in range(-1, 8):
+            for dc in range(-1, 8):
+                r, c = top + dr, left + dc
+                if not (0 <= r < size and 0 <= c < size):
+                    continue
+                if 0 <= dr <= 6 and 0 <= dc <= 6:
+                    dark = (
+                        dr in (0, 6)
+                        or dc in (0, 6)
+                        or (2 <= dr <= 4 and 2 <= dc <= 4)
+                    )
+                else:
+                    dark = False
+                set_func(r, c, dark)
+
+    draw_finder(0, 0)
+    draw_finder(0, size - 7)
+    draw_finder(size - 7, 0)
+
+    # Alignment patterns
+    for ar in align_centers:
+        for ac in align_centers:
+            if reserved[ar][ac]:
+                continue
+            for dr in range(-2, 3):
+                for dc in range(-2, 3):
+                    dark = max(abs(dr), abs(dc)) != 1
+                    set_func(ar + dr, ac + dc, dark)
+
+    # Timing patterns
+    for i in range(8, size - 8):
+        dark = i % 2 == 0
+        if not reserved[6][i]:
+            set_func(6, i, dark)
+        if not reserved[i][6]:
+            set_func(i, 6, dark)
+
+    # Dark module & reserve format info strips
+    set_func(size - 8, 8, True)
+    for i in range(9):
+        if i != 6:
+            reserved[8][i] = True
+            reserved[i][8] = True
+    for i in range(8):
+        reserved[8][size - 1 - i] = True
+        reserved[size - 1 - i][8] = True
+
+    # Place data bits in zigzag columns with Mask 0 ((r + c) % 2 == 0)
+    bit_idx = 0
+    col = size - 1
+    upward = True
+    while col > 0:
+        if col == 6:
+            col -= 1
+        row_iter = range(size - 1, -1, -1) if upward else range(size)
+        for row in row_iter:
+            for dc in (0, -1):
+                c = col + dc
+                if reserved[row][c]:
+                    continue
+                bit = stream_bits[bit_idx] if bit_idx < len(stream_bits) else 0
+                bit_idx += 1
+                masked = bool(bit ^ (1 if (row + c) % 2 == 0 else 0))
+                grid[row][c] = masked
+        col -= 2
+        upward = not upward
+
+    # Write ISO format string for EC-L (01) + Mask 0 (000) -> 0x77C4
+    mask = 0
+    fmt_data = (0b01 << 3) | mask
+    rem = fmt_data << 10
+    for i in range(4, -1, -1):
+        if (rem >> (i + 10)) & 1:
+            rem ^= 0b10100110111 << i
+    fmt = ((fmt_data << 10) | rem) ^ 0b101010000010010
+
+    def fmt_bit(idx: int) -> bool:
+        return bool((fmt >> idx) & 1)
+
+    # Copy 1 around top-left finder
+    tl_coords = [
+        (8, 0), (8, 1), (8, 2), (8, 3), (8, 4), (8, 5), (8, 7), (8, 8),
+        (7, 8), (5, 8), (4, 8), (3, 8), (2, 8), (1, 8), (0, 8),
+    ]
+    for idx, (r, c) in enumerate(tl_coords):
+        grid[r][c] = fmt_bit(14 - idx)
+
+    # Copy 2 across bottom-left and top-right finders
+    for i in range(7):
+        grid[size - 1 - i][8] = fmt_bit(14 - i)
+    for i in range(8):
+        grid[8][size - 8 + i] = fmt_bit(7 - i)
+
+    return [[bool(cell) for cell in row] for row in grid]
+
+
+def render_qr_svg(payload: str, module_px: int = 8, quiet: int = 4) -> str:
+    matrix = _qr_matrix(payload)
+    n = len(matrix)
+    dim = (n + quiet * 2) * module_px
+    rects: List[str] = []
+    for r, row in enumerate(matrix):
+        for c, dark in enumerate(row):
+            if dark:
+                x = (c + quiet) * module_px
+                y = (r + quiet) * module_px
+                rects.append(f'<rect x="{x}" y="{y}" width="{module_px}" height="{module_px}"/>')
+    body = "".join(rects)
+    safe_label = payload.replace("&", "&amp;").replace("<", "&lt;").replace('"', "&quot;")
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {dim} {dim}" '
+        f'width="{dim}" height="{dim}" role="img" aria-label="QR Code for {safe_label}">'
+        f'<rect width="{dim}" height="{dim}" fill="#ffffff"/>'
+        f'<g fill="#0b1220">{body}</g>'
+        f"</svg>"
+    )
+
+
+def resolve_app_dir() -> Path:
+    here = Path(__file__).resolve()
+    candidates: List[Path] = []
+    env_dir = os.environ.get("AWNIX_AAC_APP_DIR", "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir).expanduser())
+    if len(here.parents) > 2:
+        candidates.append(here.parents[2] / "apps" / "aac-comms")
+    xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+    if xdg_data:
+        candidates.append(Path(xdg_data).expanduser() / "aither-aac")
+    candidates.extend(
+        [
+            Path.home() / ".local" / "share" / "aither-aac",
+            Path("/var/mnt/d/aitheros-ui/apps/aac-comms"),
+            Path("/usr/share/aither-aac"),
+        ]
+    )
+    for cand in candidates:
+        if (cand / "index.html").is_file():
+            return cand
+    raise FileNotFoundError(f"Could not locate apps/aac-comms/index.html from {here}")
+
+
+def detect_lan_ip() -> str:
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect(("192.0.2.1", 80))
+            ip = sock.getsockname()[0]
+            if ip and not ip.startswith("127."):
+                return ip
+        finally:
+            sock.close()
+    except OSError:
+        pass
+    try:
+        ip = socket.gethostbyname(socket.gethostname())
+        if ip and not ip.startswith("127."):
+            return ip
+    except OSError:
+        pass
+    return "127.0.0.1"
+
+
+def build_pair_page(lan_url: str, local_url: str) -> str:
+    safe_lan = lan_url.replace("&", "&amp;").replace("<", "&lt;")
+    safe_local = local_url.replace("&", "&amp;").replace("<", "&lt;")
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AitherAAC — Pair Phone or Tablet</title>
+  <style>
+    body {{
+      margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+      background: #0b1220; color: #f8fafc; font-family: system-ui, -apple-system, sans-serif;
+      padding: 20px; box-sizing: border-box;
+    }}
+    .card {{
+      max-width: 520px; width: 100%; background: #111c30; border: 2px solid #25385c;
+      border-radius: 24px; padding: 28px; text-align: center; box-shadow: 0 20px 50px rgba(0,0,0,0.45);
+    }}
+    h1 {{ margin: 0 0 8px; font-size: 24px; }}
+    p {{ color: #cbd5e1; line-height: 1.5; font-size: 15px; }}
+    .qr-wrap {{
+      background: #ffffff; display: inline-block; padding: 14px; border-radius: 16px; margin: 16px 0;
+    }}
+    .qr-wrap img {{ width: 220px; height: 220px; display: block; }}
+    .url {{
+      font-family: monospace; background: #0b1220; border: 1.5px solid #334155;
+      padding: 10px 14px; border-radius: 12px; font-size: 15px; color: #38bdf8; word-break: break-all;
+    }}
+    .steps {{ text-align: left; margin: 16px 0; padding-left: 20px; color: #e2e8f0; line-height: 1.6; }}
+    a.open-btn {{
+      display: inline-block; margin-top: 10px; background: #10b981; color: #042f2e;
+      text-decoration: none; font-weight: 800; padding: 12px 22px; border-radius: 12px;
+    }}
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>📱 Pair Any Phone or Tablet</h1>
+    <p>Free, offline-first AAC voice board — zero accounts, zero cloud lock-in.</p>
+    <div class="qr-wrap">
+      <img src="/api/qr.svg" alt="QR Code to open AitherAAC on home Wi-Fi" />
+    </div>
+    <div class="url">{safe_lan}</div>
+    <ol class="steps">
+      <li>Connect your phone, iPad, or Android tablet to the same home Wi-Fi.</li>
+      <li>Point the camera at this QR code and open the link.</li>
+      <li>Tap <strong>Share → Add to Home Screen</strong> (or <strong>Install App</strong>).</li>
+      <li>Once installed, it works <strong>100% offline</strong> everywhere — even in Airplane Mode!</li>
+    </ol>
+    <a class="open-btn" href="/">Open AAC Board Here →</a>
+    <p style="font-size:12px;margin-top:12px;color:#94a3b8;">Local PC URL: {safe_local}</p>
+  </main>
+</body>
+</html>
+"""
+
+
+class AacHttpHandler(http.server.BaseHTTPRequestHandler):
+    server_version = "AitherAAC/1.0"
+
+    def __init__(self, *args, app_dir: Path, scheme: str, lan_ip: str, **kwargs):
+        self.app_dir = app_dir.resolve()
+        self.scheme = scheme
+        self.lan_ip = lan_ip
+        super().__init__(*args, **kwargs)
+
+    def log_message(self, fmt: str, *args) -> None:
+        if os.environ.get("AWNIX_AAC_QUIET") == "1":
+            return
+        super().log_message(fmt, *args)
+
+    def _urls(self) -> Tuple[str, str]:
+        port = self.server.server_port
+        return (
+            f"{self.scheme}://{self.lan_ip}:{port}/",
+            f"{self.scheme}://127.0.0.1:{port}/",
+        )
+
+    def _send_bytes(
+        self,
+        data: bytes,
+        content_type: str,
+        status: int = 200,
+        extra_headers: Optional[Dict[str, str]] = None,
+    ) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _send_json(self, payload: Dict, status: int = 200) -> None:
+        body = json.dumps(payload, indent=2).encode("utf-8")
+        self._send_bytes(body, "application/json; charset=utf-8", status=status)
+
+    def do_GET(self) -> None:  # noqa: N802
+        path = self.path.split("?", 1)[0].split("#", 1)[0]
+        lan_url, local_url = self._urls()
+
+        if path == "/health":
+            self._send_json(
+                {
+                    "ok": True,
+                    "app": "aither-aac",
+                    "offline_ready": True,
+                    "lan_url": lan_url,
+                    "local_url": local_url,
+                }
+            )
+            return
+
+        if path == "/api/pairing":
+            self._send_json(
+                {
+                    "ok": True,
+                    "ip": self.lan_ip,
+                    "port": self.server.server_port,
+                    "scheme": self.scheme,
+                    "lan_url": lan_url,
+                    "local_url": local_url,
+                    "pair_url": f"{lan_url}pair",
+                    "qr_svg_url": "/api/qr.svg",
+                }
+            )
+            return
+
+        if path == "/api/qr.svg":
+            svg = render_qr_svg(lan_url)
+            self._send_bytes(svg.encode("utf-8"), "image/svg+xml; charset=utf-8")
+            return
+
+        if path in ("/pair", "/pair/"):
+            html = build_pair_page(lan_url, local_url)
+            self._send_bytes(html.encode("utf-8"), "text/html; charset=utf-8")
+            return
+
+        # Serve static files strictly within app_dir
+        rel = "index.html" if path in ("", "/") else path.lstrip("/")
+        if ".." in Path(rel).parts:
+            self._send_bytes(b"Forbidden", "text/plain; charset=utf-8", status=403)
+            return
+
+        target = (self.app_dir / rel).resolve()
+        try:
+            target.relative_to(self.app_dir)
+        except ValueError:
+            self._send_bytes(b"Forbidden", "text/plain; charset=utf-8", status=403)
+            return
+
+        if not target.is_file():
+            self._send_bytes(b"Not Found", "text/plain; charset=utf-8", status=404)
+            return
+
+        ext = target.suffix.lower()
+        mime_map = {
+            ".html": "text/html; charset=utf-8",
+            ".mjs": "text/javascript; charset=utf-8",
+            ".js": "text/javascript; charset=utf-8",
+            ".css": "text/css; charset=utf-8",
+            ".svg": "image/svg+xml; charset=utf-8",
+            ".webmanifest": "application/manifest+json; charset=utf-8",
+            ".json": "application/json; charset=utf-8",
+            ".md": "text/markdown; charset=utf-8",
+            ".png": "image/png",
+            ".ico": "image/x-icon",
+        }
+        ctype = mime_map.get(ext) or mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+        extra = {"Service-Worker-Allowed": "/"} if target.name == "sw.js" else None
+        self._send_bytes(target.read_bytes(), ctype, extra_headers=extra)
+
+
+class ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def _maybe_wrap_tls(
+    httpd: ReusableThreadingHTTPServer,
+    cert_path: Optional[str],
+    key_path: Optional[str],
+    lan_ip: str,
+) -> Optional[tempfile.TemporaryDirectory]:
+    temp_dir = None
+    if not cert_path or not key_path:
+        if not shutil.which("openssl"):
+            raise RuntimeError("openssl is required to generate an ad-hoc self-signed HTTPS cert.")
+        temp_dir = tempfile.TemporaryDirectory(prefix="awnix-aac-tls-")
+        cert_path = str(Path(temp_dir.name) / "cert.pem")
+        key_path = str(Path(temp_dir.name) / "key.pem")
+        subprocess.run(
+            [
+                "openssl",
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                key_path,
+                "-out",
+                cert_path,
+                "-days",
+                "30",
+                "-subj",
+                f"/CN={lan_ip}",
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
+    httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+    return temp_dir
+
+
+def create_server(
+    *,
+    host: str = "0.0.0.0",
+    port: int = DEFAULT_PORT,
+    app_dir: Optional[Path] = None,
+    https: bool = False,
+    cert: Optional[str] = None,
+    key: Optional[str] = None,
+) -> Tuple[ReusableThreadingHTTPServer, Dict[str, str], Optional[tempfile.TemporaryDirectory]]:
+    resolved_dir = (app_dir or resolve_app_dir()).resolve()
+    lan_ip = "127.0.0.1" if host == "127.0.0.1" else detect_lan_ip()
+    scheme = "https" if https else "http"
+    handler_cls = functools.partial(
+        AacHttpHandler,
+        app_dir=resolved_dir,
+        scheme=scheme,
+        lan_ip=lan_ip,
+    )
+    httpd = ReusableThreadingHTTPServer((host, port), handler_cls)
+    temp_dir = _maybe_wrap_tls(httpd, cert, key, lan_ip) if https else None
+    actual_port = httpd.server_port
+    info = {
+        "scheme": scheme,
+        "host": host,
+        "ip": lan_ip,
+        "port": str(actual_port),
+        "local_url": f"{scheme}://127.0.0.1:{actual_port}/",
+        "lan_url": f"{scheme}://{lan_ip}:{actual_port}/",
+        "pair_url": f"{scheme}://{lan_ip}:{actual_port}/pair",
+    }
+    return httpd, info, temp_dir
+
+
+def run_self_test() -> int:
+    app_dir = resolve_app_dir()
+    required = [
+        "index.html",
+        "aacCore.mjs",
+        "aacApp.mjs",
+        "manifest.webmanifest",
+        "sw.js",
+        "icon.svg",
+        "README.md",
+    ]
+    missing = [name for name in required if not (app_dir / name).is_file()]
+    if missing:
+        print(f"FAIL: missing required AAC files: {missing}", file=sys.stderr)
+        return 1
+
+    os.environ["AWNIX_AAC_QUIET"] = "1"
+    httpd, info, _ = create_server(host="127.0.0.1", port=0, app_dir=app_dir)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    base = info["local_url"].rstrip("/")
+    try:
+        checks = [
+            ("/", "text/html", "AitherAAC"),
+            ("/aacCore.mjs", "javascript", "EyeAccessEngine"),
+            ("/aacApp.mjs", "javascript", "window.__aac"),
+            ("/manifest.webmanifest", "manifest+json", "AitherAAC"),
+            ("/sw.js", "javascript", "aither-aac-v1"),
+            ("/icon.svg", "image/svg+xml", "<svg"),
+            ("/health", "application/json", '"offline_ready": true'),
+            ("/api/pairing", "application/json", '"qr_svg_url": "/api/qr.svg"'),
+            ("/api/qr.svg", "image/svg+xml", "<rect"),
+            ("/pair", "text/html", "Pair Any Phone or Tablet"),
+        ]
+        for route, expected_mime, expected_substr in checks:
+            with urllib.request.urlopen(f"{base}{route}", timeout=5) as resp:
+                assert resp.status == 200, f"{route} returned {resp.status}"
+                ctype = resp.headers.get("Content-Type", "")
+                assert expected_mime in ctype, f"{route} mime {ctype!r} missing {expected_mime!r}"
+                text = resp.read().decode("utf-8", errors="replace")
+                assert expected_substr in text, f"{route} body missing {expected_substr!r}"
+
+        # Validate manifest JSON structure
+        manifest = json.loads((app_dir / "manifest.webmanifest").read_text(encoding="utf-8"))
+        assert manifest.get("display") == "standalone"
+        assert manifest.get("icons"), "manifest icons missing"
+
+        print(f"PASS: awnix-aac self-test verified {len(checks)} endpoints + offline PWA bundle ({app_dir})")
+        return 0
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="awnix-aac",
+        description="Free offline-first AitherAAC local + LAN PWA server & QR pairing launcher.",
+    )
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"Port to listen on (default: {DEFAULT_PORT})")
+    parser.add_argument("--host", default="0.0.0.0", help="Bind host (default: 0.0.0.0 for LAN Wi-Fi pairing)")
+    parser.add_argument("--local-only", action="store_true", help="Bind strictly to 127.0.0.1")
+    parser.add_argument("--https", action="store_true", help="Serve over HTTPS (required on remote phones for camera)")
+    parser.add_argument("--cert", default=None, help="TLS certificate PEM path (with --https)")
+    parser.add_argument("--key", default=None, help="TLS private key PEM path (with --https)")
+    parser.add_argument("--pair", action="store_true", help="Open the phone/tablet QR pairing page on startup")
+    parser.add_argument("--no-open", action="store_true", help="Do not launch a desktop browser automatically")
+    parser.add_argument("--self-test", action="store_true", help="Run built-in end-to-end HTTP + PWA self-test and exit")
+    args = parser.parse_args(argv)
+
+    if args.self_test:
+        return run_self_test()
+
+    bind_host = "127.0.0.1" if args.local_only else args.host
+    httpd, info, temp_dir = create_server(
+        host=bind_host,
+        port=args.port,
+        https=args.https,
+        cert=args.cert,
+        key=args.key,
+    )
+
+    print(f"AitherAAC running (100% private & offline-first):")
+    print(f"  Local:    {info['local_url']}")
+    print(f"  Home LAN: {info['lan_url']}")
+    print(f"  Phone QR: {info['pair_url']}")
+    print("Press Ctrl+C to stop.")
+
+    if not args.no_open:
+        target_url = f"{info['local_url']}pair" if args.pair else info["local_url"]
+        threading.Timer(0.4, lambda: webbrowser.open(target_url)).start()
+
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        if temp_dir is not None:
+            temp_dir.cleanup()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

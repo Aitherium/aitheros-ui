@@ -524,6 +524,7 @@ XR_HUD_HTML = """<!doctype html>
   <button class="tab" onclick="showTab('rune',this)">✧ Air-Runes</button>
   <button class="tab" onclick="showTab('strat',this)">⚡ Stratagems</button>
   <button class="tab" onclick="showTab('auto',this)">⚙ Automations</button>
+  <button class="tab" onclick="showTab('a11y',this)">👁 Accessibility</button>
   <span class="spacer"></span>
   <button class="btn primary" onclick="g('voice.dictate')">🎙 Dictate</button>
   <button class="btn violet" onclick="g('radial.open')">✦ Radial</button>
@@ -628,6 +629,37 @@ XR_HUD_HTML = """<!doctype html>
     </div>
     <div id="macro-grid" class="grid"></div>
   </section>
+
+  <!-- 6. Hands-Free Accessibility Mode (Eyes / Head / Mouth) -->
+  <section id="tab-a11y" class="panel">
+    <div class="row">
+      <button class="btn primary" id="a11y-enable-btn" onclick="toggleA11yEnabled()">👁 Enable Hands-Free</button>
+      <button class="btn violet" id="a11y-pause-btn" onclick="toggleA11yPause()">⏸ Pause / Safe Rest</button>
+      <span id="a11y-state-pill" class="pill">OFF</span>
+      <button class="btn" onclick="a11yPatch({recenter:true})">◎ Recenter Head</button>
+      <span class="spacer"></span>
+      <span class="pill cyan" id="a11y-last-action">last: none</span>
+    </div>
+    <div class="row">
+      <span class="pill">Preset:</span>
+      <button class="btn" data-a11y-preset="eyes-only" onclick="a11yPatch({preset:'eyes-only'})">Eyes Only</button>
+      <button class="btn" data-a11y-preset="eyes-head" onclick="a11yPatch({preset:'eyes-head'})">Eyes + Head</button>
+      <button class="btn" data-a11y-preset="eyes-mouth" onclick="a11yPatch({preset:'eyes-mouth'})">Eyes + Mouth</button>
+      <button class="btn" data-a11y-preset="full-face" onclick="a11yPatch({preset:'full-face'})">Full Face</button>
+      <span class="pill" style="margin-left:8px">Output:</span>
+      <button class="btn" data-a11y-mode="desktop" onclick="a11yPatch({output_mode:'desktop'})">🖥 Desktop OS</button>
+      <button class="btn" data-a11y-mode="game" onclick="a11yPatch({output_mode:'game'})">🎮 Game Controls</button>
+    </div>
+    <div class="row">
+      <label class="pill cyan" for="a11y-dwell-range">Dwell Click: <b id="a11y-dwell-val">750</b> ms</label>
+      <input id="a11y-dwell-range" type="range" min="300" max="1500" step="50" value="750" oninput="document.getElementById('a11y-dwell-val').textContent=this.value" onchange="a11yPatch({dwell_ms:Number(this.value)})"/>
+      <div style="flex:1;min-width:140px;height:12px;background:#08101c;border:1px solid var(--bd);border-radius:999px;overflow:hidden">
+        <div id="a11y-dwell-bar" style="height:100%;width:0%;background:linear-gradient(90deg,var(--cyan),var(--green));transition:width 80ms linear"></div>
+      </div>
+      <span class="pill">Safety: &lt;220ms blinks ignored · Close eyes 1.1s / 3× blink / brow-hold = Pause</span>
+    </div>
+    <div id="a11y-bindings" class="grid"></div>
+  </section>
 </main>
 
 <footer>
@@ -664,6 +696,7 @@ function showTab(name, btn){
   if (name === 'desk') refreshDesk(true);
   if (name === 'rune') resizeRuneCanvas();
   if (name === 'strat') loadStrat();
+  if (name === 'a11y') loadA11y();
 }
 async function toggleGlassMode(){
   const res = await api('/api/xr/display', {mode: glassActive ? 'restore' : 'apply'});
@@ -850,6 +883,54 @@ async function stratDir(dir){
   loadStrat();
 }
 
+// --- Hands-Free Accessibility Controls ---
+let a11yState = {enabled:false, paused:false, preset:'eyes-only', output_mode:'desktop', dwell_ms:750};
+async function loadA11y(){
+  try { renderA11y(await api('/api/xr/accessibility')); } catch(e){}
+}
+async function a11yPatch(patch){
+  const res = await api('/api/xr/accessibility', patch);
+  renderA11y(res);
+  toast('Accessibility updated');
+}
+async function toggleA11yEnabled(){ return a11yPatch({enabled: !a11yState.enabled}); }
+async function toggleA11yPause(){ return a11yPatch({toggle_pause: true}); }
+function renderA11y(st){
+  if (!st || !st.ok) return;
+  a11yState = st;
+  const enBtn = document.getElementById('a11y-enable-btn');
+  const pBtn = document.getElementById('a11y-pause-btn');
+  const pill = document.getElementById('a11y-state-pill');
+  if (enBtn) {
+    enBtn.textContent = st.enabled ? '👁 Hands-Free: ON' : '👁 Enable Hands-Free';
+    enBtn.classList.toggle('green', !!st.enabled);
+  }
+  if (pBtn) pBtn.textContent = st.paused ? '▶ Resume Control' : '⏸ Pause / Safe Rest';
+  if (pill) {
+    pill.textContent = !st.enabled ? 'OFF' : (st.paused ? 'PAUSED (SAFE REST)' : ('ACTIVE · ' + st.preset));
+    pill.className = 'pill ' + (!st.enabled ? '' : (st.paused ? 'cyan' : 'ok'));
+  }
+  document.querySelectorAll('[data-a11y-preset]').forEach(b => b.classList.toggle('primary', b.dataset.a11yPreset === st.preset));
+  document.querySelectorAll('[data-a11y-mode]').forEach(b => b.classList.toggle('primary', b.dataset.a11yMode === st.output_mode));
+  const sl = document.getElementById('a11y-dwell-range');
+  const dv = document.getElementById('a11y-dwell-val');
+  if (sl && dv) { sl.value = String(st.dwell_ms || 750); dv.textContent = String(st.dwell_ms || 750); }
+  const bar = document.getElementById('a11y-dwell-bar');
+  if (bar) bar.style.width = Math.round((st.dwell_progress || 0) * 100) + '%';
+  const la = document.getElementById('a11y-last-action');
+  if (la) la.textContent = 'last: ' + ((st.last_triggered && st.last_triggered.length) ? st.last_triggered.join(', ') : 'none');
+  const box = document.getElementById('a11y-bindings');
+  if (box && st.bindings && st.bindings[st.output_mode]) {
+    box.innerHTML = '';
+    for (const [trig, act] of Object.entries(st.bindings[st.output_mode])) {
+      const card = document.createElement('div');
+      card.className = 'card';
+      card.innerHTML = `<div class="card-title">${trig}</div><div class="card-desc">→ ${act}</div>`;
+      box.appendChild(card);
+    }
+  }
+}
+
 async function boot(){
   try {
     const st = await api('/api/xr/status');
@@ -881,6 +962,7 @@ async function boot(){
       c.innerHTML = `<div class="card-title">${m.icon||'⚡'} ${m.label}</div><div class="card-desc">${m.desc||''}</div>`;
       mg.appendChild(c);
     }
+    if (st.accessibility) renderA11y(st.accessibility);
   } catch (e) { toast('offline: ' + e.message); }
 }
 boot();
@@ -1015,6 +1097,7 @@ def create_xr_handler(
                         for r in bus.runes.load_runes()
                     ],
                     "stratagem": bus.stratagems.state(),
+                    "accessibility": bus.accessibility_status(),
                     "config": bus.config(),
                     "recent_actions": list(bus.history)[-10:],
                 })
@@ -1026,6 +1109,10 @@ def create_xr_handler(
 
             if parsed.path == "/api/xr/config":
                 self._send_json({"ok": True, "config": bus.config()})
+                return
+
+            if parsed.path == "/api/xr/accessibility":
+                self._send_json(bus.accessibility_status())
                 return
 
             if parsed.path == "/api/xr/pair":
@@ -1111,7 +1198,17 @@ def create_xr_handler(
 
             if parsed.path == "/api/xr/config":
                 saved = save_xr_config(body, bus.config_path)
+                if isinstance(saved.get("accessibility"), dict):
+                    bus.accessibility.apply_config(saved["accessibility"])
                 self._send_json({"ok": True, "config": saved})
+                return
+
+            if parsed.path == "/api/xr/accessibility":
+                self._send_json(bus.set_accessibility_config(body))
+                return
+
+            if parsed.path == "/api/xr/accessibility/face":
+                self._send_json(bus.ingest_face_accessibility(body))
                 return
 
             self._send_json({"ok": False, "error": "not found"}, 404)
@@ -1254,11 +1351,19 @@ def run_self_test() -> int:
     # 5. Verify macro execution
     m_res = bus.dispatch({"action": "macro.run", "id": "glasses-focus-code"})
     assert m_res.get("ok") and len(m_res.get("steps", [])) == 2, f"macro failed: {m_res}"
+    # 6. Verify hands-free accessibility engine (dwell + involuntary blink rejection)
+    bus.accessibility.apply_config({"enabled": True, "preset": "eyes-only", "dwell_ms": 500})
+    bus.ingest_face_accessibility({"gaze_nx": 0.5, "gaze_ny": 0.5, "now": 1.0})
+    a_mid = bus.ingest_face_accessibility({"gaze_nx": 0.5, "gaze_ny": 0.5, "now": 1.25})
+    assert 0.4 <= a_mid["dwell_progress"] <= 0.6, f"accessibility dwell progress failed: {a_mid}"
+    a_click = bus.ingest_face_accessibility({"gaze_nx": 0.5, "gaze_ny": 0.5, "now": 1.55})
+    assert "dwell_click" in a_click["triggered"], f"accessibility dwell click failed: {a_click}"
     print(json.dumps({
         "self_test": "PASS",
         "virtual_pointer": vp_res,
         "runes_loaded": len(runes),
         "stratagems_loaded": len(bus.stratagems.manifest.get("stratagems") or []),
+        "accessibility_presets": len(bus.accessibility_status().get("presets") or []),
         "udev_rules_installed": Path("/etc/udev/rules.d/99-awnix-xreal-glasses.rules").is_file(),
     }, indent=2))
     return 0

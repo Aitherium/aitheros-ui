@@ -38,6 +38,12 @@ for _wm_dir in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin")
     if _wm_dir.is_dir() and _wm_s not in sys.path:
         sys.path.insert(0, _wm_s)
 
+from awnix_xr_accessibility import (
+    ACCESSIBILITY_PRESETS,
+    DEFAULT_ACCESSIBILITY_CONFIG,
+    AccessibilityEngine,
+    extract_face_signals,
+)
 from awnix_xr_input import HyprBridge, InputInjector, hypr_env, runtime_dir
 
 try:
@@ -95,6 +101,7 @@ DEFAULT_XR_CONFIG: Dict[str, Any] = {
         "shake_amp_deg": 12.0,
         "nod_cooldown_s": 1.8,
     },
+    "accessibility": DEFAULT_ACCESSIBILITY_CONFIG,
     "macros": {
         "glasses-focus-code": {
             "label": "Focus Coding Space",
@@ -869,10 +876,36 @@ class SpatialGestureBus:
         self.window_session = SpatialWindowSession(self.hypr)
         self.config_path = config_path or XR_CONFIG_FILE
         self.dry_run = bool(dry_run)
+        self.accessibility = AccessibilityEngine(config=self.config().get("accessibility"))
         self.history: Deque[Dict[str, Any]] = collections.deque(maxlen=40)
 
     def config(self) -> Dict[str, Any]:
         return load_xr_config(self.config_path)
+
+    def accessibility_status(self) -> Dict[str, Any]:
+        return self.accessibility.status()
+
+    def set_accessibility_config(self, patch: Dict[str, Any]) -> Dict[str, Any]:
+        st = self.accessibility.apply_config(patch or {})
+        cur = self.config()
+        cur["accessibility"] = self.accessibility.config()
+        save_xr_config(cur, self.config_path)
+        return st
+
+    def ingest_face_accessibility(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        data = payload if isinstance(payload, dict) else {"landmarks_478": payload}
+        res = self.accessibility.process_frame(data, now=data.get("now"))
+        dispatched: List[Dict[str, Any]] = []
+        for act in res.get("actions") or []:
+            if isinstance(act, dict) and act.get("action"):
+                dispatched.append(self.dispatch(act))
+        for trig in res.get("triggered") or []:
+            if isinstance(trig, str) and trig.startswith("pause:"):
+                self._osd("⏸ Hands-Free Paused (Safe Rest)")
+            elif isinstance(trig, str) and trig.startswith("resume:"):
+                self._osd("▶ Hands-Free Active")
+        res["dispatched"] = dispatched
+        return res
 
     def _record(self, action: str, result: Dict[str, Any]) -> Dict[str, Any]:
         self.history.append({"ts": round(time.time(), 3), "action": action, "ok": bool(result.get("ok"))})
@@ -1211,6 +1244,21 @@ class SpatialGestureBus:
             imu_res["ok"] = True
             imu_res["dispatched"] = dispatched
             return imu_res
+
+        # --- Hands-Free Accessibility (Eyes / Head / Mouth) ---
+        if action == "accessibility.face":
+            return self.ingest_face_accessibility(payload)
+        if action == "accessibility.config":
+            patch = {k: v for k, v in payload.items() if k not in ("action", "gesture")}
+            return self._record(action, self.set_accessibility_config(patch))
+        if action == "accessibility.pause":
+            return self._record(action, self.set_accessibility_config({"paused": True}))
+        if action == "accessibility.resume":
+            return self._record(action, self.set_accessibility_config({"paused": False}))
+        if action == "accessibility.toggle_pause":
+            return self._record(action, self.set_accessibility_config({"toggle_pause": True}))
+        if action == "accessibility.recenter":
+            return self._record(action, {"ok": True, "origin": self.accessibility.recenter_head()})
 
         # --- Decision Card Hands-Free Approve / Dismiss ---
         if action in ("decision.approve", "decision.dismiss"):
