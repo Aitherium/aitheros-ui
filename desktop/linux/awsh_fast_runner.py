@@ -469,25 +469,85 @@ def _ensure_local_model_awake(base_url: str, max_wait_s: float = 24.0) -> bool:
         import subprocess
         from pathlib import Path
         posture_p = Path.home() / ".config/aither/active-posture.json"
+        model_posture_p = Path.home() / ".aither/model-posture.json"
+        posture_name = ""
+        awzeal_posture = ""
+        awzeal_unit = ""
+        target_unit = ""
         if posture_p.is_file():
             try:
                 pdoc = json.loads(posture_p.read_text(encoding="utf-8", errors="replace"))
-                if str(pdoc.get("posture") or "").lower() == "quiet":
-                    return False
+                posture_name = str(pdoc.get("posture") or "").strip().lower()
+                awzeal_posture = str(pdoc.get("awzeal_posture") or "").strip().lower()
+                awzeal_unit = str(pdoc.get("awzeal_unit") or "").strip()
             except Exception:
                 pass
+        if model_posture_p.is_file():
+            try:
+                mdoc = json.loads(model_posture_p.read_text(encoding="utf-8", errors="replace"))
+                if not awzeal_posture:
+                    awzeal_posture = str(mdoc.get("posture") or "").strip().lower()
+                target_unit = str(mdoc.get("target_unit") or "").strip()
+            except Exception:
+                pass
+        if posture_name in ("quiet", "mesh-only", "creator") or awzeal_posture in ("mesh-only", "media-orchestrator-4b"):
+            return False
         if not shutil.which("systemctl"):
             return False
-        gguf = Path.home() / ".local/share/awnix/models/AitherZeal-35B-v2-PTQ1_0-MoTE.gguf"
-        units = ("awzeal-v2-5070.service", "awnix-model.service") if gguf.is_file() else ("awnix-model.service", "awzeal-v2-5070.service")
+        known_llm_units = (
+            "awzeal-aitherbits-4b-omni.service",
+            "awzeal-aithercore-3b-omni.service",
+            "awzeal-aithercore-8b-omni.service",
+            "awzeal-aithercore-14b-omni.service",
+            "awzeal-35b-128e-omni.service",
+            "awzeal-v2-5070.service",
+            "awzeal-local-gpu.service",
+            "awzeal-loyal-6gb-5070.service",
+            "awzeal-aitherbits-4b.service",
+            "awnix-model.service",
+        )
+        # Never stomp a model unit that is already active or mid-boot (activating) on :10000.
         started_unit = None
-        for u in units:
-            chk = subprocess.run(["systemctl", "--user", "cat", u], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-            if chk.returncode == 0:
-                logger.info("[awsh-fastpath] local model STANDBY — auto-starting %s", u)
-                subprocess.run(["systemctl", "--user", "start", u], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        st_chk = subprocess.run(
+            ["systemctl", "--user", "is-active", *known_llm_units],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            check=False,
+        )
+        for u, st in zip(known_llm_units, (st_chk.stdout or "").splitlines()):
+            st_clean = st.strip()
+            if st_clean in ("active", "activating", "reloading"):
+                logger.info("[awsh-fastpath] local model %s already %s — waiting for /health", u, st_clean)
                 started_unit = u
                 break
+        if not started_unit:
+            posture_unit_map = {
+                "skydive-4b-omni": "awzeal-aitherbits-4b-omni.service",
+                "aithercore-3b-omni": "awzeal-aithercore-3b-omni.service",
+                "aithercore-8b-omni": "awzeal-aithercore-8b-omni.service",
+                "aithercore-14b-omni": "awzeal-aithercore-14b-omni.service",
+                "zeal-35b-128e-omni": "awzeal-35b-128e-omni.service",
+            }
+            preferred: list[str] = []
+            mapped = posture_unit_map.get(awzeal_posture) or posture_unit_map.get(posture_name)
+            if mapped:
+                preferred.append(mapped)
+            for cand in (target_unit, awzeal_unit):
+                if cand and cand.endswith(".service") and cand not in preferred:
+                    preferred.append(cand)
+            gguf = Path.home() / ".local/share/awnix/models/AitherZeal-35B-v2-PTQ1_0-MoTE.gguf"
+            fallbacks = ("awzeal-v2-5070.service", "awnix-model.service") if gguf.is_file() else ("awnix-model.service", "awzeal-v2-5070.service")
+            for fb in fallbacks:
+                if fb not in preferred:
+                    preferred.append(fb)
+            for u in preferred:
+                chk = subprocess.run(["systemctl", "--user", "cat", u], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                if chk.returncode == 0:
+                    logger.info("[awsh-fastpath] local model STANDBY — auto-starting %s (posture=%s)", u, awzeal_posture or posture_name or "default")
+                    subprocess.run(["systemctl", "--user", "start", u], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                    started_unit = u
+                    break
         if not started_unit:
             return False
         deadline = time.monotonic() + max_wait_s

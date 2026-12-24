@@ -95,17 +95,17 @@ map_awnix_posture() {
 }
 
 sync_awnix_posture() {
-  local name="$1" engine="$2" model_id="$3" vram_mb="$4" ts="$5"
+  local name="$1" engine="$2" model_id="$3" vram_mb="$4" ts="$5" target_unit="${6:-}"
   local awnix_posture
   awnix_posture="$(map_awnix_posture "$name")"
 
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    echo "[dry-run] sync ${AWNIX_POSTURE_FILE} (posture=${awnix_posture} awzeal_posture=${name})"
+    echo "[dry-run] sync ${AWNIX_POSTURE_FILE} (posture=${awnix_posture} awzeal_posture=${name} unit=${target_unit:-none})"
     echo "[dry-run] pkill -RTMIN+9 waybar"
     return 0
   fi
 
-  python3 - "$AWNIX_POSTURE_FILE" "$awnix_posture" "$name" "$engine" "$model_id" "$vram_mb" "$ts" "$AWNIX_MODEL_PORT" <<'PY'
+  python3 - "$AWNIX_POSTURE_FILE" "$awnix_posture" "$name" "$engine" "$model_id" "$vram_mb" "$ts" "$AWNIX_MODEL_PORT" "$target_unit" <<'PY'
 import json
 import os
 import pathlib
@@ -113,7 +113,7 @@ import shutil
 import sys
 
 state_path = pathlib.Path(sys.argv[1]).expanduser()
-awnix_posture, awzeal_posture, engine, model_id, vram_raw, ts, model_port = sys.argv[2:9]
+awnix_posture, awzeal_posture, engine, model_id, vram_raw, ts, model_port, target_unit = sys.argv[2:10]
 state_path.parent.mkdir(parents=True, exist_ok=True)
 
 data = {}
@@ -152,6 +152,10 @@ data.update({
     "awzeal_model_id": model_id,
     "expected_dgpu_vram_mb": vram_mb,
 })
+if target_unit:
+    data["awzeal_unit"] = target_unit
+else:
+    data.pop("awzeal_unit", None)
 
 tmp_path = state_path.with_name(f".{state_path.name}.tmp.{os.getpid()}")
 payload = json.dumps(data, indent=2) + "\n"
@@ -366,7 +370,7 @@ write_posture() {
     else
       echo "[dry-run] clear current-mmproj.gguf"
     fi
-    sync_awnix_posture "$name" "$engine" "$model_id" "$vram_mb" "$ts"
+    sync_awnix_posture "$name" "$engine" "$model_id" "$vram_mb" "$ts" "$target_unit"
     return 0
   fi
 
@@ -425,7 +429,7 @@ EOF
     rm -f "${MODEL_DIR}/current-mmproj.gguf"
   fi
 
-  sync_awnix_posture "$name" "$engine" "$model_id" "$vram_mb" "$ts"
+  sync_awnix_posture "$name" "$engine" "$model_id" "$vram_mb" "$ts" "$target_unit"
 }
 
 apply_systemd() {
