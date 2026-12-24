@@ -9,19 +9,24 @@ persistent Markdown/JSON scratchpad notes (`~/.local/share/awnix/notes/`).
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import math
 import os
 import re
 import shutil
+import socket
 import sqlite3
+import ssl
 import struct
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -30,12 +35,19 @@ MAX_HISTORY = 200
 PREVIEW_LEN = 96
 IMAGE_PREFIX = "image:"
 MAX_IMAGE_BYTES = 25 * 1024 * 1024
+SPOOL_MAX_JOBS = 400
 
 
 DEFAULT_CLIPBOARD_CONFIG: Dict[str, Any] = {
     "secret_guard": True,
     "secret_ttl_seconds": 60,
     "strip_tracking_urls": False,
+    "mesh_sync": True,
+    "sync_mode": "kb-pull",
+    "mesh_origin": "https://100.64.0.2:8136",
+    "fallback_origin": "https://app.aitherium.com",
+    "sync_images": True,
+    "sync_interval_seconds": 3,
 }
 
 # Ordered (kind, regex) pairs for secret-shaped clipboard entries (never persisted in SQLite).
@@ -129,6 +141,19 @@ def load_clipboard_config(cfg_path: Optional[Path] = None) -> Dict[str, Any]:
     ttl = raw.get("secret_ttl_seconds")
     if isinstance(ttl, int) and not isinstance(ttl, bool) and 5 <= ttl <= 600:
         cfg["secret_ttl_seconds"] = ttl
+    if isinstance(raw.get("mesh_sync"), bool):
+        cfg["mesh_sync"] = raw["mesh_sync"]
+    if isinstance(raw.get("sync_images"), bool):
+        cfg["sync_images"] = raw["sync_images"]
+    if raw.get("sync_mode") in ("kb-pull", "live-mirror"):
+        cfg["sync_mode"] = raw["sync_mode"]
+    for key in ("mesh_origin", "fallback_origin"):
+        val = raw.get(key)
+        if isinstance(val, str) and val.strip().startswith(("https://", "http://127.0.0.1", "http://localhost")):
+            cfg[key] = val.strip().rstrip("/")
+    iv = raw.get("sync_interval_seconds")
+    if isinstance(iv, (int, float)) and not isinstance(iv, bool) and 1 <= iv <= 300:
+        cfg["sync_interval_seconds"] = int(iv)
     return cfg
 
 
@@ -514,9 +539,23 @@ def store_text(
         )
         conn.commit()
         row = conn.execute("SELECT id FROM history WHERE sha256 = ?", (digest,)).fetchone()
-        return int(row["id"]) if row else None
+        rid = int(row["id"]) if row else None
     finally:
         conn.close()
+    if rid is not None and cfg.get("mesh_sync") and not _is_echo_suppressed(digest, data_dir=data_dir):
+        try:
+            enqueue_mesh_clip(
+                {
+                    "kind": "text",
+                    "sha256": digest,
+                    "text": text,
+                    "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+                },
+                data_dir=data_dir,
+            )
+        except Exception:
+            pass
+    return rid
 
 
 
@@ -572,9 +611,26 @@ def store_image_bytes(
         _prune_history(conn)
         conn.commit()
         row = conn.execute("SELECT id FROM history WHERE sha256 = ?", (digest,)).fetchone()
-        return int(row["id"]) if row else None
+        rid = int(row["id"]) if row else None
     finally:
         conn.close()
+    cfg = load_clipboard_config()
+    if rid is not None and cfg.get("mesh_sync") and cfg.get("sync_images") and not _is_echo_suppressed(digest, data_dir=data_dir):
+        try:
+            enqueue_mesh_clip(
+                {
+                    "kind": "image",
+                    "sha256": digest,
+                    "image_path": str(stored_path),
+                    "filename": stored_path.name,
+                    "folder": "screenshots" if tag == "Screenshot" else "clipboard",
+                    "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts)),
+                },
+                data_dir=data_dir,
+            )
+        except Exception:
+            pass
+    return rid
 
 
 def store_image_file(
@@ -900,6 +956,370 @@ def delete_note(note_id: str, data_dir: Optional[Path] = None) -> bool:
     return True
 
 
+# ── Mesh Clipboard Knowledge Base (Strata + Local Vision OCR + Nexus + Flux) ──
+
+def spool_dir(data_dir: Optional[Path] = None) -> Path:
+    sd = resolve_data_dir(data_dir) / "sync-spool"
+    sd.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return sd
+
+
+def _echo_marker_path(data_dir: Optional[Path] = None) -> Path:
+    return resolve_data_dir(data_dir) / "pulled-echo.json"
+
+
+def _mark_echo_suppressed(sha256: str, ttl_s: float = 15.0, data_dir: Optional[Path] = None) -> None:
+    p = _echo_marker_path(data_dir)
+    p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        p.write_text(json.dumps({"sha256": sha256, "expires_at": time.time() + ttl_s}), encoding="utf-8")
+        os.chmod(p, 0o600)
+    except OSError:
+        pass
+
+
+def _is_echo_suppressed(sha256: str, data_dir: Optional[Path] = None) -> bool:
+    p = _echo_marker_path(data_dir)
+    if not p.is_file():
+        return False
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        if raw.get("sha256") == sha256 and float(raw.get("expires_at") or 0) > time.time():
+            return True
+    except (OSError, ValueError, TypeError):
+        pass
+    return False
+
+
+def read_aither_auth_token() -> Tuple[Optional[str], Optional[str]]:
+    """Return `(bearer_token, internal_key)` from env or `~/.aither/auth.json`. Never logged."""
+    env_tok = os.environ.get("AITHER_AUTH_TOKEN", "").strip()
+    env_key = (os.environ.get("AITHER_INTERNAL_KEY") or os.environ.get("AITHER_INTERNAL_API_KEY") or "").strip()
+    if env_tok or env_key:
+        return (env_tok or None), (env_key or None)
+    auth_file = Path.home() / ".aither" / "auth.json"
+    if not auth_file.is_file():
+        return None, None
+    try:
+        data = json.loads(auth_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    for k in ("access_token", "token", "bearer", "id_token"):
+        val = data.get(k)
+        if isinstance(val, str) and val.strip():
+            return val.strip(), None
+    return None, None
+
+
+def _mesh_ssl_context(origin: str) -> Optional[ssl.SSLContext]:
+    if not origin.startswith("https://"):
+        return None
+    for ca in (
+        Path("/etc/aither/tls/ca-chain.pem"),
+        Path.home() / ".aither" / "tls" / "ca-chain.pem",
+        Path("/var/mnt/c/AitherOS-Fresh/AitherOS/Library/Data/tls/ca-chain.pem"),
+    ):
+        if ca.is_file():
+            try:
+                return ssl.create_default_context(cafile=str(ca))
+            except Exception:
+                pass
+    # Private WireGuard mesh IPs (100.64.x.x) or loopback with self-signed internal CA
+    host = urllib.parse.urlsplit(origin).hostname or ""
+    if host.startswith("100.64.") or host in ("127.0.0.1", "localhost"):
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+    return ssl.create_default_context()
+
+
+def _mesh_endpoints(cfg: Optional[Dict[str, Any]] = None) -> List[Tuple[str, str]]:
+    """Return ordered `[(origin, prefix)]`: direct AitherMesh Strata first, public Veil fallback."""
+    c = cfg or load_clipboard_config()
+    out: List[Tuple[str, str]] = []
+    env_origin = os.environ.get("AWNIX_CLIPBOARD_SYNC_ORIGIN", "").strip().rstrip("/")
+    if env_origin:
+        prefix = "/api/clipboard" if "aitherium.com" in env_origin else "/clipboard"
+        out.append((env_origin, prefix))
+    mesh_o = str(c.get("mesh_origin") or "").strip().rstrip("/")
+    if mesh_o and all(mesh_o != x[0] for x in out):
+        out.append((mesh_o, "/clipboard"))
+    fb_o = str(c.get("fallback_origin") or "").strip().rstrip("/")
+    if fb_o and all(fb_o != x[0] for x in out):
+        out.append((fb_o, "/api/clipboard"))
+    return out
+
+
+def _mesh_http_json(
+    method: str,
+    rel_path: str,
+    payload: Optional[Dict[str, Any]] = None,
+    *,
+    timeout_s: float = 4.0,
+    cfg: Optional[Dict[str, Any]] = None,
+) -> Tuple[Optional[int], Optional[Dict[str, Any]], str]:
+    bearer, internal_key = read_aither_auth_token()
+    if not bearer and not internal_key:
+        return None, None, "not_signed_in"
+    headers = {"Accept": "application/json"}
+    if bearer:
+        headers["Authorization"] = f"Bearer {bearer}"
+    if internal_key:
+        headers["X-Internal-Key"] = internal_key
+    tenant = os.environ.get("AITHER_TENANT_ID", "").strip()
+    if tenant:
+        headers["X-Tenant-ID"] = tenant
+    body_bytes: Optional[bytes] = None
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    last_err = "no_endpoints"
+    for origin, prefix in _mesh_endpoints(cfg):
+        url = f"{origin}{prefix}{rel_path}"
+        req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s, context=_mesh_ssl_context(origin)) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                data = json.loads(raw) if raw.strip() else {}
+                return int(resp.status), data if isinstance(data, dict) else {"data": data}, origin
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")
+                parsed = json.loads(err_body)
+            except Exception:
+                parsed = {"error": err_body[:200] or f"HTTP {exc.code}"}
+            if exc.code in (400, 401, 403, 404, 413, 422):
+                return int(exc.code), parsed if isinstance(parsed, dict) else {"error": str(exc.code)}, origin
+            last_err = f"http_{exc.code}"
+        except Exception as exc:
+            last_err = f"{type(exc).__name__}:{exc}"
+    return None, None, last_err
+
+
+def enqueue_mesh_clip(job: Dict[str, Any], data_dir: Optional[Path] = None) -> Path:
+    """Write a durable spool job (`0600`) without blocking `wl-paste`."""
+    sd = spool_dir(data_dir)
+    # Cap spool size so long offline stretches never fill disk
+    existing = sorted(sd.glob("job-*.json"))
+    if len(existing) >= SPOOL_MAX_JOBS:
+        for old in existing[: len(existing) - SPOOL_MAX_JOBS + 1]:
+            try:
+                old.unlink(missing_ok=True)
+            except OSError:
+                pass
+    sha = str(job.get("sha256") or uuid.uuid4().hex)[:16]
+    fname = sd / f"job-{int(time.time() * 1000)}-{sha}.json"
+    record = dict(job)
+    record.setdefault("source_host", socket.gethostname())
+    record.setdefault("source_os", "linux-awnix")
+    record.setdefault("queued_at", time.time())
+    fname.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+    try:
+        os.chmod(fname, 0o600)
+    except OSError:
+        pass
+    return fname
+
+
+def drain_mesh_spool(
+    data_dir: Optional[Path] = None,
+    *,
+    cfg_path: Optional[Path] = None,
+    max_jobs: int = 25,
+) -> Dict[str, int]:
+    """Drain queued clipboard spool jobs to AitherStrata -> Vision OCR -> Nexus -> Flux."""
+    cfg = load_clipboard_config(cfg_path)
+    stats = {"sent": 0, "dropped": 0, "pending": 0, "errors": 0}
+    if not cfg.get("mesh_sync"):
+        return stats
+    sd = spool_dir(data_dir)
+    jobs = sorted(sd.glob("job-*.json"))
+    for jf in jobs[:max_jobs]:
+        try:
+            job = json.loads(jf.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            jf.unlink(missing_ok=True)
+            stats["dropped"] += 1
+            continue
+        kind = str(job.get("kind") or "text")
+        payload: Dict[str, Any] = {
+            "source_host": str(job.get("source_host") or socket.gethostname()),
+            "source_os": str(job.get("source_os") or "linux-awnix"),
+            "folder": str(job.get("folder") or "clipboard"),
+            "replicate": True,
+        }
+        if kind == "image":
+            img_p = Path(str(job.get("image_path") or ""))
+            if not img_p.is_file():
+                jf.unlink(missing_ok=True)
+                stats["dropped"] += 1
+                continue
+            raw_img = img_p.read_bytes()
+            if len(raw_img) > MAX_IMAGE_BYTES:
+                jf.unlink(missing_ok=True)
+                stats["dropped"] += 1
+                continue
+            payload["image_base64"] = base64.b64encode(raw_img).decode("ascii")
+            payload["filename"] = str(job.get("filename") or img_p.name)
+        else:
+            txt = str(job.get("text") or "")
+            if not txt.strip() or (cfg.get("secret_guard") and detect_secret(txt) is not None):
+                jf.unlink(missing_ok=True)
+                stats["dropped"] += 1
+                continue
+            payload["text"] = txt
+
+        code, _data, _origin = _mesh_http_json("POST", "/push", payload, timeout_s=8.0, cfg=cfg)
+        if code in (200, 201):
+            jf.unlink(missing_ok=True)
+            stats["sent"] += 1
+        elif code in (400, 413, 422):
+            # Permanent rejection (e.g., server secret guard or oversize) — drop cleanly
+            jf.unlink(missing_ok=True)
+            stats["dropped"] += 1
+        else:
+            stats["errors"] += 1
+            break
+    stats["pending"] = len(list(sd.glob("job-*.json")))
+    return stats
+
+
+def kb_search(
+    query: str = "",
+    *,
+    kind: Optional[str] = None,
+    source_host: Optional[str] = None,
+    pinned_only: bool = False,
+    limit: int = 20,
+    cfg_path: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """Hybrid search across the Mesh Clipboard KB (AitherNexus + Strata + local Vision OCR)."""
+    cfg = load_clipboard_config(cfg_path)
+    code, data, _origin = _mesh_http_json(
+        "POST",
+        "/search",
+        {
+            "query": query,
+            "kind": kind,
+            "source_host": source_host,
+            "pinned_only": pinned_only,
+            "include_screenshots": True,
+            "limit": limit,
+        },
+        timeout_s=3.5,
+        cfg=cfg,
+    )
+    if code == 200 and isinstance(data, dict) and isinstance(data.get("items"), list):
+        return data["items"]
+    return []
+
+
+def kb_recent(limit: int = 25, *, kind: Optional[str] = None, cfg_path: Optional[Path] = None) -> List[Dict[str, Any]]:
+    return kb_search("", kind=kind, limit=limit, cfg_path=cfg_path)
+
+
+def kb_pull(sha256: str, *, data_dir: Optional[Path] = None, cfg_path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    """Pull a clip by SHA-256 (or prefix) from the Mesh KB into the local Wayland clipboard."""
+    target = (sha256 or "").strip().lower()
+    if not target:
+        return None
+    items = kb_search("", limit=100, cfg_path=cfg_path)
+    hit = next((it for it in items if str(it.get("sha256") or "").lower().startswith(target)), None)
+    if hit is None:
+        return None
+    full_sha = str(hit.get("sha256") or target)
+    _mark_echo_suppressed(full_sha, ttl_s=15.0, data_dir=data_dir)
+    if hit.get("kind") == "image":
+        # Copy OCR text if present; if Strata download URL reachable, also save locally
+        text_val = str(hit.get("ocr_text") or hit.get("strata_path") or "")
+        if text_val:
+            copy_text(text_val)
+    else:
+        copy_text(str(hit.get("text") or ""))
+    return hit
+
+
+def kb_nuke(sha256: str, *, data_dir: Optional[Path] = None, cfg_path: Optional[Path] = None) -> bool:
+    """Tombstone a clip across Strata + Nexus + Flux AND remove matching local SQLite row."""
+    target = (sha256 or "").strip().lower()
+    if not target:
+        return False
+    cfg = load_clipboard_config(cfg_path)
+    code, _data, _origin = _mesh_http_json("DELETE", f"/{urllib.parse.quote(target)}", timeout_s=5.0, cfg=cfg)
+    # Also delete locally if present
+    conn = _connect(data_dir)
+    try:
+        conn.execute("DELETE FROM history WHERE lower(sha256) LIKE ?", (f"{target}%",))
+        conn.commit()
+    finally:
+        conn.close()
+    return code in (200, 204)
+
+
+def list_history_with_mesh(
+    query: str = "",
+    limit: int = 80,
+    data_dir: Optional[Path] = None,
+    cfg_path: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """Return local SQLite history merged with remote Mesh KB items (deduped by sha256)."""
+    local_rows = list_history(query=query, limit=limit, data_dir=data_dir)
+    cfg = load_clipboard_config(cfg_path)
+    if not cfg.get("mesh_sync"):
+        return local_rows
+    remote_items = kb_search(query=query, limit=min(limit, 30), cfg_path=cfg_path)
+    if not remote_items:
+        return local_rows
+    seen_sha = {str(r.get("sha256") or "") for r in local_rows}
+    merged = list(local_rows)
+    neg_id = -1
+    for it in remote_items:
+        sha = str(it.get("sha256") or "")
+        if sha and sha in seen_sha:
+            continue
+        if sha:
+            seen_sha.add(sha)
+        host = str(it.get("source_host") or "mesh")
+        kind = str(it.get("kind") or "text")
+        ocr = str(it.get("ocr_text") or "")
+        content = ocr if kind == "image" else str(it.get("text") or "")
+        preview = str(it.get("preview") or _make_preview(content or str(it.get("filename") or "")))
+        merged.append({
+            "id": neg_id,
+            "sha256": sha,
+            "content": content,
+            "preview": f"[@{host}] {preview}",
+            "pinned": bool(it.get("pinned", False)),
+            "kind": kind,
+            "remote": True,
+            "source_host": host,
+            "strata_path": str(it.get("strata_path") or ""),
+            "ocr_text": ocr,
+            "indexed": bool(it.get("indexed", False)),
+            "created_at": 0.0,
+            "updated_at": 0.0,
+        })
+        neg_id -= 1
+    return merged[:limit]
+
+
+def sync_daemon(data_dir: Optional[Path] = None, cfg_path: Optional[Path] = None) -> int:
+    """Long-running background loop draining clipboard spool to AitherMesh."""
+    while True:
+        cfg = load_clipboard_config(cfg_path)
+        interval = max(1, int(cfg.get("sync_interval_seconds") or 3))
+        try:
+            drain_mesh_spool(data_dir=data_dir, cfg_path=cfg_path)
+        except Exception as exc:
+            print(f"awnix-clipboard sync-daemon warning: {exc}", file=sys.stderr)
+        time.sleep(interval)
+
+
 def self_test() -> int:
     with tempfile.TemporaryDirectory(prefix="awnix-clip-test-") as td:
         dd = Path(td)
@@ -1040,6 +1460,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_es.add_argument("--sha256", required=True)
     p_es.add_argument("--delay", type=float, default=60.0)
 
+    sub.add_parser("sync-drain", help="drain queued local clips into the Mesh Clipboard KB")
+    sub.add_parser("sync-daemon", help="run background Mesh Clipboard KB sync daemon")
+
+    p_kbs = sub.add_parser("kb-search", help="hybrid semantic+exact search across Mesh Clipboard KB (including OCR)")
+    p_kbs.add_argument("query", nargs="?", default="")
+    p_kbs.add_argument("--kind", default=None)
+    p_kbs.add_argument("--host", default=None)
+    p_kbs.add_argument("--pinned", action="store_true")
+    p_kbs.add_argument("--limit", type=int, default=20)
+    p_kbs.add_argument("--json", action="store_true")
+
+    p_kbr = sub.add_parser("kb-recent", help="list recent clips from the Mesh Clipboard KB")
+    p_kbr.add_argument("--kind", default=None)
+    p_kbr.add_argument("--limit", type=int, default=20)
+    p_kbr.add_argument("--json", action="store_true")
+
+    p_kbp = sub.add_parser("kb-pull", help="pull a Mesh Clipboard KB item by sha256 into Wayland clipboard")
+    p_kbp.add_argument("sha256")
+
+    p_kbn = sub.add_parser("kb-nuke", help="tombstone/delete a clip across Strata, Nexus, Flux, and local DB")
+    p_kbn.add_argument("sha256")
+
     p_notes = sub.add_parser("notes", help="manage persistent scratchpad and notes")
     nsub = p_notes.add_subparsers(dest="notes_cmd")
     pnl = nsub.add_parser("list")
@@ -1122,6 +1564,44 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.cmd == "expire-secret":
         expire_clipboard_secret(args.sha256, args.delay)
         return 0
+    if args.cmd == "sync-drain":
+        res = drain_mesh_spool(data_dir=dd)
+        print(json.dumps(res))
+        return 0
+    if args.cmd == "sync-daemon":
+        return sync_daemon(data_dir=dd)
+    if args.cmd == "kb-search":
+        rows = kb_search(
+            query=args.query,
+            kind=args.kind,
+            source_host=args.host,
+            pinned_only=args.pinned,
+            limit=args.limit,
+        )
+        if args.json:
+            print(json.dumps(rows, indent=2))
+        else:
+            for r in rows:
+                print(f"{str(r.get('sha256',''))[:12]}\t{r.get('kind','text')}\t@{r.get('source_host','mesh')}\t{r.get('preview','')}")
+        return 0
+    if args.cmd == "kb-recent":
+        rows = kb_recent(limit=args.limit, kind=args.kind)
+        if args.json:
+            print(json.dumps(rows, indent=2))
+        else:
+            for r in rows:
+                print(f"{str(r.get('sha256',''))[:12]}\t{r.get('kind','text')}\t@{r.get('source_host','mesh')}\t{r.get('preview','')}")
+        return 0
+    if args.cmd == "kb-pull":
+        hit = kb_pull(args.sha256, data_dir=dd)
+        if hit is None:
+            print("not found", file=sys.stderr)
+            return 1
+        print(hit.get("text") or hit.get("ocr_text") or hit.get("strata_path") or "")
+        return 0
+    if args.cmd == "kb-nuke":
+        ok = kb_nuke(args.sha256, data_dir=dd)
+        return 0 if ok else 1
     if args.cmd == "notes":
         if args.notes_cmd == "list":
             rows = list_notes(data_dir=dd)

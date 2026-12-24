@@ -4708,7 +4708,11 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
                         disp.get_clipboard().set(content)
                     except Exception:
                         pass
-            _clipboard_module().copy_entry(int(item["id"]))
+            cmod = _clipboard_module()
+            if item.get("remote") and hasattr(cmod, "kb_pull"):
+                cmod.kb_pull(str(item.get("sha256") or ""))
+            else:
+                cmod.copy_entry(int(item["id"]))
             if auto_paste and os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"):
                 try:
                     subprocess.Popen(
@@ -4743,7 +4747,10 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
                     except Exception:
                         pass
                 last_clip_sig[0] = clipboard_db_signature(cmod)
-                rows = cmod.list_history(query=c_entry.get_text(), limit=80)
+                if hasattr(cmod, "list_history_with_mesh"):
+                    rows = cmod.list_history_with_mesh(query=c_entry.get_text(), limit=80)
+                else:
+                    rows = cmod.list_history(query=c_entry.get_text(), limit=80)
             except Exception:
                 rows = []
             if not rows:
@@ -4781,7 +4788,12 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
                 tl.set_max_width_chars(30)
                 if Pango is not None:
                     tl.set_ellipsize(Pango.EllipsizeMode.END)
-                if is_img:
+                if item.get("remote"):
+                    host = str(item.get("source_host") or "mesh")
+                    kind = str(item.get("kind") or "text").upper()
+                    kb_tag = " · KB" if item.get("indexed") else ""
+                    sub_txt = f"MESH @{host} · {kind}{kb_tag}"
+                elif is_img:
                     ip = str(item.get("image_path") or str(item.get("content") or "")[6:])
                     try:
                         kb = max(1, Path(ip).stat().st_size // 1024)
@@ -4810,12 +4822,18 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
                 del_b.add_css_class("obsidian-mode-btn")
                 del_b.set_valign(Gtk.Align.CENTER)
 
-                def _do_pin(_btn: Any, eid: int = int(item["id"])) -> None:
-                    _clipboard_module().toggle_pin(eid)
+                def _do_pin(_btn: Any, eid: int = int(item["id"]), it: Dict[str, Any] = item) -> None:
+                    cm = _clipboard_module()
+                    if not it.get("remote"):
+                        cm.toggle_pin(eid)
                     populate_clipboard(preserve_selection=True)
 
-                def _do_del(_btn: Any, eid: int = int(item["id"])) -> None:
-                    _clipboard_module().delete_entry(eid)
+                def _do_del(_btn: Any, eid: int = int(item["id"]), it: Dict[str, Any] = item) -> None:
+                    cm = _clipboard_module()
+                    if it.get("remote") and hasattr(cm, "kb_nuke"):
+                        cm.kb_nuke(str(it.get("sha256") or ""))
+                    else:
+                        cm.delete_entry(eid)
                     populate_clipboard(preserve_selection=False)
 
                 pin_b.connect("clicked", _do_pin)

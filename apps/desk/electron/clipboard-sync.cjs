@@ -108,17 +108,25 @@ function clipName(kind, digest, date) {
 }
 
 /**
- * The text payload Veil's clipboard app renders.
- * @returns {{name:string, bytes:Buffer, truncated:boolean}}
+ * The text payload Veil's clipboard app and Strata's Clipboard KB render/index.
+ * @returns {{name:string, bytes:Buffer, truncated:boolean, sha256:string}}
  */
-function textPayload(text, { now = new Date(), host = os.hostname() } = {}) {
+function textPayload(text, { now = new Date(), host = os.hostname(), sourceOs = process.platform } = {}) {
   const capped = capText(text);
-  const body = { text: capped.text, created_at: now.toISOString(), source_host: host };
+  const sha256 = hash(capped.text);
+  const body = {
+    sha256,
+    text: capped.text,
+    created_at: now.toISOString(),
+    source_host: host,
+    source_os: sourceOs,
+  };
   if (capped.truncated) body.truncated = true;
   return {
-    name: clipName("text", hash(text), now),
+    name: clipName("text", sha256, now),
     bytes: Buffer.from(JSON.stringify(body), "utf8"),
     truncated: capped.truncated,
+    sha256,
   };
 }
 
@@ -261,8 +269,83 @@ function setSyncEnabled(on, { file } = {}) {
   return Boolean(on);
 }
 
+/**
+ * Query the Mesh Clipboard Knowledge Base (hybrid Nexus semantic + Strata lexical + OCR).
+ * Tries direct AitherMesh origin first if configured, falling back to `app.aitherium.com`.
+ */
+async function searchClipboardKb(
+  query = "",
+  { origin, token, kind, sourceHost, pinnedOnly = false, limit = 20, fetchImpl = globalThis.fetch } = {},
+) {
+  const strataSync = require("./strata-sync.cjs");
+  const resolvedOrigin = origin || strataSync.syncOrigin().origin;
+  const authToken = token !== undefined ? token : strataSync.defaultToken();
+  if (!authToken) return { ok: false, items: [], reason: "not signed in" };
+  if (typeof fetchImpl !== "function") return { ok: false, items: [], reason: "no fetch available" };
+  const apiPath = resolvedOrigin.includes(":8136") ? "/clipboard/search" : "/api/clipboard/search";
+  try {
+    const res = await fetchImpl(`${resolvedOrigin}${apiPath}`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${authToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        query: String(query || ""),
+        kind: kind || undefined,
+        source_host: sourceHost || undefined,
+        pinned_only: Boolean(pinnedOnly),
+        include_screenshots: true,
+        limit,
+      }),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) return { ok: false, items: [], reason: (data && data.error) || `HTTP ${res.status}` };
+    return { ok: true, items: (data && Array.isArray(data.items) ? data.items : []), total: data ? data.total : 0 };
+  } catch (error) {
+    return { ok: false, items: [], reason: String((error && error.message) || error).slice(0, 200) };
+  }
+}
+
+/**
+ * Pull a clip from the Mesh KB into the local Electron clipboard with echo suppression
+ * so `createClipboardSync` never re-uploads a clip we just pulled.
+ */
+function pullClipToLocal(item, { clipboard = require("electron").clipboard, syncLoop } = {}) {
+  if (!item || typeof item !== "object") return false;
+  const text = item.kind === "image" ? String(item.ocr_text || item.strata_path || "") : String(item.text || "");
+  if (!text) return false;
+  clipboard.writeText(text);
+  if (syncLoop && typeof syncLoop.adoptCurrent === "function") {
+    syncLoop.adoptCurrent();
+  }
+  return true;
+}
+
+/** Tombstone/delete a clip across Strata + Nexus + Flux. */
+async function nukeClipboardItem(sha256, { origin, token, fetchImpl = globalThis.fetch } = {}) {
+  const sha = String(sha256 || "").trim().toLowerCase();
+  if (!/^[a-f0-9]{8,64}$/.test(sha)) return { ok: false, reason: "invalid sha256" };
+  const strataSync = require("./strata-sync.cjs");
+  const resolvedOrigin = origin || strataSync.syncOrigin().origin;
+  const authToken = token !== undefined ? token : strataSync.defaultToken();
+  if (!authToken) return { ok: false, reason: "not signed in" };
+  const apiPath = resolvedOrigin.includes(":8136") ? `/clipboard/${sha}` : `/api/clipboard/${sha}`;
+  try {
+    const res = await fetchImpl(`${resolvedOrigin}${apiPath}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${authToken}` },
+    });
+    const data = await res.json().catch(() => null);
+    return { ok: res.ok, data, reason: res.ok ? "" : ((data && data.error) || `HTTP ${res.status}`) };
+  } catch (error) {
+    return { ok: false, reason: String((error && error.message) || error).slice(0, 200) };
+  }
+}
+
 module.exports = {
   POLL_MS, MAX_TEXT_BYTES, MAX_IMAGE_BYTES, SECRET_PATTERNS,
   looksSecret, looksLikeKeyToken, entropy, capText, clipName, textPayload,
   createClipboardSync, electronReader, syncEnabled, setSyncEnabled,
+  searchClipboardKb, pullClipToLocal, nukeClipboardItem,
 };
