@@ -456,8 +456,8 @@ def _app_body_markup(app_id: str) -> str:
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
               <button class="btn primary" onclick="dmEngineStart()">Start Local Engine (:8480)</button>
-              <a class="btn alt" href="http://127.0.0.1:8480/" target="_blank" rel="noreferrer">Open Full 3D Lab ↗</a>
-              <button class="btn" onclick="copyText('http://127.0.0.1:8480/mcp')">Copy MCP URL</button>
+              <a id="dm-engine-open" class="btn alt" href="http://127.0.0.1:8480/" target="_blank" rel="noreferrer">Open Full 3D Lab ↗</a>
+              <button class="btn" onclick="copyText((STATE && STATE.darkmatter_engine && STATE.darkmatter_engine.mcp_url) || 'http://127.0.0.1:8480/mcp')">Copy MCP URL</button>
             </div>
           </div>
         </div>
@@ -839,6 +839,8 @@ function hydrateApp(d) {{
     document.getElementById('dm-engine-status').textContent = de.online
       ? `LIVE at ${{de.url}} · MCP at ${{de.mcp_url}}`
       : (de.repo_found ? `Engine stopped (${{de.repo_path}}) — click Start Local Engine (:8480).` : 'darkmatter-core repo not found.');
+    const openA = document.getElementById('dm-engine-open');
+    if (openA && de.url) openA.href = de.url;
     const fr = document.getElementById('dm-engine-frame');
     if (de.online && fr && fr.src === 'about:blank') fr.src = de.url;
     document.getElementById('dm-scenarios').textContent = JSON.stringify(de.scenarios || [], null, 2);

@@ -1075,17 +1075,26 @@ def get_app_state(app_id: str, *, home: Optional[Path] = None) -> Tuple[int, Dic
 
     if app_id == "darkmatter-engine":
         repo = discover_darkmatter_core_dir(home=home)
+        dm_host = "127.0.0.1"
         up = _tcp_open("127.0.0.1", 8480)
-        hz = _http_json("http://127.0.0.1:8480/healthz", timeout=1.2) if up else {"ok": False}
-        scenarios = _http_json("http://127.0.0.1:8480/api/scenarios", timeout=1.2) if up else {"ok": False}
-        tools = _http_json("http://127.0.0.1:8480/api/tools", timeout=1.2) if up else {"ok": False}
+        if not up:
+            # Automatically fail over to live AitherMesh DarkMatter Core host (e.g. RTX 5090 desktop-wsl 100.64.0.2)
+            fleet_host = os.environ.get("AITHER_DARKMATTER_HOST", "100.64.0.2").strip() or "100.64.0.2"
+            if _tcp_open(fleet_host, 8480, timeout=0.6):
+                dm_host = fleet_host
+                up = True
+        dm_base = f"http://{dm_host}:8480"
+        hz = _http_json(f"{dm_base}/healthz", timeout=1.2) if up else {"ok": False}
+        scenarios = _http_json(f"{dm_base}/api/scenarios", timeout=1.2) if up else {"ok": False}
+        tools = _http_json(f"{dm_base}/api/tools", timeout=1.2) if up else {"ok": False}
         base["darkmatter_engine"] = {
             "repo_found": repo is not None,
             "repo_path": str(repo) if repo else "",
             "online": up and bool(hz.get("ok")),
+            "host": dm_host,
             "port": 8480,
-            "url": "http://127.0.0.1:8480/",
-            "mcp_url": "http://127.0.0.1:8480/mcp",
+            "url": f"{dm_base}/",
+            "mcp_url": f"{dm_base}/mcp",
             "health": hz.get("data") if hz.get("ok") else None,
             "scenarios": scenarios.get("data") if scenarios.get("ok") else [],
             "tools": tools.get("data") if tools.get("ok") else [],
