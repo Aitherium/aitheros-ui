@@ -218,6 +218,223 @@ def test_aither_tui_and_resolve_llm_env_never_hardcode_unavailable_aitherzeal(tm
     assert list(reconciled["custom_providers"][0]["models"].keys()) == ["aitherbits-4b-v3-omni"]
 
 
+def test_gpu_posture_switch_rewrites_remote_llm_urls_and_releases_media_lease(tmp_path: Path) -> None:
+    script = LINUX_DIR / "awzeal-model-posture"
+    local_copy = tmp_path / "awzeal-model-posture"
+    local_copy.write_bytes(script.read_bytes().replace(b"\r\n", b"\n"))
+    local_copy.chmod(0o755)
+
+    aither_home = tmp_path / ".aither"
+    aither_home.mkdir(parents=True)
+    (aither_home / "awsh-llm-resolved.env").write_text(
+        "AITHER_LLM_URL=http://100.64.0.2:8126/v1\n"
+        "AITHER_LLM_BASE_URL=http://100.64.0.2:8126/v1\n"
+        "AITHER_LOCAL_LLM_URL=http://100.64.0.2:8126\n"
+        "AITHER_LLM_MODEL=aitherzeal-35b\n"
+        "AITHER_MODEL=aitherzeal-35b-engineer-mixed\n"
+        "AWNIX_DISPLAY_MODEL=aitherzeal-35b\n"
+        "AWVISION_URL=http://100.64.0.1:8124\n"
+        "AWVISION_MODEL=aitherzeal-35b-engineer-mixed\n",
+        encoding="utf-8",
+    )
+    (aither_home / "media-hub-gpu-lease.json").write_text(
+        json.dumps({"state": "active", "owner": "media-hub", "inference_route": "dgx"}),
+        encoding="utf-8",
+    )
+
+    models_dir = tmp_path / "models"
+    models_dir.mkdir(parents=True)
+    (models_dir / "AitherBits-4B-v3-Hadamard-PTQ2_A32.gguf").write_bytes(b"gguf")
+
+    env = dict(os.environ)
+    env.update({
+        "HOME": str(tmp_path),
+        "AITHER_HOME": str(aither_home),
+        "AWZEAL_MODEL_DIR": str(models_dir),
+        "AWPOOL_STATE_FILE": str(tmp_path / ".config" / "aither" / "active-posture.json"),
+        "AWZEAL_SKIP_SYSTEMCTL": "1",
+        "AWZEAL_SKIP_WAYBAR_SIGNAL": "1",
+    })
+    subprocess.run([str(local_copy), "set", "skydive-4b-omni"], env=env, capture_output=True, text=True, check=True)
+
+    renv = (aither_home / "awsh-llm-resolved.env").read_text(encoding="utf-8")
+    assert "AITHER_LLM_URL=http://127.0.0.1:10000/v1" in renv
+    assert "AITHER_LLM_BASE_URL=http://127.0.0.1:10000/v1" in renv
+    assert "AITHER_LOCAL_LLM_URL=http://127.0.0.1:10000" in renv
+    assert "AITHER_LLM_MODEL=aitherbits-4b-v3-omni" in renv
+    assert "AITHER_MODEL=aitherbits-4b-v3-omni" in renv
+    assert "AWVISION_URL=http://127.0.0.1:10000" in renv
+    assert "AWVISION_MODEL=aitherbits-4b-v3-omni" in renv
+
+    lease = json.loads((aither_home / "media-hub-gpu-lease.json").read_text(encoding="utf-8"))
+    assert lease["state"] == "released"
+    assert "skydive-4b-omni" in lease["released_by"]
+
+
+def test_media_hub_gpu_lease_preserves_and_restores_omni_posture(tmp_path: Path) -> None:
+    posture_copy = tmp_path / "awzeal-model-posture"
+    posture_copy.write_bytes((LINUX_DIR / "awzeal-model-posture").read_bytes().replace(b"\r\n", b"\n"))
+    posture_copy.chmod(0o755)
+
+    lease_copy = tmp_path / "media-hub-gpu-lease"
+    lease_copy.write_bytes((LINUX_DIR / "media-hub-gpu-lease").read_bytes().replace(b"\r\n", b"\n"))
+    lease_copy.chmod(0o755)
+
+    aither_home = tmp_path / ".aither"
+    models_dir = tmp_path / "models"
+    models_dir.mkdir(parents=True)
+    (models_dir / "AitherBits-4B-v3-Hadamard-PTQ2_A32.gguf").write_bytes(b"gguf")
+
+    env = dict(os.environ)
+    env.update({
+        "HOME": str(tmp_path),
+        "AITHER_HOME": str(aither_home),
+        "AWZEAL_MODEL_DIR": str(models_dir),
+        "AWPOOL_STATE_FILE": str(tmp_path / ".config" / "aither" / "active-posture.json"),
+        "AWZEAL_POSTURE_BIN": str(posture_copy),
+        "AWZEAL_SKIP_SYSTEMCTL": "1",
+        "AWZEAL_SKIP_WAYBAR_SIGNAL": "1",
+    })
+    subprocess.run([str(posture_copy), "set", "skydive-4b-omni"], env=env, capture_output=True, text=True, check=True)
+    subprocess.run([str(lease_copy), "acquire"], env=env, capture_output=True, text=True, check=True)
+
+    ldoc = json.loads((aither_home / "media-hub-gpu-lease.json").read_text(encoding="utf-8"))
+    assert ldoc["state"] == "active"
+    assert ldoc["previous_posture"] == "skydive-4b-omni"
+
+    pdoc_leased = json.loads((aither_home / "model-posture.json").read_text(encoding="utf-8"))
+    assert pdoc_leased["posture"] == "media-orchestrator-4b"
+
+    res_rel = subprocess.run([str(lease_copy), "release", "--restore-local"], env=env, capture_output=True, text=True, check=True)
+    assert "restored skydive-4b-omni" in res_rel.stdout
+    pdoc_restored = json.loads((aither_home / "model-posture.json").read_text(encoding="utf-8"))
+    assert pdoc_restored["posture"] == "skydive-4b-omni"
+
+
+def test_resolve_llm_env_prefers_local_gpu_then_spark_over_5090(tmp_path: Path) -> None:
+    import http.server
+    import threading
+
+    def make_handler(health_doc: dict, models_doc: dict):
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = json.dumps(health_doc if self.path == "/health" else models_doc).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+        return H
+
+    srv_cpu = http.server.HTTPServer(("127.0.0.1", 0), make_handler(
+        {"status": "ok", "model": "aitherbits-4b-v3-omni", "engine": "awzeal-bonsai-c", "aitherkvcache": {"backend": "cpu"}},
+        {"data": [{"id": "aitherbits-4b-v3-omni"}]},
+    ))
+    srv_gpu = http.server.HTTPServer(("127.0.0.1", 0), make_handler(
+        {"status": "ok", "model": "aitherbits-4b-v3-omni", "engine": "awzeal-d", "vision": True, "aitherkvcache": {"backend": "cuda"}},
+        {"data": [{"id": "aitherbits-4b-v3-omni"}]},
+    ))
+    srv_spark = http.server.HTTPServer(("127.0.0.1", 0), make_handler(
+        {"status": "ok", "model": "aitherzeal-35b-engineer-mixed"},
+        {"data": [{"id": "aitherzeal-35b-engineer-mixed"}]},
+    ))
+    srv_5090 = http.server.HTTPServer(("127.0.0.1", 0), make_handler(
+        {"status": "ok", "model": "aitherzeal-35b"},
+        {"data": [{"id": "aitherzeal-35b"}]},
+    ))
+    servers = [srv_cpu, srv_gpu, srv_spark, srv_5090]
+    threads = [threading.Thread(target=s.serve_forever, daemon=True) for s in servers]
+    for t in threads:
+        t.start()
+
+    try:
+        resolve_copy = tmp_path / "awnix-resolve-llm-env"
+        resolve_copy.write_bytes((LINUX_DIR / "awnix-resolve-llm-env").read_bytes().replace(b"\r\n", b"\n"))
+        resolve_copy.chmod(0o755)
+
+        out1 = tmp_path / "out_gpu.env"
+        env1 = dict(os.environ)
+        env1.update({
+            "AWNIX_LLM_ENV_OUT": str(out1),
+            "AWNIX_LOCAL_LLM_PROBE_URL": f"http://127.0.0.1:{srv_gpu.server_port}",
+            "AWNIX_SPARK_PROBE_URL": f"http://127.0.0.1:{srv_spark.server_port}",
+            "AWNIX_5090_PROBE_URL": f"http://127.0.0.1:{srv_5090.server_port}",
+            "AWNIX_SKIP_SYSTEMCTL": "1",
+        })
+        subprocess.run([str(resolve_copy)], env=env1, check=True)
+        txt1 = out1.read_text(encoding="utf-8")
+        assert f"AITHER_LLM_URL=http://127.0.0.1:{srv_gpu.server_port}/v1" in txt1
+        assert "AITHER_LLM_MODEL=aitherbits-4b-v3-omni" in txt1
+        assert "AITHER_MODEL=aitherbits-4b-v3-omni" in txt1
+        assert f"AWVISION_URL=http://127.0.0.1:{srv_gpu.server_port}" in txt1
+
+        out2 = tmp_path / "out_cpu_fallback.env"
+        env2 = dict(os.environ)
+        env2.update({
+            "AWNIX_LLM_ENV_OUT": str(out2),
+            "AWNIX_LOCAL_LLM_PROBE_URL": f"http://127.0.0.1:{srv_cpu.server_port}",
+            "AWNIX_SPARK_PROBE_URL": f"http://127.0.0.1:{srv_spark.server_port}",
+            "AWNIX_5090_PROBE_URL": f"http://127.0.0.1:{srv_5090.server_port}",
+            "AWNIX_SKIP_SYSTEMCTL": "1",
+        })
+        subprocess.run([str(resolve_copy)], env=env2, check=True)
+        txt2 = out2.read_text(encoding="utf-8")
+        assert f"AITHER_LLM_URL=http://127.0.0.1:{srv_spark.server_port}/v1" in txt2
+        assert "AITHER_LLM_MODEL=aitherzeal-35b-engineer-mixed" in txt2
+        assert "AITHER_MODEL=aitherzeal-35b-engineer-mixed" in txt2
+    finally:
+        for s in servers:
+            s.shutdown()
+            s.server_close()
+
+
+def test_fleet_checkin_heals_stale_96_model_sync_and_cpu_voice_cloner_lease(tmp_path: Path) -> None:
+    import importlib.machinery
+    import importlib.util
+    import sys
+
+    loader = importlib.machinery.SourceFileLoader("awnix_fleet_checkin_heal_test", str(LINUX_DIR / "awnix-fleet-checkin"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[loader.name] = mod
+    loader.exec_module(mod)
+
+    dropin_dir = tmp_path / ".config" / "systemd" / "user" / "awsh-agent.service.d"
+    dropin_dir.mkdir(parents=True)
+    (dropin_dir / "95-mesh-llm-and-awm.conf").write_text("[Service]\nExecStartPre=-%h/.local/bin/awnix-resolve-llm-env\n", encoding="utf-8")
+    f96 = dropin_dir / "96-model-sync.conf"
+    f96.write_text("[Service]\nEnvironment=AITHER_LLM_MODEL=aitherzeal-35b-engineer-mixed\nEnvironment=AITHER_MODEL=aitherzeal-35b-engineer-mixed\n", encoding="utf-8")
+
+    qdir = tmp_path / ".config" / "containers" / "systemd"
+    qdir.mkdir(parents=True)
+    vc = qdir / "aitheros-addon-voice-cloner.container"
+    vc.write_text(
+        "[Unit]\n"
+        "Description=Voice cloner\n"
+        "After=media-hub-gpu-lease.service\n"
+        "Wants=media-hub-gpu-lease.service\n"
+        "[Container]\n"
+        "Environment=AITHER_GPU_ARBITER=false\n"
+        "Environment=AITHER_VOICE_CLONE_DEVICE=cpu\n",
+        encoding="utf-8",
+    )
+
+    res = mod._heal_stale_llm_dropins_and_cpu_voice_lease(tmp_path)
+    assert res["removed_96_model_sync"] is True
+    assert res["healed_voice_cloner_quadlet"] is True
+    assert not f96.exists()
+    vc_after = vc.read_text(encoding="utf-8")
+    assert "media-hub-gpu-lease.service" not in vc_after
+    assert "Environment=AITHER_VOICE_CLONE_DEVICE=cpu" in vc_after
+
+    # Second run is a clean idempotent no-op
+    res2 = mod._heal_stale_llm_dropins_and_cpu_voice_lease(tmp_path)
+    assert res2 == {"removed_96_model_sync": False, "healed_voice_cloner_quadlet": False}
+
+
 def test_aithercore_omni_units_postures_and_fleet_checkin(tmp_path: Path) -> None:
     for size, expected_model, expected_vram in (
         ("3b", "aithercore-3b-omni", 3400),
