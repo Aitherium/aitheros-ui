@@ -2473,7 +2473,7 @@ function createEncasingShell({
           resolve(res.statusCode === 200);
         });
         req.on("error", () => resolve(false));
-        req.on("timeout", () => { try { req.destroy(); } catch {} resolve(false); });
+        req.on("timeout", () => { try { req.destroy(); } catch { /* ignore */ } resolve(false); });
       } catch {
         resolve(false);
       }
