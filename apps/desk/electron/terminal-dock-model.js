@@ -15,8 +15,38 @@
   /** How often the dock re-reads the daemon's session list. */
   const POLL_MS = 3000;
 
+  /** Non-PTY agent relay sessions emit plain UTF-8 `\n` text.delta instead of PTY `\r\n`. */
+  const NON_PTY_HARNESSES = new Set(["awdk", "aither", "group"]);
+  const PRIMARY_SHELL_HARNESSES = new Set(["terminal", "awsh", "aither-tui"]);
+  const BACKGROUND_TITLE_RE = /^(?:\[awrise:|fix wake:|triage wake:)/i;
+
   function live(s) {
     return Boolean(s) && s.state !== "exited";
+  }
+
+  function isNonPtySession(s) {
+    if (!s) return false;
+    const transport = String(s.transport || "").toLowerCase();
+    if (transport === "http-stream") return true;
+    if (transport === "pty") return false;
+    return NON_PTY_HARNESSES.has(String(s.harness || "").toLowerCase());
+  }
+
+  function isBackgroundSession(s) {
+    if (!s) return false;
+    if (String(s.owner || "").toLowerCase() === "awrise") return true;
+    return BACKGROUND_TITLE_RE.test(String(s.label || s.title || "").trim());
+  }
+
+  /**
+   * Pick an existing live interactive PTY session for standalone AitherShell autostart.
+   * Never hijacks headless background wakes (`awrise` / `fix wake:` / `http-stream` `awdk`).
+   */
+  function pickAutostartSession(sessions) {
+    const eligible = (sessions || []).filter((s) => live(s) && !isBackgroundSession(s) && !isNonPtySession(s));
+    if (!eligible.length) return null;
+    const primary = eligible.find((s) => PRIMARY_SHELL_HARNESSES.has(String(s.harness || "").toLowerCase()));
+    return primary || eligible[0];
   }
 
   /** Sessions still running. */
@@ -73,5 +103,8 @@
       .slice(0, limit);
   }
 
-  return { POLL_MS, diffSessions, resumeChoices, runningCount, stripOrder, summary };
+  return {
+    POLL_MS, diffSessions, isBackgroundSession, isNonPtySession,
+    pickAutostartSession, resumeChoices, runningCount, stripOrder, summary,
+  };
 });

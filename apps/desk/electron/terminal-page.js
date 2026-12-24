@@ -682,18 +682,36 @@
     }
   }
 
+  function isNonPtySession(info) {
+    if (model && typeof model.isNonPtySession === "function") return model.isNonPtySession(info);
+    if (!info) return false;
+    const tr = String(info.transport || "").toLowerCase();
+    if (tr === "http-stream") return true;
+    const h = String(info.harness || "").toLowerCase();
+    return h === "awdk" || h === "aither" || h === "group";
+  }
+
+  function isBackgroundSession(info) {
+    if (model && typeof model.isBackgroundSession === "function") return model.isBackgroundSession(info);
+    if (!info) return false;
+    if (String(info.owner || "").toLowerCase() === "awrise") return true;
+    return /^(?:\[awrise:|fix wake:|triage wake:)/i.test(String(info.label || info.title || "").trim());
+  }
+
   function addTab(info, { afterId = null, customName = "" } = {}) {
     if (tabs.has(info.id)) return show(info.id);
     const pane = document.createElement("div");
     pane.className = "pane";
     pane.hidden = true;
     $("panes").appendChild(pane);
+    const nonPty = isNonPtySession(info);
     const term = new window.Terminal({ fontFamily: "JetBrains Mono, Cascadia Mono, Fira Code, Consolas, monospace", fontSize: 15,
-      cursorBlink: true, scrollback: 10000, allowProposedApi: false, theme: theme() });
+      cursorBlink: true, scrollback: 10000, allowProposedApi: false, convertEol: nonPty, theme: theme() });
     const fit = new window.FitAddon.FitAddon();
     term.loadAddon(fit);
     term.open(pane);
-    const t = { term, fit, pane, info: { ...info }, seq: 0, respawning: false, userClosed: false };
+    const t = { term, fit, pane, info: { ...info }, seq: 0, respawning: false, userClosed: false,
+      nonPty, lineBuf: "", wroteDelta: false };
     tabs.set(info.id, t);
     if (customName && String(customName).trim()) customNames.set(info.id, String(customName).trim());
     syncOrder();
@@ -742,6 +760,45 @@
     term.onData((data) => {
       if (t.info.state === "exited") {
         if (data === "\r" || data === "\n") void respawnTab(info.id, { reason: "user requested reconnect" });
+        return;
+      }
+      if (t.nonPty) {
+        if (data === "\u0003") {
+          t.lineBuf = "";
+          t.term.write("^C\r\n");
+          void api.interrupt(info.id).then((r) => {
+            if (r && !r.ok && r.error) status(String(r.error));
+          });
+          return;
+        }
+        // Non-PTY agent relay sessions expect complete turns, not raw keystrokes or ANSI escapes.
+        if (data.startsWith("\u001b")) return;
+        for (const ch of data) {
+          const code = ch.charCodeAt(0);
+          if (ch === "\r" || ch === "\n") {
+            const line = t.lineBuf.trim();
+            t.lineBuf = "";
+            t.term.write("\r\n");
+            if (line) {
+              void api.input(info.id, line).then((r) => {
+                if (!r || r.ok) return;
+                const err = String(r.error || "");
+                status(err);
+                if (r.status === 404 || /not found|no such session|exited|closed|gone/i.test(err)) {
+                  markTabDead(info.id, { reason: "awsh daemon restarted", autoRespawn: false });
+                }
+              });
+            }
+          } else if (code === 127 || code === 8) {
+            if (t.lineBuf.length > 0) {
+              t.lineBuf = t.lineBuf.slice(0, -1);
+              t.term.write("\b \b");
+            }
+          } else if (code >= 32) {
+            t.lineBuf += ch;
+            t.term.write(ch);
+          }
+        }
         return;
       }
       void api.input(info.id, data).then((r) => {
@@ -848,8 +905,16 @@
     const ev = payload.event || {};
     if (Number(ev.seq) <= t.seq) return; // a re-attach replays; write each event once
     t.seq = Number(ev.seq) || t.seq;
-    if (ev.kind === "text.delta" && ev.text) t.term.write(ev.text);
-    else if (ev.kind === "session.exited") {
+    if (ev.kind === "text.delta" && ev.text) {
+      t.wroteDelta = true;
+      t.term.write(ev.text);
+    } else if (ev.kind === "turn.started" && t.nonPty && t.wroteDelta) {
+      t.term.write("\r\n");
+      t.wroteDelta = false;
+    } else if (ev.kind === "turn.completed" && t.nonPty && t.wroteDelta) {
+      t.term.write("\r\n");
+      t.wroteDelta = false;
+    } else if (ev.kind === "session.exited") {
       t.info.state = "exited";
       const code = ev.data && ev.data.exit_code != null ? ev.data.exit_code : "";
       t.term.write(`\r\n\x1b[2m[session ended${code !== "" ? `, exit ${code}` : ""}]\x1b[0m\r\n`);
@@ -1015,13 +1080,15 @@
     if (kind === "resume") {
       const l = await api.list();
       const running = ((l && l.ok && l.sessions) || [])
-        .filter((s) => s.state !== "exited" && !tabs.has(s.id));
+        .filter((s) => s.state !== "exited" && !tabs.has(s.id) && !isBackgroundSession(s));
       if (!running.length) return status("Nothing to resume — Open a shell starts one.");
-      if (typeof api.resume === "function") {
-        const r = await api.resume(running[0].id, running[0].cwd || "");
+      const pick = (model && typeof model.pickAutostartSession === "function" && model.pickAutostartSession(running))
+        || running[0];
+      if (typeof api.resume === "function" && pick.harness === "claude") {
+        const r = await api.resume(pick.id, pick.cwd || "");
         if (r && r.ok) { addTab(r.session); if (DOCK) void refresh(); return; }
       }
-      addTab(running[0]);
+      addTab(pick);
       return;
     }
     const pattern = kind === "routine" ? /routine|awrise|agent|awsh/i : /shell|bash|pwsh|powershell|sh\b/i;
@@ -1481,11 +1548,17 @@
     const l = await api.list();
     if (DOCK) { daemonUp = Boolean(l && l.ok); known = (l && l.ok && l.sessions) || []; }
     const byId = new Map(((l && l.ok && l.sessions) || []).map((s) => [s.id, s]));
-    for (const id of want) if (byId.has(id) && !tabs.has(id)) addTab(byId.get(id));
-    // If launched via `awdesk terminal` with zero restored tabs, drop directly into a live shell.
+    for (const id of want) {
+      const s = byId.get(id);
+      if (s && !tabs.has(id) && (!autostart || !isBackgroundSession(s))) addTab(s);
+    }
+    // If launched via `awdesk terminal` with zero restored tabs, drop directly into a live
+    // interactive PTY shell — never hijack a headless background awrise wake-fix session.
     if (!DOCK && tabs.size === 0 && autostart) {
-      const running = [...byId.values()].filter((s) => s.state !== "exited");
-      if (running.length) addTab(running[0]);
+      const pick = model && typeof model.pickAutostartSession === "function"
+        ? model.pickAutostartSession([...byId.values()])
+        : [...byId.values()].find((s) => s.state !== "exited" && !isBackgroundSession(s) && !isNonPtySession(s));
+      if (pick) addTab(pick);
       else await startDirect(autostart, query.get("cwd") || "");
     }
     renderStrip();
