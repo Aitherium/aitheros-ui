@@ -1,13 +1,13 @@
 [Unit]
 Description=AitherBits-4B v3 Hadamard Omni (Native Audio + Vision + Skydive Grounder on RTX 5070, awzeal-d :10000)
 ConditionUser=!root
-Conflicts=awzeal-orchestrator.service awnix-model.service awzeal-v2-5070.service awzeal-35b-128e-omni.service awzeal-aitherbits-4b.service awzeal-local-gpu.service awzeal-loyal-6gb-5070.service
+Conflicts=awzeal-orchestrator.service awnix-model.service awzeal-v2-5070.service awzeal-35b-128e-omni.service awzeal-aitherbits-4b.service awzeal-local-gpu.service awzeal-loyal-6gb-5070.service awzeal-aithercore-3b-omni.service awzeal-aithercore-8b-omni.service awzeal-aithercore-14b-omni.service
 After=default.target
 ConditionPathExists=%h/.local/share/awnix/models/AitherBits-4B-v3-Hadamard-PTQ2_A32.gguf
 
 [Service]
 Type=simple
-Environment=LD_LIBRARY_PATH=%h/awzeal-dyn/out-v3:%h/awzeal-dyn/out-bonsai:/usr/local/cuda/lib64:/usr/local/cuda/targets/x86_64-linux/lib:/opt/awzeal/out-bonsai
+Environment=LD_LIBRARY_PATH=%h/awzeal-dyn/out-aithercore-omni:%h/awzeal-dyn/out-v3:%h/awzeal-dyn/out-bonsai:/usr/local/cuda/lib64:/usr/local/cuda/targets/x86_64-linux/lib:/opt/awzeal/out-bonsai
 Environment=AWZEAL_KV_FP16=1
 Environment=AWZEAL_PREFIX_KV=1
 Environment=AWZEAL_PKV_MIN_TOKENS=64
@@ -20,7 +20,7 @@ ExecStart=%h/.local/bin/awzeal-d \
   --mmproj %h/.local/share/awnix/models/Ternary-Bonsai-2-4B-mmproj-Q8_0.gguf \
   --audio-proj %h/.local/share/awnix/models/AitherBits-4B-v3-WhisperBase-AudioProj.audioproj.gguf \
   --whisper-gguf %h/.local/share/awnix/models/whisper-base-q8_0.gguf \
-  --lib %h/awzeal-dyn/out-v3/libawzeal_qwen4_v2.so \
+  --lib %h/awzeal-dyn/out-aithercore-omni/libawzeal_cuda.so \
   --model-id aitherbits-4b-v3-omni \
   --extra-aliases aitherbits-4b,aither-bits-4b,aither-grounder,bonsai2-4b,bonsai2.5-27b-5070,default \
   --host 127.0.0.1 \
