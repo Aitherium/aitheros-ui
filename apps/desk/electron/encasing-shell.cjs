@@ -860,7 +860,7 @@ function createEncasingShell({
   });
   const notesPath = path.join(os.homedir(), ".aither", "notes.md");
   const rolodexPath = path.join(os.homedir(), ".aither", "rolodex.json");
-  const ROLODEX_SCHEMA_VERSION = 11;
+  const ROLODEX_SCHEMA_VERSION = 12;
   const DEFAULT_DESK_ROLODEX = [
     { id: "darkmatters", title: "Dark Matters", subtitle: "The Lattice Realm — private RPG & 3D world (local :8799 or fleet)", kind: "app", target: "darkmatters", deck: "Play", favorite: true, openMode: "window", adminOnly: true, order: 0 },
     { id: "saga-studio", title: "Saga + World Studio", subtitle: "Worlds, Play, DarkMatter × Iris × Genie 4", kind: "app", target: "saga", deck: "Play", favorite: true, openMode: "window", order: 1 },
@@ -896,6 +896,7 @@ function createEncasingShell({
     { id: "zeroauthy", title: "ZeroAuthy IdP", subtitle: "Self-hosted Apache-2.0 OIDC, MFA & SSO identity provider", kind: "app", target: "zeroauthy", deck: "Ops", favorite: false, openMode: "window", order: 31 },
     { id: "wallets", title: "Agent Wallets", subtitle: "Per-agent budgets, kill-switch, approvals, Plutus P&L & SaaS revenue", kind: "app", target: "wallets", deck: "Ops", favorite: true, openMode: "window", adminOnly: true, order: 32 },
     { id: "aither-studio", title: "Aither Studio", subtitle: "Iris × Eusyra — Image, Video, Film, Audio & Creator Studio (iris.aitherium.com / iris.a30.run)", kind: "app", target: "aither-studio", deck: "Create", favorite: true, openMode: "window", order: 33 },
+    { id: "aither-aac", title: "AitherAAC Voice Board", subtitle: "Free offline-first AAC voice board — touch, tremor hold, 1/2-switch scan & hands-free eye/head/mouth (:9470)", kind: "app", target: "aither-aac", deck: "Create", favorite: true, openMode: "window", order: 34 },
   ];
 
   function migrateRolodexList(raw, ver = 1) {
@@ -2450,6 +2451,72 @@ function createEncasingShell({
     openFn(localUrl, matchRe, opts);
   }
 
+  function openLocalAac(route = "/", opts = {}) {
+    const port = Number(process.env.AWNIX_AAC_PORT || 9470) || 9470;
+    const cleanRoute = route && String(route).startsWith("/") ? String(route) : `/${String(route || "")}`;
+    const localBase = `http://127.0.0.1:${port}`;
+    const localUrl = `${localBase}${cleanRoute}`;
+    const fallbackUrl = "https://app.aitherium.com/aac";
+    const winOpts = {
+      width: 1280,
+      height: 860,
+      title: "AitherAAC Voice Board",
+      key: "aither-aac",
+      standalone: true,
+      ...opts,
+    };
+    const probeHealth = () => new Promise((resolve) => {
+      try {
+        const req = http.get(`${localBase}/health`, { timeout: 600 }, (res) => {
+          res.resume();
+          resolve(res.statusCode === 200);
+        });
+        req.on("error", () => resolve(false));
+        req.on("timeout", () => { try { req.destroy(); } catch {} resolve(false); });
+      } catch {
+        resolve(false);
+      }
+    });
+    const tryStartDaemon = () => {
+      try {
+        const candidates = [
+          path.join(os.homedir(), ".local", "bin", "awnix-aac"),
+          path.resolve(__dirname, "..", "..", "..", "desktop", "linux", "awnix-aac"),
+        ];
+        const script = candidates.find((p) => { try { return fs.existsSync(p); } catch { return false; } });
+        if (!script) return false;
+        const py = process.platform === "win32" ? "python" : "python3";
+        const child = spawn(py, [script, "--serve", "--port", String(port), "--no-open"], {
+          detached: true,
+          stdio: "ignore",
+          windowsHide: true,
+        });
+        child.unref();
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    probeHealth().then(async (alive) => {
+      if (alive) {
+        openStandaloneApp(localUrl, /aither.?aac|127\.0\.0\.1:9470/i, winOpts);
+        return;
+      }
+      if (process.env.AITHER_TEST_OFFLINE !== "1" && tryStartDaemon()) {
+        for (let i = 0; i < 12; i += 1) {
+          await new Promise((r) => setTimeout(r, 150));
+          if (await probeHealth()) {
+            openStandaloneApp(localUrl, /aither.?aac|127\.0\.0\.1:9470/i, winOpts);
+            return;
+          }
+        }
+      }
+      openNativeAppWindow(fallbackUrl, /aither.?aac/i, winOpts);
+    }).catch(() => {
+      openNativeAppWindow(fallbackUrl, /aither.?aac/i, winOpts);
+    });
+  }
+
   function openLocalNexus(matchRe, opts = {}) {
     const localUrl = `${localNexusBase()}/nexus`;
     const openFn = opts.standalone === false ? openNativeAppWindow : openStandaloneApp;
@@ -3131,6 +3198,7 @@ function createEncasingShell({
       if (t === "microsec") { dispatchAction("app.microsec"); return; }
       if (t === "wallets" || t === "agent-wallets") { dispatchAction("app.wallets"); return; }
       if (t === "aither-studio") { dispatchAction("app.aither-studio"); return; }
+      if (t === "aither-aac" || t === "aac") { dispatchAction("app.aither-aac"); return; }
       openLocalMissionControl(`/?app=${encodeURIComponent(t)}`, new RegExp(t, "i"), { width: 1320, height: 860, standalone: true });
       return;
     }
@@ -3162,6 +3230,10 @@ function createEncasingShell({
         title: "Aither Studio (Iris × Eusyra)",
         key: "aither-studio",
       });
+      return;
+    }
+    if (cmd === "app.aither-aac" || cmd === "app.aac") {
+      openLocalAac("/");
       return;
     }
     if (cmd === "app.obsidian") { openExternalUrl("obsidian://open?path=E%3A%5CAither-Media%5Cgarg-company-brain%5Cobsidian-vault"); return; }

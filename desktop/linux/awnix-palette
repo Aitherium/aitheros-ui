@@ -161,6 +161,8 @@ QUICK_CONTROLS: List[Dict[str, str]] = [
     {"id": "ctrl-darkmatters", "title": "Dark Matters — The Lattice Realm (3D RPG)", "subtitle": "Play Dark Matters (real local :8799 engine, Town World :8797, Triad Watch or Fleet)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-darkmatters"},
     {"id": "ctrl-darkmatter-engine", "title": "DarkMatter Engine — 3D Physics & CAD Lab (:8480)", "subtitle": "Real local darkmatter-core (:8480): XPBD/FEA/PBF/MNA solvers, Bob 3D CAD & Streamable MCP", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-darkmatter-engine"},
     {"id": "ctrl-aither-studio", "title": "Aither Studio (Iris × Eusyra)", "subtitle": "Native cross-device Iris × Eusyra Creative Studio — Image, Video, Film, Audio & Characters (iris.aitherium.com / iris.a30.run)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-studio"},
+    {"id": "ctrl-aither-aac", "title": "AitherAAC — Free Offline Voice Board (:9470)", "subtitle": "Aither AAC offline-first voice board for nonverbal children — touch, tremor hold, 1/2-switch scan & hands-free eye/head/mouth (aac, speech, communication, accessibility)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-aac --launch"},
+    {"id": "ctrl-aither-aac-pair", "title": "AitherAAC — Pair Phone or Tablet (Wi-Fi QR Code)", "subtitle": "Open Wi-Fi QR pairing page so any phone or tablet installs AitherAAC offline (:9470/pair)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-aac --launch --pair"},
     {"id": "ctrl-eusyra-studio", "title": "Eusyra Studio — Film, Sound DAW (:4195), Cast & Space", "subtitle": "Full creator studio: Film & Video Director, Eusyra Sound DAW, Agents Cast/Voice & Creator Space", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-eusyra-studio"},
     {"id": "ctrl-iris-media", "title": "Iris — Visual Artisan & Media Studio", "subtitle": "Generate (ComfyUI, Sana 1.6B TRT, NB3), Character Forge, WAN 2.2 Video, Gallery & Iris chat", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-iris"},
     {"id": "ctrl-atlas", "title": "Atlas — Fleet & Project Orchestrator", "subtitle": "Expeditions, PM board, Decision Cards, awrise schedules, AitherMesh telemetry & Atlas chat", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-atlas"},
@@ -1276,7 +1278,7 @@ def load_desktop_apps(app_dirs: Optional[Sequence[Path]] = None) -> List[Dict[st
     return apps
 
 
-ROLODEX_SCHEMA_VERSION = 27
+ROLODEX_SCHEMA_VERSION = 28
 ROLODEX_DECKS = ("Play", "Create", "Ops", "Custom")
 
 _PLATFORM_TENANTS = frozenset({"", "platform", "aither", "aitheros", "aitherium", "tnt_aitherium", "default", "local"})
@@ -1380,6 +1382,7 @@ DEFAULT_AWNIX_ROLODEX: List[Dict[str, Any]] = [
     {"id": "remote-desktop", "title": "Remote Desktop (Home PC)", "subtitle": "1-click RTX 5090 Windows desktop over AitherMesh (awcast + awbeam)", "kind": "app", "target": "remote-desktop", "deck": "Ops", "favorite": True, "openMode": "window", "order": 35},
     {"id": "wallets", "title": "Agent Wallets", "subtitle": "Per-agent budgets, kill-switch, approvals, Plutus P&L & SaaS revenue", "kind": "app", "target": "wallets", "deck": "Ops", "favorite": True, "openMode": "window", "adminOnly": True, "order": 36},
     {"id": "aither-studio", "title": "Aither Studio", "subtitle": "Iris × Eusyra — Image, Video, Film, Audio & Creator Studio (iris.aitherium.com / iris.a30.run)", "kind": "app", "target": "aither-studio", "deck": "Create", "favorite": True, "openMode": "window", "order": 37},
+    {"id": "aither-aac", "title": "AitherAAC Voice Board", "subtitle": "Free offline-first AAC voice board — touch, tremor hold, 1/2-switch scan & hands-free eye/head/mouth (:9470)", "kind": "app", "target": "aither-aac", "deck": "Create", "favorite": True, "openMode": "window", "order": 38},
 ]
 
 
@@ -1448,6 +1451,12 @@ def rolodex_cmd_for_item(item: Dict[str, Any]) -> str:
     _has_st = (_bin / "awnix-strata-files").exists() or bool(shutil.which("awnix-strata-files"))
     _has_chat = (_bin / "awnix-chat").exists() or bool(shutil.which("awnix-chat"))
     _has_dec = (_bin / "awnix-decisions").exists() or bool(shutil.which("awnix-decisions"))
+    _has_aac = (_bin / "awnix-aac").exists() or bool(shutil.which("awnix-aac"))
+    _aac_cmd = (
+        f'{shlex.quote(str(_bin / "awnix-aac"))} --launch'
+        if (_bin / "awnix-aac").exists()
+        else ("awnix-aac --launch" if _has_aac else _open_web_cmd("http://127.0.0.1:9470/"))
+    )
     app_map = {
         "darkmatters": str(_bin / "awnix-darkmatters") if (_bin / "awnix-darkmatters").exists() else _open_web_cmd("https://aitherium.com/?app=darkmatters"),
         "darkmatter-engine": str(_bin / "awnix-darkmatter-engine") if (_bin / "awnix-darkmatter-engine").exists() else _open_web_cmd("http://127.0.0.1:8480/"),
@@ -1465,6 +1474,8 @@ def rolodex_cmd_for_item(item: Dict[str, Any]) -> str:
         "mediaforge": str(_bin / "awnix-iris") if (_bin / "awnix-iris").exists() else _open_web_cmd("http://127.0.0.1:9446/apps/iris/"),
         "media-studio": str(_bin / "awnix-iris") if (_bin / "awnix-iris").exists() else _open_web_cmd("http://127.0.0.1:9446/apps/iris/"),
         "aither-studio": str(_bin / "awnix-studio") if (_bin / "awnix-studio").exists() else _open_web_cmd(_aither_studio_url()),
+        "aither-aac": _aac_cmd,
+        "aac": _aac_cmd,
         "eusyra": str(_bin / "awnix-eusyra-studio") if (_bin / "awnix-eusyra-studio").exists() else _open_web_cmd("http://127.0.0.1:9446/apps/eusyra-studio/"),
         "eusyra-studio": str(_bin / "awnix-eusyra-studio") if (_bin / "awnix-eusyra-studio").exists() else _open_web_cmd("http://127.0.0.1:9446/apps/eusyra-studio/"),
         "aitherone": str(_bin / "awnix-aitherone") if _has_a1 else _open_web_cmd("http://127.0.0.1:8224/"),

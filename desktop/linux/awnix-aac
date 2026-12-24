@@ -22,13 +22,14 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 import webbrowser
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-DEFAULT_PORT = 8785
+DEFAULT_PORT = int(os.environ.get("AWNIX_AAC_PORT", "9470"))
 
 # Exact ISO/IEC 18004 EC-Level L single-block parameters for Versions 1..5
 _QR_VERSION_SPECS: List[Tuple[int, int, int, int, List[int]]] = [
@@ -621,6 +622,119 @@ def run_self_test() -> int:
         httpd.server_close()
 
 
+def is_server_healthy(
+    port: int = DEFAULT_PORT,
+    *,
+    host: str = "127.0.0.1",
+    timeout: float = 0.6,
+) -> bool:
+    """Return True when a local AitherAAC HTTP server responds ok on /health."""
+    try:
+        with urllib.request.urlopen(f"http://{host}:{port}/health", timeout=timeout) as resp:
+            if resp.status != 200:
+                return False
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return bool(isinstance(data, dict) and data.get("ok") and data.get("app") == "aither-aac")
+    except Exception:
+        return False
+
+
+def ensure_server_running(
+    port: int = DEFAULT_PORT,
+    *,
+    host: str = "0.0.0.0",
+    app_dir: Optional[Path] = None,
+    timeout: float = 3.0,
+) -> Tuple[bool, str]:
+    """Ensure the local AitherAAC server is listening on ``port``; start on demand if offline."""
+    local_url = f"http://127.0.0.1:{port}/"
+    if is_server_healthy(port=port):
+        return True, local_url
+
+    started_via_systemd = False
+    if port == DEFAULT_PORT and app_dir is None and shutil.which("systemctl"):
+        try:
+            res = subprocess.run(
+                ["systemctl", "--user", "start", "awnix-aac.service"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+                check=False,
+            )
+            started_via_systemd = res.returncode == 0
+        except Exception:
+            started_via_systemd = False
+
+    if started_via_systemd:
+        deadline = time.monotonic() + min(1.5, timeout)
+        while time.monotonic() < deadline:
+            if is_server_healthy(port=port, timeout=0.35):
+                return True, local_url
+            time.sleep(0.12)
+
+    if not is_server_healthy(port=port, timeout=0.35):
+        env = dict(os.environ)
+        env["AWNIX_AAC_QUIET"] = "1"
+        if app_dir is not None:
+            env["AWNIX_AAC_APP_DIR"] = str(app_dir)
+        cmd = [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "--serve",
+            "--host",
+            host,
+            "--port",
+            str(port),
+            "--no-open",
+        ]
+        try:
+            subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                env=env,
+            )
+        except Exception:
+            return False, local_url
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if is_server_healthy(port=port, timeout=0.35):
+            return True, local_url
+        time.sleep(0.12)
+    return is_server_healthy(port=port, timeout=0.35), local_url
+
+
+def _open_aac_window(url: str) -> None:
+    """Open AitherAAC in a standalone Wayland app window via awnix-open-app, falling back to webbrowser."""
+    here = Path(__file__).resolve().parent
+    open_app = ""
+    for cand in (
+        Path.home() / ".local" / "bin" / "awnix-open-app",
+        here / "awnix-open-app",
+    ):
+        if cand.is_file():
+            open_app = str(cand)
+            break
+    if not open_app:
+        open_app = shutil.which("awnix-open-app") or ""
+    if open_app:
+        try:
+            subprocess.Popen(
+                [open_app, url, "aither-aac"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return
+        except Exception:
+            pass
+    webbrowser.open(url)
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="awnix-aac",
@@ -633,6 +747,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--cert", default=None, help="TLS certificate PEM path (with --https)")
     parser.add_argument("--key", default=None, help="TLS private key PEM path (with --https)")
     parser.add_argument("--pair", action="store_true", help="Open the phone/tablet QR pairing page on startup")
+    parser.add_argument("--serve", action="store_true", help="Run HTTP server in foreground without opening a desktop window")
+    parser.add_argument("--launch", action="store_true", help="Ensure local AAC server is running on demand and open standalone app window")
     parser.add_argument("--no-open", action="store_true", help="Do not launch a desktop browser automatically")
     parser.add_argument("--self-test", action="store_true", help="Run built-in end-to-end HTTP + PWA self-test and exit")
     args = parser.parse_args(argv)
@@ -641,6 +757,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         return run_self_test()
 
     bind_host = "127.0.0.1" if args.local_only else args.host
+
+    if args.launch:
+        ok, local_url = ensure_server_running(port=args.port, host=bind_host)
+        target_url = f"{local_url}pair" if args.pair else local_url
+        if not args.no_open:
+            _open_aac_window(target_url)
+        return 0 if ok else 1
+
+    if not args.serve and not args.no_open and not args.https and is_server_healthy(port=args.port):
+        local_url = f"http://127.0.0.1:{args.port}/"
+        target_url = f"{local_url}pair" if args.pair else local_url
+        _open_aac_window(target_url)
+        return 0
+
     httpd, info, temp_dir = create_server(
         host=bind_host,
         port=args.port,
@@ -649,15 +779,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         key=args.key,
     )
 
-    print(f"AitherAAC running (100% private & offline-first):")
+    print("AitherAAC running (100% private & offline-first):")
     print(f"  Local:    {info['local_url']}")
     print(f"  Home LAN: {info['lan_url']}")
     print(f"  Phone QR: {info['pair_url']}")
     print("Press Ctrl+C to stop.")
 
-    if not args.no_open:
+    if not args.serve and not args.no_open:
         target_url = f"{info['local_url']}pair" if args.pair else info["local_url"]
-        threading.Timer(0.4, lambda: webbrowser.open(target_url)).start()
+        threading.Timer(0.4, lambda: _open_aac_window(target_url)).start()
 
     try:
         httpd.serve_forever()

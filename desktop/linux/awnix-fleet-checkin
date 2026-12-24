@@ -77,6 +77,7 @@ BIN_FILES: Tuple[str, ...] = (
     "awdesk",
     "awroutine",
     "awnix-a2ui-host",
+    "awnix-aac",
     "awnix-agent-do",
     "awnix-aithernet",
     "awnix-aitherone",
@@ -184,6 +185,7 @@ BIN_FILES: Tuple[str, ...] = (
     "awnix_mesh_controller.py",
     "awnix_sso.py",
     "awnix_vision_predict.py",
+    "awnix_xr_accessibility.py",
     "awnix_xr_gestures.py",
     "awnix_xr_input.py",
     "awzeal-gpu-sleep-guard",
@@ -203,6 +205,7 @@ SYSTEMD_USER_FILES: Tuple[str, ...] = (
     "aither-one.service",
     "aither-search.service",
     "awnix-a2ui-host.service",
+    "awnix-aac.service",
     "awnix-calm.service",
     "awnix-clipboard-images.service",
     "awnix-clipboard-sync.service",
@@ -266,6 +269,7 @@ EXTENSIONS_SUBDIR = "extensions"
 DESKTOP_GLOB = "*.desktop"
 UI_SUBDIR = "aitherone-ui"
 HEARTH_WEB_SUBDIR = "hearth-web"
+AAC_COMMS_DST_DIR_NAME = "aither-aac"
 
 AITHER_ONE_RELOAD_TRIGGERS = frozenset({"awnix-aitherone-server", "aither-one.service"})
 ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
@@ -293,7 +297,8 @@ ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
     ("awnix-fairy-voice.service", frozenset({"awnix-fairy-voice", "awnix_vision_predict.py"})),
     ("awnix-voice-remote.service", frozenset({"awnix-voice-remote"})),
     ("awnix-remote.service", frozenset({"awnix-remote", "awnix-remote.service", "awnix_xr_input.py"})),
-    ("awnix-xr.service", frozenset({"awnix-xr", "awnix-xr.service", "awnix_xr_input.py", "awnix_xr_gestures.py"})),
+    ("awnix-xr.service", frozenset({"awnix-xr", "awnix-xr.service", "awnix_xr_input.py", "awnix_xr_gestures.py", "awnix_xr_accessibility.py"})),
+    ("awnix-aac.service", frozenset({"awnix-aac", "awnix-aac.service", "aither-aac"})),
     (
         "aither-desktop.service",
         frozenset(
@@ -678,6 +683,8 @@ TEXT_SUFFIXES = frozenset(
         ".html",
         ".css",
         ".js",
+        ".mjs",
+        ".webmanifest",
         ".svg",
         ".json",
         ".jsonc",
@@ -1712,6 +1719,15 @@ def _collect_artifact_plan(
         for src in sorted(hearth_web_src_dir.iterdir()):
             if src.is_file() and not src.name.startswith("."):
                 plan.append((src, hearth_web_dst_dir / src.name, 0o644, "hearth-web", f"hearth-web/{src.name}"))
+
+    aac_src_dir = source_linux_dir.parent.parent / "apps" / "aac-comms"
+    if not aac_src_dir.is_dir():
+        aac_src_dir = source_linux_dir / "aac-comms"
+    aac_dst_dir = home / ".local" / "share" / AAC_COMMS_DST_DIR_NAME
+    if aac_src_dir.is_dir():
+        for src in sorted(aac_src_dir.iterdir()):
+            if src.is_file() and not src.name.startswith("."):
+                plan.append((src, aac_dst_dir / src.name, 0o644, "aither-aac", f"aither-aac/{src.name}"))
 
     for name in WAYBAR_FILES:
         if name == "config.jsonc" and top_bar_mode == "single":
@@ -3535,6 +3551,7 @@ def run_checkin(
     systemd_changed = False
     aither_one_changed = False
     hearth_web_changed = False
+    aac_web_changed = False
     wake_changed = False
     hypr_changed = False
     extensions_changed = False
@@ -3565,6 +3582,8 @@ def run_checkin(
             aither_one_changed = True
         if group == "hearth-web":
             hearth_web_changed = True
+        if group == "aither-aac":
+            aac_web_changed = True
         if dst.name in ("awnix-fleet-checkin", "awnix-fleet-checkin-wake.service"):
             wake_changed = True
         if group in ("hypr", "hypr-conf.d"):
@@ -3911,6 +3930,8 @@ def run_checkin(
             restart_triggers.add("uprizeos-web")
         if hearth_web_changed:
             restart_triggers.add("hearth-web")
+        if aac_web_changed:
+            restart_triggers.add("aither-aac")
 
         for unit_name, triggers in ACTIVE_UNIT_RESTART_TRIGGERS:
             if not (restart_triggers & triggers):

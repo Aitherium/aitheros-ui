@@ -4,6 +4,8 @@ from __future__ import annotations
 import importlib.machinery
 import importlib.util
 import json
+import re
+import socket
 import subprocess
 import sys
 import threading
@@ -18,6 +20,29 @@ REPO_ROOT = LINUX_DIR.parents[1]
 APP_DIR = REPO_ROOT / "apps" / "aac-comms"
 LAUNCHER_PATH = LINUX_DIR / "awnix-aac"
 DESKTOP_PATH = LINUX_DIR / "aither-aac.desktop"
+SERVICE_PATH = LINUX_DIR / "awnix-aac.service"
+PALETTE_PATH = LINUX_DIR / "awnix-palette"
+CHECKIN_PATH = LINUX_DIR / "awnix-fleet-checkin"
+OPEN_APP_PATH = LINUX_DIR / "awnix-open-app"
+MC_SERVER_PATH = LINUX_DIR / "awnix-mission-control-server"
+AITHERONE_SERVER_PATH = LINUX_DIR / "awnix-aitherone-server"
+ENCASING_SHELL_PATH = REPO_ROOT / "apps" / "desk" / "electron" / "encasing-shell.cjs"
+LAUNCHER_HTML_PATHS = (
+    REPO_ROOT / "apps" / "desk" / "electron" / "encasing-shell-launcher.html",
+    REPO_ROOT / "desktop" / "windows" / "encasing-shell-launcher.html",
+    REPO_ROOT / "packages" / "awkit-shell" / "surfaces" / "encasing-shell-launcher.html",
+    REPO_ROOT / "apps" / "desk" / "vendor" / "awkit-shell" / "surfaces" / "encasing-shell-launcher.html",
+)
+
+
+def _load_mod(name: str, path: Path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    loader.exec_module(mod)
+    return mod
 
 
 def _load_awnix_aac():
@@ -386,3 +411,163 @@ def test_awnix_aac_cli_self_test():
     )
     assert proc.returncode == 0, f"--self-test failed:\n{proc.stdout}\n{proc.stderr}"
     assert "PASS:" in proc.stdout
+
+
+def test_awnix_aac_default_port_and_systemd_service_unit():
+    mod = _load_awnix_aac()
+    assert mod.DEFAULT_PORT == 9470
+
+    assert SERVICE_PATH.is_file(), f"Missing {SERVICE_PATH}"
+    raw = SERVICE_PATH.read_bytes()
+    assert b"\r\n" not in raw, "CRLF detected in awnix-aac.service"
+    txt = raw.decode("utf-8")
+    assert "ConditionUser=!root" in txt
+    assert "KillMode=process" in txt
+    assert "%h/.local/bin/awnix-aac --serve --port 9470 --no-open" in txt
+    assert ("/home/" + "wzns") not in txt
+
+    desktop_raw = DESKTOP_PATH.read_bytes()
+    assert b"\r\n" not in desktop_raw, "CRLF detected in aither-aac.desktop"
+    desktop_txt = desktop_raw.decode("utf-8")
+    assert "Exec=awnix-aac --launch" in desktop_txt
+    assert "StartupWMClass=awnix-app-aither-aac" in desktop_txt
+
+
+def test_rolodex_v28_aither_aac_card_migration_and_desk_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    pal = _load_mod("awnix_palette_aac_test", PALETTE_PATH)
+    assert pal.ROLODEX_SCHEMA_VERSION >= 28
+
+    by_id = {it["id"]: it for it in pal.DEFAULT_AWNIX_ROLODEX}
+    assert "aither-aac" in by_id
+    card = by_id["aither-aac"]
+    assert card["title"] == "AitherAAC Voice Board"
+    assert card["target"] == "aither-aac"
+    assert card["deck"] == "Create"
+    assert card["favorite"] is True
+    assert not card.get("adminOnly", False)
+    assert ":9470" in card["subtitle"]
+
+    # Migration from v27 auto-merges aither-aac for both platform and customer tenants
+    v27_items = [
+        {"id": "custom-tool", "title": "My Custom Tool", "subtitle": "Pinned", "kind": "url", "target": "https://example.com", "deck": "Custom"},
+        {"id": "darkmatters", "title": "Dark Matters", "subtitle": "RPG", "kind": "app", "target": "darkmatters", "deck": "Play"},
+    ]
+    plat = {it["id"]: it for it in pal.migrate_rolodex_list(v27_items, version=27, customer_tenant=False)}
+    assert "aither-aac" in plat and "custom-tool" in plat
+
+    cust = {it["id"]: it for it in pal.migrate_rolodex_list(v27_items, version=27, customer_tenant=True)}
+    assert "aither-aac" in cust and "custom-tool" in cust
+    assert "darkmatters" not in cust
+
+    # Rolodex launch command prefers ~/.local/bin/awnix-aac --launch when installed, else :9470
+    fake_home = tmp_path / "aac_home"
+    (fake_home / ".local" / "bin").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(pal.shutil, "which", lambda _name: None)
+    cmd_fallback = pal.rolodex_cmd_for_item(card)
+    assert "127.0.0.1:9470" in cmd_fallback
+
+    (fake_home / ".local" / "bin" / "awnix-aac").write_text("#!/bin/sh\n", encoding="utf-8")
+    cmd_native = pal.rolodex_cmd_for_item(card)
+    assert "awnix-aac" in cmd_native and "--launch" in cmd_native
+
+    # Quick Controls search discovery (both "aitheraac" and "aither aac" and "aac")
+    for q in ("aitheraac", "aither aac", "aac"):
+        hits = {r["id"]: r for r in pal.headless_search(q)}
+        assert "ctrl-aither-aac" in hits, f"ctrl-aither-aac missing for query {q!r}: {list(hits)}"
+        assert "awnix-aac --launch" in hits["ctrl-aither-aac"]["cmd"]
+
+    # Electron Desk Rolodex & launcher parity
+    desk_src = ENCASING_SHELL_PATH.read_text(encoding="utf-8")
+    m_ver = re.search(r"const ROLODEX_SCHEMA_VERSION = (\d+);", desk_src)
+    assert m_ver is not None and int(m_ver.group(1)) >= 12
+    assert 'id: "aither-aac"' in desk_src
+    assert 'cmd === "app.aither-aac"' in desk_src
+    assert "openLocalAac" in desk_src
+    assert "127.0.0.1:${port}" in desk_src and "9470" in desk_src
+
+    chk = subprocess.run(["node", "--check", str(ENCASING_SHELL_PATH)], capture_output=True, text=True, check=False)
+    assert chk.returncode == 0, chk.stderr
+
+    ref_html = LAUNCHER_HTML_PATHS[0].read_text(encoding="utf-8")
+    assert 'cmd: "app.aither-aac"' in ref_html
+    for lp in LAUNCHER_HTML_PATHS[1:]:
+        assert lp.read_text(encoding="utf-8") == ref_html, f"Launcher HTML drift in {lp}"
+
+
+def test_fleet_checkin_includes_aac_xr_and_syncs_aac_comms_assets(tmp_path: Path):
+    fc = _load_mod("awnix_fleet_checkin_aac_test", CHECKIN_PATH)
+    assert "awnix-aac" in fc.BIN_FILES
+    assert "awnix_xr_accessibility.py" in fc.BIN_FILES
+    assert "awnix-aac.service" in fc.SYSTEMD_USER_FILES
+    assert ".mjs" in fc.TEXT_SUFFIXES
+    assert ".webmanifest" in fc.TEXT_SUFFIXES
+
+    fake_home = tmp_path / "fleet_home"
+    plan = fc._collect_artifact_plan(LINUX_DIR, home=fake_home)
+    by_label = {item[4]: item for item in plan}
+    for req in (
+        "bin/awnix-aac",
+        "bin/awnix_xr_accessibility.py",
+        "systemd/awnix-aac.service",
+        "desktop/aither-aac.desktop",
+        "aither-aac/index.html",
+        "aither-aac/aacCore.mjs",
+        "aither-aac/aacApp.mjs",
+        "aither-aac/manifest.webmanifest",
+        "aither-aac/sw.js",
+        "aither-aac/icon.svg",
+        "aither-aac/README.md",
+    ):
+        assert req in by_label, f"Missing planned fleet artifact: {req}"
+
+    # Verify destination path maps apps/aac-comms -> ~/.local/share/aither-aac
+    idx_dst = by_label["aither-aac/index.html"][1]
+    assert idx_dst == fake_home / ".local" / "share" / "aither-aac" / "index.html"
+
+    # Verify active restart triggers cover both awnix-aac.service and awnix_xr_accessibility.py
+    trig_map = dict(fc.ACTIVE_UNIT_RESTART_TRIGGERS)
+    assert "awnix-aac.service" in trig_map
+    assert {"awnix-aac", "awnix-aac.service", "aither-aac"} <= set(trig_map["awnix-aac.service"])
+    assert "awnix_xr_accessibility.py" in trig_map["awnix-xr.service"]
+
+
+def test_native_launch_hooks_open_app_mission_control_and_aitherone():
+    open_app_txt = OPEN_APP_PATH.read_text(encoding="utf-8")
+    assert "aither-aac|aac|aither-aac://*" in open_app_txt
+    assert "awnix-aac.service" in open_app_txt
+    assert "AWNIX_AAC_PORT:-9470" in open_app_txt
+
+    mc_txt = MC_SERVER_PATH.read_text(encoding="utf-8")
+    assert 'if p == "/api/aac/status":' in mc_txt
+    assert 'if p == "/api/aac/launch":' in mc_txt
+    assert 'if act in ("aither-aac", "aac", "launch_aac"):' in mc_txt
+    assert "awnix-aac --launch" in mc_txt
+
+    a1_txt = AITHERONE_SERVER_PATH.read_text(encoding="utf-8")
+    assert 'if p == "/api/apps/aac/status":' in a1_txt
+    assert '"/api/apps/aac/launch"' in a1_txt
+    assert "AWNIX_AAC_PORT" in a1_txt
+
+    # Verify on-demand health check against a live ephemeral server
+    mod = _load_awnix_aac()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    free_port = sock.getsockname()[1]
+    sock.close()
+    assert mod.is_server_healthy(port=free_port, timeout=0.2) is False
+
+    httpd, info, _ = mod.create_server(host="127.0.0.1", port=0, app_dir=APP_DIR)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        live_port = int(info["port"])
+        assert mod.is_server_healthy(port=live_port, timeout=1.0) is True
+        ok, url = mod.ensure_server_running(port=live_port, app_dir=APP_DIR, timeout=1.0)
+        assert ok is True
+        assert url == f"http://127.0.0.1:{live_port}/"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

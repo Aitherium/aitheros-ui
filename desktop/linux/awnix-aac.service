@@ -1,0 +1,18 @@
+[Unit]
+Description=AitherAAC Free Offline-First AAC Communication Board & LAN Pairing Server (:9470)
+ConditionUser=!root
+After=network-online.target
+
+[Service]
+Type=simple
+KillMode=process
+ExecStart=%h/.local/bin/awnix-aac --serve --port 9470 --no-open
+Restart=on-failure
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+Environment=AWNIX_AAC_PORT=9470
+MemoryHigh=256M
+MemoryMax=512M
+
+[Install]
+WantedBy=default.target

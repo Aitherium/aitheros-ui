@@ -109,6 +109,39 @@ URL="${1:-https://app.aitherium.com/workspace/chats}"
 RAW_URL="$URL"
 HINT="${2:-}"
 
+case "$URL" in
+    aither-aac|aac|aither-aac://*)
+        AAC_PORT="${AWNIX_AAC_PORT:-9470}"
+        AAC_BIN=""
+        if [ -x "${SCRIPT_DIR}/awnix-aac" ]; then
+            AAC_BIN="${SCRIPT_DIR}/awnix-aac"
+        elif [ -x "${HOME}/.local/bin/awnix-aac" ]; then
+            AAC_BIN="${HOME}/.local/bin/awnix-aac"
+        elif command -v awnix-aac >/dev/null 2>&1; then
+            AAC_BIN="$(command -v awnix-aac)"
+        fi
+        if ! curl -sf --max-time 0.6 "http://127.0.0.1:${AAC_PORT}/health" >/dev/null 2>&1; then
+            if command -v systemctl >/dev/null 2>&1; then
+                systemctl --user start awnix-aac.service >/dev/null 2>&1 || true
+            fi
+            if ! curl -sf --max-time 0.4 "http://127.0.0.1:${AAC_PORT}/health" >/dev/null 2>&1 && [ -n "$AAC_BIN" ]; then
+                nohup "$AAC_BIN" --serve --port "$AAC_PORT" --no-open >/dev/null 2>&1 &
+            fi
+            for _ in 1 2 3 4 5 6 7 8 9 10; do
+                curl -sf --max-time 0.3 "http://127.0.0.1:${AAC_PORT}/health" >/dev/null 2>&1 && break
+                sleep 0.15
+            done
+        fi
+        if [ "$URL" = "aither-aac://pair" ]; then
+            URL="http://127.0.0.1:${AAC_PORT}/pair"
+        else
+            URL="http://127.0.0.1:${AAC_PORT}/"
+        fi
+        RAW_URL="$URL"
+        HINT="${HINT:-aither-aac}"
+        ;;
+esac
+
 SLUG=$(printf '%s' "$RAW_URL" | sed -E 's|^https?://||; s|[^a-zA-Z0-9]+|-|g; s|^-+||; s|-+$||' | cut -c1-40)
 [ -z "$SLUG" ] && SLUG="webapp"
 
@@ -379,7 +412,7 @@ case "$URL" in
         fi
         if { [ -z "$REWRITTEN" ] || [ "$REWRITTEN" = "$URL" ]; } && command -v adk >/dev/null 2>&1; then
             case "$URL" in
-                https://aitherium.com|https://aitherium.com/*|https://app.aitherium.com/*|https://www.aitherium.com/*|https://pulse.aitherium.com/*|https://saga.aitherium.com/*|https://one.aitherium.com/*|https://lyra.aitherium.com/*|https://iris.aitherium.com/*)
+                https://aitherium.com|https://aitherium.com/*|https://app.aitherium.com/*|https://www.aitherium.com/*|https://pulse.aitherium.com/*|https://saga.aitherium.com/*|https://one.aitherium.com/*|https://lyra.aitherium.com/*|https://iris.aitherium.com/*|https://aac.aitherium.com/*)
                     ADK_URL=$(adk awconnect handoff-url --url "$URL" --timeout 1.5 2>/dev/null || true)
                     if [ -n "$ADK_URL" ]; then
                         REWRITTEN="$ADK_URL"
