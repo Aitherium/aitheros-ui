@@ -501,6 +501,87 @@ def check_microsec_shield(
     }
 
 
+def check_global_systemd_root_isolation(
+    *,
+    usr_lib_user_dir: Path = Path("/usr/lib/systemd/user"),
+    etc_user_dir: Path = Path("/etc/systemd/user"),
+) -> Dict[str, Any]:
+    """Detect immutable bootc /usr/lib/systemd/user Aither/awnix units lacking ConditionUser=!root."""
+    prefixes = (
+        "aither-", "aitheros-", "aithermesh-", "awnix-", "awsh-", "awzeal-",
+        "awrise.", "awnode", "awdive", "awrun", "awlert", "obscura-mcp.",
+    )
+
+    def _has_no_root(path: Path) -> bool:
+        if not path.is_file():
+            return False
+        try:
+            in_unit = False
+            for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                ln = raw.strip()
+                if ln.startswith("[") and ln.endswith("]"):
+                    in_unit = ln == "[Unit]"
+                    continue
+                if in_unit and ln in ("ConditionUser=!root", "ConditionUser=!@system"):
+                    return True
+        except OSError:
+            return False
+        return False
+
+    candidates: set[str] = set()
+    for scan in (
+        usr_lib_user_dir,
+        etc_user_dir / "default.target.wants",
+        etc_user_dir / "timers.target.wants",
+    ):
+        if not scan.is_dir():
+            continue
+        try:
+            for ent in scan.iterdir():
+                if ent.name.endswith((".service", ".timer")) and ent.name.startswith(prefixes):
+                    candidates.add(ent.name)
+        except OSError:
+            continue
+
+    unguarded: List[str] = []
+    for name in sorted(candidates):
+        if _has_no_root(usr_lib_user_dir / name) or _has_no_root(etc_user_dir / name):
+            continue
+        guarded = False
+        for base in (etc_user_dir, usr_lib_user_dir):
+            ddir = base / f"{name}.d"
+            if ddir.is_dir():
+                try:
+                    if any(_has_no_root(c) for c in sorted(ddir.glob("*.conf"))):
+                        guarded = True
+                        break
+                except OSError:
+                    pass
+        if not guarded:
+            unguarded.append(name)
+
+    if unguarded:
+        return {
+            "id": "global_systemd_root_isolation",
+            "title": "Global Systemd User Unit Root Isolation",
+            "status": "fail",
+            "summary": f"{len(unguarded)} global user unit(s) missing ConditionUser=!root (sudo -> user@0.service can kill Waybar)",
+            "detail": ", ".join(unguarded[:12]),
+            "fixable": True,
+            "fix_hint": "awnix-fleet-checkin run",
+            "unguarded_units": unguarded,
+        }
+    return {
+        "id": "global_systemd_root_isolation",
+        "title": "Global Systemd User Unit Root Isolation",
+        "status": "pass",
+        "summary": f"All {len(candidates)} global Aither/awnix user unit(s) guarded against user@0.service",
+        "detail": "",
+        "fixable": False,
+        "unguarded_units": [],
+    }
+
+
 def check_hygiene(home: Optional[Path] = None) -> Dict[str, Any]:
     h = home or Path.home()
     lb = h / ".local/bin"
@@ -1599,6 +1680,7 @@ def run_all_checks(*, home: Optional[Path] = None) -> Dict[str, Any]:
         check_aithermesh(),
         check_snapshots(home=home),
         check_critical_units(),
+        check_global_systemd_root_isolation(),
         check_hygiene(home=home),
         check_microsec_shield(home=home),
         check_wm_extension_contract(home=home),
