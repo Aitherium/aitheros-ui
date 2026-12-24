@@ -191,10 +191,26 @@ if model_id:
             lines = resolved_env.read_text(encoding="utf-8").splitlines()
             new_lines = []
             seen = set()
+            local_root = f"http://127.0.0.1:{model_port}"
             for ln in lines:
-                if ln.startswith("AITHER_LLM_MODEL="):
+                if vram_mb > 0 and ln.startswith("AITHER_LLM_URL="):
+                    new_lines.append(f"AITHER_LLM_URL={local_v1}")
+                    seen.add("AITHER_LLM_URL")
+                elif vram_mb > 0 and ln.startswith("AITHER_LLM_BASE_URL="):
+                    new_lines.append(f"AITHER_LLM_BASE_URL={local_v1}")
+                    seen.add("AITHER_LLM_BASE_URL")
+                elif vram_mb > 0 and ln.startswith("AITHER_LOCAL_LLM_URL="):
+                    new_lines.append(f"AITHER_LOCAL_LLM_URL={local_root}")
+                    seen.add("AITHER_LOCAL_LLM_URL")
+                elif vram_mb > 0 and ln.startswith("AWVISION_URL="):
+                    new_lines.append(f"AWVISION_URL={local_root}")
+                    seen.add("AWVISION_URL")
+                elif ln.startswith("AITHER_LLM_MODEL="):
                     new_lines.append(f"AITHER_LLM_MODEL={model_id}")
                     seen.add("AITHER_LLM_MODEL")
+                elif ln.startswith("AITHER_MODEL="):
+                    new_lines.append(f"AITHER_MODEL={model_id}")
+                    seen.add("AITHER_MODEL")
                 elif ln.startswith("AWNIX_DISPLAY_MODEL="):
                     new_lines.append(f"AWNIX_DISPLAY_MODEL={model_id}")
                     seen.add("AWNIX_DISPLAY_MODEL")
@@ -203,7 +219,7 @@ if model_id:
                     seen.add("AWVISION_MODEL")
                 else:
                     new_lines.append(ln)
-            for k in ("AITHER_LLM_MODEL", "AWNIX_DISPLAY_MODEL"):
+            for k in ("AITHER_LLM_MODEL", "AITHER_MODEL", "AWNIX_DISPLAY_MODEL"):
                 if k not in seen:
                     new_lines.append(f"{k}={model_id}")
             tmp_e = resolved_env.with_name(f".{resolved_env.name}.tmp.{os.getpid()}")
@@ -211,6 +227,21 @@ if model_id:
             os.replace(tmp_e, resolved_env)
         except Exception:
             pass
+
+    if vram_mb > 0:
+        media_lease = aither_home / "media-hub-gpu-lease.json"
+        if media_lease.is_file():
+            try:
+                ldoc = json.loads(media_lease.read_text(encoding="utf-8"))
+                if isinstance(ldoc, dict) and str(ldoc.get("state") or "").strip().lower() == "active":
+                    ldoc["state"] = "released"
+                    ldoc["released_by"] = f"awzeal-model-posture:{awzeal_posture}"
+                    ldoc["updated_at"] = ts
+                    tmp_l = media_lease.with_name(f".{media_lease.name}.tmp.{os.getpid()}")
+                    tmp_l.write_text(json.dumps(ldoc, indent=2) + "\n", encoding="utf-8")
+                    os.replace(tmp_l, media_lease)
+            except Exception:
+                pass
 
     tui_cfg = aither_home / "tui" / "config.yaml"
     if tui_cfg.is_file():
@@ -475,6 +506,9 @@ activate_unit_exclusive() {
     apply_systemd disable --now "$u"
   done
   if [[ -n "$keep_unit" ]]; then
+    if [[ "$keep_unit" != "$ORCH_UNIT" ]]; then
+      apply_systemd stop media-hub-gpu-lease.service
+    fi
     apply_systemd enable --now "$keep_unit"
     apply_systemd restart "$keep_unit"
   fi

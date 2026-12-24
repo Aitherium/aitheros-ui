@@ -327,7 +327,7 @@ ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
     ("awnix-stage.service", frozenset({"awnix-stage", "awnix-stage.service", "awnix-layout-mode", "awnix_window_classify.py", "awnix_wm.py"})),
     ("awnix-window-fx.service", frozenset({"awnix-window-fx", "awnix-window-fx.service"})),
     ("xdg-desktop-portal-hyprland.service", frozenset({"10-awnix-picker.conf"})),
-    ("awsh-agent.service", frozenset({"awsh_fast_runner.py"})),
+    ("awsh-agent.service", frozenset({"awsh_fast_runner.py", "awnix-resolve-llm-env"})),
     ("awsh-harness-tailnet.service", frozenset({"awnix-harness-tailnet", "awsh-harness-tailnet.service"})),
     ("awzeal-gpu-sleep-guard.service", frozenset({"awzeal-gpu-sleep-guard", "awzeal-gpu-sleep-guard.service"})),
     (
@@ -3281,6 +3281,59 @@ def sync_antigravity_mcp_config(home: Path, *, dry_run: bool = False) -> Tuple[b
     return changed, cfg_path
 
 
+def _heal_stale_llm_dropins_and_cpu_voice_lease(home_dir: Path) -> Dict[str, bool]:
+    """One-time self-healing for two stale local-model hijacks:
+
+    1. Remove legacy ``awsh-agent.service.d/96-model-sync.conf`` when it hardcodes
+       static ``AITHER_LLM_MODEL``/``AITHER_MODEL`` overrides on top of
+       ``95-mesh-llm-and-awm.conf`` (``awnix-resolve-llm-env``).
+    2. Strip stale ``After=media-hub-gpu-lease.service`` and
+       ``Wants=media-hub-gpu-lease.service`` from a CPU-only
+       ``aitheros-addon-voice-cloner.container`` quadlet so rebooting never pulls
+       in ``media-hub-gpu-lease.service`` and clobbers an active GPU Omni posture.
+    """
+    result = {
+        "removed_96_model_sync": False,
+        "healed_voice_cloner_quadlet": False,
+    }
+    dropin_dir = home_dir / ".config" / "systemd" / "user" / "awsh-agent.service.d"
+    f95 = dropin_dir / "95-mesh-llm-and-awm.conf"
+    f96 = dropin_dir / "96-model-sync.conf"
+    if f95.is_file() and f96.is_file():
+        try:
+            txt96 = f96.read_text(encoding="utf-8", errors="replace")
+            if "AITHER_LLM_MODEL=" in txt96 or "AITHER_MODEL=" in txt96:
+                f96.unlink()
+                result["removed_96_model_sync"] = True
+        except OSError:
+            pass
+
+    vc_quadlet = home_dir / ".config" / "containers" / "systemd" / "aitheros-addon-voice-cloner.container"
+    if vc_quadlet.is_file():
+        try:
+            txt_vc = vc_quadlet.read_text(encoding="utf-8", errors="replace")
+            is_cpu_only = (
+                "Environment=AITHER_VOICE_CLONE_DEVICE=cpu" in txt_vc
+                and "Environment=AITHER_GPU_ARBITER=false" in txt_vc
+            )
+            if is_cpu_only and (
+                "Wants=media-hub-gpu-lease.service" in txt_vc
+                or "After=media-hub-gpu-lease.service" in txt_vc
+            ):
+                kept_lines = [
+                    ln
+                    for ln in txt_vc.splitlines()
+                    if ln.strip() not in ("After=media-hub-gpu-lease.service", "Wants=media-hub-gpu-lease.service")
+                ]
+                new_txt = "\n".join(kept_lines) + "\n"
+                if new_txt != txt_vc:
+                    _atomic_write_bytes(vc_quadlet, new_txt.encode("utf-8"), mode=0o644)
+                    result["healed_voice_cloner_quadlet"] = True
+        except OSError:
+            pass
+    return result
+
+
 def run_checkin(
     *,
     trigger: str = "timer",
@@ -3697,6 +3750,44 @@ def run_checkin(
                 aither_one_active = False
         else:
             aither_one_active = was_active
+
+        # One-time self-healing for two silent local-model hijacks:
+        # 1. Remove stale awsh-agent.service.d/96-model-sync.conf hardcoding AITHER_LLM_MODEL/AITHER_MODEL
+        #    when 95-mesh-llm-and-awm.conf (awnix-resolve-llm-env) is present.
+        # 2. Strip legacy After=/Wants=media-hub-gpu-lease.service from CPU-only voice-cloner quadlet
+        #    so rebooting never pulls in media-hub-gpu-lease and clobbers active GPU Omni postures.
+        healed_llm_cfg = _heal_stale_llm_dropins_and_cpu_voice_lease(h)
+        if healed_llm_cfg["removed_96_model_sync"] or healed_llm_cfg["healed_voice_cloner_quadlet"]:
+            run_cmd(["systemctl", "--user", "daemon-reload"], timeout=15, env=s_env)
+            if healed_llm_cfg["removed_96_model_sync"]:
+                changed_names.add("awnix-resolve-llm-env")
+                reloaded_units.append("pruned:96-model-sync.conf")
+            if healed_llm_cfg["healed_voice_cloner_quadlet"]:
+                reloaded_units.append("healed:voice-cloner-gpu-lease")
+                gpu_media_addons = (
+                    "aitheros-addon-blender-studio.service",
+                    "aitheros-addon-comfyui-3d.service",
+                    "aitheros-addon-media-forge.service",
+                    "aitheros-addon-darkmatter-engine.service",
+                )
+                any_gpu_media = False
+                for m_u in gpu_media_addons:
+                    rc_m, out_m, _ = run_cmd(["systemctl", "--user", "is-active", m_u], timeout=5, env=s_env)
+                    if rc_m == 0 and out_m.strip() == "active":
+                        any_gpu_media = True
+                        break
+                if not any_gpu_media:
+                    run_cmd(["systemctl", "--user", "stop", "media-hub-gpu-lease.service"], timeout=10, env=s_env)
+                    lease_p = h / ".aither" / "media-hub-gpu-lease.json"
+                    if lease_p.is_file():
+                        try:
+                            ldoc = json.loads(lease_p.read_text(encoding="utf-8", errors="replace"))
+                            if isinstance(ldoc, dict) and str(ldoc.get("state") or "").strip().lower() == "active":
+                                ldoc["state"] = "released"
+                                ldoc["released_by"] = "awnix-fleet-checkin:cpu-voice-cloner-heal"
+                                lease_p.write_text(json.dumps(ldoc, indent=2) + "\n", encoding="utf-8")
+                        except Exception:
+                            pass
 
         # Auto-enable & start local GPU model on boot/checkin while strictly respecting active-posture.json
         # (never revert skydive-4b-omni, zeal-35b-128e-omni, awzeal-local-gpu, full-27b/llama-server, creator, or quiet back to v2-5070).
