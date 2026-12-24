@@ -2096,6 +2096,7 @@ HTML_PAGE = r"""<!doctype html>
     <a class="btn" style="text-decoration:none" href="/decisions">✓ Decisions</a>
     <a class="btn" style="text-decoration:none" href="/fleet">◈ Fleet Drift</a>
     <a class="btn" style="text-decoration:none" href="/security">◈ Security</a>
+    <a class="btn" style="text-decoration:none" href="/model-forge">◈ Model Forge</a>
     <a class="btn" style="text-decoration:none" href="/phone-twin" target="_blank">📱 Phone Twin</a>
     <button class="btn live-on" id="btn-mic" onclick="toggleMic()">🎙 Live Room Mic: ON</button>
     <button class="btn primary" id="btn-tts" onclick="toggleTts()">🔊 Voices: ON</button>
@@ -9670,6 +9671,472 @@ setInterval(pollWindows, 1500);
 </html>"""
 
 
+_OS_TIER_SPECS: Tuple[Dict[str, Any], ...] = (
+    {
+        "id": "homeos",
+        "name": "HomeOS",
+        "scope": "Edge & Smart-Home",
+        "vram_envelope": "4-12 GB",
+        "base_models": ["AitherBits-4B-Omni", "AitherCore-3B-Omni"],
+        "default_loras": ["aithercore/homeos", "hearth-ambient-voice"],
+        "brain_stack": "Tier-1 Hearth Brain (sub-300ms ambient voice & home agents)",
+        "escalation_target": "aitheros",
+    },
+    {
+        "id": "aitheros",
+        "name": "AitherOS",
+        "scope": "Developer Workstation",
+        "vram_envelope": "12-32 GB",
+        "base_models": ["AitherCore-8B-Omni", "AitherCore-14B-Omni", "AitherZeal-35B-v3-Omni"],
+        "default_loras": ["aithercore/aitheros", "forge-coding-omni"],
+        "brain_stack": "Personal + Repo Brain, CodeGraph, ForgeIDE, awdive",
+        "escalation_target": "upriseos",
+    },
+    {
+        "id": "upriseos",
+        "name": "UpriseOS",
+        "scope": "Enterprise & Corporate",
+        "vram_envelope": "64-128 GB / DGX Spark / Core-8",
+        "base_models": ["AitherZeal-35B-v3-Omni", "AitherGale-95B"],
+        "default_loras": ["aithercore/uprizeos", "tenant-company-brain"],
+        "brain_stack": "Nexus + Strata + Auto-Ontology + LyraWiki + RBAC + SOC :8240",
+        "escalation_target": "fairies",
+    },
+    {
+        "id": "fairies",
+        "name": "Fairies",
+        "scope": "High-Performance Computing",
+        "vram_envelope": "Multi-GPU H100/B200/PRO 6000 / Spark Pools",
+        "base_models": ["AitherGale-422B", "AitherApex-552B"],
+        "default_loras": ["aithercore/fairies", "swarm100k-qat-omni"],
+        "brain_stack": "Distributed QAT/Omni Grafting, Swarm100K, Math-Swarm, B2 Spend Gate",
+        "escalation_target": None,
+    },
+)
+
+_OS_TIER_ALIASES: Dict[str, str] = {
+    "homeos": "homeos",
+    "home": "homeos",
+    "hearth": "homeos",
+    "edge": "homeos",
+    "aitheros": "aitheros",
+    "aither": "aitheros",
+    "workstation": "aitheros",
+    "dev": "aitheros",
+    "upriseos": "upriseos",
+    "uprizeos": "upriseos",
+    "uprise": "upriseos",
+    "uprize": "upriseos",
+    "enterprise": "upriseos",
+    "fairies": "fairies",
+    "hpc": "fairies",
+    "awnix-hpc": "fairies",
+}
+
+
+def _normalize_os_tier(raw: str) -> str:
+    key = str(raw or "").strip().lower()
+    canon = _OS_TIER_ALIASES.get(key)
+    if canon is None:
+        valid = ", ".join(t["id"] for t in _OS_TIER_SPECS)
+        raise ValueError(f"Invalid OS tier {raw!r}; expected one of: {valid}")
+    return canon
+
+
+def _os_tier_config_path(home: Optional[Path] = None) -> Path:
+    if home is not None:
+        return Path(home) / ".aither" / "os-tier.json"
+    override = (os.environ.get("AWSETTINGS_OS_TIER_FILE") or "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    return Path.home() / ".aither" / "os-tier.json"
+
+
+def _find_bootc_postures_yaml(home: Optional[Path] = None) -> Optional[Path]:
+    h = Path(home) if home is not None else Path.home()
+    candidates = [
+        h / ".config" / "awnix" / "os-tier-postures.yaml",
+        Path("/usr/local/sbin/os-tier-postures.yaml"),
+        Path("/usr/share/awnix/os-tier-postures.yaml"),
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _read_os_tier_state(home: Optional[Path] = None) -> Dict[str, Any]:
+    cfg_path = _os_tier_config_path(home=home)
+    active_tier = "aitheros"
+    source = "default"
+
+    if home is None and not os.environ.get("AWSETTINGS_OS_TIER_FILE"):
+        aw_bin = shutil.which("awsettings")
+        if aw_bin:
+            try:
+                proc = subprocess.run(
+                    [aw_bin, "get", "os.tier"],
+                    capture_output=True,
+                    text=True,
+                    timeout=2.0,
+                    check=False,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    val = json.loads(proc.stdout.strip())
+                    active_tier = _normalize_os_tier(str(val))
+                    source = "awsettings_cli"
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+
+    if source == "default" and cfg_path.is_file():
+        try:
+            doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(doc, dict) and doc.get("tier"):
+                active_tier = _normalize_os_tier(str(doc["tier"]))
+                source = "file"
+        except (OSError, ValueError):
+            source = "file_error"
+
+    postures_file = _find_bootc_postures_yaml(home=home)
+    tiers_out: List[Dict[str, Any]] = []
+    active_spec: Dict[str, Any] = dict(_OS_TIER_SPECS[1])
+    for spec in _OS_TIER_SPECS:
+        item = dict(spec)
+        item["active"] = spec["id"] == active_tier
+        if item["active"]:
+            active_spec = item
+        tiers_out.append(item)
+
+    return {
+        "ok": True,
+        "tier": active_tier,
+        "source": source,
+        "config_path": str(cfg_path),
+        "postures_yaml": str(postures_file) if postures_file else None,
+        "active_profile": active_spec,
+        "escalation_ladder": ["homeos", "aitheros", "upriseos", "fairies"],
+        "tiers": tiers_out,
+    }
+
+
+def _set_os_tier_state(tier: str, home: Optional[Path] = None) -> Dict[str, Any]:
+    canon = _normalize_os_tier(tier)
+    prev_state = _read_os_tier_state(home=home)
+    prev_tier = str(prev_state.get("tier") or "aitheros")
+    cfg_path = _os_tier_config_path(home=home)
+
+    written_via = "atomic_json"
+    aw_bin = shutil.which("awsettings") if home is None else None
+    if aw_bin:
+        try:
+            env = dict(os.environ)
+            env["AWSETTINGS_OS_TIER_FILE"] = str(cfg_path)
+            proc = subprocess.run(
+                [aw_bin, "set", "os.tier", canon],
+                capture_output=True,
+                text=True,
+                timeout=4.0,
+                env=env,
+                check=False,
+            )
+            if proc.returncode == 0 and cfg_path.is_file():
+                try:
+                    wdoc = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    if isinstance(wdoc, dict) and _normalize_os_tier(str(wdoc.get("tier") or "")) == canon:
+                        written_via = "awsettings_cli"
+                except (OSError, ValueError):
+                    pass
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    if written_via != "awsettings_cli":
+        existing: Dict[str, Any] = {}
+        if cfg_path.is_file():
+            try:
+                parsed = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    existing = parsed
+            except (OSError, ValueError) as exc:
+                raise ValueError(f"Refusing to overwrite malformed {cfg_path}: {exc}") from exc
+        existing["version"] = int(existing.get("version") or 1)
+        existing["tier"] = canon
+        existing["updated_at"] = datetime.now(timezone.utc).isoformat()
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = cfg_path.with_name(cfg_path.name + ".tmp")
+        tmp_path.write_text(
+            json.dumps(existing, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        os.replace(tmp_path, cfg_path)
+
+    updated = _read_os_tier_state(home=home)
+    updated["previous_tier"] = prev_tier
+    updated["written_via"] = written_via
+    return updated
+
+
+def _probe_loopback_json(url: str, *, timeout: float = 1.0) -> Dict[str, Any]:
+    ctx = ssl._create_unverified_context() if url.startswith("https://127.0.0.1") else None
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "awnix-mission-control/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return {"ok": True, "status": resp.status, "data": json.loads(raw)}
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:140]}"}
+
+
+def _probe_model_forge_summary(home: Optional[Path] = None) -> Dict[str, Any]:
+    forge_port = int(os.environ.get("AITHER_MODELFORGE_PORT", "8242"))
+    router_port = int(os.environ.get("AITHER_ROUTER_PORT", "8150"))
+    return {
+        "ok": True,
+        "os_tier": _read_os_tier_state(home=home),
+        "model_forge_8242": _probe_loopback_json(
+            f"http://127.0.0.1:{forge_port}/api/forge/os-tiers"
+        ),
+        "model_forge_health": _probe_loopback_json(
+            f"http://127.0.0.1:{forge_port}/health"
+        ),
+        "microscheduler_8150": _probe_loopback_json(
+            f"https://127.0.0.1:{router_port}/health"
+        ),
+    }
+
+
+MODEL_FORGE_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AitherOS — Model Forge &amp; 4-Tier OS Posture</title>
+<style>
+  :root {
+    --bg: #07080B;
+    --surface: #0C0E13;
+    --card: #10131A;
+    --line: rgba(255,255,255,0.09);
+    --line-active: rgba(244,114,182,0.55);
+    --text: #ECEFF4;
+    --muted: #8E95A5;
+    --accent: #F472B6;
+    --ok: #34D399;
+    --warn: #FBBF24;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .mono { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace; }
+  .topbar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 16px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--line);
+    position: sticky;
+    top: 0;
+    z-index: 10;
+  }
+  .brand { color: var(--accent); font-weight: 600; letter-spacing: 0.04em; }
+  .btn {
+    background: var(--card);
+    color: var(--text);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 5px 10px;
+    font-size: 12px;
+    cursor: pointer;
+    text-decoration: none;
+  }
+  .btn:hover { border-color: rgba(255,255,255,0.22); }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 18px 16px 32px; }
+  .ladder-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 12px;
+  }
+  h1 { margin: 0; font-size: 16px; font-weight: 600; }
+  .sub { color: var(--muted); font-size: 12px; }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 12px;
+    margin-bottom: 18px;
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .card.active { border-color: var(--line-active); background: #14121B; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .pill {
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    color: var(--muted);
+  }
+  .pill.active { border-color: var(--line-active); color: var(--accent); }
+  .pill.ok { border-color: rgba(52,211,153,0.4); color: var(--ok); }
+  .pill.warn { border-color: rgba(251,191,36,0.4); color: var(--warn); }
+  .kv { color: var(--muted); font-size: 12px; }
+  .kv strong { color: var(--text); font-weight: 500; }
+  .status-bar {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 12px 14px;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 12px;
+  }
+  .msg { margin-top: 10px; font-size: 12px; color: var(--muted); min-height: 18px; }
+</style>
+</head>
+<body>
+  <div class="topbar">
+    <span class="brand mono">◈ AITHER MODEL FORGE</span>
+    <span class="sub">4-Tier OS Escalation Ladder · HomeOS -&gt; AitherOS -&gt; UpriseOS -&gt; Fairies</span>
+    <span style="flex:1"></span>
+    <button class="btn" id="btn-refresh" type="button">Refresh Live Probes</button>
+    <a class="btn" href="/">Mission Control</a>
+  </div>
+
+  <div class="wrap">
+    <div class="ladder-head">
+      <h1>4-Tier OS Escalation Ladder</h1>
+      <span class="mono sub" id="cfg-meta">Loading os.tier...</span>
+    </div>
+    <div class="grid" id="tier-grid"></div>
+
+    <div class="ladder-head">
+      <h1>Local Model Forge &amp; Router Live Telemetry</h1>
+      <span class="mono sub">:8242 AitherModelForge · :8150 AitherMicroScheduler</span>
+    </div>
+    <div class="status-bar" id="probe-grid"></div>
+    <div class="msg mono" id="status-msg"></div>
+  </div>
+
+<script>
+function el(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
+
+async function selectTier(tierId) {
+  const msg = document.getElementById("status-msg");
+  msg.textContent = "Applying os.tier=" + tierId + "...";
+  try {
+    const resp = await fetch("/api/os-tier", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({tier: tierId}),
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) {
+      msg.textContent = "Failed: " + (data.error || resp.status);
+      return;
+    }
+    msg.textContent = "Active OS tier set to " + data.tier + " (via " + data.written_via + ")";
+    await refreshAll();
+  } catch (err) {
+    msg.textContent = "Error switching tier: " + err;
+  }
+}
+
+function renderTiers(state) {
+  const grid = document.getElementById("tier-grid");
+  grid.replaceChildren();
+  const meta = document.getElementById("cfg-meta");
+  meta.textContent = "os.tier=" + state.tier + " (" + state.source + ")";
+
+  for (const t of (state.tiers || [])) {
+    const card = el("div", t.active ? "card active" : "card");
+    const top = el("div", "row");
+    top.appendChild(el("strong", "", t.name));
+    top.appendChild(el("span", t.active ? "pill active mono" : "pill mono", t.active ? "ACTIVE" : t.id));
+    card.appendChild(top);
+
+    const scope = el("div", "kv");
+    scope.appendChild(el("strong", "", t.scope));
+    scope.appendChild(document.createTextNode(" · " + t.vram_envelope));
+    card.appendChild(scope);
+
+    const base = el("div", "kv mono", "Base: " + (t.base_models || []).join(", "));
+    card.appendChild(base);
+
+    const lora = el("div", "kv mono", "LoRAs: " + (t.default_loras || []).join(", "));
+    card.appendChild(lora);
+
+    const brain = el("div", "kv", t.brain_stack || "");
+    card.appendChild(brain);
+
+    const foot = el("div", "row");
+    foot.appendChild(el("span", "kv mono", t.escalation_target ? ("Escalate -> " + t.escalation_target) : "Apex Tier"));
+    const btn = el("button", "btn", t.active ? "Active Tier" : "Switch to " + t.name);
+    btn.type = "button";
+    btn.disabled = !!t.active;
+    btn.addEventListener("click", () => selectTier(t.id));
+    foot.appendChild(btn);
+    card.appendChild(foot);
+
+    grid.appendChild(card);
+  }
+}
+
+function renderProbes(summary) {
+  const grid = document.getElementById("probe-grid");
+  grid.replaceChildren();
+  const entries = [
+    ["AitherModelForge (:8242)", summary.model_forge_health || {}],
+    ["Model Forge OS Tiers (:8242)", summary.model_forge_8242 || {}],
+    ["AitherMicroScheduler (:8150)", summary.microscheduler_8150 || {}],
+  ];
+  for (const [label, res] of entries) {
+    const box = el("div", "card");
+    const row = el("div", "row");
+    row.appendChild(el("strong", "", label));
+    row.appendChild(el("span", res.ok ? "pill ok mono" : "pill warn mono", res.ok ? "ONLINE" : "OFFLINE"));
+    box.appendChild(row);
+    const detail = res.ok
+      ? ("HTTP " + (res.status || 200))
+      : (res.error || "Service unavailable");
+    box.appendChild(el("div", "kv mono", detail));
+    grid.appendChild(box);
+  }
+}
+
+async function refreshAll() {
+  const resp = await fetch("/api/model-forge/status");
+  const summary = await resp.json();
+  if (summary && summary.os_tier) {
+    renderTiers(summary.os_tier);
+  }
+  renderProbes(summary || {});
+}
+
+document.getElementById("btn-refresh").addEventListener("click", refreshAll);
+refreshAll();
+</script>
+</body>
+</html>"""
+
+
 class MCHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
         pass
@@ -9751,6 +10218,15 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             return
         if p in ("/brain", "/tasks"):
             self._send(200, _cog.BRAIN_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if p in ("/model-forge", "/os-tiers"):
+            self._send(200, MODEL_FORGE_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if p == "/api/os-tier":
+            self._json(200, _read_os_tier_state())
+            return
+        if p == "/api/model-forge/status":
+            self._json(200, _probe_model_forge_summary())
             return
         if p in ("/dreams", "/sense", "/daydream", "/slumber"):
             if _dreams_viewer is not None:
@@ -10227,6 +10703,17 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
         p = urllib.parse.urlparse(self.path).path
         n = int(self.headers.get("Content-Length", "0"))
         data = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+
+        if p == "/api/os-tier":
+            raw_tier = ""
+            if isinstance(data, dict):
+                raw_tier = str(data.get("tier") or "")
+            try:
+                res = _set_os_tier_state(raw_tier)
+                self._json(200, res)
+            except ValueError as exc:
+                self._json(400, {"ok": False, "error": str(exc)})
+            return
 
         if p == "/api/dreams/apply":
             if _dreams_viewer is not None:

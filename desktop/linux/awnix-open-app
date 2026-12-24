@@ -161,6 +161,25 @@ case "$URL" in
         RAW_URL="$URL"
         HINT="${HINT:-awxr-studio}"
         ;;
+    model-forge|model-forge://*)
+        MC_PORT="${AWNIX_MC_PORT:-9446}"
+        if ! curl -sf --max-time 0.6 "http://127.0.0.1:${MC_PORT}/api/os-tier" >/dev/null 2>&1; then
+            if command -v systemctl >/dev/null 2>&1; then
+                systemctl --user start awnix-mission-control.service >/dev/null 2>&1 || true
+            fi
+            for _ in 1 2 3 4 5 6 7 8 9 10; do
+                curl -sf --max-time 0.3 "http://127.0.0.1:${MC_PORT}/api/os-tier" >/dev/null 2>&1 && break
+                sleep 0.15
+            done
+        fi
+        case "$URL" in
+            model-forge://deployments) URL="http://127.0.0.1:${MC_PORT}/model-forge?tab=deployments" ;;
+            model-forge://os-tiers)    URL="http://127.0.0.1:${MC_PORT}/model-forge?tab=os-tiers" ;;
+            *)                         URL="http://127.0.0.1:${MC_PORT}/model-forge" ;;
+        esac
+        RAW_URL="$URL"
+        HINT="${HINT:-model-forge}"
+        ;;
 esac
 
 SLUG=$(printf '%s' "$RAW_URL" | sed -E 's|^https?://||; s|[^a-zA-Z0-9]+|-|g; s|^-+||; s|-+$||' | cut -c1-40)

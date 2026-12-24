@@ -600,6 +600,16 @@ def detect_current_boot_profile(desktop_cfg_path: Optional[Path] = None) -> str:
     return "desktop"
 
 
+_OOBE_OS_TIER_MAP: Dict[str, str] = {
+    "hearth": "homeos",
+    "homeos": "homeos",
+    "aitheros": "aitheros",
+    "uprizeos": "upriseos",
+    "upriseos": "upriseos",
+    "fairies": "fairies",
+}
+
+
 def apply_adaptation_profile(
     *,
     display_name: str,
@@ -612,6 +622,8 @@ def apply_adaptation_profile(
     byok_provider: str = "",
     starting_mode: str = "hearth",
     boot_profile: str = "desktop",
+    os_tier: Optional[str] = None,
+    os_tier_path: Optional[Path] = None,
     cfg_dir: Optional[Path] = None,
     post_live: bool = True,
     apply_layout: bool = True,
@@ -625,6 +637,8 @@ def apply_adaptation_profile(
     clean_inference = inference_mode if inference_mode in ("auto", "local_gpu", "local_cpu", "byok") else "auto"
     clean_starting = starting_mode if starting_mode in ("hearth", "aitheros", "uprizeos") else "hearth"
     clean_boot = boot_profile if boot_profile in ("desktop", "media-hub", "fleet-standby") else "desktop"
+    raw_tier_key = str(os_tier or clean_starting).strip().lower()
+    clean_os_tier = _OOBE_OS_TIER_MAP.get(raw_tier_key, "homeos")
 
     # 1. User profile (consumed by awsh-agent / fairy-voice to personalize responses)
     profile = {
@@ -635,6 +649,7 @@ def apply_adaptation_profile(
         "inference_mode": clean_inference,
         "byok_provider": str(byok_provider or "").strip().lower(),
         "starting_mode": clean_starting,
+        "os_tier": clean_os_tier,
         "boot_profile": clean_boot,
         "agent_mode": agent_mode,
         "vision_level": vision_level,
@@ -643,12 +658,25 @@ def apply_adaptation_profile(
     }
     _atomic_write_json(root / "user-profile.json", profile)
 
-    # 1b. Persist starting mode & boot profile into desktop.json (non-destructive merge)
+    # 1b. Persist starting mode, os_tier & boot profile into desktop.json + awsettings os-tier.json
     desk_path = root / "desktop.json"
     desk_cur = _read_json(desk_path)
     desk_cur["ui_shell"] = clean_starting
+    desk_cur["os_tier"] = clean_os_tier
     desk_cur["boot_profile"] = clean_boot
     _atomic_write_json(desk_path, desk_cur, mode=0o644)
+
+    if os_tier_path is not None:
+        tier_cfg_p = Path(os_tier_path)
+    elif cfg_dir is not None:
+        tier_cfg_p = root / "os-tier.json"
+    else:
+        env_tier = (os.environ.get("AWSETTINGS_OS_TIER_FILE") or "").strip()
+        tier_cfg_p = Path(env_tier).expanduser() if env_tier else (Path.home() / ".aither" / "os-tier.json")
+    tier_cur = _read_json(tier_cfg_p)
+    tier_cur["version"] = int(tier_cur.get("version") or 1)
+    tier_cur["tier"] = clean_os_tier
+    _atomic_write_json(tier_cfg_p, tier_cur, mode=0o644)
 
     # 2. Vision privacy preset
     vis_presets = {

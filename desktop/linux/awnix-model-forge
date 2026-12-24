@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""awnix-model-forge — Native desktop launcher & CLI for Model Forge and 4-Tier OS Posture.
+
+Ensures ``awnix-mission-control.service`` (:9446) is live and opens a standalone
+chromeless Aitherium Dark Glass window via ``awnix-open-app`` (zero raw browser
+tabs, portable ``~`` paths only).
+
+Usage:
+  awnix-model-forge                              # Open native Model Forge & 4-Tier OS window
+  awnix-model-forge --view os-tiers|forge|deployments
+  awnix-model-forge --web                        # Open AitherVeil /forge/models window
+  awnix-model-forge --tier <homeos|aitheros|upriseos|fairies>
+  awnix-model-forge --status                     # Print JSON status for os.tier, :8242, :8150
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import ssl
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+MC_PORT = int(os.environ.get("AWNIX_MC_PORT", "9446"))
+FORGE_PORT = int(os.environ.get("AITHER_MODELFORGE_PORT", "8242"))
+ROUTER_PORT = int(os.environ.get("AITHER_ROUTER_PORT", "8150"))
+
+VALID_OS_TIERS: Tuple[str, ...] = ("homeos", "aitheros", "upriseos", "fairies")
+_TIER_ALIASES: Dict[str, str] = {
+    "homeos": "homeos",
+    "home": "homeos",
+    "hearth": "homeos",
+    "edge": "homeos",
+    "aitheros": "aitheros",
+    "aither": "aitheros",
+    "workstation": "aitheros",
+    "dev": "aitheros",
+    "upriseos": "upriseos",
+    "uprizeos": "upriseos",
+    "uprise": "upriseos",
+    "uprize": "upriseos",
+    "enterprise": "upriseos",
+    "fairies": "fairies",
+    "hpc": "fairies",
+    "awnix-hpc": "fairies",
+}
+
+
+def normalize_os_tier(raw: str) -> str:
+    key = str(raw or "").strip().lower()
+    resolved = _TIER_ALIASES.get(key)
+    if resolved is None:
+        raise ValueError(
+            f"Unknown OS tier {raw!r}; expected one of: {', '.join(VALID_OS_TIERS)}"
+        )
+    return resolved
+
+
+def os_tier_config_path() -> Path:
+    override = (os.environ.get("AWSETTINGS_OS_TIER_FILE") or "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    return Path.home() / ".aither" / "os-tier.json"
+
+
+def read_os_tier() -> Dict[str, Any]:
+    path = os_tier_config_path()
+    tier = "aitheros"
+    source = "default"
+    aw_bin = shutil.which("awsettings")
+    if aw_bin and not os.environ.get("AWSETTINGS_OS_TIER_FILE"):
+        try:
+            proc = subprocess.run(
+                [aw_bin, "get", "os.tier"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                val = json.loads(proc.stdout.strip())
+                tier = normalize_os_tier(str(val))
+                source = "awsettings_cli"
+                return {"tier": tier, "source": source, "path": str(path)}
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+
+    if path.is_file():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and raw.get("tier"):
+                tier = normalize_os_tier(str(raw["tier"]))
+                source = "file"
+        except (OSError, ValueError):
+            source = "file_error"
+    return {"tier": tier, "source": source, "path": str(path)}
+
+
+def write_os_tier(tier: str) -> Dict[str, Any]:
+    canon = normalize_os_tier(tier)
+    path = os_tier_config_path()
+    aw_bin = shutil.which("awsettings")
+    if aw_bin:
+        try:
+            env = dict(os.environ)
+            env["AWSETTINGS_OS_TIER_FILE"] = str(path)
+            proc = subprocess.run(
+                [aw_bin, "set", "os.tier", canon],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                env=env,
+                check=False,
+            )
+            if proc.returncode == 0 and path.is_file():
+                try:
+                    written_doc = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(written_doc, dict) and normalize_os_tier(str(written_doc.get("tier") or "")) == canon:
+                        return {"ok": True, "tier": canon, "via": "awsettings", "path": str(path)}
+                except (OSError, ValueError):
+                    pass
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    existing: Dict[str, Any] = {}
+    if path.is_file():
+        try:
+            parsed = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                existing = parsed
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"Refusing to overwrite malformed {path}: {exc}") from exc
+
+    existing["version"] = int(existing.get("version") or 1)
+    existing["tier"] = canon
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(existing, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+    return {"ok": True, "tier": canon, "via": "atomic_json", "path": str(path)}
+
+
+def _probe_json(url: str, *, timeout: float = 1.2) -> Dict[str, Any]:
+    ctx = None
+    if url.startswith("https://127.0.0.1") or url.startswith("https://localhost"):
+        ctx = ssl._create_unverified_context()
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "awnix-model-forge/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            return {"ok": True, "status": resp.status, "data": json.loads(body)}
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:140]}"}
+
+
+def collect_status() -> Dict[str, Any]:
+    return {
+        "ok": True,
+        "os_tier": read_os_tier(),
+        "model_forge": _probe_json(f"http://127.0.0.1:{FORGE_PORT}/api/forge/os-tiers"),
+        "microscheduler": _probe_json(f"https://127.0.0.1:{ROUTER_PORT}/health"),
+        "mission_control": _probe_json(f"http://127.0.0.1:{MC_PORT}/api/os-tier"),
+    }
+
+
+def _resolve_bin(name: str) -> Optional[str]:
+    here = Path(__file__).resolve().parent / name
+    if here.is_file():
+        return str(here)
+    lbin = Path.home() / ".local" / "bin" / name
+    if lbin.is_file():
+        return str(lbin)
+    return shutil.which(name)
+
+
+def _ensure_mission_control() -> bool:
+    if _probe_json(f"http://127.0.0.1:{MC_PORT}/api/os-tier", timeout=0.6).get("ok"):
+        return True
+    if shutil.which("systemctl"):
+        subprocess.run(
+            ["systemctl", "--user", "start", "awnix-mission-control.service"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    for _ in range(10):
+        if _probe_json(f"http://127.0.0.1:{MC_PORT}/api/os-tier", timeout=0.4).get("ok"):
+            return True
+        time.sleep(0.15)
+    return False
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="Aither Model Forge & 4-Tier OS desktop launcher")
+    ap.add_argument(
+        "--view",
+        default="forge",
+        choices=("forge", "os-tiers", "deployments"),
+        help="Initial view inside the native Model Forge window",
+    )
+    ap.add_argument("--web", action="store_true", help="Open AitherVeil /forge/models window")
+    ap.add_argument("--tier", default=None, help="Set declarative os.tier via awsettings")
+    ap.add_argument("--status", action="store_true", help="Print JSON status and exit")
+    args = ap.parse_args(argv)
+
+    if args.tier is not None:
+        try:
+            res = write_os_tier(args.tier)
+        except ValueError as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2), file=sys.stderr)
+            return 1
+        print(json.dumps(res, indent=2))
+        return 0
+
+    if args.status:
+        print(json.dumps(collect_status(), indent=2))
+        return 0
+
+    open_app = _resolve_bin("awnix-open-app")
+    if args.web:
+        target_url = os.environ.get(
+            "AITHER_MODELFORGE_WEB_URL", "https://app.aitherium.com/forge/models"
+        )
+    else:
+        _ensure_mission_control()
+        tab = args.view if args.view != "forge" else "os-tiers"
+        target_url = f"http://127.0.0.1:{MC_PORT}/model-forge?tab={tab}"
+
+    if not open_app:
+        print(f"awnix-open-app not found; open {target_url}", file=sys.stderr)
+        return 2
+    proc = subprocess.run([open_app, target_url, "model-forge"], check=False)
+    return int(proc.returncode)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

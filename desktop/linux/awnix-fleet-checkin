@@ -140,6 +140,7 @@ BIN_FILES: Tuple[str, ...] = (
     "awnix-mission-control",
     "awnix-mission-control-server",
     "awnix-mmo-hotbar",
+    "awnix-model-forge",
     "awnix-nexus",
     "awnix-nexus-server",
     "awnix-oobe",
@@ -2963,6 +2964,171 @@ def _parse_bootc_status(raw_json: str) -> Dict[str, Any]:
     }
 
 
+_OS_TIER_ALIAS_MAP: Dict[str, str] = {
+    "homeos": "homeos",
+    "home": "homeos",
+    "hearth": "homeos",
+    "edge": "homeos",
+    "aitheros": "aitheros",
+    "aither": "aitheros",
+    "workstation": "aitheros",
+    "dev": "aitheros",
+    "upriseos": "upriseos",
+    "uprizeos": "upriseos",
+    "uprise": "upriseos",
+    "uprize": "upriseos",
+    "enterprise": "upriseos",
+    "fairies": "fairies",
+    "hpc": "fairies",
+    "awnix-hpc": "fairies",
+}
+
+
+def _mini_yaml_scalar(raw: str) -> Any:
+    s = raw.strip()
+    if not s or s.lower() in ("null", "~"):
+        return None
+    if s.lower() == "true":
+        return True
+    if s.lower() == "false":
+        return False
+    if (s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'")):
+        return s[1:-1]
+    if s.startswith("[") and s.endswith("]"):
+        inner = s[1:-1].strip()
+        if not inner:
+            return []
+        items: List[Any] = []
+        buf: List[str] = []
+        quote: Optional[str] = None
+        for ch in inner:
+            if quote:
+                buf.append(ch)
+                if ch == quote:
+                    quote = None
+            elif ch in ('"', "'"):
+                quote = ch
+                buf.append(ch)
+            elif ch == ",":
+                items.append(_mini_yaml_scalar("".join(buf)))
+                buf = []
+            else:
+                buf.append(ch)
+        if buf:
+            items.append(_mini_yaml_scalar("".join(buf)))
+        return items
+    if re.fullmatch(r"-?[0-9]+", s):
+        return int(s)
+    if re.fullmatch(r"-?[0-9]+\.[0-9]+", s):
+        return float(s)
+    return s
+
+
+def _parse_os_tier_postures_yaml(text: str) -> Dict[str, Any]:
+    root: Dict[str, Any] = {}
+    stack: List[Tuple[int, Dict[str, Any]]] = [(-1, root)]
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        while len(stack) > 1 and indent <= stack[-1][0]:
+            stack.pop()
+        if ":" not in stripped:
+            continue
+        k, v = stripped.split(":", 1)
+        k = k.strip()
+        v = v.strip()
+        cur = stack[-1][1]
+        if not v:
+            child: Dict[str, Any] = {}
+            cur[k] = child
+            stack.append((indent, child))
+        else:
+            cur[k] = _mini_yaml_scalar(v)
+    return root
+
+
+def check_os_tier_posture(
+    home: Path,
+    cfg: Dict[str, Any],
+    *,
+    postures_path: Optional[Path] = None,
+    run_cmd: Optional[Callable[..., Tuple[int, str, str]]] = None,
+) -> Dict[str, Any]:
+    """Read active ``awsettings`` ``os.tier`` and declarative ``os-tier-postures.yaml``."""
+    env_cfg = (os.environ.get("AWSETTINGS_OS_TIER_FILE") or "").strip()
+    os_tier_file = Path(env_cfg).expanduser() if env_cfg else (home / ".aither" / "os-tier.json")
+    active_tier = "aitheros"
+    source = "default"
+
+    aw_bin = shutil.which("awsettings")
+    if aw_bin and not env_cfg and run_cmd is not None:
+        try:
+            rc, out, _ = run_cmd([aw_bin, "get", "os.tier"], 4.0)
+            if rc == 0 and out.strip():
+                val = json.loads(out.strip())
+                norm = _OS_TIER_ALIAS_MAP.get(str(val).strip().lower())
+                if norm:
+                    active_tier = norm
+                    source = "awsettings_cli"
+        except (OSError, ValueError):
+            pass
+
+    if source == "default" and os_tier_file.is_file():
+        raw_tier_doc = _read_json_dict(os_tier_file)
+        raw_t = str(raw_tier_doc.get("tier") or "").strip().lower()
+        if raw_t in _OS_TIER_ALIAS_MAP:
+            active_tier = _OS_TIER_ALIAS_MAP[raw_t]
+            source = "awsettings_file"
+
+    cands: List[Path] = []
+    if postures_path is not None:
+        cands.append(Path(postures_path))
+    else:
+        env_p = (os.environ.get("AWNIX_OS_TIER_POSTURES_YAML") or "").strip()
+        if env_p:
+            cands.append(Path(env_p).expanduser())
+        cands.extend(
+            [
+                home / ".config" / "awnix" / "os-tier-postures.yaml",
+                Path("/usr/local/sbin/os-tier-postures.yaml"),
+                Path("/usr/local/share/awnix/os-tier-postures.yaml"),
+            ]
+        )
+
+    found_postures: Optional[Path] = next((p for p in cands if p.is_file()), None)
+    posture_doc: Dict[str, Any] = {}
+    tier_entry: Dict[str, Any] = {}
+    if found_postures is not None:
+        try:
+            posture_doc = _parse_os_tier_postures_yaml(
+                found_postures.read_text(encoding="utf-8", errors="replace")
+            )
+            tiers_map = posture_doc.get("tiers")
+            if isinstance(tiers_map, dict) and isinstance(tiers_map.get(active_tier), dict):
+                tier_entry = tiers_map[active_tier]
+        except OSError:
+            posture_doc = {}
+
+    omni_bundle = dict(tier_entry.get("omni_bundle") or {}) if tier_entry else {}
+    mesh_cfg = dict(tier_entry.get("aithermesh") or {}) if tier_entry else {}
+    awseal_cfg = dict(tier_entry.get("awseal") or {}) if tier_entry else {}
+    return {
+        "status": "ok" if tier_entry else "postures_not_installed",
+        "active_tier": active_tier,
+        "source": source,
+        "awsettings_key": "os.tier",
+        "awsettings_path": str(os_tier_file),
+        "postures_path": str(found_postures) if found_postures else None,
+        "omni_bundle": omni_bundle,
+        "default_lora_cartridges": list(tier_entry.get("default_lora_cartridges") or []),
+        "awseal_pubkey": awseal_cfg.get("expected_pubkey") or posture_doc.get("awseal_pubkey"),
+        "escalation_target": mesh_cfg.get("escalation_target"),
+        "approval_required": bool(cfg.get("approval_required", False)),
+    }
+
+
 def check_bootc_lane(
     cfg: Dict[str, Any],
     *,
@@ -4274,6 +4440,11 @@ def run_checkin(
         approved=approved,
         run_cmd=run_cmd,
     )
+    os_tier_posture = check_os_tier_posture(
+        h,
+        cfg,
+        run_cmd=run_cmd,
+    )
 
     any_plane_changed = bool(
         changed_files
@@ -4313,6 +4484,7 @@ def run_checkin(
         "skills": skills_sync,
         "awzeal": awzeal_posture,
         "bootc": bootc_lane,
+        "os_tier_posture": os_tier_posture,
         "awzeal_loras": lora_sync,
         "awdive": awdive_sync,
         "media_mime_defaults": media_mime_sync,
