@@ -386,9 +386,9 @@ jobs:
           gh release upload awpack-v1 dist-awpack/repo-index.json -R Aitherium/aitherkvcache --clobber
 
   mirror-release-awdesk:
-    name: Mirror release to Aitherium/awdesk (B2-gated)
-    if: github.event_name == 'workflow_dispatch' && inputs.mirror_to_awdesk == true
-    needs: release-gate
+    name: Mirror release to Aitherium/awdesk
+    if: always() && needs.release-gate.result == 'success' && ((github.ref_type == 'tag' && needs.publish.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.mirror_to_awdesk == true))
+    needs: [release-gate, publish]
     runs-on: ubuntu-latest
     environment: awdesk-release
     steps:
@@ -397,9 +397,10 @@ jobs:
 
       - name: Mirror release assets to Aitherium/awdesk
         env:
-          SOURCE_TAG: ${{ inputs.mirror_release_tag }}
+          SOURCE_TAG: ${{ inputs.mirror_release_tag || github.ref_name }}
           SOURCE_TOKEN: ${{ github.token }}
-          MIRROR_TOKEN: ${{ secrets.AWDESK_RELEASE_TOKEN || secrets.GH_ORG_ADMIN_TOKEN }}
+          MIRROR_TOKEN: ${{ secrets.AWDESK_RELEASE_TOKEN || secrets.GH_ORG_ADMIN_TOKEN || secrets.ALPHA_REPO_PAT }}
+          REQUIRE_MIRROR: ${{ github.event_name == 'workflow_dispatch' && inputs.mirror_to_awdesk == true }}
         run: |
           set -e
           if [ -z "$SOURCE_TAG" ]; then
@@ -407,13 +408,17 @@ jobs:
             exit 1
           fi
           if [ -z "$MIRROR_TOKEN" ]; then
-            echo "::error::Neither AWDESK_RELEASE_TOKEN nor GH_ORG_ADMIN_TOKEN is configured for environment awdesk-release."
-            exit 1
+            if [ "$REQUIRE_MIRROR" = "true" ]; then
+              echo "::error::Neither AWDESK_RELEASE_TOKEN, GH_ORG_ADMIN_TOKEN, nor ALPHA_REPO_PAT is configured for environment awdesk-release."
+              exit 1
+            fi
+            echo "::warning::No Aitherium/awdesk mirror credential configured; skipping automatic mirror for ${SOURCE_TAG}."
+            exit 0
           fi
           mkdir -p release-mirror
           GH_TOKEN="$SOURCE_TOKEN" gh release download "$SOURCE_TAG" --repo "${GITHUB_REPOSITORY}" --dir release-mirror
           target_tag="${SOURCE_TAG#desk-}"
-          extra=""
+          extra="--latest"
           case "$target_tag" in *-*) extra="--prerelease" ;; esac
           if GH_TOKEN="$MIRROR_TOKEN" gh release view "$target_tag" --repo Aitherium/awdesk >/dev/null 2>&1; then
             GH_TOKEN="$MIRROR_TOKEN" gh release upload "$target_tag" release-mirror/* --repo Aitherium/awdesk --clobber
