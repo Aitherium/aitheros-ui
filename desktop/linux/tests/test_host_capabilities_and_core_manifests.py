@@ -611,7 +611,7 @@ def test_core_apps_conf_deduplicated_and_preserves_essential_rules():
     for required_rule in (
         "bind = SUPER ALT, 4, exec, $HOME/.local/bin/awnix-open-app",
         "windowrulev2 = tile, class:^(desk|Desk)$, initialTitle:^(AitherShell.*",
-        "windowrulev2 = float, class:^(desk|Desk)$, initialTitle:^(.* — popped out)$",
+        "windowrulev2 = tile, class:^(desk|Desk)$, initialTitle:^(.* — popped out)$",
         "windowrulev2 = float, class:^(desk|Desk)$, initialTitle:^(.*Aitheros Online.*)$",
         "layerrule = noanim, ^awnix-os-overlay$",
         "windowrulev2 = float, class:^(xdg-desktop-portal-gtk",

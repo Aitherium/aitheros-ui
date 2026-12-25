@@ -3204,22 +3204,13 @@ def _is_strata_window(win: Any) -> bool:
 
 
 def _find_strata_window(env: Optional[Dict[str, str]] = None) -> Optional[Dict[str, Any]]:
+    if _awnix_wm is None:
+        return None
     try:
-        if _awnix_wm is not None:
-            aw = _awnix_wm.hypr_json(["activewindow"])
-            if isinstance(aw, dict) and aw.get("address") and _is_strata_window(aw):
-                return aw
-            clients = _awnix_wm.list_clients()
-            if isinstance(clients, list):
-                for c in clients:
-                    if isinstance(c, dict) and c.get("address") and _is_strata_window(c):
-                        return c
-            return None
-        run_env = env if env is not None else _strata_hypr_env()
-        aw = json.loads(subprocess.check_output(["hyprctl", "activewindow", "-j"], env=run_env, text=True, stderr=subprocess.DEVNULL, timeout=0.6) or "{}")
+        aw = _awnix_wm.hypr_json(["activewindow"])
         if isinstance(aw, dict) and aw.get("address") and _is_strata_window(aw):
             return aw
-        clients = json.loads(subprocess.check_output(["hyprctl", "clients", "-j"], env=run_env, text=True, stderr=subprocess.DEVNULL, timeout=0.8) or "[]")
+        clients = _awnix_wm.list_clients()
         if isinstance(clients, list):
             for c in clients:
                 if isinstance(c, dict) and c.get("address") and _is_strata_window(c):
@@ -3236,36 +3227,26 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
     def _handle_win_drag(self, path: str) -> None:
         env = _awnix_wm.hypr_env() if _awnix_wm is not None else _strata_hypr_env()
         try:
+            if _awnix_wm is None:
+                self._send_json(503, {"ok": False, "error": "awnix_wm unavailable"})
+                return
             win = _find_strata_window(env)
             addr = str((win or {}).get("address") or "").strip()
             if path == "/api/win/close":
                 if not addr:
                     self._send_json(404, {"ok": False, "error": "strata window not found"})
                     return
-                if _awnix_wm is not None:
-                    res = _awnix_wm.close_window(addr, client=win)
-                    closed = bool(res.get("closed")) if isinstance(res, dict) else bool(res)
-                    self._send_json(200 if closed else 500, {"ok": closed, "address": addr, "closed": closed})
-                else:
-                    r = subprocess.run(["hyprctl", "dispatch", "closewindow", f"address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=0.8)
-                    closed = r.returncode == 0
-                    self._send_json(200 if closed else 500, {"ok": closed, "address": addr, "closed": closed})
+                res = _awnix_wm.close_window(addr, client=win)
+                closed = bool(res.get("closed")) if isinstance(res, dict) else bool(res)
+                self._send_json(200 if closed else 500, {"ok": closed, "address": addr, "closed": closed})
                 return
             if path == "/api/win/minimize":
                 if not addr:
                     self._send_json(404, {"ok": False, "error": "strata window not found"})
                     return
-                if _awnix_wm is not None:
-                    res = _awnix_wm.minimize_window(addr)
-                    ok = bool(res.get("ok", True)) if isinstance(res, dict) else bool(res)
-                    self._send_json(200 if ok else 500, {"ok": ok, "address": addr})
-                else:
-                    r = subprocess.run(["hyprctl", "dispatch", "movetoworkspacesilent", f"special:hotbar,address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=0.8)
-                    ok = r.returncode == 0
-                    self._send_json(200 if ok else 500, {"ok": ok, "address": addr})
-                return
-            if _awnix_wm is None:
-                self._send_json(503, {"ok": False, "error": "awnix_wm unavailable"})
+                res = _awnix_wm.minimize_window(addr)
+                ok = bool(res.get("ok", True)) if isinstance(res, dict) else bool(res)
+                self._send_json(200 if ok else 500, {"ok": ok, "address": addr})
                 return
             if path == "/api/win/fullscreen":
                 if not addr:
