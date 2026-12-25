@@ -466,15 +466,16 @@ app.whenReady().then(async () => {
     // the page view moves down with it; the bar shows the folder.
     const chromeWc = bw.getWindow().webContents;
     const pageY = () => bw.getState().rail.rects.page.y;
-    expect("the bookmarks bar is off by default", bw.getState().chromeHeight === bw.CHROME_HEIGHT && bw.getState().bookmarksBar === null
-      && pageY() === bw.CHROME_HEIGHT, { h: bw.getState().chromeHeight, y: pageY() });
+    const dm = (bw.getState().uiDensity && bw.getState().uiDensity.metrics) || { chromeHeight: bw.CHROME_HEIGHT, bookmarksBarHeight: bw.BOOKMARKS_BAR_HEIGHT };
+    expect("the bookmarks bar is off by default", bw.getState().chromeHeight === dm.chromeHeight && bw.getState().bookmarksBar === null
+      && pageY() === dm.chromeHeight, { h: bw.getState().chromeHeight, y: pageY(), dm });
     bw.runBrowserAction("bookmarks-bar");
-    const tall = bw.CHROME_HEIGHT + bw.BOOKMARKS_BAR_HEIGHT;
+    const tall = dm.chromeHeight + dm.bookmarksBarHeight;
     expect("Ctrl+Shift+B shows the bar and the page moves down", bw.getState().chromeHeight === tall && pageY() === tall,
       { h: bw.getState().chromeHeight, y: pageY() });
-    const barDrawn = await until(() => chromeWc.executeJavaScript("(() => { const b = document.getElementById('bmbar'); return !b.hidden"
-      + " && Math.round(b.getBoundingClientRect().height) === 30 && Math.round(document.getElementById('top').getBoundingClientRect().height) === 108"
-      + " ? [...b.querySelectorAll('button')].map((x) => x.textContent).join('|') : ''; })()"));
+    const barDrawn = await until(() => chromeWc.executeJavaScript(`(() => { const b = document.getElementById('bmbar'); return !b.hidden`
+      + ` && Math.round(b.getBoundingClientRect().height) === ${dm.bookmarksBarHeight} && Math.round(document.getElementById('top').getBoundingClientRect().height) === ${tall}`
+      + ` ? [...b.querySelectorAll('button')].map((x) => x.textContent).join('|') : ''; })()`));
     expect("the toolbar draws the bar with the folder on it", /Work/.test(barDrawn || ""), barDrawn || await chromeWc.executeJavaScript("(() => { const b = document.getElementById('bmbar'); return [b.hidden, b.getBoundingClientRect().height, document.getElementById('top').getBoundingClientRect().height, b.textContent, getComputedStyle(document.documentElement).getPropertyValue('--chrome-h')]; })()"));
     // A click on a bar item opens that bookmark; the bar opens nothing that is not one.
     const barUrl = `${base}/done?bar=1`;
@@ -494,7 +495,7 @@ app.whenReady().then(async () => {
     lib.removeBookmark(barUrl);
     bw.__showTabForTest(marks.tabId);
     bw.runBrowserAction("bookmarks-bar");
-    expect("Ctrl+Shift+B again hides it", bw.getState().chromeHeight === bw.CHROME_HEIGHT && pageY() === bw.CHROME_HEIGHT, bw.getState().chromeHeight);
+    expect("Ctrl+Shift+B again hides it", bw.getState().chromeHeight === dm.chromeHeight && pageY() === dm.chromeHeight, bw.getState().chromeHeight);
 
     await js(marks.lwc, `${markRow}.querySelector('[data-act=delete]').click(); 0`);
     const deleted = await until(() => !lib.isBookmarked(markUrl));

@@ -580,8 +580,9 @@ function state() {
     stages: { list: browserStages.list(getStages()), active: activeStageId(),
       scope: stageScope(), warnings: stagesWarn },
     bookmarked: getLibrary().isBookmarked(wc.getURL()),
-    // The chrome page's own height (the bookmarks bar adds a row) and that bar's contents.
+    // The chrome page's own height (scales with UI density + bookmarks bar) and density tokens.
     chromeHeight: chromeHeight(),
+    uiDensity: uiDensityState(),
     bookmarksBar: getPrefs().bookmarksBar ? libraryMod.barModel(getLibrary().bookmarks()) : null,
     downloads: downloads.list(),
     rail: railState(),
@@ -3163,6 +3164,7 @@ function browserMenu() {
       { label: "Zoom out", accelerator: "CmdOrCtrl+-", registerAccelerator: false, click: () => runBrowserAction("zoom-out") },
       { label: "Reset to 100%", accelerator: "CmdOrCtrl+0", registerAccelerator: false, click: () => runBrowserAction("zoom-reset") },
     ] },
+    { label: `UI Size (${uiDensityMetrics().label})`, submenu: uiDensityMenuItems() },
     { label: "Find on page", accelerator: "CmdOrCtrl+F", registerAccelerator: false, click: () => runBrowserAction("find") },
     { label: "Print…", accelerator: "CmdOrCtrl+P", registerAccelerator: false, click: () => runBrowserAction("print") },
     { label: "Translate page", click: () => runBrowserAction("translate") },
@@ -3708,8 +3710,54 @@ function answerExternalApp(id, notice, actionId) {
 // and "Clear browsing data". browser-library-pages.cjs owns the channels and the fence;
 // this is the host it calls.
 
+function uiDensityMetrics() {
+  return rail.resolveUiDensity(getPrefs().uiDensity, { baseZoom: resolveBrowserBaseZoom() });
+}
+
+function uiDensityState() {
+  const baseZoom = resolveBrowserBaseZoom();
+  const pref = rail.normalizeUiDensity(getPrefs().uiDensity);
+  const effective = rail.resolveUiDensity(pref, { baseZoom });
+  const auto = rail.resolveUiDensity("auto", { baseZoom });
+  return {
+    pref,
+    effective: effective.id,
+    auto: auto.id,
+    autoLabel: auto.label,
+    metrics: effective,
+    options: rail.UI_DENSITY_ORDER.map((id) => ({ id, label: rail.UI_DENSITIES[id].label })),
+  };
+}
+
+function setUiDensity(density) {
+  const next = rail.normalizeUiDensity(density);
+  setPrefs({ uiDensity: next });
+  layout();
+  pushState();
+  return { ok: true, pref: next, effective: uiDensityMetrics().id, chromeHeight: chromeHeight() };
+}
+
+function uiDensityMenuItems() {
+  const st = uiDensityState();
+  return [
+    {
+      label: `Auto (${st.autoLabel})`,
+      type: "radio",
+      checked: st.pref === "auto",
+      click: () => setUiDensity("auto"),
+    },
+    { type: "separator" },
+    ...rail.UI_DENSITY_ORDER.map((id) => ({
+      label: rail.UI_DENSITIES[id].label,
+      type: "radio",
+      checked: st.pref === id,
+      click: () => setUiDensity(id),
+    })),
+  ];
+}
+
 function chromeHeight() {
-  return CHROME_HEIGHT + (getPrefs().bookmarksBar ? BOOKMARKS_BAR_HEIGHT : 0);
+  return rail.chromeHeightForDensity(uiDensityMetrics(), Boolean(getPrefs().bookmarksBar));
 }
 
 function setBookmarksBar(on) {
@@ -6177,6 +6225,7 @@ function wireIpc() {
       if (arg) ensureTaskbar();
       return relayout();
     }
+    if (action === "ui-density") return setUiDensity(arg);
     if (action === "section") {
       const name = String(arg || "");
       const folded = new Set(getPrefs().collapsedSections);
@@ -6781,7 +6830,7 @@ function resetLayout() {
   const desk = getPrefs().desk;
   const fresh = deskLayout.normalizeDesk({});
   setPrefs({ railWidth: null, panelWidth: null, railCollapsed: false,
-    panelCollapsed: false, taskbar: false, collapsedSections: [], expandedSections: [], railAllSections: false,
+    panelCollapsed: false, uiDensity: "auto", taskbar: false, collapsedSections: [], expandedSections: [], railAllSections: false,
     dock: true, dockOpen: false, dockHeight: null,
     desk: { ...desk, panes: fresh.panes, layerOrder: fresh.layerOrder, activePreset: null,
       rail: { ...fresh.rail, pinned: desk.rail.pinned } } });
@@ -6913,6 +6962,7 @@ function tabMenu(id) {
     { type: "separator" },
     popped.has(id) ? { label: "Dock back into the browser", click: () => dockTab(id) }
       : { label: "Pop out to new window", click: () => popOutTab(id) },
+    { label: `UI Size (${uiDensityMetrics().label})`, submenu: uiDensityMenuItems() },
     { type: "separator" },
     { label: "Close tab", enabled: !tab.pinned, click: () => closeTab(id) },
     { label: "Close tabs to the left", enabled: leftIds.length > 0, click: () => closeTabsBulk("left", id) },
@@ -7747,6 +7797,9 @@ module.exports = {
   attachChildWindowResizer,
   isAvatarHiddenByOs,
   defaultBrowserZoom,
+  uiDensityMetrics,
+  uiDensityState,
+  setUiDensity,
   setEngineBridges,
   setRailsState,
   importFromChromiumProfile,
