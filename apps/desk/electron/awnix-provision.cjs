@@ -19,6 +19,8 @@
  */
 
 const { spawn } = require("node:child_process");
+const fs = require("node:fs");
+const path = require("node:path");
 const { redact } = require("./desk-oidc.cjs");
 
 const RUN_DIR = "/run/aither-setup";
@@ -124,6 +126,50 @@ class LocalRunner {
   }
 }
 
+function defaultWhich(bin, env = process.env) {
+  const dirs = [
+    ...String(env.PATH || "/usr/local/bin:/usr/bin:/bin").split(path.delimiter),
+    DESK_ENGINE_DIR,
+  ].filter(Boolean);
+  for (const dir of dirs) {
+    const full = path.join(dir, bin);
+    try {
+      fs.accessSync(full, fs.constants.X_OK);
+      return full;
+    } catch { /* next */ }
+  }
+  return "";
+}
+
+/** True only on an actual awnix Linux host (detected via /etc/os-release or aither-setup). */
+function isAwnixHost({ platform = process.platform, osReleasePath = "/etc/os-release", which = defaultWhich, fsImpl = fs } = {}) {
+  if (platform !== "linux") return false;
+  try {
+    const text = String(fsImpl.readFileSync(osReleasePath, "utf8") || "");
+    if (/^(?:ID|VARIANT_ID)=["']?awnix["']?\s*$/im.test(text)) return true;
+    if (/^NAME=.*awnix/im.test(text)) return true;
+  } catch { /* no os-release */ }
+  try {
+    if (which && which("aither-setup")) return true;
+  } catch { /* not on PATH */ }
+  return false;
+}
+
+/**
+ * Which setup experience `--setup` / `setup.open` should launch on this host:
+ * - Windows: Windows WSL2 awnix setup wizard
+ * - awnix Linux: native awnix setup wizard
+ * - macOS & non-awnix Linux (Ubuntu/Fedora/Arch): POSIX local-stack installer (+ device-connect)
+ */
+function resolveSetupTarget({ platform = process.platform, isAwnix } = {}) {
+  if (platform === "win32") return "setup-wizard";
+  if (platform === "linux") {
+    const awnix = typeof isAwnix === "boolean" ? isAwnix : isAwnixHost({ platform });
+    return awnix ? "setup-wizard" : "local-stack";
+  }
+  return "local-stack";
+}
+
 function parseJsonOut(text) {
   const lines = String(text || "").split(/\r?\n/).filter((l) => l.trim());
   for (let i = lines.length - 1; i >= 0; i -= 1) {
@@ -155,15 +201,19 @@ class Provisioner {
     this.log(redact(msg, this.secrets));
   }
 
+  _probeOpts(extra = {}) {
+    return this.runner.kind === "local" ? { user: null, ...extra } : extra;
+  }
+
   /** Prefer an engine the desk installed (newer than the image's) when present. */
   async resolveEngine() {
-    const r = await this.runner.run(["test", "-x", DESK_ENGINE]);
+    const r = await this.runner.run(["test", "-x", DESK_ENGINE], this._probeOpts());
     this.engine = r.code === 0 ? DESK_ENGINE : "aither-setup";
     return this.engine;
   }
 
   async status() {
-    const r = await this.runner.run([this.engine, "--status", "--json"], { timeoutMs: 60_000 });
+    const r = await this.runner.run([this.engine, "--status", "--json"], this._probeOpts({ timeoutMs: 60_000 }));
     const doc = r.code === 0 ? parseJsonOut(r.stdout) : null;
     if (!doc) {
       return { ok: false, installed: r.code !== 127 && !/not found|No such file/i.test(r.stderr + r.stdout),
@@ -175,7 +225,7 @@ class Provisioner {
   }
 
   async probe() {
-    const r = await this.runner.run([this.engine, "--probe", "--json"], { timeoutMs: 60_000 });
+    const r = await this.runner.run([this.engine, "--probe", "--json"], this._probeOpts({ timeoutMs: 60_000 }));
     const doc = parseJsonOut(r.stdout);
     if (!doc || doc.error) throw new ProvisionError(`probe failed: ${doc?.error || r.stderr.trim().slice(-200) || `exit ${r.code}`}`);
     return doc;
@@ -365,4 +415,5 @@ module.exports = {
   ATTACH_TASK, DATA_DIRS, MOUNT_ASSERT, fallbackCycle,
   RUN_DIR, SEED_PATH, TOKEN_PATH, DESK_PRESENT, DESK_ENGINE, DESK_ENGINE_DIR, REQUIRED_CAPS,
   ProvisionError, spawnRun, WslRunner, LocalRunner, Provisioner, parseJsonOut, HASH_RE, USER_RE,
+  isAwnixHost, resolveSetupTarget,
 };

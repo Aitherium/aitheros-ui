@@ -183,3 +183,57 @@ test("install.sh emits the progress lines this window reads", { skip: !fs.exists
   assert.match(sh, /@@aither-step %s %s %s/);
   assert.match(sh, /report_setup\(\) \{\n {2}progress "\$1" "\$2"/);
 });
+
+test("UI-03: resolveLocalInstallTarget routes Windows to setup.open and POSIX to local-stack", () => {
+  assert.equal(ls.resolveLocalInstallTarget("win32"), "setup.open");
+  assert.equal(ls.resolveLocalInstallTarget("linux"), "local-stack");
+  assert.equal(ls.resolveLocalInstallTarget("darwin"), "local-stack");
+});
+
+test("UI-03: local-stack window wires openSetup IPC and local-stack.html enables button on unsupported platforms", () => {
+  const { createLocalStackWindow } = require("./local-stack-window.cjs");
+  const handlers = new Map();
+  const listeners = new Map();
+  let closed = false;
+  let setupOpened = 0;
+  const fakeWebContents = { send: () => {} };
+  class FakeBrowserWindow {
+    constructor() {
+      this.webContents = fakeWebContents;
+      this._destroyed = false;
+      this._on = {};
+    }
+    on(ev, fn) { this._on[ev] = fn; }
+    loadFile() {}
+    show() {}
+    focus() {}
+    isDestroyed() { return this._destroyed; }
+    close() { closed = true; this._destroyed = true; }
+  }
+  const ipcMain = {
+    handle: (ch, fn) => handlers.set(ch, fn),
+    on: (ch, fn) => listeners.set(ch, fn),
+  };
+  const winMgr = createLocalStackWindow({
+    BrowserWindow: FakeBrowserWindow,
+    ipcMain,
+    shell: { openExternal: () => {} },
+    dataDir: tmp(),
+    openSetup: () => { setupOpened += 1; },
+  });
+  winMgr.open();
+  const openSetupListener = listeners.get("local-stack:open-setup");
+  assert.equal(typeof openSetupListener, "function");
+  // Ignore spoofed sender
+  openSetupListener({ sender: {} });
+  assert.equal(setupOpened, 0);
+  // Accept window's own webContents
+  openSetupListener({ sender: fakeWebContents });
+  assert.equal(setupOpened, 1);
+  assert.equal(closed, true);
+
+  const html = fs.readFileSync(path.join(__dirname, "local-stack.html"), "utf8");
+  assert.match(html, /Open Set up Aither/);
+  assert.match(html, /window\.localStack\.openSetup\(\)/);
+  assert.doesNotMatch(html, /\$\("go"\)\.disabled = true;\s*\$\("status"\)\.textContent = "On Windows/);
+});

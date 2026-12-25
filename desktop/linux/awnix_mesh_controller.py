@@ -64,7 +64,7 @@ DEFAULT_POLICY: Dict[str, Any] = {
     "schema": SCHEMA_VERSION,
     "enabled": True,
     "headscale_url": "https://hs.aitherium.com",
-    "primary_peers": ["100.64.0.2"],
+    "primary_peers": [],
     "tailscale_auto_rejoin": True,
     "tailscale_rejoin_cooldown_s": 120,
     "rpc_pool_mode": "auto",

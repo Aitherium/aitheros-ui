@@ -57,6 +57,11 @@ function supported(platform = process.platform) {
   return platform === "linux" || platform === "darwin";
 }
 
+/** Which setup surface `local.install` should open on this platform. */
+function resolveLocalInstallTarget(platform = process.platform) {
+  return platform === "win32" ? "setup.open" : "local-stack";
+}
+
 /** `@@aither-step awdk ok detail words` -> {step, status, detail} or null. Pure. */
 function parseProgress(line) {
   const m = /^@@aither-step\s+([a-z_]+)\s+([a-z]+)\s?(.*)$/.exec(String(line || "").trim());
@@ -279,5 +284,5 @@ class LocalStack extends EventEmitter {
 
 module.exports = {
   INSTALL_URL, STEPS, LocalStack, childEnv, fetchInstaller, mintSetupCode, onPath, parseProgress, plain,
-  signInNoTyping, supported,
+  resolveLocalInstallTarget, signInNoTyping, supported,
 };

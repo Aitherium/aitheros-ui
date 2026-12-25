@@ -422,7 +422,7 @@ function createCommandCenter({
   fsImpl = fs,
   env = process.env,
   now = () => Date.now(),
-  repoRoot = env.AITHER_REPO_ROOT || "C:\\AitherOS-Fresh",
+  repoRoot = env.AITHER_REPO_ROOT || env.AITHEROS_ROOT || "",
   home = os.homedir(),
 } = {}) {
   /** ref -> record, across every source, for act()/graph(). */
@@ -488,9 +488,11 @@ function createCommandCenter({
     twins: { group: "cc-agents", ttl: SNAPSHOT_TTL_MS.slow, label: "Managed twins", load: async () => shapeTwins(await tool("managed_twin_list")) },
     projects: { group: "cc-work", ttl: SNAPSHOT_TTL_MS.slow, label: "Projects & tasks", load: async () => shapeProjects(await tool("tasks_list_projects"), now()) },
     roadmap: { group: "cc-work", ttl: SNAPSHOT_TTL_MS.slow, label: "2027 roadmap", load: async () => {
-      const local = path.join(repoRoot, "docs", "plans", "roadmap", "ai-2027-roadmap.yaml");
       let text = null;
-      try { text = fsImpl.readFileSync(local, "utf8"); } catch { /* not on this tree: ask develop */ }
+      if (repoRoot) {
+        const local = path.join(repoRoot, "docs", "plans", "roadmap", "ai-2027-roadmap.yaml");
+        try { text = fsImpl.readFileSync(local, "utf8"); } catch { /* not on this tree: ask develop */ }
+      }
       if (text == null) {
         const r = await run("gh", ["api", "-H", "Accept: application/vnd.github.raw", "repos/Aitherium/AitherOS/contents/docs/plans/roadmap/ai-2027-roadmap.yaml?ref=develop"]);
         if (!r.ok) throw new Error(/404|Not Found/i.test(r.error) ? "docs/plans/roadmap/ai-2027-roadmap.yaml is not on develop yet" : r.error);
@@ -510,7 +512,9 @@ function createCommandCenter({
     } },
     plans: { group: "cc-knowledge", ttl: SNAPSHOT_TTL_MS.slow, label: "Plans", load: async () => {
       let local = [];
-      try { local = fsImpl.readdirSync(path.join(repoRoot, "docs", "plans")); } catch { /* none here */ }
+      if (repoRoot) {
+        try { local = fsImpl.readdirSync(path.join(repoRoot, "docs", "plans")); } catch { /* none here */ }
+      }
       const r = await run("gh", ["api", "repos/Aitherium/AitherOS/contents/docs/plans?ref=develop", "--jq", ".[].name"]);
       const remote = r.ok ? r.stdout.split(/\r?\n/).filter(Boolean) : [];
       if (!local.length && !remote.length) throw new Error(r.error || "no docs/plans here or on develop");
@@ -529,6 +533,7 @@ function createCommandCenter({
       return shapeSchedules(data.jobs && typeof data.jobs === "object" ? data.jobs : data, now());
     } },
     routines: { group: "cc-time", ttl: SNAPSHOT_TTL_MS.slow, label: "Routines", load: async () => {
+      if (!repoRoot) return [];
       const dir = path.join(repoRoot, "AitherOS", "config", "routines");
       const names = fsImpl.readdirSync(dir).filter((n) => /\.ya?ml$/i.test(n));
       const out = [];
@@ -615,7 +620,7 @@ function createCommandCenter({
     const q = String(query || "").trim();
     if (q.length < 3) return { rows: [] };
     if (signal && signal.aborted) return { rows: [] };
-    const r = await run("awm", ["recall", "--query", q, "--limit", "6", "--json"], { cwd: repoRoot, timeoutMs: MEMORY_TIMEOUT_MS });
+    const r = await run("awm", ["recall", "--query", q, "--limit", "6", "--json"], { cwd: repoRoot || undefined, timeoutMs: MEMORY_TIMEOUT_MS });
     if (!r.ok) {
       const fix = r.missing ? "pip install -e the awm tree"
         : r.timedOut ? "this PC is busy or the memory store is unreachable; search again, or run `awm recall --query <words>` in a terminal"

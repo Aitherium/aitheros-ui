@@ -12,8 +12,8 @@
 # attach bind-mounts over it at boot and hides whatever was written underneath;
 # measured 2026-09-27, an npm ci there vanished after the distro restarted).
 #
-# Assets that are NOT in git (VRM characters, public/assets animations) come from
-# the live Windows desk (ASSET_SRC, default /mnt/d/desk): the roster is SHARED by
+# Assets that are NOT in git (VRM characters, public/assets animations) can optionally
+# be copied from an existing desk checkout via AWDESK_ASSET_SRC: the roster is SHARED by
 # path (DESK_ROSTER_DIR) so both desks see one roster; animations are copied once.
 #
 # Exit 0 installed · 1 failed · 2 could not judge (not awnix/Linux, no npm).
@@ -22,7 +22,7 @@ set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 SRC="${AWDESK_SRC:-$(cd "$HERE/../.." && pwd)}"
 DEST="${AWDESK_APP_DIR:-/opt/aitheros/awdesk}"
-ASSET_SRC="${AWDESK_ASSET_SRC:-/mnt/d/desk}"
+ASSET_SRC="${AWDESK_ASSET_SRC:-}"
 # /etc/sysconfig, NOT /etc/aither: the fleet-data attach bind-mounts /etc/aither
 # (AITHER_FLEET_BIND_DIRS) and hides anything written underneath it -- the same
 # trap as /var/lib/aither (measured 2026-09-27 when the distro booted without the
@@ -88,7 +88,7 @@ say "renderer build"
 npm run build >/dev/null
 [ -f dist/index.html ] || die "vite build produced no dist/index.html"
 
-if [ -d "$ASSET_SRC/public/assets" ]; then
+if [ -n "$ASSET_SRC" ] && [ -d "$ASSET_SRC/public/assets" ]; then
     say "animations $ASSET_SRC/public/assets -> $DEST/public/assets"
     mkdir -p public/assets
     rsync -a "$ASSET_SRC/public/assets/" public/assets/
@@ -97,18 +97,18 @@ mkdir -p /etc/sysconfig
 if [ ! -f "$ENV_FILE" ]; then
     {
         echo "# aither-awdesk.service overrides (written by install-awdesk-awnix.sh)"
-        [ -d "$ASSET_SRC/characters" ] && echo "DESK_ROSTER_DIR=$ASSET_SRC/characters"
+        [ -n "$ASSET_SRC" ] && [ -d "$ASSET_SRC/characters" ] && echo "DESK_ROSTER_DIR=$ASSET_SRC/characters"
         echo "#DESK_BRIDGE_PORT=47931   # after the switch-over from the Windows desk"
     } > "$ENV_FILE"
 fi
-[ -f "$ASSET_SRC/.active-character" ] && cp "$ASSET_SRC/.active-character" "$DEST/.active-character"
+[ -n "$ASSET_SRC" ] && [ -f "$ASSET_SRC/.active-character" ] && cp "$ASSET_SRC/.active-character" "$DEST/.active-character"
 
 say "unit + launcher"
 install -m 0644 scripts/awnix/aither-awdesk.service /etc/systemd/system/aither-awdesk.service
 install -m 0644 scripts/awnix/aither-awdesk-brain.service /etc/systemd/system/aither-awdesk-brain.service
 install -m 0644 scripts/awnix/aither-awdesk.desktop /usr/share/applications/aither-awdesk.desktop
 systemctl daemon-reload
-# Installed, not enabled, unless asked: while the Windows desk (D:\desk) runs, a
+# Installed, not enabled, unless asked: while the Windows desk runs, a
 # second desk here would poll the same decision queue and pop every card twice, and
 # its windows ride WSLg RAIL, which measured unstable on 2026-09-27 (msrdc exited
 # 30x in 3 min and weston took SIGSEGV once the desk's windows mapped).

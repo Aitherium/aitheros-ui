@@ -394,9 +394,9 @@ def discover_aitheros_repo(home: Optional[Path] = None) -> Optional[Path]:
     h = _home_dir(home)
     cands = [
         Path(os.environ["AITHEROS_REPO"]).expanduser() if os.environ.get("AITHEROS_REPO") else None,
+        Path(os.environ["AITHEROS_ROOT"]).expanduser() if os.environ.get("AITHEROS_ROOT") else None,
         h / "dev" / "AitherOS",
         h / "AitherOS",
-        Path("/var/mnt/c/AitherOS-Fresh"),
     ]
     for c in cands:
         if c and (c / "AitherOS" / "apps").is_dir():
@@ -1078,9 +1078,15 @@ def get_app_state(app_id: str, *, home: Optional[Path] = None) -> Tuple[int, Dic
         dm_host = "127.0.0.1"
         up = _tcp_open("127.0.0.1", 8480)
         if not up:
-            # Automatically fail over to live AitherMesh DarkMatter Core host (e.g. RTX 5090 desktop-wsl 100.64.0.2)
-            fleet_host = os.environ.get("AITHER_DARKMATTER_HOST", "100.64.0.2").strip() or "100.64.0.2"
-            if _tcp_open(fleet_host, 8480, timeout=0.6):
+            # Automatically fail over to configured AitherMesh DarkMatter Core host (env or ~/.aither/mesh.json)
+            fleet_host = os.environ.get("AITHER_DARKMATTER_HOST", "").strip()
+            if not fleet_host:
+                try:
+                    from awnix_mesh_config import get_gpu_host
+                    fleet_host = get_gpu_host(home=home)
+                except Exception:
+                    fleet_host = ""
+            if fleet_host and _tcp_open(fleet_host, 8480, timeout=0.6):
                 dm_host = fleet_host
                 up = True
         dm_base = f"http://{dm_host}:8480"

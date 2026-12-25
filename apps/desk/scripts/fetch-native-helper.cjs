@@ -7,17 +7,18 @@
  * native/bin/win32/desk-audio-listener.exe, and `npm run native:build` needs
  * Visual Studio Build Tools to produce it. On a box without them the app boots,
  * draws, answers /health and reports `listener.available: false` — and the
- * character never speaks. MEASURED 2026-09-18 on the owner's own desk: the
- * helper had never existed there. The published installer carries a built
- * copy, so this pulls it out of the latest release instead of compiling.
+ * character never speaks. The published installer carries a built copy, so this
+ * pulls it out of the latest `desk-v*` release instead of compiling.
  *
  * Refuses (exit 1) when the helper source is newer than the release it would
  * copy from — a stale binary that "works" is worse than a missing one.
  *
- *   node scripts/fetch-native-helper.cjs            # latest release
- *   node scripts/fetch-native-helper.cjs v0.1.0-beta.2
+ *   node scripts/fetch-native-helper.cjs                # latest desk-v* release
+ *   node scripts/fetch-native-helper.cjs desk-v0.1.50
  *
- * Needs `gh` (authenticated) and 7-Zip. Both are named in the failure message.
+ * Uses `gh` when installed and authenticated, or falls back to the public
+ * GitHub REST API (unauthenticated HTTPS; honors optional GITHUB_TOKEN/GH_TOKEN).
+ * Requires 7-Zip on Windows to extract from the NSIS installer.
  */
 
 const { execFileSync, spawnSync } = require("node:child_process");
@@ -25,7 +26,9 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
-const REPO = "wizzense/awdesk";
+const REPO = "Aitherium/aitheros-ui";
+const TAG_PREFIX = "desk-v";
+const ASSET_RE = /windows-x64-setup\.exe$/i;
 const PROJECT_ROOT = path.join(__dirname, "..");
 const HELPER_SRC = path.join("native", "windows", "DeskAudioListener.cpp");
 const TARGET = path.join(PROJECT_ROOT, "native", "bin", "win32", "desk-audio-listener.exe");
@@ -46,54 +49,176 @@ function find7z() {
   return null;
 }
 
-function main() {
-  if (process.platform !== "win32") {
+function normalizeRelease(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const tag = String(raw.tag_name || raw.tagName || "").trim();
+  const publishedAt = String(raw.published_at || raw.publishedAt || raw.created_at || "").trim();
+  const draft = Boolean(raw.draft || raw.isDraft);
+  const assets = Array.isArray(raw.assets)
+    ? raw.assets.map((a) => ({
+      name: String((a && a.name) || ""),
+      url: String((a && (a.browser_download_url || a.url)) || ""),
+    })).filter((a) => a.name)
+    : [];
+  return { tag, publishedAt, draft, assets };
+}
+
+function findInstallerAsset(release) {
+  const assets = (release && release.assets) || [];
+  return assets.find((a) => ASSET_RE.test(a.name)) || null;
+}
+
+/**
+ * Pick the target `desk-v*` release from a list of GitHub releases.
+ * Skips drafts and non-`desk-v*` tags when no explicit tag is requested.
+ */
+function selectDeskRelease(releases, explicitTag = "") {
+  const list = (Array.isArray(releases) ? releases : [])
+    .map(normalizeRelease)
+    .filter((r) => r && r.tag && !r.draft);
+  if (explicitTag) {
+    return list.find((r) => r.tag === explicitTag) || null;
+  }
+  const deskReleases = list.filter((r) => r.tag.startsWith(TAG_PREFIX));
+  if (!deskReleases.length) return null;
+  return deskReleases.find((r) => Boolean(findInstallerAsset(r))) || deskReleases[0];
+}
+
+function isSourceNewer(lastSourceChange, publishedAt) {
+  if (!lastSourceChange || !publishedAt) return false;
+  const srcMs = Date.parse(lastSourceChange);
+  const pubMs = Date.parse(publishedAt);
+  if (!Number.isFinite(srcMs) || !Number.isFinite(pubMs)) return false;
+  return srcMs > pubMs;
+}
+
+function githubHeaders(env = process.env) {
+  const headers = {
+    Accept: "application/vnd.github+json",
+    "User-Agent": "aitheros-desk-fetch-native-helper",
+  };
+  const token = String(env.GITHUB_TOKEN || env.GH_TOKEN || "").trim();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  return headers;
+}
+
+function tryGhReleaseMeta({ repo = REPO, tag = "", runGh = sh } = {}) {
+  try {
+    if (tag) {
+      const raw = runGh("gh", ["release", "view", tag, "-R", repo, "--json", "tagName,publishedAt,isDraft,assets"]);
+      return normalizeRelease(JSON.parse(raw));
+    }
+    const listRaw = runGh("gh", ["release", "list", "-R", repo, "--limit", "30", "--json", "tagName,isDraft,publishedAt"]);
+    const candidates = JSON.parse(listRaw);
+    const chosen = selectDeskRelease(candidates);
+    if (!chosen) return null;
+    const raw = runGh("gh", ["release", "view", chosen.tag, "-R", repo, "--json", "tagName,publishedAt,isDraft,assets"]);
+    return normalizeRelease(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+async function fetchReleaseMeta({ repo = REPO, tag = "", fetchImpl = globalThis.fetch, runGh = sh, env = process.env } = {}) {
+  if (runGh) {
+    const viaGh = tryGhReleaseMeta({ repo, tag, runGh });
+    if (viaGh && viaGh.tag) return { release: viaGh, via: "gh" };
+  }
+  if (typeof fetchImpl !== "function") {
+    throw new Error("no gh CLI and no fetch implementation available");
+  }
+  const url = tag
+    ? `https://api.github.com/repos/${repo}/releases/tags/${encodeURIComponent(tag)}`
+    : `https://api.github.com/repos/${repo}/releases?per_page=30`;
+  const res = await fetchImpl(url, { headers: githubHeaders(env) });
+  if (!res.ok) {
+    throw new Error(`GitHub API ${url} returned HTTP ${res.status}`);
+  }
+  const payload = await res.json();
+  const release = tag ? normalizeRelease(payload) : selectDeskRelease(payload);
+  return { release, via: "rest" };
+}
+
+async function downloadFile(url, destPath, { fetchImpl = globalThis.fetch, env = process.env } = {}) {
+  if (!url || !/^https:\/\//i.test(url)) {
+    throw new Error(`refusing non-HTTPS asset URL: ${url}`);
+  }
+  const res = await fetchImpl(url, { headers: { "User-Agent": "aitheros-desk-fetch-native-helper", ...(env.GITHUB_TOKEN || env.GH_TOKEN ? { Authorization: `Bearer ${String(env.GITHUB_TOKEN || env.GH_TOKEN).trim()}` } : {}) } });
+  if (!res.ok) {
+    throw new Error(`asset download failed: HTTP ${res.status}`);
+  }
+  const buf = Buffer.from(await res.arrayBuffer());
+  fs.writeFileSync(destPath, buf);
+  return destPath;
+}
+
+async function main({
+  argv = process.argv.slice(2),
+  platform = process.platform,
+  repo = REPO,
+  fetchImpl = globalThis.fetch,
+  runGh = sh,
+  runGit = sh,
+  findSevenZip = find7z,
+  env = process.env,
+} = {}) {
+  if (platform !== "win32") {
     console.error("fetch-native-helper: only the Windows helper is fetched this way.");
     return 1;
   }
-  const sevenZip = find7z();
+  const sevenZip = findSevenZip();
   if (!sevenZip) {
     console.error("fetch-native-helper: 7-Zip not found (7z on PATH or C:\\Program Files\\7-Zip).");
     return 1;
   }
-  // `gh release view` with no tag means "latest" and SKIPS pre-releases, which
-  // is every Desk release so far — list the newest instead.
-  const tag =
-    process.argv[2] ||
-    sh("gh", ["release", "list", "-R", REPO, "--limit", "1", "--json", "tagName",
-              "-q", ".[0].tagName"]);
-  if (!tag) {
-    console.error(`fetch-native-helper: ${REPO} has no releases.`);
+  const explicitTag = argv[0] || "";
+  let meta;
+  try {
+    meta = await fetchReleaseMeta({ repo, tag: explicitTag, fetchImpl, runGh, env });
+  } catch (err) {
+    console.error(`fetch-native-helper: failed to query ${repo} releases: ${err && err.message ? err.message : err}`);
     return 1;
   }
-  const published = sh("gh", [
-    "release", "view", tag, "-R", REPO, "--json", "publishedAt", "-q", ".publishedAt",
-  ]);
+  const release = meta && meta.release;
+  if (!release || !release.tag) {
+    console.error(`fetch-native-helper: ${repo} has no matching ${TAG_PREFIX}* releases.`);
+    return 1;
+  }
   // The helper source must not be newer than the release: a binary built
   // before the last source change is a silently wrong listener.
-  const lastSourceChange = sh("git", ["log", "-1", "--format=%cI", "--", HELPER_SRC], {
-    cwd: PROJECT_ROOT,
-  });
-  if (lastSourceChange && new Date(lastSourceChange) > new Date(published)) {
+  let lastSourceChange = "";
+  try {
+    lastSourceChange = runGit("git", ["log", "-1", "--format=%cI", "--", HELPER_SRC], { cwd: PROJECT_ROOT });
+  } catch { /* not a git checkout */ }
+  if (isSourceNewer(lastSourceChange, release.publishedAt)) {
     console.error(
-      `fetch-native-helper: ${HELPER_SRC} changed ${lastSourceChange}, after release ${tag} ` +
-        `(${published}) — build it (npm run native:build) or cut a release first.`,
+      `fetch-native-helper: ${HELPER_SRC} changed ${lastSourceChange}, after release ${release.tag} ` +
+        `(${release.publishedAt}) — build it (npm run native:build) or cut a release first.`,
     );
     return 1;
   }
-  const asset = sh("gh", [
-    "release", "view", tag, "-R", REPO, "--json", "assets",
-    "-q", '.assets[] | select(.name | test("windows-x64-setup\\\\.exe$")) | .name',
-  ]);
+  const asset = findInstallerAsset(release);
   if (!asset) {
-    console.error(`fetch-native-helper: release ${tag} has no windows-x64-setup.exe asset.`);
+    console.error(`fetch-native-helper: release ${release.tag} has no windows-x64-setup.exe asset.`);
     return 1;
   }
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "desk-helper-"));
   try {
-    console.log(`fetch-native-helper: ${tag} -> ${asset}`);
-    sh("gh", ["release", "download", tag, "-R", REPO, "-p", asset, "-D", work, "--clobber"]);
-    sh(sevenZip, ["e", "-y", `-o${work}`, path.join(work, asset), "$PLUGINSDIR/app-64.7z"]);
+    console.log(`fetch-native-helper: ${release.tag} -> ${asset.name} (via ${meta.via})`);
+    const installerPath = path.join(work, asset.name);
+    let downloaded = false;
+    if (meta.via === "gh" && runGh) {
+      try {
+        runGh("gh", ["release", "download", release.tag, "-R", repo, "-p", asset.name, "-D", work, "--clobber"]);
+        downloaded = fs.existsSync(installerPath);
+      } catch {
+        downloaded = false;
+      }
+    }
+    if (!downloaded) {
+      await downloadFile(asset.url, installerPath, { fetchImpl, env });
+    }
+    sh(sevenZip, ["e", "-y", `-o${work}`, installerPath, "$PLUGINSDIR/app-64.7z"]);
     sh(sevenZip, [
       "e", "-y", `-o${work}`, path.join(work, "app-64.7z"),
       "resources/native/win32/desk-audio-listener.exe",
@@ -120,7 +245,24 @@ function main() {
 }
 
 if (require.main === module) {
-  process.exitCode = main();
+  main().then((code) => {
+    process.exitCode = code;
+  }).catch((err) => {
+    console.error(`fetch-native-helper: ${err && err.message ? err.message : err}`);
+    process.exitCode = 1;
+  });
 }
 
-module.exports = { TARGET };
+module.exports = {
+  REPO,
+  TAG_PREFIX,
+  ASSET_RE,
+  TARGET,
+  normalizeRelease,
+  findInstallerAsset,
+  selectDeskRelease,
+  isSourceNewer,
+  fetchReleaseMeta,
+  downloadFile,
+  main,
+};

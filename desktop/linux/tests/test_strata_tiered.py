@@ -125,8 +125,14 @@ def test_health_and_strata_ui_routes(strata_server):
         assert "radial-gradient" not in html_text
 
 
-def test_strata_probe_urls_and_no_raw_hyprctl():
+def test_strata_probe_urls_and_no_raw_hyprctl(monkeypatch):
     mod = _load_server_module("awnix_strata_probe_urls_test")
+    monkeypatch.delenv("AITHER_STRATA_URL", raising=False)
+    monkeypatch.delenv("AWNIX_5090_HOST", raising=False)
+    urls_default = mod._strata_probe_urls()
+    assert "https://127.0.0.1:8136" in urls_default
+    assert all("100.64.0." not in u for u in urls_default)
+    monkeypatch.setenv("AWNIX_5090_HOST", "100.64.0.2")
     urls = mod._strata_probe_urls()
     assert "https://127.0.0.1:8136" in urls
     assert "https://100.64.0.2:8136" in urls

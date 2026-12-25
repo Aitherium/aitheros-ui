@@ -2,7 +2,7 @@
 """
 awnix-aac — Zero-dependency local + LAN PWA server & QR pairing launcher for AitherAAC.
 
-Serves /var/mnt/d/aitheros-ui/apps/aac-comms (or sibling apps/aac-comms) over HTTP/HTTPS
+Serves apps/aac-comms (from repo root, AWNIX_AAC_APP_DIR, or AITHER_UI_ROOT) over HTTP/HTTPS
 with zero external Python dependencies so any phone, tablet, Chromebook, or PC on home
 Wi-Fi can scan the QR code, install the offline-first AAC PWA, and communicate forever
 with zero internet and zero cloud lock-in.
@@ -279,10 +279,12 @@ def resolve_app_dir() -> Path:
     xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
     if xdg_data:
         candidates.append(Path(xdg_data).expanduser() / "aither-aac")
+    ui_root = os.environ.get("AITHER_UI_ROOT", "").strip()
+    if ui_root:
+        candidates.append(Path(ui_root).expanduser() / "apps" / "aac-comms")
     candidates.extend(
         [
             Path.home() / ".local" / "share" / "aither-aac",
-            Path("/var/mnt/d/aitheros-ui/apps/aac-comms"),
             Path("/usr/share/aither-aac"),
         ]
     )

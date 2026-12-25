@@ -21,8 +21,7 @@ const STRATA_REMOTE_FALLBACK = "https://app.aitherium.com/workspace/storage";
 function resolveServerScript() {
   const candidates = [
     path.resolve(__dirname, "..", "linux", "awnix-strata-server"),
-    "D:\\aitheros-ui\\desktop\\linux\\awnix-strata-server",
-    "/var/mnt/d/aitheros-ui/desktop/linux/awnix-strata-server",
+    ...(process.env.AITHER_UI_ROOT ? [path.join(process.env.AITHER_UI_ROOT, "desktop", "linux", "awnix-strata-server")] : []),
   ];
   for (const p of candidates) {
     try {

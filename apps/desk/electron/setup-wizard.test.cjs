@@ -13,8 +13,8 @@ const os = require("node:os");
 const path = require("node:path");
 
 const oidc = require("./desk-oidc.cjs");
-const { Provisioner, WslRunner, TOKEN_PATH, SEED_PATH, DESK_PRESENT } = require("./awnix-provision.cjs");
-const { SetupWizard, buildSeed, mergeAuthStore, maintenanceLock } = require("./setup-wizard.cjs");
+const { Provisioner, WslRunner, LocalRunner, isAwnixHost, resolveSetupTarget, TOKEN_PATH, SEED_PATH, DESK_PRESENT } = require("./awnix-provision.cjs");
+const { SetupWizard, buildSeed, mergeAuthStore, maintenanceLock, AWNIX_INSTALL_COMMAND, AWNIX_ALT_INSTALL_COMMAND } = require("./setup-wizard.cjs");
 
 const OIDC_TOKEN = "oidc-ACCESS-secret-3c1f9e";
 const DESK_TOKEN = "desk-SESSION-secret-81aa20";
@@ -107,12 +107,15 @@ function fakeBrowser() {
 }
 
 /** A fake wsl.exe: records argv + stdin, answers the few commands the desk runs. */
-function fakeRunner({ engineOk = true, caps = ["seed", "progress_json", "probe", "sudo_mode", "login_password"], failApply = null } = {}) {
+function fakeRunner({ engineOk = true, caps = ["seed", "progress_json", "probe", "sudo_mode", "login_password"], failApply = null, hostList = null } = {}) {
   const calls = [];
   const runner = {
     kind: "wsl", distro: "awnix",
     async host(args) {
       calls.push({ host: true, cmd: args });
+      if (args.includes("--list")) {
+        return hostList || { code: 0, stdout: `${runner.distro}\n`, stderr: "" };
+      }
       return { code: 0, stdout: "", stderr: "" };
     },
     async run(cmd, opts = {}) {
@@ -528,4 +531,138 @@ test("buildSeed carries validated local brain preset, model id, and companions",
   assert.match(html, /value="flagship"/);
   assert.match(html, /value="assistant"/);
   assert.doesNotMatch(html, /innerHTML/);
+});
+
+test("UI-02: preflight detects wslMissing and distroMissing without offering installEngine", async () => {
+  // 1. WSL executable missing (code 127 / ENOENT)
+  {
+    const w = await wizardWith({ runner: { hostList: { code: 127, stdout: "", stderr: "spawn wsl.exe ENOENT" } } });
+    try {
+      const pre = await w.wiz.preflight();
+      assert.equal(pre.ready, false);
+      assert.equal(pre.wslMissing, true);
+      assert.equal(pre.distroMissing, false);
+      assert.equal(pre.canInstallEngine, false);
+      assert.equal(pre.installCommand, AWNIX_INSTALL_COMMAND);
+      assert.equal(pre.altInstallCommand, AWNIX_ALT_INSTALL_COMMAND);
+      assert.equal(w.calls.some((c) => !c.host), false, "must not probe inside distro when WSL is missing");
+    } finally {
+      await w.idp.close();
+    }
+  }
+  // 2. WSL present with UTF-16LE NUL bytes listing Ubuntu only (awnix missing)
+  {
+    const utf16Ubuntu = "Ubuntu\r\n".split("").join("\0") + "\0";
+    const w = await wizardWith({ runner: { hostList: { code: 0, stdout: utf16Ubuntu, stderr: "" } } });
+    try {
+      const pre = await w.wiz.preflight();
+      assert.equal(pre.ready, false);
+      assert.equal(pre.wslMissing, false);
+      assert.equal(pre.distroMissing, true);
+      assert.equal(pre.distro, "awnix");
+      assert.equal(pre.canInstallEngine, false);
+      assert.equal(pre.installCommand, "irm https://aitherium.com/awnix.ps1 | iex");
+      assert.equal(pre.altInstallCommand, "irm https://a30.run/goodbye | iex");
+      assert.equal(w.calls.some((c) => !c.host), false, "must not run inside missing distro");
+    } finally {
+      await w.idp.close();
+    }
+  }
+  // 3. WSL reports "no installed distributions" (exits non-zero) -> distroMissing, not wslMissing
+  {
+    const w = await wizardWith({
+      runner: { hostList: { code: 1, stdout: "", stderr: "Windows Subsystem for Linux has no installed distributions." } },
+    });
+    try {
+      const pre = await w.wiz.preflight();
+      assert.equal(pre.ready, false);
+      assert.equal(pre.wslMissing, false);
+      assert.equal(pre.distroMissing, true);
+      assert.equal(pre.canInstallEngine, false);
+    } finally {
+      await w.idp.close();
+    }
+  }
+  // 4. UTF-16LE NUL-padded awnix listing succeeds
+  {
+    const utf16Awnix = "awnix\r\n".split("").join("\0") + "\0";
+    const w = await wizardWith({ runner: { hostList: { code: 0, stdout: utf16Awnix, stderr: "" } } });
+    try {
+      const pre = await w.wiz.preflight();
+      assert.equal(pre.ready, true);
+    } finally {
+      await w.idp.close();
+    }
+  }
+});
+
+test("UI-02: setup-window.html inspects installEngine result and uses canonical aitherium.com URLs", () => {
+  const html = fs.readFileSync(path.join(__dirname, "setup-window.html"), "utf8");
+  assert.match(html, /const ir = await api\.installEngine\(\)/);
+  assert.match(html, /if \(!ir \|\| !ir\.ok\)/);
+  assert.match(html, /https:\/\/aitherium\.com\/awnix\.ps1/);
+  assert.doesNotMatch(html, /get\.aitherium\.com\/awnix\.ps1/);
+});
+
+test("UI-04: isAwnixHost and resolveSetupTarget route macOS and standard Linux to local-stack", () => {
+  const fakeFs = (content) => ({
+    readFileSync: () => {
+      if (content === null) throw new Error("ENOENT");
+      return content;
+    },
+  });
+  assert.equal(isAwnixHost({ platform: "darwin", fsImpl: fakeFs("ID=awnix\n"), which: () => "/usr/bin/aither-setup" }), false);
+  assert.equal(isAwnixHost({ platform: "win32", fsImpl: fakeFs("ID=awnix\n"), which: () => "/usr/bin/aither-setup" }), false);
+  assert.equal(isAwnixHost({ platform: "linux", fsImpl: fakeFs('ID=ubuntu\nNAME="Ubuntu"\n'), which: () => "" }), false);
+  assert.equal(isAwnixHost({ platform: "linux", fsImpl: fakeFs('ID=fedora\nVARIANT_ID=workstation\n'), which: () => "" }), false);
+  assert.equal(isAwnixHost({ platform: "linux", fsImpl: fakeFs('ID=arch\n'), which: () => "" }), false);
+  assert.equal(isAwnixHost({ platform: "linux", fsImpl: fakeFs('ID=awnix\nNAME="awnix"\n'), which: () => "" }), true);
+  assert.equal(isAwnixHost({ platform: "linux", fsImpl: fakeFs('ID=fedora\nVARIANT_ID=awnix\n'), which: () => "" }), true);
+  assert.equal(isAwnixHost({ platform: "linux", fsImpl: fakeFs(null), which: (b) => (b === "aither-setup" ? "/usr/bin/aither-setup" : "") }), true);
+
+  assert.equal(resolveSetupTarget({ platform: "win32" }), "setup-wizard");
+  assert.equal(resolveSetupTarget({ platform: "darwin" }), "local-stack");
+  assert.equal(resolveSetupTarget({ platform: "linux", isAwnix: false }), "local-stack");
+  assert.equal(resolveSetupTarget({ platform: "linux", isAwnix: true }), "setup-wizard");
+});
+
+test("UI-04: LocalRunner avoids pkexec for read-only preflight probes and Linux build bundles vendor/aither-setup", async () => {
+  const seenExes = [];
+  const spawnImpl = (exe, args) => {
+    seenExes.push({ exe, args });
+    const EventEmitter = require("node:events");
+    const { PassThrough } = require("node:stream");
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.stdin = new PassThrough();
+    setImmediate(() => {
+      if (exe === "aither-setup" && args[0] === "--status") {
+        child.stdout.write(JSON.stringify({ configured: false, caps: ["seed", "progress_json", "probe", "sudo_mode", "login_password"] }) + "\n");
+      } else if (exe === "aither-setup" && args[0] === "--probe") {
+        child.stdout.write(JSON.stringify({ configured: false, suggestion: { mode: "create" } }) + "\n");
+      }
+      child.stdout.end();
+      child.stderr.end();
+      child.emit("close", exe === "test" ? 1 : 0);
+    });
+    return child;
+  };
+  const runner = new LocalRunner({ spawnImpl });
+  const prov = new Provisioner({ runner });
+  await prov.resolveEngine();
+  const st = await prov.status();
+  assert.equal(st.ok, true);
+  const pr = await prov.probe();
+  assert.equal(pr.configured, false);
+  assert.equal(seenExes.some((c) => c.exe === "pkexec"), false, "read-only preflight probes must never invoke pkexec");
+
+  const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8"));
+  assert.ok(pkg.build.linux.extraResources.some((r) => r.to === "aither-setup/aither-setup.py"));
+  assert.ok(pkg.build.linux.extraResources.some((r) => r.to === "aither-setup/aither-setup.json"));
+
+  const mainSrc = fs.readFileSync(path.join(__dirname, "main.cjs"), "utf8");
+  const localStackInit = mainSrc.indexOf("localStack = createLocalStackWindow(");
+  const setupDispatch = mainSrc.indexOf('if (process.argv.includes("--setup")) runCommand("setup.open")');
+  assert.ok(localStackInit > 0 && setupDispatch > localStackInit, "--setup must dispatch after localStack is initialized");
 });

@@ -59,8 +59,6 @@ CHECKPOINT_PATH = Path.home() / ".local/state/awnix/vision-worldmodel.json"
 
 DEFAULT_VISION_CANDIDATES: Tuple[Tuple[str, str], ...] = (
     ("http://127.0.0.1:10000/v1/chat/completions", "aitherzeal-35b-5070"),
-    ("http://100.64.0.1:8124/v1/chat/completions", "aitherzeal-35b-dgx"),
-    ("http://100.64.0.2:8126/v1/chat/completions", "aitherzeal-35b"),
 )
 
 DEFAULT_CONFIG: Dict[str, Any] = {
@@ -204,11 +202,25 @@ def resolve_vision_endpoints(cfg: Optional[Dict[str, Any]] = None) -> List[Tuple
     if awv.get("endpoint"):
         _add(awv["endpoint"], awv.get("model") or env_model or "aitherzeal-35b-dgx")
 
-    # 4. Ordered defaults (local :10000 if vision-capable, then mesh fallback)
+    # 4. Ordered defaults (local :10000 if vision-capable, then configured mesh peers only)
     for url, model in DEFAULT_VISION_CANDIDATES:
         if "127.0.0.1:10000" in url and not local_vis:
             continue
         _add(url, model)
+    spark_host = ""
+    gpu_host = ""
+    try:
+        from awnix_mesh_config import load_mesh_config
+        mc = load_mesh_config()
+        spark_host = str(mc.get("spark_host") or "").strip()
+        gpu_host = str(mc.get("gpu_host") or "").strip()
+    except Exception:
+        spark_host = os.environ.get("AWNIX_SPARK_HOST", "").strip()
+        gpu_host = os.environ.get("AWNIX_5090_HOST", "").strip()
+    if spark_host:
+        _add(f"http://{spark_host}:8124/v1/chat/completions", "aitherzeal-35b-dgx")
+    if gpu_host:
+        _add(f"http://{gpu_host}:8126/v1/chat/completions", "aitherzeal-35b")
     return out
 
 

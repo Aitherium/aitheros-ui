@@ -48,6 +48,8 @@
   button.primary { background: var(--brand); border-color: var(--brand); color: var(--primary-foreground); }
   button:disabled { opacity: .5; cursor: default; }
   #status { flex: 1; align-self: center; color: var(--muted); font-size: 12px; }
+  .install-guide { margin-top: 12px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+  .cmd-box { margin: 6px 0 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); font-family: var(--font-mono); font-size: 12px; overflow-x: auto; user-select: all; }
 </style>
 </head>
 <body>
@@ -65,6 +67,12 @@
     <p class="lead">Nothing has changed yet. This is what the setup found.</p>
     <dl class="facts" id="facts"><dt>Checking</dt><dd>…</dd></dl>
     <p class="note warn" id="engine-note" hidden></p>
+    <div class="install-guide" id="install-guide" hidden>
+      <p class="note">Open PowerShell and run:</p>
+      <pre class="cmd-box" id="install-cmd"></pre>
+      <p class="note">Or use the short installer mirror:</p>
+      <pre class="cmd-box" id="install-alt-cmd"></pre>
+    </div>
   </section>
 
   <section data-s="signin">
@@ -184,15 +192,36 @@ async function preflight() {
   const r = await api.preflight();
   busy(false);
   const f = $("facts"); f.textContent = "";
+  $("engine-note").hidden = true;
+  $("engine-note").className = "note warn";
+  $("install-guide").hidden = true;
+  $("alt").hidden = true;
+  state.installCommand = "";
   const fact = (k, v) => { f.append(el("dt", k), el("dd", v)); };
-  if (!r.ok) { fact("Problem", r.error); $("next").textContent = "Try again"; return; }
+  if (!r.ok) { state.needEngine = false; state.pre = null; fact("Problem", r.error); $("next").textContent = "Try again"; return; }
   const v = r.value;
   if (!v.ready) {
+    state.pre = null;
     $("engine-note").hidden = false;
     $("engine-note").textContent = v.message;
+    if (v.wslMissing || v.distroMissing) {
+      state.needEngine = false;
+      fact("WSL2", v.wslMissing ? "not installed or not enabled" : "available");
+      fact(v.distro || "awnix", "not installed");
+      const cmd = v.installCommand || "irm https://aitherium.com/awnix.ps1 | iex";
+      const altCmd = v.altInstallCommand || "irm https://a30.run/goodbye | iex";
+      $("install-cmd").textContent = cmd;
+      $("install-alt-cmd").textContent = altCmd;
+      $("install-guide").hidden = false;
+      state.installCommand = cmd;
+      $("alt").hidden = false;
+      $("alt").textContent = "Copy install command";
+      $("next").textContent = "Check again";
+      return;
+    }
     fact("Setup engine", v.status.installed ? `missing: ${v.status.missingCaps.join(", ")}` : "not found");
     if (v.canInstallEngine) { $("next").textContent = "Install the setup engine from this desk"; state.needEngine = true; }
-    else { $("next").textContent = "Try again"; }
+    else { state.needEngine = false; $("next").textContent = "Try again"; }
     return;
   }
   state.needEngine = false;
@@ -358,14 +387,36 @@ $("back").addEventListener("click", () => {
   const i = ORDER.indexOf(state.step);
   if (i > 2) show(ORDER[i - 1]);
 });
-$("alt").addEventListener("click", () => {
+$("alt").addEventListener("click", async () => {
+  if (state.step === "welcome" && state.installCommand) {
+    try {
+      await navigator.clipboard.writeText(state.installCommand);
+      status("Copied install command to clipboard. Run it in PowerShell, then click Check again.");
+    } catch {
+      status("Select and copy the PowerShell command above, then click Check again.");
+    }
+    return;
+  }
   if (state.step === "restart") return void restart("now");
   if (state.step === "verify") return void verify();
 });
 $("next").addEventListener("click", async () => {
   switch (state.step) {
     case "welcome":
-      if (state.needEngine) { busy(true, "Installing the setup engine…"); await api.installEngine(); busy(false); return void preflight(); }
+      if (state.needEngine) {
+        busy(true, "Installing the setup engine…");
+        const ir = await api.installEngine();
+        busy(false);
+        if (!ir || !ir.ok) {
+          $("engine-note").hidden = false;
+          $("engine-note").className = "note err";
+          $("engine-note").textContent = (ir && ir.error) || "Installing the setup engine failed.";
+          state.needEngine = false;
+          $("next").textContent = "Try again";
+          return;
+        }
+        return void preflight();
+      }
       if (!state.pre) return void preflight();
       show("signin");
       if (await signIn()) { fillAccount(); syncSudo(); show("account"); }

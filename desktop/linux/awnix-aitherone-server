@@ -1645,7 +1645,17 @@ KEEP_VALID_KINDS = frozenset({"note", "checklist"})
 KEEP_VALID_COLORS = frozenset({"obsidian", "indigo", "emerald", "amber", "rose", "slate"})
 _KEEP_BULLET_RE = re.compile(r"^\s*(?:(?:[-*•]\s+)?(?:\[[ xX]?\]|[☐☑✓])\s*|[-*•]\s+)")
 _KEEP_CHECKED_RE = re.compile(r"^\s*(?:[-*•]\s+)?(?:\[[xX]\]|[☑✓])\s*")
-_CLIPBOARD_STRATA_DEFAULT = "https://100.64.0.2:8136"
+def _aitherone_mesh_gpu_host() -> str:
+    try:
+        from awnix_mesh_config import get_gpu_host
+        return get_gpu_host()
+    except Exception:
+        return os.environ.get("AWNIX_5090_HOST", "").strip()
+
+
+_CLIPBOARD_STRATA_DEFAULT = (
+    f"https://{_aitherone_mesh_gpu_host()}:8136" if _aitherone_mesh_gpu_host() else ""
+)
 
 
 def _keep_clean_labels(labels: Any) -> List[str]:
@@ -1962,7 +1972,7 @@ def keep_clipboard_search(body: Dict[str, Any]) -> Dict[str, Any]:
     tok = _openaw_token()
     local_tok = _local_agent_token()
 
-    # 1. Try Mesh Strata https://100.64.0.2:8136/clipboard/search (overrideable via AITHER_CLIPBOARD_STRATA_URL)
+    # 1. Try configured Mesh Strata clipboard search (overrideable via AITHER_CLIPBOARD_STRATA_URL)
     mesh_base = (os.environ.get("AITHER_CLIPBOARD_STRATA_URL") or _CLIPBOARD_STRATA_DEFAULT).strip().rstrip("/")
     if mesh_base:
         mesh_url = f"{mesh_base}/clipboard/search"
@@ -6980,10 +6990,11 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
             # 2. Fallback to local/mesh Genesis :8001/notebooks/
             if not notebooks:
                 ctx = ssl._create_unverified_context()
+                _mesh_gpu = _aitherone_mesh_gpu_host()
                 for g_base in (
                     os.environ.get("AITHER_GENESIS_URL", "").rstrip("/"),
                     "https://127.0.0.1:8001",
-                    "https://100.64.0.2:8001",
+                    f"https://{_mesh_gpu}:8001" if _mesh_gpu else "",
                 ):
                     if not g_base:
                         continue
@@ -7016,7 +7027,12 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
             st_code, data = _app_proxy("GET", f"/api/notebooks/{urllib.parse.quote(nb_id)}")
             if st_code != 200:
                 ctx = ssl._create_unverified_context()
-                for g_base in (os.environ.get("AITHER_GENESIS_URL", "").rstrip("/"), "https://127.0.0.1:8001", "https://100.64.0.2:8001"):
+                _mesh_gpu = _aitherone_mesh_gpu_host()
+                for g_base in (
+                    os.environ.get("AITHER_GENESIS_URL", "").rstrip("/"),
+                    "https://127.0.0.1:8001",
+                    f"https://{_mesh_gpu}:8001" if _mesh_gpu else "",
+                ):
                     if not g_base:
                         continue
                     try:

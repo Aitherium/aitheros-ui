@@ -64,21 +64,35 @@ STT_URL = f"http://127.0.0.1:{os.environ.get('AWNIX_STT_PORT', '10004')}/v1/audi
 DESK_BASE = os.environ.get("AWDESK_URL", "http://127.0.0.1:47931").rstrip("/")
 DESK_DECISIONS_URL = f"{DESK_BASE}/decisions"
 CLONER_URL = os.environ.get("AWVOICE_CLONER_URL", "http://127.0.0.1:8768").rstrip("/")
+def _fairy_mesh_hosts() -> Tuple[str, str]:
+    try:
+        from awnix_mesh_config import load_mesh_config
+        cfg = load_mesh_config()
+        return str(cfg.get("gpu_host") or ""), str(cfg.get("spark_host") or "")
+    except Exception:
+        return os.environ.get("AWNIX_5090_HOST", "").strip(), os.environ.get("AWNIX_SPARK_HOST", "").strip()
+
+
+_MESH_GPU_HOST, _MESH_SPARK_HOST = _fairy_mesh_hosts()
 AWZEAL_TTS_URL = (
     os.environ.get("AWNIX_AWZEAL_URL")
     or os.environ.get("AITHER_AWZEAL_AUDIO_URL")
-    or "http://100.64.0.2:8098"
+    or (f"http://{_MESH_GPU_HOST}:8098" if _MESH_GPU_HOST else "")
 ).strip().rstrip("/")
 if AWZEAL_TTS_URL.lower() in ("0", "off", "none", "false", "disabled"):
     AWZEAL_TTS_URL = ""
 AWZEAL_TTS_TIMEOUT_S = float(os.environ.get("AWNIX_AWZEAL_TIMEOUT_S", "25.0"))
 _AWZEAL_TTS_DOWN_UNTIL = 0.0
-MESH_CLONER_URLS: Tuple[str, ...] = (
-    "https://100.64.0.2:8768",
-    "http://100.64.0.2:8768",
-    "https://100.64.0.2:8084",
-    "http://100.64.0.1:8768",
-)
+_mesh_cloners: List[str] = []
+if _MESH_GPU_HOST:
+    _mesh_cloners.extend([
+        f"https://{_MESH_GPU_HOST}:8768",
+        f"http://{_MESH_GPU_HOST}:8768",
+        f"https://{_MESH_GPU_HOST}:8084",
+    ])
+if _MESH_SPARK_HOST:
+    _mesh_cloners.append(f"http://{_MESH_SPARK_HOST}:8768")
+MESH_CLONER_URLS: Tuple[str, ...] = tuple(_mesh_cloners)
 HARNESS_PORTS = (8362, 10002)
 TOKEN_FILE = Path.home() / ".aither/harness_token"
 SESSION_BEARER_FILE = Path.home() / ".aither/session-bearer"
@@ -940,7 +954,10 @@ _INTERNAL_PW_NODE_PREFIXES = ("echo-cancel", "aither_echo_cancel", "pw-record", 
 _DICTATE_LAST_ACTIVE_MONO: float = 0.0
 _DICTATE_COOLDOWN_S: float = 4.0
 RELAY_API_BASE = os.environ.get("AITHER_RELAY_API_URL", "https://app.aitherium.com/api/relay").rstrip("/")
-MIRROR_CONTEXT_URL = os.environ.get("AITHER_MIRROR_CONTEXT_URL", "http://100.64.0.2:8209/context")
+MIRROR_CONTEXT_URL = os.environ.get(
+    "AITHER_MIRROR_CONTEXT_URL",
+    f"http://{_MESH_GPU_HOST}:8209/context" if _MESH_GPU_HOST else "",
+)
 CONTEXTD_URL = os.environ.get("AWNIX_CONTEXTD_URL", "http://127.0.0.1:9447/context")
 CONTEXTD_BASE = CONTEXTD_URL.rsplit("/", 1)[0] if "/context" in CONTEXTD_URL else CONTEXTD_URL.rstrip("/")
 VISION_LOOK_URL = f"{CONTEXTD_BASE}/vision/look"
@@ -1600,7 +1617,7 @@ def _fetch_active_session_context(timeout: float = 1.2) -> str:
     except Exception:
         pass
 
-    # 2b. Live AitherMesh Antigravity mirror context (http://100.64.0.2:8206/context, <30ms!)
+    # 2b. Live AitherMesh Antigravity mirror context (when AITHER_MIRROR_CONTEXT_URL / mesh gpu_host is configured)
     if not relay_turns and MIRROR_CONTEXT_URL:
         try:
             with urllib.request.urlopen(MIRROR_CONTEXT_URL, timeout=min(0.8, timeout)) as mr:
@@ -1940,10 +1957,16 @@ def _mesh_genesis_urls() -> List[str]:
                         break
         except Exception:
             pass
+    if not mesh_host:
+        try:
+            mj = Path.home() / ".aither" / "mesh.json"
+            if mj.is_file():
+                mesh_host = str(json.loads(mj.read_text(encoding="utf-8")).get("gpu_host") or "").strip()
+        except Exception:
+            pass
     cands = [env_u, "https://127.0.0.1:8001"]
     if mesh_host:
         cands.append(f"https://{mesh_host}:8001")
-    cands.append("https://100.64.0.2:8001")
     return list(dict.fromkeys([u for u in cands if u]))
 
 

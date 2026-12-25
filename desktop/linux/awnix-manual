@@ -98,14 +98,14 @@ AitherOS uses **Chatterbox-Turbo** (`chatterbox:aither`) served on `http://127.0
 
 - **Power Menu (`Super+Alt+P` / `awnix-power menu`):** Sleep, Hibernate, Lock, Reboot, Shut Down.
 - **Hibernate (`awnix-power arm-hibernate`):** Provisions a persistent swapfile/zram-safe resume offset and logind/sleep drop-ins (`60-awnix-power.conf`, `60-awnix-sleep.conf`). Surfaceable directly inside `awnix-control-center --tab display`.
-- **Wake-on-LAN (`awnix-power wake <host>`):** Sends UDP port 9 magic packets to `DESKTOP-EG38V5F`, `awnix0`, or `garg-jason`.
+- **Wake-on-LAN (`awnix-power wake <host>`):** Sends UDP port 9 magic packets to configured AitherMesh peers.
 - **Fingerprint & FIDO2:** Checked live via `fprintd-list $USER` and `/dev/hidraw*` security keys inside Control Center.""",
     },
     {
         "id": "aithermesh",
         "title": "AitherMesh & GPU Fleet",
-        "summary": "Tailscale mesh IPs (100.64.0.x), DGX Spark AitherZeal-35B (:8124), 5090 (:8126), Bonsai 2.5 (:8098), and Strata files.",
-        "keywords": "aithermesh tailscale mesh dgx spark 5090 8124 8126 8098 strata",
+        "summary": "Tailscale/Headscale AitherMesh peers (~/.aither/mesh.json), remote GPU inference (:8124/:8126/:8098), and Strata files.",
+        "keywords": "aithermesh tailscale mesh dgx spark gpu 8124 8126 8098 strata",
         "commands": [
             ("Open Strata Mesh Files", "awnix-strata-files"),
             ("Check Mesh Status", "tailscale status"),
@@ -113,11 +113,11 @@ AitherOS uses **Chatterbox-Turbo** (`chatterbox:aither`) served on `http://127.0
         ],
         "body": """# AitherMesh, Tailscale & GPU Fleet
 
-AitherOS laptops (`awnix0` `100.64.0.3`, `garg-jason` `100.64.0.6`) join the private **AitherMesh** (`100.64.0.x`) via Tailscale/Headscale:
+AitherOS machines join your private **AitherMesh** via Tailscale/Headscale and resolve optional peer hosts from `~/.aither/mesh.json` or `~/.config/awnix/mesh.env`:
 
-- **DGX Spark (`100.64.0.1`):** Flagship `aitherzeal-35b-dgx` & vision/planner endpoint on `:8124`.
-- **DESKTOP-EG38V5F RTX 5090 (`100.64.0.2`):** Flagship `aitherzeal-35b` on `:8126`, `bonsai2.5-27b` on `:8098`.
-- **Local Laptop (`127.0.0.1`):** `awsh-agent` on `:10001`, `chatterbox:aither` on `:8768`, `AitherDesktop` IPC on `:47936`, `AitherOne` on `:8224`.
+- **Spark / Remote Planner Peer (`AWNIX_SPARK_HOST`):** Flagship vision/planner endpoint on `:8124` (and Apex on `:8131`).
+- **GPU Host Peer (`AWNIX_5090_HOST`):** Flagship inference on `:8126`, fast companion models on `:8098`.
+- **Local Machine (`127.0.0.1`):** `awsh-agent` on `:10001`, `chatterbox:aither` on `:8768`, `AitherDesktop` IPC on `:47936`, `AitherOne` on `:8224`.
 - Toggle or inspect AitherMesh status inside `awnix-control-center --tab wifi` or run `awnix-doctor`.""",
     },
     {
@@ -173,7 +173,7 @@ Run `awnix-doctor --gui` (or CLI `awnix-doctor --json`) to inspect:
 2. Chatterbox-Turbo TTS (`http://127.0.0.1:8768/health`)
 3. `awsh-agent` (`:10001/health`) + `/usr/bin/awm doctor`
 4. Wi-Fi & Bluetooth adapter state
-5. Tailscale / AitherMesh + Spark (`100.64.0.1:8124`) & 5090 (`100.64.0.2:8126`, `:8098`) probes
+5. Tailscale / AitherMesh + configured remote GPU peer probes (`~/.aither/mesh.json` / env)
 6. `awnix-snapshot status --json` & daemon liveness
 7. Critical user systemd units (`awnix-fairy-voice`, `awnix-idle`, `awnix-power-guard`, `awnix-palette`, etc.)
 8. Path/filename hygiene (zero hardcoded `/home/<user>/` paths or stale `.bak-*` clutter)

@@ -7,8 +7,27 @@ OUT="${AWNIX_LLM_ENV_OUT:-$HOME/.aither/awsh-llm-resolved.env}"
 mkdir -p "$(dirname "$OUT")"
 
 LOCAL_PROBE_BASE="${AWNIX_LOCAL_LLM_PROBE_URL:-http://127.0.0.1:10000}"
-SPARK_PROBE_BASE="${AWNIX_SPARK_PROBE_URL:-http://100.64.0.1:8124}"
-HOST5090_PROBE_BASE="${AWNIX_5090_PROBE_URL:-http://100.64.0.2:8126}"
+if [ -f "$HOME/.config/awnix/mesh.env" ]; then
+  # shellcheck disable=SC1091
+  . "$HOME/.config/awnix/mesh.env" 2>/dev/null || true
+fi
+if [ -z "${AWNIX_SPARK_HOST:-}" ] && [ -z "${AWNIX_5090_HOST:-}" ] && [ -f "$HOME/.aither/mesh.json" ]; then
+  _mesh_hosts="$(python3 - "$HOME/.aither/mesh.json" << 'PY' 2>/dev/null || true
+import json, sys
+try:
+    d = json.loads(open(sys.argv[1], encoding="utf-8").read())
+    print(f"{str(d.get('spark_host') or '').strip()}|{str(d.get('gpu_host') or '').strip()}")
+except Exception:
+    pass
+PY
+)"
+  [ -n "$_mesh_hosts" ] && {
+    AWNIX_SPARK_HOST="${AWNIX_SPARK_HOST:-$(printf '%s' "$_mesh_hosts" | cut -d'|' -f1)}"
+    AWNIX_5090_HOST="${AWNIX_5090_HOST:-$(printf '%s' "$_mesh_hosts" | cut -d'|' -f2)}"
+  }
+fi
+SPARK_PROBE_BASE="${AWNIX_SPARK_PROBE_URL:-${AWNIX_SPARK_HOST:+http://${AWNIX_SPARK_HOST}:8124}}"
+HOST5090_PROBE_BASE="${AWNIX_5090_PROBE_URL:-${AWNIX_5090_HOST:+http://${AWNIX_5090_HOST}:8126}}"
 WAIT_GPU_MAX_S="${AWNIX_LOCAL_GPU_WAIT_S:-8}"
 
 LLM_URL=""
@@ -136,16 +155,19 @@ if [ "$LOCAL_OK" = "1" ] && [ "$LOCAL_IS_CPU" = "0" ]; then
   LLM_MODEL="${LOCAL_MODEL}"
   DISPLAY_MODEL="${LOCAL_MODEL}"
   OFFLINE="0"
-elif REMOTE_SPARK_MODEL="$(probe_remote_model "$SPARK_PROBE_BASE")" && [ -n "$REMOTE_SPARK_MODEL" ]; then
+elif [ -n "$SPARK_PROBE_BASE" ] && REMOTE_SPARK_MODEL="$(probe_remote_model "$SPARK_PROBE_BASE")" && [ -n "$REMOTE_SPARK_MODEL" ]; then
   LLM_URL="${SPARK_PROBE_BASE}/v1"
   LLM_BASE="${SPARK_PROBE_BASE}/v1"
   LOCAL_URL="${SPARK_PROBE_BASE}"
   LLM_MODEL="$REMOTE_SPARK_MODEL"
   DISPLAY_MODEL="$REMOTE_SPARK_MODEL"
   OFFLINE="0"
-  EXTRA_LINES="AITHER_APEX_LLM_URL=http://100.64.0.1:8131/v1
-AITHER_EMBED_URL=http://100.64.0.1:8229/v1"
-elif REMOTE_5090_MODEL="$(probe_remote_model "$HOST5090_PROBE_BASE")" && [ -n "$REMOTE_5090_MODEL" ]; then
+  _spark_host="${AWNIX_SPARK_HOST:-$(printf '%s' "$SPARK_PROBE_BASE" | sed -E 's#^https?://([^/:]+).*#\1#')}"
+  if [ -n "$_spark_host" ]; then
+    EXTRA_LINES="AITHER_APEX_LLM_URL=http://${_spark_host}:8131/v1
+AITHER_EMBED_URL=http://${_spark_host}:8229/v1"
+  fi
+elif [ -n "$HOST5090_PROBE_BASE" ] && REMOTE_5090_MODEL="$(probe_remote_model "$HOST5090_PROBE_BASE")" && [ -n "$REMOTE_5090_MODEL" ]; then
   LLM_URL="${HOST5090_PROBE_BASE}/v1"
   LLM_BASE="${HOST5090_PROBE_BASE}/v1"
   LOCAL_URL="${HOST5090_PROBE_BASE}"

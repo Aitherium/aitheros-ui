@@ -18,6 +18,7 @@ const https = require("node:https");
 const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
+const { internalCaOptions } = require("./internal-ca.cjs");
 
 const PROTON_SERVICES = Object.freeze({
   mail: "https://mail.proton.me",
@@ -78,7 +79,7 @@ function probeAitherMailOnce(baseUrl, timeoutMs = 1200) {
     const req = mod.request(parsed, {
       method: "GET",
       timeout: timeoutMs,
-      ...(parsed.protocol === "https:" ? { rejectUnauthorized: false } : {}),
+      ...(parsed.protocol === "https:" ? internalCaOptions() : {}),
     }, (res) => {
       let body = "";
       res.setEncoding("utf8");

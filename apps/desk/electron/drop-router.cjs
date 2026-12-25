@@ -45,6 +45,7 @@ const https = require("node:https");
 
 const { callTool, parseMaybeJson } = require("./gateway-mcp.cjs");
 const { fleetDistro } = require("./fleet-distro.cjs");
+const { internalCaOptions } = require("./internal-ca.cjs");
 const customVoice = require("./custom-voice.cjs");
 
 // The one path bridge (see module docstring). Host side is a Windows path,
@@ -55,9 +56,13 @@ const customVoice = require("./custom-voice.cjs");
 // stage-cleanup test scandir a path that cannot exist -- AWDESK_LIBRARY_HOST names
 // it, defaulting under the user's home.
 function detectWindowsLibraryHost() {
+  const envCands = [
+    process.env.AITHER_LIBRARY,
+    process.env.AITHEROS_ROOT && path.join(process.env.AITHEROS_ROOT, "AitherOS", "Library"),
+    process.env.AITHEROS_DATA && path.join(process.env.AITHEROS_DATA, "Library"),
+  ].filter(Boolean);
   for (const cand of [
-    "E:\\AitherOS-Fresh\\AitherOS\\Library",
-    "C:\\AitherOS-Fresh\\AitherOS\\Library",
+    ...envCands,
     "C:\\AitherOS-Data\\Library",
     "D:\\AitherOS-Data\\Library",
   ]) {
@@ -65,7 +70,7 @@ function detectWindowsLibraryHost() {
       if (fs.existsSync(cand)) return cand;
     } catch { /* ignore */ }
   }
-  return "C:\\AitherOS-Data\\Library";
+  return path.join(os.homedir(), ".aither", "Library");
 }
 
 const LIBRARY_HOST = process.env.AWDESK_LIBRARY_HOST
@@ -179,7 +184,7 @@ async function analyzeImageLocalBonsai(hostPath, prompt = IMAGE_PROMPT, opts = {
           "X-Caller-Priority": "0",
         },
         timeout: 22000,
-        rejectUnauthorized: false,
+        ...(u.protocol === "https:" ? internalCaOptions() : {}),
       }, (res) => {
         let raw = "";
         res.setEncoding("utf8");
@@ -811,12 +816,7 @@ function attemptSynthesis(attempt, endpoint, body) {
         method: "POST",
         headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) },
         timeout: 90000,
-        // The fleet issues its own CA and Electron does not carry it. This is a
-        // LOOPBACK call to a service on this machine, so the transport is not
-        // the trust boundary -- cast.json's gate is (see cast-config's
-        // "not as authentication" note). Verifying here would only mean the
-        // desk goes permanently silent the next time a rebuild turns TLS on.
-        rejectUnauthorized: false,
+        ...(attempt.mod === https ? internalCaOptions() : {}),
       },
       (res) => {
         let text = "";

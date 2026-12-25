@@ -2924,11 +2924,13 @@ def _resolve_fleet_config(explicit: Optional[Path], env_key: str, filename: str,
     env_p = (os.environ.get(env_key) or "").strip()
     if env_p:
         cands.append(Path(env_p))
+    env_root = (os.environ.get("AITHEROS_ROOT") or os.environ.get("AITHER_REPO_ROOT") or "").strip()
+    if env_root:
+        cands.append(Path(env_root) / "AitherOS" / "config" / filename)
     cands.extend([
         h / ".config" / "awnix" / filename,
-        Path("/var/mnt/c/AitherOS-Fresh/AitherOS/config") / filename,
+        h / ".aither" / "config" / filename,
         Path("/var/lib/aither/release-checkout/AitherOS/config") / filename,
-        Path("/mnt/e/AitherOS-Fresh/AitherOS/config") / filename,
     ])
     for cand in cands:
         if cand.is_file():
@@ -6257,8 +6259,20 @@ def _answer_decision(card_id: str, choice: str) -> tuple[bool, str]:
 # =============================================================================
 # Tracked Decision Work Threads (Local Persistence + Local Copilot Fusion First + 4-Way Host Sync)
 # =============================================================================
+def _mc_mesh_gpu_host() -> str:
+    try:
+        from awnix_mesh_config import get_gpu_host
+        return get_gpu_host()
+    except Exception:
+        return os.environ.get("AWNIX_5090_HOST", "").strip()
+
+
 WORK_THREADS_DIR = Path.home() / ".local/state/awnix/work-threads"
-HOST_SYNC_URL = os.environ.get("AITHER_WORK_THREADS_HOST_URL", "http://100.64.0.2:8364").rstrip("/")
+_mc_gpu_default = _mc_mesh_gpu_host()
+HOST_SYNC_URL = os.environ.get(
+    "AITHER_WORK_THREADS_HOST_URL",
+    f"http://{_mc_gpu_default}:8364" if _mc_gpu_default else "",
+).rstrip("/")
 _THREADS_LOCK = threading.Lock()
 
 
@@ -7936,13 +7950,14 @@ def _kids_draw_ssl_ctx() -> ssl.SSLContext:
 
 def _kids_draw_iris_candidates() -> List[str]:
     env_url = os.environ.get("AITHER_IRIS_URL", "").strip().rstrip("/")
+    mesh_gpu = _mc_mesh_gpu_host()
     cands = [
         env_url,
         "https://aitheros-iris:8786",
         "http://aitheros-iris:8786",
         "https://127.0.0.1:8786",
         "http://127.0.0.1:8786",
-        "https://100.64.0.2:8786",
+        f"https://{mesh_gpu}:8786" if mesh_gpu else "",
     ]
     out: List[str] = []
     for u in cands:
@@ -7953,11 +7968,12 @@ def _kids_draw_iris_candidates() -> List[str]:
 
 def _kids_draw_comfy_candidates() -> List[str]:
     env_url = os.environ.get("AITHER_COMFYUI_URL", "").strip().rstrip("/")
+    mesh_gpu = _mc_mesh_gpu_host()
     cands = [
         env_url,
         "http://127.0.0.1:8188",
         "http://aitheros-comfyui:8188",
-        "http://100.64.0.2:8188",
+        f"http://{mesh_gpu}:8188" if mesh_gpu else "",
     ]
     out: List[str] = []
     for u in cands:

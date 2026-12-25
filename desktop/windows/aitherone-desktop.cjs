@@ -21,8 +21,7 @@ const AITHERONE_REMOTE_FALLBACK = "https://one.aitherium.com/";
 function resolveServerScript() {
   const candidates = [
     path.resolve(__dirname, "..", "linux", "awnix-aitherone-server"),
-    "D:\\aitheros-ui\\desktop\\linux\\awnix-aitherone-server",
-    "/var/mnt/d/aitheros-ui/desktop/linux/awnix-aitherone-server",
+    ...(process.env.AITHER_UI_ROOT ? [path.join(process.env.AITHER_UI_ROOT, "desktop", "linux", "awnix-aitherone-server")] : []),
   ];
   for (const p of candidates) {
     try {

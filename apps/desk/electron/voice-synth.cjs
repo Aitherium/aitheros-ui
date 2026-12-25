@@ -77,7 +77,6 @@ function postJson(urlString, bodyObj, {
     const mod = isHttps ? httpsImpl : httpImpl;
     const body = Buffer.from(JSON.stringify(bodyObj), "utf8");
     const caOpts = isHttps ? (caOptions || internalCaOptions()) : {};
-    const isLoopback = u.hostname === "127.0.0.1" || u.hostname === "localhost";
     const reqOpts = {
       hostname: u.hostname,
       port: u.port || (isHttps ? 443 : 80),
@@ -91,9 +90,6 @@ function postJson(urlString, bodyObj, {
         ...headers,
       },
     };
-    if (isHttps && isLoopback && !reqOpts.ca && reqOpts.rejectUnauthorized === undefined) {
-      reqOpts.rejectUnauthorized = false;
-    }
     const req = mod.request(reqOpts, (res) => {
       const chunks = [];
       res.on("data", (d) => chunks.push(Buffer.isBuffer(d) ? d : Buffer.from(d)));
