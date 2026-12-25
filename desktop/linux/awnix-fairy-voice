@@ -63,6 +63,9 @@ except Exception:
 STT_URL = f"http://127.0.0.1:{os.environ.get('AWNIX_STT_PORT', '10004')}/v1/audio/transcriptions"
 DESK_BASE = os.environ.get("AWDESK_URL", "http://127.0.0.1:47931").rstrip("/")
 DESK_DECISIONS_URL = f"{DESK_BASE}/decisions"
+AWXR_BASE = os.environ.get("AWXR_URL", f"http://127.0.0.1:{os.environ.get('AWXR_PORT', '9455')}").rstrip("/")
+AWXR_VOICE_CMD_URL = f"{AWXR_BASE}/api/xr/voice/command"
+AWXR_CONTEXT_URL = f"{AWXR_BASE}/api/xr/context"
 CLONER_URL = os.environ.get("AWVOICE_CLONER_URL", "http://127.0.0.1:8768").rstrip("/")
 AWZEAL_TTS_URL = (
     os.environ.get("AWNIX_AWZEAL_URL")
@@ -1744,6 +1747,10 @@ def _ask_aither_agent(
             parts.append(prof_line)
         if extra_context:
             parts.append(extra_context[:900])
+        if "[Spatial Context:" not in (extra_context or ""):
+            spatial_hint = _fetch_awxr_spatial_context_hint()
+            if spatial_hint:
+                parts.append(spatial_hint)
         if "[VISUAL & SCREEN CONTEXT]" not in (extra_context or "") and "[LIVE CAMERA/SCREEN VIEW]" not in (extra_context or ""):
             try:
                 _vreq = urllib.request.Request("http://127.0.0.1:9447/vision/config", headers={"Accept": "application/json"})
@@ -3720,6 +3727,111 @@ def parse_voice_desktop_intent(text: str) -> Optional[Dict[str, Any]]:
         }
 
     return None
+
+
+def _try_awxr_spatial_voice(
+    text: str,
+    *,
+    timeout: float = 0.35,
+    url: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Fail-soft <5ms bridge into local `awxr` (:9455) instant spatial/a11y/Jutsu command router.
+
+    Returns the `awxr` response dict ONLY when `ok` and `matched` are explicitly True;
+    otherwise returns None immediately so the utterance falls through untouched to
+    `awnix-fairy-voice`'s desktop-intent / vision / Aither agent / decision-card pipeline.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    body_txt, _had_wake = _strip_wake_prefix(raw)
+    cmd_text = body_txt or raw
+    endpoint = str(url or AWXR_VOICE_CMD_URL).strip()
+    if not endpoint:
+        return None
+    try:
+        payload = json.dumps(
+            {
+                "text": cmd_text,
+                "instant_only": True,
+                "speak": False,
+                "source": "fairy_voice",
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            endpoint,
+            data=payload,
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=float(timeout)) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+        if isinstance(data, dict) and data.get("ok") is True and data.get("matched") is True:
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def _fetch_awxr_spatial_context_hint(
+    *,
+    timeout: float = 0.15,
+    url: Optional[str] = None,
+) -> str:
+    """Fetch a compact `[Spatial Context: ...]` hint from `awxr` when gestures or head_gaze are active."""
+    endpoint = str(url or AWXR_CONTEXT_URL).strip()
+    if not endpoint:
+        return ""
+    try:
+        req = urllib.request.Request(endpoint, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=float(timeout)) as resp:
+            ctx = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+        if not isinstance(ctx, dict) or not ctx.get("ok", True):
+            return ""
+        mode = str(ctx.get("pointer_mode") or "").strip()
+        session_active = bool(ctx.get("session_active", False))
+        if not session_active and mode != "head_gaze":
+            return ""
+        bits: List[str] = []
+        if mode:
+            bits.append(f"mode={mode}")
+        if session_active:
+            bits.append("gestures=active")
+        pose = str(ctx.get("pose") or "").strip()
+        if pose and pose not in ("none", "idle", "standby"):
+            bits.append(f"pose={pose}")
+        preset = str(ctx.get("accessibility_preset") or "").strip()
+        if preset and preset != "standard":
+            bits.append(f"a11y={preset}")
+        if ctx.get("jutsu_armed"):
+            bits.append("jutsu=armed")
+        cursor = ctx.get("cursor")
+        if isinstance(cursor, dict) and cursor.get("x") is not None and cursor.get("y") is not None:
+            bits.append(f"cursor=({int(cursor['x'])},{int(cursor['y'])})")
+        elif isinstance(cursor, (list, tuple)) and len(cursor) >= 2:
+            bits.append(f"cursor=({int(cursor[0])},{int(cursor[1])})")
+        elif ctx.get("x") is not None and ctx.get("y") is not None:
+            bits.append(f"cursor=({int(ctx['x'])},{int(ctx['y'])})")
+        hovered_raw = ctx.get("hovered") or ctx.get("hovered_target")
+        hovered = ""
+        if isinstance(hovered_raw, dict):
+            h_name = str(hovered_raw.get("name") or hovered_raw.get("title") or hovered_raw.get("label") or "").strip()
+            h_role = str(hovered_raw.get("role") or "").strip()
+            hovered = f"{h_role}:{h_name}".strip(":") if (h_name or h_role) else ""
+        elif isinstance(hovered_raw, str):
+            hovered = hovered_raw.strip()
+        if hovered:
+            bits.append(f"hovered={hovered[:80]!r}")
+        active_win = ctx.get("active_window")
+        if isinstance(active_win, dict):
+            w_cls = str(active_win.get("class") or "").strip()
+            if w_cls:
+                bits.append(f"window={w_cls[:40]}")
+        if not bits:
+            return ""
+        return "[Spatial Context: " + ", ".join(bits) + "]"
+    except Exception:
+        return ""
 
 
 def _hypr_env() -> Dict[str, str]:
@@ -7278,7 +7390,85 @@ def _self_test() -> int:
         globals()["_surface_visual_fairy_bubble"] = _orig_surface
         globals()["_synthesize_chatterbox"] = _orig_synth
         globals()["_log_history"] = _orig_log_hist
-    print("awnix-fairy-voice --self-test: PASS (provenance + persistence + voice-to-fairy + speech hygiene + spirit routing + :8768 liveness + hands-free voice actions + wake-gate/chime/brand + mesh-hydration/pill + native-input_audio + bubble-ui-polish + call-muted-silent-bubble verified)")
+
+    # awxr spatial voice bridge + live spatial context hint self-test (mock HTTP server, zero external deps)
+    import http.server as _http_srv
+
+    _xr_seen: List[Dict[str, Any]] = []
+
+    class _MockXrHandler(_http_srv.BaseHTTPRequestHandler):
+        def log_message(self, *_a: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if self.path == "/api/xr/context":
+                body = json.dumps(
+                    {
+                        "ok": True,
+                        "pointer_mode": "head_gaze",
+                        "session_active": False,
+                        "pose": "gaze",
+                        "accessibility_preset": "eyes_and_voice",
+                        "jutsu_armed": True,
+                        "cursor": [960, 540],
+                        "hovered": "Submit button",
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            n = int(self.headers.get("Content-Length") or "0")
+            req_d = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+            _xr_seen.append(req_d)
+            txt_l = str(req_d.get("text") or "").strip().lower()
+            if txt_l in ("head gaze mode", "gestures on", "cast shadow clone"):
+                resp = {
+                    "ok": True,
+                    "matched": True,
+                    "action": "pointer.calibrate" if "gaze" in txt_l else "session.set",
+                    "route": "instant",
+                    "reply": "Head gaze mode active." if "gaze" in txt_l else "Gestures on.",
+                    "silent": False,
+                }
+            else:
+                resp = {"ok": True, "matched": False}
+            body = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    _xr_srv = _http_srv.HTTPServer(("127.0.0.1", 0), _MockXrHandler)
+    _xr_port = _xr_srv.server_address[1]
+    _xr_th = threading.Thread(target=_xr_srv.serve_forever, daemon=True)
+    _xr_th.start()
+    try:
+        _cmd_u = f"http://127.0.0.1:{_xr_port}/api/xr/voice/command"
+        _ctx_u = f"http://127.0.0.1:{_xr_port}/api/xr/context"
+        xr_hit = _try_awxr_spatial_voice("Aither, head gaze mode", url=_cmd_u)
+        assert xr_hit is not None and xr_hit.get("matched") is True and xr_hit.get("reply") == "Head gaze mode active.", xr_hit
+        assert _xr_seen[-1]["instant_only"] is True and _xr_seen[-1]["speak"] is False and _xr_seen[-1]["source"] == "fairy_voice"
+        assert _xr_seen[-1]["text"] == "head gaze mode"
+        xr_miss = _try_awxr_spatial_voice("Aither, what is the weather today?", url=_cmd_u)
+        assert xr_miss is None, xr_miss
+        # Fail-soft when awxr port is down
+        assert _try_awxr_spatial_voice("gestures on", timeout=0.1, url="http://127.0.0.1:1/api/xr/voice/command") is None
+        hint = _fetch_awxr_spatial_context_hint(url=_ctx_u)
+        assert hint.startswith("[Spatial Context:") and "mode=head_gaze" in hint and "Submit button" in hint, hint
+        assert _fetch_awxr_spatial_context_hint(timeout=0.1, url="http://127.0.0.1:1/api/xr/context") == ""
+    finally:
+        _xr_srv.shutdown()
+        _xr_srv.server_close()
+
+    print("awnix-fairy-voice --self-test: PASS (provenance + persistence + voice-to-fairy + speech hygiene + spirit routing + :8768 liveness + hands-free voice actions + wake-gate/chime/brand + mesh-hydration/pill + native-input_audio + bubble-ui-polish + call-muted-silent-bubble + awxr-spatial-voice verified)")
     return 0
 
 
@@ -8457,6 +8647,41 @@ def main(argv: List[str]) -> int:
 
         if is_wake or is_direct_cmd:
             _play_wake_chime_and_hud()
+
+        # Fast-path spatial/a11y/Jutsu voice bridge into local awxr (:9455) before desktop-intent / agent / cards
+        xr_res = _try_awxr_spatial_voice(txt)
+        if xr_res is not None:
+            won_xr, xr_winner = _ROOM_EAR.try_claim(
+                rms=float(_LAST_ACOUSTIC.get("rms_db", -30.0)),
+                noise_floor=float(_LAST_ACOUSTIC.get("noise_floor_db", -55.0)),
+                arrival_ts_ms=float(_LAST_ACOUSTIC.get("arrival_ts_ms", 0.0)),
+                bio_verified=bool(_LAST_ACOUSTIC.get("bio_verified", False)),
+                include_presence=True,
+            )
+            if not won_xr:
+                print(f"[awnix-fairy-voice] spatial/awxr command yielded to {xr_winner}: {txt!r}", flush=True)
+                continue
+            xr_act = str(xr_res.get("action") or xr_res.get("route") or "spatial")
+            xr_reply = str(xr_res.get("reply") or "").strip()
+            print(
+                f"[awnix-fairy-voice] routed spatial/a11y/jutsu command -> awxr: {xr_act!r} ({txt!r})",
+                flush=True,
+            )
+            _fairy_hud("acting", f"✦ Spatial ({xr_act})", xr_reply or f"You said: {txt}")
+            convo_until = time.monotonic() + FOLLOWUP_WINDOW_S if (is_wake or in_window) else 0.0
+            if xr_reply and not bool(xr_res.get("silent", False)):
+                xr_meta = {
+                    "kind": "voice_action",
+                    "source": "awxr",
+                    "host": ROOM_NODE_NAME,
+                    "title": f'You said: "{txt[:140]}"',
+                    "heard": txt,
+                }
+                try:
+                    speech_q.put_nowait(("aither", _normalize_aither_brand(clean_for_speech(xr_reply, max_chars=240)), xr_meta))
+                except queue.Full:
+                    pass
+            continue
 
         # Fast-path hands-free desktop voice action router (dictation, focus/nav, direct prompting)
         desktop_intent = parse_voice_desktop_intent(txt)
