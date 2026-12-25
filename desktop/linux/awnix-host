@@ -58,9 +58,13 @@ try:
 except Exception:
     _ext_reg = None  # type: ignore[assignment]
 
-for _wc_dir in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
-    if _wc_dir.is_dir() and str(_wc_dir) not in sys.path:
-        sys.path.insert(0, str(_wc_dir))
+_wc_self_dir = str(Path(__file__).resolve().parent)
+if _wc_self_dir in sys.path:
+    sys.path.remove(_wc_self_dir)
+sys.path.insert(0, _wc_self_dir)
+_wc_local_bin = Path.home() / ".local" / "bin"
+if _wc_local_bin.is_dir() and str(_wc_local_bin) not in sys.path:
+    sys.path.append(str(_wc_local_bin))
 try:
     import awnix_win_controls as _wc  # type: ignore
 except Exception:

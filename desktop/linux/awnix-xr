@@ -61,9 +61,13 @@ WIN_CONTROLS_PATHS = (
     "/api/win/drag_move",
 )
 
-for _wc_dir in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
-    if _wc_dir.is_dir() and str(_wc_dir) not in sys.path:
-        sys.path.insert(0, str(_wc_dir))
+_wc_self_dir = str(Path(__file__).resolve().parent)
+if _wc_self_dir in sys.path:
+    sys.path.remove(_wc_self_dir)
+sys.path.insert(0, _wc_self_dir)
+_wc_local_bin = Path.home() / ".local" / "bin"
+if _wc_local_bin.is_dir() and str(_wc_local_bin) not in sys.path:
+    sys.path.append(str(_wc_local_bin))
 try:
     import awnix_win_controls as _wc  # type: ignore
 except Exception:
@@ -1111,15 +1115,22 @@ def create_xr_handler(
                 return
 
         def _read_body(self) -> Dict[str, Any]:
-            clen = max(0, min(1_048_576, int(self.headers.get("Content-Length") or "0")))
+            raw_cl = (self.headers.get("Content-Length") or "0").strip()
+            try:
+                clen = int(raw_cl)
+            except ValueError as exc:
+                raise ValueError("invalid content-length") from exc
+            if clen < 0:
+                raise ValueError("invalid content-length")
+            if clen > 1_048_576:
+                raise ValueError("request body too large")
             if clen == 0:
                 return {}
             raw = self.rfile.read(clen)
-            try:
-                val = json.loads(raw.decode("utf-8", errors="replace"))
-                return val if isinstance(val, dict) else {}
-            except Exception:
-                return {}
+            val = json.loads(raw.decode("utf-8"))
+            if not isinstance(val, dict):
+                raise ValueError("JSON body must be an object")
+            return val
 
         def _proxy_remote(self, sub_path: str, query: str) -> None:
             url = f"http://127.0.0.1:9449/{sub_path}" + (f"?{query}" if query else "")
@@ -1227,7 +1238,13 @@ def create_xr_handler(
                 self._send_json({"ok": False, "error": "unauthorized: missing or invalid X-Aither-XR-Token"}, 401)
                 return
 
-            body = self._read_body()
+            try:
+                body = self._read_body()
+            except (ValueError, UnicodeDecodeError) as exc:
+                self._send_json({"ok": False, "error": str(exc)}, 400)
+                return
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
             if parsed.path in WIN_CONTROLS_PATHS:
                 code, res = _win_handle(parsed.path)
                 self._send_json(res, code)

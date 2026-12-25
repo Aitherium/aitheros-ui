@@ -48,7 +48,7 @@ def _transcribe_bytes(raw: bytes, fmt: str = "wav") -> Tuple[bool, str]:
 
         out = subprocess.check_output(
             [
-                "curl", "-sS", "-m", "20",
+                "curl", "-fsS", "-m", "20",
                 "-X", "POST", STT_URL,
                 "-F", f"file=@{wav_path}",
                 "-F", "model=whisper-1",
@@ -111,6 +111,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "backend_ok": ok_backend, "stt_url": STT_URL})
             return
         self._send_json(404, {"ok": False, "error": "not found"})
+
+    do_HEAD = do_GET
 
     def do_POST(self) -> None:
         path = self.path.split("?", 1)[0]

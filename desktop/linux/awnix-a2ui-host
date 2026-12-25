@@ -65,9 +65,13 @@ WIN_CONTROLS_PATHS = (
     "/api/win/drag_move",
 )
 
-for _wc_dir in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
-    if _wc_dir.is_dir() and str(_wc_dir) not in sys.path:
-        sys.path.insert(0, str(_wc_dir))
+_wc_self_dir = str(Path(__file__).resolve().parent)
+if _wc_self_dir in sys.path:
+    sys.path.remove(_wc_self_dir)
+sys.path.insert(0, _wc_self_dir)
+_wc_local_bin = Path.home() / ".local" / "bin"
+if _wc_local_bin.is_dir() and str(_wc_local_bin) not in sys.path:
+    sys.path.append(str(_wc_local_bin))
 try:
     import awnix_win_controls as _wc  # type: ignore
 except Exception:
@@ -175,7 +179,7 @@ def _read_active_brand_skin(home: Optional[Path] = None) -> Dict[str, str]:
     """Read active OS skin/brand from darkglass-live.json so Dynamic AI Windows inherit Hearth / AitherOS / UprizeOS cleanly."""
     h = home or Path.home()
     brand = "AitherOS"
-    accent = "#00E5FF"
+    accent = "#6EA8FE"
     glyph = "◈"
     skin = "aitheros"
     try:
@@ -1356,18 +1360,22 @@ def create_http_server(
                 return
 
         def _read_body_json(self) -> Dict[str, Any]:
+            raw_cl = (self.headers.get("Content-Length") or "0").strip()
             try:
-                cl = int(self.headers.get("Content-Length") or "0")
-            except ValueError:
-                cl = 0
-            if cl <= 0 or cl > 262_144:
+                cl = int(raw_cl)
+            except ValueError as exc:
+                raise ValueError("invalid content-length") from exc
+            if cl < 0:
+                raise ValueError("invalid content-length")
+            if cl > 262_144:
+                raise ValueError("request body too large")
+            if cl == 0:
                 return {}
-            raw = self.rfile.read(cl).decode("utf-8", errors="replace")
-            try:
-                parsed = json.loads(raw)
-                return parsed if isinstance(parsed, dict) else {}
-            except Exception:
-                return {}
+            raw = self.rfile.read(cl).decode("utf-8")
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict):
+                raise ValueError("JSON body must be an object")
+            return parsed
 
         def do_OPTIONS(self) -> None:
             try:
@@ -1399,7 +1407,13 @@ def create_http_server(
 
         def do_POST(self) -> None:
             path = urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
-            body = self._read_body_json()
+            try:
+                body = self._read_body_json()
+            except (ValueError, UnicodeDecodeError) as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
             if path == "/spawn":
                 prompt = str(body.get("prompt") or body.get("message") or "")
                 title = str(body.get("title") or "")

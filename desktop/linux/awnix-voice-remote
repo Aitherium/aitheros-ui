@@ -64,9 +64,13 @@ WIN_CONTROLS_PATHS = (
     "/api/win/drag_move",
 )
 
-for _d in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
-    if _d.is_dir() and str(_d) not in sys.path:
-        sys.path.insert(0, str(_d))
+_wc_self_dir = str(Path(__file__).resolve().parent)
+if _wc_self_dir in sys.path:
+    sys.path.remove(_wc_self_dir)
+sys.path.insert(0, _wc_self_dir)
+_wc_local_bin = Path.home() / ".local" / "bin"
+if _wc_local_bin.is_dir() and str(_wc_local_bin) not in sys.path:
+    sys.path.append(str(_wc_local_bin))
 try:
     import awnix_win_controls as _wc  # type: ignore
 except Exception:

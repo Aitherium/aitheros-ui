@@ -39,8 +39,11 @@ from typing import Any, Deque, Dict, List, Optional, Tuple
 
 _here_dir = Path(__file__).resolve().parent
 _local_bin_dir = Path.home() / ".local" / "bin"
-if _here_dir.is_dir() and str(_here_dir) not in sys.path:
-    sys.path.insert(0, str(_here_dir))
+if _here_dir.is_dir():
+    _here_s = str(_here_dir)
+    if _here_s in sys.path:
+        sys.path.remove(_here_s)
+    sys.path.insert(0, _here_s)
 if _local_bin_dir.is_dir() and str(_local_bin_dir) not in sys.path:
     sys.path.append(str(_local_bin_dir))
 try:
@@ -513,6 +516,8 @@ def _make_handler(bus: ContextBus):
                     bus.unsubscribe(q)
                 return
             self._send_json(404, {"ok": False, "error": "not found"})
+
+        do_HEAD = do_GET
 
         def do_POST(self) -> None:
             p = urllib.parse.urlparse(self.path).path
