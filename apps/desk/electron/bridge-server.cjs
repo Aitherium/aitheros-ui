@@ -1233,12 +1233,24 @@ function createBridgeServer({
         return;
       }
       readJsonBody(request)
-        .then((body) => cmdHandler({
-          action: typeof body?.action === "string" ? body.action.trim().slice(0, 48) : "",
-          cmd: typeof body?.cmd === "string" ? body.cmd.trim().slice(0, 48) : "",
-          url: typeof body?.url === "string" ? body.url.trim().slice(0, 2048) : "",
-          cwd: typeof body?.cwd === "string" ? body.cwd.trim().slice(0, 1024) : "",
-        }))
+        .then((body) => {
+          const { sanitizeCallerMeta } = require("./cmd-files-guard.cjs");
+          const meta = sanitizeCallerMeta({
+            origin,
+            referer: request.headers.referer,
+            userAgent: request.headers["user-agent"],
+            secFetchSite: request.headers["sec-fetch-site"],
+            secFetchMode: request.headers["sec-fetch-mode"],
+            remoteAddress: request.socket?.remoteAddress,
+            source: body?.source,
+          });
+          return cmdHandler({
+            action: typeof body?.action === "string" ? body.action.trim().slice(0, 48) : "",
+            cmd: typeof body?.cmd === "string" ? body.cmd.trim().slice(0, 48) : "",
+            url: typeof body?.url === "string" ? body.url.trim().slice(0, 2048) : "",
+            cwd: typeof body?.cwd === "string" ? body.cwd.trim().slice(0, 1024) : "",
+          }, meta);
+        })
         .then((result) => {
           const ok = !result || result.ok !== false;
           response.writeHead(ok ? 200 : 400, { ...cors, "content-type": "application/json" });
