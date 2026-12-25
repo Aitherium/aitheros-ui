@@ -87,6 +87,18 @@
   .rec-pill.on { display: inline-flex; }
   .rec-pill:hover { background: rgba(239, 68, 68, 0.28); color: #FFF; border-color: #EF4444; }
   .rec-dot { width: 6px; height: 6px; border-radius: 50%; background: #EF4444; box-shadow: 0 0 6px #EF4444; }
+  .widget-rail { display: inline-flex; align-items: center; gap: 4px; flex: 0 0 auto; }
+  .widget-rail:empty { display: none; }
+  .w-pill {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 3px 8px; border-radius: 6px; font-size: 11px; font-weight: 600;
+    background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(0, 229, 255, 0.28); color: #E2E8F0;
+  }
+  .w-pill.green { color: #34D399; background: rgba(52, 211, 153, 0.12); border-color: rgba(52, 211, 153, 0.45); }
+  .w-pill.red, .w-pill.crit { color: #FB7185; background: rgba(251, 113, 133, 0.14); border-color: rgba(251, 113, 133, 0.50); }
+  .w-pill.gold, .w-pill.warn { color: #FBBF24; background: rgba(245, 158, 11, 0.12); border-color: rgba(245, 158, 11, 0.45); }
+  .w-pill.cyan { color: #00E5FF; background: rgba(0, 229, 255, 0.10); border-color: rgba(0, 229, 255, 0.38); }
+  .w-pill.muted { color: #94A3B8; border-color: rgba(148, 163, 184, 0.22); }
   .omni-pill {
     display: inline-flex; align-items: center; gap: 6px;
     padding: 3px 9px; border-radius: 6px;
@@ -176,6 +188,7 @@
   <button class="center" id="clock" data-cmd="app.calendar" title="Click: Calendar · Right-click: Mission Control Calendar (:9446/calendar)">--</button>
 
   <div class="grp grp-right">
+    <span class="widget-rail" id="widgetRail"></span>
     <button class="rec-pill" id="recBtn" title="Screen Recording Active — Click to Stop / Toggle">
       <span class="rec-dot"></span><span id="recLabel">REC</span>
     </button>
@@ -589,10 +602,29 @@
   }
   api.onTelemetry?.(renderTelemetry);
 
+  function renderWidgets(items) {
+    const rail = document.getElementById("widgetRail");
+    if (!rail) return;
+    const list = Array.isArray(items) ? items : [];
+    rail.innerHTML = "";
+    for (const it of list.slice(0, 4)) {
+      const btn = document.createElement("button");
+      btn.className = `w-pill ${String(it.tone || "cyan")}`;
+      btn.textContent = String(it.text || it.label || "");
+      btn.title = `${it.tooltip || it.label || ""} · Right-click: Undo last widget change`;
+      btn.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        api.undoWidget?.().then(() => api.getWidgets?.().then(renderWidgets)).catch(() => {});
+      });
+      rail.appendChild(btn);
+    }
+  }
+  api.onWidgetsChanged?.(renderWidgets);
+
   async function refresh() {
     if (document.hidden) return;
     try {
-      const [vd, ws, t, p, inb, inp, rec, hHealth, hSess] = await Promise.all([
+      const [vd, ws, t, p, inb, inp, rec, hHealth, hSess, widgets] = await Promise.all([
         api.getVirtualDesktops?.()?.catch(() => null),
         api.getWorkspaces?.()?.catch(() => null),
         api.getTelemetry?.()?.catch(() => null),
@@ -602,7 +634,9 @@
         api.getRecordingState?.()?.catch(() => null),
         api.getHarnessHealth?.()?.catch(() => null),
         api.listHarnessSessions?.()?.catch(() => null),
+        api.getWidgets?.()?.catch(() => null),
       ]);
+      if (widgets) renderWidgets(widgets);
       if (vd) renderVirtualDesktops(vd);
       if (ws) renderWorkspace(ws);
       if (t) renderTelemetry(t);
