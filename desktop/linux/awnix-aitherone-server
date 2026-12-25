@@ -192,7 +192,35 @@ def _resolve_iris_url() -> str:
     return raw
 
 
+def _resolve_artcraft_url() -> str:
+    return (os.environ.get("AITHER_ARTCRAFT_URL") or "http://127.0.0.1:12345").strip().rstrip("/")
+
+
+def _resolve_eusyra_url() -> str:
+    return (os.environ.get("AITHER_EUSYRA_URL") or "http://127.0.0.1:8765").strip().rstrip("/")
+
+
+def _resolve_iris_studio_url() -> str:
+    return (os.environ.get("AITHER_IRIS_STUDIO_URL") or "http://127.0.0.1:9446/studio").strip().rstrip("/")
+
+
+def _aither_internal_key() -> str:
+    for env_k in ("AITHER_INTERNAL_SECRET", "AITHER_MASTER_KEY"):
+        val = (os.environ.get(env_k) or "").strip()
+        if len(val) >= 12:
+            return val
+    try:
+        val = (Path.home() / ".aither" / "internal_key.txt").read_text(encoding="utf-8").strip()
+        if len(val) >= 12:
+            return val
+    except OSError:
+        pass
+    return ""
+
+
 IRIS_API_BASE = _resolve_iris_url()
+ARTCRAFT_API_BASE = _resolve_artcraft_url()
+EUSYRA_API_BASE = _resolve_eusyra_url()
 
 
 def _resolve_agent_url() -> str:
@@ -3300,26 +3328,285 @@ def strata_save_object(name: str, content: str, workspace_id: str = "ws_default"
     }
 
 
-# ── ArtCraft Creative Studio (consolidated aitheros-iris :8786/api/studio/*, NEVER :8200) ─
+# ── ArtCraft Creative Studio (ArtCraft Bridge :12345 ↔ Iris :8786 ↔ Eusyra :8765, NEVER :8200) ─
+
+def _save_one_media_bytes(
+    raw: bytes,
+    filename: str,
+    content_type: str,
+    project_slug: str = "aitherium",
+    uploaded_by: str = "artcraft",
+) -> Optional[Dict[str, Any]]:
+    if not raw or len(raw) > 5 * 1024 * 1024:
+        return None
+    mid = make_id("med")
+    safe_fname = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(filename or f"{mid}.png").name)[:120] or f"{mid}.png"
+    b64_data = base64.b64encode(raw).decode("ascii")
+    ts = now_iso()
+    proj = slugify(project_slug or "aitherium")
+    with _DB_LOCK:
+        c = db()
+        c.execute(
+            "INSERT INTO one_media (id, project_slug, filename, content_type, byte_size, data_b64, uploaded_by, created_at) VALUES (?,?,?,?,?,?,?,?)",
+            (mid, proj, safe_fname, content_type or "image/png", len(raw), b64_data, uploaded_by, ts),
+        )
+        c.commit()
+    return {
+        "id": mid,
+        "filename": safe_fname,
+        "content_type": content_type or "image/png",
+        "byte_size": len(raw),
+        "url": f"/api/one/media/{mid}",
+    }
+
+
+def _http_json_probe(url: str, timeout: float = 2.0, headers: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    req = urllib.request.Request(url, headers=headers or {"Accept": "application/json"}, method="GET")
+    ctx = _SSL_UNVERIFIED if url.startswith("https://") else None
+    t0 = time.monotonic()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                body = json.loads(raw)
+            except Exception:
+                body = {"raw": raw[:200]}
+            return {"online": True, "status": resp.status, "url": url, "latency_ms": int((time.monotonic() - t0) * 1000), "body": body}
+    except Exception as exc:
+        return {"online": False, "url": url, "error": str(exc)[:160], "latency_ms": int((time.monotonic() - t0) * 1000)}
+
+
+def _native_artcraft_bin() -> Optional[str]:
+    for cand in (
+        Path.home() / ".local" / "bin" / "artcraft",
+        Path("/usr/local/bin/artcraft"),
+        Path("/usr/bin/artcraft"),
+    ):
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def artcraft_status() -> Dict[str, Any]:
+    art_base = _resolve_artcraft_url()
+    eusyra_base = _resolve_eusyra_url()
+    iris_base = _resolve_iris_url()
+    iris_studio = _resolve_iris_studio_url()
+    bridge = _http_json_probe(f"{art_base}/v1/aither/status", timeout=2.5)
+    backends: Dict[str, Any] = {}
+    if bridge.get("online") and isinstance(bridge.get("body"), dict) and isinstance(bridge["body"].get("backends"), dict):
+        backends = dict(bridge["body"]["backends"])
+    else:
+        ikey = _aither_internal_key()
+        ihdrs = {"Accept": "application/json", "X-Caller-Type": "platform"}
+        if ikey:
+            ihdrs["X-Internal-Key"] = ikey
+        backends["iris"] = _http_json_probe(f"{iris_base}/health", timeout=2.0, headers=ihdrs)
+        backends["eusyra_studio"] = _http_json_probe(f"{eusyra_base}/api/health", timeout=2.0)
+    native_bin = _native_artcraft_bin()
+    return {
+        "ok": True,
+        "bridge_online": bool(bridge.get("online")),
+        "artcraft_url": art_base,
+        "iris_url": (bridge.get("body") or {}).get("iris_url") if isinstance(bridge.get("body"), dict) else iris_base,
+        "iris_studio_url": (bridge.get("body") or {}).get("iris_studio_url") if isinstance(bridge.get("body"), dict) else iris_studio,
+        "eusyra_studio_url": (bridge.get("body") or {}).get("eusyra_studio_url") if isinstance(bridge.get("body"), dict) else f"{eusyra_base}/eusyra-studio",
+        "eusyra_sound_url": (bridge.get("body") or {}).get("eusyra_sound_url") if isinstance(bridge.get("body"), dict) else "http://127.0.0.1:4195",
+        "native_artcraft_installed": bool(native_bin),
+        "native_artcraft_bin": native_bin or "",
+        "backends": backends,
+    }
+
+
+def artcraft_gallery(project_slug: str = "aitherium", limit: int = 32) -> Dict[str, Any]:
+    art_base = _resolve_artcraft_url()
+    items: List[Dict[str, Any]] = []
+    bridge_online = False
+    probe = _http_json_probe(f"{art_base}/v1/aither/gallery?limit={max(1, min(100, int(limit)))}", timeout=4.0)
+    if probe.get("online") and isinstance(probe.get("body"), dict):
+        bridge_online = True
+        for it in probe["body"].get("items") or []:
+            if isinstance(it, dict):
+                items.append({
+                    "source": "artcraft",
+                    "token": it.get("token", ""),
+                    "title": it.get("title") or it.get("filename") or "ArtCraft Asset",
+                    "prompt": it.get("prompt") or "",
+                    "media_class": it.get("media_class") or "image",
+                    "mime_type": it.get("mime_type") or "image/png",
+                    "url": it.get("url") or "",
+                    "model": it.get("model") or "aither_local",
+                    "eusyra_media_id": it.get("eusyra_media_id"),
+                    "created_at": it.get("created_at") or "",
+                })
+    # Include local AitherOne media assets saved for this workspace
+    proj = slugify(project_slug or "aitherium")
+    with _DB_LOCK:
+        c = db()
+        rows = c.execute(
+            "SELECT id, filename, content_type, byte_size, uploaded_by, created_at FROM one_media WHERE project_slug=? ORDER BY created_at DESC LIMIT ?",
+            (proj, max(1, min(60, int(limit)))),
+        ).fetchall()
+    for r in rows:
+        items.append({
+            "source": "aitherone",
+            "token": r["id"],
+            "title": r["filename"],
+            "prompt": "",
+            "media_class": "video" if str(r["content_type"]).startswith("video/") else "image",
+            "mime_type": r["content_type"],
+            "url": f"/api/one/media/{r['id']}",
+            "model": r["uploaded_by"] or "aitherone",
+            "eusyra_media_id": None,
+            "created_at": r["created_at"],
+        })
+    return {"ok": True, "bridge_online": bridge_online, "count": len(items), "items": items}
+
+
+def artcraft_enhance_prompt(prompt: str) -> Dict[str, Any]:
+    clean = str(prompt or "").strip()
+    if not clean:
+        return {"ok": False, "error": "prompt is required"}
+    art_base = _resolve_artcraft_url()
+    req = urllib.request.Request(
+        f"{art_base}/v1/aither/enhance-prompt",
+        data=json.dumps({"prompt": clean}).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=18.0) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            enh = str(data.get("enhanced") or data.get("enhanced_prompt") or clean).strip()
+            return {"ok": True, "source": "artcraft-iris", "original": clean, "enhanced": enh, "enhanced_prompt": enh}
+    except Exception as exc:
+        return {"ok": True, "source": "passthrough", "original": clean, "enhanced": clean, "enhanced_prompt": clean, "error": str(exc)[:160]}
+
+
+def artcraft_import_asset(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Receive an ArtCraft/Iris/Eusyra render and persist it into AitherOne media + Strata (+ optional Doc/Slide/Canvas)."""
+    b64 = str(body.get("data_b64") or "").strip()
+    if not b64:
+        return {"ok": False, "error": "data_b64 is required"}
+    try:
+        raw = base64.b64decode(b64)
+    except Exception:
+        return {"ok": False, "error": "invalid base64 payload"}
+    ws = slugify(str(body.get("workspace_id") or body.get("project") or "aitherium"))
+    fname = str(body.get("filename") or "artcraft_asset.png").strip()
+    mime = str(body.get("mime_type") or "image/png").strip()
+    title = str(body.get("title") or fname).strip()
+    prompt = str(body.get("prompt") or "").strip()
+    target = str(body.get("target") or "strata").strip().lower()
+    sdir = _strata_dir(ws)
+    sdir.mkdir(parents=True, exist_ok=True)
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(fname).name)[:120] or f"{make_id('art')}.png"
+    out_path = sdir / safe_name
+    out_path.write_bytes(raw)
+    saved_media = _save_one_media_bytes(raw, safe_name, mime, project_slug=ws, uploaded_by="artcraft")
+    media_url = (saved_media or {}).get("url") or str(body.get("media_url") or "")
+    md_embed = f"![{title[:48]}]({media_url})" if media_url else f"![{title[:48]}](file://{out_path})"
+    created_item: Optional[Dict[str, Any]] = None
+    if target == "doc":
+        with _DB_LOCK:
+            c = db()
+            did = make_id("doc")
+            dslug = slugify(f"visual-{title[:48]}-{did[-4:]}")
+            ts = now_iso()
+            c.execute(
+                "INSERT INTO docs (id, project_slug, slug, title, icon, content_md, version, created_by, updated_by, created_at, updated_at) VALUES (?,?,?,?,?,?,1,'artcraft','artcraft',?,?)",
+                (did, ws, dslug, f"Visual: {title[:64]}", "🎨", f"# {title}\n\n{md_embed}\n\n{prompt}", ts, ts),
+            )
+            c.commit()
+            created_item = {"kind": "doc", "id": did, "slug": dslug}
+    elif target == "canvas":
+        with _DB_LOCK:
+            c = db()
+            nid = make_id("node")
+            ts = now_iso()
+            c.execute(
+                "INSERT INTO canvas_nodes (id, project_slug, title, kind, body, x, y, updated_at) VALUES (?,?,?,?,?,120,120,?)",
+                (nid, ws, f"ArtCraft: {title[:64]}", "artcraft", media_url or f"{ws}/{safe_name}", ts),
+            )
+            c.commit()
+            created_item = {"kind": "canvas", "id": nid}
+    return {
+        "ok": True,
+        "workspace": ws,
+        "media": saved_media,
+        "url": media_url,
+        "strata_key": f"{ws}/{safe_name}",
+        "path": str(out_path),
+        "markdown_embed": md_embed,
+        "created": created_item,
+    }
+
+
+def artcraft_send_to_eusyra(body: Dict[str, Any]) -> Dict[str, Any]:
+    token = str(body.get("media_token") or body.get("token") or "").strip()
+    if not token:
+        return {"ok": False, "error": "media_token is required"}
+    art_base = _resolve_artcraft_url()
+    payload = {
+        "prompt": str(body.get("prompt") or "").strip(),
+        "create_shot": bool(body.get("create_shot", False)),
+        "mode": str(body.get("mode") or "i2v"),
+        "quality": str(body.get("quality") or "draft"),
+    }
+    req = urllib.request.Request(
+        f"{art_base}/v1/aither/send-to-eusyra/{urllib.parse.quote(token, safe='')}",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20.0) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return data if isinstance(data, dict) else {"ok": True, "result": data}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:200]}
+
+
+def artcraft_launch_native() -> Dict[str, Any]:
+    native_bin = _native_artcraft_bin()
+    if not native_bin:
+        return {"ok": False, "error": "Native ArtCraft binary (~/.local/bin/artcraft) not found"}
+    try:
+        env = dict(os.environ)
+        env["AITHER_ARTCRAFT_PORT"] = str(urllib.parse.urlsplit(_resolve_artcraft_url()).port or 12345)
+        subprocess.Popen([native_bin], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return {"ok": True, "launched": True, "bin": native_bin}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:200]}
+
 
 def artcraft_generate(body: Dict[str, Any]) -> Dict[str, Any]:
     prompt = str(body.get("prompt") or "").strip()
     if not prompt:
         return {"ok": False, "error": "prompt is required"}
     style = str(body.get("style") or "obsidian-diagram").strip()
+    model = str(body.get("model") or "flux_1_dev").strip()
+    aspect_ratio = str(body.get("aspect_ratio") or "wide_sixteen_by_nine").strip()
     target_surface = str(body.get("target") or "doc").strip().lower()
-    ws = slugify(str(body.get("workspace_id") or "ws_default"))
+    ws = slugify(str(body.get("workspace_id") or body.get("project") or "ws_default"))
     iris_base = _resolve_iris_url()
+    art_base = _resolve_artcraft_url()
     url = f"{iris_base}/api/studio/generate"
     payload = {"prompt": prompt, "style": style, "target": target_surface, "workspace_id": ws}
     headers = {"Content-Type": "application/json", "Accept": "application/json", "X-Aither-Workspace": ws}
     tok = _local_agent_token()
     if tok:
         headers["X-Aither-Local-Token"] = tok
+    ikey = _aither_internal_key()
+    if ikey:
+        headers["X-Internal-Key"] = ikey
+        headers["X-Caller-Type"] = "platform"
     req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
     ctx = _SSL_UNVERIFIED if url.startswith("https://") else None
+    err = ""
+    iris_returned_404 = False
     try:
-        with urllib.request.urlopen(req, timeout=15.0, context=ctx) as resp:
+        with urllib.request.urlopen(req, timeout=8.0, context=ctx) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
             if isinstance(data, dict):
                 out = dict(data)
@@ -3328,8 +3615,82 @@ def artcraft_generate(body: Dict[str, Any]) -> Dict[str, Any]:
                 out["offline"] = False
                 out["iris_url"] = iris_base
                 return out
+    except urllib.error.HTTPError as he:
+        err = f"HTTP {he.code}: {he.reason}"
+        if he.code in (404, 405):
+            iris_returned_404 = True
     except Exception as exc:
         err = str(exc)
+
+    # Route through ArtCraft Local AI Bridge (:12345 -> consolidated Iris /op/txt2img + Eusyra sync)
+    # whenever Iris returned 404 (real Iris uses /op/txt2img, not /api/studio/generate),
+    # or when explicitly requested via AITHER_ARTCRAFT_URL / body["via"] == "artcraft".
+    use_bridge = iris_returned_404 or bool(os.environ.get("AITHER_ARTCRAFT_URL")) or str(body.get("via") or "").lower() == "artcraft"
+    if use_bridge:
+        bridge_req = urllib.request.Request(
+            f"{art_base}/v1/aither/generate",
+            data=json.dumps({
+                "prompt": prompt,
+                "model": model,
+                "aspect_ratio": aspect_ratio,
+                "style": style,
+                "target": target_surface,
+                "workspace_id": ws,
+                "enhance": bool(body.get("enhance", False)),
+                "wait_seconds": float(body.get("wait_seconds", 90.0)),
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(bridge_req, timeout=110.0) as bresp:
+                bdata = json.loads(bresp.read().decode("utf-8", errors="replace"))
+            if isinstance(bdata, dict) and bdata.get("ok") and bdata.get("media_url"):
+                media_url = str(bdata["media_url"])
+                saved_media = None
+                strata_key = ""
+                disk_path = ""
+                try:
+                    with urllib.request.urlopen(media_url, timeout=15.0) as mresp:
+                        raw_img = mresp.read()
+                    fname = str(bdata.get("filename") or f"{bdata.get('media_token') or make_id('art')}.png")
+                    mime = str(bdata.get("mime_type") or "image/png")
+                    saved_media = _save_one_media_bytes(raw_img, fname, mime, project_slug=ws, uploaded_by="artcraft-iris")
+                    sdir = _strata_dir(ws)
+                    sdir.mkdir(parents=True, exist_ok=True)
+                    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(fname).name)[:120]
+                    (sdir / safe_name).write_bytes(raw_img)
+                    strata_key = f"{ws}/{safe_name}"
+                    disk_path = str(sdir / safe_name)
+                except Exception:
+                    pass
+                final_url = (saved_media or {}).get("url") or media_url
+                return {
+                    "ok": True,
+                    "offline": False,
+                    "source": "artcraft-iris-live",
+                    "iris_url": iris_base,
+                    "artcraft_url": art_base,
+                    "asset_id": bdata.get("media_token") or bdata.get("job_token") or make_id("art"),
+                    "media_token": bdata.get("media_token"),
+                    "job_token": bdata.get("job_token"),
+                    "eusyra_media_id": bdata.get("eusyra_media_id"),
+                    "prompt": bdata.get("prompt") or prompt,
+                    "style": style,
+                    "model": model,
+                    "target": target_surface,
+                    "workspace": ws,
+                    "mime_type": bdata.get("mime_type") or "image/png",
+                    "url": final_url,
+                    "remote_url": media_url,
+                    "strata_key": strata_key,
+                    "path": disk_path,
+                    "markdown_embed": f"![{prompt[:48]}]({final_url})",
+                }
+            if isinstance(bdata, dict) and bdata.get("error"):
+                err = str(bdata["error"])
+        except Exception as exc:
+            err = f"{err}; bridge: {exc}" if err else str(exc)
 
     # Graceful offline fallback: deterministic Obsidian SVG artifact stored in ~/AitherOne/strata/<ws>/
     aid = make_id("art")
@@ -3346,11 +3707,14 @@ def artcraft_generate(body: Dict[str, Any]) -> Dict[str, Any]:
     )
     saved = strata_save_object(f"{aid}.svg", svg, workspace_id=ws, content_type="image/svg+xml")
     obj = saved.get("object") or {}
+    saved_media = _save_one_media_bytes(svg.encode("utf-8"), f"{aid}.svg", "image/svg+xml", project_slug=ws, uploaded_by="artcraft-offline")
+    embed_url = (saved_media or {}).get("url") or f"file://{obj.get('path', '')}"
     return {
         "ok": True,
         "offline": True,
         "source": "fallback",
         "iris_url": iris_base,
+        "artcraft_url": art_base,
         "error": err,
         "asset_id": aid,
         "prompt": prompt,
@@ -3359,9 +3723,10 @@ def artcraft_generate(body: Dict[str, Any]) -> Dict[str, Any]:
         "workspace": ws,
         "mime_type": "image/svg+xml",
         "svg": svg,
+        "url": embed_url,
         "strata_key": obj.get("key", ""),
         "path": obj.get("path", ""),
-        "markdown_embed": f"![{prompt[:48]}](file://{obj.get('path', '')})",
+        "markdown_embed": f"![{prompt[:48]}]({embed_url})",
     }
 
 
@@ -7047,8 +7412,20 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
                 "db": str(DB_PATH),
                 "fusion_base": FUSION_API_BASE,
                 "strata_base": (os.environ.get("AITHER_STRATA_URL") or STRATA_API_BASE).rstrip("/"),
+                "artcraft_base": _resolve_artcraft_url(),
+                "eusyra_base": _resolve_eusyra_url(),
+                "iris_base": _resolve_iris_url(),
                 "agent_url": _resolve_agent_url(),
             })
+            return
+
+        if p == "/api/artcraft/status":
+            self._json(artcraft_status())
+            return
+
+        if p == "/api/artcraft/gallery":
+            lim = int((qs.get("limit") or ["32"])[0] or 32)
+            self._json(artcraft_gallery(project_slug=proj, limit=lim))
             return
 
         if p == "/api/apps/aac/status":
@@ -7808,6 +8185,28 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
                 body["workspace_id"] = self.headers.get("X-Aither-Workspace")
             res = artcraft_generate(body)
             self._json(res, 200 if res.get("ok") else 400)
+            return
+
+        if p == "/api/artcraft/enhance-prompt":
+            res = artcraft_enhance_prompt(str(body.get("prompt") or ""))
+            self._json(res, 200 if res.get("ok") else 400)
+            return
+
+        if p == "/api/artcraft/import":
+            if not body.get("workspace_id") and self.headers.get("X-Aither-Workspace"):
+                body["workspace_id"] = self.headers.get("X-Aither-Workspace")
+            res = artcraft_import_asset(body)
+            self._json(res, 201 if res.get("ok") else 400)
+            return
+
+        if p == "/api/artcraft/send-to-eusyra":
+            res = artcraft_send_to_eusyra(body)
+            self._json(res, 200 if res.get("ok") else 502)
+            return
+
+        if p == "/api/artcraft/launch":
+            res = artcraft_launch_native()
+            self._json(res, 200 if res.get("ok") else 404)
             return
 
         if p == "/api/relay/messages":

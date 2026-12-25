@@ -2,7 +2,7 @@
   "use strict";
 
   const $ = (id) => document.getElementById(id);
-  const VALID_TABS = new Set(["notebooks", "keep", "sheets", "slides", "databases", "proposals", "graph"]);
+  const VALID_TABS = new Set(["notebooks", "keep", "sheets", "slides", "databases", "studio", "proposals", "graph"]);
   const urlParams = new URLSearchParams(location.search || "");
   const initialProject = (urlParams.get("project") || "aitherium").toLowerCase().replace(/[^a-z0-9-]/g, "") || "aitherium";
 
@@ -816,6 +816,9 @@
     }
     if (tab === "keep") {
       loadKeepNotes();
+    }
+    if (tab === "studio") {
+      loadStudioPanel();
     }
   }
 
@@ -3047,6 +3050,233 @@
       showToast("Keep note updated.");
       await loadKeepNotes();
     });
+  }
+
+  // ── ArtCraft · Iris · Eusyra Creative Studio Tab ───────────────────────────
+  let lastStudioAsset = null;
+
+  function setStudioPill(id, label, online) {
+    const el = $(id);
+    if (!el) return;
+    el.textContent = `${label}: ${online ? "LIVE" : "OFFLINE"}`;
+    el.className = "one-pill " + (online ? "one-pill-ok" : "one-pill-warn");
+  }
+
+  async function loadStudioPanel() {
+    const [stRes, galRes] = await Promise.all([
+      apiJson("/api/artcraft/status"),
+      apiJson(`/api/artcraft/gallery?project=${encodeURIComponent(STATE.project)}&limit=24`)
+    ]);
+    if (stRes.ok && stRes.data) {
+      const s = stRes.data;
+      const b = s.backends || {};
+      setStudioPill("st-pill-bridge", "Bridge", !!s.bridge_online);
+      setStudioPill("st-pill-iris", "Iris", !!(b.iris && b.iris.online));
+      setStudioPill("st-pill-eusyra", "Eusyra", !!(b.eusyra_studio && b.eusyra_studio.online));
+      if ($("lnk-studio-eusyra") && s.eusyra_studio_url) $("lnk-studio-eusyra").href = s.eusyra_studio_url;
+      if ($("lnk-studio-iris") && s.iris_studio_url) $("lnk-studio-iris").href = s.iris_studio_url;
+      if ($("btn-studio-launch-artcraft")) {
+        $("btn-studio-launch-artcraft").disabled = !s.native_artcraft_installed;
+        $("btn-studio-launch-artcraft").title = s.native_artcraft_installed
+          ? `Launch native ${s.native_artcraft_bin}`
+          : "Native ArtCraft binary not installed on this host";
+      }
+    }
+    const galEl = $("out-studio-gallery");
+    const countEl = $("studio-gallery-count");
+    if (galEl && galRes.ok && galRes.data) {
+      const items = Array.isArray(galRes.data.items) ? galRes.data.items : [];
+      if (countEl) countEl.textContent = `${items.length} asset${items.length === 1 ? "" : "s"}`;
+      if (!items.length) {
+        galEl.innerHTML = '<div class="one-muted">No ArtCraft / Eusyra / AitherOne visuals yet. Generate one on the left or create inside native ArtCraft.</div>';
+      } else {
+        galEl.innerHTML = items.map((it, idx) => `
+          <div class="one-item" data-studio-idx="${idx}">
+            <div class="one-row-between" style="gap:8px;align-items:flex-start">
+              <div style="display:flex;gap:10px;align-items:center;min-width:0">
+                ${it.media_class === "image" && it.url ? `<img src="${esc(safeUrl(it.url))}" alt="" style="width:52px;height:52px;object-fit:cover;border-radius:4px;border:1px solid rgba(255,255,255,.1);flex-shrink:0">` : ""}
+                <div style="min-width:0">
+                  <div class="one-item-title">${esc(it.title || it.token)} <span class="one-pill">${esc(it.source || "artcraft")}</span></div>
+                  <div class="one-item-meta">${esc(it.model || "aither_local")}${it.eusyra_media_id ? " · Eusyra synced" : ""}</div>
+                </div>
+              </div>
+              <div class="one-btn-group" style="flex-shrink:0">
+                <button type="button" class="one-tb-btn" data-st-doc="${idx}">→ Doc</button>
+                <button type="button" class="one-tb-btn" data-st-slide="${idx}">→ Slide</button>
+                ${it.source === "artcraft" ? `<button type="button" class="one-tb-btn" data-st-eusyra="${idx}">→ Eusyra</button>` : ""}
+              </div>
+            </div>
+          </div>
+        `).join("");
+        galEl.querySelectorAll("[data-st-doc]").forEach((btn) => {
+          btn.addEventListener("click", () => insertStudioAssetIntoDoc(items[Number(btn.dataset.stDoc)]));
+        });
+        galEl.querySelectorAll("[data-st-slide]").forEach((btn) => {
+          btn.addEventListener("click", () => insertStudioAssetIntoSlide(items[Number(btn.dataset.stSlide)]));
+        });
+        galEl.querySelectorAll("[data-st-eusyra]").forEach((btn) => {
+          btn.addEventListener("click", () => sendStudioAssetToEusyra(items[Number(btn.dataset.stEusyra)]));
+        });
+      }
+    }
+  }
+
+  async function insertStudioAssetIntoDoc(asset) {
+    if (!asset) return;
+    const title = asset.title || asset.prompt || "ArtCraft Visual";
+    const imgUrl = asset.url || asset.remote_url || "";
+    const embed = asset.markdown_embed || (imgUrl ? `![${title.slice(0, 48)}](${imgUrl})` : "");
+    const res = await apiJson(`/api/one/docs?project=${encodeURIComponent(STATE.project)}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        project: STATE.project,
+        title: `Visual: ${title.slice(0, 64)}`,
+        content_md: `# ${title}\n\n${embed}\n\n${asset.prompt ? `> Prompt: ${asset.prompt}` : ""}`
+      })
+    });
+    if (res.ok) {
+      showToast("Inserted ArtCraft visual into a new AitherOne Doc.");
+      await loadWorkspace();
+    } else {
+      showToast("Failed to insert visual into Doc.");
+    }
+  }
+
+  async function insertStudioAssetIntoSlide(asset) {
+    if (!asset) return;
+    const title = asset.title || asset.prompt || "ArtCraft Visual";
+    const imgUrl = asset.url || asset.remote_url || "";
+    const res = await apiJson(`/api/one/slides?project=${encodeURIComponent(STATE.project)}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        project: STATE.project,
+        title: `Visual Deck: ${title.slice(0, 56)}`,
+        slides: [{
+          id: `s_${Date.now()}`,
+          layout: "image-right",
+          title: title.slice(0, 64),
+          subtitle: `Generated via ${asset.source || "ArtCraft + Iris"}`,
+          bullets: asset.prompt ? [asset.prompt.slice(0, 140)] : ["Synced from ArtCraft Creative Studio"],
+          image_url: imgUrl,
+          notes: `ArtCraft asset ${asset.media_token || asset.token || ""}`
+        }]
+      })
+    });
+    if (res.ok) {
+      showToast("Created AitherOne Slide Deck with ArtCraft visual.");
+      await loadWorkspace();
+    } else {
+      showToast("Failed to create Slide Deck.");
+    }
+  }
+
+  async function sendStudioAssetToEusyra(asset) {
+    const token = asset && (asset.media_token || asset.token);
+    if (!token) { showToast("Asset needs an ArtCraft media token to send to Eusyra."); return; }
+    const res = await apiJson("/api/artcraft/send-to-eusyra", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        media_token: token,
+        prompt: asset.prompt || asset.title || "ArtCraft Shot",
+        create_shot: false
+      })
+    });
+    if (res.ok && res.data && res.data.ok) {
+      showToast(`Synced to Eusyra Studio (media ${res.data.eusyra_media_id || "ok"}).`);
+      loadStudioPanel();
+    } else {
+      showToast(`Eusyra sync failed: ${(res.data && res.data.error) || res.status}`);
+    }
+  }
+
+  if ($("btn-studio-refresh")) {
+    $("btn-studio-refresh").addEventListener("click", () => loadStudioPanel());
+  }
+  if ($("btn-studio-launch-artcraft")) {
+    $("btn-studio-launch-artcraft").addEventListener("click", async () => {
+      const res = await apiJson("/api/artcraft/launch", { method: "POST" });
+      if (res.ok && res.data && res.data.launched) showToast("Launched native ArtCraft Studio.");
+      else showToast(`Launch failed: ${(res.data && res.data.error) || res.status}`);
+    });
+  }
+  if ($("btn-studio-enhance")) {
+    $("btn-studio-enhance").addEventListener("click", async () => {
+      const inp = $("inp-studio-prompt");
+      if (!inp || !inp.value.trim()) return;
+      const btn = $("btn-studio-enhance");
+      btn.disabled = true; btn.textContent = "Enhancing…";
+      try {
+        const res = await apiJson("/api/artcraft/enhance-prompt", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ prompt: inp.value.trim() })
+        });
+        if (res.ok && res.data && res.data.enhanced) {
+          inp.value = res.data.enhanced;
+          showToast(`Enhanced via ${res.data.source || "Iris"}.`);
+        }
+      } finally {
+        btn.disabled = false; btn.textContent = "Enhance with Iris";
+      }
+    });
+  }
+  if ($("form-studio-gen")) {
+    $("form-studio-gen").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const prompt = ($("inp-studio-prompt") && $("inp-studio-prompt").value.trim()) || "";
+      if (!prompt) return;
+      const btn = $("btn-studio-gen");
+      btn.disabled = true; btn.textContent = "Rendering via Iris…";
+      try {
+        const res = await apiJson("/api/artcraft/generate", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            prompt,
+            model: $("sel-studio-model") ? $("sel-studio-model").value : "flux_1_dev",
+            aspect_ratio: $("sel-studio-aspect") ? $("sel-studio-aspect").value : "wide_sixteen_by_nine",
+            workspace_id: STATE.project,
+            via: "artcraft"
+          })
+        });
+        if (res.ok && res.data && res.data.ok) {
+          lastStudioAsset = res.data;
+          const box = $("studio-result-box");
+          if (box) box.hidden = false;
+          if ($("studio-result-title")) {
+            $("studio-result-title").textContent = `Rendered (${res.data.source || "live"})${res.data.eusyra_media_id ? " · Eusyra Synced" : ""}`;
+          }
+          if ($("studio-result-preview")) {
+            if (res.data.svg) {
+              $("studio-result-preview").innerHTML = res.data.svg;
+            } else if (res.data.url) {
+              $("studio-result-preview").innerHTML = `<img src="${esc(safeUrl(res.data.url))}" alt="" style="max-width:100%;border-radius:6px;border:1px solid rgba(255,255,255,.1)">`;
+            }
+          }
+          if ($("studio-result-meta")) {
+            $("studio-result-meta").textContent = `source=${res.data.source || "?"} · asset=${res.data.asset_id || ""} · eusyra=${res.data.eusyra_media_id || "none"}`;
+          }
+          showToast(res.data.offline ? "Rendered offline Obsidian SVG fallback." : "Rendered live via Iris & synced to ArtCraft/Eusyra.");
+          loadStudioPanel();
+        } else {
+          showToast(`Generation failed: ${(res.data && res.data.error) || res.status}`);
+        }
+      } finally {
+        btn.disabled = false; btn.textContent = "Generate Visual";
+      }
+    });
+  }
+  if ($("btn-studio-to-doc")) {
+    $("btn-studio-to-doc").addEventListener("click", () => insertStudioAssetIntoDoc(lastStudioAsset));
+  }
+  if ($("btn-studio-to-slide")) {
+    $("btn-studio-to-slide").addEventListener("click", () => insertStudioAssetIntoSlide(lastStudioAsset));
+  }
+  if ($("btn-studio-to-eusyra")) {
+    $("btn-studio-to-eusyra").addEventListener("click", () => sendStudioAssetToEusyra(lastStudioAsset));
   }
 
   function syncDesktopDetails(selector, query = "(min-width: 761px)") {
