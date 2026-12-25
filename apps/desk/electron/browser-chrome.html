@@ -14,19 +14,26 @@
      views and the panel are laid over the rest. */
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); color: var(--fg);
-    font: 13px/1.4 var(--font-sans); }
-  :root { --rail-w: 248px; }
+    font: var(--ui-fs, 13px)/1.4 var(--font-sans); }
+  :root {
+    --rail-w: 248px;
+    --tabbar-h: 34px; --tab-h: 30px; --tab-ctl-h: 26px; --tab-min-w: 120px; --tab-max-w: 220px;
+    --tab-fs: 12px; --tab-x-sz: 18px;
+    --toolbar-h: 44px; --ctl-h: 30px; --ui-fs: 13px;
+    --bmbar-h: 30px; --rail-row-h: 30px; --rail-ic-sz: 22px;
+  }
   #top { position: fixed; top: 0; left: var(--rail-w); right: 0; height: var(--chrome-h, 78px); }
   /* The bookmarks bar (Ctrl+Shift+B): one 30px row under the toolbar, off by default. */
   #bmbar { height: 30px; display: flex; align-items: center; gap: 2px; padding: 0 8px; overflow: hidden;
     border-top: 1px solid var(--line); }
+  body[data-density] #bmbar { height: var(--bmbar-h, 30px); }
   #bmbar[hidden] { display: none; }
-  #bmbar button { height: 24px; max-width: 180px; padding: 0 8px; border: 0; border-radius: 6px; background: none;
-    color: var(--fg); font: inherit; font-size: 12px; cursor: pointer; flex: none; white-space: nowrap; overflow: hidden;
+  #bmbar button { height: calc(var(--bmbar-h, 30px) - 6px); max-width: 220px; padding: 0 8px; border: 0; border-radius: 6px; background: none;
+    color: var(--fg); font: inherit; font-size: var(--tab-fs, 12px); cursor: pointer; flex: none; white-space: nowrap; overflow: hidden;
     text-overflow: ellipsis; }
   #bmbar button:hover { background: var(--btn); }
   #bmbar button.folder { color: var(--muted); }
-  #bmbar .bmempty { color: var(--muted); font-size: 12px; }
+  #bmbar .bmempty { color: var(--muted); font-size: var(--tab-fs, 12px); }
   #bmbar .bmgrow { flex: 1; }
   #rail { position: fixed; top: 0; left: 0; bottom: 0; width: var(--rail-w); display: flex; flex-direction: column;
     background: var(--bg-deep, var(--bg)); border-right: 1px solid var(--line); }
@@ -47,11 +54,11 @@
   #dockrow button:hover { color: var(--fg); border-color: var(--fg); }
   #nav { flex: 1; overflow-y: auto; padding: 4px 6px 8px; scrollbar-width: thin; }
   .sec { margin: 10px 8px 4px; font-size: 10px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
-  .row { width: 100%; display: flex; align-items: center; gap: 9px; height: 30px; padding: 0 8px; border: 0;
+  .row { width: 100%; display: flex; align-items: center; gap: 9px; height: var(--rail-row-h, 30px); padding: 0 8px; border: 0;
     border-radius: 7px; background: none; color: var(--fg); cursor: pointer; font: inherit; text-align: left; }
   .row:hover { background: var(--surface-900, var(--panel)); }
   .row.active { background: color-mix(in srgb, var(--primary, #7cd) 18%, transparent); }
-  .row .ic { width: 22px; height: 22px; border-radius: 6px; flex: none; display: grid; place-items: center; font-size: 11px;
+  .row .ic { width: var(--rail-ic-sz, 22px); height: var(--rail-ic-sz, 22px); border-radius: 6px; flex: none; display: grid; place-items: center; font-size: 11px;
     font-weight: 700; background: var(--surface-800, var(--line)); color: var(--fg); }
   .row .ic svg { width: 16px; height: 16px; display: block; }
   .row.cmd .ic { background: none; border: 1px solid var(--line); }
@@ -212,17 +219,17 @@
      SCROLLS (the wheel scrolls it sideways, the active tab is kept in view, a faded edge
      says more is there) and the all-tabs button lists every tab. + and the all-tabs
      button sit OUTSIDE the scroller, so they never scroll away. */
-  #tabbar { position: relative; height: 34px; display: flex; align-items: flex-end; gap: 2px; padding: 4px 8px 0; background: var(--bg-deep, var(--bg)); }
-  .tabs { flex: 1 1 auto; min-width: 0; height: 30px; display: flex; align-items: flex-end; gap: 2px;
+  #tabbar { position: relative; height: var(--tabbar-h, 34px); display: flex; align-items: flex-end; gap: 2px; padding: 4px 8px 0; background: var(--bg-deep, var(--bg)); }
+  .tabs { flex: 1 1 auto; min-width: 0; height: var(--tab-h, 30px); display: flex; align-items: flex-end; gap: 2px;
     overflow-x: auto; overflow-y: hidden; scrollbar-width: none; overscroll-behavior-x: contain; scroll-behavior: smooth; }
   .tabs::-webkit-scrollbar { display: none; }
   .tabs.more-left { -webkit-mask-image: linear-gradient(to right, transparent, #000 22px); mask-image: linear-gradient(to right, transparent, #000 22px); }
   .tabs.more-right { -webkit-mask-image: linear-gradient(to left, transparent, #000 22px); mask-image: linear-gradient(to left, transparent, #000 22px); }
   .tabs.more-left.more-right { -webkit-mask-image: linear-gradient(to right, transparent, #000 22px, #000 calc(100% - 22px), transparent);
     mask-image: linear-gradient(to right, transparent, #000 22px, #000 calc(100% - 22px), transparent); }
-  .tab { position: relative; display: flex; align-items: center; gap: 6px; height: 30px; min-width: 120px; max-width: 220px; flex: 1 0 120px;
-    padding: 0 6px 0 10px; border-radius: 8px 8px 0 0; border: 1px solid transparent; border-bottom: 0;
-    background: transparent; color: var(--muted); cursor: pointer; font: inherit; font-size: 12px;
+  .tab { position: relative; display: flex; align-items: center; gap: 6px; height: var(--tab-h, 30px); min-width: var(--tab-min-w, 120px); max-width: var(--tab-max-w, 220px); flex: 1 0 var(--tab-min-w, 120px);
+    padding: 0 7px 0 10px; border-radius: 8px 8px 0 0; border: 1px solid transparent; border-bottom: 0;
+    background: transparent; color: var(--muted); cursor: pointer; font: inherit; font-size: var(--tab-fs, 12px);
     transition: background .12s, border-color .12s, box-shadow .16s; user-select: none; }
   /* The extra controls (pop out, share) take a title's room only while the tab is hovered or
      focused. A popped tab keeps its dock-back arrow and a shared tab its lit mark: those are state. */
@@ -255,30 +262,30 @@
   .tab .pin-ic { flex: none; font-size: 10px; opacity: .78; line-height: 1; }
   .tab .audio-ic { flex: none; font-size: 11px; color: var(--primary, #7cd); line-height: 1; }
   .tab .t { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: left; }
-  .tab .x { width: 18px; height: 18px; border-radius: 4px; border: 0; background: none; color: inherit; cursor: pointer;
-    line-height: 18px; padding: 0; flex: none; }
+  .tab .x { width: var(--tab-x-sz, 18px); height: var(--tab-x-sz, 18px); border-radius: 4px; border: 0; background: none; color: inherit; cursor: pointer;
+    line-height: var(--tab-x-sz, 18px); font-size: var(--tab-fs, 12px); padding: 0; flex: none; }
   .tab .x:hover { background: var(--surface-800, var(--line)); }
   .tab .x.share.on { color: var(--accent, #a78bfa); }
   .tab .signin { width: 14px; font-size: 11px; color: var(--warning); flex: none; }
-  .tab.pinned { flex: 0 0 auto; min-width: 0; max-width: 150px; padding: 0 10px 0 8px; }
+  .tab.pinned { flex: 0 0 auto; min-width: 0; max-width: calc(var(--tab-min-w, 120px) + 30px); padding: 0 10px 0 8px; }
   .tab.aither .who { background: var(--primary, var(--fg)); opacity: .7; }
   .tab .badge { min-width: 18px; height: 16px; padding: 0 5px; border-radius: 8px; font-size: 10px; line-height: 16px;
     text-align: center; background: var(--destructive); color: var(--fg); flex: none; }
-  .tab-scroll { height: 26px; width: 22px; margin-bottom: 2px; border-radius: 6px; border: 1px solid transparent; background: none;
-    color: var(--muted); cursor: pointer; font-size: 16px; line-height: 1; padding: 0; flex: none; display: inline-flex;
+  .tab-scroll { height: var(--tab-ctl-h, 26px); width: calc(var(--tab-ctl-h, 26px) - 4px); margin-bottom: 2px; border-radius: 6px; border: 1px solid transparent; background: none;
+    color: var(--muted); cursor: pointer; font-size: calc(var(--tab-fs, 12px) + 4px); line-height: 1; padding: 0; flex: none; display: inline-flex;
     align-items: center; justify-content: center; }
   .tab-scroll[hidden] { display: none; }
   .tab-scroll:hover { color: var(--fg); background: var(--surface-900, var(--panel)); border-color: var(--line); }
-  #newtab { height: 26px; width: 28px; margin-bottom: 2px; border-radius: 6px; border: 0; background: none;
-    color: var(--muted); cursor: pointer; font-size: 16px; flex: none; }
-  #tabsall { height: 26px; min-width: 36px; padding: 0 7px; margin-bottom: 2px; border-radius: 6px; border: 1px solid var(--line);
-    background: var(--btn); color: var(--fg); cursor: pointer; font: inherit; font-size: 11.5px; flex: none;
+  #newtab { height: var(--tab-ctl-h, 26px); width: calc(var(--tab-ctl-h, 26px) + 2px); margin-bottom: 2px; border-radius: 6px; border: 0; background: none;
+    color: var(--muted); cursor: pointer; font-size: calc(var(--tab-fs, 12px) + 4px); flex: none; }
+  #tabsall { height: var(--tab-ctl-h, 26px); min-width: 36px; padding: 0 8px; margin-bottom: 2px; border-radius: 6px; border: 1px solid var(--line);
+    background: var(--btn); color: var(--fg); cursor: pointer; font: inherit; font-size: var(--tab-fs, 12px); flex: none;
     display: inline-flex; align-items: center; justify-content: center; gap: 3px; }
   #tabsall .caret { color: var(--muted); font-size: 10px; }
   #newtab:hover { color: var(--fg); background: var(--surface-900, var(--panel)); }
   #tabsall:hover, #tabsall[aria-expanded="true"] { border-color: var(--primary, #7cd); color: var(--fg); }
   /* Tab Manager / Quick Search popover (Ctrl+Shift+A or ▾ button). Page views step aside while open. */
-  #tabmanager { position: absolute; top: 36px; right: 8px; z-index: 60; width: 390px; max-width: calc(100vw - 24px); max-height: 74vh;
+  #tabmanager { position: absolute; top: calc(var(--tabbar-h, 34px) + 2px); right: 8px; z-index: 60; width: 390px; max-width: calc(100vw - 24px); max-height: 74vh;
     display: flex; flex-direction: column; gap: 6px; padding: 8px; border: 1px solid var(--line); border-radius: 12px;
     background: var(--bg-deep, var(--bg)); box-shadow: 0 14px 36px rgba(0, 0, 0, .55); font-size: 12px; }
   #tabmanager[hidden] { display: none; }
@@ -312,9 +319,9 @@
   /* STAGES: the switcher, left of the tabs. The dot is the workspace binding: hollow =
      your own session, lit = this stage's workspace, amber = bound to a workspace this
      desk is not in (its tabs open in your own session; the tooltip says so). */
-  #stagebtn { display: flex; align-items: center; gap: 5px; height: 26px; max-width: 176px; margin-bottom: 2px;
-    padding: 0 8px; border-radius: 7px; border: 1px solid var(--line); background: var(--btn);
-    color: var(--fg); cursor: pointer; font: inherit; font-size: 12px; flex: none; }
+  #stagebtn { display: flex; align-items: center; gap: 5px; height: var(--tab-ctl-h, 26px); max-width: 196px; margin-bottom: 2px;
+    padding: 0 9px; border-radius: 7px; border: 1px solid var(--line); background: var(--btn);
+    color: var(--fg); cursor: pointer; font: inherit; font-size: var(--tab-fs, 12px); flex: none; }
   #stagebtn:hover { border-color: var(--primary, #7cd); }
   #stagebtn .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--surface-500); flex: none; }
   #stagebtn.bound .dot { background: var(--primary, #7cd); }
@@ -323,7 +330,7 @@
   #stagename { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   /* The panel floats over the page area: main steps the page views aside while it is open
      (they are native children drawn over this page, so a panel would be underneath them). */
-  #stagepanel { position: absolute; top: 34px; left: 0; z-index: 50; width: 312px; max-height: 72vh; overflow: auto;
+  #stagepanel { position: absolute; top: var(--tabbar-h, 34px); left: 0; z-index: 50; width: 312px; max-height: 72vh; overflow: auto;
     padding: 8px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg-deep, var(--bg));
     box-shadow: 0 10px 30px rgba(0, 0, 0, .45); font-size: 12px; display: grid; gap: 6px; }
   #stagepanel[hidden] { display: none; }
@@ -338,38 +345,38 @@
   #stagepanel .srow button.sw.on { border-color: var(--primary, #7cd); }
   #stagepanel .srow .meta { color: var(--muted); font-size: 11px; flex: none; }
   #stagepanel .note { color: var(--muted); font-size: 11px; line-height: 15px; }
-  .bar { height: 44px; display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-bottom: 1px solid var(--line); }
-  .bar button { height: 30px; min-width: 30px; border-radius: 8px; border: 1px solid var(--line);
-    background: var(--btn); color: var(--fg); cursor: pointer; }
+  .bar { height: var(--toolbar-h, 44px); display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+  .bar button { height: var(--ctl-h, 30px); min-width: var(--ctl-h, 30px); border-radius: 8px; border: 1px solid var(--line);
+    background: var(--btn); color: var(--fg); cursor: pointer; font-size: var(--ui-fs, 13px); }
   .bar button:disabled { opacity: .4; cursor: default; }
-  #url { flex: 1; height: 30px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel);
+  #url { flex: 1; height: var(--ctl-h, 30px); border-radius: 8px; border: 1px solid var(--line); background: var(--panel);
     color: var(--fg); padding: 0 10px; font: inherit; }
-  #star { font-size: 15px; }
+  #star { font-size: calc(var(--ui-fs, 13px) + 2px); }
   #star.on { color: var(--warning); }
   /* Edge parity: find bar, notice, key, zoom, ad counter, the more-menu, InPrivate tabs. */
   #findbar { display: flex; align-items: center; gap: 4px; flex: none; }
   #findbar[hidden], #notice[hidden], #zoombadge[hidden], #pwkey[hidden], #shield[hidden] { display: none; }
-  #find { width: 180px; height: 28px; border-radius: 8px; border: 1px solid var(--line); background: transparent; color: inherit; padding: 0 8px; font: inherit; font-size: 13px; }
-  #findcount { font-size: 12px; opacity: .75; min-width: 48px; text-align: center; }
+  #find { width: 180px; height: calc(var(--ctl-h, 30px) - 2px); border-radius: 8px; border: 1px solid var(--line); background: transparent; color: inherit; padding: 0 8px; font: inherit; font-size: var(--ui-fs, 13px); }
+  #findcount { font-size: var(--tab-fs, 12px); opacity: .75; min-width: 48px; text-align: center; }
   #notice { display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 46%; flex: 0 1 auto;
-    padding: 0 6px; height: 30px; border-radius: 8px; border: 1px solid var(--line); font-size: 12px; }
+    padding: 0 6px; height: var(--ctl-h, 30px); border-radius: 8px; border: 1px solid var(--line); font-size: var(--tab-fs, 12px); }
   #notice .ntext { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  #notice button { height: 24px; padding: 0 10px; font-size: 12px; font-weight: 600; flex: none; }
+  #notice button { height: calc(var(--ctl-h, 30px) - 6px); padding: 0 10px; font-size: var(--tab-fs, 12px); font-weight: 600; flex: none; }
   #nactions { display: flex; gap: 6px; flex: none; }
   /* A site asking for the camera is never cut short: the words wrap onto a second line. */
   #notice.ask { max-width: 72%; }
   #notice.ask .ntext { white-space: normal; text-overflow: clip; overflow-wrap: anywhere; line-height: 14px; max-height: 28px; }
-  #zoombadge { font-size: 12px; opacity: .8; cursor: pointer; flex: none; }
-  #shield { display: flex; align-items: center; gap: 3px; font-size: 12px; flex: none; padding: 0 7px; }
+  #zoombadge { font-size: var(--tab-fs, 12px); opacity: .8; cursor: pointer; flex: none; }
+  #shield { display: flex; align-items: center; gap: 3px; font-size: var(--tab-fs, 12px); flex: none; padding: 0 7px; }
   #shield svg { width: 15px; height: 15px; }
   #shield.off { opacity: .45; }
   .tab.private { font-style: italic; }
   .tab.private .who::before { content: "InPrivate "; font-style: normal; font-size: 10px; font-weight: 700; opacity: .8; }
-  #err { color: var(--destructive); font-size: 12px; max-width: 30%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #err { color: var(--destructive); font-size: var(--tab-fs, 12px); max-width: 30%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   /* The agent indicator: a dot when you are browsing (the sentence is its tooltip); a
      labelled pill with Take over / hand back when an agent drives or waits on you. */
-  .banner { flex: none; display: flex; align-items: center; gap: 6px; max-width: 42%; height: 30px; padding: 0 8px;
-    border-radius: 8px; font-size: 12px; color: var(--muted); }
+  .banner { flex: none; display: flex; align-items: center; gap: 6px; max-width: 42%; height: var(--ctl-h, 30px); padding: 0 8px;
+    border-radius: 8px; font-size: var(--tab-fs, 12px); color: var(--muted); }
   .banner.driving { background: color-mix(in srgb, var(--agent-purple) 22%, transparent); color: var(--fg); }
   .banner.paused { background: color-mix(in srgb, var(--warning) 22%, transparent); color: var(--fg); }
   .banner .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--surface-500); }
@@ -394,6 +401,7 @@
     </div>
     <div id="customize" hidden>
       <div class="crow"><span class="lbl">Layout</span><select id="opt-preset" aria-label="Layout preset"></select></div>
+      <div class="crow"><span class="lbl">UI size</span><select id="opt-density" aria-label="UI size and compactness" title="Adjust tab strip, toolbar, and rail size"></select></div>
       <div class="crow"><input type="text" id="opt-preset-name" maxlength="40" placeholder="Name this layout" aria-label="Layout name" />
         <button id="opt-preset-save" title="Save the layout on screen under this name">Save as</button></div>
       <div class="crow"><button id="opt-preset-rename" title="Rename the selected layout to the name above">Rename</button>
@@ -1345,6 +1353,10 @@
   }
   const layoutNow = () => (lastRail && lastRail.layout) || {};
   $("opt-preset").onchange = (e) => { if (e.target.value) void verb("preset", e.target.value, `Layout: ${e.target.value}`); };
+  $("opt-density").onchange = (e) => {
+    const opt = e.target.options[e.target.selectedIndex];
+    if (e.target.value) void verb("ui-density", e.target.value, `UI size: ${opt ? opt.textContent : e.target.value}`);
+  };
   $("opt-preset-save").onclick = async () => {
     const name = $("opt-preset-name").value.trim();
     if (!name) { $("opt-preset-name").focus(); return; }
@@ -1978,8 +1990,53 @@
     }
   }
 
+  let densityKey = "";
+  function renderDensity(d) {
+    if (!d || !d.metrics) return;
+    const m = d.metrics;
+    const key = JSON.stringify([d.pref, d.effective, d.auto, m.chromeHeight, m.bookmarksBarHeight]);
+    if (key === densityKey) return;
+    densityKey = key;
+    const root = document.documentElement.style;
+    document.body.dataset.density = d.effective || "default";
+    root.setProperty("--tabbar-h", `${m.tabbarHeight}px`);
+    root.setProperty("--tab-h", `${m.tabHeight}px`);
+    root.setProperty("--tab-ctl-h", `${m.tabControlHeight}px`);
+    root.setProperty("--tab-min-w", `${m.tabMinWidth}px`);
+    root.setProperty("--tab-max-w", `${m.tabMaxWidth}px`);
+    root.setProperty("--tab-fs", `${m.tabFontSize}px`);
+    root.setProperty("--tab-x-sz", `${m.tabCloseSize}px`);
+    root.setProperty("--toolbar-h", `${m.toolbarHeight}px`);
+    root.setProperty("--ctl-h", `${m.controlHeight}px`);
+    root.setProperty("--ui-fs", `${m.fontSize}px`);
+    root.setProperty("--bmbar-h", `${m.bookmarksBarHeight}px`);
+    root.setProperty("--rail-row-h", `${m.railRowHeight}px`);
+    root.setProperty("--rail-ic-sz", `${m.railIconSize}px`);
+    const sel = $("opt-density");
+    if (sel) {
+      const optKey = JSON.stringify([d.autoLabel, d.options]);
+      if (sel.dataset.key !== optKey) {
+        sel.dataset.key = optKey;
+        sel.textContent = "";
+        const autoOpt = document.createElement("option");
+        autoOpt.value = "auto";
+        autoOpt.textContent = `Auto (${d.autoLabel || "Default"})`;
+        sel.append(autoOpt);
+        for (const item of d.options || []) {
+          const o = document.createElement("option");
+          o.value = item.id;
+          o.textContent = item.label;
+          sel.append(o);
+        }
+      }
+      sel.value = d.pref || "auto";
+    }
+    requestAnimationFrame(stripOverflow);
+  }
+
   function render(s) {
     if (!s) return;
+    renderDensity(s.uiDensity);
     lastRecentlyClosed = Array.isArray(s.recentlyClosed) ? s.recentlyClosed : [];
     renderRail(s.rail, s.tabs);
     pageArea = s.pageRect || null;

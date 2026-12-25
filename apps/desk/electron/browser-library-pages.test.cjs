@@ -342,15 +342,21 @@ test("the bookmarks bar: top-level and Favorites-bar bookmarks as buttons, other
 test("the bar and its page stay in step with the chrome height", () => {
   const src = fs.readFileSync(path.join(__dirname, "browser-window.cjs"), "utf8");
   const html = fs.readFileSync(path.join(__dirname, "browser-chrome.html"), "utf8");
+  const rail = require("./browser-rail.cjs");
   const bar = Number(/const BOOKMARKS_BAR_HEIGHT = (\d+);/.exec(src)[1]);
   const chrome = Number(/const CHROME_HEIGHT = (\d+);/.exec(src)[1]);
   assert.match(html, new RegExp(`#top \\{[^}]*height: var\\(--chrome-h, ${chrome}px\\)`));
   assert.match(html, new RegExp(`#bmbar \\{ height: ${bar}px;`));
-  assert.match(src, /return CHROME_HEIGHT \+ \(getPrefs\(\)\.bookmarksBar \? BOOKMARKS_BAR_HEIGHT : 0\);/);
+  assert.match(src, /return rail\.chromeHeightForDensity\(uiDensityMetrics\(\), Boolean\(getPrefs\(\)\.bookmarksBar\)\);/);
+  // Default density metrics stay in lockstep with CHROME_HEIGHT + BOOKMARKS_BAR_HEIGHT.
+  assert.equal(rail.UI_DENSITIES.default.chromeHeight, chrome);
+  assert.equal(rail.UI_DENSITIES.default.bookmarksBarHeight, bar);
+  assert.equal(rail.chromeHeightForDensity(rail.UI_DENSITIES.default, false), chrome);
+  assert.equal(rail.chromeHeightForDensity(rail.UI_DENSITIES.default, true), chrome + bar);
   // Every layout reads chromeHeight(), never the bare constant.
   assert.doesNotMatch(src, /chromeHeight: CHROME_HEIGHT|top: CHROME_HEIGHT/);
   // Off by default.
-  assert.equal(require("./browser-rail.cjs").normalizeLayout({}).bookmarksBar, false);
+  assert.equal(rail.normalizeLayout({}).bookmarksBar, false);
 });
 
 test("downloads: open and show only a finished file, retry what failed, remove, clear", async () => {
