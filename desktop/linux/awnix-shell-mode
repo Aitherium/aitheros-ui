@@ -10676,7 +10676,27 @@ def _run_workspace_menu_popup() -> int:
         ui_grid.attach(btn_zen, 1, 1, 1, 1)
         card.append(ui_grid)
 
-        # 3b. Opt-in option: allow UprizeOS Activity Verbs on Classic AitherOS hotbar (OFF by default)
+        # 3b. Opt-in bottom bars (Action Bar / MMO Hotbar & Bottom Taskbar — 1-click toggle, works in Zen & Command)
+        if not is_uprize_ui and not is_hearth_ui:
+            hotbar_on_opt = bool(mods.get("mmo_hotbar", False)) and (
+                (not is_zen) or bool(d_cfg.get("mmo_hotbar_user_enabled", False))
+            ) and (not bool(d_cfg.get("mmo_hotbar_user_disabled", False)))
+            dock_on_opt = bool(mods.get("bottom_dock", False)) and bool(d_cfg.get("bottom_dock_user_enabled", False)) and (not bool(d_cfg.get("bottom_dock_user_disabled", False)))
+            bars_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            bars_row.set_homogeneous(True)
+            hb_btn = Gtk.Button(label=("✓ Action Bar: ON" if hotbar_on_opt else "○ Action Bar: OFF"))
+            hb_btn.set_tooltip_text("Toggle the optional Action Bar / MMO Hotbar (works in both Zen & Command mode)")
+            hb_btn.add_css_class("primary-pill" if hotbar_on_opt else "user-action-btn")
+            hb_btn.connect("clicked", lambda *_: (_launch(f"{_lbin('aither-desktop')} overlay hotbar-toggle"), a.quit()))
+            tb_btn = Gtk.Button(label=("✓ Taskbar: ON" if dock_on_opt else "○ Taskbar: OFF"))
+            tb_btn.set_tooltip_text("Toggle the optional Bottom Taskbar dock (works in both Zen & Command mode)")
+            tb_btn.add_css_class("primary-pill" if dock_on_opt else "user-action-btn")
+            tb_btn.connect("clicked", lambda *_: (_launch(f"{_lbin('aither-desktop')} overlay taskbar-toggle"), a.quit()))
+            bars_row.append(hb_btn)
+            bars_row.append(tb_btn)
+            card.append(bars_row)
+
+        # 3c. Opt-in option: allow UprizeOS Activity Verbs on Classic AitherOS hotbar (OFF by default)
         if not is_uprize_ui:
             av_btn = Gtk.Button(
                 label=("✓ AitherOS Hotbar Activity Verbs: ON" if act_verbs_opt else "○ AitherOS Hotbar Activity Verbs: OFF (Option)")

@@ -228,7 +228,10 @@ def read_desktop_state(desktop_cfg: Optional[Path] = None) -> Dict[str, Any]:
             "canvas_enabled": bool(mods.get("canvas", True)),
             "legacy_cairo_canvas": bool(d.get("legacy_cairo_canvas", False)),
             "brand": str(d.get("brand") or "").strip(),
+            "bottom_dock_user_enabled": bool(d.get("bottom_dock_user_enabled", False)),
             "bottom_dock_user_disabled": bool(d.get("bottom_dock_user_disabled", False)),
+            "mmo_hotbar_user_enabled": bool(d.get("mmo_hotbar_user_enabled", False)),
+            "mmo_hotbar_user_disabled": bool(d.get("mmo_hotbar_user_disabled", False)),
             "modules": dict(mods),
         }
     except Exception:
@@ -583,14 +586,20 @@ def sync_boot_surfaces(
             if is_zen:
                 stop_units.append("awnix-hearth-desktop.service")
         elif is_zen:
-            # Zen Mode hides heavy sidebars/hotbar/canvas, NEVER Stage Manager (awnix-stage.service stays available).
+            # Zen Mode hides heavy sidebars/canvas (and default-off hotbar), NEVER Stage Manager or opted-in Action Bar.
+            zen_wants_hotbar_svc = (
+                bool((state.get("modules") or {}).get("mmo_hotbar", False))
+                and bool(state.get("mmo_hotbar_user_enabled", False))
+                and (not bool(state.get("mmo_hotbar_user_disabled", False)))
+            )
             stop_units.extend([
-                "awnix-mmo-hotbar.service",
                 "awnix-right-handle.service",
                 "awnix-desktop-canvas.service",
                 "awnix-uprize-desktop.service",
                 "awnix-hearth-desktop.service",
             ])
+            if not zen_wants_hotbar_svc:
+                stop_units.append("awnix-mmo-hotbar.service")
         elif is_uprize:
             # UprizeOS Spatial owns its own dock — NEVER spawn AitherOS MMO hotbar or rails
             stop_units.extend([
@@ -618,19 +627,29 @@ def sync_boot_surfaces(
     if shutil.which("pkill"):
         subprocess.run(["pkill", "-x", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
+    zen_wants_hotbar = (
+        is_zen
+        and (not is_hearth)
+        and (not is_uprize)
+        and bool((state.get("modules") or {}).get("mmo_hotbar", False))
+        and bool(state.get("mmo_hotbar_user_enabled", False))
+        and (not bool(state.get("mmo_hotbar_user_disabled", False)))
+    )
     zen_wants_dock = (
         is_zen
         and (not is_hearth)
         and (not is_uprize)
+        and (not zen_wants_hotbar)
         and (not bool(state.get("bottom_dock_user_disabled", False)))
     )
     stray_patterns: List[str] = []
     if is_hearth or is_zen or is_uprize:
         stray_patterns.extend([
-            "awnix-mmo-hotbar",
             "awnix-shell-mode --left-rail",
             "awnix-shell-mode --right-handle",
         ])
+        if not zen_wants_hotbar:
+            stray_patterns.append("awnix-mmo-hotbar")
         if not zen_wants_dock:
             stray_patterns.append("awnix-shell-mode --bottom-dock")
     if is_hearth:

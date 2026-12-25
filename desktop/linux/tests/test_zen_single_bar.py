@@ -531,5 +531,98 @@ def test_waybar_and_aither_desktop_boot_ordering_immune_to_legacy_awnix_theme_cl
     assert "-s %h/.config/awnix/theme/waybar.css" not in wb_unit
 
 
+def test_action_bar_gui_toggles_and_zen_opt_in_persistence():
+    """Action Bar / MMO Hotbar must be 1-click toggleable from GUI (no systemctl) and stay ON in Zen when opted in."""
+    from unittest import mock
 
+    ad = _load("aither_desktop_action_bar_optin_test", AITHER_DESKTOP_BIN)
+    bs = _load("awnix_bars_sync_action_bar_optin_test", BARS_SYNC_BIN)
 
+    with tempfile.TemporaryDirectory(prefix="awnix-actionbar-optin-") as td:
+        home = Path(td)
+        cfg_path = home / ".config" / "awnix" / "desktop.json"
+        wb_dir = home / ".config" / "waybar"
+        th_dir = home / ".config" / "awnix" / "theme"
+        cfg_path.parent.mkdir(parents=True)
+        cfg_path.write_text(
+            json.dumps({"schema": 2, "layout_mode": "zen", "ui_shell": "aitheros", "top_bar_mode": "single"}),
+            encoding="utf-8",
+        )
+
+        # 1. Default in Zen: Action Bar OFF, no user opt-in
+        cfg0 = ad.load_config(cfg_path)
+        assert cfg0["modules"]["mmo_hotbar"] is False
+        assert ad._is_hotbar_wanted(cfg0, has_hotbar_bin=True) is False
+
+        # 2. Toggling Action Bar ON via overlay hotbar-toggle persists mmo_hotbar_user_enabled and works in Zen!
+        res_on = ad.apply_overlay_command("hotbar-toggle", cfg_path=cfg_path, home=home, live=False)
+        assert res_on["ok"] is True and res_on["hotbar_running"] is True
+        cfg_on = ad.load_config(cfg_path)
+        assert cfg_on["modules"]["mmo_hotbar"] is True
+        assert cfg_on["mmo_hotbar_user_enabled"] is True
+        assert cfg_on["modules"]["bottom_dock"] is False
+        assert ad._is_hotbar_wanted(cfg_on, has_hotbar_bin=True) is True
+        # Native LayerShell exclusive zone owns bottom clearance, so addreserved stays 0px
+        assert ad._should_reserve_bottom(cfg_on) is False
+
+        # 3. Switching to Zen (live=True) preserves opted-in Action Bar and does NOT stop awnix-mmo-hotbar.service
+        calls = []
+        with mock.patch.object(ad.shutil, "which", side_effect=lambda c: f"/usr/bin/{c}"), \
+             mock.patch.object(ad.subprocess, "run", side_effect=lambda cmd, **_kw: (calls.append(list(cmd)), mock.Mock(returncode=0, stdout=""))[1]), \
+             mock.patch.object(ad.subprocess, "check_output", return_value=""), \
+             mock.patch.object(ad.subprocess, "Popen", return_value=mock.Mock()), \
+             mock.patch.object(ad, "focused_monitor_name", return_value="eDP-1"), \
+             mock.patch.object(ad, "_api", return_value={"ok": True}):
+            res_zen = ad.apply_layout_command(
+                "zen", cfg_path=cfg_path, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR, home=home, live=True,
+            )
+        assert res_zen["zen"] is True
+        saved_zen = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert saved_zen["modules"]["mmo_hotbar"] is True
+        assert saved_zen["mmo_hotbar_user_enabled"] is True
+        stop_cmds = [c for c in calls if c[:3] == ["systemctl", "--user", "stop"]]
+        flat_stopped = [arg for cmd in stop_cmds for arg in cmd]
+        assert "awnix-mmo-hotbar.service" not in flat_stopped
+
+        # 4. awnix-bars-sync also preserves opted-in Action Bar on reboot in Zen mode
+        bs_state = bs.read_desktop_state(cfg_path)
+        assert bs_state["is_zen"] is True
+        assert bs_state["mmo_hotbar_user_enabled"] is True
+        bs_calls = []
+        killed_pats = []
+        with mock.patch.object(bs.shutil, "which", side_effect=lambda c: f"/usr/bin/{c}"), \
+             mock.patch.object(bs.subprocess, "run", side_effect=lambda cmd, **_kw: (bs_calls.append(list(cmd)), mock.Mock(returncode=0, stdout=""))[1]), \
+             mock.patch.object(bs, "_terminate_stray_processes", side_effect=lambda pats: (killed_pats.extend(pats), [])[1]), \
+             mock.patch.object(bs, "_clear_bottom_reserve"):
+            bs.sync_boot_surfaces(bs_state, home=home, script_dir=LINUX_DIR, sleep_fn=lambda _s: None)
+        bs_stop = [arg for c in bs_calls if c[:3] == ["systemctl", "--user", "stop"] for arg in c]
+        assert "awnix-mmo-hotbar.service" not in bs_stop
+        assert "awnix-mmo-hotbar" not in killed_pats
+
+        # 5. Mutual exclusion: enabling Bottom Taskbar turns off Action Bar; toggling Action Bar OFF clears opt-in
+        res_tb = ad.apply_overlay_command("taskbar-on", cfg_path=cfg_path, home=home, live=False)
+        assert res_tb["taskbar_running"] is True
+        cfg_tb = ad.load_config(cfg_path)
+        assert cfg_tb["modules"]["bottom_dock"] is True
+        assert cfg_tb["modules"]["mmo_hotbar"] is False
+        assert not cfg_tb.get("mmo_hotbar_user_enabled")
+
+        ad.apply_overlay_command("hotbar-on", cfg_path=cfg_path, home=home, live=False)
+        res_off = ad.apply_overlay_command("hotbar-toggle", cfg_path=cfg_path, home=home, live=False)
+        assert res_off["hotbar_running"] is False
+        cfg_off = ad.load_config(cfg_path)
+        assert cfg_off["modules"]["mmo_hotbar"] is False
+        assert cfg_off.get("mmo_hotbar_user_disabled") is True
+
+    # 6. GUI discoverability: 1-click Action Bar toggle exists in Super+Space Launcher, top-left menu, and Control Center
+    pal_src = (LINUX_DIR / "awnix-palette").read_text(encoding="utf-8")
+    assert '"ctrl-hotbar-toggle"' in pal_src
+    assert "aither-desktop overlay hotbar-toggle" in pal_src
+
+    sm_src = (LINUX_DIR / "awnix-shell-mode").read_text(encoding="utf-8")
+    assert "overlay hotbar-toggle" in sm_src
+    assert "overlay taskbar-toggle" in sm_src
+
+    cc_src = (LINUX_DIR / "awnix-control-center").read_text(encoding="utf-8")
+    assert '"hotbar-toggle"' in cc_src
+    assert '"taskbar-toggle"' in cc_src

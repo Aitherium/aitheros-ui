@@ -5800,6 +5800,35 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                     mb.connect("clicked", lambda _b, _c=cmd_m: (_launch_detached(_c), _hide_window()))
                     ui_m_grid.attach(mb, idx_m % 2, idx_m // 2, 1, 1)
                 body_box.append(ui_m_grid)
+                if not cc_is_uprize and not cc_is_hearth:
+                    cc_mods = dcfg_cc.get("modules") if isinstance(dcfg_cc.get("modules"), dict) else {}
+                    cc_hb_on = bool(cc_mods.get("mmo_hotbar", False)) and (
+                        (not cc_is_zen) or bool(dcfg_cc.get("mmo_hotbar_user_enabled", False))
+                    ) and (not bool(dcfg_cc.get("mmo_hotbar_user_disabled", False)))
+                    cc_tb_on = bool(cc_mods.get("bottom_dock", False)) and bool(dcfg_cc.get("bottom_dock_user_enabled", False)) and (not bool(dcfg_cc.get("bottom_dock_user_disabled", False)))
+                    bars_cc_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                    bars_cc_row.set_homogeneous(True)
+                    hb_cc_btn = Gtk.Button(label=f"Action Bar: {'ON' if cc_hb_on else 'OFF'}")
+                    hb_cc_btn.add_css_class("cc-pill")
+                    if cc_hb_on:
+                        hb_cc_btn.add_css_class("accent")
+                    hb_cc_btn.set_tooltip_text("Toggle the optional Action Bar / MMO Hotbar (works in both Zen & Command mode)")
+                    hb_cc_btn.connect(
+                        "clicked",
+                        lambda *_: (_launch_detached([_resolve_bin("aither-desktop"), "overlay", "hotbar-toggle"]), GLib.timeout_add(350, lambda: (_render_tab(), False)[1])),
+                    )
+                    tb_cc_btn = Gtk.Button(label=f"Bottom Taskbar: {'ON' if cc_tb_on else 'OFF'}")
+                    tb_cc_btn.add_css_class("cc-pill")
+                    if cc_tb_on:
+                        tb_cc_btn.add_css_class("accent")
+                    tb_cc_btn.set_tooltip_text("Toggle the optional Bottom Taskbar dock (works in both Zen & Command mode)")
+                    tb_cc_btn.connect(
+                        "clicked",
+                        lambda *_: (_launch_detached([_resolve_bin("aither-desktop"), "overlay", "taskbar-toggle"]), GLib.timeout_add(350, lambda: (_render_tab(), False)[1])),
+                    )
+                    bars_cc_row.append(hb_cc_btn)
+                    bars_cc_row.append(tb_cc_btn)
+                    body_box.append(bars_cc_row)
                 if not cc_is_uprize:
                     av_cc_btn = Gtk.Button(
                         label=f"AitherOS Hotbar Activity Verbs: {'ON' if cc_av_opt else 'OFF (Option)'}"
