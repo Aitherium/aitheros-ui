@@ -66,8 +66,15 @@ def test_png_crop_color_sample_and_save_pipeline(tmp_path: Path):
     assert Path(saved["screenshots_path"]).is_file()
 
 
-def test_vision_endpoint_fallback_to_awsh_agent(tmp_path: Path):
+def test_vision_endpoint_fallback_to_awsh_agent(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("AWNIX_SPARK_HOST", raising=False)
+    monkeypatch.delenv("AWNIX_5090_HOST", raising=False)
+    monkeypatch.delenv("AWNIX_MESH_PEERS", raising=False)
+    monkeypatch.delenv("AITHER_MESH_PEERS", raising=False)
+
     cap = _load("awnix_capture_vis_test", CAPTURE_BIN)
+    assert [u for u, _m in cap.VISION_ENDPOINTS] == ["http://127.0.0.1:10000/v1/chat/completions"]
     png = cap.encode_png_rgba(2, 2, bytes([0, 0, 0, 255] * 4), tmp_path / "vis.png")
     tok_file = tmp_path / "daemon-token"
     tok_file.write_text("secret-test-token\n", encoding="utf-8")
@@ -90,7 +97,7 @@ def test_vision_endpoint_fallback_to_awsh_agent(tmp_path: Path):
 
     def fake_open(req: urllib.request.Request, timeout: float = 15.0):
         calls.append((req.full_url, dict(req.header_items()), json.loads(req.data.decode("utf-8"))))
-        if ":8124" in req.full_url:
+        if ":10000" in req.full_url or ":8124" in req.full_url:
             return _Resp(422, {"error": "image_url not supported"})
         if ":8098" in req.full_url:
             raise urllib.error.URLError("connection refused")
@@ -100,12 +107,61 @@ def test_vision_endpoint_fallback_to_awsh_agent(tmp_path: Path):
     assert res["ok"] is True
     assert res["backend"] == cap.LOCAL_AGENT_URL
     assert "Detected Hyprland terminal error." in res["answer"]
-    assert len(calls) == 3
+    # Unconfigured fresh machine: local :10000 -> :10001/chat only (zero unsolicited mesh probes)
+    assert len(calls) == 2
+    assert calls[0][0] == "http://127.0.0.1:10000/v1/chat/completions"
     # Verify X-Aither-Local-Token & session_id on :10001/chat fallback
-    fb_url, fb_headers, fb_payload = calls[2]
+    fb_url, fb_headers, fb_payload = calls[1]
     assert fb_url.endswith(":10001/chat")
     assert fb_headers.get("X-aither-local-token") == "secret-test-token"
     assert fb_payload["session_id"] == "awnix-capture-vision"
+
+
+def test_vision_endpoints_try_configured_mesh_hosts_before_fallback(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AWNIX_SPARK_HOST", "198.51.100.10")
+    monkeypatch.setenv("AWNIX_5090_HOST", "198.51.100.11")
+
+    cap = _load("awnix_capture_vis_mesh_test", CAPTURE_BIN)
+    assert [u for u, _m in cap.VISION_ENDPOINTS] == [
+        "http://127.0.0.1:10000/v1/chat/completions",
+        "http://198.51.100.10:8124/v1/chat/completions",
+        "http://198.51.100.11:8098/v1/chat/completions",
+    ]
+    png = cap.encode_png_rgba(2, 2, bytes([0, 0, 0, 255] * 4), tmp_path / "vis_mesh.png")
+    seen_urls = []
+
+    class _Resp:
+        def __init__(self, status: int, data: dict):
+            self.status = status
+            self._raw = json.dumps(data).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._raw
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    def fake_open(req: urllib.request.Request, timeout: float = 15.0):
+        seen_urls.append(req.full_url)
+        if ":10000" in req.full_url or ":8124" in req.full_url:
+            return _Resp(422, {"error": "image_url not supported"})
+        if ":8098" in req.full_url:
+            raise urllib.error.URLError("connection refused")
+        return _Resp(200, {"response": "Mesh fallback succeeded."})
+
+    res = cap.ask_aither_vision(png, prompt="Check mesh", opener=fake_open)
+    assert res["ok"] is True
+    assert res["backend"] == cap.LOCAL_AGENT_URL
+    assert seen_urls == [
+        "http://127.0.0.1:10000/v1/chat/completions",
+        "http://198.51.100.10:8124/v1/chat/completions",
+        "http://198.51.100.11:8098/v1/chat/completions",
+        cap.LOCAL_AGENT_URL,
+    ]
 
 
 def test_screenshot_shim_and_record_audio_and_selftests():

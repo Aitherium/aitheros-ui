@@ -248,7 +248,7 @@ class Provisioner {
     const pw = String(password ?? "");
     if (pw.length < 8) throw new ProvisionError("the password needs at least 8 characters");
     if (/[\r\n]/.test(pw)) throw new ProvisionError("the password cannot contain a line break");
-    const r = await this.runner.run(["openssl", "passwd", "-6", "-stdin"], { input: `${pw}\n`, timeoutMs: 30_000 });
+    const r = await this.runner.run(["openssl", "passwd", "-6", "-stdin"], this._probeOpts({ input: `${pw}\n`, timeoutMs: 30_000 }));
     const hash = r.stdout.trim().split(/\r?\n/).pop() || "";
     if (r.code !== 0 || !HASH_RE.test(hash)) throw new ProvisionError("hashing the password inside awnix failed");
     return hash;

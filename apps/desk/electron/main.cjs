@@ -6344,7 +6344,7 @@ function runCommand(id, arg, { surface = "menu", slotId = null } = {}) {
     case "device.nearby": return void (nearbyDevices && nearbyDevices.open());
     case "local.install":
       if (resolveLocalInstallTarget(process.platform) === "setup.open") {
-        return void runCommand("setup.open", arg, meta);
+        return void runCommand("setup.open", arg, { surface, slotId });
       }
       return void (localStack && localStack.open());
     case "kvlend.toggle": {
@@ -8932,14 +8932,17 @@ function startPhoneLink() {
     // Mirror Phone Fairy cards to live sibling AitherMesh harness nodes configured via env or ~/.aither/mesh.json (excluding self)
     const knownMeshPeers = [];
     const envPeers = String(process.env.AITHER_MESH_PEERS || "").trim();
-    if (envPeers && !/^(off|none|0|false)$/i.test(envPeers)) {
+    if (/^(off|none|0|false)$/i.test(envPeers)) {
+      return [];
+    }
+    if (envPeers) {
       for (const p of envPeers.split(",").map((s) => s.trim()).filter(Boolean)) knownMeshPeers.push(p);
     } else {
       try {
         const meshCfg = JSON.parse(fs.readFileSync(path.join(require("node:os").homedir(), ".aither", "mesh.json"), "utf8"));
         const cfgPeers = [
           ...(Array.isArray(meshCfg?.primary_peers) ? meshCfg.primary_peers : []),
-          ...(Array.isArray(meshCfg?.nodes) ? meshCfg.nodes.map((n) => (typeof n === "string" ? n : (n?.host || n?.ip || ""))) : []),
+          ...(Array.isArray(meshCfg?.nodes) ? meshCfg.nodes.map((n) => (typeof n === "string" ? n : (n?.url || n?.host || n?.ip || ""))) : []),
         ].filter(Boolean);
         for (const p of cfgPeers) knownMeshPeers.push(String(p).trim());
       } catch { /* no mesh.json configured */ }

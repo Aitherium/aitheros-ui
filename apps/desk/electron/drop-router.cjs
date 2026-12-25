@@ -45,7 +45,7 @@ const https = require("node:https");
 
 const { callTool, parseMaybeJson } = require("./gateway-mcp.cjs");
 const { fleetDistro } = require("./fleet-distro.cjs");
-const { internalCaOptions } = require("./internal-ca.cjs");
+const { internalCaOptionsForHost } = require("./internal-ca.cjs");
 const customVoice = require("./custom-voice.cjs");
 
 // The one path bridge (see module docstring). Host side is a Windows path,
@@ -184,7 +184,7 @@ async function analyzeImageLocalBonsai(hostPath, prompt = IMAGE_PROMPT, opts = {
           "X-Caller-Priority": "0",
         },
         timeout: 22000,
-        ...(u.protocol === "https:" ? internalCaOptions() : {}),
+        ...(u.protocol === "https:" ? internalCaOptionsForHost(u.hostname) : {}),
       }, (res) => {
         let raw = "";
         res.setEncoding("utf8");
@@ -816,7 +816,7 @@ function attemptSynthesis(attempt, endpoint, body) {
         method: "POST",
         headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) },
         timeout: 90000,
-        ...(attempt.mod === https ? internalCaOptions() : {}),
+        ...(attempt.mod === https ? internalCaOptionsForHost(attempt.host) : {}),
       },
       (res) => {
         let text = "";

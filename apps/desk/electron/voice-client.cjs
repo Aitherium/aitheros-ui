@@ -22,7 +22,7 @@
  */
 
 const { callTool, parseMaybeJson } = require("./gateway-mcp.cjs");
-const { internalCaOptions } = require("./internal-ca.cjs");
+const { internalCaOptionsForHost } = require("./internal-ca.cjs");
 
 const _http = require("node:http");
 const _https = require("node:https");
@@ -90,7 +90,7 @@ function postBase64Stt(targetUrl, b64, format, {
       method: "POST",
       headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) },
       timeout: effectiveTimeout,
-      ...(isHttps ? internalCaOptions() : {}),
+      ...(isHttps ? internalCaOptionsForHost(u.hostname) : {}),
     };
     const req = mod.request(opts, (res) => {
       let t = ""; res.setEncoding("utf8");
@@ -297,7 +297,7 @@ function _awnixVoiceHttpOk(urlStr, isHttps, timeoutMs = 1500) {
       const opts = {
         hostname: u.hostname, port: Number(u.port) || (isHttps ? 443 : 80),
         path: u.pathname + u.search, method: "GET", timeout: timeoutMs,
-        ...(isHttps ? internalCaOptions() : {}),
+        ...(isHttps ? internalCaOptionsForHost(u.hostname) : {}),
       };
       req = mod.request(opts, (res) => { res.resume(); resolve(Number(res.statusCode) >= 200 && Number(res.statusCode) < 400); });
       req.on("timeout", () => { try { req.destroy(); } catch { /* ignore */ } resolve(false); });

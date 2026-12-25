@@ -267,7 +267,10 @@ def test_humanize_option_label_and_verbal_yes_approval():
         assert opt["key"] == "ship", f"expected recommended option for {phrase!r}, got {opt}"
 
 
-def test_synthesize_chatterbox_tries_mesh_before_10004():
+def test_synthesize_chatterbox_tries_mesh_before_10004(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AWNIX_5090_HOST", "100.64.0.2")
+    monkeypatch.delenv("AWNIX_SPARK_HOST", raising=False)
     mod = _load_fairy_module()
     tried = []
 
@@ -283,6 +286,22 @@ def test_synthesize_chatterbox_tries_mesh_before_10004():
 
     assert wav is not None and wav.startswith(b"RIFF")
     assert tried == [mod.CLONER_URL, "https://100.64.0.2:8768", "http://100.64.0.2:8768"]
+
+
+def test_mesh_cloner_urls_empty_on_unconfigured_machine(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for var in (
+        "AWNIX_5090_HOST",
+        "AWNIX_SPARK_HOST",
+        "AWNIX_MESH_PEERS",
+        "AITHER_MESH_PEERS",
+        "AWNIX_AWZEAL_URL",
+        "AITHER_AWZEAL_AUDIO_URL",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    mod = _load_fairy_module()
+    assert mod.MESH_CLONER_URLS == ()
+    assert mod.AWZEAL_TTS_URL == ""
 
 
 def test_start_of_utterance_wake_and_anti_eavesdrop_gates():

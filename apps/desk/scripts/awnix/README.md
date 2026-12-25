@@ -2,7 +2,7 @@
 
 The fleet host `awnix` (WSL2, systemd PID 1) has WSLg: a Linux GUI window becomes a
 native Windows window with its own taskbar button. These files run the desk FROM the
-fleet host and keep the Windows-native desk (`D:\desk`) as the primary until you switch.
+fleet host and keep the Windows-native desk as the primary until you switch.
 
 | file | what it is |
 |---|---|
@@ -17,8 +17,8 @@ fleet host and keep the Windows-native desk (`D:\desk`) as the primary until you
 | `aitherdesktop-awnix.sh` | AitherDesktop (PyQt6) in a python3.11 venv at `/opt/aitheros/aitherdesktop`; `--install`, `--smoke`, run |
 
 ```sh
-wsl -d awnix -u root sh /mnt/c/AitherOS-Fresh/.DEPLOYMENT/awdesk/scripts/awnix/install-awdesk-awnix.sh --brain
-pwsh -File .DEPLOYMENT/awdesk/scripts/awnix/Install-AwdeskAwnixShortcut.ps1
+wsl -d awnix -u root sh <aitheros-ui-path>/apps/desk/scripts/awnix/install-awdesk-awnix.sh --brain
+pwsh -File apps/desk/scripts/awnix/Install-AwdeskAwnixShortcut.ps1
 ```
 
 ## Measured 2026-09-27
@@ -38,7 +38,7 @@ pwsh -File .DEPLOYMENT/awdesk/scripts/awnix/Install-AwdeskAwnixShortcut.ps1
   always-on-top. Global hotkeys (`Win+A`) never reach a Linux client.
 
 **Chosen split (the fleet brain):** the Living Desktop overlay, the avatar and the
-decision cards stay on the Windows-native desk (`D:\desk`, bridge 47931). The fleet
+decision cards stay on the Windows-native desk (bridge 47931). The fleet
 brain moves to awnix. The Windows desk's `FleetControl` sends every fleet verb
 (`GET /fleet/status`, `POST /fleet/<verb>` with the harness bearer) to
 `http://127.0.0.1:48931` first, and the verdict comes back tagged `via: "brain"`. The
@@ -76,4 +76,4 @@ Measured 2026-09-27:
    (`--upstream http://127.0.0.1:47931/mcp`) then reaches awnix through localhost
    forwarding without any change.
 
-To switch back, run `systemctl disable --now aither-awdesk` and start `D:\desk\desk-start.cmd`.
+To switch back, run `systemctl disable --now aither-awdesk` and start the Windows-native desk (`desk-start.cmd` from your Windows Desk install).

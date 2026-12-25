@@ -237,3 +237,12 @@ test("UI-03: local-stack window wires openSetup IPC and local-stack.html enables
   assert.match(html, /window\.localStack\.openSetup\(\)/);
   assert.doesNotMatch(html, /\$\("go"\)\.disabled = true;\s*\$\("status"\)\.textContent = "On Windows/);
 });
+
+test("UI-03: main.cjs case local.install passes { surface, slotId } and never references undefined meta", () => {
+  const mainSrc = fs.readFileSync(path.join(__dirname, "main.cjs"), "utf8");
+  const m = /case\s+"local\.install":([\s\S]*?)case\s+"kvlend\.toggle":/.exec(mainSrc);
+  assert.ok(m, 'could not locate case "local.install" in main.cjs');
+  const block = m[1];
+  assert.match(block, /runCommand\("setup\.open",\s*arg,\s*\{\s*surface,\s*slotId\s*\}\)/);
+  assert.doesNotMatch(block, /\bmeta\b/, 'case "local.install" must not reference undefined `meta`');
+});

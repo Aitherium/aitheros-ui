@@ -110,10 +110,19 @@ function tryGhReleaseMeta({ repo = REPO, tag = "", runGh = sh } = {}) {
     }
     const listRaw = runGh("gh", ["release", "list", "-R", repo, "--limit", "30", "--json", "tagName,isDraft,publishedAt"]);
     const candidates = JSON.parse(listRaw);
-    const chosen = selectDeskRelease(candidates);
-    if (!chosen) return null;
-    const raw = runGh("gh", ["release", "view", chosen.tag, "-R", repo, "--json", "tagName,publishedAt,isDraft,assets"]);
-    return normalizeRelease(JSON.parse(raw));
+    const deskReleases = (Array.isArray(candidates) ? candidates : [])
+      .map(normalizeRelease)
+      .filter((r) => r && r.tag && !r.draft && r.tag.startsWith(TAG_PREFIX));
+    for (const candidate of deskReleases) {
+      try {
+        const raw = runGh("gh", ["release", "view", candidate.tag, "-R", repo, "--json", "tagName,publishedAt,isDraft,assets"]);
+        const viewed = normalizeRelease(JSON.parse(raw));
+        if (viewed && findInstallerAsset(viewed)) return viewed;
+      } catch {
+        // try next desk-v* release
+      }
+    }
+    return null;
   } catch {
     return null;
   }

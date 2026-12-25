@@ -66,4 +66,65 @@ function internalCaOptions(env = process.env, home = os.homedir()) {
   return ca ? { ca } : {};
 }
 
-module.exports = { candidates, internalCaBuffer, internalCaOptions };
+/**
+ * True when `hostname` is an in-fleet, loopback, private LAN, or AitherMesh/Tailscale
+ * CGNAT host where the internal AitherNet CA applies. Public hostnames (e.g.
+ * `relay.aitherium.com`, `api.github.com`) return false so Node.js verifies them
+ * against the system/Mozilla root CAs instead of replacing the trust store with
+ * ONLY the internal CA.
+ */
+function isInFleetHost(hostname) {
+  const host = String(hostname || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host) return false;
+  if (host === "localhost" || host.endsWith(".localhost") || host === "::1") return true;
+  if (/^aitheros-/i.test(host)) return true;
+  if (host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".lan")) return true;
+  // IPv6: only loopback (handled above), link-local (fe80::/10), or ULA (fc00::/7)
+  if (host.includes(":")) {
+    return /^fe[89ab][0-9a-f]:/i.test(host) || /^f[cd][0-9a-f]{2}:/i.test(host);
+  }
+  // Single-label hostnames (no dot, e.g. container/service names on the fleet network)
+  if (!host.includes(".")) return true;
+  // IPv4: loopback (127.0.0.0/8), RFC 1918 private, RFC 6598 CGNAT / Tailscale (100.64.0.0/10)
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (m) {
+    const a = Number(m[1]);
+    const b = Number(m[2]);
+    const c = Number(m[3]);
+    const d = Number(m[4]);
+    if (a <= 255 && b <= 255 && c <= 255 && d <= 255) {
+      if (a === 127) return true;
+      if (a === 10) return true;
+      if (a === 192 && b === 168) return true;
+      if (a === 172 && b >= 16 && b <= 31) return true;
+      if (a === 100 && b >= 64 && b <= 127) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Host-scoped `{ ca }` for https.request options: returns `{ ca }` only for
+ * in-fleet/loopback/mesh hosts, and `{}` for public HTTPS hosts so Mozilla/system
+ * root CAs remain intact.
+ */
+function internalCaOptionsForHost(hostname, envOrOpts = process.env, home = os.homedir()) {
+  if (!isInFleetHost(hostname)) return {};
+  if (
+    envOrOpts
+    && envOrOpts !== process.env
+    && typeof envOrOpts === "object"
+    && (Object.prototype.hasOwnProperty.call(envOrOpts, "env") || Object.prototype.hasOwnProperty.call(envOrOpts, "home"))
+  ) {
+    return internalCaOptions(envOrOpts.env ?? process.env, envOrOpts.home ?? os.homedir());
+  }
+  return internalCaOptions(envOrOpts, home);
+}
+
+module.exports = {
+  candidates,
+  internalCaBuffer,
+  internalCaOptions,
+  isInFleetHost,
+  internalCaOptionsForHost,
+};

@@ -145,8 +145,8 @@ class SetupWizard extends EventEmitter {
   async preflight() {
     if (this.prov.runner && this.prov.runner.kind === "wsl" && typeof this.prov.runner.host === "function") {
       const list = await this.prov.runner.host(["--list", "--quiet"], { timeoutMs: 20_000 });
-      const cleanOut = String(list.stdout || "").replace(/\0/g, "");
-      const cleanErr = String(list.stderr || "").replace(/\0/g, "");
+      const cleanOut = String(list.stdout || "").replace(/[\0\uFEFF\uFFFD]/g, "");
+      const cleanErr = String(list.stderr || "").replace(/[\0\uFEFF\uFFFD]/g, "");
       const combined = `${cleanErr}\n${cleanOut}`;
       const distros = cleanOut.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
       const noDistrosMsg = /no installed distributions/i.test(combined);

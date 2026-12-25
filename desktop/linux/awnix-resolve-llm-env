@@ -7,12 +7,17 @@ OUT="${AWNIX_LLM_ENV_OUT:-$HOME/.aither/awsh-llm-resolved.env}"
 mkdir -p "$(dirname "$OUT")"
 
 LOCAL_PROBE_BASE="${AWNIX_LOCAL_LLM_PROBE_URL:-http://127.0.0.1:10000}"
+_caller_spark_host="${AWNIX_SPARK_HOST:-}"
+_caller_5090_host="${AWNIX_5090_HOST:-}"
 if [ -f "$HOME/.config/awnix/mesh.env" ]; then
   # shellcheck disable=SC1091
   . "$HOME/.config/awnix/mesh.env" 2>/dev/null || true
 fi
-if [ -z "${AWNIX_SPARK_HOST:-}" ] && [ -z "${AWNIX_5090_HOST:-}" ] && [ -f "$HOME/.aither/mesh.json" ]; then
-  _mesh_hosts="$(python3 - "$HOME/.aither/mesh.json" << 'PY' 2>/dev/null || true
+[ -n "$_caller_spark_host" ] && AWNIX_SPARK_HOST="$_caller_spark_host"
+[ -n "$_caller_5090_host" ] && AWNIX_5090_HOST="$_caller_5090_host"
+if [ -z "${AWNIX_SPARK_HOST:-}" ] || [ -z "${AWNIX_5090_HOST:-}" ]; then
+  if [ -f "$HOME/.aither/mesh.json" ]; then
+    _mesh_hosts="$(python3 - "$HOME/.aither/mesh.json" << 'PY' 2>/dev/null || true
 import json, sys
 try:
     d = json.loads(open(sys.argv[1], encoding="utf-8").read())
@@ -21,10 +26,11 @@ except Exception:
     pass
 PY
 )"
-  [ -n "$_mesh_hosts" ] && {
-    AWNIX_SPARK_HOST="${AWNIX_SPARK_HOST:-$(printf '%s' "$_mesh_hosts" | cut -d'|' -f1)}"
-    AWNIX_5090_HOST="${AWNIX_5090_HOST:-$(printf '%s' "$_mesh_hosts" | cut -d'|' -f2)}"
-  }
+    [ -n "$_mesh_hosts" ] && {
+      AWNIX_SPARK_HOST="${AWNIX_SPARK_HOST:-$(printf '%s' "$_mesh_hosts" | cut -d'|' -f1)}"
+      AWNIX_5090_HOST="${AWNIX_5090_HOST:-$(printf '%s' "$_mesh_hosts" | cut -d'|' -f2)}"
+    }
+  fi
 fi
 SPARK_PROBE_BASE="${AWNIX_SPARK_PROBE_URL:-${AWNIX_SPARK_HOST:+http://${AWNIX_SPARK_HOST}:8124}}"
 HOST5090_PROBE_BASE="${AWNIX_5090_PROBE_URL:-${AWNIX_5090_HOST:+http://${AWNIX_5090_HOST}:8126}}"
@@ -202,7 +208,7 @@ AWVISION_MODEL=${LLM_MODEL}"
 elif [ -n "${REMOTE_SPARK_MODEL:-}" ]; then
   VISION_LINES="AWVISION_URL=${SPARK_PROBE_BASE}
 AWVISION_MODEL=${REMOTE_SPARK_MODEL}"
-elif VIS_SPARK_MODEL="$(probe_remote_model "$SPARK_PROBE_BASE")" && [ -n "$VIS_SPARK_MODEL" ]; then
+elif [ -n "$SPARK_PROBE_BASE" ] && VIS_SPARK_MODEL="$(probe_remote_model "$SPARK_PROBE_BASE")" && [ -n "$VIS_SPARK_MODEL" ]; then
   VISION_LINES="AWVISION_URL=${SPARK_PROBE_BASE}
 AWVISION_MODEL=${VIS_SPARK_MODEL}"
 fi

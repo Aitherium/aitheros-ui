@@ -17,7 +17,7 @@
 const { execFile } = require("node:child_process");
 const http = require("node:http");
 const https = require("node:https");
-const { internalCaOptions } = require("./internal-ca.cjs");
+const { internalCaOptionsForHost } = require("./internal-ca.cjs");
 
 const LEXICON_FIXES = [
   [/\b(?:ausil|auzel|aw\s*zeal|a\s*zeal|ozil|osel)\b/gi, "awzeal"],
@@ -330,7 +330,7 @@ async function transcribeWavBufferWithStatus(wavBuf, {
               "Content-Type": `multipart/form-data; boundary=${boundary}`,
               "Content-Length": payload.length,
             },
-            ...(isHttps ? internalCaOptions() : {}),
+            ...(isHttps ? internalCaOptionsForHost(u.hostname) : {}),
           };
           const req = mod.request(opts, (res) => {
             let out = "";
@@ -365,7 +365,7 @@ async function transcribeWavBufferWithStatus(wavBuf, {
           port: 8084,
           path: "/voice/transcribe/base64",
           method: "POST",
-          ...internalCaOptions(),
+          ...internalCaOptionsForHost("127.0.0.1"),
           timeout: Math.max(Number(timeoutMs) || 0, 50000),
           headers: { "Content-Type": "application/json", "Content-Length": body.length },
         }, (res) => {

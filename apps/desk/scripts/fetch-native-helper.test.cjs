@@ -104,3 +104,76 @@ test("UI-05: main refuses when helper source is newer than selected release", as
   });
   assert.equal(code, 1);
 });
+
+test("UI-05: fetchReleaseMeta via gh skips desk-v* releases lacking windows-x64-setup.exe and picks first matching release", async () => {
+  const viewedTags = [];
+  const fakeGh = (_cmd, args) => {
+    if (args[0] === "release" && args[1] === "list") {
+      return JSON.stringify([
+        { tagName: "desk-v0.2.0", isDraft: true, publishedAt: "2026-12-24T00:00:00Z" },
+        { tagName: "shell-v1.2.0", isDraft: false, publishedAt: "2026-12-23T00:00:00Z" },
+        { tagName: "desk-v0.1.56", isDraft: false, publishedAt: "2026-12-22T00:00:00Z" },
+        { tagName: "desk-v0.1.55", isDraft: false, publishedAt: "2026-12-21T00:00:00Z" },
+      ]);
+    }
+    if (args[0] === "release" && args[1] === "view") {
+      const tag = args[2];
+      viewedTags.push(tag);
+      if (tag === "desk-v0.1.56") {
+        return JSON.stringify({
+          tagName: "desk-v0.1.56",
+          isDraft: false,
+          publishedAt: "2026-12-22T00:00:00Z",
+          assets: [{ name: "AitherOS-0.1.56-linux-x86_64.AppImage", url: "https://example.invalid/linux" }],
+        });
+      }
+      if (tag === "desk-v0.1.55") {
+        return JSON.stringify({
+          tagName: "desk-v0.1.55",
+          isDraft: false,
+          publishedAt: "2026-12-21T00:00:00Z",
+          assets: [{ name: "AitherOS-0.1.55-windows-x64-setup.exe", url: "https://example.invalid/win.exe" }],
+        });
+      }
+    }
+    throw new Error(`unexpected gh args: ${args.join(" ")}`);
+  };
+  const res = await helper.fetchReleaseMeta({
+    runGh: fakeGh,
+    fetchImpl: async () => { throw new Error("should not hit REST when gh finds installer"); },
+    env: {},
+  });
+  assert.equal(res.via, "gh");
+  assert.equal(res.release.tag, "desk-v0.1.55");
+  assert.deepEqual(viewedTags, ["desk-v0.1.56", "desk-v0.1.55"]);
+});
+
+test("UI-05: fetchReleaseMeta falls back to REST when no gh-viewed desk-v* release has a Windows installer", async () => {
+  const fakeGh = (_cmd, args) => {
+    if (args[1] === "list") {
+      return JSON.stringify([{ tagName: "desk-v0.1.56", isDraft: false, publishedAt: "2026-12-22T00:00:00Z" }]);
+    }
+    return JSON.stringify({
+      tagName: "desk-v0.1.56",
+      isDraft: false,
+      publishedAt: "2026-12-22T00:00:00Z",
+      assets: [{ name: "SHA256SUMS.txt", url: "https://example.invalid/sums" }],
+    });
+  };
+  const res = await helper.fetchReleaseMeta({
+    runGh: fakeGh,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => [{
+        tag_name: "desk-v0.1.54",
+        draft: false,
+        published_at: "2026-12-20T00:00:00Z",
+        assets: [{ name: "AitherOS-0.1.54-windows-x64-setup.exe", browser_download_url: "https://example.invalid/win.exe" }],
+      }],
+    }),
+    env: {},
+  });
+  assert.equal(res.via, "rest");
+  assert.equal(res.release.tag, "desk-v0.1.54");
+});

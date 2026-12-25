@@ -641,6 +641,8 @@ test("UI-04: LocalRunner avoids pkexec for read-only preflight probes and Linux 
         child.stdout.write(JSON.stringify({ configured: false, caps: ["seed", "progress_json", "probe", "sudo_mode", "login_password"] }) + "\n");
       } else if (exe === "aither-setup" && args[0] === "--probe") {
         child.stdout.write(JSON.stringify({ configured: false, suggestion: { mode: "create" } }) + "\n");
+      } else if (exe === "openssl" && args[0] === "passwd") {
+        child.stdout.write("$6$testsalt$HASHEDPW\n");
       }
       child.stdout.end();
       child.stderr.end();
@@ -655,7 +657,9 @@ test("UI-04: LocalRunner avoids pkexec for read-only preflight probes and Linux 
   assert.equal(st.ok, true);
   const pr = await prov.probe();
   assert.equal(pr.configured, false);
-  assert.equal(seenExes.some((c) => c.exe === "pkexec"), false, "read-only preflight probes must never invoke pkexec");
+  const hashed = await prov.hashPassword("correct horse battery");
+  assert.equal(hashed, "$6$testsalt$HASHEDPW");
+  assert.equal(seenExes.some((c) => c.exe === "pkexec"), false, "read-only preflight probes and hashPassword must never invoke pkexec");
 
   const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8"));
   assert.ok(pkg.build.linux.extraResources.some((r) => r.to === "aither-setup/aither-setup.py"));

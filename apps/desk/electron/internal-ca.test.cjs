@@ -6,7 +6,13 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
-const { candidates, internalCaBuffer, internalCaOptions } = require("./internal-ca.cjs");
+const {
+  candidates,
+  internalCaBuffer,
+  internalCaOptions,
+  isInFleetHost,
+  internalCaOptionsForHost,
+} = require("./internal-ca.cjs");
 
 test("the monorepo layout is tried BEFORE the flattened one, and no literal drive path is in the list", () => {
   const list = candidates({ AITHEROS_ROOT: path.join("X", "root") }, path.join("X", "home"));
@@ -114,6 +120,60 @@ test("UI-08: real HTTPS server with self-signed cert fails closed without CA and
       assert.equal(ok.body, "ok");
     } finally {
       await new Promise((r) => server.close(r));
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("UI-08: internalCaOptionsForHost scopes internal CA strictly to in-fleet/loopback/mesh hosts", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "desk-ca-host-"));
+  try {
+    const caPath = path.join(dir, "ca.pem");
+    fs.writeFileSync(caPath, "INTERNAL-CA-PEM");
+    const env = { DESK_INTERNAL_CA: caPath };
+
+    // Public hosts MUST NOT receive { ca } (otherwise Node replaces Mozilla root CAs)
+    for (const pub of [
+      "relay.aitherium.com",
+      "api.github.com",
+      "example.com",
+      "1.1.1.1",
+      "100.63.255.254",
+      "100.128.0.1",
+      "172.32.0.1",
+      "2606:4700::1",
+    ]) {
+      assert.equal(isInFleetHost(pub), false, `expected public host ${pub}`);
+      assert.deepEqual(internalCaOptionsForHost(pub, env, dir), {}, `must return {} for ${pub}`);
+      assert.deepEqual(internalCaOptionsForHost(pub, { env, home: dir }), {}, `opts form must return {} for ${pub}`);
+    }
+
+    // In-fleet / loopback / RFC 1918 / RFC 6598 CGNAT hosts MUST receive { ca }
+    for (const fleet of [
+      "127.0.0.1",
+      "localhost",
+      "sub.localhost",
+      "::1",
+      "[::1]",
+      "aitheros-mcp",
+      "aitheros-gateway.fleet",
+      "spark",
+      "node.local",
+      "service.internal",
+      "host.lan",
+      "100.64.0.2",
+      "100.127.255.254",
+      "10.0.0.5",
+      "172.16.0.5",
+      "192.168.1.5",
+    ]) {
+      assert.equal(isInFleetHost(fleet), true, `expected in-fleet host ${fleet}`);
+      const got = internalCaOptionsForHost(fleet, env, dir);
+      assert.ok(Buffer.isBuffer(got.ca), `expected { ca } Buffer for ${fleet}`);
+      assert.equal(got.ca.toString(), "INTERNAL-CA-PEM");
+      const gotOpts = internalCaOptionsForHost(fleet, { env, home: dir });
+      assert.equal(gotOpts.ca.toString(), "INTERNAL-CA-PEM");
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
