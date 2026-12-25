@@ -181,3 +181,63 @@ def test_awnix_remote_assist_writes_and_clears_support_state_file(tmp_path: Path
     rem.revoke_assist()
     raw_after = json.loads(sf.read_text(encoding="utf-8"))
     assert raw_after["active"] is False
+
+
+def test_awnix_remote_forces_xwayland_and_absolute_mouse_before_stream(monkeypatch):
+    rem = _load("awnix_remote_xwayland_mod", "awnix-remote")
+    monkeypatch.setattr(rem.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(rem, "_flatpak_installed", lambda app_id: app_id == "com.moonlight_stream.Moonlight")
+    monkeypatch.setattr(rem.Path, "is_file", lambda _self: False)
+
+    cmd = rem.detect_moonlight_cmd()
+    assert cmd == [
+        "flatpak",
+        "run",
+        "--nosocket=wayland",
+        "--socket=x11",
+        "--env=SDL_VIDEODRIVER=x11",
+        "--env=QT_QPA_PLATFORM=xcb",
+        "com.moonlight_stream.Moonlight",
+    ]
+
+    launched: list[tuple[list[str], dict | None]] = []
+
+    def fake_launch(argv, *, extra_env=None):
+        launched.append((list(argv), dict(extra_env) if extra_env else None))
+        return True
+
+    class _FakeRun:
+        returncode = 0
+        stdout = "Desktop\nSteam Big Picture\n"
+
+    monkeypatch.setattr(rem, "_resolve_sunshine_target", lambda host="": "100.64.0.8")
+    monkeypatch.setattr(rem, "_launch_detached", fake_launch)
+    monkeypatch.setattr(rem.subprocess, "run", lambda *a, **kw: _FakeRun())
+
+    rc = rem.cli_connect("100.64.0.8")
+    assert rc == 0
+    assert len(launched) == 1
+    argv, extra_env = launched[0]
+    assert "--absolute-mouse" in argv
+    assert argv.index("--absolute-mouse") < argv.index("stream")
+    assert argv[-3:] == ["stream", "100.64.0.8", "Desktop"]
+    assert extra_env == {"SDL_VIDEODRIVER": "x11", "QT_QPA_PLATFORM": "xcb"}
+
+
+def test_awbeam_hypr_rule_and_stage_exempt_match_xwayland_moonlight_class():
+    conf = (LINUX_DIR / "hypr-conf.d" / "85-awbeam.conf").read_text(encoding="utf-8")
+    assert "[Mm]oonlight" in conf
+    assert "windowrulev2 = tile," in conf
+    assert "windowrulev2 = fullscreen," not in conf
+
+    stage_text = (LINUX_DIR / "awnix-stage").read_text(encoding="utf-8")
+    assert '"Moonlight"' in stage_text
+
+    hb = _load("awnix_hotbar_migrate_mod", "awnix-mmo-hotbar")
+    s1 = {"label": "awbeam", "cmd": "/usr/local/bin/legacy mesh stream connect", "match": "moonlight"}
+    s2 = {"label": "awcast", "cmd": "/usr/local/bin/legacy mesh stream connect --webui", "match": "sunshine"}
+    assert hb._normalize_slot_cmd(s1) is True
+    assert s1["cmd"] == "~/.local/bin/awnix-remote connect"
+    assert hb._normalize_slot_cmd(s2) is True
+    assert s2["cmd"] == "~/.local/bin/awnix-remote connect --webui"
+

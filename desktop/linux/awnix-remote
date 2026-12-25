@@ -1250,8 +1250,26 @@ def _resolve_local_bin(name: str) -> str:
     return found or name
 
 
+MOONLIGHT_FLATPAK_ID = "com.moonlight_stream.Moonlight"
+MOONLIGHT_XWAYLAND_ENV: Dict[str, str] = {
+    "SDL_VIDEODRIVER": "x11",
+    "QT_QPA_PLATFORM": "xcb",
+}
+MOONLIGHT_FLATPAK_XWAYLAND_ARGS: Tuple[str, ...] = (
+    "--nosocket=wayland",
+    "--socket=x11",
+    "--env=SDL_VIDEODRIVER=x11",
+    "--env=QT_QPA_PLATFORM=xcb",
+)
+
+
 def detect_moonlight_cmd() -> Optional[List[str]]:
-    """Return executable argv for native awbeam / Moonlight Qt / Flatpak Moonlight."""
+    """Return executable argv for native awbeam / Moonlight Qt / Flatpak Moonlight.
+
+    Under Hyprland fractional scaling (e.g. 1.33x), SDL's native Wayland backend clips
+    --absolute-mouse pointers to a 1/scale sub-box. Force XWayland (1:1 zero-scale) so
+    remote desktop cursors reach every corner cleanly.
+    """
     awbeam = Path.home() / ".local" / "bin" / "awbeam"
     if awbeam.is_file() and os.access(awbeam, os.X_OK):
         return [str(awbeam)]
@@ -1259,8 +1277,8 @@ def detect_moonlight_cmd() -> Optional[List[str]]:
         hit = shutil.which(name)
         if hit:
             return [hit]
-    if _flatpak_installed("com.moonlight_stream.Moonlight"):
-        return ["flatpak", "run", "com.moonlight_stream.Moonlight"]
+    if _flatpak_installed(MOONLIGHT_FLATPAK_ID):
+        return ["flatpak", "run", *MOONLIGHT_FLATPAK_XWAYLAND_ARGS, MOONLIGHT_FLATPAK_ID]
     return None
 
 
@@ -1544,11 +1562,14 @@ def _probe_tcp_port(host: str, port: int, timeout: float = 0.6) -> bool:
         sock.close()
 
 
-def _launch_detached(argv: Sequence[str]) -> bool:
+def _launch_detached(argv: Sequence[str], *, extra_env: Optional[Dict[str, str]] = None) -> bool:
     try:
+        env = _hypr_env()
+        if extra_env:
+            env.update(extra_env)
         subprocess.Popen(
             list(argv),
-            env=_hypr_env(),
+            env=env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
@@ -1654,22 +1675,24 @@ def cli_connect(host: str = "", *, app: str = "Desktop", webui: bool = False, gu
         return 1
 
     if gui:
-        _launch_detached(ml)
+        _launch_detached(ml, extra_env=MOONLIGHT_XWAYLAND_ENV)
         print(f"Launched {' '.join(ml)}")
         return 0
 
     ip = _resolve_sunshine_target(host)
     if not ip:
-        _launch_detached(ml)
+        _launch_detached(ml, extra_env=MOONLIGHT_XWAYLAND_ENV)
         print(f"No live Sunshine host auto-detected — launched {' '.join(ml)}")
         return 0
 
     # Check whether already paired and resolve app name cleanly
     chosen_app = str(app or "Desktop").strip() or "Desktop"
     try:
+        list_env = _hypr_env()
+        list_env.update(MOONLIGHT_XWAYLAND_ENV)
         r = subprocess.run(
             [*ml, "list", ip],
-            env=_hypr_env(),
+            env=list_env,
             capture_output=True,
             text=True,
             timeout=5.0,
@@ -1679,14 +1702,15 @@ def cli_connect(host: str = "", *, app: str = "Desktop", webui: bool = False, gu
         if r.returncode == 0 and apps:
             if chosen_app not in apps:
                 chosen_app = next((a for a in apps if "desktop" in a.lower()), apps[0])
-            _launch_detached([*ml, "stream", ip, chosen_app])
+            # Moonlight CLI requires stream options (--absolute-mouse) BEFORE the `stream` subcommand.
+            _launch_detached([*ml, "--absolute-mouse", "stream", ip, chosen_app], extra_env=MOONLIGHT_XWAYLAND_ENV)
             print(f"Streaming {ip} ({chosen_app}) via {ml[0]}")
             return 0
     except Exception:
         pass
 
     # Unpaired or unreachable via CLI list: open GUI directly so user always sees an immediate window
-    _launch_detached(ml)
+    _launch_detached(ml, extra_env=MOONLIGHT_XWAYLAND_ENV)
     _notify("Remote Desktop", f"Opened Moonlight/awbeam — click {ip} to pair or stream.")
     print(f"Opened {ml[0]} GUI for {ip}")
     return 0
@@ -1699,16 +1723,18 @@ def cli_pair(host: str = "") -> int:
         print("Moonlight / awbeam client not installed", file=sys.stderr)
         return 1
     if not ip:
-        _launch_detached(ml)
+        _launch_detached(ml, extra_env=MOONLIGHT_XWAYLAND_ENV)
         print("No live Sunshine host found — opened Moonlight/awbeam GUI")
         return 0
 
     pin_url = f"https://{ip}:47990/pin"
     _open_url_window(pin_url, "sunshine-pin")
     try:
+        pair_env = _hypr_env()
+        pair_env.update(MOONLIGHT_XWAYLAND_ENV)
         proc = subprocess.Popen(
             [*ml, "pair", ip],
-            env=_hypr_env(),
+            env=pair_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,

@@ -482,6 +482,142 @@ MEDIA_VIEWER_MIME_TYPES: Tuple[str, ...] = (
     "video/x-matroska",
 )
 
+MOONLIGHT_FLATPAK_ID = "com.moonlight_stream.Moonlight"
+MOONLIGHT_XWAYLAND_ENV: Tuple[Tuple[str, str], ...] = (
+    ("SDL_VIDEODRIVER", "x11"),
+    ("QT_QPA_PLATFORM", "xcb"),
+)
+
+
+def _is_moonlight_flatpak_installed(home: Path) -> bool:
+    if (home / ".local" / "share" / "flatpak" / "app" / MOONLIGHT_FLATPAK_ID).is_dir():
+        return True
+    if home.resolve() == Path.home().resolve() and (Path("/var/lib/flatpak/app") / MOONLIGHT_FLATPAK_ID).is_dir():
+        return True
+    return False
+
+
+def sync_moonlight_xwayland_override(
+    home: Path,
+    *,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """Idempotently enforce XWayland for Flatpak Moonlight so Hyprland fractional scaling never clips cursors.
+
+    Under Hyprland fractional scaling (e.g. 1.33x), SDL2/3 native Wayland clips absolute pointers to a
+    1/scale invisible box. Writing the standard Flatpak user override (`sockets=!wayland;x11;` plus
+    `SDL_VIDEODRIVER=x11` and `QT_QPA_PLATFORM=xcb`) fixes every launch entry point (.desktop, palette,
+    hotbar, Control Center, and CLI) while preserving any existing user overrides.
+    """
+    override_path = home / ".local" / "share" / "flatpak" / "overrides" / MOONLIGHT_FLATPAK_ID
+    if not _is_moonlight_flatpak_installed(home):
+        return {
+            "status": "skipped_not_installed",
+            "changed": False,
+            "app_id": MOONLIGHT_FLATPAK_ID,
+            "override_path": str(override_path),
+        }
+
+    existing_text = ""
+    if override_path.is_file():
+        try:
+            existing_text = override_path.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+        except OSError:
+            existing_text = ""
+
+    # Parse into ordered (section_name, list[(key, raw_line)]) while preserving comments/unknown sections.
+    sections: List[Tuple[str, List[str]]] = []
+    cur_sec = ""
+    cur_lines: List[str] = []
+    for raw in existing_text.splitlines():
+        stripped = raw.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if cur_sec or cur_lines:
+                sections.append((cur_sec, cur_lines))
+            cur_sec = stripped[1:-1].strip()
+            cur_lines = []
+        else:
+            cur_lines.append(raw)
+    if cur_sec or cur_lines:
+        sections.append((cur_sec, cur_lines))
+
+    def _find_or_add_section(name: str) -> List[str]:
+        for sec_name, sec_lines in sections:
+            if sec_name == name:
+                return sec_lines
+        new_lines: List[str] = []
+        sections.append((name, new_lines))
+        return new_lines
+
+    changed = False
+
+    # 1. [Context] sockets=!wayland;x11; (preserve other sockets, drop bare `wayland`)
+    ctx_lines = _find_or_add_section("Context")
+    saw_sockets = False
+    for idx, line in enumerate(ctx_lines):
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        if k.strip() == "sockets":
+            saw_sockets = True
+            tokens = [t.strip() for t in v.split(";") if t.strip() and t.strip() != "wayland"]
+            if "!wayland" not in tokens:
+                tokens.append("!wayland")
+            if "x11" not in tokens:
+                tokens.append("x11")
+            want_line = "sockets=" + ";".join(tokens) + ";"
+            if line.strip() != want_line:
+                ctx_lines[idx] = want_line
+                changed = True
+            break
+    if not saw_sockets:
+        ctx_lines.append("sockets=!wayland;x11;")
+        changed = True
+
+    # 2. [Environment] SDL_VIDEODRIVER=x11 & QT_QPA_PLATFORM=xcb
+    env_lines = _find_or_add_section("Environment")
+    for env_k, env_v in MOONLIGHT_XWAYLAND_ENV:
+        found = False
+        want_line = f"{env_k}={env_v}"
+        for idx, line in enumerate(env_lines):
+            s = line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            k, _ = s.split("=", 1)
+            if k.strip() == env_k:
+                found = True
+                if line.strip() != want_line:
+                    env_lines[idx] = want_line
+                    changed = True
+                break
+        if not found:
+            env_lines.append(want_line)
+            changed = True
+
+    out_chunks: List[str] = []
+    for sec_name, sec_lines in sections:
+        cleaned = [ln for ln in sec_lines if ln.strip() != ""]
+        if sec_name:
+            out_chunks.append(f"[{sec_name}]\n" + "\n".join(cleaned))
+        elif cleaned:
+            out_chunks.append("\n".join(cleaned))
+    new_text = "\n\n".join(out_chunks) + "\n"
+
+    if changed and not dry_run:
+        override_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = override_path.parent / f".{override_path.name}.tmp.{os.getpid()}"
+        tmp.write_bytes(new_text.encode("utf-8"))
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, override_path)
+
+    return {
+        "status": ("would_update" if dry_run else "updated") if changed else "up_to_date",
+        "changed": changed,
+        "app_id": MOONLIGHT_FLATPAK_ID,
+        "override_path": str(override_path),
+    }
+
 
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
@@ -5069,6 +5205,10 @@ def run_checkin(
     if media_mime_sync.get("updated"):
         changed_files.append("mimeapps.list")
 
+    moonlight_xwayland_sync = sync_moonlight_xwayland_override(h, dry_run=dry_run)
+    if moonlight_xwayland_sync.get("changed"):
+        changed_files.append(f"flatpak-overrides/{MOONLIGHT_FLATPAK_ID}")
+
     hello_audio_bootstrap = _bootstrap_aither_hello_and_audio(
         h,
         h / ".local" / "bin",
@@ -5152,6 +5292,7 @@ def run_checkin(
         "awzeal_loras": lora_sync,
         "awdive": awdive_sync,
         "media_mime_defaults": media_mime_sync,
+        "moonlight_xwayland": moonlight_xwayland_sync,
         "extension_rules": ext_rules_sync,
         "hello_audio_bootstrap": hello_audio_bootstrap,
         "awsettings_pull": awsettings_pull,

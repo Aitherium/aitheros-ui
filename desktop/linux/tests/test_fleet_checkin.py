@@ -1397,5 +1397,51 @@ def test_ensure_disk_headroom_prunes_above_warn_and_respects_dry_run(monkeypatch
     assert calls == [["podman", "image", "prune", "-af", "--filter", "until=24h"]]
 
 
+def test_sync_moonlight_xwayland_override_idempotent_and_preserves_custom_keys(tmp_path):
+    mod = _load_checkin_module()
+
+    # Not installed -> skipped cleanly
+    skip_res = mod.sync_moonlight_xwayland_override(tmp_path)
+    assert skip_res["status"] == "skipped_not_installed"
+    assert skip_res["changed"] is False
+
+    # Simulate user Flatpak Moonlight installed
+    (tmp_path / ".local" / "share" / "flatpak" / "app" / "com.moonlight_stream.Moonlight").mkdir(parents=True)
+    ovr = tmp_path / ".local" / "share" / "flatpak" / "overrides" / "com.moonlight_stream.Moonlight"
+
+    # Dry run does not write file
+    dry_res = mod.sync_moonlight_xwayland_override(tmp_path, dry_run=True)
+    assert dry_res["status"] == "would_update"
+    assert dry_res["changed"] is True
+    assert not ovr.exists()
+
+    # Pre-seed an existing override with custom device/socket/env keys to verify preservation
+    ovr.parent.mkdir(parents=True, exist_ok=True)
+    ovr.write_text(
+        "[Context]\n"
+        "devices=all;\n"
+        "sockets=wayland;pulseaudio;\n\n"
+        "[Environment]\n"
+        "CUSTOM_FLAG=1\n",
+        encoding="utf-8",
+    )
+
+    upd_res = mod.sync_moonlight_xwayland_override(tmp_path)
+    assert upd_res["status"] == "updated"
+    assert upd_res["changed"] is True
+    text = ovr.read_text(encoding="utf-8")
+    assert "devices=all;" in text
+    assert "sockets=pulseaudio;!wayland;x11;" in text
+    assert "CUSTOM_FLAG=1" in text
+    assert "SDL_VIDEODRIVER=x11" in text
+    assert "QT_QPA_PLATFORM=xcb" in text
+
+    # Second run is a clean idempotent no-op
+    noop_res = mod.sync_moonlight_xwayland_override(tmp_path)
+    assert noop_res["status"] == "up_to_date"
+    assert noop_res["changed"] is False
+
+
+
 
 
