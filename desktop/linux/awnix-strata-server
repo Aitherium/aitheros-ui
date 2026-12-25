@@ -1230,6 +1230,7 @@ HTML_PAGE = r"""<!doctype html>
     display: flex; align-items: center; gap: 8px; padding: 0 12px;
     background: linear-gradient(180deg, #0D1322 0%, #090D17 100%);
     border-bottom: 1px solid var(--line);
+    min-width: 0; overflow: hidden;
   }
   .brand {
     display: flex; align-items: center; gap: 8px; padding-right: 10px;
@@ -1258,7 +1259,7 @@ HTML_PAGE = r"""<!doctype html>
   .btn.active { background: rgba(0,229,255,0.18); border-color: var(--cyan); color: var(--cyan); }
 
   .path-bar-wrap {
-    position: relative; flex: 1; min-width: 180px; display: flex; align-items: center;
+    position: relative; flex: 1; min-width: 110px; display: flex; align-items: center;
   }
   .path-bar {
     flex: 1; min-width: 0; height: 30px; display: flex; align-items: center; gap: 4px;
@@ -1328,10 +1329,43 @@ HTML_PAGE = r"""<!doctype html>
   }
   .path-error.show { display: block; }
   .search {
-    width: 190px; background: #060911; border: 1px solid var(--line);
+    flex: 0 1 160px; min-width: 84px; background: #060911; border: 1px solid var(--line);
     border-radius: 8px; color: var(--text); padding: 6px 10px; font-size: 12px; outline: none;
   }
   .search:focus { border-color: var(--cyan); }
+  .win-controls {
+    display: flex; align-items: center; gap: 4px; margin-left: 4px;
+    padding-left: 8px; border-left: 1px solid var(--line); flex-shrink: 0;
+  }
+  .win-btn {
+    width: 28px; height: 26px; display: inline-flex; align-items: center; justify-content: center;
+    background: rgba(255,255,255,0.04); color: #CBD5E1;
+    border: 1px solid transparent; border-radius: 6px;
+    font-size: 12px; line-height: 1; cursor: pointer;
+    transition: all .12s ease; padding: 0; font-family: inherit;
+  }
+  .win-btn:hover { background: rgba(0,229,255,0.14); border-color: rgba(0,229,255,0.38); color: #FFF; }
+  .win-btn.win-close:hover { background: rgba(244,63,94,0.88); border-color: rgba(251,113,133,0.9); color: #FFF; }
+  .strata-modal-backdrop {
+    position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
+    background: rgba(4, 6, 12, 0.72); backdrop-filter: blur(8px); z-index: 300;
+  }
+  .strata-modal-backdrop.open { display: flex; }
+  .strata-modal-card {
+    width: min(420px, 92vw); background: rgba(12, 16, 26, 0.98);
+    border: 1px solid rgba(0, 229, 255, 0.34); border-top: 2px solid var(--cyan);
+    border-radius: 10px; padding: 16px; display: flex; flex-direction: column; gap: 12px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.8);
+  }
+  .strata-modal-title { font-size: 14px; font-weight: 700; color: #F8FAFC; }
+  .strata-modal-msg { font-size: 12.5px; color: #CBD5E1; line-height: 1.45; word-break: break-word; }
+  .strata-modal-input {
+    width: 100%; background: #060911; color: #F8FAFC;
+    border: 1px solid var(--line-hi); border-radius: 7px; padding: 8px 10px;
+    font-size: 13px; outline: none; font-family: "JetBrains Mono", ui-monospace, monospace;
+  }
+  .strata-modal-input:focus { border-color: var(--cyan); box-shadow: 0 0 0 1px rgba(0,229,255,0.28); }
+  .strata-modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
 
   /* Sidebar */
   .sidebar {
@@ -1665,6 +1699,11 @@ HTML_PAGE = r"""<!doctype html>
     <button class="btn" id="btn-grid">▦ Grid</button>
     <button class="btn" id="btn-list">☰ List</button>
     <button class="btn" id="btn-hidden" title="Show dotfiles">· Hidden</button>
+    <div class="win-controls" aria-label="Window controls">
+      <button class="win-btn" id="btn-win-min" type="button" title="Minimize">─</button>
+      <button class="win-btn" id="btn-win-max" type="button" title="Maximize / Restore">□</button>
+      <button class="win-btn win-close" id="btn-win-close" type="button" title="Close (Ctrl+W)">✕</button>
+    </div>
   </div>
 
   <!-- SIDEBAR -->
@@ -1790,6 +1829,17 @@ HTML_PAGE = r"""<!doctype html>
 </div>
 <div class="toast" id="toast"></div>
 <div class="ctx-menu" id="ctx-menu" role="menu" aria-label="File Actions"></div>
+<div class="strata-modal-backdrop" id="strata-modal" role="dialog" aria-modal="true" aria-labelledby="strata-modal-title">
+  <div class="strata-modal-card">
+    <div class="strata-modal-title" id="strata-modal-title"></div>
+    <div class="strata-modal-msg" id="strata-modal-msg" style="display:none"></div>
+    <input class="strata-modal-input" id="strata-modal-input" type="text" spellcheck="false" autocomplete="off" style="display:none" />
+    <div class="strata-modal-actions">
+      <button class="btn" id="strata-modal-cancel" type="button">Cancel</button>
+      <button class="btn primary" id="strata-modal-ok" type="button">Confirm</button>
+    </div>
+  </div>
+</div>
 
 <script>
 const state = {
@@ -1921,9 +1971,21 @@ function toast(msg) {
   window._tt = setTimeout(() => t.style.display = "none", 2800);
 }
 
+let _dirSeq = 0;
+let _previewSeq = 0;
+
 async function api(url, opts) {
   const r = await fetch(url, opts);
-  return await r.json();
+  let data = null;
+  try {
+    data = await r.json();
+  } catch (_) {
+    return { ok: false, status: r.status, error: `HTTP ${r.status} ${r.statusText || "invalid JSON"}`.trim() };
+  }
+  if (!r.ok && data && typeof data === "object" && !("ok" in data)) {
+    return Object.assign({ ok: false, status: r.status, error: `HTTP ${r.status}` }, data);
+  }
+  return data;
 }
 
 function kindIcon(it) {
@@ -2252,7 +2314,7 @@ function renderPlaces(places) {
   places.forEach(p => {
     const d = document.createElement("div");
     d.className = "place" + (state.path === p.path ? " active" : "");
-    d.innerHTML = `<span class="place-ic">${p.icon}</span><span>${p.label}</span>`;
+    d.innerHTML = `<span class="place-ic">${escHtml(p.icon)}</span><span>${escHtml(p.label)}</span>`;
     d.onclick = () => navigate(p.path);
     attachDropTarget(d, () => p.path, null);
     el.appendChild(d);
@@ -2292,13 +2354,13 @@ function renderTiers(data) {
     const pct = Math.max(0, Math.min(100, Number(t.pct || 0)));
     card.innerHTML = `
       <div class="tier-top">
-        <span>${t.label}</span>
-        <span class="tier-badge mono ${stCls}">${t.status}</span>
+        <span>${escHtml(t.label)}</span>
+        <span class="tier-badge mono ${escHtml(stCls)}">${escHtml(t.status)}</span>
       </div>
-      <div class="tier-track"><div class="tier-fill ${t.tier}" style="width:${pct}%"></div></div>
+      <div class="tier-track"><div class="tier-fill ${escHtml(t.tier)}" style="width:${pct}%"></div></div>
       <div class="tier-meta mono">
-        <span>${t.used_h} / ${t.total_h}</span>
-        <span>${t.object_count} obj</span>
+        <span>${escHtml(t.used_h)} / ${escHtml(t.total_h)}</span>
+        <span>${escHtml(t.object_count)} obj</span>
       </div>
     `;
     card.title = `${t.label} (${t.status}) · source: ${t.source}`;
@@ -2370,7 +2432,7 @@ function renderItems() {
   const visibleItems = state.items.filter(_itemMatchesTier);
   if (!visibleItems.length) {
     const msg = state.tierFilter !== "all"
-      ? `No items matching tier filter "${state.tierFilter}" in this directory`
+      ? `No items matching tier filter "${escHtml(state.tierFilter)}" in this directory`
       : "Empty directory — drag &amp; drop files or folders here";
     el.innerHTML = `<div style="padding:40px;text-align:center;color:var(--muted)">${msg}</div>`;
     return;
@@ -2382,14 +2444,15 @@ function renderItems() {
     visibleItems.forEach(it => {
       const t = document.createElement("div");
       t.className = "tile" + (state.selected && state.selected.path === it.path ? " sel" : "");
+      t.dataset.path = it.path;
       const thumbHtml = it.kind === "image"
         ? `<img loading="lazy" draggable="false" src="/api/raw?path=${encodeURIComponent(it.path)}" alt=""/>`
         : `<span>${kindIcon(it)}</span>`;
       const badge = it.is_dir ? "DIR" : (it.ext || it.kind);
       t.innerHTML = `
-        <div class="thumb">${thumbHtml}<span class="thumb-badge mono">${badge}</span></div>
-        <div class="tile-name" title="${it.name}">${it.name}</div>
-        <div class="tile-sub mono"><span>${it.size_h}</span><span>${it.mtime_h.slice(5,10)}</span></div>
+        <div class="thumb">${thumbHtml}<span class="thumb-badge mono">${escHtml(badge)}</span></div>
+        <div class="tile-name" title="${escHtml(it.name)}">${escHtml(it.name)}</div>
+        <div class="tile-sub mono"><span>${escHtml(it.size_h)}</span><span>${escHtml(String(it.mtime_h || "").slice(5,10))}</span></div>
       `;
       t.onclick = () => selectItem(it);
       t.ondblclick = () => openItem(it);
@@ -2413,12 +2476,13 @@ function renderItems() {
     visibleItems.forEach(it => {
       const r = document.createElement("div");
       r.className = "row" + (state.selected && state.selected.path === it.path ? " sel" : "");
+      r.dataset.path = it.path;
       r.innerHTML = `
         <span>${kindIcon(it)}</span>
-        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${it.name}</span>
-        <span class="mono" style="color:var(--muted);font-size:11.5px">${it.size_h}</span>
-        <span class="mono" style="color:var(--muted);font-size:11.5px">${it.mtime_h}</span>
-        <span class="mono" style="color:#64748B;font-size:10.5px">${it.mode}</span>
+        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escHtml(it.name)}</span>
+        <span class="mono" style="color:var(--muted);font-size:11.5px">${escHtml(it.size_h)}</span>
+        <span class="mono" style="color:var(--muted);font-size:11.5px">${escHtml(it.mtime_h)}</span>
+        <span class="mono" style="color:#64748B;font-size:10.5px">${escHtml(it.mode)}</span>
       `;
       r.onclick = () => selectItem(it);
       r.ondblclick = () => openItem(it);
@@ -2437,7 +2501,9 @@ function renderItems() {
 
 async function selectItem(it) {
   state.selected = it;
-  renderItems();
+  document.querySelectorAll("#content .tile, #content .row").forEach(el => {
+    el.classList.toggle("sel", el.dataset.path === it.path);
+  });
   const isArch = !!(it && (it.is_archive || it.kind === "archive"));
   const btnExt = document.getElementById("btn-extract");
   const actExt = document.getElementById("act-extract");
@@ -2475,11 +2541,14 @@ async function selectItem(it) {
   } else if (it.kind === "audio") {
     pb.innerHTML = `<audio controls src="/api/raw?path=${encodeURIComponent(it.path)}" style="width:92%"></audio>`;
   } else if (it.kind === "text" || isArch) {
+    const seq = ++_previewSeq;
     pb.innerHTML = `<pre>${isArch ? "Inspecting archive…" : "Loading preview…"}</pre>`;
     const d = await api(`/api/preview?path=${encodeURIComponent(it.path)}`);
+    if (seq !== _previewSeq) return;
     pb.innerHTML = `<pre></pre>`;
-    pb.querySelector("pre").textContent = d.text || "(empty)";
+    pb.querySelector("pre").textContent = d.text || d.error || "(empty)";
   } else {
+    _previewSeq++;
     pb.innerHTML = `<div style="font-size:48px">${kindIcon(it)}</div>`;
   }
 }
@@ -2630,6 +2699,7 @@ async function openItem(it) {
 
 async function loadDir(path, opts) {
   const options = opts || {};
+  const seq = ++_dirSeq;
   const qs = new URLSearchParams({
     path: path || "",
     hidden: state.hidden ? "1" : "0",
@@ -2644,11 +2714,13 @@ async function loadDir(path, opts) {
   try {
     d = await api("/api/ls?" + qs.toString());
   } catch (e) {
+    if (seq !== _dirSeq) return false;
     const errMsg = `Unable to reach Strata server: ${e}`;
     if (options.fromPathBar) setPathError(errMsg);
     toast(errMsg);
     return false;
   }
+  if (seq !== _dirSeq) return false;
   if (!d || !d.ok) {
     const errMsg = (d && d.error) || "Failed to list directory";
     if (options.fromPathBar) setPathError(errMsg);
@@ -2693,7 +2765,14 @@ function navigate(path) {
 }
 
 async function loadMesh(force = false) {
-  const d = await api("/api/mesh" + (force ? "?force=1" : ""));
+  let d;
+  try {
+    d = await api("/api/mesh" + (force ? "?force=1" : ""));
+  } catch (e) {
+    toast(`Mesh probe error: ${e}`);
+    return;
+  }
+  if (!d || typeof d !== "object" || d.ok === false) return;
   state.mesh = d;
   document.getElementById("self-ip").textContent = d.self?.ip || "";
   document.getElementById("disk-pct").textContent = `${d.disk?.pct ?? 0}%`;
@@ -2703,22 +2782,24 @@ async function loadMesh(force = false) {
 
   const peersEl = document.getElementById("peers");
   const selEl = document.getElementById("peer-select");
+  const prevPeer = selEl ? selEl.value : "";
   peersEl.innerHTML = "";
   selEl.innerHTML = "";
-  (d.peers || []).forEach(p => {
+  const peerList = Array.isArray(d.peers) ? d.peers : [];
+  peerList.forEach(p => {
     const c = document.createElement("div");
     c.className = "peer-card";
-    const portsStr = p.ports.length ? p.ports.map(x => ":"+x).join(" ") : (p.live ? "tailnet" : "offline");
+    const portsStr = Array.isArray(p.ports) && p.ports.length ? p.ports.map(x => ":"+x).join(" ") : (p.live ? "tailnet" : "offline");
     c.innerHTML = `
       <div class="peer-top">
         <span class="dot ${p.live ? "on" : "off"}"></span>
-        <span>${p.hostname}</span>
-        <span style="margin-left:auto;font-size:10px;color:var(--muted)">${p.os}</span>
+        <span>${escHtml(p.hostname)}</span>
+        <span style="margin-left:auto;font-size:10px;color:var(--muted)">${escHtml(p.os)}</span>
       </div>
-      <div class="peer-meta mono"><span>${p.ip}</span><span style="color:${p.live ? "var(--green)" : "#64748B"}">${portsStr}</span></div>
+      <div class="peer-meta mono"><span>${escHtml(p.ip)}</span><span style="color:${p.live ? "var(--green)" : "#64748B"}">${escHtml(portsStr)}</span></div>
       <div class="peer-actions">
-        <button class="peer-btn" data-ssh="${p.ip}">SSH</button>
-        <button class="peer-btn" data-send="${p.hostname}">Send Sel</button>
+        <button class="peer-btn" data-ssh="${escHtml(p.ip)}">SSH</button>
+        <button class="peer-btn" data-send="${escHtml(p.hostname)}">Send Sel</button>
       </div>
     `;
     c.querySelector("[data-ssh]").onclick = async () => {
@@ -2734,7 +2815,10 @@ async function loadMesh(force = false) {
     opt.textContent = `${p.hostname} (${p.ip}) ${p.live ? "● online" : "○ offline"}`;
     selEl.appendChild(opt);
   });
-  if (!d.peers || !d.peers.length) {
+  if (prevPeer && peerList.some(p => p.hostname === prevPeer)) {
+    selEl.value = prevPeer;
+  }
+  if (!peerList.length) {
     peersEl.innerHTML = `<div style="padding:8px;color:var(--muted);font-size:11px">No Tailscale peers detected</div>`;
     selEl.innerHTML = `<option value="">No peers</option>`;
   }
@@ -2788,8 +2872,98 @@ document.getElementById("btn-strata-cloud").onclick = () => api("/api/action", {
 document.getElementById("btn-open-director").onclick = () => api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"iris_edit", path: state.selected?.path || ""})});
 document.getElementById("btn-term-here").onclick = () => api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"terminal", path: state.path})});
 
+let _activeModalClose = null;
+
+function _openStrataModal({ title, message = "", input = false, defaultValue = "", placeholder = "", confirmLabel = "Confirm", danger = false }) {
+  if (_activeModalClose) _activeModalClose(null);
+  const backdrop = document.getElementById("strata-modal");
+  const titleEl = document.getElementById("strata-modal-title");
+  const msgEl = document.getElementById("strata-modal-msg");
+  const inpEl = document.getElementById("strata-modal-input");
+  const okBtn = document.getElementById("strata-modal-ok");
+  const cancelBtn = document.getElementById("strata-modal-cancel");
+  if (!backdrop || !titleEl || !okBtn || !cancelBtn) return Promise.resolve(null);
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      backdrop.classList.remove("open");
+      backdrop.onclick = null;
+      okBtn.onclick = null;
+      cancelBtn.onclick = null;
+      if (inpEl) inpEl.onkeydown = null;
+      _activeModalClose = null;
+      resolve(val);
+    };
+    _activeModalClose = finish;
+
+    titleEl.textContent = title || "";
+    if (msgEl) {
+      msgEl.textContent = message || "";
+      msgEl.style.display = message ? "block" : "none";
+    }
+    if (inpEl) {
+      inpEl.style.display = input ? "block" : "none";
+      inpEl.placeholder = placeholder || "";
+      inpEl.value = defaultValue || "";
+    }
+    okBtn.textContent = confirmLabel || "Confirm";
+    okBtn.classList.toggle("danger", !!danger);
+    okBtn.classList.toggle("primary", !danger);
+
+    okBtn.onclick = () => finish(input ? (inpEl ? inpEl.value.trim() : "") : true);
+    cancelBtn.onclick = () => finish(null);
+    backdrop.onclick = (ev) => { if (ev.target === backdrop) finish(null); };
+    if (inpEl) {
+      inpEl.onkeydown = (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          finish(inpEl.value.trim());
+        } else if (ev.key === "Escape") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          finish(null);
+        }
+      };
+    }
+
+    backdrop.classList.add("open");
+    if (input && inpEl) {
+      setTimeout(() => { inpEl.focus(); inpEl.select(); }, 0);
+    } else {
+      setTimeout(() => okBtn.focus(), 0);
+    }
+  });
+}
+
+function showInputModal(opts) {
+  return _openStrataModal(Object.assign({ input: true, confirmLabel: "Save" }, opts || {}));
+}
+
+function showConfirmModal(opts) {
+  return _openStrataModal(Object.assign({ input: false, confirmLabel: "Confirm" }, opts || {})).then(v => v === true);
+}
+
+async function closeStrataWindow() {
+  try {
+    const r = await api("/api/win/close", { method: "POST", body: "{}" });
+    if (r && r.ok) return;
+  } catch (_) {}
+  window.close();
+}
+
+const _btnWinMin = document.getElementById("btn-win-min");
+if (_btnWinMin) _btnWinMin.onclick = () => fetch("/api/win/minimize", { method: "POST", body: "{}" }).catch(() => {});
+const _btnWinMax = document.getElementById("btn-win-max");
+if (_btnWinMax) _btnWinMax.onclick = () => fetch("/api/win/fullscreen", { method: "POST", body: "{}" }).catch(() => {});
+const _btnWinClose = document.getElementById("btn-win-close");
+if (_btnWinClose) _btnWinClose.onclick = () => closeStrataWindow();
+
 document.getElementById("btn-mkdir").onclick = async () => {
-  const name = prompt("New folder name:");
+  const name = await showInputModal({ title: "New Folder", placeholder: "Folder name…", confirmLabel: "Create" });
   if (!name) return;
   const r = await api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"mkdir", path: state.path, name})});
   toast(r.msg || r.error);
@@ -2797,7 +2971,7 @@ document.getElementById("btn-mkdir").onclick = async () => {
 };
 document.getElementById("btn-rename").onclick = async () => {
   if (!state.selected) return toast("Select an item first");
-  const name = prompt("Rename to:", state.selected.name);
+  const name = await showInputModal({ title: "Rename Item", defaultValue: state.selected.name, placeholder: "New name…", confirmLabel: "Rename" });
   if (!name || name === state.selected.name) return;
   const r = await api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"rename", path: state.selected.path, name})});
   toast(r.msg || r.error);
@@ -2811,7 +2985,8 @@ document.getElementById("btn-dup").onclick = async () => {
 };
 document.getElementById("btn-trash").onclick = async () => {
   if (!state.selected) return toast("Select an item first");
-  if (!confirm(`Move "${state.selected.name}" to Trash?`)) return;
+  const ok = await showConfirmModal({ title: "Move to Trash", message: `Move "${state.selected.name}" to Trash?`, confirmLabel: "Move to Trash", danger: true });
+  if (!ok) return;
   const r = await api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"trash", path: state.selected.path})});
   toast(r.msg || r.error);
   loadDir(state.path);
@@ -2869,11 +3044,22 @@ document.getElementById("content").addEventListener("scroll", () => hideContextM
 document.addEventListener("keydown", (e) => {
   const key = (e.key || "").toLowerCase();
   if (e.key === "Escape") {
+    if (_activeModalClose) {
+      e.preventDefault();
+      _activeModalClose(null);
+      return;
+    }
     hideContextMenu();
     if (state.pathEditing) {
       e.preventDefault();
       exitPathEdit(false);
     }
+    return;
+  }
+  if (_activeModalClose) return;
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && key === "w") {
+    e.preventDefault();
+    closeStrataWindow();
     return;
   }
   if (((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && key === "l") || (e.altKey && !e.ctrlKey && !e.metaKey && key === "d")) {
@@ -2911,32 +3097,42 @@ document.addEventListener("keydown", (e) => {
   if (!bar) return;
   bar.style.cursor = "grab";
   bar.style.userSelect = "none";
-  let dragging = false, lastSend = 0, pid = null;
+  const interactiveSel = "button,input,select,a,.crumb,.crumbs,.path-bar,.path-bar-wrap,.win-controls";
+  let pointerDown = false, dragStarted = false, lastSend = 0, pid = null, startX = 0, startY = 0;
   bar.addEventListener("pointerdown", (e) => {
-    if (e.button !== 0 || e.target.closest("button,input,select,a,.crumb,.crumbs,.path-bar,.path-bar-wrap")) return;
-    dragging = true;
+    if (e.button !== 0 || e.target.closest(interactiveSel)) return;
+    pointerDown = true;
+    dragStarted = false;
     pid = e.pointerId;
-    bar.style.cursor = "grabbing";
+    startX = e.clientX;
+    startY = e.clientY;
     try { bar.setPointerCapture(pid); } catch {}
-    fetch("/api/win/drag_start", {method:"POST", body:"{}"}).catch(() => {});
   });
   bar.addEventListener("pointermove", (e) => {
-    if (!dragging) return;
+    if (!pointerDown) return;
+    if (!dragStarted) {
+      if (Math.hypot(e.clientX - startX, e.clientY - startY) < 5) return;
+      dragStarted = true;
+      bar.style.cursor = "grabbing";
+      fetch("/api/win/drag_start", {method:"POST", body:"{}"}).catch(() => {});
+      return;
+    }
     const now = performance.now();
     if (now - lastSend < 16) return;
     lastSend = now;
     fetch("/api/win/drag_move", {method:"POST", body:"{}"}).catch(() => {});
   });
   const endDrag = () => {
-    if (!dragging) return;
-    dragging = false;
+    if (!pointerDown) return;
+    pointerDown = false;
+    dragStarted = false;
     bar.style.cursor = "grab";
     if (pid !== null) { try { bar.releasePointerCapture(pid); } catch {} pid = null; }
   };
   bar.addEventListener("pointerup", endDrag);
   bar.addEventListener("pointercancel", endDrag);
   bar.addEventListener("dblclick", (e) => {
-    if (e.target.closest("button,input,select,a,.crumb,.crumbs,.path-bar,.path-bar-wrap")) return;
+    if (e.target.closest(interactiveSel)) return;
     fetch("/api/win/fullscreen", {method:"POST", body:"{}"}).catch(() => {});
   });
 })();
@@ -2994,6 +3190,45 @@ def _strata_cursorpos(env: Dict[str, str]) -> Tuple[int, int]:
     return int(a.strip()), int(b.strip())
 
 
+def _is_strata_window(win: Any) -> bool:
+    if not isinstance(win, dict):
+        return False
+    cls = str(win.get("class") or "").lower()
+    icls = str(win.get("initialClass") or "").lower()
+    title = str(win.get("title") or "").lower()
+    return (
+        "strata" in cls
+        or "strata" in icls
+        or "aitherstrata" in title
+    )
+
+
+def _find_strata_window(env: Optional[Dict[str, str]] = None) -> Optional[Dict[str, Any]]:
+    try:
+        if _awnix_wm is not None:
+            aw = _awnix_wm.hypr_json(["activewindow"])
+            if isinstance(aw, dict) and aw.get("address") and _is_strata_window(aw):
+                return aw
+            clients = _awnix_wm.list_clients()
+            if isinstance(clients, list):
+                for c in clients:
+                    if isinstance(c, dict) and c.get("address") and _is_strata_window(c):
+                        return c
+            return None
+        run_env = env if env is not None else _strata_hypr_env()
+        aw = json.loads(subprocess.check_output(["hyprctl", "activewindow", "-j"], env=run_env, text=True, stderr=subprocess.DEVNULL, timeout=0.6) or "{}")
+        if isinstance(aw, dict) and aw.get("address") and _is_strata_window(aw):
+            return aw
+        clients = json.loads(subprocess.check_output(["hyprctl", "clients", "-j"], env=run_env, text=True, stderr=subprocess.DEVNULL, timeout=0.8) or "[]")
+        if isinstance(clients, list):
+            for c in clients:
+                if isinstance(c, dict) and c.get("address") and _is_strata_window(c):
+                    return c
+    except Exception:
+        return None
+    return None
+
+
 class StrataHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
         pass
@@ -3001,23 +3236,56 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
     def _handle_win_drag(self, path: str) -> None:
         env = _awnix_wm.hypr_env() if _awnix_wm is not None else _strata_hypr_env()
         try:
+            win = _find_strata_window(env)
+            addr = str((win or {}).get("address") or "").strip()
+            if path == "/api/win/close":
+                if not addr:
+                    self._send_json(404, {"ok": False, "error": "strata window not found"})
+                    return
+                if _awnix_wm is not None:
+                    res = _awnix_wm.close_window(addr, client=win)
+                    closed = bool(res.get("closed")) if isinstance(res, dict) else bool(res)
+                    self._send_json(200 if closed else 500, {"ok": closed, "address": addr, "closed": closed})
+                else:
+                    r = subprocess.run(["hyprctl", "dispatch", "closewindow", f"address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=0.8)
+                    closed = r.returncode == 0
+                    self._send_json(200 if closed else 500, {"ok": closed, "address": addr, "closed": closed})
+                return
+            if path == "/api/win/minimize":
+                if not addr:
+                    self._send_json(404, {"ok": False, "error": "strata window not found"})
+                    return
+                if _awnix_wm is not None:
+                    res = _awnix_wm.minimize_window(addr)
+                    ok = bool(res.get("ok", True)) if isinstance(res, dict) else bool(res)
+                    self._send_json(200 if ok else 500, {"ok": ok, "address": addr})
+                else:
+                    r = subprocess.run(["hyprctl", "dispatch", "movetoworkspacesilent", f"special:hotbar,address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=0.8)
+                    ok = r.returncode == 0
+                    self._send_json(200 if ok else 500, {"ok": ok, "address": addr})
+                return
             if _awnix_wm is None:
                 self._send_json(503, {"ok": False, "error": "awnix_wm unavailable"})
                 return
             if path == "/api/win/fullscreen":
+                if not addr:
+                    self._send_json(404, {"ok": False, "error": "strata window not found"})
+                    return
+                _awnix_wm.hypr_dispatch("focuswindow", f"address:{addr}")
                 _awnix_wm.hypr_dispatch("fullscreen", "1")
-                self._send_json(200, {"ok": True})
+                self._send_json(200, {"ok": True, "address": addr})
                 return
             if path == "/api/win/drag_start":
-                aw = _awnix_wm.hypr_json(["activewindow"]) or {}
-                addr = str(aw.get("address") or "")
-                at = aw.get("at") or [0, 0]
+                if not addr or not win:
+                    self._send_json(404, {"ok": False, "error": "strata window not found"})
+                    return
+                at = win.get("at") or [0, 0]
                 cx, cy = _strata_cursorpos(env)
-                if addr and not aw.get("floating"):
-                    if not _awnix_wm.is_special_workspace(aw) and _awnix_wm.classify_window(aw).get("manageable"):
+                if not win.get("floating"):
+                    if not _awnix_wm.is_special_workspace(win) and _awnix_wm.classify_window(win).get("manageable"):
                         _awnix_wm.hypr_dispatch("setfloating", f"address:{addr}")
                 _WIN_DRAG.update({"addr": addr, "ox": int(at[0]), "oy": int(at[1]), "cx": cx, "cy": cy})
-                self._send_json(200, {"ok": True})
+                self._send_json(200, {"ok": True, "address": addr})
                 return
             if path == "/api/win/drag_move" and _WIN_DRAG.get("addr"):
                 cx, cy = _strata_cursorpos(env)
@@ -3032,12 +3300,15 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
         self._send_json(200, {"ok": True})
 
     def _send_bytes(self, code: int, body: bytes, ctype: str = "application/json") -> None:
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def _send_json(self, code: int, obj: Any) -> None:
         self._send_bytes(code, json.dumps(obj).encode("utf-8"), "application/json")
@@ -3187,13 +3458,16 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
                     with open(p, "rb") as fh:
                         fh.seek(start)
                         chunk = fh.read(length)
-                    self.send_response(206)
-                    self.send_header("Content-Type", mime)
-                    self.send_header("Accept-Ranges", "bytes")
-                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-                    self.send_header("Content-Length", str(len(chunk)))
-                    self.end_headers()
-                    self.wfile.write(chunk)
+                    try:
+                        self.send_response(206)
+                        self.send_header("Content-Type", mime)
+                        self.send_header("Accept-Ranges", "bytes")
+                        self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                        self.send_header("Content-Length", str(len(chunk)))
+                        self.end_headers()
+                        self.wfile.write(chunk)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
                     return
                 except Exception:
                     pass
@@ -3205,6 +3479,8 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
             except Exception as exc:
                 self._send_bytes(500, str(exc).encode(), "text/plain")
             return
@@ -3213,7 +3489,7 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path in ("/api/win/drag_start", "/api/win/drag_move", "/api/win/fullscreen"):
+        if parsed.path in ("/api/win/drag_start", "/api/win/drag_move", "/api/win/fullscreen", "/api/win/minimize", "/api/win/close"):
             self._handle_win_drag(parsed.path)
             return
         if parsed.path == "/api/upload":
