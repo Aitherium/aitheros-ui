@@ -6,6 +6,7 @@ Stdlib-only. Delegates ALL Hyprland queries and dispatches strictly to ``awnix_w
 from __future__ import annotations
 
 import json
+import re
 import sys
 import threading
 from pathlib import Path
@@ -213,6 +214,51 @@ def handle_win_control(
     return 400, {"ok": False, "error": f"unhandled window control path: {clean_path}"}
 
 
+_LOOPBACK_CORS_RE = re.compile(
+    r"^(?:https?://(?:127\.0\.0\.1|localhost)(?::\d+)?|(?:chrome|moz|edge)-extension://[^/\s]+)$",
+    re.IGNORECASE,
+)
+
+
+def loopback_cors_origin(handler: Any) -> str:
+    """Return the request Origin if it is a trusted loopback or browser-extension origin."""
+    try:
+        headers = getattr(handler, "headers", None)
+        origin = str(headers.get("Origin") or "").strip() if headers is not None else ""
+    except Exception:
+        origin = ""
+    return origin if origin and _LOOPBACK_CORS_RE.match(origin) else ""
+
+
+def emit_loopback_cors_headers(handler: Any) -> None:
+    """Emit safe loopback/extension CORS headers when Origin matches."""
+    origin = loopback_cors_origin(handler)
+    if not origin:
+        return
+    handler.send_header("Access-Control-Allow-Origin", origin)
+    handler.send_header("Vary", "Origin")
+    handler.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+    handler.send_header(
+        "Access-Control-Allow-Headers",
+        "Content-Type, Authorization, X-Aither-Workspace, X-Aither-Local-Token, X-Requested-With",
+    )
+
+
+def handle_cors_preflight(handler: Any) -> bool:
+    """Answer an HTTP OPTIONS preflight for loopback/extension origins."""
+    try:
+        origin = loopback_cors_origin(handler)
+        handler.send_response(204 if origin else 403)
+        if origin:
+            emit_loopback_cors_headers(handler)
+            handler.send_header("Access-Control-Max-Age", "600")
+        handler.send_header("Content-Length", "0")
+        handler.end_headers()
+        return True
+    except (BrokenPipeError, ConnectionResetError):
+        return False
+
+
 def send_bytes_safe(
     handler: Any,
     code: int,
@@ -229,6 +275,7 @@ def send_bytes_safe(
         handler.send_header("Content-Length", str(len(payload)))
         if cache_control:
             handler.send_header("Cache-Control", cache_control)
+        emit_loopback_cors_headers(handler)
         handler.end_headers()
         handler.wfile.write(payload)
         return True

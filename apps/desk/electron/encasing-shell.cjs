@@ -860,7 +860,7 @@ function createEncasingShell({
   });
   const notesPath = path.join(os.homedir(), ".aither", "notes.md");
   const rolodexPath = path.join(os.homedir(), ".aither", "rolodex.json");
-  const ROLODEX_SCHEMA_VERSION = 13;
+  const ROLODEX_SCHEMA_VERSION = 14;
   const DEFAULT_DESK_ROLODEX = [
     { id: "darkmatters", title: "Dark Matters", subtitle: "The Lattice Realm — private RPG & 3D world (local :8799 or fleet)", kind: "app", target: "darkmatters", deck: "Play", favorite: true, openMode: "window", adminOnly: true, order: 0 },
     { id: "saga-studio", title: "Saga + World Studio", subtitle: "Worlds, Play, DarkMatter × Iris × Genie 4", kind: "app", target: "saga", deck: "Play", favorite: true, openMode: "window", order: 1 },
@@ -898,6 +898,9 @@ function createEncasingShell({
     { id: "aither-studio", title: "Aither Studio", subtitle: "Iris × Eusyra — Image, Video, Film, Audio & Creator Studio (iris.aitherium.com / iris.a30.run)", kind: "app", target: "aither-studio", deck: "Create", favorite: true, openMode: "window", order: 33 },
     { id: "aither-aac", title: "AitherAAC Voice Board", subtitle: "Free offline-first AAC voice board — touch, tremor hold, 1/2-switch scan & hands-free eye/head/mouth (:9470)", kind: "app", target: "aither-aac", deck: "Create", favorite: true, openMode: "window", order: 34 },
     { id: "awxr-studio", title: "AWXR 360° Studio", subtitle: "360° Camera Array, Hand Gestures, Jutsus & Mocap Studio (:9455)", kind: "app", target: "awxr-studio", deck: "Create", favorite: true, openMode: "window", order: 35 },
+    { id: "aither-nexus", title: "AitherNexus", subtitle: "Tiered Memory (L1-L4), Semantic Search & Company Brain (:8225)", kind: "app", target: "nexus", deck: "Ops", favorite: true, openMode: "window", order: 36 },
+    { id: "aither-lockbox", title: "Secrets & Lockbox", subtitle: "Platform Vault, Workspace Secrets & Personal Lockbox Directory", kind: "app", target: "lockbox", deck: "Ops", favorite: true, openMode: "window", order: 37 },
+    { id: "aither-relay", title: "AitherRelay Messenger", subtitle: "Encrypted channels, buddies, DMs & agent coordination", kind: "app", target: "relay", deck: "Ops", favorite: true, openMode: "window", order: 38 },
   ];
 
   function migrateRolodexList(raw, ver = 1) {
@@ -3061,6 +3064,14 @@ function createEncasingShell({
       openLocalNexus(/nexus|127\.0\.0\.1:8225/i, { width: 1380, height: 880, title: "AitherNexus", key: "nexus" });
       return;
     }
+    if (cmd === "app.secrets" || cmd === "app.lockbox") {
+      try {
+        runCommand("secrets.open");
+        return;
+      } catch { /* fallback below */ }
+      openStandaloneApp("https://app.aitherium.com/workspace/secrets", /secrets|lockbox/i, { width: 1120, height: 780, title: "Aither Secrets & Lockbox", key: "lockbox" });
+      return;
+    }
     if (cmd === "app.agy") {
       if (winOps.isSupported()) {
         void listWindowsCached().then((wins) => {
@@ -3141,6 +3152,16 @@ function createEncasingShell({
     if (cmd === "app.mail") { openStandaloneApp("https://mail.aitherium.com/", /aithermail|mail\.aitherium/i, { width: 1260, height: 840 }); return; }
     if (cmd === "app.relay") { openStandaloneApp("https://relay.aitherium.com/", /aitherrelay|relay\.aitherium/i, { width: 1240, height: 820 }); return; }
     if (cmd === "app.artcraft" || cmd === "app.draw") {
+      const launcher = loadUiLauncher("artcraft-desktop.cjs");
+      if (launcher && typeof launcher.launchOrResolveArtCraft === "function" && process.env.AITHER_TEST_OFFLINE !== "1") {
+        launcher.launchOrResolveArtCraft({ preferNative: cmd === "app.artcraft" }).then((res) => {
+          if (res && res.launchedNative) return;
+          openLocalMissionControl("/studio?tab=craft", /artcraft|studio|127\.0\.0\.1:9446\/studio/i, { width: 1380, height: 880, title: "ArtCraft · Image Studio", key: "artcraft" });
+        }).catch(() => {
+          openLocalMissionControl("/studio?tab=craft", /artcraft|studio|127\.0\.0\.1:9446\/studio/i, { width: 1380, height: 880, title: "ArtCraft · Image Studio", key: "artcraft" });
+        });
+        return;
+      }
       openLocalMissionControl("/studio?tab=craft", /artcraft|studio|127\.0\.0\.1:9446\/studio/i, { width: 1380, height: 880, title: "ArtCraft · Image Studio", key: "artcraft" });
       return;
     }
@@ -3181,6 +3202,8 @@ function createEncasingShell({
       if (t === "mediaforge" || t === "studio" || t === "media-studio") { dispatchAction("app.mediaforge"); return; }
       if (t === "aitherone") { dispatchAction("app.aitherone"); return; }
       if (t === "nexus" || t === "knowledge") { dispatchAction("app.nexus"); return; }
+      if (t === "secrets" || t === "lockbox") { dispatchAction("app.lockbox"); return; }
+      if (t === "relay" || t === "messenger") { dispatchAction("app.relay"); return; }
       if (t === "artcraft") { dispatchAction("app.artcraft"); return; }
       if (t === "saga") { dispatchAction("app.saga"); return; }
       if (t === "terminal") { dispatchAction("terminal.open"); return; }

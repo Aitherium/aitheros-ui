@@ -1788,6 +1788,26 @@ const COMMANDS = Object.freeze([
     whySingle: "Opens Aither Strata (:9445) in a native Obsidian window; shares backend with files.open and strata.open.",
   }),
   Object.freeze({
+    id: "app.nexus", label: "AitherNexus Memory & Brain", group: "app",
+    surfaces: ["palette"],
+    whySingle: "Opens AitherNexus (:8225) in a native Obsidian window from the Launcher, Rolodex, or awcopilot.",
+  }),
+  Object.freeze({
+    id: "app.lockbox", label: "Secrets & Lockbox Vault", group: "app",
+    surfaces: ["palette"],
+    whySingle: "Opens the native Secrets & Lockbox directory window from the Launcher, Rolodex, or awcopilot.",
+  }),
+  Object.freeze({
+    id: "app.secrets", label: "Aither Secrets Directory", group: "app",
+    surfaces: ["palette"],
+    whySingle: "Alias for app.lockbox opening the native Secrets directory window.",
+  }),
+  Object.freeze({
+    id: "app.relay", label: "AitherRelay Messenger", group: "app",
+    surfaces: ["palette"],
+    whySingle: "Opens AitherRelay Messenger tab in the awcopilot right rail.",
+  }),
+  Object.freeze({
     id: "app.mediaforge", label: "Iris Media Studio", group: "app",
     surfaces: ["palette"],
     whySingle: "Opens Iris Media Studio in a native Obsidian window from the Hotbar, Rolodex, or Ctrl+K palette.",

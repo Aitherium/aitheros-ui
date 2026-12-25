@@ -3825,12 +3825,44 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
             return
         self._send_json(200, {"ok": True})
 
+    def _cors_origin(self) -> str:
+        origin = str(self.headers.get("Origin") or "").strip()
+        if origin and re.match(
+            r"^(?:https?://(?:127\.0\.0\.1|localhost)(?::\d+)?|(?:chrome|moz|edge)-extension://[^/\s]+)$",
+            origin,
+            re.IGNORECASE,
+        ):
+            return origin
+        return ""
+
+    def do_OPTIONS(self) -> None:
+        origin = self._cors_origin()
+        try:
+            self.send_response(204 if origin else 403)
+            if origin:
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+                self.send_header(
+                    "Access-Control-Allow-Headers",
+                    "Content-Type, Authorization, X-Aither-Workspace, X-Aither-Local-Token, X-Requested-With",
+                )
+                self.send_header("Access-Control-Max-Age", "600")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     def _send_bytes(self, code: int, body: bytes, ctype: str = "application/json") -> None:
         try:
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            origin = self._cors_origin()
+            if origin:
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
             self.end_headers()
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):

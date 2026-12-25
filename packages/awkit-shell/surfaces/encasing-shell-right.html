@@ -213,6 +213,14 @@
       <button class="action-btn" data-cmd="input.dictate-loop">∞ Loop Talk</button>
       <button class="action-btn" data-cmd="app.expeditions">✦ Expeditions</button>
     </div>
+    <div class="row" id="suiteStrip" style="flex-wrap:wrap;gap:4px;">
+      <button type="button" class="action-btn" data-cmd="app.aitherone" data-suite="aitherone" title="AitherOne Docs, Sheets, Slides &amp; Canvas (:8224)">◇ One</button>
+      <button type="button" class="action-btn" data-cmd="app.strata" data-suite="strata" title="AitherStrata Mesh Files &amp; Storage (:9445)">▤ Strata</button>
+      <button type="button" class="action-btn" data-cmd="app.nexus" data-suite="nexus" title="AitherNexus Tiered Memory &amp; Brain (:8225)">◎ Nexus</button>
+      <button type="button" class="action-btn" data-cmd="app.lockbox" data-suite="lockbox" title="Secrets &amp; Lockbox Vault">⚿ Lockbox</button>
+      <button type="button" class="action-btn" data-cmd="app.relay" data-suite="relay" title="AitherRelay Messenger &amp; Channels">⇄ Relay</button>
+      <button type="button" class="action-btn" data-cmd="app.artcraft" data-suite="artcraft" title="ArtCraft AI Creative Studio (:12345)">✦ ArtCraft</button>
+    </div>
     <div class="thread" id="thread">
       <div class="msg sys">✦ AitherOS awcopilot active. Ask Aither below, use @agent /skill or /aw &lt;verb&gt;, click 🎙 Dictate to speak into any Windows app with real-time awzeal AI cleanup, or link another device.</div>
     </div>
@@ -540,12 +548,12 @@
     inp.value = "";
     try {
       if (typeof api.relayRequest === "function") {
-        await api.relayRequest("/business/relay/messages", { method: "POST", body: { channel: ch, text } });
+        await api.relayRequest("/business/relay/messages", { method: "POST", body: { channel: ch, content: text } });
       } else {
         await fetch("http://127.0.0.1:47931/business/relay/messages", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ channel: ch, text }),
+          body: JSON.stringify({ channel: ch, content: text }),
         });
       }
       await refreshRelayPane();

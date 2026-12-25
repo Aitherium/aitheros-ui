@@ -6317,6 +6317,8 @@ function runCommand(id, arg, { surface = "menu", slotId = null } = {}) {
     case "app.aither-beadspace":
     case "app.aether-beadspace":
     case "app.aitherone":
+    case "app.nexus":
+    case "app.relay":
     case "app.mediaforge":
     case "app.iris":
     case "app.eusyra":
@@ -6340,6 +6342,9 @@ function runCommand(id, arg, { surface = "menu", slotId = null } = {}) {
     case "shell.user-hub":
     case "terminal.pwsh":
       return void (encasingShell && typeof encasingShell.dispatchAction === "function" && encasingShell.dispatchAction(id, arg));
+    case "app.secrets":
+    case "app.lockbox":
+      return void createSecretsWindow();
     case "device.connect": return void (deviceConnect && deviceConnect.open());
     case "device.nearby": return void (nearbyDevices && nearbyDevices.open());
     case "local.install": return void (localStack && localStack.open());

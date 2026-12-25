@@ -186,7 +186,10 @@ QUICK_CONTROLS: List[Dict[str, str]] = [
     {"id": "ctrl-microsec", "title": "Aither MicroSec — Mission Control Security (:9446/security)", "subtitle": "Inspect awseal signed rules, enforcement mode, static engine & fleet patches in Mission Control (microsec, soc, security, shield, awpatch)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-mission-control --view security"},
     {"id": "ctrl-aitherone-free", "title": "AitherOne (Free Cloud on openAW.org s/aitherium)", "subtitle": "Free collaborative AitherOne Docs, Sheets, Slides & Proposals synced with Lyra, Vera & Hera", "group": "Quick Controls", "kind": "web", "cmd": "~/.local/bin/awnix-open-app 'https://www.openaw.org/one?project=aitherium' aitherone-openaw"},
     {"id": "ctrl-aitherone-blogs", "title": "Dual-Blog Studio (Engineering vs. Journal + Substack)", "subtitle": "Manage both blog tracks, RSS feeds & Substack sync on www.openaw.org/blogs", "group": "Quick Controls", "kind": "web", "cmd": "~/.local/bin/awnix-open-app 'https://www.openaw.org/blogs' aitherone-blogs"},
-    {"id": "ctrl-artcraft", "title": "ArtCraft Studio (Native 2D/3D AI Canvas)", "subtitle": "Compose-first generative art, photo, video & 3D creative suite (ArtCraft v0.41.1)", "group": "Quick Controls", "kind": "action", "cmd": "artcraft"},
+    {"id": "ctrl-artcraft", "title": "ArtCraft Studio (Native 2D/3D AI Canvas)", "subtitle": "Compose-first generative art, photo, video & 3D creative suite (ArtCraft v0.41.1 + :12345 bridge)", "group": "Quick Controls", "kind": "action", "cmd": "artcraft"},
+    {"id": "ctrl-nexus", "title": "AitherNexus — Tiered Memory, Search & Company Brain (:8225)", "subtitle": "Local-first L1-L4 memory tiers, FTS5 semantic search, ontology & awm recall (nexus, brain, kb)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-nexus"},
+    {"id": "ctrl-lockbox", "title": "Secrets & Lockbox — Vault Directory (awdesk / AitherSecrets)", "subtitle": "Inspect platform vault, workspace secrets & personal lockbox via native AitherDesk Secrets (lockbox, secrets, vault)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awdesk cmd app.lockbox"},
+    {"id": "ctrl-relay", "title": "AitherRelay — Encrypted Channels, Buddies & Agent Messenger", "subtitle": "Open AitherRelay Messenger in awcopilot rail or standalone window (relay, chat, messenger, channels)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awdesk cmd app.relay"},
     {"id": "ctrl-stage", "title": "Stage Manager & Desktop Minimap (Super+O)", "subtitle": "Visual overview of all workspaces, windows, and staged shelf", "group": "Quick Controls", "kind": "action", "cmd": "awnix-stage toggle"},
     {"id": "ctrl-vision", "title": "Vision: Screen Region + Bonsai 2.5", "subtitle": "Capture screen region and inspect (Alt+Shift+V)", "group": "Quick Controls", "kind": "action", "cmd": "awnix-vision region"},
     {"id": "ctrl-omni", "title": "OmniVision: Toggle Watch Mode", "subtitle": "Continuous screen & webcam awareness (Alt+O)", "group": "Quick Controls", "kind": "action", "cmd": "awnix-vision watch-toggle"},
@@ -1329,7 +1332,7 @@ def load_desktop_apps(app_dirs: Optional[Sequence[Path]] = None) -> List[Dict[st
     return apps
 
 
-ROLODEX_SCHEMA_VERSION = 30
+ROLODEX_SCHEMA_VERSION = 31
 ROLODEX_DECKS = ("Play", "Create", "Ops", "Custom")
 
 _PLATFORM_TENANTS = frozenset({"", "platform", "aither", "aitheros", "aitherium", "tnt_aitherium", "default", "local"})
@@ -1436,6 +1439,9 @@ DEFAULT_AWNIX_ROLODEX: List[Dict[str, Any]] = [
     {"id": "aither-aac", "title": "AitherAAC Voice Board", "subtitle": "Free offline-first AAC voice board — touch, tremor hold, 1/2-switch scan & hands-free eye/head/mouth (:9470)", "kind": "app", "target": "aither-aac", "deck": "Create", "favorite": True, "openMode": "window", "order": 38},
     {"id": "awxr-studio", "title": "AWXR 360° Studio", "subtitle": "360° Camera Array, Hand Gestures, Jutsus & Mocap Studio (:9455)", "kind": "app", "target": "awxr-studio", "deck": "Create", "favorite": True, "openMode": "window", "order": 39},
     {"id": "model-forge", "title": "Model Forge & 4-Tier OS", "subtitle": "4-Tier OS Switcher (HomeOS / AitherOS / UpriseOS / Fairies), Company Brain LoRAs & Live Deployments (:8242 / :8150)", "kind": "app", "target": "model-forge", "deck": "Create", "favorite": True, "openMode": "window", "order": 40},
+    {"id": "aither-nexus", "title": "AitherNexus", "subtitle": "Tiered Memory (L1-L4), FTS5 Semantic Search & Company Brain (:8225)", "kind": "app", "target": "nexus", "deck": "Ops", "favorite": True, "openMode": "window", "order": 41},
+    {"id": "aither-lockbox", "title": "Secrets & Lockbox", "subtitle": "Platform Vault, Workspace Secrets & Personal Lockbox Directory", "kind": "app", "target": "lockbox", "deck": "Ops", "favorite": True, "openMode": "window", "order": 42},
+    {"id": "aither-relay", "title": "AitherRelay Messenger", "subtitle": "Encrypted channels, buddies, DMs & agent coordination", "kind": "app", "target": "relay", "deck": "Ops", "favorite": True, "openMode": "window", "order": 43},
 ]
 
 
@@ -1543,7 +1549,10 @@ def rolodex_cmd_for_item(item: Dict[str, Any]) -> str:
         "microsec": f'{shlex.quote(str(_bin / "awnix-mission-control"))} --view security' if _has_mc else _open_web_cmd("http://127.0.0.1:9446/?view=security"),
         "wallets": _open_web_cmd("https://app.aitherium.com/admin/wallets?embed=1"),
         "agent-wallets": _open_web_cmd("https://app.aitherium.com/admin/wallets?embed=1"),
-        "artcraft": "artcraft",
+        "artcraft": str(_bin / "artcraft") if (_bin / "artcraft").exists() else (shutil.which("artcraft") or _open_web_cmd("http://127.0.0.1:9446/studio?tab=craft")),
+        "lockbox": f"{_bin / 'awdesk'} cmd app.lockbox" if (_bin / "awdesk").exists() else _open_web_cmd("https://app.aitherium.com/workspace/secrets"),
+        "secrets": f"{_bin / 'awdesk'} cmd app.lockbox" if (_bin / "awdesk").exists() else _open_web_cmd("https://app.aitherium.com/workspace/secrets"),
+        "relay": f"{_bin / 'awdesk'} cmd app.relay" if (_bin / "awdesk").exists() else _open_web_cmd("https://relay.aitherium.com/"),
         "studio": _open_web_cmd("http://127.0.0.1:9446/studio"),
         "image-studio": _open_web_cmd("http://127.0.0.1:9446/studio"),
         "ide": "antigravity" if shutil.which("antigravity") or (_bin / "antigravity").exists() else _open_web_cmd("https://aitherium.com/?app=ide"),

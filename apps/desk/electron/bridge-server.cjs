@@ -2363,10 +2363,10 @@ function createBridgeServer({
               return replyBiz(200, await relayMessenger.setAimPresence(b, rOpts));
             }
             if (url.pathname === "/business/relay/messages") {
-              return replyBiz(200, await relayMessenger.sendChannelMessage(b.channel || "#general", b.content || "", rOpts));
+              return replyBiz(200, await relayMessenger.sendChannelMessage(b.channel || "#general", b.content || b.text || "", rOpts));
             }
             if (url.pathname === "/business/relay/dms") {
-              return replyBiz(200, await relayMessenger.sendDm(b.partner || b.to_nick || "", b.content || "", rOpts));
+              return replyBiz(200, await relayMessenger.sendDm(b.partner || b.to_nick || "", b.content || b.text || "", rOpts));
             }
             if (url.pathname === "/business/relay/forums/threads") {
               return replyBiz(200, await relayMessenger.createForumThread(b, rOpts));
@@ -2375,7 +2375,7 @@ function createBridgeServer({
             if (replyMatch) {
               return replyBiz(
                 200,
-                await relayMessenger.replyForumThread(decodeURIComponent(replyMatch[1]), b.content || "", rOpts),
+                await relayMessenger.replyForumThread(decodeURIComponent(replyMatch[1]), b.content || b.text || "", rOpts),
               );
             }
             if (url.pathname === "/business/relay/aitherchat") {

@@ -38,16 +38,23 @@ function resolveAitherHome(override) {
   return path.join(os.homedir(), ".aither");
 }
 
+function normalizeRelayBase(raw) {
+  const clean = String(raw || "").trim().replace(/\/+$/, "");
+  if (!clean) return "";
+  if (/\/api\/relay$/i.test(clean)) return `${clean}/v1`;
+  return clean;
+}
+
 function resolveRelayUrl(opts = {}) {
-  if (opts.relayUrl) return String(opts.relayUrl).trim().replace(/\/+$/, "");
+  if (opts.relayUrl) return normalizeRelayBase(opts.relayUrl);
   for (const key of ["AWRELAY_URL", "AITHER_RELAY_URL"]) {
-    const val = (process.env[key] || "").trim().replace(/\/+$/, "");
+    const val = normalizeRelayBase(process.env[key]);
     if (val) return val;
   }
   const home = resolveAitherHome(opts.aitherHome);
   try {
     const cfg = JSON.parse(fs.readFileSync(path.join(home, "relay.json"), "utf8"));
-    const u = String(cfg?.url || cfg?.relay_url || "").trim().replace(/\/+$/, "");
+    const u = normalizeRelayBase(cfg?.url || cfg?.relay_url);
     if (u) return u;
   } catch {
     // default
