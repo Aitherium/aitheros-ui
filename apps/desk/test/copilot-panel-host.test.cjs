@@ -70,23 +70,77 @@ test("formatChromeTabs maps AitherBrowser tabs cleanly and filters activeOnly", 
   assert.equal(active[0].id, 2);
 });
 
-test("bridge-server serves /api/copilot-session for cross-platform awcopilot parity", async (t) => {
+test("bridge-server requires bearer auth on /api/copilot-session and blocks untrusted origins", async (t) => {
+  const token = "test-copilot-bearer";
+  const secretSession = {
+    authenticated: true,
+    token: "test-tok",
+    adk_token: "test-adk-secret",
+    harness_token: "test-harness-secret",
+    user: { username: "david" },
+  };
   const server = createBridgeServer({
     port: 0,
     wslHost: false,
-    copilotSessionProvider: async () => ({ authenticated: true, token: "test-tok", user: { username: "david" } }),
+    bridgeToken: token,
+    copilotSessionProvider: async () => secretSession,
   });
   const addr = await server.listen();
   t.after(() => server.close());
 
-  const res = await new Promise((resolve, reject) => {
-    http.get({ host: "127.0.0.1", port: addr.port, path: "/api/copilot-session" }, (r) => {
+  const get = (path, headers = {}) => new Promise((resolve, reject) => {
+    http.get({ host: "127.0.0.1", port: addr.port, path, headers }, (r) => {
       let raw = "";
       r.on("data", (c) => { raw += c; });
-      r.on("end", () => resolve({ status: r.statusCode, json: JSON.parse(raw || "{}") }));
+      r.on("end", () => resolve({ status: r.statusCode, raw, json: raw ? JSON.parse(raw) : {} }));
     }).on("error", reject);
   });
-  assert.equal(res.status, 200);
-  assert.equal(res.json.authenticated, true);
-  assert.equal(res.json.user.username, "david");
+
+  // Probe A: unauthenticated without Origin -> 401, zero secret leakage
+  const unauth = await get("/api/copilot-session");
+  assert.equal(unauth.status, 401);
+  assert.equal(unauth.raw.includes("test-tok"), false);
+  assert.equal(unauth.raw.includes("test-adk-secret"), false);
+
+  // Probe B: wrong bearer -> 401
+  const wrong = await get("/api/copilot-session", { authorization: "Bearer wrong-token" });
+  assert.equal(wrong.status, 401);
+  assert.equal(wrong.raw.includes("test-tok"), false);
+
+  // Probe C: evil Origin even with valid bearer -> 403
+  const evil = await get("/api/copilot-session", {
+    origin: "https://evil.example",
+    authorization: `Bearer ${token}`,
+  });
+  assert.equal(evil.status, 403);
+  assert.equal(evil.raw.includes("test-tok"), false);
+
+  // Probe D: valid bearer -> 200 with session payload
+  const ok = await get("/api/copilot-session", { authorization: `Bearer ${token}` });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.json.authenticated, true);
+  assert.equal(ok.json.user.username, "david");
+
+  // Probes E & E2: bridgeToken=null fails closed with 503 (never leaks, even on Bearer null)
+  const unconfigured = createBridgeServer({
+    port: 0,
+    wslHost: false,
+    bridgeToken: null,
+    copilotSessionProvider: async () => secretSession,
+  });
+  const addr2 = await unconfigured.listen();
+  t.after(() => unconfigured.close());
+  const get2 = (headers = {}) => new Promise((resolve, reject) => {
+    http.get({ host: "127.0.0.1", port: addr2.port, path: "/api/copilot-session", headers }, (r) => {
+      let raw = "";
+      r.on("data", (c) => { raw += c; });
+      r.on("end", () => resolve({ status: r.statusCode, raw }));
+    }).on("error", reject);
+  });
+  const noTok = await get2();
+  assert.equal(noTok.status, 503);
+  assert.equal(noTok.raw.includes("test-tok"), false);
+  const nullBearer = await get2({ authorization: "Bearer null" });
+  assert.equal(nullBearer.status, 503);
+  assert.equal(nullBearer.raw.includes("test-tok"), false);
 });

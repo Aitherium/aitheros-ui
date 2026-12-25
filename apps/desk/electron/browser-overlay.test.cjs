@@ -51,7 +51,8 @@ test("no staged awconnect: inject refuses by name instead of a half overlay", as
   const wc = { isDestroyed: () => false, getURL: () => "https://example.com/" };
   const r = await o.inject(wc);
   assert.equal(r.ok, false);
-  assert.match(r.error, /awconnect/);
+  assert.match(r.error, /adk awconnect install/);
+  assert.doesNotMatch(r.error, /adk awconnect setup/);
 });
 
 

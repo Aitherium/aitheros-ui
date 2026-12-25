@@ -651,14 +651,115 @@ test("bearer: token resolves env first, then ~/.aither/harness_token, else null"
   }
 });
 
-test("bearer: bearerOk is exact and never matches an empty token", () => {
+test("bearer: bearerOk is exact and never matches an empty or whitespace token", () => {
   const req = (authorization) => ({ headers: authorization ? { authorization } : {} });
   assert.equal(bearerOk(req("Bearer abc"), "abc"), true);
   assert.equal(bearerOk(req("Bearer abcd"), "abc"), false);
   assert.equal(bearerOk(req("Bearer ab"), "abc"), false);
   assert.equal(bearerOk(req("Bearer "), ""), false);
+  assert.equal(bearerOk(req("Bearer   "), "   "), false);
   assert.equal(bearerOk(req(undefined), "abc"), false);
   assert.equal(bearerOk(req("Bearer abc"), null), false);
+  assert.equal(bearerOk(req("Bearer null"), null), false);
+  assert.equal(bearerOk(req("Bearer 123"), 123), false);
+});
+
+test("copilot-session: requires bearer auth, preserves Origin 403, normalizes query string, and fails closed", async (context) => {
+  const secret = {
+    authenticated: true,
+    token: "secret-copilot-tok",
+    adk_token: "secret-adk-tok",
+    harness_token: "secret-harness-tok",
+  };
+  let providerCalls = 0;
+  const bridge = createBridgeServer({
+    port: 0,
+    onEvent: () => {},
+    bridgeToken: "bridge-secret-123",
+    copilotSessionProvider: async () => {
+      providerCalls += 1;
+      return secret;
+    },
+  });
+  const address = await bridge.listen();
+  context.after(() => bridge.close());
+
+  const probeA = await requestServer(address, { path: "/api/copilot-session" });
+  assert.equal(probeA.status, 401);
+  assert.equal(probeA.body.includes("secret-"), false);
+
+  const probeQuery = await requestServer(address, { path: "/api/copilot-session?bypass=1" });
+  assert.equal(probeQuery.status, 401);
+  assert.equal(probeQuery.body.includes("secret-"), false);
+
+  const probeB = await requestServer(address, {
+    path: "/api/copilot-session",
+    headers: { authorization: "Bearer wrong-tok" },
+  });
+  assert.equal(probeB.status, 401);
+  assert.equal(probeB.body.includes("secret-"), false);
+
+  const probeC = await requestServer(address, {
+    path: "/api/copilot-session",
+    headers: {
+      origin: "https://evil.example",
+      authorization: "Bearer bridge-secret-123",
+    },
+  });
+  assert.equal(probeC.status, 403);
+  assert.equal(probeC.body.includes("secret-"), false);
+  assert.equal(providerCalls, 0);
+
+  const probeMethod = await requestServer(address, {
+    path: "/api/copilot-session",
+    method: "POST",
+    headers: { authorization: "Bearer bridge-secret-123" },
+  });
+  assert.equal(probeMethod.status, 405);
+
+  const probeD = await requestServer(address, {
+    path: "/api/copilot-session",
+    headers: { authorization: "Bearer bridge-secret-123" },
+  });
+  assert.equal(probeD.status, 200);
+  assert.deepEqual(JSON.parse(probeD.body), secret);
+  assert.equal(providerCalls, 1);
+
+  const noTokenBridge = createBridgeServer({
+    port: 0,
+    onEvent: () => {},
+    bridgeToken: null,
+    copilotSessionProvider: async () => secret,
+  });
+  const addr2 = await noTokenBridge.listen();
+  context.after(() => noTokenBridge.close());
+
+  const probeE = await requestServer(addr2, { path: "/api/copilot-session" });
+  assert.equal(probeE.status, 503);
+  assert.equal(probeE.body.includes("secret-"), false);
+
+  const probeE2 = await requestServer(addr2, {
+    path: "/api/copilot-session",
+    headers: { authorization: "Bearer null" },
+  });
+  assert.equal(probeE2.status, 503);
+  assert.equal(probeE2.body.includes("secret-"), false);
+
+  const wsTokenBridge = createBridgeServer({
+    port: 0,
+    onEvent: () => {},
+    bridgeToken: "   ",
+    copilotSessionProvider: async () => secret,
+  });
+  const addr3 = await wsTokenBridge.listen();
+  context.after(() => wsTokenBridge.close());
+
+  const probeWs = await requestServer(addr3, {
+    path: "/api/copilot-session",
+    headers: { authorization: "Bearer    " },
+  });
+  assert.equal(probeWs.status, 503);
+  assert.equal(probeWs.body.includes("secret-"), false);
 });
 
 // ---- the two desktop surfaces (2026-09-08) --------------------------------------

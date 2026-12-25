@@ -437,7 +437,7 @@ function createOverlay({ dir, session, thread = null, fetchImpl = globalThis.fet
   async function inject(wc) {
     if (!wc || wc.isDestroyed() || !overlayAllowed(wc.getURL())) return { ok: false, error: "not a web page" };
     const sources = bridgeSources();
-    if (!sources) return { ok: false, error: "no awconnect build is staged (adk awconnect setup stages one)" };
+    if (!sources) return { ok: false, error: "no awconnect build is staged (adk awconnect install stages one)" };
     await wc.executeJavaScriptInIsolatedWorld(WORLD, [{ code: SHIM }]);
     const generation = (loops.get(wc) || 0) + 1;
     loops.set(wc, generation);

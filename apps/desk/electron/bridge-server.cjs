@@ -168,7 +168,7 @@ function readBridgeToken({ env = process.env, home = os.homedir() } = {}) {
 }
 
 function bearerOk(request, token) {
-  if (!token) return false;
+  if (typeof token !== "string" || !token.trim()) return false;
   const header = String(request.headers.authorization || "");
   const match = /^Bearer\s+(\S+)\s*$/i.exec(header);
   if (!match) return false;
@@ -466,15 +466,17 @@ function matchesAnyGlob(value, patterns) {
 // Fails CLOSED: no configured token means no mutation, not open mutation.
 function denyUnlessBearer(request, response, token) {
   if (bearerOk(request, token)) return false;
-  const status = token ? 401 : 503;
+  const hasToken = typeof token === "string" && token.trim().length > 0;
+  const status = hasToken ? 401 : 503;
   response.writeHead(status, {
     "content-type": "application/json",
+    "cache-control": "no-store",
     ...(status === 401 ? { "www-authenticate": 'Bearer realm="awdesk"' } : {}),
   });
   response.end(
     JSON.stringify({
       ok: false,
-      error: token
+      error: hasToken
         ? "bearer required: Authorization: Bearer <AITHER_HARNESS_TOKEN or ~/.aither/harness_token>"
         : "no bridge token configured (start the adk daemon once, or set AITHER_HARNESS_TOKEN)",
     }),
@@ -1907,14 +1909,16 @@ function createBridgeServer({
       }
     }
 
-    if (request.url && (request.url.startsWith("/copilot/") || request.url === "/api/copilot-session")) {
+    const copilotPath = String(request.url || "").split("?")[0];
+    if (copilotPath && (copilotPath.startsWith("/copilot/") || copilotPath === "/api/copilot-session")) {
       if (origin && !deskOriginAllowed(origin) && !/^http:\/\/127\.0\.0\.1:(9446|47931)$/.test(origin)) {
         response.writeHead(403);
         response.end();
         return;
       }
-      if (request.url === "/api/copilot-session") {
+      if (copilotPath === "/api/copilot-session") {
         if (request.method !== "GET") { response.writeHead(405, { allow: "GET" }); response.end(); return; }
+        if (denyUnlessBearer(request, response, token)) return;
         Promise.resolve()
           .then(() => (typeof copilotSessionProvider === "function" ? copilotSessionProvider() : { authenticated: false, token: "" }))
           .then((sess) => {

@@ -48,7 +48,10 @@ test("load: once per folder, through ses.extensions when Electron has it", async
   const b = await ext.loadAwconnect(ses, { dir: "C:\\aw" });
   assert.equal(a.ok && b.ok, true);
   assert.equal(loaded.length, 1);
-  assert.equal((await ext.loadAwconnect(ses, { dir: null })).ok, false);
+  const missing = await ext.loadAwconnect(ses, { dir: null });
+  assert.equal(missing.ok, false);
+  assert.match(missing.error, /adk awconnect install/);
+  assert.doesNotMatch(missing.error, /adk awconnect setup/);
   assert.equal((await ext.loadAwconnect({}, { dir: "C:\\aw" })).ok, false);
 });
 
