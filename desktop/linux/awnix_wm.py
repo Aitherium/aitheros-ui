@@ -157,6 +157,7 @@ DESK_USER_APP_MARKERS = (
     "hera",
     "atlas",
     "popped out",
+    "assistant panel",
 )
 
 TASKBAR_TITLES = frozenset({"aither taskbar", "aither taskbar · open"})
@@ -625,6 +626,17 @@ def classify_window(
         or (not cls_low and (not title_low or title_low in DESK_CHROME_TITLES))
     ):
         return _result("chrome")
+
+    # 3b. Detached AitherBrowser assistant/awcopilot panel (`Assistant panel — Aither`):
+    # stays floating/draggable without Stage Manager swallowing or tile-retile hijacking it.
+    if cls_low == "desk" and (
+        title_low == "assistant panel — aither"
+        or title_low.startswith("assistant panel —")
+        or init_title_low == "assistant panel — aither"
+        or init_title_low.startswith("assistant panel —")
+        or title_low == "awcopilot — aither"
+    ):
+        return _result("hud") if pinned else _result("utility")
 
     # 4. Extension manifest overrides
     roles_map = ext_roles if ext_roles is not None else load_extension_roles(home=home)
