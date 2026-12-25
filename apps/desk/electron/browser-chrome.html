@@ -227,7 +227,7 @@
   /* The extra controls (pop out, share) take a title's room only while the tab is hovered or
      focused. A popped tab keeps its dock-back arrow and a shared tab its lit mark: those are state. */
   .tab .x.pop, .tab .x.share:not(.on) { display: none; }
-  .tab:hover .x.pop, .tab:focus-within .x.pop, .tab.popped .x.pop,
+  .tab.popped .x.pop,
   .tab:hover .x.share, .tab:focus-within .x.share { display: block; }
   .tab:hover { background: var(--surface-900, var(--panel)); color: var(--fg); }
   .tab.active { background: var(--bg); border-color: var(--line); color: var(--fg); }
@@ -1136,15 +1136,17 @@
         badge.setAttribute("aria-label", `${t.badge} waiting`);
         tab.append(badge);
       }
-      // Pop out into its own window (put it on any monitor); a popped tab docks back.
-      // Shown on hover / focus only (CSS), so a narrow tab keeps its title.
-      const pop = document.createElement("button");
-      pop.className = "x pop";
-      pop.textContent = t.popped ? "\u21a9" : "\u29c9";
-      pop.title = t.popped ? "Dock back into the browser" : "Pop out into its own window";
-      pop.setAttribute("aria-label", pop.title);
-      pop.onclick = (e) => { e.stopPropagation(); void (t.popped ? api.dock(t.id) : api.popOut(t.id)); };
-      tab.append(pop);
+      // A popped tab shows a dock-back arrow. Explicit pop-out lives in the right-click menu
+      // so hover layout shifts never trigger accidental pop-outs on narrow tabs.
+      if (t.popped) {
+        const pop = document.createElement("button");
+        pop.className = "x pop";
+        pop.textContent = "\u21a9";
+        pop.title = "Dock back into the browser";
+        pop.setAttribute("aria-label", pop.title);
+        pop.onclick = (e) => { e.stopPropagation(); void api.dock(t.id); };
+        tab.append(pop);
+      }
       // Share with agent: the owner's tabs are hidden from agents (id only) until shared.
       if (t.by === "you" && t.kind === "web") {
         const share = document.createElement("button");
