@@ -367,7 +367,12 @@ def load_layout_mode() -> str:
     return "cascade"
 
 
-def save_layout_mode(mode: str, *, manual: Optional[bool] = None) -> None:
+def save_layout_mode(
+    mode: str,
+    *,
+    manual: Optional[bool] = None,
+    hearth_opt_in: Optional[bool] = None,
+) -> None:
     if mode == "stage":
         mode = "cascade"
     if mode not in ("tile", "cascade", "zen", "activity"):
@@ -378,6 +383,14 @@ def save_layout_mode(mode: str, *, manual: Optional[bool] = None) -> None:
         payload["manual"] = bool(manual)
     elif mode == "tile" and prev.get("manual"):
         payload["manual"] = True
+    if mode == "cascade":
+        if hearth_opt_in is not None:
+            if hearth_opt_in:
+                payload["hearth_opt_in"] = True
+        elif manual is True and _is_hearth_ui_shell() and not _is_zen_desktop():
+            payload["hearth_opt_in"] = True
+        elif prev.get("hearth_opt_in"):
+            payload["hearth_opt_in"] = True
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
     tmp = STATE_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload), encoding="utf-8")
@@ -392,6 +405,21 @@ def _active_ui_shell() -> str:
     except Exception:
         pass
     return ""
+
+
+def _is_hearth_ui_shell() -> bool:
+    return _active_ui_shell() in ("hearth", "family", "seed", "aither-hearth")
+
+
+def _is_zen_desktop() -> bool:
+    cfg_p = Path.home() / ".config/awnix/desktop.json"
+    try:
+        if cfg_p.is_file():
+            lm = str(json.loads(cfg_p.read_text(encoding="utf-8")).get("layout_mode") or "").strip().lower()
+            return lm in ("zen", "minimal")
+    except Exception:
+        pass
+    return False
 
 
 def load_stage_config() -> Dict[str, Any]:
@@ -1499,6 +1527,8 @@ def park_active_window(addr: str = "") -> Dict[str, Any]:
     taddr = str(target["address"])
     tcls = str(target.get("class") or "")
     ttitle = str(target.get("title") or "")
+    if hypr_batch is _HYPR_BATCH_DEFAULT and _is_hearth_ui_shell() and not _is_zen_desktop():
+        save_layout_mode("cascade", manual=True, hearth_opt_in=True)
     _add_explicit_park(taddr)
     if ws_id > 0:
         if _awnix_wm is not None:
@@ -1738,13 +1768,13 @@ def restore_all_staged_windows(*, retile: bool = True) -> Dict[str, Any]:
 
 
 def maybe_auto_activate_stage() -> bool:
-    """Activate Stage Manager (`cascade`) automatically unless user manually chose `tile` or active shell is Hearth."""
+    """Activate Stage Manager (`cascade`) automatically unless user manually chose `tile` or active non-Zen shell is Hearth without opt-in."""
     cfg = load_stage_config()
     if not bool(cfg.get("auto_activate", True)):
         return False
-    if _active_ui_shell() == "hearth":
-        return False
     raw = _read_layout_state_raw()
+    if _is_hearth_ui_shell() and not _is_zen_desktop() and not bool(raw.get("hearth_opt_in")):
+        return False
     mode = load_layout_mode()
     if mode == "tile" and raw.get("manual") is True:
         return False
@@ -3149,7 +3179,9 @@ def _run_daemon() -> int:
                     _osd("◫ Auto-Tile", "Stage Manager off · all windows restored")
                 return res
             if cmd == "toggle":
-                if load_layout_mode() == "cascade":
+                raw_st = _read_layout_state_raw()
+                hearth_suspended = _is_hearth_ui_shell() and not _is_zen_desktop() and not bool(raw_st.get("hearth_opt_in"))
+                if load_layout_mode() == "cascade" and not hearth_suspended:
                     return _handle_ipc_cmd({"cmd": "off", "announce": msg.get("announce", True)})
                 return _handle_ipc_cmd({"cmd": "on", "announce": msg.get("announce", True)})
             if cmd == "promote":
@@ -3317,7 +3349,9 @@ def main(argv: List[str]) -> int:
         print(json.dumps(res))
         return 0
     if cmd in ("toggle", "on", "off", "promote", "pair", "park", "next", "prev", "peek", "refresh", "autohide"):
-        _ensure_daemon_running()
+        # Never spawn `awnix-stage.service` just to execute `off` (prevents suspend/boot start+kill churn).
+        if cmd != "off":
+            _ensure_daemon_running()
         payload: Dict[str, Any] = {"cmd": cmd}
         if cmd == "off" and os.environ.get("AWNIX_STAGE_SUSPEND") == "1":
             payload["suspend"] = True
@@ -3330,7 +3364,9 @@ def main(argv: List[str]) -> int:
         res = send_ipc(payload, timeout=1.8)
         if res is None:
             # Direct fallback even if daemon couldn't start
-            if cmd == "on" or (cmd == "toggle" and load_layout_mode() != "cascade"):
+            raw_st = _read_layout_state_raw()
+            hearth_suspended = _is_hearth_ui_shell() and not _is_zen_desktop() and not bool(raw_st.get("hearth_opt_in"))
+            if cmd == "on" or (cmd == "toggle" and (load_layout_mode() != "cascade" or hearth_suspended)):
                 save_layout_mode("cascade", manual=True)
                 res = stage_workspace()
             elif cmd == "off" or cmd == "toggle":
