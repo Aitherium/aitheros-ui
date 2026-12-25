@@ -103,20 +103,41 @@ def test_health_and_strata_ui_routes(strata_server):
         assert code == 200
         assert "text/html" in ctype
         html_text = raw.decode("utf-8")
-        assert "#07080B" in html_text
-        assert "#0C0E13" in html_text
+        # Calm flat dark-neutral simplified UI markers
+        assert "#111214" in html_text
+        assert "#16181c" in html_text
         assert 'id="tiers-bar"' in html_text
-        assert "Hot NVMe" in html_text
-        assert "Warm Mesh" in html_text
-        assert "Cold MinIO" in html_text
-        assert "Archive" in html_text
+        assert 'id="storage-details"' in html_text
+        assert 'id="sel-bar"' in html_text
+        assert 'id="btn-inspector"' in html_text
+        assert 'id="inspector"' in html_text
         assert 'id="tokengate-panel"' in html_text
         assert "/api/strata/tokengate/ask" in html_text
+        # Honest client-side Type Filter (not masquerading as Tier Filter)
+        assert 'id="type-pills"' in html_text
+        assert "_itemMatchesType" in html_text
+        assert "Tier Filter" not in html_text
+        assert "_itemMatchesTier" not in html_text
+        # Zero :8114 Strata fallback labels or neon gradients
+        assert ":8114" not in html_text
+        assert "#00E5FF" not in html_text
+        assert "#8B5CF6" not in html_text
+        assert "radial-gradient" not in html_text
+
+
+def test_strata_probe_urls_and_no_raw_hyprctl():
+    mod = _load_server_module("awnix_strata_probe_urls_test")
+    urls = mod._strata_probe_urls()
+    assert "https://127.0.0.1:8136" in urls
+    assert "https://100.64.0.2:8136" in urls
+    assert all(":8114" not in u for u in urls)
+    assert not hasattr(mod, "_count_local_objects")
+    src = SERVER_SCRIPT.read_text(encoding="utf-8")
+    assert '"hyprctl"' not in src
 
 
 def test_tiers_offline_honest_reporting(strata_server, monkeypatch):
     mod, base = strata_server
-    # Point probe exclusively at a closed local port so test is deterministic and fast
     monkeypatch.setattr(mod, "_strata_probe_urls", lambda: ["http://127.0.0.1:1"])
     monkeypatch.setenv("AWNIX_STRATA_PROBE_TIMEOUT", "0.2")
 
@@ -125,40 +146,97 @@ def test_tiers_offline_honest_reporting(strata_server, monkeypatch):
     data = json.loads(raw.decode("utf-8"))
     assert data["ok"] is True
     assert data["strata_online"] is False
+    assert data["strata_reachable"] is False
     assert data["status"] == "local-only"
-
-    tiers = {t["tier"]: t for t in data["tiers"]}
-    assert set(tiers.keys()) == {"hot", "warm", "cold", "archive"}
-
-    required_fields = {"tier", "label", "status", "used_bytes", "total_bytes", "object_count", "source"}
-    for card in tiers.values():
-        assert required_fields.issubset(card.keys())
-
-    assert tiers["hot"]["label"] == "Hot NVMe"
-    assert tiers["hot"]["status"] == "local-only"
-    assert tiers["hot"]["total_bytes"] > 0
-    assert tiers["hot"]["source"] == "local-nvme"
-
-    for remote_key in ("warm", "cold", "archive"):
-        assert tiers[remote_key]["status"] == "offline"
-        assert tiers[remote_key]["used_bytes"] == 0
+    assert data["tiers"] == []
+    # Local NVMe is measured separately from remote Strata with zero dotfile object_count lie
+    ld = data["local_disk"]
+    assert ld["label"] == "Local NVMe"
+    assert ld["total_bytes"] > 0
+    assert "object_count" not in ld
 
 
-def test_tiers_live_strata_probe(strata_server, monkeypatch):
+def test_tiers_live_real_strata_health_and_stats(strata_server, monkeypatch):
     mod, base = strata_server
+    seen_paths = []
 
     class _MockStrata(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             return
 
         def do_GET(self):
-            payload = {
-                "tiers": [
-                    {"tier": "warm", "status": "online", "used_bytes": 1048576, "total_bytes": 10485760, "object_count": 42, "source": "mesh-cache"},
-                    {"tier": "cold", "status": "online", "used_bytes": 52428800, "total_bytes": 524288000, "object_count": 310, "source": "minio:8114"},
-                    {"tier": "archive", "status": "online", "used_bytes": 1073741824, "total_bytes": 4294967296, "object_count": 1200, "source": "glacier-vault"},
-                ]
-            }
+            seen_paths.append(self.path)
+            if self.path == "/strata/platform/health":
+                payload = {
+                    "status": "healthy",
+                    "service": "AitherStrata",
+                    "artifacts": 15,
+                    "tiers": {
+                        "hot": {
+                            "path": "/app/AitherOS/Library/Data/Strata/hot",
+                            "disk_total_bytes": 1794151653376,
+                            "disk_free_bytes": 66266812416,
+                            "disk_used_pct": 96.3,
+                            "status": "healthy",
+                        },
+                        "warm": {
+                            "path": "/app/AitherOS/Library/Data/Strata/warm",
+                            "disk_total_bytes": 1794151653376,
+                            "disk_free_bytes": 66266812416,
+                            "disk_used_pct": 96.3,
+                            "status": "healthy",
+                        },
+                        "cold": {"backend": "s3", "status": "connected"},
+                        "cache": {
+                            "path": "/mnt/strata-bulk/cache",
+                            "disk_total_bytes": 4000768323584,
+                            "disk_free_bytes": 65356980224,
+                            "disk_used_pct": 98.4,
+                            "status": "healthy",
+                        },
+                    },
+                }
+            elif self.path == "/strata/stats":
+                payload = {
+                    "hot": {
+                        "backend": "local",
+                        "path": "/app/AitherOS/Library/Data/Strata/hot",
+                        "used_bytes": 30646542607,
+                        "max_bytes": 107374182400,
+                        "file_count": 68673,
+                        "usage_percent": 28.54,
+                        "scan_status": "scanning",
+                    },
+                    "warm": {
+                        "backend": "local",
+                        "path": "/app/AitherOS/Library/Data/Strata/warm",
+                        "used_bytes": 12989138567,
+                        "max_bytes": 536870912000,
+                        "file_count": 1993142,
+                        "usage_percent": 2.42,
+                        "scan_status": "scanning",
+                    },
+                    "cold": {
+                        "backend": "s3",
+                        "bucket": "aither-strata",
+                        "endpoint": "https://aitheros-minio:9000",
+                        "circuit_open": False,
+                        "status": "active",
+                    },
+                    "cache": {
+                        "backend": "local",
+                        "path": "/mnt/strata-bulk/cache",
+                        "used_bytes": 373676,
+                        "max_bytes": 53687091200,
+                        "file_count": 12,
+                        "usage_percent": 0.0,
+                        "scan_status": "cached",
+                    },
+                }
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
             raw = json.dumps(payload).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -168,23 +246,131 @@ def test_tiers_live_strata_probe(strata_server, monkeypatch):
 
     mock_srv, mock_url = _start_mock_server(_MockStrata)
     try:
-        monkeypatch.setenv("AITHER_STRATA_URL", mock_url)
+        monkeypatch.setattr(mod, "_strata_probe_urls", lambda: [mock_url])
         monkeypatch.setenv("AWNIX_STRATA_PROBE_TIMEOUT", "1.0")
         code, _, raw = _http_req(f"{base}/api/strata/tiers?force=1")
         assert code == 200
         data = json.loads(raw.decode("utf-8"))
+        assert "/api/tiers" not in seen_paths
+        assert "/strata/platform/health" in seen_paths
+        assert "/strata/stats" in seen_paths
         assert data["ok"] is True
         assert data["strata_online"] is True
-        assert data["strata_url"] == mock_url
+        assert data["status"] == "online"
+        assert data["artifacts"] == 15
+        assert data["disk_health"] == "critical"
+        assert data["worst_disk_pct"] == 98.4
+        assert set(data["warning_tiers"]) == {"hot", "warm", "cache"}
+        assert len(data["shared_volumes"]) == 1
+        assert data["shared_volumes"][0]["tiers"] == ["hot", "warm"]
+
         tiers = {t["tier"]: t for t in data["tiers"]}
-        assert tiers["hot"]["status"] == "online"
-        assert tiers["warm"]["status"] == "online"
-        assert tiers["warm"]["object_count"] == 42
-        assert tiers["cold"]["object_count"] == 310
-        assert tiers["archive"]["object_count"] == 1200
+        # No archive emitted by backend -> must NOT fabricate an archive row
+        assert set(tiers.keys()) == {"hot", "warm", "cache", "cold"}
+        assert tiers["hot"]["used_bytes"] == 30646542607
+        assert tiers["hot"]["file_count"] == 68673
+        assert tiers["hot"]["disk_used_pct"] == 96.3
+        assert tiers["hot"]["disk_health"] == "critical"
+        assert tiers["warm"]["file_count"] == 1993142
+        assert tiers["cache"]["disk_used_pct"] == 98.4
+        # Cold S3 missing used_bytes/file_count must NOT lie with 0
+        assert tiers["cold"]["used_bytes"] is None
+        assert tiers["cold"]["used_h"] == "—"
+        assert tiers["cold"]["file_count"] is None
+        assert tiers["cold"]["bucket"] == "aither-strata"
+        assert tiers["cold"]["status"] == "connected"
     finally:
         mock_srv.shutdown()
         mock_srv.server_close()
+
+
+def test_tiers_404_and_partial_telemetry_honest_states(strata_server, monkeypatch):
+    mod, base = strata_server
+
+    # Case 1: /health returns 200, /strata/* missing/empty -> NEVER report fake 0 B online cards
+    class _EmptyStrata(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def do_GET(self):
+            if self.path == "/strata/platform/health":
+                raw = json.dumps({"status": "healthy"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv1, url1 = _start_mock_server(_EmptyStrata)
+    try:
+        monkeypatch.setattr(mod, "_strata_probe_urls", lambda: [url1])
+        code, _, raw = _http_req(f"{base}/api/strata/tiers?force=1")
+        assert code == 200
+        d = json.loads(raw.decode("utf-8"))
+        assert d["strata_online"] is False
+        assert d["strata_reachable"] is True
+        assert d["status"] == "unavailable"
+        assert d["tiers"] == []
+    finally:
+        srv1.shutdown()
+        srv1.server_close()
+
+    # Case 2: archive emitted + disk warning (91.5%) + circuit_open degraded + missing quota
+    class _ArchiveAndWarnStrata(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def do_GET(self):
+            if self.path == "/strata/platform/health":
+                payload = {
+                    "tiers": {
+                        "hot": {"disk_total_bytes": 1000, "disk_free_bytes": 85, "disk_used_pct": 91.5, "status": "healthy"},
+                        "archive": {"path": "/mnt/archive", "disk_total_bytes": 2000, "disk_free_bytes": 1000, "disk_used_pct": 50.0, "status": "healthy"},
+                    }
+                }
+            elif self.path == "/strata/stats":
+                payload = {
+                    "cold": {"backend": "s3", "bucket": "bkt", "used_bytes": 0, "file_count": 0, "circuit_open": True, "status": "active"},
+                    "archive": {"backend": "local", "used_bytes": 500, "max_bytes": 1000, "file_count": 7},
+                }
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv2, url2 = _start_mock_server(_ArchiveAndWarnStrata)
+    try:
+        monkeypatch.setattr(mod, "_strata_probe_urls", lambda: [url2])
+        code, _, raw = _http_req(f"{base}/api/strata/tiers?force=1")
+        assert code == 200
+        d = json.loads(raw.decode("utf-8"))
+        assert d["strata_online"] is True
+        assert d["disk_health"] == "warning"
+        assert d["warning_tiers"] == ["hot"]
+        tiers = {t["tier"]: t for t in d["tiers"]}
+        assert "archive" in tiers
+        assert tiers["archive"]["file_count"] == 7
+        assert tiers["hot"]["used_bytes"] is None
+        assert tiers["hot"]["disk_health"] == "warning"
+        # Explicit numeric 0 preserved (not turned into None) and circuit_open -> degraded
+        assert tiers["cold"]["used_bytes"] == 0
+        assert tiers["cold"]["file_count"] == 0
+        assert tiers["cold"]["status"] == "degraded"
+        # Missing warm tier is honestly unavailable
+        assert tiers["warm"]["status"] == "unavailable"
+        assert tiers["warm"]["used_bytes"] is None
+    finally:
+        srv2.shutdown()
+        srv2.server_close()
 
 
 def test_tokengate_path_traversal_rejected(strata_server):

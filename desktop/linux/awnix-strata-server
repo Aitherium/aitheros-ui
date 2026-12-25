@@ -762,8 +762,6 @@ def _strata_probe_urls() -> List[str]:
     for default_url in (
         "https://127.0.0.1:8136",
         "https://100.64.0.2:8136",
-        "https://127.0.0.1:8114",
-        "https://100.64.0.2:8114",
     ):
         if default_url not in urls:
             urls.append(default_url)
@@ -818,32 +816,42 @@ def _http_post_json(url: str, payload: Dict[str, Any], timeout: float = 4.0) -> 
         return None
 
 
-def _count_local_objects(root: Path, limit: int = 5000) -> int:
-    count = 0
-    try:
-        with os.scandir(root) as it:
-            for _ in it:
-                count += 1
-                if count >= limit:
-                    break
-    except Exception:
-        return 0
-    return count
+def _opt_int(val: Any) -> Optional[int]:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return int(val)
+    return None
 
 
-def _probe_strata_service(timeout: float = 4.5) -> Tuple[bool, str, Dict[str, Any], List[str]]:
+def _opt_float(val: Any) -> Optional[float]:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    return None
+
+
+def _disk_health_level(used_pct: Optional[float]) -> str:
+    if used_pct is None:
+        return "unknown"
+    if used_pct >= 95.0:
+        return "critical"
+    if used_pct >= 90.0:
+        return "warning"
+    return "ok"
+
+
+def _probe_strata_service(
+    timeout: float = 4.5,
+) -> Tuple[bool, str, Optional[Dict[str, Any]], Optional[Dict[str, Any]], List[str]]:
     probed = _strata_probe_urls()
     for base in probed:
-        for suffix in ("/health", "/api/tiers"):
-            res = _http_get_json(f"{base}{suffix}", timeout=timeout)
-            if res is not None:
-                # If /health succeeded, opportunistically fetch /api/tiers for live tier stats
-                if suffix == "/health":
-                    tiers_res = _http_get_json(f"{base}/api/tiers", timeout=timeout)
-                    if tiers_res is not None:
-                        res = tiers_res
-                return True, base, res, probed
-    return False, "", {}, probed
+        health_res = _http_get_json(f"{base}/strata/platform/health", timeout=timeout)
+        stats_res = _http_get_json(f"{base}/strata/stats", timeout=timeout)
+        if health_res is not None or stats_res is not None:
+            return True, base, health_res, stats_res, probed
+    return False, "", None, None, probed
 
 
 def get_strata_tiers(force: bool = False) -> Dict[str, Any]:
@@ -853,75 +861,206 @@ def get_strata_tiers(force: bool = False) -> Dict[str, Any]:
             return _TIERS_CACHE["data"]
 
     timeout = float(os.environ.get("AWNIX_STRATA_PROBE_TIMEOUT", "4.5"))
-    strata_online, strata_url, remote_data, probed = _probe_strata_service(timeout=timeout)
+    reachable, strata_url, health_data, stats_data, probed = _probe_strata_service(timeout=timeout)
+    strata_host = urllib.parse.urlparse(strata_url).netloc if strata_url else ""
 
+    # 1. Local NVMe (always independent from remote AitherStrata)
+    local_home = Path.home()
     try:
-        du = shutil.disk_usage(str(HOME))
-        hot_used, hot_total = int(du.used), int(du.total)
+        du = shutil.disk_usage(str(local_home))
+        local_total = int(du.total)
+        local_used = int(du.used)
+        local_free = int(du.free)
+        local_pct: Optional[float] = round((local_used / local_total) * 100.0, 1) if local_total > 0 else None
     except Exception:
-        hot_used, hot_total = 0, 0
-    hot_objs = _count_local_objects(HOME)
+        local_total = local_used = local_free = 0
+        local_pct = None
+    local_disk = {
+        "label": "Local NVMe",
+        "host": socket.gethostname(),
+        "path": str(local_home),
+        "total_bytes": local_total,
+        "used_bytes": local_used,
+        "free_bytes": local_free,
+        "used_pct": local_pct,
+        "total_h": _human_size(local_total) if local_total > 0 else "—",
+        "used_h": _human_size(local_used) if local_total > 0 else "—",
+        "free_h": _human_size(local_free) if local_total > 0 else "—",
+        "disk_health": _disk_health_level(local_pct),
+    }
 
-    # Index any remote tier info by tier key if provided
-    remote_by_tier: Dict[str, Dict[str, Any]] = {}
-    if isinstance(remote_data.get("tiers"), list):
-        for entry in remote_data["tiers"]:
-            if isinstance(entry, dict) and entry.get("tier"):
-                remote_by_tier[str(entry["tier"]).lower()] = entry
-    else:
-        for key in ("hot", "warm", "cold", "archive"):
-            if isinstance(remote_data.get(key), dict):
-                remote_by_tier[key] = remote_data[key]
+    # 2. Remote AitherStrata telemetry (/strata/platform/health + /strata/stats)
+    health_tiers: Dict[str, Dict[str, Any]] = {}
+    if isinstance(health_data, dict) and isinstance(health_data.get("tiers"), dict):
+        for k, v in health_data["tiers"].items():
+            if isinstance(v, dict):
+                health_tiers[str(k).lower()] = v
 
-    def _build_card(
-        tier: str,
-        label: str,
-        default_status: str,
-        used_bytes: int,
-        total_bytes: int,
-        object_count: int,
-        source: str,
-    ) -> Dict[str, Any]:
-        pct = round((used_bytes / total_bytes) * 100.0, 1) if total_bytes > 0 else 0.0
-        return {
-            "tier": tier,
-            "label": label,
-            "status": default_status,
-            "used_bytes": used_bytes,
-            "total_bytes": total_bytes,
-            "used_h": _human_size(used_bytes) if used_bytes >= 0 else "—",
-            "total_h": _human_size(total_bytes) if total_bytes > 0 else "—",
-            "pct": pct,
-            "object_count": object_count,
-            "source": source,
-        }
+    stats_tiers: Dict[str, Dict[str, Any]] = {}
+    if isinstance(stats_data, dict):
+        for k, v in stats_data.items():
+            if isinstance(v, dict) and str(k).lower() in ("hot", "warm", "cache", "cold", "archive"):
+                stats_tiers[str(k).lower()] = v
 
-    hot_status = "online" if strata_online else "local-only"
-    hot_card = _build_card("hot", "Hot NVMe", hot_status, hot_used, hot_total, hot_objs, "local-nvme")
+    has_remote_telemetry = bool(health_tiers or stats_tiers)
+    strata_online = reachable and has_remote_telemetry
 
-    def _remote_tier_card(tier_key: str, label: str) -> Dict[str, Any]:
-        if not strata_online:
-            return _build_card(tier_key, label, "offline", 0, 0, 0, "strata:8136 (offline)")
-        rt = remote_by_tier.get(tier_key, {})
-        st = str(rt.get("status") or "online")
-        used_b = int(rt.get("used_bytes") or 0)
-        tot_b = int(rt.get("total_bytes") or 0)
-        objs = int(rt.get("object_count") or 0)
-        src = str(rt.get("source") or strata_url)
-        return _build_card(tier_key, label, st, used_b, tot_b, objs, src)
+    labels = {
+        "hot": "Hot",
+        "warm": "Warm",
+        "cache": "Cache",
+        "cold": "Cold (S3)",
+        "archive": "Archive",
+    }
+    tier_order = ["hot", "warm", "cache", "cold"]
+    if "archive" in health_tiers or "archive" in stats_tiers:
+        tier_order.append("archive")
 
-    tiers = [
-        hot_card,
-        _remote_tier_card("warm", "Warm Mesh"),
-        _remote_tier_card("cold", "Cold MinIO"),
-        _remote_tier_card("archive", "Archive"),
+    tiers: List[Dict[str, Any]] = []
+    warning_tiers: List[str] = []
+    worst_disk_pct: Optional[float] = None
+    vol_map: Dict[Tuple[int, int], List[str]] = {}
+
+    if strata_online:
+        for key in tier_order:
+            h_info = health_tiers.get(key)
+            s_info = stats_tiers.get(key)
+            if h_info is None and s_info is None:
+                tiers.append({
+                    "tier": key,
+                    "label": labels.get(key, key.title()),
+                    "kind": "s3" if key == "cold" else "local",
+                    "status": "unavailable",
+                    "path": "",
+                    "used_bytes": None,
+                    "max_bytes": None,
+                    "total_bytes": None,
+                    "used_h": "—",
+                    "max_h": "—",
+                    "quota_pct": None,
+                    "file_count": None,
+                    "object_count": None,
+                    "scan_status": "",
+                    "disk_total_bytes": None,
+                    "disk_free_bytes": None,
+                    "disk_used_pct": None,
+                    "disk_total_h": "—",
+                    "disk_free_h": "—",
+                    "disk_health": "unknown",
+                    "bucket": "",
+                    "endpoint": "",
+                    "circuit_open": False,
+                    "source": strata_host or strata_url,
+                })
+                continue
+
+            h_d = h_info or {}
+            s_d = s_info or {}
+            backend = str(s_d.get("backend") or h_d.get("backend") or ("s3" if key == "cold" else "local")).lower()
+            circuit_open = bool(s_d.get("circuit_open", False))
+
+            used_b = _opt_int(s_d.get("used_bytes"))
+            max_b = _opt_int(s_d.get("max_bytes"))
+            file_count = _opt_int(s_d.get("file_count"))
+            if file_count is None:
+                file_count = _opt_int(s_d.get("object_count"))
+            quota_pct = _opt_float(s_d.get("usage_percent"))
+            if quota_pct is None and used_b is not None and max_b and max_b > 0:
+                quota_pct = round((used_b / max_b) * 100.0, 1)
+            elif quota_pct is not None:
+                quota_pct = round(quota_pct, 1)
+
+            disk_total_b = _opt_int(s_d.get("disk_total_bytes"))
+            if disk_total_b is None:
+                disk_total_b = _opt_int(h_d.get("disk_total_bytes"))
+            disk_free_b = _opt_int(s_d.get("disk_free_bytes"))
+            if disk_free_b is None:
+                disk_free_b = _opt_int(h_d.get("disk_free_bytes"))
+            disk_used_pct = _opt_float(s_d.get("disk_used_pct"))
+            if disk_used_pct is None:
+                disk_used_pct = _opt_float(h_d.get("disk_used_pct"))
+            if disk_used_pct is None and disk_total_b and disk_total_b > 0 and disk_free_b is not None:
+                disk_used_pct = round(((disk_total_b - disk_free_b) / disk_total_b) * 100.0, 1)
+            elif disk_used_pct is not None:
+                disk_used_pct = round(disk_used_pct, 1)
+
+            dh = _disk_health_level(disk_used_pct)
+            if disk_used_pct is not None:
+                if worst_disk_pct is None or disk_used_pct > worst_disk_pct:
+                    worst_disk_pct = disk_used_pct
+                if dh in ("warning", "critical"):
+                    warning_tiers.append(key)
+            if disk_total_b and disk_free_b is not None and backend != "s3":
+                vol_map.setdefault((disk_total_b, disk_free_b), []).append(key)
+
+            raw_status = str(h_d.get("status") or s_d.get("status") or "").strip().lower()
+            if circuit_open:
+                tier_status = "degraded"
+            elif raw_status:
+                tier_status = raw_status
+            elif used_b is not None or disk_total_b is not None:
+                tier_status = "healthy"
+            else:
+                tier_status = "unavailable"
+
+            bucket = str(s_d.get("bucket") or h_d.get("bucket") or "")
+            endpoint = str(s_d.get("endpoint") or h_d.get("endpoint") or "")
+            source = f"{bucket}" if bucket else (strata_host or strata_url)
+
+            tiers.append({
+                "tier": key,
+                "label": labels.get(key, key.title()),
+                "kind": backend,
+                "status": tier_status,
+                "path": str(s_d.get("path") or h_d.get("path") or ""),
+                "used_bytes": used_b,
+                "max_bytes": max_b,
+                "total_bytes": disk_total_b if disk_total_b is not None else max_b,
+                "used_h": _human_size(used_b) if used_b is not None else "—",
+                "max_h": _human_size(max_b) if max_b is not None else "—",
+                "quota_pct": quota_pct,
+                "file_count": file_count,
+                "object_count": file_count,
+                "scan_status": str(s_d.get("scan_status") or ""),
+                "disk_total_bytes": disk_total_b,
+                "disk_free_bytes": disk_free_b,
+                "disk_used_pct": disk_used_pct,
+                "disk_total_h": _human_size(disk_total_b) if disk_total_b is not None else "—",
+                "disk_free_h": _human_size(disk_free_b) if disk_free_b is not None else "—",
+                "disk_health": dh,
+                "bucket": bucket,
+                "endpoint": endpoint,
+                "circuit_open": circuit_open,
+                "source": source,
+            })
+
+    shared_volumes = [
+        {"tiers": tlist, "disk_total_bytes": tb, "disk_free_bytes": fb, "disk_total_h": _human_size(tb), "disk_free_h": _human_size(fb)}
+        for (tb, fb), tlist in vol_map.items()
+        if len(tlist) > 1
     ]
+
+    artifacts = _opt_int(health_data.get("artifacts")) if isinstance(health_data, dict) else None
+    if strata_online:
+        overall_status = "online"
+    elif reachable:
+        overall_status = "unavailable"
+    else:
+        overall_status = "local-only"
 
     result = {
         "ok": True,
         "strata_online": strata_online,
+        "strata_reachable": reachable,
         "strata_url": strata_url,
-        "status": "online" if strata_online else "local-only",
+        "strata_host": strata_host,
+        "status": overall_status,
+        "artifacts": artifacts,
+        "disk_health": _disk_health_level(worst_disk_pct),
+        "worst_disk_pct": worst_disk_pct,
+        "warning_tiers": warning_tiers,
+        "shared_volumes": shared_volumes,
+        "local_disk": local_disk,
         "probed": probed,
         "tiers": tiers,
         "ts": now,
@@ -1199,488 +1338,584 @@ HTML_PAGE = r"""<!doctype html>
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>AitherStrata — Mesh File Manager</title>
+<title>Strata — File Manager</title>
 <style>
   :root {
-    --bg: #07080B;
-    --panel: #0C0E13;
-    --card: #0C0E13;
-    --card-h: #131722;
-    --line: rgba(148,163,184,0.14);
-    --line-hi: rgba(0,229,255,0.42);
-    --text: #E8F0F8;
-    --muted: #8B9BB4;
-    --cyan: #00E5FF;
-    --violet: #8B5CF6;
-    --green: #34D399;
-    --amber: #F59E0B;
-    --red: #FB7185;
+    --bg: #111214;
+    --surface: #16181c;
+    --surface-2: #1f2228;
+    --surface-3: #272b33;
+    --line: rgba(255, 255, 255, 0.08);
+    --line-strong: rgba(255, 255, 255, 0.16);
+    --text: #e6e8ec;
+    --muted: #9096a2;
+    --subtle: #656c78;
+    --accent: #6ea8fe;
+    --accent-soft: rgba(110, 168, 254, 0.14);
+    --ok: #5cb874;
+    --warn: #e5a83c;
+    --danger: #e06c75;
+    --danger-soft: rgba(224, 108, 117, 0.14);
   }
   * { box-sizing: border-box; }
   html, body {
     margin: 0; padding: 0; height: 100%; overflow: hidden;
     background: var(--bg); color: var(--text);
-    font-family: "Inter", system-ui, -apple-system, sans-serif;
+    font-family: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     font-size: 13px;
+    -webkit-font-smoothing: antialiased;
   }
-  .mono { font-family: "JetBrains Mono", ui-monospace, monospace; }
-  .app { display: grid; grid-template-columns: 244px 1fr 330px; grid-template-rows: 48px 1fr 28px; height: 100vh; }
+  .mono { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace; }
+  svg.ic {
+    width: 15px; height: 15px; display: block; flex-shrink: 0;
+    stroke: currentColor; fill: none; stroke-width: 1.75;
+    stroke-linecap: round; stroke-linejoin: round;
+  }
+  svg.ic-sm { width: 13px; height: 13px; }
+  svg.ic-lg { width: 34px; height: 34px; stroke-width: 1.35; }
+
+  /* 2-column layout + on-demand Inspector drawer */
+  .app {
+    display: grid;
+    grid-template-columns: 204px 1fr;
+    grid-template-rows: 46px 1fr 26px;
+    height: 100vh;
+    position: relative;
+  }
+
+  /* Topbar */
   .topbar {
     grid-column: 1 / -1;
-    display: flex; align-items: center; gap: 8px; padding: 0 12px;
-    background: linear-gradient(180deg, #0D1322 0%, #090D17 100%);
+    display: flex; align-items: center; gap: 6px; padding: 0 10px 0 14px;
+    background: var(--surface);
     border-bottom: 1px solid var(--line);
     min-width: 0; overflow: hidden;
   }
   .brand {
-    display: flex; align-items: center; gap: 8px; padding-right: 10px;
-    border-right: 1px solid var(--line); white-space: nowrap;
+    display: flex; align-items: center; gap: 7px; padding-right: 10px;
+    margin-right: 2px; border-right: 1px solid var(--line);
+    white-space: nowrap; flex-shrink: 0;
+    color: var(--text); font-weight: 600; font-size: 13.5px; letter-spacing: -0.01em;
   }
-  .brand-dot {
-    width: 10px; height: 10px; border-radius: 50%;
-    background: radial-gradient(circle, var(--cyan), #0284C7);
-    box-shadow: 0 0 10px rgba(0,229,255,0.7);
-  }
-  .brand-title { font-weight: 700; letter-spacing: 0.04em; color: #F8FAFC; }
-  .brand-sub { font-size: 10px; color: var(--cyan); letter-spacing: 0.14em; text-transform: uppercase; }
-  .btn {
-    background: rgba(255,255,255,0.04); color: var(--text);
-    border: 1px solid var(--line); border-radius: 7px;
-    padding: 5px 10px; font-size: 12px; cursor: pointer;
-    display: inline-flex; align-items: center; gap: 6px;
-    transition: all .12s ease; white-space: nowrap;
-  }
-  .btn:hover { background: rgba(0,229,255,0.10); border-color: var(--line-hi); color: #FFF; }
-  .btn.primary { background: rgba(0,229,255,0.14); border-color: rgba(0,229,255,0.45); color: var(--cyan); }
-  .btn.primary:hover { background: rgba(0,229,255,0.24); }
-  .btn.violet { background: rgba(139,92,246,0.16); border-color: rgba(139,92,246,0.48); color: #C4B5FD; }
-  .btn.violet:hover { background: rgba(139,92,246,0.28); }
-  .btn.danger:hover { background: rgba(251,113,133,0.16); border-color: rgba(251,113,133,0.5); color: var(--red); }
-  .btn.active { background: rgba(0,229,255,0.18); border-color: var(--cyan); color: var(--cyan); }
+  .brand svg.ic { color: var(--accent); width: 16px; height: 16px; }
+  .nav-group { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
 
+  .btn {
+    background: transparent; color: var(--text);
+    border: 1px solid var(--line); border-radius: 6px;
+    padding: 5px 10px; font-size: 12px; font-family: inherit;
+    cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
+    white-space: nowrap; line-height: 1.25;
+    transition: background .12s ease, border-color .12s ease, color .12s ease;
+  }
+  .btn:hover { background: var(--surface-2); border-color: var(--line-strong); color: #fff; }
+  .btn.ghost { border-color: transparent; color: var(--muted); }
+  .btn.ghost:hover { background: var(--surface-2); border-color: transparent; color: var(--text); }
+  .btn.icon { padding: 6px; min-width: 28px; height: 28px; justify-content: center; }
+  .btn.primary {
+    background: var(--accent-soft); border-color: rgba(110, 168, 254, 0.32);
+    color: var(--accent); font-weight: 500;
+  }
+  .btn.primary:hover { background: rgba(110, 168, 254, 0.22); border-color: rgba(110, 168, 254, 0.48); color: #fff; }
+  .btn.danger { color: var(--danger); }
+  .btn.danger:hover { background: var(--danger-soft); border-color: rgba(224, 108, 117, 0.42); color: #f7a7ad; }
+  .btn.active { background: var(--surface-3); border-color: var(--line-strong); color: #fff; }
+  .btn.sm { padding: 4px 8px; font-size: 11.5px; }
+
+  /* Path bar */
   .path-bar-wrap {
-    position: relative; flex: 1; min-width: 110px; display: flex; align-items: center;
+    position: relative; flex: 1; min-width: 120px; display: flex; align-items: center;
   }
   .path-bar {
     flex: 1; min-width: 0; height: 30px; display: flex; align-items: center; gap: 4px;
-    background: #060911; border: 1px solid var(--line); border-radius: 8px;
-    padding: 2px 4px 2px 8px; transition: border-color .14s ease, box-shadow .14s ease;
+    background: var(--bg); border: 1px solid var(--line); border-radius: 6px;
+    padding: 0 4px 0 8px;
+    transition: border-color .12s ease;
   }
-  .path-bar:hover { border-color: rgba(148,163,184,0.34); }
-  .path-bar.editing {
-    border-color: var(--cyan);
-    box-shadow: 0 0 0 1px rgba(0,229,255,0.22);
-  }
-  .path-bar.error {
-    border-color: var(--red);
-    box-shadow: 0 0 0 1px rgba(251,113,133,0.34);
-  }
+  .path-bar:hover { border-color: var(--line-strong); }
+  .path-bar.editing { border-color: var(--accent); }
+  .path-bar.error { border-color: var(--danger); }
   .crumbs {
-    flex: 1; min-width: 0; height: 100%; display: flex; align-items: center; gap: 2px;
+    flex: 1; min-width: 0; height: 100%; display: flex; align-items: center; gap: 1px;
     overflow-x: auto; scrollbar-width: none; cursor: text;
   }
+  .crumbs::-webkit-scrollbar { display: none; }
   .path-bar.editing .crumbs { display: none; }
   .crumb {
-    padding: 2px 6px; border-radius: 5px; cursor: pointer; color: #CBD5E1;
+    padding: 2px 5px; border-radius: 4px; cursor: pointer; color: var(--muted);
     white-space: nowrap; font-size: 12px;
   }
-  .crumb:hover { background: rgba(0,229,255,0.12); color: var(--cyan); }
-  .crumb-sep { color: #475569; font-size: 11px; cursor: text; }
+  .crumb:last-child { color: var(--text); font-weight: 500; }
+  .crumb:hover { background: var(--surface-2); color: #fff; }
+  .crumb-sep { color: var(--subtle); font-size: 11px; cursor: text; padding: 0 1px; }
   .path-edit {
     display: none; flex: 1; min-width: 0; width: 100%; height: 100%;
-    background: transparent; border: none; color: #F8FAFC; outline: none;
+    background: transparent; border: none; color: var(--text); outline: none;
     font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 12px;
     padding: 0 2px; user-select: text; -webkit-user-select: text;
   }
-  .path-edit::placeholder { color: #64748B; }
+  .path-edit::placeholder { color: var(--subtle); }
   .path-bar.editing .path-edit { display: block; }
-  .path-actions {
-    display: flex; align-items: center; gap: 3px; flex-shrink: 0;
-  }
+  .path-actions { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
   .path-act-btn {
-    background: rgba(255,255,255,0.04); color: var(--muted);
-    border: 1px solid transparent; border-radius: 5px;
-    padding: 2px 7px; font-size: 11px; line-height: 1.35; cursor: pointer;
+    background: transparent; color: var(--muted);
+    border: 1px solid transparent; border-radius: 4px;
+    padding: 3px 6px; font-size: 11px; line-height: 1.2; cursor: pointer;
     display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;
-    transition: all .12s ease; font-family: inherit;
+    font-family: inherit;
   }
-  .path-act-btn:hover {
-    background: rgba(0,229,255,0.12); border-color: rgba(0,229,255,0.38); color: var(--cyan);
-  }
+  .path-act-btn:hover { background: var(--surface-2); color: var(--text); }
   .path-act-btn.go-btn, .path-act-btn.cancel-btn { display: none; }
   .path-bar.editing .path-act-btn.go-btn {
-    display: inline-flex; background: rgba(0,229,255,0.16);
-    border-color: rgba(0,229,255,0.45); color: var(--cyan); font-weight: 600;
+    display: inline-flex; background: var(--accent-soft); color: var(--accent); font-weight: 500;
   }
-  .path-bar.editing .path-act-btn.go-btn:hover { background: rgba(0,229,255,0.28); color: #FFF; }
-  .path-bar.editing .path-act-btn.cancel-btn { display: inline-flex; padding: 2px 6px; }
+  .path-bar.editing .path-act-btn.go-btn:hover { background: rgba(110, 168, 254, 0.24); color: #fff; }
+  .path-bar.editing .path-act-btn.cancel-btn { display: inline-flex; }
   .path-bar.editing #btn-path-edit { display: none; }
-  .path-act-btn.copied {
-    background: rgba(52,211,153,0.18) !important;
-    border-color: rgba(52,211,153,0.55) !important;
-    color: var(--green) !important;
-  }
+  .path-act-btn.copied { color: var(--ok) !important; background: rgba(92, 184, 116, 0.12) !important; }
   .path-error {
-    display: none; position: absolute; left: 0; top: calc(100% + 5px); max-width: 100%;
-    background: rgba(24, 10, 16, 0.98); border: 1px solid rgba(251,113,133,0.65);
-    color: #FDA4AF; padding: 5px 10px; border-radius: 7px; font-size: 11px;
-    box-shadow: 0 10px 26px rgba(0,0,0,0.72); z-index: 120;
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    display: none; position: absolute; left: 0; top: calc(100% + 4px); max-width: 100%;
+    background: var(--surface-2); border: 1px solid rgba(224, 108, 117, 0.55);
+    color: #f4a4ab; padding: 5px 10px; border-radius: 6px; font-size: 11px;
+    z-index: 120; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
   .path-error.show { display: block; }
+
   .search {
-    flex: 0 1 160px; min-width: 84px; background: #060911; border: 1px solid var(--line);
-    border-radius: 8px; color: var(--text); padding: 6px 10px; font-size: 12px; outline: none;
+    flex: 0 1 176px; min-width: 96px; height: 30px;
+    background: var(--bg); border: 1px solid var(--line); border-radius: 6px;
+    color: var(--text); padding: 0 10px; font-size: 12px; font-family: inherit; outline: none;
   }
-  .search:focus { border-color: var(--cyan); }
+  .search::placeholder { color: var(--subtle); }
+  .search:focus { border-color: var(--accent); }
+
+  .seg-pair {
+    display: inline-flex; align-items: center; border: 1px solid var(--line);
+    border-radius: 6px; overflow: hidden; flex-shrink: 0; background: var(--bg);
+  }
+  .seg-pair .btn {
+    border: none; border-radius: 0; height: 28px; padding: 0 8px; color: var(--muted);
+  }
+  .seg-pair .btn + .btn { border-left: 1px solid var(--line); }
+  .seg-pair .btn.active { background: var(--surface-3); color: var(--text); }
+
   .win-controls {
-    display: flex; align-items: center; gap: 4px; margin-left: 4px;
+    display: flex; align-items: center; gap: 2px; margin-left: 4px;
     padding-left: 8px; border-left: 1px solid var(--line); flex-shrink: 0;
   }
   .win-btn {
     width: 28px; height: 26px; display: inline-flex; align-items: center; justify-content: center;
-    background: rgba(255,255,255,0.04); color: #CBD5E1;
-    border: 1px solid transparent; border-radius: 6px;
-    font-size: 12px; line-height: 1; cursor: pointer;
-    transition: all .12s ease; padding: 0; font-family: inherit;
+    background: transparent; color: var(--muted);
+    border: none; border-radius: 5px; font-size: 12px; line-height: 1;
+    cursor: pointer; padding: 0; font-family: inherit;
   }
-  .win-btn:hover { background: rgba(0,229,255,0.14); border-color: rgba(0,229,255,0.38); color: #FFF; }
-  .win-btn.win-close:hover { background: rgba(244,63,94,0.88); border-color: rgba(251,113,133,0.9); color: #FFF; }
-  .strata-modal-backdrop {
-    position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
-    background: rgba(4, 6, 12, 0.72); backdrop-filter: blur(8px); z-index: 300;
-  }
-  .strata-modal-backdrop.open { display: flex; }
-  .strata-modal-card {
-    width: min(420px, 92vw); background: rgba(12, 16, 26, 0.98);
-    border: 1px solid rgba(0, 229, 255, 0.34); border-top: 2px solid var(--cyan);
-    border-radius: 10px; padding: 16px; display: flex; flex-direction: column; gap: 12px;
-    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.8);
-  }
-  .strata-modal-title { font-size: 14px; font-weight: 700; color: #F8FAFC; }
-  .strata-modal-msg { font-size: 12.5px; color: #CBD5E1; line-height: 1.45; word-break: break-word; }
-  .strata-modal-input {
-    width: 100%; background: #060911; color: #F8FAFC;
-    border: 1px solid var(--line-hi); border-radius: 7px; padding: 8px 10px;
-    font-size: 13px; outline: none; font-family: "JetBrains Mono", ui-monospace, monospace;
-  }
-  .strata-modal-input:focus { border-color: var(--cyan); box-shadow: 0 0 0 1px rgba(0,229,255,0.28); }
-  .strata-modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
+  .win-btn:hover { background: var(--surface-2); color: #fff; }
+  .win-btn.win-close:hover { background: #c94a53; color: #fff; }
 
   /* Sidebar */
   .sidebar {
-    background: var(--panel); border-right: 1px solid var(--line);
-    overflow-y: auto; padding: 10px 8px; display: flex; flex-direction: column; gap: 12px;
+    background: var(--surface); border-right: 1px solid var(--line);
+    overflow-y: auto; padding: 10px 8px;
+    display: flex; flex-direction: column; gap: 12px;
   }
   .sec-hdr {
-    font-size: 10px; font-weight: 700; letter-spacing: 0.14em; text-transform: uppercase;
-    color: var(--muted); padding: 0 8px 4px; display: flex; justify-content: space-between; align-items: center;
+    font-size: 11px; font-weight: 500; color: var(--subtle);
+    padding: 0 8px 3px; display: flex; justify-content: space-between; align-items: center;
   }
   .place {
-    display: flex; align-items: center; gap: 8px; padding: 6px 9px; border-radius: 7px;
-    cursor: pointer; color: #CBD5E1; font-size: 12.5px; transition: background .1s;
+    display: flex; align-items: center; gap: 8px; padding: 4.5px 8px; border-radius: 6px;
+    cursor: pointer; color: var(--muted); font-size: 12.5px;
+    transition: background .1s ease, color .1s ease;
   }
-  .place:hover { background: rgba(255,255,255,0.05); color: #FFF; }
-  .place.active { background: rgba(0,229,255,0.13); color: var(--cyan); border: 1px solid rgba(0,229,255,0.28); }
-  .place-ic { width: 16px; text-align: center; color: var(--cyan); opacity: 0.9; }
+  .place:hover { background: var(--surface-2); color: var(--text); }
+  .place.active { background: var(--accent-soft); color: var(--text); font-weight: 500; }
+  .place.active svg.ic { color: var(--accent); }
+  .place-ic { width: 15px; display: inline-flex; align-items: center; justify-content: center; color: var(--subtle); flex-shrink: 0; }
 
-  .peer-card {
-    background: var(--card); border: 1px solid var(--line); border-radius: 8px;
-    padding: 8px 9px; margin: 0 2px 6px; display: flex; flex-direction: column; gap: 4px;
+  /* Compact Peer rows (no bulky card boxes) */
+  .peer-row {
+    display: flex; flex-direction: column; gap: 1px;
+    padding: 4px 8px; border-radius: 6px; cursor: default;
+    transition: background .1s ease;
   }
-  .peer-top { display: flex; align-items: center; gap: 6px; font-weight: 600; font-size: 12px; }
-  .dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
-  .dot.on { background: var(--green); box-shadow: 0 0 8px rgba(52,211,153,0.7); }
-  .dot.off { background: #475569; }
-  .peer-meta { font-size: 10.5px; color: var(--muted); display: flex; justify-content: space-between; }
-  .peer-actions { display: flex; gap: 4px; margin-top: 2px; }
-  .peer-btn {
-    flex: 1; font-size: 10.5px; padding: 3px 6px; border-radius: 5px;
-    background: rgba(255,255,255,0.04); border: 1px solid var(--line);
-    color: #CBD5E1; cursor: pointer; text-align: center;
+  .peer-row:hover { background: var(--surface-2); }
+  .peer-top {
+    display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--text); min-width: 0;
   }
-  .peer-btn:hover { border-color: var(--cyan); color: var(--cyan); background: rgba(0,229,255,0.1); }
+  .peer-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
+  .dot.on { background: var(--ok); }
+  .dot.off { background: var(--subtle); opacity: 0.55; }
+  .peer-sub {
+    display: flex; align-items: center; justify-content: space-between;
+    padding-left: 13px; font-size: 10.5px; color: var(--subtle);
+  }
+  .peer-acts { display: none; gap: 4px; }
+  .peer-row:hover .peer-acts { display: flex; }
+  .peer-row:hover .peer-ip { display: none; }
+  .mini-link {
+    background: transparent; border: none; color: var(--muted); cursor: pointer;
+    padding: 0 3px; font-size: 10.5px; font-family: inherit; border-radius: 3px;
+  }
+  .mini-link:hover { color: var(--accent); background: rgba(255,255,255,0.06); }
 
-  .disk-box {
-    background: var(--card); border: 1px solid var(--line); border-radius: 8px;
-    padding: 8px 10px; margin: 0 2px;
+  .sidebar-footer {
+    margin-top: auto; padding-top: 10px; border-top: 1px solid var(--line);
+    display: flex; flex-direction: column; gap: 2px;
   }
-  .disk-bar { height: 5px; background: #1E293B; border-radius: 4px; overflow: hidden; margin: 5px 0; }
-  .disk-fill { height: 100%; background: linear-gradient(90deg, var(--cyan), var(--violet)); }
+  .sb-link {
+    display: flex; align-items: center; gap: 9px; padding: 6px 8px; border-radius: 6px;
+    background: transparent; border: none; color: var(--muted);
+    font-size: 12px; font-family: inherit; cursor: pointer; text-align: left; width: 100%;
+  }
+  .sb-link:hover { background: var(--surface-2); color: var(--text); }
+  .sb-badge { margin-left: auto; font-size: 10.5px; color: var(--accent); }
 
-  /* Main File Pane */
+  /* Main Pane */
   .main {
     display: flex; flex-direction: column; min-width: 0; overflow: hidden;
-    background: radial-gradient(circle at 20% 0%, rgba(0,229,255,0.04), transparent 45%), var(--bg);
+    background: var(--bg); position: relative;
   }
-  .subbar {
-    display: flex; align-items: center; gap: 6px; padding: 6px 12px;
-    border-bottom: 1px solid var(--line); background: #0C0E13;
-    flex-wrap: wrap;
+  .toolbar {
+    display: flex; align-items: center; gap: 8px; padding: 8px 16px;
+    border-bottom: 1px solid var(--line); background: var(--bg);
+    min-height: 44px; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none;
   }
-  .tiers-bar {
-    display: flex; flex-direction: column; gap: 8px; padding: 8px 12px;
-    background: #07080B; border-bottom: 1px solid var(--line);
+  .toolbar::-webkit-scrollbar { display: none; }
+  .type-pills {
+    display: inline-flex; align-items: center; gap: 2px;
+    padding: 2px; border-radius: 6px; background: var(--surface);
+    border: 1px solid var(--line); flex-shrink: 0;
   }
-  .tiers-grid {
-    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px;
+  .type-pill {
+    font-size: 11.5px; padding: 3px 9px; border-radius: 4px; cursor: pointer;
+    background: transparent; border: none; color: var(--muted);
+    font-family: inherit; white-space: nowrap;
+    transition: background .1s ease, color .1s ease;
   }
-  .tier-card {
-    background: #0C0E13; border: 1px solid var(--line); border-radius: 8px;
-    padding: 7px 9px; cursor: pointer; display: flex; flex-direction: column; gap: 4px;
-    transition: border-color .12s ease, background .12s ease;
+  .type-pill:hover { color: var(--text); }
+  .type-pill.active { background: var(--surface-3); color: #fff; font-weight: 500; }
+
+  .sort-wrap { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+  .sort-select {
+    background: var(--surface); color: var(--muted); border: 1px solid var(--line);
+    border-radius: 6px; padding: 4px 8px; font-size: 11.5px; font-family: inherit;
+    cursor: pointer; outline: none; width: auto;
   }
-  .tier-card:hover { background: var(--card-h); border-color: var(--line-hi); }
-  .tier-card.active { border-color: var(--cyan); box-shadow: inset 0 0 0 1px rgba(0,229,255,0.22); }
-  .tier-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11.5px; font-weight: 600; }
-  .tier-badge {
-    font-size: 9.5px; padding: 1px 5px; border-radius: 4px; text-transform: uppercase;
-    letter-spacing: .06em; border: 1px solid var(--line);
+  .sort-select:hover, .sort-select:focus { border-color: var(--line-strong); color: var(--text); }
+
+  /* Contextual Selection Bar (hidden until an item is selected) */
+  .sel-bar {
+    display: none; align-items: center; gap: 6px; padding: 6px 16px;
+    background: var(--surface); border-bottom: 1px solid var(--line);
+    min-height: 38px; overflow-x: auto; scrollbar-width: none;
   }
-  .tier-badge.online { color: var(--green); border-color: rgba(52,211,153,0.4); background: rgba(52,211,153,0.08); }
-  .tier-badge.local-only { color: var(--cyan); border-color: rgba(0,229,255,0.38); background: rgba(0,229,255,0.08); }
-  .tier-badge.offline { color: var(--muted); border-color: rgba(148,163,184,0.22); background: rgba(148,163,184,0.06); }
-  .tier-track { height: 4px; background: #161B26; border-radius: 3px; overflow: hidden; }
-  .tier-fill { height: 100%; border-radius: 3px; transition: width .25s ease; }
-  .tier-fill.hot { background: linear-gradient(90deg, #00E5FF, #38BDF8); }
-  .tier-fill.warm { background: linear-gradient(90deg, #8B5CF6, #C084FC); }
-  .tier-fill.cold { background: linear-gradient(90deg, #3B82F6, #60A5FA); }
-  .tier-fill.archive { background: linear-gradient(90deg, #F59E0B, #FBBF24); }
-  .tier-meta { display: flex; justify-content: space-between; font-size: 10px; color: var(--muted); gap: 6px; }
-  .tier-pills { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
-  .tier-pill {
-    font-size: 10.5px; padding: 2px 8px; border-radius: 999px; cursor: pointer;
-    background: #0C0E13; border: 1px solid var(--line); color: var(--muted);
-    transition: all .12s ease;
+  .sel-bar.open { display: flex; }
+  .sel-summary {
+    display: flex; align-items: center; gap: 8px; min-width: 0; margin-right: 8px;
+    font-size: 12px; color: var(--text); font-weight: 500;
   }
-  .tier-pill:hover { border-color: var(--line-hi); color: var(--text); }
-  .tier-pill.active { background: rgba(0,229,255,0.14); border-color: var(--cyan); color: var(--cyan); }
-  .tokengate-box {
-    background: #0C0E13; border: 1px solid var(--line); border-radius: 9px;
-    padding: 10px; display: flex; flex-direction: column; gap: 7px;
+  .sel-summary-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 240px; }
+  .sel-summary-meta { color: var(--subtle); font-weight: 400; font-size: 11px; white-space: nowrap; }
+
+  /* File Content Area */
+  .content { flex: 1; overflow-y: auto; padding: 14px 16px; position: relative; }
+  .content.drop-over { outline: 2px dashed var(--accent); outline-offset: -8px; background: rgba(110, 168, 254, 0.05); }
+  .tile.dragging, .row.dragging { opacity: 0.42; }
+  .tile.drop-target, .row.drop-target, .place.drop-target, .crumb.drop-target, .peer-row.drop-target {
+    outline: 1.5px solid var(--accent) !important;
+    background: var(--accent-soft) !important;
   }
-  .tg-hdr { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-  .tg-title { font-size: 11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--cyan); }
-  .tg-src { font-size: 9.5px; padding: 1px 6px; border-radius: 4px; border: 1px solid var(--line); color: var(--muted); }
+
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(128px, 1fr));
+    gap: 10px;
+  }
+  .tile {
+    background: transparent; border: 1px solid transparent; border-radius: 8px;
+    padding: 8px; cursor: pointer; display: flex; flex-direction: column; gap: 6px;
+    transition: background .1s ease, border-color .1s ease; user-select: none;
+  }
+  .tile:hover { background: var(--surface); border-color: var(--line); }
+  .tile.sel { background: var(--accent-soft); border-color: rgba(110, 168, 254, 0.42); }
+  .thumb {
+    height: 82px; border-radius: 6px; background: var(--surface);
+    display: flex; align-items: center; justify-content: center; overflow: hidden;
+    color: var(--muted); position: relative;
+  }
+  .thumb.is-dir { color: #7aa7e8; }
+  .thumb.is-archive { color: var(--warn); }
+  .thumb img { width: 100%; height: 100%; object-fit: cover; }
+  .tile-name {
+    font-size: 12px; color: var(--text); white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis; text-align: left;
+  }
+  .tile-sub {
+    font-size: 10.5px; color: var(--subtle);
+    display: flex; justify-content: space-between;
+  }
+
+  .list { display: flex; flex-direction: column; gap: 1px; }
+  .row {
+    display: grid; grid-template-columns: 24px 1fr 84px 128px 82px;
+    align-items: center; gap: 8px; padding: 6px 10px; border-radius: 6px;
+    cursor: pointer; border: 1px solid transparent; user-select: none;
+  }
+  .row:hover { background: var(--surface); }
+  .row.sel { background: var(--accent-soft); border-color: rgba(110, 168, 254, 0.35); }
+  .row-hdr {
+    display: grid; grid-template-columns: 24px 1fr 84px 128px 82px; gap: 8px;
+    padding: 2px 10px 7px; font-size: 11px; color: var(--subtle); font-weight: 500;
+    border-bottom: 1px solid var(--line); margin-bottom: 4px;
+  }
+  .row-ic { display: inline-flex; align-items: center; color: var(--muted); }
+  .row-ic.is-dir { color: #7aa7e8; }
+
+  /* Compact Expandable Storage Bar */
+  .storage-strip {
+    border-top: 1px solid var(--line);
+    background: var(--surface);
+    position: relative;
+    flex-shrink: 0;
+  }
+  .storage-summary {
+    display: flex; align-items: center; gap: 12px; padding: 0 14px;
+    height: 32px; cursor: pointer; font-size: 11.5px; color: var(--muted);
+    user-select: none; overflow: hidden;
+  }
+  .storage-summary:hover { background: var(--surface-2); color: var(--text); }
+  .st-seg { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; flex-shrink: 0; }
+  .st-seg-warn { color: var(--warn); font-weight: 500; }
+  .st-seg-crit { color: var(--danger); font-weight: 500; }
+  .st-sep { color: var(--subtle); opacity: 0.6; }
+  .st-toggle { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; color: var(--subtle); font-size: 11px; }
+  .storage-details {
+    display: none;
+    position: absolute; left: 0; right: 0; bottom: 100%;
+    background: var(--surface); border-top: 1px solid var(--line-strong);
+    padding: 14px 16px; z-index: 40;
+    box-shadow: 0 -8px 28px rgba(0, 0, 0, 0.45);
+    max-height: 55vh; overflow-y: auto;
+  }
+  .storage-strip.expanded .storage-details { display: block; }
+  .sd-grid { display: grid; grid-template-columns: minmax(220px, 0.8fr) minmax(360px, 1.5fr); gap: 20px; }
+  .sd-col-hdr {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-size: 11.5px; font-weight: 600; color: var(--text);
+    padding-bottom: 8px; margin-bottom: 8px; border-bottom: 1px solid var(--line);
+  }
+  .sd-col-sub { font-size: 11px; color: var(--subtle); font-weight: 400; }
+  .sd-row {
+    display: grid; grid-template-columns: 78px 1fr 1fr auto;
+    align-items: center; gap: 10px; padding: 4px 0;
+    border-bottom: 1px solid rgba(255,255,255,0.04); font-size: 11.5px;
+  }
+  .sd-row:last-child { border-bottom: none; }
+  .sd-name { font-weight: 500; color: var(--text); }
+  .sd-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .sd-sub { font-size: 10.5px; color: var(--subtle); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sd-track { height: 4px; background: var(--surface-3); border-radius: 2px; overflow: hidden; margin-top: 3px; }
+  .sd-fill { height: 100%; background: var(--accent); border-radius: 2px; }
+  .sd-fill.ok { background: var(--ok); }
+  .sd-fill.warning { background: var(--warn); }
+  .sd-fill.critical { background: var(--danger); }
+  .sd-state {
+    font-size: 10.5px; padding: 2px 6px; border-radius: 4px;
+    background: var(--surface-2); color: var(--muted); white-space: nowrap;
+  }
+  .sd-state.ok { color: var(--ok); }
+  .sd-state.warn { color: var(--warn); }
+  .sd-state.crit { color: var(--danger); }
+  .sd-note { margin-top: 8px; font-size: 11px; color: var(--subtle); }
+  @media (max-width: 900px) {
+    .sd-grid { grid-template-columns: 1fr; }
+    .sd-row { grid-template-columns: 70px 1fr auto; }
+  }
+
+  /* On-demand Inspector Drawer */
+  .inspector {
+    display: none;
+    position: fixed; top: 46px; right: 0; bottom: 26px;
+    width: min(332px, 90vw);
+    background: var(--surface); border-left: 1px solid var(--line-strong);
+    flex-direction: column; overflow: hidden; z-index: 60;
+    box-shadow: -8px 0 28px rgba(0, 0, 0, 0.42);
+  }
+  .app.show-inspector .inspector { display: flex; }
+  @media (min-width: 1020px) {
+    .app.show-inspector .main { margin-right: 332px; }
+  }
+  .insp-hdr {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 9px 12px; border-bottom: 1px solid var(--line);
+    font-size: 12.5px; font-weight: 600; color: var(--text);
+  }
+  .insp-body {
+    flex: 1; overflow-y: auto; padding: 12px;
+    display: flex; flex-direction: column; gap: 14px;
+  }
+  .preview-box {
+    background: var(--bg); border: 1px solid var(--line); border-radius: 6px;
+    min-height: 160px; max-height: 240px; display: flex; align-items: center; justify-content: center;
+    overflow: hidden; position: relative; color: var(--subtle);
+  }
+  .preview-box img, .preview-box video { max-width: 100%; max-height: 236px; object-fit: contain; }
+  .preview-box pre {
+    width: 100%; height: 220px; margin: 0; padding: 10px; overflow: auto;
+    font-size: 11px; color: var(--text); font-family: "JetBrains Mono", monospace;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .kv { display: grid; grid-template-columns: 72px 1fr; gap: 6px 8px; font-size: 11.5px; }
+  .kv .k { color: var(--subtle); }
+  .kv .v { color: var(--text); word-break: break-all; }
+  .insp-path-wrap { display: flex; align-items: flex-start; gap: 6px; min-width: 0; }
+  .insp-path-text { flex: 1; min-width: 0; word-break: break-all; user-select: text; -webkit-user-select: text; }
+  .insp-copy-btn {
+    flex-shrink: 0; background: transparent; border: 1px solid var(--line);
+    border-radius: 4px; color: var(--muted); padding: 1px 6px; font-size: 11px; cursor: pointer;
+    font-family: inherit; white-space: nowrap;
+  }
+  .insp-copy-btn:hover { background: var(--surface-2); color: var(--text); }
+  .insp-copy-btn.copied { color: var(--ok); border-color: rgba(92, 184, 116, 0.45); }
+  .act-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+
+  .insp-section {
+    border-top: 1px solid var(--line); padding-top: 12px;
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .insp-sec-hdr {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 11.5px; font-weight: 600; color: var(--text);
+  }
+  .tg-src { font-size: 10.5px; color: var(--subtle); font-weight: 400; }
   .tg-row { display: flex; gap: 6px; }
   .tg-input {
-    flex: 1; min-width: 0; background: #07080B; border: 1px solid var(--line);
-    border-radius: 6px; color: var(--text); padding: 6px 8px; font-size: 11.5px; outline: none;
+    flex: 1; min-width: 0; background: var(--bg); border: 1px solid var(--line);
+    border-radius: 6px; color: var(--text); padding: 6px 8px; font-size: 12px;
+    font-family: inherit; outline: none;
   }
-  .tg-input:focus { border-color: var(--cyan); }
+  .tg-input:focus { border-color: var(--accent); }
   .tg-chips { display: flex; gap: 4px; flex-wrap: wrap; }
   .tg-chip {
-    font-size: 10px; padding: 2px 7px; border-radius: 5px; cursor: pointer;
-    background: #07080B; border: 1px solid var(--line); color: var(--muted);
+    font-size: 10.5px; padding: 2px 7px; border-radius: 4px; cursor: pointer;
+    background: var(--surface-2); border: 1px solid var(--line); color: var(--muted);
+    font-family: inherit;
   }
-  .tg-chip:hover { border-color: var(--cyan); color: var(--cyan); }
+  .tg-chip:hover { border-color: var(--line-strong); color: var(--text); }
   .tg-answer {
-    background: #07080B; border: 1px solid var(--line); border-radius: 6px;
-    padding: 8px; font-size: 11px; color: #CBD5E1; max-height: 180px; overflow-y: auto;
+    background: var(--bg); border: 1px solid var(--line); border-radius: 6px;
+    padding: 8px; font-size: 11px; color: var(--muted); max-height: 170px; overflow-y: auto;
     white-space: pre-wrap; word-break: break-word; line-height: 1.45;
   }
-  @media (max-width: 960px) {
-    .tiers-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  }
-  .content { flex: 1; overflow-y: auto; padding: 12px; position: relative; }
-  .content.drop-over { outline: 2px dashed var(--cyan); outline-offset: -8px; background: rgba(0,229,255,0.06); }
-  .tile.dragging, .row.dragging { opacity: 0.42; }
-  .tile.drop-target, .row.drop-target, .place.drop-target, .crumb.drop-target, .peer-card.drop-target {
-    outline: 2px solid var(--cyan) !important;
-    background: rgba(0, 229, 255, 0.14) !important;
-    border-color: var(--cyan) !important;
-  }
-
-  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(136px, 1fr)); gap: 10px; }
-  .tile {
-    background: var(--card); border: 1px solid var(--line); border-radius: 10px;
-    padding: 8px; cursor: pointer; display: flex; flex-direction: column; gap: 6px;
-    transition: all .12s ease; user-select: none;
-  }
-  .tile:hover { background: var(--card-h); border-color: rgba(0,229,255,0.35); transform: translateY(-1px); }
-  .tile.sel { background: rgba(0,229,255,0.12); border-color: var(--cyan); box-shadow: 0 0 0 1px rgba(0,229,255,0.28); }
-  .thumb {
-    height: 88px; border-radius: 7px; background: #070B14;
-    display: flex; align-items: center; justify-content: center; overflow: hidden;
-    font-size: 28px; color: var(--cyan); position: relative;
-  }
-  .thumb img { width: 100%; height: 100%; object-fit: cover; }
-  .thumb-badge {
-    position: absolute; bottom: 4px; right: 4px; font-size: 9px; padding: 1px 5px;
-    border-radius: 4px; background: rgba(6,8,14,0.84); border: 1px solid var(--line);
-    color: #CBD5E1; text-transform: uppercase;
-  }
-  .tile-name {
-    font-size: 12px; color: #F1F5F9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  }
-  .tile-sub { font-size: 10.5px; color: var(--muted); display: flex; justify-content: space-between; }
-
-  .list { display: flex; flex-direction: column; gap: 2px; }
-  .row {
-    display: grid; grid-template-columns: 28px 1fr 90px 135px 86px; align-items: center; gap: 8px;
-    padding: 7px 10px; border-radius: 7px; cursor: pointer; border: 1px solid transparent;
-    user-select: none;
-  }
-  .row:hover { background: rgba(255,255,255,0.04); }
-  .row.sel { background: rgba(0,229,255,0.12); border-color: rgba(0,229,255,0.4); }
-  .row-hdr {
-    display: grid; grid-template-columns: 28px 1fr 90px 135px 86px; gap: 8px;
-    padding: 4px 10px 8px; font-size: 10.5px; color: var(--muted); text-transform: uppercase;
-    letter-spacing: 0.1em; border-bottom: 1px solid var(--line); margin-bottom: 4px;
-  }
-
-  /* Inspector */
-  .inspector {
-    background: var(--panel); border-left: 1px solid var(--line);
-    display: flex; flex-direction: column; overflow: hidden;
-  }
-  .insp-body { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 12px; }
-  .preview-box {
-    background: #05070D; border: 1px solid var(--line); border-radius: 10px;
-    min-height: 190px; max-height: 290px; display: flex; align-items: center; justify-content: center;
-    overflow: hidden; position: relative;
-  }
-  .preview-box img, .preview-box video { max-width: 100%; max-height: 285px; object-fit: contain; }
-  .preview-box pre {
-    width: 100%; height: 260px; margin: 0; padding: 10px; overflow: auto;
-    font-size: 11px; color: #CBD5E1; font-family: "JetBrains Mono", monospace; white-space: pre-wrap; word-break: break-word;
-  }
-  .kv { display: grid; grid-template-columns: 82px 1fr; gap: 5px 8px; font-size: 11.5px; }
-  .kv .k { color: var(--muted); }
-  .kv .v { color: #E2E8F0; word-break: break-all; }
-  .insp-path-wrap { display: flex; align-items: flex-start; gap: 6px; min-width: 0; }
-  .insp-path-text {
-    flex: 1; min-width: 0; word-break: break-all;
-    user-select: text; -webkit-user-select: text; cursor: text;
-  }
-  .insp-copy-btn {
-    flex-shrink: 0; background: rgba(255,255,255,0.04); border: 1px solid var(--line);
-    border-radius: 5px; color: var(--muted); padding: 1px 6px; font-size: 10.5px; cursor: pointer;
-    transition: all .12s ease; font-family: inherit; white-space: nowrap;
-  }
-  .insp-copy-btn:hover { border-color: var(--cyan); color: var(--cyan); background: rgba(0,229,255,0.12); }
-  .insp-copy-btn.copied {
-    border-color: rgba(52,211,153,0.55); color: var(--green); background: rgba(52,211,153,0.16);
-  }
-  .act-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
-  .mesh-send {
-    background: var(--card); border: 1px solid var(--line); border-radius: 9px;
-    padding: 10px; display: flex; flex-direction: column; gap: 8px;
-  }
   select {
-    background: #060911; color: var(--text); border: 1px solid var(--line);
-    border-radius: 6px; padding: 6px 8px; font-size: 12px; width: 100%;
+    background: var(--bg); color: var(--text); border: 1px solid var(--line);
+    border-radius: 6px; padding: 5px 8px; font-size: 12px; font-family: inherit; width: 100%;
   }
 
+  /* Status bar */
   .statusbar {
-    grid-column: 1 / -1; background: #080B14; border-top: 1px solid var(--line);
+    grid-column: 1 / -1; background: var(--surface); border-top: 1px solid var(--line);
     display: flex; align-items: center; justify-content: space-between;
-    padding: 0 12px; font-size: 11px; color: var(--muted);
+    padding: 0 14px; font-size: 11px; color: var(--subtle);
   }
+
+  /* Toast */
   .toast {
     position: fixed; bottom: 38px; left: 50%; transform: translateX(-50%);
-    background: #0F172A; border: 1px solid var(--cyan); color: #F8FAFC;
-    padding: 8px 14px; border-radius: 8px; font-size: 12px;
-    box-shadow: 0 8px 30px rgba(0,0,0,0.6); display: none; z-index: 99;
+    background: var(--surface-3); border: 1px solid var(--line-strong); color: var(--text);
+    padding: 7px 14px; border-radius: 6px; font-size: 12px;
+    box-shadow: 0 6px 20px rgba(0,0,0,0.45); display: none; z-index: 99;
   }
 
-  /* Native Obsidian Right-Click Context Menu */
-  .ctx-menu {
-    position: fixed; display: none; min-width: 232px; max-width: 290px;
-    background: rgba(12, 14, 19, 0.98);
-    border: 1px solid rgba(0, 229, 255, 0.30);
-    border-top: 2px solid var(--cyan);
-    border-radius: 8px;
-    padding: 5px;
-    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.78), 0 0 0 1px rgba(255,255,255,0.04);
-    backdrop-filter: blur(18px);
-    z-index: 250;
-    user-select: none;
+  /* Modal */
+  .strata-modal-backdrop {
+    position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
+    background: rgba(0, 0, 0, 0.56); z-index: 300;
   }
-  .ctx-menu.open { display: flex; flex-direction: column; gap: 2px; }
+  .strata-modal-backdrop.open { display: flex; }
+  .strata-modal-card {
+    width: min(400px, 92vw); background: var(--surface);
+    border: 1px solid var(--line-strong); border-radius: 8px;
+    padding: 16px; display: flex; flex-direction: column; gap: 12px;
+    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
+  }
+  .strata-modal-title { font-size: 14px; font-weight: 600; color: var(--text); }
+  .strata-modal-msg { font-size: 12.5px; color: var(--muted); line-height: 1.45; word-break: break-word; }
+  .strata-modal-input {
+    width: 100%; background: var(--bg); color: var(--text);
+    border: 1px solid var(--line-strong); border-radius: 6px; padding: 8px 10px;
+    font-size: 13px; outline: none; font-family: "JetBrains Mono", ui-monospace, monospace;
+  }
+  .strata-modal-input:focus { border-color: var(--accent); }
+  .strata-modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
+
+  /* Right-click Context Menu */
+  .ctx-menu {
+    position: fixed; display: none; min-width: 220px; max-width: 280px;
+    background: var(--surface-2);
+    border: 1px solid var(--line-strong);
+    border-radius: 8px; padding: 4px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+    z-index: 250; user-select: none;
+  }
+  .ctx-menu.open { display: flex; flex-direction: column; gap: 1px; }
   .ctx-hdr {
-    padding: 5px 9px 6px;
-    font-size: 10.5px; font-weight: 600; color: var(--muted);
+    padding: 5px 9px 6px; font-size: 11px; font-weight: 500; color: var(--subtle);
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-    border-bottom: 1px solid rgba(148,163,184,0.12);
-    margin-bottom: 3px;
+    border-bottom: 1px solid var(--line); margin-bottom: 2px;
   }
   .ctx-item {
     display: flex; align-items: center; justify-content: space-between; gap: 12px;
-    width: 100%; border: 1px solid transparent; border-radius: 6px;
+    width: 100%; border: none; border-radius: 5px;
     background: transparent; color: var(--text);
     padding: 6px 9px; font-size: 12px; text-align: left; cursor: pointer;
     font-family: inherit;
   }
-  .ctx-item:hover {
-    background: rgba(0, 229, 255, 0.12);
-    border-color: rgba(0, 229, 255, 0.28);
-    color: #FFFFFF;
-  }
-  .ctx-item.primary {
-    background: rgba(0, 229, 255, 0.14);
-    border-color: rgba(0, 229, 255, 0.38);
-    color: var(--cyan);
-    font-weight: 600;
-  }
-  .ctx-item.primary:hover {
-    background: rgba(0, 229, 255, 0.24);
-    color: #FFFFFF;
-  }
-  .ctx-item.danger { color: #FCA5A5; }
-  .ctx-item.danger:hover {
-    background: rgba(248, 113, 113, 0.16);
-    border-color: rgba(248, 113, 113, 0.36);
-    color: #FECACA;
-  }
+  .ctx-item:hover { background: var(--surface-3); color: #fff; }
+  .ctx-item.primary { color: var(--accent); font-weight: 500; }
+  .ctx-item.primary:hover { background: var(--accent-soft); color: #fff; }
+  .ctx-item.danger { color: var(--danger); }
+  .ctx-item.danger:hover { background: var(--danger-soft); color: #f7a7ad; }
   .ctx-lbl { display: flex; align-items: center; gap: 8px; min-width: 0; }
-  .ctx-ic { width: 15px; text-align: center; opacity: 0.9; font-style: normal; }
-  .ctx-kbd { font-size: 10px; color: var(--muted); opacity: 0.85; }
-  .ctx-sep { height: 1px; background: rgba(148,163,184,0.12); margin: 3px 4px; }
+  .ctx-ic { width: 15px; text-align: center; opacity: 0.85; font-style: normal; }
+  .ctx-kbd { font-size: 10.5px; color: var(--subtle); }
+  .ctx-sep { height: 1px; background: var(--line); margin: 3px 4px; }
 
-  /* === AitherOS Obsidian Responsive & Dark Scrollbars === */
-  * { scrollbar-width: thin; scrollbar-color: rgba(148,163,184,0.28) #06080E; }
+  /* Subtle dark scrollbars */
+  * { scrollbar-width: thin; scrollbar-color: rgba(255,255,255,0.16) transparent; }
   ::-webkit-scrollbar { width: 8px; height: 8px; }
-  ::-webkit-scrollbar-track { background: #06080E; }
-  ::-webkit-scrollbar-thumb { background: rgba(148,163,184,0.28); border-radius: 4px; border: 2px solid #06080E; }
-  ::-webkit-scrollbar-thumb:hover { background: rgba(148,163,184,0.48); }
-  ::-webkit-scrollbar-corner { background: #06080E; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.16); border-radius: 4px; border: 2px solid var(--bg); }
+  ::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.28); }
+  ::-webkit-scrollbar-corner { background: transparent; }
 
-  /* Keep center file list wide in tiled / half-screen windows */
-  @media (max-width: 1120px) {
-    .app { grid-template-columns: 215px minmax(260px, 1fr) !important; }
-    .inspector { display: none !important; }
-    .app.show-inspector .inspector {
-      display: flex !important;
-      position: fixed;
-      top: 48px;
-      right: 0;
-      bottom: 28px;
-      width: min(320px, 85vw);
-      z-index: 60;
-      box-shadow: -12px 0 32px rgba(0, 0, 0, 0.72);
-    }
-  }
-  @media (max-width: 720px) {
-    .app { grid-template-columns: 180px minmax(200px, 1fr) !important; }
-    .sidebar { padding: 8px !important; }
+  @media (max-width: 760px) {
+    .app { grid-template-columns: 168px 1fr; }
+    .search { flex: 0 1 120px; }
   }
 </style>
 </head>
 <body>
-<div class="app">
+<div class="app" id="app">
   <!-- TOP BAR -->
-  <div class="topbar">
+  <header class="topbar">
     <div class="brand">
-      <div class="brand-dot"></div>
-      <div>
-        <div class="brand-title">AitherStrata</div>
-        <div class="brand-sub mono">Mesh File Plane</div>
-      </div>
+      <svg class="ic" viewBox="0 0 24 24"><path d="M12 2L3 7l9 5 9-5-9-5z"/><path d="M3 12l9 5 9-5"/><path d="M3 17l9 5 9-5"/></svg>
+      <span>Strata</span>
     </div>
-    <button class="btn" id="btn-back" title="Back">←</button>
-    <button class="btn" id="btn-up" title="Parent folder">↑</button>
-    <button class="btn" id="btn-refresh" title="Refresh">↻</button>
+    <div class="nav-group">
+      <button class="btn ghost icon" id="btn-back" type="button" title="Back">
+        <svg class="ic" viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg>
+      </button>
+      <button class="btn ghost icon" id="btn-up" type="button" title="Parent folder">
+        <svg class="ic" viewBox="0 0 24 24"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
+      </button>
+      <button class="btn ghost icon" id="btn-refresh" type="button" title="Refresh">
+        <svg class="ic" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>
+      </button>
+    </div>
+
     <div class="path-bar-wrap" id="path-bar-wrap">
       <div class="path-bar" id="path-bar" title="Click empty space or press Ctrl+L to edit or paste path">
         <div class="crumbs" id="crumbs"></div>
@@ -1689,144 +1924,202 @@ HTML_PAGE = r"""<!doctype html>
         <div class="path-actions">
           <button class="path-act-btn go-btn" id="btn-path-go" type="button" title="Go to path (Enter)">Go</button>
           <button class="path-act-btn cancel-btn" id="btn-path-cancel" type="button" title="Cancel editing (Esc)">✕</button>
-          <button class="path-act-btn" id="btn-path-edit" type="button" title="Edit or paste path (Ctrl+L)">✎</button>
-          <button class="path-act-btn copy-btn" id="btn-path-copy" type="button" title="Copy current path (Ctrl+Shift+C)">⎘ Copy</button>
+          <button class="path-act-btn" id="btn-path-edit" type="button" title="Edit or paste path (Ctrl+L)">
+            <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+          </button>
+          <button class="path-act-btn copy-btn" id="btn-path-copy" type="button" title="Copy current path (Ctrl+Shift+C)">Copy</button>
         </div>
       </div>
       <div class="path-error mono" id="path-error" role="alert" aria-live="polite"></div>
     </div>
-    <input class="search" id="search" placeholder="Filter files… (Ctrl+F)" />
-    <button class="btn" id="btn-grid">▦ Grid</button>
-    <button class="btn" id="btn-list">☰ List</button>
-    <button class="btn" id="btn-hidden" title="Show dotfiles">· Hidden</button>
+
+    <input class="search" id="search" placeholder="Filter… (Ctrl+F)" />
+
+    <div class="seg-pair" role="group" aria-label="View mode">
+      <button class="btn icon" id="btn-grid" type="button" title="Grid view">
+        <svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+      </button>
+      <button class="btn icon" id="btn-list" type="button" title="List view">
+        <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>
+      </button>
+    </div>
+    <button class="btn ghost sm" id="btn-hidden" type="button" title="Show dotfiles">Hidden</button>
+    <button class="btn ghost icon" id="btn-inspector" type="button" title="Toggle Inspector">
+      <svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>
+    </button>
+
     <div class="win-controls" aria-label="Window controls">
       <button class="win-btn" id="btn-win-min" type="button" title="Minimize">─</button>
       <button class="win-btn" id="btn-win-max" type="button" title="Maximize / Restore">□</button>
       <button class="win-btn win-close" id="btn-win-close" type="button" title="Close (Ctrl+W)">✕</button>
     </div>
-  </div>
+  </header>
 
   <!-- SIDEBAR -->
   <aside class="sidebar">
     <div>
-      <div class="sec-hdr"><span>This Node</span><span class="mono" id="self-ip" style="color:var(--cyan)"></span></div>
+      <div class="sec-hdr"><span>Places</span><span class="mono" id="self-ip" style="font-size:10px"></span></div>
       <div id="places"></div>
     </div>
 
     <div>
       <div class="sec-hdr">
-        <span>AitherMesh Peers</span>
-        <button class="peer-btn" style="flex:0;padding:1px 6px" id="btn-probe">Probe</button>
+        <span>Peers</span>
+        <button class="mini-link" id="btn-probe" type="button" title="Re-probe AitherMesh peers">Refresh</button>
       </div>
       <div id="peers"></div>
-      <button class="btn primary" style="width:100%;justify-content:center;margin-top:4px" id="btn-pull-inbox">
-        ↓ Pull Taildrop Inbox <span id="inbox-badge" class="mono"></span>
+    </div>
+
+    <div class="sidebar-footer">
+      <button class="sb-link" id="btn-pull-inbox" type="button">
+        <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+        <span>Pull Inbox</span>
+        <span class="sb-badge mono" id="inbox-badge"></span>
       </button>
-    </div>
-
-    <div>
-      <div class="sec-hdr"><span>Strata Cloud & AI</span></div>
-      <div style="display:flex;flex-direction:column;gap:5px;padding:0 2px">
-        <button class="btn violet" id="btn-strata-cloud">☁ AitherStrata Cloud</button>
-        <button class="btn" id="btn-open-director">✦ Aither & Iris Director</button>
-        <button class="btn" id="btn-term-here">>_ Terminal Here</button>
-      </div>
-    </div>
-
-    <div class="disk-box" style="margin-top:auto">
-      <div style="display:flex;justify-content:space-between;font-size:11px">
-        <span style="color:var(--muted)">Local NVMe</span>
-        <span class="mono" id="disk-pct" style="color:var(--cyan)">—</span>
-      </div>
-      <div class="disk-bar"><div class="disk-fill" id="disk-fill" style="width:0%"></div></div>
-      <div class="mono" style="font-size:10px;color:var(--muted)" id="disk-text">Loading…</div>
+      <button class="sb-link" id="btn-strata-cloud" type="button">
+        <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
+        <span>Strata Cloud</span>
+      </button>
+      <button class="sb-link" id="btn-open-director" type="button">
+        <svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.09-3.09a2 2 0 0 0-2.82 0L6 21"/></svg>
+        <span>Iris Director</span>
+      </button>
+      <button class="sb-link" id="btn-term-here" type="button">
+        <svg class="ic ic-sm" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+        <span>Terminal Here</span>
+      </button>
     </div>
   </aside>
 
   <!-- MAIN PANE -->
   <main class="main">
-    <section class="tiers-bar" id="tiers-bar" aria-label="Tiered Storage Overview">
-      <div class="tiers-grid" id="tiers-grid"></div>
-      <div class="tier-pills" id="tier-pills">
-        <span style="font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.1em;margin-right:2px">Tier Filter</span>
-        <button class="tier-pill active" data-tier="all">All Tiers</button>
-        <button class="tier-pill" data-tier="hot">Hot NVMe</button>
-        <button class="tier-pill" data-tier="warm">Warm Mesh</button>
-        <button class="tier-pill" data-tier="cold">Cold MinIO</button>
-        <button class="tier-pill" data-tier="archive">Archive</button>
-        <span style="flex:1"></span>
-        <span class="mono" id="tiers-status-label" style="font-size:10px;color:var(--muted)">Probing tiers…</span>
-        <button class="tier-pill" id="btn-tiers-refresh" title="Re-probe AitherStrata tiers">↻ Tiers</button>
+    <div class="toolbar">
+      <button class="btn primary sm" id="btn-mkdir" type="button">+ New Folder</button>
+      <div class="type-pills" id="type-pills" role="group" aria-label="Type Filter">
+        <button class="type-pill active" data-type="all" type="button">All</button>
+        <button class="type-pill" data-type="media" type="button">Media</button>
+        <button class="type-pill" data-type="docs" type="button">Docs</button>
+        <button class="type-pill" data-type="archives" type="button">Archives</button>
+        <button class="type-pill" data-type="large" type="button">Large</button>
+      </div>
+      <span style="flex:1"></span>
+      <div class="sort-wrap">
+        <select class="sort-select" id="sort-select" aria-label="Sort by">
+          <option value="name">Name</option>
+          <option value="mtime">Modified</option>
+          <option value="size">Size</option>
+          <option value="kind">Type</option>
+        </select>
+        <button class="btn ghost icon sm" id="btn-sort-dir" type="button" title="Toggle sort order">↑</button>
+      </div>
+    </div>
+
+    <!-- Contextual selection action bar -->
+    <div class="sel-bar" id="sel-bar" aria-label="Selected item actions">
+      <div class="sel-summary">
+        <span class="sel-summary-name" id="sel-name"></span>
+        <span class="sel-summary-meta mono" id="sel-meta"></span>
+      </div>
+      <span style="flex:1"></span>
+      <button class="btn primary sm" id="btn-extract" type="button" style="display:none" title="Extract archive into folder">Extract</button>
+      <button class="btn sm" id="btn-sel-open" type="button">Open</button>
+      <button class="btn sm" id="btn-rename" type="button">Rename</button>
+      <button class="btn sm" id="btn-dup" type="button">Duplicate</button>
+      <button class="btn sm" id="btn-compress" type="button" title="Compress selected file or folder to .zip">Zip</button>
+      <button class="btn sm" id="btn-sel-inspect" type="button">Inspect</button>
+      <button class="btn danger sm" id="btn-trash" type="button">Trash</button>
+      <button class="btn ghost icon sm" id="btn-sel-clear" type="button" title="Clear selection">✕</button>
+    </div>
+
+    <div class="content" id="content"></div>
+
+    <!-- Single compact expandable storage bar -->
+    <section class="storage-strip" id="tiers-bar" aria-label="Storage Overview">
+      <div class="storage-details" id="storage-details">
+        <div class="sd-grid">
+          <div>
+            <div class="sd-col-hdr">
+              <span>Local NVMe</span>
+              <span class="sd-col-sub mono" id="local-disk-host"></span>
+            </div>
+            <div id="local-disk-body" class="sd-cell" style="font-size:12px;color:var(--muted)">Loading…</div>
+          </div>
+          <div>
+            <div class="sd-col-hdr">
+              <span>Remote Strata</span>
+              <span style="display:inline-flex;align-items:center;gap:8px">
+                <span class="sd-col-sub mono" id="remote-strata-meta"></span>
+                <button class="mini-link" id="btn-tiers-refresh" type="button" title="Re-probe AitherStrata">↻ Refresh</button>
+              </span>
+            </div>
+            <div id="remote-tiers-body" style="color:var(--muted);font-size:12px">Probing…</div>
+          </div>
+        </div>
+      </div>
+      <div class="storage-summary" id="storage-summary" role="button" tabindex="0" aria-expanded="false" title="Click to expand local and remote storage details">
+        <span class="st-seg" id="st-local">Local NVMe: —</span>
+        <span class="st-sep">·</span>
+        <span class="st-seg" id="st-remote">Strata: probing…</span>
+        <span class="st-toggle" id="st-toggle">Details ▾</span>
       </div>
     </section>
-    <div class="subbar">
-      <button class="btn primary" id="btn-mkdir">+ New Folder</button>
-      <button class="btn primary" id="btn-extract" style="display:none" title="1-click extract archive into folder">⇪ Extract</button>
-      <button class="btn" id="btn-compress" title="Compress selected file or folder to .zip">📦 Zip</button>
-      <button class="btn" id="btn-rename">✎ Rename</button>
-      <button class="btn" id="btn-dup">⧉ Duplicate</button>
-      <button class="btn danger" id="btn-trash">⌫ Trash</button>
-      <span style="flex:1"></span>
-      <span style="font-size:11px;color:var(--muted)">Sort:</span>
-      <button class="btn" data-sort="name">Name</button>
-      <button class="btn" data-sort="mtime">Modified</button>
-      <button class="btn" data-sort="size">Size</button>
-      <button class="btn" data-sort="kind">Type</button>
-    </div>
-    <div class="content" id="content"></div>
   </main>
 
-  <!-- INSPECTOR -->
-  <aside class="inspector">
-    <div class="subbar" style="justify-content:space-between">
-      <span style="font-weight:600;color:#F8FAFC">Inspector</span>
-      <span class="mono" id="insp-kind" style="font-size:10.5px;color:var(--cyan)">—</span>
+  <!-- ON-DEMAND INSPECTOR DRAWER -->
+  <aside class="inspector" id="inspector" aria-label="Inspector Drawer">
+    <div class="insp-hdr">
+      <span>Inspector</span>
+      <span style="display:inline-flex;align-items:center;gap:8px">
+        <span class="mono" id="insp-kind" style="font-size:10.5px;color:var(--subtle);font-weight:400">—</span>
+        <button class="btn ghost icon sm" id="btn-insp-close" type="button" title="Close Inspector (Esc)">✕</button>
+      </span>
     </div>
     <div class="insp-body" id="insp-body">
-      <div class="preview-box" id="preview-box"><span style="color:var(--muted)">Select a file to inspect</span></div>
-      <div id="insp-name" style="font-weight:700;font-size:14px;word-break:break-word">No selection</div>
+      <div class="preview-box" id="preview-box"><span style="font-size:12px">Select a file to inspect</span></div>
+      <div id="insp-name" style="font-weight:600;font-size:13.5px;word-break:break-word">No selection</div>
       <div class="kv" id="insp-kv"></div>
       <div class="act-grid">
-        <button class="btn primary" id="act-extract" style="display:none;grid-column:1 / -1;justify-content:center">⇪ Extract Archive (1-Click)</button>
-        <button class="btn primary" id="act-open">↗ Open</button>
-        <button class="btn" id="act-copy">⎘ Copy</button>
-        <button class="btn" id="act-compress">📦 Zip</button>
-        <button class="btn violet" id="act-iris">✦ Edit w/ Iris</button>
-        <button class="btn" id="act-term" style="grid-column:1 / -1;justify-content:center">>_ Open Terminal</button>
+        <button class="btn primary" id="act-extract" type="button" style="display:none;grid-column:1 / -1;justify-content:center">Extract Archive (1-Click)</button>
+        <button class="btn primary" id="act-open" type="button" style="justify-content:center">Open</button>
+        <button class="btn" id="act-copy" type="button" style="justify-content:center">Copy</button>
+        <button class="btn" id="act-compress" type="button" style="justify-content:center">Zip</button>
+        <button class="btn" id="act-iris" type="button" style="justify-content:center">Edit w/ Iris</button>
+        <button class="btn" id="act-term" type="button" style="grid-column:1 / -1;justify-content:center">Open Terminal</button>
       </div>
-      <div class="tokengate-box" id="tokengate-panel">
-        <div class="tg-hdr">
-          <span class="tg-title">TokenGate · Ask-a-File</span>
-          <span class="tg-src mono" id="tg-source">ready</span>
+
+      <div class="insp-section" id="tokengate-panel">
+        <div class="insp-sec-hdr">
+          <span>Ask this file</span>
+          <span class="tg-src mono" id="tg-source">TokenGate</span>
         </div>
-        <div class="mono" id="tg-file" style="font-size:10.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Select a file to query (up to 32 KB)</div>
+        <div class="mono" id="tg-file" style="font-size:10.5px;color:var(--subtle);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Select a file (reads up to 32 KB)</div>
         <div class="tg-row">
-          <input class="tg-input" id="tg-question" placeholder="Ask a question about this file…" />
-          <button class="btn primary" id="tg-ask" style="padding:5px 10px">Ask</button>
+          <input class="tg-input" id="tg-question" placeholder="Ask a question…" />
+          <button class="btn primary sm" id="tg-ask" type="button">Ask</button>
         </div>
         <div class="tg-chips">
-          <button class="tg-chip" data-tg-q="Summarize this file">Summarize</button>
-          <button class="tg-chip" data-tg-q="List key functions, classes, or config keys">Key symbols</button>
-          <button class="tg-chip" data-tg-q="Find any errors, warnings, or TODOs">Errors/TODOs</button>
+          <button class="tg-chip" data-tg-q="Summarize this file" type="button">Summarize</button>
+          <button class="tg-chip" data-tg-q="List key functions, classes, or config keys" type="button">Key symbols</button>
+          <button class="tg-chip" data-tg-q="Find any errors, warnings, or TODOs" type="button">Errors/TODOs</button>
         </div>
-        <div class="tg-answer mono" id="tg-answer">Select a file and ask a question to inspect via TokenGate.</div>
+        <div class="tg-answer mono" id="tg-answer">Select a file and ask a question via TokenGate.</div>
       </div>
-      <div class="mesh-send">
-        <div style="font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--cyan)">
-          Send Across AitherMesh
-        </div>
-        <select id="peer-select"><option value="">Loading mesh peers…</option></select>
-        <button class="btn primary" id="act-send-peer" style="justify-content:center">⇄ Send via Taildrop</button>
+
+      <div class="insp-section">
+        <div class="insp-sec-hdr"><span>Send to peer</span></div>
+        <select id="peer-select"><option value="">Loading peers…</option></select>
+        <button class="btn" id="act-send-peer" type="button" style="justify-content:center">Send via Taildrop</button>
       </div>
     </div>
   </aside>
 
   <!-- STATUS BAR -->
-  <div class="statusbar">
+  <footer class="statusbar">
     <div id="status-left" class="mono">Ready</div>
-    <div id="status-right" class="mono">AitherStrata :9445 · Live AitherMesh</div>
-  </div>
+    <div id="status-right" class="mono">Strata :9445</div>
+  </footer>
 </div>
+
 <div class="toast" id="toast"></div>
 <div class="ctx-menu" id="ctx-menu" role="menu" aria-label="File Actions"></div>
 <div class="strata-modal-backdrop" id="strata-modal" role="dialog" aria-modal="true" aria-labelledby="strata-modal-title">
@@ -1857,7 +2150,9 @@ const state = {
   query: "",
   mesh: null,
   tiers: null,
-  tierFilter: "all",
+  typeFilter: "all",
+  inspectorOpen: false,
+  storageExpanded: false,
 };
 
 function escHtml(s) {
@@ -1943,7 +2238,7 @@ function flashCopiedButton(btn, copiedLabel, defaultLabel) {
   btn.textContent = copiedLabel || "✓ Copied!";
   btn._copyTimer = setTimeout(() => {
     btn.classList.remove("copied");
-    btn.textContent = defaultLabel || btn.dataset.defaultLabel || "⎘ Copy";
+    btn.textContent = defaultLabel || btn.dataset.defaultLabel || "Copy";
   }, 1500);
 }
 
@@ -1956,7 +2251,7 @@ async function copyPathWithFeedback(pathStr, btnEl, defaultLabel) {
   const res = await copyTextToClipboard(val);
   if (res.ok) {
     if (btnEl) flashCopiedButton(btnEl, "✓ Copied!", defaultLabel || btnEl.textContent);
-    toast(`Copied! ${val}`);
+    toast(`Copied ${val}`);
     return true;
   }
   toast(res.error || "Clipboard copy failed");
@@ -1968,7 +2263,7 @@ function toast(msg) {
   t.textContent = msg;
   t.style.display = "block";
   clearTimeout(window._tt);
-  window._tt = setTimeout(() => t.style.display = "none", 2800);
+  window._tt = setTimeout(() => t.style.display = "none", 2600);
 }
 
 let _dirSeq = 0;
@@ -1988,13 +2283,91 @@ async function api(url, opts) {
   return data;
 }
 
-function kindIcon(it) {
-  if (it.is_dir) return "📁";
-  if (it.kind === "image") return "🖼";
-  if (it.kind === "video") return "🎬";
-  if (it.kind === "audio") return "🎵";
-  if (it.kind === "text") return "📄";
-  return "📦";
+function kindSvg(it, cls) {
+  const c = cls || "ic";
+  if (it.is_dir) {
+    return `<svg class="${c}" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>`;
+  }
+  if (it.is_archive || it.kind === "archive") {
+    return `<svg class="${c}" viewBox="0 0 24 24"><path d="M21 8v13H3V8"/><path d="M1 3h22v5H1z"/><path d="M10 12h4"/></svg>`;
+  }
+  if (it.kind === "image") {
+    return `<svg class="${c}" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-4-4-6 6"/></svg>`;
+  }
+  if (it.kind === "video") {
+    return `<svg class="${c}" viewBox="0 0 24 24"><rect x="2" y="5" width="15" height="14" rx="2"/><path d="m17 10 5-3v10l-5-3Z"/></svg>`;
+  }
+  if (it.kind === "audio") {
+    return `<svg class="${c}" viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>`;
+  }
+  if (it.kind === "text") {
+    return `<svg class="${c}" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/><path d="M8 13h8M8 17h6"/></svg>`;
+  }
+  return `<svg class="${c}" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/></svg>`;
+}
+
+function placeSvg(label) {
+  const l = String(label || "").toLowerCase();
+  if (l === "home") return `<svg class="ic ic-sm" viewBox="0 0 24 24"><path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1Z"/></svg>`;
+  if (l.includes("download")) return `<svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`;
+  if (l.includes("picture") || l.includes("screen")) return `<svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-4-4-6 6"/></svg>`;
+  if (l.includes("video")) return `<svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="2" y="5" width="15" height="14" rx="2"/><path d="m17 10 5-3v10l-5-3Z"/></svg>`;
+  if (l.includes("inbox")) return `<svg class="ic ic-sm" viewBox="0 0 24 24"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11Z"/></svg>`;
+  if (l.includes("drive")) return `<svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>`;
+  if (l.includes("filesystem")) return `<svg class="ic ic-sm" viewBox="0 0 24 24"><line x1="22" y1="12" x2="2" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11Z"/></svg>`;
+  return `<svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>`;
+}
+
+function setInspectorOpen(open) {
+  state.inspectorOpen = !!open;
+  const app = document.getElementById("app");
+  const btn = document.getElementById("btn-inspector");
+  if (app) app.classList.toggle("show-inspector", state.inspectorOpen);
+  if (btn) btn.classList.toggle("active", state.inspectorOpen);
+}
+
+function setStorageExpanded(expanded) {
+  state.storageExpanded = !!expanded;
+  const strip = document.getElementById("tiers-bar");
+  const sum = document.getElementById("storage-summary");
+  const tog = document.getElementById("st-toggle");
+  if (strip) strip.classList.toggle("expanded", state.storageExpanded);
+  if (sum) sum.setAttribute("aria-expanded", state.storageExpanded ? "true" : "false");
+  if (tog) tog.textContent = state.storageExpanded ? "Hide ▴" : "Details ▾";
+}
+
+function updateSelectionBar() {
+  const bar = document.getElementById("sel-bar");
+  if (!bar) return;
+  const it = state.selected;
+  if (!it) {
+    bar.classList.remove("open");
+    return;
+  }
+  bar.classList.add("open");
+  const nm = document.getElementById("sel-name");
+  const mt = document.getElementById("sel-meta");
+  if (nm) nm.textContent = it.name;
+  if (mt) mt.textContent = it.is_dir ? "Folder" : it.size_h;
+  const isArch = !!(it.is_archive || it.kind === "archive");
+  const btnExt = document.getElementById("btn-extract");
+  if (btnExt) btnExt.style.display = isArch ? "inline-flex" : "none";
+}
+
+function clearSelection() {
+  state.selected = null;
+  document.querySelectorAll("#content .tile.sel, #content .row.sel").forEach(el => el.classList.remove("sel"));
+  updateSelectionBar();
+  const btnExt = document.getElementById("btn-extract");
+  const actExt = document.getElementById("act-extract");
+  if (btnExt) btnExt.style.display = "none";
+  if (actExt) actExt.style.display = "none";
+  document.getElementById("insp-name").textContent = "No selection";
+  document.getElementById("insp-kind").textContent = "—";
+  document.getElementById("insp-kv").innerHTML = "";
+  document.getElementById("preview-box").innerHTML = `<span style="font-size:12px">Select a file to inspect</span>`;
+  const tgFile = document.getElementById("tg-file");
+  if (tgFile) tgFile.textContent = "Select a file (reads up to 32 KB)";
 }
 
 let dragSrcPath = "";
@@ -2029,7 +2402,7 @@ async function uploadExternalFiles(fileList, dstDir) {
     }
   }
   if (okCount > 0) {
-    toast(`Dropped ${okCount} item${okCount > 1 ? "s" : ""} into ${dstDir}`);
+    toast(`Added ${okCount} item${okCount > 1 ? "s" : ""}`);
     loadDir(state.path);
   }
 }
@@ -2226,15 +2599,13 @@ function renderCrumbs(crumbs) {
   const btnCancel = document.getElementById("btn-path-cancel");
   if (!bar || !inp) return;
 
-  if (btnCopy) btnCopy.dataset.defaultLabel = "⎘ Copy";
+  if (btnCopy) btnCopy.dataset.defaultLabel = "Copy";
 
-  // Prevent action buttons from stealing focus/triggering blur before click runs
   [btnEdit, btnCopy, btnGo, btnCancel].forEach((b) => {
     if (!b) return;
     b.addEventListener("mousedown", (e) => e.preventDefault());
   });
 
-  // Clicking empty space in the path bar or breadcrumbs switches straight to edit mode
   bar.addEventListener("click", (e) => {
     if (state.pathEditing) return;
     if (e.target.closest(".crumb, .path-actions, button, input")) return;
@@ -2264,7 +2635,7 @@ function renderCrumbs(crumbs) {
   if (btnCopy) {
     btnCopy.addEventListener("click", (e) => {
       e.stopPropagation();
-      copyPathWithFeedback(state.path, btnCopy, "⎘ Copy");
+      copyPathWithFeedback(state.path, btnCopy, "Copy");
     });
   }
 
@@ -2294,9 +2665,7 @@ function renderCrumbs(crumbs) {
     }
   });
 
-  inp.addEventListener("input", () => {
-    clearPathError();
-  });
+  inp.addEventListener("input", () => clearPathError());
 
   inp.addEventListener("blur", () => {
     if (!state.pathEditing) return;
@@ -2314,77 +2683,190 @@ function renderPlaces(places) {
   places.forEach(p => {
     const d = document.createElement("div");
     d.className = "place" + (state.path === p.path ? " active" : "");
-    d.innerHTML = `<span class="place-ic">${escHtml(p.icon)}</span><span>${escHtml(p.label)}</span>`;
+    d.innerHTML = `<span class="place-ic">${placeSvg(p.label)}</span><span>${escHtml(p.label)}</span>`;
     d.onclick = () => navigate(p.path);
     attachDropTarget(d, () => p.path, null);
     el.appendChild(d);
   });
 }
 
-function _itemMatchesTier(it) {
-  if (!state.tierFilter || state.tierFilter === "all" || state.tierFilter === "hot") return true;
+function _itemMatchesType(it) {
+  const tf = state.typeFilter || "all";
+  if (tf === "all") return true;
+  if (it.is_dir) return false;
   const ext = (it.ext || "").toLowerCase();
-  const archiveExts = new Set(["tar", "gz", "tgz", "zip", "zst", "7z", "xz", "bz2", "bak", "iso"]);
-  const coldExts = new Set(["parquet", "db", "sqlite", "sqlite3", "mp4", "mkv", "mov", "wav", "flac", "bin", "gguf", "safetensors"]);
-  if (state.tierFilter === "archive") return !it.is_dir && archiveExts.has(ext);
-  if (state.tierFilter === "cold") return !it.is_dir && (coldExts.has(ext) || it.size >= 5 * 1024 * 1024);
-  if (state.tierFilter === "warm") {
-    const inInbox = (state.path || "").toLowerCase().includes("stratainbox");
-    return inInbox || it.kind === "image" || it.kind === "text";
+  if (tf === "media") return it.kind === "image" || it.kind === "video" || it.kind === "audio";
+  if (tf === "docs") {
+    const docExts = new Set(["pdf", "doc", "docx", "odt", "rtf", "xls", "xlsx", "ppt", "pptx", "md", "txt", "csv"]);
+    return it.kind === "text" || docExts.has(ext);
   }
+  if (tf === "archives") return !!(it.is_archive || it.kind === "archive");
+  if (tf === "large") return (it.size || 0) >= 10 * 1024 * 1024;
   return true;
 }
 
-function renderTiers(data) {
-  state.tiers = data;
-  const grid = document.getElementById("tiers-grid");
-  const stLbl = document.getElementById("tiers-status-label");
-  if (!grid) return;
-  grid.innerHTML = "";
-  const cards = (data && data.tiers) ? data.tiers : [];
-  if (stLbl) {
-    stLbl.textContent = data && data.strata_online
-      ? `Strata Live · ${data.strata_url}`
-      : `Local-Only · Strata :8114 offline`;
-  }
-  cards.forEach(t => {
-    const card = document.createElement("div");
-    card.className = "tier-card" + (state.tierFilter === t.tier ? " active" : "");
-    const stCls = t.status === "online" ? "online" : (t.status === "local-only" ? "local-only" : "offline");
-    const pct = Math.max(0, Math.min(100, Number(t.pct || 0)));
-    card.innerHTML = `
-      <div class="tier-top">
-        <span>${escHtml(t.label)}</span>
-        <span class="tier-badge mono ${escHtml(stCls)}">${escHtml(t.status)}</span>
-      </div>
-      <div class="tier-track"><div class="tier-fill ${escHtml(t.tier)}" style="width:${pct}%"></div></div>
-      <div class="tier-meta mono">
-        <span>${escHtml(t.used_h)} / ${escHtml(t.total_h)}</span>
-        <span>${escHtml(t.object_count)} obj</span>
-      </div>
-    `;
-    card.title = `${t.label} (${t.status}) · source: ${t.source}`;
-    card.onclick = () => setTierFilter(state.tierFilter === t.tier ? "all" : t.tier);
-    grid.appendChild(card);
+function setTypeFilter(type) {
+  state.typeFilter = type || "all";
+  document.querySelectorAll(".type-pill[data-type]").forEach(p => {
+    p.classList.toggle("active", p.dataset.type === state.typeFilter);
   });
+  renderItems();
 }
 
-function setTierFilter(tier) {
-  state.tierFilter = tier || "all";
-  document.querySelectorAll(".tier-pill[data-tier]").forEach(p => {
-    p.classList.toggle("active", p.dataset.tier === state.tierFilter);
-  });
-  if (state.tiers) renderTiers(state.tiers);
-  renderItems();
+function _fmtCount(n) {
+  if (n == null || Number.isNaN(Number(n))) return "—";
+  return Number(n).toLocaleString();
+}
+
+function renderStorage(data) {
+  state.tiers = data;
+  const stLocal = document.getElementById("st-local");
+  const stRemote = document.getElementById("st-remote");
+  const localHost = document.getElementById("local-disk-host");
+  const localBody = document.getElementById("local-disk-body");
+  const remoteMeta = document.getElementById("remote-strata-meta");
+  const remoteBody = document.getElementById("remote-tiers-body");
+  if (!stLocal || !stRemote) return;
+
+  // 1. Local NVMe
+  const ld = data && data.local_disk;
+  if (ld && ld.total_bytes > 0) {
+    const lPct = ld.used_pct != null ? `${ld.used_pct}%` : "—";
+    const lCls = ld.disk_health === "critical" ? "st-seg-crit" : (ld.disk_health === "warning" ? "st-seg-warn" : "");
+    stLocal.className = "st-seg " + lCls;
+    stLocal.textContent = `Local ${lPct} (${ld.free_h} free)`;
+    if (localHost) localHost.textContent = `${ld.host || "local"} · ${ld.path || ""}`;
+    if (localBody) {
+      const w = Math.max(0, Math.min(100, Number(ld.used_pct || 0)));
+      localBody.innerHTML = `
+        <div style="display:flex;justify-content:space-between;color:var(--text)">
+          <span class="mono">${escHtml(ld.used_h)} / ${escHtml(ld.total_h)}</span>
+          <span class="mono ${escHtml(lCls)}">${escHtml(lPct)} used</span>
+        </div>
+        <div class="sd-track"><div class="sd-fill ${escHtml(ld.disk_health || "ok")}" style="width:${w}%"></div></div>
+        <div class="sd-sub mono" style="margin-top:4px">${escHtml(ld.free_h)} free</div>
+      `;
+    }
+  } else {
+    stLocal.textContent = "Local NVMe: —";
+    if (localBody) localBody.textContent = "Unavailable";
+  }
+
+  // 2. Remote Strata
+  const tiers = (data && Array.isArray(data.tiers)) ? data.tiers : [];
+  if (!data || !data.strata_online) {
+    const msg = (data && data.status === "unavailable")
+      ? `Strata ${data.strata_host || ""} (no tier telemetry)`
+      : "Strata offline (local only)";
+    stRemote.className = "st-seg";
+    stRemote.textContent = msg;
+    if (remoteMeta) remoteMeta.textContent = data && data.strata_url ? data.strata_url : "unreachable";
+    if (remoteBody) {
+      remoteBody.innerHTML = `<div style="font-size:12px;color:var(--muted);padding:6px 0">${
+        data && data.status === "unavailable"
+          ? "Connected endpoint did not return tier telemetry from /strata/platform/health or /strata/stats."
+          : "Remote AitherStrata (:8136) is unreachable. Browsing local files only."
+      }</div>`;
+    }
+    return;
+  }
+
+  // Build concise summary line for collapsed bar
+  const host = data.strata_host || "remote";
+  const warnCount = Array.isArray(data.warning_tiers) ? data.warning_tiers.length : 0;
+  const worst = data.worst_disk_pct;
+  let rCls = "";
+  let rText = `Strata ${host}`;
+  if (worst != null) {
+    if (data.disk_health === "critical") {
+      rCls = "st-seg-crit";
+      rText = `Strata ${host} · disk ${worst}% full`;
+    } else if (data.disk_health === "warning") {
+      rCls = "st-seg-warn";
+      rText = `Strata ${host} · disk ${worst}% full`;
+    } else {
+      rText = `Strata ${host} · peak disk ${worst}%`;
+    }
+    if (warnCount > 0) rText += ` (${warnCount} tier${warnCount > 1 ? "s" : ""} ≥90%)`;
+  }
+  stRemote.className = "st-seg " + rCls;
+  stRemote.textContent = rText;
+
+  if (remoteMeta) {
+    const art = data.artifacts != null ? ` · ${data.artifacts} artifacts` : "";
+    remoteMeta.textContent = `${host}${art}`;
+  }
+
+  if (remoteBody) {
+    remoteBody.innerHTML = tiers.map(t => {
+      const isS3 = t.kind === "s3";
+      // Soft quota column
+      let quotaHtml = "";
+      if (t.used_bytes != null) {
+        const capStr = t.max_bytes != null ? ` / ${escHtml(t.max_h)}` : "";
+        const qPct = t.quota_pct != null ? ` (${t.quota_pct}%)` : "";
+        const cntStr = t.file_count != null ? `${_fmtCount(t.file_count)} files` : "count —";
+        const scan = t.scan_status && t.scan_status !== "cached" ? ` · ${escHtml(t.scan_status)}` : "";
+        quotaHtml = `
+          <span class="mono" style="color:var(--text)">${escHtml(t.used_h)}${capStr}${escHtml(qPct)}</span>
+          <span class="sd-sub mono">${escHtml(cntStr)}${scan}</span>
+        `;
+      } else if (isS3) {
+        const bkt = t.bucket ? `bucket: ${t.bucket}` : "S3 backend";
+        quotaHtml = `
+          <span class="mono" style="color:var(--muted)">Size unavailable</span>
+          <span class="sd-sub mono">${escHtml(bkt)}</span>
+        `;
+      } else {
+        quotaHtml = `<span class="mono" style="color:var(--subtle)">Quota unavailable</span>`;
+      }
+
+      // Physical disk column
+      let diskHtml = "";
+      if (t.disk_used_pct != null) {
+        const w = Math.max(0, Math.min(100, Number(t.disk_used_pct)));
+        const dCls = t.disk_health === "critical" ? "color:var(--danger)" : (t.disk_health === "warning" ? "color:var(--warn)" : "color:var(--muted)");
+        diskHtml = `
+          <span class="mono" style="${dCls}">Disk ${t.disk_used_pct}% · ${escHtml(t.disk_free_h)} free</span>
+          <div class="sd-track"><div class="sd-fill ${escHtml(t.disk_health || "ok")}" style="width:${w}%"></div></div>
+        `;
+      } else if (isS3) {
+        diskHtml = `<span class="sd-sub mono">${escHtml(t.endpoint || "object store")}</span>`;
+      } else {
+        diskHtml = `<span class="sd-sub mono">No disk stats</span>`;
+      }
+
+      let stCls = "ok";
+      if (t.status === "degraded" || t.disk_health === "critical") stCls = "crit";
+      else if (t.disk_health === "warning") stCls = "warn";
+      else if (t.status === "unavailable" || t.status === "offline") stCls = "";
+
+      return `
+        <div class="sd-row" title="${escHtml(t.path || t.endpoint || t.source || "")}">
+          <span class="sd-name">${escHtml(t.label)}</span>
+          <div class="sd-cell">${quotaHtml}</div>
+          <div class="sd-cell">${diskHtml}</div>
+          <span class="sd-state ${stCls}">${escHtml(t.status)}</span>
+        </div>
+      `;
+    }).join("");
+
+    if (Array.isArray(data.shared_volumes) && data.shared_volumes.length) {
+      const notes = data.shared_volumes.map(sv =>
+        `${sv.tiers.join(" & ")} share one ${sv.disk_total_h} volume (${sv.disk_free_h} free)`
+      ).join("; ");
+      remoteBody.innerHTML += `<div class="sd-note">Note: ${escHtml(notes)}.</div>`;
+    }
+  }
 }
 
 async function loadTiers(force = false) {
   try {
     const d = await api("/api/strata/tiers" + (force ? "?force=1" : ""));
-    if (d && d.ok) renderTiers(d);
+    if (d && d.ok) renderStorage(d);
   } catch (e) {
-    const stLbl = document.getElementById("tiers-status-label");
-    if (stLbl) stLbl.textContent = "Tier probe error";
+    const stRemote = document.getElementById("st-remote");
+    if (stRemote) stRemote.textContent = "Strata probe error";
   }
 }
 
@@ -2393,12 +2875,12 @@ async function askTokenGate(customQ) {
   const ansEl = document.getElementById("tg-answer");
   const srcEl = document.getElementById("tg-source");
   if (!state.selected || state.selected.is_dir) {
-    toast("Select a file first for TokenGate");
+    toast("Select a file first");
     return;
   }
   const question = (customQ !== undefined ? customQ : (qEl ? qEl.value : "")).trim();
   if (!question) {
-    toast("Enter a question for TokenGate");
+    toast("Enter a question");
     if (qEl) qEl.focus();
     return;
   }
@@ -2425,16 +2907,17 @@ function renderItems() {
   document.getElementById("btn-grid").classList.toggle("active", state.view === "grid");
   document.getElementById("btn-list").classList.toggle("active", state.view === "list");
   document.getElementById("btn-hidden").classList.toggle("active", state.hidden);
-  document.querySelectorAll("[data-sort]").forEach(b => {
-    b.classList.toggle("active", b.dataset.sort === state.sort);
-  });
+  const sortSel = document.getElementById("sort-select");
+  if (sortSel) sortSel.value = state.sort;
+  const sortDir = document.getElementById("btn-sort-dir");
+  if (sortDir) sortDir.textContent = state.desc ? "↓" : "↑";
 
-  const visibleItems = state.items.filter(_itemMatchesTier);
+  const visibleItems = state.items.filter(_itemMatchesType);
   if (!visibleItems.length) {
-    const msg = state.tierFilter !== "all"
-      ? `No items matching tier filter "${escHtml(state.tierFilter)}" in this directory`
-      : "Empty directory — drag &amp; drop files or folders here";
-    el.innerHTML = `<div style="padding:40px;text-align:center;color:var(--muted)">${msg}</div>`;
+    const msg = state.typeFilter !== "all"
+      ? `No ${escHtml(state.typeFilter)} files in this folder`
+      : "Empty folder — drag &amp; drop files here";
+    el.innerHTML = `<div style="padding:48px 20px;text-align:center;color:var(--subtle);font-size:12.5px">${msg}</div>`;
     return;
   }
 
@@ -2445,16 +2928,18 @@ function renderItems() {
       const t = document.createElement("div");
       t.className = "tile" + (state.selected && state.selected.path === it.path ? " sel" : "");
       t.dataset.path = it.path;
+      const thumbCls = it.is_dir ? " is-dir" : (it.is_archive || it.kind === "archive" ? " is-archive" : "");
       const thumbHtml = it.kind === "image"
         ? `<img loading="lazy" draggable="false" src="/api/raw?path=${encodeURIComponent(it.path)}" alt=""/>`
-        : `<span>${kindIcon(it)}</span>`;
-      const badge = it.is_dir ? "DIR" : (it.ext || it.kind);
+        : kindSvg(it, "ic ic-lg");
+      const subLeft = it.is_dir ? "Folder" : it.size_h;
+      const subRight = String(it.mtime_h || "").slice(5, 10);
       t.innerHTML = `
-        <div class="thumb">${thumbHtml}<span class="thumb-badge mono">${escHtml(badge)}</span></div>
+        <div class="thumb${thumbCls}">${thumbHtml}</div>
         <div class="tile-name" title="${escHtml(it.name)}">${escHtml(it.name)}</div>
-        <div class="tile-sub mono"><span>${escHtml(it.size_h)}</span><span>${escHtml(String(it.mtime_h || "").slice(5,10))}</span></div>
+        <div class="tile-sub mono"><span>${escHtml(subLeft)}</span><span>${escHtml(subRight)}</span></div>
       `;
-      t.onclick = () => selectItem(it);
+      t.onclick = (e) => { e.stopPropagation(); selectItem(it); };
       t.ondblclick = () => openItem(it);
       t.addEventListener("contextmenu", (e) => {
         e.preventDefault();
@@ -2468,8 +2953,8 @@ function renderItems() {
     el.appendChild(g);
   } else {
     const hdr = document.createElement("div");
-    hdr.className = "row-hdr mono";
-    hdr.innerHTML = `<span></span><span>Name</span><span>Size</span><span>Modified</span><span>Mode</span>`;
+    hdr.className = "row-hdr";
+    hdr.innerHTML = `<span></span><span>Name</span><span>Size</span><span>Modified</span><span>Perms</span>`;
     el.appendChild(hdr);
     const l = document.createElement("div");
     l.className = "list";
@@ -2477,14 +2962,15 @@ function renderItems() {
       const r = document.createElement("div");
       r.className = "row" + (state.selected && state.selected.path === it.path ? " sel" : "");
       r.dataset.path = it.path;
+      const icCls = it.is_dir ? " is-dir" : "";
       r.innerHTML = `
-        <span>${kindIcon(it)}</span>
-        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escHtml(it.name)}</span>
+        <span class="row-ic${icCls}">${kindSvg(it, "ic ic-sm")}</span>
+        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text)">${escHtml(it.name)}</span>
         <span class="mono" style="color:var(--muted);font-size:11.5px">${escHtml(it.size_h)}</span>
-        <span class="mono" style="color:var(--muted);font-size:11.5px">${escHtml(it.mtime_h)}</span>
-        <span class="mono" style="color:#64748B;font-size:10.5px">${escHtml(it.mode)}</span>
+        <span class="mono" style="color:var(--subtle);font-size:11.5px">${escHtml(it.mtime_h)}</span>
+        <span class="mono" style="color:var(--subtle);font-size:10.5px">${escHtml(it.mode)}</span>
       `;
-      r.onclick = () => selectItem(it);
+      r.onclick = (e) => { e.stopPropagation(); selectItem(it); };
       r.ondblclick = () => openItem(it);
       r.addEventListener("contextmenu", (e) => {
         e.preventDefault();
@@ -2504,6 +2990,7 @@ async function selectItem(it) {
   document.querySelectorAll("#content .tile, #content .row").forEach(el => {
     el.classList.toggle("sel", el.dataset.path === it.path);
   });
+  updateSelectionBar();
   const isArch = !!(it && (it.is_archive || it.kind === "archive"));
   const btnExt = document.getElementById("btn-extract");
   const actExt = document.getElementById("act-extract");
@@ -2514,12 +3001,12 @@ async function selectItem(it) {
     tgFile.textContent = it.is_dir ? `${it.name}/ (select a file to ask)` : `${it.name} · ${it.size_h}`;
   }
   document.getElementById("insp-name").textContent = it.name;
-  document.getElementById("insp-kind").textContent = it.is_dir ? "FOLDER" : (it.ext || it.kind).toUpperCase();
+  document.getElementById("insp-kind").textContent = it.is_dir ? "Folder" : (it.ext || it.kind).toUpperCase();
   document.getElementById("insp-kv").innerHTML = `
     <div class="k">Path</div>
     <div class="v mono insp-path-wrap">
-      <span class="insp-path-text" title="Click Copy or press Ctrl+Shift+C">${escHtml(it.path)}</span>
-      <button class="insp-copy-btn" id="insp-copy-path" type="button" title="Copy item path (Ctrl+Shift+C)">⎘</button>
+      <span class="insp-path-text" title="Copy item path (Ctrl+Shift+C)">${escHtml(it.path)}</span>
+      <button class="insp-copy-btn" id="insp-copy-path" type="button" title="Copy item path (Ctrl+Shift+C)">Copy</button>
     </div>
     <div class="k">Size</div><div class="v mono">${escHtml(it.size_h)}</div>
     <div class="k">Modified</div><div class="v mono">${escHtml(it.mtime_h)}</div>
@@ -2527,10 +3014,10 @@ async function selectItem(it) {
   `;
   const inspCopyBtn = document.getElementById("insp-copy-path");
   if (inspCopyBtn) {
-    inspCopyBtn.dataset.defaultLabel = "⎘";
+    inspCopyBtn.dataset.defaultLabel = "Copy";
     inspCopyBtn.onclick = (e) => {
       e.stopPropagation();
-      copyPathWithFeedback(it.path, inspCopyBtn, "⎘");
+      copyPathWithFeedback(it.path, inspCopyBtn, "Copy");
     };
   }
   const pb = document.getElementById("preview-box");
@@ -2549,7 +3036,7 @@ async function selectItem(it) {
     pb.querySelector("pre").textContent = d.text || d.error || "(empty)";
   } else {
     _previewSeq++;
-    pb.innerHTML = `<div style="font-size:48px">${kindIcon(it)}</div>`;
+    pb.innerHTML = kindSvg(it, "ic ic-lg");
   }
 }
 
@@ -2624,11 +3111,12 @@ function showContextMenu(x, y, item) {
   if (item) {
     const isArch = !!(item.is_archive || item.kind === "archive");
     if (isArch) {
-      addBtn("⇪", "Extract to Folder", "1-Click", "primary", () => extractItem(item, "folder"));
+      addBtn("⇪", "Extract to Folder", "", "primary", () => extractItem(item, "folder"));
       addBtn("⇲", "Extract Here", "", "", () => extractItem(item, "here"));
       addSep();
     }
     addBtn("↗", item.is_dir ? "Open Folder" : "Open", "Enter", isArch ? "" : "primary", () => openItem(item));
+    addBtn("i", "Inspect", "", "", () => setInspectorOpen(true));
     if (item.is_dir) {
       addBtn(">_", "Open Terminal Here", "", "", () => api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"terminal", path: item.path})}));
     } else if (["image", "video", "audio"].includes(item.kind)) {
@@ -2638,15 +3126,15 @@ function showContextMenu(x, y, item) {
       });
     }
     if (!isArch) {
-      addBtn("📦", "Compress to .zip", "", "", () => compressItem(item));
+      addBtn("◫", "Compress to .zip", "", "", () => compressItem(item));
     }
     addSep();
     addBtn("⎘", "Copy", "", "", async () => {
       const r = await api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"copy", path: item.path})});
       toast(r.msg || r.error);
     });
-    addBtn("📋", "Copy Full Path", "Ctrl+Shift+C", "", async () => {
-      await copyPathWithFeedback(item.path, document.getElementById("insp-copy-path"), "⎘");
+    addBtn("⎘", "Copy Full Path", "Ctrl+Shift+C", "", async () => {
+      await copyPathWithFeedback(item.path, document.getElementById("insp-copy-path"), "Copy");
     });
     addBtn("✎", "Rename…", "F2", "", () => document.getElementById("btn-rename").click());
     addBtn("⧉", "Duplicate", "", "", () => document.getElementById("btn-dup").click());
@@ -2654,7 +3142,7 @@ function showContextMenu(x, y, item) {
       const peerSel = document.getElementById("peer-select");
       const peerVal = peerSel ? peerSel.value : "";
       if (peerVal) {
-        addBtn("⇄", `Send via AitherMesh (${peerVal})`, "", "", () => sendToPeer(peerVal));
+        addBtn("⇄", `Send to ${peerVal}`, "", "", () => sendToPeer(peerVal));
       }
     }
     addSep();
@@ -2665,8 +3153,8 @@ function showContextMenu(x, y, item) {
     addSep();
     addBtn("↻", "Refresh", "", "", () => loadDir(state.path));
     addBtn("·", state.hidden ? "Hide Dotfiles" : "Show Hidden Files", "", "", () => { state.hidden = !state.hidden; loadDir(state.path); });
-    addBtn("📋", "Copy Current Path", "Ctrl+Shift+C", "", async () => {
-      await copyPathWithFeedback(state.path, document.getElementById("btn-path-copy"), "⎘ Copy");
+    addBtn("⎘", "Copy Current Path", "Ctrl+Shift+C", "", async () => {
+      await copyPathWithFeedback(state.path, document.getElementById("btn-path-copy"), "Copy");
     });
   }
 
@@ -2737,7 +3225,7 @@ async function loadDir(path, opts) {
   }
   state.path = d.path;
   state.items = d.items || [];
-  state.selected = null;
+  clearSelection();
   exitPathEdit(false);
   renderCrumbs(d.breadcrumbs || []);
   renderPlaces(d.places || []);
@@ -2769,16 +3257,13 @@ async function loadMesh(force = false) {
   try {
     d = await api("/api/mesh" + (force ? "?force=1" : ""));
   } catch (e) {
-    toast(`Mesh probe error: ${e}`);
+    toast(`Peer probe error: ${e}`);
     return;
   }
   if (!d || typeof d !== "object" || d.ok === false) return;
   state.mesh = d;
   document.getElementById("self-ip").textContent = d.self?.ip || "";
-  document.getElementById("disk-pct").textContent = `${d.disk?.pct ?? 0}%`;
-  document.getElementById("disk-fill").style.width = `${d.disk?.pct ?? 0}%`;
-  document.getElementById("disk-text").textContent = `${d.disk?.used_h} / ${d.disk?.total_h} (${d.disk?.free_h} free)`;
-  document.getElementById("inbox-badge").textContent = d.inbox_count ? `(${d.inbox_count})` : "";
+  document.getElementById("inbox-badge").textContent = d.inbox_count ? String(d.inbox_count) : "";
 
   const peersEl = document.getElementById("peers");
   const selEl = document.getElementById("peer-select");
@@ -2787,39 +3272,43 @@ async function loadMesh(force = false) {
   selEl.innerHTML = "";
   const peerList = Array.isArray(d.peers) ? d.peers : [];
   peerList.forEach(p => {
-    const c = document.createElement("div");
-    c.className = "peer-card";
-    const portsStr = Array.isArray(p.ports) && p.ports.length ? p.ports.map(x => ":"+x).join(" ") : (p.live ? "tailnet" : "offline");
-    c.innerHTML = `
+    const row = document.createElement("div");
+    row.className = "peer-row";
+    row.innerHTML = `
       <div class="peer-top">
         <span class="dot ${p.live ? "on" : "off"}"></span>
-        <span>${escHtml(p.hostname)}</span>
-        <span style="margin-left:auto;font-size:10px;color:var(--muted)">${escHtml(p.os)}</span>
+        <span class="peer-name" title="${escHtml(p.hostname)} (${escHtml(p.ip)})">${escHtml(p.hostname)}</span>
       </div>
-      <div class="peer-meta mono"><span>${escHtml(p.ip)}</span><span style="color:${p.live ? "var(--green)" : "#64748B"}">${escHtml(portsStr)}</span></div>
-      <div class="peer-actions">
-        <button class="peer-btn" data-ssh="${escHtml(p.ip)}">SSH</button>
-        <button class="peer-btn" data-send="${escHtml(p.hostname)}">Send Sel</button>
+      <div class="peer-sub mono">
+        <span class="peer-ip">${escHtml(p.ip)}</span>
+        <span class="peer-acts">
+          <button class="mini-link" data-ssh="${escHtml(p.ip)}" type="button">SSH</button>
+          <button class="mini-link" data-send="${escHtml(p.hostname)}" type="button">Send</button>
+        </span>
       </div>
     `;
-    c.querySelector("[data-ssh]").onclick = async () => {
+    row.querySelector("[data-ssh]").onclick = async (e) => {
+      e.stopPropagation();
       await api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"ssh", host: p.ip, label: p.hostname})});
-      toast(`Opened SSH terminal to ${p.hostname} (${p.ip})`);
+      toast(`Opened SSH to ${p.hostname}`);
     };
-    c.querySelector("[data-send]").onclick = () => sendToPeer(p.hostname);
-    attachDropTarget(c, null, p.hostname);
-    peersEl.appendChild(c);
+    row.querySelector("[data-send]").onclick = (e) => {
+      e.stopPropagation();
+      sendToPeer(p.hostname);
+    };
+    attachDropTarget(row, null, p.hostname);
+    peersEl.appendChild(row);
 
     const opt = document.createElement("option");
     opt.value = p.hostname;
-    opt.textContent = `${p.hostname} (${p.ip}) ${p.live ? "● online" : "○ offline"}`;
+    opt.textContent = `${p.hostname} (${p.ip})${p.live ? "" : " · offline"}`;
     selEl.appendChild(opt);
   });
   if (prevPeer && peerList.some(p => p.hostname === prevPeer)) {
     selEl.value = prevPeer;
   }
   if (!peerList.length) {
-    peersEl.innerHTML = `<div style="padding:8px;color:var(--muted);font-size:11px">No Tailscale peers detected</div>`;
+    peersEl.innerHTML = `<div style="padding:4px 8px;color:var(--subtle);font-size:11.5px">No peers</div>`;
     selEl.innerHTML = `<option value="">No peers</option>`;
   }
 }
@@ -2837,7 +3326,7 @@ async function sendToPeer(host) {
   toast(r.ok ? (r.msg || `Sent to ${host}`) : (r.error || "Transfer failed"));
 }
 
-// Wiring buttons
+// Wire controls
 document.getElementById("btn-back").onclick = () => { if (state.history.length) loadDir(state.history.pop()); };
 document.getElementById("btn-up").onclick = () => {
   const parts = state.path.split("/").filter(Boolean);
@@ -2845,11 +3334,57 @@ document.getElementById("btn-up").onclick = () => {
   navigate("/" + parts.join("/"));
 };
 document.getElementById("btn-refresh").onclick = () => { loadDir(state.path); loadMesh(true); loadTiers(true); };
-document.querySelectorAll(".tier-pill[data-tier]").forEach(p => {
-  p.onclick = () => setTierFilter(p.dataset.tier);
+document.getElementById("btn-inspector").onclick = () => setInspectorOpen(!state.inspectorOpen);
+document.getElementById("btn-insp-close").onclick = () => setInspectorOpen(false);
+document.getElementById("btn-sel-inspect").onclick = () => setInspectorOpen(true);
+document.getElementById("btn-sel-open").onclick = () => state.selected && openItem(state.selected);
+document.getElementById("btn-sel-clear").onclick = () => clearSelection();
+document.getElementById("content").addEventListener("click", (e) => {
+  if (e.target === e.currentTarget || e.target.classList.contains("grid") || e.target.classList.contains("list")) {
+    clearSelection();
+  }
 });
+
+// Storage strip expand/collapse
+const storageSum = document.getElementById("storage-summary");
+if (storageSum) {
+  storageSum.onclick = () => setStorageExpanded(!state.storageExpanded);
+  storageSum.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      setStorageExpanded(!state.storageExpanded);
+    }
+  });
+}
 const btnTiersRefresh = document.getElementById("btn-tiers-refresh");
-if (btnTiersRefresh) btnTiersRefresh.onclick = () => { toast("Probing AitherStrata storage tiers…"); loadTiers(true); };
+if (btnTiersRefresh) {
+  btnTiersRefresh.onclick = (e) => {
+    e.stopPropagation();
+    toast("Refreshing storage telemetry…");
+    loadTiers(true);
+  };
+}
+
+document.querySelectorAll(".type-pill[data-type]").forEach(p => {
+  p.onclick = () => setTypeFilter(p.dataset.type);
+});
+
+const sortSel = document.getElementById("sort-select");
+if (sortSel) {
+  sortSel.onchange = () => {
+    state.sort = sortSel.value;
+    state.desc = false;
+    loadDir(state.path);
+  };
+}
+const btnSortDir = document.getElementById("btn-sort-dir");
+if (btnSortDir) {
+  btnSortDir.onclick = () => {
+    state.desc = !state.desc;
+    loadDir(state.path);
+  };
+}
+
 const btnTgAsk = document.getElementById("tg-ask");
 if (btnTgAsk) btnTgAsk.onclick = () => askTokenGate();
 const inpTgQ = document.getElementById("tg-question");
@@ -2857,10 +3392,11 @@ if (inpTgQ) inpTgQ.addEventListener("keydown", (e) => { if (e.key === "Enter") a
 document.querySelectorAll("[data-tg-q]").forEach(ch => {
   ch.onclick = () => askTokenGate(ch.dataset.tgQ);
 });
+
 document.getElementById("btn-grid").onclick = () => { state.view = "grid"; localStorage.setItem("strata_view", "grid"); renderItems(); };
 document.getElementById("btn-list").onclick = () => { state.view = "list"; localStorage.setItem("strata_view", "list"); renderItems(); };
 document.getElementById("btn-hidden").onclick = () => { state.hidden = !state.hidden; loadDir(state.path); };
-document.getElementById("btn-probe").onclick = () => { toast("Live-probing AitherMesh peers…"); loadMesh(true); };
+document.getElementById("btn-probe").onclick = () => { toast("Refreshing peers…"); loadMesh(true); };
 document.getElementById("btn-pull-inbox").onclick = async () => {
   toast("Pulling Taildrop inbox…");
   const r = await api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"taildrop_get"})});
@@ -2992,14 +3528,6 @@ document.getElementById("btn-trash").onclick = async () => {
   loadDir(state.path);
 };
 
-document.querySelectorAll("[data-sort]").forEach(b => {
-  b.onclick = () => {
-    if (state.sort === b.dataset.sort) state.desc = !state.desc;
-    else { state.sort = b.dataset.sort; state.desc = false; }
-    loadDir(state.path);
-  };
-});
-
 document.getElementById("search").oninput = (e) => {
   state.query = e.target.value;
   clearTimeout(window._sq);
@@ -3026,7 +3554,6 @@ document.getElementById("act-term").onclick = () => {
 };
 document.getElementById("act-send-peer").onclick = () => sendToPeer(document.getElementById("peer-select").value);
 
-// Suppress Chromium's browser context menu everywhere outside text inputs; show native Strata menu on empty canvas
 document.addEventListener("contextmenu", (e) => {
   if (e.target && e.target.closest && e.target.closest("input, textarea")) return;
   e.preventDefault();
@@ -3036,11 +3563,15 @@ document.addEventListener("contextmenu", (e) => {
     hideContextMenu();
   }
 });
-document.addEventListener("click", () => hideContextMenu());
+document.addEventListener("click", (e) => {
+  hideContextMenu();
+  if (state.storageExpanded && e.target && e.target.closest && !e.target.closest("#tiers-bar")) {
+    setStorageExpanded(false);
+  }
+});
 window.addEventListener("blur", () => hideContextMenu());
 document.getElementById("content").addEventListener("scroll", () => hideContextMenu());
 
-// Keyboard shortcuts
 document.addEventListener("keydown", (e) => {
   const key = (e.key || "").toLowerCase();
   if (e.key === "Escape") {
@@ -3053,6 +3584,15 @@ document.addEventListener("keydown", (e) => {
     if (state.pathEditing) {
       e.preventDefault();
       exitPathEdit(false);
+      return;
+    }
+    if (state.storageExpanded) {
+      setStorageExpanded(false);
+      return;
+    }
+    if (state.inspectorOpen) {
+      setInspectorOpen(false);
+      return;
     }
     return;
   }
@@ -3070,13 +3610,13 @@ document.addEventListener("keydown", (e) => {
   if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && key === "c") {
     e.preventDefault();
     if (!state.pathEditing && state.selected && state.selected.path) {
-      copyPathWithFeedback(state.selected.path, document.getElementById("insp-copy-path"), "⎘");
+      copyPathWithFeedback(state.selected.path, document.getElementById("insp-copy-path"), "Copy");
     } else {
-      copyPathWithFeedback(state.path, document.getElementById("btn-path-copy"), "⎘ Copy");
+      copyPathWithFeedback(state.path, document.getElementById("btn-path-copy"), "Copy");
     }
     return;
   }
-  const inInput = ["INPUT", "TEXTAREA"].includes(document.activeElement?.tagName || "");
+  const inInput = ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName || "");
   if ((e.ctrlKey || e.metaKey) && key === "f") {
     e.preventDefault();
     document.getElementById("search").focus();
@@ -3183,11 +3723,16 @@ def _strata_hypr_env() -> Dict[str, str]:
 
 
 def _strata_cursorpos(env: Dict[str, str]) -> Tuple[int, int]:
-    out = (_awnix_wm.hypr_socket("cursorpos", timeout=0.5) if _awnix_wm is not None else None) or ""
-    if not out.strip():
-        out = subprocess.check_output(["hyprctl", "cursorpos"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=0.5).strip()
-    a, b = out.strip().split(",", 1)
-    return int(a.strip()), int(b.strip())
+    if _awnix_wm is None:
+        return 0, 0
+    out = _awnix_wm.hypr_socket("cursorpos", timeout=0.5) or ""
+    if out.strip() and "," in out:
+        a, b = out.strip().split(",", 1)
+        return int(a.strip()), int(b.strip())
+    data = _awnix_wm.hypr_json(["cursorpos"])
+    if isinstance(data, dict) and "x" in data and "y" in data:
+        return int(data["x"]), int(data["y"])
+    return 0, 0
 
 
 def _is_strata_window(win: Any) -> bool:
