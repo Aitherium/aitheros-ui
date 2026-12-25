@@ -2183,6 +2183,42 @@ button.omni-row-btn label {
     font-weight: 700;
     letter-spacing: 0.5px;
 }
+button.danger-pill {
+    background-color: rgba(251, 113, 133, 0.16);
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid rgba(251, 113, 133, 0.55);
+    border-radius: 8px;
+    color: #FDA4AF;
+    font-weight: 700;
+}
+button.danger-pill:hover {
+    background-color: rgba(251, 113, 133, 0.28);
+    color: #FFFFFF;
+}
+progressbar.vu-bar trough {
+    background-color: rgba(15, 23, 42, 0.90);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 999px;
+    min-height: 8px;
+}
+progressbar.vu-bar progress {
+    background-color: #00E5FF;
+    border-radius: 999px;
+    min-height: 8px;
+}
+progressbar.vu-bar.vu-muted progress {
+    background-color: #FB7185;
+}
+progressbar.vu-bar.vu-clip progress {
+    background-color: #F59E0B;
+}
+.hello-card {
+    background-color: rgba(12, 14, 19, 0.88);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 10px;
+    padding: 8px 10px;
+}
 .pd-status-pill.warn {
     background-color: rgba(245, 158, 11, 0.12);
     border-color: rgba(245, 158, 11, 0.38);
@@ -6945,8 +6981,97 @@ def _run_user_hub_popup() -> int:
     return 0
 
 
+def _load_audio_fix_module():
+    """Import sibling `awnix_audio_fix.py` when present (graceful None fallback)."""
+    for d in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
+        ds = str(d)
+        if d.is_dir() and ds not in sys.path:
+            sys.path.insert(0, ds)
+    try:
+        import awnix_audio_fix as _af  # type: ignore
+        return _af
+    except Exception:
+        return None
+
+
+def _load_hello_core_module():
+    """Import sibling `awnix_hello_core.py` when present (graceful None fallback)."""
+    for d in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
+        ds = str(d)
+        if d.is_dir() and ds not in sys.path:
+            sys.path.insert(0, ds)
+    try:
+        import awnix_hello_core as _hc  # type: ignore
+        return _hc
+    except Exception:
+        return None
+
+
+def _wpctl_list_devices_rich() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Return enriched PipeWire sinks/sources with friendly labels, hints, and filter-chain sources."""
+    af = _load_audio_fix_module()
+    if af is not None:
+        try:
+            sinks, sources = af.list_audio_devices()
+            if sinks or sources:
+                return sinks, sources
+        except Exception:
+            pass
+    sinks_t, sources_t = _wpctl_list_devices()
+    return (
+        [{"id": sid, "friendly_name": sname, "raw_name": sname, "hint": "", "is_default": sdef, "muted": False, "volume_pct": 100} for sid, sname, sdef in sinks_t],
+        [{"id": sid, "friendly_name": sname, "raw_name": sname, "hint": "", "is_default": sdef, "muted": False, "volume_pct": 100} for sid, sname, sdef in sources_t],
+    )
+
+
+def _hello_read_live_state() -> Dict[str, Any]:
+    """Read live Aither Hello daemon + enrollment + PAM status without blocking UI."""
+    hc = _load_hello_core_module()
+    if hc is None:
+        return {"ok": False, "daemon_online": False, "face_count": 0, "voice_count": 0, "policies": {}, "cameras": [], "pam_services": {}}
+    import getpass
+    user = getpass.getuser()
+    sock = hc.resolve_client_socket(user=user)
+    cli = hc.DaemonClient(sock, timeout_s=0.6)
+    st = cli.status(user)
+    online = bool(st.get("ok"))
+    if not online:
+        try:
+            summary = hc.EmbeddingStore(hc.default_storage_dir()).user_summary(user)
+        except Exception:
+            summary = {"user": user, "face_count": 0, "voice_count": 0, "enrolled": False, "policies": dict(hc.DEFAULT_POLICIES)}
+        st = {
+            "ok": True,
+            "socket": sock,
+            "cameras": hc.discover_v4l2_cameras(),
+            "pam_so_installed": Path(hc.DEFAULT_PAM_SO_PATH).is_file(),
+            **summary,
+        }
+    pam_svcs: Dict[str, bool] = {}
+    for svc in ("swaylock", "sudo", "polkit-1", "greetd"):
+        p = Path("/etc/pam.d") / svc
+        try:
+            pam_svcs[svc] = p.is_file() and "# managed-by:aither-hello" in p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            pam_svcs[svc] = False
+    st["daemon_online"] = online
+    st["pam_services"] = pam_svcs
+    return st
+
+
 def _wpctl_list_devices() -> Tuple[List[Tuple[str, str, bool]], List[Tuple[str, str, bool]]]:
-    """Parse PipeWire sinks and sources from `wpctl status` -> [(id, name, is_default)]."""
+    """Parse PipeWire sinks and sources -> [(id, friendly_name, is_default)] including filter sources."""
+    af = _load_audio_fix_module()
+    if af is not None:
+        try:
+            sinks_r, sources_r = af.list_audio_devices()
+            if sinks_r or sources_r:
+                return (
+                    [(d["id"], d["friendly_name"], bool(d["is_default"])) for d in sinks_r],
+                    [(d["id"], d["friendly_name"], bool(d["is_default"])) for d in sources_r],
+                )
+        except Exception:
+            pass
     sinks: List[Tuple[str, str, bool]] = []
     sources: List[Tuple[str, str, bool]] = []
     try:
@@ -6969,10 +7094,13 @@ def _wpctl_list_devices() -> Tuple[List[Tuple[str, str, bool]], List[Tuple[str, 
             if "Sources:" in s:
                 section = "sources"
                 continue
-            if s.endswith(":") and any(k in s for k in ("Devices:", "Filters:", "Streams:", "Endpoints:")):
+            if "Filters:" in s:
+                section = "filters"
+                continue
+            if s.endswith(":") and any(k in s for k in ("Devices:", "Streams:", "Endpoints:")):
                 section = ""
                 continue
-            if section in ("sinks", "sources"):
+            if section in ("sinks", "sources", "filters"):
                 cleaned = s.lstrip("│├└─ ").strip()
                 is_def = cleaned.startswith("*")
                 cleaned = cleaned.lstrip("* ").strip()
@@ -6980,11 +7108,17 @@ def _wpctl_list_devices() -> Tuple[List[Tuple[str, str, bool]], List[Tuple[str, 
                     dev_id, rest = cleaned.split(".", 1)
                     dev_id = dev_id.strip()
                     if dev_id.isdigit():
-                        name = rest.split("[vol:", 1)[0].strip()
-                        if section == "sinks":
-                            sinks.append((dev_id, name, is_def))
+                        if section == "filters":
+                            if "[Audio/Source]" in rest:
+                                sources.append((dev_id, rest.split("[Audio/Source]", 1)[0].strip(), is_def))
+                            elif "[Audio/Sink]" in rest:
+                                sinks.append((dev_id, rest.split("[Audio/Sink]", 1)[0].strip(), is_def))
                         else:
-                            sources.append((dev_id, name, is_def))
+                            name = rest.split("[vol:", 1)[0].strip()
+                            if section == "sinks":
+                                sinks.append((dev_id, name, is_def))
+                            else:
+                                sources.append((dev_id, name, is_def))
     except Exception:
         pass
     return sinks, sources
@@ -7966,7 +8100,7 @@ def _run_topbar_pulldown(kind: str) -> int:
         "posture": 360,
         "mic": 380,
         "vision": 380,
-        "trio": 396,
+        "trio": 442,
         "sysops": 396,
         "device": 412,
     }
@@ -9203,6 +9337,9 @@ def _run_topbar_pulldown(kind: str) -> int:
             vp_info = _read_voice_profile_info()
             vcfg = _read_vision_config()
             cur_lvl = _vision_level_of(vcfg)
+            audio_sync_guard = {"busy": False}
+            vu_stop_evt = threading.Event()
+            a.connect("shutdown", lambda *_: vu_stop_evt.set())
 
             trio_badge = Gtk.Label()
             trio_badge.add_css_class("pd-status-pill")
@@ -9223,10 +9360,10 @@ def _run_topbar_pulldown(kind: str) -> int:
             thdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             thdr_l = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
             thdr_l.set_hexpand(True)
-            tkick = Gtk.Label(label=f"◈ {kicker_brand} // AUDIO · MIC · VISION · XR")
+            tkick = Gtk.Label(label=f"◈ {kicker_brand} // AUDIO · MIC · HELLO · VISION · XR")
             tkick.add_css_class("pd-kicker")
             tkick.set_xalign(0.0)
-            ttitle = Gtk.Label(label="Senses, Audio & XR")
+            ttitle = Gtk.Label(label="Senses, Audio & Hello")
             ttitle.add_css_class("pd-title")
             ttitle.set_xalign(0.0)
             thdr_l.append(tkick)
@@ -9237,7 +9374,7 @@ def _run_topbar_pulldown(kind: str) -> int:
             thdr_r.append(trio_badge)
             txbtn = Gtk.Button(label="✕")
             txbtn.add_css_class("pd-close-btn")
-            txbtn.connect("clicked", lambda *_: a.quit())
+            txbtn.connect("clicked", lambda *_: (vu_stop_evt.set(), a.quit()))
             thdr_r.append(txbtn)
             thdr.append(thdr_r)
             card.append(thdr)
@@ -9249,38 +9386,50 @@ def _run_topbar_pulldown(kind: str) -> int:
             qrow.set_homogeneous(True)
 
             q_spk = Gtk.Button(label="Spk Muted" if out_muted else f"Out {out_vol}%")
-            q_spk.add_css_class("primary-pill" if out_muted else "user-action-btn")
+            q_spk.add_css_class("danger-pill" if out_muted else "user-action-btn")
             q_mic = Gtk.Button(label="Mic Muted" if mic_muted else "Mic Live")
-            q_mic.add_css_class("primary-pill" if mic_muted else "user-action-btn")
+            q_mic.add_css_class("danger-pill" if mic_muted else "user-action-btn")
             q_vis = Gtk.Button(label="Vis Off" if cur_lvl == "off" else "Vis On")
             q_vis.add_css_class("primary-pill" if cur_lvl != "off" else "user-action-btn")
             q_xr = Gtk.Button(label="✋ LIVE" if xr_init.get("cam_running") else "✋ Hands")
             q_xr.add_css_class("primary-pill" if xr_init.get("cam_running") else "user-action-btn")
 
+            audio_sync_cbs: List[Any] = []
+
+            def _apply_btn_style(btn, cls_name: str):
+                for c in ("primary-pill", "danger-pill", "user-action-btn"):
+                    if c == cls_name:
+                        btn.add_css_class(c)
+                    else:
+                        btn.remove_css_class(c)
+
+            def _sync_audio_controls():
+                ov, om = _wpctl_vol("@DEFAULT_AUDIO_SINK@")
+                mv, mm = _wpctl_vol("@DEFAULT_AUDIO_SOURCE@")
+                q_spk.set_label("Spk Muted" if om else f"Out {ov}%")
+                _apply_btn_style(q_spk, "danger-pill" if om else "user-action-btn")
+                q_mic.set_label("Mic Muted" if mm else "Mic Live")
+                _apply_btn_style(q_mic, "danger-pill" if mm else "user-action-btn")
+                for cb in audio_sync_cbs:
+                    cb(ov, om, mv, mm)
+                _refresh_trio_header()
+                return True
+
             def _q_toggle_spk(_b):
                 subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 subprocess.Popen(["pkill", "-RTMIN+10", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                ov, om = _wpctl_vol("@DEFAULT_AUDIO_SINK@")
-                q_spk.set_label("Spk Muted" if om else f"Out {ov}%")
-                q_spk.add_css_class("primary-pill" if om else "user-action-btn")
-                q_spk.remove_css_class("user-action-btn" if om else "primary-pill")
-                _refresh_trio_header()
+                _sync_audio_controls()
 
             def _q_toggle_mic(_b):
                 subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 subprocess.Popen(["pkill", "-RTMIN+10", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                _, mm = _wpctl_vol("@DEFAULT_AUDIO_SOURCE@")
-                q_mic.set_label("Mic Muted" if mm else "Mic Live")
-                q_mic.add_css_class("primary-pill" if mm else "user-action-btn")
-                q_mic.remove_css_class("user-action-btn" if mm else "primary-pill")
-                _refresh_trio_header()
+                _sync_audio_controls()
 
             def _q_toggle_vis(_b):
                 _vision_toggle_off()
                 nl = _vision_level_of(_read_vision_config())
                 q_vis.set_label("Vis Off" if nl == "off" else "Vis On")
-                q_vis.add_css_class("primary-pill" if nl != "off" else "user-action-btn")
-                q_vis.remove_css_class("user-action-btn" if nl != "off" else "primary-pill")
+                _apply_btn_style(q_vis, "primary-pill" if nl != "off" else "user-action-btn")
                 _refresh_trio_header()
 
             xr_refresh_cbs: List[Any] = []
@@ -9288,8 +9437,7 @@ def _run_topbar_pulldown(kind: str) -> int:
                 res = _xr_cam_toggle()
                 running_now = bool(res.get("running", False))
                 q_xr.set_label("✋ LIVE" if running_now else "✋ Hands")
-                q_xr.add_css_class("primary-pill" if running_now else "user-action-btn")
-                q_xr.remove_css_class("user-action-btn" if running_now else "primary-pill")
+                _apply_btn_style(q_xr, "primary-pill" if running_now else "user-action-btn")
                 for cb in xr_refresh_cbs:
                     cb()
                 _refresh_trio_header()
@@ -9304,7 +9452,7 @@ def _run_topbar_pulldown(kind: str) -> int:
             qrow.append(q_xr)
             card.append(qrow)
 
-            # 4-Tab Recessed Segmented Switcher: Audio | Mic & Voice | Vision | XR & Hands
+            # 5-Tab Recessed Segmented Switcher: Audio | Mic | Hello | Vision | XR
             tab_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
             tab_row.set_homogeneous(True)
             tab_row.add_css_class("omni-seg")
@@ -9325,9 +9473,10 @@ def _run_topbar_pulldown(kind: str) -> int:
                         b.remove_css_class("omni-seg-active")
                         b.add_css_class("omni-seg-btn")
 
-            for tid, tlbl in (("audio", "Audio"), ("mic", "Mic & Voice"), ("vision", "Vision"), ("xr", "XR & Hands")):
+            init_trio_tab = trio_init_tab if trio_init_tab in ("audio", "mic", "hello", "vision", "xr") else "audio"
+            for tid, tlbl in (("audio", "Audio"), ("mic", "Mic"), ("hello", "Hello"), ("vision", "Vision"), ("xr", "XR")):
                 tb = Gtk.Button(label=tlbl)
-                tb.add_css_class("omni-seg-active" if tid == trio_init_tab else "omni-seg-btn")
+                tb.add_css_class("omni-seg-active" if tid == init_trio_tab else "omni-seg-btn")
                 tb.connect("clicked", lambda *_, _t=tid: _select_trio_tab(_t))
                 tab_btns[tid] = tb
                 tab_row.append(tb)
@@ -9336,24 +9485,28 @@ def _run_topbar_pulldown(kind: str) -> int:
             def _tab_sub(box, text: str):
                 _sub(text, box=box)
 
-            # --- TAB 1: AUDIO (Volume + Mic Gain + Devices) ---
+            # --- TAB 1: AUDIO (Synced Volume + Mic Gain + Live VU Meter + AMD ACP Fix + Friendly Devices) ---
             p_audio = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
-            _tab_sub(p_audio, "VOLUME & GAIN")
+            _tab_sub(p_audio, "VOLUME, GAIN & LIVE MIC LEVEL")
             orow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
             otag = Gtk.Label(label="OUT")
             otag.set_width_chars(4)
             otag.set_xalign(0.0)
-            olbl = Gtk.Label(label=f"{out_vol}%")
-            olbl.set_width_chars(4)
+            olbl = Gtk.Label(label="MUTE" if out_muted else f"{out_vol}%")
+            olbl.set_width_chars(5)
             oscale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
             oscale.set_value(min(100, out_vol))
             oscale.set_draw_value(False)
             oscale.set_hexpand(True)
             def _on_t_ovol(sc):
+                if audio_sync_guard["busy"]:
+                    return
                 v = int(sc.get_value())
                 olbl.set_text(f"{v}%")
+                unmute_cmd = " && wpctl set-mute @DEFAULT_AUDIO_SINK@ 0" if v > 0 else ""
+                subprocess.Popen(["sh", "-c", f"wpctl set-volume @DEFAULT_AUDIO_SINK@ {v}%{unmute_cmd} && pkill -RTMIN+10 waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 q_spk.set_label(f"Out {v}%")
-                subprocess.Popen(["sh", "-c", f"wpctl set-volume @DEFAULT_AUDIO_SINK@ {v}% && pkill -RTMIN+10 waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                _apply_btn_style(q_spk, "user-action-btn")
                 _refresh_trio_header()
             oscale.connect("value-changed", _on_t_ovol)
             orow.append(otag)
@@ -9365,44 +9518,185 @@ def _run_topbar_pulldown(kind: str) -> int:
             mtag_a = Gtk.Label(label="MIC")
             mtag_a.set_width_chars(4)
             mtag_a.set_xalign(0.0)
-            mlbl_a = Gtk.Label(label=f"{mic_vol}%")
-            mlbl_a.set_width_chars(4)
+            mlbl_a = Gtk.Label(label="MUTE" if mic_muted else f"{mic_vol}%")
+            mlbl_a.set_width_chars(5)
             mscale_a = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
             mscale_a.set_value(min(100, mic_vol))
             mscale_a.set_draw_value(False)
             mscale_a.set_hexpand(True)
             def _on_t_mvol(sc):
+                if audio_sync_guard["busy"]:
+                    return
                 v = int(sc.get_value())
                 mlbl_a.set_text(f"{v}%")
-                subprocess.Popen(["wpctl", "set-volume", "@DEFAULT_AUDIO_SOURCE@", f"{v}%"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                unmute_cmd = " && wpctl set-mute @DEFAULT_AUDIO_SOURCE@ 0" if v > 0 else ""
+                subprocess.Popen(["sh", "-c", f"wpctl set-volume @DEFAULT_AUDIO_SOURCE@ {v}%{unmute_cmd} && pkill -RTMIN+10 waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if v > 0:
+                    q_mic.set_label("Mic Live")
+                    _apply_btn_style(q_mic, "user-action-btn")
+                _refresh_trio_header()
             mscale_a.connect("value-changed", _on_t_mvol)
             mrow_a.append(mtag_a)
             mrow_a.append(mscale_a)
             mrow_a.append(mlbl_a)
             p_audio.append(mrow_a)
 
-            sinks_t, sources_t = _wpctl_list_devices()
-            if sinks_t:
-                _tab_sub(p_audio, "OUTPUT DEVICE")
-                for sid, sname, sdef in sinks_t[:4]:
-                    sb = _omni_row_btn(sname[:38], active=sdef, hint="Default" if sdef else "")
-                    sb.connect("clicked", lambda *_, _id=sid: (subprocess.run(["wpctl", "set-default", _id], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL), a.quit()))
-                    p_audio.append(sb)
-            if sources_t:
-                _tab_sub(p_audio, "INPUT MICROPHONE")
-                for sid, sname, sdef in sources_t[:3]:
-                    sb = _omni_row_btn(sname[:38], active=sdef, hint="Default" if sdef else "")
-                    sb.connect("clicked", lambda *_, _id=sid: (subprocess.run(["wpctl", "set-default", _id], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL), a.quit()))
-                    p_audio.append(sb)
+            # Live VU Meter row
+            vu_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            vu_tag = Gtk.Label(label="VU")
+            vu_tag.set_width_chars(4)
+            vu_tag.set_xalign(0.0)
+            vu_bar = Gtk.ProgressBar()
+            vu_bar.add_css_class("vu-bar")
+            vu_bar.set_hexpand(True)
+            vu_bar.set_valign(Gtk.Align.CENTER)
+            vu_bar.set_fraction(0.0)
+            vu_lbl = Gtk.Label(label="MUTED" if mic_muted else "-- dB")
+            vu_lbl.set_width_chars(7)
+            vu_lbl.set_xalign(1.0)
+            vu_row.append(vu_tag)
+            vu_row.append(vu_bar)
+            vu_row.append(vu_lbl)
+            p_audio.append(vu_row)
+
+            def _sync_sliders_and_vu(ov: int, om: bool, mv: int, mm: bool):
+                audio_sync_guard["busy"] = True
+                try:
+                    olbl.set_text("MUTE" if om else f"{ov}%")
+                    mlbl_a.set_text("MUTE" if mm else f"{mv}%")
+                    if abs(int(oscale.get_value()) - min(100, ov)) >= 2:
+                        oscale.set_value(min(100, ov))
+                    if abs(int(mscale_a.get_value()) - min(100, mv)) >= 2:
+                        mscale_a.set_value(min(100, mv))
+                    if mm:
+                        vu_bar.add_css_class("vu-muted")
+                        vu_bar.set_fraction(0.0)
+                        vu_lbl.set_text("MUTED")
+                    else:
+                        vu_bar.remove_css_class("vu-muted")
+                finally:
+                    audio_sync_guard["busy"] = False
+
+            audio_sync_cbs.append(_sync_sliders_and_vu)
+
+            def _vu_worker():
+                af = _load_audio_fix_module()
+                if af is None:
+                    return
+                try:
+                    for sample in af.stream_vu_samples("@DEFAULT_AUDIO_SOURCE@", chunk_ms=90, stop_check=vu_stop_evt.is_set):
+                        if vu_stop_evt.is_set():
+                            break
+                        lvl = float(sample.get("level", 0.0))
+                        dbfs = float(sample.get("dbfs", -60.0))
+                        is_m = bool(sample.get("muted", False))
+                        is_clip = bool(sample.get("clipping", False))
+                        def _apply_vu(_l=lvl, _d=dbfs, _m=is_m, _c=is_clip):
+                            if vu_stop_evt.is_set():
+                                return False
+                            if _m:
+                                vu_bar.add_css_class("vu-muted")
+                                vu_bar.remove_css_class("vu-clip")
+                                vu_bar.set_fraction(0.0)
+                                vu_lbl.set_text("MUTED")
+                            else:
+                                vu_bar.remove_css_class("vu-muted")
+                                if _c:
+                                    vu_bar.add_css_class("vu-clip")
+                                else:
+                                    vu_bar.remove_css_class("vu-clip")
+                                vu_bar.set_fraction(max(0.02, min(1.0, _l)))
+                                vu_lbl.set_text(f"{_d:.0f} dB")
+                            return False
+                        GLib.idle_add(_apply_vu)
+                except Exception:
+                    pass
+
+            threading.Thread(target=_vu_worker, daemon=True).start()
+            GLib.timeout_add(900, lambda: False if vu_stop_evt.is_set() else _sync_audio_controls())
+
+            # Friendly device containers (rebuilt in-place on switch or ACP fix)
+            sinks_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            sources_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            acp_status_lbl = Gtk.Label()
+            acp_status_lbl.set_xalign(0.0)
+            acp_status_lbl.set_wrap(True)
+            acp_status_lbl.set_max_width_chars(46)
+
+            def _clear_box(bx):
+                ch = bx.get_first_child()
+                while ch is not None:
+                    nxt = ch.get_next_sibling()
+                    bx.remove(ch)
+                    ch = nxt
+
+            def _rebuild_audio_devices():
+                _clear_box(sinks_box)
+                _clear_box(sources_box)
+                sinks_r, sources_r = _wpctl_list_devices_rich()
+                if sinks_r:
+                    _tab_sub(sinks_box, "OUTPUT DEVICE")
+                    for dev in sinks_r[:4]:
+                        hint = "Default" if dev["is_default"] else (dev.get("hint") or "")
+                        sb = _omni_row_btn(dev["friendly_name"], active=bool(dev["is_default"]), hint=hint)
+                        def _pick_sink(_b, _id=dev["id"]):
+                            subprocess.run(["wpctl", "set-default", _id], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            subprocess.Popen(["pkill", "-RTMIN+10", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            _sync_audio_controls()
+                            _rebuild_audio_devices()
+                        sb.connect("clicked", _pick_sink)
+                        sinks_box.append(sb)
+                if sources_r:
+                    _tab_sub(sources_box, "INPUT MICROPHONE")
+                    for dev in sources_r[:4]:
+                        is_d = bool(dev["is_default"])
+                        hint_parts = [p for p in (dev.get("hint") or "", "Default" if is_d else "") if p]
+                        sb = _omni_row_btn(dev["friendly_name"], active=is_d, hint=" · ".join(hint_parts))
+                        def _pick_src(_b, _id=dev["id"]):
+                            subprocess.run(["wpctl", "set-default", _id], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            subprocess.Popen(["pkill", "-RTMIN+10", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            _sync_audio_controls()
+                            _rebuild_audio_devices()
+                        sb.connect("clicked", _pick_src)
+                        sources_box.append(sb)
+
+            _rebuild_audio_devices()
+            p_audio.append(sinks_box)
+            p_audio.append(sources_box)
+
+            acp_btn = Gtk.Button(label="🔧 Fix AMD ACP Mic (Unmute + Phase Check + Rule)")
+            acp_btn.add_css_class("primary-pill")
+            def _on_fix_acp(_b):
+                acp_btn.set_sensitive(False)
+                acp_status_lbl.set_markup("<span foreground='#94A3B8' size='x-small'>Probing AMD Ryzen ACP DMIC &amp; L/R phase…</span>")
+                def _run_fix():
+                    af = _load_audio_fix_module()
+                    if af is None:
+                        res = {"ok": False, "summary": "awnix_audio_fix module unavailable"}
+                    else:
+                        res = af.apply_fix(write_rules=True, probe_signal=True)
+                    def _done():
+                        acp_btn.set_sensitive(True)
+                        col = "#34D399" if res.get("ok") else "#FB7185"
+                        acp_status_lbl.set_markup(f"<span foreground='{col}' size='x-small'>{GLib.markup_escape_text(str(res.get('summary') or ''))}</span>")
+                        _sync_audio_controls()
+                        _rebuild_audio_devices()
+                        return False
+                    GLib.idle_add(_done)
+                threading.Thread(target=_run_fix, daemon=True).start()
+            acp_btn.connect("clicked", _on_fix_acp)
+            p_audio.append(acp_btn)
+            p_audio.append(acp_status_lbl)
 
             arow_foot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
             arow_foot.set_homogeneous(True)
             b_cc = Gtk.Button(label="Audio Settings…")
             b_cc.add_css_class("user-action-btn")
-            b_cc.connect("clicked", lambda *_: (_launch(f"{_lbin('awnix-control-center')} --tab audio"), a.quit()))
+            b_cc.connect("clicked", lambda *_: (_launch(f"{_lbin('awnix-control-center')} --tab audio"), vu_stop_evt.set(), a.quit()))
             b_pv = Gtk.Button(label="Mixer (pavucontrol)")
             b_pv.add_css_class("user-action-btn")
-            b_pv.connect("clicked", lambda *_: (_launch("pavucontrol"), a.quit()))
+            b_pv.connect("clicked", lambda *_: (_launch("pavucontrol"), vu_stop_evt.set(), a.quit()))
             arow_foot.append(b_cc)
             arow_foot.append(b_pv)
             p_audio.append(arow_foot)
@@ -9499,6 +9793,221 @@ def _run_topbar_pulldown(kind: str) -> int:
                 vprow_t.append(xbtn_t)
             p_mic.append(vprow_t)
             stack.add_named(p_mic, "mic")
+
+            # --- TAB 3: AITHER HELLO (Local Face + Voice Biometric Login & PAM Policies) ---
+            p_hello = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
+            hello_status_lbl = Gtk.Label()
+            hello_status_lbl.set_xalign(0.0)
+            hello_status_lbl.set_wrap(True)
+            hello_status_lbl.set_max_width_chars(46)
+            p_hello.append(hello_status_lbl)
+
+            hello_daemon_btn = Gtk.Button(label="Start aither-hellod Daemon")
+            hello_daemon_btn.add_css_class("primary-pill")
+            p_hello.append(hello_daemon_btn)
+
+            # Face ID Card
+            _tab_sub(p_hello, "FACE ID (LOCAL V4L2 · ZERO IMAGES SAVED)")
+            face_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+            face_card.add_css_class("hello-card")
+            face_info_lbl = Gtk.Label()
+            face_info_lbl.set_xalign(0.0)
+            face_card.append(face_info_lbl)
+            face_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            face_enroll_btn = Gtk.Button(label="Enroll Face")
+            face_enroll_btn.set_hexpand(True)
+            face_enroll_btn.add_css_class("primary-pill")
+            face_clear_btn = Gtk.Button(label="Clear")
+            face_clear_btn.add_css_class("user-action-btn")
+            face_row.append(face_enroll_btn)
+            face_row.append(face_clear_btn)
+            face_card.append(face_row)
+            p_hello.append(face_card)
+
+            # Voice ID Card
+            _tab_sub(p_hello, "VOICE ID (LOCAL VOICEPRINT · PIPEWIRE)")
+            voice_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+            voice_card.add_css_class("hello-card")
+            voice_info_lbl = Gtk.Label()
+            voice_info_lbl.set_xalign(0.0)
+            voice_card.append(voice_info_lbl)
+            voice_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            voice_enroll_btn = Gtk.Button(label="Enroll Voice (3s)")
+            voice_enroll_btn.set_hexpand(True)
+            voice_enroll_btn.add_css_class("primary-pill")
+            voice_clear_btn = Gtk.Button(label="Clear")
+            voice_clear_btn.add_css_class("user-action-btn")
+            voice_row.append(voice_enroll_btn)
+            voice_row.append(voice_clear_btn)
+            voice_card.append(voice_row)
+            p_hello.append(voice_card)
+
+            # Fusion Policy Toggles
+            _tab_sub(p_hello, "PAM LOGIN & ELEVATION POLICY")
+            pol_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            pol_row.set_homogeneous(True)
+            pol_lock_btn = Gtk.Button(label="Lock: Face/Voice")
+            pol_lock_btn.add_css_class("user-action-btn")
+            pol_sudo_btn = Gtk.Button(label="Sudo: Face+Voice")
+            pol_sudo_btn.add_css_class("user-action-btn")
+            pol_row.append(pol_lock_btn)
+            pol_row.append(pol_sudo_btn)
+            p_hello.append(pol_row)
+
+            # Verify & Feedback
+            ver_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            ver_row.set_homogeneous(True)
+            ver_lock_btn = Gtk.Button(label="Test Lock Verify")
+            ver_lock_btn.add_css_class("user-action-btn")
+            ver_sudo_btn = Gtk.Button(label="Test Sudo MFA")
+            ver_sudo_btn.add_css_class("user-action-btn")
+            ver_row.append(ver_lock_btn)
+            ver_row.append(ver_sudo_btn)
+            p_hello.append(ver_row)
+
+            hello_feedback_lbl = Gtk.Label()
+            hello_feedback_lbl.set_xalign(0.0)
+            hello_feedback_lbl.set_wrap(True)
+            hello_feedback_lbl.set_max_width_chars(46)
+            p_hello.append(hello_feedback_lbl)
+
+            _pol_labels = {
+                "face_or_voice": "Face or Voice",
+                "face_and_voice": "Face + Voice",
+                "face_only": "Face Only",
+                "voice_only": "Voice Only",
+                "disabled": "Disabled",
+            }
+            _pol_cycle = ["face_or_voice", "face_and_voice", "face_only", "voice_only", "disabled"]
+            hello_state_ref: Dict[str, Any] = {}
+
+            def _refresh_hello_tab():
+                st = _hello_read_live_state()
+                hello_state_ref.clear()
+                hello_state_ref.update(st)
+                online = bool(st.get("daemon_online"))
+                pam_map = st.get("pam_services") or {}
+                pam_active = [k for k, v in pam_map.items() if v]
+                pam_txt = f"PAM: {', '.join(pam_active)}" if pam_active else "PAM: ready (run `aither-hello pam enable`)"
+                if online:
+                    hello_status_lbl.set_markup(
+                        f"<span foreground='#34D399' size='small'><b>● aither-hellod LIVE</b></span> "
+                        f"<span foreground='#94A3B8' size='x-small'>· {GLib.markup_escape_text(pam_txt)}</span>"
+                    )
+                    hello_daemon_btn.set_visible(False)
+                else:
+                    hello_status_lbl.set_markup(
+                        f"<span foreground='#FBBF24' size='small'><b>○ aither-hellod offline</b></span> "
+                        f"<span foreground='#94A3B8' size='x-small'>· {GLib.markup_escape_text(pam_txt)}</span>"
+                    )
+                    hello_daemon_btn.set_visible(True)
+
+                cams = st.get("cameras") or []
+                cam_name = f"{cams[0]['name']} ({'IR' if cams[0].get('is_ir') else 'RGB'})" if cams else "No camera found"
+                fc = int(st.get("face_count", 0))
+                vc = int(st.get("voice_count", 0))
+                face_info_lbl.set_markup(
+                    f"<span foreground='#E2E8F0' size='small'><b>{fc} face template{'s' if fc != 1 else ''}</b></span> "
+                    f"<span foreground='#94A3B8' size='x-small'>· {GLib.markup_escape_text(cam_name[:30])}</span>"
+                )
+                face_clear_btn.set_visible(fc > 0)
+                voice_info_lbl.set_markup(
+                    f"<span foreground='#E2E8F0' size='small'><b>{vc} voice template{'s' if vc != 1 else ''}</b></span> "
+                    f"<span foreground='#94A3B8' size='x-small'>· Local spectral voiceprint</span>"
+                )
+                voice_clear_btn.set_visible(vc > 0)
+
+                pols = st.get("policies") or {}
+                lp = pols.get("swaylock", "face_or_voice")
+                sp = pols.get("sudo", "face_and_voice")
+                pol_lock_btn.set_label(f"Lock: {_pol_labels.get(lp, lp)}")
+                pol_sudo_btn.set_label(f"Sudo: {_pol_labels.get(sp, sp)}")
+
+            def _hello_async(fn, busy_msg: str):
+                hello_feedback_lbl.set_markup(f"<span foreground='#94A3B8' size='x-small'>{GLib.markup_escape_text(busy_msg)}</span>")
+                def _w():
+                    ok, msg = fn()
+                    def _done():
+                        col = "#34D399" if ok else "#FB7185"
+                        hello_feedback_lbl.set_markup(f"<span foreground='{col}' size='x-small'>{GLib.markup_escape_text(msg)}</span>")
+                        _refresh_hello_tab()
+                        return False
+                    GLib.idle_add(_done)
+                threading.Thread(target=_w, daemon=True).start()
+
+            def _start_hellod(_b):
+                def _do():
+                    subprocess.run(["systemctl", "--user", "enable", "--now", "aither-hellod.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    time.sleep(0.4)
+                    st = _hello_read_live_state()
+                    return bool(st.get("daemon_online")), ("✓ aither-hellod started" if st.get("daemon_online") else "✕ Failed to start aither-hellod.service")
+                _hello_async(_do, "Starting aither-hellod…")
+
+            def _enroll_modality(mod: str):
+                def _do():
+                    if mod == "voice":
+                        subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    proc = subprocess.run([_lbin("aither-hello"), "enroll", mod, "--json"], capture_output=True, text=True, timeout=12.0)
+                    try:
+                        res = json.loads(proc.stdout)
+                    except Exception:
+                        res = {"ok": False, "error": proc.stderr.strip() or "daemon_offline"}
+                    if res.get("ok"):
+                        extra = f" · liveness {res.get('liveness', 0):.2f}" if mod == "face" else f" · rms {res.get('rms', 0):.3f}"
+                        return True, f"✓ Enrolled {mod} template{extra}"
+                    return False, f"✕ {mod} enroll failed: {res.get('error', 'unknown')}"
+                _hello_async(_do, f"Capturing local {mod} template (stay centered / speak clearly)…")
+
+            def _clear_modality(mod: str):
+                def _do():
+                    proc = subprocess.run([_lbin("aither-hello"), "remove", mod, "--json"], capture_output=True, text=True, timeout=5.0)
+                    return proc.returncode == 0, f"✓ Cleared {mod} templates"
+                _hello_async(_do, f"Clearing {mod} templates…")
+
+            def _cycle_policy(svc: str):
+                pols = hello_state_ref.get("policies") or {}
+                cur = pols.get(svc, "face_or_voice")
+                nxt = _pol_cycle[(_pol_cycle.index(cur) + 1) % len(_pol_cycle)] if cur in _pol_cycle else "face_or_voice"
+                def _do():
+                    proc = subprocess.run([_lbin("aither-hello"), "policy", "set", svc, nxt, "--json"], capture_output=True, text=True, timeout=5.0)
+                    if svc == "sudo":
+                        subprocess.run([_lbin("aither-hello"), "policy", "set", "polkit-1", nxt, "--json"], capture_output=True, text=True, timeout=5.0)
+                    return proc.returncode == 0, f"✓ {svc} policy -> {_pol_labels.get(nxt, nxt)}"
+                _hello_async(_do, f"Updating {svc} policy…")
+
+            def _test_verify(svc: str):
+                def _do():
+                    proc = subprocess.run([_lbin("aither-hello"), "verify", "--service", svc, "--json"], capture_output=True, text=True, timeout=10.0)
+                    try:
+                        res = json.loads(proc.stdout)
+                    except Exception:
+                        res = {"decision": "unavailable", "reason": proc.stderr.strip() or "daemon_offline"}
+                    dec = str(res.get("decision") or "error").upper()
+                    reason = str(res.get("reason") or "")
+                    ms = int(res.get("elapsed_ms") or 0)
+                    f_s = res.get("face") or {}
+                    v_s = res.get("voice") or {}
+                    detail = []
+                    if f_s.get("attempted"):
+                        detail.append(f"face {f_s.get('score', 0):.2f} (live {f_s.get('liveness', 0):.2f})")
+                    if v_s.get("attempted"):
+                        detail.append(f"voice {v_s.get('score', 0):.2f}")
+                    tail = (" · " + ", ".join(detail)) if detail else ""
+                    return dec == "ALLOW", f"{'✓' if dec == 'ALLOW' else '✕'} {svc}: {dec} ({reason}{tail}) [{ms}ms]"
+                _hello_async(_do, f"Verifying {svc} live…")
+
+            hello_daemon_btn.connect("clicked", _start_hellod)
+            face_enroll_btn.connect("clicked", lambda *_: _enroll_modality("face"))
+            face_clear_btn.connect("clicked", lambda *_: _clear_modality("face"))
+            voice_enroll_btn.connect("clicked", lambda *_: _enroll_modality("voice"))
+            voice_clear_btn.connect("clicked", lambda *_: _clear_modality("voice"))
+            pol_lock_btn.connect("clicked", lambda *_: _cycle_policy("swaylock"))
+            pol_sudo_btn.connect("clicked", lambda *_: _cycle_policy("sudo"))
+            ver_lock_btn.connect("clicked", lambda *_: _test_verify("swaylock"))
+            ver_sudo_btn.connect("clicked", lambda *_: _test_verify("sudo"))
+
+            _refresh_hello_tab()
+            stack.add_named(p_hello, "hello")
 
             # --- TAB 3: VISION (4 Levels + Webcam/Screen Toggles + Capture) ---
             p_vis = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
@@ -9784,7 +10293,7 @@ def _run_topbar_pulldown(kind: str) -> int:
             _refresh_xr_tab()
             stack.add_named(p_xr, "xr")
 
-            stack.set_visible_child_name(trio_init_tab if trio_init_tab in ("audio", "mic", "vision", "xr") else "audio")
+            stack.set_visible_child_name(init_trio_tab)
             card.append(stack)
 
         elif kind == "audio":
@@ -11301,11 +11810,12 @@ def main(argv: List[str]) -> int:
         res = _vision_look(prompt=prompt)
         print(json.dumps(res))
         return 0 if res.get("ok") else 1
-    if cmd in ("pulldown", "power", "audio", "wifi", "bluetooth", "agent", "posture", "theme", "mic", "vision", "trio", "sysops", "device"):
+    if cmd in ("pulldown", "power", "audio", "wifi", "bluetooth", "agent", "posture", "theme", "mic", "vision", "hello", "trio", "sysops", "device"):
         kind = argv[2] if (cmd == "pulldown" and len(argv) > 2) else (cmd if cmd != "pulldown" else "power")
         _legacy_route = {
             "audio": "trio:audio",
             "mic": "trio:mic",
+            "hello": "trio:hello",
             "vision": "trio:vision",
             "agent": "sysops:stack",
             "posture": "sysops:posture",
@@ -11315,7 +11825,7 @@ def main(argv: List[str]) -> int:
             "power": "device:power",
         }
         kind = _legacy_route.get(kind, kind)
-        if kind == "trio" and len(argv) > 2 and argv[2] in ("audio", "mic", "vision"):
+        if kind == "trio" and len(argv) > 2 and argv[2] in ("audio", "mic", "hello", "vision", "xr"):
             kind = f"trio:{argv[2]}"
         if kind == "sysops" and len(argv) > 2 and argv[2] in ("stack", "posture", "pulse"):
             kind = f"sysops:{argv[2]}"
