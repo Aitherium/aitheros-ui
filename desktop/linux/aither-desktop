@@ -36,6 +36,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -3401,17 +3402,9 @@ def _ensure_headless_awdesk_bridge() -> bool:
     env["AWDESK_DISABLE_CARD_TOASTS"] = "1"
     env["AWDESK_DISABLE_TRAY"] = "1"
     env["AWKIT_UNIFIED_SHELL"] = "0"
-    # Always target canonical :8362 (adk-harness.service) when live, overriding any inherited
-    # bootc session AITHER_HARNESS_URL=http://127.0.0.1:10002 so AitherShell, Sessions, and
-    # the Live Context Bar share the exact same daemon as awcopilot and awsh.
-    try:
-        import socket as _sock
-        with _sock.create_connection(("127.0.0.1", 8362), timeout=0.15):
-            env["AITHER_HARNESS_URL"] = "http://127.0.0.1:8362"
-            env["AWDESK_HARNESS_URL"] = "http://127.0.0.1:8362"
-            env["AWNIX_HARNESS_PORT"] = "8362"
-    except OSError:
-        pass
+    # Prefer per-UID Unix-first aitherd-user (user.sock + stt.sock), falling back cleanly
+    # to legacy :8362 (adk-harness.service) when user.sock is absent.
+    _resolve_aitherd_user_env(env)
     launch_cmd = [str(desk_bin), f"--ozone-platform={env.get('AWDESK_OZONE_PLATFORM', 'x11')}", "--background"]
     if shutil.which("systemd-run"):
         # Place awdesk in its own transient user scope so restarting aither-desktop.service
@@ -3435,6 +3428,123 @@ def _ensure_headless_awdesk_bridge() -> bool:
         return True
     except Exception:
         return False
+
+
+def _inspect_private_unix_sock(
+    sock_path: Path, expected_uid: Optional[int] = None
+) -> Tuple[bool, str]:
+    """Validate ``sock_path`` and its parent dir strictly via ``os.lstat``.
+
+    Mirrors ``adk.aitherd.client.validate_user_sock``:
+      - ``(True, "ok")`` iff ``sock_path`` is a real non-symlink Unix socket
+        owned by ``expected_uid`` with mode ``& 0o077 == 0``, AND its parent
+        directory is a real non-symlink directory owned by ``expected_uid``
+        with mode ``& 0o022 == 0``.
+      - ``(False, "missing")`` when ``sock_path`` does not exist on disk.
+      - ``(False, reason)`` when present but unsafe/tampered.
+    """
+    try:
+        st = os.lstat(sock_path)
+    except FileNotFoundError:
+        return False, "missing"
+    except NotADirectoryError:
+        return False, "unsafe_parent:not_a_dir"
+    except OSError as exc:
+        return False, f"stat_failed:{exc}"
+
+    if stat.S_ISLNK(st.st_mode):
+        return False, "symlink_refused"
+    if not stat.S_ISSOCK(st.st_mode):
+        return False, "not_a_socket"
+    mode = stat.S_IMODE(st.st_mode)
+    if (mode & 0o077) != 0:
+        return False, f"unsafe_mode:{oct(mode)}"
+    want_uid = os.getuid() if expected_uid is None else int(expected_uid)
+    if st.st_uid != want_uid:
+        return False, f"wrong_uid:{st.st_uid}!=expected:{want_uid}"
+
+    try:
+        pst = os.lstat(sock_path.parent)
+    except OSError as exc:
+        return False, f"unsafe_parent:stat_failed:{exc}"
+    if stat.S_ISLNK(pst.st_mode):
+        return False, "unsafe_parent:symlink_refused"
+    if not stat.S_ISDIR(pst.st_mode):
+        return False, "unsafe_parent:not_a_dir"
+    pmode = stat.S_IMODE(pst.st_mode)
+    if (pmode & 0o022) != 0:
+        return False, f"unsafe_parent:mode:{oct(pmode)}"
+    if pst.st_uid != want_uid:
+        return False, f"unsafe_parent:wrong_uid:{pst.st_uid}!=expected:{want_uid}"
+    return True, "ok"
+
+
+def _validate_private_unix_sock(sock_path: Path, expected_uid: Optional[int] = None) -> bool:
+    """Return True iff ``sock_path`` and its parent dir pass strict ``os.lstat`` validation."""
+    ok, _ = _inspect_private_unix_sock(sock_path, expected_uid=expected_uid)
+    return ok
+
+
+def _resolve_aitherd_user_env(
+    env: Dict[str, str],
+    *,
+    runtime_dir: Optional[Path] = None,
+    uid: Optional[int] = None,
+    legacy_harness_port: int = 8362,
+) -> str:
+    """Prefer validated ``aitherd-user`` ``user.sock`` (plus ``stt.sock``), falling back to :8362.
+
+    Fails closed (returns ``"unsafe"`` without setting legacy ``:8362`` env vars)
+    whenever ``user.sock`` or ``stt.sock`` exists on disk but fails strict socket
+    or parent-directory validation. Only falls back to ``"legacy-8362"`` when
+    ``user.sock`` is genuinely missing or stale/refused.
+    """
+    eff_uid = os.getuid() if uid is None else int(uid)
+    rt = runtime_dir if runtime_dir is not None else Path(
+        env.get("XDG_RUNTIME_DIR") or f"/run/user/{eff_uid}"
+    )
+    user_sock = Path((env.get("AITHERD_USER_SOCK") or "").strip() or (rt / "aither" / "user.sock"))
+    stt_sock = Path((env.get("AWNIX_STT_SOCK") or "").strip() or (rt / "aither" / "stt.sock"))
+
+    user_ok, user_reason = _inspect_private_unix_sock(user_sock, expected_uid=eff_uid)
+    stt_ok, stt_reason = _inspect_private_unix_sock(stt_sock, expected_uid=eff_uid)
+
+    # Fail closed on any tampered/unsafe socket or parent directory — NEVER downgrade silently.
+    if (not user_ok and user_reason != "missing") or (not stt_ok and stt_reason != "missing"):
+        return "unsafe"
+
+    if stt_ok:
+        env["AWNIX_STT_SOCK"] = str(stt_sock)
+
+    if user_ok and hasattr(socket, "AF_UNIX"):
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        probe.settimeout(0.15)
+        try:
+            probe.connect(str(user_sock))
+            default_uport = (
+                10000 + (eff_uid - 1000) * 2 + 1 if 1000 <= eff_uid < 6000 else 10001
+            )
+            raw_uport = (env.get("AWNIX_USER_PORT") or "").strip()
+            uport = int(raw_uport) if raw_uport.isdigit() else default_uport
+            env["AITHERD_USER_SOCK"] = str(user_sock)
+            env["AWNIX_USER_PORT"] = str(uport)
+            env["AITHER_HARNESS_URL"] = f"http://127.0.0.1:{uport}/harness"
+            env["AWDESK_HARNESS_URL"] = f"http://127.0.0.1:{uport}/harness"
+            env["AWNIX_HARNESS_PORT"] = str(uport)
+            return "uds"
+        except OSError:
+            pass
+        finally:
+            probe.close()
+
+    try:
+        with socket.create_connection(("127.0.0.1", int(legacy_harness_port)), timeout=0.15):
+            env["AITHER_HARNESS_URL"] = f"http://127.0.0.1:{int(legacy_harness_port)}"
+            env["AWDESK_HARNESS_URL"] = f"http://127.0.0.1:{int(legacy_harness_port)}"
+            env["AWNIX_HARNESS_PORT"] = str(int(legacy_harness_port))
+            return "legacy-8362"
+    except OSError:
+        return "unmodified"
 
 
 def _hypr_mutes_desk_avatar(home: Optional[Path] = None) -> bool:

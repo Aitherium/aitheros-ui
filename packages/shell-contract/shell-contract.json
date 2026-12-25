@@ -4,20 +4,30 @@
   "status": "canonical",
   "layers": {
     "runtime": {
-      "owner": "AitherOS (awdk / awsh / awzeal / awnode)",
+      "owner": "AitherOS (aitherd-user / awdk / awsh / awzeal / awnode)",
+      "user_daemon_unit": "aitherd-user.service",
+      "user_sock": "$XDG_RUNTIME_DIR/aither/user.sock",
+      "user_port_formula": "10000 + (uid - 1000) * 2 + 1",
+      "user_port_default": 10001,
+      "stt_unit": "awnix-stt.service",
+      "stt_sock": "$XDG_RUNTIME_DIR/aither/stt.sock",
       "awsh_port": 8362,
+      "legacy_awsh_port": 8362,
       "mcp_gateway_port": 8182,
       "awzeal_port": 10000,
       "responsibilities": [
-        "PTY sessions (terminal, awsh, aither, claude, codex)",
-        "Unified browser + desktop context bus (/context/live)",
+        "Per-UID Unix-first session daemon (aitherd-user over $XDG_RUNTIME_DIR/aither/user.sock, mode 0600, SO_PEERCRED)",
+        "PTY sessions (terminal, awsh, aither, claude, codex) via /harness/* (fallback :8362)",
+        "Unified browser + desktop context bus (/context/* and /events)",
         "Scoped memory (awm), decisions (awdecide), routines (awrise), settings (awsettings)",
+        "Local voice STT/TTS over $XDG_RUNTIME_DIR/aither/stt.sock (mode 0600, SO_PEERCRED)",
         "Local GPU inference (awzeal) and Aionyn OIDC identity"
       ]
     },
     "shell": {
       "owner": "aitheros-ui",
       "canonical_electron_entry": "apps/desk/electron/main.cjs",
+      "linux_overlay_unit": "awnix-shell-ui.service",
       "retired_forks": [
         "apps/desk/electron/unified/unified-main.cjs",
         "apps/desk/src/unified/"
@@ -27,7 +37,7 @@
       "linux_wm_supervisor_port": 47936,
       "responsibilities": [
         "Cross-platform desktop companion (Windows, macOS, Linux): AitherShell, AitherBrowser, detachable Left/Right Rails, VRM Avatar, Decision Cards, Phone Twin",
-        "Linux awnix compositor adapter: Hyprland tiling, Stage Manager, touchpad gestures, Waybar, monitor reserves"
+        "Linux awnix compositor adapter: consolidated awnix-shell-ui GTK4 LayerShell overlays, Hyprland tiling, Stage Manager, touchpad gestures, Waybar, monitor reserves"
       ]
     },
     "web": {
@@ -95,6 +105,7 @@
   "trusted_first_party_origins": [
     "https://aitherium.com",
     "https://app.aitherium.com",
+    "http://127.0.0.1:10001",
     "http://127.0.0.1:9446",
     "http://localhost:9446",
     "http://127.0.0.1:3000"
