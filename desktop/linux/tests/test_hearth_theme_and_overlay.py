@@ -121,10 +121,30 @@ def test_aither_desktop_hearth_side_by_side_switching(tmp_path: Path):
     res_a = ad.apply_ui_shell("aitheros", open_surface=False, cfg_path=cfg_p, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR, home=tmp_path, live=False)
     assert res_a["ui_shell"] == "aitheros"
     d_cfg_a = json.loads(cfg_p.read_text(encoding="utf-8"))
-    assert d_cfg_a["modules"]["mmo_hotbar"] is True
+    assert d_cfg_a["modules"]["mmo_hotbar"] is False
+    assert d_cfg_a["modules"]["bottom_dock"] is False
     assert d_cfg_a["modules"]["left_rail"] is True
+    assert ad._should_reserve_bottom(d_cfg_a) is False
     res_z = ad.apply_layout_command("zen", cfg_path=cfg_p, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR, live=False)
     assert res_z["zen"] is True
+    d_cfg_z = json.loads(cfg_p.read_text(encoding="utf-8"))
+    assert d_cfg_z["modules"]["bottom_dock"] is False
+    assert d_cfg_z["modules"]["mmo_hotbar"] is False
+
+    # Schema 1 -> 2 one-time migration clears legacy default hotbar/dock without clobbering opt-in
+    legacy_p = tmp_path / "legacy-desktop.json"
+    legacy_p.write_text(json.dumps({"schema": 1, "modules": {"mmo_hotbar": True, "bottom_dock": True}}), encoding="utf-8")
+    mig = ad.load_config(legacy_p)
+    assert mig["schema"] == 2
+    assert mig["modules"]["mmo_hotbar"] is False
+    assert mig["modules"]["bottom_dock"] is False
+
+    optin_p = tmp_path / "optin-desktop.json"
+    optin_p.write_text(json.dumps({"schema": 1, "mmo_hotbar_user_enabled": True, "bottom_dock_user_enabled": True, "modules": {"mmo_hotbar": True, "bottom_dock": True}}), encoding="utf-8")
+    mig_opt = ad.load_config(optin_p)
+    assert mig_opt["schema"] == 2
+    assert mig_opt["modules"]["mmo_hotbar"] is True
+    assert mig_opt["modules"]["bottom_dock"] is True
 
 
 def test_hearth_seed_desktop_growth_and_actions(tmp_path: Path):
@@ -629,13 +649,19 @@ def test_reconciled_four_modes_progression_and_retired_gtk_pill(tmp_path: Path, 
     assert prof_h["palette"]["primary"].lower() == "#f4a261"
     assert prof_h["bottom_pad"] == 0
 
-    # Stage 2: AitherOS (Command · Expanded from Seed) — cyan #00e5ff, bottom_pad 64 clearing MMO hotbar
+    # Stage 2: AitherOS (Command · Expanded from Seed) — cyan #00e5ff, bottom_pad 0 when optional hotbar is OFF
     ad.apply_ui_shell("aitheros", open_surface=False, cfg_path=cfg_p, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR, home=tmp_path, live=False)
     prof_a = hd.load_active_shell_profile(home=tmp_path)
     assert prof_a["stage"] == "aitheros"
     assert prof_a["tier"] == "Command"
     assert prof_a["palette"]["primary"].lower() == "#00e5ff"
-    assert prof_a["bottom_pad"] == 64
+    assert prof_a["bottom_pad"] == 0
+    # When user explicitly opts into optional mmo_hotbar, bottom_pad expands to 64px to clear it
+    cfg_opt_a = json.loads(cfg_p.read_text(encoding="utf-8"))
+    cfg_opt_a["mmo_hotbar_user_enabled"] = True
+    cfg_opt_a["modules"]["mmo_hotbar"] = True
+    cfg_p.write_text(json.dumps(cfg_opt_a), encoding="utf-8")
+    assert hd.load_active_shell_profile(home=tmp_path)["bottom_pad"] == 64
 
     # Stage 3: UprizeOS (Spatial · 3D) — emerald transition
     ad.apply_ui_shell("uprizeos", open_surface=False, cfg_path=cfg_p, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR, home=tmp_path, live=False)

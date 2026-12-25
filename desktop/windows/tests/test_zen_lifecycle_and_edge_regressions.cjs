@@ -166,7 +166,7 @@ test("REGRESSION: concurrent rapid setLayout('zen')->setLayout('command') and to
   });
 
   try {
-    await sh.openShell({ withRight: true });
+    await sh.openShell({ withRight: true, withHotbar: true, withWinStrip: true });
 
     // Rapid unawaited zen -> command transition
     await Promise.all([sh.setLayout("zen"), sh.setLayout("command")]);

@@ -499,13 +499,13 @@ def test_daemon_fast_ack_coalescing_and_zen_overlay_gate(tmp_path: Path):
         assert saved["theme"]["accent"] == "#10b981"
         assert saved["modules"]["mmo_hotbar"] is False
 
-        # Switching to AitherOS enables mmo_hotbar & left_rail
+        # Switching to AitherOS enables left_rail while keeping optional mmo_hotbar OFF unless user opted in
         executed.clear()
         code, body, dt = _post("/stage", {"stage": "aitheros"})
         assert code == 200 and dt < 200.0
         assert ctx["wait_idle"](timeout=3.0) is True
         assert executed[-1]["ui_shell"] == "aitheros"
-        assert executed[-1]["mmo_hotbar"] is True
+        assert executed[-1]["mmo_hotbar"] is False
         assert executed[-1]["left_rail"] is True
 
         # Explicit allow_web_overlay=True enables zen_web_overlay on POST /stage zen

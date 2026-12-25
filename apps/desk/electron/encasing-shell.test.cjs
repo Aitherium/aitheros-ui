@@ -423,7 +423,7 @@ test("toggleMinimizeLeft clamps height inside TopBar/WinStrip and Hotbar band at
   });
   try {
     await sh.setAutoHideLeft(false);
-    await sh.openShell();
+    await sh.openShell({ withHotbar: true });
     const leftWin = created.find((w) => w.opts && w.opts.title === "AitherOS Shell Rail");
     assert.ok(leftWin, "leftWin should be created");
     await sh.toggleMinimizeLeft();

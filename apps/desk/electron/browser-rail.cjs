@@ -457,7 +457,9 @@ function normalizeLayout(raw = {}) {
     panelWidth: clamp(r.panelWidth, PANEL_MIN, PANEL_MAX, 340),
     railCollapsed: Boolean(r.railCollapsed),
     panelCollapsed: Boolean(r.panelCollapsed),
-    taskbar: r.taskbar !== false,
+    // The AitherOS taskbar strip is optional and OFF by default across all OSes
+    // (Super+Space / Alt+Space launch apps & actions; users can opt in via Settings).
+    taskbar: r.taskbar === true,
     // The terminal dock: open (dragged height) or its strip; present unless switched off.
     dock: r.dock !== false,
     dockOpen: r.dockOpen === true,
