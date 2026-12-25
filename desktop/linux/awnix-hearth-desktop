@@ -66,6 +66,120 @@ for _lib in (
     except OSError:
         continue
 
+_wm_self_dir = str(Path(__file__).resolve().parent)
+if _wm_self_dir in sys.path:
+    sys.path.remove(_wm_self_dir)
+sys.path.insert(0, _wm_self_dir)
+_wm_local_bin = Path.home() / ".local" / "bin"
+if _wm_local_bin.is_dir() and str(_wm_local_bin) not in sys.path:
+    sys.path.append(str(_wm_local_bin))
+try:
+    import awnix_wm as _awnix_wm  # type: ignore
+except Exception:
+    _awnix_wm = None
+
+try:
+    import awnix_win_controls as _wc  # type: ignore
+except Exception:
+    _wc = None
+
+WIN_CONTROLS_PATHS: Tuple[str, ...] = (
+    "/api/win/close",
+    "/api/win/minimize",
+    "/api/win/fullscreen",
+    "/api/win/drag_start",
+    "/api/win/drag_move",
+)
+WIN_CLASS_HINTS: Tuple[str, ...] = (
+    "awnix-hearth-desktop",
+    "com.aitherium.awnix.hearthdesktop",
+)
+WIN_TITLE_HINTS: Tuple[str, ...] = ("Aither Hearth",)
+
+_FALLBACK_WIN_CSS = (
+    ".win-controls{display:flex;align-items:center;gap:2px;margin-left:4px;padding-left:8px;"
+    "border-left:1px solid rgba(255,255,255,.08);flex-shrink:0}"
+    ".win-btn{width:28px;height:26px;display:inline-flex;align-items:center;justify-content:center;"
+    "background:transparent;color:#9096a2;border:none;border-radius:5px;font-size:12px;cursor:pointer;padding:0}"
+    ".win-btn:hover{background:#1f2228;color:#e6e8ec}"
+    ".win-btn.win-close:hover{background:#c94a53;color:#fff}"
+)
+_FALLBACK_WIN_HTML = (
+    '<div class="win-controls" aria-label="Window controls">'
+    '<button class="win-btn" id="btn-win-min" type="button" title="Minimize">─</button>'
+    '<button class="win-btn" id="btn-win-max" type="button" title="Maximize / Restore">□</button>'
+    '<button class="win-btn win-close" id="btn-win-close" type="button" title="Close (Ctrl+W)">✕</button>'
+    "</div>"
+)
+_FALLBACK_MODAL_HTML = (
+    '<div id="awnix-modal" role="dialog" aria-modal="true" style="display:none;position:fixed;inset:0;'
+    'align-items:center;justify-content:center;background:rgba(0,0,0,.56);z-index:300">'
+    '<div style="width:min(400px,92vw);background:#16181c;border:1px solid rgba(255,255,255,.16);border-radius:8px;padding:16px">'
+    '<div id="awnix-modal-title" style="font-size:14px;font-weight:600;color:#e6e8ec"></div>'
+    '<div id="awnix-modal-msg" style="font-size:12.5px;color:#9096a2;display:none"></div>'
+    '<input id="awnix-modal-input" type="text" style="display:none;width:100%;margin-top:8px" />'
+    '<div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px">'
+    '<button id="awnix-modal-cancel" type="button">Cancel</button>'
+    '<button id="awnix-modal-ok" type="button">Confirm</button></div></div></div>'
+)
+
+
+def _win_send_bytes(handler: Any, code: int, body: bytes, ctype: str = "application/json") -> bool:
+    if _wc is not None and hasattr(_wc, "send_bytes_safe"):
+        return bool(_wc.send_bytes_safe(handler, code, body, ctype))
+    try:
+        handler.send_response(code)
+        handler.send_header("Content-Type", ctype)
+        handler.send_header("Content-Length", str(len(body)))
+        handler.send_header("Cache-Control", "no-store")
+        handler.end_headers()
+        handler.wfile.write(body)
+        return True
+    except (BrokenPipeError, ConnectionResetError, OSError):
+        return False
+
+
+def _win_handle(path: str) -> Tuple[int, Dict[str, Any]]:
+    if _wc is not None and hasattr(_wc, "handle_win_control"):
+        return _wc.handle_win_control(
+            path,
+            class_hints=WIN_CLASS_HINTS,
+            title_hints=WIN_TITLE_HINTS,
+            wm_module=_awnix_wm,
+        )
+    return 503, {"ok": False, "error": "awnix_win_controls unavailable"}
+
+
+def _inject_win_controls(html_doc: str) -> str:
+    css = getattr(_wc, "WIN_CONTROLS_CSS", _FALLBACK_WIN_CSS) if _wc is not None else _FALLBACK_WIN_CSS
+    controls = getattr(_wc, "WIN_CONTROLS_HTML", _FALLBACK_WIN_HTML) if _wc is not None else _FALLBACK_WIN_HTML
+    modal = getattr(_wc, "MODAL_HTML", _FALLBACK_MODAL_HTML) if _wc is not None else _FALLBACK_MODAL_HTML
+    js = getattr(_wc, "WIN_CONTROLS_JS", "") if _wc is not None else ""
+    out = html_doc
+    if ".win-controls" not in out:
+        extra_css = (
+            css
+            + "\n.hearth-win-controls{position:fixed;top:38px;right:14px;z-index:90;"
+            "background:var(--surface,#16181c);border:1px solid var(--line,rgba(255,255,255,.08));"
+            "border-radius:8px;padding:2px 4px;opacity:.35;transition:opacity .15s ease}"
+            ".hearth-win-controls:hover{opacity:1}\n"
+        )
+        if "</head>" in out:
+            out = out.replace("</head>", f"<style>{extra_css}</style></head>", 1)
+    tail = ""
+    if 'id="btn-win-close"' not in out:
+        tail += f'<div class="hearth-win-controls">{controls}</div>'
+    if 'id="awnix-modal"' not in out:
+        tail += modal
+    if js and "__awnixWinControlsInit" not in out:
+        tail += f"<script>{js}</script>"
+    if tail:
+        if "</body>" in out:
+            out = out.replace("</body>", f"{tail}</body>", 1)
+        else:
+            out += tail
+    return out
+
 DEFAULT_LOCAL_PORT = int(os.environ.get("HEARTH_LOCAL_PORT", "47942"))
 AWDIVE_LOCAL_URL = os.environ.get("AWDIVE_LOCAL_URL", "http://127.0.0.1:9452").rstrip("/")
 VALID_DRIVE_ACTIONS = frozenset({"drive", "guide", "voice", "toggle", "stop", "status"})
@@ -934,13 +1048,13 @@ SHELL_PROFILES: Dict[str, Dict[str, Any]] = {
         "subtitle": "Expanded Command",
         "bottom_pad": 64,
         "palette": {
-            "bg_void": "#05070c",
-            "bg_mid": "#060c14",
-            "bg_center": "#091826",
-            "primary": "#00e5ff",
-            "secondary": "#8b5cf6",
-            "highlight": "#67f0ff",
-            "card_bg": "rgba(9, 14, 24, 0.90)",
+            "bg_void": "#111214",
+            "bg_mid": "#16181c",
+            "bg_center": "#1f2228",
+            "primary": "#6ea8fe",
+            "secondary": "#9096a2",
+            "highlight": "#9cc2fe",
+            "card_bg": "rgba(22, 24, 28, 0.94)",
         },
     },
     "uprizeos": {
@@ -2430,34 +2544,55 @@ class HearthLocalWebServer:
 
             def _send_json(self, payload: Dict[str, Any], code: int = 200) -> None:
                 raw = json.dumps(payload).encode("utf-8")
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("X-Content-Type-Options", "nosniff")
-                origin = str(self.headers.get("Origin") or "").strip()
-                if origin and is_trusted_hearth_origin(origin):
-                    self.send_header("Access-Control-Allow-Origin", origin)
-                    self.send_header("Vary", "Origin")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
+                try:
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    origin = str(self.headers.get("Origin") or "").strip()
+                    if origin and is_trusted_hearth_origin(origin):
+                        self.send_header("Access-Control-Allow-Origin", origin)
+                        self.send_header("Vary", "Origin")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
 
             def _send_text(self, text: str, content_type: str = "text/plain; charset=utf-8", code: int = 200) -> None:
                 raw = text.encode("utf-8")
-                self.send_response(code)
-                self.send_header("Content-Type", content_type)
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
+                try:
+                    self.send_response(code)
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
 
             def _read_json_body(self) -> Optional[Dict[str, Any]]:
-                try:
-                    length = int(self.headers.get("Content-Length") or 0)
-                except ValueError:
+                raw_cl = self.headers.get("Content-Length")
+                if raw_cl is not None and str(raw_cl).strip() != "":
+                    try:
+                        length = int(str(raw_cl).strip())
+                    except ValueError:
+                        self._send_json({"ok": False, "error": "Invalid Content-Length"}, code=400)
+                        return None
+                    if length < 0:
+                        self._send_json({"ok": False, "error": "Invalid Content-Length"}, code=400)
+                        return None
+                else:
                     length = 0
-                raw = self.rfile.read(min(max(0, length), 262144)).decode("utf-8", errors="ignore")
+                try:
+                    raw = (
+                        self.rfile.read(min(length, 262144)).decode("utf-8", errors="ignore")
+                        if length > 0
+                        else ""
+                    )
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return None
                 if not raw.strip():
                     return {}
                 try:
@@ -2472,17 +2607,20 @@ class HearthLocalWebServer:
 
             def do_OPTIONS(self) -> None:
                 origin = str(self.headers.get("Origin") or "").strip()
-                if origin and not is_trusted_hearth_origin(origin):
-                    self.send_response(403)
+                try:
+                    if origin and not is_trusted_hearth_origin(origin):
+                        self.send_response(403)
+                        self.end_headers()
+                        return
+                    self.send_response(204)
+                    if origin:
+                        self.send_header("Access-Control-Allow-Origin", origin)
+                        self.send_header("Vary", "Origin")
+                    self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+                    self.send_header("Access-Control-Allow-Headers", "Content-Type")
                     self.end_headers()
-                    return
-                self.send_response(204)
-                if origin:
-                    self.send_header("Access-Control-Allow-Origin", origin)
-                    self.send_header("Vary", "Origin")
-                self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type")
-                self.end_headers()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
 
             def do_GET(self) -> None:
                 if not self._check_loopback_security(mutating=False):
@@ -2671,13 +2809,18 @@ class HearthLocalWebServer:
                 elif candidate.suffix == ".html":
                     ctype = "text/html; charset=utf-8"
                 raw = candidate.read_bytes()
-                self.send_response(200)
-                self.send_header("Content-Type", ctype or "application/octet-stream")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
+                if candidate.name == "index.html":
+                    raw = _inject_win_controls(raw.decode("utf-8", errors="replace")).encode("utf-8")
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", ctype or "application/octet-stream")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
 
             def do_POST(self) -> None:
                 if not self._check_loopback_security(mutating=True):
@@ -2945,6 +3088,11 @@ class HearthLocalWebServer:
                     self._send_json(res_bd, code=code_bd)
                     return
 
+                if path_clean in WIN_CONTROLS_PATHS:
+                    code_w, res_w = _win_handle(path_clean)
+                    self._send_json(res_w, code=code_w)
+                    return
+
                 if path_clean == "/api/action":
                     act = str(body.get("action") or "").strip()
                     pl = body.get("payload") if isinstance(body.get("payload"), dict) else {}
@@ -3062,16 +3210,10 @@ class HearthLocalWebServer:
 
 def _is_desktop_occluded() -> bool:
     """Return True when the active Hyprland workspace has a tiled or fullscreen window covering BOTTOM."""
-    if not shutil.which("hyprctl"):
+    if _awnix_wm is None:
         return False
     try:
-        ws_raw = subprocess.check_output(
-            ["hyprctl", "activeworkspace", "-j"],
-            text=True,
-            stderr=subprocess.DEVNULL,
-            timeout=0.35,
-        )
-        ws = json.loads(ws_raw or "{}")
+        ws = _awnix_wm.hypr_json(["activeworkspace"])
         if not isinstance(ws, dict):
             return False
         if ws.get("hasfullscreen"):
@@ -3079,13 +3221,7 @@ def _is_desktop_occluded() -> bool:
         if int(ws.get("windows") or 0) <= 0:
             return False
         ws_id = int(ws.get("id") or 0)
-        cl_raw = subprocess.check_output(
-            ["hyprctl", "clients", "-j"],
-            text=True,
-            stderr=subprocess.DEVNULL,
-            timeout=0.35,
-        )
-        for cl in json.loads(cl_raw or "[]"):
+        for cl in (_awnix_wm.list_clients() or []):
             if not isinstance(cl, dict) or not cl.get("mapped"):
                 continue
             c_ws = int((cl.get("workspace") or {}).get("id") or 0)
@@ -4061,10 +4197,10 @@ if _GTK_AVAILABLE:
                 bcr = cairo.Context(surf)
                 pat = cairo.RadialGradient(w * 0.50, h * 0.47, 12.0, w * 0.50, h * 0.48, max(w, h) * 0.64)
                 if stage == "aitheros":
-                    pat.add_color_stop_rgba(0.0, 0.035, 0.094, 0.149, 1.0)
-                    pat.add_color_stop_rgba(0.32, 0.024, 0.047, 0.078, 1.0)
-                    pat.add_color_stop_rgba(0.70, 0.020, 0.031, 0.059, 1.0)
-                    pat.add_color_stop_rgba(1.0, 0.020, 0.027, 0.047, 1.0)
+                    pat.add_color_stop_rgba(0.0, 0.122, 0.133, 0.157, 1.0)
+                    pat.add_color_stop_rgba(0.32, 0.086, 0.094, 0.110, 1.0)
+                    pat.add_color_stop_rgba(0.70, 0.075, 0.082, 0.094, 1.0)
+                    pat.add_color_stop_rgba(1.0, 0.067, 0.071, 0.078, 1.0)
                 elif stage == "uprizeos":
                     pat.add_color_stop_rgba(0.0, 0.031, 0.118, 0.110, 1.0)
                     pat.add_color_stop_rgba(0.35, 0.020, 0.051, 0.063, 1.0)
@@ -4082,7 +4218,7 @@ if _GTK_AVAILABLE:
                 step = 34
                 cx_g, cy_g = w * 0.50, h * 0.48
                 max_d = max(1.0, math.hypot(cx_g, cy_g))
-                dot_rgb = (0.0, 0.88, 1.0) if stage == "aitheros" else ((0.20, 0.83, 0.60) if stage == "uprizeos" else (0.96, 0.72, 0.46))
+                dot_rgb = (0.431, 0.659, 0.996) if stage == "aitheros" else ((0.20, 0.83, 0.60) if stage == "uprizeos" else (0.96, 0.72, 0.46))
                 for gx in range(17, w, step):
                     dx = gx - cx_g
                     for gy in range(17, h, step):
@@ -4097,9 +4233,9 @@ if _GTK_AVAILABLE:
                         sy = ((si * 131 + 29) % max(1, h))
                         sr = 0.7 + (si % 3) * 0.45
                         if stage == "aitheros":
-                            scol = (0.96, 0.45, 0.71, 0.42) if si % 3 == 0 else (0.40, 0.94, 1.0, 0.48)
+                            scol = (0.565, 0.588, 0.635, 0.36) if si % 3 == 0 else (0.431, 0.659, 0.996, 0.42)
                         else:
-                            scol = (0.55, 0.36, 0.96, 0.44) if si % 3 == 0 else (0.20, 0.83, 0.60, 0.48)
+                            scol = (0.220, 0.741, 0.973, 0.42) if si % 3 == 0 else (0.20, 0.83, 0.60, 0.48)
                         bcr.set_source_rgba(*scol)
                         bcr.arc(sx, sy, sr, 0, math.tau)
                         bcr.fill()
@@ -4109,7 +4245,7 @@ if _GTK_AVAILABLE:
                 return surf
 
             def _draw_cairo_flame(cr: Any, fx: float, fy: float, t: float, mode: str) -> None:
-                """Multi-layer animated flame in Cairo (HomeOS warm hearth vs AitherOS electric cyan-blue + neon pink)."""
+                """Multi-layer animated flame in Cairo (HomeOS warm hearth vs AitherOS calm obsidian slate-blue)."""
                 is_aither = (mode == "aitheros")
                 flick1 = math.sin(t * 5.2) * 3.8 + math.cos(t * 8.4) * 1.6
                 flick2 = math.cos(t * 6.3 + 0.9) * 2.8
@@ -4117,8 +4253,8 @@ if _GTK_AVAILABLE:
                 # Outer aura
                 aura = cairo.RadialGradient(fx, fy - 12.0, 2.0, fx, fy - 12.0, 74.0 * breath)
                 if is_aither:
-                    aura.add_color_stop_rgba(0.0, 0.96, 0.45, 0.71, 0.42)
-                    aura.add_color_stop_rgba(0.45, 0.0, 0.89, 1.0, 0.22)
+                    aura.add_color_stop_rgba(0.0, 0.612, 0.761, 0.996, 0.36)
+                    aura.add_color_stop_rgba(0.45, 0.431, 0.659, 0.996, 0.20)
                     aura.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.0)
                 else:
                     aura.add_color_stop_rgba(0.0, 1.0, 0.82, 0.36, 0.44)
@@ -4143,9 +4279,9 @@ if _GTK_AVAILABLE:
                     cr.restore()
 
                 if is_aither:
-                    _tongue(1.08, flick1, 78.0, 32.0, [(0.0, (0.0, 0.72, 1.0, 0.90)), (0.55, (0.93, 0.28, 0.60, 0.82)), (1.0, (0.96, 0.45, 0.71, 0.05))])
-                    _tongue(0.78, -flick2, 60.0, 22.0, [(0.0, (0.0, 0.90, 1.0, 0.95)), (0.60, (0.55, 0.36, 0.96, 0.88)), (1.0, (0.96, 0.45, 0.71, 0.10))])
-                    _tongue(0.48, flick1 * 0.5, 42.0, 13.0, [(0.0, (1.0, 1.0, 1.0, 0.98)), (0.55, (0.40, 0.94, 1.0, 0.92)), (1.0, (0.98, 0.66, 0.83, 0.20))])
+                    _tongue(1.08, flick1, 78.0, 32.0, [(0.0, (0.310, 0.490, 0.780, 0.88)), (0.55, (0.431, 0.659, 0.996, 0.82)), (1.0, (0.565, 0.588, 0.635, 0.05))])
+                    _tongue(0.78, -flick2, 60.0, 22.0, [(0.0, (0.431, 0.659, 0.996, 0.94)), (0.60, (0.565, 0.588, 0.635, 0.84)), (1.0, (0.612, 0.761, 0.996, 0.10))])
+                    _tongue(0.48, flick1 * 0.5, 42.0, 13.0, [(0.0, (0.902, 0.910, 0.925, 0.98)), (0.55, (0.612, 0.761, 0.996, 0.90)), (1.0, (0.784, 0.804, 0.839, 0.20))])
                 else:
                     _tongue(1.06, flick1, 74.0, 30.0, [(0.0, (0.88, 0.34, 0.16, 0.90)), (0.52, (0.96, 0.60, 0.28, 0.86)), (1.0, (1.0, 0.82, 0.36, 0.06))])
                     _tongue(0.76, -flick2, 56.0, 21.0, [(0.0, (0.98, 0.64, 0.26, 0.95)), (0.60, (1.0, 0.84, 0.40, 0.90)), (1.0, (1.0, 0.95, 0.72, 0.14))])
@@ -4157,7 +4293,7 @@ if _GTK_AVAILABLE:
                     sx = fx + math.sin(t * 2.8 + sp_i * 1.9) * (10.0 + prog * 18.0)
                     sy = fy - 8.0 - prog * 96.0
                     sa = (1.0 - prog) * 0.85
-                    col = ((0.96, 0.45, 0.71, sa) if sp_i % 2 == 0 else (0.0, 0.90, 1.0, sa)) if is_aither else (1.0, 0.84, 0.46, sa)
+                    col = ((0.565, 0.588, 0.635, sa) if sp_i % 2 == 0 else (0.431, 0.659, 0.996, sa)) if is_aither else (1.0, 0.84, 0.46, sa)
                     cr.set_source_rgba(*col)
                     cr.arc(sx, sy, 1.4 + (1.0 - prog) * 1.6, 0, math.tau)
                     cr.fill()
@@ -4176,38 +4312,38 @@ if _GTK_AVAILABLE:
                 if is_empty_seed:
                     cx, cy = w * 0.50, h * 0.48
                     if stage == "aitheros":
-                        for rr, alpha, col in ((360.0, 0.055, (0.0, 0.90, 1.0)), (235.0, 0.08, (0.96, 0.45, 0.71)), (128.0, 0.13, (0.0, 0.90, 1.0))):
+                        for rr, alpha, col in ((360.0, 0.055, (0.431, 0.659, 0.996)), (235.0, 0.08, (0.565, 0.588, 0.635)), (128.0, 0.13, (0.431, 0.659, 0.996))):
                             cr.arc(cx, cy, rr, 0, math.tau)
                             cr.set_source_rgba(col[0], col[1], col[2], alpha)
                             cr.set_line_width(1.0)
                             cr.stroke()
-                        # Back half of dual cyan/pink planetary rings
+                        # Back half of dual calm-obsidian planetary rings
                         cr.save()
                         cr.translate(cx, cy + 6.0)
                         cr.rotate(-0.32)
                         cr.scale(1.0, 0.35)
                         cr.arc(0, 0, 86.0, math.pi, math.tau)
-                        cr.set_source_rgba(0.0, 0.90, 1.0, 0.56)
+                        cr.set_source_rgba(0.431, 0.659, 0.996, 0.56)
                         cr.set_line_width(1.8)
                         cr.stroke()
                         cr.arc(0, 0, 74.0, math.pi, math.tau)
-                        cr.set_source_rgba(0.96, 0.45, 0.71, 0.46)
+                        cr.set_source_rgba(0.565, 0.588, 0.635, 0.46)
                         cr.set_line_width(1.2)
                         cr.stroke()
                         cr.restore()
-                        # Obsidian crescent planet with cyan/pink rim light
+                        # Obsidian crescent planet with slate-blue rim light
                         pgrad = cairo.RadialGradient(cx - 14.0, cy - 8.0, 4.0, cx, cy + 6.0, 38.0)
-                        pgrad.add_color_stop_rgba(0.0, 0.07, 0.14, 0.23, 0.85)
-                        pgrad.add_color_stop_rgba(0.65, 0.04, 0.055, 0.11, 0.94)
-                        pgrad.add_color_stop_rgba(1.0, 0.93, 0.28, 0.60, 0.36)
+                        pgrad.add_color_stop_rgba(0.0, 0.122, 0.133, 0.157, 0.85)
+                        pgrad.add_color_stop_rgba(0.65, 0.086, 0.094, 0.110, 0.94)
+                        pgrad.add_color_stop_rgba(1.0, 0.431, 0.659, 0.996, 0.32)
                         cr.set_source(pgrad)
                         cr.arc(cx, cy + 6.0, 38.0, 0, math.tau)
                         cr.fill()
                         cr.arc(cx, cy + 6.0, 38.0, math.pi * 0.92, math.pi * 1.68)
-                        cr.set_source_rgba(0.40, 0.94, 1.0, 0.76)
+                        cr.set_source_rgba(0.612, 0.761, 0.996, 0.76)
                         cr.set_line_width(1.8)
                         cr.stroke()
-                        # Pink & blue plasma flame at planet heart
+                        # Calm slate-blue flame at planet heart
                         _draw_cairo_flame(cr, cx, cy - 4.0, ph, "aitheros")
                         # Front half of rings + orbiting moon
                         cr.save()
@@ -4215,27 +4351,27 @@ if _GTK_AVAILABLE:
                         cr.rotate(-0.32)
                         cr.scale(1.0, 0.35)
                         cr.arc(0, 0, 86.0, 0.0, math.pi)
-                        cr.set_source_rgba(0.0, 0.90, 1.0, 0.64)
+                        cr.set_source_rgba(0.431, 0.659, 0.996, 0.64)
                         cr.set_line_width(1.8)
                         cr.stroke()
                         cr.arc(0, 0, 74.0, 0.0, math.pi)
-                        cr.set_source_rgba(0.96, 0.45, 0.71, 0.52)
+                        cr.set_source_rgba(0.565, 0.588, 0.635, 0.52)
                         cr.set_line_width(1.2)
                         cr.stroke()
                         mx_p = math.cos(ph * 0.72) * 86.0
                         my_p = math.sin(ph * 0.72) * 86.0
                         cr.arc(mx_p, my_p, 8.0, 0, math.tau)
-                        cr.set_source_rgba(0.96, 0.45, 0.71, 0.88)
+                        cr.set_source_rgba(0.612, 0.761, 0.996, 0.88)
                         cr.fill()
                         cr.restore()
                         return
 
                     if stage == "uprizeos":
-                        # 3-arm emerald/cyan/violet spiral galaxy
+                        # 3-arm emerald/sky-blue/slate spiral galaxy
                         gcore = cairo.RadialGradient(cx, cy, 2.0, cx, cy, 190.0)
                         gcore.add_color_stop_rgba(0.0, 0.85, 1.0, 0.95, 0.55)
                         gcore.add_color_stop_rgba(0.28, 0.20, 0.83, 0.60, 0.26)
-                        gcore.add_color_stop_rgba(0.65, 0.55, 0.36, 0.96, 0.12)
+                        gcore.add_color_stop_rgba(0.65, 0.220, 0.741, 0.973, 0.12)
                         gcore.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.0)
                         cr.set_source(gcore)
                         cr.arc(cx, cy, 190.0, 0, math.tau)
@@ -4248,7 +4384,7 @@ if _GTK_AVAILABLE:
                                 a_arm = base_a + frac * 3.1
                                 px = cx + math.cos(a_arm) * r_arm
                                 py = cy + math.sin(a_arm) * r_arm * 0.62
-                                col = (0.20, 0.83, 0.60) if arm == 0 else ((0.0, 0.90, 1.0) if arm == 1 else (0.55, 0.36, 0.96))
+                                col = (0.20, 0.83, 0.60) if arm == 0 else ((0.220, 0.741, 0.973) if arm == 1 else (0.565, 0.588, 0.635))
                                 cr.set_source_rgba(col[0], col[1], col[2], (1.0 - frac) * 0.82)
                                 cr.arc(px, py, 1.4 + (1.0 - frac) * 2.6, 0, math.tau)
                                 cr.fill()

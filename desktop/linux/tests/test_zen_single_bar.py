@@ -238,15 +238,26 @@ def test_zen_mode_stops_mmo_hotbar_and_closes_redundant_embed_taskbar():
         cfg_path.write_text(json.dumps({"schema": 1, "layout_mode": "command", "top_bar_mode": "single"}), encoding="utf-8")
 
         calls = []
+        wm_closed = []
+        fake_clients = [
+            {"address": "0xos1", "class": "chrome-aitherium.com__os-Default", "title": "AitherOS"},
+            {"address": "0xuser1", "class": "foot", "title": "Terminal"},
+        ]
 
         def fake_run(cmd, **_kwargs):
             calls.append(list(cmd))
             return mock.Mock(returncode=0, stdout="")
 
+        def fake_close_window(addr, **kwargs):
+            wm_closed.append((addr, bool(kwargs.get("force_allow_chrome"))))
+            return {"closed": True}
+
         with mock.patch.object(ad.shutil, "which", side_effect=lambda c: f"/usr/bin/{c}"), \
              mock.patch.object(ad.subprocess, "run", side_effect=fake_run), \
              mock.patch.object(ad.subprocess, "check_output", return_value=""), \
              mock.patch.object(ad.subprocess, "Popen", return_value=mock.Mock()), \
+             mock.patch.object(ad._awnix_wm, "list_clients", return_value=fake_clients), \
+             mock.patch.object(ad._awnix_wm, "close_window", side_effect=fake_close_window), \
              mock.patch.object(ad, "focused_monitor_name", return_value="eDP-1"), \
              mock.patch.object(ad, "_api", return_value={"ok": True}):
             res = ad.apply_layout_command(
@@ -263,13 +274,14 @@ def test_zen_mode_stops_mmo_hotbar_and_closes_redundant_embed_taskbar():
         # Zen Mode keeps Stage Manager alive and reclaims 100% bottom height (0px reserve) when optional taskbar is OFF.
         assert "awnix-stage.service" not in flat_stopped
         assert ["hyprctl", "keyword", "monitor", "eDP-1,addreserved,0,0,0,0"] in calls
-        assert any(
-            c[:3] == ["hyprctl", "dispatch", "closewindow"] and "aitherium\\.com__os" in c[3]
-            for c in calls
-        ), f"Zen Mode with optional bottom_dock OFF must close aitherium.com/os taskbar window, got {calls}"
+        assert ("0xos1", True) in wm_closed, (
+            f"Zen Mode with optional bottom_dock OFF must close aitherium.com/os taskbar window via awnix_wm, got {wm_closed}"
+        )
+        assert all(addr != "0xuser1" for addr, _ in wm_closed)
 
         # When the user explicitly opts into bottom_dock, Zen Mode reserves 56px bottom for the optional taskbar.
         calls.clear()
+        wm_closed.clear()
         cfg_opt = json.loads(cfg_path.read_text(encoding="utf-8"))
         cfg_opt["bottom_dock_user_enabled"] = True
         cfg_opt["modules"]["bottom_dock"] = True
@@ -278,6 +290,8 @@ def test_zen_mode_stops_mmo_hotbar_and_closes_redundant_embed_taskbar():
              mock.patch.object(ad.subprocess, "run", side_effect=fake_run), \
              mock.patch.object(ad.subprocess, "check_output", return_value=""), \
              mock.patch.object(ad.subprocess, "Popen", return_value=mock.Mock()), \
+             mock.patch.object(ad._awnix_wm, "list_clients", return_value=fake_clients), \
+             mock.patch.object(ad._awnix_wm, "close_window", side_effect=fake_close_window), \
              mock.patch.object(ad, "focused_monitor_name", return_value="eDP-1"), \
              mock.patch.object(ad, "_api", return_value={"ok": True}):
             ad.apply_layout_command(
@@ -287,6 +301,7 @@ def test_zen_mode_stops_mmo_hotbar_and_closes_redundant_embed_taskbar():
 
         # When the user explicitly disables bottom_dock again, Zen Mode clears bottom reserve and closes taskbar windows.
         calls.clear()
+        wm_closed.clear()
         cfg_dis = json.loads(cfg_path.read_text(encoding="utf-8"))
         cfg_dis["bottom_dock_user_disabled"] = True
         cfg_path.write_text(json.dumps(cfg_dis), encoding="utf-8")
@@ -294,16 +309,17 @@ def test_zen_mode_stops_mmo_hotbar_and_closes_redundant_embed_taskbar():
              mock.patch.object(ad.subprocess, "run", side_effect=fake_run), \
              mock.patch.object(ad.subprocess, "check_output", return_value=""), \
              mock.patch.object(ad.subprocess, "Popen", return_value=mock.Mock()), \
+             mock.patch.object(ad._awnix_wm, "list_clients", return_value=fake_clients), \
+             mock.patch.object(ad._awnix_wm, "close_window", side_effect=fake_close_window), \
              mock.patch.object(ad, "focused_monitor_name", return_value="eDP-1"), \
              mock.patch.object(ad, "_api", return_value={"ok": True}):
             ad.apply_layout_command(
                 "zen", cfg_path=cfg_path, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR, live=True,
             )
         assert ["hyprctl", "keyword", "monitor", "eDP-1,addreserved,0,0,0,0"] in calls
-        assert any(
-            c[:3] == ["hyprctl", "dispatch", "closewindow"] and "aitherium\\.com__os" in c[3]
-            for c in calls
-        ), f"Zen Mode with bottom_dock disabled must close aitherium.com/os taskbar window, got {calls}"
+        assert ("0xos1", True) in wm_closed, (
+            f"Zen Mode with bottom_dock disabled must close aitherium.com/os taskbar window via awnix_wm, got {wm_closed}"
+        )
 
 
 def test_waybar_unified_right_bar_matches_dual_bar_and_windows_parity():
@@ -484,7 +500,7 @@ def test_tenant_taskbar_url_and_hypr_rules():
     assert "stack.set_hhomogeneous(False)" in sm_src
     assert "pe.set_placeholder_text(" not in sm_src
     assert "hp_e.set_placeholder_text(" not in sm_src
-    assert "border-top: 2px solid rgba(0, 229, 255" in sm_src
+    assert "border-top: 2px solid rgba(110, 168, 254" in sm_src
     assert "nmcli dev wifi connect '{_s}'" not in sm_src
     assert "if len(seen_w) >= 5:" not in sm_src
     assert "safe_kind_id = re.sub(" in sm_src, "Pulldown GApplication ID must sanitize colons (e.g. device:wifi)"

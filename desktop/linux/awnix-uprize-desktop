@@ -63,14 +63,127 @@ try:
 except OSError:
     pass
 
-for _wm_dir in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
-    _wm_s = str(_wm_dir)
-    if _wm_dir.is_dir() and _wm_s not in sys.path:
-        sys.path.insert(0, _wm_s)
+_wm_self_dir = str(Path(__file__).resolve().parent)
+if _wm_self_dir in sys.path:
+    sys.path.remove(_wm_self_dir)
+sys.path.insert(0, _wm_self_dir)
+_wm_local_bin = Path.home() / ".local" / "bin"
+if _wm_local_bin.is_dir() and str(_wm_local_bin) not in sys.path:
+    sys.path.append(str(_wm_local_bin))
 try:
     import awnix_wm as _awnix_wm
 except Exception:
     _awnix_wm = None
+
+try:
+    import awnix_win_controls as _wc  # type: ignore
+except Exception:
+    _wc = None
+
+WIN_CONTROLS_PATHS: Tuple[str, ...] = (
+    "/api/win/close",
+    "/api/win/minimize",
+    "/api/win/fullscreen",
+    "/api/win/drag_start",
+    "/api/win/drag_move",
+)
+WIN_CLASS_HINTS: Tuple[str, ...] = (
+    "awnix-uprize-desktop",
+    "uprizeos",
+    "uprize",
+    "a2ui",
+    "chrome-127.0.0.1__",
+)
+WIN_TITLE_HINTS: Tuple[str, ...] = (
+    "UprizeOS",
+    "ZeroAuthy",
+    "UprizeOS Spatial Desktop",
+)
+
+_FALLBACK_WIN_CSS = (
+    ".win-controls{display:flex;align-items:center;gap:2px;margin-left:4px;padding-left:8px;"
+    "border-left:1px solid rgba(255,255,255,.08);flex-shrink:0}"
+    ".win-btn{width:28px;height:26px;display:inline-flex;align-items:center;justify-content:center;"
+    "background:transparent;color:#9096a2;border:none;border-radius:5px;font-size:12px;cursor:pointer;padding:0}"
+    ".win-btn:hover{background:#1f2228;color:#e6e8ec}"
+    ".win-btn.win-close:hover{background:#c94a53;color:#fff}"
+)
+_FALLBACK_WIN_HTML = (
+    '<div class="win-controls" aria-label="Window controls">'
+    '<button class="win-btn" id="btn-win-min" type="button" title="Minimize">─</button>'
+    '<button class="win-btn" id="btn-win-max" type="button" title="Maximize / Restore">□</button>'
+    '<button class="win-btn win-close" id="btn-win-close" type="button" title="Close (Ctrl+W)">✕</button>'
+    "</div>"
+)
+_FALLBACK_MODAL_HTML = (
+    '<div id="awnix-modal" role="dialog" aria-modal="true" style="display:none;position:fixed;inset:0;'
+    'align-items:center;justify-content:center;background:rgba(0,0,0,.56);z-index:300">'
+    '<div style="width:min(400px,92vw);background:#16181c;border:1px solid rgba(255,255,255,.16);border-radius:8px;padding:16px">'
+    '<div id="awnix-modal-title" style="font-size:14px;font-weight:600;color:#e6e8ec"></div>'
+    '<div id="awnix-modal-msg" style="font-size:12.5px;color:#9096a2;display:none"></div>'
+    '<input id="awnix-modal-input" type="text" style="display:none;width:100%;margin-top:8px" />'
+    '<div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px">'
+    '<button id="awnix-modal-cancel" type="button">Cancel</button>'
+    '<button id="awnix-modal-ok" type="button">Confirm</button></div></div></div>'
+)
+
+
+def _win_send_bytes(handler: Any, code: int, body: bytes, ctype: str = "application/json") -> bool:
+    if _wc is not None and hasattr(_wc, "send_bytes_safe"):
+        return bool(_wc.send_bytes_safe(handler, code, body, ctype))
+    try:
+        handler.send_response(code)
+        handler.send_header("Content-Type", ctype)
+        handler.send_header("Content-Length", str(len(body)))
+        handler.send_header("Cache-Control", "no-store")
+        handler.end_headers()
+        handler.wfile.write(body)
+        return True
+    except (BrokenPipeError, ConnectionResetError):
+        return False
+
+
+def _win_handle(path: str) -> Tuple[int, Dict[str, Any]]:
+    if _wc is not None and hasattr(_wc, "handle_win_control"):
+        return _wc.handle_win_control(
+            path,
+            class_hints=WIN_CLASS_HINTS,
+            title_hints=WIN_TITLE_HINTS,
+            wm_module=_awnix_wm,
+        )
+    return 503, {"ok": False, "error": "awnix_win_controls unavailable"}
+
+
+def _inject_win_controls(html_doc: str, *, drag_selector: str = ".hdr") -> str:
+    css = getattr(_wc, "WIN_CONTROLS_CSS", _FALLBACK_WIN_CSS) if _wc is not None else _FALLBACK_WIN_CSS
+    controls = getattr(_wc, "WIN_CONTROLS_HTML", _FALLBACK_WIN_HTML) if _wc is not None else _FALLBACK_WIN_HTML
+    modal = getattr(_wc, "MODAL_HTML", _FALLBACK_MODAL_HTML) if _wc is not None else _FALLBACK_MODAL_HTML
+    js = getattr(_wc, "WIN_CONTROLS_JS", "") if _wc is not None else ""
+    out = html_doc
+    if ".win-controls" not in out:
+        if "</style>" in out:
+            out = out.replace("</style>", f"{css}\n</style>", 1)
+        elif "</head>" in out:
+            out = out.replace("</head>", f"<style>{css}</style></head>", 1)
+    if "<!--AWNIX_WIN_CONTROLS-->" in out:
+        out = out.replace("<!--AWNIX_WIN_CONTROLS-->", controls, 1)
+    elif 'id="btn-win-close"' not in out:
+        bar = f'<div class="hdr" data-awnix-drag="1" style="display:flex;justify-content:flex-end;margin-bottom:8px">{controls}</div>'
+        if "<body" in out:
+            out = re.sub(r"(<body[^>]*>)", lambda m: m.group(1) + bar, out, count=1, flags=re.I)
+        else:
+            out = bar + out
+    tail = ""
+    if 'id="awnix-modal"' not in out:
+        tail += modal
+    if js and "__awnixWinControlsInit" not in out:
+        tail += f"<script>window.AWNIX_DRAG_SELECTOR={json.dumps(drag_selector)};\n{js}</script>"
+    if tail:
+        if "</body>" in out:
+            out = out.replace("</body>", f"{tail}</body>", 1)
+        else:
+            out += tail
+    return out
 
 DEFAULT_LOCAL_PORT = int(os.environ.get("UPRIZE_LOCAL_PORT", "47940"))
 LOCAL_WEB_DIR_NAME = "uprizeos-web"
@@ -105,9 +218,9 @@ footer[data-os-hit] {
   pointer-events: none !important;
 }
 
-/* Keep base background pitch-obsidian during load so there is zero white flash */
+/* Keep base background calm-obsidian during load so there is zero white flash */
 html, body, [data-uprize-os] {
-  background-color: #030508 !important;
+  background-color: #111214 !important;
   overflow: hidden !important;
 }
 
@@ -470,6 +583,17 @@ def _spawn_detached(argv: List[str]) -> bool:
         return False
 
 
+def _execute_bridge_argv(argv: Optional[List[str]]) -> bool:
+    """Execute a resolved bridge action, routing workspace switches through awnix_wm."""
+    if not argv:
+        return False
+    if len(argv) >= 4 and argv[:3] == ["hyprctl", "dispatch", "workspace"]:
+        if _awnix_wm is not None:
+            return bool(_awnix_wm.hypr_dispatch("workspace", str(argv[3])))
+        return False
+    return _spawn_detached(argv)
+
+
 def _probe_port(port: int, timeout: float = 0.15) -> bool:
     try:
         with socket.create_connection(("127.0.0.1", int(port)), timeout=timeout):
@@ -703,12 +827,8 @@ def collect_os_snapshot() -> Dict[str, Any]:
     active_ws = 1
     active_app = ""
     try:
-        ws_list = _awnix_wm.hypr_json(["workspaces"]) if _awnix_wm is not None else json.loads(
-            subprocess.check_output(["hyprctl", "workspaces", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=0.6) or "[]"
-        )
-        aws_obj = _awnix_wm.hypr_json(["activeworkspace"]) if _awnix_wm is not None else json.loads(
-            subprocess.check_output(["hyprctl", "activeworkspace", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=0.6) or "{}"
-        )
+        ws_list = _awnix_wm.hypr_json(["workspaces"]) if _awnix_wm is not None else []
+        aws_obj = _awnix_wm.hypr_json(["activeworkspace"]) if _awnix_wm is not None else {}
         active_ws = int((aws_obj or {}).get("id") or 1)
         for ws in sorted((ws_list or []), key=lambda x: int(x.get("id") or 0)):
             wid = int(ws.get("id") or 0)
@@ -719,15 +839,11 @@ def collect_os_snapshot() -> Dict[str, Any]:
                     "windows": int(ws.get("windows") or 0),
                     "active": wid == active_ws,
                 })
-    except (OSError, subprocess.SubprocessError, ValueError):
+    except (OSError, ValueError):
         pass
     try:
-        clients_list = _awnix_wm.list_clients() if _awnix_wm is not None else json.loads(
-            subprocess.check_output(["hyprctl", "clients", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=0.6) or "[]"
-        )
-        aw_obj = _awnix_wm.hypr_json(["activewindow"]) if _awnix_wm is not None else json.loads(
-            subprocess.check_output(["hyprctl", "activewindow", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=0.6) or "{}"
-        )
+        clients_list = _awnix_wm.list_clients() if _awnix_wm is not None else []
+        aw_obj = _awnix_wm.hypr_json(["activewindow"]) if _awnix_wm is not None else {}
         active_addr = str((aw_obj or {}).get("address") or "")
         active_app = str((aw_obj or {}).get("class") or "")
         for cl in (clients_list or []):
@@ -980,12 +1096,19 @@ def extract_actions_from_html(doc: str) -> List[Dict[str, str]]:
         if len(out) >= 8:
             break
         attrs, inner = m.group(1) or "", m.group(2) or ""
+        id_m = re.search(r'\bid=["\']([^"\']+)["\']', attrs, flags=re.I)
+        btn_id = (id_m.group(1) if id_m else "").strip()
+        cls_m = re.search(r'\bclass=["\']([^"\']+)["\']', attrs, flags=re.I)
+        btn_cls = (cls_m.group(1) if cls_m else "").strip().split()
+        if btn_id.startswith(("btn-win-", "awnix-modal-")) or any(
+            c in ("win-btn", "win-close", "awnix-modal-btn") for c in btn_cls
+        ):
+            continue
         label = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", inner)).strip()
         if not label or len(label) > 36:
             continue
         act_m = re.search(r'data-uprize-action=["\']([^"\']+)["\']', attrs, flags=re.I)
-        id_m = re.search(r'\bid=["\']([^"\']+)["\']', attrs, flags=re.I)
-        raw_slug = act_m.group(1) if act_m else (id_m.group(1) if id_m else re.sub(r"[^a-z0-9]+", "_", label.lower()))
+        raw_slug = act_m.group(1) if act_m else (btn_id if btn_id else re.sub(r"[^a-z0-9]+", "_", label.lower()))
         action_name = raw_slug.strip("_")[:32]
         if not action_name or action_name in seen:
             continue
@@ -1016,14 +1139,18 @@ def sanitize_and_wrap_html(raw: str, title: str, accent: str) -> Optional[str]:
         "if(el&&typeof el.click==='function')el.click();});</script>"
     )
     if not re.search(r"<html[\s>]", cleaned, flags=re.I):
-        return (
+        wrapped = (
             f"<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'/><title>{html.escape(title)}</title>"
-            f"<style>*{{box-sizing:border-box}}html,body{{margin:0;padding:14px;background:#070B12;color:#F1F5F9;font-family:system-ui,sans-serif}}:root{{--accent:{accent}}}</style>"
+            f"<style>*{{box-sizing:border-box}}html,body{{margin:0;padding:14px;background:#111214;color:#e6e8ec;font-family:system-ui,sans-serif}}"
+            f":root{{--bg:#111214;--surface:#16181c;--surface-2:#1f2228;--line:rgba(255,255,255,0.08);--text:#e6e8ec;--muted:#9096a2;--accent:{accent}}}</style>"
             f"</head><body>{cleaned}{bridge}</body></html>"
         )
+        return _inject_win_controls(wrapped)
     if re.search(r"</body>", cleaned, flags=re.I):
-        return re.sub(r"</body>", bridge + "</body>", cleaned, count=1, flags=re.I)
-    return cleaned + bridge
+        out = re.sub(r"</body>", bridge + "</body>", cleaned, count=1, flags=re.I)
+    else:
+        out = cleaned + bridge
+    return _inject_win_controls(out)
 
 
 def build_local_fallback_html(prompt: str, verb: str, title: str, accent: str, app_ctx: str = "") -> str:
@@ -1034,23 +1161,25 @@ def build_local_fallback_html(prompt: str, verb: str, title: str, accent: str, a
     doc = f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>{stitle}</title>
-<style>*{{box-sizing:border-box}}html,body{{margin:0;padding:0;background:#070B12;color:#F1F5F9;font-family:system-ui,sans-serif;min-height:100vh}}
+<style>:root{{--bg:#111214;--surface:#16181c;--surface-2:#1f2228;--line:rgba(255,255,255,0.08);--line-strong:rgba(255,255,255,0.16);--text:#e6e8ec;--muted:#9096a2;--subtle:#656c78;--accent:{accent};--danger:#e06c75}}
+*{{box-sizing:border-box}}html,body{{margin:0;padding:0;background:var(--bg);color:var(--text);font-family:system-ui,sans-serif;min-height:100vh}}
 body{{padding:14px;display:flex;flex-direction:column;gap:12px}}
-.hdr{{display:flex;align-items:center;justify-content:space-between;gap:10px;border-bottom:1px solid rgba(255,255,255,.09);padding-bottom:10px}}
+.hdr{{display:flex;align-items:center;justify-content:space-between;gap:10px;border-bottom:1px solid var(--line);padding-bottom:10px}}
+.hdr-right{{display:flex;align-items:center;gap:8px;flex-shrink:0}}
 .badge{{font:600 10px/1 monospace;text-transform:uppercase;color:{accent};background:{accent}18;border:1px solid {accent}44;padding:4px 8px;border-radius:999px}}
-h1{{margin:0;font-size:15px;font-weight:700}}.sub{{font:11px/1.4 monospace;color:#94A3B8;margin-top:2px}}
+h1{{margin:0;font-size:15px;font-weight:700}}.sub{{font:11px/1.4 monospace;color:var(--muted);margin-top:2px}}
 .grid{{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}}
-.card{{background:#0D1320;border:1px solid rgba(255,255,255,.09);border-radius:12px;padding:10px 12px}}
-.k{{font:600 9px/1 monospace;text-transform:uppercase;color:#94A3B8}}.v{{font:700 20px/1.2 monospace;color:#F8FAFC;margin-top:4px}}
+.card{{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:10px 12px}}
+.k{{font:600 9px/1 monospace;text-transform:uppercase;color:var(--muted)}}.v{{font:700 20px/1.2 monospace;color:var(--text);margin-top:4px}}
 .bar{{display:flex;flex-wrap:wrap;gap:6px;align-items:center}}
-input{{background:#05080F;border:1px solid rgba(255,255,255,.12);color:#F1F5F9;border-radius:8px;padding:6px 9px;font-size:12px;outline:none}}
-button{{background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.12);color:#E2E8F0;border-radius:8px;padding:6px 10px;font:600 11px/1 system-ui,sans-serif;cursor:pointer}}
-button.pri{{background:{accent};border-color:{accent};color:#04100C}}
-.list{{display:flex;flex-direction:column;gap:6px}}.row{{display:flex;align-items:center;gap:8px;background:#0D1320;border:1px solid rgba(255,255,255,.08);border-radius:10px;padding:8px 10px;font-size:12px}}
-.row.done{{opacity:.55;text-decoration:line-through}}.pill{{font:600 9px/1 monospace;padding:3px 6px;border-radius:6px;background:rgba(255,255,255,.06);color:#94A3B8;margin-left:auto}}
+input{{background:var(--bg);border:1px solid var(--line-strong);color:var(--text);border-radius:8px;padding:6px 9px;font-size:12px;outline:none}}
+button{{background:var(--surface-2);border:1px solid var(--line-strong);color:var(--text);border-radius:8px;padding:6px 10px;font:600 11px/1 system-ui,sans-serif;cursor:pointer}}
+button.pri{{background:{accent};border-color:{accent};color:#111214}}
+.list{{display:flex;flex-direction:column;gap:6px}}.row{{display:flex;align-items:center;gap:8px;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:8px 10px;font-size:12px}}
+.row.done{{opacity:.55;text-decoration:line-through}}.pill{{font:600 9px/1 monospace;padding:3px 6px;border-radius:6px;background:var(--surface-2);color:var(--muted);margin-left:auto}}
 svg{{width:100%;height:74px;display:block}}</style></head>
 <body>
-<div class="hdr"><div><h1>{stitle}</h1><div class="sub">{sprompt}</div></div><span class="badge">{sctx} · SOVEREIGN</span></div>
+<div class="hdr"><div><h1>{stitle}</h1><div class="sub">{sprompt}</div></div><div class="hdr-right"><span class="badge">{sctx} · SOVEREIGN</span><!--AWNIX_WIN_CONTROLS--></div></div>
 <div class="grid"><div class="card"><div class="k">Active Items</div><div class="v" id="m_open">3</div></div><div class="card"><div class="k">Completed</div><div class="v" id="m_done">1</div></div><div class="card"><div class="k">Local Signal</div><div class="v" id="m_score">86%</div></div></div>
 <div class="card"><div class="k" style="margin-bottom:6px">Live Local Telemetry</div><svg id="chart" viewBox="0 0 360 74" preserveAspectRatio="none"></svg></div>
 <div class="bar"><input id="inp" style="flex:1;min-width:160px" placeholder="Add item, filter, or note..." />
@@ -1072,7 +1201,7 @@ document.getElementById('btn_open').onclick=function(){{onlyOpen=!onlyOpen;docum
 document.getElementById('btn_sim').onclick=function(){{series.shift();series.push(Math.min(99,Math.max(25,Math.round(series[series.length-1]+(Math.random()*24-10)))));render();}};
 document.getElementById('btn_exp').onclick=function(){{try{{navigator.clipboard.writeText(JSON.stringify({{title:{jtitle},items:items}},null,2));}}catch(e){{}}document.getElementById('btn_exp').textContent='Copied!';setTimeout(function(){{document.getElementById('btn_exp').textContent='Copy JSON';}},1200);}};
 render();</script></body></html>"""
-    return sanitize_and_wrap_html(doc, title, accent) or doc
+    return sanitize_and_wrap_html(doc, title, accent) or _inject_win_controls(doc)
 
 
 def _try_local_llm_generate_ui(
@@ -1087,7 +1216,7 @@ def _try_local_llm_generate_ui(
         return None
     sys_prompt = "\n".join([
         "You are the UprizeOS Generative UI Engine. Output ONLY one complete, self-contained HTML5 document (<!DOCTYPE html><html>...</html>) with ZERO markdown fences.",
-        f"Obsidian dark UI: #070B12 background, #0D1320 cards, 1px rgba(255,255,255,0.09) border, #F1F5F9 text, accent {accent}.",
+        f"Calm obsidian dark UI: #111214 background, #16181c cards, 1px rgba(255,255,255,0.08) border, #e6e8ec text, accent {accent}.",
         "Inline <style> and <script> ONLY. Never load external CDNs or fonts. Annotate 3-6 action buttons with data-uprize-action='slug'. Keep concise (<150 lines).",
     ])
     ctx_hint = f' (customizing "{app_ctx}")' if app_ctx else ""
@@ -1151,7 +1280,7 @@ def handle_local_generate_ui(body: Dict[str, Any]) -> Dict[str, Any]:
     if not prompt:
         return {"ok": False, "error": "prompt is required"}
     verb = _infer_verb(prompt, str(body.get("verb") or ""))
-    accent = _VERB_ACCENT.get(verb, "#10B981")
+    accent = _VERB_ACCENT.get(verb, "#6ea8fe")
     title = _make_ui_title(prompt, verb)
     surface_id = str(body.get("surfaceId") or f"up_{verb}_{int(time.time() * 1000) % 1000000}")
     app_ctx = str(body.get("appContext") or "").strip()[:64]
@@ -2673,15 +2802,21 @@ def render_zeroauthy_callback_html(res: Dict[str, Any]) -> str:
     ok = bool(res.get("ok"))
     who = html.escape(str(res.get("email") or res.get("name") or res.get("sub") or ""))
     msg = f"Signed in to ZeroAuthy{(' as ' + who) if who else ''}." if ok else f"Sign-in failed: {html.escape(str(res.get('error') or 'unknown'))}"
-    accent = "#10B981" if ok else "#F43F5E"
-    return (
+    accent = "#5cb874" if ok else "#e06c75"
+    doc = (
         "<!doctype html><html><head><meta charset='utf-8'><title>ZeroAuthy · UprizeOS</title>"
-        "<style>body{margin:0;display:grid;place-items:center;height:100vh;background:#030508;color:#F1F5F9;"
-        "font-family:Inter,system-ui,sans-serif}div{padding:28px 34px;border-radius:18px;background:#0C0E13;"
-        f"border:1px solid {accent}55;box-shadow:0 0 40px {accent}22}}b{{color:{accent}}}</style></head>"
-        f"<body><div><b>ZeroAuthy</b><p>{msg}</p><p style='color:#94A3B8;font-size:12px'>You can close this window "
+        "<style>:root{--bg:#111214;--surface:#16181c;--surface-2:#1f2228;--line:rgba(255,255,255,0.08);"
+        "--line-strong:rgba(255,255,255,0.16);--text:#e6e8ec;--muted:#9096a2;--accent:#6ea8fe;--danger:#e06c75}"
+        "body{margin:0;display:grid;place-items:center;height:100vh;background:var(--bg);color:var(--text);"
+        "font-family:Inter,system-ui,sans-serif}.za-card{min-width:320px;max-width:460px;padding:24px 28px;"
+        f"border-radius:12px;background:var(--surface);border:1px solid var(--line-strong)}}"
+        ".za-hdr{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px}"
+        f".za-title{{font-weight:700;color:{accent}}}</style></head>"
+        f"<body><div class='za-card'><div class='za-hdr' data-awnix-drag='1'><b class='za-title'>ZeroAuthy</b><!--AWNIX_WIN_CONTROLS--></div>"
+        f"<p>{msg}</p><p style='color:#9096a2;font-size:12px'>You can close this window "
         "and return to UprizeOS.</p></div></body></html>"
     )
+    return _inject_win_controls(doc, drag_selector=".za-hdr")
 
 
 def _resolve_lbin(name: str) -> Path:
@@ -2724,18 +2859,18 @@ class UprizeLocalWebServer:
 
             def _send_json(self, payload: Dict[str, Any], code: int = 200, cors_origin: str = "*") -> None:
                 raw = json.dumps(payload, default=str).encode("utf-8")
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Cache-Control", "no-store")
-                if cors_origin:
-                    self.send_header("Access-Control-Allow-Origin", cors_origin)
-                    if cors_origin != "*":
-                        self.send_header("Vary", "Origin")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
                 try:
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    if cors_origin:
+                        self.send_header("Access-Control-Allow-Origin", cors_origin)
+                        if cors_origin != "*":
+                            self.send_header("Vary", "Origin")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
                     self.wfile.write(raw)
-                except (BrokenPipeError, ConnectionResetError):
+                except (BrokenPipeError, ConnectionResetError, OSError):
                     pass
 
             def _strip_basepath(self, raw_path: str) -> str:
@@ -2774,9 +2909,17 @@ class UprizeLocalWebServer:
                 body: Dict[str, Any] = {}
                 if method in ("POST", "PATCH"):
                     limit = PLATFORM_MAX_IMPORT_BODY if path.endswith("/salescompel/import") else PLATFORM_MAX_BODY
-                    try:
-                        length = int(self.headers.get("Content-Length") or 0)
-                    except ValueError:
+                    raw_cl = self.headers.get("Content-Length")
+                    if raw_cl is not None and str(raw_cl).strip() != "":
+                        try:
+                            length = int(str(raw_cl).strip())
+                        except ValueError:
+                            self._send_json({"ok": False, "error": "Invalid Content-Length"}, code=400, cors_origin=cors)
+                            return True
+                        if length < 0:
+                            self._send_json({"ok": False, "error": "Invalid Content-Length"}, code=400, cors_origin=cors)
+                            return True
+                    else:
                         length = 0
                     if length > limit:
                         self._send_json({"ok": False, "error": "payload_too_large"}, code=413, cors_origin=cors)
@@ -2785,7 +2928,10 @@ class UprizeLocalWebServer:
                     if length and "application/json" not in ctype:
                         self._send_json({"ok": False, "error": "json_required"}, code=415, cors_origin=cors)
                         return True
-                    raw = self.rfile.read(max(0, length)).decode("utf-8", errors="ignore") if length else ""
+                    try:
+                        raw = self.rfile.read(length).decode("utf-8", errors="ignore") if length else ""
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        return True
                     try:
                         parsed_body = json.loads(raw or "{}")
                     except ValueError:
@@ -2804,39 +2950,42 @@ class UprizeLocalWebServer:
 
             def _send_text(self, text: str, content_type: str = "text/plain; charset=utf-8", code: int = 200) -> None:
                 raw = text.encode("utf-8")
-                self.send_response(code)
-                self.send_header("Content-Type", content_type)
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
                 try:
+                    self.send_response(code)
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
                     self.wfile.write(raw)
-                except (BrokenPipeError, ConnectionResetError):
+                except (BrokenPipeError, ConnectionResetError, OSError):
                     pass
 
             def do_OPTIONS(self) -> None:
                 parsed_o = urllib.parse.urlparse(self.path)
-                if is_platform_api_path(parsed_o.path or "/"):
-                    origin = (self.headers.get("Origin") or "").strip()
-                    if check_platform_request(parsed_o.path, self.headers.get) is not None or (origin and not is_loopback_origin(origin)):
-                        self.send_response(403)
+                try:
+                    if is_platform_api_path(parsed_o.path or "/"):
+                        origin = (self.headers.get("Origin") or "").strip()
+                        if check_platform_request(parsed_o.path, self.headers.get) is not None or (origin and not is_loopback_origin(origin)):
+                            self.send_response(403)
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
+                        self.send_response(204)
+                        if origin:
+                            self.send_header("Access-Control-Allow-Origin", origin)
+                            self.send_header("Vary", "Origin")
+                        self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, OPTIONS")
+                        self.send_header("Access-Control-Allow-Headers", "Content-Type")
                         self.send_header("Content-Length", "0")
                         self.end_headers()
                         return
                     self.send_response(204)
-                    if origin:
-                        self.send_header("Access-Control-Allow-Origin", origin)
-                        self.send_header("Vary", "Origin")
-                    self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, OPTIONS")
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
                     self.send_header("Access-Control-Allow-Headers", "Content-Type")
-                    self.send_header("Content-Length", "0")
                     self.end_headers()
-                    return
-                self.send_response(204)
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type")
-                self.end_headers()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
 
             def do_PATCH(self) -> None:
                 if not self._platform_dispatch("PATCH"):
@@ -2958,18 +3107,32 @@ class UprizeLocalWebServer:
                 elif candidate.suffix == ".html":
                     ctype = "text/html; charset=utf-8"
                 raw = candidate.read_bytes()
-                self.send_response(200)
-                self.send_header("Content-Type", ctype or "application/octet-stream")
-                self.send_header(
-                    "Cache-Control",
-                    "public, max-age=31536000, immutable" if "/_next/static/" in path_clean else "no-store",
-                )
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
                 try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", ctype or "application/octet-stream")
+                    self.send_header(
+                        "Cache-Control",
+                        "public, max-age=31536000, immutable" if "/_next/static/" in path_clean else "no-store",
+                    )
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
                     self.wfile.write(raw)
-                except (BrokenPipeError, ConnectionResetError):
+                except (BrokenPipeError, ConnectionResetError, OSError):
                     pass
+
+            def _parse_content_length(self) -> Optional[int]:
+                raw_cl = self.headers.get("Content-Length")
+                if raw_cl is None or str(raw_cl).strip() == "":
+                    return 0
+                try:
+                    length = int(str(raw_cl).strip())
+                except ValueError:
+                    self._send_json({"ok": False, "error": "Invalid Content-Length"}, code=400)
+                    return None
+                if length < 0:
+                    self._send_json({"ok": False, "error": "Invalid Content-Length"}, code=400)
+                    return None
+                return length
 
             def do_POST(self) -> None:
                 if self._platform_dispatch("POST"):
@@ -2978,12 +3141,32 @@ class UprizeLocalWebServer:
                 post_path = self._strip_basepath(parsed.path or "/")
                 origin = (self.headers.get("Origin") or "").strip()
                 sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+                if post_path in WIN_CONTROLS_PATHS:
+                    if sec_fetch == "cross-site" or (origin and not is_trusted_bridge_origin(origin)):
+                        self._send_json({"ok": False, "error": "Forbidden origin"}, code=403)
+                        return
+                    length = self._parse_content_length()
+                    if length is None:
+                        return
+                    if length > 0:
+                        try:
+                            _ = self.rfile.read(min(length, 65536))
+                        except (BrokenPipeError, ConnectionResetError, OSError):
+                            return
+                    code, res = _win_handle(post_path)
+                    self._send_json(res, code=code)
+                    return
                 if post_path in ("/api/drive", "/api/stage"):
                     if sec_fetch == "cross-site" or (origin and not is_trusted_bridge_origin(origin)):
                         self._send_json({"ok": False, "error": "Forbidden origin"}, code=403)
                         return
-                    length = int(self.headers.get("Content-Length") or 0)
-                    raw = self.rfile.read(min(max(0, length), 16384)).decode("utf-8", errors="ignore")
+                    length = self._parse_content_length()
+                    if length is None:
+                        return
+                    try:
+                        raw = self.rfile.read(min(length, 16384)).decode("utf-8", errors="ignore") if length > 0 else ""
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        return
                     try:
                         body = json.loads(raw or "{}")
                     except ValueError:
@@ -3001,8 +3184,13 @@ class UprizeLocalWebServer:
                 if post_path != "/api/uprize/generate-ui":
                     self._send_json({"ok": False, "error": "Not found"}, code=404)
                     return
-                length = int(self.headers.get("Content-Length") or 0)
-                raw = self.rfile.read(min(max(0, length), 131072)).decode("utf-8", errors="ignore")
+                length = self._parse_content_length()
+                if length is None:
+                    return
+                try:
+                    raw = self.rfile.read(min(length, 131072)).decode("utf-8", errors="ignore") if length > 0 else ""
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
                 try:
                     body = json.loads(raw or "{}")
                 except ValueError:
@@ -3040,7 +3228,7 @@ def is_runtime_available() -> bool:
 
 def build_embed_css(keep_web_bars: bool = False) -> str:
     if keep_web_bars:
-        return "html, body { background-color: #030508 !important; overflow: hidden !important; }\n"
+        return "html, body { background-color: #111214 !important; overflow: hidden !important; }\n"
     return EMBED_HIDE_DUPLICATE_BARS_CSS
 
 
@@ -3224,9 +3412,7 @@ def build_chromium_embed_inject_js(keep_web_bars: bool = False) -> str:
 def _detect_primary_monitor_logical_size() -> Tuple[int, int]:
     """Query Hyprland for the focused monitor's logical (width, height) in pixels."""
     try:
-        mons = _awnix_wm.hypr_json(["monitors"]) if _awnix_wm is not None else json.loads(
-            subprocess.check_output(["hyprctl", "monitors", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=0.6) or "[]"
-        )
+        mons = _awnix_wm.hypr_json(["monitors"]) if _awnix_wm is not None else []
         if isinstance(mons, list) and mons:
             mon = next((m for m in mons if isinstance(m, dict) and m.get("focused")), mons[0])
             if isinstance(mon, dict):
@@ -3252,17 +3438,13 @@ def is_desktop_occluded(
     try:
         ws_id = active_ws
         if ws_id is None:
-            aws = _awnix_wm.hypr_json(["activeworkspace"]) if _awnix_wm is not None else json.loads(
-                subprocess.check_output(["hyprctl", "activeworkspace", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=0.5) or "{}"
-            )
+            aws = _awnix_wm.hypr_json(["activeworkspace"]) if _awnix_wm is not None else {}
             ws_id = int((aws or {}).get("id") or 0)
         if not ws_id or ws_id <= 0:
             return False
         cl_list = clients
         if cl_list is None:
-            cl_list = _awnix_wm.list_clients() if _awnix_wm is not None else json.loads(
-                subprocess.check_output(["hyprctl", "clients", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=0.5) or "[]"
-            )
+            cl_list = _awnix_wm.list_clients() if _awnix_wm is not None else []
         mw = max(1, int(monitor_size[0] or 1920))
         mh = max(1, int(monitor_size[1] or 1200))
         mon_area = float(mw * mh)
@@ -4070,8 +4252,8 @@ if _GTK_AVAILABLE:
 
     _NATIVE_CSS = b"""
     window, .background {
-      background-color: #05080D;
-      color: #F1F5F9;
+      background-color: #111214;
+      color: #e6e8ec;
       font-family: "Inter", sans-serif;
     }
     .up-shell {
@@ -4082,41 +4264,41 @@ if _GTK_AVAILABLE:
       font-size: 13px;
       font-weight: 800;
       letter-spacing: 1.4px;
-      color: #10B981;
+      color: #6ea8fe;
     }
     .up-sub {
       font-family: "JetBrains Mono", monospace;
       font-size: 10.5px;
-      color: #64748B;
+      color: #656c78;
     }
     .up-panel {
-      background-color: rgba(10, 15, 22, 0.92);
+      background-color: rgba(22, 24, 28, 0.94);
       background-image: none;
-      border: 1px solid rgba(16, 185, 129, 0.30);
+      border: 1px solid rgba(255, 255, 255, 0.08);
       border-radius: 16px;
       padding: 18px 20px;
-      box-shadow: 0 18px 46px rgba(0, 0, 0, 0.72);
+      box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
     }
     .up-hero {
       font-family: "Inter", sans-serif;
       font-size: 20px;
       font-weight: 700;
-      color: #F8FAFC;
+      color: #e6e8ec;
     }
     .up-sec-hdr {
       font-family: "JetBrains Mono", monospace;
       font-size: 10px;
       font-weight: 700;
       letter-spacing: 0.9px;
-      color: #10B981;
+      color: #6ea8fe;
     }
     entry.up-prompt {
-      background-color: #070B11;
+      background-color: #111214;
       background-image: none;
       box-shadow: none;
-      color: #F8FAFC;
-      caret-color: #10B981;
-      border: 1px solid #1F333B;
+      color: #e6e8ec;
+      caret-color: #6ea8fe;
+      border: 1px solid rgba(255, 255, 255, 0.16);
       border-radius: 11px;
       padding: 9px 14px;
       font-family: "Inter", sans-serif;
@@ -4124,15 +4306,15 @@ if _GTK_AVAILABLE:
       min-height: 40px;
     }
     entry.up-prompt:focus-within {
-      border-color: #10B981;
+      border-color: #6ea8fe;
     }
     button.up-cta {
-      background-color: #10B981;
+      background-color: rgba(110, 168, 254, 0.14);
       background-image: none;
       box-shadow: none;
       text-shadow: none;
-      color: #04100B;
-      border: 1px solid #10B981;
+      color: #6ea8fe;
+      border: 1px solid rgba(110, 168, 254, 0.36);
       border-radius: 11px;
       padding: 9px 18px;
       font-family: "Inter", sans-serif;
@@ -4141,16 +4323,17 @@ if _GTK_AVAILABLE:
       min-height: 40px;
     }
     button.up-cta:hover {
-      background-color: #34D399;
-      border-color: #34D399;
+      background-color: rgba(110, 168, 254, 0.24);
+      border-color: #6ea8fe;
+      color: #ffffff;
     }
     button.up-pill {
-      background-color: #0D141F;
+      background-color: #1f2228;
       background-image: none;
       box-shadow: none;
       text-shadow: none;
-      color: #CBD5E1;
-      border: 1px solid #1F2E42;
+      color: #9096a2;
+      border: 1px solid rgba(255, 255, 255, 0.08);
       border-radius: 9px;
       padding: 6px 12px;
       font-family: "JetBrains Mono", monospace;
@@ -4158,45 +4341,45 @@ if _GTK_AVAILABLE:
       font-weight: 600;
     }
     button.up-pill:hover {
-      border-color: #10B981;
-      color: #ECFDF5;
-      background-color: #0F2620;
+      border-color: rgba(110, 168, 254, 0.48);
+      color: #e6e8ec;
+      background-color: #272b33;
     }
     button.up-pill.active {
-      border-color: #10B981;
-      color: #34D399;
-      background-color: #0C241E;
+      border-color: #6ea8fe;
+      color: #6ea8fe;
+      background-color: rgba(110, 168, 254, 0.14);
     }
     button.up-card {
-      background-color: #0C121B;
+      background-color: #16181c;
       background-image: none;
       box-shadow: none;
       text-shadow: none;
-      color: #E2E8F0;
-      border: 1px solid #1E2C3E;
+      color: #e6e8ec;
+      border: 1px solid rgba(255, 255, 255, 0.08);
       border-radius: 11px;
       padding: 10px 12px;
     }
     button.up-card:hover {
-      background-color: #0F2520;
-      border-color: rgba(16, 185, 129, 0.72);
+      background-color: #1f2228;
+      border-color: rgba(110, 168, 254, 0.48);
       color: #FFFFFF;
     }
     .up-card-title {
       font-family: "Inter", sans-serif;
       font-size: 12.5px;
       font-weight: 700;
-      color: #F8FAFC;
+      color: #e6e8ec;
     }
     .up-card-sub {
       font-family: "JetBrains Mono", monospace;
       font-size: 10px;
-      color: #7D91A8;
+      color: #9096a2;
     }
     .up-status {
       font-family: "JetBrains Mono", monospace;
       font-size: 10.5px;
-      color: #94A3B8;
+      color: #9096a2;
     }
     """
 
@@ -4269,7 +4452,7 @@ if _GTK_AVAILABLE:
             win.set_decorated(False)
             try:
                 bg_css = Gtk.CssProvider()
-                bg_css.load_from_data(b"window, .background { background-color: #030508; }\n")
+                bg_css.load_from_data(b"window, .background { background-color: #111214; }\n")
                 disp = Gdk.Display.get_default()
                 if disp is not None:
                     Gtk.StyleContext.add_provider_for_display(
@@ -4588,12 +4771,12 @@ if _GTK_AVAILABLE:
                                 wb.add_css_class("up-pill")
                                 if ws.get("active"):
                                     wb.add_css_class("active")
-                                wb.connect("clicked", lambda _b, wid=ws["id"]: _spawn_detached(resolve_bridge_action("workspace.switch", {"id": wid}) or []))
+                                wb.connect("clicked", lambda _b, wid=ws["id"]: _execute_bridge_argv(resolve_bridge_action("workspace.switch", {"id": wid})))
                                 self.ws_box.append(wb)
                             for cl in (snap.get("windows") or [])[:4]:
                                 cb = Gtk.Button(label=str(cl.get("title") or cl.get("class") or "Window")[:18])
                                 cb.add_css_class("up-pill")
-                                cb.connect("clicked", lambda _b, addr=cl["address"]: _spawn_detached(resolve_bridge_action("window.focus", {"address": addr}) or []))
+                                cb.connect("clicked", lambda _b, addr=cl["address"]: _execute_bridge_argv(resolve_bridge_action("window.focus", {"address": addr})))
                                 self.ws_box.append(cb)
                         svcs = snap.get("services") or {}
                         drv = snap.get("drive") if isinstance(snap.get("drive"), dict) else {}
@@ -4744,7 +4927,7 @@ if _GTK_AVAILABLE:
         def _handle_bridge_msg(self, action: str, payload: Dict[str, Any]) -> None:
             argv = resolve_bridge_action(action, payload)
             if argv:
-                _spawn_detached(argv)
+                _execute_bridge_argv(argv)
 
         def _handle_fatal_fallback(self, reason: str) -> None:
             print(f"[awnix-uprize-desktop] chromium WebGL fallback triggered ({reason})", file=sys.stderr, flush=True)
@@ -4823,7 +5006,7 @@ if _GTK_AVAILABLE:
             win.set_decorated(False)
             try:
                 bg_css = Gtk.CssProvider()
-                bg_css.load_from_data(b"window, .background { background-color: #030508; }\n")
+                bg_css.load_from_data(b"window, .background { background-color: #111214; }\n")
                 disp = Gdk.Display.get_default()
                 if disp is not None:
                     Gtk.StyleContext.add_provider_for_display(
@@ -5122,7 +5305,7 @@ if _WEBKIT_AVAILABLE:
             win.set_decorated(False)
             try:
                 bg_css = Gtk.CssProvider()
-                bg_css.load_from_data(b"window, .background { background-color: #030508; }\n")
+                bg_css.load_from_data(b"window, .background { background-color: #111214; }\n")
                 disp = Gdk.Display.get_default()
                 if disp is not None:
                     Gtk.StyleContext.add_provider_for_display(
@@ -5173,7 +5356,7 @@ if _WEBKIT_AVAILABLE:
                     return
                 argv = resolve_bridge_action(str(msg.get("action") or ""), msg.get("payload"))
                 if argv:
-                    _spawn_detached(argv)
+                    _execute_bridge_argv(argv)
 
             ucm.connect("script-message-received::uprizeOS", _on_script_msg)
 
@@ -5634,14 +5817,32 @@ def _self_test_platform_bridge() -> Dict[str, Any]:
 
         def _json(self, code: int, doc: Dict[str, Any]) -> None:
             raw = json.dumps(doc).encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
-        def _body(self) -> bytes:
-            return self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        def _body(self) -> Optional[bytes]:
+            raw_cl = self.headers.get("Content-Length")
+            if raw_cl is not None and str(raw_cl).strip() != "":
+                try:
+                    length = int(str(raw_cl).strip())
+                except ValueError:
+                    return None
+                if length < 0:
+                    return None
+            else:
+                length = 0
+            if length == 0:
+                return b""
+            try:
+                return self.rfile.read(min(length, 1048576))
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return None
 
         def do_GET(self) -> None:
             base_u = f"http://127.0.0.1:{self.server.server_address[1]}"
@@ -5664,6 +5865,9 @@ def _self_test_platform_bridge() -> Dict[str, Any]:
 
         def do_POST(self) -> None:
             raw = self._body()
+            if raw is None:
+                self._json(400, {"ok": False, "error": "Invalid Content-Length"})
+                return
             if self.path == "/api/nexus/search":
                 doc = json.loads(raw or b"{}")
                 fake_state["search"] = doc
@@ -5958,7 +6162,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         sc = args.scene.strip().lower()
         _send_control_cmd(f"scene {sc}")
         if sc in ("beadspace", "globe", "rolodex"):
-            _spawn_detached(["hyprctl", "dispatch", "workspace", "empty"])
+            if _awnix_wm is not None:
+                _awnix_wm.hypr_dispatch("workspace", "empty")
         return 0
 
     if args.check_runtime:
