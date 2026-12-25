@@ -508,9 +508,10 @@ test("R4: VERSION=1.0.0, CHANGELOG.md, ci.yml, brand hygiene & sync-awkit-shell 
     }
   }
 
+  const syncTool = require(SYNC_SCRIPT);
   for (const f of fs.readdirSync(SURFACES_DIR)) {
     if (!/\.(html|css)$/i.test(f)) continue;
-    const src = fs.readFileSync(path.join(SURFACES_DIR, f));
+    const src = syncTool.transformSurfaceForTarget(f, "ui-windows", fs.readFileSync(path.join(SURFACES_DIR, f)));
     const dst = fs.readFileSync(path.join(WIN_DIR, f));
     assert.equal(Buffer.compare(src, dst), 0, `desktop/windows/${f} drifted from packages/awkit-shell/surfaces/${f}`);
   }

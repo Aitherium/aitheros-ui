@@ -161,7 +161,16 @@
   }
 
   async function remove() {
-    if (busy || !window.confirm("Remove the AI from this computer? This deletes its download.")) return;
+    if (busy) return;
+    const confirmed = typeof window.showConfirmModal === "function"
+      ? await window.showConfirmModal({
+        title: "Remove Local AI",
+        message: "Remove the AI from this computer? This deletes its download.",
+        confirmLabel: "Remove",
+        danger: true,
+      })
+      : false;
+    if (!confirmed) return;
     const r = await api.remove();
     if (!r.ok) return progress(r.error, true);
     await watchJob();

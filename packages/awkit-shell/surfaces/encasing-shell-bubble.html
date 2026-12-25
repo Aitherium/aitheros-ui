@@ -2,8 +2,11 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline';" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline';" />
 <title>Aither Fairy Action Card</title>
+<link rel="stylesheet" href="./darkglass-theme.css" />
+<link rel="stylesheet" href="../shared/win-controls.css" />
+<script src="../shared/win-controls.js"></script>
 <style>
   * { box-sizing: border-box; }
   html, body {
@@ -14,8 +17,8 @@
   .bubble {
     width: 100%; height: 100%;
     padding: 11px 13px;
-    background: linear-gradient(180deg, rgba(12, 14, 19, 0.98) 0%, rgba(7, 8, 11, 0.99) 100%);
-    border: 1px solid rgba(0, 229, 255, 0.45);
+    background: linear-gradient(180deg, rgba(22, 24, 28, 0.98) 0%, rgba(17, 18, 20, 0.99) 100%);
+    border: 1px solid color-mix(in srgb, var(--accent-primary, #6ea8fe) 45%, transparent);
     border-radius: 14px;
     box-shadow: 0 14px 36px rgba(0, 0, 0, 0.82);
     display: flex; flex-direction: column; gap: 8px;
@@ -33,10 +36,10 @@
     width: 36px; height: 36px; flex: none;
     border-radius: 50%;
     overflow: hidden;
-    border: 1.5px solid rgba(0, 229, 255, 0.72);
-    background: radial-gradient(circle at 32% 28%, rgba(0, 229, 255, 0.28), rgba(12, 14, 19, 0.96));
+    border: 1.5px solid color-mix(in srgb, var(--accent-primary, #6ea8fe) 72%, transparent);
+    background: radial-gradient(circle at 32% 28%, rgba(110, 168, 254, 0.28), rgba(22, 24, 28, 0.96));
     display: flex; align-items: center; justify-content: center;
-    box-shadow: 0 0 12px rgba(0, 229, 255, 0.18);
+    box-shadow: 0 0 12px rgba(110, 168, 254, 0.18);
   }
   .portrait img {
     width: 100%; height: 100%; object-fit: cover; display: none;
@@ -45,7 +48,7 @@
   .portrait.has-img .monogram { display: none; }
   .monogram {
     font: 800 14px/1 "JetBrains Mono", monospace;
-    color: #00E5FF;
+    color: var(--accent-primary, #6ea8fe);
     letter-spacing: 0.4px;
   }
   .hdr-meta {
@@ -54,7 +57,7 @@
   .hdr-top {
     display: flex; align-items: center; gap: 6px; min-width: 0;
     font: 700 10.5px/1 "JetBrains Mono", monospace;
-    letter-spacing: 0.6px; color: #00E5FF;
+    letter-spacing: 0.6px; color: var(--accent-primary, #6ea8fe);
   }
   .hdr-pills {
     display: flex; align-items: center; gap: 5px; flex-wrap: wrap; min-width: 0;
@@ -104,13 +107,13 @@
     color: #CBD5E1; font: 600 10px/1.2 "JetBrains Mono", monospace;
     display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;
   }
-  .hbtn:hover:not(:disabled) { border-color: #00E5FF; color: #00E5FF; background: rgba(0, 229, 255, 0.10); }
+  .hbtn:hover:not(:disabled) { border-color: var(--accent-primary, #6ea8fe); color: var(--accent-primary, #6ea8fe); background: rgba(110, 168, 254, 0.10); }
   .hbtn:disabled { opacity: 0.45; cursor: default; }
-  .hbtn.pinned { background: #00E5FF; border-color: #00E5FF; color: #07080B; }
+  .hbtn.pinned { background: var(--accent-primary, #6ea8fe); border-color: var(--accent-primary, #6ea8fe); color: #111214; }
   .hbtn.primary-act {
-    border-color: rgba(0, 229, 255, 0.48); color: #67E8F9; background: rgba(0, 229, 255, 0.10);
+    border-color: rgba(110, 168, 254, 0.48); color: #9ec5fe; background: rgba(110, 168, 254, 0.10);
   }
-  .hbtn.primary-act:hover:not(:disabled) { background: rgba(0, 229, 255, 0.22); color: #ECFEFF; }
+  .hbtn.primary-act:hover:not(:disabled) { background: rgba(110, 168, 254, 0.22); color: #e6e8ec; }
   .hbtn.thread-link {
     display: none; border-color: rgba(56, 189, 248, 0.4); color: #7DD3FC;
   }
@@ -152,17 +155,17 @@
   }
   .msg.ai {
     align-self: flex-start;
-    background: rgba(15, 23, 42, 0.85);
-    border: 1px solid rgba(0, 229, 255, 0.22);
-    color: #F1F5F9;
+    background: rgba(22, 24, 28, 0.88);
+    border: 1px solid rgba(110, 168, 254, 0.22);
+    color: #e6e8ec;
   }
   .msg.me {
     align-self: flex-end;
-    background: rgba(0, 229, 255, 0.14);
-    border: 1px solid rgba(0, 229, 255, 0.42);
-    color: #ECFEFF;
+    background: rgba(110, 168, 254, 0.14);
+    border: 1px solid rgba(110, 168, 254, 0.42);
+    color: #e6e8ec;
   }
-  .msg.thinking { color: #94A3B8; font-style: italic; }
+  .msg.thinking { color: #9096a2; font-style: italic; }
 
   .opts-row {
     display: none; flex-wrap: wrap; gap: 6px;
@@ -171,31 +174,31 @@
   .opt-btn {
     all: unset; cursor: pointer;
     padding: 5px 10px; border-radius: 8px;
-    background: rgba(30, 41, 59, 0.88);
-    border: 1px solid rgba(148, 163, 184, 0.34);
-    color: #E2E8F0; font: 600 11.5px/1.2 "Inter", system-ui, sans-serif;
+    background: rgba(31, 34, 40, 0.90);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    color: #e6e8ec; font: 600 11.5px/1.2 "Inter", system-ui, sans-serif;
   }
-  .opt-btn:hover:not(:disabled) { border-color: #00E5FF; color: #FFF; background: rgba(0, 229, 255, 0.16); }
-  .opt-btn.rec { border-color: #00E5FF; background: rgba(0, 229, 255, 0.16); color: #ECFEFF; }
+  .opt-btn:hover:not(:disabled) { border-color: var(--accent-primary, #6ea8fe); color: #FFF; background: rgba(110, 168, 254, 0.16); }
+  .opt-btn.rec { border-color: var(--accent-primary, #6ea8fe); background: rgba(110, 168, 254, 0.16); color: #e6e8ec; }
   .opt-btn:disabled { opacity: 0.45; cursor: default; }
 
   .reply-row {
     display: flex; align-items: center; gap: 6px;
-    padding-top: 4px; border-top: 1px solid rgba(148, 163, 184, 0.16);
+    padding-top: 4px; border-top: 1px solid rgba(255, 255, 255, 0.08);
   }
   .reply-in {
     flex: 1; min-width: 0;
-    background: #060911; border: 1px solid rgba(148, 163, 184, 0.24);
-    border-radius: 8px; padding: 7px 10px; color: #F8FAFC;
+    background: #111214; border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 8px; padding: 7px 10px; color: #e6e8ec;
     font: 12.5px/1.3 "Inter", "Segoe UI", system-ui, sans-serif; outline: none;
   }
-  .reply-in:focus { border-color: #00E5FF; box-shadow: 0 0 0 2px rgba(0, 229, 255, 0.16); }
+  .reply-in:focus { border-color: var(--accent-primary, #6ea8fe); box-shadow: 0 0 0 2px rgba(110, 168, 254, 0.16); }
   .send-btn {
     all: unset; cursor: pointer; padding: 7px 11px; border-radius: 8px;
-    background: rgba(0, 229, 255, 0.16); border: 1px solid rgba(0, 229, 255, 0.48);
-    color: #00E5FF; font: 650 11.5px/1 "Inter", system-ui, sans-serif; white-space: nowrap;
+    background: rgba(110, 168, 254, 0.16); border: 1px solid rgba(110, 168, 254, 0.48);
+    color: var(--accent-primary, #6ea8fe); font: 650 11.5px/1 "Inter", system-ui, sans-serif; white-space: nowrap;
   }
-  .send-btn:hover:not(:disabled) { background: rgba(0, 229, 255, 0.26); color: #FFF; }
+  .send-btn:hover:not(:disabled) { background: rgba(110, 168, 254, 0.26); color: #FFF; }
   .send-btn:disabled { opacity: 0.45; cursor: default; }
 
   .actions-bar {
@@ -389,7 +392,10 @@
     scheduleHide(4500);
   });
   replyIn.addEventListener("focus", () => { engaged = true; answered = false; setPinned(true); subEl.textContent = "replying · pinned"; });
-  document.getElementById("closeBtn").addEventListener("click", () => api.run?.("bubble.close"));
+  window.initAwnixWinControls?.({ closeBtnSelector: "#closeBtn", closeCmd: "bubble.close", bindCtrlW: false });
+  if (!window.initAwnixWinControls) {
+    document.getElementById("closeBtn").addEventListener("click", () => api.run?.("bubble.close"));
+  }
   pinBtn.addEventListener("click", () => {
     setPinned(!pinned);
     if (pinned) answered = false;

@@ -128,9 +128,9 @@ test("Linux loadSavedTheme prefers newest darkglass-live.json and theme-set mirr
 
     fs.writeFileSync(themePath, JSON.stringify({
       updated_at: 1000,
-      bg_base: "#090b10",
-      accent_primary: "#00E5FF",
-      accent_secondary: "#8B5CF6",
+      bg_base: "#111214",
+      accent_primary: "#6ea8fe",
+      accent_secondary: "#9096a2",
     }), "utf8");
 
     // Newer live theme written in Python seconds timestamp (2000s > 1000s)

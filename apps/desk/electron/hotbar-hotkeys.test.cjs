@@ -274,8 +274,8 @@ test("encasing-shell-left, encasing-shell-right, and radial-constellation route 
   assert.ok(leftSrc.includes("av-portrait") && !leftSrc.includes("<iframe"), "encasing-shell-left must render portrait img without file:// iframe");
 
   const { html: rightSrc, script: rightScript } = extractInlineScript(path.join(__dirname, "encasing-shell-right.html"));
-  assert.ok(rightSrc.includes('["Aither", "Prime Orchestrator", "#00E5FF", "app.cmdctr"]'));
-  assert.ok(rightSrc.includes('["Demiurge", "Code Forge & Builds", "#8B5CF6", "spirit.demiurge"]'));
+  assert.ok(rightSrc.includes('["Aither", "Prime Orchestrator", "#6EA8FE", "app.cmdctr"]'));
+  assert.ok(rightSrc.includes('["Demiurge", "Code Forge & Builds", "#9096A2", "spirit.demiurge"]'));
   assert.ok(rightSrc.includes('["Lyra", "Deep Research", "#38BDF8", "spirit.lyra"]'));
   assert.ok(rightSrc.includes('["Saga", "Worlds & Story", "#FACC15", "spirit.saga"]'));
 
@@ -334,6 +334,6 @@ test("encasing-shell-left, encasing-shell-right, and radial-constellation route 
   assert.equal(relayFocused, true, "messenger tab alias must route to relay tab and focus #relayInput");
 
   const radialSrc = fs.readFileSync(path.join(__dirname, "radial-constellation.html"), "utf8");
-  assert.ok(radialSrc.includes('id: "aither", name: "Aither", role: "Prime Orchestrator", color: [0, 229, 255], cmd: "app.cmdctr"'));
+  assert.ok(radialSrc.includes('id: "aither", name: "Aither", role: "Prime Orchestrator", color: [110, 168, 254], cmd: "app.cmdctr"'));
   assert.ok(radialSrc.includes('label: "Talk Now", hint: "Mic Toggle", icon: "◉", cmd: "voice.talk"'));
 });

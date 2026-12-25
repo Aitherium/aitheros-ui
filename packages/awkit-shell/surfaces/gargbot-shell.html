@@ -2,9 +2,11 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: file:;" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src data: file:;" />
 <title>GargBot — Simple Desktop</title>
 <link rel="stylesheet" href="./darkglass-theme.css" />
+<link rel="stylesheet" href="../shared/win-controls.css" />
+<script src="../shared/win-controls.js"></script>
 <style>
   :root {
     --bg-deep: #0B0F17;
@@ -222,7 +224,7 @@
     <span>Press Copilot key or Alt+Space</span>
     <div class="dg-swatches">
       <button class="dg-swatch" style="background:#E8B84B" data-accent="#E8B84B" title="GargBot Gold"></button>
-      <button class="dg-swatch" style="background:#00E5FF" data-accent="#00E5FF" title="Cyan"></button>
+      <button class="dg-swatch" style="background:#6EA8FE" data-accent="#6EA8FE" title="Calm Blue"></button>
       <button class="dg-swatch" style="background:#22C55E" data-accent="#22C55E" title="Emerald"></button>
       <input class="dg-color-pick" type="color" id="gbColorPick" value="#E8B84B" title="Custom Accent" />
     </div>
@@ -244,7 +246,15 @@
       }
     });
   });
-  document.getElementById("minBtn").addEventListener("click", () => api.run?.("gargbot.hide"));
+  if (typeof window.initAwnixWinControls === "function") {
+    window.initAwnixWinControls({
+      closeBtnSelector: "#minBtn",
+      onClose: () => api.run?.("gargbot.hide"),
+      bindCtrlW: false,
+    });
+  } else {
+    document.getElementById("minBtn").addEventListener("click", () => api.run?.("gargbot.hide"));
+  }
 
   const feed = document.getElementById("feed");
   const input = document.getElementById("prompt");

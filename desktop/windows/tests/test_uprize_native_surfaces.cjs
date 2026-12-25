@@ -60,10 +60,16 @@ test("uprizeos-shell.html provides native Windows UprizeOS shell parity alongsid
   for (const dir of [SURFACES_DIR, WIN_DIR, DESK_ELECTRON_DIR, VENDOR_SURFACES_DIR]) {
     assert.equal(fs.existsSync(path.join(dir, "uprizeos-shell.html")), true, `Missing uprizeos-shell.html in ${dir}`);
   }
+  const syncTool = require(path.join(UI_ROOT, "packages", "awkit-shell", "sync-awkit-shell.cjs"));
   const canonical = fs.readFileSync(path.join(SURFACES_DIR, "uprizeos-shell.html"));
-  for (const dir of [WIN_DIR, DESK_ELECTRON_DIR, VENDOR_SURFACES_DIR]) {
+  for (const [dir, group] of [
+    [WIN_DIR, "ui-windows"],
+    [DESK_ELECTRON_DIR, "desk-electron"],
+    [VENDOR_SURFACES_DIR, "vendor-surfaces"],
+  ]) {
+    const expected = syncTool.transformSurfaceForTarget("uprizeos-shell.html", group, canonical);
     const copy = fs.readFileSync(path.join(dir, "uprizeos-shell.html"));
-    assert.equal(Buffer.compare(canonical, copy), 0, `uprizeos-shell.html drifted in ${dir}`);
+    assert.equal(Buffer.compare(expected, copy), 0, `uprizeos-shell.html drifted in ${dir}`);
   }
 
   const html = canonical.toString("utf8");
