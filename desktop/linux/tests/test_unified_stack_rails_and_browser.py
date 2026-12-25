@@ -114,6 +114,57 @@ def test_stack_api_rails_config_and_mode_cycle(tmp_path):
     assert json.loads(p.read_text(encoding="utf-8"))["left_mode"] == "float"
 
 
+def test_apply_right_rail_mode_live_dispatches_desk_edge_float():
+    sa = _load_script("awnix_stack_api.py")
+
+    clients = [
+        {
+            "address": "0xcop",
+            "class": "chrome-127.0.0.1__copilot_sidepanel.html-Default",
+            "title": "awconnect",
+            "workspace": {"id": 2},
+            "floating": True,
+            "pinned": True,
+        },
+        {
+            "address": "0xbrw",
+            "class": "Desk",
+            "title": "Tab — AitherBrowser",
+            "initialTitle": "AitherBrowser",
+            "workspace": {"id": 2},
+            "floating": True,
+            "pinned": False,
+        },
+    ]
+    mons = [{"x": 0, "y": 0, "width": 2560, "height": 1600, "scale": 1.333333, "reserved": [0, 32, 0, 0]}]
+
+    def run_for(mode, live_clients):
+        calls = []
+
+        def fake_run(cmd, timeout=1.5):
+            calls.append(cmd)
+            if cmd == ["hyprctl", "clients", "-j"]:
+                return 0, json.dumps(live_clients), ""
+            if cmd == ["hyprctl", "monitors", "-j"]:
+                return 0, json.dumps(mons), ""
+            return 0, "ok", ""
+
+        cmds = sa.apply_right_rail_mode_live(mode, run_cli=fake_run)
+        return cmds, calls
+
+    desk_cmds, _ = run_for("desk", clients)
+    assert desk_cmds == ["pin address:0xcop", "settiled address:0xcop", "settiled address:0xbrw"]
+
+    edge_cmds, _ = run_for("edge", [{**clients[0], "floating": False, "pinned": False}])
+    assert edge_cmds[0] == "setfloating address:0xcop"
+    assert any(c.startswith("resizewindowpixel exact 440 ") for c in edge_cmds)
+    assert any(c.startswith("movewindowpixel exact 1480 32,address:0xcop") for c in edge_cmds)
+    assert edge_cmds[-1] == "pin address:0xcop"
+
+    float_cmds, _ = run_for("float", clients)
+    assert float_cmds == ["pin address:0xcop"]
+
+
 def test_shell_mode_desk_attachment_geometry():
     sm = _load_script("awnix-shell-mode")
     desk = {"at": [300, 40], "size": [1000, 900]}

@@ -24,7 +24,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 AWDESK_URL = (os.environ.get("AWDESK_BRIDGE_URL") or f"http://127.0.0.1:{os.environ.get('AWDESK_BRIDGE_PORT', '47931')}").rstrip("/")
 HARNESS_URL = (os.environ.get("AITHER_HARNESS_URL") or "http://127.0.0.1:8362").rstrip("/")
@@ -163,9 +163,112 @@ def read_rails_config(path: Optional[Path] = None) -> Dict[str, Any]:
     return cfg
 
 
-def _signal_shell_rails() -> None:
-    """Rails watch ~/.config/awnix/rails.json mtime directly (<250ms) so SIGUSR1 toggle is never hijacked."""
-    return None
+_AWCOPILOT_CLASSES = (
+    "chrome-127.0.0.1__copilot_sidepanel.html-Default",
+    "chrome-hlmfknhcfhjjngckfpacgleffckpmphe__sidepanel.html-Default",
+)
+
+
+def _is_awcopilot_client(client: Dict[str, Any]) -> bool:
+    cls = str(client.get("class") or "")
+    if cls in _AWCOPILOT_CLASSES:
+        return True
+    return cls.startswith("chrome-") and ("__copilot_sidepanel.html" in cls or "__sidepanel.html" in cls)
+
+
+def _is_aitherbrowser_client(client: Dict[str, Any]) -> bool:
+    cls = str(client.get("class") or "").lower()
+    if cls != "desk":
+        return False
+    title = str(client.get("title") or "")
+    init_title = str(client.get("initialTitle") or "")
+    return title.endswith("— AitherBrowser") or init_title in ("AitherBrowser", "Aither Browser")
+
+
+def apply_right_rail_mode_live(mode: str, *, run_cli: Optional[Callable[..., Tuple[int, str, str]]] = None) -> List[str]:
+    """Apply right_mode ('desk' | 'edge' | 'float') directly via Hyprland even if awnix-shell-mode is stopped."""
+    m = str(mode or "").strip().lower()
+    if m not in VALID_RAIL_MODES:
+        return []
+    runner = run_cli if run_cli is not None else _run_cli
+    rc, out, _ = runner(["hyprctl", "clients", "-j"], timeout=1.5)
+    if rc != 0 or not out:
+        return []
+    try:
+        clients = json.loads(out)
+    except Exception:
+        return []
+    if not isinstance(clients, list):
+        return []
+    copilots = [c for c in clients if isinstance(c, dict) and _is_awcopilot_client(c) and c.get("address")]
+    if not copilots:
+        return []
+
+    cmds: List[str] = []
+    if m == "desk":
+        ws_ids = set()
+        for cp in copilots:
+            addr = str(cp["address"])
+            if cp.get("pinned"):
+                cmds.append(f"pin address:{addr}")
+            if cp.get("floating"):
+                cmds.append(f"settiled address:{addr}")
+            ws = (cp.get("workspace") or {}).get("id")
+            if isinstance(ws, int) and ws > 0:
+                ws_ids.add(ws)
+        for c in clients:
+            if not isinstance(c, dict) or not _is_aitherbrowser_client(c) or not c.get("address"):
+                continue
+            ws = (c.get("workspace") or {}).get("id")
+            if ws in ws_ids and c.get("floating"):
+                cmds.append(f"settiled address:{c['address']}")
+    elif m == "edge":
+        mx, my, mw, mh, top_h = 0, 0, 1920, 1200, 36
+        mrc, mout, _ = runner(["hyprctl", "monitors", "-j"], timeout=1.5)
+        if mrc == 0 and mout:
+            try:
+                mons = json.loads(mout)
+                if isinstance(mons, list) and mons:
+                    mon = mons[0]
+                    scale = float(mon.get("scale") or 1.0) or 1.0
+                    mx = int(mon.get("x") or 0)
+                    my = int(mon.get("y") or 0)
+                    mw = int(round(int(mon.get("width") or 1920) / scale))
+                    mh = int(round(int(mon.get("height") or 1200) / scale))
+                    res = mon.get("reserved") or []
+                    if isinstance(res, list) and len(res) >= 2:
+                        top_h = max(0, int(res[1]))
+            except Exception:
+                pass
+        rw = max(360, min(440, mw // 4))
+        rh = max(480, mh - top_h - 12)
+        rx = mx + max(0, mw - rw)
+        ry = my + top_h
+        for cp in copilots:
+            addr = str(cp["address"])
+            if not cp.get("floating"):
+                cmds.append(f"setfloating address:{addr}")
+            cmds.append(f"resizewindowpixel exact {rw} {rh},address:{addr}")
+            cmds.append(f"movewindowpixel exact {rx} {ry},address:{addr}")
+            if not cp.get("pinned"):
+                cmds.append(f"pin address:{addr}")
+    else:  # float
+        for cp in copilots:
+            addr = str(cp["address"])
+            if cp.get("pinned"):
+                cmds.append(f"pin address:{addr}")
+            if not cp.get("floating"):
+                cmds.append(f"setfloating address:{addr}")
+
+    for cmd in cmds:
+        runner(["hyprctl", "dispatch", *cmd.split(" ", 1)], timeout=1.2)
+    return cmds
+
+
+def _signal_shell_rails(cfg: Optional[Dict[str, Any]] = None) -> None:
+    """Apply right_mode directly via Hyprland so Desk/Edge/Float works whether or not awnix-shell-mode is running."""
+    if isinstance(cfg, dict) and cfg.get("right_mode") in VALID_RAIL_MODES:
+        apply_right_rail_mode_live(str(cfg["right_mode"]))
 
 
 def set_rails_mode(payload: Dict[str, Any], path: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
@@ -194,7 +297,8 @@ def set_rails_mode(payload: Dict[str, Any], path: Optional[Path] = None) -> Tupl
                     return 400, {"ok": False, "error": f"invalid {k} '{v}'"}
     cur["updated_at"] = round(time.time(), 3)
     _atomic_write_json(path if path is not None else RAILS_CFG_PATH, cur)
-    _signal_shell_rails()
+    if path is None:
+        _signal_shell_rails(cur)
     return 200, {"ok": True, **cur}
 
 
