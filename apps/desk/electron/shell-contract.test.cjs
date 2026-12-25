@@ -28,7 +28,13 @@ test("shell-contract.json is valid and aligns main.cjs, living-desktop-window.cj
   assert.equal(contract.version, "1.0.0");
   assert.equal(contract.layers.shell.canonical_electron_entry, "apps/desk/electron/main.cjs");
   assert.equal(contract.layers.shell.primary_bridge_port, 47931);
+  assert.equal(contract.layers.shell.linux_overlay_unit, "awnix-shell-ui.service");
   assert.equal(contract.layers.runtime.awsh_port, 8362);
+  assert.equal(contract.layers.runtime.user_daemon_unit, "aitherd-user.service");
+  assert.equal(contract.layers.runtime.user_sock, "$XDG_RUNTIME_DIR/aither/user.sock");
+  assert.equal(contract.layers.runtime.user_port_default, 10001);
+  assert.equal(contract.layers.runtime.stt_unit, "awnix-stt.service");
+  assert.equal(contract.layers.runtime.stt_sock, "$XDG_RUNTIME_DIR/aither/stt.sock");
   assert.deepEqual(contract.native_desktop_hosts, ["desk", "awnix"]);
 
   // Duplicate unified fork must stay retired (single canonical Electron entrypoint)
