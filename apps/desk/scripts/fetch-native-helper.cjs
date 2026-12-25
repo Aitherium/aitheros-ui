@@ -73,7 +73,10 @@ function normalizeRelease(raw) {
 
 function isSafeAssetName(name) {
   const s = String(name || "");
-  if (!s || s.includes("..") || /[\/\\\0\r\n\x00-\x1f]/.test(s)) return false;
+  if (!s || s.includes("..") || s.includes("/") || s.includes("\\")) return false;
+  for (let i = 0; i < s.length; i += 1) {
+    if (s.charCodeAt(i) <= 0x1f) return false;
+  }
   return ASSET_RE.test(s);
 }
 
