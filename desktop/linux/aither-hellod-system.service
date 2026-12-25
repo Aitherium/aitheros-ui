@@ -1,0 +1,23 @@
+[Unit]
+Description=Aither Hello System Biometric Login Daemon (Cold-Boot greetd / PAM)
+After=systemd-udev-settle.service local-fs.target
+Before=greetd.service
+
+[Service]
+Type=simple
+RuntimeDirectory=aither-hello
+RuntimeDirectoryMode=0755
+StateDirectory=aither-hello
+StateDirectoryMode=0755
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=AITHER_HELLO_MODELS_DIR=/var/lib/aither-hello/models
+ExecStart=/usr/bin/python3 /var/lib/aither-hello/bin/aither-hellod --system --socket /run/aither-hello/aither-hello.sock --storage-dir /var/lib/aither-hello/vault
+Restart=on-failure
+RestartSec=2
+MemoryHigh=256M
+MemoryMax=512M
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

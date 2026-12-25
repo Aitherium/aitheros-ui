@@ -7007,6 +7007,32 @@ def _load_hello_core_module():
         return None
 
 
+def _load_hello_neural_module():
+    """Import sibling `awnix_hello_neural.py` when present (graceful None fallback)."""
+    for d in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
+        ds = str(d)
+        if d.is_dir() and ds not in sys.path:
+            sys.path.insert(0, ds)
+    try:
+        import awnix_hello_neural as _hn  # type: ignore
+        return _hn
+    except Exception:
+        return None
+
+
+def _load_hello_sync_module():
+    """Import sibling `awnix_hello_sync.py` when present (graceful None fallback)."""
+    for d in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
+        ds = str(d)
+        if d.is_dir() and ds not in sys.path:
+            sys.path.insert(0, ds)
+    try:
+        import awnix_hello_sync as _hs  # type: ignore
+        return _hs
+    except Exception:
+        return None
+
+
 def _wpctl_list_devices_rich() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Return enriched PipeWire sinks/sources with friendly labels, hints, and filter-chain sources."""
     af = _load_audio_fix_module()
@@ -7024,11 +7050,87 @@ def _wpctl_list_devices_rich() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any
     )
 
 
+def _hello_backend_badge(state: Dict[str, Any]) -> Tuple[str, str, bool]:
+    """Return `(pill_label, css_variant, needs_download)` for the Hearth Hello backend badge."""
+    neural = state.get("neural") if isinstance(state.get("neural"), dict) else {}
+    if not neural and isinstance(state.get("models"), dict):
+        neural = state["models"]
+    face_ready = bool(neural.get("face_ready"))
+    voice_ready = bool(neural.get("voice_ready"))
+    ready = bool(neural.get("ready") or (face_ready and voice_ready))
+    if ready:
+        lbl = str(neural.get("backend_label") or "ONNX Neural (SFace + WeSpeaker)").strip()
+        if not lbl or lbl.lower().startswith("fallback"):
+            lbl = "ONNX Neural (SFace + WeSpeaker)"
+        return (lbl, "", False)
+    if face_ready or voice_ready:
+        partial = str(neural.get("backend_label") or ("ONNX Face Only" if face_ready else "ONNX Voice Only")).strip()
+        return (f"{partial} — Download Models", "warn", True)
+    return ("Fallback (Click Download Models)", "warn", True)
+
+
+def _hello_read_require_phrase(state: Dict[str, Any], *, options_path: Optional[Path] = None) -> bool:
+    """Resolve user's `require_phrase` preference from daemon status, store options, or fallback JSON."""
+    if isinstance(state.get("require_phrase"), bool):
+        return bool(state["require_phrase"])
+    opts = state.get("options")
+    if isinstance(opts, dict) and isinstance(opts.get("require_phrase"), bool):
+        return bool(opts["require_phrase"])
+    p = options_path or (Path.home() / ".config/awnix/aither-hello/options.json")
+    if p.is_file():
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(doc, dict):
+                user = str(state.get("user") or "")
+                u_opts = doc.get(user) if user and isinstance(doc.get(user), dict) else doc
+                if isinstance(u_opts, dict) and isinstance(u_opts.get("require_phrase"), bool):
+                    return bool(u_opts["require_phrase"])
+        except Exception:
+            pass
+    return False
+
+
+def _hello_pam_target_services(
+    pam_dir: Path = Path("/etc/pam.d"),
+    usr_pam_dir: Path = Path("/usr/lib/pam.d"),
+) -> Tuple[str, ...]:
+    svcs: List[str] = ["swaylock", "sudo", "polkit-1"]
+    if (pam_dir / "greetd").is_file() or (usr_pam_dir / "greetd").is_file():
+        svcs.append("greetd")
+    return tuple(svcs)
+
+
+def _hello_pam_button_state(
+    state: Dict[str, Any],
+    *,
+    target_services: Optional[Sequence[str]] = None,
+) -> Tuple[bool, str]:
+    """Compute `(all_active, button_label)` for the 1-click PAM Login button."""
+    svcs = tuple(target_services) if target_services is not None else _hello_pam_target_services()
+    pam_map = state.get("pam_services") if isinstance(state.get("pam_services"), dict) else {}
+    all_active = bool(svcs) and all(bool(pam_map.get(s)) for s in svcs)
+    if all_active:
+        return True, "PAM Login Active (Lock · Sudo · Polkit · Cold-Boot) — Disable"
+    return False, "Enable PAM Login (Lock · Sudo · Polkit · Cold-Boot Login)"
+
+
 def _hello_read_live_state() -> Dict[str, Any]:
-    """Read live Aither Hello daemon + enrollment + PAM status without blocking UI."""
+    """Read live Aither Hello daemon + enrollment + neural models + system daemon + PAM status without blocking UI."""
     hc = _load_hello_core_module()
     if hc is None:
-        return {"ok": False, "daemon_online": False, "face_count": 0, "voice_count": 0, "policies": {}, "cameras": [], "pam_services": {}}
+        return {
+            "ok": False,
+            "daemon_online": False,
+            "face_count": 0,
+            "voice_count": 0,
+            "policies": {},
+            "cameras": [],
+            "pam_services": {},
+            "neural": {"ready": False, "face_ready": False, "voice_ready": False},
+            "system_daemon": {},
+            "voice_unified": {},
+            "require_phrase": False,
+        }
     import getpass
     user = getpass.getuser()
     sock = hc.resolve_client_socket(user=user)
@@ -7037,7 +7139,12 @@ def _hello_read_live_state() -> Dict[str, Any]:
     online = bool(st.get("ok"))
     if not online:
         try:
-            summary = hc.EmbeddingStore(hc.default_storage_dir()).user_summary(user)
+            store = hc.EmbeddingStore(hc.default_storage_dir())
+            summary = store.user_summary(user)
+            if "require_phrase" not in summary and hasattr(store, "get_options"):
+                opts = store.get_options(user)
+                summary["options"] = opts
+                summary["require_phrase"] = bool(opts.get("require_phrase", False))
         except Exception:
             summary = {"user": user, "face_count": 0, "voice_count": 0, "enrolled": False, "policies": dict(hc.DEFAULT_POLICIES)}
         st = {
@@ -7047,6 +7154,37 @@ def _hello_read_live_state() -> Dict[str, Any]:
             "pam_so_installed": Path(hc.DEFAULT_PAM_SO_PATH).is_file(),
             **summary,
         }
+    if not isinstance(st.get("neural"), dict):
+        hn = _load_hello_neural_module()
+        if hn is not None and hasattr(hn, "model_status"):
+            try:
+                st["neural"] = dict(hn.model_status())
+            except Exception:
+                st["neural"] = {"ready": False, "face_ready": False, "voice_ready": False}
+        else:
+            st["neural"] = {"ready": False, "face_ready": False, "voice_ready": False}
+    hs = _load_hello_sync_module()
+    if hs is not None:
+        if hasattr(hs, "system_daemon_status"):
+            try:
+                try:
+                    st["system_daemon"] = dict(hs.system_daemon_status(user))
+                except TypeError:
+                    st["system_daemon"] = dict(hs.system_daemon_status())
+            except Exception:
+                st["system_daemon"] = {}
+        if hasattr(hs, "import_existing_fairy_profile_status"):
+            try:
+                try:
+                    st["voice_unified"] = dict(hs.import_existing_fairy_profile_status(user))
+                except TypeError:
+                    st["voice_unified"] = dict(hs.import_existing_fairy_profile_status())
+            except Exception:
+                st["voice_unified"] = {}
+    st.setdefault("system_daemon", {})
+    st.setdefault("voice_unified", {})
+    st["require_phrase"] = _hello_read_require_phrase(st)
+
     pam_svcs: Dict[str, bool] = {}
     for svc in ("swaylock", "sudo", "polkit-1", "greetd"):
         p = Path("/etc/pam.d") / svc
@@ -9802,12 +9940,30 @@ def _run_topbar_pulldown(kind: str) -> int:
             hello_status_lbl.set_max_width_chars(46)
             p_hello.append(hello_status_lbl)
 
-            hello_daemon_btn = Gtk.Button(label="Start aither-hellod Daemon")
+            hello_backend_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            hello_backend_pill = Gtk.Label(label="Fallback (Click Download Models)")
+            hello_backend_pill.set_xalign(0.0)
+            hello_backend_pill.add_css_class("pd-status-pill")
+            hello_backend_pill.add_css_class("warn")
+            hello_backend_pill.set_tooltip_text(
+                "Local on-device biometric engine. Neural ONNX models run on CPU with zero GPU VRAM."
+            )
+            hello_download_btn = Gtk.Button(label="Download Models")
+            hello_download_btn.add_css_class("primary-pill")
+            hello_download_btn.set_tooltip_text(
+                "Download verified local ONNX face and speaker verification models for higher accuracy."
+            )
+            hello_backend_row.append(hello_backend_pill)
+            hello_backend_row.append(hello_download_btn)
+            p_hello.append(hello_backend_row)
+
+            hello_daemon_btn = Gtk.Button(label="Start Biometric Login Service")
             hello_daemon_btn.add_css_class("primary-pill")
+            hello_daemon_btn.set_tooltip_text("Enable and start the local Aither Hello background service.")
             p_hello.append(hello_daemon_btn)
 
             # Face ID Card
-            _tab_sub(p_hello, "FACE ID (LOCAL V4L2 · ZERO IMAGES SAVED)")
+            _tab_sub(p_hello, "FACE ID (LOCAL CAMERA · ZERO IMAGES SAVED)")
             face_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
             face_card.add_css_class("hello-card")
             face_info_lbl = Gtk.Label()
@@ -9825,11 +9981,13 @@ def _run_topbar_pulldown(kind: str) -> int:
             p_hello.append(face_card)
 
             # Voice ID Card
-            _tab_sub(p_hello, "VOICE ID (LOCAL VOICEPRINT · PIPEWIRE)")
+            _tab_sub(p_hello, "VOICE ID (LOCAL VOICEPRINT · ZERO AUDIO SAVED)")
             voice_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
             voice_card.add_css_class("hello-card")
             voice_info_lbl = Gtk.Label()
             voice_info_lbl.set_xalign(0.0)
+            voice_info_lbl.set_wrap(True)
+            voice_info_lbl.set_max_width_chars(44)
             voice_card.append(voice_info_lbl)
             voice_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
             voice_enroll_btn = Gtk.Button(label="Enroll Voice (3s)")
@@ -9840,6 +9998,13 @@ def _run_topbar_pulldown(kind: str) -> int:
             voice_row.append(voice_enroll_btn)
             voice_row.append(voice_clear_btn)
             voice_card.append(voice_row)
+
+            phrase_toggle_btn = Gtk.Button(label="Spoken Passphrase: OFF (Voiceprint Only)")
+            phrase_toggle_btn.add_css_class("user-action-btn")
+            phrase_toggle_btn.set_tooltip_text(
+                "Require speaking your unlock passphrase via local on-device speech recognition in addition to voiceprint matching."
+            )
+            voice_card.append(phrase_toggle_btn)
             p_hello.append(voice_card)
 
             # Fusion Policy Toggles
@@ -9865,8 +10030,11 @@ def _run_topbar_pulldown(kind: str) -> int:
             ver_row.append(ver_sudo_btn)
             p_hello.append(ver_row)
 
-            pam_toggle_btn = Gtk.Button(label="Enable PAM Login (Lock + Sudo + Polkit)")
+            pam_toggle_btn = Gtk.Button(label="Enable PAM Login (Lock · Sudo · Polkit · Cold-Boot Login)")
             pam_toggle_btn.add_css_class("user-action-btn")
+            pam_toggle_btn.set_tooltip_text(
+                "Enable fail-soft biometric login for lock screen, sudo, administrator prompts, and cold-boot login. Your password always works as instant fallback."
+            )
             p_hello.append(pam_toggle_btn)
 
             hello_feedback_lbl = Gtk.Label()
@@ -9882,6 +10050,12 @@ def _run_topbar_pulldown(kind: str) -> int:
                 "voice_only": "Voice Only",
                 "disabled": "Disabled",
             }
+            _pam_friendly = {
+                "swaylock": "Lock",
+                "sudo": "Sudo",
+                "polkit-1": "Polkit",
+                "greetd": "Cold-Boot",
+            }
             _pol_cycle = ["face_or_voice", "face_and_voice", "face_only", "voice_only", "disabled"]
             hello_state_ref: Dict[str, Any] = {}
 
@@ -9891,43 +10065,68 @@ def _run_topbar_pulldown(kind: str) -> int:
                 hello_state_ref.update(st)
                 online = bool(st.get("daemon_online"))
                 pam_map = st.get("pam_services") or {}
-                pam_active = [k for k, v in pam_map.items() if v]
-                all_core_pam = all(pam_map.get(s) for s in ("swaylock", "sudo", "polkit-1"))
-                pam_txt = f"PAM: {', '.join(pam_active)}" if pam_active else "PAM: off"
+                pam_active = [_pam_friendly.get(k, k) for k, v in pam_map.items() if v]
+                all_core_pam, pam_btn_lbl = _hello_pam_button_state(st)
+                sys_st = st.get("system_daemon") if isinstance(st.get("system_daemon"), dict) else {}
+                cold_boot_ok = bool(
+                    sys_st.get("ready_for_greetd")
+                    or sys_st.get("active")
+                    or sys_st.get("ping_ok")
+                    or sys_st.get("daemon_online")
+                )
+                pam_txt = f"PAM: {', '.join(pam_active)}" if pam_active else "PAM: Off"
+                cold_txt = " · Cold-Boot Ready" if cold_boot_ok else ""
                 if online:
                     hello_status_lbl.set_markup(
-                        f"<span foreground='#34D399' size='small'><b>● aither-hellod LIVE</b></span> "
-                        f"<span foreground='#94A3B8' size='x-small'>· {GLib.markup_escape_text(pam_txt)}</span>"
+                        f"<span foreground='#34D399' size='small'><b>● Aither Hello LIVE</b></span> "
+                        f"<span foreground='#94A3B8' size='x-small'>· {GLib.markup_escape_text(pam_txt + cold_txt)}</span>"
                     )
                     hello_daemon_btn.set_visible(False)
                 else:
                     hello_status_lbl.set_markup(
-                        f"<span foreground='#FBBF24' size='small'><b>○ aither-hellod offline</b></span> "
-                        f"<span foreground='#94A3B8' size='x-small'>· {GLib.markup_escape_text(pam_txt)}</span>"
+                        f"<span foreground='#FBBF24' size='small'><b>○ Aither Hello Offline</b></span> "
+                        f"<span foreground='#94A3B8' size='x-small'>· {GLib.markup_escape_text(pam_txt + cold_txt)}</span>"
                     )
                     hello_daemon_btn.set_visible(True)
 
-                pam_toggle_btn.set_label(
-                    "PAM Login Active (Lock · Sudo · Polkit) — Disable"
-                    if all_core_pam
-                    else "Enable PAM Login (Lock · Sudo · Polkit)"
-                )
+                badge_lbl, badge_cls, needs_dl = _hello_backend_badge(st)
+                hello_backend_pill.set_text(badge_lbl)
+                hello_backend_pill.remove_css_class("warn")
+                hello_backend_pill.remove_css_class("danger")
+                if badge_cls:
+                    hello_backend_pill.add_css_class(badge_cls)
+                hello_download_btn.set_visible(needs_dl)
+
+                pam_toggle_btn.set_label(pam_btn_lbl)
                 _apply_btn_style(pam_toggle_btn, "primary-pill" if all_core_pam else "user-action-btn")
 
+                neural = st.get("neural") if isinstance(st.get("neural"), dict) else {}
                 cams = st.get("cameras") or []
                 cam_name = f"{cams[0]['name']} ({'IR' if cams[0].get('is_ir') else 'RGB'})" if cams else "No camera found"
+                face_eng = "ONNX SFace" if neural.get("face_ready") else "Standard Fallback"
+                voice_eng = "ONNX WeSpeaker" if neural.get("voice_ready") else "Spectral Fallback"
+                v_uni = st.get("voice_unified") if isinstance(st.get("voice_unified"), dict) else {}
+                uni_tag = " · Unified Voice" if v_uni.get("unified") else ""
                 fc = int(st.get("face_count", 0))
                 vc = int(st.get("voice_count", 0))
                 face_info_lbl.set_markup(
                     f"<span foreground='#E2E8F0' size='small'><b>{fc} face template{'s' if fc != 1 else ''}</b></span> "
-                    f"<span foreground='#94A3B8' size='x-small'>· {GLib.markup_escape_text(cam_name[:30])}</span>"
+                    f"<span foreground='#94A3B8' size='x-small'>· {GLib.markup_escape_text(face_eng)} · {GLib.markup_escape_text(cam_name[:22])}</span>"
                 )
                 face_clear_btn.set_visible(fc > 0)
                 voice_info_lbl.set_markup(
                     f"<span foreground='#E2E8F0' size='small'><b>{vc} voice template{'s' if vc != 1 else ''}</b></span> "
-                    f"<span foreground='#94A3B8' size='x-small'>· Local spectral voiceprint</span>"
+                    f"<span foreground='#94A3B8' size='x-small'>· {GLib.markup_escape_text(voice_eng + uni_tag)}</span>"
                 )
                 voice_clear_btn.set_visible(vc > 0)
+
+                req_phrase = _hello_read_require_phrase(st)
+                phrase_toggle_btn.set_label(
+                    "Spoken Passphrase: ON (Local Speech Check)"
+                    if req_phrase
+                    else "Spoken Passphrase: OFF (Voiceprint Only)"
+                )
+                _apply_btn_style(phrase_toggle_btn, "primary-pill" if req_phrase else "user-action-btn")
 
                 pols = st.get("policies") or {}
                 lp = pols.get("swaylock", "face_or_voice")
@@ -9952,8 +10151,51 @@ def _run_topbar_pulldown(kind: str) -> int:
                     subprocess.run(["systemctl", "--user", "enable", "--now", "aither-hellod.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     time.sleep(0.4)
                     st = _hello_read_live_state()
-                    return bool(st.get("daemon_online")), ("✓ aither-hellod started" if st.get("daemon_online") else "✕ Failed to start aither-hellod.service")
-                _hello_async(_do, "Starting aither-hellod…")
+                    return bool(st.get("daemon_online")), ("✓ Biometric login service started" if st.get("daemon_online") else "✕ Could not start biometric login service")
+                _hello_async(_do, "Starting local biometric login service…")
+
+            def _download_models(_b):
+                hello_download_btn.set_sensitive(False)
+                def _do():
+                    try:
+                        proc = subprocess.run(
+                            [_lbin("aither-hello"), "models", "ensure", "--json"],
+                            capture_output=True,
+                            text=True,
+                            timeout=120.0,
+                        )
+                        try:
+                            res = json.loads(proc.stdout)
+                        except Exception:
+                            res = {"ok": False, "error": "model_download_unavailable"}
+                        if res.get("ok") or res.get("ready"):
+                            lbl = str(res.get("backend_label") or "ONNX Neural (SFace + WeSpeaker)")
+                            return True, f"✓ Local models ready ({lbl})"
+                        return False, f"✕ Model download incomplete: {res.get('error', 'check internet connection')}"
+                    except Exception:
+                        return False, "✕ Could not download neural models right now"
+                    finally:
+                        GLib.idle_add(lambda: (hello_download_btn.set_sensitive(True), False)[1])
+                _hello_async(_do, "Downloading verified local ONNX face & voice models…")
+
+            def _toggle_require_phrase(_b):
+                cur = _hello_read_require_phrase(hello_state_ref)
+                nxt = not cur
+                def _do():
+                    proc = subprocess.run(
+                        [_lbin("aither-hello"), "option", "set", "require_phrase", "true" if nxt else "false", "--json"],
+                        capture_output=True,
+                        text=True,
+                        timeout=6.0,
+                    )
+                    try:
+                        res = json.loads(proc.stdout)
+                    except Exception:
+                        res = {"ok": False}
+                    if res.get("ok"):
+                        return True, ("✓ Spoken passphrase check enabled" if nxt else "✓ Spoken passphrase check disabled")
+                    return False, "✕ Could not update passphrase setting"
+                _hello_async(_do, "Updating spoken passphrase setting…")
 
             def _enroll_modality(mod: str):
                 def _do():
@@ -9963,11 +10205,13 @@ def _run_topbar_pulldown(kind: str) -> int:
                     try:
                         res = json.loads(proc.stdout)
                     except Exception:
-                        res = {"ok": False, "error": proc.stderr.strip() or "daemon_offline"}
+                        res = {"ok": False, "error": proc.stderr.strip() or "service_offline"}
                     if res.get("ok"):
                         extra = f" · liveness {res.get('liveness', 0):.2f}" if mod == "face" else f" · rms {res.get('rms', 0):.3f}"
+                        if res.get("unified_voice_sync"):
+                            extra += " · synced"
                         return True, f"✓ Enrolled {mod} template{extra}"
-                    return False, f"✕ {mod} enroll failed: {res.get('error', 'unknown')}"
+                    return False, f"✕ Could not enroll {mod}: {res.get('error', 'unknown')}"
                 _hello_async(_do, f"Capturing local {mod} template (stay centered / speak clearly)…")
 
             def _clear_modality(mod: str):
@@ -9982,10 +10226,13 @@ def _run_topbar_pulldown(kind: str) -> int:
                 nxt = _pol_cycle[(_pol_cycle.index(cur) + 1) % len(_pol_cycle)] if cur in _pol_cycle else "face_or_voice"
                 def _do():
                     proc = subprocess.run([_lbin("aither-hello"), "policy", "set", svc, nxt, "--json"], capture_output=True, text=True, timeout=5.0)
-                    if svc == "sudo":
+                    if svc == "swaylock":
+                        subprocess.run([_lbin("aither-hello"), "policy", "set", "greetd", nxt, "--json"], capture_output=True, text=True, timeout=5.0)
+                    elif svc == "sudo":
                         subprocess.run([_lbin("aither-hello"), "policy", "set", "polkit-1", nxt, "--json"], capture_output=True, text=True, timeout=5.0)
-                    return proc.returncode == 0, f"✓ {svc} policy -> {_pol_labels.get(nxt, nxt)}"
-                _hello_async(_do, f"Updating {svc} policy…")
+                    friendly_svc = _pam_friendly.get(svc, svc)
+                    return proc.returncode == 0, f"✓ {friendly_svc} policy updated to {_pol_labels.get(nxt, nxt)}"
+                _hello_async(_do, "Updating biometric login policy…")
 
             def _test_verify(svc: str):
                 def _do():
@@ -9993,7 +10240,7 @@ def _run_topbar_pulldown(kind: str) -> int:
                     try:
                         res = json.loads(proc.stdout)
                     except Exception:
-                        res = {"decision": "unavailable", "reason": proc.stderr.strip() or "daemon_offline"}
+                        res = {"decision": "unavailable", "reason": "service_offline"}
                     dec = str(res.get("decision") or "error").upper()
                     reason = str(res.get("reason") or "")
                     ms = int(res.get("elapsed_ms") or 0)
@@ -10005,30 +10252,49 @@ def _run_topbar_pulldown(kind: str) -> int:
                     if v_s.get("attempted"):
                         detail.append(f"voice {v_s.get('score', 0):.2f}")
                     tail = (" · " + ", ".join(detail)) if detail else ""
-                    return dec == "ALLOW", f"{'✓' if dec == 'ALLOW' else '✕'} {svc}: {dec} ({reason}{tail}) [{ms}ms]"
-                _hello_async(_do, f"Verifying {svc} live…")
+                    friendly_svc = _pam_friendly.get(svc, svc)
+                    return dec == "ALLOW", f"{'✓' if dec == 'ALLOW' else '✕'} {friendly_svc}: {dec} ({reason}{tail}) [{ms}ms]"
+                _hello_async(_do, "Running live biometric verification…")
 
             def _toggle_pam(_b):
-                pam_map = hello_state_ref.get("pam_services") or {}
-                all_on = all(pam_map.get(s) for s in ("swaylock", "sudo", "polkit-1"))
+                all_on, _ = _hello_pam_button_state(hello_state_ref)
                 verb = "disable" if all_on else "enable"
                 def _do():
+                    sys_note = ""
+                    if not all_on:
+                        # Automatically install/sync system cold-boot service (`aither-hellod-system.service`)
+                        sproc = subprocess.run(
+                            [_lbin("aither-hello"), "system", "install", "--json"],
+                            capture_output=True,
+                            text=True,
+                            timeout=25.0,
+                        )
+                        try:
+                            sres = json.loads(sproc.stdout)
+                        except Exception:
+                            sres = {}
+                        if sres.get("ok"):
+                            sys_note = " · Cold-Boot Ready"
                     proc = subprocess.run(
-                        [_lbin("aither-hello"), "pam", verb, "--services", "swaylock,sudo,polkit-1", "--json"],
+                        [_lbin("aither-hello"), "pam", verb, "--services", "swaylock,sudo,polkit-1,greetd", "--json"],
                         capture_output=True,
                         text=True,
-                        timeout=15.0,
+                        timeout=20.0,
                     )
                     try:
                         res = json.loads(proc.stdout)
                     except Exception:
-                        res = {"ok": False, "error": proc.stderr.strip() or "pam_error"}
+                        res = {"ok": False, "error": "authorization_cancelled"}
                     if res.get("ok"):
-                        return True, ("✓ Disabled PAM login hooks" if all_on else "✓ PAM login active (swaylock · sudo · polkit-1)")
-                    return False, f"✕ PAM {verb} failed: {res.get('error', 'unknown')}"
-                _hello_async(_do, f"{'Disabling' if all_on else 'Enabling'} PAM login hooks…")
+                        if all_on:
+                            return True, "✓ Disabled biometric login hooks (password login unchanged)"
+                        return True, f"✓ Biometric login active (Lock · Sudo · Polkit · Cold-Boot Login{sys_note})"
+                    return False, f"✕ Could not update biometric login hooks: {res.get('error', 'authorization_required')}"
+                _hello_async(_do, "Disabling biometric login hooks…" if all_on else "Enabling biometric & cold-boot login hooks…")
 
             hello_daemon_btn.connect("clicked", _start_hellod)
+            hello_download_btn.connect("clicked", _download_models)
+            phrase_toggle_btn.connect("clicked", _toggle_require_phrase)
             face_enroll_btn.connect("clicked", lambda *_: _enroll_modality("face"))
             face_clear_btn.connect("clicked", lambda *_: _clear_modality("face"))
             voice_enroll_btn.connect("clicked", lambda *_: _enroll_modality("voice"))

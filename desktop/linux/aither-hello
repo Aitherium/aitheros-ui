@@ -7,15 +7,20 @@ Subcommands:
   aither-hello verify [--service swaylock|sudo|polkit-1|greetd] [--json]
   aither-hello remove face|voice|all [--id ID] [--json]
   aither-hello policy get|set [SERVICE] [MODE] [--json]
+  aither-hello option get|set [KEY] [VALUE] [--json]
+  aither-hello models status|ensure [--models-dir DIR] [--no-download] [--json]
+  aither-hello system install|sync|status [--no-pam] [--no-sync] [--json]
   aither-hello doctor [--json]
-  aither-hello pam status|build|enable|disable [--services swaylock,sudo] [--json]
+  aither-hello pam status|build|enable|disable [--services swaylock,sudo,polkit-1,greetd] [--json]
 """
 from __future__ import annotations
 
 import argparse
 import getpass
+import inspect
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -39,6 +44,429 @@ from awnix_hello_core import (
 
 PAM_MARKER = "# managed-by:aither-hello"
 DEFAULT_PAM_SERVICES = ("swaylock", "sudo", "polkit-1", "greetd")
+_VALID_PAM_SERVICE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _load_optional_module(name: str) -> Any:
+    """Import an optional sibling helper (`awnix_hello_neural`, `awnix_hello_sync`, `awnix_audio_fix`)."""
+    for d in (_HERE, Path.home() / ".local" / "bin"):
+        ds = str(d)
+        if d.is_dir() and ds not in sys.path:
+            sys.path.insert(0, ds)
+    try:
+        return __import__(name)
+    except Exception:
+        return None
+
+
+def _load_neural_module() -> Any:
+    return _load_optional_module("awnix_hello_neural")
+
+
+def _load_sync_module() -> Any:
+    return _load_optional_module("awnix_hello_sync")
+
+
+def _load_audio_fix_module() -> Any:
+    return _load_optional_module("awnix_audio_fix")
+
+
+def _find_bin_dir() -> Path:
+    if (_HERE / "aither-hellod").is_file():
+        return _HERE
+    return Path.home() / ".local" / "bin"
+
+
+def _find_system_unit_source() -> Optional[Path]:
+    candidates = [
+        _HERE / "aither-hellod-system.service",
+        Path.home() / ".local/share/aither-hello/systemd/aither-hellod-system.service",
+        Path.home() / ".local/bin/aither-hellod-system.service",
+        Path.home() / ".local/share/aitheros-ui/repo/desktop/linux/aither-hellod-system.service",
+    ]
+    for c in candidates:
+        if c.is_file():
+            return c
+    return None
+
+
+def _parse_pam_services(raw: str, *, default_all: bool = False) -> List[str]:
+    text = (raw or "").strip()
+    if not text:
+        return list(DEFAULT_PAM_SERVICES) if default_all else ["swaylock"]
+    if text.lower() == "all":
+        return list(DEFAULT_PAM_SERVICES)
+    out: List[str] = []
+    seen: set[str] = set()
+    for part in text.split(","):
+        svc = part.strip()
+        if not svc:
+            continue
+        if not _VALID_PAM_SERVICE_RE.fullmatch(svc) or svc in (".", ".."):
+            raise ValueError(f"invalid PAM service name: {svc!r}")
+        if svc not in seen:
+            out.append(svc)
+            seen.add(svc)
+    return out
+
+
+def _call_with_supported_kwargs(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    """Call `fn` forwarding only keyword arguments accepted by its signature."""
+    try:
+        sig = inspect.signature(fn)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if has_var_kw:
+            return fn(*args, **kwargs)
+        filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
+        return fn(*args, **filtered)
+    except (TypeError, ValueError):
+        return fn(*args)
+
+
+def _options_fallback_path(store_dir: Optional[Path] = None) -> Path:
+    return (store_dir or default_storage_dir()) / "options.json"
+
+
+def _read_fallback_options(user: str, *, store_dir: Optional[Path] = None) -> Dict[str, Any]:
+    defaults: Dict[str, Any] = {"require_phrase": False, "default_phrase": "aither unlock"}
+    p = _options_fallback_path(store_dir)
+    if not p.is_file():
+        return defaults
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(doc, dict):
+            user_opts = doc.get(user) if isinstance(doc.get(user), dict) else doc
+            if isinstance(user_opts, dict):
+                defaults.update({k: v for k, v in user_opts.items() if k in ("require_phrase", "default_phrase")})
+    except Exception:
+        pass
+    return defaults
+
+
+def _write_fallback_option(user: str, key: str, value: Any, *, store_dir: Optional[Path] = None) -> Dict[str, Any]:
+    p = _options_fallback_path(store_dir)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    doc: Dict[str, Any] = {}
+    if p.is_file():
+        try:
+            loaded = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                doc = loaded
+        except Exception:
+            doc = {}
+    user_opts = doc.get(user) if isinstance(doc.get(user), dict) else {}
+    user_opts = {"require_phrase": False, "default_phrase": "aither unlock", **user_opts, key: value}
+    doc[user] = user_opts
+    tmp = p.parent / f".{p.name}.{os.getpid()}.tmp"
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, p)
+    return dict(user_opts)
+
+
+def _coerce_option_value(key: str, raw_value: Any) -> Any:
+    if key == "require_phrase":
+        if isinstance(raw_value, bool):
+            return raw_value
+        s = str(raw_value).strip().lower()
+        if s in ("1", "true", "yes", "on", "enable", "enabled"):
+            return True
+        if s in ("0", "false", "no", "off", "disable", "disabled"):
+            return False
+        raise ValueError(f"invalid boolean for require_phrase: {raw_value!r}")
+    return str(raw_value).strip()
+
+
+def _is_system_daemon_installed(sync_mod: Any, user: str) -> bool:
+    try:
+        st = _call_with_supported_kwargs(sync_mod.system_daemon_status, user=user)
+        if isinstance(st, dict) and any(
+            bool(st.get(k))
+            for k in ("installed", "unit_installed", "active", "enabled", "socket_ready", "daemon_online", "service_active")
+        ):
+            return True
+    except Exception:
+        pass
+    return Path("/etc/systemd/system/aither-hellod-system.service").is_file()
+
+
+def _maybe_sync_system_vault(user: str, *, user_store_dir: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    sync_mod = _load_sync_module()
+    if sync_mod is None or not hasattr(sync_mod, "sync_user_vault_to_system"):
+        return None
+    if not _is_system_daemon_installed(sync_mod, user):
+        return None
+    try:
+        return dict(sync_mod.sync_user_vault_to_system(user, user_store_dir or default_storage_dir()))
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def models_status_action(cli: Optional[DaemonClient] = None, *, models_dir: Optional[Path] = None) -> Dict[str, Any]:
+    neural = _load_neural_module()
+    if neural is not None and hasattr(neural, "model_status"):
+        try:
+            res = dict(_call_with_supported_kwargs(neural.model_status, models_dir=models_dir))
+            res.setdefault("ok", True)
+            res["available"] = True
+            return res
+        except Exception as exc:
+            return {"ok": False, "available": True, "ready": False, "error": str(exc)}
+    if cli is not None and models_dir is None:
+        resp = cli.models_status() if hasattr(cli, "models_status") else cli.request({"op": "models_status"}, timeout_s=2.5)
+        if isinstance(resp, dict) and resp.get("ok"):
+            out = dict(resp)
+            out["available"] = True
+            return out
+    return {
+        "ok": False,
+        "available": False,
+        "ready": False,
+        "face_ready": False,
+        "voice_ready": False,
+        "backend_label": "Fallback (HOG + Spectral)",
+        "error": "awnix_hello_neural_not_installed",
+    }
+
+
+def models_ensure_action(
+    cli: Optional[DaemonClient] = None,
+    *,
+    download: bool = True,
+    models_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    neural = _load_neural_module()
+    if neural is not None and hasattr(neural, "ensure_models"):
+        try:
+            res = dict(_call_with_supported_kwargs(neural.ensure_models, download=download, models_dir=models_dir))
+            res.setdefault("ok", bool(res.get("ready")))
+            res["available"] = True
+            if res.get("ok") and models_dir is None:
+                sync_mod = _load_sync_module()
+                if sync_mod is not None and hasattr(sync_mod, "sync_models_to_system") and _is_system_daemon_installed(sync_mod, getpass.getuser()):
+                    try:
+                        res["system_models_sync"] = dict(sync_mod.sync_models_to_system())
+                    except Exception:
+                        pass
+            return res
+        except Exception as exc:
+            return {"ok": False, "available": True, "ready": False, "error": str(exc)}
+    if cli is not None and models_dir is None:
+        resp = (
+            cli.models_ensure(download=download)
+            if hasattr(cli, "models_ensure")
+            else cli.request({"op": "models_ensure", "download": download}, timeout_s=120.0)
+        )
+        if isinstance(resp, dict) and resp.get("ok"):
+            out = dict(resp)
+            out["available"] = True
+            return out
+    return {
+        "ok": False,
+        "available": False,
+        "ready": False,
+        "error": "awnix_hello_neural_not_installed",
+    }
+
+
+def system_install_action(
+    user: str,
+    *,
+    bin_dir: Optional[Path] = None,
+    unit_src: Optional[Path] = None,
+    user_store_dir: Optional[Path] = None,
+    so_path: str = DEFAULT_PAM_SO_PATH,
+    wire_greetd_pam: bool = True,
+    sync_vault: bool = True,
+    pam_dir: Path = Path("/etc/pam.d"),
+) -> Dict[str, Any]:
+    sync_mod = _load_sync_module()
+    if sync_mod is None or not hasattr(sync_mod, "install_system_daemon"):
+        return {"ok": False, "available": False, "error": "awnix_hello_sync_not_installed"}
+    bdir = bin_dir or _find_bin_dir()
+    usrc = unit_src or _find_system_unit_source()
+    if usrc is None or not usrc.is_file():
+        return {"ok": False, "available": True, "error": "aither-hellod-system.service not found"}
+    try:
+        res = dict(sync_mod.install_system_daemon(bdir, usrc))
+    except Exception as exc:
+        return {"ok": False, "available": True, "error": f"install_system_daemon_failed: {exc}"}
+    res["available"] = True
+    if res.get("ok"):
+        if sync_vault and hasattr(sync_mod, "sync_user_vault_to_system"):
+            try:
+                res["vault_sync"] = dict(sync_mod.sync_user_vault_to_system(user, user_store_dir or default_storage_dir()))
+            except Exception as exc:
+                res["vault_sync"] = {"ok": False, "error": str(exc)}
+        if wire_greetd_pam:
+            res["pam_greetd"] = pam_enable(["greetd"], pam_dir=pam_dir, so_path=so_path)
+    return res
+
+
+def system_sync_action(user: str, *, user_store_dir: Optional[Path] = None) -> Dict[str, Any]:
+    sync_mod = _load_sync_module()
+    if sync_mod is None or not hasattr(sync_mod, "sync_user_vault_to_system"):
+        return {"ok": False, "available": False, "error": "awnix_hello_sync_not_installed"}
+    try:
+        res = dict(sync_mod.sync_user_vault_to_system(user, user_store_dir or default_storage_dir()))
+        res["available"] = True
+        return res
+    except Exception as exc:
+        return {"ok": False, "available": True, "error": str(exc)}
+
+
+def system_status_action(
+    user: str,
+    *,
+    pam_dir: Path = Path("/etc/pam.d"),
+    so_path: str = DEFAULT_PAM_SO_PATH,
+) -> Dict[str, Any]:
+    greetd_pam = pam_status(["greetd"], pam_dir=pam_dir, so_path=so_path)
+    sync_mod = _load_sync_module()
+    if sync_mod is None or not hasattr(sync_mod, "system_daemon_status"):
+        return {
+            "ok": False,
+            "available": False,
+            "installed": False,
+            "active": False,
+            "pam_greetd": greetd_pam,
+            "error": "awnix_hello_sync_not_installed",
+        }
+    try:
+        st = dict(_call_with_supported_kwargs(sync_mod.system_daemon_status, user=user))
+        st.setdefault("ok", True)
+        st["available"] = True
+        st["pam_greetd"] = greetd_pam
+        return st
+    except Exception as exc:
+        return {"ok": False, "available": True, "pam_greetd": greetd_pam, "error": str(exc)}
+
+
+def option_get_action(
+    cli: DaemonClient,
+    user: str,
+    *,
+    store_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    if hasattr(cli, "get_options"):
+        res = cli.get_options(user)
+    else:
+        res = cli.request({"op": "option_get", "user": user}, timeout_s=2.0)
+    if isinstance(res, dict) and res.get("ok") and isinstance(res.get("options"), dict):
+        opts = dict(res["options"])
+        return {"ok": True, "user": user, "options": opts, "require_phrase": bool(opts.get("require_phrase", False))}
+    store = EmbeddingStore(store_dir or default_storage_dir())
+    if hasattr(store, "get_options"):
+        opts = dict(store.get_options(user))
+        return {"ok": True, "user": user, "options": opts, "require_phrase": bool(opts.get("require_phrase", False)), "offline_store": True}
+    opts = _read_fallback_options(user, store_dir=store_dir)
+    return {"ok": True, "user": user, "options": opts, "require_phrase": bool(opts.get("require_phrase", False)), "fallback_store": True}
+
+
+def option_set_action(
+    cli: DaemonClient,
+    user: str,
+    key: str,
+    raw_value: Any,
+    *,
+    store_dir: Optional[Path] = None,
+    explicit_socket: bool = False,
+) -> Dict[str, Any]:
+    try:
+        val = _coerce_option_value(key, raw_value)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    if hasattr(cli, "set_option"):
+        res = cli.set_option(user, key, val)
+    else:
+        res = cli.request({"op": "option_set", "user": user, "key": key, "value": val}, timeout_s=2.5)
+    if not (isinstance(res, dict) and res.get("ok")):
+        store = EmbeddingStore(store_dir or default_storage_dir())
+        if hasattr(store, "set_option"):
+            try:
+                opts = dict(store.set_option(user, key, val))
+                res = {"ok": True, "user": user, "key": key, "value": val, "options": opts, "offline_store": True}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+        else:
+            opts = _write_fallback_option(user, key, val, store_dir=store_dir)
+            res = {"ok": True, "user": user, "key": key, "value": val, "options": opts, "fallback_store": True}
+    else:
+        res = dict(res)
+    if isinstance(res.get("options"), dict):
+        res["require_phrase"] = bool(res["options"].get("require_phrase", False))
+    elif key == "require_phrase":
+        res["require_phrase"] = bool(val)
+    if not explicit_socket:
+        sys_sync = _maybe_sync_system_vault(user, user_store_dir=store_dir)
+        if sys_sync is not None:
+            res["system_sync"] = sys_sync
+    return res
+
+
+def enroll_action(
+    cli: DaemonClient,
+    user: str,
+    modality: str,
+    *,
+    label: str = "",
+    phrase: str = "aither unlock",
+    timeout_ms: int = 6000,
+    explicit_socket: bool = False,
+    user_store_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Enroll face or voice, triggering unified voice sync & system vault sync when available."""
+    if modality == "voice" and not explicit_socket:
+        sync_mod = _load_sync_module()
+        audio_fix = _load_audio_fix_module()
+        if (
+            sync_mod is not None
+            and hasattr(sync_mod, "sync_voice_enrollment")
+            and audio_fix is not None
+            and hasattr(audio_fix, "capture_pcm_bytes")
+        ):
+            _, muted = audio_fix.wpctl_get_volume("@DEFAULT_AUDIO_SOURCE@") if hasattr(audio_fix, "wpctl_get_volume") else (100, False)
+            if muted:
+                return {"ok": False, "error": "mic_muted"}
+            dur_s = min(4.0, max(2.5, float(timeout_ms) / 1000.0 * 0.55))
+            raw_pcm, cap_err = audio_fix.capture_pcm_bytes("@DEFAULT_AUDIO_SOURCE@", duration_s=dur_s, rate=16000, channels=1)
+            if not cap_err and len(raw_pcm) >= 6400:
+                try:
+                    sync_res = dict(
+                        _call_with_supported_kwargs(
+                            sync_mod.sync_voice_enrollment,
+                            raw_pcm,
+                            user,
+                            phrase=phrase,
+                            label=label,
+                            hello_store_dir=user_store_dir or default_storage_dir(),
+                        )
+                    )
+                    if sync_res.get("ok"):
+                        sync_res.setdefault("modality", "voice")
+                        if "template" not in sync_res and isinstance(sync_res.get("hello_template"), dict):
+                            sync_res["template"] = sync_res["hello_template"]
+                        sync_res["unified_voice_sync"] = bool(sync_res.get("unified", True))
+                        if "system_sync" not in sync_res:
+                            sys_sync = _maybe_sync_system_vault(user, user_store_dir=user_store_dir)
+                            if sys_sync is not None:
+                                sync_res["system_sync"] = sys_sync
+                        return sync_res
+                    if sync_res.get("error") in ("no_speech_detected", "mic_muted", "silent_audio"):
+                        return sync_res
+                except Exception:
+                    pass
+
+    res = dict(cli.enroll(user, modality, label=label, phrase=phrase, timeout_ms=timeout_ms))
+    if res.get("ok") and not explicit_socket:
+        sys_sync = _maybe_sync_system_vault(user, user_store_dir=user_store_dir)
+        if sys_sync is not None:
+            res["system_sync"] = sys_sync
+    return res
 
 
 def _find_pam_source() -> Optional[Path]:
@@ -289,23 +717,106 @@ def main(argv: list[str] | None = None) -> int:
     p_pset.add_argument("mode", choices=sorted(VALID_POLICIES))
     p_pset.add_argument("--json", action="store_true")
 
-    p_doc = sub.add_parser("doctor", help="Check daemon, camera, PipeWire mic, and PAM readiness")
+    p_opt = sub.add_parser("option", help="Inspect or change biometric options (e.g. require_phrase)")
+    opt_sub = p_opt.add_subparsers(dest="opt_cmd", required=True)
+    p_oget = opt_sub.add_parser("get")
+    p_oget.add_argument("--json", action="store_true")
+    p_oset = opt_sub.add_parser("set")
+    p_oset.add_argument("key", choices=["require_phrase", "default_phrase"])
+    p_oset.add_argument("value")
+    p_oset.add_argument("--json", action="store_true")
+
+    p_mod = sub.add_parser("models", help="Inspect or download local ONNX neural biometric models")
+    p_mod.add_argument("models_cmd", choices=["status", "ensure"])
+    p_mod.add_argument("--models-dir", default="", help="Override ONNX models directory")
+    p_mod.add_argument("--no-download", action="store_true", help="Check/verify without downloading")
+    p_mod.add_argument("--json", action="store_true")
+
+    p_sys = sub.add_parser("system", help="Install, sync, or inspect cold-boot greetd system daemon")
+    p_sys.add_argument("system_cmd", choices=["install", "sync", "status"])
+    p_sys.add_argument("--so-path", default=DEFAULT_PAM_SO_PATH)
+    p_sys.add_argument("--no-pam", action="store_true", help="Skip wiring /etc/pam.d/greetd during install")
+    p_sys.add_argument("--no-sync", action="store_true", help="Skip syncing user vault during install")
+    p_sys.add_argument("--json", action="store_true")
+
+    p_doc = sub.add_parser("doctor", help="Check daemon, camera, PipeWire mic, models, and PAM readiness")
     p_doc.add_argument("--json", action="store_true")
 
     p_pam = sub.add_parser("pam", help="Build, inspect, enable, or disable pam_aither_hello.so")
     p_pam.add_argument("pam_cmd", choices=["status", "build", "enable", "disable"])
-    p_pam.add_argument("--services", default="swaylock", help="Comma-separated PAM service names (e.g. swaylock,sudo,polkit-1)")
+    p_pam.add_argument(
+        "--services",
+        default="",
+        help="Comma-separated PAM service names (e.g. swaylock,sudo,polkit-1,greetd or 'all')",
+    )
     p_pam.add_argument("--so-path", default=DEFAULT_PAM_SO_PATH)
     p_pam.add_argument("--json", action="store_true")
 
     args = parser.parse_args(argv)
+    explicit_socket = bool(args.socket)
     sock = resolve_client_socket(args.socket or None, user=args.user)
     cli = DaemonClient(sock)
 
+    if args.cmd == "models":
+        mdir = Path(args.models_dir).expanduser() if args.models_dir else None
+        if args.models_cmd == "status":
+            res = models_status_action(cli, models_dir=mdir)
+        else:
+            res = models_ensure_action(cli, download=not args.no_download, models_dir=mdir)
+        if args.json:
+            _print_json(res)
+        else:
+            lbl = res.get("backend_label") or ("ONNX Neural" if res.get("ready") else "Fallback")
+            print(f"Aither Hello Models: {lbl} ({'READY' if res.get('ready') else 'NOT READY'})")
+            if res.get("missing"):
+                print(f"  Missing: {', '.join(res['missing'])}")
+            if res.get("error"):
+                print(f"  Error  : {res['error']}")
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "system":
+        if args.system_cmd == "install":
+            res = system_install_action(
+                args.user,
+                so_path=args.so_path,
+                wire_greetd_pam=not args.no_pam,
+                sync_vault=not args.no_sync,
+            )
+        elif args.system_cmd == "sync":
+            res = system_sync_action(args.user)
+        else:
+            res = system_status_action(args.user, so_path=args.so_path)
+        if args.json:
+            _print_json(res)
+        else:
+            print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "option":
+        if args.opt_cmd == "get":
+            res = option_get_action(cli, args.user)
+        else:
+            res = option_set_action(cli, args.user, args.key, args.value, explicit_socket=explicit_socket)
+        if args.json:
+            _print_json(res)
+        else:
+            if res.get("ok"):
+                opts = res.get("options") or {}
+                for k, v in sorted(opts.items()):
+                    print(f"  {k:16s} -> {v}")
+            else:
+                print(f"✗ Option error: {res.get('error', 'unknown')}")
+        return 0 if res.get("ok") else 1
+
     if args.cmd == "pam":
-        svcs = [s.strip() for s in args.services.split(",") if s.strip()]
+        try:
+            svcs = _parse_pam_services(args.services, default_all=(args.pam_cmd == "status"))
+        except ValueError as exc:
+            res = {"ok": False, "error": str(exc)}
+            _print_json(res)
+            return 1
         if args.pam_cmd == "status":
-            res = pam_status(DEFAULT_PAM_SERVICES if args.services == "swaylock" else svcs, so_path=args.so_path)
+            res = pam_status(svcs, so_path=args.so_path)
         elif args.pam_cmd == "build":
             res = pam_build(args.so_path)
         elif args.pam_cmd == "enable":
@@ -338,14 +849,42 @@ def main(argv: list[str] | None = None) -> int:
         else:
             res["daemon_online"] = True
             res["pam"] = pam_status()
+        if res.get("ok"):
+            if "neural" not in res:
+                nst = models_status_action(None)
+                if nst.get("available"):
+                    res["neural"] = nst
+            if "require_phrase" not in res:
+                opt_st = option_get_action(cli, args.user)
+                res["require_phrase"] = bool(opt_st.get("require_phrase", False))
+                res.setdefault("options", opt_st.get("options") or {})
+            sys_st = system_status_action(args.user)
+            if sys_st.get("available"):
+                res["system_daemon"] = sys_st
+            sync_mod = _load_sync_module()
+            if sync_mod is not None and hasattr(sync_mod, "import_existing_fairy_profile_status"):
+                try:
+                    res["voice_unified"] = _call_with_supported_kwargs(
+                        sync_mod.import_existing_fairy_profile_status,
+                        user=args.user,
+                    )
+                except Exception:
+                    pass
         if args.json:
             _print_json(res)
         else:
             print(f"Aither Hello ({args.user}) — daemon: {'LIVE' if res.get('daemon_online') else 'OFFLINE'}")
             print(f"  Face templates : {res.get('face_count', 0)}")
             print(f"  Voice templates: {res.get('voice_count', 0)}")
+            nst = res.get("neural") if isinstance(res.get("neural"), dict) else {}
+            if nst:
+                print(f"  Backend        : {nst.get('backend_label', 'Fallback')}")
             pols = res.get("policies") or DEFAULT_POLICIES
-            print(f"  swaylock={pols.get('swaylock')} · sudo={pols.get('sudo')} · polkit-1={pols.get('polkit-1')}")
+            print(
+                f"  swaylock={pols.get('swaylock')} · sudo={pols.get('sudo')} "
+                f"· polkit-1={pols.get('polkit-1')} · greetd={pols.get('greetd')}"
+            )
+            print(f"  Passphrase req : {'ON' if res.get('require_phrase') else 'OFF'}")
         return 0 if res.get("ok") else 1
 
     if args.cmd == "doctor":
@@ -357,6 +896,9 @@ def main(argv: list[str] | None = None) -> int:
         else:
             res["daemon_online"] = True
             res["pam"] = pam_status()
+        if "neural" not in res:
+            res["neural"] = models_status_action(None)
+        res["system_daemon"] = system_status_action(args.user)
         if args.json:
             _print_json(res)
         else:
@@ -364,12 +906,22 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res.get("ok") else 1
 
     if args.cmd == "enroll":
-        res = cli.enroll(args.user, args.modality, label=args.label, phrase=args.phrase, timeout_ms=args.timeout_ms)
+        res = enroll_action(
+            cli,
+            args.user,
+            args.modality,
+            label=args.label,
+            phrase=args.phrase,
+            timeout_ms=args.timeout_ms,
+            explicit_socket=explicit_socket,
+        )
         if args.json:
             _print_json(res)
         else:
             if res.get("ok"):
-                print(f"✓ Enrolled {args.modality} template ({res.get('template', {}).get('id', 'ok')})")
+                tmpl_id = (res.get("template") or {}).get("id", "ok")
+                extra = " (unified voice + system synced)" if res.get("unified_voice_sync") else ""
+                print(f"✓ Enrolled {args.modality} template ({tmpl_id}){extra}")
             else:
                 print(f"✗ Enrollment failed: {res.get('error', 'unknown')}")
         return 0 if res.get("ok") else 1
@@ -388,6 +940,25 @@ def main(argv: list[str] | None = None) -> int:
             store = EmbeddingStore(default_storage_dir())
             removed = store.remove_templates(args.user, args.modality, args.id)
             res = {"ok": True, "user": args.user, "modality": args.modality, "removed": removed, "offline_store": True}
+        if res.get("ok") and not explicit_socket:
+            if args.modality in ("voice", "all") and not args.id:
+                sync_mod = _load_sync_module()
+                if sync_mod is not None and hasattr(sync_mod, "reset_voice_profiles"):
+                    try:
+                        res["fairy_voice_reset"] = dict(
+                            _call_with_supported_kwargs(
+                                sync_mod.reset_voice_profiles,
+                                user=args.user,
+                                reset_fairy=True,
+                                reset_hello=False,
+                                sync_system=False,
+                            )
+                        )
+                    except Exception:
+                        pass
+            sys_sync = _maybe_sync_system_vault(args.user)
+            if sys_sync is not None:
+                res["system_sync"] = sys_sync
         if args.json:
             _print_json(res)
         else:
@@ -409,6 +980,10 @@ def main(argv: list[str] | None = None) -> int:
         if not res.get("ok"):
             pols = EmbeddingStore(default_storage_dir()).set_policy(args.user, args.service, args.mode)
             res = {"ok": True, "user": args.user, "service": args.service, "policy": args.mode, "policies": pols, "offline_store": True}
+        if res.get("ok") and not explicit_socket:
+            sys_sync = _maybe_sync_system_vault(args.user)
+            if sys_sync is not None:
+                res["system_sync"] = sys_sync
         if args.json:
             _print_json(res)
         else:

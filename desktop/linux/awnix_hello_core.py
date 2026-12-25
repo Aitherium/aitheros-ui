@@ -43,7 +43,16 @@ try:
 except Exception:
     _audio_fix = None
 
+try:
+    import awnix_hello_neural as _neural
+except Exception:
+    _neural = None
+
 PROTOCOL_VERSION = 1
+
+DEFAULT_OPTIONS: Dict[str, Any] = {
+    "require_phrase": False,
+}
 
 DEFAULT_POLICIES: Dict[str, str] = {
     "swaylock": "face_or_voice",
@@ -133,6 +142,8 @@ class AitherHelloConfig:
     storage_dir: str = ""
     face_threshold: float = 0.78
     voice_threshold: float = 0.78
+    neural_face_threshold: float = 0.42
+    neural_voice_threshold: float = 0.52
     liveness_threshold: float = 0.55
     max_failures: int = 5
     lockout_seconds: float = 60.0
@@ -143,12 +154,39 @@ class AitherHelloConfig:
     audio_target: str = "@DEFAULT_AUDIO_SOURCE@"
     stt_url: str = STT_LOCAL_URL
     allow_system_mode_socket: bool = False
+    models_dir: str = ""
 
     def __post_init__(self) -> None:
         if not self.socket_path:
             self.socket_path = default_user_socket_path()
         if not self.storage_dir:
             self.storage_dir = str(default_storage_dir())
+
+
+def _neural_status(models_dir: Optional[Path] = None) -> Dict[str, Any]:
+    if _neural is not None:
+        try:
+            return _neural.model_status(models_dir)
+        except Exception:
+            pass
+    return {
+        "ok": True,
+        "ready": False,
+        "face_ready": False,
+        "voice_ready": False,
+        "runtime_available": False,
+        "runtime_mode": "unavailable",
+        "runtime_python": "",
+        "onnxruntime_version": "",
+        "device": "cpu",
+        "models_dir": str(models_dir) if models_dir else str(Path.home() / ".local/share/aither-hello/models"),
+        "face_backend": "hog_fallback",
+        "voice_backend": "spectral_fallback",
+        "backend_label": "Fallback (HOG + Spectral)",
+        "models": {},
+        "missing": ["face_detector", "face_recognizer", "speaker_verifier"],
+        "total_size_mb": 0.0,
+    }
 
 
 class StoreIntegrityError(RuntimeError):
@@ -243,6 +281,7 @@ class EmbeddingStore:
                 "face": [],
                 "voice": [],
                 "policies": dict(DEFAULT_POLICIES),
+                "options": dict(DEFAULT_OPTIONS),
             },
         )
         entry.setdefault("face", [])
@@ -250,6 +289,9 @@ class EmbeddingStore:
         pols = entry.setdefault("policies", {})
         for svc, default_pol in DEFAULT_POLICIES.items():
             pols.setdefault(svc, default_pol)
+        opts = entry.setdefault("options", {})
+        for opt_k, opt_v in DEFAULT_OPTIONS.items():
+            opts.setdefault(opt_k, opt_v)
         return entry
 
     def add_template(
@@ -343,6 +385,43 @@ class EmbeddingStore:
             self.save(payload)
             return dict(entry["policies"])
 
+    def get_options(self, user: str) -> Dict[str, Any]:
+        with self._lock:
+            payload = self.load()
+            merged = dict(DEFAULT_OPTIONS)
+            entry = payload.get("users", {}).get(user)
+            if isinstance(entry, dict) and isinstance(entry.get("options"), dict):
+                for k, v in entry["options"].items():
+                    if k == "require_phrase":
+                        merged["require_phrase"] = bool(v)
+                    elif k == "default_phrase" and isinstance(v, str):
+                        merged["default_phrase"] = v
+            return merged
+
+    def get_option(self, user: str, key: str, default: Any = None) -> Any:
+        opts = self.get_options(user)
+        return opts.get(key, default)
+
+    def set_option(self, user: str, key: str, value: Any) -> Dict[str, Any]:
+        k = (key or "").strip()
+        if k == "require_phrase":
+            if isinstance(value, bool):
+                coerced: Any = value
+            elif isinstance(value, (int, float)):
+                coerced = bool(value)
+            else:
+                coerced = str(value).strip().lower() in ("1", "true", "yes", "on")
+        elif k == "default_phrase":
+            coerced = str(value or "").strip()[:80]
+        else:
+            raise ValueError(f"unsupported option '{k}'; expected 'require_phrase' or 'default_phrase'")
+        with self._lock:
+            payload = self.load()
+            entry = self._user_entry(payload, user)
+            entry["options"][k] = coerced
+            self.save(payload)
+            return self.get_options(user)
+
     def user_summary(self, user: str) -> Dict[str, Any]:
         with self._lock:
             payload = self.load()
@@ -357,6 +436,7 @@ class EmbeddingStore:
                 for x in (entry.get("voice") or [])
                 if isinstance(x, dict)
             ]
+            opts = self.get_options(user)
             return {
                 "user": user,
                 "face_count": len(faces),
@@ -365,6 +445,8 @@ class EmbeddingStore:
                 "face_templates": faces,
                 "voice_templates": voices,
                 "policies": self.get_policies(user),
+                "options": opts,
+                "require_phrase": bool(opts.get("require_phrase", False)),
             }
 
 
@@ -377,6 +459,9 @@ class FaceSample:
     sharpness: float = 0.0
     motion: float = 0.0
     error: str = ""
+    backend: str = "hog_fallback"
+    face_bbox: Optional[List[float]] = None
+    latency_ms: float = 0.0
 
 
 @dataclasses.dataclass
@@ -387,6 +472,8 @@ class VoiceSample:
     transcript: str = ""
     muted: bool = False
     error: str = ""
+    backend: str = "spectral_fallback"
+    latency_ms: float = 0.0
 
 
 def discover_v4l2_cameras() -> List[Dict[str, Any]]:
@@ -499,15 +586,43 @@ def extract_face_embedding_and_liveness(
     *,
     is_ir: bool = False,
     device: str = "",
+    use_neural: bool = True,
+    models_dir: Optional[Path] = None,
 ) -> FaceSample:
-    """Compute a 128-dim local multi-scale gradient + contrast embedding & anti-spoof liveness score."""
+    """Compute a 128-dim face embedding & anti-spoof liveness score (ONNX SFace with HOG fallback)."""
     if not jpeg_frames:
         return FaceSample(embedding=[], liveness=0.0, is_ir=is_ir, device=device, error="no_frames")
+
+    if use_neural and _neural is not None:
+        try:
+            nres = _neural.extract_neural_face(
+                jpeg_frames,
+                is_ir=is_ir,
+                device=device,
+                models_dir=models_dir,
+            )
+        except Exception:
+            nres = None
+        if nres is not None:
+            return FaceSample(
+                embedding=list(nres.get("embedding") or []),
+                liveness=float(nres.get("liveness") or 0.0),
+                is_ir=is_ir,
+                device=device,
+                sharpness=float(nres.get("sharpness") or 0.0),
+                motion=float(nres.get("motion") or 0.0),
+                error=str(nres.get("error") or ""),
+                backend=str(nres.get("backend") or "onnx_sface"),
+                face_bbox=nres.get("face_bbox"),
+                latency_ms=float(nres.get("latency_ms") or 0.0),
+            )
+
+    t0 = time.perf_counter()
     try:
         import numpy as np
         from PIL import Image
     except ImportError as exc:
-        return FaceSample(embedding=[], liveness=0.0, is_ir=is_ir, device=device, error=f"missing_dep:{exc}")
+        return FaceSample(embedding=[], liveness=0.0, is_ir=is_ir, device=device, error=f"missing_dep:{exc}", backend="hog_fallback")
 
     decoded: List[Any] = []
     full_stds: List[float] = []
@@ -601,15 +716,24 @@ def extract_face_embedding_and_liveness(
         device=device,
         sharpness=round(sharpness, 6),
         motion=round(motion, 6),
+        backend="hog_fallback",
+        latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
     )
 
 
 class V4L2VisionBackend:
     """Live V4L2 camera capture backend with seamless `awxr :9455` frame sharing (zero disk writes)."""
 
-    def __init__(self, preferred_device: str = "", awxr_url: str = "http://127.0.0.1:9455") -> None:
+    def __init__(
+        self,
+        preferred_device: str = "",
+        awxr_url: str = "http://127.0.0.1:9455",
+        *,
+        models_dir: Optional[Path] = None,
+    ) -> None:
         self.preferred_device = preferred_device
         self.awxr_url = awxr_url
+        self.models_dir = models_dir
 
     def capture(self, timeout_s: float = 3.5) -> FaceSample:
         cams = discover_v4l2_cameras()
@@ -626,7 +750,12 @@ class V4L2VisionBackend:
             awxr_frames, _ = fetch_awxr_preview_frames(count=3, spacing_s=0.11, timeout_s=min(2.0, timeout_s), base_url=self.awxr_url)
             if awxr_frames:
                 dev_label = f"awxr:{chosen['device']}" if chosen else "awxr:/dev/video0"
-                return extract_face_embedding_and_liveness(awxr_frames, is_ir=bool(chosen and chosen.get("is_ir")), device=dev_label)
+                return extract_face_embedding_and_liveness(
+                    awxr_frames,
+                    is_ir=bool(chosen and chosen.get("is_ir")),
+                    device=dev_label,
+                    models_dir=self.models_dir,
+                )
 
         if chosen is None:
             return FaceSample(embedding=[], liveness=0.0, error="no_camera_found")
@@ -665,7 +794,7 @@ class V4L2VisionBackend:
                 err = proc.stderr.decode("utf-8", errors="replace").strip()[:160]
                 return FaceSample(embedding=[], liveness=0.0, is_ir=chosen["is_ir"], device=dev, error=err or "capture_failed")
             frames = _split_mjpeg_frames(proc.stdout)
-            return extract_face_embedding_and_liveness(frames, is_ir=chosen["is_ir"], device=dev)
+            return extract_face_embedding_and_liveness(frames, is_ir=chosen["is_ir"], device=dev, models_dir=self.models_dir)
         except subprocess.TimeoutExpired:
             return FaceSample(embedding=[], liveness=0.0, is_ir=chosen["is_ir"], device=dev, error="camera_timeout")
         except OSError as exc:
@@ -683,8 +812,12 @@ class MockVisionBackend:
 
 
 class VisionEngine:
-    def __init__(self, *, backend: Any = None, preferred_device: str = "") -> None:
-        self.backend = backend if backend is not None else V4L2VisionBackend(preferred_device=preferred_device)
+    def __init__(self, *, backend: Any = None, preferred_device: str = "", models_dir: Optional[Path] = None) -> None:
+        self.backend = (
+            backend
+            if backend is not None
+            else V4L2VisionBackend(preferred_device=preferred_device, models_dir=models_dir)
+        )
 
     def capture(self, timeout_s: float = 3.5) -> FaceSample:
         return self.backend.capture(timeout_s)
@@ -839,12 +972,77 @@ def phrase_matches(expected: str, transcript: str) -> bool:
 
 
 class PipeWireVoiceBackend:
-    """Live PipeWire 16kHz mono voiceprint capture backend (RAM-only, respects mute state)."""
+    """Live PipeWire 16kHz mono voiceprint capture backend (RAM-only, ONNX WeSpeaker + spectral fallback)."""
 
-    def __init__(self, audio_target: str = "@DEFAULT_AUDIO_SOURCE@", stt_url: str = STT_LOCAL_URL, use_stt: bool = True) -> None:
+    def __init__(
+        self,
+        audio_target: str = "@DEFAULT_AUDIO_SOURCE@",
+        stt_url: str = STT_LOCAL_URL,
+        use_stt: bool = True,
+        *,
+        models_dir: Optional[Path] = None,
+    ) -> None:
         self.audio_target = audio_target
         self.stt_url = stt_url
         self.use_stt = use_stt
+        self.models_dir = models_dir
+
+    def _extract_from_pcm(self, raw: bytes, sample_rate: int = 16000) -> VoiceSample:
+        nres: Optional[Dict[str, Any]] = None
+        if _neural is not None:
+            try:
+                nres = _neural.extract_neural_voice(raw, sample_rate=sample_rate, models_dir=self.models_dir)
+            except Exception:
+                nres = None
+        if nres is not None:
+            has_speech = bool(nres.get("has_speech"))
+            rms = float(nres.get("rms") or 0.0)
+            emb = list(nres.get("embedding") or [])
+            backend = str(nres.get("backend") or "onnx_wespeaker")
+            latency_ms = float(nres.get("latency_ms") or 0.0)
+            nerr = str(nres.get("error") or "")
+            transcript = _transcribe_local_stt(raw, stt_url=self.stt_url, timeout_s=1.8) if (self.use_stt and has_speech) else ""
+            if not emb or not has_speech:
+                return VoiceSample(
+                    embedding=[],
+                    has_speech=False,
+                    rms=rms,
+                    transcript=transcript,
+                    error=nerr or "no_speech_detected",
+                    backend=backend,
+                    latency_ms=latency_ms,
+                )
+            return VoiceSample(
+                embedding=emb,
+                has_speech=True,
+                rms=rms,
+                transcript=transcript,
+                backend=backend,
+                latency_ms=latency_ms,
+            )
+
+        t0 = time.perf_counter()
+        emb, has_speech, rms = extract_voice_embedding(raw, sample_rate=sample_rate)
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        transcript = _transcribe_local_stt(raw, stt_url=self.stt_url, timeout_s=1.8) if (self.use_stt and has_speech) else ""
+        if emb is None or not has_speech:
+            return VoiceSample(
+                embedding=[],
+                has_speech=False,
+                rms=rms,
+                transcript=transcript,
+                error="no_speech_detected",
+                backend="spectral_fallback",
+                latency_ms=latency_ms,
+            )
+        return VoiceSample(
+            embedding=emb,
+            has_speech=True,
+            rms=rms,
+            transcript=transcript,
+            backend="spectral_fallback",
+            latency_ms=latency_ms,
+        )
 
     def capture(self, timeout_s: float = 3.0) -> VoiceSample:
         if _audio_fix is not None:
@@ -857,11 +1055,7 @@ class PipeWireVoiceBackend:
             raw, err = b"", "audio_fix_unavailable"
         if err or not raw:
             return VoiceSample(embedding=[], has_speech=False, rms=0.0, error=err or "empty_audio")
-        emb, has_speech, rms = extract_voice_embedding(raw, sample_rate=16000)
-        transcript = _transcribe_local_stt(raw, stt_url=self.stt_url, timeout_s=1.8) if (self.use_stt and has_speech) else ""
-        if emb is None or not has_speech:
-            return VoiceSample(embedding=[], has_speech=False, rms=rms, transcript=transcript, error="no_speech_detected")
-        return VoiceSample(embedding=emb, has_speech=True, rms=rms, transcript=transcript)
+        return self._extract_from_pcm(raw, sample_rate=16000)
 
 
 class MockVoiceBackend:
@@ -875,8 +1069,19 @@ class MockVoiceBackend:
 
 
 class VoiceEngine:
-    def __init__(self, *, backend: Any = None, audio_target: str = "@DEFAULT_AUDIO_SOURCE@", stt_url: str = STT_LOCAL_URL) -> None:
-        self.backend = backend if backend is not None else PipeWireVoiceBackend(audio_target=audio_target, stt_url=stt_url)
+    def __init__(
+        self,
+        *,
+        backend: Any = None,
+        audio_target: str = "@DEFAULT_AUDIO_SOURCE@",
+        stt_url: str = STT_LOCAL_URL,
+        models_dir: Optional[Path] = None,
+    ) -> None:
+        self.backend = (
+            backend
+            if backend is not None
+            else PipeWireVoiceBackend(audio_target=audio_target, stt_url=stt_url, models_dir=models_dir)
+        )
 
     def capture(self, timeout_s: float = 3.0) -> VoiceSample:
         return self.backend.capture(timeout_s)
@@ -935,6 +1140,25 @@ class FusionEngine:
         self.voice = voice
         self.lockout = lockout or LockoutTracker(cfg.max_failures, cfg.lockout_seconds)
 
+    @staticmethod
+    def _select_compatible_templates(
+        templates: Sequence[Dict[str, Any]],
+        sample_backend: str,
+        sample_dim: int,
+    ) -> List[Dict[str, Any]]:
+        same_dim = [t for t in templates if len(t.get("embedding") or ()) == sample_dim]
+        if not same_dim:
+            return []
+        exact = [t for t in same_dim if (t.get("meta") or {}).get("backend") == sample_backend]
+        if exact:
+            return exact
+        # Allow untagged templates (legacy or test mocks), never mix explicitly different backends
+        return [
+            t
+            for t in same_dim
+            if not (t.get("meta") or {}).get("backend") or (t.get("meta") or {}).get("backend") == sample_backend
+        ]
+
     def _eval_face(self, templates: Sequence[Dict[str, Any]], timeout_s: float) -> Dict[str, Any]:
         if not templates:
             return {"attempted": False, "enrolled": False, "passed": False, "score": 0.0, "liveness": 0.0, "reason": "not_enrolled"}
@@ -947,29 +1171,57 @@ class FusionEngine:
                 "score": 0.0,
                 "liveness": float(sample.liveness),
                 "is_ir": bool(sample.is_ir),
+                "backend": sample.backend,
+                "latency_ms": round(float(sample.latency_ms), 2),
                 "reason": sample.error or "capture_empty",
             }
-        best_sim = max(cosine_similarity(sample.embedding, t["embedding"]) for t in templates)
+        compat = self._select_compatible_templates(templates, sample.backend, len(sample.embedding))
+        if not compat:
+            return {
+                "attempted": True,
+                "enrolled": True,
+                "passed": False,
+                "score": 0.0,
+                "liveness": round(float(sample.liveness), 4),
+                "is_ir": bool(sample.is_ir),
+                "backend": sample.backend,
+                "latency_ms": round(float(sample.latency_ms), 2),
+                "reason": f"template_backend_mismatch:{sample.backend}",
+            }
+        best_sim = max(cosine_similarity(sample.embedding, t["embedding"]) for t in compat)
+        thresh = self.cfg.neural_face_threshold if sample.backend.startswith("onnx_") else self.cfg.face_threshold
         liveness_ok = float(sample.liveness) >= self.cfg.liveness_threshold
-        score_ok = best_sim >= self.cfg.face_threshold
+        score_ok = best_sim >= thresh
         passed = bool(liveness_ok and score_ok)
         reason = "ok" if passed else ("liveness_spoof_rejected" if not liveness_ok else "face_mismatch")
-        return {
+        res: Dict[str, Any] = {
             "attempted": True,
             "enrolled": True,
             "passed": passed,
             "score": round(best_sim, 4),
+            "threshold": thresh,
             "liveness": round(float(sample.liveness), 4),
             "is_ir": bool(sample.is_ir),
+            "backend": sample.backend,
+            "latency_ms": round(float(sample.latency_ms), 2),
             "reason": reason,
         }
+        if sample.face_bbox is not None:
+            res["face_bbox"] = sample.face_bbox
+        return res
 
-    def _eval_voice(self, templates: Sequence[Dict[str, Any]], timeout_s: float) -> Dict[str, Any]:
+    def _eval_voice(
+        self,
+        templates: Sequence[Dict[str, Any]],
+        timeout_s: float,
+        *,
+        require_phrase: Optional[bool] = None,
+    ) -> Dict[str, Any]:
         if not templates:
             return {"attempted": False, "enrolled": False, "passed": False, "score": 0.0, "reason": "not_enrolled"}
         sample = self.voice.capture(timeout_s)
         if sample.muted:
-            return {"attempted": True, "enrolled": True, "passed": False, "score": 0.0, "reason": "mic_muted"}
+            return {"attempted": True, "enrolled": True, "passed": False, "score": 0.0, "backend": sample.backend, "reason": "mic_muted"}
         if sample.error or not sample.embedding or not sample.has_speech:
             return {
                 "attempted": True,
@@ -977,20 +1229,36 @@ class FusionEngine:
                 "passed": False,
                 "score": 0.0,
                 "rms": float(sample.rms),
+                "backend": sample.backend,
+                "latency_ms": round(float(sample.latency_ms), 2),
                 "reason": sample.error or "no_speech",
+            }
+        compat = self._select_compatible_templates(templates, sample.backend, len(sample.embedding))
+        if not compat:
+            return {
+                "attempted": True,
+                "enrolled": True,
+                "passed": False,
+                "score": 0.0,
+                "rms": round(float(sample.rms), 5),
+                "backend": sample.backend,
+                "latency_ms": round(float(sample.latency_ms), 2),
+                "reason": f"template_backend_mismatch:{sample.backend}",
             }
         best_sim = -1.0
         best_tmpl: Optional[Dict[str, Any]] = None
-        for t in templates:
+        for t in compat:
             sim = cosine_similarity(sample.embedding, t["embedding"])
             if sim > best_sim:
                 best_sim = sim
                 best_tmpl = t
         expected_phrase = str((best_tmpl or {}).get("meta", {}).get("phrase") or "")
+        req_phrase = bool(self.cfg.require_phrase) if require_phrase is None else bool(require_phrase)
         phrase_ok = True
-        if self.cfg.require_phrase and expected_phrase:
+        if req_phrase and expected_phrase:
             phrase_ok = phrase_matches(expected_phrase, sample.transcript)
-        score_ok = best_sim >= self.cfg.voice_threshold
+        thresh = self.cfg.neural_voice_threshold if sample.backend.startswith("onnx_") else self.cfg.voice_threshold
+        score_ok = best_sim >= thresh
         passed = bool(score_ok and phrase_ok)
         reason = "ok" if passed else ("phrase_mismatch" if not phrase_ok else "voice_mismatch")
         return {
@@ -998,9 +1266,13 @@ class FusionEngine:
             "enrolled": True,
             "passed": passed,
             "score": round(best_sim, 4),
+            "threshold": thresh,
             "rms": round(float(sample.rms), 5),
             "transcript": sample.transcript,
             "phrase_ok": phrase_ok,
+            "require_phrase": req_phrase,
+            "backend": sample.backend,
+            "latency_ms": round(float(sample.latency_ms), 2),
             "reason": reason,
         }
 
@@ -1011,6 +1283,7 @@ class FusionEngine:
             policy = self.store.get_policy(user, service)
             face_tmpls = self.store.get_templates(user, "face")
             voice_tmpls = self.store.get_templates(user, "voice")
+            user_require_phrase = bool(self.cfg.require_phrase or self.store.get_option(user, "require_phrase", False))
         except StoreIntegrityError as exc:
             return {
                 "ok": False,
@@ -1065,7 +1338,7 @@ class FusionEngine:
             allowed = face_res["passed"]
             reason = "face_ok" if allowed else str(face_res.get("reason") or "face_failed")
         elif policy == "voice_only":
-            voice_res = self._eval_voice(voice_tmpls, timeout_s)
+            voice_res = self._eval_voice(voice_tmpls, timeout_s, require_phrase=user_require_phrase)
             allowed = voice_res["passed"]
             reason = "voice_ok" if allowed else str(voice_res.get("reason") or "voice_failed")
         elif policy == "face_or_voice":
@@ -1076,7 +1349,7 @@ class FusionEngine:
                     reason = "face_ok"
             if not allowed and voice_tmpls:
                 rem = max(1.0, timeout_s - (time.monotonic() - t0))
-                voice_res = self._eval_voice(voice_tmpls, rem)
+                voice_res = self._eval_voice(voice_tmpls, rem, require_phrase=user_require_phrase)
                 if voice_res["passed"]:
                     allowed = True
                     reason = "voice_ok"
@@ -1089,7 +1362,7 @@ class FusionEngine:
                 reason = f"face_required_failed:{face_res.get('reason')}"
             else:
                 rem = max(1.0, timeout_s - (time.monotonic() - t0))
-                voice_res = self._eval_voice(voice_tmpls, rem)
+                voice_res = self._eval_voice(voice_tmpls, rem, require_phrase=user_require_phrase)
                 allowed = bool(face_res["passed"] and voice_res["passed"])
                 reason = "face_and_voice_ok" if allowed else f"voice_required_failed:{voice_res.get('reason')}"
 
@@ -1136,9 +1409,10 @@ class AitherHelloDaemon:
         voice: Optional[VoiceEngine] = None,
     ) -> None:
         self.cfg = cfg
+        self._models_dir: Optional[Path] = Path(cfg.models_dir) if cfg.models_dir else None
         self.store = store or EmbeddingStore(cfg.storage_dir)
-        self.vision = vision or VisionEngine(preferred_device=cfg.camera_device)
-        self.voice = voice or VoiceEngine(audio_target=cfg.audio_target, stt_url=cfg.stt_url)
+        self.vision = vision or VisionEngine(preferred_device=cfg.camera_device, models_dir=self._models_dir)
+        self.voice = voice or VoiceEngine(audio_target=cfg.audio_target, stt_url=cfg.stt_url, models_dir=self._models_dir)
         self.lockout = LockoutTracker(cfg.max_failures, cfg.lockout_seconds)
         self.fusion = FusionEngine(cfg, self.store, self.vision, self.voice, self.lockout)
         self._stop_evt = threading.Event()
@@ -1177,12 +1451,26 @@ class AitherHelloDaemon:
         if not self._is_peer_authorized(peer_uid, user):
             return {"ok": False, "decision": "deny", "reason": "permission_denied", "user": user}
 
+        if op == "models_status":
+            return _neural_status(self._models_dir)
+
+        if op == "models_ensure":
+            if _neural is None:
+                st = _neural_status(self._models_dir)
+                st["ok"] = False
+                st["errors"] = {"module": "awnix_hello_neural_unavailable"}
+                return st
+            return _neural.ensure_models(download=bool(req.get("download", True)), models_dir=self._models_dir)
+
         if op == "status":
             try:
                 summary = self.store.user_summary(user)
             except StoreIntegrityError as exc:
                 return {"ok": False, "error": f"store_tampered:{exc}", "user": user}
             locked, rem_s = self.lockout.is_locked(user)
+            nst = _neural_status(self._models_dir)
+            effective_req_phrase = bool(self.cfg.require_phrase or summary.get("require_phrase", False))
+            summary["require_phrase"] = effective_req_phrase
             return {
                 "ok": True,
                 "protocol": PROTOCOL_VERSION,
@@ -1191,6 +1479,9 @@ class AitherHelloDaemon:
                 "lockout_remaining_s": rem_s,
                 "cameras": discover_v4l2_cameras(),
                 "pam_so_installed": Path(DEFAULT_PAM_SO_PATH).is_file(),
+                "neural": nst,
+                "face_backend": nst["face_backend"],
+                "voice_backend": nst["voice_backend"],
                 **summary,
             }
 
@@ -1201,6 +1492,11 @@ class AitherHelloDaemon:
             if _audio_fix is not None:
                 _, mic_muted = _audio_fix.wpctl_get_volume(self.cfg.audio_target)
                 audio_ok = True
+            nst = _neural_status(self._models_dir)
+            try:
+                req_phrase = bool(self.cfg.require_phrase or self.store.get_option(user, "require_phrase", False))
+            except StoreIntegrityError:
+                req_phrase = bool(self.cfg.require_phrase)
             return {
                 "ok": True,
                 "user": user,
@@ -1215,6 +1511,10 @@ class AitherHelloDaemon:
                 "pam_so_path": DEFAULT_PAM_SO_PATH,
                 "pam_so_installed": Path(DEFAULT_PAM_SO_PATH).is_file(),
                 "storage_dir": str(self.store.dir),
+                "neural": nst,
+                "face_backend": nst["face_backend"],
+                "voice_backend": nst["voice_backend"],
+                "require_phrase": req_phrase,
             }
 
         if op == "verify":
@@ -1230,31 +1530,77 @@ class AitherHelloDaemon:
             if modality == "face":
                 sample = self.vision.capture(timeout_s)
                 if sample.error or not sample.embedding:
-                    return {"ok": False, "error": sample.error or "face_capture_failed", "liveness": sample.liveness}
+                    return {
+                        "ok": False,
+                        "error": sample.error or "face_capture_failed",
+                        "liveness": sample.liveness,
+                        "backend": sample.backend,
+                        "latency_ms": sample.latency_ms,
+                    }
                 if sample.liveness < self.cfg.liveness_threshold:
-                    return {"ok": False, "error": "liveness_too_low", "liveness": sample.liveness}
+                    return {
+                        "ok": False,
+                        "error": "liveness_too_low",
+                        "liveness": sample.liveness,
+                        "backend": sample.backend,
+                        "latency_ms": sample.latency_ms,
+                    }
+                meta: Dict[str, Any] = {
+                    "is_ir": sample.is_ir,
+                    "device": sample.device,
+                    "liveness": sample.liveness,
+                    "backend": sample.backend,
+                }
+                if sample.face_bbox is not None:
+                    meta["face_bbox"] = sample.face_bbox
                 rec = self.store.add_template(
                     user,
                     "face",
                     sample.embedding,
                     label=label or ("ir-face" if sample.is_ir else "webcam-face"),
-                    meta={"is_ir": sample.is_ir, "device": sample.device, "liveness": sample.liveness},
+                    meta=meta,
                 )
-                return {"ok": True, "modality": "face", "template": rec, "liveness": sample.liveness}
+                return {
+                    "ok": True,
+                    "modality": "face",
+                    "template": rec,
+                    "liveness": sample.liveness,
+                    "backend": sample.backend,
+                    "latency_ms": sample.latency_ms,
+                }
             if modality == "voice":
                 sample = self.voice.capture(timeout_s)
                 if sample.muted:
-                    return {"ok": False, "error": "mic_muted"}
+                    return {"ok": False, "error": "mic_muted", "backend": sample.backend}
                 if sample.error or not sample.embedding or not sample.has_speech:
-                    return {"ok": False, "error": sample.error or "no_speech_detected", "rms": sample.rms}
+                    return {
+                        "ok": False,
+                        "error": sample.error or "no_speech_detected",
+                        "rms": sample.rms,
+                        "backend": sample.backend,
+                        "latency_ms": sample.latency_ms,
+                    }
                 rec = self.store.add_template(
                     user,
                     "voice",
                     sample.embedding,
                     label=label or "voiceprint",
-                    meta={"phrase": phrase or self.cfg.default_phrase, "rms": sample.rms, "transcript": sample.transcript},
+                    meta={
+                        "phrase": phrase or self.cfg.default_phrase,
+                        "rms": sample.rms,
+                        "transcript": sample.transcript,
+                        "backend": sample.backend,
+                    },
                 )
-                return {"ok": True, "modality": "voice", "template": rec, "rms": sample.rms, "transcript": sample.transcript}
+                return {
+                    "ok": True,
+                    "modality": "voice",
+                    "template": rec,
+                    "rms": sample.rms,
+                    "transcript": sample.transcript,
+                    "backend": sample.backend,
+                    "latency_ms": sample.latency_ms,
+                }
             return {"ok": False, "error": f"unsupported_modality:{modality}"}
 
         if op == "remove":
@@ -1271,6 +1617,40 @@ class AitherHelloDaemon:
                 return {"ok": True, "user": user, "service": service, "policy": policy, "policies": policies}
             except ValueError as exc:
                 return {"ok": False, "error": str(exc)}
+
+        if op in ("option_set", "set_option"):
+            key = str(req.get("key") or "").strip()
+            if not key and "require_phrase" in req:
+                key = "require_phrase"
+                val = req.get("require_phrase")
+            elif not key and "default_phrase" in req:
+                key = "default_phrase"
+                val = req.get("default_phrase")
+            else:
+                val = req.get("value")
+            try:
+                opts = self.store.set_option(user, key, val)
+                return {
+                    "ok": True,
+                    "user": user,
+                    "key": key,
+                    "options": opts,
+                    "require_phrase": bool(opts.get("require_phrase", False)),
+                }
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+
+        if op in ("option_get", "get_options"):
+            try:
+                opts = self.store.get_options(user)
+                return {
+                    "ok": True,
+                    "user": user,
+                    "options": opts,
+                    "require_phrase": bool(self.cfg.require_phrase or opts.get("require_phrase", False)),
+                }
+            except StoreIntegrityError as exc:
+                return {"ok": False, "error": f"store_tampered:{exc}", "user": user}
 
         return {"ok": False, "error": f"unknown_op:{op}"}
 
@@ -1421,6 +1801,18 @@ class DaemonClient:
 
     def policy_set(self, user: str, service: str, policy: str) -> Dict[str, Any]:
         return self.request({"op": "policy_set", "user": user, "service": service, "policy": policy}, timeout_s=2.5)
+
+    def set_option(self, user: str, key: str, value: Any) -> Dict[str, Any]:
+        return self.request({"op": "option_set", "user": user, "key": key, "value": value}, timeout_s=2.5)
+
+    def get_options(self, user: str) -> Dict[str, Any]:
+        return self.request({"op": "option_get", "user": user}, timeout_s=2.0)
+
+    def models_status(self) -> Dict[str, Any]:
+        return self.request({"op": "models_status"}, timeout_s=3.0)
+
+    def models_ensure(self, download: bool = True) -> Dict[str, Any]:
+        return self.request({"op": "models_ensure", "download": bool(download)}, timeout_s=120.0)
 
     def doctor(self, user: Optional[str] = None) -> Dict[str, Any]:
         req: Dict[str, Any] = {"op": "doctor"}

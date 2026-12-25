@@ -55,6 +55,10 @@ try:
     import awnix_wm as _awnix_wm
 except Exception:
     _awnix_wm = None
+try:
+    import awnix_hello_sync as _awnix_hello_sync
+except Exception:
+    _awnix_hello_sync = None
 
 STT_URL = f"http://127.0.0.1:{os.environ.get('AWNIX_STT_PORT', '10004')}/v1/audio/transcriptions"
 DESK_BASE = os.environ.get("AWDESK_URL", "http://127.0.0.1:47931").rstrip("/")
@@ -82,6 +86,7 @@ VOICE_CLONER_ENV = Path.home() / ".config/awnix/voice-cloner.env"
 FAIRY_CFG_FILE = Path.home() / ".config/awnix/fairy-alerts.json"
 VOICE_SENSE_CFG_FILE = Path.home() / ".config/awnix/voice-sense.json"
 VOICE_PROFILE_FILE = Path.home() / ".config/awnix/voice-profile.json"
+HELLO_STORE_DIR: Optional[Path] = None
 
 DEFAULT_VOICE_SENSE_CFG: Dict[str, Any] = {
     "ambient_snr_db": 6.0,
@@ -489,32 +494,53 @@ def _enroll_voice_profile(duration_s: float = 6.0, unmute: bool = False) -> Dict
             "message": msg,
         }
 
-    samples: List[List[float]] = []
-    try:
-        if VOICE_PROFILE_FILE.is_file():
-            prev = json.loads(VOICE_PROFILE_FILE.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(prev, dict) and isinstance(prev.get("samples"), list):
-                samples = [s for s in prev["samples"] if isinstance(s, list) and len(s) == len(vec)]
-    except Exception:
-        samples = []
-    samples.append(vec)
-    if len(samples) > 8:
-        samples = samples[-8:]
-    centroid = [sum(s[i] for s in samples) / len(samples) for i in range(len(vec))]
-    nrm = math.sqrt(sum(x * x for x in centroid)) or 1.0
-    centroid = [round(x / nrm, 6) for x in centroid]
-    doc = {
-        "version": 1,
-        "samples_count": len(samples),
-        "samples": samples,
-        "centroid": centroid,
-        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-    }
-    VOICE_PROFILE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = VOICE_PROFILE_FILE.parent / f".{VOICE_PROFILE_FILE.name}.{os.getpid()}.tmp"
-    tmp.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, VOICE_PROFILE_FILE)
+    hello_sync: Dict[str, Any] = {"ok": False, "skipped": True}
+    samples_count = 0
+    if _awnix_hello_sync is not None:
+        try:
+            import getpass as _getpass
+            hello_sync = _awnix_hello_sync.sync_voice_enrollment(
+                raw,
+                _getpass.getuser(),
+                hello_store_dir=HELLO_STORE_DIR,
+                fairy_profile_path=VOICE_PROFILE_FILE,
+                update_fairy=True,
+                update_hello=True,
+                sync_system=True,
+            )
+            if hello_sync.get("ok") and hello_sync.get("fairy_updated"):
+                samples_count = int(hello_sync.get("fairy_samples_count") or 1)
+        except Exception as _hs_exc:
+            hello_sync = {"ok": False, "error": str(_hs_exc)}
+
+    if samples_count <= 0:
+        samples: List[List[float]] = []
+        try:
+            if VOICE_PROFILE_FILE.is_file():
+                prev = json.loads(VOICE_PROFILE_FILE.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(prev, dict) and isinstance(prev.get("samples"), list):
+                    samples = [s for s in prev["samples"] if isinstance(s, list) and len(s) == len(vec)]
+        except Exception:
+            samples = []
+        samples.append(vec)
+        if len(samples) > 8:
+            samples = samples[-8:]
+        centroid = [sum(s[i] for s in samples) / len(samples) for i in range(len(vec))]
+        nrm = math.sqrt(sum(x * x for x in centroid)) or 1.0
+        centroid = [round(x / nrm, 6) for x in centroid]
+        doc = {
+            "version": 1,
+            "samples_count": len(samples),
+            "samples": samples,
+            "centroid": centroid,
+            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        VOICE_PROFILE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = VOICE_PROFILE_FILE.parent / f".{VOICE_PROFILE_FILE.name}.{os.getpid()}.tmp"
+        tmp.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, VOICE_PROFILE_FILE)
+        samples_count = len(samples)
 
     cloud_synced = False
     try:
@@ -550,20 +576,50 @@ def _enroll_voice_profile(duration_s: float = 6.0, unmute: bool = False) -> Dict
         cloud_synced = False
 
     sync_note = " (synced to cloud)" if cloud_synced else ""
-    ok_msg = f"Voice sample #{len(samples)} saved{sync_note} (peak RMS {peak_rms:.3f})."
+    hello_synced = bool(hello_sync.get("ok") and hello_sync.get("hello_updated"))
+    ok_msg = f"Voice sample #{samples_count} saved{sync_note} (peak RMS {peak_rms:.3f})."
     _osd(
         "✓ Voice Profile Saved",
-        f"Learned sample #{len(samples)}{sync_note} — Aither will now match your voice and reject room chatter.",
+        f"Learned sample #{samples_count}{sync_note} — Aither will now match your voice and reject room chatter.",
     )
     return {
         "ok": True,
-        "samples_count": len(samples),
+        "samples_count": samples_count,
         "path": str(VOICE_PROFILE_FILE),
         "sample_path": sample_path,
         "peak_rms": peak_rms,
         "voiced_frames": voiced_frames,
         "cloud_synced": cloud_synced,
+        "hello_synced": hello_synced,
+        "hello_sync": hello_sync,
         "message": ok_msg,
+    }
+
+
+def _reset_voice_profile(*, user: Optional[str] = None) -> Dict[str, Any]:
+    """Clear ~/.config/awnix/voice-profile.json and sync reset to Aither Hello voiceprint store."""
+    VOICE_PROFILE_FILE.unlink(missing_ok=True)
+    hello_sync: Dict[str, Any] = {"ok": False, "skipped": True}
+    if _awnix_hello_sync is not None:
+        try:
+            import getpass as _getpass
+            target_user = user or _getpass.getuser()
+            hello_sync = _awnix_hello_sync.reset_voice_profiles(
+                target_user,
+                hello_store_dir=HELLO_STORE_DIR,
+                fairy_profile_path=VOICE_PROFILE_FILE,
+                reset_fairy=False,
+                reset_hello=True,
+                sync_system=True,
+            )
+        except Exception as _hs_exc:
+            hello_sync = {"ok": False, "error": str(_hs_exc)}
+    _osd("Voice Profile Reset", "Cleared saved voice profile — open mic mode active.")
+    return {
+        "ok": True,
+        "reset": True,
+        "hello_synced": bool(hello_sync.get("ok")),
+        "hello_sync": hello_sync,
     }
 
 
@@ -7932,9 +7988,8 @@ def main(argv: List[str]) -> int:
         return 0 if (res.get("ok") and res.get("passed")) else 1
 
     if "--reset-voice-profile" in argv:
-        VOICE_PROFILE_FILE.unlink(missing_ok=True)
-        _osd("Voice Profile Reset", "Cleared saved voice profile — open mic mode active.")
-        print(json.dumps({"ok": True, "reset": True}))
+        res = _reset_voice_profile()
+        print(json.dumps(res))
         return 0
 
     if "--voice-profile-status" in argv:
@@ -7948,6 +8003,14 @@ def main(argv: List[str]) -> int:
                     info["updated_at"] = d.get("updated_at")
         except Exception:
             pass
+        if _awnix_hello_sync is not None:
+            try:
+                info["hello_unification"] = _awnix_hello_sync.import_existing_fairy_profile_status(
+                    hello_store_dir=HELLO_STORE_DIR,
+                    fairy_profile_path=VOICE_PROFILE_FILE,
+                )
+            except Exception:
+                pass
         print(json.dumps(info))
         return 0
 
