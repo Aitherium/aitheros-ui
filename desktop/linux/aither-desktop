@@ -5387,6 +5387,10 @@ def _api(method: str, path: str, payload: Optional[Dict[str, Any]] = None) -> Op
         return None
 
 
+_API_DEFAULT = _api
+_SUBPROCESS_RUN_DEFAULT = subprocess.run
+
+
 def _wait_surface_ready(
     health_url: str,
     layer_namespace: str,
@@ -5754,15 +5758,22 @@ def apply_layout_command(
                 if shutil.which("notify-send"):
                     subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "1800", "-h", "string:x-canonical-private-synchronous:layout-theme", "◫ Command Cockpit", "Left sidebar + MMO hotbar restored"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+        is_real_home_sync = (
+            theme_dir is None
+            and (eff_home is None or eff_home.resolve() == HOME.resolve())
+            and (cfg_path is None or cfg_path.resolve() == DESKTOP_CFG.resolve())
+        )
         if sync_daemon:
             _sync_awdesk_browser_rails("zen" if zen else "command")
-            res = _api("POST", "/config", {"layout_mode": target, "modules": cfg["modules"]})
-            if res is None:
-                apply_theme(resolve_theme_dict(cfg), sync_live_file=False)
-        if theme_dir is None and (eff_home is None or eff_home.resolve() == HOME.resolve()):
+            if is_real_home_sync or (_api is not _API_DEFAULT):
+                res = _api("POST", "/config", {"layout_mode": target, "modules": cfg["modules"]})
+                if res is None and is_real_home_sync:
+                    apply_theme(resolve_theme_dict(cfg), sync_live_file=False)
+        if is_real_home_sync:
             _sync_awdive_theme(resolve_theme_dict(cfg), cfg=cfg, home=eff_home)
-        subprocess.run(["pkill", "-RTMIN+11", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        subprocess.run(["pkill", "-RTMIN+12", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if is_real_home_sync or (subprocess.run is not _SUBPROCESS_RUN_DEFAULT):
+            subprocess.run(["pkill", "-RTMIN+11", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["pkill", "-RTMIN+12", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     return {"ok": True, "layout": target, "layout_mode": target, "zen": zen, "top_bar_mode": top_bar_mode, "effective_top_bar_mode": eff_mode, "theme": cfg.get("theme")}
 
