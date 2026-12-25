@@ -1141,9 +1141,12 @@
       if (t.popped) {
         const pop = document.createElement("button");
         pop.className = "x pop";
+        pop.type = "button";
+        pop.draggable = false;
         pop.textContent = "\u21a9";
         pop.title = "Dock back into the browser";
         pop.setAttribute("aria-label", pop.title);
+        pop.addEventListener("mousedown", (e) => e.stopPropagation());
         pop.onclick = (e) => { e.stopPropagation(); void api.dock(t.id); };
         tab.append(pop);
       }
@@ -1151,10 +1154,13 @@
       if (t.by === "you" && t.kind === "web") {
         const share = document.createElement("button");
         share.className = "x share" + (t.shared ? " on" : "");
+        share.type = "button";
+        share.draggable = false;
         share.textContent = t.shared ? "◉" : "○";
         share.title = t.shared ? "Shared with the agent (click to stop sharing)" : "Share with agent";
         share.setAttribute("aria-label", share.title);
         share.setAttribute("aria-pressed", String(Boolean(t.shared)));
+        share.addEventListener("mousedown", (e) => e.stopPropagation());
         share.onclick = (e) => { e.stopPropagation(); void api.shareTab(t.id, !t.shared); };
         tab.append(share);
       }
@@ -1172,8 +1178,11 @@
       if (!t.pinned) {
         const close = document.createElement("button");
         close.className = "x";
+        close.type = "button";
+        close.draggable = false;
         close.textContent = "×";
         close.setAttribute("aria-label", "Close tab");
+        close.addEventListener("mousedown", (e) => e.stopPropagation());
         close.onclick = (e) => { e.stopPropagation(); api.closeTab(t.id); };
         tab.append(close);
       }
@@ -1181,6 +1190,10 @@
       // Drag a tab along the strip to reorder it, or down onto the page area to split it.
       tab.draggable = true;
       tab.addEventListener("dragstart", (ev) => {
+        if (ev.target && ev.target.closest && ev.target.closest("button.x")) {
+          ev.preventDefault();
+          return;
+        }
         stagedId = t.id;
         if (ev.dataTransfer) {
           ev.dataTransfer.setData("text/plain", String(t.id));

@@ -285,7 +285,9 @@ const dockSplitState = { axis: "vertical", ratio: 0.5 };
  * tab id -> its own BrowserWindow. The tab stays in the TabSet (same owner, same agent
  * rules); only its VIEW lives in the pop window. Closing that window docks it back.
  */
+const POPOUT_BAR_HEIGHT = 30;
 const popped = new Map();
+const poppedMeta = new Map();
 /** awconnect loaded into the web partition (browser-extensions.cjs): {ok, id, version} | {ok: false, error}. */
 let awconnect = { ok: false, error: "not loaded yet" };
 let awconnectLoading = null;
@@ -773,7 +775,8 @@ function schedulePostShowLayout() {
 /** Keep a child WebContentsView filling a popped-out / detached BrowserWindow reliably,
  *  even under Hyprland XWayland (`force_zero_scaling`) where `getContentBounds()` can lag
  *  or clamp to initial/minimum dimensions while the mapped X11 window is larger. */
-function attachChildWindowResizer(hostWin, childView, { onResize = null } = {}) {
+function attachChildWindowResizer(hostWin, childView, { onResize = null, topInset = 0 } = {}) {
+  const inset = Math.max(0, Math.floor(Number(topInset) || 0));
   let lastViewport = null;
   const timers = [];
   const clearTimers = () => {
@@ -796,7 +799,7 @@ function attachChildWindowResizer(hostWin, childView, { onResize = null } = {}) 
     if (rect.width <= 0 || rect.height <= 0) return;
     forgetPlacement(childView);
     if (typeof childView.setVisible === "function") childView.setVisible(true);
-    childView.setBounds({ x: 0, y: 0, width: rect.width, height: rect.height });
+    childView.setBounds({ x: 0, y: inset, width: rect.width, height: Math.max(1, rect.height - inset) });
   };
   const probeAndFit = () => {
     if (!hostWin || hostWin.isDestroyed() || !alive(childView)) return;
@@ -2617,7 +2620,7 @@ function runBrowserAction(action, arg, id = tabs.active) {
   if (getWorkspace().blocksAction(id, action)) return true;
   switch (action) {
     case "new-tab": return openTab("you", homeUrl()).ok || true;
-    case "close-tab": closeTab(tabs.active, "you"); return true;
+    case "close-tab": closeTab(id != null && popped.has(id) ? id : tabs.active, "you"); return true;
     case "focus-address": return sendToChrome("desk:browser-focus-address");
     case "find": return sendToChrome("desk:browser-find-open", (findResults.get(id) || {}).text || "");
     case "find-next":
@@ -4977,19 +4980,15 @@ function closeTab(id, by = "you") {
   forgetTabExtras(id);
   // A closed tab's pane goes with it (a split settles to one pane if that was its last).
   stageRemoveTab(id);
-  const pop = popped.get(id);
-  popped.delete(id);
-  if (pop && !pop.isDestroyed()) {
-    const v = views.get(id);
-    if (alive(v)) pop.contentView.removeChildView(v);
-    pop.destroy();
-  }
+  cleanupPopped(id, { destroyWindow: true });
   const view = views.get(id);
   views.delete(id);
   discarded.delete(id);
   shownAt.delete(id);
   if (alive(view)) {
-    if (win && !win.isDestroyed()) win.contentView.removeChildView(view);
+    if (win && !win.isDestroyed()) {
+      try { win.contentView.removeChildView(view); } catch { /* not attached */ }
+    }
     view.webContents.close();
   }
   if (before && before.private) clearPrivateIfLast();
@@ -5073,6 +5072,46 @@ function reopenClosedTab(index = 0) {
   return opened.ok ? { ok: true, id: opened.id, url: entry.url } : opened;
 }
 
+/** Find the popped-out tab id owned by a popout header bar's WebContents sender. */
+function poppedTabIdForSender(sender) {
+  if (!sender) return null;
+  for (const [id, pop] of popped.entries()) {
+    if (pop && !pop.isDestroyed() && pop.webContents === sender) return id;
+  }
+  return null;
+}
+
+/** Disarm listeners, detach the tab view, and optionally destroy a popped-out window. */
+function cleanupPopped(id, { destroyWindow = false } = {}) {
+  const pop = popped.get(id);
+  const meta = poppedMeta.get(id);
+  popped.delete(id);
+  poppedMeta.delete(id);
+  const view = views.get(id);
+  if (meta) {
+    try { if (meta.resizer && typeof meta.resizer.dispose === "function") meta.resizer.dispose(); } catch { /* ignore */ }
+    if (alive(view) && meta.retitle && typeof view.webContents.removeListener === "function") {
+      try { view.webContents.removeListener("page-title-updated", meta.retitle); } catch { /* ignore */ }
+    }
+    if (pop && typeof pop.removeListener === "function") {
+      try {
+        if (meta.onClose) pop.removeListener("close", meta.onClose);
+        if (meta.onClosed) pop.removeListener("closed", meta.onClosed);
+      } catch { /* ignore */ }
+    }
+    if (pop && pop.webContents && typeof pop.webContents.removeListener === "function" && meta.retitle) {
+      try { pop.webContents.removeListener("did-finish-load", meta.retitle); } catch { /* ignore */ }
+    }
+  }
+  try {
+    if (pop && !pop.isDestroyed() && alive(view)) pop.contentView.removeChildView(view);
+  } catch { /* already detached or tearing down */ }
+  if (destroyWindow && pop && !pop.isDestroyed()) {
+    try { pop.destroy(); } catch { /* already gone */ }
+  }
+  return pop;
+}
+
 /** Move a tab's view into its own window (a floating pane you can put on any monitor). */
 function popOutTab(id) {
   const view = viewOf(id);
@@ -5086,20 +5125,44 @@ function popOutTab(id) {
   stageRemoveTab(id);
   const { BrowserWindow } = electron();
   const main = win.getBounds();
+  const initialTitle = view.webContents.getTitle() || "Aither";
   const pop = new BrowserWindow({
     width: 1200, height: 820, x: main.x + 60, y: main.y + 60, minWidth: 640, minHeight: 420,
-    title: `${view.webContents.getTitle() || "Aither"} \u2014 popped out`, autoHideMenuBar: true, backgroundColor: "#0f1218",
-    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
+    title: `${initialTitle} \u2014 popped out`, autoHideMenuBar: true, backgroundColor: "#0f1218",
+    webPreferences: {
+      preload: path.join(__dirname, "browser-popout-preload.cjs"),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
   });
-  pop.loadURL("about:blank").catch(() => {});
+  pop.loadFile(path.join(__dirname, "browser-popout-bar.html")).catch(() => {});
   win.contentView.removeChildView(view);
   pop.contentView.addChildView(view);
-  attachChildWindowResizer(pop, view);
-  const retitle = () => { if (!pop.isDestroyed()) pop.setTitle(`${view.webContents.getTitle() || "Aither"} \u2014 popped out`); };
+  const resizer = attachChildWindowResizer(pop, view, { topInset: POPOUT_BAR_HEIGHT });
+  const retitle = () => {
+    if (pop.isDestroyed()) return;
+    const title = (alive(view) ? view.webContents.getTitle() : "") || "Aither";
+    pop.setTitle(`${title} \u2014 popped out`);
+    if (pop.webContents && !pop.webContents.isDestroyed()) {
+      try { pop.webContents.send("desk:browser-popout-title", title); } catch { /* ignore */ }
+    }
+  };
   view.webContents.on("page-title-updated", retitle);
+  pop.webContents.once("did-finish-load", retitle);
   retitle();
-  pop.on("closed", () => dockTab(id, { closing: true }));
+  let docking = false;
+  const finishPop = () => {
+    if (docking) return;
+    docking = true;
+    dockTab(id, { closing: true });
+  };
+  const onClose = () => finishPop();
+  const onClosed = () => finishPop();
+  pop.on("close", onClose);
+  pop.on("closed", onClosed);
   popped.set(id, pop);
+  poppedMeta.set(id, { pop, retitle, resizer, onClose, onClosed });
   thawTab(id); // a popped-out tab is on screen: never frozen
   // The strip moves on to another tab OF THIS STAGE; the popped one keeps its place in
   // the list (a suspended stage's tab must not come on screen under this strip).
@@ -5112,20 +5175,18 @@ function popOutTab(id) {
 
 /** Bring a popped-out tab's view back into the browser and close its window. */
 function dockTab(id, { closing = false, quiet = false } = {}) {
-  const pop = popped.get(id);
-  popped.delete(id);
+  if (!popped.has(id) && !poppedMeta.has(id)) return { ok: true };
+  cleanupPopped(id, { destroyWindow: !closing });
   const view = views.get(id);
-  if (pop && !pop.isDestroyed() && alive(view)) pop.contentView.removeChildView(view);
   if (alive(view) && win && !win.isDestroyed()) {
     forgetPlacement(view);
-    win.contentView.addChildView(view);
-    if (alive(panelView)) win.contentView.addChildView(panelView);
-    if (alive(taskbarView)) win.contentView.addChildView(taskbarView);
+    try { win.contentView.addChildView(view); } catch { /* already attached or closing */ }
+    if (alive(panelView)) try { win.contentView.addChildView(panelView); } catch { /* ignore */ }
+    if (alive(taskbarView)) try { win.contentView.addChildView(taskbarView); } catch { /* ignore */ }
     // `quiet` is the stage switch bringing another stage's popped tab home: it must not
     // become the tab on screen (layout() keeps a suspended stage's views hidden).
     if (!quiet) tabs.activate(id);
   }
-  if (pop && !closing && !pop.isDestroyed()) pop.close();
   layout();
   pushState();
   return { ok: true };
@@ -6040,6 +6101,14 @@ function wireIpc() {
     if (alive(taskbarView) && event.sender === taskbarView.webContents) sendTaskbarState();
   });
   ipcMain.handle("desk:browser-tab-dock", (event, id) => (fromChrome(event) ? dockTab(Number(id)) : { ok: false }));
+  ipcMain.handle("desk:browser-popout-dock", (event) => {
+    const id = poppedTabIdForSender(event.sender);
+    return id == null ? { ok: false } : dockTab(id);
+  });
+  ipcMain.handle("desk:browser-popout-close", (event) => {
+    const id = poppedTabIdForSender(event.sender);
+    return id == null ? { ok: false } : closeTab(id, "you");
+  });
   // Split panes (the owner's "one container with tabs and splits"): split a tab into
   // a new pane, drop a dragged tab on an edge, focus or close a pane, drag a divider,
   // or put the page back together. browser-panes.cjs owns the geometry.
@@ -7673,6 +7742,7 @@ module.exports = {
     geometryListeners.add(listener);
     return () => geometryListeners.delete(listener);
   },
+  POPOUT_BAR_HEIGHT,
   reconcileContentBounds,
   attachChildWindowResizer,
   isAvatarHiddenByOs,
