@@ -28,6 +28,7 @@
  */
 
 const fs = require("node:fs");
+const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
 
@@ -73,14 +74,107 @@ function internalCaOptions(env = process.env, home = os.homedir()) {
  * against the system/Mozilla root CAs instead of replacing the trust store with
  * ONLY the internal CA.
  */
+const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
+
+function isInFleetIpv4(a, b, c, d) {
+  if (a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255) {
+    return false;
+  }
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 10) return true; // 10.0.0.0/8 RFC 1918
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC 1918
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC 1918
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 RFC 6598 CGNAT / Tailscale
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local
+  return false;
+}
+
+/**
+ * Expand a valid RFC 4291 IPv6 literal (already verified by net.isIPv6) into
+ * 8 uint16 hextets, handling `::` compression and embedded dotted-decimal IPv4.
+ */
+function expandIpv6Hextets(addr) {
+  let s = addr;
+  const lastColon = s.lastIndexOf(":");
+  if (lastColon !== -1 && s.slice(lastColon + 1).includes(".")) {
+    const octets = s.slice(lastColon + 1).split(".").map(Number);
+    if (octets.length !== 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+      return null;
+    }
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    s = `${s.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const halves = s.split("::");
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(":") : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0;
+  if (missing < 0 || (halves.length === 1 && left.length !== 8)) return null;
+  const groups = [...left, ...Array(missing).fill("0"), ...right];
+  if (groups.length !== 8) return null;
+  return groups.map((g) => parseInt(g, 16));
+}
+
 function isInFleetHost(hostname) {
-  let host = String(hostname || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
-  // Strip IPv6 zone ID (e.g. fe80::1%eth0) and DNS root trailing dot (e.g. localhost.)
-  const pct = host.indexOf("%");
-  if (pct !== -1) host = host.slice(0, pct);
-  host = host.replace(/\.+$/, "");
+  let host = String(hostname || "").trim().toLowerCase();
   if (!host) return false;
+  // Strip paired IPv6 brackets only
+  if (host.startsWith("[") && host.endsWith("]")) {
+    host = host.slice(1, -1);
+    if (!host) return false;
+  } else if (host.includes("[") || host.includes("]")) {
+    return false;
+  }
+  // IPv6: strip %zone ONLY for IPv6, validate strictly via net.isIPv6, classify by 8 hextets
+  if (host.includes(":")) {
+    const pct = host.indexOf("%");
+    if (pct !== -1) {
+      if (pct === host.length - 1) return false;
+      host = host.slice(0, pct);
+    }
+    if (!net.isIPv6(host)) return false;
+    const h = expandIpv6Hextets(host);
+    if (!h) return false;
+    // Loopback ::1 (0:0:0:0:0:0:0:1)
+    if (
+      h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0
+      && h[4] === 0 && h[5] === 0 && h[6] === 0 && h[7] === 1
+    ) {
+      return true;
+    }
+    // IPv4-mapped ::ffff:0:0/96
+    if (
+      h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0
+      && h[4] === 0 && h[5] === 0xffff
+    ) {
+      return isInFleetIpv4((h[6] >> 8) & 255, h[6] & 255, (h[7] >> 8) & 255, h[7] & 255);
+    }
+    // Link-local fe80::/10
+    if ((h[0] & 0xffc0) === 0xfe80) return true;
+    // Unique local address fc00::/7
+    if ((h[0] & 0xfe00) === 0xfc00) return true;
+    return false;
+  }
+  // Reject '%' in non-IPv6 hostnames (prevents localhost%2e.evil.com truncation bypass)
+  if (host.includes("%")) return false;
+  // Strip at most ONE trailing DNS root dot; reject empty, leading/trailing dots, or '..'
+  if (host.endsWith(".")) host = host.slice(0, -1);
+  if (!host || host.startsWith(".") || host.endsWith(".") || host.includes("..")) {
+    return false;
+  }
+  // IPv4: loopback, RFC 1918, RFC 6598 CGNAT/Tailscale, link-local
+  if (net.isIPv4(host)) {
+    const [a, b, c, d] = host.split(".").map(Number);
+    return isInFleetIpv4(a, b, c, d);
+  }
+  const labels = host.split(".");
+  if (labels.some((lbl) => !DNS_LABEL_RE.test(lbl))) {
+    return false;
+  }
   if (host === "localhost" || host.endsWith(".localhost")) return true;
+  // Single-label hostnames (no dot, e.g. aitheros-pulse, spark on the fleet network)
+  if (labels.length === 1) return true;
   if (
     host.endsWith(".local")
     || host.endsWith(".internal")
@@ -88,40 +182,6 @@ function isInFleetHost(hostname) {
     || host.endsWith(".fleet")
   ) {
     return true;
-  }
-  // IPv6: loopback (::1, expanded 0:0:0:0:0:0:0:1), IPv4-mapped (::ffff:*), link-local (fe80::/10), ULA (fc00::/7)
-  if (host.includes(":")) {
-    if (host === "::1" || /^(?:0{1,4}:){7}0{0,3}1$/.test(host) || /^::0*1$/.test(host)) {
-      return true;
-    }
-    const mappedDot = /^(?:::|(?:0{1,4}:){5})ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/i.exec(host);
-    if (mappedDot) {
-      return isInFleetHost(mappedDot[1]);
-    }
-    const mappedHex = /^(?:::|(?:0{1,4}:){5})ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(host);
-    if (mappedHex) {
-      const hi = parseInt(mappedHex[1], 16);
-      const lo = parseInt(mappedHex[2], 16);
-      return isInFleetHost(`${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`);
-    }
-    return /^fe[89ab][0-9a-f]:/i.test(host) || /^f[cd][0-9a-f]{2}:/i.test(host);
-  }
-  // Single-label hostnames (no dot, e.g. aitheros-pulse, spark on the fleet network)
-  if (!host.includes(".")) return true;
-  // IPv4: loopback (127.0.0.0/8), RFC 1918 private, RFC 6598 CGNAT / Tailscale (100.64.0.0/10)
-  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  if (m) {
-    const a = Number(m[1]);
-    const b = Number(m[2]);
-    const c = Number(m[3]);
-    const d = Number(m[4]);
-    if (a <= 255 && b <= 255 && c <= 255 && d <= 255) {
-      if (a === 127) return true;
-      if (a === 10) return true;
-      if (a === 192 && b === 168) return true;
-      if (a === 172 && b >= 16 && b <= 31) return true;
-      if (a === 100 && b >= 64 && b <= 127) return true;
-    }
   }
   return false;
 }

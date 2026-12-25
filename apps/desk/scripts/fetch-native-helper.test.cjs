@@ -249,6 +249,37 @@ test("T5-B01: rejects traversal asset names, untrusted hosts, cross-host token l
       ),
       /non-HTTPS/,
     );
+
+    // Leading-hyphen asset name and malformed *.githubusercontent.com hosts refused
+    assert.equal(helper.isSafeAssetName("-oEvil-windows-x64-setup.exe"), false);
+    assert.equal(helper.isSafeAssetName(".hidden-windows-x64-setup.exe"), false);
+    assert.equal(helper.isAllowedDownloadHost(".githubusercontent.com"), false);
+    assert.equal(helper.isAllowedDownloadHost("a..githubusercontent.com"), false);
+    assert.equal(helper.isAllowedDownloadHost("-a.githubusercontent.com"), false);
+    assert.equal(helper.isAllowedDownloadHost("objects.githubusercontent.com"), true);
+
+    // Embedded userinfo and non-standard HTTPS port refused before fetchImpl (no token leak)
+    await assert.rejects(
+      helper.downloadFile("https://user:pass@github.com/Aitherium/aitheros-ui/releases/download/v1/a.exe", dest, {
+        env: { GITHUB_TOKEN: "ghp_SUPERSECRETTOKEN1234567890" },
+        fetchImpl: async () => { throw new Error("must not call fetch on userinfo URL"); },
+      }),
+      /embedded credentials/,
+    );
+    await assert.rejects(
+      helper.downloadFile("https://github.com:8443/Aitherium/aitheros-ui/releases/download/v1/a.exe", dest, {
+        env: { GITHUB_TOKEN: "ghp_SUPERSECRETTOKEN1234567890" },
+        fetchImpl: async () => { throw new Error("must not call fetch on non-443 port"); },
+      }),
+      /non-standard HTTPS port/,
+    );
+    await assert.rejects(
+      helper.downloadFile("https://.githubusercontent.com/a.exe", dest, {
+        env: {},
+        fetchImpl: async () => { throw new Error("must not call fetch on malformed host"); },
+      }),
+      /untrusted download host/,
+    );
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

@@ -28,7 +28,8 @@ const path = require("node:path");
 
 const REPO = "Aitherium/aitheros-ui";
 const TAG_PREFIX = "desk-v";
-const ASSET_RE = /^[A-Za-z0-9._-]+windows-x64-setup\.exe$/i;
+const ASSET_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*windows-x64-setup\.exe$/i;
+const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
 const ALLOWED_DOWNLOAD_HOSTS = Object.freeze([
   "github.com",
   "api.github.com",
@@ -77,10 +78,17 @@ function isSafeAssetName(name) {
 }
 
 function isAllowedDownloadHost(hostname) {
-  const h = String(hostname || "").trim().toLowerCase().replace(/\.+$/, "");
-  if (!h) return false;
+  const raw = String(hostname || "").trim().toLowerCase();
+  const h = raw.endsWith(".") ? raw.slice(0, -1) : raw;
+  if (!h || h.startsWith(".") || h.endsWith(".") || h.includes("..")) return false;
   if (ALLOWED_DOWNLOAD_HOSTS.includes(h)) return true;
-  return h.endsWith(".githubusercontent.com");
+  const suffix = ".githubusercontent.com";
+  if (h.endsWith(suffix)) {
+    const sub = h.slice(0, -suffix.length);
+    if (!sub) return false;
+    return sub.split(".").every((lbl) => DNS_LABEL_RE.test(lbl));
+  }
+  return false;
 }
 
 function findInstallerAsset(release) {
@@ -181,6 +189,12 @@ async function downloadFile(url, destPath, { fetchImpl = globalThis.fetch, env =
     if (parsed.protocol !== "https:") {
       throw new Error(`refusing non-HTTPS asset URL: ${currentUrl}`);
     }
+    if (parsed.username || parsed.password) {
+      throw new Error(`refusing asset URL with embedded credentials: ${currentUrl}`);
+    }
+    if (parsed.port && parsed.port !== "443") {
+      throw new Error(`refusing non-standard HTTPS port (${parsed.port}) in asset URL: ${currentUrl}`);
+    }
     const host = parsed.hostname.toLowerCase();
     if (!isAllowedDownloadHost(host)) {
       throw new Error(`refusing untrusted download host: ${host}`);
@@ -207,6 +221,12 @@ async function downloadFile(url, destPath, { fetchImpl = globalThis.fetch, env =
       }
       if (finalParsed.protocol !== "https:") {
         throw new Error(`refusing non-HTTPS redirect target: ${res.url}`);
+      }
+      if (finalParsed.username || finalParsed.password) {
+        throw new Error(`refusing redirect target with embedded credentials: ${res.url}`);
+      }
+      if (finalParsed.port && finalParsed.port !== "443") {
+        throw new Error(`refusing non-standard HTTPS port (${finalParsed.port}) in redirect target: ${res.url}`);
       }
       if (!isAllowedDownloadHost(finalParsed.hostname)) {
         throw new Error(`refusing untrusted redirect host: ${finalParsed.hostname}`);

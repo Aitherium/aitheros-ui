@@ -133,15 +133,23 @@ test("UI-08: internalCaOptionsForHost scopes internal CA strictly to in-fleet/lo
     fs.writeFileSync(caPath, "INTERNAL-CA-PEM");
     const env = { DESK_INTERNAL_CA: caPath };
 
-    // Public hosts MUST NOT receive { ca } (otherwise Node replaces Mozilla root CAs)
+    // Public / malformed hosts MUST NOT receive { ca } (otherwise Node replaces Mozilla root CAs)
     for (const pub of [
       "relay.aitherium.com",
       "api.github.com",
       "example.com",
       "aitheros-evil.com",
       "aitheros-ui.vercel.app",
+      "localhost%2e.evil.com",
+      "aitheros-pulse%2eevil.com",
+      "evil%2eexample.com",
+      "fe80:evil.com",
+      "fd00:evil.com",
+      "localhost..",
+      ".local",
       "1.1.1.1",
       "::ffff:1.1.1.1",
+      "0::ffff:1.1.1.1",
       "::ffff:0101:0101",
       "100.63.255.254",
       "100.128.0.1",
@@ -153,7 +161,7 @@ test("UI-08: internalCaOptionsForHost scopes internal CA strictly to in-fleet/lo
       assert.deepEqual(internalCaOptionsForHost(pub, { env, home: dir }), {}, `opts form must return {} for ${pub}`);
     }
 
-    // In-fleet / loopback / RFC 1918 / RFC 6598 CGNAT hosts MUST receive { ca }
+    // In-fleet / loopback / RFC 1918 / RFC 6598 CGNAT / RFC 4291 IPv6 hosts MUST receive { ca }
     for (const fleet of [
       "127.0.0.1",
       "localhost",
@@ -161,13 +169,23 @@ test("UI-08: internalCaOptionsForHost scopes internal CA strictly to in-fleet/lo
       "sub.localhost",
       "::1",
       "[::1]",
+      "0::1",
+      "0:0::1",
+      "::0:1",
+      "0000::0001",
       "0:0:0:0:0:0:0:1",
       "::ffff:127.0.0.1",
       "[::ffff:127.0.0.1]",
+      "0::ffff:127.0.0.1",
+      "::0:ffff:127.0.0.1",
       "::ffff:7f00:1",
+      "0::ffff:7f00:1",
       "::ffff:10.0.0.1",
+      "0::ffff:10.0.0.1",
       "::ffff:100.64.0.5",
+      "0::ffff:100.64.0.5",
       "fe80::1%eth0",
+      "fd00::1",
       "aitheros-mcp",
       "aitheros-pulse",
       "aitheros-gateway.fleet",
@@ -181,6 +199,7 @@ test("UI-08: internalCaOptionsForHost scopes internal CA strictly to in-fleet/lo
       "10.0.0.5",
       "172.16.0.5",
       "192.168.1.5",
+      "169.254.1.1",
     ]) {
       assert.equal(isInFleetHost(fleet), true, `expected in-fleet host ${fleet}`);
       const got = internalCaOptionsForHost(fleet, env, dir);
