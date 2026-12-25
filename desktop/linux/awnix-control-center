@@ -39,6 +39,15 @@ except Exception:
     ZoneInfo = None  # type: ignore[assignment]
     _available_timezones = None
 
+for _ws_dir in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
+    _ws_s = str(_ws_dir)
+    if _ws_dir.is_dir() and _ws_s not in sys.path:
+        sys.path.insert(0, _ws_s)
+try:
+    import awnix_workspace_sync as _ws_sync  # type: ignore[import-not-found]
+except Exception:
+    _ws_sync = None
+
 
 VALID_TABS = ("wifi", "bluetooth", "audio", "display", "gaming", "aither")
 ANDROID_DOMAINS = ("fleet", "fairies", "local_ai", "system", "gaming", "aither")
@@ -3221,6 +3230,136 @@ def is_authenticated_user(home: Optional[Path] = None) -> bool:
     return False
 
 
+def _atomic_write_workspace_json(path: Path, payload: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def get_workspace_sync_state(home: Optional[Path] = None) -> Dict[str, Any]:
+    """Return honest workspace link/sync state via awnix_workspace_sync (or safe standalone fallback)."""
+    if _ws_sync is not None:
+        try:
+            st = _ws_sync.get_workspace_state(home=home)
+            if isinstance(st, dict):
+                return st
+        except Exception as exc:
+            return {
+                "status": "error",
+                "authenticated": False,
+                "active_workspace": {"id": "local", "slug": "local", "label": "On This PC", "portal_url": ""},
+                "workspaces": [{"id": "local", "slug": "local", "label": "On This PC", "portal_url": ""}],
+                "portal_url": "https://app.aitherium.com",
+                "last_synced_at": "",
+                "pending_changes": 0,
+                "error": str(exc)[:180],
+            }
+    h = (home or Path.home()).expanduser()
+    ws_sum = load_active_workspace_summary(home=h)
+    auth_doc = _read_json_dict(h / ".aither" / "auth.json")
+    authed = _has_valid_auth_account(auth_doc)
+    raw_ws_a = _read_json_dict(h / ".aither" / "workspace.json")
+    raw_ws_b = _read_json_dict(h / ".config" / "awnix" / "workspace.json")
+    is_local = bool(ws_sum.get("standalone"))
+    slug = str(ws_sum.get("slug") or "local").strip().lower()
+    active_id = "local" if is_local else str(ws_sum.get("tenant_id") or slug or "aitherium")
+    active_label = "On This PC" if is_local else str(ws_sum.get("name") or slug or "Aitherium")
+    active_portal = "" if is_local else str(ws_sum.get("portal_url") or "https://app.aitherium.com")
+    workspaces: List[Dict[str, Any]] = [
+        {"id": "local", "slug": "local", "label": "On This PC", "portal_url": ""},
+    ]
+    seen_slugs = {"local"}
+    if not is_local and slug not in seen_slugs:
+        seen_slugs.add(slug)
+        workspaces.append({"id": active_id, "slug": slug, "label": active_label, "portal_url": active_portal})
+    raw_list = auth_doc.get("workspaces")
+    if isinstance(raw_list, list):
+        for item in raw_list:
+            if not isinstance(item, dict):
+                continue
+            islug = str(item.get("slug") or item.get("id") or "").strip().lower()
+            if not islug or islug in seen_slugs:
+                continue
+            seen_slugs.add(islug)
+            workspaces.append({
+                "id": str(item.get("tenant_id") or item.get("id") or islug),
+                "slug": islug,
+                "label": str(item.get("name") or item.get("brand") or item.get("label") or islug),
+                "portal_url": str(item.get("portal_url") or f"https://{islug}.aitherium.com"),
+            })
+    status = "unauthenticated" if not authed else ("local-only" if is_local else "local-only")
+    last_sync = str(raw_ws_a.get("last_synced_at") or raw_ws_b.get("last_synced_at") or raw_ws_a.get("updated_at") or "") or None
+    return {
+        "status": status,
+        "authenticated": authed,
+        "user_label": str(auth_doc.get("email") or ""),
+        "active_workspace": {"id": active_id, "slug": slug, "name": active_label, "brand": active_label, "label": active_label, "standalone": is_local, "portal_url": active_portal},
+        "workspaces": workspaces,
+        "portal_url": active_portal or "https://app.aitherium.com",
+        "last_synced_at": last_sync,
+        "pending_changes": False,
+        "error": None,
+    }
+
+
+def switch_workspace(
+    workspace_id: str,
+    *,
+    home: Optional[Path] = None,
+    label: Optional[str] = None,
+    slug: Optional[str] = None,
+    portal_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Switch active workspace and persist atomically to both ~/.aither/workspace.json and ~/.config/awnix/workspace.json."""
+    ws_id = str(workspace_id or "").strip()
+    if not ws_id:
+        return get_workspace_sync_state(home=home)
+    if _ws_sync is not None:
+        return _ws_sync.set_active_workspace(
+            ws_id, home=home, label=label, slug=slug, portal_url=portal_url,
+        )
+    h = (home or Path.home()).expanduser()
+    now_iso = datetime.now(_dt_timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if ws_id.lower() in ("local", "on-this-pc"):
+        rec: Dict[str, Any] = {
+            "schema_version": 1,
+            "id": "local",
+            "slug": "local",
+            "name": "On This PC",
+            "brand": "On This PC",
+            "tenant_id": "",
+            "standalone": True,
+            "portal_url": "",
+            "updated_at": now_iso,
+        }
+    else:
+        s = (slug or ws_id.removeprefix("tnt_")).strip().lower() or "aitherium"
+        nm = (label or s.replace("-", " ").title()).strip()
+        p_url = (portal_url or f"https://{'garg' if 'garg' in s else 'app'}.aitherium.com").strip()
+        rec = {
+            "schema_version": 1,
+            "id": ws_id,
+            "slug": s,
+            "name": nm,
+            "brand": nm,
+            "tenant_id": ws_id if ws_id.startswith("tnt_") else f"tnt_{s.replace('-', '_')}",
+            "standalone": False,
+            "portal_url": p_url,
+            "updated_at": now_iso,
+        }
+    _atomic_write_workspace_json(h / ".aither" / "workspace.json", rec)
+    _atomic_write_workspace_json(h / ".config" / "awnix" / "workspace.json", rec)
+    return get_workspace_sync_state(home=h)
+
+
+def sync_workspace_now(home: Optional[Path] = None, timeout: float = 4.0) -> Dict[str, Any]:
+    """Reconcile active workspace via awnix_workspace_sync (or honest offline fallback)."""
+    if _ws_sync is not None:
+        return _ws_sync.sync_workspace_now(home=home, timeout=timeout)
+    return get_workspace_sync_state(home=home)
+
+
 def load_active_workspace_summary(home: Optional[Path] = None) -> Dict[str, Any]:
     """Return active workspace metadata, defaulting to standalone 'On This PC' when unauthenticated."""
     h = (home or Path.home()).expanduser()
@@ -6298,16 +6437,75 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 hc_row.append(mail_btn)
                 body_box.append(hc_row)
 
-                ws_sum = load_active_workspace_summary()
-                ws_lbl_txt = (
-                    "Workspace: On This PC · Standalone (no cloud account required)"
-                    if ws_sum.get("standalone")
-                    else f"Workspace: {ws_sum.get('name', 'Aitherium')} ({ws_sum.get('tenant_id', '')})"
-                )
-                ws_sum_lbl = Gtk.Label(label=ws_lbl_txt)
+                ws_state = get_workspace_sync_state()
+                ws_active = ws_state.get("active_workspace") or {}
+                ws_status = str(ws_state.get("status") or "local-only")
+                ws_name = str(ws_active.get("label") or ws_active.get("name") or ws_active.get("slug") or "On This PC")
+                ws_sync_ts = str(ws_state.get("last_synced_at") or "").strip()
+                ws_meta = f"Status: {ws_status}" + (f" · synced {ws_sync_ts[11:16]}" if len(ws_sync_ts) >= 16 else "")
+                ws_sum_lbl = Gtk.Label(label=f"Workspace: {ws_name} · {ws_meta}")
                 ws_sum_lbl.set_xalign(0.0)
                 ws_sum_lbl.add_css_class("cc-sub")
                 body_box.append(ws_sum_lbl)
+                ws_err = str(ws_state.get("error") or "").strip()
+                if ws_err:
+                    ws_err_lbl = Gtk.Label(label=ws_err[:120])
+                    ws_err_lbl.set_xalign(0.0)
+                    ws_err_lbl.set_wrap(True)
+                    ws_err_lbl.add_css_class("cc-sub")
+                    body_box.append(ws_err_lbl)
+
+                ws_list = list(ws_state.get("workspaces") or [])
+                if len(ws_list) > 1:
+                    ws_pick_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+                    ws_pick_row.set_homogeneous(True)
+                    act_id = str(ws_active.get("id") or "")
+                    act_slug = str(ws_active.get("slug") or "")
+                    for witem in ws_list[:4]:
+                        wid = str(witem.get("id") or witem.get("slug") or "")
+                        wslug = str(witem.get("slug") or "")
+                        wlbl = str(witem.get("label") or witem.get("name") or wslug or wid)
+                        wb = Gtk.Button(label=wlbl[:16])
+                        wb.add_css_class("cc-pill")
+                        if (wid and wid == act_id) or (wslug and wslug == act_slug):
+                            wb.add_css_class("accent")
+                        wb.connect(
+                            "clicked",
+                            lambda _b, _id=wid, _lb=wlbl, _sl=wslug, _pu=str(witem.get("portal_url") or ""): (
+                                switch_workspace(_id, label=_lb, slug=_sl, portal_url=_pu or None),
+                                cache.refresh_async(),
+                                _render_tab(),
+                            ),
+                        )
+                        ws_pick_row.append(wb)
+                    body_box.append(ws_pick_row)
+
+                ws_act_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                ws_act_row.set_homogeneous(True)
+                ws_sync_btn = Gtk.Button(label="Sync Now")
+                ws_sync_btn.add_css_class("cc-pill")
+                def _on_ws_sync(_btn):
+                    _btn.set_sensitive(False)
+                    _btn.set_label("Syncing…")
+                    def _bg_sync():
+                        sync_workspace_now()
+                        GLib.idle_add(lambda: (cache.refresh_async(), _render_tab()) and False)
+                    threading.Thread(target=_bg_sync, daemon=True).start()
+                ws_sync_btn.connect("clicked", _on_ws_sync)
+                ws_portal = str(ws_state.get("portal_url") or ws_active.get("portal_url") or "https://app.aitherium.com")
+                ws_open_btn = Gtk.Button(label="Open in Workspace")
+                ws_open_btn.add_css_class("cc-pill")
+                ws_open_btn.add_css_class("accent")
+                ws_open_btn.connect(
+                    "clicked",
+                    lambda _b, _u=ws_portal: (
+                        _launch_detached([_resolve_bin("awnix-open-app"), _u, "aither-workspace"]),
+                        _hide_window(),
+                    ),
+                )
+                ws_act_row.append(ws_sync_btn)
+                ws_act_row.append(ws_open_btn)
+                body_box.append(ws_act_row)
 
                 pal_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
                 pal_row.set_homogeneous(True)

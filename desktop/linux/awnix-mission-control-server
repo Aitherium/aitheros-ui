@@ -66,6 +66,370 @@ except Exception:
     _awnix_wm = None
 
 try:
+    import awnix_win_controls as _win_ctl  # type: ignore[import-not-found]
+except Exception:
+    _win_ctl = None
+
+try:
+    import awnix_workspace_sync as _ws_sync  # type: ignore[import-not-found]
+except Exception:
+    _ws_sync = None
+
+_MC_CLASS_HINTS = ("awnix-mission-control", "mission-control", "aither command center", "chrome-127.0.0.1__")
+_MC_TITLE_HINTS = ("Aither Command Center", "AitherOS — Command Center", "Command Center", "Mission Control")
+
+_FALLBACK_WIN_CONTROLS_CSS = r"""
+  .win-controls { display: flex; align-items: center; gap: 2px; margin-left: 4px; padding-left: 8px; border-left: 1px solid var(--line, rgba(255,255,255,0.08)); flex-shrink: 0; }
+  .win-btn {
+    width: 28px; height: 26px; display: inline-flex; align-items: center; justify-content: center;
+    background: transparent; color: var(--muted, #9096a2); border: none; border-radius: 5px;
+    font-size: 12px; line-height: 1; cursor: pointer; padding: 0; font-family: inherit;
+  }
+  .win-btn:hover { background: var(--surface-2, #1f2228); color: var(--text, #e6e8ec); }
+  .win-btn.win-close:hover { background: #c94a53; color: #fff; }
+  .awnix-modal-backdrop { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; background: rgba(0,0,0,0.56); z-index: 300; }
+  .awnix-modal-backdrop.open { display: flex; }
+  .awnix-modal-card {
+    width: min(400px, 92vw); background: var(--surface, #16181c);
+    border: 1px solid var(--line-strong, rgba(255,255,255,0.16)); border-radius: 8px;
+    padding: 16px; display: flex; flex-direction: column; gap: 12px;
+    color: var(--text, #e6e8ec); font-family: "Inter", system-ui, sans-serif;
+  }
+  .awnix-modal-title { font-size: 14px; font-weight: 600; }
+  .awnix-modal-msg { font-size: 12.5px; color: var(--muted, #9096a2); line-height: 1.45; }
+  .awnix-modal-input {
+    width: 100%; background: var(--bg, #111214); color: var(--text, #e6e8ec);
+    border: 1px solid var(--line-strong, rgba(255,255,255,0.16)); border-radius: 6px;
+    padding: 8px 10px; font-size: 13px; outline: none;
+  }
+  .awnix-modal-input:focus { border-color: var(--accent, #6ea8fe); }
+  .awnix-modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
+  .awnix-modal-btn {
+    background: transparent; color: var(--text, #e6e8ec); border: 1px solid var(--line, rgba(255,255,255,0.08));
+    border-radius: 6px; padding: 5px 12px; font-size: 12px; cursor: pointer;
+  }
+  .awnix-modal-btn:hover { background: var(--surface-2, #1f2228); border-color: var(--line-strong, rgba(255,255,255,0.16)); }
+  .awnix-modal-btn.primary { background: rgba(110,168,254,0.14); border-color: rgba(110,168,254,0.32); color: #6ea8fe; font-weight: 500; }
+  .awnix-modal-btn.danger { background: rgba(224,108,117,0.14); border-color: rgba(224,108,117,0.36); color: #e06c75; font-weight: 500; }
+"""
+
+_FALLBACK_WIN_CONTROLS_HTML = (
+    '<div class="win-controls" aria-label="Window controls">\n'
+    '  <button class="win-btn" id="btn-win-min" type="button" title="Minimize">─</button>\n'
+    '  <button class="win-btn" id="btn-win-max" type="button" title="Maximize / Restore">□</button>\n'
+    '  <button class="win-btn win-close" id="btn-win-close" type="button" title="Close (Ctrl+W)">✕</button>\n'
+    '</div>'
+)
+
+_FALLBACK_MODAL_HTML = (
+    '<div class="awnix-modal-backdrop" id="awnix-modal" role="dialog" aria-modal="true" aria-labelledby="awnix-modal-title">\n'
+    '  <div class="awnix-modal-card">\n'
+    '    <div class="awnix-modal-title" id="awnix-modal-title"></div>\n'
+    '    <div class="awnix-modal-msg" id="awnix-modal-msg" style="display:none"></div>\n'
+    '    <input class="awnix-modal-input" id="awnix-modal-input" type="text" spellcheck="false" autocomplete="off" style="display:none" />\n'
+    '    <div class="awnix-modal-actions">\n'
+    '      <button class="awnix-modal-btn" id="awnix-modal-cancel" type="button">Cancel</button>\n'
+    '      <button class="awnix-modal-btn primary" id="awnix-modal-ok" type="button">Confirm</button>\n'
+    '    </div>\n'
+    '  </div>\n'
+    '</div>'
+)
+
+_FALLBACK_WIN_CONTROLS_JS = r"""
+(function () {
+  if (window.__awnixWinControlsInit) return;
+  window.__awnixWinControlsInit = true;
+  let _activeModalClose = null;
+  function _winPost(ep) {
+    return fetch(ep, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => {});
+  }
+  function _openAwnixModal(opts) {
+    const o = opts || {};
+    if (_activeModalClose) _activeModalClose(null);
+    const backdrop = document.getElementById("awnix-modal");
+    const titleEl = document.getElementById("awnix-modal-title");
+    const msgEl = document.getElementById("awnix-modal-msg");
+    const inpEl = document.getElementById("awnix-modal-input");
+    const okBtn = document.getElementById("awnix-modal-ok");
+    const cancelBtn = document.getElementById("awnix-modal-cancel");
+    if (!backdrop || !titleEl || !okBtn || !cancelBtn) return Promise.resolve(null);
+    const useInput = !!o.input;
+    const danger = !!o.danger;
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (val) => {
+        if (settled) return;
+        settled = true;
+        backdrop.classList.remove("open");
+        backdrop.onclick = null; okBtn.onclick = null; cancelBtn.onclick = null;
+        if (inpEl) inpEl.onkeydown = null;
+        _activeModalClose = null;
+        resolve(val);
+      };
+      _activeModalClose = finish;
+      titleEl.textContent = o.title || "";
+      if (msgEl) { msgEl.textContent = o.message || ""; msgEl.style.display = o.message ? "block" : "none"; }
+      if (inpEl) { inpEl.style.display = useInput ? "block" : "none"; inpEl.placeholder = o.placeholder || ""; inpEl.value = o.defaultValue || ""; }
+      okBtn.textContent = o.confirmLabel || "Confirm";
+      okBtn.classList.toggle("danger", danger);
+      okBtn.classList.toggle("primary", !danger);
+      okBtn.onclick = () => finish(useInput ? (inpEl ? inpEl.value.trim() : "") : true);
+      cancelBtn.onclick = () => finish(null);
+      backdrop.onclick = (ev) => { if (ev.target === backdrop) finish(null); };
+      if (inpEl) {
+        inpEl.onkeydown = (ev) => {
+          if (ev.key === "Enter") { ev.preventDefault(); ev.stopPropagation(); finish(inpEl.value.trim()); }
+          else if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); finish(null); }
+        };
+      }
+      backdrop.classList.add("open");
+      setTimeout(() => { if (useInput && inpEl) { inpEl.focus(); inpEl.select(); } else okBtn.focus(); }, 0);
+    });
+  }
+  window.showInputModal = (opts) => _openAwnixModal(Object.assign({ input: true, confirmLabel: "Save" }, opts || {}));
+  window.showConfirmModal = (opts) => _openAwnixModal(Object.assign({ input: false, confirmLabel: "Confirm" }, opts || {})).then((v) => v === true);
+  window.closeAppWindow = () => _winPost("/api/win/close").then(() => { try { window.close(); } catch (_) {} });
+  function _bind() {
+    const bMin = document.getElementById("btn-win-min");
+    const bMax = document.getElementById("btn-win-max");
+    const bCls = document.getElementById("btn-win-close");
+    if (bMin) bMin.addEventListener("click", (e) => { e.stopPropagation(); _winPost("/api/win/minimize"); });
+    if (bMax) bMax.addEventListener("click", (e) => { e.stopPropagation(); _winPost("/api/win/fullscreen"); });
+    if (bCls) bCls.addEventListener("click", (e) => { e.stopPropagation(); window.closeAppWindow(); });
+    document.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && (e.key === "w" || e.key === "W")) { e.preventDefault(); window.closeAppWindow(); }
+      else if (e.key === "Escape" && _activeModalClose) { e.preventDefault(); _activeModalClose(null); }
+    });
+    const bar = document.querySelector(window.AWNIX_DRAG_SELECTOR || "[data-awnix-drag], .topbar, header");
+    if (bar && !bar.dataset.awnixDragBound) {
+      bar.dataset.awnixDragBound = "1";
+      bar.style.userSelect = "none";
+      let down = false, started = false, sx = 0, sy = 0, lastSend = 0, pid = null;
+      bar.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0 || e.target.closest("button,input,select,a,.win-controls")) return;
+        down = true; started = false; sx = e.clientX; sy = e.clientY; pid = e.pointerId;
+      });
+      bar.addEventListener("pointermove", (e) => {
+        if (!down) return;
+        if (!started) {
+          if (Math.hypot(e.clientX - sx, e.clientY - sy) < 5) return;
+          started = true;
+          try { bar.setPointerCapture(pid); } catch (_) {}
+          _winPost("/api/win/drag_start");
+          return;
+        }
+        const now = performance.now();
+        if (now - lastSend < 16) return;
+        lastSend = now;
+        _winPost("/api/win/drag_move");
+      });
+      const endDrag = () => {
+        if (!down) return;
+        down = false; started = false;
+        if (pid !== null) { try { bar.releasePointerCapture(pid); } catch (_) {} pid = null; }
+      };
+      bar.addEventListener("pointerup", endDrag);
+      bar.addEventListener("pointercancel", endDrag);
+      bar.addEventListener("dblclick", (e) => {
+        if (e.target.closest("button,input,select,a,.win-controls")) return;
+        _winPost("/api/win/fullscreen");
+      });
+    }
+  }
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", _bind);
+  else _bind();
+})();
+"""
+
+
+def _mc_win_assets() -> Tuple[str, str, str, str]:
+    if _win_ctl is not None:
+        return (
+            getattr(_win_ctl, "WIN_CONTROLS_CSS", _FALLBACK_WIN_CONTROLS_CSS),
+            getattr(_win_ctl, "WIN_CONTROLS_HTML", _FALLBACK_WIN_CONTROLS_HTML),
+            getattr(_win_ctl, "MODAL_HTML", _FALLBACK_MODAL_HTML),
+            getattr(_win_ctl, "WIN_CONTROLS_JS", _FALLBACK_WIN_CONTROLS_JS),
+        )
+    return (
+        _FALLBACK_WIN_CONTROLS_CSS,
+        _FALLBACK_WIN_CONTROLS_HTML,
+        _FALLBACK_MODAL_HTML,
+        _FALLBACK_WIN_CONTROLS_JS,
+    )
+
+
+def _mc_send_bytes_safe(handler: http.server.BaseHTTPRequestHandler, code: int, body: bytes, ctype: str = "application/json", extra_headers: Optional[Dict[str, str]] = None) -> None:
+    if _win_ctl is not None and not extra_headers and getattr(handler, "command", "GET") != "HEAD":
+        _win_ctl.send_bytes_safe(handler, code, body, ctype=ctype)
+        return
+    try:
+        handler.send_response(code)
+        handler.send_header("Content-Type", ctype)
+        handler.send_header("Content-Length", str(len(body)))
+        handler.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                handler.send_header(k, v)
+        handler.end_headers()
+        if getattr(handler, "command", "GET") != "HEAD":
+            handler.wfile.write(body)
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+
+
+def _mc_handle_win_control(path: str) -> Tuple[int, Dict[str, Any]]:
+    if _win_ctl is not None:
+        return _win_ctl.handle_win_control(path, class_hints=_MC_CLASS_HINTS, title_hints=_MC_TITLE_HINTS)
+    if _awnix_wm is None:
+        return 503, {"ok": False, "error": "awnix_wm unavailable"}
+    try:
+        if path == "/api/win/fullscreen":
+            _awnix_wm.hypr_dispatch("fullscreen", "1")
+            return 200, {"ok": True}
+        if path == "/api/win/close":
+            aw = _awnix_wm.hypr_json(["activewindow"]) or {}
+            addr = str(aw.get("address") or "")
+            if addr:
+                _awnix_wm.hypr_dispatch("closewindow", f"address:{addr}")
+            return 200, {"ok": True}
+        if path == "/api/win/minimize":
+            aw = _awnix_wm.hypr_json(["activewindow"]) or {}
+            addr = str(aw.get("address") or "")
+            if addr:
+                _awnix_wm.hypr_dispatch("movetoworkspacesilent", f"special:minimized,address:{addr}")
+            return 200, {"ok": True}
+        if path == "/api/win/drag_start":
+            aw = _awnix_wm.hypr_json(["activewindow"]) or {}
+            addr = str(aw.get("address") or "")
+            at = aw.get("at") or [0, 0]
+            cp = (_awnix_wm.hypr_socket("cursorpos", timeout=0.5) or "").strip()
+            if not cp:
+                return 503, {"ok": False, "error": "cursorpos unavailable"}
+            cx, cy = [int(v.strip()) for v in cp.split(",", 1)]
+            if addr and not aw.get("floating"):
+                if not _awnix_wm.is_special_workspace(aw) and _awnix_wm.classify_window(aw).get("manageable"):
+                    _awnix_wm.hypr_dispatch("setfloating", f"address:{addr}")
+            _MC_WIN_DRAG.update({"addr": addr, "ox": int(at[0]), "oy": int(at[1]), "cx": cx, "cy": cy})
+            return 200, {"ok": True}
+        if path == "/api/win/drag_move" and _MC_WIN_DRAG.get("addr"):
+            cp = (_awnix_wm.hypr_socket("cursorpos", timeout=0.5) or "").strip()
+            if not cp:
+                return 503, {"ok": False, "error": "cursorpos unavailable"}
+            cx, cy = [int(v.strip()) for v in cp.split(",", 1)]
+            nx = _MC_WIN_DRAG["ox"] + (cx - _MC_WIN_DRAG["cx"])
+            ny = max(30, _MC_WIN_DRAG["oy"] + (cy - _MC_WIN_DRAG["cy"]))
+            _awnix_wm.hypr_dispatch("movewindowpixel", f"exact {nx} {ny},address:{_MC_WIN_DRAG['addr']}")
+            return 200, {"ok": True}
+        return 200, {"ok": True}
+    except Exception as exc:
+        return 500, {"ok": False, "error": str(exc)}
+
+
+def _mc_workspace_state(home: Optional[Path] = None) -> Dict[str, Any]:
+    if _ws_sync is not None:
+        return _ws_sync.get_workspace_state(home=home)
+    h = (home or Path.home()).expanduser()
+    auth_doc = _read_json_dict_safe(h / ".aither" / "auth.json")
+    has_tok = bool(auth_doc.get("access_token") or auth_doc.get("token") or auth_doc.get("session_token"))
+    ws = _load_workspace_record(home=h)
+    slug = str(ws.get("slug") or "local").strip().lower()
+    raw_ws_doc = _read_json_dict_safe(h / ".aither" / "workspace.json")
+    cfg_ws_doc = _read_json_dict_safe(h / ".config" / "awnix" / "workspace.json")
+    is_local = (not raw_ws_doc and not cfg_ws_doc) or bool((raw_ws_doc or cfg_ws_doc).get("standalone"))
+    workspaces: List[Dict[str, Any]] = [
+        {"id": "local", "slug": "local", "label": "On This PC", "portal_url": ""},
+    ]
+    if slug and slug != "local":
+        workspaces.append({
+            "id": str(ws.get("tenant_id") or ws.get("id") or slug),
+            "slug": slug,
+            "label": str(ws.get("brand") or ws.get("name") or slug),
+            "portal_url": str(ws.get("portal_url") or ""),
+        })
+    raw_list = auth_doc.get("workspaces")
+    if isinstance(raw_list, list):
+        seen = {w["slug"] for w in workspaces}
+        for item in raw_list:
+            if not isinstance(item, dict):
+                continue
+            islug = str(item.get("slug") or item.get("id") or "").strip().lower()
+            if islug and islug not in seen:
+                seen.add(islug)
+                workspaces.append({
+                    "id": str(item.get("tenant_id") or item.get("id") or islug),
+                    "slug": islug,
+                    "label": str(item.get("name") or item.get("brand") or item.get("label") or islug),
+                    "portal_url": str(item.get("portal_url") or ""),
+                })
+    status = "unauthenticated" if not has_tok else ("local-only" if is_local else "local-only")
+    return {
+        "ok": True,
+        "status": status,
+        "authenticated": has_tok,
+        "user_label": str(auth_doc.get("email") or ""),
+        "active_workspace": {
+            "id": "local" if is_local else str(ws.get("tenant_id") or ws.get("id") or slug),
+            "slug": "local" if is_local else slug,
+            "name": "On This PC" if is_local else str(ws.get("name") or ws.get("brand") or slug),
+            "brand": "On This PC" if is_local else str(ws.get("brand") or ws.get("name") or slug),
+            "label": "On This PC" if is_local else str(ws.get("brand") or ws.get("name") or slug),
+            "standalone": is_local,
+            "portal_url": "" if is_local else str(ws.get("portal_url") or "https://app.aitherium.com"),
+        },
+        "workspaces": workspaces,
+        "portal_url": "" if is_local else str(ws.get("portal_url") or "https://app.aitherium.com"),
+        "last_synced_at": str(raw_ws_doc.get("last_synced_at") or raw_ws_doc.get("updated_at") or "") or None,
+        "pending_changes": False,
+        "error": None,
+    }
+
+
+def _mc_workspace_select(data: Dict[str, Any], home: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+    ws_id = str(data.get("workspace_id") or data.get("id") or data.get("slug") or "").strip()
+    if not ws_id:
+        return 400, {"ok": False, "error": "workspace_id required"}
+    label = str(data.get("label") or data.get("name") or "").strip() or None
+    slug = str(data.get("slug") or "").strip().lower() or None
+    if _ws_sync is not None:
+        res = _ws_sync.set_active_workspace(ws_id, home=home, label=label, slug=slug)
+        return 200 if res.get("status") != "error" else 400, res
+    h = (home or Path.home()).expanduser()
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if ws_id.lower() in ("local", "on-this-pc"):
+        rec = {
+            "schema_version": 1,
+            "id": "local",
+            "name": "On This PC",
+            "brand": "On This PC",
+            "slug": "local",
+            "tenant_id": "",
+            "standalone": True,
+            "portal_url": "",
+            "updated_at": now_iso,
+        }
+        _atomic_write_json(h / ".aither" / "workspace.json", rec)
+        _atomic_write_json(h / ".config" / "awnix" / "workspace.json", rec)
+    else:
+        tgt: Dict[str, Any] = {"id": ws_id, "tenant_id": ws_id if ws_id.startswith("tnt_") else ""}
+        if label:
+            tgt["name"] = label
+            tgt["brand"] = label
+        if slug:
+            tgt["slug"] = slug
+        rec = _save_workspace_record(tgt, home=h)
+        _atomic_write_json(h / ".config" / "awnix" / "workspace.json", rec)
+    return 200, _mc_workspace_state(home=h)
+
+
+def _mc_workspace_sync_now(home: Optional[Path] = None) -> Dict[str, Any]:
+    if _ws_sync is not None:
+        return _ws_sync.sync_workspace_now(home=home, timeout=4.0)
+    st = _mc_workspace_state(home=home)
+    if st.get("status") == "unauthenticated":
+        return {**st, "error": None}
+    return {**st, "status": "local-only", "error": None}
+
+try:
     from voice_room import a2a_mesh as _a2a_mesh  # type: ignore[import-not-found]
     from voice_room import cognitive_console as _cog  # type: ignore[import-not-found]
     _a2a_mesh._load_mesh_env()
@@ -253,7 +617,7 @@ def _lookup_local_cloner_voice(spirit_id: str) -> Optional[str]:
 
 SPIRITS: List[Dict[str, Any]] = [
     {
-        "id": "aither", "name": "Aither", "role": "Orchestrator", "color": "#00E5FF", "speed": 1.02,
+        "id": "aither", "name": "Aither", "role": "Orchestrator", "color": "#6ea8fe", "speed": 1.02,
         "aliases": ["aither"],
         "keywords": ["plan", "summary", "status", "overview", "coordinate", "time", "fleet"],
         "sys": "You are Aither, Prime Spirit & Orchestrator in a live voice room with David and the team. Speak naturally, warmly, and concisely in 1-2 spoken sentences (no markdown, no bullet lists).",
@@ -265,7 +629,7 @@ SPIRITS: List[Dict[str, Any]] = [
         "sys": "You are Atlas, Ops & Infrastructure lead in a live voice room with David and the team. Speak naturally in 1-2 crisp spoken sentences focused on systems, hardware, and execution (no markdown).",
     },
     {
-        "id": "demiurge", "name": "Demiurge", "role": "Code & Arch", "color": "#8B5CF6", "speed": 0.94,
+        "id": "demiurge", "name": "Demiurge", "role": "Code & Arch", "color": "#9b87f5", "speed": 0.94,
         "aliases": ["demiurge", "demi"],
         "keywords": ["code", "bug", "python", "rust", "cuda", "api", "build", "compile", "refactor", "architecture", "test", "script", "fix"],
         "sys": "You are Demiurge, Code & Systems Architect in a live voice room with David and the team. Speak naturally in 1-2 sharp spoken sentences focused on implementation and engineering tradeoffs (no markdown).",
@@ -347,11 +711,7 @@ def _hypr_env() -> Dict[str, str]:
 def hypr_json(cmd: List[str]) -> Any:
     if _awnix_wm is not None:
         return _awnix_wm.hypr_json(cmd)
-    try:
-        out = subprocess.check_output(["hyprctl", *cmd, "-j"], env=_hypr_env(), text=True, stderr=subprocess.DEVNULL, timeout=1.2)
-        return json.loads(out)
-    except Exception:
-        return None
+    return None
 
 
 def _spawn(cmd: List[str]) -> None:
@@ -555,11 +915,11 @@ def _live_fleet_snapshot(include_remote: bool = True) -> str:
         except Exception:
             parts.append("DGX_Spark(:8124)=unreachable")
     try:
-        aw = subprocess.check_output(["hyprctl", "activewindow"], text=True, timeout=0.8, stderr=subprocess.DEVNULL)
-        for ln in aw.splitlines():
-            if "title:" in ln:
-                parts.append(f"active_window={ln.split('title:',1)[1].strip()[:60]}")
-                break
+        if _awnix_wm is not None:
+            aw = _awnix_wm.hypr_json(["activewindow"]) or {}
+            title = str(aw.get("title") or "").strip()
+            if title:
+                parts.append(f"active_window={title[:60]}")
     except Exception:
         pass
     try:
@@ -1019,8 +1379,8 @@ def _run_room_tool(cmd: str, arg: str = "", mode: str = (_a2a_mesh.DEFAULT_MODE 
         return _live_fleet_snapshot(include_remote=(mode != "local_5070")), ""
     if cmd_low.startswith("windows"):
         try:
-            out = subprocess.check_output(["hyprctl", "clients"], text=True, timeout=1.5, stderr=subprocess.DEVNULL)
-            titles = [ln.split("title:", 1)[1].strip() for ln in out.splitlines() if "title:" in ln]
+            clients = (_awnix_wm.hypr_json(["clients"]) or []) if _awnix_wm is not None else []
+            titles = [str(c.get("title") or "").strip() for c in clients if isinstance(c, dict) and str(c.get("title") or "").strip()]
             return "Open windows: " + ", ".join(titles[:10]), ""
         except Exception as e:
             return f"error: {e}", ""
@@ -1058,7 +1418,7 @@ class LiveVoiceRoom:
                 "sender": "aither",
                 "name": "Aither",
                 "role": "Orchestrator",
-                "color": "#00E5FF",
+                "color": "#6ea8fe",
                 "text": "Room is live. Speak naturally to any of us by name, or ask the whole team to work through something together.",
                 "ts": time.strftime("%I:%M %p"),
                 "meta": "room ready",
@@ -1680,7 +2040,7 @@ class LiveVoiceRoom:
         if source == "voice" and norm in STOP_PHRASES:
             self.add_msg("user", "David", "voice", "#94A3B8", text, "paused mic")
             self.set_mic(False)
-            self.add_msg("aither", "Aither", "Orchestrator", "#00E5FF", "Paused the room mic. Click Live Mic whenever you want to talk again.", "mic paused")
+            self.add_msg("aither", "Aither", "Orchestrator", "#6ea8fe", "Paused the room mic. Click Live Mic whenever you want to talk again.", "mic paused")
             return
 
         with self.turn_lock:
@@ -1965,197 +2325,333 @@ HTML_PAGE = r"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8"/>
-<title>AitherOS — Command Center</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Aither Command Center</title>
 <style>
   :root {
-    --bg: #05070E; --panel: #0A0E19; --card: #0F1526; --line: rgba(148,163,184,0.15);
-    --cyan: #00E5FF; --violet: #8B5CF6; --green: #34D399; --amber: #F59E0B; --red: #FB7185;
-    --text: #E8F0F8; --muted: #8B9BB4;
+    --bg: #111214;
+    --surface: #16181c;
+    --surface-2: #1f2228;
+    --surface-3: #272b33;
+    --line: rgba(255, 255, 255, 0.08);
+    --line-strong: rgba(255, 255, 255, 0.16);
+    --text: #e6e8ec;
+    --muted: #9096a2;
+    --subtle: #656c78;
+    --accent: #6ea8fe;
+    --accent-soft: rgba(110, 168, 254, 0.14);
+    --ok: #5cb874;
+    --ok-soft: rgba(92, 184, 116, 0.14);
+    --warn: #e5a83c;
+    --warn-soft: rgba(229, 168, 60, 0.14);
+    --danger: #e06c75;
+    --danger-soft: rgba(224, 108, 117, 0.14);
   }
-  * { box-sizing: border-box; }
+  * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: rgba(255,255,255,0.14) transparent; }
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.14); border-radius: 99px; }
   html, body {
-    margin:0; padding:0; height:100%; overflow:hidden;
-    background: radial-gradient(circle at 25% 0%, rgba(0,229,255,0.07), transparent 45%), var(--bg);
-    color: var(--text); font-family: "Inter", system-ui, sans-serif; font-size: 13.5px;
+    margin: 0; padding: 0; height: 100%; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font-family: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-size: 13px; line-height: 1.45;
   }
-  .mono { font-family: "JetBrains Mono", ui-monospace, monospace; }
-  .shell { display: grid; grid-template-columns: 1fr 310px; grid-template-rows: 52px 1fr; height: 100vh; gap: 10px; padding: 10px; }
+  .mono { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .shell {
+    display: grid;
+    grid-template-columns: 1fr 300px;
+    grid-template-rows: 44px 36px 1fr;
+    height: 100vh;
+  }
 
+  /* Calm 44px Topbar / Titlebar */
   .topbar {
-    grid-column: 1 / -1; background: var(--panel); border: 1px solid rgba(0,229,255,0.30);
-    border-radius: 12px; display: flex; align-items: center; gap: 10px; padding: 0 14px;
+    grid-column: 1 / -1;
+    background: var(--surface);
+    border-bottom: 1px solid var(--line);
+    display: flex; align-items: center; gap: 10px;
+    padding: 0 12px 0 14px; min-width: 0;
   }
-  .brand { font-weight: 800; letter-spacing: 0.12em; color: var(--cyan); font-size: 13px; }
+  .brand {
+    font-weight: 600; font-size: 13.5px; letter-spacing: -0.01em;
+    color: var(--text); white-space: nowrap; flex-shrink: 0;
+  }
+  .topbar-right {
+    display: flex; align-items: center; gap: 6px; margin-left: auto; flex-shrink: 0;
+  }
   .btn {
-    background: rgba(255,255,255,0.05); color: var(--text); border: 1px solid var(--line);
-    border-radius: 8px; padding: 6px 12px; font-size: 12px; font-weight: 600; cursor: pointer;
-    display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
+    background: transparent; color: var(--text);
+    border: 1px solid var(--line); border-radius: 6px;
+    padding: 4px 10px; height: 28px; font-size: 12px; font-weight: 500;
+    cursor: pointer; display: inline-flex; align-items: center; gap: 5px;
+    white-space: nowrap; font-family: inherit; text-decoration: none;
+    transition: background .12s ease, border-color .12s ease, color .12s ease;
   }
-  .btn:hover { background: rgba(0,229,255,0.14); border-color: var(--cyan); color: #FFF; }
-  .btn.live-on { background: rgba(52,211,153,0.18); border-color: var(--green); color: var(--green); box-shadow: 0 0 14px rgba(52,211,153,0.25); }
-  .btn.primary { background: rgba(0,229,255,0.18); border-color: var(--cyan); color: var(--cyan); }
-  .btn.danger { border-color: rgba(251,113,133,0.45); color: var(--red); }
+  .btn:hover { background: var(--surface-2); border-color: var(--line-strong); color: #fff; }
+  .btn.ghost { border-color: transparent; color: var(--muted); }
+  .btn.ghost:hover { background: var(--surface-2); color: var(--text); border-color: transparent; }
+  .btn.live-on { background: var(--ok-soft); border-color: rgba(92,184,116,0.40); color: var(--ok); }
+  .btn.primary { background: var(--accent-soft); border-color: rgba(110,168,254,0.34); color: var(--accent); }
+  .btn.danger { background: var(--danger-soft); border-color: rgba(224,108,117,0.38); color: var(--danger); }
+
   .mode-toggle {
-    display: inline-flex; align-items: center; background: rgba(255,255,255,0.03);
-    border: 1px solid var(--line); border-radius: 9px; padding: 2px; gap: 2px;
+    display: inline-flex; align-items: center;
+    background: var(--bg); border: 1px solid var(--line);
+    border-radius: 6px; padding: 2px; gap: 2px; flex-shrink: 0;
   }
   .mode-btn {
-    background: transparent; border: 1px solid transparent; color: var(--muted);
-    border-radius: 7px; padding: 4px 10px; font-size: 11.5px; font-weight: 700; cursor: pointer;
-    white-space: nowrap; transition: all .15s;
+    background: transparent; border: none; color: var(--muted);
+    border-radius: 4px; padding: 2px 8px; height: 22px;
+    font-size: 11px; font-weight: 500; cursor: pointer;
+    white-space: nowrap; font-family: inherit;
   }
-  .mode-btn:hover { color: #FFF; }
-  .mode-btn.active {
-    background: rgba(0,229,255,0.18); border-color: var(--cyan); color: var(--cyan);
-    box-shadow: 0 0 10px rgba(0,229,255,0.18);
+  .mode-btn:hover { color: var(--text); }
+  .mode-btn.active { background: var(--surface-3); color: var(--text); }
+  .mode-btn.active.local-on { background: var(--warn-soft); color: var(--warn); }
+
+  /* Compact Workspace Link & Sync Pill + Popover */
+  .ws-wrap { position: relative; flex-shrink: 0; }
+  .ws-pill {
+    display: inline-flex; align-items: center; gap: 6px; height: 26px;
+    padding: 0 9px; border-radius: 6px; background: var(--bg);
+    border: 1px solid var(--line); color: var(--text); font-size: 11.5px;
+    cursor: pointer; white-space: nowrap; font-family: inherit;
   }
-  .mode-btn.active.local-on {
-    background: rgba(245,158,11,0.18); border-color: var(--amber); color: var(--amber);
-    box-shadow: 0 0 10px rgba(245,158,11,0.18);
+  .ws-pill:hover { background: var(--surface-2); border-color: var(--line-strong); }
+  .ws-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--subtle); flex-shrink: 0; }
+  .ws-dot.online { background: var(--ok); }
+  .ws-dot.local-only { background: var(--muted); }
+  .ws-dot.unauthenticated { background: var(--warn); }
+  .ws-dot.error { background: var(--danger); }
+  .ws-state { color: var(--muted); font-size: 10.5px; }
+  .ws-pop {
+    position: absolute; top: calc(100% + 6px); left: 0; width: 280px; z-index: 200;
+    background: var(--surface); border: 1px solid var(--line-strong);
+    border-radius: 8px; padding: 10px; display: none; flex-direction: column; gap: 8px;
   }
+  .ws-pop.open { display: flex; }
+  .ws-pop-hdr { display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: var(--muted); }
+  .ws-pop-list { display: flex; flex-direction: column; gap: 3px; max-height: 160px; overflow-y: auto; }
+  .ws-opt {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 5px 8px; border-radius: 6px; border: 1px solid transparent;
+    background: transparent; color: var(--text); font-size: 12px; cursor: pointer;
+    text-align: left; font-family: inherit; width: 100%;
+  }
+  .ws-opt:hover { background: var(--surface-2); }
+  .ws-opt.active { background: var(--accent-soft); border-color: rgba(110,168,254,0.3); color: var(--accent); }
+  .ws-pop-err { font-size: 11px; color: var(--warn); line-height: 1.35; }
+  .ws-pop-acts { display: flex; gap: 6px; padding-top: 6px; border-top: 1px solid var(--line); }
+  .ws-pop-acts .btn { flex: 1; justify-content: center; height: 26px; font-size: 11.5px; }
+
+  /* Slim single-row section navigation */
+  .navstrip {
+    grid-column: 1 / -1;
+    display: flex; align-items: center; gap: 2px;
+    padding: 0 12px; background: var(--bg);
+    border-bottom: 1px solid var(--line);
+    overflow-x: auto; scrollbar-width: none;
+  }
+  .navstrip::-webkit-scrollbar { display: none; }
+  .nav-link {
+    display: inline-flex; align-items: center; height: 26px; padding: 0 10px;
+    border-radius: 5px; font-size: 12px; font-weight: 500;
+    color: var(--muted); text-decoration: none; white-space: nowrap; flex-shrink: 0;
+  }
+  .nav-link:hover { background: var(--surface-2); color: var(--text); }
 
   .pane {
-    background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
-    display: flex; flex-direction: column; overflow: hidden; min-height: 0;
+    display: flex; flex-direction: column; overflow: hidden; min-height: 0; min-width: 0;
+    background: var(--bg);
+  }
+  .side-pane {
+    background: var(--surface); border-left: 1px solid var(--line);
   }
 
   /* Presence bar */
   .presence {
-    display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 10px 14px;
-    border-bottom: 1px solid var(--line); background: rgba(6,9,17,0.7);
+    display: flex; align-items: center; flex-wrap: wrap; gap: 5px;
+    padding: 10px 16px; border-bottom: 1px solid var(--line); background: var(--surface);
   }
   .pill {
-    padding: 5px 10px; border-radius: 99px; font-size: 11.5px; font-weight: 700; cursor: pointer;
-    border: 1px solid var(--line); background: rgba(255,255,255,0.03); color: var(--muted);
-    display: inline-flex; align-items: center; gap: 6px; transition: all .15s;
+    padding: 3px 9px; border-radius: 99px; font-size: 11.5px; font-weight: 500;
+    cursor: pointer; border: 1px solid var(--line); background: transparent;
+    color: var(--muted); display: inline-flex; align-items: center; gap: 6px;
+    font-family: inherit;
   }
-  .pill.on { color: #F1F5F9; background: rgba(255,255,255,0.06); border-color: rgba(148,163,184,0.34); }
-  .pill.speaking { border-color: var(--green); background: rgba(52,211,153,0.18); color: #FFF; box-shadow: 0 0 14px rgba(52,211,153,0.40); }
-  .pill.thinking { border-color: var(--cyan); background: rgba(0,229,255,0.16); color: #FFF; }
-  .pdot { width: 7px; height: 7px; border-radius: 50%; }
+  .pill:hover { background: var(--surface-2); color: var(--text); }
+  .pill.on { color: var(--text); background: var(--surface-2); border-color: var(--line-strong); }
+  .pill.speaking { border-color: rgba(92,184,116,0.55); background: var(--ok-soft); color: var(--ok); }
+  .pill.thinking { border-color: rgba(110,168,254,0.45); background: var(--accent-soft); color: var(--accent); }
+  .pdot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
+  .prole { font-size: 10.5px; color: var(--subtle); }
+  .pill.on .prole { color: var(--muted); }
 
-  /* Flowing multi-agent chat feed */
-  .feed { flex: 1; overflow-y: auto; padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; }
-  .msg { display: flex; flex-direction: column; gap: 4px; max-width: 82%; }
+  /* Chat feed */
+  .feed { flex: 1; overflow-y: auto; padding: 18px 20px; display: flex; flex-direction: column; gap: 14px; }
+  .msg { display: flex; flex-direction: column; gap: 4px; max-width: 78%; }
   .msg.user { align-self: flex-end; align-items: flex-end; }
   .msg.agent { align-self: flex-start; align-items: flex-start; }
-  .msg-hdr { display: flex; align-items: center; gap: 8px; font-size: 11.5px; }
-  .msg-name { font-weight: 800; }
-  .msg-meta { font-size: 10.5px; color: var(--muted); }
+  .msg-hdr { display: flex; align-items: baseline; gap: 8px; font-size: 11.5px; }
+  .msg-name { font-weight: 600; }
+  .msg-meta { font-size: 10.5px; color: var(--subtle); }
   .bubble {
-    padding: 10px 14px; border-radius: 12px; line-height: 1.5; font-size: 13.5px;
-    border: 1px solid var(--line); background: var(--card); color: #E8F0F8;
+    padding: 9px 13px; border-radius: 8px; line-height: 1.5; font-size: 13px;
+    border: 1px solid var(--line); background: var(--surface); color: var(--text);
   }
   .msg.user .bubble {
-    background: linear-gradient(135deg, rgba(0,229,255,0.16), rgba(139,92,246,0.18));
-    border-color: rgba(0,229,255,0.42); color: #FFFFFF;
+    background: var(--accent-soft); border-color: rgba(110,168,254,0.32); color: var(--text);
   }
 
-  /* Live Mic Bar + Text Input */
+  /* Composer */
   .composer {
-    padding: 10px 14px; border-top: 1px solid var(--line); background: #070A13;
-    display: flex; flex-direction: column; gap: 8px;
+    padding: 10px 16px 12px; border-top: 1px solid var(--line); background: var(--surface);
+    display: flex; flex-direction: column; gap: 7px;
   }
   .voice-strip { display: flex; align-items: center; gap: 10px; font-size: 11.5px; color: var(--muted); }
-  .meter { flex: 1; height: 5px; background: #141C2E; border-radius: 99px; overflow: hidden; }
-  .meter-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--cyan), var(--green)); transition: width 70ms linear; }
+  .meter { flex: 1; height: 3px; background: var(--surface-3); border-radius: 99px; overflow: hidden; }
+  .meter-fill { height: 100%; width: 0%; background: var(--ok); transition: width 70ms linear; }
   .input-row { display: flex; gap: 8px; }
   .input-row input {
-    flex: 1; background: #0D1323; border: 1px solid rgba(0,229,255,0.32); border-radius: 9px;
-    color: #FFF; padding: 9px 12px; font-size: 13.5px; outline: none;
+    flex: 1; height: 36px; background: var(--bg); border: 1px solid var(--line-strong);
+    border-radius: 6px; color: var(--text); padding: 0 12px; font-size: 13px;
+    font-family: inherit; outline: none;
   }
+  .input-row input:focus { border-color: var(--accent); }
+  .input-row .btn { height: 36px; padding: 0 14px; }
 
-  /* Compact Right Sidebar */
-  .side-body { flex: 1; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 10px; }
-  .sec-hdr { font-size: 10px; font-weight: 800; letter-spacing: 0.14em; color: var(--muted); text-transform: uppercase; }
-  .fcard { background: var(--card); border: 1px solid var(--line); border-radius: 9px; padding: 8px 10px; display: flex; flex-direction: column; gap: 4px; }
-  .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
-  .dot.on { background: var(--green); box-shadow: 0 0 8px rgba(52,211,153,0.7); }
-  .dot.off { background: #475569; }
-  .wrow { display: flex; align-items: center; gap: 5px; padding: 5px 7px; border-radius: 7px; background: var(--card); border: 1px solid var(--line); }
+  /* Right Sidebar */
+  .side-body { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+  .sec-hdr {
+    font-size: 10.5px; font-weight: 600; letter-spacing: 0.06em;
+    color: var(--subtle); text-transform: uppercase; margin-top: 6px;
+  }
+  .sec-hdr:first-child { margin-top: 0; }
+  .fcard {
+    background: var(--bg); border: 1px solid var(--line); border-radius: 7px;
+    padding: 8px 10px; display: flex; flex-direction: column; gap: 4px;
+  }
+  .dot { width: 6px; height: 6px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+  .dot.on { background: var(--ok); }
+  .dot.off { background: var(--subtle); }
+  .wrow {
+    display: flex; align-items: center; gap: 6px; padding: 5px 8px;
+    border-radius: 6px; background: var(--bg); border: 1px solid var(--line);
+  }
   .wtitle { flex: 1; font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
-  .wtitle:hover { color: var(--cyan); }
-  .ws-b { background: rgba(255,255,255,0.04); border: 1px solid var(--line); color: var(--muted); border-radius: 4px; padding: 1px 5px; font-size: 10px; cursor: pointer; }
-  .ws-b:hover { border-color: var(--cyan); color: #FFF; }
+  .wtitle:hover { color: var(--accent); }
+  .ws-b {
+    background: transparent; border: 1px solid var(--line); color: var(--muted);
+    border-radius: 5px; padding: 1px 6px; font-size: 10.5px; cursor: pointer; font-family: inherit;
+  }
+  .ws-b:hover { background: var(--surface-2); border-color: var(--line-strong); color: var(--text); }
+  .ext-row { display: flex; gap: 6px; }
+  .ext-row .btn { flex: 1; justify-content: center; height: 28px; font-size: 11.5px; }
+  /*__AWNIX_WIN_CSS__*/
 </style>
 </head>
 <body>
 <div class="shell">
-  <div class="topbar">
-    <span class="brand mono">✦ AITHER COMMAND CENTER · LIVE MULTI-AGENT ROOM</span>
+  <header class="topbar" data-awnix-drag="1">
+    <span class="brand">Aither Command Center</span>
     <div class="mode-toggle" id="mode-toggle" role="group" aria-label="Routing Posture">
-      <button class="mode-btn mono" id="btn-mode-local" onclick="setMode('local_5070')">Local 5070</button>
-      <button class="mode-btn mono active" id="btn-mode-mesh" onclick="setMode('a2a_mesh')">3-Node A2A Mesh</button>
+      <button class="mode-btn" id="btn-mode-local" type="button" onclick="setMode('local_5070')">Local 5070</button>
+      <button class="mode-btn active" id="btn-mode-mesh" type="button" onclick="setMode('a2a_mesh')">A2A Mesh</button>
     </div>
-    <span style="flex:1"></span>
-    <a class="btn" style="text-decoration:none" href="/chat">✦ AitherChat DMs</a>
-    <a class="btn" style="text-decoration:none" href="/aeon">⌘ Aeon Ops</a>
-    <a class="btn" style="text-decoration:none" href="/brain">◈ 6-Pillars</a>
-    <a class="btn" style="text-decoration:none" href="/dreams">☾ Dreams &amp; Sense</a>
-    <a class="btn" style="text-decoration:none" href="/tasks">⚙ Processes</a>
-    <a class="btn" style="text-decoration:none" href="/decisions">✓ Decisions</a>
-    <a class="btn" style="text-decoration:none" href="/fleet">◈ Fleet Drift</a>
-    <a class="btn" style="text-decoration:none" href="/security">◈ Security</a>
-    <a class="btn" style="text-decoration:none" href="/model-forge">◈ Model Forge</a>
-    <a class="btn" style="text-decoration:none" href="/phone-twin" target="_blank">📱 Phone Twin</a>
-    <button class="btn live-on" id="btn-mic" onclick="toggleMic()">🎙 Live Room Mic: ON</button>
-    <button class="btn primary" id="btn-tts" onclick="toggleTts()">🔊 Voices: ON</button>
-    <button class="btn danger" id="btn-stop" onclick="stopSpeaking()" style="display:none">■ Interrupt</button>
-    <button class="btn" onclick="clearRoom()">Clear</button>
-  </div>
+    <div class="ws-wrap" id="ws-wrap">
+      <button class="ws-pill" id="ws-pill" type="button" onclick="toggleWsMenu(event)" title="Workspace link and sync status">
+        <span class="ws-dot local-only" id="ws-dot"></span>
+        <span id="ws-label">On This PC</span>
+        <span class="ws-state mono" id="ws-state">local</span>
+      </button>
+      <div class="ws-pop" id="ws-pop" role="menu">
+        <div class="ws-pop-hdr">
+          <span>Workspace</span>
+          <span class="mono" id="ws-synced-lbl">local-only</span>
+        </div>
+        <div class="ws-pop-list" id="ws-pop-list"></div>
+        <div class="ws-pop-err" id="ws-pop-err" style="display:none"></div>
+        <div class="ws-pop-acts">
+          <button class="btn" type="button" id="btn-ws-sync" onclick="syncWorkspaceNow()">Sync Now</button>
+          <a class="btn primary" id="btn-ws-open" href="https://app.aitherium.com" target="_blank" rel="noopener">Open</a>
+        </div>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <button class="btn" id="btn-mic" type="button" onclick="toggleMic()">Mic: OFF</button>
+      <button class="btn primary" id="btn-tts" type="button" onclick="toggleTts()">Voices: ON</button>
+      <button class="btn danger" id="btn-stop" type="button" onclick="stopSpeaking()" style="display:none">Interrupt</button>
+      <button class="btn ghost" type="button" onclick="clearRoom()">Clear</button>
+      <!--__AWNIX_WIN_HTML__-->
+    </div>
+  </header>
 
-  <!-- MAIN: NATURAL MULTI-AGENT VOICE + TEXT ROOM -->
+  <nav class="navstrip" aria-label="Mission Control sections">
+    <a class="nav-link" href="/chat">AitherChat DMs</a>
+    <a class="nav-link" href="/aeon">Aeon Ops</a>
+    <a class="nav-link" href="/brain">6-Pillars</a>
+    <a class="nav-link" href="/dreams">Dreams &amp; Sense</a>
+    <a class="nav-link" href="/tasks">Processes</a>
+    <a class="nav-link" href="/decisions">Decisions</a>
+    <a class="nav-link" href="/fleet">Fleet Drift</a>
+    <a class="nav-link" href="/security">Security</a>
+    <a class="nav-link" href="/model-forge">Model Forge</a>
+    <a class="nav-link" href="/phone-twin" target="_blank" rel="noopener">Phone Twin</a>
+  </nav>
+
   <section class="pane">
     <div class="presence" id="presence"></div>
     <div class="feed" id="feed"></div>
     <div class="composer">
       <div class="voice-strip">
-        <span class="mono" id="phase-lbl" style="color:var(--green)">🎙 Listening — speak naturally to anyone or "hey team"…</span>
+        <span class="mono" id="phase-lbl">Mic paused — click Mic or type below</span>
         <div class="meter"><div class="meter-fill" id="meter-fill"></div></div>
       </div>
       <div class="input-row">
-        <input id="prompt" placeholder='Speak aloud naturally, or type here… (e.g. "Demiurge and Atlas, how should we split VRAM?" or "Hey team, brainstorm...")' />
-        <button class="btn primary" onclick="sendText()">Send</button>
+        <input id="prompt" placeholder='Message the room… (e.g. "Demiurge and Atlas, how should we split VRAM?")' />
+        <button class="btn primary" type="button" onclick="sendText()">Send</button>
       </div>
     </div>
   </section>
 
-  <!-- RIGHT: COMPACT FLEET + OPEN WINDOWS (ZERO REDUNDANCY) -->
-  <aside class="pane">
+  <aside class="pane side-pane">
     <div class="side-body">
-      <div class="sec-hdr">Hardware & AitherMesh Fleet</div>
+      <div class="sec-hdr">Hardware &amp; Fleet</div>
       <div class="fcard" id="gpu-card">Loading…</div>
       <div class="fcard" id="drift-summary-card">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
-          <span style="font-weight:700;font-size:11.5px">Fleet &amp; Tenant Drift</span>
-          <a href="/fleet" class="mono" style="font-size:10px;color:var(--cyan);text-decoration:none">Matrix ↗</a>
+          <span style="font-weight:600;font-size:12px">Fleet &amp; Tenant Drift</span>
+          <a href="/fleet" class="mono" style="font-size:10.5px;color:var(--accent);text-decoration:none">Matrix ↗</a>
         </div>
         <div id="drift-summary-line" class="mono" style="font-size:10.5px;color:var(--muted)">Loading drift matrix…</div>
-        <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:4px">
-          <button class="ws-b" onclick="mcPromoteRing('dev','staging')" title="Raise Decision Card to promote dev to staging">dev→staging</button>
-          <button class="ws-b" style="border-color:rgba(245,158,11,0.45);color:var(--amber)" onclick="mcPromoteRing('staging','prod')" title="Raise Decision Card to promote staging to prod">staging→prod</button>
+        <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:2px">
+          <button class="ws-b" type="button" onclick="mcPromoteRing('dev','staging')" title="Raise Decision Card to promote dev to staging">dev→staging</button>
+          <button class="ws-b" type="button" style="color:var(--warn)" onclick="mcPromoteRing('staging','prod')" title="Raise Decision Card to promote staging to prod">staging→prod</button>
         </div>
-        <div id="drift-promote-msg" class="mono" style="font-size:10px;color:var(--amber);display:none"></div>
+        <div id="drift-promote-msg" class="mono" style="font-size:10.5px;color:var(--warn);display:none"></div>
       </div>
-      <div id="fleet-list" style="display:flex;flex-direction:column;gap:6px"></div>
+      <div id="fleet-list" style="display:flex;flex-direction:column;gap:5px"></div>
 
-      <div class="sec-hdr" style="margin-top:6px">Open Windows</div>
-      <div id="win-list" style="display:flex;flex-direction:column;gap:5px"></div>
+      <div class="sec-hdr">Open Windows</div>
+      <div id="win-list" style="display:flex;flex-direction:column;gap:4px"></div>
 
       <div class="sec-hdr" style="margin-top:auto">Open Externally</div>
-      <div style="display:flex;gap:6px">
-        <button class="btn" style="flex:1;justify-content:center" onclick="act('cmd',{cmd:'$HOME/.local/bin/awnix-chat'})">AitherChat</button>
-        <button class="btn" style="flex:1;justify-content:center" onclick="act('cmd',{cmd:'$HOME/.local/bin/awnix-decisions'})">Decisions</button>
-        <button class="btn" style="flex:1;justify-content:center" onclick="act('cmd',{cmd:'$HOME/.local/bin/awnix-strata-files'})">Strata</button>
+      <div class="ext-row">
+        <button class="btn" type="button" onclick="act('cmd',{cmd:'$HOME/.local/bin/awnix-chat'})">Chat</button>
+        <button class="btn" type="button" onclick="act('cmd',{cmd:'$HOME/.local/bin/awnix-decisions'})">Decisions</button>
+        <button class="btn" type="button" onclick="act('cmd',{cmd:'$HOME/.local/bin/awnix-strata-files'})">Strata</button>
       </div>
     </div>
   </aside>
 </div>
+<!--__AWNIX_MODAL_HTML__-->
 
 <script>
 let spiritsMeta = [];
 let lastMsgCount = 0;
 let roomState = {mic_enabled: false, tts_enabled: true, active_spirits: [], phase: "idle", current_speaker: ""};
+let wsState = {status: "local-only", active_workspace: {id: "local", slug: "local", label: "On This PC"}, workspaces: [], portal_url: ""};
 
 async function api(url, opts) {
   const r = await fetch(url, opts);
@@ -2167,6 +2663,99 @@ async function act(action, extra = {}) {
   if (["focus","move_ws","close"].includes(action)) setTimeout(loadWindows, 200);
 }
 
+function renderWorkspaceState(d) {
+  if (!d || typeof d !== "object") return;
+  wsState = d;
+  const active = d.active_workspace || {id: "local", slug: "local", label: "On This PC"};
+  const status = String(d.status || "local-only");
+  const dot = document.getElementById("ws-dot");
+  if (dot) dot.className = "ws-dot " + status;
+  const lbl = document.getElementById("ws-label");
+  if (lbl) lbl.textContent = active.label || active.name || active.slug || "On This PC";
+  const stEl = document.getElementById("ws-state");
+  if (stEl) stEl.textContent = status === "unauthenticated" ? "sign in" : status;
+  const syncLbl = document.getElementById("ws-synced-lbl");
+  if (syncLbl) syncLbl.textContent = d.last_synced_at ? ("synced " + String(d.last_synced_at).slice(11, 16)) : status;
+  const errEl = document.getElementById("ws-pop-err");
+  if (errEl) {
+    if (d.error) { errEl.style.display = "block"; errEl.textContent = String(d.error); }
+    else { errEl.style.display = "none"; errEl.textContent = ""; }
+  }
+  const openBtn = document.getElementById("btn-ws-open");
+  if (openBtn) {
+    const pUrl = d.portal_url || active.portal_url || "https://app.aitherium.com";
+    openBtn.href = pUrl;
+  }
+  const listEl = document.getElementById("ws-pop-list");
+  if (listEl) {
+    listEl.innerHTML = "";
+    const items = Array.isArray(d.workspaces) && d.workspaces.length ? d.workspaces : [active];
+    items.forEach(w => {
+      const b = document.createElement("button");
+      b.type = "button";
+      const isAct = (w.id && w.id === active.id) || (w.slug && w.slug === active.slug);
+      b.className = "ws-opt" + (isAct ? " active" : "");
+      const nameSpan = document.createElement("span");
+      nameSpan.textContent = w.label || w.name || w.slug || w.id;
+      const slugSpan = document.createElement("span");
+      slugSpan.className = "mono";
+      slugSpan.style.fontSize = "10px";
+      slugSpan.style.color = "var(--subtle)";
+      slugSpan.textContent = w.slug || "";
+      b.appendChild(nameSpan);
+      b.appendChild(slugSpan);
+      b.onclick = () => selectWorkspace(w);
+      listEl.appendChild(b);
+    });
+  }
+}
+
+async function loadWorkspaceStatus() {
+  try {
+    const d = await api("/api/workspace/status");
+    renderWorkspaceState(d);
+  } catch (_) {}
+}
+
+function toggleWsMenu(ev) {
+  if (ev) ev.stopPropagation();
+  const pop = document.getElementById("ws-pop");
+  if (!pop) return;
+  pop.classList.toggle("open");
+  if (pop.classList.contains("open")) loadWorkspaceStatus();
+}
+
+async function selectWorkspace(w) {
+  try {
+    const d = await api("/api/workspace/select", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({workspace_id: w.id || w.slug, slug: w.slug, label: w.label || w.name}),
+    });
+    renderWorkspaceState(d);
+    const pop = document.getElementById("ws-pop");
+    if (pop) pop.classList.remove("open");
+  } catch (_) {}
+}
+
+async function syncWorkspaceNow() {
+  const btn = document.getElementById("btn-ws-sync");
+  if (btn) { btn.disabled = true; btn.textContent = "Syncing…"; }
+  try {
+    const d = await api("/api/workspace/sync", {method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"});
+    renderWorkspaceState(d);
+  } catch (_) {
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "Sync Now"; }
+  }
+}
+
+document.addEventListener("click", (e) => {
+  const wrap = document.getElementById("ws-wrap");
+  const pop = document.getElementById("ws-pop");
+  if (pop && wrap && !wrap.contains(e.target)) pop.classList.remove("open");
+});
+
 function renderPresence() {
   const el = document.getElementById("presence");
   el.innerHTML = "";
@@ -2174,11 +2763,20 @@ function renderPresence() {
   const thinkingSet = new Set(roomState.thinking_spirits || []);
   spiritsMeta.forEach(s => {
     const b = document.createElement("button");
+    b.type = "button";
     const isOn = activeSet.has(s.id);
     const isSpk = roomState.current_speaker === s.id && roomState.phase === "speaking";
     const isThk = thinkingSet.has(s.id) || (roomState.current_speaker === s.id && roomState.phase === "thinking");
     b.className = "pill" + (isOn ? " on" : "") + (isSpk ? " speaking" : isThk ? " thinking" : "");
-    b.innerHTML = `<span class="pdot" style="background:${isOn ? s.color : '#475569'}"></span>${s.name}<span style="font-size:10px;opacity:.65">${isSpk ? "🔊" : isThk ? "…" : s.role}</span>`;
+    const pdot = document.createElement("span");
+    pdot.className = "pdot";
+    pdot.style.background = isOn ? s.color : "#656c78";
+    const nm = document.createElement("span");
+    nm.textContent = s.name;
+    const rl = document.createElement("span");
+    rl.className = "prole";
+    rl.textContent = isSpk ? "speaking" : isThk ? "thinking" : s.role;
+    b.append(pdot, nm, rl);
     b.onclick = async () => {
       const next = new Set(roomState.active_spirits || []);
       if (next.has(s.id)) next.delete(s.id); else next.add(s.id);
@@ -2199,21 +2797,27 @@ function renderFeed(msgs) {
     const isUser = m.sender === "user";
     const row = document.createElement("div");
     row.className = "msg " + (isUser ? "user" : "agent");
-    row.innerHTML = `
-      <div class="msg-hdr">
-        <span class="msg-name" style="color:${isUser ? '#00E5FF' : m.color}">${m.name}</span>
-        <span class="msg-meta mono">${m.role || ""} · ${m.ts || ""}${m.meta ? " · " + m.meta : ""}</span>
-      </div>
-      <div class="bubble"></div>
-    `;
-    row.querySelector(".bubble").textContent = m.text;
+    const hdr = document.createElement("div");
+    hdr.className = "msg-hdr";
+    const nm = document.createElement("span");
+    nm.className = "msg-name";
+    nm.style.color = isUser ? "var(--accent)" : (m.color || "var(--text)");
+    nm.textContent = m.name || "";
+    const meta = document.createElement("span");
+    meta.className = "msg-meta mono";
+    meta.textContent = [m.role, m.ts, m.meta].filter(Boolean).join(" · ");
+    hdr.append(nm, meta);
+    const bub = document.createElement("div");
+    bub.className = "bubble";
+    bub.textContent = m.text || "";
     if (m.image_url) {
       const img = document.createElement("img");
       img.src = m.image_url;
       img.alt = "Generated image";
-      img.style.cssText = "display:block;max-width:340px;margin-top:8px;border-radius:8px;border:1px solid var(--line)";
-      row.querySelector(".bubble").appendChild(img);
+      img.style.cssText = "display:block;max-width:340px;margin-top:8px;border-radius:6px;border:1px solid var(--line)";
+      bub.appendChild(img);
     }
+    row.append(hdr, bub);
     el.appendChild(row);
   });
   el.scrollTop = el.scrollHeight;
@@ -2227,11 +2831,11 @@ async function pollRoom() {
     renderFeed(d.messages || []);
 
     const bm = document.getElementById("btn-mic");
-    bm.textContent = d.mic_enabled ? "🎙 Live Room Mic: ON" : "🎙 Live Room Mic: OFF";
+    bm.textContent = d.mic_enabled ? "Mic: ON" : "Mic: OFF";
     bm.classList.toggle("live-on", !!d.mic_enabled);
 
     const bt = document.getElementById("btn-tts");
-    bt.textContent = d.tts_enabled ? "🔊 Voices: ON" : "🔇 Voices: MUTED";
+    bt.textContent = d.tts_enabled ? "Voices: ON" : "Voices: OFF";
     bt.classList.toggle("primary", !!d.tts_enabled);
 
     const curMode = d.mode || "a2a_mesh";
@@ -2248,22 +2852,22 @@ async function pollRoom() {
 
     const thkList = d.thinking_spirits || [];
     const thkLabel = thkList.length > 1
-      ? `✦ ${thkList.join(", ")} thinking in parallel (shared KV)…`
-      : `✦ ${thkList[0] || d.current_speaker || "Team"} thinking…`;
+      ? `${thkList.join(", ")} thinking…`
+      : `${thkList[0] || d.current_speaker || "Team"} thinking…`;
     const spkLabel = thkList.length > 0
-      ? `🔊 ${d.current_speaker || "Team"} speaking · ${thkList.join(", ")} thinking…`
-      : `🔊 ${d.current_speaker || "Team"} speaking…`;
+      ? `${d.current_speaker || "Team"} speaking · ${thkList.join(", ")} thinking…`
+      : `${d.current_speaker || "Team"} speaking…`;
     const phaseMap = {
-      idle: "Mic paused — click Live Room Mic or type below",
-      listening: "🎙 Listening — speak naturally to anyone or say 'hey team'…",
-      hearing: "● Hearing you…",
-      transcribing: "… Transcribing your voice…",
+      idle: "Mic paused — click Mic or type below",
+      listening: "Listening — speak naturally to anyone or say 'hey team'",
+      hearing: "Hearing you…",
+      transcribing: "Transcribing…",
       thinking: thkLabel,
       speaking: spkLabel,
     };
     const pl = document.getElementById("phase-lbl");
     pl.textContent = phaseMap[d.phase] || d.phase;
-    pl.style.color = d.phase === "hearing" || d.phase === "speaking" ? "var(--green)" : (d.phase === "thinking" ? "var(--cyan)" : "var(--muted)");
+    pl.style.color = d.phase === "hearing" || d.phase === "speaking" ? "var(--ok)" : (d.phase === "thinking" ? "var(--accent)" : "var(--muted)");
     document.getElementById("meter-fill").style.width = `${Math.round((d.mic_level || 0) * 100)}%`;
   } catch (e) {}
 }
@@ -2301,9 +2905,9 @@ async function sendText() {
 async function loadFleet() {
   const d = await api("/api/fleet");
   document.getElementById("gpu-card").innerHTML = `
-    <div style="display:flex;justify-content:space-between;font-weight:700;font-size:12px">
-      <span>⚡ ${d.gpu.name}</span>
-      <span class="mono" style="color:var(--cyan)">${d.gpu.temp} · ${d.gpu.util}</span>
+    <div style="display:flex;justify-content:space-between;font-weight:600;font-size:12px">
+      <span>${d.gpu.name}</span>
+      <span class="mono" style="color:var(--accent)">${d.gpu.temp} · ${d.gpu.util}</span>
     </div>
     <div class="mono" style="font-size:10.5px;color:var(--muted)">VRAM ${d.gpu.mem_used}/${d.gpu.mem_total} · ${d.model}</div>
   `;
@@ -2313,14 +2917,14 @@ async function loadFleet() {
     const c = document.createElement("div");
     c.className = "fcard";
     c.innerHTML = `
-      <div style="display:flex;align-items:center;gap:6px;font-weight:700;font-size:12px">
+      <div style="display:flex;align-items:center;gap:6px;font-weight:500;font-size:12px">
         <span class="dot ${p.live ? "on" : "off"}"></span>
         <span>${p.hostname}</span>
         <span class="mono" style="margin-left:auto;font-size:10.5px;color:var(--muted)">${p.ip}</span>
       </div>
       <div style="display:flex;justify-content:space-between;align-items:center">
-        <span class="mono" style="font-size:10px;color:${p.live ? "var(--green)" : "var(--muted)"}">${p.ports.map(x=>":"+x).join(" ") || "tailnet"}</span>
-        <button class="ws-b" data-ssh>SSH</button>
+        <span class="mono" style="font-size:10px;color:${p.live ? "var(--ok)" : "var(--subtle)"}">${p.ports.map(x=>":"+x).join(" ") || "tailnet"}</span>
+        <button class="ws-b" type="button" data-ssh>SSH</button>
       </div>
     `;
     c.querySelector("[data-ssh]").onclick = () => act("ssh", {host: p.ip, label: p.hostname});
@@ -2337,7 +2941,7 @@ async function loadDriftSidebar() {
     const devs = (d.devices || []).length;
     const tens = (d.tenants || []).length;
     el.textContent = `${devs} dev · ${tens} ten | sync:${s.in_sync ?? 0} drift:${s.drifted ?? 0} gated:${s.gated ?? 0} off:${s.offline ?? 0}`;
-    el.style.color = (s.drifted || 0) > 0 ? "var(--red)" : ((s.gated || 0) > 0 ? "var(--amber)" : "var(--green)");
+    el.style.color = (s.drifted || 0) > 0 ? "var(--danger)" : ((s.gated || 0) > 0 ? "var(--warn)" : "var(--ok)");
   } catch (_) {
     el.textContent = "Drift matrix unavailable";
   }
@@ -2353,14 +2957,14 @@ async function mcPromoteRing(source, target) {
       body: JSON.stringify({source, target, require_card: true}),
     });
     if (msgEl) {
-      msgEl.style.color = d.ok !== false ? "var(--amber)" : "var(--red)";
+      msgEl.style.color = d.ok !== false ? "var(--warn)" : "var(--danger)";
       msgEl.textContent = d.ok !== false
         ? `Card ${d.card_id || "queued"} (${d.status || "pending_approval"})`
         : (d.error || "Promote failed");
     }
     loadDriftSidebar();
   } catch (e) {
-    if (msgEl) { msgEl.style.color = "var(--red)"; msgEl.textContent = "Promote error: " + e; }
+    if (msgEl) { msgEl.style.color = "var(--danger)"; msgEl.textContent = "Promote error: " + e; }
   }
 }
 
@@ -2372,72 +2976,68 @@ async function loadWindows() {
     const r = document.createElement("div");
     r.className = "wrow";
     const tag = w.ws_name.startsWith("special:") ? "BAR" : `W${w.ws}`;
-    r.innerHTML = `
-      <span class="mono" style="font-size:10px;color:var(--cyan)">${tag}</span>
-      <span class="wtitle" title="${w.title}">${w.title}</span>
-      <button class="ws-b" data-x style="color:var(--red)">✕</button>
-    `;
-    r.querySelector(".wtitle").onclick = () => act("focus", {addr: w.addr, ws: w.ws});
-    r.querySelector("[data-x]").onclick = () => act("close", {addr: w.addr});
+    const tSpan = document.createElement("span");
+    tSpan.className = "mono";
+    tSpan.style.cssText = "font-size:10px;color:var(--muted)";
+    tSpan.textContent = tag;
+    const titleSpan = document.createElement("span");
+    titleSpan.className = "wtitle";
+    titleSpan.title = w.title || "";
+    titleSpan.textContent = w.title || "";
+    titleSpan.onclick = () => act("focus", {addr: w.addr, ws: w.ws});
+    const xBtn = document.createElement("button");
+    xBtn.className = "ws-b";
+    xBtn.type = "button";
+    xBtn.style.color = "var(--danger)";
+    xBtn.textContent = "✕";
+    xBtn.onclick = () => act("close", {addr: w.addr});
+    r.append(tSpan, titleSpan, xBtn);
     el.appendChild(r);
   });
 }
 
 document.getElementById("prompt").addEventListener("keydown", e => { if (e.key === "Enter") sendText(); });
 
-// Boot: load spirits (keep Live Room Mic OFF by default so it never fights awnix-fairy-voice; click Live Room Mic to opt in)
 (async () => {
   const meta = await api("/api/spirits");
   spiritsMeta = meta.spirits || [];
   pollRoom();
+  loadWorkspaceStatus();
   loadFleet();
   loadDriftSidebar();
   loadWindows();
-  // Native titlebar click-drag + double-click fullscreen for frameless Wayland app mode
-  (function initTitlebarDrag() {
-    const bar = document.querySelector(".topbar");
-    if (!bar) return;
-    bar.style.cursor = "grab";
-    bar.style.userSelect = "none";
-    let dragging = false, lastSend = 0, pid = null;
-    bar.addEventListener("pointerdown", (e) => {
-      if (e.button !== 0 || e.target.closest("button,input,select,a")) return;
-      dragging = true;
-      pid = e.pointerId;
-      bar.style.cursor = "grabbing";
-      try { bar.setPointerCapture(pid); } catch {}
-      fetch("/api/win/drag_start", {method:"POST", body:"{}"}).catch(() => {});
-    });
-    bar.addEventListener("pointermove", (e) => {
-      if (!dragging) return;
-      const now = performance.now();
-      if (now - lastSend < 16) return;
-      lastSend = now;
-      fetch("/api/win/drag_move", {method:"POST", body:"{}"}).catch(() => {});
-    });
-    const endDrag = () => {
-      if (!dragging) return;
-      dragging = false;
-      bar.style.cursor = "grab";
-      if (pid !== null) { try { bar.releasePointerCapture(pid); } catch {} pid = null; }
-    };
-    bar.addEventListener("pointerup", endDrag);
-    bar.addEventListener("pointercancel", endDrag);
-    bar.addEventListener("dblclick", (e) => {
-      if (e.target.closest("button,input,select,a")) return;
-      fetch("/api/win/fullscreen", {method:"POST", body:"{}"}).catch(() => {});
-    });
-  })();
-
   setInterval(pollRoom, 350);
   setInterval(loadWindows, 4000);
   setInterval(loadFleet, 18000);
   setInterval(loadDriftSidebar, 30000);
+  setInterval(loadWorkspaceStatus, 60000);
 })();
+/*__AWNIX_WIN_JS__*/
 </script>
 </body>
 </html>
 """
+
+
+def _render_mc_modal_page(raw_html: str) -> str:
+    wc_css, _wc_html, modal_html, wc_js = _mc_win_assets()
+    out = raw_html.replace("<!--__AWNIX_MODAL_HTML__-->", modal_html)
+    if "</style>" in out:
+        out = out.replace("</style>", wc_css + "\n</style>", 1)
+    if "</body>" in out:
+        out = out.replace("</body>", f"<script>\n{wc_js}\n</script>\n</body>", 1)
+    return out
+
+
+def _render_mc_html_page() -> str:
+    wc_css, wc_html, modal_html, wc_js = _mc_win_assets()
+    return (
+        HTML_PAGE
+        .replace("/*__AWNIX_WIN_CSS__*/", wc_css)
+        .replace("<!--__AWNIX_WIN_HTML__-->", wc_html)
+        .replace("<!--__AWNIX_MODAL_HTML__-->", modal_html)
+        .replace("/*__AWNIX_WIN_JS__*/", wc_js)
+    )
 
 
 _MC_WIN_DRAG: Dict[str, Any] = {"addr": "", "ox": 0, "oy": 0, "cx": 0, "cy": 0}
@@ -2451,18 +3051,18 @@ DECISIONS_HTML = r"""<!DOCTYPE html>
 <style>
   :root {
     --bg:#07080B; --panel:#0C0E13; --card:#10141E; --line:#1E2433;
-    --ink:#E6ECF8; --muted:#7E8BA8; --cyan:#00E5FF; --green:#4ADE80; --amber:#F59E0B; --red:#F87171;
+    --ink:#E6ECF8; --muted:#7E8BA8; --cyan:#6ea8fe; --green:#4ADE80; --amber:#F59E0B; --red:#F87171;
   }
   * { box-sizing:border-box; margin:0; padding:0; scrollbar-width:thin; scrollbar-color:rgba(148,163,184,0.28) #07080B; }
   body { background:var(--bg); color:var(--ink); font-family:Inter,system-ui,sans-serif; min-height:100vh; display:flex; flex-direction:column; }
   .mono { font-family:'JetBrains Mono',monospace; }
   .top { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:12px 18px; border-bottom:1px solid var(--line); background:#0A0D14; position:sticky; top:0; z-index:10; }
   .title { font-weight:700; font-size:15px; display:flex; align-items:center; gap:8px; }
-  .badge { font-size:11px; padding:2px 8px; border-radius:999px; border:1px solid rgba(0,229,255,.35); color:var(--cyan); background:rgba(0,229,255,.08); }
+  .badge { font-size:11px; padding:2px 8px; border-radius:999px; border:1px solid rgba(110,168,254,.35); color:var(--cyan); background:rgba(110,168,254,.08); }
   .bar { display:flex; gap:8px; flex-wrap:wrap; }
   .btn { background:#121725; color:var(--ink); border:1px solid var(--line); border-radius:8px; padding:6px 11px; font-size:12px; font-weight:600; cursor:pointer; }
   .btn:hover { border-color:var(--cyan); color:var(--cyan); }
-  .btn.pri { background:rgba(0,229,255,.14); border-color:rgba(0,229,255,.5); color:var(--cyan); }
+  .btn.pri { background:rgba(110,168,254,.14); border-color:rgba(110,168,254,.5); color:var(--cyan); }
   .btn.warn { background:rgba(245,158,11,.12); border-color:rgba(245,158,11,.45); color:var(--amber); }
   .wrap { max-width:920px; width:100%; margin:0 auto; padding:18px; display:flex; flex-direction:column; gap:14px; }
   .sec-bar { display:flex; align-items:center; justify-content:space-between; font-size:11px; font-weight:700; letter-spacing:0.1em; text-transform:uppercase; color:var(--muted); margin-bottom:2px; }
@@ -2471,11 +3071,11 @@ DECISIONS_HTML = r"""<!DOCTYPE html>
   .sess-empty { font-size:12px; color:var(--muted); opacity:.8; }
   .sess-row { display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:12px; padding:6px 9px; border-radius:8px; background:#0B0E17; border:1px solid var(--line); }
   .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px; display:flex; flex-direction:column; gap:10px; }
-  .card.focused { border-color:var(--cyan); box-shadow:0 0 0 1px rgba(0,229,255,.35), 0 8px 28px rgba(0,229,255,.08); }
+  .card.focused { border-color:var(--cyan); }
   .card-top { display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:11px; color:var(--muted); }
   .pill { padding:2px 7px; border-radius:6px; border:1px solid var(--line); background:#0B0E17; }
   .pill.high { border-color:rgba(248,113,113,.45); color:var(--red); }
-  .pill.focus { border-color:rgba(0,229,255,.55); color:var(--cyan); background:rgba(0,229,255,.10); }
+  .pill.focus { border-color:rgba(110,168,254,.55); color:var(--cyan); background:rgba(110,168,254,.10); }
   .filter-row { display:flex; gap:8px; align-items:center; }
   .filter-in { flex:1; background:#0A0D14; color:var(--ink); border:1px solid var(--line); border-radius:8px; padding:7px 11px; font-size:12.5px; outline:none; }
   .filter-in:focus { border-color:var(--cyan); }
@@ -4256,7 +4856,7 @@ MESH_NETWORK_HTML = """<!DOCTYPE html>
   :root {
     --bg: #07080B; --surf: #0C0E13; --elev: #11151E; --line: #1E2433;
     --fg: #F1F5F9; --dim: #94A3B8; --muted: #64748B;
-    --cyan: #00E5FF; --gold: #F4B740; --good: #34D399; --warn: #F59E0B; --bad: #F87171;
+    --cyan: #6ea8fe; --gold: #F4B740; --good: #34D399; --warn: #F59E0B; --bad: #F87171;
   }
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--fg); font: 13px/1.45 Inter, system-ui, -apple-system, sans-serif; }
@@ -4270,7 +4870,7 @@ MESH_NETWORK_HTML = """<!DOCTYPE html>
   .actions { display: flex; gap: 8px; flex-wrap: wrap; }
   button, a.btn { background: var(--elev); color: var(--fg); border: 1px solid var(--line); border-radius: 7px; padding: 6px 11px; font: 600 12px/1 Inter, sans-serif; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 6px; }
   button:hover, a.btn:hover { border-color: var(--cyan); color: #fff; }
-  button.primary { background: rgba(0,229,255,0.14); border-color: rgba(0,229,255,0.45); color: var(--cyan); }
+  button.primary { background: rgba(110,168,254,0.14); border-color: rgba(110,168,254,0.45); color: var(--cyan); }
   .wrap { max-width: 1280px; margin: 0 auto; padding: 16px 18px 28px; display: grid; grid-template-columns: 1.15fr 1fr; gap: 14px; }
   @media (max-width: 960px) { .wrap { grid-template-columns: 1fr; } }
   .card { background: var(--surf); border: 1px solid var(--line); border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
@@ -4424,7 +5024,7 @@ function renderTopo(selfNode, peers) {
   });
   const sname = (selfNode && selfNode.hostname) || "this-node";
   const sip = (selfNode && selfNode.ip4) || "offline";
-  const accentCol = getComputedStyle(document.documentElement).getPropertyValue("--cyan").trim() || "#00E5FF";
+  const accentCol = getComputedStyle(document.documentElement).getPropertyValue("--cyan").trim() || "#6ea8fe";
   html += `<circle cx="${cx}" cy="${cy}" r="28" fill="#11151E" stroke="${accentCol}" stroke-width="2.2"/>`;
   html += `<text x="${cx}" y="${cy-2}" text-anchor="middle" fill="${accentCol}" font-size="10" font-weight="700" font-family="JetBrains Mono,monospace">${sname.slice(0,11)}</text>`;
   html += `<text x="${cx}" y="${cy+11}" text-anchor="middle" fill="#CBD5E1" font-size="8.5" font-family="JetBrains Mono,monospace">${sip}</text>`;
@@ -4706,7 +5306,7 @@ SHARE_VAULT_HTML = r"""<!DOCTYPE html>
   :root {
     --bg: #07080B; --surf: #0C0E13; --elev: #11151E; --line: #1E2433;
     --fg: #F1F5F9; --dim: #94A3B8; --muted: #64748B;
-    --cyan: #00E5FF; --gold: #F4B740; --good: #34D399; --warn: #F59E0B; --bad: #F87171;
+    --cyan: #6ea8fe; --gold: #F4B740; --good: #34D399; --warn: #F59E0B; --bad: #F87171;
   }
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--fg); font: 13px/1.45 Inter, system-ui, -apple-system, sans-serif; min-height: 100vh; }
@@ -4717,11 +5317,11 @@ SHARE_VAULT_HTML = r"""<!DOCTYPE html>
   .pill.good { color: var(--good); border-color: rgba(52,211,153,0.35); background: rgba(52,211,153,0.1); }
   .pill.warn { color: var(--warn); border-color: rgba(245,158,11,0.35); background: rgba(245,158,11,0.1); }
   .pill.bad { color: var(--bad); border-color: rgba(248,113,113,0.35); background: rgba(248,113,113,0.1); }
-  .pill.accent { color: var(--cyan); border-color: rgba(0,229,255,0.35); background: rgba(0,229,255,0.1); }
+  .pill.accent { color: var(--cyan); border-color: rgba(110,168,254,0.35); background: rgba(110,168,254,0.1); }
   .actions { display: flex; gap: 8px; flex-wrap: wrap; }
   button, a.btn { background: var(--elev); color: var(--fg); border: 1px solid var(--line); border-radius: 7px; padding: 6px 11px; font: 600 12px/1 Inter, sans-serif; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 6px; }
   button:hover, a.btn:hover { border-color: var(--cyan); color: #fff; }
-  button.primary { background: rgba(0,229,255,0.14); border-color: rgba(0,229,255,0.45); color: var(--cyan); }
+  button.primary { background: rgba(110,168,254,0.14); border-color: rgba(110,168,254,0.45); color: var(--cyan); }
   button.danger { background: rgba(248,113,113,0.12); border-color: rgba(248,113,113,0.4); color: var(--bad); }
   button:disabled { opacity: 0.5; cursor: not-allowed; }
   .wrap { max-width: 1320px; margin: 0 auto; padding: 16px 18px 28px; display: grid; grid-template-columns: 430px 1fr; gap: 14px; }
@@ -4734,12 +5334,12 @@ SHARE_VAULT_HTML = r"""<!DOCTYPE html>
   input[type=text]:focus, select:focus { border-color: var(--cyan); }
   .tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
   .tab { text-align: center; padding: 7px 10px; border-radius: 7px; border: 1px solid var(--line); background: var(--elev); color: var(--dim); font: 600 12px/1 Inter, sans-serif; cursor: pointer; }
-  .tab.active { border-color: var(--cyan); color: var(--cyan); background: rgba(0,229,255,0.1); }
+  .tab.active { border-color: var(--cyan); color: var(--cyan); background: rgba(110,168,254,0.1); }
   .tier-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
   .tier { padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--elev); cursor: pointer; display: flex; flex-direction: column; gap: 3px; text-align: left; }
   .tier b { font-size: 12px; color: var(--fg); }
   .tier span { font-size: 11px; color: var(--muted); }
-  .tier.active { border-color: var(--cyan); background: rgba(0,229,255,0.09); }
+  .tier.active { border-color: var(--cyan); background: rgba(110,168,254,0.09); }
   .tier.active b { color: var(--cyan); }
   .drop { border: 1px dashed var(--line); border-radius: 8px; background: var(--elev); padding: 14px; text-align: center; cursor: pointer; color: var(--dim); transition: border-color .15s; }
   .drop:hover, .drop.over { border-color: var(--cyan); color: var(--fg); }
@@ -5196,21 +5796,21 @@ def _render_native_obsidian_hub(mode: str) -> str:
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>{title} · AitherOS Native</title>
 <style>
-  :root {{ --bg:#07080B; --card:#0C0E13; --line:rgba(255,255,255,.08); --ink:#F3F4F6; --dim:#8B92A5; --cyan:#00E5FF; --gold:#F59E0B; --ok:#34D399; --bad:#FB7185; }}
+  :root {{ --bg:#07080B; --card:#0C0E13; --line:rgba(255,255,255,.08); --ink:#F3F4F6; --dim:#8B92A5; --cyan:#6ea8fe; --gold:#F59E0B; --ok:#34D399; --bad:#FB7185; }}
   * {{ box-sizing:border-box; }}
   body {{ margin:0; background:var(--bg); color:var(--ink); font:13px/1.5 Inter,system-ui,-apple-system,sans-serif; min-height:100vh; overflow-x:clip; }}
   .topbar {{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:10px 16px; border-bottom:1px solid var(--line); background:var(--card); position:sticky; top:0; z-index:10; }}
   .brand {{ font:600 11px/1 "JetBrains Mono",ui-monospace,monospace; letter-spacing:.14em; text-transform:uppercase; color:var(--cyan); margin-right:8px; }}
   .nav-pill {{ color:var(--dim); text-decoration:none; padding:5px 10px; border:1px solid transparent; border-radius:6px; font-size:12px; }}
   .nav-pill:hover {{ color:var(--ink); border-color:var(--line); }}
-  .nav-pill.active {{ color:var(--ink); background:rgba(0,229,255,.1); border-color:rgba(0,229,255,.35); }}
+  .nav-pill.active {{ color:var(--ink); background:rgba(110,168,254,.1); border-color:rgba(110,168,254,.35); }}
   .wrap {{ max-width:1180px; margin:0 auto; padding:18px 16px 40px; }}
   .hdr {{ display:flex; justify-content:space-between; align-items:flex-end; gap:12px; flex-wrap:wrap; margin-bottom:16px; }}
   h1 {{ margin:0; font-size:20px; font-weight:600; }}
   .sub {{ color:var(--dim); font-size:12px; margin-top:4px; overflow-wrap:anywhere; }}
   .btn {{ background:#111520; color:var(--ink); border:1px solid var(--line); border-radius:6px; padding:7px 12px; cursor:pointer; font-size:12px; text-decoration:none; display:inline-flex; align-items:center; gap:6px; }}
-  .btn:hover {{ border-color:rgba(0,229,255,.45); }}
-  .btn.primary {{ background:rgba(0,229,255,.12); border-color:rgba(0,229,255,.4); color:var(--cyan); }}
+  .btn:hover {{ border-color:rgba(110,168,254,.45); }}
+  .btn.primary {{ background:rgba(110,168,254,.12); border-color:rgba(110,168,254,.4); color:var(--cyan); }}
   .btn.warn-btn {{ background:rgba(245,158,11,.12); border-color:rgba(245,158,11,.42); color:var(--gold); }}
   .grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr)); gap:12px; margin-bottom:16px; }}
   .ms-split {{ display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; }}
@@ -6638,26 +7238,26 @@ HTML_THREADS = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
 <title>AitherOS · Tracked Work Threads</title>
 <style>
-:root{--bg:#07080B;--card:#0C0E13;--line:rgba(255,255,255,.10);--fg:#E2E8F0;--muted:#94A3B8;--cyan:#00E5FF;--green:#34D399;--amber:#FBBF24;--violet:#A78BFA}
+:root{--bg:#07080B;--card:#0C0E13;--line:rgba(255,255,255,.10);--fg:#E2E8F0;--muted:#94A3B8;--cyan:#6ea8fe;--green:#34D399;--amber:#FBBF24;--violet:#A78BFA}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.45 Inter,system-ui,sans-serif;display:flex;height:100vh;overflow:hidden}
 .rail{width:310px;border-right:1px solid var(--line);background:#090B10;display:flex;flex-direction:column}
 .rail-hdr{padding:12px 14px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between}
 .rail-hdr b{font-size:13px;letter-spacing:.04em}.list{flex:1;overflow:auto;padding:8px}
 .titem{width:100%;text-align:left;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px;margin-bottom:6px;color:var(--fg);cursor:pointer}
-.titem.active,.titem:hover{border-color:rgba(0,229,255,.55);background:#101521}
+.titem.active,.titem:hover{border-color:rgba(110,168,254,.55);background:#101521}
 .tmeta{display:flex;gap:6px;flex-wrap:wrap;margin-top:5px;font-size:11px;color:var(--muted)}
 .pill{padding:1px 6px;border-radius:5px;border:1px solid var(--line);background:rgba(255,255,255,.04);font-size:10px}
-.pill.ok{border-color:rgba(52,211,153,.45);color:var(--green)}.pill.run{border-color:rgba(0,229,255,.45);color:var(--cyan)}
+.pill.ok{border-color:rgba(52,211,153,.45);color:var(--green)}.pill.run{border-color:rgba(110,168,254,.45);color:var(--cyan)}
 .main{flex:1;display:flex;flex-direction:column;overflow:hidden}
 .top{padding:14px 18px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:12px}
 .top h2{margin:0;font-size:16px}.links{display:flex;gap:8px;flex-wrap:wrap}
 .btn{background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:6px 11px;cursor:pointer;font-size:12px;text-decoration:none}
-.btn:hover{border-color:var(--cyan)}.btn.accent{background:rgba(0,229,255,.14);border-color:rgba(0,229,255,.45);color:#67E8F9}
+.btn:hover{border-color:var(--cyan)}.btn.accent{background:rgba(110,168,254,.14);border-color:rgba(110,168,254,.45);color:#67E8F9}
 .btn.violet{background:rgba(167,139,250,.14);border-color:rgba(167,139,250,.45);color:#DDD6FE}
 .body{flex:1;overflow:auto;padding:16px 18px;display:flex;flex-direction:column;gap:12px}
 .card-box{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px}
 .msg{background:#0E121B;border:1px solid var(--line);border-radius:10px;padding:10px 12px}
-.msg.david{border-color:rgba(0,229,255,.35)}.msg.aither{border-color:rgba(52,211,153,.35)}
+.msg.david{border-color:rgba(110,168,254,.35)}.msg.aither{border-color:rgba(52,211,153,.35)}
 .msg-hdr{font-size:11px;color:var(--muted);margin-bottom:4px;display:flex;justify-content:space-between}
 .composer{padding:12px 18px;border-top:1px solid var(--line);display:flex;gap:8px;background:#090B10}
 .composer input{flex:1;background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:9px;padding:9px 12px;font-size:13px}
@@ -6772,11 +7372,11 @@ EXPEDITIONS_HTML = r"""<!doctype html>
     --card: #0F1524;
     --card-h: #151E33;
     --line: rgba(148,163,184,0.16);
-    --line-hi: rgba(0,229,255,0.45);
+    --line-hi: rgba(110,168,254,0.45);
     --text: #E8F0F8;
     --muted: #8B9BB4;
-    --cyan: #00E5FF;
-    --violet: #8B5CF6;
+    --cyan: #6ea8fe;
+    --violet: #9b87f5;
     --green: #34D399;
     --amber: #F59E0B;
     --red: #FB7185;
@@ -6797,11 +7397,11 @@ EXPEDITIONS_HTML = r"""<!doctype html>
   }
   .topbar {
     grid-column: 1 / -1; display: flex; align-items: center; gap: 10px; padding: 0 14px;
-    background: linear-gradient(180deg, #0D1322 0%, #090D17 100%);
+    background: #16181c;
     border-bottom: 1px solid var(--line); user-select: none;
   }
   .brand { display: flex; align-items: center; gap: 9px; }
-  .dot-glow { width: 9px; height: 9px; border-radius: 50%; background: var(--cyan); box-shadow: 0 0 10px rgba(0,229,255,0.75); }
+  .dot-glow { width: 9px; height: 9px; border-radius: 50%; background: var(--cyan); }
   .brand-title { font-weight: 700; font-size: 13px; letter-spacing: 0.03em; color: #F8FAFC; }
   .brand-sub { font-size: 10px; color: var(--cyan); letter-spacing: 0.14em; text-transform: uppercase; }
   .sp { flex: 1; }
@@ -6810,8 +7410,8 @@ EXPEDITIONS_HTML = r"""<!doctype html>
     border-radius: 7px; padding: 5px 11px; font-size: 12px; font-weight: 600; cursor: pointer;
     display: inline-flex; align-items: center; gap: 6px; transition: all .12s ease; white-space: nowrap;
   }
-  .btn:hover { background: rgba(0,229,255,0.12); border-color: var(--line-hi); color: #FFF; }
-  .btn.pri { background: rgba(0,229,255,0.14); border-color: rgba(0,229,255,0.48); color: var(--cyan); }
+  .btn:hover { background: rgba(110,168,254,0.12); border-color: var(--line-hi); color: #FFF; }
+  .btn.pri { background: rgba(110,168,254,0.14); border-color: rgba(110,168,254,0.48); color: var(--cyan); }
   .btn.ok { background: rgba(52,211,153,0.14); border-color: rgba(52,211,153,0.48); color: var(--green); }
   .btn.warn { background: rgba(245,158,11,0.14); border-color: rgba(245,158,11,0.5); color: var(--amber); }
   .btn.danger { border-color: rgba(251,113,133,0.4); color: var(--red); }
@@ -6833,15 +7433,15 @@ EXPEDITIONS_HTML = r"""<!doctype html>
     flex: 1; background: #0B101D; border: 1px solid var(--line); border-radius: 6px;
     color: var(--muted); font-size: 10.5px; font-weight: 600; padding: 4px 6px; cursor: pointer; text-align: center;
   }
-  .ftab.on { color: var(--cyan); border-color: rgba(0,229,255,0.45); background: rgba(0,229,255,0.12); }
+  .ftab.on { color: var(--cyan); border-color: rgba(110,168,254,0.45); background: rgba(110,168,254,0.12); }
   .exp-list { flex: 1; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
   .exp-item {
     background: var(--card); border: 1px solid var(--line); border-radius: 9px;
     padding: 9px 10px; cursor: pointer; display: flex; flex-direction: column; gap: 4px;
     transition: all .12s ease;
   }
-  .exp-item:hover { background: var(--card-h); border-color: rgba(0,229,255,0.35); }
-  .exp-item.sel { background: rgba(0,229,255,0.11); border-color: var(--cyan); }
+  .exp-item:hover { background: var(--card-h); border-color: rgba(110,168,254,0.35); }
+  .exp-item.sel { background: rgba(110,168,254,0.11); border-color: var(--cyan); }
   .exp-item-t { font-weight: 650; font-size: 12px; color: #F1F5F9; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
   .exp-item-m { display: flex; align-items: center; gap: 6px; font-size: 10.5px; color: var(--muted); }
   .pill {
@@ -6850,12 +7450,12 @@ EXPEDITIONS_HTML = r"""<!doctype html>
   }
   .pill.active { color: var(--green); border-color: rgba(52,211,153,0.4); background: rgba(52,211,153,0.12); }
   .pill.blocked, .pill.review { color: var(--amber); border-color: rgba(245,158,11,0.45); background: rgba(245,158,11,0.14); }
-  .pill.completed { color: var(--cyan); border-color: rgba(0,229,255,0.4); background: rgba(0,229,255,0.12); }
+  .pill.completed { color: var(--cyan); border-color: rgba(110,168,254,0.4); background: rgba(110,168,254,0.12); }
   .pill.failed, .pill.cancelled { color: var(--red); border-color: rgba(251,113,133,0.4); background: rgba(251,113,133,0.12); }
 
   .main {
     display: flex; flex-direction: column; min-width: 0; min-height: 0;
-    background: radial-gradient(circle at 18% 0%, rgba(0,229,255,0.045), transparent 48%), var(--bg);
+    background: var(--bg);
   }
   .detail-scroll { flex: 1; overflow-y: auto; padding: 18px 22px; display: flex; flex-direction: column; gap: 16px; }
   .hero {
@@ -6868,7 +7468,7 @@ EXPEDITIONS_HTML = r"""<!doctype html>
   .goal-box { font-size: 12.5px; color: #CBD5E1; white-space: pre-wrap; background: #070A12; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; max-height: 140px; overflow-y: auto; }
   .prog-wrap { display: flex; flex-direction: column; gap: 5px; }
   .prog-bar { height: 7px; background: #141D30; border-radius: 99px; overflow: hidden; }
-  .prog-fill { height: 100%; background: linear-gradient(90deg, var(--cyan), var(--green)); transition: width .25s ease; }
+  .prog-fill { height: 100%; background: var(--accent); transition: width .25s ease; }
   .prog-stats { display: flex; gap: 14px; font-size: 11px; color: var(--muted); flex-wrap: wrap; }
 
   .sec-hdr {
@@ -6881,7 +7481,7 @@ EXPEDITIONS_HTML = r"""<!doctype html>
     padding: 9px 11px; display: flex; flex-direction: column; gap: 4px;
   }
   .phase.completed { border-color: rgba(52,211,153,0.42); background: rgba(52,211,153,0.06); }
-  .phase.in_progress { border-color: rgba(0,229,255,0.55); background: rgba(0,229,255,0.08); }
+  .phase.in_progress { border-color: rgba(110,168,254,0.55); background: rgba(110,168,254,0.08); }
   .phase-n { font-size: 12px; font-weight: 650; color: #F1F5F9; }
   .phase-s { font-size: 10.5px; color: var(--muted); display: flex; justify-content: space-between; }
 
@@ -6955,6 +7555,7 @@ EXPEDITIONS_HTML = r"""<!doctype html>
   </main>
 </div>
 <div class="toast" id="toast"></div>
+<!--__AWNIX_MODAL_HTML__-->
 <script>
 (() => {
   const state = { list: [], selectedId: "", filter: "", statusMode: "active", detail: null };
@@ -7193,7 +7794,13 @@ EXPEDITIONS_HTML = r"""<!doctype html>
   });
   document.getElementById("btnCancel").addEventListener("click", async () => {
     if (!state.selectedId) return;
-    if (!confirm("Cancel this expedition?")) return;
+    const ok = await window.showConfirmModal({
+      title: "Cancel Expedition",
+      message: "Cancel this expedition?",
+      confirmLabel: "Cancel Expedition",
+      danger: true,
+    });
+    if (!ok) return;
     const r = await apiJson(`/api/expeditions/${encodeURIComponent(state.selectedId)}/action`, {
       method: "POST",
       body: JSON.stringify({ action: "cancel" }),
@@ -7227,10 +7834,10 @@ CALENDAR_HTML = r"""<!doctype html>
     --panel: #0A0E18;
     --card: #0F1524;
     --line: rgba(148,163,184,0.16);
-    --line-hi: rgba(0,229,255,0.48);
+    --line-hi: rgba(110,168,254,0.48);
     --text: #E8F0F8;
     --muted: #8B9BB4;
-    --cyan: #00E5FF;
+    --cyan: #6ea8fe;
   }
   * { box-sizing: border-box; user-select: none; }
   html, body {
@@ -7241,12 +7848,12 @@ CALENDAR_HTML = r"""<!doctype html>
   .mono { font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; }
   .wrap {
     height: 100vh; display: flex; flex-direction: column;
-    background: radial-gradient(circle at 20% 0%, rgba(0,229,255,0.08), transparent 52%), var(--bg);
+    background: var(--bg);
     border: 1px solid #1E293B;
   }
   .hdr {
     padding: 14px 16px 12px; border-bottom: 1px solid var(--line);
-    background: linear-gradient(180deg, #0D1322 0%, #090D17 100%);
+    background: #16181c;
     display: flex; align-items: flex-start; justify-content: space-between; gap: 8px;
   }
   .time-now { font-size: 26px; font-weight: 750; letter-spacing: 0.02em; color: #F8FAFC; line-height: 1.1; }
@@ -7255,7 +7862,7 @@ CALENDAR_HTML = r"""<!doctype html>
     background: rgba(255,255,255,0.04); border: 1px solid var(--line); border-radius: 6px;
     color: var(--muted); padding: 3px 8px; font-size: 12px; cursor: pointer;
   }
-  .close-btn:hover { color: #FFF; border-color: var(--line-hi); background: rgba(0,229,255,0.12); }
+  .close-btn:hover { color: #FFF; border-color: var(--line-hi); background: rgba(110,168,254,0.12); }
   .nav {
     display: flex; align-items: center; justify-content: space-between; gap: 6px;
     padding: 10px 14px 6px;
@@ -7267,8 +7874,8 @@ CALENDAR_HTML = r"""<!doctype html>
     color: var(--text); font-size: 11.5px; font-weight: 600; padding: 4px 8px; cursor: pointer;
     transition: all .12s ease;
   }
-  .btn:hover { background: rgba(0,229,255,0.12); border-color: var(--line-hi); color: #FFF; }
-  .btn.today { color: var(--cyan); border-color: rgba(0,229,255,0.42); background: rgba(0,229,255,0.10); }
+  .btn:hover { background: rgba(110,168,254,0.12); border-color: var(--line-hi); color: #FFF; }
+  .btn.today { color: var(--cyan); border-color: rgba(110,168,254,0.42); background: rgba(110,168,254,0.10); }
   .grid-wrap { flex: 1; padding: 4px 12px 12px; display: flex; flex-direction: column; gap: 4px; }
   .dow {
     display: grid; grid-template-columns: repeat(7, 1fr); gap: 3px;
@@ -7286,12 +7893,12 @@ CALENDAR_HTML = r"""<!doctype html>
   .day:hover { background: rgba(255,255,255,0.06); border-color: var(--line); }
   .day.dim { color: #475569; }
   .day.today {
-    background: rgba(0,229,255,0.18); border-color: var(--cyan);
-    color: var(--cyan); font-weight: 800; box-shadow: 0 0 10px rgba(0,229,255,0.28);
+    background: rgba(110,168,254,0.18); border-color: var(--cyan);
+    color: var(--cyan); font-weight: 800;
   }
   .tz-box {
     border-top: 1px solid var(--line); padding: 10px 14px 12px;
-    background: linear-gradient(180deg, rgba(13,19,34,0.86) 0%, #080C15 100%);
+    background: #16181c;
     display: flex; flex-direction: column; gap: 7px;
   }
   .tz-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
@@ -7518,7 +8125,7 @@ def _calendar_html_text() -> str:
 
 DM_STORE_PATH = Path.home() / ".local/state/awnix/command-center-dms.json"
 DM_AGENTS = [
-    {"id": "aither", "name": "Aither", "role": "Prime Orchestrator", "kind": "agent", "color": "#00E5FF"},
+    {"id": "aither", "name": "Aither", "role": "Prime Orchestrator", "kind": "agent", "color": "#6ea8fe"},
     {"id": "atlas", "name": "Atlas", "role": "Planner & Ops", "kind": "agent", "color": "#38BDF8"},
     {"id": "demiurge", "name": "Demiurge", "role": "Code Forge", "kind": "agent", "color": "#F59E0B"},
     {"id": "lyra", "name": "Lyra", "role": "Deep Research", "kind": "agent", "color": "#A78BFA"},
@@ -7672,7 +8279,7 @@ AITHERCHAT_DM_HTML = r"""<!DOCTYPE html>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Aither Command Center · AitherChat DMs</title>
 <style>
-  :root { --bg:#07080B; --panel:#0C0E13; --card:#11141C; --line:rgba(255,255,255,0.08); --text:#F1F5F9; --muted:#94A3B8; --cyan:#00E5FF; }
+  :root { --bg:#07080B; --panel:#0C0E13; --card:#11141C; --line:rgba(255,255,255,0.08); --text:#F1F5F9; --muted:#94A3B8; --cyan:#6ea8fe; }
   * { box-sizing:border-box; margin:0; padding:0; }
   html,body { height:100%; height:100dvh; background:var(--bg); color:var(--text); font-family:Inter,system-ui,sans-serif; overflow:hidden; }
   .mono { font-family:"JetBrains Mono",monospace; }
@@ -8390,7 +8997,7 @@ KIDS_DRAW_HTML = r"""<!DOCTYPE html>
   .app { display:grid; grid-template-rows:58px 1fr 78px; height:100vh; }
   .top {
     display:flex; align-items:center; gap:10px; padding:0 14px;
-    background:linear-gradient(90deg, #161C31, #1F1838); border-bottom:2px solid var(--line);
+    background:#16181c; border-bottom:2px solid var(--line);
   }
   .logo { font-size:17px; font-weight:800; letter-spacing:.01em; display:flex; align-items:center; gap:8px; }
   .pill { font-size:11px; font-weight:700; padding:4px 10px; border-radius:999px; border:1px solid var(--line); background:#0F1526; color:var(--muted); }
@@ -8454,8 +9061,8 @@ KIDS_DRAW_HTML = r"""<!DOCTYPE html>
   .magic-btn {
     width:100%; border:none; border-radius:16px; padding:14px 12px; font-size:16px; font-weight:900;
     color:#0B0F1A; cursor:pointer; letter-spacing:.01em;
-    background:linear-gradient(135deg, #22D3EE, #F472B6, #FACC15);
-    box-shadow:0 8px 24px rgba(244,114,182,.38); transition:transform .12s ease;
+    background:#6ea8fe;
+    box-shadow: none; transition:transform .12s ease;
   }
   .magic-btn:active { transform:scale(.97); }
   .magic-btn:disabled { opacity:.6; cursor:wait; }
@@ -8473,7 +9080,7 @@ KIDS_DRAW_HTML = r"""<!DOCTYPE html>
     width:46px; height:46px; border-radius:50%; border:3px solid rgba(255,255,255,.35);
     cursor:pointer; flex:0 0 auto; transition:transform .12s ease;
   }
-  .swatch.active { transform:scale(1.18); border-color:#FFF; box-shadow:0 0 0 3px var(--cyan); }
+  .swatch.active { transform:scale(1.18); border-color:#FFF; }
   .swatch.rainbow { background:conic-gradient(#FF3B30,#FF9500,#FFCC00,#34C759,#00C7BE,#007AFF,#AF52DE,#FF2D55,#FF3B30); }
   .gal-row { display:grid; grid-template-columns:repeat(3,1fr); gap:6px; }
   .gal-row img { width:100%; aspect-ratio:1; object-fit:cover; border-radius:8px; border:1px solid var(--line); cursor:pointer; }
@@ -8554,11 +9161,12 @@ KIDS_DRAW_HTML = r"""<!DOCTYPE html>
 
   <footer class="palette" id="palette" aria-label="Colors"></footer>
 </div>
+<!--__AWNIX_MODAL_HTML__-->
 
 <script>
 const COLORS = [
   "#111827", "#EF4444", "#F97316", "#FACC15", "#22C55E",
-  "#06B6D4", "#3B82F6", "#8B5CF6", "#EC4899", "#A16207",
+  "#06B6D4", "#3B82F6", "#9b87f5", "#EC4899", "#A16207",
   "#94A3B8", "#FFFFFF", "RAINBOW"
 ];
 let curColor = "#3B82F6";
@@ -8837,19 +9445,25 @@ canvas.addEventListener("pointerdown", e => {
     return;
   }
   if (curTool === "text") {
-    const label = window.prompt("Enter annotation text:");
-    if (label && label.trim()) {
-      const fsize = Math.max(18, curSize * 2);
-      ctx.save();
-      ctx.font = `700 ${fsize}px Inter, system-ui, sans-serif`;
-      ctx.fillStyle = strokeColor();
-      ctx.strokeStyle = "rgba(11,15,26,0.75)";
-      ctx.lineWidth = Math.max(2, fsize * 0.12);
-      ctx.strokeText(label.trim(), pt.x, pt.y);
-      ctx.fillText(label.trim(), pt.x, pt.y);
-      ctx.restore();
-      pushUndo();
-    }
+    window.showInputModal({
+      title: "Add Annotation Text",
+      message: "Enter annotation text to place on the canvas.",
+      placeholder: "Type label…",
+      confirmLabel: "Place Text",
+    }).then((label) => {
+      if (label && label.trim()) {
+        const fsize = Math.max(18, curSize * 2);
+        ctx.save();
+        ctx.font = `700 ${fsize}px Inter, system-ui, sans-serif`;
+        ctx.fillStyle = strokeColor();
+        ctx.strokeStyle = "rgba(17,18,20,0.75)";
+        ctx.lineWidth = Math.max(2, fsize * 0.12);
+        ctx.strokeText(label.trim(), pt.x, pt.y);
+        ctx.fillText(label.trim(), pt.x, pt.y);
+        ctx.restore();
+        pushUndo();
+      }
+    });
     return;
   }
   drawing = true;
@@ -9409,8 +10023,8 @@ def render_taskbar_embed_html() -> str:
     brand = str(ws.get("brand") or ws.get("name") or "AitherOS").strip() or "AitherOS"
     tenant = str(ws.get("tenant_id") or "").strip().lower()
     is_garg = tenant.startswith("tnt_garg") or "garg" in brand.lower()
-    accent = "#F4B740" if is_garg else "#00E5FF"
-    accent_rgb = "244, 183, 64" if is_garg else "0, 229, 255"
+    accent = "#F4B740" if is_garg else "#6ea8fe"
+    accent_rgb = "244, 183, 64" if is_garg else "110, 168, 254"
     portal = str(ws.get("portal_url") or ("https://garg.aitherium.com" if is_garg else "https://app.aitherium.com")).rstrip("/")
     brand_esc = html.escape(brand)
     portal_esc = html.escape(portal)
@@ -10148,16 +10762,7 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
         ctype: str = "application/json",
         extra_headers: Optional[Dict[str, str]] = None,
     ) -> None:
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        if extra_headers:
-            for k, v in extra_headers.items():
-                self.send_header(k, v)
-        self.end_headers()
-        if getattr(self, "command", "GET") != "HEAD":
-            self.wfile.write(body)
+        _mc_send_bytes_safe(self, code, body, ctype=ctype, extra_headers=extra_headers)
 
     def _json(
         self,
@@ -10211,7 +10816,7 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             if view in ("ops", "fleet", "security", "swarm", "fusion", "studio", "skills", "settings"):
                 self._send(200, _render_native_obsidian_hub(view).encode("utf-8"), "text/html; charset=utf-8")
                 return
-            self._send(200, HTML_PAGE.encode("utf-8"), "text/html; charset=utf-8")
+            self._send(200, _render_mc_html_page().encode("utf-8"), "text/html; charset=utf-8")
             return
         if p in ("/embed/taskbar", "/embed/taskbar/"):
             self._send(200, render_taskbar_embed_html().encode("utf-8"), "text/html; charset=utf-8")
@@ -10283,6 +10888,9 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                 return
             self._json(200, mc.get_controller_status(probe_hs=False))
             return
+        if p == "/api/workspace/status":
+            self._json(200, _mc_workspace_state())
+            return
         if p == "/api/workspace":
             ws = _load_workspace_record()
             self._json(200, {"ok": True, "workspace": ws, **ws})
@@ -10313,7 +10921,7 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             self._json(200 if out_tz.get("ok") else 500, out_tz)
             return
         if p == "/expeditions":
-            self._send(200, EXPEDITIONS_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            self._send(200, _render_mc_modal_page(EXPEDITIONS_HTML).encode("utf-8"), "text/html; charset=utf-8")
             return
         if p == "/calendar":
             self._send(200, _calendar_html_text().encode("utf-8"), "text/html; charset=utf-8")
@@ -10333,7 +10941,7 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                 self._json(500, {"ok": False, "error": str(exc)})
             return
         if p == "/draw":
-            self._send(200, KIDS_DRAW_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            self._send(200, _render_mc_modal_page(KIDS_DRAW_HTML).encode("utf-8"), "text/html; charset=utf-8")
             return
         if p == "/api/aither/os-sdk.js":
             self._send(200, b"window.AitherOS = window.AitherOS || { host: 'mission-control' };\n", "application/javascript; charset=utf-8")
@@ -10723,37 +11331,9 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                 self._json(503, {"ok": False, "error": "dreams_sense_viewer module not loaded"})
             return
 
-        if p in ("/api/win/drag_start", "/api/win/drag_move", "/api/win/fullscreen"):
-            env = _awnix_wm.hypr_env() if _awnix_wm is not None else _hypr_env()
-            try:
-                if _awnix_wm is None:
-                    self._json(503, {"ok": False, "error": "awnix_wm unavailable"})
-                    return
-                if p == "/api/win/fullscreen":
-                    _awnix_wm.hypr_dispatch("fullscreen", "1")
-                elif p == "/api/win/drag_start":
-                    aw = hypr_json(["activewindow"]) or {}
-                    addr = str(aw.get("address") or "")
-                    at = aw.get("at") or [0, 0]
-                    cp = (_awnix_wm.hypr_socket("cursorpos", timeout=0.5) or "").strip()
-                    if not cp:
-                        cp = subprocess.check_output(["hyprctl", "cursorpos"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=0.5).strip()
-                    cx, cy = [int(v.strip()) for v in cp.split(",", 1)]
-                    if addr and not aw.get("floating"):
-                        if not _awnix_wm.is_special_workspace(aw) and _awnix_wm.classify_window(aw).get("manageable"):
-                            _awnix_wm.hypr_dispatch("setfloating", f"address:{addr}")
-                    _MC_WIN_DRAG.update({"addr": addr, "ox": int(at[0]), "oy": int(at[1]), "cx": cx, "cy": cy})
-                elif p == "/api/win/drag_move" and _MC_WIN_DRAG.get("addr"):
-                    cp = (_awnix_wm.hypr_socket("cursorpos", timeout=0.5) or "").strip()
-                    if not cp:
-                        cp = subprocess.check_output(["hyprctl", "cursorpos"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=0.5).strip()
-                    cx, cy = [int(v.strip()) for v in cp.split(",", 1)]
-                    nx = _MC_WIN_DRAG["ox"] + (cx - _MC_WIN_DRAG["cx"])
-                    ny = max(30, _MC_WIN_DRAG["oy"] + (cy - _MC_WIN_DRAG["cy"]))
-                    _awnix_wm.hypr_dispatch("movewindowpixel", f"exact {nx} {ny},address:{_MC_WIN_DRAG['addr']}")
-                self._json(200, {"ok": True})
-            except Exception as exc:
-                self._json(500, {"ok": False, "error": str(exc)})
+        if p in ("/api/win/close", "/api/win/minimize", "/api/win/fullscreen", "/api/win/drag_start", "/api/win/drag_move"):
+            code, res = _mc_handle_win_control(p)
+            self._json(code, res)
             return
 
         if p == "/api/cognitive/event":
@@ -10876,6 +11456,13 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             self._json(code, res)
             return
 
+        if p == "/api/workspace/select":
+            code, res = _mc_workspace_select(data if isinstance(data, dict) else {})
+            self._json(code, res)
+            return
+        if p == "/api/workspace/sync":
+            self._json(200, _mc_workspace_sync_now())
+            return
         if p == "/api/workspace":
             tgt = data.get("workspace") if isinstance(data, dict) and data.get("workspace") is not None else data
             ws = _save_workspace_record(tgt)
@@ -10912,7 +11499,7 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                         start_time=str(data.get("start_time") or ""),
                         end_time=str(data.get("end_time") or ""),
                         notes=str(data.get("notes") or ""),
-                        color=str(data.get("color") or "#00E5FF"),
+                        color=str(data.get("color") or "#6ea8fe"),
                         remind_min=int(data.get("remind_min", 10)),
                     )
                 elif act == "delete":
@@ -11293,7 +11880,10 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             if act == "cmd":
                 cmd = str(data.get("cmd") or "")
                 if cmd:
-                    _spawn(["hyprctl", "dispatch", "exec", cmd])
+                    if _awnix_wm is not None:
+                        _awnix_wm.hypr_dispatch("exec", cmd)
+                    else:
+                        _spawn(["sh", "-c", cmd])
                 self._json(200, {"ok": True})
                 return
             if act == "ssh":
@@ -11319,11 +11909,7 @@ class _SanaBridgeHandler(http.server.BaseHTTPRequestHandler):
 
     def _send_json(self, code: int, obj: Any) -> None:
         raw = json.dumps(obj).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(raw)))
-        self.end_headers()
-        self.wfile.write(raw)
+        _mc_send_bytes_safe(self, code, raw, ctype="application/json; charset=utf-8")
 
     def do_GET(self) -> None:
         p = urllib.parse.urlparse(self.path).path
