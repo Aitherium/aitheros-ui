@@ -5057,10 +5057,13 @@ def create_daemon_server(
                     if clen < 0:
                         self._send(400, b'{"error":"invalid content-length"}')
                         return
+                    if clen > 65536:
+                        self._send(413, b'{"error":"payload too large"}')
+                        return
                 else:
                     clen = 0
                 try:
-                    raw = self.rfile.read(min(clen, 65536)) if clen > 0 else b"{}"
+                    raw = self.rfile.read(clen) if clen > 0 else b"{}"
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     return
                 try:
@@ -5113,10 +5116,13 @@ def create_daemon_server(
                 if clen < 0:
                     self._send(400, b'{"error":"invalid content-length"}')
                     return
+                if clen > 65536:
+                    self._send(413, b'{"error":"payload too large"}')
+                    return
             else:
                 clen = 0
             try:
-                raw = self.rfile.read(min(clen, 65536)) if clen > 0 else b"{}"
+                raw = self.rfile.read(clen) if clen > 0 else b"{}"
             except (BrokenPipeError, ConnectionResetError, OSError):
                 return
             try:

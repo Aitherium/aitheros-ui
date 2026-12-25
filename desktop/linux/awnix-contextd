@@ -275,7 +275,12 @@ class ContextBus:
     def __init__(self, governor: Optional[AttentionGovernor] = None, vision_coord: Any = None) -> None:
         self.started_at = time.time()
         self.governor = governor or AttentionGovernor()
-        self.vision = vision_coord if vision_coord is not None else (_vp.VisionPredictCoordinator() if _vp is not None else None)
+        if vision_coord is False:
+            self.vision = None
+        elif vision_coord is not None:
+            self.vision = vision_coord
+        else:
+            self.vision = _vp.VisionPredictCoordinator() if _vp is not None else None
         self._lock = threading.Lock()
         self._events: Deque[Dict[str, Any]] = collections.deque(maxlen=100)
         self._subscribers: List[queue.Queue[Dict[str, Any]]] = []
@@ -482,7 +487,7 @@ def _make_handler(bus: ContextBus):
                 self._send_json(200, bus.attention(urgency=urg, consume=consume))
                 return
             if p == "/vision/config":
-                if bus.vision is None:
+                if not bus.vision or not hasattr(bus.vision, "config"):
                     self._send_json(503, {"ok": False, "error": "vision_module_unavailable"})
                     return
                 self._send_json(200, {"ok": True, "config": bus.vision.config(), "vision": bus.vision.snapshot()})
@@ -556,7 +561,7 @@ def _make_handler(bus: ContextBus):
                 self._send_json(200, {"ok": True, "event": ev})
                 return
             if p == "/vision/config":
-                if bus.vision is None:
+                if not bus.vision or not hasattr(bus.vision, "update_config"):
                     self._send_json(503, {"ok": False, "error": "vision_module_unavailable"})
                     return
                 updated = bus.vision.update_config(body if isinstance(body, dict) else {})
@@ -564,7 +569,7 @@ def _make_handler(bus: ContextBus):
                 self._send_json(200, {"ok": True, "config": updated, "vision": bus.vision.snapshot()})
                 return
             if p == "/vision/look":
-                if bus.vision is None:
+                if not bus.vision or not hasattr(bus.vision, "look_now"):
                     self._send_json(503, {"ok": False, "error": "vision_module_unavailable"})
                     return
                 snap = bus.snapshot()

@@ -128,7 +128,11 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(400, {"ok": False, "success": False, "error": "invalid payload size"})
             return
         try:
-            payload = json.loads(self.rfile.read(ln).decode("utf-8", errors="replace"))
+            raw_bytes = self.rfile.read(ln)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return
+        try:
+            payload = json.loads(raw_bytes.decode("utf-8"))
         except Exception:
             self._send_json(400, {"ok": False, "success": False, "error": "invalid json"})
             return
@@ -141,7 +145,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(400, {"ok": False, "success": False, "error": "missing audio_base64"})
             return
         try:
-            raw = base64.b64decode(b64)
+            raw = base64.b64decode(b64, validate=True)
         except Exception:
             self._send_json(400, {"ok": False, "success": False, "error": "bad base64"})
             return

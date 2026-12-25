@@ -1231,7 +1231,23 @@ def create_xr_handler(
 
             self._send_json({"ok": False, "error": "not found"}, 404)
 
+        def _is_trusted_post_origin(self) -> bool:
+            sec_fetch = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_fetch == "cross-site":
+                return False
+            origin = str(self.headers.get("Origin") or "").strip()
+            if not origin:
+                return True
+            if self._cors_origin():
+                return True
+            parsed = urllib.parse.urlparse(origin)
+            host = (parsed.hostname or "").lower()
+            return parsed.scheme in ("http", "https") and host in ("127.0.0.1", "localhost", "::1")
+
         def do_POST(self) -> None:
+            if not self._is_trusted_post_origin():
+                self._send_json({"ok": False, "error": "Forbidden origin"}, 403)
+                return
             parsed = urllib.parse.urlparse(self.path)
             qs = urllib.parse.parse_qs(parsed.query)
             if not self._is_authorized(qs):

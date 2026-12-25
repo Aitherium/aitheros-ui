@@ -6029,16 +6029,28 @@ def _start_window_bridge() -> None:
                 if ln < 0:
                     self._send_json(400, {"ok": False, "error": "Invalid Content-Length"})
                     return
+                if ln > 4096:
+                    self._send_json(413, {"ok": False, "error": "Payload too large"})
+                    return
             else:
                 ln = 0
-            try:
-                raw = self.rfile.read(min(ln, 4096)) if ln > 0 else b"{}"
-            except (BrokenPipeError, ConnectionResetError, OSError):
-                return
-            try:
-                data = json.loads(raw.decode("utf-8", errors="replace"))
-            except Exception:
-                data = {}
+            if ln == 0:
+                data: Dict[str, Any] = {}
+            else:
+                try:
+                    raw = self.rfile.read(ln)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
+                try:
+                    decoded = raw.decode("utf-8")
+                    parsed_json = json.loads(decoded)
+                except (UnicodeDecodeError, ValueError):
+                    self._send_json(400, {"ok": False, "error": "Invalid JSON"})
+                    return
+                if not isinstance(parsed_json, dict):
+                    self._send_json(400, {"ok": False, "error": "JSON object required"})
+                    return
+                data = parsed_json
             path = self.path.split("?", 1)[0]
             if path in WIN_CONTROLS_PATHS:
                 code, wres = _win_handle(path)
@@ -6046,15 +6058,20 @@ def _start_window_bridge() -> None:
                 return
             addr = str(data.get("address") or "")
             res: Dict[str, Any] = {"ok": True}
-            if path == "/focus" and addr.startswith("0x"):
-                res = _focus_window_safely(addr)
-            elif path == "/close" and addr.startswith("0x"):
-                if _awnix_wm is not None:
-                    res = _awnix_wm.close_window(addr)
-                else:
-                    res = {"ok": False, "error": "awnix_wm unavailable"}
+            if path == "/focus":
+                if addr.startswith("0x"):
+                    res = _focus_window_safely(addr)
+            elif path == "/close":
+                if addr.startswith("0x"):
+                    if _awnix_wm is not None:
+                        res = _awnix_wm.close_window(addr)
+                    else:
+                        res = {"ok": False, "error": "awnix_wm unavailable"}
             elif path == "/cmd":
                 res = _dispatch_taskbar_cmd(data)
+            else:
+                self._send_json(404, {"ok": False, "error": "Not found"})
+                return
             self._send_json(200 if res.get("ok", True) else 400, res)
 
     def _serve():

@@ -2583,14 +2583,20 @@ class HearthLocalWebServer:
                     if length < 0:
                         self._send_json({"ok": False, "error": "Invalid Content-Length"}, code=400)
                         return None
+                    if length > 262144:
+                        self._send_json({"ok": False, "error": "Payload too large"}, code=413)
+                        return None
                 else:
                     length = 0
                 try:
                     raw = (
-                        self.rfile.read(min(length, 262144)).decode("utf-8", errors="ignore")
+                        self.rfile.read(length).decode("utf-8")
                         if length > 0
                         else ""
                     )
+                except UnicodeDecodeError:
+                    self._send_json({"ok": False, "error": "Invalid UTF-8"}, code=400)
+                    return None
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     return None
                 if not raw.strip():

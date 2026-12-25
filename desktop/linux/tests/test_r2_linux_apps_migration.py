@@ -28,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -132,6 +133,41 @@ def _raw_wire_http(port: int, raw_request: bytes) -> Tuple[int, bytes]:
     code = int(status_line.split()[1])
     body = data.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in data else b""
     return code, body
+
+
+def _assert_oversized_no_body_fast_reject(port: int, path: str, *, extra_headers: bytes = b"") -> None:
+    raw_req = (
+        f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n".encode("ascii")
+        + extra_headers
+        + b"Content-Length: 999999999\r\n\r\n"
+    )
+    t0 = time.monotonic()
+    code, _ = _raw_wire_http(port, raw_req)
+    elapsed = time.monotonic() - t0
+    assert code in (400, 413), f"Expected 400/413 for oversized {path}, got {code}"
+    assert elapsed < 0.5, f"Oversized no-body POST {path} hung for {elapsed:.3f}s"
+
+
+def _assert_win_csrf_guard(port: int, path: str = "/api/win/close", *, extra_headers: bytes = b"") -> None:
+    for hdrs, label in (
+        (b"Origin: https://evil.example\r\n", "untrusted Origin"),
+        (b"Sec-Fetch-Site: cross-site\r\n", "Sec-Fetch-Site: cross-site"),
+    ):
+        raw_req = (
+            f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n".encode("ascii")
+            + extra_headers
+            + hdrs
+            + b"Content-Length: 2\r\n\r\n{}"
+        )
+        code, _ = _raw_wire_http(port, raw_req)
+        assert code == 403, f"Expected 403 for {label} on {path} (port {port}), got {code}"
+    ok_req = (
+        f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n".encode("ascii")
+        + extra_headers
+        + f"Origin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\nContent-Length: 2\r\n\r\n{{}}".encode("ascii")
+    )
+    ok_code, _ = _raw_wire_http(port, ok_req)
+    assert ok_code in (200, 404, 503), f"Valid loopback Origin blocked on {path}: got {ok_code}"
 
 
 class _BrokenWriter:
@@ -497,6 +533,18 @@ def test_r2_http_broken_pipe_head_and_post_validation(tmp_path: Path, monkeypatc
         ):
             code, _ = _raw_wire_http(cd_port, raw_req)
             assert code == 400, f"awnix-contextd expected 400 for {raw_req!r}, got {code}"
+        _assert_oversized_no_body_fast_reject(cd_port, "/event")
+        # ContextBus(vision_coord=False) must return clean 503 instead of crashing with AttributeError
+        st_vc_get, _, raw_vc_get = _raw_http(cd_port, "GET", "/vision/config")
+        assert st_vc_get == 503 and json.loads(raw_vc_get)["error"] == "vision_module_unavailable"
+        st_vc_post, _, raw_vc_post = _raw_http(
+            cd_port,
+            "POST",
+            "/vision/config",
+            headers={"Content-Type": "application/json", "Content-Length": "2"},
+            body=b"{}",
+        )
+        assert st_vc_post == 503 and json.loads(raw_vc_post)["error"] == "vision_module_unavailable"
 
         # SO_LINGER immediate client reset on SSE /events
         s = socket.create_connection(("127.0.0.1", cd_port), timeout=2.0)
@@ -535,6 +583,7 @@ def test_r2_http_broken_pipe_head_and_post_validation(tmp_path: Path, monkeypatc
         ):
             code, _ = _raw_wire_http(as_port, raw_req)
             assert code == 400, f"awnix-aithersearch expected 400 for {raw_req!r}, got {code}"
+        _assert_oversized_no_body_fast_reject(as_port, "/search")
     finally:
         as_srv.shutdown()
         as_srv.server_close()
@@ -558,6 +607,7 @@ def test_r2_http_broken_pipe_head_and_post_validation(tmp_path: Path, monkeypatc
         ):
             code, _ = _raw_wire_http(stt_port, raw_req)
             assert code == 400, f"awnix-stt-shim expected 400 for {raw_req!r}, got {code}"
+        _assert_oversized_no_body_fast_reject(stt_port, "/voice/transcribe/base64")
     finally:
         stt_srv.shutdown()
         stt_srv.server_close()
@@ -583,6 +633,8 @@ def test_r2_http_broken_pipe_head_and_post_validation(tmp_path: Path, monkeypatc
         ):
             code, _ = _raw_wire_http(hs_port, raw_req)
             assert code == expected, f"awnix-host expected {expected} for {raw_req!r}, got {code}"
+        _assert_oversized_no_body_fast_reject(hs_port, "/api/aither/copy")
+        _assert_win_csrf_guard(hs_port, "/api/win/close")
     finally:
         hs_srv.stop()
 
@@ -608,6 +660,8 @@ def test_r2_http_broken_pipe_head_and_post_validation(tmp_path: Path, monkeypatc
         # Empty POST to /api/win/close still routes cleanly (not 400)
         code, _ = _raw_wire_http(xr_port, b"POST /api/win/close HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n")
         assert code in (200, 404, 503)
+        _assert_oversized_no_body_fast_reject(xr_port, "/api/xr/gesture")
+        _assert_win_csrf_guard(xr_port, "/api/win/close")
     finally:
         xr_srv.shutdown()
         xr_srv.server_close()
@@ -632,6 +686,8 @@ def test_r2_http_broken_pipe_head_and_post_validation(tmp_path: Path, monkeypatc
             assert code == 400, f"awnix-a2ui-host expected 400 for {raw_req!r}, got {code}"
         code, _ = _raw_wire_http(a2_port, b"POST /api/win/close HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n")
         assert code in (200, 404, 503)
+        _assert_oversized_no_body_fast_reject(a2_port, "/spawn")
+        _assert_win_csrf_guard(a2_port, "/api/win/close")
     finally:
         a2_srv.shutdown()
         a2_srv.server_close()
@@ -651,6 +707,9 @@ def test_r2_http_broken_pipe_head_and_post_validation(tmp_path: Path, monkeypatc
         ):
             code, _ = _raw_wire_http(up_port, raw_req)
             assert code == 400, f"awnix-uprize-desktop expected 400 for {raw_req!r}, got {code}"
+        for ov_path in ("/api/stage", "/api/win/close", "/api/uprize/generate-ui"):
+            _assert_oversized_no_body_fast_reject(up_port, ov_path)
+        _assert_win_csrf_guard(up_port, "/api/win/close")
     finally:
         up_srv.stop()
 
@@ -672,9 +731,12 @@ def test_r2_http_broken_pipe_head_and_post_validation(tmp_path: Path, monkeypatc
             b"POST /api/scene HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: -1\r\n\r\n",
             b"POST /api/scene HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\n\r\n{bad",
             b"POST /api/scene HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\n\r\n[1,2]",
+            b"POST /api/scene HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n\xff\xfe",
         ):
             code, _ = _raw_wire_http(hd_port, raw_req)
             assert code == 400, f"awnix-hearth-desktop expected 400 for {raw_req!r}, got {code}"
+        _assert_oversized_no_body_fast_reject(hd_port, "/api/scene")
+        _assert_win_csrf_guard(hd_port, "/api/win/close")
     finally:
         hd_srv.stop()
 
@@ -700,6 +762,8 @@ def test_r2_http_broken_pipe_head_and_post_validation(tmp_path: Path, monkeypatc
         ):
             code, _ = _raw_wire_http(ad_port, raw_req)
             assert code == 400, f"aither-desktop expected 400 for {raw_req!r}, got {code}"
+        for ov_path in ("/theme", "/gpu/lease/acquire"):
+            _assert_oversized_no_body_fast_reject(ad_port, ov_path)
     finally:
         ad_ctx["shutdown"]()
         ad_t.join(timeout=2.0)
@@ -730,9 +794,22 @@ def test_r2_http_broken_pipe_head_and_post_validation(tmp_path: Path, monkeypatc
         for raw_req in (
             b"POST /focus HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: abc\r\n\r\n",
             b"POST /focus HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: -1\r\n\r\n",
+            b"POST /focus HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\n\r\n{bad",
+            b"POST /focus HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\n\r\n[1,2]",
+            b"POST /focus HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\n\r\nnull",
+            b"POST /focus HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 3\r\n\r\n123",
+            b'POST /focus HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 3\r\n\r\n"x"',
+            b"POST /focus HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n\xff\xfe",
         ):
             code, _ = _raw_wire_http(sm_port, raw_req)
             assert code == 400, f"awnix-shell-mode expected 400 for {raw_req!r}, got {code}"
+        # Preserve empty POST compatibility on /focus while rejecting unknown routes with 404
+        empty_code, _ = _raw_wire_http(sm_port, b"POST /focus HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n")
+        assert empty_code == 200
+        unk_code, _ = _raw_wire_http(sm_port, b"POST /unknown-bridge-route HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}")
+        assert unk_code == 404
+        _assert_oversized_no_body_fast_reject(sm_port, "/focus")
+        _assert_win_csrf_guard(sm_port, "/api/win/close")
     finally:
         sm_srv.shutdown()
         sm_srv.server_close()
@@ -755,6 +832,9 @@ def test_r2_http_broken_pipe_head_and_post_validation(tmp_path: Path, monkeypatc
         ):
             code, _ = _raw_wire_http(vr_port, raw_req)
             assert code == expected, f"awnix-voice-remote expected {expected} for {raw_req!r}, got {code}"
+        _assert_oversized_no_body_fast_reject(vr_port, "/api/win/close")
+        _assert_oversized_no_body_fast_reject(vr_port, "/api/ask", extra_headers=auth_hdr)
+        _assert_win_csrf_guard(vr_port, "/api/win/close")
     finally:
         vr_srv.shutdown()
         vr_srv.server_close()
@@ -766,7 +846,9 @@ def test_r2_http_broken_pipe_head_and_post_validation(tmp_path: Path, monkeypatc
 # ---------------------------------------------------------------------------
 
 
-def test_r2_awnix_wm_delegation_and_zero_raw_hyprctl_subprocesses(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_r2_awnix_wm_delegation_and_zero_raw_hyprctl_subprocesses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # Isolate from any earlier test file that cached ~/.local/bin/awnix_wm.py in sys.modules,
     # while still exercising each module's own sibling-first sys.path[0] loader.
     monkeypatch.setattr(sys, "path", list(sys.path))
@@ -774,6 +856,22 @@ def test_r2_awnix_wm_delegation_and_zero_raw_hyprctl_subprocesses(monkeypatch: p
     monkeypatch.delitem(sys.modules, "awnix_win_controls", raising=False)
     # Verify sibling-first sys.path[0] loading across all 6 WM-consuming modules.
     sibling_wm = str((LINUX_DIR / "awnix_wm.py").resolve())
+
+    # Regression for F5: awnix_win_controls._load_awnix_wm() must promote sibling desktop/linux to sys.path[0]
+    # even when desktop/linux starts at sys.path[1] and HOME/.local/bin contains a poisoned awnix_wm.py.
+    poison_home = tmp_path / "poison-home"
+    poison_bin = poison_home / ".local" / "bin"
+    poison_bin.mkdir(parents=True)
+    (poison_bin / "awnix_wm.py").write_text('raise RuntimeError("POISONED_AWNIX_WM_IMPORTED")\n', encoding="utf-8")
+    dummy_dir = tmp_path / "dummy-first"
+    dummy_dir.mkdir()
+    monkeypatch.setenv("HOME", str(poison_home))
+    monkeypatch.setattr(sys, "path", [str(dummy_dir), str(LINUX_DIR)])
+    wc_mod = _load_script("r2_wc_poison_check", "awnix_win_controls.py")
+    assert wc_mod._awnix_wm is not None
+    assert Path(wc_mod._awnix_wm.__file__).resolve() == Path(sibling_wm)
+    monkeypatch.delitem(sys.modules, "awnix_wm", raising=False)
+    monkeypatch.delitem(sys.modules, "awnix_win_controls", raising=False)
     for rel in (
         "awnix-uprize-desktop",
         "awnix-shell-mode",
@@ -983,11 +1081,13 @@ def test_r2_stt_shim_unit_and_fleet_checkin_registration(tmp_path: Path, monkeyp
         assert st == 200
         assert json.loads(t_raw) == {"ok": True, "success": True, "text": "hello calm obsidian"}
 
-        # Error paths -> 400
+        # Error paths -> 400 (including non-base64 chars requiring validate=True and invalid UTF-8)
         for bad_body in (
             b"{}",
             json.dumps({"audio_base64": "not-valid-base64!!!"}).encode("utf-8"),
+            json.dumps({"audio_base64": "ab!cd"}).encode("utf-8"),
             b"[1,2,3]",
+            b"\xff\xfe",
         ):
             st, _, _ = _raw_http(
                 shim_port,

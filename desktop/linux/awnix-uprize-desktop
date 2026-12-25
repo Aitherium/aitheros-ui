@@ -3120,7 +3120,7 @@ class UprizeLocalWebServer:
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     pass
 
-            def _parse_content_length(self) -> Optional[int]:
+            def _parse_content_length(self, max_bytes: Optional[int] = None) -> Optional[int]:
                 raw_cl = self.headers.get("Content-Length")
                 if raw_cl is None or str(raw_cl).strip() == "":
                     return 0
@@ -3131,6 +3131,9 @@ class UprizeLocalWebServer:
                     return None
                 if length < 0:
                     self._send_json({"ok": False, "error": "Invalid Content-Length"}, code=400)
+                    return None
+                if max_bytes is not None and length > max_bytes:
+                    self._send_json({"ok": False, "error": "Payload too large"}, code=413)
                     return None
                 return length
 
@@ -3145,12 +3148,12 @@ class UprizeLocalWebServer:
                     if sec_fetch == "cross-site" or (origin and not is_trusted_bridge_origin(origin)):
                         self._send_json({"ok": False, "error": "Forbidden origin"}, code=403)
                         return
-                    length = self._parse_content_length()
+                    length = self._parse_content_length(max_bytes=65536)
                     if length is None:
                         return
                     if length > 0:
                         try:
-                            _ = self.rfile.read(min(length, 65536))
+                            _ = self.rfile.read(length)
                         except (BrokenPipeError, ConnectionResetError, OSError):
                             return
                     code, res = _win_handle(post_path)
@@ -3160,11 +3163,14 @@ class UprizeLocalWebServer:
                     if sec_fetch == "cross-site" or (origin and not is_trusted_bridge_origin(origin)):
                         self._send_json({"ok": False, "error": "Forbidden origin"}, code=403)
                         return
-                    length = self._parse_content_length()
+                    length = self._parse_content_length(max_bytes=16384)
                     if length is None:
                         return
                     try:
-                        raw = self.rfile.read(min(length, 16384)).decode("utf-8", errors="ignore") if length > 0 else ""
+                        raw = self.rfile.read(length).decode("utf-8") if length > 0 else ""
+                    except UnicodeDecodeError:
+                        self._send_json({"ok": False, "error": "Invalid UTF-8"}, code=400)
+                        return
                     except (BrokenPipeError, ConnectionResetError, OSError):
                         return
                     try:
@@ -3184,11 +3190,14 @@ class UprizeLocalWebServer:
                 if post_path != "/api/uprize/generate-ui":
                     self._send_json({"ok": False, "error": "Not found"}, code=404)
                     return
-                length = self._parse_content_length()
+                length = self._parse_content_length(max_bytes=131072)
                 if length is None:
                     return
                 try:
-                    raw = self.rfile.read(min(length, 131072)).decode("utf-8", errors="ignore") if length > 0 else ""
+                    raw = self.rfile.read(length).decode("utf-8") if length > 0 else ""
+                except UnicodeDecodeError:
+                    self._send_json({"ok": False, "error": "Invalid UTF-8"}, code=400)
+                    return
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     return
                 try:
