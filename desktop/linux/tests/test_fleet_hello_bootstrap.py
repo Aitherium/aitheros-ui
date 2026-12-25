@@ -170,9 +170,11 @@ def test_bootstrap_hellod_acp_mic_and_neural_models_idempotent(tmp_path: Path) -
     assert not any("restart" in c or "enable" in c for c in calls)
 
 
-def test_bootstrap_headless_offline_and_dry_run_safe(tmp_path: Path) -> None:
+def test_bootstrap_headless_offline_and_dry_run_safe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fc = _load_script("fc_hello_headless", LINUX_DIR / "awnix-fleet-checkin")
     af = _load_script("af_real2", LINUX_DIR / "awnix_audio_fix.py")
+    # Simulate minimal CI host lacking PipeWire / systemd binaries on PATH
+    monkeypatch.setattr(fc.shutil, "which", lambda _cmd: None)
 
     fake_home = tmp_path / "home"
     bin_dir = fake_home / ".local/bin"

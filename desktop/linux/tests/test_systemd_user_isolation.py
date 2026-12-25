@@ -45,12 +45,25 @@ def _unit_section(text: str, section: str) -> str:
 def test_all_user_service_units_guard_against_root():
     service_files = sorted(LINUX_DIR.glob("*.service"))
     assert service_files, "expected systemd user .service files in desktop/linux"
+    fc = _load_script_module("awnix_fleet_checkin_unit_scope", LINUX_DIR / "awnix-fleet-checkin")
+    user_units = set(getattr(fc, "SYSTEMD_USER_FILES", ()))
     missing = []
+    misplaced_system = []
     for unit_path in service_files:
         text = unit_path.read_text(encoding="utf-8")
+        install_sec = _unit_section(text, "Install")
+        if "WantedBy=multi-user.target" in install_sec:
+            # System-scope units (installed only to /etc/systemd/system/) intentionally run as root at cold boot.
+            if unit_path.name in user_units:
+                misplaced_system.append(unit_path.name)
+            continue
         unit_sec = _unit_section(text, "Unit")
         if "ConditionUser=!root" not in unit_sec:
             missing.append(unit_path.name)
+    assert not misplaced_system, (
+        "System-scope multi-user.target units must NEVER be listed in SYSTEMD_USER_FILES: "
+        f"{misplaced_system}"
+    )
     assert not missing, (
         "All systemd user services must declare ConditionUser=!root under [Unit] "
         f"so sudo -> user@0.service never launches desktop/agent units as root: {missing}"

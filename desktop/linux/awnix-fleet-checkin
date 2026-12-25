@@ -3748,7 +3748,7 @@ def _detect_amd_acp_dmic(
                 return True, "proc_asound"
     except OSError:
         pass
-    if allow_pw_dump and shutil.which("pw-dump"):
+    if allow_pw_dump and (run_cmd is not _default_run_cmd or shutil.which("pw-dump")):
         rc_pw, out_pw, _ = run_cmd(["pw-dump"], timeout=3)
         if rc_pw == 0 and out_pw:
             low = out_pw.lower()
@@ -3814,7 +3814,7 @@ def _bootstrap_aither_hello_and_audio(
         hellod_info: Dict[str, Any] = {"status": "skipped_not_installed", "active": False, "started": False}
     elif sys.platform != "linux":
         hellod_info = {"status": "skipped_non_linux", "active": False, "started": False}
-    elif not manage_services or not shutil.which("systemctl"):
+    elif not manage_services or (run_cmd is _default_run_cmd and not shutil.which("systemctl")):
         hellod_info = {"status": "skipped_no_systemctl", "active": False, "started": False}
     else:
         rc_act, out_act, err_act = run_cmd(
@@ -3908,7 +3908,7 @@ def _bootstrap_aither_hello_and_audio(
                 try:
                     af.write_wireplumber_rule(rule_path=wp_rule_path)
                     reloaded_wp = False
-                    if manage_services and shutil.which("systemctl"):
+                    if manage_services and (run_cmd is not _default_run_cmd or shutil.which("systemctl")):
                         rc_wp, out_wp, err_wp = run_cmd(
                             ["systemctl", "--user", "is-active", "wireplumber.service"],
                             timeout=5,
