@@ -6,14 +6,23 @@ import hashlib
 import io
 import math
 import stat
+import struct
 import sys
 import threading
 from pathlib import Path
 from typing import Any, Dict, List
 
-import numpy as np
 import pytest
-from PIL import Image
+
+try:
+    import numpy as np
+except ImportError:
+    np = None  # type: ignore[assignment]
+
+try:
+    from PIL import Image
+except ImportError:
+    Image = None  # type: ignore[assignment]
 
 LINUX_DIR = Path(__file__).resolve().parents[1]
 if str(LINUX_DIR) not in sys.path:
@@ -24,6 +33,7 @@ import awnix_hello_neural as hn
 
 
 def _make_textured_jpeg(width: int = 320, height: int = 240, *, seed: int = 7, shift: int = 0) -> bytes:
+    assert np is not None and Image is not None
     rng = np.random.default_rng(seed)
     base = rng.integers(40, 210, size=(height, width, 3), dtype=np.uint8)
     # Add deterministic structured gradients so sharpness & chroma are realistic
@@ -38,15 +48,20 @@ def _make_textured_jpeg(width: int = 320, height: int = 240, *, seed: int = 7, s
 
 def _synth_voice_pcm(base_hz: float, *, duration_s: float = 1.2, rate: int = 16000) -> bytes:
     n = int(duration_s * rate)
-    t = np.arange(n, dtype=np.float64) / float(rate)
-    env = 0.6 + 0.4 * np.sin(2.0 * math.pi * 3.1 * t)
-    sig = env * (
-        0.55 * np.sin(2.0 * math.pi * base_hz * t)
-        + 0.30 * np.sin(2.0 * math.pi * (base_hz * 2.0) * t)
-        + 0.15 * np.sin(2.0 * math.pi * (base_hz * 3.0) * t)
-    )
-    pcm = np.clip(np.round(sig * 9500.0), -32767, 32767).astype("<i2")
-    return pcm.tobytes()
+    out = bytearray(n * 2)
+    two_pi = 2.0 * math.pi
+    inv_rate = 1.0 / float(rate)
+    for i in range(n):
+        t = i * inv_rate
+        env = 0.6 + 0.4 * math.sin(two_pi * 3.1 * t)
+        sig = env * (
+            0.55 * math.sin(two_pi * base_hz * t)
+            + 0.30 * math.sin(two_pi * (base_hz * 2.0) * t)
+            + 0.15 * math.sin(two_pi * (base_hz * 3.0) * t)
+        )
+        v = max(-32767, min(32767, int(round(sig * 9500.0))))
+        struct.pack_into("<h", out, i * 2, v)
+    return bytes(out)
 
 
 def test_model_status_empty_dir_and_graceful_fallback(tmp_path: Path) -> None:
@@ -62,19 +77,30 @@ def test_model_status_empty_dir_and_graceful_fallback(tmp_path: Path) -> None:
     assert set(st["missing"]) == {"face_detector", "face_recognizer", "speaker_verifier"}
 
     # Neural extractors return None cleanly when models are absent
-    frames = [_make_textured_jpeg(seed=1, shift=0), _make_textured_jpeg(seed=1, shift=6), _make_textured_jpeg(seed=1, shift=12)]
-    assert hn.extract_neural_face(frames, models_dir=empty) is None
-    assert hn.extract_neural_voice(_synth_voice_pcm(150.0), models_dir=empty) is None
+    sample_pcm = _synth_voice_pcm(150.0)
+    assert hn.extract_neural_voice(sample_pcm, models_dir=empty) is None
 
-    # Core extractors fall back cleanly to HOG (128-dim) and spectral (64-dim)
-    face = hc.extract_face_embedding_and_liveness(frames, models_dir=empty)
-    assert face.error == ""
-    assert face.backend == "hog_fallback"
-    assert len(face.embedding) == 128
-    assert face.liveness > 0.55
+    if np is not None and Image is not None:
+        frames = [
+            _make_textured_jpeg(seed=1, shift=0),
+            _make_textured_jpeg(seed=1, shift=6),
+            _make_textured_jpeg(seed=1, shift=12),
+        ]
+        assert hn.extract_neural_face(frames, models_dir=empty) is None
+        face = hc.extract_face_embedding_and_liveness(frames, models_dir=empty)
+        assert face.error == ""
+        assert face.backend == "hog_fallback"
+        assert len(face.embedding) == 128
+        assert face.liveness > 0.55
+    else:
+        assert hn.extract_neural_face([b"\xff\xd8\xff\xd9"], models_dir=empty) is None
+        face = hc.extract_face_embedding_and_liveness([b"\xff\xd8\xff\xd9"], models_dir=empty)
+        assert face.backend == "hog_fallback"
+        assert face.error.startswith("missing_dep:")
 
+    # PipeWireVoiceBackend falls back cleanly to 64-dim spectral (works with NumPy OR pure-stdlib Goertzel)
     pw = hc.PipeWireVoiceBackend(use_stt=False, models_dir=empty)
-    voice = pw._extract_from_pcm(_synth_voice_pcm(150.0), sample_rate=16000)
+    voice = pw._extract_from_pcm(sample_pcm, sample_rate=16000)
     assert voice.error == ""
     assert voice.backend == "spectral_fallback"
     assert voice.has_speech is True
@@ -155,6 +181,8 @@ def test_ensure_models_sha256_verification_and_idempotence(tmp_path: Path, monke
 
 
 def test_umeyama_similarity_transform_and_kaldi_fbank_math() -> None:
+    if np is None:
+        pytest.skip("numpy not installed")
     dst = np.asarray(hn._SFACE_DST_POINTS, dtype=np.float64)
     # Apply known rotation (15 deg), scale (2.2x), and translation (+120, +65)
     theta = math.radians(15.0)
@@ -183,6 +211,8 @@ def test_umeyama_similarity_transform_and_kaldi_fbank_math() -> None:
 
 
 def test_neural_face_and_voice_extractors_with_mocked_onnx_runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    if np is None or Image is None:
+        pytest.skip("numpy/PIL not installed")
     fake_dir = tmp_path / "models"
     fake_dir.mkdir()
     for spec in hn.MODEL_SPECS.values():
@@ -280,6 +310,54 @@ def test_neural_face_and_voice_extractors_with_mocked_onnx_runner(tmp_path: Path
     assert v_sil.backend == "onnx_wespeaker"
     assert v_sil.has_speech is False
     assert v_sil.error == "no_speech_detected"
+
+
+def test_core_neural_delegation_stdlib_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify core -> neural delegation works cleanly in stdlib-only environments (no numpy/PIL)."""
+    face_vec = [1.0] + [0.0] * 127
+    voice_vec = [1.0] + [0.0] * 255
+
+    monkeypatch.setattr(
+        hn,
+        "extract_neural_face",
+        lambda frames, **kw: {
+            "embedding": face_vec,
+            "liveness": 0.91,
+            "face_bbox": [12.0, 24.0, 120.0, 140.0],
+            "sharpness": 0.012,
+            "motion": 0.015,
+            "backend": "onnx_sface",
+            "latency_ms": 21.4,
+            "error": "",
+        },
+    )
+    monkeypatch.setattr(
+        hn,
+        "extract_neural_voice",
+        lambda raw, **kw: {
+            "embedding": voice_vec,
+            "has_speech": True,
+            "rms": 0.095,
+            "backend": "onnx_wespeaker",
+            "latency_ms": 29.8,
+            "error": "",
+        },
+    )
+
+    f = hc.extract_face_embedding_and_liveness([b"\xff\xd8\xff\xd9"], device="/dev/video0")
+    assert f.error == ""
+    assert f.backend == "onnx_sface"
+    assert len(f.embedding) == 128
+    assert f.face_bbox == [12.0, 24.0, 120.0, 140.0]
+    assert f.latency_ms == 21.4
+
+    pw = hc.PipeWireVoiceBackend(use_stt=False)
+    v = pw._extract_from_pcm(_synth_voice_pcm(160.0, duration_s=0.6), sample_rate=16000)
+    assert v.error == ""
+    assert v.backend == "onnx_wespeaker"
+    assert v.has_speech is True
+    assert len(v.embedding) == 256
+    assert v.latency_ms == 29.8
 
 
 def test_require_phrase_persistence_neural_thresholds_and_daemon_ipc(tmp_path: Path) -> None:
@@ -406,6 +484,8 @@ def test_require_phrase_persistence_neural_thresholds_and_daemon_ipc(tmp_path: P
 
 
 def test_live_onnx_real_inference_when_models_present() -> None:
+    if np is None or Image is None:
+        pytest.skip("numpy/PIL not installed")
     st = hn.model_status()
     if not st["ready"]:
         pytest.skip("Real ONNX models or ONNX runtime not installed on this runner")
