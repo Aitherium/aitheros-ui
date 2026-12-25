@@ -58,6 +58,28 @@ try:
 except Exception:
     _ext_reg = None  # type: ignore[assignment]
 
+for _wc_dir in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
+    if _wc_dir.is_dir() and str(_wc_dir) not in sys.path:
+        sys.path.insert(0, str(_wc_dir))
+try:
+    import awnix_win_controls as _wc  # type: ignore
+except Exception:
+    _wc = None
+
+WIN_CONTROLS_PATHS: Tuple[str, ...] = (
+    "/api/win/close",
+    "/api/win/minimize",
+    "/api/win/fullscreen",
+    "/api/win/drag_start",
+    "/api/win/drag_move",
+)
+
+
+def _win_handle(path: str, *, class_hints: Sequence[str], title_hints: Sequence[str]) -> Tuple[int, Dict[str, Any]]:
+    if _wc is not None and hasattr(_wc, "handle_win_control"):
+        return _wc.handle_win_control(path, class_hints=class_hints, title_hints=title_hints)
+    return 503, {"ok": False, "error": "awnix_win_controls unavailable"}
+
 EXT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,48}$")
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 FORBIDDEN_HOME_DIRS = frozenset({".ssh", ".gnupg", ".aws", ".pki", ".kube", ".docker"})
@@ -189,19 +211,19 @@ def default_theme_for_shell(shell: str = "hearth") -> Dict[str, Any]:
             "name": "AitherOS",
             "kicker_brand": "AITHEROS",
             "kicker_glyph": "◈",
-            "bg_deep": "#05070c",
-            "bg_base": "#070b14",
-            "bg_surface": "#0d1422",
-            "bg_elevated": "#131d30",
-            "fg": "#f0f8ff",
-            "fg_dim": "#b8cde0",
-            "muted": "#6e86a0",
-            "accent": "#00e5ff",
-            "accent_alt": "#8b5cf6",
-            "good": "#52e5a8",
-            "warn": "#fbbf24",
-            "urgent": "#f87171",
-            "border": "#1d2d44",
+            "bg_deep": "#111214",
+            "bg_base": "#111214",
+            "bg_surface": "#16181c",
+            "bg_elevated": "#1f2228",
+            "fg": "#e6e8ec",
+            "fg_dim": "#9096a2",
+            "muted": "#656c78",
+            "accent": "#6ea8fe",
+            "accent_alt": "#9096a2",
+            "good": "#5cb874",
+            "warn": "#e5a83c",
+            "urgent": "#e06c75",
+            "border": "#272b33",
             "radius": 14,
         }
     if s == "uprizeos":
@@ -503,6 +525,13 @@ def render_os_sdk_js(
         "        if (urgency) payload.urgency = String(urgency);\n"
         "      }\n"
         "      return _post('/api/aither/notify', payload);\n"
+        "    },\n"
+        "    async closeWindow() {\n"
+        "      const res = await _post('/api/win/close', {});\n"
+        "      if (typeof window !== 'undefined' && typeof window.close === 'function') {\n"
+        "        try { window.close(); } catch (_e) {}\n"
+        "      }\n"
+        "      return res;\n"
         "    },\n"
         "  };\n"
         "  if (typeof window !== 'undefined') {\n"
@@ -862,18 +891,21 @@ class AwnixHostServer:
                 extra_headers: Optional[Dict[str, str]] = None,
                 head_only: bool = False,
             ) -> None:
-                self.send_response(int(status))
-                self.send_header("Content-Type", content_type)
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header("Referrer-Policy", "no-referrer")
-                if extra_headers:
-                    for hk, hv in extra_headers.items():
-                        self.send_header(hk, hv)
-                self.end_headers()
-                if not head_only and body:
-                    self.wfile.write(body)
+                try:
+                    self.send_response(int(status))
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Referrer-Policy", "no-referrer")
+                    if extra_headers:
+                        for hk, hv in extra_headers.items():
+                            self.send_header(hk, hv)
+                    self.end_headers()
+                    if not head_only and body:
+                        self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
 
             def _send_json(self, status: int, payload: Dict[str, Any], *, head_only: bool = False) -> None:
                 raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
@@ -909,6 +941,15 @@ class AwnixHostServer:
                     return path
                 if path.startswith(f"{ext_prefix_slash}api/aither/"):
                     return path[len(ext_prefix) :]
+                return None
+
+            def _extract_win_path(self, path: str) -> Optional[str]:
+                if path in WIN_CONTROLS_PATHS:
+                    return path
+                if path.startswith(f"{ext_prefix_slash}api/win/"):
+                    candidate = path[len(ext_prefix) :]
+                    if candidate in WIN_CONTROLS_PATHS:
+                        return candidate
                 return None
 
             def _handle_api_get(self, api_path: str, *, head_only: bool = False) -> bool:
@@ -1192,6 +1233,24 @@ class AwnixHostServer:
                     self._send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"ok": False, "error": "Method not allowed"})
                     return
 
+                win_path = self._extract_win_path(path)
+                if win_path is not None:
+                    if method == "POST":
+                        slug_safe = re.sub(r"[^a-z0-9]", "", host_server.ext_id) or "ext"
+                        code, res = _win_handle(
+                            win_path,
+                            class_hints=(
+                                host_server.app_id,
+                                f"com.aitherium.awnix.ext.{slug_safe}",
+                                "awnix-host",
+                            ),
+                            title_hints=(host_server.title,),
+                        )
+                        self._send_json(code, res)
+                        return
+                    self._send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"ok": False, "error": "Method not allowed"})
+                    return
+
                 if host_server.upstream_url is not None and path.startswith(ext_prefix_slash):
                     subpath = path[len(ext_prefix_slash) :]
                     self._proxy_upstream(method, subpath, query)
@@ -1339,19 +1398,58 @@ def _run_webkit_window(
     import gi  # type: ignore
 
     gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
     gi.require_version("WebKit", "6.0")
-    from gi.repository import Gio, GLib, Gtk, WebKit  # type: ignore
+    from gi.repository import Gdk, Gio, GLib, Gtk, WebKit  # type: ignore
 
     slug_safe = re.sub(r"[^a-z0-9]", "", server.ext_id) or "ext"
     gtk_app_id = f"com.aitherium.awnix.ext.{slug_safe}"
+    css = b"""
+    window, headerbar {
+        background-color: #111214;
+        color: #e6e8ec;
+        border-bottom: 1px solid #272b33;
+    }
+    headerbar windowcontrols button {
+        background-color: transparent;
+        color: #9096a2;
+        border: none;
+        border-radius: 6px;
+    }
+    headerbar windowcontrols button:hover {
+        background-color: #1f2228;
+        color: #e6e8ec;
+    }
+    """
 
     class _HostApp(Gtk.Application):
         def __init__(self) -> None:
             super().__init__(application_id=gtk_app_id, flags=Gio.ApplicationFlags.NON_UNIQUE)
 
         def do_activate(self) -> None:  # noqa: N802
+            display = Gdk.Display.get_default()
+            if display is not None:
+                prov = Gtk.CssProvider()
+                prov.load_from_data(css)
+                Gtk.StyleContext.add_provider_for_display(
+                    display, prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 80
+                )
             win = Gtk.ApplicationWindow(application=self, title=server.title)
             win.set_default_size(max(320, int(width)), max(240, int(height)))
+            hb = Gtk.HeaderBar()
+            hb.set_show_title_buttons(True)
+            win.set_titlebar(hb)
+            kc = Gtk.EventControllerKey.new()
+
+            def _on_key(_c: Any, kv: int, _kc: int, state: Gdk.ModifierType) -> bool:
+                if (state & Gdk.ModifierType.CONTROL_MASK) and kv in (Gdk.KEY_w, Gdk.KEY_W):
+                    win.close()
+                    return True
+                return False
+
+            kc.connect("key-pressed", _on_key)
+            win.add_controller(kc)
+            win.connect("close-request", lambda *_: (server.stop(), False)[1])
             wv = WebKit.WebView()
             win.set_child(wv)
             wv.load_uri(server.app_url)
@@ -1429,7 +1527,7 @@ def run_self_test() -> int:
             json.dumps({"ui_shell": "aitheros"}) + "\n", encoding="utf-8"
         )
         (th_dir / "darkglass-live.json").write_text(
-            json.dumps({"ui_shell": "aitheros", "accent": "#00e5ff"}) + "\n", encoding="utf-8"
+            json.dumps({"ui_shell": "aitheros", "accent": "#6ea8fe"}) + "\n", encoding="utf-8"
         )
 
         env = dict(os.environ)
@@ -1510,7 +1608,7 @@ def run_self_test() -> int:
             # 4. /api/aither/theme
             code, _, body = _raw_http_request(port, "GET", "/api/aither/theme")
             theme = json.loads(body.decode("utf-8"))
-            assert code == 200 and theme["ok"] is True and theme["accent"].lower() == "#00e5ff"
+            assert code == 200 and theme["ok"] is True and theme["accent"].lower() == "#6ea8fe"
             assert "--bg-deep" in theme["css_vars"] and "--accent" in theme["css_vars"]
 
             # 5. /api/aither/os-sdk.js
