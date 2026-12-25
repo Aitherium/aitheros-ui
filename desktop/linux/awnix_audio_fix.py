@@ -672,8 +672,11 @@ def probe_mic_signal(
     target: str = "@DEFAULT_AUDIO_SOURCE@",
     *,
     duration_s: float = 0.75,
+    skip_warmup_s: float = 0.30,
 ) -> Dict[str, Any]:
-    raw, err = capture_pcm_bytes(target, duration_s=duration_s, rate=48000, channels=2)
+    """Capture stereo PCM and discard the AMD ACP wake-from-suspend DC pop before phase analysis."""
+    total_dur = max(0.4, duration_s + max(0.0, skip_warmup_s))
+    raw, err = capture_pcm_bytes(target, duration_s=total_dur, rate=48000, channels=2)
     if err or len(raw) < 64:
         return {
             "ok": False,
@@ -683,7 +686,9 @@ def probe_mic_signal(
             "corr": 0.0,
             "dbfs": -60.0,
         }
-    stats = analyze_stereo_pcm(raw)
+    trim_bytes = int(max(0.0, skip_warmup_s) * 48000 * 4)
+    steady = raw[trim_bytes:] if len(raw) > trim_bytes + 4096 else raw
+    stats = analyze_stereo_pcm(steady)
     stats["ok"] = True
     return stats
 
@@ -1085,11 +1090,18 @@ def apply_fix(
         signal = probe_mic_signal(probe_target, duration_s=0.65)
 
     if write_rules and acp_src:
+        prev_wp = wp_rule_path.read_text(encoding="utf-8", errors="ignore") if wp_rule_path.is_file() else ""
         p = write_wireplumber_rule(rule_path=wp_rule_path)
         actions.append(f"wrote_wireplumber_rule:{p}")
+        wp_changed = (p.read_text(encoding="utf-8", errors="ignore") != prev_wp)
         if signal.get("ok") and signal.get("phase_inverted"):
             pf = write_phase_fix_rule(acp_src["node_name"], rule_path=pw_rule_path)
             actions.append(f"wrote_phase_fix_rule:{pf}")
+        if wp_changed and wp_rule_path == WIREPLUMBER_ACP_RULE and shutil.which("systemctl"):
+            rc_wp, _, _ = _run_cmd(["systemctl", "--user", "restart", "wireplumber.service"], timeout=4.0)
+            if rc_wp == 0:
+                time.sleep(0.5)
+                actions.append("restarted:wireplumber.service")
 
     _signal_waybar_audio()
     post_vol, post_muted = wpctl_get_volume("@DEFAULT_AUDIO_SOURCE@")

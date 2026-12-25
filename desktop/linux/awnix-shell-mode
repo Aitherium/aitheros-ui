@@ -9865,6 +9865,10 @@ def _run_topbar_pulldown(kind: str) -> int:
             ver_row.append(ver_sudo_btn)
             p_hello.append(ver_row)
 
+            pam_toggle_btn = Gtk.Button(label="Enable PAM Login (Lock + Sudo + Polkit)")
+            pam_toggle_btn.add_css_class("user-action-btn")
+            p_hello.append(pam_toggle_btn)
+
             hello_feedback_lbl = Gtk.Label()
             hello_feedback_lbl.set_xalign(0.0)
             hello_feedback_lbl.set_wrap(True)
@@ -9888,7 +9892,8 @@ def _run_topbar_pulldown(kind: str) -> int:
                 online = bool(st.get("daemon_online"))
                 pam_map = st.get("pam_services") or {}
                 pam_active = [k for k, v in pam_map.items() if v]
-                pam_txt = f"PAM: {', '.join(pam_active)}" if pam_active else "PAM: ready (run `aither-hello pam enable`)"
+                all_core_pam = all(pam_map.get(s) for s in ("swaylock", "sudo", "polkit-1"))
+                pam_txt = f"PAM: {', '.join(pam_active)}" if pam_active else "PAM: off"
                 if online:
                     hello_status_lbl.set_markup(
                         f"<span foreground='#34D399' size='small'><b>● aither-hellod LIVE</b></span> "
@@ -9901,6 +9906,13 @@ def _run_topbar_pulldown(kind: str) -> int:
                         f"<span foreground='#94A3B8' size='x-small'>· {GLib.markup_escape_text(pam_txt)}</span>"
                     )
                     hello_daemon_btn.set_visible(True)
+
+                pam_toggle_btn.set_label(
+                    "PAM Login Active (Lock · Sudo · Polkit) — Disable"
+                    if all_core_pam
+                    else "Enable PAM Login (Lock · Sudo · Polkit)"
+                )
+                _apply_btn_style(pam_toggle_btn, "primary-pill" if all_core_pam else "user-action-btn")
 
                 cams = st.get("cameras") or []
                 cam_name = f"{cams[0]['name']} ({'IR' if cams[0].get('is_ir') else 'RGB'})" if cams else "No camera found"
@@ -9996,6 +10008,26 @@ def _run_topbar_pulldown(kind: str) -> int:
                     return dec == "ALLOW", f"{'✓' if dec == 'ALLOW' else '✕'} {svc}: {dec} ({reason}{tail}) [{ms}ms]"
                 _hello_async(_do, f"Verifying {svc} live…")
 
+            def _toggle_pam(_b):
+                pam_map = hello_state_ref.get("pam_services") or {}
+                all_on = all(pam_map.get(s) for s in ("swaylock", "sudo", "polkit-1"))
+                verb = "disable" if all_on else "enable"
+                def _do():
+                    proc = subprocess.run(
+                        [_lbin("aither-hello"), "pam", verb, "--services", "swaylock,sudo,polkit-1", "--json"],
+                        capture_output=True,
+                        text=True,
+                        timeout=15.0,
+                    )
+                    try:
+                        res = json.loads(proc.stdout)
+                    except Exception:
+                        res = {"ok": False, "error": proc.stderr.strip() or "pam_error"}
+                    if res.get("ok"):
+                        return True, ("✓ Disabled PAM login hooks" if all_on else "✓ PAM login active (swaylock · sudo · polkit-1)")
+                    return False, f"✕ PAM {verb} failed: {res.get('error', 'unknown')}"
+                _hello_async(_do, f"{'Disabling' if all_on else 'Enabling'} PAM login hooks…")
+
             hello_daemon_btn.connect("clicked", _start_hellod)
             face_enroll_btn.connect("clicked", lambda *_: _enroll_modality("face"))
             face_clear_btn.connect("clicked", lambda *_: _clear_modality("face"))
@@ -10005,6 +10037,7 @@ def _run_topbar_pulldown(kind: str) -> int:
             pol_sudo_btn.connect("clicked", lambda *_: _cycle_policy("sudo"))
             ver_lock_btn.connect("clicked", lambda *_: _test_verify("swaylock"))
             ver_sudo_btn.connect("clicked", lambda *_: _test_verify("sudo"))
+            pam_toggle_btn.connect("clicked", _toggle_pam)
 
             _refresh_hello_tab()
             stack.add_named(p_hello, "hello")

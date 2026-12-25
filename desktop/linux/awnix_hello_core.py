@@ -445,6 +445,55 @@ def _split_mjpeg_frames(blob: bytes) -> List[bytes]:
     return frames
 
 
+def _awxr_token() -> str:
+    for cand in (
+        Path.home() / ".config/awnix/xr-token",
+        Path.home() / ".config/awxr/xr-token",
+    ):
+        if cand.is_file():
+            try:
+                tok = cand.read_text(encoding="utf-8", errors="ignore").strip()
+                if tok:
+                    return tok
+            except OSError:
+                pass
+    return ""
+
+
+def fetch_awxr_preview_frames(
+    *,
+    count: int = 3,
+    spacing_s: float = 0.11,
+    timeout_s: float = 2.5,
+    base_url: str = "http://127.0.0.1:9455",
+) -> Tuple[List[bytes], Optional[str]]:
+    """Fetch live JPEG frames from running `awxr :9455` so Hand Cam never blocks Aither Hello."""
+    tok = _awxr_token()
+    headers: Dict[str, str] = {}
+    if tok:
+        headers["X-Aither-XR-Token"] = tok
+    frames: List[bytes] = []
+    deadline = time.monotonic() + max(0.8, timeout_s)
+    url = f"{base_url.rstrip('/')}/api/xr/cam/preview.jpg"
+    for idx in range(max(1, count)):
+        rem = max(0.25, deadline - time.monotonic())
+        if rem <= 0.05:
+            break
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=min(1.2, rem)) as resp:
+                raw = resp.read(2_000_000)
+                if raw and raw.startswith(b"\xff\xd8"):
+                    frames.append(raw)
+        except Exception as exc:
+            if not frames:
+                return [], str(exc)
+            break
+        if idx + 1 < count:
+            time.sleep(min(spacing_s, max(0.02, deadline - time.monotonic())))
+    return frames, (None if frames else "awxr_no_frames")
+
+
 def extract_face_embedding_and_liveness(
     jpeg_frames: Sequence[bytes],
     *,
@@ -461,16 +510,20 @@ def extract_face_embedding_and_liveness(
         return FaceSample(embedding=[], liveness=0.0, is_ir=is_ir, device=device, error=f"missing_dep:{exc}")
 
     decoded: List[Any] = []
+    full_stds: List[float] = []
     color_stds: List[float] = []
     for raw in jpeg_frames[:5]:
         try:
             img = Image.open(io.BytesIO(raw)).convert("RGB")
             w, h = img.size
-            # Center portrait ROI (focuses on subject facing laptop webcam)
-            cx0 = int(w * 0.22)
-            cy0 = int(h * 0.12)
-            cx1 = int(w * 0.78)
-            cy1 = int(h * 0.88)
+            full_arr = np.asarray(img.resize((64, 64)), dtype=np.float32) / 255.0
+            full_gray = 0.299 * full_arr[:, :, 0] + 0.587 * full_arr[:, :, 1] + 0.114 * full_arr[:, :, 2]
+            full_stds.append(float(np.std(full_gray)))
+            # Balanced portrait ROI (handles wide 16:9 laptop webcams & dim rooms cleanly)
+            cx0 = int(w * 0.15)
+            cy0 = int(h * 0.08)
+            cx1 = int(w * 0.85)
+            cy1 = int(h * 0.92)
             roi = img.crop((cx0, cy0, max(cx0 + 16, cx1), max(cy0 + 16, cy1))).resize((64, 64))
             rgb = np.asarray(roi, dtype=np.float32) / 255.0
             gray = 0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]
@@ -486,7 +539,8 @@ def extract_face_embedding_and_liveness(
     mid = decoded[len(decoded) // 2]
     brightness = float(np.mean(mid))
     contrast = float(np.std(mid))
-    if brightness < 0.03 or contrast < 0.025:
+    scene_std = max(contrast, max(full_stds) if full_stds else 0.0)
+    if brightness < 0.015 or scene_std < 0.012:
         return FaceSample(embedding=[], liveness=0.05, is_ir=is_ir, device=device, error="frame_too_dark_or_occluded")
 
     # Local illumination normalization (reduces lighting sensitivity)
@@ -532,12 +586,12 @@ def extract_face_embedding_and_liveness(
         diffs = [float(np.mean(np.abs(decoded[i + 1] - decoded[i]))) for i in range(len(decoded) - 1)]
         motion = max(diffs)
 
-    sharp_score = min(1.0, sharpness / 0.0025)
-    # Live human webcam has natural micro-motion (~0.002..0.08); completely static 0.0 suggests frozen spoof
-    motion_score = 0.9 if (0.0012 <= motion <= 0.18) else (0.35 if motion < 0.0012 else 0.65)
-    contrast_score = min(1.0, contrast / 0.14)
-    chroma_score = 1.0 if is_ir else min(1.0, (sum(color_stds) / max(1, len(color_stds))) / 0.08)
-    liveness = 0.35 * sharp_score + 0.35 * motion_score + 0.20 * contrast_score + 0.10 * chroma_score
+    sharp_score = min(1.0, sharpness / 0.0012)
+    # Live human webcam has natural micro-motion (~0.0008..0.18); completely static 0.0 suggests frozen spoof
+    motion_score = 0.92 if (0.0008 <= motion <= 0.18) else (0.30 if motion < 0.0008 else 0.65)
+    contrast_score = min(1.0, scene_std / 0.10)
+    chroma_score = 1.0 if is_ir else min(1.0, (sum(color_stds) / max(1, len(color_stds))) / 0.05)
+    liveness = 0.30 * sharp_score + 0.40 * motion_score + 0.20 * contrast_score + 0.10 * chroma_score
     if is_ir:
         liveness = min(1.0, liveness + 0.15)
     return FaceSample(
@@ -551,10 +605,11 @@ def extract_face_embedding_and_liveness(
 
 
 class V4L2VisionBackend:
-    """Live V4L2 camera capture backend (RAM-only ffmpeg burst, zero disk writes)."""
+    """Live V4L2 camera capture backend with seamless `awxr :9455` frame sharing (zero disk writes)."""
 
-    def __init__(self, preferred_device: str = "") -> None:
+    def __init__(self, preferred_device: str = "", awxr_url: str = "http://127.0.0.1:9455") -> None:
         self.preferred_device = preferred_device
+        self.awxr_url = awxr_url
 
     def capture(self, timeout_s: float = 3.5) -> FaceSample:
         cams = discover_v4l2_cameras()
@@ -564,6 +619,15 @@ class V4L2VisionBackend:
                 chosen = {"device": self.preferred_device, "name": self.preferred_device, "is_ir": False}
         else:
             chosen = cams[0] if cams else None
+
+        # If awxr Hand Cam is actively streaming on :9455, read live preview frames directly
+        # so Aither Hello works seamlessly without hitting V4L2 `Device or resource busy`.
+        if self.awxr_url:
+            awxr_frames, _ = fetch_awxr_preview_frames(count=3, spacing_s=0.11, timeout_s=min(2.0, timeout_s), base_url=self.awxr_url)
+            if awxr_frames:
+                dev_label = f"awxr:{chosen['device']}" if chosen else "awxr:/dev/video0"
+                return extract_face_embedding_and_liveness(awxr_frames, is_ir=bool(chosen and chosen.get("is_ir")), device=dev_label)
+
         if chosen is None:
             return FaceSample(embedding=[], liveness=0.0, error="no_camera_found")
         if not shutil.which("ffmpeg"):
