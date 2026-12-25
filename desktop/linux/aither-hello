@@ -1,0 +1,422 @@
+#!/usr/bin/env python3
+"""aither-hello — AitherOS Local Voice + Vision Biometric Login CLI & Native PAM Manager.
+
+Subcommands:
+  aither-hello status [--user USER] [--json]
+  aither-hello enroll face|voice [--label LABEL] [--phrase PHRASE] [--json]
+  aither-hello verify [--service swaylock|sudo|polkit-1|greetd] [--json]
+  aither-hello remove face|voice|all [--id ID] [--json]
+  aither-hello policy get|set [SERVICE] [MODE] [--json]
+  aither-hello doctor [--json]
+  aither-hello pam status|build|enable|disable [--services swaylock,sudo] [--json]
+"""
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+
+from awnix_hello_core import (
+    DEFAULT_PAM_SO_PATH,
+    DEFAULT_POLICIES,
+    DaemonClient,
+    EmbeddingStore,
+    VALID_POLICIES,
+    default_storage_dir,
+    discover_v4l2_cameras,
+    resolve_client_socket,
+)
+
+PAM_MARKER = "# managed-by:aither-hello"
+DEFAULT_PAM_SERVICES = ("swaylock", "sudo", "polkit-1", "greetd")
+
+
+def _find_pam_source() -> Optional[Path]:
+    candidates = [
+        _HERE / "pam" / "pam_aither_hello.c",
+        Path.home() / ".local/share/aither-hello/pam/pam_aither_hello.c",
+        Path.home() / ".local/bin/pam/pam_aither_hello.c",
+        Path.home() / ".local/share/aitheros-ui/repo/desktop/linux/pam/pam_aither_hello.c",
+    ]
+    for c in candidates:
+        if c.is_file():
+            return c
+    return None
+
+
+def _run_priv(argv: Sequence[str], *, check: bool = False) -> subprocess.CompletedProcess[str]:
+    cmd = list(argv) if os.getuid() == 0 else ["sudo", *argv]
+    return subprocess.run(cmd, capture_output=True, text=True, check=check)
+
+
+def pam_build(output_so: str = DEFAULT_PAM_SO_PATH, *, source_c: Optional[Path] = None) -> Dict[str, Any]:
+    src = source_c or _find_pam_source()
+    if src is None or not src.is_file():
+        return {"ok": False, "error": "pam_aither_hello.c not found"}
+    if not shutil.which("gcc"):
+        return {"ok": False, "error": "gcc compiler not installed"}
+
+    out_path = Path(output_so)
+    tmp_so = Path(f"/tmp/pam_aither_hello.{os.getpid()}.so")
+    compile_cmd = [
+        "gcc",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fPIC",
+        "-shared",
+        "-fvisibility=hidden",
+        str(src),
+        "-o",
+        str(tmp_so),
+        "-Wl,-soname,pam_aither_hello.so",
+    ]
+    proc = subprocess.run(compile_cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        tmp_so.unlink(missing_ok=True)
+        return {"ok": False, "error": f"compile_failed: {proc.stderr.strip()}"}
+
+    try:
+        if os.access(out_path.parent, os.W_OK):
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(tmp_so, out_path)
+            os.chmod(out_path, 0o755)
+        else:
+            _run_priv(["mkdir", "-p", str(out_path.parent)], check=True)
+            _run_priv(["install", "-m", "0755", "-o", "root", "-g", "root", str(tmp_so), str(out_path)], check=True)
+            if shutil.which("semanage"):
+                _run_priv(["semanage", "fcontext", "-a", "-t", "lib_t", f"{out_path.parent}(/.*)?"], check=False)
+            if shutil.which("chcon"):
+                _run_priv(["chcon", "-t", "lib_t", str(out_path)], check=False)
+    except Exception as exc:
+        return {"ok": False, "error": f"install_failed: {exc}"}
+    finally:
+        tmp_so.unlink(missing_ok=True)
+
+    return {"ok": True, "so_path": str(out_path), "source": str(src)}
+
+
+def _pam_service_path(service: str, pam_dir: Path = Path("/etc/pam.d")) -> Path:
+    return pam_dir / service
+
+
+def _pam_line_for_service(service: str, so_path: str) -> str:
+    return f"-auth       sufficient   {so_path} service={service}  {PAM_MARKER}"
+
+
+def patch_pam_content(content: str, service: str, so_path: str) -> str:
+    """Idempotently insert fail-soft Aither Hello PAM rule without breaking password fallback."""
+    lines = [ln for ln in content.splitlines() if PAM_MARKER not in ln]
+    rule = _pam_line_for_service(service, so_path)
+    out: List[str] = []
+    inserted = False
+
+    if service in ("swaylock", "hyprlock"):
+        # Place AFTER pam_unix.so try_first_pass (so typing password + Enter unlocks instantly!)
+        # and BEFORE pam_fprintd.so / system-auth.
+        for ln in lines:
+            out.append(ln)
+            if not inserted and "pam_unix.so" in ln and ln.lstrip().startswith(("auth", "-auth")):
+                out.append(rule)
+                inserted = True
+        if not inserted:
+            for idx, ln in enumerate(out):
+                if ln.lstrip().startswith(("auth", "-auth")):
+                    out.insert(idx, rule)
+                    inserted = True
+                    break
+    else:
+        for ln in lines:
+            if not inserted and ln.lstrip().startswith(("auth", "-auth")):
+                out.append(rule)
+                inserted = True
+            out.append(ln)
+
+    if not inserted:
+        out.append(rule)
+    return "\n".join(out) + "\n"
+
+
+def unpatch_pam_content(content: str) -> str:
+    kept = [ln for ln in content.splitlines() if PAM_MARKER not in ln]
+    return "\n".join(kept) + "\n"
+
+
+def pam_status(services: Sequence[str] = DEFAULT_PAM_SERVICES, *, pam_dir: Path = Path("/etc/pam.d"), so_path: str = DEFAULT_PAM_SO_PATH) -> Dict[str, Any]:
+    svc_states: Dict[str, Any] = {}
+    for svc in services:
+        etc_p = pam_dir / svc
+        usr_p = Path("/usr/lib/pam.d") / svc
+        enabled = False
+        if etc_p.is_file():
+            try:
+                enabled = PAM_MARKER in etc_p.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                enabled = False
+        svc_states[svc] = {
+            "exists": etc_p.is_file() or usr_p.is_file(),
+            "etc_path": str(etc_p),
+            "enabled": enabled,
+            "has_backup": Path(f"{etc_p}.aither-hello.orig").is_file(),
+        }
+    return {
+        "ok": True,
+        "so_path": so_path,
+        "so_installed": Path(so_path).is_file(),
+        "services": svc_states,
+    }
+
+
+def pam_enable(
+    services: Sequence[str],
+    *,
+    pam_dir: Path = Path("/etc/pam.d"),
+    so_path: str = DEFAULT_PAM_SO_PATH,
+    auto_build: bool = True,
+) -> Dict[str, Any]:
+    if not Path(so_path).is_file():
+        if auto_build:
+            bres = pam_build(so_path)
+            if not bres.get("ok"):
+                return bres
+        else:
+            return {"ok": False, "error": f"PAM module missing: {so_path} (run `aither-hello pam build` first)"}
+
+    updated: List[str] = []
+    skipped: List[str] = []
+    for svc in services:
+        etc_p = _pam_service_path(svc, pam_dir)
+        usr_p = Path("/usr/lib/pam.d") / svc
+        src_p = etc_p if etc_p.is_file() else (usr_p if usr_p.is_file() else None)
+        if src_p is None:
+            skipped.append(f"{svc}:missing")
+            continue
+        orig_text = src_p.read_text(encoding="utf-8", errors="replace")
+        new_text = patch_pam_content(orig_text, svc, so_path)
+        bak_p = Path(f"{etc_p}.aither-hello.orig")
+        tmp_p = Path(f"/tmp/pam_{svc}.{os.getpid()}.tmp")
+        tmp_p.write_text(new_text, encoding="utf-8")
+        try:
+            if os.access(pam_dir, os.W_OK):
+                if etc_p.is_file() and not bak_p.is_file():
+                    shutil.copy2(etc_p, bak_p)
+                shutil.copy2(tmp_p, etc_p)
+                os.chmod(etc_p, 0o644)
+            else:
+                if etc_p.is_file() and not bak_p.is_file():
+                    _run_priv(["cp", "-a", str(etc_p), str(bak_p)], check=True)
+                _run_priv(["install", "-m", "0644", "-o", "root", "-g", "root", str(tmp_p), str(etc_p)], check=True)
+                if shutil.which("restorecon"):
+                    _run_priv(["restorecon", str(etc_p)], check=False)
+            updated.append(svc)
+        finally:
+            tmp_p.unlink(missing_ok=True)
+    return {"ok": True, "so_path": so_path, "updated": updated, "skipped": skipped}
+
+
+def pam_disable(services: Sequence[str], *, pam_dir: Path = Path("/etc/pam.d")) -> Dict[str, Any]:
+    restored: List[str] = []
+    for svc in services:
+        etc_p = _pam_service_path(svc, pam_dir)
+        if not etc_p.is_file():
+            continue
+        cur_text = etc_p.read_text(encoding="utf-8", errors="replace")
+        if PAM_MARKER not in cur_text:
+            continue
+        new_text = unpatch_pam_content(cur_text)
+        tmp_p = Path(f"/tmp/pam_{svc}.{os.getpid()}.tmp")
+        tmp_p.write_text(new_text, encoding="utf-8")
+        try:
+            if os.access(pam_dir, os.W_OK):
+                shutil.copy2(tmp_p, etc_p)
+            else:
+                _run_priv(["install", "-m", "0644", "-o", "root", "-g", "root", str(tmp_p), str(etc_p)], check=True)
+                if shutil.which("restorecon"):
+                    _run_priv(["restorecon", str(etc_p)], check=False)
+            restored.append(svc)
+        finally:
+            tmp_p.unlink(missing_ok=True)
+    return {"ok": True, "disabled": restored}
+
+
+def _print_json(obj: Any) -> None:
+    print(json.dumps(obj, indent=2, ensure_ascii=False))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="aither-hello", description="Aither Hello local Face + Voice login CLI")
+    parser.add_argument("--socket", default="", help="Override daemon socket path")
+    parser.add_argument("--user", default=getpass.getuser(), help="Target Linux user")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_st = sub.add_parser("status", help="Show enrollment, policies, daemon and PAM status")
+    p_st.add_argument("--json", action="store_true")
+
+    p_en = sub.add_parser("enroll", help="Enroll face or voice template locally (zero raw media saved)")
+    p_en.add_argument("modality", choices=["face", "voice"])
+    p_en.add_argument("--label", default="")
+    p_en.add_argument("--phrase", default="aither unlock")
+    p_en.add_argument("--timeout-ms", type=int, default=6000)
+    p_en.add_argument("--json", action="store_true")
+
+    p_ver = sub.add_parser("verify", help="Run live verification against aither-hellod")
+    p_ver.add_argument("--service", default="swaylock")
+    p_ver.add_argument("--timeout-ms", type=int, default=4500)
+    p_ver.add_argument("--json", action="store_true")
+
+    p_rm = sub.add_parser("remove", help="Remove enrolled templates")
+    p_rm.add_argument("modality", choices=["face", "voice", "all"])
+    p_rm.add_argument("--id", default=None)
+    p_rm.add_argument("--json", action="store_true")
+
+    p_pol = sub.add_parser("policy", help="Inspect or change per-service fusion policy")
+    pol_sub = p_pol.add_subparsers(dest="pol_cmd", required=True)
+    p_pget = pol_sub.add_parser("get")
+    p_pget.add_argument("--json", action="store_true")
+    p_pset = pol_sub.add_parser("set")
+    p_pset.add_argument("service")
+    p_pset.add_argument("mode", choices=sorted(VALID_POLICIES))
+    p_pset.add_argument("--json", action="store_true")
+
+    p_doc = sub.add_parser("doctor", help="Check daemon, camera, PipeWire mic, and PAM readiness")
+    p_doc.add_argument("--json", action="store_true")
+
+    p_pam = sub.add_parser("pam", help="Build, inspect, enable, or disable pam_aither_hello.so")
+    p_pam.add_argument("pam_cmd", choices=["status", "build", "enable", "disable"])
+    p_pam.add_argument("--services", default="swaylock", help="Comma-separated PAM service names (e.g. swaylock,sudo,polkit-1)")
+    p_pam.add_argument("--so-path", default=DEFAULT_PAM_SO_PATH)
+    p_pam.add_argument("--json", action="store_true")
+
+    args = parser.parse_args(argv)
+    sock = resolve_client_socket(args.socket or None, user=args.user)
+    cli = DaemonClient(sock)
+
+    if args.cmd == "pam":
+        svcs = [s.strip() for s in args.services.split(",") if s.strip()]
+        if args.pam_cmd == "status":
+            res = pam_status(DEFAULT_PAM_SERVICES if args.services == "swaylock" else svcs, so_path=args.so_path)
+        elif args.pam_cmd == "build":
+            res = pam_build(args.so_path)
+        elif args.pam_cmd == "enable":
+            res = pam_enable(svcs, so_path=args.so_path)
+        else:
+            res = pam_disable(svcs)
+        if args.json:
+            _print_json(res)
+        else:
+            print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "status":
+        res = cli.status(args.user)
+        if not res.get("ok"):
+            # Offline fallback directly from local store so UI/CLI still works cleanly
+            try:
+                store = EmbeddingStore(default_storage_dir())
+                summary = store.user_summary(args.user)
+                res = {
+                    "ok": True,
+                    "daemon_online": False,
+                    "socket": sock,
+                    "cameras": discover_v4l2_cameras(),
+                    "pam": pam_status(),
+                    **summary,
+                }
+            except Exception as exc:
+                res = {"ok": False, "daemon_online": False, "error": str(exc)}
+        else:
+            res["daemon_online"] = True
+            res["pam"] = pam_status()
+        if args.json:
+            _print_json(res)
+        else:
+            print(f"Aither Hello ({args.user}) — daemon: {'LIVE' if res.get('daemon_online') else 'OFFLINE'}")
+            print(f"  Face templates : {res.get('face_count', 0)}")
+            print(f"  Voice templates: {res.get('voice_count', 0)}")
+            pols = res.get("policies") or DEFAULT_POLICIES
+            print(f"  swaylock={pols.get('swaylock')} · sudo={pols.get('sudo')} · polkit-1={pols.get('polkit-1')}")
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "doctor":
+        res = cli.doctor(args.user)
+        if not res.get("ok"):
+            res["daemon_online"] = False
+            res["cameras"] = discover_v4l2_cameras()
+            res["pam"] = pam_status()
+        else:
+            res["daemon_online"] = True
+            res["pam"] = pam_status()
+        if args.json:
+            _print_json(res)
+        else:
+            print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "enroll":
+        res = cli.enroll(args.user, args.modality, label=args.label, phrase=args.phrase, timeout_ms=args.timeout_ms)
+        if args.json:
+            _print_json(res)
+        else:
+            if res.get("ok"):
+                print(f"✓ Enrolled {args.modality} template ({res.get('template', {}).get('id', 'ok')})")
+            else:
+                print(f"✗ Enrollment failed: {res.get('error', 'unknown')}")
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "verify":
+        res = cli.verify(args.user, service=args.service, timeout_ms=args.timeout_ms)
+        if args.json:
+            _print_json(res)
+        else:
+            print(f"Decision [{args.service}]: {res.get('decision', 'error').upper()} ({res.get('reason', '')}) [{res.get('elapsed_ms', 0)}ms]")
+        return 0 if res.get("decision") == "allow" else 1
+
+    if args.cmd == "remove":
+        res = cli.remove(args.user, args.modality, args.id)
+        if not res.get("ok"):
+            store = EmbeddingStore(default_storage_dir())
+            removed = store.remove_templates(args.user, args.modality, args.id)
+            res = {"ok": True, "user": args.user, "modality": args.modality, "removed": removed, "offline_store": True}
+        if args.json:
+            _print_json(res)
+        else:
+            print(f"Removed {res.get('removed', 0)} {args.modality} template(s)")
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "policy":
+        if args.pol_cmd == "get":
+            res = cli.status(args.user)
+            pols = res.get("policies") if res.get("ok") else EmbeddingStore(default_storage_dir()).get_policies(args.user)
+            out = {"ok": True, "user": args.user, "policies": pols}
+            if args.json:
+                _print_json(out)
+            else:
+                for k, v in sorted(pols.items()):
+                    print(f"  {k:14s} -> {v}")
+            return 0
+        res = cli.policy_set(args.user, args.service, args.mode)
+        if not res.get("ok"):
+            pols = EmbeddingStore(default_storage_dir()).set_policy(args.user, args.service, args.mode)
+            res = {"ok": True, "user": args.user, "service": args.service, "policy": args.mode, "policies": pols, "offline_store": True}
+        if args.json:
+            _print_json(res)
+        else:
+            print(f"Policy set: {args.service} -> {args.mode}")
+        return 0 if res.get("ok") else 1
+
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

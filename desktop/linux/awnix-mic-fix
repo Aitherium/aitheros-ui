@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""awnix-mic-fix — AitherOS AMD Ryzen ACP DMIC & PipeWire audio doctor/repair/VU CLI.
+
+Subcommands:
+  awnix-mic-fix doctor [--no-probe] [--json]
+  awnix-mic-fix fix [--apply] [--prefer-aec] [--revert] [--json]
+  awnix-mic-fix state [--vu] [--json]
+  awnix-mic-fix meter [--once | --duration 3.0] [--target @DEFAULT_AUDIO_SOURCE@] [--json]
+  awnix-mic-fix set-mute on|off|toggle [--target @DEFAULT_AUDIO_SOURCE@]
+  awnix-mic-fix set-volume <0..150> [--target @DEFAULT_AUDIO_SOURCE@] [--keep-mute]
+  awnix-mic-fix set-default <id-or-name> [--unmute]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+
+import awnix_audio_fix as audio_fix
+
+
+def _print_json(obj: object) -> None:
+    print(json.dumps(obj, ensure_ascii=False, indent=2))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="awnix-mic-fix", description="AitherOS AMD Ryzen ACP DMIC & PipeWire mic doctor/repair/VU CLI")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_doc = sub.add_parser("doctor", help="Diagnose PipeWire mute state, AMD ACP DMIC, and L/R phase inversion")
+    p_doc.add_argument("--no-probe", action="store_true", help="Skip live 0.7s PCM phase-inversion capture")
+    p_doc.add_argument("--json", action="store_true")
+
+    p_fix = sub.add_parser("fix", help="Repair muted/low-gain/misrouted/phase-inverted AMD ACP mic")
+    p_fix.add_argument("--apply", action="store_true", help="Write WirePlumber / PipeWire repair rules in addition to live wpctl fix")
+    p_fix.add_argument("--prefer-aec", action="store_true", help="Select Aither Clean Mic (WebRTC AEC) as default when available")
+    p_fix.add_argument("--no-probe", action="store_true")
+    p_fix.add_argument("--revert", action="store_true", help="Remove managed WirePlumber / PipeWire repair rules")
+    p_fix.add_argument("--json", action="store_true")
+
+    p_state = sub.add_parser("state", help="Emit synced audio state + friendly device labels")
+    p_state.add_argument("--vu", action="store_true", help="Include a single live VU sample")
+    p_state.add_argument("--json", action="store_true")
+
+    p_meter = sub.add_parser("meter", help="Stream live 16-bit PCM RMS/dBFS VU meter readings")
+    p_meter.add_argument("--once", action="store_true")
+    p_meter.add_argument("--duration", type=float, default=None)
+    p_meter.add_argument("--chunk-ms", type=int, default=80)
+    p_meter.add_argument("--target", default="@DEFAULT_AUDIO_SOURCE@")
+    p_meter.add_argument("--json", action="store_true")
+
+    p_mute = sub.add_parser("set-mute", help="Set or toggle PipeWire mute state")
+    p_mute.add_argument("mode", choices=["on", "off", "toggle"])
+    p_mute.add_argument("--target", default="@DEFAULT_AUDIO_SOURCE@")
+
+    p_vol = sub.add_parser("set-volume", help="Set PipeWire volume % (auto-unmutes when > 0)")
+    p_vol.add_argument("percent", type=int)
+    p_vol.add_argument("--target", default="@DEFAULT_AUDIO_SOURCE@")
+    p_vol.add_argument("--keep-mute", action="store_true")
+
+    p_def = sub.add_parser("set-default", help="Set default PipeWire source or sink by ID or friendly/node name")
+    p_def.add_argument("device")
+    p_def.add_argument("--unmute", action="store_true")
+
+    args = parser.parse_args(argv)
+
+    if args.cmd == "doctor":
+        res = audio_fix.doctor(probe_signal=not args.no_probe)
+        if args.json:
+            _print_json(res)
+        else:
+            print(res["summary"])
+            for iss in res["issues"]:
+                print(f"  [{iss['severity'].upper()}] {iss['message']} -> {iss['fix']}")
+        return 0 if res["healthy"] else 1
+
+    if args.cmd == "fix":
+        if args.revert:
+            res = audio_fix.revert_fix()
+            if args.json:
+                _print_json(res)
+            else:
+                print(f"Reverted rules: {', '.join(res['removed']) or 'none present'}")
+            return 0
+        res = audio_fix.apply_fix(
+            write_rules=bool(args.apply),
+            prefer_aec=bool(args.prefer_aec),
+            probe_signal=not args.no_probe,
+        )
+        if args.json:
+            _print_json(res)
+        else:
+            print(res["summary"])
+            for act in res["actions"]:
+                print(f"  - {act}")
+        return 0 if res["ok"] else 1
+
+    if args.cmd == "state":
+        res = audio_fix.get_audio_state(include_vu=bool(args.vu))
+        if args.json:
+            _print_json(res)
+        else:
+            inp = res["input"]
+            out = res["output"]
+            print(f"OUT: {out['default_name']} ({'MUTED' if out['muted'] else str(out['volume_pct']) + '%'})")
+            print(f"MIC: {inp['default_name']} ({'MUTED' if inp['muted'] else str(inp['volume_pct']) + '%'})")
+            for src in res["sources"]:
+                mark = "*" if src["is_default"] else " "
+                print(f"  {mark} [{src['id']}] {src['friendly_name']} ({src['hint']}) — {src['volume_pct']}%{' [MUTED]' if src['muted'] else ''}")
+        return 0
+
+    if args.cmd == "meter":
+        if args.once:
+            sample = audio_fix.sample_vu_once(args.target)
+            print(json.dumps(sample, ensure_ascii=False))
+            return 0
+        try:
+            for sample in audio_fix.stream_vu_samples(args.target, duration_s=args.duration, chunk_ms=args.chunk_ms):
+                if args.json:
+                    print(json.dumps(sample, ensure_ascii=False), flush=True)
+                else:
+                    bars = int(round(sample["level"] * 24))
+                    bar = "#" * bars + "-" * (24 - bars)
+                    tag = "MUTED" if sample["muted"] else f"{sample['dbfs']:5.1f} dBFS"
+                    print(f"[{bar}] {tag}", flush=True)
+        except KeyboardInterrupt:
+            pass
+        return 0
+
+    if args.cmd == "set-mute":
+        res = audio_fix.set_mute(args.mode, target=args.target)
+        _print_json(res)
+        return 0 if res["ok"] else 1
+
+    if args.cmd == "set-volume":
+        res = audio_fix.set_volume(args.percent, target=args.target, unmute_if_nonzero=not args.keep_mute)
+        _print_json(res)
+        return 0 if res["ok"] else 1
+
+    if args.cmd == "set-default":
+        res = audio_fix.set_default_device(args.device, unmute_source=bool(args.unmute))
+        _print_json(res)
+        return 0 if res["ok"] else 1
+
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

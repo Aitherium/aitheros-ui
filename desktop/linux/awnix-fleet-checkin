@@ -73,6 +73,8 @@ RING_DEFAULT_BRANCHES: Dict[str, str] = {
 BIN_FILES: Tuple[str, ...] = (
     "aither",
     "aither-desktop",
+    "aither-hello",
+    "aither-hellod",
     "aither-tui",
     "awdesk",
     "awroutine",
@@ -122,12 +124,15 @@ BIN_FILES: Tuple[str, ...] = (
     "awnix-iris",
     "awnix-keyhud",
     "awnix-kids-draw",
+    "awnix-mic-fix",
     "awnix_activity_rings.py",
     "awnix_agent_apps.py",
     "awnix_agent_apps_ui.py",
+    "awnix_audio_fix.py",
     "awnix_calendar_store.py",
     "awnix_capture_settings.py",
     "awnix_extensions.py",
+    "awnix_hello_core.py",
     "awnix_stack_api.py",
     "awnix_studio_native.py",
     "awnix_window_classify.py",
@@ -203,6 +208,7 @@ BIN_FILES: Tuple[str, ...] = (
 SYSTEMD_USER_FILES: Tuple[str, ...] = (
     "aither-desktop.service",
     "aither-execd.service",
+    "aither-hellod.service",
     "aither-nexus.service",
     "aither-one.service",
     "aither-search.service",
@@ -303,6 +309,7 @@ ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
     ("awnix-support-hud.service", frozenset({"awnix-support-hud", "awnix-support-hud.service"})),
     ("awnix-xr.service", frozenset({"awnix-xr", "awnix-xr.service", "awnix_xr_input.py", "awnix_xr_gestures.py", "awnix_xr_accessibility.py"})),
     ("awnix-aac.service", frozenset({"awnix-aac", "awnix-aac.service", "aither-aac"})),
+    ("aither-hellod.service", frozenset({"aither-hellod", "aither-hellod.service", "awnix_hello_core.py", "awnix_audio_fix.py"})),
     (
         "aither-desktop.service",
         frozenset(
@@ -1732,6 +1739,13 @@ def _collect_artifact_plan(
         for src in sorted(aac_src_dir.iterdir()):
             if src.is_file() and not src.name.startswith("."):
                 plan.append((src, aac_dst_dir / src.name, 0o644, "aither-aac", f"aither-aac/{src.name}"))
+
+    pam_src_dir = source_linux_dir / "pam"
+    pam_dst_dir = home / ".local" / "share" / "aither-hello" / "pam"
+    if pam_src_dir.is_dir():
+        for src in sorted(pam_src_dir.iterdir()):
+            if src.is_file() and not src.name.startswith(".") and (src.name == "Makefile" or src.suffix in (".c", ".h")):
+                plan.append((src, pam_dst_dir / src.name, 0o644, "aither-hello-pam", f"aither-hello-pam/{src.name}"))
 
     for name in WAYBAR_FILES:
         if name == "config.jsonc" and top_bar_mode == "single":
