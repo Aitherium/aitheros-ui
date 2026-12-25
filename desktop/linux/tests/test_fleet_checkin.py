@@ -1283,4 +1283,119 @@ def test_checkin_converges_voice_remote_and_mesh_pill(tmp_path: Path, monkeypatc
     assert "custom/mesh-pill" in migrated
 
 
+def test_ensure_antigravity_remote_daemon_disables_crash_loop_when_binary_missing(tmp_path, monkeypatch):
+    mod = _load_checkin_module()
+    unit_dir = tmp_path / ".config" / "systemd" / "user"
+    unit_dir.mkdir(parents=True)
+    (unit_dir / "antigravity-cli-daemon.service").write_text("[Service]\nExecStart=/var/home/wzns/.local/bin/agy remote-control serve\n", encoding="utf-8")
+
+    monkeypatch.setattr(mod.shutil, "which", lambda cmd: "/usr/bin/systemctl" if cmd == "systemctl" else None)
+    calls: List[List[str]] = []
+
+    def fake_run(argv: Sequence[str], timeout: int = 45, env: Any = None) -> Tuple[int, str, str]:
+        calls.append(list(argv))
+        if "is-active" in argv:
+            return (3, "activating", "")
+        if "is-enabled" in argv:
+            return (0, "enabled", "")
+        return (0, "", "")
+
+    res = mod.ensure_antigravity_remote_daemon(tmp_path, run_cmd=fake_run)
+    assert res["status"] == "disabled_missing_binary"
+    assert res["changed"] is True
+    assert ["systemctl", "--user", "disable", "--now", "antigravity-cli-daemon.service"] in calls
+
+
+def test_ensure_antigravity_remote_daemon_restarts_failed_when_binary_present(tmp_path, monkeypatch):
+    mod = _load_checkin_module()
+    (tmp_path / ".local" / "bin").mkdir(parents=True)
+    (tmp_path / ".local" / "bin" / "agy").write_text("#!/bin/sh\n", encoding="utf-8")
+    (tmp_path / ".gemini" / "antigravity").mkdir(parents=True)
+    unit_dir = tmp_path / ".config" / "systemd" / "user"
+    unit_dir.mkdir(parents=True)
+    (unit_dir / "antigravity-cli-daemon.service").write_text("[Service]\nExecStart=agy remote-control serve\n", encoding="utf-8")
+
+    monkeypatch.setattr(mod.shutil, "which", lambda cmd: "/usr/bin/systemctl" if cmd == "systemctl" else None)
+    calls: List[List[str]] = []
+
+    def fake_run(argv: Sequence[str], timeout: int = 45, env: Any = None) -> Tuple[int, str, str]:
+        calls.append(list(argv))
+        if "is-active" in argv:
+            return (3, "failed", "")
+        return (0, "", "")
+
+    res = mod.ensure_antigravity_remote_daemon(tmp_path, run_cmd=fake_run)
+    assert res["status"] == "restarted"
+    assert res["changed"] is True
+    assert ["systemctl", "--user", "restart", "antigravity-cli-daemon.service"] in calls
+
+
+def test_ensure_antigravity_remote_daemon_noop_when_active_or_absent(tmp_path, monkeypatch):
+    mod = _load_checkin_module()
+    monkeypatch.setattr(mod.shutil, "which", lambda cmd: "/usr/bin/systemctl" if cmd == "systemctl" else None)
+    assert mod.ensure_antigravity_remote_daemon(tmp_path) == {"status": "not_installed", "changed": False}
+
+    (tmp_path / ".local" / "bin").mkdir(parents=True)
+    (tmp_path / ".local" / "bin" / "agy").write_text("#!/bin/sh\n", encoding="utf-8")
+    (tmp_path / ".gemini" / "antigravity").mkdir(parents=True)
+    unit_dir = tmp_path / ".config" / "systemd" / "user"
+    unit_dir.mkdir(parents=True)
+    (unit_dir / "antigravity-cli-daemon.service").write_text("[Service]\n", encoding="utf-8")
+
+    res = mod.ensure_antigravity_remote_daemon(
+        tmp_path,
+        run_cmd=lambda argv, timeout=45, env=None: (0, "active", ""),
+    )
+    assert res == {"status": "active", "changed": False}
+
+
+def test_ensure_disk_headroom_prunes_above_warn_and_respects_dry_run(monkeypatch):
+    mod = _load_checkin_module()
+
+    class _Stat:
+        def __init__(self, blocks: int, bavail: int) -> None:
+            self.f_blocks = blocks
+            self.f_bavail = bavail
+
+    monkeypatch.setattr(mod.shutil, "which", lambda cmd: "/usr/bin/podman" if cmd == "podman" else None)
+
+    # Under threshold -> no-op
+    res_ok = mod.ensure_disk_headroom(
+        mount_override="/var",
+        statvfs_fn=lambda _p: _Stat(1000, 300),
+    )
+    assert res_ok == {"status": "ok", "mount": "/var", "used_pct": 70.0, "pruned": False}
+
+    # Above threshold + dry_run -> does not invoke podman
+    dry_calls: List[List[str]] = []
+    res_dry = mod.ensure_disk_headroom(
+        dry_run=True,
+        mount_override="/var",
+        statvfs_fn=lambda _p: _Stat(1000, 100),
+        run_cmd=lambda argv, timeout=120: (dry_calls.append(list(argv)) or (0, "", "")),
+    )
+    assert res_dry["status"] == "would_prune"
+    assert dry_calls == []
+
+    # Above threshold -> invokes bounded podman prune and reports reclaimed status
+    readings = [_Stat(1000, 80), _Stat(1000, 200)]
+    calls: List[List[str]] = []
+
+    def fake_run(argv: Sequence[str], timeout: int = 120) -> Tuple[int, str, str]:
+        calls.append(list(argv))
+        return (0, "pruned", "")
+
+    res_pruned = mod.ensure_disk_headroom(
+        mount_override="/",
+        statvfs_fn=lambda _p: readings.pop(0),
+        run_cmd=fake_run,
+    )
+    assert res_pruned["status"] == "pruned"
+    assert res_pruned["before_pct"] == 92.0
+    assert res_pruned["after_pct"] == 80.0
+    assert res_pruned["pruned"] is True
+    assert calls == [["podman", "image", "prune", "-af", "--filter", "until=24h"]]
+
+
+
 
