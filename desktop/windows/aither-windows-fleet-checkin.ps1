@@ -263,11 +263,11 @@ if (-not $DryRun) {
   }
 }
 
-$runningDesk = Get-RunningDeskProcesses
+$runningDesk = @(Get-RunningDeskProcesses)
 $staleDesk = Test-DeskProcessStale -RunningProcs $runningDesk -HeadCommit $commitAfter -HeadCommitIso $headCommitIso -PreviousReceipt $prevReceipt
 if (($changed -or $staleDesk) -and -not $NoRestart -and -not $DryRun) {
   $deskElectron = Join-Path $RepoDir "apps\desk\node_modules\electron\dist\electron.exe"
-  if ($runningDesk -and $runningDesk.Count -gt 0 -and (Test-Path $deskElectron)) {
+  if ($runningDesk.Count -gt 0 -and (Test-Path $deskElectron)) {
     foreach ($p in $runningDesk) {
       Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
     }
@@ -280,7 +280,7 @@ if (($changed -or $staleDesk) -and -not $NoRestart -and -not $DryRun) {
 
 $runningCommitOut = if ($restarted) {
   $commitAfter
-} elseif ($runningDesk -and $runningDesk.Count -gt 0 -and -not $staleDesk) {
+} elseif ($runningDesk.Count -gt 0 -and -not $staleDesk) {
   $commitAfter
 } elseif ($prevReceipt -and $prevReceipt.running_desk_commit) {
   [string]$prevReceipt.running_desk_commit
