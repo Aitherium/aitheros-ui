@@ -1395,8 +1395,13 @@ def make_handler(
             origin = (self.headers.get("Origin") or "").strip()
             if not origin:
                 return True
-            parsed = urllib.parse.urlparse(origin)
+            try:
+                parsed = urllib.parse.urlparse(origin)
+            except ValueError:
+                return False
             if parsed.scheme not in ("http", "https"):
+                return False
+            if parsed.username is not None or parsed.password is not None:
                 return False
             host = (parsed.hostname or "").lower()
             if host in ("127.0.0.1", "localhost", "::1"):

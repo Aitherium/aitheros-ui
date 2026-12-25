@@ -5959,7 +5959,12 @@ def _start_window_bridge() -> None:
         def _is_trusted_origin(self, origin: str) -> bool:
             if not origin:
                 return True
-            parsed = urllib.parse.urlparse(origin.strip())
+            try:
+                parsed = urllib.parse.urlparse(origin.strip())
+            except ValueError:
+                return False
+            if parsed.username is not None or parsed.password is not None:
+                return False
             host = (parsed.hostname or "").lower()
             return parsed.scheme in ("http", "https") and host in ("127.0.0.1", "localhost", "::1")
 
@@ -5967,7 +5972,7 @@ def _start_window_bridge() -> None:
             origin = (self.headers.get("Origin") or "").strip()
             if origin and (
                 self._is_trusted_origin(origin)
-                or re.match(r"^https://(?:[a-z0-9-]+\.)?aitherium\.com$", origin, flags=re.IGNORECASE)
+                or re.match(r"^https://(?:[a-z0-9-]+\.)?aitherium\.com\Z", origin, flags=re.IGNORECASE)
             ):
                 allow = origin
             else:

@@ -148,26 +148,46 @@ def _assert_oversized_no_body_fast_reject(port: int, path: str, *, extra_headers
     assert elapsed < 0.5, f"Oversized no-body POST {path} hung for {elapsed:.3f}s"
 
 
-def _assert_win_csrf_guard(port: int, path: str = "/api/win/close", *, extra_headers: bytes = b"") -> None:
-    for hdrs, label in (
-        (b"Origin: https://evil.example\r\n", "untrusted Origin"),
-        (b"Sec-Fetch-Site: cross-site\r\n", "Sec-Fetch-Site: cross-site"),
+def _assert_win_csrf_guard(
+    port: int,
+    path: str = "/api/win/close",
+    *,
+    extra_headers: bytes = b"",
+    extra_hdr_dict: Optional[Dict[str, str]] = None,
+    valid_codes: Tuple[int, ...] = (200, 404, 503),
+    check_valid_loopback: bool = True,
+) -> None:
+    base_hdrs = {"Host": f"127.0.0.1:{port}", **(extra_hdr_dict or {})}
+    if not extra_hdr_dict and extra_headers:
+        for line in extra_headers.decode("ascii").splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                base_hdrs[k.strip()] = v.strip()
+
+    for bad_hdrs, label in (
+        ({"Origin": "https://evil.example"}, "untrusted Origin"),
+        ({"Origin": "http://100.64.0.1.evil.com"}, "100.64 prefix bypass Origin"),
+        ({"Origin": "http://100.64.0.1@evil.com"}, "100.64 userinfo bypass Origin"),
+        ({"Origin": "http://127.0.0.1.evil.com"}, "127.0.0.1 prefix bypass Origin"),
+        ({"Origin": "http://localhost.evil.com"}, "localhost prefix bypass Origin"),
+        ({"Origin": "null"}, "null Origin"),
+        ({"Sec-Fetch-Site": "cross-site"}, "Sec-Fetch-Site: cross-site"),
     ):
-        raw_req = (
-            f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n".encode("ascii")
-            + extra_headers
-            + hdrs
-            + b"Content-Length: 2\r\n\r\n{}"
-        )
-        code, _ = _raw_wire_http(port, raw_req)
+        req_hdrs = {**base_hdrs, **bad_hdrs, "Content-Type": "application/json", "Content-Length": "2"}
+        code, resp_hdrs, _ = _raw_http(port, "POST", path, headers=req_hdrs, body=b"{}")
         assert code == 403, f"Expected 403 for {label} on {path} (port {port}), got {code}"
-    ok_req = (
-        f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n".encode("ascii")
-        + extra_headers
-        + f"Origin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\nContent-Length: 2\r\n\r\n{{}}".encode("ascii")
-    )
-    ok_code, _ = _raw_wire_http(port, ok_req)
-    assert ok_code in (200, 404, 503), f"Valid loopback Origin blocked on {path}: got {ok_code}"
+        if "Origin" in bad_hdrs:
+            assert resp_hdrs.get("access-control-allow-origin") != bad_hdrs["Origin"], (
+                f"Reflected untrusted Origin {bad_hdrs['Origin']} on {path}"
+            )
+    if check_valid_loopback:
+        ok_req = (
+            f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n".encode("ascii")
+            + extra_headers
+            + f"Origin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\nContent-Length: 2\r\n\r\n{{}}".encode("ascii")
+        )
+        ok_code, _ = _raw_wire_http(port, ok_req)
+        assert ok_code in valid_codes, f"Valid loopback Origin blocked on {path}: got {ok_code}"
 
 
 class _BrokenWriter:
@@ -662,6 +682,20 @@ def test_r2_http_broken_pipe_head_and_post_validation(tmp_path: Path, monkeypatc
         assert code in (200, 404, 503)
         _assert_oversized_no_body_fast_reject(xr_port, "/api/xr/gesture")
         _assert_win_csrf_guard(xr_port, "/api/win/close")
+        _assert_win_csrf_guard(xr_port, "/api/xr/gesture", valid_codes=(200, 400))
+        # N1: verify zero ACAO reflection on prefix-bypass Origins, and allow genuine Tailnet 100.64.0.0/10
+        for bad_orig in ("http://100.64.0.1.evil.com", "http://100.64.0.1@evil.com", "http://127.0.0.1.evil.com", "null"):
+            opt_code, opt_hdrs, _ = _raw_http(xr_port, "OPTIONS", "/api/xr/gesture", headers={"Origin": bad_orig})
+            assert opt_code == 403
+            assert "access-control-allow-origin" not in opt_hdrs
+        tn_code, tn_hdrs, _ = _raw_http(
+            xr_port,
+            "POST",
+            "/api/xr/gesture",
+            headers={"Origin": "http://100.64.0.1:9455", "Content-Type": "application/json", "Content-Length": "2"},
+            body=b"{}",
+        )
+        assert tn_code == 200 and tn_hdrs.get("access-control-allow-origin") == "http://100.64.0.1:9455"
     finally:
         xr_srv.shutdown()
         xr_srv.server_close()
@@ -710,6 +744,11 @@ def test_r2_http_broken_pipe_head_and_post_validation(tmp_path: Path, monkeypatc
         for ov_path in ("/api/stage", "/api/win/close", "/api/uprize/generate-ui"):
             _assert_oversized_no_body_fast_reject(up_port, ov_path)
         _assert_win_csrf_guard(up_port, "/api/win/close")
+        _assert_win_csrf_guard(up_port, "/api/uprize/generate-ui", valid_codes=(200, 400))
+        opt_bad_code, opt_bad_hdrs, _ = _raw_http(
+            up_port, "OPTIONS", "/api/uprize/generate-ui", headers={"Origin": "https://evil.example"}
+        )
+        assert opt_bad_code == 403 and "access-control-allow-origin" not in opt_bad_hdrs
     finally:
         up_srv.stop()
 
@@ -764,6 +803,73 @@ def test_r2_http_broken_pipe_head_and_post_validation(tmp_path: Path, monkeypatc
             assert code == 400, f"aither-desktop expected 400 for {raw_req!r}, got {code}"
         for ov_path in ("/theme", "/gpu/lease/acquire"):
             _assert_oversized_no_body_fast_reject(ad_port, ov_path)
+        # N2: /gpu/lease/{acquire,heartbeat,release} reject bad JSON, non-dict JSON, bad UTF-8, and invalid vram_mb with 400
+        for lease_path in ("/gpu/lease/acquire", "/gpu/lease/heartbeat", "/gpu/lease/release"):
+            for bad_body in (b"{bad", b"[1,2]", b"null", b"123", b'"x"', b"\xff\xfe"):
+                raw_req = (
+                    f"POST {lease_path} HTTP/1.1\r\nHost: 127.0.0.1:{ad_port}\r\n"
+                    f"Content-Type: application/json\r\nContent-Length: {len(bad_body)}\r\n\r\n".encode("ascii")
+                    + bad_body
+                )
+                code, _ = _raw_wire_http(ad_port, raw_req)
+                assert code == 400, f"aither-desktop {lease_path} expected 400 for {bad_body!r}, got {code}"
+        for bad_vram in (b'{"vram_mb":"abc"}', b'{"vram_mb":true}', b'{"vram_mb":0}', b'{"vram_mb":-64}', b'{"vram_mb":1.5}'):
+            code, _, _ = _raw_http(
+                ad_port,
+                "POST",
+                "/gpu/lease/acquire",
+                headers={"Content-Type": "application/json", "Content-Length": str(len(bad_vram))},
+                body=bad_vram,
+            )
+            assert code == 400, f"aither-desktop /gpu/lease/acquire expected 400 for {bad_vram!r}, got {code}"
+        # Valid /gpu/lease/{acquire,heartbeat,release} roundtrip
+        acq_code, _, acq_raw = _raw_http(
+            ad_port,
+            "POST",
+            "/gpu/lease/acquire",
+            headers={"Content-Type": "application/json", "Content-Length": "16"},
+            body=b'{"vram_mb":4096}',
+        )
+        assert acq_code == 200
+        acq_doc = json.loads(acq_raw)
+        assert acq_doc["ok"] is True and acq_doc["granted_mb"] == 4096
+        hb_body = json.dumps({"token": acq_doc["token"]}).encode("utf-8")
+        hb_code, _, _ = _raw_http(
+            ad_port,
+            "POST",
+            "/gpu/lease/heartbeat",
+            headers={"Content-Type": "application/json", "Content-Length": str(len(hb_body))},
+            body=hb_body,
+        )
+        assert hb_code == 200
+        rel_code, _, _ = _raw_http(
+            ad_port,
+            "POST",
+            "/gpu/lease/release",
+            headers={"Content-Type": "application/json", "Content-Length": str(len(hb_body))},
+            body=hb_body,
+        )
+        assert rel_code == 200
+        # N3 & N1: CSRF Origin / Sec-Fetch-Site 403 enforcement & prefix-bypass CORS protection on aither-desktop
+        for ad_route in ("/theme", "/config", "/stage", "/mem-relief", "/gpu/lease/acquire"):
+            _assert_win_csrf_guard(
+                ad_port,
+                ad_route,
+                valid_codes=(200, 400),
+                check_valid_loopback=(ad_route != "/mem-relief"),
+            )
+        # Valid aither:// and same-origin loopback requests work on aither-desktop
+        aither_code, aither_hdrs, _ = _raw_http(
+            ad_port,
+            "POST",
+            "/theme",
+            headers={"Origin": "aither://space", "Content-Type": "application/json", "Content-Length": "2"},
+            body=b"{}",
+        )
+        assert aither_code == 200 and aither_hdrs.get("access-control-allow-origin") == "aither://space"
+        for bad_orig in ("http://127.0.0.1.evil.com", "http://100.64.0.1@evil.com", "null"):
+            opt_code, opt_hdrs, _ = _raw_http(ad_port, "OPTIONS", "/theme", headers={"Origin": bad_orig})
+            assert opt_code == 403 and "access-control-allow-origin" not in opt_hdrs
     finally:
         ad_ctx["shutdown"]()
         ad_t.join(timeout=2.0)

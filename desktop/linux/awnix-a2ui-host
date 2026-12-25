@@ -1350,7 +1350,12 @@ def create_http_server(
         def _is_trusted_origin(self, origin: str) -> bool:
             if not origin:
                 return True
-            parsed = urllib.parse.urlparse(origin.strip())
+            try:
+                parsed = urllib.parse.urlparse(origin.strip())
+            except ValueError:
+                return False
+            if parsed.username is not None or parsed.password is not None:
+                return False
             host = (parsed.hostname or "").lower()
             if parsed.scheme in ("http", "https") and host in ("127.0.0.1", "localhost", "::1"):
                 return True

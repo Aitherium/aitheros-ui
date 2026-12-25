@@ -33,6 +33,7 @@ import importlib.machinery
 import importlib.util
 import inspect
 import io
+import ipaddress
 import json
 import math
 import mimetypes
@@ -307,15 +308,32 @@ _VALID_SCENES = frozenset({"beadspace", "globe", "rolodex", "workspaces", "promp
 
 def is_trusted_bridge_origin(uri: str) -> bool:
     """Allow native OS bridge actions strictly from trusted UprizeOS, GitHub Pages, or loopback origins."""
-    parsed = urllib.parse.urlparse(str(uri or "").strip())
+    raw = str(uri or "").strip()
+    if not raw:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(raw)
+    except ValueError:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
     host = (parsed.hostname or "").lower()
-    if parsed.scheme in ("http", "https") and host in ("127.0.0.1", "localhost"):
-        return True
+    if not host:
+        return False
+    if parsed.scheme in ("http", "https"):
+        if host == "localhost":
+            return True
+        try:
+            if ipaddress.ip_address(host).is_loopback:
+                return True
+        except ValueError:
+            pass
     if parsed.scheme == "https" and host == "uprize.aitherium.com":
         return True
-    if parsed.scheme == "https" and host == "aitherium.github.io" and (parsed.path or "").startswith("/uprizeos"):
+    path = parsed.path or ""
+    if parsed.scheme == "https" and host == "aitherium.github.io" and (path == "/uprizeos" or path.startswith("/uprizeos/")):
         return True
-    if parsed.scheme == "https" and host == "aitherium.com" and (parsed.path or "").startswith("/uprize"):
+    if parsed.scheme == "https" and host == "aitherium.com" and (path == "/uprize" or path.startswith("/uprize/")):
         return True
     return False
 
@@ -1413,7 +1431,12 @@ def is_platform_api_path(path: str) -> bool:
 
 def is_loopback_origin(origin: str) -> bool:
     """Platform data (personal brain, CRM, identity) is served ONLY to loopback origins."""
-    parsed = urllib.parse.urlparse(str(origin or "").strip())
+    try:
+        parsed = urllib.parse.urlparse(str(origin or "").strip())
+    except ValueError:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
     return parsed.scheme in ("http", "https") and (parsed.hostname or "").lower() in _LOOPBACK_HOSTS
 
 
@@ -2979,10 +3002,19 @@ class UprizeLocalWebServer:
                         self.send_header("Content-Length", "0")
                         self.end_headers()
                         return
+                    origin = (self.headers.get("Origin") or "").strip()
+                    if origin and not is_trusted_bridge_origin(origin):
+                        self.send_response(403)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
                     self.send_response(204)
-                    self.send_header("Access-Control-Allow-Origin", "*")
+                    if origin:
+                        self.send_header("Access-Control-Allow-Origin", origin)
+                        self.send_header("Vary", "Origin")
                     self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
                     self.send_header("Access-Control-Allow-Headers", "Content-Type")
+                    self.send_header("Content-Length", "0")
                     self.end_headers()
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     pass
@@ -3144,9 +3176,10 @@ class UprizeLocalWebServer:
                 post_path = self._strip_basepath(parsed.path or "/")
                 origin = (self.headers.get("Origin") or "").strip()
                 sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+                cors = origin if (origin and is_trusted_bridge_origin(origin)) else ""
                 if post_path in WIN_CONTROLS_PATHS:
                     if sec_fetch == "cross-site" or (origin and not is_trusted_bridge_origin(origin)):
-                        self._send_json({"ok": False, "error": "Forbidden origin"}, code=403)
+                        self._send_json({"ok": False, "error": "Forbidden origin"}, code=403, cors_origin="")
                         return
                     length = self._parse_content_length(max_bytes=65536)
                     if length is None:
@@ -3157,11 +3190,11 @@ class UprizeLocalWebServer:
                         except (BrokenPipeError, ConnectionResetError, OSError):
                             return
                     code, res = _win_handle(post_path)
-                    self._send_json(res, code=code)
+                    self._send_json(res, code=code, cors_origin=cors)
                     return
                 if post_path in ("/api/drive", "/api/stage"):
                     if sec_fetch == "cross-site" or (origin and not is_trusted_bridge_origin(origin)):
-                        self._send_json({"ok": False, "error": "Forbidden origin"}, code=403)
+                        self._send_json({"ok": False, "error": "Forbidden origin"}, code=403, cors_origin="")
                         return
                     length = self._parse_content_length(max_bytes=16384)
                     if length is None:
@@ -3169,26 +3202,29 @@ class UprizeLocalWebServer:
                     try:
                         raw = self.rfile.read(length).decode("utf-8") if length > 0 else ""
                     except UnicodeDecodeError:
-                        self._send_json({"ok": False, "error": "Invalid UTF-8"}, code=400)
+                        self._send_json({"ok": False, "error": "Invalid UTF-8"}, code=400, cors_origin=cors)
                         return
                     except (BrokenPipeError, ConnectionResetError, OSError):
                         return
                     try:
                         body = json.loads(raw or "{}")
                     except ValueError:
-                        self._send_json({"ok": False, "error": "Invalid JSON"}, code=400)
+                        self._send_json({"ok": False, "error": "Invalid JSON"}, code=400, cors_origin=cors)
                         return
                     if not isinstance(body, dict):
-                        self._send_json({"ok": False, "error": "JSON object required"}, code=400)
+                        self._send_json({"ok": False, "error": "JSON object required"}, code=400, cors_origin=cors)
                         return
                     if post_path == "/api/stage":
                         res = dispatch_stage_switch(body)
                     else:
                         res = dispatch_awdive_request(body)
-                    self._send_json(res, code=200 if res.get("ok") else 400)
+                    self._send_json(res, code=200 if res.get("ok") else 400, cors_origin=cors)
                     return
                 if post_path != "/api/uprize/generate-ui":
-                    self._send_json({"ok": False, "error": "Not found"}, code=404)
+                    self._send_json({"ok": False, "error": "Not found"}, code=404, cors_origin=cors)
+                    return
+                if sec_fetch == "cross-site" or (origin and not is_trusted_bridge_origin(origin)):
+                    self._send_json({"ok": False, "error": "Forbidden origin"}, code=403, cors_origin="")
                     return
                 length = self._parse_content_length(max_bytes=131072)
                 if length is None:
@@ -3196,20 +3232,20 @@ class UprizeLocalWebServer:
                 try:
                     raw = self.rfile.read(length).decode("utf-8") if length > 0 else ""
                 except UnicodeDecodeError:
-                    self._send_json({"ok": False, "error": "Invalid UTF-8"}, code=400)
+                    self._send_json({"ok": False, "error": "Invalid UTF-8"}, code=400, cors_origin=cors)
                     return
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     return
                 try:
                     body = json.loads(raw or "{}")
                 except ValueError:
-                    self._send_json({"ok": False, "error": "Invalid JSON"}, code=400)
+                    self._send_json({"ok": False, "error": "Invalid JSON"}, code=400, cors_origin=cors)
                     return
                 if not isinstance(body, dict):
-                    self._send_json({"ok": False, "error": "JSON object required"}, code=400)
+                    self._send_json({"ok": False, "error": "JSON object required"}, code=400, cors_origin=cors)
                     return
                 res = handle_local_generate_ui(body)
-                self._send_json(res, code=200 if res.get("ok") else 400)
+                self._send_json(res, code=200 if res.get("ok") else 400, cors_origin=cors)
 
         try:
             srv = _ThreadingHTTPServer(("127.0.0.1", self.requested_port), Handler)

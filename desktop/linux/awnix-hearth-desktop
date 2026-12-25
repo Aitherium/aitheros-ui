@@ -406,7 +406,12 @@ def _hex_rgb(hex_color: str, fallback: Tuple[float, float, float] = (0.96, 0.64,
 
 def is_trusted_hearth_origin(uri: str) -> bool:
     """Allow native Hearth bridge actions strictly from loopback 127.0.0.1 / localhost."""
-    parsed = urllib.parse.urlparse(str(uri or "").strip())
+    try:
+        parsed = urllib.parse.urlparse(str(uri or "").strip())
+    except ValueError:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
     host = (parsed.hostname or "").lower()
     return parsed.scheme in ("http", "https") and host in ("127.0.0.1", "localhost", "::1")
 

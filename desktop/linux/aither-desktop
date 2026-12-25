@@ -30,6 +30,7 @@ import argparse
 import contextlib
 import copy
 import fcntl
+import ipaddress
 import json
 import os
 import re
@@ -43,6 +44,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 import zlib
 from datetime import datetime, timezone
@@ -4924,14 +4926,41 @@ def create_daemon_server(
                 sync_awdive=False,
             )
 
+    def _is_trusted_origin(origin: str) -> bool:
+        o = str(origin or "").strip()
+        if not o:
+            return False
+        try:
+            parsed = urllib.parse.urlparse(o)
+        except ValueError:
+            return False
+        if parsed.username is not None or parsed.password is not None:
+            return False
+        scheme = (parsed.scheme or "").lower()
+        host = (parsed.hostname or "").lower()
+        if not host:
+            return False
+        if scheme == "aither":
+            return parsed.params == "" and parsed.query == "" and parsed.fragment == ""
+        if scheme in ("http", "https"):
+            if parsed.params or parsed.query or parsed.fragment or parsed.path not in ("", "/"):
+                return False
+            if host == "localhost":
+                return True
+            try:
+                if ipaddress.ip_address(host).is_loopback:
+                    return True
+            except ValueError:
+                pass
+            if scheme == "https" and parsed.port is None and re.fullmatch(r"(?:[a-z0-9-]+\.)?aitherium\.com", host):
+                return True
+        return False
+
     def _allowed_origin(origin: str) -> str:
-        if not origin:
-            return "*"
-        if origin in ("null", "file://") or origin.startswith(("http://127.0.0.1", "http://localhost", "aither://")):
-            return origin
-        if re.match(r"^https://(?:[a-z0-9-]+\.)?aitherium\.com$", origin):
-            return origin
-        return ""
+        o = str(origin or "").strip()
+        if not o:
+            return ""
+        return o if _is_trusted_origin(o) else ""
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
@@ -4956,9 +4985,14 @@ def create_daemon_server(
                 pass
 
         def do_OPTIONS(self) -> None:
-            origin = self.headers.get("Origin", "")
+            origin = str(self.headers.get("Origin") or "").strip()
             allow = _allowed_origin(origin)
             try:
+                if origin and not allow:
+                    self.send_response(403)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 self.send_response(204)
                 if allow:
                     self.send_header("Access-Control-Allow-Origin", allow)
@@ -4967,6 +5001,7 @@ def create_daemon_server(
                 self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
                 if self.headers.get("Access-Control-Request-Private-Network") == "true":
                     self.send_header("Access-Control-Allow-Private-Network", "true")
+                self.send_header("Content-Length", "0")
                 self.end_headers()
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
@@ -5041,7 +5076,19 @@ def create_daemon_server(
             else:
                 self._send(404, b'{"error":"not found"}')
 
+        def _is_trusted_post_origin(self) -> bool:
+            sec_fetch = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_fetch == "cross-site":
+                return False
+            origin = str(self.headers.get("Origin") or "").strip()
+            if not origin:
+                return True
+            return _is_trusted_origin(origin)
+
         def do_POST(self) -> None:
+            if not self._is_trusted_post_origin():
+                self._send(403, b'{"error":"forbidden origin"}')
+                return
             path = self.path.split("?", 1)[0]
             if path in ("/gpu/lease/acquire", "/gpu/lease/heartbeat", "/gpu/lease/release"):
                 if not (self._is_loopback() or self._valid_internal_key()):
@@ -5067,15 +5114,44 @@ def create_daemon_server(
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     return
                 try:
-                    data = json.loads(raw.decode("utf-8") or "{}")
-                except Exception:
-                    data = {}
+                    text = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    self._send(400, b'{"error":"invalid utf-8"}')
+                    return
+                try:
+                    data = json.loads(text) if text.strip() else {}
+                except ValueError:
+                    self._send(400, b'{"error":"invalid json"}')
+                    return
+                if not isinstance(data, dict):
+                    self._send(400, b'{"error":"expected json object"}')
+                    return
+                if path == "/gpu/lease/acquire":
+                    raw_vram = data.get("vram_mb")
+                    if raw_vram is None:
+                        vram_mb = 2048
+                    elif isinstance(raw_vram, bool):
+                        self._send(400, b'{"error":"invalid vram_mb"}')
+                        return
+                    elif isinstance(raw_vram, int):
+                        vram_mb = raw_vram
+                    elif isinstance(raw_vram, str) and raw_vram.strip():
+                        try:
+                            vram_mb = int(raw_vram.strip())
+                        except ValueError:
+                            self._send(400, b'{"error":"invalid vram_mb"}')
+                            return
+                    else:
+                        self._send(400, b'{"error":"invalid vram_mb"}')
+                        return
+                    if vram_mb <= 0:
+                        self._send(400, b'{"error":"invalid vram_mb"}')
+                        return
                 with lock:
                     leases = state.setdefault("gpu_leases", {})
                     if path == "/gpu/lease/acquire":
                         import secrets as _sec
                         tok = _sec.token_hex(16)
-                        vram_mb = int(data.get("vram_mb") or 2048)
                         leases[tok] = {
                             "token": tok,
                             "vram_mb": vram_mb,
