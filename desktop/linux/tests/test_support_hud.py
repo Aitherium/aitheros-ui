@@ -224,7 +224,8 @@ def test_headless_cli_flags_status_once_and_test_render(tmp_path: Path):
         assert payload["layer_shell"]["layer"] == "OVERLAY"
         assert payload["layer_shell"]["anchor"] == "TOP"
         assert payload["layer_shell"]["exclusive_zone"] == 0
-        assert payload["end_command"][-3:] == ["mesh", "stream", "assist-end"]
+        assert payload["end_command"][-1:] == ["assist-end"]
+        assert "awnix-remote" in payload["end_command"][0]
         assert payload["full_pill_preview"].endswith("CONTROL [End]")
 
 
@@ -232,11 +233,11 @@ def test_end_support_session_invokes_adk_assist_end():
     mod = _load_module("awnix_support_hud_mod", HUD_BIN)
     fake_proc = subprocess.CompletedProcess(args=[], returncode=0, stdout="ended\n", stderr="")
     with mock.patch.object(subprocess, "run", return_value=fake_proc) as m_run:
-        rc, out = mod.end_support_session(adk_bin="/usr/local/bin/adk")
+        rc, out = mod.end_support_session(remote_bin="/usr/local/bin/awnix-remote")
     assert rc == 0
     assert out == "ended"
     m_run.assert_called_once()
-    assert m_run.call_args[0][0] == ["/usr/local/bin/adk", "mesh", "stream", "assist-end"]
+    assert m_run.call_args[0][0] == ["/usr/local/bin/awnix-remote", "assist-end"]
 
 
 def test_support_hud_systemd_unit_is_clean_and_portable():
@@ -291,11 +292,11 @@ def test_palette_quick_controls_wire_live_support_and_discoverability():
 
     assert "ctrl-live-support" in by_id
     assert by_id["ctrl-live-support"]["title"] == "GargBot / AitherOS — Request 15-Min Live Support Assist"
-    assert by_id["ctrl-live-support"]["cmd"] == "~/.local/bin/adk mesh stream assist-request --ttl 15m"
+    assert by_id["ctrl-live-support"]["cmd"] == "~/.local/bin/awnix-remote assist-request --ttl 15m"
 
     assert "ctrl-end-support" in by_id
     assert by_id["ctrl-end-support"]["title"] == "End Active Live Support Session"
-    assert by_id["ctrl-end-support"]["cmd"] == "~/.local/bin/adk mesh stream assist-end"
+    assert by_id["ctrl-end-support"]["cmd"] == "~/.local/bin/awnix-remote assist-end"
 
     results = pal_mod.headless_search("live support")
     found_ids = {r["id"] for r in results}
