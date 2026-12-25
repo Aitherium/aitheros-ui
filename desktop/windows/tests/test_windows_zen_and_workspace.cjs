@@ -505,6 +505,11 @@ test("workbench-layout, preload, main.cjs tray/shortcuts, and awkit-shell surfac
   assert.match(topHtml, /updateConsolidatedPill/);
   assert.match(wsMenuHtml, /modeZen/);
   assert.match(wsMenuHtml, /modeUprizeos/);
+  assert.match(wsMenuHtml, /id="toggleHotbarBtn"/, "Windows workspace menu must expose 1-click Action Bar / Hotbar toggle (awnix0 #62 parity)");
+  assert.match(wsMenuHtml, /id="toggleRightBtn"/, "Windows workspace menu must expose 1-click Right Rail toggle");
+  const checkinPs1 = fs.readFileSync(path.join(UI_ROOT, "desktop", "windows", "aither-windows-fleet-checkin.ps1"), "utf8");
+  assert.match(checkinPs1, /Test-DeskProcessStale/, "Windows fleet-checkin must detect and restart stale Electron processes behind HEAD");
+  assert.match(checkinPs1, /running_desk_commit/, "Windows fleet-checkin receipt must track running_desk_commit");
   assert.match(topHtml, /id:\s*"hearth"/);
   assert.match(topHtml, /id:\s*"gargbot"/);
 

@@ -100,9 +100,47 @@ if (-not (Test-Path (Join-Path $RepoDir ".git"))) {
   exit 1
 }
 
+$prevReceipt = $null
+if (Test-Path $receiptPath) {
+  try { $prevReceipt = Get-Content -Path $receiptPath -Raw | ConvertFrom-Json } catch { $prevReceipt = $null }
+}
+
 $commitBefore = (& git -C $RepoDir rev-parse --short HEAD 2>$null).Trim()
 $dirty = (& git -C $RepoDir status --porcelain 2>$null)
 $syncScript = Join-Path $RepoDir "packages\awkit-shell\sync-awkit-shell.cjs"
+
+function Get-RunningDeskProcesses {
+  return @(Get-CimInstance Win32_Process -Filter "Name='electron.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -like "*aitheros-ui*desk*" -and $_.CommandLine -notlike "*--type=*" })
+}
+
+function Test-DeskProcessStale {
+  param(
+    [array]$RunningProcs,
+    [string]$HeadCommit,
+    [string]$HeadCommitIso,
+    [object]$PreviousReceipt
+  )
+  if (-not $RunningProcs -or $RunningProcs.Count -eq 0) { return $false }
+  if ($PreviousReceipt -and $PreviousReceipt.running_desk_commit) {
+    $recorded = [string]$PreviousReceipt.running_desk_commit
+    if ($recorded -and $HeadCommit -and $recorded -ne $HeadCommit) {
+      return $true
+    }
+  }
+  if ($HeadCommitIso) {
+    try {
+      $headUtc = [DateTimeOffset]::Parse($HeadCommitIso).UtcDateTime
+      foreach ($p in $RunningProcs) {
+        if ($p.CreationDate) {
+          $procUtc = ([DateTime]$p.CreationDate).ToUniversalTime()
+          if ($procUtc -lt $headUtc) { return $true }
+        }
+      }
+    } catch { }
+  }
+  return $false
+}
 
 if ($dirty) {
   # Never clobber uncommitted local changes; still ensure awkit-shell parity is intact.
@@ -119,6 +157,7 @@ if ($dirty) {
     status = "skipped_dirty"
     commit_before = $commitBefore
     commit_after = $commitBefore
+    running_desk_commit = $(if ($prevReceipt -and $prevReceipt.running_desk_commit) { [string]$prevReceipt.running_desk_commit } else { $null })
     changed = $syncChanged
   }
   Write-Output "fleet-checkin: skipped git pull (dirty worktree at $commitBefore)"
@@ -163,6 +202,7 @@ if ($remoteHead -and $remoteHead -ne $commitBefore) {
 }
 
 $commitAfter = (& git -C $RepoDir rev-parse --short HEAD 2>$null).Trim()
+$headCommitIso = (& git -C $RepoDir log -1 --format=%cI HEAD 2>$null).Trim()
 
 if (Test-Path $syncScript) {
   & node $syncScript --check *> $null
@@ -180,7 +220,7 @@ $needsBuild = $false
 if (Test-Path (Join-Path $deskDir "package.json")) {
   if (-not (Test-Path $distIndex)) {
     $needsBuild = $true
-  } elseif ($changed) {
+  } else {
     $distMtime = (Get-Item $distIndex).LastWriteTimeUtc
     $newerSrc = Get-ChildItem -Path $srcDir -Recurse -File -ErrorAction SilentlyContinue |
       Where-Object { $_.LastWriteTimeUtc -gt $distMtime } |
@@ -202,6 +242,7 @@ if ($needsBuild -and -not $DryRun) {
 }
 
 $restarted = $false
+$staleDeskRestart = $false
 if (-not $DryRun) {
   $deskStartCmd = Join-Path $deskDir "desk-start.cmd"
   $startMenuDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Aitherium"
@@ -221,29 +262,52 @@ if (-not $DryRun) {
     } catch { }
   }
 }
-if ($changed -and -not $NoRestart -and -not $DryRun) {
+
+$runningDesk = Get-RunningDeskProcesses
+$staleDesk = Test-DeskProcessStale -RunningProcs $runningDesk -HeadCommit $commitAfter -HeadCommitIso $headCommitIso -PreviousReceipt $prevReceipt
+if (($changed -or $staleDesk) -and -not $NoRestart -and -not $DryRun) {
   $deskElectron = Join-Path $RepoDir "apps\desk\node_modules\electron\dist\electron.exe"
-  $running = Get-CimInstance Win32_Process -Filter "Name='electron.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -like "*aitheros-ui*desk*" -and $_.CommandLine -notlike "*--type=*" }
-  if ($running -and (Test-Path $deskElectron)) {
-    foreach ($p in $running) {
+  if ($runningDesk -and $runningDesk.Count -gt 0 -and (Test-Path $deskElectron)) {
+    foreach ($p in $runningDesk) {
       Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
     }
     Start-Sleep -Seconds 2
     Start-Process -FilePath $deskElectron -ArgumentList $deskDir, "--keepalive" -WorkingDirectory $deskDir
     $restarted = $true
+    if ($staleDesk -and -not $changed) { $staleDeskRestart = $true }
   }
+}
+
+$runningCommitOut = if ($restarted) {
+  $commitAfter
+} elseif ($runningDesk -and $runningDesk.Count -gt 0 -and -not $staleDesk) {
+  $commitAfter
+} elseif ($prevReceipt -and $prevReceipt.running_desk_commit) {
+  [string]$prevReceipt.running_desk_commit
+} else {
+  $null
+}
+
+$statusLabel = if ($changed) {
+  "updated"
+} elseif ($staleDeskRestart) {
+  "restarted_stale"
+} else {
+  "up_to_date"
 }
 
 Write-Receipt @{
   ok = $true
-  status = $(if ($changed) { "updated" } else { "up_to_date" })
+  status = $statusLabel
   commit_before = $commitBefore
   commit_after = $commitAfter
   remote_head = $remoteHead
+  head_commit_time = $headCommitIso
+  running_desk_commit = $runningCommitOut
   changed = $changed
   rebuilt_dist = $rebuiltDist
   restarted_desk = $restarted
+  stale_desk_restart = $staleDeskRestart
   awsettings_pull = $awsettingsSync
 }
-Write-Output "fleet-checkin: $(if ($changed) { "updated $commitBefore -> $commitAfter" } else { "up_to_date ($commitAfter)" }) rebuilt_dist=$rebuiltDist restarted=$restarted awsettings=$awsettingsSync"
+Write-Output "fleet-checkin: $(if ($changed) { "updated $commitBefore -> $commitAfter" } elseif ($staleDeskRestart) { "restarted_stale ($commitAfter)" } else { "up_to_date ($commitAfter)" }) rebuilt_dist=$rebuiltDist restarted=$restarted awsettings=$awsettingsSync"

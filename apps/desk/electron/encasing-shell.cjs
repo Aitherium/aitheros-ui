@@ -858,9 +858,9 @@ function createEncasingShell({
     clipboard,
     speakBubble: (text, durationMs, meta) => showBubble(text, durationMs, meta),
   });
-  const notesPath = path.join(os.homedir(), ".aither", "notes.md");
-  const rolodexPath = path.join(os.homedir(), ".aither", "rolodex.json");
-  const ROLODEX_SCHEMA_VERSION = 14;
+  const notesPath = path.join(homeDir || os.homedir(), ".aither", "notes.md");
+  const rolodexPath = path.join(homeDir || os.homedir(), ".aither", "rolodex.json");
+  const ROLODEX_SCHEMA_VERSION = 15;
   const DEFAULT_DESK_ROLODEX = [
     { id: "darkmatters", title: "Dark Matters", subtitle: "The Lattice Realm — private RPG & 3D world (local :8799 or fleet)", kind: "app", target: "darkmatters", deck: "Play", favorite: true, openMode: "window", adminOnly: true, order: 0 },
     { id: "saga-studio", title: "Saga + World Studio", subtitle: "Worlds, Play, DarkMatter × Iris × Genie 4", kind: "app", target: "saga", deck: "Play", favorite: true, openMode: "window", order: 1 },
@@ -901,6 +901,12 @@ function createEncasingShell({
     { id: "aither-nexus", title: "AitherNexus", subtitle: "Tiered Memory (L1-L4), Semantic Search & Company Brain (:8225)", kind: "app", target: "nexus", deck: "Ops", favorite: true, openMode: "window", order: 36 },
     { id: "aither-lockbox", title: "Secrets & Lockbox", subtitle: "Platform Vault, Workspace Secrets & Personal Lockbox Directory", kind: "app", target: "lockbox", deck: "Ops", favorite: true, openMode: "window", order: 37 },
     { id: "aither-relay", title: "AitherRelay Messenger", subtitle: "Encrypted channels, buddies, DMs & agent coordination", kind: "app", target: "relay", deck: "Ops", favorite: true, openMode: "window", order: 38 },
+    { id: "model-forge", title: "Model Forge", subtitle: "Local GGUF quantization, QAT pipelines, LoRA adapters & benchmarks (:8242)", kind: "url", target: "http://127.0.0.1:8242/", deck: "Ops", favorite: true, openMode: "window", order: 39 },
+    { id: "remote-desktop", title: "Remote Desktop & Mesh", subtitle: "AitherMesh machines, screen sharing, awbeam & remote apps (:9449)", kind: "url", target: "http://127.0.0.1:9449/", deck: "Ops", favorite: true, openMode: "window", order: 40 },
+    { id: "lyrawiki", title: "Lyra Wiki", subtitle: "Grounded knowledge wiki, citations & awbrain synthesis", kind: "url", target: "https://app.aitherium.com/workspace/wiki", deck: "Create", favorite: false, openMode: "tab", order: 41 },
+    { id: "agent-notebooks", title: "Agent Notebooks", subtitle: "Interactive executable notebooks & replay logs", kind: "url", target: "https://app.aitherium.com/workspace/notebooks", deck: "Create", favorite: false, openMode: "tab", order: 42 },
+    { id: "share-vault", title: "Share Vault", subtitle: "Verifiable awshare bundles & encrypted mesh handoffs", kind: "url", target: "https://app.aitherium.com/workspace/share", deck: "Ops", favorite: false, openMode: "tab", order: 43 },
+    { id: "support-bug-report", title: "Support & Bug Report", subtitle: "Capture live diagnostics & submit issue report", kind: "url", target: "https://app.aitherium.com/support", deck: "Ops", favorite: false, openMode: "tab", order: 44 },
   ];
 
   function migrateRolodexList(raw, ver = 1) {
@@ -975,8 +981,25 @@ function createEncasingShell({
     try {
       if (fs.existsSync(rolodexPath)) {
         const parsed = JSON.parse(fs.readFileSync(rolodexPath, "utf8"));
-        if (Array.isArray(parsed)) return migrateRolodexList(parsed, 1);
-        if (parsed && Array.isArray(parsed.items)) return migrateRolodexList(parsed.items, Number(parsed.version) || 1);
+        if (Array.isArray(parsed)) {
+          const migrated = migrateRolodexList(parsed, 1);
+          try {
+            fs.mkdirSync(path.dirname(rolodexPath), { recursive: true });
+            fs.writeFileSync(rolodexPath, JSON.stringify({ version: ROLODEX_SCHEMA_VERSION, items: migrated }, null, 2), "utf8");
+          } catch { /* ignore */ }
+          return migrated;
+        }
+        if (parsed && Array.isArray(parsed.items)) {
+          const prevVer = Number(parsed.version) || 1;
+          const migrated = migrateRolodexList(parsed.items, prevVer);
+          if (prevVer < ROLODEX_SCHEMA_VERSION) {
+            try {
+              fs.mkdirSync(path.dirname(rolodexPath), { recursive: true });
+              fs.writeFileSync(rolodexPath, JSON.stringify({ version: ROLODEX_SCHEMA_VERSION, items: migrated }, null, 2), "utf8");
+            } catch { /* ignore */ }
+          }
+          return migrated;
+        }
       }
     } catch { /* ignore */ }
     return DEFAULT_DESK_ROLODEX.map((x) => ({ ...x }));

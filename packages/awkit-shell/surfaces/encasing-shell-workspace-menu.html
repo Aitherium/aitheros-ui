@@ -244,6 +244,11 @@
       <button class="btn mode-btn" data-mode="zen" id="modeZen" title="Zen Mode — distraction-free slim top bar (Ctrl+Shift+A)">✦ Zen Mode</button>
     </div>
 
+    <div class="modes-grid" id="barsToggleGrid">
+      <button class="btn mode-btn" id="toggleHotbarBtn" title="Toggle the optional bottom Action Bar / MMO Hotbar (works in Zen &amp; Command mode)">○ Action Bar: OFF</button>
+      <button class="btn mode-btn" id="toggleRightBtn" title="Toggle the Right Copilot / AitherConnect Rail">○ Right Rail: OFF</button>
+    </div>
+
     <div class="sec-hdr">QUICK ACTIONS</div>
     <div class="actions-list">
       <button class="btn" id="syncBtn"><span>↻ Sync Workspace &amp; Mode Across Fleet</span></button>
@@ -340,6 +345,19 @@
       el.classList.toggle("active", active);
       el.textContent = (active ? "✓ " : "") + baseLbl;
     }
+
+    const hbBtn = document.getElementById("toggleHotbarBtn");
+    if (hbBtn) {
+      const hbOn = Boolean(st.hotbarOpen);
+      hbBtn.classList.toggle("active", hbOn);
+      hbBtn.textContent = hbOn ? "✓ Action Bar: ON" : "○ Action Bar: OFF";
+    }
+    const rrBtn = document.getElementById("toggleRightBtn");
+    if (rrBtn) {
+      const rrOn = Boolean(st.rightOpen);
+      rrBtn.classList.toggle("active", rrOn);
+      rrBtn.textContent = rrOn ? "✓ Right Rail: ON" : "○ Right Rail: OFF";
+    }
   }
 
   async function refresh() {
@@ -372,6 +390,14 @@
   });
   document.getElementById("modeZen")?.addEventListener("click", async () => {
     await api.setLayout?.("zen");
+    closeSelf();
+  });
+  document.getElementById("toggleHotbarBtn")?.addEventListener("click", () => {
+    api.run?.("shell.hotbar");
+    closeSelf();
+  });
+  document.getElementById("toggleRightBtn")?.addEventListener("click", () => {
+    api.run?.("shell.sidecar");
     closeSelf();
   });
   document.getElementById("syncBtn")?.addEventListener("click", async () => {
