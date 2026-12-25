@@ -1913,6 +1913,10 @@ def _normalize_slot_cmd(slot: Dict[str, str]) -> bool:
     if "awnix-open-browser" in cmd and slot.get("match") == "chromium-browser":
         slot["match"] = ""
         changed = True
+    # Migrate legacy mesh stream hotbar slots onto awnix-remote connect (which enforces XWayland + --absolute-mouse)
+    if "mesh stream " in cmd:
+        slot["cmd"] = "~/.local/bin/awnix-remote connect --webui" if "--webui" in cmd else "~/.local/bin/awnix-remote connect"
+        changed = True
     return changed
 
 
