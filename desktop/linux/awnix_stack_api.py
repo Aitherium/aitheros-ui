@@ -20,11 +20,21 @@ import shutil
 import signal
 import sqlite3
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+for _wm_dir in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
+    _wm_s = str(_wm_dir)
+    if _wm_dir.is_dir() and _wm_s not in sys.path:
+        sys.path.insert(0, _wm_s)
+try:
+    import awnix_wm as _awnix_wm
+except Exception:
+    _awnix_wm = None
 
 AWDESK_URL = (os.environ.get("AWDESK_BRIDGE_URL") or f"http://127.0.0.1:{os.environ.get('AWDESK_BRIDGE_PORT', '47931')}").rstrip("/")
 HARNESS_URL = (os.environ.get("AITHER_HARNESS_URL") or "http://127.0.0.1:8362").rstrip("/")
@@ -261,7 +271,11 @@ def apply_right_rail_mode_live(mode: str, *, run_cli: Optional[Callable[..., Tup
                 cmds.append(f"setfloating address:{addr}")
 
     for cmd in cmds:
-        runner(["hyprctl", "dispatch", *cmd.split(" ", 1)], timeout=1.2)
+        parts = cmd.split(" ", 1)
+        if run_cli is None and _awnix_wm is not None:
+            _awnix_wm.hypr_dispatch(parts[0], parts[1] if len(parts) > 1 else "")
+        else:
+            runner(["hyprctl", "dispatch", *parts], timeout=1.2)
     return cmds
 
 
