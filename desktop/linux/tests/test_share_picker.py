@@ -147,18 +147,18 @@ def test_theme_resolution_aitherium_and_gargbot_and_css_gtk4_clean(tmp_path: Pat
     assert ".sp-card" in css_a
     assert "overflow:" not in css_a  # GTK4 uses Gtk.Overflow.HIDDEN, not CSS overflow
 
-    # GargBot tenant skinning (Slate + Gold)
-    garg_home = tmp_path / "garg"
-    (garg_home / ".aither").mkdir(parents=True)
-    (garg_home / ".aither" / "tenant.json").write_text(
-        json.dumps({"slug": "garg", "tenant_id": "tnt_garg"}),
+    # Custom tenant skinning (Slate + Gold)
+    tenant_home = tmp_path / "acme"
+    (tenant_home / ".aither").mkdir(parents=True)
+    (tenant_home / ".aither" / "tenant.json").write_text(
+        json.dumps({"slug": "acme", "tenant_id": "tnt_acme", "brand": "AcmeBot", "accent": "#f4b740"}),
         encoding="utf-8",
     )
-    th_g = mod.resolve_theme_and_brand(home=garg_home)
-    assert th_g["tenant"] == "gargbot"
+    th_g = mod.resolve_theme_and_brand(home=tenant_home)
+    assert th_g["tenant"] == "acme"
     assert th_g["accent"].lower() == "#f4b740"
     assert th_g["bg_deep"].lower() == "#0d1117"
-    assert "GARGBOT" in th_g["kicker"]
+    assert "ACMEBOT" in th_g["kicker"]
 
 
 def test_self_test_cli_and_fleet_wiring(tmp_path: Path):

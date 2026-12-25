@@ -31,8 +31,9 @@ const FAILURE_TTL_MS = 60 * 1000; // a failure is retried after a minute
 const HELPER_TIMEOUT_MS = 180 * 1000; // covers the vault path under fleet load
 
 function helperPath() {
-  return process.env.AWDESK_BACKEND_HELPER
-    || "C:\\AitherOS-Fresh\\tools\\claude-backend\\claude-backend.ps1";
+  if (process.env.AWDESK_BACKEND_HELPER) return process.env.AWDESK_BACKEND_HELPER;
+  const root = (process.env.AITHEROS_ROOT || process.env.AITHER_REPO_ROOT || "").trim();
+  return root ? path.join(root, "tools", "claude-backend", "claude-backend.ps1") : "";
 }
 
 /** cast.json `models.commandProfile`, then the legacy AWDESK_CLAUDE_PROFILE, then

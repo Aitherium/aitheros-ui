@@ -618,7 +618,7 @@ test("all 13 canonical Windows shell files are byte-identical between apps/desk/
     "encasing-shell-mission-control.html",
     "encasing-shell-mesh.html",
     "encasing-shell-winfx.html",
-    "gargbot-shell.html",
+    "tenant-shell.html",
     "window-fx-win.cjs",
     "encasing-shell-winstrip.html",
     "encasing-shell-right.html",

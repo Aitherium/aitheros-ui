@@ -1499,7 +1499,7 @@ def read_desktop_theme_raw(home: Optional[Path] = None) -> Any:
 
 
 def is_custom_or_preserved_theme(raw_theme: Any, themes: Optional[List[Dict[str, Any]]] = None) -> bool:
-    """Return True for custom/host string themes like 'gargbot' not managed as a 12-theme ID."""
+    """Return True for custom/host string themes not managed as a 12-theme ID."""
     if isinstance(raw_theme, str):
         s = raw_theme.strip()
         return bool(s) and resolve_theme_id(s, themes) is None
@@ -1532,7 +1532,7 @@ def restore_initial_theme(
     live_reload: bool = True,
     async_bg: bool = True,
 ) -> Dict[str, Any]:
-    """Restore initial theme on Esc cancel without clobbering custom/host themes like 'gargbot'."""
+    """Restore initial theme on Esc cancel without clobbering custom/host themes."""
     themes = load_themes(tokens_path)
     if is_custom_or_preserved_theme(initial_raw_theme, themes):
         reloaded = _delegate_aither_desktop_reload() if live_reload else False
@@ -1691,18 +1691,19 @@ def run_studio_ui() -> int:
             if p.is_file():
                 d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
                 if isinstance(d, dict):
-                    blob = f"{d.get('slug','')} {d.get('tenant_id','')} {d.get('name','')} {d.get('brand','')}".lower()
-                    if "garg" in blob:
-                        kicker_brand = "GARGBOT"
-                        if initial_id == "aitherium-obsidian":
-                            studio_accent = "#F4B740"
+                    b = str(d.get("brand") or d.get("name") or "").strip()
+                    if b and b.lower() not in ("aitherium", "aither", "aitheros"):
+                        kicker_brand = b.upper()
+                        raw_a = str(d.get("accent") or "").strip()
+                        if initial_id == "aitherium-obsidian" and raw_a.startswith("#") and len(raw_a) == 7:
+                            studio_accent = raw_a.upper()
                         break
         dg_p = Path.home() / ".config/awnix/theme/darkglass-live.json"
         if dg_p.is_file():
             dg = json.loads(dg_p.read_text(encoding="utf-8", errors="ignore"))
             if isinstance(dg, dict):
                 raw_kb = str(dg.get("kicker_brand") or "").strip()
-                if raw_kb and kicker_brand != "GARGBOT":
+                if raw_kb and kicker_brand == "AITHERIUM":
                     kicker_brand = raw_kb.upper()
                 raw_a = str(dg.get("accent") or "").strip()
                 if raw_a.startswith("#") and len(raw_a) == 7:

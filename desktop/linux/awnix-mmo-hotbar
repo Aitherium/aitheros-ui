@@ -1069,11 +1069,11 @@ _TASKBAR_BRIDGES_LEFT_DUAL: List[Tuple[int, int, str, str, str]] = [
 ]
 
 _TASKBAR_BRIDGES_RIGHT_OFFSETS: List[Tuple[int, int, str, str, str]] = [
-    (432, 108, "Local Node (awnix0) — Control Center · Right-click: awcopilot", "~/.local/bin/awnix-console-app", "~/.local/bin/awnix-shell-mode copilot"),
+    (432, 108, "Local Node — Control Center · Right-click: awcopilot", "~/.local/bin/awnix-console-app", "~/.local/bin/awnix-shell-mode copilot"),
     (318, 30, "Toggle Mic Mute · Right-click: Voice Dictate into Active Cursor", "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle && pkill -RTMIN+9 waybar", "~/.local/bin/awnix-dictate toggle"),
     (285, 30, "Audio Mixer (pavucontrol) · Right-click: Mute Speakers", "pavucontrol", "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"),
     (253, 30, "Obsidian Decision Center · Right-click: Command Center", "~/.local/bin/awnix-open-app http://127.0.0.1:9446/decisions", "~/.local/bin/awnix-mission-control"),
-    (217, 62, "David User Hub (Profile · Settings · Telemetry · Command) · Right-click: Toggle Left Rail", "~/.local/bin/awnix-shell-mode user-hub", "~/.local/bin/awnix-mmo-hotbar --toggle-left"),
+    (217, 62, "User Hub (Profile · Settings · Telemetry · Command) · Right-click: Toggle Left Rail", "~/.local/bin/awnix-shell-mode user-hub", "~/.local/bin/awnix-mmo-hotbar --toggle-left"),
     (148, 58, "awcopilot · Right-click: Workspace Chats", "~/.local/bin/awnix-shell-mode copilot", "~/.local/bin/awnix-open-app https://app.aitherium.com/workspace/chats?embed=1 aitherchat"),
 ]
 
@@ -1989,8 +1989,6 @@ def is_customer_tenant(home: Optional[Path] = None) -> bool:
             data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
             if not isinstance(data, dict):
                 continue
-            if str(data.get("theme") or "").strip().lower() == "gargbot":
-                return True
             for tk in tenant_keys:
                 tv = str(data.get(tk) or "").strip().lower()
                 if tv and tv not in _PLATFORM_TENANTS:

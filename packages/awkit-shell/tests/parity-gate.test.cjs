@@ -226,10 +226,10 @@ test("cross-OS parity gate: Linux Waybar Omni pills, wake-word manifest, and Fai
   for (const cap of ["awsettings", "awshare", "awrecover", "awm", "awkit-shell", "awtunnel", "awnode", "awdk", "awsh", "awrepl", "awpredict", "awrelay"]) {
     assert.ok(botStack.capabilities && botStack.capabilities[cap], `aw-bot-stack-manifest.json missing capability: ${cap}`);
   }
-  const gargHtml = fs.readFileSync(awkit.resolveSurfacePath("gargbot"), "utf8");
-  assert.match(gargHtml, /data-cmd="aw\.settings\.sync"/, "gargbot-shell.html must expose awsettings sync");
-  assert.match(gargHtml, /data-cmd="aw\.recover\.list"/, "gargbot-shell.html must expose awrecover snapshots");
-  assert.match(gargHtml, /data-cmd="aw\.share\.status"/, "gargbot-shell.html must expose awshare bundles");
+  const tenantHtml = fs.readFileSync(awkit.resolveSurfacePath("tenant"), "utf8");
+  assert.match(tenantHtml, /data-cmd="aw\.settings\.sync"/, "tenant-shell.html must expose awsettings sync");
+  assert.match(tenantHtml, /data-cmd="aw\.recover\.list"/, "tenant-shell.html must expose awrecover snapshots");
+  assert.match(tenantHtml, /data-cmd="aw\.share\.status"/, "tenant-shell.html must expose awshare bundles");
 
   const rightHtml = fs.readFileSync(awkit.resolveSurfacePath("right"), "utf8");
   assert.match(rightHtml, /data-tab="harness"/, 'encasing-shell-right.html must expose data-tab="harness"');

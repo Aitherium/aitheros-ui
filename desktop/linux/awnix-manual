@@ -330,10 +330,14 @@ def _run_gui(initial_topic: Optional[str] = None, initial_query: str = "") -> in
             for p in (Path.home() / ".aither/workspace.json", Path.home() / ".aither/desk-tenant.json"):
                 if p.is_file():
                     d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
-                    if isinstance(d, dict) and "garg" in f"{d.get('slug','')} {d.get('tenant_id','')} {d.get('name','')}".lower():
-                        acc = "#F4B740"
-                        brand_k = "GARGBOT"
-                        break
+                    if isinstance(d, dict):
+                        raw_a = str(d.get("accent") or "").strip()
+                        if raw_a.startswith("#") and len(raw_a) == 7:
+                            acc = raw_a.upper()
+                        b = str(d.get("brand") or d.get("name") or "").strip()
+                        if b and b.lower() not in ("aitherium", "aither", "aitheros"):
+                            brand_k = b.upper()
+                            break
             dg_p = Path.home() / ".config/awnix/theme/darkglass-live.json"
             if dg_p.is_file():
                 dg = json.loads(dg_p.read_text(encoding="utf-8", errors="ignore"))
@@ -342,7 +346,7 @@ def _run_gui(initial_topic: Optional[str] = None, initial_query: str = "") -> in
                     if raw_a.startswith("#") and len(raw_a) == 7:
                         acc = raw_a.upper()
                     raw_kb = str(dg.get("kicker_brand") or "").strip()
-                    if raw_kb and brand_k != "GARGBOT":
+                    if raw_kb and brand_k == "AITHERIUM":
                         brand_k = raw_kb.upper()
         except Exception:
             pass

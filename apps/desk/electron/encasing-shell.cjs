@@ -700,7 +700,7 @@ function createEncasingShell({
   let hotbarWin = null;
   let installedAppsCache = { ts: 0, apps: [] };
   let installedAppsPending = null;
-  let gargbotWin = null;
+  let tenantWin = null;
   let dictateWin = null;
   let qwertyWin = null;
   let bubbleWin = null;
@@ -813,7 +813,7 @@ function createEncasingShell({
     }
     try {
       stayAwakeBlockerId = powerSaveBlocker.start("prevent-app-suspension");
-      showOsd("Stay Awake: ON", 2600, { sub: "Keeping GargBot & workstation online", source: "fleet-power" });
+      showOsd("Stay Awake: ON", 2600, { sub: "Keeping workstation online", source: "fleet-power" });
       return { ok: true, active: true, id: stayAwakeBlockerId };
     } catch {
       stayAwakeBlockerId = null;
@@ -848,7 +848,7 @@ function createEncasingShell({
     saveShellState();
     const st = getState();
     try { onStateChange(st); } catch { /* ignore */ }
-    for (const w of [leftWin, topWin, gargbotWin, workspaceMenuWin]) {
+    for (const w of [leftWin, topWin, tenantWin, workspaceMenuWin]) {
       try {
         if (w && !w.isDestroyed()) w.webContents.send("aither-shell:shell-state", st);
       } catch { /* ignore */ }
@@ -1119,9 +1119,10 @@ function createEncasingShell({
     if (nextWsName && nextWsSlug && nextWsSlug !== localSnap.workspace_slug.toLowerCase()) {
       const updated = saveActiveWorkspace(nextWsName, { homeDir });
       try {
-        if (updated.activeSlug === "garg") {
-          setTheme(WEAR_PALETTES.gargbot);
-        } else if (String(loadSavedTheme()?.preset || "").toLowerCase() === "gargbot") {
+        const isPlatform = ["aitherium", "aither", "aitheros", "platform", "local"].includes(String(updated.activeSlug || "").toLowerCase());
+        if (!isPlatform) {
+          setTheme(WEAR_PALETTES.gold);
+        } else if (!["aither", "hearth", "violet"].includes(String(loadSavedTheme()?.preset || "").toLowerCase())) {
           setTheme(WEAR_PALETTES.aither);
         }
       } catch { /* ignore */ }
@@ -1599,7 +1600,7 @@ function createEncasingShell({
   }
 
   function broadcastTheme(palette) {
-    for (const w of [topWin, winStripWin, leftWin, rightWin, hotbarWin, gargbotWin, missionCtrlWin, calendarWin, launcherWin, stratagemWin, expeditionWin, bubbleWin]) {
+    for (const w of [topWin, winStripWin, leftWin, rightWin, hotbarWin, tenantWin, missionCtrlWin, calendarWin, launcherWin, stratagemWin, expeditionWin, bubbleWin]) {
       try { if (w && !w.isDestroyed()) w.webContents.send("aither-shell:theme", palette); } catch { /* ignore */ }
     }
     if (typeof onThemeChange === "function") {
@@ -1840,7 +1841,7 @@ function createEncasingShell({
     const task = (async () => {
       // Platform hosts share living-desktop's synced session first; if it returns false
       // (e.g. stale state), fall through to direct multi-profile auth.json hydration.
-      // Customer tenant hosts (e.g. garg.aitherium.com) ALWAYS run strict tenant-matched
+      // Customer tenant hosts (e.g. tenant.aitherium.com) ALWAYS run strict tenant-matched
       // resolution below and NEVER accept an unchecked platform cookie (fail closed).
       if (!expectedTenant && typeof ensureDesktopSession === "function") {
         try {
@@ -2585,7 +2586,7 @@ function createEncasingShell({
           const template = [
             { label: "Lock Workstation", click: () => dispatchAction("power.lock") },
             {
-              label: "Stay Awake (Keep GargBot Online)",
+              label: "Stay Awake (Keep Workstation Online)",
               type: "checkbox",
               checked: stayAwakeOn,
               click: () => dispatchAction("power.stay-awake"),
@@ -2630,8 +2631,8 @@ function createEncasingShell({
     if (cmd === "shell.autohide-right") { void toggleAutoHideRight(); return; }
     if (cmd === "shell.mouse-cycle") { try { cycleMouseMode(); } catch { /* ignore */ } return; }
     if (cmd === "shell.hotbar") { void toggleHotbar(); return; }
-    if (cmd === "gargbot.open" || cmd === "gargbot.show") { openGargbot(); return; }
-    if (cmd === "gargbot.hide") { hideGargbot(); return; }
+    if (cmd === "tenant.open" || cmd === "tenant.show") { openTenantShell(); return; }
+    if (cmd === "tenant.hide") { hideTenantShell(); return; }
     if (
       cmd === "aw.settings.sync"
       || cmd === "aw.recover.list"
@@ -3204,7 +3205,7 @@ function createEncasingShell({
       openLocalMissionControl(`/?app=${encodeURIComponent(t)}`, new RegExp(t, "i"), { width: 1320, height: 860, standalone: true });
       return;
     }
-    if (cmd === "app.gargbot") { openGargbot(); return; }
+    if (cmd === "app.tenant") { openTenantShell(); return; }
     if (cmd === "app.gargtracker" || cmd === "app.certtracker") { openStandaloneApp("http://127.0.0.1:8792/", /gargtracker|certtracker|resume forge/i, { width: 1320, height: 860, title: "GargTracker & Resume Forge" }); return; }
     if (cmd === "app.microsec") {
       openLocalMissionControl("/?view=security", /microsec|security|127\.0\.0\.1:9446/i, {
@@ -3587,7 +3588,9 @@ function createEncasingShell({
         ok: true,
         host: os.hostname(),
         workspace: wsInfo.active || "Aitherium",
-        tenant_id: wsInfo.activeRecord?.tenant_id || (String(wsInfo.active || "").toLowerCase().includes("garg") ? "tnt_garg" : "tnt_aitherium"),
+        tenant_id: wsInfo.activeRecord?.tenant_id || "tnt_aitherium",
+        brand: wsInfo.activeBrand || wsInfo.active || "Aitherium",
+        accent: wsInfo.activeRecord?.accent || "#00E5FF",
         mesh,
         interfaces,
       };
@@ -3619,16 +3622,15 @@ function createEncasingShell({
     });
     const applyWorkspaceSideEffects = (ws) => {
       const slug = String(ws?.activeSlug || ws?.active || "").toLowerCase();
-      const brand = String(ws?.activeBrand || "").toLowerCase();
-      const isGarg = slug === "garg" || slug === "gargbot" || slug.includes("garg") || brand.includes("garg");
-      if (isGarg) {
-        try { setTheme(WEAR_PALETTES.gargbot); } catch { /* ignore */ }
-        openGargbot();
+      const isCustom = Boolean(slug && !["aitherium", "aither", "aitheros", "platform", "local"].includes(slug));
+      if (isCustom) {
+        try { setTheme(WEAR_PALETTES.gold); } catch { /* ignore */ }
+        openTenantShell();
       } else {
-        hideGargbot();
+        hideTenantShell();
         try {
           const curTheme = loadSavedTheme();
-          if (String(curTheme?.preset || curTheme?.id || "").toLowerCase() === "gargbot") {
+          if (String(curTheme?.preset || curTheme?.id || "").toLowerCase() === "gold") {
             setTheme(WEAR_PALETTES.aither);
           }
         } catch { /* ignore */ }
@@ -3678,7 +3680,7 @@ function createEncasingShell({
             },
           })),
           { type: "separator" },
-          { label: "Desktop Modes (awnix0 Parity)", enabled: false },
+          { label: "Desktop Modes", enabled: false },
           { label: "✿ HomeOS (Hearth)", type: "radio", checked: !isZen && curShell === "hearth", click: () => { setUiShell("hearth", { pushCloud: false }); if (layoutMode === "zen") void setLayout("command"); void syncCloudShellPrefs({ ui_shell: "hearth", layout_mode: "command" }); } },
           { label: "◈ AitherOS (Workstation)", type: "radio", checked: !isZen && curShell === "aitheros", click: () => { setUiShell("aitheros", { pushCloud: false }); if (layoutMode === "zen") void setLayout("command"); void syncCloudShellPrefs({ ui_shell: "aitheros", layout_mode: "command" }); } },
           { label: "▲ UprizeOS (Spatial 3D)", type: "radio", checked: !isZen && curShell === "uprizeos", click: () => { setUiShell("uprizeos", { pushCloud: false }); if (layoutMode === "zen") void setLayout("command"); void syncCloudShellPrefs({ ui_shell: "uprizeos", layout_mode: "command" }); } },
@@ -4421,7 +4423,7 @@ function createEncasingShell({
         const live = await fetchLiveGenesisExpeditions(10);
         if (live.length) {
           expContext = "\n\nLIVE ACTIVE EXPEDITIONS (Genesis):\n" + live.slice(0, 6).map((e) =>
-            `- [${e.id}] ${e.title} | status=${e.status} | owner=${e.owner || "david"} | pending_gates=${e.pending_gates || 0} | url=${e.url}`
+            `- [${e.id}] ${e.title} | status=${e.status} | owner=${e.owner || "local"} | pending_gates=${e.pending_gates || 0} | url=${e.url}`
           ).join("\n");
         }
       } catch { /* non-fatal */ }
@@ -6510,7 +6512,7 @@ function createEncasingShell({
     launcherWin.on("closed", () => { launcherWin = null; });
   }
 
-  function openGargbot() {
+  function openTenantShell() {
     wireIpc();
     const disp = screen.getPrimaryDisplay();
     const wa = disp.workArea || disp.bounds || { x: 0, y: 0, width: 1600, height: 960 };
@@ -6526,31 +6528,31 @@ function createEncasingShell({
       margin: 12,
       bottomMargin: 24,
     });
-    if (gargbotWin && !gargbotWin.isDestroyed()) {
-      try { gargbotWin.setBounds(rect); } catch { /* ignore */ }
-      gargbotWin.show();
-      gargbotWin.focus();
+    if (tenantWin && !tenantWin.isDestroyed()) {
+      try { tenantWin.setBounds(rect); } catch { /* ignore */ }
+      tenantWin.show();
+      tenantWin.focus();
       return;
     }
-    gargbotWin = new BrowserWindow({
+    tenantWin = new BrowserWindow({
       ...rect,
       frame: false,
       resizable: true,
       alwaysOnTop: false,
       backgroundColor: "#07080B",
-      title: "GargBot",
+      title: "Aither Workspace",
       webPreferences: {
         preload: path.join(__dirname, "encasing-shell-preload.cjs"),
         contextIsolation: true,
         nodeIntegration: false,
       },
     });
-    gargbotWin.loadFile(resolveAwkitSurface("gargbot-shell.html"));
-    gargbotWin.on("closed", () => { gargbotWin = null; });
+    tenantWin.loadFile(resolveAwkitSurface("tenant-shell.html"));
+    tenantWin.on("closed", () => { tenantWin = null; });
   }
 
-  function hideGargbot() {
-    if (gargbotWin && !gargbotWin.isDestroyed()) gargbotWin.hide();
+  function hideTenantShell() {
+    if (tenantWin && !tenantWin.isDestroyed()) tenantWin.hide();
   }
 
   async function shutdown() {
@@ -6561,9 +6563,9 @@ function createEncasingShell({
       hotbarWin.close();
       hotbarWin = null;
     }
-    if (gargbotWin && !gargbotWin.isDestroyed()) {
-      gargbotWin.close();
-      gargbotWin = null;
+    if (tenantWin && !tenantWin.isDestroyed()) {
+      tenantWin.close();
+      tenantWin = null;
     }
     if (radialWin && !radialWin.isDestroyed()) {
       radialWin.close();
@@ -6664,8 +6666,8 @@ function createEncasingShell({
     openNativeAppWindow,
     toggleMissionControl,
     closeMissionControl,
-    openGargbot,
-    hideGargbot,
+    openTenantShell,
+    hideTenantShell,
     openRight,
     closeRight,
     toggleRight,
@@ -6804,20 +6806,6 @@ const CANONICAL_WORKSPACE_PRESETS = Object.freeze({
     accent: "#00E5FF",
     theme: "aitherium-obsidian",
     tier: "prime",
-  },
-  garg: {
-    id: "garg",
-    name: "Garg",
-    brand: "GargBot",
-    brand_subtitle: "Garg Consulting",
-    slug: "garg",
-    tenant_id: "tnt_garg",
-    portal_url: "https://garg.aitherium.com",
-    api_base_url: "https://api.aitherium.com",
-    oidc_issuer: "https://idp.aitherium.com",
-    accent: "#F4B740",
-    theme: "gargbot",
-    tier: "tenant",
   },
   eusyra: {
     id: "eusyra",
@@ -7338,14 +7326,14 @@ function loadStratagems(rootDir = path.join(__dirname, "..")) {
   return { version: 1, banks: [], stratagems: [] };
 }
 
-const MESH_TARGETS = Object.freeze(["auto", "dgx-spark", "pc", "awnix0", "optiplex", "phone"]);
+const MESH_TARGETS = Object.freeze(["auto", "server", "pc", "laptop", "workstation", "phone"]);
 const MESH_POSTURES = Object.freeze(["fleet-multi", "heavy-moe", "creator", "quiet"]);
 const ANDROID_CLUSTERS = Object.freeze(["Home", "Agents", "Make", "Community", "You", "Fleet", "Market", "More"]);
 const WEAR_PALETTES = Object.freeze({
   aither: { name: "Aither", preset: "aither", bg_base: "#090b10", bg_surface: "#0e1118", accent_primary: "#00E5FF", accent_secondary: "#8B5CF6" },
   hearth: { name: "Hearth", preset: "hearth", bg_base: "#0A0604", bg_surface: "#140C08", accent_primary: "#FF8950", accent_secondary: "#F59E0B" },
   violet: { name: "Violet", preset: "violet", bg_base: "#090812", bg_surface: "#110f1f", accent_primary: "#907AE9", accent_secondary: "#38BDF8" },
-  gargbot: { name: "GargBot", preset: "gargbot", bg_base: "#0D1117", bg_surface: "#111827", accent_primary: "#F4B740", accent_secondary: "#3B82F6" },
+  gold: { name: "Obsidian Gold", preset: "gold", bg_base: "#0D1117", bg_surface: "#111827", accent_primary: "#F4B740", accent_secondary: "#3B82F6" },
 });
 
 function readJsonObjSafe(filePath, fsImpl = fs) {
@@ -7361,9 +7349,8 @@ function readJsonObjSafe(filePath, fsImpl = fs) {
 function normalizeMeshTarget(raw, fallback = "auto") {
   const s = String(raw || "").trim().toLowerCase();
   if (MESH_TARGETS.includes(s)) return s;
-  if (s === "spark" || s === "dgx") return "dgx-spark";
-  if (s === "5090" || s === "desktop") return "pc";
-  if (s === "5070" || s === "rtx5070" || s === "rtx5070-awnix0" || s === "laptop") return "awnix0";
+  if (s === "gpu-server" || s === "gpu") return "server";
+  if (s === "desktop") return "pc";
   if (s === "local" || s === "device" || s === "this-phone" || s === "this-device") return "phone";
   if (fallback === "" || fallback === null) return "";
   return MESH_TARGETS.includes(fallback) ? fallback : "auto";

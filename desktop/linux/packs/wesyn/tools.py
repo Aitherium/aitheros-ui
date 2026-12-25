@@ -689,10 +689,9 @@ def wesyn_brain_query(
         return json.dumps(qdrant_res)
 
     # 3. Local TenantCompanyBrain fallback (matches core.appliance-ops)
-    for root in (
-        Path("/var/mnt/e/AitherOS-Fresh/AitherOS"),
-        Path("/var/mnt/c/AitherOS-Fresh/AitherOS"),
-    ):
+    env_aither_root = (os.environ.get("AITHEROS_ROOT") or os.environ.get("AITHER_REPO_ROOT") or "").strip()
+    extra_roots = [Path(env_aither_root).expanduser() / "AitherOS"] if env_aither_root else []
+    for root in extra_roots:
         if root.exists() and str(root) not in sys.path:
             sys.path.insert(0, str(root))
     try:
@@ -892,8 +891,6 @@ def _locate_awzeal_tool_script(script_name: str, dest_dir: Path | None = None) -
     candidates.extend([
         Path.home() / ".aither" / "aitherzeal" / "tools" / script_name,
         Path("/opt/awzeal/tools") / script_name,
-        Path("/var/mnt/e/AitherOS-Fresh/awzeal-core/tools") / script_name,
-        Path("/var/mnt/c/AitherOS-Fresh/awzeal-core/tools") / script_name,
     ])
     for c in candidates:
         if c.exists() and c.is_file():

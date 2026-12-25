@@ -13,7 +13,7 @@
  *   session   awsh/awdk/Claude Code sessions (the harness daemon's /sessions/unified)
  *   subagent  a session that names a parent
  *   remote    remote endpoints (deploy_remote_list)
- *   asset     GargBot's goblin, a 2D body that ships with the repo
+ *   asset     companion goblin, a 2D body that ships with the repo
  *
  * Each row keeps its own identity: a label, a colour (agent-fairy.cjs, the ONE palette),
  * a VRM body (cast.json authors[<agent>].character, else the default aither-v2) and a
@@ -31,7 +31,7 @@
 
 const agentFairy = require("./agent-fairy.cjs");
 
-/** persona = a Discord-bot agent; fleet = a Genesis agent; goblin = GargBot's 2D body. */
+/** persona = a Discord-bot agent; fleet = a Genesis agent; goblin = companion 2D body. */
 const KINDS = Object.freeze(["persona", "fleet", "goblin", "subagent", "session", "remote"]);
 /** The "full Aitherium avatar agents": what grow-all grows in light mode. */
 const FULL_KINDS = Object.freeze(["persona", "fleet", "goblin"]);
@@ -47,7 +47,7 @@ const DEFAULT_BODY_MALE = "aither-m";
 
 /** The owner's own operator persona; light fairies orbit it unless they name a parent. */
 const HOME_AGENT = "aither";
-const GOBLIN_ID = "gargbot";
+const GOBLIN_ID = "goblin";
 
 function clip(value, n) {
   const s = String(value == null ? "" : value).replace(/\s+/g, " ").trim();
@@ -177,11 +177,11 @@ function parseRemote(value) {
 }
 
 /**
- * Rows a web overlay registers (GargBot's overlay in the desk's own window: its goblin and the
+ * Rows a web overlay registers (the companion overlay in the desk's own window: its goblin and the
  * agents it shows). One identity per agent: the id is normalised through rosterId, so "Atlas",
  * "atlas" and a row the fleet already reported are ONE roster entry (mergeRoster keeps the
  * strongest state and every source), and the overlay can never add a second fairy for an agent the
- * desk already has. The goblin is GargBot's own row, whatever the overlay called it. Never a
+ * desk already has. The goblin is its own row, whatever the overlay called it. Never a
  * session or a remote endpoint: those come from the machine, not from a page.
  */
 function parseOverlay(value, source = "overlay") {
@@ -192,7 +192,7 @@ function parseOverlay(value, source = "overlay") {
     if (!r || typeof r !== "object") continue;
     const raw = String(r.agent || r.id || r.name || "").trim();
     if (/^session-/i.test(raw) || /^remote-/i.test(raw)) continue;
-    const isGoblin = /^(gargbot|goblin)$/i.test(raw) || r.kind === "goblin";
+    const isGoblin = /^goblin$/i.test(raw) || r.kind === "goblin";
     const id = isGoblin ? GOBLIN_ID : rosterId(raw);
     if (!id) continue;
     const st = String(r.state || r.status || "").toLowerCase();
@@ -213,9 +213,9 @@ function residentRow() {
   return { id: HOME_AGENT, label: "Aither", kind: "persona", state: "idle", source: "desk" };
 }
 
-/** GargBot's goblin: a body that ships with the repo, always summonable. */
+/** Companion goblin: a 2D body that ships with the repo, always summonable. */
 function goblinRow() {
-  return { id: GOBLIN_ID, label: "GargBot", kind: "goblin", state: "idle", source: "asset", bodyKind: "sprite" };
+  return { id: GOBLIN_ID, label: "Goblin", kind: "goblin", state: "idle", source: "asset", bodyKind: "sprite" };
 }
 
 // -- the merge and the identity ----------------------------------------------------

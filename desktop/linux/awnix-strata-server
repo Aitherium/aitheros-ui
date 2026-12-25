@@ -210,7 +210,8 @@ def _is_valid_origin(origin_header: Optional[str], expected_port: Optional[int] 
     if u.scheme == "http":
         if not _is_loopback_hostname(u.hostname or ""):
             return False
-        if expected_port is not None and u.port is not None and u.port != expected_port:
+        orig_port = u.port if u.port is not None else 80
+        if expected_port is not None and orig_port != expected_port:
             return False
         return True
     return False
@@ -350,13 +351,20 @@ def _archive_stem(p: Path) -> str:
 
 
 def _unique_path(parent: Path, name: str, suffix: str = "") -> Path:
+    parent_real = Path(os.path.realpath(str(parent)))
     cand = parent / f"{name}{suffix}"
-    if not cand.exists():
+    if not cand.exists() and not cand.is_symlink():
+        cand_real = Path(os.path.realpath(str(cand)))
+        if not cand_real.is_relative_to(parent_real):
+            raise PermissionError(f"Destination escapes parent directory: {cand}")
         return cand
     idx = 2
     while True:
         cand = parent / f"{name}_{idx}{suffix}"
-        if not cand.exists():
+        if not cand.exists() and not cand.is_symlink():
+            cand_real = Path(os.path.realpath(str(cand)))
+            if not cand_real.is_relative_to(parent_real):
+                raise PermissionError(f"Destination escapes parent directory: {cand}")
             return cand
         idx += 1
 
@@ -420,7 +428,8 @@ def _extract_archive(src: Path, mode: str = "folder") -> Dict[str, Any]:
         uniq_roots = {r.strip("/") for r in top_roots if r.strip("/")}
         if len(uniq_roots) == 1:
             only = next(iter(uniq_roots))
-            if not (src.parent / only).exists():
+            only_dst = src.parent / only
+            if not only_dst.exists() and not only_dst.is_symlink():
                 return src.parent, True
         dest = _unique_path(src.parent, stem)
         dest.mkdir(parents=True, exist_ok=True)
@@ -4107,6 +4116,7 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
             if ctype.lower().startswith("text/html"):
                 self.send_header("X-Frame-Options", "DENY")
                 self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
@@ -4419,6 +4429,7 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(413, {"ok": False, "error": f"File exceeds {max_bytes} byte upload limit"})
                 return
             dst: Optional[Path] = None
+            created_dst = False
             try:
                 dst = dst_dir.joinpath(*parts)
                 dst_real = Path(os.path.realpath(str(dst)))
@@ -4429,15 +4440,21 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
                 if not _is_path_confined(Path(os.path.realpath(str(dst.parent)))):
                     self._send_json(403, {"ok": False, "error": "Upload destination escapes allowed directory"})
                     return
-                if dst.exists():
+                if dst.exists() or dst.is_symlink():
                     stem, suf = dst.stem, dst.suffix
                     idx = 2
-                    while dst.exists():
+                    while dst.exists() or dst.is_symlink():
                         dst = dst.parent / f"{stem}_{idx}{suf}"
                         idx += 1
+                if dst.is_symlink() or not _is_path_confined(Path(os.path.realpath(str(dst)))):
+                    self._send_json(403, {"ok": False, "error": "Upload destination escapes allowed directory"})
+                    return
                 remaining = n
                 written = 0
-                with dst.open("wb") as fh:
+                open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(str(dst), open_flags, 0o600)
+                created_dst = True
+                with os.fdopen(fd, "wb") as fh:
                     while remaining > 0:
                         chunk = self.rfile.read(min(65536, remaining))
                         if not chunk:
@@ -4455,7 +4472,7 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
                         remaining -= len(chunk)
                 self._send_json(200, {"ok": True, "path": str(dst), "msg": f"Dropped {dst.name}"})
             except Exception as exc:
-                if dst is not None:
+                if created_dst and dst is not None:
                     try:
                         dst.unlink(missing_ok=True)
                     except OSError:
@@ -4552,6 +4569,9 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
                 except PermissionError as exc:
                     self._send_json(403, {"ok": False, "error": str(exc)})
                     return
+                if p in _allowed_strata_roots():
+                    self._send_json(403, {"ok": False, "error": "Cannot move root directory"})
+                    return
                 if not p.exists() or not dst_dir.is_dir():
                     self._send_json(400, {"ok": False, "error": "Source or target folder missing"})
                     return
@@ -4564,6 +4584,9 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
                     self._send_json(200, {"ok": True, "msg": f"{p.name} is already in {dst_dir.name}"})
                     return
                 target = dst_res / p.name
+                if target.is_symlink() or not _is_path_confined(Path(os.path.realpath(str(target)))):
+                    self._send_json(403, {"ok": False, "error": "Destination escapes allowed directory"})
+                    return
                 if target.exists():
                     self._send_json(409, {"ok": False, "error": f"{p.name} already exists in {dst_dir.name}"})
                     return
@@ -4628,10 +4651,11 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
                 if p in _allowed_strata_roots():
                     self._send_json(403, {"ok": False, "error": "Cannot rename root directory"})
                     return
-                dst = Path(os.path.realpath(str(p.parent / name)))
-                if not _is_path_confined(dst):
+                raw_dst = p.parent / name
+                if raw_dst.is_symlink() or not _is_path_confined(Path(os.path.realpath(str(raw_dst)))):
                     self._send_json(403, {"ok": False, "error": "Destination escapes allowed directory"})
                     return
+                dst = Path(os.path.realpath(str(raw_dst)))
                 if dst.exists():
                     self._send_json(409, {"ok": False, "error": f"{name} already exists"})
                     return
@@ -4640,13 +4664,19 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
                 return
 
             if act == "duplicate":
+                if p in _allowed_strata_roots():
+                    self._send_json(403, {"ok": False, "error": "Cannot duplicate root directory"})
+                    return
                 stem = p.stem if not p.is_dir() else p.name
                 suf = p.suffix if not p.is_dir() else ""
                 dst = p.parent / f"{stem}_copy{suf}"
                 i = 2
-                while dst.exists():
+                while dst.exists() or dst.is_symlink():
                     dst = p.parent / f"{stem}_copy{i}{suf}"
                     i += 1
+                if dst.is_symlink() or not _is_path_confined(Path(os.path.realpath(str(dst)))):
+                    self._send_json(403, {"ok": False, "error": "Destination escapes allowed directory"})
+                    return
                 if p.is_dir():
                     shutil.copytree(p, dst)
                 else:
@@ -4655,11 +4685,15 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
                 return
 
             if act == "trash":
+                if p in _allowed_strata_roots():
+                    self._send_json(403, {"ok": False, "error": "Cannot trash root directory"})
+                    return
                 res = subprocess.run(["gio", "trash", str(p)], capture_output=True, text=True)
                 if res.returncode != 0:
                     trash_dir = HOME / ".local/share/Trash/files"
                     trash_dir.mkdir(parents=True, exist_ok=True)
-                    shutil.move(str(p), str(trash_dir / p.name))
+                    trash_dst = _unique_path(trash_dir, p.stem if not p.is_dir() else p.name, p.suffix if not p.is_dir() else "")
+                    shutil.move(str(p), str(trash_dst))
                 self._send_json(200, {"ok": True, "msg": f"Moved {p.name} to Trash"})
                 return
 

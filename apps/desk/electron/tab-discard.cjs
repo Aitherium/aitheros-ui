@@ -118,7 +118,7 @@ async function discardUnlessUnsaved(ids, hasUnsaved, discard) {
 }
 
 /**
- * CPU runaway (2026-12-22, awnix0): one hidden tab's renderer burned ~140 % CPU for 40
+ * CPU runaway (2026-12-22, awnix): one hidden tab's renderer burned ~140 % CPU for 40
  * minutes (38 CPU-minutes, load 6-9, RTX idle) while the memory watchdog kept logging
  * "soft: reclaiming" and changed nothing -- reclaim only ever looked at MEMORY and the
  * tab was neither two hours old nor over the twelve-live limit. Hidden pages still run

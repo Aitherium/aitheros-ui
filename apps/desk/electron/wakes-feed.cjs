@@ -109,7 +109,7 @@ function shapeWake(raw) {
     nextDueAt: typeof raw.next_due_at === "string" ? raw.next_due_at : null,
     // WHY it is failing, read off the run's own output by awrise (the most
     // informative error line, redacted), and the bucket that line falls in.
-    // "exit 2" 1713 times is not a reason; "no llama-server on spark.local" is.
+    // "exit 2" 1713 times is not a reason; "no llama-server on remote peer" is.
     lastWhy: typeof raw.last_why === "string" ? raw.last_why : "",
     lastCause: typeof raw.last_cause === "string" ? raw.last_cause : "",
     whyStreak: Number.isFinite(Number(raw.why_streak)) ? Math.max(0, Math.floor(Number(raw.why_streak))) : 0,
@@ -353,7 +353,7 @@ async function investigateWake(name, {
   fetchFn = globalThis.fetch,
   daemonBase = defaultDaemonBase(),
   token = readBridgeToken(),
-  cwd = process.env.AWDESK_COMMAND_CWD || "C:\\AitherOS-Fresh",
+  cwd = process.env.AWDESK_COMMAND_CWD || process.env.AITHEROS_ROOT || require("node:os").homedir(),
   harness = defaultInvestigateHarness(),
   timeoutMs = INVESTIGATE_TIMEOUT_MS,
 } = {}) {

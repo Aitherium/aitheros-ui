@@ -85,7 +85,7 @@ function cardSubjects(card) {
   if (at >= 0 && at + 1 < parts.length) out.add(`routine:${slug(parts[at + 1])}`);
   if (card.cwd) {
     const base = String(card.cwd).replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "";
-    if (base === "AitherOS-Fresh" || base === "AitherOS") out.add(REPO_ID);
+    if (base === "AitherOS" || base === "aitheros-ui") out.add(REPO_ID);
   }
   return out;
 }
@@ -168,7 +168,12 @@ function unitArgv(node, verbId, confirmed) {
   return { ok: true, verb: m[1], unit: `${m[2]}.service` };
 }
 
-const DEFAULT_STACK_PROFILES_SCRIPT ="C:\\AitherOS-Fresh\\AitherOS\\dev\\tools\\stack_profiles.py";
+function resolveStackProfilesScript(env = process.env) {
+  if (env.AWDESK_STACK_PROFILES_SCRIPT) return env.AWDESK_STACK_PROFILES_SCRIPT;
+  if (env.AITHER_TOOLS_DIR) return require("node:path").join(env.AITHER_TOOLS_DIR, "stack_profiles.py");
+  const root = (env.AITHEROS_ROOT || env.AITHER_REPO_ROOT || "").trim();
+  return root ? require("node:path").join(root, "AitherOS", "dev", "tools", "stack_profiles.py") : "";
+}
 /** Worktree + regenerate + check_stack_map + PR: minutes, not seconds. */
 const PROFILE_TIMEOUT_MS = 900_000;
 
@@ -177,7 +182,8 @@ const PROFILE_TIMEOUT_MS = 900_000;
  * JSON object on stdout; a non-zero exit with none is a failure carrying stderr's tail.
  */
 function runStackProfiles(argv, { execFile = require("node:child_process").execFile, env = process.env } = {}) {
-  const script = env.AWDESK_STACK_PROFILES_SCRIPT || DEFAULT_STACK_PROFILES_SCRIPT;
+  const script = resolveStackProfilesScript(env);
+  if (!script) return Promise.resolve({ ok: false, error: "stack_profiles.py not configured (set AWDESK_STACK_PROFILES_SCRIPT or AITHEROS_ROOT)" });
   const file = env.AWDESK_PYTHON || "python";
   return new Promise((resolve) => {
     execFile(file, [script, ...argv], { windowsHide: true, timeout: PROFILE_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 },

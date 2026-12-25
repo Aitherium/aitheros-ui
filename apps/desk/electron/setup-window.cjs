@@ -41,18 +41,33 @@ function execFileP(file, args, opts = {}) {
   });
 }
 
-/** The engine this desk can push into an image that lacks a new-enough aither-setup. */
-function engineSource() {
-  const candidates = [
+/** Candidate directories that may contain aither-setup resources. */
+function setupResourceDirs() {
+  return [
     process.resourcesPath && path.join(process.resourcesPath, "aither-setup"),
     path.join(__dirname, "..", "vendor", "aither-setup"),
     path.join(__dirname, "..", "..", "standalone", "bootc"),
   ].filter(Boolean);
-  for (const dir of candidates) {
+}
+
+/** The engine this desk can push into an image that lacks a new-enough aither-setup. */
+function engineSource() {
+  for (const dir of setupResourceDirs()) {
     const script = path.join(dir, "aither-setup.py");
     const catalogue = path.join(dir, "aither-setup.json");
     if (fs.existsSync(script) && fs.existsSync(catalogue)) {
       return { script: fs.readFileSync(script, "utf8"), catalogue: fs.readFileSync(catalogue, "utf8") };
+    }
+  }
+  return null;
+}
+
+/** Bundled aither-setup.json catalogue, even on platforms (e.g. packaged macOS) without aither-setup.py. */
+function catalogueSource() {
+  for (const dir of setupResourceDirs()) {
+    const catalogue = path.join(dir, "aither-setup.json");
+    if (fs.existsSync(catalogue)) {
+      return fs.readFileSync(catalogue, "utf8");
     }
   }
   return null;
@@ -107,10 +122,11 @@ function makeCycle(runner) {
 
 function makeRunner() {
   const engine = engineSource();
+  const catText = (engine && engine.catalogue) || catalogueSource();
   let catalogue = null;
-  if (engine && engine.catalogue) {
+  if (catText) {
     try {
-      const doc = JSON.parse(engine.catalogue);
+      const doc = JSON.parse(catText);
       const defList = Array.isArray(doc.default_capability_profiles) && doc.default_capability_profiles.length
         ? doc.default_capability_profiles
         : ["aither-core"];

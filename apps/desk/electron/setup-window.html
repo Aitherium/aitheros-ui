@@ -397,8 +397,11 @@ $("back").addEventListener("click", () => {
   const i = ORDER.indexOf(state.step);
   if (i > 2) show(ORDER[i - 1]);
 });
-$("alt").addEventListener("click", () => {
+$("alt").addEventListener("click", async () => {
   if (state.step === "signin") {
+    if (api.skipSignIn) {
+      await api.skipSignIn();
+    }
     state.skipLogin = true;
     state.who = null;
     status("Local-only / offline mode (sign-in skipped)");

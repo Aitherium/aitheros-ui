@@ -10,7 +10,7 @@
  *
  *   1. The windows (partition persist:living-desktop) got a session from ONE place:
  *      the platform vault's AITHER_PORTAL_TOKEN, through a Python vault reader at a
- *      hard-coded C:\AitherOS-Fresh path that shells into a WSL distro. The user's own
+ *      hard-coded workspace path that shells into a WSL distro. The user's own
  *      login -- %USERPROFILE%\.aither\auth.json, written by `adk login` and by
  *      "Set up Aither", the file adk, awsettings, AitherConnect and the PyQt
  *      AitherDesktop already read -- was never consulted. Measured 2026-10-01: that
@@ -242,7 +242,7 @@ function normalizeTenant(value) {
 
 /**
  * Derive an expected customer tenant slug from a *.aitherium.com URL (e.g.
- * `https://garg.aitherium.com/chat` -> `"garg"`), or `""` for platform/apex hosts.
+ * `https://tenant.aitherium.com/chat` -> `"tenant"`), or `""` for platform/apex hosts.
  */
 function expectedTenantForUrl(rawUrl) {
   try {
@@ -549,7 +549,7 @@ function cookieDetails(token, { now = Date.now(), expiresAt = null, targetUrl = 
   const exp = Number.isFinite(expiresAt) && expiresAt ? Math.min(cap, Math.floor(expiresAt / 1000)) : cap;
   const tenantSlug = expectedTenantForUrl(targetUrl);
   if (tenantSlug) {
-    // Customer tenant host (e.g. https://garg.aitherium.com): keep host-scoped so a
+    // Customer tenant host (e.g. https://tenant.aitherium.com): keep host-scoped so a
     // tenant session never overwrites the wildcard `.aitherium.com` platform cookie.
     const u = new URL(String(targetUrl));
     return {

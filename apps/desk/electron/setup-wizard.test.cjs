@@ -710,10 +710,20 @@ test("packaging, pack slugs, offline UI copy, license alignment, and setup-windo
 
   const html = fs.readFileSync(path.join(__dirname, "setup-window.html"), "utf8");
   assert.match(html, /Skip sign-in \(Local-Only\)/);
+  assert.match(html, /api\.skipSignIn/);
   assert.doesNotMatch(html, /customer-core/);
+
+  const preloadSrc = fs.readFileSync(path.join(__dirname, "setup-preload.cjs"), "utf8");
+  assert.match(preloadSrc, /skipSignIn:\s*\(\)\s*=>\s*ipcRenderer\.invoke\("desk:setup-skip-signin"\)/);
 
   const winSrc = fs.readFileSync(path.join(__dirname, "setup-window.cjs"), "utf8");
   assert.doesNotMatch(winSrc, /AitherOS-Fresh/);
+  assert.match(winSrc, /function catalogueSource\(/);
+
+  const setupPyPath = path.join(__dirname, "..", "vendor", "aither-setup", "aither-setup.py");
+  if (process.platform !== "win32") {
+    assert.ok((fs.statSync(setupPyPath).mode & 0o111) !== 0, "vendored aither-setup.py must be executable");
+  }
 
   const themePkg = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "..", "..", "packages", "awkit-theme", "package.json"), "utf8"));
   assert.equal(themePkg.license, "LicenseRef-MITNC-1.0");

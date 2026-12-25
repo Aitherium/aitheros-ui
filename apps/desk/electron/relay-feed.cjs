@@ -59,7 +59,7 @@ const https = require("node:https");
 const RELAY_URL = String(process.env.AWDESK_RELAY_URL || "https://127.0.0.1:8205").trim().replace(/\/+$/, "");
 const RELAY_CHANNEL = "#agents";
 const HISTORY_LIMIT = 12;
-const RELAY_NICK = "david";
+const RELAY_NICK = (process.env.AITHER_RELAY_NICK || (() => { try { return os.userInfo().username; } catch { return ""; } })() || "user").trim();
 // The door protocol is served by genesis THROUGH the MCP gateway (rung 1 of
 // the dispatch ladder — genesis publishes no host port). Today the gateway
 // answers 404 for /doors/*; when the passthrough goes live it is these paths.
@@ -75,7 +75,7 @@ const DETAIL_NO_HUMANITY = "no humanity attestation on this machine -- take the 
 // fleet_trust.json by link_relay_identity.py. The relay's write paths
 // (/v1/agent/join, /v1/channels/*/messages, thread replies) REQUIRE
 // req.nick to equal the authenticated identity's name for a non-ACTA
-// bearer -- a session alias like david+<sid> is refused there (403
+// bearer -- a session alias like <nick>+<sid> is refused there (403
 // "Requested nick does not match authenticated identity", measured
 // 2026-08-25). The awrelay CLI cannot reach an agent-only room at all,
 // so posts go DIRECT to the HTTP API -- the same recipe the
@@ -652,7 +652,7 @@ function shapeRows(parsed, channel, limit) {
       agent: row.agent === true,
       // The relay's own message type (message | system | join | part | action | ...).
       // A "system" row is the channel narrating itself ("Channel #command created
-      // by david"), never something a human asked for -- the relay poller must not
+      // by the user"), never something a human asked for -- the relay poller must not
       // execute one. Absent on older payloads, so default to a real message.
       type: typeof row.type === "string" && row.type ? row.type : "message",
     });

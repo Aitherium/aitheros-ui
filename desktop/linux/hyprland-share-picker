@@ -503,7 +503,7 @@ def filter_windows(windows: Sequence[Dict[str, Any]], query: str) -> List[Dict[s
 
 
 # ---------------------------------------------------------------------------
-# Theme & Tenant Resolution (Aitherium Engineering Dark Glass / GargBot / 12-Theme)
+# Theme & Tenant Resolution (Aitherium Engineering Dark Glass / Custom Tenant / 12-Theme)
 # ---------------------------------------------------------------------------
 
 
@@ -524,45 +524,38 @@ def resolve_theme_and_brand(home: Optional[Path] = None) -> Dict[str, Any]:
     desk = _read_json_dict(h / ".config" / "awnix" / "desktop.json")
     desk_theme = desk.get("theme") if isinstance(desk.get("theme"), dict) else {}
 
-    # Detect tenant branding (GargBot / UprizeOS / Aitherium)
+    # Detect tenant branding (Custom Tenant / UprizeOS / Aitherium)
     tenant_slug = "aitherium"
+    ws_brand = ""
+    ws_accent = ""
     for fname in ("workspace.json", "tenant.json", "desk-tenant.json"):
         doc = _read_json_dict(h / ".aither" / fname)
-        for key in ("slug", "active_slug", "activeSlug", "tenant", "tenant_id", "host", "portal_url"):
+        if not doc:
+            continue
+        if not ws_brand:
+            ws_brand = str(doc.get("brand") or doc.get("name") or "").strip()
+        if not ws_accent:
+            acc_v = str(doc.get("accent") or "").strip()
+            if re.fullmatch(r"#[0-9a-fA-F]{6}", acc_v):
+                ws_accent = acc_v
+        for key in ("slug", "active_slug", "activeSlug", "tenant", "tenant_id"):
             val = str(doc.get(key) or "").strip().lower()
             if not val:
                 continue
-            if "garg" in val:
-                tenant_slug = "gargbot"
-                break
             if "uprize" in val:
                 tenant_slug = "uprizeos"
+                break
+            clean_s = re.sub(r"^tnt_", "", val)
+            if clean_s not in ("aitherium", "aither", "aitheros", "platform", "local"):
+                tenant_slug = clean_s
                 break
         if tenant_slug != "aitherium":
             break
 
     preset = str(live.get("preset") or desk_theme.get("preset") or "aitherium-obsidian").strip().lower()
-    if preset == "gargbot":
-        tenant_slug = "gargbot"
+    is_custom_tenant = tenant_slug not in ("aitherium", "uprizeos")
 
-    if tenant_slug == "gargbot":
-        brand_kicker = "GARGBOT // SCREENCAST PORTAL"
-        defaults = {
-            "bg_deep": "#0D1117",
-            "bg_base": "#0F1520",
-            "bg_surface": "#111827",
-            "bg_elevated": "#1A2336",
-            "fg": "#F8FAFC",
-            "fg_dim": "#CBD5E1",
-            "muted": "#64748B",
-            "accent": "#F4B740",
-            "accent_alt": "#3B82F6",
-            "good": "#34D399",
-            "warn": "#F59E0B",
-            "urgent": "#F87171",
-            "radius": 12,
-        }
-    elif tenant_slug == "uprizeos":
+    if tenant_slug == "uprizeos":
         brand_kicker = "UPRIZEOS // SCREENCAST PORTAL"
         defaults = {
             "bg_deep": "#07080B",
@@ -574,6 +567,24 @@ def resolve_theme_and_brand(home: Optional[Path] = None) -> Dict[str, Any]:
             "muted": "#64748B",
             "accent": "#00E5FF",
             "accent_alt": "#8B5CF6",
+            "good": "#34D399",
+            "warn": "#F59E0B",
+            "urgent": "#F87171",
+            "radius": 12,
+        }
+    elif is_custom_tenant:
+        b_disp = (ws_brand or str(desk.get("brand") or "").strip() or tenant_slug).upper()
+        brand_kicker = f"{b_disp} // SCREENCAST PORTAL"
+        defaults = {
+            "bg_deep": "#0D1117",
+            "bg_base": "#0F1520",
+            "bg_surface": "#111827",
+            "bg_elevated": "#1A2336",
+            "fg": "#F8FAFC",
+            "fg_dim": "#CBD5E1",
+            "muted": "#64748B",
+            "accent": ws_accent or "#F4B740",
+            "accent_alt": "#3B82F6",
             "good": "#34D399",
             "warn": "#F59E0B",
             "urgent": "#F87171",
@@ -599,7 +610,7 @@ def resolve_theme_and_brand(home: Optional[Path] = None) -> Dict[str, Any]:
 
     # Merge live darkglass tokens (unless explicitly light theme — keep Dark Glass obsidian)
     merged = dict(defaults)
-    if tenant_slug != "gargbot" and not bool(live.get("is_light", False)):
+    if not is_custom_tenant and not bool(live.get("is_light", False)):
         for k in ("bg_deep", "bg_base", "bg_surface", "bg_elevated", "fg", "fg_dim", "muted", "accent", "accent_alt", "good", "warn", "urgent"):
             v = live.get(k) or desk_theme.get(k)
             if isinstance(v, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", v.strip()):

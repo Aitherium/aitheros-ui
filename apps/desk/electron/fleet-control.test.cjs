@@ -420,10 +420,17 @@ test("the distro is resolved, never the retired literal", () => {
 });
 
 test("model/host script defaults are real Windows paths (no JS escape ate a backslash)", () => {
+  const prevRoot = process.env.AITHEROS_ROOT;
   delete process.env.AWDESK_MODELS_SCRIPT;
   delete process.env.AWDESK_FLEET_HOST_SCRIPT;
-  assert.match(buildCommand("models-status", { local: false }).args[0], /\\dev\\tools\\awmodels\.py$/);
-  assert.match(buildCommand("host-status").args[0], /\\dev\\tools\\fleet_host\.py$/);
+  process.env.AITHEROS_ROOT = "C:\\aither-workspace";
+  try {
+    assert.match(buildCommand("models-status", { local: false }).args[0], /\\dev\\tools\\awmodels\.py$/);
+    assert.match(buildCommand("host-status").args[0], /\\dev\\tools\\fleet_host\.py$/);
+  } finally {
+    if (prevRoot === undefined) delete process.env.AITHEROS_ROOT;
+    else process.env.AITHEROS_ROOT = prevRoot;
+  }
 });
 
 test("the owner's verbs run fleet_verbs.py on the HOST, and the old names are aliases of them", () => {
@@ -525,22 +532,36 @@ test("in-host mode (desk running ON awnix under WSLg) runs the same string with 
     assert.equal(here.file, "sh");
     assert.deepEqual(here.args, ["-c", hop.args.at(-1)], `${action}: identical inner command, hop removed`);
   }
-  const m = buildCommand("models-status", { local: true });
-  assert.equal(m.file, process.env.AWDESK_PYTHON || "python3");
-  assert.match(m.args[0], /^\/mnt\/c\/AitherOS-Fresh\/AitherOS\/dev\/tools\/awmodels\.py$/);
-  if (!process.env.AWDESK_FLEET_VERBS_SCRIPT) {
-    const g = buildCommand("gpu-sleep", { local: true });
-    assert.equal(g.file, process.env.AWDESK_PYTHON || "python3");
-    assert.deepEqual(g.args, ["/mnt/c/AitherOS-Fresh/AitherOS/dev/tools/fleet_verbs.py", "gpu", "sleep", "--execute", "--json"],
-      "in-host: the same core at its /mnt path (it picks the local transport itself)");
+  const prevRoot = process.env.AITHEROS_ROOT;
+  process.env.AITHEROS_ROOT = "C:\\aither-workspace";
+  try {
+    const m = buildCommand("models-status", { local: true });
+    assert.equal(m.file, process.env.AWDESK_PYTHON || "python3");
+    assert.match(m.args[0], /^\/mnt\/c\/aither-workspace\/AitherOS\/dev\/tools\/awmodels\.py$/);
+    if (!process.env.AWDESK_FLEET_VERBS_SCRIPT) {
+      const g = buildCommand("gpu-sleep", { local: true });
+      assert.equal(g.file, process.env.AWDESK_PYTHON || "python3");
+      assert.deepEqual(g.args, ["/mnt/c/aither-workspace/AitherOS/dev/tools/fleet_verbs.py", "gpu", "sleep", "--execute", "--json"],
+        "in-host: the same core at its /mnt path (it picks the local transport itself)");
+    }
+  } finally {
+    if (prevRoot === undefined) delete process.env.AITHEROS_ROOT;
+    else process.env.AITHEROS_ROOT = prevRoot;
   }
 });
 
-test("the default awmodels path is a real Windows path, not an escape-mangled one", () => {
+test("the default awmodels path resolves cleanly from AITHER_TOOLS_DIR without escape mangling", () => {
   if (process.env.AWDESK_MODELS_SCRIPT) return;
-  const m = buildCommand("models-status", { local: false });
-  assert.equal(m.args[0], "C:\\AitherOS-Fresh\\AitherOS\\dev\\tools\\awmodels.py");
-  assert.doesNotMatch(m.args[0], /\t/);
+  const prevTools = process.env.AITHER_TOOLS_DIR;
+  process.env.AITHER_TOOLS_DIR = "C:\\aither-workspace\\AitherOS\\dev\\tools";
+  try {
+    const m = buildCommand("models-status", { local: false });
+    assert.equal(m.args[0], "C:\\aither-workspace\\AitherOS\\dev\\tools\\awmodels.py");
+    assert.doesNotMatch(m.args[0], /\t/);
+  } finally {
+    if (prevTools === undefined) delete process.env.AITHER_TOOLS_DIR;
+    else process.env.AITHER_TOOLS_DIR = prevTools;
+  }
 });
 
 test("the hop targets the resolved fleet distro (fleet-distro.cjs owns the default)", () => {

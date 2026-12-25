@@ -17,8 +17,8 @@ fleet host and keep the Windows-native desk (`D:\desk`) as the primary until you
 | `aitherdesktop-awnix.sh` | AitherDesktop (PyQt6) in a python3.11 venv at `/opt/aitheros/aitherdesktop`; `--install`, `--smoke`, run |
 
 ```sh
-wsl -d awnix -u root sh /mnt/c/AitherOS-Fresh/.DEPLOYMENT/awdesk/scripts/awnix/install-awdesk-awnix.sh --brain
-pwsh -File .DEPLOYMENT/awdesk/scripts/awnix/Install-AwdeskAwnixShortcut.ps1
+wsl -d awnix -u root sh /path/to/aitheros-ui/apps/desk/scripts/awnix/install-awdesk-awnix.sh --brain
+pwsh -File apps/desk/scripts/awnix/Install-AwdeskAwnixShortcut.ps1
 ```
 
 ## Measured 2026-09-27

@@ -852,11 +852,6 @@ def _resolve_keyhud_darkglass() -> Dict[str, Any]:
             if p.is_file():
                 d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
                 if isinstance(d, dict):
-                    blob = f"{d.get('slug','')} {d.get('tenant_id','')} {d.get('name','')} {d.get('brand','')}".lower()
-                    if "garg" in blob:
-                        acc = "#F4B740"
-                        kicker_brand = "GARGBOT"
-                        break
                     raw_a = str(d.get("accent") or "").strip()
                     if raw_a.startswith("#") and len(raw_a) == 7:
                         acc = raw_a.upper()
@@ -874,7 +869,7 @@ def _resolve_keyhud_darkglass() -> Dict[str, Any]:
                 if raw_a.startswith("#") and len(raw_a) == 7:
                     acc = raw_a.upper()
                 raw_kb = str(dg.get("kicker_brand") or "").strip()
-                if raw_kb and kicker_brand != "GARGBOT":
+                if raw_kb and kicker_brand == "AITHERIUM":
                     kicker_brand = raw_kb.upper()
                 v_d = str(dg.get("bg_deep") or "").strip()
                 if v_d.startswith("#") and len(v_d) == 7:
@@ -1142,7 +1137,7 @@ def _run_gui(initial_plane: str = "ALL") -> int:
             Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )
 
-        brand_disp = "UprizeOS" if dg_kh["kicker_brand"] == "UPRIZEOS" else ("GargBot" if dg_kh["kicker_brand"] == "GARGBOT" else "AitherOS")
+        brand_disp = "UprizeOS" if dg_kh["kicker_brand"] == "UPRIZEOS" else (dg_kh["kicker_brand"].title() if dg_kh["kicker_brand"] not in ("", "AITHERIUM", "AITHEROS") else "AitherOS")
         win = Gtk.ApplicationWindow(application=a, title=f"{brand_disp} Keybind HUD")
         win.add_css_class("awnix-keyhud")
         win.set_default_size(900, 640)

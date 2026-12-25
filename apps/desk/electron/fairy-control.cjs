@@ -39,7 +39,7 @@ const KIND_LABELS = Object.freeze({
   session: "Claude terminal session",
   subagent: "Subagent",
   remote: "Remote endpoint",
-  goblin: "GargBot goblin",
+  goblin: "Companion goblin",
 });
 
 const STATE_LABELS = Object.freeze({

@@ -15,9 +15,22 @@ AWKIT_DIR = REPO_ROOT / "packages" / "awkit-shell"
 DESK_ELEC = REPO_ROOT / "apps" / "desk" / "electron"
 
 OWNER_IP_RE = re.compile(r"\b(?:100\.64\.0\.[1-9]|192\.168\.(?:0\.33|1\.112|1\.121))\b")
-OWNER_MAC_RE = re.compile(r"\b(?:A0:AD:9F:87:32:E9|9C:BF:0D:02:47:D[DE])\b", re.IGNORECASE)
-OWNER_HOST_RE = re.compile(r"\b(?:DESKTOP-EG38V5F|garg-jason)\b")
-HARDCODED_UI_PATH_RE = re.compile(r"(?:D:\\+aitheros-ui|/var/mnt/d/aitheros-ui)", re.IGNORECASE)
+OWNER_MAC_RE = re.compile(
+    r"\b(?:A0:AD:9F:87:32:E9|9C:BF:0D:02:47:D[DE]|DC:4A:3E:4F:11:9A|70:85:C2:AA:BB:CC)\b",
+    re.IGNORECASE,
+)
+OWNER_HOST_RE = re.compile(
+    r"\b(?:spark\.local|dgx-spark|awnix0|desktop-wsl|optiplex|DESKTOP-EG38V5F|garg-jason)\b",
+    re.IGNORECASE,
+)
+OWNER_USER_TENANT_RE = re.compile(
+    r"\b(?:wzns|garg0|tnt_garg|gargbot|garg\.aitherium\.com|garg-api\.aitherium\.com|David)\b",
+    re.IGNORECASE,
+)
+HARDCODED_PATH_RE = re.compile(
+    r"(?:(?:[CDE]:\\+|/(?:var/)?mnt/[cde]/)AitherOS-Fresh|D:\\+aitheros-ui|/var/mnt/d/aitheros-ui|[CD]:\\+AitherOS-Data|aither_secret\.py)",
+    re.IGNORECASE,
+)
 
 
 def _load_mod(name: str, path: Path):
@@ -34,27 +47,26 @@ def _load_mod(name: str, path: Path):
 
 def test_production_trees_free_of_owner_ips_macs_hosts_and_drive_paths():
     targets = []
-    for base in (LINUX_DIR, WINDOWS_DIR, AWKIT_DIR):
+    scan_roots = (
+        LINUX_DIR,
+        WINDOWS_DIR,
+        REPO_ROOT / "packages",
+        DESK_ELEC,
+        REPO_ROOT / "apps" / "desk" / "vendor",
+    )
+    binary_exts = {".png", ".jpg", ".jpeg", ".svg", ".ico", ".icns", ".woff", ".woff2", ".ttf", ".pyc", ".so", ".bin", ".exe", ".dll"}
+    for base in scan_roots:
+        if not base.exists():
+            continue
         for p in sorted(base.rglob("*")):
             if not p.is_file():
                 continue
-            if "tests" in p.parts or "__pycache__" in p.parts or p.suffix in (".png", ".jpg", ".svg", ".ico", ".woff2"):
+            if "tests" in p.parts or "__pycache__" in p.parts:
                 continue
-            targets.append(p)
-
-    for rel in (
-        "fleet-power.cjs",
-        "setup-window.cjs",
-        "drop-router.cjs",
-        "fleet-distro.cjs",
-        "phone-panel-page.js",
-        "encasing-shell.cjs",
-        "aither-beadspace.html",
-        "encasing-shell-launcher.html",
-        "main.cjs",
-    ):
-        p = DESK_ELEC / rel
-        if p.is_file():
+            if ".test." in p.name or p.name.startswith("test_"):
+                continue
+            if p.suffix.lower() in binary_exts:
+                continue
             targets.append(p)
 
     violations = []
@@ -68,7 +80,8 @@ def test_production_trees_free_of_owner_ips_macs_hosts_and_drive_paths():
             ("owner_ip", OWNER_IP_RE),
             ("owner_mac", OWNER_MAC_RE),
             ("owner_host", OWNER_HOST_RE),
-            ("hardcoded_ui_path", HARDCODED_UI_PATH_RE),
+            ("owner_user_or_tenant", OWNER_USER_TENANT_RE),
+            ("hardcoded_path", HARDCODED_PATH_RE),
         ):
             m = rx.search(text)
             if m:

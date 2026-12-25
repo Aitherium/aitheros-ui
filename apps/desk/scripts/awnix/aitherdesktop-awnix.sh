@@ -15,7 +15,7 @@
 # Exit 0 ok · 1 failed · 2 could not judge (no python3.11 / no source / no display).
 set -eu
 D="${AITHERDESKTOP_DIR:-/opt/aitheros/aitherdesktop}"
-SRC="${AITHERDESKTOP_SRC:-/mnt/c/AitherOS-Fresh/AitherOS/apps/AitherDesktop}"
+SRC="${AITHERDESKTOP_SRC:-${AITHEROS_ROOT:+$AITHEROS_ROOT/AitherOS/apps/AitherDesktop}}"
 PY="$D/venv/bin/python"
 dead() { printf 'aitherdesktop-awnix: CANNOT JUDGE - %s\n' "$*" >&2; exit 2; }
 

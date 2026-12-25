@@ -246,8 +246,8 @@ QUICK_CONTROLS: List[Dict[str, str]] = [
     {"id": "ctrl-remote-remmina", "title": "Remmina — Remote Desktop Client (RDP / VNC / SSH)", "subtitle": "Launch Remmina for standard RDP, VNC, SPICE & SSH connections (remmina, rdp, vnc, ssh, remote desktop, screen share)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-remote rdp"},
     {"id": "ctrl-awcast-webui", "title": "awcast / Sunshine — Host Console & Web UI (:47990)", "subtitle": "Open Sunshine / awcast host Web UI and manage remote desktop apps & pairing (awcast, awbeam, share, sunshine, webui)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-remote connect --webui"},
     {"id": "ctrl-remote-pair", "title": "awbeam / Moonlight — Pair Sunshine Host", "subtitle": "Pair Moonlight / awbeam with a Sunshine host over AitherMesh and open its PIN page (awbeam, awcast, sunshine, moonlight, pair, pin)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-remote pair"},
-    {"id": "ctrl-live-support", "title": "GargBot / AitherOS — Request 15-Min Live Support Assist", "subtitle": "Request a 15-minute live remote support session (view-only by default, HUD countdown) (support, assist, help, gargbot, live support, 15m, remote, screen share)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-remote assist-request --ttl 15m"},
-    {"id": "ctrl-end-support", "title": "End Active Live Support Session", "subtitle": "Immediately revoke and end the active GargBot / AitherOS Live Support Assist session (end support, stop support, revoke, assist-end, live support, gargbot)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-remote assist-end"},
+    {"id": "ctrl-live-support", "title": "AitherOS — Request 15-Min Live Support Assist", "subtitle": "Request a 15-minute live remote support session (view-only by default, HUD countdown) (support, assist, help, live support, 15m, remote, screen share)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-remote assist-request --ttl 15m"},
+    {"id": "ctrl-end-support", "title": "End Active Live Support Session", "subtitle": "Immediately revoke and end the active AitherOS Live Support Assist session (end support, stop support, revoke, assist-end, live support)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-remote assist-end"},
 ]
 
 
@@ -1345,7 +1345,7 @@ _CUSTOMER_HIDDEN_IDS = frozenset({
 
 
 def is_customer_tenant(home: Optional[Path] = None) -> bool:
-    """True when this host is configured for a non-platform customer tenant (e.g. tnt_garg / GargBot)."""
+    """True when this host is configured for a non-platform customer tenant (custom tenant workspace)."""
     h = home or Path.home()
     for rel, brand_keys, tenant_keys in (
         (".config/awnix/desktop.json", ("brand",), ("tenant", "tenant_id")),
@@ -1359,8 +1359,6 @@ def is_customer_tenant(home: Optional[Path] = None) -> bool:
             data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
             if not isinstance(data, dict):
                 continue
-            if str(data.get("theme") or "").strip().lower() == "gargbot":
-                return True
             for tk in tenant_keys:
                 tv = str(data.get(tk) or "").strip().lower()
                 if tv and tv not in _PLATFORM_TENANTS:
@@ -2122,7 +2120,7 @@ def ask_local_model(prompt: str) -> str:
 
 
 def read_theme_palette(home: Optional[Path] = None) -> Dict[str, str]:
-    """Return active Aitherium / UprizeOS / GargBot Engineering Dark Glass tokens from darkglass-live.json."""
+    """Return active Aitherium / UprizeOS / Custom Tenant Engineering Dark Glass tokens from darkglass-live.json."""
     h = home or Path.home()
     pal = dict(OBSIDIAN)
     pal["accent"] = "#00E5FF"

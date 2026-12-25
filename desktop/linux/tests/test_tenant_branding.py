@@ -23,31 +23,32 @@ def _load(name: str, path: Path):
 
 def test_gargbot_canonical_palette_and_brand_artifacts():
     mod = _load("aither_desktop_brand_test", DESKTOP_BIN)
-    garg = mod.PRESETS["gargbot"]
-    assert garg["accent"] == "#f4b740"
-    assert garg["accent_alt"] == "#3b82f6"
-    assert garg["bg_deep"] == "#0d1117"
+    gold = mod.PRESETS["obsidian-gold"]
+    assert gold["accent"] == "#f4b740"
+    assert gold["accent_alt"] == "#3b82f6"
+    assert gold["bg_deep"] == "#0d1117"
 
-    with tempfile.TemporaryDirectory(prefix="awnix-garg-brand-") as td:
+    with tempfile.TemporaryDirectory(prefix="awnix-tenant-brand-") as td:
         home = Path(td)
-        brand_dir = home / ".local/share/awnix/brand/garg"
+        brand_dir = home / ".local/share/awnix/brand/acme"
         brand_dir.mkdir(parents=True)
         wp_src = brand_dir / "wallpaper.png"
-        wp_src.write_bytes(b"\x89PNG\r\n\x1a\nGARGBOT_WALLPAPER_BYTES")
-        (brand_dir / "garg-logo.svg").write_text("<svg></svg>", encoding="utf-8")
+        wp_src.write_bytes(b"\x89PNG\r\n\x1a\nTENANT_WALLPAPER_BYTES")
+        (brand_dir / "logo.svg").write_text("<svg></svg>", encoding="utf-8")
 
         cfg = {
             "schema": 1,
-            "brand": "GargBot",
-            "tenant": "tnt_garg",
-            "theme": "gargbot",
+            "brand": "AcmeBot",
+            "tenant": "tnt_acme",
+            "theme": "obsidian-gold",
+            "accent": "#f4b740",
             "top_bar_mode": "single",
         }
         binfo = mod.resolve_brand_info(cfg, home=home)
         assert binfo["is_branded"] is True
-        assert binfo["brand"] == "GargBot"
-        assert binfo["slug"] == "garg"
-        assert binfo["portal_url"] == "https://garg.aitherium.com"
+        assert binfo["brand"] == "AcmeBot"
+        assert binfo["slug"] == "acme"
+        assert binfo["portal_url"] == "https://acme.aitherium.com"
         assert binfo["wallpaper_path"] == str(wp_src)
 
         tdir = home / ".config/awnix/theme"
@@ -55,7 +56,7 @@ def test_gargbot_canonical_palette_and_brand_artifacts():
         theme = mod.resolve_theme_dict(cfg)
         mod.apply_theme(theme, sync_live_file=True, reload_waybar=False, theme_dir=tdir, brand_info=binfo, home=home)
 
-        assert (tdir / "current").read_text(encoding="utf-8").strip() == "gargbot"
+        assert (tdir / "current").read_text(encoding="utf-8").strip() == "obsidian-gold"
         assert (tdir / "wallpaper.png").read_bytes() == wp_src.read_bytes()
         swaylock = (tdir / "swaylock.conf").read_text(encoding="utf-8")
         assert "ring-color=f4b740" in swaylock
@@ -66,17 +67,17 @@ def test_gargbot_canonical_palette_and_brand_artifacts():
         wb_css = (tdir / "waybar.css").read_text(encoding="utf-8")
         assert "#f4b740" in wb_css
         dg_aither = json.loads((home / ".aither/darkglass-theme.json").read_text(encoding="utf-8"))
-        assert dg_aither["preset"] == "gargbot"
+        assert dg_aither["preset"] == "obsidian-gold"
         assert dg_aither["accent_primary"] == "#f4b740"
         dg_desk = json.loads((home / ".config/Desk/theme.json").read_text(encoding="utf-8"))
-        assert dg_desk["preset"] == "gargbot"
+        assert dg_desk["preset"] == "obsidian-gold"
 
-        # Waybar config branding replaces Fedora icon with GargBot badge
+        # Waybar config branding replaces Fedora icon with custom tenant badge
         dst = mod.sync_waybar_config("single", waybar_dir=wdir, src_dir=ROOT, brand_info=binfo)
         assert dst is not None
         wb_cfg = json.loads(dst.read_text(encoding="utf-8"))
-        assert wb_cfg["custom/menu"]["format"] == "◈ GargBot"
-        assert "GargBot Launcher" in wb_cfg["custom/menu"]["tooltip-format"]
+        assert wb_cfg["custom/menu"]["format"] == "◈ AcmeBot"
+        assert "AcmeBot Launcher" in wb_cfg["custom/menu"]["tooltip-format"]
         assert "AitherStrata" not in wb_cfg["custom/files"]["tooltip-format"]
 
         # Unbranded default stays AitherOS untouched
@@ -101,15 +102,22 @@ def test_shell_mode_brand_profile_and_css_override():
         assert prof0["name"] == "Aither"
         assert mod.render_brand_css_override(prof0) == b""
 
-        # GargBot branded
-        cfg_p.write_text(json.dumps({"brand": "GargBot", "tenant": "tnt_garg", "theme": "gargbot"}), encoding="utf-8")
+        # Custom tenant branded
+        cfg_p.write_text(
+            json.dumps({"brand": "AcmeBot", "brand_subtitle": "Acme Consulting", "tenant": "tnt_acme", "theme": "obsidian-gold", "accent": "#F4B740"}),
+            encoding="utf-8",
+        )
+        brand_dir_acme = home / ".local/share/awnix/brand/acme"
+        brand_dir_acme.mkdir(parents=True)
+        logo_acme = brand_dir_acme / "logo-card.png"
+        logo_acme.write_bytes(b"\x89PNG\r\n\x1a\nLOGO")
         prof1 = mod.load_brand_profile(cfg_path=cfg_p, home=home)
         assert prof1["is_branded"] is True
-        assert prof1["name"] == "GargBot"
-        assert prof1["subtitle"] == "Garg Consulting"
+        assert prof1["name"] == "AcmeBot"
+        assert prof1["subtitle"] == "Acme Consulting"
         assert prof1["accent"] == "#F4B740"
-        assert prof1["portal_url"] == "https://garg.aitherium.com"
-        assert prof1["avatar_path"] == str(logo)
+        assert prof1["portal_url"] == "https://acme.aitherium.com"
+        assert prof1["avatar_path"] == str(logo_acme)
         css = mod.render_brand_css_override(prof1).decode("utf-8")
         assert "#F4B740" in css
         assert "#0D1117" in css
@@ -253,29 +261,33 @@ def test_topbar_aitherium_workspace_pill_unified_schema_and_popup_clamping():
 
         # 2. Switching workspace via aither-desktop writes unified workspace.json (w/ oidc_issuer,
         #    NO layout_mode), mirrors active-workspace.json + desk-tenant.json, and preserves Zen mode!
-        ws_garg = desktop_mod.save_workspace_record("GargBot", home=home, cfg_path=cfg_p)
-        assert ws_garg["slug"] == "garg"
-        assert ws_garg["oidc_issuer"] == "https://idp.aitherium.com"
+        ws_custom = desktop_mod.save_workspace_record(
+            {"slug": "acme", "name": "AcmeBot", "brand": "AcmeBot", "tenant_id": "tnt_acme", "accent": "#f4b740", "theme": "obsidian-gold"},
+            home=home,
+            cfg_path=cfg_p,
+        )
+        assert ws_custom["slug"] == "acme"
+        assert ws_custom["oidc_issuer"] == "https://idp.aitherium.com"
         ws_disk = json.loads((home / ".aither/workspace.json").read_text(encoding="utf-8"))
         assert ws_disk["oidc_issuer"] == "https://idp.aitherium.com"
         assert "layout_mode" not in ws_disk
         aw_disk = json.loads((home / ".aither/active-workspace.json").read_text(encoding="utf-8"))
-        assert aw_disk["slug"] == "garg"
+        assert aw_disk["slug"] == "acme"
         assert aw_disk["oidc_issuer"] == "https://idp.aitherium.com"
         dt_disk = json.loads((home / ".aither/desk-tenant.json").read_text(encoding="utf-8"))
-        assert dt_disk["tenant_id"] == "tnt_garg"
+        assert dt_disk["tenant_id"] == "tnt_acme"
         cfg_after = json.loads(cfg_p.read_text(encoding="utf-8"))
         assert cfg_after["layout_mode"] == "zen"
         assert cfg_after["top_bar_mode"] == "single"
-        assert cfg_after["brand"] == "GargBot"
+        assert cfg_after["brand"] == "AcmeBot"
 
-        pill_garg = shell_mod.workspace_pill_payload(cfg_path=cfg_p, home=home)
-        assert pill_garg["text"] == "✦ GargBot ▾"
-        assert pill_garg["class"] == "garg"
+        pill_custom = shell_mod.workspace_pill_payload(cfg_path=cfg_p, home=home)
+        assert pill_custom["text"] == "✦ AcmeBot ▾"
+        assert pill_custom["class"] == "branded"
 
         # 3. Mission Control server reads the same unified workspace + oidc_issuer and mirrors back to Aitherium
         mc_ws = mc_mod._load_workspace_record(home=home, cfg_path=cfg_p)
-        assert mc_ws["tenant_id"] == "tnt_garg"
+        assert mc_ws["tenant_id"] == "tnt_acme"
         assert mc_ws["oidc_issuer"] == "https://idp.aitherium.com"
         mc_back = mc_mod._save_workspace_record("Aitherium", home=home, cfg_path=cfg_p)
         assert mc_back["slug"] == "aitherium"
@@ -336,15 +348,19 @@ def test_workspace_switch_resets_full_theme_dict_and_handles_negative_monitor_of
             "theme": {"preset": "aitherium-obsidian", **desktop_mod.PRESETS["aitherium-obsidian"]},
         }), encoding="utf-8")
 
-        # Switching to GargBot via shell_mod must NOT leave stale aitherium-obsidian bg_deep/accent_alt keys
-        shell_mod.save_workspace_record("GargBot", home=home, cfg_path=cfg_p)
-        cfg_garg = desktop_mod.load_config(cfg_p)
-        th_garg = desktop_mod.resolve_theme_dict(cfg_garg)
-        assert th_garg["preset"] == "gargbot"
-        assert th_garg["bg_deep"] == desktop_mod.PRESETS["gargbot"]["bg_deep"]
-        assert th_garg["bg_surface"] == desktop_mod.PRESETS["gargbot"]["bg_surface"]
-        assert th_garg["accent"] == "#f4b740"
-        assert th_garg["accent_alt"] == desktop_mod.PRESETS["gargbot"]["accent_alt"]
+        # Switching to custom tenant via shell_mod must NOT leave stale aitherium-obsidian bg_deep/accent_alt keys
+        shell_mod.save_workspace_record(
+            {"slug": "acme", "name": "AcmeBot", "brand": "AcmeBot", "theme": "obsidian-gold", "accent": "#f4b740"},
+            home=home,
+            cfg_path=cfg_p,
+        )
+        cfg_custom = desktop_mod.load_config(cfg_p)
+        th_custom = desktop_mod.resolve_theme_dict(cfg_custom)
+        assert th_custom["preset"] == "obsidian-gold"
+        assert th_custom["bg_deep"] == desktop_mod.PRESETS["obsidian-gold"]["bg_deep"]
+        assert th_custom["bg_surface"] == desktop_mod.PRESETS["obsidian-gold"]["bg_surface"]
+        assert th_custom["accent"] == "#f4b740"
+        assert th_custom["accent_alt"] == desktop_mod.PRESETS["obsidian-gold"]["accent_alt"]
 
         # Switching back to Aitherium via mc_mod must cleanly restore aitherium-obsidian palette
         mc_mod._save_workspace_record("Aitherium", home=home, cfg_path=cfg_p)
@@ -407,14 +423,14 @@ def test_rolodex_registers_obsidian_company_brain_and_gargtracker():
 
 
 def test_gargbot_topbar_mode_switch_and_slate_gold_tokens():
-    """Selecting GargBot in top-bar switcher triggers gargbot.show and applies Garg Slate+Gold (#E8B84B)."""
+    """Selecting custom tenant in top-bar switcher triggers tenant.show and applies Obsidian Gold (#E8B84B)."""
     win_dir = ROOT.parent / "windows"
     topbar = (win_dir / "encasing-shell-topbar.html").read_text(encoding="utf-8")
-    garg_shell = (win_dir / "gargbot-shell.html").read_text(encoding="utf-8")
+    tenant_shell = (win_dir / "tenant-shell.html").read_text(encoding="utf-8")
 
     assert "#E8B84B" in topbar
-    assert "garg-mode" in topbar
-    assert 'api.run?.("gargbot.show")' in topbar
-    assert "#E8B84B" in garg_shell
-    assert "http://127.0.0.1:8792/" in garg_shell
-    assert "app.obsidian" in garg_shell
+    assert "tenant-mode" in topbar
+    assert 'api.run?.("tenant.show")' in topbar
+    assert "#E8B84B" in tenant_shell
+    assert "aw.settings.sync" in tenant_shell
+    assert "aw.recover.list" in tenant_shell

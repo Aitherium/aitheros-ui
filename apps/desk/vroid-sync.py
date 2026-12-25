@@ -53,15 +53,18 @@ def ensure_app_credentials(fetch=None) -> list:
         return []
     unwrap = None
     if fetch is None:
-        for tools in _TOOL_DIRS:
-            if (tools / "aither_secret.py").is_file():
-                sys.path.insert(0, str(tools))
+        tool_path = (os.environ.get("AITHER_SECRET_TOOL") or "").strip()
+        if tool_path and Path(tool_path).is_file():
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("_aither_vault_tool", tool_path)
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
                 try:
-                    import aither_secret  # type: ignore[import-not-found]
-                except ImportError:
-                    continue
-                fetch, unwrap = aither_secret.fetch, aither_secret.unwrap
-                break
+                    spec.loader.exec_module(mod)
+                    fetch = getattr(mod, "fetch", None)
+                    unwrap = getattr(mod, "unwrap", None)
+                except Exception:
+                    fetch = None
         if fetch is None:
             return []
     filled = []

@@ -437,7 +437,7 @@ function startCompanionWatch() {
   if (typeof companionTimer.unref === "function") companionTimer.unref();
 }
 
-// ── Session (why the shell shows "sign in" instead of david@) ─────────────────────
+// ── Session (why the shell shows "sign in" instead of user@) ─────────────────────
 // This window is its OWN browser profile (the persist: partition) — the login living in
 // the owner's normal Chrome never reaches it. desk-session.cjs decides what the
 // partition's aither_auth_token should be: the cookie it holds if Identity still
@@ -603,9 +603,9 @@ const PORTAL_TOKEN_FILE = path.join(os.tmpdir(), "desk-portal-token");
 // file via its /mnt/c spelling; main reads and deletes it by the Windows path.
 const PORTAL_TOKEN_FILE_DISTRO =
   "/mnt/c/" + PORTAL_TOKEN_FILE.replace(/\\/g, "/").replace(/^[A-Za-z]:\//, "");
-const VAULT_READER = "C:\\AitherOS-Fresh\\AitherOS\\dev\\tools\\aither_secret.py";
+const VAULT_READER = (process.env.AITHER_SECRET_TOOL || "").trim();
 async function readVaultPortalToken() {
-  if (!fs.existsSync(VAULT_READER)) return "";
+  if (!VAULT_READER || !fs.existsSync(VAULT_READER)) return "";
   // Cap the reader wait: opening a window must never stall on a slow/hung vault.
   await new Promise((resolve) => {
     const { spawn } = require("node:child_process");

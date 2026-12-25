@@ -1297,7 +1297,7 @@ def _load_gtk4():
 
 
 def _resolve_capture_darkglass(home: Optional[Path] = None) -> Dict[str, Any]:
-    """Resolve live DarkGlass theme tokens (Hearth amber / AitherOS cyan / UprizeOS emerald / GargBot gold)."""
+    """Resolve live DarkGlass theme tokens (Hearth amber / AitherOS cyan / UprizeOS emerald / custom tenant)."""
     h_dir = home or Path.home()
     ui_shell = "aitheros"
     try:
@@ -1356,13 +1356,6 @@ def _resolve_capture_darkglass(home: Optional[Path] = None) -> Dict[str, Any]:
             if p.is_file():
                 d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
                 if isinstance(d, dict):
-                    blob = f"{d.get('slug','')} {d.get('tenant_id','')} {d.get('name','')} {d.get('brand','')}".lower()
-                    if "garg" in blob:
-                        is_garg = True
-                        acc = "#F4B740"
-                        kicker_brand = "GARGBOT"
-                        kicker_glyph = "◈"
-                        break
                     if ui_shell == "aitheros":
                         raw_a = str(d.get("accent") or "").strip()
                         if raw_a.startswith("#") and len(raw_a) == 7:
@@ -2289,7 +2282,14 @@ def run_self_test() -> int:
                 raise urllib.error.URLError("offline")
             return _Resp(200, {"response": "Fallback vision answer ok"})
 
-        vis = ask_aither_vision(cropped, opener=fake_open)
+        vis = ask_aither_vision(
+            cropped,
+            endpoints=(
+                ("http://198.51.100.11:8124/v1/chat/completions", "vision-1"),
+                ("http://198.51.100.12:8098/v1/chat/completions", "vision-2"),
+            ),
+            opener=fake_open,
+        )
         assert vis["ok"] and vis["backend"] == LOCAL_AGENT_URL
         assert len(seen_urls) == 3
 

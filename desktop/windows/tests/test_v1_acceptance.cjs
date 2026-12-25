@@ -209,11 +209,11 @@ function createMockAppBar() {
 
 // ── R1: Zen Mode, Tray Entry, #layoutBtn, Clamping & "Aither" Click Targets ───
 
-test("R1: Windows/Electron topbar consolidates Mode & Workspace pill, hotbar exposes Aither->app.cmdctr, and gargbot-shell clamps compact height", () => {
+test("R1: Windows/Electron topbar consolidates Mode & Workspace pill, hotbar exposes Aither->app.cmdctr, and tenant-shell clamps compact height", () => {
   const topHtml = fs.readFileSync(path.join(WIN_DIR, "encasing-shell-topbar.html"), "utf8");
   const wsMenuHtml = fs.readFileSync(path.join(WIN_DIR, "encasing-shell-workspace-menu.html"), "utf8");
   const hotbarHtml = fs.readFileSync(path.join(WIN_DIR, "encasing-shell-hotbar.html"), "utf8");
-  const gargHtml = fs.readFileSync(path.join(WIN_DIR, "gargbot-shell.html"), "utf8");
+  const tenantHtml = fs.readFileSync(path.join(WIN_DIR, "tenant-shell.html"), "utf8");
 
   assert.match(topHtml, /id="workspacePill"/, "topbar must expose consolidated #workspacePill at slot 0");
   assert.match(topHtml, /updateConsolidatedPill/, "topbar must update consolidated pill across Zen/HomeOS/AitherOS/UprizeOS modes");
@@ -221,7 +221,7 @@ test("R1: Windows/Electron topbar consolidates Mode & Workspace pill, hotbar exp
   assert.match(wsMenuHtml, /api\.setLayout\?\.\("zen"\)/, "workspace-menu popover must dispatch Zen layout action");
   assert.match(hotbarHtml, /lb:\s*"Aither",\s*cmd:\s*"app\.cmdctr"/, "hotbar SPIRITS F1 Aither slot must target app.cmdctr");
   assert.match(hotbarHtml, /api\.run\?\.\(it\.cmd\)/, "hotbar slot click handler must dispatch it.cmd via api.run");
-  assert.match(gargHtml, /overflow-y:\s*auto/i, "gargbot-shell.html must remain scrollable on compact heights");
+  assert.match(tenantHtml, /overflow-y:\s*auto/i, "tenant-shell.html must remain scrollable on compact heights");
 });
 
 test("R1: Electron main.cjs exposes Zen Mode tray entry on Windows and preload exposes layoutMode/zen", { skip: !hasDeskElectron() }, () => {
@@ -289,17 +289,17 @@ test("R1: createEncasingShell Zen Mode unregisters AppBars, clamps openGargbot/o
     const persisted = JSON.parse(fs.readFileSync(statePath, "utf8"));
     assert.equal(persisted.layout_mode, "zen");
 
-    // Verify openGargbot & openNativeAppWindow clamp inside compact 560px workArea (with 30px topbar reserved)
-    shellInst.openGargbot();
-    const gargWin = createdWindows.find((w) => w.opts.title === "GargBot");
-    assert.ok(gargWin, "openGargbot() must create GargBot BrowserWindow");
-    assert.ok(gargWin.opts.y >= 30, `GargBot y=${gargWin.opts.y} overlapped slim topbar`);
+    // Verify openTenantShell & openNativeAppWindow clamp inside compact 560px workArea (with 30px topbar reserved)
+    shellInst.openTenantShell();
+    const tenantWin = createdWindows.find((w) => w.opts.title === "Aither Workspace");
+    assert.ok(tenantWin, "openTenantShell() must create Aither Workspace BrowserWindow");
+    assert.ok(tenantWin.opts.y >= 30, `Tenant window y=${tenantWin.opts.y} overlapped slim topbar`);
     assert.ok(
-      gargWin.opts.y + gargWin.opts.height <= 560 - 12,
-      `GargBot (${gargWin.opts.y} + ${gargWin.opts.height}) clipped off bottom of 560px workArea`,
+      tenantWin.opts.y + tenantWin.opts.height <= 560 - 12,
+      `Tenant window (${tenantWin.opts.y} + ${tenantWin.opts.height}) clipped off bottom of 560px workArea`,
     );
 
-    const appWin = shellInst.openNativeAppWindow("https://garg.aitherium.com", null, {
+    const appWin = shellInst.openNativeAppWindow("https://acme.aitherium.com", null, {
       title: "CompactApp",
       key: "compact-app",
       height: 900,
@@ -350,34 +350,36 @@ test("R2: Unified ~/.aither/workspace.json schema (with oidc_issuer), bidirectio
       "utf8",
     );
 
-    const saved = saveActiveWorkspace("Garg", {
+    const saved = saveActiveWorkspace("Acme", {
       homeDir: tmpHome,
       overrides: {
-        api_base_url: "https://garg-api.aitherium.com",
-        oidc_issuer: "https://idp.garg.aitherium.com",
+        brand: "AcmeBot",
+        accent: "#F4B740",
+        api_base_url: "https://acme-api.aitherium.com",
+        oidc_issuer: "https://idp.acme.aitherium.com",
       },
     });
-    assert.equal(saved.active, "Garg");
-    assert.equal(saved.activeBrand, "GargBot");
+    assert.equal(saved.active, "Acme");
+    assert.equal(saved.activeBrand, "AcmeBot");
 
     const wsPath = path.join(tmpHome, ".aither", "workspace.json");
     assert.ok(fs.existsSync(wsPath), "saveActiveWorkspace must write unified ~/.aither/workspace.json");
     const ws = JSON.parse(fs.readFileSync(wsPath, "utf8"));
-    assert.equal(ws.portal_url, "https://garg.aitherium.com");
-    assert.equal(ws.api_base_url, "https://garg-api.aitherium.com");
-    assert.equal(ws.oidc_issuer, "https://idp.garg.aitherium.com");
-    assert.equal(ws.brand, "GargBot");
+    assert.equal(ws.portal_url, "https://acme.aitherium.com");
+    assert.equal(ws.api_base_url, "https://acme-api.aitherium.com");
+    assert.equal(ws.oidc_issuer, "https://idp.acme.aitherium.com");
+    assert.equal(ws.brand, "AcmeBot");
     assert.equal(String(ws.accent).toUpperCase(), "#F4B740");
     assert.equal("layout_mode" in ws, false, "workspace.json must NOT contain layout_mode");
 
     // Bidirectional mirrors preserved
     const activeWs = JSON.parse(fs.readFileSync(path.join(tmpHome, ".aither", "active-workspace.json"), "utf8"));
-    assert.equal(activeWs.name, "Garg");
-    assert.equal(activeWs.brand, "GargBot");
-    assert.equal(activeWs.oidc_issuer, "https://idp.garg.aitherium.com");
+    assert.equal(activeWs.name, "Acme");
+    assert.equal(activeWs.brand, "AcmeBot");
+    assert.equal(activeWs.oidc_issuer, "https://idp.acme.aitherium.com");
     const deskTenant = JSON.parse(fs.readFileSync(path.join(tmpHome, ".aither", "desk-tenant.json"), "utf8"));
-    assert.equal(deskTenant.tenant_id, "tnt_garg");
-    assert.equal(deskTenant.oidc_issuer, "https://idp.garg.aitherium.com");
+    assert.equal(deskTenant.tenant_id, "tnt_acme");
+    assert.equal(deskTenant.oidc_issuer, "https://idp.acme.aitherium.com");
     const linuxDesktop = JSON.parse(fs.readFileSync(path.join(tmpHome, ".config", "awnix", "desktop.json"), "utf8"));
     assert.equal(linuxDesktop.layout_mode, "zen", "Workspace switch must not clobber device-local layout_mode");
     assert.equal(linuxDesktop.top_bar_mode, "single");
@@ -386,8 +388,8 @@ test("R2: Unified ~/.aither/workspace.json schema (with oidc_issuer), bidirectio
     fs.writeFileSync(path.join(tmpHome, ".aither", "active-workspace.json"), JSON.stringify({ name: "Eusyra" }), "utf8");
     const loaded = loadAitherWorkspaces({ homeDir: tmpHome });
     assert.equal(loaded.ok, true);
-    assert.equal(loaded.active, "Garg");
-    assert.equal(loaded.workspace.oidc_issuer, "https://idp.garg.aitherium.com");
+    assert.equal(loaded.active, "Acme");
+    assert.equal(loaded.workspace.oidc_issuer, "https://idp.acme.aitherium.com");
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
@@ -402,7 +404,7 @@ test("R3: Windows Mission Control and Right Rail surfaces expose 4-domain Androi
   for (const domain of ["Fleet", "Fairies", "Local AI", "System"]) {
     assert.ok(mcHtml.includes(domain), `encasing-shell-mission-control.html missing Android domain ${domain}`);
   }
-  for (const node of ["auto", "dgx-spark", "pc", "awnix0", "optiplex", "phone"]) {
+  for (const node of ["auto", "server", "pc", "laptop", "workstation", "phone"]) {
     assert.ok(mcHtml.includes(node), `encasing-shell-mission-control.html missing Mesh target ${node}`);
   }
   assert.ok(mcHtml.includes("mesh.target"), "Mission Control must wire mesh.target action");
@@ -437,11 +439,11 @@ test("R3: Electron mcExec persists mesh.target, worker.set, pair.code, hearth.co
     assert.ok(mcSnapshot, "aither-shell:mc-snapshot IPC handler must be registered");
 
     // 1. mesh.target persists to ~/.aither/mesh-target.json
-    const meshRes = await mcExec(null, "mesh.target dgx-spark");
+    const meshRes = await mcExec(null, "mesh.target server");
     assert.equal(meshRes.ok, true);
-    assert.equal(meshRes.meshTarget.target, "dgx-spark");
+    assert.equal(meshRes.meshTarget.target, "server");
     const meshOnDisk = JSON.parse(fs.readFileSync(path.join(tmpDir, ".aither", "mesh-target.json"), "utf8"));
-    assert.equal(meshOnDisk.target, "dgx-spark");
+    assert.equal(meshOnDisk.target, "server");
 
     // 2. worker.set persists to ~/.aither/worker-lending.json
     const workerRes = await mcExec(null, 'worker.set {"worker_on":true,"kv_lending":true,"parallel":3,"only_wifi":true}');
@@ -463,7 +465,7 @@ test("R3: Electron mcExec persists mesh.target, worker.set, pair.code, hearth.co
 
     // 4. mcSnapshot reflects persisted Android MDM state
     const snap = await mcSnapshot();
-    assert.equal(snap.meshTarget.target, "dgx-spark");
+    assert.equal(snap.meshTarget.target, "server");
     assert.equal(snap.workerLending.worker_on, true);
     assert.equal(snap.workerLending.parallel, 3);
     assert.equal(snap.hearthConsent.calendar_read_only, true);

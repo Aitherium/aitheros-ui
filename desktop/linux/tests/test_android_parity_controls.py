@@ -101,7 +101,6 @@ def test_mesh_target_worker_lending_and_hearth_consent_persistence():
             ("aither", "#00E5FF"),
             ("hearth", "#FF8950"),
             ("violet", "#907AE9"),
-            ("gargbot", "#F4B740"),
         ):
             pal_res = mod.apply_wear_palette(pal_id, home=home)
             assert pal_res["ok"] is True

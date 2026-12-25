@@ -165,8 +165,8 @@ def _read_active_brand_skin(home: Optional[Path] = None) -> Dict[str, str]:
                     brand, accent, glyph, skin = "Hearth", "#F4A261", "✿", "hearth"
                 elif ui_s == "uprizeos" or kb.lower() == "uprizeos":
                     brand, accent, glyph, skin = "UprizeOS", "#10B981", "▲", "uprizeos"
-                elif ui_s == "gargbot" or kb.lower() == "gargbot":
-                    brand, accent, glyph, skin = "GargBot", "#F4B740", "◈", "gargbot"
+                elif kb and kb.lower() not in ("aitherium", "aither", "aitheros"):
+                    brand, accent, glyph, skin = kb.title(), "#F4B740", "◈", ui_s or "tenant"
                 raw_a = str(d.get("accent") or "").strip()
                 if raw_a.startswith("#") and len(raw_a) == 7:
                     accent = raw_a.upper()
@@ -580,7 +580,7 @@ def build_window_spec(
     poster: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
     timeout: float = 35.0,
 ) -> Dict[str, Any]:
-    """Synthesize a complete native Dynamic AI Window specification dict inheriting active OS skin (AitherOS/UprizeOS/GargBot)."""
+    """Synthesize a complete native Dynamic AI Window specification dict inheriting active OS skin (AitherOS/UprizeOS/custom tenant)."""
     wid = f"a2ui-{uuid.uuid4().hex[:8]}"
     now = time.time()
     skin = _read_active_brand_skin(home=home)

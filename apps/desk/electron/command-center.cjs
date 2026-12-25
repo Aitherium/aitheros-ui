@@ -422,7 +422,7 @@ function createCommandCenter({
   fsImpl = fs,
   env = process.env,
   now = () => Date.now(),
-  repoRoot = env.AITHER_REPO_ROOT || "C:\\AitherOS-Fresh",
+  repoRoot = env.AITHER_REPO_ROOT || env.AITHEROS_ROOT || os.homedir(),
   home = os.homedir(),
 } = {}) {
   /** ref -> record, across every source, for act()/graph(). */

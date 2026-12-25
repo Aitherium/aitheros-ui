@@ -7,7 +7,7 @@
  *   1. the live roster (agent-roster-live.cjs) and the fairy presence rows it feeds the ONE
  *      cluster (orb-window setPresence -- no second cluster, no second renderer);
  *   2. each agent's FORM: "fairy" (a dot in the swarm) or "avatar" (its own VRM body on the
- *      avatar window's stage, or GargBot's 2D goblin), with a smooth grow / shrink;
+ *      avatar window's stage, or the companion 2D goblin), with a smooth grow / shrink;
  *   3. the clean API the real-time voice / lip-sync / Discord-hangout sibling drives:
  *        setAgentForm(agentId, 'fairy' | 'avatar')
  *        speak(agentId, input)          input = text | {text} | {audioBase64} | a stream
@@ -249,7 +249,7 @@ function createSwarmHost({
     return { ok: true, agent: body.id, slotId: body.slotId };
   }
 
-  /** GargBot's web overlay registers its goblin and agents: they join the one roster (deduped by
+  /** The companion web overlay registers its goblin and agents: they join the one roster (deduped by
    *  agent identity), so the overlay and the desk never draw two clusters. */
   async function registerOverlay(source, agents) {
     if (!reader.registerOverlay) return { ok: false, error: "this roster reader takes no overlay rows" };
@@ -415,7 +415,7 @@ function createSwarmHost({
 
   /**
    * Put one agent in a form. Aither is the resident body and goes through the orb's own
-   * door (the fairy click does the same); GargBot's goblin is the 2D body; every other agent
+   * door (the fairy click does the same); the companion goblin is the 2D body; every other agent
    * is a stage slot wearing its own character.
    */
   function setAgentForm(agentId, form) {
@@ -500,7 +500,7 @@ function createSwarmHost({
 
   async function showSwarm(on) {
     await refresh();
-    // ONE cluster (owner rule): while the awdesk swarm is up, the AitherOS / GargBot web overlay
+    // ONE cluster (owner rule): while the awdesk swarm is up, the AitherOS web overlay
     // keeps no companions of its own (orb-window setTenantCompanion hides its [data-companion]).
     if (on !== false && typeof orb.hideTenantCompanion === "function") {
       try { orb.hideTenantCompanion(); } catch { /* the overlay may not be up */ }

@@ -130,7 +130,7 @@ def detect_tenant_brand(desktop_cfg_path: Optional[Path] = None) -> Dict[str, An
     d = _read_json(desktop_cfg_path or DESKTOP_CFG_PATH)
     tenant = str(d.get("tenant") or "").strip().lower()
     brand = str(d.get("brand") or "").strip()
-    is_partner_gold = tenant.startswith("tnt_garg") or brand.lower().startswith("garg")
+    is_partner_gold = bool(tenant and tenant not in ("tnt_aitherium", "aitherium", "aither", "aitheros", "platform", "local"))
     if is_partner_gold:
         display_brand = brand or "Partner Workstation"
         return {

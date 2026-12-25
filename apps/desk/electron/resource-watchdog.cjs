@@ -342,7 +342,7 @@ function startResourceWatchdog({ app, posture, reclaim, notify = () => {}, log =
   }, GPU_SAMPLE_MS);
   if (typeof gpuTimer.unref === "function") gpuTimer.unref();
   // CPU guard: memory was the only thing watched, so a hidden tab could burn 140 % CPU for
-  // 40 minutes while the log said "soft: reclaiming" (awnix0, 2026-12-22).
+  // 40 minutes while the log said "soft: reclaiming" (awnix, 2026-12-22).
   const cpu = createCpuGuard({ sample: () => app.getAppMetrics(), act: cpuReclaim, log });
   const cpuTimer = cpuReclaim ? setInterval(() => {
     try { cpu.tick(); } catch (error) { log(`cpu-guard failed: ${error?.message || error}`); }

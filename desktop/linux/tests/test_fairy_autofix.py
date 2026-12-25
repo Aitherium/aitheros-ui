@@ -273,16 +273,17 @@ def test_synthesize_chatterbox_tries_mesh_before_10004():
 
     def fake_try(url, payload, hdrs, timeout):
         tried.append(url)
-        if url == "http://100.64.0.2:8768":
+        if url == "http://198.51.100.2:8768":
             return b"RIFF\x24\x00\x00\x00WAVEfmt "
         raise OSError("connection refused")
 
-    with mock.patch.object(mod, "_try_cloner_url", side_effect=fake_try), \
+    with mock.patch.object(mod, "MESH_CLONER_URLS", ("https://198.51.100.2:8768", "http://198.51.100.2:8768")), \
+         mock.patch.object(mod, "_try_cloner_url", side_effect=fake_try), \
          mock.patch.object(mod, "_report_cloner_health"):
-        wav = mod._synthesize_chatterbox("Hello David", agent="aither")
+        wav = mod._synthesize_chatterbox("Hello user", agent="aither")
 
     assert wav is not None and wav.startswith(b"RIFF")
-    assert tried == [mod.CLONER_URL, "https://100.64.0.2:8768", "http://100.64.0.2:8768"]
+    assert tried == [mod.CLONER_URL, "https://198.51.100.2:8768", "http://198.51.100.2:8768"]
 
 
 def test_start_of_utterance_wake_and_anti_eavesdrop_gates():

@@ -774,10 +774,12 @@ def load_workspace_record(cfg_path: Optional[Path] = None, home: Optional[Path] 
         }
 
     slug = raw_slug or _slugify_ws(tenant_id or name or brand or "aitherium")
+    t_reg_raw = _read_json_dict(h / ".aither" / "tenants.json")
+    t_reg_map = t_reg_raw.get("tenants") if isinstance(t_reg_raw.get("tenants"), dict) else t_reg_raw
+    t_reg = t_reg_map.get(slug) if isinstance(t_reg_map, dict) and isinstance(t_reg_map.get(slug), dict) else {}
 
-    is_garg = slug == "garg" or "garg" in tenant_id.lower() or brand.lower() in ("garg", "gargbot")
     is_platform = (
-        not is_garg
+        not t_reg
         and slug in ("aitherium", "aither", "aitheros", "platform", "local")
         and (not tenant_id or tenant_id.lower() in ("tnt_aitherium", "platform", "local"))
         and (not brand or brand.lower() in ("aitherium", "aither", "aitheros"))
@@ -787,26 +789,20 @@ def load_workspace_record(cfg_path: Optional[Path] = None, home: Optional[Path] 
         name = "Aitherium"
         slug = "aitherium"
         tenant_id = _pick(ws_doc.get("tenant_id"), cfg_ws_doc.get("tenant_id"), aw_doc.get("tenant_id"), "tnt_aitherium")
-    elif is_garg:
-        slug = "garg"
-        if not tenant_id:
-            tenant_id = "tnt_garg"
-        if not brand or brand.lower() in ("garg", "gargbot", "aitherium", "aither", "aitheros"):
-            brand = "GargBot"
-        if not name or name.lower() in ("garg", "gargbot", "aitherium", "aither", "aitheros"):
-            name = brand
     else:
         if not name:
-            name = brand or slug.replace("-", " ").title() or "Aitherium"
+            name = _pick(t_reg.get("name"), t_reg.get("brand"), brand, slug.replace("-", " ").title(), "Aitherium")
         if not brand:
-            brand = name
+            brand = _pick(t_reg.get("brand"), t_reg.get("name"), name)
+        if not tenant_id:
+            tenant_id = _pick(t_reg.get("tenant_id"), f"tnt_{slug.replace('-', '_')}")
 
-    portal_default = "https://garg.aitherium.com" if is_garg else DEFAULT_PLATFORM_WORKSPACE["portal_url"]
-    api_default = "https://garg-api.aitherium.com" if is_garg else DEFAULT_PLATFORM_WORKSPACE["api_base_url"]
-    oidc_default = DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"]
-    accent_default = "#F4B740" if is_garg else DEFAULT_PLATFORM_WORKSPACE["accent"]
-    theme_default = "gargbot" if is_garg else DEFAULT_PLATFORM_WORKSPACE["theme"]
-    subtitle_default = "Garg Consulting" if is_garg else ("AitherOS" if is_platform else "Workspace")
+    portal_default = _pick(t_reg.get("portal_url"), DEFAULT_PLATFORM_WORKSPACE["portal_url"] if is_platform else f"https://{slug}.aitherium.com")
+    api_default = _pick(t_reg.get("api_base_url"), DEFAULT_PLATFORM_WORKSPACE["api_base_url"])
+    oidc_default = _pick(t_reg.get("oidc_issuer"), DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"])
+    accent_default = _pick(t_reg.get("accent"), DEFAULT_PLATFORM_WORKSPACE["accent"])
+    theme_default = _pick(t_reg.get("theme"), DEFAULT_PLATFORM_WORKSPACE["theme"])
+    subtitle_default = _pick(t_reg.get("brand_subtitle"), "AitherOS" if is_platform else "Workspace")
 
     portal_url = _pick(ws_doc.get("portal_url"), cfg_ws_doc.get("portal_url"), aw_doc.get("portal_url"), dt_portal, d_cfg.get("portal_url"), portal_default)
     api_base_url = _pick(ws_doc.get("api_base_url"), cfg_ws_doc.get("api_base_url"), aw_doc.get("api_base_url"), dt_doc.get("api_base_url"), d_cfg.get("api_base_url"), api_default)
@@ -838,7 +834,7 @@ def load_workspace_record(cfg_path: Optional[Path] = None, home: Optional[Path] 
         "oidc_issuer": oidc_issuer,
         "accent": accent,
         "theme": theme_name,
-        "tier": _pick(ws_doc.get("tier"), cfg_ws_doc.get("tier"), aw_doc.get("tier"), "prime" if is_platform else "workspace"),
+        "tier": _pick(ws_doc.get("tier"), cfg_ws_doc.get("tier"), aw_doc.get("tier"), t_reg.get("tier"), "prime" if is_platform else "workspace"),
         "updated_at": _pick(ws_doc.get("updated_at"), cfg_ws_doc.get("updated_at"), aw_doc.get("updatedAt"), datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
     }
 
@@ -862,8 +858,10 @@ def save_workspace_record(
     raw_slug = str(tdict.get("slug") or "").strip().lower()
     raw_tid = str(tdict.get("tenant_id") or "").strip()
     slug = raw_slug or _slugify_ws(raw_tid or raw_name or "aitherium")
-    is_garg = slug == "garg" or "garg" in raw_tid.lower() or raw_name.lower() in ("garg", "gargbot") or "garg" in raw_name.lower()
-    is_platform = (not is_garg) and slug in ("aitherium", "aither", "aitheros", "platform") and raw_name.lower() in ("aitherium", "aither", "aitheros", "")
+    t_reg_raw = _read_json_dict(h / ".aither" / "tenants.json")
+    t_reg_map = t_reg_raw.get("tenants") if isinstance(t_reg_raw.get("tenants"), dict) else t_reg_raw
+    t_reg = t_reg_map.get(slug) if isinstance(t_reg_map, dict) and isinstance(t_reg_map.get(slug), dict) else {}
+    is_platform = (not t_reg) and slug in ("aitherium", "aither", "aitheros", "platform") and raw_name.lower() in ("aitherium", "aither", "aitheros", "")
 
     if is_platform:
         slug = "aitherium"
@@ -876,29 +874,16 @@ def save_workspace_record(
         accent = _valid_hex_color(tdict.get("accent"), "#00E5FF", upper=True)
         theme_name = str(tdict.get("theme") or "aitherium-obsidian")
         tier = str(tdict.get("tier") or "prime")
-    elif is_garg:
-        slug = "garg"
-        name = raw_name if (raw_name and raw_name.lower() not in ("garg", "aitherium", "aither", "aitheros")) else "GargBot"
-        brand = str(tdict.get("brand") or name or "GargBot")
-        if brand.lower() in ("garg", "aitherium", "aither", "aitheros"):
-            brand = "GargBot"
-        tenant_id = raw_tid or "tnt_garg"
-        subtitle = str(tdict.get("brand_subtitle") or "Garg Consulting")
-        portal_url = str(tdict.get("portal_url") or "https://garg.aitherium.com")
-        api_base_url = str(tdict.get("api_base_url") or "https://garg-api.aitherium.com")
-        accent = _valid_hex_color(tdict.get("accent"), "#F4B740", upper=True)
-        theme_name = str(tdict.get("theme") or "gargbot")
-        tier = str(tdict.get("tier") or "tenant")
     else:
-        name = raw_name or slug.replace("-", " ").title() or "Aitherium"
-        brand = str(tdict.get("brand") or name)
-        tenant_id = raw_tid or f"tnt_{slug.replace('-', '_')}"
-        subtitle = str(tdict.get("brand_subtitle") or "Workspace")
-        portal_url = str(tdict.get("portal_url") or (f"https://{slug}.aitherium.com" if slug else "https://app.aitherium.com"))
-        api_base_url = str(tdict.get("api_base_url") or "https://api.aitherium.com")
-        accent = _valid_hex_color(tdict.get("accent"), "#00E5FF", upper=True)
-        theme_name = str(tdict.get("theme") or "aitherium-obsidian")
-        tier = str(tdict.get("tier") or "workspace")
+        name = raw_name or str(t_reg.get("name") or t_reg.get("brand") or "").strip() or slug.replace("-", " ").title() or "Aitherium"
+        brand = str(tdict.get("brand") or t_reg.get("brand") or name)
+        tenant_id = raw_tid or str(t_reg.get("tenant_id") or "") or f"tnt_{slug.replace('-', '_')}"
+        subtitle = str(tdict.get("brand_subtitle") or t_reg.get("brand_subtitle") or "Workspace")
+        portal_url = str(tdict.get("portal_url") or t_reg.get("portal_url") or (f"https://{slug}.aitherium.com" if slug else "https://app.aitherium.com"))
+        api_base_url = str(tdict.get("api_base_url") or t_reg.get("api_base_url") or "https://api.aitherium.com")
+        accent = _valid_hex_color(tdict.get("accent") or t_reg.get("accent"), "#00E5FF", upper=True)
+        theme_name = str(tdict.get("theme") or t_reg.get("theme") or "aitherium-obsidian")
+        tier = str(tdict.get("tier") or t_reg.get("tier") or "workspace")
 
     oidc_issuer = str(tdict.get("oidc_issuer") or DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"]).strip() or DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"]
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1037,7 +1022,7 @@ def list_available_workspaces(home: Optional[Path] = None, cfg_path: Optional[Pa
         issuer = str(pval.get("oidc_issuer") or (ep if "idp." in ep else DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"])).strip()
         if tslug or (tid and tid != "tnt_aitherium"):
             sl = _slugify_ws(tslug or tid)
-            disp = "GargBot" if sl == "garg" else sl.replace("-", " ").title()
+            disp = sl.replace("-", " ").title()
             _add({
                 "id": sl,
                 "name": disp,
@@ -1046,7 +1031,7 @@ def list_available_workspaces(home: Optional[Path] = None, cfg_path: Optional[Pa
                 "tenant_id": tid or f"tnt_{sl.replace('-', '_')}",
                 "portal_url": f"https://{sl}.aitherium.com",
                 "oidc_issuer": issuer,
-                "accent": "#F4B740" if sl == "garg" else "#00E5FF",
+                "accent": "#00E5FF",
                 "profile": pname,
             })
 
@@ -1415,8 +1400,7 @@ def workspace_pill_payload(cfg_path: Optional[Path] = None, home: Optional[Path]
     oidc_issuer = str(ws.get("oidc_issuer") or DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"]).strip()
     is_platform = slug in ("aitherium", "aither", "aitheros", "platform", "local") and brand.lower() in ("aitherium", "aither", "aitheros", "")
     display = "Aitherium" if is_platform else brand
-    is_garg = slug == "garg" or "garg" in tid.lower() or display.lower() == "gargbot"
-    cls = "garg" if is_garg else ("branded" if not is_platform else "ws")
+    cls = "ws" if is_platform else "branded"
     label = mode_name if is_platform else f"{display}"
     return {
         "text": f"{mode_glyph} {label} ▾",
@@ -1560,10 +1544,6 @@ def load_brand_profile(cfg_path: Optional[Path] = None, home: Optional[Path] = N
     slug = _first(ws_doc.get("slug"), aw_doc.get("slug"))
     if not slug:
         slug = re.sub(r"^tnt_", "", tenant.lower()).strip() if tenant else re.sub(r"[^a-z0-9]+", "-", brand.lower()).strip("-")
-    if not brand and (slug == "garg" or "garg" in tenant.lower()):
-        brand = "GargBot"
-        if not tenant:
-            tenant = "tnt_garg"
     is_branded = bool(brand and brand.lower() not in ("aither", "aitheros", "aitherium"))
     if not is_branded:
         return {
@@ -1582,18 +1562,9 @@ def load_brand_profile(cfg_path: Optional[Path] = None, home: Optional[Path] = N
             "slug": "",
         }
 
-    if slug == "garg" or brand.lower() == "gargbot":
-        if not subtitle:
-            subtitle = "Garg Consulting"
-        if not portal_url:
-            portal_url = "https://garg.aitherium.com"
-        if not accent:
-            accent = "#F4B740"
-        accent_alt = accent_alt or "#3B82F6"
-    else:
-        accent = accent or "#F4B740"
-        accent_alt = accent_alt or "#3B82F6"
-        portal_url = portal_url or "https://aitherium.com"
+    accent = accent or "#F4B740"
+    accent_alt = accent_alt or "#3B82F6"
+    portal_url = portal_url or (f"https://{slug}.aitherium.com" if slug else "https://aitherium.com")
 
     avatar_cands = [
         Path(logo_override).expanduser() if logo_override else None,
@@ -1812,7 +1783,7 @@ scrollbar slider:hover {{ background-color: rgba({r}, {g}, {b}, 0.45); }}
 
 
 def render_brand_css_override(brand: Dict[str, Any]) -> bytes:
-    """Return CSS overrides applying tenant palette (e.g. GargBot Gold/Slate) over SHELL_CSS."""
+    """Return CSS overrides applying custom tenant palette over SHELL_CSS."""
     if not brand or not brand.get("is_branded"):
         return b""
     tokens = _resolve_darkglass_tokens(brand=brand)
@@ -6732,11 +6703,10 @@ def _run_user_hub_popup() -> int:
                 _launch(f"{_lbin('aither-desktop')} apply-brand")
                 subprocess.run(["pkill", "-RTMIN+11", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 slug_l = str(saved.get("slug") or "").strip().lower()
-                brand_l = str(saved.get("brand") or saved.get("name") or "").strip().lower()
-                if slug_l == "garg" or "garg" in brand_l:
-                    garg_html = Path(__file__).resolve().parent.parent / "windows" / "gargbot-shell.html"
-                    if garg_html.is_file():
-                        _launch(f"{_lbin('awnix-open-app')} {shlex.quote(garg_html.as_uri())}")
+                if slug_l and slug_l not in ("aitherium", "aither", "aitheros", "platform", "local"):
+                    tenant_html = Path(__file__).resolve().parent.parent / "windows" / "tenant-shell.html"
+                    if tenant_html.is_file():
+                        _launch(f"{_lbin('awnix-open-app')} {shlex.quote(tenant_html.as_uri())}")
                     elif saved.get("portal_url"):
                         _launch(f"{_lbin('awnix-open-app')} {saved['portal_url']}")
                 elif saved.get("portal_url"):

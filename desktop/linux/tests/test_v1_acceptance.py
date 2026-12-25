@@ -250,8 +250,8 @@ def test_r1_shell_mode_popouts_clamp_to_work_area_and_scroll():
 
 
 def test_r1_gargbot_shell_compact_viewport_scrollable():
-    """gargbot-shell.html must support compact <=600px viewports without clipping bottom controls."""
-    for p in (SURFACES_DIR / "gargbot-shell.html", WINDOWS_DIR / "gargbot-shell.html"):
+    """tenant-shell.html must support compact <=600px viewports without clipping bottom controls."""
+    for p in (SURFACES_DIR / "tenant-shell.html", WINDOWS_DIR / "tenant-shell.html"):
         html = p.read_text(encoding="utf-8")
         assert "overflow-y: auto" in html or "overflow-y:auto" in html, (
             f"{p} must allow vertical scrolling on compact viewports"
@@ -487,7 +487,7 @@ def test_r3_control_center_android_4domain_mesh_pair_lending_child_hearth(tmp_pa
     owner_home.mkdir()
 
     # Mesh target persistence (~/.aither/mesh-target.json)
-    for tgt in ("auto", "dgx-spark", "pc", "awnix0", "optiplex", "phone"):
+    for tgt in ("auto", "pc", "phone"):
         w_res = cc_mod.write_mesh_target(target=tgt, home=owner_home)
         assert w_res["ok"] is True
         assert cc_mod.read_mesh_target(home=owner_home)["target"] == tgt
@@ -534,7 +534,7 @@ def test_r3_shared_awkit_surfaces_android_parity():
     for domain in ("Fleet", "Fairies", "Local AI", "System"):
         assert domain in mc_html, f"Mission Control missing Android domain {domain!r}"
     assert "mesh.target" in mc_html
-    for node in ("dgx-spark", "awnix0", "optiplex", "phone"):
+    for node in ("server", "laptop", "workstation", "phone"):
         assert node in mc_html, f"Mission Control missing Mesh target {node!r}"
     assert "worker.set" in mc_html
     assert "hearth.consent" in mc_html

@@ -380,7 +380,16 @@ def check_critical_units(run_fn: Callable[..., Tuple[int, str]] = _run_cmd) -> D
     }
 
 
-LEGACY_USER_HOME = "/" + "home/" + "wzns/"
+_HARDCODED_HOME_RE = re.compile(r"/(?:var/)?home/([A-Za-z0-9_.-]+)/")
+
+
+def _has_foreign_home_path(text: str, home: Optional[Path] = None) -> bool:
+    """Return True when text contains a hardcoded /home/<other_user>/ path."""
+    cur_name = (home or Path.home()).name
+    for m in _HARDCODED_HOME_RE.finditer(text or ""):
+        if m.group(1) != cur_name:
+            return True
+    return False
 
 
 def _inspect_microsec_elf(bin_path: Path) -> Tuple[bool, bool, int]:
@@ -622,7 +631,7 @@ def check_hygiene(home: Optional[Path] = None) -> Dict[str, Any]:
                     raw = p.read_bytes()
                     if b"\x00" not in raw[:512]:
                         txt = raw.decode("utf-8", errors="ignore")
-                        if LEGACY_USER_HOME in txt:
+                        if _has_foreign_home_path(txt, home=h):
                             hardcoded.append(f".local/bin/{p.name}")
                 except OSError:
                     pass
@@ -633,7 +642,7 @@ def check_hygiene(home: Optional[Path] = None) -> Dict[str, Any]:
                     continue
                 if p.suffix in (".desktop", ".service") and (p.name.startswith(("awnix-", "aither", "dark-", "fusion-", "gobbonet", "iris-", "rolodex", "saga-"))):
                     try:
-                        if LEGACY_USER_HOME in p.read_text(encoding="utf-8", errors="ignore"):
+                        if _has_foreign_home_path(p.read_text(encoding="utf-8", errors="ignore"), home=h):
                             hardcoded.append(f"{sub.name}/{p.name}")
                     except OSError:
                         pass
@@ -993,12 +1002,12 @@ def _validate_extension_manifest_doc(
     if isinstance(entry, str):
         if not entry.strip():
             errs.append("missing non-empty 'entry'")
-        elif LEGACY_USER_HOME in entry:
+        elif _HARDCODED_HOME_RE.search(entry):
             errs.append("entry contains hardcoded legacy home path")
     elif isinstance(entry, list):
         if not entry or not all(isinstance(x, str) and x.strip() for x in entry):
             errs.append("'entry' list must contain non-empty strings")
-        elif any(LEGACY_USER_HOME in x for x in entry):
+        elif any(_HARDCODED_HOME_RE.search(x) for x in entry):
             errs.append("entry contains hardcoded legacy home path")
     else:
         errs.append("missing 'entry' (expected command/path/URL string or argv list)")
@@ -1055,10 +1064,10 @@ def _validate_extension_manifest_doc(
         if isinstance(smoke_cmd, list):
             if smoke_cmd and not all(isinstance(x, str) and x.strip() for x in smoke_cmd):
                 errs.append("'smoke_cmd' list must contain non-empty strings")
-            elif any(LEGACY_USER_HOME in x for x in smoke_cmd):
+            elif any(_HARDCODED_HOME_RE.search(x) for x in smoke_cmd):
                 errs.append("smoke_cmd contains hardcoded legacy home path")
         elif isinstance(smoke_cmd, str):
-            if smoke_cmd and LEGACY_USER_HOME in smoke_cmd:
+            if smoke_cmd and _HARDCODED_HOME_RE.search(smoke_cmd):
                 errs.append("smoke_cmd contains hardcoded legacy home path")
         else:
             errs.append("'smoke_cmd' must be a list of strings or a string")
@@ -2249,7 +2258,7 @@ def self_test() -> int:
         lb = home / ".local/bin"
         lb.mkdir(parents=True)
         (lb / "awnix-foo.bak-1").write_text("bak", encoding="utf-8")
-        (lb / "awnix-bar").write_text("#!/bin/sh\necho " + LEGACY_USER_HOME + "bad\n", encoding="utf-8")
+        (lb / "awnix-bar").write_text("#!/bin/sh\necho /home/otheruser/bad\n", encoding="utf-8")
         (lb / "awnix-bar").chmod(0o644)
         hy = check_hygiene(home=home)
         assert hy["status"] == "warn" and "stale .bak" in hy["summary"] and "hardcoded legacy home paths" in hy["summary"]

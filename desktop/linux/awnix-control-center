@@ -136,15 +136,6 @@ WEAR_PALETTES = {
         "accent_primary": "#907AE9",
         "accent_secondary": "#38BDF8",
     },
-    "gargbot": {
-        "id": "gargbot",
-        "name": "GargBot",
-        "theme_id": "gargbot",
-        "bg_base": "#0D1117",
-        "bg_surface": "#111827",
-        "accent_primary": "#F4B740",
-        "accent_secondary": "#3B82F6",
-    },
 }
 SCALES = ("1.0", "1.25", "1.33", "1.5", "1.75", "2.0")
 DEV_TOOLS = ("btop", "lazygit", "lazydocker", "mise")
@@ -3275,11 +3266,18 @@ def visible_wear_palette_ids(
     current_wear: str = "",
     home: Optional[Path] = None,
 ) -> Tuple[str, ...]:
-    """Return visible wear palette IDs, hiding tenant-specific GargBot unless GargBot is active."""
+    """Return visible wear palette IDs, including any active custom tenant palette from ~/.aither/tenants.json."""
+    base = ["aither", "hearth", "violet"]
+    h = (home or Path.home()).expanduser()
+    reg = _read_json_dict(h / ".aither" / "tenants.json")
+    t_map = reg.get("tenants") if isinstance(reg.get("tenants"), dict) else reg
     t_slug = str((theme or {}).get("tenant") or "").strip().lower()
-    if t_slug == "gargbot" or str(current_wear or "").strip().lower() == "gargbot":
-        return ("aither", "hearth", "violet", "gargbot")
-    return ("aither", "hearth", "violet")
+    cur = str(current_wear or "").strip().lower()
+    for cand in (t_slug, cur):
+        if cand and cand not in ("aitherium", "aither", "hearth", "violet", "uprizeos") and isinstance(t_map, dict) and cand in t_map:
+            if cand not in base:
+                base.append(cand)
+    return tuple(base)
 
 
 def resolve_theme_and_brand(home: Optional[Path] = None) -> Dict[str, Any]:
@@ -3288,8 +3286,12 @@ def resolve_theme_and_brand(home: Optional[Path] = None) -> Dict[str, Any]:
     live = _read_json_dict(h / ".config" / "awnix" / "theme" / "darkglass-live.json")
     desk = _read_json_dict(h / ".config" / "awnix" / "desktop.json")
     desk_theme = desk.get("theme") if isinstance(desk.get("theme"), dict) else {}
+    tenants_raw = _read_json_dict(h / ".aither" / "tenants.json")
+    tenants_map = tenants_raw.get("tenants") if isinstance(tenants_raw.get("tenants"), dict) else tenants_raw
 
     tenant_slug = "aitherium"
+    ws_brand = ""
+    ws_accent = ""
     for cand in (
         h / ".config" / "awnix" / "workspace.json",
         h / ".aither" / "workspace.json",
@@ -3297,22 +3299,32 @@ def resolve_theme_and_brand(home: Optional[Path] = None) -> Dict[str, Any]:
         h / ".aither" / "desk-tenant.json",
     ):
         doc = _read_json_dict(cand)
-        for key in ("slug", "active_slug", "activeSlug", "tenant", "tenant_id", "host", "portal_url"):
+        if not doc:
+            continue
+        if not ws_brand:
+            ws_brand = str(doc.get("brand") or doc.get("name") or "").strip()
+        if not ws_accent:
+            acc_v = str(doc.get("accent") or "").strip()
+            if re.fullmatch(r"#[0-9a-fA-F]{6}", acc_v):
+                ws_accent = acc_v
+        for key in ("slug", "active_slug", "activeSlug", "tenant", "tenant_id"):
             val = str(doc.get(key) or "").strip().lower()
             if not val:
                 continue
-            if "garg" in val:
-                tenant_slug = "gargbot"
-                break
             if "uprize" in val:
                 tenant_slug = "uprizeos"
+                break
+            clean_slug = re.sub(r"^tnt_", "", val)
+            if clean_slug not in ("aitherium", "aither", "aitheros", "platform", "local"):
+                tenant_slug = clean_slug
                 break
         if tenant_slug != "aitherium":
             break
 
-    raw_brand = str(desk.get("brand") or "").strip()
-    if raw_brand.lower() == "gargbot" or str(desk.get("tenant") or "").strip().lower() == "tnt_garg":
-        tenant_slug = "gargbot"
+    raw_brand = str(desk.get("brand") or ws_brand or "").strip()
+    desk_tenant = re.sub(r"^tnt_", "", str(desk.get("tenant") or "").strip().lower())
+    if tenant_slug == "aitherium" and desk_tenant and desk_tenant not in ("aitherium", "aither", "aitheros", "platform", "local"):
+        tenant_slug = desk_tenant
     ui_shell_low = str(live.get("ui_shell") or desk.get("ui_shell") or "").strip().lower()
     preset = str(
         live.get("preset")
@@ -3320,32 +3332,15 @@ def resolve_theme_and_brand(home: Optional[Path] = None) -> Dict[str, Any]:
         or (desk.get("theme") if isinstance(desk.get("theme"), str) else "")
         or "aitherium-obsidian"
     ).strip().lower()
-    if preset == "gargbot":
-        tenant_slug = "gargbot"
-    elif tenant_slug != "gargbot" and (preset == "uprizeos" or ui_shell_low in ("uprizeos", "uprize", "activity")):
+    is_custom_tenant = tenant_slug not in ("aitherium", "uprizeos", "hearth")
+    if not is_custom_tenant and (preset == "uprizeos" or ui_shell_low in ("uprizeos", "uprize", "activity")):
         tenant_slug = "uprizeos"
-    elif tenant_slug != "gargbot" and (preset in ("hearth", "aither-hearth") or ui_shell_low in ("hearth", "family", "seed", "aither-hearth")):
+    elif not is_custom_tenant and (preset in ("hearth", "aither-hearth") or ui_shell_low in ("hearth", "family", "seed", "aither-hearth")):
         tenant_slug = "hearth"
 
-    if tenant_slug == "gargbot":
-        brand_name = "GargBot"
-        brand_kicker = "GARGBOT // CONTROL CENTER"
-        defaults = {
-            "bg_deep": "#0D1117",
-            "bg_base": "#0F1520",
-            "bg_surface": "#111827",
-            "bg_elevated": "#1A2336",
-            "fg": "#F8FAFC",
-            "fg_dim": "#CBD5E1",
-            "muted": "#64748B",
-            "accent": "#F4B740",
-            "accent_alt": "#3B82F6",
-            "good": "#34D399",
-            "warn": "#F59E0B",
-            "urgent": "#F87171",
-            "radius": 14,
-        }
-    elif tenant_slug == "uprizeos":
+    custom_cfg = tenants_map.get(tenant_slug) if isinstance(tenants_map, dict) and isinstance(tenants_map.get(tenant_slug), dict) else {}
+
+    if tenant_slug == "uprizeos":
         brand_name = "UprizeOS"
         brand_kicker = "UPRIZEOS // CONTROL CENTER"
         defaults = {
@@ -3381,6 +3376,27 @@ def resolve_theme_and_brand(home: Optional[Path] = None) -> Dict[str, Any]:
             "urgent": "#F26D5B",
             "radius": 14,
         }
+    elif is_custom_tenant:
+        brand_name = str(custom_cfg.get("brand") or raw_brand or tenant_slug.replace("-", " ").title()).strip()
+        brand_kicker = f"{brand_name.upper()} // CONTROL CENTER"
+        c_accent = str(custom_cfg.get("accent") or ws_accent or "#00E5FF").strip()
+        if not re.fullmatch(r"#[0-9a-fA-F]{6}", c_accent):
+            c_accent = "#00E5FF"
+        defaults = {
+            "bg_deep": str(custom_cfg.get("bg_deep") or "#0D1117"),
+            "bg_base": str(custom_cfg.get("bg_base") or "#0F1520"),
+            "bg_surface": str(custom_cfg.get("bg_surface") or "#111827"),
+            "bg_elevated": str(custom_cfg.get("bg_elevated") or "#1A2336"),
+            "fg": "#F8FAFC",
+            "fg_dim": "#CBD5E1",
+            "muted": "#64748B",
+            "accent": c_accent,
+            "accent_alt": str(custom_cfg.get("accent_alt") or "#3B82F6"),
+            "good": "#34D399",
+            "warn": "#F59E0B",
+            "urgent": "#F87171",
+            "radius": 14,
+        }
     else:
         brand_name = raw_brand if (raw_brand and raw_brand.lower() not in ("aither", "aitheros", "aitherium")) else "AitherOS"
         brand_kicker = "AITHERIUM // CONTROL CENTER"
@@ -3401,7 +3417,7 @@ def resolve_theme_and_brand(home: Optional[Path] = None) -> Dict[str, Any]:
         }
 
     merged = dict(defaults)
-    if tenant_slug != "gargbot" and not bool(live.get("is_light", False)):
+    if not is_custom_tenant and not bool(live.get("is_light", False)):
         for k in ("bg_deep", "bg_base", "bg_surface", "bg_elevated", "fg", "fg_dim", "muted", "accent", "accent_alt", "good", "warn", "urgent"):
             v = live.get(k) or desk_theme.get(k)
             if isinstance(v, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", v.strip()):
@@ -4909,11 +4925,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
 
                     sup_info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
                     sup_info.set_hexpand(True)
-                    sup_brand = (
-                        "GargBot"
-                        if "garg" in str(sup_state.get("tenant") or "").lower()
-                        else str(theme.get("brand_name") or "AitherOS")
-                    )
+                    sup_brand = str(sup_state.get("brand") or theme.get("brand_name") or "AitherOS")
                     sup_timer = f"{sup_state['countdown']} left" if sup_state.get("remaining_seconds") is not None else "active"
                     sup_title = Gtk.Label(label=f"◈ {sup_brand} Live Support · {sup_timer} · {sup_state['mode_label']}")
                     sup_title.add_css_class("cc-net-title")
@@ -6781,11 +6793,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 return True
             lbl = state.get("support_title_lbl")
             if sup_now.get("active") and lbl is not None:
-                sup_brand = (
-                    "GargBot"
-                    if "garg" in str(sup_now.get("tenant") or "").lower()
-                    else str(theme.get("brand_name") or "AitherOS")
-                )
+                sup_brand = str(sup_now.get("brand") or theme.get("brand_name") or "AitherOS")
                 sup_timer = f"{sup_now['countdown']} left" if sup_now.get("remaining_seconds") is not None else "active"
                 lbl.set_text(f"◈ {sup_brand} Live Support · {sup_timer} · {sup_now['mode_label']}")
             return True

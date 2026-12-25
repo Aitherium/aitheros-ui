@@ -110,11 +110,11 @@ def _clear_bottom_reserve(monitor_name: Optional[str] = None) -> None:
 
 
 def _brand_waybar_text(raw_text: str, ui_shell: str = "", brand: str = "") -> str:
-    """Apply active shell/tenant badge to Waybar config.jsonc so cold boot preserves ✿ Hearth / ▲ UprizeOS / GargBot."""
+    """Apply active shell/tenant badge to Waybar config.jsonc so cold boot preserves ✿ Hearth / ▲ UprizeOS / custom tenant."""
     sh = normalize_ui_shell(ui_shell) if ui_shell else ""
     br = str(brand or "").strip()
-    is_garg = "garg" in br.lower()
-    if not is_garg and sh not in ("hearth", "uprizeos"):
+    is_custom_brand = bool(br and br.lower() not in ("aither", "aitheros", "aitherium", "hearth", "uprizeos", "uprize"))
+    if not is_custom_brand and sh not in ("hearth", "uprizeos"):
         return raw_text
     try:
         parsed = json.loads(raw_text)
@@ -122,9 +122,9 @@ def _brand_waybar_text(raw_text: str, ui_shell: str = "", brand: str = "") -> st
             return raw_text
         menu = parsed.get("custom/menu")
         if isinstance(menu, dict):
-            if is_garg:
-                menu["format"] = f"◈ {br or 'GargBot'}"
-                menu["tooltip-format"] = f"{br or 'GargBot'} Launcher (Super+Space) · Right-click: Radial"
+            if is_custom_brand:
+                menu["format"] = f"◈ {br}"
+                menu["tooltip-format"] = f"{br} Launcher (Super+Space) · Right-click: Radial"
             elif sh == "hearth":
                 menu["format"] = "✿ Hearth"
                 menu["tooltip-format"] = "Hearth Family Seed Launcher (Super+Space) · Right-click: Radial"
@@ -133,7 +133,7 @@ def _brand_waybar_text(raw_text: str, ui_shell: str = "", brand: str = "") -> st
                 menu["tooltip-format"] = "UprizeOS Activity Launcher (Super+Space) · Right-click: Telescoping Radial"
         awsh = parsed.get("custom/awsh")
         if isinstance(awsh, dict):
-            label = (br or "GargBot") if is_garg else ("Hearth" if sh == "hearth" else "UprizeOS")
+            label = br if is_custom_brand else ("Hearth" if sh == "hearth" else "UprizeOS")
             awsh["tooltip-format"] = f"Ask {label} (Super+A)"
         return json.dumps(parsed, indent=4, ensure_ascii=False) + "\n"
     except Exception:

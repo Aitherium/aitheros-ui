@@ -25,7 +25,7 @@ const SURFACE_MAP = Object.freeze({
   missionControl: "encasing-shell-mission-control.html",
   mesh: "encasing-shell-mesh.html",
   winfx: "encasing-shell-winfx.html",
-  gargbot: "gargbot-shell.html",
+  tenant: "tenant-shell.html",
   uprizeos: "uprizeos-shell.html",
   aitherBeadspace: "aither-beadspace.html",
 });

@@ -504,14 +504,17 @@ def test_dark_glass_theme_wifi_recovery_and_no_gtk4_password_entry_bug(tmp_path)
     css_aith = cc.build_css(aith_theme).decode("utf-8")
     assert "border-top: 2px solid rgba(0, 229, 255" in css_aith
 
-    garg_home = tmp_path / "garg"
-    (garg_home / ".aither").mkdir(parents=True)
-    (garg_home / ".aither" / "workspace.json").write_text(json.dumps({"slug": "garg", "tenant_id": "tnt_garg"}), encoding="utf-8")
-    garg_theme = cc.resolve_theme_and_brand(home=garg_home)
-    assert garg_theme["accent"] == "#F4B740"
-    assert garg_theme["kicker"] == "GARGBOT // CONTROL CENTER"
-    css_garg = cc.build_css(garg_theme).decode("utf-8")
-    assert "border-top: 2px solid rgba(244, 183, 64" in css_garg
+    tenant_home = tmp_path / "acme"
+    (tenant_home / ".aither").mkdir(parents=True)
+    (tenant_home / ".aither" / "workspace.json").write_text(
+        json.dumps({"slug": "acme", "tenant_id": "tnt_acme", "brand": "AcmeBot", "accent": "#F4B740"}),
+        encoding="utf-8",
+    )
+    tenant_theme = cc.resolve_theme_and_brand(home=tenant_home)
+    assert tenant_theme["accent"] == "#F4B740"
+    assert tenant_theme["kicker"] == "ACMEBOT // CONTROL CENTER"
+    css_tenant = cc.build_css(tenant_theme).decode("utf-8")
+    assert "border-top: 2px solid rgba(244, 183, 64" in css_tenant
 
     # 2. Source regression guards: ZERO Gtk.PasswordEntry.set_placeholder_text (crashes GTK4!), ZERO nested net_scroll, ZERO lock emoji
     src = (LINUX_DIR / "awnix-control-center").read_text(encoding="utf-8")

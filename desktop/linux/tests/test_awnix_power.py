@@ -39,7 +39,7 @@ def test_config_load_save_roundtrip():
         assert cfg["lid_ac"] == "lock"
         assert cfg["ac_timers"]["sleep_s"] == 0
         assert cfg["battery_timers"]["sleep_s"] == 900
-        assert len(cfg["fleet_wol_hosts"]) >= 3
+        assert cfg["fleet_wol_hosts"] == []
 
         cfg["power_button"] = "suspend-then-hibernate"
         cfg["ac_timers"]["lock_s"] = 1200
@@ -174,10 +174,11 @@ def test_magic_packet_102_bytes_and_fleet_resolution():
     assert pkt[6:] == expected_mac * 16
 
     cfg = mod.load_config(Path("/nonexistent/power.json"))
-    name, mac, bcast = mod.resolve_wol_target("awnix0", cfg)
-    assert name == "awnix0"
-    assert mac == "9C:BF:0D:02:47:DD"
-    assert bcast == "192.168.1.255"
+    cfg["fleet_wol_hosts"] = [{"name": "peer-lab", "mac": "02:00:00:11:22:33", "broadcast": "198.51.100.255"}]
+    name, mac, bcast = mod.resolve_wol_target("peer-lab", cfg)
+    assert name == "peer-lab"
+    assert mac == "02:00:00:11:22:33"
+    assert bcast == "198.51.100.255"
 
     with pytest.raises(ValueError):
         mod.build_magic_packet("not-a-mac")
@@ -286,33 +287,34 @@ def test_gargbot_tenant_auto_defaults_stay_awake(monkeypatch):
         cfg_non_garg = mod.load_config(non_garg_home / "power.json", home=non_garg_home)
         assert cfg_non_garg["stay_awake"] is False
 
-        # GargBot detected via workspace.json slug
-        garg_ws_home = root / "home-garg-ws"
-        (garg_ws_home / ".aither").mkdir(parents=True)
-        (garg_ws_home / ".aither" / "workspace.json").write_text(
-            '{"slug": "gargbot", "portal_url": "https://garg.aitherium.com"}\n',
+        # Declarative stay_awake enabled via workspace.json
+        custom_ws_home = root / "home-custom-ws"
+        (custom_ws_home / ".aither").mkdir(parents=True)
+        (custom_ws_home / ".aither" / "workspace.json").write_text(
+            '{"slug": "acme", "stay_awake": true, "portal_url": "https://acme.aitherium.com"}\n',
             encoding="utf-8",
         )
-        cfg_garg_ws = mod.load_config(garg_ws_home / "power.json", home=garg_ws_home)
-        assert cfg_garg_ws["stay_awake"] is True
+        cfg_custom_ws = mod.load_config(custom_ws_home / "power.json", home=custom_ws_home)
+        assert cfg_custom_ws["stay_awake"] is True
 
-        # GargBot detected via tenant.json host/portal_url
-        garg_tenant_home = root / "home-garg-tenant"
-        (garg_tenant_home / ".aither").mkdir(parents=True)
-        (garg_tenant_home / ".aither" / "tenant.json").write_text(
-            '{"host": "garg-jason.tail", "portal_url": "https://garg.aitherium.com"}\n',
+        # Declarative stay_awake enabled via tenant.json
+        custom_tenant_home = root / "home-custom-tenant"
+        (custom_tenant_home / ".aither").mkdir(parents=True)
+        (custom_tenant_home / ".aither" / "tenant.json").write_text(
+            '{"host": "acme.aitherium.com", "stay_awake": true}\n',
             encoding="utf-8",
         )
-        cfg_garg_tenant = mod.load_config(garg_tenant_home / "power.json", home=garg_tenant_home)
-        assert cfg_garg_tenant["stay_awake"] is True
+        cfg_custom_tenant = mod.load_config(custom_tenant_home / "power.json", home=custom_tenant_home)
+        assert cfg_custom_tenant["stay_awake"] is True
 
-        # Explicit stay_awake=false in power.json overrides GargBot auto-default
-        explicit_cfg = garg_ws_home / "power.json"
+        # Explicit stay_awake=false in power.json overrides workspace auto-default
+        explicit_cfg = custom_ws_home / "power.json"
         explicit_cfg.write_text('{"stay_awake": false}\n', encoding="utf-8")
-        cfg_explicit_off = mod.load_config(explicit_cfg, home=garg_ws_home)
+        cfg_explicit_off = mod.load_config(explicit_cfg, home=custom_ws_home)
         assert cfg_explicit_off["stay_awake"] is False
 
         # Also verify Path.home() integration without explicit home= kwarg
+        garg_ws_home = custom_ws_home
         monkeypatch.setattr(mod.Path, "home", classmethod(lambda cls: garg_ws_home))
         assert mod.load_config(root / "missing-power.json")["stay_awake"] is True
         monkeypatch.setattr(mod.Path, "home", classmethod(lambda cls: non_garg_home))

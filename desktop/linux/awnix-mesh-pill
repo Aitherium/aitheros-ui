@@ -327,8 +327,8 @@ def self_test() -> int:
 
     now = 1700000000.0
     # 1. Idle payload hides text cleanly while emitting valid Pango-safe JSON
-    p_idle = format_waybar_payload({"state": "idle", "session_id": "primary-david", "active_speaker": {"mode": "speak", "label": "awnix0"}}, now=now)
-    assert p_idle["text"] == "" and p_idle["class"] == "idle" and "primary-david" in p_idle["tooltip"], p_idle
+    p_idle = format_waybar_payload({"state": "idle", "session_id": "primary-user", "active_speaker": {"mode": "speak", "label": "local-node"}}, now=now)
+    assert p_idle["text"] == "" and p_idle["class"] == "idle" and "primary-user" in p_idle["tooltip"], p_idle
     ET.fromstring(f"<markup>{p_idle['tooltip']}</markup>")
 
     # 2. Running errand with special Pango characters (&, <, >) escapes cleanly
@@ -339,9 +339,9 @@ def self_test() -> int:
         "running_count": 2,
         "running_errands": {
             "e1": {"label": "Checking Mail & <Logs>", "node_id": "5090"},
-            "e2": {"label": "Syncing Calendar", "node_id": "dgx-spark"},
+            "e2": {"label": "Syncing Calendar", "node_id": "gpu-peer"},
         },
-        "active_speaker": {"mode": "speak", "device": {"label": "awnix0"}},
+        "active_speaker": {"mode": "speak", "device": {"label": "local-node"}},
         "expires_at": now + 120.0,
     }, now=now)
     assert p_run["class"] == "running" and "&amp;" in p_run["text"] and "(+1)" in p_run["text"], p_run
@@ -365,9 +365,9 @@ def self_test() -> int:
             now=now,
             allow_fallback=True,
             fallback_fn=lambda: {
-                "session_id": "primary-david",
+                "session_id": "primary-user",
                 "errands": [{"id": "e9", "status": "running", "label": "Scanning inbox", "target_node": "pc"}],
-                "active_speaker": {"mode": "speak", "device_id": "fairy-awnix0", "label": "awnix0"},
+                "active_speaker": {"mode": "speak", "device_id": "fairy-node", "label": "local-node"},
             },
         )
         assert st["state"] == "running" and st["label"] == "Scanning inbox" and sf.is_file(), st

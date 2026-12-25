@@ -106,8 +106,8 @@ function servicesYamlCandidates(env = process.env) {
   const list = [];
   if (env.AWDESK_SERVICES_YAML) list.push(env.AWDESK_SERVICES_YAML);
   if (env.AITHEROS_REPO_ROOT) list.push(nodePath.join(env.AITHEROS_REPO_ROOT, "AitherOS", "config", "services.yaml"));
+  if (env.AITHEROS_ROOT) list.push(nodePath.join(env.AITHEROS_ROOT, "AitherOS", "config", "services.yaml"));
   list.push(nodePath.resolve(__dirname, "..", "..", "..", "AitherOS", "config", "services.yaml"));
-  list.push(nodePath.join("C:\\AitherOS-Fresh", "AitherOS", "config", "services.yaml"));
   return [...new Set(list)];
 }
 

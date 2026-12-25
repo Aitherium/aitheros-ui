@@ -39,7 +39,7 @@ const castConfig = require("./cast-config.cjs");
  *     Desk is Node — a cross-language read needs SOME artifact) by
  *     `python AitherOS/dev/tools/gen_desk_agent_roster.py` into agent-roster.generated.json.
  *  2. AitherOS/Library/packs/<pack-name>/{agent.yaml,brain_pack.yaml} — the REAL, larger, growing set
- *     of pack-defined agents (gargbot, saga, dgg, vera, chaos, ...) that the
+ *     of pack-defined agents (saga, vera, chaos, ...) that the
  *     sovereign roster does not and should not know about (it is Genesis's list, not the
  *     owner's product-agent list). Discovery rule taken directly from awdk's own
  *     adk/pack_discovery.py (`_find_library_packs` / `discover_agent_yaml`), not
@@ -48,16 +48,13 @@ const castConfig = require("./cast-config.cjs");
  *     neither.
  *
  *  Measured 2026-08-24: source (1) alone had 13 names and was MISSING 9 real agents that
- *  exist as packs (gargbot, saga, dgg, dgg-devops, vera, chaos, gobbonet,
+ *  exist as packs (saga, vera, chaos, gobbonet,
  *  lyra-wiki, aitherium) — a "fixed" roster that was still a stub of the owner's actual
  *  fleet, just a bigger one. */
 const GENERATED_ROSTER_FILE = path.join(__dirname, "agent-roster.generated.json");
-// Overridable because Desk and the monorepo can live on different drives/paths per
-// machine (this repo's own storage-topology doctrine: C:\AitherOS-Fresh is canonical,
-// D:\AitherOS-Fresh is not — a sibling module here, aithershell-export.cjs, still hardcodes
-// the stale D: path; not fixed here, out of scope for this change, flagged for follow-up).
-const AITHEROS_REPO_ROOT = process.env.AITHEROS_REPO_ROOT || "C:\\AitherOS-Fresh";
-const LIBRARY_PACKS_DIR = path.join(AITHEROS_REPO_ROOT, "AitherOS", "Library", "packs");
+// Overridable via AITHEROS_REPO_ROOT / AITHEROS_ROOT when a monorepo checkout is present.
+const AITHEROS_REPO_ROOT = (process.env.AITHEROS_REPO_ROOT || process.env.AITHEROS_ROOT || "").trim();
+const LIBRARY_PACKS_DIR = AITHEROS_REPO_ROOT ? path.join(AITHEROS_REPO_ROOT, "AitherOS", "Library", "packs") : "";
 const FALLBACK_AGENTS = ["aither"]; // deliberately minimal — a visible sign BOTH sources failed
 
 function sovereignAgentsFromGeneratedMirror() {
@@ -71,6 +68,7 @@ function sovereignAgentsFromGeneratedMirror() {
 }
 
 function packAgentsFromLibrary() {
+  if (!LIBRARY_PACKS_DIR) return [];
   let entries;
   try {
     entries = fs.readdirSync(LIBRARY_PACKS_DIR, { withFileTypes: true });

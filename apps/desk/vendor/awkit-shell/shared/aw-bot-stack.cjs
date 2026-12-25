@@ -23,8 +23,8 @@ function loadBotStackManifest() {
 
 const BOT_STACK_MANIFEST = loadBotStackManifest();
 
-function getBotProfile(slug = "gargbot") {
-  const key = String(slug || "gargbot").trim().toLowerCase();
+function getBotProfile(slug = "aither") {
+  const key = String(slug || "aither").trim().toLowerCase();
   const bots = BOT_STACK_MANIFEST.reference_bots || {};
   return bots[key] || {
     tenant_id: `tnt_${key}`,

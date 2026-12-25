@@ -23,7 +23,7 @@ const nodeFs = require("node:fs");
 const nodeOs = require("node:os");
 const nodePath = require("node:path");
 
-const DEFAULT_SCRIPT = "C:\\AitherOS-Fresh\\AitherOS\\scripts\\secret_prompt.py";
+const DEFAULT_SCRIPT = "";
 const REL = ["AitherOS", "scripts", "secret_prompt.py"];
 const DESK_DOOR_PROTOCOL = 2;
 const MARKER = /^DESK_DOOR_PROTOCOL\s*(?::\s*int\s*)?=\s*(\d+)\s*$/m;

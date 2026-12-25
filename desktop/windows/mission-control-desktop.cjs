@@ -2,7 +2,7 @@
 
 /**
  * mission-control-desktop.cjs — Cross-OS local-first Mission Control & Six Pillars Brain
- * launcher for Windows/Electron (matches awnix0's http://127.0.0.1:9446/brain).
+ * launcher for Windows/Electron (matches awnix's http://127.0.0.1:9446/brain).
  */
 
 const fs = require("fs");

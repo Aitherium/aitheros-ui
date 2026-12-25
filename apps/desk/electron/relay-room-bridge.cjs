@@ -94,18 +94,22 @@ const MAX_PER_TICK = 3;
 const MAX_TEXT = 320;
 
 //: Nicks whose rows are ours (rule 2): the desk's own service voices, never a
-//: person. 🚩 The desk POSTS to relay under the owner's own nick ("david"), so
+//: person. The desk POSTS to relay under the user's own nick, so
 //: a nick-based self-check silenced the owner entirely -- measured 2026-09-19,
 //: the bridge saw every proof message, advanced its watermark and mirrored
 //: nothing. Loop protection is by MESSAGE ID (noteOurs) because that is the
 //: only thing that actually identifies what WE wrote; a shared nick does not.
 const SELF_NICKS = new Set(["awdesk", "desk", "aither-room"]);
 
-//: Nicks that are the owner, whatever the relay's `agent` flag says about the
+//: Nicks that are the local user, whatever the relay's `agent` flag says about the
 //: client that posted for them. They get a body (presence) and no voice: the
 //: relay CLI marks everything agent=true, so the flag alone would read the
-//: owner's own words back to him -- the one thing the room must never do.
-const HUMAN_NICKS = new Set(["david"]);
+//: user's own words back to them -- the one thing the room must never do.
+const HUMAN_NICKS = new Set(
+  [process.env.AITHER_RELAY_NICK, (() => { try { return require("node:os").userInfo().username; } catch { return ""; } })(), "user"]
+    .filter(Boolean)
+    .map((s) => String(s).trim().toLowerCase()),
+);
 
 //: Stamped on anything the room publishes OUT to relay, so a round trip is
 //: recognisable even when it comes back under a different nick. publishOut()

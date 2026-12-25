@@ -6,7 +6,7 @@
  * WHY (owner, 2026-09-18: "how does this work when I have multiple Claude Code
  * terminal sessions running in parallel?"): the room's bodies are not
  * distinguishable by author. Measured in room `main` on this box, EVERY
- * claude_code actor is named "AitherOS-Fresh" — the repo — so an avatar menu or
+ * claude_code actor is named "AitherOS" — the repo — so an avatar menu or
  * a chat picker keyed on the author name offers the owner three identical
  * entries and picks one of them for him. The ListAgents `[ref]` is no help
  * either: it is neither the session id nor the title, so it cannot be used to

@@ -35,7 +35,7 @@ def test_aither_desktop_preserves_unknown_keys_and_string_theme():
     for key in (
         "aitherium-obsidian", "tokyo-night", "catppuccin-mocha", "gruvbox", "nord",
         "rose-pine", "kanagawa", "everforest", "matte-black", "ethereal",
-        "solarized-dark", "daylight", "aither-dark", "gargbot",
+        "solarized-dark", "daylight", "aither-dark", "obsidian-gold",
     ):
         assert key in ad.PRESETS
 

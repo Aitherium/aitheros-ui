@@ -121,7 +121,7 @@ test("light mode: grow-all grows persona / fleet / goblin only; full mode grows 
     { id: "remote-box", label: "box", kind: "remote", source: "remote" },
   ]), { authors: {}, characters: null });
   const forms = new Map();
-  assert.deepEqual(swarm.targetsFor(roster, forms, "avatar", "light").sort(), ["aither", "atlas", "gargbot"]);
+  assert.deepEqual(swarm.targetsFor(roster, forms, "avatar", "light").sort(), ["aither", "atlas", "goblin"]);
   assert.equal(swarm.targetsFor(roster, forms, "avatar", "full").length, 5);
   forms.set("session-aaaa", "avatar");
   forms.set("atlas", "avatar");

@@ -28,8 +28,8 @@ const { spawn, execFileSync } = require("node:child_process");
 
 const DEFAULT_INPUT_BINDINGS = Object.freeze({
   super_key: "palette",      // palette | radial | disabled | windows
-  super_space: "palette",    // palette | radial | off (awnix0 SUPER+Space parity)
-  alt_space: "radial",       // radial | palette | off (awnix0 ALT+Space parity)
+  super_space: "palette",    // palette | radial | off (awnix SUPER+Space parity)
+  alt_space: "radial",       // radial | palette | off (awnix ALT+Space parity)
   mouse_mode: "browse",      // browse | touchpad | off
   m4_wheel_mode: "hotbar",   // hotbar | alt_tab
 });

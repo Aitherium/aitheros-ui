@@ -3,11 +3,11 @@
 
 Turns your phone (over Wi-Fi or AitherMesh/Tailscale) AND smartwatch (Wear OS /
 Apple Watch via `/watch` and `/api/watch`) into a wireless mic, speaker, and
-control deck for EVERY machine in your AitherMesh (DGX Spark, 5090 PC, OptiPlex):
+control deck for EVERY machine in your AitherMesh (GPU Server, Desktop PC, Workstation):
 
   - Phone PWA (`/`): 16 kHz mono PCM WAV capture via Web Audio (iOS Safari +
     Android Chrome), live AitherMesh target selector (`Auto | Spark | PC |
-    OptiPlex`), voice routing by node name ("on the Spark, switch to quiet",
+    Workstation`), voice routing by node name ("on the Spark, switch to quiet",
     "on my PC, check GPU", "mesh status"), local STT -> local LLM / OS control
     -> `local:aither` ONNX TTS audio returned straight to your phone speaker.
   - Smartwatch UI (`/watch`) & Webhook (`/api/watch`): ultra-compact round-screen
@@ -1856,13 +1856,13 @@ def print_pair_qr(port: int) -> int:
 
 def self_test() -> int:
     tok = "test-token-1234567890"
-    # Spin up Peer B (simulating dgx-spark)
+    # Spin up Peer B (simulating gpu-peer)
     srv_b = ThreadingHTTPServer(
         ("127.0.0.1", 0),
         make_handler(
             tok,
             peers={},
-            self_id="dgx-spark",
+            self_id="gpu-peer",
             ask_fn=lambda p: f"SPARK_DID:{p}",
             synth_fn=lambda txt, _h: base64.b64encode(f"WAV:{txt}".encode()).decode("ascii"),
             posture_fn=lambda p: (p in ("fleet-multi", "heavy-moe"), f"APPLIED:{p}" if p in ("fleet-multi", "heavy-moe") else f"unknown:{p}"),
@@ -1872,9 +1872,9 @@ def self_test() -> int:
     port_b = srv_b.server_address[1]
     threading.Thread(target=srv_b.serve_forever, daemon=True).start()
 
-    # Spin up Peer A (simulating 5090 PC) knowing about dgx-spark
+    # Spin up Peer A (simulating 5090 PC) knowing about gpu-peer
     peers_a = {
-        "dgx-spark": {"id": "dgx-spark", "label": "DGX Spark", "url": f"http://127.0.0.1:{port_b}", "aliases": ["spark", "dgx"]},
+        "gpu-peer": {"id": "gpu-peer", "label": "GPU Peer", "url": f"http://127.0.0.1:{port_b}", "aliases": ["spark", "dgx"]},
     }
     srv_a = ThreadingHTTPServer(
         ("127.0.0.1", 0),
@@ -1895,7 +1895,7 @@ def self_test() -> int:
         code, _ = _http_json(f"http://127.0.0.1:{port_a}/api/status")
         assert code == 401, code
 
-        # 2. /api/peers reports BOTH pc (self) and dgx-spark (online)
+        # 2. /api/peers reports BOTH pc (self) and gpu-peer (online)
         code, pd = _http_json(f"http://127.0.0.1:{port_a}/api/peers", headers={"Authorization": f"Bearer {tok}"})
         assert code == 200 and len(pd["peers"]) == 2 and all(p["online"] for p in pd["peers"]), pd
 
@@ -1907,7 +1907,7 @@ def self_test() -> int:
             method="POST",
         )
         vr = json.loads(urllib.request.urlopen(req, timeout=5).read().decode())
-        assert vr["target"] == "dgx-spark", vr
+        assert vr["target"] == "gpu-peer", vr
         assert vr["reply"] == "SPARK_DID:switch to quiet posture", vr
         assert base64.b64decode(vr["audio_wav_b64"]) == b"WAV:SPARK_DID:switch to quiet posture"
 
@@ -1928,7 +1928,7 @@ def self_test() -> int:
 
         srv_strict = ThreadingHTTPServer(
             ("127.0.0.1", 0),
-            make_handler(tok, peers={}, self_id="dgx-spark", allow_loopback_pair=False),
+            make_handler(tok, peers={}, self_id="gpu-peer", allow_loopback_pair=False),
         )
         port_s = srv_strict.server_address[1]
         threading.Thread(target=srv_strict.serve_forever, daemon=True).start()
@@ -1948,7 +1948,7 @@ def self_test() -> int:
             rc = open_pair_page(
                 port_a, out_path=out_html, open_browser=False,
                 mesh_url="https://100.64.0.38:9448", lan_url="https://192.168.1.125:9448",
-                token_override=tok, node_override="dgx-spark",
+                token_override=tok, node_override="gpu-peer",
             )
             assert rc == 0 and out_html.is_file()
             body = out_html.read_text(encoding="utf-8")
@@ -1960,21 +1960,21 @@ def self_test() -> int:
         code, cd = _http_json(
             f"http://127.0.0.1:{port_a}/api/chat",
             method="POST",
-            payload={"text": "ping", "node": "dgx-spark", "speak": False},
+            payload={"text": "ping", "node": "gpu-peer", "speak": False},
             headers={"Authorization": f"Bearer {tok}"},
         )
-        assert code == 200 and cd["ok"] is True and cd["node"] == "dgx-spark" and cd["reply"] == "SPARK_DID:ping", cd
+        assert code == 200 and cd["ok"] is True and cd["node"] == "gpu-peer" and cd["reply"] == "SPARK_DID:ping", cd
         code, ps = _http_json(
             f"http://127.0.0.1:{port_a}/api/posture",
             method="POST",
-            payload={"posture": "heavy-moe", "node": "dgx-spark"},
+            payload={"posture": "heavy-moe", "node": "gpu-peer"},
             headers={"Authorization": f"Bearer {tok}"},
         )
-        assert code == 200 and ps["ok"] is True and ps["posture"] == "heavy-moe" and ps["node"] == "dgx-spark" and ps["message"] == "APPLIED:heavy-moe", ps
+        assert code == 200 and ps["ok"] is True and ps["posture"] == "heavy-moe" and ps["node"] == "gpu-peer" and ps["message"] == "APPLIED:heavy-moe", ps
         code_bad, ps_bad = _http_json(
             f"http://127.0.0.1:{port_a}/api/posture",
             method="POST",
-            payload={"posture": "nonexistent-mode", "node": "dgx-spark"},
+            payload={"posture": "nonexistent-mode", "node": "gpu-peer"},
             headers={"Authorization": f"Bearer {tok}"},
         )
         assert code_bad == 400 and ps_bad["ok"] is False, (code_bad, ps_bad)
@@ -1994,7 +1994,7 @@ def self_test() -> int:
                             {"role": "assistant", "content": "Deployment plan looks green on staging.", "agent_id": "aither", "origin_device": {"kind": "web", "label": "Veil"}},
                         ],
                         "errands": [
-                            {"id": "err-99", "status": "running", "label": "Scanning fleet health", "target_node": "dgx-spark"},
+                            {"id": "err-99", "status": "running", "label": "Scanning fleet health", "target_node": "gpu-peer"},
                         ],
                     }).encode("utf-8")
                     self.send_response(200)
@@ -2071,7 +2071,7 @@ def self_test() -> int:
             for _q, ctx_str in mock_state["seen_contexts"]:
                 assert "[Recent continuous Aither thread across your devices (Veil/Phone/Mesh)]" in ctx_str, ctx_str
                 assert "Review the Q4 deployment plan" in ctx_str, ctx_str
-                assert "Scanning fleet health (running, dgx-spark)" in ctx_str, ctx_str
+                assert "Scanning fleet health (running, gpu-peer)" in ctx_str, ctx_str
             # Give fire-and-forget mirror worker a brief moment to POST /conversation/append
             for _ in range(20):
                 if mock_state["appended"]:

@@ -372,7 +372,7 @@ class RoomPublisher {
    *
    * The title IS the Claude Code SendMessage address, and it is the ONLY label
    * that distinguishes parallel sessions: every claude_code actor in room
-   * "main" is named "AitherOS-Fresh" (the repo), and a claude_code actor's
+   * "main" is named "AitherOS" (the repo), and a claude_code actor's
    * room actor.id IS the session id, so this map is the join from a body on
    * stage to a name the owner recognises. Never throws; a failed GET keeps
    * the last good map (or {} before the first) and is itself cached, so a dead

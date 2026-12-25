@@ -37,10 +37,10 @@ const DEST = path.join(__dirname, "agent-voices.generated.json");
 function defaultSource() {
   const explicit = process.env.DESK_AGENT_VOICES_SOURCE;
   if (explicit && String(explicit).trim()) return path.resolve(String(explicit).trim());
-  const roots = [process.env.AITHEROS_ROOT, "C:\\AitherOS-Fresh"].filter(Boolean);
+  const roots = [process.env.AITHEROS_ROOT, process.env.AITHER_REPO_ROOT].filter(Boolean);
   const candidates = roots.map((root) => path.join(root, "AitherOS", "config", "agent_voices.json"));
   const found = candidates.find((file) => fs.existsSync(file));
-  return found || candidates[0];
+  return found || candidates[0] || "";
 }
 
 const DEFAULT_SOURCE = defaultSource();

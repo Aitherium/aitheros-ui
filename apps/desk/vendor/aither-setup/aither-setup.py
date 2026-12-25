@@ -1652,15 +1652,15 @@ def self_test() -> int:
             fails.append(what)
 
     conf = "[boot]\nsystemd=true\n\n[user]\ndefault=root\n\n[interop]\nappendWindowsPath=false\n"
-    new = set_ini_key(conf, "user", "default", "david")
-    chk("default=david" in new and "default=root" not in new
+    new = set_ini_key(conf, "user", "default", "alex")
+    chk("default=alex" in new and "default=root" not in new
         and "appendWindowsPath=false" in new, "wsl.conf [user] default rewritten in place")
     chk("[user]\ndefault=x" in set_ini_key("[boot]\nsystemd=true\n", "user", "default", "x"),
         "wsl.conf [user] section added when absent")
     chk(systemd_escape_path("/var/home/a-b") == "var-home-a\\x2db",
         "mount unit name escapes '-' like systemd-escape --path")
-    chk(awm_scope({"username": "David", "tenant_slug": ""}, "awnix.local")
-        == "aitherium:david:awnix", "awm scope derived from identity + host")
+    chk(awm_scope({"username": "Alex", "tenant_slug": ""}, "awnix.local")
+        == "aitherium:alex:awnix", "awm scope derived from identity + host")
     try:
         _check_idp_url("http://idp.example.com")
         chk(False, "plain-http IdP refused")
@@ -1688,7 +1688,7 @@ def self_test() -> int:
         "daemon unit runs adk up in the foreground without its own autostart")
     chk(parse_key_names("  [+] OpenAI            (workspace)\n  [-] Groq\n") == ["OpenAI"],
         "vault key NAMES parsed from `adk keys pull`, unset ones ignored")
-    chk(adopt_backing_mount("/var/mnt/fleet-src/home/david") == "/var/mnt/fleet-src",
+    chk(adopt_backing_mount("/var/mnt/fleet-src/home/alex") == "/var/mnt/fleet-src",
         "adopt refuses unless the data disk the home lives on is mounted")
     for bad in ({"user": {"name": "a", "sudo": "maybe"}},
                 {"user": {"name": "a", "login_password": "locked"}},

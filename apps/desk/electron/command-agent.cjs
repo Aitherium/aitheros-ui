@@ -537,7 +537,7 @@ class CommandAgent extends EventEmitter {
       try {
         child = this.spawnImpl(this.claudePath, args, {
           // Same override the harness backend honours (command-harness.cjs).
-          cwd: process.env.AWDESK_COMMAND_CWD || "C:\\AitherOS-Fresh",
+          cwd: process.env.AWDESK_COMMAND_CWD || process.env.AITHEROS_ROOT || require("node:os").homedir(),
           stdio: ["ignore", "pipe", "pipe"],
           windowsHide: true,
           // The resolved profile rides the spawn env — never a settings.json

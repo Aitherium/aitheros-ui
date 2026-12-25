@@ -834,7 +834,14 @@ def install_item(
             if tpl.get("env_secret"):
                 secret_path = _ensure_quadlet_secret_env(target.lower(), tpl["env_secret"], home=home)
                 env_file_created = str(secret_path)
-            cfile.write_text(tpl["unit"], encoding="utf-8")
+            if cfile.is_symlink():
+                raise PermissionError(f"Refusing to write Quadlet unit through symlink: {cfile}")
+            unit_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+            unit_fd = os.open(str(cfile), unit_flags, 0o644)
+            with os.fdopen(unit_fd, "w", encoding="utf-8") as ufh:
+                ufh.write(tpl["unit"])
+                ufh.flush()
+                os.fsync(ufh.fileno())
             (home or Path.home()).joinpath(".local/share/awnix/quadlets", target.lower()).mkdir(parents=True, exist_ok=True)
         cmds.append(["systemctl", "--user", "daemon-reload"])
         cmds.append(["systemctl", "--user", "enable", "--now", svc_name])

@@ -1063,7 +1063,7 @@ def _resolve_tenant_entry(
         slug = slug or "aitherium"
         tid = raw_tid or (f"tnt_{slug}" if slug != "aitherium" else "tnt_aitherium")
         api_host = raw_api or ("api.aitherium.com" if slug == "aitherium" else f"{slug}-api.aitherium.com")
-        default_ring = raw_ring or ("prod" if (slug == "garg" or tid.lower() == "tnt_garg") else "")
+        default_ring = raw_ring
         return slug, tid, {
             "tenant_id": tid,
             "portal_host": raw_host,
@@ -1381,8 +1381,6 @@ def load_config(
     if not cfg["ring"]:
         if desk_tenant and tenant_entry.get("default_ring"):
             cfg["ring"] = str(tenant_entry["default_ring"]).strip().lower()
-        elif tenant_slug == "garg" or tenant_id.lower() == "tnt_garg":
-            cfg["ring"] = "prod"
         if cfg["ring"]:
             lane_meta = dict(rings_full["lanes"].get(cfg["ring"], {}) or {})
             ring_branch = str(lane_meta.get("ui_branch") or RING_DEFAULT_BRANCHES.get(cfg["ring"], DEFAULT_BRANCH))
@@ -1395,8 +1393,7 @@ def load_config(
 
     approval_required = bool(
         cfg["ring"] == "prod"
-        or tenant_slug == "garg"
-        or tenant_id.lower() == "tnt_garg"
+        or tenant_entry.get("approval_required", False)
         or device_meta.get("approval_required", lane_meta.get("approval_required", False))
     )
     auto_converge = (

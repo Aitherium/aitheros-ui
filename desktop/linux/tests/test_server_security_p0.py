@@ -525,3 +525,137 @@ def test_strata_path_confinement_upload_cap_and_arg_validation(strata_srv, tmp_p
         headers=json_auth,
     )
     assert code_td == 400
+
+
+# ---------------------------------------------------------------------------
+# 7. Deepening security regressions (Origin port-80, /apps/*/api/*, Referrer-Policy,
+#    dangling-symlink upload/duplicate, _awnix_runtime_dir fallback, awnix-install)
+# ---------------------------------------------------------------------------
+
+def test_origin_implicit_port80_rejected_and_referrer_policy_set(mc_srv, strata_srv):
+    mc_mod, mc_port, _, _ = mc_srv
+    st_mod, st_port, _, _ = strata_srv
+
+    # Implicit port-80 Origin (`http://127.0.0.1` without port) MUST be rejected when server is not on port 80
+    for bad_origin in ("http://127.0.0.1", "http://localhost"):
+        code_mc, _, _ = _raw_http(
+            mc_port,
+            "GET",
+            "/api/state",
+            headers={"Authorization": f"Bearer {mc_mod.SESSION_TOKEN}", "Origin": bad_origin},
+        )
+        assert code_mc == 403, f"MC must reject implicit port-80 Origin {bad_origin!r}, got {code_mc}"
+
+        code_st, _, _ = _raw_http(
+            st_port,
+            "GET",
+            "/api/ls",
+            headers={"Authorization": f"Bearer {st_mod.SESSION_TOKEN}", "Origin": bad_origin},
+        )
+        assert code_st == 403, f"Strata must reject implicit port-80 Origin {bad_origin!r}, got {code_st}"
+
+    # Referrer-Policy: no-referrer set on both MC and Strata responses
+    code_h_mc, hdrs_mc, _ = _raw_http(mc_port, "GET", "/health")
+    assert code_h_mc == 200 and hdrs_mc.get("referrer-policy") == "no-referrer"
+
+    code_h_st, hdrs_st, _ = _raw_http(st_port, "GET", "/health")
+    assert code_h_st == 200 and hdrs_st.get("referrer-policy") == "no-referrer"
+
+
+def test_mc_apps_api_requires_auth_and_sana_bridge_rejects_foreign_origin(mc_srv):
+    mc_mod, mc_port, _, _ = mc_srv
+
+    # Unauthenticated /apps/*/api/* MUST be 401 (no longer leaked via public /apps/ prefix)
+    code_unauth, _, _ = _raw_http(mc_port, "GET", "/apps/demo/api/secret")
+    assert code_unauth == 401
+
+    # Bootstrap script injects token for /apps/*/api/*
+    code_root, _, raw_root = _raw_http(mc_port, "GET", "/")
+    assert code_root == 200 and b"u.pathname.startsWith('/apps/')&&u.pathname.includes('/api/')" in raw_root
+
+    # _SanaBridgeHandler rejects foreign Origin with 403 and sends Referrer-Policy: no-referrer
+    bridge_srv = mc_mod.ThreadingHTTPServer(("127.0.0.1", 0), mc_mod._SanaBridgeHandler)
+    bridge_port = bridge_srv.server_address[1]
+    t = threading.Thread(target=bridge_srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        code_b, hdrs_b, _ = _raw_http(
+            bridge_port,
+            "GET",
+            "/v1/health",
+            headers={"Authorization": f"Bearer {mc_mod.SESSION_TOKEN}", "Origin": "https://evil.example"},
+        )
+        assert code_b == 403
+        assert hdrs_b.get("referrer-policy") == "no-referrer"
+    finally:
+        bridge_srv.shutdown()
+        bridge_srv.server_close()
+
+
+def test_mc_runtime_dir_unwritable_fallback(mc_srv, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    mc_mod, _, _, _ = mc_srv
+    ro_dir = tmp_path / "ro_runtime"
+    ro_dir.mkdir(mode=0o555)
+    try:
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(ro_dir))
+        res = mc_mod._awnix_runtime_dir()
+        assert res != ro_dir / "awnix-mission-control"
+        assert os.access(res, os.W_OK)
+    finally:
+        ro_dir.chmod(0o755)
+
+
+def test_strata_dangling_symlink_upload_and_duplicate_blocked(strata_srv, tmp_path: Path):
+    mod, port, fake_home, _ = strata_srv
+    tok = mod.SESSION_TOKEN
+    auth = {"Authorization": f"Bearer {tok}"}
+    json_auth = {**auth, "Content-Type": "application/json"}
+
+    # 1. Pre-existing dangling symlink pointing OUTSIDE fake_home -> upload must NOT create outside file
+    outside_target = tmp_path / "pwned_upload.txt"
+    assert not outside_target.exists()
+    dangling = fake_home / "drop.txt"
+    dangling.symlink_to(outside_target)
+
+    code_u, _, raw_u = _raw_http(
+        port,
+        "POST",
+        f"/api/upload?dir={urllib.parse.quote(str(fake_home))}&name=drop.txt",
+        body=b"SHOULD_NOT_ESCAPE",
+        headers={**auth, "Content-Type": "application/octet-stream"},
+    )
+    assert code_u == 403, f"Dangling-symlink upload target must be 403, got {code_u} ({raw_u!r})"
+    assert not outside_target.exists(), "Upload wrote through dangling symlink outside confined directory!"
+    assert dangling.is_symlink(), "Failed upload must not delete pre-existing symlink"
+
+    # 2. Dangling symlink at `<stem>_copy<suf>` during duplicate -> must skip symlink and not write outside
+    src_file = fake_home / "notes.txt"
+    src_file.write_text("safe content", encoding="utf-8")
+    outside_dup = tmp_path / "pwned_dup.txt"
+    dangling_dup = fake_home / "notes_copy.txt"
+    dangling_dup.symlink_to(outside_dup)
+
+    code_d, _, raw_d = _raw_http(
+        port,
+        "POST",
+        "/api/action",
+        body=json.dumps({"action": "duplicate", "path": str(src_file)}).encode(),
+        headers=json_auth,
+    )
+    assert code_d == 200, f"Duplicate should safely skip dangling symlink to notes_copy2.txt, got {code_d} ({raw_d!r})"
+    assert not outside_dup.exists(), "Duplicate wrote through dangling symlink outside confined directory!"
+    assert (fake_home / "notes_copy2.txt").is_file()
+
+
+def test_awnix_install_refuses_symlink_container_unit(tmp_path: Path):
+    inst_path = LINUX_DIR / "awnix-install"
+    inst_mod = _load_mod("awnix_install_symlink_test_mod", inst_path)
+    qdir = tmp_path / ".config" / "containers" / "systemd"
+    qdir.mkdir(parents=True)
+    outside = tmp_path / "outside_target.txt"
+    (qdir / "postgres.container").symlink_to(outside)
+
+    with pytest.raises(PermissionError):
+        inst_mod.install_item("postgres", lane="quadlet", home=tmp_path, dry_run=False)
+    assert not outside.exists()
+

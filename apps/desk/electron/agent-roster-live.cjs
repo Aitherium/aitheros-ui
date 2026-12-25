@@ -12,7 +12,7 @@
  *   genesis   gateway tools active_agents + agent_roster
  *   sessions  the harness daemon (sessions-client.listSessions)
  *   remote    gateway tool deploy_remote_list
- *   asset     GargBot's goblin (ships with the desk)
+ *   asset     companion goblin (ships with the desk)
  */
 
 const { execFile } = require("node:child_process");
@@ -154,7 +154,7 @@ function createRosterReader({
     return inflight;
   }
 
-  /** GargBot's overlay (or any page in the desk) says which goblin / agents it shows; they join THIS
+  /** The companion overlay (or any page in the desk) says which goblin / agents it shows; they join THIS
    *  roster, deduped by agent identity, so there is one cluster. [] forgets the source. */
   function registerOverlay(source, agents) {
     const rows = swarm.parseOverlay(agents, source);

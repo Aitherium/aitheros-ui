@@ -22,7 +22,7 @@ made for that run.
   "apps": [
     {
       "origin": "https://wiki.corp.example",
-      "private": { "host": "100.64.0.7", "port": 8443 },
+      "private": { "host": "198.51.100.7", "port": 8443 },
       "deny": ["copy", "download", "print", "capture", "devtools"],
       "watermark": true,
       "audit": true

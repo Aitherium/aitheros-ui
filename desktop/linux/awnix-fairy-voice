@@ -1687,7 +1687,7 @@ def _awm_crystallize_async(summary: str, tags: str = "fairy,voice,investigation"
 
 
 def _user_profile_context_line() -> str:
-    """Read OOBE ~/.config/awnix/user-profile.json so Aither/GargBot adapts to the active user."""
+    """Read OOBE ~/.config/awnix/user-profile.json so Aither adapts to the active user."""
     try:
         p = Path.home() / ".config/awnix/user-profile.json"
         if p.is_file():
@@ -5981,7 +5981,7 @@ def _notify_command_center_thread(
     *,
     choice: Optional[str] = None,
     reply_text: str = "",
-    actor: str = "david",
+    actor: str = "user",
 ) -> Dict[str, Any]:
     """Notify local Command Center (:9446/api/threads/<card_id>/interact) to track work & trigger 4-way sync."""
     cid = str((card_ctx or {}).get("id") or "").strip()
@@ -6551,7 +6551,7 @@ def _frame_rms(pcm: bytes) -> float:
     return math.sqrt(s / len(arr))
 
 
-_WHISPER_PROMPT_VOCAB = frozenset({"aither", "hey", "aitheros", "awnix", "david", "ok", "okay"})
+_WHISPER_PROMPT_VOCAB = frozenset({"aither", "hey", "aitheros", "awnix", "ok", "okay"})
 _WHISPER_SILENCE_HALLUCINATIONS = frozenset({
     "thank you", "thank you.", "thanks", "thanks.", "thanks for watching", "thanks for watching.",
     "thank you for watching", "thank you for watching.", "you", "you.", "bye", "bye.",
@@ -6567,7 +6567,7 @@ _CLIPPED_CONJUNCTION_RE = re.compile(r"^(?:and|but|or|so|because|then|that|which
 
 
 def _is_whisper_prompt_hallucination(txt: str, *, snr_db: float = 20.0) -> bool:
-    """Detect Whisper regurgitating its own prompt ('Aither, Aither, awnix, David') or silence hallucinations."""
+    """Detect Whisper regurgitating its own prompt ('Aither, Aither, awnix') or silence hallucinations."""
     s = (txt or "").strip()
     if not s:
         return True
@@ -6578,7 +6578,7 @@ def _is_whisper_prompt_hallucination(txt: str, *, snr_db: float = 20.0) -> bool:
     if not toks:
         return True
     # Classic Whisper prompt-echo hallucination: >=2 tokens and EVERY token is from the prompt vocabulary
-    # (e.g. "Aither, Aither, awnix, Aither, awnix, David") or repeated "Aither" 2+ times with no real clause
+    # (e.g. "Aither, Aither, awnix, Aither, awnix") or repeated "Aither" 2+ times with no real clause
     prompt_hits = sum(1 for t in toks if t in _WHISPER_PROMPT_VOCAB)
     if len(toks) >= 2 and prompt_hits == len(toks):
         # Allow genuine "Hey Aither" alone only if not repeated nonsense
@@ -8296,7 +8296,7 @@ def main(argv: List[str]) -> int:
                                     src = str(payload.get("source") or "vision")
                                     print(f"[awnix-fairy-voice] awpredict attention cue ({src}/{cue}): {reason[:120]}", flush=True)
                                     _fairy_hud("heard", f"✦ Aither noticed ({src})", reason[:140])
-                                    # Open listening window so David can talk without repeating the wake word
+                                    # Open listening window so the user can talk without repeating the wake word
                                     convo_mode = "free"
                                     convo_until = max(convo_until, time.monotonic() + FOLLOWUP_WINDOW_S)
             except Exception:

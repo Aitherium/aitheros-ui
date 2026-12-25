@@ -3,7 +3,7 @@
 /**
  * tenant-apps -- WHERE an AitherOS Online app opens while the desk sits in a tenant workspace.
  *
- * Owner, 2026-11-17: garg.aitherium.com/solo/?app=aeon printed "Aeon did not open here". His
+ * Owner, 2026-11-17: tenant.aitherium.com/solo/?app=aeon printed "Aeon did not open here". His
  * desk was switched into the Garg workspace (desk-tenant.cjs, source "owner-switch"), and every
  * rail app then opened at the Garg host (browser-internal.onlineUrl). Garg's pack grants 39
  * panels; Aeon is a tab of the Terminal window and the pack grants neither, so the page drew a
@@ -113,7 +113,7 @@ function apiBaseOf(configJs) {
   return url.origin;
 }
 
-/** `https://Garg.Aitherium.com/x` -> `garg.aitherium.com`; "" for anything that is not a host. */
+/** `https://Tenant.Aitherium.com/x` -> `tenant.aitherium.com`; "" for anything that is not a host. */
 function hostOfAppUrl(raw) {
   const s = String(raw == null ? "" : raw).trim().toLowerCase();
   if (!s) return "";
@@ -124,7 +124,7 @@ function hostOfAppUrl(raw) {
  * Is `payload` THIS workspace's own embed answer? Measured 2026-11-17: asked WITHOUT the member's
  * cookies, Garg's backend does not refuse, it answers 200 with a generic six-panel "Company Brain"
  * pack (`app_url: ""`, `company_name: ""`, `brand: {}`); the member's own answer names the host
- * (`app_url: "garg.aitherium.com"`) and lists the 39 panels the pack grants. Judging an app against
+ * (`app_url: "tenant.aitherium.com"`) and lists the 39 panels the pack grants. Judging an app against
  * the generic pack would send Decisions and Agents, which Garg grants, to the platform. So an
  * answer is believed only when it names the host it was asked for.
  */
