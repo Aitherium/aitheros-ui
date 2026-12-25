@@ -133,6 +133,8 @@ BIN_FILES: Tuple[str, ...] = (
     "awnix_capture_settings.py",
     "awnix_extensions.py",
     "awnix_hello_core.py",
+    "awnix_hello_neural.py",
+    "awnix_hello_sync.py",
     "awnix_stack_api.py",
     "awnix_studio_native.py",
     "awnix_window_classify.py",
@@ -303,13 +305,13 @@ ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
     ("awnix-strata-files.service", frozenset({"awnix-strata-server", "awnix-strata-files.service"})),
     ("aither-nexus.service", frozenset({"awnix-nexus-server", "aither-nexus.service"})),
     ("aither-search.service", frozenset({"awnix-aithersearch", "aither-search.service"})),
-    ("awnix-fairy-voice.service", frozenset({"awnix-fairy-voice", "awnix_vision_predict.py"})),
+    ("awnix-fairy-voice.service", frozenset({"awnix-fairy-voice", "awnix_vision_predict.py", "awnix_hello_sync.py"})),
     ("awnix-voice-remote.service", frozenset({"awnix-voice-remote"})),
     ("awnix-remote.service", frozenset({"awnix-remote", "awnix-remote.service", "awnix_xr_input.py"})),
     ("awnix-support-hud.service", frozenset({"awnix-support-hud", "awnix-support-hud.service"})),
     ("awnix-xr.service", frozenset({"awnix-xr", "awnix-xr.service", "awnix_xr_input.py", "awnix_xr_gestures.py", "awnix_xr_accessibility.py"})),
     ("awnix-aac.service", frozenset({"awnix-aac", "awnix-aac.service", "aither-aac"})),
-    ("aither-hellod.service", frozenset({"aither-hellod", "aither-hellod.service", "awnix_hello_core.py", "awnix_audio_fix.py"})),
+    ("aither-hellod.service", frozenset({"aither-hellod", "aither-hellod.service", "awnix_hello_core.py", "awnix_hello_neural.py", "awnix_hello_sync.py", "awnix_audio_fix.py"})),
     (
         "aither-desktop.service",
         frozenset(
@@ -1746,6 +1748,16 @@ def _collect_artifact_plan(
         for src in sorted(pam_src_dir.iterdir()):
             if src.is_file() and not src.name.startswith(".") and (src.name == "Makefile" or src.suffix in (".c", ".h")):
                 plan.append((src, pam_dst_dir / src.name, 0o644, "aither-hello-pam", f"aither-hello-pam/{src.name}"))
+
+    hello_sys_unit = source_linux_dir / "aither-hellod-system.service"
+    if hello_sys_unit.is_file():
+        plan.append((
+            hello_sys_unit,
+            home / ".local" / "share" / "aither-hello" / "systemd" / "aither-hellod-system.service",
+            0o644,
+            "aither-hello-systemd",
+            "aither-hello-systemd/aither-hellod-system.service",
+        ))
 
     for name in WAYBAR_FILES:
         if name == "config.jsonc" and top_bar_mode == "single":
@@ -3699,6 +3711,384 @@ def _heal_stale_llm_dropins_and_cpu_voice_lease(home_dir: Path) -> Dict[str, boo
     return result
 
 
+def _load_hello_helper_module(mod_name: str, search_dirs: Sequence[Path]) -> Any:
+    """Best-effort import of a sibling helper module (`awnix_audio_fix` / `awnix_hello_neural`)."""
+    import importlib.util as _ilu
+
+    for d in search_dirs:
+        cand = d / f"{mod_name}.py"
+        if not cand.is_file():
+            continue
+        try:
+            ds = str(d)
+            if ds not in sys.path:
+                sys.path.insert(0, ds)
+            spec = _ilu.spec_from_file_location(f"_awnix_fc_{mod_name}", str(cand))
+            if spec is not None and spec.loader is not None:
+                mod = _ilu.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return mod
+        except Exception:
+            continue
+    return None
+
+
+def _detect_amd_acp_dmic(
+    *,
+    asound_cards_path: Optional[Path] = None,
+    run_cmd: Callable[..., Tuple[int, str, str]] = _default_run_cmd,
+    allow_pw_dump: bool = True,
+) -> Tuple[bool, str]:
+    """Detect AMD Ryzen ACP DMIC (`acp-pdm-mach`) via `/proc/asound/cards` or `pw-dump`."""
+    cards_p = asound_cards_path if asound_cards_path is not None else Path("/proc/asound/cards")
+    try:
+        if cards_p.is_file():
+            txt = cards_p.read_text(encoding="utf-8", errors="ignore").lower()
+            if any(tok in txt for tok in ("acp-pdm-mach", "acppdmmach", "acp_pdm")):
+                return True, "proc_asound"
+    except OSError:
+        pass
+    if allow_pw_dump and shutil.which("pw-dump"):
+        rc_pw, out_pw, _ = run_cmd(["pw-dump"], timeout=3)
+        if rc_pw == 0 and out_pw:
+            low = out_pw.lower()
+            if any(tok in low for tok in ("acp-pdm-mach", "audio coprocessor", "acp_pdm")):
+                return True, "pw_dump"
+    return False, "none"
+
+
+def _quick_network_reachable(
+    hosts: Sequence[Tuple[str, int]] = (("huggingface.co", 443), ("github.com", 443)),
+    timeout_s: float = 1.5,
+) -> bool:
+    for host, port in hosts:
+        try:
+            with socket.create_connection((host, port), timeout=timeout_s):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _is_systemd_bus_error(text: str) -> bool:
+    low = (text or "").lower()
+    return any(
+        needle in low
+        for needle in (
+            "failed to connect to bus",
+            "no medium found",
+            "system has not been booted with systemd",
+            "failed to get d-bus connection",
+            "not been booted with systemd",
+        )
+    )
+
+
+def _bootstrap_aither_hello_and_audio(
+    home: Path,
+    bin_dir: Path,
+    unit_dir: Path,
+    *,
+    dry_run: bool = False,
+    manage_services: bool = True,
+    run_cmd: Callable[..., Tuple[int, str, str]] = _default_run_cmd,
+    systemd_env: Optional[Dict[str, str]] = None,
+    asound_cards_path: Optional[Path] = None,
+    allow_pw_dump: bool = True,
+    allow_model_download: bool = False,
+    network_check_fn: Optional[Callable[[], bool]] = None,
+    neural_module: Any = None,
+    audio_fix_module: Any = None,
+    model_download_timeout_s: float = 20.0,
+) -> Dict[str, Any]:
+    """Idempotently auto-bootstrap `aither-hellod.service`, AMD ACP DMIC WirePlumber rule, and ONNX models.
+
+    Never fails checkin on headless, non-systemd, or offline hosts.
+    """
+    s_env = systemd_env if systemd_env is not None else _systemd_env()
+
+    # 1. Auto-enable & ensure user `aither-hellod.service` on Linux hosts with systemd user bus
+    hellod_unit = unit_dir / "aither-hellod.service"
+    hellod_bin = bin_dir / "aither-hellod"
+    if not (hellod_unit.is_file() and hellod_bin.is_file()):
+        hellod_info: Dict[str, Any] = {"status": "skipped_not_installed", "active": False, "started": False}
+    elif sys.platform != "linux":
+        hellod_info = {"status": "skipped_non_linux", "active": False, "started": False}
+    elif not manage_services or not shutil.which("systemctl"):
+        hellod_info = {"status": "skipped_no_systemctl", "active": False, "started": False}
+    else:
+        rc_act, out_act, err_act = run_cmd(
+            ["systemctl", "--user", "is-active", "aither-hellod.service"],
+            timeout=10,
+            env=s_env,
+        )
+        if rc_act == 0 and out_act.strip() == "active":
+            hellod_info = {"status": "active", "active": True, "started": False}
+        elif _is_systemd_bus_error(f"{err_act}\n{out_act}"):
+            hellod_info = {"status": "skipped_no_systemd_bus", "active": False, "started": False}
+        elif dry_run:
+            hellod_info = {"status": "would_start", "active": False, "started": False}
+        else:
+            rc_en, out_en, err_en = run_cmd(
+                ["systemctl", "--user", "enable", "--now", "aither-hellod.service"],
+                timeout=15,
+                env=s_env,
+            )
+            if rc_en == 0:
+                hellod_info = {"status": "started", "active": True, "started": True}
+            elif _is_systemd_bus_error(f"{err_en}\n{out_en}"):
+                hellod_info = {"status": "skipped_no_systemd_bus", "active": False, "started": False}
+            else:
+                hellod_info = {
+                    "status": "unavailable",
+                    "active": False,
+                    "started": False,
+                    "detail": (err_en or out_en).strip()[:120],
+                }
+
+    # 2. Auto-install WirePlumber 51-amd-acp-mic-fix.conf whenever AMD Ryzen ACP DMIC is detected
+    wp_rule_path = home / ".config" / "wireplumber" / "wireplumber.conf.d" / "51-amd-acp-mic-fix.conf"
+    if audio_fix_module is None and not (bin_dir / "awnix_audio_fix.py").is_file():
+        acp_info: Dict[str, Any] = {
+            "detected": False,
+            "source": "none",
+            "status": "skipped_module_missing",
+            "rule_path": str(wp_rule_path),
+            "written": False,
+            "reloaded": False,
+        }
+    else:
+        detected, det_src = _detect_amd_acp_dmic(
+            asound_cards_path=asound_cards_path,
+            run_cmd=run_cmd,
+            allow_pw_dump=allow_pw_dump,
+        )
+        if not detected:
+            acp_info = {
+                "detected": False,
+                "source": det_src,
+                "status": "not_present",
+                "rule_path": str(wp_rule_path),
+                "written": False,
+                "reloaded": False,
+            }
+        elif wp_rule_path.is_file():
+            acp_info = {
+                "detected": True,
+                "source": det_src,
+                "status": "already_installed",
+                "rule_path": str(wp_rule_path),
+                "written": False,
+                "reloaded": False,
+            }
+        elif dry_run:
+            acp_info = {
+                "detected": True,
+                "source": det_src,
+                "status": "would_write_rule",
+                "rule_path": str(wp_rule_path),
+                "written": False,
+                "reloaded": False,
+            }
+        else:
+            af = audio_fix_module or _load_hello_helper_module(
+                "awnix_audio_fix",
+                (bin_dir, Path(__file__).resolve().parent),
+            )
+            if af is None or not hasattr(af, "write_wireplumber_rule"):
+                acp_info = {
+                    "detected": True,
+                    "source": det_src,
+                    "status": "audio_fix_unavailable",
+                    "rule_path": str(wp_rule_path),
+                    "written": False,
+                    "reloaded": False,
+                }
+            else:
+                try:
+                    af.write_wireplumber_rule(rule_path=wp_rule_path)
+                    reloaded_wp = False
+                    if manage_services and shutil.which("systemctl"):
+                        rc_wp, out_wp, err_wp = run_cmd(
+                            ["systemctl", "--user", "is-active", "wireplumber.service"],
+                            timeout=5,
+                            env=s_env,
+                        )
+                        if rc_wp == 0 and out_wp.strip() == "active":
+                            rc_wr, _, _ = run_cmd(
+                                ["systemctl", "--user", "restart", "wireplumber.service"],
+                                timeout=10,
+                                env=s_env,
+                            )
+                            reloaded_wp = rc_wr == 0
+                        elif _is_systemd_bus_error(f"{err_wp}\n{out_wp}"):
+                            reloaded_wp = False
+                    acp_info = {
+                        "detected": True,
+                        "source": det_src,
+                        "status": "rule_installed",
+                        "rule_path": str(wp_rule_path),
+                        "written": True,
+                        "reloaded": reloaded_wp,
+                    }
+                except Exception as exc:
+                    acp_info = {
+                        "detected": True,
+                        "source": det_src,
+                        "status": "write_error",
+                        "rule_path": str(wp_rule_path),
+                        "written": False,
+                        "reloaded": False,
+                        "detail": str(exc)[:120],
+                    }
+
+    # 3. Auto-ensure ONNX neural biometric models when `awnix_hello_neural` is installed and online
+    models_dir = home / ".local" / "share" / "aither-hello" / "models"
+    if neural_module is None and not (bin_dir / "awnix_hello_neural.py").is_file():
+        neural_info: Dict[str, Any] = {
+            "available": False,
+            "ready": False,
+            "status": "skipped_module_missing",
+            "downloaded": False,
+        }
+    else:
+        nm = neural_module or _load_hello_helper_module(
+            "awnix_hello_neural",
+            (bin_dir, Path(__file__).resolve().parent),
+        )
+        if nm is None or not hasattr(nm, "model_status"):
+            neural_info = {
+                "available": False,
+                "ready": False,
+                "status": "module_load_failed",
+                "downloaded": False,
+            }
+        else:
+            try:
+                try:
+                    mst = nm.model_status(models_dir=models_dir)
+                except TypeError:
+                    mst = nm.model_status()
+            except Exception as exc:
+                mst = {"ready": False, "error": str(exc)[:120]}
+            is_ready = bool(mst.get("ready") or (mst.get("face_ready") and mst.get("voice_ready")))
+            backend_lbl = str(mst.get("backend_label") or "")
+            if is_ready:
+                neural_info = {
+                    "available": True,
+                    "ready": True,
+                    "status": "ready",
+                    "backend_label": backend_lbl,
+                    "downloaded": False,
+                }
+            elif dry_run:
+                neural_info = {
+                    "available": True,
+                    "ready": False,
+                    "status": "would_download",
+                    "missing": list(mst.get("missing") or []),
+                    "downloaded": False,
+                }
+            elif not allow_model_download:
+                neural_info = {
+                    "available": True,
+                    "ready": False,
+                    "status": "missing_download_skipped",
+                    "missing": list(mst.get("missing") or []),
+                    "downloaded": False,
+                }
+            else:
+                net_ok = bool((network_check_fn or _quick_network_reachable)())
+                if not net_ok:
+                    neural_info = {
+                        "available": True,
+                        "ready": False,
+                        "status": "skipped_offline",
+                        "missing": list(mst.get("missing") or []),
+                        "downloaded": False,
+                    }
+                elif neural_module is not None:
+                    # Direct call when injected (unit tests or explicit callers)
+                    try:
+                        try:
+                            ens = nm.ensure_models(download=True, models_dir=models_dir)
+                        except TypeError:
+                            ens = nm.ensure_models(download=True)
+                        now_ready = bool(ens.get("ready") or ens.get("ok"))
+                        neural_info = {
+                            "available": True,
+                            "ready": now_ready,
+                            "status": "downloaded" if now_ready else "download_incomplete",
+                            "backend_label": str(ens.get("backend_label") or backend_lbl),
+                            "downloaded": bool(ens.get("downloaded") or now_ready),
+                        }
+                    except Exception as exc:
+                        neural_info = {
+                            "available": True,
+                            "ready": False,
+                            "status": "download_error",
+                            "detail": str(exc)[:120],
+                            "downloaded": False,
+                        }
+                else:
+                    # Bounded subprocess on live hosts so slow links never stall fleet-checkin
+                    hello_cli = bin_dir / "aither-hello"
+                    if hello_cli.is_file():
+                        cmd_m = [sys.executable, str(hello_cli), "models", "ensure", "--json"]
+                    else:
+                        cmd_m = [
+                            sys.executable,
+                            "-c",
+                            (
+                                f"import json, sys; sys.path.insert(0, {str(bin_dir)!r}); "
+                                "import awnix_hello_neural as n; "
+                                f"print(json.dumps(n.ensure_models(download=True, models_dir=__import__('pathlib').Path({str(models_dir)!r}))))"
+                            ),
+                        ]
+                    try:
+                        proc = subprocess.Popen(
+                            cmd_m,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            stdin=subprocess.DEVNULL,
+                            text=True,
+                            start_new_session=True,
+                        )
+                        try:
+                            out_m, _ = proc.communicate(timeout=max(2.0, float(model_download_timeout_s)))
+                            parsed = json.loads(out_m) if out_m.strip() else {}
+                            now_ready = bool(parsed.get("ready") or parsed.get("ok"))
+                            neural_info = {
+                                "available": True,
+                                "ready": now_ready,
+                                "status": "downloaded" if now_ready else "download_incomplete",
+                                "backend_label": str(parsed.get("backend_label") or backend_lbl),
+                                "downloaded": bool(parsed.get("downloaded") or now_ready),
+                            }
+                        except subprocess.TimeoutExpired:
+                            neural_info = {
+                                "available": True,
+                                "ready": False,
+                                "status": "downloading_background",
+                                "downloaded": False,
+                            }
+                    except Exception as exc:
+                        neural_info = {
+                            "available": True,
+                            "ready": False,
+                            "status": "download_error",
+                            "detail": str(exc)[:120],
+                            "downloaded": False,
+                        }
+
+    return {
+        "ok": True,
+        "hellod": hellod_info,
+        "amd_acp_mic": acp_info,
+        "neural_models": neural_info,
+    }
+
+
 def run_checkin(
     *,
     trigger: str = "timer",
@@ -4049,6 +4439,7 @@ def run_checkin(
         reloaded_units.append("hyprctl-reload")
     aither_one_active: Optional[bool] = None
     global_no_root_guard: Dict[str, Any] = {"ok": True, "status": "skipped", "guarded": [], "pending": []}
+    is_live_home = (home is None) or (h.resolve() == Path.home().resolve())
 
     if cfg["manage_services"] and not dry_run and shutil.which("systemctl"):
         s_env = _systemd_env()
@@ -4438,6 +4829,22 @@ def run_checkin(
     if media_mime_sync.get("updated"):
         changed_files.append("mimeapps.list")
 
+    hello_audio_bootstrap = _bootstrap_aither_hello_and_audio(
+        h,
+        h / ".local" / "bin",
+        h / ".config" / "systemd" / "user",
+        dry_run=dry_run,
+        manage_services=bool(cfg.get("manage_services", True)),
+        run_cmd=run_cmd,
+        systemd_env=_systemd_env() if cfg.get("manage_services", True) else None,
+        allow_pw_dump=(is_live_home and run_cmd is _default_run_cmd),
+        allow_model_download=(is_live_home and not dry_run),
+    )
+    if hello_audio_bootstrap.get("hellod", {}).get("started"):
+        reloaded_units.append("aither-hellod.service(started)")
+    if hello_audio_bootstrap.get("amd_acp_mic", {}).get("reloaded"):
+        reloaded_units.append("wireplumber.service")
+
     packs_sync, skills_sync = sync_tenant_packs_and_skills(
         h,
         cfg,
@@ -4506,6 +4913,7 @@ def run_checkin(
         "awdive": awdive_sync,
         "media_mime_defaults": media_mime_sync,
         "extension_rules": ext_rules_sync,
+        "hello_audio_bootstrap": hello_audio_bootstrap,
         "awsettings_pull": awsettings_pull,
         "global_no_root_guard": global_no_root_guard,
     }
