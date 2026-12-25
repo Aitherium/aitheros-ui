@@ -11352,6 +11352,9 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
         avatarWindow && !avatarWindow.isDestroyed() && avatarWindow.isVisible()
           ? avatarWindow.getBounds()
           : null,
+      panelModeProvider: () => {
+        try { return browserWindow.getPanelMode(); } catch { return "desk"; }
+      },
       // POST /desktop/overlay from another program (the browser extension, the harness
       // daemon): a REQUEST trigger -- Do not disturb refuses it (overlay-policy.cjs).
       desktopHandler: (mode) => {

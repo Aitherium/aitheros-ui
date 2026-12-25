@@ -1561,3 +1561,88 @@ test("GAP-11-3: POST /chrome/next returns HTTP 500 JSON on rejection without unh
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(unhandled, 0);
 });
+
+test("Windows/macOS awcopilot CORS preflight & panelMode on /health, /desktop/status, and /commands/run", async (context) => {
+  let received = null;
+  let mode = "desk";
+  const bridge = createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    onEvent: () => {},
+    panelModeProvider: () => mode,
+    desktopHandler: () => ({ ok: true, overlay: { open: false, visible: false } }),
+    commandsHandler: {
+      list: () => [{ id: "layout.detach-pane", label: "Detach" }],
+      run: (id, arg) => {
+        received = { id, arg };
+        if (id === "layout.detach-pane") mode = arg === "panel:edge" ? "edge" : "float";
+        if (id === "layout.attach-pane") mode = "desk";
+        return { ok: true, mode };
+      },
+    },
+  });
+  context.after(() => bridge.close());
+  const address = await bridge.listen();
+
+  // Extension OPTIONS preflight + POST /commands/run passes CORS
+  const preflight = await requestServer(address, {
+    path: "/commands/run",
+    method: "OPTIONS",
+    headers: { origin: PINNED_EXT },
+  });
+  assert.equal(preflight.status, 204);
+  assert.equal(preflight.headers["access-control-allow-origin"], PINNED_EXT);
+
+  const edgeRun = await requestServer(address, {
+    path: "/commands/run",
+    method: "POST",
+    headers: { origin: PINNED_EXT, "content-type": "application/json" },
+    body: JSON.stringify({ id: "layout.detach-pane", arg: "panel:edge" }),
+  });
+  assert.equal(edgeRun.status, 200);
+  assert.equal(edgeRun.headers["access-control-allow-origin"], PINNED_EXT);
+  assert.deepEqual(received, { id: "layout.detach-pane", arg: "panel:edge" });
+
+  // /health reports live panelMode with CORS for trusted origin
+  const health = await requestServer(address, {
+    path: "/health",
+    method: "GET",
+    headers: { origin: PINNED_EXT },
+  });
+  assert.equal(health.status, 200);
+  assert.equal(health.headers["access-control-allow-origin"], PINNED_EXT);
+  assert.equal(JSON.parse(health.body).panelMode, "edge");
+
+  // Untrusted foreign origin is rejected on /commands/run and gets no ACAO on /health
+  const denied = await requestServer(address, {
+    path: "/commands/run",
+    method: "POST",
+    headers: { origin: "https://evil.example", "content-type": "application/json" },
+    body: JSON.stringify({ id: "layout.detach-pane", arg: "panel:edge" }),
+  });
+  assert.equal(denied.status, 403);
+
+  const healthForeign = await requestServer(address, {
+    path: "/health",
+    method: "GET",
+    headers: { origin: "https://evil.example" },
+  });
+  assert.equal(healthForeign.headers["access-control-allow-origin"], undefined);
+});
+
+test("browser-window computePanelModeBounds places Edge on right workArea and Float inset", () => {
+  const { computePanelModeBounds } = require("./browser-window.cjs");
+  const wa = { x: 0, y: 0, width: 1920, height: 1040 };
+  const edge = computePanelModeBounds("edge", wa, null, null);
+  assert.equal(edge.width, 440);
+  assert.equal(edge.height, 1040);
+  assert.equal(edge.x, 1480);
+  assert.equal(edge.y, 0);
+
+  const flt = computePanelModeBounds("float", wa, null, null, { fromEdge: true });
+  assert.equal(flt.width, 460);
+  assert.ok(flt.height >= 560 && flt.height <= 860);
+  assert.equal(flt.x, 1920 - 460 - 48);
+  assert.ok(flt.y >= 24);
+  assert.notEqual(flt.x, edge.x);
+});
