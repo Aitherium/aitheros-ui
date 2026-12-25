@@ -79,11 +79,15 @@ test("bridge-server requires bearer auth on /api/copilot-session and blocks untr
     harness_token: "test-harness-secret",
     user: { username: "david" },
   };
+  let providerCalls = 0;
   const server = createBridgeServer({
     port: 0,
     wslHost: false,
     bridgeToken: token,
-    copilotSessionProvider: async () => secretSession,
+    copilotSessionProvider: async () => {
+      providerCalls += 1;
+      return secretSession;
+    },
   });
   const addr = await server.listen();
   t.after(() => server.close());
@@ -102,24 +106,53 @@ test("bridge-server requires bearer auth on /api/copilot-session and blocks untr
   assert.equal(unauth.raw.includes("test-tok"), false);
   assert.equal(unauth.raw.includes("test-adk-secret"), false);
 
-  // Probe B: wrong bearer -> 401
+  // Probe B: wrong bearer & tab-separated bearer -> 401, provider never invoked
   const wrong = await get("/api/copilot-session", { authorization: "Bearer wrong-token" });
   assert.equal(wrong.status, 401);
   assert.equal(wrong.raw.includes("test-tok"), false);
 
-  // Probe C: evil Origin even with valid bearer -> 403
-  const evil = await get("/api/copilot-session", {
-    origin: "https://evil.example",
-    authorization: `Bearer ${token}`,
-  });
-  assert.equal(evil.status, 403);
-  assert.equal(evil.raw.includes("test-tok"), false);
+  const tabBearer = await get("/api/copilot-session", { authorization: `Bearer\t${token}` });
+  assert.equal(tabBearer.status, 401);
+  assert.equal(tabBearer.raw.includes("test-tok"), false);
+  assert.equal(providerCalls, 0);
 
-  // Probe D: valid bearer -> 200 with session payload
+  // Probe C: evil / empty / out-of-range / arbitrary loopback Origins even with valid bearer -> 403
+  for (const badOrigin of [
+    "https://evil.example",
+    "http://127.0.0.1:94460",
+    "http://localhost:94460",
+    "http://127.0.0.1:0",
+    "http://127.0.0.1:9999",
+    "",
+  ]) {
+    const evil = await get("/api/copilot-session", {
+      origin: badOrigin,
+      authorization: `Bearer ${token}`,
+    });
+    assert.equal(evil.status, 403, `expected 403 for Origin=${JSON.stringify(badOrigin)}`);
+    assert.equal(evil.raw.includes("test-tok"), false);
+  }
+  assert.equal(providerCalls, 0);
+
+  // Probe D: valid bearer without Origin and with explicit allowed Origins -> 200
   const ok = await get("/api/copilot-session", { authorization: `Bearer ${token}` });
   assert.equal(ok.status, 200);
   assert.equal(ok.json.authenticated, true);
   assert.equal(ok.json.user.username, "david");
+
+  for (const goodOrigin of [
+    "http://127.0.0.1:47931",
+    "http://127.0.0.1:9446",
+    `http://127.0.0.1:${addr.port}`,
+  ]) {
+    const okOrigin = await get("/api/copilot-session", {
+      origin: goodOrigin,
+      authorization: `Bearer ${token}`,
+    });
+    assert.equal(okOrigin.status, 200, `expected 200 for Origin=${goodOrigin}`);
+    assert.equal(okOrigin.json.authenticated, true);
+  }
+  assert.equal(providerCalls, 4);
 
   // Probes E & E2: bridgeToken=null fails closed with 503 (never leaks, even on Bearer null)
   const unconfigured = createBridgeServer({

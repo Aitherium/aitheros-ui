@@ -93,9 +93,15 @@ test("only accepts supported app and local webview origins", () => {
   assert.equal(originAllowed("http://127.0.0.1:5175"), true);
   assert.equal(originAllowed("http://localhost:5175"), true);
   assert.equal(originAllowed("codex-app://codex"), true);
+  assert.equal(originAllowed(""), false);
   assert.equal(originAllowed("null"), false);
   assert.equal(originAllowed("https://example.com"), false);
   assert.equal(originAllowed("codex://settings"), false);
+  assert.equal(originAllowed("http://127.0.0.1:94460"), false);
+  assert.equal(originAllowed("http://localhost:94460"), false);
+  assert.equal(originAllowed("http://127.0.0.1:65536"), false);
+  assert.equal(originAllowed("http://127.0.0.1:0"), false);
+  assert.equal(originAllowed("http://127.0.0.1:080"), false);
   assert.equal(originAllowed(undefined), true);
 });
 
@@ -654,6 +660,11 @@ test("bearer: token resolves env first, then ~/.aither/harness_token, else null"
 test("bearer: bearerOk is exact and never matches an empty or whitespace token", () => {
   const req = (authorization) => ({ headers: authorization ? { authorization } : {} });
   assert.equal(bearerOk(req("Bearer abc"), "abc"), true);
+  assert.equal(bearerOk(req("bearer abc"), "abc"), true);
+  assert.equal(bearerOk(req("Bearer\tabc"), "abc"), false);
+  assert.equal(bearerOk(req("Bearer  abc"), "abc"), false);
+  assert.equal(bearerOk(req("Bearer abc "), "abc"), false);
+  assert.equal(bearerOk(req("Bearer abc\t"), "abc"), false);
   assert.equal(bearerOk(req("Bearer abcd"), "abc"), false);
   assert.equal(bearerOk(req("Bearer ab"), "abc"), false);
   assert.equal(bearerOk(req("Bearer "), ""), false);
@@ -699,16 +710,44 @@ test("copilot-session: requires bearer auth, preserves Origin 403, normalizes qu
   assert.equal(probeB.status, 401);
   assert.equal(probeB.body.includes("secret-"), false);
 
-  const probeC = await requestServer(address, {
+  const probeTabBearer = await requestServer(address, {
     path: "/api/copilot-session",
-    headers: {
-      origin: "https://evil.example",
-      authorization: "Bearer bridge-secret-123",
-    },
+    headers: { authorization: "Bearer\tbridge-secret-123" },
   });
-  assert.equal(probeC.status, 403);
-  assert.equal(probeC.body.includes("secret-"), false);
+  assert.equal(probeTabBearer.status, 401);
+  assert.equal(probeTabBearer.body.includes("secret-"), false);
   assert.equal(providerCalls, 0);
+
+  for (const badOrigin of [
+    "https://evil.example",
+    "http://127.0.0.1:47931.evil.com",
+    "http://127.0.0.1:94460",
+    "http://localhost:94460",
+    "http://127.0.0.1:0",
+    "http://127.0.0.1:9999",
+    "null",
+    "",
+  ]) {
+    const blocked = await requestServer(address, {
+      path: "/api/copilot-session",
+      headers: {
+        origin: badOrigin,
+        authorization: "Bearer bridge-secret-123",
+      },
+    });
+    assert.equal(blocked.status, 403, `expected 403 for Origin=${JSON.stringify(badOrigin)}`);
+    assert.equal(blocked.body.includes("secret-"), false);
+  }
+  assert.equal(providerCalls, 0);
+
+  // /copilot/* non-session paths must also reject empty Origin and out-of-range TCP ports.
+  for (const badAssetOrigin of ["", "http://127.0.0.1:94460", "http://localhost:94460"]) {
+    const blockedAsset = await requestServer(address, {
+      path: "/copilot/sidepanel.html",
+      headers: { origin: badAssetOrigin },
+    });
+    assert.equal(blockedAsset.status, 403, `expected 403 on /copilot/* for Origin=${JSON.stringify(badAssetOrigin)}`);
+  }
 
   const probeMethod = await requestServer(address, {
     path: "/api/copilot-session",
@@ -724,6 +763,23 @@ test("copilot-session: requires bearer auth, preserves Origin 403, normalizes qu
   assert.equal(probeD.status, 200);
   assert.deepEqual(JSON.parse(probeD.body), secret);
   assert.equal(providerCalls, 1);
+
+  for (const goodOrigin of [
+    "http://127.0.0.1:47931",
+    "http://127.0.0.1:9446",
+    `http://127.0.0.1:${address.port}`,
+  ]) {
+    const allowed = await requestServer(address, {
+      path: "/api/copilot-session",
+      headers: {
+        origin: goodOrigin,
+        authorization: "Bearer bridge-secret-123",
+      },
+    });
+    assert.equal(allowed.status, 200, `expected 200 for Origin=${goodOrigin}`);
+    assert.deepEqual(JSON.parse(allowed.body), secret);
+  }
+  assert.equal(providerCalls, 4);
 
   const noTokenBridge = createBridgeServer({
     port: 0,
