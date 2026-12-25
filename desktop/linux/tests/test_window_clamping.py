@@ -223,6 +223,7 @@ def test_open_app_recalls_and_clamps_existing_offscreen_window(tmp_path: Path) -
 def test_layout_mode_zen_applies_synchronous_work_area_and_never_clips_bottom(tmp_path: Path, monkeypatch) -> None:
     lm = _load_script("awnix_layout_mode_m3", "awnix-layout-mode")
     monkeypatch.setattr(lm, "STATE_FILE", tmp_path / "layout-mode.json")
+    monkeypatch.setattr(lm, "_stage_ipc", lambda *_a, **_kw: None)
     monkeypatch.setattr(lm, "_osd", lambda *_a, **_kw: None)
     monkeypatch.setattr(lm.time, "sleep", lambda _s: None)
 
@@ -295,6 +296,21 @@ def test_layout_mode_zen_applies_synchronous_work_area_and_never_clips_bottom(tm
         ev[0] == "popen" and "awnix-shell-mode" in ev[1][0] and ev[1][1] == "on"
         for ev in events
     )
+
+
+def test_layout_mode_stage_ipc_isolated_when_state_file_redirected(tmp_path: Path, monkeypatch) -> None:
+    """Regression lock: redirecting STATE_FILE to tmp_path must NEVER leak `off`/`on` IPC to live host awnix-stage.sock."""
+    lm = _load_script("awnix_layout_mode_ipc_iso", "awnix-layout-mode")
+    monkeypatch.setattr(lm, "STATE_FILE", tmp_path / "layout-mode.json")
+    connect_calls: List[str] = []
+
+    class _BoomSock:
+        def __init__(self, *_a, **_kw):
+            connect_calls.append("socket_created")
+
+    monkeypatch.setattr(lm.socket, "socket", _BoomSock)
+    assert lm._stage_ipc({"cmd": "off"}) is None
+    assert not connect_calls, "Redirected STATE_FILE must skip live host STAGE_SOCK IPC"
 
 
 def test_layout_mode_clamp_stacked_positions_resizes_and_clamps_bottom(monkeypatch) -> None:
@@ -370,6 +386,7 @@ def test_mmo_hotbar_bridge_calibration_and_aither_click(tmp_path: Path, monkeypa
 
     monkeypatch.setattr(hb, "_hyprctl", fake_hyprctl)
     monkeypatch.setattr(hb, "_is_tile_layout_mode", lambda: False)
+    monkeypatch.setattr(hb, "_is_stage_manager_active", lambda: False)
     ok = hb._focus_existing_window("command center")
     assert ok is True
     batches = [c[1] for c in hypr_calls if c[0] == "--batch"]
