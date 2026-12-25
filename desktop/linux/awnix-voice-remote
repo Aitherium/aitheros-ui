@@ -54,6 +54,82 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_PORT = int(os.environ.get("AWNIX_VOICE_REMOTE_PORT", "9448"))
+WIN_CLASS_HINTS = ("voice-remote", "awnix-voice-remote", "aither mesh remote")
+WIN_TITLE_HINTS = ("aither mesh remote", "aither watch")
+WIN_CONTROLS_PATHS = (
+    "/api/win/close",
+    "/api/win/minimize",
+    "/api/win/fullscreen",
+    "/api/win/drag_start",
+    "/api/win/drag_move",
+)
+
+for _d in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
+    if _d.is_dir() and str(_d) not in sys.path:
+        sys.path.insert(0, str(_d))
+try:
+    import awnix_win_controls as _wc  # type: ignore
+except Exception:
+    _wc = None
+
+_FALLBACK_WIN_CSS = (
+    ".win-controls{display:flex;align-items:center;gap:2px;margin-left:4px;padding-left:8px;"
+    "border-left:1px solid rgba(255,255,255,.08);flex-shrink:0}"
+    ".win-btn{width:28px;height:26px;display:inline-flex;align-items:center;justify-content:center;"
+    "background:transparent;color:#9096a2;border:none;border-radius:5px;font-size:12px;cursor:pointer;padding:0}"
+    ".win-btn:hover{background:#1f2228;color:#e6e8ec}"
+    ".win-btn.win-close:hover{background:#c94a53;color:#fff}"
+)
+_FALLBACK_WIN_HTML = (
+    '<div class="win-controls" aria-label="Window controls">'
+    '<button class="win-btn" id="btn-win-min" type="button" title="Minimize">─</button>'
+    '<button class="win-btn" id="btn-win-max" type="button" title="Maximize / Restore">□</button>'
+    '<button class="win-btn win-close" id="btn-win-close" type="button" title="Close (Ctrl+W)">✕</button>'
+    "</div>"
+)
+_FALLBACK_MODAL_HTML = (
+    '<div id="awnix-modal" role="dialog" aria-modal="true" style="display:none;position:fixed;inset:0;'
+    'align-items:center;justify-content:center;background:rgba(0,0,0,.56);z-index:300">'
+    '<div style="width:min(400px,92vw);background:#16181c;border:1px solid rgba(255,255,255,.16);border-radius:8px;padding:16px">'
+    '<div id="awnix-modal-title" style="font-size:14px;font-weight:600;color:#e6e8ec"></div>'
+    '<div id="awnix-modal-msg" style="font-size:12.5px;color:#9096a2;display:none"></div>'
+    '<input id="awnix-modal-input" type="text" style="display:none;width:100%;margin-top:8px" />'
+    '<div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px">'
+    '<button id="awnix-modal-cancel" type="button">Cancel</button>'
+    '<button id="awnix-modal-ok" type="button">Confirm</button></div></div></div>'
+)
+
+
+def _win_send_bytes(handler: Any, code: int, body: bytes, ctype: str) -> bool:
+    if _wc is not None and hasattr(_wc, "send_bytes_safe"):
+        return bool(_wc.send_bytes_safe(handler, code, body, ctype))
+    try:
+        handler.send_response(code)
+        handler.send_header("Content-Type", ctype)
+        handler.send_header("Content-Length", str(len(body)))
+        handler.send_header("Cache-Control", "no-store")
+        handler.end_headers()
+        handler.wfile.write(body)
+        return True
+    except (BrokenPipeError, ConnectionResetError):
+        return False
+
+
+def _win_handle(path: str) -> tuple[int, dict[str, Any]]:
+    if _wc is not None and hasattr(_wc, "handle_win_control"):
+        return _wc.handle_win_control(path, class_hints=WIN_CLASS_HINTS, title_hints=WIN_TITLE_HINTS)
+    return 503, {"ok": False, "error": "awnix_win_controls unavailable"}
+
+
+def _inject_win_controls(html_doc: str) -> str:
+    css = getattr(_wc, "WIN_CONTROLS_CSS", _FALLBACK_WIN_CSS) if _wc is not None else _FALLBACK_WIN_CSS
+    controls = getattr(_wc, "WIN_CONTROLS_HTML", _FALLBACK_WIN_HTML) if _wc is not None else _FALLBACK_WIN_HTML
+    modal = getattr(_wc, "MODAL_HTML", _FALLBACK_MODAL_HTML) if _wc is not None else _FALLBACK_MODAL_HTML
+    js = getattr(_wc, "WIN_CONTROLS_JS", "") if _wc is not None else ""
+    out = html_doc.replace("</style>", f"{css}\n</style>", 1)
+    out = out.replace("<!--AWNIX_WIN_CONTROLS-->", controls, 1)
+    tail = f"{modal}\n" + (f"<script>{js}</script>\n" if js else "")
+    return out.replace("</body>", f"{tail}</body>", 1)
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "aither"
 TOKEN_FILE = CONFIG_DIR / "voice-remote.token"
 CERT_FILE = CONFIG_DIR / "voice-remote.crt"
@@ -793,6 +869,7 @@ MOBILE_HTML = r"""<!doctype html>
     <a class="pill" href="/watch">Watch UI</a>
     <a class="pill" id="pairLink" href="/pair">Pair QR</a>
     <span class="pill" id="hostPill">connecting...</span>
+    <!--AWNIX_WIN_CONTROLS-->
   </div>
 </header>
 
@@ -882,7 +959,9 @@ async function refreshPeers() {
   try {
     const r = await fetch("/api/peers", { headers: hdrs() });
     if (r.status === 401) {
-      token = prompt("Enter Aither Mesh Voice token:") || "";
+      token = typeof window.showInputModal === "function"
+        ? (await window.showInputModal({ title: "Voice Remote Token", message: "Enter Aither Mesh Voice token:", placeholder: "token", confirmLabel: "Connect" }) || "")
+        : "";
       if (token) { localStorage.setItem("awnix_vr_token", token); return refreshPeers(); }
       return;
     }
@@ -1106,7 +1185,9 @@ function wav16k(arrs, sr) {
 worb.onclick = async () => {
   if (!rec) {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      const q = prompt("Say or type command:");
+      const q = typeof window.showInputModal === "function"
+        ? await window.showInputModal({ title: "Voice Command", message: "Say or type command:", placeholder: "mesh status", confirmLabel: "Send" })
+        : null;
       if (q) runWatch(q);
       return;
     }
@@ -1120,7 +1201,9 @@ worb.onclick = async () => {
       s.connect(proc); proc.connect(actx.destination);
       rec = true; worb.className = "rec"; worb.textContent = "SEND"; wout.textContent = "Listening...";
     } catch {
-      const q = prompt("Dictate command:");
+      const q = typeof window.showInputModal === "function"
+        ? await window.showInputModal({ title: "Dictate Command", message: "Type command:", placeholder: "mesh status", confirmLabel: "Send" })
+        : null;
       if (q) runWatch(q);
     }
   } else {
@@ -1281,21 +1364,11 @@ def make_handler(
     class VoiceRemoteHandler(BaseHTTPRequestHandler):
         def _send_json(self, code: int, payload: dict[str, Any]) -> None:
             raw = json.dumps(payload).encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(raw)
+            _win_send_bytes(self, code, raw, "application/json")
 
         def _send_text(self, code: int, text: str) -> None:
             raw = text.encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(raw)
+            _win_send_bytes(self, code, raw, "text/plain; charset=utf-8")
 
         def _authed(self) -> bool:
             auth = self.headers.get("Authorization", "")
@@ -1314,20 +1387,12 @@ def make_handler(
             parsed = urllib.parse.urlparse(self.path)
             qs = urllib.parse.parse_qs(parsed.query)
             if parsed.path in ("/", "/index.html"):
-                body = MOBILE_HTML.encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                body = _inject_win_controls(MOBILE_HTML).encode("utf-8")
+                _win_send_bytes(self, 200, body, "text/html; charset=utf-8")
                 return
             if parsed.path == "/watch":
-                body = WATCH_HTML.encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                body = _inject_win_controls(WATCH_HTML).encode("utf-8")
+                _win_send_bytes(self, 200, body, "text/html; charset=utf-8")
                 return
             if parsed.path == "/pair":
                 if not (self._authed() or (allow_loopback_pair and self._is_loopback())):
@@ -1340,12 +1405,7 @@ def make_handler(
                     port=srv_port,
                     peers=probe_mesh_peers(peer_map, token, node_id),
                 ).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(page)))
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                self.wfile.write(page)
+                _win_send_bytes(self, 200, page, "text/html; charset=utf-8")
                 return
             if parsed.path == "/health":
                 self._send_json(200, {"status": "ok", "node_id": node_id})
@@ -1420,6 +1480,8 @@ def make_handler(
                                 self.wfile.write(chunk)
                                 self.wfile.flush()
                         return
+                    except (BrokenPipeError, ConnectionResetError):
+                        return
                     except Exception:
                         if opened:
                             return
@@ -1439,10 +1501,23 @@ def make_handler(
             self._send_json(404, {"error": "not found"})
 
         def do_POST(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path.rstrip("/") in WIN_CONTROLS_PATHS:
+                if not (self._is_loopback() or self._authed()):
+                    self._send_json(401, {"error": "unauthorized"})
+                    return
+                try:
+                    n = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    n = 0
+                if n > 0:
+                    self.rfile.read(min(n, 65536))
+                code, res = _win_handle(parsed.path)
+                self._send_json(code, res)
+                return
             if not self._authed():
                 self._send_json(401, {"error": "unauthorized"})
                 return
-            parsed = urllib.parse.urlparse(self.path)
             qs = urllib.parse.parse_qs(parsed.query)
             try:
                 length = int(self.headers.get("Content-Length", "0"))
