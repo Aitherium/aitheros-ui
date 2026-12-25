@@ -14,7 +14,7 @@ Support Assist session is active (`~/.local/state/awnix/support-assist-active.js
   themes, with session `tenant` taking precedence when active.
 - Uses `KeyboardMode.NONE`, `Layer.OVERLAY`, `Edge.TOP` (top-center), and
   `exclusive_zone = 0` so it NEVER steals keyboard focus or shifts windows.
-- Clicking `[End]` runs `adk mesh stream assist-end` immediately.
+- Clicking `[End]` runs `awnix-remote assist-end` immediately.
 
 CLI:
   awnix-support-hud [--daemon] [--state-file PATH] [--home PATH]
@@ -79,6 +79,18 @@ def resolve_state_file(
         return Path(env_override).expanduser()
     base = (home or Path.home()).expanduser()
     return base / DEFAULT_STATE_REL
+
+
+def resolve_remote_bin(home: Optional[Path] = None) -> str:
+    """Locate `awnix-remote` cleanly without assuming hardcoded usernames."""
+    base = (home or Path.home()).expanduser()
+    cand = base / ".local" / "bin" / "awnix-remote"
+    if cand.is_file() and os.access(cand, os.X_OK):
+        return str(cand)
+    found = shutil.which("awnix-remote")
+    if found:
+        return found
+    return str(cand)
 
 
 def resolve_adk_bin(home: Optional[Path] = None) -> str:
@@ -468,13 +480,14 @@ button.sh-end:active {{
 
 def end_support_session(
     *,
+    remote_bin: Optional[str] = None,
     adk_bin: Optional[str] = None,
     home: Optional[Path] = None,
     timeout: float = 12.0,
 ) -> Tuple[int, str]:
-    """Terminate the active Live Support session immediately via `adk mesh stream assist-end`."""
-    exe = adk_bin or resolve_adk_bin(home=home)
-    cmd = [exe, "mesh", "stream", "assist-end"]
+    """Terminate the active Live Support session immediately via `awnix-remote assist-end`."""
+    exe = remote_bin or adk_bin or resolve_remote_bin(home=home)
+    cmd = [exe, "assist-end"]
     try:
         proc = subprocess.run(
             cmd,
@@ -516,7 +529,7 @@ def build_render_snapshot(
         "css_classes": css_classes,
         "border_color": border_color,
         "css_bytes": len(css_bytes),
-        "end_command": [resolve_adk_bin(home=home), "mesh", "stream", "assist-end"],
+        "end_command": [resolve_remote_bin(home=home), "assist-end"],
         "layer_shell": {
             "layer": "OVERLAY",
             "anchor": "TOP",
@@ -634,7 +647,7 @@ def run_hud_daemon(
         end_btn.add_css_class("sh-end")
         end_btn.set_focusable(False)
         end_btn.set_can_focus(False)
-        end_btn.set_tooltip_text("End Live Support Assist session immediately (adk mesh stream assist-end)")
+        end_btn.set_tooltip_text("End Live Support Assist session immediately (awnix-remote assist-end)")
 
         for child in (glyph_lbl, brand_lbl, sep1, timer_lbl, sep2, mode_lbl, end_btn):
             pill.append(child)

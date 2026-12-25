@@ -60,6 +60,13 @@ DOMAIN_TAB_MAP = {
     "ext": "aither",
     "fleet": "wifi",
     "network": "wifi",
+    "remote": "wifi",
+    "remote_desktop": "wifi",
+    "remote-desktop": "wifi",
+    "share": "wifi",
+    "screen": "wifi",
+    "screenshare": "wifi",
+    "screen-share": "wifi",
     "phone": "wifi",
     "phonelink": "wifi",
     "phone_link": "wifi",
@@ -1124,8 +1131,19 @@ def parse_tailscale_status(raw: str) -> Dict[str, Any]:
     return out
 
 
-_REMOTE_DESKTOP_CACHE: Dict[str, Any] = {"ts": 0.0, "data": {"hosts": [], "moonlight_installed": False}}
+_REMOTE_DESKTOP_CACHE: Dict[str, Any] = {
+    "ts": 0.0,
+    "data": {
+        "hosts": [],
+        "moonlight_installed": False,
+        "remmina_installed": False,
+        "sunshine_installed": False,
+        "self_share": {},
+        "apps": {},
+    },
+}
 _REMOTE_DESKTOP_TTL_S = 15.0
+_REMOTE_INFRA_HOSTS = frozenset({"aitheros-fleet-subnet", "aitheros-mesh-core"})
 
 
 def _probe_tcp_fast(host: str, port: int, timeout: float = 0.8) -> bool:
@@ -1139,23 +1157,70 @@ def _probe_tcp_fast(host: str, port: int, timeout: float = 0.8) -> bool:
         sock.close()
 
 
+def _probe_awnix_remote_status(ip: str, port: int = 9449, timeout: float = 0.8) -> Optional[Dict[str, Any]]:
+    """Verify http://<ip>:9449/api/status is a live awnix-remote screen server (not voice-remote)."""
+    if not _probe_tcp_fast(ip, port, timeout=min(0.55, timeout)):
+        return None
+    try:
+        import urllib.request
+
+        req = urllib.request.Request(
+            f"http://{ip}:{port}/api/status",
+            headers={"Accept": "application/json", "User-Agent": "awnix-cc-remote-probe/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                return None
+            doc = json.loads(resp.read(8192).decode("utf-8", "ignore"))
+            if isinstance(doc, dict) and doc.get("ok") and isinstance(doc.get("monitor"), dict):
+                return doc
+    except Exception:
+        return None
+    return None
+
+
+def _flatpak_app_installed(app_id: str) -> bool:
+    if not shutil.which("flatpak"):
+        return False
+    rc_fp, _ = _run_cmd(["flatpak", "info", app_id], timeout=1.2)
+    return rc_fp == 0
+
+
 def collect_remote_desktop_telemetry(ts_raw: str = "", *, force: bool = False) -> Dict[str, Any]:
-    """Cached background probe for Sunshine remote desktop hosts across AitherMesh."""
+    """Cached background probe for ALL AitherMesh remote desktop, screen-share & SSH peers plus local tools."""
     now = time.time()
     if not force and (now - float(_REMOTE_DESKTOP_CACHE.get("ts") or 0.0)) < _REMOTE_DESKTOP_TTL_S:
         return dict(_REMOTE_DESKTOP_CACHE["data"])
 
-    moonlight_ok = False
-    if shutil.which("moonlight") or shutil.which("moonlight-qt"):
-        moonlight_ok = True
-    elif shutil.which("flatpak"):
-        rc_fp, _ = _run_cmd(["flatpak", "info", "com.moonlight_stream.Moonlight"], timeout=1.2)
-        moonlight_ok = rc_fp == 0
+    awbeam_local = Path.home() / ".local" / "bin" / "awbeam"
+    moonlight_ok = bool(
+        (awbeam_local.is_file() and os.access(awbeam_local, os.X_OK))
+        or shutil.which("awbeam")
+        or shutil.which("moonlight")
+        or shutil.which("moonlight-qt")
+        or _flatpak_app_installed("com.moonlight_stream.Moonlight")
+    )
+    remmina_ok = bool(shutil.which("remmina") or _flatpak_app_installed("org.remmina.Remmina"))
+    sunshine_ok = bool(shutil.which("sunshine") or _flatpak_app_installed("dev.lizardbyte.app.Sunshine"))
+    gpu_rec_ok = _flatpak_app_installed("com.dec05eba.gpu_screen_recorder")
+    kooha_ok = _flatpak_app_installed("io.github.seadve.Kooha")
+    record_ok = bool((Path.home() / ".local" / "bin" / "awnix-record").is_file() or shutil.which("awnix-record"))
+    capture_ok = bool((Path.home() / ".local" / "bin" / "awnix-capture").is_file() or shutil.which("awnix-capture"))
+    support_ok = bool((Path.home() / ".local" / "bin" / "awnix-support").is_file() or shutil.which("awnix-support"))
 
-    peers_to_probe: List[Dict[str, str]] = []
+    self_ip = ""
+    self_hostname = socket.gethostname()
+    peers_to_probe: List[Dict[str, Any]] = []
     if ts_raw and ts_raw.strip():
         try:
             doc = json.loads(ts_raw)
+            self_doc = doc.get("Self") or {}
+            if isinstance(self_doc, dict):
+                s_ips = [str(ip) for ip in (self_doc.get("TailscaleIPs") or []) if ":" not in str(ip)]
+                if s_ips:
+                    self_ip = s_ips[0]
+                if self_doc.get("HostName"):
+                    self_hostname = str(self_doc["HostName"])
             for raw_p in (doc.get("Peer") or {}).values():
                 if not isinstance(raw_p, dict) or not raw_p.get("Online"):
                     continue
@@ -1165,7 +1230,7 @@ def collect_remote_desktop_telemetry(ts_raw: str = "", *, force: bool = False) -
                 peers_to_probe.append({
                     "mesh_hostname": str(raw_p.get("HostName") or ips[0]),
                     "ip": ips[0],
-                    "os": str(raw_p.get("OS") or ""),
+                    "os": str(raw_p.get("OS") or "mesh"),
                 })
         except Exception:
             pass
@@ -1176,16 +1241,26 @@ def collect_remote_desktop_telemetry(ts_raw: str = "", *, force: bool = False) -
         import urllib.request
         import xml.etree.ElementTree as ET
 
-        def _probe_one(p: Dict[str, str]) -> Optional[Dict[str, Any]]:
+        def _probe_one(p: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             ip = p["ip"]
-            ok_http = _probe_tcp_fast(ip, 47989, timeout=0.9)
-            ok_ui = _probe_tcp_fast(ip, 47990, timeout=0.9)
-            if not (ok_http or ok_ui):
+            mh = p["mesh_hostname"]
+            ok_http = _probe_tcp_fast(ip, 47989, timeout=0.75)
+            ok_ui = _probe_tcp_fast(ip, 47990, timeout=0.75)
+            sunshine_live = ok_http or ok_ui
+            remote_doc = _probe_awnix_remote_status(ip, 9449, timeout=0.8)
+            remote_live = remote_doc is not None
+            vnc_live = _probe_tcp_fast(ip, 5900, timeout=0.45)
+            rdp_live = _probe_tcp_fast(ip, 3389, timeout=0.45)
+            ssh_live = _probe_tcp_fast(ip, 22, timeout=0.55)
+
+            # Skip silent pure-infra subnet/mesh routers with no remote or SSH endpoints
+            if mh.lower() in _REMOTE_INFRA_HOSTS and not (sunshine_live or remote_live or vnc_live or rdp_live or ssh_live):
                 return None
-            display_name = p["mesh_hostname"]
+
+            display_name = mh
             if ok_http:
                 try:
-                    with urllib.request.urlopen(f"http://{ip}:47989/serverinfo", timeout=1.0) as resp:
+                    with urllib.request.urlopen(f"http://{ip}:47989/serverinfo", timeout=0.9) as resp:
                         if resp.status == 200:
                             root = ET.fromstring(resp.read(4096).decode("utf-8", "ignore"))
                             hn = root.find("hostname")
@@ -1193,23 +1268,90 @@ def collect_remote_desktop_telemetry(ts_raw: str = "", *, force: bool = False) -
                                 display_name = hn.text.strip()
                 except Exception:
                     pass
+            elif remote_doc and remote_doc.get("hostname"):
+                display_name = str(remote_doc["hostname"])
+
+            mon = (remote_doc or {}).get("monitor") if isinstance(remote_doc, dict) else None
+            res_str = ""
+            if isinstance(mon, dict) and mon.get("width") and mon.get("height"):
+                res_str = f"{int(mon['width'])}×{int(mon['height'])}"
+
+            transports: List[str] = []
+            if sunshine_live:
+                transports.append("sunshine")
+            if remote_live:
+                transports.append("awnix_remote")
+            if rdp_live:
+                transports.append("rdp")
+            if vnc_live:
+                transports.append("vnc")
+            if ssh_live:
+                transports.append("ssh")
+
+            has_screen = sunshine_live or remote_live or rdp_live or vnc_live
             return {
                 "name": display_name,
-                "mesh_hostname": p["mesh_hostname"],
+                "mesh_hostname": mh,
                 "ip": ip,
                 "os": p["os"],
+                "online": True,
+                "has_screen": has_screen,
+                "transports": transports,
                 "http_open": ok_http,
                 "webui_open": ok_ui,
+                "sunshine_open": sunshine_live,
                 "webui_url": f"https://{ip}:47990/",
+                "remote_web_open": remote_live,
+                "remote_url": f"http://{ip}:9449/",
+                "resolution": res_str,
+                "vnc_open": vnc_live,
+                "rdp_open": rdp_live,
+                "ssh_open": ssh_live,
             }
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(peers_to_probe))) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(10, len(peers_to_probe))) as pool:
             for res in pool.map(_probe_one, peers_to_probe):
                 if res is not None:
                     hosts.append(res)
-        hosts.sort(key=lambda h: (h["name"].lower(), h["ip"]))
+        hosts.sort(
+            key=lambda h: (
+                0 if h["sunshine_open"] else (1 if h["remote_web_open"] else (2 if h["has_screen"] else 3)),
+                h["name"].lower(),
+                h["ip"],
+            )
+        )
 
-    data = {"hosts": hosts, "moonlight_installed": moonlight_ok}
+    self_remote_local = _probe_tcp_fast("127.0.0.1", 9449, timeout=0.3)
+    self_remote_mesh = bool(self_ip and _probe_tcp_fast(self_ip, 9449, timeout=0.35))
+    self_sun_live = _probe_tcp_fast("127.0.0.1", 47989, timeout=0.3) or _probe_tcp_fast("127.0.0.1", 47990, timeout=0.3)
+    self_share = {
+        "hostname": self_hostname,
+        "mesh_ip": self_ip,
+        "remote_running": self_remote_local,
+        "remote_mesh_bound": self_remote_mesh,
+        "remote_url": f"http://{self_ip or '127.0.0.1'}:9449/",
+        "sunshine_running": self_sun_live,
+        "sunshine_installed": sunshine_ok,
+        "sunshine_url": f"https://{self_ip or '127.0.0.1'}:47990/",
+    }
+
+    data = {
+        "hosts": hosts,
+        "moonlight_installed": moonlight_ok,
+        "remmina_installed": remmina_ok,
+        "sunshine_installed": sunshine_ok,
+        "self_share": self_share,
+        "apps": {
+            "moonlight": moonlight_ok,
+            "sunshine": sunshine_ok,
+            "remmina": remmina_ok,
+            "record": record_ok,
+            "capture": capture_ok,
+            "gpu_recorder": gpu_rec_ok,
+            "kooha": kooha_ok,
+            "support": support_ok,
+        },
+    }
     _REMOTE_DESKTOP_CACHE["ts"] = now
     _REMOTE_DESKTOP_CACHE["data"] = data
     return dict(data)
@@ -4688,12 +4830,21 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 _render_wifi_rows(state["wifi_filter"])
 
                 _add_divider()
-                # Remote Desktop (Sunshine + Moonlight over AitherMesh) — above the fold!
-                rd = w.get("remote_desktop") or {"hosts": [], "moonlight_installed": False}
+                # Remote Desktop & Screen Sharing Hub (ALL AitherMesh machines + Self Share + Tools) — above the fold!
+                rd = w.get("remote_desktop") or {"hosts": [], "moonlight_installed": False, "self_share": {}, "apps": {}}
                 rd_hosts = list(rd.get("hosts") or [])
                 rd_ml = bool(rd.get("moonlight_installed"))
+                rd_self = dict(rd.get("self_share") or {})
+                rd_apps = dict(rd.get("apps") or {})
+                rd_screen_cnt = sum(1 for h in rd_hosts if h.get("has_screen") or h.get("sunshine_open") or h.get("remote_web_open"))
+
                 rd_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-                rd_hlbl = Gtk.Label(label=f"REMOTE DESKTOP ({len(rd_hosts)})")
+                rd_count_txt = (
+                    f"{rd_screen_cnt} live · {len(rd_hosts)} mesh"
+                    if rd_hosts
+                    else "0"
+                )
+                rd_hlbl = Gtk.Label(label=f"REMOTE DESKTOP & SCREEN SHARE ({rd_count_txt})")
                 rd_hlbl.add_css_class("cc-sec")
                 rd_hlbl.set_xalign(0.0)
                 rd_hlbl.set_hexpand(True)
@@ -4703,20 +4854,20 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 rd_support_btn.add_css_class("cc-pill")
                 if not sup_state.get("active"):
                     rd_support_btn.add_css_class("accent")
-                rd_support_btn.set_tooltip_text("Request 15-Min Live Support Assist (adk mesh stream assist-request --ttl 15m)")
+                rd_support_btn.set_tooltip_text("Request 15-Min Live Support Assist (awnix-remote assist-request --ttl 15m)")
 
                 def _on_request_support(_b: Any) -> None:
-                    state["wifi_status"] = "Requesting 15-Min Live Support Assist…"
+                    state["wifi_status"] = "Starting 15-Min Live Support Assist…"
                     state["wifi_status_kind"] = "info"
                     _render_tab()
 
                     def _bg_sup_req() -> None:
                         rc_s, out_s = _run_cmd(
-                            [_resolve_bin("adk"), "mesh", "stream", "assist-request", "--ttl", "15m"],
-                            timeout=30.0,
+                            [_resolve_bin("awnix-remote"), "assist-request", "--ttl", "15m"],
+                            timeout=20.0,
                         )
                         msg = (
-                            "15-Min Live Support session active (VIEW-ONLY)"
+                            "15-Min Live Support active (VIEW-ONLY · link copied)"
                             if rc_s == 0
                             else (out_s.strip().splitlines()[-1][:110] if out_s.strip() else "Live Support request failed")
                         )
@@ -4783,7 +4934,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                     end_sup_btn.add_css_class("cc-pill")
                     end_sup_btn.add_css_class("danger")
                     end_sup_btn.set_valign(Gtk.Align.CENTER)
-                    end_sup_btn.set_tooltip_text("End active Live Support Assist session (adk mesh stream assist-end)")
+                    end_sup_btn.set_tooltip_text("End active Live Support Assist session (awnix-remote assist-end)")
 
                     def _on_end_support(_b: Any) -> None:
                         state["wifi_status"] = "Ending Live Support session…"
@@ -4792,7 +4943,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
 
                         def _bg_sup_end() -> None:
                             rc_e, out_e = _run_cmd(
-                                [_resolve_bin("adk"), "mesh", "stream", "assist-end"],
+                                [_resolve_bin("awnix-remote"), "assist-end"],
                                 timeout=15.0,
                             )
                             msg = (
@@ -4818,101 +4969,340 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                     state["support_title_lbl"] = None
                     state["support_active_rendered"] = False
 
+                # 1. THIS DEVICE — Share Your Screen card
+                self_rem_up = bool(rd_self.get("remote_running"))
+                self_sun_up = bool(rd_self.get("sunshine_running"))
+                self_sun_inst = bool(rd_self.get("sunshine_installed", rd.get("sunshine_installed")))
+                self_url = str(rd_self.get("remote_url") or "http://127.0.0.1:9449/")
+                self_host_lbl = str(rd_self.get("hostname") or socket.gethostname())
+                self_share_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                self_share_row.add_css_class("cc-row")
+                if self_rem_up or self_sun_up:
+                    self_share_row.add_css_class("active")
+
+                ss_info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+                ss_info.set_hexpand(True)
+                ss_title = Gtk.Label(
+                    label=f"{'●' if (self_rem_up or self_sun_up) else '○'} Share This Screen ({self_host_lbl})"
+                )
+                ss_title.add_css_class("cc-net-title")
+                ss_title.set_xalign(0.0)
+                ss_title.set_ellipsize(Pango.EllipsizeMode.END)
+                ss_parts = [
+                    "Browser: Live" if self_rem_up else "Browser: Off",
+                    "Sunshine: Live" if self_sun_up else ("Sunshine: Off" if self_sun_inst else ""),
+                    self_url.replace("http://", "").rstrip("/"),
+                ]
+                ss_sub = Gtk.Label(label=" · ".join(p for p in ss_parts if p))
+                ss_sub.add_css_class("cc-net-meta")
+                ss_sub.set_xalign(0.0)
+                ss_sub.set_ellipsize(Pango.EllipsizeMode.END)
+                ss_info.append(ss_title)
+                ss_info.append(ss_sub)
+                self_share_row.append(ss_info)
+
+                ss_view_btn = Gtk.Button(label="Viewer")
+                ss_view_btn.add_css_class("cc-pill")
+                ss_view_btn.set_valign(Gtk.Align.CENTER)
+                ss_view_btn.set_tooltip_text(f"Open Aither Remote Viewer & Phone Twin ({self_url})")
+                ss_view_btn.connect(
+                    "clicked",
+                    lambda *_: (_launch_detached([_resolve_bin("awnix-remote"), "view"]), _hide_window()),
+                )
+                self_share_row.append(ss_view_btn)
+
+                ss_copy_btn = Gtk.Button(label="Copy Link")
+                ss_copy_btn.add_css_class("cc-pill")
+                ss_copy_btn.set_valign(Gtk.Align.CENTER)
+                ss_copy_btn.set_tooltip_text(f"Copy your AitherMesh screen share URL ({self_url})")
+
+                def _on_copy_share_link(_b: Any, _u: str = self_url) -> None:
+                    def _bg_copy() -> None:
+                        rc_c, out_c = _run_cmd([_resolve_bin("awnix-remote"), "share", "copy-link"], timeout=5.0)
+                        copied_u = out_c.strip().splitlines()[-1] if out_c.strip() else _u
+                        GLib.idle_add(
+                            lambda: (
+                                state.update({
+                                    "wifi_status": f"Copied screen share link: {copied_u}" if rc_c == 0 else "Failed to copy share link",
+                                    "wifi_status_kind": "good" if rc_c == 0 else "err",
+                                }),
+                                _render_tab(),
+                                False,
+                            )[2]
+                        )
+
+                    threading.Thread(target=_bg_copy, daemon=True).start()
+
+                ss_copy_btn.connect("clicked", _on_copy_share_link)
+                self_share_row.append(ss_copy_btn)
+
+                if self_sun_inst:
+                    ss_sun_btn = Gtk.Button(label="Stop Sun" if self_sun_up else "Sunshine")
+                    ss_sun_btn.add_css_class("cc-pill")
+                    if self_sun_up:
+                        ss_sun_btn.add_css_class("accent")
+                    ss_sun_btn.set_valign(Gtk.Align.CENTER)
+                    ss_sun_btn.set_tooltip_text("Start/Stop Sunshine NVENC host on this PC for Moonlight streaming")
+
+                    def _on_toggle_sunshine(_b: Any, _was_up: bool = self_sun_up) -> None:
+                        state["wifi_status"] = "Stopping Sunshine host…" if _was_up else "Starting Sunshine NVENC host…"
+                        state["wifi_status_kind"] = "info"
+                        _render_tab()
+
+                        def _bg_sun() -> None:
+                            rc_u, out_u = _run_cmd(
+                                [_resolve_bin("awnix-remote"), "share", "toggle", "--sunshine"],
+                                timeout=12.0,
+                            )
+                            _REMOTE_DESKTOP_CACHE["ts"] = 0.0
+                            cache.refresh_once()
+                            msg = (
+                                ("Sunshine host stopped" if _was_up else "Sunshine NVENC host live (:47989)")
+                                if rc_u == 0
+                                else (out_u.strip().splitlines()[-1][:100] if out_u.strip() else "Sunshine toggle failed")
+                            )
+                            GLib.idle_add(
+                                lambda: (
+                                    state.update({"wifi_status": msg, "wifi_status_kind": "good" if rc_u == 0 else "err"}),
+                                    _render_tab(),
+                                    False,
+                                )[2]
+                            )
+
+                        threading.Thread(target=_bg_sun, daemon=True).start()
+
+                    ss_sun_btn.connect("clicked", _on_toggle_sunshine)
+                    self_share_row.append(ss_sun_btn)
+
+                body_box.append(self_share_row)
+
+                # 2. REMOTE & SCREEN TOOLS quick-launch strip (zero hunting for Moonlight / Remmina / Sunshine / Record!)
+                tool_defs: List[Tuple[str, str, List[str]]] = []
+                if rd_ml:
+                    tool_defs.append((
+                        "Moonlight / awbeam",
+                        "Launch Moonlight / awbeam GPU remote desktop client",
+                        [_resolve_bin("awnix-remote"), "connect", "--gui"],
+                    ))
+                if rd.get("remmina_installed") or rd_apps.get("remmina"):
+                    tool_defs.append((
+                        "Remmina (RDP/VNC)",
+                        "Launch Remmina for RDP, VNC, SPICE & SSH remote desktops",
+                        [_resolve_bin("awnix-remote"), "rdp"],
+                    ))
+                if self_sun_inst:
+                    tool_defs.append((
+                        "Sunshine Web UI",
+                        "Open Sunshine Host Console (:47990)",
+                        [_resolve_bin("awnix-remote"), "connect", "--webui"],
+                    ))
+                if rd_apps.get("record", True):
+                    tool_defs.append((
+                        "Screen Recorder",
+                        "Open Screen Recorder HUD (MP4/GIF + audio)",
+                        [_resolve_bin("awnix-record")],
+                    ))
+                if rd_apps.get("capture", True):
+                    tool_defs.append((
+                        "Capture HUD",
+                        "Screenshot, Annotate, OCR, Record & Ask Aither Vision",
+                        [_resolve_bin("awnix-capture"), "bar"],
+                    ))
+                if rd_apps.get("support", True):
+                    tool_defs.append((
+                        "Support & Assist",
+                        "Open Aither Support, Bug Report & Live Assist window",
+                        [_resolve_bin("awnix-support")],
+                    ))
+                if tool_defs:
+                    tools_grid = Gtk.Grid(column_spacing=5, row_spacing=5)
+                    tools_grid.set_column_homogeneous(True)
+                    for idx_td, (t_lbl, t_tip, t_cmd) in enumerate(tool_defs):
+                        tb = Gtk.Button(label=t_lbl)
+                        tb.add_css_class("cc-pill")
+                        tb.set_tooltip_text(t_tip)
+                        tb.connect(
+                            "clicked",
+                            lambda _b, _c=t_cmd: (_launch_detached(_c), _hide_window()),
+                        )
+                        tools_grid.attach(tb, idx_td % 3, idx_td // 3, 1, 1)
+                    body_box.append(tools_grid)
+
+                # 3. ALL ONLINE MESHED MACHINES (Sunshine, Aither Remote :9449, RDP/VNC, and SSH-only peers!)
                 if rd_hosts:
                     for rh in rd_hosts:
                         rh_ip = str(rh.get("ip") or "")
                         rh_name = str(rh.get("name") or rh_ip)
+                        rh_mh = str(rh.get("mesh_hostname") or rh_name)
                         rh_os = str(rh.get("os") or "mesh")
+                        rh_sun = bool(rh.get("sunshine_open") or rh.get("http_open") or rh.get("webui_open"))
+                        rh_rem = bool(rh.get("remote_web_open"))
+                        rh_rdp = bool(rh.get("rdp_open"))
+                        rh_vnc = bool(rh.get("vnc_open"))
+                        rh_ssh = bool(rh.get("ssh_open"))
+                        rh_has_screen = rh_sun or rh_rem or rh_rdp or rh_vnc
                         rh_ui = str(rh.get("webui_url") or f"https://{rh_ip}:47990/")
+                        rh_rem_url = str(rh.get("remote_url") or f"http://{rh_ip}:9449/")
+                        rh_res = str(rh.get("resolution") or "")
 
                         rd_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
                         rd_row.add_css_class("cc-row")
-                        rd_row.add_css_class("active")
+                        if rh_has_screen:
+                            rd_row.add_css_class("active")
 
                         rd_info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
                         rd_info.set_hexpand(True)
-                        rd_title = Gtk.Label(label=f"● {rh_name}")
+                        rd_title = Gtk.Label(label=f"{'●' if rh_has_screen else '○'} {rh_name}")
                         rd_title.add_css_class("cc-net-title")
                         rd_title.set_xalign(0.0)
                         rd_title.set_ellipsize(Pango.EllipsizeMode.END)
-                        rd_sub = Gtk.Label(label=f"{rh_ip} · {rh_os} · Sunshine Live")
+
+                        cap_tags: List[str] = []
+                        if rh_sun:
+                            cap_tags.append("Sunshine Live")
+                        if rh_rem:
+                            cap_tags.append(f"Screen Share{f' {rh_res}' if rh_res else ''}")
+                        if rh_rdp:
+                            cap_tags.append("RDP")
+                        if rh_vnc:
+                            cap_tags.append("VNC")
+                        if not cap_tags:
+                            if rh_mh.lower() == "desktop-wsl":
+                                cap_tags.append("WSL2 · SSH (stream Windows host .0.8)")
+                            elif rh_ssh:
+                                cap_tags.append("Online · SSH (no display stream)")
+                            else:
+                                cap_tags.append("Online on Mesh")
+                        rd_sub = Gtk.Label(label=f"{rh_ip} · {rh_os} · {' · '.join(cap_tags)}")
                         rd_sub.add_css_class("cc-net-meta")
                         rd_sub.set_xalign(0.0)
+                        rd_sub.set_ellipsize(Pango.EllipsizeMode.END)
                         rd_info.append(rd_title)
                         rd_info.append(rd_sub)
                         rd_row.append(rd_info)
 
-                        stream_btn = Gtk.Button(label="Stream")
-                        stream_btn.add_css_class("cc-pill")
-                        stream_btn.add_css_class("accent")
-                        stream_btn.set_valign(Gtk.Align.CENTER)
-                        stream_btn.set_tooltip_text(f"Stream {rh_name} Desktop via Moonlight")
+                        if rh_sun:
+                            stream_btn = Gtk.Button(label="Stream")
+                            stream_btn.add_css_class("cc-pill")
+                            stream_btn.add_css_class("accent")
+                            stream_btn.set_valign(Gtk.Align.CENTER)
+                            stream_btn.set_tooltip_text(f"Stream {rh_name} Desktop via Moonlight / awbeam")
+                            stream_btn.connect(
+                                "clicked",
+                                lambda _b, _ip=rh_ip: (
+                                    _launch_detached([_resolve_bin("awnix-remote"), "connect", _ip]),
+                                    _hide_window(),
+                                ),
+                            )
+                            rd_row.append(stream_btn)
 
-                        def _on_stream(_b: Any, _ip: str = rh_ip) -> None:
-                            adk_bin = _resolve_bin("adk")
-                            if rd_ml:
-                                _launch_detached([adk_bin, "mesh", "stream", "connect", _ip])
-                                _hide_window()
-                            else:
-                                state["wifi_status"] = "Installing Moonlight client…"
+                            rpair_btn = Gtk.Button(label="Pair")
+                            rpair_btn.add_css_class("cc-pill")
+                            rpair_btn.set_valign(Gtk.Align.CENTER)
+                            rpair_btn.set_tooltip_text(f"Pair Moonlight / awbeam with {rh_name}")
+
+                            def _on_auto_pair(_b: Any, _ip: str = rh_ip, _nm: str = rh_name) -> None:
+                                state["wifi_status"] = f"Opening Sunshine pairing for {_nm} ({_ip})…"
                                 state["wifi_status_kind"] = "info"
                                 _render_tab()
-                                threading.Thread(
-                                    target=lambda: (
-                                        _run_cmd([adk_bin, "mesh", "stream", "client", "install", "--yes"], timeout=180.0),
-                                        _launch_detached([adk_bin, "mesh", "stream", "connect", _ip]),
-                                        collect_remote_desktop_telemetry("", force=True),
-                                        cache.refresh_async(),
-                                    ),
-                                    daemon=True,
-                                ).start()
-                                _hide_window()
 
-                        stream_btn.connect("clicked", _on_stream)
+                                def _bg_pair() -> None:
+                                    rc_p, out_p = _run_cmd([_resolve_bin("awnix-remote"), "pair", _ip], timeout=25.0)
+                                    msg = (
+                                        out_p.strip().splitlines()[-1][:110]
+                                        if out_p.strip()
+                                        else (f"Pairing ready for {_nm}" if rc_p == 0 else "Pairing failed")
+                                    )
+                                    GLib.idle_add(
+                                        lambda: (
+                                            state.update({"wifi_status": msg, "wifi_status_kind": "good" if rc_p == 0 else "err"}),
+                                            _render_tab(),
+                                            False,
+                                        )[2]
+                                    )
 
-                        rpair_btn = Gtk.Button(label="Pair")
-                        rpair_btn.add_css_class("cc-pill")
-                        rpair_btn.set_valign(Gtk.Align.CENTER)
-                        rpair_btn.set_tooltip_text(f"Zero-touch off-LAN Sunshine pairing with {rh_name}")
+                                threading.Thread(target=_bg_pair, daemon=True).start()
 
-                        def _on_auto_pair(_b: Any, _ip: str = rh_ip, _nm: str = rh_name) -> None:
-                            state["wifi_status"] = f"Auto-pairing with {_nm} ({_ip})…"
-                            state["wifi_status_kind"] = "info"
-                            _render_tab()
+                            rpair_btn.connect("clicked", _on_auto_pair)
+                            rd_row.append(rpair_btn)
 
-                            def _bg_pair() -> None:
-                                rc_p, out_p = _run_cmd([_resolve_bin("adk"), "mesh", "stream", "pair", _ip], timeout=45.0)
-                                msg = (
-                                    f"Paired with {_nm} — click Stream!"
-                                    if rc_p == 0
-                                    else (out_p.strip().splitlines()[-1][:110] if out_p.strip() else "Pairing failed")
-                                )
-                                GLib.idle_add(
-                                    lambda: (
-                                        state.update({"wifi_status": msg, "wifi_status_kind": "good" if rc_p == 0 else "err"}),
-                                        _render_tab(),
-                                        False,
-                                    )[2]
-                                )
+                            ui_btn = Gtk.Button(label="UI")
+                            ui_btn.add_css_class("cc-pill")
+                            ui_btn.set_valign(Gtk.Align.CENTER)
+                            ui_btn.set_tooltip_text(f"Open Sunshine Web UI ({rh_ui})")
+                            ui_btn.connect(
+                                "clicked",
+                                lambda _b, _u=rh_ui: (_launch_detached([_resolve_bin("awnix-open-app"), _u]), _hide_window()),
+                            )
+                            rd_row.append(ui_btn)
 
-                            threading.Thread(target=_bg_pair, daemon=True).start()
+                        if rh_rem:
+                            view_btn = Gtk.Button(label="View")
+                            view_btn.add_css_class("cc-pill")
+                            if not rh_sun:
+                                view_btn.add_css_class("accent")
+                            view_btn.set_valign(Gtk.Align.CENTER)
+                            view_btn.set_tooltip_text(f"View & control {rh_name} screen ({rh_rem_url})")
+                            view_btn.connect(
+                                "clicked",
+                                lambda _b, _ip=rh_ip: (
+                                    _launch_detached([_resolve_bin("awnix-remote"), "view", _ip]),
+                                    _hide_window(),
+                                ),
+                            )
+                            rd_row.append(view_btn)
 
-                        rpair_btn.connect("clicked", _on_auto_pair)
+                        if rh_rdp:
+                            rdp_btn = Gtk.Button(label="RDP")
+                            rdp_btn.add_css_class("cc-pill")
+                            if not (rh_sun or rh_rem):
+                                rdp_btn.add_css_class("accent")
+                            rdp_btn.set_valign(Gtk.Align.CENTER)
+                            rdp_btn.set_tooltip_text(f"Connect to {rh_name} via Remmina RDP")
+                            rdp_btn.connect(
+                                "clicked",
+                                lambda _b, _ip=rh_ip: (
+                                    _launch_detached([_resolve_bin("awnix-remote"), "rdp", _ip]),
+                                    _hide_window(),
+                                ),
+                            )
+                            rd_row.append(rdp_btn)
 
-                        ui_btn = Gtk.Button(label="UI")
-                        ui_btn.add_css_class("cc-pill")
-                        ui_btn.set_valign(Gtk.Align.CENTER)
-                        ui_btn.set_tooltip_text(f"Open Sunshine Web UI ({rh_ui})")
-                        ui_btn.connect("clicked", lambda _b, _u=rh_ui: (_launch_detached([_resolve_bin("awnix-open-app"), _u]), _hide_window()))
+                        if rh_vnc:
+                            vnc_btn = Gtk.Button(label="VNC")
+                            vnc_btn.add_css_class("cc-pill")
+                            if not (rh_sun or rh_rem or rh_rdp):
+                                vnc_btn.add_css_class("accent")
+                            vnc_btn.set_valign(Gtk.Align.CENTER)
+                            vnc_btn.set_tooltip_text(f"Connect to {rh_name} via Remmina VNC")
+                            vnc_btn.connect(
+                                "clicked",
+                                lambda _b, _ip=rh_ip: (
+                                    _launch_detached([_resolve_bin("awnix-remote"), "vnc", _ip]),
+                                    _hide_window(),
+                                ),
+                            )
+                            rd_row.append(vnc_btn)
 
-                        rd_row.append(stream_btn)
-                        rd_row.append(rpair_btn)
-                        rd_row.append(ui_btn)
+                        if rh_ssh and not rh_sun:
+                            ssh_btn = Gtk.Button(label="SSH")
+                            ssh_btn.add_css_class("cc-pill")
+                            ssh_btn.set_valign(Gtk.Align.CENTER)
+                            ssh_btn.set_tooltip_text(f"Open AitherShell SSH to {rh_mh} ({rh_ip})")
+                            ssh_btn.connect(
+                                "clicked",
+                                lambda _b, _t=rh_mh: (
+                                    _launch_detached([_resolve_bin("awnix-remote"), "ssh", _t]),
+                                    _hide_window(),
+                                ),
+                            )
+                            rd_row.append(ssh_btn)
+
                         body_box.append(rd_row)
                 else:
                     rd_empty = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
                     rd_empty.add_css_class("cc-row")
-                    el = Gtk.Label(label="No Sunshine hosts found on AitherMesh yet — click Scan")
+                    el = Gtk.Label(label="No online AitherMesh peers found yet — click Scan")
                     el.add_css_class("cc-net-meta")
                     el.set_xalign(0.0)
                     el.set_hexpand(True)

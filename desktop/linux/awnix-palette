@@ -238,12 +238,16 @@ QUICK_CONTROLS: List[Dict[str, str]] = [
     {"id": "ctrl-install", "title": "Install App / Runtime (awnix-install)", "subtitle": "Non-root Flatpak, mise, uv, brew, adk pack, Web App & Podman Quadlet installer", "group": "Quick Controls", "kind": "action", "cmd": "awnix-install --gui"},
     {"id": "ctrl-manual", "title": "Living Manual", "subtitle": "Searchable AitherOS & awnix manual synced with awm across all planes & workflows (Super+Shift+H)", "group": "Quick Controls", "kind": "action", "cmd": "awnix-manual"},
     {"id": "ctrl-doctor", "title": "Fix with Aither / Doctor", "subtitle": "Health diagnostics & 1-click self-healing for Hyprland, Voice, awsh, AitherMesh & Snapshots", "group": "Quick Controls", "kind": "action", "cmd": "awnix-doctor --gui"},
-    {"id": "ctrl-remote-stream", "title": "awbeam — Remote Desktop (Home PC)", "subtitle": "Beam into your home Windows/Linux RTX PC over AitherMesh via awbeam + awcast (awbeam, awcast, remote, rdp, sunshine, moonlight, windows)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/adk mesh stream connect"},
-    {"id": "ctrl-awcast-webui", "title": "awcast — Host Console & Guest Shares", "subtitle": "Open awcast host Web UI and manage awnboard/awiam/awshare remote access grants (awcast, awbeam, share, sunshine)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/adk mesh stream connect --webui"},
-    {"id": "ctrl-remote-pair", "title": "awbeam — Zero-Touch Auto-Pair awcast Host", "subtitle": "Automatically pair awbeam with your AitherMesh awcast PC off-LAN (awbeam, awcast, sunshine, moonlight, pair)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/adk mesh stream pair"},
-    {"id": "ctrl-remote-fleet", "title": "Remote Desktop — Fleet & Mesh Hosts (Control Center)", "subtitle": "Open Control Center Fleet tab with 1-click Stream / Pair / Web UI cards (awbeam, awcast, remote, sunshine, moonlight, mesh)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-control-center --tab wifi"},
-    {"id": "ctrl-live-support", "title": "GargBot / AitherOS — Request 15-Min Live Support Assist", "subtitle": "Request a 15-minute live remote support session (view-only by default, HUD countdown) (support, assist, help, gargbot, live support, 15m, remote)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/adk mesh stream assist-request --ttl 15m"},
-    {"id": "ctrl-end-support", "title": "End Active Live Support Session", "subtitle": "Immediately revoke and end the active GargBot / AitherOS Live Support Assist session (end support, stop support, revoke, assist-end, live support, gargbot)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/adk mesh stream assist-end"},
+    {"id": "ctrl-remote-fleet", "title": "Screen Sharing & Remote Desktop Hub (All Mesh Machines)", "subtitle": "View & connect to ALL AitherMesh machines, share this screen, copy link & launch Moonlight/Remmina/Sunshine (screen share, remote desktop, mesh, moonlight, sunshine, remmina, vnc, rdp)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-control-center --tab remote"},
+    {"id": "ctrl-remote-stream", "title": "awbeam / Moonlight — Stream Remote Desktop", "subtitle": "Stream your home Windows/Linux RTX PC over AitherMesh via awbeam / Moonlight (awbeam, awcast, remote desktop, sunshine, moonlight, windows, stream)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-remote connect"},
+    {"id": "ctrl-remote-share-view", "title": "Share This Screen — Aither Remote Viewer (:9449)", "subtitle": "Open your live AitherMesh browser screen viewer, remote input, clipboard & Phone Twin (screen share, share screen, remote viewer, browser, mirror, 9449)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-remote view"},
+    {"id": "ctrl-remote-copy-link", "title": "Copy My Screen Share Link (AitherMesh :9449)", "subtitle": "Copy this device's live AitherMesh screen sharing URL to clipboard (screen share, copy link, share screen, url, remote)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-remote share copy-link"},
+    {"id": "ctrl-remote-sunshine-toggle", "title": "Sunshine Host — Start / Stop Screen Sharing (:47989)", "subtitle": "Toggle 60fps NVENC Sunshine host on this PC so Moonlight / awbeam clients can stream it (sunshine, screen share, host, stream, nvenc, moonlight)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-remote share toggle --sunshine"},
+    {"id": "ctrl-remote-remmina", "title": "Remmina — Remote Desktop Client (RDP / VNC / SSH)", "subtitle": "Launch Remmina for standard RDP, VNC, SPICE & SSH connections (remmina, rdp, vnc, ssh, remote desktop, screen share)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-remote rdp"},
+    {"id": "ctrl-awcast-webui", "title": "awcast / Sunshine — Host Console & Web UI (:47990)", "subtitle": "Open Sunshine / awcast host Web UI and manage remote desktop apps & pairing (awcast, awbeam, share, sunshine, webui)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-remote connect --webui"},
+    {"id": "ctrl-remote-pair", "title": "awbeam / Moonlight — Pair Sunshine Host", "subtitle": "Pair Moonlight / awbeam with a Sunshine host over AitherMesh and open its PIN page (awbeam, awcast, sunshine, moonlight, pair, pin)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-remote pair"},
+    {"id": "ctrl-live-support", "title": "GargBot / AitherOS — Request 15-Min Live Support Assist", "subtitle": "Request a 15-minute live remote support session (view-only by default, HUD countdown) (support, assist, help, gargbot, live support, 15m, remote, screen share)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-remote assist-request --ttl 15m"},
+    {"id": "ctrl-end-support", "title": "End Active Live Support Session", "subtitle": "Immediately revoke and end the active GargBot / AitherOS Live Support Assist session (end support, stop support, revoke, assist-end, live support, gargbot)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-remote assist-end"},
 ]
 
 
@@ -1127,14 +1131,15 @@ def search_files(
     return [t[2] for t in scored[:cap]]
 
 
-def fuzzy_score(term: str, title: str, subtitle: str = "") -> int:
+def fuzzy_score(term: str, title: str, subtitle: str = "", keywords: str = "") -> int:
     """Higher is better; 0 means no match."""
     q = (term or "").strip().lower()
     if not q:
         return 1
     t = title.lower()
     s = subtitle.lower()
-    hay = f"{t} {s}"
+    k = (keywords or "").lower()
+    hay = f"{t} {s} {k}".strip()
     if t == q:
         return 1000
     if t.startswith(q):
@@ -1144,7 +1149,12 @@ def fuzzy_score(term: str, title: str, subtitle: str = "") -> int:
         return 600 - idx * 4 - len(t)
     if q in hay:
         return 400 - len(t)
-    # Ordered subsequence match
+    # Multi-word token match across title, subtitle & .desktop Keywords/Categories
+    tokens = [tok for tok in re.split(r"[\s,;:/_-]+", q) if tok]
+    if len(tokens) > 1 and all(tok in hay for tok in tokens):
+        title_hits = sum(1 for tok in tokens if tok in t)
+        return max(120, 340 + title_hits * 35 - len(t))
+    # Ordered subsequence match on title
     ti = 0
     gaps = 0
     for ch in q:
@@ -1224,11 +1234,31 @@ def load_bindings_items(bindings_path: Optional[Path] = None) -> List[Dict[str, 
     return items
 
 
-def load_desktop_apps(app_dirs: Optional[Sequence[Path]] = None) -> List[Dict[str, str]]:
-    dirs = list(app_dirs) if app_dirs is not None else [
-        Path.home() / ".local" / "share" / "applications",
+def _default_desktop_app_dirs() -> List[Path]:
+    home = Path.home()
+    cands: List[Path] = [
+        home / ".local" / "share" / "applications",
+        home / ".local" / "share" / "flatpak" / "exports" / "share" / "applications",
+        Path("/var/lib/flatpak/exports/share/applications"),
+        Path("/usr/local/share/applications"),
         Path("/usr/share/applications"),
     ]
+    for raw in os.environ.get("XDG_DATA_DIRS", "").split(os.pathsep):
+        raw = raw.strip()
+        if raw:
+            cands.append(Path(raw) / "applications")
+    out: List[Path] = []
+    seen_dirs: set[str] = set()
+    for d in cands:
+        key = str(d)
+        if key not in seen_dirs:
+            seen_dirs.add(key)
+            out.append(d)
+    return out
+
+
+def load_desktop_apps(app_dirs: Optional[Sequence[Path]] = None) -> List[Dict[str, str]]:
+    dirs = list(app_dirs) if app_dirs is not None else _default_desktop_app_dirs()
     seen: set[str] = set()
     apps: List[Dict[str, str]] = []
     for d in dirs:
@@ -1260,20 +1290,37 @@ def load_desktop_apps(app_dirs: Optional[Sequence[Path]] = None) -> List[Dict[st
             exe = fields.get("Exec") or ""
             if not exe:
                 continue
-            # Strip desktop entry field codes (%u, %U, %f, %F, etc.)
+            # Strip desktop entry field codes (%u, %U, %f, %F, etc.) and Flatpak @@u / @@ file-forwarding wrappers
             try:
-                toks = [tok for tok in shlex.split(exe) if not tok.startswith("%")]
+                raw_toks = shlex.split(exe)
             except ValueError:
                 continue
+            had_fp_wrap = any(tok.startswith("@@") for tok in raw_toks)
+            toks = [
+                tok
+                for tok in raw_toks
+                if not tok.startswith("%")
+                and not tok.startswith("@@")
+                and not (had_fp_wrap and tok == "--file-forwarding")
+            ]
             cleaned = shlex.join(toks) if toks else ""
             if not cleaned:
                 continue
             if fields.get("Terminal", "").lower() == "true":
                 cleaned = f"~/.local/bin/awdesk terminal --cmd {shlex.quote(cleaned)}"
+            kw_parts = [
+                fields.get("GenericName", ""),
+                fields.get("Keywords", "").replace(";", " "),
+                fields.get("Categories", "").replace(";", " "),
+                fields.get("X-Flatpak", ""),
+                p.stem,
+            ]
+            keywords = " ".join(part.strip() for part in kw_parts if part and part.strip())
             apps.append({
                 "id": f"app:{p.stem}",
                 "title": name,
                 "subtitle": fields.get("Comment") or fields.get("GenericName") or p.stem,
+                "keywords": keywords,
                 "group": "Apps",
                 "kind": "app",
                 "dispatch": "exec",
@@ -1534,8 +1581,8 @@ def rolodex_cmd_for_item(item: Dict[str, Any]) -> str:
         "uprizeos": f"{_bin / 'aither-desktop'} set-ui uprizeos --open" if (_bin / "aither-desktop").exists() else "aither-desktop set-ui uprizeos --open",
         "gargtracker": _open_web_cmd("http://127.0.0.1:8792/"),
         "certtracker": _open_web_cmd("http://127.0.0.1:8792/"),
-        "awbeam": f"{_bin / 'adk'} mesh stream connect" if (_bin / "adk").exists() else "adk mesh stream connect",
-        "awcast": f"{_bin / 'adk'} mesh stream connect --webui" if (_bin / "adk").exists() else "adk mesh stream connect --webui",
+        "awbeam": f"{_bin / 'awnix-remote'} connect" if (_bin / "awnix-remote").exists() else "awnix-remote connect",
+        "awcast": f"{_bin / 'awnix-remote'} connect --webui" if (_bin / "awnix-remote").exists() else "awnix-remote connect --webui",
         "awdesk": f"{_bin / 'awdesk'} open" if (_bin / "awdesk").exists() else "awdesk open",
         "desk": f"{_bin / 'awdesk'} open" if (_bin / "awdesk").exists() else "awdesk open",
         "aither-desk": f"{_bin / 'awdesk'} open" if (_bin / "awdesk").exists() else "awdesk open",
@@ -1547,7 +1594,7 @@ def rolodex_cmd_for_item(item: Dict[str, Any]) -> str:
         "zeroauthy": f"{_bin / 'awnix-a2ui-host'} launch --app zeroauthy" if (_bin / "awnix-a2ui-host").exists() else "awnix-a2ui-host launch --app zeroauthy",
         "awdive": str(_bin / "awdive") if (_bin / "awdive").exists() else "awdive",
         "awcode": "~/.local/bin/awdesk terminal --awsh --title AwCode",
-        "remote-desktop": f"{_bin / 'adk'} mesh stream connect" if (_bin / "adk").exists() else "adk mesh stream connect",
+        "remote-desktop": f"{_bin / 'awnix-control-center'} --tab remote" if (_bin / "awnix-control-center").exists() else "awnix-control-center --tab remote",
     }
     return app_map.get(t) or _open_web_cmd(f"https://aitherium.com/?app={t}")
 
@@ -1980,7 +2027,7 @@ def search_grouped(
     buckets: Dict[str, List[Tuple[int, int, Dict[str, str]]]] = {}
     order = ("Rolodex", "Quick Controls", "Extensions", "Apps", "Keybindings", "Capture", "Themes", "System")
     for idx, item in enumerate(catalog):
-        score = fuzzy_score(term, item["title"], item.get("subtitle", ""))
+        score = fuzzy_score(term, item["title"], item.get("subtitle", ""), item.get("keywords", ""))
         if score <= 0:
             continue
         grp = item.get("group") or "Actions"
@@ -6252,7 +6299,7 @@ def headless_search(query: str) -> List[Dict[str, str]]:
     cat = build_catalog()
     scored: List[Tuple[int, int, Dict[str, str]]] = []
     for item in cat:
-        score = fuzzy_score(term, item["title"], item.get("subtitle", ""))
+        score = fuzzy_score(term, item["title"], item.get("subtitle", ""), item.get("keywords", ""))
         if score <= 0:
             continue
         is_core = 0 if item.get("group") == "Quick Controls" else 1

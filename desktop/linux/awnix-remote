@@ -12,17 +12,30 @@ Provides:
 CLI:
   awnix-remote serve [--port 9449]
   awnix-remote status
+  awnix-remote hosts [--json]
+  awnix-remote apps [--json]
+  awnix-remote connect [HOST] [--app Desktop] [--webui] [--gui]
+  awnix-remote pair [HOST]
+  awnix-remote view [HOST]
+  awnix-remote rdp [HOST]
+  awnix-remote vnc [HOST]
+  awnix-remote ssh HOST
+  awnix-remote share [status|start|stop|toggle|copy-link] [--sunshine]
+  awnix-remote assist-request [--ttl 15m] [--mode view|control] [--issue TEXT]
+  awnix-remote assist-end
   awnix-remote --self-test
 """
 from __future__ import annotations
 
 import argparse
 import base64
+import concurrent.futures
 import http.server
 import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import socket
 import socketserver
@@ -31,16 +44,20 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 PORT = int(os.environ.get("AWNIX_REMOTE_PORT", "9449"))
 RT_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
 OUTBOX_DIR = Path.home() / ".aither" / "support-outbox"
 AUTH_JSON = Path.home() / ".aither" / "auth.json"
+DEFAULT_SUPPORT_STATE_REL = Path(".local") / "state" / "awnix" / "support-assist-active.json"
+_INFRA_MESH_HOSTS = frozenset({"aitheros-fleet-subnet", "aitheros-mesh-core"})
 
 _ASSIST_LOCK = threading.Lock()
 _ACTIVE_ASSIST: Optional[Dict[str, Any]] = None
@@ -198,13 +215,96 @@ def _notify(title: str, body: str) -> None:
         pass
 
 
+def _support_state_path(home: Optional[Path] = None) -> Path:
+    env_p = str(os.environ.get("AWNIX_SUPPORT_STATE_FILE") or "").strip()
+    if env_p:
+        return Path(env_p).expanduser()
+    return (home or Path.home()).expanduser() / DEFAULT_SUPPORT_STATE_REL
+
+
+def _detect_tenant(home: Optional[Path] = None) -> str:
+    h = (home or Path.home()).expanduser()
+    for rel in (".aither/workspace.json", ".aither/desk-tenant.json", ".config/awnix/desktop.json"):
+        p = h / rel
+        if not p.is_file():
+            continue
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(doc, dict):
+                t = str(doc.get("tenant_id") or doc.get("tenant") or "").strip()
+                if t:
+                    return t
+        except Exception:
+            continue
+    return "tnt_aitherium"
+
+
+def _write_support_state_file(rec: Dict[str, Any], home: Optional[Path] = None) -> Path:
+    path = _support_state_path(home=home)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    mode = str(rec.get("mode") or "view_only").lower()
+    is_ctrl = mode in ("control", "remote_control")
+    payload = {
+        "active": True,
+        "grant_id": str(rec.get("session_id") or ""),
+        "tenant": str(rec.get("tenant") or _detect_tenant(home=home)),
+        "role": "control" if is_ctrl else "view",
+        "input_allowed": is_ctrl,
+        "recipient": str(rec.get("recipient") or "AitherMesh Live Assist"),
+        "issue": str(rec.get("ticket_id") or "Live Support Assist"),
+        "expires_at": float(rec.get("expires_at") or (time.time() + 900)),
+        "host_ip": str(rec.get("mesh_ip") or ""),
+        "viewer_url": str(rec.get("viewer_url") or ""),
+    }
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+    return path
+
+
+def _clear_support_state_file(home: Optional[Path] = None) -> None:
+    path = _support_state_path(home=home)
+    try:
+        if path.is_file():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps({"active": False, "revoked_at": time.time()}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            tmp.replace(path)
+    except Exception:
+        pass
+
+
 def get_active_assist() -> Optional[Dict[str, Any]]:
     global _ACTIVE_ASSIST
     with _ASSIST_LOCK:
         if _ACTIVE_ASSIST is None:
+            path = _support_state_path()
+            if path.is_file():
+                try:
+                    raw = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
+                    if isinstance(raw, dict) and raw.get("active"):
+                        exp = float(raw.get("expires_at") or 0)
+                        if exp > time.time():
+                            _ACTIVE_ASSIST = {
+                                "ok": True,
+                                "session_id": str(raw.get("grant_id") or ""),
+                                "mode": "remote_control" if raw.get("input_allowed") or raw.get("role") == "control" else "view_only",
+                                "ticket_id": str(raw.get("issue") or ""),
+                                "expires_at": exp,
+                                "viewer_url": str(raw.get("viewer_url") or ""),
+                                "mesh_ip": str(raw.get("host_ip") or _detect_mesh_ip() or "127.0.0.1"),
+                                "hostname": socket.gethostname(),
+                            }
+                except Exception:
+                    pass
+        if _ACTIVE_ASSIST is None:
             return None
         if time.time() >= float(_ACTIVE_ASSIST.get("expires_at") or 0):
             _ACTIVE_ASSIST = None
+            _clear_support_state_file()
             return None
         rem = max(0, int(float(_ACTIVE_ASSIST["expires_at"]) - time.time()))
         return {**_ACTIVE_ASSIST, "remaining_seconds": rem}
@@ -212,7 +312,7 @@ def get_active_assist() -> Optional[Dict[str, Any]]:
 
 def grant_assist(*, mode: str = "view_only", ttl_seconds: int = 900, ticket_id: str = "") -> Dict[str, Any]:
     global _ACTIVE_ASSIST
-    clean_mode = "remote_control" if mode == "remote_control" else "view_only"
+    clean_mode = "remote_control" if str(mode or "").strip().lower() in ("remote_control", "control") else "view_only"
     ttl = max(60, min(3600, int(ttl_seconds or 900)))
     mesh_ip = _detect_mesh_ip() or "127.0.0.1"
     tok = secrets.token_urlsafe(20)
@@ -234,9 +334,13 @@ def grant_assist(*, mode: str = "view_only", ttl_seconds: int = 900, ticket_id: 
     }
     with _ASSIST_LOCK:
         _ACTIVE_ASSIST = rec
+    try:
+        _write_support_state_file(rec)
+    except Exception:
+        pass
     _notify(
         "Support Assist Active",
-        f"{clean_mode} granted for {ttl // 60}m ({sid}) — revoke anytime in Aither Remote.",
+        f"{clean_mode} granted for {ttl // 60}m ({sid}) — link ready, revoke anytime.",
     )
     return dict(rec)
 
@@ -246,9 +350,10 @@ def revoke_assist() -> Dict[str, Any]:
     with _ASSIST_LOCK:
         prev = _ACTIVE_ASSIST
         _ACTIVE_ASSIST = None
+    _clear_support_state_file()
     if prev:
         _notify("Support Assist Revoked", f"Session {prev.get('session_id', '')} closed immediately.")
-    return {"ok": True, "revoked": bool(prev)}
+    return {"ok": True, "revoked": True}
 
 
 def enqueue_support_report(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -1031,39 +1136,756 @@ class RemoteHandler(http.server.BaseHTTPRequestHandler):
         self._send_json({"ok": False, "error": "not found"}, 404)
 
 
-def serve(port: int) -> int:
-    # Bind strictly on loopback + AitherMesh tailnet IP (never 0.0.0.0)
-    hosts = ["127.0.0.1"]
-    mesh_ip = _detect_mesh_ip()
-    if mesh_ip:
-        hosts.append(mesh_ip)
+def _parse_ttl_seconds(raw: str, default: int = 900) -> int:
+    s = str(raw or "").strip().lower()
+    if not s:
+        return default
+    m = re.match(r"^(\d+)\s*([smh]?)$", s)
+    if not m:
+        return default
+    val = int(m.group(1))
+    unit = m.group(2)
+    if unit == "h":
+        val *= 3600
+    elif unit == "m":
+        val *= 60
+    return max(60, min(3600, val))
 
-    servers: List[ThreadingHTTPServer] = []
-    import threading
-    for host in hosts:
+
+def _flatpak_installed(app_id: str) -> bool:
+    if not shutil.which("flatpak"):
+        return False
+    try:
+        r = subprocess.run(
+            ["flatpak", "info", app_id],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+            check=False,
+        )
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def _resolve_local_bin(name: str) -> str:
+    cand = Path.home() / ".local" / "bin" / name
+    if cand.is_file() and os.access(cand, os.X_OK):
+        return str(cand)
+    found = shutil.which(name)
+    return found or name
+
+
+def detect_moonlight_cmd() -> Optional[List[str]]:
+    """Return executable argv for native awbeam / Moonlight Qt / Flatpak Moonlight."""
+    awbeam = Path.home() / ".local" / "bin" / "awbeam"
+    if awbeam.is_file() and os.access(awbeam, os.X_OK):
+        return [str(awbeam)]
+    for name in ("awbeam", "moonlight-qt", "moonlight"):
+        hit = shutil.which(name)
+        if hit:
+            return [hit]
+    if _flatpak_installed("com.moonlight_stream.Moonlight"):
+        return ["flatpak", "run", "com.moonlight_stream.Moonlight"]
+    return None
+
+
+def detect_remmina_cmd() -> Optional[List[str]]:
+    hit = shutil.which("remmina")
+    if hit:
+        return [hit]
+    if _flatpak_installed("org.remmina.Remmina"):
+        return ["flatpak", "run", "org.remmina.Remmina"]
+    return None
+
+
+def detect_remote_apps() -> List[Dict[str, Any]]:
+    """Detect all installed screen-sharing, remote-desktop & screen-capture apps on this host."""
+    apps: List[Dict[str, Any]] = []
+    ml = detect_moonlight_cmd()
+    if ml:
+        apps.append({
+            "id": "awbeam",
+            "label": "Moonlight / awbeam",
+            "category": "remote_client",
+            "description": "High-FPS GPU remote desktop client (Sunshine / Moonlight)",
+            "cmd": ml,
+            "installed": True,
+        })
+    sun_installed = bool(shutil.which("sunshine") or _flatpak_installed("dev.lizardbyte.app.Sunshine"))
+    if sun_installed:
+        apps.append({
+            "id": "sunshine",
+            "label": "Sunshine Host",
+            "category": "screen_share_host",
+            "description": "Share this desktop at 60fps NVENC to Moonlight / awbeam clients",
+            "cmd": [_resolve_local_bin("awnix-remote"), "share", "toggle", "--sunshine"],
+            "running": _port_open(47989) or _port_open(47990),
+            "webui_url": f"https://{_detect_mesh_ip() or '127.0.0.1'}:47990/",
+            "installed": True,
+        })
+    rem = detect_remmina_cmd()
+    if rem:
+        apps.append({
+            "id": "remmina",
+            "label": "Remmina (RDP / VNC / SSH)",
+            "category": "remote_client",
+            "description": "Standard RDP, VNC, SPICE & SSH remote desktop client",
+            "cmd": rem,
+            "installed": True,
+        })
+    apps.append({
+        "id": "awnix-remote",
+        "label": "Aither Remote Viewer (:9449)",
+        "category": "screen_share_host",
+        "description": "Zero-install AitherMesh browser screen viewer, remote input & clipboard",
+        "cmd": [_resolve_local_bin("awnix-remote"), "view"],
+        "running": _port_open(PORT),
+        "url": f"http://{_detect_mesh_ip() or '127.0.0.1'}:{PORT}/",
+        "installed": True,
+    })
+    if (Path.home() / ".local" / "bin" / "awnix-record").is_file() or shutil.which("awnix-record"):
+        apps.append({
+            "id": "awnix-record",
+            "label": "Screen Recorder",
+            "category": "screen_capture",
+            "description": "Record screen, window, or region to MP4/GIF with audio",
+            "cmd": [_resolve_local_bin("awnix-record")],
+            "installed": True,
+        })
+    if _flatpak_installed("com.dec05eba.gpu_screen_recorder"):
+        apps.append({
+            "id": "gpu-screen-recorder",
+            "label": "GPU Screen Recorder",
+            "category": "screen_capture",
+            "description": "Hardware-accelerated screen recorder & instant replay",
+            "cmd": ["flatpak", "run", "com.dec05eba.gpu_screen_recorder"],
+            "installed": True,
+        })
+    if _flatpak_installed("io.github.seadve.Kooha"):
+        apps.append({
+            "id": "kooha",
+            "label": "Kooha",
+            "category": "screen_capture",
+            "description": "Simple Wayland screen recorder",
+            "cmd": ["flatpak", "run", "io.github.seadve.Kooha"],
+            "installed": True,
+        })
+    if (Path.home() / ".local" / "bin" / "awnix-support").is_file() or shutil.which("awnix-support"):
+        apps.append({
+            "id": "awnix-support",
+            "label": "Support & Live Assist",
+            "category": "support",
+            "description": "Grant revocable 15-min live screen sharing & file bug reports",
+            "cmd": [_resolve_local_bin("awnix-support")],
+            "installed": True,
+        })
+    return apps
+
+
+def _probe_awnix_remote_http(ip: str, port: int = PORT, timeout: float = 0.85) -> Optional[Dict[str, Any]]:
+    """Verify http://<ip>:9449/api/status is a real awnix-remote screen server (not voice-remote)."""
+    if not _port_open(port, ip):
+        return None
+    try:
+        req = urllib.request.Request(
+            f"http://{ip}:{port}/api/status",
+            headers={"Accept": "application/json", "User-Agent": "awnix-remote-probe/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                return None
+            doc = json.loads(resp.read(8192).decode("utf-8", "ignore"))
+            if isinstance(doc, dict) and doc.get("ok") and isinstance(doc.get("monitor"), dict):
+                return doc
+    except Exception:
+        return None
+    return None
+
+
+def _probe_sunshine_hostname(ip: str, timeout: float = 0.9) -> str:
+    try:
+        with urllib.request.urlopen(f"http://{ip}:47989/serverinfo", timeout=timeout) as resp:
+            if resp.status == 200:
+                root = ET.fromstring(resp.read(4096).decode("utf-8", "ignore"))
+                hn = root.find("hostname")
+                if hn is not None and hn.text and hn.text.strip():
+                    return hn.text.strip()
+    except Exception:
+        pass
+    return ""
+
+
+def discover_mesh_hosts(ts_raw: str = "") -> Dict[str, Any]:
+    """Probe ALL online AitherMesh peers across Sunshine, Aither Remote (:9449), VNC, RDP & SSH."""
+    if not ts_raw and shutil.which("tailscale"):
         try:
-            srv = ThreadingHTTPServer((host, port), RemoteHandler)
-            servers.append(srv)
-            t = threading.Thread(target=srv.serve_forever, daemon=True)
-            t.start()
-            print(f"[awnix-remote] listening on http://{host}:{port}", flush=True)
-        except OSError as exc:
-            print(f"[awnix-remote] bind {host}:{port} failed: {exc}", file=sys.stderr, flush=True)
-    if not servers:
+            r = subprocess.run(
+                ["tailscale", "status", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            if r.returncode == 0:
+                ts_raw = r.stdout
+        except Exception:
+            ts_raw = ""
+
+    peers_to_probe: List[Dict[str, Any]] = []
+    self_ip = _detect_mesh_ip()
+    self_hostname = socket.gethostname()
+    if ts_raw and ts_raw.strip():
+        try:
+            doc = json.loads(ts_raw)
+            self_doc = doc.get("Self") or {}
+            if isinstance(self_doc, dict):
+                s_ips = [str(ip) for ip in (self_doc.get("TailscaleIPs") or []) if ":" not in str(ip)]
+                if s_ips and not self_ip:
+                    self_ip = s_ips[0]
+                if self_doc.get("HostName"):
+                    self_hostname = str(self_doc["HostName"])
+            for raw_p in (doc.get("Peer") or {}).values():
+                if not isinstance(raw_p, dict):
+                    continue
+                ips = [str(ip) for ip in (raw_p.get("TailscaleIPs") or []) if ":" not in str(ip)]
+                if not ips:
+                    continue
+                mh = str(raw_p.get("HostName") or ips[0])
+                if not raw_p.get("Online"):
+                    continue
+                peers_to_probe.append({
+                    "mesh_hostname": mh,
+                    "ip": ips[0],
+                    "os": str(raw_p.get("OS") or "mesh"),
+                })
+        except Exception:
+            pass
+
+    def _probe_one(p: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        ip = p["ip"]
+        mh = p["mesh_hostname"]
+        ok_sun_http = _probe_tcp_port(ip, 47989, timeout=0.75)
+        ok_sun_ui = _probe_tcp_port(ip, 47990, timeout=0.75)
+        sunshine_live = ok_sun_http or ok_sun_ui
+        remote_doc = _probe_awnix_remote_http(ip, PORT, timeout=0.85)
+        remote_live = remote_doc is not None
+        vnc_live = _probe_tcp_port(ip, 5900, timeout=0.5)
+        rdp_live = _probe_tcp_port(ip, 3389, timeout=0.5)
+        ssh_live = _probe_tcp_port(ip, 22, timeout=0.55)
+
+        if mh.lower() in _INFRA_MESH_HOSTS and not (sunshine_live or remote_live or vnc_live or rdp_live or ssh_live):
+            return None
+
+        display_name = mh
+        if ok_sun_http:
+            sun_hn = _probe_sunshine_hostname(ip, timeout=0.9)
+            if sun_hn:
+                display_name = sun_hn
+        elif remote_doc and remote_doc.get("hostname"):
+            display_name = str(remote_doc["hostname"])
+
+        mon = (remote_doc or {}).get("monitor") if isinstance(remote_doc, dict) else None
+        res_str = ""
+        if isinstance(mon, dict) and mon.get("width") and mon.get("height"):
+            res_str = f"{int(mon['width'])}x{int(mon['height'])}"
+
+        transports: List[str] = []
+        if sunshine_live:
+            transports.append("sunshine")
+        if remote_live:
+            transports.append("awnix_remote")
+        if rdp_live:
+            transports.append("rdp")
+        if vnc_live:
+            transports.append("vnc")
+        if ssh_live:
+            transports.append("ssh")
+
+        has_screen = sunshine_live or remote_live or rdp_live or vnc_live
+        return {
+            "name": display_name,
+            "mesh_hostname": mh,
+            "ip": ip,
+            "os": p["os"],
+            "online": True,
+            "has_screen": has_screen,
+            "transports": transports,
+            "http_open": ok_sun_http,
+            "webui_open": ok_sun_ui,
+            "sunshine_open": sunshine_live,
+            "webui_url": f"https://{ip}:47990/",
+            "remote_web_open": remote_live,
+            "remote_url": f"http://{ip}:{PORT}/",
+            "resolution": res_str,
+            "vnc_open": vnc_live,
+            "rdp_open": rdp_live,
+            "ssh_open": ssh_live,
+        }
+
+    hosts: List[Dict[str, Any]] = []
+    if peers_to_probe:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(10, len(peers_to_probe))) as pool:
+            for res in pool.map(_probe_one, peers_to_probe):
+                if res is not None:
+                    hosts.append(res)
+        hosts.sort(
+            key=lambda h: (
+                0 if h["sunshine_open"] else (1 if h["remote_web_open"] else (2 if h["has_screen"] else 3)),
+                h["name"].lower(),
+                h["ip"],
+            )
+        )
+
+    sun_local = _port_open(47989) or _port_open(47990)
+    rem_local = _port_open(PORT)
+    rem_mesh = bool(self_ip and _port_open(PORT, self_ip))
+    return {
+        "ok": True,
+        "self_share": {
+            "hostname": self_hostname,
+            "mesh_ip": self_ip,
+            "remote_running": rem_local,
+            "remote_mesh_bound": rem_mesh,
+            "remote_url": f"http://{self_ip or '127.0.0.1'}:{PORT}/",
+            "sunshine_running": sun_local,
+            "sunshine_installed": bool(shutil.which("sunshine") or _flatpak_installed("dev.lizardbyte.app.Sunshine")),
+            "sunshine_url": f"https://{self_ip or '127.0.0.1'}:47990/",
+        },
+        "hosts": hosts,
+        "moonlight_installed": detect_moonlight_cmd() is not None,
+        "remmina_installed": detect_remmina_cmd() is not None,
+        "tools": detect_remote_apps(),
+    }
+
+
+def _probe_tcp_port(host: str, port: int, timeout: float = 0.6) -> bool:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        return sock.connect_ex((host, int(port))) == 0
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def _launch_detached(argv: Sequence[str]) -> bool:
+    try:
+        subprocess.Popen(
+            list(argv),
+            env=_hypr_env(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def _open_url_window(url: str, app_name: str = "") -> bool:
+    opener = Path.home() / ".local" / "bin" / "awnix-open-app"
+    if opener.is_file() and os.access(opener, os.X_OK):
+        cmd = [str(opener), url] + ([app_name] if app_name else [])
+        return _launch_detached(cmd)
+    if shutil.which("xdg-open"):
+        return _launch_detached(["xdg-open", url])
+    return False
+
+
+def _copy_to_clipboard(text: str) -> bool:
+    if shutil.which("wl-copy"):
+        try:
+            r = subprocess.run(
+                ["wl-copy"],
+                input=text,
+                text=True,
+                env=_hypr_env(),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+                check=False,
+            )
+            return r.returncode == 0
+        except Exception:
+            return False
+    return False
+
+
+def _resolve_sunshine_target(host: str = "") -> str:
+    h = str(host or "").strip()
+    if h:
+        return h
+    disc = discover_mesh_hosts()
+    for item in disc.get("hosts") or []:
+        if item.get("sunshine_open"):
+            return str(item["ip"])
+    return ""
+
+
+def _resolve_ssh_target(host: str) -> str:
+    """Prefer matching SSH config Host alias when present so user/key overrides apply automatically."""
+    target = str(host or "").strip()
+    if not target:
+        return ""
+    cfg = Path.home() / ".ssh" / "config"
+    if not cfg.is_file():
+        return target
+    try:
+        aliases: List[Tuple[str, str]] = []
+        cur_hosts: List[str] = []
+        for raw in cfg.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            k = parts[0].lower()
+            if k == "host":
+                cur_hosts = [p for p in parts[1:] if "*" not in p and "?" not in p]
+            elif k == "hostname" and cur_hosts:
+                for alias in cur_hosts:
+                    aliases.append((alias, parts[1]))
+        for alias, hn in aliases:
+            if target.lower() in (alias.lower(), hn.lower()):
+                return alias
+    except Exception:
+        pass
+    return target
+
+
+def cli_connect(host: str = "", *, app: str = "Desktop", webui: bool = False, gui: bool = False) -> int:
+    if webui:
+        ip = _resolve_sunshine_target(host)
+        if not ip:
+            if not (_port_open(47989) or _port_open(47990)):
+                subprocess.run(
+                    ["systemctl", "--user", "start", "awnix-sunshine.service"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+            ip = _detect_mesh_ip() or "127.0.0.1"
+        url = f"https://{ip}:47990/"
+        _open_url_window(url, "sunshine-webui")
+        print(f"Opened Sunshine Web UI: {url}")
+        return 0
+
+    ml = detect_moonlight_cmd()
+    if not ml:
+        _notify("Moonlight Not Installed", "Install Moonlight / awbeam from AitherOS Apps or Flathub.")
+        print("Moonlight / awbeam client not installed", file=sys.stderr)
         return 1
+
+    if gui:
+        _launch_detached(ml)
+        print(f"Launched {' '.join(ml)}")
+        return 0
+
+    ip = _resolve_sunshine_target(host)
+    if not ip:
+        _launch_detached(ml)
+        print(f"No live Sunshine host auto-detected — launched {' '.join(ml)}")
+        return 0
+
+    # Check whether already paired and resolve app name cleanly
+    chosen_app = str(app or "Desktop").strip() or "Desktop"
+    try:
+        r = subprocess.run(
+            [*ml, "list", ip],
+            env=_hypr_env(),
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        apps = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip() and not ln.strip().startswith("_amdgpu")]
+        if r.returncode == 0 and apps:
+            if chosen_app not in apps:
+                chosen_app = next((a for a in apps if "desktop" in a.lower()), apps[0])
+            _launch_detached([*ml, "stream", ip, chosen_app])
+            print(f"Streaming {ip} ({chosen_app}) via {ml[0]}")
+            return 0
+    except Exception:
+        pass
+
+    # Unpaired or unreachable via CLI list: open GUI directly so user always sees an immediate window
+    _launch_detached(ml)
+    _notify("Remote Desktop", f"Opened Moonlight/awbeam — click {ip} to pair or stream.")
+    print(f"Opened {ml[0]} GUI for {ip}")
+    return 0
+
+
+def cli_pair(host: str = "") -> int:
+    ip = _resolve_sunshine_target(host)
+    ml = detect_moonlight_cmd()
+    if not ml:
+        print("Moonlight / awbeam client not installed", file=sys.stderr)
+        return 1
+    if not ip:
+        _launch_detached(ml)
+        print("No live Sunshine host found — opened Moonlight/awbeam GUI")
+        return 0
+
+    pin_url = f"https://{ip}:47990/pin"
+    _open_url_window(pin_url, "sunshine-pin")
+    try:
+        proc = subprocess.Popen(
+            [*ml, "pair", ip],
+            env=_hypr_env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+        )
+        pin_found = ""
+        deadline = time.time() + 4.0
+        if proc.stdout is not None:
+            while time.time() < deadline:
+                line = proc.stdout.readline()
+                if not line:
+                    break
+                m = re.search(r"\b(\d{4})\b", line)
+                if m:
+                    pin_found = m.group(1)
+                    break
+        if pin_found:
+            _copy_to_clipboard(pin_found)
+            _notify("Sunshine Pairing PIN", f"Enter PIN {pin_found} on {ip} (copied to clipboard).")
+            print(f"Pairing PIN for {ip}: {pin_found} (copied to clipboard; enter at {pin_url})")
+            return 0
+    except Exception:
+        pass
+    _notify("Sunshine Pairing", f"Opened {pin_url} — pair with {ip} in Moonlight/awbeam.")
+    print(f"Opened Sunshine PIN page: {pin_url}")
+    return 0
+
+
+def cli_view(host: str = "", port: int = PORT) -> int:
+    target = str(host or "").strip()
+    if not target:
+        if not _port_open(port):
+            subprocess.run(
+                ["systemctl", "--user", "start", "awnix-remote.service"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        target = _detect_mesh_ip() or "127.0.0.1"
+    url = f"http://{target}:{port}/"
+    _open_url_window(url, f"aither-remote-{target}")
+    print(f"Opened Aither Remote viewer: {url}")
+    return 0
+
+
+def cli_remmina(proto: str, host: str = "") -> int:
+    rem = detect_remmina_cmd()
+    if not rem:
+        _notify("Remmina Not Installed", "Install Remmina (org.remmina.Remmina) for RDP/VNC.")
+        print("Remmina not installed", file=sys.stderr)
+        return 1
+    target = str(host or "").strip()
+    argv = [*rem, "-c", f"{proto}://{target}"] if target else list(rem)
+    _launch_detached(argv)
+    print(f"Launched {' '.join(argv)}")
+    return 0
+
+
+def cli_ssh(host: str) -> int:
+    target = _resolve_ssh_target(host)
+    if not target:
+        print("Missing host for ssh", file=sys.stderr)
+        return 2
+    awdesk = Path.home() / ".local" / "bin" / "awdesk"
+    if awdesk.is_file() and os.access(awdesk, os.X_OK):
+        _launch_detached([str(awdesk), "terminal", "--cmd", f"ssh {shlex.quote(target)}"])
+        print(f"Opened AitherShell SSH to {target}")
+        return 0
+    for term in ("foot", "kitty", "alacritty", "wezterm"):
+        tbin = shutil.which(term)
+        if tbin:
+            _launch_detached([tbin, "-e", "ssh", target])
+            print(f"Opened {term} SSH to {target}")
+            return 0
+    print(f"No terminal launcher found for ssh {target}", file=sys.stderr)
+    return 1
+
+
+def cli_share(action: str, *, sunshine: bool = False, port: int = PORT) -> int:
+    unit = "awnix-sunshine.service" if sunshine else "awnix-remote.service"
+    act = str(action or "status").strip().lower()
+    mesh_ip = _detect_mesh_ip() or "127.0.0.1"
+    url = f"https://{mesh_ip}:47990/" if sunshine else f"http://{mesh_ip}:{port}/"
+    running = (_port_open(47989) or _port_open(47990)) if sunshine else _port_open(port)
+
+    if act == "copy-link":
+        if not running:
+            subprocess.run(["systemctl", "--user", "start", unit], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        copied = _copy_to_clipboard(url)
+        _notify("Screen Share Link Copied" if copied else "Screen Share Link", url)
+        print(url)
+        return 0
+    if act == "toggle":
+        act = "stop" if running else "start"
+    if act in ("start", "stop", "restart"):
+        r = subprocess.run(["systemctl", "--user", act, unit], capture_output=True, text=True, check=False)
+        label = "Sunshine Host" if sunshine else "Aither Remote Browser Share"
+        if r.returncode == 0:
+            _notify(label, f"{act.capitalize()}ed ({url})" if act != "stop" else "Stopped.")
+            print(f"{label}: {act} ok ({url})")
+            return 0
+        print((r.stderr or r.stdout or f"systemctl {act} {unit} failed").strip(), file=sys.stderr)
+        return r.returncode or 1
+    print(json.dumps({"unit": unit, "running": running, "url": url, "mesh_ip": mesh_ip}, indent=2))
+    return 0
+
+
+def cli_assist_request(*, ttl: str = "15m", mode: str = "view", issue: str = "", port: int = PORT) -> int:
+    ttl_s = _parse_ttl_seconds(ttl, default=900)
+    clean_mode = "remote_control" if str(mode or "").strip().lower() in ("control", "remote_control") else "view_only"
+    res: Optional[Dict[str, Any]] = None
+    if _port_open(port):
+        try:
+            body = json.dumps({"mode": clean_mode, "ttl_seconds": ttl_s, "ticket_id": issue}).encode("utf-8")
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/assist/grant",
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=3.0) as resp:
+                if 200 <= resp.status < 300:
+                    res = json.loads(resp.read().decode("utf-8", "ignore"))
+        except Exception:
+            res = None
+    if not res:
+        res = grant_assist(mode=clean_mode, ttl_seconds=ttl_s, ticket_id=issue)
+    else:
+        try:
+            _write_support_state_file(res)
+        except Exception:
+            pass
+    url = str(res.get("viewer_url") or "")
+    if url:
+        _copy_to_clipboard(url)
+    subprocess.run(
+        ["systemctl", "--user", "start", "awnix-support-hud.service"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+def cli_assist_end(*, port: int = PORT) -> int:
+    if _port_open(port):
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/assist/revoke",
+                data=b"{}",
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=3.0):
+                pass
+        except Exception:
+            pass
+    res = revoke_assist()
+    print(json.dumps(res))
+    return 0
+
+
+def _start_bound_server(host: str, port: int) -> Optional[ThreadingHTTPServer]:
+    try:
+        srv = ThreadingHTTPServer((host, port), RemoteHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        print(f"[awnix-remote] listening on http://{host}:{port}", flush=True)
+        return srv
+    except OSError as exc:
+        print(f"[awnix-remote] bind {host}:{port} failed: {exc}", file=sys.stderr, flush=True)
+        return None
+
+
+def serve(port: int, *, mesh_poll_interval: float = 5.0) -> int:
+    # Bind strictly on loopback + AitherMesh tailnet IP (never 0.0.0.0).
+    # Dynamically watches for Tailscale coming up after boot or changing IP.
+    bound: Dict[str, ThreadingHTTPServer] = {}
+    srv_lo = _start_bound_server("127.0.0.1", port)
+    if srv_lo is not None:
+        bound["127.0.0.1"] = srv_lo
+
+    mesh_ip = _detect_mesh_ip()
+    if mesh_ip and mesh_ip not in bound:
+        srv_mesh = _start_bound_server(mesh_ip, port)
+        if srv_mesh is not None:
+            bound[mesh_ip] = srv_mesh
+
+    if not bound:
+        return 1
+
     try:
         while True:
-            time.sleep(3600)
+            time.sleep(max(1.0, float(mesh_poll_interval)))
+            cur_mesh = _detect_mesh_ip()
+            if cur_mesh and cur_mesh not in bound:
+                srv_new = _start_bound_server(cur_mesh, port)
+                if srv_new is not None:
+                    bound[cur_mesh] = srv_new
+            # Clean up stale mesh listeners if tailnet IP disappeared/rotated
+            for old_host in [h for h in list(bound) if h != "127.0.0.1" and h != cur_mesh]:
+                old_srv = bound.pop(old_host, None)
+                if old_srv is not None:
+                    try:
+                        old_srv.shutdown()
+                        old_srv.server_close()
+                    except Exception:
+                        pass
     except KeyboardInterrupt:
-        for s in servers:
-            s.shutdown()
+        for s in list(bound.values()):
+            try:
+                s.shutdown()
+                s.server_close()
+            except Exception:
+                pass
     return 0
 
 
 def main(argv: List[str]) -> int:
     ap = argparse.ArgumentParser(prog="awnix-remote")
-    ap.add_argument("cmd", nargs="?", default="serve", choices=["serve", "status"])
+    ap.add_argument(
+        "cmd",
+        nargs="?",
+        default="serve",
+        choices=[
+            "serve",
+            "status",
+            "hosts",
+            "apps",
+            "connect",
+            "pair",
+            "view",
+            "rdp",
+            "vnc",
+            "ssh",
+            "share",
+            "assist-request",
+            "assist-end",
+        ],
+    )
+    ap.add_argument("target", nargs="?", default="", help="Optional target host/IP or share action")
     ap.add_argument("--port", type=int, default=PORT)
+    ap.add_argument("--app", default="Desktop", help="Sunshine app name for connect")
+    ap.add_argument("--webui", action="store_true", help="Open Sunshine Web UI instead of streaming")
+    ap.add_argument("--gui", action="store_true", help="Open Moonlight/awbeam GUI directly")
+    ap.add_argument("--sunshine", action="store_true", help="Target Sunshine host service for share command")
+    ap.add_argument("--ttl", default="15m", help="TTL for assist-request (e.g. 15m, 900, 1h)")
+    ap.add_argument("--mode", default="view", help="Assist mode: view or control")
+    ap.add_argument("--issue", default="", help="Optional note/issue for assist-request")
+    ap.add_argument("--json", action="store_true", help="Print JSON output for hosts/apps/status")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args(argv[1:])
     if args.self_test:
@@ -1074,6 +1896,41 @@ def main(argv: List[str]) -> int:
     if args.cmd == "status":
         print(json.dumps(collect_status(), indent=2))
         return 0
+    if args.cmd == "hosts":
+        data = discover_mesh_hosts()
+        if args.json:
+            print(json.dumps(data, indent=2))
+        else:
+            ss = data["self_share"]
+            print(f"THIS DEVICE: {ss['hostname']} ({ss['mesh_ip'] or 'no-mesh'})  browser={ss['remote_url']}  sunshine={'LIVE' if ss['sunshine_running'] else 'off'}")
+            for h in data["hosts"]:
+                tags = ", ".join(h["transports"]) or "online"
+                print(f"  {h['name']:24s} {h['ip']:15s} {h['os']:8s} [{tags}]")
+        return 0
+    if args.cmd == "apps":
+        items = detect_remote_apps()
+        if args.json:
+            print(json.dumps(items, indent=2))
+        else:
+            for it in items:
+                print(f"  {it['label']:28s} {it['category']:18s} {' '.join(it['cmd'])}")
+        return 0
+    if args.cmd == "connect":
+        return cli_connect(args.target, app=args.app, webui=args.webui, gui=args.gui)
+    if args.cmd == "pair":
+        return cli_pair(args.target)
+    if args.cmd == "view":
+        return cli_view(args.target, port=args.port)
+    if args.cmd in ("rdp", "vnc"):
+        return cli_remmina(args.cmd, args.target)
+    if args.cmd == "ssh":
+        return cli_ssh(args.target)
+    if args.cmd == "share":
+        return cli_share(args.target or "status", sunshine=args.sunshine, port=args.port)
+    if args.cmd == "assist-request":
+        return cli_assist_request(ttl=args.ttl, mode=args.mode, issue=args.issue, port=args.port)
+    if args.cmd == "assist-end":
+        return cli_assist_end(port=args.port)
     return serve(args.port)
 
 
