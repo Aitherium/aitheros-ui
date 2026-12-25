@@ -46,9 +46,9 @@ test("sendMagicPacket enables broadcast and sends 102 bytes to UDP port 9", asyn
     },
   };
 
-  const res = await fleetPower.sendMagicPacket("9C:BF:0D:02:47:DD", { dgramImpl: fakeDgram });
+  const res = await fleetPower.sendMagicPacket("02:00:00:00:00:01", { dgramImpl: fakeDgram });
   assert.equal(res.ok, true);
-  assert.equal(res.mac, "9C:BF:0D:02:47:DD");
+  assert.equal(res.mac, "02:00:00:00:00:01");
   assert.equal(res.port, 9);
   assert.equal(res.broadcast, "255.255.255.255");
   assert.equal(res.bytes, 102);
@@ -61,17 +61,25 @@ test("sendMagicPacket enables broadcast and sends 102 bytes to UDP port 9", asyn
   assert.equal(calls.some((c) => c.op === "close"), true);
 });
 
-test("loadWolHosts pre-seeds ~/.aither/wol-hosts.json and resolveWolTarget resolves names & raw MACs", () => {
+test("loadWolHosts defaults empty (no hardcoded MACs) and resolveWolTarget resolves user-configured names & raw MACs", () => {
   const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "aither-wol-test-"));
   try {
-    const hosts = fleetPower.loadWolHosts({ homeDir: tmpHome });
-    const names = hosts.map((h) => h.name);
-    assert.deepEqual(names, ["awnix0", "garg-jason", "DESKTOP-EG38V5F"]);
-    assert.equal(fs.existsSync(path.join(tmpHome, ".aither", "wol-hosts.json")), true);
+    const emptyHosts = fleetPower.loadWolHosts({ homeDir: tmpHome });
+    assert.deepEqual(emptyHosts, []);
 
-    assert.equal(fleetPower.resolveWolTarget("AWNIX0", { homeDir: tmpHome })?.mac, "9C:BF:0D:02:47:DD");
-    assert.equal(fleetPower.resolveWolTarget("garg-jason", { homeDir: tmpHome })?.mac, "9C:BF:0D:02:47:DE");
-    assert.equal(fleetPower.resolveWolTarget("DESKTOP-EG38V5F", { homeDir: tmpHome })?.mac, "A0:AD:9F:87:32:E9");
+    const cfgPath = path.join(tmpHome, ".aither", "wol-hosts.json");
+    fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+    fs.writeFileSync(cfgPath, JSON.stringify({
+      hosts: [
+        { name: "workstation-a", mac: "02:00:00:00:00:01", broadcast: "255.255.255.255" },
+        { name: "server-b", mac: "02:00:00:00:00:02", broadcast: "255.255.255.255" },
+      ],
+    }), "utf8");
+
+    const hosts = fleetPower.loadWolHosts({ homeDir: tmpHome });
+    assert.deepEqual(hosts.map((h) => h.name), ["workstation-a", "server-b"]);
+    assert.equal(fleetPower.resolveWolTarget("WORKSTATION-A", { homeDir: tmpHome })?.mac, "02:00:00:00:00:01");
+    assert.equal(fleetPower.resolveWolTarget("server-b", { homeDir: tmpHome })?.mac, "02:00:00:00:00:02");
     assert.equal(fleetPower.resolveWolTarget("11-22-33-44-55-66", { homeDir: tmpHome })?.mac, "11:22:33:44:55:66");
     assert.equal(fleetPower.resolveWolTarget("nonexistent", { homeDir: tmpHome }), null);
   } finally {
@@ -106,7 +114,7 @@ test("parsePowerCfgStates and getPowerStatus report local MACs and sleep/hiberna
         hostname: () => "TEST-WIN",
         networkInterfaces: () => ({
           Ethernet: [
-            { internal: false, mac: "a0:ad:9f:87:32:e9", address: "192.168.1.50" },
+            { internal: false, mac: "02:00:00:00:00:50", address: "192.0.2.50" },
           ],
           Loopback: [
             { internal: true, mac: "00:00:00:00:00:00", address: "127.0.0.1" },
@@ -118,8 +126,8 @@ test("parsePowerCfgStates and getPowerStatus report local MACs and sleep/hiberna
     assert.equal(status.hostname, "TEST-WIN");
     assert.equal(status.sleepReady, true);
     assert.equal(status.hibernateReady, true);
-    assert.deepEqual(status.localMacs, [{ iface: "Ethernet", mac: "A0:AD:9F:87:32:E9", address: "192.168.1.50" }]);
-    assert.equal(status.wolHosts.length, 3);
+    assert.deepEqual(status.localMacs, [{ iface: "Ethernet", mac: "02:00:00:00:00:50", address: "192.0.2.50" }]);
+    assert.equal(status.wolHosts.length, 0);
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }

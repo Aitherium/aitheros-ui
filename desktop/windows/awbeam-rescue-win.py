@@ -103,10 +103,17 @@ def probe_sunshine_local(port: int = 47989) -> Optional[Dict[str, Any]]:
 
 
 def read_gpu_guard_state() -> Optional[Dict[str, Any]]:
-    for cand in (
-        Path(r"C:\AitherOS-Data\Library\Data\compute\host_vram\state.json"),
-        Path("/var/mnt/c/AitherOS-Data/Library/Data/compute/host_vram/state.json"),
+    cands = []
+    for env_k, sub in (
+        ("AWDESK_LIBRARY_HOST", "Data/compute/host_vram/state.json"),
+        ("AITHER_LIBRARY_DIR", "Data/compute/host_vram/state.json"),
+        ("AITHER_DATA_DIR", "Library/Data/compute/host_vram/state.json"),
     ):
+        val = (os.environ.get(env_k) or "").strip()
+        if val:
+            cands.append(Path(val).expanduser() / sub)
+    cands.append(Path.home() / ".aither" / "library" / "Data" / "compute" / "host_vram" / "state.json")
+    for cand in cands:
         try:
             if cand.is_file():
                 doc = json.loads(cand.read_text(encoding="utf-8"))

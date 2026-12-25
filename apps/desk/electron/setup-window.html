@@ -69,7 +69,7 @@
 
   <section data-s="signin">
     <h2>Sign in with Aitherium</h2>
-    <p class="lead">Your browser opens idp.aitherium.com. If you are already signed in there, it comes straight back here. You do not type a code or a password.</p>
+    <p class="lead">Sign in with your Aitherium account (idp.aitherium.com), or skip sign-in to configure Local-Only / Offline mode (no account required).</p>
     <p class="note" id="signin-note"></p>
   </section>
 
@@ -154,7 +154,7 @@
 const api = window.aitherSetup;
 const ORDER = ["welcome", "signin", "account", "agents", "inference", "apply", "restart", "verify"];
 const $ = (id) => document.getElementById(id);
-const state = { step: "welcome", pre: null, who: null, applied: null };
+const state = { step: "welcome", pre: null, who: null, applied: null, skipLogin: false };
 
 function el(tag, text, cls) { const e = document.createElement(tag); if (text !== undefined) e.textContent = text; if (cls) e.className = cls; return e; }
 function status(t, cls) { const s = $("status"); s.textContent = t || ""; s.className = cls || ""; }
@@ -198,21 +198,37 @@ async function preflight() {
   state.needEngine = false;
   state.pre = v.probe;
   const p = v.probe;
-  fact("awnix", p.systemd ? `running (systemd ${p.systemd})` : "running");
-  fact("Data disk", p.data_mount ? `attached at ${p.data_mount}` : "not attached");
-  fact("uid 1000", p.uid1000 ? `${p.uid1000.name}${p.uid1000.service_account ? " (a service account; it moves)" : ""}` : "free");
-  fact("Your old home", p.suggestion.mode === "adopt" ? `${p.suggestion.adopt_home}` : "none found");
-  fact("GPU", p.gpu ? "yes" : "none seen");
-  fact("Already set up", p.configured ? `yes, for ${p.state && p.state.user}` : "no");
-  $("next").textContent = p.configured ? "Reconfigure" : "Sign in with Aitherium";
+  if (p.platform === "darwin") {
+    fact("Platform", "macOS (local config)");
+    fact("Config path", "~/.aither/");
+    fact("Apple Silicon / GPU", p.gpu ? "yes" : "CPU / standard");
+    fact("Already set up", p.configured ? `yes, for ${p.state && p.state.user}` : "no");
+  } else {
+    fact("awnix", p.systemd ? `running (systemd ${p.systemd})` : "running");
+    fact("Data disk", p.data_mount ? `attached at ${p.data_mount}` : "not attached");
+    fact("uid 1000", p.uid1000 ? `${p.uid1000.name}${p.uid1000.service_account ? " (a service account; it moves)" : ""}` : "free");
+    fact("Your old home", p.suggestion.mode === "adopt" ? `${p.suggestion.adopt_home}` : "none found");
+    fact("GPU", p.gpu ? "yes" : "none seen");
+    fact("Already set up", p.configured ? `yes, for ${p.state && p.state.user}` : "no");
+  }
+  $("next").textContent = p.configured ? "Reconfigure" : "Continue";
 }
 
 async function signIn() {
   busy(true, "Waiting for your browser…");
+  $("signin-note").className = "note";
   $("signin-note").textContent = "A browser tab opened. Come back here when it says “Signed in”.";
   const r = await api.signIn();
   busy(false);
-  if (!r.ok) { $("signin-note").textContent = r.error; $("signin-note").className = "note err"; $("next").textContent = "Try again"; return false; }
+  if (!r.ok) {
+    $("signin-note").textContent = r.error;
+    $("signin-note").className = "note err";
+    $("next").textContent = "Try again";
+    $("alt").hidden = false;
+    $("alt").textContent = "Skip sign-in (Local-Only)";
+    return false;
+  }
+  state.skipLogin = false;
   state.who = r.value;
   status(`Signed in as ${r.value.username || r.value.email}`);
   return true;
@@ -265,13 +281,14 @@ function readAccount() {
 
 function fillPacks() {
   const box = $("packs"); box.textContent = "";
-  const cat = state.pre.catalogue || { default: ["customer-core"], profiles: [{ id: "customer-core", title: "Customer core" }] };
+  const cat = state.pre.catalogue || { default: ["aither-core"], profiles: [{ id: "aither-core", title: "Aither Core" }] };
   for (const p of cat.profiles) {
     const l = el("label", undefined, "opt");
     const i = el("input"); i.type = "checkbox"; i.value = p.id; i.checked = cat.default.includes(p.id);
     const s = el("span"); s.append(el("b", p.id), el("small", p.title));
     l.append(i, s); box.append(l);
   }
+  $("restore").checked = !state.skipLogin;
 }
 function fillInference() {
   $("inf-local-sub").textContent = state.pre.gpu ? "A GPU was found on this machine." : "No GPU seen; small local models only.";
@@ -281,7 +298,17 @@ function fillInference() {
 
 let answers = null;
 async function apply() {
-  const acct = readAccount();
+  const isDarwin = Boolean(state.pre && state.pre.platform === "darwin");
+  const acct = isDarwin
+    ? {
+      mode: "local",
+      name: (state.pre.suggestion && state.pre.suggestion.name) || "user",
+      sudo: "nopasswd",
+      locked: false,
+      password: "",
+      reconfigure: Boolean(state.pre.configured),
+    }
+    : readAccount();
   const packs = [...$("packs").querySelectorAll("input:checked")].map((i) => i.value);
   const backend = sel("inf");
   let inference;
@@ -295,8 +322,16 @@ async function apply() {
   } else {
     inference = { backend };
   }
-  answers = { ...acct, packs, daemon: $("daemon").checked, awsh: $("awsh").checked, restore: $("restore").checked,
-    inference };
+  answers = {
+    ...acct,
+    packs,
+    daemon: $("daemon").checked,
+    awsh: $("awsh").checked,
+    restore: $("restore").checked,
+    skipLogin: Boolean(state.skipLogin),
+    loginMode: state.skipLogin ? "skip" : "oidc",
+    inference,
+  };
   // The password leaves the page with this call and is cleared from the fields now.
   $("pw").value = ""; $("pw2").value = "";
   show("apply");
@@ -307,6 +342,10 @@ async function apply() {
   busy(false);
   if (!r.ok) { logRow("apply-log", "Setup stopped", false, r.error); $("next").textContent = "Back to the start"; state.failed = true; return; }
   state.applied = r.value;
+  if (isDarwin && !r.value.needsRestart) {
+    await verify();
+    return;
+  }
   $("restart-lead").textContent = r.value.needsRestart
     ? "Required: some of this only takes hold after awnix restarts (" + r.value.restartReasons.join("; ") + ")."
     : "Recommended: a restart proves everything still holds at boot.";
@@ -359,6 +398,15 @@ $("back").addEventListener("click", () => {
   if (i > 2) show(ORDER[i - 1]);
 });
 $("alt").addEventListener("click", () => {
+  if (state.step === "signin") {
+    state.skipLogin = true;
+    state.who = null;
+    status("Local-only / offline mode (sign-in skipped)");
+    if (state.pre && state.pre.platform === "darwin") {
+      fillPacks(); show("agents"); return;
+    }
+    fillAccount(); syncSudo(); show("account"); return;
+  }
   if (state.step === "restart") return void restart("now");
   if (state.step === "verify") return void verify();
 });
@@ -368,10 +416,18 @@ $("next").addEventListener("click", async () => {
       if (state.needEngine) { busy(true, "Installing the setup engine…"); await api.installEngine(); busy(false); return void preflight(); }
       if (!state.pre) return void preflight();
       show("signin");
-      if (await signIn()) { fillAccount(); syncSudo(); show("account"); }
+      $("signin-note").textContent = "";
+      $("next").textContent = "Sign in with Aitherium";
+      $("alt").hidden = false;
+      $("alt").textContent = "Skip sign-in (Local-Only)";
       return;
     case "signin":
-      if (await signIn()) { fillAccount(); syncSudo(); show("account"); }
+      if (await signIn()) {
+        if (state.pre && state.pre.platform === "darwin") {
+          fillPacks(); show("agents"); return;
+        }
+        fillAccount(); syncSudo(); show("account");
+      }
       return;
     case "account": {
       const a = readAccount();

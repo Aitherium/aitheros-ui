@@ -1,7 +1,7 @@
 # Releasing Desk
 
 GitHub releases are produced only from version tags. The expected repository is
-`https://github.com/xikhar/desk`; the workflow does not create or push to it.
+`https://github.com/Aitherium/aitheros-ui`; the workflow does not create or push to it.
 
 ## One-time repository setup
 
@@ -57,11 +57,11 @@ Treat signed and notarized artifacts as the production release path.
 
 ## Tag and release
 
-The tag must exactly match the package version:
+The tag must be `desk-v<version>` matching `apps/desk/package.json`:
 
 ```bash
-git tag v0.1.0-beta.0
-git push origin v0.1.0-beta.0
+git tag desk-v0.1.51
+git push origin desk-v0.1.51
 ```
 
 The release workflow:

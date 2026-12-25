@@ -177,12 +177,13 @@ def _load_dream_disk() -> Dict[str, Any]:
 
 def apply_pending_dreams() -> Dict[str, Any]:
     """Run dream_cycle.py --apply-pending cleanly on host."""
+    env_root = (os.environ.get("AITHEROS_ROOT") or "").strip()
     candidates = [
-        Path("C:/AitherOS-Fresh/AitherOS/lib/memory/dream_cycle.py"),
-        Path("/var/mnt/c/AitherOS-Fresh/AitherOS/lib/memory/dream_cycle.py"),
-        Path.home() / "AitherOS-Fresh/AitherOS/lib/memory/dream_cycle.py",
+        Path(env_root) / "AitherOS/lib/memory/dream_cycle.py" if env_root else None,
+        Path.home() / "AitherOS/lib/memory/dream_cycle.py",
+        Path.home() / "dev/AitherOS/AitherOS/lib/memory/dream_cycle.py",
     ]
-    script = next((p for p in candidates if p.is_file()), None)
+    script = next((p for p in candidates if p is not None and p.is_file()), None)
     if not script:
         return {"ok": False, "error": "dream_cycle.py not found on this host"}
     try:

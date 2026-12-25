@@ -1,6 +1,6 @@
 <!-- aither-header:start GENERATED from the ecosystem registry. Edits here are overwritten; change the registry instead. -->
 
-**[Docs](https://aitherium.github.io/awdesk/)**  ·  [Source](https://github.com/Aitherium/awdesk)  ·  [The Aither World](https://aitherium.github.io/)
+**[Docs](https://aitherium.github.io/aitheros-ui/)**  ·  [Source](https://github.com/Aitherium/aitheros-ui)  ·  [Releases](https://github.com/Aitherium/aitheros-ui/releases)  ·  [The Aither World](https://aitherium.github.io/)
 
 > **The Aither World** is an operating system for agents — a Linux you can hand to one, the runtimes it works in, and the tools it works with. [awnix](https://github.com/Aitherium/awnix) is the Linux underneath it; **awdesk** is one of its 72 bricks — each installs on its own, runs offline, and needs no account. 6 more are in development and 19 are planned.
 >
@@ -163,9 +163,10 @@ the C++ desktop workload. macOS needs Xcode Command Line Tools and macOS 14.2+
 SDK support.
 
 GitHub Actions runs the full JavaScript, renderer, native compile, and native
-self-test suite on Linux, Windows, and macOS. Prerelease tags shaped like
-`v0.1.0-beta.0` create native packages and a checksum file, but only after the
-asset release gate passes. See [Releasing](docs/RELEASING.md).
+self-test suite on Linux, Windows, and macOS. Release tags shaped like
+`desk-v*.*.*` (for example `desk-v0.1.51`) create native packages and a checksum
+file on [Aitherium/aitheros-ui Releases](https://github.com/Aitherium/aitheros-ui/releases),
+but only after the asset release gate passes. See [Releasing](docs/RELEASING.md).
 
 ## Character assets
 
@@ -209,9 +210,9 @@ More detail:
 - [Release process](docs/RELEASING.md)
 - [Security policy](SECURITY.md)
 
-Desk application source is licensed under the [MIT License](LICENSE).
-Bundled character assets are excluded from that license and remain test-only
-until replaced and documented.
+Desk packaging metadata follows the repository root [MIT + NO CLAUDE License (`MITNC-1.0` / `LicenseRef-MITNC-1.0`)](../../LICENSE); [apps/desk/LICENSE](LICENSE) retains the upstream Desk MIT notice. Bundled character assets are excluded and remain user-supplied.
+
+> **Bundle ID note:** `apps/desk/package.json` intentionally retains `"appId": "com.xikhar.awdesk"` so existing Windows NSIS installers and macOS `userData`/LaunchAgent directories upgrade in place without losing user data.
 
 <!-- aither-ecosystem:start GENERATED from the ecosystem registry. Edits here are overwritten; change the registry instead. -->
 

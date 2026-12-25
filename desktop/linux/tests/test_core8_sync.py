@@ -650,14 +650,17 @@ def test_live_aitherone_and_strata_http_routes_and_bg_sync(
         assert expected_mirror.is_file(), "Background sync hook did not mirror new doc"
 
         # 4. AitherStrata /api/health, pinned AitherDrive in /api/ls, /api/sync/status, POST /api/sync/bundle
+        monkeypatch.setenv("AWNIX_STRATA_ROOT", str(tmp_path))
+        st_auth = {"Authorization": f"Bearer {st_mod.SESSION_TOKEN}"}
+
         c_sh, b_sh = _http_json(f"{st_base}/api/health")
         assert c_sh == 200 and b_sh["ok"] is True
 
-        c_ls, b_ls = _http_json(f"{st_base}/api/ls?path={urllib.parse.quote(str(drive_dir))}")
+        c_ls, b_ls = _http_json(f"{st_base}/api/ls?path={urllib.parse.quote(str(drive_dir))}", headers=st_auth)
         assert c_ls == 200 and b_ls["ok"] is True
         assert any(pl["label"] == "AitherDrive" and pl.get("pinned") is True for pl in b_ls["places"])
 
-        c_st, b_st = _http_json(f"{st_base}/api/sync/status?state_dir={urllib.parse.quote(str(state_dir))}")
+        c_st, b_st = _http_json(f"{st_base}/api/sync/status?state_dir={urllib.parse.quote(str(state_dir))}", headers=st_auth)
         assert c_st == 200 and b_st["ok"] is True
         assert b_st["file_count"] >= 1
         assert b_st["pinned_drive_root"] == str(drive_dir)
@@ -667,12 +670,13 @@ def test_live_aitherone_and_strata_http_routes_and_bg_sync(
             f"{st_base}/api/sync/bundle",
             method="POST",
             payload={"drive_dir": str(drive_dir), "out_dir": str(bundle_out), "bundle_name": "strata-live"},
+            headers=st_auth,
         )
         assert c_bn == 200 and b_bn["ok"] is True
         assert Path(b_bn["manifest_path"]).is_file()
         assert Path(b_bn["archive_path"]).is_file()
 
-        c_obj, b_obj = _http_json(f"{st_base}/api/objects?workspace=aitherium")
+        c_obj, b_obj = _http_json(f"{st_base}/api/objects?workspace=aitherium", headers=st_auth)
         assert c_obj == 200 and b_obj["ok"] is True and len(b_obj["objects"]) >= 1
     finally:
         one_srv.shutdown()

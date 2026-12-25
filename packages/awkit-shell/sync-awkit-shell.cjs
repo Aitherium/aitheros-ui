@@ -5,7 +5,7 @@
  * sync-awkit-shell.cjs — Single-source-of-truth sync & zero-drift verifier for @aitherium/awkit-shell.
  *
  * Canonical source:
- *   D:\aitheros-ui\packages\awkit-shell\
+ *   packages/awkit-shell/
  *     ├── package.json
  *     ├── index.cjs
  *     ├── shared/window-classifier.js
@@ -13,11 +13,11 @@
  *     └── surfaces/*.{html,css}
  *
  * Sync targets (kept byte-identical so Windows & Linux never drift):
- *   1. D:\aitheros-ui\tokens\hotbar-manifest.json
- *   2. D:\aitheros-ui\desktop\windows\*.{html,css}
- *   3. D:\desk\vendor\hotbar-manifest.json
- *   4. D:\desk\vendor\awkit-shell\** (bundled inside app.asar for both Windows & Linux)
- *   5. D:\desk\electron\*.{html,css} (fallback copies for any legacy direct-path loader)
+ *   1. tokens/hotbar-manifest.json
+ *   2. desktop/windows/*.{html,css}
+ *   3. apps/desk/vendor/hotbar-manifest.json
+ *   4. apps/desk/vendor/awkit-shell/** (bundled inside app.asar for both Windows & Linux)
+ *   5. apps/desk/electron/*.{html,css} (fallback copies for any legacy direct-path loader)
  *
  * Usage:
  *   node sync-awkit-shell.cjs          # sync all targets

@@ -32,9 +32,11 @@ def _load_server_module(name: str = "awnix_strata_server_test_mod"):
     return mod
 
 
-def _http_req(url: str, method: str = "GET", payload: Dict[str, Any] | None = None) -> Tuple[int, str, bytes]:
+def _http_req(url: str, method: str = "GET", payload: Dict[str, Any] | None = None, token: str | None = None) -> Tuple[int, str, bytes]:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Content-Type": "application/json"} if payload is not None else {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=5.0) as resp:
@@ -125,12 +127,18 @@ def test_health_and_strata_ui_routes(strata_server):
         assert "radial-gradient" not in html_text
 
 
-def test_strata_probe_urls_and_no_raw_hyprctl():
+def test_strata_probe_urls_and_no_raw_hyprctl(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("AITHER_STRATA_URL", raising=False)
+    monkeypatch.delenv("AITHER_STRATA_PEERS", raising=False)
     mod = _load_server_module("awnix_strata_probe_urls_test")
     urls = mod._strata_probe_urls()
-    assert "https://127.0.0.1:8136" in urls
-    assert "https://100.64.0.2:8136" in urls
+    assert urls == ["https://127.0.0.1:8136"]
+    assert all("100.64.0." not in u for u in urls)
     assert all(":8114" not in u for u in urls)
+    monkeypatch.setenv("AITHER_STRATA_URL", "https://100.64.254.2:8136")
+    urls_cfg = mod._strata_probe_urls()
+    assert "https://100.64.254.2:8136" in urls_cfg
     assert not hasattr(mod, "_count_local_objects")
     src = SERVER_SCRIPT.read_text(encoding="utf-8")
     assert '"hyprctl"' not in src
@@ -141,7 +149,7 @@ def test_tiers_offline_honest_reporting(strata_server, monkeypatch):
     monkeypatch.setattr(mod, "_strata_probe_urls", lambda: ["http://127.0.0.1:1"])
     monkeypatch.setenv("AWNIX_STRATA_PROBE_TIMEOUT", "0.2")
 
-    code, _, raw = _http_req(f"{base}/api/strata/tiers?force=1")
+    code, _, raw = _http_req(f"{base}/api/strata/tiers?force=1", token=mod.SESSION_TOKEN)
     assert code == 200
     data = json.loads(raw.decode("utf-8"))
     assert data["ok"] is True
@@ -248,7 +256,7 @@ def test_tiers_live_real_strata_health_and_stats(strata_server, monkeypatch):
     try:
         monkeypatch.setattr(mod, "_strata_probe_urls", lambda: [mock_url])
         monkeypatch.setenv("AWNIX_STRATA_PROBE_TIMEOUT", "1.0")
-        code, _, raw = _http_req(f"{base}/api/strata/tiers?force=1")
+        code, _, raw = _http_req(f"{base}/api/strata/tiers?force=1", token=mod.SESSION_TOKEN)
         assert code == 200
         data = json.loads(raw.decode("utf-8"))
         assert "/api/tiers" not in seen_paths
@@ -307,7 +315,7 @@ def test_tiers_404_and_partial_telemetry_honest_states(strata_server, monkeypatc
     srv1, url1 = _start_mock_server(_EmptyStrata)
     try:
         monkeypatch.setattr(mod, "_strata_probe_urls", lambda: [url1])
-        code, _, raw = _http_req(f"{base}/api/strata/tiers?force=1")
+        code, _, raw = _http_req(f"{base}/api/strata/tiers?force=1", token=mod.SESSION_TOKEN)
         assert code == 200
         d = json.loads(raw.decode("utf-8"))
         assert d["strata_online"] is False
@@ -350,7 +358,7 @@ def test_tiers_404_and_partial_telemetry_honest_states(strata_server, monkeypatc
     srv2, url2 = _start_mock_server(_ArchiveAndWarnStrata)
     try:
         monkeypatch.setattr(mod, "_strata_probe_urls", lambda: [url2])
-        code, _, raw = _http_req(f"{base}/api/strata/tiers?force=1")
+        code, _, raw = _http_req(f"{base}/api/strata/tiers?force=1", token=mod.SESSION_TOKEN)
         assert code == 200
         d = json.loads(raw.decode("utf-8"))
         assert d["strata_online"] is True
@@ -374,12 +382,13 @@ def test_tiers_404_and_partial_telemetry_honest_states(strata_server, monkeypatc
 
 
 def test_tokengate_path_traversal_rejected(strata_server):
-    _, base = strata_server
+    mod, base = strata_server
     for bad_path in ("../../etc/passwd", "/etc/passwd", "../secret.txt", str(Path.home() / ".." / "etc" / "passwd")):
         code, _, raw = _http_req(
             f"{base}/api/strata/tokengate/ask",
             method="POST",
             payload={"path": bad_path, "question": "What is inside?"},
+            token=mod.SESSION_TOKEN,
         )
         assert code == 403, f"Expected 403 for {bad_path}, got {code}"
         data = json.loads(raw.decode("utf-8"))
@@ -387,7 +396,8 @@ def test_tokengate_path_traversal_rejected(strata_server):
 
 
 def test_tokengate_offline_fallback_and_32kb_cap(strata_server, tmp_path, monkeypatch):
-    _, base = strata_server
+    mod, base = strata_server
+    monkeypatch.setenv("AWNIX_STRATA_ROOT", str(tmp_path))
     monkeypatch.setenv("AITHER_AGENT_URL", "http://127.0.0.1:1/chat")
     monkeypatch.setenv("AITHER_FUSION_URL", "http://127.0.0.1:1/v1/chat/completions")
     monkeypatch.setenv("AWNIX_TOKENGATE_TIMEOUT", "0.2")
@@ -400,6 +410,7 @@ def test_tokengate_offline_fallback_and_32kb_cap(strata_server, tmp_path, monkey
         f"{base}/api/strata/tokengate/ask",
         method="POST",
         payload={"path": str(sample), "question": "What is the tiered storage budget?"},
+        token=mod.SESSION_TOKEN,
     )
     assert code == 200
     data = json.loads(raw.decode("utf-8"))
@@ -412,7 +423,8 @@ def test_tokengate_offline_fallback_and_32kb_cap(strata_server, tmp_path, monkey
 
 
 def test_tokengate_live_agent_and_fusion(strata_server, tmp_path, monkeypatch):
-    _, base = strata_server
+    mod, base = strata_server
+    monkeypatch.setenv("AWNIX_STRATA_ROOT", str(tmp_path))
     sample = tmp_path / "config.yaml"
     sample.write_text("service: strata\nport: 9445\n", encoding="utf-8")
 
@@ -442,6 +454,7 @@ def test_tokengate_live_agent_and_fusion(strata_server, tmp_path, monkeypatch):
             f"{base}/api/strata/tokengate/ask",
             method="POST",
             payload={"path": str(sample), "question": "Which port?"},
+            token=mod.SESSION_TOKEN,
         )
         assert code == 200
         data = json.loads(raw.decode("utf-8"))
@@ -456,6 +469,7 @@ def test_tokengate_live_agent_and_fusion(strata_server, tmp_path, monkeypatch):
             f"{base}/api/strata/tokengate/ask",
             method="POST",
             payload={"path": str(sample), "question": "Which port?"},
+            token=mod.SESSION_TOKEN,
         )
         assert code == 200
         data = json.loads(raw.decode("utf-8"))

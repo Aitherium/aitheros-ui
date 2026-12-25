@@ -26,14 +26,18 @@ import sys
 from pathlib import Path
 
 PERSONA_ROOT = Path(__file__).parent
-MONOREPO_LIB = Path(r"D:\AitherOS-Fresh\AitherOS")
+_ENV_ROOT = (os.environ.get("AITHEROS_ROOT") or "").strip()
+MONOREPO_LIB = (Path(_ENV_ROOT) / "AitherOS") if _ENV_ROOT else (PERSONA_ROOT.parents[2] / "AitherOS")
 if MONOREPO_LIB.exists():
     sys.path.insert(0, str(MONOREPO_LIB))
 
 from lib.integrations.vroid_hub import VRoidHub, VRoidHubError  # noqa: E402
 
 CREDENTIAL_NAMES = ("VROID_HUB_CLIENT_ID", "VROID_HUB_CLIENT_SECRET")
-_TOOL_DIRS = (MONOREPO_LIB / "dev" / "tools", Path(r"C:\AitherOS-Fresh\AitherOS\dev\tools"))
+_ENV_TOOLS = (os.environ.get("AITHER_TOOLS_DIR") or "").strip()
+_TOOL_DIRS = tuple(
+    p for p in (Path(_ENV_TOOLS) if _ENV_TOOLS else None, MONOREPO_LIB / "dev" / "tools") if p is not None
+)
 
 
 def ensure_app_credentials(fetch=None) -> list:

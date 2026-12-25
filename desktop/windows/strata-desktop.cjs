@@ -19,11 +19,11 @@ const STRATA_HEALTH_URL = `http://127.0.0.1:${STRATA_PORT}/health`;
 const STRATA_REMOTE_FALLBACK = "https://app.aitherium.com/workspace/storage";
 
 function resolveServerScript() {
+  const envUiDir = (process.env.AITHEROS_UI_DIR || "").trim();
   const candidates = [
     path.resolve(__dirname, "..", "linux", "awnix-strata-server"),
-    "D:\\aitheros-ui\\desktop\\linux\\awnix-strata-server",
-    "/var/mnt/d/aitheros-ui/desktop/linux/awnix-strata-server",
-  ];
+    envUiDir ? path.join(envUiDir, "desktop", "linux", "awnix-strata-server") : "",
+  ].filter(Boolean);
   for (const p of candidates) {
     try {
       if (fs.existsSync(p)) return p;

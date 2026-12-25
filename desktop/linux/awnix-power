@@ -104,11 +104,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     },
     "wol_wired": True,
     "wol_wifi": False,
-    "fleet_wol_hosts": [
-        {"name": "DESKTOP-EG38V5F", "mac": "A0:AD:9F:87:32:E9", "broadcast": "192.168.1.255"},
-        {"name": "awnix0", "mac": "9C:BF:0D:02:47:DD", "broadcast": "192.168.1.255"},
-        {"name": "garg-jason", "mac": "9C:BF:0D:02:47:DE", "broadcast": "192.168.1.255"},
-    ],
+    "fleet_wol_hosts": [],
 }
 
 
@@ -690,7 +686,7 @@ def _run_privileged_script(script: str, timeout: int = 120) -> Tuple[bool, str, 
 
 
 def set_stay_awake(mode: str = "toggle", path: Path = CONFIG_FILE) -> Dict[str, Any]:
-    """Enable, disable, toggle, or inspect Stay-Awake (keeps GargBot & workstation awake)."""
+    """Enable, disable, toggle, or inspect Stay-Awake (keeps AitherOS & workstation awake)."""
     cfg = load_config(path)
     cur = bool(cfg.get("stay_awake", False))
     m = mode.strip().lower()
@@ -699,7 +695,7 @@ def set_stay_awake(mode: str = "toggle", path: Path = CONFIG_FILE) -> Dict[str, 
     elif m in ("off", "false", "0", "disable"):
         nxt = False
     elif m == "status":
-        return {"ok": True, "stay_awake": cur, "reason": cfg.get("stay_awake_reason", "Keep GargBot & workstation awake")}
+        return {"ok": True, "stay_awake": cur, "reason": cfg.get("stay_awake_reason", "Keep AitherOS & workstation awake")}
     else:
         nxt = not cur
     cfg["stay_awake"] = nxt
@@ -711,9 +707,9 @@ def set_stay_awake(mode: str = "toggle", path: Path = CONFIG_FILE) -> Dict[str, 
             pass
     _notify_power(
         "⚡ Stay Awake: ON" if nxt else "🌙 Stay Awake: OFF",
-        "GargBot & workstation will stay awake (sleep inhibited)." if nxt else "Normal sleep & idle timers restored.",
+        "AitherOS & workstation will stay awake (sleep inhibited)." if nxt else "Normal sleep & idle timers restored.",
     )
-    return {"ok": True, "stay_awake": nxt, "reason": cfg.get("stay_awake_reason", "Keep GargBot & workstation awake")}
+    return {"ok": True, "stay_awake": nxt, "reason": cfg.get("stay_awake_reason", "Keep AitherOS & workstation awake")}
 
 
 def arm_hibernate(size_gb: int = 0, dry_run: bool = False) -> Dict[str, Any]:
@@ -1409,7 +1405,7 @@ def _run_idle_daemon() -> int:
         want = bool(cfg_now.get("stay_awake", False))
         alive = inhibit_ref[0] is not None and inhibit_ref[0].poll() is None
         if want and not alive and shutil.which("systemd-inhibit"):
-            reason = str(cfg_now.get("stay_awake_reason") or "Keep GargBot & workstation awake")
+            reason = str(cfg_now.get("stay_awake_reason") or "Keep AitherOS & workstation awake")
             try:
                 inhibit_ref[0] = subprocess.Popen(
                     [
@@ -1801,7 +1797,7 @@ def _run_power_menu() -> int:
 
     def _on_activate(a) -> None:
         dg_p = _resolve_power_darkglass()
-        awake_subj = "GargBot" if dg_p["is_garg"] else "Workstation"
+        awake_subj = str(dg_p.get("brand") or "Workstation")
         css = Gtk.CssProvider()
         css.load_from_data(build_obsidian_css(dg_p))
         Gtk.StyleContext.add_provider_for_display(
@@ -2099,7 +2095,7 @@ def _run_power_settings(initial_tab: str = "") -> int:
         awake_sw = Gtk.Switch()
         awake_sw.set_active(bool(cfg.get("stay_awake", False)))
         awake_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-        al = Gtk.Label(label="Stay Awake (keep GargBot & workstation awake via systemd-inhibit)")
+        al = Gtk.Label(label="Stay Awake (keep AitherOS & workstation awake via systemd-inhibit)")
         al.set_xalign(0.0)
         al.set_hexpand(True)
         awake_row.append(al)
@@ -2460,7 +2456,7 @@ def _self_test() -> int:
     wol_l = render_wol_link(cfg)
     assert "WakeOnLanPolicy=magic" in wol_l
 
-    pkt = build_magic_packet("9C:BF:0D:02:47:DD")
+    pkt = build_magic_packet("02:00:00:00:00:01")
     assert len(pkt) == 102 and pkt[:6] == b"\xff" * 6
 
     ac_argv = build_swayidle_argv(cfg, on_ac=True)

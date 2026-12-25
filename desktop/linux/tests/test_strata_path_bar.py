@@ -32,9 +32,11 @@ def _load_server_module(name: str = "awnix_strata_path_bar_test_mod"):
     return mod
 
 
-def _http_req(url: str, method: str = "GET", payload: Dict[str, Any] | None = None) -> Tuple[int, str, bytes]:
+def _http_req(url: str, method: str = "GET", payload: Dict[str, Any] | None = None, token: str | None = None) -> Tuple[int, str, bytes]:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Content-Type": "application/json"} if payload is not None else {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=5.0) as resp:
@@ -143,7 +145,8 @@ def test_backend_normalize_raw_path_edge_cases():
 
 
 def test_http_list_ls_and_resolve_tilde_dir_file_and_404(strata_server, tmp_path, monkeypatch):
-    _, base = strata_server
+    mod, base = strata_server
+    tok = mod.SESSION_TOKEN
 
     fake_home = tmp_path / "home_user"
     docs_dir = fake_home / "My Docs"
@@ -157,7 +160,7 @@ def test_http_list_ls_and_resolve_tilde_dir_file_and_404(strata_server, tmp_path
 
     # 1. Resolve '~' via both /api/list and /api/resolve
     for endpoint in ("/api/list", "/api/ls"):
-        code, _, raw = _http_req(f"{base}{endpoint}?path={urllib.parse.quote('~')}")
+        code, _, raw = _http_req(f"{base}{endpoint}?path={urllib.parse.quote('~')}", token=tok)
         assert code == 200
         body = json.loads(raw.decode("utf-8"))
         assert body["ok"] is True
@@ -165,7 +168,7 @@ def test_http_list_ls_and_resolve_tilde_dir_file_and_404(strata_server, tmp_path
         assert body["is_file"] is False
         assert body["selected_path"] is None
 
-    code, _, raw = _http_req(f"{base}/api/resolve?path={urllib.parse.quote('~/My Docs/')}")
+    code, _, raw = _http_req(f"{base}/api/resolve?path={urllib.parse.quote('~/My Docs/')}", token=tok)
     assert code == 200
     rbody = json.loads(raw.decode("utf-8"))
     assert rbody["ok"] is True
@@ -175,7 +178,7 @@ def test_http_list_ls_and_resolve_tilde_dir_file_and_404(strata_server, tmp_path
 
     # 2. Existing directory via quoted file:// URI with %20 and extra slashes
     uri_dir = f'"file://{urllib.parse.quote(str(docs_dir))}///"'
-    code, _, raw = _http_req(f"{base}/api/list?path={urllib.parse.quote(uri_dir)}")
+    code, _, raw = _http_req(f"{base}/api/list?path={urllib.parse.quote(uri_dir)}", token=tok)
     assert code == 200
     body = json.loads(raw.decode("utf-8"))
     assert body["ok"] is True
@@ -185,7 +188,7 @@ def test_http_list_ls_and_resolve_tilde_dir_file_and_404(strata_server, tmp_path
 
     # 3. Existing file -> parent dir + selected_path + selected_item
     quoted_file = f'"{target_file}"'
-    code, _, raw = _http_req(f"{base}/api/list?path={urllib.parse.quote(quoted_file)}")
+    code, _, raw = _http_req(f"{base}/api/list?path={urllib.parse.quote(quoted_file)}", token=tok)
     assert code == 200
     body = json.loads(raw.decode("utf-8"))
     assert body["ok"] is True
@@ -196,7 +199,7 @@ def test_http_list_ls_and_resolve_tilde_dir_file_and_404(strata_server, tmp_path
     assert any(it["path"] == str(target_file.resolve()) for it in body["items"])
 
     # 3b. Existing dotfile while hidden=0 still returns parent dir and includes selected dotfile
-    code, _, raw = _http_req(f"{base}/api/list?path={urllib.parse.quote(str(hidden_file))}&hidden=0")
+    code, _, raw = _http_req(f"{base}/api/list?path={urllib.parse.quote(str(hidden_file))}&hidden=0", token=tok)
     assert code == 200
     body = json.loads(raw.decode("utf-8"))
     assert body["ok"] is True
@@ -206,7 +209,8 @@ def test_http_list_ls_and_resolve_tilde_dir_file_and_404(strata_server, tmp_path
 
     # 3c. Relative path resolution with base=<dir>
     code, _, raw = _http_req(
-        f"{base}/api/list?path={urllib.parse.quote('My Docs')}&base={urllib.parse.quote(str(fake_home))}"
+        f"{base}/api/list?path={urllib.parse.quote('My Docs')}&base={urllib.parse.quote(str(fake_home))}",
+        token=tok,
     )
     assert code == 200
     body = json.loads(raw.decode("utf-8"))
@@ -216,7 +220,7 @@ def test_http_list_ls_and_resolve_tilde_dir_file_and_404(strata_server, tmp_path
     # 4. Nonexistent path -> clear HTTP 404 with error message
     missing = str(fake_home / "does-not-exist-xyz")
     for ep in ("/api/list", "/api/ls", "/api/resolve"):
-        code, _, raw = _http_req(f"{base}{ep}?path={urllib.parse.quote(missing)}")
+        code, _, raw = _http_req(f"{base}{ep}?path={urllib.parse.quote(missing)}", token=tok)
         assert code == 404, f"Expected 404 for {ep} on missing path, got {code}"
         body = json.loads(raw.decode("utf-8"))
         assert body["ok"] is False
@@ -224,7 +228,8 @@ def test_http_list_ls_and_resolve_tilde_dir_file_and_404(strata_server, tmp_path
 
 
 def test_http_clipboard_endpoint_with_wayland_stub_and_honest_failure(strata_server, tmp_path, monkeypatch):
-    _, base = strata_server
+    mod, base = strata_server
+    tok = mod.SESSION_TOKEN
 
     if not hasattr(_sock, "AF_UNIX"):
         pytest.skip("AF_UNIX not available")
@@ -254,7 +259,7 @@ def test_http_clipboard_endpoint_with_wayland_stub_and_honest_failure(strata_ser
 
         # Valid POST /api/clipboard
         sample_path = "/var/home/wzns/-dash folder/notes.md"
-        code, _, raw = _http_req(f"{base}/api/clipboard", method="POST", payload={"text": sample_path})
+        code, _, raw = _http_req(f"{base}/api/clipboard", method="POST", payload={"text": sample_path}, token=tok)
         assert code == 200
         body = json.loads(raw.decode("utf-8"))
         assert body["ok"] is True
@@ -262,7 +267,7 @@ def test_http_clipboard_endpoint_with_wayland_stub_and_honest_failure(strata_ser
         assert out_data.read_text(encoding="utf-8") == sample_path
 
         # Empty text rejected with 400
-        code_empty, _, raw_empty = _http_req(f"{base}/api/clipboard", method="POST", payload={"text": ""})
+        code_empty, _, raw_empty = _http_req(f"{base}/api/clipboard", method="POST", payload={"text": ""}, token=tok)
         assert code_empty == 400
         assert json.loads(raw_empty.decode("utf-8"))["ok"] is False
     finally:
@@ -273,7 +278,7 @@ def test_http_clipboard_endpoint_with_wayland_stub_and_honest_failure(strata_ser
     empty_rt.mkdir()
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(empty_rt))
     monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
-    code_fail, _, raw_fail = _http_req(f"{base}/api/clipboard", method="POST", payload={"text": "/tmp"})
+    code_fail, _, raw_fail = _http_req(f"{base}/api/clipboard", method="POST", payload={"text": "/tmp"}, token=tok)
     assert code_fail == 500
     fail_body = json.loads(raw_fail.decode("utf-8"))
     assert fail_body["ok"] is False

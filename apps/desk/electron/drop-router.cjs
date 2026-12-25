@@ -16,7 +16,7 @@
  * THE BRIDGE (measured on this lane 2026-08-29): the gateway and the desk
  * share no filesystem, and a host path handed to a gateway tool answers
  * "File not found" — but both DO share the canonical Library bind:
- * host C:\AitherOS-Data\Library is the gateway's /app/AitherOS/Library.
+ * host LIBRARY_HOST ($AWDESK_LIBRARY_HOST or ~/.aither/library) is the gateway's /app/AitherOS/Library.
  * Every drop is STAGED into Library\tmp\desk-uploads and handed to the
  * gateway by its CONTAINER path; the gateway tools read the file THERE.
  * Proven live before this module shipped: a staged PNG analyzed correctly
@@ -47,31 +47,17 @@ const { callTool, parseMaybeJson } = require("./gateway-mcp.cjs");
 const { fleetDistro } = require("./fleet-distro.cjs");
 const customVoice = require("./custom-voice.cjs");
 
-// The one path bridge (see module docstring). Host side is a Windows path,
-// container side is what the gateway's tools actually read.
-// The HOST half of the Library mount. A Windows install keeps it at
-// C:\\AitherOS-Data\\Library (the gateway's /app/AitherOS/Library); anywhere else --
-// including the Linux and macOS CI runners, where the hardcoded path made the
-// stage-cleanup test scandir a path that cannot exist -- AWDESK_LIBRARY_HOST names
-// it, defaulting under the user's home.
-function detectWindowsLibraryHost() {
-  for (const cand of [
-    "E:\\AitherOS-Fresh\\AitherOS\\Library",
-    "C:\\AitherOS-Fresh\\AitherOS\\Library",
-    "C:\\AitherOS-Data\\Library",
-    "D:\\AitherOS-Data\\Library",
-  ]) {
-    try {
-      if (fs.existsSync(cand)) return cand;
-    } catch { /* ignore */ }
-  }
-  return "C:\\AitherOS-Data\\Library";
+// The one path bridge (see module docstring). Host side is resolved from explicit
+// env vars (AWDESK_LIBRARY_HOST, AITHER_LIBRARY_DIR, AITHER_DATA_DIR/Library),
+// defaulting portably under the user's home directory (~/.aither/library).
+function resolveLibraryHost(env = process.env, homeDir = os.homedir()) {
+  if (env.AWDESK_LIBRARY_HOST && env.AWDESK_LIBRARY_HOST.trim()) return env.AWDESK_LIBRARY_HOST.trim();
+  if (env.AITHER_LIBRARY_DIR && env.AITHER_LIBRARY_DIR.trim()) return env.AITHER_LIBRARY_DIR.trim();
+  if (env.AITHER_DATA_DIR && env.AITHER_DATA_DIR.trim()) return path.join(env.AITHER_DATA_DIR.trim(), "Library");
+  return path.join(homeDir, ".aither", "library");
 }
 
-const LIBRARY_HOST = process.env.AWDESK_LIBRARY_HOST
-  || (process.platform === "win32"
-    ? detectWindowsLibraryHost()
-    : path.join(os.homedir(), ".aither", "library"));
+const LIBRARY_HOST = resolveLibraryHost();
 const DROP_REL = path.join("tmp", "desk-uploads");
 const LIBRARY_CONTAINER = "/app/AitherOS/Library";
 
@@ -907,6 +893,7 @@ module.exports = {
   stagePath,
   cleanupStage,
   kindOf,
+  resolveLibraryHost,
   LIBRARY_HOST,
   DROP_REL,
   LIBRARY_CONTAINER,

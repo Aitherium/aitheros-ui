@@ -19,11 +19,11 @@ const NEXUS_HEALTH_URL = `http://127.0.0.1:${NEXUS_PORT}/health`;
 const NEXUS_REMOTE_FALLBACK = "https://app.aitherium.com/workspace/one?tab=knowledge";
 
 function resolveServerScript() {
+  const envUiDir = (process.env.AITHEROS_UI_DIR || "").trim();
   const candidates = [
     path.resolve(__dirname, "..", "linux", "awnix-nexus-server"),
-    "D:\\aitheros-ui\\desktop\\linux\\awnix-nexus-server",
-    "/var/mnt/d/aitheros-ui/desktop/linux/awnix-nexus-server",
-  ];
+    envUiDir ? path.join(envUiDir, "desktop", "linux", "awnix-nexus-server") : "",
+  ].filter(Boolean);
   for (const p of candidates) {
     try {
       if (fs.existsSync(p)) return p;

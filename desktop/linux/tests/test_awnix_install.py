@@ -41,7 +41,13 @@ def test_lane_routing_all_5_user_space_lanes():
     assert mod.resolve_install_plan("rust")["lane"] == "mise"
     assert mod.resolve_install_plan("go")["lane"] == "mise"
     assert mod.resolve_install_plan("ruff")["lane"] == "uv"
+    for slug in ("deep-research", "codegraph", "edge-voice", "aither-core", "opencopilot-dev"):
+        plan = mod.resolve_install_plan(slug)
+        assert plan["lane"] == "pack" and plan["target"] == slug
     assert mod.resolve_install_plan("aither/research")["lane"] == "pack"
+    assert mod.resolve_install_plan("aither/research")["target"] == "deep-research"
+    assert mod.resolve_install_plan("aither/codegraph")["target"] == "codegraph"
+    assert mod.resolve_install_plan("aither/voice")["target"] == "edge-voice"
     assert mod.resolve_install_plan("https://example.org")["lane"] == "webapp"
     assert mod.resolve_install_plan("qdrant")["lane"] == "quadlet"
     assert mod.resolve_install_plan("redis")["lane"] == "quadlet"
@@ -59,8 +65,11 @@ def test_flatpak_mise_uv_pack_webapp_dry_run_commands():
         uv_r = mod.install_item("ruff", home=home, dry_run=True)
         assert uv_r["commands"] == [["uv", "tool", "install", "ruff"]]
 
-        pk_r = mod.install_item("aither/codegraph", home=home, dry_run=True)
-        assert pk_r["commands"][0][1:] == ["pack", "install", "aither/codegraph"]
+        pk_r = mod.install_item("codegraph", home=home, dry_run=True)
+        assert pk_r["commands"][0][1:] == ["pack", "install", "codegraph"]
+
+        pk_legacy = mod.install_item("aither/codegraph", home=home, dry_run=True)
+        assert pk_legacy["commands"][0][1:] == ["pack", "install", "codegraph"]
 
         wa_r = mod.install_item("https://app.example.com", home=home, dry_run=True)
         assert wa_r["commands"][0][1:] == ["install", "https://app.example.com"]
@@ -267,4 +276,53 @@ def test_official_proton_mail_install_sha512_guard_and_rolodex():
     assert "\r\n" not in launcher_src and "\r\n" not in desktop_src
     assert "/home/wzns" not in launcher_src and "/home/wzns" not in desktop_src
     assert "Exec=awnix-proton-mail %U" in desktop_src
+
+
+def test_postgres_quadlet_generates_random_0600_secret_env_file():
+    import stat
+
+    mod = _load_install()
+    src = INSTALL_BIN.read_text(encoding="utf-8")
+    assert "POSTGRES_PASSWORD=aither" not in src
+
+    with tempfile.TemporaryDirectory(prefix="awnix-pg-1-") as td1, tempfile.TemporaryDirectory(prefix="awnix-pg-2-") as td2:
+        home1 = Path(td1)
+        home2 = Path(td2)
+
+        # Dry run must not write postgres.env or postgres.container
+        dr = mod.install_item("postgres", home=home1, dry_run=True)
+        assert dr["ok"] is True and dr["lane"] == "quadlet"
+        env1 = home1 / ".config/containers/systemd/postgres.env"
+        unit1 = home1 / ".config/containers/systemd/postgres.container"
+        assert not env1.exists()
+        assert not unit1.exists()
+
+        # Real install generates random 0600 env file + EnvironmentFile unit
+        with mock.patch.object(mod, "_run_cmd", return_value=(0, "ok")):
+            r1 = mod.install_item("postgres", home=home1, dry_run=False)
+            assert r1["ok"] is True
+            assert env1.is_file()
+            assert unit1.is_file()
+            unit_txt = unit1.read_text(encoding="utf-8")
+            assert "EnvironmentFile=%h/.config/containers/systemd/postgres.env" in unit_txt
+            assert "POSTGRES_PASSWORD=aither" not in unit_txt
+            assert stat.S_IMODE(env1.stat().st_mode) == 0o600
+            env_txt1 = env1.read_text(encoding="utf-8").strip()
+            assert env_txt1.startswith("POSTGRES_PASSWORD=")
+            pw1 = env_txt1.split("=", 1)[1]
+            assert len(pw1) >= 32 and pw1 != "aither"
+
+            # Re-install is idempotent (preserves existing password & 0600 perms)
+            r1_again = mod.install_item("postgres", home=home1, dry_run=False)
+            assert r1_again["ok"] is True
+            assert env1.read_text(encoding="utf-8").strip() == env_txt1
+            assert stat.S_IMODE(env1.stat().st_mode) == 0o600
+
+            # Separate home gets a distinct random password
+            r2 = mod.install_item("postgres", home=home2, dry_run=False)
+            assert r2["ok"] is True
+            env2 = home2 / ".config/containers/systemd/postgres.env"
+            pw2 = env2.read_text(encoding="utf-8").strip().split("=", 1)[1]
+            assert len(pw2) >= 32 and pw2 != pw1 and pw2 != "aither"
+
 

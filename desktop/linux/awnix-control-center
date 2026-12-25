@@ -92,13 +92,13 @@ TAB_DOMAIN_MAP = {
     "gaming": "gaming",
     "aither": "aither",
 }
-MESH_TARGETS = ("auto", "dgx-spark", "pc", "awnix0", "optiplex", "phone")
+MESH_TARGETS = ("auto", "server", "pc", "laptop", "workstation", "phone")
 MESH_TARGET_LABELS = {
     "auto": "Auto",
-    "dgx-spark": "DGX Spark",
-    "pc": "PC 5090",
-    "awnix0": "awnix0",
-    "optiplex": "OptiPlex",
+    "server": "Compute Server",
+    "pc": "Desktop PC",
+    "laptop": "Laptop",
+    "workstation": "Workstation",
     "phone": "This Device",
 }
 MESH_POSTURES = ("fleet-multi", "heavy-moe", "creator", "quiet")
@@ -2028,12 +2028,12 @@ def normalize_mesh_target(raw: str, fallback: str = "auto") -> str:
     s = str(raw or "").strip().lower()
     if s in MESH_TARGETS:
         return s
-    if s in ("spark", "dgx"):
-        return "dgx-spark"
+    if s in ("compute", "dgx", "spark"):
+        return "server"
     if s in ("5090", "desktop"):
         return "pc"
-    if s in ("5070", "rtx5070", "laptop"):
-        return "awnix0"
+    if s in ("5070", "rtx5070"):
+        return "laptop"
     if s in ("local", "device", "this-phone", "this-device"):
         return "phone"
     if fallback == "":
@@ -5167,8 +5167,8 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                         if rh_vnc:
                             cap_tags.append("VNC")
                         if not cap_tags:
-                            if rh_mh.lower() == "desktop-wsl":
-                                cap_tags.append("WSL2 · SSH (stream Windows host .0.8)")
+                            if rh_mh.lower().endswith("-wsl") or "wsl" in rh_os.lower():
+                                cap_tags.append("WSL2 · SSH")
                             elif rh_ssh:
                                 cap_tags.append("Online · SSH (no display stream)")
                             else:
@@ -6887,8 +6887,8 @@ def run_self_test() -> int:
     assert build_device_link_url("abcd-2345") == "https://app.aitherium.com/auth/device?code=ABCD-2345"
     with tempfile.TemporaryDirectory(prefix="awnix-cc-selftest-") as td:
         h = Path(td)
-        assert write_mesh_target("dgx-spark", "heavy-moe", home=h)["ok"] is True
-        assert read_mesh_target(home=h)["target"] == "dgx-spark"
+        assert write_mesh_target("server", "heavy-moe", home=h)["ok"] is True
+        assert read_mesh_target(home=h)["target"] == "server"
         wl = write_worker_lending({"worker_on": True, "parallel": 9}, home=h)
         assert wl["ok"] is True and wl["parallel"] == 4
         assert write_hearth_consent({"child_device": True}, home=h)["child_restricted"] is True

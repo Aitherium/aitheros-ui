@@ -352,7 +352,9 @@ def hub_ratings() -> dict[str, str]:
     failure mode worth avoiding here.
     """
     try:
-        sys.path.insert(0, r"D:\AitherOS-Fresh\AitherOS")
+        aither_root = (os.environ.get("AITHEROS_ROOT") or "").strip()
+        if aither_root:
+            sys.path.insert(0, str(Path(aither_root) / "AitherOS"))
         sys.path.insert(0, str(PERSONA_ROOT))
         from lib.integrations.vroid_hub import VRoidHub, VRoidHubError
 

@@ -77,11 +77,7 @@ def test_aither_tui_seeds_copilot_fusion_and_fleet_nodes(tmp_path: Path):
 
     fn = tui.ensure_fleet_nodes_config(home)
     doc = json.loads(fn.read_text(encoding="utf-8"))
-    urls = {n["url"] for n in doc["nodes"]}
-    assert "http://100.64.0.8:8363" in urls
-    assert "http://100.64.0.2:8362" in urls
-    assert "http://100.64.0.3:8362" in urls
-    assert "http://100.64.0.1:8362" in urls
+    assert doc == {"nodes": []}
 
 
 def test_fleet_checkin_antigravity_mcp_sync_is_non_destructive(tmp_path: Path):
@@ -117,54 +113,57 @@ def test_fleet_checkin_antigravity_mcp_sync_is_non_destructive(tmp_path: Path):
     assert changed2 is False
 
 
-def test_doctor_aithermesh_accepts_spark_8131_and_tui_repairs_8124_fallback(tmp_path: Path):
+def test_doctor_aithermesh_accepts_spark_8131_and_tui_repairs_8124_fallback(tmp_path: Path, monkeypatch):
     doc = _load("awnix_doctor_spark_8131_test", LINUX_DIR / "awnix-doctor")
     tui = _load("aither_tui_spark_repair_test", LINUX_DIR / "aither-tui")
+    monkeypatch.setenv("AWNIX_SPARK_PROBE_URL", "http://100.64.254.1:8131")
+    monkeypatch.setenv("AWNIX_5090_PROBE_URL", "http://100.64.254.2:8126")
+    monkeypatch.setenv("AITHER_MESH_APEX_URL", "http://100.64.254.1:8131")
 
     def _fake_tcp(host: str, port: int, timeout: float = 1.0):
-        if host == "100.64.0.1" and port == 8131:
+        if host == "100.64.254.1" and port == 8131:
             return True, "ok"
-        if host == "100.64.0.2" and port in (8126, 8098):
+        if host == "100.64.254.2" and port in (8126, 8098):
             return True, "ok"
         return False, "closed"
 
     res = doc.check_aithermesh(
-        run_fn=lambda argv, timeout=1.5: (0, json.dumps({"BackendState": "Running", "Self": {"TailscaleIPs": ["100.64.0.3"]}})),
+        run_fn=lambda argv, timeout=1.5: (0, json.dumps({"BackendState": "Running", "Self": {"TailscaleIPs": ["100.64.254.3"]}})),
         tcp_fn=_fake_tcp,
     )
     assert res["status"] == "pass"
-    assert "Spark:8131=OK" in res["summary"]
+    assert "Compute:8131=OK" in res["summary"]
 
     home = tmp_path / "home"
     hdir = home / ".hermes"
     hdir.mkdir(parents=True)
     cfg = hdir / "config.yaml"
     cfg.write_text(
-        "model:\n  provider: custom\n  default: aitherzeal-35b\n  base_url: http://100.64.0.2:8126/v1\n"
-        "fallback_model:\n  provider: custom\n  model: aitherzeal-35b-dgx\n  base_url: http://100.64.0.1:8124/v1\n"
+        "model:\n  provider: custom\n  default: aitherzeal-35b\n  base_url: http://100.64.254.2:8126/v1\n"
+        "fallback_model:\n  provider: custom\n  model: aitherzeal-35b-dgx\n  base_url: http://100.64.254.1:8124/v1\n"
         "custom_providers: []\n",
         encoding="utf-8",
     )
     tui.ensure_config(
         home=home,
         tenant={"tenant_id": "tnt_aitherium", "skin": "aither", "plugins": ["aitheros", "wesyn"]},
-        endpoint={"label": "Local", "base_url": "http://127.0.0.1:10000/v1", "root_url": "http://127.0.0.1:10000", "model": "aitherzeal-35b-5070", "ssl_verify": False, "live": True},
-        mesh_probe_fn=lambda host, port: host == "100.64.0.1" and port == 8131,
+        endpoint={"label": "Local", "base_url": "http://127.0.0.1:10000/v1", "root_url": "http://127.0.0.1:10000", "model": "aitherzeal-35b-local", "ssl_verify": False, "live": True},
+        mesh_probe_fn=lambda host, port: host == "100.64.254.1" and port == 8131,
     )
     updated = cfg.read_text(encoding="utf-8")
     assert "http://127.0.0.1:10000/v1" in updated
-    assert "http://100.64.0.1:8131/v1" in updated
-    assert "http://100.64.0.1:8124/v1" not in updated
+    assert "http://100.64.254.1:8131/v1" in updated
+    assert "http://100.64.254.1:8124/v1" not in updated
 
-    # When Mesh is Off / Spark :8131 is unreachable, prune the dead peer entry so /model never stalls.
+    # When Mesh is Off / Apex :8131 is unreachable, prune the dead peer entry so /model never stalls.
     tui.ensure_config(
         home=home,
         tenant={"tenant_id": "tnt_aitherium", "skin": "aither", "plugins": ["aitheros", "wesyn"]},
-        endpoint={"label": "Local", "base_url": "http://127.0.0.1:10000/v1", "root_url": "http://127.0.0.1:10000", "model": "aitherzeal-35b-5070", "ssl_verify": False, "live": True},
+        endpoint={"label": "Local", "base_url": "http://127.0.0.1:10000/v1", "root_url": "http://127.0.0.1:10000", "model": "aitherzeal-35b-local", "ssl_verify": False, "live": True},
         mesh_probe_fn=lambda _host, _port: False,
     )
     pruned = cfg.read_text(encoding="utf-8")
-    assert "http://100.64.0.1:8131/v1" not in pruned
+    assert "http://100.64.254.1:8131/v1" not in pruned
 
 
 def test_v2_auth_json_profile_bearer_and_fusion_user_agent(tmp_path: Path):

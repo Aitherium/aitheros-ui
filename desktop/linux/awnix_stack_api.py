@@ -308,14 +308,14 @@ def apply_right_rail_mode_live(
                 addr = str(cp["address"])
                 if cp.get("pinned"):
                     cmds.append(f"pin address:{addr}")
-                if cp.get("floating"):
+                if cp.get("floating") and not (_awnix_wm is not None and _awnix_wm.is_special_workspace(cp)):
                     cmds.append(f"settiled address:{addr}")
                 ws = (cp.get("workspace") or {}).get("id")
                 if isinstance(ws, int) and ws > 0:
                     ws_ids.add(ws)
             for c in browsers:
                 ws = (c.get("workspace") or {}).get("id")
-                if ws in ws_ids and c.get("floating"):
+                if ws in ws_ids and c.get("floating") and not (_awnix_wm is not None and _awnix_wm.is_special_workspace(c)):
                     cmds.append(f"settiled address:{c['address']}")
         if detached_panels or (not standalone and browsers):
             ok, _ = http_fn(

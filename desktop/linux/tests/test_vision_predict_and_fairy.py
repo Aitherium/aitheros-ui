@@ -309,8 +309,9 @@ def test_vision_endpoints_prefer_local_rtx5070_first(monkeypatch: pytest.MonkeyP
     eps = vp.resolve_vision_endpoints(cfg={"endpoint": "", "model": ""})
     assert eps[0] == ("http://127.0.0.1:10000/v1/chat/completions", "aitherzeal-35b-5070")
 
-    # When local :10000 has no vision, falls back cleanly to mesh without hitting 127.0.0.1:10000
+    # When local :10000 has no vision, falls back cleanly to configured mesh fallback without hitting 127.0.0.1:10000
+    monkeypatch.setenv("AWVISION_FALLBACK_URLS", "http://198.51.100.10:8124/v1/chat/completions")
     monkeypatch.setattr(vp, "_probe_local_vision_health", lambda timeout=0.6: (False, "bonsai-selfhost"))
     eps_fb = vp.resolve_vision_endpoints(cfg={"endpoint": "", "model": ""})
     assert all("127.0.0.1:10000" not in u for u, _ in eps_fb)
-    assert eps_fb[0][0] == "http://100.64.0.1:8124/v1/chat/completions"
+    assert eps_fb[0][0] == "http://198.51.100.10:8124/v1/chat/completions"

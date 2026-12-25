@@ -265,9 +265,11 @@ def resolve_llm_endpoint() -> Dict[str, Any]:
         ("Aither Router (Standby)", "http://127.0.0.1:8150"),
         ("Local awzeal-d (:8126)", "http://127.0.0.1:8126"),
         ("Local awzeal-d (:10004)", "http://127.0.0.1:10004"),
-        ("AitherMesh Fleet (5090)", "http://100.64.0.2:8126"),
-        ("AitherMesh Fleet (DGX Spark)", "http://100.64.0.1:8124"),
     ])
+    for raw_peer in (os.environ.get("AITHER_TUI_MESH_URLS") or "").split(","):
+        u = raw_peer.strip()
+        if u:
+            candidates.append((f"Mesh Peer ({u})", u))
     for label, raw_url in candidates:
         hit = _probe_endpoint_models(raw_url)
         if hit is not None and hit[1]:
@@ -297,19 +299,12 @@ def _yaml_quote(val: str) -> str:
 
 
 def ensure_fleet_nodes_config(home: Path) -> Path:
-    """Seed portable ~/.aither/fleet_nodes.json if missing so `aither` Cockpit discovers all AitherMesh nodes."""
+    """Seed portable ~/.aither/fleet_nodes.json if missing (empty by default; add peers via config)."""
     path = home / ".aither" / "fleet_nodes.json"
     if path.is_file():
         return path
     path.parent.mkdir(parents=True, exist_ok=True)
-    default_nodes = {
-        "nodes": [
-            {"id": "pc-win", "label": "PC 5090 (Windows)", "url": "http://100.64.0.8:8363"},
-            {"id": "pc-wsl", "label": "5090 WSL (awnix)", "url": "http://100.64.0.2:8362"},
-            {"id": "onyx-zero", "label": "Onyx Zero (5070)", "url": "http://100.64.0.3:8362"},
-            {"id": "dgx-spark", "label": "DGX Spark", "url": "http://100.64.0.1:8362"},
-        ]
-    }
+    default_nodes: Dict[str, Any] = {"nodes": []}
     path.write_text(json.dumps(default_nodes, indent=2) + "\n", encoding="utf-8")
     return path
 
@@ -502,31 +497,47 @@ def ensure_config(
                             local_10k_entry["models"] = {mid: {} for mid in live_10k_models}
                             changed = True
                 probe_peer = mesh_probe_fn or _probe_mesh_peer
-                spark_reachable = False
-                try:
-                    spark_reachable = bool(probe_peer("100.64.0.1", 8131))
-                except Exception:
-                    spark_reachable = False
-                has_spark_apex = any(
-                    isinstance(p, dict) and "100.64.0.1:8131" in str(p.get("base_url") or "")
-                    for p in cprovs
-                )
-                if spark_reachable and not has_spark_apex:
-                    cprovs.append({
-                        "name": "DGX Spark AitherApex-552B (100.64.0.1:8131)",
-                        "base_url": "http://100.64.0.1:8131/v1",
-                        "api_key": "local-sovereign",
-                        "models": ["aitherapex-552b"],
-                    })
-                    changed = True
-                elif not spark_reachable and has_spark_apex:
-                    # Prune unreachable DGX Spark peer entry when Mesh is Off so /model never stalls 9s.
-                    cprovs[:] = [
-                        p
+                apex_url = (os.environ.get("AITHER_MESH_APEX_URL") or "").strip().rstrip("/")
+                if apex_url:
+                    parsed_apex = urllib.parse.urlparse(apex_url)
+                    apex_host = parsed_apex.hostname or ""
+                    apex_port = parsed_apex.port or (443 if parsed_apex.scheme == "https" else 80)
+                    apex_reachable = False
+                    if apex_host:
+                        try:
+                            apex_reachable = bool(probe_peer(apex_host, apex_port))
+                        except Exception:
+                            apex_reachable = False
+                    apex_v1 = apex_url if apex_url.endswith("/v1") else f"{apex_url}/v1"
+                    has_apex = any(
+                        isinstance(p, dict) and str(p.get("base_url") or "").rstrip("/") == apex_v1
                         for p in cprovs
-                        if not (isinstance(p, dict) and "100.64.0.1:8131" in str(p.get("base_url") or ""))
-                    ]
-                    changed = True
+                    )
+                    if apex_reachable and not has_apex:
+                        cprovs.append({
+                            "name": f"Mesh Apex ({apex_host}:{apex_port})",
+                            "base_url": apex_v1,
+                            "api_key": "local-sovereign",
+                            "models": [os.environ.get("AITHER_MESH_APEX_MODEL", "aitherapex-552b")],
+                        })
+                        changed = True
+                # Prune unreachable tailnet (100.64.x.x) peer entries so /model never stalls when Mesh is Off
+                kept_cprovs = []
+                for p in cprovs:
+                    bu = str(p.get("base_url") or "") if isinstance(p, dict) else ""
+                    if bu.startswith("http://100.64.") or bu.startswith("https://100.64."):
+                        pu = urllib.parse.urlparse(bu)
+                        ph = pu.hostname or ""
+                        pp = pu.port or (443 if pu.scheme == "https" else 80)
+                        try:
+                            alive = bool(probe_peer(ph, pp)) if ph else False
+                        except Exception:
+                            alive = False
+                        if not alive:
+                            changed = True
+                            continue
+                    kept_cprovs.append(p)
+                cprovs[:] = kept_cprovs
                 _CLEAN_FUSION_PRESETS = [
                     "aither-fusion-sovereign",
                     "aither-fusion-balanced",
@@ -559,9 +570,9 @@ def ensure_config(
                         fusion_entry["models"] = list(_CLEAN_FUSION_PRESETS)
                         fusion_entry["models_discovered"] = False
                         changed = True
-                # Repair dead Spark :8124 fallback -> live local endpoint model
+                # Repair dead unreachable remote fallback -> live local endpoint model
                 fb = doc.get("fallback_model")
-                if isinstance(fb, dict) and "100.64.0.1:8124" in str(fb.get("base_url") or "") and endpoint.get("live"):
+                if isinstance(fb, dict) and str(fb.get("base_url") or "").startswith("http://100.64.") and endpoint.get("live"):
                     fb["base_url"] = endpoint["base_url"]
                     fb["model"] = endpoint["model"]
                     changed = True

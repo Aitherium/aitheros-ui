@@ -2217,7 +2217,7 @@ def _self_test() -> int:
                     "username": "tester",
                     "inference_url": "http://127.0.0.1:10000/v1",
                     "model": "aitherzeal-35b-v2-128e",
-                    "failover_inference_urls": ["http://100.64.0.1:8124/v1"],
+                    "failover_inference_urls": ["http://198.51.100.10:8124/v1"],
                 },
                 mode=0o600,
             )

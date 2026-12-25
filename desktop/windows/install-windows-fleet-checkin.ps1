@@ -4,15 +4,19 @@
 #>
 [CmdletBinding()]
 param(
-  [string]$ScriptPath = ""
+  [string]$ScriptPath = "",
+  [string]$RepoDir = ""
 )
 
 $ErrorActionPreference = "Stop"
 if (-not $ScriptPath) {
   $ScriptPath = Join-Path $PSScriptRoot "aither-windows-fleet-checkin.ps1"
 }
+if (-not $RepoDir) {
+  $RepoDir = (Resolve-Path (Join-Path (Split-Path -Parent $ScriptPath) "..\..")).Path
+}
 $taskName = "AitherOS-UI-Fleet-Checkin"
-$arg = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$ScriptPath`" -Trigger timer"
+$arg = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$ScriptPath`" -RepoDir `"$RepoDir`" -Trigger timer"
 $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $arg
 $tLogon = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
 $tRepeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) -RepetitionInterval (New-TimeSpan -Minutes 15) -RepetitionDuration (New-TimeSpan -Days 3650)

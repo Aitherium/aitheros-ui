@@ -2374,11 +2374,11 @@ function createEncasingShell({
     if (typeof loadLauncher === "function") {
       try { return loadLauncher(filename); } catch { /* fall through */ }
     }
+    const envUiDir = (process.env.AITHEROS_UI_DIR || "").trim();
     const candidates = [
       path.join(__dirname, "..", "..", "..", "desktop", "windows", filename),
-      `D:\\aitheros-ui\\desktop\\windows\\${filename}`,
-      `/var/mnt/d/aitheros-ui/desktop/windows/${filename}`,
-    ];
+      envUiDir ? path.join(envUiDir, "desktop", "windows", filename) : "",
+    ].filter(Boolean);
     for (const p of candidates) {
       try {
         if (fs.existsSync(p)) return require(p);

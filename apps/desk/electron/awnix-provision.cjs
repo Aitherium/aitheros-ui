@@ -19,6 +19,9 @@
  */
 
 const { spawn } = require("node:child_process");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
 const { redact } = require("./desk-oidc.cjs");
 
 const RUN_DIR = "/run/aither-setup";
@@ -124,6 +127,68 @@ class LocalRunner {
   }
 }
 
+function defaultWhich(cmd) {
+  const pathEnv = process.env.PATH || "";
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir) continue;
+    const cand = path.join(dir, cmd);
+    try {
+      fs.accessSync(cand, fs.constants.X_OK);
+      return cand;
+    } catch { /* next */ }
+  }
+  return "";
+}
+
+function defaultMacCatalogue() {
+  return {
+    default: ["aither-core"],
+    profiles: [
+      { id: "aither-core", title: "Aither Core: Aither agent, core tools, core skills, local secrets vault" },
+    ],
+    raw: {
+      default_capability_profiles: ["aither-core"],
+      capability_profiles: {
+        "aither-core": {
+          title: "Aither Core: Aither agent, core tools, core skills, local secrets vault",
+          packs: ["aither-core", "core-tools", "core-skills", "secrets-pack"],
+        },
+      },
+    },
+  };
+}
+
+/** macOS: local user-space configuration under ~/.aither and ~/.config/aither (no Linux root/WSL). */
+class DarwinRunner {
+  constructor({ homeDir, fsImpl = fs, user, hostname, arch = process.arch, which = defaultWhich, catalogue = null } = {}) {
+    this.kind = "darwin";
+    this.homeDir = homeDir || os.homedir();
+    this.fsImpl = fsImpl;
+    const rawUser = user || (() => { try { return os.userInfo().username; } catch { return "user"; } })();
+    const cleanUser = String(rawUser || "user").toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 32);
+    this.user = /^[a-z_]/.test(cleanUser) ? cleanUser : "user";
+    this.hostname = hostname || os.hostname();
+    this.arch = arch;
+    this.which = which;
+    this.catalogue = catalogue;
+  }
+
+  run() {
+    return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+  }
+
+  host() {
+    return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+  }
+}
+
+function createRunnerForPlatform(platform = process.platform, opts = {}) {
+  if (platform === "win32") return new WslRunner({ distro: opts.distro || "awnix", ...opts });
+  if (platform === "linux") return new LocalRunner(opts);
+  if (platform === "darwin") return new DarwinRunner(opts);
+  return null;
+}
+
 function parseJsonOut(text) {
   const lines = String(text || "").split(/\r?\n/).filter((l) => l.trim());
   for (let i = lines.length - 1; i >= 0; i -= 1) {
@@ -157,12 +222,48 @@ class Provisioner {
 
   /** Prefer an engine the desk installed (newer than the image's) when present. */
   async resolveEngine() {
+    if (this.runner.kind === "darwin") {
+      this.engine = "local-macos";
+      return this.engine;
+    }
     const r = await this.runner.run(["test", "-x", DESK_ENGINE]);
     this.engine = r.code === 0 ? DESK_ENGINE : "aither-setup";
     return this.engine;
   }
 
+  _readDarwinSetupState() {
+    const f = this.runner.fsImpl || fs;
+    const file = path.join(this.runner.homeDir, ".aither", "setup.json");
+    try {
+      return JSON.parse(f.readFileSync(file, "utf8"));
+    } catch {
+      return null;
+    }
+  }
+
+  _writeDarwinFileAtomic(filePath, content) {
+    const f = this.runner.fsImpl || fs;
+    const dir = path.dirname(filePath);
+    f.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    try { f.chmodSync(dir, 0o700); } catch { /* best effort */ }
+    const tmp = `${filePath}.setup.tmp`;
+    f.writeFileSync(tmp, content, { encoding: "utf8", mode: 0o600 });
+    f.renameSync(tmp, filePath);
+    try { f.chmodSync(filePath, 0o600); } catch { /* best effort */ }
+  }
+
   async status() {
+    if (this.runner.kind === "darwin") {
+      const state = this._readDarwinSetupState();
+      return {
+        ok: true,
+        installed: true,
+        configured: Boolean(state),
+        caps: [...REQUIRED_CAPS],
+        missingCaps: [],
+        state,
+      };
+    }
     const r = await this.runner.run([this.engine, "--status", "--json"], { timeoutMs: 60_000 });
     const doc = r.code === 0 ? parseJsonOut(r.stdout) : null;
     if (!doc) {
@@ -175,6 +276,32 @@ class Provisioner {
   }
 
   async probe() {
+    if (this.runner.kind === "darwin") {
+      const state = this._readDarwinSetupState();
+      const cat = this.runner.catalogue || defaultMacCatalogue();
+      const catalogue = {
+        default: Array.isArray(cat.default) && cat.default.length ? cat.default : ["aither-core"],
+        profiles: Array.isArray(cat.profiles) && cat.profiles.length ? cat.profiles : defaultMacCatalogue().profiles,
+      };
+      return {
+        version: 1,
+        caps: [...REQUIRED_CAPS],
+        configured: Boolean(state),
+        platform: "darwin",
+        wsl: false,
+        hostname: this.runner.hostname,
+        systemd: null,
+        data_mount: null,
+        uid1000: null,
+        migrated_homes: [],
+        gpu: this.runner.arch === "arm64",
+        tools: { adk: Boolean(this.runner.which("adk")), awsh: Boolean(this.runner.which("awsh")) },
+        suggestion: { mode: "local", name: this.runner.user },
+        catalogue,
+        mesh_url: process.env.AITHER_MESH_URL || process.env.AITHER_DGX_URL || "",
+        state,
+      };
+    }
     const r = await this.runner.run([this.engine, "--probe", "--json"], { timeoutMs: 60_000 });
     const doc = parseJsonOut(r.stdout);
     if (!doc || doc.error) throw new ProvisionError(`probe failed: ${doc?.error || r.stderr.trim().slice(-200) || `exit ${r.code}`}`);
@@ -183,6 +310,10 @@ class Provisioner {
 
   /** Install the desk's bundled engine (script + catalogue) when the image lacks it. */
   async installEngine({ script, catalogue }) {
+    if (this.runner.kind === "darwin") {
+      this.engine = "local-macos";
+      return this.engine;
+    }
     if (!script || !catalogue) throw new ProvisionError("this desk carries no aither-setup to install");
     for (const [text, path, mode] of [[script, DESK_ENGINE, "755"], [catalogue, `${DESK_ENGINE_DIR}/aither-setup.json`, "644"]]) {
       const r = await this.runner.run(["install", "-D", "-m", mode, "-o", "root", "-g", "root", "/dev/stdin", path],
@@ -195,6 +326,7 @@ class Provisioner {
 
   /** The plaintext goes in on stdin and never comes back; only the crypt hash does. */
   async hashPassword(password) {
+    if (this.runner.kind === "darwin") return null;
     const pw = String(password ?? "");
     if (pw.length < 8) throw new ProvisionError("the password needs at least 8 characters");
     if (/[\r\n]/.test(pw)) throw new ProvisionError("the password cannot contain a line break");
@@ -212,12 +344,14 @@ class Provisioner {
   }
 
   async markDeskPresent(on = true) {
+    if (this.runner.kind === "darwin") return;
     if (on) await this.writeRootFile(DESK_PRESENT, "awdesk\n");
     else await this.runner.run(["rm", "-f", DESK_PRESENT, SEED_PATH, TOKEN_PATH]);
   }
 
   /** After an apply: the staged seed + token go; desk-present stays while the window is open. */
   async clearStaging() {
+    if (this.runner.kind === "darwin") return;
     await this.runner.run(["rm", "-f", SEED_PATH, TOKEN_PATH]);
   }
 
@@ -229,6 +363,103 @@ class Provisioner {
     if (!seed || !USER_RE.test(String(seed.user?.name || ""))) throw new ProvisionError("seed: invalid user name");
     if (seed.user.password) throw new ProvisionError("seed: plaintext password refused");
     if (tokenBody?.access_token) this.addSecrets([tokenBody.access_token]);
+
+    if (this.runner.kind === "darwin") {
+      const signedIn = Boolean(tokenBody?.access_token);
+      const home = this.runner.homeDir;
+      const hostShort = String(this.runner.hostname || "macos").split(".")[0].toLowerCase().replace(/[^a-z0-9_-]/g, "") || "macos";
+      const userObj = tokenBody?.user || {};
+      const tenant = String(userObj.tenant_slug || "aitherium").toLowerCase().replace(/[^a-z0-9_-]/g, "") || "aitherium";
+      const uname = String(userObj.username || seed.user.name || "user").toLowerCase().replace(/[^a-z0-9_-]/g, "") || "user";
+      const awmScope = `${tenant}:${uname}:${hostShort}`;
+
+      onEvent({ event: "phase", phase: "account" });
+      onEvent({ event: "step", step: "local profile", ok: true, note: `macOS user ${seed.user.name}` });
+
+      onEvent({ event: "phase", phase: "agent" });
+      const rawInf = seed.inference || { backend: "local" };
+      const effInf = { ...rawInf };
+      let infOk = true;
+      let infNote = effInf.backend || "local";
+      if (effInf.backend === "cloud" && !signedIn) {
+        effInf.backend = "local";
+        infOk = null;
+        infNote = "cloud requested without sign-in; kept local";
+      }
+      const envLines = [
+        `AITHERIDENTITY_URL=${tokenBody?.endpoint || "https://idp.aitherium.com"}`,
+        `AWM_SCOPE=${awmScope}`,
+        `AITHER_LLM_BACKEND=${effInf.backend || "local"}`,
+      ];
+      if (effInf.backend === "mesh" && effInf.url) {
+        envLines.push(`AITHER_LLM_BASE_URL=${effInf.url}`);
+        envLines.push(`AITHER_DGX_URL=${effInf.url}`);
+      } else if (effInf.backend === "cloud" && signedIn) {
+        envLines.push("AITHER_CLOUD_MODE=cloud");
+      }
+      if (effInf.preset) envLines.push(`AITHER_LOCAL_PRESET=${effInf.preset}`);
+      if (effInf.model) envLines.push(`AITHER_LOCAL_MODEL=${effInf.model}`);
+      if (Array.isArray(effInf.companions) && effInf.companions.length) {
+        envLines.push(`AITHER_LOCAL_COMPANIONS=${effInf.companions.join(",")}`);
+      }
+      const envFile = path.join(home, ".config", "aither", "agent.env");
+      this._writeDarwinFileAtomic(envFile, `${envLines.join("\n")}\n`);
+      onEvent({ event: "step", step: "inference", ok: infOk, note: infNote });
+
+      const catRaw = (this.runner.catalogue && this.runner.catalogue.raw) || defaultMacCatalogue().raw;
+      const capMap = (catRaw && catRaw.capability_profiles) || {};
+      const aliasMap = { "customer-core": "aither-core" };
+      const requestedProfiles = Array.isArray(seed.capability_packs) && seed.capability_packs.length
+        ? seed.capability_packs
+        : ["aither-core"];
+      const normProfiles = requestedProfiles.map((p) => aliasMap[p] || p);
+      const resolvedPacks = [];
+      for (const prof of normProfiles) {
+        const entry = capMap[prof];
+        const list = (entry && Array.isArray(entry.packs)) ? entry.packs : [prof];
+        for (const pid of list) if (!resolvedPacks.includes(pid)) resolvedPacks.push(pid);
+      }
+      const packsDoc = {
+        version: 1,
+        source: "desk-setup-macos",
+        capability_profiles: normProfiles,
+        packs: resolvedPacks,
+        agent_packs: Array.isArray(seed.agent_packs) ? seed.agent_packs : [],
+        entitled_packs: Array.isArray(tokenBody?.packs) ? tokenBody.packs : [],
+      };
+      this._writeDarwinFileAtomic(path.join(home, ".aither", "packs.json"), `${JSON.stringify(packsDoc, null, 2)}\n`);
+      onEvent({ event: "step", step: "capability packs", ok: true, note: `${normProfiles.join(", ")} (${resolvedPacks.length} packs)` });
+
+      const setupDoc = {
+        version: 1,
+        platform: "darwin",
+        completed_at: new Date().toISOString(),
+        user: seed.user.name,
+        signed_in: signedIn,
+        inference: effInf.backend || "local",
+        capability_profiles: normProfiles,
+        agent_packs: Array.isArray(seed.agent_packs) ? seed.agent_packs : [],
+        daemon: Boolean(seed.daemon?.enable),
+        awsh_login: Boolean(seed.awsh_login),
+        needs_restart: false,
+        restart_reasons: [],
+      };
+      this._writeDarwinFileAtomic(path.join(home, ".aither", "setup.json"), `${JSON.stringify(setupDoc, null, 2)}\n`);
+
+      const doneEv = {
+        event: "done",
+        user: seed.user.name,
+        uid: null,
+        sudo_mode: "n/a",
+        signed_in: signedIn,
+        inference: effInf.backend || "local",
+        needs_restart: false,
+        restart_reasons: [],
+      };
+      onEvent(doneEv);
+      return doneEv;
+    }
+
     await this.markDeskPresent(true);
     if (tokenBody?.access_token) {
       await this.writeRootFile(TOKEN_PATH, JSON.stringify(tokenBody));
@@ -279,6 +510,37 @@ class Provisioner {
   async verify({ user, sudoMode, adoptHome = "", uid = 1000 }) {
     const rows = [];
     const add = (id, label, ok, detail = "") => rows.push({ id, label, ok, detail: redact(detail, this.secrets) });
+    if (this.runner.kind === "darwin") {
+      const f = this.runner.fsImpl || fs;
+      const home = this.runner.homeDir;
+      const setupPath = path.join(home, ".aither", "setup.json");
+      let setupDoc = null;
+      try { setupDoc = JSON.parse(f.readFileSync(setupPath, "utf8")); } catch { /* missing */ }
+      add("setup", "local macOS setup config written", Boolean(setupDoc && setupDoc.platform === "darwin"),
+        setupDoc ? setupPath : "setup.json missing");
+
+      const packsPath = path.join(home, ".aither", "packs.json");
+      let packs = null;
+      try { packs = JSON.parse(f.readFileSync(packsPath, "utf8")); } catch { /* missing */ }
+      add("packs", "capability packs recorded", Boolean(packs && Array.isArray(packs.packs) && packs.packs.length > 0),
+        packs ? `${(packs.capability_profiles || []).join(", ")} (${(packs.packs || []).length} packs)` : "packs.json missing");
+
+      const envPath = path.join(home, ".config", "aither", "agent.env");
+      let envText = "";
+      try { envText = f.readFileSync(envPath, "utf8"); } catch { /* missing */ }
+      const backend = (envText.match(/^AITHER_LLM_BACKEND=(.*)$/m) || [])[1] || "";
+      const base = (envText.match(/^AITHER_LLM_BASE_URL=(.*)$/m) || [])[1] || "";
+      if (base) {
+        add("backend", `inference backend configured (${base})`, null, "mesh endpoint judged at first use");
+      } else {
+        add("backend", `inference backend: ${backend || "unknown"}`, backend ? null : false,
+          backend ? "local/auto: judged by the agent at first use" : "agent.env missing");
+      }
+
+      const awshPath = this.runner.which("awsh");
+      add("awsh", "awsh on your login PATH", awshPath ? true : null, awshPath || "awsh not installed yet");
+      return rows;
+    }
     const run = (cmd, opts) => this.runner.run(cmd, { timeoutMs: 60_000, ...opts });
     if (this.runner.kind === "wsl") {
       const w = await run(["whoami"], { user: null });
@@ -364,5 +626,6 @@ async function fallbackCycle({ runner, execFile, attachTask = ATTACH_TASK }) {
 module.exports = {
   ATTACH_TASK, DATA_DIRS, MOUNT_ASSERT, fallbackCycle,
   RUN_DIR, SEED_PATH, TOKEN_PATH, DESK_PRESENT, DESK_ENGINE, DESK_ENGINE_DIR, REQUIRED_CAPS,
-  ProvisionError, spawnRun, WslRunner, LocalRunner, Provisioner, parseJsonOut, HASH_RE, USER_RE,
+  ProvisionError, spawnRun, WslRunner, LocalRunner, DarwinRunner, createRunnerForPlatform,
+  Provisioner, parseJsonOut, HASH_RE, USER_RE,
 };

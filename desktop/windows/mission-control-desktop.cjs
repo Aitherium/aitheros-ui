@@ -17,11 +17,11 @@ const MC_REMOTE_FALLBACK = "https://app.aitherium.com/workspace/brain";
 const MC_STUDIO_FALLBACK = "https://app.aitherium.com/studio?mode=media";
 
 function resolveServerScript() {
+  const envUiDir = (process.env.AITHEROS_UI_DIR || "").trim();
   const candidates = [
     path.resolve(__dirname, "..", "linux", "awnix-mission-control-server"),
-    "D:\\aitheros-ui\\desktop\\linux\\awnix-mission-control-server",
-    "/var/mnt/d/aitheros-ui/desktop/linux/awnix-mission-control-server",
-  ];
+    envUiDir ? path.join(envUiDir, "desktop", "linux", "awnix-mission-control-server") : "",
+  ].filter(Boolean);
   for (const p of candidates) {
     try {
       if (fs.existsSync(p)) return p;

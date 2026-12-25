@@ -4,7 +4,7 @@
  * fleet-power.cjs — Windows Power & Fleet Wake-on-LAN (WoL) parity with Linux awnix-power.
  *
  * - Pure Node UDP port 9 Magic Packet sender (102 bytes: 0xFF * 6 + MAC * 16).
- * - Persistent fleet WoL list in ~/.aither/wol-hosts.json (pre-seeded with awnix0, garg-jason, DESKTOP-EG38V5F).
+ * - Persistent fleet WoL list in ~/.aither/wol-hosts.json (user-configured, empty by default).
  * - Local Windows power actions: lock, sleep, hibernate, power settings, and powercfg /a status + local MACs.
  */
 
@@ -17,11 +17,7 @@ const path = require("node:path");
 const DEFAULT_BROADCAST = "255.255.255.255";
 const DEFAULT_WOL_PORT = 9;
 
-const DEFAULT_WOL_HOSTS = Object.freeze([
-  Object.freeze({ name: "awnix0", mac: "9C:BF:0D:02:47:DD", broadcast: DEFAULT_BROADCAST }),
-  Object.freeze({ name: "garg-jason", mac: "9C:BF:0D:02:47:DE", broadcast: DEFAULT_BROADCAST }),
-  Object.freeze({ name: "DESKTOP-EG38V5F", mac: "A0:AD:9F:87:32:E9", broadcast: DEFAULT_BROADCAST }),
-]);
+const DEFAULT_WOL_HOSTS = Object.freeze([]);
 
 function normalizeMac(raw) {
   const cleaned = String(raw || "").trim().replace(/[:-]/g, "").toUpperCase();

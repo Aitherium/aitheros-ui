@@ -29,9 +29,43 @@ LLMs are probabilistic; containment must be mechanical. Every agent surface in `
 
 ---
 
+## Quick Start
+
+### 1. Prebuilt Cross-Platform Desktop (`apps/desk`)
+Download native installers from **[GitHub Releases](https://github.com/Aitherium/aitheros-ui/releases)** (`desk-v*.*.*` tags — Windows NSIS, macOS DMG/ZIP for `arm64` & `x64`, Linux AppImage & `.deb`, verified with `SHA256SUMS.txt`). The built-in setup wizard works in **Local-Only / Offline mode** without requiring an Aitherium account.
+
+### 2. Run `apps/desk` from Source
+Requires **Node.js >= 24** (uses the castLabs Widevine-enabled Electron fork):
+```bash
+cd apps/desk
+npm install
+npm run demo
+```
+Run headless Node tests and cross-OS shell parity checks without launching Electron:
+```bash
+cd apps/desk
+npm run test:node
+npm run awkit:check
+```
+
+### 3. Linux `awnix` Desktop Shell (`desktop/linux/`)
+Linux shell binaries and Waybar/Hyprland configs are published under `ui-v*` tags and tested with Python 3.11+:
+```bash
+uv run --with pytest --with pyyaml --with cryptography pytest -q desktop/linux/tests
+```
+
+### 4. Local Consumption of `packages/awkit-theme` & `packages/awkit-shell`
+`packages/awkit-theme` (`@aitherium/awkit-theme`) and `packages/awkit-shell` (`@aitherium/awkit-shell`) are currently consumed directly from this monorepo (neither package is published to the public npm registry yet). After editing any file under `packages/awkit-shell/`, run:
+```bash
+node packages/awkit-shell/sync-awkit-shell.cjs
+node packages/awkit-shell/sync-awkit-shell.cjs --check
+```
+
+---
+
 ## Repository Architecture
 
-### `apps/desk/` — Consolidated Cross-Platform Desktop App (`aitheros`, MIT)
+### `apps/desk/` — Consolidated Cross-Platform Desktop App (`aitheros`, MITNC-1.0)
 Consolidated directly into `aitheros-ui` (superseding standalone `Aitherium/awdesk` development; `Aitherium/awdesk` is retained only for B2-gated mirror/archive):
 - **Cross-Platform Desktop Runtime** (`electron/`, `src/`, `native/`, `scripts/`, `package.json`) — Electron 39 + React 19 + Three.js (`@pixiv/three-vrm`) + Vite 7 desktop companion, local `:47931` bridge, Living Desktop / Workbench / Avatar morph shell, Decision Cards inbox, and cross-OS SSO.
 - **Release Packaging (`desk-v*.*.*`)** — Tagging `desk-v<version>` triggers `.github/workflows/release-desk.yml` to build and smoke-test Linux (`AppImage`, `.deb`), Windows (`nsis`), and macOS (`dmg`, `zip` arm64/x64) installers with `SHA256SUMS.txt` published to `Aitherium/aitheros-ui` releases.
@@ -45,12 +79,12 @@ Canonical Linux desktop runtime and user-space services for `awnix` laptops and 
 - **User Hub & Control Center** (`awnix-control-center`, `awnix-theme-studio`, `awnix-power`, `awnix-doctor`, `awnix-snapshot`) — native desktop controls, power/idle management, and fleet check-in (`awnix-fleet-checkin`).
 - **Window Materialization FX & Shell Surfaces** (`awnix-window-fx`, `awnix-mmo-hotbar`, `awnix-palette`, `awnix-radial`, `awnix-fairy-voice`, `awnix-window-strip`, `aither-desktop`, `awnix-shell-mode`) — unified Hyprland rules (`awnix-user.conf`), DOCK-first hotbar, and native AitherOne / AitherStrata / AitherNexus launchers.
 - **Cross-OS SSO & Workspace Config** — `awnix_sso.py` and `~/.aither/workspace.json` (`portal_url`, `api_base_url`, `oidc_issuer`, `brand`, `accent`) share identical semantics across Linux and `apps/desk/`.
-- **Multi-Tenant Skinning** — enforces tenant-isolated branding and palettes via `awnix-theme` / `apply-brand`: **Aitherium Cyan** (`tnt_aitherium`) vs **GargBot Slate+Gold** (`tnt_garg`).
+- **Multi-Tenant Skinning** — enforces declarative tenant-isolated branding and palettes via `~/.aither/tenants.json` and `awnix-theme` / `apply-brand` (e.g. default **Aitherium Cyan** plus any user-configured tenant palette).
 
 ### `desktop/windows/` — Canonical Windows 11 Parity Surfaces & Launchers
 Authored once alongside `packages/awkit-shell/` and kept byte-identical with `apps/desk/electron/` via CI parity gates:
 - **Shell & Navigation:** `encasing-shell-left.html`, `encasing-shell-right.html`, `encasing-shell-topbar.html`, `encasing-shell-hotbar.html` (3-row F1–F10 MMO hotbar), `encasing-shell-launcher.html`, `encasing-shell-winstrip.html`, `encasing-shell-bubble.html`, `radial-constellation.html`.
-- **Native Parity Modules:** `encasing-shell-mesh.html` (AitherMesh & Network Manager), `encasing-shell-mission-control.html` (Mission Control), `encasing-shell-winfx.html` + `window-fx-win.cjs` (Window Materialization FX), and `gargbot-shell.html` (tenant-branded wrapper).
+- **Native Parity Modules:** `encasing-shell-mesh.html` (AitherMesh & Network Manager), `encasing-shell-mission-control.html` (Mission Control), `encasing-shell-winfx.html` + `window-fx-win.cjs` (Window Materialization FX), and declarative tenant-branded wrappers.
 - **Desktop Bridges:** `mission-control-desktop.cjs`, `aitherone-desktop.cjs`, `strata-desktop.cjs`, `nexus-desktop.cjs`, plus `darkglass-theme.css`.
 
 ### `tokens/`, `packages/`, & `desktop/gtk/` — DarkGlass Design System
@@ -71,5 +105,5 @@ See **[ROADMAP-v1.0.md](ROADMAP-v1.0.md)** for the full milestone tracker toward
 
 ## License
 
-- Root repository (`desktop/`, `packages/`, `tokens/`, `docs/`): Apache-2.0 — see [LICENSE](LICENSE).
-- `apps/desk/`: MIT — see [apps/desk/LICENSE](apps/desk/LICENSE).
+- Repository root (`desktop/`, `packages/`, `tokens/`, `docs/`, and `apps/desk/package.json`): **MIT + NO CLAUDE License (`MITNC-1.0` / `LicenseRef-MITNC-1.0`)** — see [LICENSE](LICENSE).
+- `apps/desk/LICENSE` retains the upstream Desk MIT notice; user-enrolled character assets under `apps/desk/public/assets/` are excluded and never committed.

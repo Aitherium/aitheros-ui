@@ -15,14 +15,17 @@ from __future__ import annotations
 
 import datetime
 import gzip
+import hmac
 import html
 import http.server
 import importlib.util
+import ipaddress
 import json
 import mimetypes
 import os
 import pathlib
 import re
+import secrets
 import shutil
 import socket
 import socketserver
@@ -55,11 +58,233 @@ PORT = int(os.environ.get("AWNIX_STRATA_PORT", "9445"))
 HOME = Path.home()
 INBOX_DIR = HOME / "Downloads" / "StrataInbox"
 _CORE8_SYNC_MOD: Any = None
+MAX_JSON_BODY_BYTES = 1 * 1024 * 1024
+_SSH_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,252}$")
+_EXTENSION_ID_RE = re.compile(r"^[a-p]{32}$")
+
+
+def _max_upload_bytes() -> int:
+    try:
+        v = int(os.environ.get("AWNIX_STRATA_MAX_UPLOAD_BYTES", str(32 * 1024 * 1024)))
+        return max(1, v)
+    except ValueError:
+        return 32 * 1024 * 1024
+
+
+def _strata_token_path() -> Path:
+    custom = (os.environ.get("AWNIX_STRATA_TOKEN_FILE") or "").strip()
+    if custom:
+        return Path(custom).expanduser()
+    return Path.home() / ".aither" / "strata.token"
+
+
+def _init_session_token(*, force_new: bool = False) -> str:
+    tpath = _strata_token_path()
+    tpath.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(tpath.parent, 0o700)
+    except OSError:
+        pass
+    explicit = (os.environ.get("AWNIX_STRATA_TOKEN") or "").strip()
+    if explicit:
+        if (os.environ.get("AWNIX_STRATA_TOKEN_FILE") or "").strip() or force_new:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(tpath), flags, 0o600)
+            try:
+                os.write(fd, (explicit + "\n").encode("utf-8"))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            try:
+                os.chmod(tpath, 0o600)
+            except OSError:
+                pass
+        return explicit
+    if not force_new and tpath.exists() and not tpath.is_symlink() and tpath.is_file():
+        try:
+            existing = tpath.read_text(encoding="utf-8").strip()
+            if len(existing) >= 16:
+                try:
+                    os.chmod(tpath, 0o600)
+                except OSError:
+                    pass
+                return existing
+        except OSError:
+            pass
+    tok = secrets.token_urlsafe(32)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(tpath), flags, 0o600)
+    try:
+        os.write(fd, (tok + "\n").encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    try:
+        os.chmod(tpath, 0o600)
+    except OSError:
+        pass
+    return tok
+
+
+SESSION_TOKEN: str = _init_session_token()
+
+
+def _trusted_explicit_origins() -> set:
+    raw = (os.environ.get("AWNIX_TRUSTED_ORIGINS") or "").strip()
+    out = set()
+    for part in raw.split(","):
+        o = part.strip().rstrip("/")
+        if not o or o == "*" or "*" in o:
+            continue
+        u = urllib.parse.urlparse(o)
+        if u.scheme in ("http", "https") and u.hostname and not u.path and not u.query and not u.fragment:
+            out.add(o)
+        elif u.scheme == "chrome-extension" and u.hostname and _EXTENSION_ID_RE.fullmatch(u.hostname.lower()) and not u.path:
+            out.add(f"chrome-extension://{u.hostname.lower()}")
+    return out
+
+
+def _is_loopback_hostname(hostname: str) -> bool:
+    h = (hostname or "").strip().lower()
+    if not h:
+        return False
+    if h == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_valid_loopback_host(host_header: Optional[str], expected_port: Optional[int] = None) -> bool:
+    if not host_header:
+        return False
+    h = host_header.strip()
+    if not h or any(c in h for c in " \t\r\n/@\\"):
+        return False
+    port_num: Optional[int] = None
+    if h.startswith("["):
+        end = h.find("]")
+        if end < 0:
+            return False
+        host_part = h[1:end]
+        rest = h[end + 1 :]
+        if rest:
+            if not rest.startswith(":"):
+                return False
+            try:
+                port_num = int(rest[1:])
+            except ValueError:
+                return False
+    else:
+        if h.count(":") == 1:
+            host_part, port_str = h.split(":", 1)
+            try:
+                port_num = int(port_str)
+            except ValueError:
+                return False
+        elif ":" in h:
+            return False
+        else:
+            host_part = h
+    if not _is_loopback_hostname(host_part):
+        return False
+    if port_num is not None and not (1 <= port_num <= 65535):
+        return False
+    if expected_port is not None and port_num is not None and port_num != expected_port:
+        return False
+    return True
+
+
+def _is_valid_origin(origin_header: Optional[str], expected_port: Optional[int] = None) -> bool:
+    if not origin_header:
+        return True
+    o = origin_header.strip()
+    if not o or o.lower() == "null" or any(c in o for c in " \t\r\n"):
+        return False
+    if o.rstrip("/") in _trusted_explicit_origins():
+        return True
+    u = urllib.parse.urlparse(o)
+    if u.params or u.query or u.fragment or u.path not in ("", "/"):
+        return False
+    if u.scheme == "http":
+        if not _is_loopback_hostname(u.hostname or ""):
+            return False
+        if expected_port is not None and u.port is not None and u.port != expected_port:
+            return False
+        return True
+    return False
+
+
+def _inject_token_bootstrap(html_doc: str, token: str) -> str:
+    if not token or "__AWNIX_STRATA_TOKEN_BOOTSTRAPPED__" in html_doc:
+        return html_doc
+    tok_js = json.dumps(token)
+    script = (
+        "<script>(function(){"
+        "if(window.__AWNIX_STRATA_TOKEN_BOOTSTRAPPED__)return;"
+        "window.__AWNIX_STRATA_TOKEN_BOOTSTRAPPED__=true;"
+        f"const _t={tok_js};"
+        "const _of=window.fetch;"
+        "if(typeof _of!=='function')return;"
+        "window.fetch=function(input,init){"
+        "try{"
+        "const raw=(typeof input==='string')?input:(input&&typeof input.url==='string'?input.url:'');"
+        "const u=new URL(raw,window.location.origin);"
+        "if(u.origin===window.location.origin&&u.pathname.startsWith('/api/')){"
+        "const opts=Object.assign({},init||{});"
+        "const h=new Headers(opts.headers||(typeof Request!=='undefined'&&input instanceof Request?input.headers:undefined));"
+        "if(!h.has('Authorization')&&!h.has('X-Awnix-Token'))h.set('Authorization','Bearer '+_t);"
+        "opts.headers=h;"
+        "return _of.call(this,input,opts);"
+        "}"
+        "}catch(_e){}"
+        "return _of.call(this,input,init);"
+        "};"
+        "})();</script>"
+    )
+    low = html_doc.lower()
+    idx = low.find("</head>")
+    if idx >= 0:
+        return html_doc[:idx] + script + html_doc[idx:]
+    idx = low.find("</body>")
+    if idx >= 0:
+        return html_doc[:idx] + script + html_doc[idx:]
+    return script + html_doc
 
 
 def _drive_dir() -> Path:
     env = (os.environ.get("AITHER_DRIVE_DIR") or "").strip()
     return Path(env).expanduser() if env else (Path.home() / "AitherDrive")
+
+
+def _allowed_strata_roots() -> List[Path]:
+    raw_roots: List[Path] = [Path.home(), _drive_dir()]
+    for env_key in ("AITHER_CORE8_STATE_DIR", "AWNIX_STRATA_ROOT"):
+        val = (os.environ.get(env_key) or "").strip()
+        if val:
+            raw_roots.append(Path(val).expanduser())
+    roots: List[Path] = []
+    for r in raw_roots:
+        try:
+            rp = Path(os.path.realpath(str(r)))
+        except Exception:
+            rp = r.resolve(strict=False)
+        if rp not in roots:
+            roots.append(rp)
+    return roots
+
+
+def _is_path_confined(p: Path, roots: Optional[List[Path]] = None) -> bool:
+    allowed = roots if roots is not None else _allowed_strata_roots()
+    return any(p == root or p.is_relative_to(root) for root in allowed)
+
+
+def _containing_allowed_root(p: Path) -> Optional[Path]:
+    matches = [r for r in _allowed_strata_roots() if p == r or p.is_relative_to(r)]
+    if not matches:
+        return None
+    return max(matches, key=lambda r: len(r.parts))
 
 
 def _load_core8_sync() -> Any:
@@ -397,11 +622,39 @@ def _resolve_user_path(raw: Optional[str], base: Optional[str] = None) -> Tuple[
         return None, f"Invalid path: {exc}"
 
 
-def _safe_path(raw: Optional[str]) -> Path:
-    resolved, err = _resolve_user_path(raw)
-    if err or resolved is None:
-        return Path.home().resolve(strict=False)
+def _confine_path(raw: Optional[str], *, base: Optional[str] = None, allow_empty: bool = True) -> Path:
+    cleaned, err = _normalize_raw_path(raw)
+    if err:
+        raise PermissionError(err)
+    home_real = Path(os.path.realpath(str(Path.home())))
+    if not cleaned:
+        if not allow_empty:
+            raise PermissionError("Empty path is not allowed")
+        return home_real
+    try:
+        p = Path(cleaned).expanduser()
+    except RuntimeError as exc:
+        raise PermissionError(f"Invalid path: {exc}") from exc
+    if cleaned.startswith("~") and str(p).startswith("~"):
+        raise PermissionError(f"Unknown home directory in path: {cleaned}")
+    if not p.is_absolute():
+        base_root = home_real
+        if base:
+            try:
+                bp = _confine_path(base, allow_empty=True)
+                if bp.is_dir():
+                    base_root = bp
+            except PermissionError:
+                pass
+        p = base_root / p
+    resolved = Path(os.path.realpath(str(p)))
+    if not _is_path_confined(resolved):
+        raise PermissionError("Path escapes allowed directory")
     return resolved
+
+
+def _safe_path(raw: Optional[str]) -> Path:
+    return _confine_path(raw, allow_empty=True)
 
 
 def _tcp_open(ip: str, port: int, timeout: float = 0.45) -> bool:
@@ -531,9 +784,10 @@ def _stat_item(p: Path, name: Optional[str] = None, is_link: Optional[bool] = No
 
 def resolve_path_info(path_str: str, base_dir: str = "") -> Tuple[int, Dict[str, Any]]:
     """Resolve a path for the editable address bar, distinguishing directories, files, and missing paths."""
-    resolved, err = _resolve_user_path(path_str, base=base_dir)
-    if err or resolved is None:
-        return 400, {"ok": False, "error": err or f"Invalid path: {path_str}", "path": path_str}
+    try:
+        resolved = _confine_path(path_str, base=base_dir, allow_empty=True)
+    except PermissionError as exc:
+        return 403, {"ok": False, "error": str(exc), "path": path_str}
     if not resolved.exists():
         return 404, {"ok": False, "error": f"Path not found: {resolved}", "path": str(resolved)}
     if resolved.is_dir():
@@ -565,9 +819,10 @@ def list_directory(
     desc: bool = False,
     base_dir: str = "",
 ) -> Dict[str, Any]:
-    orig_target, err = _resolve_user_path(path_str, base=base_dir)
-    if err or orig_target is None:
-        return {"ok": False, "error": err or f"Invalid path: {path_str}", "path": path_str, "status_code": 400, "items": []}
+    try:
+        orig_target = _confine_path(path_str, base=base_dir, allow_empty=True)
+    except PermissionError as exc:
+        return {"ok": False, "error": str(exc), "path": path_str, "status_code": 403, "items": []}
     if not orig_target.exists():
         return {"ok": False, "error": f"Path not found: {orig_target}", "path": str(orig_target), "status_code": 404, "items": []}
 
@@ -644,10 +899,11 @@ def list_directory(
     if selected_item is not None and not any(x["path"] == selected_path for x in sliced_items):
         sliced_items.insert(0, selected_item)
 
-    # Build breadcrumbs
+    # Build breadcrumbs clipped to the containing allowed root
     parts: List[Dict[str, str]] = []
+    allowed_root = _containing_allowed_root(target) or Path(os.path.realpath(str(Path.home())))
     cur = target
-    chain = [cur] + list(cur.parents)
+    chain = [cur] + [anc for anc in cur.parents if anc == allowed_root or anc.is_relative_to(allowed_root)]
     for anc in reversed(chain):
         label = "/" if str(anc) == "/" else anc.name
         parts.append({"label": label, "path": str(anc)})
@@ -666,9 +922,10 @@ def list_directory(
         {"label": "Artcraft", "icon": "✦", "path": str(home / "Artcraft")},
         {"label": "Aither Boards", "icon": "▦", "path": str(home / "Aither Boards")},
         {"label": "awzeal-omni", "icon": "⚡", "path": str(home / "awzeal-omni")},
-        {"label": "Filesystem /", "icon": "/", "path": "/"},
     ]
     places = [pl for pl in places if pl.get("pinned") or Path(pl["path"]).exists()]
+
+    parent_path = target.parent if (target != allowed_root and target.parent.is_relative_to(allowed_root)) else target
 
     return {
         "ok": True,
@@ -677,7 +934,7 @@ def list_directory(
         "is_file": is_file_target,
         "selected_path": selected_path,
         "selected_item": selected_item,
-        "parent": str(target.parent) if target.parent != target else str(target),
+        "parent": str(parent_path),
         "breadcrumbs": parts,
         "places": places,
         "count": len(items),
@@ -759,12 +1016,27 @@ def _strata_probe_urls() -> List[str]:
     env_url = os.environ.get("AITHER_STRATA_URL", "").strip().rstrip("/")
     if env_url:
         urls.append(env_url)
-    for default_url in (
-        "https://127.0.0.1:8136",
-        "https://100.64.0.2:8136",
-    ):
-        if default_url not in urls:
-            urls.append(default_url)
+    for raw_peer in (os.environ.get("AITHER_STRATA_PEERS") or "").split(","):
+        u = raw_peer.strip().rstrip("/")
+        if u and u not in urls:
+            urls.append(u)
+    if "https://127.0.0.1:8136" not in urls:
+        urls.append("https://127.0.0.1:8136")
+    mesh_cfg = Path.home() / ".aither" / "mesh.json"
+    if mesh_cfg.is_file():
+        try:
+            doc = json.loads(mesh_cfg.read_text(encoding="utf-8"))
+            if isinstance(doc, dict):
+                ep = (doc.get("endpoints") or {}).get("strata")
+                if isinstance(ep, str) and ep.strip().rstrip("/") not in urls and ep.strip():
+                    urls.append(ep.strip().rstrip("/"))
+                for peer in doc.get("peers") or []:
+                    if isinstance(peer, dict) and peer.get("service") == "strata" and peer.get("url"):
+                        pu = str(peer["url"]).strip().rstrip("/")
+                        if pu and pu not in urls:
+                            urls.append(pu)
+        except Exception:
+            pass
     return urls
 
 
@@ -1072,15 +1344,7 @@ def get_strata_tiers(force: bool = False) -> Dict[str, Any]:
 
 
 def _allowed_tokengate_roots() -> List[Path]:
-    roots = [
-        HOME.resolve(strict=False),
-        _drive_dir().resolve(strict=False),
-        Path(tempfile.gettempdir()).resolve(strict=False),
-    ]
-    extra = os.environ.get("AWNIX_STRATA_ROOT", "").strip()
-    if extra:
-        roots.append(Path(extra).expanduser().resolve(strict=False))
-    return roots
+    return _allowed_strata_roots()
 
 
 def _resolve_tokengate_path(raw_path: str) -> Tuple[Optional[Path], Optional[str]]:
@@ -1091,15 +1355,11 @@ def _resolve_tokengate_path(raw_path: str) -> Tuple[Optional[Path], Optional[str
     if any(seg == ".." for seg in norm_segs):
         return None, "Path traversal ('..') is not allowed"
     try:
-        p = Path(raw).expanduser()
-        if not p.is_absolute():
-            p = HOME / p
-        resolved = p.resolve(strict=False)
+        resolved = _confine_path(raw, allow_empty=False)
+    except PermissionError as exc:
+        return None, str(exc)
     except Exception as exc:
         return None, f"Invalid path: {exc}"
-    allowed = _allowed_tokengate_roots()
-    if not any(resolved == root or resolved.is_relative_to(root) for root in allowed):
-        return None, "Path escapes allowed home/root directories"
     return resolved, None
 
 
@@ -3825,26 +4085,118 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
             return
         self._send_json(200, {"ok": True})
 
-    def _send_bytes(self, code: int, body: bytes, ctype: str = "application/json") -> None:
+    def _server_port(self) -> Optional[int]:
+        try:
+            addr = getattr(self.server, "server_address", None)
+            if isinstance(addr, tuple) and len(addr) >= 2 and isinstance(addr[1], int):
+                return addr[1]
+        except Exception:
+            pass
+        return PORT
+
+    def _send_bytes(
+        self,
+        code: int,
+        body: bytes,
+        ctype: str = "application/json",
+        extra_headers: Optional[Dict[str, str]] = None,
+    ) -> None:
         try:
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if ctype.lower().startswith("text/html"):
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
             self.end_headers()
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
             pass
 
-    def _send_json(self, code: int, obj: Any) -> None:
-        self._send_bytes(code, json.dumps(obj).encode("utf-8"), "application/json")
+    def _send_json(self, code: int, obj: Any, extra_headers: Optional[Dict[str, str]] = None) -> None:
+        self._send_bytes(code, json.dumps(obj).encode("utf-8"), "application/json", extra_headers=extra_headers)
+
+    def _has_valid_auth(self) -> bool:
+        auth = (self.headers.get("Authorization") or "").strip()
+        if auth.lower().startswith("bearer "):
+            provided = auth[7:].strip()
+            if provided and hmac.compare_digest(provided, SESSION_TOKEN):
+                return True
+        x_tok = (self.headers.get("X-Awnix-Token") or "").strip()
+        if x_tok and hmac.compare_digest(x_tok, SESSION_TOKEN):
+            return True
+        return False
+
+    def _check_request_security(self, *, require_auth: bool = True) -> bool:
+        srv_port = self._server_port()
+        if not _is_valid_loopback_host(self.headers.get("Host"), expected_port=srv_port):
+            self._send_json(403, {"ok": False, "error": "forbidden host header"})
+            return False
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin and not _is_valid_origin(origin, expected_port=srv_port):
+            self._send_json(403, {"ok": False, "error": "cross-origin request blocked"})
+            return False
+        if require_auth and not self._has_valid_auth():
+            self._send_json(
+                401,
+                {"ok": False, "error": "unauthorized: valid Authorization Bearer token required"},
+                extra_headers={"WWW-Authenticate": "Bearer"},
+            )
+            return False
+        return True
+
+    def _read_json_post_body(self) -> Optional[Dict[str, Any]]:
+        raw_ct = (self.headers.get("Content-Type") or "").strip()
+        ct = raw_ct.split(";", 1)[0].strip().lower() if raw_ct else ""
+        if ct in ("text/plain", "application/x-www-form-urlencoded", "multipart/form-data"):
+            self._send_json(415, {"ok": False, "error": "Content-Type must be application/json"})
+            return None
+        try:
+            n = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            self._send_json(400, {"ok": False, "error": "invalid Content-Length"})
+            return None
+        if n < 0:
+            self._send_json(400, {"ok": False, "error": "invalid Content-Length"})
+            return None
+        if n > MAX_JSON_BODY_BYTES:
+            self._send_json(413, {"ok": False, "error": "request body too large"})
+            return None
+        if (n > 0 or ct) and ct != "application/json":
+            self._send_json(415, {"ok": False, "error": "Content-Type must be application/json"})
+            return None
+        if n == 0:
+            return {}
+        try:
+            data = json.loads(self.rfile.read(n).decode("utf-8"))
+        except Exception:
+            self._send_json(400, {"ok": False, "error": "Invalid JSON body"})
+            return None
+        if not isinstance(data, dict):
+            self._send_json(400, {"ok": False, "error": "JSON body must be an object"})
+            return None
+        return data
+
+    def do_OPTIONS(self) -> None:
+        if not self._check_request_security(require_auth=False):
+            return
+        self._send_bytes(204, b"", "text/plain")
 
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(parsed.query)
+        is_public = parsed.path in ("/", "/index.html", "/strata", "/strata/", "/health", "/api/health")
+        if not self._check_request_security(require_auth=not is_public):
+            return
 
         if parsed.path in ("/", "/index.html", "/strata", "/strata/"):
-            self._send_bytes(200, HTML_PAGE.encode("utf-8"), "text/html; charset=utf-8")
+            html_out = _inject_token_bootstrap(HTML_PAGE, SESSION_TOKEN)
+            self._send_bytes(200, html_out.encode("utf-8"), "text/html; charset=utf-8")
             return
 
         if parsed.path in ("/health", "/api/health"):
@@ -3863,11 +4215,18 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
             drive_root = _drive_dir()
             drive_root.mkdir(parents=True, exist_ok=True)
             req_state = (qs.get("state_dir") or [""])[0].strip()
+            state_dir_path: Optional[Path] = None
+            if req_state:
+                try:
+                    state_dir_path = _confine_path(req_state, allow_empty=False)
+                except PermissionError as exc:
+                    self._send_json(403, {"ok": False, "error": str(exc)})
+                    return
             mod = _load_core8_sync()
             if mod is not None:
                 st = mod.get_sync_status(
                     drive_dir=drive_root,
-                    state_dir=Path(req_state).expanduser() if req_state else None,
+                    state_dir=state_dir_path,
                 )
             else:
                 files = []
@@ -3950,7 +4309,11 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/preview":
-            p = _safe_path((qs.get("path") or [""])[0])
+            try:
+                p = _safe_path((qs.get("path") or [""])[0])
+            except PermissionError as exc:
+                self._send_json(403, {"ok": False, "error": str(exc)})
+                return
             if not p.is_file():
                 self._send_json(404, {"ok": False, "error": "Not a file"})
                 return
@@ -3966,7 +4329,11 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/raw":
-            p = _safe_path((qs.get("path") or [""])[0])
+            try:
+                p = _safe_path((qs.get("path") or [""])[0])
+            except PermissionError as exc:
+                self._send_json(403, {"ok": False, "error": str(exc)})
+                return
             if not p.is_file():
                 self._send_bytes(404, b"Not found", "text/plain")
                 return
@@ -3990,6 +4357,7 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
                         self.send_header("Accept-Ranges", "bytes")
                         self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
                         self.send_header("Content-Length", str(len(chunk)))
+                        self.send_header("X-Content-Type-Options", "nosniff")
                         self.end_headers()
                         self.wfile.write(chunk)
                     except (BrokenPipeError, ConnectionResetError):
@@ -4003,6 +4371,7 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
                 self.send_header("Content-Type", mime)
                 self.send_header("Accept-Ranges", "bytes")
                 self.send_header("Content-Length", str(len(data)))
+                self.send_header("X-Content-Type-Options", "nosniff")
                 self.end_headers()
                 self.wfile.write(data)
             except (BrokenPipeError, ConnectionResetError):
@@ -4015,24 +4384,51 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path in ("/api/win/drag_start", "/api/win/drag_move", "/api/win/fullscreen", "/api/win/minimize", "/api/win/close"):
-            self._handle_win_drag(parsed.path)
+        if not self._check_request_security(require_auth=True):
             return
+
         if parsed.path == "/api/upload":
             qs = urllib.parse.parse_qs(parsed.query)
-            dst_dir = _safe_path((qs.get("dir") or [""])[0])
+            try:
+                dst_dir = _safe_path((qs.get("dir") or [""])[0])
+            except PermissionError as exc:
+                self._send_json(403, {"ok": False, "error": str(exc)})
+                return
             raw_rel = str((qs.get("name") or ["dropped_file"])[0]).replace("\\", "/").lstrip("/")
+            if "\x00" in raw_rel:
+                self._send_json(400, {"ok": False, "error": "Invalid filename"})
+                return
             parts = [seg for seg in raw_rel.split("/") if seg and seg not in (".", "..")]
             if not parts or not dst_dir.is_dir():
                 self._send_json(400, {"ok": False, "error": "Invalid drop destination or filename"})
                 return
+            raw_cl = self.headers.get("Content-Length")
+            if raw_cl is None or not str(raw_cl).strip():
+                self._send_json(411, {"ok": False, "error": "Content-Length required"})
+                return
             try:
-                n = int(self.headers.get("Content-Length", "0"))
-                if n < 0 or n > 512 * 1024 * 1024:
-                    self._send_json(413, {"ok": False, "error": "File exceeds 512MB drop limit"})
-                    return
+                n = int(str(raw_cl).strip())
+            except ValueError:
+                self._send_json(400, {"ok": False, "error": "Invalid Content-Length"})
+                return
+            max_bytes = _max_upload_bytes()
+            if n < 0:
+                self._send_json(400, {"ok": False, "error": "Invalid Content-Length"})
+                return
+            if n > max_bytes:
+                self._send_json(413, {"ok": False, "error": f"File exceeds {max_bytes} byte upload limit"})
+                return
+            dst: Optional[Path] = None
+            try:
                 dst = dst_dir.joinpath(*parts)
+                dst_real = Path(os.path.realpath(str(dst)))
+                if not _is_path_confined(dst_real):
+                    self._send_json(403, {"ok": False, "error": "Upload destination escapes allowed directory"})
+                    return
                 dst.parent.mkdir(parents=True, exist_ok=True)
+                if not _is_path_confined(Path(os.path.realpath(str(dst.parent)))):
+                    self._send_json(403, {"ok": False, "error": "Upload destination escapes allowed directory"})
+                    return
                 if dst.exists():
                     stem, suf = dst.stem, dst.suffix
                     idx = 2
@@ -4040,24 +4436,42 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
                         dst = dst.parent / f"{stem}_{idx}{suf}"
                         idx += 1
                 remaining = n
+                written = 0
                 with dst.open("wb") as fh:
                     while remaining > 0:
                         chunk = self.rfile.read(min(65536, remaining))
                         if not chunk:
                             break
+                        written += len(chunk)
+                        if written > max_bytes:
+                            fh.close()
+                            try:
+                                dst.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                            self._send_json(413, {"ok": False, "error": f"File exceeds {max_bytes} byte upload limit"})
+                            return
                         fh.write(chunk)
                         remaining -= len(chunk)
                 self._send_json(200, {"ok": True, "path": str(dst), "msg": f"Dropped {dst.name}"})
             except Exception as exc:
+                if dst is not None:
+                    try:
+                        dst.unlink(missing_ok=True)
+                    except OSError:
+                        pass
                 self._send_json(500, {"ok": False, "error": str(exc)})
             return
+
+        data = self._read_json_post_body()
+        if data is None:
+            return
+
+        if parsed.path in ("/api/win/drag_start", "/api/win/drag_move", "/api/win/fullscreen", "/api/win/minimize", "/api/win/close"):
+            self._handle_win_drag(parsed.path)
+            return
+
         if parsed.path == "/api/sync/bundle":
-            try:
-                n = int(self.headers.get("Content-Length", "0"))
-                data = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
-            except Exception:
-                self._send_json(400, {"ok": False, "error": "Invalid JSON body"})
-                return
             mod = _load_core8_sync()
             if mod is None:
                 self._send_json(500, {"ok": False, "error": "awnix_core8_sync module unavailable"})
@@ -4066,18 +4480,26 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
             out_raw = str(data.get("out_dir") or "").strip()
             state_raw = str(data.get("state_dir") or "").strip()
             if drive_raw:
-                drive_root, err_d = _resolve_tokengate_path(drive_raw)
-                if err_d or drive_root is None:
-                    self._send_json(400, {"ok": False, "error": err_d or "Invalid drive_dir"})
+                try:
+                    drive_root = _confine_path(drive_raw, allow_empty=False)
+                except PermissionError as exc:
+                    self._send_json(403, {"ok": False, "error": str(exc)})
                     return
             else:
                 drive_root = _drive_dir()
             drive_root.mkdir(parents=True, exist_ok=True)
-            state_dir = Path(state_raw).expanduser() if state_raw else None
+            state_dir: Optional[Path] = None
+            if state_raw:
+                try:
+                    state_dir = _confine_path(state_raw, allow_empty=False)
+                except PermissionError as exc:
+                    self._send_json(403, {"ok": False, "error": str(exc)})
+                    return
             if out_raw:
-                out_dir, err_o = _resolve_tokengate_path(out_raw)
-                if err_o or out_dir is None:
-                    self._send_json(400, {"ok": False, "error": err_o or "Invalid out_dir"})
+                try:
+                    out_dir = _confine_path(out_raw, allow_empty=False)
+                except PermissionError as exc:
+                    self._send_json(403, {"ok": False, "error": str(exc)})
                     return
             else:
                 out_dir = mod.default_bundle_dir(state_dir)
@@ -4095,28 +4517,11 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/strata/tokengate/ask":
-            try:
-                n = int(self.headers.get("Content-Length", "0"))
-                data = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
-            except Exception:
-                self._send_json(400, {"ok": False, "path": "", "answer": "", "source": "tokengate-guard", "error": "Invalid JSON body"})
-                return
             code, payload = tokengate_ask(str(data.get("path") or ""), str(data.get("question") or ""))
             self._send_json(code, payload)
             return
+
         if parsed.path == "/api/clipboard":
-            try:
-                n = int(self.headers.get("Content-Length", "0"))
-                if n > 1024 * 1024:
-                    self._send_json(413, {"ok": False, "error": "Clipboard payload too large"})
-                    return
-                data = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
-            except Exception:
-                self._send_json(400, {"ok": False, "error": "Invalid JSON body"})
-                return
-            if not isinstance(data, dict):
-                self._send_json(400, {"ok": False, "error": "Invalid JSON body"})
-                return
             raw_text = data.get("text") if data.get("text") is not None else data.get("path")
             if not isinstance(raw_text, str) or not raw_text:
                 self._send_json(400, {"ok": False, "error": "Missing clipboard text"})
@@ -4131,19 +4536,22 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
         if parsed.path != "/api/action":
             self._send_json(404, {"ok": False, "error": "Not found"})
             return
-        try:
-            n = int(self.headers.get("Content-Length", "0"))
-            data = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
-        except Exception:
-            data = {}
 
-        act = str(data.get("action") or "")
+        act = str(data.get("action") or "").strip()
         raw_path = str(data.get("path") or "")
-        p = _safe_path(raw_path)
+        try:
+            p = _safe_path(raw_path)
+        except PermissionError as exc:
+            self._send_json(403, {"ok": False, "error": str(exc)})
+            return
 
         try:
             if act == "move":
-                dst_dir = _safe_path(str(data.get("dst_dir") or ""))
+                try:
+                    dst_dir = _safe_path(str(data.get("dst_dir") or ""))
+                except PermissionError as exc:
+                    self._send_json(403, {"ok": False, "error": str(exc)})
+                    return
                 if not p.exists() or not dst_dir.is_dir():
                     self._send_json(400, {"ok": False, "error": "Source or target folder missing"})
                     return
@@ -4201,20 +4609,29 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
 
             if act == "mkdir":
                 name = str(data.get("name") or "").strip()
-                if not name or "/" in name:
+                if not name or name in (".", "..") or "/" in name or "\\" in name or "\x00" in name:
                     self._send_json(400, {"ok": False, "error": "Invalid folder name"})
                     return
-                dst = p / name
+                dst = Path(os.path.realpath(str(p / name)))
+                if not _is_path_confined(dst):
+                    self._send_json(403, {"ok": False, "error": "Destination escapes allowed directory"})
+                    return
                 dst.mkdir(parents=False, exist_ok=False)
                 self._send_json(200, {"ok": True, "msg": f"Created folder {name}"})
                 return
 
             if act == "rename":
                 name = str(data.get("name") or "").strip()
-                if not name or "/" in name:
+                if not name or name in (".", "..") or "/" in name or "\\" in name or "\x00" in name:
                     self._send_json(400, {"ok": False, "error": "Invalid name"})
                     return
-                dst = p.parent / name
+                if p in _allowed_strata_roots():
+                    self._send_json(403, {"ok": False, "error": "Cannot rename root directory"})
+                    return
+                dst = Path(os.path.realpath(str(p.parent / name)))
+                if not _is_path_confined(dst):
+                    self._send_json(403, {"ok": False, "error": "Destination escapes allowed directory"})
+                    return
                 if dst.exists():
                     self._send_json(409, {"ok": False, "error": f"{name} already exists"})
                     return
@@ -4248,11 +4665,11 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
 
             if act == "taildrop_send":
                 host = str(data.get("host") or "").strip()
-                if not host or not p.is_file():
+                if not host or host.startswith("-") or not _SSH_HOST_RE.fullmatch(host) or not p.is_file():
                     self._send_json(400, {"ok": False, "error": "Need valid file and peer"})
                     return
                 res = subprocess.run(
-                    ["tailscale", "file", "cp", str(p), f"{host}:"],
+                    ["tailscale", "file", "cp", "--", str(p), f"{host}:"],
                     capture_output=True, text=True, timeout=45,
                 )
                 if res.returncode == 0:
@@ -4274,8 +4691,12 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
 
             if act == "ssh":
                 host = str(data.get("host") or "").strip()
-                label = str(data.get("label") or host)
-                _launch_detached([str(Path.home() / ".local/bin/awdesk"), "terminal", "--title", f"SSH {label}", "--cmd", f"ssh {host}"])
+                if not host or host.startswith("-") or not _SSH_HOST_RE.fullmatch(host):
+                    self._send_json(400, {"ok": False, "error": "Invalid ssh host"})
+                    return
+                raw_label = str(data.get("label") or host).strip()
+                label = re.sub(r"[^A-Za-z0-9._:@ -]", "", raw_label)[:64] or host
+                _launch_detached([str(Path.home() / ".local/bin/awdesk"), "terminal", "--title", f"SSH {label}", "--cmd", f"ssh -- {host}"])
                 self._send_json(200, {"ok": True, "msg": f"Opened SSH to {label}"})
                 return
 
@@ -4293,6 +4714,8 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
                 return
 
             self._send_json(400, {"ok": False, "error": f"Unknown action: {act}"})
+        except PermissionError as exc:
+            self._send_json(403, {"ok": False, "error": str(exc)})
         except Exception as exc:
             self._send_json(500, {"ok": False, "error": str(exc)})
 
@@ -4303,6 +4726,8 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 def main() -> None:
+    global SESSION_TOKEN
+    SESSION_TOKEN = _init_session_token(force_new=not bool((os.environ.get("AWNIX_STRATA_TOKEN") or "").strip()))
     INBOX_DIR.mkdir(parents=True, exist_ok=True)
     _drive_dir().mkdir(parents=True, exist_ok=True)
     srv = ThreadingHTTPServer((HOST, PORT), StrataHandler)

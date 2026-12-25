@@ -3862,10 +3862,12 @@ function resolveAitherSecretScript() {
     if (up === dir) break;
     dir = up;
   }
+  const envTools = (process.env.AITHER_TOOLS_DIR || "").trim();
+  const envRoot = (process.env.AITHEROS_ROOT || "").trim();
   const fallbacks = [
-    "C:\\AitherOS-Fresh\\AitherOS\\dev\\tools\\aither_secret.py",
-    "/var/mnt/c/AitherOS-Fresh/AitherOS/dev/tools/aither_secret.py",
-  ];
+    envTools ? path.join(envTools, "aither_secret.py") : "",
+    envRoot ? path.join(envRoot, "AitherOS", "dev", "tools", "aither_secret.py") : "",
+  ].filter(Boolean);
   for (const fb of fallbacks) {
     try { if (fs.existsSync(fb)) return fb; } catch { /* ignore */ }
   }
@@ -8917,11 +8919,25 @@ function startPhoneLink() {
         }
       }
     } catch { /* ignore */ }
-    // Mirror Phone Fairy cards to live sibling AitherMesh harness nodes (excluding self)
-    const knownMeshPeers = ["100.64.0.3", "100.64.0.2"];
-    return knownMeshPeers
+    // Mirror Phone Fairy cards to live sibling AitherMesh harness nodes (user-configured via AITHER_MESH_PEERS or ~/.aither/mesh.json)
+    const peerHosts = [];
+    for (const raw of String(process.env.AITHER_MESH_PEERS || "").split(",")) {
+      const h = raw.trim();
+      if (h && !peerHosts.includes(h)) peerHosts.push(h);
+    }
+    try {
+      const mpath = path.join(require("node:os").homedir(), ".aither", "mesh.json");
+      if (fs.existsSync(mpath)) {
+        const doc = JSON.parse(fs.readFileSync(mpath, "utf8"));
+        for (const p of (doc && Array.isArray(doc.peers) ? doc.peers : [])) {
+          const h = String((p && (p.host || p.ip)) || "").trim();
+          if (h && !peerHosts.includes(h)) peerHosts.push(h);
+        }
+      }
+    } catch { /* ignore */ }
+    return peerHosts
       .filter((ip) => !selfIps.has(ip))
-      .map((ip) => `http://${ip}:8362`);
+      .map((ip) => (ip.includes("://") ? ip : `http://${ip}:8362`));
   };
 
   phoneNotifications = createPhoneNotifications({
@@ -9424,7 +9440,7 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
       if (!hooked.ok) console.warn(`[desk] desktop ring hook: ${hooked.error}`);
     }
     // Room Ear Arbitration (UDP :47942): coordinates active mic/voice ownership across
-    // DESKTOP-EG38V5F, awnix0, and awnix-laptop so only one machine in the room answers.
+    // desktop workstation and laptop peers so only one machine in the room answers.
     try {
       const roomEar = require("./room-ear.cjs").createRoomEar({
         getIdleSeconds: () => { try { return powerMonitor.getSystemIdleTime(); } catch { return 0; } },

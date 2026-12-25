@@ -215,7 +215,8 @@ def test_mission_control_microsec_routes_ops_fleet_and_409_prod_gate(
         assert rf.status == 200
         assert "<th>MicroSec</th>" in fleet_html
 
-        conn.request("GET", "/api/microsec/status")
+        auth_hdrs = {"Authorization": f"Bearer {mc.SESSION_TOKEN}"}
+        conn.request("GET", "/api/microsec/status", headers=auth_hdrs)
         rs = conn.getresponse()
         st = json.loads(rs.read().decode("utf-8"))
         assert rs.status == 200
@@ -230,7 +231,7 @@ def test_mission_control_microsec_routes_ops_fleet_and_409_prod_gate(
             "POST",
             "/api/microsec/mode",
             body=json.dumps({"mode": "enforce"}),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", **auth_hdrs},
         )
         rm = conn.getresponse()
         mb = json.loads(rm.read().decode("utf-8"))
@@ -243,7 +244,7 @@ def test_mission_control_microsec_routes_ops_fleet_and_409_prod_gate(
             "POST",
             "/api/microsec/mode",
             body=json.dumps({"mode": "bogus"}),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", **auth_hdrs},
         )
         rb = conn.getresponse()
         rb.read()
@@ -251,7 +252,7 @@ def test_mission_control_microsec_routes_ops_fleet_and_409_prod_gate(
 
         # Prod sync forces dry_run
         monkeypatch.setattr(mc, "_ms_find_bin", lambda name, home=None: None)
-        conn.request("POST", "/api/microsec/sync", body="{}", headers={"Content-Type": "application/json"})
+        conn.request("POST", "/api/microsec/sync", body="{}", headers={"Content-Type": "application/json", **auth_hdrs})
         ry = conn.getresponse()
         yb = json.loads(ry.read().decode("utf-8"))
         assert ry.status == 200

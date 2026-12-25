@@ -378,7 +378,11 @@ def test_mission_control_http_routes_render_obsidian_drift_matrix():
             assert 'href="/fleet"' in root_html
             assert "mcPromoteRing('staging','prod')" in root_html
 
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/fleet/drift-matrix", timeout=4.0) as r:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/fleet/drift-matrix",
+            headers={"Authorization": f"Bearer {mc.SESSION_TOKEN}"},
+        )
+        with urllib.request.urlopen(req, timeout=4.0) as r:
             assert r.status == 200
             data = json.loads(r.read().decode("utf-8"))
             assert data["ok"] is True

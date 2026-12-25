@@ -350,3 +350,50 @@ def test_awask_to_awdecide_sync_and_attention_lease(tmp_path):
     ap = tmp_path / "acks.json"
     acode, ares = sa.ack_attention_item({"fingerprint": "fp1234", "ttl_s": 300}, path=ap)
     assert acode == 200 and ares["fingerprint"] == "fp1234"
+
+
+def test_apply_right_rail_mode_live_uses_awnix_wm_and_guards_special_workspace(monkeypatch):
+    import subprocess
+    sa = _load_script("awnix_stack_api.py")
+    assert sa._awnix_wm is not None
+
+    special_copilot = {
+        "address": "0xspec",
+        "class": "chrome-127.0.0.1__copilot_sidepanel.html-Default",
+        "title": "awconnect",
+        "workspace": {"id": -98, "name": "special:hotbar"},
+        "floating": True,
+        "pinned": True,
+    }
+    normal_copilot = {
+        "address": "0xnorm",
+        "class": "chrome-127.0.0.1__copilot_sidepanel.html-Default",
+        "title": "awconnect",
+        "workspace": {"id": 2, "name": "2"},
+        "floating": True,
+        "pinned": False,
+    }
+    mons = [{"x": 0, "y": 0, "width": 1920, "height": 1080, "scale": 1.0, "reserved": [0, 32, 0, 0], "focused": True}]
+    wm_calls = []
+
+    def fail_subprocess(*args, **kwargs):
+        raise AssertionError(f"subprocess.run must not be called when awnix_wm is present: {args}")
+
+    monkeypatch.setattr(subprocess, "run", fail_subprocess)
+    monkeypatch.setattr(sa._awnix_wm, "list_clients", lambda: (wm_calls.append("list_clients") or [special_copilot, normal_copilot]))
+    monkeypatch.setattr(sa._awnix_wm, "hypr_json", lambda args: (wm_calls.append(("hypr_json", list(args))) or mons))
+    monkeypatch.setattr(sa._awnix_wm, "hypr_batch", lambda batch: (wm_calls.append(("hypr_batch", list(batch))) or True))
+
+    desk_cmds = sa.apply_right_rail_mode_live("desk")
+    assert "list_clients" in wm_calls
+    assert "pin address:0xspec" in desk_cmds
+    assert "settiled address:0xspec" not in desk_cmds, "must never emit settiled on special:* workspace"
+    assert "settiled address:0xnorm" in desk_cmds
+    assert any(isinstance(c, tuple) and c[0] == "hypr_batch" for c in wm_calls)
+
+    wm_calls.clear()
+    edge_cmds = sa.apply_right_rail_mode_live("edge")
+    assert ("hypr_json", ["monitors"]) in wm_calls
+    assert any(c.startswith("resizewindowpixel exact ") and c.endswith(",address:0xnorm") for c in edge_cmds)
+    assert any(isinstance(c, tuple) and c[0] == "hypr_batch" for c in wm_calls)
+

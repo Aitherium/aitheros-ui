@@ -388,9 +388,11 @@ def build_cognitive_state(room: Any, a2a_mesh: Any, llm_port: str = "10000") -> 
     headroom_toks = max(0, n_ctx - total_used)
     kv_hit_pct = round(100.0 * (tot_cached / tot_prompt), 1) if tot_prompt > 0 else (round(100.0 * (kv_cached / kv_prompt), 1) if kv_prompt > 0 else 0.0)
 
-    # Check 3-node circuit breaker states for P3/P4
+    # Check circuit breaker states for configured nodes
     mesh_nodes = []
-    for nid, lbl in (("local_5070", "awnix0 RTX 5070"), ("rtx5090", "desktop-wsl RTX 5090"), ("spark", "dgx-spark GB10")):
+    eps = a2a_mesh.default_mesh_endpoints() if hasattr(a2a_mesh, "default_mesh_endpoints") else {}
+    node_items = [(nid, ep.label) for nid, ep in eps.items()] if eps else [("local_5070", "Local Node")]
+    for nid, lbl in node_items:
         cooled = a2a_mesh.is_node_cooled_down(nid) if hasattr(a2a_mesh, "is_node_cooled_down") else False
         mesh_nodes.append({
             "id": nid,
@@ -621,7 +623,7 @@ def curate_context(room: Any, a2a_mesh: Any, payload: Dict[str, Any], llm_port: 
     return {"ok": False, "error": f"Unknown curate action: {act}"}
 
 
-def build_tasks_snapshot(room: Any, a2a_mesh: Any, host_5090: str = "desktop-wsl", host_spark: str = "dgx-spark") -> Dict[str, Any]:
+def build_tasks_snapshot(room: Any, a2a_mesh: Any, host_5090: str = "", host_spark: str = "") -> Dict[str, Any]:
     """Build real live Foreground / Background / Remote Process & Agent Task Manager data."""
     # 1. Foreground: live Hyprland windows + live Voice Room spirits + local awsh :10001
     fg_windows: List[Dict[str, Any]] = []
@@ -712,14 +714,17 @@ def build_tasks_snapshot(room: Any, a2a_mesh: Any, host_5090: str = "desktop-wsl
     except Exception:
         pass
 
-    # 3. Remote Fleet Agents (3-node Blackwell Mesh + pulse.aitherium.com)
+    # 3. Local & Configured Remote Fleet Agents
     remote_nodes: List[Dict[str, Any]] = []
+    local_id = a2a_mesh._local_node_id() if hasattr(a2a_mesh, "_local_node_id") else "local"
     probes = [
-        ("local_5070", "awnix0 · RTX 5070 (Local)", f"http://127.0.0.1:10000/health", "awzeal"),
-        ("local_awsh", "awnix0 · awsh FastRunner (:10001)", f"http://127.0.0.1:10001/health", "awsh"),
-        ("rtx5090", f"desktop-wsl · RTX 5090 ({host_5090}:8098)", f"http://{host_5090}:8098/health", "awzeal"),
-        ("spark", f"dgx-spark · GB10 284B ({host_spark}:8124)", f"http://{host_spark}:8124/v1/models", "deepseek-v4-flash"),
+        ("local_5070", f"{local_id} · Local LLM (:10000)", "http://127.0.0.1:10000/health", "awzeal"),
+        ("local_awsh", f"{local_id} · awsh FastRunner (:10001)", "http://127.0.0.1:10001/health", "awsh"),
     ]
+    if (host_5090 or "").strip():
+        probes.append(("rtx5090", f"{host_5090} · Remote GPU ({host_5090}:8098)", f"http://{host_5090}:8098/health", "awzeal"))
+    if (host_spark or "").strip():
+        probes.append(("spark", f"{host_spark} · Remote Compute ({host_spark}:8124)", f"http://{host_spark}:8124/v1/models", "deepseek-v4-flash"))
     for nid, label, url, kind in probes:
         t0 = time.monotonic()
         st = "offline"

@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
   aither-windows-fleet-checkin.ps1 — Windows parity counterpart to Linux awnix-fleet-checkin.
   Pulls Aitherium/aitheros-ui on schedule (15m timer + logon), runs sync-awkit-shell.cjs,
@@ -6,7 +6,7 @@
 #>
 [CmdletBinding()]
 param(
-  [string]$RepoDir = "D:\aitheros-ui",
+  [string]$RepoDir = "",
   [string]$Branch = "",
   [string]$Trigger = "manual",
   [switch]$NoRestart,
@@ -14,6 +14,16 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+if (-not $RepoDir) {
+  if ($env:AITHEROS_UI_DIR) {
+    $RepoDir = $env:AITHEROS_UI_DIR
+  } elseif ($PSScriptRoot) {
+    $RepoDir = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+  } else {
+    $RepoDir = Join-Path $HOME "aitheros-ui"
+  }
+}
 
 $stateDir = Join-Path $HOME ".aither\state"
 $receiptPath = Join-Path $stateDir "fleet-checkin.json"

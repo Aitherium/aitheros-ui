@@ -36,12 +36,14 @@ def _free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def _http_json(url: str, method: str = "GET", payload: Dict[str, Any] | None = None) -> Tuple[int, Dict[str, Any]]:
+def _http_json(url: str, method: str = "GET", payload: Dict[str, Any] | None = None, headers: Dict[str, str] | None = None) -> Tuple[int, Dict[str, Any]]:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    headers = {"Accept": "application/json"}
+    req_headers = {"Accept": "application/json"}
+    if headers:
+        req_headers.update(headers)
     if data is not None:
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        req_headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
     with urllib.request.urlopen(req, timeout=3.0) as resp:
         return resp.status, json.loads(resp.read().decode("utf-8"))
 
@@ -51,8 +53,9 @@ def _http_text(url: str) -> Tuple[int, str]:
         return resp.status, resp.read().decode("utf-8")
 
 
-def _http_bytes(url: str) -> Tuple[int, bytes, str, Dict[str, str]]:
-    with urllib.request.urlopen(url, timeout=3.0) as resp:
+def _http_bytes(url: str, headers: Dict[str, str] | None = None) -> Tuple[int, bytes, str, Dict[str, str]]:
+    req = urllib.request.Request(url, headers=headers or {})
+    with urllib.request.urlopen(req, timeout=3.0) as resp:
         hdrs = {k.lower(): v for k, v in resp.headers.items()}
         return resp.status, resp.read(), resp.headers.get("Content-Type") or "", hdrs
 
@@ -505,43 +508,44 @@ def test_mission_control_phone_twin_routes_and_shared_ui_parity(mock_awdesk, mon
         assert h3.get("x-frame-options", "").upper() != "DENY"
 
         # Full :9446 /api/phone/* contract
-        code, st = _http_json(f"{base_mc}/api/phone/status")
+        mc_auth = {"Authorization": f"Bearer {mc.SESSION_TOKEN}"}
+        code, st = _http_json(f"{base_mc}/api/phone/status", headers=mc_auth)
         assert code == 200 and st["ok"] is True and st["model"] == "Pixel 9 Pro"
 
-        code, qr = _http_json(f"{base_mc}/api/phone/qr")
+        code, qr = _http_json(f"{base_mc}/api/phone/qr", headers=mc_auth)
         assert code == 200 and qr["ok"] is True and qr["qrDataUrl"].startswith("data:image/svg+xml;base64,")
 
-        code, qr2 = _http_json(f"{base_mc}/api/phone/qr", method="POST", payload={})
+        code, qr2 = _http_json(f"{base_mc}/api/phone/qr", method="POST", payload={}, headers=mc_auth)
         assert code == 200 and qr2["code"] == "NEWQ-1122"
 
-        code, op = _http_json(f"{base_mc}/api/phone/open", method="POST", payload={})
+        code, op = _http_json(f"{base_mc}/api/phone/open", method="POST", payload={}, headers=mc_auth)
         assert code == 200 and op["ok"] is True
 
-        code, apps = _http_json(f"{base_mc}/api/phone/apps")
+        code, apps = _http_json(f"{base_mc}/api/phone/apps", headers=mc_auth)
         assert code == 200 and len(apps["apps"]) == 2
 
-        code, ao = _http_json(f"{base_mc}/api/phone/app/open", method="POST", payload={"pkg": "com.whatsapp", "openPanel": True})
+        code, ao = _http_json(f"{base_mc}/api/phone/app/open", method="POST", payload={"pkg": "com.whatsapp", "openPanel": True}, headers=mc_auth)
         assert code == 200 and ao["ok"] is True and ao["pkg"] == "com.whatsapp"
 
-        code, notifs = _http_json(f"{base_mc}/api/phone/notifications")
+        code, notifs = _http_json(f"{base_mc}/api/phone/notifications", headers=mc_auth)
         assert code == 200 and len(notifs["notifications"]) == 2
 
-        code, act = _http_json(f"{base_mc}/api/phone/action", method="POST", payload={"action": "mirror-start"})
+        code, act = _http_json(f"{base_mc}/api/phone/action", method="POST", payload={"action": "mirror-start"}, headers=mc_auth)
         assert code == 200 and act["ok"] is True and act["action"] == "mirror-start"
 
-        code, pin = _http_json(f"{base_mc}/api/phone/pin-desktop", method="POST", payload={"pkg": "com.whatsapp", "label": "WhatsApp"})
+        code, pin = _http_json(f"{base_mc}/api/phone/pin-desktop", method="POST", payload={"pkg": "com.whatsapp", "label": "WhatsApp"}, headers=mc_auth)
         assert code == 200 and pin["ok"] is True
         assert (tmp_path / ".local/share/applications/aither-phone-com-whatsapp.desktop").is_file()
 
-        code, snap = _http_json(f"{base_mc}/api/phone/snapshot")
+        code, snap = _http_json(f"{base_mc}/api/phone/snapshot", headers=mc_auth)
         assert code == 200 and snap["available"] is True
 
-        code, snap_raw, snap_ct, _ = _http_bytes(f"{base_mc}/api/phone/snapshot?raw=1")
+        code, snap_raw, snap_ct, _ = _http_bytes(f"{base_mc}/api/phone/snapshot?raw=1", headers=mc_auth)
         assert code == 200 and "image/jpeg" in snap_ct and snap_raw == b"\xff\xd8\xff\xd9"
 
         # Fail-soft offline check
         monkeypatch.setenv("AWDESK_PHONE_BASE_URL", f"http://127.0.0.1:{_free_port()}")
-        code, off = _http_json(f"{base_mc}/api/phone/status")
+        code, off = _http_json(f"{base_mc}/api/phone/status", headers=mc_auth)
         assert code == 200 and off["ok"] is False and off["status"] == "offline"
     finally:
         for s in (srv_mc, srv_cu, srv_rm):

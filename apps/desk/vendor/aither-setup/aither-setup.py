@@ -1,4 +1,4 @@
-#!/usr/bin/python3.11
+#!/usr/bin/env python3
 """aither-setup -- AitherOS first boot: your user, your Aitherium sign-in, your agent.
 
 Runs once on a fresh AitherOS host (awnix bootc image on bare metal/VM, or the awnix
@@ -12,7 +12,7 @@ WSL distro) and again whenever you ask (`--reconfigure`):
     3. restore   awsettings pull, `adk license sync`, `adk keys pull` (vault key
                  NAMES only), and the awm scope this machine writes memory under
     4. choose    persistent agent daemon (systemd --user unit running `adk up`, with
-                 linger), agent packs, capability packs (default customer-core),
+                 linger), agent packs, capability packs (default aither-core),
                  inference backend (local / DGX-mesh / cloud), awsh at login
     5. marker    /var/lib/aither/setup.done -- the machine is set up; the WSL
                  [user] default and the first-login hook read it
@@ -968,14 +968,18 @@ def load_catalogue() -> dict:
                      "refusing to offer a built-in list that would drift")
 
 
+PROFILE_ALIASES = {"customer-core": "aither-core"}
+
+
 def resolve_packs(catalogue: dict, profiles: list) -> list[str]:
     known = catalogue["capability_profiles"]
-    bad = [p for p in profiles if p not in known]
+    normalized = [PROFILE_ALIASES.get(p, p) if p not in known else p for p in profiles]
+    bad = [p for p in normalized if p not in known]
     if bad:
         raise SetupError(f"unknown capability profile(s): {', '.join(bad)}; "
                          f"known: {', '.join(sorted(known))}")
     packs: list[str] = []
-    for p in profiles:
+    for p in normalized:
         for pid in known[p]["packs"]:
             if pid not in packs:
                 packs.append(pid)
@@ -984,7 +988,7 @@ def resolve_packs(catalogue: dict, profiles: list) -> list[str]:
 
 def bundled_agent_packs(host: Host) -> list[str]:
     """Agent packs bundled with the installed adk (the set `adk install pack:` accepts)."""
-    py = host.which("python3.11") or host.which("python3")
+    py = host.which("python3") or host.which("python3.11")
     if not py or not host.which("adk"):
         return []
     rc, out = host.run([py, "-c", "import adk, pathlib; p = pathlib.Path(adk.__file__)"
@@ -1172,7 +1176,7 @@ class Plan:
     restore: bool = True
     daemon: bool = True
     daemon_identity: str = "aither"
-    capability_profiles: list = field(default_factory=lambda: ["customer-core"])
+    capability_profiles: list = field(default_factory=lambda: ["aither-core"])
     agent_packs: list = field(default_factory=list)
     inference: dict = field(default_factory=lambda: {"backend": "local"})
     awsh_login: bool = True
@@ -1205,6 +1209,11 @@ def plan_from_seed(seed: dict, catalogue: dict) -> Plan:
     if ph and not re.match(r"^\$(6|5|y|7|2[aby])\$", ph):
         raise SetupError("seed: user.password_hash is not a crypt(3) hash "
                          "(openssl passwd -6); plaintext is refused")
+    raw_profiles = list(seed.get("capability_packs")
+                        or catalogue.get("default_capability_profiles")
+                        or ["aither-core"])
+    known_profiles = catalogue.get("capability_profiles") or {}
+    norm_profiles = [PROFILE_ALIASES.get(p, p) if p not in known_profiles else p for p in raw_profiles]
     plan = Plan(
         user=UserPlan(name=u["name"], uid=int(u.get("uid", FIRST_HUMAN_UID)),
                       adopt_from=u.get("adopt_home") or None,
@@ -1218,9 +1227,7 @@ def plan_from_seed(seed: dict, catalogue: dict) -> Plan:
         restore=bool(seed.get("restore", True)),
         daemon=bool(daemon.get("enable", True)),
         daemon_identity=daemon.get("identity", "aither"),
-        capability_profiles=list(seed.get("capability_packs")
-                                 or catalogue.get("default_capability_profiles")
-                                 or ["customer-core"]),
+        capability_profiles=norm_profiles,
         agent_packs=list(seed.get("agent_packs") or []),
         inference=dict(inf), awsh_login=bool(seed.get("awsh_login", True)),
         hostname=seed.get("hostname", ""),
@@ -1241,7 +1248,7 @@ SEED_EXAMPLE = {
     "login": {"mode": "device", "email": "alice@example.com"},
     "restore": True,
     "daemon": {"enable": True, "identity": "aither"},
-    "capability_packs": ["customer-core"],
+    "capability_packs": ["aither-core"],
     "agent_packs": [],
     "inference": {"backend": "local"},
     "awsh_login": True,
@@ -1310,7 +1317,7 @@ def plan_interactive(host: Host, pr: Prompter, catalogue: dict) -> Plan:
     say("\n  3. Your agent")
     plan.daemon = pr.yes("Run a persistent agent daemon (adk up) at boot?", True)
     profiles = catalogue["capability_profiles"]
-    defaults = catalogue.get("default_capability_profiles") or ["customer-core"]
+    defaults = catalogue.get("default_capability_profiles") or ["aither-core"]
     say("  Capability packs:")
     names = list(profiles)
     for i, n in enumerate(names, 1):
@@ -1592,7 +1599,7 @@ def catalogue_summary() -> dict | None:
         cat = load_catalogue()
     except (SetupError, OSError, ValueError):
         return None
-    return {"default": list(cat.get("default_capability_profiles") or ["customer-core"]),
+    return {"default": list(cat.get("default_capability_profiles") or ["aither-core"]),
             "profiles": [{"id": k, "title": v.get("title", k)}
                          for k, v in cat["capability_profiles"].items()]}
 
@@ -1666,9 +1673,9 @@ def self_test() -> int:
         "explorer.exe found under each drvfs/9p mount, not a hardcoded drive")
     try:
         cat = load_catalogue()
-        chk("customer-core" in cat["capability_profiles"], "catalogue has customer-core")
+        chk("aither-core" in cat["capability_profiles"], "catalogue has aither-core")
         plan = plan_from_seed(SEED_EXAMPLE, cat)
-        chk(plan.capability_profiles == ["customer-core"], "seed example parses")
+        chk(plan.capability_profiles == ["aither-core"], "seed example parses")
     except SetupError as exc:
         chk(False, f"catalogue/seed: {exc}")
     try:
@@ -1687,7 +1694,7 @@ def self_test() -> int:
                 {"user": {"name": "a", "login_password": "locked"}},
                 {"user": {"name": "a", "password_hash": "hunter2"}}):
         try:
-            plan_from_seed(bad, {"capability_profiles": {"customer-core": {"packs": []}}})
+            plan_from_seed(bad, {"capability_profiles": {"aither-core": {"packs": []}}})
             chk(False, f"bad seed refused: {bad}")
         except SetupError:
             chk(True, f"bad seed refused: {sorted(bad['user'])}")

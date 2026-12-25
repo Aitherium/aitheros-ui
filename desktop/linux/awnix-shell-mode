@@ -5015,7 +5015,7 @@ def _run_left_rail() -> int:
                         fl_cls = "ok" if (live_n == len(hosts) and all_ok) else "warn"
                     else:
                         fl_text = "♥ 1/1"
-                        fl_tip = f"{telem_text}\nawnix0 · load {snap['load']}\nClick: Mission Control (:9446)"
+                        fl_tip = f"{telem_text}\n{socket.gethostname() or 'local'} · load {snap['load']}\nClick: Mission Control (:9446)"
                         fl_cls = "ok" if all_ok else "warn"
                     (st_dir / "top-fleet.json").write_text(json.dumps({
                         "text": fl_text,
@@ -7782,7 +7782,7 @@ def _probe_tcp_port(port: int, timeout: float = 0.18) -> bool:
 
 
 def _probe_local_harness(timeout: float = 0.18) -> Tuple[bool, Optional[int]]:
-    """Probe local awsh/awdk harness daemon on both :8362 (primary) and :10002 (awnix0)."""
+    """Probe local awsh/awdk harness daemon on both :8362 (primary) and :10002 (local)."""
     for port in HARNESS_PORTS:
         if _probe_tcp_port(port, timeout=timeout):
             return (True, port)
@@ -7790,7 +7790,7 @@ def _probe_local_harness(timeout: float = 0.18) -> Tuple[bool, Optional[int]]:
 
 
 def _open_harness_cockpit(mode: str = "harness") -> int:
-    """Open the Harness/Sessions cockpit on Linux awnix0 (parity with Windows shell.harness)."""
+    """Open the Harness/Sessions cockpit on Linux (parity with Windows shell.harness)."""
     url = HARNESS_COCKPIT_URL
     if _probe_tcp_port(9446, timeout=0.25):
         _launch(f"{_lbin('awnix-open-app')} {shlex.quote(url)}")

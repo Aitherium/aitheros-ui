@@ -34,10 +34,7 @@ _SANA_IDLE_TTL_S = float(os.environ.get("AWNIX_SANA_IDLE_TTL_S", "120"))
 _SANA_REAPER_STARTED = False
 _SANA_REMOTE_CANDIDATES = tuple(
     u.strip().rstrip("/")
-    for u in (
-        os.environ.get("AWNIX_REMOTE_SANA_URL", ""),
-        "http://100.64.0.2:9446",
-    )
+    for u in (os.environ.get("AWNIX_REMOTE_SANA_URL", "").split(","))
     if u and u.strip()
 )
 _SANA_PLAN_CANDIDATES = (
@@ -92,7 +89,6 @@ AGENTS_OF_AITHERIUM: List[Dict[str, str]] = [
     {"id": "plutus", "name": "Plutus", "role": "Treasury & FinOps Intelligence", "voice": "chatterbox:atlas", "accent": "#F59E0B", "prompt": "Plutus, refined cyber-treasury advisor in obsidian pinstripe tech coat with gold light accents"},
     {"id": "prospero", "name": "Prospero", "role": "Alchemist of Simulation", "voice": "chatterbox:demiurge", "accent": "#8B5CF6", "prompt": "Prospero, cyber-mage technologist with holographic astrolabe and deep violet-obsidian cloak"},
     {"id": "mrrobot", "name": "Mr. Robot", "role": "Systems Hacker & Kernel Sleuth", "voice": "chatterbox:demiurge", "accent": "#22C55E", "prompt": "Mr. Robot, sharp underground cyberpunk systems hacker in matte black jacket with green terminal reflections"},
-    {"id": "gargbot", "name": "GargBot", "role": "Industrial Field Ops Specialist", "voice": "chatterbox:atlas", "accent": "#EAB308", "prompt": "GargBot, rugged slate-and-gold tactical engineering bot with industrial cyan-gold optics"},
     {"id": "jgames", "name": "JGames", "role": "Game Design & Interactive Arena Spirit", "voice": "chatterbox:saga", "accent": "#38BDF8", "prompt": "JGames, energetic cyberpunk game architect with neon visor and glowing arcade holo-deck"},
     {"id": "polyanalyst", "name": "PolyAnalyst", "role": "Forecasting & Probability Analyst", "voice": "chatterbox:lyra", "accent": "#06B6D4", "prompt": "PolyAnalyst, sharp data strategist woman framed by glowing cyan probability curves"},
     {"id": "polytrader", "name": "PolyTrader", "role": "Market Execution Specialist", "voice": "chatterbox:atlas", "accent": "#34D399", "prompt": "PolyTrader, sharp cyber-markets specialist surrounded by translucent obsidian-and-emerald charts"},

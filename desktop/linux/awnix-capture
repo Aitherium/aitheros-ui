@@ -43,10 +43,28 @@ except Exception:
     _cap_cfg = None  # type: ignore
 
 
-VISION_ENDPOINTS: Tuple[Tuple[str, str], ...] = (
-    ("http://100.64.0.1:8124/v1/chat/completions", os.environ.get("AWNIX_VISION_MODEL_DGX", "aitherzeal-35b-dgx")),
-    ("http://100.64.0.2:8098/v1/chat/completions", os.environ.get("AWNIX_VISION_MODEL_LOCAL", "bonsai2.5-27b")),
-)
+def _default_vision_endpoints() -> Tuple[Tuple[str, str], ...]:
+    out: List[Tuple[str, str]] = []
+    model_def = os.environ.get("AWNIX_VISION_MODEL", "aitherzeal-35b")
+    for raw in (os.environ.get("AWVISION_URL") or "", os.environ.get("AWNIX_VISION_ENDPOINTS") or ""):
+        for part in raw.split(","):
+            u = part.strip()
+            if u:
+                out.append((u, model_def))
+    mesh_cfg = Path.home() / ".aither" / "mesh.json"
+    if mesh_cfg.is_file():
+        try:
+            doc = json.loads(mesh_cfg.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(doc, dict):
+                for ep in doc.get("vision_endpoints") or []:
+                    if isinstance(ep, str) and ep.strip():
+                        out.append((ep.strip(), model_def))
+        except Exception:
+            pass
+    return tuple(out)
+
+
+VISION_ENDPOINTS: Tuple[Tuple[str, str], ...] = _default_vision_endpoints()
 LOCAL_AGENT_URL = os.environ.get("AWNIX_AGENT_URL", "http://127.0.0.1:10001/chat")
 
 

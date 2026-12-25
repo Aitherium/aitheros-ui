@@ -31,13 +31,16 @@ def _load_server_module(name: str = "awnix_strata_win_ctrl_test_mod"):
     return mod
 
 
-def _http_post(url: str, payload: Dict[str, Any] | None = None) -> Tuple[int, Dict[str, Any]]:
+def _http_post(url: str, payload: Dict[str, Any] | None = None, token: str | None = None) -> Tuple[int, Dict[str, Any]]:
     data = json.dumps(payload or {}).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(
         url,
         data=data,
         method="POST",
-        headers={"Content-Type": "application/json"},
+        headers=headers,
     )
     try:
         with urllib.request.urlopen(req, timeout=5.0) as resp:
@@ -132,13 +135,13 @@ def test_win_control_endpoints_dispatch_to_awnix_wm(strata_server, monkeypatch):
     )
     monkeypatch.setattr(mod, "_awnix_wm", fake_wm)
 
-    code, data = _http_post(f"{base}/api/win/minimize")
+    code, data = _http_post(f"{base}/api/win/minimize", token=mod.SESSION_TOKEN)
     assert code == 200 and data["ok"] is True and data["address"] == "0xstrata1"
 
-    code, data = _http_post(f"{base}/api/win/fullscreen")
+    code, data = _http_post(f"{base}/api/win/fullscreen", token=mod.SESSION_TOKEN)
     assert code == 200 and data["ok"] is True and data["address"] == "0xstrata1"
 
-    code, data = _http_post(f"{base}/api/win/close")
+    code, data = _http_post(f"{base}/api/win/close", token=mod.SESSION_TOKEN)
     assert code == 200 and data["ok"] is True and data["closed"] is True and data["address"] == "0xstrata1"
 
     assert ("minimize", "0xstrata1") in calls
@@ -166,7 +169,7 @@ def test_win_control_returns_404_when_no_strata_window(strata_server, monkeypatc
     monkeypatch.setattr(mod, "_awnix_wm", fake_wm)
 
     for ep in ("/api/win/close", "/api/win/minimize", "/api/win/fullscreen"):
-        code, data = _http_post(f"{base}{ep}")
+        code, data = _http_post(f"{base}{ep}", token=mod.SESSION_TOKEN)
         assert code == 404 and data["ok"] is False
 
 

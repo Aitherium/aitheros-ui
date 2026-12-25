@@ -58,9 +58,7 @@ AWVISION_CONFIG_PATH = Path.home() / ".config/awvision/config.json"
 CHECKPOINT_PATH = Path.home() / ".local/state/awnix/vision-worldmodel.json"
 
 DEFAULT_VISION_CANDIDATES: Tuple[Tuple[str, str], ...] = (
-    ("http://127.0.0.1:10000/v1/chat/completions", "aitherzeal-35b-5070"),
-    ("http://100.64.0.1:8124/v1/chat/completions", "aitherzeal-35b-dgx"),
-    ("http://100.64.0.2:8126/v1/chat/completions", "aitherzeal-35b"),
+    ("http://127.0.0.1:10000/v1/chat/completions", "aitherzeal-35b-local"),
 )
 
 DEFAULT_CONFIG: Dict[str, Any] = {
@@ -204,11 +202,29 @@ def resolve_vision_endpoints(cfg: Optional[Dict[str, Any]] = None) -> List[Tuple
     if awv.get("endpoint"):
         _add(awv["endpoint"], awv.get("model") or env_model or "aitherzeal-35b-dgx")
 
-    # 4. Ordered defaults (local :10000 if vision-capable, then mesh fallback)
+    # 4. Ordered defaults (local :10000 if vision-capable, then user-configured mesh fallbacks)
     for url, model in DEFAULT_VISION_CANDIDATES:
         if "127.0.0.1:10000" in url and not local_vis:
             continue
         _add(url, model)
+
+    for raw_fb in (os.environ.get("AWVISION_FALLBACK_URLS") or "").split(","):
+        if raw_fb.strip():
+            _add(raw_fb.strip(), env_model or "aitherzeal-35b")
+
+    mesh_cfg = Path.home() / ".aither" / "mesh.json"
+    if mesh_cfg.is_file():
+        try:
+            doc = json.loads(mesh_cfg.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(doc, dict):
+                for raw_ep in doc.get("vision_endpoints") or []:
+                    if isinstance(raw_ep, str) and raw_ep.strip():
+                        _add(raw_ep.strip(), env_model or "aitherzeal-35b")
+                for peer in doc.get("peers") or []:
+                    if isinstance(peer, dict) and str(peer.get("role") or "").lower() == "vision" and peer.get("url"):
+                        _add(str(peer["url"]), str(peer.get("model") or env_model or "aitherzeal-35b"))
+        except Exception:
+            pass
     return out
 
 

@@ -138,7 +138,7 @@ function resolveAuthUserLabel(rawAuth) {
   }
   if (!auth || typeof auth !== "object") return "";
   const profiles = auth.profiles && typeof auth.profiles === "object" ? auth.profiles : {};
-  const order = [auth.active_profile, "api.aitherium.com", "idp.aitherium.com", "portal", "cloud", ...Object.keys(profiles)]
+  const order = [auth.active_profile, "portal", "cloud", "api.aitherium.com", "idp.aitherium.com", ...Object.keys(profiles)]
     .filter((k, idx, arr) => typeof k === "string" && k && k !== "local" && arr.indexOf(k) === idx);
   for (const name of order) {
     const u = profiles[name] && profiles[name].user;

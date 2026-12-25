@@ -145,12 +145,13 @@ def test_mission_control_serves_local_skills_and_settings_routes(tmp_path: Path,
             assert r.status == 200, f"{route} returned {r.status}"
             assert f'data-awnix-native-hub="{hub}"' in body
 
-        conn.request("GET", "/api/skills/state")
+        auth_hdrs = {"Authorization": f"Bearer {mc.SESSION_TOKEN}"}
+        conn.request("GET", "/api/skills/state", headers=auth_hdrs)
         rs = conn.getresponse()
         sk = json.loads(rs.read().decode("utf-8"))
         assert rs.status == 200 and sk["ok"] is True and "demo-skill" in sk["skills"]
 
-        conn.request("GET", "/api/settings/state")
+        conn.request("GET", "/api/settings/state", headers=auth_hdrs)
         rt = conn.getresponse()
         st = json.loads(rt.read().decode("utf-8"))
         assert rt.status == 200 and st["ok"] is True and st["settings"].get("theme") == "obsidian"
