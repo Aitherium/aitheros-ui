@@ -3826,7 +3826,8 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
         self._send_json(200, {"ok": True})
 
     def _cors_origin(self) -> str:
-        origin = str(self.headers.get("Origin") or "").strip()
+        headers = getattr(self, "headers", None)
+        origin = str((headers.get("Origin") if headers else "") or "").strip()
         if origin and re.match(
             r"^(?:https?://(?:127\.0\.0\.1|localhost)(?::\d+)?|(?:chrome|moz|edge)-extension://[^/\s]+)$",
             origin,
