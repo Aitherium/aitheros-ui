@@ -194,3 +194,14 @@ def test_wireplumber_and_phase_rule_generation_and_revert(tmp_path: Path) -> Non
     rev = af.revert_fix(wp_rule_path=wp_rule, pw_rule_path=pw_rule)
     assert rev["ok"] is True
     assert not wp_rule.exists() and not pw_rule.exists()
+
+
+def test_probe_mic_signal_discards_acp_startup_pop(monkeypatch) -> None:
+    # First 300ms = identical loud L+R wake pop (+29000); steady-state after 300ms = inverted stereo!
+    pop_bytes = _make_stereo_sine(freq=100.0, frames=14400, rate=48000, invert_right=False, amp_l=0.9, amp_r=0.9)
+    steady_inv = _make_stereo_sine(freq=440.0, frames=24000, rate=48000, invert_right=True, amp_l=0.1, amp_r=0.1)
+    monkeypatch.setattr(af, "capture_pcm_bytes", lambda *a, **kw: (pop_bytes + steady_inv, None))
+    res = af.probe_mic_signal("acp-test", duration_s=0.5, skip_warmup_s=0.30)
+    assert res["ok"] is True
+    assert res["phase_inverted"] is True
+    assert res["corr"] < -0.90

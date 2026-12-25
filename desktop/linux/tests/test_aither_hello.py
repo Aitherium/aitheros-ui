@@ -225,6 +225,8 @@ def test_hearth_ui_and_fleet_checkin_wiring() -> None:
     assert "aither-hellod" in shell_txt
     assert "vu-bar" in shell_txt
     assert 'stack.add_named(p_hello, "hello")' in shell_txt
+    assert "Enable PAM Login (Lock" in shell_txt
+    assert "run `aither-hello pam enable`" not in shell_txt
 
     fc_mod = _load_script_module("awnix_fleet_checkin_hello_mod", LINUX_DIR / "awnix-fleet-checkin")
     for required_bin in ("aither-hello", "aither-hellod", "awnix-mic-fix", "awnix_audio_fix.py", "awnix_hello_core.py"):
