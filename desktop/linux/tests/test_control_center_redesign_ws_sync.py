@@ -134,9 +134,10 @@ def test_mission_control_win_controls_and_broken_pipe_guard():
 
 def test_mission_control_workspace_sync_honest_states(tmp_path: Path):
     mc = _load("mc_ws_test", "awnix-mission-control-server")
-    st_local = mc._mc_workspace_state(home=tmp_path)
-    assert st_local["status"] == "local-only"
-    assert st_local["active_workspace"]["slug"] == "local"
+    st_unauth = mc._mc_workspace_state(home=tmp_path)
+    assert st_unauth["status"] == "unauthenticated"
+    assert st_unauth["active_workspace"]["slug"] == "local"
+    assert st_unauth["authenticated"] is False
 
     code, res = mc._mc_workspace_select({"workspace_id": "tnt_acme", "slug": "acme", "label": "Acme"}, home=tmp_path)
     assert code == 200
@@ -147,13 +148,25 @@ def test_mission_control_workspace_sync_honest_states(tmp_path: Path):
     assert res["status"] == "unauthenticated"
 
     sync_res = mc._mc_workspace_sync_now(home=tmp_path)
-    assert sync_res["status"] == "unauthenticated" and sync_res["synced"] is False
+    assert sync_res["status"] == "unauthenticated"
+    assert sync_res["authenticated"] is False
+    assert sync_res["error"] is None
+
+    # With auth token present and standalone local selected, state reports local-only
+    auth_dir = tmp_path / ".aither"
+    auth_dir.mkdir(parents=True, exist_ok=True)
+    (auth_dir / "auth.json").write_text(json.dumps({"access_token": "tok_test", "email": "dev@example.com"}), encoding="utf-8")
+    code_loc, res_loc = mc._mc_workspace_select({"workspace_id": "local"}, home=tmp_path)
+    assert code_loc == 200
+    assert res_loc["status"] == "local-only"
+    assert res_loc["active_workspace"]["slug"] == "local"
 
 
 def test_control_center_workspace_sync_bidirectional(tmp_path: Path):
     cc = _load("cc_ws_test", "awnix-control-center")
     st0 = cc.get_workspace_sync_state(home=tmp_path)
-    assert st0["status"] == "local-only"
+    assert st0["status"] == "unauthenticated"
+    assert st0["authenticated"] is False
 
     st1 = cc.switch_workspace("tnt_acme", home=tmp_path, label="Acme", slug="acme")
     assert st1["status"] == "unauthenticated"
@@ -161,8 +174,10 @@ def test_control_center_workspace_sync_bidirectional(tmp_path: Path):
     assert json.loads((tmp_path / ".config" / "awnix" / "workspace.json").read_text(encoding="utf-8"))["slug"] == "acme"
 
     st2 = cc.sync_workspace_now(home=tmp_path)
-    assert st2["status"] == "unauthenticated" and st2.get("error")
+    assert st2["status"] == "unauthenticated"
+    assert st2["error"] is None
 
+    (tmp_path / ".aither" / "auth.json").write_text(json.dumps({"access_token": "tok_test", "email": "dev@example.com"}), encoding="utf-8")
     st3 = cc.switch_workspace("local", home=tmp_path)
     assert st3["status"] == "local-only"
     assert json.loads((tmp_path / ".aither" / "workspace.json").read_text(encoding="utf-8"))["standalone"] is True

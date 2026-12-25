@@ -3288,17 +3288,18 @@ def get_workspace_sync_state(home: Optional[Path] = None) -> Dict[str, Any]:
                 "label": str(item.get("name") or item.get("brand") or item.get("label") or islug),
                 "portal_url": str(item.get("portal_url") or f"https://{islug}.aitherium.com"),
             })
-    status = "local-only" if is_local else ("online" if authed else "unauthenticated")
-    last_sync = str(raw_ws_a.get("last_synced_at") or raw_ws_b.get("last_synced_at") or raw_ws_a.get("updated_at") or "")
+    status = "unauthenticated" if not authed else ("local-only" if is_local else "local-only")
+    last_sync = str(raw_ws_a.get("last_synced_at") or raw_ws_b.get("last_synced_at") or raw_ws_a.get("updated_at") or "") or None
     return {
         "status": status,
         "authenticated": authed,
-        "active_workspace": {"id": active_id, "slug": slug, "label": active_label, "portal_url": active_portal},
+        "user_label": str(auth_doc.get("email") or ""),
+        "active_workspace": {"id": active_id, "slug": slug, "name": active_label, "brand": active_label, "label": active_label, "standalone": is_local, "portal_url": active_portal},
         "workspaces": workspaces,
         "portal_url": active_portal or "https://app.aitherium.com",
         "last_synced_at": last_sync,
-        "pending_changes": 0,
-        "error": "",
+        "pending_changes": False,
+        "error": None,
     }
 
 
@@ -3356,10 +3357,7 @@ def sync_workspace_now(home: Optional[Path] = None, timeout: float = 4.0) -> Dic
     """Reconcile active workspace via awnix_workspace_sync (or honest offline fallback)."""
     if _ws_sync is not None:
         return _ws_sync.sync_workspace_now(home=home, timeout=timeout)
-    st = get_workspace_sync_state(home=home)
-    if st.get("status") == "unauthenticated":
-        return {**st, "error": "Sign in to app.aitherium.com to sync workspaces"}
-    return st
+    return get_workspace_sync_state(home=home)
 
 
 def load_active_workspace_summary(home: Optional[Path] = None) -> Dict[str, Any]:

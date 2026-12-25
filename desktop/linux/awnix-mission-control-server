@@ -361,21 +361,26 @@ def _mc_workspace_state(home: Optional[Path] = None) -> Dict[str, Any]:
                     "label": str(item.get("name") or item.get("brand") or item.get("label") or islug),
                     "portal_url": str(item.get("portal_url") or ""),
                 })
-    status = "local-only" if is_local else ("online" if has_tok else "unauthenticated")
+    status = "unauthenticated" if not has_tok else ("local-only" if is_local else "local-only")
     return {
         "ok": True,
         "status": status,
+        "authenticated": has_tok,
+        "user_label": str(auth_doc.get("email") or ""),
         "active_workspace": {
             "id": "local" if is_local else str(ws.get("tenant_id") or ws.get("id") or slug),
             "slug": "local" if is_local else slug,
+            "name": "On This PC" if is_local else str(ws.get("name") or ws.get("brand") or slug),
+            "brand": "On This PC" if is_local else str(ws.get("brand") or ws.get("name") or slug),
             "label": "On This PC" if is_local else str(ws.get("brand") or ws.get("name") or slug),
+            "standalone": is_local,
             "portal_url": "" if is_local else str(ws.get("portal_url") or "https://app.aitherium.com"),
         },
         "workspaces": workspaces,
         "portal_url": "" if is_local else str(ws.get("portal_url") or "https://app.aitherium.com"),
-        "last_synced_at": str(raw_ws_doc.get("last_synced_at") or raw_ws_doc.get("updated_at") or ""),
-        "pending_changes": 0,
-        "error": "",
+        "last_synced_at": str(raw_ws_doc.get("last_synced_at") or raw_ws_doc.get("updated_at") or "") or None,
+        "pending_changes": False,
+        "error": None,
     }
 
 
@@ -387,7 +392,7 @@ def _mc_workspace_select(data: Dict[str, Any], home: Optional[Path] = None) -> T
     slug = str(data.get("slug") or "").strip().lower() or None
     if _ws_sync is not None:
         res = _ws_sync.set_active_workspace(ws_id, home=home, label=label, slug=slug)
-        return 200 if res.get("ok", True) else 400, res
+        return 200 if res.get("status") != "error" else 400, res
     h = (home or Path.home()).expanduser()
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     if ws_id.lower() in ("local", "on-this-pc"):
@@ -420,11 +425,9 @@ def _mc_workspace_sync_now(home: Optional[Path] = None) -> Dict[str, Any]:
     if _ws_sync is not None:
         return _ws_sync.sync_workspace_now(home=home, timeout=4.0)
     st = _mc_workspace_state(home=home)
-    if st.get("status") == "local-only":
-        return {**st, "synced": False, "error": ""}
     if st.get("status") == "unauthenticated":
-        return {**st, "synced": False, "error": "Not signed in to app.aitherium.com"}
-    return {**st, "status": "local-only", "synced": False, "error": "awnix_workspace_sync module unavailable"}
+        return {**st, "error": None}
+    return {**st, "status": "local-only", "error": None}
 
 try:
     from voice_room import a2a_mesh as _a2a_mesh  # type: ignore[import-not-found]
