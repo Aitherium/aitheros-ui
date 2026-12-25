@@ -3200,7 +3200,7 @@ function browserMenu() {
       click: (item) => { shieldAction("pause-site", item.checked, id); } },
     { label: "Remove tracking from links (utm_*, fbclid, gclid…)", type: "checkbox", checked: ab.stripParams(),
       click: (item) => { ab.setStripParams(item.checked); } },
-    { label: "Tell sites not to sell or share my data (GPC)", type: "checkbox", checked: ab.gpc(),
+    { label: "Tell sites not to sell or share my data (GPC — may trigger WAF checks)", type: "checkbox", checked: ab.gpc(),
       click: (item) => { ab.setGpc(item.checked); } },
     { label: `Update the block lists (${ab.hostCount().toLocaleString()} hosts, ${ab.stats().rules.toLocaleString()} rules, ${ab.stats().cosmetic.toLocaleString()} hidden boxes)`,
       click: () => { void ab.refresh({ force: true }).then(() => pushState()); } },
