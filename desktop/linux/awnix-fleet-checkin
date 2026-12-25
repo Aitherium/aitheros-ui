@@ -3495,6 +3495,127 @@ def sync_antigravity_mcp_config(home: Path, *, dry_run: bool = False) -> Tuple[b
     return changed, cfg_path
 
 
+def ensure_antigravity_remote_daemon(
+    home: Path,
+    *,
+    dry_run: bool = False,
+    manage_services: bool = True,
+    run_cmd: Callable[..., Tuple[int, str, str]] = _default_run_cmd,
+    systemd_env: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Keep antigravity-cli-daemon.service healthy when `agy` is installed, and disable crash-looping units when `agy` is absent."""
+    unit_name = "antigravity-cli-daemon.service"
+    unit_path = home / ".config" / "systemd" / "user" / unit_name
+    has_agy = (home / ".local" / "bin" / "agy").is_file() or bool(shutil.which("agy"))
+    has_unit = unit_path.is_file()
+
+    if not has_unit and not has_agy:
+        return {"status": "not_installed", "changed": False}
+
+    if has_unit and not has_agy:
+        if not manage_services or not shutil.which("systemctl"):
+            return {"status": "missing_binary_unmanaged", "changed": False}
+        _, out_act, _ = run_cmd(["systemctl", "--user", "is-active", unit_name], timeout=10, env=systemd_env)
+        _, out_en, _ = run_cmd(["systemctl", "--user", "is-enabled", unit_name], timeout=10, env=systemd_env)
+        act = (out_act or "").strip().lower()
+        en = (out_en or "").strip().lower()
+        if act in ("active", "activating", "reloading", "failed") or en in ("enabled", "enabled-runtime"):
+            if dry_run:
+                return {"status": "would_disable_missing_binary", "changed": True, "prev_state": act, "prev_enabled": en}
+            rc, out_d, err_d = run_cmd(["systemctl", "--user", "disable", "--now", unit_name], timeout=20, env=systemd_env)
+            run_cmd(["systemctl", "--user", "reset-failed", unit_name], timeout=10, env=systemd_env)
+            return {
+                "status": "disabled_missing_binary" if rc == 0 else "disable_failed",
+                "changed": rc == 0,
+                "rc": rc,
+                "detail": (err_d or out_d).strip()[:200],
+            }
+        return {"status": "already_disabled_missing_binary", "changed": False}
+
+    if has_agy and has_unit and (home / ".gemini" / "antigravity").is_dir():
+        if not manage_services or not shutil.which("systemctl"):
+            return {"status": "unmanaged", "changed": False}
+        _, out_act, _ = run_cmd(["systemctl", "--user", "is-active", unit_name], timeout=10, env=systemd_env)
+        act = (out_act or "").strip().lower()
+        if act == "active":
+            return {"status": "active", "changed": False}
+        if act in ("failed", "activating"):
+            if dry_run:
+                return {"status": f"would_restart_{act}", "changed": True, "prev_state": act}
+            rc, out_r, err_r = run_cmd(["systemctl", "--user", "restart", unit_name], timeout=25, env=systemd_env)
+            return {
+                "status": "restarted" if rc == 0 else "restart_failed",
+                "prev_state": act,
+                "changed": rc == 0,
+                "rc": rc,
+                "detail": (err_r or out_r).strip()[:200],
+            }
+        return {"status": act or "inactive", "changed": False}
+
+    return {"status": "no_unit", "changed": False}
+
+
+def ensure_disk_headroom(
+    *,
+    dry_run: bool = False,
+    run_cmd: Callable[..., Tuple[int, str, str]] = _default_run_cmd,
+    warn_pct: float = 85.0,
+    crit_pct: float = 90.0,
+    mount_override: Optional[str] = None,
+    statvfs_fn: Optional[Callable[[str], Any]] = None,
+) -> Dict[str, Any]:
+    """Prune stale (>24h) unused Podman images when the writable root/var filesystem crosses warn_pct."""
+    if mount_override:
+        target = str(mount_override)
+    else:
+        target = "/"
+        try:
+            if os.path.isdir("/var") and os.stat("/var").st_dev != os.stat("/").st_dev:
+                target = "/var"
+        except OSError:
+            target = "/"
+
+    _statvfs = statvfs_fn or os.statvfs
+
+    def _used_pct(path: str) -> float:
+        st = _statvfs(path)
+        total = int(getattr(st, "f_blocks", 0) or 0)
+        avail = int(getattr(st, "f_bavail", 0) or 0)
+        if total <= 0:
+            return 0.0
+        return round(((total - avail) / total) * 100.0, 1)
+
+    try:
+        before_pct = _used_pct(target)
+    except OSError as exc:
+        return {"status": "statvfs_error", "mount": target, "pruned": False, "detail": str(exc)[:160]}
+
+    if before_pct < warn_pct:
+        return {"status": "ok", "mount": target, "used_pct": before_pct, "pruned": False}
+
+    if not shutil.which("podman"):
+        return {"status": "high_no_podman", "mount": target, "used_pct": before_pct, "pruned": False}
+
+    if dry_run:
+        return {"status": "would_prune", "mount": target, "used_pct": before_pct, "pruned": False}
+
+    rc, out_p, err_p = run_cmd(["podman", "image", "prune", "-af", "--filter", "until=24h"], timeout=120)
+    try:
+        after_pct = _used_pct(target)
+    except OSError:
+        after_pct = before_pct
+    status = "degraded_after_prune" if after_pct >= crit_pct else "pruned"
+    return {
+        "status": status,
+        "mount": target,
+        "before_pct": before_pct,
+        "after_pct": after_pct,
+        "pruned": rc == 0,
+        "rc": rc,
+        "detail": (err_p or out_p).strip()[:200],
+    }
+
+
 GLOBAL_NO_ROOT_GUARD_PREFIXES: Tuple[str, ...] = (
     "aither-",
     "aitheros-",
@@ -4805,6 +4926,21 @@ def run_checkin(
         if agy_changed:
             changed_files.append("antigravity/mcp_config.json")
 
+    agy_daemon_health = ensure_antigravity_remote_daemon(
+        h,
+        dry_run=dry_run,
+        manage_services=bool(cfg.get("manage_services", True)),
+        run_cmd=run_cmd,
+        systemd_env=_systemd_env() if cfg.get("manage_services", True) else None,
+    )
+    if agy_daemon_health.get("changed"):
+        reloaded_units.append(f"antigravity-cli-daemon.service({agy_daemon_health.get('status')})")
+
+    if is_live_home and run_cmd is _default_run_cmd:
+        disk_headroom = ensure_disk_headroom(dry_run=dry_run, run_cmd=run_cmd)
+    else:
+        disk_headroom = {"status": "skipped_non_live", "pruned": False}
+
     awzeal_cfg = cfg.get("awzeal_cfg") if isinstance(cfg.get("awzeal_cfg"), dict) else {}
     loras_spec = awzeal_cfg.get("loras") if isinstance(awzeal_cfg.get("loras"), list) else None
     cfg_model_file = str(awzeal_cfg.get("model_file") or "").strip() or None
@@ -4917,6 +5053,8 @@ def run_checkin(
         "hello_audio_bootstrap": hello_audio_bootstrap,
         "awsettings_pull": awsettings_pull,
         "global_no_root_guard": global_no_root_guard,
+        "antigravity_daemon": agy_daemon_health,
+        "disk_headroom": disk_headroom,
     }
 
     hb_url = str(cfg.get("heartbeat_url") or "").strip()
