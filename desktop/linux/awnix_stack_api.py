@@ -32,9 +32,9 @@ for _wm_dir in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin")
     if _wm_dir.is_dir() and _wm_s not in sys.path:
         sys.path.insert(0, _wm_s)
 try:
-    import awnix_wm as _awnix_wm
+    import awnix_wm as _awnix_wm  # type: ignore
 except Exception:
-    _awnix_wm = None
+    _awnix_wm = None  # type: ignore
 
 AWDESK_URL = (os.environ.get("AWDESK_BRIDGE_URL") or f"http://127.0.0.1:{os.environ.get('AWDESK_BRIDGE_PORT', '47931')}").rstrip("/")
 HARNESS_URL = (os.environ.get("AITHER_HARNESS_URL") or "http://127.0.0.1:8362").rstrip("/")
@@ -186,6 +186,21 @@ def _is_awcopilot_client(client: Dict[str, Any]) -> bool:
     return cls.startswith("chrome-") and ("__copilot_sidepanel.html" in cls or "__sidepanel.html" in cls)
 
 
+def _is_detached_desk_panel_client(client: Dict[str, Any]) -> bool:
+    """Match AitherBrowser's detached right assistant/awcopilot panel (`layout.detach-pane` panel)."""
+    cls = str(client.get("class") or "").lower()
+    if cls != "desk":
+        return False
+    title = str(client.get("title") or "").strip().lower()
+    init_title = str(client.get("initialTitle") or "").strip().lower()
+    return any(
+        t == "assistant panel — aither"
+        or t.startswith("assistant panel —")
+        or t == "awcopilot — aither"
+        for t in (title, init_title)
+    )
+
+
 def _is_aitherbrowser_client(client: Dict[str, Any]) -> bool:
     cls = str(client.get("class") or "").lower()
     if cls != "desk":
@@ -195,98 +210,208 @@ def _is_aitherbrowser_client(client: Dict[str, Any]) -> bool:
     return title.endswith("— AitherBrowser") or init_title in ("AitherBrowser", "Aither Browser")
 
 
-def apply_right_rail_mode_live(mode: str, *, run_cli: Optional[Callable[..., Tuple[int, str, str]]] = None) -> List[str]:
-    """Apply right_mode ('desk' | 'edge' | 'float') directly via Hyprland even if awnix-shell-mode is stopped."""
-    m = str(mode or "").strip().lower()
-    if m not in VALID_RAIL_MODES:
-        return []
+def _read_hypr_clients(run_cli: Optional[Callable[..., Tuple[int, str, str]]] = None) -> List[Dict[str, Any]]:
+    if run_cli is None and _awnix_wm is not None:
+        return _awnix_wm.list_clients()
     runner = run_cli if run_cli is not None else _run_cli
     rc, out, _ = runner(["hyprctl", "clients", "-j"], timeout=1.5)
     if rc != 0 or not out:
         return []
     try:
-        clients = json.loads(out)
+        raw = json.loads(out)
     except Exception:
         return []
-    if not isinstance(clients, list):
-        return []
-    copilots = [c for c in clients if isinstance(c, dict) and _is_awcopilot_client(c) and c.get("address")]
-    if not copilots:
-        return []
+    return [c for c in raw if isinstance(c, dict)] if isinstance(raw, list) else []
 
-    cmds: List[str] = []
-    if m == "desk":
-        ws_ids = set()
-        for cp in copilots:
-            addr = str(cp["address"])
-            if cp.get("pinned"):
-                cmds.append(f"pin address:{addr}")
-            if cp.get("floating"):
-                cmds.append(f"settiled address:{addr}")
-            ws = (cp.get("workspace") or {}).get("id")
-            if isinstance(ws, int) and ws > 0:
-                ws_ids.add(ws)
-        for c in clients:
-            if not isinstance(c, dict) or not _is_aitherbrowser_client(c) or not c.get("address"):
-                continue
-            ws = (c.get("workspace") or {}).get("id")
-            if ws in ws_ids and c.get("floating"):
-                cmds.append(f"settiled address:{c['address']}")
-    elif m == "edge":
-        mx, my, mw, mh, top_h = 0, 0, 1920, 1200, 36
+
+def _read_active_monitor_rect(run_cli: Optional[Callable[..., Tuple[int, str, str]]] = None) -> Tuple[int, int, int, int, int]:
+    mx, my, mw, mh, top_h = 0, 0, 1920, 1200, 36
+    mons: Any = None
+    if run_cli is None and _awnix_wm is not None:
+        mons = _awnix_wm.hypr_json(["monitors"])
+    else:
+        runner = run_cli if run_cli is not None else _run_cli
         mrc, mout, _ = runner(["hyprctl", "monitors", "-j"], timeout=1.5)
         if mrc == 0 and mout:
             try:
                 mons = json.loads(mout)
-                if isinstance(mons, list) and mons:
-                    mon = mons[0]
-                    scale = float(mon.get("scale") or 1.0) or 1.0
-                    mx = int(mon.get("x") or 0)
-                    my = int(mon.get("y") or 0)
-                    mw = int(round(int(mon.get("width") or 1920) / scale))
-                    mh = int(round(int(mon.get("height") or 1200) / scale))
-                    res = mon.get("reserved") or []
-                    if isinstance(res, list) and len(res) >= 2:
-                        top_h = max(0, int(res[1]))
             except Exception:
-                pass
-        rw = max(360, min(440, mw // 4))
-        rh = max(480, mh - top_h - 12)
-        rx = mx + max(0, mw - rw)
-        ry = my + top_h
-        for cp in copilots:
-            addr = str(cp["address"])
-            if not cp.get("floating"):
-                cmds.append(f"setfloating address:{addr}")
-            cmds.append(f"resizewindowpixel exact {rw} {rh},address:{addr}")
-            cmds.append(f"movewindowpixel exact {rx} {ry},address:{addr}")
-            if not cp.get("pinned"):
-                cmds.append(f"pin address:{addr}")
-    else:  # float
-        for cp in copilots:
-            addr = str(cp["address"])
-            if cp.get("pinned"):
-                cmds.append(f"pin address:{addr}")
-            if not cp.get("floating"):
-                cmds.append(f"setfloating address:{addr}")
+                mons = None
+    if isinstance(mons, list) and mons:
+        try:
+            mon = next((item for item in mons if isinstance(item, dict) and item.get("focused")), mons[0])
+            scale = float(mon.get("scale") or 1.0) or 1.0
+            mx = int(mon.get("x") or 0)
+            my = int(mon.get("y") or 0)
+            mw = int(round(int(mon.get("width") or 1920) / scale))
+            mh = int(round(int(mon.get("height") or 1200) / scale))
+            res = mon.get("reserved") or []
+            if isinstance(res, list) and len(res) >= 2:
+                top_h = max(0, int(res[1]))
+        except Exception:
+            pass
+    return mx, my, mw, mh, top_h
 
-    for cmd in cmds:
-        parts = cmd.split(" ", 1)
+
+def reconcile_right_mode_live(
+    cfg: Dict[str, Any],
+    *,
+    run_cli: Optional[Callable[..., Tuple[int, str, str]]] = None,
+    now_ts: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Reconcile stale persisted right_mode when the detached AitherBrowser panel was manually closed/re-docked."""
+    out = dict(cfg)
+    if out.get("right_mode") not in ("edge", "float"):
+        return out
+    now = time.time() if now_ts is None else float(now_ts)
+    updated_at = float(out.get("updated_at") or 0.0)
+    if updated_at > 0 and (now - updated_at) < 2.0:
+        return out
+    clients = _read_hypr_clients(run_cli)
+    if not clients:
+        return out
+    has_standalone = any(_is_awcopilot_client(c) and c.get("address") for c in clients)
+    has_detached = any(_is_detached_desk_panel_client(c) and c.get("address") for c in clients)
+    has_browser = any(_is_aitherbrowser_client(c) and c.get("address") for c in clients)
+    if has_browser and not has_standalone and not has_detached:
+        out["right_mode"] = "desk"
+    return out
+
+
+def apply_right_rail_mode_live(
+    mode: str,
+    *,
+    run_cli: Optional[Callable[..., Tuple[int, str, str]]] = None,
+    http_json: Optional[Callable[..., Tuple[bool, Any]]] = None,
+    sleep_fn: Optional[Callable[[float], None]] = None,
+) -> List[str]:
+    """Apply right_mode ('desk' | 'edge' | 'float') directly via awdesk pane detach/attach + awnix_wm/Hyprland."""
+    m = str(mode or "").strip().lower()
+    if m not in VALID_RAIL_MODES:
+        return []
+    http_fn = http_json if http_json is not None else _http_json
+    sleeper = sleep_fn if sleep_fn is not None else time.sleep
+    clients = _read_hypr_clients(run_cli)
+    if not clients:
+        return []
+    standalone = [c for c in clients if _is_awcopilot_client(c) and c.get("address")]
+    detached_panels = [c for c in clients if _is_detached_desk_panel_client(c) and c.get("address")]
+    browsers = [c for c in clients if _is_aitherbrowser_client(c) and c.get("address")]
+
+    actions: List[str] = []
+    cmds: List[str] = []
+
+    if m == "desk":
+        if standalone:
+            ws_ids = set()
+            for cp in standalone:
+                addr = str(cp["address"])
+                if cp.get("pinned"):
+                    cmds.append(f"pin address:{addr}")
+                if cp.get("floating"):
+                    cmds.append(f"settiled address:{addr}")
+                ws = (cp.get("workspace") or {}).get("id")
+                if isinstance(ws, int) and ws > 0:
+                    ws_ids.add(ws)
+            for c in browsers:
+                ws = (c.get("workspace") or {}).get("id")
+                if ws in ws_ids and c.get("floating"):
+                    cmds.append(f"settiled address:{c['address']}")
+        if detached_panels or (not standalone and browsers):
+            ok, _ = http_fn(
+                "POST",
+                f"{AWDESK_URL}/commands/run",
+                {"id": "layout.attach-pane", "arg": "panel"},
+                timeout=1.5,
+            )
+            if ok:
+                actions.append("awdesk:layout.attach-pane:panel")
+    else:
+        targets = list(standalone) + list(detached_panels)
+        freshly_detached = False
+        if not targets and browsers:
+            ok, _ = http_fn(
+                "POST",
+                f"{AWDESK_URL}/commands/run",
+                {"id": "layout.detach-pane", "arg": "panel"},
+                timeout=1.5,
+            )
+            if ok:
+                actions.append("awdesk:layout.detach-pane:panel")
+                for _ in range(16):
+                    sleeper(0.06)
+                    polled = _read_hypr_clients(run_cli)
+                    found = [c for c in polled if _is_detached_desk_panel_client(c) and c.get("address")]
+                    if found:
+                        targets = found
+                        freshly_detached = True
+                        break
+        if not targets:
+            return actions
+
+        if m == "edge":
+            mx, my, mw, mh, top_h = _read_active_monitor_rect(run_cli)
+            rw = max(360, min(440, mw // 4))
+            rh = max(480, mh - top_h - 12)
+            rx = mx + max(0, mw - rw)
+            ry = my + top_h
+            for cp in targets:
+                addr = str(cp["address"])
+                if not cp.get("floating"):
+                    cmds.append(f"setfloating address:{addr}")
+                cmds.append(f"resizewindowpixel exact {rw} {rh},address:{addr}")
+                cmds.append(f"movewindowpixel exact {rx} {ry},address:{addr}")
+                if not cp.get("pinned"):
+                    cmds.append(f"pin address:{addr}")
+                if freshly_detached or _is_detached_desk_panel_client(cp):
+                    cmds.append(f"focuswindow address:{addr}")
+        else:  # float
+            mon_rect: Optional[Tuple[int, int, int, int, int]] = None
+            for cp in targets:
+                addr = str(cp["address"])
+                was_pinned = bool(cp.get("pinned"))
+                was_floating = bool(cp.get("floating"))
+                if was_pinned:
+                    cmds.append(f"pin address:{addr}")
+                if not was_floating:
+                    cmds.append(f"setfloating address:{addr}")
+                if freshly_detached or _is_detached_desk_panel_client(cp):
+                    sz = cp.get("size") or [0, 0]
+                    cw = int(sz[0] or 0) if len(sz) >= 1 else 0
+                    ch = int(sz[1] or 0) if len(sz) >= 2 else 0
+                    if freshly_detached or was_pinned or not was_floating or cw < 340 or ch < 440:
+                        if mon_rect is None:
+                            mon_rect = _read_active_monitor_rect(run_cli)
+                        mx, my, mw, mh, top_h = mon_rect
+                        fw = max(400, min(460, mw // 4))
+                        fh = max(560, min(860, int((mh - top_h) * 0.76)))
+                        fx = mx + max(24, mw - fw - 56)
+                        fy = my + top_h + max(24, (mh - top_h - fh) // 2)
+                        cmds.append(f"resizewindowpixel exact {fw} {fh},address:{addr}")
+                        cmds.append(f"movewindowpixel exact {fx} {fy},address:{addr}")
+                    cmds.append(f"focuswindow address:{addr}")
+
+    if cmds:
         if run_cli is None and _awnix_wm is not None:
-            _awnix_wm.hypr_dispatch(parts[0], parts[1] if len(parts) > 1 else "")
+            _awnix_wm.hypr_batch([f"dispatch {cmd}" for cmd in cmds])
         else:
-            runner(["hyprctl", "dispatch", *parts], timeout=1.2)
-    return cmds
+            runner = run_cli if run_cli is not None else _run_cli
+            for cmd in cmds:
+                runner(["hyprctl", "dispatch", *cmd.split(" ", 1)], timeout=1.2)
+    return actions + cmds
 
 
-def _signal_shell_rails(cfg: Optional[Dict[str, Any]] = None) -> None:
-    """Apply right_mode directly via Hyprland so Desk/Edge/Float works whether or not awnix-shell-mode is running."""
+def _signal_shell_rails(cfg: Optional[Dict[str, Any]] = None) -> List[str]:
+    """Apply right_mode directly via awdesk + Hyprland so Desk/Edge/Float works whether or not awnix-shell-mode is running."""
     if isinstance(cfg, dict) and cfg.get("right_mode") in VALID_RAIL_MODES:
-        apply_right_rail_mode_live(str(cfg["right_mode"]))
+        return apply_right_rail_mode_live(str(cfg["right_mode"]))
+    return []
 
 
 def set_rails_mode(payload: Dict[str, Any], path: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
     cur = read_rails_config(path=path)
+    if path is None:
+        cur = reconcile_right_mode_live(cur)
     side = str(payload.get("side") or "").strip().lower()
     mode = str(payload.get("mode") or "").strip().lower()
     if side in ("left", "right", "both", "all"):
@@ -311,9 +436,10 @@ def set_rails_mode(payload: Dict[str, Any], path: Optional[Path] = None) -> Tupl
                     return 400, {"ok": False, "error": f"invalid {k} '{v}'"}
     cur["updated_at"] = round(time.time(), 3)
     _atomic_write_json(path if path is not None else RAILS_CFG_PATH, cur)
+    applied: List[str] = []
     if path is None:
-        _signal_shell_rails(cur)
-    return 200, {"ok": True, **cur}
+        applied = _signal_shell_rails(cur)
+    return 200, {"ok": True, **cur, "applied": applied}
 
 
 def read_browser_status(cfg_path: Optional[Path] = None) -> Dict[str, Any]:
@@ -1256,7 +1382,7 @@ def get_stack_summary() -> Dict[str, Any]:
     lease = read_attention_lease()
     settings = get_settings_payload()
     browser = read_browser_status()
-    rails = read_rails_config()
+    rails = reconcile_right_mode_live(read_rails_config())
     zen_mode, zen_dock = _read_zen_state()
     rails_running = _desktop_rails_running()
     stage = (desk_health.get("stage") or {}) if isinstance(desk_health, dict) else {}
@@ -1361,7 +1487,7 @@ def dispatch_get(path: str, query: str = "") -> Optional[Tuple[int, Dict[str, An
     if path == "/api/stack/browser":
         return 200, read_browser_status()
     if path == "/api/stack/rails":
-        return 200, {"ok": True, **read_rails_config(), "running": _desktop_rails_running()}
+        return 200, {"ok": True, **reconcile_right_mode_live(read_rails_config()), "running": _desktop_rails_running()}
     return None
 
 
@@ -1382,6 +1508,8 @@ def dispatch_post(path: str, data: Dict[str, Any]) -> Optional[Tuple[int, Dict[s
         if not cid:
             return 400, {"ok": False, "error": "id required"}
         body: Dict[str, Any] = {"id": cid}
+        if data.get("arg") is not None:
+            body["arg"] = str(data["arg"])
         if isinstance(data.get("args"), dict) and data["args"]:
             body["args"] = data["args"]
         ok, res = _http_json("POST", f"{AWDESK_URL}/commands/run", body, timeout=2.5)

@@ -142,6 +142,28 @@ def test_classify_window_protected_chrome_panel_modal_pinned_and_stage_exempt(tm
     assert pinned_info["stageable"] is False
     assert pinned_info["minimizable"] is False
 
+    # Detached AitherBrowser Assistant panel (`Assistant panel — Aither`):
+    # floating -> utility (manageable/draggable, never stage-swallowed or force-retiled);
+    # pinned (Edge mode) -> hud (untouchable across workspaces).
+    panel_float = wm.classify_window(
+        {"class": "Desk", "title": "Assistant panel — Aither", "initialTitle": "Assistant panel — Aither", "floating": True, "pinned": False, "size": [440, 820]},
+        home=tmp_path,
+    )
+    assert panel_float == {
+        "role": "utility",
+        "manageable": True,
+        "stageable": False,
+        "minimizable": True,
+        "closable": True,
+        "extension_id": None,
+    }
+    panel_edge = wm.classify_window(
+        {"class": "Desk", "title": "Assistant panel — Aither", "initialTitle": "Assistant panel — Aither", "floating": True, "pinned": True, "size": [440, 1156]},
+        home=tmp_path,
+    )
+    assert panel_edge["role"] == "hud"
+    assert panel_edge["stageable"] is False
+
     # Stage-exempt streaming app (manageable/minimizable/closable, just not stageable)
     stream_info = wm.classify_window({"class": "com.moonlight_stream.Moonlight", "title": "awbeam"}, home=tmp_path)
     assert stream_info == {

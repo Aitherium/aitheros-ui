@@ -165,6 +165,112 @@ def test_apply_right_rail_mode_live_dispatches_desk_edge_float():
     assert float_cmds == ["pin address:0xcop"]
 
 
+def test_apply_right_rail_mode_live_detaches_and_reattaches_embedded_aitherbrowser_panel():
+    sa = _load_script("awnix_stack_api.py")
+    browser = {
+        "address": "0xbrw",
+        "class": "Desk",
+        "title": "openAW — AitherBrowser",
+        "initialTitle": "Aither Browser",
+        "workspace": {"id": 2},
+        "floating": False,
+        "pinned": False,
+    }
+    detached_tiny = {
+        "address": "0xpan",
+        "class": "Desk",
+        "title": "Assistant panel — Aither",
+        "initialTitle": "Assistant panel — Aither",
+        "workspace": {"id": 2},
+        "floating": True,
+        "pinned": False,
+        "at": [71, 103],
+        "size": [179, 74],
+    }
+    mons = [{"x": 0, "y": 0, "width": 2560, "height": 1600, "scale": 1.333333, "reserved": [0, 32, 0, 0], "focused": True}]
+
+    # 1. Desk -> Edge: detaches panel via awdesk (`arg: "panel"`), waits for Assistant panel, resizes, snaps right, pins & focuses
+    state = {"detached": False}
+    http_calls = []
+
+    def fake_http(method, url, body=None, timeout=2.0):
+        http_calls.append((method, url, body))
+        if body and body.get("id") == "layout.detach-pane" and body.get("arg") == "panel":
+            state["detached"] = True
+            return True, {"ok": True}
+        if body and body.get("id") == "layout.attach-pane" and body.get("arg") == "panel":
+            state["detached"] = False
+            return True, {"ok": True}
+        return False, {"ok": False}
+
+    def fake_run(cmd, timeout=1.5):
+        if cmd == ["hyprctl", "clients", "-j"]:
+            return 0, json.dumps([browser, detached_tiny] if state["detached"] else [browser]), ""
+        if cmd == ["hyprctl", "monitors", "-j"]:
+            return 0, json.dumps(mons), ""
+        return 0, "ok", ""
+
+    edge_cmds = sa.apply_right_rail_mode_live("edge", run_cli=fake_run, http_json=fake_http, sleep_fn=lambda _: None)
+    assert http_calls[-1][2] == {"id": "layout.detach-pane", "arg": "panel"}
+    assert "awdesk:layout.detach-pane:panel" in edge_cmds
+    assert any(c.startswith("resizewindowpixel exact 440 ") and c.endswith(",address:0xpan") for c in edge_cmds)
+    assert any(c.startswith("movewindowpixel exact 1480 32,address:0xpan") for c in edge_cmds)
+    assert "pin address:0xpan" in edge_cmds
+    assert "focuswindow address:0xpan" in edge_cmds
+
+    # 2. Edge -> Float: unpins Assistant panel and resizes/moves inset off edge so transition is visually clear
+    detached_pinned = {**detached_tiny, "pinned": True, "size": [440, 1156], "at": [1480, 32]}
+
+    def fake_run_pinned(cmd, timeout=1.5):
+        if cmd == ["hyprctl", "clients", "-j"]:
+            return 0, json.dumps([browser, detached_pinned]), ""
+        if cmd == ["hyprctl", "monitors", "-j"]:
+            return 0, json.dumps(mons), ""
+        return 0, "ok", ""
+
+    float_cmds = sa.apply_right_rail_mode_live("float", run_cli=fake_run_pinned, http_json=fake_http, sleep_fn=lambda _: None)
+    assert "pin address:0xpan" in float_cmds
+    assert any(c.startswith("resizewindowpixel exact 460 ") and c.endswith(",address:0xpan") for c in float_cmds)
+    assert any(c.startswith("movewindowpixel exact ") and c.endswith(",address:0xpan") for c in float_cmds)
+    assert "focuswindow address:0xpan" in float_cmds
+
+    # 3. Float -> Desk: calls awdesk layout.attach-pane with arg="panel" to dock cleanly back inside AitherBrowser
+    desk_cmds = sa.apply_right_rail_mode_live("desk", run_cli=fake_run_pinned, http_json=fake_http, sleep_fn=lambda _: None)
+    assert http_calls[-1][2] == {"id": "layout.attach-pane", "arg": "panel"}
+    assert desk_cmds == ["awdesk:layout.attach-pane:panel"]
+
+
+def test_reconcile_right_mode_live_heals_stale_float_when_panel_was_closed():
+    sa = _load_script("awnix_stack_api.py")
+    browser_only = [{
+        "address": "0xbrw",
+        "class": "Desk",
+        "title": "openAW — AitherBrowser",
+        "initialTitle": "Aither Browser",
+    }]
+
+    def fake_run(cmd, timeout=1.5):
+        if cmd == ["hyprctl", "clients", "-j"]:
+            return 0, json.dumps(browser_only), ""
+        return 0, "ok", ""
+
+    # Past grace window (>2s) with no detached Assistant panel -> heals stale float back to desk
+    healed = sa.reconcile_right_mode_live(
+        {"left_mode": "edge", "right_mode": "float", "updated_at": 100.0},
+        run_cli=fake_run,
+        now_ts=110.0,
+    )
+    assert healed["right_mode"] == "desk"
+
+    # Inside grace window (<2s) -> preserves in-flight mode while detach window spawns
+    in_flight = sa.reconcile_right_mode_live(
+        {"left_mode": "edge", "right_mode": "float", "updated_at": 109.5},
+        run_cli=fake_run,
+        now_ts=110.0,
+    )
+    assert in_flight["right_mode"] == "float"
+
+
 def test_shell_mode_desk_attachment_geometry():
     sm = _load_script("awnix-shell-mode")
     desk = {"at": [300, 40], "size": [1000, 900]}
