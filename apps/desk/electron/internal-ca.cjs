@@ -74,16 +74,39 @@ function internalCaOptions(env = process.env, home = os.homedir()) {
  * ONLY the internal CA.
  */
 function isInFleetHost(hostname) {
-  const host = String(hostname || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  let host = String(hostname || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  // Strip IPv6 zone ID (e.g. fe80::1%eth0) and DNS root trailing dot (e.g. localhost.)
+  const pct = host.indexOf("%");
+  if (pct !== -1) host = host.slice(0, pct);
+  host = host.replace(/\.+$/, "");
   if (!host) return false;
-  if (host === "localhost" || host.endsWith(".localhost") || host === "::1") return true;
-  if (/^aitheros-/i.test(host)) return true;
-  if (host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".lan")) return true;
-  // IPv6: only loopback (handled above), link-local (fe80::/10), or ULA (fc00::/7)
+  if (host === "localhost" || host.endsWith(".localhost")) return true;
+  if (
+    host.endsWith(".local")
+    || host.endsWith(".internal")
+    || host.endsWith(".lan")
+    || host.endsWith(".fleet")
+  ) {
+    return true;
+  }
+  // IPv6: loopback (::1, expanded 0:0:0:0:0:0:0:1), IPv4-mapped (::ffff:*), link-local (fe80::/10), ULA (fc00::/7)
   if (host.includes(":")) {
+    if (host === "::1" || /^(?:0{1,4}:){7}0{0,3}1$/.test(host) || /^::0*1$/.test(host)) {
+      return true;
+    }
+    const mappedDot = /^(?:::|(?:0{1,4}:){5})ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/i.exec(host);
+    if (mappedDot) {
+      return isInFleetHost(mappedDot[1]);
+    }
+    const mappedHex = /^(?:::|(?:0{1,4}:){5})ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(host);
+    if (mappedHex) {
+      const hi = parseInt(mappedHex[1], 16);
+      const lo = parseInt(mappedHex[2], 16);
+      return isInFleetHost(`${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`);
+    }
     return /^fe[89ab][0-9a-f]:/i.test(host) || /^f[cd][0-9a-f]{2}:/i.test(host);
   }
-  // Single-label hostnames (no dot, e.g. container/service names on the fleet network)
+  // Single-label hostnames (no dot, e.g. aitheros-pulse, spark on the fleet network)
   if (!host.includes(".")) return true;
   // IPv4: loopback (127.0.0.0/8), RFC 1918 private, RFC 6598 CGNAT / Tailscale (100.64.0.0/10)
   const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);

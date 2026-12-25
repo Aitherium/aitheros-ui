@@ -177,3 +177,79 @@ test("UI-05: fetchReleaseMeta falls back to REST when no gh-viewed desk-v* relea
   assert.equal(res.via, "rest");
   assert.equal(res.release.tag, "desk-v0.1.54");
 });
+
+test("T5-B01: rejects traversal asset names, untrusted hosts, cross-host token leak, and HTTP downgrade redirects", async () => {
+  assert.equal(helper.isSafeAssetName("../../escaped-windows-x64-setup.exe"), false);
+  assert.equal(helper.isSafeAssetName("subdir/AitherOS-windows-x64-setup.exe"), false);
+  assert.equal(helper.isSafeAssetName("subdir\\AitherOS-windows-x64-setup.exe"), false);
+  assert.equal(helper.isSafeAssetName("AitherOS-0.1.55-windows-x64-setup.exe"), true);
+  assert.equal(
+    helper.findInstallerAsset({
+      assets: [{ name: "../../escaped-windows-x64-setup.exe", url: "https://github.com/x" }],
+    }),
+    null,
+  );
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "fnh-sec-"));
+  const dest = path.join(tmp, "setup.exe");
+  try {
+    // Untrusted host refused
+    await assert.rejects(
+      helper.downloadFile("https://evil.example/payload.exe", dest, {
+        fetchImpl: async () => { throw new Error("must not call fetch"); },
+        env: { GITHUB_TOKEN: "ghp_SUPERSECRETTOKEN1234567890" },
+      }),
+      /untrusted download host/,
+    );
+
+    // Cross-host redirect strips Authorization header on objects.githubusercontent.com
+    const seen = [];
+    await helper.downloadFile(
+      "https://github.com/Aitherium/aitheros-ui/releases/download/desk-v0.1.55/AitherOS-0.1.55-windows-x64-setup.exe",
+      dest,
+      {
+        env: { GITHUB_TOKEN: "ghp_SUPERSECRETTOKEN1234567890" },
+        fetchImpl: async (u, init) => {
+          seen.push({ url: u, headers: init.headers, redirect: init.redirect });
+          if (seen.length === 1) {
+            return {
+              ok: false,
+              status: 302,
+              headers: new Headers({ location: "https://objects.githubusercontent.com/github-production-release-asset/blob.exe" }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            url: u,
+            arrayBuffer: async () => Buffer.from("MZ-OK"),
+          };
+        },
+      },
+    );
+    assert.equal(seen.length, 2);
+    assert.equal(seen[0].redirect, "manual");
+    assert.equal(seen[0].headers.Authorization, "Bearer ghp_SUPERSECRETTOKEN1234567890");
+    assert.equal(seen[1].headers.Authorization, undefined, "GITHUB_TOKEN must never be forwarded to objects.githubusercontent.com");
+    assert.equal(fs.readFileSync(dest, "utf8"), "MZ-OK");
+
+    // HTTPS -> HTTP downgrade redirect refused
+    await assert.rejects(
+      helper.downloadFile(
+        "https://github.com/Aitherium/aitheros-ui/releases/download/desk-v0.1.55/AitherOS-0.1.55-windows-x64-setup.exe",
+        dest,
+        {
+          env: {},
+          fetchImpl: async () => ({
+            ok: false,
+            status: 302,
+            headers: new Headers({ location: "http://objects.githubusercontent.com/downgraded.exe" }),
+          }),
+        },
+      ),
+      /non-HTTPS/,
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

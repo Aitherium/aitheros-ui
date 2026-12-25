@@ -670,3 +670,128 @@ test("UI-04: LocalRunner avoids pkexec for read-only preflight probes and Linux 
   const setupDispatch = mainSrc.indexOf('if (process.argv.includes("--setup")) runCommand("setup.open")');
   assert.ok(localStackInit > 0 && setupDispatch > localStackInit, "--setup must dispatch after localStack is initialized");
 });
+
+test("T5-B04: parseWslList strips UTF-16LE BOM/NUL/replacement chars and setup-window uses it", () => {
+  const { parseWslList } = require("./awnix-provision.cjs");
+  const utf16BomAsUtf8 = Buffer.concat([Buffer.from([0xFF, 0xFE]), Buffer.from("awnix\r\nUbuntu\r\n", "utf16le")]).toString("utf8");
+  assert.deepEqual(parseWslList(utf16BomAsUtf8), ["awnix", "Ubuntu"]);
+  assert.deepEqual(parseWslList("\uFEFFawnix\0\r\n  \r\n"), ["awnix"]);
+  const winSrc = fs.readFileSync(path.join(__dirname, "setup-window.cjs"), "utf8");
+  assert.match(winSrc, /parseWslList\(l\.stdout\)/);
+});
+
+test("T5-B05: Provisioner.verify never passes curl -k/--insecure and rejects invalid base URLs", async () => {
+  const curlCalls = [];
+  const runner = {
+    kind: "local",
+    async run(cmd) {
+      if (cmd[0] === "curl") {
+        curlCalls.push(cmd);
+        return { code: 0, stdout: "200", stderr: "" };
+      }
+      if (cmd[0] === "cat" && cmd[1].endsWith("agent.env")) {
+        return { code: 0, stdout: "AITHER_LLM_BASE_URL=https://api.aitherium.com/v1\n", stderr: "" };
+      }
+      if (cmd[0] === "id") return { code: 0, stdout: "1000\n", stderr: "" };
+      if (cmd[0] === "systemctl") return { code: 0, stdout: "active\n", stderr: "" };
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  };
+  const prov = new Provisioner({ runner });
+  const rows = await prov.verify({ user: "alice", sudoMode: "nopasswd" });
+  assert.equal(curlCalls.length, 1);
+  assert.equal(curlCalls[0].some((a) => a === "-k" || a === "-sk" || a === "--insecure"), false);
+  assert.ok(curlCalls[0].includes("--"), "curl must separate options from URL with --");
+  const backendRow = rows.find((r) => r.id === "backend");
+  assert.equal(backendRow.ok, true);
+
+  // Crafted flag-injection URL must be rejected without calling curl
+  const badCalls = [];
+  const badRunner = {
+    kind: "local",
+    async run(cmd) {
+      if (cmd[0] === "curl") badCalls.push(cmd);
+      if (cmd[0] === "cat" && cmd[1].endsWith("agent.env")) {
+        return { code: 0, stdout: "AITHER_LLM_BASE_URL=--config /etc/passwd\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  };
+  const badRows = await new Provisioner({ runner: badRunner }).verify({ user: "alice", sudoMode: "nopasswd" });
+  assert.equal(badCalls.length, 0);
+  assert.equal(badRows.find((r) => r.id === "backend").ok, false);
+});
+
+test("T5-B02: setup-window IPC handlers reject foreign event.sender across all 8 desk:setup-* channels", async () => {
+  const Module = require("node:module");
+  const handles = new Map();
+  const listeners = new Map();
+  let closedCount = 0;
+  let openedAwsh = 0;
+  const ownWebContents = {
+    id: "own-wc",
+    send() {},
+    setWindowOpenHandler() {},
+    on() {},
+  };
+  const foreignWebContents = { id: "foreign-wc" };
+  class FakeBrowserWindow {
+    constructor() {
+      this.webContents = ownWebContents;
+      this._destroyed = false;
+    }
+    isDestroyed() { return this._destroyed; }
+    show() {}
+    focus() {}
+    once() {}
+    on() {}
+    loadFile() { return Promise.resolve(); }
+    close() { closedCount += 1; this._destroyed = true; }
+  }
+  const fakeElectron = {
+    BrowserWindow: FakeBrowserWindow,
+    ipcMain: {
+      handle(ch, fn) { handles.set(ch, fn); },
+      on(ch, fn) { listeners.set(ch, fn); },
+    },
+    shell: { openExternal() {} },
+    app: { getPath: () => os.tmpdir() },
+  };
+  const origLoad = Module._load;
+  const modPath = require.resolve("./setup-window.cjs");
+  delete require.cache[modPath];
+  Module._load = function patchedLoad(request, parent, isMain) {
+    if (request === "electron") return fakeElectron;
+    return origLoad.call(this, request, parent, isMain);
+  };
+  try {
+    const setupWin = require("./setup-window.cjs");
+    setupWin.createSetupWindow({ openAwsh: () => { openedAwsh += 1; } });
+    const handleChannels = [
+      "desk:setup-preflight",
+      "desk:setup-install-engine",
+      "desk:setup-signin",
+      "desk:setup-apply",
+      "desk:setup-restart",
+      "desk:setup-verify",
+    ];
+    for (const ch of handleChannels) {
+      assert.ok(handles.has(ch), `missing handler ${ch}`);
+      const res = await handles.get(ch)({ sender: foreignWebContents });
+      assert.equal(res.ok, false, `${ch} must reject foreign sender`);
+      assert.equal(res.code, "forbidden_sender");
+    }
+    listeners.get("desk:setup-done")({ sender: foreignWebContents });
+    listeners.get("desk:setup-close")({ sender: foreignWebContents });
+    assert.equal(openedAwsh, 0, "foreign sender must not trigger openAwsh");
+    assert.equal(closedCount, 0, "foreign sender must not close setup window");
+
+    // Own webContents IS permitted
+    listeners.get("desk:setup-done")({ sender: ownWebContents });
+    assert.equal(openedAwsh, 1);
+    assert.equal(closedCount, 1);
+  } finally {
+    Module._load = origLoad;
+    delete require.cache[modPath];
+  }
+});

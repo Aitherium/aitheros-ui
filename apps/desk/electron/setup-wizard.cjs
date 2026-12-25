@@ -26,7 +26,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const oidc = require("./desk-oidc.cjs");
-const { Provisioner, ProvisionError, USER_RE } = require("./awnix-provision.cjs");
+const { Provisioner, ProvisionError, USER_RE, parseWslList } = require("./awnix-provision.cjs");
 
 const MAINT_LOCK = path.join(os.homedir(), ".aither", "wsl-maintenance.lock");
 const RENEW_BEFORE_MS = 7 * 24 * 3600 * 1000;
@@ -148,7 +148,7 @@ class SetupWizard extends EventEmitter {
       const cleanOut = String(list.stdout || "").replace(/[\0\uFEFF\uFFFD]/g, "");
       const cleanErr = String(list.stderr || "").replace(/[\0\uFEFF\uFFFD]/g, "");
       const combined = `${cleanErr}\n${cleanOut}`;
-      const distros = cleanOut.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      const distros = parseWslList(list.stdout);
       const noDistrosMsg = /no installed distributions/i.test(combined);
       const wslMissing = !noDistrosMsg && (
         list.code === 127

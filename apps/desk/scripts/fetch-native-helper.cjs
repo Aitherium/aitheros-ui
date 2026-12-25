@@ -28,7 +28,14 @@ const path = require("node:path");
 
 const REPO = "Aitherium/aitheros-ui";
 const TAG_PREFIX = "desk-v";
-const ASSET_RE = /windows-x64-setup\.exe$/i;
+const ASSET_RE = /^[A-Za-z0-9._-]+windows-x64-setup\.exe$/i;
+const ALLOWED_DOWNLOAD_HOSTS = Object.freeze([
+  "github.com",
+  "api.github.com",
+  "objects.githubusercontent.com",
+  "release-assets.githubusercontent.com",
+]);
+const AUTH_HOSTS = new Set(["github.com", "api.github.com"]);
 const PROJECT_ROOT = path.join(__dirname, "..");
 const HELPER_SRC = path.join("native", "windows", "DeskAudioListener.cpp");
 const TARGET = path.join(PROJECT_ROOT, "native", "bin", "win32", "desk-audio-listener.exe");
@@ -63,9 +70,22 @@ function normalizeRelease(raw) {
   return { tag, publishedAt, draft, assets };
 }
 
+function isSafeAssetName(name) {
+  const s = String(name || "");
+  if (!s || s.includes("..") || /[\/\\\0\r\n\x00-\x1f]/.test(s)) return false;
+  return ASSET_RE.test(s);
+}
+
+function isAllowedDownloadHost(hostname) {
+  const h = String(hostname || "").trim().toLowerCase().replace(/\.+$/, "");
+  if (!h) return false;
+  if (ALLOWED_DOWNLOAD_HOSTS.includes(h)) return true;
+  return h.endsWith(".githubusercontent.com");
+}
+
 function findInstallerAsset(release) {
   const assets = (release && release.assets) || [];
-  return assets.find((a) => ASSET_RE.test(a.name)) || null;
+  return assets.find((a) => isSafeAssetName(a && a.name)) || null;
 }
 
 /**
@@ -148,17 +168,58 @@ async function fetchReleaseMeta({ repo = REPO, tag = "", fetchImpl = globalThis.
   return { release, via: "rest" };
 }
 
-async function downloadFile(url, destPath, { fetchImpl = globalThis.fetch, env = process.env } = {}) {
-  if (!url || !/^https:\/\//i.test(url)) {
-    throw new Error(`refusing non-HTTPS asset URL: ${url}`);
+async function downloadFile(url, destPath, { fetchImpl = globalThis.fetch, env = process.env, maxRedirects = 5 } = {}) {
+  const token = String((env && (env.GITHUB_TOKEN || env.GH_TOKEN)) || "").trim();
+  let currentUrl = String(url || "");
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    let parsed;
+    try {
+      parsed = new URL(currentUrl);
+    } catch {
+      throw new Error(`refusing non-HTTPS asset URL: ${currentUrl}`);
+    }
+    if (parsed.protocol !== "https:") {
+      throw new Error(`refusing non-HTTPS asset URL: ${currentUrl}`);
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (!isAllowedDownloadHost(host)) {
+      throw new Error(`refusing untrusted download host: ${host}`);
+    }
+    const headers = { "User-Agent": "aitheros-desk-fetch-native-helper" };
+    if (token && AUTH_HOSTS.has(host)) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    const res = await fetchImpl(currentUrl, { headers, redirect: "manual" });
+    if (res && res.status >= 300 && res.status < 400) {
+      const loc = res.headers && typeof res.headers.get === "function" ? res.headers.get("location") : (res.headers && res.headers.location);
+      if (!loc) {
+        throw new Error(`asset download redirect (${res.status}) missing Location header`);
+      }
+      currentUrl = new URL(loc, currentUrl).toString();
+      continue;
+    }
+    if (res && res.url) {
+      let finalParsed;
+      try {
+        finalParsed = new URL(res.url);
+      } catch {
+        throw new Error(`refusing non-HTTPS redirect target: ${res.url}`);
+      }
+      if (finalParsed.protocol !== "https:") {
+        throw new Error(`refusing non-HTTPS redirect target: ${res.url}`);
+      }
+      if (!isAllowedDownloadHost(finalParsed.hostname)) {
+        throw new Error(`refusing untrusted redirect host: ${finalParsed.hostname}`);
+      }
+    }
+    if (!res || !res.ok) {
+      throw new Error(`asset download failed: HTTP ${res ? res.status : "unknown"}`);
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    fs.writeFileSync(destPath, buf);
+    return destPath;
   }
-  const res = await fetchImpl(url, { headers: { "User-Agent": "aitheros-desk-fetch-native-helper", ...(env.GITHUB_TOKEN || env.GH_TOKEN ? { Authorization: `Bearer ${String(env.GITHUB_TOKEN || env.GH_TOKEN).trim()}` } : {}) } });
-  if (!res.ok) {
-    throw new Error(`asset download failed: HTTP ${res.status}`);
-  }
-  const buf = Buffer.from(await res.arrayBuffer());
-  fs.writeFileSync(destPath, buf);
-  return destPath;
+  throw new Error(`asset download exceeded ${maxRedirects} redirects`);
 }
 
 async function main({
@@ -214,7 +275,14 @@ async function main({
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "desk-helper-"));
   try {
     console.log(`fetch-native-helper: ${release.tag} -> ${asset.name} (via ${meta.via})`);
-    const installerPath = path.join(work, asset.name);
+    if (!isSafeAssetName(asset.name)) {
+      throw new Error(`refusing unsafe asset name: ${asset.name}`);
+    }
+    const resolvedWork = path.resolve(work);
+    const installerPath = path.resolve(resolvedWork, asset.name);
+    if (!installerPath.startsWith(resolvedWork + path.sep)) {
+      throw new Error(`refusing path traversal asset name: ${asset.name}`);
+    }
     let downloaded = false;
     if (meta.via === "gh" && runGh) {
       try {
@@ -266,7 +334,11 @@ module.exports = {
   REPO,
   TAG_PREFIX,
   ASSET_RE,
+  ALLOWED_DOWNLOAD_HOSTS,
+  AUTH_HOSTS,
   TARGET,
+  isSafeAssetName,
+  isAllowedDownloadHost,
   normalizeRelease,
   findInstallerAsset,
   selectDeskRelease,

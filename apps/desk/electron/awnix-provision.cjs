@@ -361,15 +361,29 @@ class Provisioner {
     const backend = (env.stdout.match(/^AITHER_LLM_BACKEND=(.*)$/m) || [])[1] || "";
     const base = (env.stdout.match(/^AITHER_LLM_BASE_URL=(.*)$/m) || [])[1] || "";
     if (base) {
-      const c = await run(["curl", "-sk", "-o", "/dev/null", "-w", "%{http_code}", "-m", "8", `${base.replace(/\/+$/, "")}/models`]);
-      const code = Number(c.stdout.trim());
-      add("backend", `inference backend answers (${base})`, c.code === 0 ? code > 0 && code < 500 : null, `HTTP ${c.stdout.trim()}`);
+      const cleanBase = base.trim();
+      if (!/^https?:\/\/[^\s'"]+$/i.test(cleanBase)) {
+        add("backend", "inference backend URL invalid", false, "AITHER_LLM_BASE_URL must be an http(s) URL");
+      } else {
+        const c = await run(["curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "-m", "8", "--", `${cleanBase.replace(/\/+$/, "")}/models`]);
+        const code = Number(c.stdout.trim());
+        add("backend", `inference backend answers (${cleanBase})`, c.code === 0 ? code > 0 && code < 500 : null, `HTTP ${c.stdout.trim()}`);
+      }
     } else {
       add("backend", `inference backend: ${backend || "unknown"}`, backend ? null : false,
         backend ? "local/auto: judged by the agent at first use" : "agent.env missing");
     }
     return rows;
   }
+}
+
+/** Parse `wsl.exe --list --quiet` output even when UTF-16LE BOM/NULs are decoded as UTF-8. */
+function parseWslList(stdout) {
+  return String(stdout || "")
+    .replace(/[\0\uFEFF\uFFFD]/g, "")
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
 }
 
 /** fleet_host.py DEFAULT_ATTACH_TASK / DEFAULT_BIND_DIRS (the machine's data disk). */
@@ -414,6 +428,6 @@ async function fallbackCycle({ runner, execFile, attachTask = ATTACH_TASK }) {
 module.exports = {
   ATTACH_TASK, DATA_DIRS, MOUNT_ASSERT, fallbackCycle,
   RUN_DIR, SEED_PATH, TOKEN_PATH, DESK_PRESENT, DESK_ENGINE, DESK_ENGINE_DIR, REQUIRED_CAPS,
-  ProvisionError, spawnRun, WslRunner, LocalRunner, Provisioner, parseJsonOut, HASH_RE, USER_RE,
+  ProvisionError, spawnRun, WslRunner, LocalRunner, Provisioner, parseJsonOut, parseWslList, HASH_RE, USER_RE,
   isAwnixHost, resolveSetupTarget,
 };
