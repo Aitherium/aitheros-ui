@@ -4396,9 +4396,15 @@ def reconcile_modules(
         st["gestures"] = False
 
     if not unified:
-        # 3b. Stage Manager daemon (awnix-stage): active in AitherOS, UprizeOS, AND Zen Mode;
-        # only Hearth stops Stage Manager (gracefully restoring staged windows first).
-        want_stage = not is_hearth_shell
+        # 3b. Stage Manager daemon (awnix-stage): active in AitherOS, UprizeOS, AND Zen Mode
+        # (regardless of underlying ui_shell); only non-Zen Hearth stops Stage Manager by default,
+        # and NEVER murders an explicit user Stage Manager opt-in (`hearth_opt_in`).
+        eff_home = (
+            cfg_dir.parent.parent
+            if (cfg_dir is not None and cfg_dir.name == "awnix" and cfg_dir.parent.name == ".config")
+            else HOME
+        )
+        want_stage = zen or (not is_hearth_shell) or _stage_hearth_opt_in(eff_home)
         if want_stage:
             installed_stage, _ = _find_installed_user_units(["awnix-stage.service"])
             if installed_stage and not active_map.get("awnix-stage.service"):
@@ -4406,7 +4412,7 @@ def reconcile_modules(
             st["stage"] = bool(installed_stage or active_map.get("awnix-stage.service"))
         else:
             if active_map.get("awnix-stage.service"):
-                _graceful_stop_stage(home=HOME)
+                _graceful_stop_stage(home=eff_home)
                 units_to_stop.append("awnix-stage.service")
             _kill_matching_procs(r"awnix-stage(?:\s|$)")
             st["stage"] = False
@@ -4690,7 +4696,7 @@ def create_daemon_server(
 
         if flags.get("restart_theme_surfaces"):
             sh = str(flags.get("restart_theme_shell") or cur_shell)
-            _restart_live_theme_surfaces(HOME / ".local/bin", ui_shell=sh)
+            _restart_live_theme_surfaces(HOME / ".local/bin", ui_shell=sh, is_zen=is_zen, home=HOME)
 
         return new_mods
 
@@ -5084,6 +5090,13 @@ def create_daemon_server(
                             state["config"]["modules"]["mmo_hotbar"] = bool(state["config"].get("mmo_hotbar_user_enabled", False))
                             state["config"]["modules"]["bottom_dock"] = bool(state["config"].get("bottom_dock_user_enabled", False))
                             state["config"]["modules"]["canvas"] = True
+                    if ui_shell_changed and str(state["config"].get("ui_shell") or "") == "hearth" and not is_zen_mode(state["config"]):
+                        eff_h_cfg = (
+                            eff_cfg_path.parent.parent.parent
+                            if (eff_cfg_path.parent.name == "awnix" and eff_cfg_path.parent.parent.name == ".config")
+                            else HOME
+                        )
+                        _clear_stage_hearth_opt_in(home=eff_h_cfg)
                     theme_changed = isinstance(data.get("theme"), dict)
                     if theme_changed:
                         _merge_theme_patch(state["config"], data["theme"])
@@ -5165,6 +5178,13 @@ def create_daemon_server(
                         state["config"]["ui_shell"] = resolved
                         state["config"]["ui_mode"] = "hearth" if resolved == "hearth" else ("activity" if resolved == "uprizeos" else "power")
                         state["config"]["layout_mode"] = "command"
+                        if resolved == "hearth":
+                            eff_h_stage = (
+                                eff_cfg_path.parent.parent.parent
+                                if (eff_cfg_path.parent.name == "awnix" and eff_cfg_path.parent.parent.name == ".config")
+                                else HOME
+                            )
+                            _clear_stage_hearth_opt_in(home=eff_h_stage)
                         if resolved in ("hearth", "uprizeos"):
                             # mmo_hotbar & AitherOS rails are for AitherOS Pro ONLY (never Hearth or UprizeOS!)
                             state["config"]["modules"]["left_rail"] = False
@@ -5623,19 +5643,15 @@ def apply_layout_command(
                 ]
                 if not want_hotbar_zen:
                     zen_stop_units.append("awnix-mmo-hotbar.service")
-                if is_hearth_zen:
-                    if is_real_home:
-                        _graceful_stop_stage(home=eff_home or HOME)
-                    zen_stop_units.append("awnix-stage.service")
                 subprocess.run(
                     ["systemctl", "--user", "stop", "--no-block", *zen_stop_units],
                     check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
-                if not is_hearth_zen:
-                    subprocess.run(
-                        ["systemctl", "--user", "start", "--no-block", "awnix-stage.service"],
-                        check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    )
+                # Zen Mode ALWAYS keeps Stage Manager alive regardless of underlying ui_shell.
+                subprocess.run(
+                    ["systemctl", "--user", "start", "--no-block", "awnix-stage.service"],
+                    check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
             if is_real_home:
                 zen_kill_pats = [
                     "awnix-shell-mode --left-rail",
@@ -5645,8 +5661,6 @@ def apply_layout_command(
                 ]
                 if not want_hotbar_zen:
                     zen_kill_pats.append(r"awnix-mmo-hotbar(?:\s|$)")
-                if is_hearth_zen:
-                    zen_kill_pats.append(r"awnix-stage(?:\s|$)")
                 for d_pat in zen_kill_pats:
                     _kill_matching_procs(d_pat)
                 _close_web_overlay_windows()
@@ -5695,7 +5709,8 @@ def apply_layout_command(
                     use_legacy_cairo=use_legacy_cairo,
                     has_hearth_bin=has_hearth_bin,
                 )
-                if is_hearth_live:
+                stop_stage_for_hearth = is_hearth_live and (not _stage_hearth_opt_in(eff_home or HOME))
+                if stop_stage_for_hearth:
                     if is_real_home and theme_dir is None:
                         _graceful_stop_stage(home=eff_home or HOME)
                     subprocess.run(["systemctl", "--user", "stop", "--no-block", "awnix-stage.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -5706,8 +5721,9 @@ def apply_layout_command(
             lbin = HOME / ".local/bin"
             _close_embed_taskbar_windows()
             if is_hearth_live or is_uprize_live:
+                stop_stage_for_hearth = is_hearth_live and (not _stage_hearth_opt_in(eff_home or HOME))
                 stop_u = ["awnix-mmo-hotbar.service", "awnix-right-handle.service"]
-                if is_hearth_live:
+                if stop_stage_for_hearth:
                     stop_u.append("awnix-stage.service")
                 if shutil.which("systemctl"):
                     subprocess.run(
@@ -5721,7 +5737,7 @@ def apply_layout_command(
                         "awnix-shell-mode --bottom-dock",
                         r"awnix-mmo-hotbar(?:\s|$)",
                     ]
-                    if is_hearth_live:
+                    if stop_stage_for_hearth:
                         kill_pats.append(r"awnix-stage(?:\s|$)")
                     for d_pat in kill_pats:
                         _kill_matching_procs(d_pat)
@@ -6002,6 +6018,34 @@ def _list_web_overlay_window_addrs(env: Optional[Dict[str, str]] = None) -> List
         return addrs
     except Exception:
         return []
+
+
+def _stage_hearth_opt_in(home: Optional[Path] = None) -> bool:
+    """Return True when the user explicitly opted into Stage Manager while in Hearth."""
+    h = home or HOME
+    lm_path = h / ".config" / "awnix" / "layout-mode.json"
+    try:
+        if lm_path.is_file():
+            raw = json.loads(lm_path.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(raw, dict):
+                mode = str(raw.get("mode") or "").strip().lower()
+                return mode in ("cascade", "stage") and bool(raw.get("hearth_opt_in"))
+    except Exception:
+        pass
+    return False
+
+
+def _clear_stage_hearth_opt_in(home: Optional[Path] = None) -> None:
+    """Clear explicit Hearth Stage Manager opt-in when deliberately transitioning into Hearth."""
+    h = home or HOME
+    lm_path = h / ".config" / "awnix" / "layout-mode.json"
+    try:
+        if lm_path.is_file():
+            raw = json.loads(lm_path.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(raw, dict) and raw.pop("hearth_opt_in", None) is not None:
+                _atomic_write(lm_path, json.dumps(raw))
+    except Exception:
+        pass
 
 
 def _graceful_stop_stage(home: Optional[Path] = None) -> None:
@@ -6328,18 +6372,30 @@ def _reload_waybar_smooth(*, force_restart: bool = False) -> None:
         )
 
 
-def _restart_live_theme_surfaces(lbin: Path, *, ui_shell: str = "aitheros") -> List[str]:
+def _restart_live_theme_surfaces(
+    lbin: Path,
+    *,
+    ui_shell: str = "aitheros",
+    is_zen: Optional[bool] = None,
+    home: Optional[Path] = None,
+) -> List[str]:
     """Smoothly refresh theme surfaces: Waybar via SIGUSR2 (zero flicker), background overlays async (--no-block), Stage Manager untouched."""
     restarted: List[str] = []
+    eff_home = home or HOME
     sh = str(ui_shell or "aitheros").strip().lower()
     is_hearth = sh in ("hearth", "family", "seed", "aither-hearth")
     is_uprize = sh in ("uprizeos", "uprize", "activity", "spatial")
+    if is_zen is None:
+        eff_zen = is_zen_mode(load_config(eff_home / ".config" / "awnix" / "desktop.json"))
+    else:
+        eff_zen = bool(is_zen)
+    stop_stage_for_hearth = is_hearth and (not eff_zen) and (not _stage_hearth_opt_in(eff_home))
     if shutil.which("systemctl"):
         # 1. Waybar: instant SIGUSR2 CSS live-reload (never tears down the top bar or jumps windows)
         _reload_waybar_smooth(force_restart=False)
         restarted.append("awnix-waybar-top.service")
 
-        # 2. Batched non-blocking stops/restarts for popups & shell-isolated units (Stage Manager untouched in non-Hearth)
+        # 2. Batched non-blocking stops/restarts for popups & shell-isolated units (Stage Manager untouched in Zen or when opted-in)
         units = [
             "awnix-control-center.service",
             "awnix-palette.service",
@@ -6352,7 +6408,9 @@ def _restart_live_theme_surfaces(lbin: Path, *, ui_shell: str = "aitheros") -> L
         if active_map.get("awnix-desktop-canvas.service"):
             to_stop.append("awnix-desktop-canvas.service")
         if is_hearth:
-            to_stop.extend(["awnix-mmo-hotbar.service", "awnix-right-handle.service", "awnix-taskbar-top.service", "awnix-uprize-desktop.service", "awnix-stage.service"])
+            to_stop.extend(["awnix-mmo-hotbar.service", "awnix-right-handle.service", "awnix-taskbar-top.service", "awnix-uprize-desktop.service"])
+            if stop_stage_for_hearth:
+                to_stop.append("awnix-stage.service")
         elif is_uprize:
             to_stop.extend(["awnix-mmo-hotbar.service", "awnix-right-handle.service", "awnix-hearth-desktop.service"])
         stop_set = set(to_stop)
@@ -6380,7 +6438,7 @@ def _restart_live_theme_surfaces(lbin: Path, *, ui_shell: str = "aitheros") -> L
             "awnix-shell-mode --right-handle",
             "awnix-shell-mode --bottom-dock",
         ]
-        if is_hearth:
+        if stop_stage_for_hearth:
             kill_pats.append(r"awnix-stage(?:\s|$)")
         for pat in kill_pats:
             _kill_matching_procs(pat)
@@ -6751,6 +6809,7 @@ def apply_ui_shell(
                         env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
                     )
                     _wait_surface_ready("http://127.0.0.1:47942/health", "awnix-hearth-desktop", timeout_s=2.0, settle_s=0.10)
+            _clear_stage_hearth_opt_in(home=h)
             if shutil.which("systemctl"):
                 _graceful_stop_stage(home=h)
                 _systemctl_batch(

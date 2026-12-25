@@ -91,7 +91,7 @@ def test_hotbar_adaptive_pattern_and_multi_pid_kill(tmp_path: Path, monkeypatch:
         ("hearth", "command", False, False, False),
         ("aitheros", "zen", False, False, True),
         ("uprizeos", "zen", False, False, True),
-        ("hearth", "zen", False, False, False),
+        ("hearth", "zen", False, False, True),
     ],
 )
 def test_reconcile_modules_mode_matrix_and_batched_systemctl(
@@ -304,6 +304,35 @@ def test_awnix_bars_sync_uprizeos_stops_hotbar_and_zen_hearth_stop_stage(tmp_pat
     )
     assert "awnix-shell-mode --bottom-dock" in killed_pats
     assert zen_disabled_act["cleared_bottom_reserve"] is True
+
+    # Zen Mode on Hearth MUST ALSO keep awnix-stage.service alive (never murder Stage Manager on boot/reconcile!)
+    killed_pats.clear()
+    hearth_zen_act = bs.sync_boot_surfaces(
+        {"ui_shell": "hearth", "is_zen": True, "top_bar_mode": "single", "canvas_enabled": True, "brand": "Hearth"},
+        home=tmp_path,
+        script_dir=LINUX_DIR,
+        sleep_fn=lambda _s: None,
+    )
+    assert "awnix-stage.service" not in hearth_zen_act["stopped_units"]
+    assert "awnix-stage" not in killed_pats
+    assert "awnix-hearth-desktop.service" in hearth_zen_act["stopped_units"]
+
+    # Explicit user Stage Manager opt-in inside Hearth Command Mode MUST also survive awnix-bars-sync!
+    cfg_dir = tmp_path / ".config" / "awnix"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "layout-mode.json").write_text(
+        json.dumps({"mode": "cascade", "manual": True, "hearth_opt_in": True}),
+        encoding="utf-8",
+    )
+    killed_pats.clear()
+    hearth_opt_act = bs.sync_boot_surfaces(
+        {"ui_shell": "hearth", "is_zen": False, "top_bar_mode": "single", "canvas_enabled": True, "brand": "Hearth"},
+        home=tmp_path,
+        script_dir=LINUX_DIR,
+        sleep_fn=lambda _s: None,
+    )
+    assert "awnix-stage.service" not in hearth_opt_act["stopped_units"]
+    assert "awnix-stage" not in killed_pats
 
 
 # ── 3. UprizeOS Hyprland emerald #10b981 active border & batched hyprctl ──────────────

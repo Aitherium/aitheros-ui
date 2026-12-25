@@ -275,3 +275,125 @@ def test_4f_vertical_swipes_cycle_stage_manager_permanently(monkeypatch: pytest.
     assert not dispatches
 
 
+def test_stage_manager_never_killed_in_hearth_zen_or_manual_hearth_opt_in(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """Permanent regression lock: aither-desktop's 10s reconciler must NEVER kill/reset awnix-stage
+    in Zen Mode (even when ui_shell=='hearth') OR after explicit user opt-in in Hearth Command Mode.
+    """
+    import json
+
+    ad = _load("aither_desktop_stage_hearth_zen_mod", "aither-desktop")
+    st = _load("awnix_stage_hearth_zen_mod", "awnix-stage")
+    monkeypatch.delenv("AWKIT_UNIFIED_SHELL", raising=False)
+
+    cfg_dir = tmp_path / ".config" / "awnix"
+    cfg_dir.mkdir(parents=True)
+    sysd_dir = tmp_path / ".config" / "systemd" / "user"
+    sysd_dir.mkdir(parents=True)
+    (sysd_dir / "awnix-stage.service").write_text("[Unit]\nDescription=stage\n", encoding="utf-8")
+
+    lm_path = cfg_dir / "layout-mode.json"
+    desk_path = cfg_dir / "desktop.json"
+    monkeypatch.setattr(ad, "HOME", tmp_path)
+    monkeypatch.setattr(ad, "CFG_DIR", cfg_dir)
+    monkeypatch.setattr(ad, "WAYBAR_DIR", tmp_path / ".config" / "waybar")
+    monkeypatch.setattr(ad, "THEME_DIR", cfg_dir / "theme")
+
+    # 1. awnix-stage: manual activation in Hearth Command sets hearth_opt_in=True; tile clears it
+    monkeypatch.setattr(st, "STATE_FILE", lm_path)
+    monkeypatch.setattr(st, "STAGE_CFG_FILE", cfg_dir / "stage-manager.json")
+    monkeypatch.setattr(st, "_active_ui_shell", lambda: "hearth")
+    monkeypatch.setattr(st, "_is_zen_desktop", lambda: False)
+    staged_calls: List[bool] = []
+    monkeypatch.setattr(st, "stage_workspace", lambda *a, **k: staged_calls.append(True) or {"ok": True})
+
+    # Clean Hearth Command without opt-in does NOT auto-activate
+    assert st.maybe_auto_activate_stage() is False
+    assert not staged_calls
+
+    # Hearth + Zen DOES auto-activate
+    monkeypatch.setattr(st, "_is_zen_desktop", lambda: True)
+    assert st.maybe_auto_activate_stage() is True
+    assert len(staged_calls) == 1
+
+    # Explicit manual Stage Manager ON in Hearth Command records hearth_opt_in=True
+    monkeypatch.setattr(st, "_is_zen_desktop", lambda: False)
+    st.save_layout_mode("cascade", manual=True)
+    saved = json.loads(lm_path.read_text(encoding="utf-8"))
+    assert saved.get("mode") == "cascade" and saved.get("hearth_opt_in") is True
+    assert ad._stage_hearth_opt_in(tmp_path) is True
+    assert st.maybe_auto_activate_stage() is True
+
+    # 2. aither-desktop reconcile_modules keeps awnix-stage alive in Hearth Command once opted in
+    run_calls: List[List[str]] = []
+    killed: List[str] = []
+
+    def fake_run(cmd, **_kw):
+        cmd_l = list(cmd)
+        run_calls.append(cmd_l)
+        if len(cmd_l) >= 4 and cmd_l[:3] == ["systemctl", "--user", "is-active"]:
+            units = cmd_l[3:]
+            out = "\n".join("active" if u == "awnix-stage.service" else "inactive" for u in units) + "\n"
+            return mock.Mock(returncode=0, stdout=out)
+        return mock.Mock(returncode=0, stdout="")
+
+    monkeypatch.setattr(ad.shutil, "which", lambda c: f"/usr/bin/{c}" if c in ("systemctl", "hyprctl", "pkill") else None)
+    monkeypatch.setattr(ad.subprocess, "run", fake_run)
+    monkeypatch.setattr(ad, "_kill_matching_procs", lambda pat, **_kw: (killed.append(pat) or []))
+    monkeypatch.setattr(ad, "_enforce_fairy_pins", lambda: 0)
+    monkeypatch.setattr(ad, "_close_embed_taskbar_windows", lambda env=None: None)
+    monkeypatch.setattr(ad, "apply_monitor_reserved_for_cfg", lambda *_a, **_k: None)
+
+    hearth_cmd_cfg = {
+        "schema": 2,
+        "ui_shell": "hearth",
+        "layout_mode": "command",
+        "top_bar_mode": "single",
+        "modules": {"canvas": False, "mmo_hotbar": False, "left_rail": False, "right_rail": False, "bottom_dock": False, "gestures": True, "port9001": True, "fairy_pin": True},
+        "theme": {"preset": "hearth", **ad.PRESETS["hearth"]},
+    }
+    res = ad.reconcile_modules(hearth_cmd_cfg, cfg_dir=cfg_dir, skip_waybar_sync=True, skip_monitor_reserved=True)
+    assert res["stage"] is True
+    assert not any("awnix-stage" in p for p in killed)
+    stop_cmds = [c for c in run_calls if c[:3] == ["systemctl", "--user", "stop"]]
+    assert not any("awnix-stage.service" in c for c in stop_cmds)
+
+    # 3. _clear_stage_hearth_opt_in (called when deliberately switching into Hearth) restores clean Hearth default
+    ad._clear_stage_hearth_opt_in(tmp_path)
+    assert ad._stage_hearth_opt_in(tmp_path) is False
+    st.save_layout_mode("tile", manual=True)
+    assert "hearth_opt_in" not in json.loads(lm_path.read_text(encoding="utf-8"))
+
+    # 4. _restart_live_theme_surfaces must NOT stop/kill awnix-stage in Zen Mode (even when ui_shell=='hearth')
+    desk_path.write_text(json.dumps({"ui_shell": "hearth", "layout_mode": "zen"}), encoding="utf-8")
+    run_calls.clear()
+    killed.clear()
+    monkeypatch.setattr(ad, "_reload_waybar_smooth", lambda **_kw: None)
+    ad._restart_live_theme_surfaces(tmp_path / ".local" / "bin", ui_shell="hearth", is_zen=True, home=tmp_path)
+    assert not any("awnix-stage" in p for p in killed)
+    assert not any("awnix-stage.service" in c for c in run_calls)
+
+
+def test_awnix_stage_off_never_spawns_daemon_when_offline(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """`awnix-stage off` (including AWNIX_STAGE_SUSPEND=1 from aither-desktop) must NEVER start awnix-stage.service just to stop it."""
+    st = _load("awnix_stage_off_no_spawn_mod", "awnix-stage")
+    lm_path = tmp_path / "layout-mode.json"
+    lm_path.write_text('{"mode": "cascade", "manual": true}', encoding="utf-8")
+    monkeypatch.setattr(st, "STATE_FILE", lm_path)
+    monkeypatch.setenv("AWNIX_STAGE_SUSPEND", "1")
+
+    spawned: List[bool] = []
+    restored: List[bool] = []
+    monkeypatch.setattr(st, "_ensure_daemon_running", lambda: (spawned.append(True) or True))
+    monkeypatch.setattr(st, "send_ipc", lambda *_a, **_k: None)
+    monkeypatch.setattr(st, "restore_all_staged_windows", lambda *, retile=True: (restored.append(retile) or {"ok": True, "restored": 0}))
+
+    rc = st.main(["awnix-stage", "off"])
+    assert rc == 0
+    assert not spawned, "awnix-stage off must NEVER spawn awnix-stage.service when daemon is offline"
+    assert restored == [True]
+    assert '"mode": "cascade"' in lm_path.read_text(encoding="utf-8")
+
+
+

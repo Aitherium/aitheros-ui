@@ -520,6 +520,21 @@ def _sync_awdive_theme_boot(
         return False
 
 
+def _stage_hearth_opt_in(home: Optional[Path] = None) -> bool:
+    """Return True when the user explicitly opted into Stage Manager while in Hearth."""
+    h = home or Path.home()
+    lm_path = h / ".config" / "awnix" / "layout-mode.json"
+    try:
+        if lm_path.is_file():
+            raw = json.loads(lm_path.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(raw, dict):
+                mode = str(raw.get("mode") or "").strip().lower()
+                return mode in ("cascade", "stage") and bool(raw.get("hearth_opt_in"))
+    except Exception:
+        pass
+    return False
+
+
 def sync_boot_surfaces(
     state: Dict[str, Any],
     *,
@@ -558,31 +573,34 @@ def sync_boot_surfaces(
     use_living_seed = is_hearth or (not is_uprize and has_hearth_bin and not bool(state.get("legacy_cairo_canvas", False)))
 
     has_systemctl = bool(shutil.which("systemctl"))
+    hearth_stops_stage = is_hearth and (not is_zen) and (not _stage_hearth_opt_in(h))
     if has_systemctl:
         stop_units: List[str] = ["awnix-waybar-top.service", "awnix-taskbar-top.service", "awnix-os-overlay.service"]
         if is_hearth:
-            stage_bin = h / ".local" / "bin" / "awnix-stage"
-            if stage_bin.is_file():
-                try:
-                    env = dict(os.environ)
-                    env["AWNIX_STAGE_SUSPEND"] = "1"
-                    subprocess.run(
-                        [str(stage_bin), "off"],
-                        env=env,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        check=False,
-                        timeout=2.0,
-                    )
-                except Exception:
-                    pass
+            if hearth_stops_stage:
+                stage_bin = h / ".local" / "bin" / "awnix-stage"
+                if stage_bin.is_file():
+                    try:
+                        env = dict(os.environ)
+                        env["AWNIX_STAGE_SUSPEND"] = "1"
+                        subprocess.run(
+                            [str(stage_bin), "off"],
+                            env=env,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            check=False,
+                            timeout=2.0,
+                        )
+                    except Exception:
+                        pass
             stop_units.extend([
                 "awnix-mmo-hotbar.service",
                 "awnix-right-handle.service",
-                "awnix-stage.service",
                 "awnix-desktop-canvas.service",
                 "awnix-uprize-desktop.service",
             ])
+            if hearth_stops_stage:
+                stop_units.append("awnix-stage.service")
             if is_zen:
                 stop_units.append("awnix-hearth-desktop.service")
         elif is_zen:
@@ -652,7 +670,7 @@ def sync_boot_surfaces(
             stray_patterns.append("awnix-mmo-hotbar")
         if not zen_wants_dock:
             stray_patterns.append("awnix-shell-mode --bottom-dock")
-    if is_hearth:
+    if hearth_stops_stage:
         stray_patterns.append("awnix-stage")
     if is_uprize or is_zen or not use_living_seed:
         stray_patterns.append("awnix-hearth-desktop")
