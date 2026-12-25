@@ -35,6 +35,17 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+_here_dir = Path(__file__).resolve().parent
+_local_bin_dir = Path.home() / ".local" / "bin"
+if _here_dir.is_dir() and str(_here_dir) not in sys.path:
+    sys.path.insert(0, str(_here_dir))
+if _local_bin_dir.is_dir() and str(_local_bin_dir) not in sys.path:
+    sys.path.append(str(_local_bin_dir))
+try:
+    import awnix_win_controls as _wc  # type: ignore
+except Exception:
+    _wc = None  # type: ignore[assignment]
+
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8114
 DEFAULT_BROWSER_URL = "http://127.0.0.1:3000"
@@ -624,15 +635,30 @@ def _make_handler(engine: LocalSearchEngine):
 
         def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(raw)
+            try:
+                if _wc is not None and hasattr(_wc, "send_bytes_safe") and getattr(self, "command", "GET") != "HEAD":
+                    _wc.send_bytes_safe(
+                        self,
+                        status,
+                        raw,
+                        "application/json; charset=utf-8",
+                        cache_control="no-store",
+                    )
+                    return
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                if getattr(self, "command", "GET") != "HEAD":
+                    self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
 
         def _read_json(self) -> Dict[str, Any]:
             length = int(self.headers.get("Content-Length") or "0")
+            if length < 0:
+                raise ValueError("invalid Content-Length")
             if length > 2 * 1024 * 1024:
                 raise ValueError("request body too large")
             raw = self.rfile.read(length) if length > 0 else b"{}"
