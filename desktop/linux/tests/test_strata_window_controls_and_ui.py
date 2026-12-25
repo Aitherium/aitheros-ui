@@ -184,3 +184,43 @@ def test_send_bytes_swallows_broken_pipe():
     handler.wfile = _BrokenWfile()
     # Must not raise
     handler._send_bytes(200, b"hello", "text/plain")
+
+
+def test_strata_launcher_logs_caller_chain_and_caps_at_200(tmp_path):
+    import os
+
+    launcher = LINUX_DIR / "awnix-strata-files"
+    assert launcher.is_file()
+    txt = launcher.read_text(encoding="utf-8")
+    assert "strata-launch.log" in txt
+    assert "existing[-200:]" in txt
+
+    # Extract the inline python logger snippet and execute it against a mocked XDG_STATE_HOME
+    import re as _re
+
+    m = _re.search(r"python3 - \"\$\$\" \"\$@\" <<'PY' >/dev/null 2>&1 \|\| true\n(.*?)\nPY", txt, _re.S)
+    assert m is not None, "caller-chain logger snippet not found"
+    snippet = m.group(1)
+
+    log_path = tmp_path / "awnix" / "strata-launch.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text("\n".join(f'{{"seq":{i}}}' for i in range(205)) + "\n", encoding="utf-8")
+
+    env = dict(os.environ, XDG_STATE_HOME=str(tmp_path))
+    res = subprocess.run(
+        ["python3", "-c", snippet, str(os.getpid()), "--test-arg"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+
+    lines = log_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 200
+    last = json.loads(lines[-1])
+    assert last["pid"] == os.getpid()
+    assert last["args"] == ["--test-arg"]
+    assert isinstance(last["chain"], list) and len(last["chain"]) >= 1
+    assert last["chain"][0]["pid"] == os.getpid()
+    assert "ts" in last and last["ts"].endswith("Z")

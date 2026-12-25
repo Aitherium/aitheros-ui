@@ -3,6 +3,71 @@
 # Focuses/summons an existing AitherStrata window if open (unless a specific path or --new is passed).
 set -euo pipefail
 
+# Lightweight fail-safe launch attribution log (last 200 entries) so unexpected
+# popups immediately identify their exact caller process chain.
+if command -v python3 >/dev/null 2>&1; then
+    python3 - "$$" "$@" <<'PY' >/dev/null 2>&1 || true
+import datetime, json, os, pathlib, sys
+
+try:
+    state_root = pathlib.Path(os.environ.get("XDG_STATE_HOME") or (pathlib.Path.home() / ".local" / "state"))
+    log_path = state_root / "awnix" / "strata-launch.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    cur = int(sys.argv[1])
+    args = sys.argv[2:]
+    chain = []
+    seen = set()
+    for _ in range(12):
+        if cur <= 0 or cur in seen:
+            break
+        seen.add(cur)
+        proc = pathlib.Path(f"/proc/{cur}")
+        if not proc.is_dir():
+            break
+        try:
+            comm = (proc / "comm").read_text(encoding="utf-8", errors="replace").strip()
+        except Exception:
+            comm = ""
+        try:
+            raw_cmd = (proc / "cmdline").read_bytes()
+            cmd = raw_cmd.replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()[:240]
+        except Exception:
+            cmd = ""
+        chain.append({"pid": cur, "comm": comm, "cmd": cmd})
+        if cur == 1:
+            break
+        ppid = 0
+        try:
+            for line in (proc / "status").read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("PPid:"):
+                    ppid = int(line.split(":", 1)[1].strip())
+                    break
+        except Exception:
+            break
+        cur = ppid
+    rec = {
+        "ts": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
+        "pid": int(sys.argv[1]),
+        "args": args,
+        "chain": chain,
+    }
+    line_out = json.dumps(rec, separators=(",", ":"))
+    existing = []
+    if log_path.is_file():
+        try:
+            existing = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except Exception:
+            existing = []
+    existing.append(line_out)
+    existing = existing[-200:]
+    tmp = log_path.with_suffix(".log.tmp")
+    tmp.write_text("\n".join(existing) + "\n", encoding="utf-8")
+    tmp.replace(log_path)
+except Exception:
+    pass
+PY
+fi
+
 if ! curl -fsS --max-time 1 http://127.0.0.1:9445/health >/dev/null 2>&1; then
     systemctl --user start awnix-strata-files.service >/dev/null 2>&1 || \
         nohup "$HOME/.local/bin/awnix-strata-server" >/tmp/awnix-strata-server.log 2>&1 &
