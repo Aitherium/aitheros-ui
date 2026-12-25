@@ -6712,7 +6712,7 @@ function resetLayout() {
   const desk = getPrefs().desk;
   const fresh = deskLayout.normalizeDesk({});
   setPrefs({ railWidth: null, panelWidth: null, railCollapsed: false,
-    panelCollapsed: false, taskbar: true, collapsedSections: [], expandedSections: [], railAllSections: false,
+    panelCollapsed: false, taskbar: false, collapsedSections: [], expandedSections: [], railAllSections: false,
     dock: true, dockOpen: false, dockHeight: null,
     desk: { ...desk, panes: fresh.panes, layerOrder: fresh.layerOrder, activePreset: null,
       rail: { ...fresh.rail, pinned: desk.rail.pinned } } });

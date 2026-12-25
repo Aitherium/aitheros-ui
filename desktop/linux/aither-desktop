@@ -318,13 +318,13 @@ PRESETS: Dict[str, Dict[str, Any]] = _load_presets()
 KNOWN_MODULES = ("canvas", "mmo_hotbar", "left_rail", "right_rail", "bottom_dock", "gestures", "port9001", "fairy_pin")
 
 DEFAULT_CONFIG: Dict[str, Any] = {
-    "schema": 1,
+    "schema": 2,
     "layout_mode": "command",
     "top_bar_mode": "single",
     "activity_verbs_in_aitheros": False,
     "modules": {
         "canvas": True,
-        "mmo_hotbar": True,
+        "mmo_hotbar": False,
         "left_rail": True,
         "right_rail": True,
         "bottom_dock": False,
@@ -471,19 +471,32 @@ def load_config(cfg_path: Optional[Path] = None) -> Dict[str, Any]:
                     for mk, mv in raw["modules"].items():
                         merged_mods[mk] = bool(mv)
                     cfg["modules"] = merged_mods
-                # Never force the redundant /embed/taskbar bottom_dock in Command/Hearth/Uprize unless user opted in.
-                # In Zen Mode on AitherOS, bottom_dock hosts the aitherium.com/os taskbar by default unless disabled.
-                if (
-                    not is_zen_mode(cfg)
-                    and cfg["modules"].get("bottom_dock", False)
-                    and not cfg.get("bottom_dock_user_enabled")
-                ):
-                    cfg["modules"]["bottom_dock"] = False
                 if isinstance(raw.get("theme"), str):
                     # Preserve legacy string theme (e.g. "gargbot") verbatim!
                     cfg["theme"] = raw["theme"]
                 elif isinstance(raw.get("theme"), dict):
                     cfg["theme"] = resolve_theme_dict({"theme": raw["theme"]})
+                # Taskbars & bottom docks are optional (OFF by default across all OS modes;
+                # use Super+Space Launcher & Alt+Space Radial). Never force bottom_dock ON
+                # unless the user explicitly opted in, and run one-time schema 1 -> 2 migration
+                # AFTER preserving raw theme/keys so existing nodes drop legacy default hotbar/dock
+                # without clobbering string themes (e.g. "gargbot") or explicit opt-ins.
+                raw_schema = int(raw.get("schema") or 1)
+                if (
+                    cfg["modules"].get("bottom_dock", False)
+                    and not cfg.get("bottom_dock_user_enabled")
+                ):
+                    cfg["modules"]["bottom_dock"] = False
+                if raw_schema < 2:
+                    if not cfg.get("mmo_hotbar_user_enabled"):
+                        cfg["modules"]["mmo_hotbar"] = False
+                    if not cfg.get("bottom_dock_user_enabled"):
+                        cfg["modules"]["bottom_dock"] = False
+                    cfg["schema"] = 2
+                    try:
+                        save_config(cfg, p)
+                    except Exception:
+                        pass
         except Exception:
             pass
     return cfg
@@ -1641,11 +1654,11 @@ def apply_monitor_reserved(
         return
     env = _hypr_env()
     mon = monitor_name or focused_monitor_name(env)
-    # awnix-mmo-hotbar reserves its own 56px bottom LayerShell exclusive_zone when running,
+    # awnix-mmo-hotbar reserves its own 56px bottom LayerShell exclusive_zone when opted in,
     # so keep monitor addreserved at 0,0,0,0 to prevent double-reserving 112px (56 + 56).
-    # In Zen Mode (mmo_hotbar stopped, bottom_dock AitherOS Taskbar active), reserve 56px
-    # at the bottom via addreserved so tiled/maximized windows never slide behind the taskbar.
-    reserve_bottom = (not hotbar_reserves_native) and (bottom_dock_active or not zen)
+    # Only reserve 56px when bottom_dock is explicitly active; when optional taskbar/hotbar
+    # are off (default), reclaim 100% of the monitor height.
+    reserve_bottom = (not hotbar_reserves_native) and bool(bottom_dock_active)
     subprocess.run(
         build_addreserved_cmd(not reserve_bottom, mon),
         env=env,
@@ -1657,21 +1670,19 @@ def apply_monitor_reserved(
 
 def _should_reserve_bottom(cfg: Dict[str, Any]) -> bool:
     """Return True only when Hyprland monitor addreserved needs 56px bottom clearance."""
-    zen = is_zen_mode(cfg)
     sh = str(cfg.get("ui_shell") or "").strip().lower()
     if sh in ("hearth", "family", "seed", "aither-hearth", "uprizeos", "uprize", "activity", "spatial"):
         return False
     mods = cfg.get("modules") or {}
     has_hotbar_bin = (HOME / ".local/bin/awnix-mmo-hotbar").exists()
-    hotbar_on = bool(mods.get("mmo_hotbar", not zen)) and has_hotbar_bin
+    zen = is_zen_mode(cfg)
+    hotbar_on = (not zen) and bool(mods.get("mmo_hotbar", False)) and has_hotbar_bin
     dock_on = (
         bool(mods.get("bottom_dock", False))
-        and (zen or bool(cfg.get("bottom_dock_user_enabled", False)))
+        and bool(cfg.get("bottom_dock_user_enabled", False))
         and (not bool(cfg.get("bottom_dock_user_disabled", False)))
     )
-    if zen:
-        return dock_on
-    return (not hotbar_on) and (dock_on or True)
+    return (not hotbar_on) and dock_on
 
 
 def build_monitor_reserved_keyword(cfg: Dict[str, Any], monitor_name: Optional[str] = None) -> str:
@@ -1696,10 +1707,10 @@ def apply_monitor_reserved_for_cfg(cfg: Dict[str, Any], monitor_name: Optional[s
         return
     mods = cfg.get("modules") or {}
     has_hotbar_bin = (HOME / ".local/bin/awnix-mmo-hotbar").exists()
-    hotbar_on = (not zen) and bool(mods.get("mmo_hotbar", True)) and has_hotbar_bin
+    hotbar_on = (not zen) and bool(mods.get("mmo_hotbar", False)) and has_hotbar_bin
     dock_on = (
         bool(mods.get("bottom_dock", False))
-        and (zen or bool(cfg.get("bottom_dock_user_enabled", False)))
+        and bool(cfg.get("bottom_dock_user_enabled", False))
         and (not bool(cfg.get("bottom_dock_user_disabled", False)))
     )
     apply_monitor_reserved(
@@ -4386,9 +4397,9 @@ def reconcile_modules(
             _kill_matching_procs(r"awnix-stage(?:\s|$)")
             st["stage"] = False
 
-        # 4. MMO Hotbar — AitherOS Pro (`aitheros`) ONLY (NEVER spawned in UprizeOS, Hearth, or Zen)
+        # 4. MMO Hotbar — Optional (OFF by default across all OS modes; Super+Space & Alt+Space launch apps)
         hb_pid = _proc_running(r"awnix-mmo-hotbar(?:\s|$)")
-        want_hotbar = bool(mods.get("mmo_hotbar", True)) and is_aitheros_shell and (not zen)
+        want_hotbar = bool(mods.get("mmo_hotbar", False)) and is_aitheros_shell and (not zen)
         if want_hotbar:
             hb_pid = _ensure_hotbar_running_healthy(hb_pid)
             st["mmo_hotbar"] = bool(hb_pid)
@@ -4398,7 +4409,7 @@ def reconcile_modules(
             _kill_matching_procs(r"awnix-mmo-hotbar(?:\s|$)")
             st["mmo_hotbar"] = False
 
-        # 5. Encasing shell rails + opt-in real /embed/taskbar bottom dock (never clobber UprizeOS / Hearth / Zen)
+        # 5. Encasing shell rails + optional /embed/taskbar bottom dock (OFF by default everywhere unless user opted in)
         for key, flag, logf in [
             ("left_rail", "--left-rail", "/tmp/awnix-shell-left.log"),
             ("bottom_dock", "--bottom-dock", "/tmp/awnix-shell-dock.log"),
@@ -4407,8 +4418,8 @@ def reconcile_modules(
             default_on = False if key == "bottom_dock" else True
             if key == "bottom_dock":
                 want_mod = (
-                    bool(mods.get("bottom_dock", zen))
-                    and (zen or bool(cfg.get("bottom_dock_user_enabled", False)))
+                    bool(mods.get("bottom_dock", False))
+                    and bool(cfg.get("bottom_dock_user_enabled", False))
                     and (not bool(cfg.get("bottom_dock_user_disabled", False)))
                     and (not is_hearth_shell)
                     and (not is_uprize_shell)
@@ -5037,6 +5048,11 @@ def create_daemon_server(
                                     state["config"].pop("bottom_dock_user_enabled", None)
                                     if "layout_mode" not in data:
                                         state["config"]["bottom_dock_user_disabled"] = True
+                            elif k == "mmo_hotbar":
+                                if bool(v):
+                                    state["config"]["mmo_hotbar_user_enabled"] = True
+                                else:
+                                    state["config"].pop("mmo_hotbar_user_enabled", None)
                     elif ui_shell_changed:
                         cur_sh_new = str(state["config"].get("ui_shell") or "aitheros")
                         if cur_sh_new in ("hearth", "uprizeos"):
@@ -5048,8 +5064,8 @@ def create_daemon_server(
                             state["config"]["modules"]["canvas"] = not is_zen_mode(state["config"])
                         elif not is_zen_mode(state["config"]):
                             state["config"]["modules"]["left_rail"] = True
-                            state["config"]["modules"]["mmo_hotbar"] = True
-                            state["config"]["modules"]["bottom_dock"] = False
+                            state["config"]["modules"]["mmo_hotbar"] = bool(state["config"].get("mmo_hotbar_user_enabled", False))
+                            state["config"]["modules"]["bottom_dock"] = bool(state["config"].get("bottom_dock_user_enabled", False))
                             state["config"]["modules"]["canvas"] = True
                     theme_changed = isinstance(data.get("theme"), dict)
                     if theme_changed:
@@ -5090,12 +5106,10 @@ def create_daemon_server(
                     raw_tgt = str(data.get("stage") or data.get("target") or "next").strip().lower()
                     if raw_tgt == "zen":
                         state["config"]["layout_mode"] = "zen"
-                        want_dock = not bool(state["config"].get("bottom_dock_user_disabled", False))
+                        want_dock = bool(state["config"].get("bottom_dock_user_enabled", False)) and (not bool(state["config"].get("bottom_dock_user_disabled", False)))
                         for mk in ("left_rail", "right_rail", "mmo_hotbar", "canvas"):
                             state["config"]["modules"][mk] = False
                         state["config"]["modules"]["bottom_dock"] = want_dock
-                        if want_dock:
-                            state["config"]["bottom_dock_user_enabled"] = True
                         save_config(state["config"], eff_cfg_path)
                         watch_mtimes[eff_cfg_path] = eff_cfg_path.stat().st_mtime
                         allow_web = bool(state["config"].get("allow_web_overlay", False))
@@ -5130,8 +5144,8 @@ def create_daemon_server(
                             state["config"]["modules"]["canvas"] = True
                         else:
                             state["config"]["modules"]["left_rail"] = True
-                            state["config"]["modules"]["mmo_hotbar"] = True
-                            state["config"]["modules"]["bottom_dock"] = False
+                            state["config"]["modules"]["mmo_hotbar"] = bool(state["config"].get("mmo_hotbar_user_enabled", False))
+                            state["config"]["modules"]["bottom_dock"] = bool(state["config"].get("bottom_dock_user_enabled", False))
                             state["config"]["modules"]["canvas"] = True
                         if preset_n in PRESETS:
                             state["config"]["theme"] = {"preset": preset_n, **copy.deepcopy(PRESETS[preset_n])}
@@ -5502,15 +5516,17 @@ def apply_layout_command(
         is_hearth_l = cur_shell_l in ("hearth", "family", "seed", "aither-hearth")
         is_uprize_l = cur_shell_l in ("uprizeos", "uprize", "activity", "spatial")
         if zen:
-            want_dock = (not is_hearth_l) and (not is_uprize_l) and (not bool(cfg.get("bottom_dock_user_disabled", False)))
+            want_dock = (
+                bool(cfg.get("bottom_dock_user_enabled", False))
+                and (not is_hearth_l)
+                and (not is_uprize_l)
+                and (not bool(cfg.get("bottom_dock_user_disabled", False)))
+            )
             cfg["modules"]["left_rail"] = False
             cfg["modules"]["right_rail"] = False
             cfg["modules"]["mmo_hotbar"] = False
             cfg["modules"]["bottom_dock"] = want_dock
             cfg["modules"]["canvas"] = False
-            cfg["bottom_dock_user_enabled"] = want_dock
-            if want_dock:
-                cfg.pop("bottom_dock_user_disabled", None)
             cfg["allow_web_overlay"] = False
         elif is_hearth_l or is_uprize_l:
             # Hearth & UprizeOS own their full-bleed spatial/seed desktops (never spawn AitherOS MMO hotbar or side rails)
@@ -5523,9 +5539,8 @@ def apply_layout_command(
         else:
             cfg["modules"]["left_rail"] = True
             cfg["modules"]["right_rail"] = False
-            cfg["modules"]["mmo_hotbar"] = True
-            cfg["modules"]["bottom_dock"] = False
-            cfg["bottom_dock_user_enabled"] = False
+            cfg["modules"]["mmo_hotbar"] = bool(cfg.get("mmo_hotbar_user_enabled", False))
+            cfg["modules"]["bottom_dock"] = bool(cfg.get("bottom_dock_user_enabled", False))
             cfg["modules"]["canvas"] = True
 
         save_config(cfg, cfg_path)
@@ -6498,8 +6513,8 @@ def apply_ui_shell(
             cfg["modules"]["canvas"] = True
         else:
             cfg["modules"]["left_rail"] = True
-            cfg["modules"]["mmo_hotbar"] = True
-            cfg["modules"]["bottom_dock"] = False
+            cfg["modules"]["mmo_hotbar"] = bool(cfg.get("mmo_hotbar_user_enabled", False))
+            cfg["modules"]["bottom_dock"] = bool(cfg.get("bottom_dock_user_enabled", False))
             cfg["modules"]["canvas"] = True
         if preset in PRESETS:
             cfg["theme"] = {"preset": preset, **copy.deepcopy(PRESETS[preset])}

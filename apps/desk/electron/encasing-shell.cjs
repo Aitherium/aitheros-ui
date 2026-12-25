@@ -5051,18 +5051,15 @@ function createEncasingShell({
     } catch { /* ignore */ }
   }
 
-  async function openShellImpl({ withRight = false } = {}) {
+  async function openShellImpl({ withRight = false, withHotbar = false, withWinStrip = false } = {}) {
     if (linuxDelegate("awnix-shell-mode", ["on"])) { active = true; layoutMode = "command"; pinPaused = false; notifyState(); return getState(); }
     active = true;
     layoutMode = "command";
     pinPaused = false;
     preZenShellState = null;
-    // Exact 1:1 awnix0 4-layer order:
-    //   1. Top Status Bar (0, 0, fullW, 30)
-    //   2. Bottom 2D MMO Hotbar (0, bottom-60, fullW, 60)
-    //   3. Left Rail (0, 30, 236, remainingH)
-    //   4. Top Open-Window Strip (236, 30, fullW-236, 30)
-    // Auto-hide Windows taskbar while AitherOS shell is active (hotbar tracks it cleanly if hovered up)
+    // Taskbar / bottom hotbar / open-window strip are optional and OFF by default across
+    // all OSes (Super+Space Launcher & Alt+Space Radial drive navigation). Only open
+    // hotbar or winStrip when explicitly requested or opted into.
     if (appBar.isSupported()) {
       try { await appBar.setTaskbarAutoHide(true); } catch { /* ignore */ }
     } else if (hyprAdapter && isUnifiedLinuxShellEnabled()) {
@@ -5070,11 +5067,15 @@ function createEncasingShell({
     }
     await openTopBar();
     await new Promise((r) => setTimeout(r, 70));
-    await openHotbar({ dockBottom: true });
-    await new Promise((r) => setTimeout(r, 70));
+    if (withHotbar) {
+      await openHotbar({ dockBottom: true });
+      await new Promise((r) => setTimeout(r, 70));
+    }
     await openLeft({ reserveBottom: 0 });
     await new Promise((r) => setTimeout(r, 70));
-    await openWinStrip();
+    if (withWinStrip) {
+      await openWinStrip();
+    }
     if (withRight) await openRight("connect");
     if (appBar.isSupported()) {
       await new Promise((r) => setTimeout(r, 150));
@@ -5151,8 +5152,8 @@ function createEncasingShell({
       );
       preZenShellState = {
         hadLeft: anySideOrBottom ? Boolean(leftWin && !leftWin.isDestroyed()) : true,
-        hadHotbar: anySideOrBottom ? Boolean(hotbarWin && !hotbarWin.isDestroyed()) : true,
-        hadWinStrip: anySideOrBottom ? Boolean(winStripWin && !winStripWin.isDestroyed()) : true,
+        hadHotbar: Boolean(hotbarWin && !hotbarWin.isDestroyed()),
+        hadWinStrip: Boolean(winStripWin && !winStripWin.isDestroyed()),
         hadRight: Boolean(rightWin && !rightWin.isDestroyed()),
         rightTab: "connect",
         autoHideLeft: Boolean(autoHideLeft),
@@ -5531,7 +5532,11 @@ function createEncasingShell({
       layoutMode = "command";
       pinPaused = false;
       if (shouldOpenShell) {
-        await openShellImpl({ withRight: Boolean(saved.rightOpen) });
+        await openShellImpl({
+          withRight: Boolean(saved.rightOpen),
+          withHotbar: Boolean(saved.hotbarOpen),
+          withWinStrip: Boolean(saved.winStripOpen),
+        });
         if (autoHideLeft) await setAutoHideLeft(true);
         if (autoHideRight && saved.rightOpen) await setAutoHideRight(true);
       } else if (saved.hotbarOpen) {

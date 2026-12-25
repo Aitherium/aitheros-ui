@@ -328,13 +328,20 @@ test("Linux unified shell auto-opens full-width docked shell via restoreSavedSta
     const st = await shellInst.restoreSavedState();
     assert.equal(st.active, true);
     assert.equal(st.topBarOpen, true);
-    assert.equal(st.winStripOpen, true);
     assert.equal(st.leftOpen, true);
-    assert.equal(st.hotbarOpen, true);
+    // Optional taskbar / hotbar / winStrip stay OFF by default on fresh boot (Super+Space & Alt+Space drive nav).
+    assert.equal(st.winStripOpen, false);
+    assert.equal(st.hotbarOpen, false);
     assert.equal(rulesSynced, 1);
+    assert.ok(marginCalls.some((m) => m.top === 30 && m.bottom === 0 && m.left === 236));
+
+    // Explicit opt-in spawns the full-width docked hotbar & open-window strip and reserves 60px top/bottom margins.
+    const stOpt = await shellInst.openShell({ withHotbar: true, withWinStrip: true });
+    assert.equal(stOpt.winStripOpen, true);
+    assert.equal(stOpt.hotbarOpen, true);
 
     const hotbar = createdWindows.find((w) => w.opts.title === "AitherOS 2D MMO Hotbar");
-    assert.ok(hotbar, "expected full-width docked hotbar BrowserWindow on Linux");
+    assert.ok(hotbar, "expected full-width docked hotbar BrowserWindow on Linux when opted in");
     assert.equal(hotbar.opts.width, 2560, "Linux unified hotbar must span full display width");
     assert.equal(hotbar.opts.y, 1600 - 60, "Linux unified hotbar must dock flush to display bottom");
     assert.ok(marginCalls.some((m) => m.top === 60 && m.bottom === 60 && m.left === 236));

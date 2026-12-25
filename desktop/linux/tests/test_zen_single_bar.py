@@ -63,21 +63,22 @@ def test_aither_desktop_preserves_unknown_keys_and_string_theme():
         assert loaded["theme"] == "gargbot"
         assert loaded["left_rail_width"] == 248
 
-        # Toggling to Zen MUST preserve string "gargbot" theme, unknown keys, and enable the native 56px bottom dock!
+        # Toggling to Zen MUST preserve string "gargbot" theme, unknown keys, and keep optional bottom_dock OFF by default!
         res_zen = ad.apply_layout_command(
             "zen", cfg_path=cfg_path, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR, live=False,
         )
         assert res_zen["zen"] is True
         saved_zen = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert saved_zen["schema"] == 2
         assert saved_zen["layout_mode"] == "zen"
         assert saved_zen["theme"] == "gargbot"
         assert saved_zen["brand"] == "GargBot"
         assert saved_zen["modules"]["left_rail"] is False
         assert saved_zen["modules"]["mmo_hotbar"] is False
-        assert saved_zen["modules"]["bottom_dock"] is True
+        assert saved_zen["modules"]["bottom_dock"] is False
         assert saved_zen["modules"]["canvas"] is False
 
-        # Toggling back to Command restores rail/hotbar/canvas without spawning redundant bottom_dock!
+        # Toggling back to Command restores rail/canvas while keeping optional hotbar/bottom_dock OFF unless opted in!
         res_cmd = ad.apply_layout_command(
             "command", cfg_path=cfg_path, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR, live=False,
         )
@@ -86,7 +87,7 @@ def test_aither_desktop_preserves_unknown_keys_and_string_theme():
         assert saved_cmd["layout_mode"] == "command"
         assert saved_cmd["theme"] == "gargbot"
         assert saved_cmd["modules"]["left_rail"] is True
-        assert saved_cmd["modules"]["mmo_hotbar"] is True
+        assert saved_cmd["modules"]["mmo_hotbar"] is False
         assert saved_cmd["modules"]["bottom_dock"] is False
         assert saved_cmd["modules"]["canvas"] is True
 
@@ -259,11 +260,32 @@ def test_zen_mode_stops_mmo_hotbar_and_closes_redundant_embed_taskbar():
         assert "awnix-mmo-hotbar.service" in flat_stopped
         assert "awnix-right-handle.service" in flat_stopped
         assert "awnix-taskbar-top.service" in flat_stopped
-        # Zen Mode keeps Stage Manager alive and reserves 56px bottom for the AitherOS Taskbar.
+        # Zen Mode keeps Stage Manager alive and reclaims 100% bottom height (0px reserve) when optional taskbar is OFF.
         assert "awnix-stage.service" not in flat_stopped
+        assert ["hyprctl", "keyword", "monitor", "eDP-1,addreserved,0,0,0,0"] in calls
+        assert any(
+            c[:3] == ["hyprctl", "dispatch", "closewindow"] and "aitherium\\.com__os" in c[3]
+            for c in calls
+        ), f"Zen Mode with optional bottom_dock OFF must close aitherium.com/os taskbar window, got {calls}"
+
+        # When the user explicitly opts into bottom_dock, Zen Mode reserves 56px bottom for the optional taskbar.
+        calls.clear()
+        cfg_opt = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg_opt["bottom_dock_user_enabled"] = True
+        cfg_opt["modules"]["bottom_dock"] = True
+        cfg_path.write_text(json.dumps(cfg_opt), encoding="utf-8")
+        with mock.patch.object(ad.shutil, "which", side_effect=lambda c: f"/usr/bin/{c}"), \
+             mock.patch.object(ad.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(ad.subprocess, "check_output", return_value=""), \
+             mock.patch.object(ad.subprocess, "Popen", return_value=mock.Mock()), \
+             mock.patch.object(ad, "focused_monitor_name", return_value="eDP-1"), \
+             mock.patch.object(ad, "_api", return_value={"ok": True}):
+            ad.apply_layout_command(
+                "zen", cfg_path=cfg_path, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR, live=True,
+            )
         assert ["hyprctl", "keyword", "monitor", "eDP-1,addreserved,0,56,0,0"] in calls
 
-        # When the user explicitly disables bottom_dock, Zen Mode clears bottom reserve and closes taskbar windows.
+        # When the user explicitly disables bottom_dock again, Zen Mode clears bottom reserve and closes taskbar windows.
         calls.clear()
         cfg_dis = json.loads(cfg_path.read_text(encoding="utf-8"))
         cfg_dis["bottom_dock_user_disabled"] = True

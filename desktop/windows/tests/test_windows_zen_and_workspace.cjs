@@ -185,8 +185,11 @@ test("Zen mode state transitions, Win32 AppBar unregister/re-register lifecycle,
   });
 
   try {
-    // 1. Open full Command Cockpit with leftOverlay enabled
-    await sh.openShell({ withRight: true });
+    // 1. Default openShell leaves optional hotbar/winStrip OFF; explicit opt-in opens full Command Cockpit
+    await sh.openShell();
+    assert.equal(sh.getState().hotbarOpen, false, "hotbar is optional and OFF by default");
+    assert.equal(sh.getState().winStripOpen, false, "winStrip is optional and OFF by default");
+    await sh.openShell({ withRight: true, withHotbar: true, withWinStrip: true });
     await sh.setLeftOverlay(true);
     const cmdSt = sh.getState();
     assert.equal(cmdSt.layoutMode, "command");

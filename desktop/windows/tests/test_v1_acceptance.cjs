@@ -262,7 +262,7 @@ test("R1: createEncasingShell Zen Mode unregisters AppBars, clamps openGargbot/o
       liveThemePath: path.join(tmpDir, "darkglass-live.json"),
     });
 
-    await shellInst.openShell({ withRight: true });
+    await shellInst.openShell({ withRight: true, withHotbar: true, withWinStrip: true });
 
     // Enter Zen Mode via dispatchAction("shell.zen")
     shellInst.dispatchAction("shell.zen");
