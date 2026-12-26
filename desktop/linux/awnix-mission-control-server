@@ -2549,6 +2549,31 @@ HTML_PAGE = r"""<!doctype html>
   .ws-b:hover { background: var(--surface-2); border-color: var(--line-strong); color: var(--text); }
   .ext-row { display: flex; gap: 6px; }
   .ext-row .btn { flex: 1; justify-content: center; height: 28px; font-size: 11.5px; }
+  .room-launchpad {
+    margin-top: 10px; display: flex; flex-direction: column; gap: 12px; max-width: 780px;
+  }
+  .lp-title {
+    font-size: 10.5px; font-weight: 600; letter-spacing: 0.07em;
+    text-transform: uppercase; color: var(--subtle);
+  }
+  .lp-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(175px, 1fr)); gap: 7px;
+  }
+  .lp-card {
+    display: flex; flex-direction: column; gap: 3px; padding: 9px 11px;
+    background: var(--surface); border: 1px solid var(--line); border-radius: 8px;
+    text-decoration: none; color: var(--text); cursor: pointer; text-align: left;
+    font-family: inherit; transition: border-color .14s ease, background .14s ease;
+  }
+  .lp-card:hover { background: var(--surface-2); border-color: var(--line-strong); }
+  .lp-card-head { display: flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 600; }
+  .lp-card-sub { font-size: 11px; color: var(--muted); line-height: 1.35; }
+  .lp-prompts { display: flex; flex-wrap: wrap; gap: 6px; }
+  .lp-prompt {
+    background: var(--surface); border: 1px solid var(--line); color: var(--muted);
+    border-radius: 7px; padding: 6px 10px; font-size: 11.5px; cursor: pointer; font-family: inherit;
+  }
+  .lp-prompt:hover { background: var(--surface-2); border-color: var(--line-strong); color: var(--text); }
   /*__AWNIX_WIN_CSS__*/
 </style>
 </head>
@@ -2821,7 +2846,38 @@ function renderFeed(msgs) {
     row.append(hdr, bub);
     el.appendChild(row);
   });
+  if (msgs.length <= 1) {
+    const lp = document.createElement("div");
+    lp.className = "room-launchpad";
+    lp.innerHTML = `
+      <div class="lp-title">Agent Studios &amp; Control Planes</div>
+      <div class="lp-grid">
+        <a class="lp-card" href="/apps/atlas/"><div class="lp-card-head"><span class="dot" style="background:#6ea8fe"></span>Atlas</div><div class="lp-card-sub">Fleet, Expeditions &amp; Decision Cards</div></a>
+        <a class="lp-card" href="/apps/iris/"><div class="lp-card-head"><span class="dot" style="background:#db61a2"></span>Iris</div><div class="lp-card-sub">Visual Studio, Sana TRT &amp; ComfyUI</div></a>
+        <a class="lp-card" href="/apps/demi/"><div class="lp-card-head"><span class="dot" style="background:#a371f7"></span>Demi</div><div class="lp-card-sub">Code Architect, Repos &amp; awsh Forge</div></a>
+        <a class="lp-card" href="/apps/vera/"><div class="lp-card-head"><span class="dot" style="background:#3fb950"></span>Vera</div><div class="lp-card-sub">Editorial Desk, Specs &amp; Vault</div></a>
+        <a class="lp-card" href="/apps/hera/"><div class="lp-card-head"><span class="dot" style="background:#f85149"></span>Hera</div><div class="lp-card-sub">Live Platform Wire &amp; Broadcasts</div></a>
+        <a class="lp-card" href="/apps/saga/"><div class="lp-card-head"><span class="dot" style="background:#d29922"></span>Saga</div><div class="lp-card-sub">Worlds, Codex &amp; Story Studio</div></a>
+        <button class="lp-card" type="button" onclick="act('cmd',{cmd:'$HOME/.local/bin/awnix-media-director'})"><div class="lp-card-head"><span class="dot" style="background:#6ea8fe"></span>Media Director</div><div class="lp-card-sub">Live Voice Clip &amp; Screenshot Editor</div></button>
+        <a class="lp-card" href="/brain"><div class="lp-card-head"><span class="dot" style="background:#79c0ff"></span>6-Pillars Spine</div><div class="lp-card-sub">Context Flame Graph, Neurons &amp; /proc</div></a>
+      </div>
+      <div class="lp-title">Quick Room Prompts</div>
+      <div class="lp-prompts">
+        <button class="lp-prompt" type="button" onclick="quickAsk('Atlas, summarize fleet GPU VRAM, offline nodes, and any pending decisions.')">Fleet health &amp; VRAM check</button>
+        <button class="lp-prompt" type="button" onclick="quickAsk('Demiurge, review active git worktrees and pending PRs across AitherOS.')">Review active worktrees</button>
+        <button class="lp-prompt" type="button" onclick="quickAsk('Iris and Saga, propose 3 storyboard keyframes for our next launch clip.')">Storyboard launch clip</button>
+        <button class="lp-prompt" type="button" onclick="quickAsk('Vera and Hera, draft a crisp 3-bullet status update from live activity.')">Draft status broadcast</button>
+      </div>`;
+    el.appendChild(lp);
+  }
   el.scrollTop = el.scrollHeight;
+}
+function quickAsk(text) {
+  const inp = document.getElementById("prompt");
+  if (!inp) return;
+  inp.value = text;
+  inp.focus();
+  sendText();
 }
 
 async function pollRoom() {
@@ -10926,7 +10982,14 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             self._send(200, render_taskbar_embed_html().encode("utf-8"), "text/html; charset=utf-8")
             return
         if p in ("/brain", "/tasks"):
-            self._send(200, _cog.BRAIN_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            win_css, win_html, win_js, _ = _mc_win_assets()
+            brain_html = (
+                _cog.BRAIN_HTML
+                .replace("/*__AWNIX_WIN_CSS__*/", win_css)
+                .replace("<!--__AWNIX_WIN_HTML__-->", win_html)
+                .replace("<!--__AWNIX_WIN_JS__-->", win_js)
+            )
+            self._send(200, brain_html.encode("utf-8"), "text/html; charset=utf-8")
             return
         if p in ("/model-forge", "/os-tiers"):
             self._send(200, MODEL_FORGE_HTML.encode("utf-8"), "text/html; charset=utf-8")
@@ -11077,7 +11140,14 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                     f'<a class="nav-pill{" active" if href == "/studio" else ""}" href="{href}">{label}</a>'
                     for href, label in nav_links
                 )
-                self._send(200, _sn.render_native_studio_html(nav_html).encode("utf-8"), "text/html; charset=utf-8")
+                win_css, win_html, win_js, _ = _mc_win_assets()
+                studio_html = (
+                    _sn.render_native_studio_html(nav_html)
+                    .replace("/*__AWNIX_WIN_CSS__*/", win_css)
+                    .replace("<!--__AWNIX_WIN_HTML__-->", win_html)
+                    .replace("</body>", f"{win_js}\n</body>")
+                )
+                self._send(200, studio_html.encode("utf-8"), "text/html; charset=utf-8")
             except Exception:
                 self._send(200, _render_native_obsidian_hub("studio").encode("utf-8"), "text/html; charset=utf-8")
             return

@@ -149,6 +149,7 @@ BIN_FILES: Tuple[str, ...] = (
     "awnix-layout-mode",
     "awnix-magnify",
     "awnix-manual",
+    "awnix-media-director",
     "awnix-media-viewer",
     "awnix-mesh-pill",
     "awnix-mission-control",
@@ -213,6 +214,7 @@ BIN_FILES: Tuple[str, ...] = (
     "dreams_sense_viewer.py",
     "hyprland-share-picker",
     "media-hub-gpu-lease",
+    "vim",
     "voice_room/a2a_mesh.py",
     "voice_room/cognitive_console.py",
 )
@@ -1506,6 +1508,115 @@ def sync_media_viewer_mime_defaults(
         "status": "updated" if updated else "up_to_date",
         "updated": updated,
         "desktop": MEDIA_VIEWER_DESKTOP_ID,
+        "mimeapps": str(mimeapps),
+    }
+
+
+AITHERONE_DOC_DESKTOP_ID = "aitherone.desktop"
+AITHERONE_DOC_MIME_TYPES: Tuple[str, ...] = (
+    "text/plain",
+    "text/markdown",
+    "text/x-markdown",
+    "text/csv",
+    "text/rtf",
+    "application/rtf",
+    "application/pdf",
+    "application/msword",
+    "application/vnd.oasis.opendocument.text",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+)
+
+
+def sync_aitherone_doc_mime_defaults(
+    home: Path,
+    *,
+    dry_run: bool = False,
+    run_cmd: Optional[Callable[..., Tuple[int, str, str]]] = None,
+) -> Dict[str, Any]:
+    """Idempotently register aitherone.desktop as default XDG handler for documents & text files."""
+    desktop_file = home / ".local" / "share" / "applications" / AITHERONE_DOC_DESKTOP_ID
+    if not desktop_file.is_file():
+        return {"status": "skipped_not_installed", "updated": [], "desktop": AITHERONE_DOC_DESKTOP_ID}
+
+    mimeapps = home / ".config" / "mimeapps.list"
+    existing_text = ""
+    if mimeapps.is_file():
+        try:
+            existing_text = mimeapps.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+        except OSError:
+            existing_text = ""
+
+    lines = existing_text.splitlines()
+    out_lines: List[str] = []
+    in_defaults = False
+    saw_defaults = False
+    seen_mimes: set[str] = set()
+    updated: List[str] = []
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if in_defaults:
+                for mt in AITHERONE_DOC_MIME_TYPES:
+                    if mt not in seen_mimes:
+                        out_lines.append(f"{mt}={AITHERONE_DOC_DESKTOP_ID}")
+                        seen_mimes.add(mt)
+                        updated.append(mt)
+            in_defaults = stripped == "[Default Applications]"
+            if in_defaults:
+                saw_defaults = True
+            out_lines.append(line)
+            continue
+
+        if in_defaults and "=" in stripped and not stripped.startswith("#"):
+            key, val = stripped.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if key in AITHERONE_DOC_MIME_TYPES:
+                seen_mimes.add(key)
+                if val != AITHERONE_DOC_DESKTOP_ID:
+                    out_lines.append(f"{key}={AITHERONE_DOC_DESKTOP_ID}")
+                    updated.append(key)
+                else:
+                    out_lines.append(line)
+                continue
+        out_lines.append(line)
+
+    if in_defaults:
+        for mt in AITHERONE_DOC_MIME_TYPES:
+            if mt not in seen_mimes:
+                out_lines.append(f"{mt}={AITHERONE_DOC_DESKTOP_ID}")
+                seen_mimes.add(mt)
+                updated.append(mt)
+
+    if not saw_defaults:
+        if out_lines and out_lines[-1].strip():
+            out_lines.append("")
+        out_lines.append("[Default Applications]")
+        for mt in AITHERONE_DOC_MIME_TYPES:
+            out_lines.append(f"{mt}={AITHERONE_DOC_DESKTOP_ID}")
+            updated.append(mt)
+
+    new_text = "\n".join(out_lines) + "\n"
+    if updated and not dry_run:
+        mimeapps.parent.mkdir(parents=True, exist_ok=True)
+        tmp = mimeapps.parent / f".{mimeapps.name}.tmp.{os.getpid()}"
+        tmp.write_bytes(new_text.encode("utf-8"))
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, mimeapps)
+        if home.resolve() == Path.home().resolve():
+            runner = run_cmd or _default_run_cmd
+            if shutil.which("xdg-mime"):
+                runner(["xdg-mime", "default", AITHERONE_DOC_DESKTOP_ID, *AITHERONE_DOC_MIME_TYPES], timeout=8)
+            if shutil.which("update-desktop-database"):
+                runner(["update-desktop-database", str(home / ".local" / "share" / "applications")], timeout=8)
+
+    return {
+        "status": "updated" if updated else "up_to_date",
+        "updated": updated,
+        "desktop": AITHERONE_DOC_DESKTOP_ID,
         "mimeapps": str(mimeapps),
     }
 
@@ -6081,6 +6192,10 @@ def run_checkin(
 
     media_mime_sync = sync_media_viewer_mime_defaults(h, dry_run=dry_run, run_cmd=run_cmd)
     if media_mime_sync.get("updated"):
+        changed_files.append("mimeapps.list")
+
+    doc_mime_sync = sync_aitherone_doc_mime_defaults(h, dry_run=dry_run, run_cmd=run_cmd)
+    if doc_mime_sync.get("updated") and "mimeapps.list" not in changed_files:
         changed_files.append("mimeapps.list")
 
     moonlight_xwayland_sync = sync_moonlight_xwayland_override(h, dry_run=dry_run)

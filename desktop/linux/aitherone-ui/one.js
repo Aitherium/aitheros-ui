@@ -1104,9 +1104,34 @@
     for (const id of [
       "inp-edit-title", "inp-edit-md", "inp-edit-summary", "btn-doc-save",
       "inp-comment", "btn-comment", "btn-doc-mode-edit", "btn-doc-mode-split",
-      "btn-doc-mode-preview", "btn-doc-print", "btn-promote-blog", "inp-doc-img"
+      "btn-doc-mode-preview", "btn-doc-print", "btn-promote-blog", "inp-doc-img",
+      "btn-doc-vim", "btn-doc-open-vim"
     ]) {
       if ($(id)) $(id).disabled = false;
+    }
+    const srcPill = $("doc-source-pill");
+    const pdfBox = $("doc-pdf-box");
+    const pdfFrame = $("doc-pdf-frame");
+    const srcPath = String(d.source_path || "").trim();
+    const isPdf = srcPath.toLowerCase().endsWith(".pdf");
+    if (srcPill) {
+      if (srcPath) {
+        srcPill.textContent = isPdf ? `PDF · ${srcPath}` : `Linked file · ${srcPath} (saves directly to disk)`;
+        srcPill.hidden = false;
+      } else {
+        srcPill.hidden = true;
+      }
+    }
+    if (pdfBox && pdfFrame) {
+      if (isPdf) {
+        pdfFrame.src = `/api/one/local/raw?path=${encodeURIComponent(srcPath)}`;
+        pdfBox.hidden = false;
+        $("inp-edit-md").hidden = true;
+        $("doc-preview-box").hidden = true;
+      } else {
+        pdfBox.hidden = true;
+        pdfFrame.removeAttribute("src");
+      }
     }
     document.querySelectorAll("#doc-toolbar [data-fmt]").forEach((b) => { b.disabled = false; });
 
@@ -2390,7 +2415,10 @@
     });
     if (!res.ok) { showToast((res.data && res.data.error && res.data.error.message) || "Sign in on openAW to save revisions."); return; }
     $("inp-edit-summary").value = "";
-    showToast(`Saved revision v${res.data.doc.version}.`);
+    const diskNote = res.data && res.data.disk_saved && res.data.doc && res.data.doc.source_path
+      ? ` · synced to ${res.data.doc.source_path}`
+      : "";
+    showToast(`Saved revision v${res.data.doc.version}${diskNote}.`);
     await loadWorkspace();
   });
 
@@ -3289,7 +3317,383 @@
     else if (typeof mq.addListener === "function") mq.addListener(apply);
   }
 
+  // ── Natural Vim Modal Editor Extension + Live Local File Opening (?open=) ──
+  const VIM_STORAGE_KEY = "aitherone:vim-mode:v1";
+  const VIM = {
+    enabled: false,
+    mode: "normal", // "normal" | "insert" | "visual" | "command"
+    pendingOp: "",
+    yankBuf: "",
+    lastSearch: "",
+    visualAnchor: 0,
+    undoStack: [],
+    lastOpenSeq: 0,
+  };
+
+  function vimLineBounds(text, pos) {
+    const start = text.lastIndexOf("\n", Math.max(0, pos - 1)) + 1;
+    let end = text.indexOf("\n", pos);
+    if (end === -1) end = text.length;
+    return { start, end };
+  }
+
+  function updateVimBar(msg) {
+    const bar = $("doc-vim-bar");
+    const modeEl = $("doc-vim-mode");
+    const msgEl = $("doc-vim-msg");
+    const posEl = $("doc-vim-pos");
+    const cmdEl = $("doc-vim-cmd");
+    const btn = $("btn-doc-vim");
+    if (btn) {
+      btn.textContent = VIM.enabled ? "Vim: ON" : "Vim: OFF";
+      btn.setAttribute("aria-pressed", VIM.enabled ? "true" : "false");
+    }
+    if (!bar) return;
+    bar.hidden = !VIM.enabled;
+    if (!VIM.enabled) return;
+    if (modeEl) {
+      modeEl.textContent = VIM.mode.toUpperCase();
+      modeEl.className = `one-vim-mode mode-${VIM.mode}`;
+    }
+    if (cmdEl) cmdEl.hidden = VIM.mode !== "command";
+    if (msgEl) {
+      msgEl.hidden = VIM.mode === "command";
+      if (msg !== undefined) msgEl.textContent = msg;
+    }
+    const ta = $("inp-edit-md");
+    if (ta && posEl) {
+      const before = (ta.value || "").slice(0, ta.selectionStart || 0);
+      const lines = before.split("\n");
+      posEl.textContent = `Ln ${lines.length}, Col ${lines[lines.length - 1].length + 1}`;
+    }
+  }
+
+  function setVimEnabled(on) {
+    VIM.enabled = Boolean(on);
+    VIM.mode = "normal";
+    VIM.pendingOp = "";
+    try { localStorage.setItem(VIM_STORAGE_KEY, VIM.enabled ? "1" : "0"); } catch (_) {}
+    updateVimBar(VIM.enabled ? "NORMAL · i insert · h/j/k/l w/b · dd/yy/p · u undo · :w save · /find" : "");
+  }
+
+  function vimPushUndo(ta) {
+    VIM.undoStack.push({ val: ta.value, pos: ta.selectionStart || 0 });
+    if (VIM.undoStack.length > 80) VIM.undoStack.shift();
+  }
+
+  function vimJumpSearch(ta, query) {
+    if (!query) return;
+    VIM.lastSearch = query;
+    const text = ta.value || "";
+    const from = (ta.selectionEnd || 0);
+    let idx = text.toLowerCase().indexOf(query.toLowerCase(), from);
+    if (idx === -1) idx = text.toLowerCase().indexOf(query.toLowerCase(), 0);
+    if (idx >= 0) {
+      ta.focus();
+      ta.setSelectionRange(idx, idx + query.length);
+      updateVimBar(`/${query} (matched at ${idx})`);
+    } else {
+      updateVimBar(`Pattern not found: ${query}`);
+    }
+  }
+
+  function vimMoveVertical(ta, delta) {
+    const text = ta.value || "";
+    const pos = ta.selectionStart || 0;
+    const cur = vimLineBounds(text, pos);
+    const col = pos - cur.start;
+    if (delta > 0) {
+      if (cur.end >= text.length) return;
+      const next = vimLineBounds(text, cur.end + 1);
+      const target = Math.min(next.end, next.start + col);
+      ta.setSelectionRange(VIM.mode === "visual" ? VIM.visualAnchor : target, target);
+    } else {
+      if (cur.start <= 0) return;
+      const prev = vimLineBounds(text, Math.max(0, cur.start - 1));
+      const target = Math.min(prev.end, prev.start + col);
+      ta.setSelectionRange(VIM.mode === "visual" ? VIM.visualAnchor : target, target);
+    }
+  }
+
+  if ($("btn-doc-vim")) {
+    $("btn-doc-vim").addEventListener("click", () => {
+      setVimEnabled(!VIM.enabled);
+      if (VIM.enabled && $("inp-edit-md")) $("inp-edit-md").focus();
+    });
+  }
+
+  if ($("btn-doc-open-vim")) {
+    $("btn-doc-open-vim").addEventListener("click", async () => {
+      if (!STATE.activeDocId) return;
+      const d = (STATE.activeDocData && STATE.activeDocData.doc) || {};
+      const res = await apiJson("/api/one/local/vim", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ doc_id: STATE.activeDocId, path: d.source_path || "" }),
+      });
+      if (res.ok && res.data && res.data.ok) {
+        showToast(`Opened in classic Vim: ${res.data.path}`);
+      } else {
+        showToast((res.data && res.data.error && res.data.error.message) || "Could not launch Vim.");
+      }
+    });
+  }
+
+  if ($("doc-vim-cmd")) {
+    $("doc-vim-cmd").addEventListener("keydown", (e) => {
+      const inp = e.currentTarget;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        VIM.mode = "normal";
+        inp.value = "";
+        updateVimBar("NORMAL");
+        if ($("inp-edit-md")) $("inp-edit-md").focus();
+        return;
+      }
+      if (e.key !== "Enter") return;
+      e.preventDefault();
+      const raw = (inp.value || "").trim();
+      inp.value = "";
+      VIM.mode = "normal";
+      const ta = $("inp-edit-md");
+      if (raw === ":w" || raw === ":write") {
+        $("form-doc-save").requestSubmit();
+        updateVimBar(":w — saved");
+      } else if (raw === ":wq" || raw === ":x") {
+        $("form-doc-save").requestSubmit();
+        updateVimBar(":wq — saved");
+      } else if (raw === ":q" || raw === ":q!") {
+        setVimEnabled(false);
+      } else if (raw.startsWith("/")) {
+        if (ta) vimJumpSearch(ta, raw.slice(1));
+      } else if (/^:\d+$/.test(raw) && ta) {
+        const lineNo = Math.max(1, parseInt(raw.slice(1), 10));
+        const lines = (ta.value || "").split("\n");
+        let off = 0;
+        for (let i = 0; i < Math.min(lineNo - 1, lines.length - 1); i++) off += lines[i].length + 1;
+        ta.focus();
+        ta.setSelectionRange(off, off);
+        updateVimBar(`Line ${lineNo}`);
+      } else {
+        updateVimBar(`Unknown command: ${raw}`);
+      }
+      if (ta) ta.focus();
+    });
+  }
+
+  if ($("inp-edit-md")) {
+    $("inp-edit-md").addEventListener("keyup", () => { if (VIM.enabled) updateVimBar(); });
+    $("inp-edit-md").addEventListener("click", () => { if (VIM.enabled) updateVimBar(); });
+    $("inp-edit-md").addEventListener("keydown", (e) => {
+      if (!VIM.enabled) return;
+      const ta = e.currentTarget;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        VIM.mode = "normal";
+        VIM.pendingOp = "";
+        const pos = ta.selectionStart || 0;
+        ta.setSelectionRange(pos, pos);
+        updateVimBar("-- NORMAL --");
+        return;
+      }
+      if (VIM.mode === "insert") return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      const text = ta.value || "";
+      const pos = ta.selectionStart || 0;
+      const key = e.key;
+
+      if (key === ":" || key === "/") {
+        e.preventDefault();
+        VIM.mode = "command";
+        VIM.pendingOp = "";
+        updateVimBar();
+        const cmdEl = $("doc-vim-cmd");
+        if (cmdEl) {
+          cmdEl.value = key;
+          cmdEl.focus();
+          cmdEl.setSelectionRange(1, 1);
+        }
+        return;
+      }
+
+      if (key.length === 1 || key === "Backspace" || key === "Enter") {
+        e.preventDefault();
+      } else {
+        return;
+      }
+
+      const cur = vimLineBounds(text, pos);
+      if (VIM.pendingOp === "g") {
+        VIM.pendingOp = "";
+        if (key === "g") {
+          ta.setSelectionRange(0, 0);
+          updateVimBar("Top");
+        }
+        return;
+      }
+      if (VIM.pendingOp === "d") {
+        VIM.pendingOp = "";
+        if (key === "d") {
+          vimPushUndo(ta);
+          const delEnd = cur.end < text.length ? cur.end + 1 : cur.end;
+          const delStart = cur.end >= text.length && cur.start > 0 ? cur.start - 1 : cur.start;
+          VIM.yankBuf = text.slice(cur.start, cur.end);
+          ta.value = text.slice(0, delStart) + text.slice(delEnd);
+          ta.setSelectionRange(cur.start, cur.start);
+          updateDocWordStats();
+          updateVimBar("1 line deleted");
+        }
+        return;
+      }
+      if (VIM.pendingOp === "y") {
+        VIM.pendingOp = "";
+        if (key === "y") {
+          VIM.yankBuf = text.slice(cur.start, cur.end);
+          updateVimBar("1 line yanked");
+        }
+        return;
+      }
+
+      if (key === "i") { VIM.mode = "insert"; updateVimBar("-- INSERT --"); return; }
+      if (key === "I") { VIM.mode = "insert"; ta.setSelectionRange(cur.start, cur.start); updateVimBar("-- INSERT --"); return; }
+      if (key === "a") { VIM.mode = "insert"; const np = Math.min(text.length, pos + 1); ta.setSelectionRange(np, np); updateVimBar("-- INSERT --"); return; }
+      if (key === "A") { VIM.mode = "insert"; ta.setSelectionRange(cur.end, cur.end); updateVimBar("-- INSERT --"); return; }
+      if (key === "o") {
+        vimPushUndo(ta);
+        ta.value = text.slice(0, cur.end) + "\n" + text.slice(cur.end);
+        ta.setSelectionRange(cur.end + 1, cur.end + 1);
+        VIM.mode = "insert";
+        updateDocWordStats();
+        updateVimBar("-- INSERT --");
+        return;
+      }
+      if (key === "O") {
+        vimPushUndo(ta);
+        ta.value = text.slice(0, cur.start) + "\n" + text.slice(cur.start);
+        ta.setSelectionRange(cur.start, cur.start);
+        VIM.mode = "insert";
+        updateDocWordStats();
+        updateVimBar("-- INSERT --");
+        return;
+      }
+      if (key === "v") {
+        VIM.mode = VIM.mode === "visual" ? "normal" : "visual";
+        VIM.visualAnchor = pos;
+        updateVimBar(VIM.mode === "visual" ? "-- VISUAL --" : "-- NORMAL --");
+        return;
+      }
+      if (key === "h") { const np = Math.max(0, pos - 1); ta.setSelectionRange(VIM.mode === "visual" ? Math.min(VIM.visualAnchor, np) : np, VIM.mode === "visual" ? Math.max(VIM.visualAnchor, np) : np); updateVimBar(); return; }
+      if (key === "l") { const np = Math.min(text.length, pos + 1); ta.setSelectionRange(VIM.mode === "visual" ? Math.min(VIM.visualAnchor, np) : np, VIM.mode === "visual" ? Math.max(VIM.visualAnchor, np) : np); updateVimBar(); return; }
+      if (key === "j") { vimMoveVertical(ta, 1); updateVimBar(); return; }
+      if (key === "k") { vimMoveVertical(ta, -1); updateVimBar(); return; }
+      if (key === "0" || key === "^") { ta.setSelectionRange(cur.start, cur.start); updateVimBar(); return; }
+      if (key === "$") { ta.setSelectionRange(cur.end, cur.end); updateVimBar(); return; }
+      if (key === "G") { ta.setSelectionRange(text.length, text.length); updateVimBar("Bottom"); return; }
+      if (key === "w") {
+        const m = text.slice(pos).match(/^\S*\s+/);
+        const np = m ? Math.min(text.length, pos + m[0].length) : text.length;
+        ta.setSelectionRange(np, np);
+        updateVimBar();
+        return;
+      }
+      if (key === "b") {
+        const left = text.slice(0, pos).replace(/\s+$/, "");
+        const idx = Math.max(left.lastIndexOf(" "), left.lastIndexOf("\n")) + 1;
+        ta.setSelectionRange(idx, idx);
+        updateVimBar();
+        return;
+      }
+      if (key === "x") {
+        if (pos < text.length) {
+          vimPushUndo(ta);
+          ta.value = text.slice(0, pos) + text.slice(pos + 1);
+          ta.setSelectionRange(pos, pos);
+          updateDocWordStats();
+          updateVimBar();
+        }
+        return;
+      }
+      if (key === "p") {
+        if (VIM.yankBuf) {
+          vimPushUndo(ta);
+          const ins = "\n" + VIM.yankBuf;
+          ta.value = text.slice(0, cur.end) + ins + text.slice(cur.end);
+          ta.setSelectionRange(cur.end + 1, cur.end + 1);
+          updateDocWordStats();
+          updateVimBar("Pasted");
+        }
+        return;
+      }
+      if (key === "u") {
+        const prev = VIM.undoStack.pop();
+        if (prev) {
+          ta.value = prev.val;
+          ta.setSelectionRange(prev.pos, prev.pos);
+          updateDocWordStats();
+          updateVimBar("Undid last change");
+        } else {
+          updateVimBar("Already at oldest change");
+        }
+        return;
+      }
+      if (key === "n" && VIM.lastSearch) { vimJumpSearch(ta, VIM.lastSearch); return; }
+      if (key === "g" || key === "d" || key === "y") {
+        VIM.pendingOp = key;
+        updateVimBar(`Operator: ${key}…`);
+      }
+    });
+  }
+
+  async function openLocalFilePath(filePath) {
+    const clean = String(filePath || "").trim();
+    if (!clean) return;
+    const res = await apiJson("/api/one/local/open", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ path: clean, project: STATE.project }),
+    });
+    if (!res.ok || !res.data || !res.data.doc) {
+      showToast((res.data && res.data.error && res.data.error.message) || `Could not open ${clean}`);
+      return;
+    }
+    setActiveTab("notebooks");
+    await loadWorkspace();
+    await openDoc(res.data.doc.id);
+    showToast(`Opened ${res.data.doc.title}`);
+  }
+
+  async function pollPendingLocalOpen() {
+    const res = await apiJson(`/api/one/local/pending?since=${VIM.lastOpenSeq}`);
+    if (!res.ok || !res.data || !res.data.event) return;
+    const ev = res.data.event;
+    if (ev.seq && ev.seq > VIM.lastOpenSeq) {
+      VIM.lastOpenSeq = ev.seq;
+      if (ev.doc_id) {
+        setActiveTab("notebooks");
+        await loadWorkspace();
+        await openDoc(ev.doc_id);
+        showToast(`Opened ${ev.title || ev.path}`);
+      }
+    }
+  }
+
+  try {
+    if (localStorage.getItem(VIM_STORAGE_KEY) === "1") setVimEnabled(true);
+  } catch (_) {}
+
   syncDesktopDetails(".one-info-wrap", "(min-width: 761px)");
   syncTabFromHash();
-  loadWorkspace();
+  (async () => {
+    await loadWorkspace();
+    const pendingRes = await apiJson("/api/one/local/pending?since=0");
+    if (pendingRes.ok && pendingRes.data && pendingRes.data.event && pendingRes.data.event.seq) {
+      VIM.lastOpenSeq = pendingRes.data.event.seq;
+    }
+    const openParam = urlParams.get("open");
+    if (openParam) {
+      await openLocalFilePath(openParam);
+    }
+    setInterval(pollPendingLocalOpen, 1200);
+  })();
 })();

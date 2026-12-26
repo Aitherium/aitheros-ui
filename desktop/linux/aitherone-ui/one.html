@@ -132,13 +132,16 @@
                 <button type="button" id="btn-doc-mode-split" class="one-seg-btn" data-doc-mode="split" disabled>Split</button>
                 <button type="button" id="btn-doc-mode-preview" class="one-seg-btn" data-doc-mode="preview" disabled>Preview</button>
               </div>
+              <button type="button" id="btn-doc-vim" class="one-btn-ghost" title="Toggle Vim modal editing (NORMAL / INSERT / VISUAL / :w /search)" aria-pressed="false" disabled>Vim: OFF</button>
+              <button type="button" id="btn-doc-open-vim" class="one-btn-ghost" title="Open this document in classic terminal Vim" disabled>&gt;_ Vim</button>
               <a id="btn-export-docx" class="one-btn-link one-btn-ok" href="#" hidden>Export .docx</a>
               <a id="btn-export-doc" class="one-btn-link" href="#" hidden>.doc</a>
               <a id="btn-export-md" class="one-btn-link" href="#" hidden>.md</a>
               <button type="button" id="btn-doc-print" class="one-btn-ghost" disabled>Print / PDF</button>
             </div>
           </div>
-          <p id="editor-meta" class="one-muted">Select a document to edit with Markdown toolbar, Split View, native Word .docx export/import, or promote to Blog Studio.</p>
+          <p id="editor-meta" class="one-muted">Select a document to edit with Markdown toolbar, Vim Mode, Split View, native .docx/.odt/.pdf/.md support, or open in classic Vim.</p>
+          <div id="doc-source-pill" class="one-source-pill" hidden></div>
 
           <form id="form-doc-save" class="one-col">
             <input id="inp-edit-title" type="text" placeholder="Document title" disabled>
@@ -166,8 +169,18 @@
             </div>
 
             <div id="doc-editor-stage" class="one-doc-stage mode-edit">
-              <textarea id="inp-edit-md" rows="14" placeholder="Select a document to read or edit Markdown… (Ctrl+B bold, Ctrl+I italic, Ctrl+S save)" disabled></textarea>
+              <textarea id="inp-edit-md" rows="14" placeholder="Select a document to read or edit Markdown… (Ctrl+B bold, Ctrl+I italic, Ctrl+S save, or toggle Vim Mode)" disabled></textarea>
               <div id="doc-preview-box" class="one-preview" hidden></div>
+              <div id="doc-pdf-box" class="one-pdf-box" hidden>
+                <iframe id="doc-pdf-frame" title="PDF document viewer"></iframe>
+              </div>
+            </div>
+
+            <div id="doc-vim-bar" class="one-vim-bar" hidden>
+              <span id="doc-vim-mode" class="one-vim-mode mode-normal">NORMAL</span>
+              <input id="doc-vim-cmd" class="one-vim-cmd" type="text" placeholder=":w save · :wq · /find · Esc normal · i insert · h j k l w b dd yy p u" autocomplete="off" spellcheck="false" hidden>
+              <span id="doc-vim-msg" class="one-vim-msg">i insert · h/j/k/l move · dd/yy/p · :w save · /search</span>
+              <span id="doc-vim-pos" class="one-vim-pos">Ln 1, Col 1</span>
             </div>
 
             <div class="one-row">

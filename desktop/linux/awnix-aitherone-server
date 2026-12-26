@@ -1590,6 +1590,7 @@ def init_db(conn: sqlite3.Connection) -> None:
         _ensure_col(tbl, "conflict_of", "TEXT NOT NULL DEFAULT ''")
         _ensure_col(tbl, "conflict_meta_json", "TEXT NOT NULL DEFAULT '{}'")
 
+    _ensure_col("docs", "source_path", "TEXT NOT NULL DEFAULT ''")
     _ensure_col("sheets", "tabs_json", "TEXT NOT NULL DEFAULT ''")
     _ensure_col("sheets", "styles_json", "TEXT NOT NULL DEFAULT '{}'")
     _ensure_col("db_rows", "local_dirty", "INTEGER NOT NULL DEFAULT 0")
@@ -4775,6 +4776,208 @@ def render_docx_bytes(row: sqlite3.Row) -> bytes:
         ("word/styles.xml", styles_xml.encode("utf-8")),
         ("word/document.xml", document_xml.encode("utf-8")),
     ])
+
+
+_PENDING_OPEN_LOCK = threading.Lock()
+_PENDING_LOCAL_OPEN: Dict[str, Any] = {"seq": 0, "doc_id": "", "path": "", "kind": "", "title": "", "raw_url": "", "ts": ""}
+
+
+def _safe_local_doc_path(raw: str) -> Tuple[Optional[Path], str]:
+    """Validate and resolve a local user file path under $HOME or /tmp."""
+    s = str(raw or "").strip()
+    if not s:
+        return None, "Empty file path"
+    if s.startswith("file://"):
+        s = urllib.parse.unquote(urllib.parse.urlsplit(s).path)
+    try:
+        p = Path(s).expanduser().resolve()
+    except Exception as exc:
+        return None, f"Invalid path: {exc}"
+    home_res = Path.home().resolve()
+    tmp_res = Path("/tmp").resolve()
+    allowed = False
+    for root in (home_res, tmp_res):
+        try:
+            p.relative_to(root)
+            allowed = True
+            break
+        except ValueError:
+            continue
+    if not allowed:
+        return None, "Path must reside inside home directory or /tmp"
+    return p, ""
+
+
+def _parse_odt_bytes(raw_bytes: bytes, fallback_title: str = "Imported ODT") -> Tuple[str, str]:
+    """Extract text and headings from an OpenDocument .odt ZIP archive via stdlib."""
+    if not raw_bytes or not raw_bytes.startswith(b"PK"):
+        raise ValueError("Invalid .odt file")
+    with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+        if "content.xml" not in zf.namelist():
+            raise ValueError("Invalid .odt archive: missing content.xml")
+        xml_bytes = zf.read("content.xml")
+    root = ET.fromstring(xml_bytes)
+    lines: List[str] = []
+    first_h = ""
+    for el in root.iter():
+        tag = el.tag.rsplit("}", 1)[-1]
+        if tag in ("h", "p"):
+            txt = "".join(el.itertext()).strip()
+            if not txt:
+                continue
+            if tag == "h":
+                if not first_h:
+                    first_h = txt
+                lines.append(f"# {txt}")
+            else:
+                lines.append(txt)
+    return first_h or fallback_title, "\n\n".join(lines)
+
+
+def _parse_rtf_text(raw_text: str) -> str:
+    """Best-effort stdlib RTF to readable text/Markdown converter."""
+    txt = re.sub(r"\\par[d]?\b", "\n", raw_text)
+    txt = re.sub(r"\\tab\b", "    ", txt)
+    txt = re.sub(r"\\'([0-9a-fA-F]{2})", lambda m: bytes.fromhex(m.group(1)).decode("latin1", errors="ignore"), txt)
+    txt = re.sub(r"\{\\\*?[^{}]*\}", "", txt)
+    txt = re.sub(r"\\[a-zA-Z]+-?\d* ?", "", txt)
+    txt = txt.replace("{", "").replace("}", "")
+    return "\n".join(ln.rstrip() for ln in txt.splitlines()).strip()
+
+
+def _write_doc_back_to_disk(src_path: str, title: str, md: str, version: int) -> Tuple[bool, str]:
+    """Atomically write an edited AitherOne doc back to its linked local file on disk."""
+    safe_p, err = _safe_local_doc_path(src_path)
+    if err or safe_p is None:
+        return False, err or "Invalid source_path"
+    ext = safe_p.suffix.lower()
+    if ext == ".pdf":
+        return False, ""
+    try:
+        safe_p.parent.mkdir(parents=True, exist_ok=True)
+        if ext == ".docx":
+            data = render_docx_bytes({"title": title, "content_md": md, "version": version})  # type: ignore[arg-type]
+        else:
+            data = md.encode("utf-8")
+        tmp = safe_p.parent / f".{safe_p.name}.aitherone.tmp.{os.getpid()}"
+        tmp.write_bytes(data)
+        os.replace(tmp, safe_p)
+        return True, ""
+    except Exception as exc:
+        return False, str(exc)
+
+
+def _open_local_file_into_db(
+    c: sqlite3.Connection,
+    raw_path: str,
+    proj: str,
+    actor: str,
+) -> Tuple[Dict[str, Any], int]:
+    """Read a local file on disk, upsert a linked AitherOne doc, and queue live focus event."""
+    safe_p, err = _safe_local_doc_path(raw_path)
+    if err or safe_p is None:
+        return {"ok": False, "error": {"message": err or "Invalid path"}}, 400
+    if not safe_p.is_file():
+        return {"ok": False, "error": {"message": f"File not found: {safe_p}"}}, 404
+    size = safe_p.stat().st_size
+    if size > 25 * 1024 * 1024:
+        return {"ok": False, "error": {"message": "File exceeds 25 MiB limit"}}, 413
+
+    ext = safe_p.suffix.lower()
+    title = safe_p.stem.replace("_", " ").replace("-", " ").strip() or safe_p.name
+    icon = "📄"
+    kind = "text"
+    raw_url = ""
+    md = ""
+
+    try:
+        if ext == ".docx":
+            title, md = parse_docx_bytes(safe_p.read_bytes(), fallback_title=title)
+            icon = "📝"
+            kind = "docx"
+        elif ext == ".odt":
+            title, md = _parse_odt_bytes(safe_p.read_bytes(), fallback_title=title)
+            icon = "📝"
+            kind = "odt"
+        elif ext == ".rtf":
+            md = _parse_rtf_text(safe_p.read_text(encoding="utf-8", errors="replace"))
+            icon = "📝"
+            kind = "rtf"
+        elif ext == ".pdf":
+            icon = "📕"
+            kind = "pdf"
+            raw_url = f"/api/one/local/raw?path={urllib.parse.quote(str(safe_p))}"
+            md = f"# {safe_p.name}\n\nPDF document opened from `{safe_p}` ({max(1, size // 1024)} KB).\n"
+        else:
+            raw_bytes = safe_p.read_bytes()
+            if b"\x00" in raw_bytes[:4096]:
+                return {"ok": False, "error": {"message": f"Binary file cannot be edited as text: {safe_p.name}"}}, 415
+            md = raw_bytes.decode("utf-8", errors="replace")
+            if ext in (".md", ".markdown"):
+                m_h1 = re.search(r"^#\s+(.+)$", md, re.MULTILINE)
+                if m_h1:
+                    title = m_h1.group(1).strip()[:120]
+            elif ext in (".py", ".js", ".ts", ".tsx", ".jsx", ".rs", ".go", ".c", ".h", ".cpp", ".sh", ".json", ".yaml", ".yml", ".toml", ".css", ".sql"):
+                icon = "⌘"
+                title = safe_p.name
+    except Exception as exc:
+        return {"ok": False, "error": {"message": f"Failed to read {safe_p.name}: {exc}"}}, 400
+
+    ts = now_iso()
+    src_str = str(safe_p)
+    existing = c.execute("SELECT * FROM docs WHERE source_path=? ORDER BY updated_at DESC LIMIT 1", (src_str,)).fetchone()
+    if existing is not None:
+        did = str(existing["id"])
+        nv = int(existing["version"] or 1) + 1
+        c.execute(
+            "UPDATE docs SET title=?, icon=?, content_md=?, version=?, updated_by=?, updated_at=?, project_slug=? WHERE id=?",
+            (title, icon, md, nv, actor, ts, proj, did),
+        )
+        c.execute(
+            "INSERT INTO doc_revisions (id, doc_id, version, title, content_md, edited_by, summary, created_at) VALUES (?,?,?,?,?,?,?,?)",
+            (make_id("rev"), did, nv, title, md, actor, f"Opened from {safe_p.name}", ts),
+        )
+        c.commit()
+    else:
+        did = make_id("doc")
+        sl = f"{slugify(title)}-{did[-4:]}"
+        nv = 1
+        c.execute(
+            "INSERT INTO docs (id, project_slug, slug, title, icon, content_md, version, created_by, updated_by, created_at, updated_at, local_dirty, remote_updated_at, sync_state, source_path) VALUES (?,?,?,?,?,?,?,?,?,?,?,1,'','local_only',?)",
+            (did, proj, sl, title, icon, md, nv, actor, actor, ts, ts, src_str),
+        )
+        c.execute(
+            "INSERT INTO doc_revisions (id, doc_id, version, title, content_md, edited_by, summary, created_at) VALUES (?,?,?,?,?,?,?,?)",
+            (make_id("rev"), did, nv, title, md, actor, f"Opened from {safe_p.name}", ts),
+        )
+        c.commit()
+
+    with _PENDING_OPEN_LOCK:
+        seq = int(_PENDING_LOCAL_OPEN.get("seq") or 0) + 1
+        _PENDING_LOCAL_OPEN.update({
+            "seq": seq,
+            "doc_id": did,
+            "path": src_str,
+            "kind": kind,
+            "title": title,
+            "raw_url": raw_url,
+            "ts": ts,
+        })
+
+    return {
+        "ok": True,
+        "kind": kind,
+        "raw_url": raw_url,
+        "doc": {
+            "id": did,
+            "project_slug": proj,
+            "title": title,
+            "icon": icon,
+            "content_md": md,
+            "version": nv,
+            "source_path": src_str,
+        },
+    }, 200
 
 
 def parse_docx_bytes(raw_bytes: bytes, fallback_title: str = "Imported Document") -> Tuple[str, str]:
@@ -8307,6 +8510,31 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
                 self._json({"ok": True, "project": proj, "notebooks": rows})
                 return
 
+            if p == "/api/one/local/pending":
+                since_raw = (qs.get("since") or ["0"])[0]
+                try:
+                    since = int(since_raw)
+                except ValueError:
+                    since = 0
+                with _PENDING_OPEN_LOCK:
+                    ev = dict(_PENDING_LOCAL_OPEN)
+                self._json({"ok": True, "has_new": ev.get("seq", 0) > since, "event": ev})
+                return
+
+            if p == "/api/one/local/raw":
+                raw_path = (qs.get("path") or [""])[0]
+                safe_p, err = _safe_local_doc_path(raw_path)
+                if err or safe_p is None:
+                    self._json({"ok": False, "error": {"message": err or "Invalid path"}}, 400); return
+                if not safe_p.is_file():
+                    self._json({"ok": False, "error": {"message": "File not found"}}, 404); return
+                if safe_p.stat().st_size > 25 * 1024 * 1024:
+                    self._json({"ok": False, "error": {"message": "File too large (>25 MiB)"}}, 413); return
+                ext = safe_p.suffix.lower()
+                ct = "application/pdf" if ext == ".pdf" else "text/plain; charset=utf-8"
+                self._send(200, safe_p.read_bytes(), ct, {"X-Content-Type-Options": "nosniff"})
+                return
+
             if p == "/api/one/docs":
                 rows = []
                 for r in c.execute("SELECT * FROM docs WHERE project_slug=? ORDER BY updated_at DESC", (proj,)).fetchall():
@@ -8977,6 +9205,54 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
 
         with _DB_LOCK:
             c = db()
+            if p == "/api/one/local/open":
+                raw_path = str(body.get("path") or "").strip()
+                proj = slugify(body.get("project") or "aitherium")
+                res, status = _open_local_file_into_db(c, raw_path, proj, actor)
+                self._json(res, status)
+                return
+
+            if p == "/api/one/local/vim":
+                raw_path = str(body.get("path") or "").strip()
+                doc_id = str(body.get("doc_id") or "").strip()
+                target_path: Optional[Path] = None
+                if raw_path:
+                    sp, err = _safe_local_doc_path(raw_path)
+                    if err or sp is None:
+                        self._json({"ok": False, "error": {"message": err or "Invalid path"}}, 400); return
+                    target_path = sp
+                elif doc_id:
+                    r = c.execute("SELECT * FROM docs WHERE id=? OR slug=? LIMIT 1", (doc_id, doc_id)).fetchone()
+                    if r:
+                        sp_str = str(r["source_path"] or "").strip() if "source_path" in r.keys() else ""
+                        if sp_str:
+                            sp, err = _safe_local_doc_path(sp_str)
+                            if not err and sp is not None:
+                                target_path = sp
+                        if target_path is None:
+                            scratch_dir = Path.home() / ".local/share/aitherone/vim-drafts"
+                            scratch_dir.mkdir(parents=True, exist_ok=True)
+                            target_path = scratch_dir / f"{slugify(r['title'] or r['id'])}.md"
+                            target_path.write_text(str(r["content_md"] or ""), encoding="utf-8")
+                            c.execute("UPDATE docs SET source_path=? WHERE id=?", (str(target_path), r["id"]))
+                            c.commit()
+                if target_path is None:
+                    self._json({"ok": False, "error": {"message": "No file or document selected"}}, 400); return
+                vim_bin = Path.home() / ".local/bin/vim"
+                vcmd = str(vim_bin) if vim_bin.is_file() else (shutil.which("vim") or shutil.which("nvim") or "vi")
+                term = shutil.which("foot") or shutil.which("x-terminal-emulator") or "foot"
+                try:
+                    subprocess.Popen(
+                        [term, "-T", f"Vim — {target_path.name}", "-e", vcmd, str(target_path)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    self._json({"ok": True, "path": str(target_path), "editor": vcmd})
+                except Exception as exc:
+                    self._json({"ok": False, "error": {"message": str(exc)}}, 500)
+                return
+
             if p == "/api/one/notebooks":
                 proj = slugify(body.get("project") or "aitherium")
                 title = str(body.get("title") or "").strip()
@@ -9226,8 +9502,13 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
                 c.execute("UPDATE docs SET title=?, content_md=?, version=?, updated_by=?, updated_at=?, local_dirty=1, sync_state=? WHERE id=?", (title, md, nv, actor, ts, next_state, r["id"]))
                 c.execute("INSERT INTO doc_revisions (id, doc_id, version, title, content_md, edited_by, summary, created_at) VALUES (?,?,?,?,?,?,?,?)", (make_id("rev"), r["id"], nv, title, md, actor, str(body.get("summary") or "Edited locally"), ts))
                 c.commit()
+                disk_saved = False
+                disk_error = ""
+                src_path = str(r["source_path"] or "").strip() if "source_path" in r.keys() else ""
+                if src_path:
+                    disk_saved, disk_error = _write_doc_back_to_disk(src_path, title, md, nv)
                 _trigger_core8_background_sync("doc_update")
-                self._json({"ok": True, "doc": {"id": r["id"], "title": title, "content_md": md, "version": nv, "updated_by": actor, "updated_at": ts, "local_dirty": 1, "sync_state": next_state}})
+                self._json({"ok": True, "disk_saved": disk_saved, "disk_error": disk_error, "doc": {"id": r["id"], "title": title, "content_md": md, "version": nv, "source_path": src_path, "updated_by": actor, "updated_at": ts, "local_dirty": 1, "sync_state": next_state}})
                 return
 
             m_sh = re.match(r"^/api/one/sheets/([^/]+)$", p)
