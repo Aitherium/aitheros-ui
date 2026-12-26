@@ -354,6 +354,35 @@ const COMMANDS = Object.freeze([
     surfaces: ["tray", "avatar-menu", "palette"],
     label: (ctx = {}) => (ctx.avatarDocked ? "Float the avatar on the desktop" : "Dock the avatar in the browser"),
   }),
+  Object.freeze({
+    id: "avatar.drawer.toggle", group: "avatar", icon: "layers",
+    surfaces: ["tray", "avatar-menu", "palette"],
+    label: (ctx = {}) => (ctx.avatarDrawerDocked ? "Detach Aither from Left Drawer" : "Attach Aither to Left Drawer"),
+  }),
+  Object.freeze({
+    id: "avatar.drawer.attach", group: "avatar", icon: "layers",
+    surfaces: ["palette"],
+    whySingle: "Explicit attach verb for left-drawer UI, awdesk CLI, and command palette; tray and avatar menu carry the stateful avatar.drawer.toggle row.",
+    label: () => "Attach Aither to Left Drawer",
+  }),
+  Object.freeze({
+    id: "avatar.drawer.detach", group: "avatar", icon: "layers",
+    surfaces: ["palette"],
+    whySingle: "Explicit detach verb (with optional cursor drop coordinates) for left-drawer drag-out, awdesk CLI, and command palette; tray and avatar menu carry avatar.drawer.toggle.",
+    label: () => "Detach Aither from Left Drawer",
+  }),
+  Object.freeze({
+    id: "avatar.zoom", group: "avatar", icon: "maximize",
+    surfaces: ["palette"],
+    whySingle: "Parameterized zoom factor verb for 2-finger pinch/scroll, awdesk CLI, and command palette; menus carry the discrete window-size presets.",
+    label: () => "Zoom Aither avatar",
+  }),
+  Object.freeze({
+    id: "avatar.bounds.sync", group: "avatar", icon: "maximize",
+    surfaces: ["palette"],
+    whySingle: "Compositor geometry synchronization verb invoked after direct Hyprland 2-finger pinch zoom; not a manual menu row.",
+    label: () => "Sync avatar window bounds",
+  }),
   // 🚩 The commands this registry was born for. They are on the tray as well as
   // the avatar's own menu because that menu needs a right-click that lands on a
   // BODY: with the avatar hidden, tiny or off-screen there was no path at all.

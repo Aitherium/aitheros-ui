@@ -3493,7 +3493,7 @@ function createEncasingShell({
     }
     if (activeDispatchCmds.has(cmd)) return;
     activeDispatchCmds.add(cmd);
-    try { runCommand(cmd); } catch { /* ignore */ }
+    try { runCommand(cmd, arg); } catch { /* ignore */ }
     finally { activeDispatchCmds.delete(cmd); }
   }
 

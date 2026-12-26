@@ -16,6 +16,11 @@ contextBridge.exposeInMainWorld("deskBridge", {
   startWindowDrag: (mode = "move") => ipcRenderer.send("desk:drag-start", { mode: mode === "resize" ? "resize" : "move" }),
   moveWindowDrag: () => ipcRenderer.send("desk:drag-move"),
   endWindowDrag: () => ipcRenderer.send("desk:drag-end"),
+  zoomAvatarWindow: (opts) => ipcRenderer.send("desk:avatar-zoom", opts && typeof opts === "object" ? opts : {}),
+  reportAvatarBoxes: (boxes) => ipcRenderer.send("desk:avatar-boxes", Array.isArray(boxes) ? boxes : []),
+  drawerAttach: () => ipcRenderer.invoke("desk:deck-action", "avatar.drawer.attach"),
+  drawerDetach: (pos) => ipcRenderer.invoke("desk:deck-action", "avatar.drawer.detach", pos && typeof pos === "object" ? pos : undefined),
+  drawerToggle: () => ipcRenderer.invoke("desk:deck-action", "avatar.drawer.toggle"),
   // Stages by direct manipulation (src/stage/stage-direct.ts): drop a body on another to join it,
   // drag a stage's handle to move the group. Main applies both through the swarm host.
   stageDrop: (slotId, targetSlotId) => ipcRenderer.send("desk:stage-drop", String(slotId || ""), String(targetSlotId || "")),
@@ -346,6 +351,12 @@ window.addEventListener(
     if (middleDragActive || Date.now() - middleDragEndedAt < MIDDLE_WHEEL_COOLDOWN_MS) {
       event.preventDefault();
       event.stopImmediatePropagation();
+      return;
+    }
+    // Prevent Chromium page-zoom on trackpad 2-finger pinch (ctrlKey+wheel) so the
+    // avatar zoom handler can scale Aither cleanly without distorting the transparent DOM.
+    if (event.ctrlKey) {
+      event.preventDefault();
     }
   },
   { capture: true, passive: false },
