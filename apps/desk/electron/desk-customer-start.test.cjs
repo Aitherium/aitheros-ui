@@ -19,5 +19,5 @@ test("second launch: a customer desk brings up the full app window, not the avat
 });
 
 test("a customer desk with no character keeps the avatar stage hidden at launch", () => {
-  assert.match(main, /if \(deskPostureState\.customer \|\| process\.argv\.includes\("--gargbot"\)\) return;|if \(!deskPostureState\.customer \|\| listCharacters\(\)\.length > 0\) showOverlay\(\);/);
+  assert.match(main, /if \(deskPostureState\.customer \|\| process\.argv\.includes\("--tenant-shell"\)\) return;|if \(!deskPostureState\.customer \|\| listCharacters\(\)\.length > 0\) showOverlay\(\);/);
 });

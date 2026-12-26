@@ -161,16 +161,46 @@ const STANDALONE_SHIM_SCRIPT = `<script id="awdesk-copilot-chrome-shim">
   if (!c.alarms) c.alarms = { create: function(){}, clear: function(){ return Promise.resolve(true); }, onAlarm: mkEvent() };
   if (!c.cookies) c.cookies = { get: function(){ return Promise.resolve(null); }, getAll: function(){ return Promise.resolve([]); } };
   if (!c.management) c.management = { getSelf: function(){ return Promise.resolve({ id: "awdesk-embedded-copilot", installType: "normal" }); } };
-  fetch("/api/copilot-session", { credentials: "same-origin", cache: "no-store" })
-    .then(function(r){ return r.ok ? r.json() : null; })
-    .then(function(d){
+  (function hydrateSession(){
+    function applySession(d){
       if (!d || typeof d !== "object" || !c.storage || !c.storage.local) return;
       var patch = {};
       if (d.adk_token) patch.awc_adk_token = d.adk_token;
       if (d.harness_token) patch.awc_harness_token = d.harness_token;
       if (d.token) patch.awc_auth = { user_bearer: d.token, expires_at: Date.now() + 86400000, source: "desk", user: d.user || {} };
       if (Object.keys(patch).length) c.storage.local.set(patch);
-    }).catch(function(){});
+    }
+    var ipcSession = (c.identity && typeof c.identity.aitherDeskSession === "function")
+      ? function(){ return Promise.resolve(c.identity.aitherDeskSession()); }
+      : (window.aitherShell && typeof window.aitherShell.deskSession === "function")
+        ? function(){ return Promise.resolve(window.aitherShell.deskSession()); }
+        : null;
+    if (ipcSession) {
+      ipcSession().then(applySession).catch(function(){});
+      return;
+    }
+    var getBearer = function(){
+      if (window.aitherShell && typeof window.aitherShell.harnessToken === "function") {
+        return Promise.resolve(window.aitherShell.harnessToken())
+          .then(function(t){ return String(t || "").trim(); })
+          .catch(function(){ return ""; });
+      }
+      return new Promise(function(resolve){
+        if (!c.storage || !c.storage.local || typeof c.storage.local.get !== "function") return resolve("");
+        c.storage.local.get("awc_harness_token", function(items){
+          resolve(String((items && items.awc_harness_token) || "").trim());
+        });
+      });
+    };
+    getBearer().then(function(tok){
+      if (!tok) return null;
+      return fetch("/api/copilot-session", {
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: { Authorization: "Bearer " + tok }
+      }).then(function(r){ return r.ok ? r.json() : null; });
+    }).then(applySession).catch(function(){});
+  })();
 })();
 </script>`;
 
@@ -180,28 +210,34 @@ const STANDALONE_SHIM_SCRIPT = `<script id="awdesk-copilot-chrome-shim">
  */
 function resolveCopilotAsset(requestPath, { rootDir = awconnectDir(), fsImpl = fs } = {}) {
   if (!rootDir) return null;
-  const cleanUrl = String(requestPath || "").split("?")[0];
+  const rawUrl = String(requestPath || "");
+  if (rawUrl.includes("\0")) return null;
+  const cleanUrl = rawUrl.split("?")[0];
   if (!cleanUrl.startsWith("/copilot/")) return null;
   let rel = cleanUrl.slice("/copilot/".length);
   if (!rel || rel.endsWith("/")) rel += "sidepanel.html";
   try { rel = decodeURIComponent(rel); } catch { return null; }
+  if (rel.includes("\0")) return null;
   const rootResolved = path.resolve(rootDir);
   const full = path.resolve(rootResolved, rel);
   if (full !== rootResolved && !full.startsWith(rootResolved + path.sep)) return null;
   try {
-    const st = fsImpl.statSync(full);
+    const rootReal = typeof fsImpl.realpathSync === "function" ? fsImpl.realpathSync(rootResolved) : rootResolved;
+    const fullReal = typeof fsImpl.realpathSync === "function" ? fsImpl.realpathSync(full) : full;
+    if (fullReal !== rootReal && !fullReal.startsWith(rootReal + path.sep)) return null;
+    const st = fsImpl.statSync(fullReal);
     if (!st.isFile()) return null;
-    const ext = path.extname(full).toLowerCase();
+    const ext = path.extname(fullReal).toLowerCase();
     const contentType = MIME_TYPES[ext] || "application/octet-stream";
-    let body = fsImpl.readFileSync(full);
-    if (path.basename(full) === "sidepanel.html") {
+    let body = fsImpl.readFileSync(fullReal);
+    if (path.basename(fullReal) === "sidepanel.html") {
       const html = body.toString("utf8");
       const injected = html.includes("<head>")
         ? html.replace("<head>", `<head>\n${STANDALONE_SHIM_SCRIPT}`)
         : `${STANDALONE_SHIM_SCRIPT}\n${html}`;
       body = Buffer.from(injected, "utf8");
     }
-    return { ok: true, file: full, contentType, body };
+    return { ok: true, file: fullReal, contentType, body };
   } catch {
     return null;
   }

@@ -142,7 +142,7 @@ test("light mode: grow-all grows the Aitherium agents only (terminals and remote
   const h = harness();
   const all = await h.host.setAllForms("avatar");
   assert.equal(all.mode, "light");
-  assert.deepEqual(all.changed.sort(), ["aither", "atlas", "gargbot", "hera"]);
+  assert.deepEqual(all.changed.sort(), ["aither", "atlas", "goblin", "hera"]);
   assert.equal(h.goblinState.summoned, true);
   const state = h.host.state();
   assert.equal(state.roster.find((x) => x.id === "session-aaaa1111").form, "fairy");
@@ -150,7 +150,7 @@ test("light mode: grow-all grows the Aitherium agents only (terminals and remote
   const rows = h.presence();
   assert.ok(rows.some((x) => x.agent === "session-aaaa1111" && x.belongsTo === "aither"), "the terminal still orbits Aither");
   const shrunk = await h.host.setAllForms("fairy");
-  assert.deepEqual(shrunk.changed.sort(), ["aither", "atlas", "gargbot", "hera"]);
+  assert.deepEqual(shrunk.changed.sort(), ["aither", "atlas", "goblin", "hera"]);
   assert.equal(h.goblinState.summoned, false);
   assert.deepEqual(h.host.state().bodies, []);
   h.host.setMode("full");
@@ -167,10 +167,10 @@ test("a single named terminal the owner gave a body can always be grown, even in
 
 test("the goblin is summoned and dismissed on demand", async () => {
   const h = harness();
-  assert.equal((await h.host.setAgentForm("gargbot", "avatar")).ok, true);
+  assert.equal((await h.host.setAgentForm("goblin", "avatar")).ok, true);
   assert.equal(h.host.state().goblin.summoned, true);
-  assert.equal(h.host.state().roster.find((x) => x.id === "gargbot").form, "avatar");
-  assert.equal((await h.host.setAgentForm("gargbot", "fairy")).ok, true);
+  assert.equal(h.host.state().roster.find((x) => x.id === "goblin").form, "avatar");
+  assert.equal((await h.host.setAgentForm("goblin", "fairy")).ok, true);
   assert.equal(h.host.state().goblin.summoned, false);
 });
 

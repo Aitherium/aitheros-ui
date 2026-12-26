@@ -32,7 +32,7 @@ test("the roster is every source, merged: bots, fleet agents, sessions, remotes 
   const { r } = reader();
   const out = await r.read();
   const ids = out.roster.map((x) => x.id);
-  for (const id of ["aither", "atlas", "session-06d04c2d", "remote-dgx-spark", "gargbot"]) assert.ok(ids.includes(id), `missing ${id}`);
+  for (const id of ["aither", "atlas", "session-06d04c2d", "remote-dgx-spark", "goblin"]) assert.ok(ids.includes(id), `missing ${id}`);
   assert.ok(!ids.includes("system"));
   const atlas = out.roster.find((x) => x.id === "atlas");
   assert.equal(atlas.kind, "persona");
@@ -54,7 +54,7 @@ test("a dead source empties only itself and says why; the rest of the roster sta
   assert.equal(out.sources["genesis.active"].ok, false);
   assert.equal(out.sources.sessions.ok, true);
   assert.ok(out.roster.some((x) => x.id === "session-06d04c2d"));
-  assert.ok(out.roster.some((x) => x.id === "gargbot"));
+  assert.ok(out.roster.some((x) => x.id === "goblin"));
 });
 
 test("reads are cached for the ttl, and force re-reads", async () => {

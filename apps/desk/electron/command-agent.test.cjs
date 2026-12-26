@@ -232,7 +232,8 @@ test("CommandAgent: agent commands spawn claude headless with stream-json", asyn
   const argsStr = claude[0].args.join(" ");
   assert.match(argsStr, /stream-json/);
   assert.match(argsStr, /append-system-prompt/);
-  assert.match(String(claude[0].opts?.cwd), /AitherOS-Fresh/);
+  const expectedCwd = process.env.AWDESK_COMMAND_CWD || process.env.AITHEROS_ROOT || require("node:os").homedir();
+  assert.equal(claude[0].opts?.cwd, expectedCwd);
   assert.equal(result.ok, true);
   assert.equal(result.kind, "agent");
   assert.equal(result.reply, "Claude says: ok");

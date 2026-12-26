@@ -165,7 +165,7 @@ test("crew colours reproduce the shared vectors in agent-fairies.json (the web f
   const vectors = agentFairy.PALETTE.crewColor && agentFairy.PALETTE.crewColor.vectors;
   assert.ok(vectors && Object.keys(vectors).length >= 5, "the palette carries crew-colour vectors");
   for (const [name, color] of Object.entries(vectors)) assert.equal(agentFairy.colorForName(name), color, name);
-  assert.equal(agentFairy.colorForName("gargbot"), "#e05254");
+  assert.equal(agentFairy.colorForName("goblin"), "#e05269");
   assert.equal(agentFairy.colorForName("chaos"), "#e0c152");
 });
 

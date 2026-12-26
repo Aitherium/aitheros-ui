@@ -163,7 +163,13 @@ function compatShim(identity) {
   try { Object.defineProperty(c, "__aitherCompat", { value: true }); } catch { /* fine */ }
 }
 
-const electron = require("electron");
+let electron = null;
+try {
+  const mod = require("electron");
+  if (mod && typeof mod === "object") electron = mod;
+} catch {
+  electron = null;
+}
 const { contextBridge, ipcRenderer } = electron || {};
 
 /** The one channel the desk serves (awconnect-webauth.cjs CHANNEL; a test pins them). */

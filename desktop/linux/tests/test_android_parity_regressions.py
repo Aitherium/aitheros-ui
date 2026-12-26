@@ -123,7 +123,7 @@ const {{ createEncasingShell }} = require({json.dumps(str(encasing_cjs))});
     getNeedsYou: () => [],
     readTelemetry: () => ({{}}),
   }});
-  sh1.openGargbot();
+  sh1.openTenantShell();
   const mcExec1 = handles1.get("aither-shell:mc-exec");
   const mcSnap1 = handles1.get("aither-shell:mc-snapshot");
 
@@ -159,7 +159,7 @@ const {{ createEncasingShell }} = require({json.dumps(str(encasing_cjs))});
     getNeedsYou: () => [],
     readTelemetry: () => ({{}}),
   }});
-  sh2.openGargbot();
+  sh2.openTenantShell();
   const mcExec2 = handles2.get("aither-shell:mc-exec");
   const bypass2 = await mcExec2(null, "hearth.consent child_device=false profile_kind=owner calendar_read_only=true");
   assert.equal(bypass2.ok, false);
