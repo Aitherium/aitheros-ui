@@ -3645,6 +3645,17 @@ _DIRECT_DICTATE_RE = re.compile(
     r"(?:\s+(?:and\s+)?(?P<send>send|submit|press\s+enter))?\s*[.!?]*$",
     re.I,
 )
+_DIRECT_SPATIAL_RE = re.compile(
+    r"^\s*(?:(?:hey|hi|ok(?:ay)?)\s+)?(?:(?:aither|aether|ether)[\s,.:;-]+)?(?:please\s+)?"
+    r"(?:calibrate\s+(?:everything|all|eyes|gestures|my\s+pinch|pinch)|"
+    r"(?:start\s+|run\s+)?(?:full\s+calibration|personal\s+calibration|calibration\s+wizard|setup\s+wizard)|"
+    r"train\s+eyes(?:\s+64(?:\s+points)?)?|"
+    r"64\s+point(?:\s+eye)?\s+calibration|"
+    r"(?:precision|full)\s+eye\s+calibration|"
+    r"(?:cancel|stop)\s+(?:eye\s+)?(?:training|calibration)|"
+    r"(?:gestures?\s+(?:on|off)|(?:enable|disable|turn\s+on|turn\s+off|start|stop)\s+(?:hand\s+)?gestures?))\s*[.!?]*$",
+    re.I,
+)
 _DICTATE_ACTION_RE = re.compile(
     r"^(?:please\s+)?(?:(?:start|begin|turn\s+on|launch)\s+(?:voice\s+)?dictation|dictate)"
     r"(?:\s+(?:and\s+)?(?P<send>send|submit|press\s+enter))?\s*[.!?]*$",
@@ -8673,7 +8684,7 @@ def main(argv: List[str]) -> int:
             continue
         txt = _normalize_aither_brand(txt)
         is_wake = _is_cold_wake_utterance(txt)
-        is_direct_cmd = bool(_DIRECT_DICTATE_RE.match(txt))
+        is_direct_cmd = bool(_DIRECT_DICTATE_RE.match(txt) or _DIRECT_SPATIAL_RE.match(txt))
         if REQUIRE_WAKEWORD and not is_wake and not is_direct_cmd and not in_window:
             continue
         if in_window and not is_wake and not is_direct_cmd and _is_tiny_garbled_followup(txt, has_active_card=bool(cards)):
