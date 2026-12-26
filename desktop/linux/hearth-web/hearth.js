@@ -2488,10 +2488,11 @@
       const nonSelf = peers.filter((p) => !p.self && String(p.name || "").toLowerCase() !== host.toLowerCase()).slice(0, 3);
       for (const p of nonSelf) {
         const badgeCls = p.online ? "fairies-node-badge live" : "fairies-node-badge";
+        const rtt = typeof p.latency_ms === "number" ? ` · ${p.latency_ms.toFixed(1)} ms` : "";
         cards.push(
           `<div class="fairies-node-card">` +
           `<div class="fairies-node-top"><span class="fairies-node-name">⬡ ${escapeHtml(p.name)}</span><span class="${badgeCls}">${p.online ? "ONLINE" : "IDLE"}</span></div>` +
-          `<div class="fairies-node-sub">${escapeHtml(p.ip || "100.64.x.x")} · ${escapeHtml(p.role || "AitherMesh peer")}</div>` +
+          `<div class="fairies-node-sub">${escapeHtml(p.ip || "100.64.x.x")} · ${escapeHtml(p.role || "AitherMesh peer")}${escapeHtml(rtt)}</div>` +
           `</div>`
         );
       }

@@ -148,3 +148,55 @@ def test_fairies_local_edition_surfaces_and_http(tmp_path: Path) -> None:
     finally:
         srv.stop()
 
+
+def test_resolve_hearth_web_dir_prefers_share_when_installed_in_bin(tmp_path: Path, monkeypatch) -> None:
+    """Installed ~/.local/bin/awnix-hearth-desktop must prefer fleet-synced ~/.local/share/awnix/hearth-web over stale ~/.local/bin/hearth-web."""
+    monkeypatch.delenv("HEARTH_WEB_DIR", raising=False)
+    hd = _load("hearth_desktop_webdir_test", "awnix-hearth-desktop")
+    bin_dir = tmp_path / ".local" / "bin"
+    stale_bin_web = bin_dir / "hearth-web"
+    stale_bin_web.mkdir(parents=True)
+    (stale_bin_web / "index.html").write_text("stale", encoding="utf-8")
+
+    share_web = tmp_path / ".local" / "share" / "awnix" / "hearth-web"
+    share_web.mkdir(parents=True)
+    (share_web / "index.html").write_text("fresh", encoding="utf-8")
+
+    resolved_bin = hd.resolve_hearth_web_dir(home=tmp_path, script_dir=bin_dir)
+    assert resolved_bin == share_web.resolve()
+
+    # Running directly from a source checkout (non-bin script_dir) still prefers sibling hearth-web
+    src_dir = tmp_path / "repo" / "desktop" / "linux"
+    src_web = src_dir / "hearth-web"
+    src_web.mkdir(parents=True)
+    (src_web / "index.html").write_text("source", encoding="utf-8")
+    resolved_src = hd.resolve_hearth_web_dir(home=tmp_path, script_dir=src_dir)
+    assert resolved_src == src_web.resolve()
+
+
+def test_fairies_cluster_payload_ranks_live_mesh_peers_from_devices(monkeypatch) -> None:
+    """build_fairies_cluster_payload must extract non-self peers from telemetry devices and rank compute nodes first."""
+    hd = _load("hearth_desktop_webdir_test", "awnix-hearth-desktop")
+    fake_snap = {
+        "host": "awnix0",
+        "devices": [
+            {"id": "awnix0", "name": "This PC", "ip": "100.64.0.3", "online": True, "self": True, "kind": "pc"},
+            {"id": "aitheros-aws-core", "name": "aitheros-aws-core", "ip": "100.64.0.9", "online": True, "self": False, "kind": "pc", "latency_ms": None},
+            {"id": "desktop-wsl", "name": "desktop-wsl", "ip": "100.64.0.2", "online": True, "self": False, "kind": "desktop", "latency_ms": 18.4},
+            {"id": "dgx-spark", "name": "dgx-spark", "ip": "100.64.0.1", "online": True, "self": False, "kind": "dgx", "latency_ms": 12.2},
+            {"id": "awnix-garg", "name": "awnix-garg", "ip": "100.64.0.7", "online": True, "self": False, "kind": "pc", "latency_ms": 9.8},
+        ],
+        "mesh": {"connected": True, "online_peers": 4},
+        "services": {},
+    }
+    monkeypatch.setattr(hd, "collect_hearth_snapshot", lambda: fake_snap)
+    payload = hd.build_fairies_cluster_payload()
+    assert payload["ok"] is True
+    ln = payload["local_node"]
+    assert ln["hostname"] == "awnix0"
+    names = [p["name"] for p in ln["peers"]]
+    assert names[:3] == ["dgx-spark", "desktop-wsl", "awnix-garg"]
+    assert ln["peers"][0]["latency_ms"] == 12.2
+    assert "This PC" not in names and "awnix0" not in names
+
+
