@@ -23,6 +23,7 @@ from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -656,9 +657,14 @@ def _make_handler(engine: LocalSearchEngine):
                 return
 
         def _read_json(self) -> Dict[str, Any]:
-            length = int(self.headers.get("Content-Length") or "0")
-            if length < 0:
-                raise ValueError("invalid Content-Length")
+            raw_cl = self.headers.get("Content-Length")
+            if raw_cl is not None and str(raw_cl).strip() != "":
+                cl_s = str(raw_cl).strip()
+                if not (cl_s.isascii() and cl_s.isdigit()):
+                    raise ValueError("invalid Content-Length")
+                length = int(cl_s)
+            else:
+                length = 0
             if length > 2 * 1024 * 1024:
                 raise ValueError("request body too large")
             raw = self.rfile.read(length) if length > 0 else b"{}"
@@ -668,6 +674,50 @@ def _make_handler(engine: LocalSearchEngine):
             if not isinstance(obj, dict):
                 raise ValueError("JSON body must be an object")
             return obj
+
+        @staticmethod
+        def _safe_int(val: Any, default: int, *, min_val: int = 1, max_val: int = 100, field: str = "limit") -> int:
+            if val is None or val == "":
+                v = int(default)
+            elif isinstance(val, bool):
+                raise ValueError(f"invalid {field}: boolean not allowed")
+            elif isinstance(val, float):
+                if math.isnan(val) or math.isinf(val) or not val.is_integer():
+                    raise ValueError(f"invalid {field}: integer required")
+                v = int(val)
+            elif isinstance(val, int):
+                v = val
+            elif isinstance(val, str):
+                s = val.strip()
+                if not s:
+                    v = int(default)
+                else:
+                    try:
+                        v = int(s, 10)
+                    except ValueError as exc:
+                        raise ValueError(f"invalid {field}: must be an integer") from exc
+            else:
+                raise ValueError(f"invalid {field}: must be an integer")
+            if v < min_val or v > max_val:
+                raise ValueError(f"invalid {field}: out of range")
+            return v
+
+        @staticmethod
+        def _safe_float(val: Any, default: float, *, min_val: float = 0.1, max_val: float = 120.0, field: str = "timeout") -> float:
+            if val is None or val == "":
+                v = float(default)
+            elif isinstance(val, bool):
+                raise ValueError(f"invalid {field}: boolean not allowed")
+            else:
+                try:
+                    v = float(val)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"invalid {field}: must be numeric") from exc
+            if math.isnan(v) or math.isinf(v):
+                raise ValueError(f"invalid {field}: finite number required")
+            if v < min_val or v > max_val:
+                raise ValueError(f"invalid {field}: out of range")
+            return v
 
         def do_GET(self) -> None:  # noqa: N802
             path = urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
@@ -713,7 +763,7 @@ def _make_handler(engine: LocalSearchEngine):
                         str(body.get("query") or body.get("q") or ""),
                         mode=str(mode),
                         provider=body.get("provider"),
-                        limit=int(body.get("limit") or 10),
+                        limit=self._safe_int(body.get("limit"), 10, min_val=1, max_val=100, field="limit"),
                         include_answer=bool(body.get("include_answer", True)),
                         auto_learn=bool(body.get("auto_learn", True)),
                         synthesize=bool(body.get("synthesize", False)),
@@ -724,7 +774,7 @@ def _make_handler(engine: LocalSearchEngine):
                 if path == "/fetch":
                     out = engine.fetch_url(
                         str(body.get("url") or ""),
-                        timeout=float(body.get("timeout") or 15.0),
+                        timeout=self._safe_float(body.get("timeout"), 15.0, min_val=0.1, max_val=120.0, field="timeout"),
                     )
                     self._send_json(200, out)
                     return
@@ -732,14 +782,15 @@ def _make_handler(engine: LocalSearchEngine):
                 if path == "/extract":
                     out = engine.extract_url(
                         str(body.get("url") or ""),
-                        timeout=float(body.get("timeout") or 15.0),
+                        timeout=self._safe_float(body.get("timeout"), 15.0, min_val=0.1, max_val=120.0, field="timeout"),
                     )
                     self._send_json(200, out)
                     return
 
                 if path in ("/web/research", "/research"):
                     question = str(body.get("question") or body.get("query") or "")
-                    max_sources = int(body.get("max_sources") or body.get("limit") or 5)
+                    raw_ms = body.get("max_sources") if body.get("max_sources") not in (None, "") else body.get("limit")
+                    max_sources = self._safe_int(raw_ms, 5, min_val=1, max_val=50, field="max_sources")
                     depth = str(body.get("depth") or "standard")
                     out = engine.research(question, max_sources=max_sources, depth=depth)
                     self._send_json(200, out)

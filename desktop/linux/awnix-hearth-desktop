@@ -2313,7 +2313,12 @@ def _hearth_salescompel_create_deal(body: Dict[str, Any], home: Optional[Path] =
         deal_payload = {
             "name": str(body.get("name") or body.get("title") or "New Deal").strip(),
             "account_name": str(body.get("account_name") or body.get("account") or body.get("company") or "").strip(),
-            "amount": float(body.get("amount") or body.get("value") or 0),
+            "amount": _hearth_safe_float(
+                body.get("amount") if body.get("amount") not in (None, "") else body.get("value"),
+                0.0,
+                min_val=0.0,
+                field="amount",
+            ),
             "stage": str(body.get("stage") or "prospecting").strip(),
             "owner": str(body.get("owner") or "").strip(),
             "notes": str(body.get("notes") or "").strip(),
@@ -2360,7 +2365,7 @@ def _hearth_search_web(body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
     q = str(body.get("query") or body.get("q") or "").strip()
     if not q:
         return 400, {"ok": False, "error": "query is required", "results": [], "count": 0}
-    limit = max(1, min(25, int(body.get("limit") or 8)))
+    limit = min(25, _hearth_safe_int(body.get("limit"), 8, min_val=1, field="limit"))
 
     def _fallback() -> Tuple[int, Dict[str, Any]]:
         ok_s, code_s, data_s = _http_json_local(
@@ -2378,7 +2383,7 @@ def _hearth_search_deep(body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
     q = str(body.get("query") or body.get("q") or "").strip()
     if not q:
         return 400, {"ok": False, "error": "query is required", "results": [], "count": 0}
-    limit = max(1, min(20, int(body.get("limit") or 8)))
+    limit = min(20, _hearth_safe_int(body.get("limit"), 8, min_val=1, field="limit"))
 
     def _fallback() -> Tuple[int, Dict[str, Any]]:
         ok_s, code_s, data_s = _http_json_local(
@@ -2409,7 +2414,7 @@ def _hearth_search_unified(
     else:
         scopes = ["personal", "company"]
     include = body.get("include") if isinstance(body.get("include"), list) else ["nexus", "awm", "awgraph", "web"]
-    limit = max(1, min(40, int(body.get("limit") or 12)))
+    limit = min(40, _hearth_safe_int(body.get("limit"), 12, min_val=1, field="limit"))
     payload: Dict[str, Any] = {"query": q, "scopes": scopes or ["personal"], "include": include, "limit": limit}
     if body.get("workspace_id"):
         payload["workspace_id"] = str(body["workspace_id"]).strip()
@@ -3024,6 +3029,64 @@ class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
 
 
+def _hearth_safe_int(
+    val: Any,
+    default: int,
+    *,
+    min_val: int = 1,
+    max_val: Optional[int] = None,
+    field: str = "value",
+) -> int:
+    if val is None or val == "":
+        v = int(default)
+    elif isinstance(val, bool):
+        raise ValueError(f"Invalid {field}")
+    elif isinstance(val, float):
+        if math.isnan(val) or math.isinf(val) or not val.is_integer():
+            raise ValueError(f"Invalid {field}")
+        v = int(val)
+    elif isinstance(val, int):
+        v = val
+    elif isinstance(val, str):
+        s = val.strip()
+        if not s:
+            v = int(default)
+        else:
+            try:
+                v = int(s, 10)
+            except ValueError as exc:
+                raise ValueError(f"Invalid {field}") from exc
+    else:
+        raise ValueError(f"Invalid {field}")
+    if v < min_val or (max_val is not None and v > max_val):
+        raise ValueError(f"Invalid {field}")
+    return v
+
+
+def _hearth_safe_float(
+    val: Any,
+    default: float = 0.0,
+    *,
+    min_val: Optional[float] = None,
+    max_val: Optional[float] = None,
+    field: str = "value",
+) -> float:
+    if val is None or val == "":
+        v = float(default)
+    elif isinstance(val, bool):
+        raise ValueError(f"Invalid {field}")
+    else:
+        try:
+            v = float(val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid {field}") from exc
+    if math.isnan(v) or math.isinf(v):
+        raise ValueError(f"Invalid {field}")
+    if (min_val is not None and v < min_val) or (max_val is not None and v > max_val):
+        raise ValueError(f"Invalid {field}")
+    return v
+
+
 class HearthLocalWebServer:
     """Loopback-only HTTP server for hearth-web/ static assets + SameSite/Origin-checked Spaces API."""
 
@@ -3126,14 +3189,11 @@ class HearthLocalWebServer:
             def _read_json_body(self) -> Optional[Dict[str, Any]]:
                 raw_cl = self.headers.get("Content-Length")
                 if raw_cl is not None and str(raw_cl).strip() != "":
-                    try:
-                        length = int(str(raw_cl).strip())
-                    except ValueError:
+                    cl_s = str(raw_cl).strip()
+                    if not (cl_s.isascii() and cl_s.isdigit()):
                         self._send_json({"ok": False, "error": "Invalid Content-Length"}, code=400)
                         return None
-                    if length < 0:
-                        self._send_json({"ok": False, "error": "Invalid Content-Length"}, code=400)
-                        return None
+                    length = int(cl_s)
                     if length > 262144:
                         self._send_json({"ok": False, "error": "Payload too large"}, code=413)
                         return None
@@ -3400,7 +3460,14 @@ class HearthLocalWebServer:
                 body = self._read_json_body()
                 if body is None:
                     return
+                try:
+                    self._handle_post(path_clean, body)
+                except ValueError as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, code=400)
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": f"internal error: {type(exc).__name__}"}, code=500)
 
+            def _handle_post(self, path_clean: str, body: Dict[str, Any]) -> None:
                 if path_clean in ("/api/grow", "/api/spaces"):
                     prompt = " ".join(str(body.get("prompt") or body.get("title") or "").split()).strip()
                     if not prompt:
@@ -3483,7 +3550,7 @@ class HearthLocalWebServer:
                     else:
                         scopes_list = ["personal", "company"]
                     ws_id = str(body.get("workspace_id") or "").strip()
-                    lim = int(body.get("limit") or 20)
+                    lim = _hearth_safe_int(body.get("limit"), 20, min_val=1, field="limit")
                     res = _hearth_brain_search(
                         q,
                         scopes=scopes_list,

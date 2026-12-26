@@ -2001,8 +2001,11 @@ def sanitize_deal_payload(body: Dict[str, Any], *, partial: bool = False) -> Tup
     elif not partial:
         return None, "name_required"
     if "amount" in body and body.get("amount") not in (None, ""):
+        raw_amt = body.get("amount")
+        if isinstance(raw_amt, bool):
+            return None, "invalid_amount"
         try:
-            amt = float(body.get("amount"))
+            amt = float(raw_amt)
         except (TypeError, ValueError):
             return None, "invalid_amount"
         if not math.isfinite(amt) or amt < 0 or amt > 1e12:
@@ -2237,6 +2240,40 @@ def _fallback_mcp_ui_projection(body: Dict[str, Any], *, spec: Optional[Dict[str
     }
 
 
+def _safe_int_param(
+    val: Any,
+    default: int,
+    *,
+    min_val: int = 1,
+    max_val: Optional[int] = None,
+    field: str = "value",
+) -> Tuple[Optional[int], Optional[Tuple[int, Dict[str, Any]]]]:
+    if val is None or val == "":
+        v = int(default)
+    elif isinstance(val, bool):
+        return None, (400, {"ok": False, "error": f"invalid_{field}", "detail": f"{field} must be an integer"})
+    elif isinstance(val, float):
+        if math.isnan(val) or math.isinf(val) or not val.is_integer():
+            return None, (400, {"ok": False, "error": f"invalid_{field}", "detail": f"{field} must be an integer"})
+        v = int(val)
+    elif isinstance(val, int):
+        v = val
+    elif isinstance(val, str):
+        s = val.strip()
+        if not s:
+            v = int(default)
+        else:
+            try:
+                v = int(s, 10)
+            except ValueError:
+                return None, (400, {"ok": False, "error": f"invalid_{field}", "detail": f"{field} must be an integer"})
+    else:
+        return None, (400, {"ok": False, "error": f"invalid_{field}", "detail": f"{field} must be an integer"})
+    if v < min_val or (max_val is not None and v > max_val):
+        return None, (400, {"ok": False, "error": f"invalid_{field}", "detail": f"{field} out of range"})
+    return v, None
+
+
 def _platform_route_m4_m5(
     m: str,
     path: str,
@@ -2252,12 +2289,18 @@ def _platform_route_m4_m5(
         qtext = _clean_str(body.get("query") or body.get("q"), 500)
         if not qtext:
             return 400, {"ok": False, "error": "query_required"}
+        lim_w, err_w = _safe_int_param(body.get("limit"), 8, min_val=1, max_val=100, field="limit")
+        if err_w is not None:
+            return err_w
+        assert lim_w is not None
         payload = dict(body)
         payload["query"] = qtext
+        if "limit" in payload:
+            payload["limit"] = lim_w
         code, doc = _proxy_nexus_json("POST", path, payload, timeout=20.0)
         if code in (404, 503) and path == "/api/search/web":
             # Graceful direct fallback to local AitherSearch (:8114)
-            s_code, s_doc = _http_json_request(f"{AITHERSEARCH_URL}/search", method="POST", body={"query": qtext, "limit": int(body.get("limit") or 8)}, timeout=12.0)
+            s_code, s_doc = _http_json_request(f"{AITHERSEARCH_URL}/search", method="POST", body={"query": qtext, "limit": lim_w}, timeout=12.0)
             if s_code == 200:
                 s_doc.setdefault("ok", True)
                 s_doc.setdefault("via", "aithersearch-direct")
@@ -2786,17 +2829,18 @@ def platform_route(
         return 200, brain_status()
     if path == "/api/brain/search" and m in ("GET", "POST"):
         if m == "GET":
-            qtext, scopes, ws_id, lim = q1("q") or q1("query"), normalize_brain_scopes(q1("scopes", "personal")), q1("workspace_id"), q1("limit", "20")
+            qtext, scopes, ws_id = q1("q") or q1("query"), normalize_brain_scopes(q1("scopes", "personal")), q1("workspace_id")
+            raw_lim: Any = q1("limit", "20")
         else:
             qtext = str(body.get("query") or body.get("q") or "")
             scopes = normalize_brain_scopes(body.get("scopes") or body.get("scope") or "personal")
-            ws_id, lim = str(body.get("workspace_id") or ""), str(body.get("limit") or "20")
+            ws_id, raw_lim = str(body.get("workspace_id") or ""), body.get("limit")
         if ws_id and not _SAFE_ID_RE.fullmatch(ws_id):
             return 400, {"ok": False, "error": "invalid_workspace_id"}
-        try:
-            lim_i = int(lim)
-        except ValueError:
-            lim_i = 20
+        lim_i, err_lim = _safe_int_param(raw_lim, 20, min_val=1, max_val=100, field="limit")
+        if err_lim is not None:
+            return err_lim
+        assert lim_i is not None
         return brain_search(qtext, scopes, workspace_id=ws_id, limit=lim_i)
     if path == "/api/brain/promote" and m == "POST":
         return brain_promote(body)
@@ -2994,11 +3038,14 @@ def _platform_route_workos(
         })
 
     if path == "/api/workos/portal/link" and m == "POST":
+        ttl_s, err_ttl = _safe_int_param(body.get("ttl_seconds"), 300, min_val=1, max_val=86400, field="ttl_seconds")
+        if err_ttl is not None:
+            return err_ttl
         return _call("workos_generate_portal_link", {
             "intent": str(body.get("intent") or "sso"),
             "tenant_id": str(body.get("tenant_id") or "default"),
             "return_url": str(body.get("return_url") or ""),
-            "ttl_seconds": int(body.get("ttl_seconds") or 300),
+            "ttl_seconds": ttl_s,
             "server_url": body.get("server_url") or None,
         })
 
@@ -3105,10 +3152,10 @@ def _platform_route_workos(
         })
 
     if path == "/api/workos/audit/tail" and m == "GET":
-        try:
-            lim = int(q1("limit", "50"))
-        except ValueError:
-            lim = 50
+        raw_lim = (query.get("limit") or [""])[0]
+        lim, err_lim = _safe_int_param(raw_lim, 50, min_val=1, max_val=10000, field="limit")
+        if err_lim is not None:
+            return err_lim
         return _call("awdit_tail", {
             "limit": lim,
             "log_path": q1("log_path") or None,
@@ -3135,10 +3182,13 @@ def _platform_route_workos(
         })
 
     if path == "/api/workos/audit/ship" and m == "POST":
+        lim, err_lim = _safe_int_param(body.get("limit"), 100, min_val=1, max_val=10000, field="limit")
+        if err_lim is not None:
+            return err_lim
         return _call("ship_awdit_to_fairies", {
             "log_path": body.get("log_path") or None,
             "server_url": body.get("server_url") or None,
-            "limit": int(body.get("limit") or 100),
+            "limit": lim,
         })
 
     if path == "/api/workos/trust/status" and m == "GET":
@@ -3277,14 +3327,11 @@ class UprizeLocalWebServer:
                     limit = PLATFORM_MAX_IMPORT_BODY if path.endswith("/salescompel/import") else PLATFORM_MAX_BODY
                     raw_cl = self.headers.get("Content-Length")
                     if raw_cl is not None and str(raw_cl).strip() != "":
-                        try:
-                            length = int(str(raw_cl).strip())
-                        except ValueError:
+                        cl_s = str(raw_cl).strip()
+                        if not (cl_s.isascii() and cl_s.isdigit()):
                             self._send_json({"ok": False, "error": "Invalid Content-Length"}, code=400, cors_origin=cors)
                             return True
-                        if length < 0:
-                            self._send_json({"ok": False, "error": "Invalid Content-Length"}, code=400, cors_origin=cors)
-                            return True
+                        length = int(cl_s)
                     else:
                         length = 0
                     if length > limit:
@@ -3541,14 +3588,11 @@ class UprizeLocalWebServer:
                 raw_cl = self.headers.get("Content-Length")
                 if raw_cl is None or str(raw_cl).strip() == "":
                     return 0
-                try:
-                    length = int(str(raw_cl).strip())
-                except ValueError:
+                cl_s = str(raw_cl).strip()
+                if not (cl_s.isascii() and cl_s.isdigit()):
                     self._send_json({"ok": False, "error": "Invalid Content-Length"}, code=400)
                     return None
-                if length < 0:
-                    self._send_json({"ok": False, "error": "Invalid Content-Length"}, code=400)
-                    return None
+                length = int(cl_s)
                 if max_bytes is not None and length > max_bytes:
                     self._send_json({"ok": False, "error": "Payload too large"}, code=413)
                     return None

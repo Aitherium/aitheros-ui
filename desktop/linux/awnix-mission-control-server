@@ -10796,6 +10796,53 @@ def _mc_is_trusted_origin(origin: str) -> bool:
     return False
 
 
+def _mc_safe_int(
+    val: Any,
+    default: Optional[int] = None,
+    *,
+    min_val: Optional[int] = None,
+    max_val: Optional[int] = None,
+    allow_none: bool = False,
+    field: str = "value",
+) -> Optional[int]:
+    if val is None or val == "":
+        if allow_none:
+            return None
+        if default is not None:
+            v = int(default)
+        else:
+            raise ValueError(f"invalid {field}: missing value")
+    elif isinstance(val, bool):
+        raise ValueError(f"invalid {field}: boolean not allowed")
+    elif isinstance(val, float):
+        if math.isnan(val) or math.isinf(val) or not val.is_integer():
+            raise ValueError(f"invalid {field}: integer required")
+        v = int(val)
+    elif isinstance(val, int):
+        v = val
+    elif isinstance(val, str):
+        s = val.strip()
+        if not s:
+            if allow_none:
+                return None
+            if default is not None:
+                v = int(default)
+            else:
+                raise ValueError(f"invalid {field}: missing value")
+        else:
+            try:
+                v = int(s, 10)
+            except ValueError as exc:
+                raise ValueError(f"invalid {field}: must be an integer") from exc
+    else:
+        raise ValueError(f"invalid {field}: must be an integer")
+    if min_val is not None and v < min_val:
+        raise ValueError(f"invalid {field}: must be >= {min_val}")
+    if max_val is not None and v > max_val:
+        raise ValueError(f"invalid {field}: must be <= {max_val}")
+    return v
+
+
 class MCHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
         pass
@@ -11400,6 +11447,14 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                     self._json(400, {"ok": False, "error": "JSON body must be an object"})
                     return
 
+        try:
+            self._handle_post(p, data)
+        except ValueError as exc:
+            self._json(400, {"ok": False, "error": str(exc)})
+        except Exception as exc:
+            self._json(500, {"ok": False, "error": f"internal error: {type(exc).__name__}"})
+
+    def _handle_post(self, p: str, data: Dict[str, Any]) -> None:
         if p == "/api/os-tier":
             raw_tier = ""
             if isinstance(data, dict):
@@ -11525,7 +11580,12 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
         if p == "/api/aac/launch":
             pair_flag = bool(isinstance(data, dict) and data.get("pair"))
             open_win = bool(data.get("open_window", True)) if isinstance(data, dict) else True
-            port_override = int(data.get("port")) if isinstance(data, dict) and data.get("port") else None
+            raw_port = data.get("port") if isinstance(data, dict) else None
+            port_override = (
+                _mc_safe_int(raw_port, None, min_val=1, max_val=65535, allow_none=True, field="port")
+                if raw_port is not None and raw_port != ""
+                else None
+            )
             res = _ensure_aac_running(port=port_override, open_window=open_win, pair=pair_flag)
             self._json(200 if res.get("ok") else 503, res)
             return
@@ -11584,6 +11644,7 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                 act = str((data or {}).get("action") or "create").strip().lower()
                 item = None
                 if act == "create":
+                    rem_min = _mc_safe_int(data.get("remind_min"), 10, min_val=0, field="remind_min")
                     item = store.create_event(
                         str(data.get("title") or ""),
                         str(data.get("date") or ""),
@@ -11591,7 +11652,7 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                         end_time=str(data.get("end_time") or ""),
                         notes=str(data.get("notes") or ""),
                         color=str(data.get("color") or "#6ea8fe"),
-                        remind_min=int(data.get("remind_min", 10)),
+                        remind_min=int(rem_min if rem_min is not None else 10),
                     )
                 elif act == "delete":
                     store.delete_event(str(data.get("id") or ""))
@@ -11639,7 +11700,8 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                 elif act == "toggle":
                     item = store.toggle_alarm(str(data.get("id") or ""), enabled=data.get("enabled") if "enabled" in data else None)
                 elif act == "snooze":
-                    item = store.snooze_alarm(str(data.get("id") or ""), minutes=int(data.get("minutes", 5)))
+                    snz_min = _mc_safe_int(data.get("minutes"), 5, min_val=1, field="minutes")
+                    item = store.snooze_alarm(str(data.get("id") or ""), minutes=int(snz_min if snz_min is not None else 5))
                 elif act == "delete":
                     store.delete_alarm(str(data.get("id") or ""))
                 self._json(200, {"ok": True, "item": item, "state": store.snapshot()})
@@ -11654,15 +11716,17 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                 act = str((data or {}).get("action") or "create").strip().lower()
                 item = None
                 if act == "create":
+                    dur_sec = _mc_safe_int(data.get("duration_sec"), 0, min_val=0, field="duration_sec")
                     item = store.create_timer(
-                        int(data.get("duration_sec") or 0),
+                        int(dur_sec if dur_sec is not None else 0),
                         label=str(data.get("label") or "Timer"),
                         start=bool(data.get("start", True)),
                     )
                 elif act == "delete":
                     store.delete_timer(str(data.get("id") or ""))
                 else:
-                    item = store.control_timer(str(data.get("id") or ""), act, add_sec=int(data.get("add_sec", 60)))
+                    add_s = _mc_safe_int(data.get("add_sec"), 60, min_val=0, field="add_sec")
+                    item = store.control_timer(str(data.get("id") or ""), act, add_sec=int(add_s if add_s is not None else 60))
                 self._json(200, {"ok": True, "item": item, "state": store.snapshot()})
             except ValueError as exc:
                 self._json(400, {"ok": False, "error": str(exc)})
@@ -11675,10 +11739,13 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                 act = str((data or {}).get("action") or "dismiss").strip().lower()
                 aid = str(data.get("id") or "")
                 if act == "snooze" and aid:
-                    store.snooze_alarm(aid, minutes=int(data.get("minutes", 5)))
+                    snz_min = _mc_safe_int(data.get("minutes"), 5, min_val=1, field="minutes")
+                    store.snooze_alarm(aid, minutes=int(snz_min if snz_min is not None else 5))
                 else:
                     store.dismiss_alert(aid)
                 self._json(200, {"ok": True, "state": store.snapshot()})
+            except ValueError as exc:
+                self._json(400, {"ok": False, "error": str(exc)})
             except Exception as exc:
                 self._json(500, {"ok": False, "error": str(exc)})
             return
@@ -11888,8 +11955,12 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                 except ValueError as exc:
                     self._json(400, {"ok": False, "error": str(exc)})
                     return
-            if "active_spirits" in data and isinstance(data["active_spirits"], list):
-                valid = [s for s in data["active_spirits"] if s in SPIRIT_BY_ID]
+            if "active_spirits" in data:
+                raw_spirits = data.get("active_spirits")
+                if not isinstance(raw_spirits, list) or not all(isinstance(s, str) for s in raw_spirits):
+                    self._json(400, {"ok": False, "error": "active_spirits must be a list of strings"})
+                    return
+                valid = [s for s in raw_spirits if s in SPIRIT_BY_ID]
                 if valid:
                     with ROOM.lock:
                         ROOM.active_spirits = valid
@@ -11934,7 +12005,7 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             act = str(data.get("action") or "")
             addr = str(data.get("addr") or "")
             if act == "focus" and addr:
-                ws = int(data.get("ws") or 0)
+                ws = int(_mc_safe_int(data.get("ws"), 0, field="ws") or 0)
                 if _awnix_wm is not None:
                     threading.Thread(
                         target=_awnix_wm.focus_or_raise,
