@@ -5365,6 +5365,16 @@ def run_checkin(
             if global_no_root_guard.get("guarded"):
                 run_cmd(["systemctl", "--user", "daemon-reload"], timeout=15, env=s_env)
                 reloaded_units.append(f"global-no-root-guard({len(global_no_root_guard['guarded'])})")
+            power_bin = h / ".local" / "bin" / "awnix-power"
+            if power_bin.is_file():
+                rc_pl, out_pl, _ = run_cmd([sys.executable, str(power_bin), "sync-logind"], timeout=20, env=s_env)
+                if rc_pl == 0 and out_pl.strip():
+                    try:
+                        pl_res = json.loads(out_pl)
+                        if isinstance(pl_res, dict) and pl_res.get("changed"):
+                            reloaded_units.append("systemd-logind(HUP)")
+                    except Exception:
+                        pass
         else:
             global_no_root_guard = {"ok": True, "status": "skipped_non_live_home", "guarded": [], "pending": []}
 
