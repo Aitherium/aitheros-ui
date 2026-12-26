@@ -769,7 +769,7 @@ function createEncasingShell({
         if (parsed && typeof parsed === "object") return parsed;
       }
     } catch { /* ignore */ }
-    return { active: false, rightOpen: false, hotbarOpen: false, autoHideLeft: false, leftOverlay: false, autoHideRight: false, layout_mode: "command", ui_shell: "aitheros" };
+    return { active: false, rightOpen: false, hotbarOpen: true, autoHideLeft: false, leftOverlay: false, autoHideRight: false, layout_mode: "command", ui_shell: "aitheros" };
   }
 
   function saveShellState() {
@@ -5191,15 +5191,14 @@ function createEncasingShell({
     } catch { /* ignore */ }
   }
 
-  async function openShellImpl({ withRight = false, withHotbar = false, withWinStrip = false } = {}) {
+  async function openShellImpl({ withRight = false, withHotbar = true, withWinStrip = false } = {}) {
     if (linuxDelegate("awnix-shell-mode", ["on"])) { active = true; layoutMode = "command"; pinPaused = false; notifyState(); return getState(); }
     active = true;
     layoutMode = "command";
     pinPaused = false;
     preZenShellState = null;
-    // Taskbar / bottom hotbar / open-window strip are optional and OFF by default across
-    // all OSes (Super+Space Launcher & Alt+Space Radial drive navigation). Only open
-    // hotbar or winStrip when explicitly requested or opted into.
+    // AitherOS Action Bar / bottom hotbar is ON by default (opt-out via withHotbar: false);
+    // open-window strip remains optional (Super+Space Launcher & Alt+Space Radial stay active).
     if (appBar.isSupported()) {
       try { await appBar.setTaskbarAutoHide(true); } catch { /* ignore */ }
     } else if (hyprAdapter && isUnifiedLinuxShellEnabled()) {
@@ -5292,7 +5291,7 @@ function createEncasingShell({
       );
       preZenShellState = {
         hadLeft: anySideOrBottom ? Boolean(leftWin && !leftWin.isDestroyed()) : true,
-        hadHotbar: Boolean(hotbarWin && !hotbarWin.isDestroyed()),
+        hadHotbar: anySideOrBottom ? Boolean(hotbarWin && !hotbarWin.isDestroyed()) : true,
         hadWinStrip: Boolean(winStripWin && !winStripWin.isDestroyed()),
         hadRight: Boolean(rightWin && !rightWin.isDestroyed()),
         rightTab: "connect",
@@ -5674,7 +5673,7 @@ function createEncasingShell({
       if (shouldOpenShell) {
         await openShellImpl({
           withRight: Boolean(saved.rightOpen),
-          withHotbar: Boolean(saved.hotbarOpen),
+          withHotbar: saved.hotbarOpen !== false,
           withWinStrip: Boolean(saved.winStripOpen),
         });
         if (autoHideLeft) await setAutoHideLeft(true);

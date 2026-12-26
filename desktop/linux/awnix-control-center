@@ -6336,7 +6336,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 body_box.append(ui_m_grid)
                 if not cc_is_uprize and not cc_is_hearth and not cc_is_fairies:
                     cc_mods = dcfg_cc.get("modules") if isinstance(dcfg_cc.get("modules"), dict) else {}
-                    cc_hb_on = bool(cc_mods.get("mmo_hotbar", False)) and (
+                    cc_hb_on = bool(cc_mods.get("mmo_hotbar", True)) and (
                         (not cc_is_zen) or bool(dcfg_cc.get("mmo_hotbar_user_enabled", False))
                     ) and (not bool(dcfg_cc.get("mmo_hotbar_user_disabled", False)))
                     cc_tb_on = bool(cc_mods.get("bottom_dock", False)) and bool(dcfg_cc.get("bottom_dock_user_enabled", False)) and (not bool(dcfg_cc.get("bottom_dock_user_disabled", False)))
@@ -6346,7 +6346,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                     hb_cc_btn.add_css_class("cc-pill")
                     if cc_hb_on:
                         hb_cc_btn.add_css_class("accent")
-                    hb_cc_btn.set_tooltip_text("Toggle the optional Action Bar / MMO Hotbar (works in both Zen & Command mode)")
+                    hb_cc_btn.set_tooltip_text("Toggle the AitherOS Action Bar / MMO Hotbar (ON by default in Command, opt-in in Zen)")
                     hb_cc_btn.connect(
                         "clicked",
                         lambda *_: (_launch_detached([_resolve_bin("aither-desktop"), "overlay", "hotbar-toggle"]), GLib.timeout_add(350, lambda: (_render_tab(), False)[1])),

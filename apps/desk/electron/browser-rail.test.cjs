@@ -91,16 +91,16 @@ test("a hand-edited layout file cannot wedge the window", () => {
   assert.deepEqual(rail.normalizeLayout({ railWidth: "abc", panelWidth: -4, collapsedSections: [1, "Apps", "Apps"] }),
     { railWidth: rail.RAIL_WIDTH, panelWidth: rail.PANEL_MIN, railCollapsed: false, panelCollapsed: false,
       uiDensity: "auto",
-      taskbar: false, dock: true, dockOpen: false, dockHeight: rail.DOCK_HEIGHT, overlay: false,
+      taskbar: true, dock: true, dockOpen: false, dockHeight: rail.DOCK_HEIGHT, overlay: false,
       collapsedSections: ["Apps"], expandedSections: [], railAllSections: false,
       restoreSession: true, translateOffer: true,
       launchModes: {}, agentCookieSites: [], bookmarksBar: false, roomsOpen: false, roomsWidth: rail.ROOMS_WIDTH,
       roomsSource: 'relay',
       desk: require("./desk-layout.cjs").normalizeDesk({}) });
   assert.equal(rail.normalizeLayout({ railWidth: null }).railWidth, rail.RAIL_WIDTH, "reset means default, not minimum");
-  assert.equal(rail.normalizeLayout({}).taskbar, false, "taskbar is optional and off by default");
-  assert.equal(rail.normalizeLayout({ taskbar: true }).taskbar, true, "taskbar opt-in sticks");
-  assert.equal(rail.normalizeLayout({ taskbar: false }).taskbar, false);
+  assert.equal(rail.normalizeLayout({}).taskbar, true, "taskbar/actionbar is ON by default");
+  assert.equal(rail.normalizeLayout({ taskbar: true }).taskbar, true, "taskbar explicit ON sticks");
+  assert.equal(rail.normalizeLayout({ taskbar: false }).taskbar, false, "taskbar opt-out sticks");
   // The more-menu's toggles survive a read (a key missing from normalizeLayout is dropped).
   assert.equal(rail.normalizeLayout({ restoreSession: false }).restoreSession, false);
   assert.equal(rail.normalizeLayout({ translateOffer: false }).translateOffer, false);

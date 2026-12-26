@@ -531,9 +531,8 @@ function normalizeLayout(raw = {}) {
     panelCollapsed: Boolean(r.panelCollapsed),
     // UI compactness / size preset for browser chrome (tabs, toolbar, bookmarks bar, rail).
     uiDensity: normalizeUiDensity(r.uiDensity),
-    // The AitherOS taskbar strip is optional and OFF by default across all OSes
-    // (Super+Space / Alt+Space launch apps & actions; users can opt in via Settings).
-    taskbar: r.taskbar === true,
+    // The AitherOS actionbar / taskbar strip is ON by default (users can hide it via Settings).
+    taskbar: r.taskbar !== false,
     // The terminal dock: open (dragged height) or its strip; present unless switched off.
     dock: r.dock !== false,
     dockOpen: r.dockOpen === true,
