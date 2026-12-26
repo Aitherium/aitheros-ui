@@ -664,6 +664,8 @@ def classify_window(
                 overrides[cap_key] = wm_block[cap_key]
             elif isinstance(meta.get(cap_key), bool):
                 overrides[cap_key] = meta[cap_key]
+        if cls_low in STAGE_EXEMPT_APP_CLASSES and "stageable" not in overrides:
+            overrides["stageable"] = False
         res = _result(role, extension_id=ext_id, **overrides)
         if pinned:
             if "manageable" not in overrides:
