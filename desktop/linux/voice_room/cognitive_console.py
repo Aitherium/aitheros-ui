@@ -1005,6 +1005,15 @@ if (location.pathname === "/tasks") {
   setTimeout(() => document.getElementById("tasks").scrollIntoView({behavior:"smooth"}), 120);
 }
 
+function esc(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 function toast(m) {
   const t = document.getElementById("toast");
   t.textContent = m; t.style.display = "block";
@@ -1262,13 +1271,13 @@ async function loadTasks() {
       const r = document.createElement("div");
       r.className = "trow";
       const cls = s.state === "speaking" ? "st-ok" : (s.state === "thinking" ? "st-warn" : "");
-      r.innerHTML = `<div class="trow-main"><div class="trow-title">✦ Spirit: ${s.id}</div><div class="trow-sub mono ${cls}">${s.state}</div></div>`;
+      r.innerHTML = `<div class="trow-main"><div class="trow-title">✦ Spirit: ${esc(s.id)}</div><div class="trow-sub mono ${cls}">${esc(s.state)}</div></div>`;
       fgEl.appendChild(r);
     });
     wins.forEach(w => {
       const r = document.createElement("div");
       r.className = "trow";
-      r.innerHTML = `<div class="trow-main"><div class="trow-title"></div><div class="trow-sub mono">WS ${w.workspace} · PID ${w.pid} · ${w.rss_mb}MB · ${w.cpu}%</div></div>
+      r.innerHTML = `<div class="trow-main"><div class="trow-title"></div><div class="trow-sub mono">WS ${esc(w.workspace)} · PID ${esc(w.pid)} · ${esc(w.rss_mb)}MB · ${esc(w.cpu)}%</div></div>
         <div style="display:flex;gap:4px"><button class="btn" style="padding:2px 7px;font-size:10.5px" data-f>Focus</button><button class="btn red" style="padding:2px 6px;font-size:10.5px" data-x>✕</button></div>`;
       r.querySelector(".trow-title").textContent = w.title;
       r.querySelector("[data-f]").onclick = () => taskAct("focus", {address: w.address});
@@ -1286,7 +1295,7 @@ async function loadTasks() {
       const r = document.createElement("div");
       r.className = "trow";
       const cls = u.active === "active" ? "st-ok" : "st-bad";
-      r.innerHTML = `<div class="trow-main"><div class="trow-title mono">${u.unit}</div><div class="trow-sub mono ${cls}">${u.active} (${u.sub})</div></div>`
+      r.innerHTML = `<div class="trow-main"><div class="trow-title mono">${esc(u.unit)}</div><div class="trow-sub mono ${cls}">${esc(u.active)} (${esc(u.sub)})</div></div>`
         + (u.can_restart ? `<button class="btn" style="padding:2px 7px;font-size:10.5px" data-r>↻</button>` : "");
       if (u.can_restart) r.querySelector("[data-r]").onclick = () => taskAct("restart_unit", {unit: u.unit});
       bgEl.appendChild(r);
@@ -1294,7 +1303,7 @@ async function loadTasks() {
     procs.slice(0, 10).forEach(p => {
       const r = document.createElement("div");
       r.className = "trow";
-      r.innerHTML = `<div class="trow-main"><div class="trow-title mono">${p.comm} (${p.pid})</div><div class="trow-sub mono">${p.cpu}% CPU · ${p.rss_mb}MB · ${p.cmd}</div></div>
+      r.innerHTML = `<div class="trow-main"><div class="trow-title mono">${esc(p.comm)} (${esc(p.pid)})</div><div class="trow-sub mono">${esc(p.cpu)}% CPU · ${esc(p.rss_mb)}MB · ${esc(p.cmd)}</div></div>
         <button class="btn red" style="padding:2px 6px;font-size:10.5px" data-k>Stop</button>`;
       r.querySelector("[data-k]").onclick = () => taskAct("kill_pid", {pid: p.pid});
       bgEl.appendChild(r);
@@ -1310,14 +1319,14 @@ async function loadTasks() {
       const r = document.createElement("div");
       r.className = "trow";
       const cls = n.status === "online" ? "st-ok" : (n.status === "cooldown" ? "st-warn" : "st-bad");
-      r.innerHTML = `<div class="trow-main"><div class="trow-title">${n.label}</div><div class="trow-sub mono ${cls}">${n.status} · ${n.detail}</div></div>`;
+      r.innerHTML = `<div class="trow-main"><div class="trow-title">${esc(n.label)}</div><div class="trow-sub mono ${cls}">${esc(n.status)} · ${esc(n.detail)}</div></div>`;
       rmEl.appendChild(r);
     });
     ph.forEach(h => {
       const r = document.createElement("div");
       r.className = "trow";
       const cls = h.failed > 0 ? "st-bad" : (h.stale ? "st-warn" : "st-ok");
-      r.innerHTML = `<div class="trow-main"><div class="trow-title mono">Pulse · ${h.host}</div><div class="trow-sub mono ${cls}">${h.units} units · fail ${h.failed} · ${h.age_s ?? "?"}s ago</div></div>`;
+      r.innerHTML = `<div class="trow-main"><div class="trow-title mono">Pulse · ${esc(h.host)}</div><div class="trow-sub mono ${cls}">${esc(h.units)} units · fail ${esc(h.failed)} · ${esc(h.age_s ?? "?")}s ago</div></div>`;
       rmEl.appendChild(r);
     });
   } catch (e) {}
