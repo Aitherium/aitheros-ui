@@ -57,6 +57,11 @@ def test_progression_stages_edition_defaults() -> None:
     assert ad.normalize_progression_stage("next", "uprizeos") == "fairies"
     assert ad.normalize_progression_stage("next", "fairies") == "hearth"
 
+    # CLI argparse choices accept fairies / fairies.space / hpc on both set-ui and stage
+    ad_src = (LINUX_DIR / "aither-desktop").read_text(encoding="utf-8")
+    assert '"fairies", "fairiesos", "fairies.space", "hpc"' in ad_src
+    assert 'order = ("aitheros", "hearth", "uprizeos", "fairies")' in ad_src
+
 
 def test_hearth_shell_profiles_and_uprize_spatial_api() -> None:
     hearth_src = (LINUX_DIR / "awnix-hearth-desktop").read_text(encoding="utf-8")
