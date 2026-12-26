@@ -1237,3 +1237,203 @@ def test_r2_stt_shim_unit_and_fleet_checkin_registration(tmp_path: Path, monkeyp
     rels = {item[4] for item in plan}
     assert "bin/awnix-stt-shim" in rels
     assert "systemd/awnix-stt-shim.service" in rels
+
+
+# ---------------------------------------------------------------------------
+# Group 6: Tier-5 Adversarial Hardening (G2, G4, G5, G6)
+# ---------------------------------------------------------------------------
+
+
+def test_r2_tier5_voice_remote_dns_rebinding_and_win_validation() -> None:
+    vr = _load_script("r2_t5_vr", "awnix-voice-remote")
+    vr_cls = vr.make_handler("vr-secret-tok", peers={}, self_id="n1", disable_thread_sync=True)
+    vr_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), vr_cls)
+    vr_port = vr_srv.server_address[1]
+    vr_t = threading.Thread(target=vr_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    vr_t.start()
+    try:
+        # G2: DNS-rebinding CSRF bypass (Origin == Host on attacker domain) must return 403
+        code_rebind, _, _ = _raw_http(
+            vr_port,
+            "POST",
+            "/api/win/close",
+            headers={
+                "Host": f"evil.example.com:{vr_port}",
+                "Origin": f"http://evil.example.com:{vr_port}",
+                "Content-Type": "application/json",
+                "Content-Length": "2",
+            },
+            body=b"{}",
+        )
+        assert code_rebind == 403, f"DNS-rebinding Origin==Host must be rejected with 403, got {code_rebind}"
+
+        # G5: /api/win prefix routing & body validation
+        for win_path in ("/api/win", "/api/win/invalid"):
+            code_w, _, _ = _raw_http(
+                vr_port,
+                "POST",
+                win_path,
+                headers={"Host": f"127.0.0.1:{vr_port}", "Content-Type": "application/json", "Content-Length": "2"},
+                body=b"{}",
+            )
+            assert code_w == 400, f"Expected 400 for {win_path}, got {code_w}"
+
+        code_bad_win_json, _, _ = _raw_http(
+            vr_port,
+            "POST",
+            "/api/win/close",
+            headers={"Host": f"127.0.0.1:{vr_port}", "Content-Type": "application/json", "Content-Length": "9"},
+            body=b"{bad-json",
+        )
+        assert code_bad_win_json == 400
+
+        # G5: empty body on JSON route requiring a body returns 400 (not 413)
+        code_empty_ask, _, _ = _raw_http(
+            vr_port,
+            "POST",
+            "/api/ask",
+            headers={
+                "Host": f"127.0.0.1:{vr_port}",
+                "Authorization": "Bearer vr-secret-tok",
+                "Content-Length": "0",
+            },
+            body=b"",
+        )
+        assert code_empty_ask == 400, f"Expected 400 on empty /api/ask, got {code_empty_ask}"
+    finally:
+        vr_srv.shutdown()
+        vr_srv.server_close()
+        vr_t.join(timeout=2.0)
+
+
+def test_r2_tier5_mission_control_and_sana_bridge_post_hardening(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    mc = _load_script("r2_t5_mc", "awnix-mission-control-server")
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    mc_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), mc.MCHandler)
+    mc_port = mc_srv.server_address[1]
+    mc_t = threading.Thread(target=mc_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    mc_t.start()
+
+    sana_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), mc._SanaBridgeHandler)
+    sana_port = sana_srv.server_address[1]
+    sana_t = threading.Thread(target=sana_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    sana_t.start()
+    try:
+        # G4: MCHandler Content-Length & JSON guards (400/413, zero dropped connections)
+        for raw_req, expected in (
+            (b"POST /api/os-tier HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: abc\r\n\r\n", 400),
+            ("POST /api/os-tier HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: \u00b2\r\n\r\n".encode("utf-8"), 400),
+            (b"POST /api/os-tier HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: -1\r\n\r\n", 400),
+            (b"POST /api/os-tier HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 99999999\r\n\r\n", 413),
+            (b"POST /api/os-tier HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 9\r\n\r\n{bad-json", 400),
+            (b"POST /api/os-tier HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\n\r\n[1,2]", 400),
+            (b"POST /api/win HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}", 400),
+            (b"POST /api/win/invalid HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}", 400),
+            (b"POST /api/win/close HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 9\r\n\r\n{bad-json", 400),
+        ):
+            code, _ = _raw_wire_http(mc_port, raw_req)
+            assert code == expected, f"MCHandler expected {expected} for {raw_req!r}, got {code}"
+
+        # G4: _SanaBridgeHandler Origin/Sec-Fetch-Site/CL/JSON guards
+        _assert_win_csrf_guard(sana_port, "/api/studio/sana/generate", valid_codes=(200, 400, 503))
+        for raw_req, expected in (
+            (b"POST /api/studio/sana/generate HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: abc\r\n\r\n", 400),
+            (b"POST /api/studio/sana/generate HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: -1\r\n\r\n", 400),
+            (b"POST /api/studio/sana/generate HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 99999999\r\n\r\n", 413),
+            (b"POST /api/studio/sana/generate HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 9\r\n\r\n{bad-json", 400),
+        ):
+            code, _ = _raw_wire_http(sana_port, raw_req)
+            assert code == expected, f"_SanaBridgeHandler expected {expected} for {raw_req!r}, got {code}"
+
+        # OSError resilience
+        h_mc = _make_dummy_handler(mc.MCHandler, exc=OSError("closed"))
+        mc._mc_send_bytes_safe(h_mc, 200, b"{}")
+    finally:
+        mc_srv.shutdown()
+        mc_srv.server_close()
+        mc_t.join(timeout=2.0)
+        sana_srv.shutdown()
+        sana_srv.server_close()
+        sana_t.join(timeout=2.0)
+
+
+def test_r2_tier5_api_win_prefix_and_json_validation_across_servers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """G6: normalize /api/win prefix routing, JSON validation, and OSError guards across
+    awnix-uprize-desktop, awnix-shell-mode, and awnix-host."""
+    # 1. awnix-uprize-desktop
+    up = _load_script("r2_t5_up", "awnix-uprize-desktop")
+    up_srv = up.UprizeLocalWebServer(web_dir=None, port=0)
+    up_srv.start()
+    try:
+        for path, body in (("/api/win", b"{}"), ("/api/win/invalid", b"{}"), ("/api/win/close", b"{not-json")):
+            code, _, _ = _raw_http(
+                up_srv.port,
+                "POST",
+                path,
+                headers={"Content-Type": "application/json", "Content-Length": str(len(body))},
+                body=body,
+            )
+            assert code == 400, f"awnix-uprize-desktop {path} {body!r} -> {code}, expected 400"
+    finally:
+        up_srv.stop()
+
+    # 2. awnix-host (+ OSError guard)
+    hs = _load_script("r2_t5_hs", "awnix-host")
+    sdir = tmp_path / "host-t5"
+    sdir.mkdir()
+    (sdir / "index.html").write_text("<html><body>ok</body></html>", encoding="utf-8")
+    hs_srv = hs.AwnixHostServer(ext_id="r2-t5", static_dir=sdir, port=0, home=tmp_path, allow_all_caps=True)
+    hs_srv.start()
+    try:
+        hs_h = _make_dummy_handler(hs_srv._httpd.RequestHandlerClass, exc=OSError("reset"))
+        hs_h._send_json(200, {"ok": True})
+        for path, body in (
+            ("/api/win", b"{}"),
+            ("/api/win/invalid", b"{}"),
+            ("/api/win/close", b"{bad-json"),
+            ("/ext/r2-t5/api/win", b"{}"),
+            ("/ext/r2-t5/api/win/invalid", b"{}"),
+        ):
+            code, _, _ = _raw_http(
+                hs_srv.bound_port,
+                "POST",
+                path,
+                headers={"Content-Type": "application/json", "Content-Length": str(len(body))},
+                body=body,
+            )
+            assert code == 400, f"awnix-host {path} {body!r} -> {code}, expected 400"
+    finally:
+        hs_srv.stop()
+
+    # 3. awnix-shell-mode
+    sm = _load_script("r2_t5_sm", "awnix-shell-mode")
+    captured: Dict[str, Any] = {"ready": threading.Event()}
+    orig_ths = http.server.ThreadingHTTPServer
+
+    class _CapSrv(orig_ths):
+        def __init__(self, _addr, handler_cls):
+            super().__init__(("127.0.0.1", 0), handler_cls)
+            captured["srv"] = self
+            captured["ready"].set()
+
+    monkeypatch.setattr(http.server, "ThreadingHTTPServer", _CapSrv)
+    sm._start_window_bridge()
+    assert captured["ready"].wait(timeout=3.0)
+    sm_srv = captured["srv"]
+    try:
+        sm_port = sm_srv.server_address[1]
+        for path, body in (("/api/win", b"{}"), ("/api/win/invalid", b"{}"), ("/api/win/close", b"{bad-json")):
+            code, _, _ = _raw_http(
+                sm_port,
+                "POST",
+                path,
+                headers={"Content-Type": "application/json", "Content-Length": str(len(body))},
+                body=body,
+            )
+            assert code == 400, f"awnix-shell-mode {path} {body!r} -> {code}, expected 400"
+    finally:
+        sm_srv.shutdown()
+        sm_srv.server_close()

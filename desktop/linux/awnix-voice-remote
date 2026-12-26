@@ -32,6 +32,7 @@ import html
 import hmac
 import inspect
 import io
+import ipaddress
 import json
 import os
 import re
@@ -1412,10 +1413,17 @@ def make_handler(
             host = (parsed.hostname or "").lower()
             if host in ("127.0.0.1", "localhost", "::1"):
                 return True
-            host_hdr = (self.headers.get("Host") or "").strip().lower()
-            if host_hdr and parsed.netloc.lower() == host_hdr:
-                return True
-            if parsed.scheme == "https" and host in ("aitherium.com", "app.aitherium.com", "uprize.aitherium.com"):
+            try:
+                addr = ipaddress.ip_address(host)
+            except ValueError:
+                addr = None
+            if addr is not None:
+                if addr.is_loopback or addr.is_private:
+                    return True
+                if isinstance(addr, ipaddress.IPv4Address) and addr in ipaddress.ip_network("100.64.0.0/10"):
+                    return True
+                return False
+            if parsed.scheme == "https" and (host == "aitherium.com" or host.endswith(".aitherium.com")):
                 return True
             return False
 
@@ -1541,20 +1549,17 @@ def make_handler(
                 self._send_json(403, {"ok": False, "error": "forbidden origin"})
                 return
             parsed = urllib.parse.urlparse(self.path)
-            if parsed.path.rstrip("/") in WIN_CONTROLS_PATHS:
+            if parsed.path == "/api/win" or parsed.path.startswith("/api/win/"):
                 if not (self._is_loopback() or self._authed()):
                     self._send_json(401, {"error": "unauthorized"})
                     return
                 raw_cl = self.headers.get("Content-Length")
                 if raw_cl is not None and str(raw_cl).strip() != "":
-                    try:
-                        n = int(str(raw_cl).strip())
-                    except ValueError:
+                    cl_s = str(raw_cl).strip()
+                    if not (cl_s.isascii() and cl_s.isdigit()):
                         self._send_json(400, {"ok": False, "error": "invalid content-length"})
                         return
-                    if n < 0:
-                        self._send_json(400, {"ok": False, "error": "invalid content-length"})
-                        return
+                    n = int(cl_s)
                     if n > 65536:
                         self._send_json(413, {"ok": False, "error": "invalid payload size"})
                         return
@@ -1562,9 +1567,18 @@ def make_handler(
                     n = 0
                 if n > 0:
                     try:
-                        _ = self.rfile.read(n)
+                        raw_win = self.rfile.read(n)
                     except (BrokenPipeError, ConnectionResetError, OSError):
                         return
+                    if raw_win.strip():
+                        try:
+                            win_doc = json.loads(raw_win.decode("utf-8"))
+                        except (UnicodeDecodeError, json.JSONDecodeError):
+                            self._send_json(400, {"ok": False, "error": "invalid json"})
+                            return
+                        if not isinstance(win_doc, dict):
+                            self._send_json(400, {"ok": False, "error": "JSON body must be an object"})
+                            return
                 code, res = _win_handle(parsed.path)
                 self._send_json(code, res)
                 return
@@ -1572,15 +1586,25 @@ def make_handler(
                 self._send_json(401, {"error": "unauthorized"})
                 return
             qs = urllib.parse.parse_qs(parsed.query)
+            raw_cl = self.headers.get("Content-Length")
+            if raw_cl is None or not str(raw_cl).strip():
+                self._send_json(400, {"error": "empty request body"})
+                return
             try:
-                length = int(self.headers.get("Content-Length", "0"))
+                length = int(str(raw_cl).strip())
             except ValueError:
                 self._send_json(400, {"error": "invalid content-length"})
                 return
-            if length <= 0 or length > 25 * 1024 * 1024:
+            if length == 0:
+                self._send_json(400, {"error": "empty request body"})
+                return
+            if length < 0 or length > 25 * 1024 * 1024:
                 self._send_json(413, {"error": "invalid payload size"})
                 return
-            body = self.rfile.read(length)
+            try:
+                body = self.rfile.read(length)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
             forwarded = self.headers.get("X-Awnix-Forwarded") == "1"
 
             if parsed.path in ("/api/ask", "/api/watch", "/api/chat"):
@@ -2139,7 +2163,16 @@ def self_test() -> int:
                 self.end_headers()
 
             def do_POST(self) -> None:  # noqa: N802
-                ln = int(self.headers.get("Content-Length", "0"))
+                try:
+                    ln = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    self.send_response(400)
+                    self.end_headers()
+                    return
+                if ln < 0 or ln > 1048576:
+                    self.send_response(413)
+                    self.end_headers()
+                    return
                 raw = self.rfile.read(ln) if ln > 0 else b"{}"
                 if self.path == "/conversation/append":
                     mock_state["appended"].append(json.loads(raw.decode("utf-8")))

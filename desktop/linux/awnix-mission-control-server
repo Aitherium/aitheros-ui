@@ -274,7 +274,7 @@ def _mc_send_bytes_safe(handler: http.server.BaseHTTPRequestHandler, code: int, 
         handler.end_headers()
         if getattr(handler, "command", "GET") != "HEAD":
             handler.wfile.write(body)
-    except (BrokenPipeError, ConnectionResetError):
+    except (BrokenPipeError, ConnectionResetError, OSError):
         pass
 
 
@@ -11369,8 +11369,36 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             self._json(403, {"ok": False, "error": "forbidden origin"})
             return
         p = urllib.parse.urlparse(self.path).path
-        n = int(self.headers.get("Content-Length", "0"))
-        data = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+        raw_cl = self.headers.get("Content-Length")
+        if raw_cl is not None and str(raw_cl).strip() != "":
+            cl_s = str(raw_cl).strip()
+            if not (cl_s.isascii() and cl_s.isdigit()):
+                self._json(400, {"ok": False, "error": "invalid content-length"})
+                return
+            n = int(cl_s)
+            if n > 2 * 1024 * 1024:
+                self._json(413, {"ok": False, "error": "payload too large"})
+                return
+        else:
+            n = 0
+        if n == 0:
+            data: Any = {}
+        else:
+            try:
+                raw_body = self.rfile.read(n)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
+            if not raw_body.strip():
+                data = {}
+            else:
+                try:
+                    data = json.loads(raw_body.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    self._json(400, {"ok": False, "error": "invalid json"})
+                    return
+                if not isinstance(data, dict):
+                    self._json(400, {"ok": False, "error": "JSON body must be an object"})
+                    return
 
         if p == "/api/os-tier":
             raw_tier = ""
@@ -11391,7 +11419,10 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                 self._json(503, {"ok": False, "error": "dreams_sense_viewer module not loaded"})
             return
 
-        if p in ("/api/win/close", "/api/win/minimize", "/api/win/fullscreen", "/api/win/drag_start", "/api/win/drag_move"):
+        if p == "/api/win" or p.startswith("/api/win/"):
+            if p not in ("/api/win/close", "/api/win/minimize", "/api/win/fullscreen", "/api/win/drag_start", "/api/win/drag_move"):
+                self._json(400, {"ok": False, "error": f"Unknown window control endpoint: {p}"})
+                return
             code, res = _mc_handle_win_control(p)
             self._json(code, res)
             return
@@ -11983,17 +12014,46 @@ class _SanaBridgeHandler(http.server.BaseHTTPRequestHandler):
         self._send_json(404, {"ok": False, "error": "bridge scope: /api/studio/sana/* only"})
 
     def do_POST(self) -> None:
+        sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        origin = (self.headers.get("Origin") or "").strip()
+        if sec_fetch == "cross-site" or (origin and not _mc_is_trusted_origin(origin)):
+            self._send_json(403, {"ok": False, "error": "forbidden origin"})
+            return
         p = urllib.parse.urlparse(self.path).path
         if p == "/api/studio/sana/generate":
-            n = int(self.headers.get("Content-Length", "0") or 0)
-            body = self.rfile.read(min(n, 2 * 1024 * 1024)) if n > 0 else b"{}"
-            try:
-                data = json.loads(body.decode("utf-8", "replace") or "{}")
-            except Exception:
-                data = {}
+            raw_cl = self.headers.get("Content-Length")
+            if raw_cl is not None and str(raw_cl).strip() != "":
+                cl_s = str(raw_cl).strip()
+                if not (cl_s.isascii() and cl_s.isdigit()):
+                    self._send_json(400, {"ok": False, "error": "invalid content-length"})
+                    return
+                n = int(cl_s)
+                if n > 2 * 1024 * 1024:
+                    self._send_json(413, {"ok": False, "error": "payload too large"})
+                    return
+            else:
+                n = 0
+            if n == 0:
+                data: Any = {}
+            else:
+                try:
+                    body = self.rfile.read(n)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
+                if not body.strip():
+                    data = {}
+                else:
+                    try:
+                        data = json.loads(body.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        self._send_json(400, {"ok": False, "error": "invalid json"})
+                        return
+                    if not isinstance(data, dict):
+                        self._send_json(400, {"ok": False, "error": "JSON body must be an object"})
+                        return
             try:
                 import awnix_studio_native as _sn
-                code, res = _sn.sana_generate(data if isinstance(data, dict) else {})
+                code, res = _sn.sana_generate(data)
                 self._send_json(code, res)
             except Exception as exc:
                 self._send_json(503, {"ok": False, "error": f"studio native unavailable: {exc}"})

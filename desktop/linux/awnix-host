@@ -908,7 +908,7 @@ class AwnixHostServer:
                     self.end_headers()
                     if not head_only and body:
                         self.wfile.write(body)
-                except (BrokenPipeError, ConnectionResetError):
+                except (BrokenPipeError, ConnectionResetError, OSError):
                     return
 
             def _send_json(self, status: int, payload: Dict[str, Any], *, head_only: bool = False) -> None:
@@ -925,7 +925,10 @@ class AwnixHostServer:
                     return None, (HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Payload too large")
                 if length == 0:
                     return {}, None
-                raw = self.rfile.read(length)
+                try:
+                    raw = self.rfile.read(length)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return None, (HTTPStatus.BAD_REQUEST, "Connection read failed")
                 try:
                     doc = json.loads(raw.decode("utf-8"))
                 except Exception:
@@ -948,12 +951,10 @@ class AwnixHostServer:
                 return None
 
             def _extract_win_path(self, path: str) -> Optional[str]:
-                if path in WIN_CONTROLS_PATHS:
+                if path == "/api/win" or path.startswith("/api/win/"):
                     return path
-                if path.startswith(f"{ext_prefix_slash}api/win/"):
-                    candidate = path[len(ext_prefix) :]
-                    if candidate in WIN_CONTROLS_PATHS:
-                        return candidate
+                if path == f"{ext_prefix_slash}api/win" or path.startswith(f"{ext_prefix_slash}api/win/"):
+                    return path[len(ext_prefix) :]
                 return None
 
             def _handle_api_get(self, api_path: str, *, head_only: bool = False) -> bool:
@@ -1106,7 +1107,10 @@ class AwnixHostServer:
                         self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"ok": False, "error": "Body too large"})
                         return
                     if nbytes > 0:
-                        req_body = self.rfile.read(nbytes)
+                        try:
+                            req_body = self.rfile.read(nbytes)
+                        except (BrokenPipeError, ConnectionResetError, OSError):
+                            return
 
                 fwd_headers: Dict[str, str] = {}
                 for hk, hv in self.headers.items():
@@ -1240,6 +1244,10 @@ class AwnixHostServer:
                 win_path = self._extract_win_path(path)
                 if win_path is not None:
                     if method == "POST":
+                        _, err = self._read_json_body()
+                        if err is not None:
+                            self._send_json(err[0], {"ok": False, "error": err[1]})
+                            return
                         slug_safe = re.sub(r"[^a-z0-9]", "", host_server.ext_id) or "ext"
                         code, res = _win_handle(
                             win_path,

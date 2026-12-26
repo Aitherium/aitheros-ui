@@ -270,6 +270,7 @@ def test_humanize_option_label_and_verbal_yes_approval():
 def test_synthesize_chatterbox_tries_mesh_before_10004(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("AWNIX_5090_HOST", "100.64.0.2")
+    monkeypatch.setenv("AWNIX_AWZEAL_URL", "0")
     monkeypatch.delenv("AWNIX_SPARK_HOST", raising=False)
     mod = _load_fairy_module()
     tried = []
@@ -280,7 +281,8 @@ def test_synthesize_chatterbox_tries_mesh_before_10004(monkeypatch, tmp_path):
             return b"RIFF\x24\x00\x00\x00WAVEfmt "
         raise OSError("connection refused")
 
-    with mock.patch.object(mod, "_try_cloner_url", side_effect=fake_try), \
+    with mock.patch.object(mod, "_try_awzeal_plane1_tts", return_value=None), \
+         mock.patch.object(mod, "_try_cloner_url", side_effect=fake_try), \
          mock.patch.object(mod, "_report_cloner_health"):
         wav = mod._synthesize_chatterbox("Hello David", agent="aither")
 

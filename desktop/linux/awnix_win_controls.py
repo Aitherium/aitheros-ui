@@ -284,7 +284,7 @@ def send_bytes_safe(
         handler.end_headers()
         handler.wfile.write(payload)
         return True
-    except (BrokenPipeError, ConnectionResetError):
+    except (BrokenPipeError, ConnectionResetError, OSError):
         return False
 
 
