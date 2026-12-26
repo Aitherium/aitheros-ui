@@ -188,8 +188,14 @@ PROGRESSION_STAGES: Dict[str, Dict[str, Any]] = {
         "glyph": "✿",
         "label": "HomeOS",
         "role": "Home",
-        "tagline": "Home · Start with a seed",
-        "description": "Empty warm OLED seed canvas that grows only what you ask",
+        "default_ai": "gobbonet",
+        "default_ai_label": "GobboNet",
+        "default_ai_url": "http://127.0.0.1:4196",
+        "default_ai_mcp": "http://127.0.0.1:4196/mcp",
+        "default_ai_bin": "awnix-gobbonet",
+        "default_services": ["awnix-gobbonet.service", "aither-artcraft-bridge.service", "aither-one.service"],
+        "tagline": "Home · GobboNet Local-First Companion",
+        "description": "Warm OLED seed canvas with local-first GobboNet (:4196) driving ArtCraft & AitherOne",
         "preset": "hearth",
         "accent": "#f4a261",
         "accent_alt": "#e07a5f",
@@ -202,8 +208,13 @@ PROGRESSION_STAGES: Dict[str, Dict[str, Any]] = {
         "glyph": "◈",
         "label": "AitherOS",
         "role": "Pro",
-        "tagline": "Expanded Command",
-        "description": "Same living seed & spaces expanding into AitherOS with cyan cockpit, MMO hotbar & rails",
+        "default_ai": "awcopilot",
+        "default_ai_label": "awcopilot",
+        "default_ai_url": "http://127.0.0.1:47931",
+        "default_ai_bin": "awdesk",
+        "default_services": ["awnix-right-handle.service", "aither-one.service"],
+        "tagline": "Pro · awcopilot + AitherOne + openAW",
+        "description": "Expanded AitherOS workstation with awcopilot right-rail, AitherRelay, Spaces & openAW Genesis",
         "preset": "aitherium-obsidian",
         "accent": "#00e5ff",
         "accent_alt": "#8b5cf6",
@@ -216,8 +227,26 @@ PROGRESSION_STAGES: Dict[str, Dict[str, Any]] = {
         "glyph": "▲",
         "label": "UprizeOS",
         "role": "Spatial",
-        "tagline": "Spatial · 3D Workspace",
-        "description": "Grows cleanly into UprizeOS 3D BeadSpace, Globe, emerald glass & Activity Rings",
+        "default_ai": "spatial-agentic",
+        "default_ai_label": "Spatial A2UI · MCP-to-UI · awkit",
+        "default_ai_url": "http://127.0.0.1:47940",
+        "a2ui_url": "http://127.0.0.1:9454",
+        "awdive_url": "http://127.0.0.1:9452",
+        "xr_url": "http://127.0.0.1:9455",
+        "default_services": [
+            "awnix-uprize-desktop.service",
+            "awnix-gestures.service",
+            "awnix-a2ui-host.service",
+            "awdive.service",
+            "awnix-stt.service",
+            "awnix-stt-shim.service",
+            "awnix-fairy-voice.service",
+            "awnix-xr.service",
+            "awnix-xr-overlay.service",
+        ],
+        "capabilities": ["spatial_3d", "gestures", "voice", "agentic", "a2ui", "mcp_to_ui", "awkit"],
+        "tagline": "Spatial OS · Gesture + Voice + A2UI + MCP-to-UI + awkit",
+        "description": "Full 3D Spatial OS with native touchpad/hand gestures, hands-free voice, A2UI & MCP-to-UI dynamic windows, and awkit",
         "preset": "uprizeos",
         "accent": "#10b981",
         "accent_alt": "#f97316",
@@ -4503,8 +4532,8 @@ def reconcile_modules(
             units_to_stop.append("awnix-agent-port9001.service")
         st["port9001"] = False
 
-    # 3. Touchpad gestures
-    if mods.get("gestures", True):
+    # 3. Touchpad gestures & Edition-default AI / Spatial OS services
+    if mods.get("gestures", True) or is_uprize_shell:
         if not active_map.get("awnix-gestures.service"):
             units_to_start.append("awnix-gestures.service")
         st["gestures"] = True
@@ -4512,6 +4541,45 @@ def reconcile_modules(
         if active_map.get("awnix-gestures.service"):
             units_to_stop.append("awnix-gestures.service")
         st["gestures"] = False
+
+    if is_hearth_shell:
+        st["default_ai"] = "gobbonet"
+        installed_home, _ = _find_installed_user_units(["awnix-gobbonet.service"])
+        for u in installed_home:
+            if not _unit_active(u):
+                units_to_start.append(u)
+        st["gobbonet"] = bool(installed_home)
+    elif is_aitheros_shell:
+        st["default_ai"] = "awcopilot"
+        if not unified:
+            installed_cop, _ = _find_installed_user_units(["awnix-right-handle.service"])
+            for u in installed_cop:
+                if not active_map.get(u):
+                    units_to_start.append(u)
+            st["awcopilot_rail"] = bool(installed_cop)
+    elif is_uprize_shell:
+        st["default_ai"] = "spatial-agentic"
+        spatial_units = [
+            "awnix-a2ui-host.service",
+            "awdive.service",
+            "awnix-stt.service",
+            "awnix-stt-shim.service",
+            "awnix-fairy-voice.service",
+            "awnix-xr.service",
+            "awnix-xr-overlay.service",
+        ]
+        installed_spatial, _ = _find_installed_user_units(spatial_units)
+        for u in installed_spatial:
+            if not _unit_active(u):
+                units_to_start.append(u)
+        st["spatial_controls"] = {
+            "gestures": True,
+            "voice": True,
+            "a2ui": "awnix-a2ui-host.service" in installed_spatial,
+            "mcp_to_ui": True,
+            "awkit": True,
+            "xr": "awnix-xr.service" in installed_spatial,
+        }
 
     if not unified:
         # 3b. Stage Manager daemon (awnix-stage): active in AitherOS, UprizeOS, AND Zen Mode

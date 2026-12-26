@@ -1400,6 +1400,7 @@ PLATFORM_API_PREFIXES = (
     "/api/apps/",
     "/api/a2a/",
     "/api/mcp-ui/",
+    "/api/spatial/",
     "/api/skydive/",
     "/api/proton/",
     "/api/backends",
@@ -2355,6 +2356,77 @@ def _platform_route_m4_m5(
             named={"agent": agent, "prompt": prompt, "workspace": workspace},
         )
         return _platform_payload(inv)
+
+    if path == "/api/spatial/capabilities" and m == "GET":
+        return 200, {
+            "ok": True,
+            "edition": "uprizeos",
+            "mode": "spatial-os",
+            "gestures": {
+                "enabled": True,
+                "touchpad_daemon": _probe_port(9455, 0.08) or bool(shutil.which("awnix-gestures")),
+                "xr_hub_up": _probe_port(9455, 0.08),
+                "supported": ["pinch_in", "pinch_out", "swipe_left", "swipe_right", "palm_open", "two_finger_tap", "three_finger_up"],
+            },
+            "voice": {
+                "enabled": True,
+                "awdive_up": _probe_port(9452, 0.08),
+                "stt_up": _probe_port(10004, 0.08) or _probe_port(8195, 0.08),
+                "voice_endpoint": "/api/spatial/voice-command",
+            },
+            "agentic_ui": {
+                "a2ui_host_up": _probe_port(9454, 0.08),
+                "a2ui_url": A2UI_HOST_URL,
+                "mcp_to_ui": "/api/mcp-ui/project",
+                "awkit": True,
+                "local_mcp": {
+                    "gobbonet": {"url": "http://127.0.0.1:4196/mcp", "up": _probe_port(4196, 0.08)},
+                    "artcraft": {"url": "http://127.0.0.1:12345/mcp", "up": _probe_port(12345, 0.08)},
+                    "aitherone": {"url": "http://127.0.0.1:8224/mcp", "up": _probe_port(8224, 0.08)},
+                },
+            },
+        }
+
+    if path == "/api/spatial/gesture" and m == "POST":
+        gest = str(body.get("gesture") or "").strip().lower()
+        gesture_map = {
+            "pinch_in": ("scene", "beadspace"),
+            "pinch_out": ("scene", "globe"),
+            "swipe_left": ("scene", "rolodex"),
+            "swipe_right": ("scene", "workspaces"),
+            "palm_open": ("scene", "brain"),
+            "two_finger_tap": ("action", "voice.toggle"),
+            "three_finger_up": ("action", "a2ui.prompt"),
+        }
+        if gest not in gesture_map:
+            return 400, {"ok": False, "error": f"unknown gesture: {gest}", "supported": sorted(gesture_map.keys())}
+        kind, target = gesture_map[gest]
+        return 200, {"ok": True, "gesture": gest, "dispatch": kind, "target": target, "spatial_os": True}
+
+    if path == "/api/spatial/voice-command" and m == "POST":
+        text = str(body.get("text") or body.get("command") or "").strip()
+        low = text.lower()
+        if not text:
+            return 400, {"ok": False, "error": "text is required"}
+        if any(k in low for k in ("beadspace", "agents", "workforce")):
+            return 200, {"ok": True, "command": text, "intent": "scene", "target": "beadspace"}
+        if "globe" in low or "earth" in low:
+            return 200, {"ok": True, "command": text, "intent": "scene", "target": "globe"}
+        if "gobbonet" in low:
+            return 200, {"ok": True, "command": text, "intent": "mcp", "target": "http://127.0.0.1:4196/mcp", "app": "gobbonet"}
+        if "artcraft" in low or "draw" in low or "render" in low:
+            return 200, {"ok": True, "command": text, "intent": "mcp", "target": "http://127.0.0.1:12345/mcp", "app": "artcraft"}
+        if "aitherone" in low or "document" in low or "slides" in low:
+            return 200, {"ok": True, "command": text, "intent": "mcp", "target": "http://127.0.0.1:8224/mcp", "app": "aitherone"}
+        if any(k in low for k in ("project", "mcp", "tool", "a2ui", "window", "dashboard", "build", "spawn")):
+            code, doc = _http_json_request(
+                f"{A2UI_HOST_URL}/mcp-ui/project",
+                method="POST",
+                body={"title": text[:80], "prompt": text, "awkit": True},
+                timeout=8.0,
+            )
+            return 200, {"ok": True, "command": text, "intent": "a2ui_mcp_project", "a2ui_status": code, "projection": doc}
+        return 200, {"ok": True, "command": text, "intent": "awdive_voice", "awdive_port": 9452}
 
     if path == "/api/mcp-ui/project" and m == "POST":
         code, doc = _http_json_request(f"{A2UI_HOST_URL}/mcp-ui/project", method="POST", body=body, timeout=10.0)
