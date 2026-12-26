@@ -1582,6 +1582,37 @@ function rendererUrl() {
   );
 }
 
+/** Resolve the resident VRM character's file:// URL directly from ROSTER_DIR so
+ *  packaged read-only app.asar builds (which ship zero bundled VRM assets) render
+ *  the active character cleanly instead of 404ing on ./assets/model.vrm. */
+function residentAvatarModelUrl() {
+  const active = getActiveCharacter();
+  const candidates = [
+    active,
+    defaultAitherCharacter(),
+    ...(listCharacters() || []),
+  ].filter(Boolean);
+  for (const name of candidates) {
+    if (typeof isHidden === "function" && isHidden(name)) continue;
+    const url = characterModelUrl(name);
+    if (url) return url;
+  }
+  return null;
+}
+
+function avatarRendererUrl() {
+  const base = rendererUrl();
+  const modelUrl = residentAvatarModelUrl();
+  if (!modelUrl) return base;
+  try {
+    const parsed = new URL(base);
+    parsed.searchParams.set("model", modelUrl);
+    return parsed.href;
+  } catch {
+    return base;
+  }
+}
+
 function createWindow() {
   if (avatarWindow && !avatarWindow.isDestroyed()) return avatarWindow;
 
@@ -1691,6 +1722,10 @@ function createWindow() {
     const win = avatarWindow;
     if (!win || win.isDestroyed()) return;
     avatarRendererReady = true;
+    const liveModelUrl = residentAvatarModelUrl();
+    if (liveModelUrl) {
+      try { win.webContents.send("desk:event", { type: "resident-model", modelUrl: liveModelUrl }); } catch { /* ignore */ }
+    }
     dockedCssKey = null;
     if (avatarDock) void applyDockedCss();
     if (avatarLastBounds) {
@@ -1867,7 +1902,7 @@ function createWindow() {
   // loadURL throws "Error processing argument at index 0, conversion failure"
   // (a rename collision, caught 2026-08-25), which aborts the whenReady chain:
   // blank avatar, never shown, deck never created.
-  void avatarWindow.loadURL(rendererUrl());
+  void avatarWindow.loadURL(avatarRendererUrl());
   return avatarWindow;
 }
 

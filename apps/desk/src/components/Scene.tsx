@@ -140,7 +140,7 @@ function FullBodyCamera({
   // The person moved the camera (orbit, pan, wheel zoom): the fit watch leaves it alone until
   // the stage itself changes (the next frame() from the effect below).
   const userCamera = useRef(false);
-  const frame = useCallback((mustFit = false) => {
+  const frame = useCallback(() => {
     userCamera.current = false;
     const { camera, controls } = getThreeState();
     if (
@@ -158,19 +158,15 @@ function FullBodyCamera({
     }
     if (box.isEmpty()) return;
 
-    // 🚩 ZOOM FILLS THE FRAME WITH ONE PERSON; A GROUP MUST FIT. zoom 1.5 moves
-    // the camera a third closer than "everything fits", which is right for the
-    // resident alone and wrong the moment there are two: the union box is wide,
-    // a portrait overlay is width-bound, and the third that gets cropped is a
-    // BODY at the edge. Measured 2026-09-19 over CDP with three bodies in a
-    // 430x680 window: one clipped to a sliver, one entirely outside the frame,
-    // while the layout said all three stood within x = ±1.6.
+    // Fit the full head-to-toe bounding box (zoom=1, margin=1.12) for both solo
+    // and multi-avatar stages so the avatar's head and feet are never clipped at
+    // the top/bottom window edges on compact portrait overlays.
     const framing = calculateFullBodyFraming(
       box,
       camera.fov,
       camera.aspect,
       1.12,
-      framed.length > 1 || mustFit ? 1 : 1.5,
+      1,
     );
     camera.position.copy(framing.position);
     camera.near = Math.max(0.01, framing.distance / 100);
@@ -218,10 +214,10 @@ function FullBodyCamera({
     const vec = fitVecScratch.current;
     for (const x of [box.min.x, box.max.x]) for (const y of [box.min.y, box.max.y]) for (const z of [box.min.z, box.max.z]) {
       const p = vec.set(x, y, z).project(camera);
-      corners.push(framed.length > 1 ? { x: p.x, y: p.y, z: p.z } : { x: p.x, y: 0, z: p.z });
+      corners.push({ x: p.x, y: p.y, z: p.z });
     }
     // A 2% allowance: the frame's own depth padding must not read as a clip and re-frame forever.
-    if (outsideView(corners, -0.02)) frame(true);
+    if (outsideView(corners, -0.02)) frame();
   });
   return null;
 }
@@ -938,9 +934,10 @@ export function Scene(props: SceneProps) {
     });
   }, [extraSlots]);
 
-  const allObjects = avatarScene
-    ? [avatarScene, ...Object.values(extraScenes)]
-    : [];
+  const allObjects = [
+    ...(avatarScene ? [avatarScene] : []),
+    ...Object.values(extraScenes),
+  ];
 
   // Per-avatar context-menu actions, delivered by main over the same desk:event wire
   // spawn/remove use. Subscribing HERE (not App) keeps every camera/layout write next
