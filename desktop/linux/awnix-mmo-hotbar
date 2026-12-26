@@ -2088,6 +2088,17 @@ def _load_cfg() -> Dict[str, List[Dict[str, str]]]:
                                 migrated = True
     except Exception:
         pass
+    # Self-heal legacy migration where all 10 crew slots collapsed to identical "awsh"
+    crew_slots = cfg.get("crew") or []
+    if (
+        len(crew_slots) == 10
+        and all(
+            isinstance(s, dict) and str(s.get("label") or "").strip().lower() == "awsh"
+            for s in crew_slots
+        )
+    ):
+        cfg["crew"] = [dict(x) for x in DEFAULT_PAGES["crew"]]
+        migrated = True
     if is_cust:
         for k in cfg:
             for slot in cfg[k]:
