@@ -132,7 +132,6 @@ def _default_backends() -> List[ModelBackend]:
 def _read_daemon_token() -> str:
     for path in (
         Path.home() / ".aither" / "daemon-token",
-        Path("/home/wzns/.aither/daemon-token"),
     ):
         try:
             tok = path.read_text(encoding="utf-8").strip()

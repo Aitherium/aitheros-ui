@@ -1442,6 +1442,176 @@ def test_sync_moonlight_xwayland_override_idempotent_and_preserves_custom_keys(t
     assert noop_res["changed"] is False
 
 
+def test_approval_required_timer_preserves_converged_git_rev(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    mod = _load_checkin_module("fc_preserve_rev")
+    bare, author = _init_mock_ui_repo(tmp_path)
+    _git(author, "checkout", "-b", "develop")
+    _git(author, "push", "origin", "develop")
+    mono = _seed_mock_monorepo(tmp_path / "mono")
+    monkeypatch.setenv("AITHER_UI_REPO", str(bare))
+    monkeypatch.delenv("AITHER_UI_BRANCH", raising=False)
+    monkeypatch.delenv("AITHER_FLEET_RING", raising=False)
+    monkeypatch.delenv("AITHER_FLEET_CHECKIN_ENABLED", raising=False)
+    monkeypatch.delenv("AITHER_FLEET_APPROVE", raising=False)
+    monkeypatch.setattr(mod.socket, "gethostname", lambda: "awnix-garg")
+
+    garg_home = tmp_path / "garg_home"
+    (garg_home / ".aither").mkdir(parents=True)
+    (garg_home / ".aither" / "desk-tenant.json").write_text(
+        json.dumps({"tenant_id": "tnt_garg", "host": "garg.aitherium.com", "ring": "dev"}),
+        encoding="utf-8",
+    )
+
+    def _fake_cmd(argv, timeout=45, env=None):
+        if argv and argv[0] in ("systemctl", "hyprctl"):
+            return (0, "", "")
+        return mod._default_run_cmd(argv, timeout=timeout, env=env)
+
+    # 1. Converge with approve=True
+    rc_ok, rec_ok = mod.run_checkin(
+        trigger="manual",
+        approve=True,
+        monorepo_dir=mono,
+        home=garg_home,
+        run_cmd=_fake_cmd,
+        heartbeat_fn=lambda u, r, t: (True, "http_200"),
+    )
+    assert rc_ok == 0
+    assert rec_ok["status"] == "converged"
+    expected_rev = rec_ok["git_rev"]
+    assert expected_rev and len(expected_rev) >= 7
+    assert rec_ok["last_converged_git_rev"] == expected_rev
+
+    # 2. Unapproved timer tick must preserve git_rev & last_converged_git_rev in return & on disk
+    rc_timer, rec_timer = mod.run_checkin(
+        trigger="timer",
+        approve=False,
+        monorepo_dir=mono,
+        home=garg_home,
+        run_cmd=_fake_cmd,
+        heartbeat_fn=lambda u, r, t: (True, "http_200"),
+    )
+    assert rc_timer == 0
+    assert rec_timer["status"] == "approval_required"
+    assert rec_timer["approved"] is False
+    assert rec_timer["git_rev"] == expected_rev
+    assert rec_timer["last_converged_git_rev"] == expected_rev
+    disk_rec = json.loads((garg_home / ".aither" / "state" / "fleet-checkin.json").read_text(encoding="utf-8"))
+    assert disk_rec["git_rev"] == expected_rev
+    assert disk_rec["last_converged_git_rev"] == expected_rev
+
+    # 3. Even if a prior legacy timer tick clobbered git_rev="", read-only repo_cache_dir fallback recovers it
+    disk_rec["git_rev"] = ""
+    disk_rec["last_converged_git_rev"] = ""
+    (garg_home / ".aither" / "state" / "fleet-checkin.json").write_text(json.dumps(disk_rec), encoding="utf-8")
+    rc_recov, rec_recov = mod.run_checkin(
+        trigger="timer",
+        approve=False,
+        monorepo_dir=mono,
+        home=garg_home,
+        run_cmd=_fake_cmd,
+        heartbeat_fn=lambda u, r, t: (True, "http_200"),
+    )
+    assert rc_recov == 0
+    assert rec_recov["git_rev"] == expected_rev
+    assert rec_recov["last_converged_git_rev"] == expected_rev
+
+
+def test_voice_remote_bootc_dropin_conditional_deploy_and_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    mod = _load_checkin_module("fc_voice_remote_dropin")
+    monkeypatch.delenv("AITHER_FLEET_CHECKIN_ENABLED", raising=False)
+    monkeypatch.setattr(mod.shutil, "which", lambda cmd: "/usr/bin/systemctl" if cmd == "systemctl" else None)
+
+    src_dropin = LINUX_DIR / "systemd-dropins" / "awnix-voice-remote.service.d" / "05-local-bin.conf"
+    assert src_dropin.is_file()
+    raw = src_dropin.read_bytes()
+    assert b"\r" not in raw
+    txt = raw.decode("utf-8")
+    assert "/home/wzns" not in txt
+    assert "ExecStart=%h/.local/bin/awnix-voice-remote" in txt or "%h/.local/bin/awnix-voice-remote" in txt
+    assert "05-local-bin.conf" in dict(mod.ACTIVE_UNIT_RESTART_TRIGGERS)["awnix-voice-remote.service"]
+
+    # Case A: bootc /usr/lib/systemd/user/awnix-voice-remote.service absent -> 05-local-bin.conf NOT deployed
+    empty_global = tmp_path / "empty_global"
+    empty_global.mkdir()
+    monkeypatch.setattr(mod, "GLOBAL_SYSTEMD_USER_DIR", empty_global)
+    plan_no_global = mod._collect_artifact_plan(LINUX_DIR, tmp_path / "h_no_global")
+    assert not any("05-local-bin.conf" in item[4] for item in plan_no_global)
+
+    # Case B: bootc global unit exists AND custom ~/.config/systemd/user/awnix-voice-remote.service exists (dgx-spark) -> NOT deployed
+    bootc_global = tmp_path / "bootc_global"
+    bootc_global.mkdir()
+    (bootc_global / "awnix-voice-remote.service").write_text("[Service]\nExecStart=/usr/bin/awnix-voice-remote\n", encoding="utf-8")
+    monkeypatch.setattr(mod, "GLOBAL_SYSTEMD_USER_DIR", bootc_global)
+    spark_home = tmp_path / "spark_home"
+    (spark_home / ".config" / "systemd" / "user").mkdir(parents=True)
+    (spark_home / ".config" / "systemd" / "user" / "awnix-voice-remote.service").write_text("[Service]\nExecStart=/custom/voice\n", encoding="utf-8")
+    plan_spark = mod._collect_artifact_plan(LINUX_DIR, spark_home)
+    assert not any("05-local-bin.conf" in item[4] for item in plan_spark)
+
+    # Case C: bootc global unit exists AND no custom user unit exists (garg-jason) -> deployed + restarts active service
+    jason_home = tmp_path / "jason_home"
+    # Pre-seed identical awnix-voice-remote binary so ONLY 05-local-bin.conf triggers the restart
+    bin_dst = jason_home / ".local" / "bin" / "awnix-voice-remote"
+    bin_dst.parent.mkdir(parents=True)
+    bin_dst.write_bytes((LINUX_DIR / "awnix-voice-remote").read_bytes())
+    bin_dst.chmod(0o755)
+
+    systemctl_calls = []
+
+    def fake_run_cmd(argv, timeout=45, env=None):
+        if argv and argv[0] == "systemctl":
+            systemctl_calls.append(list(argv))
+            if "is-active" in argv and argv[-1] == "awnix-voice-remote.service":
+                return (0, "active", "")
+            if "is-active" in argv:
+                return (3, "inactive", "")
+            return (0, "", "")
+        return mod._default_run_cmd(argv, timeout=timeout, env=env)
+
+    rc, rec = mod.run_checkin(
+        trigger="manual",
+        source_dir=LINUX_DIR.parent.parent,
+        home=jason_home,
+        run_cmd=fake_run_cmd,
+        heartbeat_fn=lambda u, r, t: (True, "http_200"),
+    )
+    assert rc == 0
+    assert (jason_home / ".config" / "systemd" / "user" / "awnix-voice-remote.service.d" / "05-local-bin.conf").is_file()
+    assert "daemon-reload" in rec["reloaded_units"]
+    assert "awnix-voice-remote.service" in rec["reloaded_units"]
+    assert ["systemctl", "--user", "restart", "awnix-voice-remote.service"] in systemctl_calls
+
+    # Case D: uid == 0 restarts active system units when their binaries change
+    monkeypatch.setattr(mod.os, "geteuid", lambda: 0)
+    root_home = tmp_path / "root_home"
+    sys_calls = []
+
+    def fake_root_cmd(argv, timeout=45, env=None):
+        if argv and argv[0] == "systemctl":
+            sys_calls.append(list(argv))
+            if "is-active" in argv and argv[-1] in ("awnix-mission-control.service", "awnix-voice-remote-pc.service") and "--user" not in argv:
+                return (0, "active", "")
+            if "is-active" in argv:
+                return (3, "inactive", "")
+            return (0, "", "")
+        return mod._default_run_cmd(argv, timeout=timeout, env=env)
+
+    rc_root, rec_root = mod.run_checkin(
+        trigger="manual",
+        source_dir=LINUX_DIR.parent.parent,
+        home=root_home,
+        run_cmd=fake_root_cmd,
+        heartbeat_fn=lambda u, r, t: (True, "http_200"),
+    )
+    assert rc_root == 0
+    assert "system:awnix-mission-control.service" in rec_root["reloaded_units"]
+    assert "system:awnix-voice-remote-pc.service" in rec_root["reloaded_units"]
+    assert ["systemctl", "restart", "awnix-mission-control.service"] in sys_calls
+    assert ["systemctl", "restart", "awnix-voice-remote-pc.service"] in sys_calls
+
+
+
 
 
 
