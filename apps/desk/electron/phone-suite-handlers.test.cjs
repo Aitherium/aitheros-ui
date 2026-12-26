@@ -17,7 +17,7 @@ function startStubServer(handler) {
     req.on("data", (c) => chunks.push(c));
     req.on("end", () => {
       const raw = Buffer.concat(chunks);
-      let json = null;
+      let json;
       try { json = raw.length ? JSON.parse(raw.toString("utf8")) : null; } catch { json = null; }
       const rec = { method: req.method, url: req.url, headers: req.headers, raw, json };
       calls.push(rec);

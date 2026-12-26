@@ -27,6 +27,7 @@ Control socket ($XDG_RUNTIME_DIR/awnix-hearth-desktop.sock):
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import ctypes
 import http.server
 import importlib.machinery
@@ -1301,18 +1302,12 @@ def _probe_production_genesis_and_veil(*, force: bool = False) -> Dict[str, Any]
         _FAIRIES_GENESIS_CACHE["data"] = default_res
         return dict(default_res)
 
-    # 1. Discover live Genesis (:8001)
+    # 1. Discover live Genesis (:8001) + overlap Production AitherVeil check (:3000)
     genesis_candidates = ([env_genesis] if env_genesis else []) + [
         u for u in _GENESIS_DEFAULT_URLS if u != env_genesis
     ]
     live_genesis_url: Optional[str] = None
     genesis_health: Optional[Dict[str, Any]] = None
-    for cand in genesis_candidates:
-        h = _fairies_http_get_json(f"{cand}/health", timeout=0.8)
-        if h is not None:
-            live_genesis_url = cand
-            genesis_health = h
-            break
 
     cluster_nodes: List[Dict[str, Any]] = []
     cluster_summary: Optional[Dict[str, Any]] = None
@@ -1320,37 +1315,60 @@ def _probe_production_genesis_and_veil(*, force: bool = False) -> Dict[str, Any]
     os_tiers: Optional[Dict[str, Any]] = None
     fabric: Optional[Dict[str, Any]] = None
 
-    if live_genesis_url:
-        cn = _fairies_http_get_json(f"{live_genesis_url}/cluster/nodes", timeout=1.2)
-        if isinstance(cn, dict):
-            if isinstance(cn.get("nodes"), list):
-                cluster_nodes = cn["nodes"][:12]
-            if isinstance(cn.get("summary"), dict):
-                cluster_summary = cn["summary"]
-        gf = _fairies_http_get_json(f"{live_genesis_url}/gpu-fleet/status", timeout=1.2)
-        if isinstance(gf, dict) and isinstance(gf.get("fleet"), dict):
-            gpu_fleet = gf
-        ot = _fairies_http_get_json(f"{live_genesis_url}/model-forge/os-tiers", timeout=1.2)
-        if isinstance(ot, dict) and ot.get("ok"):
-            os_tiers = ot
-        fb = _fairies_http_get_json(f"{live_genesis_url}/cluster/fabric", timeout=1.5)
-        if isinstance(fb, dict) and fb.get("ok"):
-            fabric = fb
-
-    if os_tiers is None:
-        mf_candidates = ([env_mf] if env_mf else []) + [u for u in _MODELFORGE_DEFAULT_URLS if u != env_mf]
-        for mf_u in mf_candidates:
-            ot = _fairies_http_get_json(f"{mf_u}/api/forge/os-tiers", timeout=0.8)
-            if isinstance(ot, dict) and ot.get("ok"):
-                os_tiers = ot
-                break
-
-    # 2. Discover Production AitherVeil (prefer mesh-direct desktop-wsl:3000 if reachable, else app.aitherium.com)
     veil_base = env_veil or _VEIL_PUBLIC_DEFAULT_URL
     mesh_direct = False
-    if not env_veil and _fairies_http_is_live(f"{_VEIL_MESH_DEFAULT_URL}/fairies", timeout=0.6):
-        veil_base = _VEIL_MESH_DEFAULT_URL
-        mesh_direct = True
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+        veil_fut = (
+            pool.submit(_fairies_http_is_live, f"{_VEIL_MESH_DEFAULT_URL}/fairies", 0.55)
+            if not env_veil
+            else None
+        )
+
+        for cand in genesis_candidates:
+            h = _fairies_http_get_json(f"{cand}/health", timeout=0.6)
+            if h is not None:
+                live_genesis_url = cand
+                genesis_health = h
+                break
+
+        if live_genesis_url:
+            f_nodes = pool.submit(_fairies_http_get_json, f"{live_genesis_url}/cluster/nodes", 0.85)
+            f_gpu = pool.submit(_fairies_http_get_json, f"{live_genesis_url}/gpu-fleet/status", 0.85)
+            f_tiers = pool.submit(_fairies_http_get_json, f"{live_genesis_url}/model-forge/os-tiers", 0.85)
+            f_fabric = pool.submit(_fairies_http_get_json, f"{live_genesis_url}/cluster/fabric", 0.85)
+
+            cn = f_nodes.result()
+            if isinstance(cn, dict):
+                if isinstance(cn.get("nodes"), list):
+                    cluster_nodes = cn["nodes"][:12]
+                if isinstance(cn.get("summary"), dict):
+                    cluster_summary = cn["summary"]
+            gf = f_gpu.result()
+            if isinstance(gf, dict) and isinstance(gf.get("fleet"), dict):
+                gpu_fleet = gf
+            ot = f_tiers.result()
+            if isinstance(ot, dict) and ot.get("ok"):
+                os_tiers = ot
+            fb = f_fabric.result()
+            if isinstance(fb, dict) and fb.get("ok"):
+                fabric = fb
+
+        if os_tiers is None:
+            mf_candidates = ([env_mf] if env_mf else []) + [u for u in _MODELFORGE_DEFAULT_URLS if u != env_mf]
+            for mf_u in mf_candidates:
+                ot = _fairies_http_get_json(f"{mf_u}/api/forge/os-tiers", timeout=0.6)
+                if isinstance(ot, dict) and ot.get("ok"):
+                    os_tiers = ot
+                    break
+
+        if veil_fut is not None:
+            try:
+                if veil_fut.result(timeout=0.7):
+                    veil_base = _VEIL_MESH_DEFAULT_URL
+                    mesh_direct = True
+            except Exception:
+                pass
 
     result = {
         "genesis": {

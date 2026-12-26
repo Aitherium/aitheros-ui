@@ -4569,6 +4569,22 @@ def reconcile_modules(
     is_fairies_shell = cur_shell_svc in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc")
     is_aitheros_shell = (not is_hearth_shell) and (not is_uprize_shell) and (not is_fairies_shell)
 
+    spatial_units = [
+        "awnix-a2ui-host.service",
+        "awdive.service",
+        "awnix-stt.service",
+        "awnix-stt-shim.service",
+        "awnix-fairy-voice.service",
+        "awnix-xr.service",
+        "awnix-xr-overlay.service",
+    ]
+    installed_home: List[str] = []
+    installed_spatial: List[str] = []
+    if is_hearth_shell:
+        installed_home, _ = _find_installed_user_units(["awnix-gobbonet.service"])
+    elif is_uprize_shell:
+        installed_spatial, _ = _find_installed_user_units(spatial_units)
+
     managed_units = [
         "awnix-waybar-top.service",
         "awnix-taskbar-top.service",
@@ -4581,6 +4597,8 @@ def reconcile_modules(
         "awnix-right-handle.service",
         "awnix-stage.service",
         "awnix-shell-ui.service",
+        *installed_home,
+        *installed_spatial,
     ]
     active_map = dict(unit_states) if unit_states is not None else _batch_units_active(managed_units)
     aitherd_agent_owns_9001 = (
@@ -4694,9 +4712,8 @@ def reconcile_modules(
 
     if is_hearth_shell:
         st["default_ai"] = "gobbonet"
-        installed_home, _ = _find_installed_user_units(["awnix-gobbonet.service"])
         for u in installed_home:
-            if not _unit_active(u):
+            if not active_map.get(u):
                 units_to_start.append(u)
         st["gobbonet"] = bool(installed_home)
     elif is_aitheros_shell:
@@ -4713,18 +4730,8 @@ def reconcile_modules(
                 st["awcopilot_rail"] = bool(installed_cop)
     elif is_uprize_shell:
         st["default_ai"] = "spatial-agentic"
-        spatial_units = [
-            "awnix-a2ui-host.service",
-            "awdive.service",
-            "awnix-stt.service",
-            "awnix-stt-shim.service",
-            "awnix-fairy-voice.service",
-            "awnix-xr.service",
-            "awnix-xr-overlay.service",
-        ]
-        installed_spatial, _ = _find_installed_user_units(spatial_units)
         for u in installed_spatial:
-            if not _unit_active(u):
+            if not active_map.get(u):
                 units_to_start.append(u)
         st["spatial_controls"] = {
             "gestures": True,

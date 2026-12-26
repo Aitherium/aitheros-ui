@@ -5,6 +5,7 @@ import importlib.machinery
 import importlib.util
 import json
 import sys
+import time
 import urllib.request
 from pathlib import Path
 
@@ -272,6 +273,53 @@ def test_fairies_production_veil_and_genesis_bridge(tmp_path: Path, monkeypatch)
         Path(__file__).resolve().parents[1] / "hearth-web" / "hearth.js"
     ).read_text(encoding="utf-8")
     assert 'if (String(state.activeTheme || "").toLowerCase() === "fairies") return "seed";' in hearth_js
+
+
+def test_probe_production_genesis_and_veil_concurrent_subqueries(monkeypatch) -> None:
+    """Genesis 4 sub-queries + Veil liveness must run concurrently so /api/cluster stays fast under mesh latency."""
+    hd = _load("awnix_hearth_parallel_genesis_test", "awnix-hearth-desktop")
+    monkeypatch.delenv("AITHER_TEST_OFFLINE", raising=False)
+    monkeypatch.delenv("AITHER_VEIL_URL", raising=False)
+    monkeypatch.setenv("AITHER_GENESIS_URL", "https://127.0.0.1:18001")
+    monkeypatch.setattr(hd.shutil, "which", lambda c: "/usr/bin/tailscale" if c == "tailscale" else None)
+
+    recorded_timeouts: list[float] = []
+
+    def fake_get_json(url: str, timeout: float = 1.6):
+        recorded_timeouts.append(timeout)
+        if url.endswith("/health"):
+            return {"status": "ok"}
+        time.sleep(0.35)
+        if url.endswith("/cluster/nodes"):
+            return {"nodes": [{"id": "n1", "online": True}], "summary": {"online_nodes": 1}}
+        if url.endswith("/gpu-fleet/status"):
+            return {"fleet": {"total_vram_gb": 160.0}}
+        if url.endswith("/model-forge/os-tiers"):
+            return {"ok": True, "ladder": ["homeos", "aitheros", "upriseos", "fairies"]}
+        if url.endswith("/cluster/fabric"):
+            return {"ok": True, "fabric": "mesh"}
+        return None
+
+    def fake_is_live(_url: str, timeout: float = 1.0) -> bool:
+        recorded_timeouts.append(timeout)
+        time.sleep(0.35)
+        return True
+
+    monkeypatch.setattr(hd, "_fairies_http_get_json", fake_get_json)
+    monkeypatch.setattr(hd, "_fairies_http_is_live", fake_is_live)
+
+    t0 = time.monotonic()
+    res = hd._probe_production_genesis_and_veil(force=True)
+    elapsed = time.monotonic() - t0
+
+    assert elapsed < 0.9, f"Expected parallel Genesis+Veil probes <0.9s, took {elapsed:.3f}s"
+    assert all(t <= 0.9 for t in recorded_timeouts), f"Expected bounded <=0.9s timeouts, got {recorded_timeouts}"
+    assert res["genesis"]["reachable"] is True
+    assert len(res["genesis"]["cluster_nodes"]) == 1
+    assert res["genesis"]["gpu_fleet"]["fleet"]["total_vram_gb"] == 160.0
+    assert res["genesis"]["os_tiers"]["ok"] is True
+    assert res["genesis"]["fabric"]["ok"] is True
+    assert res["veil"]["mesh_direct"] is True
 
 
 
