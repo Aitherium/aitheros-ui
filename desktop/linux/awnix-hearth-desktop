@@ -431,10 +431,15 @@ def resolve_hearth_web_dir(
         candidates.append(explicit)
     if env_dir:
         candidates.append(Path(env_dir).expanduser())
-    candidates.extend([
-        sdir / HEARTH_WEB_DIR_NAME,
-        h / ".local" / "share" / "awnix" / HEARTH_WEB_DIR_NAME,
-    ])
+    share_dir = h / ".local" / "share" / "awnix" / HEARTH_WEB_DIR_NAME
+    sibling_dir = sdir / HEARTH_WEB_DIR_NAME
+    if sdir.name == "bin":
+        # Installed binary (e.g. ~/.local/bin/awnix-hearth-desktop):
+        # fleet-checkin syncs hearth-web/ into ~/.local/share/awnix/hearth-web,
+        # so always prefer it over any legacy ~/.local/bin/hearth-web copy.
+        candidates.extend([share_dir, sibling_dir])
+    else:
+        candidates.extend([sibling_dir, share_dir])
     for cand in candidates:
         try:
             if cand.is_dir() and (cand / "index.html").is_file():
@@ -1244,31 +1249,68 @@ def _probe_local_hpc_hardware() -> Dict[str, Any]:
     return dict(hw)
 
 
+def _rank_fairies_peer(peer: Dict[str, Any]) -> Tuple[int, int, str]:
+    """Prioritize heavy compute peers (DGX, desktops, awnix/garg nodes) ahead of infra relays."""
+    online_rank = 0 if peer.get("online", True) else 1
+    name = str(peer.get("name") or "").lower()
+    kind = str(peer.get("role") or "").lower()
+    if "dgx" in name or kind == "dgx":
+        tier = 0
+    elif "desktop" in name or "5090" in name or kind == "desktop":
+        tier = 1
+    elif "awnix" in name or "garg" in name or "mediaforge" in name:
+        tier = 2
+    elif "aws" in name or "mesh" in name or "subnet" in name:
+        tier = 4
+    else:
+        tier = 3
+    return (online_rank, tier, name)
+
+
 def build_fairies_cluster_payload(home: Optional[Path] = None) -> Dict[str, Any]:
     """Return local FAIRIES Tier 4 HPC Cluster spec & verified silicon receipts merged with live telemetry."""
     snap = collect_hearth_snapshot()
     hw = _probe_local_hpc_hardware()
     mesh = snap.get("mesh") if isinstance(snap.get("mesh"), dict) else {}
-    peers_raw = mesh.get("peers") if isinstance(mesh.get("peers"), list) else []
-    mesh_peers = []
-    for pr in peers_raw[:12]:
-        if isinstance(pr, dict):
-            mesh_peers.append({
-                "name": str(pr.get("name") or pr.get("hostname") or pr.get("id") or "peer"),
-                "ip": str(pr.get("ip") or pr.get("mesh_ip") or ""),
-                "online": bool(pr.get("online", True)),
-                "self": bool(pr.get("self", False)),
-                "role": str(pr.get("role") or pr.get("os") or "compute"),
-            })
+    hostname = str(snap.get("hostname") or snap.get("host") or socket.gethostname())
+    peers_raw: List[Dict[str, Any]] = []
+    if isinstance(snap.get("devices"), list) and snap.get("devices"):
+        peers_raw = [d for d in snap["devices"] if isinstance(d, dict) and not d.get("self")]
+    elif isinstance(mesh.get("peers"), list) and mesh.get("peers"):
+        peers_raw = [p for p in mesh["peers"] if isinstance(p, dict) and not p.get("self")]
+    elif isinstance(mesh.get("nodes"), list) and mesh.get("nodes"):
+        peers_raw = [
+            n for n in mesh["nodes"]
+            if isinstance(n, dict) and not str(n.get("id") or "").startswith("local-")
+        ]
+    mesh_peers: List[Dict[str, Any]] = []
+    seen_peers: set = set()
+    for pr in peers_raw:
+        pname = str(pr.get("name") or pr.get("hostname") or pr.get("label") or pr.get("id") or "peer").strip()
+        if not pname or pname.lower() in seen_peers or pname.lower() == hostname.lower():
+            continue
+        seen_peers.add(pname.lower())
+        lat_raw = pr.get("latency_ms")
+        lat_val = round(float(lat_raw), 1) if isinstance(lat_raw, (int, float)) else None
+        mesh_peers.append({
+            "name": pname,
+            "ip": str(pr.get("ip") or pr.get("mesh_ip") or ""),
+            "online": bool(pr.get("online", True)),
+            "self": bool(pr.get("self", False)),
+            "role": str(pr.get("role") or pr.get("kind") or pr.get("os") or "compute"),
+            "latency_ms": lat_val,
+        })
+    mesh_peers.sort(key=_rank_fairies_peer)
+    mesh_peers = mesh_peers[:12]
     return {
         "ok": True,
         "source": "awnix-hearth-desktop-local",
         "brand": "FAIRIES",
         "full_name": "FAIRIES · AitherOS HPC & Supercomputer Cluster Edition (Local)",
         "local_node": {
-            "hostname": snap.get("hostname") or socket.gethostname(),
-            "online_peers": int(mesh.get("online_peers") or snap.get("online_peers") or 0),
-            "mesh_connected": bool(mesh.get("connected", False)),
+            "hostname": hostname,
+            "online_peers": int(mesh.get("online_peers") or snap.get("online_peers") or sum(1 for p in mesh_peers if p.get("online"))),
+            "mesh_connected": bool(mesh.get("connected", False) or len(mesh_peers) > 0),
             "peers": mesh_peers,
             "hardware": hw,
             "services": snap.get("services") or {},
