@@ -308,3 +308,51 @@ def test_cognitive_console_escapes_task_manager_innerhtml():
         )
         proc = subprocess.run(["node", "-e", script], check=False, capture_output=True, text=True)
         assert proc.returncode == 0, proc.stderr
+
+
+def test_aitherone_docx_xlsx_zip_member_cap():
+    """Ensure parse_docx_bytes() and parse_xlsx_bytes() bound XML member decompression to 25 MiB."""
+    import pytest
+
+    a1 = _load("test_aitherone_docx_xlsx_cap_mod", "awnix-aitherone-server")
+    oversized_pad = "A" * (26 * 1024 * 1024)
+
+    # Normal small DOCX parses cleanly
+    ok_docx = io.BytesIO()
+    with zipfile.ZipFile(ok_docx, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "word/document.xml",
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            "<w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>",
+        )
+    _title, md = a1.parse_docx_bytes(ok_docx.getvalue(), fallback_title="Doc")
+    assert "Hello" in md
+
+    # Oversized DOCX word/document.xml (> 25 MiB uncompressed) fails closed
+    big_docx = io.BytesIO()
+    with zipfile.ZipFile(big_docx, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("word/document.xml", "<w:document>" + oversized_pad + "</w:document>")
+    with pytest.raises(ValueError, match="decompression limit"):
+        a1.parse_docx_bytes(big_docx.getvalue())
+
+    # Oversized XLSX members (sharedStrings, workbook.xml.rels, workbook.xml, worksheet) fail closed
+    base_ws = '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>42</v></c></row></sheetData></worksheet>'
+    ok_xlsx = io.BytesIO()
+    with zipfile.ZipFile(ok_xlsx, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("xl/worksheets/sheet1.xml", base_ws)
+    tabs = a1.parse_xlsx_bytes(ok_xlsx.getvalue())
+    assert tabs and tabs[0]["cells"].get("A1") == "42"
+
+    for member_name, body_xml in (
+        ("xl/sharedStrings.xml", f"<sst>{oversized_pad}</sst>"),
+        ("xl/_rels/workbook.xml.rels", f"<Relationships>{oversized_pad}</Relationships>"),
+        ("xl/workbook.xml", f"<workbook>{oversized_pad}</workbook>"),
+        ("xl/worksheets/sheet1.xml", f"<worksheet>{oversized_pad}</worksheet>"),
+    ):
+        big_xlsx = io.BytesIO()
+        with zipfile.ZipFile(big_xlsx, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            if member_name != "xl/worksheets/sheet1.xml":
+                zf.writestr("xl/worksheets/sheet1.xml", base_ws)
+            zf.writestr(member_name, body_xml)
+        with pytest.raises(ValueError, match="decompression limit"):
+            a1.parse_xlsx_bytes(big_xlsx.getvalue())
