@@ -49,3 +49,54 @@ def test_parse_sunshine_nvenc_flags():
     )
     assert ok and ok["nvenc_capable"] is True
     assert sw and sw["nvenc_capable"] is False
+
+
+def test_collect_status_reports_input_capability_and_detect_mesh_ip_fallback(monkeypatch):
+    mod = _load()
+    monkeypatch.setattr(mod, "probe_sunshine_local", lambda port=47989: None)
+    monkeypatch.setattr(mod, "read_gpu_guard_state", lambda: None)
+    monkeypatch.setattr(mod, "detect_mesh_ip", lambda: "100.64.0.8")
+    st = mod.collect_status()
+    assert st["ok"] is True
+    assert st["service"] == "awbeam-rescue-win"
+    assert st["transport"] == "cpu_gdi_rescue"
+    assert st["mesh_ip"] == "100.64.0.8"
+    assert st["remote_url"] == "http://100.64.0.8:9449/"
+    assert st["input_capable"] is (mod.os.name == "nt")
+    assert st["input_backend"] == ("SendInput" if mod.os.name == "nt" else None)
+
+    # Verify detect_mesh_ip falls back to socket.getaddrinfo when tailscale binary is unavailable
+    mod2 = _load()
+
+    def _raise_oserror(*_args, **_kwargs):
+        raise OSError("tailscale missing")
+
+    monkeypatch.setattr(mod2.subprocess, "run", _raise_oserror)
+    monkeypatch.setattr(
+        mod2.socket,
+        "getaddrinfo",
+        lambda *_a, **_kw: [
+            (mod2.socket.AF_INET, mod2.socket.SOCK_STREAM, 6, "", ("192.168.1.232", 0)),
+            (mod2.socket.AF_INET, mod2.socket.SOCK_STREAM, 6, "", ("100.64.0.8", 0)),
+        ],
+    )
+    assert mod2.detect_mesh_ip() == "100.64.0.8"
+
+
+def test_windows_fleet_checkin_provisions_awbeam_rescue_task_and_firewall():
+    ps1_path = Path(__file__).resolve().parents[1] / "aither-windows-fleet-checkin.ps1"
+    raw = ps1_path.read_bytes()
+    assert b"\r\n" not in raw, "CRLF detected in aither-windows-fleet-checkin.ps1"
+    text = raw.decode("utf-8")
+
+    assert "function Ensure-AwbeamRescueService" in text
+    assert 'AitherOS-awbeam-rescue' in text
+    assert 'AitherOS-awbeam-rescue-9449' in text
+    assert '100.64.0.0/10' in text
+    assert '-LocalPort $Port' in text
+    assert '-ErrorAction Stop' in text
+    assert 'awbeam-rescue-win.py' in text
+    assert 'awbeam_rescue = $awbeamRescue' in text
+    # Must run in both dirty-worktree and normal checkin paths
+    assert text.count("Ensure-AwbeamRescueService -RepoRoot $RepoDir") >= 2
+

@@ -1553,6 +1553,16 @@ def _is_stage_exempt_client(c: Dict[str, Any]) -> bool:
     )
 
 
+def _filter_send_all_clients(clients: List[Dict[str, Any]], active_ws: int) -> List[Dict[str, Any]]:
+    """Return workspace windows eligible for hotbar `send-all`, preserving stage-exempt streams (e.g. awbeam/Moonlight)."""
+    return [
+        c for c in clients
+        if int((c.get("workspace") or {}).get("id") or 0) == active_ws
+        and not _is_ignored_shell_client(c)
+        and not _is_stage_exempt_client(c)
+    ]
+
+
 def _focus_window_respecting_stage(
     addr: str,
     clients: Optional[List[Dict[str, Any]]] = None,
@@ -2975,11 +2985,7 @@ def _direct_dock_action(act: str, *, target_addr: str = "") -> Dict[str, Any]:
             active_ws = int(json.loads(_hyprctl("activeworkspace", "-j") or "{}").get("id") or 1)
         except Exception:
             active_ws = 1
-        ws_clients = [
-            c for c in _list_hypr_clients()
-            if int((c.get("workspace") or {}).get("id") or 0) == active_ws
-            and not _is_ignored_shell_client(c)
-        ]
+        ws_clients = _filter_send_all_clients(_list_hypr_clients(), active_ws)
         for c in ws_clients:
             if c.get("address"):
                 _record_minimized_home(str(c["address"]), active_ws, str(c.get("class") or ""), str(c.get("title") or ""))
@@ -4501,7 +4507,7 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
             except Exception:
                 active_ws = 1
             clients = _list_hypr_clients()
-            ws_clients = [c for c in clients if int((c.get("workspace") or {}).get("id") or 0) == active_ws]
+            ws_clients = _filter_send_all_clients(clients, active_ws)
             if not ws_clients:
                 return 0
             cmds = []

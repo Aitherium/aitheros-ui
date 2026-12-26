@@ -1083,6 +1083,333 @@ def sync_moonlight_xwayland_override(
     }
 
 
+AWBEAM_WRAPPER_MARKER = "# Managed by awnix-fleet-checkin: enforce XWayland for native awbeam/Moonlight"
+AWBEAM_NATIVE_WRAPPER_SCRIPT = (
+    "#!/usr/bin/env bash\n"
+    f"{AWBEAM_WRAPPER_MARKER}\n"
+    "if [ \"${AWBEAM_ALLOW_WAYLAND:-0}\" != \"1\" ]; then\n"
+    "  export SDL_VIDEODRIVER=x11\n"
+    "  export QT_QPA_PLATFORM=xcb\n"
+    "fi\n"
+    "exec \"$(dirname \"$0\")/awbeam.bin\" \"$@\"\n"
+)
+
+MOONLIGHT_DEFAULTS_SCHEMA = 1
+MOONLIGHT_DEFAULTS_STATE_FILE = "moonlight-defaults-migration.json"
+MOONLIGHT_DEFAULT_INI_VALUES: Tuple[Tuple[str, str], ...] = (
+    ("absolutemouse", "true"),
+    ("windowmode", "1"),
+)
+
+
+def _is_elf_binary(path: Path) -> bool:
+    try:
+        if not path.is_file() or path.is_symlink():
+            return False
+        with path.open("rb") as fh:
+            return fh.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
+def _is_native_awbeam_installed(home: Path) -> bool:
+    lbin = home / ".local" / "bin"
+    return (lbin / "awbeam").is_file() or (lbin / "awbeam.bin").is_file()
+
+
+def sync_native_awbeam_xwayland_wrapper(
+    home: Path,
+    *,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """Ensure native ~/.local/bin/awbeam ELF binary launches under XWayland (SDL_VIDEODRIVER=x11, QT_QPA_PLATFORM=xcb).
+
+    Relocates a raw ELF binary from ~/.local/bin/awbeam -> ~/.local/bin/awbeam.bin and installs a managed
+    wrapper script at ~/.local/bin/awbeam so direct invocations from CLI, launchers, or Control Center
+    never fall back to native Wayland under Hyprland fractional scaling.
+    """
+    lbin = home / ".local" / "bin"
+    wrapper_path = lbin / "awbeam"
+    binary_path = lbin / "awbeam.bin"
+
+    if _is_elf_binary(wrapper_path):
+        if dry_run:
+            return {
+                "status": "would_wrap",
+                "changed": True,
+                "wrapper_path": str(wrapper_path),
+                "binary_path": str(binary_path),
+            }
+        lbin.mkdir(parents=True, exist_ok=True)
+        os.replace(wrapper_path, binary_path)
+        os.chmod(binary_path, 0o755)
+        tmp = lbin / f".awbeam.wrapper.tmp.{os.getpid()}"
+        tmp.write_bytes(AWBEAM_NATIVE_WRAPPER_SCRIPT.encode("utf-8"))
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, wrapper_path)
+        return {
+            "status": "wrapped",
+            "changed": True,
+            "wrapper_path": str(wrapper_path),
+            "binary_path": str(binary_path),
+        }
+
+    if wrapper_path.is_file():
+        try:
+            existing = wrapper_path.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+        except OSError:
+            existing = ""
+        if AWBEAM_WRAPPER_MARKER in existing:
+            if existing == AWBEAM_NATIVE_WRAPPER_SCRIPT:
+                return {
+                    "status": "up_to_date",
+                    "changed": False,
+                    "wrapper_path": str(wrapper_path),
+                    "binary_path": str(binary_path),
+                }
+            if dry_run:
+                return {
+                    "status": "would_update",
+                    "changed": True,
+                    "wrapper_path": str(wrapper_path),
+                    "binary_path": str(binary_path),
+                }
+            tmp = lbin / f".awbeam.wrapper.tmp.{os.getpid()}"
+            tmp.write_bytes(AWBEAM_NATIVE_WRAPPER_SCRIPT.encode("utf-8"))
+            os.chmod(tmp, 0o755)
+            os.replace(tmp, wrapper_path)
+            return {
+                "status": "updated",
+                "changed": True,
+                "wrapper_path": str(wrapper_path),
+                "binary_path": str(binary_path),
+            }
+        return {
+            "status": "skipped_custom_script",
+            "changed": False,
+            "wrapper_path": str(wrapper_path),
+            "binary_path": str(binary_path),
+        }
+
+    if binary_path.is_file():
+        if dry_run:
+            return {
+                "status": "would_restore_wrapper",
+                "changed": True,
+                "wrapper_path": str(wrapper_path),
+                "binary_path": str(binary_path),
+            }
+        tmp = lbin / f".awbeam.wrapper.tmp.{os.getpid()}"
+        tmp.write_bytes(AWBEAM_NATIVE_WRAPPER_SCRIPT.encode("utf-8"))
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, wrapper_path)
+        return {
+            "status": "restored_wrapper",
+            "changed": True,
+            "wrapper_path": str(wrapper_path),
+            "binary_path": str(binary_path),
+        }
+
+    return {
+        "status": "skipped_not_installed",
+        "changed": False,
+        "wrapper_path": str(wrapper_path),
+        "binary_path": str(binary_path),
+    }
+
+
+def _patch_moonlight_general_ini(existing_text: str, defaults: Sequence[Tuple[str, str]]) -> Tuple[str, bool]:
+    """Patch only `[General]` keys in a Qt Moonlight.conf while preserving every other line verbatim."""
+    norm = existing_text.replace("\r\n", "\n")
+    if not norm.strip():
+        body = "[General]\n" + "\n".join(f"{k}={v}" for k, v in defaults) + "\n"
+        return body, True
+
+    lines = norm.splitlines()
+    gen_idx: Optional[int] = None
+    gen_end = len(lines)
+    for idx, ln in enumerate(lines):
+        st = ln.strip()
+        if st.startswith("[") and st.endswith("]"):
+            sec = st[1:-1].strip()
+            if gen_idx is None:
+                if sec == "General":
+                    gen_idx = idx
+            else:
+                gen_end = idx
+                break
+
+    changed = False
+    if gen_idx is None:
+        prefix = ["[General]", *(f"{k}={v}" for k, v in defaults), ""]
+        new_lines = prefix + lines
+        changed = True
+    else:
+        sec_lines = list(lines[gen_idx + 1 : gen_end])
+        # Track trailing blank lines inside [General] so inserted keys stay inside the section cleanly.
+        trail_blanks = 0
+        while trail_blanks < len(sec_lines) and sec_lines[len(sec_lines) - 1 - trail_blanks].strip() == "":
+            trail_blanks += 1
+        insert_pos = len(sec_lines) - trail_blanks
+
+        for want_k, want_v in defaults:
+            want_line = f"{want_k}={want_v}"
+            found = False
+            for i, ln in enumerate(sec_lines):
+                s = ln.strip()
+                if not s or s.startswith("#") or s.startswith(";") or "=" not in s:
+                    continue
+                k, _ = s.split("=", 1)
+                if k.strip().lower() == want_k.lower():
+                    found = True
+                    if s != want_line:
+                        sec_lines[i] = want_line
+                        changed = True
+                    break
+            if not found:
+                sec_lines.insert(insert_pos, want_line)
+                insert_pos += 1
+                changed = True
+        new_lines = lines[: gen_idx + 1] + sec_lines + lines[gen_end:]
+
+    new_text = "\n".join(new_lines) + "\n"
+    if new_text != norm:
+        changed = True
+    return new_text, changed
+
+
+def seed_moonlight_ini_defaults(
+    home: Path,
+    *,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """One-time schema-migrated seeder for Flatpak and native Moonlight.conf (`absolutemouse=true`, `windowmode=1`).
+
+    Tracks completed per-target migrations in ~/.config/awnix/moonlight-defaults-migration.json so
+    subsequent user opt-ins (e.g. changing windowmode or absolutemouse in Moonlight Settings) are never overwritten.
+    """
+    state_path = home / ".config" / "awnix" / MOONLIGHT_DEFAULTS_STATE_FILE
+    state: Dict[str, Any] = {"schema": MOONLIGHT_DEFAULTS_SCHEMA, "applied_targets": {}}
+    if state_path.is_file():
+        try:
+            loaded = json.loads(state_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(loaded, dict):
+                state["schema"] = int(loaded.get("schema") or MOONLIGHT_DEFAULTS_SCHEMA)
+                if isinstance(loaded.get("applied_targets"), dict):
+                    state["applied_targets"] = dict(loaded["applied_targets"])
+        except Exception:
+            pass
+
+    applied_targets: Dict[str, Any] = dict(state.get("applied_targets") or {})
+    targets: Tuple[Tuple[str, Path, bool], ...] = (
+        (
+            "flatpak",
+            home / ".var" / "app" / MOONLIGHT_FLATPAK_ID / "config" / "Moonlight Game Streaming Project" / "Moonlight.conf",
+            _is_moonlight_flatpak_installed(home),
+        ),
+        (
+            "native",
+            home / ".config" / "Moonlight Game Streaming Project" / "Moonlight.conf",
+            _is_native_awbeam_installed(home),
+        ),
+    )
+
+    results: Dict[str, Dict[str, Any]] = {}
+    changed_targets: List[str] = []
+    state_dirty = False
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    for target_name, conf_path, is_installed in targets:
+        rec = applied_targets.get(target_name)
+        applied_schema = int(rec.get("schema") or 0) if isinstance(rec, dict) else 0
+        if applied_schema >= MOONLIGHT_DEFAULTS_SCHEMA:
+            results[target_name] = {
+                "status": "already_migrated",
+                "changed": False,
+                "schema": applied_schema,
+                "path": str(conf_path),
+            }
+            continue
+
+        if not conf_path.is_file() and not is_installed:
+            results[target_name] = {
+                "status": "skipped_not_installed",
+                "changed": False,
+                "schema": 0,
+                "path": str(conf_path),
+            }
+            continue
+
+        existing_text = ""
+        if conf_path.is_file():
+            try:
+                existing_text = conf_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                existing_text = ""
+
+        new_text, file_changed = _patch_moonlight_general_ini(existing_text, MOONLIGHT_DEFAULT_INI_VALUES)
+        if dry_run:
+            results[target_name] = {
+                "status": "would_migrate" if file_changed else "would_record_migrated",
+                "changed": file_changed,
+                "schema": MOONLIGHT_DEFAULTS_SCHEMA,
+                "path": str(conf_path),
+            }
+            if file_changed:
+                changed_targets.append(target_name)
+            continue
+
+        if file_changed or not conf_path.is_file():
+            conf_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = conf_path.parent / f".{conf_path.name}.tmp.{os.getpid()}"
+            tmp.write_bytes(new_text.encode("utf-8"))
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, conf_path)
+            changed_targets.append(target_name)
+
+        applied_targets[target_name] = {
+            "schema": MOONLIGHT_DEFAULTS_SCHEMA,
+            "path": str(conf_path),
+            "migrated_at": now_iso,
+            "defaults": dict(MOONLIGHT_DEFAULT_INI_VALUES),
+        }
+        state_dirty = True
+        results[target_name] = {
+            "status": "migrated" if file_changed else "recorded_up_to_date",
+            "changed": file_changed,
+            "schema": MOONLIGHT_DEFAULTS_SCHEMA,
+            "path": str(conf_path),
+        }
+
+    if state_dirty and not dry_run:
+        state["schema"] = MOONLIGHT_DEFAULTS_SCHEMA
+        state["applied_targets"] = applied_targets
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_st = state_path.parent / f".{state_path.name}.tmp.{os.getpid()}"
+        tmp_st.write_bytes((json.dumps(state, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+        os.chmod(tmp_st, 0o644)
+        os.replace(tmp_st, state_path)
+
+    any_changed = bool(changed_targets)
+    overall = (
+        ("would_migrate" if dry_run else "migrated")
+        if any_changed
+        else (
+            "already_migrated"
+            if any(r.get("status") == "already_migrated" for r in results.values())
+            else ("recorded_up_to_date" if state_dirty else "skipped_not_installed")
+        )
+    )
+    return {
+        "status": overall,
+        "schema": MOONLIGHT_DEFAULTS_SCHEMA,
+        "changed": any_changed,
+        "changed_targets": changed_targets,
+        "state_path": str(state_path),
+        "targets": results,
+    }
+
+
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
@@ -5760,6 +6087,14 @@ def run_checkin(
     if moonlight_xwayland_sync.get("changed"):
         changed_files.append(f"flatpak-overrides/{MOONLIGHT_FLATPAK_ID}")
 
+    native_awbeam_sync = sync_native_awbeam_xwayland_wrapper(h, dry_run=dry_run)
+    if native_awbeam_sync.get("changed"):
+        changed_files.append("bin/awbeam(xwayland-wrapper)")
+
+    moonlight_ini_sync = seed_moonlight_ini_defaults(h, dry_run=dry_run)
+    for tgt in moonlight_ini_sync.get("changed_targets") or []:
+        changed_files.append(f"moonlight-ini/{tgt}")
+
     hello_audio_bootstrap = _bootstrap_aither_hello_and_audio(
         h,
         h / ".local" / "bin",
@@ -5846,6 +6181,8 @@ def run_checkin(
         "awdive": awdive_sync,
         "media_mime_defaults": media_mime_sync,
         "moonlight_xwayland": moonlight_xwayland_sync,
+        "native_awbeam_xwayland": native_awbeam_sync,
+        "moonlight_ini_defaults": moonlight_ini_sync,
         "extension_rules": ext_rules_sync,
         "hello_audio_bootstrap": hello_audio_bootstrap,
         "awsettings_pull": awsettings_pull,

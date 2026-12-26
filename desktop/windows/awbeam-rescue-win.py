@@ -40,18 +40,22 @@ _ACTIVE_ASSIST: Optional[Dict[str, Any]] = None
 
 def detect_mesh_ip() -> str:
     """Return local Tailscale/AitherMesh 100.64.x.x IPv4 address if present, else ''."""
-    try:
-        p = subprocess.run(
-            ["tailscale", "ip", "-4"],
-            capture_output=True, text=True, timeout=2.5, check=False,
-        )
-        if p.returncode == 0:
-            for ln in p.stdout.splitlines():
-                ip = ln.strip()
-                if ip.startswith("100."):
-                    return ip
-    except (OSError, subprocess.SubprocessError):
-        pass
+    ts_bins = ["tailscale"]
+    if os.name == "nt":
+        ts_bins.append(r"C:\Program Files\Tailscale\tailscale.exe")
+    for ts_bin in ts_bins:
+        try:
+            p = subprocess.run(
+                [ts_bin, "ip", "-4"],
+                capture_output=True, text=True, timeout=2.5, check=False,
+            )
+            if p.returncode == 0:
+                for ln in p.stdout.splitlines():
+                    ip = ln.strip()
+                    if ip.startswith("100."):
+                        return ip
+        except (OSError, subprocess.SubprocessError):
+            continue
     try:
         for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
             ip = info[4][0]
@@ -218,6 +222,8 @@ def collect_status() -> Dict[str, Any]:
         "port": PORT,
         "remote_url": f"http://{mesh_ip or '127.0.0.1'}:{PORT}/",
         "transport": "cpu_gdi_rescue",
+        "input_capable": os.name == "nt",
+        "input_backend": "SendInput" if os.name == "nt" else None,
         "sunshine": sunshine,
         "sunshine_running": sunshine is not None,
         "remote_streaming_guard": guard_attr.get("remote_streaming"),
@@ -278,7 +284,9 @@ pollStatus(); setInterval(pollStatus, 8000);
 
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    # On Windows, SO_REUSEADDR allows hijacking an active listener (e.g. wslrelay on 127.0.0.1:9449)
+    # or double-binding 100.64.x.x; disable it on nt so each target binds exclusively.
+    allow_reuse_address = os.name != "nt"
 
 
 class RescueHandler(http.server.BaseHTTPRequestHandler):
@@ -366,19 +374,29 @@ def bind_targets(port: int) -> List[str]:
 
 def serve(port: int = PORT) -> int:
     servers: List[ThreadingHTTPServer] = []
-    for host in bind_targets(port):
-        try:
-            srv = ThreadingHTTPServer((host, port), RescueHandler)
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
-            servers.append(srv)
-            print(f"[awbeam-rescue-win] listening on http://{host}:{port}", flush=True)
-        except OSError as exc:
-            print(f"[awbeam-rescue-win] bind skipped on {host}:{port}: {exc}", file=sys.stderr, flush=True)
+    bound_hosts: set[str] = set()
+
+    def _bind_missing() -> None:
+        for host in bind_targets(port):
+            if host in bound_hosts:
+                continue
+            try:
+                srv = ThreadingHTTPServer((host, port), RescueHandler)
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                servers.append(srv)
+                bound_hosts.add(host)
+                print(f"[awbeam-rescue-win] listening on http://{host}:{port}", flush=True)
+            except OSError as exc:
+                print(f"[awbeam-rescue-win] bind skipped on {host}:{port}: {exc}", file=sys.stderr, flush=True)
+
+    _bind_missing()
     if not servers:
         return 1
     try:
         while True:
             time.sleep(5.0)
+            if not any(h.startswith("100.") for h in bound_hosts):
+                _bind_missing()
     except KeyboardInterrupt:
         for srv in servers:
             srv.shutdown()
