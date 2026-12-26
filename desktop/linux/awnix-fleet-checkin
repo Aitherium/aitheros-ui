@@ -293,14 +293,32 @@ HEARTH_WEB_SUBDIR = "hearth-web"
 AAC_COMMS_DST_DIR_NAME = "aither-aac"
 
 AITHERD_USER_UNIT = "aitherd-user.service"
+AITHERD_AGENT_UNIT = "aitherd-agent.service"
+AITHERD_HOST_UNIT = "aitherd-host.service"
 AITHERD_USER_ABSORBED_UNITS: frozenset[str] = frozenset(
     {
         "awsh-agent.service",
         "awsh-harness.service",
         "awnix-contextd.service",
-        "awnix-strata-files.service",
-        "awnix-mission-control.service",
         "aither-execd.service",
+        "awnix-rc.service",
+        "awrise.timer",
+        "awrise.service",
+    }
+)
+AITHERD_AGENT_ABSORBED_UNITS: frozenset[str] = frozenset(
+    {
+        "awnix-agent-port9001.service",
+    }
+)
+AITHERD_HOST_ONDEMAND_UNITS: frozenset[str] = frozenset(
+    {
+        "awnix-console-ui.service",
+    }
+)
+AITHERD_HOST_FLEET_ABSORBED_UNITS: frozenset[str] = frozenset(
+    {
+        "aither-node-beat.service",
     }
 )
 SHELL_UI_CONSOLIDATED_UNIT = "awnix-shell-ui.service"
@@ -312,6 +330,23 @@ SHELL_UI_ABSORBED_UNITS: frozenset[str] = frozenset(
     }
 )
 STT_SOCK_UNIT = "awnix-stt.service"
+AITHERD_RETIRED_STATE_FILE = "aitherd-retired-units.json"
+DEFAULT_FLEET_ACTIVE_FILE = Path("/run/aitherd/fleet.active")
+DEFAULT_ENDPOINT_ENV_FILE = Path("/etc/aither/endpoint.env")
+DEFAULT_SHELL_UI_BIN = Path("/usr/bin/awnix-shell-ui")
+
+
+def _probe_unix_socket_live(sock_path: Path, timeout_s: float = 0.75) -> bool:
+    """Return True if AF_UNIX SOCK_STREAM ``sock_path`` accepts a connection."""
+    if not hasattr(socket, "AF_UNIX"):
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout_s)
+            s.connect(str(sock_path))
+        return True
+    except OSError:
+        return False
 
 
 def _detect_aitherd_user_runtime(
@@ -319,8 +354,13 @@ def _detect_aitherd_user_runtime(
     runtime_dir: Optional[Path] = None,
     env: Optional[Dict[str, str]] = None,
     run_cmd: Optional[Callable[..., Tuple[int, str, str]]] = None,
+    fleet_active_file: Path = DEFAULT_FLEET_ACTIVE_FILE,
+    endpoint_env_file: Path = DEFAULT_ENDPOINT_ENV_FILE,
+    shell_ui_bin: Path = DEFAULT_SHELL_UI_BIN,
+    global_user_units_dir: Path = GLOBAL_SYSTEMD_USER_DIR,
+    probe_sock_fn: Optional[Callable[[Path], bool]] = None,
 ) -> Dict[str, Any]:
-    """Inspect whether Unix-first ``aitherd-user`` / ``stt.sock`` / ``awnix-shell-ui`` are active."""
+    """Inspect whether Unix-first ``aitherd-user`` / ``aitherd-host`` / ``aitherd-agent`` / ``awnix-shell-ui`` are active."""
     eff_env = env if env is not None else os.environ
     rt = runtime_dir if runtime_dir is not None else Path(
         eff_env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
@@ -355,14 +395,408 @@ def _detect_aitherd_user_runtime(
         rc, out, _ = run_cmd(["systemctl", "--user", "is-active", unit], timeout=8, env=eff_env)
         return rc == 0 and out.strip() == "active"
 
+    def _sys_unit_active(unit: str) -> bool:
+        if run_cmd is None:
+            return False
+        rc, out, _ = run_cmd(["systemctl", "is-active", unit], timeout=8, env=eff_env)
+        return rc == 0 and out.strip() == "active"
+
+    user_sock_present = _is_priv_sock(user_sock)
+    if user_sock_present:
+        user_sock_live = (
+            bool(probe_sock_fn(user_sock))
+            if probe_sock_fn is not None
+            else _probe_unix_socket_live(user_sock)
+        )
+    else:
+        user_sock_live = False
+
+    aitherd_host_active = _sys_unit_active(AITHERD_HOST_UNIT)
+    fleet_endpoint_active = False
+    if aitherd_host_active and fleet_active_file.is_file() and endpoint_env_file.is_file():
+        try:
+            fdoc = json.loads(fleet_active_file.read_text(encoding="utf-8", errors="replace"))
+            fleet_endpoint_active = bool(
+                isinstance(fdoc, dict)
+                and fdoc.get("active") is True
+                and fdoc.get("endpoint_active") is True
+            )
+        except Exception:
+            fleet_endpoint_active = False
+
+    wayland_display = str(eff_env.get("WAYLAND_DISPLAY") or "").strip()
+    if not wayland_display and run_cmd is not None:
+        rc_se, out_se, _ = run_cmd(["systemctl", "--user", "show-environment"], timeout=5, env=eff_env)
+        if rc_se == 0:
+            for ln in out_se.splitlines():
+                if ln.startswith("WAYLAND_DISPLAY="):
+                    wayland_display = ln.split("=", 1)[1].strip()
+                    break
+
+    shell_ui_available = bool(
+        shell_ui_bin.is_file()
+        and os.access(shell_ui_bin, os.X_OK)
+        and (global_user_units_dir / SHELL_UI_CONSOLIDATED_UNIT).is_file()
+        and bool(wayland_display)
+    )
+
     return {
         "aitherd_user_active": _unit_active(AITHERD_USER_UNIT),
-        "user_sock_present": _is_priv_sock(user_sock),
+        "user_sock_present": user_sock_present,
+        "user_sock_live": user_sock_live,
         "user_sock": str(user_sock),
         "stt_sock_present": _is_priv_sock(stt_sock),
         "stt_sock": str(stt_sock),
         "shell_ui_active": _unit_active(SHELL_UI_CONSOLIDATED_UNIT),
+        "shell_ui_available": shell_ui_available,
         "stt_unit_active": _unit_active(STT_SOCK_UNIT),
+        "aitherd_agent_active": _sys_unit_active(AITHERD_AGENT_UNIT),
+        "aitherd_host_active": aitherd_host_active,
+        "aitherd_fleet_endpoint_active": fleet_endpoint_active,
+    }
+
+
+def _superseded_systemd_unit_names(aitherd_rt: Dict[str, Any]) -> set[str]:
+    """Return user unit filenames that must not be re-copied while superseded by aitherd."""
+    skip: set[str] = set()
+    if aitherd_rt.get("aitherd_user_active") and aitherd_rt.get("user_sock_present"):
+        skip.update(AITHERD_USER_ABSORBED_UNITS)
+    if aitherd_rt.get("aitherd_agent_active"):
+        skip.update(AITHERD_AGENT_ABSORBED_UNITS)
+    if aitherd_rt.get("aitherd_fleet_endpoint_active"):
+        skip.update(AITHERD_HOST_FLEET_ABSORBED_UNITS)
+    if aitherd_rt.get("shell_ui_active") or (
+        aitherd_rt.get("aitherd_user_active")
+        and aitherd_rt.get("user_sock_present")
+        and aitherd_rt.get("shell_ui_available")
+    ):
+        skip.update(SHELL_UI_ABSORBED_UNITS)
+    return skip
+
+
+def _reconcile_superseded_aitherd_units(
+    home_dir: Path,
+    *,
+    aitherd_rt: Dict[str, Any],
+    env: Dict[str, str],
+    run_cmd: Callable[..., Tuple[int, str, str]],
+    dry_run: bool = False,
+    global_user_units_dir: Path = GLOBAL_SYSTEMD_USER_DIR,
+    etc_user_units_dir: Path = Path("/etc/systemd/user"),
+) -> Dict[str, Any]:
+    """Conditionally retire superseded legacy user units when their aitherd replacement is live.
+
+    - Never touches pre-aitherd nodes where the replacement boundary is inactive.
+    - Uses unprivileged user-level masks (~/.config/systemd/user/<unit> -> /dev/null)
+      for units enabled globally under /etc/systemd/user so reboots stay clean.
+    - Records masked units in ~/.config/awnix/aitherd-retired-units.json and cleanly
+      unmasks them if a node ever rolls back to a pre-aitherd deployment.
+    - Performs fail-safe switchover to awnix-shell-ui.service with automatic rollback.
+    """
+    user_unit_dir = home_dir / ".config" / "systemd" / "user"
+    state_path = home_dir / ".config" / "awnix" / AITHERD_RETIRED_STATE_FILE
+    retired: List[str] = []
+    ondemand_disabled: List[str] = []
+    unmasked: List[str] = []
+    rewritten_units: List[str] = []
+    shell_ui_switched = False
+    shell_ui_rolled_back = False
+    need_reload = False
+
+    prev_state: Dict[str, List[str]] = {}
+    if state_path.is_file():
+        try:
+            raw_st = json.loads(state_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(raw_st, dict) and isinstance(raw_st.get("masked_by_boundary"), dict):
+                for bk, bv in raw_st["masked_by_boundary"].items():
+                    if isinstance(bv, list):
+                        prev_state[str(bk)] = [str(x) for x in bv if isinstance(x, str)]
+        except Exception:
+            prev_state = {}
+
+    next_state: Dict[str, List[str]] = {k: list(v) for k, v in prev_state.items()}
+
+    def _is_masked_local(unit: str) -> bool:
+        p = user_unit_dir / unit
+        try:
+            return p.is_symlink() and os.readlink(p) == "/dev/null"
+        except OSError:
+            return False
+
+    def _unit_present(unit: str) -> bool:
+        if (user_unit_dir / unit).exists() or (user_unit_dir / unit).is_symlink():
+            return True
+        if (global_user_units_dir / unit).exists():
+            return True
+        if (etc_user_units_dir / unit).exists():
+            return True
+        for wdir in (
+            user_unit_dir / "default.target.wants",
+            user_unit_dir / "graphical-session.target.wants",
+            user_unit_dir / "timers.target.wants",
+            etc_user_units_dir / "default.target.wants",
+            etc_user_units_dir / "graphical-session.target.wants",
+            etc_user_units_dir / "timers.target.wants",
+        ):
+            if (wdir / unit).exists() or (wdir / unit).is_symlink():
+                return True
+        rc_a, out_a, _ = run_cmd(["systemctl", "--user", "is-active", unit], timeout=8, env=env)
+        if rc_a == 0 or out_a.strip() in ("active", "activating", "failed", "reloading"):
+            return True
+        return False
+
+    def _retire_and_mask(unit: str) -> bool:
+        nonlocal need_reload
+        if not _unit_present(unit):
+            return False
+        rc_a, out_a, _ = run_cmd(["systemctl", "--user", "is-active", unit], timeout=8, env=env)
+        was_active = rc_a == 0 or out_a.strip() in ("active", "activating", "failed", "reloading")
+        local_p = user_unit_dir / unit
+        local_exists_regular = local_p.exists() and not _is_masked_local(unit)
+        already_masked = _is_masked_local(unit)
+        wants_exist = any(
+            (user_unit_dir / w / unit).exists() or (user_unit_dir / w / unit).is_symlink()
+            for w in ("default.target.wants", "graphical-session.target.wants", "timers.target.wants")
+        )
+        if already_masked and not was_active and not wants_exist:
+            return False
+        if dry_run:
+            return True
+        run_cmd(["systemctl", "--user", "disable", "--now", unit], timeout=12, env=env)
+        for w in ("default.target.wants", "graphical-session.target.wants", "timers.target.wants"):
+            wp = user_unit_dir / w / unit
+            if wp.is_symlink() or wp.exists():
+                try:
+                    wp.unlink()
+                except OSError:
+                    pass
+        if local_exists_regular:
+            try:
+                local_p.unlink()
+                need_reload = True
+            except OSError:
+                pass
+        if not _is_masked_local(unit):
+            user_unit_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                os.symlink("/dev/null", local_p)
+                need_reload = True
+            except OSError:
+                run_cmd(["systemctl", "--user", "mask", unit], timeout=10, env=env)
+                need_reload = True
+        run_cmd(["systemctl", "--user", "reset-failed", unit], timeout=8, env=env)
+        return True
+
+    def _unmask_boundary(boundary_key: str) -> None:
+        nonlocal need_reload
+        units = list(next_state.get(boundary_key) or [])
+        if not units:
+            return
+        for unit in units:
+            if _is_masked_local(unit):
+                if not dry_run:
+                    try:
+                        (user_unit_dir / unit).unlink()
+                        need_reload = True
+                    except OSError:
+                        run_cmd(["systemctl", "--user", "unmask", unit], timeout=10, env=env)
+                        need_reload = True
+                unmasked.append(unit)
+        next_state[boundary_key] = []
+
+    user_ready = bool(
+        aitherd_rt.get("aitherd_user_active")
+        and aitherd_rt.get("user_sock_present")
+        and aitherd_rt.get("user_sock_live", True)
+    )
+    agent_ready = bool(aitherd_rt.get("aitherd_agent_active"))
+    host_ready = bool(aitherd_rt.get("aitherd_host_active"))
+    fleet_ep_ready = bool(aitherd_rt.get("aitherd_fleet_endpoint_active"))
+
+    # 1. aitherd-user absorbed units + awsh-agent-tailnet Requires= rewrite
+    if user_ready:
+        tailnet_unit = user_unit_dir / "awsh-agent-tailnet.service"
+        if tailnet_unit.is_file() and not tailnet_unit.is_symlink():
+            try:
+                raw_tn = tailnet_unit.read_text(encoding="utf-8", errors="replace")
+                if "awsh-agent.service" in raw_tn:
+                    new_tn = raw_tn.replace(
+                        "Requires=awsh-agent.service", "Wants=aitherd-user.service"
+                    ).replace(
+                        "After=awsh-agent.service", "After=aitherd-user.service"
+                    )
+                    if new_tn != raw_tn:
+                        if not dry_run:
+                            _atomic_write_bytes(tailnet_unit, new_tn.encode("utf-8"), mode=0o644)
+                            need_reload = True
+                        rewritten_units.append("awsh-agent-tailnet.service")
+            except OSError:
+                pass
+
+        if need_reload and not dry_run:
+            run_cmd(["systemctl", "--user", "daemon-reload"], timeout=12, env=env)
+            need_reload = False
+
+        masked_u: List[str] = list(next_state.get("aitherd_user") or [])
+        for unit in sorted(AITHERD_USER_ABSORBED_UNITS):
+            if _retire_and_mask(unit):
+                retired.append(unit)
+            if _is_masked_local(unit) and unit not in masked_u:
+                masked_u.append(unit)
+        next_state["aitherd_user"] = sorted(set(masked_u))
+
+        if "awsh-agent-tailnet.service" in rewritten_units and not dry_run:
+            rc_tn, out_tn, _ = run_cmd(
+                ["systemctl", "--user", "is-active", "awsh-agent-tailnet.service"],
+                timeout=8,
+                env=env,
+            )
+            if rc_tn == 0 and out_tn.strip() == "active":
+                run_cmd(
+                    ["systemctl", "--user", "restart", "awsh-agent-tailnet.service"],
+                    timeout=12,
+                    env=env,
+                )
+    else:
+        _unmask_boundary("aitherd_user")
+
+    # 2. aitherd-agent absorbed units (:9001 socat bridge) + desktop.json one-time migration
+    if agent_ready:
+        masked_a: List[str] = list(next_state.get("aitherd_agent") or [])
+        for unit in sorted(AITHERD_AGENT_ABSORBED_UNITS):
+            if _retire_and_mask(unit):
+                retired.append(unit)
+            if _is_masked_local(unit) and unit not in masked_a:
+                masked_a.append(unit)
+        next_state["aitherd_agent"] = sorted(set(masked_a))
+
+        dcfg_p = home_dir / ".config" / "awnix" / "desktop.json"
+        if dcfg_p.is_file() and not dry_run:
+            try:
+                dcfg = json.loads(dcfg_p.read_text(encoding="utf-8"))
+                if isinstance(dcfg, dict):
+                    mods = dcfg.setdefault("modules", {})
+                    if isinstance(mods, dict) and (
+                        mods.get("port9001", True) is not False
+                        or not dcfg.get("aitherd_port9001_migrated")
+                    ):
+                        mods["port9001"] = False
+                        dcfg["aitherd_port9001_migrated"] = True
+                        _atomic_write_json(dcfg_p, dcfg, mode=0o600)
+                        rewritten_units.append("desktop.json:port9001=false")
+            except Exception:
+                pass
+    else:
+        _unmask_boundary("aitherd_agent")
+
+    # 3. aitherd-host on-demand console UI (disable auto-start, NEVER mask so click-launch works)
+    if host_ready and user_ready:
+        for unit in sorted(AITHERD_HOST_ONDEMAND_UNITS):
+            if not _unit_present(unit):
+                continue
+            rc_e, out_e, _ = run_cmd(["systemctl", "--user", "is-enabled", unit], timeout=8, env=env)
+            rc_a, out_a, _ = run_cmd(["systemctl", "--user", "is-active", unit], timeout=8, env=env)
+            is_en = rc_e == 0 and out_e.strip() == "enabled"
+            is_ac = rc_a == 0 and out_a.strip() in ("active", "activating")
+            if is_en or is_ac:
+                if not dry_run:
+                    run_cmd(["systemctl", "--user", "disable", "--now", unit], timeout=12, env=env)
+                ondemand_disabled.append(unit)
+
+    # 4. aitherd-host fleet endpoint (only when /run/aitherd/fleet.active + /etc/aither/endpoint.env live)
+    if fleet_ep_ready:
+        masked_f: List[str] = list(next_state.get("aitherd_fleet_endpoint") or [])
+        for unit in sorted(AITHERD_HOST_FLEET_ABSORBED_UNITS):
+            if _retire_and_mask(unit):
+                retired.append(unit)
+            if _is_masked_local(unit) and unit not in masked_f:
+                masked_f.append(unit)
+        next_state["aitherd_fleet_endpoint"] = sorted(set(masked_f))
+    else:
+        _unmask_boundary("aitherd_fleet_endpoint")
+
+    # 5. awnix-shell-ui.service fail-safe consolidation (radial + right-handle + window-fx -> 1 process)
+    if aitherd_rt.get("shell_ui_active"):
+        masked_s: List[str] = list(next_state.get("shell_ui") or [])
+        for unit in sorted(SHELL_UI_ABSORBED_UNITS):
+            if _retire_and_mask(unit):
+                retired.append(unit)
+            if _is_masked_local(unit) and unit not in masked_s:
+                masked_s.append(unit)
+        next_state["shell_ui"] = sorted(set(masked_s))
+    elif user_ready and aitherd_rt.get("shell_ui_available"):
+        prev_active_overlays: List[str] = []
+        for unit in sorted(SHELL_UI_ABSORBED_UNITS):
+            rc_ov, out_ov, _ = run_cmd(["systemctl", "--user", "is-active", unit], timeout=8, env=env)
+            if rc_ov == 0 and out_ov.strip() == "active":
+                prev_active_overlays.append(unit)
+        if not dry_run:
+            switched_units: List[str] = []
+            for unit in sorted(SHELL_UI_ABSORBED_UNITS):
+                if _retire_and_mask(unit):
+                    switched_units.append(unit)
+            run_cmd(["systemctl", "--user", "daemon-reload"], timeout=12, env=env)
+            need_reload = False
+            run_cmd(["systemctl", "--user", "start", SHELL_UI_CONSOLIDATED_UNIT], timeout=15, env=env)
+            rc_sui, out_sui, _ = run_cmd(
+                ["systemctl", "--user", "is-active", SHELL_UI_CONSOLIDATED_UNIT],
+                timeout=8,
+                env=env,
+            )
+            if rc_sui == 0 and out_sui.strip() == "active":
+                shell_ui_switched = True
+                aitherd_rt["shell_ui_active"] = True
+                retired.extend(switched_units)
+                masked_s = list(next_state.get("shell_ui") or [])
+                for unit in sorted(SHELL_UI_ABSORBED_UNITS):
+                    if _is_masked_local(unit) and unit not in masked_s:
+                        masked_s.append(unit)
+                next_state["shell_ui"] = sorted(set(masked_s))
+            else:
+                # Automatic fail-safe rollback: restore legacy overlays if awnix-shell-ui failed to stay up
+                shell_ui_rolled_back = True
+                for unit in sorted(SHELL_UI_ABSORBED_UNITS):
+                    if _is_masked_local(unit):
+                        try:
+                            (user_unit_dir / unit).unlink()
+                        except OSError:
+                            run_cmd(["systemctl", "--user", "unmask", unit], timeout=10, env=env)
+                run_cmd(["systemctl", "--user", "daemon-reload"], timeout=12, env=env)
+                for unit in prev_active_overlays:
+                    run_cmd(["systemctl", "--user", "enable", "--now", unit], timeout=12, env=env)
+        else:
+            shell_ui_switched = True
+            retired.extend(sorted(SHELL_UI_ABSORBED_UNITS))
+    elif not aitherd_rt.get("shell_ui_available"):
+        _unmask_boundary("shell_ui")
+
+    if need_reload and not dry_run:
+        run_cmd(["systemctl", "--user", "daemon-reload"], timeout=12, env=env)
+
+    has_any_state = any(bool(v) for v in next_state.values())
+    if not dry_run and (has_any_state or state_path.is_file()):
+        _atomic_write_json(
+            state_path,
+            {
+                "version": 1,
+                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "masked_by_boundary": next_state,
+            },
+            mode=0o644,
+        )
+
+    return {
+        "aitherd_user_ready": user_ready,
+        "aitherd_agent_ready": agent_ready,
+        "aitherd_host_ready": host_ready,
+        "aitherd_fleet_endpoint_ready": fleet_ep_ready,
+        "shell_ui_active": bool(aitherd_rt.get("shell_ui_active")),
+        "shell_ui_switched": shell_ui_switched,
+        "shell_ui_rolled_back": shell_ui_rolled_back,
+        "retired": sorted(set(retired)),
+        "ondemand_disabled": sorted(set(ondemand_disabled)),
+        "unmasked": sorted(set(unmasked)),
+        "rewritten_units": sorted(set(rewritten_units)),
     }
 
 
@@ -1425,9 +1859,9 @@ def _atomic_write_bytes(dest: Path, data: bytes, mode: int = 0o644) -> None:
         raise
 
 
-def _atomic_write_json(dest: Path, payload: Dict[str, Any]) -> None:
+def _atomic_write_json(dest: Path, payload: Dict[str, Any], *, mode: int = 0o644) -> None:
     raw = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    _atomic_write_bytes(dest, raw, mode=0o644)
+    _atomic_write_bytes(dest, raw, mode=mode)
 
 
 def _normalize_bytes(data: bytes, path: Path) -> bytes:
@@ -4701,8 +5135,17 @@ def run_checkin(
     hypr_changed = False
     extensions_changed = False
 
+    aitherd_rt_pre: Dict[str, Any] = {}
+    superseded_unit_files: set[str] = set()
+    if cfg["manage_services"] and shutil.which("systemctl"):
+        aitherd_rt_pre = _detect_aitherd_user_runtime(env=_systemd_env(), run_cmd=run_cmd)
+        superseded_unit_files = _superseded_systemd_unit_names(aitherd_rt_pre)
+
     for src, dst, mode, group, rel_label in plan:
         if dst.name == "config.jsonc" and top_bar_mode == "single":
+            continue
+        if group == "systemd" and dst.name in superseded_unit_files:
+            unchanged_count += 1
             continue
         src_bytes = _normalize_bytes(src.read_bytes(), src)
         src_sha = _sha256(src_bytes)
@@ -4849,6 +5292,19 @@ def run_checkin(
     global_no_root_guard: Dict[str, Any] = {"ok": True, "status": "skipped", "guarded": [], "pending": []}
     is_live_home = (home is None) or (h.resolve() == Path.home().resolve())
 
+    aitherd_retirement: Dict[str, Any] = {
+        "aitherd_user_ready": False,
+        "aitherd_agent_ready": False,
+        "aitherd_host_ready": False,
+        "aitherd_fleet_endpoint_ready": False,
+        "shell_ui_active": False,
+        "shell_ui_switched": False,
+        "shell_ui_rolled_back": False,
+        "retired": [],
+        "ondemand_disabled": [],
+        "unmasked": [],
+        "rewritten_units": [],
+    }
     if cfg["manage_services"] and not dry_run and shutil.which("systemctl"):
         s_env = _systemd_env()
         if (legacy_env_removed or "60-awnix.conf" in changed_names) and canonical_env.is_file():
@@ -4887,12 +5343,10 @@ def run_checkin(
                                 systemd_changed = True
                         except Exception:
                             pass
-                for h_unit in (
-                    AITHERD_USER_UNIT,
-                    "awsh-agent.service",
-                    "adk-harness.service",
-                    "awsh-harness.service",
-                ):
+                cors_restart_units = [AITHERD_USER_UNIT, "adk-harness.service"]
+                if not (aitherd_rt_pre.get("aitherd_user_active") and aitherd_rt_pre.get("user_sock_present")):
+                    cors_restart_units.extend(["awsh-agent.service", "awsh-harness.service"])
+                for h_unit in cors_restart_units:
                     rc_hu, out_hu, _ = run_cmd(["systemctl", "--user", "is-active", h_unit], timeout=10, env=s_env)
                     if rc_hu == 0 and out_hu.strip() == "active":
                         run_cmd(["systemctl", "--user", "restart", h_unit], timeout=15, env=s_env)
@@ -5098,9 +5552,25 @@ def run_checkin(
             restart_triggers.add("aither-aac")
 
         aitherd_rt = _detect_aitherd_user_runtime(env=s_env, run_cmd=run_cmd)
+        aitherd_retirement = _reconcile_superseded_aitherd_units(
+            h,
+            aitherd_rt=aitherd_rt,
+            env=s_env,
+            run_cmd=run_cmd,
+            dry_run=dry_run,
+        )
+        for ret_u in aitherd_retirement.get("retired") or []:
+            reloaded_units.append(f"retired:{ret_u}")
+        for od_u in aitherd_retirement.get("ondemand_disabled") or []:
+            reloaded_units.append(f"ondemand:{od_u}")
+        if aitherd_retirement.get("shell_ui_switched"):
+            reloaded_units.append(f"{SHELL_UI_CONSOLIDATED_UNIT}(switched)")
+
         skip_absorbed_units: set[str] = set()
-        if aitherd_rt["aitherd_user_active"]:
+        if aitherd_rt["aitherd_user_active"] and aitherd_rt["user_sock_present"]:
             skip_absorbed_units.update(AITHERD_USER_ABSORBED_UNITS)
+        if aitherd_rt.get("aitherd_agent_active"):
+            skip_absorbed_units.update(AITHERD_AGENT_ABSORBED_UNITS)
         if aitherd_rt["shell_ui_active"]:
             skip_absorbed_units.update(SHELL_UI_ABSORBED_UNITS)
 
@@ -5369,6 +5839,7 @@ def run_checkin(
         "hello_audio_bootstrap": hello_audio_bootstrap,
         "awsettings_pull": awsettings_pull,
         "global_no_root_guard": global_no_root_guard,
+        "aitherd_retirement": aitherd_retirement,
         "antigravity_daemon": agy_daemon_health,
         "disk_headroom": disk_headroom,
     }

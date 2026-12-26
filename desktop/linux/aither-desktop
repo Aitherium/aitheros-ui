@@ -496,7 +496,7 @@ def resolve_theme_dict(cfg: Dict[str, Any]) -> Dict[str, Any]:
     return {"preset": "aitherium-obsidian", **copy.deepcopy(PRESETS["aitherium-obsidian"])}
 
 
-def load_config(cfg_path: Optional[Path] = None) -> Dict[str, Any]:
+def load_config(cfg_path: Optional[Path] = None, *, aitherd_agent_active: Optional[bool] = None) -> Dict[str, Any]:
     """Non-destructive config load: preserves unknown keys (brand, tenant, left_rail_*, string theme)."""
     p = cfg_path or DESKTOP_CFG
     cfg = copy.deepcopy(DEFAULT_CONFIG)
@@ -520,21 +520,10 @@ def load_config(cfg_path: Optional[Path] = None) -> Dict[str, Any]:
                     cfg["theme"] = resolve_theme_dict({"theme": raw["theme"]})
                 # Taskbars & bottom docks are optional (OFF by default across all OS modes;
                 # use Super+Space Launcher & Alt+Space Radial). Never force bottom_dock ON
-                # unless the user explicitly opted in, and run one-time schema 1 -> 2 migration
-                # AFTER preserving raw theme/keys so existing nodes drop legacy default hotbar/dock
-                # without clobbering string themes (e.g. "gargbot") or explicit opt-ins.
+                # unless the user explicitly opted in, and run one-time schema 1 -> 2 + aitherd
+                # migrations AFTER preserving raw theme/keys.
                 raw_schema = int(raw.get("schema") or 1)
-                if (
-                    cfg["modules"].get("bottom_dock", False)
-                    and not cfg.get("bottom_dock_user_enabled")
-                ):
-                    cfg["modules"]["bottom_dock"] = False
-                if raw_schema < 2:
-                    if not cfg.get("mmo_hotbar_user_enabled"):
-                        cfg["modules"]["mmo_hotbar"] = False
-                    if not cfg.get("bottom_dock_user_enabled"):
-                        cfg["modules"]["bottom_dock"] = False
-                    cfg["schema"] = 2
+                if _migrate_loaded_config(cfg, raw_schema, cfg_path, aitherd_agent_active):
                     try:
                         save_config(cfg, p)
                     except Exception:
@@ -3159,6 +3148,58 @@ def _unit_active(unit: str) -> bool:
 _DEFAULT_UNIT_ACTIVE = _unit_active
 
 
+def _system_unit_active(unit: str) -> bool:
+    """Query whether a system systemd unit (e.g. aitherd-agent.service) is active."""
+    if _unit_active is not _DEFAULT_UNIT_ACTIVE:
+        return False
+    if not shutil.which("systemctl"):
+        return False
+    try:
+        r = subprocess.run(
+            ["systemctl", "is-active", unit],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        return r.returncode == 0 and (r.stdout or "").strip() == "active"
+    except Exception:
+        return False
+
+
+def _migrate_loaded_config(
+    cfg: Dict[str, Any],
+    raw_schema: int,
+    cfg_path: Optional[Path],
+    aitherd_agent_active: Optional[bool],
+) -> bool:
+    """Apply one-time schema 1->2 and aitherd-agent port9001 config migrations; return True if dirty."""
+    dirty = False
+    if cfg["modules"].get("bottom_dock", False) and not cfg.get("bottom_dock_user_enabled"):
+        cfg["modules"]["bottom_dock"] = False
+    if raw_schema < 2:
+        if not cfg.get("mmo_hotbar_user_enabled"):
+            cfg["modules"]["mmo_hotbar"] = False
+        if not cfg.get("bottom_dock_user_enabled"):
+            cfg["modules"]["bottom_dock"] = False
+        cfg["schema"] = 2
+        dirty = True
+    # One-time migration on aitherd-agent hosts: system aitherd-agent.service owns
+    # 127.0.0.1:9001, so retire the legacy port9001 socat module without clobbering
+    # pre-aitherd peers or explicit opt-ins.
+    eff_agent_active = (
+        bool(aitherd_agent_active)
+        if aitherd_agent_active is not None
+        else ((cfg_path is None or cfg_path == DESKTOP_CFG) and _system_unit_active("aitherd-agent.service"))
+    )
+    if eff_agent_active and not cfg.get("aitherd_port9001_migrated"):
+        if not cfg.get("port9001_user_enabled"):
+            cfg["modules"]["port9001"] = False
+        cfg["aitherd_port9001_migrated"] = True
+        dirty = True
+    return dirty
+
+
 def _batch_units_active(units: Sequence[str]) -> Dict[str, bool]:
     """Query active states for multiple systemd user units in ONE `systemctl --user is-active` call."""
     unit_list = list(dict.fromkeys(str(u) for u in units if u))
@@ -4510,8 +4551,15 @@ def reconcile_modules(
         "awnix-mmo-hotbar.service",
         "awnix-right-handle.service",
         "awnix-stage.service",
+        "awnix-shell-ui.service",
     ]
     active_map = dict(unit_states) if unit_states is not None else _batch_units_active(managed_units)
+    aitherd_agent_owns_9001 = (
+        bool(unit_states.get("system:aitherd-agent.service", False))
+        if unit_states is not None
+        else _system_unit_active("aitherd-agent.service")
+    )
+    shell_ui_consolidated = bool(active_map.get("awnix-shell-ui.service", False))
     units_to_stop: List[str] = []
     units_to_start: List[str] = []
 
@@ -4590,8 +4638,13 @@ def reconcile_modules(
         _kill_matching_procs(r"awnix-hearth-desktop(?:\s|$)")
         st["hearth_desktop"] = False
 
-    # 2. Port 9001 local-node bridge
-    if mods.get("port9001", True):
+    # 2. Port 9001 local-node bridge (superseded when system aitherd-agent.service owns :9001)
+    if aitherd_agent_owns_9001:
+        if active_map.get("awnix-agent-port9001.service"):
+            units_to_stop.append("awnix-agent-port9001.service")
+        st["port9001"] = False
+        st["port9001_owner"] = "aitherd-agent.service"
+    elif mods.get("port9001", True):
         if not active_map.get("awnix-agent-port9001.service"):
             units_to_start.append("awnix-agent-port9001.service")
         st["port9001"] = True
@@ -4620,11 +4673,15 @@ def reconcile_modules(
     elif is_aitheros_shell:
         st["default_ai"] = "awcopilot"
         if not unified:
-            installed_cop, _ = _find_installed_user_units(["awnix-right-handle.service"])
-            for u in installed_cop:
-                if not active_map.get(u):
-                    units_to_start.append(u)
-            st["awcopilot_rail"] = bool(installed_cop)
+            if shell_ui_consolidated:
+                st["awcopilot_rail"] = True
+                st["shell_ui_consolidated"] = True
+            else:
+                installed_cop, _ = _find_installed_user_units(["awnix-right-handle.service"])
+                for u in installed_cop:
+                    if not active_map.get(u):
+                        units_to_start.append(u)
+                st["awcopilot_rail"] = bool(installed_cop)
     elif is_uprize_shell:
         st["default_ai"] = "spatial-agentic"
         spatial_units = [
@@ -4731,16 +4788,24 @@ def reconcile_modules(
                 st[key] = False
 
         rh_pid = _proc_running("awnix-shell-mode --right-handle")
-        want_right_handle = is_aitheros_shell and (not zen) and (bool(mods.get("right_rail", True)) or True)
+        want_right_handle = (
+            is_aitheros_shell
+            and (not zen)
+            and (not shell_ui_consolidated)
+            and (bool(mods.get("right_rail", True)) or True)
+        )
         if want_right_handle:
             if not rh_pid:
                 _ensure_spawn([str(HOME / ".local/bin/awnix-shell-mode"), "--right-handle"], "/tmp/awnix-shell-right.log")
                 rh_pid = _proc_running("awnix-shell-mode --right-handle")
         else:
-            if active_map.get("awnix-right-handle.service"):
+            if (not shell_ui_consolidated) and active_map.get("awnix-right-handle.service"):
                 units_to_stop.append("awnix-right-handle.service")
             _kill_matching_procs("awnix-shell-mode --right-handle")
-        st["right_rail"] = want_right_handle and bool(mods.get("right_rail", True)) and bool(rh_pid)
+        st["right_rail"] = (
+            (shell_ui_consolidated and is_aitheros_shell and not zen)
+            or (want_right_handle and bool(mods.get("right_rail", True)) and bool(rh_pid))
+        )
 
     # Execute ALL unit stops in ONE batched --no-block call, then ALL unit starts in ONE batched --no-block call!
     if units_to_stop:
@@ -6753,25 +6818,36 @@ def _restart_live_theme_surfaces(
             "awnix-radial.service",
             "awnix-right-handle.service",
             "awnix-desktop-canvas.service",
+            "awnix-shell-ui.service",
         ]
         active_map = _batch_units_active(units)
+        shell_ui_active = bool(active_map.get("awnix-shell-ui.service"))
         to_stop: List[str] = []
         if active_map.get("awnix-desktop-canvas.service"):
             to_stop.append("awnix-desktop-canvas.service")
         if is_hearth:
-            to_stop.extend(["awnix-mmo-hotbar.service", "awnix-right-handle.service", "awnix-taskbar-top.service", "awnix-uprize-desktop.service"])
+            to_stop.extend(["awnix-mmo-hotbar.service", "awnix-taskbar-top.service", "awnix-uprize-desktop.service"])
+            if not shell_ui_active:
+                to_stop.append("awnix-right-handle.service")
             if stop_stage_for_hearth:
                 to_stop.append("awnix-stage.service")
         elif is_uprize:
-            to_stop.extend(["awnix-mmo-hotbar.service", "awnix-right-handle.service", "awnix-hearth-desktop.service"])
+            to_stop.extend(["awnix-mmo-hotbar.service", "awnix-hearth-desktop.service"])
+            if not shell_ui_active:
+                to_stop.append("awnix-right-handle.service")
         stop_set = set(to_stop)
         bg_restart: List[str] = []
-        for unit in (
-            "awnix-control-center.service",
-            "awnix-palette.service",
-            "awnix-radial.service",
-            "awnix-right-handle.service",
-        ):
+        restart_candidates = (
+            ("awnix-control-center.service", "awnix-palette.service", "awnix-shell-ui.service")
+            if shell_ui_active
+            else (
+                "awnix-control-center.service",
+                "awnix-palette.service",
+                "awnix-radial.service",
+                "awnix-right-handle.service",
+            )
+        )
+        for unit in restart_candidates:
             if unit in stop_set:
                 continue
             if active_map.get(unit):
