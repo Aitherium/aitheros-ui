@@ -50,14 +50,62 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-for _wm_dir in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
-    _wm_s = str(_wm_dir)
-    if _wm_dir.is_dir() and _wm_s not in sys.path:
-        sys.path.insert(0, _wm_s)
+_wm_self_dir = str(Path(__file__).resolve().parent)
+if _wm_self_dir in sys.path:
+    sys.path.remove(_wm_self_dir)
+sys.path.insert(0, _wm_self_dir)
+_wm_local_bin = Path.home() / ".local" / "bin"
+if _wm_local_bin.is_dir() and str(_wm_local_bin) not in sys.path:
+    sys.path.append(str(_wm_local_bin))
 try:
     import awnix_wm as _awnix_wm
 except Exception:
     _awnix_wm = None
+
+try:
+    import awnix_win_controls as _wc  # type: ignore
+except Exception:
+    _wc = None
+
+WIN_CONTROLS_PATHS: Tuple[str, ...] = (
+    "/api/win/close",
+    "/api/win/minimize",
+    "/api/win/fullscreen",
+    "/api/win/drag_start",
+    "/api/win/drag_move",
+)
+WIN_CLASS_HINTS: Tuple[str, ...] = (
+    "awnix-shell-mode",
+    "chrome-127.0.0.1__embed_taskbar",
+    "aitherium.com__embed_taskbar",
+)
+WIN_TITLE_HINTS: Tuple[str, ...] = ("Aither taskbar", "AitherOS")
+
+
+def _win_send_bytes(handler: Any, code: int, body: bytes, ctype: str = "application/json") -> bool:
+    if _wc is not None and hasattr(_wc, "send_bytes_safe"):
+        return bool(_wc.send_bytes_safe(handler, code, body, ctype))
+    try:
+        handler.send_response(code)
+        handler.send_header("Content-Type", ctype)
+        handler.send_header("Content-Length", str(len(body)))
+        handler.send_header("Cache-Control", "no-store")
+        handler.end_headers()
+        handler.wfile.write(body)
+        return True
+    except (BrokenPipeError, ConnectionResetError):
+        return False
+
+
+def _win_handle(path: str) -> Tuple[int, Dict[str, Any]]:
+    if _wc is not None and hasattr(_wc, "handle_win_control"):
+        return _wc.handle_win_control(
+            path,
+            class_hints=WIN_CLASS_HINTS,
+            title_hints=WIN_TITLE_HINTS,
+            wm_module=_awnix_wm,
+        )
+    return 503, {"ok": False, "error": "awnix_win_controls unavailable"}
 
 
 RT_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
@@ -438,14 +486,14 @@ def _agent_talk_cmd(slug: str) -> str:
 
 # Core 8 Spirit Studios (local-first: Aither -> Mission Control, all Spirits -> local Mission Control /chat)
 SPIRITS = [
-    ("aither", "Aither", "Command Center & Orchestrator", "#00E5FF", _lbin("awnix-mission-control")),
-    ("atlas", "Atlas", "Planner & Ops Bridge", "#F59E0B", _agent_talk_cmd("atlas")),
-    ("demiurge", "Demiurge", "Code Forge Studio", "#8B5CF6", _agent_talk_cmd("demiurge")),
+    ("aither", "Aither", "Command Center & Orchestrator", "#6ea8fe", _lbin("awnix-mission-control")),
+    ("atlas", "Atlas", "Planner & Ops Bridge", "#e5a83c", _agent_talk_cmd("atlas")),
+    ("demiurge", "Demiurge", "Code Forge Studio", "#9096a2", _agent_talk_cmd("demiurge")),
     ("lyra", "Lyra", "Library & Research", "#38BDF8", _agent_talk_cmd("lyra")),
-    ("iris", "Iris", "Visual Artisan & Media", "#EC4899", _lbin("awnix-media-director")),
-    ("vera", "Vera", "Docs & Spec Studio", "#4ADE80", _agent_talk_cmd("vera")),
+    ("iris", "Iris", "Visual Artisan & Media", "#e5a83c", _lbin("awnix-media-director")),
+    ("vera", "Vera", "Docs & Spec Studio", "#5cb874", _agent_talk_cmd("vera")),
     ("saga", "Saga", "World Builder & Story", "#FACC15", _agent_talk_cmd("saga")),
-    ("hera", "Hera", "News Wire & Broadcast", "#FB7185", _agent_talk_cmd("hera")),
+    ("hera", "Hera", "News Wire & Broadcast", "#e06c75", _agent_talk_cmd("hera")),
 ]
 
 # Full Signed-In Sovereign Roster (all 44 spirits -> local Mission Control /chat, right-click: awsh)
@@ -475,52 +523,52 @@ FULL_AGENT_TIERS = [
         ("hydra", "Hydra", "Water · Code Flow & IDE", "#3B82F6", _agent_talk_cmd("hydra")),
     ]),
     ("ROUND TABLE KNIGHTS", False, [
-        ("guinevere", "Guinevere", "Council Coordinator", "#C084FC", _agent_talk_cmd("guinevere")),
-        ("morgana", "Morgana", "Secrets & Lockbox", "#8B5CF6", _agent_talk_cmd("morgana")),
-        ("galatea", "Galatea", "Primary Shield", "#F59E0B", _agent_talk_cmd("galatea")),
-        ("isolde", "Isolde", "Dependency Guardian", "#FB7185", _agent_talk_cmd("isolde")),
-        ("viviane", "Viviane", "Memory & Archives", "#06B6D4", _agent_talk_cmd("viviane")),
-        ("nimue", "Nimue", "Chaos Tester", "#E879F9", _agent_talk_cmd("nimue")),
-        ("britomart", "Britomart", "Safety Guardian", "#34D399", _agent_talk_cmd("britomart")),
-        ("ragnelle", "Ragnelle", "Failure Analyst", "#FBBF24", _agent_talk_cmd("ragnelle")),
-        ("lunette", "Lunette", "Perf Strategist", "#818CF8", _agent_talk_cmd("lunette")),
-        ("igraine", "Igraine", "Evolution Tracker", "#F472B6", _agent_talk_cmd("igraine")),
-        ("elaine", "Elaine", "Primary Healer", "#F9A8D4", _agent_talk_cmd("elaine")),
-        ("enid", "Enid", "Uptime Sentinel", "#2DD4BF", _agent_talk_cmd("enid")),
+        ("guinevere", "Guinevere", "Council Coordinator", "#9096a2", _agent_talk_cmd("guinevere")),
+        ("morgana", "Morgana", "Secrets & Lockbox", "#9096a2", _agent_talk_cmd("morgana")),
+        ("galatea", "Galatea", "Primary Shield", "#e5a83c", _agent_talk_cmd("galatea")),
+        ("isolde", "Isolde", "Dependency Guardian", "#e06c75", _agent_talk_cmd("isolde")),
+        ("viviane", "Viviane", "Memory & Archives", "#6ea8fe", _agent_talk_cmd("viviane")),
+        ("nimue", "Nimue", "Chaos Tester", "#9096a2", _agent_talk_cmd("nimue")),
+        ("britomart", "Britomart", "Safety Guardian", "#5cb874", _agent_talk_cmd("britomart")),
+        ("ragnelle", "Ragnelle", "Failure Analyst", "#e5a83c", _agent_talk_cmd("ragnelle")),
+        ("lunette", "Lunette", "Perf Strategist", "#6ea8fe", _agent_talk_cmd("lunette")),
+        ("igraine", "Igraine", "Evolution Tracker", "#9096a2", _agent_talk_cmd("igraine")),
+        ("elaine", "Elaine", "Primary Healer", "#9096a2", _agent_talk_cmd("elaine")),
+        ("enid", "Enid", "Uptime Sentinel", "#5cb874", _agent_talk_cmd("enid")),
     ]),
     ("CHAOS & 7 SINS", False, [
-        ("chaos", "Chaos", "Warden of the Seven", "#A855F7", _agent_talk_cmd("chaos")),
-        ("wrath", "Wrath", "Righteous Defender", "#EF4444", _agent_talk_cmd("wrath")),
-        ("love", "Love", "Warmth & Community", "#EC4899", _agent_talk_cmd("love")),
-        ("pride", "Pride", "Quality Perfectionist", "#9333EA", _agent_talk_cmd("pride")),
+        ("chaos", "Chaos", "Warden of the Seven", "#9096a2", _agent_talk_cmd("chaos")),
+        ("wrath", "Wrath", "Righteous Defender", "#e06c75", _agent_talk_cmd("wrath")),
+        ("love", "Love", "Warmth & Community", "#e5a83c", _agent_talk_cmd("love")),
+        ("pride", "Pride", "Quality Perfectionist", "#9096a2", _agent_talk_cmd("pride")),
         ("greed", "Greed", "Storage & Resources", "#D97706", _agent_talk_cmd("greed")),
-        ("envy", "Envy", "Benchmarks & ARC", "#F43F5E", _agent_talk_cmd("envy")),
+        ("envy", "Envy", "Benchmarks & ARC", "#e06c75", _agent_talk_cmd("envy")),
         ("gluttony", "Gluttony", "Corpus & BeadSpace", "#EA580C", _agent_talk_cmd("gluttony")),
-        ("sloth", "Sloth", "Efficiency Auditor", "#64748B", _agent_talk_cmd("sloth")),
+        ("sloth", "Sloth", "Efficiency Auditor", "#656c78", _agent_talk_cmd("sloth")),
     ]),
     ("CIVIC COUNCIL", False, [
-        ("civic_clerk", "Civic Clerk", "Records & Filings", "#94A3B8", _agent_talk_cmd("civic_clerk")),
-        ("civic_herald", "Civic Herald", "Public Notices", "#38BDF8", _agent_talk_cmd("civic_herald")),
-        ("civic_registrar", "Civic Registrar", "Identity & Registry", "#4ADE80", _agent_talk_cmd("civic_registrar")),
-        ("civic_scout", "Civic Scout", "Recon & Discovery", "#FACC15", _agent_talk_cmd("civic_scout")),
+        ("civic_clerk", "Civic Clerk", "Records & Filings", "#9096a2", _agent_talk_cmd("civic_clerk")),
+        ("civic_herald", "Civic Herald", "Public Notices", "#6ea8fe", _agent_talk_cmd("civic_herald")),
+        ("civic_registrar", "Civic Registrar", "Identity & Registry", "#5cb874", _agent_talk_cmd("civic_registrar")),
+        ("civic_scout", "Civic Scout", "Recon & Discovery", "#e5a83c", _agent_talk_cmd("civic_scout")),
     ]),
 ]
 
 # Crisp Lucide-matched colored SVG icons (eliminates ugly tiny monochrome Unicode glyphs!)
 SVG_ICONS: Dict[str, str] = {
-    "aither": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><rect x="2" y="2" width="20" height="20" rx="5.5" fill="#0C1726" stroke="#00E5FF" stroke-width="1.5"/><text x="12" y="16.2" text-anchor="middle" font-family="Inter,sans-serif" font-weight="800" font-size="11.5" fill="#00E5FF">Ai</text></svg>',
-    "aitherone": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#CBD5E1" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>',
-    "studio": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#CBD5E1" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>',
-    "livingos": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#CBD5E1" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3.5 9.5h17M3.5 14.5h17"/></svg>',
-    "browser": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#CBD5E1" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.5"/><path d="M12 8.5h7.4M9 13.7L5.3 7.4M15 13.7l-3.7 6.3"/></svg>',
-    "files": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#CBD5E1" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4.5l2 2.2H19a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>',
-    "awsh": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#CBD5E1" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M7.5 9.5L10.5 12L7.5 14.5M12.5 14.5h4"/></svg>',
-    "mic": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#94A3B8" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v4M8.5 21h7"/></svg>',
-    "record": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="8.5" stroke="#94A3B8" stroke-width="1.7"/><circle cx="12" cy="12" r="4" fill="#EF4444"/></svg>',
-    "rail_left": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#94A3B8" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M9 4v16" stroke="#00E5FF"/></svg>',
-    "rail_right": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#94A3B8" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M15 4v16" stroke="#00E5FF"/></svg>',
-    "window": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#94A3B8" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M3 9h18"/></svg>',
-    "discord": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#A5B4FC" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="4"/><circle cx="9.2" cy="12" r="1.4" fill="#A5B4FC"/><circle cx="14.8" cy="12" r="1.4" fill="#A5B4FC"/></svg>',
+    "aither": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><rect x="2" y="2" width="20" height="20" rx="5.5" fill="#16181c" stroke="#6ea8fe" stroke-width="1.5"/><text x="12" y="16.2" text-anchor="middle" font-family="Inter,sans-serif" font-weight="800" font-size="11.5" fill="#6ea8fe">Ai</text></svg>',
+    "aitherone": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#e6e8ec" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>',
+    "studio": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#e6e8ec" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>',
+    "livingos": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#e6e8ec" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3.5 9.5h17M3.5 14.5h17"/></svg>',
+    "browser": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#e6e8ec" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.5"/><path d="M12 8.5h7.4M9 13.7L5.3 7.4M15 13.7l-3.7 6.3"/></svg>',
+    "files": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#e6e8ec" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4.5l2 2.2H19a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>',
+    "awsh": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#e6e8ec" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M7.5 9.5L10.5 12L7.5 14.5M12.5 14.5h4"/></svg>',
+    "mic": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#9096a2" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v4M8.5 21h7"/></svg>',
+    "record": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="8.5" stroke="#9096a2" stroke-width="1.7"/><circle cx="12" cy="12" r="4" fill="#e06c75"/></svg>',
+    "rail_left": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#9096a2" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M9 4v16" stroke="#6ea8fe"/></svg>',
+    "rail_right": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#9096a2" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M15 4v16" stroke="#6ea8fe"/></svg>',
+    "window": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#9096a2" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M3 9h18"/></svg>',
+    "discord": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#9096a2" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="4"/><circle cx="9.2" cy="12" r="1.4" fill="#9096a2"/><circle cx="14.8" cy="12" r="1.4" fill="#9096a2"/></svg>',
 }
 
 
@@ -549,7 +597,7 @@ DEFAULT_STANDALONE_WORKSPACE: Dict[str, Any] = {
     "portal_url": "",
     "api_base_url": "",
     "oidc_issuer": "",
-    "accent": "#00E5FF",
+    "accent": "#6ea8fe",
     "theme": "aitherium-obsidian",
     "tier": "local",
 }
@@ -567,7 +615,7 @@ DEFAULT_PLATFORM_WORKSPACE: Dict[str, Any] = {
     "portal_url": "https://app.aitherium.com",
     "api_base_url": "https://api.aitherium.com",
     "oidc_issuer": "https://idp.aitherium.com",
-    "accent": "#00E5FF",
+    "accent": "#6ea8fe",
     "theme": "aitherium-obsidian",
     "tier": "prime",
 }
@@ -873,7 +921,7 @@ def save_workspace_record(
         subtitle = str(tdict.get("brand_subtitle") or "AitherOS")
         portal_url = str(tdict.get("portal_url") or "https://app.aitherium.com")
         api_base_url = str(tdict.get("api_base_url") or "https://api.aitherium.com")
-        accent = _valid_hex_color(tdict.get("accent"), "#00E5FF", upper=True)
+        accent = _valid_hex_color(tdict.get("accent"), "#6ea8fe", upper=False)
         theme_name = str(tdict.get("theme") or "aitherium-obsidian")
         tier = str(tdict.get("tier") or "prime")
     elif is_garg:
@@ -896,7 +944,7 @@ def save_workspace_record(
         subtitle = str(tdict.get("brand_subtitle") or "Workspace")
         portal_url = str(tdict.get("portal_url") or (f"https://{slug}.aitherium.com" if slug else "https://app.aitherium.com"))
         api_base_url = str(tdict.get("api_base_url") or "https://api.aitherium.com")
-        accent = _valid_hex_color(tdict.get("accent"), "#00E5FF", upper=True)
+        accent = _valid_hex_color(tdict.get("accent"), "#6ea8fe", upper=False)
         theme_name = str(tdict.get("theme") or "aitherium-obsidian")
         tier = str(tdict.get("tier") or "workspace")
 
@@ -1046,7 +1094,7 @@ def list_available_workspaces(home: Optional[Path] = None, cfg_path: Optional[Pa
                 "tenant_id": tid or f"tnt_{sl.replace('-', '_')}",
                 "portal_url": f"https://{sl}.aitherium.com",
                 "oidc_issuer": issuer,
-                "accent": "#F4B740" if sl == "garg" else "#00E5FF",
+                "accent": "#F4B740" if sl == "garg" else "#6ea8fe",
                 "profile": pname,
             })
 
@@ -1570,11 +1618,11 @@ def load_brand_profile(cfg_path: Optional[Path] = None, home: Optional[Path] = N
             "is_branded": False,
             "name": "Aither",
             "subtitle": "Prime",
-            "accent": "#00E5FF",
-            "accent_alt": "#8B5CF6",
-            "bg_deep": "#07080B",
-            "bg_surface": "#0C0E13",
-            "border": "#1E2433",
+            "accent": "#6ea8fe",
+            "accent_alt": "#9096a2",
+            "bg_deep": "#111214",
+            "bg_surface": "#16181c",
+            "border": "#272b33",
             "portal_url": portal_url or "https://aitherium.com/?app=rolodex",
             "api_base_url": api_base_url,
             "oidc_issuer": oidc_issuer,
@@ -1691,18 +1739,18 @@ def _resolve_darkglass_tokens(brand: Optional[Dict[str, Any]] = None, home: Opti
     tokens: Dict[str, Any] = {
         "tenant": "uprizeos" if is_uprize_shell else ("hearth" if is_hearth_shell else "aitherium"),
         "kicker_brand": "UPRIZEOS" if is_uprize_shell else ("HEARTH" if is_hearth_shell else "AITHERIUM"),
-        "bg_deep": "#080A0C" if is_uprize_shell else ("#050404" if is_hearth_shell else "#07080B"),
-        "bg_surface": "#141920" if is_uprize_shell else ("#110D0B" if is_hearth_shell else "#0C0E13"),
-        "bg_elevated": "#1D2530" if is_uprize_shell else ("#1A1411" if is_hearth_shell else "#141824"),
-        "accent": "#10B981" if is_uprize_shell else ("#F4A261" if is_hearth_shell else "#00E5FF"),
-        "accent_alt": "#F97316" if is_uprize_shell else ("#E07A5F" if is_hearth_shell else "#8B5CF6"),
-        "good": "#7EC8A0" if is_hearth_shell else "#34D399",
-        "warn": "#F6C967" if is_hearth_shell else "#F59E0B",
-        "urgent": "#E87A64" if is_hearth_shell else "#F87171",
-        "fg": "#FAF5F0" if is_hearth_shell else "#F1F5F9",
-        "fg_dim": "#D6C8BC" if is_hearth_shell else "#CBD5E1",
-        "muted": "#8C7B6E" if is_hearth_shell else "#64748B",
-        "border": "#1F2937" if is_uprize_shell else ("#332922" if is_hearth_shell else "#1E2433"),
+        "bg_deep": "#080A0C" if is_uprize_shell else ("#050404" if is_hearth_shell else "#111214"),
+        "bg_surface": "#141920" if is_uprize_shell else ("#110D0B" if is_hearth_shell else "#16181c"),
+        "bg_elevated": "#1D2530" if is_uprize_shell else ("#1A1411" if is_hearth_shell else "#1f2228"),
+        "accent": "#10B981" if is_uprize_shell else ("#F4A261" if is_hearth_shell else "#6ea8fe"),
+        "accent_alt": "#F97316" if is_uprize_shell else ("#E07A5F" if is_hearth_shell else "#9096a2"),
+        "good": "#7EC8A0" if is_hearth_shell else "#5cb874",
+        "warn": "#F6C967" if is_hearth_shell else "#e5a83c",
+        "urgent": "#E87A64" if is_hearth_shell else "#e06c75",
+        "fg": "#FAF5F0" if is_hearth_shell else "#e6e8ec",
+        "fg_dim": "#D6C8BC" if is_hearth_shell else "#9096a2",
+        "muted": "#8C7B6E" if is_hearth_shell else "#656c78",
+        "border": "#1F2937" if is_uprize_shell else ("#332922" if is_hearth_shell else "#272b33"),
     }
     raw_kb = str(live.get("kicker_brand") or "").strip()
     if raw_kb:
@@ -1759,10 +1807,10 @@ def render_darkglass_live_css(brand: Optional[Dict[str, Any]] = None, home: Opti
     bg_deep = tokens["bg_deep"]
     bg_surf = tokens["bg_surface"]
     bg_elev = tokens["bg_elevated"]
-    r, g, b = _hex_rgb_tuple(acc, (0, 229, 255))
-    dr, dg, db = _hex_rgb_tuple(bg_deep, (7, 8, 11))
-    sr, sg, sb = _hex_rgb_tuple(bg_surf, (12, 14, 19))
-    er, eg, eb = _hex_rgb_tuple(bg_elev, (20, 24, 36))
+    r, g, b = _hex_rgb_tuple(acc, (110, 168, 254))
+    dr, dg, db = _hex_rgb_tuple(bg_deep, (17, 18, 20))
+    sr, sg, sb = _hex_rgb_tuple(bg_surf, (22, 24, 28))
+    er, eg, eb = _hex_rgb_tuple(bg_elev, (31, 34, 40))
     return f"""
 .user-card {{
     background-color: rgba({dr}, {dg}, {db}, 0.92);
@@ -1850,7 +1898,8 @@ button.win-pill.focused {{
     border-bottom: 2px solid {acc};
 }}
 button.tile-btn {{
-    background: linear-gradient(180deg, {bg_surf} 0%, {bg_deep} 100%);
+    background-color: {bg_surf};
+    background-image: none;
     border-top: 2px solid rgba({r}, {g}, {b}, 0.50);
 }}
 button.tile-btn:hover {{ border-color: rgba({r}, {g}, {b}, 0.65); }}
@@ -1898,8 +1947,8 @@ def _fetch_live_swarm_ids() -> set:
 
 SHELL_CSS = b"""
 window, .background {
-    background-color: #07080B;
-    color: #E8F0F8;
+    background-color: #111214;
+    color: #e6e8ec;
     font-family: "Inter", "Symbols Nerd Font Mono", "Noto Sans", sans-serif;
     font-size: 12px;
 }
@@ -1908,8 +1957,8 @@ window.popup-transparent, window.popup-transparent.background, window.popup-tran
     background: transparent;
 }
 .rail-left {
-    background-color: #07080B;
-    border-right: 1px solid #1E2433;
+    background-color: #111214;
+    border-right: 1px solid #272b33;
     padding: 9px 8px 9px 9px;
 }
 .rail-materialize {
@@ -1921,67 +1970,68 @@ window.popup-transparent, window.popup-transparent.background, window.popup-tran
     transition: opacity 90ms ease-in;
 }
 .rail-right {
-    background-color: #07080B;
-    border-left: 1px solid #1E2433;
+    background-color: #111214;
+    border-left: 1px solid #272b33;
     padding: 10px;
 }
 .edge-strip {
-    background-color: #07080B;
-    border-right: 2px solid rgba(0, 229, 255, 0.72);
+    background-color: #111214;
+    border-right: 2px solid rgba(110, 168, 254, 0.72);
     padding: 0;
     min-width: 6px;
     font-size: 8px;
 }
 .edge-strip-right {
-    background-color: #07080B;
-    border-left: 1px solid #1E2433;
+    background-color: #111214;
+    border-left: 1px solid #272b33;
     padding: 0;
 }
 .edge-strip:hover, .edge-strip-right:hover {
-    background-color: rgba(0, 229, 255, 0.16);
+    background-color: rgba(110, 168, 254, 0.14);
 }
 .resize-grip {
     background-color: transparent;
     min-width: 6px;
 }
 .resize-grip:hover {
-    background-color: rgba(0, 229, 255, 0.42);
+    background-color: rgba(110, 168, 254, 0.36);
 }
 .handle-pill {
-    background-color: #0C0E13;
-    border: 1px solid #1E2433;
+    background-color: #16181c;
+    border: 1px solid #272b33;
     border-radius: 6px;
     padding: 2px 3px;
     min-width: 14px;
     min-height: 18px;
-    color: #8A94B0;
+    color: #9096a2;
     font-size: 9px;
 }
 .handle-pill:hover {
-    background-color: rgba(0, 229, 255, 0.18);
-    border-color: rgba(0, 229, 255, 0.60);
-    color: #00E5FF;
+    background-color: rgba(110, 168, 254, 0.14);
+    border-color: rgba(110, 168, 254, 0.55);
+    color: #6ea8fe;
 }
 .handle-pill.pinned {
-    color: #00E5FF;
-    border-color: rgba(0, 229, 255, 0.50);
+    color: #6ea8fe;
+    border-color: rgba(110, 168, 254, 0.50);
 }
 .bottom-dock {
-    background-color: #07080B;
-    border-top: 1px solid #1E2433;
+    background-color: #111214;
+    border-top: 1px solid #272b33;
     padding: 4px 10px;
 }
 button.ai-orb-btn {
-    background: linear-gradient(135deg, rgba(0, 229, 255, 0.22), rgba(124, 77, 255, 0.26));
-    border: 1px solid rgba(0, 229, 255, 0.62);
+    background-color: rgba(110, 168, 254, 0.14);
+    background-image: none;
+    border: 1px solid rgba(110, 168, 254, 0.48);
     border-radius: 9px;
     padding: 4px 11px;
-    color: #00E5FF;
+    color: #6ea8fe;
     font-weight: 800;
     font-size: 12px;
 }
 button.ai-orb-btn:hover {
-    background: linear-gradient(135deg, rgba(0, 229, 255, 0.36), rgba(124, 77, 255, 0.40));
+    background-color: rgba(110, 168, 254, 0.24);
     color: #FFFFFF;
 }
 button.dock-icon {
@@ -1991,114 +2041,114 @@ button.dock-icon {
     padding: 4px 7px;
     min-width: 34px;
     min-height: 34px;
-    color: #CBD5E1;
+    color: #9096a2;
     font-size: 12px;
 }
 button.dock-icon:hover {
-    background-color: rgba(255, 255, 255, 0.07);
-    border-color: rgba(0, 229, 255, 0.32);
-    color: #FFFFFF;
+    background-color: rgba(255, 255, 255, 0.06);
+    border-color: rgba(110, 168, 254, 0.32);
+    color: #e6e8ec;
 }
 button.win-pill {
     background-color: rgba(255, 255, 255, 0.03);
-    border: 1px solid rgba(255, 255, 255, 0.07);
+    border: 1px solid rgba(255, 255, 255, 0.08);
     border-bottom: 2px solid transparent;
     border-radius: 7px;
     padding: 4px 10px;
-    color: #94A3B8;
+    color: #9096a2;
     font-size: 11.5px;
     font-weight: 500;
 }
 button.win-pill:hover {
-    background-color: rgba(255, 255, 255, 0.08);
-    color: #FFFFFF;
-    border-color: rgba(255, 255, 255, 0.14);
+    background-color: rgba(255, 255, 255, 0.07);
+    color: #e6e8ec;
+    border-color: rgba(255, 255, 255, 0.16);
 }
 button.win-pill.focused {
-    background-color: rgba(0, 229, 255, 0.10);
-    border-color: rgba(0, 229, 255, 0.25);
-    border-bottom: 2px solid #00E5FF;
-    color: #FFFFFF;
+    background-color: rgba(110, 168, 254, 0.12);
+    border-color: rgba(110, 168, 254, 0.28);
+    border-bottom: 2px solid #6ea8fe;
+    color: #e6e8ec;
     font-weight: 600;
 }
 button.dock-cmd {
-    background-color: #0C0E13;
-    border: 1px solid #1E2433;
+    background-color: #16181c;
+    border: 1px solid #272b33;
     border-radius: 7px;
     padding: 4px 9px;
-    color: #C9D6EA;
+    color: #e6e8ec;
     font-family: "JetBrains Mono", monospace;
     font-size: 10.5px;
     font-weight: 600;
 }
 button.dock-cmd:hover {
-    background-color: #141824;
-    border-color: rgba(0, 229, 255, 0.50);
-    color: #00E5FF;
+    background-color: #1f2228;
+    border-color: rgba(110, 168, 254, 0.48);
+    color: #6ea8fe;
 }
 button.dock-user {
-    background-color: rgba(74, 222, 128, 0.10);
-    border: 1px solid rgba(74, 222, 128, 0.40);
+    background-color: rgba(92, 184, 116, 0.12);
+    border: 1px solid rgba(92, 184, 116, 0.38);
     border-radius: 7px;
     padding: 4px 9px;
-    color: #4ADE80;
+    color: #5cb874;
     font-family: "JetBrains Mono", monospace;
     font-size: 10.5px;
     font-weight: 700;
 }
 button.dock-user:hover {
-    background-color: rgba(74, 222, 128, 0.20);
+    background-color: rgba(92, 184, 116, 0.20);
 }
 .dock-sep {
-    background-color: #1E2433;
+    background-color: #272b33;
     min-width: 1px;
     margin: 5px 4px;
 }
 .dock-clock {
     font-family: "JetBrains Mono", monospace;
     font-size: 10px;
-    color: #DCE6F2;
+    color: #e6e8ec;
     padding-left: 6px;
 }
 entry.agent-search {
-    background-color: #0C0E13;
-    border: 1px solid #1E2433;
+    background-color: #16181c;
+    border: 1px solid #272b33;
     border-radius: 7px;
     padding: 4px 8px;
-    color: #E8F0F8;
+    color: #e6e8ec;
     font-size: 11px;
     min-height: 26px;
 }
 entry.agent-search:focus-within {
-    border-color: rgba(0, 229, 255, 0.55);
+    border-color: rgba(110, 168, 254, 0.55);
 }
 button.tier-btn {
     background: transparent;
     border: none;
     padding: 4px 4px 2px 4px;
-    color: #6B7694;
+    color: #656c78;
     font-family: "JetBrains Mono", monospace;
     font-size: 10px;
     font-weight: 700;
     letter-spacing: 0.7px;
 }
 button.tier-btn:hover {
-    color: #00E5FF;
+    color: #6ea8fe;
 }
 .card {
-    background-color: rgba(12, 14, 19, 0.92);
+    background-color: rgba(22, 24, 28, 0.94);
     border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 10px;
     padding: 8px;
 }
 .avatar-card {
-    background: rgba(12, 14, 19, 0.94);
-    border: 1px solid rgba(255, 255, 255, 0.10);
+    background: rgba(22, 24, 28, 0.96);
+    border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 11px;
     padding: 8px;
 }
 .omni-seg {
-    background-color: rgba(12, 14, 19, 0.94);
+    background-color: rgba(22, 24, 28, 0.96);
     border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 10px;
     padding: 4px;
@@ -2112,25 +2162,25 @@ button.omni-seg-btn {
     padding: 5px 8px;
     min-height: 26px;
     min-width: 0;
-    color: #94A3B8;
+    color: #9096a2;
     font-family: "Inter", "Noto Sans", sans-serif;
     font-size: 11px;
     font-weight: 600;
 }
 button.omni-seg-btn:hover {
-    color: #F1F5F9;
+    color: #e6e8ec;
     background-color: rgba(255, 255, 255, 0.05);
 }
 button.omni-seg-active {
-    background-color: rgba(0, 229, 255, 0.14);
+    background-color: rgba(110, 168, 254, 0.14);
     background-image: none;
     box-shadow: none;
-    border: 1px solid rgba(0, 229, 255, 0.44);
+    border: 1px solid rgba(110, 168, 254, 0.44);
     border-radius: 7px;
     padding: 5px 8px;
     min-height: 26px;
     min-width: 0;
-    color: #00E5FF;
+    color: #6ea8fe;
     font-family: "Inter", "Noto Sans", sans-serif;
     font-size: 11px;
     font-weight: 700;
@@ -2139,33 +2189,33 @@ button.omni-row-btn label {
     margin-left: 2px;
 }
 .user-card {
-    background-color: rgba(7, 8, 11, 0.92);
+    background-color: rgba(17, 18, 20, 0.95);
     background-image: none;
-    border: 1px solid rgba(255, 255, 255, 0.11);
-    border-top: 2px solid rgba(0, 229, 255, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-top: 2px solid rgba(110, 168, 254, 0.78);
     border-radius: 14px;
     padding: 15px 16px 14px 16px;
     font-family: "Inter", "Noto Sans", sans-serif;
-    color: #F1F5F9;
+    color: #e6e8ec;
 }
 .user-card label {
     font-family: "Inter", "Noto Sans", sans-serif;
 }
 .pd-kicker {
-    color: #00E5FF;
+    color: #6ea8fe;
     font-family: "JetBrains Mono", "Fira Code", monospace;
     font-size: 9px;
     font-weight: 700;
     letter-spacing: 1.4px;
 }
 .pd-title {
-    color: #F8FAFC;
+    color: #e6e8ec;
     font-family: "Inter", "Noto Sans", sans-serif;
     font-size: 14.5px;
     font-weight: 700;
 }
 .pd-sub {
-    color: #64748B;
+    color: #656c78;
     font-family: "JetBrains Mono", monospace;
     font-size: 9.5px;
     font-weight: 700;
@@ -2173,74 +2223,74 @@ button.omni-row-btn label {
     padding: 3px 1px 0px 1px;
 }
 .pd-status-pill {
-    background-color: rgba(52, 211, 153, 0.10);
-    border: 1px solid rgba(52, 211, 153, 0.34);
+    background-color: rgba(92, 184, 116, 0.12);
+    border: 1px solid rgba(92, 184, 116, 0.34);
     border-radius: 999px;
     padding: 2px 8px;
-    color: #34D399;
+    color: #5cb874;
     font-family: "JetBrains Mono", monospace;
     font-size: 9px;
     font-weight: 700;
     letter-spacing: 0.5px;
 }
 button.danger-pill {
-    background-color: rgba(251, 113, 133, 0.16);
+    background-color: rgba(224, 108, 117, 0.14);
     background-image: none;
     box-shadow: none;
-    border: 1px solid rgba(251, 113, 133, 0.55);
+    border: 1px solid rgba(224, 108, 117, 0.45);
     border-radius: 8px;
-    color: #FDA4AF;
+    color: #e06c75;
     font-weight: 700;
 }
 button.danger-pill:hover {
-    background-color: rgba(251, 113, 133, 0.28);
+    background-color: rgba(224, 108, 117, 0.26);
     color: #FFFFFF;
 }
 progressbar.vu-bar trough {
-    background-color: rgba(15, 23, 42, 0.90);
-    border: 1px solid rgba(255, 255, 255, 0.09);
+    background-color: rgba(31, 34, 40, 0.90);
+    border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 999px;
     min-height: 8px;
 }
 progressbar.vu-bar progress {
-    background-color: #00E5FF;
+    background-color: #6ea8fe;
     border-radius: 999px;
     min-height: 8px;
 }
 progressbar.vu-bar.vu-muted progress {
-    background-color: #FB7185;
+    background-color: #e06c75;
 }
 progressbar.vu-bar.vu-clip progress {
-    background-color: #F59E0B;
+    background-color: #e5a83c;
 }
 .hello-card {
-    background-color: rgba(12, 14, 19, 0.88);
-    border: 1px solid rgba(255, 255, 255, 0.09);
+    background-color: rgba(22, 24, 28, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 10px;
     padding: 8px 10px;
 }
 .pd-status-pill.warn {
-    background-color: rgba(245, 158, 11, 0.12);
-    border-color: rgba(245, 158, 11, 0.38);
-    color: #F59E0B;
+    background-color: rgba(229, 168, 60, 0.12);
+    border-color: rgba(229, 168, 60, 0.38);
+    color: #e5a83c;
 }
 .pd-status-pill.danger {
-    background-color: rgba(248, 113, 113, 0.12);
-    border-color: rgba(248, 113, 113, 0.42);
-    color: #F87171;
+    background-color: rgba(224, 108, 117, 0.12);
+    border-color: rgba(224, 108, 117, 0.42);
+    color: #e06c75;
 }
 .pd-status-pill.muted {
     background-color: rgba(255, 255, 255, 0.04);
     border-color: rgba(255, 255, 255, 0.12);
-    color: #94A3B8;
+    color: #9096a2;
 }
 button.pd-close-btn {
     background-color: rgba(255, 255, 255, 0.04);
     background-image: none;
     box-shadow: none;
-    border: 1px solid rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 7px;
-    color: #94A3B8;
+    color: #9096a2;
     font-family: "Inter", "Noto Sans", sans-serif;
     font-size: 15px;
     font-weight: 500;
@@ -2249,8 +2299,8 @@ button.pd-close-btn {
     padding: 0 6px;
 }
 button.pd-close-btn:hover {
-    background-color: rgba(248, 113, 113, 0.15);
-    border-color: rgba(248, 113, 113, 0.50);
+    background-color: rgba(224, 108, 117, 0.16);
+    border-color: rgba(224, 108, 117, 0.48);
     color: #FFFFFF;
 }
 .pd-divider {
@@ -2259,129 +2309,129 @@ button.pd-close-btn:hover {
     margin: 2px 0;
 }
 .pd-active-card {
-    background-color: rgba(12, 14, 19, 0.94);
-    border: 1px solid rgba(255, 255, 255, 0.09);
-    border-left: 2px solid rgba(52, 211, 153, 0.72);
+    background-color: rgba(22, 24, 28, 0.96);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-left: 2px solid rgba(92, 184, 116, 0.72);
     border-radius: 9px;
     padding: 9px 11px;
 }
 .pd-active-card.offline {
-    border-left-color: rgba(245, 158, 11, 0.65);
+    border-left-color: rgba(229, 168, 60, 0.65);
 }
 .inbox-popover {
-    background-color: rgba(8, 11, 17, 0.97);
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    border-top: 2px solid rgba(245, 158, 11, 0.85);
+    background-color: rgba(17, 18, 20, 0.97);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-top: 2px solid rgba(229, 168, 60, 0.85);
     border-radius: 14px;
     padding: 14px 15px 13px 15px;
-    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.72);
+    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
 }
 .inbox-item-card {
-    background-color: rgba(15, 19, 28, 0.98);
-    border: 1px solid rgba(255, 255, 255, 0.10);
-    border-left: 3px solid rgba(0, 229, 255, 0.72);
+    background-color: rgba(22, 24, 28, 0.98);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-left: 3px solid rgba(110, 168, 254, 0.72);
     border-radius: 10px;
     padding: 10px 11px;
 }
 .inbox-item-card.urg-high {
-    border-left-color: rgba(245, 158, 11, 0.92);
+    border-left-color: rgba(229, 168, 60, 0.92);
 }
 .inbox-item-card.urg-crit {
-    border-left-color: rgba(248, 113, 113, 0.95);
+    border-left-color: rgba(224, 108, 117, 0.95);
 }
 .inbox-card-title {
-    color: #F8FAFC;
+    color: #e6e8ec;
     font-family: "Inter", "Noto Sans", sans-serif;
     font-size: 12.5px;
     font-weight: 700;
 }
 .inbox-card-summary {
-    color: #CBD5E1;
+    color: #9096a2;
     font-family: "Inter", "Noto Sans", sans-serif;
     font-size: 11px;
     font-weight: 400;
 }
 .inbox-meta-lbl {
-    color: #94A3B8;
+    color: #656c78;
     font-family: "JetBrains Mono", "Fira Code", monospace;
     font-size: 9.5px;
     font-weight: 600;
 }
 button.inbox-toolbar-btn {
-    background-color: rgba(20, 25, 36, 0.96);
+    background-color: rgba(31, 34, 40, 0.96);
     background-image: none;
     box-shadow: none;
-    border: 1px solid rgba(255, 255, 255, 0.11);
+    border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 8px;
     padding: 4px 10px;
     min-height: 26px;
-    color: #CBD5E1;
+    color: #e6e8ec;
     font-family: "Inter", "Noto Sans", sans-serif;
     font-size: 11px;
     font-weight: 600;
 }
 button.inbox-toolbar-btn:hover {
-    background-color: rgba(30, 38, 54, 0.98);
-    border-color: rgba(0, 229, 255, 0.48);
+    background-color: rgba(39, 43, 51, 0.98);
+    border-color: rgba(110, 168, 254, 0.48);
     color: #FFFFFF;
 }
 button.inbox-dismiss-btn {
     background-color: rgba(255, 255, 255, 0.04);
     background-image: none;
     box-shadow: none;
-    border: 1px solid rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 6px;
     padding: 1px 7px;
     min-height: 22px;
-    color: #94A3B8;
+    color: #9096a2;
     font-family: "Inter", "Noto Sans", sans-serif;
     font-size: 10px;
     font-weight: 600;
 }
 button.inbox-dismiss-btn:hover {
-    background-color: rgba(248, 113, 113, 0.16);
-    border-color: rgba(248, 113, 113, 0.50);
-    color: #FCA5A5;
+    background-color: rgba(224, 108, 117, 0.16);
+    border-color: rgba(224, 108, 117, 0.50);
+    color: #e06c75;
 }
 button.inbox-opt-btn {
-    background-color: rgba(24, 30, 44, 0.96);
+    background-color: rgba(31, 34, 40, 0.96);
     background-image: none;
     box-shadow: none;
-    border: 1px solid rgba(255, 255, 255, 0.13);
+    border: 1px solid rgba(255, 255, 255, 0.12);
     border-radius: 7px;
     padding: 4px 10px;
     min-height: 26px;
-    color: #E2E8F0;
+    color: #e6e8ec;
     font-family: "Inter", "Noto Sans", sans-serif;
     font-size: 11px;
     font-weight: 600;
 }
 button.inbox-opt-btn:hover {
-    background-color: rgba(34, 43, 62, 0.98);
-    border-color: rgba(0, 229, 255, 0.52);
+    background-color: rgba(39, 43, 51, 0.98);
+    border-color: rgba(110, 168, 254, 0.52);
     color: #FFFFFF;
 }
 button.inbox-opt-primary {
-    background-color: rgba(0, 229, 255, 0.16);
+    background-color: rgba(110, 168, 254, 0.14);
     background-image: none;
     box-shadow: none;
-    border: 1px solid rgba(0, 229, 255, 0.55);
+    border: 1px solid rgba(110, 168, 254, 0.45);
     border-radius: 7px;
     padding: 4px 10px;
     min-height: 26px;
-    color: #67E8F9;
+    color: #6ea8fe;
     font-family: "Inter", "Noto Sans", sans-serif;
     font-size: 11px;
     font-weight: 700;
 }
 button.inbox-opt-primary:hover {
-    background-color: rgba(0, 229, 255, 0.28);
-    border-color: #00E5FF;
+    background-color: rgba(110, 168, 254, 0.24);
+    border-color: #6ea8fe;
     color: #FFFFFF;
 }
 .pd-search-row {
-    background-color: rgba(12, 14, 19, 0.96);
-    border: 1px solid rgba(255, 255, 255, 0.11);
+    background-color: rgba(22, 24, 28, 0.96);
+    border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 8px;
     padding: 2px 9px;
 }
@@ -2389,17 +2439,17 @@ entry.pd-search-entry {
     background: transparent;
     background-color: transparent;
     border: none;
-    color: #F8FAFC;
+    color: #e6e8ec;
     font-family: "JetBrains Mono", monospace;
     font-size: 11px;
     min-height: 24px;
 }
 .pd-entry {
-    background-color: rgba(7, 8, 11, 0.94);
+    background-color: rgba(17, 18, 20, 0.94);
     background-image: none;
     box-shadow: none;
-    color: #F8FAFC;
-    border: 1px solid rgba(255, 255, 255, 0.13);
+    color: #e6e8ec;
+    border: 1px solid rgba(255, 255, 255, 0.12);
     border-radius: 8px;
     padding: 4px 9px;
     min-height: 28px;
@@ -2407,23 +2457,23 @@ entry.pd-search-entry {
     font-size: 11px;
 }
 .pd-row {
-    background-color: rgba(12, 14, 19, 0.94);
+    background-color: rgba(22, 24, 28, 0.96);
     background-image: none;
     box-shadow: none;
     border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 9px;
     padding: 7px 10px;
-    color: #E2E8F0;
+    color: #e6e8ec;
 }
 .pd-row.active {
-    border-color: rgba(52, 211, 153, 0.38);
-    background-color: rgba(52, 211, 153, 0.07);
+    border-color: rgba(92, 184, 116, 0.38);
+    background-color: rgba(92, 184, 116, 0.08);
 }
 .pd-net-bars {
     background-color: rgba(255, 255, 255, 0.04);
-    border: 1px solid rgba(255, 255, 255, 0.09);
+    border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 6px;
-    color: #00E5FF;
+    color: #6ea8fe;
     font-family: "JetBrains Mono", monospace;
     font-size: 9.5px;
     font-weight: 700;
@@ -2431,107 +2481,107 @@ entry.pd-search-entry {
     min-height: 26px;
     padding: 0 4px;
 }
-.pd-net-bars.good { color: #34D399; border-color: rgba(52, 211, 153, 0.30); }
-.pd-net-bars.warn { color: #F59E0B; border-color: rgba(245, 158, 11, 0.30); }
+.pd-net-bars.good { color: #5cb874; border-color: rgba(92, 184, 116, 0.30); }
+.pd-net-bars.warn { color: #e5a83c; border-color: rgba(229, 168, 60, 0.30); }
 .pd-net-title {
-    color: #F1F5F9;
+    color: #e6e8ec;
     font-family: "Inter", "Noto Sans", sans-serif;
     font-size: 11.5px;
     font-weight: 600;
 }
 .pd-net-meta {
-    color: #64748B;
+    color: #656c78;
     font-family: "JetBrains Mono", monospace;
     font-size: 9px;
 }
 .pd-row-cta {
     background-color: rgba(255, 255, 255, 0.04);
-    border: 1px solid rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 6px;
     padding: 2px 7px;
-    color: #94A3B8;
+    color: #9096a2;
     font-family: "JetBrains Mono", monospace;
     font-size: 9px;
     font-weight: 600;
 }
 .pd-row-cta.good {
-    background-color: rgba(52, 211, 153, 0.12);
-    border-color: rgba(52, 211, 153, 0.38);
-    color: #34D399;
+    background-color: rgba(92, 184, 116, 0.12);
+    border-color: rgba(92, 184, 116, 0.38);
+    color: #5cb874;
 }
 .pd-join-drawer {
-    background-color: rgba(20, 24, 36, 0.96);
-    border: 1px solid rgba(0, 229, 255, 0.42);
+    background-color: rgba(31, 34, 40, 0.96);
+    border: 1px solid rgba(110, 168, 254, 0.42);
     border-radius: 9px;
     padding: 9px 10px;
 }
 .pd-status-banner {
-    background-color: rgba(0, 229, 255, 0.10);
-    border: 1px solid rgba(0, 229, 255, 0.34);
+    background-color: rgba(110, 168, 254, 0.12);
+    border: 1px solid rgba(110, 168, 254, 0.34);
     border-radius: 8px;
     padding: 6px 9px;
-    color: #00E5FF;
+    color: #6ea8fe;
     font-family: "JetBrains Mono", monospace;
     font-size: 9.5px;
 }
 .pd-status-banner.good {
-    background-color: rgba(52, 211, 153, 0.10);
-    border-color: rgba(52, 211, 153, 0.36);
-    color: #34D399;
+    background-color: rgba(92, 184, 116, 0.12);
+    border-color: rgba(92, 184, 116, 0.36);
+    color: #5cb874;
 }
 .pd-status-banner.err {
-    background-color: rgba(248, 113, 113, 0.12);
-    border-color: rgba(248, 113, 113, 0.42);
-    color: #F87171;
+    background-color: rgba(224, 108, 117, 0.12);
+    border-color: rgba(224, 108, 117, 0.42);
+    color: #e06c75;
 }
 .pd-footer-hint {
-    color: #7B8BA1;
+    color: #656c78;
     font-family: "JetBrains Mono", monospace;
     font-size: 9px;
 }
 button.user-action-btn {
-    background-color: rgba(12, 14, 19, 0.92);
+    background-color: rgba(22, 24, 28, 0.94);
     background-image: none;
     box-shadow: none;
     text-shadow: none;
-    border: 1px solid rgba(255, 255, 255, 0.09);
+    border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 8px;
     padding: 5px 10px;
     min-height: 26px;
     min-width: 0;
-    color: #CBD5E1;
+    color: #9096a2;
     font-family: "Inter", "Noto Sans", sans-serif;
     font-size: 11px;
     font-weight: 600;
 }
 button.user-action-btn:hover {
-    background-color: rgba(20, 24, 36, 0.96);
-    border-color: rgba(0, 229, 255, 0.44);
-    color: #F8FAFC;
+    background-color: rgba(31, 34, 40, 0.96);
+    border-color: rgba(110, 168, 254, 0.44);
+    color: #e6e8ec;
 }
 button.user-action-btn.danger:hover {
-    background-color: rgba(248, 113, 113, 0.14);
-    border-color: rgba(248, 113, 113, 0.48);
-    color: #F87171;
+    background-color: rgba(224, 108, 117, 0.14);
+    border-color: rgba(224, 108, 117, 0.48);
+    color: #e06c75;
 }
 button.primary-pill {
-    background-color: rgba(0, 229, 255, 0.15);
+    background-color: rgba(110, 168, 254, 0.14);
     background-image: none;
     box-shadow: none;
     text-shadow: none;
-    border: 1px solid rgba(0, 229, 255, 0.48);
+    border: 1px solid rgba(110, 168, 254, 0.48);
     border-radius: 8px;
     padding: 5px 10px;
     min-height: 26px;
     min-width: 0;
-    color: #00E5FF;
+    color: #6ea8fe;
     font-family: "Inter", "Noto Sans", sans-serif;
     font-size: 11px;
     font-weight: 700;
 }
 button.primary-pill:hover {
-    background-color: rgba(0, 229, 255, 0.25);
-    border-color: #00E5FF;
+    background-color: rgba(110, 168, 254, 0.24);
+    border-color: #6ea8fe;
     color: #FFFFFF;
 }
 .user-card scale {
@@ -2550,7 +2600,7 @@ button.primary-pill:hover {
     min-height: 4px;
     margin: 0;
     padding: 0;
-    background-color: #00E5FF;
+    background-color: #6ea8fe;
     background-image: none;
     border: none;
     border-radius: 3px;
@@ -2561,40 +2611,40 @@ button.primary-pill:hover {
     margin: -5px 0;
     padding: 0;
     border-radius: 99px;
-    background-color: #F8FAFC;
+    background-color: #e6e8ec;
     background-image: none;
-    border: 1px solid rgba(0, 229, 255, 0.55);
+    border: 1px solid rgba(110, 168, 254, 0.55);
     box-shadow: none;
 }
 button.user-status-bar {
-    background: #080A0F;
-    border: 1px solid #1A2233;
+    background: #16181c;
+    border: 1px solid #272b33;
     border-radius: 7px;
     padding: 4px 6px;
-    color: #CBD5E1;
+    color: #9096a2;
     font-family: "JetBrains Mono", monospace;
     font-size: 9.5px;
 }
 button.user-status-bar:hover {
-    border-color: rgba(0, 229, 255, 0.45);
-    background: #0F1420;
+    border-color: rgba(110, 168, 254, 0.45);
+    background: #1f2228;
 }
 button.posture-pill {
-    background: rgba(124, 92, 255, 0.16);
-    border: 1px solid rgba(124, 92, 255, 0.45);
+    background: rgba(144, 150, 162, 0.14);
+    border: 1px solid rgba(144, 150, 162, 0.36);
     border-radius: 6px;
     padding: 1px 6px;
-    color: #C4B5FD;
+    color: #e6e8ec;
     font-family: "JetBrains Mono", monospace;
     font-size: 9.5px;
     font-weight: 700;
 }
 button.posture-pill:hover {
-    background: rgba(124, 92, 255, 0.28);
+    background: rgba(144, 150, 162, 0.24);
     color: #FFFFFF;
 }
 .section-hdr {
-    color: #6B7694;
+    color: #656c78;
     font-family: "JetBrains Mono", monospace;
     font-size: 10px;
     font-weight: 700;
@@ -2608,104 +2658,108 @@ button.nav-btn {
     border: 1px solid transparent;
     border-radius: 8px;
     padding: 5px 8px;
-    color: #DCE6F2;
+    color: #e6e8ec;
     font-weight: 500;
 }
 button.nav-btn:hover {
-    background-color: #141824;
-    border-color: rgba(0, 229, 255, 0.35);
+    background-color: #1f2228;
+    border-color: rgba(110, 168, 254, 0.35);
     color: #FFFFFF;
 }
 button.mini-btn {
-    background: #0C0E13;
-    border: 1px solid #1E2433;
+    background: #16181c;
+    border: 1px solid #272b33;
     border-radius: 6px;
     padding: 2px 6px;
-    color: #8A94B0;
+    color: #9096a2;
     font-size: 10px;
 }
 button.mini-btn:hover {
-    background: #141824;
-    border-color: rgba(0, 229, 255, 0.45);
-    color: #00E5FF;
+    background: #1f2228;
+    border-color: rgba(110, 168, 254, 0.45);
+    color: #6ea8fe;
 }
 button.mini-btn.pinned {
-    color: #00E5FF;
-    border-color: rgba(0, 229, 255, 0.55);
-    background: rgba(0, 229, 255, 0.12);
+    color: #6ea8fe;
+    border-color: rgba(110, 168, 254, 0.55);
+    background: rgba(110, 168, 254, 0.14);
 }
 button.phone-pill {
-    background: rgba(12, 16, 24, 0.94);
+    background: rgba(22, 24, 28, 0.94);
     border: 1px solid rgba(255, 255, 255, 0.12);
     border-radius: 999px;
     padding: 2px 8px;
-    color: #94A3B8;
+    color: #9096a2;
     font-size: 10px;
     font-weight: 600;
 }
 button.phone-pill:hover {
-    background: rgba(0, 229, 255, 0.14);
-    border-color: rgba(0, 229, 255, 0.50);
-    color: #E0F2FE;
+    background: rgba(110, 168, 254, 0.14);
+    border-color: rgba(110, 168, 254, 0.50);
+    color: #e6e8ec;
 }
 button.phone-pill.connected {
-    background: rgba(52, 211, 153, 0.14);
-    border-color: rgba(52, 211, 153, 0.48);
-    color: #6EE7B7;
+    background: rgba(92, 184, 116, 0.14);
+    border-color: rgba(92, 184, 116, 0.48);
+    color: #5cb874;
 }
 .phone-pop-box {
     padding: 8px 10px;
-    background: rgba(9, 12, 18, 0.97);
+    background: rgba(22, 24, 28, 0.97);
     border-radius: 10px;
 }
 button.primary-pill-legacy {
     background-color: rgba(255, 255, 255, 0.11);
-    border: 1px solid rgba(255, 255, 255, 0.22);
+    border: 1px solid rgba(255, 255, 255, 0.16);
     border-radius: 6px;
     padding: 4px 9px;
-    color: #F8FAFC;
+    color: #e6e8ec;
     font-weight: 600;
 }
 button.tile-btn {
-    background: linear-gradient(180deg, #101522 0%, #0A0D14 100%);
+    background-color: #16181c;
+    background-image: none;
     border: 1px solid rgba(255, 255, 255, 0.08);
-    border-top: 2px solid rgba(0, 229, 255, 0.45);
+    border-top: 2px solid rgba(110, 168, 254, 0.45);
     border-radius: 9px;
     padding: 5px 6px;
     min-width: 0;
-    color: #E8F0F8;
+    color: #e6e8ec;
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
 }
 button.tile-btn:hover {
-    background: linear-gradient(180deg, #151C2E 0%, #0E131D 100%);
-    border-color: rgba(0, 229, 255, 0.55);
+    background-color: #1f2228;
+    background-image: none;
+    border-color: rgba(110, 168, 254, 0.55);
 }
 button.tile-gpu {
-    border-top: 2px solid rgba(56, 189, 248, 0.72);
+    border-top: 2px solid rgba(110, 168, 254, 0.72);
 }
 button.tile-pulse {
-    border-top: 2px solid rgba(168, 85, 247, 0.72);
+    border-top: 2px solid rgba(144, 150, 162, 0.72);
 }
 button.tile-awsh {
-    border-top: 2px solid rgba(74, 222, 128, 0.72);
+    border-top: 2px solid rgba(92, 184, 116, 0.72);
 }
 button.tile-switch {
-    background: linear-gradient(135deg, rgba(0, 229, 255, 0.12) 0%, rgba(74, 222, 128, 0.14) 100%);
-    border: 1px solid rgba(74, 222, 128, 0.42);
-    border-top: 2px solid #4ADE80;
+    background-color: rgba(92, 184, 116, 0.12);
+    background-image: none;
+    border: 1px solid rgba(92, 184, 116, 0.42);
+    border-top: 2px solid #5cb874;
     border-radius: 9px;
     padding: 5px 6px;
     min-width: 0;
-    color: #4ADE80;
+    color: #5cb874;
 }
 button.tile-switch:hover {
-    background: linear-gradient(135deg, rgba(0, 229, 255, 0.22) 0%, rgba(74, 222, 128, 0.26) 100%);
-    border-color: rgba(74, 222, 128, 0.75);
+    background-color: rgba(92, 184, 116, 0.22);
+    background-image: none;
+    border-color: rgba(92, 184, 116, 0.75);
 }
 .tile-sub {
     font-family: "JetBrains Mono", monospace;
     font-size: 9.5px;
-    color: #8A94B0;
+    color: #9096a2;
 }
 progressbar.tile-bar {
     min-width: 0;
@@ -2718,36 +2772,38 @@ progressbar.tile-bar trough {
     min-height: 4px;
 }
 progressbar.tile-bar progress {
-    background: linear-gradient(90deg, #00E5FF, #8B5CF6);
+    background-color: #6ea8fe;
+    background-image: none;
     border-radius: 3px;
     min-width: 0;
     min-height: 4px;
 }
 progressbar.tile-bar-ram progress {
-    background: linear-gradient(90deg, #A855F7, #EC4899);
+    background-color: #9096a2;
+    background-image: none;
     border-radius: 3px;
     min-width: 0;
     min-height: 4px;
 }
 button.tab-btn {
-    background-color: #0C0E13;
-    border: 1px solid #1E2433;
+    background-color: #16181c;
+    border: 1px solid #272b33;
     border-radius: 7px;
     padding: 5px 8px;
-    color: #8A94B0;
+    color: #9096a2;
     font-weight: 600;
     font-size: 11px;
 }
 button.tab-btn.active {
-    background-color: rgba(0, 229, 255, 0.14);
-    border-color: rgba(0, 229, 255, 0.60);
-    color: #00E5FF;
+    background-color: rgba(110, 168, 254, 0.14);
+    border-color: rgba(110, 168, 254, 0.55);
+    color: #6ea8fe;
 }
 .mono { font-family: "JetBrains Mono", monospace; font-size: 11px; }
-.muted { color: #8A94B0; font-size: 10.5px; }
-.cyan { color: #00E5FF; font-weight: 700; }
+.muted { color: #9096a2; font-size: 10.5px; }
+.cyan { color: #6ea8fe; font-weight: 700; }
 .badge {
-    background-color: rgba(239, 68, 68, 0.85);
+    background-color: rgba(224, 108, 117, 0.85);
     color: #FFFFFF;
     border-radius: 9px;
     padding: 1px 6px;
@@ -2755,13 +2811,13 @@ button.tab-btn.active {
     font-weight: 700;
 }
 textview, textview text {
-    background-color: #0C0E13;
-    color: #E8F0F8;
+    background-color: #16181c;
+    color: #e6e8ec;
     font-family: "Inter", sans-serif;
     font-size: 12px;
 }
 scrollbar slider {
-    background-color: #252D40;
+    background-color: #272b33;
     border-radius: 4px;
     min-width: 5px;
     min-height: 24px;
@@ -2841,10 +2897,24 @@ def _hypr_env() -> Dict[str, str]:
 
 
 def _hyprctl(*args: str) -> str:
+    """Dispatch Hyprland IPC through ``awnix_wm`` UNIX socket (zero hyprctl subprocesses)."""
+    if not args or _awnix_wm is None:
+        return ""
     try:
-        return subprocess.check_output(
-            ["hyprctl", *args], env=_hypr_env(), text=True, stderr=subprocess.DEVNULL, timeout=2.0
-        )
+        if len(args) >= 2 and args[-1] == "-j":
+            res = _awnix_wm.hypr_json(list(args[:-1]))
+            return json.dumps(res) if res is not None else ""
+        if args == ("cursorpos",):
+            return _awnix_wm.hypr_socket("cursorpos", timeout=0.5) or ""
+        if args[0] == "--batch" and len(args) >= 2:
+            cmds = [c.strip() for c in str(args[1]).split(";") if c.strip()]
+            return "ok" if _awnix_wm.hypr_batch(cmds) else ""
+        if args[0] == "dispatch" and len(args) >= 2:
+            arg_str = " ".join(str(a) for a in args[2:])
+            return "ok" if _awnix_wm.hypr_dispatch(str(args[1]), arg_str) else ""
+        if args[0] == "keyword" and len(args) >= 2:
+            return _awnix_wm.hypr_socket("keyword " + " ".join(str(a) for a in args[1:])) or ""
+        return _awnix_wm.hypr_socket(" ".join(str(a) for a in args)) or ""
     except Exception:
         return ""
 
@@ -3054,7 +3124,10 @@ def _taskbar_client_info() -> Optional[Dict[str, Any]]:
         for extra in clients[1:]:
             extra_addr = str(extra.get("address") or "")
             if extra_addr:
-                _hyprctl("dispatch", "closewindow", f"address:{extra_addr}")
+                if _awnix_wm is not None:
+                    _awnix_wm.close_window(extra_addr, force_allow_chrome=True)
+                else:
+                    _hyprctl("dispatch", "closewindow", f"address:{extra_addr}")
     return clients[0] if clients else None
 
 
@@ -3165,7 +3238,10 @@ def _heal_blocked_awconnect(old_addr: str) -> Optional[Dict[str, Any]]:
         time.sleep(0.15)
         for c in json.loads(_hyprctl("clients", "-j") or "[]"):
             if c.get("class") == AWCONNECT_CLASS and str(c.get("address") or "") != old_addr:
-                _hyprctl("dispatch", "closewindow", f"address:{old_addr}")
+                if _awnix_wm is not None:
+                    _awnix_wm.close_window(old_addr, force_allow_chrome=True)
+                else:
+                    _hyprctl("dispatch", "closewindow", f"address:{old_addr}")
                 return c
     return None
 
@@ -3296,10 +3372,16 @@ def _place_awconnect(
 def _close_awconnect_completely() -> None:
     addr = _find_awconnect_addr()
     if addr:
-        _hyprctl("dispatch", "closewindow", f"address:{addr}")
+        if _awnix_wm is not None:
+            _awnix_wm.close_window(addr, force_allow_chrome=True)
+        else:
+            _hyprctl("dispatch", "closewindow", f"address:{addr}")
     tinfo = _taskbar_client_info()
     if tinfo and tinfo.get("address"):
-        _hyprctl("dispatch", "closewindow", f"address:{tinfo['address']}")
+        if _awnix_wm is not None:
+            _awnix_wm.close_window(str(tinfo["address"]), force_allow_chrome=True)
+        else:
+            _hyprctl("dispatch", "closewindow", f"address:{tinfo['address']}")
     _set_edges_reserve(0, 0)
 
 
@@ -5198,7 +5280,7 @@ def _run_right_awconnect_handle(start_open: bool = False) -> int:
         hdr.add_css_class("edge-strip-right")
 
         dot = Gtk.Label()
-        dot.set_markup("  <span foreground='#00E5FF'>●</span> <b>awcopilot</b> <span foreground='#6B7694' size='small'>live rail</span>")
+        dot.set_markup("  <span foreground='#6ea8fe'>●</span> <b>awcopilot</b> <span foreground='#656c78' size='small'>live rail</span>")
         dot.set_xalign(0.0)
         dot.set_hexpand(True)
 
@@ -5874,9 +5956,24 @@ def _start_window_bridge() -> None:
         def log_message(self, *_args):
             return
 
+        def _is_trusted_origin(self, origin: str) -> bool:
+            if not origin:
+                return True
+            try:
+                parsed = urllib.parse.urlparse(origin.strip())
+            except ValueError:
+                return False
+            if parsed.username is not None or parsed.password is not None:
+                return False
+            host = (parsed.hostname or "").lower()
+            return parsed.scheme in ("http", "https") and host in ("127.0.0.1", "localhost", "::1")
+
         def _cors(self):
-            origin = self.headers.get("Origin") or ""
-            if origin in ("http://127.0.0.1:9446", "http://localhost:9446", "http://127.0.0.1:3000") or re.match(r"^https://(?:[a-z0-9-]+\.)?aitherium\.com$", origin, flags=re.IGNORECASE):
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin and (
+                self._is_trusted_origin(origin)
+                or re.match(r"^https://(?:[a-z0-9-]+\.)?aitherium\.com\Z", origin, flags=re.IGNORECASE)
+            ):
                 allow = origin
             else:
                 allow = "http://127.0.0.1:9446"
@@ -5885,65 +5982,102 @@ def _start_window_bridge() -> None:
             self.send_header("Access-Control-Allow-Headers", "Content-Type")
             self.send_header("Access-Control-Allow-Private-Network", "true")
 
+        def _send_json(self, code: int, obj: Any) -> bool:
+            body = json.dumps(obj).encode("utf-8")
+            try:
+                self.send_response(code)
+                self._cors()
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return True
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return False
+
         def do_OPTIONS(self):
-            self.send_response(204)
-            self._cors()
-            self.end_headers()
+            try:
+                self.send_response(204)
+                self._cors()
+                self.end_headers()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
 
         def do_GET(self):
             path = self.path.split("?", 1)[0]
             if path == "/health":
-                body = json.dumps({"ok": True, "service": "awnix-taskbar-bridge", "port": WIN_BRIDGE_PORT}).encode("utf-8")
-                self.send_response(200)
-                self._cors()
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self._send_json(200, {"ok": True, "service": "awnix-taskbar-bridge", "port": WIN_BRIDGE_PORT})
                 return
             if path == "/windows":
-                body = json.dumps({"ok": True, "windows": _list_windows()}).encode("utf-8")
-                self.send_response(200)
-                self._cors()
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self._send_json(200, {"ok": True, "windows": _list_windows()})
                 return
-            self.send_response(404)
-            self._cors()
-            self.end_headers()
+            try:
+                self.send_response(404)
+                self._cors()
+                self.end_headers()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
 
         def do_POST(self):
-            ln = int(self.headers.get("Content-Length") or "0")
-            raw = self.rfile.read(min(ln, 4096)) if ln > 0 else b"{}"
-            try:
-                data = json.loads(raw.decode("utf-8", errors="replace"))
-            except Exception:
-                data = {}
+            origin = (self.headers.get("Origin") or "").strip()
+            sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_fetch == "cross-site" or (origin and not self._is_trusted_origin(origin)):
+                self._send_json(403, {"ok": False, "error": "Forbidden origin"})
+                return
+            raw_cl = self.headers.get("Content-Length")
+            if raw_cl is not None and str(raw_cl).strip() != "":
+                try:
+                    ln = int(str(raw_cl).strip())
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "Invalid Content-Length"})
+                    return
+                if ln < 0:
+                    self._send_json(400, {"ok": False, "error": "Invalid Content-Length"})
+                    return
+                if ln > 4096:
+                    self._send_json(413, {"ok": False, "error": "Payload too large"})
+                    return
+            else:
+                ln = 0
+            if ln == 0:
+                data: Dict[str, Any] = {}
+            else:
+                try:
+                    raw = self.rfile.read(ln)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
+                try:
+                    decoded = raw.decode("utf-8")
+                    parsed_json = json.loads(decoded)
+                except (UnicodeDecodeError, ValueError):
+                    self._send_json(400, {"ok": False, "error": "Invalid JSON"})
+                    return
+                if not isinstance(parsed_json, dict):
+                    self._send_json(400, {"ok": False, "error": "JSON object required"})
+                    return
+                data = parsed_json
             path = self.path.split("?", 1)[0]
+            if path in WIN_CONTROLS_PATHS:
+                code, wres = _win_handle(path)
+                self._send_json(code, wres)
+                return
             addr = str(data.get("address") or "")
             res: Dict[str, Any] = {"ok": True}
-            if path == "/focus" and addr.startswith("0x"):
-                res = _focus_window_safely(addr)
-            elif path == "/close" and addr.startswith("0x"):
-                if _awnix_wm is not None:
-                    res = _awnix_wm.close_window(
-                        addr,
-                        _hypr_json_fn=lambda args: json.loads(_hyprctl(*args, "-j") or "[]"),
-                        _hypr_dispatch_fn=lambda cmd, arg: _hyprctl("dispatch", cmd, arg),
-                    )
-                else:
-                    _hyprctl("dispatch", "closewindow", f"address:{addr}")
+            if path == "/focus":
+                if addr.startswith("0x"):
+                    res = _focus_window_safely(addr)
+            elif path == "/close":
+                if addr.startswith("0x"):
+                    if _awnix_wm is not None:
+                        res = _awnix_wm.close_window(addr)
+                    else:
+                        res = {"ok": False, "error": "awnix_wm unavailable"}
             elif path == "/cmd":
                 res = _dispatch_taskbar_cmd(data)
-            body = json.dumps(res).encode("utf-8")
-            self.send_response(200 if res.get("ok", True) else 400)
-            self._cors()
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            else:
+                self._send_json(404, {"ok": False, "error": "Not found"})
+                return
+            self._send_json(200 if res.get("ok", True) else 400, res)
 
     def _serve():
         try:
@@ -5981,7 +6115,7 @@ def _run_left_float_window() -> int:
 
         hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         lbl = Gtk.Label()
-        lbl.set_markup("<span foreground='#00E5FF'>●</span> <b>Aither Prime</b> <span foreground='#7D8A9D'>floating</span>")
+        lbl.set_markup("<span foreground='#6ea8fe'>●</span> <b>Aither Prime</b> <span foreground='#9096a2'>floating</span>")
         lbl.set_xalign(0.0)
         lbl.set_hexpand(True)
         b_desk = Gtk.Button(label="⊞ Desk")
@@ -6171,7 +6305,11 @@ def _run_bottom_dock() -> int:
                 # Close stale /os/?mode=overlay windows (transparent CSS -> opaque white in Chromium Wayland)
                 # or wrong-tenant taskbar windows so the real /embed/taskbar?host=awnix window takes over cleanly.
                 if ("aitherium.com__os" in cur_cls) or (not is_handoff and want_host and want_host not in cur_cls):
-                    _hyprctl("dispatch", "closewindow", f"address:{info.get('address') or ''}")
+                    t_addr = str(info.get("address") or "")
+                    if t_addr and _awnix_wm is not None:
+                        _awnix_wm.close_window(t_addr, force_allow_chrome=True)
+                    elif t_addr:
+                        _hyprctl("dispatch", "closewindow", f"address:{t_addr}")
                     info = None
             if not info:
                 launch_url = _resolve_taskbar_launch_url(taskbar_url)
@@ -6545,7 +6683,10 @@ def _toggle_pulse_dropdown() -> int:
     if existing:
         addr = str(existing.get("address") or "")
         if addr:
-            _hyprctl("dispatch", "closewindow", f"address:{addr}")
+            if _awnix_wm is not None:
+                _awnix_wm.close_window(addr, force_allow_chrome=True)
+            else:
+                _hyprctl("dispatch", "closewindow", f"address:{addr}")
         return 0
     _, mw, mh = _get_monitor_logical()
     pw = min(560, max(420, mw - 300))
@@ -6723,7 +6864,7 @@ def _run_user_hub_popup() -> int:
         ws_tenant = "" if ws_standalone else str(active_ws.get("tenant_id") or active_ws.get("slug") or "tnt_aitherium")
         ws_tier = str(active_ws.get("tier") or "").strip()
         ws_url = "" if ws_standalone else str(active_ws.get("portal_url") or "https://app.aitherium.com").strip()
-        ws_accent = str(active_ws.get("accent") or ("#F4B740" if "garg" in ws_tenant.lower() or "garg" in ws_name.lower() else "#00E5FF"))
+        ws_accent = str(active_ws.get("accent") or ("#F4B740" if "garg" in ws_tenant.lower() or "garg" in ws_name.lower() else "#6ea8fe"))
         workspaces = list_available_workspaces()
 
         def _switch_workspace(target: dict):
@@ -10437,8 +10578,8 @@ def _run_topbar_pulldown(kind: str) -> int:
                     )
                     g_txt = "OLED Glass ON" if st["glasses_mode"] else ("XREAL Connected" if st["xreal_connected"] else "Glasses Standby")
                     xr_status_lbl.set_markup(
-                        f"<span foreground='#00E5FF' size='small'><b>● awxr :9455</b></span> "
-                        f"<span foreground='#94A3B8' size='x-small'>· {GLib.markup_escape_text(c_txt)} · {GLib.markup_escape_text(g_txt)}</span>"
+                        f"<span foreground='#6ea8fe' size='small'><b>● awxr :9455</b></span> "
+                        f"<span foreground='#9096a2' size='x-small'>· {GLib.markup_escape_text(c_txt)} · {GLib.markup_escape_text(g_txt)}</span>"
                     )
                 if st.get("cam_last_error"):
                     xr_status_lbl.set_markup(
@@ -10680,11 +10821,11 @@ def _run_topbar_pulldown(kind: str) -> int:
             badge_lbl = Gtk.Label()
             def _update_mic_badge(m_muted: bool, f_on: bool):
                 if m_muted:
-                    badge_lbl.set_markup("<span foreground='#FB7185' size='small'><b>MIC MUTED</b></span>")
+                    badge_lbl.set_markup("<span foreground='#e06c75' size='small'><b>MIC MUTED</b></span>")
                 elif not f_on:
-                    badge_lbl.set_markup("<span foreground='#FBBF24' size='small'><b>AITHER DND</b></span>")
+                    badge_lbl.set_markup("<span foreground='#e5a83c' size='small'><b>AITHER DND</b></span>")
                 else:
-                    badge_lbl.set_markup("<span foreground='#00E5FF' size='small'><b>LIVE</b></span>")
+                    badge_lbl.set_markup("<span foreground='#6ea8fe' size='small'><b>LIVE</b></span>")
             _update_mic_badge(mic_muted, fairy_on)
 
             hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
@@ -10857,13 +10998,13 @@ def _run_topbar_pulldown(kind: str) -> int:
             vcfg = _read_vision_config()
             cur_lvl = _vision_level_of(vcfg)
             lvl_labels = {
-                "off": ("OFF (PRIVACY)", "#FB7185"),
-                "ondemand": ("ON-DEMAND", "#94A3B8"),
-                "screen": ("SCREEN ONLY", "#38BDF8"),
-                "camera": ("CAMERA ONLY", "#FBBF24"),
-                "full": ("CAM + SCREEN", "#00E5FF"),
+                "off": ("OFF (PRIVACY)", "#e06c75"),
+                "ondemand": ("ON-DEMAND", "#9096a2"),
+                "screen": ("SCREEN ONLY", "#6ea8fe"),
+                "camera": ("CAMERA ONLY", "#e5a83c"),
+                "full": ("CAM + SCREEN", "#6ea8fe"),
             }
-            blbl, bcol = lvl_labels.get(cur_lvl, ("ACTIVE", "#00E5FF"))
+            blbl, bcol = lvl_labels.get(cur_lvl, ("ACTIVE", "#6ea8fe"))
             vbadge = Gtk.Label()
             vbadge.set_markup(f"<span foreground='{bcol}' size='small'><b>{blbl}</b></span>")
 
@@ -10909,7 +11050,7 @@ def _run_topbar_pulldown(kind: str) -> int:
 
             def _refresh_vision_ui(new_cfg: Dict[str, Any]):
                 nl = _vision_level_of(new_cfg)
-                lbl_s, col_s = lvl_labels.get(nl, ("ACTIVE", "#00E5FF"))
+                lbl_s, col_s = lvl_labels.get(nl, ("ACTIVE", "#6ea8fe"))
                 vbadge.set_markup(f"<span foreground='{col_s}' size='small'><b>{lbl_s}</b></span>")
                 for pk, pb in preset_btns.items():
                     if pk == nl:
@@ -11141,10 +11282,10 @@ def _run_topbar_pulldown(kind: str) -> int:
                 tb.add_css_class("primary-pill" if is_act else "user-action-btn")
                 def _apply_t(_b, _tid=tid):
                     if _tid == "aitherium-dark-glass":
+                        _hyprctl("keyword", "general:col.active_border", "rgba(ffffff38)")
+                        _hyprctl("keyword", "general:col.inactive_border", "rgba(ffffff12)")
                         cmd_s = (
                             "printf 'aitherium-dark-glass\\n' > ~/.config/awnix/theme/current; "
-                            "hyprctl keyword general:col.active_border 'rgba(ffffff38)' >/dev/null 2>&1; "
-                            "hyprctl keyword general:col.inactive_border 'rgba(ffffff12)' >/dev/null 2>&1; "
                             "pkill -SIGUSR2 waybar 2>/dev/null || true"
                         )
                     else:
@@ -11318,7 +11459,7 @@ def _run_workspace_menu_popup() -> int:
         ws_tenant = "" if ws_standalone else str(active_ws.get("tenant_id") or "tnt_aitherium")
         ws_url = "" if ws_standalone else str(active_ws.get("portal_url") or DEFAULT_PLATFORM_WORKSPACE["portal_url"]).strip()
         ws_issuer = "" if ws_standalone else str(active_ws.get("oidc_issuer") or DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"]).strip()
-        ws_accent = str(active_ws.get("accent") or "#00E5FF")
+        ws_accent = str(active_ws.get("accent") or "#6ea8fe")
         workspaces = list_available_workspaces()
 
         d_cfg = _read_json_dict(DESKTOP_JSON)

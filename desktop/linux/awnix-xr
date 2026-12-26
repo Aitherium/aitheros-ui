@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import http.server
+import ipaddress
 import json
 import os
 import secrets
@@ -50,6 +51,87 @@ from awnix_xr_gestures import (
     save_xr_config,
 )
 from awnix_xr_input import HyprBridge, InputInjector, WaylandVirtualPointer, hypr_env, runtime_dir
+
+WIN_CLASS_HINTS = ("awnix-xr", "awxr", "aitheros xr")
+WIN_TITLE_HINTS = ("aitheros xr", "spatial computer-use glass hud")
+WIN_CONTROLS_PATHS = (
+    "/api/win/close",
+    "/api/win/minimize",
+    "/api/win/fullscreen",
+    "/api/win/drag_start",
+    "/api/win/drag_move",
+)
+
+_wc_self_dir = str(Path(__file__).resolve().parent)
+if _wc_self_dir in sys.path:
+    sys.path.remove(_wc_self_dir)
+sys.path.insert(0, _wc_self_dir)
+_wc_local_bin = Path.home() / ".local" / "bin"
+if _wc_local_bin.is_dir() and str(_wc_local_bin) not in sys.path:
+    sys.path.append(str(_wc_local_bin))
+try:
+    import awnix_win_controls as _wc  # type: ignore
+except Exception:
+    _wc = None
+
+_FALLBACK_WIN_CSS = (
+    ".win-controls{display:flex;align-items:center;gap:2px;margin-left:4px;padding-left:8px;"
+    "border-left:1px solid rgba(255,255,255,.08);flex-shrink:0}"
+    ".win-btn{width:28px;height:26px;display:inline-flex;align-items:center;justify-content:center;"
+    "background:transparent;color:#9096a2;border:none;border-radius:5px;font-size:12px;cursor:pointer;padding:0}"
+    ".win-btn:hover{background:#1f2228;color:#e6e8ec}"
+    ".win-btn.win-close:hover{background:#c94a53;color:#fff}"
+)
+_FALLBACK_WIN_HTML = (
+    '<div class="win-controls" aria-label="Window controls">'
+    '<button class="win-btn" id="btn-win-min" type="button" title="Minimize">─</button>'
+    '<button class="win-btn" id="btn-win-max" type="button" title="Maximize / Restore">□</button>'
+    '<button class="win-btn win-close" id="btn-win-close" type="button" title="Close (Ctrl+W)">✕</button>'
+    "</div>"
+)
+_FALLBACK_MODAL_HTML = (
+    '<div id="awnix-modal" role="dialog" aria-modal="true" style="display:none;position:fixed;inset:0;'
+    'align-items:center;justify-content:center;background:rgba(0,0,0,.56);z-index:300">'
+    '<div style="width:min(400px,92vw);background:#16181c;border:1px solid rgba(255,255,255,.16);border-radius:8px;padding:16px">'
+    '<div id="awnix-modal-title" style="font-size:14px;font-weight:600;color:#e6e8ec"></div>'
+    '<div id="awnix-modal-msg" style="font-size:12.5px;color:#9096a2;display:none"></div>'
+    '<input id="awnix-modal-input" type="text" style="display:none;width:100%;margin-top:8px" />'
+    '<div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px">'
+    '<button id="awnix-modal-cancel" type="button">Cancel</button>'
+    '<button id="awnix-modal-ok" type="button">Confirm</button></div></div></div>'
+)
+
+
+def _win_send_bytes(handler: Any, code: int, body: bytes, ctype: str) -> bool:
+    if _wc is not None and hasattr(_wc, "send_bytes_safe"):
+        return bool(_wc.send_bytes_safe(handler, code, body, ctype))
+    try:
+        handler.send_response(code)
+        handler.send_header("Content-Type", ctype)
+        handler.send_header("Content-Length", str(len(body)))
+        handler.send_header("Cache-Control", "no-store")
+        handler.end_headers()
+        handler.wfile.write(body)
+        return True
+    except (BrokenPipeError, ConnectionResetError):
+        return False
+
+
+def _win_handle(path: str) -> Tuple[int, Dict[str, Any]]:
+    if _wc is not None and hasattr(_wc, "handle_win_control"):
+        return _wc.handle_win_control(path, class_hints=WIN_CLASS_HINTS, title_hints=WIN_TITLE_HINTS)
+    return 503, {"ok": False, "error": "awnix_win_controls unavailable"}
+
+
+def _inject_win_controls(html_doc: str) -> str:
+    css = getattr(_wc, "WIN_CONTROLS_CSS", _FALLBACK_WIN_CSS) if _wc is not None else _FALLBACK_WIN_CSS
+    controls = getattr(_wc, "WIN_CONTROLS_HTML", _FALLBACK_WIN_HTML) if _wc is not None else _FALLBACK_WIN_HTML
+    modal = getattr(_wc, "MODAL_HTML", _FALLBACK_MODAL_HTML) if _wc is not None else _FALLBACK_MODAL_HTML
+    js = getattr(_wc, "WIN_CONTROLS_JS", "") if _wc is not None else ""
+    out = html_doc.replace("</style>", f"{css}\n</style>", 1)
+    out = out.replace("<!--AWNIX_WIN_CONTROLS-->", controls, 1)
+    tail = f"{modal}\n" + (f"<script>{js}</script>\n" if js else "")
+    return out.replace("</body>", f"{tail}</body>", 1)
 
 PORT = int(os.environ.get("AWNIX_XR_PORT", "9455"))
 XR_TOKEN_FILE = CFG_DIR / "xr-token"
@@ -302,18 +384,18 @@ class XrDisplayManager:
                 "keyword decoration:shadow:enabled false",
                 "keyword general:gaps_in 6",
                 "keyword general:gaps_out 10",
-                "keyword general:col.active_border rgba(00e5ffee)",
-                "keyword general:col.inactive_border rgba(1e293baa)",
-                "keyword misc:background_color 0x000000",
+                "keyword general:col.active_border rgba(6ea8feee)",
+                "keyword general:col.inactive_border rgba(272b33aa)",
+                "keyword misc:background_color 0x111214",
             ])
             # Notify aither-desktop DarkGlass IPC (:47936) if running
             try:
                 body = json.dumps({
-                    "bg_deep": "#000000",
-                    "bg_base": "#000000",
-                    "bg_surface": "#05070b",
-                    "bg_elevated": "#0c121e",
-                    "accent": "#00e5ff",
+                    "bg_deep": "#111214",
+                    "bg_base": "#111214",
+                    "bg_surface": "#16181c",
+                    "bg_elevated": "#1f2228",
+                    "accent": "#6ea8fe",
                     "opacity": 0.96,
                 }).encode("utf-8")
                 req = urllib.request.Request("http://127.0.0.1:47936/theme", data=body, headers={"Content-Type": "application/json"}, method="POST")
@@ -472,46 +554,46 @@ XR_HUD_HTML = """<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"/>
 <title>◈ AitherOS XR — Spatial Computer-Use Glass HUD</title>
 <style>
-  /* Optical-See-Through Micro-OLED Theme: pure #000000 renders physically transparent on XREAL prisms */
-  :root{--bg:#000000;--glass:rgba(6,10,18,0.88);--card:rgba(10,16,28,0.92);--bd:rgba(0,229,255,0.34);--bd2:rgba(148,163,184,0.22);--fg:#F8FAFC;--muted:#94A3B8;--cyan:#00E5FF;--violet:#A78BFA;--green:#34D399;--amber:#FBBF24;--rose:#FB7185}
+  /* Optical-See-Through Micro-OLED Theme: pure #000000 renders physically transparent on XREAL prisms, paired with calm-obsidian surfaces */
+  :root{--bg:#000000;--bg-deep:#111214;--surface:#16181c;--surface-2:#1f2228;--surface-3:#272b33;--glass:rgba(22,24,28,0.92);--card:#16181c;--line:rgba(255,255,255,0.08);--line-strong:rgba(255,255,255,0.16);--bd:rgba(255,255,255,0.16);--bd2:rgba(255,255,255,0.08);--fg:#e6e8ec;--text:#e6e8ec;--muted:#9096a2;--subtle:#656c78;--accent:#6ea8fe;--accent-soft:rgba(110,168,254,0.14);--cyan:#6ea8fe;--violet:#9096a2;--green:#5cb874;--amber:#e5a83c;--rose:#e06c75}
   *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
   html,body{height:100%;background:var(--bg);color:var(--fg);font-family:Inter,system-ui,-apple-system,sans-serif;overflow:hidden;touch-action:none}
   body{display:flex;flex-direction:column}
-  header{display:flex;align-items:center;gap:8px;padding:10px 14px;background:var(--glass);border-bottom:1px solid var(--bd);flex-wrap:wrap}
-  .brand{font-weight:800;font-size:14px;letter-spacing:.6px;color:var(--cyan)}
-  .pill{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:11px;padding:4px 9px;border-radius:999px;border:1px solid var(--bd2);background:rgba(0,0,0,0.65);color:var(--muted)}
-  .pill.ok{border-color:rgba(52,211,153,0.55);color:var(--green)}
-  .pill.cyan{border-color:var(--bd);color:var(--cyan)}
-  .tab{background:rgba(10,16,28,0.75);border:1px solid var(--bd2);color:var(--fg);border-radius:10px;padding:7px 13px;font-size:12.5px;font-weight:700;cursor:pointer}
-  .tab.active,.tab:hover{border-color:var(--cyan);background:rgba(0,229,255,0.16);color:var(--cyan)}
+  header{display:flex;align-items:center;gap:8px;padding:10px 14px;background:var(--glass);border-bottom:1px solid var(--line);flex-wrap:wrap}
+  .brand{font-weight:800;font-size:14px;letter-spacing:.6px;color:var(--accent)}
+  .pill{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:11px;padding:4px 9px;border-radius:999px;border:1px solid var(--line);background:var(--surface-2);color:var(--muted)}
+  .pill.ok{border-color:rgba(92,184,116,0.45);color:var(--green)}
+  .pill.cyan{border-color:var(--line-strong);color:var(--accent)}
+  .tab{background:var(--surface);border:1px solid var(--line);color:var(--fg);border-radius:10px;padding:7px 13px;font-size:12.5px;font-weight:700;cursor:pointer}
+  .tab.active,.tab:hover{border-color:var(--accent);background:var(--accent-soft);color:var(--accent)}
   .spacer{flex:1}
   main{flex:1;display:flex;overflow:hidden;position:relative;padding:12px;gap:12px}
   .panel{display:none;flex:1;flex-direction:column;gap:10px;min-height:0;min-width:0}
   .panel.active{display:flex}
-  .pad-area{flex:1;background:radial-gradient(circle at 50% 45%, rgba(0,229,255,0.09), rgba(0,0,0,0.92) 72%);border:1.5px solid var(--bd);border-radius:18px;position:relative;display:flex;align-items:center;justify-content:center;user-select:none;overflow:hidden}
+  .pad-area{flex:1;background:var(--surface);border:1px solid var(--line-strong);border-radius:18px;position:relative;display:flex;align-items:center;justify-content:center;user-select:none;overflow:hidden}
   .pad-hint{pointer-events:none;text-align:center;color:var(--muted);font-size:13px;line-height:1.7;padding:18px}
-  .pad-hint b{color:var(--cyan)}
+  .pad-hint b{color:var(--accent)}
   .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-  .btn{background:var(--card);border:1px solid var(--bd2);color:var(--fg);border-radius:10px;padding:9px 14px;font-size:12.5px;font-weight:700;cursor:pointer;display:inline-flex;align-items:center;gap:6px}
-  .btn:hover,.btn:active{border-color:var(--cyan);background:rgba(0,229,255,0.18);color:#fff}
-  .btn.primary{border-color:var(--cyan);background:rgba(0,229,255,0.18);color:var(--cyan)}
-  .btn.violet{border-color:rgba(167,139,250,0.55);color:var(--violet)}
-  .btn.rose{border-color:rgba(251,113,133,0.55);color:var(--rose)}
-  .btn.green{border-color:rgba(52,211,153,0.55);color:var(--green)}
+  .btn{background:var(--card);border:1px solid var(--line);color:var(--fg);border-radius:10px;padding:9px 14px;font-size:12.5px;font-weight:700;cursor:pointer;display:inline-flex;align-items:center;gap:6px}
+  .btn:hover,.btn:active{border-color:var(--accent);background:var(--accent-soft);color:var(--fg)}
+  .btn.primary{border-color:var(--accent);background:var(--accent-soft);color:var(--accent)}
+  .btn.violet{border-color:var(--line-strong);color:var(--muted)}
+  .btn.rose{border-color:rgba(224,108,117,0.45);color:var(--rose)}
+  .btn.green{border-color:rgba(92,184,116,0.45);color:var(--green)}
   canvas.ink{width:100%;height:100%;display:block;cursor:crosshair}
   .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px;overflow-y:auto;padding-bottom:8px}
-  .card{background:var(--card);border:1px solid var(--bd2);border-radius:14px;padding:12px 14px;display:flex;flex-direction:column;gap:6px;cursor:pointer}
-  .card:hover{border-color:var(--cyan);box-shadow:0 0 18px rgba(0,229,255,0.14)}
-  .card-title{font-weight:800;font-size:13.5px;color:#fff}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px 14px;display:flex;flex-direction:column;gap:6px;cursor:pointer}
+  .card:hover{border-color:var(--accent);background:var(--surface-2)}
+  .card-title{font-weight:800;font-size:13.5px;color:var(--fg)}
   .card-desc{font-size:11.5px;color:var(--muted);line-height:1.4}
   .dpad{display:grid;grid-template-columns:repeat(3,84px);grid-template-rows:repeat(3,72px);gap:10px;justify-content:center;align-content:center;margin:8px 0}
-  .dpad button{font-size:26px;font-weight:800;border-radius:14px;background:var(--card);border:1.5px solid var(--bd);color:var(--cyan);cursor:pointer}
-  .dpad button:active{background:rgba(0,229,255,0.28)}
-  .desk-wrap{flex:1;display:flex;align-items:center;justify-content:center;border:1.5px solid var(--bd);border-radius:16px;overflow:hidden;background:#000}
+  .dpad button{font-size:26px;font-weight:800;border-radius:14px;background:var(--card);border:1px solid var(--line-strong);color:var(--accent);cursor:pointer}
+  .dpad button:active{background:var(--accent-soft)}
+  .desk-wrap{flex:1;display:flex;align-items:center;justify-content:center;border:1px solid var(--line-strong);border-radius:16px;overflow:hidden;background:var(--bg-deep)}
   #desk-img{max-width:100%;max-height:100%;object-fit:contain;cursor:crosshair}
-  footer{display:flex;gap:8px;padding:10px 14px;background:var(--glass);border-top:1px solid var(--bd);align-items:center;flex-wrap:wrap}
-  input[type=text]{flex:1;min-width:180px;background:#000;border:1px solid var(--bd);border-radius:10px;padding:9px 12px;color:#fff;font-size:13px;outline:none}
-  .seq-pill{font-family:"JetBrains Mono",monospace;font-size:18px;letter-spacing:4px;color:var(--cyan);min-height:28px}
+  footer{display:flex;gap:8px;padding:10px 14px;background:var(--glass);border-top:1px solid var(--line);align-items:center;flex-wrap:wrap}
+  input[type=text]{flex:1;min-width:180px;background:var(--surface-2);border:1px solid var(--line-strong);border-radius:10px;padding:9px 12px;color:var(--fg);font-size:13px;outline:none}
+  .seq-pill{font-family:"JetBrains Mono",monospace;font-size:18px;letter-spacing:4px;color:var(--accent);min-height:28px}
 </style>
 </head>
 <body>
@@ -529,6 +611,7 @@ XR_HUD_HTML = """<!doctype html>
   <button class="btn primary" onclick="g('voice.dictate')">🎙 Dictate</button>
   <button class="btn violet" onclick="g('radial.open')">✦ Radial</button>
   <button class="btn green" onclick="toggleGlassMode()" id="glass-btn">🥽 OLED Glass</button>
+  <!--AWNIX_WIN_CONTROLS-->
 </header>
 
 <main>
@@ -653,8 +736,8 @@ XR_HUD_HTML = """<!doctype html>
     <div class="row">
       <label class="pill cyan" for="a11y-dwell-range">Dwell Click: <b id="a11y-dwell-val">750</b> ms</label>
       <input id="a11y-dwell-range" type="range" min="300" max="1500" step="50" value="750" oninput="document.getElementById('a11y-dwell-val').textContent=this.value" onchange="a11yPatch({dwell_ms:Number(this.value)})"/>
-      <div style="flex:1;min-width:140px;height:12px;background:#08101c;border:1px solid var(--bd);border-radius:999px;overflow:hidden">
-        <div id="a11y-dwell-bar" style="height:100%;width:0%;background:linear-gradient(90deg,var(--cyan),var(--green));transition:width 80ms linear"></div>
+      <div style="flex:1;min-width:140px;height:12px;background:var(--surface-2);border:1px solid var(--line-strong);border-radius:999px;overflow:hidden">
+        <div id="a11y-dwell-bar" style="height:100%;width:0%;background:var(--accent);transition:width 80ms linear"></div>
       </div>
       <span class="pill">Safety: &lt;220ms blinks ignored · Close eyes 1.1s / 3× blink / brow-hold = Pause</span>
     </div>
@@ -838,11 +921,11 @@ rCanvas.addEventListener('pointermove', e => {
   const r = rCanvas.getBoundingClientRect();
   const p = [e.clientX-r.left, e.clientY-r.top];
   rPts.push(p);
-  rCtx.strokeStyle = '#00E5FF';
+  rCtx.strokeStyle = '#6ea8fe';
   rCtx.lineWidth = 4;
   rCtx.lineCap = 'round';
-  rCtx.shadowColor = '#00E5FF';
-  rCtx.shadowBlur = 12;
+  rCtx.shadowColor = 'transparent';
+  rCtx.shadowBlur = 0;
   rCtx.beginPath();
   const prev = rPts[rPts.length-2];
   rCtx.moveTo(prev[0], prev[1]);
@@ -988,19 +1071,44 @@ def create_xr_handler(
         def log_message(self, fmt: str, *args: Any) -> None:
             return
 
+        _TAILNET_CGNAT = ipaddress.ip_network("100.64.0.0/10")
+        _ALLOWED_EXACT_ORIGINS = frozenset({
+            "https://aitherium.com",
+            "https://app.aitherium.com",
+            "https://uprize.aitherium.com",
+            "https://aitherium.github.io",
+        })
+
+        def _is_trusted_origin(self, origin: str) -> bool:
+            o = str(origin or "").strip()
+            if not o:
+                return False
+            if o in self._ALLOWED_EXACT_ORIGINS:
+                return True
+            try:
+                parsed = urllib.parse.urlparse(o)
+            except ValueError:
+                return False
+            if parsed.scheme not in ("http", "https"):
+                return False
+            if parsed.username is not None or parsed.password is not None:
+                return False
+            if parsed.params or parsed.query or parsed.fragment or parsed.path not in ("", "/"):
+                return False
+            host = (parsed.hostname or "").strip().lower()
+            if not host:
+                return False
+            if host == "localhost":
+                return True
+            try:
+                addr = ipaddress.ip_address(host)
+            except ValueError:
+                return False
+            return addr.is_loopback or (addr in self._TAILNET_CGNAT)
+
         def _cors_origin(self) -> str:
             origin = str(self.headers.get("Origin") or "").strip()
-            if not origin:
-                return ""
-            allowed_exact = (
-                "https://aitherium.com",
-                "https://app.aitherium.com",
-                "https://uprize.aitherium.com",
-                "https://aitherium.github.io",
-            )
-            if origin in allowed_exact or origin.startswith(("http://127.0.0.1:", "http://localhost:", "http://100.64.")):
-                return origin
-            return ""
+            return origin if self._is_trusted_origin(origin) else ""
 
         def _send_cors(self) -> None:
             orig = self._cors_origin()
@@ -1022,23 +1130,33 @@ def create_xr_handler(
 
         def _send_json(self, data: Dict[str, Any], code: int = 200) -> None:
             raw = json.dumps(data).encode("utf-8")
-            self.send_response(code)
-            self._send_cors()
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
+            try:
+                self.send_response(code)
+                self._send_cors()
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError):
+                return
 
         def _read_body(self) -> Dict[str, Any]:
-            clen = max(0, min(1_048_576, int(self.headers.get("Content-Length") or "0")))
+            raw_cl = (self.headers.get("Content-Length") or "0").strip()
+            try:
+                clen = int(raw_cl)
+            except ValueError as exc:
+                raise ValueError("invalid content-length") from exc
+            if clen < 0:
+                raise ValueError("invalid content-length")
+            if clen > 1_048_576:
+                raise ValueError("request body too large")
             if clen == 0:
                 return {}
             raw = self.rfile.read(clen)
-            try:
-                val = json.loads(raw.decode("utf-8", errors="replace"))
-                return val if isinstance(val, dict) else {}
-            except Exception:
-                return {}
+            val = json.loads(raw.decode("utf-8"))
+            if not isinstance(val, dict):
+                raise ValueError("JSON body must be an object")
+            return val
 
         def _proxy_remote(self, sub_path: str, query: str) -> None:
             url = f"http://127.0.0.1:9449/{sub_path}" + (f"?{query}" if query else "")
@@ -1055,25 +1173,33 @@ def create_xr_handler(
                             break
                         self.wfile.write(chunk)
                         self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                return
             except Exception as exc:
                 self._send_json({"ok": False, "error": f"awnix-remote proxy unavailable: {exc}"}, 503)
 
         def do_OPTIONS(self) -> None:
-            self.send_response(204)
-            self._send_cors()
-            self.end_headers()
+            origin = str(self.headers.get("Origin") or "").strip()
+            try:
+                if origin and not self._is_trusted_origin(origin):
+                    self.send_response(403)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(204)
+                self._send_cors()
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            except (BrokenPipeError, ConnectionResetError):
+                return
 
         def do_GET(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             qs = urllib.parse.parse_qs(parsed.query)
 
             if parsed.path in ("/", "/xr", "/hud"):
-                raw = XR_HUD_HTML.encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
+                raw = _inject_win_controls(XR_HUD_HTML).encode("utf-8")
+                _win_send_bytes(self, 200, raw, "text/html; charset=utf-8")
                 return
 
             if parsed.path == "/health":
@@ -1138,14 +1264,37 @@ def create_xr_handler(
 
             self._send_json({"ok": False, "error": "not found"}, 404)
 
+        def _is_trusted_post_origin(self) -> bool:
+            sec_fetch = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_fetch == "cross-site":
+                return False
+            origin = str(self.headers.get("Origin") or "").strip()
+            if not origin:
+                return True
+            return self._is_trusted_origin(origin)
+
         def do_POST(self) -> None:
+            if not self._is_trusted_post_origin():
+                self._send_json({"ok": False, "error": "Forbidden origin"}, 403)
+                return
             parsed = urllib.parse.urlparse(self.path)
             qs = urllib.parse.parse_qs(parsed.query)
             if not self._is_authorized(qs):
                 self._send_json({"ok": False, "error": "unauthorized: missing or invalid X-Aither-XR-Token"}, 401)
                 return
 
-            body = self._read_body()
+            try:
+                body = self._read_body()
+            except (ValueError, UnicodeDecodeError) as exc:
+                self._send_json({"ok": False, "error": str(exc)}, 400)
+                return
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
+            if parsed.path in WIN_CONTROLS_PATHS:
+                code, res = _win_handle(parsed.path)
+                self._send_json(res, code)
+                return
+
             if parsed.path == "/api/xr/gesture":
                 self._send_json(bus.dispatch(body))
                 return

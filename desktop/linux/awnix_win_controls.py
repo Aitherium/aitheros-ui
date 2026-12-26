@@ -25,10 +25,15 @@ WIN_CONTROLS_PATHS: Tuple[str, ...] = (
 def _load_awnix_wm() -> Any:
     """Import ``awnix_wm`` from sibling directory or ``~/.local/bin`` without raising."""
     here = Path(__file__).resolve().parent
-    for cand in (here, Path.home() / ".local" / "bin"):
-        s = str(cand)
-        if cand.is_dir() and s not in sys.path:
-            sys.path.insert(0, s)
+    here_s = str(here)
+    if here.is_dir():
+        while here_s in sys.path:
+            sys.path.remove(here_s)
+        sys.path.insert(0, here_s)
+    local_bin = Path.home() / ".local" / "bin"
+    local_s = str(local_bin)
+    if local_bin.is_dir() and local_s not in sys.path:
+        sys.path.append(local_s)
     try:
         import awnix_wm as _wm  # type: ignore
 

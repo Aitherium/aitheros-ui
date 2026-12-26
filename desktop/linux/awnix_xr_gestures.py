@@ -33,10 +33,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
-for _wm_dir in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
-    _wm_s = str(_wm_dir)
-    if _wm_dir.is_dir() and _wm_s not in sys.path:
-        sys.path.insert(0, _wm_s)
+_wm_self_dir = str(Path(__file__).resolve().parent)
+if _wm_self_dir in sys.path:
+    sys.path.remove(_wm_self_dir)
+sys.path.insert(0, _wm_self_dir)
+_wm_local_bin = Path.home() / ".local" / "bin"
+if _wm_local_bin.is_dir() and str(_wm_local_bin) not in sys.path:
+    sys.path.append(str(_wm_local_bin))
 
 from awnix_xr_accessibility import (
     ACCESSIBILITY_PRESETS,
@@ -426,7 +429,7 @@ class AirStratagemEngine:
         return {
             "version": 1,
             "banks": [
-                {"id": "command", "label": "COMMAND", "color": "#00E5FF"},
+                {"id": "command", "label": "COMMAND", "color": "#6EA8FE"},
                 {"id": "spirits", "label": "SPIRITS", "color": "#FACC15"},
                 {"id": "tactical", "label": "TACTICAL", "color": "#C084FC"},
                 {"id": "capture", "label": "CAPTURE", "color": "#FB7185"},

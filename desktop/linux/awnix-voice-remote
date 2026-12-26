@@ -64,9 +64,13 @@ WIN_CONTROLS_PATHS = (
     "/api/win/drag_move",
 )
 
-for _d in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
-    if _d.is_dir() and str(_d) not in sys.path:
-        sys.path.insert(0, str(_d))
+_wc_self_dir = str(Path(__file__).resolve().parent)
+if _wc_self_dir in sys.path:
+    sys.path.remove(_wc_self_dir)
+sys.path.insert(0, _wc_self_dir)
+_wc_local_bin = Path.home() / ".local" / "bin"
+if _wc_local_bin.is_dir() and str(_wc_local_bin) not in sys.path:
+    sys.path.append(str(_wc_local_bin))
 try:
     import awnix_win_controls as _wc  # type: ignore
 except Exception:
@@ -828,37 +832,37 @@ MOBILE_HTML = r"""<!doctype html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
-<meta name="theme-color" content="#0b1020" />
+<meta name="theme-color" content="#111214" />
 <title>Aither Mesh Voice Remote</title>
 <style>
-  :root { --bg:#0b1020; --card:#131a30; --accent:#63a4ff; --good:#38d39f; --warn:#f6b93b; --danger:#ff5c7c; --fg:#e8eefc; --muted:#8fa0c9; }
+  :root { --bg:#111214; --surface:#16181c; --surface-2:#1f2228; --surface-3:#272b33; --card:#16181c; --line:rgba(255,255,255,0.08); --line-strong:rgba(255,255,255,0.16); --accent:#6ea8fe; --accent-soft:rgba(110,168,254,0.14); --good:#5cb874; --ok:#5cb874; --warn:#e5a83c; --danger:#e06c75; --fg:#e6e8ec; --text:#e6e8ec; --muted:#9096a2; --subtle:#656c78; }
   * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
   body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--fg); min-height:100dvh; display:flex; flex-direction:column; padding:14px; gap:12px; }
   header { display:flex; justify-content:space-between; align-items:center; gap:8px; }
   h1 { font-size:17px; margin:0; letter-spacing:0.3px; }
-  .pill { font-size:12px; padding:4px 10px; border-radius:999px; background:var(--card); color:var(--muted); border:1px solid #222d4f; text-decoration:none; }
+  .pill { font-size:12px; padding:4px 10px; border-radius:999px; background:var(--card); color:var(--muted); border:1px solid var(--line); text-decoration:none; }
   .peers { display:flex; gap:6px; overflow-x:auto; padding-bottom:2px; }
-  .peer { flex:0 0 auto; background:var(--card); color:var(--fg); border:1px solid #25335c; border-radius:999px; padding:7px 12px; font-size:12px; font-weight:600; cursor:pointer; display:flex; align-items:center; gap:6px; }
-  .peer.active { border-color:var(--accent); background:#19284d; }
-  .dot { width:8px; height:8px; border-radius:50%; background:#556; display:inline-block; }
-  .dot.on { background:var(--good); box-shadow:0 0 6px var(--good); }
+  .peer { flex:0 0 auto; background:var(--card); color:var(--fg); border:1px solid var(--line); border-radius:999px; padding:7px 12px; font-size:12px; font-weight:600; cursor:pointer; display:flex; align-items:center; gap:6px; }
+  .peer.active { border-color:var(--accent); background:var(--accent-soft); }
+  .dot { width:8px; height:8px; border-radius:50%; background:var(--subtle); display:inline-block; }
+  .dot.on { background:var(--good); }
   .stats { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
-  .stat { background:var(--card); border:1px solid #1e2847; border-radius:12px; padding:9px 11px; }
+  .stat { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:9px 11px; }
   .stat label { display:block; font-size:10px; color:var(--muted); text-transform:uppercase; }
   .stat strong { font-size:14px; color:var(--fg); }
   .orb-wrap { display:flex; flex-direction:column; align-items:center; justify-content:center; padding:10px 0; gap:8px; }
-  #orb { width:160px; height:160px; border-radius:50%; border:3px solid var(--accent); background:radial-gradient(circle at 35% 30%, #24386e, #0f162b); color:var(--fg); font-size:17px; font-weight:700; cursor:pointer; box-shadow:0 0 40px rgba(99,164,255,0.28); transition:transform 0.12s, border-color 0.15s; user-select:none; white-space:pre-line; }
-  #orb.rec { border-color:var(--danger); box-shadow:0 0 55px rgba(255,92,124,0.55); transform:scale(1.06); }
-  #orb.busy { border-color:var(--warn); box-shadow:0 0 45px rgba(246,185,59,0.45); }
+  #orb { width:160px; height:160px; border-radius:50%; border:2px solid var(--accent); background:var(--surface-2); color:var(--fg); font-size:17px; font-weight:700; cursor:pointer; transition:transform 0.12s, border-color 0.15s, background-color 0.15s; user-select:none; white-space:pre-line; }
+  #orb.rec { border-color:var(--danger); background:rgba(224,108,117,0.14); transform:scale(1.04); }
+  #orb.busy { border-color:var(--warn); background:rgba(229,168,60,0.14); }
   .hint { font-size:12px; color:var(--muted); text-align:center; }
   .row { display:flex; gap:8px; flex-wrap:wrap; }
-  button.chip { flex:1 1 45%; background:var(--card); color:var(--fg); border:1px solid #25335c; border-radius:10px; padding:10px 8px; font-size:13px; font-weight:600; cursor:pointer; }
+  button.chip { flex:1 1 45%; background:var(--card); color:var(--fg); border:1px solid var(--line); border-radius:10px; padding:10px 8px; font-size:13px; font-weight:600; cursor:pointer; }
   button.chip.active { border-color:var(--good); color:var(--good); }
-  .chat { background:var(--card); border:1px solid #1e2847; border-radius:12px; padding:12px; min-height:80px; font-size:14px; line-height:1.45; white-space:pre-wrap; }
+  .chat { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px; min-height:80px; font-size:14px; line-height:1.45; white-space:pre-wrap; }
   .chat .heard { color:var(--muted); font-size:12px; margin-bottom:6px; }
   form.typebar { display:flex; gap:8px; }
-  form.typebar input { flex:1; background:var(--card); color:var(--fg); border:1px solid #25335c; border-radius:10px; padding:11px; font-size:15px; }
-  form.typebar button { background:var(--accent); color:#071024; border:none; border-radius:10px; padding:0 16px; font-weight:700; font-size:14px; }
+  form.typebar input { flex:1; background:var(--card); color:var(--fg); border:1px solid var(--line); border-radius:10px; padding:11px; font-size:15px; }
+  form.typebar button { background:var(--accent); color:#111214; border:none; border-radius:10px; padding:0 16px; font-weight:700; font-size:14px; }
   .toggle-row { display:flex; align-items:center; justify-content:space-between; font-size:12px; color:var(--muted); padding:0 4px; }
 </style>
 </head>
@@ -1110,18 +1114,19 @@ WATCH_HTML = r"""<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
-<meta name="theme-color" content="#000000" />
+<meta name="theme-color" content="#111214" />
 <title>Aither Watch</title>
 <style>
+  :root { --bg:#111214; --surface:#16181c; --surface-2:#1f2228; --line:rgba(255,255,255,0.08); --line-strong:rgba(255,255,255,0.16); --text:#e6e8ec; --muted:#9096a2; --accent:#6ea8fe; --warn:#e5a83c; --danger:#e06c75; }
   * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
-  body { margin:0; background:#000; color:#fff; font-family:-apple-system,Roboto,sans-serif; min-height:100dvh; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:12px; gap:8px; text-align:center; }
-  #targetBtn { background:#151d33; color:#8ec2ff; border:1px solid #2b3f73; border-radius:999px; padding:4px 12px; font-size:11px; font-weight:700; }
-  #worb { width:112px; height:112px; border-radius:50%; border:3px solid #63a4ff; background:#0e1b38; color:#fff; font-size:15px; font-weight:800; }
-  #worb.rec { border-color:#ff5c7c; background:#3a0d1d; }
-  #worb.busy { border-color:#f6b93b; }
+  body { margin:0; background:var(--bg); color:var(--text); font-family:-apple-system,Roboto,sans-serif; min-height:100dvh; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:12px; gap:8px; text-align:center; }
+  #targetBtn { background:var(--surface); color:var(--accent); border:1px solid var(--line-strong); border-radius:999px; padding:4px 12px; font-size:11px; font-weight:700; }
+  #worb { width:112px; height:112px; border-radius:50%; border:2px solid var(--accent); background:var(--surface-2); color:var(--text); font-size:15px; font-weight:800; }
+  #worb.rec { border-color:var(--danger); background:rgba(224,108,117,0.14); }
+  #worb.busy { border-color:var(--warn); background:rgba(229,168,60,0.14); }
   .wrow { display:flex; gap:6px; justify-content:center; }
-  .wchip { background:#141a2b; color:#dce6ff; border:1px solid #27355c; border-radius:999px; padding:6px 10px; font-size:11px; font-weight:700; }
-  #wout { font-size:11px; color:#b8c7ea; max-width:92vw; line-height:1.3; }
+  .wchip { background:var(--surface); color:var(--text); border:1px solid var(--line); border-radius:999px; padding:6px 10px; font-size:11px; font-weight:700; }
+  #wout { font-size:11px; color:var(--muted); max-width:92vw; line-height:1.3; }
 </style>
 </head>
 <body>
@@ -1383,6 +1388,31 @@ def make_handler(
             host = (self.client_address[0] if self.client_address else "") or ""
             return host in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
 
+        def _is_trusted_post_origin(self) -> bool:
+            sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_fetch == "cross-site":
+                return False
+            origin = (self.headers.get("Origin") or "").strip()
+            if not origin:
+                return True
+            try:
+                parsed = urllib.parse.urlparse(origin)
+            except ValueError:
+                return False
+            if parsed.scheme not in ("http", "https"):
+                return False
+            if parsed.username is not None or parsed.password is not None:
+                return False
+            host = (parsed.hostname or "").lower()
+            if host in ("127.0.0.1", "localhost", "::1"):
+                return True
+            host_hdr = (self.headers.get("Host") or "").strip().lower()
+            if host_hdr and parsed.netloc.lower() == host_hdr:
+                return True
+            if parsed.scheme == "https" and host in ("aitherium.com", "app.aitherium.com", "uprize.aitherium.com"):
+                return True
+            return False
+
         def do_GET(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
             qs = urllib.parse.parse_qs(parsed.query)
@@ -1501,17 +1531,34 @@ def make_handler(
             self._send_json(404, {"error": "not found"})
 
         def do_POST(self) -> None:  # noqa: N802
+            if not self._is_trusted_post_origin():
+                self._send_json(403, {"ok": False, "error": "forbidden origin"})
+                return
             parsed = urllib.parse.urlparse(self.path)
             if parsed.path.rstrip("/") in WIN_CONTROLS_PATHS:
                 if not (self._is_loopback() or self._authed()):
                     self._send_json(401, {"error": "unauthorized"})
                     return
-                try:
-                    n = int(self.headers.get("Content-Length", "0"))
-                except ValueError:
+                raw_cl = self.headers.get("Content-Length")
+                if raw_cl is not None and str(raw_cl).strip() != "":
+                    try:
+                        n = int(str(raw_cl).strip())
+                    except ValueError:
+                        self._send_json(400, {"ok": False, "error": "invalid content-length"})
+                        return
+                    if n < 0:
+                        self._send_json(400, {"ok": False, "error": "invalid content-length"})
+                        return
+                    if n > 65536:
+                        self._send_json(413, {"ok": False, "error": "invalid payload size"})
+                        return
+                else:
                     n = 0
                 if n > 0:
-                    self.rfile.read(min(n, 65536))
+                    try:
+                        _ = self.rfile.read(n)
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        return
                 code, res = _win_handle(parsed.path)
                 self._send_json(code, res)
                 return
@@ -1788,22 +1835,22 @@ def render_pair_page_html(
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>AitherMesh Phone &amp; Watch Pairing ({html.escape(node_id)})</title>
 <style>
-  body {{ margin:0; padding:32px; background:#0b0f17; color:#e6eef8; font-family:system-ui,-apple-system,Segoe UI,sans-serif; }}
-  h1 {{ margin:0 0 8px; font-size:24px; color:#2ad7d7; }}
-  .lead {{ margin:0 0 14px; color:#9eb0c7; font-size:14px; }}
+  body {{ margin:0; padding:32px; background:#111214; color:#e6e8ec; font-family:system-ui,-apple-system,Segoe UI,sans-serif; }}
+  h1 {{ margin:0 0 8px; font-size:24px; color:#6ea8fe; }}
+  .lead {{ margin:0 0 14px; color:#9096a2; font-size:14px; }}
   .badges {{ display:flex; flex-wrap:wrap; gap:8px; margin:0 0 22px; }}
-  .badge {{ display:inline-flex; align-items:center; gap:6px; padding:5px 11px; border-radius:999px; font-size:12px; background:#131b29; border:1px solid #24324a; }}
-  .badge .dot {{ width:8px; height:8px; border-radius:50%; display:inline-block; background:#64748b; }}
-  .badge.on .dot {{ background:#34d399; }}
+  .badge {{ display:inline-flex; align-items:center; gap:6px; padding:5px 11px; border-radius:999px; font-size:12px; background:#16181c; border:1px solid rgba(255,255,255,0.08); }}
+  .badge .dot {{ width:8px; height:8px; border-radius:50%; display:inline-block; background:#656c78; }}
+  .badge.on .dot {{ background:#5cb874; }}
   .grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(290px,1fr)); gap:20px; max-width:1100px; }}
-  .card {{ background:#131b29; border:1px solid #24324a; border-radius:14px; padding:20px; display:flex; flex-direction:column; align-items:center; text-align:center; }}
-  .card h2 {{ margin:0 0 8px; font-size:17px; color:#fff; }}
-  .card p {{ margin:0 0 16px; font-size:13px; color:#9eb0c7; min-height:36px; }}
+  .card {{ background:#16181c; border:1px solid rgba(255,255,255,0.08); border-radius:14px; padding:20px; display:flex; flex-direction:column; align-items:center; text-align:center; }}
+  .card h2 {{ margin:0 0 8px; font-size:17px; color:#e6e8ec; }}
+  .card p {{ margin:0 0 16px; font-size:13px; color:#9096a2; min-height:36px; }}
   .qr {{ background:#fff; padding:14px; border-radius:12px; display:inline-block; }}
   .qr svg {{ width:230px; height:230px; display:block; }}
   .qr-fallback {{ color:#111; font-size:11px; max-width:230px; overflow-wrap:anywhere; white-space:pre-wrap; text-align:left; }}
-  .meta {{ margin-top:12px; font-family:monospace; font-size:12px; color:#7dd3fc; }}
-  .foot {{ margin-top:24px; font-size:12px; color:#7c8ea6; }}
+  .meta {{ margin-top:12px; font-family:monospace; font-size:12px; color:#6ea8fe; }}
+  .foot {{ margin-top:24px; font-size:12px; color:#656c78; }}
 </style></head><body>
   <h1>AitherMesh Phone &amp; Watch Pairing &mdash; {html.escape(node_id)}</h1>
   <p class="lead">Scan with your Pixel camera or <b>Aither &rarr; Settings &rarr; AitherMesh Remote</b>. One scan links this hub and all online peers.</p>
@@ -2073,11 +2120,14 @@ def self_test() -> int:
                             {"id": "err-99", "status": "running", "label": "Scanning fleet health", "target_node": "dgx-spark"},
                         ],
                     }).encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
+                    try:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
                     return
                 self.send_response(404)
                 self.end_headers()
@@ -2088,11 +2138,14 @@ def self_test() -> int:
                 if self.path == "/conversation/append":
                     mock_state["appended"].append(json.loads(raw.decode("utf-8")))
                     body = b'{"ok":true}'
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
+                    try:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
                     return
                 self.send_response(404)
                 self.end_headers()

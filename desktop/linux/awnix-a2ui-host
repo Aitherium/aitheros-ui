@@ -55,6 +55,34 @@ MCP_GATEWAY_URL = os.environ.get("AITHER_MCP_GATEWAY_URL", "http://127.0.0.1:818
 RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "awnix-a2ui"
 ACTIVE_PROJECTION_FILE = RUNTIME_DIR / "active-actions.json"
 
+WIN_CLASS_HINTS = ("org.aitheros.a2ui", "org.aitheros.a2ui.prompt", "awnix-a2ui-host")
+WIN_TITLE_HINTS = ("dynamic ai window", "spawn dynamic ai window")
+WIN_CONTROLS_PATHS = (
+    "/api/win/close",
+    "/api/win/minimize",
+    "/api/win/fullscreen",
+    "/api/win/drag_start",
+    "/api/win/drag_move",
+)
+
+_wc_self_dir = str(Path(__file__).resolve().parent)
+if _wc_self_dir in sys.path:
+    sys.path.remove(_wc_self_dir)
+sys.path.insert(0, _wc_self_dir)
+_wc_local_bin = Path.home() / ".local" / "bin"
+if _wc_local_bin.is_dir() and str(_wc_local_bin) not in sys.path:
+    sys.path.append(str(_wc_local_bin))
+try:
+    import awnix_win_controls as _wc  # type: ignore
+except Exception:
+    _wc = None
+
+
+def _win_handle(path: str) -> Tuple[int, Dict[str, Any]]:
+    if _wc is not None and hasattr(_wc, "handle_win_control"):
+        return _wc.handle_win_control(path, class_hints=WIN_CLASS_HINTS, title_hints=WIN_TITLE_HINTS)
+    return 503, {"ok": False, "error": "awnix_win_controls unavailable"}
+
 INTEGRATION_PRESETS: Dict[str, Dict[str, Any]] = {
     "zeroauthy": {
         "title": "ZeroAuthy — Sovereign OIDC & Passkeys",
@@ -115,7 +143,7 @@ INTEGRATION_PRESETS: Dict[str, Dict[str, Any]] = {
     "proton": {
         "title": "Proton Suite — Sovereign Privacy & Escrow",
         "kind": "integration",
-        "accent": "#8B5CF6",
+        "accent": "#6EA8FE",
         "subtitle": "Mail & Bridge · Pass SoD · Drive RKE004/SK004 · Calendar/VPN · Lumo AI",
         "summary": "Sovereign Proton Suite desk with strict Separation-of-Duties (AitherSecrets-Mirror != Aither-Breakglass), Drive escrow, and Lumo AI.",
         "sections": [
@@ -151,7 +179,7 @@ def _read_active_brand_skin(home: Optional[Path] = None) -> Dict[str, str]:
     """Read active OS skin/brand from darkglass-live.json so Dynamic AI Windows inherit Hearth / AitherOS / UprizeOS cleanly."""
     h = home or Path.home()
     brand = "AitherOS"
-    accent = "#00E5FF"
+    accent = "#6EA8FE"
     glyph = "◈"
     skin = "aitheros"
     try:
@@ -982,7 +1010,7 @@ def project_mcp_ui_spec(
         source, raw_tools = _discover_mcp_tools(pack, tool_name, gateway_url=gateway_url, home=home)
 
     skin_info = _read_active_brand_skin(home=home)
-    accent = str(body.get("accent") or skin_info["accent"] or "#00E5FF")
+    accent = str(body.get("accent") or skin_info["accent"] or "#6EA8FE")
     title = str(body.get("title") or (f"{pack.title()} — MCP Surface" if pack else (tool_name or "Dynamic MCP Surface"))).strip()[:80]
 
     normalized_tools: List[Dict[str, Any]] = []
@@ -1319,35 +1347,83 @@ def create_http_server(
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
+        def _is_trusted_origin(self, origin: str) -> bool:
+            if not origin:
+                return True
+            try:
+                parsed = urllib.parse.urlparse(origin.strip())
+            except ValueError:
+                return False
+            if parsed.username is not None or parsed.password is not None:
+                return False
+            host = (parsed.hostname or "").lower()
+            if parsed.scheme in ("http", "https") and host in ("127.0.0.1", "localhost", "::1"):
+                return True
+            return origin.strip() in (
+                "https://aitherium.com",
+                "https://app.aitherium.com",
+                "https://uprize.aitherium.com",
+                "https://aitherium.github.io",
+            )
+
+        def _is_trusted_post_request(self) -> bool:
+            sec_fetch = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_fetch == "cross-site":
+                return False
+            origin = str(self.headers.get("Origin") or "").strip()
+            if origin and not self._is_trusted_origin(origin):
+                return False
+            return True
+
         def _send_json(self, status: int, data: Any) -> None:
             raw = (json.dumps(data) + "\n").encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.end_headers()
-            self.wfile.write(raw)
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                origin = str(self.headers.get("Origin") or "").strip()
+                if origin and self._is_trusted_origin(origin):
+                    self.send_header("Access-Control-Allow-Origin", origin)
+                    self.send_header("Vary", "Origin")
+                self.end_headers()
+                self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError):
+                return
 
         def _read_body_json(self) -> Dict[str, Any]:
+            raw_cl = (self.headers.get("Content-Length") or "0").strip()
             try:
-                cl = int(self.headers.get("Content-Length") or "0")
-            except ValueError:
-                cl = 0
-            if cl <= 0 or cl > 262_144:
+                cl = int(raw_cl)
+            except ValueError as exc:
+                raise ValueError("invalid content-length") from exc
+            if cl < 0:
+                raise ValueError("invalid content-length")
+            if cl > 262_144:
+                raise ValueError("request body too large")
+            if cl == 0:
                 return {}
-            raw = self.rfile.read(cl).decode("utf-8", errors="replace")
-            try:
-                parsed = json.loads(raw)
-                return parsed if isinstance(parsed, dict) else {}
-            except Exception:
-                return {}
+            raw = self.rfile.read(cl).decode("utf-8")
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict):
+                raise ValueError("JSON body must be an object")
+            return parsed
 
         def do_OPTIONS(self) -> None:
-            self.send_response(204)
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Aither-Local-Token")
-            self.end_headers()
+            origin = str(self.headers.get("Origin") or "").strip()
+            try:
+                if origin and not self._is_trusted_origin(origin):
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                self.send_response(204)
+                if origin:
+                    self.send_header("Access-Control-Allow-Origin", origin)
+                    self.send_header("Vary", "Origin")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Aither-Local-Token")
+                self.end_headers()
+            except (BrokenPipeError, ConnectionResetError):
+                return
 
         def do_GET(self) -> None:
             path = urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
@@ -1368,8 +1444,17 @@ def create_http_server(
             self._send_json(404, {"ok": False, "error": "not_found"})
 
         def do_POST(self) -> None:
+            if not self._is_trusted_post_request():
+                self._send_json(403, {"ok": False, "error": "Forbidden origin"})
+                return
             path = urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
-            body = self._read_body_json()
+            try:
+                body = self._read_body_json()
+            except (ValueError, UnicodeDecodeError) as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
             if path == "/spawn":
                 prompt = str(body.get("prompt") or body.get("message") or "")
                 title = str(body.get("title") or "")
@@ -1404,9 +1489,16 @@ def create_http_server(
                 closed = manager.close_window(wid)
                 self._send_json(200 if closed else 404, {"ok": closed, "id": wid})
                 return
+            if path in WIN_CONTROLS_PATHS:
+                code, res = _win_handle(path)
+                self._send_json(code, res)
+                return
             self._send_json(404, {"ok": False, "error": "not_found"})
 
         def do_DELETE(self) -> None:
+            if not self._is_trusted_post_request():
+                self._send_json(403, {"ok": False, "error": "Forbidden origin"})
+                return
             path = urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
             if path.startswith("/windows/"):
                 wid = path.split("/", 2)[2]
@@ -1429,21 +1521,36 @@ def _render_native_gtk_window(spec_path: Path) -> int:
     gi.require_version("Gdk", "4.0")
     from gi.repository import Gdk, Gio, GLib, Gtk
 
-    accent = str(spec.get("accent") or "#10B981")
+    accent = str(spec.get("accent") or "#6ea8fe")
     css = f"""
     window {{
-        background-color: #080B10;
-        color: #F1F5F9;
+        background-color: #111214;
+        color: #e6e8ec;
         font-family: "Inter", sans-serif;
+    }}
+    headerbar {{
+        background-color: #111214;
+        color: #e6e8ec;
+        border-bottom: 1px solid #272b33;
+    }}
+    headerbar windowcontrols button {{
+        background-color: transparent;
+        color: #9096a2;
+        border: none;
+        border-radius: 6px;
+    }}
+    headerbar windowcontrols button:hover {{
+        background-color: #1f2228;
+        color: #e6e8ec;
     }}
     .a2ui-root {{
         padding: 16px;
-        background-color: #080B10;
+        background-color: #111214;
     }}
     .a2ui-title {{
         font-size: 16px;
         font-weight: 700;
-        color: #F8FAFC;
+        color: #e6e8ec;
     }}
     .a2ui-sub {{
         font-size: 11px;
@@ -1451,9 +1558,9 @@ def _render_native_gtk_window(spec_path: Path) -> int:
         font-family: "JetBrains Mono", monospace;
     }}
     .a2ui-card {{
-        background-color: #0E131C;
+        background-color: #16181c;
         background-image: none;
-        border: 1px solid #1E293B;
+        border: 1px solid #272b33;
         border-left: 2px solid {accent};
         border-radius: 10px;
         padding: 12px;
@@ -1467,39 +1574,39 @@ def _render_native_gtk_window(spec_path: Path) -> int:
     }}
     .a2ui-item {{
         font-size: 13px;
-        color: #E2E8F0;
+        color: #e6e8ec;
     }}
     button.a2ui-btn {{
-        background-color: #102620;
+        background-color: #1f2228;
         background-image: none;
         box-shadow: none;
         text-shadow: none;
-        color: #ECFDF5;
+        color: #e6e8ec;
         border: 1px solid {accent};
         border-radius: 8px;
         padding: 6px 12px;
         font-weight: 600;
     }}
     button.a2ui-btn:hover {{
-        background-color: #15382E;
-        color: #FFFFFF;
+        background-color: #272b33;
+        color: #e6e8ec;
     }}
     button.a2ui-btn-muted {{
-        background-color: #131A26;
+        background-color: #1f2228;
         background-image: none;
         box-shadow: none;
-        color: #CBD5E1;
-        border: 1px solid #26344B;
+        color: #9096a2;
+        border: 1px solid #272b33;
         border-radius: 8px;
         padding: 6px 12px;
         font-weight: 600;
     }}
     entry.a2ui-refine {{
-        background-color: #0D121B;
+        background-color: #16181c;
         background-image: none;
         box-shadow: none;
-        color: #F8FAFC;
-        border: 1px solid #24324A;
+        color: #e6e8ec;
+        border: 1px solid #272b33;
         border-radius: 8px;
         padding: 6px 10px;
         min-height: 32px;
@@ -1524,6 +1631,9 @@ def _render_native_gtk_window(spec_path: Path) -> int:
         win = Gtk.ApplicationWindow(application=a)
         win.set_title(str(spec.get("title") or "UprizeOS Dynamic AI Window"))
         win.set_default_size(580, 480)
+        hb = Gtk.HeaderBar()
+        hb.set_show_title_buttons(True)
+        win.set_titlebar(hb)
 
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         root.add_css_class("a2ui-root")
@@ -1650,6 +1760,16 @@ def _render_native_gtk_window(spec_path: Path) -> int:
 
         win.connect("notify::is-active", _on_active)
         win.connect("close-request", _on_close)
+        kc = Gtk.EventControllerKey.new()
+
+        def _on_win_key(_c: Any, kv: int, _kc: int, state: Gdk.ModifierType) -> bool:
+            if kv == Gdk.KEY_Escape or ((state & Gdk.ModifierType.CONTROL_MASK) and kv in (Gdk.KEY_w, Gdk.KEY_W)):
+                win.close()
+                return True
+            return False
+
+        kc.connect("key-pressed", _on_win_key)
+        win.add_controller(kc)
         write_active_window_projection(spec)
 
         win.set_child(root)
@@ -1686,25 +1806,31 @@ def _run_native_prompt_launcher(port: int = DEFAULT_PORT) -> int:
     css = f"""
     window, .background {{ background-color: transparent; background-image: none; }}
     .a2p-box {{
-      background-color: #090D14;
-      border: 1px solid {accent};
+      background-color: #111214;
+      border: 1px solid #272b33;
       border-radius: 14px;
       padding: 14px 16px;
-      box-shadow: 0 16px 40px rgba(0, 0, 0, 0.85);
+      box-shadow: none;
     }}
     .a2p-hdr {{
       font-family: "JetBrains Mono", monospace;
       font-size: 11px; font-weight: 700; color: {accent}; letter-spacing: 0.8px;
     }}
+    button.a2p-close {{
+      background-color: transparent; background-image: none; box-shadow: none;
+      color: #9096a2; border: none; border-radius: 6px; padding: 2px 8px;
+      font-size: 12px; font-weight: 700;
+    }}
+    button.a2p-close:hover {{ background-color: #e06c75; color: #111214; }}
     entry.a2p-in {{
-      background-color: #0E1420; background-image: none; box-shadow: none;
-      color: #F8FAFC; border: 1px solid #26344B; border-radius: 9px;
+      background-color: #16181c; background-image: none; box-shadow: none;
+      color: #e6e8ec; border: 1px solid #272b33; border-radius: 9px;
       padding: 8px 12px; font-family: "Inter", sans-serif; font-size: 14px; min-height: 36px;
     }}
     entry.a2p-in:focus-within {{ border-color: {accent}; }}
     button.a2p-go {{
       background-color: {accent}; background-image: none; box-shadow: none;
-      color: #05090E; border: 1px solid {accent}; border-radius: 9px;
+      color: #111214; border: 1px solid {accent}; border-radius: 9px;
       padding: 8px 16px; font-family: "Inter", sans-serif; font-weight: 700; font-size: 13px;
     }}
     """.encode("utf-8")
@@ -1727,9 +1853,17 @@ def _run_native_prompt_launcher(port: int = DEFAULT_PORT) -> int:
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         box.add_css_class("a2p-box")
+        hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         hdr = Gtk.Label(label=f"{skin['glyph']} {skin['brand'].upper()} · SPAWN DYNAMIC AI WINDOW", xalign=0.0)
         hdr.add_css_class("a2p-hdr")
-        box.append(hdr)
+        hdr.set_hexpand(True)
+        btn_close = Gtk.Button(label="✕")
+        btn_close.add_css_class("a2p-close")
+        btn_close.set_tooltip_text("Close (Esc / Ctrl+W)")
+        btn_close.connect("clicked", lambda *_: win.close())
+        hdr_row.append(hdr)
+        hdr_row.append(btn_close)
+        box.append(hdr_row)
 
         row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         entry = Gtk.Entry()
@@ -1757,7 +1891,14 @@ def _run_native_prompt_launcher(port: int = DEFAULT_PORT) -> int:
         btn.connect("clicked", _submit)
 
         kc = Gtk.EventControllerKey.new()
-        kc.connect("key-pressed", lambda _c, kv, _k, _s: (win.close(), True)[1] if kv == Gdk.KEY_Escape else False)
+
+        def _on_prompt_key(_c: Any, kv: int, _kc: int, state: Gdk.ModifierType) -> bool:
+            if kv == Gdk.KEY_Escape or ((state & Gdk.ModifierType.CONTROL_MASK) and kv in (Gdk.KEY_w, Gdk.KEY_W)):
+                win.close()
+                return True
+            return False
+
+        kc.connect("key-pressed", _on_prompt_key)
         win.add_controller(kc)
 
         win.set_child(box)

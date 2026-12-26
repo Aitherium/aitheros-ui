@@ -30,6 +30,7 @@ import argparse
 import contextlib
 import copy
 import fcntl
+import ipaddress
 import json
 import os
 import re
@@ -43,6 +44,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 import zlib
 from datetime import datetime, timezone
@@ -51,8 +53,9 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 _wm_self_dir = str(Path(__file__).resolve().parent)
-if _wm_self_dir not in sys.path:
-    sys.path.insert(0, _wm_self_dir)
+if _wm_self_dir in sys.path:
+    sys.path.remove(_wm_self_dir)
+sys.path.insert(0, _wm_self_dir)
 _wm_local_bin = Path.home() / ".local" / "bin"
 if _wm_local_bin.is_dir() and str(_wm_local_bin) not in sys.path:
     sys.path.append(str(_wm_local_bin))
@@ -377,7 +380,7 @@ def _atomic_write(path: Path, text: str) -> None:
         raise
 
 
-def _hex_to_rgb(h: str, fallback: Tuple[int, int, int] = (0, 229, 255)) -> Tuple[int, int, int]:
+def _hex_to_rgb(h: str, fallback: Tuple[int, int, int] = (110, 168, 254)) -> Tuple[int, int, int]:
     if not isinstance(h, str) or not HEX_RE.match(h.strip()):
         return fallback
     s = h.strip()[1:]
@@ -390,7 +393,7 @@ def _rgba(h: str, alpha: float) -> str:
 
 
 def _hypr_rgb(h: str, alpha_hex: str = "ee") -> str:
-    s = h.strip().lstrip("#") if isinstance(h, str) and HEX_RE.match(h.strip()) else "00e5ff"
+    s = h.strip().lstrip("#") if isinstance(h, str) and HEX_RE.match(h.strip()) else "6ea8fe"
     return f"rgba({s.lower()}{alpha_hex})"
 
 
@@ -603,7 +606,7 @@ DEFAULT_STANDALONE_WORKSPACE: Dict[str, Any] = {
     "portal_url": "",
     "api_base_url": "",
     "oidc_issuer": "",
-    "accent": "#00e5ff",
+    "accent": "#6ea8fe",
     "theme": "aitherium-obsidian",
     "tier": "local",
 }
@@ -939,7 +942,7 @@ def save_workspace_record(
         portal_url = ""
         api_base_url = ""
         oidc_issuer = ""
-        accent = _valid_hex(tdict.get("accent"), "#00e5ff")
+        accent = _valid_hex(tdict.get("accent"), "#6ea8fe")
         theme_name = str(tdict.get("theme") or "aitherium-obsidian")
         tier = "local"
     elif is_platform:
@@ -988,7 +991,7 @@ def save_workspace_record(
         portal_url = str(tdict.get("portal_url") or (f"https://{slug}.aitherium.com" if slug else "https://app.aitherium.com"))
         api_base_url = str(tdict.get("api_base_url") or "https://api.aitherium.com")
         oidc_issuer = str(tdict.get("oidc_issuer") or DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"]).strip() or DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"]
-        accent = _valid_hex(tdict.get("accent"), "#00e5ff")
+        accent = _valid_hex(tdict.get("accent"), "#6ea8fe")
         theme_name = str(tdict.get("theme") or "aitherium-obsidian")
         tier = str(tdict.get("tier") or "workspace")
 
@@ -1745,22 +1748,21 @@ def _close_embed_taskbar_windows(env: Optional[Dict[str, str]] = None) -> None:
         r"/embed/taskbar",
     ):
         _kill_matching_procs(proc_pat)
-    if shutil.which("hyprctl"):
-        h_env = env or _hypr_env()
+    if _awnix_wm is not None:
         pats = (
-            r"class:^(chrome-aitherium\.com__os.*-Default)$",
-            r"class:^(chrome-[a-z0-9.-]+\.aitherium\.com__os.*-Default)$",
-            r"class:^(chrome-127\.0\.0\.1__embed_taskbar.*-Default)$",
-            r"class:^(chrome-[a-z0-9.-]+\.aitherium\.com__embed_taskbar.*-Default)$",
+            re.compile(r"^(chrome-aitherium\.com__os.*-Default)$"),
+            re.compile(r"^(chrome-[a-z0-9.-]+\.aitherium\.com__os.*-Default)$"),
+            re.compile(r"^(chrome-127\.0\.0\.1__embed_taskbar.*-Default)$"),
+            re.compile(r"^(chrome-[a-z0-9.-]+\.aitherium\.com__embed_taskbar.*-Default)$"),
         )
-        for pat in pats:
-            subprocess.run(
-                ["hyprctl", "dispatch", "closewindow", pat],
-                env=h_env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
+        try:
+            for cl in (_awnix_wm.list_clients() or []):
+                cls = str(cl.get("class") or "")
+                addr = str(cl.get("address") or "").strip()
+                if addr and any(p.match(cls) for p in pats):
+                    _awnix_wm.close_window(addr, force_allow_chrome=True)
+        except Exception:
+            pass
 
 
 def render_hyprland_conf(theme: Dict[str, Any]) -> str:
@@ -2219,10 +2221,10 @@ def _hex_rgb_ints(hex_color: str, fallback: Tuple[int, int, int] = (7, 8, 11)) -
 
 def render_theme_wallpaper_png(theme: Dict[str, Any], width: int = 640, height: int = 400) -> bytes:
     """Pure-stdlib PNG generator for Dark Glass OS wallpapers (UprizeOS emerald/orange, AitherOS cyan/violet, etc.)."""
-    bg_r, bg_g, bg_b = _hex_rgb_ints(theme.get("bg_deep", "#07080b"), (7, 8, 11))
-    sf_r, sf_g, sf_b = _hex_rgb_ints(theme.get("bg_surface", "#0c0e13"), (12, 14, 19))
-    a1_r, a1_g, a1_b = _hex_rgb_ints(theme.get("accent", "#00e5ff"), (0, 229, 255))
-    a2_r, a2_g, a2_b = _hex_rgb_ints(theme.get("accent_alt", "#8b5cf6"), (139, 92, 246))
+    bg_r, bg_g, bg_b = _hex_rgb_ints(theme.get("bg_deep", "#111214"), (17, 18, 20))
+    sf_r, sf_g, sf_b = _hex_rgb_ints(theme.get("bg_surface", "#16181c"), (22, 24, 28))
+    a1_r, a1_g, a1_b = _hex_rgb_ints(theme.get("accent", "#6ea8fe"), (110, 168, 254))
+    a2_r, a2_g, a2_b = _hex_rgb_ints(theme.get("accent_alt", "#9096a2"), (144, 150, 162))
     preset = str(theme.get("preset") or "").strip().lower()
     is_uprize = preset == "uprizeos"
     is_hearth = preset in ("hearth", "aither-hearth", "family", "seed")
@@ -3576,38 +3578,44 @@ def _enforce_fairy_pins() -> int:
         visible_desk_titles.add("Aither spirit")
     elif not is_unified_shell_enabled():
         muted_titles.add("Aither spirit")
+    if _awnix_wm is None:
+        return 0
     try:
-        out = subprocess.check_output(["hyprctl", "clients", "-j"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=1.5)
-        for c in json.loads(out or "[]"):
+        batch_cmds: List[str] = []
+        aw_ws: Optional[str] = None
+        for c in (_awnix_wm.list_clients() or []):
             title = str(c.get("title") or "")
             cls = str(c.get("class") or "").lower()
             addr = c.get("address")
             if title == "Aither pinned fairy" and not c.get("pinned") and addr:
-                subprocess.run(["hyprctl", "dispatch", "pin", f"address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-                subprocess.run(["hyprctl", "dispatch", "alterzorder", f"top,address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                batch_cmds.append(f"dispatch pin address:{addr}")
+                batch_cmds.append(f"dispatch alterzorder top,address:{addr}")
                 pinned += 1
             elif cls == "desk" and title in visible_desk_titles and addr:
                 ws_name = str((c.get("workspace") or {}).get("name") or "")
                 if ws_name == "special:desk-nudge-muted":
-                    try:
-                        aw = json.loads(subprocess.check_output(["hyprctl", "activeworkspace", "-j"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=1.0) or "{}")
-                        target_ws = str(aw.get("id") or "1")
-                    except Exception:
-                        target_ws = "1"
-                    subprocess.run(["hyprctl", "dispatch", "movetoworkspacesilent", f"{target_ws},address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                    if aw_ws is None:
+                        try:
+                            aw = _awnix_wm.hypr_json(["activeworkspace"]) or {}
+                            aw_ws = str(aw.get("id") or "1")
+                        except Exception:
+                            aw_ws = "1"
+                    batch_cmds.append(f"dispatch movetoworkspacesilent {aw_ws},address:{addr}")
                 if not c.get("floating"):
-                    subprocess.run(["hyprctl", "dispatch", "setfloating", f"address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                    batch_cmds.append(f"dispatch setfloating address:{addr}")
                 if not c.get("pinned"):
-                    subprocess.run(["hyprctl", "dispatch", "pin", f"address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                    batch_cmds.append(f"dispatch pin address:{addr}")
                     pinned += 1
             elif cls == "desk" and title in muted_titles and addr:
                 ws_name = str((c.get("workspace") or {}).get("name") or "")
                 is_pinned = bool(c.get("pinned"))
                 if ws_name != "special:desk-nudge-muted" or is_pinned:
                     if is_pinned:
-                        subprocess.run(["hyprctl", "dispatch", "pin", f"address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                        batch_cmds.append(f"dispatch pin address:{addr}")
                     if ws_name != "special:desk-nudge-muted":
-                        subprocess.run(["hyprctl", "dispatch", "movetoworkspacesilent", f"special:desk-nudge-muted,address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                        batch_cmds.append(f"dispatch movetoworkspacesilent special:desk-nudge-muted,address:{addr}")
+        if batch_cmds:
+            _awnix_wm.hypr_batch(batch_cmds)
     except Exception:
         pass
     return pinned
@@ -4918,14 +4926,41 @@ def create_daemon_server(
                 sync_awdive=False,
             )
 
+    def _is_trusted_origin(origin: str) -> bool:
+        o = str(origin or "").strip()
+        if not o:
+            return False
+        try:
+            parsed = urllib.parse.urlparse(o)
+        except ValueError:
+            return False
+        if parsed.username is not None or parsed.password is not None:
+            return False
+        scheme = (parsed.scheme or "").lower()
+        host = (parsed.hostname or "").lower()
+        if not host:
+            return False
+        if scheme == "aither":
+            return parsed.params == "" and parsed.query == "" and parsed.fragment == ""
+        if scheme in ("http", "https"):
+            if parsed.params or parsed.query or parsed.fragment or parsed.path not in ("", "/"):
+                return False
+            if host == "localhost":
+                return True
+            try:
+                if ipaddress.ip_address(host).is_loopback:
+                    return True
+            except ValueError:
+                pass
+            if scheme == "https" and parsed.port is None and re.fullmatch(r"(?:[a-z0-9-]+\.)?aitherium\.com", host):
+                return True
+        return False
+
     def _allowed_origin(origin: str) -> str:
-        if not origin:
-            return "*"
-        if origin in ("null", "file://") or origin.startswith(("http://127.0.0.1", "http://localhost", "aither://")):
-            return origin
-        if re.match(r"^https://(?:[a-z0-9-]+\.)?aitherium\.com$", origin):
-            return origin
-        return ""
+        o = str(origin or "").strip()
+        if not o:
+            return ""
+        return o if _is_trusted_origin(o) else ""
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
@@ -4950,9 +4985,14 @@ def create_daemon_server(
                 pass
 
         def do_OPTIONS(self) -> None:
-            origin = self.headers.get("Origin", "")
+            origin = str(self.headers.get("Origin") or "").strip()
             allow = _allowed_origin(origin)
             try:
+                if origin and not allow:
+                    self.send_response(403)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 self.send_response(204)
                 if allow:
                     self.send_header("Access-Control-Allow-Origin", allow)
@@ -4961,6 +5001,7 @@ def create_daemon_server(
                 self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
                 if self.headers.get("Access-Control-Request-Private-Network") == "true":
                     self.send_header("Access-Control-Allow-Private-Network", "true")
+                self.send_header("Content-Length", "0")
                 self.end_headers()
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
@@ -5035,24 +5076,82 @@ def create_daemon_server(
             else:
                 self._send(404, b'{"error":"not found"}')
 
+        def _is_trusted_post_origin(self) -> bool:
+            sec_fetch = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_fetch == "cross-site":
+                return False
+            origin = str(self.headers.get("Origin") or "").strip()
+            if not origin:
+                return True
+            return _is_trusted_origin(origin)
+
         def do_POST(self) -> None:
+            if not self._is_trusted_post_origin():
+                self._send(403, b'{"error":"forbidden origin"}')
+                return
             path = self.path.split("?", 1)[0]
             if path in ("/gpu/lease/acquire", "/gpu/lease/heartbeat", "/gpu/lease/release"):
                 if not (self._is_loopback() or self._valid_internal_key()):
                     self._send(403, b'{"error":"invalid internal key"}')
                     return
-                clen = int(self.headers.get("Content-Length") or "0")
-                raw = self.rfile.read(min(clen, 65536)) if clen > 0 else b"{}"
+                raw_cl = self.headers.get("Content-Length")
+                if raw_cl is not None and str(raw_cl).strip() != "":
+                    try:
+                        clen = int(str(raw_cl).strip())
+                    except ValueError:
+                        self._send(400, b'{"error":"invalid content-length"}')
+                        return
+                    if clen < 0:
+                        self._send(400, b'{"error":"invalid content-length"}')
+                        return
+                    if clen > 65536:
+                        self._send(413, b'{"error":"payload too large"}')
+                        return
+                else:
+                    clen = 0
                 try:
-                    data = json.loads(raw.decode("utf-8") or "{}")
-                except Exception:
-                    data = {}
+                    raw = self.rfile.read(clen) if clen > 0 else b"{}"
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
+                try:
+                    text = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    self._send(400, b'{"error":"invalid utf-8"}')
+                    return
+                try:
+                    data = json.loads(text) if text.strip() else {}
+                except ValueError:
+                    self._send(400, b'{"error":"invalid json"}')
+                    return
+                if not isinstance(data, dict):
+                    self._send(400, b'{"error":"expected json object"}')
+                    return
+                if path == "/gpu/lease/acquire":
+                    raw_vram = data.get("vram_mb")
+                    if raw_vram is None:
+                        vram_mb = 2048
+                    elif isinstance(raw_vram, bool):
+                        self._send(400, b'{"error":"invalid vram_mb"}')
+                        return
+                    elif isinstance(raw_vram, int):
+                        vram_mb = raw_vram
+                    elif isinstance(raw_vram, str) and raw_vram.strip():
+                        try:
+                            vram_mb = int(raw_vram.strip())
+                        except ValueError:
+                            self._send(400, b'{"error":"invalid vram_mb"}')
+                            return
+                    else:
+                        self._send(400, b'{"error":"invalid vram_mb"}')
+                        return
+                    if vram_mb <= 0:
+                        self._send(400, b'{"error":"invalid vram_mb"}')
+                        return
                 with lock:
                     leases = state.setdefault("gpu_leases", {})
                     if path == "/gpu/lease/acquire":
                         import secrets as _sec
                         tok = _sec.token_hex(16)
-                        vram_mb = int(data.get("vram_mb") or 2048)
                         leases[tok] = {
                             "token": tok,
                             "vram_mb": vram_mb,
@@ -5083,8 +5182,25 @@ def create_daemon_server(
             if not self._is_loopback():
                 self._send(403, b'{"error":"loopback only"}')
                 return
-            clen = int(self.headers.get("Content-Length") or "0")
-            raw = self.rfile.read(min(clen, 65536)) if clen > 0 else b"{}"
+            raw_cl = self.headers.get("Content-Length")
+            if raw_cl is not None and str(raw_cl).strip() != "":
+                try:
+                    clen = int(str(raw_cl).strip())
+                except ValueError:
+                    self._send(400, b'{"error":"invalid content-length"}')
+                    return
+                if clen < 0:
+                    self._send(400, b'{"error":"invalid content-length"}')
+                    return
+                if clen > 65536:
+                    self._send(413, b'{"error":"payload too large"}')
+                    return
+            else:
+                clen = 0
+            try:
+                raw = self.rfile.read(clen) if clen > 0 else b"{}"
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
             try:
                 data = json.loads(raw.decode("utf-8") or "{}")
             except Exception:
@@ -6109,21 +6225,10 @@ def _query_web_overlay_status(timeout: float = 0.6) -> Dict[str, Any]:
 
 def _list_web_overlay_window_addrs(env: Optional[Dict[str, str]] = None) -> List[str]:
     """Return Hyprland addresses of any open Electron `aitherium.com/os/?mode=overlay` windows."""
-    if not shutil.which("hyprctl"):
+    if _awnix_wm is None:
         return []
     try:
-        if env is None and _awnix_wm is not None:
-            clients = _awnix_wm.hypr_json(["clients"]) or []
-        else:
-            clients = json.loads(
-                subprocess.check_output(
-                    ["hyprctl", "clients", "-j"],
-                    env=env or _hypr_env(),
-                    text=True,
-                    stderr=subprocess.DEVNULL,
-                    timeout=1.0,
-                ) or "[]"
-            )
+        clients = _awnix_wm.hypr_json(["clients"]) or []
         addrs: List[str] = []
         for cl in clients:
             if not isinstance(cl, dict) or not cl.get("mapped"):
@@ -6192,21 +6297,13 @@ def _graceful_stop_stage(home: Optional[Path] = None) -> None:
 
 def _close_web_overlay_windows(env: Optional[Dict[str, str]] = None) -> int:
     """Cleanly hide/close any visible Electron `aitherium.com/os/?mode=overlay` windows on Hyprland."""
-    h_env = env or _hypr_env()
-    addrs = _list_web_overlay_window_addrs(h_env)
-    if not addrs or not shutil.which("hyprctl"):
+    if _awnix_wm is None:
+        return 0
+    addrs = _list_web_overlay_window_addrs(env)
+    if not addrs:
         return 0
     for addr in addrs:
-        if env is None and _awnix_wm is not None:
-            _awnix_wm.close_window(addr, force_allow_chrome=True)
-        else:
-            subprocess.run(
-                ["hyprctl", "dispatch", "closewindow", f"address:{addr}"],
-                env=h_env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
+        _awnix_wm.close_window(addr, force_allow_chrome=True)
     return len(addrs)
 
 
@@ -6441,28 +6538,21 @@ def apply_overlay_command(
                     env=_hypr_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
                 )
         # Snap any XWayland Desk overlay window flush to 0,0 full logical monitor dimensions
-        if shutil.which("hyprctl"):
+        if _awnix_wm is not None:
             def _snap_web_overlay() -> None:
-                env = _hypr_env()
                 for delay in (0.15, 0.75, 1.8):
                     time.sleep(delay)
                     try:
-                        mons = json.loads(subprocess.check_output(["hyprctl", "monitors", "-j"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=1.0) or "[]")
+                        mons = _awnix_wm.hypr_json(["monitors"]) or []
                         mon = next((m for m in mons if m.get("focused")), mons[0] if mons else None)
                         mw = int(round((mon.get("width", 1920)) / max(0.5, float(mon.get("scale", 1.0))))) if mon else 1920
                         mh = int(round((mon.get("height", 1200)) / max(0.5, float(mon.get("scale", 1.0))))) if mon else 1200
-                        for addr in _list_web_overlay_window_addrs(env):
+                        for addr in _list_web_overlay_window_addrs():
                             snap_cmds = [
                                 f"dispatch resizewindowpixel exact {mw} {mh},address:{addr}",
                                 f"dispatch movewindowpixel exact 0 0,address:{addr}",
                             ]
-                            if _awnix_wm is not None:
-                                _awnix_wm.hypr_batch(snap_cmds)
-                            else:
-                                subprocess.run(
-                                    ["hyprctl", "--batch", "; ".join(snap_cmds)],
-                                    env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-                                )
+                            _awnix_wm.hypr_batch(snap_cmds)
                     except Exception:
                         pass
             threading.Thread(target=_snap_web_overlay, daemon=True, name="snap-web-overlay").start()
@@ -6670,7 +6760,7 @@ def build_awdive_theme_payload(
     ):
         if k in eff_theme:
             payload[k] = eff_theme[k]
-    payload["accent_primary"] = str(payload.get("accent") or "#00e5ff")
+    payload["accent_primary"] = str(payload.get("accent") or "#6ea8fe")
     payload["accent_secondary"] = str(payload.get("accent_alt") or payload["accent_primary"])
     return payload
 
@@ -6908,12 +6998,16 @@ def apply_ui_shell(
                     [str(lbin / "awnix-radial"), "--set-mode", "power"],
                     env=_hypr_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
                 )
-            if shutil.which("hyprctl"):
-                for cls_re in (r"class:^chrome-uprize\.aitherium\.com", r"title:^UprizeOS"):
-                    subprocess.run(
-                        ["hyprctl", "dispatch", "closewindow", cls_re],
-                        env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-                    )
+            if _awnix_wm is not None:
+                try:
+                    for cl in (_awnix_wm.list_clients() or []):
+                        cls = str(cl.get("class") or "")
+                        title_c = str(cl.get("title") or "")
+                        addr = str(cl.get("address") or "").strip()
+                        if addr and (re.match(r"^chrome-uprize\.aitherium\.com", cls) or re.match(r"^UprizeOS", title_c)):
+                            _awnix_wm.close_window(addr, force_allow_chrome=True)
+                except Exception:
+                    pass
         elif open_surface and target == "hearth":
             # Start-Ready-Then-Retire: ensure Hearth is live & mapped BEFORE stopping UprizeOS!
             if hearth_bg_bin.exists():
@@ -6996,12 +7090,15 @@ def apply_ui_shell(
                 "awnix-shell-mode --bottom-dock",
             ):
                 _kill_matching_procs(cpat)
-            if shutil.which("hyprctl"):
-                for cls_re in (r"class:^chrome-uprize\.aitherium\.com",):
-                    subprocess.run(
-                        ["hyprctl", "dispatch", "closewindow", cls_re],
-                        env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-                    )
+            if _awnix_wm is not None:
+                try:
+                    for cl in (_awnix_wm.list_clients() or []):
+                        cls = str(cl.get("class") or "")
+                        addr = str(cl.get("address") or "").strip()
+                        if addr and re.match(r"^chrome-uprize\.aitherium\.com", cls):
+                            _awnix_wm.close_window(addr, force_allow_chrome=True)
+                except Exception:
+                    pass
         # Notify live supervisor daemon (returns <50ms async ack) so in-memory state stays synced
         cfg_patch: Dict[str, Any] = {
             "ui_shell": target,

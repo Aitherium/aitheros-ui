@@ -30,18 +30,18 @@
     },
     aitheros: {
       stage: "aitheros",
-      bgCenter: "#091826",
-      bgMid: "#060c14",
-      bgOuter: "#05080f",
-      bgVoid: "#05070c",
-      pri: [0, 229, 255],
-      sec: [139, 92, 246],
-      hi: [103, 240, 255],
-      coreWhite: [240, 252, 255],
-      dot: [72, 214, 248],
-      hexPri: "#00e5ff",
-      hexSec: "#8b5cf6",
-      hexHi: "#67f0ff",
+      bgCenter: "#1f2228",
+      bgMid: "#16181c",
+      bgOuter: "#131518",
+      bgVoid: "#111214",
+      pri: [110, 168, 254],
+      sec: [144, 150, 162],
+      hi: [156, 194, 254],
+      coreWhite: [230, 232, 236],
+      dot: [110, 168, 254],
+      hexPri: "#6ea8fe",
+      hexSec: "#9096a2",
+      hexHi: "#9cc2fe",
       bottomPad: 64,
     },
     uprizeos: {
@@ -397,20 +397,20 @@
         stage: "aitheros",
         bottom_pad: 64,
         palette: {
-          bg_void: "#05070c",
-          bg_mid: "#060c14",
-          bg_center: "#091826",
-          primary: "#00e5ff",
-          secondary: "#8b5cf6",
-          highlight: "#67f0ff",
+          bg_void: "#111214",
+          bg_mid: "#16181c",
+          bg_center: "#1f2228",
+          primary: "#6ea8fe",
+          secondary: "#9096a2",
+          highlight: "#9cc2fe",
         },
       });
       setTemporaryHeadline("Expanding into AitherOS…", 2600);
     } else if (t === "uprizeos") {
       spawnSupernova(origin.x, origin.y);
       spawnShockwave(origin.x, origin.y, 340, STAGE_THEMES.uprizeos.pri);
-      spawnShockwave(origin.x, origin.y, 240, [0, 229, 255]);
-      spawnShockwave(origin.x, origin.y, 160, [244, 114, 182]);
+      spawnShockwave(origin.x, origin.y, 240, [110, 168, 254]);
+      spawnShockwave(origin.x, origin.y, 160, [144, 150, 162]);
       applyShellProfile({
         stage: "uprizeos",
         bottom_pad: 64,
@@ -987,6 +987,84 @@
     bodyEl.appendChild(form);
   }
 
+  function openStudyRenameModal(currentLabel) {
+    if (typeof window.showInputModal === "function") {
+      return window.showInputModal({
+        title: "Rename Study Block",
+        message: "Enter a short subject label:",
+        defaultValue: String(currentLabel || ""),
+        placeholder: "Subject label",
+        confirmLabel: "Rename",
+      });
+    }
+    return new Promise((resolve) => {
+      const backdrop = document.createElement("div");
+      backdrop.className = "hearth-fallback-modal-backdrop";
+      backdrop.setAttribute("role", "dialog");
+      backdrop.setAttribute("aria-modal", "true");
+
+      const card = document.createElement("div");
+      card.className = "hearth-fallback-modal-card";
+
+      const titleEl = document.createElement("div");
+      titleEl.className = "hearth-fallback-modal-title";
+      titleEl.textContent = "Rename Study Block";
+
+      const inp = document.createElement("input");
+      inp.type = "text";
+      inp.className = "hearth-fallback-modal-input";
+      inp.value = String(currentLabel || "");
+      inp.placeholder = "Subject label";
+
+      const actions = document.createElement("div");
+      actions.className = "hearth-fallback-modal-actions";
+
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "hearth-fallback-modal-btn";
+      cancelBtn.textContent = "Cancel";
+
+      const okBtn = document.createElement("button");
+      okBtn.type = "button";
+      okBtn.className = "hearth-fallback-modal-btn primary";
+      okBtn.textContent = "Rename";
+
+      let settled = false;
+      const finish = (val) => {
+        if (settled) return;
+        settled = true;
+        backdrop.remove();
+        resolve(val);
+      };
+
+      cancelBtn.addEventListener("click", () => finish(null));
+      okBtn.addEventListener("click", () => finish(inp.value.trim()));
+      backdrop.addEventListener("click", (ev) => {
+        if (ev.target === backdrop) finish(null);
+      });
+      inp.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          finish(inp.value.trim());
+        } else if (ev.key === "Escape") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          finish(null);
+        }
+      });
+
+      actions.appendChild(cancelBtn);
+      actions.appendChild(okBtn);
+      card.appendChild(titleEl);
+      card.appendChild(inp);
+      card.appendChild(actions);
+      backdrop.appendChild(card);
+      document.body.appendChild(backdrop);
+      setTimeout(() => { inp.focus(); inp.select(); }, 0);
+    });
+  }
+
   function renderStudyPlannerWidget(card, data, bodyEl, badgeEl) {
     const days = Array.isArray(data.days) && data.days.length === 7 ? data.days : ["M", "T", "W", "T", "F", "S", "S"];
     const slots = Array.isArray(data.slots) && data.slots.length === 3 ? data.slots : ["AM", "PM", "Eve"];
@@ -1054,8 +1132,8 @@
       chip.className = "study-leg-chip";
       chip.title = "Click to rename subject";
       chip.innerHTML = `<span class="study-leg-dot" style="background:${escapeHtml(item.color)}"></span><span>${escapeHtml(item.label)}</span>`;
-      chip.addEventListener("click", () => {
-        const renamed = window.prompt("Rename study block label:", item.label);
+      chip.addEventListener("click", async () => {
+        const renamed = await openStudyRenameModal(item.label);
         if (renamed && renamed.trim()) {
           item.label = renamed.trim().slice(0, 18);
           state.spaces[card.id] = data;
@@ -2090,10 +2168,10 @@
     const haloR = isAither ? 92 : 84;
     const halo = ctx.createRadialGradient(cx, cy - 4, 2, cx, cy - 4, haloR);
     if (isAither) {
-      halo.addColorStop(0.0, "rgba(244, 114, 182, 0.34)");
-      halo.addColorStop(0.42, "rgba(0, 229, 255, 0.22)");
-      halo.addColorStop(0.75, "rgba(139, 92, 246, 0.08)");
-      halo.addColorStop(1.0, "rgba(5, 7, 12, 0)");
+      halo.addColorStop(0.0, "rgba(156, 194, 254, 0.30)");
+      halo.addColorStop(0.42, "rgba(110, 168, 254, 0.22)");
+      halo.addColorStop(0.75, "rgba(144, 150, 162, 0.08)");
+      halo.addColorStop(1.0, "rgba(17, 18, 20, 0)");
     } else {
       halo.addColorStop(0.0, "rgba(255, 214, 122, 0.42)");
       halo.addColorStop(0.42, "rgba(244, 162, 97, 0.22)");
@@ -2109,10 +2187,10 @@
     const outerH = 62 * stretch;
     const gOuter = ctx.createLinearGradient(cx, baseY, cx + sway1, baseY - outerH);
     if (isAither) {
-      gOuter.addColorStop(0.0, "rgba(0, 180, 255, 0.92)");
-      gOuter.addColorStop(0.45, "rgba(0, 229, 255, 0.86)");
-      gOuter.addColorStop(0.82, "rgba(236, 72, 153, 0.64)");
-      gOuter.addColorStop(1.0, "rgba(244, 114, 182, 0.0)");
+      gOuter.addColorStop(0.0, "rgba(84, 134, 214, 0.90)");
+      gOuter.addColorStop(0.45, "rgba(110, 168, 254, 0.84)");
+      gOuter.addColorStop(0.82, "rgba(144, 150, 162, 0.54)");
+      gOuter.addColorStop(1.0, "rgba(156, 194, 254, 0.0)");
     } else {
       gOuter.addColorStop(0.0, "rgba(224, 98, 62, 0.92)");
       gOuter.addColorStop(0.48, "rgba(244, 162, 97, 0.88)");
@@ -2128,9 +2206,9 @@
     const lickDx = -sway2 * 1.15 + Math.sin(t * 4.8) * 5.5;
     const gLick = ctx.createLinearGradient(cx, baseY - 2, cx + lickDx, baseY - lickH);
     if (isAither) {
-      gLick.addColorStop(0.0, "rgba(236, 72, 153, 0.82)");
-      gLick.addColorStop(0.6, "rgba(244, 114, 182, 0.62)");
-      gLick.addColorStop(1.0, "rgba(0, 229, 255, 0.0)");
+      gLick.addColorStop(0.0, "rgba(144, 150, 162, 0.78)");
+      gLick.addColorStop(0.6, "rgba(156, 194, 254, 0.58)");
+      gLick.addColorStop(1.0, "rgba(110, 168, 254, 0.0)");
     } else {
       gLick.addColorStop(0.0, "rgba(244, 140, 72, 0.78)");
       gLick.addColorStop(0.6, "rgba(255, 196, 92, 0.56)");
@@ -2140,14 +2218,14 @@
     flamePath(18, lickH, lickDx, 1.08);
     ctx.fill();
 
-    // 4. Mid vibrant flame body (pink-magenta in AitherOS, warm gold in HomeOS)
+    // 4. Mid vibrant flame body (calm slate-blue in AitherOS, warm gold in HomeOS)
     const midH = 46 * (0.96 + 0.08 * Math.cos(t * 5.1));
     const gMid = ctx.createLinearGradient(cx, baseY - 2, cx + sway2 * 0.7, baseY - midH);
     if (isAither) {
-      gMid.addColorStop(0.0, "rgba(56, 189, 248, 0.96)");
-      gMid.addColorStop(0.45, "rgba(244, 114, 182, 0.95)");
-      gMid.addColorStop(0.85, "rgba(251, 182, 206, 0.65)");
-      gMid.addColorStop(1.0, "rgba(255, 240, 248, 0.0)");
+      gMid.addColorStop(0.0, "rgba(110, 168, 254, 0.94)");
+      gMid.addColorStop(0.45, "rgba(156, 194, 254, 0.92)");
+      gMid.addColorStop(0.85, "rgba(200, 212, 232, 0.65)");
+      gMid.addColorStop(1.0, "rgba(230, 232, 236, 0.0)");
     } else {
       gMid.addColorStop(0.0, "rgba(255, 179, 87, 0.96)");
       gMid.addColorStop(0.55, "rgba(255, 218, 128, 0.94)");
@@ -2160,8 +2238,8 @@
     // 5. White-hot inner heart
     const coreH = 26 * (0.95 + 0.07 * Math.sin(t * 6.4));
     const gCore = ctx.createLinearGradient(cx, baseY - 4, cx + sway2 * 0.3, baseY - coreH);
-    gCore.addColorStop(0.0, isAither ? "rgba(235, 252, 255, 0.98)" : "rgba(255, 253, 245, 0.98)");
-    gCore.addColorStop(0.65, isAither ? "rgba(255, 214, 238, 0.88)" : "rgba(255, 238, 188, 0.86)");
+    gCore.addColorStop(0.0, isAither ? "rgba(230, 232, 236, 0.98)" : "rgba(255, 253, 245, 0.98)");
+    gCore.addColorStop(0.65, isAither ? "rgba(196, 216, 248, 0.86)" : "rgba(255, 238, 188, 0.86)");
     gCore.addColorStop(1.0, "rgba(255, 255, 255, 0.0)");
     ctx.fillStyle = gCore;
     flamePath(8.5, coreH, sway2 * 0.3, 0.96);
@@ -2178,7 +2256,7 @@
       const alpha = Math.sin(phase * Math.PI) * 0.85;
       const r = (1 - phase * 0.6) * (isAither ? 2.1 : 1.9);
       const col = isAither
-        ? (i % 2 === 0 ? [0, 229, 255] : [244, 114, 182])
+        ? (i % 2 === 0 ? [110, 168, 254] : [144, 150, 162])
         : (i % 2 === 0 ? [255, 214, 122] : [244, 162, 97]);
       ctx.fillStyle = rgbaStr(col, alpha);
       ctx.beginPath();
@@ -2192,10 +2270,10 @@
     const particles = [];
     const palette = [
       [52, 211, 153],  // Uprize emerald
-      [0, 229, 255],   // Aither cyan
-      [244, 114, 182], // Aither pink
-      [255, 245, 220], // starlight white
-      [139, 92, 246],  // nebula violet
+      [110, 168, 254], // Aither calm blue
+      [156, 194, 254], // Aither highlight
+      [230, 232, 236], // soft starlight
+      [144, 150, 162], // muted slate
     ];
     for (let i = 0; i < 120; i++) {
       const arm = i % 3;
@@ -2227,8 +2305,8 @@
       const fg = ctx.createRadialGradient(sn.cx, sn.cy, 2, sn.cx, sn.cy, 60 + p * 460);
       fg.addColorStop(0.0, `rgba(255, 255, 255, ${flashAlpha * 0.9})`);
       fg.addColorStop(0.3, `rgba(52, 211, 153, ${flashAlpha * 0.55})`);
-      fg.addColorStop(0.65, `rgba(0, 229, 255, ${flashAlpha * 0.28})`);
-      fg.addColorStop(1.0, "rgba(3, 5, 8, 0)");
+      fg.addColorStop(0.65, `rgba(110, 168, 254, ${flashAlpha * 0.28})`);
+      fg.addColorStop(1.0, "rgba(17, 18, 20, 0)");
       ctx.fillStyle = fg;
       ctx.beginPath();
       ctx.arc(sn.cx, sn.cy, 60 + p * 460, 0, Math.PI * 2);
@@ -2262,8 +2340,8 @@
         const sy = cy + Math.sin(ang + t * 0.015) * rad * 0.68;
         const tw = 0.22 + 0.55 * (0.5 + 0.5 * Math.sin(t * (1.4 + (i % 5) * 0.4) + i));
         const col = isAither
-          ? (i % 3 === 0 ? [244, 114, 182] : [165, 243, 252])
-          : (i % 2 === 0 ? [110, 231, 183] : [165, 243, 252]);
+          ? (i % 3 === 0 ? [144, 150, 162] : [156, 194, 254])
+          : (i % 2 === 0 ? [110, 231, 183] : [156, 194, 254]);
         ctx.fillStyle = rgbaStr(col, tw);
         ctx.beginPath();
         ctx.arc(sx, sy, (i % 4 === 0) ? 1.5 : 0.95, 0, Math.PI * 2);
@@ -2280,7 +2358,7 @@
       ctx.beginPath();
       ctx.arc(cx, cy, rr + Math.sin(t * 0.6 + rr * 0.01) * 1.6, 0, Math.PI * 2);
       ctx.strokeStyle = isAither
-        ? rgbaStr(rr === 236 ? [244, 114, 182] : [0, 229, 255], alpha * 1.15)
+        ? rgbaStr(rr === 236 ? [144, 150, 162] : [110, 168, 254], alpha * 1.15)
         : rgbaStr(th.pri, alpha);
       ctx.lineWidth = 1;
       ctx.stroke();
@@ -2289,10 +2367,10 @@
     const pulse = 0.06 * Math.sin(t * 1.4);
     const outer = ctx.createRadialGradient(cx, cy, 4, cx, cy, 195);
     if (isAither) {
-      outer.addColorStop(0.0, `rgba(244, 114, 182, ${0.26 + pulse})`);
-      outer.addColorStop(0.32, "rgba(0, 229, 255, 0.18)");
-      outer.addColorStop(0.66, "rgba(139, 92, 246, 0.08)");
-      outer.addColorStop(1.0, "rgba(4, 3, 5, 0)");
+      outer.addColorStop(0.0, `rgba(156, 194, 254, ${0.22 + pulse})`);
+      outer.addColorStop(0.32, "rgba(110, 168, 254, 0.16)");
+      outer.addColorStop(0.66, "rgba(144, 150, 162, 0.08)");
+      outer.addColorStop(1.0, "rgba(17, 18, 20, 0)");
     } else {
       outer.addColorStop(0.0, rgbaStr(th.hi, 0.38 + pulse));
       outer.addColorStop(0.28, rgbaStr(th.pri, 0.19));
@@ -2304,7 +2382,7 @@
     ctx.arc(cx, cy, 195, 0, Math.PI * 2);
     ctx.fill();
 
-    // AitherOS nod to Planet / Space: subtle obsidian crescent planet + dual cyan/pink rings behind the plasma flame
+    // AitherOS nod to Planet / Space: subtle obsidian crescent planet + calm slate-blue rings behind the plasma flame
     if (isAither) {
       const orbAng = t * 0.72;
       const rx = 86;
@@ -2319,14 +2397,14 @@
         ctx.translate(cx, cy + 6);
         ctx.rotate(tilt);
         const mg = ctx.createRadialGradient(moonX, moonY, 0.5, moonX, moonY, 14);
-        mg.addColorStop(0, "rgba(255, 245, 252, 0.98)");
-        mg.addColorStop(0.4, "rgba(244, 114, 182, 0.72)");
-        mg.addColorStop(1, "rgba(0, 229, 255, 0)");
+        mg.addColorStop(0, "rgba(230, 232, 236, 0.98)");
+        mg.addColorStop(0.4, "rgba(156, 194, 254, 0.68)");
+        mg.addColorStop(1, "rgba(110, 168, 254, 0)");
         ctx.fillStyle = mg;
         ctx.beginPath();
         ctx.arc(moonX, moonY, 14, 0, Math.PI * 2);
         ctx.fill();
-        ctx.fillStyle = "rgba(255, 255, 255, 0.98)";
+        ctx.fillStyle = "rgba(230, 232, 236, 0.98)";
         ctx.beginPath();
         ctx.arc(moonX, moonY, 3.8, 0, Math.PI * 2);
         ctx.fill();
@@ -2341,42 +2419,42 @@
       ctx.rotate(tilt);
       ctx.beginPath();
       ctx.ellipse(0, 0, rx, ry, 0, Math.PI, Math.PI * 2);
-      ctx.strokeStyle = "rgba(0, 229, 255, 0.52)";
+      ctx.strokeStyle = "rgba(110, 168, 254, 0.52)";
       ctx.lineWidth = 1.6;
       ctx.stroke();
       ctx.beginPath();
       ctx.ellipse(0, 0, rx - 11, ry - 4.5, 0, Math.PI, Math.PI * 2);
-      ctx.strokeStyle = "rgba(244, 114, 182, 0.42)";
+      ctx.strokeStyle = "rgba(144, 150, 162, 0.42)";
       ctx.lineWidth = 1.1;
       ctx.stroke();
       ctx.restore();
 
-      // Planet silhouette with cyan/pink atmospheric rim-light
+      // Planet silhouette with calm slate-blue rim-light
       const pR = 38;
       const pGrad = ctx.createRadialGradient(cx - 14, cy - 8, 4, cx, cy + 6, pR);
-      pGrad.addColorStop(0.0, "rgba(18, 36, 58, 0.82)");
-      pGrad.addColorStop(0.65, "rgba(10, 14, 28, 0.92)");
-      pGrad.addColorStop(1.0, "rgba(236, 72, 153, 0.34)");
+      pGrad.addColorStop(0.0, "rgba(31, 34, 40, 0.85)");
+      pGrad.addColorStop(0.65, "rgba(22, 24, 28, 0.94)");
+      pGrad.addColorStop(1.0, "rgba(110, 168, 254, 0.28)");
       ctx.fillStyle = pGrad;
       ctx.beginPath();
       ctx.arc(cx, cy + 6, pR, 0, Math.PI * 2);
       ctx.fill();
 
-      // Subtle cyan crescent highlight on planet rim
+      // Subtle slate-blue crescent highlight on planet rim
       ctx.save();
       ctx.beginPath();
       ctx.arc(cx, cy + 6, pR, Math.PI * 0.92, Math.PI * 1.68);
-      ctx.strokeStyle = "rgba(103, 240, 255, 0.72)";
+      ctx.strokeStyle = "rgba(156, 194, 254, 0.72)";
       ctx.lineWidth = 1.8;
       ctx.stroke();
       ctx.beginPath();
       ctx.arc(cx, cy + 6, pR, -Math.PI * 0.18, Math.PI * 0.42);
-      ctx.strokeStyle = "rgba(244, 114, 182, 0.52)";
+      ctx.strokeStyle = "rgba(144, 150, 162, 0.48)";
       ctx.lineWidth = 1.4;
       ctx.stroke();
       ctx.restore();
 
-      // Pink & Blue Plasma Flame burning at the planet's heart
+      // Calm slate-blue flame burning at the planet's heart
       drawAnimatedFlame(cx, cy - 4, t, "aitheros");
 
       // Front half of planetary rings
@@ -2385,12 +2463,12 @@
       ctx.rotate(tilt);
       ctx.beginPath();
       ctx.ellipse(0, 0, rx, ry, 0, 0, Math.PI);
-      ctx.strokeStyle = "rgba(0, 229, 255, 0.68)";
+      ctx.strokeStyle = "rgba(110, 168, 254, 0.64)";
       ctx.lineWidth = 1.7;
       ctx.stroke();
       ctx.beginPath();
       ctx.ellipse(0, 0, rx - 11, ry - 4.5, 0, 0, Math.PI);
-      ctx.strokeStyle = "rgba(244, 114, 182, 0.54)";
+      ctx.strokeStyle = "rgba(144, 150, 162, 0.50)";
       ctx.lineWidth = 1.15;
       ctx.stroke();
       ctx.restore();
