@@ -1202,6 +1202,7 @@ def test_uprize_local_server_strips_uprizeos_basepath_for_next_chunks_and_api(tm
 def test_uprize_local_server_fallback_html_and_win_invalid_route(tmp_path: Path):
     """GET / serves calm-obsidian fallback HTML when web_dir is None and /api/win/<bad> returns 400."""
     import urllib.error
+    import urllib.parse
     import urllib.request
 
     ud = _load("uprize_desktop_fallback_and_win_test", "awnix-uprize-desktop")
@@ -1221,9 +1222,27 @@ def test_uprize_local_server_fallback_html_and_win_invalid_route(tmp_path: Path)
         assert "awnix-modal" in html
         assert "showConfirmModal" in html or "showInputModal" in html
 
+        with urllib.request.urlopen(f"{base}workspace", timeout=3.0) as r_spa:
+            assert r_spa.status == 200
+            assert "win-controls" in r_spa.read().decode("utf-8")
+
         with pytest.raises(urllib.error.HTTPError) as exc_404:
             urllib.request.urlopen(f"{base}missing-asset.js", timeout=3.0)
         assert exc_404.value.code == 404
+
+        with pytest.raises(urllib.error.HTTPError) as exc_api_404:
+            urllib.request.urlopen(f"{base}api/unknown", timeout=3.0)
+        assert exc_api_404.value.code == 404
+
+        # Raw TCP path traversal must return 403 even when web_dir is None
+        parsed_base = urllib.parse.urlparse(base)
+        for trav_path in ("/../etc/passwd", "/%2e%2e/etc/passwd", "/uprizeos/../etc/passwd", "/%2e%2e%5cetc%5cpasswd"):
+            with socket.create_connection((parsed_base.hostname, parsed_base.port), timeout=3.0) as sock:
+                sock.sendall(
+                    f"GET {trav_path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".encode("ascii")
+                )
+                resp_head = sock.recv(512).decode("utf-8", errors="replace").splitlines()[0]
+            assert " 403 " in resp_head, f"Expected 403 for {trav_path}, got {resp_head!r}"
 
         req_bad = urllib.request.Request(
             f"{base}api/win/invalid",
@@ -1254,6 +1273,10 @@ def test_uprize_local_server_fallback_html_and_win_invalid_route(tmp_path: Path)
         assert "win-controls" in html2
         assert "btn-win-close" in html2
         assert "awnix-modal" in html2
+
+        with pytest.raises(urllib.error.HTTPError) as exc_api_404_2:
+            urllib.request.urlopen(f"{base2}api/unknown", timeout=3.0)
+        assert exc_api_404_2.value.code == 404
     finally:
         srv2.stop()
 
