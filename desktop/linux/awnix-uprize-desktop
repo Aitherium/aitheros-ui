@@ -3015,6 +3015,14 @@ def _platform_route_workos(
         return _call("get_workos_posture", {
             "server_url": q1("server_url") or None,
             "secrets_url": q1("secrets_url") or None,
+            "tenant_id": q1("tenant_id") or None,
+        })
+
+    if path == "/api/workos/enroll" and m == "POST":
+        return _call("workos_enroll_workstation", {
+            "tenant_id": str(body.get("tenant_id") or "default"),
+            "org_name": str(body.get("org_name") or ""),
+            "server_url": body.get("server_url") or None,
         })
 
     if path == "/api/workos/domains":
@@ -3084,8 +3092,20 @@ def _platform_route_workos(
                     "store_path": sp,
                 })
             if act == "revoke":
+                tok = str(body.get("token") or "").strip()
+                pid = str(body.get("id") or body.get("principal_id") or "").strip()
+                if tok:
+                    return _call("awiam_revoke_token", {
+                        "token": tok,
+                        "store_path": sp,
+                    })
+                if pid:
+                    return _call("awiam_deactivate_principal", {
+                        "principal_id": pid,
+                        "store_path": sp,
+                    })
                 return _call("awiam_revoke_token", {
-                    "token": str(body.get("token") or ""),
+                    "token": "",
                     "store_path": sp,
                 })
             return 400, {"ok": False, "error": f"unsupported_iam_action: {act}"}
@@ -3211,6 +3231,146 @@ def _platform_route_workos(
             "scope_id": q1("scope_id", ""),
         })
 
+    # ── AuthKit Bridge Routes (P1-1) ─────────────────────────────────────────
+    if path == "/api/workos/authkit/status" and m == "GET":
+        return _call("workos_authkit_status", {
+            "tenant_id": q1("tenant_id", "default"),
+            "server_url": q1("server_url") or None,
+        })
+
+    if path == "/api/workos/authkit/sessions" and m == "GET":
+        return _call("workos_authkit_list_sessions", {
+            "tenant_id": q1("tenant_id", "default"),
+            "server_url": q1("server_url") or None,
+        })
+
+    if path == "/api/workos/authkit/sessions/revoke" and m == "POST":
+        return _call("workos_authkit_revoke_session", {
+            "session_id": str(body.get("session_id") or body.get("id") or ""),
+            "tenant_id": str(body.get("tenant_id") or "default"),
+            "server_url": body.get("server_url") or None,
+        })
+
+    if path == "/api/workos/authkit/invites":
+        if m == "GET":
+            return _call("workos_authkit_list_invites", {
+                "tenant_id": q1("tenant_id", "default"),
+                "server_url": q1("server_url") or None,
+            })
+        if m == "POST":
+            act = str(body.get("action") or "create").strip().lower()
+            if act in ("revoke", "delete", "remove"):
+                return _call("workos_authkit_revoke_invite", {
+                    "invite_id": str(body.get("invite_id") or body.get("id") or ""),
+                    "tenant_id": str(body.get("tenant_id") or "default"),
+                    "server_url": body.get("server_url") or None,
+                })
+            exp_h, err_exp = _safe_int_param(body.get("expires_hours"), 168, min_val=1, max_val=8760, field="expires_hours")
+            if err_exp is not None:
+                return err_exp
+            return _call("workos_authkit_create_invite", {
+                "email": str(body.get("email") or ""),
+                "role": str(body.get("role") or "member"),
+                "tenant_id": str(body.get("tenant_id") or "default"),
+                "expires_hours": exp_h,
+                "note": str(body.get("note") or ""),
+                "server_url": body.get("server_url") or None,
+            })
+        if m == "DELETE":
+            return _call("workos_authkit_revoke_invite", {
+                "invite_id": q1("invite_id") or q1("id") or str(body.get("invite_id") or body.get("id") or ""),
+                "tenant_id": q1("tenant_id") or str(body.get("tenant_id") or "default"),
+                "server_url": q1("server_url") or body.get("server_url") or None,
+            })
+
+    if path == "/api/workos/authkit/mfa-policy":
+        if m == "GET":
+            return _call("workos_authkit_get_mfa_policies", {
+                "tenant_id": q1("tenant_id", "default"),
+                "server_url": q1("server_url") or None,
+            })
+        if m == "POST":
+            grace_val: Optional[int] = None
+            if body.get("grace_period_days") is not None:
+                grace_parsed, err_g = _safe_int_param(body.get("grace_period_days"), 14, min_val=0, max_val=365, field="grace_period_days")
+                if err_g is not None:
+                    return err_g
+                grace_val = grace_parsed
+            return _call("workos_authkit_set_mfa_policy", {
+                "role": str(body.get("role") or ""),
+                "required": bool(body.get("required", False)),
+                "methods": body.get("methods"),
+                "tenant_id": str(body.get("tenant_id") or "default"),
+                "policy": body.get("policy") or None,
+                "grace_period_days": grace_val,
+                "server_url": body.get("server_url") or None,
+            })
+
+    # ── Radar Security Bridge Routes (P1-2) ──────────────────────────────────
+    if path == "/api/workos/radar/policy":
+        if m == "GET":
+            return _call("workos_radar_get_policy", {
+                "tenant_id": q1("tenant_id", "default"),
+                "server_url": q1("server_url") or None,
+            })
+        if m == "POST":
+            return _call("workos_radar_update_policy", {
+                "payload": body,
+                "tenant_id": str(body.get("tenant_id") or "default"),
+                "server_url": body.get("server_url") or None,
+            })
+
+    if path == "/api/workos/radar/events":
+        if m == "GET":
+            raw_lim = (query.get("limit") or [""])[0]
+            lim, err_lim = _safe_int_param(raw_lim, 50, min_val=1, max_val=500, field="limit")
+            if err_lim is not None:
+                return err_lim
+            return _call("workos_radar_list_events", {
+                "tenant_id": q1("tenant_id", "default"),
+                "limit": lim,
+                "server_url": q1("server_url") or None,
+            })
+        if m == "POST":
+            return _call("workos_radar_record_event", {
+                "payload": body,
+                "tenant_id": str(body.get("tenant_id") or "default"),
+                "server_url": body.get("server_url") or None,
+            })
+
+    if path == "/api/workos/radar/blocklist":
+        if m == "GET":
+            return _call("workos_radar_list_blocklist", {
+                "tenant_id": q1("tenant_id", "default"),
+                "entry_type": q1("entry_type") or q1("type", ""),
+                "server_url": q1("server_url") or None,
+            })
+        if m == "POST":
+            act = str(body.get("action") or "add").strip().lower()
+            if act in ("remove", "delete", "unblock"):
+                return _call("workos_radar_remove_blocklist_entry", {
+                    "entry_id": str(body.get("id") or body.get("entry_id") or ""),
+                    "entry_type": str(body.get("entry_type") or body.get("type") or ""),
+                    "value": str(body.get("value") or ""),
+                    "tenant_id": str(body.get("tenant_id") or "default"),
+                    "server_url": body.get("server_url") or None,
+                })
+            return _call("workos_radar_add_blocklist_entry", {
+                "entry_type": str(body.get("entry_type") or body.get("type") or ""),
+                "value": str(body.get("value") or ""),
+                "reason": str(body.get("reason") or ""),
+                "tenant_id": str(body.get("tenant_id") or "default"),
+                "server_url": body.get("server_url") or None,
+            })
+        if m == "DELETE":
+            return _call("workos_radar_remove_blocklist_entry", {
+                "entry_id": q1("id") or q1("entry_id") or str(body.get("id") or body.get("entry_id") or ""),
+                "entry_type": q1("entry_type") or q1("type") or str(body.get("entry_type") or body.get("type") or ""),
+                "value": q1("value") or str(body.get("value") or ""),
+                "tenant_id": q1("tenant_id") or str(body.get("tenant_id") or "default"),
+                "server_url": q1("server_url") or body.get("server_url") or None,
+            })
+
     return None
 
 
@@ -3323,7 +3483,7 @@ class UprizeLocalWebServer:
                     self._send_text(render_zeroauthy_callback_html(res), "text/html; charset=utf-8", code=200 if res.get("ok") else 400)
                     return True
                 body: Dict[str, Any] = {}
-                if method in ("POST", "PATCH"):
+                if method in ("POST", "PATCH", "DELETE"):
                     limit = PLATFORM_MAX_IMPORT_BODY if path.endswith("/salescompel/import") else PLATFORM_MAX_BODY
                     raw_cl = self.headers.get("Content-Length")
                     if raw_cl is not None and str(raw_cl).strip() != "":
@@ -3387,7 +3547,7 @@ class UprizeLocalWebServer:
                         if origin:
                             self.send_header("Access-Control-Allow-Origin", origin)
                             self.send_header("Vary", "Origin")
-                        self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, OPTIONS")
+                        self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
                         self.send_header("Access-Control-Allow-Headers", "Content-Type")
                         self.send_header("Content-Length", "0")
                         self.end_headers()
@@ -3411,6 +3571,10 @@ class UprizeLocalWebServer:
 
             def do_PATCH(self) -> None:
                 if not self._platform_dispatch("PATCH"):
+                    self._send_json({"ok": False, "error": "Not found"}, code=404)
+
+            def do_DELETE(self) -> None:
+                if not self._platform_dispatch("DELETE"):
                     self._send_json({"ok": False, "error": "Not found"}, code=404)
 
             def do_GET(self) -> None:

@@ -18,12 +18,14 @@ Security invariants:
 """
 from __future__ import annotations
 
+import getpass
 import ipaddress
 import json
 import os
 import re
 import secrets
 import shutil
+import socket
 import sqlite3
 import ssl
 import subprocess
@@ -39,6 +41,16 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 DEFAULT_FAIRIES_IDENTITY_URL = "http://127.0.0.1:8115"
 DEFAULT_FAIRIES_SECRETS_URL = "http://127.0.0.1:8111"
+FAIRIES_IDENTITY_CANDIDATES: Tuple[str, ...] = (
+    "https://idp.aitherium.com",
+    "https://100.64.0.2:8115",
+    "http://127.0.0.1:8115",
+)
+FAIRIES_SECRETS_CANDIDATES: Tuple[str, ...] = (
+    "https://100.64.0.2:8111",
+    "http://127.0.0.1:8111",
+)
+DISCOVERY_CACHE_TTL_S = 10.0
 DEFAULT_TENANT_ID = "default"
 PROBE_TIMEOUT_S = 0.8
 REST_TIMEOUT_S = 5.0
@@ -53,7 +65,23 @@ VALID_PORTAL_INTENTS = frozenset({
     "certificate_renewal",
 })
 VALID_SSO_TYPES = frozenset({"saml", "oidc", "SAML", "OIDC"})
+VALID_MFA_METHODS = frozenset({"webauthn", "totp", "passkey", "recovery_code", "sms"})
+VALID_MFA_POLICIES = frozenset({"strict", "required", "nudge", "disabled"})
+VALID_RADAR_ENTRY_TYPES = frozenset({"ip", "domain", "email", "user_agent"})
 LOCAL_BRICKS = ("awiam", "awdit", "awseal", "awshare", "awbac", "awpermit")
+
+DEFAULT_RADAR_POLICY: Dict[str, Any] = {
+    "brute_force_max_attempts": 5,
+    "brute_force_window_s": 900,
+    "impossible_travel_enabled": True,
+    "bot_protection_enabled": True,
+    "block_disposable_email": True,
+}
+DEFAULT_MFA_POLICIES: Tuple[Dict[str, Any], ...] = (
+    {"role": "admin", "required": True, "policy": "required", "methods": ["webauthn", "totp"], "grace_period_days": 0},
+    {"role": "operator", "required": True, "policy": "required", "methods": ["webauthn", "totp"], "grace_period_days": 7},
+    {"role": "member", "required": False, "policy": "nudge", "methods": ["webauthn", "totp"], "grace_period_days": 14},
+)
 
 _TENANT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _DOMAIN_RE = re.compile(r"^(?=.{3,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
@@ -61,6 +89,8 @@ _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/+-]{0,127}$")
 _EVENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _FIELD_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
 _HEX_KEY_RE = re.compile(r"^[0-9a-fA-F]{32,128}$")
+_EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}$")
+_ROLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 # Allowlisted metadata keys for AitherSecrets responses — raw values are NEVER passed through.
 _SECRET_METADATA_ALLOWLIST = frozenset({
@@ -146,30 +176,110 @@ def _read_json(path: Path) -> Dict[str, Any]:
     return {}
 
 
+_DISCOVERY_CACHE: Dict[Tuple[str, str, Tuple[str, ...], int], Tuple[str, float]] = {}
+_DISCOVERY_LOCK = threading.RLock()
+
+
+def _clear_discovery_cache() -> None:
+    with _DISCOVERY_LOCK:
+        _DISCOVERY_CACHE.clear()
+
+
+def _workos_cfg_path(home_dir: Path) -> Path:
+    return home_dir / ".config" / "awnix" / "workos" / "config.json"
+
+
 def _workos_cfg(home_dir: Path) -> Dict[str, Any]:
-    return _read_json(home_dir / ".config" / "awnix" / "workos" / "config.json")
+    return _read_json(_workos_cfg_path(home_dir))
+
+
+def _write_json_0600(path: Path, data: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    raw = json.dumps(data, indent=2, sort_keys=True) + "\n"
+    tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, raw.encode("utf-8"))
+    finally:
+        os.close(fd)
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(str(tmp), str(path))
+
+
+def _probe_candidates(
+    kind: str,
+    candidates: Tuple[str, ...],
+    probe_path: str,
+    fallback_url: str,
+    home_dir: Path,
+) -> str:
+    cache_key = (kind, str(home_dir), candidates, id(_http))
+    now = time.monotonic()
+    with _DISCOVERY_LOCK:
+        cached = _DISCOVERY_CACHE.get(cache_key)
+        if cached and now < cached[1]:
+            return cached[0]
+
+    selected = ""
+    reachable_fallback = ""
+    for raw_cand in candidates:
+        cand = _clean_url(raw_cand)
+        if not cand:
+            continue
+        res = _http("GET", f"{cand}{probe_path}", home_dir, timeout=PROBE_TIMEOUT_S)
+        st = res.get("status")
+        if st == 200:
+            selected = cand
+            break
+        if st in (401, 403) and not reachable_fallback:
+            reachable_fallback = cand
+
+    resolved = selected or reachable_fallback or fallback_url
+    with _DISCOVERY_LOCK:
+        _DISCOVERY_CACHE[cache_key] = (resolved, time.monotonic() + DISCOVERY_CACHE_TTL_S)
+    return resolved
 
 
 def _resolve_server_url(server_url: Optional[str], home_dir: Path) -> str:
     cfg = _workos_cfg(home_dir)
-    return (
+    explicit = (
         _clean_url(server_url)
         or _clean_url(os.environ.get("AWNIX_WORKOS_SERVER_URL"))
+        or _clean_url(os.environ.get("AITHER_WORKOS_SERVER_URL"))
         or _clean_url(os.environ.get("AITHER_IDENTITY_URL"))
         or _clean_url(os.environ.get("FAIRIES_SERVER_URL"))
         or _clean_url(cfg.get("server_url"))
-        or DEFAULT_FAIRIES_IDENTITY_URL
+    )
+    if explicit:
+        return explicit
+    return _probe_candidates(
+        "identity",
+        FAIRIES_IDENTITY_CANDIDATES,
+        "/v1/workos/status",
+        DEFAULT_FAIRIES_IDENTITY_URL,
+        home_dir,
     )
 
 
 def _resolve_secrets_url(secrets_url: Optional[str], home_dir: Path) -> str:
     cfg = _workos_cfg(home_dir)
-    return (
+    explicit = (
         _clean_url(secrets_url)
         or _clean_url(os.environ.get("AWNIX_SECRETS_URL"))
         or _clean_url(os.environ.get("AITHER_SECRETS_URL"))
         or _clean_url(cfg.get("secrets_url"))
-        or DEFAULT_FAIRIES_SECRETS_URL
+    )
+    if explicit:
+        return explicit
+    return _probe_candidates(
+        "secrets",
+        FAIRIES_SECRETS_CANDIDATES,
+        "/health/detail",
+        DEFAULT_FAIRIES_SECRETS_URL,
+        home_dir,
     )
 
 
@@ -288,16 +398,44 @@ def _is_loopback(url: str) -> bool:
         return False
 
 
-def _ssl_context(url: str) -> Tuple[Optional[ssl.SSLContext], bool]:
+def _find_ca_bundle(home_dir: Optional[Path] = None) -> str:
+    candidates: List[Path] = []
+    for env_key in ("AITHER_CA_BUNDLE", "SSL_CERT_FILE"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            candidates.append(Path(val).expanduser())
+    if home_dir is not None:
+        candidates.extend([
+            home_dir / ".aither" / "tls" / "ca-bundle-with-fleet.pem",
+            home_dir / ".aither" / "aithernet-ca-bundle.pem",
+        ])
+    candidates.extend([
+        Path.home() / ".aither" / "tls" / "ca-bundle-with-fleet.pem",
+        Path.home() / ".aither" / "aithernet-ca-bundle.pem",
+        Path("/etc/aither/tls/ca-bundle-with-fleet.pem"),
+        Path("/etc/aither/ca.pem"),
+    ])
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return str(cand)
+        except OSError:
+            continue
+    return ""
+
+
+def _ssl_context(url: str, home_dir: Optional[Path] = None) -> Tuple[Optional[ssl.SSLContext], bool]:
     if not url.lower().startswith("https://"):
         return None, True
+    ca_bundle = _find_ca_bundle(home_dir)
+    if ca_bundle:
+        try:
+            ctx = ssl.create_default_context()
+            ctx.load_verify_locations(cafile=ca_bundle)
+            return ctx, True
+        except Exception:
+            pass
     if _is_loopback(url):
-        ca_bundle = os.environ.get("AITHER_CA_BUNDLE", "").strip()
-        if ca_bundle and Path(ca_bundle).is_file():
-            try:
-                return ssl.create_default_context(cafile=ca_bundle), True
-            except Exception:
-                pass
         return ssl._create_unverified_context(), False
     return ssl.create_default_context(), True
 
@@ -331,7 +469,7 @@ def _http(
     if payload is not None:
         data = json.dumps(payload).encode("utf-8")
         req_headers["Content-Type"] = "application/json"
-    ctx, verified = _ssl_context(url)
+    ctx, verified = _ssl_context(url, home_dir)
     req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
@@ -437,6 +575,68 @@ CREATE TABLE IF NOT EXISTS directory_sync_cache (
     users_json TEXT NOT NULL DEFAULT '[]',
     groups_json TEXT NOT NULL DEFAULT '[]'
 );
+CREATE TABLE IF NOT EXISTS authkit_sessions (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    subject TEXT NOT NULL DEFAULT '',
+    is_current INTEGER NOT NULL DEFAULT 0,
+    revoked INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    last_active TEXT NOT NULL,
+    expires_at TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS authkit_invites (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    email TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'member',
+    status TEXT NOT NULL DEFAULT 'pending',
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS authkit_mfa_policies (
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    role TEXT NOT NULL,
+    required INTEGER NOT NULL DEFAULT 0,
+    policy TEXT NOT NULL DEFAULT 'nudge',
+    methods_json TEXT NOT NULL DEFAULT '["webauthn","totp"]',
+    grace_period_days INTEGER NOT NULL DEFAULT 14,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, role)
+);
+CREATE TABLE IF NOT EXISTS radar_policies (
+    tenant_id TEXT PRIMARY KEY,
+    brute_force_max_attempts INTEGER NOT NULL DEFAULT 5,
+    brute_force_window_s INTEGER NOT NULL DEFAULT 900,
+    impossible_travel_enabled INTEGER NOT NULL DEFAULT 1,
+    bot_protection_enabled INTEGER NOT NULL DEFAULT 1,
+    block_disposable_email INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS radar_events (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    event_type TEXT NOT NULL,
+    verdict TEXT NOT NULL DEFAULT 'allow',
+    risk_score REAL NOT NULL DEFAULT 0.0,
+    ip_address TEXT NOT NULL DEFAULT '',
+    email TEXT NOT NULL DEFAULT '',
+    domain TEXT NOT NULL DEFAULT '',
+    user_agent TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS radar_blocklist (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    entry_type TEXT NOT NULL,
+    value TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    UNIQUE(tenant_id, entry_type, value)
+);
 """
 
 
@@ -495,31 +695,38 @@ def _probe_local_bricks(home_dir: Path) -> Dict[str, Dict[str, Any]]:
         entry: Dict[str, Any] = {
             "available": bool(bin_path),
             "path": bin_path,
+            "initialized": False,
         }
         if name == "awiam":
             st = _awiam_store_path(home_dir)
             entry["store_path"] = str(st)
             entry["store_exists"] = st.is_file()
+            entry["initialized"] = entry["store_exists"]
         elif name == "awdit":
             lg = _awdit_log_path(home_dir)
             entry["log_path"] = str(lg)
             entry["log_exists"] = lg.is_file()
+            entry["initialized"] = entry["log_exists"]
         elif name == "awbac":
             pol = _awbac_policy_path(home_dir)
             entry["policy_path"] = str(pol)
             entry["policy_exists"] = pol.is_file()
+            entry["initialized"] = entry["policy_exists"]
         elif name == "awseal":
             kp = _awseal_key_path(home_dir)
             entry["key_path"] = str(kp)
             entry["key_exists"] = kp.is_file()
+            entry["initialized"] = entry["key_exists"]
         elif name == "awshare":
             bd = _awshare_bundles_dir(home_dir)
             entry["bundles_dir"] = str(bd)
             entry["bundles_exists"] = bd.is_dir()
+            entry["initialized"] = entry["bundles_exists"]
         elif name == "awpermit":
             pd = _awpermit_dir(home_dir)
             entry["permits_dir"] = str(pd)
             entry["permits_exists"] = pd.is_dir()
+            entry["initialized"] = entry["permits_exists"]
         bricks[name] = entry
     return bricks
 
@@ -528,16 +735,18 @@ def get_workos_posture(
     home: Optional[Any] = None,
     server_url: Optional[str] = None,
     secrets_url: Optional[str] = None,
+    tenant_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Live probe of FAIRIES Server (AitherIdentity + AitherSecrets) + real local aw* brick status."""
     t0 = time.monotonic()
     home_dir = _home(home)
     id_url = _resolve_server_url(server_url, home_dir)
     sec_url = _resolve_secrets_url(secrets_url, home_dir)
+    status_qs = f"?tenant_id={urllib.parse.quote(_clean_tenant(tenant_id), safe='')}" if tenant_id else ""
 
     try:
         with ThreadPoolExecutor(max_workers=2) as pool:
-            f_id = pool.submit(_http, "GET", f"{id_url}/v1/workos/status", home_dir, timeout=PROBE_TIMEOUT_S)
+            f_id = pool.submit(_http, "GET", f"{id_url}/v1/workos/status{status_qs}", home_dir, timeout=PROBE_TIMEOUT_S)
             f_sec = pool.submit(_http, "GET", f"{sec_url}/health/detail", home_dir, timeout=PROBE_TIMEOUT_S)
             id_res = f_id.result()
             sec_res = f_sec.result()
@@ -555,6 +764,8 @@ def get_workos_posture(
     local_counts = _local_counts(home_dir)
     principals_res = awiam_list_principals(home=home_dir)
     local_principals_count = len(principals_res.get("principals") or []) if principals_res.get("ok") else 0
+    cfg = _workos_cfg(home_dir)
+    enrolled_flag = bool(cfg.get("enrolled"))
 
     summary: Dict[str, Any]
     if identity_live and id_body:
@@ -573,6 +784,17 @@ def get_workos_posture(
     return {
         "ok": True,
         "mode": mode,
+        "enrolled": enrolled_flag,
+        "enrollment": {
+            "enrolled": enrolled_flag,
+            "tenant_id": str(cfg.get("tenant_id") or DEFAULT_TENANT_ID),
+            "org_name": str(cfg.get("org_name") or ""),
+            "org_pubkey": str(cfg.get("org_pubkey") or ""),
+            "workstation_pubkey": str(cfg.get("workstation_pubkey") or ""),
+            "enrolled_device_id": str(cfg.get("enrolled_device_id") or ""),
+            "enrolled_at": str(cfg.get("enrolled_at") or ""),
+            "mode": str(cfg.get("enrollment_mode") or ""),
+        },
         "fairies_server": {
             "identity": {
                 "url": id_url,
@@ -598,6 +820,7 @@ def get_workos_posture(
         },
         "bricks": bricks,
         "bricks_ready": sum(1 for b in bricks.values() if b.get("available")),
+        "bricks_initialized": sum(1 for b in bricks.values() if b.get("initialized")),
         "bricks_total": len(LOCAL_BRICKS),
         "summary": summary,
         "local_db": {
@@ -1262,7 +1485,7 @@ def ship_awdit_to_fairies(
     server_url: Optional[str] = None,
     limit: int = 100,
 ) -> Dict[str, Any]:
-    """Format local `awdit` records into OCSF JSON and ship to FAIRIES `POST /audit/events`."""
+    """Format local `awdit` records into OCSF JSON and ship to FAIRIES `POST /v1/workos/audit/events` (fallback `/audit/events`)."""
     home_dir = _home(home)
     tail_res = awdit_tail(limit=limit, home=home_dir, log_path=log_path, server_url=server_url)
     records = tail_res.get("records") or []
@@ -1274,8 +1497,15 @@ def ship_awdit_to_fairies(
     shipped = 0
     errors: List[str] = []
     mode = "local-sovereign"
+    target_endpoint = f"{id_url}/v1/workos/audit/events"
+    fallback_endpoint = f"{id_url}/audit/events"
+    used_endpoint = target_endpoint
+
     for ev in ocsf_events:
-        res = _http("POST", f"{id_url}/audit/events", home_dir, payload=ev, timeout=REST_TIMEOUT_S)
+        res = _http("POST", used_endpoint, home_dir, payload=ev, timeout=REST_TIMEOUT_S)
+        if res.get("status") in (404, 405) and used_endpoint != fallback_endpoint:
+            used_endpoint = fallback_endpoint
+            res = _http("POST", used_endpoint, home_dir, payload=ev, timeout=REST_TIMEOUT_S)
         if res.get("status") in (200, 201, 202):
             shipped += 1
             mode = "fairies-live"
@@ -1290,7 +1520,7 @@ def ship_awdit_to_fairies(
         "shipped": shipped,
         "formatted": len(ocsf_events),
         "errors": errors[:5],
-        "endpoint": f"{id_url}/audit/events",
+        "endpoint": used_endpoint,
         "events": ocsf_events,
     }
 
@@ -1416,7 +1646,17 @@ def get_trust_status(
     """Aggregate org pubkey, policy directory `awseal` verification, and `awshare` bundle manifests."""
     home_dir = _home(home)
     pk = awseal_pubkey(key_path=key_path, home=home_dir)
-    pdir = Path(policy_dir).expanduser() if policy_dir else (home_dir / ".config" / "awnix" / "workos" / "policy")
+    if policy_dir:
+        pdir = Path(policy_dir).expanduser()
+    else:
+        policy_sub = home_dir / ".config" / "awnix" / "workos" / "policy"
+        workos_root = home_dir / ".config" / "awnix" / "workos"
+        if (policy_sub / "awseal.json").is_file():
+            pdir = policy_sub
+        elif (workos_root / "awseal.json").is_file():
+            pdir = workos_root
+        else:
+            pdir = policy_sub
     seal_res: Dict[str, Any]
     if pdir.is_dir():
         seal_res = awseal_verify(pdir, expected_key=pk.get("pubkey") or "", home=home_dir)
@@ -1993,4 +2233,1678 @@ def workos_fga_check(
         "subject": subj,
         "relation": rel,
         "object": target,
+    }
+
+
+# ── 7. 1-Click Workstation Enrollment & Signed Policy Bootstrap (P0-3) ───────
+
+def _local_operator_id() -> str:
+    raw = ""
+    try:
+        raw = getpass.getuser() or ""
+    except Exception:
+        raw = os.environ.get("USER") or ""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "", raw.strip())[:64]
+    if cleaned and _ID_RE.fullmatch(cleaned):
+        return cleaned
+    return "operator"
+
+
+def _default_awbac_policy(operator_id: str) -> Dict[str, Any]:
+    return {
+        "roles": {
+            "viewer": {
+                "grants": ["audit:read:*", "domains:read:*", "sso:read:*", "status:read:*"],
+                "inherits": [],
+            },
+            "operator": {
+                "grants": ["directory:sync:*", "permits:verify:*", "radar:read:*", "secrets:metadata:*"],
+                "inherits": ["viewer"],
+            },
+            "admin": {
+                "grants": [
+                    "domains:write:*",
+                    "sso:write:*",
+                    "fga:write:*",
+                    "radar:write:*",
+                    "authkit:write:*",
+                    "policy:write:*",
+                ],
+                "inherits": ["operator"],
+            },
+        },
+        "subjects": {
+            operator_id: ["admin"],
+            "workstation:local": ["operator"],
+        },
+    }
+
+
+def _is_valid_awbac_policy(doc: Any) -> bool:
+    return (
+        isinstance(doc, dict)
+        and isinstance(doc.get("roles"), dict)
+        and isinstance(doc.get("subjects"), dict)
+    )
+
+
+def workos_enroll_workstation(
+    tenant_id: str = DEFAULT_TENANT_ID,
+    org_name: str = "",
+    server_url: Optional[str] = None,
+    home: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """1-click idempotent workstation enrollment + local aw* sovereign brick bootstrap.
+
+    Calls FAIRIES `POST /v1/workos/workstation/enroll` / `GET /v1/workos/workstation/bundle`
+    when live, or runs clean `local-sovereign` bootstrap when offline. Never fails hard if
+    `aw*` binaries are absent (e.g. headless CI runner) — reports `available: false` per brick.
+    """
+    home_dir = _home(home)
+    tid = _clean_tenant(tenant_id)
+    org_clean = str(org_name or "").strip()[:120]
+    local_user = _local_operator_id()
+    enrolled_at = _now_iso()
+
+    workos_dir = home_dir / ".config" / "awnix" / "workos"
+    workos_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    policy_subdir = workos_dir / "policy"
+    policy_subdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    prev_cfg = _workos_cfg(home_dir)
+    device_id = str(prev_cfg.get("enrolled_device_id") or "").strip() or _new_id("wkst")
+    steps: List[Dict[str, Any]] = []
+    bricks_initialized: Dict[str, Dict[str, Any]] = {}
+
+    # Step 1: Ensure local awseal keypair (idempotent — never overwrites existing key)
+    awseal_bin = _find_binary("awseal", home_dir)
+    key_path = _awseal_key_path(home_dir)
+    workstation_pubkey = ""
+    if awseal_bin:
+        key_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if not key_path.is_file():
+            kg = _run_cli([awseal_bin, "keygen", "--path", str(key_path)])
+            if kg["returncode"] == 0 and key_path.is_file():
+                try:
+                    os.chmod(key_path, 0o600)
+                except OSError:
+                    pass
+                steps.append({"step": "awseal_keygen", "ok": True, "available": True, "status": "created", "detail": str(key_path)})
+            else:
+                steps.append({
+                    "step": "awseal_keygen",
+                    "ok": False,
+                    "available": True,
+                    "status": "error",
+                    "detail": (kg["stderr"] or kg["error"] or "keygen_failed").strip()[:200],
+                })
+        else:
+            steps.append({"step": "awseal_keygen", "ok": True, "available": True, "status": "existing", "detail": str(key_path)})
+        pk_res = awseal_pubkey(key_path=key_path, home=home_dir)
+        workstation_pubkey = str(pk_res.get("pubkey") or "")
+    else:
+        steps.append({"step": "awseal_keygen", "ok": True, "available": False, "status": "unavailable", "detail": "awseal binary not installed"})
+
+    # Step 2: FAIRIES workstation enroll / signed trust bundle fetch (with offline fallback)
+    mode = "local-sovereign"
+    bundle: Dict[str, Any] = {}
+    id_url = _resolve_server_url(server_url, home_dir)
+    try:
+        hostname = socket.gethostname()[:128]
+    except Exception:
+        hostname = "workstation"
+
+    enroll_payload = {
+        "tenant_id": tid,
+        "org_name": org_clean,
+        "hostname": hostname,
+        "device_id": device_id,
+        "os_edition": "uprizeos",
+        "device_pubkey": workstation_pubkey,
+    }
+    en_res = _http("POST", f"{id_url}/v1/workos/workstation/enroll", home_dir, payload=enroll_payload, timeout=REST_TIMEOUT_S)
+    if en_res.get("status") in (200, 201) and isinstance(en_res.get("body"), dict):
+        bundle = dict(en_res["body"])
+        mode = "fairies-live"
+    if not bundle or not _is_valid_awbac_policy(bundle.get("awbac_policy")):
+        if en_res.get("status") is not None:
+            b_res = _http(
+                "GET",
+                f"{id_url}/v1/workos/workstation/bundle?tenant_id={urllib.parse.quote(tid, safe='')}&device_id={urllib.parse.quote(device_id, safe='')}",
+                home_dir,
+                timeout=REST_TIMEOUT_S,
+            )
+            if b_res.get("status") == 200 and isinstance(b_res.get("body"), dict):
+                merged = dict(b_res["body"])
+                merged.update({k: v for k, v in bundle.items() if v})
+                bundle = merged
+                mode = "fairies-live"
+
+    enrolled_device_id = str(bundle.get("enrolled_device_id") or bundle.get("device_id") or device_id)
+    server_org_pubkey = str(bundle.get("org_pubkey") or "").strip()
+    org_pubkey = server_org_pubkey or workstation_pubkey
+    signature_alg = str(bundle.get("signature_alg") or "").strip()
+
+    steps.append({
+        "step": "fairies_bundle",
+        "ok": True,
+        "status": "synced" if mode == "fairies-live" else "offline_fallback",
+        "detail": f"{id_url} ({signature_alg or 'local'})" if mode == "fairies-live" else "FAIRIES offline — using local-sovereign bootstrap",
+    })
+
+    # Cache any FGA warrants received in the signed bundle into local SQLite
+    server_warrants = bundle.get("fga_warrants")
+    if isinstance(server_warrants, list) and server_warrants:
+        try:
+            with _DB_LOCK:
+                conn = _open_db(home_dir)
+                try:
+                    for w in server_warrants:
+                        if not isinstance(w, dict):
+                            continue
+                        subj = str(w.get("subject") or "").strip()
+                        if not subj and w.get("subject_id"):
+                            subj = f"{str(w.get('subject_type') or 'user').strip()}:{str(w.get('subject_id')).strip()}"
+                        rel = str(w.get("relation") or "").strip()
+                        obj = str(w.get("object") or "").strip()
+                        if not obj and w.get("resource_id"):
+                            obj = f"{str(w.get('resource_type') or 'resource').strip()}:{str(w.get('resource_id')).strip()}"
+                        if subj and rel and obj:
+                            wid = str(w.get("id") or _new_id("war"))
+                            conn.execute(
+                                "INSERT OR IGNORE INTO fga_warrants (id, tenant_id, subject, relation, object, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                                (wid, tid, subj, rel, obj, str(w.get("created_at") or enrolled_at)),
+                            )
+                    conn.commit()
+                finally:
+                    conn.close()
+        except Exception:
+            pass
+
+    # Step 3: Write awbac policy (synced from FAIRIES or default enterprise least-privilege)
+    pol_path = _awbac_policy_path(home_dir)
+    pol_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    server_policy = bundle.get("awbac_policy")
+    if _is_valid_awbac_policy(server_policy):
+        policy_doc = server_policy
+        pol_status = "synced"
+    elif pol_path.is_file() and _is_valid_awbac_policy(_read_json(pol_path)):
+        policy_doc = _read_json(pol_path)
+        pol_status = "existing"
+    else:
+        policy_doc = _default_awbac_policy(local_user)
+        pol_status = "written"
+
+    pol_text = json.dumps(policy_doc, indent=2, sort_keys=True) + "\n"
+    pol_path.write_text(pol_text, encoding="utf-8")
+    (policy_subdir / "awbac-policy.json").write_text(pol_text, encoding="utf-8")
+    awbac_avail = bool(_find_binary("awbac", home_dir))
+    bricks_initialized["awbac"] = {
+        "available": awbac_avail,
+        "initialized": pol_path.is_file(),
+        "policy_path": str(pol_path),
+        "status": pol_status if awbac_avail else "policy_written_cli_unavailable",
+    }
+    steps.append({"step": "awbac_policy", "ok": True, "available": awbac_avail, "status": pol_status, "detail": str(pol_path)})
+
+    # Step 4: Persist enrollment metadata to config.json BEFORE sealing workos_dir
+    if not signature_alg:
+        signature_alg = "local-awseal" if (awseal_bin and key_path.is_file()) else "none"
+    new_cfg = dict(prev_cfg)
+    new_cfg.update({
+        "enrolled": True,
+        "tenant_id": tid,
+        "org_name": org_clean or str(prev_cfg.get("org_name") or ""),
+        "enrolled_device_id": enrolled_device_id,
+        "org_pubkey": org_pubkey,
+        "workstation_pubkey": workstation_pubkey,
+        "signature_alg": signature_alg,
+        "enrollment_mode": mode,
+        "enrolled_at": enrolled_at,
+    })
+    if mode == "fairies-live":
+        new_cfg["enrolled_server_url"] = id_url
+    _write_json_0600(_workos_cfg_path(home_dir), new_cfg)
+
+    # Step 5: Seal policy_subdir first, then workos_dir so both verify cleanly
+    sealed = False
+    seal_detail = "awseal binary not installed"
+    if awseal_bin and key_path.is_file():
+        s_pol = _run_cli([awseal_bin, "sign", str(policy_subdir), "--subject", f"workos-policy:{tid}", "--key-path", str(key_path)])
+        s_root = _run_cli([awseal_bin, "sign", str(workos_dir), "--subject", f"workos-config:{tid}", "--key-path", str(key_path)])
+        sealed = s_pol["returncode"] == 0 and s_root["returncode"] == 0
+        seal_detail = str(workos_dir / "awseal.json") if sealed else (s_root["stderr"] or s_pol["stderr"] or "seal_failed").strip()[:200]
+        steps.append({"step": "awseal_sign", "ok": sealed, "available": True, "status": "sealed" if sealed else "error", "detail": seal_detail})
+    else:
+        steps.append({"step": "awseal_sign", "ok": True, "available": bool(awseal_bin), "status": "unavailable", "detail": seal_detail})
+
+    bricks_initialized["awseal"] = {
+        "available": bool(awseal_bin),
+        "initialized": key_path.is_file(),
+        "key_path": str(key_path),
+        "sealed": sealed,
+        "status": "sealed" if sealed else ("unavailable" if not awseal_bin else "unsealed"),
+    }
+
+    # Step 6: Sync initial principals into awiam store
+    awiam_bin = _find_binary("awiam", home_dir)
+    awiam_store = _awiam_store_path(home_dir)
+    if awiam_bin:
+        server_snapshot = bundle.get("awiam_snapshot")
+        iam_status = "bootstrapped"
+        if isinstance(server_snapshot, dict) and isinstance(server_snapshot.get("users"), list) and server_snapshot["users"]:
+            sync_r = sync_directory_to_awiam(server_snapshot, home=home_dir, store_path=awiam_store)
+            iam_status = "synced" if sync_r.get("ok") else "sync_error"
+        cur_principals = awiam_list_principals(home=home_dir, store_path=awiam_store)
+        existing_ids = {p["id"] for p in (cur_principals.get("principals") or [])}
+        if not existing_ids:
+            add_r = awiam_add_principal(local_user, email=f"{local_user}@workstation.local", home=home_dir, store_path=awiam_store)
+            if add_r.get("ok"):
+                existing_ids.add(local_user)
+                iam_status = "bootstrapped"
+            else:
+                iam_status = str(add_r.get("error") or "add_failed")
+        elif iam_status == "bootstrapped":
+            iam_status = "existing"
+        final_p = awiam_list_principals(home=home_dir, store_path=awiam_store)
+        p_count = int(final_p.get("count") or len(existing_ids))
+        bricks_initialized["awiam"] = {
+            "available": True,
+            "initialized": awiam_store.is_file(),
+            "store_path": str(awiam_store),
+            "principals_count": p_count,
+            "status": iam_status,
+        }
+        steps.append({"step": "awiam_sync", "ok": awiam_store.is_file(), "available": True, "status": iam_status, "detail": f"{p_count} principal(s)"})
+    else:
+        bricks_initialized["awiam"] = {
+            "available": False,
+            "initialized": awiam_store.is_file(),
+            "store_path": str(awiam_store),
+            "principals_count": 0,
+            "status": "unavailable",
+        }
+        steps.append({"step": "awiam_sync", "ok": True, "available": False, "status": "unavailable", "detail": "awiam binary not installed"})
+
+    # Step 7: Append workstation.enrolled event to awdit audit chain
+    awdit_bin = _find_binary("awdit", home_dir)
+    awdit_log = _awdit_log_path(home_dir)
+    if awdit_bin:
+        ev_r = awdit_append(
+            "workstation.enrolled",
+            actor=local_user,
+            action="enroll",
+            target=f"tenant:{tid}",
+            outcome="allow",
+            fields={"mode": mode, "device_id": enrolled_device_id, "org_name": org_clean or tid},
+            home=home_dir,
+            log_path=awdit_log,
+        )
+        bricks_initialized["awdit"] = {
+            "available": True,
+            "initialized": awdit_log.is_file(),
+            "log_path": str(awdit_log),
+            "event_hash": str(ev_r.get("hash") or ""),
+            "status": "appended" if ev_r.get("ok") else str(ev_r.get("error") or "append_failed"),
+        }
+        steps.append({
+            "step": "awdit_event",
+            "ok": bool(ev_r.get("ok")),
+            "available": True,
+            "status": "appended" if ev_r.get("ok") else "error",
+            "detail": str(ev_r.get("hash") or ev_r.get("error") or ""),
+        })
+    else:
+        bricks_initialized["awdit"] = {
+            "available": False,
+            "initialized": awdit_log.is_file(),
+            "log_path": str(awdit_log),
+            "event_hash": "",
+            "status": "unavailable",
+        }
+        steps.append({"step": "awdit_event", "ok": True, "available": False, "status": "unavailable", "detail": "awdit binary not installed"})
+
+    # Step 8: Ensure awshare and awpermit directories exist
+    share_dir = _awshare_bundles_dir(home_dir)
+    permit_dir = _awpermit_dir(home_dir)
+    share_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    permit_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    awshare_avail = bool(_find_binary("awshare", home_dir))
+    awpermit_avail = bool(_find_binary("awpermit", home_dir))
+    bricks_initialized["awshare"] = {
+        "available": awshare_avail,
+        "initialized": share_dir.is_dir(),
+        "bundles_dir": str(share_dir),
+        "status": "ready" if awshare_avail else "dir_ready_cli_unavailable",
+    }
+    bricks_initialized["awpermit"] = {
+        "available": awpermit_avail,
+        "initialized": permit_dir.is_dir(),
+        "permits_dir": str(permit_dir),
+        "status": "ready" if awpermit_avail else "dir_ready_cli_unavailable",
+    }
+    steps.append({
+        "step": "awshare_awpermit_dirs",
+        "ok": share_dir.is_dir() and permit_dir.is_dir(),
+        "available": awshare_avail and awpermit_avail,
+        "status": "ready",
+        "detail": f"{share_dir}, {permit_dir}",
+    })
+
+    # Ensure local SQLite DB exists with 0600 permissions
+    try:
+        with _DB_LOCK:
+            conn = _open_db(home_dir)
+            conn.close()
+    except Exception:
+        pass
+
+    posture = get_workos_posture(home=home_dir, server_url=server_url, tenant_id=tid)
+    init_count = sum(1 for b in bricks_initialized.values() if b.get("initialized"))
+    ready_count = sum(1 for b in bricks_initialized.values() if b.get("available"))
+
+    return {
+        "ok": True,
+        "mode": mode,
+        "enrolled": True,
+        "tenant_id": tid,
+        "org_name": new_cfg["org_name"],
+        "enrolled_device_id": enrolled_device_id,
+        "org_pubkey": org_pubkey,
+        "workstation_pubkey": workstation_pubkey,
+        "signature_alg": signature_alg,
+        "bricks_initialized": bricks_initialized,
+        "bricks_initialized_count": init_count,
+        "bricks_ready": ready_count,
+        "bricks_total": len(LOCAL_BRICKS),
+        "steps": steps,
+        "enrolled_at": enrolled_at,
+        "posture": posture,
+    }
+
+
+# ── 8. AuthKit Bridge (Passkeys, MFA Policies, Invites, Sessions) (P1-1) ─────
+
+def _seed_default_mfa_policies(conn: sqlite3.Connection, tid: str) -> None:
+    now = _now_iso()
+    for p in DEFAULT_MFA_POLICIES:
+        conn.execute(
+            """INSERT OR IGNORE INTO authkit_mfa_policies
+               (tenant_id, role, required, policy, methods_json, grace_period_days, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (
+                tid,
+                p["role"],
+                1 if p["required"] else 0,
+                p["policy"],
+                json.dumps(p["methods"]),
+                int(p["grace_period_days"]),
+                now,
+            ),
+        )
+
+
+def _normalize_mfa_policy_row(role: str, raw: Any) -> Dict[str, Any]:
+    if isinstance(raw, dict):
+        pol_str = str(raw.get("policy") or ("required" if raw.get("required") else "nudge")).strip().lower()
+        if pol_str not in VALID_MFA_POLICIES:
+            pol_str = "required" if raw.get("required") else "nudge"
+        req = bool(raw.get("required", pol_str in ("required", "strict")))
+        raw_methods = raw.get("methods")
+        if isinstance(raw_methods, str):
+            try:
+                raw_methods = json.loads(raw_methods)
+            except Exception:
+                raw_methods = ["webauthn", "totp"]
+        methods = [str(m).strip().lower() for m in (raw_methods if isinstance(raw_methods, list) else ["webauthn", "totp"]) if str(m).strip().lower() in VALID_MFA_METHODS]
+        if not methods:
+            methods = ["webauthn", "totp"]
+        return {
+            "role": str(raw.get("role") or role).strip(),
+            "required": req,
+            "policy": pol_str,
+            "methods": methods,
+            "grace_period_days": int(raw.get("grace_period_days", 0 if req else 14) or 0),
+            "updated_at": str(raw.get("updated_at") or ""),
+        }
+    pol_str = str(raw or "nudge").strip().lower()
+    req = pol_str in ("required", "strict")
+    return {
+        "role": role,
+        "required": req,
+        "policy": pol_str if pol_str in VALID_MFA_POLICIES else ("required" if req else "nudge"),
+        "methods": ["webauthn", "totp"],
+        "grace_period_days": 0 if req else 14,
+        "updated_at": "",
+    }
+
+
+def _parse_fairies_mfa_policies(body: Any) -> List[Dict[str, Any]]:
+    policies: List[Dict[str, Any]] = []
+    if isinstance(body, list):
+        for item in body:
+            if isinstance(item, dict) and item.get("role"):
+                policies.append(_normalize_mfa_policy_row(str(item["role"]), item))
+    elif isinstance(body, dict):
+        inner = body.get("policies") if isinstance(body.get("policies"), (dict, list)) else body
+        if isinstance(inner, list):
+            for item in inner:
+                if isinstance(item, dict) and item.get("role"):
+                    policies.append(_normalize_mfa_policy_row(str(item["role"]), item))
+        elif isinstance(inner, dict):
+            for role_key, val in inner.items():
+                if role_key in ("ok", "status", "count", "message", "tenant_id"):
+                    continue
+                policies.append(_normalize_mfa_policy_row(str(role_key), val))
+    return policies
+
+
+def _read_awiam_active_sessions(home_dir: Path) -> List[Dict[str, Any]]:
+    """Read active session metadata from local awiam store (hash prefixes only, NEVER raw tokens)."""
+    store = _awiam_store_path(home_dir)
+    doc = _read_json(store)
+    raw_sess = doc.get("sessions")
+    if not isinstance(raw_sess, dict):
+        return []
+    now_ts = time.time()
+    out: List[Dict[str, Any]] = []
+    for tok_hash, meta in raw_sess.items():
+        if not isinstance(meta, dict):
+            continue
+        exp = float(meta.get("expires") or 0)
+        if exp and exp < now_ts:
+            continue
+        issued = float(meta.get("issued") or now_ts)
+        sid = str(tok_hash)[:16]
+        out.append({
+            "id": sid,
+            "session_id": sid,
+            "subject": str(meta.get("subject") or ""),
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(issued)),
+            "last_active": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(issued)),
+            "expires_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(exp)) if exp else "",
+            "is_current": False,
+            "source": "awiam",
+        })
+    return out
+
+
+def _normalize_invite_record(raw: Dict[str, Any], tid: str) -> Dict[str, Any]:
+    raw_roles = raw.get("roles")
+    roles: List[str] = []
+    if isinstance(raw_roles, list):
+        roles = [str(r).strip() for r in raw_roles if str(r).strip()]
+    role = str(raw.get("role") or (roles[0] if roles else "member")).strip() or "member"
+    if not roles:
+        roles = [role]
+    revoked = bool(raw.get("revoked", False))
+    status = str(raw.get("status") or "").strip().lower()
+    if not status:
+        if revoked:
+            status = "revoked"
+        elif raw.get("consumable") is False:
+            status = "consumed"
+        else:
+            status = "pending"
+    return {
+        "id": str(raw.get("id") or ""),
+        "tenant_id": str(raw.get("tenant_id") or tid),
+        "email": str(raw.get("email") or ""),
+        "role": role,
+        "roles": roles,
+        "status": status,
+        "note": str(raw.get("note") or ""),
+        "created_at": str(raw.get("created_at") or ""),
+        "expires_at": str(raw.get("expires_at") or ""),
+        "consumable": bool(raw.get("consumable", status == "pending")),
+    }
+
+
+def workos_authkit_get_mfa_policies(
+    tenant_id: str = DEFAULT_TENANT_ID,
+    *,
+    home: Optional[Any] = None,
+    server_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    home_dir = _home(home)
+    tid = _clean_tenant(tenant_id)
+    id_url = _resolve_server_url(server_url, home_dir)
+    res = _http("GET", f"{id_url}/admin/2fa/policies", home_dir, timeout=REST_TIMEOUT_S)
+    if res.get("status") == 200 and res.get("body") is not None:
+        policies = _parse_fairies_mfa_policies(res["body"])
+        return {
+            "ok": True,
+            "mode": "fairies-live",
+            "tenant_id": tid,
+            "policies": policies,
+            "count": len(policies),
+        }
+
+    with _DB_LOCK:
+        conn = _open_db(home_dir)
+        try:
+            _seed_default_mfa_policies(conn, tid)
+            conn.commit()
+            rows = conn.execute(
+                "SELECT role, required, policy, methods_json, grace_period_days, updated_at FROM authkit_mfa_policies WHERE tenant_id=? ORDER BY role",
+                (tid,),
+            ).fetchall()
+            policies = []
+            for r in rows:
+                d = dict(r)
+                d["methods"] = d.pop("methods_json", '["webauthn","totp"]')
+                policies.append(_normalize_mfa_policy_row(d["role"], d))
+        finally:
+            conn.close()
+    return {
+        "ok": True,
+        "mode": "local-sovereign",
+        "tenant_id": tid,
+        "policies": policies,
+        "count": len(policies),
+    }
+
+
+def workos_authkit_set_mfa_policy(
+    role: str,
+    required: bool,
+    methods: Optional[List[str]] = None,
+    tenant_id: str = DEFAULT_TENANT_ID,
+    *,
+    policy: Optional[str] = None,
+    grace_period_days: Optional[int] = None,
+    home: Optional[Any] = None,
+    server_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    role_clean = str(role or "").strip().lower()
+    if not role_clean or not _ROLE_RE.fullmatch(role_clean):
+        return {"ok": False, "error": "invalid_role"}
+    req_bool = bool(required)
+    pol_clean = str(policy or "").strip().lower()
+    if pol_clean not in VALID_MFA_POLICIES:
+        pol_clean = "required" if req_bool else "nudge"
+    if methods is not None and not isinstance(methods, list):
+        return {"ok": False, "error": "invalid_methods"}
+    clean_methods = [
+        str(m).strip().lower()
+        for m in (methods if methods is not None else ["webauthn", "totp"])
+        if str(m).strip().lower() in VALID_MFA_METHODS
+    ]
+    if not clean_methods:
+        clean_methods = ["webauthn", "totp"]
+    grace = 0 if (grace_period_days is None and req_bool) else int(grace_period_days if grace_period_days is not None else 14)
+    grace = max(0, min(365, grace))
+
+    home_dir = _home(home)
+    tid = _clean_tenant(tenant_id)
+    id_url = _resolve_server_url(server_url, home_dir)
+    payload = {
+        "role": role_clean,
+        "required": req_bool,
+        "policy": pol_clean,
+        "methods": clean_methods,
+        "grace_period_days": grace,
+    }
+    res = _http(
+        "PUT",
+        f"{id_url}/admin/2fa/policies/{urllib.parse.quote(role_clean, safe='')}",
+        home_dir,
+        payload=payload,
+        timeout=REST_TIMEOUT_S,
+    )
+    if res.get("status") in (200, 201) and isinstance(res.get("body"), dict):
+        body_doc = res["body"]
+        pol_raw = body_doc.get("policy") if isinstance(body_doc.get("policy"), dict) else body_doc
+        normalized = _normalize_mfa_policy_row(role_clean, {**payload, **(pol_raw if isinstance(pol_raw, dict) else {})})
+        return {"ok": True, "mode": "fairies-live", "tenant_id": tid, "policy": normalized}
+
+    now = _now_iso()
+    with _DB_LOCK:
+        conn = _open_db(home_dir)
+        try:
+            _seed_default_mfa_policies(conn, tid)
+            conn.execute(
+                """INSERT INTO authkit_mfa_policies
+                   (tenant_id, role, required, policy, methods_json, grace_period_days, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(tenant_id, role) DO UPDATE SET
+                       required=excluded.required,
+                       policy=excluded.policy,
+                       methods_json=excluded.methods_json,
+                       grace_period_days=excluded.grace_period_days,
+                       updated_at=excluded.updated_at""",
+                (tid, role_clean, 1 if req_bool else 0, pol_clean, json.dumps(clean_methods), grace, now),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    return {
+        "ok": True,
+        "mode": "local-sovereign",
+        "tenant_id": tid,
+        "policy": {
+            "role": role_clean,
+            "required": req_bool,
+            "policy": pol_clean,
+            "methods": clean_methods,
+            "grace_period_days": grace,
+            "updated_at": now,
+        },
+    }
+
+
+def workos_authkit_list_sessions(
+    tenant_id: str = DEFAULT_TENANT_ID,
+    *,
+    home: Optional[Any] = None,
+    server_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    home_dir = _home(home)
+    tid = _clean_tenant(tenant_id)
+    id_url = _resolve_server_url(server_url, home_dir)
+    res = _http("GET", f"{id_url}/auth/me/sessions", home_dir, timeout=REST_TIMEOUT_S)
+    if res.get("status") == 200 and isinstance(res.get("body"), dict):
+        raw_list = res["body"].get("sessions") or []
+        sessions: List[Dict[str, Any]] = []
+        if isinstance(raw_list, list):
+            for s in raw_list:
+                if not isinstance(s, dict):
+                    continue
+                sid = str(s.get("id") or s.get("session_id") or "")
+                sessions.append({
+                    "id": sid,
+                    "session_id": sid,
+                    "subject": str(s.get("subject") or s.get("username") or ""),
+                    "created_at": str(s.get("created_at") or ""),
+                    "last_active": str(s.get("last_active") or s.get("last_activity") or ""),
+                    "expires_at": str(s.get("expires_at") or ""),
+                    "is_current": bool(s.get("is_current", False)),
+                    "source": "fairies",
+                })
+        return {"ok": True, "mode": "fairies-live", "tenant_id": tid, "sessions": sessions, "count": len(sessions)}
+
+    sessions = []
+    seen: set[str] = set()
+    with _DB_LOCK:
+        conn = _open_db(home_dir)
+        try:
+            rows = conn.execute(
+                "SELECT id, subject, is_current, created_at, last_active, expires_at FROM authkit_sessions WHERE tenant_id=? AND revoked=0 ORDER BY last_active DESC",
+                (tid,),
+            ).fetchall()
+            for r in rows:
+                sid = str(r["id"])
+                seen.add(sid)
+                sessions.append({
+                    "id": sid,
+                    "session_id": sid,
+                    "subject": str(r["subject"] or ""),
+                    "created_at": str(r["created_at"] or ""),
+                    "last_active": str(r["last_active"] or ""),
+                    "expires_at": str(r["expires_at"] or ""),
+                    "is_current": bool(r["is_current"]),
+                    "source": "local",
+                })
+        finally:
+            conn.close()
+    for aw_s in _read_awiam_active_sessions(home_dir):
+        if aw_s["id"] not in seen:
+            sessions.append(aw_s)
+    return {
+        "ok": True,
+        "mode": "local-sovereign",
+        "tenant_id": tid,
+        "sessions": sessions,
+        "count": len(sessions),
+    }
+
+
+def _is_generic_route_404(body: Any) -> bool:
+    if not isinstance(body, dict):
+        return True
+    detail = str(body.get("detail") or "").strip()
+    if detail == "Not Found":
+        return True
+    return body.get("error") == "not_found" and not detail
+
+
+def workos_authkit_revoke_session(
+    session_id: str,
+    tenant_id: str = DEFAULT_TENANT_ID,
+    *,
+    home: Optional[Any] = None,
+    server_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    sid = str(session_id or "").strip()
+    if not sid or (sid.lower() != "all" and not _ID_RE.fullmatch(sid)):
+        return {"ok": False, "revoked": False, "error": "invalid_session_id"}
+    home_dir = _home(home)
+    tid = _clean_tenant(tenant_id)
+    id_url = _resolve_server_url(server_url, home_dir)
+    res = _http(
+        "POST",
+        f"{id_url}/auth/me/sessions/revoke",
+        home_dir,
+        payload={"id": sid, "session_id": sid},
+        timeout=REST_TIMEOUT_S,
+    )
+    if res.get("status") in (200, 201) and isinstance(res.get("body"), dict):
+        cnt = int(res["body"].get("revoked", 1) or 0)
+        return {
+            "ok": True,
+            "mode": "fairies-live",
+            "tenant_id": tid,
+            "session_id": sid,
+            "revoked": cnt > 0,
+            "revoked_count": cnt,
+        }
+
+    revoked_count = 0
+    with _DB_LOCK:
+        conn = _open_db(home_dir)
+        try:
+            if sid.lower() == "all":
+                cur = conn.execute("UPDATE authkit_sessions SET revoked=1 WHERE tenant_id=? AND revoked=0", (tid,))
+            else:
+                cur = conn.execute("UPDATE authkit_sessions SET revoked=1 WHERE tenant_id=? AND id=? AND revoked=0", (tid, sid))
+            revoked_count += int(cur.rowcount or 0)
+            conn.commit()
+        finally:
+            conn.close()
+
+    # Also revoke matching hash-prefix session(s) in local awiam store.json if present
+    store = _awiam_store_path(home_dir)
+    if store.is_file():
+        try:
+            doc = _read_json(store)
+            sess_map = doc.get("sessions")
+            if isinstance(sess_map, dict) and sess_map:
+                if sid.lower() == "all":
+                    removed_keys = list(sess_map.keys())
+                else:
+                    removed_keys = [k for k in sess_map.keys() if k == sid or k.startswith(sid)]
+                if removed_keys:
+                    for k in removed_keys:
+                        sess_map.pop(k, None)
+                    revoked_count += len(removed_keys)
+                    _write_json_0600(store, doc)
+        except Exception:
+            pass
+
+    if revoked_count == 0 and res.get("status") == 404:
+        err_mode = "local-sovereign" if _is_generic_route_404(res.get("body")) else "fairies-live"
+        return {
+            "ok": False,
+            "mode": err_mode,
+            "tenant_id": tid,
+            "session_id": sid,
+            "revoked": False,
+            "revoked_count": 0,
+            "error": "session_not_found",
+        }
+
+    return {
+        "ok": True,
+        "mode": "local-sovereign",
+        "tenant_id": tid,
+        "session_id": sid,
+        "revoked": revoked_count > 0,
+        "revoked_count": revoked_count,
+    }
+
+
+def workos_authkit_list_invites(
+    tenant_id: str = DEFAULT_TENANT_ID,
+    *,
+    home: Optional[Any] = None,
+    server_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    home_dir = _home(home)
+    tid = _clean_tenant(tenant_id)
+    id_url = _resolve_server_url(server_url, home_dir)
+    res = _http("GET", f"{id_url}/admin/invites", home_dir, timeout=REST_TIMEOUT_S)
+    if res.get("status") == 200 and isinstance(res.get("body"), dict):
+        raw_inv = res["body"].get("invites") or []
+        invites = [_normalize_invite_record(it, tid) for it in raw_inv if isinstance(it, dict)]
+        return {"ok": True, "mode": "fairies-live", "tenant_id": tid, "invites": invites, "count": len(invites)}
+
+    with _DB_LOCK:
+        conn = _open_db(home_dir)
+        try:
+            rows = conn.execute(
+                "SELECT id, tenant_id, email, role, status, note, created_at, expires_at FROM authkit_invites WHERE tenant_id=? ORDER BY created_at DESC",
+                (tid,),
+            ).fetchall()
+            invites = [_normalize_invite_record(dict(r), tid) for r in rows]
+        finally:
+            conn.close()
+    return {"ok": True, "mode": "local-sovereign", "tenant_id": tid, "invites": invites, "count": len(invites)}
+
+
+def workos_authkit_create_invite(
+    email: str,
+    role: str = "member",
+    tenant_id: str = DEFAULT_TENANT_ID,
+    *,
+    expires_hours: int = 168,
+    note: str = "",
+    home: Optional[Any] = None,
+    server_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    em = str(email or "").strip().lower()
+    if not em or not _EMAIL_RE.fullmatch(em):
+        return {"ok": False, "error": "invalid_email"}
+    role_clean = str(role or "member").strip().lower()
+    if not _ROLE_RE.fullmatch(role_clean):
+        return {"ok": False, "error": "invalid_role"}
+    exp_h = max(1, min(24 * 365, int(expires_hours or 168)))
+    note_clean = str(note or "").strip()[:240]
+
+    home_dir = _home(home)
+    tid = _clean_tenant(tenant_id)
+    id_url = _resolve_server_url(server_url, home_dir)
+    req_body = {
+        "email": em,
+        "roles": [role_clean],
+        "expires_hours": exp_h,
+        "note": note_clean or f"tenant:{tid}",
+        "send_email": True,
+    }
+    res = _http("POST", f"{id_url}/admin/invites", home_dir, payload=req_body, timeout=REST_TIMEOUT_S)
+    if res.get("status") in (200, 201) and isinstance(res.get("body"), dict):
+        body_doc = res["body"]
+        inv_raw = body_doc.get("invite") if isinstance(body_doc.get("invite"), dict) else body_doc
+        return {
+            "ok": True,
+            "mode": "fairies-live",
+            "tenant_id": tid,
+            "invite": _normalize_invite_record(inv_raw, tid),
+        }
+
+    iid = _new_id("inv")
+    now = _now_iso()
+    exp_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + exp_h * 3600))
+    with _DB_LOCK:
+        conn = _open_db(home_dir)
+        try:
+            conn.execute(
+                """INSERT INTO authkit_invites
+                   (id, tenant_id, email, role, status, note, created_at, expires_at)
+                   VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)""",
+                (iid, tid, em, role_clean, note_clean, now, exp_iso),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    return {
+        "ok": True,
+        "mode": "local-sovereign",
+        "tenant_id": tid,
+        "invite": _normalize_invite_record(
+            {
+                "id": iid,
+                "tenant_id": tid,
+                "email": em,
+                "role": role_clean,
+                "status": "pending",
+                "note": note_clean,
+                "created_at": now,
+                "expires_at": exp_iso,
+            },
+            tid,
+        ),
+    }
+
+
+def workos_authkit_revoke_invite(
+    invite_id: str,
+    tenant_id: str = DEFAULT_TENANT_ID,
+    *,
+    home: Optional[Any] = None,
+    server_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    iid = str(invite_id or "").strip()
+    if not iid or not _ID_RE.fullmatch(iid):
+        return {"ok": False, "revoked": False, "error": "invalid_invite_id"}
+    home_dir = _home(home)
+    tid = _clean_tenant(tenant_id)
+    id_url = _resolve_server_url(server_url, home_dir)
+    res = _http("DELETE", f"{id_url}/admin/invites/{urllib.parse.quote(iid, safe='')}", home_dir, timeout=REST_TIMEOUT_S)
+    if res.get("status") in (200, 204):
+        return {"ok": True, "mode": "fairies-live", "tenant_id": tid, "invite_id": iid, "revoked": True}
+
+    with _DB_LOCK:
+        conn = _open_db(home_dir)
+        try:
+            cur = conn.execute("UPDATE authkit_invites SET status='revoked' WHERE tenant_id=? AND id=? AND status!='revoked'", (tid, iid))
+            conn.commit()
+            updated = int(cur.rowcount or 0) > 0
+        finally:
+            conn.close()
+    if not updated and res.get("status") == 404:
+        err_mode = "local-sovereign" if _is_generic_route_404(res.get("body")) else "fairies-live"
+        return {"ok": False, "mode": err_mode, "tenant_id": tid, "invite_id": iid, "revoked": False, "error": "invite_not_found"}
+    return {"ok": True, "mode": "local-sovereign", "tenant_id": tid, "invite_id": iid, "revoked": updated}
+
+
+def workos_authkit_status(
+    tenant_id: str = DEFAULT_TENANT_ID,
+    *,
+    home: Optional[Any] = None,
+    server_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Aggregate WebAuthn/passkeys status, role 2FA/MFA policies, active sessions count, and invites count."""
+    home_dir = _home(home)
+    tid = _clean_tenant(tenant_id)
+    id_url = _resolve_server_url(server_url, home_dir)
+
+    try:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            f_wa = pool.submit(_http, "GET", f"{id_url}/auth/webauthn/status", home_dir, timeout=PROBE_TIMEOUT_S)
+            f_pol = pool.submit(_http, "GET", f"{id_url}/admin/2fa/policies", home_dir, timeout=PROBE_TIMEOUT_S)
+            f_ses = pool.submit(_http, "GET", f"{id_url}/auth/me/sessions", home_dir, timeout=PROBE_TIMEOUT_S)
+            f_inv = pool.submit(_http, "GET", f"{id_url}/admin/invites", home_dir, timeout=PROBE_TIMEOUT_S)
+            wa_res = f_wa.result()
+            pol_res = f_pol.result()
+            ses_res = f_ses.result()
+            inv_res = f_inv.result()
+    except Exception:
+        wa_res = pol_res = ses_res = inv_res = {"status": None, "body": None}
+
+    any_live = any(r.get("status") == 200 for r in (wa_res, pol_res, ses_res, inv_res))
+    mode = "fairies-live" if any_live else "local-sovereign"
+
+    if wa_res.get("status") == 200 and isinstance(wa_res.get("body"), dict):
+        wa_b = wa_res["body"]
+        creds = wa_b.get("credentials") if isinstance(wa_b.get("credentials"), list) else []
+        webauthn = {
+            "available": bool(wa_b.get("available", False)),
+            "has_credentials": bool(wa_b.get("has_credentials", len(creds) > 0)),
+            "credentials": creds,
+            "passkeys_count": len(creds),
+            "detail": str(wa_b.get("message") or ("WebAuthn active" if wa_b.get("available") else "WebAuthn unavailable")),
+        }
+    else:
+        webauthn = {
+            "available": False,
+            "has_credentials": False,
+            "credentials": [],
+            "passkeys_count": 0,
+            "detail": "FAIRIES AitherIdentity offline — local-sovereign workstation mode",
+        }
+
+    if pol_res.get("status") == 200 and pol_res.get("body") is not None:
+        mfa_policies = _parse_fairies_mfa_policies(pol_res["body"])
+    else:
+        with _DB_LOCK:
+            conn = _open_db(home_dir)
+            try:
+                _seed_default_mfa_policies(conn, tid)
+                conn.commit()
+                rows = conn.execute(
+                    "SELECT role, required, policy, methods_json, grace_period_days, updated_at FROM authkit_mfa_policies WHERE tenant_id=? ORDER BY role",
+                    (tid,),
+                ).fetchall()
+                mfa_policies = []
+                for r in rows:
+                    d = dict(r)
+                    d["methods"] = d.pop("methods_json", '["webauthn","totp"]')
+                    mfa_policies.append(_normalize_mfa_policy_row(d["role"], d))
+            finally:
+                conn.close()
+
+    if ses_res.get("status") == 200 and isinstance(ses_res.get("body"), dict):
+        raw_s = ses_res["body"].get("sessions") or []
+        sessions_count = int(ses_res["body"].get("count", len(raw_s) if isinstance(raw_s, list) else 0) or 0)
+    else:
+        with _DB_LOCK:
+            conn = _open_db(home_dir)
+            try:
+                local_s_cnt = int(conn.execute("SELECT COUNT(*) FROM authkit_sessions WHERE tenant_id=? AND revoked=0", (tid,)).fetchone()[0])
+            finally:
+                conn.close()
+        sessions_count = local_s_cnt + len(_read_awiam_active_sessions(home_dir))
+
+    if inv_res.get("status") == 200 and isinstance(inv_res.get("body"), dict):
+        raw_i = inv_res["body"].get("invites") or []
+        invites_count = len(raw_i) if isinstance(raw_i, list) else 0
+    else:
+        with _DB_LOCK:
+            conn = _open_db(home_dir)
+            try:
+                invites_count = int(conn.execute("SELECT COUNT(*) FROM authkit_invites WHERE tenant_id=? AND status='pending'", (tid,)).fetchone()[0])
+            finally:
+                conn.close()
+
+    return {
+        "ok": True,
+        "mode": mode,
+        "tenant_id": tid,
+        "webauthn": webauthn,
+        "mfa_policies": mfa_policies,
+        "sessions_count": sessions_count,
+        "invites_count": invites_count,
+        "checked_at": _now_iso(),
+    }
+
+
+# ── 9. Radar Security Bridge (Policy, Events, Blocklist + awwall) (P1-2) ─────
+
+def _probe_awwall(home_dir: Path) -> Dict[str, Any]:
+    binary = _find_binary("awwall", home_dir)
+    if not binary:
+        return {
+            "available": False,
+            "path": "",
+            "default_action": "unknown",
+            "allow_rules": 0,
+            "deny_rules": 0,
+            "hosts_sinkhole_active": False,
+            "systemd_active": False,
+            "active": False,
+            "detail": "awwall_not_installed",
+        }
+    run = _run_cli([binary, "status"], timeout=2.0)
+    out = run.get("stdout") or ""
+    default_action = "unknown"
+    allow_rules = 0
+    deny_rules = 0
+    hosts_active = False
+    systemd_active = False
+    for line in out.splitlines():
+        low = line.lower().strip()
+        if low.startswith("default action:"):
+            default_action = line.split(":", 1)[1].strip().lower()
+        elif low.startswith("allow rules:"):
+            m = re.search(r"\d+", line.split(":", 1)[1])
+            if m:
+                allow_rules = int(m.group(0))
+        elif low.startswith("deny rules:"):
+            m = re.search(r"\d+", line.split(":", 1)[1])
+            if m:
+                deny_rules = int(m.group(0))
+        elif low.startswith("hosts sinkhole:"):
+            hosts_active = "active" in low
+        elif low.startswith("systemd unit:"):
+            systemd_active = "active=active" in low
+    active = hosts_active or systemd_active or default_action == "deny"
+    return {
+        "available": True,
+        "path": binary,
+        "default_action": default_action,
+        "allow_rules": allow_rules,
+        "deny_rules": deny_rules,
+        "hosts_sinkhole_active": hosts_active,
+        "systemd_active": systemd_active,
+        "active": active,
+        "detail": f"default={default_action}, deny_rules={deny_rules}, hosts_sinkhole={'active' if hosts_active else 'inactive'}",
+    }
+
+
+def _normalize_radar_policy(tid: str, raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    src = raw if isinstance(raw, dict) else {}
+    return {
+        "tenant_id": str(src.get("tenant_id") or tid),
+        "brute_force_max_attempts": max(1, min(1000, int(src.get("brute_force_max_attempts", DEFAULT_RADAR_POLICY["brute_force_max_attempts"])))),
+        "brute_force_window_s": max(10, min(86400, int(src.get("brute_force_window_s", DEFAULT_RADAR_POLICY["brute_force_window_s"])))),
+        "impossible_travel_enabled": bool(src.get("impossible_travel_enabled", DEFAULT_RADAR_POLICY["impossible_travel_enabled"])),
+        "bot_protection_enabled": bool(src.get("bot_protection_enabled", DEFAULT_RADAR_POLICY["bot_protection_enabled"])),
+        "block_disposable_email": bool(src.get("block_disposable_email", DEFAULT_RADAR_POLICY["block_disposable_email"])),
+        "updated_at": str(src.get("updated_at") or ""),
+    }
+
+
+def workos_radar_get_policy(
+    tenant_id: str = DEFAULT_TENANT_ID,
+    *,
+    home: Optional[Any] = None,
+    server_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    home_dir = _home(home)
+    tid = _clean_tenant(tenant_id)
+    id_url = _resolve_server_url(server_url, home_dir)
+    awwall_info = _probe_awwall(home_dir)
+
+    res = _http("GET", f"{id_url}/v1/workos/radar/policy?tenant_id={urllib.parse.quote(tid, safe='')}", home_dir, timeout=REST_TIMEOUT_S)
+    if res.get("status") == 200 and isinstance(res.get("body"), dict):
+        b = res["body"]
+        pol_src = b.get("policy") if isinstance(b.get("policy"), dict) else b
+        return {
+            "ok": True,
+            "mode": "fairies-live",
+            "tenant_id": tid,
+            "policy": _normalize_radar_policy(tid, pol_src),
+            "awwall": awwall_info,
+        }
+
+    row_dict: Dict[str, Any] = {}
+    with _DB_LOCK:
+        conn = _open_db(home_dir)
+        try:
+            row = conn.execute("SELECT * FROM radar_policies WHERE tenant_id=?", (tid,)).fetchone()
+            if row:
+                row_dict = dict(row)
+        finally:
+            conn.close()
+    return {
+        "ok": True,
+        "mode": "local-sovereign",
+        "tenant_id": tid,
+        "policy": _normalize_radar_policy(tid, row_dict),
+        "awwall": awwall_info,
+    }
+
+
+def workos_radar_update_policy(
+    payload: Dict[str, Any],
+    tenant_id: str = DEFAULT_TENANT_ID,
+    *,
+    home: Optional[Any] = None,
+    server_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    if not isinstance(payload, dict):
+        return {"ok": False, "error": "invalid_payload"}
+    home_dir = _home(home)
+    tid = _clean_tenant(payload.get("tenant_id") or tenant_id)
+    awwall_info = _probe_awwall(home_dir)
+
+    # Start from current saved local policy (or defaults) for clean partial updates
+    current_local: Dict[str, Any] = dict(DEFAULT_RADAR_POLICY)
+    try:
+        with _DB_LOCK:
+            conn = _open_db(home_dir)
+            try:
+                row = conn.execute("SELECT * FROM radar_policies WHERE tenant_id=?", (tid,)).fetchone()
+                if row:
+                    current_local = _normalize_radar_policy(tid, dict(row))
+            finally:
+                conn.close()
+    except Exception:
+        pass
+
+    merged = dict(current_local)
+    try:
+        if "brute_force_max_attempts" in payload and payload["brute_force_max_attempts"] is not None:
+            merged["brute_force_max_attempts"] = max(1, min(1000, int(payload["brute_force_max_attempts"])))
+        if "brute_force_window_s" in payload and payload["brute_force_window_s"] is not None:
+            merged["brute_force_window_s"] = max(10, min(86400, int(payload["brute_force_window_s"])))
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "invalid_numeric_policy_field"}
+
+    for bool_key in ("impossible_travel_enabled", "bot_protection_enabled", "block_disposable_email"):
+        if bool_key in payload and payload[bool_key] is not None:
+            merged[bool_key] = bool(payload[bool_key])
+
+    req_body = {
+        "tenant_id": tid,
+        "brute_force_max_attempts": merged["brute_force_max_attempts"],
+        "brute_force_window_s": merged["brute_force_window_s"],
+        "impossible_travel_enabled": merged["impossible_travel_enabled"],
+        "bot_protection_enabled": merged["bot_protection_enabled"],
+        "block_disposable_email": merged["block_disposable_email"],
+    }
+    id_url = _resolve_server_url(server_url, home_dir)
+    res = _http("PUT", f"{id_url}/v1/workos/radar/policy", home_dir, payload=req_body, timeout=REST_TIMEOUT_S)
+    if res.get("status") in (200, 201) and isinstance(res.get("body"), dict):
+        b = res["body"]
+        pol_src = b.get("policy") if isinstance(b.get("policy"), dict) else b
+        return {
+            "ok": True,
+            "mode": "fairies-live",
+            "tenant_id": tid,
+            "policy": _normalize_radar_policy(tid, {**req_body, **pol_src}),
+            "awwall": awwall_info,
+        }
+
+    now = _now_iso()
+    with _DB_LOCK:
+        conn = _open_db(home_dir)
+        try:
+            conn.execute(
+                """INSERT INTO radar_policies
+                   (tenant_id, brute_force_max_attempts, brute_force_window_s,
+                    impossible_travel_enabled, bot_protection_enabled, block_disposable_email, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(tenant_id) DO UPDATE SET
+                       brute_force_max_attempts=excluded.brute_force_max_attempts,
+                       brute_force_window_s=excluded.brute_force_window_s,
+                       impossible_travel_enabled=excluded.impossible_travel_enabled,
+                       bot_protection_enabled=excluded.bot_protection_enabled,
+                       block_disposable_email=excluded.block_disposable_email,
+                       updated_at=excluded.updated_at""",
+                (
+                    tid,
+                    req_body["brute_force_max_attempts"],
+                    req_body["brute_force_window_s"],
+                    1 if req_body["impossible_travel_enabled"] else 0,
+                    1 if req_body["bot_protection_enabled"] else 0,
+                    1 if req_body["block_disposable_email"] else 0,
+                    now,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    req_body["updated_at"] = now
+    return {
+        "ok": True,
+        "mode": "local-sovereign",
+        "tenant_id": tid,
+        "policy": _normalize_radar_policy(tid, req_body),
+        "awwall": awwall_info,
+    }
+
+
+def _normalize_radar_event(raw: Dict[str, Any], tid: str) -> Dict[str, Any]:
+    meta = raw.get("metadata")
+    if meta is None and "metadata_json" in raw:
+        try:
+            meta = json.loads(raw.get("metadata_json") or "{}")
+        except Exception:
+            meta = {}
+    if not isinstance(meta, dict):
+        meta = {}
+    return {
+        "id": str(raw.get("id") or ""),
+        "tenant_id": str(raw.get("tenant_id") or tid),
+        "event_type": str(raw.get("event_type") or ""),
+        "verdict": str(raw.get("verdict") or "allow"),
+        "risk_score": float(raw.get("risk_score") or 0.0),
+        "ip_address": str(raw.get("ip_address") or ""),
+        "email": str(raw.get("email") or ""),
+        "domain": str(raw.get("domain") or ""),
+        "user_agent": str(raw.get("user_agent") or ""),
+        "reason": str(raw.get("reason") or ""),
+        "metadata": meta,
+        "created_at": str(raw.get("created_at") or ""),
+    }
+
+
+def workos_radar_list_events(
+    tenant_id: str = DEFAULT_TENANT_ID,
+    limit: int = 50,
+    *,
+    home: Optional[Any] = None,
+    server_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    home_dir = _home(home)
+    tid = _clean_tenant(tenant_id)
+    n = max(1, min(500, int(limit or 50)))
+    id_url = _resolve_server_url(server_url, home_dir)
+    res = _http(
+        "GET",
+        f"{id_url}/v1/workos/radar/events?tenant_id={urllib.parse.quote(tid, safe='')}&limit={n}",
+        home_dir,
+        timeout=REST_TIMEOUT_S,
+    )
+    if res.get("status") == 200 and isinstance(res.get("body"), dict):
+        raw_evs = res["body"].get("events") or res["body"].get("data") or []
+        events = [_normalize_radar_event(e, tid) for e in raw_evs if isinstance(e, dict)]
+        return {"ok": True, "mode": "fairies-live", "tenant_id": tid, "events": events, "count": len(events)}
+
+    with _DB_LOCK:
+        conn = _open_db(home_dir)
+        try:
+            rows = conn.execute(
+                "SELECT * FROM radar_events WHERE tenant_id=? ORDER BY created_at DESC LIMIT ?",
+                (tid, n),
+            ).fetchall()
+            events = [_normalize_radar_event(dict(r), tid) for r in rows]
+        finally:
+            conn.close()
+    return {"ok": True, "mode": "local-sovereign", "tenant_id": tid, "events": events, "count": len(events)}
+
+
+def workos_radar_record_event(
+    payload: Dict[str, Any],
+    tenant_id: str = DEFAULT_TENANT_ID,
+    *,
+    home: Optional[Any] = None,
+    server_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    if not isinstance(payload, dict):
+        return {"ok": False, "error": "invalid_payload"}
+    ev_type = str(payload.get("event_type") or "").strip()[:120]
+    if not ev_type or not _EVENT_RE.fullmatch(ev_type):
+        return {"ok": False, "error": "invalid_event_type"}
+    home_dir = _home(home)
+    tid = _clean_tenant(payload.get("tenant_id") or tenant_id)
+    verdict = str(payload.get("verdict") or "block").strip().lower()[:32]
+    try:
+        risk_score = max(0.0, min(100.0, float(payload.get("risk_score") or 0.0)))
+    except (TypeError, ValueError):
+        risk_score = 0.0
+    meta = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+    req_body = {
+        "tenant_id": tid,
+        "event_type": ev_type,
+        "verdict": verdict,
+        "risk_score": risk_score,
+        "ip_address": str(payload.get("ip_address") or "").strip()[:64],
+        "email": str(payload.get("email") or "").strip()[:200],
+        "domain": str(payload.get("domain") or "").strip()[:200],
+        "user_agent": str(payload.get("user_agent") or "").strip()[:256],
+        "reason": str(payload.get("reason") or "").strip()[:256],
+        "metadata": meta,
+    }
+    id_url = _resolve_server_url(server_url, home_dir)
+    res = _http("POST", f"{id_url}/v1/workos/radar/events", home_dir, payload=req_body, timeout=REST_TIMEOUT_S)
+    if res.get("status") in (200, 201) and isinstance(res.get("body"), dict):
+        b = res["body"]
+        ev_obj = b.get("event") if isinstance(b.get("event"), dict) else b
+        return {"ok": True, "mode": "fairies-live", "tenant_id": tid, "event": _normalize_radar_event(ev_obj, tid)}
+
+    eid = _new_id("rad")
+    now = _now_iso()
+    with _DB_LOCK:
+        conn = _open_db(home_dir)
+        try:
+            conn.execute(
+                """INSERT INTO radar_events
+                   (id, tenant_id, event_type, verdict, risk_score, ip_address, email, domain, user_agent, reason, metadata_json, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    eid,
+                    tid,
+                    ev_type,
+                    verdict,
+                    risk_score,
+                    req_body["ip_address"],
+                    req_body["email"],
+                    req_body["domain"],
+                    req_body["user_agent"],
+                    req_body["reason"],
+                    json.dumps(meta),
+                    now,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    return {
+        "ok": True,
+        "mode": "local-sovereign",
+        "tenant_id": tid,
+        "event": _normalize_radar_event({**req_body, "id": eid, "created_at": now}, tid),
+    }
+
+
+def _normalize_blocklist_entry(raw: Dict[str, Any], tid: str) -> Dict[str, Any]:
+    et = str(raw.get("entry_type") or raw.get("type") or "").strip().lower()
+    return {
+        "id": str(raw.get("id") or ""),
+        "tenant_id": str(raw.get("tenant_id") or tid),
+        "entry_type": et,
+        "type": et,
+        "value": str(raw.get("value") or ""),
+        "reason": str(raw.get("reason") or ""),
+        "created_at": str(raw.get("created_at") or ""),
+    }
+
+
+def _validate_blocklist_value(entry_type: str, value: str) -> Tuple[bool, str]:
+    val = str(value or "").strip()
+    if not val or len(val) > 256:
+        return False, ""
+    if entry_type == "ip":
+        try:
+            ipaddress.ip_network(val, strict=False)
+            return True, val
+        except ValueError:
+            return False, ""
+    if entry_type == "domain":
+        low = val.lower().rstrip(".")
+        return (bool(_DOMAIN_RE.fullmatch(low)), low)
+    if entry_type == "email":
+        low = val.lower()
+        return (bool(_EMAIL_RE.fullmatch(low)), low)
+    if entry_type == "user_agent":
+        if any(ord(c) < 32 for c in val):
+            return False, ""
+        return True, val
+    return False, ""
+
+
+def workos_radar_list_blocklist(
+    tenant_id: str = DEFAULT_TENANT_ID,
+    entry_type: str = "",
+    *,
+    home: Optional[Any] = None,
+    server_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    home_dir = _home(home)
+    tid = _clean_tenant(tenant_id)
+    et_filter = str(entry_type or "").strip().lower()
+    if et_filter and et_filter not in VALID_RADAR_ENTRY_TYPES:
+        return {"ok": False, "error": "invalid_entry_type"}
+
+    id_url = _resolve_server_url(server_url, home_dir)
+    qs = f"tenant_id={urllib.parse.quote(tid, safe='')}"
+    if et_filter:
+        qs += f"&entry_type={urllib.parse.quote(et_filter, safe='')}"
+    res = _http("GET", f"{id_url}/v1/workos/radar/blocklist?{qs}", home_dir, timeout=REST_TIMEOUT_S)
+    if res.get("status") == 200 and isinstance(res.get("body"), dict):
+        b = res["body"]
+        raw_items = b.get("entries") or b.get("blocklist") or b.get("data") or []
+        entries = [_normalize_blocklist_entry(it, tid) for it in raw_items if isinstance(it, dict)]
+        return {
+            "ok": True,
+            "mode": "fairies-live",
+            "tenant_id": tid,
+            "entries": entries,
+            "blocklist": entries,
+            "count": len(entries),
+        }
+
+    with _DB_LOCK:
+        conn = _open_db(home_dir)
+        try:
+            if et_filter:
+                rows = conn.execute(
+                    "SELECT * FROM radar_blocklist WHERE tenant_id=? AND entry_type=? ORDER BY created_at DESC",
+                    (tid, et_filter),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM radar_blocklist WHERE tenant_id=? ORDER BY created_at DESC",
+                    (tid,),
+                ).fetchall()
+            entries = [_normalize_blocklist_entry(dict(r), tid) for r in rows]
+        finally:
+            conn.close()
+    return {
+        "ok": True,
+        "mode": "local-sovereign",
+        "tenant_id": tid,
+        "entries": entries,
+        "blocklist": entries,
+        "count": len(entries),
+    }
+
+
+def workos_radar_add_blocklist_entry(
+    entry_type: str,
+    value: str,
+    reason: str = "",
+    tenant_id: str = DEFAULT_TENANT_ID,
+    *,
+    home: Optional[Any] = None,
+    server_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    et = str(entry_type or "").strip().lower()
+    if et not in VALID_RADAR_ENTRY_TYPES:
+        return {"ok": False, "error": f"invalid_entry_type (expected one of {', '.join(sorted(VALID_RADAR_ENTRY_TYPES))})"}
+    valid, clean_val = _validate_blocklist_value(et, value)
+    if not valid:
+        return {"ok": False, "error": f"invalid_blocklist_value_for_{et}"}
+
+    reason_clean = str(reason or "").strip()[:240]
+    home_dir = _home(home)
+    tid = _clean_tenant(tenant_id)
+    id_url = _resolve_server_url(server_url, home_dir)
+    req_body = {
+        "tenant_id": tid,
+        "entry_type": et,
+        "type": et,
+        "value": clean_val,
+        "reason": reason_clean,
+    }
+    res = _http("POST", f"{id_url}/v1/workos/radar/blocklist", home_dir, payload=req_body, timeout=REST_TIMEOUT_S)
+    if res.get("status") in (200, 201) and isinstance(res.get("body"), dict):
+        b = res["body"]
+        entry_obj = b.get("entry") if isinstance(b.get("entry"), dict) else b
+        return {
+            "ok": True,
+            "mode": "fairies-live",
+            "tenant_id": tid,
+            "entry": _normalize_blocklist_entry(entry_obj, tid),
+        }
+
+    bid = _new_id("blk")
+    now = _now_iso()
+    with _DB_LOCK:
+        conn = _open_db(home_dir)
+        try:
+            existing = conn.execute(
+                "SELECT * FROM radar_blocklist WHERE tenant_id=? AND entry_type=? AND value=?",
+                (tid, et, clean_val),
+            ).fetchone()
+            if existing:
+                row = dict(existing)
+            else:
+                conn.execute(
+                    "INSERT INTO radar_blocklist (id, tenant_id, entry_type, value, reason, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (bid, tid, et, clean_val, reason_clean, now),
+                )
+                conn.execute(
+                    """INSERT INTO radar_events
+                       (id, tenant_id, event_type, verdict, risk_score, ip_address, email, domain, user_agent, reason, metadata_json, created_at)
+                       VALUES (?, ?, 'blocklist.added', 'block', 90.0, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        _new_id("rad"),
+                        tid,
+                        clean_val if et == "ip" else "",
+                        clean_val if et == "email" else "",
+                        clean_val if et == "domain" else "",
+                        clean_val if et == "user_agent" else "",
+                        reason_clean or f"Blocked {et}: {clean_val}",
+                        json.dumps({"entry_id": bid, "entry_type": et}),
+                        now,
+                    ),
+                )
+                conn.commit()
+                row = dict(conn.execute("SELECT * FROM radar_blocklist WHERE id=?", (bid,)).fetchone())
+        finally:
+            conn.close()
+    return {
+        "ok": True,
+        "mode": "local-sovereign",
+        "tenant_id": tid,
+        "entry": _normalize_blocklist_entry(row, tid),
+    }
+
+
+def workos_radar_remove_blocklist_entry(
+    entry_id: str = "",
+    *,
+    entry_type: str = "",
+    value: str = "",
+    tenant_id: str = DEFAULT_TENANT_ID,
+    home: Optional[Any] = None,
+    server_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    eid = str(entry_id or "").strip()
+    et = str(entry_type or "").strip().lower()
+    val = str(value or "").strip()
+    if not eid and not (et and val):
+        return {"ok": False, "removed": False, "error": "entry_id_or_type_and_value_required"}
+    if eid and not _ID_RE.fullmatch(eid):
+        return {"ok": False, "removed": False, "error": "invalid_entry_id"}
+    if et and et not in VALID_RADAR_ENTRY_TYPES:
+        return {"ok": False, "removed": False, "error": "invalid_entry_type"}
+
+    home_dir = _home(home)
+    tid = _clean_tenant(tenant_id)
+    id_url = _resolve_server_url(server_url, home_dir)
+
+    res: Dict[str, Any]
+    if eid:
+        res = _http(
+            "DELETE",
+            f"{id_url}/v1/workos/radar/blocklist/{urllib.parse.quote(eid, safe='')}?tenant_id={urllib.parse.quote(tid, safe='')}",
+            home_dir,
+            timeout=REST_TIMEOUT_S,
+        )
+        if res.get("status") in (404, 405):
+            alt = _http(
+                "DELETE",
+                f"{id_url}/v1/workos/radar/blocklist?id={urllib.parse.quote(eid, safe='')}&tenant_id={urllib.parse.quote(tid, safe='')}",
+                home_dir,
+                timeout=REST_TIMEOUT_S,
+            )
+            if alt.get("status") in (200, 204):
+                res = alt
+    else:
+        qs = (
+            f"tenant_id={urllib.parse.quote(tid, safe='')}"
+            f"&entry_type={urllib.parse.quote(et, safe='')}"
+            f"&value={urllib.parse.quote(val, safe='')}"
+        )
+        res = _http("DELETE", f"{id_url}/v1/workos/radar/blocklist?{qs}", home_dir, timeout=REST_TIMEOUT_S)
+
+    if res.get("status") in (200, 204):
+        return {
+            "ok": True,
+            "mode": "fairies-live",
+            "tenant_id": tid,
+            "removed": True,
+            "id": eid,
+            "deleted_count": 1,
+        }
+
+    with _DB_LOCK:
+        conn = _open_db(home_dir)
+        try:
+            if eid:
+                cur = conn.execute("DELETE FROM radar_blocklist WHERE tenant_id=? AND id=?", (tid, eid))
+            else:
+                cur = conn.execute(
+                    "DELETE FROM radar_blocklist WHERE tenant_id=? AND entry_type=? AND value=?",
+                    (tid, et, val.lower() if et in ("domain", "email") else val),
+                )
+            deleted = int(cur.rowcount or 0)
+            if deleted > 0:
+                conn.execute(
+                    """INSERT INTO radar_events
+                       (id, tenant_id, event_type, verdict, risk_score, reason, metadata_json, created_at)
+                       VALUES (?, ?, 'blocklist.removed', 'allow', 0.0, ?, ?, ?)""",
+                    (
+                        _new_id("rad"),
+                        tid,
+                        f"Removed blocklist entry {eid or val}",
+                        json.dumps({"entry_id": eid, "entry_type": et, "value": val}),
+                        _now_iso(),
+                    ),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+    if deleted == 0 and res.get("status") == 404:
+        err_mode = "local-sovereign" if _is_generic_route_404(res.get("body")) else "fairies-live"
+        return {
+            "ok": False,
+            "mode": err_mode,
+            "tenant_id": tid,
+            "removed": False,
+            "id": eid,
+            "deleted_count": 0,
+            "error": "blocklist_entry_not_found",
+        }
+    return {
+        "ok": True,
+        "mode": "local-sovereign",
+        "tenant_id": tid,
+        "removed": deleted > 0,
+        "id": eid,
+        "deleted_count": deleted,
     }
