@@ -142,3 +142,22 @@ def test_fleet_checkin_tracks_media_director_vim_and_doc_mime_defaults(tmp_path:
     # Idempotent second pass
     out2 = fc.sync_aitherone_doc_mime_defaults(tmp_path, dry_run=False)
     assert out2["status"] == "up_to_date"
+
+
+def test_voice_room_lib_mirror_and_mc_bin_preference(tmp_path: Path):
+    """Fleet checkin mirrors voice_room/*.py into legacy ~/.local/lib/awnix-voice-room/voice_room/
+    and Mission Control prefers ~/.local/bin/voice_room/cognitive_console.py so stale lib installs
+    cannot shadow the Calm-Obsidian redesign."""
+    fc = _load("test_fc_vr_mirror", "awnix-fleet-checkin")
+    vr_lib = tmp_path / ".local" / "lib" / "awnix-voice-room" / "voice_room"
+    vr_lib.mkdir(parents=True)
+    plan = fc._collect_artifact_plan(LINUX_DIR, tmp_path)
+    labels = {rel for _, _, _, _, rel in plan}
+    assert "lib/awnix-voice-room/voice_room/cognitive_console.py" in labels
+    assert "lib/awnix-voice-room/voice_room/a2a_mesh.py" in labels
+
+    mc_src = (LINUX_DIR / "awnix-mission-control-server").read_text(encoding="utf-8")
+    assert "_load_local_bin_voice_module" in mc_src
+    one_html = (LINUX_DIR / "aitherone-ui" / "one.html").read_text(encoding="utf-8")
+    assert "/one.js?v=20261226a" in one_html
+    assert "/one.css?v=20261226a" in one_html

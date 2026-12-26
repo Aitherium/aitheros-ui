@@ -430,10 +430,32 @@ def _mc_workspace_sync_now(home: Optional[Path] = None) -> Dict[str, Any]:
         return {**st, "error": None}
     return {**st, "status": "local-only", "error": None}
 
+def _load_local_bin_voice_module(mod_name: str, filename: str):
+    """Prefer converged ~/.local/bin/voice_room/<file> over legacy ~/.local/lib/awnix-voice-room."""
+    import importlib.util as _ilu
+    for base in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
+        cand = base / "voice_room" / filename
+        if cand.is_file():
+            try:
+                spec = _ilu.spec_from_file_location(mod_name, str(cand))
+                if spec and spec.loader:
+                    mod = _ilu.module_from_spec(spec)
+                    sys.modules[mod_name] = mod
+                    spec.loader.exec_module(mod)
+                    return mod
+            except Exception:
+                pass
+    return None
+
 try:
-    from voice_room import a2a_mesh as _a2a_mesh  # type: ignore[import-not-found]
-    from voice_room import cognitive_console as _cog  # type: ignore[import-not-found]
-    _a2a_mesh._load_mesh_env()
+    _a2a_mesh = _load_local_bin_voice_module("awnix_mc_a2a_mesh", "a2a_mesh.py")
+    if _a2a_mesh is None:
+        from voice_room import a2a_mesh as _a2a_mesh  # type: ignore[import-not-found]
+    _cog = _load_local_bin_voice_module("awnix_mc_cognitive_console", "cognitive_console.py")
+    if _cog is None:
+        from voice_room import cognitive_console as _cog  # type: ignore[import-not-found]
+    if _a2a_mesh is not None and hasattr(_a2a_mesh, "_load_mesh_env"):
+        _a2a_mesh._load_mesh_env()
 except Exception:
     _a2a_mesh = None
     _cog = None

@@ -2830,6 +2830,19 @@ def _collect_artifact_plan(
             "lib/awnix-awsh-fastpath/awsh_fast_runner.py",
         ))
 
+    vr_lib_dir = home / ".local" / "lib" / "awnix-voice-room" / "voice_room"
+    if vr_lib_dir.is_dir():
+        for vr_name in ("a2a_mesh.py", "cognitive_console.py"):
+            vr_src = source_linux_dir / "voice_room" / vr_name
+            if vr_src.is_file():
+                plan.append((
+                    vr_src,
+                    vr_lib_dir / vr_name,
+                    0o644,
+                    "lib",
+                    f"lib/awnix-voice-room/voice_room/{vr_name}",
+                ))
+
     for name in SYSTEMD_USER_FILES:
         src = source_linux_dir / name
         if src.is_file():
