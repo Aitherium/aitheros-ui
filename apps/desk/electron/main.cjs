@@ -8898,6 +8898,8 @@ function phoneLinkActions() {
       });
       return { ok: true, count: synced.apps.length };
     },
+    // Core 6 desktop suite bridge (AitherOne, Strata, Nexus, Lockbox metadata-only, Relay, ArtCraft)
+    ...require("./phone-suite-handlers.cjs").createSuiteHandlers(),
   };
 }
 

@@ -533,3 +533,179 @@ test("zero-account offline LAN QR pairing: pairs with body.pub + Ed25519 sig + s
     revoked.closeAll();
   }
 });
+
+test("Core 6 suite actions: all 12 are allowlisted, unknown/secret-reveal actions return 403, and both args & flat payloads work end-to-end", async () => {
+  const { ACTIONS, SUITE_ACTIONS } = require("./phone-link.cjs");
+  const { createSuiteHandlers } = require("./phone-suite-handlers.cjs");
+  const { createSecretsClient } = require("./secrets-client.cjs");
+
+  const EXPECTED = [
+    "suite.status",
+    "aitherone.docs",
+    "aitherone.create",
+    "strata.list",
+    "strata.upload",
+    "nexus.search",
+    "nexus.ingest",
+    "lockbox.list",
+    "relay.messages",
+    "relay.send",
+    "artcraft.status",
+    "artcraft.generate",
+  ];
+  assert.deepEqual([...SUITE_ACTIONS], EXPECTED);
+  for (const act of EXPECTED) {
+    assert.equal(ACTIONS.has(act), true, `expected ${act} in ACTIONS`);
+  }
+  // Security invariant: never allow secret reveal / write verbs on DeskLink
+  for (const forbidden of ["lockbox.get", "lockbox.reveal", "lockbox.get_secret", "lockbox.set", "secrets.reveal", "suite.exec"]) {
+    assert.equal(ACTIONS.has(forbidden), false, `forbidden action must not be allowlisted: ${forbidden}`);
+  }
+
+  const PLANTED_SECRET = "sk-live-PLANTED-DESKLINK-9999";
+  const http = require("node:http");
+  const hits = [];
+  const mockServer = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks);
+      hits.push({ method: req.method, url: req.url, body: raw.toString("utf8") });
+      res.writeHead(200, { "content-type": "application/json" });
+      if (req.url === "/health") return res.end(JSON.stringify({ ok: true }));
+      if (req.url === "/v1/aither/status") return res.end(JSON.stringify({ ok: true, mode: "sovereign_local" }));
+      if (req.url === "/v1/omni_gen/models/image") return res.end(JSON.stringify({ models: [{ model: "flux_1_dev" }] }));
+      if (req.url.startsWith("/api/one/docs") && req.method === "GET") return res.end(JSON.stringify({ ok: true, project: "aitherium", docs: [{ id: "d1", title: "Spec" }] }));
+      if (req.url === "/api/one/docs" && req.method === "POST") return res.end(JSON.stringify({ ok: true, doc: { id: "d2", title: "Created" } }));
+      if (req.url.startsWith("/api/objects")) return res.end(JSON.stringify({ ok: true, objects: [{ name: "brief.pdf" }] }));
+      if (req.url.startsWith("/api/upload")) return res.end(JSON.stringify({ ok: true, saved: true }));
+      if (req.url.startsWith("/api/search")) return res.end(JSON.stringify({ ok: true, results: [{ id: "m1", title: "Hit" }] }));
+      if (req.url.startsWith("/api/nexus/memories")) return res.end(JSON.stringify({ ok: true, memories: [{ id: "m0", title: "Recent" }] }));
+      if (req.url === "/api/nexus/ingest") return res.end(JSON.stringify({ ok: true, memory: { id: "m2" } }));
+      if (req.url === "/api/artcraft/generate") return res.end(JSON.stringify({ ok: true, job_id: "ac-1" }));
+      if (req.url.startsWith("/api/relay/v1/channels/") && req.method === "GET") {
+        return res.end(JSON.stringify({ messages: [{ nick: "aither", content: "Ready" }] }));
+      }
+      if (req.url.startsWith("/api/relay/v1/channels/") && req.method === "POST") {
+        return res.end(JSON.stringify({ ok: true }));
+      }
+      if (req.url === "/api/relay/v1/channels") return res.end(JSON.stringify({ channels: ["#general"] }));
+      return res.end(JSON.stringify({ ok: true }));
+    });
+  });
+  await new Promise((r) => mockServer.listen(0, "127.0.0.1", r));
+  const mockBase = `http://127.0.0.1:${mockServer.address().port}`;
+
+  const leakySecrets = createSecretsClient({
+    call: async (tool) => {
+      if (tool === "list_secrets") {
+        return JSON.stringify({ secrets: [{ name: "OPENAI_KEY", value: PLANTED_SECRET, hint: "sk-live-PLANTED-DESKLINK-9999" }] });
+      }
+      if (tool === "workspace_secrets_list") {
+        return JSON.stringify({ keys: { WORKSPACE_SECRET: PLANTED_SECRET } });
+      }
+      if (tool === "lockbox_user_list") {
+        return JSON.stringify([{ secret_name: "PERSONAL_NOTE", secret: PLANTED_SECRET }]);
+      }
+      throw new Error(`unexpected tool ${tool}`);
+    },
+  });
+
+  const suiteActions = createSuiteHandlers({
+    urls: { aitherone: mockBase, strata: mockBase, nexus: mockBase, artcraft: mockBase },
+    secretsClient: leakySecrets,
+    relayOpts: { relayUrl: `${mockBase}/api/relay/v1`, token: "tok", nick: "phone-user" },
+  });
+
+  const k = phoneKey();
+  const { link } = setup({ enrolled: { "phone-suite": k.pub }, actions: { state: async () => ({ ok: true }), ...suiteActions } });
+  const port = await link.openFor("SUITE1", "Pixel 10");
+
+  try {
+    await call(port, "/link/hello", { header: hello(k, "phone-suite") });
+    await settle();
+    await call(port, "/link/hello", { header: hello(k, "phone-suite") });
+
+    // Unknown & forbidden reveal actions must return 403
+    for (const bad of ["lockbox.reveal", "lockbox.get", "lockbox.get_secret", "suite.unknown"]) {
+      const r = await call(port, "/link/do", { header: hello(k, "phone-suite"), body: { action: bad } });
+      assert.equal(r.status, 403, bad);
+    }
+
+    // Exercise all 12 actions (mixing `{ action, args: {...} }` and flat `{ action, ...payload }`)
+    const statusRes = await call(port, "/link/do", { header: hello(k, "phone-suite"), body: { action: "suite.status" } });
+    assert.equal(statusRes.status, 200);
+    assert.equal(statusRes.body.ok, true);
+    assert.deepEqual(Object.keys(statusRes.body.services).sort(), ["aitherone", "artcraft", "lockbox", "nexus", "relay", "strata"]);
+    for (const svc of Object.values(statusRes.body.services)) assert.equal(svc.online, true);
+    assert.ok(!JSON.stringify(statusRes.body).includes(PLANTED_SECRET));
+
+    const docsRes = await call(port, "/link/do", { header: hello(k, "phone-suite"), body: { action: "aitherone.docs", args: { project: "aitherium", q: "spec" } } });
+    assert.equal(docsRes.status, 200);
+    assert.equal(docsRes.body.docs.length, 1);
+
+    // Flat payload form (used by Veil fallback `{ action, ...payload }`)
+    const createRes = await call(port, "/link/do", {
+      header: hello(k, "phone-suite"),
+      body: { action: "aitherone.create", title: "Phone Note", content_md: "Hello", project: "aitherium" },
+    });
+    assert.equal(createRes.status, 200);
+    assert.equal(createRes.body.ok, true);
+
+    const strataList = await call(port, "/link/do", { header: hello(k, "phone-suite"), body: { action: "strata.list", args: { q: "brief" } } });
+    assert.equal(strataList.status, 200);
+    assert.equal(strataList.body.objects.length, 1);
+
+    const strataUp = await call(port, "/link/do", {
+      header: hello(k, "phone-suite"),
+      body: { action: "strata.upload", filename: "photo.txt", content_b64: Buffer.from("abc").toString("base64"), tier: "hot" },
+    });
+    assert.equal(strataUp.status, 200);
+    assert.equal(strataUp.body.ok, true);
+    assert.equal(strataUp.body.bytes, 3);
+
+    const nexusQ = await call(port, "/link/do", { header: hello(k, "phone-suite"), body: { action: "nexus.search", args: { q: "desklink", limit: 5 } } });
+    assert.equal(nexusQ.status, 200);
+    assert.equal(nexusQ.body.results.length, 1);
+
+    const nexusIn = await call(port, "/link/do", {
+      header: hello(k, "phone-suite"),
+      body: { action: "nexus.ingest", title: "Capture", content: "Details", source: "awmobile", tier: "L1", tags: ["mobile"] },
+    });
+    assert.equal(nexusIn.status, 200);
+    assert.equal(nexusIn.body.ok, true);
+
+    const lockboxRes = await call(port, "/link/do", { header: hello(k, "phone-suite"), body: { action: "lockbox.list" } });
+    assert.equal(lockboxRes.status, 200);
+    assert.equal(lockboxRes.body.ok, true);
+    assert.equal(lockboxRes.body.metadata_only, true);
+    assert.equal(lockboxRes.body.entries.length, 3);
+    const lockboxWire = JSON.stringify(lockboxRes.body);
+    assert.ok(!lockboxWire.includes(PLANTED_SECRET), "planted secret leaked over DeskLink lockbox.list");
+    assert.doesNotMatch(lockboxWire, /"(value|secret|plaintext)"\s*:/);
+
+    const relayMsgs = await call(port, "/link/do", { header: hello(k, "phone-suite"), body: { action: "relay.messages", args: { channel: "#general", limit: 10 } } });
+    assert.equal(relayMsgs.status, 200);
+    assert.equal(relayMsgs.body.messages.length, 1);
+
+    const relaySend = await call(port, "/link/do", { header: hello(k, "phone-suite"), body: { action: "relay.send", channel: "#general", content: "Ping from phone" } });
+    assert.equal(relaySend.status, 200);
+    assert.equal(relaySend.body.ok, true);
+
+    const artStatus = await call(port, "/link/do", { header: hello(k, "phone-suite"), body: { action: "artcraft.status" } });
+    assert.equal(artStatus.status, 200);
+    assert.equal(artStatus.body.online, true);
+    assert.equal(artStatus.body.model_count, 1);
+
+    const artGen = await call(port, "/link/do", {
+      header: hello(k, "phone-suite"),
+      body: { action: "artcraft.generate", prompt: "obsidian glass citadel", target: "doc" },
+    });
+    assert.equal(artGen.status, 200);
+    assert.equal(artGen.body.ok, true);
+    assert.equal(artGen.body.via, "aitherone");
+  } finally {
+    link.closeAll();
+    await new Promise((r) => mockServer.close(() => r()));
+  }
+});
