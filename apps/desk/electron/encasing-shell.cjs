@@ -964,6 +964,10 @@ function createEncasingShell({
         nextKind = "app";
         nextTarget = "ops";
       }
+      if (id === "awxr-studio" || id === "awxr" || (nextKind === "app" && (nextTarget === "awxr-studio" || nextTarget === "xr"))) {
+        nextKind = "url";
+        nextTarget = "http://127.0.0.1:9455/";
+      }
       if (nextKind === "url" && /app\.aitherium\.com\/workspace\/chats/i.test(target)) {
         nextKind = "app";
         nextTarget = "chat";
