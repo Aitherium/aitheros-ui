@@ -291,11 +291,27 @@ test("GATE 1 (Calm-Obsidian): darkglass-theme.css aliases, zero neon cyan/violet
   assert.match(darkglassCss, /--bg:\s*#111214/i, "darkglass-theme.css must set --bg to #111214");
 
   const neonRe = /#00e5ff\b|#8b5cf6\b|rgba?\(\s*0\s*,\s*229\s*,\s*255\b|rgba?\(\s*139\s*,\s*92\s*,\s*246\b|\[\s*0\s*,\s*229\s*,\s*255\s*\]|\[\s*139\s*,\s*92\s*,\s*246\s*\]/i;
+  const assertNoNeon = (src, label) => {
+    const hit = src.match(neonRe);
+    assert.equal(hit, null, `${label} must not contain neon cyan/violet token (${hit ? hit[0] : ""})`);
+  };
+  assertNoNeon(darkglassCss, "darkglass-theme.css");
+
+  for (const file of fs.readdirSync(awkit.SURFACES_DIR)) {
+    if (!file.endsWith(".css")) continue;
+    const css = fs.readFileSync(path.join(awkit.SURFACES_DIR, file), "utf8");
+    assertNoNeon(css, `surfaces/${file}`);
+  }
+  for (const file of fs.readdirSync(awkit.SHARED_DIR)) {
+    if (!/\.(css|js)$/i.test(file)) continue;
+    const src = fs.readFileSync(path.join(awkit.SHARED_DIR, file), "utf8");
+    assertNoNeon(src, `shared/${file}`);
+  }
 
   for (const file of fs.readdirSync(awkit.SURFACES_DIR)) {
     if (!file.endsWith(".html")) continue;
     const html = fs.readFileSync(path.join(awkit.SURFACES_DIR, file), "utf8");
-    assert.equal(neonRe.test(html), false, `${file} must not contain neon cyan/violet tokens`);
+    assertNoNeon(html, file);
     assert.match(html, /href=["']\.\/darkglass-theme\.css["']/, `${file} must link ./darkglass-theme.css`);
     const cspMatch = html.match(/http-equiv=["']Content-Security-Policy["'][^>]*content="([^"]+)"/i);
     if (cspMatch) {
@@ -316,15 +332,15 @@ test("GATE 1 (Calm-Obsidian): darkglass-theme.css aliases, zero neon cyan/violet
     const abs = path.join(syncTool.UI_ROOT, rel);
     if (!fs.existsSync(abs)) continue;
     const src = fs.readFileSync(abs, "utf8");
-    assert.equal(neonRe.test(src), false, `${rel} must not contain neon cyan/violet tokens`);
+    assertNoNeon(src, rel);
   }
 
   const deskElectronDir = path.join(syncTool.UI_ROOT, "apps", "desk", "electron");
   if (fs.existsSync(deskElectronDir)) {
     for (const file of fs.readdirSync(deskElectronDir)) {
-      if (!file.endsWith(".html")) continue;
+      if (!/\.(html|css)$/i.test(file)) continue;
       const src = fs.readFileSync(path.join(deskElectronDir, file), "utf8");
-      assert.equal(neonRe.test(src), false, `apps/desk/electron/${file} must not contain neon cyan/violet tokens`);
+      assertNoNeon(src, `apps/desk/electron/${file}`);
     }
   }
 });
@@ -379,7 +395,17 @@ test("GATE 3 (Contracts): win-controls and 4-state/9-field workspace-sync contra
   const wsSync = require(path.join(awkit.SHARED_DIR, "workspace-sync.js"));
   assert.deepEqual(wsSync.STATUS_VALUES, contract.statuses);
   assert.deepEqual(wsSync.RESPONSE_FIELDS, contract.fields);
-  assert.equal(contract.fields.length, 9);
+  assert.deepEqual(contract.fields, [
+    "status",
+    "authenticated",
+    "user_label",
+    "active_workspace",
+    "workspaces",
+    "portal_url",
+    "last_synced_at",
+    "pending_changes",
+    "error",
+  ]);
   assert.deepEqual(contract.statuses, ["online", "local-only", "unauthenticated", "error"]);
 
   const checkStatuses = [
@@ -390,6 +416,7 @@ test("GATE 3 (Contracts): win-controls and 4-state/9-field workspace-sync contra
   ];
   for (const [expectedStatus, env] of checkStatuses) {
     assert.equal(env.status, expectedStatus);
+    assert.equal(env.portal_url, "https://app.aitherium.com");
     for (const field of contract.fields) {
       assert.ok(Object.prototype.hasOwnProperty.call(env, field), `Missing contract field ${field}`);
     }
