@@ -26,11 +26,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List, Optional
 
-import httpx
-import uvicorn
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+try:
+    import httpx
+    import uvicorn
+    from fastapi import FastAPI, HTTPException, Request
+    from fastapi.middleware.cors import CORSMiddleware
+    from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+except ImportError:  # allow importing _default_backends() in offline CI without web deps
+    httpx = None  # type: ignore[assignment]
+    uvicorn = None  # type: ignore[assignment]
+    FastAPI = HTTPException = Request = CORSMiddleware = None  # type: ignore[assignment,misc]
+    FileResponse = JSONResponse = Response = StreamingResponse = None  # type: ignore[assignment,misc]
 
 logger = logging.getLogger("aither.gobbonet_desktop")
 
