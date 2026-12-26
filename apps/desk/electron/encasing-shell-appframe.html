@@ -4,6 +4,9 @@
 <meta charset="utf-8" />
 <meta http-equiv="Content-Security-Policy" content="default-src 'self' 'unsafe-inline' https: http: data: blob:;" />
 <title>AitherOS App</title>
+<link rel="stylesheet" href="./darkglass-theme.css" />
+<link rel="stylesheet" href="./shared/win-controls.css" />
+<script src="./shared/win-controls.js"></script>
 <style>
   * { box-sizing: border-box; }
   html, body {
@@ -20,8 +23,8 @@
   }
   .brand-dot {
     width: 8px; height: 8px; border-radius: 50%; flex: none;
-    background: var(--accent-primary, #00E5FF);
-    box-shadow: 0 0 8px var(--accent-primary, #00E5FF);
+    background: var(--accent-primary, #6ea8fe);
+    box-shadow: 0 0 8px var(--accent-primary, #6ea8fe);
   }
   .title {
     flex: 1; min-width: 0; font-weight: 650; font-size: 12px; color: #E8F0F8;
@@ -79,9 +82,21 @@
   document.getElementById("btnBack").addEventListener("click", () => ctl("back"));
   document.getElementById("btnReload").addEventListener("click", () => ctl("reload"));
   document.getElementById("btnPopout").addEventListener("click", () => ctl("popout"));
-  document.getElementById("btnMin").addEventListener("click", () => ctl("minimize"));
-  document.getElementById("btnMax").addEventListener("click", () => ctl("maximize"));
-  document.getElementById("btnClose").addEventListener("click", () => ctl("close"));
+  if (typeof window.initAwnixWinControls === "function") {
+    window.initAwnixWinControls({
+      minBtnSelector: "#btnMin",
+      maxBtnSelector: "#btnMax",
+      closeBtnSelector: "#btnClose",
+      onMinimize: () => ctl("minimize"),
+      onMaximize: () => ctl("maximize"),
+      onClose: () => ctl("close"),
+      bindCtrlW: false,
+    });
+  } else {
+    document.getElementById("btnMin").addEventListener("click", () => ctl("minimize"));
+    document.getElementById("btnMax").addEventListener("click", () => ctl("maximize"));
+    document.getElementById("btnClose").addEventListener("click", () => ctl("close"));
+  }
 })();
 </script>
 </body>

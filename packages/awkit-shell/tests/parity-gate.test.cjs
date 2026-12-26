@@ -69,7 +69,7 @@ test("window-classifier gives local AitherOS apps distinct non-browser icons and
   const cases = [
     [{ className: "chrome-127.0.0.1__aitherone-Default", title: "AitherOne" }, "AitherOne", "layers", "#38BDF8"],
     [{ className: "chrome-127.0.0.1__fusion-Default", title: "AitherOS Fusion" }, "Fusion", "share", "#A78BFA"],
-    [{ className: "chrome-127.0.0.1__-Default", title: "AitherOS Command Center" }, "CmdCtr", "compass", "#00E5FF"],
+    [{ className: "chrome-127.0.0.1__-Default", title: "AitherOS Command Center" }, "CmdCtr", "compass", "#6EA8FE"],
     [{ className: "chrome-127.0.0.1__brain-Default", title: "Six Pillars Cognitive Spine" }, "6-Pillars", "brain", "#34D399"],
     [{ className: "chrome-127.0.0.1__dreams-Default", title: "Aither Dreams" }, "Dreams", "brain", "#C084FC"],
     [{ className: "chrome-127.0.0.1__strata-Default", title: "Strata Files" }, "Strata", "folder", "#38BDF8"],
@@ -111,7 +111,7 @@ test("formatDockSlots puts minimized windows first with ↓, active cyan, other-
   assert.equal(slots[2].hwnd, "1");
   assert.equal(slots[2].focused, true);
   assert.equal(slots[2].stateClass, "focused-win");
-  assert.equal(slots[2].color, "#00E5FF");
+  assert.equal(slots[2].color, "#6EA8FE");
   assert.equal(slots[2].lb, "AGY#1");
 
   // Other-workspace window carries 2· prefix + duplicate #2
@@ -274,4 +274,377 @@ test("cross-OS parity gate: Linux Waybar Omni pills, wake-word manifest, and Fai
       assert.ok(awCliSrc.includes(verb), `aw-cli.cjs missing ${verb}`);
     }
   }
+});
+
+test("GATE 1 (Calm-Obsidian): darkglass-theme.css aliases, zero neon cyan/violet tokens, and linked darkglass-theme.css with CSP self", () => {
+  const darkglassCss = fs.readFileSync(path.join(awkit.SURFACES_DIR, "darkglass-theme.css"), "utf8");
+  for (const varName of [
+    "--bg:", "--surface:", "--surface-2:", "--surface-3:",
+    "--line:", "--line-strong:", "--text:", "--muted:", "--subtle:",
+    "--accent:", "--accent-soft:", "--ok:", "--warn:", "--danger:",
+    "--bg-deep:", "--bg-base:", "--bg-surface:", "--bg-elevated:",
+    "--accent-primary:", "--accent-secondary:",
+  ]) {
+    assert.ok(darkglassCss.includes(varName), `darkglass-theme.css missing ${varName}`);
+  }
+  assert.match(darkglassCss, /--accent:\s*#6ea8fe/i, "darkglass-theme.css must set --accent to #6ea8fe");
+  assert.match(darkglassCss, /--bg:\s*#111214/i, "darkglass-theme.css must set --bg to #111214");
+
+  const neonRe = /#00e5ff\b|#8b5cf6\b|rgba?\(\s*0\s*,\s*229\s*,\s*255\b|rgba?\(\s*139\s*,\s*92\s*,\s*246\b|\[\s*0\s*,\s*229\s*,\s*255\s*\]|\[\s*139\s*,\s*92\s*,\s*246\s*\]/i;
+
+  for (const file of fs.readdirSync(awkit.SURFACES_DIR)) {
+    if (!file.endsWith(".html")) continue;
+    const html = fs.readFileSync(path.join(awkit.SURFACES_DIR, file), "utf8");
+    assert.equal(neonRe.test(html), false, `${file} must not contain neon cyan/violet tokens`);
+    assert.match(html, /href=["']\.\/darkglass-theme\.css["']/, `${file} must link ./darkglass-theme.css`);
+    const cspMatch = html.match(/http-equiv=["']Content-Security-Policy["'][^>]*content="([^"]+)"/i);
+    if (cspMatch) {
+      const styleDir = cspMatch[1].match(/style-src[^;]+/i)?.[0] || "";
+      assert.match(styleDir, /'self'/, `${file} CSP style-src must permit 'self'`);
+      if (/<script\s+src=["']\.\.\/shared\//i.test(html)) {
+        const scriptDir = cspMatch[1].match(/script-src[^;]+/i)?.[0] || "";
+        assert.match(scriptDir, /'self'/, `${file} CSP script-src must permit 'self' for shared scripts`);
+      }
+    }
+  }
+
+  for (const rel of [
+    path.join("packages", "awkit-shell", "shared", "window-classifier.js"),
+    path.join("packages", "awkit-shell", "shared", "hotbar-manifest.json"),
+    path.join("apps", "desk", "electron", "encasing-shell.cjs"),
+  ]) {
+    const abs = path.join(syncTool.UI_ROOT, rel);
+    if (!fs.existsSync(abs)) continue;
+    const src = fs.readFileSync(abs, "utf8");
+    assert.equal(neonRe.test(src), false, `${rel} must not contain neon cyan/violet tokens`);
+  }
+
+  const deskElectronDir = path.join(syncTool.UI_ROOT, "apps", "desk", "electron");
+  if (fs.existsSync(deskElectronDir)) {
+    for (const file of fs.readdirSync(deskElectronDir)) {
+      if (!file.endsWith(".html")) continue;
+      const src = fs.readFileSync(path.join(deskElectronDir, file), "utf8");
+      assert.equal(neonRe.test(src), false, `apps/desk/electron/${file} must not contain neon cyan/violet tokens`);
+    }
+  }
+});
+
+test("GATE 2 (Zero Blocking Modals): no window.confirm/confirm/window.prompt/prompt in awkit-shell or Desk electron surfaces", () => {
+  const modalCallRe = /(?:^|[^a-zA-Z0-9_$.])(?:window\.)?(?:confirm|prompt)\s*\(/m;
+  const targets = [];
+
+  for (const file of fs.readdirSync(awkit.SURFACES_DIR)) {
+    if (file.endsWith(".html")) targets.push(path.join(awkit.SURFACES_DIR, file));
+  }
+  for (const file of fs.readdirSync(awkit.SHARED_DIR)) {
+    if (file.endsWith(".js")) targets.push(path.join(awkit.SHARED_DIR, file));
+  }
+  const deskElectronDir = path.join(syncTool.UI_ROOT, "apps", "desk", "electron");
+  if (fs.existsSync(deskElectronDir)) {
+    for (const file of fs.readdirSync(deskElectronDir)) {
+      if (/\.(html|js)$/i.test(file) && !/\.test\./i.test(file)) {
+        targets.push(path.join(deskElectronDir, file));
+      }
+    }
+  }
+
+  for (const abs of targets) {
+    let src = fs.readFileSync(abs, "utf8");
+    // Strip JS comments and string literals so English prose like "no prompt (recorded tool calls)" isn't misflagged
+    src = src
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/^\s*\/\/.*$/gm, "")
+      .replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/g, '""');
+    assert.equal(modalCallRe.test(src), false, `${path.relative(syncTool.UI_ROOT, abs)} must not use blocking prompt()/confirm()`);
+  }
+
+  for (const deskHtml of ["encasing-shell-appframe.html", "encasing-shell-expedition.html", "local-ai.html", "notebooks.html", "sketch.html"]) {
+    const abs = path.join(deskElectronDir, deskHtml);
+    if (!fs.existsSync(abs)) continue;
+    const html = fs.readFileSync(abs, "utf8");
+    assert.match(html, /win-controls\.css/, `${deskHtml} must link win-controls.css`);
+    assert.match(html, /win-controls\.js/, `${deskHtml} must load win-controls.js`);
+    const cspMatch = html.match(/http-equiv=["']Content-Security-Policy["'][^>]*content="([^"]+)"/i);
+    if (cspMatch && !/default-src\s+[^;]*'self'/i.test(cspMatch[1])) {
+      assert.match(cspMatch[1].match(/style-src[^;]+/i)?.[0] || "", /'self'/, `${deskHtml} CSP style-src must permit 'self'`);
+      assert.match(cspMatch[1].match(/script-src[^;]+/i)?.[0] || "", /'self'/, `${deskHtml} CSP script-src must permit 'self'`);
+    }
+  }
+});
+
+test("GATE 3 (Contracts): win-controls and 4-state/9-field workspace-sync contract & Desk persistence", async () => {
+  const vm = require("node:vm");
+  const os = require("node:os");
+  const contract = JSON.parse(fs.readFileSync(path.join(awkit.SHARED_DIR, "workspace-sync-contract.json"), "utf8"));
+  const wsSync = require(path.join(awkit.SHARED_DIR, "workspace-sync.js"));
+  assert.deepEqual(wsSync.STATUS_VALUES, contract.statuses);
+  assert.deepEqual(wsSync.RESPONSE_FIELDS, contract.fields);
+  assert.equal(contract.fields.length, 9);
+  assert.deepEqual(contract.statuses, ["online", "local-only", "unauthenticated", "error"]);
+
+  const checkStatuses = [
+    ["unauthenticated", wsSync.buildWorkspaceSyncEnvelope({ authDoc: null })],
+    ["local-only", wsSync.buildWorkspaceSyncEnvelope({ authDoc: { access_token: "tok_1234567890" }, syncDoc: null })],
+    ["online", wsSync.buildWorkspaceSyncEnvelope({ authDoc: { access_token: "tok_1234567890", user: { email: "a@b.c" } }, syncDoc: { last_sync_status: "online", last_synced_at: "2026-12-25T10:00:00Z" } })],
+    ["error", wsSync.buildWorkspaceSyncEnvelope({ authDoc: { access_token: "tok_1234567890" }, errors: ["bad token Bearer secret_abc123456"] })],
+  ];
+  for (const [expectedStatus, env] of checkStatuses) {
+    assert.equal(env.status, expectedStatus);
+    for (const field of contract.fields) {
+      assert.ok(Object.prototype.hasOwnProperty.call(env, field), `Missing contract field ${field}`);
+    }
+  }
+  assert.equal(checkStatuses[3][1].error.includes("secret_abc123456"), false, "sanitizeError must redact bearer secrets");
+
+  // Exercise win-controls.js DOM modal + Electron/HTTP window control binding
+  const winControlsSrc = fs.readFileSync(path.join(awkit.SHARED_DIR, "win-controls.js"), "utf8");
+  const handlers = new Map();
+  const byId = new Map();
+  const bodyChildren = [];
+  const makeEl = (tag) => {
+    const classes = new Set();
+    const elHandlers = {};
+    let idVal = "";
+    const node = {
+      tagName: tag.toUpperCase(),
+      innerHTML: "",
+      textContent: "",
+      value: "",
+      disabled: false,
+      dataset: {},
+      style: {},
+      onclick: null,
+      onkeydown: null,
+      classList: {
+        add: (...c) => c.forEach((x) => classes.add(x)),
+        remove: (...c) => c.forEach((x) => classes.delete(x)),
+        contains: (c) => classes.has(c),
+        toggle: (c, f) => (f === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (f ? classes.add(c) : classes.delete(c))),
+      },
+      addEventListener: (ev, fn) => { elHandlers[ev] = fn; },
+      click: () => {
+        const ev = { preventDefault() {}, stopPropagation() {} };
+        node.onclick?.(ev);
+        elHandlers.click?.(ev);
+      },
+      focus: () => {},
+      select: () => {},
+      setAttribute: () => {},
+      querySelector: () => null,
+      appendChild: (c) => bodyChildren.push(c),
+    };
+    Object.defineProperty(node, "id", {
+      enumerable: true,
+      get: () => idVal,
+      set: (v) => {
+        idVal = String(v || "");
+        if (idVal) byId.set(idVal, node);
+      },
+    });
+    return node;
+  };
+  let closeCalled = 0;
+  const closeBtn = makeEl("button");
+  closeBtn.id = "btnClose";
+  const sandbox = {
+    window: {
+      addEventListener: (ev, fn) => handlers.set(ev, fn),
+      aitherShell: { run: () => {} },
+    },
+    document: {
+      body: { appendChild: (n) => bodyChildren.push(n) },
+      createElement: (t) => makeEl(t),
+      getElementById: (id) => byId.get(id) || null,
+      querySelector: (sel) => (sel.startsWith("#") ? byId.get(sel.slice(1)) || null : null),
+      addEventListener: (ev, fn) => handlers.set(`doc:${ev}`, fn),
+    },
+    fetch: async () => ({ ok: true }),
+    setTimeout,
+  };
+  sandbox.globalThis = sandbox.window;
+  vm.runInNewContext(winControlsSrc, sandbox);
+  sandbox.window.initAwnixWinControls({ closeBtnSelector: "#btnClose", onClose: () => { closeCalled += 1; }, bindCtrlW: false });
+  closeBtn.click();
+  assert.equal(closeCalled, 1, "initAwnixWinControls must invoke close handler");
+  const confirmPromise = sandbox.window.showConfirmModal({ title: "Confirm", message: "Proceed?" });
+  const modalNode = byId.get("awnix-modal");
+  assert.ok(modalNode && modalNode.classList.contains("open"), "showConfirmModal must inject and open #awnix-modal");
+  byId.get("awnix-modal-ok").click();
+  assert.equal(await confirmPromise, true);
+
+  // Desk encasing-shell.cjs workspace persistence + ~/.config/awnix mirror & reconciliation
+  const encasingShellPath = path.join(syncTool.UI_ROOT, "apps", "desk", "electron", "encasing-shell.cjs");
+  if (fs.existsSync(encasingShellPath)) {
+    const enc = require(encasingShellPath);
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "awkit-ws-sync-"));
+    try {
+      const saved = enc.saveActiveWorkspace("Garg", { homeDir: tmpHome });
+      assert.equal(saved.activeSlug, "garg");
+      const aitherWs = JSON.parse(fs.readFileSync(path.join(tmpHome, ".aither", "workspace.json"), "utf8"));
+      const awnixWs = JSON.parse(fs.readFileSync(path.join(tmpHome, ".config", "awnix", "workspace.json"), "utf8"));
+      const awnixSync = JSON.parse(fs.readFileSync(path.join(tmpHome, ".config", "awnix", "workspace-sync.json"), "utf8"));
+      assert.equal(aitherWs.schema_version, 1);
+      assert.equal(Object.prototype.hasOwnProperty.call(aitherWs, "layout_mode"), false);
+      assert.equal(awnixWs.slug, "garg");
+      assert.equal(awnixSync.pending_changes, true);
+      for (const field of contract.fields) {
+        assert.ok(Object.prototype.hasOwnProperty.call(saved, field), `saveActiveWorkspace return missing ${field}`);
+      }
+      // Newer ~/.config/awnix/workspace.json wins on reconciliation
+      fs.writeFileSync(path.join(tmpHome, ".config", "awnix", "workspace.json"), JSON.stringify({
+        ...awnixWs,
+        id: "eusyra",
+        name: "Eusyra",
+        brand: "Eusyra",
+        slug: "eusyra",
+        tenant_id: "tnt_eusyra",
+        updated_at: "2099-01-01T00:00:00.000Z",
+      }), "utf8");
+      const reconciled = enc.loadAitherWorkspaces({ homeDir: tmpHome });
+      assert.equal(reconciled.activeSlug, "eusyra");
+      assert.equal(reconciled.pending_changes, true);
+
+      // Calm-Obsidian Contract 1 DEFAULT_THEME alignment
+      assert.equal(enc.DEFAULT_THEME.bg_deep, "#111214");
+      assert.equal(enc.DEFAULT_THEME.bg_base, "#111214");
+      assert.equal(enc.DEFAULT_THEME.bg_surface, "#16181c");
+      assert.equal(enc.DEFAULT_THEME.bg_elevated, "#1f2228");
+      assert.equal(enc.DEFAULT_THEME.fg, "#e6e8ec");
+      assert.equal(enc.DEFAULT_THEME.fg_dim, "#9096a2");
+      assert.equal(enc.DEFAULT_THEME.muted, "#656c78");
+      assert.equal(enc.DEFAULT_THEME.accent_primary, "#6ea8fe");
+      assert.equal(enc.DEFAULT_THEME.accent_secondary, "#9096a2");
+    } finally {
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  }
+});
+
+test("GATE 4 (Mirror Asset Resolution): every relative <link href> and <script src> in all 4 HTML directories exists on disk", () => {
+  const htmlDirs = [
+    path.join(syncTool.UI_ROOT, "packages", "awkit-shell", "surfaces"),
+    path.join(syncTool.UI_ROOT, "apps", "desk", "vendor", "awkit-shell", "surfaces"),
+    path.join(syncTool.UI_ROOT, "desktop", "windows"),
+    path.join(syncTool.UI_ROOT, "apps", "desk", "electron"),
+  ];
+  let checked = 0;
+  for (const dir of htmlDirs) {
+    assert.ok(fs.existsSync(dir), `Missing HTML mirror dir: ${dir}`);
+    for (const file of fs.readdirSync(dir).filter((f) => f.endsWith(".html")).sort()) {
+      const html = fs.readFileSync(path.join(dir, file), "utf8");
+      const refs = [
+        ...[...html.matchAll(/<link\b[^>]*\bhref=["']([^"']+)["']/gi)].map((m) => m[1]),
+        ...[...html.matchAll(/<script\b[^>]*\bsrc=["']([^"']+)["']/gi)].map((m) => m[1]),
+      ];
+      for (const ref of refs) {
+        if (/^(?:https?:|data:|blob:|aither:|#)/i.test(ref)) continue;
+        const cleanRef = ref.split(/[?#]/)[0];
+        const resolved = path.resolve(dir, cleanRef);
+        assert.equal(
+          fs.existsSync(resolved),
+          true,
+          `Broken relative asset in ${path.relative(syncTool.UI_ROOT, path.join(dir, file))}: ${ref} -> ${resolved}`,
+        );
+        checked += 1;
+      }
+    }
+  }
+  assert.ok(checked >= 60, `Expected >= 60 relative asset links across 4 HTML dirs, checked ${checked}`);
+});
+
+test("GATE 5 (Modal Escape Isolation): win-controls Escape calls stopImmediatePropagation() so sibling document keydown listeners do not fire", async () => {
+  const vm = require("node:vm");
+  const winControlsSrc = fs.readFileSync(path.join(awkit.SHARED_DIR, "win-controls.js"), "utf8");
+  const docListeners = new Map();
+  const byId = new Map();
+  const makeEl = (tag) => {
+    const classes = new Set();
+    let idVal = "";
+    const node = {
+      tagName: tag.toUpperCase(),
+      type: tag.toLowerCase() === "input" ? "text" : "button",
+      textContent: "",
+      value: "",
+      style: {},
+      dataset: {},
+      onclick: null,
+      onkeydown: null,
+      classList: {
+        add: (...c) => c.forEach((x) => classes.add(x)),
+        remove: (...c) => c.forEach((x) => classes.delete(x)),
+        contains: (c) => classes.has(c),
+        toggle: (c, f) => (f === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (f ? classes.add(c) : classes.delete(c))),
+      },
+      addEventListener: () => {},
+      focus: () => {},
+      select: () => {},
+      setAttribute: () => {},
+      appendChild: () => {},
+    };
+    Object.defineProperty(node, "id", {
+      enumerable: true,
+      get: () => idVal,
+      set: (v) => {
+        idVal = String(v || "");
+        if (idVal) byId.set(idVal, node);
+      },
+    });
+    return node;
+  };
+  const closeBtn = makeEl("button");
+  closeBtn.id = "close";
+  const sandbox = {
+    window: { addEventListener: () => {} },
+    document: {
+      readyState: "complete",
+      body: { appendChild: () => {} },
+      createElement: (t) => makeEl(t),
+      getElementById: (id) => byId.get(id) || null,
+      querySelector: (sel) => (sel.startsWith("#") ? byId.get(sel.slice(1)) || null : null),
+      addEventListener: (ev, fn) => {
+        if (!docListeners.has(ev)) docListeners.set(ev, []);
+        docListeners.get(ev).push(fn);
+      },
+    },
+    setTimeout,
+  };
+  sandbox.globalThis = sandbox.window;
+  vm.runInNewContext(winControlsSrc, sandbox);
+
+  let sketchClosed = 0;
+  sandbox.window.initAwnixWinControls({
+    closeBtnSelector: "#close",
+    onClose: () => { sketchClosed += 1; },
+    bindCtrlW: false,
+  });
+
+  // Register sibling listener matching apps/desk/electron/sketch.html:433
+  sandbox.document.addEventListener("keydown", (ev) => {
+    if (ev.target && ev.target.tagName === "INPUT" && ev.target.type === "text") return;
+    if (String(ev.key || "").toLowerCase() === "escape") {
+      sketchClosed += 1;
+    }
+  });
+
+  const inputPromise = sandbox.window.showInputModal({ title: "Ask Aither", defaultValue: "What do you see?" });
+  assert.equal(byId.get("awnix-modal").classList.contains("open"), true);
+
+  // Dispatch Escape when focus/target is #awnix-modal-cancel (a BUTTON, not INPUT[type=text])
+  let immediateStopped = false;
+  const escapeEv = {
+    key: "Escape",
+    target: byId.get("awnix-modal-cancel"),
+    preventDefault: () => {},
+    stopPropagation: () => {},
+    stopImmediatePropagation: () => { immediateStopped = true; },
+  };
+  for (const fn of docListeners.get("keydown") || []) {
+    fn(escapeEv);
+    if (immediateStopped) break;
+  }
+
+  assert.equal(await inputPromise, null, "Escape must dismiss #awnix-modal to null");
+  assert.equal(byId.get("awnix-modal").classList.contains("open"), false, "#awnix-modal must close on Escape");
+  assert.equal(immediateStopped, true, "win-controls Escape handler must call stopImmediatePropagation()");
+  assert.equal(sketchClosed, 0, "sibling document keydown listener (sketch closeWin) must not fire when Escape dismisses modal");
 });

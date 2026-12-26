@@ -2,8 +2,9 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: file:;" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: file:;" />
 <title>Aither Radial Constellation</title>
+<link rel="stylesheet" href="./darkglass-theme.css" />
 <style>
   * { box-sizing: border-box; }
   html, body {
@@ -23,9 +24,9 @@
   const ctx = canvas.getContext("2d");
 
   const SPIRITS = [
-    { id: "aither", name: "Aither", role: "Prime Orchestrator", color: [0, 229, 255], cmd: "app.cmdctr" },
+    { id: "aither", name: "Aither", role: "Prime Orchestrator", color: [110, 168, 254], cmd: "app.cmdctr" },
     { id: "atlas", name: "Atlas", role: "Ops Bridge · Pulse", color: [245, 158, 11], cmd: "spirit.atlas" },
-    { id: "demiurge", name: "Demiurge", role: "Code Forge Studio", color: [139, 92, 246], cmd: "spirit.demiurge" },
+    { id: "demiurge", name: "Demiurge", role: "Code Forge Studio", color: [144, 150, 162], cmd: "spirit.demiurge" },
     { id: "lyra", name: "Lyra", role: "Research Studio", color: [56, 189, 248], cmd: "spirit.lyra" },
     { id: "iris", name: "Iris", role: "Media & DJ Studio", color: [236, 72, 153], cmd: "spirit.iris" },
     { id: "vera", name: "Vera", role: "Spec & Docs Studio", color: [74, 222, 128], cmd: "spirit.vera" },
@@ -35,7 +36,7 @@
 
   const TIERS = [
     {
-      id: "ask", label: "Ask Aither", sub: "Chat & Voice", icon: "✦", color: [0, 229, 255],
+      id: "ask", label: "Ask Aither", sub: "Chat & Voice", icon: "✦", color: [110, 168, 254],
       defaultCmd: "chat.open",
       children: [
         { label: "awcopilot", hint: "Sidecar Chat", icon: "◈", cmd: "chat.open" },
@@ -49,7 +50,7 @@
       id: "apps", label: "Apps", sub: "Rolodex & Create", icon: "❖", color: [56, 189, 248],
       defaultCmd: "rolodex.open",
       children: [
-        { label: "Rolodex", hint: "Synced App Deck", icon: "◈", cmd: "rolodex.open", color: [0, 229, 255] },
+        { label: "Rolodex", hint: "Synced App Deck", icon: "◈", cmd: "rolodex.open", color: [110, 168, 254] },
         { label: "Launcher", hint: "Universal Search", icon: "⌕", cmd: "launcher.open" },
         { label: "AitherOne", hint: "Office Suite", icon: "▤", cmd: "app.aitherone" },
         { label: "ArtCraft", hint: "2D/3D Studio", icon: "✦", cmd: "app.artcraft" },
@@ -92,7 +93,7 @@
       ],
     },
     {
-      id: "settings", label: "Settings", sub: "System & Shell", icon: "⚙", color: [139, 92, 246],
+      id: "settings", label: "Settings", sub: "System & Shell", icon: "⚙", color: [144, 150, 162],
       defaultCmd: "settings.open",
       children: [
         { label: "Settings", hint: "Workspace", icon: "⚙", cmd: "settings.open" },
@@ -212,9 +213,9 @@
 
     // Ambient Obsidian Glow
     const aura = ctx.createRadialGradient(cx, cy, R_CENTER * 0.4, cx, cy, R_T2_OUT + 45);
-    aura.addColorStop(0, `rgba(0,229,255,${0.17 * oa})`);
-    aura.addColorStop(0.45, `rgba(10,13,22,${0.58 * oa})`);
-    aura.addColorStop(1, "rgba(7,8,11,0)");
+    aura.addColorStop(0, `rgba(110,168,254,${0.17 * oa})`);
+    aura.addColorStop(0.45, `rgba(17,18,20,${0.58 * oa})`);
+    aura.addColorStop(1, "rgba(11,12,14,0)");
     ctx.fillStyle = aura;
     ctx.beginPath();
     ctx.arc(cx, cy, R_T2_OUT + 45, 0, Math.PI * 2);
@@ -224,7 +225,7 @@
     for (const [rr, al] of [[R_FAIRY, 0.20], [R_T1_IN - 4, 0.14], [R_T1_OUT + 4, 0.12]]) {
       ctx.beginPath();
       ctx.arc(cx, cy, rr, 0, Math.PI * 2);
-      ctx.strokeStyle = `rgba(0,229,255,${al * oa})`;
+      ctx.strokeStyle = `rgba(110,168,254,${al * oa})`;
       ctx.lineWidth = 1;
       ctx.stroke();
     }
@@ -393,7 +394,7 @@
     const cg = ctx.createRadialGradient(cx, cy, 4, cx, cy, R_CENTER + 14);
     cg.addColorStop(0, "rgba(15, 36, 56, 0.98)");
     cg.addColorStop(0.72, "rgba(9, 12, 19, 0.97)");
-    cg.addColorStop(1, `rgba(0, 229, 255, ${state.hoverCenter ? 0.34 : 0.09 + 0.08 * pulse})`);
+    cg.addColorStop(1, `rgba(110, 168, 254, ${state.hoverCenter ? 0.34 : 0.09 + 0.08 * pulse})`);
     ctx.fillStyle = cg;
     ctx.beginPath();
     ctx.arc(cx, cy, R_CENTER + (state.hoverCenter ? 4 : 0), 0, Math.PI * 2);
@@ -401,12 +402,12 @@
 
     ctx.beginPath();
     ctx.arc(cx, cy, R_CENTER, 0, Math.PI * 2);
-    ctx.strokeStyle = `rgba(0, 229, 255, ${state.hoverCenter ? 0.95 : 0.52 + 0.25 * pulse})`;
+    ctx.strokeStyle = `rgba(110, 168, 254, ${state.hoverCenter ? 0.95 : 0.52 + 0.25 * pulse})`;
     ctx.lineWidth = state.hoverCenter ? 2.2 : 1.5;
     ctx.stroke();
 
     let title = "AITHER", sub = `Shell: ${state.shellLabel}`, sub2 = state.gpuLabel || "Type to search";
-    let accent = "#00E5FF";
+    let accent = "#6ea8fe";
     if (state.hoverFairy >= 0) {
       const sp = SPIRITS[state.hoverFairy];
       title = sp.name; sub = sp.role; sub2 = "Click to summon"; accent = rgba(sp.color, 1);

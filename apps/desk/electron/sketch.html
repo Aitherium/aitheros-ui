@@ -2,8 +2,10 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline' file:; img-src data: blob:">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline' file:; script-src 'self' 'unsafe-inline' file:; img-src data: blob:">
 <title>Sketch</title>
+<link rel="stylesheet" href="./shared/win-controls.css" />
+<script src="./shared/win-controls.js"></script>
 <style>
   :root { --bg:#14171c; --bar:#171b21; --edge:#2b323c; --ink:#e6e8eb; --dim:#8a93a0; --acc:#7cc4ff; }
   * { box-sizing:border-box; }
@@ -403,7 +405,14 @@
   };
   $("ask").onclick = async () => {
     if (!tk) { status("Ask Aither needs the desk (window.toolkit is missing).", "bad"); return; }
-    const q = window.prompt("Ask Aither about this sketch:", "What do you see?");
+    const q = typeof window.showInputModal === "function"
+      ? await window.showInputModal({
+        title: "Ask Aither",
+        message: "Ask Aither about this sketch:",
+        defaultValue: "What do you see?",
+        confirmLabel: "Ask",
+      })
+      : null;
     if (!q) return;
     status("Asking Aither…", "");
     try {
@@ -413,7 +422,11 @@
     } catch (err) { status("Ask failed: " + err.message, "bad"); }
   };
   function closeWin() { if (tk) tk.close(); else window.close(); }
-  $("close").onclick = closeWin;
+  if (typeof window.initAwnixWinControls === "function") {
+    window.initAwnixWinControls({ closeBtnSelector: "#close", onClose: closeWin, bindCtrlW: false });
+  } else {
+    $("close").onclick = closeWin;
+  }
 
   // ---------- keys ----------
   const KEYS = { b: "brush", m: "marker", a: "airbrush", e: "eraser", g: "fill", i: "picker" };

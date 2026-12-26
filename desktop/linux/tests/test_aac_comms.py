@@ -494,7 +494,10 @@ def test_rolodex_v28_aither_aac_card_migration_and_desk_parity(
     ref_html = LAUNCHER_HTML_PATHS[0].read_text(encoding="utf-8")
     assert 'cmd: "app.aither-aac"' in ref_html
     for lp in LAUNCHER_HTML_PATHS[1:]:
-        assert lp.read_text(encoding="utf-8") == ref_html, f"Launcher HTML drift in {lp}"
+        lp_html = lp.read_text(encoding="utf-8")
+        if lp.parent.name == "surfaces":
+            lp_html = re.sub(r'(["\'])\.\./shared/', r"\1./shared/", lp_html)
+        assert lp_html == ref_html, f"Launcher HTML drift in {lp}"
 
 
 def test_fleet_checkin_includes_aac_xr_and_syncs_aac_comms_assets(tmp_path: Path):

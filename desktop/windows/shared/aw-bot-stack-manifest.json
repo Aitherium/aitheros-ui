@@ -1,0 +1,126 @@
+{
+  "version": 1,
+  "description": "Canonical Aitherium Tenant Bot aw* Stack Integration Contract (vertical self-hosted + horizontal platform federation).",
+  "modes": ["selfhosted", "platform", "hybrid"],
+  "capabilities": {
+    "awsettings": {
+      "role": "Portable config, permissions, voice & desktop preferences sync",
+      "vertical": "local ~/.aither/settings.json + cast.json",
+      "horizontal": "https://api.aitherium.com/api/settings/preferences",
+      "cli": "awsettings",
+      "default_args": ["--quiet", "--domain", "desk", "pull"],
+      "verb": "aw-settings"
+    },
+    "awshare": {
+      "role": "Content-addressed verified artifact publishing and fetch",
+      "vertical": "local verified bundle cache",
+      "horizontal": "Aitherium artifact relay / share URL",
+      "cli": "awshare",
+      "default_args": ["status"],
+      "verb": "aw-share"
+    },
+    "awrecover": {
+      "role": "Atomic labelled snapshots and undoable restore for tenant data & brains",
+      "vertical": "local snapshot store per tenant",
+      "horizontal": "replicated edge/platform snapshot store",
+      "cli": "awrecover",
+      "default_args": ["list"],
+      "verb": "aw-recover"
+    },
+    "awm": {
+      "role": "Scoped L1-L4 tenant memory recall and persistence",
+      "vertical": "local tenant memory store",
+      "horizontal": "platform Nexus memory federation",
+      "cli": "awm",
+      "default_args": ["recall"],
+      "verb": "aw-recall"
+    },
+    "awkit-shell": {
+      "role": "Unified cross-OS desktop shell, Omni topbar, Fairy Cards, and voice wake manifest",
+      "vertical": "Windows Electron + Linux Waybar/Hyprland",
+      "horizontal": "fleet-checkin auto-convergence from Aitherium/aitheros-ui"
+    },
+    "awtunnel": {
+      "role": "Zero-trust mesh transport between self-hosted appliance and platform",
+      "vertical": "local ingress / wireguard peer",
+      "horizontal": "Aitherium mesh core & edge relay",
+      "cli": "awtunnel",
+      "default_args": ["status"],
+      "verb": "aw-tunnel"
+    },
+    "awnode": {
+      "role": "MCP tool bridge exposing tenant appliance tools to platform & local agents",
+      "vertical": "local HTTP MCP router",
+      "horizontal": "AitherMCPGateway federation",
+      "cli": "awnode",
+      "default_args": ["status"],
+      "verb": "aw-node"
+    },
+    "awdk": {
+      "role": "Aither Development Kit (adk) toolkit, runtime diagnostics, doctor, and harness CLI",
+      "vertical": "local adk CLI binary (doctor, harness sessions, runtime checks)",
+      "horizontal": "AitherOS fleet/runtime contract and developer workflow sync",
+      "cli": "adk",
+      "default_args": ["doctor"],
+      "verb": "aw-doctor"
+    },
+    "awsh": {
+      "role": "Local harness, session, and swarm daemon for interactive and autonomous agent execution",
+      "vertical": "local awsh daemon on :8362 (HTTP API) and :8363 (WS stream)",
+      "horizontal": "AitherOS swarm orchestration & federated harness session relay",
+      "cli": "awsh",
+      "ports": [8362, 8363],
+      "verb": "aw-sessions"
+    },
+    "awrepl": {
+      "role": "Sandboxed Python/shell evaluation and stateful data processing REPL",
+      "vertical": "local awrepl CLI sandbox",
+      "horizontal": "AitherOS agent execution scratchpad",
+      "cli": "awrepl",
+      "default_args": ["--self-test"],
+      "verb": "aw-repl"
+    },
+    "awpredict": {
+      "role": "World-model engines, forecasting, scoring, and calibration CLI",
+      "vertical": "local awpredict engine suite (mlp, concept, lewm)",
+      "horizontal": "AitherOS Brier calibration & forecast registry",
+      "cli": "awpredict",
+      "default_args": ["engines"],
+      "verb": "aw-predict"
+    },
+    "awrelay": {
+      "role": "Agent relay rooms, channels, threads, and cross-session coordination",
+      "vertical": "local awrelay client (#agents & project rooms)",
+      "horizontal": "AitherOS federated agent relay hub",
+      "cli": "awrelay",
+      "default_args": ["channels"],
+      "verb": "aw-relay"
+    }
+  },
+  "aw_cli_verbs": {
+    "aw-recall": { "capability": "awm", "bin": "awm", "title": "Memory", "needs_arg": true },
+    "aw-graph": { "capability": "awgraph", "bin": "awgraph", "title": "Code graph", "needs_arg": true },
+    "aw-git": { "capability": "awgit", "bin": "awgit", "title": "Git state", "needs_arg": false },
+    "aw-recover": { "capability": "awrecover", "bin": "awrecover", "title": "Snapshots", "needs_arg": true },
+    "aw-recover-restore": { "capability": "awrecover", "bin": "awrecover", "title": "Restore snapshot", "needs_arg": true },
+    "aw-settings": { "capability": "awsettings", "bin": "awsettings", "title": "Settings sync", "needs_arg": false },
+    "aw-share": { "capability": "awshare", "bin": "awshare", "title": "Verified artifact share", "needs_arg": true },
+    "aw-doctor": { "capability": "awdk", "bin": "adk", "title": "awdk Doctor", "needs_arg": false },
+    "aw-sessions": { "capability": "awsh", "bin": "adk", "title": "Harness Sessions", "needs_arg": false },
+    "aw-tunnel": { "capability": "awtunnel", "bin": "awtunnel", "title": "AitherTunnel Status", "needs_arg": false },
+    "aw-node": { "capability": "awnode", "bin": "awnode", "title": "AitherNode Status", "needs_arg": false },
+    "aw-repl": { "capability": "awrepl", "bin": "awrepl", "title": "awrepl Sandbox", "needs_arg": true },
+    "aw-predict": { "capability": "awpredict", "bin": "awpredict", "title": "awpredict Engines", "needs_arg": false },
+    "aw-relay": { "capability": "awrelay", "bin": "awrelay", "title": "awrelay Channels", "needs_arg": false }
+  },
+  "reference_bots": {
+    "gargbot": {
+      "tenant_id": "tnt_garg",
+      "slug": "gargbot",
+      "brand": "GargBot",
+      "accent": "#E8B84B",
+      "required_capabilities": ["awsettings", "awshare", "awrecover", "awm", "awkit-shell", "awtunnel", "awnode"],
+      "snapshot_paths": ["data/uploads", "data/exports", "data/qdrant"]
+    }
+  }
+}

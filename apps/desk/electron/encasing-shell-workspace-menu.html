@@ -4,17 +4,22 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>Aitherium Workspace Switcher</title>
+<link rel="stylesheet" href="./darkglass-theme.css" />
+<link rel="stylesheet" href="./shared/win-controls.css" />
+<script src="./shared/win-controls.js"></script>
+<script src="./shared/workspace-sync.js"></script>
 <style>
   :root {
-    --bg-base: #070a10;
-    --bg-surface: #0e131d;
-    --bg-card: rgba(12, 16, 26, 0.96);
-    --border-subtle: rgba(148, 163, 184, 0.18);
-    --text-primary: #f1f5f9;
-    --text-muted: #94a3b8;
-    --text-dim: #64748b;
-    --accent-primary: #00E5FF;
-    --accent-secondary: #8B5CF6;
+    --bg-base: #111214;
+    --bg-surface: #16181c;
+    --bg-card: rgba(22, 24, 28, 0.96);
+    --border-subtle: rgba(255, 255, 255, 0.08);
+    --text-primary: #e6e8ec;
+    --text-secondary: #9096a2;
+    --text-muted: #656c78;
+    --text-dim: #656c78;
+    --accent-primary: #6ea8fe;
+    --accent-secondary: #9096a2;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
@@ -40,7 +45,7 @@
     gap: 8px;
     padding: 12px;
     border-radius: 14px;
-    background: linear-gradient(165deg, rgba(13, 18, 29, 0.97), rgba(7, 10, 16, 0.98));
+    background: linear-gradient(165deg, rgba(22, 24, 28, 0.97), rgba(17, 18, 20, 0.98));
     border: 1px solid color-mix(in srgb, var(--accent-primary) 34%, rgba(148, 163, 184, 0.2));
     box-shadow: 0 18px 46px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.06);
     overflow-y: auto;
@@ -292,7 +297,7 @@
     const tid = String(rec.tenant_id || "tnt_aitherium");
     const portal = String(rec.portal_url || "https://app.aitherium.com").trim();
     const oidc = String(rec.oidc_issuer || "https://idp.aitherium.com").trim();
-    const accent = String(rec.accent || "#00E5FF");
+    const accent = String(rec.accent || "#6ea8fe");
     activePortalUrl = portal;
 
     document.getElementById("wsTitle").textContent = display;
@@ -301,6 +306,18 @@
     document.getElementById("wsMetaName").textContent = display;
     document.getElementById("wsMetaSub").textContent = `${tid} · ${portal.replace(/^https?:\/\//, "")}`;
     document.getElementById("wsMetaOidc").textContent = `OIDC: ${oidc.replace(/^https?:\/\//, "")}`;
+
+    const syncMsg = document.getElementById("syncMsg");
+    if (syncMsg && ws.status) {
+      const badge = window.AwkitWorkspaceSync?.formatWorkspaceSyncBadge
+        ? window.AwkitWorkspaceSync.formatWorkspaceSyncBadge(ws)
+        : { status: ws.status, label: ws.status };
+      const detail = ws.error
+        ? `${badge.label}: ${ws.error}`
+        : (ws.last_synced_at ? `${badge.label} (${ws.status}) · ${ws.last_synced_at}` : `${badge.label} (${ws.status})`);
+      syncMsg.textContent = detail;
+      syncMsg.classList.add("show");
+    }
 
     const list = document.getElementById("wsList");
     list.innerHTML = "";
@@ -371,7 +388,10 @@
     if (st) renderModes(st);
   }
 
-  document.getElementById("closeBtn")?.addEventListener("click", closeSelf);
+  window.initAwnixWinControls?.({ closeBtnSelector: "#closeBtn", onClose: closeSelf, bindCtrlW: false });
+  if (!window.initAwnixWinControls) {
+    document.getElementById("closeBtn")?.addEventListener("click", closeSelf);
+  }
   document.getElementById("portalBtn")?.addEventListener("click", () => {
     api.openWorkspacePortal?.(activePortalUrl);
     closeSelf();
@@ -405,10 +425,21 @@
     if (msg) { msg.textContent = "Syncing with Aitherium cloud…"; msg.classList.add("show"); }
     try {
       const r = await api.syncCloudShellPrefs?.(null);
-      if (msg) msg.textContent = r && r.ok ? (r.applied ? "Synced & updated from fleet" : "Already in sync with fleet") : "Sync skipped (offline or signed out)";
       await refresh();
+      if (msg) {
+        if (r && r.ok) {
+          msg.textContent = r.applied ? "Synced & updated from fleet (online)" : "Synced with fleet (online)";
+        } else if (r && (r.status === "unauthenticated" || r.reason === "no_token")) {
+          msg.textContent = "Sign in required (unauthenticated)";
+        } else if (r && r.status === "error") {
+          msg.textContent = `Sync error: ${r.error || "failed"}`;
+        } else {
+          msg.textContent = "Local only (offline standby)";
+        }
+        msg.classList.add("show");
+      }
     } catch {
-      if (msg) msg.textContent = "Sync unavailable";
+      if (msg) { msg.textContent = "Sync error (unavailable)"; msg.classList.add("show"); }
     }
   });
   document.getElementById("signinBtn")?.addEventListener("click", () => {

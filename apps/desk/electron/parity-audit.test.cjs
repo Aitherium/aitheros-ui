@@ -48,7 +48,7 @@ function extractCommandsFromHtml(html, file) {
     cmds.add(m[1].trim());
   }
   if (file === "encasing-shell-right.html") {
-    // SPIRITS tuple entries: ["Aither", "Prime Orchestrator", "#00E5FF", "app.cmdctr"]
+    // SPIRITS tuple entries: ["Aither", "Prime Orchestrator", "#6EA8FE", "app.cmdctr"]
     const spiritsBlock = html.match(/const\s+SPIRITS\s*=\s*\[([\s\S]*?)\];/);
     if (spiritsBlock) {
       for (const m of spiritsBlock[1].matchAll(/\[[^\]]*?,\s*["']([a-z0-9._:-]+)["']\s*\]/gi)) {
