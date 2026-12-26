@@ -69,7 +69,7 @@ def test_aither_desktop_preserves_unknown_keys_and_string_theme():
         )
         assert res_zen["zen"] is True
         saved_zen = json.loads(cfg_path.read_text(encoding="utf-8"))
-        assert saved_zen["schema"] == 2
+        assert saved_zen["schema"] == 3
         assert saved_zen["layout_mode"] == "zen"
         assert saved_zen["theme"] == "gargbot"
         assert saved_zen["brand"] == "GargBot"
@@ -78,7 +78,7 @@ def test_aither_desktop_preserves_unknown_keys_and_string_theme():
         assert saved_zen["modules"]["bottom_dock"] is False
         assert saved_zen["modules"]["canvas"] is False
 
-        # Toggling back to Command restores rail/canvas while keeping optional hotbar/bottom_dock OFF unless opted in!
+        # Toggling back to Command restores rail/canvas and default-ON Action Bar while keeping optional bottom_dock OFF!
         res_cmd = ad.apply_layout_command(
             "command", cfg_path=cfg_path, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR, live=False,
         )
@@ -87,7 +87,7 @@ def test_aither_desktop_preserves_unknown_keys_and_string_theme():
         assert saved_cmd["layout_mode"] == "command"
         assert saved_cmd["theme"] == "gargbot"
         assert saved_cmd["modules"]["left_rail"] is True
-        assert saved_cmd["modules"]["mmo_hotbar"] is False
+        assert saved_cmd["modules"]["mmo_hotbar"] is True
         assert saved_cmd["modules"]["bottom_dock"] is False
         assert saved_cmd["modules"]["canvas"] is True
 

@@ -360,13 +360,13 @@ PRESETS: Dict[str, Dict[str, Any]] = _load_presets()
 KNOWN_MODULES = ("canvas", "mmo_hotbar", "left_rail", "right_rail", "bottom_dock", "gestures", "port9001", "fairy_pin")
 
 DEFAULT_CONFIG: Dict[str, Any] = {
-    "schema": 2,
+    "schema": 3,
     "layout_mode": "command",
     "top_bar_mode": "single",
     "activity_verbs_in_aitheros": False,
     "modules": {
         "canvas": True,
-        "mmo_hotbar": False,
+        "mmo_hotbar": True,
         "left_rail": True,
         "right_rail": True,
         "bottom_dock": False,
@@ -513,15 +513,29 @@ def load_config(cfg_path: Optional[Path] = None, *, aitherd_agent_active: Option
                     for mk, mv in raw["modules"].items():
                         merged_mods[mk] = bool(mv)
                     cfg["modules"] = merged_mods
+                raw_mods = raw.get("modules") if isinstance(raw.get("modules"), dict) else {}
+                if "mmo_hotbar" not in raw_mods:
+                    sh_eff = str(cfg.get("ui_shell") or "aitheros").strip().lower()
+                    is_non_aither = sh_eff in (
+                        "hearth", "family", "seed", "aither-hearth",
+                        "uprizeos", "uprize", "activity", "spatial",
+                        "fairies", "fairiesos", "fairies.space", "hpc",
+                    )
+                    if (
+                        is_non_aither
+                        or (is_zen_mode(cfg) and not cfg.get("mmo_hotbar_user_enabled"))
+                        or cfg.get("mmo_hotbar_user_disabled")
+                    ):
+                        cfg["modules"]["mmo_hotbar"] = False
                 if isinstance(raw.get("theme"), str):
                     # Preserve legacy string theme (e.g. "gargbot") verbatim!
                     cfg["theme"] = raw["theme"]
                 elif isinstance(raw.get("theme"), dict):
                     cfg["theme"] = resolve_theme_dict({"theme": raw["theme"]})
-                # Taskbars & bottom docks are optional (OFF by default across all OS modes;
-                # use Super+Space Launcher & Alt+Space Radial). Never force bottom_dock ON
-                # unless the user explicitly opted in, and run one-time schema 1 -> 2 + aitherd
-                # migrations AFTER preserving raw theme/keys.
+                # Action Bar (mmo_hotbar) is ON by default for AitherOS Command (opt-out via GUI;
+                # opt-in in Zen; OFF on Hearth/UprizeOS/FAIRIES). Optional bottom_dock stays OFF
+                # unless explicitly opted in. Run one-time schema 1->2->3 + aitherd migrations
+                # AFTER preserving raw theme/keys.
                 raw_schema = int(raw.get("schema") or 1)
                 if _migrate_loaded_config(cfg, raw_schema, cfg_path, aitherd_agent_active):
                     try:
@@ -1732,14 +1746,14 @@ def apply_monitor_reserved(
 
 
 def _is_hotbar_wanted(cfg: Dict[str, Any], *, has_hotbar_bin: bool = True) -> bool:
-    """Return True when mmo_hotbar should be active (Command opt-in, or explicit user opt-in in Zen)."""
+    """Return True when mmo_hotbar should be active (default ON for AitherOS Command, opt-in in Zen)."""
     sh = str(cfg.get("ui_shell") or "aitheros").strip().lower()
-    if sh in ("hearth", "family", "seed", "aither-hearth", "uprizeos", "uprize", "activity", "spatial"):
+    if sh in ("hearth", "family", "seed", "aither-hearth", "uprizeos", "uprize", "activity", "spatial", "fairies", "fairiesos", "fairies.space", "hpc"):
         return False
     mods = cfg.get("modules") or {}
     zen = is_zen_mode(cfg)
     return (
-        bool(mods.get("mmo_hotbar", False))
+        bool(mods.get("mmo_hotbar", True))
         and ((not zen) or bool(cfg.get("mmo_hotbar_user_enabled", False)))
         and (not bool(cfg.get("mmo_hotbar_user_disabled", False)))
         and has_hotbar_bin
@@ -1749,7 +1763,7 @@ def _is_hotbar_wanted(cfg: Dict[str, Any], *, has_hotbar_bin: bool = True) -> bo
 def _should_reserve_bottom(cfg: Dict[str, Any]) -> bool:
     """Return True only when Hyprland monitor addreserved needs 56px bottom clearance."""
     sh = str(cfg.get("ui_shell") or "").strip().lower()
-    if sh in ("hearth", "family", "seed", "aither-hearth", "uprizeos", "uprize", "activity", "spatial"):
+    if sh in ("hearth", "family", "seed", "aither-hearth", "uprizeos", "uprize", "activity", "spatial", "fairies", "fairiesos", "fairies.space", "hpc"):
         return False
     mods = cfg.get("modules") or {}
     has_hotbar_bin = (HOME / ".local/bin/awnix-mmo-hotbar").exists()
@@ -3173,16 +3187,31 @@ def _migrate_loaded_config(
     cfg_path: Optional[Path],
     aitherd_agent_active: Optional[bool],
 ) -> bool:
-    """Apply one-time schema 1->2 and aitherd-agent port9001 config migrations; return True if dirty."""
+    """Apply one-time schema 1->2->3 and aitherd-agent port9001 config migrations; return True if dirty."""
     dirty = False
     if cfg["modules"].get("bottom_dock", False) and not cfg.get("bottom_dock_user_enabled"):
         cfg["modules"]["bottom_dock"] = False
     if raw_schema < 2:
-        if not cfg.get("mmo_hotbar_user_enabled"):
-            cfg["modules"]["mmo_hotbar"] = False
         if not cfg.get("bottom_dock_user_enabled"):
             cfg["modules"]["bottom_dock"] = False
-        cfg["schema"] = 2
+        dirty = True
+    if raw_schema < 3:
+        # One-time migration: restore Action Bar (mmo_hotbar) ON by default for AitherOS Command
+        # without clobbering explicit user opt-outs, Zen mode, or Hearth/UprizeOS/FAIRIES shells.
+        sh_m = str(cfg.get("ui_shell") or "aitheros").strip().lower()
+        is_non_aither_m = sh_m in (
+            "hearth", "family", "seed", "aither-hearth",
+            "uprizeos", "uprize", "activity", "spatial",
+            "fairies", "fairiesos", "fairies.space", "hpc",
+        )
+        if is_non_aither_m:
+            cfg["modules"]["mmo_hotbar"] = False
+        elif is_zen_mode(cfg):
+            if not cfg.get("mmo_hotbar_user_enabled"):
+                cfg["modules"]["mmo_hotbar"] = False
+        elif not cfg.get("mmo_hotbar_user_disabled"):
+            cfg["modules"]["mmo_hotbar"] = True
+        cfg["schema"] = 3
         dirty = True
     # One-time migration on aitherd-agent hosts: system aitherd-agent.service owns
     # 127.0.0.1:9001, so retire the legacy port9001 socat module without clobbering
@@ -4731,7 +4760,7 @@ def reconcile_modules(
             _kill_matching_procs(r"awnix-stage(?:\s|$)")
             st["stage"] = False
 
-        # 4. MMO Hotbar / Action Bar — Optional (OFF by default across all OS modes; works in both Zen & Command once opted in)
+        # 4. MMO Hotbar / Action Bar — ON by default for AitherOS Command (opt-out via GUI; opt-in in Zen)
         hb_pid = _proc_running(r"awnix-mmo-hotbar(?:\s|$)")
         want_hotbar = _is_hotbar_wanted(cfg, has_hotbar_bin=True) and is_aitheros_shell
         if want_hotbar:
@@ -5518,7 +5547,7 @@ def create_daemon_server(
                             state["config"]["modules"]["canvas"] = not is_zen_mode(state["config"])
                         elif not is_zen_mode(state["config"]):
                             state["config"]["modules"]["left_rail"] = True
-                            state["config"]["modules"]["mmo_hotbar"] = bool(state["config"].get("mmo_hotbar_user_enabled", False))
+                            state["config"]["modules"]["mmo_hotbar"] = not bool(state["config"].get("mmo_hotbar_user_disabled", False))
                             state["config"]["modules"]["bottom_dock"] = bool(state["config"].get("bottom_dock_user_enabled", False))
                             state["config"]["modules"]["canvas"] = True
                     if ui_shell_changed and str(state["config"].get("ui_shell") or "") == "hearth" and not is_zen_mode(state["config"]):
@@ -5625,7 +5654,7 @@ def create_daemon_server(
                             state["config"]["modules"]["canvas"] = True
                         else:
                             state["config"]["modules"]["left_rail"] = True
-                            state["config"]["modules"]["mmo_hotbar"] = bool(state["config"].get("mmo_hotbar_user_enabled", False))
+                            state["config"]["modules"]["mmo_hotbar"] = not bool(state["config"].get("mmo_hotbar_user_disabled", False))
                             state["config"]["modules"]["bottom_dock"] = bool(state["config"].get("bottom_dock_user_enabled", False))
                             state["config"]["modules"]["canvas"] = True
                         if preset_n in PRESETS:
@@ -6031,7 +6060,7 @@ def apply_layout_command(
         else:
             cfg["modules"]["left_rail"] = True
             cfg["modules"]["right_rail"] = False
-            cfg["modules"]["mmo_hotbar"] = bool(cfg.get("mmo_hotbar_user_enabled", False))
+            cfg["modules"]["mmo_hotbar"] = not bool(cfg.get("mmo_hotbar_user_disabled", False))
             cfg["modules"]["bottom_dock"] = bool(cfg.get("bottom_dock_user_enabled", False))
             cfg["modules"]["canvas"] = True
 
@@ -7151,7 +7180,7 @@ def apply_ui_shell(
             cfg["modules"]["canvas"] = True
         else:
             cfg["modules"]["left_rail"] = True
-            cfg["modules"]["mmo_hotbar"] = bool(cfg.get("mmo_hotbar_user_enabled", False))
+            cfg["modules"]["mmo_hotbar"] = not bool(cfg.get("mmo_hotbar_user_disabled", False))
             cfg["modules"]["bottom_dock"] = bool(cfg.get("bottom_dock_user_enabled", False))
             cfg["modules"]["canvas"] = True
         if preset in PRESETS:

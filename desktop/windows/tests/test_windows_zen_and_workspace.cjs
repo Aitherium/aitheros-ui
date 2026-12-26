@@ -185,9 +185,9 @@ test("Zen mode state transitions, Win32 AppBar unregister/re-register lifecycle,
   });
 
   try {
-    // 1. Default openShell leaves optional hotbar/winStrip OFF; explicit opt-in opens full Command Cockpit
+    // 1. Default openShell opens AitherOS Action Bar / hotbar ON by default (winStrip stays optional/OFF)
     await sh.openShell();
-    assert.equal(sh.getState().hotbarOpen, false, "hotbar is optional and OFF by default");
+    assert.equal(sh.getState().hotbarOpen, true, "actionbar/hotbar is ON by default in AitherOS Command");
     assert.equal(sh.getState().winStripOpen, false, "winStrip is optional and OFF by default");
     await sh.openShell({ withRight: true, withHotbar: true, withWinStrip: true });
     await sh.setLeftOverlay(true);
