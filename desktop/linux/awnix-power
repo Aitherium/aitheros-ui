@@ -14,6 +14,9 @@ Subcommands:
   awnix-power wake <name_or_mac>           Send UDP port 9 Wake-on-LAN Magic Packet
   awnix-power status [--json]              Live power, hibernate readiness & WoL status
   awnix-power apply                        Apply logind/sleep/WoL drop-ins (safe SIGHUP) + restart idle
+  awnix-power sync-logind [--dry-run]      Idempotently sync /etc/systemd/logind.conf.d/60-awnix-power.conf (sudo -n)
+  awnix-power lid-close                    Handle laptop lid close (default: turn off screen, no sleep)
+  awnix-power lid-open                     Handle laptop lid open (wake display & restore backlight)
   awnix-power arm-hibernate [--size-gb N] [--dry-run]
   awnix-power idle-daemon                  AC/Battery-aware swayidle supervisor
   awnix-power --self-test                  Verify config, generators, magic packet & GTK4 imports
@@ -48,9 +51,11 @@ UPOWER_CONF = Path("/etc/UPower/UPower.conf")
 SNAPSHOT_BIN = Path.home() / ".local/bin/awnix-snapshot"
 SNAPSHOT_LATEST = Path.home() / ".local/state/awnix/snapshots/latest.json"
 
+SCHEMA_VERSION = 2
+
 VALID_POWER_BUTTON_ACTIONS = ("menu", "sleep", "suspend", "hibernate", "suspend-then-hibernate", "lock", "poweroff")
 VALID_POWER_LONG_ACTIONS = ("auto", "hibernate", "suspend", "poweroff")
-VALID_LID_ACTIONS = ("suspend", "suspend-then-hibernate", "hibernate", "lock", "ignore")
+VALID_LID_ACTIONS = ("screen-off", "lock", "ignore", "suspend", "suspend-then-hibernate", "hibernate")
 VALID_CRITICAL_ACTIONS = ("auto", "hibernate", "suspend")
 
 TIMER_CHOICES: List[Tuple[str, int]] = [
@@ -69,10 +74,11 @@ TIMER_CHOICES: List[Tuple[str, int]] = [
 ]
 
 DEFAULT_CONFIG: Dict[str, Any] = {
+    "schema": SCHEMA_VERSION,
     "power_button": "menu",
     "power_button_long": "auto",
-    "lid_battery": "suspend",
-    "lid_ac": "lock",
+    "lid_battery": "screen-off",
+    "lid_ac": "screen-off",
     "stay_awake": False,
     "stay_awake_reason": "Keep GargBot & workstation awake",
     "ac_timers": {
@@ -154,6 +160,7 @@ def load_config(path: Optional[Path] = None, *, home: Optional[Path] = None) -> 
     cfg_path = path or CONFIG_FILE
     cfg = copy.deepcopy(DEFAULT_CONFIG)
     stay_awake_explicit = False
+    migrated_v2 = False
     if cfg_path.is_file():
         try:
             raw = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -166,6 +173,21 @@ def load_config(path: Optional[Path] = None, *, home: Optional[Path] = None) -> 
                     cfg["lid_battery"] = raw["lid_battery"]
                 if raw.get("lid_ac") in VALID_LID_ACTIONS:
                     cfg["lid_ac"] = raw["lid_ac"]
+                try:
+                    raw_schema = int(raw.get("schema") or 1)
+                except (TypeError, ValueError):
+                    raw_schema = 1
+                if raw_schema < SCHEMA_VERSION:
+                    # One-time migration off legacy schema=1 auto-sleep lid defaults while
+                    # preserving explicit non-default choices (hibernate / suspend-then-hibernate / ignore).
+                    if raw.get("lid_battery") in (None, "suspend"):
+                        cfg["lid_battery"] = "screen-off"
+                    if raw.get("lid_ac") in (None, "lock", "suspend"):
+                        cfg["lid_ac"] = "screen-off"
+                    cfg["schema"] = SCHEMA_VERSION
+                    migrated_v2 = True
+                else:
+                    cfg["schema"] = raw_schema
                 if isinstance(raw.get("battery_guard"), dict):
                     bg = raw["battery_guard"]
                     for bk in ("warn_pct", "urgent_pct", "critical_pct", "action_pct"):
@@ -224,14 +246,25 @@ def load_config(path: Optional[Path] = None, *, home: Optional[Path] = None) -> 
             pass
     if not stay_awake_explicit and _is_gargbot_tenant(home=home):
         cfg["stay_awake"] = True
+    if migrated_v2:
+        try:
+            save_config(cfg, cfg_path)
+        except OSError:
+            pass
     return cfg
 
 
 def save_config(cfg: Dict[str, Any], path: Optional[Path] = None) -> Path:
     cfg_path = path or CONFIG_FILE
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    data = dict(cfg)
+    try:
+        cur_schema = int(data.get("schema") or SCHEMA_VERSION)
+    except (TypeError, ValueError):
+        cur_schema = SCHEMA_VERSION
+    data["schema"] = max(SCHEMA_VERSION, cur_schema)
     tmp = cfg_path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     tmp.replace(cfg_path)
     return cfg_path
 
@@ -294,13 +327,18 @@ def send_magic_packet(
     }
 
 
+def _logind_lid_value(action: Any, fallback: str = "ignore") -> str:
+    act = str(action or "").strip().lower()
+    if act == "screen-off":
+        return "ignore"
+    if act in ("suspend", "suspend-then-hibernate", "hibernate", "lock", "ignore"):
+        return act
+    return fallback
+
+
 def render_logind_conf(cfg: Dict[str, Any], hibernate_ready: Optional[bool] = None) -> str:
-    lid_batt = cfg.get("lid_battery") or "suspend"
-    lid_ac = cfg.get("lid_ac") or "lock"
-    if lid_batt not in VALID_LID_ACTIONS:
-        lid_batt = "suspend"
-    if lid_ac not in VALID_LID_ACTIONS:
-        lid_ac = "lock"
+    lid_batt = _logind_lid_value(cfg.get("lid_battery"), fallback="ignore")
+    lid_ac = _logind_lid_value(cfg.get("lid_ac"), fallback="ignore")
     long_pref = str(cfg.get("power_button_long") or "auto")
     if long_pref == "auto":
         hib_ok = hibernate_ready if hibernate_ready is not None else check_hibernate_readiness()["ready"]
@@ -316,6 +354,7 @@ def render_logind_conf(cfg: Dict[str, Any], hibernate_ready: Optional[bool] = No
         f"HandlePowerKeyLongPress={long_val}\n"
         f"HandleLidSwitch={lid_batt}\n"
         f"HandleLidSwitchExternalPower={lid_ac}\n"
+        "HandleLidSwitchDocked=ignore\n"
         "IdleAction=ignore\n"
         "InhibitDelayMaxSec=15\n"
     )
@@ -449,16 +488,67 @@ def _set_backlight_pct(dev: str, pct: int) -> bool:
     return False
 
 
+def read_lid_closed(lid_dir: Path = Path("/proc/acpi/button/lid")) -> Optional[bool]:
+    """Return True if ACPI reports laptop lid closed, False if open, None if no lid device exists."""
+    if not lid_dir.is_dir():
+        return None
+    try:
+        entries = sorted(lid_dir.iterdir())
+    except OSError:
+        return None
+    for entry in entries:
+        state_file = entry / "state"
+        if not state_file.is_file():
+            continue
+        try:
+            txt = state_file.read_text(encoding="utf-8", errors="ignore").lower()
+        except OSError:
+            continue
+        if "closed" in txt:
+            return True
+        if "open" in txt:
+            return False
+    return None
+
+
+def active_lid_action(cfg: Dict[str, Any], on_ac: Optional[bool] = None) -> str:
+    """Resolve effective lid-close action for the current power source."""
+    ac_now = is_on_ac_power() if on_ac is None else bool(on_ac)
+    raw = str(cfg.get("lid_ac" if ac_now else "lid_battery") or "screen-off").strip().lower()
+    if raw not in VALID_LID_ACTIONS:
+        raw = "screen-off"
+    if bool(cfg.get("stay_awake", False)) and raw in ("suspend", "hibernate", "suspend-then-hibernate"):
+        return "screen-off"
+    return raw
+
+
+def should_inhibit_lid_switch(cfg: Dict[str, Any], on_ac: Optional[bool] = None) -> bool:
+    """True when awnix-power should block systemd-logind from suspending/acting on lid close."""
+    if bool(cfg.get("stay_awake", False)):
+        return True
+    return active_lid_action(cfg, on_ac=on_ac) in ("screen-off", "ignore")
+
+
 def run_screen_dim(
     *,
     backlight_dir: Path = Path("/sys/class/backlight"),
     state_file: Path = _SCREEN_STATE_FILE,
+    lid_dir: Path = Path("/proc/acpi/button/lid"),
 ) -> Dict[str, Any]:
+    if read_lid_closed(lid_dir) is True:
+        return {"ok": True, "action": "dim", "skipped": "lid_closed", "devices": []}
     devs = list_display_backlights(backlight_dir)
     if not devs:
         return {"ok": False, "devices": []}
     _save_screen_brightness_if_needed(devs, backlight_dir=backlight_dir, state_file=state_file)
-    ok_devs = [d for d in devs if _set_backlight_pct(d, 25)]
+    ok_devs: List[str] = []
+    for d in devs:
+        cur = _read_backlight_pct(d, backlight_dir)
+        if cur is not None and cur <= 25:
+            ok_devs.append(d)
+            continue
+        if _set_backlight_pct(d, 25):
+            ok_devs.append(d)
     return {"ok": bool(ok_devs), "action": "dim", "devices": ok_devs}
 
 
@@ -484,6 +574,8 @@ def run_screen_wake(
     *,
     backlight_dir: Path = Path("/sys/class/backlight"),
     state_file: Path = _SCREEN_STATE_FILE,
+    lid_dir: Path = Path("/proc/acpi/button/lid"),
+    force_backlight: bool = False,
 ) -> Dict[str, Any]:
     """Unconditionally wake DPMS (global + per-monitor retry) and restore all display backlights."""
     _ensure_wayland_hypr_env()
@@ -496,9 +588,13 @@ def run_screen_wake(
                     subprocess.run(["hyprctl", "dispatch", "dpms", "on", str(m["name"])], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
         except Exception:
             pass
+    if not force_backlight and read_lid_closed(lid_dir) is True:
+        return {"ok": True, "action": "wake", "skipped_backlight": "lid_closed", "restored": {}}
     devs = list_display_backlights(backlight_dir)
     saved: Dict[str, int] = {}
+    had_state = False
     if state_file.is_file():
+        had_state = True
         try:
             raw = json.loads(state_file.read_text(encoding="utf-8", errors="replace"))
             if isinstance(raw, dict):
@@ -511,10 +607,120 @@ def run_screen_wake(
             pass
     restored: Dict[str, int] = {}
     for d in devs:
-        target = max(20, min(100, int(saved.get(d, 80))))
+        if had_state and d in saved:
+            target = max(20, min(100, int(saved[d])))
+        else:
+            cur = _read_backlight_pct(d, backlight_dir)
+            if cur is not None and cur > 0:
+                restored[d] = cur
+                continue
+            target = max(20, min(100, int(saved.get(d, 80))))
         if _set_backlight_pct(d, target):
             restored[d] = target
     return {"ok": True, "action": "wake", "restored": restored}
+
+
+def handle_lid_close(
+    cfg: Optional[Dict[str, Any]] = None,
+    *,
+    on_ac: Optional[bool] = None,
+    backlight_dir: Path = Path("/sys/class/backlight"),
+    state_file: Path = _SCREEN_STATE_FILE,
+) -> Dict[str, Any]:
+    """Execute configured laptop lid-close action (default: screen-off without sleeping)."""
+    conf = cfg if cfg is not None else load_config()
+    act = active_lid_action(conf, on_ac=on_ac)
+    if act == "screen-off":
+        res = run_screen_off(backlight_dir=backlight_dir, state_file=state_file)
+        return {"ok": bool(res.get("ok")), "event": "lid-close", "action": "screen-off", "screen": res}
+    if act == "lock":
+        run_lock()
+        res = run_screen_off(backlight_dir=backlight_dir, state_file=state_file)
+        return {"ok": True, "event": "lid-close", "action": "lock", "screen": res}
+    return {"ok": True, "event": "lid-close", "action": act, "noop": True}
+
+
+def handle_lid_open(
+    cfg: Optional[Dict[str, Any]] = None,
+    *,
+    on_ac: Optional[bool] = None,
+    backlight_dir: Path = Path("/sys/class/backlight"),
+    state_file: Path = _SCREEN_STATE_FILE,
+    lid_dir: Path = Path("/proc/acpi/button/lid"),
+) -> Dict[str, Any]:
+    """Wake display & restore backlight when laptop lid opens."""
+    conf = cfg if cfg is not None else load_config()
+    act = active_lid_action(conf, on_ac=on_ac)
+    if act in ("screen-off", "lock"):
+        res = run_screen_wake(
+            backlight_dir=backlight_dir,
+            state_file=state_file,
+            lid_dir=lid_dir,
+            force_backlight=True,
+        )
+        return {"ok": bool(res.get("ok")), "event": "lid-open", "action": act, "screen": res}
+    return {"ok": True, "event": "lid-open", "action": act, "noop": True}
+
+
+def sync_logind_if_needed(
+    cfg: Optional[Dict[str, Any]] = None,
+    *,
+    dry_run: bool = False,
+    logind_dropin: Path = LOGIND_DROPIN,
+    lid_dir: Path = Path("/proc/acpi/button/lid"),
+) -> Dict[str, Any]:
+    """Idempotently sync /etc/systemd/logind.conf.d/60-awnix-power.conf via non-interactive sudo -n + SIGHUP."""
+    import base64
+
+    has_lid = read_lid_closed(lid_dir) is not None
+    if not has_lid and not logind_dropin.is_file():
+        return {"ok": True, "status": "skipped_no_lid", "changed": False, "path": str(logind_dropin)}
+
+    conf = cfg if cfg is not None else load_config()
+    desired = render_logind_conf(conf)
+    try:
+        current = logind_dropin.read_text(encoding="utf-8", errors="replace") if logind_dropin.is_file() else ""
+    except OSError:
+        current = ""
+    if current == desired:
+        return {"ok": True, "status": "up_to_date", "changed": False, "path": str(logind_dropin)}
+    if dry_run:
+        return {"ok": True, "status": "would_update", "changed": True, "path": str(logind_dropin)}
+
+    if os.geteuid() == 0 if hasattr(os, "geteuid") else False:
+        try:
+            logind_dropin.parent.mkdir(parents=True, exist_ok=True)
+            tmp = logind_dropin.with_suffix(".conf.tmp")
+            tmp.write_text(desired, encoding="utf-8")
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, logind_dropin)
+            subprocess.run(["systemctl", "kill", "-s", "HUP", "systemd-logind"], capture_output=True, timeout=10, check=False)
+            return {"ok": True, "status": "updated_direct", "changed": True, "path": str(logind_dropin)}
+        except OSError as exc:
+            return {"ok": False, "status": "write_failed", "changed": False, "error": str(exc)}
+
+    if not shutil.which("sudo"):
+        return {"ok": True, "status": "skipped_no_sudo", "changed": False, "path": str(logind_dropin)}
+
+    b64 = base64.b64encode(desired.encode("utf-8")).decode("ascii")
+    script = (
+        "set -eu\n"
+        f"mkdir -p {shlex.quote(str(logind_dropin.parent))}\n"
+        f"printf '%s' {shlex.quote(b64)} | base64 -d > {shlex.quote(str(logind_dropin))}.tmp\n"
+        f"chmod 0644 {shlex.quote(str(logind_dropin))}.tmp\n"
+        f"mv -f {shlex.quote(str(logind_dropin))}.tmp {shlex.quote(str(logind_dropin))}\n"
+        "systemctl kill -s HUP systemd-logind || true\n"
+    )
+    r = subprocess.run(["sudo", "-n", "/bin/sh", "-c", script], capture_output=True, text=True, timeout=15, check=False)
+    if r.returncode == 0:
+        return {"ok": True, "status": "updated_sudo", "changed": True, "path": str(logind_dropin)}
+    return {
+        "ok": True,
+        "status": "skipped_no_sudo",
+        "changed": False,
+        "path": str(logind_dropin),
+        "detail": (r.stderr or r.stdout or "").strip()[:200],
+    }
 
 
 def build_swayidle_argv(cfg: Dict[str, Any], on_ac: bool) -> List[str]:
@@ -1383,11 +1589,12 @@ def run_power_action(action: str) -> int:
 
 
 def _run_idle_daemon() -> int:
-    """Dynamic AC/Battery-aware swayidle supervisor."""
+    """Dynamic AC/Battery-aware swayidle supervisor, lid-switch inhibitor & ACPI lid watcher."""
     _ensure_wayland_hypr_env()
     stop_flag = [False]
     proc_ref: List[Optional[subprocess.Popen]] = [None]
     inhibit_ref: List[Optional[subprocess.Popen]] = [None]
+    lid_inhibit_ref: List[Optional[subprocess.Popen]] = [None]
 
     def _stop_proc(ref: List[Optional[subprocess.Popen]]) -> None:
         p = ref[0]
@@ -1431,10 +1638,43 @@ def _run_idle_daemon() -> int:
             _stop_proc(inhibit_ref)
             print("[awnix-idle] stay-awake inhibitor released", flush=True)
 
+    def _sync_lid_inhibitor(cfg_now: Dict[str, Any], on_ac_now: bool) -> None:
+        want_stay = bool(cfg_now.get("stay_awake", False))
+        want = (not want_stay) and should_inhibit_lid_switch(cfg_now, on_ac=on_ac_now)
+        alive = lid_inhibit_ref[0] is not None and lid_inhibit_ref[0].poll() is None
+        if want and not alive and shutil.which("systemd-inhibit"):
+            act = active_lid_action(cfg_now, on_ac=on_ac_now)
+            reason = (
+                "Turn off screen on lid close without sleeping"
+                if act == "screen-off"
+                else "Ignore laptop lid switch without sleeping"
+            )
+            try:
+                lid_inhibit_ref[0] = subprocess.Popen(
+                    [
+                        "systemd-inhibit",
+                        "--what=handle-lid-switch",
+                        "--who=AitherOS Lid Screen-Off",
+                        f"--why={reason}",
+                        "--mode=block",
+                        "sleep",
+                        "infinity",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                print(f"[awnix-idle] lid-switch inhibitor active (action={act}, on_ac={on_ac_now})", flush=True)
+            except Exception:
+                pass
+        elif not want and alive:
+            _stop_proc(lid_inhibit_ref)
+            print("[awnix-idle] lid-switch inhibitor released", flush=True)
+
     def _on_sig(_signum: int, _frame: Any) -> None:
         stop_flag[0] = True
         _stop_child()
         _stop_proc(inhibit_ref)
+        _stop_proc(lid_inhibit_ref)
 
     signal.signal(signal.SIGTERM, _on_sig)
     signal.signal(signal.SIGINT, _on_sig)
@@ -1467,11 +1707,13 @@ def _run_idle_daemon() -> int:
 
     last_sig: Optional[Tuple[bool, float, str]] = None
     last_ac: Optional[bool] = None
+    last_lid_closed: Optional[bool] = read_lid_closed()
     while not stop_flag[0]:
         on_ac = is_on_ac_power()
         mtime = CONFIG_FILE.stat().st_mtime if CONFIG_FILE.is_file() else 0.0
         cfg = load_config()
         _sync_stay_awake_inhibitor(cfg)
+        _sync_lid_inhibitor(cfg, on_ac)
         if on_ac != last_ac:
             _apply_power_profile(on_ac, cfg)
             last_ac = on_ac
@@ -1489,8 +1731,20 @@ def _run_idle_daemon() -> int:
         for _ in range(20):
             if stop_flag[0]:
                 break
+            cur_lid = read_lid_closed()
+            if cur_lid is not None and last_lid_closed is not None and cur_lid != last_lid_closed:
+                if cur_lid:
+                    lres = handle_lid_close(cfg, on_ac=on_ac)
+                    print(f"[awnix-idle] lid closed -> {json.dumps(lres)}", flush=True)
+                else:
+                    lres = handle_lid_open(cfg, on_ac=on_ac)
+                    print(f"[awnix-idle] lid opened -> {json.dumps(lres)}", flush=True)
+            if cur_lid is not None:
+                last_lid_closed = cur_lid
             time.sleep(0.5)
     _stop_child()
+    _stop_proc(inhibit_ref)
+    _stop_proc(lid_inhibit_ref)
     return 0
 
 
@@ -2108,8 +2362,10 @@ def _run_power_settings(initial_tab: str = "") -> int:
 
         pb_dd = _make_dropdown(list(VALID_POWER_BUTTON_ACTIONS), VALID_POWER_BUTTON_ACTIONS.index(cfg["power_button"]))
         pbl_dd = _make_dropdown(list(VALID_POWER_LONG_ACTIONS), VALID_POWER_LONG_ACTIONS.index(cfg.get("power_button_long", "auto")))
-        lb_dd = _make_dropdown(list(VALID_LID_ACTIONS), VALID_LID_ACTIONS.index(cfg["lid_battery"]))
-        la_dd = _make_dropdown(list(VALID_LID_ACTIONS), VALID_LID_ACTIONS.index(cfg["lid_ac"]))
+        lb_idx = VALID_LID_ACTIONS.index(cfg["lid_battery"]) if cfg.get("lid_battery") in VALID_LID_ACTIONS else 0
+        la_idx = VALID_LID_ACTIONS.index(cfg["lid_ac"]) if cfg.get("lid_ac") in VALID_LID_ACTIONS else 0
+        lb_dd = _make_dropdown(list(VALID_LID_ACTIONS), lb_idx)
+        la_dd = _make_dropdown(list(VALID_LID_ACTIONS), la_idx)
 
         for lbl_txt, widget in (
             ("Power Button Short Press", pb_dd),
@@ -2126,7 +2382,7 @@ def _run_power_settings(initial_tab: str = "") -> int:
             t1.append(row)
 
         note1 = Gtk.Label(
-            label="Uses safe SIGHUP reload on systemd-logind (never kills your Wayland session)."
+            label="Default 'screen-off' blanks the display on lid close without sleeping. Uses safe SIGHUP reload on systemd-logind."
         )
         note1.add_css_class("sub-lbl")
         note1.set_xalign(0.0)
@@ -2451,8 +2707,11 @@ def _self_test() -> int:
     cfg = copy.deepcopy(DEFAULT_CONFIG)
     logind = render_logind_conf(cfg)
     assert "HandlePowerKey=ignore" in logind
-    assert "HandleLidSwitch=suspend" in logind
-    assert "HandleLidSwitchExternalPower=lock" in logind
+    assert "HandleLidSwitch=ignore" in logind
+    assert "HandleLidSwitchExternalPower=ignore" in logind
+    assert "HandleLidSwitchDocked=ignore" in logind
+    assert should_inhibit_lid_switch(cfg, on_ac=False) is True
+    assert should_inhibit_lid_switch(cfg, on_ac=True) is True
 
     sleep_c = render_sleep_conf(cfg)
     assert "HibernateDelaySec=60min" in sleep_c
@@ -2549,6 +2808,20 @@ def main(argv: List[str]) -> int:
         res = apply_system_power_config(cfg)
         print(json.dumps(res, indent=2))
         return 0 if res["ok"] else 1
+    if cmd == "sync-logind":
+        dry = "--dry-run" in argv
+        cfg = load_config()
+        res = sync_logind_if_needed(cfg, dry_run=dry)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if cmd == "lid-close":
+        res = handle_lid_close()
+        print(json.dumps(res))
+        return 0 if res.get("ok") else 1
+    if cmd == "lid-open":
+        res = handle_lid_open()
+        print(json.dumps(res))
+        return 0 if res.get("ok") else 1
     if cmd == "arm-hibernate":
         dry = "--dry-run" in argv
         size_gb = 0

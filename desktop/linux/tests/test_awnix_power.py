@@ -34,9 +34,10 @@ def test_config_load_save_roundtrip():
     with tempfile.TemporaryDirectory(prefix="awnix-pwr-") as td:
         p = Path(td) / "power.json"
         cfg = mod.load_config(p)
+        assert cfg["schema"] == mod.SCHEMA_VERSION
         assert cfg["power_button"] == "menu"
-        assert cfg["lid_battery"] == "suspend"
-        assert cfg["lid_ac"] == "lock"
+        assert cfg["lid_battery"] == "screen-off"
+        assert cfg["lid_ac"] == "screen-off"
         assert cfg["ac_timers"]["sleep_s"] == 0
         assert cfg["battery_timers"]["sleep_s"] == 900
         assert len(cfg["fleet_wol_hosts"]) >= 3
@@ -47,6 +48,7 @@ def test_config_load_save_roundtrip():
         mod.save_config(cfg, p)
 
         reloaded = mod.load_config(p)
+        assert reloaded["schema"] == mod.SCHEMA_VERSION
         assert reloaded["power_button"] == "suspend-then-hibernate"
         assert reloaded["ac_timers"]["lock_s"] == 1200
         assert reloaded["wol_wifi"] is True
@@ -58,9 +60,15 @@ def test_logind_sleep_and_wol_renderers():
     logind = mod.render_logind_conf(cfg, hibernate_ready=False)
     assert "HandlePowerKey=ignore" in logind
     assert "HandlePowerKeyLongPress=suspend" in logind
-    assert "HandleLidSwitch=suspend" in logind
-    assert "HandleLidSwitchExternalPower=lock" in logind
+    assert "HandleLidSwitch=ignore" in logind
+    assert "HandleLidSwitchExternalPower=ignore" in logind
+    assert "HandleLidSwitchDocked=ignore" in logind
     assert "IdleAction=ignore" in logind
+
+    cfg_explicit = dict(cfg, lid_battery="suspend", lid_ac="lock")
+    logind_explicit = mod.render_logind_conf(cfg_explicit, hibernate_ready=False)
+    assert "HandleLidSwitch=suspend" in logind_explicit
+    assert "HandleLidSwitchExternalPower=lock" in logind_explicit
 
     logind_hib = mod.render_logind_conf(cfg, hibernate_ready=True)
     assert "HandlePowerKeyLongPress=hibernate" in logind_hib
@@ -218,9 +226,17 @@ def test_self_test_and_portable_dropins():
     assert "/home/wzns" not in svc
     assert "WantedBy=default.target" in svc
 
-    assert "HandlePowerKey=ignore" in LOGIND_CONF.read_text(encoding="utf-8")
+    logind_text = LOGIND_CONF.read_text(encoding="utf-8")
+    assert "HandlePowerKey=ignore" in logind_text
+    assert "HandleLidSwitch=ignore" in logind_text
+    assert "HandleLidSwitchExternalPower=ignore" in logind_text
+    assert "HandleLidSwitchDocked=ignore" in logind_text
     assert "HibernateDelaySec=60min" in SLEEP_CONF.read_text(encoding="utf-8")
     assert "WakeOnLanPolicy=magic" in WOL_LINK.read_text(encoding="utf-8")
+
+    hypr_user = (LINUX_DIR / "awnix-user.conf").read_text(encoding="utf-8")
+    assert 'switch:on:Lid Switch, exec, "$HOME/.local/bin/awnix-power" lid-close' in hypr_user
+    assert 'switch:off:Lid Switch, exec, "$HOME/.local/bin/awnix-power" lid-open' in hypr_user
 
 
 def test_stay_awake_suppresses_auto_sleep_and_roundtrips(monkeypatch):
@@ -317,3 +333,103 @@ def test_gargbot_tenant_auto_defaults_stay_awake(monkeypatch):
         assert mod.load_config(root / "missing-power.json")["stay_awake"] is True
         monkeypatch.setattr(mod.Path, "home", classmethod(lambda cls: non_garg_home))
         assert mod.load_config(root / "missing-power.json")["stay_awake"] is False
+
+
+def test_lid_schema_v2_migration_and_preserves_explicit_opt_ins():
+    import json
+
+    mod = _load_power_module()
+    with tempfile.TemporaryDirectory(prefix="awnix-lid-mig-") as td:
+        root = Path(td)
+        # Legacy schema=1 (unversioned) with old suspend/lock defaults migrates once to screen-off
+        legacy = root / "power-legacy.json"
+        legacy.write_text(json.dumps({"lid_battery": "suspend", "lid_ac": "lock"}), encoding="utf-8")
+        cfg = mod.load_config(legacy, home=root)
+        assert cfg["schema"] == 2
+        assert cfg["lid_battery"] == "screen-off"
+        assert cfg["lid_ac"] == "screen-off"
+        persisted = json.loads(legacy.read_text(encoding="utf-8"))
+        assert persisted["schema"] == 2
+        assert persisted["lid_battery"] == "screen-off"
+        assert persisted["lid_ac"] == "screen-off"
+
+        # Later explicit opt-in back to suspend on schema=2 is NEVER overwritten
+        cfg["lid_battery"] = "suspend"
+        mod.save_config(cfg, legacy)
+        reloaded = mod.load_config(legacy, home=root)
+        assert reloaded["schema"] == 2
+        assert reloaded["lid_battery"] == "suspend"
+        assert reloaded["lid_ac"] == "screen-off"
+
+        # Legacy non-default choice (hibernate) is preserved during v1 -> v2 migration
+        custom_legacy = root / "power-custom.json"
+        custom_legacy.write_text(json.dumps({"lid_battery": "hibernate", "lid_ac": "ignore"}), encoding="utf-8")
+        cfg_c = mod.load_config(custom_legacy, home=root)
+        assert cfg_c["schema"] == 2
+        assert cfg_c["lid_battery"] == "hibernate"
+        assert cfg_c["lid_ac"] == "ignore"
+
+
+def test_lid_close_open_screen_off_inhibitor_and_closed_lid_guards(monkeypatch):
+    mod = _load_power_module()
+    with tempfile.TemporaryDirectory(prefix="awnix-lid-evt-") as td:
+        root = Path(td)
+        bl = root / "backlight"
+        d = bl / "nvidia_wmi_ec_backlight"
+        d.mkdir(parents=True)
+        (d / "brightness").write_text("65\n", encoding="utf-8")
+        (d / "max_brightness").write_text("100\n", encoding="utf-8")
+
+        lid_dir = root / "lid"
+        (lid_dir / "LID0").mkdir(parents=True)
+        lid_state = lid_dir / "LID0" / "state"
+        lid_state.write_text("state:      open\n", encoding="utf-8")
+        assert mod.read_lid_closed(lid_dir) is False
+
+        calls = []
+
+        def _fake_set(dev, pct):
+            calls.append((dev, pct))
+            (bl / dev / "brightness").write_text(f"{pct}\n", encoding="utf-8")
+            return True
+
+        monkeypatch.setattr(mod, "_set_backlight_pct", _fake_set)
+        monkeypatch.setattr(mod.shutil, "which", lambda _name: None)
+
+        cfg = mod.load_config(root / "missing.json", home=root)
+        assert mod.should_inhibit_lid_switch(cfg, on_ac=False) is True
+        assert mod.should_inhibit_lid_switch(cfg, on_ac=True) is True
+        assert mod.should_inhibit_lid_switch(dict(cfg, lid_battery="suspend", stay_awake=False), on_ac=False) is False
+
+        st_file = root / "screen-brightness.json"
+        # Lid closes -> screen turns off without sleeping
+        lid_state.write_text("state:      closed\n", encoding="utf-8")
+        assert mod.read_lid_closed(lid_dir) is True
+        r_close = mod.handle_lid_close(cfg, on_ac=False, backlight_dir=bl, state_file=st_file)
+        assert r_close["ok"] is True
+        assert r_close["action"] == "screen-off"
+        assert calls == [("nvidia_wmi_ec_backlight", 0)]
+
+        # While lid is closed, swayidle screen-dim & stray screen-wake must NOT turn backlight back on
+        calls.clear()
+        r_dim = mod.run_screen_dim(backlight_dir=bl, state_file=st_file, lid_dir=lid_dir)
+        assert r_dim["ok"] is True and r_dim.get("skipped") == "lid_closed"
+        assert calls == []
+
+        r_wake_closed = mod.run_screen_wake(backlight_dir=bl, state_file=st_file, lid_dir=lid_dir)
+        assert r_wake_closed["ok"] is True and r_wake_closed.get("skipped_backlight") == "lid_closed"
+        assert calls == []
+
+        # Lid opens -> restores exact saved 65%, and a duplicate wake call does NOT clobber 65% to 80%
+        lid_state.write_text("state:      open\n", encoding="utf-8")
+        r_open = mod.handle_lid_open(cfg, on_ac=False, backlight_dir=bl, state_file=st_file, lid_dir=lid_dir)
+        assert r_open["ok"] is True
+        assert r_open["screen"]["restored"]["nvidia_wmi_ec_backlight"] == 65
+        assert calls == [("nvidia_wmi_ec_backlight", 65)]
+
+        calls.clear()
+        r_open_dup = mod.handle_lid_open(cfg, on_ac=False, backlight_dir=bl, state_file=st_file, lid_dir=lid_dir)
+        assert r_open_dup["ok"] is True
+        assert r_open_dup["screen"]["restored"]["nvidia_wmi_ec_backlight"] == 65
+        assert calls == []
+
