@@ -659,3 +659,474 @@ def test_awnix_install_refuses_symlink_container_unit(tmp_path: Path):
         inst_mod.install_item("postgres", lane="quadlet", home=tmp_path, dry_run=False)
     assert not outside.exists()
 
+
+# ---------------------------------------------------------------------------
+# 8. Tier 5 Round 6 Sibling Parity: aither-desktop (T5-C11-01) + sibling daemons
+# ---------------------------------------------------------------------------
+
+def test_t5_c11_01_aither_desktop_blocks_csrf_dns_rebinding_origin_spoof_and_gpu_lease_bypass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    fake_home = tmp_path / "ad_home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.delenv("AITHER_DESKTOP_HOST", raising=False)
+
+    ad = _load_mod("aither_desktop_t5_c11_mod", LINUX_DIR / "aither-desktop")
+    assert ad.IPC_HOST == "127.0.0.1", f"Default IPC_HOST must be 127.0.0.1, got {ad.IPC_HOST!r}"
+
+    cfg_p = fake_home / ".config" / "awnix" / "desktop.json"
+    cfg_p.parent.mkdir(parents=True, exist_ok=True)
+    initial_cfg = ad.load_config(cfg_p)
+    ad.save_config(initial_cfg, cfg_p)
+
+    # Seed an internal secret for browser-origin /gpu/lease/* tests
+    sec_file = fake_home / ".aither" / "media-hub-secrets.env"
+    sec_file.parent.mkdir(parents=True, exist_ok=True)
+    sec_file.write_text("AITHER_INTERNAL_SECRET=test-internal-secret-987654\n", encoding="utf-8")
+
+    apply_calls: List[Dict[str, Any]] = []
+    ctx = ad.create_daemon_server(
+        port=0,
+        cfg_path=cfg_p,
+        apply_executor=lambda cfg, flags, gen: (apply_calls.append({"gen": gen, "cfg": cfg}) or dict(cfg.get("modules") or {})),
+        start_watcher=False,
+        initial_apply=False,
+        coalesce_s=0.01,
+    )
+    assert ctx["bind_host"] == "127.0.0.1", f"Default daemon bind_host must be 127.0.0.1, got {ctx['bind_host']!r}"
+    srv = ctx["server"]
+    port = ctx["port"]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        # EXPLOIT_A: drive-by CORS-simple text/plain POST /config CSRF -> 403 / 415, zero mutation
+        code_a1, hdrs_a1, _ = _raw_http(
+            port,
+            "POST",
+            "/config",
+            body=b'{"modules":{"canvas":false,"port9001":false,"gestures":false}}',
+            headers={"Origin": "https://evil.example", "Content-Type": "text/plain"},
+        )
+        assert code_a1 == 403
+        assert "access-control-allow-origin" not in hdrs_a1
+        assert "access-control-allow-private-network" not in hdrs_a1
+
+        code_a2, _, _ = _raw_http(
+            port,
+            "POST",
+            "/config",
+            body=b'{"modules":{"canvas":false}}',
+            headers={"Content-Type": "text/plain"},
+        )
+        assert code_a2 == 415
+        assert apply_calls == []
+        assert json.loads(cfg_p.read_text(encoding="utf-8"))["modules"]["canvas"] == initial_cfg["modules"]["canvas"]
+
+        # EXPLOIT_B: DNS rebinding, IPv4-mapped IPv6, mismatched port, empty Host -> 403, no ACAO: *
+        for bad_host in (
+            f"attacker.example:{port}",
+            f"[::ffff:127.0.0.1]:{port}",
+            "127.0.0.1:9999",
+            "",
+        ):
+            code_b, hdrs_b, _ = _raw_http(port, "GET", "/config", host_override=bad_host)
+            assert code_b == 403, f"Host={bad_host!r} expected 403, got {code_b}"
+            assert hdrs_b.get("access-control-allow-origin") != "*"
+            assert "access-control-allow-origin" not in hdrs_b
+
+        # EXPLOIT_C: Origin: null + PNA + /gpu/lease/acquire bypass -> 403, no reflection, no lease
+        for bad_origin in ("null", "file://", "file:///tmp/x.html"):
+            c_opt, h_opt, _ = _raw_http(
+                port,
+                "OPTIONS",
+                "/gpu/lease/acquire",
+                headers={"Origin": bad_origin, "Access-Control-Request-Private-Network": "true"},
+            )
+            assert c_opt == 403, f"OPTIONS Origin={bad_origin!r} expected 403, got {c_opt}"
+            assert "access-control-allow-origin" not in h_opt
+            assert "access-control-allow-private-network" not in h_opt
+
+            c_post, h_post, raw_post = _raw_http(
+                port,
+                "POST",
+                "/gpu/lease/acquire",
+                body=b'{"vram_mb":4096}',
+                headers={
+                    "Origin": bad_origin,
+                    "Content-Type": "application/json",
+                    "Access-Control-Request-Private-Network": "true",
+                },
+            )
+            assert c_post == 403
+            assert "access-control-allow-origin" not in h_post
+            assert "access-control-allow-private-network" not in h_post
+            assert b"granted" not in raw_post
+
+        # EXPLOIT_D: Prefix-spoofed / userinfo / path-trick Origins -> 403, no ACAO/ACAPN
+        for spoof in (
+            "http://localhost.evil.example",
+            "http://127.0.0.1.evil.example",
+            "http://127.0.0.1@evil.example",
+            "http://localhost:3000/evil",
+            "https://aitherium.com.evil.example",
+            "https://app.aitherium.com:8443",
+            "aither://bad/path",
+        ):
+            c_d, h_d, _ = _raw_http(
+                port,
+                "GET",
+                "/status",
+                headers={"Origin": spoof, "Access-Control-Request-Private-Network": "true"},
+            )
+            assert c_d == 403, f"Spoof Origin={spoof!r} expected 403, got {c_d}"
+            assert "access-control-allow-origin" not in h_d
+            assert "access-control-allow-private-network" not in h_d
+
+        # Allowed browser Origin on /gpu/lease/acquire MUST still provide valid X-Internal-Key
+        c_nokey, _, _ = _raw_http(
+            port,
+            "POST",
+            "/gpu/lease/acquire",
+            body=b'{"vram_mb":2048}',
+            headers={"Origin": "http://127.0.0.1:3000", "Content-Type": "application/json"},
+        )
+        assert c_nokey == 403
+
+        c_badkey, _, _ = _raw_http(
+            port,
+            "POST",
+            "/gpu/lease/acquire",
+            body=b'{"vram_mb":2048}',
+            headers={
+                "Origin": "http://127.0.0.1:3000",
+                "Content-Type": "application/json",
+                "X-Internal-Key": "wrong-secret",
+            },
+        )
+        assert c_badkey == 403
+
+        c_goodkey, h_goodkey, raw_goodkey = _raw_http(
+            port,
+            "POST",
+            "/gpu/lease/acquire",
+            body=b'{"vram_mb":2048,"consumer_id":"browser-test"}',
+            headers={
+                "Origin": "http://127.0.0.1:3000",
+                "Content-Type": "application/json",
+                "X-Internal-Key": "test-internal-secret-987654",
+            },
+        )
+        assert c_goodkey == 200
+        assert h_goodkey.get("access-control-allow-origin") == "http://127.0.0.1:3000"
+        lease_tok = json.loads(raw_goodkey.decode("utf-8"))["token"]
+        assert lease_tok
+
+        # Non-browser loopback CLI /gpu/lease/* (no Origin) still works
+        c_cli_hb, _, raw_cli_hb = _raw_http(
+            port,
+            "POST",
+            "/gpu/lease/heartbeat",
+            body=json.dumps({"token": lease_tok}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        assert c_cli_hb == 200 and json.loads(raw_cli_hb.decode("utf-8"))["alive"] is True
+
+        c_cli_rel, _, raw_cli_rel = _raw_http(
+            port,
+            "POST",
+            "/gpu/lease/release",
+            body=json.dumps({"token": lease_tok}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        assert c_cli_rel == 200 and json.loads(raw_cli_rel.decode("utf-8"))["released"] is True
+
+        # Strict allowed Origin OPTIONS preflight emits ACAO + Vary + ACAPN + security headers
+        c_ok_opt, h_ok_opt, _ = _raw_http(
+            port,
+            "OPTIONS",
+            "/status",
+            headers={"Origin": "https://app.aitherium.com", "Access-Control-Request-Private-Network": "true"},
+        )
+        assert c_ok_opt == 204
+        assert h_ok_opt.get("access-control-allow-origin") == "https://app.aitherium.com"
+        assert h_ok_opt.get("access-control-allow-private-network") == "true"
+        assert h_ok_opt.get("x-content-type-options") == "nosniff"
+        assert h_ok_opt.get("referrer-policy") == "no-referrer"
+
+        # Content-Length / JSON object / vram_mb validation
+        c_bad_cl, _, _ = _raw_http(
+            port, "POST", "/config", body=b"{}", headers={"Content-Type": "application/json", "Content-Length": "-5"}
+        )
+        assert c_bad_cl == 400
+        c_big, _, _ = _raw_http(
+            port, "POST", "/config", body=b"", headers={"Content-Type": "application/json", "Content-Length": "70000"}
+        )
+        assert c_big == 413
+        c_arr, _, _ = _raw_http(
+            port, "POST", "/config", body=b"[1,2,3]", headers={"Content-Type": "application/json"}
+        )
+        assert c_arr == 400
+        c_vram, _, _ = _raw_http(
+            port, "POST", "/gpu/lease/acquire", body=b'{"vram_mb":"bad"}', headers={"Content-Type": "application/json"}
+        )
+        assert c_vram == 400
+
+        # Valid loopback JSON round-trip (no Origin -> no ACAO: *, security headers present)
+        c_h, h_h, raw_h = _raw_http(port, "GET", "/health")
+        assert c_h == 200
+        assert json.loads(raw_h.decode("utf-8"))["ok"] is True
+        assert "access-control-allow-origin" not in h_h
+        assert h_h.get("x-content-type-options") == "nosniff"
+        assert h_h.get("referrer-policy") == "no-referrer"
+
+        c_set, _, raw_set = _raw_http(
+            port,
+            "POST",
+            "/config",
+            body=b'{"top_bar_mode":"dual","skip_reload":true}',
+            headers={"Content-Type": "application/json"},
+        )
+        assert c_set == 200
+        assert json.loads(raw_set.decode("utf-8"))["config"]["top_bar_mode"] == "dual"
+        assert json.loads(cfg_p.read_text(encoding="utf-8"))["top_bar_mode"] == "dual"
+    finally:
+        ctx["shutdown"]()
+        t.join(timeout=2.0)
+
+
+def test_t5_c9_03_console_ui_contextd_and_shell_mode_bridge_parity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    # 1. awnix-console-ui: 0600 token, 401 without Bearer, 403 Host/Origin/unit, 415 text/plain, 200 auth
+    cu_home = tmp_path / "cu_home"
+    cu_home.mkdir()
+    cu_tok_file = cu_home / ".aither" / "console-ui.token"
+    monkeypatch.setenv("HOME", str(cu_home))
+    monkeypatch.setenv("AWNIX_CONSOLE_UI_TOKEN_FILE", str(cu_tok_file))
+    monkeypatch.delenv("AWNIX_CONSOLE_UI_TOKEN", raising=False)
+    cu = _load_mod("awnix_console_ui_sec_mod", LINUX_DIR / "awnix-console-ui")
+    assert stat.S_IMODE(cu_tok_file.stat().st_mode) == 0o600
+    assert stat.S_IMODE(cu_tok_file.parent.stat().st_mode) == 0o700
+
+    cu_srv = cu.ThreadingHTTPServer(("127.0.0.1", 0), cu._Handler)
+    cu_port = cu_srv.server_address[1]
+    cu_t = threading.Thread(target=cu_srv.serve_forever, daemon=True)
+    cu_t.start()
+    try:
+        c_unauth, h_unauth, _ = _raw_http(cu_port, "GET", "/api/postures")
+        assert c_unauth == 401 and h_unauth.get("www-authenticate") == "Bearer"
+
+        c_host, _, _ = _raw_http(
+            cu_port, "GET", "/health", host_override=f"attacker.example:{cu_port}"
+        )
+        assert c_host == 403
+        c_v6, _, _ = _raw_http(
+            cu_port, "GET", "/health", host_override=f"[::ffff:127.0.0.1]:{cu_port}"
+        )
+        assert c_v6 == 403
+        c_orig, _, _ = _raw_http(
+            cu_port,
+            "GET",
+            "/api/postures",
+            headers={"Authorization": f"Bearer {cu.SESSION_TOKEN}", "Origin": "https://evil.example"},
+        )
+        assert c_orig == 403
+
+        c_ct, _, _ = _raw_http(
+            cu_port,
+            "POST",
+            "/api/restart-unit",
+            body=b'{"unit":"sshd.service"}',
+            headers={"Authorization": f"Bearer {cu.SESSION_TOKEN}", "Content-Type": "text/plain"},
+        )
+        assert c_ct == 415
+
+        c_unit, _, _ = _raw_http(
+            cu_port,
+            "POST",
+            "/api/restart-unit",
+            body=b'{"unit":"sshd.service"}',
+            headers={"Authorization": f"Bearer {cu.SESSION_TOKEN}", "Content-Type": "application/json"},
+        )
+        assert c_unit == 403
+
+        c_root, h_root, raw_root = _raw_http(cu_port, "GET", "/")
+        assert c_root == 200
+        assert h_root.get("x-frame-options") == "DENY"
+        assert h_root.get("referrer-policy") == "no-referrer"
+        assert b"__AWNIX_CONSOLE_TOKEN_BOOTSTRAPPED__" in raw_root
+
+        c_ok, h_ok, _ = _raw_http(
+            cu_port, "GET", "/api/postures", headers={"Authorization": f"Bearer {cu.SESSION_TOKEN}"}
+        )
+        assert c_ok == 200 and h_ok.get("x-content-type-options") == "nosniff"
+    finally:
+        cu_srv.shutdown()
+        cu_srv.server_close()
+        cu_t.join(timeout=2.0)
+
+    # 2. awnix-contextd: 403 Host/Origin, 415 text/plain, 400 non-dict, 200 valid JSON
+    cd = _load_mod("awnix_contextd_sec_mod", LINUX_DIR / "awnix-contextd")
+    bus = cd.ContextBus()
+    cd_srv = cd.ReusableThreadingHTTPServer(("127.0.0.1", 0), cd._make_handler(bus))
+    cd_port = cd_srv.server_address[1]
+    cd_t = threading.Thread(target=cd_srv.serve_forever, daemon=True)
+    cd_t.start()
+    try:
+        assert _raw_http(cd_port, "GET", "/context", host_override=f"evil.example:{cd_port}")[0] == 403
+        assert _raw_http(cd_port, "GET", "/context", host_override=f"[::ffff:127.0.0.1]:{cd_port}")[0] == 403
+        assert _raw_http(cd_port, "GET", "/context", headers={"Origin": "https://evil.example"})[0] == 403
+        assert _raw_http(cd_port, "GET", "/context", headers={"Origin": "null"})[0] == 403
+        assert _raw_http(
+            cd_port, "POST", "/event", body=b'{"type":"x"}', headers={"Content-Type": "text/plain"}
+        )[0] == 415
+        assert _raw_http(
+            cd_port, "POST", "/event", body=b"[1,2]", headers={"Content-Type": "application/json"}
+        )[0] == 400
+        c_ev, h_ev, raw_ev = _raw_http(
+            cd_port,
+            "POST",
+            "/event",
+            body=b'{"type":"sec.test","payload":{"ok":true}}',
+            headers={"Content-Type": "application/json"},
+        )
+        assert c_ev == 200 and json.loads(raw_ev.decode("utf-8"))["ok"] is True
+        assert h_ev.get("x-content-type-options") == "nosniff"
+        assert h_ev.get("referrer-policy") == "no-referrer"
+    finally:
+        cd_srv.shutdown()
+        cd_srv.server_close()
+        cd_t.join(timeout=2.0)
+
+    # 3. awnix-shell-mode window bridge: Host/Origin/PNA/JSON-CT + hex addr injection guard
+    sm = _load_mod("awnix_shell_mode_sec_mod", LINUX_DIR / "awnix-shell-mode")
+    hypr_calls: List[Tuple[str, ...]] = []
+    monkeypatch.setattr(sm, "_hyprctl", lambda *args, **kw: (hypr_calls.append(tuple(args)) or ""))
+    monkeypatch.setattr(sm, "_focus_window_safely", lambda addr: (hypr_calls.append(("focus", addr)) or {"ok": True, "address": addr}))
+    from http.server import ThreadingHTTPServer as _THS
+    sm_srv = _THS(("127.0.0.1", 0), sm._make_window_bridge_handler())
+    sm_port = sm_srv.server_address[1]
+    sm_t = threading.Thread(target=sm_srv.serve_forever, daemon=True)
+    sm_t.start()
+    try:
+        assert _raw_http(sm_port, "GET", "/health", host_override=f"evil.example:{sm_port}")[0] == 403
+        c_sm_bad, h_sm_bad, _ = _raw_http(
+            sm_port,
+            "GET",
+            "/health",
+            headers={"Origin": "null", "Access-Control-Request-Private-Network": "true"},
+        )
+        assert c_sm_bad == 403
+        assert "access-control-allow-origin" not in h_sm_bad
+        assert "access-control-allow-private-network" not in h_sm_bad
+
+        assert _raw_http(
+            sm_port, "POST", "/focus", body=b'{"address":"0x1234abcd"}', headers={"Content-Type": "text/plain"}
+        )[0] == 415
+
+        # Injection payload dropped (400, zero _hyprctl calls)
+        c_inj, _, _ = _raw_http(
+            sm_port,
+            "POST",
+            "/focus",
+            body=json.dumps({"address": "0x1; dispatch exec id"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        assert c_inj == 400
+        assert hypr_calls == []
+
+        # Valid hex address accepted (200)
+        c_ok_f, _, raw_ok_f = _raw_http(
+            sm_port,
+            "POST",
+            "/focus",
+            body=json.dumps({"address": "0x1234abcd"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        assert c_ok_f == 200 and json.loads(raw_ok_f.decode("utf-8"))["ok"] is True
+        assert hypr_calls == [("focus", "0x1234abcd")]
+
+        # Allowed origin OPTIONS emits ACAO + ACAPN
+        c_sm_opt, h_sm_opt, _ = _raw_http(
+            sm_port,
+            "OPTIONS",
+            "/windows",
+            headers={"Origin": "https://app.aitherium.com", "Access-Control-Request-Private-Network": "true"},
+        )
+        assert c_sm_opt == 204
+        assert h_sm_opt.get("access-control-allow-origin") == "https://app.aitherium.com"
+        assert h_sm_opt.get("access-control-allow-private-network") == "true"
+    finally:
+        sm_srv.shutdown()
+        sm_srv.server_close()
+        sm_t.join(timeout=2.0)
+
+
+def test_html_post_calls_include_json_content_type_and_mc_ws_validation(
+    mc_srv, strata_srv, monkeypatch: pytest.MonkeyPatch
+):
+    mc_mod, mc_port, _, _ = mc_srv
+    st_mod, st_port, _, _ = strata_srv
+
+    # Mission Control HTML POST window/layout/decisions calls include Content-Type: application/json
+    mc_src = MC_SCRIPT.read_text(encoding="utf-8")
+    for ep in ("/api/win/drag_start", "/api/win/drag_move", "/api/win/fullscreen", "/api/layout/toggle", "/api/decisions/close"):
+        matched = [ln for ln in mc_src.splitlines() if f'fetch("{ep}"' in ln]
+        assert matched, f"Expected fetch call for {ep} in Mission Control"
+        assert all("application/json" in ln for ln in matched), f"Missing application/json Content-Type on {ep}: {matched}"
+
+    # Strata HTML POST window control calls include Content-Type: application/json
+    st_src = STRATA_SCRIPT.read_text(encoding="utf-8")
+    for ep in ("/api/win/close", "/api/win/minimize", "/api/win/fullscreen", "/api/win/drag_start", "/api/win/drag_move"):
+        matched = [ln for ln in st_src.splitlines() if f'"{ep}"' in ln and "POST" in ln]
+        assert matched, f"Expected POST call for {ep} in Strata"
+        assert all("application/json" in ln for ln in matched), f"Missing application/json Content-Type on {ep}: {matched}"
+
+    # Mission Control focus action rejects non-integer ws cleanly with 400
+    c_ws, _, _ = _raw_http(
+        mc_port,
+        "POST",
+        "/api/action",
+        body=json.dumps({"action": "focus", "addr": "0x1234abcd", "ws": "not-an-int"}).encode("utf-8"),
+        headers={"Authorization": f"Bearer {mc_mod.SESSION_TOKEN}", "Content-Type": "application/json"},
+    )
+    assert c_ws == 400
+    # Strata rejects /api/win/drag_start without JSON Content-Type (415) and routes to handler with application/json
+    c_st_noct, _, _ = _raw_http(
+        st_port,
+        "POST",
+        "/api/win/drag_start",
+        body=b"{}",
+        headers={"Authorization": f"Bearer {st_mod.SESSION_TOKEN}"},
+    )
+    assert c_st_noct == 415
+    c_st_ok, _, raw_st_ok = _raw_http(
+        st_port,
+        "POST",
+        "/api/win/drag_start",
+        body=b"{}",
+        headers={"Authorization": f"Bearer {st_mod.SESSION_TOKEN}", "Content-Type": "application/json"},
+    )
+    assert c_st_ok in (200, 404) and json.loads(raw_st_ok.decode("utf-8")) is not None
+
+    # Mission Control /api/win/drag_start rejects missing Content-Type (415) and returns 200 with application/json
+    monkeypatch.setattr(mc_mod, "hypr_json", lambda *_a, **_kw: {})
+    if mc_mod._awnix_wm is not None:
+        monkeypatch.setattr(mc_mod._awnix_wm, "hypr_socket", lambda *_a, **_kw: "100, 200")
+    c_mc_noct, _, _ = _raw_http(
+        mc_port,
+        "POST",
+        "/api/win/drag_start",
+        body=b"{}",
+        headers={"Authorization": f"Bearer {mc_mod.SESSION_TOKEN}"},
+    )
+    assert c_mc_noct == 415
+    c_mc_ok, _, _ = _raw_http(
+        mc_port,
+        "POST",
+        "/api/win/drag_start",
+        body=b"{}",
+        headers={"Authorization": f"Bearer {mc_mod.SESSION_TOKEN}", "Content-Type": "application/json"},
+    )
+    assert c_mc_ok == 200
+
+

@@ -2681,14 +2681,14 @@ document.getElementById("prompt").addEventListener("keydown", e => { if (e.key =
       pid = e.pointerId;
       bar.style.cursor = "grabbing";
       try { bar.setPointerCapture(pid); } catch {}
-      fetch("/api/win/drag_start", {method:"POST", body:"{}"}).catch(() => {});
+      fetch("/api/win/drag_start", {method:"POST", headers:{"Content-Type":"application/json"}, body:"{}"}).catch(() => {});
     });
     bar.addEventListener("pointermove", (e) => {
       if (!dragging) return;
       const now = performance.now();
       if (now - lastSend < 16) return;
       lastSend = now;
-      fetch("/api/win/drag_move", {method:"POST", body:"{}"}).catch(() => {});
+      fetch("/api/win/drag_move", {method:"POST", headers:{"Content-Type":"application/json"}, body:"{}"}).catch(() => {});
     });
     const endDrag = () => {
       if (!dragging) return;
@@ -2700,7 +2700,7 @@ document.getElementById("prompt").addEventListener("keydown", e => { if (e.key =
     bar.addEventListener("pointercancel", endDrag);
     bar.addEventListener("dblclick", (e) => {
       if (e.target.closest("button,input,select,a")) return;
-      fetch("/api/win/fullscreen", {method:"POST", body:"{}"}).catch(() => {});
+      fetch("/api/win/fullscreen", {method:"POST", headers:{"Content-Type":"application/json"}, body:"{}"}).catch(() => {});
     });
   })();
 
@@ -3028,7 +3028,7 @@ async function syncLayoutBtn() {
 async function toggleLayout() {
   toast("Switching desktop layout…");
   try {
-    const d = await fetch("/api/layout/toggle", { method: "POST" }).then(r => r.json());
+    const d = await fetch("/api/layout/toggle", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).then(r => r.json());
     if (d.ok) {
       toast(d.layout === "desktop" ? "Restored Full Desktop" : "Switched to Minimal Mode");
       syncLayoutBtn();
@@ -3065,7 +3065,7 @@ async function loadSessions() {
   } catch (_) {}
 }
 function closeDecisionsWindow() {
-  try { fetch("/api/decisions/close", { method: "POST" }).catch(() => {}); } catch (_) {}
+  try { fetch("/api/decisions/close", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => {}); } catch (_) {}
   try { window.close(); } catch (_) {}
 }
 window.addEventListener("keydown", (e) => {
@@ -11688,7 +11688,11 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                 if not addr or not _HYPR_ADDR_RE.fullmatch(addr):
                     self._json(400, {"ok": False, "error": "invalid window address"})
                     return
-                ws = int(data.get("ws") or 0)
+                try:
+                    ws = int(data.get("ws") or 0)
+                except (TypeError, ValueError):
+                    self._json(400, {"ok": False, "error": "invalid workspace id"})
+                    return
                 if _awnix_wm is not None:
                     threading.Thread(
                         target=_awnix_wm.focus_or_raise,

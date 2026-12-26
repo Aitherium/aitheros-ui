@@ -3754,16 +3754,16 @@ function showConfirmModal(opts) {
 
 async function closeStrataWindow() {
   try {
-    const r = await api("/api/win/close", { method: "POST", body: "{}" });
+    const r = await api("/api/win/close", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
     if (r && r.ok) return;
   } catch (_) {}
   window.close();
 }
 
 const _btnWinMin = document.getElementById("btn-win-min");
-if (_btnWinMin) _btnWinMin.onclick = () => fetch("/api/win/minimize", { method: "POST", body: "{}" }).catch(() => {});
+if (_btnWinMin) _btnWinMin.onclick = () => fetch("/api/win/minimize", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => {});
 const _btnWinMax = document.getElementById("btn-win-max");
-if (_btnWinMax) _btnWinMax.onclick = () => fetch("/api/win/fullscreen", { method: "POST", body: "{}" }).catch(() => {});
+if (_btnWinMax) _btnWinMax.onclick = () => fetch("/api/win/fullscreen", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => {});
 const _btnWinClose = document.getElementById("btn-win-close");
 if (_btnWinClose) _btnWinClose.onclick = () => closeStrataWindow();
 
@@ -3923,13 +3923,13 @@ document.addEventListener("keydown", (e) => {
       if (Math.hypot(e.clientX - startX, e.clientY - startY) < 5) return;
       dragStarted = true;
       bar.style.cursor = "grabbing";
-      fetch("/api/win/drag_start", {method:"POST", body:"{}"}).catch(() => {});
+      fetch("/api/win/drag_start", {method:"POST", headers:{"Content-Type":"application/json"}, body:"{}"}).catch(() => {});
       return;
     }
     const now = performance.now();
     if (now - lastSend < 16) return;
     lastSend = now;
-    fetch("/api/win/drag_move", {method:"POST", body:"{}"}).catch(() => {});
+    fetch("/api/win/drag_move", {method:"POST", headers:{"Content-Type":"application/json"}, body:"{}"}).catch(() => {});
   });
   const endDrag = () => {
     if (!pointerDown) return;
@@ -3942,7 +3942,7 @@ document.addEventListener("keydown", (e) => {
   bar.addEventListener("pointercancel", endDrag);
   bar.addEventListener("dblclick", (e) => {
     if (e.target.closest(interactiveSel)) return;
-    fetch("/api/win/fullscreen", {method:"POST", body:"{}"}).catch(() => {});
+    fetch("/api/win/fullscreen", {method:"POST", headers:{"Content-Type":"application/json"}, body:"{}"}).catch(() => {});
   });
 })();
 

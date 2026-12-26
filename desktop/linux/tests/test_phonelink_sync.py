@@ -353,43 +353,44 @@ def test_console_ui_phone_routes_live_and_offline(mock_awdesk, monkeypatch, tmp_
         assert shared_bytes.decode("utf-8") == canonical_html
         assert hdrs.get("x-frame-options", "").upper() != "DENY"
 
-        code, st = _http_json(f"{base}/api/phone/status")
+        cu_auth = {"Authorization": f"Bearer {cu.SESSION_TOKEN}"}
+        code, st = _http_json(f"{base}/api/phone/status", headers=cu_auth)
         assert code == 200 and st["ok"] is True and st["model"] == "Pixel 9 Pro"
 
-        code, qr = _http_json(f"{base}/api/phone/qr")
+        code, qr = _http_json(f"{base}/api/phone/qr", headers=cu_auth)
         assert code == 200 and qr["ok"] is True and qr["qrDataUrl"].startswith("data:image/svg+xml;base64,")
 
-        code, qr_new = _http_json(f"{base}/api/phone/qr", method="POST", payload={})
+        code, qr_new = _http_json(f"{base}/api/phone/qr", method="POST", payload={}, headers=cu_auth)
         assert code == 200 and qr_new["code"] == "NEWQ-1122"
 
-        code, op = _http_json(f"{base}/api/phone/open", method="POST", payload={})
+        code, op = _http_json(f"{base}/api/phone/open", method="POST", payload={}, headers=cu_auth)
         assert code == 200 and op["ok"] is True
 
-        code, apps = _http_json(f"{base}/api/phone/apps")
+        code, apps = _http_json(f"{base}/api/phone/apps", headers=cu_auth)
         assert code == 200 and len(apps["apps"]) == 2
 
-        code, ao = _http_json(f"{base}/api/phone/app/open", method="POST", payload={"pkg": "com.whatsapp", "openPanel": True})
+        code, ao = _http_json(f"{base}/api/phone/app/open", method="POST", payload={"pkg": "com.whatsapp", "openPanel": True}, headers=cu_auth)
         assert code == 200 and ao["ok"] is True and ao["pkg"] == "com.whatsapp"
 
-        code, notifs = _http_json(f"{base}/api/phone/notifications")
+        code, notifs = _http_json(f"{base}/api/phone/notifications", headers=cu_auth)
         assert code == 200 and len(notifs["notifications"]) == 2
 
-        code, act = _http_json(f"{base}/api/phone/action", method="POST", payload={"action": "notif-dismiss", "id": "n1"})
+        code, act = _http_json(f"{base}/api/phone/action", method="POST", payload={"action": "notif-dismiss", "id": "n1"}, headers=cu_auth)
         assert code == 200 and act["ok"] is True and act["action"] == "notif-dismiss"
 
-        code, pin = _http_json(f"{base}/api/phone/pin-desktop", method="POST", payload={"pkg": "com.whatsapp", "label": "WhatsApp"})
+        code, pin = _http_json(f"{base}/api/phone/pin-desktop", method="POST", payload={"pkg": "com.whatsapp", "label": "WhatsApp"}, headers=cu_auth)
         assert code == 200 and pin["ok"] is True
         assert (tmp_path / ".local/share/applications/aither-phone-com-whatsapp.desktop").is_file()
 
-        code, snap = _http_json(f"{base}/api/phone/snapshot")
+        code, snap = _http_json(f"{base}/api/phone/snapshot", headers=cu_auth)
         assert code == 200 and snap["available"] is True and snap["streamPath"] == "/phone/stream"
 
-        code, snap_raw, snap_ct, _ = _http_bytes(f"{base}/api/phone/snapshot?raw=1")
+        code, snap_raw, snap_ct, _ = _http_bytes(f"{base}/api/phone/snapshot?raw=1", headers=cu_auth)
         assert code == 200 and "image/jpeg" in snap_ct and snap_raw == b"\xff\xd8\xff\xd9"
 
         # Fail-soft when awdesk is offline -> still HTTP 200 clean JSON
         monkeypatch.setenv("AWDESK_PHONE_BASE_URL", f"http://127.0.0.1:{_free_port()}")
-        code, off = _http_json(f"{base}/api/phone/status")
+        code, off = _http_json(f"{base}/api/phone/status", headers=cu_auth)
         assert code == 200 and off["ok"] is False and off["status"] == "offline"
     finally:
         srv.shutdown()
