@@ -595,6 +595,197 @@ def test_shell_ui_consolidation_switch_and_rollback(tmp_path: Path) -> None:
     assert os.readlink(u_dir / "awnix-window-fx.service") == "/dev/null"
 
 
+def test_shell_ui_stub_is_masked_and_real_window_fx_restored(tmp_path: Path) -> None:
+    fc = _load_script(LINUX_DIR / "awnix-fleet-checkin", "awnix_fleet_checkin_shellui_parity_test")
+
+    # 1) Parity gate rejects the unstyled Phase-2 stub (opaque full-screen gray window + 2px rect)
+    stub_bin = tmp_path / "awnix-shell-ui-stub"
+    stub_bin.write_text(
+        "#!/usr/bin/env python3\n"
+        "class WindowFxOverlayController:\n"
+        "    def attach_gtk(self, app, gtk, ls):\n"
+        "        win = gtk.ApplicationWindow(application=app)\n"
+        "        # cr.rectangle(...) only — no CssProvider, no transparent, no GLArea/particles\n",
+        encoding="utf-8",
+    )
+    stub_bin.chmod(0o755)
+    assert fc._shell_ui_has_visual_parity(stub_bin) is False
+
+    css_only_bin = tmp_path / "awnix-shell-ui-css-only"
+    css_only_bin.write_text(
+        "#!/usr/bin/env python3\n# CssProvider transparent but still no particle/GLSL FX\n",
+        encoding="utf-8",
+    )
+    css_only_bin.chmod(0o755)
+    assert fc._shell_ui_has_visual_parity(css_only_bin) is False
+
+    parity_bin = tmp_path / "awnix-shell-ui-parity"
+    parity_bin.write_text(
+        "#!/usr/bin/env python3\n"
+        "# Gtk.CssProvider background: transparent; Gtk.GLArea GLSL Nightcrawler shader\n",
+        encoding="utf-8",
+    )
+    parity_bin.chmod(0o755)
+    assert fc._shell_ui_has_visual_parity(parity_bin) is True
+
+    marker_bin = tmp_path / "awnix-shell-ui-marker"
+    marker_bin.write_text("#!/usr/bin/env python3\nSHELL_UI_VISUAL_PARITY = True\n", encoding="utf-8")
+    marker_bin.chmod(0o755)
+    assert fc._shell_ui_has_visual_parity(marker_bin) is True
+
+    # 2) Runtime detection marks stub as unavailable + stub_present, and never skips native overlays
+    global_dir = tmp_path / "usr_user"
+    global_dir.mkdir(parents=True)
+    (global_dir / "awnix-shell-ui.service").write_text("[Unit]\nDescription=stub\n", encoding="utf-8")
+    etc_dir = tmp_path / "etc_user"
+    (etc_dir / "graphical-session.target.wants").mkdir(parents=True)
+    (etc_dir / "graphical-session.target.wants" / "awnix-shell-ui.service").symlink_to(
+        global_dir / "awnix-shell-ui.service"
+    )
+
+    rt_stub = fc._detect_aitherd_user_runtime(
+        runtime_dir=tmp_path / "rt",
+        env={"WAYLAND_DISPLAY": "wayland-1"},
+        run_cmd=lambda cmd, **_kw: (0, "active\n", "") if cmd[-1] == "awnix-shell-ui.service" else (3, "inactive\n", ""),
+        shell_ui_bin=stub_bin,
+        global_user_units_dir=global_dir,
+    )
+    assert rt_stub["shell_ui_active"] is True
+    assert rt_stub["shell_ui_visual_parity"] is False
+    assert rt_stub["shell_ui_available"] is False
+    assert rt_stub["shell_ui_stub_present"] is True
+    assert not (fc._superseded_systemd_unit_names(rt_stub) & fc.SHELL_UI_ABSORBED_UNITS)
+
+    rt_parity = fc._detect_aitherd_user_runtime(
+        runtime_dir=tmp_path / "rt",
+        env={"WAYLAND_DISPLAY": "wayland-1"},
+        run_cmd=lambda cmd, **_kw: (3, "inactive\n", ""),
+        shell_ui_bin=parity_bin,
+        global_user_units_dir=global_dir,
+    )
+    assert rt_parity["shell_ui_visual_parity"] is True
+    assert rt_parity["shell_ui_available"] is True
+    assert rt_parity["shell_ui_stub_present"] is False
+
+    # 3) Reconciliation stops & masks the stub awnix-shell-ui.service, unmasks native overlays,
+    #    and re-enables awnix-window-fx + awnix-radial under Wayland
+    home = tmp_path / "home"
+    u_dir = home / ".config" / "systemd" / "user"
+    u_dir.mkdir(parents=True)
+    (home / ".config" / "awnix").mkdir(parents=True)
+    # Simulate prior #112 retirement state: window-fx & radial units restored on disk, right-handle still masked
+    (u_dir / "awnix-window-fx.service").write_text("[Unit]\nDescription=GPU FX\n", encoding="utf-8")
+    (u_dir / "awnix-radial.service").write_text("[Unit]\nDescription=Radial\n", encoding="utf-8")
+    os.symlink("/dev/null", u_dir / "awnix-right-handle.service")
+    (home / ".config" / "awnix" / "aitherd-retired-units.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "masked_by_boundary": {
+                    "shell_ui": [
+                        "awnix-radial.service",
+                        "awnix-right-handle.service",
+                        "awnix-window-fx.service",
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    active: set[str] = {"awnix-shell-ui.service"}
+
+    def _run_stub(cmd: list[str], **_kw: Any) -> tuple[int, str, str]:
+        if cmd[:3] == ["systemctl", "--user", "is-active"]:
+            return (0, "active\n", "") if cmd[-1] in active else (3, "inactive\n", "")
+        if cmd[:4] == ["systemctl", "--user", "disable", "--now"]:
+            active.discard(cmd[-1])
+            return 0, "", ""
+        if cmd[:4] == ["systemctl", "--user", "enable", "--now"]:
+            active.add(cmd[-1])
+            return 0, "", ""
+        if cmd[:3] == ["systemctl", "--user", "start"]:
+            active.add(cmd[-1])
+            return 0, "", ""
+        return 0, "", ""
+
+    rt_stub_reconcile = {
+        "aitherd_user_active": True,
+        "user_sock_present": True,
+        "user_sock_live": True,
+        "aitherd_agent_active": False,
+        "aitherd_host_active": False,
+        "aitherd_fleet_endpoint_active": False,
+        "shell_ui_active": True,
+        "shell_ui_available": False,
+        "shell_ui_visual_parity": False,
+        "shell_ui_stub_present": True,
+        "wayland_display": "wayland-1",
+    }
+    res = fc._reconcile_superseded_aitherd_units(
+        home,
+        aitherd_rt=rt_stub_reconcile,
+        env={"WAYLAND_DISPLAY": "wayland-1"},
+        run_cmd=_run_stub,
+        global_user_units_dir=global_dir,
+        etc_user_units_dir=etc_dir,
+    )
+    assert res["shell_ui_stub_masked"] is True
+    assert res["shell_ui_active"] is False
+    assert rt_stub_reconcile["shell_ui_active"] is False
+    assert "awnix-shell-ui.service" in res["retired"]
+    assert "awnix-shell-ui.service" not in active
+    assert (u_dir / "awnix-shell-ui.service").is_symlink()
+    assert os.readlink(u_dir / "awnix-shell-ui.service") == "/dev/null"
+    assert not (u_dir / "awnix-right-handle.service").exists()
+    assert "awnix-right-handle.service" in res["unmasked"]
+    assert set(res["restored_overlays"]) == {"awnix-window-fx.service", "awnix-radial.service"}
+    assert {"awnix-window-fx.service", "awnix-radial.service"}.issubset(active)
+
+    # 4) Second run with stub masked is 100% idempotent
+    res2 = fc._reconcile_superseded_aitherd_units(
+        home,
+        aitherd_rt=rt_stub_reconcile,
+        env={"WAYLAND_DISPLAY": "wayland-1"},
+        run_cmd=_run_stub,
+        global_user_units_dir=global_dir,
+        etc_user_units_dir=etc_dir,
+    )
+    assert res2["retired"] == []
+    assert res2["unmasked"] == []
+    assert res2["restored_overlays"] == []
+    assert res2["shell_ui_stub_masked"] is False
+
+    # 5) Future full-parity awnix-shell-ui automatically lifts the stub mask and switches over
+    rt_future_parity = {
+        "aitherd_user_active": True,
+        "user_sock_present": True,
+        "user_sock_live": True,
+        "aitherd_agent_active": False,
+        "aitherd_host_active": False,
+        "aitherd_fleet_endpoint_active": False,
+        "shell_ui_active": False,
+        "shell_ui_available": True,
+        "shell_ui_visual_parity": True,
+        "shell_ui_stub_present": False,
+        "wayland_display": "wayland-1",
+    }
+    res3 = fc._reconcile_superseded_aitherd_units(
+        home,
+        aitherd_rt=rt_future_parity,
+        env={"WAYLAND_DISPLAY": "wayland-1"},
+        run_cmd=_run_stub,
+        global_user_units_dir=global_dir,
+        etc_user_units_dir=etc_dir,
+    )
+    assert res3["shell_ui_switched"] is True
+    assert "awnix-shell-ui.service" in res3["unmasked"]
+    assert not (u_dir / "awnix-shell-ui.service").is_symlink()
+    assert "awnix-shell-ui.service" in active
+    assert (u_dir / "awnix-window-fx.service").is_symlink()
+    assert os.readlink(u_dir / "awnix-window-fx.service") == "/dev/null"
+
+
 def test_aither_desktop_does_not_respawn_port9001_or_overlays_when_aitherd_active(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
