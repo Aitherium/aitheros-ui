@@ -2416,6 +2416,10 @@
 
   function renderFairiesClusterHud(cluster, certs) {
     const ln = (cluster && cluster.local_node) || {};
+    const gen = (cluster && cluster.genesis) || {};
+    const veil = (cluster && cluster.veil) || {};
+    const gf = (gen.gpu_fleet && gen.gpu_fleet.fleet) || null;
+    const fab = gen.fabric || null;
     const hw = ln.hardware || {};
     const gpus = Array.isArray(hw.gpus) ? hw.gpus : [];
     const peers = Array.isArray(ln.peers) ? ln.peers : [];
@@ -2424,15 +2428,58 @@
     const svcs = ln.services || {};
     const gpu0 = gpus[0] || null;
 
+    const hpcTelText = document.getElementById("hpc-telemetry-text");
+    if (hpcTelText) {
+      const genTag = gen.reachable
+        ? `Genesis LIVE${gf ? ` · ${gf.total_vram_gb || 0} GiB` : ""}`
+        : "Genesis standby";
+      const regTag = fab && fab.registry && fab.registry.total_services
+        ? ` · Registry ${fab.registry.total_services} svcs`
+        : "";
+      const cometTag = fab && fab.comet && fab.comet.healthy
+        ? ` · Comet ${(fab.comet.targets || []).length}t`
+        : "";
+      const flowTag = fab && fab.flow && fab.flow.healthy ? " · Flow LIVE" : "";
+      const azTag = fab && fab.aitherzero && fab.aitherzero.playbook_count
+        ? ` · AitherZero ${fab.aitherzero.playbook_count}pb`
+        : "";
+      hpcTelText.textContent = `FAIRIES · ${genTag}${regTag}${cometTag}${flowTag}${azTag} · ${onlinePeers} mesh`;
+    }
+
+    const plComet = document.getElementById("fairies-plane-comet");
+    const plCometMeta = document.getElementById("fairies-plane-comet-meta");
+    if (plComet && fab && fab.comet) {
+      plComet.textContent = fab.comet.healthy ? "COMET LIVE" : "ARMED";
+      if (plCometMeta) {
+        const tCnt = Array.isArray(fab.comet.targets) ? fab.comet.targets.length : 0;
+        const pbCnt = fab.aitherzero && fab.aitherzero.playbook_count ? fab.aitherzero.playbook_count : 0;
+        plCometMeta.textContent = `${tCnt} Comet targets · ${pbCnt} AitherZero playbooks · PXE/Quadlet`;
+      }
+    }
+    const plRegMeta = document.getElementById("fairies-plane-reg-meta");
+    if (plRegMeta && fab && fab.registry && fab.registry.total_services) {
+      plRegMeta.textContent = `${fab.registry.total_services} services · ${fab.registry.total_groups || 0} groups · NeuralNet LIVE`;
+    }
+    const plFlowMeta = document.getElementById("fairies-plane-flow-meta");
+    if (plFlowMeta && fab && fab.flow && fab.flow.healthy) {
+      plFlowMeta.textContent = "WorkflowHub + PlaybookEngine LIVE · FAIRIES-T4 MoLoRA";
+    }
+
     const kpiFab = document.getElementById("fairies-kpi-fabric");
     const kpiFabS = document.getElementById("fairies-kpi-fabric-s");
     if (kpiFab) {
-      kpiFab.textContent = `${Math.max(1, onlinePeers)} node${onlinePeers === 1 ? "" : "s"} · ${host}`;
+      if (gen.reachable && gf) {
+        kpiFab.textContent = `${gf.total_vram_gb || 0} GiB · ${Math.max(1, onlinePeers)} mesh`;
+      } else {
+        kpiFab.textContent = `${Math.max(1, onlinePeers)} node${onlinePeers === 1 ? "" : "s"} · ${host}`;
+      }
     }
     if (kpiFabS) {
-      kpiFabS.textContent = ln.mesh_connected
-        ? "AitherMesh WireGuard ONLINE · 10.77/16"
-        : "Local Sovereign Node · Ready for Mesh";
+      kpiFabS.textContent = gen.reachable && gf
+        ? `Genesis LIVE · ${gf.healthy_pools || 0}/${gf.total_pools || 0} pools · ${gf.active_backends || 0} active`
+        : (ln.mesh_connected
+          ? "AitherMesh WireGuard ONLINE · 10.77/16"
+          : "Local Sovereign Node · Ready for Mesh");
     }
 
     const kpiGpu = document.getElementById("fairies-kpi-gpu");
@@ -2452,11 +2499,11 @@
 
     const plAw = document.getElementById("fairies-plane-awzeal");
     if (plAw) {
-      plAw.textContent = (svcs.awzeal && svcs.awzeal.up) || (svcs.router && svcs.router.up) ? "LIVE" : "ZERO-LIBC";
+      plAw.textContent = (gf && Number(gf.active_backends || 0) > 0) || (svcs.awzeal && svcs.awzeal.up) || (svcs.router && svcs.router.up) ? "LIVE" : "ZERO-LIBC";
     }
     const plMesh = document.getElementById("fairies-plane-mesh");
     if (plMesh) {
-      plMesh.textContent = ln.mesh_connected ? `${onlinePeers} PEERS` : "LOCAL";
+      plMesh.textContent = gen.reachable ? "GENESIS LIVE" : (ln.mesh_connected ? `${onlinePeers} PEERS` : "LOCAL");
     }
     const plMol = document.getElementById("fairies-plane-molora");
     const kpiCertS = document.getElementById("fairies-kpi-certs-s");
@@ -2485,7 +2532,24 @@
         `<div class="fairies-meter"><div class="fairies-meter-fill" style="width:${vramPct}%"></div></div>` +
         `</div>`
       );
-      const nonSelf = peers.filter((p) => !p.self && String(p.name || "").toLowerCase() !== host.toLowerCase()).slice(0, 3);
+      const genNodes = gen.reachable && Array.isArray(gen.cluster_nodes)
+        ? gen.cluster_nodes.filter((n) => n && n.online).slice(0, 2)
+        : [];
+      for (const gn of genNodes) {
+        const gLabel = gn.name || gn.id || "Genesis Pool";
+        const gSub = [
+          gn.gpu || gn.role || "Genesis pool",
+          gn.vram_gb ? `${gn.vram_gb} GiB` : null,
+          typeof gn.active_backends === "number" ? `${gn.active_backends} active` : null,
+        ].filter(Boolean).join(" · ");
+        cards.push(
+          `<div class="fairies-node-card">` +
+          `<div class="fairies-node-top"><span class="fairies-node-name">◈ ${escapeHtml(gLabel)}</span><span class="fairies-node-badge live">GENESIS</span></div>` +
+          `<div class="fairies-node-sub">${escapeHtml(gSub)}</div>` +
+          `</div>`
+        );
+      }
+      const nonSelf = peers.filter((p) => !p.self && String(p.name || "").toLowerCase() !== host.toLowerCase()).slice(0, genNodes.length ? 2 : 3);
       for (const p of nonSelf) {
         const badgeCls = p.online ? "fairies-node-badge live" : "fairies-node-badge";
         const rtt = typeof p.latency_ms === "number" ? ` · ${p.latency_ms.toFixed(1)} ms` : "";
@@ -2496,7 +2560,7 @@
           `</div>`
         );
       }
-      const receipts = Array.isArray(cluster.silicon_receipts) ? cluster.silicon_receipts.slice(0, Math.max(2, 4 - nonSelf.length)) : [];
+      const receipts = Array.isArray(cluster.silicon_receipts) ? cluster.silicon_receipts.slice(0, Math.max(1, 4 - genNodes.length - nonSelf.length)) : [];
       for (const r of receipts) {
         cards.push(
           `<div class="fairies-node-card">` +
@@ -4937,6 +5001,48 @@
       setScene(effectiveScene() === "mesh" ? (state.cards.length ? "cards" : "seed") : "mesh");
     });
   }
+  const btnHpcVeil = document.getElementById("btn-hpc-veil");
+  if (btnHpcVeil) {
+    btnHpcVeil.addEventListener("click", () => {
+      invokeNativeAction("app.open", { app: "fairies-veil" });
+    });
+  }
+  const btnHpcFabric = document.getElementById("btn-hpc-fabric");
+  if (btnHpcFabric) {
+    btnHpcFabric.addEventListener("click", () => {
+      invokeNativeAction("app.open", { app: "fairies-fabric" });
+    });
+  }
+  const btnHpcNeuralNet = document.getElementById("btn-hpc-neuralnet");
+  if (btnHpcNeuralNet) {
+    btnHpcNeuralNet.addEventListener("click", () => {
+      invokeNativeAction("app.open", { app: "veil-neuralnet" });
+    });
+  }
+  const btnHpcRegistry = document.getElementById("btn-hpc-registry");
+  if (btnHpcRegistry) {
+    btnHpcRegistry.addEventListener("click", () => {
+      invokeNativeAction("app.open", { app: "veil-registry" });
+    });
+  }
+  const btnHpcFlow = document.getElementById("btn-hpc-flow");
+  if (btnHpcFlow) {
+    btnHpcFlow.addEventListener("click", () => {
+      invokeNativeAction("app.open", { app: "veil-flow" });
+    });
+  }
+  const btnHpcVeilOs = document.getElementById("btn-hpc-veil-os");
+  if (btnHpcVeilOs) {
+    btnHpcVeilOs.addEventListener("click", () => {
+      invokeNativeAction("app.open", { app: "veil-os" });
+    });
+  }
+  const btnHpcForge = document.getElementById("btn-hpc-forge");
+  if (btnHpcForge) {
+    btnHpcForge.addEventListener("click", () => {
+      invokeNativeAction("app.open", { app: "veil-model-forge" });
+    });
+  }
   const btnHpcWeb = document.getElementById("btn-hpc-web");
   if (btnHpcWeb) {
     btnHpcWeb.addEventListener("click", () => {
@@ -4946,7 +5052,7 @@
   const btnHpcOps = document.getElementById("btn-hpc-ops");
   if (btnHpcOps) {
     btnHpcOps.addEventListener("click", () => {
-      invokeNativeAction("app.open", { app: "ops-board" });
+      invokeNativeAction("app.open", { app: "veil-fleet" });
     });
   }
   const btnHpcSwarm = document.getElementById("btn-hpc-swarm");
