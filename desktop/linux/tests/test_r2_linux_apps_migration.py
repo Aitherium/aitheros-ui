@@ -1437,3 +1437,144 @@ def test_r2_tier5_api_win_prefix_and_json_validation_across_servers(
     finally:
         sm_srv.shutdown()
         sm_srv.server_close()
+
+
+def test_r2_tier5_g12_g13_g14_param_validation_hardening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """G12 + G13 + G14 (+ sister awnix-aithersearch): non-int/bool/out-of-range/unhashable
+    JSON & query parameters return clean HTTP 400 JSON instead of dropping sockets or 500."""
+    # G12: awnix-mission-control-server
+    mc = _load_script("r2_t5_g12_mc", "awnix-mission-control-server")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    mc_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), mc.MCHandler)
+    mc_port = mc_srv.server_address[1]
+    mc_t = threading.Thread(target=mc_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    mc_t.start()
+    try:
+        for path, payload in (
+            ("/api/aac/launch", {"port": "abc"}),
+            ("/api/aac/launch", {"port": True}),
+            ("/api/aac/launch", {"port": 99999}),
+            ("/api/action", {"action": "focus", "addr": "0x1", "ws": "abc"}),
+            ("/api/action", {"action": "focus", "addr": "0x1", "ws": True}),
+            ("/api/room/config", {"active_spirits": [{"x": 1}]}),
+            ("/api/room/config", {"active_spirits": "not-a-list"}),
+            ("/api/calendar/timers", {"action": "create", "duration_sec": "abc"}),
+        ):
+            raw = json.dumps(payload).encode("utf-8")
+            code, _, resp_b = _raw_http(
+                mc_port,
+                "POST",
+                path,
+                headers={"Content-Type": "application/json", "Content-Length": str(len(raw))},
+                body=raw,
+            )
+            assert code == 400, f"G12 MC {path} {payload!r} -> {code}, expected 400"
+            assert json.loads(resp_b).get("ok") is False
+    finally:
+        mc_srv.shutdown()
+        mc_srv.server_close()
+        mc_t.join(timeout=2.0)
+
+    # G13: awnix-hearth-desktop
+    hd = _load_script("r2_t5_g13_hd", "awnix-hearth-desktop")
+    monkeypatch.setattr(hd, "NEXUS_BASE_URL", "http://127.0.0.1:1")
+    h_srv = hd.HearthLocalWebServer(
+        web_dir=None,
+        port=0,
+        state_path=tmp_path / "hearth-seed.json",
+        spaces_dir=tmp_path / "hearth-spaces",
+        home=tmp_path,
+        on_action=lambda _argv: True,
+    )
+    h_srv.start()
+    try:
+        for bad_lim in ("abc", True, 0, -5, 1.5):
+            raw = json.dumps({"query": "x", "limit": bad_lim}).encode("utf-8")
+            code, _, resp_b = _raw_http(
+                h_srv.port,
+                "POST",
+                "/api/brain/search",
+                headers={"Content-Type": "application/json", "Content-Length": str(len(raw))},
+                body=raw,
+            )
+            assert code == 400, f"G13 Hearth limit={bad_lim!r} -> {code}, expected 400"
+            assert json.loads(resp_b).get("ok") is False
+        ok_raw = json.dumps({"query": "x", "limit": 5}).encode("utf-8")
+        c_ok, _, _ = _raw_http(
+            h_srv.port,
+            "POST",
+            "/api/brain/search",
+            headers={"Content-Type": "application/json", "Content-Length": str(len(ok_raw))},
+            body=ok_raw,
+        )
+        assert c_ok == 200
+    finally:
+        h_srv.stop()
+
+    # G14: awnix-uprize-desktop
+    up = _load_script("r2_t5_g14_up", "awnix-uprize-desktop")
+    monkeypatch.setattr(up, "NEXUS_BASE_URL", "http://127.0.0.1:1")
+    monkeypatch.setattr(up, "AITHERSEARCH_URL", "http://127.0.0.1:1")
+    up_srv = up.UprizeLocalWebServer(web_dir=None, port=0)
+    up_srv.start()
+    try:
+        for path, payload in (
+            ("/api/workos/portal/link", {"ttl_seconds": "abc"}),
+            ("/api/workos/portal/link", {"ttl_seconds": True}),
+            ("/api/workos/portal/link", {"ttl_seconds": 0}),
+            ("/api/workos/audit/ship", {"limit": "abc"}),
+            ("/api/workos/audit/ship", {"limit": True}),
+            ("/api/workos/audit/ship", {"limit": -2}),
+            ("/api/search/web", {"query": "hi", "limit": "abc"}),
+            ("/api/search/web", {"query": "hi", "limit": True}),
+            ("/api/search/web", {"query": "hi", "limit": 0}),
+        ):
+            raw = json.dumps(payload).encode("utf-8")
+            code, _, resp_b = _raw_http(
+                up_srv.port,
+                "POST",
+                path,
+                headers={"Content-Type": "application/json", "Content-Length": str(len(raw))},
+                body=raw,
+            )
+            assert code == 400, f"G14 Uprize {path} {payload!r} -> {code}, expected 400 ({resp_b!r})"
+            assert json.loads(resp_b).get("ok") is False
+
+        c_tail, _, b_tail = _raw_http(up_srv.port, "GET", "/api/workos/audit/tail?limit=abc")
+        assert c_tail == 400 and json.loads(b_tail).get("ok") is False
+        deal_res, deal_err = up.sanitize_deal_payload({"name": "Deal", "amount": True})
+        assert deal_res is None and deal_err == "invalid_amount"
+    finally:
+        up_srv.stop()
+
+    # Sister sweep: awnix-aithersearch
+    ase = _load_script("r2_t5_ase", "awnix-aithersearch")
+    eng = ase.LocalSearchEngine(nexus_url="http://127.0.0.1:1", offline_mode=True)
+    a_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ase._make_handler(eng))
+    a_port = a_srv.server_address[1]
+    a_t = threading.Thread(target=a_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    a_t.start()
+    try:
+        for path, payload in (
+            ("/search", {"query": "hi", "limit": "abc"}),
+            ("/search", {"query": "hi", "limit": True}),
+            ("/search", {"query": "hi", "limit": 0}),
+            ("/fetch", {"url": "https://example.com", "timeout": "nan"}),
+            ("/fetch", {"url": "https://example.com", "timeout": -1}),
+            ("/research", {"question": "hi", "max_sources": "abc"}),
+        ):
+            raw = json.dumps(payload).encode("utf-8")
+            code, _, _ = _raw_http(
+                a_port,
+                "POST",
+                path,
+                headers={"Content-Type": "application/json", "Content-Length": str(len(raw))},
+                body=raw,
+            )
+            assert code == 400, f"awnix-aithersearch {path} {payload!r} -> {code}, expected 400"
+    finally:
+        a_srv.shutdown()
+        a_srv.server_close()
+        a_t.join(timeout=2.0)

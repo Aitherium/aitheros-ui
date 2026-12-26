@@ -516,7 +516,7 @@ test("GATE 2 (Zero Blocking Modals): no window.confirm/confirm/window.prompt/pro
         i++;
       } else {
         if (ch === "\\" && i + 1 < n) {
-          if (maskStrings && !preserveBracketProp) out.push(jsCode[i + 1] === "\n" ? "\n" : " ");
+          if (maskStrings && !preserveBracketProp) out.push(" ", jsCode[i + 1] === "\n" ? "\n" : " ");
           else out.push(ch, jsCode[i + 1]);
           i += 2;
           continue;
@@ -625,7 +625,105 @@ test("GATE 2 (Zero Blocking Modals): no window.confirm/confirm/window.prompt/pro
     return bodies;
   }
 
-  function hasBlockingDialogInJs(jsCode, { requireWindowPrefix = false } = {}) {
+  function extractBalancedCallStringLiterals(src, openParenIdx) {
+    const n = src.length;
+    if (openParenIdx < 0 || openParenIdx >= n || src[openParenIdx] !== "(") return [];
+    const literals = [];
+    let depth = 1;
+    let i = openParenIdx + 1;
+    while (i < n && depth > 0) {
+      const ch = src[i];
+      if (ch === "'" || ch === '"') {
+        const quote = ch;
+        i++;
+        const buf = [];
+        while (i < n) {
+          const sc = src[i];
+          if (sc === "\\" && i + 1 < n) {
+            buf.push(src[i + 1]);
+            i += 2;
+            continue;
+          }
+          if (sc === quote) {
+            i++;
+            break;
+          }
+          buf.push(sc);
+          i++;
+        }
+        literals.push(buf.join(""));
+        continue;
+      }
+      if (ch === "`") {
+        i++;
+        const buf = [];
+        const tplBraces = [];
+        while (i < n) {
+          const sc = src[i];
+          if (tplBraces.length) {
+            if (sc === "\\" && i + 1 < n) {
+              buf.push(sc, src[i + 1]);
+              i += 2;
+              continue;
+            }
+            if (sc === "'" || sc === '"') {
+              const q2 = sc;
+              buf.push(sc);
+              i++;
+              while (i < n) {
+                const c2 = src[i];
+                buf.push(c2);
+                if (c2 === "\\" && i + 1 < n) {
+                  buf.push(src[i + 1]);
+                  i += 2;
+                  continue;
+                }
+                i++;
+                if (c2 === q2) break;
+              }
+              continue;
+            }
+            if (sc === "{") tplBraces[tplBraces.length - 1] += 1;
+            else if (sc === "}") {
+              tplBraces[tplBraces.length - 1] -= 1;
+              if (tplBraces[tplBraces.length - 1] === 0) tplBraces.pop();
+            }
+            buf.push(sc);
+            i++;
+            continue;
+          }
+          if (sc === "\\" && i + 1 < n) {
+            buf.push(src[i + 1]);
+            i += 2;
+            continue;
+          }
+          if (sc === "$" && i + 1 < n && src[i + 1] === "{") {
+            tplBraces.push(1);
+            buf.push("${");
+            i += 2;
+            continue;
+          }
+          if (sc === "`") {
+            i++;
+            break;
+          }
+          buf.push(sc);
+          i++;
+        }
+        literals.push(buf.join(""));
+        continue;
+      }
+      if (ch === "(") depth++;
+      else if (ch === ")") {
+        depth--;
+        if (depth === 0) break;
+      }
+      i++;
+    }
+    return literals;
+  }
+
+  function hasBlockingDialogInJs(jsCode, { requireWindowPrefix = false, _depth = 0 } = {}) {
     const GLOBAL_OBJ = "(?:window|globalThis|self|top|parent|frames)";
     const dotRe = requireWindowPrefix
       ? new RegExp(`(?<![.\\w$])${GLOBAL_OBJ}\\s*(?:\\?\\.\\s*|\\.\\s*)(?:confirm|prompt)\\s*(?:\\?\\.\\s*)?\\(`, "g")
@@ -634,8 +732,10 @@ test("GATE 2 (Zero Blocking Modals): no window.confirm/confirm/window.prompt/pro
       `(?<![.\\w$])${GLOBAL_OBJ}\\s*(?:\\?\\.\\s*)?\\[\\s*(?:"(?:confirm|prompt)"|'(?:confirm|prompt)'|\`(?:confirm|prompt)\`)\\s*\\]\\s*(?:\\?\\.\\s*)?\\(`,
       "g"
     );
-    const dynEvalRe = /(?<![.\w$])(?:new\s+Function|eval)\s*\(\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)/g;
-    const innerDialogRe = /(?<![.\w$])(?:(?:window|globalThis|self|top|parent|frames)\s*(?:\?\.\s*|\.\s*))?(?:confirm|prompt)\s*(?:\?\.\s*)?\(/;
+    const dynEvalCallRe = new RegExp(
+      `(?<![.\\w$])(?:new\\s+Function|(?:\\b${GLOBAL_OBJ}\\s*(?:\\?\\.\\s*|\\.\\s*))?eval(?:\\s*\\?\\.)?)\\s*\\(`,
+      "g"
+    );
 
     const stripped = stripJsLexical(jsCode, { maskStrings: true });
     for (const line of stripped.split(/\r?\n/)) {
@@ -652,10 +752,17 @@ test("GATE 2 (Zero Blocking Modals): no window.confirm/confirm/window.prompt/pro
       if (bracketRe.test(line)) return true;
     }
 
-    const unmasked = stripJsLexical(jsCode, { maskStrings: false });
-    let dm;
-    while ((dm = dynEvalRe.exec(unmasked)) !== null) {
-      if (innerDialogRe.test(dm[0])) return true;
+    if (_depth < 3) {
+      const unmasked = stripJsLexical(jsCode, { maskStrings: false });
+      let dm;
+      while ((dm = dynEvalCallRe.exec(stripped)) !== null) {
+        const lits = extractBalancedCallStringLiterals(unmasked, dm.index + dm[0].length - 1);
+        for (const lit of lits) {
+          if (hasBlockingDialogInJs(lit, { requireWindowPrefix: false, _depth: _depth + 1 })) {
+            return true;
+          }
+        }
+      }
     }
     return false;
   }
@@ -697,6 +804,15 @@ test("GATE 2 (Zero Blocking Modals): no window.confirm/confirm/window.prompt/pro
   assert.equal(hasBlockingDialogInSource('<script>const s = "</script>"; confirm("x");</script>', "t.html"), true);
   assert.equal(hasBlockingDialogInJs('function confirm(x) { return x; } // window.confirm("no")\nconst s = "window.prompt(1)";'), false);
   assert.equal(hasBlockingDialogInJs('async function f({ confirm }) { return await confirm("ok"); }', { requireWindowPrefix: true }), false);
+
+  // Self-checks for GATE 2 dynamic-eval bypass hardening (G15)
+  assert.equal(hasBlockingDialogInJs('new Function("a", "confirm(\'x\')")();'), true);
+  assert.equal(hasBlockingDialogInJs('eval?.("confirm(\'x\')");'), true);
+  assert.equal(hasBlockingDialogInJs('window.eval("confirm(\'x\')");'), true);
+  assert.equal(hasBlockingDialogInJs('globalThis.eval("prompt(\'x\')");'), true);
+  assert.equal(hasBlockingDialogInJs('new Function("a", `confirm("x")`)();'), true);
+  assert.equal(hasBlockingDialogInJs('new Function("a", "return a + 1")(1);'), false);
+  assert.equal(hasBlockingDialogInJs('const s = \'new Function("a", "confirm(1)")\';'), false);
 
   const targets = [];
 
