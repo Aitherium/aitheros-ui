@@ -193,6 +193,67 @@ def test_aither_desktop_prefers_user_sock_and_falls_back_to_legacy_8362() -> Non
 
 
 @pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="AF_UNIX required")
+def test_aither_desktop_prefers_live_pty_harness_over_aitherd_user_stub() -> None:
+    import http.server
+    import threading
+
+    ad = _load_script(LINUX_DIR / "aither-desktop", "aither_desktop_p3_pty_test")
+    my_uid = os.getuid()
+    exp_uport = 10000 + (my_uid - 1000) * 2 + 1 if 1000 <= my_uid < 6000 else 10001
+
+    class _HealthHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            payload = json.dumps(
+                {
+                    "ok": True,
+                    "service": "aithershell-harness",
+                    "harnesses_installed": ["awsh", "terminal"],
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    httpd = http.server.HTTPServer(("127.0.0.1", 0), _HealthHandler)
+    pty_port = int(httpd.server_address[1])
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    try:
+        with tempfile.TemporaryDirectory(prefix="ad-uds-pty-") as td:
+            rt = Path(td)
+            aither_dir = rt / "aither"
+            aither_dir.mkdir(mode=0o700)
+            os.chmod(aither_dir, 0o700)
+            user_sock = aither_dir / "user.sock"
+            u_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                u_srv.bind(str(user_sock))
+                os.chmod(user_sock, 0o600)
+                u_srv.listen(4)
+
+                env: dict[str, str] = {"XDG_RUNTIME_DIR": str(rt)}
+                mode = ad._resolve_aitherd_user_env(
+                    env, runtime_dir=rt, uid=my_uid, legacy_harness_port=pty_port
+                )
+                assert mode == "uds"
+                assert env["AITHERD_USER_SOCK"] == str(user_sock)
+                assert env["AWNIX_USER_PORT"] == str(exp_uport)
+                assert env["AITHER_HARNESS_URL"] == f"http://127.0.0.1:{pty_port}"
+                assert env["AWDESK_HARNESS_URL"] == f"http://127.0.0.1:{pty_port}"
+                assert env["AWNIX_HARNESS_PORT"] == str(pty_port)
+            finally:
+                u_srv.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="AF_UNIX required")
 def test_fleet_checkin_detects_aitherd_user_shell_ui_and_stt_sock() -> None:
     fc = _load_script(LINUX_DIR / "awnix-fleet-checkin", "awnix_fleet_checkin_p3_test")
     trigger_units = {u for u, _ in fc.ACTIVE_UNIT_RESTART_TRIGGERS}
