@@ -200,3 +200,74 @@ def test_fairies_cluster_payload_ranks_live_mesh_peers_from_devices(monkeypatch)
     assert "This PC" not in names and "awnix0" not in names
 
 
+def test_fairies_production_veil_and_genesis_bridge(tmp_path: Path, monkeypatch) -> None:
+    """FAIRIES local desktop must expose production AitherVeil + AitherGenesis bridge targets & payload."""
+    hd = _load("hearth_desktop_veil_bridge", "awnix-hearth-desktop")
+    fake_prod = {
+        "genesis": {
+            "reachable": True,
+            "url": "https://100.64.0.2:8001",
+            "health": {"status": "ok", "vllm_slots_available": 16},
+            "cluster_nodes": [{"id": "local", "name": "RTX 5090 (Desktop)", "online": True, "vram_gb": 32}],
+            "cluster_summary": {"total_vram_gb": 160.0, "online_nodes": 1},
+            "gpu_fleet": {"fleet": {"total_vram_gb": 160.0, "healthy_pools": 1, "total_pools": 2, "active_backends": 2}},
+            "os_tiers": {"ok": True, "ladder": ["homeos", "aitheros", "upriseos", "fairies"]},
+        },
+        "veil": {
+            "base_url": "http://100.64.0.2:3000",
+            "fairies_url": "http://100.64.0.2:3000/fairies",
+            "os_url": "http://100.64.0.2:3000/os",
+            "fleet_url": "http://100.64.0.2:3000/mission-control?tab=fleet",
+            "model_forge_url": "http://100.64.0.2:3000/forge/models",
+            "mesh_direct": True,
+        },
+    }
+    monkeypatch.setattr(hd, "_probe_production_genesis_and_veil", lambda **kw: fake_prod)
+    payload = hd.build_fairies_cluster_payload(home=tmp_path)
+    assert payload["genesis"]["reachable"] is True
+    assert payload["genesis"]["gpu_fleet"]["fleet"]["total_vram_gb"] == 160.0
+    assert payload["veil"]["mesh_direct"] is True
+
+    assert hd.resolve_hearth_action("app.open", {"app": "fairies-veil"}, home=tmp_path) == [
+        str(tmp_path / ".local" / "bin" / "awnix-open-app"),
+        "http://100.64.0.2:3000/fairies",
+        "fairies-veil",
+    ]
+    assert hd.resolve_hearth_action("app.open", {"app": "veil-os"}, home=tmp_path) == [
+        str(tmp_path / ".local" / "bin" / "awnix-open-app"),
+        "http://100.64.0.2:3000/os",
+        "aitherveil-os",
+    ]
+    assert hd.resolve_hearth_action("app.open", {"app": "veil-fleet"}, home=tmp_path) == [
+        str(tmp_path / ".local" / "bin" / "awnix-open-app"),
+        "http://100.64.0.2:3000/mission-control?tab=fleet",
+        "aitherveil-fleet",
+    ]
+    assert hd.resolve_hearth_action("app.open", {"app": "veil-model-forge"}, home=tmp_path) == [
+        str(tmp_path / ".local" / "bin" / "awnix-open-app"),
+        "http://100.64.0.2:3000/forge/models",
+        "aitherveil-model-forge",
+    ]
+    assert hd.resolve_hearth_action("app.open", {"app": "fairies-fabric"}, home=tmp_path) == [
+        str(tmp_path / ".local" / "bin" / "awnix-open-app"),
+        "http://100.64.0.2:3000/fairies?tab=fabric",
+        "fairies-fabric",
+    ]
+    assert hd.resolve_hearth_action("app.open", {"app": "veil-neuralnet"}, home=tmp_path) == [
+        str(tmp_path / ".local" / "bin" / "awnix-open-app"),
+        "http://100.64.0.2:3000/neuralnet",
+        "aitherveil-neuralnet",
+    ]
+    assert hd.resolve_hearth_action("app.open", {"app": "veil-registry"}, home=tmp_path) == [
+        str(tmp_path / ".local" / "bin" / "awnix-open-app"),
+        "http://100.64.0.2:3000/registry",
+        "aitherveil-registry",
+    ]
+    assert hd.resolve_hearth_action("app.open", {"app": "veil-flow"}, home=tmp_path) == [
+        str(tmp_path / ".local" / "bin" / "awnix-open-app"),
+        "http://100.64.0.2:3000/os?app=flow",
+        "aitherveil-flow",
+    ]
+
+
+
