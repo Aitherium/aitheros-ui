@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# awnix-aitherone — Launch Unified AitherOne Desktop Workspace & Local-First Office (:8224)
-# Ensures aither-one.service is awake, then opens a chromeless Wayland app window
-# via awnix-open-app (no raw chromium-browser or browser tabs).
+# awnix-aitherone — Launch Unified AitherOne Desktop Workspace & Local-First Doc Editor (:8224)
+# Ensures aither-one.service is awake, registers any local file path directly with
+# the server so an already-open AitherOne window opens it immediately, then focuses
+# or spawns the chromeless Wayland app window via awnix-open-app.
 set -euo pipefail
 
 ARG="${1:-}"
@@ -22,7 +23,15 @@ if [[ -z "${ARG}" ]]; then
 elif [[ "${ARG}" == \#* || "${ARG}" == \?* ]]; then
     TARGET="${BASE}/aitherone${ARG}"
 else
-    FILE_PATH="${ARG#file://}"
+    FILE_PATH="$(python3 -c 'import os, sys, urllib.parse
+raw = sys.argv[1]
+if raw.startswith("file://"):
+    raw = urllib.parse.unquote(urllib.parse.urlsplit(raw).path)
+print(os.path.abspath(os.path.expanduser(raw)))' "${ARG}")"
+    # Push to live server BEFORE focusing window so already-open AitherOne opens the doc immediately
+    PAYLOAD="$(python3 -c 'import json, sys; print(json.dumps({"path": sys.argv[1]}))' "${FILE_PATH}")"
+    curl -sf --max-time 3.0 -X POST -H "Content-Type: application/json" \
+        -d "${PAYLOAD}" "${BASE}/api/one/local/open" >/dev/null 2>&1 || true
     ENCODED="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1]))' "${FILE_PATH}")"
     TARGET="${BASE}/aitherone?open=${ENCODED}"
 fi

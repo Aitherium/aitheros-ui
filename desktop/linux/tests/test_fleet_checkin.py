@@ -109,7 +109,8 @@ def test_pull_converge_idempotent_and_selective_reload(tmp_path: Path, monkeypat
     )
     assert rc1 == 0
     assert rec1["status"] == "converged"
-    assert len(rec1["changed_files"]) == 10
+    assert len(rec1["changed_files"]) == 11
+    assert "mimeapps.list" in rec1["changed_files"]
     assert rec1["openaw_pack"]["version"] == "0.3.1"
     assert "daemon-reload" in rec1["reloaded_units"]
     assert "aither-one.service" in rec1["reloaded_units"]
