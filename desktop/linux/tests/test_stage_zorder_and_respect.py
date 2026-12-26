@@ -363,3 +363,61 @@ def test_win_zorder_auto_raise_preserves_open_portal(monkeypatch):
         "dispatch alterzorder top,address:0xart",
         "dispatch alterzorder top,address:0xpicker",
     ]
+
+
+def test_artcraft_first_class_os_integration(tmp_path: Path):
+    import json
+
+    launcher = LINUX_DIR / "awnix-artcraft"
+    desktop_file = LINUX_DIR / "artcraft.desktop"
+    assert launcher.is_file(), "awnix-artcraft launcher must exist"
+    assert desktop_file.is_file(), "artcraft.desktop must exist"
+    assert b"\r\n" not in launcher.read_bytes(), "awnix-artcraft must use LF"
+    assert b"\r\n" not in desktop_file.read_bytes(), "artcraft.desktop must use LF"
+
+    desk_txt = desktop_file.read_text(encoding="utf-8")
+    assert "Exec=awnix-artcraft" in desk_txt
+    assert "StartupWMClass=artcraft" in desk_txt
+
+    ac = _load("awnix_artcraft_launcher_mod", "awnix-artcraft")
+    cfg = ac.ensure_env_config(home=tmp_path, port=12345)
+    assert json.loads(cfg.read_text(encoding="utf-8")) == {
+        "version": "1",
+        "storyteller_host": "localhost",
+        "storyteller_port": 12345,
+    }
+
+    # Stale oversized Wayland geometry snapshot must be cleaned before launch
+    state_dir = tmp_path / "Artcraft" / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    (state_dir / "window_size.json").write_text(json.dumps({"width": 4800, "height": 2506}), encoding="utf-8")
+    (state_dir / "window_position.json").write_text(json.dumps({"x": 0, "y": 0}), encoding="utf-8")
+    removed = ac.sanitize_wayland_window_state(home=tmp_path)
+    assert "window_size.json" in removed and "window_position.json" in removed
+    assert not (state_dir / "window_size.json").exists()
+
+    # Palette Quick Controls + Rolodex Create Deck + schema migration from v31 -> v32
+    pal = _load("awnix_palette_artcraft_mod", "awnix-palette")
+    assert pal.ROLODEX_SCHEMA_VERSION >= 32
+    hits = {r["id"]: r for r in pal.headless_search("artcraft")}
+    assert "ctrl-artcraft" in hits and "awnix-artcraft" in hits["ctrl-artcraft"]["cmd"]
+    by_id = {it["id"]: it for it in pal.DEFAULT_AWNIX_ROLODEX}
+    assert "artcraft" in by_id and by_id["artcraft"]["deck"] == "Create"
+    migrated = {it["id"]: it for it in pal.migrate_rolodex_list([], version=31, customer_tenant=False)}
+    assert "artcraft" in migrated
+
+    # Radial menu Media slice includes ArtCraft
+    rad_src = (LINUX_DIR / "awnix-radial").read_text(encoding="utf-8")
+    assert '"id": "media-artcraft"' in rad_src and "awnix-artcraft" in rad_src
+
+    # Hearth Desktop native app launch map includes ArtCraft
+    hd_src = (LINUX_DIR / "awnix-hearth-desktop").read_text(encoding="utf-8")
+    assert '"artcraft": [str(lbin / "awnix-artcraft")]' in hd_src
+
+    # Fleet checkin deploys both bin/awnix-artcraft and desktop/artcraft.desktop
+    fc = _load("awnix_fleet_checkin_artcraft_mod", "awnix-fleet-checkin")
+    assert "awnix-artcraft" in fc.BIN_FILES
+    plan = fc._collect_artifact_plan(LINUX_DIR, home=tmp_path)
+    labels = {item[4] for item in plan}
+    assert "bin/awnix-artcraft" in labels
+    assert "desktop/artcraft.desktop" in labels
