@@ -212,7 +212,6 @@ PINCH_IGNORED_CLASSES = {
     "chrome-127.0.0.1__embed_taskbar-Default",
     "chrome-hlmfknhcfhjjngckfpacgleffckpmphe__sidepanel.html-Default",
     "chrome-app.aitherium.com__embed_taskbar-Default",
-    "chrome-app.aitherium.com__api_auth_local-handoff-Default",
     "awnix-radial",
     "awnix-draw-type",
     "awnix-stage",
@@ -1513,6 +1512,20 @@ def should_commit_swipe_down(
     return False
 
 
+def _restore_workspace_if_drifted(ws_before: int) -> bool:
+    """Snap back to ws_before if Hyprland's native 3F workspace_swipe drifted during a vertical 3F swipe."""
+    target_ws = int(ws_before or 0)
+    if target_ws <= 0:
+        return False
+    aw = _hypr_json(["activeworkspace"]) or {}
+    cur_ws = int(aw.get("id") or 0) if isinstance(aw, dict) else 0
+    if cur_ws > 0 and cur_ws != target_ws:
+        hypr_dispatch("workspace", str(target_ws))
+        print(f"[gesture] vertical_3f_snapback ws={cur_ws}->{target_ws}", flush=True)
+        return True
+    return False
+
+
 class SwipeDownMinimizer:
     """Force-directed animated 3-finger downward drag-to-minimize controller.
 
@@ -1544,11 +1557,13 @@ class SwipeDownMinimizer:
         self.last_vy = 0.0
         self.last_apply = 0.0
         self.commit_dist = SWIPE_DOWN_COMMIT_DIST
+        self.ws_before = 0
 
-    def begin(self) -> None:
+    def begin(self, *, ws_before: int = 0) -> None:
         with self._lock:
             self.reset()
             self.tracking = True
+            self.ws_before = int(ws_before or 0)
             cfg = load_config()
             self.commit_dist = float(cfg.get("swipe_3f_down_commit_dist", SWIPE_DOWN_COMMIT_DIST))
 
@@ -1837,9 +1852,11 @@ class SwipeDownMinimizer:
             work = self.work
             cur_alpha = self.cur_alpha
             was_floating = self.was_floating
+            ws_before = self.ws_before
             self.reset()
 
         _CLOSE_CONFIRM_GATE.disarm("other-gesture")
+        _restore_workspace_if_drifted(ws_before)
         if fs_only:
             if commit:
                 hypr_dispatch("exec", f"{_bin('awnix-layout-mode')} exit-fullscreen")
@@ -3756,6 +3773,7 @@ def trigger_swipe(
             if _scrubber_is_visible():
                 _scrubber_ipc({"cmd": "commit"})
                 return
+            _restore_workspace_if_drifted(ws_before)
             # 1) Hovering bottom MMO Hotbar + 3F Up -> summon hovered slot
             cx, cy = _cursor_pos()
             if _is_cursor_on_bottom_hotbar(cy):
@@ -3854,7 +3872,9 @@ def trigger_swipe(
             # Force-directed guard: never minimize/unfullscreen on a tiny accidental 3F brush
             down_commit = float(cfg.get("swipe_3f_down_commit_dist", SWIPE_DOWN_COMMIT_DIST))
             if dist < down_commit:
+                _restore_workspace_if_drifted(ws_before)
                 return
+            _restore_workspace_if_drifted(ws_before)
             # 3) ALWAYS exit fullscreen FIRST if any window on the active workspace has fullscreen or fullscreenClient > 0!
             if _has_workspace_fullscreen():
                 hypr_dispatch("exec", f"{_bin('awnix-layout-mode')} exit-fullscreen")
@@ -4592,7 +4612,7 @@ def main() -> int:
                 else:
                     swipe_closer.reset()
                     if not _is_mt_pinch_suppressed() and not dwell_b:
-                        swipe_minimizer.begin()
+                        swipe_minimizer.begin(ws_before=swipe_ws_begin)
                     else:
                         swipe_minimizer.reset()
             else:
