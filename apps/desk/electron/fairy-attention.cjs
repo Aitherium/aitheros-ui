@@ -875,12 +875,87 @@ function inferSecretName(card) {
   return "";
 }
 
-/** What the whisper shows: the card's own options (max 3), never invented ones. */
-function stripInlineMarkdown(text) {
-  return String(text || "")
-    .replace(/`([^`\n]+)`/g, "$1")
+function sourceName(card) {
+  if (!card || typeof card !== "object") return "";
+  if (typeof card.source === "string" && card.source.trim()) return card.source.trim();
+  if (card.source && typeof card.source === "object" && typeof card.source.agent === "string" && card.source.agent.trim()) {
+    return card.source.agent.trim();
+  }
+  if (typeof card.agent === "string" && card.agent.trim()) return card.agent.trim();
+  return "";
+}
+
+function sourceHost(card) {
+  if (!card || typeof card !== "object") return "";
+  if (typeof card.host === "string" && card.host.trim()) return card.host.trim();
+  if (typeof card.hostname === "string" && card.hostname.trim()) return card.hostname.trim();
+  if (card.source && typeof card.source === "object" && typeof card.source.host === "string" && card.source.host.trim()) {
+    return card.source.host.trim();
+  }
+  return "";
+}
+
+/**
+ * Strip raw HTML, inline base64 data URIs, leaked email CSS blocks, and inline
+ * markdown so decision cards never dump `<IMG src="data:image/png;base64,...` or
+ * Trustifi stylesheet rules onto the owner's screen.
+ */
+function sanitizeCardText(raw) {
+  let s = String(raw == null ? "" : raw);
+  if (!s) return "";
+  // Drop full <style> / <script> blocks first.
+  s = s.replace(/<(style|script)\b[^>]*>[\s\S]*?<\/\1>/gi, " ");
+  // Replace inline base64 image tags (complete or truncated mid-stream) with a readable marker.
+  // Stop at newline so an unclosed clipped `<IMG ...` never swallows subsequent lines like `Diagnosis:`.
+  s = s.replace(/<img\b[^>\n]*src\s*=\s*["']?data:image\/[^"'\s>\n]*[^>\n]*>?/gi, "[embedded image]");
+  s = s.replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=….-]*/gi, "[embedded image]");
+  // Strip remaining HTML tags (including truncated trailing tags on a single line).
+  s = s.replace(/<\/?[a-zA-Z][a-zA-Z0-9:_-]*(?:\s+[^>\n]*)?>/g, " ");
+  s = s.replace(/<[a-zA-Z][a-zA-Z0-9:_-]*\s+[^>\n]{10,}(?=\n|$)/g, " ");
+  // Decode common HTML entities.
+  s = s.replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&#x27;/gi, "'")
+    .replace(/&#x2F;/gi, "/");
+  // Strip leaked email CSS rules (e.g. `a.trustifiDeviceButton:visited { ... }` or truncated trailing `{ ...`).
+  s = s.replace(/(?:^|[\s;])(?:[a-z0-9_-]*[.#][a-z0-9_.:-]+(?:\s*,\s*[a-z0-9_.#:-]+)*)\s*\{[^}]{0,1200}(?:\}|$)/gi, " ");
+  // Collapse adjacent duplicate `[embedded image]` markers and normalize spacing per line.
+  s = s.replace(/(?:\[embedded image\]\s*){2,}/g, "[embedded image] ");
+  s = s.replace(/`([^`\n]+)`/g, "$1")
     .replace(/\*\*([^*\n]+)\*\*/g, "$1")
     .replace(/__([^_\n]+)__/g, "$1");
+  s = s.replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => line.replace(/[ \t]{2,}/g, " ").trim())
+    .filter((line, idx, arr) => line || (idx > 0 && idx < arr.length - 1 && arr[idx - 1]))
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return s;
+}
+
+/** What the whisper shows: the card's own options (max 3), never invented ones. */
+function stripInlineMarkdown(text) {
+  return sanitizeCardText(text);
+}
+
+/**
+ * Clean a card summary for the compact card face: drop lines that merely repeat
+ * the title (e.g. `Subject: <title>`) so diagnosis/evidence stay above the fold.
+ */
+function faceSummary(raw, title) {
+  const clean = sanitizeCardText(raw);
+  if (!clean) return "";
+  const titleLow = String(title || "").toLowerCase();
+  const lines = clean.split("\n").filter((line) => {
+    const m = /^subject:\s*(.+)$/i.exec(line.trim());
+    if (m && m[1] && titleLow.includes(m[1].trim().toLowerCase())) return false;
+    return true;
+  });
+  return lines.join("\n").trim() || clean;
 }
 
 function whisperView(decision, nowMs = Date.now()) {
@@ -890,16 +965,19 @@ function whisperView(decision, nowMs = Date.now()) {
   const suggested = suggestedOption(card);
   const options = kind === "credential" ? [] : (Array.isArray(card.options) ? card.options : [])
     .slice(0, 4)
-    .map((o) => ({
-      key: String(o.key),
-      label: String(o.label || o.key).slice(0, 120),
-      // A consequence that only repeats its label ("Leave them" / "tell the agent: Leave them") says nothing.
-      consequence: (sameText(o.consequence, o.label || o.key)
-        || (plainWords(o.consequence) && plainWords(o.consequence) === plainWords(o.label || o.key)))
-        ? "" : String(o.consequence || "").slice(0, 160),
-      // Highlighted = what suggestedOption names: never a hold default on stopped work.
-      recommended: Boolean(o.recommended) || Boolean(suggested && !suggested.inSession && lower(suggested.label) === lower(o.label || o.key)),
-    }));
+    .map((o) => {
+      const cleanCons = sanitizeCardText(o.consequence || "");
+      return {
+        key: String(o.key),
+        label: clip(String(o.label || o.key), 120),
+        // A consequence that only repeats its label ("Leave them" / "tell the agent: Leave them") says nothing.
+        consequence: (sameText(cleanCons, o.label || o.key)
+          || (plainWords(cleanCons) && plainWords(cleanCons) === plainWords(o.label || o.key)))
+          ? "" : clip(cleanCons, 280),
+        // Highlighted = what suggestedOption names: never a hold default on stopped work.
+        recommended: Boolean(o.recommended) || Boolean(suggested && !suggested.inSession && lower(suggested.label) === lower(o.label || o.key)),
+      };
+    });
   const title = String(card.title || "A decision").replace(/^Claude Code needs you:\s*/i, "");
   const choices = kind === "credential" ? [] : sessionChoices(card);
   // Only an explicit click opens an old card; it says so, and how old, in the header.
@@ -919,33 +997,33 @@ function whisperView(decision, nowMs = Date.now()) {
     fairy: fairySummary(card),
     // Owner 2026-11-08: "I need this to give me more info". The whisper carries
     // what the card actually says -- its summary, its facts -- not just a title.
-    summary: kind === "credential" ? "" : clip(stripInlineMarkdown(card.summary || card.detail || ""), 420),
+    summary: kind === "credential" ? "" : clip(faceSummary(card.summary || card.detail || "", title), 560),
     // The question's own answers when the card can only open the session: shown in
     // the whisper's face (not behind "more"), and not repeated as facts.
-    sessionChoices: choices.map((c) => ({ ...c, label: c.label.slice(0, 120), consequence: clip(c.consequence, 160) })),
+    sessionChoices: choices.map((c) => ({ ...c, label: clip(c.label, 120), consequence: clip(sanitizeCardText(c.consequence), 220) })),
     facts: kind === "credential" ? [] : (Array.isArray(card.facts) ? card.facts : [])
       .filter((f) => typeof f === "string" && f.trim())
       .filter((f) => !(choices.length && CHOICE_FACT_RE.test(f.trim())))
       .slice(0, 4)
-      .map((f) => clip(stripInlineMarkdown(f.trim()), 220)),
+      .map((f) => clip(sanitizeCardText(f.trim()), 240)),
     // Full card details for inline "Show details" expansion directly inside the
     // whisper card (so clicking Show details never forces a web window / login).
     details: kind === "credential" ? null : {
-      summary: clip(stripInlineMarkdown(card.detail || card.summary || ""), 4000),
+      summary: clip(sanitizeCardText(card.detail || card.summary || ""), 4000),
       facts: (Array.isArray(card.facts) ? card.facts : [])
         .filter((f) => typeof f === "string" && f.trim())
         .slice(0, 24)
-        .map((f) => clip(stripInlineMarkdown(f.trim()), 600)),
+        .map((f) => clip(sanitizeCardText(f.trim()), 600)),
       options: (Array.isArray(card.options) ? card.options : [])
         .slice(0, 12)
         .map((o) => ({
           key: String(o.key),
-          label: String(o.label || o.key).slice(0, 140),
-          consequence: String(o.consequence || "").slice(0, 240),
+          label: clip(String(o.label || o.key), 140),
+          consequence: clip(sanitizeCardText(o.consequence || ""), 360),
           recommended: Boolean(o.recommended),
         })),
-      source: String(card.source || card.agent || "").slice(0, 80),
-      host: String(card.host || "").slice(0, 80),
+      source: sourceName(card).slice(0, 80),
+      host: sourceHost(card).slice(0, 80),
       kind: String(card.kind || "").slice(0, 40),
       createdAt: card.createdAt || card.created_at || "",
     },
@@ -966,8 +1044,13 @@ function whisperView(decision, nowMs = Date.now()) {
 }
 
 function clip(s, n) {
-  const t = s.replace(/[ \t]+\n/g, "\n").trim();
-  return t.length > n ? `${t.slice(0, n - 1)}…` : t;
+  const t = String(s == null ? "" : s).replace(/[ \t]+\n/g, "\n").trim();
+  if (t.length <= n) return t;
+  const hard = t.slice(0, Math.max(1, n - 1));
+  const minCut = Math.floor((n - 1) * 0.72);
+  const cut = Math.max(hard.lastIndexOf(" "), hard.lastIndexOf("\n"));
+  const body = cut >= minCut ? hard.slice(0, cut).trimEnd() : hard.trimEnd();
+  return `${body.replace(/[,;:\s]+$/, "")}…`;
 }
 
 /** The render tree the whisper may draw, or null (credential, stale, invalid). */
@@ -1087,8 +1170,8 @@ function buildCardWorkPrompt(card, directive) {
   const facts = Array.isArray(c.facts)
     ? c.facts.filter((f) => typeof f === "string" && f.trim()).slice(0, 6).map((f) => `- ${clipText(f, 240)}`)
     : [];
-  const source = clipText(c.source || c.agent || "", 80);
-  const host = clipText(c.host || c.hostname || "", 80);
+  const source = clipText(sourceName(c), 80);
+  const host = clipText(sourceHost(c), 80);
   const dir = clipText(directive || "Go fix this end-to-end.", 400);
 
   const lines = [
@@ -1157,6 +1240,7 @@ module.exports = {
   flutterOffset,
   cardLinks,
   inferSecretName,
+  sanitizeCardText,
   whisperView,
   chimePattern,
   chatContext,

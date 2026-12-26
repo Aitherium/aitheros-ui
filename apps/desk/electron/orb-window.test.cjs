@@ -3395,4 +3395,22 @@ test("Decision Card Show details expands full card inline without popping a web 
   const pinned = await orbWindow.nudgeAct("pin");
   assert.equal(pinned.ok, true);
   assert.equal(openedCount, 0, "pinning for inline details must not open a web window");
+
+  // Expanding details hides the compact #n-context box (no duplicate scrollbox / duplicate facts).
+  assert.match(html, /#nudge\.details-open\s+#n-context\s*\{\s*display:\s*none;\s*\}/, "details-open hides #n-context to prevent duplicate scrollboxes");
+  assert.match(nudge, /api\.nudgeAct\("next"\)/, "whisper header supports stepping to next card");
+  assert.match(nudge, /api\.nudgeAct\("prev"\)/, "whisper header supports stepping to previous card");
+
+  // Stepping next/prev cycles through attentionCards directly in the whisper card.
+  orbWindow.setAttentionCards([
+    { id: "d-step1", title: "First card", options: [{ key: "ok", label: "OK" }], createdAt: Date.now() },
+    { id: "d-step2", title: "Second card", options: [{ key: "ok", label: "OK" }], createdAt: Date.now() },
+  ]);
+  assert.equal(orbWindow.peekCard("d-step1", { explicit: true }).ok, true);
+  const nxt = await orbWindow.nudgeAct("next");
+  assert.equal(nxt.ok, true);
+  assert.equal(nxt.id, "d-step2");
+  const prv = await orbWindow.nudgeAct("prev");
+  assert.equal(prv.ok, true);
+  assert.equal(prv.id, "d-step1");
 });

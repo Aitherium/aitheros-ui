@@ -5636,6 +5636,14 @@ async function nudgeAct(action, key) {
     n.explicit = true;
     return { ok: true };
   }
+  if (what === "next" || what === "prev") {
+    if (attentionCards.length <= 1) return { ok: false, reason: "only one card waiting" };
+    const idx = attentionCards.findIndex((c) => c && c.id === card.id);
+    const step = what === "next" ? 1 : -1;
+    const nextIdx = idx < 0 ? 0 : (idx + step + attentionCards.length) % attentionCards.length;
+    const target = attentionCards[nextIdx];
+    return target ? peekCard(target.id, { explicit: true }) : { ok: false, reason: "no target card" };
+  }
   if (what === "open" || what === "more") {
     // "more" is the QUEUE, not "open some card": the Inbox opened on whatever it
     // last showed, which is how a card a session was blocked on stayed unfound
