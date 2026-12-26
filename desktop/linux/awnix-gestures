@@ -3169,6 +3169,135 @@ def _rects_overlap_win(a: dict[str, Any], b: dict[str, Any]) -> bool:
     return not (int(ax) + int(aw) <= int(bx) or int(bx) + int(bw) <= int(ax) or int(ay) + int(ah) <= int(by) or int(by) + int(bh) <= int(ay))
 
 
+def fallback_auto_raise_window(addr: str, *, sleep_fn: Any = time.sleep) -> dict[str, Any]:
+    """Ensure clicked windows NEVER stay buried behind floating windows when `awnix-stage.service` is stopped.
+
+    Yields immediately when `STAGE_SOCK` exists so `awnix-stage` remains the single source of truth
+    whenever Stage Manager / AitherOS / Zen daemon is running. In Hearth Command Mode (where
+    `awnix-stage.service` is stopped by default), focusing a floating window raises it to top and
+    focusing a tiled window covered by an overlapping floating window floats it in place at its exact
+    geometry and raises it above the overlapping window (preserving any open portal/modal dialogs on top).
+    """
+    clean = str(addr or "").strip()
+    if not clean:
+        return {"ok": False, "skipped": "empty_addr"}
+    if STAGE_SOCK.exists():
+        return {"ok": False, "skipped": "stage_daemon_active"}
+
+    aw = _hypr_json(["activeworkspace"]) or {}
+    ws_id = int(aw.get("id") or 1)
+    clients = _hypr_json(["clients"]) or []
+    if not isinstance(clients, list):
+        return {"ok": False, "skipped": "no_clients"}
+
+    portals = [
+        c for c in clients
+        if isinstance(c, dict)
+        and c.get("mapped", True)
+        and int((c.get("workspace") or {}).get("id") or 0) == ws_id
+        and _is_portal_window(c)
+        and c.get("address")
+    ]
+    portal_match = next((c for c in portals if str(c.get("address") or "") == clean), None)
+    if portal_match is not None:
+        _hypr_batch([f"dispatch alterzorder top,address:{clean}"])
+        return {"ok": True, "action": "raise_portal", "address": clean}
+
+    wins = [c for c in clients if _is_cycleable_user_window(c, ws_id)]
+    target = next((c for c in wins if str(c.get("address") or "") == clean), None)
+    if target is None:
+        return {"ok": False, "skipped": "not_manageable"}
+
+    _promote_in_layer_stack(ws_id, clean)
+    portal_cmds = [f"dispatch alterzorder top,address:{p['address']}" for p in portals if str(p.get("address") or "") != clean]
+
+    if target.get("floating"):
+        _touch_layout_self()
+        _hypr_batch([f"dispatch alterzorder top,address:{clean}"] + portal_cmds)
+        return {"ok": True, "action": "raise_float", "address": clean}
+
+    overlapping_floats = [
+        c for c in wins
+        if str(c.get("address") or "") != clean
+        and c.get("floating")
+        and _rects_overlap_win(target, c)
+    ]
+    if overlapping_floats:
+        ax, ay = target.get("at") or [20, 44]
+        aw_w, aw_h = target.get("size") or [1200, 800]
+        _touch_layout_self()
+        _hypr_batch([f"dispatch setfloating address:{clean}"])
+        sleep_fn(0.022)
+        _hypr_batch(
+            [
+                f"dispatch resizewindowpixel exact {int(aw_w)} {int(aw_h)},address:{clean}",
+                f"dispatch movewindowpixel exact {int(ax)} {int(ay)},address:{clean}",
+                f"dispatch alterzorder top,address:{clean}",
+            ]
+            + portal_cmds
+        )
+        return {"ok": True, "action": "float_and_raise_tiled", "address": clean}
+
+    if portal_cmds:
+        _hypr_batch(portal_cmds)
+    return {"ok": True, "action": "noop_unobstructed", "address": clean}
+
+
+def _fallback_zorder_socket2_watcher() -> None:
+    """Zero-polling Hyprland socket2 click-to-raise fallback active ONLY while `awnix-stage.sock` is absent."""
+    last_addr = ""
+    last_ts = 0.0
+    while True:
+        sig = _hypr_signature()
+        if not sig:
+            time.sleep(1.5)
+            continue
+        sock_p = RT_DIR / "hypr" / sig / ".socket2.sock"
+        if not sock_p.exists():
+            time.sleep(1.5)
+            continue
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.connect(str(sock_p))
+            buf = ""
+            while True:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk.decode("utf-8", errors="ignore")
+                while "\n" in buf:
+                    line, buf = buf.split("\n", 1)
+                    if not line.startswith("activewindowv2>>"):
+                        continue
+                    if STAGE_SOCK.exists():
+                        continue
+                    raw = line.split(">>", 1)[1].strip()
+                    if not raw or raw in ("0", ","):
+                        continue
+                    addr = raw if raw.startswith("0x") else f"0x{raw}"
+                    now = time.monotonic()
+                    if addr == last_addr and (now - last_ts) < 0.18:
+                        continue
+                    last_addr = addr
+                    last_ts = now
+                    try:
+                        if LAYOUT_SELF_STAMP.exists() and (time.time() - float(LAYOUT_SELF_STAMP.read_text().strip() or 0)) < 0.18:
+                            continue
+                    except Exception:
+                        pass
+                    try:
+                        fallback_auto_raise_window(addr)
+                    except Exception:
+                        pass
+        except OSError:
+            time.sleep(1.5)
+        finally:
+            try:
+                s.close()
+            except OSError:
+                pass
+
+
 def cycle_window_layer(direction: int = 1, *, now: float | None = None) -> dict[str, Any]:
     """Cycle windows forward (+1: pull back layer to front) or backward (-1: push top layer behind).
 
@@ -4384,6 +4513,7 @@ def main() -> int:
 
     threading.Thread(target=_action_worker, daemon=True).start()
     threading.Thread(target=_super_touchpad_watcher, args=(dev,), daemon=True).start()
+    threading.Thread(target=_fallback_zorder_socket2_watcher, daemon=True).start()
 
     proc = subprocess.Popen(
         ["stdbuf", "-oL", "libinput", "debug-events", "--device", dev],
