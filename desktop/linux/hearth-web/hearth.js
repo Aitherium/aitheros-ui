@@ -322,6 +322,10 @@
 
   function effectiveScene() {
     if (state.scene === "mesh") return "mesh";
+    // Tier 4 FAIRIES is the sovereign HPC supercomputer cluster cockpit: always
+    // present the Compute Rack + 4-Layer Kernel Planes + Reactor HUD rather than
+    // HomeOS seed cards (preserving the user's HomeOS cards untouched for other tiers).
+    if (String(state.activeTheme || "").toLowerCase() === "fairies") return "seed";
     if (state.cards.length > 0) return "cards";
     return "seed";
   }
@@ -382,6 +386,12 @@
     if (nextSig !== anim.themeSig) {
       anim.themeSig = nextSig;
       rebuildDotCache();
+      if (dom.body && dom.cardsStage) {
+        renderScene([]);
+      }
+      if (rawStage === "fairies") {
+        fetchFairiesClusterTelemetry(true);
+      }
       requestAnimationFrame(() => layoutCardsInStage());
     }
   }
