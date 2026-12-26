@@ -7551,16 +7551,27 @@ def main(argv: List[str]) -> int:
     p_lo.add_argument("layout", choices=["command", "desktop", "zen", "minimal"])
     sub.add_parser("toggle-layout")
     p_ui = sub.add_parser("set-ui")
-    p_ui.add_argument("shell", choices=["aitheros", "hearth", "family", "seed", "aither-hearth", "uprizeos", "uprize", "classic", "new", "activity"])
-    p_ui.add_argument("--open", action="store_true", help="Open the target shell's LayerShell desktop surface (default for hearth/uprizeos)")
+    p_ui.add_argument(
+        "shell",
+        choices=[
+            "aitheros", "hearth", "home", "homeos", "family", "seed", "aither-hearth",
+            "uprizeos", "uprize", "spatial", "classic", "new", "activity",
+            "fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc",
+        ],
+    )
+    p_ui.add_argument("--open", action="store_true", help="Open the target shell's LayerShell desktop surface (default for hearth/uprizeos/fairies)")
     p_ui.add_argument("--no-open", action="store_true", help="Switch the OS theme/shell without opening the shell desktop surface")
     p_st = sub.add_parser("stage")
     p_st.add_argument(
         "target",
         nargs="?",
         default="status",
-        choices=["hearth", "home", "seed", "aitheros", "pro", "uprizeos", "spatial", "zen", "next", "prev", "status"],
-        help="Switch or inspect the unified Home (Hearth) <-> Pro (AitherOS) <-> Spatial (UprizeOS) progression",
+        choices=[
+            "hearth", "home", "homeos", "seed", "aitheros", "pro", "uprizeos", "spatial",
+            "fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc",
+            "zen", "next", "prev", "status",
+        ],
+        help="Switch or inspect the unified Home (Hearth) <-> Pro (AitherOS) <-> Spatial (UprizeOS) <-> HPC (FAIRIES) progression",
     )
     p_st.add_argument("--no-open", action="store_true", help="Switch stage config/theme without restarting surface")
     p_tui = sub.add_parser("toggle-ui")
@@ -7654,7 +7665,7 @@ def main(argv: List[str]) -> int:
         if args.cmd == "set-ui":
             target_ui = args.shell
         else:
-            order = ("aitheros", "hearth", "uprizeos")
+            order = ("aitheros", "hearth", "uprizeos", "fairies")
             target_ui = order[(order.index(cur_ui) + 1) % len(order)] if cur_ui in order else "hearth"
         open_surf = not bool(getattr(args, "no_open", False))
         out = apply_ui_shell(target_ui, open_surface=open_surf, live=True)
