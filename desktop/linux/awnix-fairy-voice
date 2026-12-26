@@ -7047,6 +7047,7 @@ def _listen_one_utterance(max_wait_s: float = 10.0, active_convo: bool = False) 
         speaking = False
         hot_streak = 0
         silent_frames = 0
+        floor = 300.0
         thresh = 520.0
         while (time.monotonic() - t0) < max_wait_s:
             if _is_mic_muted() or _SPEAKING_EV.is_set() or time.monotonic() < _LAST_SPOKE_MONO:
@@ -7059,8 +7060,8 @@ def _listen_one_utterance(max_wait_s: float = 10.0, active_convo: bool = False) 
                 calib.append(rms)
                 pre_buf.append(chunk)
                 if len(calib) == 15:
-                    floor = sorted(calib)[len(calib) // 2]
-                    thresh = max(460.0, min(2600.0, floor * 2.8 + 180.0))
+                    floor = sorted(calib)[max(0, len(calib) // 5)]
+                    thresh = max(320.0, min(1150.0, floor * 1.65 + 110.0))
                 continue
             if not speaking:
                 pre_buf.append(chunk)
@@ -7076,19 +7077,19 @@ def _listen_one_utterance(max_wait_s: float = 10.0, active_convo: bool = False) 
                     hot_streak = 0
             else:
                 speech_frames.append(chunk)
-                if rms < thresh * 0.72:
+                if rms < thresh * 0.78:
                     silent_frames += 1
                 else:
                     silent_frames = 0
-                if silent_frames >= 42 or len(speech_frames) >= 350:
+                if silent_frames >= 28 or len(speech_frames) >= 350:
                     break
-        if speaking and len(speech_frames) >= 18:
+        if speaking and len(speech_frames) >= 16:
             import math as _m, struct as _st
             raw_pcm = b"".join(speech_frames)
             vals = _st.unpack(f"<{len(raw_pcm)//2}h", raw_pcm[:len(raw_pcm) - (len(raw_pcm) % 2)])
             rms_lin = _m.sqrt(sum(v * v for v in vals) / max(1, len(vals))) / 32768.0
             rms_db = round(20.0 * _m.log10(max(rms_lin, 1e-6)), 2)
-            floor_lin = max(1e-5, (thresh / 2.2) / 32768.0)
+            floor_lin = max(1e-5, floor / 32768.0)
             floor_db = round(20.0 * _m.log10(floor_lin), 2)
             snr_db, est_d = _hearth_estimate_distance(rms_db, floor_db, _ROOM_EAR._mic_gain_offset_db)
             arrival_ms = round(time.time() * 1000.0, 2)
