@@ -3174,10 +3174,19 @@ class UprizeLocalWebServer:
                     )
                     return
 
-                # Serve static files from web_dir
-                if outer.web_dir is None or not outer.web_dir.is_dir():
-                    self._send_text("UprizeOS local static bundle not installed", code=404)
-                    return
+                # Serve static files from web_dir (or calm-obsidian fallback HTML on root/index)
+                def _send_fallback_html() -> None:
+                    fb_html = build_local_fallback_html(
+                        "UprizeOS Spatial Desktop",
+                        "open",
+                        "UprizeOS Spatial Desktop",
+                        "#6ea8fe",
+                        "uprize",
+                    )
+                    if 'id="btn-win-close"' not in fb_html or 'id="awnix-modal"' not in fb_html or "__awnixWinControlsInit" not in fb_html:
+                        fb_html = _inject_win_controls(fb_html)
+                    self._send_text(fb_html, "text/html; charset=utf-8", code=200)
+
                 rel = urllib.parse.unquote(path_clean.lstrip("/"))
                 for prefix in ("uprizeos/", "uprize/"):
                     if rel.startswith(prefix):
@@ -3185,6 +3194,12 @@ class UprizeLocalWebServer:
                         break
                 if rel in ("uprizeos", "uprize"):
                     rel = ""
+                if outer.web_dir is None or not outer.web_dir.is_dir():
+                    if rel in ("", "index.html") or not Path(rel).suffix:
+                        _send_fallback_html()
+                    else:
+                        self._send_text("UprizeOS local static bundle not installed", code=404)
+                    return
                 candidate = (outer.web_dir / rel).resolve()
                 try:
                     candidate.relative_to(outer.web_dir)
@@ -3203,6 +3218,12 @@ class UprizeLocalWebServer:
                     else:
                         self._send_text("Not Found", code=404)
                         return
+                if not candidate.is_file():
+                    if candidate.name == "index.html" or not Path(rel).suffix:
+                        _send_fallback_html()
+                    else:
+                        self._send_text("Not Found", code=404)
+                    return
                 ctype, _ = mimetypes.guess_type(str(candidate))
                 if candidate.suffix == ".js":
                     ctype = "application/javascript; charset=utf-8"
@@ -3210,7 +3231,13 @@ class UprizeLocalWebServer:
                     ctype = "text/css; charset=utf-8"
                 elif candidate.suffix == ".html":
                     ctype = "text/html; charset=utf-8"
-                raw = candidate.read_bytes()
+                if candidate.suffix == ".html":
+                    html_text = candidate.read_text(encoding="utf-8", errors="replace")
+                    if 'id="btn-win-close"' not in html_text or 'id="awnix-modal"' not in html_text or "__awnixWinControlsInit" not in html_text:
+                        html_text = _inject_win_controls(html_text)
+                    raw = html_text.encode("utf-8")
+                else:
+                    raw = candidate.read_bytes()
                 try:
                     self.send_response(200)
                     self.send_header("Content-Type", ctype or "application/octet-stream")
@@ -3249,7 +3276,7 @@ class UprizeLocalWebServer:
                 origin = (self.headers.get("Origin") or "").strip()
                 sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
                 cors = origin if (origin and is_trusted_bridge_origin(origin)) else ""
-                if post_path in WIN_CONTROLS_PATHS:
+                if post_path.startswith("/api/win/"):
                     if sec_fetch == "cross-site" or (origin and not is_trusted_bridge_origin(origin)):
                         self._send_json({"ok": False, "error": "Forbidden origin"}, code=403, cors_origin="")
                         return
