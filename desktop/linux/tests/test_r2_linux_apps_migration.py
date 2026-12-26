@@ -677,9 +677,11 @@ def test_r2_http_broken_pipe_head_and_post_validation(tmp_path: Path, monkeypatc
         ):
             code, _ = _raw_wire_http(xr_port, raw_req)
             assert code == 400, f"awnix-xr expected 400 for {raw_req!r}, got {code}"
-        # Empty POST to /api/win/close still routes cleanly (not 400)
+        # Empty POST to /api/win/close still routes cleanly (not 400); invalid /api/win/* returns 400
         code, _ = _raw_wire_http(xr_port, b"POST /api/win/close HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n")
         assert code in (200, 404, 503)
+        code_inv, _ = _raw_wire_http(xr_port, b"POST /api/win/invalid HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}")
+        assert code_inv == 400, f"awnix-xr expected 400 on /api/win/invalid, got {code_inv}"
         _assert_oversized_no_body_fast_reject(xr_port, "/api/xr/gesture")
         _assert_win_csrf_guard(xr_port, "/api/win/close")
         _assert_win_csrf_guard(xr_port, "/api/xr/gesture", valid_codes=(200, 400))
@@ -720,6 +722,8 @@ def test_r2_http_broken_pipe_head_and_post_validation(tmp_path: Path, monkeypatc
             assert code == 400, f"awnix-a2ui-host expected 400 for {raw_req!r}, got {code}"
         code, _ = _raw_wire_http(a2_port, b"POST /api/win/close HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n")
         assert code in (200, 404, 503)
+        code_inv, _ = _raw_wire_http(a2_port, b"POST /api/win/invalid HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}")
+        assert code_inv == 400, f"awnix-a2ui-host expected 400 on /api/win/invalid, got {code_inv}"
         _assert_oversized_no_body_fast_reject(a2_port, "/spawn")
         _assert_win_csrf_guard(a2_port, "/api/win/close")
     finally:
@@ -776,6 +780,8 @@ def test_r2_http_broken_pipe_head_and_post_validation(tmp_path: Path, monkeypatc
             assert code == 400, f"awnix-hearth-desktop expected 400 for {raw_req!r}, got {code}"
         _assert_oversized_no_body_fast_reject(hd_port, "/api/scene")
         _assert_win_csrf_guard(hd_port, "/api/win/close")
+        code_inv, _ = _raw_wire_http(hd_port, b"POST /api/win/invalid HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}")
+        assert code_inv == 400, f"awnix-hearth-desktop expected 400 on /api/win/invalid, got {code_inv}"
     finally:
         hd_srv.stop()
 

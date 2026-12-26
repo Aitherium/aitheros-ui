@@ -1491,7 +1491,7 @@ def create_http_server(
                 closed = manager.close_window(wid)
                 self._send_json(200 if closed else 404, {"ok": closed, "id": wid})
                 return
-            if path in WIN_CONTROLS_PATHS:
+            if path == "/api/win" or path.startswith("/api/win/"):
                 code, res = _win_handle(path)
                 self._send_json(code, res)
                 return
