@@ -1198,3 +1198,62 @@ def test_uprize_local_server_strips_uprizeos_basepath_for_next_chunks_and_api(tm
     finally:
         srv.stop()
 
+
+def test_uprize_local_server_fallback_html_and_win_invalid_route(tmp_path: Path):
+    """GET / serves calm-obsidian fallback HTML when web_dir is None and /api/win/<bad> returns 400."""
+    import urllib.error
+    import urllib.request
+
+    ud = _load("uprize_desktop_fallback_and_win_test", "awnix-uprize-desktop")
+    srv = ud.UprizeLocalWebServer(web_dir=None, port=0)
+    base = srv.start()
+    try:
+        with urllib.request.urlopen(base, timeout=3.0) as r:
+            assert r.status == 200
+            assert "text/html" in (r.headers.get("Content-Type") or "")
+            html = r.read().decode("utf-8")
+        low = html.lower()
+        assert "#111214" in low
+        assert "#16181c" in low
+        assert "#6ea8fe" in low
+        assert "win-controls" in html
+        assert "btn-win-close" in html
+        assert "awnix-modal" in html
+        assert "showConfirmModal" in html or "showInputModal" in html
+
+        with pytest.raises(urllib.error.HTTPError) as exc_404:
+            urllib.request.urlopen(f"{base}missing-asset.js", timeout=3.0)
+        assert exc_404.value.code == 404
+
+        req_bad = urllib.request.Request(
+            f"{base}api/win/invalid",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_400:
+            urllib.request.urlopen(req_bad, timeout=3.0)
+        assert exc_400.value.code == 400
+        body_400 = json.loads(exc_400.value.read().decode("utf-8"))
+        assert body_400.get("ok") is False
+        assert "unsupported window control path" in str(body_400.get("error") or "").lower()
+    finally:
+        srv.stop()
+
+    # Static web_dir HTML also injects win-controls when absent
+    web_dir = tmp_path / "uprizeos-web"
+    web_dir.mkdir(parents=True)
+    (web_dir / "index.html").write_text("<html><head></head><body><h1>Uprize</h1></body></html>", encoding="utf-8")
+    srv2 = ud.UprizeLocalWebServer(web_dir=web_dir, port=0)
+    base2 = srv2.start()
+    try:
+        with urllib.request.urlopen(base2, timeout=3.0) as r2:
+            assert r2.status == 200
+            html2 = r2.read().decode("utf-8")
+        assert "Uprize" in html2
+        assert "win-controls" in html2
+        assert "btn-win-close" in html2
+        assert "awnix-modal" in html2
+    finally:
+        srv2.stop()
+
