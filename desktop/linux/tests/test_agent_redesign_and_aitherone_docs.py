@@ -161,3 +161,150 @@ def test_voice_room_lib_mirror_and_mc_bin_preference(tmp_path: Path):
     one_html = (LINUX_DIR / "aitherone-ui" / "one.html").read_text(encoding="utf-8")
     assert "/one.js?v=20261226a" in one_html
     assert "/one.css?v=20261226a" in one_html
+
+
+def test_aitherone_csrf_origin_content_length_and_odt_zip_cap(tmp_path: Path, monkeypatch):
+    """Regression test for G21: Origin/Sec-Fetch-Site/Content-Type enforcement on mutating routes,
+    safe Content-Length parsing on /api/one/media, and bounded ODT content.xml decompression."""
+    import json
+    import socket
+    import threading
+    import urllib.error
+    import urllib.request
+
+    fake_home = tmp_path / "home"
+    (fake_home / ".ssh").mkdir(parents=True)
+    secret_file = fake_home / ".ssh" / "id_test_secret"
+    secret_file.write_text("TOP_SECRET_SSH_KEY_MATERIAL", encoding="utf-8")
+    note_file = fake_home / "notes.md"
+    note_file.write_text("# Original\n", encoding="utf-8")
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("AITHERONE_DATA_DIR", str(tmp_path / "data"))
+
+    a1 = _load("test_aitherone_g21_mod", "awnix-aitherone-server")
+    a1.db()
+    srv = a1.ThreadedHTTPServer(("127.0.0.1", 0), a1.AitherOneHandler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+
+    def _req(method: str, path: str, body: bytes | None = None, headers: dict | None = None):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}{path}",
+            data=body,
+            headers=headers or {},
+            method=method,
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=4.0) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+
+    try:
+        # Legitimate local CLI / same-origin request succeeds and links notes.md
+        code_ok, res_ok = _req(
+            "POST",
+            "/api/one/local/open",
+            json.dumps({"path": str(note_file)}).encode("utf-8"),
+            {"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}", "Sec-Fetch-Site": "same-origin"},
+        )
+        assert code_ok == 200 and res_ok["ok"] is True
+        doc_id = res_ok["doc"]["id"]
+
+        # Cross-site / untrusted Origin requests must be rejected with 403 across POST/PUT/PATCH/DELETE
+        evil_hdrs = {
+            "Origin": "https://evil.example",
+            "Sec-Fetch-Site": "cross-site",
+            "Content-Type": "text/plain",
+        }
+        c1, _ = _req("POST", "/api/one/local/open", json.dumps({"path": str(secret_file)}).encode("utf-8"), evil_hdrs)
+        c2, _ = _req("POST", "/api/one/local/vim", json.dumps({"path": str(note_file)}).encode("utf-8"), evil_hdrs)
+        c3, _ = _req("PUT", f"/api/one/docs/{doc_id}", json.dumps({"content_md": "PWNED"}).encode("utf-8"), evil_hdrs)
+        c4, _ = _req("PATCH", "/api/keep/notes/nonexistent", json.dumps({"title": "x"}).encode("utf-8"), evil_hdrs)
+        c5, _ = _req("DELETE", f"/api/one/docs/{doc_id}", None, {"Origin": "https://evil.example"})
+        c6, _ = _req("POST", "/api/one/docs", json.dumps({"title": "evil"}).encode("utf-8"), {"Origin": "null", "Content-Type": "application/json"})
+        assert (c1, c2, c3, c4, c5, c6) == (403, 403, 403, 403, 403, 403)
+        assert "# Original" in note_file.read_text(encoding="utf-8")
+
+        # Secret file was never ingested into DB
+        with a1._DB_LOCK:
+            rows = a1.db().execute("SELECT content_md FROM docs").fetchall()
+        assert all("TOP_SECRET_SSH_KEY_MATERIAL" not in str(r["content_md"]) for r in rows)
+
+        # CORS simple Content-Type: text/plain without Origin on JSON endpoints must return 415
+        c_tp, _ = _req(
+            "POST",
+            "/api/one/local/open",
+            json.dumps({"path": str(note_file)}).encode("utf-8"),
+            {"Content-Type": "text/plain"},
+        )
+        assert c_tp == 415
+
+        # Malformed Content-Length: abc on /api/one/media returns HTTP 400 cleanly (never crashes socket)
+        with socket.create_connection(("127.0.0.1", port), timeout=4.0) as sock:
+            sock.sendall(
+                b"POST /api/one/media HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Length: abc\r\n"
+                b"Connection: close\r\n\r\n"
+            )
+            raw_resp = b""
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                raw_resp += chunk
+        assert raw_resp.startswith(b"HTTP/1.1 400 "), raw_resp[:120]
+
+        # Oversized ODT content.xml (> 25 MiB uncompressed) raises ValueError without full decompression
+        big_buf = io.BytesIO()
+        with zipfile.ZipFile(big_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("content.xml", "<office:document-content>" + ("A" * (26 * 1024 * 1024)) + "</office:document-content>")
+        import pytest
+        with pytest.raises(ValueError, match="decompression limit"):
+            a1._parse_odt_bytes(big_buf.getvalue())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_aitherone_one_js_has_zero_blocking_dialogs():
+    """Regression test for G22: one.js must pass node --check and contain zero blocking prompt()/confirm()/alert()."""
+    import re
+    import shutil
+    import subprocess
+
+    one_js_path = LINUX_DIR / "aitherone-ui" / "one.js"
+    src = one_js_path.read_text(encoding="utf-8")
+    if shutil.which("node"):
+        proc = subprocess.run(["node", "--check", str(one_js_path)], check=False, capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr
+
+    # Strip comments & string literals to check for bare prompt(/confirm(/alert( calls
+    stripped = re.sub(r"//.*?$|/\*.*?\*/|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`", " ", src, flags=re.MULTILINE | re.DOTALL)
+    hits = re.findall(r"(?:window\.)?\b(?:prompt|confirm|alert)\s*\(", stripped)
+    assert hits == [], f"Blocking dialog calls found in one.js: {hits}"
+
+
+def test_cognitive_console_escapes_task_manager_innerhtml():
+    """Regression test for G23: cognitive_console.py loadTasks() must HTML-escape process/unit/node fields."""
+    import shutil
+    import subprocess
+
+    src = (LINUX_DIR / "voice_room" / "cognitive_console.py").read_text(encoding="utf-8")
+    assert "function esc(" in src
+    for expr in ("esc(u.unit)", "esc(p.comm)", "esc(p.cmd)", "esc(n.label)", "esc(n.detail)", "esc(h.host)"):
+        assert expr in src, f"Missing {expr} in cognitive_console.py"
+
+    if shutil.which("node"):
+        script = (
+            "function esc(s){return String(s??'').replace(/&/g,'&amp;').replace(/</g,'&lt;')"
+            ".replace(/>/g,'&gt;').replace(/\"/g,'&quot;').replace(/'/g,'&#39;');}"
+            "const x='<img src=x onerror=alert(1)>';"
+            "const out=esc(x);"
+            "if(out.includes('<')||out.includes('>')) process.exit(1);"
+        )
+        proc = subprocess.run(["node", "-e", script], check=False, capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr

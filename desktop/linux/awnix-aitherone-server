@@ -20,6 +20,7 @@ import html
 import http.server
 import importlib.util
 import io
+import ipaddress
 import json
 import math
 import os
@@ -4808,6 +4809,27 @@ def _safe_local_doc_path(raw: str) -> Tuple[Optional[Path], str]:
     return p, ""
 
 
+_MAX_ODT_CONTENT_XML_BYTES = 25 * 1024 * 1024
+
+
+def _read_zip_member_bounded(
+    zf: zipfile.ZipFile,
+    member: str,
+    max_bytes: int = _MAX_ODT_CONTENT_XML_BYTES,
+) -> bytes:
+    """Read a ZIP member only after validating its uncompressed size cap."""
+    info = zf.getinfo(member)
+    if info.file_size > max_bytes:
+        raise ValueError(
+            f"Archive member '{member}' exceeds {max_bytes} byte decompression limit ({info.file_size} bytes)"
+        )
+    with zf.open(info, "r") as fp:
+        data = fp.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"Archive member '{member}' exceeds {max_bytes} byte decompression limit")
+    return data
+
+
 def _parse_odt_bytes(raw_bytes: bytes, fallback_title: str = "Imported ODT") -> Tuple[str, str]:
     """Extract text and headings from an OpenDocument .odt ZIP archive via stdlib."""
     if not raw_bytes or not raw_bytes.startswith(b"PK"):
@@ -4815,7 +4837,7 @@ def _parse_odt_bytes(raw_bytes: bytes, fallback_title: str = "Imported ODT") -> 
     with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
         if "content.xml" not in zf.namelist():
             raise ValueError("Invalid .odt archive: missing content.xml")
-        xml_bytes = zf.read("content.xml")
+        xml_bytes = _read_zip_member_bounded(zf, "content.xml", _MAX_ODT_CONTENT_XML_BYTES)
     root = ET.fromstring(xml_bytes)
     lines: List[str] = []
     first_h = ""
@@ -8043,6 +8065,13 @@ def _render_aitherone_webmcp_js() -> str:
 """
 
 
+class _BadRequestError(Exception):
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
 class AitherOneHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -8094,16 +8123,67 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
     def _json(self, data: Any, status: int = 200) -> None:
         self._send(status, json.dumps(data).encode("utf-8"), "application/json; charset=utf-8")
 
+    def _is_trusted_post_origin(self) -> bool:
+        sec_fetch = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sec_fetch == "cross-site":
+            return False
+        origin = str(self.headers.get("Origin") or "").strip()
+        if not origin:
+            return True
+        try:
+            parsed = urllib.parse.urlparse(origin)
+        except ValueError:
+            return False
+        if parsed.scheme in ("chrome-extension", "moz-extension", "edge-extension"):
+            return bool(parsed.netloc)
+        if parsed.scheme not in ("http", "https"):
+            return False
+        if parsed.username is not None or parsed.password is not None:
+            return False
+        host = (parsed.hostname or "").lower()
+        if host in ("127.0.0.1", "localhost", "::1"):
+            return True
+        try:
+            addr = ipaddress.ip_address(host)
+        except ValueError:
+            addr = None
+        if addr is not None:
+            if addr.is_loopback or addr.is_private:
+                return True
+            if isinstance(addr, ipaddress.IPv4Address) and addr in ipaddress.ip_network("100.64.0.0/10"):
+                return True
+            return False
+        if parsed.scheme == "https" and (host == "aitherium.com" or host.endswith(".aitherium.com")):
+            return True
+        return False
+
+    def _parse_content_length(self) -> int:
+        raw_cl = self.headers.get("Content-Length")
+        if raw_cl is None or not str(raw_cl).strip():
+            return 0
+        cl_s = str(raw_cl).strip()
+        if not (cl_s.isascii() and cl_s.isdigit()):
+            raise _BadRequestError(400, "Invalid Content-Length")
+        clen = int(cl_s)
+        if clen < 0:
+            raise _BadRequestError(400, "Invalid Content-Length")
+        return clen
+
     def _read_bytes(self, max_len: int = 8_000_000) -> bytes:
-        length = int(self.headers.get("Content-Length") or "0")
-        if length <= 0 or length > max_len:
+        length = self._parse_content_length()
+        if length <= 0:
             return b""
+        if length > max_len:
+            raise _BadRequestError(413, f"Payload exceeds {max_len} byte limit")
         return self.rfile.read(length)
 
     def _read_json(self) -> Dict[str, Any]:
         raw = self._read_bytes(5_000_000)
         if not raw:
             return {}
+        ctype = str(self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            raise _BadRequestError(415, "Content-Type must be application/json")
         try:
             parsed = json.loads(raw.decode("utf-8"))
             return parsed if isinstance(parsed, dict) else {}
@@ -8783,6 +8863,15 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
         self._json({"ok": False, "error": {"message": f"Not found: {p}"}}, 404)
 
     def do_POST(self) -> None:
+        if not self._is_trusted_post_origin():
+            self._json({"ok": False, "error": {"message": "Forbidden origin"}}, 403)
+            return
+        try:
+            self._handle_post()
+        except _BadRequestError as exc:
+            self._json({"ok": False, "error": {"message": exc.message}}, exc.status)
+
+    def _handle_post(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         p = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
@@ -8817,7 +8906,7 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
 
         # Binary / multipart / JSON upload routes (read raw bytes before JSON parsing)
         if p == "/api/one/media":
-            raw_len = int(self.headers.get("Content-Length") or "0")
+            raw_len = self._parse_content_length()
             if raw_len > 2_000_000:
                 self._json({"ok": False, "error": {"message": "Media upload exceeds 750 KB limit"}}, 413); return
             raw_body = self._read_bytes(2_000_000)
@@ -9475,6 +9564,15 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
         self._json({"ok": False, "error": {"message": f"Not found: {p}"}}, 404)
 
     def do_PUT(self) -> None:
+        if not self._is_trusted_post_origin():
+            self._json({"ok": False, "error": {"message": "Forbidden origin"}}, 403)
+            return
+        try:
+            self._handle_put()
+        except _BadRequestError as exc:
+            self._json({"ok": False, "error": {"message": exc.message}}, exc.status)
+
+    def _handle_put(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         p = parsed.path
         body = self._read_json()
@@ -9589,6 +9687,15 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
         self._json({"ok": False, "error": {"message": f"Not found: {p}"}}, 404)
 
     def do_PATCH(self) -> None:
+        if not self._is_trusted_post_origin():
+            self._json({"ok": False, "error": {"message": "Forbidden origin"}}, 403)
+            return
+        try:
+            self._handle_patch()
+        except _BadRequestError as exc:
+            self._json({"ok": False, "error": {"message": exc.message}}, exc.status)
+
+    def _handle_patch(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         p = parsed.path
         body = self._read_json()
@@ -9603,6 +9710,15 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
         self._json({"ok": False, "error": {"message": f"Not found: {p}"}}, 404)
 
     def do_DELETE(self) -> None:
+        if not self._is_trusted_post_origin():
+            self._json({"ok": False, "error": {"message": "Forbidden origin"}}, 403)
+            return
+        try:
+            self._handle_delete()
+        except _BadRequestError as exc:
+            self._json({"ok": False, "error": {"message": exc.message}}, exc.status)
+
+    def _handle_delete(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         p = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)

@@ -67,6 +67,77 @@
     showToast._t = setTimeout(() => { el.hidden = true; }, 4500);
   }
 
+  function askInputModal(opts = {}) {
+    if (!opts.multiline && typeof window.showInputModal === "function") {
+      return window.showInputModal(opts);
+    }
+    return new Promise((resolve) => {
+      const existing = document.getElementById("one-inline-modal");
+      if (existing) existing.remove();
+      const backdrop = document.createElement("div");
+      backdrop.id = "one-inline-modal";
+      backdrop.className = "awnix-modal-backdrop open";
+      backdrop.setAttribute("role", "dialog");
+      backdrop.setAttribute("aria-modal", "true");
+      backdrop.style.cssText = "position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.62);z-index:450;padding:16px;";
+
+      const card = document.createElement("div");
+      card.style.cssText = "width:min(440px,94vw);background:#16181c;color:#e6e8ec;border:1px solid rgba(255,255,255,0.16);border-radius:10px;padding:16px;box-shadow:0 18px 48px rgba(0,0,0,0.55);display:flex;flex-direction:column;gap:10px;";
+
+      const titleEl = document.createElement("div");
+      titleEl.style.cssText = "font-size:14px;font-weight:600;color:#e6e8ec;";
+      titleEl.textContent = String(opts.title || "Input");
+
+      const msgEl = document.createElement("div");
+      msgEl.style.cssText = "font-size:12.5px;color:#9096a2;";
+      msgEl.textContent = String(opts.message || "");
+      if (!opts.message) msgEl.style.display = "none";
+
+      const inp = opts.multiline ? document.createElement("textarea") : document.createElement("input");
+      if (!opts.multiline) inp.type = "text";
+      else inp.rows = 6;
+      inp.value = opts.defaultValue != null ? String(opts.defaultValue) : "";
+      inp.placeholder = String(opts.placeholder || "");
+      inp.style.cssText = "width:100%;box-sizing:border-box;background:#111214;color:#e6e8ec;border:1px solid rgba(255,255,255,0.16);border-radius:6px;padding:8px 10px;font:inherit;font-size:12.5px;resize:vertical;";
+
+      const actions = document.createElement("div");
+      actions.style.cssText = "display:flex;justify-content:flex-end;gap:8px;margin-top:4px;";
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "one-btn-ghost";
+      cancelBtn.textContent = String(opts.cancelLabel || "Cancel");
+      const okBtn = document.createElement("button");
+      okBtn.type = "button";
+      okBtn.className = "one-btn-primary";
+      okBtn.textContent = String(opts.confirmLabel || "Confirm");
+
+      let settled = false;
+      const finish = (val) => {
+        if (settled) return;
+        settled = true;
+        backdrop.remove();
+        resolve(val);
+      };
+      cancelBtn.onclick = () => finish(null);
+      okBtn.onclick = () => finish(inp.value);
+      backdrop.onclick = (ev) => { if (ev.target === backdrop) finish(null); };
+      inp.onkeydown = (ev) => {
+        if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); finish(null); }
+        else if (ev.key === "Enter" && !opts.multiline) { ev.preventDefault(); ev.stopPropagation(); finish(inp.value); }
+      };
+
+      actions.appendChild(cancelBtn);
+      actions.appendChild(okBtn);
+      card.appendChild(titleEl);
+      card.appendChild(msgEl);
+      card.appendChild(inp);
+      card.appendChild(actions);
+      backdrop.appendChild(card);
+      document.body.appendChild(backdrop);
+      setTimeout(() => { inp.focus(); inp.select(); }, 0);
+    });
+  }
+
   async function apiJson(url, opts = {}) {
     const res = await fetch(url, opts);
     const ct = (res.headers.get("content-type") || "").toLowerCase();
@@ -983,7 +1054,7 @@
     btn.addEventListener("click", () => setDocMode(btn.dataset.docMode));
   });
 
-  function applyDocFormat(fmt) {
+  async function applyDocFormat(fmt) {
     const ta = $("inp-edit-md");
     if (!ta || ta.disabled) return;
     const start = ta.selectionStart ?? ta.value.length;
@@ -1015,8 +1086,14 @@
       insert = `\n| Column A | Column B | Column C |\n| --- | --- | --- |\n| Value 1 | Value 2 | Value 3 |\n`;
       cursorOffset = insert.length;
     } else if (fmt === "link") {
-      const url = prompt("Enter URL (https://...):", "https://www.openaw.org");
-      if (!url) return;
+      const url = await askInputModal({
+        title: "Insert Link",
+        message: "Enter URL (https://...):",
+        defaultValue: "https://www.openaw.org",
+        placeholder: "https://...",
+        confirmLabel: "Insert",
+      });
+      if (!url || !url.trim()) return;
       insert = `[${sel || "Link text"}](${url.trim()})`;
       cursorOffset = insert.length;
     } else return;
@@ -1708,13 +1785,29 @@
       await navigator.clipboard.writeText(tsv);
       showToast(`Copied ${getSelectedRangeLabel()} as TSV.`);
     } catch {
-      prompt("Copy TSV range:", tsv);
+      await askInputModal({
+        title: "Copy TSV Range",
+        message: "Clipboard access was blocked. Copy the TSV range below:",
+        defaultValue: tsv,
+        confirmLabel: "Done",
+        multiline: true,
+      });
     }
   });
 
   $("btn-sh-paste").addEventListener("click", async () => {
     let text = "";
-    try { text = await navigator.clipboard.readText(); } catch { text = prompt("Paste TSV rows (tab-separated from Excel/Sheets):") || ""; }
+    try {
+      text = await navigator.clipboard.readText();
+    } catch {
+      text = (await askInputModal({
+        title: "Paste TSV Rows",
+        message: "Paste tab-separated rows from Excel/Sheets:",
+        placeholder: "Col A\tCol B",
+        confirmLabel: "Paste",
+        multiline: true,
+      })) || "";
+    }
     if (text) pasteTsvAtSelection(text);
   });
 
@@ -1799,10 +1892,15 @@
     STATE.rangeEnd = "A1";
     renderSheetGrid();
   });
-  $("btn-tab-rename").addEventListener("click", () => {
+  $("btn-tab-rename").addEventListener("click", async () => {
     const tab = getActiveTab();
     if (!tab) return;
-    const next = prompt("Rename worksheet tab:", tab.name);
+    const next = await askInputModal({
+      title: "Rename Worksheet Tab",
+      message: "Enter worksheet tab name:",
+      defaultValue: tab.name,
+      confirmLabel: "Rename",
+    });
     if (!next || !next.trim()) return;
     pushUndoSnapshot();
     tab.name = next.replace(/[\\/?*[\]:]/g, " ").trim().slice(0, 31) || tab.name;
