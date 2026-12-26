@@ -268,6 +268,10 @@ def test_fairies_production_veil_and_genesis_bridge(tmp_path: Path, monkeypatch)
         "http://100.64.0.2:3000/os?app=flow",
         "aitherveil-flow",
     ]
+    hearth_js = (
+        Path(__file__).resolve().parents[1] / "hearth-web" / "hearth.js"
+    ).read_text(encoding="utf-8")
+    assert 'if (String(state.activeTheme || "").toLowerCase() === "fairies") return "seed";' in hearth_js
 
 
 
