@@ -53,7 +53,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 os.environ.setdefault("GDK_DISABLE", "vulkan")
@@ -3187,13 +3187,28 @@ class UprizeLocalWebServer:
                         fb_html = _inject_win_controls(fb_html)
                     self._send_text(fb_html, "text/html; charset=utf-8", code=200)
 
-                rel = urllib.parse.unquote(path_clean.lstrip("/"))
+                raw_rel = urllib.parse.unquote(path_clean.lstrip("/"))
+                if (
+                    "\x00" in raw_rel
+                    or "\\" in raw_rel
+                    or raw_rel.startswith("/")
+                    or ".." in PurePosixPath(raw_rel).parts
+                ):
+                    self._send_text("Forbidden", code=403)
+                    return
+                rel = raw_rel
                 for prefix in ("uprizeos/", "uprize/"):
                     if rel.startswith(prefix):
                         rel = rel[len(prefix):]
                         break
                 if rel in ("uprizeos", "uprize"):
                     rel = ""
+                if rel.startswith("/") or ".." in PurePosixPath(rel).parts:
+                    self._send_text("Forbidden", code=403)
+                    return
+                if rel == "api" or rel.startswith("api/"):
+                    self._send_json({"ok": False, "error": "Not found"}, code=404)
+                    return
                 if outer.web_dir is None or not outer.web_dir.is_dir():
                     if rel in ("", "index.html") or not Path(rel).suffix:
                         _send_fallback_html()
