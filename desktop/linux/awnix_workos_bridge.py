@@ -1328,7 +1328,14 @@ def awseal_verify(
     home_dir = _home(home)
     binary = _find_binary("awseal", home_dir)
     if not binary:
-        return {"ok": False, "verified": False, "status": "unjudged", "error": "awseal_not_installed", "directory": str(tdir)}
+        return {
+            "ok": True,
+            "available": False,
+            "verified": False,
+            "status": "unjudged",
+            "error": "awseal_not_installed",
+            "directory": str(tdir),
+        }
 
     argv = [binary, "verify", "--json"]
     ek = str(expected_key or "").strip()
