@@ -352,6 +352,33 @@ def _probe_unix_socket_live(sock_path: Path, timeout_s: float = 0.75) -> bool:
         return False
 
 
+def _shell_ui_has_visual_parity(shell_ui_bin: Path) -> bool:
+    """Return True only when ``awnix-shell-ui`` implements transparent CSS + particle/GPU FX parity.
+
+    The Phase-2 bootc ``/usr/bin/awnix-shell-ui`` scaffold had zero GTK4 CSS
+    transparency (flashing an opaque full-screen gray LayerShell window on every
+    ``awnix-window-fx`` burst) and replaced the GPU Nightcrawler smoke/particle
+    shader with a 2px rectangle stroke, alongside unstyled radial/right-handle stubs.
+    Gate consolidation until ``awnix-shell-ui`` declares parity or ships both
+    transparent CSS and real GPU/particle FX.
+    """
+    try:
+        if not (shell_ui_bin.is_file() and os.access(shell_ui_bin, os.X_OK)):
+            return False
+        raw = shell_ui_bin.read_bytes()[: 512 * 1024]
+    except OSError:
+        return False
+    if b"SHELL_UI_VISUAL_PARITY = True" in raw or b"AITHER_SHELL_UI_VISUAL_PARITY_V1" in raw:
+        return True
+    has_transparent_css = b"CssProvider" in raw and b"transparent" in raw
+    has_particle_fx = (
+        (b"GLArea" in raw and b"GLSL" in raw)
+        or b"ParticleBurst" in raw
+        or b"sample_particle" in raw
+    )
+    return bool(has_transparent_css and has_particle_fx)
+
+
 def _detect_aitherd_user_runtime(
     *,
     runtime_dir: Optional[Path] = None,
@@ -436,10 +463,15 @@ def _detect_aitherd_user_runtime(
                     wayland_display = ln.split("=", 1)[1].strip()
                     break
 
-    shell_ui_available = bool(
+    shell_ui_unit_present = bool(
         shell_ui_bin.is_file()
         and os.access(shell_ui_bin, os.X_OK)
         and (global_user_units_dir / SHELL_UI_CONSOLIDATED_UNIT).is_file()
+    )
+    shell_ui_visual_parity = _shell_ui_has_visual_parity(shell_ui_bin) if shell_ui_unit_present else False
+    shell_ui_available = bool(
+        shell_ui_unit_present
+        and shell_ui_visual_parity
         and bool(wayland_display)
     )
 
@@ -452,6 +484,9 @@ def _detect_aitherd_user_runtime(
         "stt_sock": str(stt_sock),
         "shell_ui_active": _unit_active(SHELL_UI_CONSOLIDATED_UNIT),
         "shell_ui_available": shell_ui_available,
+        "shell_ui_visual_parity": shell_ui_visual_parity,
+        "shell_ui_stub_present": bool(shell_ui_unit_present and not shell_ui_visual_parity),
+        "wayland_display": wayland_display,
         "stt_unit_active": _unit_active(STT_SOCK_UNIT),
         "aitherd_agent_active": _sys_unit_active(AITHERD_AGENT_UNIT),
         "aitherd_host_active": aitherd_host_active,
@@ -468,10 +503,16 @@ def _superseded_systemd_unit_names(aitherd_rt: Dict[str, Any]) -> set[str]:
         skip.update(AITHERD_AGENT_ABSORBED_UNITS)
     if aitherd_rt.get("aitherd_fleet_endpoint_active"):
         skip.update(AITHERD_HOST_FLEET_ABSORBED_UNITS)
-    if aitherd_rt.get("shell_ui_active") or (
-        aitherd_rt.get("aitherd_user_active")
-        and aitherd_rt.get("user_sock_present")
-        and aitherd_rt.get("shell_ui_available")
+    shell_ui_parity = bool(
+        aitherd_rt.get("shell_ui_visual_parity", aitherd_rt.get("shell_ui_available", False))
+    )
+    if shell_ui_parity and (
+        aitherd_rt.get("shell_ui_active")
+        or (
+            aitherd_rt.get("aitherd_user_active")
+            and aitherd_rt.get("user_sock_present")
+            and aitherd_rt.get("shell_ui_available")
+        )
     ):
         skip.update(SHELL_UI_ABSORBED_UNITS)
     return skip
@@ -719,59 +760,134 @@ def _reconcile_superseded_aitherd_units(
         _unmask_boundary("aitherd_fleet_endpoint")
 
     # 5. awnix-shell-ui.service fail-safe consolidation (radial + right-handle + window-fx -> 1 process)
-    if aitherd_rt.get("shell_ui_active"):
-        masked_s: List[str] = list(next_state.get("shell_ui") or [])
+    #    ONLY cut over when awnix-shell-ui achieves visual + GPU particle FX parity.
+    #    When the bootc image ships the unstyled Phase-2 stub (missing CSS transparency -> full-screen
+    #    opaque gray overlay on every window-fx burst, no GPU Nightcrawler particle shader), stop & mask
+    #    the stub unit at user level so /etc/systemd/user/graphical-session.target.wants never respawns
+    #    it, unmask the native overlays, and restore awnix-window-fx + awnix-radial.
+    shell_ui_parity = bool(
+        aitherd_rt.get("shell_ui_visual_parity", aitherd_rt.get("shell_ui_available", False))
+    )
+    shell_ui_stub = bool(
+        aitherd_rt.get("shell_ui_stub_present")
+        or (aitherd_rt.get("shell_ui_active") and not shell_ui_parity)
+    )
+    shell_ui_stub_masked = False
+    restored_overlays: List[str] = []
+
+    if shell_ui_stub and not shell_ui_parity:
+        if _retire_and_mask(SHELL_UI_CONSOLIDATED_UNIT):
+            retired.append(SHELL_UI_CONSOLIDATED_UNIT)
+            shell_ui_stub_masked = True
+        masked_stub: List[str] = list(next_state.get("shell_ui_stub") or [])
+        if _is_masked_local(SHELL_UI_CONSOLIDATED_UNIT) and SHELL_UI_CONSOLIDATED_UNIT not in masked_stub:
+            masked_stub.append(SHELL_UI_CONSOLIDATED_UNIT)
+        next_state["shell_ui_stub"] = sorted(set(masked_stub))
+        aitherd_rt["shell_ui_active"] = False
+
+        _unmask_boundary("shell_ui")
         for unit in sorted(SHELL_UI_ABSORBED_UNITS):
-            if _retire_and_mask(unit):
-                retired.append(unit)
-            if _is_masked_local(unit) and unit not in masked_s:
-                masked_s.append(unit)
-        next_state["shell_ui"] = sorted(set(masked_s))
-    elif user_ready and aitherd_rt.get("shell_ui_available"):
-        prev_active_overlays: List[str] = []
-        for unit in sorted(SHELL_UI_ABSORBED_UNITS):
-            rc_ov, out_ov, _ = run_cmd(["systemctl", "--user", "is-active", unit], timeout=8, env=env)
-            if rc_ov == 0 and out_ov.strip() == "active":
-                prev_active_overlays.append(unit)
-        if not dry_run:
-            switched_units: List[str] = []
-            for unit in sorted(SHELL_UI_ABSORBED_UNITS):
-                if _retire_and_mask(unit):
-                    switched_units.append(unit)
+            if _is_masked_local(unit):
+                if not dry_run:
+                    try:
+                        (user_unit_dir / unit).unlink()
+                        need_reload = True
+                    except OSError:
+                        run_cmd(["systemctl", "--user", "unmask", unit], timeout=10, env=env)
+                        need_reload = True
+                if unit not in unmasked:
+                    unmasked.append(unit)
+
+        if need_reload and not dry_run:
             run_cmd(["systemctl", "--user", "daemon-reload"], timeout=12, env=env)
             need_reload = False
-            run_cmd(["systemctl", "--user", "start", SHELL_UI_CONSOLIDATED_UNIT], timeout=15, env=env)
-            rc_sui, out_sui, _ = run_cmd(
-                ["systemctl", "--user", "is-active", SHELL_UI_CONSOLIDATED_UNIT],
-                timeout=8,
-                env=env,
-            )
-            if rc_sui == 0 and out_sui.strip() == "active":
-                shell_ui_switched = True
-                aitherd_rt["shell_ui_active"] = True
-                retired.extend(switched_units)
-                masked_s = list(next_state.get("shell_ui") or [])
-                for unit in sorted(SHELL_UI_ABSORBED_UNITS):
-                    if _is_masked_local(unit) and unit not in masked_s:
-                        masked_s.append(unit)
-                next_state["shell_ui"] = sorted(set(masked_s))
-            else:
-                # Automatic fail-safe rollback: restore legacy overlays if awnix-shell-ui failed to stay up
-                shell_ui_rolled_back = True
-                for unit in sorted(SHELL_UI_ABSORBED_UNITS):
-                    if _is_masked_local(unit):
-                        try:
-                            (user_unit_dir / unit).unlink()
-                        except OSError:
-                            run_cmd(["systemctl", "--user", "unmask", unit], timeout=10, env=env)
+
+        has_wayland = bool(
+            str(aitherd_rt.get("wayland_display") or env.get("WAYLAND_DISPLAY") or "").strip()
+        )
+        if has_wayland and not dry_run:
+            for unit in ("awnix-window-fx.service", "awnix-radial.service"):
+                unit_p = user_unit_dir / unit
+                if not (unit_p.is_file() and not _is_masked_local(unit)):
+                    continue
+                rc_ov, out_ov, _ = run_cmd(["systemctl", "--user", "is-active", unit], timeout=8, env=env)
+                if rc_ov != 0 or out_ov.strip() != "active":
+                    rc_en, _, _ = run_cmd(["systemctl", "--user", "enable", "--now", unit], timeout=12, env=env)
+                    if rc_en == 0:
+                        restored_overlays.append(unit)
+    elif shell_ui_parity:
+        if next_state.get("shell_ui_stub") or _is_masked_local(SHELL_UI_CONSOLIDATED_UNIT):
+            _unmask_boundary("shell_ui_stub")
+            if _is_masked_local(SHELL_UI_CONSOLIDATED_UNIT):
+                if not dry_run:
+                    try:
+                        (user_unit_dir / SHELL_UI_CONSOLIDATED_UNIT).unlink()
+                        need_reload = True
+                    except OSError:
+                        run_cmd(["systemctl", "--user", "unmask", SHELL_UI_CONSOLIDATED_UNIT], timeout=10, env=env)
+                        need_reload = True
+                if SHELL_UI_CONSOLIDATED_UNIT not in unmasked:
+                    unmasked.append(SHELL_UI_CONSOLIDATED_UNIT)
+            if need_reload and not dry_run:
                 run_cmd(["systemctl", "--user", "daemon-reload"], timeout=12, env=env)
-                for unit in prev_active_overlays:
-                    run_cmd(["systemctl", "--user", "enable", "--now", unit], timeout=12, env=env)
-        else:
-            shell_ui_switched = True
-            retired.extend(sorted(SHELL_UI_ABSORBED_UNITS))
-    elif not aitherd_rt.get("shell_ui_available"):
+                need_reload = False
+
+        if aitherd_rt.get("shell_ui_active"):
+            masked_s: List[str] = list(next_state.get("shell_ui") or [])
+            for unit in sorted(SHELL_UI_ABSORBED_UNITS):
+                if _retire_and_mask(unit):
+                    retired.append(unit)
+                if _is_masked_local(unit) and unit not in masked_s:
+                    masked_s.append(unit)
+            next_state["shell_ui"] = sorted(set(masked_s))
+        elif user_ready and aitherd_rt.get("shell_ui_available"):
+            prev_active_overlays: List[str] = []
+            for unit in sorted(SHELL_UI_ABSORBED_UNITS):
+                rc_ov, out_ov, _ = run_cmd(["systemctl", "--user", "is-active", unit], timeout=8, env=env)
+                if rc_ov == 0 and out_ov.strip() == "active":
+                    prev_active_overlays.append(unit)
+            if not dry_run:
+                switched_units: List[str] = []
+                for unit in sorted(SHELL_UI_ABSORBED_UNITS):
+                    if _retire_and_mask(unit):
+                        switched_units.append(unit)
+                run_cmd(["systemctl", "--user", "daemon-reload"], timeout=12, env=env)
+                need_reload = False
+                run_cmd(["systemctl", "--user", "start", SHELL_UI_CONSOLIDATED_UNIT], timeout=15, env=env)
+                rc_sui, out_sui, _ = run_cmd(
+                    ["systemctl", "--user", "is-active", SHELL_UI_CONSOLIDATED_UNIT],
+                    timeout=8,
+                    env=env,
+                )
+                if rc_sui == 0 and out_sui.strip() == "active":
+                    shell_ui_switched = True
+                    aitherd_rt["shell_ui_active"] = True
+                    retired.extend(switched_units)
+                    masked_s = list(next_state.get("shell_ui") or [])
+                    for unit in sorted(SHELL_UI_ABSORBED_UNITS):
+                        if _is_masked_local(unit) and unit not in masked_s:
+                            masked_s.append(unit)
+                    next_state["shell_ui"] = sorted(set(masked_s))
+                else:
+                    # Automatic fail-safe rollback: restore legacy overlays if awnix-shell-ui failed to stay up
+                    shell_ui_rolled_back = True
+                    for unit in sorted(SHELL_UI_ABSORBED_UNITS):
+                        if _is_masked_local(unit):
+                            try:
+                                (user_unit_dir / unit).unlink()
+                            except OSError:
+                                run_cmd(["systemctl", "--user", "unmask", unit], timeout=10, env=env)
+                    run_cmd(["systemctl", "--user", "daemon-reload"], timeout=12, env=env)
+                    for unit in prev_active_overlays:
+                        run_cmd(["systemctl", "--user", "enable", "--now", unit], timeout=12, env=env)
+            else:
+                shell_ui_switched = True
+                retired.extend(sorted(SHELL_UI_ABSORBED_UNITS))
+        elif not aitherd_rt.get("shell_ui_available"):
+            _unmask_boundary("shell_ui")
+    else:
         _unmask_boundary("shell_ui")
+        _unmask_boundary("shell_ui_stub")
 
     if need_reload and not dry_run:
         run_cmd(["systemctl", "--user", "daemon-reload"], timeout=12, env=env)
@@ -794,8 +910,11 @@ def _reconcile_superseded_aitherd_units(
         "aitherd_host_ready": host_ready,
         "aitherd_fleet_endpoint_ready": fleet_ep_ready,
         "shell_ui_active": bool(aitherd_rt.get("shell_ui_active")),
+        "shell_ui_visual_parity": shell_ui_parity,
+        "shell_ui_stub_masked": shell_ui_stub_masked,
         "shell_ui_switched": shell_ui_switched,
         "shell_ui_rolled_back": shell_ui_rolled_back,
+        "restored_overlays": sorted(set(restored_overlays)),
         "retired": sorted(set(retired)),
         "ondemand_disabled": sorted(set(ondemand_disabled)),
         "unmasked": sorted(set(unmasked)),
@@ -5764,7 +5883,7 @@ def run_checkin(
             src_bytes = _render_awbeam_hypr_conf(src_bytes, detected_hypr_version)
         src_sha = _sha256(src_bytes)
         dst_matches = False
-        if dst.is_file():
+        if dst.is_file() and not dst.is_symlink():
             try:
                 cur_bytes = dst.read_bytes()
                 cur_mode = dst.stat().st_mode & 0o777
@@ -5912,8 +6031,11 @@ def run_checkin(
         "aitherd_host_ready": False,
         "aitherd_fleet_endpoint_ready": False,
         "shell_ui_active": False,
+        "shell_ui_visual_parity": False,
+        "shell_ui_stub_masked": False,
         "shell_ui_switched": False,
         "shell_ui_rolled_back": False,
+        "restored_overlays": [],
         "retired": [],
         "ondemand_disabled": [],
         "unmasked": [],
@@ -6187,6 +6309,8 @@ def run_checkin(
             reloaded_units.append(f"retired:{ret_u}")
         for od_u in aitherd_retirement.get("ondemand_disabled") or []:
             reloaded_units.append(f"ondemand:{od_u}")
+        for res_u in aitherd_retirement.get("restored_overlays") or []:
+            reloaded_units.append(f"restored:{res_u}")
         if aitherd_retirement.get("shell_ui_switched"):
             reloaded_units.append(f"{SHELL_UI_CONSOLIDATED_UNIT}(switched)")
 
