@@ -1123,13 +1123,15 @@ def _read_desktop_shell_state(home: Optional[Path] = None) -> tuple[str, bool, s
             ui_shell = "hearth"
         elif raw_sh in ("uprizeos", "uprize", "activity", "spatial"):
             ui_shell = "uprizeos"
+        elif raw_sh in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc"):
+            ui_shell = "fairies"
         else:
             ui_shell = "aitheros"
         lm = str(dc.get("layout_mode") or "").strip().lower()
         mods = dc.get("modules") if isinstance(dc.get("modules"), dict) else {}
         is_zen = lm in ("minimal", "zen") or (
             not lm
-            and ui_shell != "hearth"
+            and ui_shell not in ("hearth", "fairies")
             and isinstance(mods, dict)
             and not mods.get("left_rail", True)
             and not mods.get("mmo_hotbar", True)
@@ -1176,10 +1178,14 @@ def _resolve_awdive_brand(
         ui_shell = "hearth"
     elif st_shell in ("uprizeos", "uprize", "activity", "spatial") or "uprize" in st_brand_low or "uprize" in st_kicker_low:
         ui_shell = "uprizeos"
+    elif st_shell in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc") or "fairies" in st_brand_low or "fairies" in st_kicker_low:
+        ui_shell = "fairies"
     elif should_read_disk and disk_shell == "hearth" and (st_brand_low in _generic_aither or st_brand_low in ("hearth", "✿ hearth")):
         ui_shell = "hearth"
     elif should_read_disk and disk_shell == "uprizeos" and st_brand_low in _generic_aither:
         ui_shell = "uprizeos"
+    elif should_read_disk and disk_shell == "fairies" and st_brand_low in _generic_aither:
+        ui_shell = "fairies"
     elif st_shell in ("aitheros", "classic", "pro"):
         ui_shell = "aitheros"
     elif should_read_disk and st_brand_low in _generic_aither:
@@ -1192,12 +1198,16 @@ def _resolve_awdive_brand(
             brand = "✦ Zen · Hearth"
         elif ui_shell == "uprizeos":
             brand = "✦ Zen · UprizeOS"
+        elif ui_shell == "fairies":
+            brand = "✦ Zen · FAIRIES"
         else:
             brand = "✦ Zen Mode"
     elif ui_shell == "hearth":
         brand = "✿ HomeOS"
     elif ui_shell == "uprizeos":
         brand = "▲ UprizeOS"
+    elif ui_shell == "fairies":
+        brand = "✦ FAIRIES"
     else:
         custom = st_brand if st_brand_low not in _generic_aither else disk_brand
         if custom and custom.lower() not in _generic_aither:
@@ -1433,6 +1443,8 @@ def workspace_pill_payload(cfg_path: Optional[Path] = None, home: Optional[Path]
         mode_glyph, mode_name = "✿", "HomeOS"
     elif raw_shell in ("uprizeos", "uprize", "activity", "spatial"):
         mode_glyph, mode_name = "▲", "UprizeOS"
+    elif raw_shell in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc"):
+        mode_glyph, mode_name = "✦", "FAIRIES"
     else:
         mode_glyph, mode_name = "◈", "AitherOS"
 
@@ -1735,22 +1747,23 @@ def _resolve_darkglass_tokens(brand: Optional[Dict[str, Any]] = None, home: Opti
     preset_low = str(live.get("preset") or desk_theme.get("preset") or "").strip().lower()
     is_uprize_shell = preset_low == "uprizeos" or (ui_shell_low in ("uprizeos", "uprize", "activity") and preset_low in ("", "uprizeos"))
     is_hearth_shell = preset_low in ("hearth", "aither-hearth", "family", "seed") or (ui_shell_low in ("hearth", "family", "seed", "aither-hearth") and preset_low in ("", "hearth", "aither-hearth"))
+    is_fairies_shell = preset_low in ("fairies", "fairiesos", "fairies.space", "hpc") or (ui_shell_low in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc") and preset_low in ("", "fairies", "hpc"))
 
     tokens: Dict[str, Any] = {
-        "tenant": "uprizeos" if is_uprize_shell else ("hearth" if is_hearth_shell else "aitherium"),
-        "kicker_brand": "UPRIZEOS" if is_uprize_shell else ("HEARTH" if is_hearth_shell else "AITHERIUM"),
-        "bg_deep": "#080A0C" if is_uprize_shell else ("#050404" if is_hearth_shell else "#111214"),
-        "bg_surface": "#141920" if is_uprize_shell else ("#110D0B" if is_hearth_shell else "#16181c"),
-        "bg_elevated": "#1D2530" if is_uprize_shell else ("#1A1411" if is_hearth_shell else "#1f2228"),
-        "accent": "#10B981" if is_uprize_shell else ("#F4A261" if is_hearth_shell else "#6ea8fe"),
-        "accent_alt": "#F97316" if is_uprize_shell else ("#E07A5F" if is_hearth_shell else "#9096a2"),
+        "tenant": "uprizeos" if is_uprize_shell else ("hearth" if is_hearth_shell else ("fairies" if is_fairies_shell else "aitherium")),
+        "kicker_brand": "UPRIZEOS" if is_uprize_shell else ("HEARTH" if is_hearth_shell else ("FAIRIES" if is_fairies_shell else "AITHERIUM")),
+        "bg_deep": "#080A0C" if is_uprize_shell else ("#050404" if is_hearth_shell else ("#040610" if is_fairies_shell else "#111214")),
+        "bg_surface": "#141920" if is_uprize_shell else ("#110D0B" if is_hearth_shell else ("#0D1228" if is_fairies_shell else "#16181c")),
+        "bg_elevated": "#1D2530" if is_uprize_shell else ("#1A1411" if is_hearth_shell else ("#171E38" if is_fairies_shell else "#1f2228")),
+        "accent": "#10B981" if is_uprize_shell else ("#F4A261" if is_hearth_shell else ("#E8B04A" if is_fairies_shell else "#6ea8fe")),
+        "accent_alt": "#F97316" if is_uprize_shell else ("#E07A5F" if is_hearth_shell else ("#38BDF8" if is_fairies_shell else "#9096a2")),
         "good": "#7EC8A0" if is_hearth_shell else "#5cb874",
-        "warn": "#F6C967" if is_hearth_shell else "#e5a83c",
+        "warn": "#F6C967" if is_hearth_shell else ("#FFD479" if is_fairies_shell else "#e5a83c"),
         "urgent": "#E87A64" if is_hearth_shell else "#e06c75",
         "fg": "#FAF5F0" if is_hearth_shell else "#e6e8ec",
         "fg_dim": "#D6C8BC" if is_hearth_shell else "#9096a2",
         "muted": "#8C7B6E" if is_hearth_shell else "#656c78",
-        "border": "#1F2937" if is_uprize_shell else ("#332922" if is_hearth_shell else "#272b33"),
+        "border": "#1F2937" if is_uprize_shell else ("#332922" if is_hearth_shell else ("#242E4D" if is_fairies_shell else "#272b33")),
     }
     raw_kb = str(live.get("kicker_brand") or "").strip()
     if raw_kb:
@@ -11581,23 +11594,25 @@ def _run_workspace_menu_popup() -> int:
                 wb.connect("clicked", lambda *_, tgt=w: _do_switch(tgt))
                 card.append(wb)
 
-        # 3. Four Unified Desktop Modes: Home (Hearth Seed) · Pro (AitherOS) · Spatial (UprizeOS) · Zen (aitherium.com/os Overlay)
+        # 3. Unified Desktop Modes: Home (Hearth) · Pro (AitherOS) · Spatial (UprizeOS) · HPC (FAIRIES) · Zen
         cur_ui_shell = str(d_cfg.get("ui_shell") or "aitheros").strip().lower()
         is_uprize_ui = cur_ui_shell in ("uprizeos", "uprize", "activity")
         is_hearth_ui = cur_ui_shell in ("hearth", "family", "seed", "aither-hearth")
+        is_fairies_ui = cur_ui_shell in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc")
         act_verbs_opt = bool(d_cfg.get("activity_verbs_in_aitheros", False))
         ui_hdr = Gtk.Label()
         ui_hdr.set_xalign(0.0)
-        ui_hdr.set_markup("<span foreground='#64748B' size='x-small' weight='bold'>DESKTOP MODES · HOME ↔ COMMAND ↔ SPATIAL ↔ ZEN</span>")
+        ui_hdr.set_markup("<span foreground='#64748B' size='x-small' weight='bold'>DESKTOP MODES · HOME ↔ COMMAND ↔ SPATIAL ↔ FAIRIES</span>")
         card.append(ui_hdr)
 
         ui_grid = Gtk.Grid()
         ui_grid.set_column_homogeneous(True)
         ui_grid.set_column_spacing(6)
         ui_grid.set_row_spacing(6)
-        is_aith_active = (not is_uprize_ui) and (not is_hearth_ui) and (not is_zen)
+        is_aith_active = (not is_uprize_ui) and (not is_hearth_ui) and (not is_fairies_ui) and (not is_zen)
         is_hearth_active = is_hearth_ui and (not is_zen)
         is_uprize_active = is_uprize_ui and (not is_zen)
+        is_fairies_active = is_fairies_ui and (not is_zen)
 
         btn_ui_hearth = Gtk.Button(label=("✓ " if is_hearth_active else "") + "✿ HomeOS")
         btn_ui_hearth.set_tooltip_text("Home · Start with a seed — empty warm OLED canvas that grows only what you ask")
@@ -11614,6 +11629,11 @@ def _run_workspace_menu_popup() -> int:
         btn_ui_up.add_css_class("primary-pill" if is_uprize_active else "user-action-btn")
         btn_ui_up.connect("clicked", lambda *_: (_launch(f"{_lbin('aither-desktop')} set-ui uprizeos --open"), a.quit()))
 
+        btn_ui_fairies = Gtk.Button(label=("✓ " if is_fairies_active else "") + "✦ FAIRIES")
+        btn_ui_fairies.set_tooltip_text("Tier 4 HPC · Supercomputer Cluster OS (fairies.space local desktop + /hpc Estimator)")
+        btn_ui_fairies.add_css_class("primary-pill" if is_fairies_active else "user-action-btn")
+        btn_ui_fairies.connect("clicked", lambda *_: (_launch(f"{_lbin('aither-desktop')} set-ui fairies --open"), a.quit()))
+
         btn_zen = Gtk.Button(label=("✓ " if is_zen else "") + "✦ Zen Mode")
         btn_zen.set_tooltip_text("Zen Mode — distraction-free desktop with aitherium.com/os/?mode=overlay")
         btn_zen.add_css_class("primary-pill" if is_zen else "user-action-btn")
@@ -11622,11 +11642,12 @@ def _run_workspace_menu_popup() -> int:
         ui_grid.attach(btn_ui_hearth, 0, 0, 1, 1)
         ui_grid.attach(btn_ui_aith, 1, 0, 1, 1)
         ui_grid.attach(btn_ui_up, 0, 1, 1, 1)
-        ui_grid.attach(btn_zen, 1, 1, 1, 1)
+        ui_grid.attach(btn_ui_fairies, 1, 1, 1, 1)
+        ui_grid.attach(btn_zen, 0, 2, 2, 1)
         card.append(ui_grid)
 
         # 3b. Opt-in bottom bars (Action Bar / MMO Hotbar & Bottom Taskbar — 1-click toggle, works in Zen & Command)
-        if not is_uprize_ui and not is_hearth_ui:
+        if not is_uprize_ui and not is_hearth_ui and not is_fairies_ui:
             hotbar_on_opt = bool(mods.get("mmo_hotbar", False)) and (
                 (not is_zen) or bool(d_cfg.get("mmo_hotbar_user_enabled", False))
             ) and (not bool(d_cfg.get("mmo_hotbar_user_disabled", False)))

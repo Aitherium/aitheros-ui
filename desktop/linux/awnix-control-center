@@ -6298,7 +6298,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                             srow.append(sb)
                         body_box.append(srow)
 
-                _section_lbl("DESKTOP MODES · HOME ↔ PRO ↔ SPATIAL ↔ ZEN")
+                _section_lbl("DESKTOP MODES · HOME ↔ PRO ↔ SPATIAL ↔ FAIRIES ↔ ZEN")
                 dcfg_cc: Dict[str, Any] = {}
                 try:
                     dp_cc = Path.home() / ".config/awnix/desktop.json"
@@ -6309,6 +6309,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 cc_shell = str(dcfg_cc.get("ui_shell") or "aitheros").strip().lower()
                 cc_is_uprize = cc_shell in ("uprizeos", "uprize", "activity")
                 cc_is_hearth = cc_shell in ("hearth", "family", "seed", "aither-hearth")
+                cc_is_fairies = cc_shell in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc")
                 cc_is_zen = str(dcfg_cc.get("layout_mode") or "command").strip().lower() in ("zen", "minimal")
                 cc_av_opt = bool(dcfg_cc.get("activity_verbs_in_aitheros", False))
                 ui_m_grid = Gtk.Grid()
@@ -6317,8 +6318,9 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 ui_m_grid.set_row_spacing(6)
                 for idx_m, (lbl_m, tip_m, is_act_m, cmd_m) in enumerate((
                     ("✿ HomeOS", "Hearth · Start with a seed — empty warm OLED canvas that grows only what you ask", cc_is_hearth and (not cc_is_zen), [_resolve_bin("aither-desktop"), "set-ui", "hearth", "--open"]),
-                    ("◈ AitherOS", "Expanded Command — same living seed shifting to cyan with MMO hotbar & rails", (not cc_is_uprize) and (not cc_is_hearth) and (not cc_is_zen), [_resolve_bin("aither-desktop"), "set-ui", "aitheros"]),
+                    ("◈ AitherOS", "Expanded Command — same living seed shifting to cyan with MMO hotbar & rails", (not cc_is_uprize) and (not cc_is_hearth) and (not cc_is_fairies) and (not cc_is_zen), [_resolve_bin("aither-desktop"), "set-ui", "aitheros"]),
                     ("▲ UprizeOS", "Spatial · 3D Workspace — grows into UprizeOS 3D BeadSpace, Globe & Activity Rings", cc_is_uprize and (not cc_is_zen), [_resolve_bin("aither-desktop"), "set-ui", "uprizeos", "--open"]),
+                    ("✦ FAIRIES", "Tier 4 HPC · Supercomputer Cluster OS (fairies.space local desktop + /hpc Estimator)", cc_is_fairies and (not cc_is_zen), [_resolve_bin("aither-desktop"), "set-ui", "fairies", "--open"]),
                     ("✦ Zen Mode", "Zen Mode — distraction-free desktop with aitherium.com/os/?mode=overlay", cc_is_zen, [_resolve_bin("aither-desktop"), "set-layout", "zen"]),
                 )):
                     mb = Gtk.Button(label=lbl_m)
@@ -6327,9 +6329,12 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                     if is_act_m:
                         mb.add_css_class("accent")
                     mb.connect("clicked", lambda _b, _c=cmd_m: (_launch_detached(_c), _hide_window()))
-                    ui_m_grid.attach(mb, idx_m % 2, idx_m // 2, 1, 1)
+                    if idx_m == 4:
+                        ui_m_grid.attach(mb, 0, 2, 2, 1)
+                    else:
+                        ui_m_grid.attach(mb, idx_m % 2, idx_m // 2, 1, 1)
                 body_box.append(ui_m_grid)
-                if not cc_is_uprize and not cc_is_hearth:
+                if not cc_is_uprize and not cc_is_hearth and not cc_is_fairies:
                     cc_mods = dcfg_cc.get("modules") if isinstance(dcfg_cc.get("modules"), dict) else {}
                     cc_hb_on = bool(cc_mods.get("mmo_hotbar", False)) and (
                         (not cc_is_zen) or bool(dcfg_cc.get("mmo_hotbar_user_enabled", False))

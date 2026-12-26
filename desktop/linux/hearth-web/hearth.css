@@ -80,6 +80,346 @@ body[data-shell="uprizeos"] {
   --shell-bottom-pad: 64px;
 }
 
+/* Stage 4: FAIRIES — HPC Supercomputer Cluster OS (fairies.space local) */
+body[data-shell="fairies"] {
+  --bg-void: #03040a;
+  --bg-deep: #070a18;
+  --card-bg: rgba(10, 14, 28, 0.92);
+  --card-bg-hover: rgba(15, 22, 42, 0.97);
+  --amber: #e8b04a;
+  --terracotta: #38bdf8;
+  --gold: #ffd479;
+  --clay: #a78bfa;
+  --accent-rgb: 232, 176, 74;
+  --sec-rgb: 56, 189, 248;
+  --glow-rgb: 56, 189, 248;
+  --text-bright: #f6f8ff;
+  --text-soft: #d7e2f5;
+  --text-muted: #8b9bb8;
+  --text-dim: #5c6c89;
+  --shell-bottom-pad: 0px;
+}
+
+.hpc-tier-bar {
+  display: none;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  pointer-events: auto;
+}
+
+body[data-shell="fairies"] .hpc-tier-bar {
+  display: flex;
+}
+
+.hpc-telemetry-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(8, 12, 24, 0.82);
+  border: 1px solid rgba(232, 176, 74, 0.32);
+  color: var(--text-soft);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.02em;
+  max-width: min(94vw, 860px);
+  text-align: center;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+.hpc-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #38bdf8;
+  box-shadow: 0 0 10px rgba(56, 189, 248, 0.85);
+  flex-shrink: 0;
+}
+
+.hpc-tier-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.hpc-action-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  background: rgba(12, 17, 34, 0.85);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  color: var(--text-bright);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  text-decoration: none;
+  cursor: pointer;
+  transition: border-color 0.16s ease, background 0.16s ease, transform 0.12s ease;
+}
+
+.hpc-action-chip:hover {
+  border-color: rgba(232, 176, 74, 0.72);
+  background: rgba(22, 30, 56, 0.94);
+  transform: translateY(-1px);
+}
+
+.hpc-action-primary {
+  background: rgba(232, 176, 74, 0.18);
+  border-color: rgba(232, 176, 74, 0.56);
+  color: #ffd479;
+}
+
+.pop-mode-btn-wide {
+  grid-column: span 2;
+}
+
+/* FAIRIES Tier 4 Supercomputer Cluster Command HUD */
+.fairies-cluster-hud {
+  display: none;
+  position: absolute;
+  inset: 138px 22px 84px 22px;
+  grid-template-columns: minmax(248px, 292px) 1fr minmax(248px, 292px);
+  grid-template-rows: 1fr auto;
+  gap: 14px 18px;
+  pointer-events: none;
+  z-index: 12;
+  align-items: center;
+}
+
+body[data-shell="fairies"][data-scene="seed"] .fairies-cluster-hud {
+  display: grid;
+}
+
+.fairies-hud-col {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 13px;
+  border-radius: 14px;
+  background: rgba(7, 10, 22, 0.78);
+  border: 1px solid rgba(232, 176, 74, 0.24);
+  backdrop-filter: blur(14px);
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.56);
+  pointer-events: auto;
+  max-height: 100%;
+  overflow-y: auto;
+}
+
+.fairies-hud-right {
+  border-color: rgba(56, 189, 248, 0.24);
+}
+
+.fairies-hud-kicker {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.11em;
+  color: #cbd5e1;
+  padding-bottom: 5px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.fairies-led {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #e8b04a;
+  box-shadow: 0 0 9px rgba(232, 176, 74, 0.85);
+  flex-shrink: 0;
+}
+
+.fairies-led.sky {
+  background: #38bdf8;
+  box-shadow: 0 0 9px rgba(56, 189, 248, 0.85);
+}
+
+.fairies-led.em {
+  background: #34d399;
+  box-shadow: 0 0 9px rgba(52, 211, 153, 0.85);
+}
+
+.fairies-rack-list,
+.fairies-planes-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.fairies-node-card,
+.fairies-plane-card {
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(13, 18, 40, 0.74);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  transition: border-color 0.16s ease, background 0.16s ease;
+}
+
+.fairies-node-card:hover,
+.fairies-plane-card:hover {
+  border-color: rgba(232, 176, 74, 0.42);
+  background: rgba(19, 26, 54, 0.90);
+}
+
+.fairies-node-card.is-self {
+  border-color: rgba(232, 176, 74, 0.45);
+  background: linear-gradient(135deg, rgba(232, 176, 74, 0.10), rgba(13, 18, 40, 0.86));
+}
+
+.fairies-node-top,
+.fairies-plane-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.fairies-node-name,
+.fairies-plane-title {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #f6f8ff;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fairies-node-badge,
+.fairies-plane-stat {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.14);
+  border: 1px solid rgba(56, 189, 248, 0.34);
+  color: #7dd3fc;
+  flex-shrink: 0;
+}
+
+.fairies-node-badge.live {
+  background: rgba(52, 211, 153, 0.14);
+  border-color: rgba(52, 211, 153, 0.40);
+  color: #6ee7b7;
+}
+
+.fairies-node-badge.gold {
+  background: rgba(232, 176, 74, 0.16);
+  border-color: rgba(232, 176, 74, 0.45);
+  color: #ffd479;
+}
+
+.fairies-node-sub,
+.fairies-plane-meta {
+  margin-top: 3px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: #8b9bb8;
+  line-height: 1.35;
+}
+
+.fairies-plane-id {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: #e8b04a;
+}
+
+.fairies-meter {
+  margin-top: 5px;
+  height: 4px;
+  width: 100%;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.fairies-meter-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #e8b04a, #38bdf8);
+  transition: width 0.35s ease;
+}
+
+.fairies-kpi-dock {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  max-width: min(980px, 100%);
+  width: 100%;
+  margin: 0 auto;
+  pointer-events: auto;
+}
+
+.fairies-kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 9px 12px;
+  border-radius: 12px;
+  background: rgba(7, 10, 22, 0.80);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  backdrop-filter: blur(14px);
+}
+
+.fairies-kpi-k {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.10em;
+  color: #8b9bb8;
+}
+
+.fairies-kpi-v {
+  font-family: var(--font-mono);
+  font-size: 13.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: #f6f8ff;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fairies-kpi-v.gold { color: #ffd479; }
+.fairies-kpi-v.sky { color: #7dd3fc; }
+.fairies-kpi-v.em { color: #6ee7b7; }
+
+.fairies-kpi-s {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: #6b7c9c;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (max-width: 1120px) {
+  .fairies-cluster-hud {
+    grid-template-columns: 1fr;
+    inset: 148px 16px 88px 16px;
+  }
+  .fairies-hud-col {
+    display: none;
+  }
+  .fairies-kpi-dock {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 * {
   box-sizing: border-box;
   user-select: none;
@@ -1443,9 +1783,16 @@ input[type="number"] {
 
 .stage-toggle:hover,
 body[data-scene="cards"] .stage-toggle,
-body[data-shell="aitheros"] .stage-toggle {
+body[data-shell="aitheros"] .stage-toggle,
+body[data-shell="fairies"] .stage-toggle {
   opacity: 0.98;
-  border-color: rgba(var(--accent-rgb), 0.34);
+  border-color: rgba(var(--accent-rgb), 0.38);
+}
+
+.stage-btn[data-stage="fairies"].active {
+  background: linear-gradient(135deg, rgba(232, 176, 74, 0.28), rgba(56, 189, 248, 0.22));
+  border-color: rgba(232, 176, 74, 0.72);
+  color: #ffe3a3;
 }
 
 .stage-btn {

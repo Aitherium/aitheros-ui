@@ -1425,8 +1425,9 @@ DEFAULT_AWNIX_ROLODEX: List[Dict[str, Any]] = [
     {"id": "openaw-workspaces", "title": "openAW Workspaces", "subtitle": "Sovereign Team Workspaces, Private Projects, Tasks, Docs & Onboarding", "kind": "url", "target": "https://www.openaw.org/", "deck": "Ops", "favorite": True, "openMode": "window", "order": 24},
     {"id": "proton-mail", "title": "Proton Mail", "subtitle": "Official Encrypted Email & Calendar (1st Official 3rd-Party App)", "kind": "app", "target": "proton-mail", "deck": "Ops", "favorite": True, "openMode": "window", "order": 25},
     {"id": "obsidian-company-brain", "title": "Obsidian Company Brain", "subtitle": "Interactive Knowledge Graph Vault (People · Projects · Certs · Packs)", "kind": "app", "target": "obsidian", "deck": "Ops", "favorite": True, "openMode": "window", "order": 27},
-    {"id": "hearth-desktop", "title": "Aither Hearth (Family Seed Desktop)", "subtitle": "Switch to calm bioluminescent Family Seed desktop theme (side-by-side AitherOS, Zen & UprizeOS)", "kind": "app", "target": "hearth-desktop", "deck": "Ops", "favorite": True, "openMode": "window", "order": 28},
+    {"id": "hearth-desktop", "title": "Aither Hearth (Family Seed Desktop)", "subtitle": "Switch to calm bioluminescent Family Seed desktop theme (side-by-side AitherOS, UprizeOS, FAIRIES & Zen)", "kind": "app", "target": "hearth-desktop", "deck": "Ops", "favorite": True, "openMode": "window", "order": 28},
     {"id": "uprizeos", "title": "UprizeOS (Spatial AI Desktop)", "subtitle": "Switch the whole OS theme (emerald Dark Glass, wallpaper, Waybar, GTK, Activity radial) & open UprizeOS Spatial UI (BeadSpace, Globe, A2UI)", "kind": "app", "target": "uprizeos", "deck": "Ops", "favorite": True, "openMode": "window", "order": 28},
+    {"id": "fairies-desktop", "title": "FAIRIES (HPC Supercomputer Cluster OS)", "subtitle": "Switch to local fairies.space Tier 4 HPC Desktop, /hpc Topology & Estimator, awzeal-3fs & MoLoRA receipts", "kind": "app", "target": "fairies-desktop", "deck": "Ops", "favorite": True, "openMode": "window", "order": 28},
     {"id": "gargtracker", "title": "GargTracker & Resume Forge", "subtitle": "Employee Certs, TC, 3-Source Epoch Rebuild & SF330 DOCX/PDF Resumes (:8792)", "kind": "url", "target": "http://127.0.0.1:8792/", "deck": "Ops", "favorite": True, "openMode": "window", "order": 28},
     {"id": "aither-deck", "title": "Aither Deck", "subtitle": "Obsidian audio player, Web Audio visualizer, ACE Music V1 Flash & Share Vault", "kind": "app", "target": "music", "deck": "Play", "favorite": True, "openMode": "window", "order": 29},
     {"id": "vlc", "title": "VLC Media Player", "subtitle": "Native local audio & video player (MP3, FLAC, MKV, MP4, streams)", "kind": "app", "target": "vlc", "deck": "Play", "favorite": True, "openMode": "window", "order": 30},
@@ -1591,6 +1592,8 @@ def rolodex_cmd_for_item(item: Dict[str, Any]) -> str:
         "support": str(_bin / "awnix-support") if (_bin / "awnix-support").exists() else "awnix-support",
         "hearth-desktop": f"{_bin / 'aither-desktop'} set-ui hearth --open" if (_bin / "aither-desktop").exists() else "aither-desktop set-ui hearth --open",
         "uprizeos": f"{_bin / 'aither-desktop'} set-ui uprizeos --open" if (_bin / "aither-desktop").exists() else "aither-desktop set-ui uprizeos --open",
+        "fairies-desktop": f"{_bin / 'aither-desktop'} set-ui fairies --open" if (_bin / "aither-desktop").exists() else "aither-desktop set-ui fairies --open",
+        "fairies": f"{_bin / 'aither-desktop'} set-ui fairies --open" if (_bin / "aither-desktop").exists() else "aither-desktop set-ui fairies --open",
         "gargtracker": _open_web_cmd("http://127.0.0.1:8792/"),
         "certtracker": _open_web_cmd("http://127.0.0.1:8792/"),
         "awbeam": f"{_bin / 'awnix-remote'} connect" if (_bin / "awnix-remote").exists() else "awnix-remote connect",
@@ -2145,13 +2148,22 @@ def read_theme_palette(home: Optional[Path] = None) -> Dict[str, str]:
         desk_p = h / ".config/awnix/desktop.json"
         if desk_p.is_file():
             desk = json.loads(desk_p.read_text(encoding="utf-8", errors="ignore"))
-            if isinstance(desk, dict) and str(desk.get("ui_shell") or "").strip().lower() in ("uprizeos", "uprize", "activity"):
-                pal["accent"] = "#10B981"
-                pal["accent_alt"] = "#F97316"
-                pal["deep"] = "#080A0C"
-                pal["surface"] = "#141920"
-                pal["kicker_brand"] = "UPRIZEOS"
-                pal["kicker_glyph"] = "▲"
+            if isinstance(desk, dict):
+                sh_low = str(desk.get("ui_shell") or "").strip().lower()
+                if sh_low in ("uprizeos", "uprize", "activity"):
+                    pal["accent"] = "#10B981"
+                    pal["accent_alt"] = "#F97316"
+                    pal["deep"] = "#080A0C"
+                    pal["surface"] = "#141920"
+                    pal["kicker_brand"] = "UPRIZEOS"
+                    pal["kicker_glyph"] = "▲"
+                elif sh_low in ("fairies", "fairiesos", "fairies.space", "hpc"):
+                    pal["accent"] = "#E8B04A"
+                    pal["accent_alt"] = "#38BDF8"
+                    pal["deep"] = "#040610"
+                    pal["surface"] = "#0D1228"
+                    pal["kicker_brand"] = "FAIRIES"
+                    pal["kicker_glyph"] = "✦"
     except Exception:
         pass
     try:
