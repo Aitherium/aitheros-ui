@@ -497,12 +497,12 @@
     const isPro = mode === "aitheros";
     const isFairies = mode === "fairies";
     let title = isFairies
-      ? "FAIRIES · Supercomputer Cluster OS."
+      ? "FAIRIES · Frontier Artificial Intelligence Research in Ethical Sciences."
       : (isPro
         ? "AitherOS. Expanded from your seed."
         : "An empty canvas. Nothing here until you ask.");
     let sub = isFairies
-      ? "Tier 4 HPC · awnix × awsh × awdk + Aitherium · awzeal-core + awzeal-3fs KV · Certified MoLoRA"
+      ? "Supercomputer Cluster OS · Tier 4 HPC · awnix × awsh × awdk + Aitherium · awzeal-core + awzeal-3fs KV · Certified MoLoRA"
       : "";
 
     if (state.headlineOverride) {
