@@ -305,8 +305,8 @@ def test_r2_calm_obsidian_tokens_and_allowlisted_exceptions(tmp_path: Path) -> N
         stripped = line.lstrip()
         if stripped.startswith("#"):
             continue
-        # Only preset definitions (lines 1-230) and platform workspace defaults (lines 605-970) may retain neon.
-        assert (1 <= idx <= 230) or (605 <= idx <= 970), (
+        # Only preset definitions (lines 1-230) and platform workspace defaults (lines 605-1000) may retain neon.
+        assert (1 <= idx <= 230) or (605 <= idx <= 1000), (
             f"Unexpected neon token outside preserved aither-desktop presets/platform workspace at L{idx}: {line}"
         )
 

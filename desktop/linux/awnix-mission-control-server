@@ -26,6 +26,7 @@ import hmac
 import html
 import http.server
 import io
+import ipaddress
 import json
 import math
 import os
@@ -10751,6 +10752,34 @@ refreshAll();
 </html>"""
 
 
+def _mc_is_trusted_origin(origin: str) -> bool:
+    raw = (origin or "").strip()
+    if not raw or raw.lower() == "null":
+        return False
+    try:
+        parsed = urllib.parse.urlparse(raw)
+    except ValueError:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    scheme = (parsed.scheme or "").lower()
+    if scheme in ("chrome-extension", "moz-extension", "aither"):
+        return bool(parsed.netloc) and not parsed.params and not parsed.query and not parsed.fragment
+    if scheme in ("http", "https"):
+        if parsed.params or parsed.query or parsed.fragment or parsed.path not in ("", "/"):
+            return False
+        host = (parsed.hostname or "").lower()
+        if not host:
+            return False
+        if host == "localhost":
+            return True
+        try:
+            return ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            return False
+    return False
+
+
 class MCHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
         pass
@@ -10772,11 +10801,18 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
     ) -> None:
         self._send(code, json.dumps(obj).encode("utf-8"), "application/json", extra_headers=extra_headers)
 
+    def _is_trusted_post_origin(self) -> bool:
+        sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sec_fetch == "cross-site":
+            return False
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin:
+            return _mc_is_trusted_origin(origin)
+        return True
+
     def _stack_cors_headers(self) -> Dict[str, str]:
         origin = (self.headers.get("Origin") or "").strip()
-        allow = "http://127.0.0.1:9446"
-        if origin.startswith(("http://127.0.0.1:", "http://localhost:", "chrome-extension://", "moz-extension://", "aither://")):
-            allow = origin
+        allow = origin if _mc_is_trusted_origin(origin) else "http://127.0.0.1:9446"
         return {
             "Access-Control-Allow-Origin": allow,
             "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
@@ -10785,6 +10821,11 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
         }
 
     def do_OPTIONS(self) -> None:
+        sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        origin = (self.headers.get("Origin") or "").strip()
+        if sec_fetch == "cross-site" or (origin and not _mc_is_trusted_origin(origin)):
+            self._json(403, {"ok": False, "error": "forbidden origin"})
+            return
         parsed_u = urllib.parse.urlparse(self.path)
         if parsed_u.path.startswith("/api/stack/"):
             self._send(204, b"", "text/plain", extra_headers=self._stack_cors_headers())
@@ -11308,6 +11349,9 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
         self._send(404, b"Not found", "text/plain")
 
     def do_POST(self) -> None:
+        if not self._is_trusted_post_origin():
+            self._json(403, {"ok": False, "error": "forbidden origin"})
+            return
         p = urllib.parse.urlparse(self.path).path
         n = int(self.headers.get("Content-Length", "0"))
         data = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}

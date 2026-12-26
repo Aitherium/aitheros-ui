@@ -281,6 +281,7 @@ ENV_D_SUBDIR = "environment.d"
 BASHRC_D_SUBDIR = "bashrc.d"
 PWSH_PROFILE_SUBDIR = "pwsh"
 SYSTEMD_DROPINS_SUBDIR = "systemd-dropins"
+GLOBAL_SYSTEMD_USER_DIR = Path("/usr/lib/systemd/user")
 TOKENS_SUBDIR = "tokens"
 PACKS_SUBDIR = "packs"
 EXTENSIONS_SUBDIR = "extensions"
@@ -400,7 +401,7 @@ ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
     ("aither-nexus.service", frozenset({"awnix-nexus-server", "aither-nexus.service"})),
     ("aither-search.service", frozenset({"awnix-aithersearch", "aither-search.service"})),
     ("awnix-fairy-voice.service", frozenset({"awnix-fairy-voice", "awnix_vision_predict.py", "awnix_hello_sync.py"})),
-    ("awnix-voice-remote.service", frozenset({"awnix-voice-remote"})),
+    ("awnix-voice-remote.service", frozenset({"awnix-voice-remote", "05-local-bin.conf"})),
     ("awnix-remote.service", frozenset({"awnix-remote", "awnix-remote.service", "awnix_xr_input.py"})),
     ("awnix-support-hud.service", frozenset({"awnix-support-hud", "awnix-support-hud.service"})),
     ("awnix-xr.service", frozenset({"awnix-xr", "awnix-xr.service", "awnix_xr_input.py", "awnix_xr_gestures.py", "awnix_xr_accessibility.py"})),
@@ -465,6 +466,28 @@ ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
     ),
 )
 TASKBAR_RESTART_TRIGGERS = frozenset({"waybar-taskbar.jsonc", "waybar-taskbar.css", "awnix-taskbar-top.service"})
+SYSTEM_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
+    (
+        "awnix-mission-control.service",
+        frozenset(
+            {
+                "awnix-mission-control-server",
+                "awnix-mission-control.service",
+                "awnix_agent_apps.py",
+                "awnix_agent_apps_ui.py",
+                "awnix_calendar_store.py",
+                "awnix_stack_api.py",
+                "awnix_studio_native.py",
+                "awnix_sso.py",
+                "dreams_sense_viewer.py",
+                "a2a_mesh.py",
+                "cognitive_console.py",
+                "awnix_mesh_controller.py",
+            }
+        ),
+    ),
+    ("awnix-voice-remote-pc.service", frozenset({"awnix-voice-remote"})),
+)
 AWZEAL_SPECIALIST_LORAS: Tuple[Dict[str, Any], ...] = (
     {
         "name": "aitherzeal-voice-agent-v3-lora.gguf",
@@ -1944,6 +1967,14 @@ def _collect_artifact_plan(
                 continue
             for src in sorted(d_dir.iterdir()):
                 if src.is_file() and not src.name.startswith("."):
+                    if (
+                        d_dir.name == "awnix-voice-remote.service.d"
+                        and src.name == "05-local-bin.conf"
+                    ):
+                        if not (GLOBAL_SYSTEMD_USER_DIR / "awnix-voice-remote.service").is_file():
+                            continue
+                        if (unit_dir / "awnix-voice-remote.service").exists():
+                            continue
                     plan.append((src, unit_dir / d_dir.name / src.name, 0o644, "systemd", f"systemd/{d_dir.name}/{src.name}"))
 
     for src in sorted(source_linux_dir.glob(DESKTOP_GLOB)):
@@ -4494,6 +4525,21 @@ def run_checkin(
         return 0, receipt
 
     if cfg.get("approval_required") and not approved:
+        prev_rc = _read_json_dict(rc_path)
+        preserved_rev = str(prev_rc.get("last_converged_git_rev") or "").strip()
+        if not preserved_rev and prev_rc.get("status") in ("converged", "up_to_date"):
+            preserved_rev = str(prev_rc.get("git_rev") or "").strip()
+        if not preserved_rev:
+            ro_cache_dir = Path(cfg["repo_cache_dir"]).expanduser()
+            if (ro_cache_dir / ".git").exists():
+                rc_ro, out_ro, _ = run_cmd(["git", "-C", str(ro_cache_dir), "rev-parse", "HEAD"], timeout=10)
+                if rc_ro == 0 and out_ro.strip():
+                    preserved_rev = out_ro.strip()
+        preserved_ts = str(
+            prev_rc.get("last_converged_timestamp")
+            or (prev_rc.get("timestamp") if prev_rc.get("status") in ("converged", "up_to_date") else "")
+            or ""
+        )
         awzeal_snap = check_awzeal_posture(h, cfg, dry_run=True, probe_fn=awzeal_probe_fn)
         bootc_snap = check_bootc_lane(cfg, dry_run=True, converge_os=False, approved=False, run_cmd=run_cmd)
         packs_snap, skills_snap = sync_tenant_packs_and_skills(h, cfg, dry_run=True, http_opener=http_opener)
@@ -4513,7 +4559,9 @@ def run_checkin(
             "tenant_id": cfg.get("tenant_id", "tnt_aitherium"),
             "approval_required": True,
             "approved": False,
-            "git_rev": "",
+            "git_rev": preserved_rev,
+            "last_converged_git_rev": preserved_rev,
+            "last_converged_timestamp": preserved_ts,
             "changed_files": [],
             "unchanged_count": 0,
             "reloaded_units": [],
@@ -5057,6 +5105,15 @@ def run_checkin(
                 run_cmd(["systemctl", "--user", "restart", unit_name], timeout=15, env=s_env)
                 reloaded_units.append(unit_name)
 
+        if os.geteuid() == 0:
+            for sys_unit, triggers in SYSTEM_UNIT_RESTART_TRIGGERS:
+                if not (restart_triggers & triggers):
+                    continue
+                rc_su, out_su, _ = run_cmd(["systemctl", "is-active", sys_unit], timeout=10, env=s_env)
+                if rc_su == 0 and out_su.strip() == "active":
+                    run_cmd(["systemctl", "restart", sys_unit], timeout=15, env=s_env)
+                    reloaded_units.append(f"system:{sys_unit}")
+
         if "awnix-mission-control-server" in changed_names and shutil.which("hyprctl"):
             _close_windows_by_class_patterns(
                 (r"^chrome-127\.0\.0\.1__copilot_sidepanel\.html-Default$",),
@@ -5281,6 +5338,8 @@ def run_checkin(
         "layout_mode": layout_mode,
         "prev_git_rev": prev_rev,
         "git_rev": git_rev,
+        "last_converged_git_rev": git_rev,
+        "last_converged_timestamp": ts,
         "git_detail": git_detail,
         "changed_files": changed_files,
         "unchanged_count": unchanged_count,

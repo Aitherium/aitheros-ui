@@ -193,3 +193,86 @@ def test_console_ui_win_controls_and_zero_raw_hyprctl():
     html = con._render_console_html()
     for token in ('id="btn-win-min"', 'id="btn-win-max"', 'id="btn-win-close"', 'id="awnix-modal"', "/api/win/close", "/api/win/minimize", "/api/win/fullscreen"):
         assert token in html
+
+
+def test_mission_control_post_and_options_csrf_guard():
+    import http.client
+    import threading
+
+    mc = _load("mc_csrf_test", "awnix-mission-control-server")
+    srv = mc.ThreadingHTTPServer(("127.0.0.1", 0), mc.MCHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        with mock.patch.object(mc, "_mc_handle_win_control", return_value=(200, {"ok": True})) as win_mock:
+            bad_headers_list = [
+                {"Origin": "https://evil.example"},
+                {"Origin": "http://127.0.0.1.evil.com"},
+                {"Origin": "http://127.0.0.1:9446@evil.com"},
+                {"Origin": "http://localhost.evil.com"},
+                {"Origin": "null"},
+                {"Sec-Fetch-Site": "cross-site"},
+            ]
+            for extra in bad_headers_list:
+                for path in ("/api/win/close", "/api/action"):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    conn.request("POST", path, body=b"{}", headers={"Host": f"127.0.0.1:{port}", "Content-Type": "application/json", **extra})
+                    resp = conn.getresponse()
+                    resp.read()
+                    assert resp.status == 403, f"Expected 403 for {extra} on POST {path}, got {resp.status}"
+                    if "Origin" in extra:
+                        assert resp.getheader("Access-Control-Allow-Origin") != extra["Origin"]
+                    conn.close()
+
+            assert win_mock.call_count == 0
+
+            for extra in bad_headers_list:
+                for path in ("/api/win/close", "/api/stack/work"):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    conn.request("OPTIONS", path, headers={"Host": f"127.0.0.1:{port}", **extra})
+                    resp = conn.getresponse()
+                    resp.read()
+                    assert resp.status == 403, f"Expected 403 for {extra} on OPTIONS {path}, got {resp.status}"
+                    assert resp.getheader("Access-Control-Allow-Origin") is None
+                    conn.close()
+
+            # Same-origin loopback POST passes
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request(
+                "POST",
+                "/api/win/close",
+                body=b"{}",
+                headers={
+                    "Host": f"127.0.0.1:{port}",
+                    "Origin": f"http://127.0.0.1:{port}",
+                    "Sec-Fetch-Site": "same-origin",
+                    "Content-Type": "application/json",
+                },
+            )
+            resp = conn.getresponse()
+            resp.read()
+            assert resp.status == 200
+            conn.close()
+
+            # Origin-less local POST passes
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("POST", "/api/win/minimize", body=b"{}", headers={"Host": f"127.0.0.1:{port}", "Content-Type": "application/json"})
+            resp = conn.getresponse()
+            resp.read()
+            assert resp.status == 200
+            conn.close()
+            assert win_mock.call_count == 2
+
+            # Trusted OPTIONS /api/stack/work reflects trusted origin
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("OPTIONS", "/api/stack/work", headers={"Host": f"127.0.0.1:{port}", "Origin": f"http://127.0.0.1:{port}"})
+            resp = conn.getresponse()
+            resp.read()
+            assert resp.status == 204
+            assert resp.getheader("Access-Control-Allow-Origin") == f"http://127.0.0.1:{port}"
+            conn.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
