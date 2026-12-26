@@ -27,6 +27,7 @@ from typing import Any, Dict, List, Optional
 
 HEARTH_ALIASES = frozenset({"hearth", "family", "seed", "aither-hearth"})
 UPRIZE_ALIASES = frozenset({"uprizeos", "uprize", "activity"})
+FAIRIES_ALIASES = frozenset({"fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc"})
 
 
 def normalize_ui_shell(raw: Any) -> str:
@@ -35,6 +36,8 @@ def normalize_ui_shell(raw: Any) -> str:
         return "hearth"
     if val in UPRIZE_ALIASES:
         return "uprizeos"
+    if val in FAIRIES_ALIASES:
+        return "fairies"
     return "aitheros"
 
 
@@ -114,7 +117,7 @@ def _brand_waybar_text(raw_text: str, ui_shell: str = "", brand: str = "") -> st
     sh = normalize_ui_shell(ui_shell) if ui_shell else ""
     br = str(brand or "").strip()
     is_garg = "garg" in br.lower()
-    if not is_garg and sh not in ("hearth", "uprizeos"):
+    if not is_garg and sh not in ("hearth", "uprizeos", "fairies"):
         return raw_text
     try:
         parsed = json.loads(raw_text)
@@ -131,9 +134,12 @@ def _brand_waybar_text(raw_text: str, ui_shell: str = "", brand: str = "") -> st
             elif sh == "uprizeos":
                 menu["format"] = "▲ UprizeOS"
                 menu["tooltip-format"] = "UprizeOS Activity Launcher (Super+Space) · Right-click: Telescoping Radial"
+            elif sh == "fairies":
+                menu["format"] = "✦ FAIRIES"
+                menu["tooltip-format"] = "FAIRIES HPC Cluster OS Launcher (Super+Space) · Right-click: Radial"
         awsh = parsed.get("custom/awsh")
         if isinstance(awsh, dict):
-            label = (br or "GargBot") if is_garg else ("Hearth" if sh == "hearth" else "UprizeOS")
+            label = (br or "GargBot") if is_garg else ("Hearth" if sh == "hearth" else ("FAIRIES" if sh == "fairies" else "UprizeOS"))
             awsh["tooltip-format"] = f"Ask {label} (Super+A)"
         return json.dumps(parsed, indent=4, ensure_ascii=False) + "\n"
     except Exception:
@@ -193,6 +199,7 @@ def read_desktop_state(desktop_cfg: Optional[Path] = None) -> Dict[str, Any]:
         "ui_shell": "aitheros",
         "is_hearth": False,
         "is_uprize": False,
+        "is_fairies": False,
         "canvas_enabled": True,
         "legacy_cairo_canvas": False,
         "brand": "",
@@ -208,11 +215,13 @@ def read_desktop_state(desktop_cfg: Optional[Path] = None) -> Dict[str, Any]:
         ui_shell = normalize_ui_shell(d.get("ui_shell"))
         is_hearth = ui_shell == "hearth"
         is_uprize = ui_shell == "uprizeos"
+        is_fairies = ui_shell == "fairies"
         lm = str(d.get("layout_mode") or "").strip().lower()
         mods = d.get("modules") if isinstance(d.get("modules"), dict) else {}
         is_zen = (lm in ("minimal", "zen")) or (
             d.get("layout_mode") is None
             and not is_hearth
+            and not is_fairies
             and not mods.get("left_rail", True)
             and not mods.get("mmo_hotbar", True)
         )
@@ -225,6 +234,7 @@ def read_desktop_state(desktop_cfg: Optional[Path] = None) -> Dict[str, Any]:
             "ui_shell": ui_shell,
             "is_hearth": is_hearth,
             "is_uprize": is_uprize,
+            "is_fairies": is_fairies,
             "canvas_enabled": bool(mods.get("canvas", True)),
             "legacy_cairo_canvas": bool(d.get("legacy_cairo_canvas", False)),
             "brand": str(d.get("brand") or "").strip(),
@@ -244,9 +254,9 @@ def read_desktop_modes(desktop_cfg: Optional[Path] = None) -> tuple[bool, str]:
 
 
 def effective_bar_mode(is_zen: bool, top_bar_mode: str, *, ui_shell: str = "") -> str:
-    """Zen Mode and Hearth Mode stop Row 2 taskbar, so always use unified single bar with inline window tabs."""
-    is_hearth = bool(ui_shell) and normalize_ui_shell(ui_shell) == "hearth"
-    return "single" if (top_bar_mode == "single" or is_zen or is_hearth) else "dual"
+    """Zen Mode, Hearth Mode, and FAIRIES Mode stop Row 2 taskbar, so always use unified single bar with inline window tabs."""
+    sh = normalize_ui_shell(ui_shell) if ui_shell else ""
+    return "single" if (top_bar_mode == "single" or is_zen or sh in ("hearth", "fairies")) else "dual"
 
 
 def _load_aither_desktop_module(script_dir: Optional[Path] = None):
@@ -494,6 +504,19 @@ def _sync_awdive_theme_boot(
             "accent": "#10b981",
             "accent_alt": "#f97316",
         }
+    elif ui_shell == "fairies":
+        payload = {
+            "ui_shell": "fairies",
+            "preset": "fairies",
+            "layout_mode": "zen" if is_zen else "command",
+            "brand_name": "Zen · FAIRIES" if is_zen else "✦ FAIRIES",
+            "kicker_brand": "ZEN · FAIRIES" if is_zen else "FAIRIES",
+            "kicker_glyph": "✦",
+            "bg_deep": "#040610",
+            "bg_base": "#060917",
+            "accent": "#e8b04a",
+            "accent_alt": "#38bdf8",
+        }
     else:
         payload = {
             "ui_shell": "aitheros",
@@ -549,6 +572,7 @@ def sync_boot_surfaces(
     ui_shell = normalize_ui_shell(state.get("ui_shell"))
     is_hearth = ui_shell == "hearth"
     is_uprize = ui_shell == "uprizeos"
+    is_fairies = ui_shell == "fairies"
     canvas_enabled = bool(state.get("canvas_enabled", True))
     brand = str(state.get("brand") or "")
 
@@ -570,13 +594,13 @@ def sync_boot_surfaces(
         actions["hearth_css_updated"] = ensure_hearth_waybar_css(home=h, script_dir=script_dir)
 
     has_hearth_bin = (h / ".local" / "bin" / "awnix-hearth-desktop").exists()
-    use_living_seed = is_hearth or (not is_uprize and has_hearth_bin and not bool(state.get("legacy_cairo_canvas", False)))
+    use_living_seed = is_hearth or is_fairies or (not is_uprize and has_hearth_bin and not bool(state.get("legacy_cairo_canvas", False)))
 
     has_systemctl = bool(shutil.which("systemctl"))
     hearth_stops_stage = is_hearth and (not is_zen) and (not _stage_hearth_opt_in(h))
     if has_systemctl:
         stop_units: List[str] = ["awnix-waybar-top.service", "awnix-taskbar-top.service", "awnix-os-overlay.service"]
-        if is_hearth:
+        if is_hearth or is_fairies:
             if hearth_stops_stage:
                 stage_bin = h / ".local" / "bin" / "awnix-stage"
                 if stage_bin.is_file():
@@ -649,6 +673,7 @@ def sync_boot_surfaces(
         is_zen
         and (not is_hearth)
         and (not is_uprize)
+        and (not is_fairies)
         and bool((state.get("modules") or {}).get("mmo_hotbar", False))
         and bool(state.get("mmo_hotbar_user_enabled", False))
         and (not bool(state.get("mmo_hotbar_user_disabled", False)))
@@ -657,11 +682,12 @@ def sync_boot_surfaces(
         is_zen
         and (not is_hearth)
         and (not is_uprize)
+        and (not is_fairies)
         and (not zen_wants_hotbar)
         and (not bool(state.get("bottom_dock_user_disabled", False)))
     )
     stray_patterns: List[str] = []
-    if is_hearth or is_zen or is_uprize:
+    if is_hearth or is_zen or is_uprize or is_fairies:
         stray_patterns.extend([
             "awnix-shell-mode --left-rail",
             "awnix-shell-mode --right-handle",
@@ -677,7 +703,7 @@ def sync_boot_surfaces(
     if stray_patterns:
         actions["killed_pids"] = _terminate_stray_processes(stray_patterns)
 
-    if is_hearth or is_uprize or (is_zen and not zen_wants_dock):
+    if is_hearth or is_uprize or is_fairies or (is_zen and not zen_wants_dock):
         _clear_bottom_reserve()
         actions["cleared_bottom_reserve"] = True
 

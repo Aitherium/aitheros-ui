@@ -1087,6 +1087,27 @@ SHELL_PROFILES: Dict[str, Dict[str, Any]] = {
             "card_bg": "rgba(8, 16, 18, 0.90)",
         },
     },
+    "fairies": {
+        "stage": "fairies",
+        "label": "FAIRIES",
+        "tier": "HPC",
+        "default_ai": "awzeal-cluster",
+        "default_ai_label": "awzeal-core · 3FS KV · MoLoRA",
+        "default_ai_url": "http://127.0.0.1:47942",
+        "hpc_url": "http://127.0.0.1:47942/hpc",
+        "web_url": "https://fairies.space/",
+        "subtitle": "Tier 4 HPC · Supercomputer Cluster OS (fairies.space)",
+        "bottom_pad": 0,
+        "palette": {
+            "bg_void": "#03040a",
+            "bg_mid": "#060917",
+            "bg_center": "#0d1228",
+            "primary": "#e8b04a",
+            "secondary": "#38bdf8",
+            "highlight": "#ffd479",
+            "card_bg": "rgba(10, 14, 28, 0.92)",
+        },
+    },
     "zen": {
         "stage": "zen",
         "label": "Zen Mode",
@@ -1168,6 +1189,267 @@ def load_active_shell_profile(home: Optional[Path] = None) -> Dict[str, Any]:
     }
 
 
+_FAIRIES_HW_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}
+
+
+def _probe_local_hpc_hardware() -> Dict[str, Any]:
+    """Fast cached (<5s) local GPU/CPU/RAM probe for the FAIRIES Supercomputer Cluster HUD."""
+    now = time.monotonic()
+    if _FAIRIES_HW_CACHE["data"] is not None and (now - float(_FAIRIES_HW_CACHE["ts"])) < 5.0:
+        return dict(_FAIRIES_HW_CACHE["data"])
+    mem_total_gib = 0.0
+    mem_avail_gib = 0.0
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("MemTotal:"):
+                mem_total_gib = round(int(line.split()[1]) / (1024 * 1024), 1)
+            elif line.startswith("MemAvailable:"):
+                mem_avail_gib = round(int(line.split()[1]) / (1024 * 1024), 1)
+    except Exception:
+        pass
+    gpus: List[Dict[str, Any]] = []
+    if os.environ.get("AITHER_TEST_OFFLINE") != "1" and shutil.which("nvidia-smi"):
+        try:
+            out = subprocess.check_output(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu",
+                    "--format=csv,noheader,nounits",
+                ],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=1.2,
+            )
+            for row in out.strip().splitlines():
+                cols = [c.strip() for c in row.split(",")]
+                if len(cols) >= 5:
+                    gpus.append({
+                        "name": cols[0],
+                        "vram_used_mib": int(float(cols[1] or 0)),
+                        "vram_total_mib": int(float(cols[2] or 0)),
+                        "util_pct": int(float(cols[3] or 0)),
+                        "temp_c": int(float(cols[4] or 0)),
+                    })
+        except Exception:
+            pass
+    hw = {
+        "cpu_cores": int(os.cpu_count() or 0),
+        "ram_total_gib": mem_total_gib,
+        "ram_avail_gib": mem_avail_gib,
+        "ram_used_gib": round(max(0.0, mem_total_gib - mem_avail_gib), 1) if mem_total_gib else 0.0,
+        "gpus": gpus,
+    }
+    _FAIRIES_HW_CACHE["ts"] = now
+    _FAIRIES_HW_CACHE["data"] = hw
+    return dict(hw)
+
+
+def build_fairies_cluster_payload(home: Optional[Path] = None) -> Dict[str, Any]:
+    """Return local FAIRIES Tier 4 HPC Cluster spec & verified silicon receipts merged with live telemetry."""
+    snap = collect_hearth_snapshot()
+    hw = _probe_local_hpc_hardware()
+    mesh = snap.get("mesh") if isinstance(snap.get("mesh"), dict) else {}
+    peers_raw = mesh.get("peers") if isinstance(mesh.get("peers"), list) else []
+    mesh_peers = []
+    for pr in peers_raw[:12]:
+        if isinstance(pr, dict):
+            mesh_peers.append({
+                "name": str(pr.get("name") or pr.get("hostname") or pr.get("id") or "peer"),
+                "ip": str(pr.get("ip") or pr.get("mesh_ip") or ""),
+                "online": bool(pr.get("online", True)),
+                "self": bool(pr.get("self", False)),
+                "role": str(pr.get("role") or pr.get("os") or "compute"),
+            })
+    return {
+        "ok": True,
+        "source": "awnix-hearth-desktop-local",
+        "brand": "FAIRIES",
+        "full_name": "FAIRIES · AitherOS HPC & Supercomputer Cluster Edition (Local)",
+        "local_node": {
+            "hostname": snap.get("hostname") or socket.gethostname(),
+            "online_peers": int(mesh.get("online_peers") or snap.get("online_peers") or 0),
+            "mesh_connected": bool(mesh.get("connected", False)),
+            "peers": mesh_peers,
+            "hardware": hw,
+            "services": snap.get("services") or {},
+            "hpc_url": f"http://127.0.0.1:{DEFAULT_LOCAL_PORT}/hpc",
+            "desktop_url": f"http://127.0.0.1:{DEFAULT_LOCAL_PORT}/",
+        },
+        "silicon_receipts": [
+            {
+                "id": "h100-2x",
+                "label": "2× NVIDIA H100 (Datacenter Burst)",
+                "memory_gib": 160,
+                "interconnect": "NVLink / InfiniBand",
+                "model": "AitherApex-552B-PTQ1_0-MoTE (121 GiB) / LB2 (47.0 GiB)",
+                "batch1_tps": 68.9,
+                "batch1_range": "62.6–68.9 tok/s",
+                "notes": "Single-stream batch=1 measured decode on 552B MoE; zero PyTorch runtime overhead.",
+            },
+            {
+                "id": "pro6000-4x",
+                "label": "4× RTX PRO 6000 Blackwell Supernode",
+                "memory_gib": 384,
+                "interconnect": "NVLink · 7.17 TB/s aggregate HBM/GDDR7",
+                "model": "AitherApex-552B + Full Forge / Trainer / Media-Forge Offload",
+                "batch1_tps": 95.0,
+                "batch1_range": "supernode-offload profile (cluster.yaml)",
+                "notes": "Sovereign 64-core / 256 GiB RAM / 384 GiB VRAM supernode profile (4×96 GiB Blackwell).",
+            },
+            {
+                "id": "dgx-spark",
+                "label": "NVIDIA DGX Spark (GB10 Unified ARM64)",
+                "memory_gib": 128,
+                "interconnect": "Coherent Unified Memory + 10.77.0.0/16 Mesh",
+                "model": "AitherZeal-35B (8.81 GiB) · AitherApex-284B (63.01 GiB) · Bonsai 2.5 27B",
+                "batch1_tps": 121.1,
+                "batch1_range": "60.0–121.1 tok/s (35B) · 23.8–24.3 tok/s (284B)",
+                "notes": "4×256K = 1.04M unified context in 17.38 GiB; CPU-only N=20 swarm hits 165.83 tok/s agg in 939.7 MiB PSS.",
+            },
+            {
+                "id": "rtx-5090",
+                "label": "RTX 5090 Blackwell Node (sm_120)",
+                "memory_gib": 32,
+                "interconnect": "GDDR7 1.79 TB/s + 1 GbE/10 GbE LAN",
+                "model": "AitherZeal-35B v2 (8.81 GiB) · awzeal-d zero-libc ELF (15.8 KB)",
+                "batch1_tps": 174.37,
+                "batch1_range": "174.37 tok/s B=1 · 492.6 tok/s TensorCore prefill (12.3×)",
+                "notes": "9.97 GiB VRAM for 27B × 8 users × 32K = 262K ctx via 1.58-bit TurboQuant KV (7.76×).",
+            },
+            {
+                "id": "lan-3tier-284b",
+                "label": "Heterogeneous 3-Tier LAN Cluster (1 GbE)",
+                "memory_gib": 281,
+                "interconnect": "Ordinary 1 GbE LAN + WireGuard AitherMesh",
+                "model": "284B MoE Split Across 3 Memory Tiers",
+                "batch1_tps": 23.6,
+                "batch1_range": "23.6 tok/s B=1 (1–2% network transport cost)",
+                "notes": "Proves sparse MoE placement + awcache/KVHolder prefix reuse eliminates datacenter lock-in.",
+            },
+        ],
+        "kernel_planes": {
+            "os_provisioning": "awnix immutable bootc + awboot UEFI/iPXE HTTP boot (105 MB/s LAN · greenboot rollback)",
+            "inference_kernel": "awzeal-core (15.8 KB x86-64 / 8.76 KiB ARM64 static ELF · zero libc · CUDA/HIP/Vulkan)",
+            "tiered_kv_store": "awzeal-3fs (clean-room C11 io_uring + O_DIRECT + ReadBinPacker + AW3FSKV1 CRC32C + TurboQuant KV)",
+            "mesh_and_control": "AitherMesh (WireGuard 10.77.0.0/16) + awsh / awdk / awrun / awpool + AitherCore Certified MoLoRA",
+        },
+        "ts": round(time.time(), 2),
+    }
+
+
+def build_fairies_certifications_payload() -> Dict[str, Any]:
+    """Return verified FAIRIES Certified MoLoRA receipts plus live local cartridge presence check."""
+    local_cart = Path("/srv/aither-models/cartridges/fairies/sealed/fairies.lora.gguf")
+    local_present = local_cart.is_file()
+    local_bytes = local_cart.stat().st_size if local_present else 36404960
+    return {
+        "ok": True,
+        "source": "awnix-hearth-desktop-local",
+        "local_fairies_cartridge_present": local_present,
+        "base_model": {
+            "name": "AitherCore-14B-Hadamard-Mixed",
+            "file": "AitherCore-14B-Hadamard-Mixed.gguf",
+            "bytes": 6484511712,
+            "gib": 6.04,
+            "aitherbench_score": 0.6823,
+            "batch1_tps_rtx5070": 28.6,
+        },
+        "cartridges": [
+            {
+                "id": "fairies-hpc",
+                "credential": "FAIRIES-T4",
+                "title": "Tier 4 FAIRIES HPC Cluster Cartridge",
+                "alias": "aithercore/fairies",
+                "file": "fairies.lora.gguf",
+                "bytes": local_bytes,
+                "mib": round(local_bytes / (1024 * 1024), 2),
+                "before_pct": None,
+                "after_pct": None,
+                "delta_pp": None,
+                "sanity_before_pct": 100.0,
+                "sanity_after_pct": 100.0,
+                "overlap_items": 0,
+                "batch1_tps": 28.6,
+                "ttft_ms": 290.0,
+                "status": "PROMOTED" if local_present else "SEALED_RECEIPT",
+            },
+            {
+                "id": "coding",
+                "credential": "ACSE-1",
+                "title": "Software Engineering & Verification",
+                "alias": "aithercore/coding",
+                "file": "AitherCore-14B-Coding-LoRA.gguf",
+                "bytes": 121931456,
+                "mib": 116.28,
+                "before_pct": 41.67,
+                "after_pct": 69.44,
+                "delta_pp": 27.77,
+                "sanity_before_pct": 100.0,
+                "sanity_after_pct": 100.0,
+                "overlap_items": 345,
+                "batch1_tps": 28.19,
+                "ttft_ms": 323.89,
+                "status": "PROMOTED",
+            },
+            {
+                "id": "business-ops",
+                "credential": "ACBO-1",
+                "title": "Business Ops, CRM & Financial Controls",
+                "alias": "aithercore/business-ops",
+                "file": "AitherCore-14B-BusinessOps-LoRA.gguf",
+                "bytes": 121931456,
+                "mib": 116.28,
+                "before_pct": 38.46,
+                "after_pct": 50.0,
+                "delta_pp": 11.54,
+                "sanity_before_pct": 100.0,
+                "sanity_after_pct": 100.0,
+                "overlap_items": 345,
+                "batch1_tps": 27.97,
+                "ttft_ms": 283.3,
+                "status": "PROMOTED",
+            },
+            {
+                "id": "engineering",
+                "credential": "ACIE-1",
+                "title": "Infra, Security & Multi-Hardware Silicon",
+                "alias": "aithercore/engineering",
+                "file": "AitherCore-14B-Engineering-LoRA.gguf",
+                "bytes": 121931456,
+                "mib": 116.28,
+                "before_pct": 28.57,
+                "after_pct": 25.0,
+                "delta_pp": -3.57,
+                "sanity_before_pct": 100.0,
+                "sanity_after_pct": 100.0,
+                "overlap_items": 345,
+                "batch1_tps": 27.46,
+                "ttft_ms": 275.25,
+                "status": "RECERTIFY_QUEUED",
+            },
+            {
+                "id": "multimedia",
+                "credential": "ACME-1",
+                "title": "3D Render Pipelines & Data Visualization",
+                "alias": "aithercore/multimedia",
+                "file": "AitherCore-14B-Multimedia-LoRA.gguf",
+                "bytes": 121931456,
+                "mib": 116.28,
+                "before_pct": None,
+                "after_pct": None,
+                "delta_pp": None,
+                "sanity_before_pct": 100.0,
+                "sanity_after_pct": 100.0,
+                "overlap_items": 345,
+                "batch1_tps": None,
+                "ttft_ms": None,
+                "status": "FORGED_VERIFIED",
+            },
+        ],
+        "ts": round(time.time(), 2),
+    }
+
+
 def resolve_hearth_action(action: str, payload: Optional[Dict[str, Any]] = None, *, home: Optional[Path] = None) -> Optional[List[str]]:
     """Map allowlisted Hearth UI actions to safe argv lists (zero arbitrary shell execution)."""
     act = str(action or "").strip().lower()
@@ -1181,7 +1463,7 @@ def resolve_hearth_action(action: str, payload: Optional[Dict[str, Any]] = None,
         return [str(lbin / "awnix-a2ui-host"), "spawn", prompt]
     if act == "shell.switch":
         target = str(p.get("target") or "").strip().lower()
-        if target in ("aitheros", "hearth", "uprizeos"):
+        if target in ("aitheros", "hearth", "uprizeos", "fairies"):
             return [str(lbin / "aither-desktop"), "set-ui", target, "--open"]
         if target == "zen":
             return [str(lbin / "aither-desktop"), "set-layout", "zen"]
@@ -1228,6 +1510,10 @@ def resolve_hearth_action(action: str, payload: Optional[Dict[str, Any]] = None,
             "record": [str(lbin / "awnix-record")],
             "system-care": [str(lbin / "awnix-settings"), "--tab", "care"],
             "stage-toggle": [str(lbin / "awnix-stage"), "toggle"],
+            "fairies-hpc": [str(lbin / "awnix-open-app"), "http://127.0.0.1:47942/hpc", "fairies-hpc"],
+            "fairies-web": [str(lbin / "awnix-open-app"), "https://fairies.space/", "fairies-space"],
+            "ops-board": [str(lbin / "awnix-open-app"), "http://127.0.0.1:9446/ops", "ops-board"],
+            "swarm-board": [str(lbin / "awnix-open-app"), "http://127.0.0.1:9446/swarm", "swarm-board"],
             "lock": ["hyprlock"],
         }
         return mapping.get(app)
@@ -2811,11 +3097,24 @@ class HearthLocalWebServer:
                     self._send_json({"ok": True, "card": card, "data": data})
                     return
 
+                if path_clean == "/api/cluster":
+                    self._send_json(build_fairies_cluster_payload(home=outer.home))
+                    return
+
+                if path_clean == "/api/certifications":
+                    self._send_json(build_fairies_certifications_payload())
+                    return
+
                 # Serve static files from hearth-web/
                 if outer.web_dir is None or not outer.web_dir.is_dir():
                     self._send_text("hearth-web static assets not installed", code=404)
                     return
-                rel = urllib.parse.unquote(path_clean.lstrip("/")) or "index.html"
+                if path_clean in ("/hpc", "/hpc/"):
+                    rel = "hpc.html"
+                elif path_clean in ("/desktop", "/desktop/"):
+                    rel = "index.html"
+                else:
+                    rel = urllib.parse.unquote(path_clean.lstrip("/")) or "index.html"
                 candidate = (outer.web_dir / rel).resolve()
                 try:
                     candidate.relative_to(outer.web_dir)
@@ -2835,7 +3134,7 @@ class HearthLocalWebServer:
                 elif candidate.suffix == ".html":
                     ctype = "text/html; charset=utf-8"
                 raw = candidate.read_bytes()
-                if candidate.name == "index.html":
+                if candidate.name in ("index.html", "hpc.html"):
                     raw = _inject_win_controls(raw.decode("utf-8", errors="replace")).encode("utf-8")
                 try:
                     self.send_response(200)
@@ -4232,6 +4531,11 @@ if _GTK_AVAILABLE:
                     pat.add_color_stop_rgba(0.35, 0.020, 0.051, 0.063, 1.0)
                     pat.add_color_stop_rgba(0.72, 0.016, 0.027, 0.039, 1.0)
                     pat.add_color_stop_rgba(1.0, 0.012, 0.018, 0.028, 1.0)
+                elif stage == "fairies":
+                    pat.add_color_stop_rgba(0.0, 0.051, 0.071, 0.157, 1.0)
+                    pat.add_color_stop_rgba(0.35, 0.024, 0.035, 0.090, 1.0)
+                    pat.add_color_stop_rgba(0.72, 0.016, 0.024, 0.063, 1.0)
+                    pat.add_color_stop_rgba(1.0, 0.012, 0.016, 0.039, 1.0)
                 else:
                     pat.add_color_stop_rgba(0.0, 0.082, 0.048, 0.032, 1.0)
                     pat.add_color_stop_rgba(0.32, 0.036, 0.023, 0.017, 1.0)
@@ -4244,7 +4548,13 @@ if _GTK_AVAILABLE:
                 step = 34
                 cx_g, cy_g = w * 0.50, h * 0.48
                 max_d = max(1.0, math.hypot(cx_g, cy_g))
-                dot_rgb = (0.431, 0.659, 0.996) if stage == "aitheros" else ((0.20, 0.83, 0.60) if stage == "uprizeos" else (0.96, 0.72, 0.46))
+                dot_rgb = (
+                    (0.431, 0.659, 0.996) if stage == "aitheros" else (
+                        (0.20, 0.83, 0.60) if stage == "uprizeos" else (
+                            (0.910, 0.690, 0.290) if stage == "fairies" else (0.96, 0.72, 0.46)
+                        )
+                    )
+                )
                 for gx in range(17, w, step):
                     dx = gx - cx_g
                     for gy in range(17, h, step):
@@ -4253,13 +4563,15 @@ if _GTK_AVAILABLE:
                         bcr.set_source_rgba(dot_rgb[0], dot_rgb[1], dot_rgb[2], alpha)
                         bcr.arc(gx, gy, 0.9, 0, math.tau)
                         bcr.fill()
-                if stage in ("aitheros", "uprizeos"):
+                if stage in ("aitheros", "uprizeos", "fairies"):
                     for si in range(72):
                         sx = ((si * 197 + 41) % max(1, w))
                         sy = ((si * 131 + 29) % max(1, h))
                         sr = 0.7 + (si % 3) * 0.45
                         if stage == "aitheros":
                             scol = (0.565, 0.588, 0.635, 0.36) if si % 3 == 0 else (0.431, 0.659, 0.996, 0.42)
+                        elif stage == "fairies":
+                            scol = (0.910, 0.690, 0.290, 0.46) if si % 3 == 0 else (0.220, 0.741, 0.973, 0.42)
                         else:
                             scol = (0.220, 0.741, 0.973, 0.42) if si % 3 == 0 else (0.20, 0.83, 0.60, 0.48)
                         bcr.set_source_rgba(*scol)

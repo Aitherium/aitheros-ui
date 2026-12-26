@@ -261,6 +261,45 @@ NATIVE_BRIDGE_INJECT_JS = """
     toggleDrive() { return invoke("awdive.toggle", {}); },
     switchStage(stage) { return invoke("shell.switch", { target: String(stage || "") }); },
   });
+
+  function ensureFairiesStageButton() {
+    try {
+      const pill = document.querySelector('[data-uprize-stage-pill="true"]');
+      if (!pill || pill.querySelector('[data-uprize-stage-btn="fairies"]')) return;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.setAttribute("data-uprize-stage-btn", "fairies");
+      btn.title = "FAIRIES — Tier 4 HPC Supercomputer Cluster OS (fairies.space)";
+      btn.className = "rounded-full px-3 py-1 font-medium transition border border-transparent text-slate-400 hover:bg-white/[0.05] hover:text-amber-200";
+      btn.style.color = "#e8b04a";
+      btn.textContent = "✦ FAIRIES";
+      btn.addEventListener("click", () => {
+        btn.disabled = true;
+        const ok = window.uprizeNative && window.uprizeNative.switchStage("fairies");
+        if (!ok) {
+          fetch("/api/stage", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ target: "fairies" }),
+          }).catch(() => {});
+        }
+        setTimeout(() => { btn.disabled = false; }, 1600);
+      });
+      pill.appendChild(btn);
+    } catch (_err) {}
+  }
+
+  if (typeof document !== "undefined") {
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", ensureFairiesStageButton);
+    } else {
+      ensureFairiesStageButton();
+    }
+    try {
+      const obs = new MutationObserver(() => ensureFairiesStageButton());
+      obs.observe(document.documentElement || document.body, { childList: true, subtree: true });
+    } catch (_err) {}
+  }
 })();
 """
 
@@ -576,6 +615,8 @@ def resolve_bridge_action(
             return [str(lbin / "aither-desktop"), "stage", "aitheros"]
         if target in ("uprizeos", "uprize", "spatial", "3d"):
             return [str(lbin / "aither-desktop"), "stage", "uprizeos"]
+        if target in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc"):
+            return [str(lbin / "aither-desktop"), "stage", "fairies"]
         if target in ("zen", "minimal"):
             return [str(lbin / "aither-desktop"), "stage", "zen"]
         return None
@@ -747,6 +788,13 @@ _STAGE_ALIASES: Dict[str, str] = {
     "uprize": "uprizeos",
     "spatial": "uprizeos",
     "3d": "uprizeos",
+    "fairies": "fairies",
+    "fairiesos": "fairies",
+    "fairies.space": "fairies",
+    "hpc": "fairies",
+    "cluster": "fairies",
+    "supercomputer": "fairies",
+    "awnix-hpc": "fairies",
     "zen": "zen",
     "minimal": "zen",
 }
