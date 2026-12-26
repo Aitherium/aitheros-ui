@@ -1435,11 +1435,13 @@ AITHERSEARCH_URL = os.environ.get("AITHER_SEARCH_URL", "http://127.0.0.1:8114").
 EXTENSIONS_MODULE = "awnix_extensions_api"
 ENTERPRISE_MODULE = "awnix_enterprise_stack"
 BACKENDS_MODULE = "awnix_backends_api"
+WORKOS_MODULE = "awnix_workos_bridge"
 PLATFORM_API_PREFIXES = (
     "/api/extensions",
     "/api/posture",
     "/api/brain/",
     "/api/enterprise/",
+    "/api/workos/",
     "/api/search/",
     "/api/research/",
     "/api/browse",
@@ -2938,7 +2940,228 @@ def platform_route(
                 return 400, {"ok": False, "error": "invalid_org"}
             inv = platform_invoke(ENTERPRISE_MODULE, ("salescompel_seed_demo",), named={"org": org})
             return _platform_payload(inv)
+
+    # ── WorkOS Parity & Local Sovereign Bricks (awiam / awdit / awseal / awshare / awbac / awpermit) ──
+    if path.startswith("/api/workos/"):
+        wos = _platform_route_workos(m, path, query, body)
+        if wos is not None:
+            return wos
     return 404, {"ok": False, "error": "not_found", "path": path, "method": m}
+
+
+def _platform_route_workos(
+    m: str,
+    path: str,
+    query: Dict[str, List[str]],
+    body: Dict[str, Any],
+) -> Optional[Tuple[int, Dict[str, Any]]]:
+    """Route /api/workos/* requests to awnix_workos_bridge (FAIRIES live proxy or local-sovereign fallback)."""
+    def q1(name: str, default: str = "") -> str:
+        vals = query.get(name) or []
+        return str(vals[0] if vals else default)
+
+    def _call(fn_name: str, named: Optional[Dict[str, Any]] = None) -> Tuple[int, Dict[str, Any]]:
+        inv = platform_invoke(WORKOS_MODULE, (fn_name,), named=named or {})
+        code, res = _platform_payload(inv)
+        if isinstance(res, dict) and not res.get("ok") and code == 200:
+            code = 400
+        return code, res
+
+    if path == "/api/workos/status" and m == "GET":
+        return _call("get_workos_posture", {
+            "server_url": q1("server_url") or None,
+            "secrets_url": q1("secrets_url") or None,
+        })
+
+    if path == "/api/workos/domains":
+        if m == "GET":
+            return _call("workos_list_domains", {
+                "tenant_id": q1("tenant_id", "default"),
+                "server_url": q1("server_url") or None,
+            })
+        if m == "POST":
+            return _call("workos_add_domain", {
+                "domain": str(body.get("domain") or ""),
+                "tenant_id": str(body.get("tenant_id") or "default"),
+                "server_url": body.get("server_url") or None,
+            })
+
+    if path == "/api/workos/domains/verify" and m == "POST":
+        return _call("workos_verify_domain", {
+            "domain_id": str(body.get("domain_id") or body.get("id") or body.get("domain") or ""),
+            "tenant_id": str(body.get("tenant_id") or "default"),
+            "server_url": body.get("server_url") or None,
+        })
+
+    if path == "/api/workos/portal/link" and m == "POST":
+        return _call("workos_generate_portal_link", {
+            "intent": str(body.get("intent") or "sso"),
+            "tenant_id": str(body.get("tenant_id") or "default"),
+            "return_url": str(body.get("return_url") or ""),
+            "ttl_seconds": int(body.get("ttl_seconds") or 300),
+            "server_url": body.get("server_url") or None,
+        })
+
+    if path == "/api/workos/sso/connections":
+        if m == "GET":
+            return _call("workos_list_sso_connections", {
+                "tenant_id": q1("tenant_id", "default"),
+                "server_url": q1("server_url") or None,
+            })
+        if m == "POST":
+            return _call("workos_create_sso_connection", {
+                "payload": body,
+                "server_url": body.get("server_url") or None,
+            })
+
+    if path == "/api/workos/iam/principals":
+        if m == "GET":
+            return _call("awiam_list_principals", {"store_path": q1("store_path") or None})
+        if m == "POST":
+            act = str(body.get("action") or "add").strip().lower()
+            sp = body.get("store_path") or None
+            if act in ("add", "create"):
+                return _call("awiam_add_principal", {
+                    "principal_id": str(body.get("id") or body.get("principal_id") or body.get("name") or ""),
+                    "email": str(body.get("email") or ""),
+                    "store_path": sp,
+                })
+            if act == "deactivate":
+                return _call("awiam_deactivate_principal", {
+                    "principal_id": str(body.get("id") or body.get("principal_id") or ""),
+                    "store_path": sp,
+                })
+            if act == "issue":
+                return _call("awiam_issue_token", {
+                    "principal_id": str(body.get("id") or body.get("principal_id") or ""),
+                    "store_path": sp,
+                })
+            if act == "revoke":
+                return _call("awiam_revoke_token", {
+                    "token": str(body.get("token") or ""),
+                    "store_path": sp,
+                })
+            return 400, {"ok": False, "error": f"unsupported_iam_action: {act}"}
+
+    if path == "/api/workos/iam/sync" and m == "POST":
+        return _call("sync_directory_to_awiam", {
+            "snapshot": body.get("snapshot") if isinstance(body.get("snapshot"), dict) else None,
+            "store_path": body.get("store_path") or None,
+            "server_url": body.get("server_url") or None,
+            "directory_id": body.get("directory_id") or None,
+        })
+
+    if path == "/api/workos/rbac/explain" and m == "POST":
+        return _call("awbac_explain", {
+            "subject": str(body.get("subject") or ""),
+            "action": str(body.get("action") or body.get("permission") or ""),
+            "resource": str(body.get("resource") or ""),
+            "policy_path": body.get("policy_path") or None,
+        })
+
+    if path == "/api/workos/fga/warrants":
+        if m == "GET":
+            return _call("workos_list_fga_warrants", {
+                "tenant_id": q1("tenant_id", "default"),
+                "server_url": q1("server_url") or None,
+            })
+        if m == "POST":
+            subj = str(body.get("subject") or "").strip()
+            if not subj and body.get("subject_id"):
+                st = str(body.get("subject_type") or "user").strip()
+                subj = f"{st}:{str(body.get('subject_id')).strip()}"
+            obj = str(body.get("object") or body.get("obj") or "").strip()
+            if not obj and body.get("resource_id"):
+                rt = str(body.get("resource_type") or "resource").strip()
+                obj = f"{rt}:{str(body.get('resource_id')).strip()}"
+            return _call("workos_create_fga_warrant", {
+                "subject": subj,
+                "relation": str(body.get("relation") or ""),
+                "obj": obj,
+                "tenant_id": str(body.get("tenant_id") or "default"),
+                "server_url": body.get("server_url") or None,
+            })
+
+    if path == "/api/workos/fga/check" and m == "POST":
+        return _call("workos_fga_check", {
+            "subject": str(body.get("subject") or ""),
+            "relation": str(body.get("relation") or ""),
+            "obj": str(body.get("object") or body.get("obj") or ""),
+            "tenant_id": str(body.get("tenant_id") or "default"),
+            "server_url": body.get("server_url") or None,
+        })
+
+    if path == "/api/workos/permits" and m == "GET":
+        return _call("awpermit_list_permits", {"permits_dir": q1("permits_dir") or None})
+
+    if path == "/api/workos/permits/verify" and m == "POST":
+        return _call("awpermit_verify_permit", {
+            "token": str(body.get("token") or ""),
+            "audience": str(body.get("audience") or body.get("aud") or ""),
+            "keyset_path": body.get("keyset_path") or None,
+            "action": str(body.get("action") or ""),
+            "amount": body.get("amount"),
+            "currency": str(body.get("currency") or ""),
+        })
+
+    if path == "/api/workos/audit/tail" and m == "GET":
+        try:
+            lim = int(q1("limit", "50"))
+        except ValueError:
+            lim = 50
+        return _call("awdit_tail", {
+            "limit": lim,
+            "log_path": q1("log_path") or None,
+            "server_url": q1("server_url") or None,
+            "query": q1("q", ""),
+        })
+
+    if path == "/api/workos/audit/verify" and m == "GET":
+        return _call("awdit_verify", {"log_path": q1("log_path") or None})
+
+    if path == "/api/workos/audit/append" and m == "POST":
+        ev_name = str(body.get("event") or body.get("action") or "")
+        extra_fields = body.get("fields") if isinstance(body.get("fields"), dict) else (
+            body.get("metadata") if isinstance(body.get("metadata"), dict) else None
+        )
+        return _call("awdit_append", {
+            "event": ev_name,
+            "actor": str(body.get("actor") or ""),
+            "action": str(body.get("action") or ev_name),
+            "target": str(body.get("target") or ""),
+            "outcome": str(body.get("outcome") or "allow"),
+            "fields": extra_fields,
+            "log_path": body.get("log_path") or None,
+        })
+
+    if path == "/api/workos/audit/ship" and m == "POST":
+        return _call("ship_awdit_to_fairies", {
+            "log_path": body.get("log_path") or None,
+            "server_url": body.get("server_url") or None,
+            "limit": int(body.get("limit") or 100),
+        })
+
+    if path == "/api/workos/trust/status" and m == "GET":
+        return _call("get_trust_status", {
+            "policy_dir": q1("policy_dir") or None,
+            "bundles_dir": q1("bundles_dir") or None,
+            "key_path": q1("key_path") or None,
+        })
+
+    if path == "/api/workos/trust/verify-seal" and m == "POST":
+        return _call("awseal_verify", {
+            "target_dir": str(body.get("directory") or body.get("target_dir") or body.get("path") or ""),
+            "expected_key": str(body.get("expected_key") or body.get("key") or ""),
+        })
+
+    if path == "/api/workos/secrets/metadata" and m == "GET":
+        return _call("get_secrets_metadata", {
+            "secrets_url": q1("secrets_url") or None,
+            "scope": q1("scope", ""),
+            "scope_id": q1("scope_id", ""),
+        })
+
+    return None
 
 
 def render_zeroauthy_callback_html(res: Dict[str, Any]) -> str:
