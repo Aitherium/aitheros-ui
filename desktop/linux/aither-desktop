@@ -3281,8 +3281,8 @@ def _ensure_spawn(cmd: List[str], log_path: str) -> None:
 _LAST_AWDESK_CONVERGED_PID: Optional[int] = None
 
 
-def _desk_display_prefs(home: Optional[Path] = None) -> tuple[bool, bool]:
-    """Return (want_avatar, want_fairy) from ~/.config/Desk/avatar-dock.json (default both)."""
+def _desk_display_mode_flags(home: Optional[Path] = None) -> tuple[bool, bool, bool]:
+    """Return (want_avatar, want_fairy, want_swarm) from ~/.config/Desk/avatar-dock.json."""
     h = home or HOME
     dock_path = h / ".config" / "Desk" / "avatar-dock.json"
     mode = "both"
@@ -3291,25 +3291,44 @@ def _desk_display_prefs(home: Optional[Path] = None) -> tuple[bool, bool]:
             raw = json.loads(dock_path.read_text(encoding="utf-8", errors="ignore"))
             if isinstance(raw, dict):
                 m = str(raw.get("displayMode") or "both").strip().lower()
-                if m in ("both", "avatar", "fairy", "orb", "off", "none", "hidden"):
+                if m in ("both", "swarm", "avatar", "fairy", "orb", "off", "none", "hidden"):
                     mode = m
         except Exception:
             pass
-    want_avatar = mode in ("both", "avatar")
-    want_fairy = mode in ("both", "fairy", "orb")
+    want_avatar = mode in ("both", "swarm", "avatar")
+    want_fairy = mode in ("both", "swarm", "fairy", "orb")
+    want_swarm = mode == "swarm"
+    return want_avatar, want_fairy, want_swarm
+
+
+def _desk_display_prefs(home: Optional[Path] = None) -> tuple[bool, bool]:
+    """Return (want_avatar, want_fairy) from ~/.config/Desk/avatar-dock.json (default both)."""
+    want_avatar, want_fairy, _want_swarm = _desk_display_mode_flags(home)
     return want_avatar, want_fairy
 
 
 def _desk_avatar_explicitly_enabled(home: Optional[Path] = None) -> bool:
-    """True when the user explicitly selected Avatar or Both in avatar-dock.json."""
+    """True when Avatar/Both/Swarm is explicitly enabled via avatar-dock.json or fairy_pin."""
     h = home or HOME
     dock_path = h / ".config" / "Desk" / "avatar-dock.json"
     if not dock_path.is_file():
         return False
     try:
         raw = json.loads(dock_path.read_text(encoding="utf-8", errors="ignore"))
-        if isinstance(raw, dict) and raw.get("explicit") is True:
-            return str(raw.get("displayMode") or "").strip().lower() in ("both", "avatar")
+        if not isinstance(raw, dict):
+            return False
+        mode = str(raw.get("displayMode") or "").strip().lower()
+        if mode not in ("both", "avatar", "swarm"):
+            return False
+        if raw.get("explicit") is True:
+            return True
+        # Honor Electron Desk's saved avatar/both/swarm preference when desktop.json has fairy_pin: true
+        dp = h / ".config" / "awnix" / "desktop.json"
+        if dp.is_file():
+            dcfg = json.loads(dp.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(dcfg, dict) and isinstance(dcfg.get("modules"), dict):
+                if dcfg["modules"].get("fairy_pin") is True:
+                    return True
     except Exception:
         pass
     return False
@@ -3318,7 +3337,8 @@ def _desk_avatar_explicitly_enabled(home: Optional[Path] = None) -> bool:
 def converge_desk_headless_config(home: Optional[Path] = None) -> Dict[str, bool]:
     """Keep legacy Electron Desk in clean headless bridge mode on native awnix Linux.
 
-    Suppresses the duplicate golden orb / 6-dot swarm / amber whisper windows,
+    Suppresses the duplicate golden orb / 6-dot swarm / amber whisper windows unless
+    explicitly enabled (`displayMode: "swarm"` enables multi-fairy swarm orbs),
     sets `cast.json` `overlay.doNotDisturb = true` (which silences Electron OS
     card/P0 toasts even on ostree `/opt/awdesk/resources/app.asar` builds that
     predate `AWDESK_DISABLE_CARD_TOASTS`), and disables the redundant Electron
@@ -3331,7 +3351,7 @@ def converge_desk_headless_config(home: Optional[Path] = None) -> Dict[str, bool
     if comp_path.is_file():
         try:
             raw = json.loads(comp_path.read_text(encoding="utf-8", errors="ignore"))
-            want_avatar, want_fairy = _desk_display_prefs(h)
+            want_avatar, want_fairy, _want_swarm = _desk_display_mode_flags(h)
             if _hypr_mutes_desk_avatar(h):
                 want_avatar = False
             target_hidden = not want_avatar
@@ -3352,11 +3372,11 @@ def converge_desk_headless_config(home: Optional[Path] = None) -> Dict[str, bool
             raw = json.loads(orb_path.read_text(encoding="utf-8", errors="ignore"))
             if isinstance(raw, dict):
                 dirty = False
-                _wa, _wf = _desk_display_prefs(h)
+                _wa, _wf, _ws = _desk_display_mode_flags(h)
                 for k, v in (
                     ("visible", _wf),
-                    ("swarm", False),
-                    ("cluster", False),
+                    ("swarm", _ws),
+                    ("cluster", _ws),
                     ("desktopRing", False),
                     ("autoSpeak", False),
                     ("muteUntil", 4102444800000),
@@ -3467,6 +3487,19 @@ def _find_awdesk_main_pid() -> Optional[int]:
     return None
 
 
+def _awdesk_proc_disable_orb(pid: int) -> Optional[bool]:
+    """Inspect `/proc/<pid>/environ` to see whether running awdesk has AWDESK_DISABLE_ORB truthy."""
+    try:
+        raw = Path(f"/proc/{int(pid)}/environ").read_bytes()
+    except OSError:
+        return None
+    for entry in raw.split(b"\x00"):
+        if entry.startswith(b"AWDESK_DISABLE_ORB="):
+            val = entry.split(b"=", 1)[1].decode("utf-8", "ignore").strip().lower()
+            return val in ("1", "true", "yes", "on")
+    return None
+
+
 def _ensure_headless_awdesk_bridge() -> bool:
     """Keep awdesk running in clean headless `:47931` bridge mode on native awnix.
 
@@ -3482,9 +3515,11 @@ def _ensure_headless_awdesk_bridge() -> bool:
         return False
 
     desk_pid = _find_awdesk_main_pid()
+    _wa_e, _wf_e, _ws_e = _desk_display_mode_flags()
     # If a stale /opt/awdesk/desk is running while a newer user overlay exists,
     # or an atomic swap replaced the running binary on disk ("(deleted)"), upgrade it.
     stale_exe = False
+    env_orb_mismatch = False
     if desk_pid is not None:
         try:
             running_exe = (Path(f"/proc/{desk_pid}/cmdline").read_bytes().split(b"\x00")[0]).decode("utf-8", "ignore")
@@ -3499,11 +3534,20 @@ def _ensure_headless_awdesk_bridge() -> bool:
             )
         except OSError:
             pass
+        running_orb_disabled = _awdesk_proc_disable_orb(desk_pid)
+        if _wf_e and running_orb_disabled is True:
+            env_orb_mismatch = True
 
-    need_restart = bool(stale_exe or changed.get("orb_json") or changed.get("cast_json") or changed.get("companion_json"))
+    need_restart = bool(
+        stale_exe
+        or env_orb_mismatch
+        or changed.get("orb_json")
+        or changed.get("cast_json")
+        or changed.get("companion_json")
+    )
     if desk_pid is not None and not need_restart:
         return False
-    if desk_pid is not None and not stale_exe and desk_pid == _LAST_AWDESK_CONVERGED_PID:
+    if desk_pid is not None and not stale_exe and not env_orb_mismatch and desk_pid == _LAST_AWDESK_CONVERGED_PID:
         return False
 
     if desk_pid is not None:
@@ -3751,42 +3795,102 @@ def _hypr_mutes_desk_avatar(home: Optional[Path] = None) -> bool:
     if not conf.is_file():
         return False
     try:
-        txt = conf.read_text(encoding="utf-8", errors="ignore")
-        return "special:desk-nudge-muted" in txt and "AitherOS" in txt
+        active_lines = [
+            ln.strip()
+            for ln in conf.read_text(encoding="utf-8", errors="ignore").splitlines()
+            if ln.strip() and not ln.lstrip().startswith("#")
+        ]
+        active_txt = "\n".join(active_lines)
+        return "special:desk-nudge-muted" in active_txt and "AitherOS" in active_txt
     except OSError:
         return False
 
 
-def _enforce_fairy_pins() -> int:
-    env = _hypr_env()
+def _clamp_overlay_to_monitor(
+    client: Dict[str, Any],
+    monitors: Optional[List[Dict[str, Any]]],
+    *,
+    margin: int = 16,
+) -> Optional[Tuple[int, int]]:
+    """Return clamped logical `(x, y)` if a floating overlay client sits outside its monitor work area."""
+    at = client.get("at")
+    sz = client.get("size")
+    if not (isinstance(at, (list, tuple)) and len(at) >= 2 and isinstance(sz, (list, tuple)) and len(sz) >= 2):
+        return None
+    try:
+        cx, cy = int(at[0]), int(at[1])
+        cw, ch = max(1, int(sz[0])), max(1, int(sz[1]))
+    except (TypeError, ValueError):
+        return None
+    mons = [m for m in (monitors or []) if isinstance(m, dict)]
+    if not mons:
+        return None
+    mon_id = client.get("monitor")
+    mon = next((m for m in mons if m.get("id") == mon_id), None)
+    if mon is None:
+        mon = next((m for m in mons if m.get("focused")), mons[0])
+    if _awnix_wm is not None and hasattr(_awnix_wm, "_monitor_logical_rect"):
+        mx, my, mw, mh, res = _awnix_wm._monitor_logical_rect(mon)
+    else:
+        sc = float(mon.get("scale") or 1.0)
+        if sc <= 0:
+            sc = 1.0
+        for num, den in ((4, 3), (5, 3), (5, 4), (3, 2), (7, 4)):
+            if abs(sc - (num / den)) < 0.006:
+                sc = num / den
+                break
+        transform = int(mon.get("transform") or 0)
+        raw_w = mon.get("height") if (transform % 2 == 1) else mon.get("width")
+        raw_h = mon.get("width") if (transform % 2 == 1) else mon.get("height")
+        mx, my = int(mon.get("x") or 0), int(mon.get("y") or 0)
+        mw = max(320, int(round(float(raw_w or 1920) / sc)))
+        mh = max(240, int(round(float(raw_h or 1080) / sc)))
+        res_raw = mon.get("reserved") or [8, 32, 0, 56]
+        res = [int(res_raw[i]) if i < len(res_raw) else 0 for i in range(4)]
+    work_l = mx + max(0, int(res[0]))
+    work_t = my + max(0, int(res[1]))
+    work_r = mx + mw - max(0, int(res[2]))
+    work_b = my + mh - max(0, int(res[3]))
+    max_x = max(work_l, work_r - cw - margin)
+    max_y = max(work_t, work_b - ch - margin)
+    if work_l <= cx and (cx + cw) <= work_r and work_t <= cy and (cy + ch) <= work_b:
+        return None
+    nx = max(work_l, min(max_x, cx))
+    ny = max(work_t, min(max_y, cy))
+    return (nx, ny)
+
+
+def _enforce_fairy_pins(home: Optional[Path] = None) -> int:
+    _env = _hypr_env()
     pinned = 0
-    want_avatar, want_fairy = _desk_display_prefs()
-    if _hypr_mutes_desk_avatar():
+    want_avatar, want_fairy, want_swarm = _desk_display_mode_flags(home)
+    if _hypr_mutes_desk_avatar(home):
         want_avatar = False
-    muted_titles = {"Aither swarm", "Aither nudge", "Needs you"}
+    muted_titles = {"Aither nudge", "Needs you"}
     visible_desk_titles = set()
     if want_avatar:
         visible_desk_titles.update({"Aither", "AitherOS"})
     elif not is_unified_shell_enabled():
         muted_titles.update({"Aither", "AitherOS"})
     if want_fairy:
-        visible_desk_titles.add("Aither spirit")
+        visible_desk_titles.update({"Aither spirit", "Aither pinned fairy"})
     elif not is_unified_shell_enabled():
         muted_titles.add("Aither spirit")
+    if want_swarm:
+        visible_desk_titles.add("Aither swarm")
+    elif not is_unified_shell_enabled():
+        muted_titles.add("Aither swarm")
     if _awnix_wm is None:
         return 0
     try:
         batch_cmds: List[str] = []
         aw_ws: Optional[str] = None
+        monitors: Optional[List[Dict[str, Any]]] = None
         for c in (_awnix_wm.list_clients() or []):
             title = str(c.get("title") or "")
             cls = str(c.get("class") or "").lower()
             addr = c.get("address")
-            if title == "Aither pinned fairy" and not c.get("pinned") and addr:
-                batch_cmds.append(f"dispatch pin address:{addr}")
-                batch_cmds.append(f"dispatch alterzorder top,address:{addr}")
-                pinned += 1
-            elif cls == "desk" and title in visible_desk_titles and addr:
+            if title == "Aither pinned fairy" and addr:
                 ws_name = str((c.get("workspace") or {}).get("name") or "")
                 if ws_name == "special:desk-nudge-muted":
                     if aw_ws is None:
@@ -3800,8 +3904,41 @@ def _enforce_fairy_pins() -> int:
                     batch_cmds.append(f"dispatch setfloating address:{addr}")
                 if not c.get("pinned"):
                     batch_cmds.append(f"dispatch pin address:{addr}")
+                    batch_cmds.append(f"dispatch alterzorder top,address:{addr}")
                     pinned += 1
-            elif cls == "desk" and title in muted_titles and addr:
+                if monitors is None:
+                    try:
+                        monitors = _awnix_wm.hypr_json(["monitors"]) or []
+                    except Exception:
+                        monitors = []
+                clamped = _clamp_overlay_to_monitor(c, monitors)
+                if clamped is not None:
+                    batch_cmds.append(f"dispatch movewindowpixel exact {clamped[0]} {clamped[1]},address:{addr}")
+            elif cls in ("desk", "aitheros") and title in visible_desk_titles and addr:
+                ws_name = str((c.get("workspace") or {}).get("name") or "")
+                if ws_name == "special:desk-nudge-muted":
+                    if aw_ws is None:
+                        try:
+                            aw = _awnix_wm.hypr_json(["activeworkspace"]) or {}
+                            aw_ws = str(aw.get("id") or "1")
+                        except Exception:
+                            aw_ws = "1"
+                    batch_cmds.append(f"dispatch movetoworkspacesilent {aw_ws},address:{addr}")
+                if not c.get("floating"):
+                    batch_cmds.append(f"dispatch setfloating address:{addr}")
+                if not c.get("pinned"):
+                    batch_cmds.append(f"dispatch pin address:{addr}")
+                    batch_cmds.append(f"dispatch alterzorder top,address:{addr}")
+                    pinned += 1
+                if monitors is None:
+                    try:
+                        monitors = _awnix_wm.hypr_json(["monitors"]) or []
+                    except Exception:
+                        monitors = []
+                clamped = _clamp_overlay_to_monitor(c, monitors)
+                if clamped is not None:
+                    batch_cmds.append(f"dispatch movewindowpixel exact {clamped[0]} {clamped[1]},address:{addr}")
+            elif cls in ("desk", "aitheros") and title in muted_titles and addr:
                 ws_name = str((c.get("workspace") or {}).get("name") or "")
                 is_pinned = bool(c.get("pinned"))
                 if ws_name != "special:desk-nudge-muted" or is_pinned:

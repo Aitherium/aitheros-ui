@@ -40,6 +40,7 @@ type AvatarBridgeEvent =
   | { type: 'listener-status'; status: AudioListenerStatus }
   | { type: 'bridge-status'; connected: boolean }
   | { type: 'spawn-avatar'; slotId: string; modelUrl: string }
+  | { type: 'resident-model'; modelUrl: string }
   | { type: 'remove-avatar'; slotId: string }
   // Per-avatar context-menu actions (main -> renderer). focus-avatar with a slotId
   // frames THAT avatar only; slotId null frames everyone again. reset-avatar-layout

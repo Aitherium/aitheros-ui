@@ -279,7 +279,7 @@ def _atomic_write_json(path: Path, data: Any) -> None:
     os.replace(tmp, path)
 
 
-VALID_COMPANION_MODES = ("both", "fairy", "avatar", "off")
+VALID_COMPANION_MODES = ("both", "swarm", "fairy", "avatar", "off")
 
 
 def companion_state(home: Optional[Path] = None) -> Dict[str, Any]:
@@ -289,14 +289,18 @@ def companion_state(home: Optional[Path] = None) -> Dict[str, Any]:
     alerts_path = h / ".config" / "awnix" / "fairy-alerts.json"
     mode = "both"
     explicit = False
+    display_swarm = 6
     if dock_path.is_file():
         try:
             d = json.loads(dock_path.read_text(encoding="utf-8", errors="ignore"))
             if isinstance(d, dict):
                 m = str(d.get("displayMode") or "both").strip().lower()
-                if m in ("both", "avatar", "fairy", "orb", "off", "none", "hidden"):
+                if m in ("both", "swarm", "avatar", "fairy", "orb", "off", "none", "hidden"):
                     mode = "fairy" if m == "orb" else ("off" if m in ("none", "hidden") else m)
                 explicit = bool(d.get("explicit"))
+                raw_sw = d.get("displaySwarm")
+                if isinstance(raw_sw, (int, float)) and not isinstance(raw_sw, bool):
+                    display_swarm = max(1, min(12, int(raw_sw)))
         except Exception:
             pass
     alerts_on = True
@@ -309,14 +313,16 @@ def companion_state(home: Optional[Path] = None) -> Dict[str, Any]:
             pass
     return {
         "displayMode": mode,
+        "displaySwarm": display_swarm,
         "explicit": explicit,
-        "fairy": mode in ("both", "fairy"),
-        "avatar": mode in ("both", "avatar"),
+        "fairy": mode in ("both", "swarm", "fairy"),
+        "avatar": mode in ("both", "swarm", "avatar"),
+        "swarm": mode == "swarm",
         "alerts_enabled": alerts_on,
     }
 
 
-def set_companion_mode(mode: str, home: Optional[Path] = None) -> Dict[str, Any]:
+def set_companion_mode(mode: str, home: Optional[Path] = None, *, display_swarm: Optional[int] = None) -> Dict[str, Any]:
     """Persist unified Companion Mode across Desk + awnix configs (portable ``~`` paths)."""
     m = str(mode or "both").strip().lower()
     if m == "orb":
@@ -327,8 +333,9 @@ def set_companion_mode(mode: str, home: Optional[Path] = None) -> Dict[str, Any]
         raise ValueError(f"invalid companion mode: {mode!r}")
 
     h = home or Path.home()
-    want_fairy = m in ("both", "fairy")
-    want_avatar = m in ("both", "avatar")
+    want_fairy = m in ("both", "swarm", "fairy")
+    want_avatar = m in ("both", "swarm", "avatar")
+    want_swarm = m == "swarm"
 
     # 1. ~/.config/Desk/avatar-dock.json
     dock_path = h / ".config" / "Desk" / "avatar-dock.json"
@@ -341,6 +348,10 @@ def set_companion_mode(mode: str, home: Optional[Path] = None) -> Dict[str, Any]
         except Exception:
             pass
     dock["displayMode"] = m
+    if display_swarm is not None:
+        dock["displaySwarm"] = max(1, min(12, int(display_swarm)))
+    elif want_swarm and "displaySwarm" not in dock:
+        dock["displaySwarm"] = 6
     dock["explicit"] = True
     dock["updated_at"] = time.time()
     _atomic_write_json(dock_path, dock)
@@ -356,7 +367,7 @@ def set_companion_mode(mode: str, home: Optional[Path] = None) -> Dict[str, Any]
         except Exception:
             pass
     comp["avatarHidden"] = not want_avatar
-    comp["companion"] = m
+    comp["companion"] = "both" if m == "swarm" else m
     _atomic_write_json(comp_path, comp)
 
     # 3. ~/.config/Desk/orb.json (preserve headless card.mode="off" on Linux so awnix-fairy-voice owns bubbles)
@@ -366,6 +377,8 @@ def set_companion_mode(mode: str, home: Optional[Path] = None) -> Dict[str, Any]
             orb = json.loads(orb_path.read_text(encoding="utf-8", errors="ignore"))
             if isinstance(orb, dict):
                 orb["visible"] = want_fairy
+                orb["swarm"] = want_swarm
+                orb["cluster"] = want_swarm
                 _atomic_write_json(orb_path, orb)
         except Exception:
             pass

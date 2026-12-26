@@ -113,6 +113,14 @@ function getSoloModelUrl(): string | null {
   return raw ? decodeURIComponent(raw) : null;
 }
 
+/** Main avatar window's resolved active character VRM URL passed by main.cjs
+ *  (`?model=file://...`) so packaged read-only app.asar builds render directly
+ *  from DESK_ROSTER_DIR without needing dist/assets/model.vrm inside the archive. */
+function getResidentModelUrl(): string | null {
+  const raw = new URLSearchParams(window.location.search).get('model');
+  return raw ? decodeURIComponent(raw) : null;
+}
+
 export function App() {
   // `?deck=1` loads the Desk panel instead of the avatar scene — the "full
   // UI/UX" that opens on right-click (owner redesign 2026-08-25). Same bundle,
@@ -163,6 +171,7 @@ export function App() {
 /** The avatar window: the scene, the beads, and the voice/animation state. */
 function AvatarSceneApp() {
   const [soloModelUrl] = useState(getSoloModelUrl);
+  const [residentModelUrl, setResidentModelUrl] = useState<string | null>(getResidentModelUrl);
   const [voice, setVoice] = useState<VoiceState>(INITIAL_STATE);
   const [voiceAnimation, setVoiceAnimation] = useState<AnimationType>('IDLE');
   const [bodyOverride, setBodyOverride] =
@@ -320,6 +329,8 @@ function AvatarSceneApp() {
           delete next[id];
           return next;
         });
+      } else if (event.type === 'resident-model' && typeof event.modelUrl === 'string' && event.modelUrl) {
+        setResidentModelUrl(event.modelUrl);
       } else if (event.type === 'spawn-avatar') {
         // Idempotent by slotId: main replays every tracked slot on each
         // snapshot pull (that is how slots survive the window reload a
@@ -587,7 +598,7 @@ function AvatarSceneApp() {
         extraSlots={extraSlots}
         slotVoices={slotVoices}
         bubbles={bubbles}
-        modelUrl={soloModelUrl ?? undefined}
+        modelUrl={soloModelUrl ?? residentModelUrl ?? undefined}
         hideResident={bodyView.showVam || Boolean(hiddenSlots.slot0)}
         hiddenSlots={hiddenSlots}
       />
