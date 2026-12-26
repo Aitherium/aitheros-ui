@@ -562,6 +562,63 @@ def test_daemon_fast_ack_coalescing_and_zen_overlay_gate(tmp_path: Path):
         t_srv.join(timeout=2.0)
 
 
+def test_reconcile_modules_batches_hearth_and_spatial_units(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    ad = _load_mod("ad_fast_batch_extra_test", AITHER_DESKTOP)
+    monkeypatch.delenv("AWKIT_UNIFIED_SHELL", raising=False)
+    fake_home = tmp_path
+    (fake_home / ".local" / "bin").mkdir(parents=True)
+    sysd_dir = fake_home / ".config" / "systemd" / "user"
+    sysd_dir.mkdir(parents=True)
+    for u in ("awnix-gobbonet.service", "awnix-stt.service", "awnix-a2ui-host.service"):
+        (sysd_dir / u).write_text("[Unit]\nDescription=test\n", encoding="utf-8")
+
+    monkeypatch.setattr(ad, "HOME", fake_home)
+    monkeypatch.setattr(ad, "CFG_DIR", fake_home / ".config" / "awnix")
+    monkeypatch.setattr(ad, "WAYBAR_DIR", fake_home / ".config" / "waybar")
+    monkeypatch.setattr(ad, "THEME_DIR", fake_home / ".config" / "awnix" / "theme")
+    monkeypatch.setattr(ad.shutil, "which", lambda c: f"/usr/bin/{c}" if c in ("systemctl", "hyprctl", "pkill") else None)
+    monkeypatch.setattr(ad, "focused_monitor_name", lambda _env=None: "eDP-1")
+    monkeypatch.setattr(ad, "_kill_matching_procs", lambda *_a, **_kw: [])
+    monkeypatch.setattr(ad, "_ensure_spawn", lambda *_a, **_kw: None)
+    monkeypatch.setattr(ad, "_ensure_hotbar_running_healthy", lambda _pid: 7777)
+    monkeypatch.setattr(ad, "_proc_running", lambda *_a, **_kw: None)
+    monkeypatch.setattr(ad, "_enforce_fairy_pins", lambda: 0)
+    monkeypatch.setattr(ad, "_close_embed_taskbar_windows", lambda env=None: None)
+
+    for shell_name in ("hearth", "uprizeos"):
+        run_calls: List[List[str]] = []
+
+        def fake_run(cmd, **_kwargs):
+            cmd_l = list(cmd)
+            run_calls.append(cmd_l)
+            if len(cmd_l) >= 4 and cmd_l[:3] == ["systemctl", "--user", "is-active"]:
+                out = "\n".join("inactive" for _ in cmd_l[3:]) + "\n"
+                return mock.Mock(returncode=0, stdout=out)
+            return mock.Mock(returncode=0, stdout="")
+
+        monkeypatch.setattr(ad.subprocess, "run", fake_run)
+        cfg = {
+            "schema": 1,
+            "ui_shell": shell_name,
+            "layout_mode": "command",
+            "top_bar_mode": "single",
+            "modules": {
+                "canvas": False,
+                "mmo_hotbar": False,
+                "left_rail": False,
+                "right_rail": False,
+                "bottom_dock": False,
+                "gestures": False,
+                "port9001": False,
+                "fairy_pin": False,
+            },
+            "theme": {"preset": "aitherium-obsidian", **ad.PRESETS["aitherium-obsidian"]},
+        }
+        ad.reconcile_modules(cfg, cfg_dir=fake_home / ".config" / "awnix", skip_waybar_sync=True, skip_monitor_reserved=True)
+        is_active_calls = [c for c in run_calls if c[:3] == ["systemctl", "--user", "is-active"]]
+        assert len(is_active_calls) == 1, f"{shell_name}: expected 1 batched is-active call, got {is_active_calls}"
+
+
 def test_mode_switch_files_hygiene():
     for path in (AITHER_DESKTOP, BARS_SYNC):
         raw = path.read_bytes()
