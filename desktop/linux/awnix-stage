@@ -180,6 +180,7 @@ APP_GLYPHS: Tuple[Tuple[str, str], ...] = (
     ("obs", "●"),
     ("gimp", "✎"),
     ("swappy", "✎"),
+    ("artcraft", "✦"),
     ("aither", "✦"),
     ("awnix", "✦"),
 )
@@ -734,6 +735,8 @@ def clean_app_label(cls: str, title: str, max_len: int = 24) -> Tuple[str, str]:
         app = "Code"
     elif "strata" in low or "thunar" in low or "nautilus" in low:
         app = "Files"
+    elif "artcraft" in low:
+        app = "ArtCraft"
     else:
         app = cl.split(".")[-1].replace("awnix-app-", "").replace("-", " ").title()[:16] or "App"
     if not t:
@@ -812,6 +815,37 @@ def should_hide_stage_strip(
             # Hide when a wide/tiled window extends into the left Stage Strip zone so we never cover its sidebar
             if ax < (strip_right_x - 24) and aw >= 900:
                 return True
+    return False
+
+
+def needs_post_stage_reframe(
+    cur: Optional[Dict[str, Any]],
+    wa: Tuple[int, int, int, int],
+    *,
+    has_strip_items: bool = False,
+) -> bool:
+    """Return True if a newly staged window asynchronously resized/moved itself outside its Stage Frame."""
+    if not isinstance(cur, dict) or not cur.get("mapped", True):
+        return False
+    if int(cur.get("fullscreen") or 0) > 0 or int(cur.get("fullscreenClient") or 0) > 0:
+        return False
+    if not cur.get("floating"):
+        return True
+    wx, wy, ww, wh = wa
+    at = cur.get("at") or [0, 0]
+    sz = cur.get("size") or [0, 0]
+    cx, cy = int(at[0] or 0), int(at[1] or 0)
+    cw, ch = int(sz[0] or 0), int(sz[1] or 0)
+    if cw <= 0 or ch <= 0:
+        return False
+    if cw > (ww + 32) or ch > (wh + 32):
+        return True
+    if cx < (wx - 16) or cy < (wy - 16):
+        return True
+    if (cx + cw) > (wx + ww + 32) or (cy + ch) > (wy + wh + 24):
+        return True
+    if has_strip_items and cx < (wx - 8):
+        return True
     return False
 
 
@@ -3054,6 +3088,22 @@ def _run_daemon() -> int:
                                                     return
                                                 stage_workspace(ws_id=cur_ws, focus_addr=a)
                                                 GLib.idle_add(lambda: (_schedule_refresh(force=True, delay_ms=40), False)[1])
+                                                # Guard against Tauri/GTK/Electron apps that asynchronously call set_size/set_position
+                                                # right after mapping and blow past the Stage Frame or cover the Stage Strip.
+                                                time.sleep(0.45)
+                                                if load_layout_mode() == "cascade":
+                                                    cls_after = hypr_json(["clients"]) or []
+                                                    cur_after = next((c for c in cls_after if str(c.get("address") or "") == a), None)
+                                                    if cur_after and is_stageable_window(cur_after):
+                                                        ws_after = int((cur_after.get("workspace") or {}).get("id") or 0)
+                                                        if ws_after == cur_ws:
+                                                            _, stg_after = collect_workspace_stage_state(cur_ws, cls_after)
+                                                            min_after = collect_workspace_minimized_state(cur_ws, cls_after)
+                                                            has_strip_after = (len(stg_after) + len(min_after)) > 0
+                                                            wa_after = work_area(include_strip=has_strip_after)
+                                                            if needs_post_stage_reframe(cur_after, wa_after, has_strip_items=has_strip_after):
+                                                                stage_workspace(ws_id=cur_ws, focus_addr=a, capture_thumbs=False)
+                                                                GLib.idle_add(lambda: (_schedule_refresh(force=True, delay_ms=40), False)[1])
                                             threading.Thread(target=_stage_new, daemon=True).start()
                                         else:
                                             GLib.idle_add(lambda: (_schedule_refresh(delay_ms=80), False)[1])

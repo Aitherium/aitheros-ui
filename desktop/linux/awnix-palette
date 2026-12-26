@@ -2093,7 +2093,7 @@ def run_item(item: Dict[str, str]) -> int:
     local_bin = str(Path.home() / ".local/bin")
     if local_bin not in env.get("PATH", ""):
         env["PATH"] = f"{local_bin}:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
-    subprocess.Popen(
+    proc = subprocess.Popen(
         argv,
         env=env,
         stdin=subprocess.DEVNULL,
@@ -2101,6 +2101,7 @@ def run_item(item: Dict[str, str]) -> int:
         stderr=subprocess.DEVNULL,
         start_new_session=True,
     )
+    threading.Thread(target=proc.wait, daemon=True).start()
     return 0
 
 
