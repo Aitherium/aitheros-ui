@@ -50,6 +50,10 @@ try:
     import awnix_win_controls as _wc  # type: ignore
 except Exception:
     _wc = None
+try:
+    import awnix_card_format as _cf  # type: ignore
+except Exception:
+    _cf = None
 
 _FALLBACK_WIN_CSS = (
     ".win-controls{display:flex;align-items:center;gap:2px;margin-left:4px;padding-left:8px;"
@@ -140,28 +144,50 @@ def _normalize_card(raw: Dict[str, Any], source: str) -> Optional[Dict[str, Any]
     status = str(raw.get("status") or "open").strip().lower()
     if status not in ("", "open", "pending", "waiting"):
         return None
-    opts_raw = raw.get("options") if isinstance(raw.get("options"), list) else []
-    options: List[Dict[str, str]] = []
-    for o in opts_raw:
-        if isinstance(o, dict):
-            key = str(o.get("key") or o.get("id") or o.get("label") or "").strip()
-            label = str(o.get("label") or o.get("title") or key).strip()
-            if key:
-                options.append({"key": key, "label": label or key})
-        elif isinstance(o, str) and o.strip():
-            options.append({"key": o.strip(), "label": o.strip()})
-    facts = [str(f) for f in (raw.get("facts") or []) if f] if isinstance(raw.get("facts"), list) else []
+    if _cf is not None:
+        title = _cf.sanitize_card_text(raw.get("title") or cid) or cid
+        summary = _cf.face_summary(raw.get("summary") or raw.get("why") or raw.get("body") or raw.get("detail") or "", title, limit=1200)
+        options = _cf.normalize_options(raw, max_options=8)
+        facts = [_cf.clip_word(_cf.sanitize_card_text(f), 320) for f in (raw.get("facts") or []) if f] if isinstance(raw.get("facts"), list) else []
+        facts = [f for f in facts if f]
+        agent, host = _cf.extract_source(raw, fallback_agent="aither")
+        links = _cf.extract_links(raw, max_links=4)
+        src_label = f"{agent} · {host}" if host else (agent or source)
+    else:
+        title = str(raw.get("title") or cid)
+        summary = str(raw.get("summary") or raw.get("why") or raw.get("body") or "")
+        opts_raw = raw.get("options") if isinstance(raw.get("options"), list) else []
+        options = []
+        for o in opts_raw:
+            if isinstance(o, dict):
+                key = str(o.get("key") or o.get("id") or o.get("label") or "").strip()
+                label = str(o.get("label") or o.get("title") or key).strip()
+                if key:
+                    options.append({
+                        "key": key,
+                        "label": label or key,
+                        "consequence": str(o.get("consequence") or "").strip(),
+                        "recommended": bool(o.get("recommended")),
+                    })
+            elif isinstance(o, str) and o.strip():
+                options.append({"key": o.strip(), "label": o.strip(), "consequence": "", "recommended": False})
+        facts = [str(f) for f in (raw.get("facts") or []) if f] if isinstance(raw.get("facts"), list) else []
+        raw_src = raw.get("source")
+        agent = str(raw_src.get("agent") if isinstance(raw_src, dict) else (raw.get("agent") or "aither"))
+        src_label = str(raw_src.get("agent") if isinstance(raw_src, dict) else (raw_src or source))
+        links = []
     return {
         "id": cid,
-        "title": str(raw.get("title") or cid),
-        "summary": str(raw.get("summary") or raw.get("why") or raw.get("body") or ""),
+        "title": title,
+        "summary": summary,
         "kind": str(raw.get("kind") or "decision"),
-        "agent": str(raw.get("agent") or "aither"),
+        "agent": agent,
         "urgency": str(raw.get("urgency") or raw.get("priority") or "normal").lower(),
         "blocking": bool(raw.get("blocking", False)),
         "options": options,
         "facts": facts,
-        "source": str(raw.get("source") or source),
+        "links": links,
+        "source": src_label,
         "created_at": raw.get("created_at") or raw.get("createdAt") or "",
         "status": "open",
     }
@@ -225,7 +251,15 @@ def list_local_decisions(
     except Exception:
         pass
 
-    # 2. Local JSON decision store (~/.aither/decisions.json & ~/.aither/state/decisions.json)
+    # 2. Local JSON decision store (~/.aither/decisions/d-*.json + decisions.json + state/decisions.json)
+    if _cf is not None:
+        local_cards = _cf.read_local_decision_cards(home)
+        if local_cards:
+            sources_ok["local_store"] = True
+            for raw in local_cards:
+                card = _normalize_card(raw, "local-store")
+                if card:
+                    by_id.setdefault(card["id"], card)
     for store_path in (primary_file, state_file):
         raw_store = _read_json_safe(store_path, None)
         if raw_store is None:
@@ -237,6 +271,26 @@ def list_local_decisions(
                 card = _normalize_card(raw, "local-store")
                 if card:
                     by_id.setdefault(card["id"], card)
+
+    # 2b. Local awsh harness daemon (:8362/decisions, bearer ~/.aither/harness_token)
+    try:
+        tok_path = (home or Path.home()) / ".aither" / "harness_token"
+        tok = tok_path.read_text(encoding="utf-8", errors="ignore").strip() if tok_path.is_file() else ""
+        if tok:
+            req = urllib.request.Request(
+                "http://127.0.0.1:8362/decisions",
+                headers={"Accept": "application/json", "Authorization": f"Bearer {tok}"},
+            )
+            with urllib.request.urlopen(req, timeout=1.0) as resp:
+                hd = json.loads(resp.read().decode("utf-8", "replace") or "{}")
+            hitems = hd.get("decisions") if isinstance(hd, dict) else []
+            for raw in (hitems or []):
+                if isinstance(raw, dict):
+                    card = _normalize_card(raw, "harness:8362")
+                    if card:
+                        by_id.setdefault(card["id"], card)
+    except Exception:
+        pass
 
     # 3. Optional local Mission Control (:9446/api/decisions)
     if include_mc and mc_base:
@@ -396,7 +450,12 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); f
 .card-title { font-weight: 700; font-size: 14px; }
 .card-sub { color: var(--muted); white-space: pre-wrap; }
 .facts { margin: 0; padding-left: 18px; color: var(--muted); font-size: 12px; }
-.opts { display: flex; flex-wrap: wrap; gap: 8px; }
+.opts { display: flex; flex-direction: column; gap: 8px; }
+.opt-btn { width: 100%; text-align: left; padding: 9px 12px; display: flex; flex-direction: column; gap: 2px; }
+.opt-btn.rec { background: #f4faff; color: #06101f; border-color: transparent; font-weight: 600; }
+.opt-cons { font-size: 11.5px; font-weight: 400; opacity: 0.78; line-height: 1.35; }
+.opt-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.fact-a { color: var(--accent); text-decoration: underline; }
 .custom-row { display: flex; gap: 8px; }
 input[type="text"] { flex: 1; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; font: inherit; }
 .empty { margin: 48px auto; max-width: 480px; text-align: center; border: 1px solid var(--border); border-radius: 10px; padding: 26px; background: var(--surface); color: var(--muted); }
@@ -484,7 +543,24 @@ function render() {
     if (c.summary) card.appendChild(el("div", "card-sub", c.summary));
     if (Array.isArray(c.facts) && c.facts.length) {
       const ul = el("ul", "facts");
-      for (const f of c.facts) ul.appendChild(el("li", "", f));
+      for (const f of c.facts) {
+        const li = document.createElement("li");
+        const parts = String(f).split(/(https?:\/\/[^\s<>"'`)\]]+)/gi);
+        for (const p of parts) {
+          if (/^https?:\/\//i.test(p)) {
+            const a = document.createElement("a");
+            a.className = "fact-a";
+            a.href = p;
+            a.target = "_blank";
+            a.rel = "noopener noreferrer";
+            a.textContent = p;
+            li.appendChild(a);
+          } else if (p) {
+            li.appendChild(document.createTextNode(p));
+          }
+        }
+        ul.appendChild(li);
+      }
       card.appendChild(ul);
     }
     const opts = el("div", "opts");
@@ -492,15 +568,28 @@ function render() {
       ? c.options
       : [{ key: "approve", label: "Approve" }, { key: "reject", label: "Decline" }];
     for (const o of list) {
-      const b = el("button", "btn primary", o.label || o.key);
+      const b = el("button", "btn opt-btn" + (o.recommended ? " rec" : ""));
       b.type = "button";
+      b.appendChild(el("span", "", o.label || o.key));
+      if (o.consequence) b.appendChild(el("span", "opt-cons", o.consequence));
       b.onclick = () => answerCard(c.id, o.key);
       opts.appendChild(b);
+    }
+    const aux = el("div", "opt-row");
+    for (const lk of (Array.isArray(c.links) ? c.links : [])) {
+      const a = document.createElement("a");
+      a.className = "btn";
+      a.href = lk.url;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      a.textContent = lk.label || lk.url;
+      aux.appendChild(a);
     }
     const s15 = el("button", "btn", "Snooze 15m");
     s15.type = "button";
     s15.onclick = () => snoozeCard(c.id, 15);
-    opts.appendChild(s15);
+    aux.appendChild(s15);
+    opts.appendChild(aux);
     card.appendChild(opts);
 
     const row = el("div", "custom-row");

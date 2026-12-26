@@ -3230,6 +3230,21 @@ def _desk_display_prefs(home: Optional[Path] = None) -> tuple[bool, bool]:
     return want_avatar, want_fairy
 
 
+def _desk_avatar_explicitly_enabled(home: Optional[Path] = None) -> bool:
+    """True when the user explicitly selected Avatar or Both in avatar-dock.json."""
+    h = home or HOME
+    dock_path = h / ".config" / "Desk" / "avatar-dock.json"
+    if not dock_path.is_file():
+        return False
+    try:
+        raw = json.loads(dock_path.read_text(encoding="utf-8", errors="ignore"))
+        if isinstance(raw, dict) and raw.get("explicit") is True:
+            return str(raw.get("displayMode") or "").strip().lower() in ("both", "avatar")
+    except Exception:
+        pass
+    return False
+
+
 def converge_desk_headless_config(home: Optional[Path] = None) -> Dict[str, bool]:
     """Keep legacy Electron Desk in clean headless bridge mode on native awnix Linux.
 
@@ -3624,7 +3639,14 @@ def _resolve_aitherd_user_env(
 
 
 def _hypr_mutes_desk_avatar(home: Optional[Path] = None) -> bool:
-    """Return True when Hyprland conf.d explicitly mutes Desk avatar ('Aither'/'AitherOS') to prevent click-eating."""
+    """Return True when Hyprland conf.d explicitly mutes Desk avatar ('Aither'/'AitherOS') to prevent click-eating.
+
+    If the user explicitly enabled Avatar/Both via the Companion toggle
+    (``avatar-dock.json`` ``explicit: true``), honor the user's explicit choice
+    instead of permanently banishing the Avatar window.
+    """
+    if _desk_avatar_explicitly_enabled(home):
+        return False
     h = home or HOME
     conf = h / ".config" / "hypr" / "conf.d" / "72-desk-avatar-clickthrough.conf"
     if not conf.is_file():
@@ -7541,6 +7563,11 @@ def set_boot_profile(
 
 
 def main(argv: List[str]) -> int:
+    if len(argv) >= 2 and argv[1] in ("--sync-companion", "sync-companion"):
+        res = converge_desk_headless_config()
+        pinned = _enforce_fairy_pins()
+        print(json.dumps({"ok": True, "converged": res, "pinned": pinned}))
+        return 0
     ap = argparse.ArgumentParser(prog="aither-desktop", description="Consolidated AitherDesktop Supervisor & DarkGlass Theme Sync")
     sub = ap.add_subparsers(dest="cmd")
     sub.add_parser("daemon")

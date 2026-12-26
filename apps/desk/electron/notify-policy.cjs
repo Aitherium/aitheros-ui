@@ -25,6 +25,7 @@
 
 const path = require("node:path");
 const os = require("node:os");
+const { sanitizeCardText } = require("./fairy-attention.cjs");
 
 const DEFAULT_MESSAGE = Object.freeze({ title_max: 60, body_max: 200, approve_prefix: "If you approve: " });
 const CHANNEL = "desk_toast";
@@ -136,8 +137,8 @@ function approveOption(card) {
 function approveLine(card, limit = DEFAULT_MESSAGE.body_max, prefix = DEFAULT_MESSAGE.approve_prefix) {
   const o = approveOption(card);
   if (!o) return "Nothing happens until you answer.";
-  const label = String(o.label || "").replace(/\s*\(recommended\)\s*/i, " ").trim();
-  const consequence = squash(o.consequence);
+  const label = sanitizeCardText(String(o.label || "").replace(/\s*\(recommended\)\s*/i, " ")).trim();
+  const consequence = squash(sanitizeCardText(o.consequence));
   let what = consequence && norm(consequence) !== norm(label) ? consequence : label;
   what = what.replace(/\.+$/, "") + ".";
   return wordCut(prefix + what[0].toUpperCase() + what.slice(1), limit);
@@ -156,7 +157,7 @@ function overlaps(a, b) {
 }
 
 function contextLine(card, title) {
-  const text = String((card && (card.summary || card.detail)) || "");
+  const text = sanitizeCardText(String((card && (card.summary || card.detail)) || ""));
   const prose = squash(text.split(/\r?\n/).filter((l) => !NEEDS.test(l)).join(" "));
   for (const s of prose.split(/(?<=[.?!])\s+/)) {
     const sentence = s.trim();

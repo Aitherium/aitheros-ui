@@ -11829,14 +11829,27 @@ def _format_decision_source(card: Dict[str, Any]) -> str:
 
 
 def _clean_decision_text(text: str, max_len: int = 165) -> str:
-    """Normalize whitespace and clamp runaway float/token strings so card copy stays crisp."""
+    """Sanitize raw HTML/base64/CSS and clamp cleanly on word boundaries so card copy stays crisp."""
     if not text:
         return ""
-    s = re.sub(r"~?\$\d{10,}(?:\.\d+)?", "~est. cost", str(text))
+    try:
+        import awnix_card_format as _cf  # type: ignore
+        return _cf.clip_word(_cf.sanitize_card_text(text), max_len)
+    except Exception:
+        pass
+    s = re.sub(r"<(style|script)\b[^>]*>[\s\S]*?</\1>", " ", str(text), flags=re.I)
+    s = re.sub(r"<img\b[^>\n]*src\s*=\s*[\"']?data:image/[^\"'\s>\n]*[^>\n]*>?", "[embedded image]", s, flags=re.I)
+    s = re.sub(r"data:image/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=….-]*", "[embedded image]", s, flags=re.I)
+    s = re.sub(r"</?[a-zA-Z][a-zA-Z0-9:_-]*(?:\s+[^>\n]*)?>", " ", s)
+    s = re.sub(r"~?\$\d{10,}(?:\.\d+)?", "~est. cost", s)
     s = re.sub(r"\d{18,}", "…", s)
     s = re.sub(r"\s+", " ", s).strip()
     if len(s) > max_len:
-        s = s[: max_len - 1].rstrip() + "…"
+        cut = s[: max_len - 1]
+        sp = cut.rfind(" ")
+        if sp >= int((max_len - 1) * 0.72):
+            cut = cut[:sp]
+        s = cut.rstrip(",;: ") + "…"
     return s
 
 
@@ -11865,11 +11878,31 @@ def _run_inbox_dropdown_popup() -> int:
                 with urllib.request.urlopen(url, timeout=1.2) as resp:
                     data = json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
                     items = data.get("decisions") if isinstance(data, dict) else data
-                    if isinstance(items, list):
+                    if isinstance(items, list) and items:
                         return [c for c in items if isinstance(c, dict)]
             except Exception:
                 continue
-        return []
+        # Parity fallback: :8362 harness daemon + ~/.aither/decisions/d-*.json store
+        try:
+            tok_p = Path.home() / ".aither" / "harness_token"
+            if tok_p.is_file():
+                tok = tok_p.read_text(encoding="utf-8", errors="ignore").strip()
+                req = urllib.request.Request(
+                    "http://127.0.0.1:8362/decisions",
+                    headers={"Accept": "application/json", "Authorization": f"Bearer {tok}"},
+                )
+                with urllib.request.urlopen(req, timeout=1.0) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
+                    items = data.get("decisions") if isinstance(data, dict) else data
+                    if isinstance(items, list) and items:
+                        return [c for c in items if isinstance(c, dict)]
+        except Exception:
+            pass
+        try:
+            import awnix_card_format as _cf  # type: ignore
+            return _cf.read_local_decision_cards()
+        except Exception:
+            return []
 
     def _post_answer(cid: str, choice_key: str) -> bool:
         qcid = urllib.parse.quote(str(cid), safe="")
@@ -11996,9 +12029,56 @@ def _run_inbox_dropdown_popup() -> int:
         btn_full = Gtk.Button(label="Open Full ↗")
         btn_full.add_css_class("inbox-toolbar-btn")
         btn_full.set_hexpand(True)
-        btn_full.connect("clicked", lambda *_: (_launch(f"{_lbin('awnix-open-app')} http://127.0.0.1:9446/decisions"), a.quit()))
+        btn_full.connect("clicked", lambda *_: (_launch(f"{_lbin('awnix-decisions')}"), a.quit()))
         tools.append(btn_full)
         card.append(tools)
+
+        # Cross-OS Companion Mode strip (Fairy / Avatar / Both / Off + Alerts toggle — 1:1 with Windows Desk)
+        comp_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+        try:
+            import awnix_card_format as _cf_mod  # type: ignore
+        except Exception:
+            _cf_mod = None
+        _comp_cur = _cf_mod.companion_state() if _cf_mod is not None else {"displayMode": "both", "alerts_enabled": _read_fairy_alerts_enabled()}
+        _comp_btns: Dict[str, Any] = {}
+
+        def _sync_comp_pills(st_obj: Dict[str, Any]) -> None:
+            cur_m = str(st_obj.get("displayMode") or "both")
+            for mk, mb in _comp_btns.items():
+                if mk == cur_m:
+                    mb.add_css_class("inbox-opt-primary")
+                else:
+                    mb.remove_css_class("inbox-opt-primary")
+            al_on = bool(st_obj.get("alerts_enabled", True))
+            btn_alerts.set_label("🔔 Alerts On" if al_on else "🔕 Alerts Off")
+
+        def _pick_comp_mode(_btn, mode_key: str) -> None:
+            if _cf_mod is None:
+                return
+            st_new = _cf_mod.set_companion_mode(mode_key)
+            _sync_comp_pills(st_new)
+            _launch(f"{_lbin('aither-desktop')} --sync-companion")
+
+        for mk, mlbl in (("both", "✦ Both"), ("fairy", "✦ Fairy"), ("avatar", "◈ Avatar"), ("off", "Off")):
+            mb = Gtk.Button(label=mlbl)
+            mb.add_css_class("inbox-toolbar-btn")
+            mb.set_hexpand(True)
+            mb.connect("clicked", _pick_comp_mode, mk)
+            _comp_btns[mk] = mb
+            comp_row.append(mb)
+
+        btn_alerts = Gtk.Button(label="🔔 Alerts On")
+        btn_alerts.add_css_class("inbox-toolbar-btn")
+        def _on_toggle_alerts(*_):
+            if _cf_mod is not None:
+                cur_on = bool(_cf_mod.companion_state().get("alerts_enabled", True))
+                st_new = _cf_mod.set_fairy_alerts_enabled(not cur_on)
+                _sync_comp_pills(st_new)
+                subprocess.run(["pkill", "-RTMIN+12", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        btn_alerts.connect("clicked", _on_toggle_alerts)
+        comp_row.append(btn_alerts)
+        _sync_comp_pills(_comp_cur)
+        card.append(comp_row)
 
         div = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
         div.add_css_class("pd-divider")
@@ -12139,24 +12219,29 @@ def _run_inbox_dropdown_popup() -> int:
 
                 opts = [o for o in (c.get("options") if isinstance(c.get("options"), list) else []) if isinstance(o, dict)]
                 if opts:
-                    fb = Gtk.FlowBox()
-                    fb.set_selection_mode(Gtk.SelectionMode.NONE)
-                    fb.set_column_spacing(6)
-                    fb.set_row_spacing(6)
-                    fb.set_min_children_per_line(1)
-                    fb.set_max_children_per_line(3)
-                    fb.set_homogeneous(False)
+                    opt_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
                     for opt in opts[:4]:
                         okey = str(opt.get("key") or opt.get("label") or "").strip()
-                        olbl = str(opt.get("label") or okey).strip()
-                        if len(olbl) > 22:
-                            olbl = olbl[:21] + "…"
-                        b = Gtk.Button(label=olbl)
+                        olbl = _clean_decision_text(str(opt.get("label") or okey), max_len=64)
+                        conseq = _clean_decision_text(str(opt.get("consequence") or ""), max_len=160)
+                        b = Gtk.Button()
                         is_rec = bool(opt.get("recommended")) or (bool(default_key) and okey == default_key)
                         b.add_css_class("inbox-opt-primary" if is_rec else "inbox-opt-btn")
-                        conseq = str(opt.get("consequence") or "").strip()
-                        if conseq:
+                        b_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                        bl1 = Gtk.Label(label=olbl)
+                        bl1.set_xalign(0.0)
+                        bl1.set_wrap(True)
+                        bl1.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                        b_box.append(bl1)
+                        if conseq and conseq.lower().strip(". ") != olbl.lower().strip(". "):
+                            bl2 = Gtk.Label(label=conseq)
+                            bl2.set_xalign(0.0)
+                            bl2.set_wrap(True)
+                            bl2.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                            bl2.add_css_class("inbox-meta-lbl")
+                            b_box.append(bl2)
                             b.set_tooltip_text(conseq)
+                        b.set_child(b_box)
 
                         def _on_pick(_btn, _cid=cid, _k=okey):
                             _btn.set_sensitive(False)
@@ -12167,8 +12252,8 @@ def _run_inbox_dropdown_popup() -> int:
                             threading.Thread(target=_bg, daemon=True).start()
 
                         b.connect("clicked", _on_pick)
-                        fb.append(b)
-                    item.append(fb)
+                        opt_col.append(b)
+                    item.append(opt_col)
                 else:
                     b_open = Gtk.Button(label="Handle in Decision Center ↗")
                     b_open.add_css_class("inbox-opt-primary")

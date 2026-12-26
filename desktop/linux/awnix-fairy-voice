@@ -3318,6 +3318,14 @@ def _build_mesh_nudge_bubble(
 def clean_for_speech(text: str, max_chars: int = 210) -> str:
     """Turn raw card/alert text into crisp, natural display + spoken English (clean brand names, zero phonetics)."""
     s = str(text or "")
+    try:
+        import awnix_card_format as _cf  # type: ignore
+        s = _cf.sanitize_card_text(s)
+    except Exception:
+        s = re.sub(r"<(style|script)\b[^>]*>[\s\S]*?</\1>", " ", s, flags=re.I)
+        s = re.sub(r"<img\b[^>\n]*src\s*=\s*[\"']?data:image/[^\"'\s>\n]*[^>\n]*>?", "[embedded image]", s, flags=re.I)
+        s = re.sub(r"data:image/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=….-]*", "[embedded image]", s, flags=re.I)
+        s = re.sub(r"</?[a-zA-Z][a-zA-Z0-9:_-]*(?:\s+[^>\n]*)?>", " ", s)
     s = re.sub(r"<think>.*?</think>", " ", s, flags=re.S)
     # Strip Six Pillars internal scaffold lines ([INTENT], [PLAN+PREDICT], [ORCHESTRATE], [CREATE], etc.)
     if re.search(r"(?m)^\s*\[(?:INTENT|CONTEXT|PLAN\+PREDICT|PLAN|ORCHESTRATE|CREATE|LEARN)\]", s):
@@ -4299,63 +4307,89 @@ def _extract_card_provenance(card: Optional[Dict[str, Any]], fallback_source: st
             "options": [],
             "links": [],
         }
-    src_raw = card.get("source")
-    source_name = ""
-    host_name = ""
-    if isinstance(src_raw, dict):
-        source_name = str(
-            src_raw.get("service") or src_raw.get("app") or src_raw.get("name")
-            or src_raw.get("agent") or src_raw.get("origin") or ""
-        ).strip()
-        host_name = str(src_raw.get("host") or src_raw.get("node") or src_raw.get("machine") or "").strip()
-    elif src_raw:
-        source_name = str(src_raw).strip()
-    if not source_name:
-        source_name = str(
-            card.get("origin") or card.get("service") or card.get("app")
-            or card.get("agent") or fallback_source
-        ).strip()
-    if not host_name:
-        host_name = str(card.get("host") or card.get("node") or card.get("machine") or NODE_ID).strip()
+    try:
+        import awnix_card_format as _cf  # type: ignore
+    except Exception:
+        _cf = None
+
+    def _clean(v: Any) -> str:
+        return _cf.sanitize_card_text(v) if _cf is not None else str(v or "").strip()
+
+    if _cf is not None:
+        source_name, host_name = _cf.extract_source(card, fallback_agent=fallback_source)
+        if not host_name:
+            host_name = NODE_ID
+    else:
+        src_raw = card.get("source")
+        source_name = ""
+        host_name = ""
+        if isinstance(src_raw, dict):
+            source_name = str(
+                src_raw.get("service") or src_raw.get("app") or src_raw.get("name")
+                or src_raw.get("agent") or src_raw.get("origin") or ""
+            ).strip()
+            host_name = str(src_raw.get("host") or src_raw.get("node") or src_raw.get("machine") or "").strip()
+        elif src_raw:
+            source_name = str(src_raw).strip()
+        if not source_name:
+            source_name = str(
+                card.get("origin") or card.get("service") or card.get("app")
+                or card.get("agent") or fallback_source
+            ).strip()
+        if not host_name:
+            host_name = str(card.get("host") or card.get("node") or card.get("machine") or NODE_ID).strip()
 
     facts_out: List[str] = []
     for f in (card.get("facts") or []):
         if isinstance(f, dict):
-            k = str(f.get("label") or f.get("key") or "").strip()
-            v = str(f.get("value") or f.get("text") or "").strip()
+            k = _clean(f.get("label") or f.get("key") or "")
+            v = _clean(f.get("value") or f.get("text") or "")
             if k and v:
                 facts_out.append(f"{k}: {v}")
             elif v or k:
                 facts_out.append(v or k)
         elif f:
-            facts_out.append(str(f).strip())
+            cf_txt = _clean(f)
+            if cf_txt:
+                facts_out.append(cf_txt)
 
-    opts_out: List[Dict[str, Any]] = []
-    for o in (card.get("options") or []):
-        if isinstance(o, dict) and o.get("key"):
-            opts_out.append({
-                "key": str(o.get("key") or "").strip(),
-                "label": str(o.get("label") or o.get("key") or "").strip(),
-                "recommended": bool(o.get("recommended")),
-                "consequence": str(o.get("consequence") or "").strip(),
-            })
-
-    links_out: List[str] = []
-    for lk in (card.get("links") or []):
-        if isinstance(lk, dict) and lk.get("url"):
-            links_out.append(str(lk["url"]).strip())
-        elif isinstance(lk, str) and lk.strip():
-            links_out.append(lk.strip())
-    if card.get("url") and str(card.get("url")).strip() not in links_out:
-        links_out.append(str(card.get("url")).strip())
+    if _cf is not None:
+        opts_out = _cf.normalize_options(card, max_options=6)
+        links_out = [lk["url"] for lk in _cf.extract_links(card, max_links=4)]
+        title_clean = _clean(card.get("title") or "")
+        summary_clean = _cf.face_summary(
+            card.get("summary") or card.get("body") or card.get("context") or card.get("detail") or "",
+            title_clean,
+            limit=560,
+        )
+    else:
+        opts_out = []
+        for o in (card.get("options") or []):
+            if isinstance(o, dict) and o.get("key"):
+                opts_out.append({
+                    "key": str(o.get("key") or "").strip(),
+                    "label": _clean(o.get("label") or o.get("key") or ""),
+                    "recommended": bool(o.get("recommended")),
+                    "consequence": _clean(o.get("consequence") or ""),
+                })
+        links_out = []
+        for lk in (card.get("links") or []):
+            if isinstance(lk, dict) and lk.get("url"):
+                links_out.append(str(lk["url"]).strip())
+            elif isinstance(lk, str) and lk.strip():
+                links_out.append(lk.strip())
+        if card.get("url") and str(card.get("url")).strip() not in links_out:
+            links_out.append(str(card.get("url")).strip())
+        title_clean = _clean(card.get("title") or "")
+        summary_clean = _clean(card.get("summary") or card.get("body") or card.get("context") or "")
 
     return {
         "kind": "decision_card",
         "card_id": str(card.get("id") or "").strip(),
-        "title": str(card.get("title") or "").strip(),
+        "title": title_clean,
         "source": source_name or fallback_source,
         "host": host_name or NODE_ID,
-        "summary": str(card.get("summary") or card.get("body") or card.get("context") or "").strip(),
+        "summary": summary_clean,
         "facts": facts_out[:8],
         "options": opts_out[:6],
         "links": links_out[:4],
@@ -5235,25 +5269,40 @@ def _run_streaming_bubble(
 
             for _oi, o in enumerate(options):
                 lbl = str(o.get("label") or o.get("key") or "").strip()
+                cons = str(o.get("consequence") or "").strip()
                 if o.get("recommended") and not lbl.startswith("★"):
                     lbl = f"★ {lbl}"
                 ob = Gtk.Button()
                 ob.set_hexpand(True)
+                opt_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
                 opt_l = Gtk.Label(label=lbl)
                 opt_l.set_xalign(0.0)
                 opt_l.set_wrap(True)
                 opt_l.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
                 opt_l.set_lines(2)
                 opt_l.set_ellipsize(Pango.EllipsizeMode.END)
-                ob.set_child(opt_l)
+                opt_box.append(opt_l)
+                if cons:
+                    cons_l = Gtk.Label(label=cons[:180])
+                    cons_l.set_xalign(0.0)
+                    cons_l.set_wrap(True)
+                    cons_l.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                    cons_l.set_lines(2)
+                    cons_l.set_ellipsize(Pango.EllipsizeMode.END)
+                    cons_l.add_css_class("fb-sub")
+                    opt_box.append(cons_l)
+                    ob.set_tooltip_text(cons)
+                ob.set_child(opt_box)
                 ob.add_css_class("fb-opt")
                 if o.get("recommended"):
                     ob.add_css_class("rec")
-                if o.get("consequence"):
-                    ob.set_tooltip_text(str(o["consequence"]))
                 ob.connect("clicked", _on_option_click, o)
                 opt_buttons.append(ob)
-                opt_grid.attach(ob, _oi % 2, _oi // 2, 1, 1)
+                # Full-width stack when consequences are present (1:1 parity with Windows whisper cards)
+                if cons:
+                    opt_grid.attach(ob, 0, _oi, 2, 1)
+                else:
+                    opt_grid.attach(ob, _oi % 2, _oi // 2, 1, 1)
             box.append(opt_grid)
 
         # ── Row 5: Quick Reply / Steer Input ──

@@ -109,3 +109,15 @@ test("main shows a card toast only through the ledger, and closes the old one on
   assert.match(body, /verdict === "dup"[\s\S]*return null/);
   assert.match(body, /previous\.close\(\)/);
 });
+
+test("notify-policy scrubs raw HTML, base64 images, and CSS from toast body", () => {
+  const dirty = {
+    id: "d-9jcz",
+    title: "Delivery team (?, lead): A quick update on your parcel",
+    summary: '<IMG src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUg"> a.trustifiDeviceButton:visited { color: #fff; } False positive inbound spam.',
+    options: [{ key: "dismiss", label: "Close as not-a-bug", consequence: "Closes issue and ticket.", recommended: true }],
+  };
+  const shaped = np.shape(dirty);
+  assert.doesNotMatch(shaped.body, /iVBORw0KGgo|<IMG|trustifiDeviceButton/i);
+  assert.match(shaped.body, /Closes issue and ticket\./);
+});

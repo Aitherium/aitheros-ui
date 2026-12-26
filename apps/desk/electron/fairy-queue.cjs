@@ -20,6 +20,7 @@
  */
 
 const decisionCards = require("./decision-cards.cjs");
+const { sanitizeCardText } = require("./fairy-attention.cjs");
 
 /** A card with no agent/tab/host/folder is still filterable as one chip. */
 const OTHER_SOURCE = "Other";
@@ -29,14 +30,17 @@ function normalizeText(value) {
   return String(value == null ? "" : value).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
 }
 
-/** Where a card came from, as the chip's label: agent, then tab, then host, then folder. */
+/** Where a card came from, as the chip's label: agent, then source.agent, then tab, then host, then folder. */
 function cardSource(card) {
   const text = (v) => String(v == null ? "" : v).trim();
   const agent = text(card && card.agent);
   if (agent) return agent;
+  const srcObj = card && typeof card.source === "object" && card.source ? card.source : null;
+  const srcAgent = text(srcObj ? srcObj.agent : (typeof (card && card.source) === "string" ? card.source : ""));
+  if (srcAgent) return srcAgent;
   const tab = text(card && card.tab);
   if (tab) return tab;
-  const host = text(card && card.host);
+  const host = text((card && card.host) || (srcObj && srcObj.host));
   if (host) return host;
   const cwd = text(card && card.cwd);
   if (cwd) return cwd.split(/[\\/]/).filter(Boolean).pop() || OTHER_SOURCE;
@@ -91,7 +95,7 @@ function groupRepeats(cards) {
         urgency: String(card.urgency || ""),
         createdAt: Number(card.createdAt) || 0,
         deadline: Number(card.deadline) || 0,
-        summary: String(card.summary || card.detail || "").slice(0, 240),
+        summary: sanitizeCardText(card.summary || card.detail || "").slice(0, 240),
         suggested: suggestedLine(card),
       };
       byKey.set(key, group);
