@@ -21,6 +21,7 @@ from __future__ import annotations
 import getpass
 import ipaddress
 import json
+import math
 import os
 import re
 import secrets
@@ -163,6 +164,82 @@ def _clean_tenant(raw: Any) -> str:
     if val and _TENANT_RE.fullmatch(val):
         return val
     return DEFAULT_TENANT_ID
+
+
+def _parse_strict_int(
+    val: Any,
+    default: Optional[int] = None,
+    *,
+    min_val: Optional[int] = None,
+    max_val: Optional[int] = None,
+    field: str = "value",
+) -> Tuple[Optional[int], Optional[str]]:
+    if val is None:
+        if default is None:
+            return None, f"invalid {field}: must be an integer"
+        v = int(default)
+    elif isinstance(val, bool):
+        return None, f"invalid {field}: must be an integer"
+    elif isinstance(val, float):
+        if math.isnan(val) or math.isinf(val) or not val.is_integer():
+            return None, f"invalid {field}: must be an integer"
+        v = int(val)
+    elif isinstance(val, int):
+        v = val
+    elif isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None, f"invalid {field}: must be an integer"
+        try:
+            v = int(s, 10)
+        except ValueError:
+            return None, f"invalid {field}: must be an integer"
+    else:
+        return None, f"invalid {field}: must be an integer"
+    if min_val is not None and v < min_val:
+        return None, f"invalid {field}: out of range (min {min_val})"
+    if max_val is not None and v > max_val:
+        return None, f"invalid {field}: out of range (max {max_val})"
+    return v, None
+
+
+def _parse_strict_float(
+    val: Any,
+    default: Optional[float] = None,
+    *,
+    field: str = "value",
+) -> Tuple[Optional[float], Optional[str]]:
+    if val is None:
+        if default is None:
+            return None, f"invalid {field}: must be a finite number"
+        return float(default), None
+    if isinstance(val, bool):
+        return None, f"invalid {field}: must be a finite number"
+    if isinstance(val, (int, float)):
+        f = float(val)
+    elif isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None, f"invalid {field}: must be a finite number"
+        try:
+            f = float(s)
+        except ValueError:
+            return None, f"invalid {field}: must be a finite number"
+    else:
+        return None, f"invalid {field}: must be a finite number"
+    if not math.isfinite(f):
+        return None, f"invalid {field}: must be finite"
+    return f, None
+
+
+def _coerce_safe_int(val: Any, default: int) -> int:
+    parsed, err = _parse_strict_int(val, default)
+    return parsed if (err is None and parsed is not None) else default
+
+
+def _coerce_safe_float(val: Any, default: float) -> float:
+    parsed, err = _parse_strict_float(val, default)
+    return parsed if (err is None and parsed is not None) else default
 
 
 def _read_json(path: Path) -> Dict[str, Any]:
@@ -1327,7 +1404,10 @@ def awdit_tail(
     """Read recent records via `awdit tail -n <limit> <log>` + SIEM log streams summary."""
     home_dir = _home(home)
     lg = _awdit_log_path(home_dir, log_path)
-    n = max(1, min(500, int(limit or 50)))
+    n_parsed, err_lim = _parse_strict_int(limit, 50, min_val=1, max_val=10000, field="limit")
+    if err_lim is not None or n_parsed is None:
+        return {"ok": False, "error": err_lim or "invalid limit"}
+    n = max(1, min(500, n_parsed))
     binary = _find_binary("awdit", home_dir)
     records: List[Dict[str, Any]] = []
 
@@ -1488,6 +1568,8 @@ def ship_awdit_to_fairies(
     """Format local `awdit` records into OCSF JSON and ship to FAIRIES `POST /v1/workos/audit/events` (fallback `/audit/events`)."""
     home_dir = _home(home)
     tail_res = awdit_tail(limit=limit, home=home_dir, log_path=log_path, server_url=server_url)
+    if not tail_res.get("ok"):
+        return tail_res
     records = tail_res.get("records") or []
     ocsf_events = [format_awdit_record_ocsf(r) for r in records if isinstance(r, dict)]
     if not ocsf_events:
@@ -1956,7 +2038,10 @@ def workos_generate_portal_link(
     intent_clean = str(intent or "sso").strip().lower()
     if intent_clean not in VALID_PORTAL_INTENTS:
         return {"ok": False, "error": f"invalid_intent (expected one of {', '.join(sorted(VALID_PORTAL_INTENTS))})"}
-    ttl = max(30, min(3600, int(ttl_seconds or 300)))
+    ttl_parsed, err_ttl = _parse_strict_int(ttl_seconds, 300, min_val=1, max_val=86400, field="ttl_seconds")
+    if err_ttl is not None or ttl_parsed is None:
+        return {"ok": False, "error": err_ttl or "invalid ttl_seconds"}
+    ttl = max(30, min(3600, ttl_parsed))
     home_dir = _home(home)
     tid = _clean_tenant(tenant_id)
     id_url = _resolve_server_url(server_url, home_dir)
@@ -2664,7 +2749,7 @@ def _normalize_mfa_policy_row(role: str, raw: Any) -> Dict[str, Any]:
             "required": req,
             "policy": pol_str,
             "methods": methods,
-            "grace_period_days": int(raw.get("grace_period_days", 0 if req else 14) or 0),
+            "grace_period_days": max(0, min(365, _coerce_safe_int(raw.get("grace_period_days"), 0 if req else 14))),
             "updated_at": str(raw.get("updated_at") or ""),
         }
     pol_str = str(raw or "nudge").strip().lower()
@@ -2819,7 +2904,9 @@ def workos_authkit_set_mfa_policy(
     role_clean = str(role or "").strip().lower()
     if not role_clean or not _ROLE_RE.fullmatch(role_clean):
         return {"ok": False, "error": "invalid_role"}
-    req_bool = bool(required)
+    if not isinstance(required, bool):
+        return {"ok": False, "error": "invalid required: must be a boolean"}
+    req_bool = required
     pol_clean = str(policy or "").strip().lower()
     if pol_clean not in VALID_MFA_POLICIES:
         pol_clean = "required" if req_bool else "nudge"
@@ -2832,8 +2919,13 @@ def workos_authkit_set_mfa_policy(
     ]
     if not clean_methods:
         clean_methods = ["webauthn", "totp"]
-    grace = 0 if (grace_period_days is None and req_bool) else int(grace_period_days if grace_period_days is not None else 14)
-    grace = max(0, min(365, grace))
+    if grace_period_days is None:
+        grace = 0 if req_bool else 14
+    else:
+        grace_parsed, err_grace = _parse_strict_int(grace_period_days, min_val=0, max_val=365, field="grace_period_days")
+        if err_grace is not None or grace_parsed is None:
+            return {"ok": False, "error": err_grace or "invalid grace_period_days"}
+        grace = grace_parsed
 
     home_dir = _home(home)
     tid = _clean_tenant(tenant_id)
@@ -2989,7 +3081,7 @@ def workos_authkit_revoke_session(
         timeout=REST_TIMEOUT_S,
     )
     if res.get("status") in (200, 201) and isinstance(res.get("body"), dict):
-        cnt = int(res["body"].get("revoked", 1) or 0)
+        cnt = max(0, _coerce_safe_int(res["body"].get("revoked"), 1))
         return {
             "ok": True,
             "mode": "fairies-live",
@@ -3097,7 +3189,9 @@ def workos_authkit_create_invite(
     role_clean = str(role or "member").strip().lower()
     if not _ROLE_RE.fullmatch(role_clean):
         return {"ok": False, "error": "invalid_role"}
-    exp_h = max(1, min(24 * 365, int(expires_hours or 168)))
+    exp_h, err_exp = _parse_strict_int(expires_hours, 168, min_val=1, max_val=24 * 365, field="expires_hours")
+    if err_exp is not None or exp_h is None:
+        return {"ok": False, "error": err_exp or "invalid expires_hours"}
     note_clean = str(note or "").strip()[:240]
 
     home_dir = _home(home)
@@ -3345,8 +3439,8 @@ def _normalize_radar_policy(tid: str, raw: Optional[Dict[str, Any]]) -> Dict[str
     src = raw if isinstance(raw, dict) else {}
     return {
         "tenant_id": str(src.get("tenant_id") or tid),
-        "brute_force_max_attempts": max(1, min(1000, int(src.get("brute_force_max_attempts", DEFAULT_RADAR_POLICY["brute_force_max_attempts"])))),
-        "brute_force_window_s": max(10, min(86400, int(src.get("brute_force_window_s", DEFAULT_RADAR_POLICY["brute_force_window_s"])))),
+        "brute_force_max_attempts": max(1, min(1000, _coerce_safe_int(src.get("brute_force_max_attempts"), DEFAULT_RADAR_POLICY["brute_force_max_attempts"]))),
+        "brute_force_window_s": max(10, min(86400, _coerce_safe_int(src.get("brute_force_window_s"), DEFAULT_RADAR_POLICY["brute_force_window_s"]))),
         "impossible_travel_enabled": bool(src.get("impossible_travel_enabled", DEFAULT_RADAR_POLICY["impossible_travel_enabled"])),
         "bot_protection_enabled": bool(src.get("bot_protection_enabled", DEFAULT_RADAR_POLICY["bot_protection_enabled"])),
         "block_disposable_email": bool(src.get("block_disposable_email", DEFAULT_RADAR_POLICY["block_disposable_email"])),
@@ -3423,17 +3517,32 @@ def workos_radar_update_policy(
         pass
 
     merged = dict(current_local)
-    try:
-        if "brute_force_max_attempts" in payload and payload["brute_force_max_attempts"] is not None:
-            merged["brute_force_max_attempts"] = max(1, min(1000, int(payload["brute_force_max_attempts"])))
-        if "brute_force_window_s" in payload and payload["brute_force_window_s"] is not None:
-            merged["brute_force_window_s"] = max(10, min(86400, int(payload["brute_force_window_s"])))
-    except (TypeError, ValueError):
-        return {"ok": False, "error": "invalid_numeric_policy_field"}
+    if "brute_force_max_attempts" in payload and payload["brute_force_max_attempts"] is not None:
+        max_att, err_att = _parse_strict_int(
+            payload["brute_force_max_attempts"],
+            min_val=1,
+            max_val=1000,
+            field="brute_force_max_attempts",
+        )
+        if err_att is not None or max_att is None:
+            return {"ok": False, "error": err_att or "invalid brute_force_max_attempts"}
+        merged["brute_force_max_attempts"] = max_att
+    if "brute_force_window_s" in payload and payload["brute_force_window_s"] is not None:
+        win_s, err_win = _parse_strict_int(
+            payload["brute_force_window_s"],
+            min_val=10,
+            max_val=86400,
+            field="brute_force_window_s",
+        )
+        if err_win is not None or win_s is None:
+            return {"ok": False, "error": err_win or "invalid brute_force_window_s"}
+        merged["brute_force_window_s"] = win_s
 
     for bool_key in ("impossible_travel_enabled", "bot_protection_enabled", "block_disposable_email"):
         if bool_key in payload and payload[bool_key] is not None:
-            merged[bool_key] = bool(payload[bool_key])
+            if not isinstance(payload[bool_key], bool):
+                return {"ok": False, "error": f"invalid {bool_key}: must be a boolean"}
+            merged[bool_key] = payload[bool_key]
 
     req_body = {
         "tenant_id": tid,
@@ -3509,7 +3618,7 @@ def _normalize_radar_event(raw: Dict[str, Any], tid: str) -> Dict[str, Any]:
         "tenant_id": str(raw.get("tenant_id") or tid),
         "event_type": str(raw.get("event_type") or ""),
         "verdict": str(raw.get("verdict") or "allow"),
-        "risk_score": float(raw.get("risk_score") or 0.0),
+        "risk_score": max(0.0, min(100.0, _coerce_safe_float(raw.get("risk_score"), 0.0))),
         "ip_address": str(raw.get("ip_address") or ""),
         "email": str(raw.get("email") or ""),
         "domain": str(raw.get("domain") or ""),
@@ -3529,7 +3638,9 @@ def workos_radar_list_events(
 ) -> Dict[str, Any]:
     home_dir = _home(home)
     tid = _clean_tenant(tenant_id)
-    n = max(1, min(500, int(limit or 50)))
+    n, err_lim = _parse_strict_int(limit, 50, min_val=1, max_val=500, field="limit")
+    if err_lim is not None or n is None:
+        return {"ok": False, "error": err_lim or "invalid limit"}
     id_url = _resolve_server_url(server_url, home_dir)
     res = _http(
         "GET",
@@ -3570,9 +3681,12 @@ def workos_radar_record_event(
     home_dir = _home(home)
     tid = _clean_tenant(payload.get("tenant_id") or tenant_id)
     verdict = str(payload.get("verdict") or "block").strip().lower()[:32]
-    try:
-        risk_score = max(0.0, min(100.0, float(payload.get("risk_score") or 0.0)))
-    except (TypeError, ValueError):
+    if "risk_score" in payload and payload["risk_score"] is not None:
+        parsed_score, err_score = _parse_strict_float(payload["risk_score"], field="risk_score")
+        if err_score is not None or parsed_score is None:
+            return {"ok": False, "error": err_score or "invalid risk_score"}
+        risk_score = max(0.0, min(100.0, parsed_score))
+    else:
         risk_score = 0.0
     meta = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
     req_body = {

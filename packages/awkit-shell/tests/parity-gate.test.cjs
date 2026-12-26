@@ -738,11 +738,15 @@ test("GATE 2 (Zero Blocking Modals): no window.confirm/confirm/window.prompt/pro
       "g"
     );
     const DYN_EVAL_NAMES = "(?:eval|Function|setTimeout|setInterval)";
-    const DYN_EVAL_METHOD = "(?:\\s*(?:\\?\\.\\s*|\\.\\s*)(?:call|apply|bind))?";
+    const DYN_EVAL_METHOD =
+      "(?:\\s*(?:(?:\\?\\.\\s*|\\.\\s*)(?:call|apply|bind)|(?:\\?\\.\\s*)?\\[\\s*(?:\"(?:call|apply|bind)\"|'(?:call|apply|bind)'|`(?:call|apply|bind)`)\\s*\\]))?";
     const DYN_EVAL_DOT = `(?:${GLOBAL_OBJ}\\s*(?:\\?\\.\\s*|\\.\\s*))?${DYN_EVAL_NAMES}`;
     const DYN_EVAL_BRACKET = `${GLOBAL_OBJ}\\s*(?:\\?\\.\\s*)?\\[\\s*(?:"${DYN_EVAL_NAMES}"|'${DYN_EVAL_NAMES}'|\`${DYN_EVAL_NAMES}\`)\\s*\\]`;
+    const DYN_EVAL_TARGET = `(?:${DYN_EVAL_DOT}|${DYN_EVAL_BRACKET})`;
+    const DYN_EVAL_DIRECT = `${DYN_EVAL_TARGET}${DYN_EVAL_METHOD}\\s*(?:\\?\\.\\s*)?\\(`;
+    const DYN_EVAL_PAREN = `\\(\\s*(?:[^()]*?,\\s*)?(?<![.\\w$])${DYN_EVAL_TARGET}\\s*\\)${DYN_EVAL_METHOD}\\s*(?:\\?\\.\\s*)?\\(`;
     const dynEvalCallRe = new RegExp(
-      `(?<![.\\w$])(?:new\\s+)?(?:${DYN_EVAL_DOT}|${DYN_EVAL_BRACKET})${DYN_EVAL_METHOD}\\s*(?:\\?\\.\\s*)?\\(`,
+      `(?<![.\\w$])(?:new\\s+)?(?:${DYN_EVAL_DIRECT}|${DYN_EVAL_PAREN})`,
       "g"
     );
 
@@ -843,6 +847,14 @@ test("GATE 2 (Zero Blocking Modals): no window.confirm/confirm/window.prompt/pro
   assert.equal(hasBlockingDialogInJs('Function("a", "return a + 1")(1);'), false);
   assert.equal(hasBlockingDialogInJs('setTimeout(() => {}, 10);'), false);
   assert.equal(hasBlockingDialogInJs('setTimeout(() => { const s = "confirm(\'x\')"; return s; }, 10);'), false);
+
+  // Self-checks for GATE 2 indirect/multi-bracket dynamic-eval hardening (Sec 1.4)
+  assert.equal(hasBlockingDialogInJs('(0, eval)("confirm(\'x\')");'), true);
+  assert.equal(hasBlockingDialogInJs('(window.eval)("confirm(\'x\')");'), true);
+  assert.equal(hasBlockingDialogInJs('window["eval"]["call"](null, "confirm(\'x\')");'), true);
+  assert.equal(hasBlockingDialogInJs('new (window.Function)("confirm(\'x\')")();'), true);
+  assert.equal(hasBlockingDialogInJs('(0, eval)("return 1 + 1");'), false);
+  assert.equal(hasBlockingDialogInJs('new (window.Function)("a", "return a + 1")(1);'), false);
 
   const targets = [];
 

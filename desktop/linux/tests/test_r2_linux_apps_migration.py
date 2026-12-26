@@ -1682,3 +1682,43 @@ def test_r2_tier5_g17_decisions_and_hearth_minor_hardening(tmp_path: Path) -> No
             assert json.loads(b_nan).get("ok") is False
     finally:
         h_srv.stop()
+
+
+def test_r2_tier5_g19_workos_strict_validation_and_utf8(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """G19: awnix-uprize-desktop & awnix_workos_bridge reject Infinity/NaN/bool/float ints,
+    string booleans, and invalid UTF-8 with structured HTTP 400 / ok=False (never 502 or raising)."""
+    monkeypatch.setenv("AWNIX_WORKOS_HOME", str(tmp_path))
+    monkeypatch.setenv("AWNIX_WORKOS_SERVER_URL", "http://127.0.0.1:1")
+    monkeypatch.setenv("AWNIX_SECRETS_URL", "http://127.0.0.1:1")
+    bridge = _load_script("r2_t5_g19_bridge", "awnix_workos_bridge.py")
+    assert bridge.workos_radar_update_policy({"brute_force_max_attempts": float("inf")}, home=tmp_path, server_url="http://127.0.0.1:1")["ok"] is False
+    assert bridge.workos_radar_record_event({"event_type": "login.failed", "risk_score": "NaN"}, home=tmp_path, server_url="http://127.0.0.1:1")["ok"] is False
+    assert bridge.workos_authkit_set_mfa_policy("member", "false", home=tmp_path, server_url="http://127.0.0.1:1")["ok"] is False  # type: ignore[arg-type]
+    assert bridge.workos_authkit_create_invite("a@b.com", expires_hours=float("inf"), home=tmp_path, server_url="http://127.0.0.1:1")["ok"] is False  # type: ignore[arg-type]
+    assert bridge.workos_radar_list_events(limit="abc", home=tmp_path, server_url="http://127.0.0.1:1")["ok"] is False  # type: ignore[arg-type]
+
+    up = _load_script("r2_t5_g19_up", "awnix-uprize-desktop")
+    up_srv = up.UprizeLocalWebServer(web_dir=None, port=0)
+    up_srv.start()
+    try:
+        for path, raw_body in (
+            ("/api/workos/radar/policy", b'{"brute_force_max_attempts": Infinity}'),
+            ("/api/workos/radar/policy", b'{"brute_force_max_attempts": true}'),
+            ("/api/workos/radar/policy", b'{"brute_force_max_attempts": 1.5}'),
+            ("/api/workos/radar/events", b'{"event_type":"login.failed","risk_score":"NaN"}'),
+            ("/api/workos/radar/events", b'{"event_type":"login.failed","risk_score":NaN}'),
+            ("/api/workos/radar/events", b'{"event_type":"login.failed","risk_score":Infinity}'),
+            ("/api/workos/authkit/mfa-policy", b'{"role":"member","required":"false"}'),
+            ("/api/workos/radar/blocklist", b'\xff\xfe{"entry_type":"ip","value":"1.2.3.4"}'),
+        ):
+            code, _, resp_b = _raw_http(
+                up_srv.port,
+                "POST",
+                path,
+                headers={"Content-Type": "application/json", "Content-Length": str(len(raw_body))},
+                body=raw_body,
+            )
+            assert code == 400, f"G19 {path} {raw_body!r} -> {code}, expected 400 ({resp_b!r})"
+            assert json.loads(resp_b).get("ok") is False
+    finally:
+        up_srv.stop()
