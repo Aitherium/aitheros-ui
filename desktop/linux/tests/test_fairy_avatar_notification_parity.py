@@ -175,3 +175,6 @@ def test_fleet_checkin_ships_awnix_card_format():
     sm_src = (LINUX_DIR / "awnix-shell-mode").read_text(encoding="utf-8")
     assert "awnix_card_format" in sm_src
     assert "--sync-companion" in sm_src
+
+    ad = _load_script("aither_desktop_cli_sync_mod", LINUX_DIR / "aither-desktop")
+    assert ad.main(["--sync-companion"]) == 0
