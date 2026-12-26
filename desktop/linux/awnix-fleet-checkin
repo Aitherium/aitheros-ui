@@ -2602,6 +2602,159 @@ def _systemd_env() -> Dict[str, str]:
     return env
 
 
+AWBEAM_NOSCREENSHARE_MIN_VERSION: Tuple[int, int, int] = (0, 47, 0)
+AWBEAM_HYPR_RULE_V3_MIN_VERSION: Tuple[int, int, int] = (0, 53, 0)
+_AWBEAM_STAGED_NOSCREENSHARE_PREFIX = "# [Hyprland >= 0.47] "
+_HYPR_VER_RE = re.compile(r"\bv?(\d+)\.(\d+)\.(\d+)\b")
+_AWBEAM_V2_EFFECT_TO_V3: Dict[str, Tuple[str, str]] = {
+    "noscreenshare": ("no_screen_share", "true"),
+    "tile": ("tile", "true"),
+    "noborder": ("border_size", "0"),
+    "noanim": ("no_anim", "true"),
+}
+
+
+def _parse_hyprland_version(raw: str) -> Optional[Tuple[int, int, int]]:
+    """Parse ``hyprctl version -j``, ``hyprctl version``, or ``Hyprland --version`` output."""
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if text.startswith("{"):
+        try:
+            doc = json.loads(text)
+            if isinstance(doc, dict):
+                for key in ("version", "tag"):
+                    val = str(doc.get(key) or "").strip()
+                    m = _HYPR_VER_RE.search(val)
+                    if m:
+                        return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except Exception:
+            pass
+    for pat in (
+        r"(?i)\bHyprland\s+v?(\d+)\.(\d+)\.(\d+)\b",
+        r"(?i)\bTag:\s*v?(\d+)\.(\d+)\.(\d+)\b",
+    ):
+        m = re.search(pat, text)
+        if m:
+            return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    m = _HYPR_VER_RE.search(text)
+    if m:
+        return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    return None
+
+
+def _detect_hyprland_version(
+    *,
+    run_cmd: Optional[Callable[..., Tuple[int, str, str]]] = None,
+    env: Optional[Dict[str, str]] = None,
+) -> Optional[Tuple[int, int, int]]:
+    """Probe the local Hyprland version safely; fails closed to ``None`` if unavailable."""
+    runner = run_cmd if run_cmd is not None else _default_run_cmd
+    h_env = dict(env if env is not None else _systemd_env())
+    rt_dir = Path(h_env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    if not h_env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        h_root = rt_dir / "hypr"
+        if h_root.is_dir():
+            sigs = sorted(
+                (p for p in h_root.iterdir() if p.is_dir()),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if sigs:
+                h_env["HYPRLAND_INSTANCE_SIGNATURE"] = sigs[0].name
+    if not h_env.get("WAYLAND_DISPLAY"):
+        w_socks = sorted(
+            p.name
+            for p in rt_dir.glob("wayland-*")
+            if not p.name.endswith(".lock") and p.is_socket()
+        )
+        if w_socks:
+            h_env["WAYLAND_DISPLAY"] = w_socks[0]
+
+    probes: List[List[str]] = []
+    if shutil.which("hyprctl"):
+        probes.append(["hyprctl", "version", "-j"])
+        probes.append(["hyprctl", "version"])
+    if shutil.which("Hyprland"):
+        probes.append(["Hyprland", "--version"])
+    for argv in probes:
+        try:
+            rc, out, _ = runner(argv, timeout=4, env=h_env)
+        except Exception:
+            continue
+        if rc == 0 and out:
+            parsed = _parse_hyprland_version(out)
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def _windowrulev2_to_v3_block(rule_line: str, name: str) -> Optional[str]:
+    """Convert a simple ``windowrulev2 = <effect>, class:<rx>[, title:<rx>]`` line to Hyprland 0.53+ syntax."""
+    m = re.match(r"^\s*windowrulev2\s*=\s*([a-zA-Z0-9_]+)\s*,\s*(.+?)\s*$", rule_line)
+    if not m:
+        return None
+    effect_key = m.group(1).strip().lower()
+    v3_effect = _AWBEAM_V2_EFFECT_TO_V3.get(effect_key)
+    if v3_effect is None:
+        return None
+    rest = m.group(2).strip()
+    matches: List[Tuple[str, str]] = []
+    # Split clauses on ", class:" or ", title:" so commas inside regexes stay intact.
+    parts = re.split(r",\s*(?=(?:class|title):)", rest)
+    for part in parts:
+        pm = re.match(r"^(class|title):(.*)$", part.strip())
+        if not pm:
+            return None
+        matches.append((pm.group(1), pm.group(2).strip()))
+    if not matches:
+        return None
+    out = [f"windowrule {{", f"    name = {name}"]
+    for field, pattern in matches:
+        out.append(f"    match:{field} = {pattern}")
+    out.append(f"    {v3_effect[0]} = {v3_effect[1]}")
+    out.append("}")
+    return "\n".join(out)
+
+
+def _render_awbeam_hypr_conf(
+    raw_bytes: bytes,
+    hypr_version: Optional[Tuple[int, int, int]],
+) -> bytes:
+    """Version-gate ``noscreenshare`` privacy rules in ``85-awbeam.conf``.
+
+    - Hyprland ``< 0.47.0`` (or unknown): keep ``# [Hyprland >= 0.47]`` lines commented so
+      ``0.45.2`` nodes stay 100% error-free on ``hyprctl reload``.
+    - Hyprland ``0.47.0 .. 0.52.x``: uncomment staged ``windowrulev2 = noscreenshare, ...`` rules.
+    - Hyprland ``>= 0.53.0``: render canonical ``windowrule { ... no_screen_share = true }`` blocks
+      (and translate the awbeam/Moonlight ``windowrulev2`` rules to v0.53+ ``windowrule`` blocks).
+    """
+    if hypr_version is None or hypr_version < AWBEAM_NOSCREENSHARE_MIN_VERSION:
+        return raw_bytes
+    text = raw_bytes.decode("utf-8")
+    out_lines: List[str] = []
+    v3_mode = hypr_version >= AWBEAM_HYPR_RULE_V3_MIN_VERSION
+    shield_idx = 0
+    stream_idx = 0
+    for line in text.splitlines():
+        if line.startswith(_AWBEAM_STAGED_NOSCREENSHARE_PREFIX):
+            uncommented = line[len(_AWBEAM_STAGED_NOSCREENSHARE_PREFIX) :]
+            if v3_mode:
+                shield_idx += 1
+                block = _windowrulev2_to_v3_block(uncommented, f"awbeam-noscreenshare-{shield_idx}")
+                out_lines.append(block if block is not None else line)
+            else:
+                out_lines.append(uncommented)
+        elif v3_mode and line.lstrip().startswith("windowrulev2"):
+            stream_idx += 1
+            block = _windowrulev2_to_v3_block(line, f"awbeam-stream-{stream_idx}")
+            out_lines.append(block if block is not None else line)
+        else:
+            out_lines.append(line)
+    rendered = "\n".join(out_lines) + ("\n" if text.endswith("\n") else "")
+    return rendered.encode("utf-8")
+
+
 def _default_run_cmd(argv: Sequence[str], timeout: int = 45, env: Optional[Dict[str, str]] = None) -> Tuple[int, str, str]:
     run_env = dict(env if env is not None else os.environ)
     run_env.setdefault("GIT_TERMINAL_PROMPT", "0")
@@ -5381,6 +5534,7 @@ def run_checkin(
     http_opener: Optional[Callable[[urllib.request.Request, float], Any]] = None,
     uprizeos_web_opener: Optional[Callable[[urllib.request.Request, float], Any]] = None,
     awzeal_probe_fn: Optional[Callable[[int], Tuple[bool, Dict[str, Any]]]] = None,
+    hypr_version: Optional[Tuple[int, int, int]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Execute one idempotent pull-and-converge checkin pass.
 
@@ -5593,6 +5747,9 @@ def run_checkin(
         aitherd_rt_pre = _detect_aitherd_user_runtime(env=_systemd_env(), run_cmd=run_cmd)
         superseded_unit_files = _superseded_systemd_unit_names(aitherd_rt_pre)
 
+    hypr_version_checked = hypr_version is not None
+    detected_hypr_version = hypr_version
+
     for src, dst, mode, group, rel_label in plan:
         if dst.name == "config.jsonc" and top_bar_mode == "single":
             continue
@@ -5600,6 +5757,11 @@ def run_checkin(
             unchanged_count += 1
             continue
         src_bytes = _normalize_bytes(src.read_bytes(), src)
+        if group == "hypr-conf.d" and dst.name == "85-awbeam.conf":
+            if not hypr_version_checked:
+                detected_hypr_version = _detect_hyprland_version(run_cmd=run_cmd, env=_systemd_env())
+                hypr_version_checked = True
+            src_bytes = _render_awbeam_hypr_conf(src_bytes, detected_hypr_version)
         src_sha = _sha256(src_bytes)
         dst_matches = False
         if dst.is_file():

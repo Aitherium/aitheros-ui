@@ -517,6 +517,10 @@ def _hypr_env() -> Dict[str, str]:
                 if cand.is_dir():
                     env["HYPRLAND_INSTANCE_SIGNATURE"] = cand.name
                     break
+    if not env.get("YDOTOOL_SOCKET"):
+        ysock = RT_DIR / ".ydotool_socket"
+        if ysock.is_socket():
+            env["YDOTOOL_SOCKET"] = str(ysock)
     lb = str(Path.home() / ".local/bin")
     if lb not in env.get("PATH", ""):
         env["PATH"] = f"{lb}:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
@@ -593,6 +597,7 @@ def collect_status() -> Dict[str, Any]:
     mesh_ip = _detect_mesh_ip()
     sunshine_up = _port_open(47990) or _port_open(47989)
     wayvnc_up = _port_open(5900)
+    tool_path = _hypr_env().get("PATH")
     return {
         "ok": True,
         "hostname": socket.gethostname(),
@@ -604,9 +609,9 @@ def collect_status() -> Dict[str, Any]:
             "height": int(mon.get("height", 1080)),
             "scale": float(mon.get("scale", 1.0)),
         },
-        "grim": bool(shutil.which("grim")),
-        "ydotool": bool(shutil.which("ydotool")),
-        "wtype": bool(shutil.which("wtype")),
+        "grim": bool(shutil.which("grim", path=tool_path)),
+        "ydotool": bool(shutil.which("ydotool", path=tool_path)),
+        "wtype": bool(shutil.which("wtype", path=tool_path)),
         "sunshine": {
             "running": sunshine_up,
             "webui_url": f"https://{mesh_ip or '127.0.0.1'}:47990",
@@ -675,12 +680,13 @@ def dispatch_input(payload: Dict[str, Any]) -> Dict[str, Any]:
                 cnt = 2 if action == "dblclick" else 1
                 if vp.click(btn_name, count=cnt):
                     return {"ok": True, "action": action, "x": tx, "y": ty, "click_backend": "zwlr_virtual_pointer_v1"}
-            if shutil.which("ydotool"):
+            hypr_env = _hypr_env()
+            if shutil.which("ydotool", path=hypr_env.get("PATH")):
                 btn = "0xC1" if action == "rclick" else "0xC0"
-                subprocess.run(["ydotool", "click", btn], env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                subprocess.run(["ydotool", "click", btn], env=hypr_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
                 if action == "dblclick":
                     time.sleep(0.06)
-                    subprocess.run(["ydotool", "click", btn], env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                    subprocess.run(["ydotool", "click", btn], env=hypr_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
                 return {"ok": True, "action": action, "x": tx, "y": ty, "click_backend": "ydotool"}
         return {"ok": True, "action": action, "x": tx, "y": ty, "click_backend": "cursor_only"}
 
@@ -711,8 +717,9 @@ def dispatch_input(payload: Dict[str, Any]) -> Dict[str, Any]:
         text = str(payload.get("text") or "")
         if not text:
             return {"ok": False, "error": "empty text"}
-        if shutil.which("wtype"):
-            subprocess.run(["wtype", text], env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        hypr_env = _hypr_env()
+        if shutil.which("wtype", path=hypr_env.get("PATH")):
+            subprocess.run(["wtype", text], env=hypr_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
             return {"ok": True, "action": "type", "backend": "wtype"}
         if shutil.which("wl-copy"):
             subprocess.run(["wl-copy"], input=text, text=True, env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)

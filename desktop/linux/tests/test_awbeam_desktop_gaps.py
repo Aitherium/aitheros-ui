@@ -320,3 +320,185 @@ def test_hotbar_send_all_skips_active_moonlight_and_awbeam_streams(monkeypatch: 
     assert "0x201" in batch_str and "0x202" in batch_str
     for exempt_addr in ("0x101", "0x102", "0x103", "0x301"):
         assert exempt_addr not in batch_str
+
+
+def test_parse_hyprland_version_supports_json_and_text_formats():
+    mod = _load_script("awnix_fc_hypr_ver_mod", "awnix-fleet-checkin")
+
+    assert mod._parse_hyprland_version(json.dumps({"version": "0.45.2", "tag": "v0.45.2"})) == (0, 45, 2)
+    assert mod._parse_hyprland_version(json.dumps({"tag": "v0.47.0"})) == (0, 47, 0)
+    assert mod._parse_hyprland_version(
+        "Hyprland 0.45.2 built from branch at commit deadbeef.\nTag: v0.45.2"
+    ) == (0, 45, 2)
+    assert mod._parse_hyprland_version("Hyprland 0.57.2 built from branch main") == (0, 57, 2)
+    assert mod._parse_hyprland_version("") is None
+    assert mod._parse_hyprland_version("not a version") is None
+
+
+def test_awbeam_noscreenshare_version_gating_safe_on_045_and_auto_enabled_on_047_plus():
+    mod = _load_script("awnix_fc_noscreenshare_mod", "awnix-fleet-checkin")
+    raw = (LINUX_DIR / "hypr-conf.d" / "85-awbeam.conf").read_bytes()
+
+    # 1. Unknown / None and 0.45.2 MUST keep noscreenshare commented (zero hyprctl reload errors)
+    for ver in (None, (0, 45, 2), (0, 46, 9)):
+        rendered = mod._render_awbeam_hypr_conf(raw, ver).decode("utf-8")
+        assert rendered == raw.decode("utf-8")
+        active_lines = [ln for ln in rendered.splitlines() if not ln.lstrip().startswith("#")]
+        assert not any("noscreenshare" in ln for ln in active_lines)
+        assert not any("no_screen_share" in ln for ln in active_lines)
+
+    # 2. Hyprland 0.47.0 .. 0.52.x activates all 9 windowrulev2 = noscreenshare privacy rules
+    for ver in ((0, 47, 0), (0, 47, 2), (0, 52, 2)):
+        rendered = mod._render_awbeam_hypr_conf(raw, ver).decode("utf-8")
+        assert "# [Hyprland >= 0.47]" not in rendered
+        active_noshare = [
+            ln
+            for ln in rendered.splitlines()
+            if ln.startswith("windowrulev2 = noscreenshare,")
+        ]
+        assert len(active_noshare) == 9
+        assert any("1password" in ln for ln in active_noshare)
+        assert any("aithermail" in ln for ln in active_noshare)
+        assert any("aithersecrets" in ln for ln in active_noshare)
+        assert any("hyprpolkitagent" in ln for ln in active_noshare)
+        assert "windowrulev2 = tile," in rendered
+
+    # 3. Hyprland >= 0.53.0 (e.g. F44+ COPR 0.57.2) renders canonical windowrule blocks
+    for ver in ((0, 53, 0), (0, 57, 2)):
+        rendered = mod._render_awbeam_hypr_conf(raw, ver).decode("utf-8")
+        assert "# [Hyprland >= 0.47]" not in rendered
+        active_lines = [ln for ln in rendered.splitlines() if not ln.lstrip().startswith("#")]
+        assert not any(ln.lstrip().startswith("windowrulev2") for ln in active_lines)
+        assert sum(1 for ln in active_lines if ln.strip() == "no_screen_share = true") == 9
+        assert "name = awbeam-noscreenshare-1" in rendered
+        assert "name = awbeam-noscreenshare-9" in rendered
+        assert "tile = true" in rendered
+        assert "border_size = 0" in rendered
+        assert "no_anim = true" in rendered
+
+
+def test_awnix_remote_hypr_env_sets_ydotool_socket_when_present(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import socket as _sock
+
+    rem = _load_script("awnix_remote_ydotool_env_mod", "awnix-remote")
+    monkeypatch.setattr(rem, "RT_DIR", tmp_path)
+    monkeypatch.delenv("YDOTOOL_SOCKET", raising=False)
+
+    # Without socket present, YDOTOOL_SOCKET stays unset
+    env_no_sock = rem._hypr_env()
+    assert "YDOTOOL_SOCKET" not in env_no_sock
+
+    # With a real Unix domain socket at $XDG_RUNTIME_DIR/.ydotool_socket, it is wired automatically
+    sock_path = tmp_path / ".ydotool_socket"
+    srv = _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM)
+    try:
+        srv.bind(str(sock_path))
+        env_with_sock = rem._hypr_env()
+        assert env_with_sock["YDOTOOL_SOCKET"] == str(sock_path)
+
+        # Explicit user override in env is preserved
+        monkeypatch.setenv("YDOTOOL_SOCKET", "/custom/ydotool.sock")
+        assert rem._hypr_env()["YDOTOOL_SOCKET"] == "/custom/ydotool.sock"
+    finally:
+        srv.close()
+        sock_path.unlink(missing_ok=True)
+
+
+def test_fleet_checkin_run_dynamically_gates_85_awbeam_conf_by_hyprland_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    mod = _load_script("awnix_fc_e2e_awbeam_mod", "awnix-fleet-checkin")
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+
+    src_repo = tmp_path / "src_repo"
+    src_linux = src_repo / "desktop" / "linux"
+    (src_linux / "hypr-conf.d").mkdir(parents=True)
+    raw_conf = (LINUX_DIR / "hypr-conf.d" / "85-awbeam.conf").read_bytes()
+    (src_linux / "hypr-conf.d" / "85-awbeam.conf").write_bytes(raw_conf)
+
+    # Minimal config disabling network/services so checkin only syncs artifacts from src_repo
+    cfg_dir = fake_home / ".config" / "awnix"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "fleet-checkin.json").write_text(
+        json.dumps(
+            {
+                "enabled": True,
+                "manage_services": False,
+                "sync_packs": False,
+                "sync_skills": False,
+                "sync_awsettings": False,
+                "sync_uprizeos_web": False,
+                "sync_awdive": False,
+                "sync_moonlight_defaults": False,
+                "heartbeat_url": "",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _fake_run(argv, timeout=45, env=None):
+        return (0, "", "")
+
+    # 1) On Hyprland 0.45.2 -> keeps noscreenshare safely commented
+    rc1, rec1 = mod.run_checkin(
+        trigger="manual",
+        source_dir=src_repo,
+        home=fake_home,
+        run_cmd=_fake_run,
+        heartbeat_fn=lambda *a, **kw: (True, "skip"),
+        hypr_version=(0, 45, 2),
+    )
+    assert rc1 == 0
+    dst_conf = fake_home / ".config" / "hypr" / "conf.d" / "85-awbeam.conf"
+    assert dst_conf.is_file()
+    txt_045 = dst_conf.read_text(encoding="utf-8")
+    assert "# [Hyprland >= 0.47] windowrulev2 = noscreenshare," in txt_045
+    assert "\nwindowrulev2 = noscreenshare," not in txt_045
+
+    # 2) After rebasing to Hyprland 0.47.2 -> auto-activates all 9 noscreenshare rules
+    rc2, rec2 = mod.run_checkin(
+        trigger="boot",
+        source_dir=src_repo,
+        home=fake_home,
+        run_cmd=_fake_run,
+        heartbeat_fn=lambda *a, **kw: (True, "skip"),
+        hypr_version=(0, 47, 2),
+    )
+    assert rc2 == 0
+    assert "hypr-conf.d/85-awbeam.conf" in rec2["changed_files"]
+    txt_047 = dst_conf.read_text(encoding="utf-8")
+    assert "# [Hyprland >= 0.47]" not in txt_047
+    assert txt_047.count("\nwindowrulev2 = noscreenshare,") == 9
+
+    # 3) Repeat run on 0.47.2 is idempotent (zero rewrite)
+    rc3, rec3 = mod.run_checkin(
+        trigger="timer",
+        source_dir=src_repo,
+        home=fake_home,
+        run_cmd=_fake_run,
+        heartbeat_fn=lambda *a, **kw: (True, "skip"),
+        hypr_version=(0, 47, 2),
+    )
+    assert rc3 == 0
+    assert "hypr-conf.d/85-awbeam.conf" not in rec3["changed_files"]
+
+    # 4) After rebasing to Hyprland 0.57.2 (F44+) -> auto-emits v0.53+ windowrule blocks
+    rc4, rec4 = mod.run_checkin(
+        trigger="boot",
+        source_dir=src_repo,
+        home=fake_home,
+        run_cmd=_fake_run,
+        heartbeat_fn=lambda *a, **kw: (True, "skip"),
+        hypr_version=(0, 57, 2),
+    )
+    assert rc4 == 0
+    assert "hypr-conf.d/85-awbeam.conf" in rec4["changed_files"]
+    txt_057 = dst_conf.read_text(encoding="utf-8")
+    active_057 = [ln for ln in txt_057.splitlines() if not ln.lstrip().startswith("#")]
+    assert sum(1 for ln in active_057 if ln.strip() == "no_screen_share = true") == 9
+    assert "windowrulev2 =" not in "\n".join(active_057)
+
+
