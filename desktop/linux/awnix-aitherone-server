@@ -5009,7 +5009,7 @@ def parse_docx_bytes(raw_bytes: bytes, fallback_title: str = "Imported Document"
     with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
         if "word/document.xml" not in zf.namelist():
             raise ValueError("Invalid .docx archive: missing word/document.xml")
-        doc_xml = zf.read("word/document.xml")
+        doc_xml = _read_zip_member_bounded(zf, "word/document.xml", _MAX_ODT_CONTENT_XML_BYTES)
     root = ET.fromstring(doc_xml)
     ns_w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
     body = root.find(f"{ns_w}body")
@@ -5270,7 +5270,7 @@ def parse_xlsx_bytes(raw_bytes: bytes) -> List[Dict[str, Any]]:
         names = set(zf.namelist())
         shared: List[str] = []
         if "xl/sharedStrings.xml" in names:
-            ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            ss_root = ET.fromstring(_read_zip_member_bounded(zf, "xl/sharedStrings.xml", _MAX_ODT_CONTENT_XML_BYTES))
             for si in ss_root.iter():
                 if si.tag.endswith("}si") or si.tag == "si":
                     parts = [el.text or "" for el in si.iter() if el.tag.endswith("}t") or el.tag == "t"]
@@ -5278,7 +5278,7 @@ def parse_xlsx_bytes(raw_bytes: bytes) -> List[Dict[str, Any]]:
 
         rel_map: Dict[str, str] = {}
         if "xl/_rels/workbook.xml.rels" in names:
-            r_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+            r_root = ET.fromstring(_read_zip_member_bounded(zf, "xl/_rels/workbook.xml.rels", _MAX_ODT_CONTENT_XML_BYTES))
             for rel in r_root.iter():
                 if rel.tag.endswith("}Relationship") or rel.tag == "Relationship":
                     rid = rel.attrib.get("Id") or ""
@@ -5288,7 +5288,7 @@ def parse_xlsx_bytes(raw_bytes: bytes) -> List[Dict[str, Any]]:
 
         sheet_specs: List[Tuple[str, str]] = []
         if "xl/workbook.xml" in names:
-            wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+            wb_root = ET.fromstring(_read_zip_member_bounded(zf, "xl/workbook.xml", _MAX_ODT_CONTENT_XML_BYTES))
             for sh in wb_root.iter():
                 if sh.tag.endswith("}sheet") or sh.tag == "sheet":
                     sname = sh.attrib.get("name") or f"Sheet{len(sheet_specs) + 1}"
@@ -5310,7 +5310,7 @@ def parse_xlsx_bytes(raw_bytes: bytes) -> List[Dict[str, Any]]:
 
         tabs: List[Dict[str, Any]] = []
         for idx, (sname, target) in enumerate(sheet_specs[:16], 1):
-            ws_root = ET.fromstring(zf.read(target))
+            ws_root = ET.fromstring(_read_zip_member_bounded(zf, target, _MAX_ODT_CONTENT_XML_BYTES))
             cells: Dict[str, str] = {}
             max_r, max_c = 16, 8
             for c_el in ws_root.iter():
