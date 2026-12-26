@@ -7,10 +7,25 @@ const { PANES } = require("./console-window.cjs");
 const registry = require("./command-registry.cjs");
 const chromeHtml = require("node:fs").readFileSync(require("node:path").join(__dirname, "browser-chrome.html"), "utf8");
 
-test("every console pane is a rail row: nothing collapsed into the browser is unreachable", () => {
+test("every non-utility console pane is a rail row; browser utilities move to action verbs", () => {
   const rows = rail.railSections(PANES).flatMap((sec) => sec.rows);
   for (const pane of PANES) {
-    assert.ok(rows.some((row) => row.kind === "page" && row.id === pane.id), `${pane.id} has no rail row`);
+    if (rail.BROWSER_UTILITY_PANES.has(pane.id)) {
+      assert.equal(
+        rows.some((row) => row.kind === "page" && row.id === pane.id),
+        false,
+        `${pane.id} belongs in browser action verbs, not the OS rail`,
+      );
+    } else {
+      assert.ok(rows.some((row) => row.kind === "page" && row.id === pane.id), `${pane.id} has no rail row`);
+    }
+  }
+  for (const v of rail.VOICE_ROWS) {
+    assert.equal(
+      rows.some((row) => row.id === v.id),
+      false,
+      `voice action verb "${v.label}" belongs in UprizeOS verbs/hotbar, not the OS rail`,
+    );
   }
 });
 
@@ -219,7 +234,10 @@ test("every pane is reachable and filed under a destination", () => {
   }
   const rows = rail.railSections(PANES).flatMap((sec) => sec.rows);
   const ids = new Set(rows.filter((r) => r.kind === "page").map((r) => r.id));
-  for (const pane of PANES) assert.ok(ids.has(pane.id), `${pane.id} has no rail row`);
+  for (const pane of PANES) {
+    if (rail.BROWSER_UTILITY_PANES.has(pane.id)) continue;
+    assert.ok(ids.has(pane.id), `${pane.id} has no rail row`);
+  }
 });
 
 test("the OS apps are commands, filed where their app is filed", () => {
@@ -485,7 +503,8 @@ test("every primary destination name exists in today's catalogue (no silent labe
   for (const name of rail.PRIMARY_SECTIONS) {
     assert.ok(present.has(name), `PRIMARY_SECTIONS names "${name}", but no rail section has that name`);
   }
-  assert.equal(rail.PRIMARY_SECTIONS.length, 7);
+  assert.equal(rail.PRIMARY_SECTIONS.length, 6);
+  assert.equal(rail.PRIMARY_SECTIONS.includes("Platform"), false, "Platform stays behind More destinations / UprizeOS");
 });
 
 test("the chrome caps lists AND offers the way back", () => {
