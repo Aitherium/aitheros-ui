@@ -3646,6 +3646,30 @@ def _validate_private_unix_sock(sock_path: Path, expected_uid: Optional[int] = N
     return ok
 
 
+def _probe_pty_harness_health(port: int, timeout: float = 0.25) -> bool:
+    """Return True when ``127.0.0.1:<port>/health`` is a live PTY ``aithershell-harness`` daemon.
+
+    ``aitherd-user`` (:10001/harness) serves a metadata-only ``_LocalHarnessRuntime`` stub
+    whose ``/sessions/<id>/events`` and ``/stream`` SSE endpoints return HTTP 404.
+    When the real PTY ``aithershell-harness`` (:8362) is live, AitherShell / awdesk MUST
+    route harness URLs to :8362 while still exporting ``AITHERD_USER_SOCK`` / ``AWNIX_USER_PORT``.
+    """
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{int(port)}/health", method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return False
+            data = json.loads(resp.read(8192).decode("utf-8", errors="ignore") or "{}")
+    except Exception:
+        return False
+    if not isinstance(data, dict) or not data.get("ok"):
+        return False
+    if data.get("service") == "aithershell-harness":
+        return True
+    installed = data.get("harnesses_installed")
+    return isinstance(installed, list) and ("terminal" in installed or "awsh" in installed)
+
+
 def _resolve_aitherd_user_env(
     env: Dict[str, str],
     *,
@@ -3689,9 +3713,14 @@ def _resolve_aitherd_user_env(
             uport = int(raw_uport) if raw_uport.isdigit() else default_uport
             env["AITHERD_USER_SOCK"] = str(user_sock)
             env["AWNIX_USER_PORT"] = str(uport)
-            env["AITHER_HARNESS_URL"] = f"http://127.0.0.1:{uport}/harness"
-            env["AWDESK_HARNESS_URL"] = f"http://127.0.0.1:{uport}/harness"
-            env["AWNIX_HARNESS_PORT"] = str(uport)
+            if _probe_pty_harness_health(int(legacy_harness_port)):
+                env["AITHER_HARNESS_URL"] = f"http://127.0.0.1:{int(legacy_harness_port)}"
+                env["AWDESK_HARNESS_URL"] = f"http://127.0.0.1:{int(legacy_harness_port)}"
+                env["AWNIX_HARNESS_PORT"] = str(int(legacy_harness_port))
+            else:
+                env["AITHER_HARNESS_URL"] = f"http://127.0.0.1:{uport}/harness"
+                env["AWDESK_HARNESS_URL"] = f"http://127.0.0.1:{uport}/harness"
+                env["AWNIX_HARNESS_PORT"] = str(uport)
             return "uds"
         except OSError:
             pass
