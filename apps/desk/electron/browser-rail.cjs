@@ -31,11 +31,19 @@ const agentCookies = require("./browser-agent-cookies.cjs");
  */
 const SECTION_PAGE = 5;
 /**
- * The destinations that are ALWAYS on the rail. The rest (Worlds, Build, and any
- * destination added later) live behind ONE "More destinations" control, so the left
- * column leads with what the owner reaches for and never becomes a 50-row wall.
+ * The destinations that are ALWAYS on the rail: six calm daily surfaces.
+ * Platform (ops/infra/admin), Worlds, Build, and any destination added later live
+ * behind ONE "More destinations" control (and spatially in UprizeOS Rings/BeadSpace),
+ * so the left column never becomes a 50-row wall.
  */
-const PRIMARY_SECTIONS = Object.freeze(["Today", "Agents", "Talk", "Work", "Create", "Know", "Platform"]);
+const PRIMARY_SECTIONS = Object.freeze(["Today", "Agents", "Talk", "Work", "Create", "Know"]);
+/**
+ * Browser chrome utility panes moved out of the default OS rail into the Browser
+ * context action verbs / menu (history, bookmarks, downloads, permissions, clear-data).
+ */
+const BROWSER_UTILITY_PANES = Object.freeze(new Set([
+  "history", "bookmarks", "downloads", "permissions", "clear-data",
+]));
 const RAIL_WIDTH = 248;
 const RAIL_COLLAPSED_WIDTH = 56;
 /** Drag limits (owner, 2026-10-04: "side bars need to be draggable/customizable"). */
@@ -326,6 +334,9 @@ function railSections(panes, { activePane = null, signedIn = true, owner = false
 
   for (const pane of panes || []) {
     if (!pane || typeof pane.id !== "string") continue;
+    // Browser utilities (history, bookmarks, downloads, site permissions, clear data)
+    // live in the Browser context action verbs / menu, not the OS left rail.
+    if (BROWSER_UTILITY_PANES.has(pane.id)) continue;
     push({
       kind: "page", id: pane.id, canonical: pane.id, label: pane.label || pane.id,
       hint: pane.hint || "", icon: pane.icon || null, active: pane.id === activePane,
@@ -333,7 +344,9 @@ function railSections(panes, { activePane = null, signedIn = true, owner = false
       tabOf: pane.tabOf || null,
     });
   }
-  for (const v of VOICE_ROWS) push({ ...v, canonical: v.id, icon: null, active: false, destination: "talk" });
+  // VOICE_ROWS (Talk, Read aloud, Mute my mic, Voices on / off) are action verbs —
+  // they stay exported and allowlisted in RAIL_COMMANDS for shortcuts/hotbar/UprizeOS
+  // chat & browser verb strips, rather than masquerading as sidebar navigation rows.
   // Rooms (one-app plan slice 3): the company room docked left of the page; the row toggles it.
   push({ kind: "browser", id: "rooms", canonical: "rooms", label: "Rooms", icon: null, active: false,
     hint: "The company room beside the page: channels, DMs and Aither", destination: "talk" });
@@ -779,6 +792,8 @@ module.exports = {
   railAppsFor,
   SECTION_PAGE,
   PRIMARY_SECTIONS,
+  BROWSER_UTILITY_PANES,
+  VOICE_ROWS,
   DESTINATIONS,
   DESTINATION_ORDER,
   railWidth,
