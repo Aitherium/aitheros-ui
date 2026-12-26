@@ -1181,3 +1181,138 @@ def test_remote_404_falls_back_to_local_revoke_and_remove(tmp_path: Path) -> Non
         assert miss_live["ok"] is False and miss_live["mode"] == "fairies-live" and miss_live["error"] == "invite_not_found"
     finally:
         live_srv.close()
+
+
+# ── 10. G19: Strict numeric, finite float, bool & UTF-8 input validation ─────
+
+def test_g19_workos_bridge_direct_strict_validation_never_raises(tmp_path: Path) -> None:
+    offline = "http://127.0.0.1:1"
+
+    # 1. workos_radar_update_policy rejects Infinity, -Infinity, NaN, bool, non-int float, strings, out-of-range
+    for bad_att in (float("inf"), float("-inf"), float("nan"), True, False, 1.5, "abc", "", 0, 1001):
+        res = bridge.workos_radar_update_policy({"brute_force_max_attempts": bad_att}, "t_g19", home=tmp_path, server_url=offline)
+        assert res["ok"] is False and "invalid" in res.get("error", ""), (bad_att, res)
+    for bad_win in (float("inf"), float("nan"), True, 1.5, "abc", 5, 90000):
+        res = bridge.workos_radar_update_policy({"brute_force_window_s": bad_win}, "t_g19", home=tmp_path, server_url=offline)
+        assert res["ok"] is False and "invalid" in res.get("error", ""), (bad_win, res)
+    for bad_bool in ("false", "true", 1, 0, "yes"):
+        res = bridge.workos_radar_update_policy({"bot_protection_enabled": bad_bool}, "t_g19", home=tmp_path, server_url=offline)
+        assert res["ok"] is False and "invalid" in res.get("error", ""), (bad_bool, res)
+
+    # 2. workos_radar_record_event rejects NaN / Infinity / -Infinity / bool / non-numeric strings
+    for bad_score in ("NaN", float("nan"), float("inf"), float("-inf"), "Infinity", True, False, "abc", ""):
+        res = bridge.workos_radar_record_event(
+            {"event_type": "login.failed", "risk_score": bad_score},
+            "t_g19",
+            home=tmp_path,
+            server_url=offline,
+        )
+        assert res["ok"] is False and "risk_score" in res.get("error", ""), (bad_score, res)
+    ok_ev = bridge.workos_radar_record_event(
+        {"event_type": "login.failed", "risk_score": 42.5},
+        "t_g19",
+        home=tmp_path,
+        server_url=offline,
+    )
+    assert ok_ev["ok"] is True and ok_ev["event"]["risk_score"] == 42.5
+
+    # 3. workos_radar_list_events rejects non-finite/non-int/bool/out-of-range limit without raising
+    for bad_lim in ("abc", float("inf"), float("nan"), True, 1.5, 0, 501, ""):
+        res = bridge.workos_radar_list_events("t_g19", limit=bad_lim, home=tmp_path, server_url=offline)  # type: ignore[arg-type]
+        assert res["ok"] is False and "invalid" in res.get("error", ""), (bad_lim, res)
+
+    # 4. workos_authkit_set_mfa_policy rejects non-bool required & bad grace_period_days without raising
+    for bad_req in ("false", "true", 1, 0, None):
+        res = bridge.workos_authkit_set_mfa_policy("member", bad_req, tenant_id="t_g19", home=tmp_path, server_url=offline)  # type: ignore[arg-type]
+        assert res["ok"] is False and "required" in res.get("error", ""), (bad_req, res)
+    for bad_grace in (float("inf"), float("-inf"), float("nan"), "abc", True, 1.5, -1, 366, ""):
+        res = bridge.workos_authkit_set_mfa_policy("member", False, grace_period_days=bad_grace, tenant_id="t_g19", home=tmp_path, server_url=offline)  # type: ignore[arg-type]
+        assert res["ok"] is False and "invalid" in res.get("error", ""), (bad_grace, res)
+
+    # 5. workos_authkit_create_invite rejects bad expires_hours without raising
+    for bad_exp in (float("inf"), float("nan"), "abc", True, 1.5, 0, 9000, ""):
+        res = bridge.workos_authkit_create_invite("a@b.com", expires_hours=bad_exp, tenant_id="t_g19", home=tmp_path, server_url=offline)  # type: ignore[arg-type]
+        assert res["ok"] is False and "invalid" in res.get("error", ""), (bad_exp, res)
+
+    # 6. workos_generate_portal_link & awdit_tail & ship_awdit_to_fairies never raise on bad numeric fields
+    assert bridge.workos_generate_portal_link("sso", "t_g19", ttl_seconds=float("inf"), home=tmp_path, server_url=offline)["ok"] is False  # type: ignore[arg-type]
+    assert bridge.awdit_tail(limit="abc", home=tmp_path, server_url=offline)["ok"] is False  # type: ignore[arg-type]
+    assert bridge.ship_awdit_to_fairies(limit=True, home=tmp_path, server_url=offline)["ok"] is False  # type: ignore[arg-type]
+
+
+def test_g19_uprize_desktop_http_workos_strict_validation_and_utf8(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AWNIX_WORKOS_HOME", str(tmp_path))
+    monkeypatch.setenv("AWNIX_WORKOS_SERVER_URL", "http://127.0.0.1:1")
+    monkeypatch.setenv("AWNIX_SECRETS_URL", "http://127.0.0.1:1")
+    mod = _load_uprize_desktop()
+    srv = mod.UprizeLocalWebServer(web_dir=None, port=0)
+    base = srv.start().rstrip("/")
+
+    def _raw_post(path: str, raw_body: bytes) -> Tuple[int, Dict[str, Any]]:
+        req = urllib.request.Request(
+            f"{base}{path}",
+            data=raw_body,
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                return int(resp.status), json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            return int(exc.code), json.loads(exc.read().decode("utf-8") or "{}")
+
+    try:
+        # 1. POST /api/workos/radar/policy -> 400 on Infinity, NaN, bool, 1.5, "abc", non-bool flag
+        for raw_p in (
+            b'{"brute_force_max_attempts": Infinity}',
+            b'{"brute_force_max_attempts": -Infinity}',
+            b'{"brute_force_max_attempts": NaN}',
+            b'{"brute_force_max_attempts": true}',
+            b'{"brute_force_max_attempts": 1.5}',
+            b'{"brute_force_max_attempts": "abc"}',
+            b'{"brute_force_window_s": Infinity}',
+            b'{"bot_protection_enabled": "false"}',
+        ):
+            code, doc = _raw_post("/api/workos/radar/policy", raw_p)
+            assert code == 400 and doc.get("ok") is False, (raw_p, code, doc)
+
+        # 2. POST /api/workos/radar/events -> 400 on "NaN", NaN, Infinity, -Infinity, bool, "abc"
+        for raw_e in (
+            b'{"event_type":"login.failed","risk_score":"NaN"}',
+            b'{"event_type":"login.failed","risk_score":NaN}',
+            b'{"event_type":"login.failed","risk_score":Infinity}',
+            b'{"event_type":"login.failed","risk_score":-Infinity}',
+            b'{"event_type":"login.failed","risk_score":true}',
+            b'{"event_type":"login.failed","risk_score":"abc"}',
+        ):
+            code, doc = _raw_post("/api/workos/radar/events", raw_e)
+            assert code == 400 and doc.get("ok") is False, (raw_e, code, doc)
+
+        # 3. POST /api/workos/authkit/mfa-policy -> 400 on required:"false", non-bool, bad grace_period_days
+        for raw_m in (
+            b'{"role":"member","required":"false"}',
+            b'{"role":"member","required":1}',
+            b'{"role":"member","required":true,"grace_period_days":Infinity}',
+            b'{"role":"member","required":true,"grace_period_days":"abc"}',
+            b'{"role":"member","required":true,"grace_period_days":1.5}',
+        ):
+            code, doc = _raw_post("/api/workos/authkit/mfa-policy", raw_m)
+            assert code == 400 and doc.get("ok") is False, (raw_m, code, doc)
+
+        # 4. POST /api/workos/authkit/invites & GET /api/workos/radar/events bad params -> 400
+        for raw_i in (
+            b'{"email":"a@b.com","expires_hours":Infinity}',
+            b'{"email":"a@b.com","expires_hours":1.5}',
+            b'{"email":"a@b.com","expires_hours":true}',
+        ):
+            code, doc = _raw_post("/api/workos/authkit/invites", raw_i)
+            assert code == 400 and doc.get("ok") is False, (raw_i, code, doc)
+
+        code_g, doc_g = _http_req("GET", f"{base}/api/workos/radar/events?limit=abc")
+        assert code_g == 400 and doc_g.get("ok") is False
+
+        # 5. Invalid UTF-8 bytes in POST body -> HTTP 400 Invalid UTF-8
+        code_u, doc_u = _raw_post("/api/workos/radar/blocklist", b'\xff\xfe{"entry_type":"ip","value":"1.2.3.4"}')
+        assert code_u == 400 and doc_u.get("ok") is False and "UTF-8" in doc_u.get("error", "")
+    finally:
+        srv.stop()

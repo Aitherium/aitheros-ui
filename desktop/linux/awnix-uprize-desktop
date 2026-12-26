@@ -2274,6 +2274,46 @@ def _safe_int_param(
     return v, None
 
 
+def _safe_float_param(
+    val: Any,
+    default: float,
+    *,
+    field: str = "value",
+) -> Tuple[Optional[float], Optional[Tuple[int, Dict[str, Any]]]]:
+    if val is None:
+        return float(default), None
+    if isinstance(val, bool):
+        return None, (400, {"ok": False, "error": f"invalid_{field}", "detail": f"{field} must be a finite number"})
+    if isinstance(val, (int, float)):
+        f = float(val)
+    elif isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None, (400, {"ok": False, "error": f"invalid_{field}", "detail": f"{field} must be a finite number"})
+        try:
+            f = float(s)
+        except ValueError:
+            return None, (400, {"ok": False, "error": f"invalid_{field}", "detail": f"{field} must be a finite number"})
+    else:
+        return None, (400, {"ok": False, "error": f"invalid_{field}", "detail": f"{field} must be a finite number"})
+    if not math.isfinite(f):
+        return None, (400, {"ok": False, "error": f"invalid_{field}", "detail": f"{field} must be finite"})
+    return f, None
+
+
+def _safe_bool_param(
+    val: Any,
+    default: bool,
+    *,
+    field: str = "value",
+) -> Tuple[Optional[bool], Optional[Tuple[int, Dict[str, Any]]]]:
+    if val is None:
+        return default, None
+    if isinstance(val, bool):
+        return val, None
+    return None, (400, {"ok": False, "error": f"invalid_{field}", "detail": f"{field} must be a boolean"})
+
+
 def _platform_route_m4_m5(
     m: str,
     path: str,
@@ -3290,15 +3330,20 @@ def _platform_route_workos(
                 "server_url": q1("server_url") or None,
             })
         if m == "POST":
+            if "grace_period_days" in body and isinstance(body["grace_period_days"], str) and not body["grace_period_days"].strip():
+                return 400, {"ok": False, "error": "invalid_grace_period_days", "detail": "grace_period_days must be an integer"}
             grace_val: Optional[int] = None
             if body.get("grace_period_days") is not None:
                 grace_parsed, err_g = _safe_int_param(body.get("grace_period_days"), 14, min_val=0, max_val=365, field="grace_period_days")
                 if err_g is not None:
                     return err_g
                 grace_val = grace_parsed
+            req_val, err_req = _safe_bool_param(body.get("required") if "required" in body else False, False, field="required")
+            if err_req is not None or req_val is None:
+                return err_req or (400, {"ok": False, "error": "invalid_required"})
             return _call("workos_authkit_set_mfa_policy", {
                 "role": str(body.get("role") or ""),
-                "required": bool(body.get("required", False)),
+                "required": req_val,
                 "methods": body.get("methods"),
                 "tenant_id": str(body.get("tenant_id") or "default"),
                 "policy": body.get("policy") or None,
@@ -3314,6 +3359,25 @@ def _platform_route_workos(
                 "server_url": q1("server_url") or None,
             })
         if m == "POST":
+            if "brute_force_max_attempts" in body and body["brute_force_max_attempts"] is not None:
+                raw_att = body["brute_force_max_attempts"]
+                if isinstance(raw_att, str) and not raw_att.strip():
+                    return 400, {"ok": False, "error": "invalid_brute_force_max_attempts", "detail": "brute_force_max_attempts must be an integer"}
+                _, err_att = _safe_int_param(raw_att, 5, min_val=1, max_val=1000, field="brute_force_max_attempts")
+                if err_att is not None:
+                    return err_att
+            if "brute_force_window_s" in body and body["brute_force_window_s"] is not None:
+                raw_win = body["brute_force_window_s"]
+                if isinstance(raw_win, str) and not raw_win.strip():
+                    return 400, {"ok": False, "error": "invalid_brute_force_window_s", "detail": "brute_force_window_s must be an integer"}
+                _, err_win = _safe_int_param(raw_win, 900, min_val=10, max_val=86400, field="brute_force_window_s")
+                if err_win is not None:
+                    return err_win
+            for bfield in ("impossible_travel_enabled", "bot_protection_enabled", "block_disposable_email"):
+                if bfield in body and body[bfield] is not None:
+                    _, err_bf = _safe_bool_param(body[bfield], False, field=bfield)
+                    if err_bf is not None:
+                        return err_bf
             return _call("workos_radar_update_policy", {
                 "payload": body,
                 "tenant_id": str(body.get("tenant_id") or "default"),
@@ -3332,6 +3396,10 @@ def _platform_route_workos(
                 "server_url": q1("server_url") or None,
             })
         if m == "POST":
+            if "risk_score" in body and body["risk_score"] is not None:
+                _, err_score = _safe_float_param(body["risk_score"], 0.0, field="risk_score")
+                if err_score is not None:
+                    return err_score
             return _call("workos_radar_record_event", {
                 "payload": body,
                 "tenant_id": str(body.get("tenant_id") or "default"),
@@ -3502,8 +3570,13 @@ class UprizeLocalWebServer:
                         self._send_json({"ok": False, "error": "json_required"}, code=415, cors_origin=cors)
                         return True
                     try:
-                        raw = self.rfile.read(length).decode("utf-8", errors="ignore") if length else ""
+                        raw_bytes = self.rfile.read(length) if length else b""
                     except (BrokenPipeError, ConnectionResetError, OSError):
+                        return True
+                    try:
+                        raw = raw_bytes.decode("utf-8") if raw_bytes else ""
+                    except UnicodeDecodeError:
+                        self._send_json({"ok": False, "error": "Invalid UTF-8"}, code=400, cors_origin=cors)
                         return True
                     try:
                         parsed_body = json.loads(raw or "{}")
