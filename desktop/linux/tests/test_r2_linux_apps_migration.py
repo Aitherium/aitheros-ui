@@ -1578,3 +1578,107 @@ def test_r2_tier5_g12_g13_g14_param_validation_hardening(
         a_srv.shutdown()
         a_srv.server_close()
         a_t.join(timeout=2.0)
+
+
+def test_r2_tier5_g17_decisions_and_hearth_minor_hardening(tmp_path: Path) -> None:
+    """G17 (awnix-decisions) + Section 1.4 minor notes (awnix-hearth-desktop):
+    - awnix-decisions rejects bad Content-Length, non-UTF8/malformed JSON, and invalid minutes
+      ('abc', True, 0, -1, 1.5) with structured HTTP 400 JSON instead of dropping TCP sockets.
+    - awnix-hearth-desktop accepts valid IPv6 loopback Host: [::1]:<port> and rejects
+      NaN/Inf/bool pos coordinates in PATCH /api/spaces/<id> with HTTP 400."""
+    # 1. G17: awnix-decisions
+    dec = _load_script("r2_t5_g17_dec", "awnix-decisions")
+    dec_handler = dec.make_handler(awdesk_base="http://127.0.0.1:1", mc_base="http://127.0.0.1:1", port=0, home=tmp_path)
+    dec_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), dec_handler)
+    dec_port = dec_srv.server_address[1]
+    dec_t = threading.Thread(target=dec_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    dec_t.start()
+    try:
+        for raw_req, expected_codes in (
+            (b"POST /api/decisions/d1/snooze HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: abc\r\n\r\n", (400,)),
+            (b"POST /api/decisions/d1/snooze HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: -1\r\n\r\n", (400, 413)),
+            (b"POST /api/decisions/d1/snooze HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 99999999\r\n\r\n", (400, 413)),
+            (b"POST /api/decisions/d1/snooze HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\n\r\n{bad", (400,)),
+            (b"POST /api/decisions/d1/snooze HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n\xff\xfe", (400,)),
+            (b"POST /api/decisions/d1/snooze HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\n\r\n[1,2]", (400,)),
+        ):
+            code, resp_b = _raw_wire_http(dec_port, raw_req)
+            assert code in expected_codes, f"G17 awnix-decisions {raw_req!r} -> {code}, expected {expected_codes}"
+            assert json.loads(resp_b).get("ok") is False
+
+        for bad_mins in ("abc", True, False, 0, -5, 1.5, ""):
+            raw = json.dumps({"minutes": bad_mins}).encode("utf-8")
+            code, _, resp_b = _raw_http(
+                dec_port,
+                "POST",
+                "/api/decisions/d1/snooze",
+                headers={"Content-Type": "application/json", "Content-Length": str(len(raw))},
+                body=raw,
+            )
+            assert code == 400, f"G17 awnix-decisions minutes={bad_mins!r} -> {code}, expected 400 ({resp_b!r})"
+            assert json.loads(resp_b).get("ok") is False
+
+        ok_raw = json.dumps({"minutes": 20}).encode("utf-8")
+        c_ok, _, b_ok = _raw_http(
+            dec_port,
+            "POST",
+            "/api/decisions/d1/snooze",
+            headers={"Content-Type": "application/json", "Content-Length": str(len(ok_raw))},
+            body=ok_raw,
+        )
+        assert c_ok == 200 and json.loads(b_ok).get("minutes") == 20
+    finally:
+        dec_srv.shutdown()
+        dec_srv.server_close()
+        dec_t.join(timeout=2.0)
+
+    # 2. Section 1.4 minor notes: awnix-hearth-desktop
+    hd = _load_script("r2_t5_minor_hd", "awnix-hearth-desktop")
+    h_srv = hd.HearthLocalWebServer(
+        web_dir=None,
+        port=0,
+        state_path=tmp_path / "hearth-minor-seed.json",
+        spaces_dir=tmp_path / "hearth-minor-spaces",
+        home=tmp_path,
+        on_action=lambda _argv: True,
+    )
+    h_srv.start()
+    try:
+        # IPv6 loopback Host header must be accepted (200), userinfo/evil host rejected (403)
+        c_v6, _, b_v6 = _raw_http(
+            h_srv.port,
+            "POST",
+            "/api/plant-starters",
+            headers={"Host": f"[::1]:{h_srv.port}", "Content-Type": "application/json", "Content-Length": "2"},
+            body=b"{}",
+        )
+        assert c_v6 == 200, f"Expected 200 for IPv6 loopback Host, got {c_v6}: {b_v6!r}"
+        cards = (json.loads(b_v6).get("state") or {}).get("cards") or []
+        assert cards, f"Expected starter cards from /api/plant-starters, got {b_v6!r}"
+        cid = str(cards[0]["id"])
+
+        c_evil, _, _ = _raw_http(
+            h_srv.port,
+            "GET",
+            "/api/state",
+            headers={"Host": "127.0.0.1@evil.com"},
+        )
+        assert c_evil == 403
+
+        # NaN / Infinity / bool in PATCH /api/spaces/<id> pos must return 400
+        for bad_pos in (
+            b'{"pos":{"nx":NaN,"ny":0.5}}',
+            b'{"pos":{"nx":0.5,"ny":Infinity}}',
+            b'{"pos":{"nx":true,"ny":0.5}}',
+        ):
+            c_nan, _, b_nan = _raw_http(
+                h_srv.port,
+                "PATCH",
+                f"/api/spaces/{cid}",
+                headers={"Content-Type": "application/json", "Content-Length": str(len(bad_pos))},
+                body=bad_pos,
+            )
+            assert c_nan == 400, f"Expected 400 for {bad_pos!r}, got {c_nan}: {b_nan!r}"
+            assert json.loads(b_nan).get("ok") is False
+    finally:
+        h_srv.stop()
