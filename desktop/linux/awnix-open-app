@@ -536,7 +536,7 @@ if command -v hyprctl >/dev/null 2>&1; then
     ACTIVE_WS="$(hyprctl activeworkspace -j 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print(max(1, int(d.get("id") or 1)))' 2>/dev/null || echo 1)"
 fi
 
-if command -v systemd-run >/dev/null 2>&1; then
+if command -v systemd-run >/dev/null 2>&1 && [ -S "${XDG_RUNTIME_DIR:-}/systemd/private" ]; then
     systemd-run --user --scope --quiet --collect -- \
         chromium-browser \
         --ozone-platform=wayland \

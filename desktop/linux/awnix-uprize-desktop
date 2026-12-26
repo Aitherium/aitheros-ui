@@ -3339,7 +3339,7 @@ class UprizeLocalWebServer:
                 origin = (self.headers.get("Origin") or "").strip()
                 sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
                 cors = origin if (origin and is_trusted_bridge_origin(origin)) else ""
-                if post_path.startswith("/api/win/"):
+                if post_path == "/api/win" or post_path.startswith("/api/win/"):
                     if sec_fetch == "cross-site" or (origin and not is_trusted_bridge_origin(origin)):
                         self._send_json({"ok": False, "error": "Forbidden origin"}, code=403, cors_origin="")
                         return
@@ -3348,9 +3348,18 @@ class UprizeLocalWebServer:
                         return
                     if length > 0:
                         try:
-                            _ = self.rfile.read(length)
+                            raw_win = self.rfile.read(length)
                         except (BrokenPipeError, ConnectionResetError, OSError):
                             return
+                        if raw_win.strip():
+                            try:
+                                win_doc = json.loads(raw_win.decode("utf-8"))
+                            except (UnicodeDecodeError, ValueError):
+                                self._send_json({"ok": False, "error": "Invalid JSON"}, code=400, cors_origin=cors)
+                                return
+                            if not isinstance(win_doc, dict):
+                                self._send_json({"ok": False, "error": "JSON object required"}, code=400, cors_origin=cors)
+                                return
                     code, res = _win_handle(post_path)
                     self._send_json(res, code=code, cors_origin=cors)
                     return

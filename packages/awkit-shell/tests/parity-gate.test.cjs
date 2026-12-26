@@ -345,33 +345,396 @@ test("GATE 1 (Calm-Obsidian): darkglass-theme.css aliases, zero neon cyan/violet
   }
 });
 
-test("GATE 2 (Zero Blocking Modals): no window.confirm/confirm/window.prompt/prompt in awkit-shell or Desk electron surfaces", () => {
-  const modalCallRe = /(?:^|[^a-zA-Z0-9_$.])(?:window\.)?(?:confirm|prompt)\s*\(/m;
+test("GATE 2 (Zero Blocking Modals): no window.confirm/confirm/window.prompt/prompt in awkit-shell, Desk electron, or desktop/windows", () => {
+  const COND_KW = new Set(["if", "while", "for", "with"]);
+  const REGEX_PREFIX_KW = new Set([
+    "return", "throw", "case", "delete", "void", "typeof", "in",
+    "instanceof", "new", "else", "do", "yield", "await", "of", "export", "default",
+  ]);
+
+  function stripJsLexical(jsCode, { maskStrings = true } = {}) {
+    const out = [];
+    const n = jsCode.length;
+    let i = 0;
+    let inSq = false;
+    let inDq = false;
+    let inBt = false;
+    const templateBraces = [];
+    const parenIsCond = [];
+    let lastCondKw = null;
+    let prevWasDot = false;
+    let lastKind = "op";
+    let preserveBracketProp = false;
+
+    const endsWithOpenBracket = () => {
+      for (let k = out.length - 1; k >= 0; k--) {
+        const c = out[k];
+        if (c === " " || c === "\t" || c === "\r" || c === "\n") continue;
+        return c === "[";
+      }
+      return false;
+    };
+
+    while (i < n) {
+      const ch = jsCode[i];
+      const nxt = i + 1 < n ? jsCode[i + 1] : "";
+      if (!inSq && !inDq && !inBt) {
+        if (ch === "/" && nxt === "/") {
+          while (i < n && jsCode[i] !== "\n") i++;
+          continue;
+        }
+        if (ch === "/" && nxt === "*") {
+          i += 2;
+          while (i < n - 1 && !(jsCode[i] === "*" && jsCode[i + 1] === "/")) {
+            if (jsCode[i] === "\n") out.push("\n");
+            i++;
+          }
+          i += 2;
+          continue;
+        }
+        if (/\s/.test(ch)) {
+          out.push(ch);
+          i++;
+          continue;
+        }
+        if (ch === "/" && lastKind === "op") {
+          out.push(ch);
+          i++;
+          let inCharClass = false;
+          while (i < n) {
+            const rch = jsCode[i];
+            if (rch === "\n") break;
+            if (rch === "\\" && i + 1 < n && jsCode[i + 1] !== "\n") {
+              out.push(rch, jsCode[i + 1]);
+              i += 2;
+              continue;
+            }
+            if (rch === "[" && !inCharClass) inCharClass = true;
+            else if (rch === "]" && inCharClass) inCharClass = false;
+            else if (rch === "/" && !inCharClass) {
+              out.push(rch);
+              i++;
+              while (i < n && /[a-zA-Z]/.test(jsCode[i])) {
+                out.push(jsCode[i]);
+                i++;
+              }
+              break;
+            }
+            out.push(rch);
+            i++;
+          }
+          lastKind = "value";
+          lastCondKw = null;
+          prevWasDot = false;
+          continue;
+        }
+        if (ch === "'" || ch === '"' || ch === "`") {
+          preserveBracketProp = maskStrings && endsWithOpenBracket();
+          if (ch === "'") inSq = true;
+          else if (ch === '"') inDq = true;
+          else inBt = true;
+          lastCondKw = null;
+          prevWasDot = false;
+          out.push(ch);
+          i++;
+          continue;
+        }
+        if (ch === "{" && templateBraces.length) {
+          templateBraces[templateBraces.length - 1] += 1;
+          lastKind = "op";
+          lastCondKw = null;
+          prevWasDot = false;
+          out.push(ch);
+          i++;
+          continue;
+        }
+        if (ch === "}" && templateBraces.length) {
+          templateBraces[templateBraces.length - 1] -= 1;
+          if (templateBraces[templateBraces.length - 1] === 0) {
+            templateBraces.pop();
+            inBt = true;
+            preserveBracketProp = false;
+          } else {
+            lastKind = "op";
+          }
+          lastCondKw = null;
+          prevWasDot = false;
+          out.push(ch);
+          i++;
+          continue;
+        }
+        if (/[a-zA-Z_$]/.test(ch)) {
+          let j = i + 1;
+          while (j < n && /[a-zA-Z0-9_$]/.test(jsCode[j])) j++;
+          const ident = jsCode.slice(i, j);
+          out.push(ident);
+          const isKw = !prevWasDot;
+          if (isKw && COND_KW.has(ident)) lastCondKw = ident;
+          else if (isKw && ident === "await" && lastCondKw === "for") lastCondKw = "for";
+          else lastCondKw = null;
+          lastKind = isKw && REGEX_PREFIX_KW.has(ident) ? "op" : "value";
+          prevWasDot = false;
+          i = j;
+          continue;
+        }
+        if (/[0-9]/.test(ch)) {
+          let j = i + 1;
+          while (j < n && /[a-zA-Z0-9_.]/.test(jsCode[j])) j++;
+          out.push(jsCode.slice(i, j));
+          lastKind = "value";
+          lastCondKw = null;
+          prevWasDot = false;
+          i = j;
+          continue;
+        }
+        if (ch === "(") {
+          parenIsCond.push(Boolean(lastCondKw));
+          lastKind = "op";
+          lastCondKw = null;
+          prevWasDot = false;
+        } else if (ch === ")") {
+          const isCond = parenIsCond.length ? parenIsCond.pop() : false;
+          lastKind = isCond ? "op" : "value";
+          lastCondKw = null;
+          prevWasDot = false;
+        } else if (ch === "]") {
+          lastKind = "value";
+          lastCondKw = null;
+          prevWasDot = false;
+        } else if (ch === ".") {
+          prevWasDot = true;
+          lastCondKw = null;
+        } else if ("[{},;:=!?&|^~+-*%<>/".includes(ch)) {
+          lastKind = "op";
+          lastCondKw = null;
+          prevWasDot = false;
+        } else {
+          lastCondKw = null;
+          prevWasDot = false;
+        }
+        out.push(ch);
+        i++;
+      } else {
+        if (ch === "\\" && i + 1 < n) {
+          if (maskStrings && !preserveBracketProp) out.push(jsCode[i + 1] === "\n" ? "\n" : " ");
+          else out.push(ch, jsCode[i + 1]);
+          i += 2;
+          continue;
+        }
+        if (inBt && ch === "$" && nxt === "{") {
+          out.push("${");
+          inBt = false;
+          preserveBracketProp = false;
+          templateBraces.push(1);
+          lastKind = "op";
+          i += 2;
+          continue;
+        }
+        if (inSq && ch === "'") {
+          inSq = false;
+          preserveBracketProp = false;
+          lastKind = "value";
+          out.push(ch);
+        } else if (inDq && ch === '"') {
+          inDq = false;
+          preserveBracketProp = false;
+          lastKind = "value";
+          out.push(ch);
+        } else if (inBt && ch === "`") {
+          inBt = false;
+          preserveBracketProp = false;
+          lastKind = "value";
+          out.push(ch);
+        } else if (maskStrings && !preserveBracketProp) {
+          out.push(ch === "\n" ? "\n" : " ");
+        } else {
+          out.push(ch);
+        }
+        i++;
+      }
+    }
+    return out.join("");
+  }
+
+  function extractScriptBodies(html) {
+    const bodies = [];
+    const openRe = /<script\b[^>]*>/gi;
+    let m;
+    while ((m = openRe.exec(html)) !== null) {
+      let i = m.index + m[0].length;
+      let inSq = false;
+      let inDq = false;
+      let inBt = false;
+      let inLine = false;
+      let inBlock = false;
+      let closeIdx = -1;
+      while (i < html.length) {
+        const ch = html[i];
+        const nxt = i + 1 < html.length ? html[i + 1] : "";
+        if (inLine) {
+          if (ch === "\n") inLine = false;
+          i++;
+          continue;
+        }
+        if (inBlock) {
+          if (ch === "*" && nxt === "/") {
+            inBlock = false;
+            i += 2;
+            continue;
+          }
+          i++;
+          continue;
+        }
+        if (inSq || inDq || inBt) {
+          if (ch === "\\" && i + 1 < html.length) {
+            i += 2;
+            continue;
+          }
+          if (inSq && ch === "'") inSq = false;
+          else if (inDq && ch === '"') inDq = false;
+          else if (inBt && ch === "`") inBt = false;
+          i++;
+          continue;
+        }
+        if (ch === "/" && nxt === "/") {
+          inLine = true;
+          i += 2;
+          continue;
+        }
+        if (ch === "/" && nxt === "*") {
+          inBlock = true;
+          i += 2;
+          continue;
+        }
+        if (ch === "'") { inSq = true; i++; continue; }
+        if (ch === '"') { inDq = true; i++; continue; }
+        if (ch === "`") { inBt = true; i++; continue; }
+        if (ch === "<" && html.slice(i, i + 9).toLowerCase() === "</script>") {
+          closeIdx = i;
+          break;
+        }
+        i++;
+      }
+      if (closeIdx === -1) {
+        const fb = html.indexOf("</script>", m.index + m[0].length);
+        closeIdx = fb !== -1 ? fb : html.length;
+      }
+      bodies.push(html.slice(m.index + m[0].length, closeIdx));
+      openRe.lastIndex = closeIdx + (html.slice(closeIdx, closeIdx + 9).toLowerCase() === "</script>" ? 9 : 0);
+    }
+    return bodies;
+  }
+
+  function hasBlockingDialogInJs(jsCode, { requireWindowPrefix = false } = {}) {
+    const GLOBAL_OBJ = "(?:window|globalThis|self|top|parent|frames)";
+    const dotRe = requireWindowPrefix
+      ? new RegExp(`(?<![.\\w$])${GLOBAL_OBJ}\\s*(?:\\?\\.\\s*|\\.\\s*)(?:confirm|prompt)\\s*(?:\\?\\.\\s*)?\\(`, "g")
+      : new RegExp(`(?<![.\\w$])(?:${GLOBAL_OBJ}\\s*(?:\\?\\.\\s*|\\.\\s*))?(?:confirm|prompt)\\s*(?:\\?\\.\\s*)?\\(`, "g");
+    const bracketRe = new RegExp(
+      `(?<![.\\w$])${GLOBAL_OBJ}\\s*(?:\\?\\.\\s*)?\\[\\s*(?:"(?:confirm|prompt)"|'(?:confirm|prompt)'|\`(?:confirm|prompt)\`)\\s*\\]\\s*(?:\\?\\.\\s*)?\\(`,
+      "g"
+    );
+    const dynEvalRe = /(?<![.\w$])(?:new\s+Function|eval)\s*\(\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)/g;
+    const innerDialogRe = /(?<![.\w$])(?:(?:window|globalThis|self|top|parent|frames)\s*(?:\?\.\s*|\.\s*))?(?:confirm|prompt)\s*(?:\?\.\s*)?\(/;
+
+    const stripped = stripJsLexical(jsCode, { maskStrings: true });
+    for (const line of stripped.split(/\r?\n/)) {
+      dotRe.lastIndex = 0;
+      let m;
+      while ((m = dotRe.exec(line)) !== null) {
+        const prefix = line.slice(0, m.index);
+        if (/^(?:confirm|prompt)\b/.test(m[0]) && /\bfunction\s+$/.test(prefix)) {
+          continue;
+        }
+        return true;
+      }
+      bracketRe.lastIndex = 0;
+      if (bracketRe.test(line)) return true;
+    }
+
+    const unmasked = stripJsLexical(jsCode, { maskStrings: false });
+    let dm;
+    while ((dm = dynEvalRe.exec(unmasked)) !== null) {
+      if (innerDialogRe.test(dm[0])) return true;
+    }
+    return false;
+  }
+
+  function hasBlockingDialogInSource(src, relPath) {
+    const ext = path.extname(relPath).toLowerCase();
+    if (ext === ".html" || ext === ".htm") {
+      for (const body of extractScriptBodies(src)) {
+        if (hasBlockingDialogInJs(body, { requireWindowPrefix: false })) return true;
+      }
+      const evAttrRe = /\bon[a-zA-Z0-9_-]+\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+      let em;
+      while ((em = evAttrRe.exec(src)) !== null) {
+        const val = em[1] ?? em[2] ?? "";
+        if (hasBlockingDialogInJs(val, { requireWindowPrefix: false })) return true;
+      }
+      return false;
+    }
+    const reqPrefix = ext === ".cjs" || ext === ".mjs";
+    return hasBlockingDialogInJs(src, { requireWindowPrefix: reqPrefix });
+  }
+
+  // Self-checks for GATE 2 bypass hardening (G8)
+  assert.equal(hasBlockingDialogInJs('const x = "/*"; window.confirm("x"); // */'), true);
+  assert.equal(hasBlockingDialogInJs('globalThis.confirm("x");'), true);
+  assert.equal(hasBlockingDialogInJs('self.prompt("x");'), true);
+  assert.equal(hasBlockingDialogInJs('top.confirm("x");'), true);
+  assert.equal(hasBlockingDialogInJs('parent.confirm("x");'), true);
+  assert.equal(hasBlockingDialogInJs('frames.confirm("x");'), true);
+  assert.equal(hasBlockingDialogInJs('window["confirm"]("x");'), true);
+  assert.equal(hasBlockingDialogInJs("window['prompt']('x');"), true);
+  assert.equal(hasBlockingDialogInJs('window?.confirm("x");'), true);
+  assert.equal(hasBlockingDialogInJs('confirm?.("x");'), true);
+  assert.equal(hasBlockingDialogInJs('new Function("confirm(\'x\')")();'), true);
+  assert.equal(hasBlockingDialogInJs('eval("prompt(\'x\')");'), true);
+  assert.equal(hasBlockingDialogInJs('function confirm() {} window.confirm("x");'), true);
+  assert.equal(hasBlockingDialogInJs('window["confirm"]("x");', { requireWindowPrefix: true }), true);
+  assert.equal(hasBlockingDialogInJs('globalThis?.confirm("x");', { requireWindowPrefix: true }), true);
+  assert.equal(hasBlockingDialogInSource('<script>const s = "</script>"; confirm("x");</script>', "t.html"), true);
+  assert.equal(hasBlockingDialogInJs('function confirm(x) { return x; } // window.confirm("no")\nconst s = "window.prompt(1)";'), false);
+  assert.equal(hasBlockingDialogInJs('async function f({ confirm }) { return await confirm("ok"); }', { requireWindowPrefix: true }), false);
+
   const targets = [];
 
   for (const file of fs.readdirSync(awkit.SURFACES_DIR)) {
     if (file.endsWith(".html")) targets.push(path.join(awkit.SURFACES_DIR, file));
   }
   for (const file of fs.readdirSync(awkit.SHARED_DIR)) {
-    if (file.endsWith(".js")) targets.push(path.join(awkit.SHARED_DIR, file));
+    if (/\.(?:js|cjs|mjs)$/i.test(file) && !/\.test\./i.test(file)) targets.push(path.join(awkit.SHARED_DIR, file));
   }
   const deskElectronDir = path.join(syncTool.UI_ROOT, "apps", "desk", "electron");
   if (fs.existsSync(deskElectronDir)) {
     for (const file of fs.readdirSync(deskElectronDir)) {
-      if (/\.(html|js)$/i.test(file) && !/\.test\./i.test(file)) {
+      if (/\.(?:html|js|cjs|mjs)$/i.test(file) && !/\.test\./i.test(file) && !/-smoke\./i.test(file)) {
         targets.push(path.join(deskElectronDir, file));
+      }
+    }
+  }
+  const winDir = path.join(syncTool.UI_ROOT, "desktop", "windows");
+  if (fs.existsSync(winDir)) {
+    for (const file of fs.readdirSync(winDir)) {
+      if (/\.(?:html|js|cjs|mjs)$/i.test(file) && !/\.test\./i.test(file)) {
+        targets.push(path.join(winDir, file));
+      }
+    }
+    const winShared = path.join(winDir, "shared");
+    if (fs.existsSync(winShared)) {
+      for (const file of fs.readdirSync(winShared)) {
+        if (/\.(?:js|cjs|mjs)$/i.test(file) && !/\.test\./i.test(file)) {
+          targets.push(path.join(winShared, file));
+        }
       }
     }
   }
 
   for (const abs of targets) {
-    let src = fs.readFileSync(abs, "utf8");
-    // Strip JS comments and string literals so English prose like "no prompt (recorded tool calls)" isn't misflagged
-    src = src
-      .replace(/\/\*[\s\S]*?\*\//g, "")
-      .replace(/^\s*\/\/.*$/gm, "")
-      .replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/g, '""');
-    assert.equal(modalCallRe.test(src), false, `${path.relative(syncTool.UI_ROOT, abs)} must not use blocking prompt()/confirm()`);
+    const src = fs.readFileSync(abs, "utf8");
+    const rel = path.relative(syncTool.UI_ROOT, abs);
+    assert.equal(hasBlockingDialogInSource(src, rel), false, `${rel} must not use blocking prompt()/confirm()`);
   }
 
   for (const deskHtml of ["encasing-shell-appframe.html", "encasing-shell-expedition.html", "local-ai.html", "notebooks.html", "sketch.html"]) {
