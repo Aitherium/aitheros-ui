@@ -197,6 +197,7 @@ function AvatarSceneApp() {
   // <img> dying between main's probes.
   const [avatarSource, setAvatarSource] = useState<AvatarSource>(VRM_SOURCE);
   const [vamStreamError, setVamStreamError] = useState<string | null>(null);
+  const [drawerDropHint, setDrawerDropHint] = useState(false);
   const bubbleTimers = useRef(new Map<string, number>());
   const bubbleSeq = useRef(0);
   // Clicks pass through everything this window does not draw (hooks/clickThrough.ts).
@@ -331,6 +332,8 @@ function AvatarSceneApp() {
         });
       } else if (event.type === 'resident-model' && typeof event.modelUrl === 'string' && event.modelUrl) {
         setResidentModelUrl(event.modelUrl);
+      } else if (event.type === 'drawer-drop-hint') {
+        setDrawerDropHint(Boolean(event.active));
       } else if (event.type === 'spawn-avatar') {
         // Idempotent by slotId: main replays every tracked slot on each
         // snapshot pull (that is how slots survive the window reload a
@@ -583,6 +586,31 @@ function AvatarSceneApp() {
           to stay a real interactive surface. This is a dedicated, separate
           drag handle instead: a thin strip along the top edge only. */}
       <div className="drag-handle" />
+      {drawerDropHint ? (
+        <div
+          data-testid="drawer-drop-hint"
+          style={{
+            position: 'fixed',
+            top: 10,
+            left: '50%',
+            transform: 'translateX(-50%)',
+            zIndex: 40,
+            pointerEvents: 'none',
+            padding: '6px 12px',
+            borderRadius: 999,
+            background: 'rgba(6, 14, 24, 0.92)',
+            border: '1px solid rgba(0, 229, 255, 0.72)',
+            color: '#e0faff',
+            fontSize: 11,
+            fontWeight: 700,
+            letterSpacing: '0.02em',
+            whiteSpace: 'nowrap',
+            boxShadow: '0 6px 20px rgba(0, 229, 255, 0.28)',
+          }}
+        >
+          ↙ Release to attach to Left Drawer
+        </div>
+      ) : null}
       <VamAvatarView
         view={bodyView}
         streamUrl={avatarSource.streamUrl}

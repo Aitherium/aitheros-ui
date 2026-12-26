@@ -1528,9 +1528,13 @@ function createBridgeServer({
         }
 
         try {
+          const rawArg = body?.arg !== undefined ? body.arg : body?.args;
+          const cmdArg = rawArg == null
+            ? undefined
+            : (typeof rawArg === "object" ? rawArg : String(rawArg));
           const result = await commandsHandler.run(
             String(body?.id || ""),
-            body?.arg == null ? undefined : String(body.arg),
+            cmdArg,
           );
           if (response.headersSent) return;
           const refused = result && result.ok === false;

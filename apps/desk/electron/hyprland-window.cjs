@@ -1,6 +1,9 @@
 "use strict";
 
 const { execFile } = require("node:child_process");
+const fs = require("node:fs");
+const net = require("node:net");
+const path = require("node:path");
 const { promisify } = require("node:util");
 
 const execFileAsync = promisify(execFile);
@@ -153,12 +156,177 @@ function buildLuaCommands(
   return commands;
 }
 
+function resolveHyprlandSocketPath() {
+  if (process.platform !== "linux") return null;
+  const rtDir = process.env.XDG_RUNTIME_DIR || (typeof process.getuid === "function" ? `/run/user/${process.getuid()}` : "");
+  if (!rtDir) return null;
+  const sig = process.env.HYPRLAND_INSTANCE_SIGNATURE || "";
+  if (sig) {
+    const direct = path.join(rtDir, "hypr", sig, ".socket.sock");
+    if (fs.existsSync(direct)) return direct;
+  }
+  try {
+    const hyprDir = path.join(rtDir, "hypr");
+    const entries = fs.readdirSync(hyprDir);
+    for (const entry of entries) {
+      const cand = path.join(hyprDir, entry, ".socket.sock");
+      if (fs.existsSync(cand)) return cand;
+    }
+  } catch { /* no hyprland socket */ }
+  return null;
+}
+
+function isHyprlandSession() {
+  return Boolean(resolveHyprlandSocketPath());
+}
+
+function hyprSocketRequest(payload, timeoutMs = 450) {
+  const sockPath = resolveHyprlandSocketPath();
+  if (!sockPath) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    let settled = false;
+    let buf = "";
+    const done = (val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(val);
+    };
+    const sock = net.createConnection(sockPath, () => {
+      try { sock.write(String(payload || "")); } catch { done(null); }
+    });
+    const timer = setTimeout(() => {
+      try { sock.destroy(); } catch { /* ignore */ }
+      done(null);
+    }, timeoutMs);
+    if (timer.unref) timer.unref();
+    sock.setEncoding("utf8");
+    sock.on("data", (chunk) => { buf += chunk; });
+    sock.on("end", () => done(buf));
+    sock.on("error", () => done(null));
+  });
+}
+
 async function runHyprctlJson(command) {
+  const sockOut = await hyprSocketRequest(`j/${command}`, 600);
+  if (sockOut) {
+    try { return JSON.parse(sockOut); } catch { /* fall back to hyprctl */ }
+  }
   const { stdout } = await execFileAsync("hyprctl", ["-j", command], {
     timeout: 2000,
     maxBuffer: 2 * 1024 * 1024,
   });
   return JSON.parse(stdout);
+}
+
+async function getHyprlandCursorPos() {
+  if (process.platform !== "linux") return null;
+  let raw = await hyprSocketRequest("cursorpos", 250);
+  if (!raw) {
+    try {
+      const res = await execFileAsync("hyprctl", ["cursorpos"], { timeout: 600 });
+      raw = res.stdout;
+    } catch {
+      return null;
+    }
+  }
+  const parts = String(raw || "").trim().split(",");
+  if (parts.length < 2) return null;
+  const x = Number(parts[0].trim());
+  const y = Number(parts[1].trim());
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  return { x: Math.round(x), y: Math.round(y) };
+}
+
+async function getHyprlandMonitors() {
+  if (process.platform !== "linux") return [];
+  try {
+    const mons = await runHyprctlJson("monitors");
+    return Array.isArray(mons) ? mons : [];
+  } catch {
+    return [];
+  }
+}
+
+async function getHyprlandAvatarClient(pid) {
+  if (process.platform !== "linux") return null;
+  try {
+    const client = findHyprlandClient(await runHyprctlJson("clients"), pid);
+    if (!client?.address || !client?.at || !client?.size) return null;
+    return {
+      address: String(client.address),
+      x: Math.round(Number(client.at[0])),
+      y: Math.round(Number(client.at[1])),
+      width: Math.round(Number(client.size[0])),
+      height: Math.round(Number(client.size[1])),
+      monitor: Number(client.monitor ?? 0),
+      floating: Boolean(client.floating),
+      pinned: Boolean(client.pinned),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function getHyprlandLeftRailRect() {
+  if (process.platform !== "linux") return null;
+  try {
+    const layers = await runHyprctlJson("layers");
+    if (!layers || typeof layers !== "object") return null;
+    for (const monObj of Object.values(layers)) {
+      const levels = monObj && monObj.levels;
+      if (!levels || typeof levels !== "object") continue;
+      for (const arr of Object.values(levels)) {
+        if (!Array.isArray(arr)) continue;
+        for (const layer of arr) {
+          if (layer && String(layer.namespace || "") === "awnix-shell-left") {
+            const x = Math.round(Number(layer.x) || 0);
+            const y = Math.round(Number(layer.y) || 0);
+            const width = Math.round(Number(layer.w) || 0);
+            const height = Math.round(Number(layer.h) || 0);
+            return { x, y, width, height, expanded: width >= 120 };
+          }
+        }
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function moveHyprlandWindow(address, x, y) {
+  if (process.platform !== "linux" || !address) return false;
+  const rx = Math.round(Number(x));
+  const ry = Math.round(Number(y));
+  if (!Number.isFinite(rx) || !Number.isFinite(ry)) return false;
+  const cmd = `dispatch movewindowpixel exact ${rx} ${ry},address:${address}`;
+  const out = await hyprSocketRequest(cmd, 300);
+  if (out !== null) return true;
+  try {
+    await execFileAsync("hyprctl", ["dispatch", "movewindowpixel", `exact ${rx} ${ry},address:${address}`], { timeout: 1000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function setHyprlandWindowBounds(address, x, y, width, height) {
+  if (process.platform !== "linux" || !address) return false;
+  const rx = Math.round(Number(x));
+  const ry = Math.round(Number(y));
+  const rw = Math.max(80, Math.round(Number(width)));
+  const rh = Math.max(80, Math.round(Number(height)));
+  if (![rx, ry, rw, rh].every(Number.isFinite)) return false;
+  const batch = `[[BATCH]]dispatch resizewindowpixel exact ${rw} ${rh},address:${address};dispatch movewindowpixel exact ${rx} ${ry},address:${address}`;
+  const out = await hyprSocketRequest(batch, 350);
+  if (out !== null) return true;
+  try {
+    await execFileAsync("hyprctl", ["--batch", `dispatch resizewindowpixel exact ${rw} ${rh},address:${address} ; dispatch movewindowpixel exact ${rx} ${ry},address:${address}`], { timeout: 1200 });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function runLegacyCommands(
@@ -302,7 +470,16 @@ module.exports = {
   clampPositionToMonitor,
   configureHyprlandWindow,
   findHyprlandClient,
+  getHyprlandAvatarClient,
+  getHyprlandCursorPos,
+  getHyprlandLeftRailRect,
+  getHyprlandMonitors,
   getHyprlandWindowPlacement,
+  hyprSocketRequest,
+  isHyprlandSession,
   logicalMonitorRect,
+  moveHyprlandWindow,
+  resolveHyprlandSocketPath,
+  setHyprlandWindowBounds,
   snapScale,
 };

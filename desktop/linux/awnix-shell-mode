@@ -360,6 +360,55 @@ BOTTOM_DOCK_H = 52
 _LOCAL_BIN = Path.home() / ".local/bin"
 DESKTOP_JSON = Path.home() / ".config/awnix/desktop.json"
 LEFT_CMD_FILE = Path.home() / ".local/state/awnix/left-rail-cmd"
+AVATAR_DOCK_FILE = Path.home() / ".config/Desk/avatar-dock.json"
+
+
+def _read_avatar_drawer_docked(dock_file: Optional[Path] = None) -> bool:
+    """Return True when Aither is attached inside the left-hand side drawer.
+    Defaults to True (schema 2): Aither starts attached in the left-hand side drawer
+    only, until explicitly detached onto the desktop."""
+    p = dock_file or AVATAR_DOCK_FILE
+    try:
+        if p.is_file():
+            data = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(data, dict) and int(data.get("drawerSchema") or 0) >= 2 and isinstance(data.get("drawerDocked"), bool):
+                return bool(data["drawerDocked"])
+    except Exception:
+        pass
+    return True
+
+
+def _post_awdesk_cmd(cmd_id: str, arg: Optional[Dict[str, Any]] = None) -> None:
+    """Invoke an awdesk HTTP command on :47931 in a background thread so GTK never blocks."""
+    def _run() -> None:
+        try:
+            payload: Dict[str, Any] = {"id": str(cmd_id)}
+            if arg is not None:
+                payload["arg"] = arg
+            req = urllib.request.Request(
+                "http://127.0.0.1:47931/commands/run",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=1.2):
+                pass
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def _hypr_cursor_xy() -> Optional[Tuple[int, int]]:
+    """Read current Hyprland logical cursor coordinates (x, y) for drag-out placement."""
+    try:
+        raw = _hyprctl("cursorpos").strip()
+        if "," in raw:
+            xs, ys = raw.split(",", 1)
+            return int(float(xs.strip())), int(float(ys.strip()))
+    except Exception:
+        pass
+    return None
 
 
 def _lbin(name: str) -> str:
@@ -4263,6 +4312,11 @@ def _run_left_rail() -> int:
 
         def _watch_left_rail_attach() -> bool:
             try:
+                if AVATAR_DOCK_FILE.is_file():
+                    av_mt = AVATAR_DOCK_FILE.stat().st_mtime
+                    if av_mt != st.get("last_avatar_dock_mtime"):
+                        st["last_avatar_dock_mtime"] = av_mt
+                        _sync_avatar_drawer_ui()
                 if RAILS_CFG_FILE.is_file():
                     mt = RAILS_CFG_FILE.stat().st_mtime
                     if mt != st.get("last_rails_mtime"):
@@ -4306,15 +4360,94 @@ def _run_left_rail() -> int:
         av_card.append(hdr)
 
         av_img = Path(brand["avatar_path"]) if brand.get("avatar_path") else AVATAR_PNG
+        av_slot_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        st["avatar_drawer_docked"] = _read_avatar_drawer_docked()
+        try:
+            st["last_avatar_dock_mtime"] = AVATAR_DOCK_FILE.stat().st_mtime if AVATAR_DOCK_FILE.is_file() else 0.0
+        except OSError:
+            st["last_avatar_dock_mtime"] = 0.0
+
+        # Attached state: full portrait inside interactive overlay with 1-click Detach & drag-out-to-float!
+        av_attached_wrap = Gtk.Overlay()
+        av_attached_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         if av_img.is_file():
             try:
                 pic = Gtk.Picture.new_for_filename(str(av_img))
                 pic.set_size_request(188, 128 if brand["is_branded"] else 136)
                 pic.set_can_shrink(True)
                 pic.set_content_fit(Gtk.ContentFit.CONTAIN)
-                av_card.append(pic)
+                av_attached_box.append(pic)
             except Exception:
                 pass
+        av_hint_lbl = Gtk.Label()
+        av_hint_lbl.set_markup("<span foreground='#7D8A9D' size='x-small'>● Attached · drag out or ↗ to float</span>")
+        av_attached_box.append(av_hint_lbl)
+        av_attached_wrap.set_child(av_attached_box)
+
+        av_detach_btn = Gtk.Button(label="↗ Detach")
+        av_detach_btn.add_css_class("mini-btn")
+        av_detach_btn.set_halign(Gtk.Align.END)
+        av_detach_btn.set_valign(Gtk.Align.START)
+        av_detach_btn.set_margin_top(2)
+        av_detach_btn.set_margin_end(2)
+        av_detach_btn.set_tooltip_text("Detach Aither from the left-hand side drawer to float freely on screen (two-finger zoom & drag)")
+        av_attached_wrap.add_overlay(av_detach_btn)
+
+        # Detached state: sleek compact bar (no duplicate big portrait while floating on desktop) with 1-click Attach!
+        av_detached_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        av_detached_lbl = Gtk.Label()
+        av_detached_lbl.set_xalign(0.0)
+        av_detached_lbl.set_hexpand(True)
+        av_detached_lbl.set_markup(f"<span foreground='{brand_accent}'>✦</span> <b>Aither</b> <span foreground='#7D8A9D' size='small'>Floating</span>")
+        av_attach_btn = Gtk.Button(label="↙ Attach")
+        av_attach_btn.add_css_class("primary-pill")
+        av_attach_btn.set_tooltip_text("Attach Aither back into the left-hand side drawer (or drag her onto this drawer)")
+        av_detached_row.append(av_detached_lbl)
+        av_detached_row.append(av_attach_btn)
+
+        def _sync_avatar_drawer_ui(docked: Optional[bool] = None) -> None:
+            is_docked = _read_avatar_drawer_docked() if docked is None else bool(docked)
+            st["avatar_drawer_docked"] = is_docked
+            av_attached_wrap.set_visible(is_docked)
+            av_detached_row.set_visible(not is_docked)
+
+        def _do_detach_avatar(drop_xy: Optional[Tuple[int, int]] = None) -> None:
+            _sync_avatar_drawer_ui(False)
+            arg = {"x": drop_xy[0], "y": drop_xy[1]} if drop_xy else None
+            _post_awdesk_cmd("avatar.drawer.detach", arg)
+
+        def _do_attach_avatar() -> None:
+            _sync_avatar_drawer_ui(True)
+            _post_awdesk_cmd("avatar.drawer.attach")
+
+        av_detach_btn.connect("clicked", lambda *_: _do_detach_avatar())
+        av_attach_btn.connect("clicked", lambda *_: _do_attach_avatar())
+
+        # Click-and-drag Aither directly out of the left-hand side drawer onto the desktop!
+        av_drag = Gtk.GestureDrag.new()
+        av_drag_fired = {"done": False}
+
+        def _av_drag_begin(_g, _x, _y):
+            av_drag_fired["done"] = False
+
+        def _av_drag_update(_g, off_x, off_y):
+            if av_drag_fired["done"] or not st.get("avatar_drawer_docked"):
+                return
+            if off_x > 52 or math.hypot(off_x, off_y) > 96:
+                av_drag_fired["done"] = True
+                cxy = _hypr_cursor_xy()
+                if cxy is None:
+                    cxy = (int(st.get("width", 248)) + 160, 320)
+                _do_detach_avatar(cxy)
+
+        av_drag.connect("drag-begin", _av_drag_begin)
+        av_drag.connect("drag-update", _av_drag_update)
+        av_attached_box.add_controller(av_drag)
+
+        av_slot_box.append(av_attached_wrap)
+        av_slot_box.append(av_detached_row)
+        _sync_avatar_drawer_ui(st["avatar_drawer_docked"])
+        av_card.append(av_slot_box)
 
         btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         btn_row.set_homogeneous(True)
@@ -5159,6 +5292,10 @@ def _run_left_rail() -> int:
                     st["pinned"] = True
                     st["expanded"] = True
                     _apply_geometry(persist=True)
+                elif cmd_val == "expand":
+                    st["expanded"] = True
+                    _sync_avatar_drawer_ui()
+                    _apply_geometry(persist=False)
                 elif cmd_val == "toggle":
                     st["mode"] = "overlay" if st["mode"] == "push" else "push"
                     st["pinned"] = True

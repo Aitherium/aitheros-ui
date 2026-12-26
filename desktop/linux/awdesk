@@ -263,7 +263,8 @@ PY
 
 _run_cmd() {
     cid="$1"
-    args_json="${2:-{}}"
+    args_json="${2-}"
+    [ -n "$args_json" ] || args_json='{}'
     _ensure_bridge || { echo "awdesk: bridge offline ($AWDESK_BRIDGE_URL)" >&2; return 1; }
     payload="$(python3 - "$cid" "$args_json" <<'PY'
 import json, sys
@@ -274,6 +275,7 @@ except Exception:
     args = {}
 body = {"id": cid}
 if args:
+    body["arg"] = args
     body["args"] = args
 print(json.dumps(body))
 PY
@@ -620,6 +622,17 @@ PY
                 ;;
             toggle) _run_cmd avatar.toggle ;;
             dock) _run_cmd avatar.dock ;;
+            attach) _run_cmd avatar.drawer.attach ;;
+            detach) _run_cmd avatar.drawer.detach ;;
+            drawer-toggle) _run_cmd avatar.drawer.toggle ;;
+            zoom)
+                zarg="${2:-1.15}"
+                if [ "$zarg" = "reset" ]; then
+                    _run_cmd avatar.zoom '{"reset":true}'
+                else
+                    _run_cmd avatar.zoom "{\"factor\":${zarg}}"
+                fi
+                ;;
             frame|frame-all) _run_cmd avatar.frame-all ;;
             stage) _run_cmd stage.open ;;
             gallery) _run_cmd gallery.open ;;
@@ -630,7 +643,7 @@ PY
             focus) _run_cmd stage.focus ;;
             reset) _run_cmd stage.reset ;;
             *)
-                echo "Usage: awdesk avatar [status|open|toggle|dock|mode <both|swarm|avatar|fairy|off>|animate <emotion>|swarm|gallery|stage|cast|frame|row|arc|pair|focus|reset|restore]" >&2
+                echo "Usage: awdesk avatar [status|open|toggle|dock|attach|detach|drawer-toggle|zoom <factor|reset>|mode <both|swarm|avatar|fairy|off>|animate <emotion>|swarm|gallery|stage|cast|frame|row|arc|pair|focus|reset|restore]" >&2
                 exit 2
                 ;;
         esac

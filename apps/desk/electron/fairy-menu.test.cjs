@@ -108,3 +108,11 @@ test("the orb's menu carries the body toggle: Show Aither, or Back to the fairy;
   const none = menu.orbItems({ nowMs: now }).items.map((i) => i.id);
   assert.ok(!none.includes("expand") && !none.includes("collapse"), "no body: no dead row");
 });
+
+test("the orb's menu carries Attach / Detach Left Drawer when drawerDocked boolean is wired", () => {
+  const now = 1_000_000;
+  const attach = menu.orbItems({ nowMs: now, drawerDocked: false }).items.find((i) => i.id === "drawer.toggle");
+  assert.ok(attach && attach.label === "Attach to Left Drawer");
+  const detach = menu.orbItems({ nowMs: now, drawerDocked: true }).items.find((i) => i.id === "drawer.toggle");
+  assert.ok(detach && detach.label === "Detach from Left Drawer");
+});

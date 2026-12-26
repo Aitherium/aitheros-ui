@@ -151,7 +151,7 @@ function fairyItems(card, { label = "", agent = "" } = {}) {
  */
 function orbItems({
   waiting = 0, mutedUntil = 0, quietUntil = 0, tenantVisible = false, fairyVisible = true, nowMs = Date.now(),
-  avatar = null, bodies = [], swarm = 0, display = [],
+  avatar = null, bodies = [], swarm = 0, display = [], drawerDocked = null,
 } = {}) {
   const n = Math.max(0, Number(waiting) || 0);
   const items = [];
@@ -171,6 +171,13 @@ function orbItems({
   // expand into (no row: never a dead item), else "fairy" | "expanded".
   if (avatar === "fairy") items.push({ id: "expand", label: "Show Aither", hint: "The fairy grows into Aither's full avatar" });
   if (avatar === "expanded") items.push({ id: "collapse", label: "Back to the fairy", hint: "Aither shrinks back into the fairy" });
+  if (typeof drawerDocked === "boolean") {
+    items.push({
+      id: "drawer.toggle",
+      label: drawerDocked ? "Detach from Left Drawer" : "Attach to Left Drawer",
+      hint: drawerDocked ? "Float Aither back onto the desktop" : "Dock Aither cleanly inside the left-hand side drawer",
+    });
+  }
   // Owner 2026-11-16: "can select male or female Aither and have it transform from fairy
   // to full avatar". Only with a body to grow into; the one in force carries the mark.
   if (avatar) {

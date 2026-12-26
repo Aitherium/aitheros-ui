@@ -1184,25 +1184,132 @@ def _dispatch_pinch_zoom_shortcut(addr: str, direction: int) -> None:
     hypr_dispatch("sendshortcut", f"CTRL, {key}, address:{addr}")
 
 
+_AVATAR_OVERLAY_CLASSES: frozenset[str] = frozenset({"desk", "aitheros"})
+_AVATAR_OVERLAY_TITLES: frozenset[str] = frozenset({"aither", "aitheros"})
+AVATAR_ZOOM_MIN_W: int = 160
+AVATAR_ZOOM_MIN_H: int = 240
+AVATAR_ZOOM_ASPECT: float = 600.0 / 950.0
+
+
+def _is_avatar_overlay_client(c: dict[str, Any] | None) -> bool:
+    """Return True when Hyprland client *c* is the floating 3D Aither avatar overlay."""
+    if not isinstance(c, dict) or not c.get("mapped", True) or c.get("hidden"):
+        return False
+    cls = str(c.get("class") or "").strip().lower()
+    icls = str(c.get("initialClass") or "").strip().lower()
+    title = str(c.get("title") or "").strip().lower()
+    ititle = str(c.get("initialTitle") or "").strip().lower()
+    return (cls in _AVATAR_OVERLAY_CLASSES or icls in _AVATAR_OVERLAY_CLASSES) and (
+        title in _AVATAR_OVERLAY_TITLES or ititle in _AVATAR_OVERLAY_TITLES
+    )
+
+
+def _find_avatar_window_under_cursor(
+    clients: list[Any] | None = None,
+    cursor: tuple[int, int] | None = None,
+    *,
+    pad: int = 24,
+) -> dict[str, Any] | None:
+    """Return the floating 3D Aither avatar window if the cursor is over (or within *pad* px of) it."""
+    cx, cy = cursor if cursor is not None else _cursor_pos()
+    if cx <= 0 and cy <= 0:
+        return None
+    cl = clients if clients is not None else (_hypr_json(["clients"]) or [])
+    for c in cl:
+        if not _is_avatar_overlay_client(c):
+            continue
+        at = c.get("at") or [0, 0]
+        sz = c.get("size") or [0, 0]
+        if len(at) < 2 or len(sz) < 2:
+            continue
+        wx, wy = int(at[0] or 0), int(at[1] or 0)
+        ww, wh = int(sz[0] or 0), int(sz[1] or 0)
+        if ww <= 0 or wh <= 0:
+            continue
+        if (wx - pad) <= cx <= (wx + ww + pad) and (wy - pad) <= cy <= (wy + wh + pad):
+            return c
+    return None
+
+
+def compute_avatar_pinch_bounds(
+    start_x: int,
+    start_y: int,
+    start_w: int,
+    start_h: int,
+    scale: float,
+    work_area: tuple[int, int, int, int],
+) -> tuple[int, int, int, int]:
+    """Compute aspect-locked, center-anchored (x, y, w, h) for a 2F pinch over Aither."""
+    ax, ay, aw, ah = work_area
+    max_h = max(AVATAR_ZOOM_MIN_H, min(950, int(round(ah * 0.80))))
+    max_w = max(AVATAR_ZOOM_MIN_W, min(600, int(round(aw * 0.75))))
+    s = max(0.2, min(4.0, float(scale)))
+    nh = max(AVATAR_ZOOM_MIN_H, min(max_h, int(round(start_h * s))))
+    nw = int(round(nh * AVATAR_ZOOM_ASPECT))
+    if nw > max_w:
+        nw = max_w
+        nh = max(AVATAR_ZOOM_MIN_H, min(max_h, int(round(nw / AVATAR_ZOOM_ASPECT))))
+    elif nw < AVATAR_ZOOM_MIN_W:
+        nw = AVATAR_ZOOM_MIN_W
+        nh = max(AVATAR_ZOOM_MIN_H, min(max_h, int(round(nw / AVATAR_ZOOM_ASPECT))))
+    cx = start_x + start_w / 2.0
+    cy = start_y + start_h / 2.0
+    nx = int(round(cx - nw / 2.0))
+    ny = int(round(cy - nh / 2.0))
+    nx = max(ax, min(max(ax, ax + aw - nw), nx))
+    ny = max(ay, min(max(ay, ay + ah - nh), ny))
+    return nx, ny, nw, nh
+
+
+def _sync_avatar_bounds_async(x: int, y: int, w: int, h: int) -> None:
+    """Persist live Hyprland avatar zoom bounds back to awdesk (:47931) without blocking gestures."""
+    def _post() -> None:
+        try:
+            body = json.dumps({
+                "id": "avatar.bounds.sync",
+                "arg": {"x": int(x), "y": int(y), "width": int(w), "height": int(h)},
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                "http://127.0.0.1:47931/commands/run",
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=0.6):
+                pass
+        except Exception:
+            pass
+
+    threading.Thread(target=_post, daemon=True).start()
+
+
 class Pinch2FZoomer:
-    """Smooth live 2-finger pinch -> Ctrl+= / Ctrl+- zoom bridge for keyboard-zoom-only apps."""
+    """Smooth live 2-finger pinch zoom: 60Hz direct Hyprland zoom for Aither avatar,
+    or Ctrl+= / Ctrl+- zoom bridge for keyboard-zoom-only apps."""
 
     def __init__(
         self,
         *,
         dispatch_fn: Any = None,
         resolve_fn: Any = None,
+        avatar_resolve_fn: Any = None,
+        avatar_apply_fn: Any = None,
+        avatar_sync_fn: Any = None,
         cfg_fn: Any = None,
         osd_fn: Any = None,
     ) -> None:
         self._dispatch_fn = dispatch_fn
         self._resolve_fn = resolve_fn
+        self._avatar_resolve_fn = avatar_resolve_fn
+        self._avatar_apply_fn = avatar_apply_fn
+        self._avatar_sync_fn = avatar_sync_fn
         self._cfg_fn = cfg_fn
         self._osd_fn = osd_fn
         self.reset()
 
     def reset(self) -> None:
         self.active: bool = False
+        self.avatar_mode: bool = False
         self.addr: str = ""
         self.cls: str = ""
         self.title: str = ""
@@ -1212,11 +1319,50 @@ class Pinch2FZoomer:
         self.last_step_ts: float = 0.0
         self.last_osd_ts: float = 0.0
         self.steps_fired: int = 0
+        self.av_start_x: int = 0
+        self.av_start_y: int = 0
+        self.av_start_w: int = 320
+        self.av_start_h: int = 480
+        self.av_last_bounds: tuple[int, int, int, int] | None = None
+        self.av_work_area: tuple[int, int, int, int] = (0, 32, 1920, 1112)
 
     def begin(self, target: dict[str, Any] | None = None) -> bool:
         self.reset()
         _CLOSE_CONFIRM_GATE.disarm("other-gesture")
         cfg = self._cfg_fn() if self._cfg_fn is not None else load_config()
+
+        # Priority 1: 2-finger pinch directly over the floating 3D Aither avatar (even unfocused!).
+        av_win = None
+        if target is not None:
+            if _is_avatar_overlay_client(target):
+                av_win = target
+        else:
+            av_resolver = self._avatar_resolve_fn or _find_avatar_window_under_cursor
+            av_win = av_resolver()
+        if isinstance(av_win, dict) and str(av_win.get("address") or "").strip():
+            at = av_win.get("at") or [0, 0]
+            sz = av_win.get("size") or [320, 480]
+            self.active = True
+            self.avatar_mode = True
+            self.addr = str(av_win.get("address") or "")
+            self.cls = str(av_win.get("class") or "")
+            self.title = str(av_win.get("title") or "")
+            self.av_start_x = int(at[0] or 0)
+            self.av_start_y = int(at[1] or 0)
+            self.av_start_w = max(AVATAR_ZOOM_MIN_W, int(sz[0] or 320))
+            self.av_start_h = max(AVATAR_ZOOM_MIN_H, int(sz[1] or 480))
+            self.av_last_bounds = (self.av_start_x, self.av_start_y, self.av_start_w, self.av_start_h)
+            try:
+                mons = _hypr_json(["monitors"]) or []
+                mon_id = av_win.get("monitor")
+                mon = next((m for m in mons if isinstance(m, dict) and m.get("id") == mon_id), mons[0] if mons else None)
+                mx, my, mw, mh, res = _monitor_logical_rect(mon)
+                rl, rt, rr, rb = (res + [0, 0, 0, 0])[:4]
+                self.av_work_area = (mx + rl, my + rt, max(320, mw - rl - rr), max(240, mh - rt - rb))
+            except Exception:
+                self.av_work_area = (0, 32, 1920, 1112)
+            return True
+
         win = target
         if win is None:
             resolver = self._resolve_fn or (lambda: _resolve_active_user_window(prefer_cursor=True))
@@ -1238,9 +1384,34 @@ class Pinch2FZoomer:
         if not self.active or not self.addr:
             return 0
         s = float(scale)
-        if s <= 0.05 or self.anchor_scale <= 0.05:
+        if s <= 0.05:
             return 0
         ts = time.monotonic() if now is None else float(now)
+
+        if self.avatar_mode:
+            if self.last_step_ts > 0.0 and (ts - self.last_step_ts) < 0.016:
+                return 0
+            nx, ny, nw, nh = compute_avatar_pinch_bounds(
+                self.av_start_x, self.av_start_y, self.av_start_w, self.av_start_h, s, self.av_work_area,
+            )
+            prev = self.av_last_bounds
+            if prev == (nx, ny, nw, nh):
+                return 0
+            direction = 1 if (prev is None or nh >= prev[3]) else -1
+            self.av_last_bounds = (nx, ny, nw, nh)
+            self.last_step_ts = ts
+            self.steps_fired += 1
+            if self._avatar_apply_fn is not None:
+                self._avatar_apply_fn(self.addr, nx, ny, nw, nh)
+            else:
+                _hypr_batch([
+                    f"dispatch resizewindowpixel exact {nw} {nh},address:{self.addr}",
+                    f"dispatch movewindowpixel exact {nx} {ny},address:{self.addr}",
+                ])
+            return direction
+
+        if self.anchor_scale <= 0.05:
+            return 0
         if self.last_step_ts > 0.0 and (ts - self.last_step_ts) < self.min_interval_s:
             return 0
 
@@ -1266,7 +1437,15 @@ class Pinch2FZoomer:
 
     def end(self, *, cancelled: bool = False) -> int:
         steps = self.steps_fired
-        if self.active and steps > 0:
+        if self.active and self.avatar_mode and steps > 0 and self.av_last_bounds is not None:
+            nx, ny, nw, nh = self.av_last_bounds
+            sync_fn = self._avatar_sync_fn or _sync_avatar_bounds_async
+            sync_fn(nx, ny, nw, nh)
+            print(
+                f"[gesture] pinch_2f_zoom avatar end addr={self.addr} bounds=({nx},{ny},{nw}x{nh}) steps={steps}",
+                flush=True,
+            )
+        elif self.active and steps > 0:
             print(
                 f"[gesture] pinch_2f_zoom end addr={self.addr} cls={self.cls!r} steps={steps} cancelled={cancelled}",
                 flush=True,

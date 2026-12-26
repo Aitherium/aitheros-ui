@@ -4,7 +4,17 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const { defaultSize, effectiveSize, applyWindowDrag } = require("./window-size.cjs");
+const {
+  defaultSize,
+  effectiveSize,
+  applyWindowDrag,
+  zoomFactorFromWheel,
+  applyAvatarZoom,
+  isInLeftDrawerDropZone,
+  isCursorOverAvatarWindow,
+  ZOOM_MIN_W,
+  ZOOM_MIN_H,
+} = require("./window-size.cjs");
 
 test("the default window is a share of the work area, never the old fixed 600x950 on a big screen", () => {
   const big = defaultSize({ height: 1350 }); // a 4K panel at 160 %
@@ -87,4 +97,46 @@ test("middle-drag regression guard: OrbitControls disables MIDDLE dolly, preload
   assert.match(preload, /MIDDLE_WHEEL_COOLDOWN_MS/);
   const main = fs.readFileSync(path.join(__dirname, "main.cjs"), "utf8");
   assert.match(main, /ipcMain\.on\("desk:drag-move"[\s\S]*?screen\.getCursorScreenPoint\(\)[\s\S]*?applyWindowDrag[\s\S]*?setBounds\(next,\s*false\)/);
+});
+
+test("2-finger scroll & pinch zoom scales Aither proportionally, centered, within [ZOOM_MIN, 80% workArea]", () => {
+  assert.ok(zoomFactorFromWheel(-120) > 1, "scroll/pinch out grows avatar");
+  assert.ok(zoomFactorFromWheel(120) < 1, "scroll/pinch in shrinks avatar");
+  assert.ok(zoomFactorFromWheel(-40, { pinch: true }) > zoomFactorFromWheel(-40, { pinch: false }), "pinch is responsive");
+
+  const area = { x: 0, y: 32, width: 1920, height: 1112 };
+  const start = { x: 1300, y: 400, width: 320, height: 506 };
+  const grown = applyAvatarZoom(start, 1.25, area);
+  assert.ok(grown.width > start.width && grown.height > start.height);
+  const startCx = start.x + start.width / 2;
+  const grownCx = grown.x + grown.width / 2;
+  assert.ok(Math.abs(startCx - grownCx) <= 2, "horizontal center stays anchored");
+
+  const shrunk = applyAvatarZoom(start, 0.1, area);
+  assert.equal(shrunk.width, ZOOM_MIN_W);
+  assert.ok(shrunk.height >= ZOOM_MIN_H && shrunk.height <= 260, "keeps portrait aspect at min floor");
+
+  const maxed = applyAvatarZoom(start, 10, area);
+  assert.ok(maxed.height <= Math.round(area.height * 0.80) + 1);
+  assert.ok(maxed.x >= area.x && maxed.y >= area.y);
+});
+
+test("left-drawer drop zone triggers when cursor enters expanded left rail or left screen edge", () => {
+  const area = { x: 0, y: 32, width: 1920, height: 1112 };
+  const rail = { x: 0, y: 32, width: 236, height: 1112, expanded: true };
+  assert.equal(isInLeftDrawerDropZone({ x: 120, y: 300 }, rail, area), true);
+  assert.equal(isInLeftDrawerDropZone({ x: 250, y: 300 }, rail, area), true, "within pad of expanded rail");
+  assert.equal(isInLeftDrawerDropZone({ x: 600, y: 300 }, rail, area), false);
+  assert.equal(isInLeftDrawerDropZone({ x: 20, y: 300 }, null, area), true, "left screen edge fallback");
+  assert.equal(isInLeftDrawerDropZone({ x: 400, y: 300 }, null, area), false);
+});
+
+test("cursor-over-avatar hit-testing uses body boxes when reported and falls back cleanly to center column", () => {
+  const win = { x: 1000, y: 400, width: 320, height: 506 };
+  const boxes = [{ x: 80, y: 40, w: 160, h: 420 }];
+  assert.equal(isCursorOverAvatarWindow({ x: 1160, y: 600 }, win, boxes), true);
+  assert.equal(isCursorOverAvatarWindow({ x: 1005, y: 405 }, win, boxes), false, "transparent corner passes through");
+  assert.equal(isCursorOverAvatarWindow({ x: 500, y: 500 }, win, boxes), false, "outside window");
+  assert.equal(isCursorOverAvatarWindow({ x: 1160, y: 600 }, win, []), true, "center column interactive before first frame");
+  assert.equal(isCursorOverAvatarWindow({ x: 1005, y: 405 }, win, []), false, "outer corner passes through before first frame");
 });

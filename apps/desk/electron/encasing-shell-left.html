@@ -180,7 +180,7 @@
       <button class="icon-btn" id="settingsBtn" title="Settings (Click: Workspace Settings · Right-click: awsettings)" data-cmd="settings.open">⚙</button>
       <button class="icon-btn" title="Minimize Rail to edge handle" data-cmd="shell.minimize-left">—</button>
     </div>
-    <div class="av-img-wrap" id="avWrap" data-cmd="avatar.toggle" style="cursor:pointer;" title="Click to toggle full 3D Desktop Avatar"><div class="av-fallback">✦</div></div>
+    <div class="av-img-wrap" id="avWrap" data-cmd="avatar.toggle" style="cursor:pointer;" title="Click to toggle full 3D Desktop Avatar"><div class="av-fallback">✦</div><button class="icon-btn" id="avDrawerBtn" data-cmd="avatar.drawer.toggle" style="position:absolute;top:5px;right:5px;z-index:4;font-size:10px;padding:2px 6px;" title="Attach / detach Aither from the left-hand side drawer">↗ Detach</button></div>
     <div class="btn-row">
       <button class="pill-dim" id="awcopilotBtn" data-cmd="shell.sidecar" title="Left-click: Toggle awcopilot sidecar · Right-click: Open Harness cockpit">✦ awcopilot</button>
       <button class="pill-cyan" id="avatarModeBtn" data-cmd="display.mode.both" title="Left-click: 3D Avatar + Singular Fairy · Right-click: cycle 3D / Fairy / Both">✦ 3D+Fairy</button>
@@ -228,8 +228,30 @@
 (() => {
   const api = window.aitherShell || {};
   document.querySelectorAll("[data-cmd]").forEach((el) => {
-    el.addEventListener("click", () => api.run?.(el.getAttribute("data-cmd")));
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      api.run?.(el.getAttribute("data-cmd"));
+    });
   });
+  (() => {
+    const avWrap = document.getElementById("avWrap");
+    if (!avWrap) return;
+    let dragStart = null;
+    avWrap.addEventListener("mousedown", (e) => {
+      if (e.button !== 0 || (e.target && e.target.closest && e.target.closest("#avDrawerBtn"))) return;
+      dragStart = { x: e.screenX, y: e.screenY, fired: false };
+    });
+    window.addEventListener("mousemove", (e) => {
+      if (!dragStart || dragStart.fired) return;
+      const dx = e.screenX - dragStart.x;
+      const dy = e.screenY - dragStart.y;
+      if (dx > 52 || Math.hypot(dx, dy) > 84) {
+        dragStart.fired = true;
+        api.run?.("avatar.drawer.detach", { x: e.screenX, y: e.screenY });
+      }
+    });
+    window.addEventListener("mouseup", () => { dragStart = null; });
+  })();
   document.getElementById("aitherTitleBtn")?.addEventListener("contextmenu", (e) => {
     e.preventDefault();
     api.run?.("radial.open");
