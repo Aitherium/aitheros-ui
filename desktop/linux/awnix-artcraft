@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""awnix-artcraft — First-class AitherOS launcher for native ArtCraft Studio.
+
+Ensures the sovereign local AI bridge (`aither-artcraft-bridge.service` on :12345),
+ensures `~/Artcraft/settings/env_configs.json` targets `localhost:12345`, removes
+corrupt oversized Wayland window state, and launches the native ArtCraft desktop
+binary (falling back to the live bridge studio UI via `awnix-open-app` on nodes
+where the native binary is not installed).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+BRIDGE_PORT = int(os.environ.get("AITHER_ARTCRAFT_PORT", "12345"))
+BRIDGE_URL = f"http://127.0.0.1:{BRIDGE_PORT}"
+BRIDGE_UNIT = "aither-artcraft-bridge.service"
+
+
+def _bridge_health(timeout: float = 1.5) -> Optional[Dict[str, Any]]:
+    try:
+        req = urllib.request.Request(f"{BRIDGE_URL}/health", headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status == 200:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                if isinstance(data, dict) and data.get("ok"):
+                    return data
+    except (OSError, urllib.error.URLError, ValueError):
+        return None
+    return None
+
+
+def ensure_env_config(home: Optional[Path] = None, port: int = BRIDGE_PORT) -> Path:
+    h = home or Path.home()
+    settings_dir = h / "Artcraft" / "settings"
+    settings_dir.mkdir(parents=True, exist_ok=True)
+    cfg = settings_dir / "env_configs.json"
+    desired = {
+        "version": "1",
+        "storyteller_host": "localhost",
+        "storyteller_port": int(port),
+    }
+    try:
+        current = json.loads(cfg.read_text(encoding="utf-8")) if cfg.is_file() else None
+    except Exception:
+        current = None
+    if current != desired:
+        cfg.write_text(json.dumps(desired, indent=2) + "\n", encoding="utf-8")
+    return cfg
+
+
+def sanitize_wayland_window_state(home: Optional[Path] = None) -> List[str]:
+    """Remove stale oversized Wayland geometry snapshots that push ArtCraft off-screen."""
+    h = home or Path.home()
+    state_dir = h / "Artcraft" / "state"
+    removed: List[str] = []
+    if not state_dir.is_dir():
+        return removed
+    size_file = state_dir / "window_size.json"
+    if size_file.is_file():
+        try:
+            data = json.loads(size_file.read_text(encoding="utf-8"))
+            w = float(data.get("width", 0) if isinstance(data, dict) else 0)
+            ht = float(data.get("height", 0) if isinstance(data, dict) else 0)
+            if w > 2200 or ht > 1400 or w < 300 or ht < 300:
+                size_file.unlink(missing_ok=True)
+                removed.append(size_file.name)
+                pos_file = state_dir / "window_position.json"
+                if pos_file.is_file():
+                    pos_file.unlink(missing_ok=True)
+                    removed.append(pos_file.name)
+        except Exception:
+            size_file.unlink(missing_ok=True)
+            removed.append(size_file.name)
+    return removed
+
+
+def find_native_artcraft_binary(home: Optional[Path] = None) -> Optional[Path]:
+    h = home or Path.home()
+    candidates = [
+        h / ".local" / "bin" / "artcraft",
+        h / ".local" / "opt" / "artcraft-app" / "squashfs-root" / "usr" / "bin" / "artcraft",
+        Path("/usr/local/bin/artcraft"),
+        Path("/usr/bin/artcraft"),
+    ]
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    found = shutil.which("artcraft")
+    return Path(found) if found else None
+
+
+def ensure_bridge_running() -> bool:
+    if _bridge_health(timeout=1.0):
+        return True
+    try:
+        subprocess.run(
+            ["systemctl", "--user", "start", BRIDGE_UNIT],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+    except Exception:
+        pass
+    for _ in range(10):
+        if _bridge_health(timeout=0.8):
+            return True
+        time.sleep(0.3)
+    return False
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Launch AitherOS ArtCraft Studio (local AI)")
+    parser.add_argument("--check-runtime", action="store_true", help="Print runtime & bridge diagnostics as JSON and exit")
+    parser.add_argument("--status", action="store_true", help="Alias for --check-runtime")
+    parser.add_argument("--web", action="store_true", help="Open web Studio UI instead of native binary")
+    args, extra = parser.parse_known_args(argv)
+
+    home = Path.home()
+    native_bin = find_native_artcraft_binary(home)
+
+    if args.check_runtime or args.status:
+        health = _bridge_health(timeout=1.5)
+        payload = {
+            "ok": bool(native_bin or health),
+            "native_binary": str(native_bin) if native_bin else None,
+            "bridge_url": BRIDGE_URL,
+            "bridge_online": bool(health),
+            "bridge_version": (health or {}).get("version"),
+        }
+        print(json.dumps(payload, indent=2))
+        return 0 if payload["ok"] else 1
+
+    ensure_env_config(home)
+    sanitize_wayland_window_state(home)
+    ensure_bridge_running()
+
+    if native_bin and not args.web:
+        os.execv(str(native_bin), [str(native_bin), *extra])
+
+    open_app = home / ".local" / "bin" / "awnix-open-app"
+    target_url = f"{BRIDGE_URL}/studio"
+    if open_app.is_file() and os.access(open_app, os.X_OK):
+        os.execv(str(open_app), [str(open_app), target_url, "artcraft"])
+
+    browser = shutil.which("chromium-browser") or shutil.which("chromium") or shutil.which("xdg-open")
+    if browser:
+        if "chromium" in Path(browser).name:
+            os.execv(browser, [browser, "--ozone-platform=wayland", f"--app={target_url}"])
+        os.execv(browser, [browser, target_url])
+
+    print("ArtCraft binary not found and no fallback browser available.", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
