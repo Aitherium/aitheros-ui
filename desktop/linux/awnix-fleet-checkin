@@ -41,6 +41,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import urllib.error
+import urllib.parse
 import urllib.request
 import zlib
 
@@ -5547,7 +5548,7 @@ def run_checkin(
                 if rc_ht_en == 0:
                     reloaded_units.append("awsh-harness-tailnet.service(started)")
 
-        if wake_changed and trigger != "wake":
+        if wake_changed and trigger not in ("wake", "wake_clock_jump", "network_reconnect"):
             rc_wa, out_wa, _ = run_cmd(["systemctl", "--user", "is-active", "awnix-fleet-checkin-wake.service"], timeout=10, env=s_env)
             if rc_wa == 0 and out_wa.strip() == "active":
                 run_cmd(["systemctl", "--user", "restart", "awnix-fleet-checkin-wake.service"], timeout=10, env=s_env)
@@ -5865,34 +5866,165 @@ def run_checkin(
     return 0, receipt
 
 
+DBUS_SYSTEM_BUS_SOCKET = Path("/run/dbus/system_bus_socket")
+
+
+def _probe_network_reachability(repo_url: str, timeout_s: float = 1.5) -> bool:
+    """Return True if repo host (or configured proxy) is DNS-resolvable and TCP-reachable."""
+    url = str(repo_url or "").strip()
+    if not url:
+        return True
+    proxy_url = (
+        os.environ.get("HTTPS_PROXY")
+        or os.environ.get("https_proxy")
+        or os.environ.get("ALL_PROXY")
+        or os.environ.get("all_proxy")
+        or ""
+    ).strip()
+    target_url = proxy_url or url
+    parsed = urllib.parse.urlparse(target_url)
+    host = parsed.hostname
+    if not host:
+        if "@" in target_url and ":" in target_url and not target_url.startswith("/"):
+            host = target_url.split("@", 1)[1].split(":", 1)[0].strip()
+            port = 22
+        else:
+            return True
+    else:
+        scheme = (parsed.scheme or "https").lower()
+        default_port = (
+            22 if scheme in ("ssh", "git+ssh")
+            else (80 if scheme == "http" else (9418 if scheme == "git" else 443))
+        )
+        port = parsed.port or default_port
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout_s):
+            return True
+    except OSError:
+        return False
+
+
 def watch_wake_loop(
     *,
     min_debounce_s: float = 30.0,
     settle_delay_s: float = 4.0,
     poll_interval_s: float = 15.0,
     sleep_jump_threshold_s: float = 20.0,
-    on_trigger: Optional[Callable[[str], None]] = None,
+    network_wait_timeout_s: float = 15.0,
+    network_poll_interval_s: float = 1.0,
+    home: Optional[Path] = None,
+    network_probe_fn: Optional[Callable[[], bool]] = None,
+    on_trigger: Optional[Callable[[str], Any]] = None,
     stop_event: Optional[threading.Event] = None,
 ) -> int:
     """Watch for resume-from-sleep (logind PrepareForSleep / clock jump) & NetworkManager reconnect."""
     stop = stop_event or threading.Event()
-    last_trigger_mono = [0.0]
+    last_trigger_mono: List[Optional[float]] = [None]
+    last_run_ok: List[Optional[bool]] = [None]
+    in_flight = [False]
+    pending_recovery: List[Optional[str]] = [None]
     trigger_lock = threading.Lock()
+
+    def _is_last_receipt_offline() -> bool:
+        if on_trigger is None:
+            rec = _read_json_dict(receipt_path(home))
+            if rec:
+                return rec.get("ok") is False or rec.get("status") == "offline"
+            return last_run_ok[0] is False
+        if last_run_ok[0] is not None:
+            return last_run_ok[0] is False
+        if home is not None:
+            rec = _read_json_dict(receipt_path(home))
+            if rec:
+                return rec.get("ok") is False or rec.get("status") == "offline"
+        return False
+
+    def _wait_for_network(reason: str) -> None:
+        if reason not in ("wake", "wake_clock_jump", "network_reconnect"):
+            return
+        if network_wait_timeout_s <= 0:
+            return
+        if network_probe_fn is None and on_trigger is not None:
+            return
+        probe = network_probe_fn
+        if probe is None:
+            cfg = load_config(home)
+            repo_url = str(cfg.get("repo_url") or DEFAULT_REPO_URL)
+
+            def _default_probe() -> bool:
+                return _probe_network_reachability(repo_url)
+
+            probe = _default_probe
+        deadline = time.monotonic() + network_wait_timeout_s
+        while not stop.is_set():
+            try:
+                if probe():
+                    return
+            except Exception:
+                pass
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            stop.wait(min(max(0.05, network_poll_interval_s), remaining))
 
     def _fire(reason: str) -> None:
         now_m = time.monotonic()
         with trigger_lock:
-            if (now_m - last_trigger_mono[0]) < min_debounce_s:
+            if in_flight[0]:
+                if reason in ("network_reconnect", "wake_clock_jump", "wake"):
+                    if pending_recovery[0] != "network_reconnect":
+                        pending_recovery[0] = reason
                 return
+            within_debounce = (
+                last_trigger_mono[0] is not None
+                and (now_m - last_trigger_mono[0]) < min_debounce_s
+            )
+            if within_debounce:
+                if not (reason in ("network_reconnect", "wake_clock_jump", "wake") and _is_last_receipt_offline()):
+                    return
             last_trigger_mono[0] = now_m
-        if settle_delay_s > 0:
-            stop.wait(settle_delay_s)
-        if stop.is_set():
-            return
-        if on_trigger is not None:
-            on_trigger(reason)
-        else:
-            run_checkin(trigger=reason)
+            in_flight[0] = True
+
+        cur_reason: Optional[str] = reason
+        try:
+            while cur_reason is not None and not stop.is_set():
+                if settle_delay_s > 0:
+                    stop.wait(settle_delay_s)
+                if stop.is_set():
+                    break
+                _wait_for_network(cur_reason)
+                if stop.is_set():
+                    break
+
+                run_ok: Optional[bool] = None
+                if on_trigger is not None:
+                    res = on_trigger(cur_reason)
+                    if isinstance(res, tuple) and len(res) == 2 and isinstance(res[1], dict):
+                        rc_val, rec_val = res
+                        run_ok = bool(rec_val.get("ok")) and rec_val.get("status") != "offline" and rc_val != EXIT_OFFLINE
+                    elif isinstance(res, dict):
+                        run_ok = bool(res.get("ok")) and res.get("status") != "offline"
+                    elif home is not None:
+                        disk_rec = _read_json_dict(receipt_path(home))
+                        if disk_rec:
+                            run_ok = bool(disk_rec.get("ok")) and disk_rec.get("status") != "offline"
+                else:
+                    rc_val, rec_val = run_checkin(trigger=cur_reason, home=home)
+                    run_ok = bool(rec_val.get("ok")) and rec_val.get("status") != "offline" and rc_val != EXIT_OFFLINE
+
+                with trigger_lock:
+                    last_trigger_mono[0] = time.monotonic()
+                    if run_ok is not None:
+                        last_run_ok[0] = run_ok
+                    pend = pending_recovery[0]
+                    pending_recovery[0] = None
+                    if pend is not None and _is_last_receipt_offline() and not stop.is_set():
+                        cur_reason = pend
+                    else:
+                        cur_reason = None
+        finally:
+            with trigger_lock:
+                in_flight[0] = False
 
     def _handle_sig(_signum: int, _frame: Any) -> None:
         stop.set()
@@ -5930,7 +6062,7 @@ def watch_wake_loop(
         except OSError:
             return
 
-    if shutil.which("dbus-monitor") and Path("/run/dbus/system_bus_socket").exists():
+    if shutil.which("dbus-monitor") and DBUS_SYSTEM_BUS_SOCKET.exists():
         t1 = threading.Thread(
             target=_dbus_watcher,
             args=(

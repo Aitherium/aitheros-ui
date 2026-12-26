@@ -1611,6 +1611,197 @@ def test_voice_remote_bootc_dropin_conditional_deploy_and_restart(tmp_path: Path
     assert ["systemctl", "restart", "awnix-voice-remote-pc.service"] in sys_calls
 
 
+def test_watch_wake_loop_offline_receipt_does_not_debounce_network_reconnect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Regression test: if wake_clock_jump ends offline/ok=False, network_reconnect <30s later must NOT be debounced."""
+    import io
+    import threading
+    import time
+
+    mod = _load_checkin_module("fc_watch_wake_debounce")
+
+    fake_sock = tmp_path / "dbus_sys_sock"
+    fake_sock.write_text("", encoding="utf-8")
+    monkeypatch.setattr(mod, "DBUS_SYSTEM_BUS_SOCKET", fake_sock)
+    _orig_which = mod.shutil.which
+    monkeypatch.setattr(mod.shutil, "which", lambda cmd: "/usr/bin/dbus-monitor" if cmd == "dbus-monitor" else _orig_which(cmd))
+
+    # Jump wall clock +35s to trigger wake_clock_jump while real monotonic elapsed stays < 30s.
+    orig_time = time.time
+    wall_jumped = [False]
+    monkeypatch.setattr(mod.time, "time", lambda: orig_time() + (35.0 if wall_jumped[0] else 0.0))
+
+    class _FakeProc:
+        def __init__(self, lines: List[str]) -> None:
+            self.stdout = io.StringIO("".join(lines))
+
+        def terminate(self) -> None:
+            return None
+
+    nm_ready = threading.Event()
+    wake_done = threading.Event()
+    reconnect_done = threading.Event()
+    suppressed_probe_seen = threading.Event()
+
+    class _BlockingDbusStream:
+        def __init__(self) -> None:
+            self._idx = 0
+
+        def __iter__(self):
+            return self
+
+        def __next__(self) -> str:
+            if self._idx == 0:
+                if not nm_ready.wait(timeout=5.0):
+                    raise StopIteration
+                self._idx += 1
+                return "signal sender=:1.9 -> dest=(null destination) interface=org.freedesktop.NetworkManager; member=StateChanged\n"
+            if self._idx == 1:
+                self._idx += 1
+                return "   uint32 70\n"
+            if self._idx == 2:
+                # Wait until first network_reconnect succeeds (ok=True), then emit a second within <30s
+                if not reconnect_done.wait(timeout=5.0):
+                    raise StopIteration
+                self._idx += 1
+                return "signal sender=:1.9 -> dest=(null destination) interface=org.freedesktop.NetworkManager; member=StateChanged\n"
+            if self._idx == 3:
+                self._idx += 1
+                suppressed_probe_seen.set()
+                return "   uint32 70\n"
+            raise StopIteration
+
+    class _FakeNmProc:
+        def __init__(self) -> None:
+            self.stdout = _BlockingDbusStream()
+
+        def terminate(self) -> None:
+            nm_ready.set()
+            reconnect_done.set()
+
+    def fake_popen(argv, **_kwargs):
+        rule = argv[2] if len(argv) > 2 else ""
+        if "NetworkManager" in rule:
+            return _FakeNmProc()
+        return _FakeProc([])
+
+    monkeypatch.setattr(mod.subprocess, "Popen", fake_popen)
+
+    triggers: List[str] = []
+    rc_path = mod.receipt_path(tmp_path)
+
+    def fake_run_checkin(*, trigger: str = "timer", home: Path | None = None, **_kw):
+        triggers.append(trigger)
+        if trigger == "wake_clock_jump":
+            rec = {"ok": False, "status": "offline", "trigger": trigger, "error": "Could not resolve host: github.com"}
+            mod._atomic_write_json(rc_path, rec)
+            wake_done.set()
+            return mod.EXIT_OFFLINE, rec
+        rec = {"ok": True, "status": "up_to_date", "trigger": trigger}
+        mod._atomic_write_json(rc_path, rec)
+        reconnect_done.set()
+        return 0, rec
+
+    monkeypatch.setattr(mod, "run_checkin", fake_run_checkin)
+
+    stop = threading.Event()
+    loop_err: List[BaseException] = []
+
+    def _run_loop() -> None:
+        try:
+            mod.watch_wake_loop(
+                min_debounce_s=30.0,
+                settle_delay_s=0.0,
+                poll_interval_s=0.02,
+                sleep_jump_threshold_s=20.0,
+                network_wait_timeout_s=0.0,
+                home=tmp_path,
+                stop_event=stop,
+            )
+        except BaseException as exc:
+            loop_err.append(exc)
+
+    th = threading.Thread(target=_run_loop, daemon=True)
+    th.start()
+    try:
+        time.sleep(0.05)
+        wall_jumped[0] = True
+        assert wake_done.wait(timeout=5.0), "wake_clock_jump was not triggered"
+        assert triggers == ["wake_clock_jump"]
+
+        # Emit network_reconnect immediately (< 30s min_debounce_s!)
+        nm_ready.set()
+        assert reconnect_done.wait(timeout=5.0), "network_reconnect was wrongly suppressed by 30s debounce after offline receipt"
+        assert triggers == ["wake_clock_jump", "network_reconnect"]
+
+        # Second network_reconnect within <30s after an ok=True receipt MUST be debounced
+        assert suppressed_probe_seen.wait(timeout=5.0)
+        time.sleep(0.1)
+        assert triggers == ["wake_clock_jump", "network_reconnect"]
+    finally:
+        stop.set()
+        nm_ready.set()
+        reconnect_done.set()
+        th.join(timeout=3.0)
+    assert not loop_err
+
+
+def test_watch_wake_loop_waits_bounded_for_dns_before_checkin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """watch_wake_loop polls network reachability up to network_wait_timeout_s before calling run_checkin."""
+    import threading
+    import time
+
+    mod = _load_checkin_module("fc_watch_wake_dns_poll")
+    _orig_which = mod.shutil.which
+    monkeypatch.setattr(mod.shutil, "which", lambda cmd: None if cmd == "dbus-monitor" else _orig_which(cmd))
+
+    probe_calls = [0]
+    done = threading.Event()
+    triggers: List[Tuple[str, int]] = []
+
+    def fake_probe() -> bool:
+        probe_calls[0] += 1
+        return probe_calls[0] >= 3
+
+    def fake_on_trigger(reason: str):
+        triggers.append((reason, probe_calls[0]))
+        done.set()
+        return {"ok": True, "status": "up_to_date"}
+
+    orig_time = time.time
+    jumped = [False]
+    monkeypatch.setattr(mod.time, "time", lambda: orig_time() + (30.0 if jumped[0] else 0.0))
+
+    stop = threading.Event()
+    th = threading.Thread(
+        target=mod.watch_wake_loop,
+        kwargs={
+            "min_debounce_s": 30.0,
+            "settle_delay_s": 0.0,
+            "poll_interval_s": 0.03,
+            "sleep_jump_threshold_s": 20.0,
+            "network_wait_timeout_s": 2.0,
+            "network_poll_interval_s": 0.05,
+            "home": tmp_path,
+            "network_probe_fn": fake_probe,
+            "on_trigger": fake_on_trigger,
+            "stop_event": stop,
+        },
+        daemon=True,
+    )
+    th.start()
+    try:
+        time.sleep(0.06)
+        jumped[0] = True
+        assert done.wait(timeout=5.0), "wake_clock_jump did not fire after bounded DNS wait"
+        assert triggers == [("wake_clock_jump", 3)]
+    finally:
+        stop.set()
+        th.join(timeout=3.0)
+
+
+
 
 
 
