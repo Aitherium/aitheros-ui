@@ -759,12 +759,18 @@ def _strata_probe_urls() -> List[str]:
     env_url = os.environ.get("AITHER_STRATA_URL", "").strip().rstrip("/")
     if env_url:
         urls.append(env_url)
-    for default_url in (
-        "https://127.0.0.1:8136",
-        "https://100.64.0.2:8136",
-    ):
-        if default_url not in urls:
-            urls.append(default_url)
+    if "https://127.0.0.1:8136" not in urls:
+        urls.append("https://127.0.0.1:8136")
+    mesh_host = ""
+    try:
+        from awnix_mesh_config import get_gpu_host
+        mesh_host = get_gpu_host()
+    except Exception:
+        mesh_host = os.environ.get("AWNIX_5090_HOST", "").strip()
+    if mesh_host:
+        mesh_url = f"https://{mesh_host}:8136"
+        if mesh_url not in urls:
+            urls.append(mesh_url)
     return urls
 
 

@@ -15,7 +15,7 @@
 # Exit 0 ok · 1 failed · 2 could not judge (no python3.11 / no source / no display).
 set -eu
 D="${AITHERDESKTOP_DIR:-/opt/aitheros/aitherdesktop}"
-SRC="${AITHERDESKTOP_SRC:-/mnt/c/AitherOS-Fresh/AitherOS/apps/AitherDesktop}"
+SRC="${AITHERDESKTOP_SRC:-${AITHEROS_ROOT:+${AITHEROS_ROOT}/AitherOS/apps/AitherDesktop}}"
 PY="$D/venv/bin/python"
 dead() { printf 'aitherdesktop-awnix: CANNOT JUDGE - %s\n' "$*" >&2; exit 2; }
 
@@ -24,7 +24,7 @@ export QTWEBENGINE_DISABLE_SANDBOX=1
 case "${1:-run}" in
 --install)
     command -v python3.11 >/dev/null 2>&1 || dead "python3.11 missing (dnf install python3.11)"
-    [ -f "$SRC/pyproject.toml" ] || dead "no AitherDesktop source at $SRC"
+    [ -n "$SRC" ] && [ -f "$SRC/pyproject.toml" ] || dead "no AitherDesktop source found (set AITHERDESKTOP_SRC or AITHEROS_ROOT)"
     mkdir -p "$D"
     rsync -a --delete --exclude web --exclude installer --exclude atomic "$SRC/" "$D/src-tree/"
     [ -x "$PY" ] || python3.11 -m venv "$D/venv"

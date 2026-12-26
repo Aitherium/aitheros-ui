@@ -21,8 +21,7 @@ const NEXUS_REMOTE_FALLBACK = "https://app.aitherium.com/workspace/one?tab=knowl
 function resolveServerScript() {
   const candidates = [
     path.resolve(__dirname, "..", "linux", "awnix-nexus-server"),
-    "D:\\aitheros-ui\\desktop\\linux\\awnix-nexus-server",
-    "/var/mnt/d/aitheros-ui/desktop/linux/awnix-nexus-server",
+    ...(process.env.AITHER_UI_ROOT ? [path.join(process.env.AITHER_UI_ROOT, "desktop", "linux", "awnix-nexus-server")] : []),
   ];
   for (const p of candidates) {
     try {

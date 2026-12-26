@@ -5,7 +5,7 @@
  * sync-awkit-shell.cjs — Single-source-of-truth sync & zero-drift verifier for @aitherium/awkit-shell.
  *
  * Canonical source:
- *   D:\aitheros-ui\packages\awkit-shell\
+ *   packages/awkit-shell/
  *     ├── package.json
  *     ├── index.cjs
  *     ├── shared/window-classifier.js
@@ -13,11 +13,11 @@
  *     └── surfaces/*.{html,css}
  *
  * Sync targets (kept byte-identical so Windows & Linux never drift):
- *   1. D:\aitheros-ui\tokens\hotbar-manifest.json
- *   2. D:\aitheros-ui\desktop\windows\*.{html,css}
- *   3. D:\desk\vendor\hotbar-manifest.json
- *   4. D:\desk\vendor\awkit-shell\** (bundled inside app.asar for both Windows & Linux)
- *   5. D:\desk\electron\*.{html,css} (fallback copies for any legacy direct-path loader)
+ *   1. tokens/hotbar-manifest.json
+ *   2. desktop/windows/*.{html,css}
+ *   3. apps/desk/vendor/hotbar-manifest.json
+ *   4. apps/desk/vendor/awkit-shell/** (bundled inside app.asar for both Windows & Linux)
+ *   5. apps/desk/electron/*.{html,css} (fallback copies for any legacy direct-path loader)
  *
  * Usage:
  *   node sync-awkit-shell.cjs          # sync all targets
@@ -37,8 +37,6 @@ function resolveDeskRoot(override) {
   if (fs.existsSync(path.join(inRepo, "package.json"))) return inRepo;
   const sibling = path.resolve(UI_ROOT, "..", "desk");
   if (fs.existsSync(path.join(sibling, "package.json"))) return sibling;
-  const winDefault = process.platform === "win32" ? "D:\\desk" : "/var/mnt/d/desk";
-  if (fs.existsSync(path.join(winDefault, "package.json"))) return winDefault;
   return inRepo;
 }
 
@@ -48,7 +46,7 @@ function buildSyncPairs(deskRoot = resolveDeskRoot()) {
   const sharedDir = path.join(PKG_ROOT, "shared");
   const deskVendorPkg = path.join(deskRoot, "vendor", "awkit-shell");
 
-  // Core package files -> D:\desk\vendor\awkit-shell\
+  // Core package files -> apps/desk/vendor/awkit-shell/
   for (const rel of ["package.json", "index.cjs"]) {
     pairs.push({
       src: path.join(PKG_ROOT, rel),
@@ -76,7 +74,7 @@ function buildSyncPairs(deskRoot = resolveDeskRoot()) {
     }
   }
 
-  // Canonical hotbar manifest -> tokens/ and D:\desk\vendor\
+  // Canonical hotbar manifest -> tokens/ and apps/desk/vendor/
   const manifestSrc = path.join(sharedDir, "hotbar-manifest.json");
   pairs.push({
     src: manifestSrc,

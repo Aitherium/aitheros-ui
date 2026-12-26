@@ -75,6 +75,20 @@ def test_aither_tui_seeds_copilot_fusion_and_fleet_nodes(tmp_path: Path):
     assert "https://fusion.a30.services/v1" in raw
     assert "aither-fusion-sovereign" in raw
 
+    # Configured mesh peers in ~/.aither/mesh.json are seeded into fleet_nodes.json
+    mesh_cfg = home / ".aither" / "mesh.json"
+    mesh_cfg.parent.mkdir(parents=True, exist_ok=True)
+    mesh_cfg.write_text(
+        json.dumps({
+            "nodes": [
+                {"id": "pc-win", "label": "PC 5090 (Windows)", "url": "http://100.64.0.8:8363"},
+                {"id": "pc-wsl", "label": "5090 WSL (awnix)", "url": "http://100.64.0.2:8362"},
+                {"id": "onyx-zero", "label": "Onyx Zero (5070)", "url": "http://100.64.0.3:8362"},
+                {"id": "dgx-spark", "label": "DGX Spark", "url": "http://100.64.0.1:8362"},
+            ]
+        }),
+        encoding="utf-8",
+    )
     fn = tui.ensure_fleet_nodes_config(home)
     doc = json.loads(fn.read_text(encoding="utf-8"))
     urls = {n["url"] for n in doc["nodes"]}
@@ -117,9 +131,11 @@ def test_fleet_checkin_antigravity_mcp_sync_is_non_destructive(tmp_path: Path):
     assert changed2 is False
 
 
-def test_doctor_aithermesh_accepts_spark_8131_and_tui_repairs_8124_fallback(tmp_path: Path):
+def test_doctor_aithermesh_accepts_spark_8131_and_tui_repairs_8124_fallback(tmp_path: Path, monkeypatch):
     doc = _load("awnix_doctor_spark_8131_test", LINUX_DIR / "awnix-doctor")
     tui = _load("aither_tui_spark_repair_test", LINUX_DIR / "aither-tui")
+    monkeypatch.setenv("AWNIX_SPARK_HOST", "100.64.0.1")
+    monkeypatch.setenv("AWNIX_5090_HOST", "100.64.0.2")
 
     def _fake_tcp(host: str, port: int, timeout: float = 1.0):
         if host == "100.64.0.1" and port == 8131:
@@ -131,6 +147,7 @@ def test_doctor_aithermesh_accepts_spark_8131_and_tui_repairs_8124_fallback(tmp_
     res = doc.check_aithermesh(
         run_fn=lambda argv, timeout=1.5: (0, json.dumps({"BackendState": "Running", "Self": {"TailscaleIPs": ["100.64.0.3"]}})),
         tcp_fn=_fake_tcp,
+        home=tmp_path,
     )
     assert res["status"] == "pass"
     assert "Spark:8131=OK" in res["summary"]
@@ -165,6 +182,44 @@ def test_doctor_aithermesh_accepts_spark_8131_and_tui_repairs_8124_fallback(tmp_
     )
     pruned = cfg.read_text(encoding="utf-8")
     assert "http://100.64.0.1:8131/v1" not in pruned
+
+
+def test_fresh_external_machine_has_zero_hardcoded_mesh_probes(tmp_path: Path, monkeypatch):
+    doc = _load("awnix_doctor_fresh_ext_test", LINUX_DIR / "awnix-doctor")
+    tui = _load("aither_tui_fresh_ext_test", LINUX_DIR / "aither-tui")
+    mc = _load("awnix_mc_fresh_ext_test", LINUX_DIR / "awnix_mesh_controller.py")
+    mcfg = _load("awnix_mcfg_fresh_ext_test", LINUX_DIR / "awnix_mesh_config.py")
+
+    for var in ("AWNIX_SPARK_HOST", "AWNIX_5090_HOST", "AITHER_MESH_PEERS", "AITHER_MESH_PRIMARY_PEERS", "AITHER_ROUTER_URL"):
+        monkeypatch.delenv(var, raising=False)
+
+    fresh_home = tmp_path / "fresh-home"
+    fresh_home.mkdir()
+
+    # 1. Portable mesh config defaults to empty with zero hardcoded 100.64.0.* IPs
+    loaded = mcfg.load_mesh_config(home=fresh_home, env={})
+    assert loaded["spark_host"] == ""
+    assert loaded["gpu_host"] == ""
+    assert loaded["primary_peers"] == []
+    assert loaded["nodes"] == []
+    assert mc.DEFAULT_POLICY["primary_peers"] == []
+
+    # 2. ensure_fleet_nodes_config seeds empty nodes list on fresh external machine
+    fn = tui.ensure_fleet_nodes_config(fresh_home)
+    seeded = json.loads(fn.read_text(encoding="utf-8"))
+    assert seeded == {"nodes": []}
+    assert "100.64.0." not in fn.read_text(encoding="utf-8")
+
+    # 3. check_aithermesh makes ZERO unsolicited tcp_fn probes when no peers are configured
+    probed = []
+    res = doc.check_aithermesh(
+        run_fn=lambda argv, timeout=1.5: (0, json.dumps({"BackendState": "Running", "Self": {"TailscaleIPs": ["100.64.0.99"]}})),
+        tcp_fn=lambda host, port, timeout=1.0: (probed.append((host, port)), (False, "unsolicited"))[1],
+        home=fresh_home,
+    )
+    assert probed == [], f"Unsolicited mesh probes fired on fresh machine: {probed}"
+    assert res["status"] == "pass"
+    assert "configured peers: none" in res["summary"]
 
 
 def test_v2_auth_json_profile_bearer_and_fusion_user_agent(tmp_path: Path):

@@ -15,6 +15,7 @@ const http = require("node:http");
 const https = require("node:https");
 const os = require("node:os");
 const path = require("node:path");
+const { internalCaOptionsForHost } = require("./internal-ca.cjs");
 
 const DEFAULT_RELAY_URL = "https://relay.aitherium.com/api/relay/v1";
 const AIM_STATUSES = Object.freeze(["online", "away", "busy"]);
@@ -187,12 +188,7 @@ function saveAimPresence(status, awayMessage = "", opts = {}) {
   return payload;
 }
 
-function isLoopbackHost(hostname) {
-  const h = String(hostname || "").toLowerCase();
-  return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
-}
-
-function httpJson(method, fullUrl, { body = null, headers = {}, timeoutMs = 4000 } = {}) {
+function httpJson(method, fullUrl, { body = null, headers = {}, timeoutMs = 4000, httpImpl = http, httpsImpl = https } = {}) {
   return new Promise((resolve) => {
     let parsed;
     try {
@@ -202,7 +198,7 @@ function httpJson(method, fullUrl, { body = null, headers = {}, timeoutMs = 4000
       return;
     }
     const isHttps = parsed.protocol === "https:";
-    const mod = isHttps ? https : http;
+    const mod = isHttps ? httpsImpl : httpImpl;
     const rawBody = body !== null ? Buffer.from(JSON.stringify(body), "utf8") : null;
     const reqHeaders = {
       accept: "application/json",
@@ -221,10 +217,8 @@ function httpJson(method, fullUrl, { body = null, headers = {}, timeoutMs = 4000
       method,
       headers: reqHeaders,
       timeout: timeoutMs,
+      ...(isHttps ? internalCaOptionsForHost(parsed.hostname) : {}),
     };
-    if (isHttps && isLoopbackHost(parsed.hostname)) {
-      reqOpts.rejectUnauthorized = false;
-    }
     const req = mod.request(reqOpts, (res) => {
       const chunks = [];
       res.on("data", (c) => chunks.push(c));
@@ -577,6 +571,7 @@ module.exports = {
   fetchBuddyList,
   fetchChannelMessages,
   fetchDmMessages,
+  httpJson,
   listDmPartners,
   listForumCategories,
   listForumThreads,

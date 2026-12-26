@@ -19,6 +19,8 @@
  */
 
 const { spawn } = require("node:child_process");
+const fs = require("node:fs");
+const path = require("node:path");
 const { redact } = require("./desk-oidc.cjs");
 
 const RUN_DIR = "/run/aither-setup";
@@ -124,6 +126,50 @@ class LocalRunner {
   }
 }
 
+function defaultWhich(bin, env = process.env) {
+  const dirs = [
+    ...String(env.PATH || "/usr/local/bin:/usr/bin:/bin").split(path.delimiter),
+    DESK_ENGINE_DIR,
+  ].filter(Boolean);
+  for (const dir of dirs) {
+    const full = path.join(dir, bin);
+    try {
+      fs.accessSync(full, fs.constants.X_OK);
+      return full;
+    } catch { /* next */ }
+  }
+  return "";
+}
+
+/** True only on an actual awnix Linux host (detected via /etc/os-release or aither-setup). */
+function isAwnixHost({ platform = process.platform, osReleasePath = "/etc/os-release", which = defaultWhich, fsImpl = fs } = {}) {
+  if (platform !== "linux") return false;
+  try {
+    const text = String(fsImpl.readFileSync(osReleasePath, "utf8") || "");
+    if (/^(?:ID|VARIANT_ID)=["']?awnix["']?\s*$/im.test(text)) return true;
+    if (/^NAME=.*awnix/im.test(text)) return true;
+  } catch { /* no os-release */ }
+  try {
+    if (which && which("aither-setup")) return true;
+  } catch { /* not on PATH */ }
+  return false;
+}
+
+/**
+ * Which setup experience `--setup` / `setup.open` should launch on this host:
+ * - Windows: Windows WSL2 awnix setup wizard
+ * - awnix Linux: native awnix setup wizard
+ * - macOS & non-awnix Linux (Ubuntu/Fedora/Arch): POSIX local-stack installer (+ device-connect)
+ */
+function resolveSetupTarget({ platform = process.platform, isAwnix } = {}) {
+  if (platform === "win32") return "setup-wizard";
+  if (platform === "linux") {
+    const awnix = typeof isAwnix === "boolean" ? isAwnix : isAwnixHost({ platform });
+    return awnix ? "setup-wizard" : "local-stack";
+  }
+  return "local-stack";
+}
+
 function parseJsonOut(text) {
   const lines = String(text || "").split(/\r?\n/).filter((l) => l.trim());
   for (let i = lines.length - 1; i >= 0; i -= 1) {
@@ -155,15 +201,19 @@ class Provisioner {
     this.log(redact(msg, this.secrets));
   }
 
+  _probeOpts(extra = {}) {
+    return this.runner.kind === "local" ? { user: null, ...extra } : extra;
+  }
+
   /** Prefer an engine the desk installed (newer than the image's) when present. */
   async resolveEngine() {
-    const r = await this.runner.run(["test", "-x", DESK_ENGINE]);
+    const r = await this.runner.run(["test", "-x", DESK_ENGINE], this._probeOpts());
     this.engine = r.code === 0 ? DESK_ENGINE : "aither-setup";
     return this.engine;
   }
 
   async status() {
-    const r = await this.runner.run([this.engine, "--status", "--json"], { timeoutMs: 60_000 });
+    const r = await this.runner.run([this.engine, "--status", "--json"], this._probeOpts({ timeoutMs: 60_000 }));
     const doc = r.code === 0 ? parseJsonOut(r.stdout) : null;
     if (!doc) {
       return { ok: false, installed: r.code !== 127 && !/not found|No such file/i.test(r.stderr + r.stdout),
@@ -175,7 +225,7 @@ class Provisioner {
   }
 
   async probe() {
-    const r = await this.runner.run([this.engine, "--probe", "--json"], { timeoutMs: 60_000 });
+    const r = await this.runner.run([this.engine, "--probe", "--json"], this._probeOpts({ timeoutMs: 60_000 }));
     const doc = parseJsonOut(r.stdout);
     if (!doc || doc.error) throw new ProvisionError(`probe failed: ${doc?.error || r.stderr.trim().slice(-200) || `exit ${r.code}`}`);
     return doc;
@@ -198,7 +248,7 @@ class Provisioner {
     const pw = String(password ?? "");
     if (pw.length < 8) throw new ProvisionError("the password needs at least 8 characters");
     if (/[\r\n]/.test(pw)) throw new ProvisionError("the password cannot contain a line break");
-    const r = await this.runner.run(["openssl", "passwd", "-6", "-stdin"], { input: `${pw}\n`, timeoutMs: 30_000 });
+    const r = await this.runner.run(["openssl", "passwd", "-6", "-stdin"], this._probeOpts({ input: `${pw}\n`, timeoutMs: 30_000 }));
     const hash = r.stdout.trim().split(/\r?\n/).pop() || "";
     if (r.code !== 0 || !HASH_RE.test(hash)) throw new ProvisionError("hashing the password inside awnix failed");
     return hash;
@@ -311,15 +361,29 @@ class Provisioner {
     const backend = (env.stdout.match(/^AITHER_LLM_BACKEND=(.*)$/m) || [])[1] || "";
     const base = (env.stdout.match(/^AITHER_LLM_BASE_URL=(.*)$/m) || [])[1] || "";
     if (base) {
-      const c = await run(["curl", "-sk", "-o", "/dev/null", "-w", "%{http_code}", "-m", "8", `${base.replace(/\/+$/, "")}/models`]);
-      const code = Number(c.stdout.trim());
-      add("backend", `inference backend answers (${base})`, c.code === 0 ? code > 0 && code < 500 : null, `HTTP ${c.stdout.trim()}`);
+      const cleanBase = base.trim();
+      if (!/^https?:\/\/[^\s'"]+$/i.test(cleanBase)) {
+        add("backend", "inference backend URL invalid", false, "AITHER_LLM_BASE_URL must be an http(s) URL");
+      } else {
+        const c = await run(["curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "-m", "8", "--", `${cleanBase.replace(/\/+$/, "")}/models`]);
+        const code = Number(c.stdout.trim());
+        add("backend", `inference backend answers (${cleanBase})`, c.code === 0 ? code > 0 && code < 500 : null, `HTTP ${c.stdout.trim()}`);
+      }
     } else {
       add("backend", `inference backend: ${backend || "unknown"}`, backend ? null : false,
         backend ? "local/auto: judged by the agent at first use" : "agent.env missing");
     }
     return rows;
   }
+}
+
+/** Parse `wsl.exe --list --quiet` output even when UTF-16LE BOM/NULs are decoded as UTF-8. */
+function parseWslList(stdout) {
+  return String(stdout || "")
+    .replace(/[\0\uFEFF\uFFFD]/g, "")
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
 }
 
 /** fleet_host.py DEFAULT_ATTACH_TASK / DEFAULT_BIND_DIRS (the machine's data disk). */
@@ -364,5 +428,6 @@ async function fallbackCycle({ runner, execFile, attachTask = ATTACH_TASK }) {
 module.exports = {
   ATTACH_TASK, DATA_DIRS, MOUNT_ASSERT, fallbackCycle,
   RUN_DIR, SEED_PATH, TOKEN_PATH, DESK_PRESENT, DESK_ENGINE, DESK_ENGINE_DIR, REQUIRED_CAPS,
-  ProvisionError, spawnRun, WslRunner, LocalRunner, Provisioner, parseJsonOut, HASH_RE, USER_RE,
+  ProvisionError, spawnRun, WslRunner, LocalRunner, Provisioner, parseJsonOut, parseWslList, HASH_RE, USER_RE,
+  isAwnixHost, resolveSetupTarget,
 };

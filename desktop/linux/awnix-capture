@@ -43,10 +43,28 @@ except Exception:
     _cap_cfg = None  # type: ignore
 
 
-VISION_ENDPOINTS: Tuple[Tuple[str, str], ...] = (
-    ("http://100.64.0.1:8124/v1/chat/completions", os.environ.get("AWNIX_VISION_MODEL_DGX", "aitherzeal-35b-dgx")),
-    ("http://100.64.0.2:8098/v1/chat/completions", os.environ.get("AWNIX_VISION_MODEL_LOCAL", "bonsai2.5-27b")),
-)
+def _default_capture_vision_endpoints() -> Tuple[Tuple[str, str], ...]:
+    eps: List[Tuple[str, str]] = [
+        ("http://127.0.0.1:10000/v1/chat/completions", os.environ.get("AWNIX_VISION_MODEL_LOCAL", "aitherzeal-35b-5070")),
+    ]
+    spark_host = os.environ.get("AWNIX_SPARK_HOST", "").strip()
+    gpu_host = os.environ.get("AWNIX_5090_HOST", "").strip()
+    if not spark_host or not gpu_host:
+        try:
+            from awnix_mesh_config import load_mesh_config
+            mc = load_mesh_config()
+            spark_host = spark_host or str(mc.get("spark_host") or "")
+            gpu_host = gpu_host or str(mc.get("gpu_host") or "")
+        except Exception:
+            pass
+    if spark_host:
+        eps.append((f"http://{spark_host}:8124/v1/chat/completions", os.environ.get("AWNIX_VISION_MODEL_DGX", "aitherzeal-35b-dgx")))
+    if gpu_host:
+        eps.append((f"http://{gpu_host}:8098/v1/chat/completions", os.environ.get("AWNIX_VISION_MODEL_LOCAL", "bonsai2.5-27b")))
+    return tuple(eps)
+
+
+VISION_ENDPOINTS: Tuple[Tuple[str, str], ...] = _default_capture_vision_endpoints()
 LOCAL_AGENT_URL = os.environ.get("AWNIX_AGENT_URL", "http://127.0.0.1:10001/chat")
 
 
@@ -2246,7 +2264,7 @@ def run_self_test() -> int:
         saved = save_and_register_capture(cropped, home_dir=tmp / "home", copy_clipboard=False, register_cb=False)
         assert saved["ok"] and Path(saved["pictures_path"]).is_file() and Path(saved["screenshots_path"]).is_file()
 
-        # Vision fallback test (8124 & 8098 fail -> 10001 succeeds)
+        # Vision fallback test (local :10000 and any configured mesh endpoints fail -> :10001 succeeds)
         seen_urls: List[str] = []
 
         class _Resp:
@@ -2265,7 +2283,7 @@ def run_self_test() -> int:
 
         def fake_open(req: urllib.request.Request, timeout: float = 15.0):
             seen_urls.append(req.full_url)
-            if ":8124" in req.full_url:
+            if ":10000" in req.full_url or ":8124" in req.full_url:
                 return _Resp(400, {"error": "no vision"})
             if ":8098" in req.full_url:
                 raise urllib.error.URLError("offline")
@@ -2273,7 +2291,9 @@ def run_self_test() -> int:
 
         vis = ask_aither_vision(cropped, opener=fake_open)
         assert vis["ok"] and vis["backend"] == LOCAL_AGENT_URL
-        assert len(seen_urls) == 3
+        assert len(seen_urls) == len(VISION_ENDPOINTS) + 1
+        assert seen_urls[0].startswith("http://127.0.0.1:10000/")
+        assert seen_urls[-1] == LOCAL_AGENT_URL
 
         # Theme resolution check across Hearth / AitherOS / UprizeOS
         for sh, exp_acc, exp_glyph in (

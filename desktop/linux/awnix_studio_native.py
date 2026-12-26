@@ -32,11 +32,18 @@ _SANA_ENGINE_PLAN = ""
 _SANA_LAST_USED = 0.0
 _SANA_IDLE_TTL_S = float(os.environ.get("AWNIX_SANA_IDLE_TTL_S", "120"))
 _SANA_REAPER_STARTED = False
+_SANA_MESH_GPU = os.environ.get("AWNIX_5090_HOST", "").strip()
+if not _SANA_MESH_GPU:
+    try:
+        from awnix_mesh_config import get_gpu_host
+        _SANA_MESH_GPU = get_gpu_host()
+    except Exception:
+        _SANA_MESH_GPU = ""
 _SANA_REMOTE_CANDIDATES = tuple(
     u.strip().rstrip("/")
     for u in (
         os.environ.get("AWNIX_REMOTE_SANA_URL", ""),
-        "http://100.64.0.2:9446",
+        f"http://{_SANA_MESH_GPU}:9446" if _SANA_MESH_GPU else "",
     )
     if u and u.strip()
 )

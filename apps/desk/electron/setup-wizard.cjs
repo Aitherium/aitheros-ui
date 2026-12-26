@@ -26,13 +26,15 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const oidc = require("./desk-oidc.cjs");
-const { Provisioner, ProvisionError, USER_RE } = require("./awnix-provision.cjs");
+const { Provisioner, ProvisionError, USER_RE, parseWslList } = require("./awnix-provision.cjs");
 
 const MAINT_LOCK = path.join(os.homedir(), ".aither", "wsl-maintenance.lock");
 const RENEW_BEFORE_MS = 7 * 24 * 3600 * 1000;
 const BRAIN_PRESETS = ["flagship", "assistant", "engineer", "private"];
 const COMPANION_IDS = ["vision", "voice", "image"];
 const MODEL_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+const AWNIX_INSTALL_COMMAND = "irm https://aitherium.com/awnix.ps1 | iex";
+const AWNIX_ALT_INSTALL_COMMAND = "irm https://a30.run/goodbye | iex";
 
 class WizardError extends Error {
   constructor(message, code = "wizard") {
@@ -141,10 +143,41 @@ class SetupWizard extends EventEmitter {
   }
 
   async preflight() {
+    if (this.prov.runner && this.prov.runner.kind === "wsl" && typeof this.prov.runner.host === "function") {
+      const list = await this.prov.runner.host(["--list", "--quiet"], { timeoutMs: 20_000 });
+      const cleanOut = String(list.stdout || "").replace(/[\0\uFEFF\uFFFD]/g, "");
+      const cleanErr = String(list.stderr || "").replace(/[\0\uFEFF\uFFFD]/g, "");
+      const combined = `${cleanErr}\n${cleanOut}`;
+      const distros = parseWslList(list.stdout);
+      const noDistrosMsg = /no installed distributions/i.test(combined);
+      const wslMissing = !noDistrosMsg && (
+        list.code === 127
+        || /not found|ENOENT|not recognized|not installed|0x8007019e|enable.*virtual machine|wsl.*not enabled/i.test(combined)
+        || (list.code !== 0 && distros.length === 0)
+      );
+      const targetDistro = this.prov.runner.distro || "awnix";
+      const distroMissing = !wslMissing && !distros.includes(targetDistro);
+      if (wslMissing || distroMissing) {
+        return {
+          ready: false,
+          wslMissing,
+          distroMissing,
+          distro: targetDistro,
+          canInstallEngine: false,
+          installCommand: AWNIX_INSTALL_COMMAND,
+          altInstallCommand: AWNIX_ALT_INSTALL_COMMAND,
+          status: { ok: false, installed: false, caps: [], missingCaps: [] },
+          message: wslMissing
+            ? "Windows Subsystem for Linux (WSL2) is not available on this PC yet. Run the installer in PowerShell to install WSL2 and awnix, then click Check again."
+            : `The '${targetDistro}' WSL2 distro is not installed on this PC yet. Run the installer in PowerShell to install awnix, then click Check again.`,
+        };
+      }
+    }
     await this.prov.resolveEngine();
     let status = await this.prov.status();
     if (!status.ok || status.missingCaps.length) {
-      return { ready: false, status, canInstallEngine: Boolean(this.d.engineSource && this.d.engineSource()),
+      return { ready: false, wslMissing: false, distroMissing: false, status,
+        canInstallEngine: Boolean(this.d.engineSource && this.d.engineSource()),
         message: status.installed ? "This awnix image's setup engine is too old for the wizard."
           : "This awnix image has no setup engine (aither-setup)." };
     }
@@ -321,5 +354,5 @@ function maintenanceLock({ file = MAINT_LOCK, fsImpl = fs, now = Date.now } = {}
 
 module.exports = {
   SetupWizard, WizardError, ProvisionError, buildSeed, mergeAuthStore, maintenanceLock,
-  MAINT_LOCK, BRAIN_PRESETS, COMPANION_IDS,
+  MAINT_LOCK, BRAIN_PRESETS, COMPANION_IDS, AWNIX_INSTALL_COMMAND, AWNIX_ALT_INSTALL_COMMAND,
 };

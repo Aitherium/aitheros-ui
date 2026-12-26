@@ -15,7 +15,7 @@ const os = require("node:os");
 const http = require("node:http");
 const https = require("node:https");
 const { execFile } = require("node:child_process");
-const { internalCaOptions } = require("./internal-ca.cjs");
+const { internalCaOptionsForHost } = require("./internal-ca.cjs");
 
 const DEFAULT_VOICE = String(process.env.AITHER_VOICE || "chatterbox:aither").trim() || "chatterbox:aither";
 const DEFAULT_PRIMARY_TTS_URL = String(process.env.AWDESK_TTS_PRIMARY_URL || "https://127.0.0.1:8084/voice/synthesize").trim();
@@ -76,8 +76,7 @@ function postJson(urlString, bodyObj, {
     const isHttps = u.protocol === "https:";
     const mod = isHttps ? httpsImpl : httpImpl;
     const body = Buffer.from(JSON.stringify(bodyObj), "utf8");
-    const caOpts = isHttps ? (caOptions || internalCaOptions()) : {};
-    const isLoopback = u.hostname === "127.0.0.1" || u.hostname === "localhost";
+    const caOpts = isHttps ? (caOptions || internalCaOptionsForHost(u.hostname)) : {};
     const reqOpts = {
       hostname: u.hostname,
       port: u.port || (isHttps ? 443 : 80),
@@ -91,9 +90,6 @@ function postJson(urlString, bodyObj, {
         ...headers,
       },
     };
-    if (isHttps && isLoopback && !reqOpts.ca && reqOpts.rejectUnauthorized === undefined) {
-      reqOpts.rejectUnauthorized = false;
-    }
     const req = mod.request(reqOpts, (res) => {
       const chunks = [];
       res.on("data", (d) => chunks.push(Buffer.isBuffer(d) ? d : Buffer.from(d)));

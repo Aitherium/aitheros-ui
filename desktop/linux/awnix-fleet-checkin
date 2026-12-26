@@ -3705,7 +3705,14 @@ def sync_antigravity_mcp_config(home: Path, *, dry_run: bool = False) -> Tuple[b
     py3_bin = shutil.which("python3") or "/usr/bin/python3"
     awdk_py = _find_awdk_python(home)
     plugins_dir = home / ".gemini" / "config" / "plugins"
-    router_url = os.environ.get("AITHER_ROUTER_URL", "https://100.64.0.2:8150").strip() or "https://100.64.0.2:8150"
+    _mesh_router = ""
+    try:
+        from awnix_mesh_config import load_mesh_config
+        _mcfg = load_mesh_config(home=home)
+        _mesh_router = str(_mcfg.get("router_url") or (f"https://{_mcfg['gpu_host']}:8150" if _mcfg.get("gpu_host") else "")).strip()
+    except Exception:
+        pass
+    router_url = os.environ.get("AITHER_ROUTER_URL", "").strip() or _mesh_router or "https://127.0.0.1:8150"
 
     desired: Dict[str, Dict[str, Any]] = {
         "aitheros-awsh": {

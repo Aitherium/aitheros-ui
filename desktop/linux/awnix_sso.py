@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """awnix_sso.py — Cross-OS Aitherium SSO & multi-profile auth.json parity helper.
 
-Matches D:\\desk\\electron\\desk-session.cjs & encasing-shell.cjs semantics:
+Matches apps/desk/electron/desk-session.cjs & encasing-shell.cjs semantics:
   - Multi-profile fallback across ~/.aither/auth.json (skips loopback `local` key,
     non-Aitherium endpoints, and tokens within 5 minutes of expiry).
   - Fail-closed tenant isolation: customer tenant hosts (e.g. garg.aitherium.com)

@@ -6,7 +6,7 @@ Checks:
   2. chatterbox_voice  - http://127.0.0.1:8768/health (Chatterbox-Turbo)
   3. awsh_and_awm      - http://127.0.0.1:10001/health + /usr/bin/awm doctor
   4. network_and_bt    - nmcli radio wifi, active connection, bluetoothctl show
-  5. aithermesh        - tailscale status --json + 100.64.0.1:8124 / 100.64.0.2:8126 / :8098
+  5. aithermesh        - tailscale status --json + configured AitherMesh peers (~/.aither/mesh.json / env)
   6. snapshots         - awnix-snapshot status --json & awnix-snapshot.service
   7. critical_units    - systemctl --user is-active for protected & Wave 1/2 daemons
   8. hygiene           - hardcoded /home/<user>/ paths or stale .bak-* / .old clutter in ~/.local/bin/
@@ -265,9 +265,53 @@ def check_network_and_bt(run_fn: Callable[..., Tuple[int, str]] = _run_cmd) -> D
     }
 
 
+def _load_configured_mesh(home: Optional[Path] = None) -> Dict[str, Any]:
+    try:
+        from awnix_mesh_config import load_mesh_config
+        return load_mesh_config(home=home)
+    except Exception:
+        pass
+    h = home or Path.home()
+    out: Dict[str, Any] = {"spark_host": "", "gpu_host": "", "router_url": ""}
+    try:
+        p = h / ".aither" / "mesh.json"
+        if p.is_file():
+            doc = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(doc, dict):
+                out["spark_host"] = str(doc.get("spark_host") or "").strip()
+                out["gpu_host"] = str(doc.get("gpu_host") or "").strip()
+                out["router_url"] = str(doc.get("router_url") or "").strip()
+    except Exception:
+        pass
+    try:
+        env_p = h / ".config" / "awnix" / "mesh.env"
+        if env_p.is_file():
+            for raw in env_p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                ln = raw.strip()
+                if "=" in ln and not ln.startswith("#"):
+                    k, v = ln.split("=", 1)
+                    k, v = k.strip(), v.strip().strip('"').strip("'")
+                    if k == "AWNIX_SPARK_HOST" and v:
+                        out["spark_host"] = v
+                    elif k == "AWNIX_5090_HOST" and v:
+                        out["gpu_host"] = v
+                    elif k == "AITHER_ROUTER_URL" and v:
+                        out["router_url"] = v
+    except Exception:
+        pass
+    if os.environ.get("AWNIX_SPARK_HOST", "").strip():
+        out["spark_host"] = os.environ["AWNIX_SPARK_HOST"].strip()
+    if os.environ.get("AWNIX_5090_HOST", "").strip():
+        out["gpu_host"] = os.environ["AWNIX_5090_HOST"].strip()
+    if os.environ.get("AITHER_ROUTER_URL", "").strip():
+        out["router_url"] = os.environ["AITHER_ROUTER_URL"].strip()
+    return out
+
+
 def check_aithermesh(
     run_fn: Callable[..., Tuple[int, str]] = _run_cmd,
     tcp_fn: Callable[[str, int, float], Tuple[bool, str]] = _tcp_probe,
+    home: Optional[Path] = None,
 ) -> Dict[str, Any]:
     ts_ok = False
     ts_self = "unknown"
@@ -280,14 +324,38 @@ def check_aithermesh(
                 ts_self = str(((d.get("Self") or {}).get("TailscaleIPs") or [""])[0])
             except Exception:
                 pass
-    spark8131_ok, spark8131_msg = tcp_fn("100.64.0.1", 8131, 1.0)
-    spark8124_ok, spark8124_msg = (True, "skipped") if spark8131_ok else tcp_fn("100.64.0.1", 8124, 1.0)
-    spark_ok = spark8131_ok or spark8124_ok
-    spark_label = "Spark:8131=OK" if spark8131_ok else ("Spark:8124=OK" if spark8124_ok else "Spark:8131/8124=OFF")
-    spark_msg = spark8131_msg if spark8131_ok else spark8124_msg
-    gpu5090_ok, gpu5090_msg = tcp_fn("100.64.0.2", 8126, 1.0)
-    bonsai_ok, bonsai_msg = tcp_fn("100.64.0.2", 8098, 1.0)
-    if ts_ok and (spark_ok or gpu5090_ok):
+    mesh_cfg = _load_configured_mesh(home=home)
+    spark_host = str(mesh_cfg.get("spark_host") or "").strip()
+    gpu_host = str(mesh_cfg.get("gpu_host") or "").strip()
+    if not spark_host and not gpu_host:
+        status = "pass" if ts_ok else "warn"
+        return {
+            "id": "aithermesh",
+            "title": "AitherMesh & GPU Fleet",
+            "status": status,
+            "summary": f"Tailscale={'Running' if ts_ok else 'Down'} ({ts_self}); configured peers: none",
+            "detail": "No AitherMesh peers configured (set AWNIX_SPARK_HOST/AWNIX_5090_HOST or ~/.aither/mesh.json to probe peers).",
+            "fixable": False,
+        }
+    parts: List[str] = [f"Tailscale={'Running' if ts_ok else 'Down'} ({ts_self})"]
+    details: List[str] = []
+    any_peer_ok = False
+    if spark_host:
+        spark8131_ok, spark8131_msg = tcp_fn(spark_host, 8131, 1.0)
+        spark8124_ok, spark8124_msg = (True, "skipped") if spark8131_ok else tcp_fn(spark_host, 8124, 1.0)
+        spark_ok = spark8131_ok or spark8124_ok
+        any_peer_ok = any_peer_ok or spark_ok
+        spark_label = "Spark:8131=OK" if spark8131_ok else ("Spark:8124=OK" if spark8124_ok else "Spark:8131/8124=OFF")
+        parts.append(spark_label)
+        details.append(spark8131_msg if spark8131_ok else spark8124_msg)
+    if gpu_host:
+        gpu5090_ok, gpu5090_msg = tcp_fn(gpu_host, 8126, 1.0)
+        bonsai_ok, bonsai_msg = tcp_fn(gpu_host, 8098, 1.0)
+        any_peer_ok = any_peer_ok or gpu5090_ok
+        parts.append(f"5090:8126={'OK' if gpu5090_ok else 'OFF'}")
+        parts.append(f":8098={'OK' if bonsai_ok else 'OFF'}")
+        details.extend([gpu5090_msg, bonsai_msg])
+    if ts_ok and any_peer_ok:
         status = "pass"
     elif ts_ok:
         status = "warn"
@@ -297,8 +365,8 @@ def check_aithermesh(
         "id": "aithermesh",
         "title": "AitherMesh & GPU Fleet",
         "status": status,
-        "summary": f"Tailscale={'Running' if ts_ok else 'Down'} ({ts_self}); {spark_label}; 5090:8126={'OK' if gpu5090_ok else 'OFF'}; :8098={'OK' if bonsai_ok else 'OFF'}",
-        "detail": f"{spark_msg} | {gpu5090_msg} | {bonsai_msg}",
+        "summary": "; ".join(parts),
+        "detail": " | ".join(details),
         "fixable": False,
     }
 
@@ -1872,14 +1940,21 @@ def capture_desktop_visual_audit(
         "rendering artifacts). If the desktop looks clean, respond with 'UI_CLEAN'."
     )
     bearer = _read_aither_auth_bearer(h)
+    mesh_cfg = _load_configured_mesh(home=h)
+    router_base = (mesh_cfg.get("router_url") or (f"https://{mesh_cfg['gpu_host']}:8150" if mesh_cfg.get("gpu_host") else "")).rstrip("/")
     candidates: List[Tuple[str, str, Dict[str, str]]] = [
         (f"{v1_url}/chat/completions", os.environ.get("AITHER_LOCAL_VISION_MODEL", "aitherzeal-35b-5070"),
          {"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "AitherOS/awnix-doctor"}),
-        ("https://100.64.0.2:8150/v1/chat/completions", "aither-vision",
-         {"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "AitherOS/awnix-doctor", **({"Authorization": f"Bearer {bearer}"} if bearer else {})}),
-        ("https://fusion.a30.services/v1/chat/completions", "aither-vision",
-         {"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "AitherOS/awnix-doctor", **({"Authorization": f"Bearer {bearer}"} if bearer else {})}),
     ]
+    if router_base:
+        candidates.append((
+            f"{router_base}/v1/chat/completions", "aither-vision",
+            {"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "AitherOS/awnix-doctor", **({"Authorization": f"Bearer {bearer}"} if bearer else {})},
+        ))
+    candidates.append((
+        "https://fusion.a30.services/v1/chat/completions", "aither-vision",
+        {"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "AitherOS/awnix-doctor", **({"Authorization": f"Bearer {bearer}"} if bearer else {})},
+    ))
 
     def _default_post(u: str, body: Dict[str, Any], hdrs: Dict[str, str]) -> Dict[str, Any]:
         ctx = ssl.create_default_context()
@@ -1983,10 +2058,12 @@ def fix_with_hermes_fusion(
         f"Local RTX 5070 Vision UI/UX Audit:\n{json.dumps(visual_findings, indent=2)}"
     )
     bearer = _read_aither_auth_bearer(h)
+    mesh_cfg = _load_configured_mesh(home=h)
+    mesh_router = (mesh_cfg.get("router_url") or (f"https://{mesh_cfg['gpu_host']}:8150" if mesh_cfg.get("gpu_host") else "")).rstrip("/")
     fusion_urls = [
         os.environ.get("AITHER_FUSION_URL", "").strip(),
         "https://127.0.0.1:8150/v1/fusion/run",
-        "https://100.64.0.2:8150/v1/fusion/run",
+        f"{mesh_router}/v1/fusion/run" if mesh_router else "",
         "https://fusion.a30.services/v1/fusion/run",
     ]
     payload: Dict[str, Any] = {

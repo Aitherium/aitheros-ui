@@ -120,4 +120,28 @@ function blockedGitDependencies(npmrc, pkg, lock) {
   return out;
 }
 
-module.exports = { blockedGitDependencies, parseGit,parseRegistryTarball, keyMatches, scriptAllowed, uncoveredInstallScripts, staleKeys };
+/**
+ * Lockfile entries resolved over SSH (`git+ssh://` or `ssh://`), which break `npm ci` / `npm install`
+ * for contributors and CI runners without GitHub SSH keys configured.
+ */
+function sshGitDependencies(lock) {
+  const out = [];
+  for (const [where, entry] of Object.entries((lock && lock.packages) || {})) {
+    const resolved = String((entry && entry.resolved) || "");
+    if (/^(?:git\+)?ssh:\/\//i.test(resolved)) {
+      out.push({ where, resolved });
+    }
+  }
+  return out;
+}
+
+module.exports = {
+  blockedGitDependencies,
+  sshGitDependencies,
+  parseGit,
+  parseRegistryTarball,
+  keyMatches,
+  scriptAllowed,
+  uncoveredInstallScripts,
+  staleKeys,
+};

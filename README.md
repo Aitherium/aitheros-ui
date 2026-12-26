@@ -29,6 +29,46 @@ LLMs are probabilistic; containment must be mechanical. Every agent surface in `
 
 ---
 
+## Quickstart & Binary Releases
+
+### Download prebuilt installers (recommended)
+Prebuilt, SHA-256 verified installers for **Windows (`nsis`)**, **Linux (`AppImage`, `.deb`)**, and **macOS (`dmg`, `zip` arm64/x64)** are published under **[GitHub Releases](https://github.com/Aitherium/aitheros-ui/releases)** (`desk-v*.*.*` tags).
+
+- **Windows 11:** Install AitherOS Desk from [Releases](https://github.com/Aitherium/aitheros-ui/releases). To provision the optional `awnix` WSL2 runtime, run `irm https://aitherium.com/awnix.ps1 | iex` (or `irm https://a30.run/goodbye | iex`) in PowerShell, then open **Set up Aither**.
+- **macOS & standard Linux (Ubuntu / Fedora / Arch):** Install Desk from [Releases](https://github.com/Aitherium/aitheros-ui/releases) or run `curl -fsSL https://aitherium.com/install.sh | bash` to install the local user-space stack (`awdk`, `awnode`, `awsh`).
+- **`awnix` Linux:** Native Hyprland/Waybar shell and Mission Control ship directly from `desktop/linux/`.
+
+### Build from source
+
+Requirements: **Node.js 24+**, **npm**, and **Python 3.10+** (for `desktop/linux` tests).
+
+```bash
+git clone https://github.com/Aitherium/aitheros-ui.git
+cd aitheros-ui
+
+# 1. Cross-platform Desktop app (apps/desk)
+cd apps/desk
+npm ci
+npm test
+npm run build        # or `npm run demo` to build & launch locally
+
+# 2. Shell parity & Windows launcher offline tests (from repo root)
+cd ../..
+node packages/awkit-shell/sync-awkit-shell.cjs --check
+AWKIT_UNIFIED_SHELL=1 node --test packages/awkit-shell/tests/parity-gate.test.cjs
+AWKIT_UNIFIED_SHELL=1 AITHER_TEST_OFFLINE=1 node --test desktop/windows/tests/test_*.cjs
+
+# 3. Linux desktop shell tests (Python 3.10+)
+python3 -m pip install pytest pyyaml pytest-timeout
+pytest -q --timeout=30 desktop/linux/tests
+```
+
+### Configuration
+
+Copy [`.env.example`](.env.example) to `.env` (or export variables in your shell) to customize ports, internal CA trust bundles, optional AitherMesh peers, or local checkout paths. All settings default cleanly for fresh external machines without hardcoded private IPs or developer paths.
+
+---
+
 ## Repository Architecture
 
 ### `apps/desk/` — Consolidated Cross-Platform Desktop App (`aitheros`, MIT)

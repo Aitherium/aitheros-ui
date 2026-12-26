@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
   aither-windows-fleet-checkin.ps1 — Windows parity counterpart to Linux awnix-fleet-checkin.
   Pulls Aitherium/aitheros-ui on schedule (15m timer + logon), runs sync-awkit-shell.cjs,
@@ -6,7 +6,7 @@
 #>
 [CmdletBinding()]
 param(
-  [string]$RepoDir = "D:\aitheros-ui",
+  [string]$RepoDir = $(if ($env:AITHER_UI_ROOT) { $env:AITHER_UI_ROOT } else { Split-Path -Parent (Split-Path -Parent $PSScriptRoot) }),
   [string]$Branch = "",
   [string]$Trigger = "manual",
   [switch]$NoRestart,

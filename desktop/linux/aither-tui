@@ -253,8 +253,29 @@ def _probe_endpoint(base: str, timeout: float = 0.8) -> Optional[Tuple[str, str,
     return (v1_url, live_ids[0], is_local_https)
 
 
+def _load_tui_mesh_cfg(home: Optional[Path] = None) -> Dict[str, Any]:
+    try:
+        from awnix_mesh_config import load_mesh_config
+        return load_mesh_config(home=home)
+    except Exception:
+        pass
+    h = home or Path.home()
+    out: Dict[str, Any] = {"spark_host": "", "gpu_host": "", "nodes": [], "primary_peers": []}
+    doc = _read_json(h / ".aither" / "mesh.json")
+    if isinstance(doc, dict):
+        out["spark_host"] = str(doc.get("spark_host") or "").strip()
+        out["gpu_host"] = str(doc.get("gpu_host") or "").strip()
+        if isinstance(doc.get("nodes"), list):
+            out["nodes"] = [n for n in doc["nodes"] if isinstance(n, dict) and n.get("url")]
+    if os.environ.get("AWNIX_SPARK_HOST", "").strip():
+        out["spark_host"] = os.environ["AWNIX_SPARK_HOST"].strip()
+    if os.environ.get("AWNIX_5090_HOST", "").strip():
+        out["gpu_host"] = os.environ["AWNIX_5090_HOST"].strip()
+    return out
+
+
 def resolve_llm_endpoint() -> Dict[str, Any]:
-    """Probe local-first LLM backends (awnix laptop :10000 -> Router :8150 -> awzeal-d :8126)."""
+    """Probe local-first LLM backends (awnix laptop :10000 -> Router :8150 -> awzeal-d :8126 -> configured mesh peers)."""
     candidates: List[Tuple[str, str]] = []
     env_url = (os.environ.get("AITHER_TUI_LLM_URL") or "").strip()
     if env_url:
@@ -265,9 +286,12 @@ def resolve_llm_endpoint() -> Dict[str, Any]:
         ("Aither Router (Standby)", "http://127.0.0.1:8150"),
         ("Local awzeal-d (:8126)", "http://127.0.0.1:8126"),
         ("Local awzeal-d (:10004)", "http://127.0.0.1:10004"),
-        ("AitherMesh Fleet (5090)", "http://100.64.0.2:8126"),
-        ("AitherMesh Fleet (DGX Spark)", "http://100.64.0.1:8124"),
     ])
+    mesh_cfg = _load_tui_mesh_cfg()
+    if mesh_cfg.get("gpu_host"):
+        candidates.append(("AitherMesh Fleet (GPU)", f"http://{mesh_cfg['gpu_host']}:8126"))
+    if mesh_cfg.get("spark_host"):
+        candidates.append(("AitherMesh Fleet (Spark)", f"http://{mesh_cfg['spark_host']}:8124"))
     for label, raw_url in candidates:
         hit = _probe_endpoint_models(raw_url)
         if hit is not None and hit[1]:
@@ -297,19 +321,13 @@ def _yaml_quote(val: str) -> str:
 
 
 def ensure_fleet_nodes_config(home: Path) -> Path:
-    """Seed portable ~/.aither/fleet_nodes.json if missing so `aither` Cockpit discovers all AitherMesh nodes."""
+    """Seed portable ~/.aither/fleet_nodes.json from ~/.aither/mesh.json if configured, else empty list."""
     path = home / ".aither" / "fleet_nodes.json"
     if path.is_file():
         return path
     path.parent.mkdir(parents=True, exist_ok=True)
-    default_nodes = {
-        "nodes": [
-            {"id": "pc-win", "label": "PC 5090 (Windows)", "url": "http://100.64.0.8:8363"},
-            {"id": "pc-wsl", "label": "5090 WSL (awnix)", "url": "http://100.64.0.2:8362"},
-            {"id": "onyx-zero", "label": "Onyx Zero (5070)", "url": "http://100.64.0.3:8362"},
-            {"id": "dgx-spark", "label": "DGX Spark", "url": "http://100.64.0.1:8362"},
-        ]
-    }
+    mesh_cfg = _load_tui_mesh_cfg(home=home)
+    default_nodes = {"nodes": list(mesh_cfg.get("nodes") or [])}
     path.write_text(json.dumps(default_nodes, indent=2) + "\n", encoding="utf-8")
     return path
 
@@ -502,19 +520,27 @@ def ensure_config(
                             local_10k_entry["models"] = {mid: {} for mid in live_10k_models}
                             changed = True
                 probe_peer = mesh_probe_fn or _probe_mesh_peer
+                mesh_cfg = _load_tui_mesh_cfg(home=home)
+                spark_host = str(mesh_cfg.get("spark_host") or "").strip()
+                spark_tag = f"{spark_host}:8131" if spark_host else ""
                 spark_reachable = False
-                try:
-                    spark_reachable = bool(probe_peer("100.64.0.1", 8131))
-                except Exception:
-                    spark_reachable = False
+                if spark_host:
+                    try:
+                        spark_reachable = bool(probe_peer(spark_host, 8131))
+                    except Exception:
+                        spark_reachable = False
                 has_spark_apex = any(
-                    isinstance(p, dict) and "100.64.0.1:8131" in str(p.get("base_url") or "")
+                    isinstance(p, dict)
+                    and (
+                        (spark_tag and spark_tag in str(p.get("base_url") or ""))
+                        or ("DGX Spark AitherApex" in str(p.get("name") or ""))
+                    )
                     for p in cprovs
                 )
-                if spark_reachable and not has_spark_apex:
+                if spark_host and spark_reachable and not has_spark_apex:
                     cprovs.append({
-                        "name": "DGX Spark AitherApex-552B (100.64.0.1:8131)",
-                        "base_url": "http://100.64.0.1:8131/v1",
+                        "name": f"DGX Spark AitherApex-552B ({spark_host}:8131)",
+                        "base_url": f"http://{spark_host}:8131/v1",
                         "api_key": "local-sovereign",
                         "models": ["aitherapex-552b"],
                     })
@@ -524,7 +550,13 @@ def ensure_config(
                     cprovs[:] = [
                         p
                         for p in cprovs
-                        if not (isinstance(p, dict) and "100.64.0.1:8131" in str(p.get("base_url") or ""))
+                        if not (
+                            isinstance(p, dict)
+                            and (
+                                (spark_tag and spark_tag in str(p.get("base_url") or ""))
+                                or ("DGX Spark AitherApex" in str(p.get("name") or ""))
+                            )
+                        )
                     ]
                     changed = True
                 _CLEAN_FUSION_PRESETS = [
@@ -559,9 +591,10 @@ def ensure_config(
                         fusion_entry["models"] = list(_CLEAN_FUSION_PRESETS)
                         fusion_entry["models_discovered"] = False
                         changed = True
-                # Repair dead Spark :8124 fallback -> live local endpoint model
+                # Repair dead mesh :8124 fallback -> live local endpoint model
                 fb = doc.get("fallback_model")
-                if isinstance(fb, dict) and "100.64.0.1:8124" in str(fb.get("base_url") or "") and endpoint.get("live"):
+                fb_url = str(fb.get("base_url") or "") if isinstance(fb, dict) else ""
+                if isinstance(fb, dict) and ":8124" in fb_url and endpoint.get("live"):
                     fb["base_url"] = endpoint["base_url"]
                     fb["model"] = endpoint["model"]
                     changed = True

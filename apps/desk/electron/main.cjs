@@ -762,6 +762,8 @@ const { lendProcessSpawner, startKvLend } = require("./kv-lend-electron.cjs");
 const { createDeviceConnect } = require("./device-connect.cjs");
 const { createNearbyDevices } = require("./nearby-devices.cjs");
 const { createLocalStackWindow } = require("./local-stack-window.cjs");
+const { resolveLocalInstallTarget } = require("./local-stack.cjs");
+const { resolveSetupTarget } = require("./awnix-provision.cjs");
 const { DeskUpdater, installKind, safeReleaseUrl, updateTrayItems } = require("./desk-update.cjs");
 // Tenant mode (desk-tenant.cjs): the workspace host this Desk opens, from argv/env/the
 // config file, or adopted from the signed-in account (desk-tenant-auto.cjs). Read per
@@ -3862,11 +3864,9 @@ function resolveAitherSecretScript() {
     if (up === dir) break;
     dir = up;
   }
-  const fallbacks = [
-    "C:\\AitherOS-Fresh\\AitherOS\\dev\\tools\\aither_secret.py",
-    "/var/mnt/c/AitherOS-Fresh/AitherOS/dev/tools/aither_secret.py",
-  ];
-  for (const fb of fallbacks) {
+  const envRoots = [process.env.AITHEROS_ROOT, process.env.AITHER_REPO_ROOT, process.env.AITHEROS_REPO_ROOT].filter(Boolean);
+  for (const root of envRoots) {
+    const fb = path.join(root, ...rel);
     try { if (fs.existsSync(fb)) return fb; } catch { /* ignore */ }
   }
   return "";
@@ -6347,7 +6347,11 @@ function runCommand(id, arg, { surface = "menu", slotId = null } = {}) {
       return void createSecretsWindow();
     case "device.connect": return void (deviceConnect && deviceConnect.open());
     case "device.nearby": return void (nearbyDevices && nearbyDevices.open());
-    case "local.install": return void (localStack && localStack.open());
+    case "local.install":
+      if (resolveLocalInstallTarget(process.platform) === "setup.open") {
+        return void runCommand("setup.open", arg, { surface, slotId });
+      }
+      return void (localStack && localStack.open());
     case "kvlend.toggle": {
       if (!kvLendRuntime) return;
       const on = !kvLendRuntime.lend.settings().enabled;
@@ -6569,7 +6573,15 @@ function runCommand(id, arg, { surface = "menu", slotId = null } = {}) {
     case "avatar.from-fairy": return void orbWindow.expandToAvatar();
     case "aither.body.female": return void setAitherBody("female");
     case "aither.body.male": return void setAitherBody("male");
-    case "setup.open": return void setupWindow().createSetupWindow({ openAwsh: () => openConsole() });
+    case "setup.open": {
+      if (resolveSetupTarget({ platform: process.platform }) === "local-stack") {
+        const enrolled = Boolean(kvLendRuntime && kvLendRuntime.identity && kvLendRuntime.identity.enrolled());
+        if (!enrolled && deviceConnect) deviceConnect.open();
+        if (localStack) localStack.open();
+        return;
+      }
+      return void setupWindow().createSetupWindow({ openAwsh: () => openConsole() });
+    }
     case "about": return void showAboutDesk();
     case "aeon.state": return runAeonStateCommand({ surface });
     case "awconnect.setup": return runAwconnectSetupCommand({ surface });
@@ -8922,11 +8934,27 @@ function startPhoneLink() {
         }
       }
     } catch { /* ignore */ }
-    // Mirror Phone Fairy cards to live sibling AitherMesh harness nodes (excluding self)
-    const knownMeshPeers = ["100.64.0.3", "100.64.0.2"];
-    return knownMeshPeers
-      .filter((ip) => !selfIps.has(ip))
-      .map((ip) => `http://${ip}:8362`);
+    // Mirror Phone Fairy cards to live sibling AitherMesh harness nodes configured via env or ~/.aither/mesh.json (excluding self)
+    const knownMeshPeers = [];
+    const envPeers = String(process.env.AITHER_MESH_PEERS || "").trim();
+    if (/^(off|none|0|false)$/i.test(envPeers)) {
+      return [];
+    }
+    if (envPeers) {
+      for (const p of envPeers.split(",").map((s) => s.trim()).filter(Boolean)) knownMeshPeers.push(p);
+    } else {
+      try {
+        const meshCfg = JSON.parse(fs.readFileSync(path.join(require("node:os").homedir(), ".aither", "mesh.json"), "utf8"));
+        const cfgPeers = [
+          ...(Array.isArray(meshCfg?.primary_peers) ? meshCfg.primary_peers : []),
+          ...(Array.isArray(meshCfg?.nodes) ? meshCfg.nodes.map((n) => (typeof n === "string" ? n : (n?.url || n?.host || n?.ip || ""))) : []),
+        ].filter(Boolean);
+        for (const p of cfgPeers) knownMeshPeers.push(String(p).trim());
+      } catch { /* no mesh.json configured */ }
+    }
+    return [...new Set(knownMeshPeers)]
+      .filter((host) => host && !selfIps.has(host))
+      .map((host) => (/^https?:\/\//i.test(host) ? host : `http://${host}:8362`));
   };
 
   phoneNotifications = createPhoneNotifications({
@@ -11535,10 +11563,9 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
       void encasingShell.restoreSavedState();
     }
     if (process.argv.includes("--inference")) runCommand("inference.open");
-    if (process.argv.includes("--setup")) runCommand("setup.open");
-    // Not set up yet? Open "Set up Aither" by itself -- only when awnix is already
-    // RUNNING (a status read never boots it) and reports configured:false.
-    else if (!deskPostureState.customer) setTimeout(() => {
+    // `--setup` is dispatched after deviceConnect and localStack are initialized below
+    // so macOS and non-awnix Linux route cleanly to local-stack instead of seeing null.
+    if (!process.argv.includes("--setup") && !deskPostureState.customer) setTimeout(() => {
       setupWindow().maybeAutoOpen({ openAwsh: () => openConsole() })
         .catch((error) => console.warn("[desk] setup auto-open check failed:", error?.message || error));
     }, 15_000);
@@ -11883,6 +11910,7 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
       if (!deskPostureState.customer && !process.argv.some((a) => a.startsWith("desk://enroll"))) deviceConnect.maybeOpenFirstRun();
       nearbyDevices = createNearbyDevices({ BrowserWindow, ipcMain, shell });
       localStack = createLocalStackWindow({ BrowserWindow, ipcMain, shell, dataDir: app.getPath("userData"),
+        openSetup: () => runCommand("setup.open"),
         log: (line) => console.log(`[desk] ${line}`) });
       // Connected before this version existed (the Steam Deck on 0.1.9): the first launch
       // after the update is the "first launch after Connect".
@@ -11890,6 +11918,12 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
     } catch (e) {
       console.warn(`[desk] lend memory unavailable: ${e && e.message}`);
     }
+    if (!localStack) {
+      localStack = createLocalStackWindow({ BrowserWindow, ipcMain, shell, dataDir: app.getPath("userData"),
+        openSetup: () => runCommand("setup.open"),
+        log: (line) => console.log(`[desk] ${line}`) });
+    }
+    if (process.argv.includes("--setup")) runCommand("setup.open");
     handleProtocolArgv(process.argv);
     try {
       startPhoneLink();

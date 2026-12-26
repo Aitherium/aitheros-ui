@@ -14,12 +14,13 @@ const path = require("node:path");
 const { execFile } = require("node:child_process");
 const { BrowserWindow, ipcMain, shell } = require("electron");
 const { resolveFleetDistro } = require("./fleet-distro.cjs");
-const { WslRunner, LocalRunner, spawnRun, fallbackCycle } = require("./awnix-provision.cjs");
+const { WslRunner, LocalRunner, spawnRun, fallbackCycle, isAwnixHost, resolveSetupTarget, parseWslList } = require("./awnix-provision.cjs");
 const { SetupWizard, maintenanceLock } = require("./setup-wizard.cjs");
 
-const REPO_TOOLS = process.env.AITHER_REPO_TOOLS || "C:\\AitherOS-Fresh\\AitherOS\\dev\\tools";
-const FLEET_HOST_SCRIPT = process.env.AWDESK_FLEET_HOST_SCRIPT || path.join(REPO_TOOLS, "fleet_host.py");
-const AW_OPS_SCRIPT = path.join(REPO_TOOLS, "aw_ops.py");
+const REPO_ROOT = process.env.AITHER_REPO_ROOT || process.env.AITHEROS_ROOT || process.env.AITHEROS_REPO_ROOT || "";
+const REPO_TOOLS = process.env.AITHER_REPO_TOOLS || (REPO_ROOT ? path.join(REPO_ROOT, "AitherOS", "dev", "tools") : "");
+const FLEET_HOST_SCRIPT = process.env.AWDESK_FLEET_HOST_SCRIPT || (REPO_TOOLS ? path.join(REPO_TOOLS, "fleet_host.py") : "");
+const AW_OPS_SCRIPT = REPO_TOOLS ? path.join(REPO_TOOLS, "aw_ops.py") : "";
 const PYTHON = process.env.AWDESK_PYTHON || (process.platform === "win32" ? "python" : "python3");
 const IDLE_POLL_MS = 60_000;
 const IDLE_MAX_MS = 2 * 3600 * 1000;
@@ -65,7 +66,7 @@ function setupLock() {
   return {
     async acquire() {
       if (!(await m.acquire())) return false;
-      if (fs.existsSync(AW_OPS_SCRIPT)) {
+      if (AW_OPS_SCRIPT && fs.existsSync(AW_OPS_SCRIPT)) {
         const r = await execFileP(PYTHON, [AW_OPS_SCRIPT, "claim", "awnix-setup", "--ttl", "60", "--pid", String(process.pid)]);
         claimId = (r.stdout.match(/\b([0-9a-f]{6,})\b/) || [])[1] || "";
       }
@@ -73,7 +74,7 @@ function setupLock() {
     },
     async release() {
       await m.release();
-      if (claimId) await execFileP(PYTHON, [AW_OPS_SCRIPT, "release", claimId]);
+      if (claimId && AW_OPS_SCRIPT) await execFileP(PYTHON, [AW_OPS_SCRIPT, "release", claimId]);
       claimId = "";
     },
   };
@@ -83,7 +84,7 @@ function setupLock() {
 function makeCycle(runner) {
   return async (mode = "idle") => {
     if (runner.kind !== "wsl") return { ok: true, note: "nothing to restart on this platform" };
-    if (fs.existsSync(FLEET_HOST_SCRIPT)) {
+    if (FLEET_HOST_SCRIPT && fs.existsSync(FLEET_HOST_SCRIPT)) {
       const started = Date.now();
       for (;;) {
         const r = await execFileP(PYTHON, [FLEET_HOST_SCRIPT, "cycle", "--execute", "--json"], { timeoutMs: 1_800_000 });
@@ -105,7 +106,7 @@ function makeCycle(runner) {
 
 function makeRunner() {
   if (process.platform === "win32") return new WslRunner({ distro: resolveFleetDistro().name });
-  if (process.platform === "linux") return new LocalRunner();
+  if (process.platform === "linux" && isAwnixHost()) return new LocalRunner();
   return null;
 }
 
@@ -123,9 +124,16 @@ function getWizard() {
   return wizard;
 }
 
+function mine(event) {
+  return Boolean(win && !win.isDestroyed() && event && event.sender === win.webContents);
+}
+
 /** Wrap a verb so the renderer gets {ok, value} or {ok:false, error} -- never a stack. */
 function verb(fn) {
-  return async (_event, ...args) => {
+  return async (event, ...args) => {
+    if (!mine(event)) {
+      return { ok: false, error: "unauthorized ipc sender", code: "forbidden_sender" };
+    }
     try {
       return { ok: true, value: await fn(...args) };
     } catch (e) {
@@ -155,11 +163,13 @@ function wireIpc() {
   }));
   ipcMain.handle("desk:setup-restart", verb((mode) => need().restart(mode === "now" ? "now" : "idle")));
   ipcMain.handle("desk:setup-verify", verb(() => need().verify()));
-  ipcMain.on("desk:setup-done", () => {
+  ipcMain.on("desk:setup-done", (event) => {
+    if (!mine(event)) return;
     if (deps.openAwsh) deps.openAwsh();
     if (win && !win.isDestroyed()) win.close();
   });
-  ipcMain.on("desk:setup-close", () => {
+  ipcMain.on("desk:setup-close", (event) => {
+    if (!mine(event)) return;
     if (win && !win.isDestroyed()) win.close();
   });
 }
@@ -233,7 +243,7 @@ async function maybeAutoOpen(options = {}) {
   if (alreadyOffered()) return false;
   const distro = resolveFleetDistro().name;
   const l = await spawnRun("wsl.exe", ["-l", "--running", "--quiet"], { timeoutMs: 20_000 });
-  const running = Buffer.from(l.stdout, "utf8").toString().replace(/\0/g, "").split(/\r?\n/).map((s) => s.trim());
+  const running = parseWslList(l.stdout);
   if (!running.includes(distro)) return false;
   const w = getWizard();
   if (!w) return false;
@@ -249,4 +259,4 @@ function isSetupWindowOpen() {
   return Boolean(win && !win.isDestroyed());
 }
 
-module.exports = { createSetupWindow, maybeAutoOpen, isSetupWindowOpen, engineSource };
+module.exports = { createSetupWindow, maybeAutoOpen, isSetupWindowOpen, engineSource, isAwnixHost, resolveSetupTarget };

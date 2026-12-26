@@ -121,20 +121,30 @@ DATA_DIR = Path(
 DB_PATH = Path(os.environ.get("AITHER_NEXUS_DB", str(DATA_DIR / "nexus.db")))
 UPSTREAM_TIMEOUT = float(os.environ.get("AITHER_NEXUS_UPSTREAM_TIMEOUT", "0.75"))
 
+_NEXUS_MESH_HOST = os.environ.get("AWNIX_5090_HOST", "").strip()
+if not _NEXUS_MESH_HOST:
+    try:
+        from awnix_mesh_config import get_gpu_host
+        _NEXUS_MESH_HOST = get_gpu_host()
+    except Exception:
+        _NEXUS_MESH_HOST = ""
+
+_default_nexus_upstreams = "http://127.0.0.1:8122" + (f",http://{_NEXUS_MESH_HOST}:8122" if _NEXUS_MESH_HOST else "")
 NEXUS_UPSTREAMS: List[str] = [
     u.strip().rstrip("/")
     for u in os.environ.get(
         "AITHER_NEXUS_UPSTREAMS",
-        "http://127.0.0.1:8122,http://100.64.0.2:8122",
+        _default_nexus_upstreams,
     ).split(",")
     if u.strip()
 ]
 
+_default_retrieval_upstreams = "https://127.0.0.1:8171" + (f",https://{_NEXUS_MESH_HOST}:8171" if _NEXUS_MESH_HOST else "")
 RETRIEVAL_UPSTREAMS: List[str] = [
     u.strip().rstrip("/")
     for u in os.environ.get(
         "AITHER_RETRIEVAL_UPSTREAMS",
-        "https://127.0.0.1:8171,https://100.64.0.2:8171",
+        _default_retrieval_upstreams,
     ).split(",")
     if u.strip()
 ]

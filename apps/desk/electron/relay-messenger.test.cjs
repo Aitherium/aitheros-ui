@@ -275,3 +275,51 @@ test("bridge-server mounts /business/relay/* behind bearer auth and business-win
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("UI-08: relay-messenger omits internal { ca } for public relay.aitherium.com and injects it for 127.0.0.1", async () => {
+  const EventEmitter = require("node:events");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "relay-ca-scope-"));
+  const caPath = path.join(tmp, "ca-chain.pem");
+  fs.writeFileSync(caPath, "FAKE-INTERNAL-CA");
+  const prevCa = process.env.DESK_INTERNAL_CA;
+  process.env.DESK_INTERNAL_CA = caPath;
+
+  const seenOpts = [];
+  const fakeHttps = {
+    request(opts, cb) {
+      seenOpts.push(opts);
+      const req = new EventEmitter();
+      req.write = () => {};
+      req.destroy = () => {};
+      req.end = () => {
+        const res = new EventEmitter();
+        res.statusCode = 200;
+        cb(res);
+        res.emit("data", Buffer.from(JSON.stringify({ ok: true })));
+        res.emit("end");
+      };
+      return req;
+    },
+  };
+
+  try {
+    const pubRes = await relayMessenger.httpJson("GET", "https://relay.aitherium.com/api/relay/v1/channels", {
+      httpsImpl: fakeHttps,
+    });
+    assert.equal(pubRes.ok, true);
+    assert.equal(seenOpts[0].hostname, "relay.aitherium.com");
+    assert.equal(seenOpts[0].ca, undefined, "public HTTPS relay must NOT override system root CAs with internal CA");
+
+    const localRes = await relayMessenger.httpJson("GET", "https://127.0.0.1:8443/api/relay/v1/channels", {
+      httpsImpl: fakeHttps,
+    });
+    assert.equal(localRes.ok, true);
+    assert.equal(seenOpts[1].hostname, "127.0.0.1");
+    assert.ok(Buffer.isBuffer(seenOpts[1].ca), "loopback HTTPS endpoint must receive internal { ca }");
+    assert.equal(seenOpts[1].ca.toString(), "FAKE-INTERNAL-CA");
+  } finally {
+    if (prevCa === undefined) delete process.env.DESK_INTERNAL_CA;
+    else process.env.DESK_INTERNAL_CA = prevCa;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

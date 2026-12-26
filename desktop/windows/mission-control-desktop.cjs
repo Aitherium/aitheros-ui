@@ -19,8 +19,7 @@ const MC_STUDIO_FALLBACK = "https://app.aitherium.com/studio?mode=media";
 function resolveServerScript() {
   const candidates = [
     path.resolve(__dirname, "..", "linux", "awnix-mission-control-server"),
-    "D:\\aitheros-ui\\desktop\\linux\\awnix-mission-control-server",
-    "/var/mnt/d/aitheros-ui/desktop/linux/awnix-mission-control-server",
+    ...(process.env.AITHER_UI_ROOT ? [path.join(process.env.AITHER_UI_ROOT, "desktop", "linux", "awnix-mission-control-server")] : []),
   ];
   for (const p of candidates) {
     try {

@@ -2496,8 +2496,7 @@ function createEncasingShell({
     }
     const candidates = [
       path.join(__dirname, "..", "..", "..", "desktop", "windows", filename),
-      `D:\\aitheros-ui\\desktop\\windows\\${filename}`,
-      `/var/mnt/d/aitheros-ui/desktop/windows/${filename}`,
+      ...(process.env.AITHER_UI_ROOT ? [path.join(process.env.AITHER_UI_ROOT, "desktop", "windows", filename)] : []),
     ];
     for (const p of candidates) {
       try {
@@ -2931,13 +2930,14 @@ function createEncasingShell({
       const preset = cmd.slice("fusion.preset:".length).trim().toLowerCase();
       if (["sovereign", "balanced", "max"].includes(preset)) {
         const https = require("node:https");
+        const { internalCaOptions } = require("./internal-ca.cjs");
         const payload = JSON.stringify({ preset });
         const req = https.request({
           hostname: "127.0.0.1",
           port: 8150,
           path: "/v1/fusion/policy",
           method: "PUT",
-          rejectUnauthorized: false,
+          ...internalCaOptions(),
           headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload) },
         }, (res) => {
           res.resume();

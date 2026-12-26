@@ -52,12 +52,9 @@ const castConfig = require("./cast-config.cjs");
  *  lyra-wiki, aitherium) — a "fixed" roster that was still a stub of the owner's actual
  *  fleet, just a bigger one. */
 const GENERATED_ROSTER_FILE = path.join(__dirname, "agent-roster.generated.json");
-// Overridable because Desk and the monorepo can live on different drives/paths per
-// machine (this repo's own storage-topology doctrine: C:\AitherOS-Fresh is canonical,
-// D:\AitherOS-Fresh is not — a sibling module here, aithershell-export.cjs, still hardcodes
-// the stale D: path; not fixed here, out of scope for this change, flagged for follow-up).
-const AITHEROS_REPO_ROOT = process.env.AITHEROS_REPO_ROOT || "C:\\AitherOS-Fresh";
-const LIBRARY_PACKS_DIR = path.join(AITHEROS_REPO_ROOT, "AitherOS", "Library", "packs");
+// Overridable via AITHEROS_REPO_ROOT / AITHEROS_ROOT when a local monorepo checkout exists.
+const AITHEROS_REPO_ROOT = process.env.AITHEROS_REPO_ROOT || process.env.AITHEROS_ROOT || "";
+const LIBRARY_PACKS_DIR = AITHEROS_REPO_ROOT ? path.join(AITHEROS_REPO_ROOT, "AitherOS", "Library", "packs") : "";
 const FALLBACK_AGENTS = ["aither"]; // deliberately minimal — a visible sign BOTH sources failed
 
 function sovereignAgentsFromGeneratedMirror() {
@@ -71,6 +68,7 @@ function sovereignAgentsFromGeneratedMirror() {
 }
 
 function packAgentsFromLibrary() {
+  if (!LIBRARY_PACKS_DIR) return [];
   let entries;
   try {
     entries = fs.readdirSync(LIBRARY_PACKS_DIR, { withFileTypes: true });
