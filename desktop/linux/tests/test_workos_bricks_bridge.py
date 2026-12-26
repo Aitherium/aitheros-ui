@@ -1316,3 +1316,74 @@ def test_g19_uprize_desktop_http_workos_strict_validation_and_utf8(tmp_path: Pat
         assert code_u == 400 and doc_u.get("ok") is False and "UTF-8" in doc_u.get("error", "")
     finally:
         srv.stop()
+
+
+def test_awdit_verify_distinguishes_rc1_error_from_tampered(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """rc == 1 without valid JSON verdict output must report status='error', not 'tampered'."""
+    log = tmp_path / "awdit" / "workos.jsonl"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text('{"event":"boot"}\n', encoding="utf-8")
+
+    monkeypatch.setattr(bridge, "_find_binary", lambda name, _h=None: "/usr/bin/awdit" if name == "awdit" else "")
+
+    # 1. rc == 1 crash (ModuleNotFoundError) with empty stdout -> status == "error", ok is False
+    monkeypatch.setattr(
+        bridge,
+        "_run_cli",
+        lambda _argv, timeout=4.0: {
+            "returncode": 1,
+            "stdout": "",
+            "stderr": "Traceback (most recent call last):\nModuleNotFoundError: No module named 'awdit'",
+            "error": "",
+        },
+    )
+    err_res = bridge.awdit_verify(home=tmp_path, log_path=log)
+    assert err_res["ok"] is False
+    assert err_res["verified"] is False
+    assert err_res["status"] == "error"
+    assert err_res["exit_code"] == 1
+    assert "ModuleNotFoundError" in err_res["detail"]
+    assert "ModuleNotFoundError" in err_res["error"]
+
+    # 2. rc == 1 with non-JSON stdout or empty JSON dict -> status == "error"
+    for bad_stdout in ("not json at all", "{}"):
+        monkeypatch.setattr(
+            bridge,
+            "_run_cli",
+            lambda _argv, timeout=4.0, _out=bad_stdout: {
+                "returncode": 1,
+                "stdout": _out,
+                "stderr": "unexpected failure",
+                "error": "",
+            },
+        )
+        bad_res = bridge.awdit_verify(home=tmp_path, log_path=log)
+        assert bad_res["ok"] is False
+        assert bad_res["verified"] is False
+        assert bad_res["status"] == "error"
+
+    # 3. rc == 1 with valid JSON tamper verdict payload -> status == "tampered", ok is True
+    monkeypatch.setattr(
+        bridge,
+        "_run_cli",
+        lambda _argv, timeout=4.0: {
+            "returncode": 1,
+            "stdout": json.dumps({
+                "ok": False,
+                "count": 3,
+                "head": "deadbeef",
+                "anchored": False,
+                "problems": ["line 2 hash mismatch"],
+            }),
+            "stderr": "",
+            "error": "",
+        },
+    )
+    tamper_res = bridge.awdit_verify(home=tmp_path, log_path=log)
+    assert tamper_res["ok"] is True
+    assert tamper_res["verified"] is False
+    assert tamper_res["status"] == "tampered"
+    assert tamper_res["exit_code"] == 1
+    assert tamper_res["count"] == 3
+    assert tamper_res["problems"] == ["line 2 hash mismatch"]
+

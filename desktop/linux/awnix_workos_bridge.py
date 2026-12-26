@@ -1372,15 +1372,29 @@ def awdit_verify(home: Optional[Any] = None, log_path: Optional[Any] = None) -> 
         except Exception:
             pass
 
+    has_verdict_json = bool(parsed) and (
+        "ok" in parsed or "problems" in parsed or "count" in parsed
+    )
+    err_detail = (run.get("stderr") or run.get("error") or "").strip()[:200]
+
     if rc == 0:
         status = "verified"
+        call_ok = True
     elif rc == 1:
-        status = "tampered"
+        if has_verdict_json and parsed.get("ok") is not True:
+            status = "tampered"
+            call_ok = True
+        else:
+            status = "error"
+            call_ok = False
+            if not err_detail:
+                err_detail = (run.get("stdout") or f"awdit_exit_{rc}").strip()[:200]
     else:
         status = "missing" if not lg.is_file() else "unjudged"
+        call_ok = True
 
-    return {
-        "ok": True,
+    res: Dict[str, Any] = {
+        "ok": call_ok,
         "verified": rc == 0,
         "status": status,
         "exit_code": rc,
@@ -1388,10 +1402,13 @@ def awdit_verify(home: Optional[Any] = None, log_path: Optional[Any] = None) -> 
         "head": str(parsed.get("head") or ""),
         "anchored": bool(parsed.get("anchored", False)),
         "problems": parsed.get("problems") if isinstance(parsed.get("problems"), list) else [],
-        "detail": (run["stderr"] or "").strip()[:200],
+        "detail": err_detail,
         "log_path": str(lg),
         "log_exists": lg.is_file(),
     }
+    if not call_ok:
+        res["error"] = err_detail or f"awdit_exit_{rc}"
+    return res
 
 
 def awdit_tail(
