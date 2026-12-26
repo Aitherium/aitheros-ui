@@ -27,8 +27,10 @@ from typing import Any, Dict, List, Tuple
 import pytest
 
 LINUX_DIR = Path(__file__).resolve().parent.parent
-if str(LINUX_DIR) not in sys.path:
-    sys.path.insert(0, str(LINUX_DIR))
+_LINUX_DIR_STR = str(LINUX_DIR)
+if _LINUX_DIR_STR in sys.path:
+    sys.path.remove(_LINUX_DIR_STR)
+sys.path.insert(0, _LINUX_DIR_STR)
 
 import awnix_workos_bridge as bridge  # noqa: E402
 
@@ -52,6 +54,38 @@ class _MockFairiesServer:
         self.domains: List[Dict[str, Any]] = []
         self.connections: List[Dict[str, Any]] = []
         self.warrants: List[Dict[str, Any]] = []
+        self.sessions: List[Dict[str, Any]] = [
+            {"id": "abcdef0123456789", "created_at": "2026-12-26T01:00:00Z", "last_active": "2026-12-26T05:00:00Z", "is_current": True},
+            {"id": "9988776655443322", "created_at": "2026-12-25T10:00:00Z", "last_active": "2026-12-26T04:00:00Z", "is_current": False},
+        ]
+        self.invites: List[Dict[str, Any]] = []
+        self.mfa_policies: Dict[str, Dict[str, Any]] = {
+            "admin": {"role": "admin", "policy": "required", "required": True, "methods": ["webauthn", "totp"], "grace_period_days": 0},
+            "operator": {"role": "operator", "policy": "required", "required": True, "methods": ["webauthn", "totp"], "grace_period_days": 7},
+            "member": {"role": "member", "policy": "nudge", "required": False, "methods": ["webauthn", "totp"], "grace_period_days": 14},
+        }
+        self.radar_policy: Dict[str, Any] = {
+            "tenant_id": "acme",
+            "brute_force_max_attempts": 5,
+            "brute_force_window_s": 900,
+            "impossible_travel_enabled": True,
+            "bot_protection_enabled": True,
+            "block_disposable_email": True,
+            "updated_at": "2026-12-26T06:00:00Z",
+        }
+        self.radar_events: List[Dict[str, Any]] = [
+            {
+                "id": "rad_live_1",
+                "tenant_id": "acme",
+                "event_type": "brute_force_blocked",
+                "verdict": "block",
+                "risk_score": 92.0,
+                "ip_address": "203.0.113.9",
+                "reason": "Max attempts exceeded",
+                "created_at": "2026-12-26T06:10:00Z",
+            },
+        ]
+        self.radar_blocklist: List[Dict[str, Any]] = []
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -70,6 +104,34 @@ class _MockFairiesServer:
                 n = int(self.headers.get("Content-Length") or 0)
                 return json.loads(self.rfile.read(n).decode("utf-8") or "{}") if n else {}
 
+            def _bundle_payload(self, tenant_id: str, device_id: str) -> Dict[str, Any]:
+                return {
+                    "tenant_id": tenant_id,
+                    "issued_at": "2026-12-26T07:00:00Z",
+                    "org_pubkey": "ed25519:LIVE_ORG_PUBKEY_BASE64URL_DEMO",
+                    "enrolled_device_id": device_id or "wkst_live_001",
+                    "signature_alg": "Ed25519",
+                    "signature": "sig_demo_ed25519",
+                    "awbac_policy": {
+                        "roles": {
+                            "viewer": {"grants": ["status:read:*"], "inherits": []},
+                            "admin": {"grants": ["domains:write:*", "radar:write:*"], "inherits": ["viewer"]},
+                        },
+                        "subjects": {"scim-alice": ["admin"]},
+                    },
+                    "awiam_snapshot": {
+                        "tenant_id": tenant_id,
+                        "directory_id": "dir_acme",
+                        "users": [
+                            {"id": "scim-alice", "email": "alice@acme.io", "active": True},
+                        ],
+                        "groups": [{"id": "grp_eng", "name": "Engineering"}],
+                    },
+                    "fga_warrants": [
+                        {"id": "war_bundle_1", "subject": "user:scim-alice", "relation": "admin", "object": f"org:{tenant_id}"},
+                    ],
+                }
+
             def do_GET(self) -> None:
                 p = self.path.split("?", 1)[0]
                 if p == "/v1/workos/status":
@@ -82,6 +144,34 @@ class _MockFairiesServer:
                         "log_streams": 1,
                         "warrants": len(outer.warrants),
                     })
+                    return
+                if p == "/v1/workos/workstation/bundle":
+                    self._send(200, self._bundle_payload("acme", "wkst_live_001"))
+                    return
+                if p == "/auth/webauthn/status":
+                    self._send(200, {
+                        "available": True,
+                        "has_credentials": True,
+                        "credentials": [{"id": "cred_yubi_1", "name": "YubiKey 5C"}],
+                    })
+                    return
+                if p == "/auth/me/sessions":
+                    self._send(200, {"sessions": list(outer.sessions), "count": len(outer.sessions)})
+                    return
+                if p == "/admin/invites":
+                    self._send(200, {"invites": list(outer.invites)})
+                    return
+                if p == "/admin/2fa/policies":
+                    self._send(200, dict(outer.mfa_policies))
+                    return
+                if p == "/v1/workos/radar/policy":
+                    self._send(200, dict(outer.radar_policy))
+                    return
+                if p == "/v1/workos/radar/events":
+                    self._send(200, {"tenant_id": "acme", "events": list(outer.radar_events), "count": len(outer.radar_events)})
+                    return
+                if p == "/v1/workos/radar/blocklist":
+                    self._send(200, {"tenant_id": "acme", "entries": list(outer.radar_blocklist), "blocklist": list(outer.radar_blocklist), "count": len(outer.radar_blocklist)})
                     return
                 if p == "/health/detail":
                     self._send(200, {"status": "healthy", "vault": "unlocked", "value": "SHOULD_NEVER_LEAK"})
@@ -129,9 +219,102 @@ class _MockFairiesServer:
                     return
                 self._send(404, {"error": "not_found"})
 
+            def do_PUT(self) -> None:
+                p = self.path.split("?", 1)[0]
+                body = self._read_json()
+                if p.startswith("/admin/2fa/policies/"):
+                    role = p.rsplit("/", 1)[-1]
+                    pol = {
+                        "role": role,
+                        "policy": body.get("policy", "required"),
+                        "required": bool(body.get("required", body.get("policy") in ("required", "strict"))),
+                        "methods": body.get("methods") or ["webauthn", "totp"],
+                        "grace_period_days": int(body.get("grace_period_days", 0)),
+                        "updated_at": "2026-12-26T07:01:00Z",
+                    }
+                    outer.mfa_policies[role] = pol
+                    self._send(200, {"message": f"Policy updated for role '{role}'", "policy": pol})
+                    return
+                if p == "/v1/workos/radar/policy":
+                    outer.radar_policy.update({k: v for k, v in body.items() if v is not None})
+                    outer.radar_policy["updated_at"] = "2026-12-26T07:02:00Z"
+                    self._send(200, dict(outer.radar_policy))
+                    return
+                self._send(404, {"error": "not_found"})
+
+            def do_DELETE(self) -> None:
+                p = self.path.split("?", 1)[0]
+                if p.startswith("/admin/invites/"):
+                    iid = p.rsplit("/", 1)[-1]
+                    before = len(outer.invites)
+                    outer.invites = [i for i in outer.invites if i.get("id") != iid]
+                    if len(outer.invites) < before:
+                        self._send(200, {"revoked": True, "id": iid})
+                    else:
+                        self._send(404, {"detail": "Invite not found"})
+                    return
+                if p.startswith("/v1/workos/radar/blocklist/"):
+                    eid = p.rsplit("/", 1)[-1]
+                    before = len(outer.radar_blocklist)
+                    outer.radar_blocklist = [e for e in outer.radar_blocklist if e.get("id") != eid]
+                    if len(outer.radar_blocklist) < before:
+                        self._send(200, {"deleted": True, "id": eid, "tenant_id": "acme"})
+                    else:
+                        self._send(404, {"detail": "not_found"})
+                    return
+                self._send(404, {"error": "not_found"})
+
             def do_POST(self) -> None:
                 p = self.path.split("?", 1)[0]
                 body = self._read_json()
+                if p == "/v1/workos/workstation/enroll":
+                    self._send(201, self._bundle_payload(str(body.get("tenant_id") or "acme"), str(body.get("device_id") or "wkst_live_001")))
+                    return
+                if p == "/auth/me/sessions/revoke":
+                    sid = str(body.get("id") or body.get("session_id") or "")
+                    before = len(outer.sessions)
+                    if sid == "all":
+                        outer.sessions = []
+                    else:
+                        outer.sessions = [s for s in outer.sessions if s.get("id") != sid]
+                    revoked = before - len(outer.sessions)
+                    if revoked > 0 or sid == "all":
+                        self._send(200, {"revoked": revoked})
+                    else:
+                        self._send(404, {"detail": "session not found"})
+                    return
+                if p == "/admin/invites":
+                    inv = {
+                        "id": f"inv_live_{len(outer.invites) + 1}",
+                        "email": body.get("email", ""),
+                        "roles": body.get("roles") or ["member"],
+                        "note": body.get("note", ""),
+                        "created_at": "2026-12-26T07:00:00Z",
+                        "expires_at": "2027-01-02T07:00:00Z",
+                        "consumable": True,
+                    }
+                    outer.invites.append(inv)
+                    self._send(201, {"invite": inv})
+                    return
+                if p == "/v1/workos/radar/events":
+                    ev = {"id": f"rad_live_{len(outer.radar_events) + 1}", "created_at": "2026-12-26T07:05:00Z", **body}
+                    outer.radar_events.insert(0, ev)
+                    self._send(201, ev)
+                    return
+                if p == "/v1/workos/radar/blocklist":
+                    et = body.get("entry_type") or body.get("type") or "ip"
+                    entry = {
+                        "id": f"blk_live_{len(outer.radar_blocklist) + 1}",
+                        "tenant_id": body.get("tenant_id") or "acme",
+                        "entry_type": et,
+                        "type": et,
+                        "value": body.get("value", ""),
+                        "reason": body.get("reason", ""),
+                        "created_at": "2026-12-26T07:05:00Z",
+                    }
+                    outer.radar_blocklist.append(entry)
+                    self._send(201, entry)
+                    return
                 if p == "/audit/events":
                     outer.received_audit_events.append(body)
                     self._send(201, {"ok": True, "ingested": True})
@@ -558,7 +741,11 @@ def test_local_sovereign_sqlite_fallback_and_0600_permissions(tmp_path: Path) ->
     assert good_link["ok"] is True and good_link["mode"] == "local-sovereign"
 
     # SSO connection + FGA warrant + fail-closed check
-    c = bridge.workos_create_sso_connection({"name": "Keycloak OIDC", "connection_type": "oidc", "tenant_id": "org1", "domains": ["corp.example"]}, home=tmp_path, server_url=offline)
+    c = bridge.workos_create_sso_connection(
+        {"name": "Keycloak OIDC", "connection_type": "oidc", "tenant_id": "org1", "domains": ["corp.example"]},
+        home=tmp_path,
+        server_url=offline,
+    )
     assert c["ok"] is True and c["mode"] == "local-sovereign"
     conns = bridge.workos_list_sso_connections("org1", home=tmp_path, server_url=offline)
     assert conns["count"] == 1
@@ -605,13 +792,19 @@ def test_uprize_desktop_http_workos_routes_end_to_end(tmp_path: Path, monkeypatc
         code, sc_list = _http_req("GET", f"{base}/api/workos/sso/connections?tenant_id=t1")
         assert code == 200 and sc_list["count"] == 1
 
-        # 6. IAM principals & sync
+        # 6. IAM principals & sync (including UI revoke-by-principal-id without token)
         if shutil.which("awiam"):
             code, iam_add = _http_req("POST", f"{base}/api/workos/iam/principals", {"action": "add", "id": "eve", "email": "eve@uprize.test"})
             assert code == 200 and iam_add["ok"] is True
             code, iam_list = _http_req("GET", f"{base}/api/workos/iam/principals")
             assert code == 200 and any(p["id"] == "eve" for p in iam_list["principals"])
-            code, iam_sync = _http_req("POST", f"{base}/api/workos/iam/sync", {"snapshot": {"users": [{"id": "frank", "email": "frank@uprize.test", "active": True}]}})
+            code, iam_rev = _http_req("POST", f"{base}/api/workos/iam/principals", {"action": "revoke", "id": "eve", "principal_id": "eve"})
+            assert code == 200 and iam_rev["ok"] is True and iam_rev["active"] is False
+            code, iam_sync = _http_req(
+                "POST",
+                f"{base}/api/workos/iam/sync",
+                {"snapshot": {"users": [{"id": "frank", "email": "frank@uprize.test", "active": True}]}},
+            )
             assert code == 200 and iam_sync["ok"] is True and "frank" in iam_sync["added"]
 
         # 7. RBAC explain & FGA warrants
@@ -629,7 +822,11 @@ def test_uprize_desktop_http_workos_routes_end_to_end(tmp_path: Path, monkeypatc
 
         # 8. Audit append, tail, verify
         if shutil.which("awdit"):
-            code, a_app = _http_req("POST", f"{base}/api/workos/audit/append", {"event": "workstation.boot", "actor": "eve", "action": "boot", "target": "uprizeos", "outcome": "allow"})
+            code, a_app = _http_req(
+                "POST",
+                f"{base}/api/workos/audit/append",
+                {"event": "workstation.boot", "actor": "eve", "action": "boot", "target": "uprizeos", "outcome": "allow"},
+            )
             assert code == 200 and a_app["ok"] is True
             code, a_ver = _http_req("GET", f"{base}/api/workos/audit/verify")
             assert code == 200 and a_ver["verified"] is True
@@ -643,5 +840,344 @@ def test_uprize_desktop_http_workos_routes_end_to_end(tmp_path: Path, monkeypatc
         assert code == 200 and vs["verified"] is False and vs["status"] == "unjudged"
         code, sm = _http_req("GET", f"{base}/api/workos/secrets/metadata")
         assert code == 200 and sm["ok"] is True and sm["values_redacted"] is True
+
+        # 10. 1-click workstation enrollment (P0-3)
+        code, en = _http_req("POST", f"{base}/api/workos/enroll", {"tenant_id": "t1", "org_name": "Uprize Corp"})
+        assert code == 200 and en["ok"] is True and en["enrolled"] is True
+        assert en["tenant_id"] == "t1" and en["org_name"] == "Uprize Corp"
+        assert en["posture"]["enrolled"] is True
+        assert en["bricks_initialized_count"] >= 3  # awbac policy, awshare, awpermit always initialized even without CLIs
+
+        # 11. AuthKit routes (P1-1)
+        code, ak_st = _http_req("GET", f"{base}/api/workos/authkit/status?tenant_id=t1")
+        assert code == 200 and ak_st["ok"] is True and len(ak_st["mfa_policies"]) >= 3
+        code, ak_inv = _http_req("POST", f"{base}/api/workos/authkit/invites", {"email": "new@uprize.test", "role": "operator", "tenant_id": "t1"})
+        assert code == 200 and ak_inv["ok"] is True and ak_inv["invite"]["email"] == "new@uprize.test"
+        code, ak_invs = _http_req("GET", f"{base}/api/workos/authkit/invites?tenant_id=t1")
+        assert code == 200 and ak_invs["count"] == 1
+        code, ak_mfa = _http_req("POST", f"{base}/api/workos/authkit/mfa-policy", {"role": "member", "required": True, "methods": ["webauthn", "totp"], "tenant_id": "t1"})
+        assert code == 200 and ak_mfa["ok"] is True and ak_mfa["policy"]["required"] is True
+        code, ak_mfa_get = _http_req("GET", f"{base}/api/workos/authkit/mfa-policy?tenant_id=t1")
+        assert code == 200 and any(p["role"] == "member" and p["required"] is True for p in ak_mfa_get["policies"])
+        code, ak_ses = _http_req("GET", f"{base}/api/workos/authkit/sessions?tenant_id=t1")
+        assert code == 200 and ak_ses["ok"] is True
+        code, ak_rev = _http_req("POST", f"{base}/api/workos/authkit/sessions/revoke", {"session_id": "all", "tenant_id": "t1"})
+        assert code == 200 and ak_rev["ok"] is True
+
+        # 12. Radar routes (P1-2) including POST action:"remove" AND HTTP DELETE
+        code, r_pol = _http_req("GET", f"{base}/api/workos/radar/policy?tenant_id=t1")
+        assert code == 200 and r_pol["ok"] is True and "awwall" in r_pol
+        code, r_upd = _http_req("POST", f"{base}/api/workos/radar/policy", {"tenant_id": "t1", "brute_force_max_attempts": 3, "bot_protection_enabled": True})
+        assert code == 200 and r_upd["ok"] is True and r_upd["policy"]["brute_force_max_attempts"] == 3
+        code, r_add1 = _http_req("POST", f"{base}/api/workos/radar/blocklist", {"entry_type": "ip", "value": "198.51.100.7", "reason": "brute_force", "tenant_id": "t1"})
+        assert code == 200 and r_add1["ok"] is True
+        code, r_add2 = _http_req("POST", f"{base}/api/workos/radar/blocklist", {"entry_type": "domain", "value": "spam.example", "reason": "disposable", "tenant_id": "t1"})
+        assert code == 200 and r_add2["ok"] is True
+        code, r_bl = _http_req("GET", f"{base}/api/workos/radar/blocklist?tenant_id=t1")
+        assert code == 200 and r_bl["count"] == 2
+        # Remove via POST action="remove"
+        code, r_rm1 = _http_req("POST", f"{base}/api/workos/radar/blocklist", {"action": "remove", "id": r_add1["entry"]["id"], "tenant_id": "t1"})
+        assert code == 200 and r_rm1["ok"] is True and r_rm1["removed"] is True
+        # Remove via HTTP DELETE
+        code, r_rm2 = _http_req("DELETE", f"{base}/api/workos/radar/blocklist?id={r_add2['entry']['id']}&tenant_id=t1")
+        assert code == 200 and r_rm2["ok"] is True and r_rm2["removed"] is True
+        code, r_bl2 = _http_req("GET", f"{base}/api/workos/radar/blocklist?tenant_id=t1")
+        assert code == 200 and r_bl2["count"] == 0
+        code, r_evs = _http_req("GET", f"{base}/api/workos/radar/events?tenant_id=t1&limit=20")
+        assert code == 200 and r_evs["ok"] is True and r_evs["count"] >= 2
     finally:
         srv.stop()
+
+
+# ── 7. Smart FAIRIES Server Discovery (P0-1) ─────────────────────────────────
+
+def test_smart_discovery_override_never_probes_network_and_candidate_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bridge._clear_discovery_cache()
+    calls: List[str] = []
+    real_http = bridge._http
+
+    def _spy_http(method: str, url: str, home_dir: Path, **kw: Any) -> Dict[str, Any]:
+        calls.append(url)
+        return real_http(method, url, home_dir, **kw)
+
+    monkeypatch.setattr(bridge, "_http", _spy_http)
+    # 1. Explicit env var MUST return immediately with ZERO probe calls
+    monkeypatch.setenv("AWNIX_WORKOS_SERVER_URL", "http://127.0.0.1:1")
+    monkeypatch.setenv("AWNIX_SECRETS_URL", "http://127.0.0.1:2")
+    assert bridge._resolve_server_url(None, tmp_path) == "http://127.0.0.1:1"
+    assert bridge._resolve_secrets_url(None, tmp_path) == "http://127.0.0.1:2"
+    assert calls == []
+
+    # 2. AITHER_WORKOS_SERVER_URL override also skips probing
+    monkeypatch.delenv("AWNIX_WORKOS_SERVER_URL", raising=False)
+    monkeypatch.setenv("AITHER_WORKOS_SERVER_URL", "http://127.0.0.1:3")
+    assert bridge._resolve_server_url(None, tmp_path) == "http://127.0.0.1:3"
+    assert calls == []
+
+    # 3. Candidate probing order when NO explicit override is set
+    for k in ("AWNIX_WORKOS_SERVER_URL", "AITHER_WORKOS_SERVER_URL", "AITHER_IDENTITY_URL", "FAIRIES_SERVER_URL", "AWNIX_SECRETS_URL", "AITHER_SECRETS_URL"):
+        monkeypatch.delenv(k, raising=False)
+    srv = _MockFairiesServer()
+    try:
+        monkeypatch.setattr(bridge, "FAIRIES_IDENTITY_CANDIDATES", ("http://127.0.0.1:1", srv.url, "http://127.0.0.1:2"))
+        monkeypatch.setattr(bridge, "FAIRIES_SECRETS_CANDIDATES", ("http://127.0.0.1:1", srv.url))
+        bridge._clear_discovery_cache()
+        resolved_id = bridge._resolve_server_url(None, tmp_path)
+        resolved_sec = bridge._resolve_secrets_url(None, tmp_path)
+        assert resolved_id == srv.url
+        assert resolved_sec == srv.url
+        assert calls[0] == "http://127.0.0.1:1/v1/workos/status"
+        assert calls[1] == f"{srv.url}/v1/workos/status"
+    finally:
+        srv.close()
+
+    # 4. Internal CA bundle detection works for non-loopback HTTPS URLs
+    fake_ca = tmp_path / ".aither" / "tls" / "ca-bundle-with-fleet.pem"
+    fake_ca.parent.mkdir(parents=True, exist_ok=True)
+    fake_ca.write_text("", encoding="utf-8")
+    monkeypatch.delenv("AITHER_CA_BUNDLE", raising=False)
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    assert bridge._find_ca_bundle(tmp_path) == str(fake_ca)
+
+
+# ── 8. 1-Click Workstation Enrollment & Policy Bootstrap (P0-3) ──────────────
+
+@pytest.mark.skipif(
+    not all(shutil.which(b) for b in ("awseal", "awiam", "awbac", "awdit")),
+    reason="aw* sovereign brick binaries not installed",
+)
+def test_workstation_enroll_real_bricks_local_and_fairies_live(tmp_path: Path) -> None:
+    offline = "http://127.0.0.1:1"
+    # 1. First run offline (local-sovereign) bootstraps all 6 brick stores cleanly
+    en1 = bridge.workos_enroll_workstation(tenant_id="acme", org_name="Acme Corp", server_url=offline, home=tmp_path)
+    assert en1["ok"] is True
+    assert en1["enrolled"] is True
+    assert en1["mode"] == "local-sovereign"
+    assert en1["tenant_id"] == "acme"
+    assert len(en1["org_pubkey"]) == 64
+    assert en1["bricks_initialized"]["awseal"]["sealed"] is True
+    assert en1["bricks_initialized"]["awbac"]["initialized"] is True
+    assert en1["bricks_initialized"]["awiam"]["principals_count"] >= 1
+    assert en1["bricks_initialized"]["awdit"]["initialized"] is True
+    assert en1["bricks_initialized"]["awshare"]["initialized"] is True
+    assert en1["bricks_initialized"]["awpermit"]["initialized"] is True
+    assert en1["posture"]["enrolled"] is True
+    assert en1["posture"]["bricks_initialized"] == 6
+
+    # Real awseal verify succeeds on BOTH ~/.config/awnix/workos/ and policy/
+    workos_dir = tmp_path / ".config" / "awnix" / "workos"
+    ver_root = bridge.awseal_verify(workos_dir, expected_key=en1["workstation_pubkey"], home=tmp_path)
+    assert ver_root["verified"] is True and ver_root["key_trusted"] is True
+    trust = bridge.get_trust_status(home=tmp_path)
+    assert trust["policy_seal"]["verified"] is True
+
+    # Real awbac explain uses bootstrapped least-privilege policy
+    op = bridge._local_operator_id()
+    assert bridge.awbac_explain(op, "domains:write", "acme", home=tmp_path)["allowed"] is True
+    assert bridge.awbac_explain("workstation:local", "domains:write", "acme", home=tmp_path)["allowed"] is False
+
+    # Real awdit verify proves intact workstation.enrolled audit chain
+    aud_ver = bridge.awdit_verify(home=tmp_path)
+    assert aud_ver["verified"] is True and aud_ver["count"] >= 1
+    aud_tail = bridge.awdit_tail(limit=10, home=tmp_path, server_url=offline)
+    assert any(r.get("event") == "workstation.enrolled" for r in aud_tail["records"])
+
+    # 2. Second run is strictly idempotent (same key & device_id, seal remains valid)
+    en2 = bridge.workos_enroll_workstation(tenant_id="acme", org_name="Acme Corp", server_url=offline, home=tmp_path)
+    assert en2["ok"] is True and en2["enrolled"] is True
+    assert en2["org_pubkey"] == en1["org_pubkey"]
+    assert en2["enrolled_device_id"] == en1["enrolled_device_id"]
+    assert bridge.awseal_verify(workos_dir, expected_key=en2["workstation_pubkey"], home=tmp_path)["verified"] is True
+
+    # 3. Live FAIRIES enrollment syncs signed bundle (policy, awiam snapshot, fga warrants, org_pubkey)
+    live_home = tmp_path / "live_home"
+    srv = _MockFairiesServer()
+    try:
+        en_live = bridge.workos_enroll_workstation(tenant_id="acme", org_name="Acme Corp", server_url=srv.url, home=live_home)
+        assert en_live["ok"] is True
+        assert en_live["mode"] == "fairies-live"
+        assert en_live["org_pubkey"] == "ed25519:LIVE_ORG_PUBKEY_BASE64URL_DEMO"
+        assert en_live["signature_alg"] == "Ed25519"
+        principals = bridge.awiam_list_principals(home=live_home)
+        assert any(p["id"] == "scim-alice" for p in principals["principals"])
+        assert bridge.awbac_explain("scim-alice", "domains:write", "acme", home=live_home)["allowed"] is True
+    finally:
+        srv.close()
+
+
+def test_workstation_enroll_graceful_without_aw_binaries_ci_runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """CI runner simulation: ZERO aw* binaries installed anywhere -> must NEVER fail hard with 500."""
+    monkeypatch.setattr(bridge, "_find_binary", lambda *_a, **_kw: "")
+    en = bridge.workos_enroll_workstation(tenant_id="ci-org", org_name="CI Runner", server_url="http://127.0.0.1:1", home=tmp_path)
+    assert en["ok"] is True
+    assert en["enrolled"] is True
+    assert en["mode"] == "local-sovereign"
+    assert en["bricks_ready"] == 0
+    for name in ("awseal", "awbac", "awiam", "awdit", "awshare", "awpermit"):
+        assert en["bricks_initialized"][name]["available"] is False
+    # Policy JSON, config.json, awshare/awpermit dirs, and 0600 SQLite DB still created cleanly
+    assert (tmp_path / ".config" / "awnix" / "workos" / "awbac-policy.json").is_file()
+    assert (tmp_path / ".config" / "awnix" / "workos" / "config.json").is_file()
+    assert (tmp_path / ".local" / "share" / "awnix" / "awshare").is_dir()
+    assert (tmp_path / ".local" / "share" / "awnix" / "awpermit").is_dir()
+    # Radar policy also gracefully reports awwall available=False without crashing
+    rad = bridge.workos_radar_get_policy("ci-org", home=tmp_path, server_url="http://127.0.0.1:1")
+    assert rad["ok"] is True and rad["awwall"]["available"] is False
+
+
+# ── 9. AuthKit (P1-1) & Radar (P1-2) Live Proxy + Local SQLite Fallback ──────
+
+def test_authkit_and_radar_fairies_live_and_local_fallback(tmp_path: Path) -> None:
+    # A. FAIRIES live proxy
+    srv = _MockFairiesServer()
+    try:
+        st = bridge.workos_authkit_status("acme", home=tmp_path, server_url=srv.url)
+        assert st["ok"] is True and st["mode"] == "fairies-live"
+        assert st["webauthn"]["available"] is True and st["webauthn"]["passkeys_count"] == 1
+        assert st["sessions_count"] == 2
+
+        ses = bridge.workos_authkit_list_sessions("acme", home=tmp_path, server_url=srv.url)
+        assert ses["ok"] is True and ses["mode"] == "fairies-live" and ses["count"] == 2
+        rev = bridge.workos_authkit_revoke_session("9988776655443322", "acme", home=tmp_path, server_url=srv.url)
+        assert rev["ok"] is True and rev["mode"] == "fairies-live" and rev["revoked"] is True
+        assert bridge.workos_authkit_list_sessions("acme", home=tmp_path, server_url=srv.url)["count"] == 1
+
+        inv = bridge.workos_authkit_create_invite("carol@acme.io", "operator", "acme", home=tmp_path, server_url=srv.url)
+        assert inv["ok"] is True and inv["mode"] == "fairies-live" and inv["invite"]["role"] == "operator"
+        invs = bridge.workos_authkit_list_invites("acme", home=tmp_path, server_url=srv.url)
+        assert invs["count"] == 1
+        inv_rev = bridge.workos_authkit_revoke_invite(inv["invite"]["id"], "acme", home=tmp_path, server_url=srv.url)
+        assert inv_rev["ok"] is True and inv_rev["revoked"] is True
+
+        mfa_upd = bridge.workos_authkit_set_mfa_policy("member", True, ["webauthn", "totp"], "acme", home=tmp_path, server_url=srv.url)
+        assert mfa_upd["ok"] is True and mfa_upd["mode"] == "fairies-live" and mfa_upd["policy"]["required"] is True
+
+        r_pol = bridge.workos_radar_get_policy("acme", home=tmp_path, server_url=srv.url)
+        assert r_pol["ok"] is True and r_pol["mode"] == "fairies-live" and "awwall" in r_pol
+        r_upd = bridge.workos_radar_update_policy({"brute_force_max_attempts": 4, "block_disposable_email": False}, "acme", home=tmp_path, server_url=srv.url)
+        assert r_upd["ok"] is True and r_upd["mode"] == "fairies-live" and r_upd["policy"]["brute_force_max_attempts"] == 4
+        assert r_upd["policy"]["block_disposable_email"] is False
+
+        r_evs = bridge.workos_radar_list_events("acme", home=tmp_path, server_url=srv.url)
+        assert r_evs["ok"] is True and r_evs["mode"] == "fairies-live" and r_evs["count"] == 1
+
+        r_add = bridge.workos_radar_add_blocklist_entry("ip", "203.0.113.42", "credential_stuffing", "acme", home=tmp_path, server_url=srv.url)
+        assert r_add["ok"] is True and r_add["mode"] == "fairies-live"
+        r_bl = bridge.workos_radar_list_blocklist("acme", home=tmp_path, server_url=srv.url)
+        assert r_bl["count"] == 1
+        r_rm = bridge.workos_radar_remove_blocklist_entry(r_add["entry"]["id"], tenant_id="acme", home=tmp_path, server_url=srv.url)
+        assert r_rm["ok"] is True and r_rm["mode"] == "fairies-live" and r_rm["removed"] is True
+    finally:
+        srv.close()
+
+    # B. Local-sovereign SQLite fallback + fail-closed validation
+    offline = "http://127.0.0.1:1"
+    local_home = tmp_path / "offline_home"
+    assert bridge.workos_authkit_create_invite("not-an-email", "member", "t2", home=local_home, server_url=offline)["ok"] is False
+    assert bridge.workos_radar_add_blocklist_entry("ip", "not-an-ip", "", "t2", home=local_home, server_url=offline)["ok"] is False
+    assert bridge.workos_radar_add_blocklist_entry("unknown_type", "x", "", "t2", home=local_home, server_url=offline)["ok"] is False
+
+    inv_l = bridge.workos_authkit_create_invite("dave@local.test", "admin", "t2", home=local_home, server_url=offline)
+    assert inv_l["ok"] is True and inv_l["mode"] == "local-sovereign"
+    db_file = local_home / ".local" / "share" / "awnix" / "workos-local.db"
+    assert stat.S_IMODE(os.stat(db_file).st_mode) == 0o600
+
+    # Local awiam session surfaces in AuthKit sessions without leaking raw token, and revokes cleanly
+    if shutil.which("awiam"):
+        bridge.awiam_add_principal("dave", email="dave@local.test", home=local_home)
+        tok_res = bridge.awiam_issue_token("dave", home=local_home)
+        assert tok_res["ok"] is True
+        raw_tok = tok_res["token"]
+        ses_l = bridge.workos_authkit_list_sessions("t2", home=local_home, server_url=offline)
+        assert ses_l["ok"] is True and ses_l["count"] >= 1
+        assert raw_tok not in json.dumps(ses_l)  # Raw token NEVER leaked
+        sid = ses_l["sessions"][0]["session_id"]
+        rev_l = bridge.workos_authkit_revoke_session(sid, "t2", home=local_home, server_url=offline)
+        assert rev_l["ok"] is True and rev_l["revoked"] is True
+        assert bridge.workos_authkit_list_sessions("t2", home=local_home, server_url=offline)["count"] == 0
+
+
+def test_remote_404_falls_back_to_local_revoke_and_remove(tmp_path: Path) -> None:
+    """Create-local -> revoke/remove when remote server returns 404 (partial server or offline-created entry)."""
+    offline = "http://127.0.0.1:1"
+    tid = "t404"
+
+    # 1. Create invite, local SQLite session, and Radar blocklist entry offline
+    inv = bridge.workos_authkit_create_invite("local404@acme.test", "operator", tid, home=tmp_path, server_url=offline)
+    assert inv["ok"] is True and inv["mode"] == "local-sovereign"
+    inv_id = inv["invite"]["id"]
+
+    blk = bridge.workos_radar_add_blocklist_entry("ip", "198.51.100.44", "offline_rule", tid, home=tmp_path, server_url=offline)
+    assert blk["ok"] is True and blk["mode"] == "local-sovereign"
+    blk_id = blk["entry"]["id"]
+
+    conn = bridge._open_db(tmp_path)
+    try:
+        now = bridge._now_iso()
+        conn.execute(
+            "INSERT INTO authkit_sessions (id, tenant_id, subject, is_current, revoked, created_at, last_active, expires_at) "
+            "VALUES (?, ?, ?, 0, 0, ?, ?, ?)",
+            ("sess_local_404", tid, "alice", now, now, ""),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # 2. Spin up a partial FastAPI-like server returning generic 404 {"detail": "Not Found"} for all routes
+    class _Partial404Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, _fmt: str, *_args: Any) -> None:
+            return
+
+        def _send_404(self) -> None:
+            raw = json.dumps({"detail": "Not Found"}).encode("utf-8")
+            self.send_response(404)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self) -> None:
+            self._send_404()
+
+        def do_DELETE(self) -> None:
+            self._send_404()
+
+    class _Srv(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    partial_srv = _Srv(("127.0.0.1", 0), _Partial404Handler)
+    partial_url = f"http://127.0.0.1:{partial_srv.server_address[1]}"
+    th = threading.Thread(target=partial_srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        # All 3 local entries MUST revoke/remove cleanly even though remote answered 404
+        r_inv = bridge.workos_authkit_revoke_invite(inv_id, tid, home=tmp_path, server_url=partial_url)
+        assert r_inv["ok"] is True and r_inv["mode"] == "local-sovereign" and r_inv["revoked"] is True
+
+        r_ses = bridge.workos_authkit_revoke_session("sess_local_404", tid, home=tmp_path, server_url=partial_url)
+        assert r_ses["ok"] is True and r_ses["mode"] == "local-sovereign" and r_ses["revoked"] is True
+
+        r_blk = bridge.workos_radar_remove_blocklist_entry(blk_id, tenant_id=tid, home=tmp_path, server_url=partial_url)
+        assert r_blk["ok"] is True and r_blk["mode"] == "local-sovereign" and r_blk["removed"] is True
+
+        # Absent locally + generic route 404 {"detail": "Not Found"} -> *_not_found with mode == local-sovereign
+        miss_inv = bridge.workos_authkit_revoke_invite("inv_missing_999", tid, home=tmp_path, server_url=partial_url)
+        assert miss_inv["ok"] is False and miss_inv["mode"] == "local-sovereign" and miss_inv["error"] == "invite_not_found"
+
+        miss_ses = bridge.workos_authkit_revoke_session("sess_missing_999", tid, home=tmp_path, server_url=partial_url)
+        assert miss_ses["ok"] is False and miss_ses["mode"] == "local-sovereign" and miss_ses["error"] == "session_not_found"
+
+        miss_blk = bridge.workos_radar_remove_blocklist_entry("blk_missing_999", tenant_id=tid, home=tmp_path, server_url=partial_url)
+        assert miss_blk["ok"] is False and miss_blk["mode"] == "local-sovereign" and miss_blk["error"] == "blocklist_entry_not_found"
+    finally:
+        partial_srv.shutdown()
+        partial_srv.server_close()
+
+    # 3. Resource-specific 404 from live FAIRIES when absent locally still reports fairies-live *_not_found
+    live_srv = _MockFairiesServer()
+    try:
+        miss_live = bridge.workos_authkit_revoke_invite("inv_nonexistent_live", tid, home=tmp_path, server_url=live_srv.url)
+        assert miss_live["ok"] is False and miss_live["mode"] == "fairies-live" and miss_live["error"] == "invite_not_found"
+    finally:
+        live_srv.close()
