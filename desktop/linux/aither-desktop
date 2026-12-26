@@ -496,11 +496,7 @@ def resolve_theme_dict(cfg: Dict[str, Any]) -> Dict[str, Any]:
     return {"preset": "aitherium-obsidian", **copy.deepcopy(PRESETS["aitherium-obsidian"])}
 
 
-def load_config(
-    cfg_path: Optional[Path] = None,
-    *,
-    aitherd_agent_active: Optional[bool] = None,
-) -> Dict[str, Any]:
+def load_config(cfg_path: Optional[Path] = None, *, aitherd_agent_active: Optional[bool] = None) -> Dict[str, Any]:
     """Non-destructive config load: preserves unknown keys (brand, tenant, left_rail_*, string theme)."""
     p = cfg_path or DESKTOP_CFG
     cfg = copy.deepcopy(DEFAULT_CONFIG)
@@ -524,37 +520,10 @@ def load_config(
                     cfg["theme"] = resolve_theme_dict({"theme": raw["theme"]})
                 # Taskbars & bottom docks are optional (OFF by default across all OS modes;
                 # use Super+Space Launcher & Alt+Space Radial). Never force bottom_dock ON
-                # unless the user explicitly opted in, and run one-time schema 1 -> 2 migration
-                # AFTER preserving raw theme/keys so existing nodes drop legacy default hotbar/dock
-                # without clobbering string themes (e.g. "gargbot") or explicit opt-ins.
+                # unless the user explicitly opted in, and run one-time schema 1 -> 2 + aitherd
+                # migrations AFTER preserving raw theme/keys.
                 raw_schema = int(raw.get("schema") or 1)
-                dirty = False
-                if (
-                    cfg["modules"].get("bottom_dock", False)
-                    and not cfg.get("bottom_dock_user_enabled")
-                ):
-                    cfg["modules"]["bottom_dock"] = False
-                if raw_schema < 2:
-                    if not cfg.get("mmo_hotbar_user_enabled"):
-                        cfg["modules"]["mmo_hotbar"] = False
-                    if not cfg.get("bottom_dock_user_enabled"):
-                        cfg["modules"]["bottom_dock"] = False
-                    cfg["schema"] = 2
-                    dirty = True
-                # One-time migration on aitherd-agent hosts: system aitherd-agent.service owns
-                # 127.0.0.1:9001, so retire the legacy port9001 socat module without clobbering
-                # pre-aitherd peers or explicit opt-ins.
-                eff_agent_active = (
-                    bool(aitherd_agent_active)
-                    if aitherd_agent_active is not None
-                    else ((cfg_path is None or cfg_path == DESKTOP_CFG) and _system_unit_active("aitherd-agent.service"))
-                )
-                if eff_agent_active and not cfg.get("aitherd_port9001_migrated"):
-                    if not cfg.get("port9001_user_enabled"):
-                        cfg["modules"]["port9001"] = False
-                    cfg["aitherd_port9001_migrated"] = True
-                    dirty = True
-                if dirty:
+                if _migrate_loaded_config(cfg, raw_schema, cfg_path, aitherd_agent_active):
                     try:
                         save_config(cfg, p)
                     except Exception:
@@ -3196,6 +3165,39 @@ def _system_unit_active(unit: str) -> bool:
         return r.returncode == 0 and (r.stdout or "").strip() == "active"
     except Exception:
         return False
+
+
+def _migrate_loaded_config(
+    cfg: Dict[str, Any],
+    raw_schema: int,
+    cfg_path: Optional[Path],
+    aitherd_agent_active: Optional[bool],
+) -> bool:
+    """Apply one-time schema 1->2 and aitherd-agent port9001 config migrations; return True if dirty."""
+    dirty = False
+    if cfg["modules"].get("bottom_dock", False) and not cfg.get("bottom_dock_user_enabled"):
+        cfg["modules"]["bottom_dock"] = False
+    if raw_schema < 2:
+        if not cfg.get("mmo_hotbar_user_enabled"):
+            cfg["modules"]["mmo_hotbar"] = False
+        if not cfg.get("bottom_dock_user_enabled"):
+            cfg["modules"]["bottom_dock"] = False
+        cfg["schema"] = 2
+        dirty = True
+    # One-time migration on aitherd-agent hosts: system aitherd-agent.service owns
+    # 127.0.0.1:9001, so retire the legacy port9001 socat module without clobbering
+    # pre-aitherd peers or explicit opt-ins.
+    eff_agent_active = (
+        bool(aitherd_agent_active)
+        if aitherd_agent_active is not None
+        else ((cfg_path is None or cfg_path == DESKTOP_CFG) and _system_unit_active("aitherd-agent.service"))
+    )
+    if eff_agent_active and not cfg.get("aitherd_port9001_migrated"):
+        if not cfg.get("port9001_user_enabled"):
+            cfg["modules"]["port9001"] = False
+        cfg["aitherd_port9001_migrated"] = True
+        dirty = True
+    return dirty
 
 
 def _batch_units_active(units: Sequence[str]) -> Dict[str, bool]:

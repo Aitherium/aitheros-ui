@@ -937,11 +937,6 @@ function sanitizeCardText(raw) {
   return s;
 }
 
-/** What the whisper shows: the card's own options (max 3), never invented ones. */
-function stripInlineMarkdown(text) {
-  return sanitizeCardText(text);
-}
-
 /**
  * Clean a card summary for the compact card face: drop lines that merely repeat
  * the title (e.g. `Subject: <title>`) so diagnosis/evidence stay above the fold.
