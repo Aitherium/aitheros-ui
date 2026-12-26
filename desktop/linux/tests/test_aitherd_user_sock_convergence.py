@@ -266,3 +266,347 @@ def test_fleet_checkin_detects_aitherd_user_shell_ui_and_stt_sock() -> None:
             os.chmod(aither_dir, 0o700)
             su.close()
             ss.close()
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="AF_UNIX required")
+def test_fleet_checkin_retires_superseded_units_only_when_aitherd_live_and_rolls_back(
+    tmp_path: Path,
+) -> None:
+    fc = _load_script(LINUX_DIR / "awnix-fleet-checkin", "awnix_fleet_checkin_retire_test")
+
+    # Mission Control (:9446) and Strata (:9445) MUST NOT be in AITHERD_USER_ABSORBED_UNITS.
+    assert "awnix-mission-control.service" not in fc.AITHERD_USER_ABSORBED_UNITS
+    assert "awnix-strata-files.service" not in fc.AITHERD_USER_ABSORBED_UNITS
+    assert {
+        "awsh-agent.service",
+        "awsh-harness.service",
+        "awnix-contextd.service",
+        "aither-execd.service",
+        "awnix-rc.service",
+        "awrise.timer",
+        "awrise.service",
+    }.issubset(fc.AITHERD_USER_ABSORBED_UNITS)
+
+    home = tmp_path / "home"
+    u_dir = home / ".config" / "systemd" / "user"
+    wants = u_dir / "default.target.wants"
+    wants.mkdir(parents=True)
+    global_dir = tmp_path / "usr_user"
+    etc_dir = tmp_path / "etc_user"
+    (etc_dir / "default.target.wants").mkdir(parents=True)
+    (etc_dir / "timers.target.wants").mkdir(parents=True)
+    global_dir.mkdir(parents=True)
+    (home / ".config" / "awnix").mkdir(parents=True)
+
+    # Seed legacy units + awsh-agent-tailnet Requires=awsh-agent.service + desktop.json
+    for u in (
+        "awnix-contextd.service",
+        "aither-execd.service",
+        "awnix-console-ui.service",
+        "awnix-agent-port9001.service",
+        "awnix-mission-control.service",
+        "aither-node-beat.service",
+    ):
+        (u_dir / u).write_text("[Unit]\nDescription=test\n", encoding="utf-8")
+        (wants / u).symlink_to(u_dir / u)
+    for gu in ("awsh-agent.service", "awsh-harness.service", "awnix-rc.service", "awrise.timer"):
+        (global_dir / gu).write_text("[Unit]\nDescription=global\n", encoding="utf-8")
+        sub = "timers.target.wants" if gu.endswith(".timer") else "default.target.wants"
+        (etc_dir / sub / gu).symlink_to(global_dir / gu)
+
+    tailnet_u = u_dir / "awsh-agent-tailnet.service"
+    tailnet_u.write_text(
+        "[Unit]\nAfter=awsh-agent.service\nRequires=awsh-agent.service\n[Service]\nExecStart=/bin/true\n",
+        encoding="utf-8",
+    )
+    dcfg_p = home / ".config" / "awnix" / "desktop.json"
+    dcfg_p.write_text(
+        json.dumps({"schema": 2, "modules": {"port9001": True, "gestures": True}}),
+        encoding="utf-8",
+    )
+
+    active_units: set[str] = {
+        "awnix-contextd.service",
+        "aither-execd.service",
+        "awnix-rc.service",
+        "awrise.timer",
+        "awsh-agent.service",
+        "awsh-harness.service",
+        "awnix-console-ui.service",
+        "awnix-agent-port9001.service",
+        "awsh-agent-tailnet.service",
+        "awnix-mission-control.service",
+        "aither-node-beat.service",
+    }
+    enabled_units: set[str] = set(active_units)
+    calls: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **_kw: Any) -> tuple[int, str, str]:
+        calls.append(list(cmd))
+        if cmd[:3] == ["systemctl", "--user", "is-active"]:
+            u = cmd[-1]
+            return (0, "active\n", "") if u in active_units else (3, "inactive\n", "")
+        if cmd[:3] == ["systemctl", "--user", "is-enabled"]:
+            u = cmd[-1]
+            return (0, "enabled\n", "") if u in enabled_units else (1, "disabled\n", "")
+        if cmd[:4] == ["systemctl", "--user", "disable", "--now"]:
+            u = cmd[-1]
+            active_units.discard(u)
+            enabled_units.discard(u)
+            return 0, "", ""
+        return 0, "", ""
+
+    # 1) Pre-aitherd node (all boundaries inactive) -> ZERO units touched!
+    rt_pre = {
+        "aitherd_user_active": False,
+        "user_sock_present": False,
+        "user_sock_live": False,
+        "aitherd_agent_active": False,
+        "aitherd_host_active": False,
+        "aitherd_fleet_endpoint_active": False,
+        "shell_ui_active": False,
+        "shell_ui_available": False,
+    }
+    res_pre = fc._reconcile_superseded_aitherd_units(
+        home,
+        aitherd_rt=rt_pre,
+        env={},
+        run_cmd=_fake_run,
+        global_user_units_dir=global_dir,
+        etc_user_units_dir=etc_dir,
+    )
+    assert res_pre["retired"] == []
+    assert res_pre["ondemand_disabled"] == []
+    assert "awnix-contextd.service" in active_units
+    assert "awsh-agent.service" in active_units
+    assert json.loads(dcfg_p.read_text(encoding="utf-8"))["modules"]["port9001"] is True
+
+    # 2) Post-reboot aitherd node -> retires exact superseded units, keeps mission-control & node-beat!
+    rt_live = {
+        "aitherd_user_active": True,
+        "user_sock_present": True,
+        "user_sock_live": True,
+        "aitherd_agent_active": True,
+        "aitherd_host_active": True,
+        "aitherd_fleet_endpoint_active": False,
+        "shell_ui_active": False,
+        "shell_ui_available": False,
+    }
+    res_live = fc._reconcile_superseded_aitherd_units(
+        home,
+        aitherd_rt=rt_live,
+        env={},
+        run_cmd=_fake_run,
+        global_user_units_dir=global_dir,
+        etc_user_units_dir=etc_dir,
+    )
+    assert set(res_live["retired"]) >= {
+        "awsh-agent.service",
+        "awsh-harness.service",
+        "awnix-contextd.service",
+        "aither-execd.service",
+        "awnix-rc.service",
+        "awrise.timer",
+        "awnix-agent-port9001.service",
+    }
+    assert res_live["ondemand_disabled"] == ["awnix-console-ui.service"]
+    assert "awsh-agent-tailnet.service" in res_live["rewritten_units"]
+    assert "Wants=aitherd-user.service" in tailnet_u.read_text(encoding="utf-8")
+    assert "Requires=awsh-agent.service" not in tailnet_u.read_text(encoding="utf-8")
+
+    # Masked units point to /dev/null; on-demand console-ui is NOT masked; active non-superseded stay live!
+    assert (u_dir / "awnix-rc.service").is_symlink() and os.readlink(u_dir / "awnix-rc.service") == "/dev/null"
+    assert (u_dir / "awsh-agent.service").is_symlink() and os.readlink(u_dir / "awsh-agent.service") == "/dev/null"
+    assert not ((u_dir / "awnix-console-ui.service").is_symlink() and os.readlink(u_dir / "awnix-console-ui.service") == "/dev/null")
+    assert "awnix-mission-control.service" in active_units
+    assert "aither-node-beat.service" in active_units
+
+    dcfg_after = json.loads(dcfg_p.read_text(encoding="utf-8"))
+    assert dcfg_after["modules"]["port9001"] is False
+    assert dcfg_after["aitherd_port9001_migrated"] is True
+
+    # 3) Second run is 100% idempotent (zero duplicate work)
+    res_again = fc._reconcile_superseded_aitherd_units(
+        home,
+        aitherd_rt=rt_live,
+        env={},
+        run_cmd=_fake_run,
+        global_user_units_dir=global_dir,
+        etc_user_units_dir=etc_dir,
+    )
+    assert res_again["retired"] == []
+    assert res_again["ondemand_disabled"] == []
+
+    # 4) Rollback to pre-aitherd deployment cleanly unmasks retired units!
+    res_rb = fc._reconcile_superseded_aitherd_units(
+        home,
+        aitherd_rt=rt_pre,
+        env={},
+        run_cmd=_fake_run,
+        global_user_units_dir=global_dir,
+        etc_user_units_dir=etc_dir,
+    )
+    assert "awnix-rc.service" in res_rb["unmasked"]
+    assert "awsh-agent.service" in res_rb["unmasked"]
+    assert not (u_dir / "awnix-rc.service").exists()
+
+
+def test_shell_ui_consolidation_switch_and_rollback(tmp_path: Path) -> None:
+    fc = _load_script(LINUX_DIR / "awnix-fleet-checkin", "awnix_fleet_checkin_shellui_test")
+    home = tmp_path / "home"
+    u_dir = home / ".config" / "systemd" / "user"
+    u_dir.mkdir(parents=True)
+    (home / ".config" / "awnix").mkdir(parents=True)
+    global_dir = tmp_path / "usr_user"
+    global_dir.mkdir(parents=True)
+    etc_dir = tmp_path / "etc_user"
+    etc_dir.mkdir(parents=True)
+
+    for u in ("awnix-radial.service", "awnix-right-handle.service", "awnix-window-fx.service"):
+        (u_dir / u).write_text("[Unit]\nDescription=legacy overlay\n", encoding="utf-8")
+
+    # Case A: awnix-shell-ui fails to stay active -> automatic rollback restores legacy overlays
+    active_a = {"awnix-radial.service", "awnix-window-fx.service"}
+
+    def _run_fail(cmd: list[str], **_kw: Any) -> tuple[int, str, str]:
+        if cmd[:3] == ["systemctl", "--user", "is-active"]:
+            return (0, "active\n", "") if cmd[-1] in active_a else (3, "inactive\n", "")
+        if cmd[:4] == ["systemctl", "--user", "disable", "--now"]:
+            active_a.discard(cmd[-1])
+            return 0, "", ""
+        if cmd[:4] == ["systemctl", "--user", "enable", "--now"]:
+            active_a.add(cmd[-1])
+            return 0, "", ""
+        return 0, "", ""
+
+    rt_fail = {
+        "aitherd_user_active": True,
+        "user_sock_present": True,
+        "user_sock_live": True,
+        "aitherd_agent_active": False,
+        "aitherd_host_active": False,
+        "aitherd_fleet_endpoint_active": False,
+        "shell_ui_active": False,
+        "shell_ui_available": True,
+    }
+    res_fail = fc._reconcile_superseded_aitherd_units(
+        home,
+        aitherd_rt=rt_fail,
+        env={},
+        run_cmd=_run_fail,
+        global_user_units_dir=global_dir,
+        etc_user_units_dir=etc_dir,
+    )
+    assert res_fail["shell_ui_rolled_back"] is True
+    assert res_fail["shell_ui_switched"] is False
+    assert {"awnix-radial.service", "awnix-window-fx.service"}.issubset(active_a)
+    assert not (u_dir / "awnix-radial.service").is_symlink()
+
+    # Case B: awnix-shell-ui starts cleanly -> legacy overlays retired & masked
+    for u in ("awnix-radial.service", "awnix-right-handle.service", "awnix-window-fx.service"):
+        (u_dir / u).write_text("[Unit]\nDescription=legacy overlay\n", encoding="utf-8")
+    active_b = {"awnix-radial.service", "awnix-window-fx.service"}
+
+    def _run_ok(cmd: list[str], **_kw: Any) -> tuple[int, str, str]:
+        if cmd[:3] == ["systemctl", "--user", "is-active"]:
+            return (0, "active\n", "") if cmd[-1] in active_b else (3, "inactive\n", "")
+        if cmd[:4] == ["systemctl", "--user", "disable", "--now"]:
+            active_b.discard(cmd[-1])
+            return 0, "", ""
+        if cmd[:3] == ["systemctl", "--user", "start"] and cmd[-1] == "awnix-shell-ui.service":
+            active_b.add("awnix-shell-ui.service")
+            return 0, "", ""
+        return 0, "", ""
+
+    rt_ok = dict(rt_fail)
+    res_ok = fc._reconcile_superseded_aitherd_units(
+        home,
+        aitherd_rt=rt_ok,
+        env={},
+        run_cmd=_run_ok,
+        global_user_units_dir=global_dir,
+        etc_user_units_dir=etc_dir,
+    )
+    assert res_ok["shell_ui_switched"] is True
+    assert res_ok["shell_ui_rolled_back"] is False
+    assert "awnix-shell-ui.service" in active_b
+    assert (u_dir / "awnix-window-fx.service").is_symlink()
+    assert os.readlink(u_dir / "awnix-window-fx.service") == "/dev/null"
+
+
+def test_aither_desktop_does_not_respawn_port9001_or_overlays_when_aitherd_active(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ad = _load_script(LINUX_DIR / "aither-desktop", "aither_desktop_retire_guard_test")
+
+    # 1) One-time desktop.json port9001 migration only fires when aitherd-agent is active
+    cfg_p = tmp_path / "desktop.json"
+    cfg_p.write_text(
+        json.dumps({"schema": 2, "modules": {"port9001": True, "gestures": True}}),
+        encoding="utf-8",
+    )
+    pre_cfg = ad.load_config(cfg_p, aitherd_agent_active=False)
+    assert pre_cfg["modules"]["port9001"] is True
+    assert not pre_cfg.get("aitherd_port9001_migrated")
+
+    post_cfg = ad.load_config(cfg_p, aitherd_agent_active=True)
+    assert post_cfg["modules"]["port9001"] is False
+    assert post_cfg["aitherd_port9001_migrated"] is True
+
+    # Explicit user opt-in after migration is respected by load_config
+    opt_p = tmp_path / "desktop-optin.json"
+    opt_p.write_text(
+        json.dumps({"schema": 2, "port9001_user_enabled": True, "modules": {"port9001": True}}),
+        encoding="utf-8",
+    )
+    opt_cfg = ad.load_config(opt_p, aitherd_agent_active=True)
+    assert opt_cfg["modules"]["port9001"] is True
+    assert opt_cfg["aitherd_port9001_migrated"] is True
+
+    # 2) reconcile_modules never starts port9001 when aitherd-agent owns :9001, and never
+    # starts awnix-right-handle when awnix-shell-ui.service is active!
+    started: list[str] = []
+    stopped: list[str] = []
+    monkeypatch.setattr(
+        ad,
+        "_systemctl_batch",
+        lambda action, units, **_kw: (started if action == "start" else stopped).extend(units),
+    )
+    monkeypatch.setattr(ad, "_ensure_spawn", lambda *_a, **_kw: None)
+    monkeypatch.setattr(ad, "_kill_matching_procs", lambda *_a, **_kw: None)
+    monkeypatch.setattr(ad, "_proc_running", lambda *_a, **_kw: 0)
+    monkeypatch.setattr(ad, "_enforce_fairy_pins", lambda *_a, **_kw: None)
+    monkeypatch.setattr(ad, "_find_installed_user_units", lambda us: (list(us), []))
+
+    st = ad.reconcile_modules(
+        {
+            "schema": 2,
+            "ui_shell": "aitheros",
+            "layout_mode": "command",
+            "top_bar_mode": "single",
+            "modules": {
+                "canvas": False,
+                "mmo_hotbar": False,
+                "left_rail": False,
+                "right_rail": True,
+                "bottom_dock": False,
+                "gestures": False,
+                "port9001": True,
+                "fairy_pin": False,
+            },
+        },
+        cfg_dir=tmp_path,
+        skip_waybar_sync=True,
+        skip_monitor_reserved=True,
+        unit_states={
+            "awnix-agent-port9001.service": True,
+            "awnix-shell-ui.service": True,
+            "system:aitherd-agent.service": True,
+        },
+    )
+    assert "awnix-agent-port9001.service" in stopped
+    assert "awnix-agent-port9001.service" not in started
+    assert "awnix-right-handle.service" not in started
+    assert st["port9001"] is False
+    assert st["port9001_owner"] == "aitherd-agent.service"
+    assert st["shell_ui_consolidated"] is True
