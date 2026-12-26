@@ -7285,6 +7285,551 @@ LOCAL_BRIDGE_JS = r"""
 """
 
 
+_AITHERONE_MCP_PROTOCOL_VERSION = "2025-03-26"
+_AITHERONE_MCP_TOOLS: List[Dict[str, Any]] = [
+    {
+        "name": "one_status",
+        "description": "Get local-first AitherOne workspace status and item counts for a project.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"project": {"type": "string", "default": "aitherium"}},
+        },
+    },
+    {
+        "name": "one_list_notebooks",
+        "description": "List local AitherOne notebooks in a project.",
+        "inputSchema": {"type": "object", "properties": {"project": {"type": "string", "default": "aitherium"}}},
+    },
+    {
+        "name": "one_create_notebook",
+        "description": "Create a local AitherOne notebook.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string", "default": "aitherium"},
+                "title": {"type": "string"},
+                "description": {"type": "string", "default": ""},
+            },
+            "required": ["title"],
+        },
+    },
+    {
+        "name": "one_list_docs",
+        "description": "List local AitherOne Markdown documents in a project.",
+        "inputSchema": {"type": "object", "properties": {"project": {"type": "string", "default": "aitherium"}}},
+    },
+    {
+        "name": "one_get_doc",
+        "description": "Read a local AitherOne document by id or slug.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"doc_id": {"type": "string"}},
+            "required": ["doc_id"],
+        },
+    },
+    {
+        "name": "one_create_doc",
+        "description": "Create a local-first Markdown document in AitherOne SQLite.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string", "default": "aitherium"},
+                "title": {"type": "string"},
+                "content_md": {"type": "string", "default": ""},
+                "icon": {"type": "string", "default": "📄"},
+            },
+            "required": ["title"],
+        },
+    },
+    {
+        "name": "one_propose_doc_edit",
+        "description": "Submit a reviewable agent edit proposal against an existing AitherOne document.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "doc_id": {"type": "string"},
+                "summary": {"type": "string"},
+                "proposed_md": {"type": "string"},
+                "proposer": {"type": "string", "default": "gobbonet-agent"},
+            },
+            "required": ["doc_id", "summary", "proposed_md"],
+        },
+    },
+    {
+        "name": "one_list_sheets",
+        "description": "List local AitherOne spreadsheets in a project.",
+        "inputSchema": {"type": "object", "properties": {"project": {"type": "string", "default": "aitherium"}}},
+    },
+    {
+        "name": "one_create_sheet",
+        "description": "Create a local AitherOne spreadsheet.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string", "default": "aitherium"},
+                "title": {"type": "string"},
+                "description": {"type": "string", "default": ""},
+            },
+            "required": ["title"],
+        },
+    },
+    {
+        "name": "one_list_slides",
+        "description": "List local AitherOne slide decks in a project.",
+        "inputSchema": {"type": "object", "properties": {"project": {"type": "string", "default": "aitherium"}}},
+    },
+    {
+        "name": "one_create_slides",
+        "description": "Create a local AitherOne slide deck.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string", "default": "aitherium"},
+                "title": {"type": "string"},
+                "slides": {"type": "array", "items": {"type": "object"}},
+            },
+            "required": ["title"],
+        },
+    },
+    {
+        "name": "one_list_databases",
+        "description": "List typed local AitherOne databases/tables in a project.",
+        "inputSchema": {"type": "object", "properties": {"project": {"type": "string", "default": "aitherium"}}},
+    },
+    {
+        "name": "one_import_artcraft_asset",
+        "description": "Fetch a media asset by media_token from local ArtCraft Bridge (:12345) and store it in AitherOne local media.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "media_token": {"type": "string", "description": "ArtCraft media_token."},
+                "project": {"type": "string", "default": "aitherium"},
+                "artcraft_url": {"type": "string", "description": "Optional override for ArtCraft bridge URL."},
+            },
+            "required": ["media_token"],
+        },
+    },
+    {
+        "name": "one_drive_artcraft",
+        "description": "Invoke a tool on the local ArtCraft Bridge MCP endpoint (:12345/mcp) directly from AitherOne.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tool": {"type": "string", "default": "artcraft_generate_image"},
+                "arguments": {"type": "object", "default": {}},
+            },
+            "required": ["tool"],
+        },
+    },
+    {
+        "name": "one_relay_send",
+        "description": "Post a message to a local AitherRelay / Messenger room (stored in local relay_messages and forwarded to awrelay if available).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "channel": {"type": "string", "default": "#company-room"},
+                "body": {"type": "string"},
+                "author": {"type": "string", "default": "aither"},
+            },
+            "required": ["body"],
+        },
+    },
+    {
+        "name": "one_relay_inbox",
+        "description": "Read recent messages from a local AitherRelay / Messenger room.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "channel": {"type": "string", "default": "#company-room"},
+                "limit": {"type": "integer", "default": 20},
+            },
+        },
+    },
+    {
+        "name": "one_openaw_genesis",
+        "description": "Return the openAW.org Genesis + Managed DevOps/PM connection status for this local AitherOne Space.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"project": {"type": "string", "default": "aitherium"}},
+        },
+    },
+]
+
+
+def _call_aitherone_mcp_tool(name: str, arguments: Dict[str, Any], actor: str = "mcp-agent") -> Dict[str, Any]:
+    args = arguments if isinstance(arguments, dict) else {}
+    proj = slugify(str(args.get("project") or "aitherium"))
+    ts = now_iso()
+    artcraft_base = (os.environ.get("AITHER_ARTCRAFT_URL") or "http://127.0.0.1:12345").rstrip("/")
+
+    if name == "one_status":
+        with _DB_LOCK:
+            c = db()
+            counts = {
+                "notebooks": c.execute("SELECT COUNT(*) FROM notebooks WHERE project_slug=?", (proj,)).fetchone()[0],
+                "docs": c.execute("SELECT COUNT(*) FROM docs WHERE project_slug=?", (proj,)).fetchone()[0],
+                "sheets": c.execute("SELECT COUNT(*) FROM sheets WHERE project_slug=?", (proj,)).fetchone()[0],
+                "slides": c.execute("SELECT COUNT(*) FROM slides WHERE project_slug=?", (proj,)).fetchone()[0],
+                "databases": c.execute("SELECT COUNT(*) FROM databases WHERE project_slug=?", (proj,)).fetchone()[0],
+                "pending_proposals": c.execute("SELECT COUNT(*) FROM doc_proposals WHERE project_slug=? AND status='pending'", (proj,)).fetchone()[0],
+                "media": c.execute("SELECT COUNT(*) FROM one_media WHERE project_slug=?", (proj,)).fetchone()[0],
+            }
+        return {
+            "ok": True,
+            "service": "AitherOne-Local",
+            "mode": "local-first-sqlite",
+            "project": proj,
+            "counts": counts,
+            "artcraft_url": artcraft_base,
+            "mcp_url": f"http://{HOST}:{PORT}/mcp",
+            "webmcp_url": f"http://{HOST}:{PORT}/webmcp.js",
+        }
+
+    if name == "one_list_notebooks":
+        with _DB_LOCK:
+            c = db()
+            rows = [dict(r) for r in c.execute("SELECT * FROM notebooks WHERE project_slug=? ORDER BY updated_at DESC", (proj,)).fetchall()]
+        return {"ok": True, "project": proj, "notebooks": rows}
+
+    if name == "one_create_notebook":
+        title = str(args.get("title") or "").strip()
+        if not title:
+            return {"ok": False, "error": "title is required"}
+        nid = make_id("nb")
+        desc = str(args.get("description") or "")
+        with _DB_LOCK:
+            c = db()
+            c.execute(
+                "INSERT INTO notebooks (id, project_slug, title, description, icon, color, owner_id, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                (nid, proj, title, desc, "📓", "#5FA8FF", actor, ts, ts),
+            )
+            c.commit()
+        return {"ok": True, "notebook": {"id": nid, "project_slug": proj, "title": title, "description": desc}}
+
+    if name == "one_list_docs":
+        with _DB_LOCK:
+            c = db()
+            rows = [
+                {"id": r["id"], "slug": r["slug"], "title": r["title"], "version": r["version"], "updated_at": r["updated_at"]}
+                for r in c.execute("SELECT id, slug, title, version, updated_at FROM docs WHERE project_slug=? ORDER BY updated_at DESC", (proj,)).fetchall()
+            ]
+        return {"ok": True, "project": proj, "docs": rows}
+
+    if name == "one_get_doc":
+        did = str(args.get("doc_id") or "").strip()
+        with _DB_LOCK:
+            c = db()
+            r = c.execute("SELECT * FROM docs WHERE id=? OR slug=? LIMIT 1", (did, did)).fetchone()
+        if not r:
+            return {"ok": False, "error": f"Document not found: {did}"}
+        return {"ok": True, "doc": dict(r)}
+
+    if name == "one_create_doc":
+        title = str(args.get("title") or "").strip()
+        if not title:
+            return {"ok": False, "error": "title is required"}
+        md = str(args.get("content_md") or "")
+        icon = str(args.get("icon") or "📄")
+        did = make_id("doc")
+        sl = f"{slugify(title)}-{did[-4:]}"
+        with _DB_LOCK:
+            c = db()
+            c.execute(
+                "INSERT INTO docs (id, project_slug, slug, title, icon, content_md, version, created_by, updated_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (did, proj, sl, title, icon, md, 1, actor, actor, ts, ts),
+            )
+            c.execute(
+                "INSERT INTO doc_revisions (id, doc_id, version, title, content_md, edited_by, summary, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                (make_id("rev"), did, 1, title, md, actor, "Created via local MCP", ts),
+            )
+            c.commit()
+        _trigger_core8_background_sync("mcp_create_doc")
+        return {"ok": True, "doc": {"id": did, "project_slug": proj, "slug": sl, "title": title, "version": 1, "url": f"http://{HOST}:{PORT}/?project={proj}#doc/{did}"}}
+
+    if name == "one_propose_doc_edit":
+        did = str(args.get("doc_id") or "").strip()
+        summary = str(args.get("summary") or "").strip()
+        proposed_md = str(args.get("proposed_md") or "")
+        proposer = str(args.get("proposer") or actor).strip()
+        if not did or not summary:
+            return {"ok": False, "error": "doc_id and summary are required"}
+        with _DB_LOCK:
+            c = db()
+            r = c.execute("SELECT id, project_slug FROM docs WHERE id=? OR slug=? LIMIT 1", (did, did)).fetchone()
+            if not r:
+                return {"ok": False, "error": f"Document not found: {did}"}
+            pid = make_id("prop")
+            c.execute(
+                "INSERT INTO doc_proposals (id, doc_id, project_slug, proposer, summary, proposed_md, status, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                (pid, r["id"], r["project_slug"], proposer, summary, proposed_md, "pending", ts),
+            )
+            c.commit()
+        return {"ok": True, "proposal": {"id": pid, "doc_id": r["id"], "proposer": proposer, "summary": summary, "status": "pending"}}
+
+    if name == "one_list_sheets":
+        with _DB_LOCK:
+            c = db()
+            rows = [dict(r) for r in c.execute("SELECT id, project_slug, title, description, updated_at FROM sheets WHERE project_slug=? ORDER BY updated_at DESC", (proj,)).fetchall()]
+        return {"ok": True, "project": proj, "sheets": rows}
+
+    if name == "one_create_sheet":
+        title = str(args.get("title") or "").strip()
+        if not title:
+            return {"ok": False, "error": "title is required"}
+        sid = make_id("sh")
+        desc = str(args.get("description") or "")
+        with _DB_LOCK:
+            c = db()
+            c.execute(
+                "INSERT INTO sheets (id, project_slug, title, description, icon, rows_count, cols_count, cells_json, owner_id, updated_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (sid, proj, title, desc, "▦", 16, 8, "{}", actor, actor, ts, ts),
+            )
+            c.commit()
+        return {"ok": True, "sheet": {"id": sid, "project_slug": proj, "title": title}}
+
+    if name == "one_list_slides":
+        with _DB_LOCK:
+            c = db()
+            rows = [dict(r) for r in c.execute("SELECT id, project_slug, title, description, theme, updated_at FROM slides WHERE project_slug=? ORDER BY updated_at DESC", (proj,)).fetchall()]
+        return {"ok": True, "project": proj, "slides": rows}
+
+    if name == "one_create_slides":
+        title = str(args.get("title") or "").strip()
+        if not title:
+            return {"ok": False, "error": "title is required"}
+        sl_id = make_id("sl")
+        slides_data = args.get("slides") if isinstance(args.get("slides"), list) else [{"title": title, "bullets": []}]
+        with _DB_LOCK:
+            c = db()
+            c.execute(
+                "INSERT INTO slides (id, project_slug, title, description, theme, slides_json, owner_id, updated_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (sl_id, proj, title, "", "obsidian", json.dumps(slides_data), actor, actor, ts, ts),
+            )
+            c.commit()
+        return {"ok": True, "deck": {"id": sl_id, "project_slug": proj, "title": title, "slides_count": len(slides_data)}}
+
+    if name == "one_list_databases":
+        with _DB_LOCK:
+            c = db()
+            rows = [dict(r) for r in c.execute("SELECT id, project_slug, name, description, updated_at FROM databases WHERE project_slug=? ORDER BY updated_at DESC", (proj,)).fetchall()]
+        return {"ok": True, "project": proj, "databases": rows}
+
+    if name == "one_import_artcraft_asset":
+        mt = str(args.get("media_token") or "").strip()
+        if not mt:
+            return {"ok": False, "error": "media_token is required"}
+        base = str(args.get("artcraft_url") or artcraft_base).rstrip("/")
+        try:
+            with urllib.request.urlopen(f"{base}/v1/aither/gallery?limit=100&sync_eusyra=false", timeout=10) as resp:
+                gal = json.loads(resp.read().decode("utf-8"))
+            item = next((x for x in (gal.get("items") or []) if x.get("token") == mt), None)
+            if not item:
+                return {"ok": False, "error": f"ArtCraft media_token not found in gallery: {mt}"}
+            media_url = str(item.get("url") or "")
+            with urllib.request.urlopen(media_url, timeout=20) as mresp:
+                raw_bytes = mresp.read(_MAX_MEDIA_BYTES + 1)
+            if len(raw_bytes) > _MAX_MEDIA_BYTES:
+                return {"ok": False, "error": f"Media exceeds {_MAX_MEDIA_BYTES} bytes", "artcraft_url": media_url}
+            mime = str(item.get("mime_type") or "image/png")
+            fname = re.sub(r"[^A-Za-z0-9._-]+", "_", str(item.get("filename") or f"{mt}.png"))[:120]
+            mid = make_id("med")
+            b64_data = base64.b64encode(raw_bytes).decode("ascii")
+            with _DB_LOCK:
+                c = db()
+                c.execute(
+                    "INSERT INTO one_media (id, project_slug, filename, content_type, byte_size, data_b64, uploaded_by, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                    (mid, proj, fname, mime, len(raw_bytes), b64_data, actor, ts),
+                )
+                c.commit()
+            return {"ok": True, "id": mid, "url": f"/api/one/media/{mid}", "filename": fname, "byte_size": len(raw_bytes), "source_token": mt}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    if name == "one_drive_artcraft":
+        tool = str(args.get("tool") or "").strip()
+        if not tool:
+            return {"ok": False, "error": "tool is required"}
+        rpc_body = json.dumps({
+            "jsonrpc": "2.0",
+            "id": int(time.time() * 1000),
+            "method": "tools/call",
+            "params": {"name": tool, "arguments": args.get("arguments") or {}},
+        }).encode("utf-8")
+        req = urllib.request.Request(f"{artcraft_base}/mcp", data=rpc_body, headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                j = json.loads(resp.read().decode("utf-8"))
+            res = j.get("result") or {}
+            if isinstance(res.get("structuredContent"), dict):
+                return res["structuredContent"]
+            return {"ok": not bool(res.get("isError")), "result": res}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    if name == "one_relay_send":
+        channel = str(args.get("channel") or "#company-room").strip()
+        body_txt = str(args.get("body") or "").strip()
+        author = str(args.get("author") or actor).strip()
+        if not body_txt:
+            return {"ok": False, "error": "body is required"}
+        mid = make_id("rel")
+        with _DB_LOCK:
+            c = db()
+            c.execute(
+                "INSERT INTO relay_messages (id, channel, author, body, source, created_at) VALUES (?,?,?,?,?,?)",
+                (mid, channel, author, body_txt, "local-mcp", ts),
+            )
+            c.commit()
+        return {"ok": True, "message": {"id": mid, "channel": channel, "author": author, "body": body_txt, "created_at": ts}}
+
+    if name == "one_relay_inbox":
+        channel = str(args.get("channel") or "#company-room").strip()
+        limit = max(1, min(100, int(args.get("limit") or 20)))
+        with _DB_LOCK:
+            c = db()
+            rows = [
+                dict(r)
+                for r in c.execute(
+                    "SELECT id, channel, author, body, source, created_at FROM relay_messages WHERE channel=? ORDER BY created_at DESC LIMIT ?",
+                    (channel, limit),
+                ).fetchall()
+            ]
+        return {"ok": True, "channel": channel, "count": len(rows), "messages": rows}
+
+    if name == "one_openaw_genesis":
+        return {
+            "ok": True,
+            "project": proj,
+            "openaw_genesis": OPENAW_BASE,
+            "openaw_mcp": f"{OPENAW_BASE}/mcp",
+            "openaw_webmcp": f"{OPENAW_BASE}/webmcp.js",
+            "space_url": f"{OPENAW_BASE}/s/{proj}",
+            "managed_platform_option": "Dev Experience + Project Management + DevOps + App Publishing",
+            "local_mcp": f"http://{HOST}:{PORT}/mcp",
+            "local_webmcp": f"http://{HOST}:{PORT}/webmcp.js",
+        }
+
+    raise ValueError(f"Unknown AitherOne MCP tool: {name}")
+
+
+def _handle_aitherone_mcp_rpc(payload: Dict[str, Any], actor: str = "mcp-agent") -> Dict[str, Any]:
+    rpc_id = payload.get("id")
+    method = str(payload.get("method") or "")
+    params = payload.get("params") or {}
+    if method == "initialize":
+        return {
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "result": {
+                "protocolVersion": _AITHERONE_MCP_PROTOCOL_VERSION,
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {"name": "aitherone-local", "version": "2.0.0"},
+            },
+        }
+    if method in ("notifications/initialized", "initialized"):
+        return {"jsonrpc": "2.0", "id": rpc_id, "result": {}}
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": rpc_id, "result": {"ok": True}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": rpc_id, "result": {"tools": _AITHERONE_MCP_TOOLS}}
+    if method == "tools/call":
+        tname = str(params.get("name") or "")
+        targs = params.get("arguments") or {}
+        try:
+            res = _call_aitherone_mcp_tool(tname, targs, actor=actor)
+            is_err = isinstance(res, dict) and res.get("ok") is False
+            return {
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(res, indent=2)}],
+                    "structuredContent": res,
+                    "isError": is_err,
+                },
+            }
+        except ValueError as exc:
+            return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32602, "message": str(exc)}}
+        except Exception as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": {"content": [{"type": "text", "text": json.dumps({"ok": False, "error": str(exc)})}], "isError": True},
+            }
+    return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+
+def _render_aitherone_webmcp_js() -> str:
+    specs_json = json.dumps(_AITHERONE_MCP_TOOLS)
+    return f"""/* AitherOne Local-First WebMCP — registers AitherOne + ArtCraft tools on navigator.modelContext */
+(function () {{
+  var SERVER_TOOLS = {specs_json};
+  function surface() {{
+    var mc = (typeof navigator !== 'undefined' && navigator.modelContext) ||
+      (typeof document !== 'undefined' && document.modelContext);
+    return mc && typeof mc.registerTool === 'function' ? mc : null;
+  }}
+  function callMcp(name, args) {{
+    return fetch('/mcp', {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify({{ jsonrpc: '2.0', id: Date.now(), method: 'tools/call', params: {{ name: name, arguments: args || {{}} }} }})
+    }}).then(function (r) {{ return r.json(); }}).then(function (j) {{
+      if (j && j.result) return j.result;
+      return {{ content: [{{ type: 'text', text: JSON.stringify(j || {{ error: 'mcp_failed' }}) }}], isError: true }};
+    }});
+  }}
+  function start(mc) {{
+    var controller = typeof AbortController === 'function' ? new AbortController() : null;
+    var uiTools = [
+      {{
+        name: 'one_ui_get_active_view',
+        description: 'Read the active tab and project currently open in the AitherOne browser window.',
+        inputSchema: {{ type: 'object', properties: {{}} }},
+        execute: function () {{
+          var activeBtn = document.querySelector('[data-tab].active, .nav-btn.active');
+          var tab = activeBtn ? (activeBtn.getAttribute('data-tab') || activeBtn.textContent.trim()) : 'docs';
+          return Promise.resolve({{ content: [{{ type: 'text', text: JSON.stringify({{ title: document.title, active_tab: tab, url: location.href }}) }}] }});
+        }}
+      }},
+      {{
+        name: 'one_ui_switch_tab',
+        description: 'Switch the visible tab in the active AitherOne window (e.g. docs, sheets, slides, artcraft, graph).',
+        inputSchema: {{ type: 'object', properties: {{ tab: {{ type: 'string' }} }}, required: ['tab'] }},
+        execute: function (input) {{
+          var tab = String((input && input.tab) || '').trim();
+          var btn = document.querySelector('[data-tab="' + tab + '"]');
+          if (btn) {{ btn.click(); return Promise.resolve({{ content: [{{ type: 'text', text: 'Switched to tab: ' + tab }}] }}); }}
+          return Promise.resolve({{ content: [{{ type: 'text', text: 'Tab not found: ' + tab }}], isError: true }});
+        }}
+      }}
+    ];
+    var allNames = [];
+    SERVER_TOOLS.forEach(function (t) {{
+      try {{
+        var def = {{ name: t.name, description: t.description, inputSchema: t.inputSchema, execute: function (input) {{ return callMcp(t.name, input); }} }};
+        if (controller) mc.registerTool(def, {{ signal: controller.signal }}); else mc.registerTool(def);
+        allNames.push(t.name);
+      }} catch (_e) {{}}
+    }});
+    uiTools.forEach(function (t) {{
+      try {{
+        if (controller) mc.registerTool(t, {{ signal: controller.signal }}); else mc.registerTool(t);
+        allNames.push(t.name);
+      }} catch (_e) {{}}
+    }});
+    window.__aitherOneWebMCP = {{ registered: allNames, call: callMcp }};
+  }}
+  if (surface()) {{ start(surface()); return; }}
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {{
+    window.addEventListener('modelcontextready', function () {{
+      var mc = surface();
+      if (mc) start(mc);
+    }}, {{ once: true }});
+  }}
+}})();
+"""
+
+
 class AitherOneHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -7366,14 +7911,18 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
                 f = self._find_ui_asset("one.html")
                 if f is not None:
                     html_txt = f.read_text(encoding="utf-8")
-                    html_txt = html_txt.replace("</body>", '<script src="/local-bridge.js" defer></script>\n</body>')
+                    html_txt = html_txt.replace("</body>", '<script src="/local-bridge.js" defer></script>\n<script src="/webmcp.js" defer></script>\n</body>')
                     html_txt = _inject_win_controls(html_txt)
                     self._send(200, html_txt.encode("utf-8"), "text/html; charset=utf-8")
                     return True
-            self._send(200, _inject_win_controls(UNIFIED_HTML).encode("utf-8"), "text/html; charset=utf-8")
+            unified = _inject_win_controls(UNIFIED_HTML).replace("</body>", '<script src="/webmcp.js" defer></script>\n</body>')
+            self._send(200, unified.encode("utf-8"), "text/html; charset=utf-8")
             return True
         if path == "/local-bridge.js":
             self._send(200, LOCAL_BRIDGE_JS.encode("utf-8"), "application/javascript; charset=utf-8")
+            return True
+        if path == "/webmcp.js":
+            self._send(200, _render_aitherone_webmcp_js().encode("utf-8"), "application/javascript; charset=utf-8")
             return True
         for name, ctype in (
             ("/one.css", "text/css; charset=utf-8"),
@@ -7416,6 +7965,22 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
                 "eusyra_base": _resolve_eusyra_url(),
                 "iris_base": _resolve_iris_url(),
                 "agent_url": _resolve_agent_url(),
+                "mcp_url": f"http://{HOST}:{PORT}/mcp",
+                "webmcp_url": f"http://{HOST}:{PORT}/webmcp.js",
+            })
+            return
+
+        if p == "/mcp":
+            self._json({
+                "ok": True,
+                "name": "aitherone-local",
+                "version": "2.0.0",
+                "mode": "local-first-sqlite",
+                "transport": "streamable-http",
+                "protocolVersion": _AITHERONE_MCP_PROTOCOL_VERSION,
+                "tools_count": len(_AITHERONE_MCP_TOOLS),
+                "tools": [t["name"] for t in _AITHERONE_MCP_TOOLS],
+                "webmcp_url": f"http://{HOST}:{PORT}/webmcp.js",
             })
             return
 
@@ -7996,6 +8561,14 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
             self._read_bytes(65536)
             code, res = _workspace_sync_now()
             self._json(res, code)
+            return
+
+        if p == "/mcp":
+            payload = self._read_json()
+            if not payload:
+                self._json({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}, 400)
+                return
+            self._json(_handle_aitherone_mcp_rpc(payload, actor=actor))
             return
 
         # Binary / multipart / JSON upload routes (read raw bytes before JSON parsing)

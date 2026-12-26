@@ -1,0 +1,24 @@
+[Unit]
+Description=GobboNet Standalone Desktop Chat Client Server (Local AitherZeal/Bonsai/Agent Proxy on :4196)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/awnix-gobbonet
+Environment=PYTHONUNBUFFERED=1
+Environment=GOBBONET_HOST=127.0.0.1
+Environment=GOBBONET_PORT=4196
+Environment=GOBBONET_STATIC_DIR=%h/.local/share/awnix-gobbonet/web
+Environment=GOBBONET_SPARK_URL=http://100.64.0.1:8124
+Environment=GOBBONET_LOCAL_LLM_URL=http://127.0.0.1:10000
+Environment=GOBBONET_AGENT_URL=http://127.0.0.1:10001
+Environment=AITHER_ARTCRAFT_URL=http://127.0.0.1:12345
+Environment=AITHER_AITHERONE_URL=http://127.0.0.1:8224
+Environment=AITHER_MEDIAFORGE_URL=http://127.0.0.1:12345
+Environment=AITHER_VOICE_URL=http://127.0.0.1:8768
+ExecStart=/var/opt/eusyra-studio/.venv/bin/python %h/.local/share/awnix-gobbonet/gobbonet_desktop.py --host 127.0.0.1 --port 4196 --static-dir %h/.local/share/awnix-gobbonet/web
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
