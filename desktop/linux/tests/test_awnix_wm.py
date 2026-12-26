@@ -176,6 +176,16 @@ def test_classify_window_protected_chrome_panel_modal_pinned_and_stage_exempt(tm
         "stageable": False,
         "minimizable": True,
         "closable": True,
+        "extension_id": "awbeam",
+    }
+    # And without bundled extensions loaded, STAGE_EXEMPT_APP_CLASSES fallback still preserves stageable=False
+    stream_fallback = wm.classify_window({"class": "com.moonlight_stream.Moonlight", "title": "awbeam"}, ext_roles={})
+    assert stream_fallback == {
+        "role": "app",
+        "manageable": True,
+        "stageable": False,
+        "minimizable": True,
+        "closable": True,
         "extension_id": None,
     }
 
