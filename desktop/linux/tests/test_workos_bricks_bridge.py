@@ -7,6 +7,7 @@ live FAIRIES mock server proxying, secret-value redaction, and UprizeLocalWebSer
 """
 from __future__ import annotations
 
+import hashlib
 import http.server
 import importlib.machinery
 import importlib.util
@@ -273,6 +274,47 @@ def test_awiam_real_lifecycle_and_scim_sync(tmp_path: Path) -> None:
     by_id = {p["id"]: p for p in final_list["principals"]}
     assert by_id["carol"]["active"] is True
     assert by_id["dave"]["active"] is False
+
+
+@pytest.mark.skipif(not shutil.which("awiam"), reason="awiam binary not installed")
+def test_awiam_revoke_leading_dash_token_deterministic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """G16: tokens from secrets.token_urlsafe start with '-' ~1/64 of the time.
+    Verify both bridge `--` arg separation and live `awiam` revocation on forced '-' tokens."""
+    import time
+
+    store = tmp_path / "awiam" / "dash_store.json"
+    added = bridge.awiam_add_principal("alice_dash", email="alice@acme.test", home=tmp_path, store_path=store)
+    assert added["ok"] is True
+
+    # 1. Inject real hashed sessions with forced leading-'-' tokens (including '-h...' prefix)
+    for forced_tok in ("-MlF_forced_dash_tok_12345", "-hMlF_forced_dash_tok_67890"):
+        doc = json.loads(store.read_text(encoding="utf-8"))
+        tok_hash = hashlib.sha256(forced_tok.encode("utf-8")).hexdigest()
+        doc.setdefault("sessions", {})[tok_hash] = {
+            "subject": "alice_dash",
+            "issued": time.time(),
+            "expires": time.time() + 3600,
+        }
+        store.write_text(json.dumps(doc), encoding="utf-8")
+
+        revoked = bridge.awiam_revoke_token(forced_tok, home=tmp_path, store_path=store)
+        assert revoked["ok"] is True and revoked["revoked"] is True, revoked
+        after_doc = json.loads(store.read_text(encoding="utf-8"))
+        assert tok_hash not in after_doc.get("sessions", {}), "session was not actually revoked"
+
+    # 2. Verify `--` separator is passed before positional token even if binary is mocked
+    seen_argvs: List[List[str]] = []
+    real_run_cli = bridge._run_cli
+
+    def _spy_run_cli(argv: List[str], timeout: float = 4.0) -> Dict[str, Any]:
+        seen_argvs.append(list(argv))
+        return real_run_cli(argv, timeout=timeout)
+
+    monkeypatch.setattr(bridge, "_run_cli", _spy_run_cli)
+    res_unknown = bridge.awiam_revoke_token("-abc123", home=tmp_path, store_path=store)
+    assert res_unknown["ok"] is True
+    assert seen_argvs and "--" in seen_argvs[-1]
+    assert seen_argvs[-1][seen_argvs[-1].index("--") + 1] == "-abc123"
 
 
 # ── 2. Real awbac + awpermit subprocess tests ────────────────────────────────

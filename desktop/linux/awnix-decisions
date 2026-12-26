@@ -83,8 +83,38 @@ def _win_send_bytes(handler: Any, code: int, body: bytes, ctype: str) -> bool:
         handler.end_headers()
         handler.wfile.write(body)
         return True
-    except (BrokenPipeError, ConnectionResetError):
+    except (BrokenPipeError, ConnectionResetError, OSError):
         return False
+
+
+def _safe_int(
+    val: Any,
+    default: Optional[int] = None,
+    *,
+    min_val: Optional[int] = None,
+    max_val: Optional[int] = None,
+) -> Optional[int]:
+    if val is None:
+        return default
+    if isinstance(val, (bool, float)):
+        return None
+    if isinstance(val, int):
+        n = val
+    elif isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        try:
+            n = int(s, 10)
+        except ValueError:
+            return None
+    else:
+        return None
+    if min_val is not None and n < min_val:
+        return None
+    if max_val is not None and n > max_val:
+        return None
+    return n
 
 
 def _win_handle(path: str) -> Tuple[int, Dict[str, Any]]:
@@ -656,59 +686,91 @@ def make_handler(
             self._send(code, json.dumps(obj).encode("utf-8"), "application/json; charset=utf-8")
 
         def do_GET(self) -> None:
-            parsed = urllib.parse.urlparse(self.path)
-            p = parsed.path
-            if p in ("/", "/decisions", "/index.html"):
-                self._send(200, _inject_win_controls(DECISIONS_HTML).encode("utf-8"), "text/html; charset=utf-8")
-                return
-            if p == "/health":
-                cards, sources = list_local_decisions(awdesk_base=awdesk_base, mc_base=mc_base, home=home)
-                self._json(200, {
-                    "ok": True,
-                    "service": "awnix-decisions",
-                    "port": port,
-                    "awdesk_base": awdesk_base,
-                    "open_count": len(cards),
-                    "sources": sources,
-                })
-                return
-            if p == "/api/decisions":
-                cards, sources = list_local_decisions(awdesk_base=awdesk_base, mc_base=mc_base, home=home)
-                self._json(200, {"ok": True, "decisions": cards, "count": len(cards), "sources": sources})
-                return
-            self._json(404, {"ok": False, "error": "not found"})
+            try:
+                parsed = urllib.parse.urlparse(self.path)
+                p = parsed.path
+                if p in ("/", "/decisions", "/index.html"):
+                    self._send(200, _inject_win_controls(DECISIONS_HTML).encode("utf-8"), "text/html; charset=utf-8")
+                    return
+                if p == "/health":
+                    cards, sources = list_local_decisions(awdesk_base=awdesk_base, mc_base=mc_base, home=home)
+                    self._json(200, {
+                        "ok": True,
+                        "service": "awnix-decisions",
+                        "port": port,
+                        "awdesk_base": awdesk_base,
+                        "open_count": len(cards),
+                        "sources": sources,
+                    })
+                    return
+                if p == "/api/decisions":
+                    cards, sources = list_local_decisions(awdesk_base=awdesk_base, mc_base=mc_base, home=home)
+                    self._json(200, {"ok": True, "decisions": cards, "count": len(cards), "sources": sources})
+                    return
+                self._json(404, {"ok": False, "error": "not found"})
+            except Exception:
+                self._json(500, {"ok": False, "error": "internal error"})
 
         def do_POST(self) -> None:
-            parsed = urllib.parse.urlparse(self.path)
-            p = parsed.path
-            length = int(self.headers.get("Content-Length", "0") or "0")
-            raw = self.rfile.read(length) if length > 0 else b"{}"
             try:
-                data = json.loads(raw.decode("utf-8", "replace") or "{}")
+                parsed = urllib.parse.urlparse(self.path)
+                p = parsed.path
+                raw_cl = self.headers.get("Content-Length")
+                if raw_cl is not None and str(raw_cl).strip() != "":
+                    cl_s = str(raw_cl).strip()
+                    if not (cl_s.isascii() and cl_s.isdigit()):
+                        self._json(400, {"ok": False, "error": "invalid content-length"})
+                        return
+                    length = int(cl_s)
+                    if length > 262144:
+                        self._json(413, {"ok": False, "error": "payload too large"})
+                        return
+                else:
+                    length = 0
+                try:
+                    raw = self.rfile.read(length) if length > 0 else b""
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
+                if raw.strip():
+                    try:
+                        text_body = raw.decode("utf-8")
+                    except UnicodeDecodeError:
+                        self._json(400, {"ok": False, "error": "invalid utf-8"})
+                        return
+                    try:
+                        data = json.loads(text_body)
+                    except Exception:
+                        self._json(400, {"ok": False, "error": "invalid json"})
+                        return
+                else:
+                    data = {}
+                if not isinstance(data, dict):
+                    self._json(400, {"ok": False, "error": "body must be object"})
+                    return
+                if p in WIN_CONTROLS_PATHS:
+                    code, res = _win_handle(p)
+                    self._json(code, res)
+                    return
+                if p.startswith("/api/decisions/") and p.endswith("/answer"):
+                    cid = urllib.parse.unquote(p[len("/api/decisions/"):-len("/answer")]).strip("/")
+                    choice = str(data.get("choice") or data.get("key") or data.get("answer") or "").strip()
+                    note = str(data.get("note") or "")
+                    res = answer_local_decision(cid, choice, note=note, awdesk_base=awdesk_base, home=home)
+                    self._json(200 if res.get("ok") else 400, res)
+                    return
+                if p.startswith("/api/decisions/") and p.endswith("/snooze"):
+                    cid = urllib.parse.unquote(p[len("/api/decisions/"):-len("/snooze")]).strip("/")
+                    raw_mins = data.get("minutes") if "minutes" in data else 15
+                    mins = _safe_int(raw_mins, default=15, min_val=1, max_val=525600)
+                    if mins is None:
+                        self._json(400, {"ok": False, "error": "invalid minutes"})
+                        return
+                    res = snooze_local_decision(cid, mins, awdesk_base=awdesk_base, home=home)
+                    self._json(200 if res.get("ok") else 400, res)
+                    return
+                self._json(404, {"ok": False, "error": "not found"})
             except Exception:
-                self._json(400, {"ok": False, "error": "invalid json"})
-                return
-            if not isinstance(data, dict):
-                self._json(400, {"ok": False, "error": "body must be object"})
-                return
-            if p in WIN_CONTROLS_PATHS:
-                code, res = _win_handle(p)
-                self._json(code, res)
-                return
-            if p.startswith("/api/decisions/") and p.endswith("/answer"):
-                cid = urllib.parse.unquote(p[len("/api/decisions/"):-len("/answer")]).strip("/")
-                choice = str(data.get("choice") or data.get("key") or data.get("answer") or "").strip()
-                note = str(data.get("note") or "")
-                res = answer_local_decision(cid, choice, note=note, awdesk_base=awdesk_base, home=home)
-                self._json(200 if res.get("ok") else 400, res)
-                return
-            if p.startswith("/api/decisions/") and p.endswith("/snooze"):
-                cid = urllib.parse.unquote(p[len("/api/decisions/"):-len("/snooze")]).strip("/")
-                mins = int(data.get("minutes") or 15)
-                res = snooze_local_decision(cid, mins, awdesk_base=awdesk_base, home=home)
-                self._json(200 if res.get("ok") else 400, res)
-                return
-            self._json(404, {"ok": False, "error": "not found"})
+                self._json(500, {"ok": False, "error": "internal error"})
 
     return AwnixDecisionsHandler
 

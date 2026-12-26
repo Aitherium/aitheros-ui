@@ -671,10 +671,11 @@ def awiam_add_principal(
     if not binary:
         return {"ok": False, "error": "awiam_not_installed"}
     store.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    argv = [binary, "--store", str(store), "add", pid]
+    argv = [binary, "--store", str(store), "add"]
     em = str(email or "").strip()
     if em:
         argv.extend(["--email", em])
+    argv.extend(["--", pid])
     res = _run_cli(argv)
     if res["returncode"] != 0:
         return {
@@ -703,7 +704,7 @@ def awiam_deactivate_principal(
     binary = _find_binary("awiam", home_dir)
     if not binary:
         return {"ok": False, "error": "awiam_not_installed"}
-    res = _run_cli([binary, "--store", str(store), "deactivate", pid])
+    res = _run_cli([binary, "--store", str(store), "deactivate", "--", pid])
     if res["returncode"] != 0:
         return {
             "ok": False,
@@ -727,7 +728,7 @@ def awiam_issue_token(
     binary = _find_binary("awiam", home_dir)
     if not binary:
         return {"ok": False, "error": "awiam_not_installed"}
-    res = _run_cli([binary, "--store", str(store), "issue", pid])
+    res = _run_cli([binary, "--store", str(store), "issue", "--", pid])
     if res["returncode"] != 0:
         return {
             "ok": False,
@@ -752,7 +753,7 @@ def awiam_revoke_token(
     binary = _find_binary("awiam", home_dir)
     if not binary:
         return {"ok": False, "error": "awiam_not_installed"}
-    res = _run_cli([binary, "--store", str(store), "revoke", tok])
+    res = _run_cli([binary, "--store", str(store), "revoke", "--", tok])
     if res["returncode"] != 0:
         return {
             "ok": False,
@@ -938,7 +939,7 @@ def awbac_explain(
             "policy_path": str(pol),
         }
 
-    run = _run_cli([binary, "explain", str(pol), subj, permission])
+    run = _run_cli([binary, "explain", "--", str(pol), subj, permission])
     rc = run["returncode"]
     out_line = (run["stdout"] or run["stderr"] or run["error"] or "").strip()
     if rc == 0:
@@ -1026,7 +1027,7 @@ def awpermit_verify_permit(
         argv.extend(["--amount", str(amount).strip()])
     if currency:
         argv.extend(["--currency", str(currency).strip()])
-    argv.append(tok)
+    argv.extend(["--", tok])
 
     run = _run_cli(argv)
     rc = run["returncode"]
@@ -1060,7 +1061,7 @@ def awdit_verify(home: Optional[Any] = None, log_path: Optional[Any] = None) -> 
             "log_path": str(lg),
         }
 
-    run = _run_cli([binary, "verify", "--json", str(lg)])
+    run = _run_cli([binary, "verify", "--json", "--", str(lg)])
     rc = run["returncode"]
     parsed: Dict[str, Any] = {}
     if run["stdout"].strip():
@@ -1108,7 +1109,7 @@ def awdit_tail(
     records: List[Dict[str, Any]] = []
 
     if binary and lg.is_file():
-        run = _run_cli([binary, "tail", "-n", str(n), str(lg)])
+        run = _run_cli([binary, "tail", "-n", str(n), "--", str(lg)])
         if run["returncode"] == 0:
             q_low = str(query or "").strip().lower()
             for line in run["stdout"].splitlines():
@@ -1196,9 +1197,10 @@ def awdit_append(
             if _FIELD_KEY_RE.fullmatch(ks) and ks.lower() not in _SECRET_FORBIDDEN_KEYS:
                 kv[ks] = str(v).strip()[:300]
 
-    argv = [binary, "append", str(lg), ev]
+    argv = [binary, "append"]
     for k, v in kv.items():
         argv.extend(["--field", f"{k}={v}"])
+    argv.extend(["--", str(lg), ev])
 
     run = _run_cli(argv)
     if run["returncode"] != 0:
@@ -1343,7 +1345,7 @@ def awseal_verify(
         if not _HEX_KEY_RE.fullmatch(ek):
             return {"ok": False, "verified": False, "status": "invalid", "error": "invalid_expected_key"}
         argv.extend(["--key", ek])
-    argv.append(str(tdir))
+    argv.extend(["--", str(tdir)])
 
     run = _run_cli(argv)
     rc = run["returncode"]
@@ -1382,7 +1384,7 @@ def awshare_inspect(manifest_path: Any, home: Optional[Any] = None) -> Dict[str,
     binary = _find_binary("awshare", home_dir)
     if not binary:
         return {"ok": False, "error": "awshare_not_installed", "manifest_path": str(mpath)}
-    run = _run_cli([binary, "inspect", str(mpath)])
+    run = _run_cli([binary, "inspect", "--", str(mpath)])
     if run["returncode"] != 0:
         return {
             "ok": False,

@@ -3141,8 +3141,14 @@ class HearthLocalWebServer:
             def _check_loopback_security(self, mutating: bool = False) -> bool:
                 host_hdr = str(self.headers.get("Host") or "").strip().lower()
                 if host_hdr:
-                    host_only = host_hdr.split(":")[0]
-                    if host_only not in ("127.0.0.1", "localhost", "[::1]"):
+                    if "@" in host_hdr or "/" in host_hdr or "\\" in host_hdr:
+                        self._send_json({"ok": False, "error": "Forbidden host"}, code=403)
+                        return False
+                    try:
+                        host_only = (urllib.parse.urlsplit("//" + host_hdr).hostname or "").strip().lower()
+                    except ValueError:
+                        host_only = ""
+                    if host_only not in ("127.0.0.1", "localhost", "::1"):
                         self._send_json({"ok": False, "error": "Forbidden host"}, code=403)
                         return False
                 if mutating:
@@ -3774,14 +3780,24 @@ class HearthLocalWebServer:
                             card.pop("pos", None)
                             card_dirty = True
                         elif isinstance(pos, dict) and "nx" in pos and "ny" in pos:
+                            raw_nx, raw_ny = pos["nx"], pos["ny"]
+                            if isinstance(raw_nx, bool) or isinstance(raw_ny, bool):
+                                self._send_json({"ok": False, "error": "Invalid pos coordinates"}, code=400)
+                                return
                             try:
-                                card["pos"] = {
-                                    "nx": max(0.0, min(1.0, float(pos["nx"]))),
-                                    "ny": max(0.0, min(1.0, float(pos["ny"]))),
-                                }
-                                card_dirty = True
+                                nx_f = float(raw_nx)
+                                ny_f = float(raw_ny)
                             except (ValueError, TypeError):
-                                pass
+                                self._send_json({"ok": False, "error": "Invalid pos coordinates"}, code=400)
+                                return
+                            if not (math.isfinite(nx_f) and math.isfinite(ny_f)):
+                                self._send_json({"ok": False, "error": "Invalid pos coordinates"}, code=400)
+                                return
+                            card["pos"] = {
+                                "nx": max(0.0, min(1.0, nx_f)),
+                                "ny": max(0.0, min(1.0, ny_f)),
+                            }
+                            card_dirty = True
                     if isinstance(body.get("title"), str) and body["title"].strip():
                         card["title"] = body["title"].strip()[:36]
                         card_dirty = True
