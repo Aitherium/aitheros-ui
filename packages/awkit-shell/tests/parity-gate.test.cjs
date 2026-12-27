@@ -343,6 +343,24 @@ test("GATE 1 (Calm-Obsidian): darkglass-theme.css aliases, zero neon cyan/violet
       assertNoNeon(src, `apps/desk/electron/${file}`);
     }
   }
+
+  const deskSrcDir = path.join(syncTool.UI_ROOT, "apps", "desk", "src");
+  if (fs.existsSync(deskSrcDir)) {
+    const walkDeskSrc = (dir) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          walkDeskSrc(full);
+          continue;
+        }
+        if (!/\.(ts|tsx|css)$/i.test(entry.name)) continue;
+        if (/\.(?:test|spec)\.[^.]+$/i.test(entry.name)) continue;
+        const src = fs.readFileSync(full, "utf8");
+        assertNoNeon(src, path.relative(syncTool.UI_ROOT, full));
+      }
+    };
+    walkDeskSrc(deskSrcDir);
+  }
 });
 
 test("GATE 2 (Zero Blocking Modals): no window.confirm/confirm/window.prompt/prompt in awkit-shell, Desk electron, or desktop/windows", () => {
