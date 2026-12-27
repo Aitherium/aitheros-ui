@@ -1214,3 +1214,69 @@ test("GATE 5 (Modal Escape Isolation): win-controls Escape calls stopImmediatePr
   assert.equal(immediateStopped, true, "win-controls Escape handler must call stopImmediatePropagation()");
   assert.equal(sketchClosed, 0, "sibling document keydown listener (sketch closeWin) must not fire when Escape dismisses modal");
 });
+
+test("GATE 6 (Surface XSS Guard): encasing-shell-right.html and encasing-shell-mesh.html HTML-escape dynamic innerHTML fields", async () => {
+  const rightHtml = fs.readFileSync(awkit.resolveSurfacePath("right"), "utf8");
+  const meshHtml = fs.readFileSync(awkit.resolveSurfacePath("mesh"), "utf8");
+
+  assert.match(rightHtml, /function esc\(/, "encasing-shell-right.html must define esc()");
+  assert.match(meshHtml, /function esc\(/, "encasing-shell-mesh.html must define esc()");
+
+  // Ensure no unescaped template interpolations in hwCard/fc/c innerHTML blocks
+  const refreshSlice = rightHtml.slice(rightHtml.indexOf("async function refresh()"));
+  for (const rawExpr of [
+    "${item.id",
+    "${item.state",
+    "${item.status",
+    "${t.gpuName",
+    "${h.host}",
+  ]) {
+    assert.equal(
+      refreshSlice.includes(rawExpr),
+      false,
+      `encasing-shell-right.html refresh() must not interpolate raw ${rawExpr} into innerHTML`,
+    );
+  }
+  const hwCardBlock = refreshSlice.slice(
+    refreshSlice.indexOf('getElementById("hwCard").innerHTML'),
+    refreshSlice.indexOf('getElementById("procCard")'),
+  );
+  assert.equal(hwCardBlock.includes("${t.hostname"), false, "hwCard.innerHTML must not interpolate raw ${t.hostname");
+
+  for (const escExpr of [
+    "esc(item.id",
+    "esc(item.state || item.status",
+    "esc(t.hostname",
+    "esc(t.gpuName",
+    "esc(h.host)",
+    "esc(item.summary || item.title || item.id)",
+  ]) {
+    assert.ok(refreshSlice.includes(escExpr), `encasing-shell-right.html missing ${escExpr}`);
+  }
+
+  for (const rawExpr of ["${p.hostname}", "${p.ip4", "${p.os", "${i.name}", "${i.state}"]) {
+    assert.equal(
+      meshHtml.includes(rawExpr),
+      false,
+      `encasing-shell-mesh.html must not interpolate raw ${rawExpr} into innerHTML`,
+    );
+  }
+  for (const escExpr of ["esc(p.hostname)", "esc(p.ip4", "esc(i.name)", "esc(i.state)"]) {
+    assert.ok(meshHtml.includes(escExpr), `encasing-shell-mesh.html missing ${escExpr}`);
+  }
+  assert.equal(meshHtml.includes("onclick=\"pingPeer("), false, "encasing-shell-mesh.html must not use inline onclick string interpolation");
+
+  // Empirically verify esc() extracted from encasing-shell-right.html neutralizes HTML/attr payloads
+  const vm = require("node:vm");
+  const escMatch = rightHtml.match(/function esc\(s\)\s*\{[\s\S]*?\n  \}/);
+  assert.ok(escMatch, "Could not extract esc() from encasing-shell-right.html");
+  const sandbox = {};
+  vm.runInNewContext(escMatch[0], sandbox);
+  const payload = '<img src=x onerror="alert(1)" \'&>';
+  const escaped = sandbox.esc(payload);
+  assert.equal(escaped.includes("<"), false);
+  assert.equal(escaped.includes(">"), false);
+  assert.equal(escaped.includes('"'), false);
+  assert.equal(escaped.includes("'"), false);
+  assert.equal(escaped, "&lt;img src=x onerror=&quot;alert(1)&quot; &#39;&amp;&gt;");
+});
