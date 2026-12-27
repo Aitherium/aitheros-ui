@@ -547,7 +547,6 @@ test("apply without sign-in still rejects with not_signed_in unless explicitly s
 });
 
 test("offline / skip-login flow passes login.mode=skip without writing auth.json or TOKEN_PATH", async () => {
-  const home = tmpHome();
   const staged = {};
   const runner = {
     kind: "wsl", distro: "awnix",

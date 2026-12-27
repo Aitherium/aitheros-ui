@@ -642,19 +642,21 @@ def _make_handler(bus: ContextBus):
         do_HEAD = do_GET
 
         def do_POST(self) -> None:
-            if not self._check_host_origin(require_json_ct=True):
+            if not self._check_host_origin(require_json_ct=False):
                 return
             p = urllib.parse.urlparse(self.path).path
-            try:
-                n = int((self.headers.get("Content-Length") or "0").strip())
-            except ValueError:
+            cl_raw = (self.headers.get("Content-Length") or "0").strip()
+            if not cl_raw or not cl_raw.isascii() or not cl_raw.isdigit():
                 self._send_json(400, {"ok": False, "error": "invalid Content-Length"})
                 return
-            if n < 0:
-                self._send_json(400, {"ok": False, "error": "invalid Content-Length"})
-                return
+            n = int(cl_raw)
             if n > MAX_JSON_BODY_BYTES:
                 self._send_json(413, {"ok": False, "error": "request body too large"})
+                return
+            raw_ct = (self.headers.get("Content-Type") or "").strip()
+            ct = raw_ct.split(";", 1)[0].strip().lower() if raw_ct else ""
+            if ct != "application/json":
+                self._send_json(415, {"ok": False, "error": "Content-Type must be application/json"})
                 return
             if n == 0:
                 body: Any = {}

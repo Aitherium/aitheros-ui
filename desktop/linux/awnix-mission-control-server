@@ -11912,21 +11912,18 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
         self._send(404, b"Not found", "text/plain")
 
     def _read_json_post_body(self) -> Optional[Dict[str, Any]]:
+        cl_raw = (self.headers.get("Content-Length") or "0").strip()
+        if not cl_raw or not cl_raw.isascii() or not cl_raw.isdigit():
+            self._json(400, {"ok": False, "error": "invalid Content-Length"})
+            return None
+        n = int(cl_raw)
+        if n > MAX_JSON_BODY_BYTES:
+            self._json(413, {"ok": False, "error": "request body too large"})
+            return None
         raw_ct = (self.headers.get("Content-Type") or "").strip()
         ct = raw_ct.split(";", 1)[0].strip().lower() if raw_ct else ""
         if ct in ("text/plain", "application/x-www-form-urlencoded", "multipart/form-data"):
             self._json(415, {"ok": False, "error": "Content-Type must be application/json"})
-            return None
-        try:
-            n = int(self.headers.get("Content-Length", "0") or "0")
-        except ValueError:
-            self._json(400, {"ok": False, "error": "invalid Content-Length"})
-            return None
-        if n < 0:
-            self._json(400, {"ok": False, "error": "invalid Content-Length"})
-            return None
-        if n > MAX_JSON_BODY_BYTES:
-            self._json(413, {"ok": False, "error": "request body too large"})
             return None
         if (n > 0 or ct) and ct != "application/json":
             self._json(415, {"ok": False, "error": "Content-Type must be application/json"})
@@ -12517,7 +12514,8 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                     self._json(400, {"ok": False, "error": "invalid window address"})
                     return
                 try:
-                    ws = int(data.get("ws") or 0)
+                    ws_val = _mc_safe_int(data.get("ws"), 0, field="ws")
+                    ws = int(ws_val if ws_val is not None else 0)
                 except (TypeError, ValueError):
                     self._json(400, {"ok": False, "error": "invalid workspace id"})
                     return
@@ -12666,21 +12664,18 @@ class _SanaBridgeHandler(http.server.BaseHTTPRequestHandler):
             return
         p = urllib.parse.urlparse(self.path).path
         if p == "/api/studio/sana/generate":
+            cl_raw = (self.headers.get("Content-Length") or "0").strip()
+            if not cl_raw or not cl_raw.isascii() or not cl_raw.isdigit():
+                self._send_json(400, {"ok": False, "error": "invalid Content-Length"})
+                return
+            n = int(cl_raw)
+            if n > MAX_JSON_BODY_BYTES:
+                self._send_json(413, {"ok": False, "error": "request body too large"})
+                return
             raw_ct = (self.headers.get("Content-Type") or "").strip()
             ct = raw_ct.split(";", 1)[0].strip().lower() if raw_ct else ""
             if ct in ("text/plain", "application/x-www-form-urlencoded", "multipart/form-data"):
                 self._send_json(415, {"ok": False, "error": "Content-Type must be application/json"})
-                return
-            try:
-                n = int(self.headers.get("Content-Length", "0") or "0")
-            except ValueError:
-                self._send_json(400, {"ok": False, "error": "invalid Content-Length"})
-                return
-            if n < 0:
-                self._send_json(400, {"ok": False, "error": "invalid Content-Length"})
-                return
-            if n > MAX_JSON_BODY_BYTES:
-                self._send_json(413, {"ok": False, "error": "request body too large"})
                 return
             if (n > 0 or ct) and ct != "application/json":
                 self._send_json(415, {"ok": False, "error": "Content-Type must be application/json"})

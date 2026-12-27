@@ -106,10 +106,6 @@ def test_vision_endpoint_fallback_to_awsh_agent(tmp_path: Path, monkeypatch):
     res = cap.ask_aither_vision(
         png,
         prompt="Explain error",
-        endpoints=(
-            ("http://198.51.100.11:8124/v1/chat/completions", "vision-1"),
-            ("http://198.51.100.12:8098/v1/chat/completions", "vision-2"),
-        ),
         token_file=tok_file,
         opener=fake_open,
     )

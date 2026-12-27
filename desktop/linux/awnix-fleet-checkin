@@ -2330,6 +2330,7 @@ def _resolve_tenant_entry(
             "portal_host": raw_host,
             "api_host": api_host,
             "default_ring": default_ring,
+            "approval_required": bool(dt.get("approval_required", False)),
             "packs": [],
             "skills": [],
         }
@@ -2673,6 +2674,7 @@ def load_config(
 
     approval_required = bool(
         cfg["ring"] == "prod"
+        or (isinstance(desk_tenant, dict) and desk_tenant.get("approval_required", False))
         or tenant_entry.get("approval_required", False)
         or device_meta.get("approval_required", lane_meta.get("approval_required", False))
     )

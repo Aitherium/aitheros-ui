@@ -14,7 +14,7 @@ const path = require("node:path");
 const { execFile } = require("node:child_process");
 const { BrowserWindow, ipcMain, shell } = require("electron");
 const { resolveFleetDistro } = require("./fleet-distro.cjs");
-const { createRunnerForPlatform, WslRunner, LocalRunner, spawnRun, fallbackCycle, isAwnixHost, resolveSetupTarget, parseWslList } = require("./awnix-provision.cjs");
+const { createRunnerForPlatform, spawnRun, fallbackCycle, isAwnixHost, resolveSetupTarget, parseWslList } = require("./awnix-provision.cjs");
 const { SetupWizard, maintenanceLock } = require("./setup-wizard.cjs");
 
 const REPO_ROOT = process.env.AITHER_REPO_ROOT || process.env.AITHEROS_ROOT || process.env.AITHEROS_REPO_ROOT || "";

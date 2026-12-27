@@ -1460,7 +1460,7 @@ def test_approval_required_timer_preserves_converged_git_rev(tmp_path: Path, mon
     garg_home = tmp_path / "garg_home"
     (garg_home / ".aither").mkdir(parents=True)
     (garg_home / ".aither" / "desk-tenant.json").write_text(
-        json.dumps({"tenant_id": "tnt_garg", "host": "garg.aitherium.com", "ring": "dev"}),
+        json.dumps({"tenant_id": "tnt_garg", "host": "garg.aitherium.com", "ring": "dev", "approval_required": True}),
         encoding="utf-8",
     )
 

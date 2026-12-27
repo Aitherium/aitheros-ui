@@ -25,7 +25,6 @@
  * how a fleet ends up half-up with no record of which half.
  */
 
-const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { EventEmitter } = require("node:events");
 const { readGpuHolders, summarizeHolders } = require("./gpu-holders.cjs");

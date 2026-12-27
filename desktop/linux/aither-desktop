@@ -88,98 +88,6 @@ HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 _AITHERIUM_HOST_RE = re.compile(r"^(?:[a-z0-9-]+\.)?aitherium\.com$")
 _AITHER_SCHEME_HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
-
-def _is_loopback_hostname(hostname: str) -> bool:
-    h = (hostname or "").strip().lower()
-    if not h:
-        return False
-    if h == "localhost":
-        return True
-    try:
-        ip = ipaddress.ip_address(h)
-        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-            return False
-        return ip.is_loopback
-    except ValueError:
-        return False
-
-
-def _is_valid_loopback_host(host_header: Optional[str], expected_port: Optional[int] = None) -> bool:
-    if not host_header:
-        return False
-    h = host_header.strip()
-    if not h or any(c in h for c in " \t\r\n/@\\"):
-        return False
-    port_num: Optional[int] = None
-    if h.startswith("["):
-        end = h.find("]")
-        if end < 0:
-            return False
-        host_part = h[1:end]
-        rest = h[end + 1 :]
-        if rest:
-            if not rest.startswith(":"):
-                return False
-            try:
-                port_num = int(rest[1:])
-            except ValueError:
-                return False
-    else:
-        if h.count(":") == 1:
-            host_part, port_str = h.split(":", 1)
-            try:
-                port_num = int(port_str)
-            except ValueError:
-                return False
-        elif ":" in h:
-            return False
-        else:
-            host_part = h
-    if not _is_loopback_hostname(host_part):
-        return False
-    if port_num is not None and not (1 <= port_num <= 65535):
-        return False
-    if expected_port is not None and port_num is not None and port_num != expected_port:
-        return False
-    return True
-
-
-def _allowed_origin(origin: str) -> str:
-    o = (origin or "").strip()
-    if not o or o.lower() == "null" or any(c in o for c in " \t\r\n"):
-        return ""
-    try:
-        u = urllib.parse.urlparse(o)
-        orig_port = u.port
-    except ValueError:
-        return ""
-    if u.username is not None or u.password is not None:
-        return ""
-    if u.params or u.query or u.fragment or u.path:
-        return ""
-    host = (u.hostname or "").lower()
-    if not host:
-        return ""
-    if u.scheme == "http":
-        if not _is_loopback_hostname(host):
-            return ""
-        if orig_port is not None and not (1 <= orig_port <= 65535):
-            return ""
-        return o
-    if u.scheme == "https":
-        if orig_port is not None:
-            return ""
-        if _AITHERIUM_HOST_RE.fullmatch(host):
-            return o
-        return ""
-    if u.scheme == "aither":
-        if orig_port is not None:
-            return ""
-        if _AITHER_SCHEME_HOST_RE.fullmatch(host):
-            return o
-        return ""
-    return ""
-
 LEGACY_PRESETS: Dict[str, Dict[str, Any]] = {
     "aitherium-obsidian": {
         "bg_deep": "#07080b", "bg_base": "#090b10", "bg_surface": "#0c0e13", "bg_elevated": "#141824",
@@ -5136,6 +5044,98 @@ def _merge_theme_patch(cfg: Dict[str, Any], patch: Dict[str, Any]) -> Dict[str, 
     return th
 
 
+def _is_loopback_hostname(hostname: str) -> bool:
+    h = (hostname or "").strip().lower()
+    if not h:
+        return False
+    if h == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            return False
+        return ip.is_loopback
+    except ValueError:
+        return False
+
+
+def _is_valid_loopback_host(host_header: Optional[str], expected_port: Optional[int] = None) -> bool:
+    if not host_header:
+        return False
+    h = host_header.strip()
+    if not h or any(c in h for c in " \t\r\n/@\\"):
+        return False
+    port_num: Optional[int] = None
+    if h.startswith("["):
+        end = h.find("]")
+        if end < 0:
+            return False
+        host_part = h[1:end]
+        rest = h[end + 1 :]
+        if rest:
+            if not rest.startswith(":"):
+                return False
+            try:
+                port_num = int(rest[1:])
+            except ValueError:
+                return False
+    else:
+        if h.count(":") == 1:
+            host_part, port_str = h.split(":", 1)
+            try:
+                port_num = int(port_str)
+            except ValueError:
+                return False
+        elif ":" in h:
+            return False
+        else:
+            host_part = h
+    if not _is_loopback_hostname(host_part):
+        return False
+    if port_num is not None and not (1 <= port_num <= 65535):
+        return False
+    if expected_port is not None and port_num is not None and port_num != expected_port:
+        return False
+    return True
+
+
+def _allowed_origin(origin: str) -> str:
+    o = (origin or "").strip()
+    if not o or o.lower() == "null" or any(c in o for c in " \t\r\n"):
+        return ""
+    try:
+        u = urllib.parse.urlparse(o)
+        orig_port = u.port
+    except ValueError:
+        return ""
+    if u.username is not None or u.password is not None:
+        return ""
+    if u.params or u.query or u.fragment or u.path:
+        return ""
+    host = (u.hostname or "").lower()
+    if not host:
+        return ""
+    if u.scheme == "http":
+        if not _is_loopback_hostname(host):
+            return ""
+        if orig_port is not None and not (1 <= orig_port <= 65535):
+            return ""
+        return o
+    if u.scheme == "https":
+        if orig_port is not None:
+            return ""
+        if _AITHERIUM_HOST_RE.fullmatch(host):
+            return o
+        return ""
+    if u.scheme == "aither":
+        if orig_port is not None:
+            return ""
+        if _AITHER_SCHEME_HOST_RE.fullmatch(host):
+            return o
+        return ""
+    return ""
+
+
 def create_daemon_server(
     *,
     bind_host: Optional[str] = None,
@@ -5458,19 +5458,15 @@ def create_daemon_server(
             return True
 
         def _read_json_post_body(self) -> Optional[Dict[str, Any]]:
-            if not self._check_json_content_type():
-                return None
             raw_clen = (self.headers.get("Content-Length") or "0").strip()
-            try:
-                clen = int(raw_clen)
-            except ValueError:
+            if not raw_clen or not raw_clen.isascii() or not raw_clen.isdigit():
                 self._send(400, b'{"ok":false,"error":"invalid Content-Length"}')
                 return None
-            if clen < 0:
-                self._send(400, b'{"ok":false,"error":"invalid Content-Length"}')
-                return None
+            clen = int(raw_clen)
             if clen > MAX_JSON_BODY_BYTES:
                 self._send(413, b'{"ok":false,"error":"request body too large"}')
+                return None
+            if not self._check_json_content_type():
                 return None
             if clen == 0:
                 return {}
@@ -5605,8 +5601,6 @@ def create_daemon_server(
                 return
             if not self._is_trusted_post_origin():
                 self._send(403, b'{"ok":false,"error":"forbidden origin"}', emit_cors=False)
-                return
-            if not self._check_json_content_type():
                 return
             path = self.path.split("?", 1)[0]
             if path in ("/gpu/lease/acquire", "/gpu/lease/heartbeat", "/gpu/lease/release"):
