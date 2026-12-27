@@ -344,15 +344,19 @@ def _registration_loop(stop_evt: threading.Event, device_class: str) -> None:
                     if isinstance(res, dict) and res.get("peer_id"):
                         _PEER_STATE["peer_id"] = str(res["peer_id"])
                 else:
-                    res = client.call_tool("storage_mesh_heartbeat_peer", {
-                        "peer_id": peer_id,
-                        "free_bytes": free_b,
-                        "used_bytes": used_b,
-                        "contributed_bytes": contrib_b,
-                        "files_stored": count,
-                    })
-                    if isinstance(res, dict) and res.get("error"):
-                        _PEER_STATE["peer_id"] = ""  # re-register next tick
+                    try:
+                        res = client.call_tool("storage_mesh_heartbeat_peer", {
+                            "peer_id": peer_id,
+                            "node_id": node_id,
+                            "free_bytes": free_b,
+                            "used_bytes": used_b,
+                            "contributed_bytes": contrib_b,
+                            "files_stored": count,
+                        })
+                        if isinstance(res, dict) and res.get("error"):
+                            _PEER_STATE["peer_id"] = ""  # re-register next tick
+                    except Exception:
+                        _PEER_STATE["peer_id"] = ""  # self-heal after Strata restart
         except Exception:
             pass
         stop_evt.wait(HEARTBEAT_INTERVAL_S)
