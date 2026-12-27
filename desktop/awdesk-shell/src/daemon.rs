@@ -910,10 +910,15 @@ fn serve_file(path: &Path) -> Response<std::io::Cursor<Vec<u8>>> {
         Ok(mut data) => {
             if path.extension().and_then(|e| e.to_str()) == Some("html") {
                 if let Ok(s) = String::from_utf8(data.clone()) {
-                    let relaxed = s.replace(
-                        "default-src 'self'",
-                        "default-src 'self' http://127.0.0.1:* http://localhost:* https:",
-                    );
+                    let relaxed = s
+                        .replace(
+                            "default-src 'none'",
+                            "default-src 'self' http://127.0.0.1:* http://localhost:* https: data: blob:; connect-src 'self' http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* https:",
+                        )
+                        .replace(
+                            "default-src 'self'",
+                            "default-src 'self' http://127.0.0.1:* http://localhost:* https: data: blob:; connect-src 'self' http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* https:",
+                        );
                     data = relaxed.into_bytes();
                 }
             }

@@ -56,6 +56,20 @@ fn main() {
         .unwrap_or_else(|| PathBuf::from("."));
 
     let (ui_override, port_override, zen_override, smoke_server) = parse_args();
+
+    // Single-instance guard for GUI mode (kernel releases automatically on exit or crash)
+    let _single_instance_lock = if !smoke_server {
+        match std::net::TcpListener::bind("127.0.0.1:47939") {
+            Ok(l) => Some(l),
+            Err(_) => {
+                eprintln!("[awdesk-shell] Already running (single-instance lock on 127.0.0.1:47939).");
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
     let ui_dir = daemon::resolve_ui_dir(&exe_dir, ui_override.as_deref());
 
     let handle = match daemon::start_awdesk_daemon(ui_dir.clone(), port_override) {

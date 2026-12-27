@@ -265,7 +265,9 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
     {
         let top_hwnd = topbar.window.hwnd();
         win32_ops::appbar::make_dock_toolwindow(top_hwnd, true);
-        if top_visible {
+        // Only register a Win32 AppBar when we own :47931 (i.e. Electron awdesk is not running).
+        // When running side-by-side with Electron, float cleanly at y=0 without stacking duplicate AppBars.
+        if top_visible && handle.owns_47931 {
             let top_h_phys = (TOPBAR_HEIGHT_DIP * scale).round() as i32;
             win32_ops::appbar::reserve_edge(
                 top_hwnd,
@@ -558,7 +560,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                 #[cfg(windows)]
                 {
                     let hwnd = top.window.hwnd();
-                    if top_on {
+                    if top_on && owns_47931 {
                         let top_h_phys = (TOPBAR_HEIGHT_DIP * scale).round() as i32;
                         win32_ops::appbar::reserve_edge(
                             hwnd,
