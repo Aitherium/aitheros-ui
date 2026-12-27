@@ -171,6 +171,16 @@ def _candidate_bearers(bearer_file: Optional[Path] = None) -> List[Tuple[str, st
         except Exception:
             pass
 
+    # Device-enrolled boxes (awnix-setup --link / awnix-enroll) store an RFC 8628
+    # bearer at /etc/awnix/link.token so storage/index daemons work on day 0
+    # without requiring a separate human `adk login`.
+    for enroll_tok in (Path("/etc/awnix/link.token"), Path("/var/lib/awnix/link.token")):
+        if enroll_tok.is_file():
+            try:
+                _add(str(enroll_tok), enroll_tok.read_text(encoding="utf-8").strip())
+            except OSError:
+                pass
+
     bf = bearer_file or Path(os.environ.get("AWSTORAGE_BEARER_FILE") or (Path.home() / ".aither" / "session-bearer"))
     if bf.is_file():
         try:

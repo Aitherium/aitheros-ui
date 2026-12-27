@@ -316,6 +316,37 @@ def _load_indexer_connect():
     return None
 
 
+def _detect_tenant() -> str:
+    """Resolve tenant scope from env, /etc/awnix/brand.json, or /etc/awnix/tenant.conf.
+
+    Platform nodes (aitherium/platform/unset) return "" to join the platform RAID pool.
+    Customer/tenant nodes (e.g. TENANT=garg -> tnt_garg) join their isolated tenant RAID pool.
+    """
+    env_t = os.environ.get("AWNIX_STRATA_TENANT", "").strip()
+    if env_t:
+        return "" if env_t.lower() in ("platform", "aitherium", "tnt_aitherium") else env_t
+    brand = Path("/etc/awnix/brand.json")
+    if brand.is_file():
+        try:
+            b = json.loads(brand.read_text(encoding="utf-8"))
+            tid = str(b.get("tenant_id") or b.get("tenant") or "").strip()
+            if tid and tid.lower() not in ("platform", "aitherium", "tnt_aitherium"):
+                return tid if tid.startswith("tnt_") else f"tnt_{tid}"
+        except Exception:
+            pass
+    tconf = Path("/etc/awnix/tenant.conf")
+    if tconf.is_file():
+        try:
+            for line in tconf.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.strip().startswith("TENANT="):
+                    val = line.split("=", 1)[1].strip().strip('"').strip("'").lower()
+                    if val and val not in ("platform", "aitherium", "tnt_aitherium"):
+                        return val if val.startswith("tnt_") else f"tnt_{val}"
+        except OSError:
+            pass
+    return ""
+
+
 def _registration_loop(stop_evt: threading.Event, device_class: str) -> None:
     idx = _load_indexer_connect()
     while not stop_evt.is_set():
@@ -327,7 +358,8 @@ def _registration_loop(stop_evt: threading.Event, device_class: str) -> None:
                 total_b, free_b, used_b, contrib_b, count = _disk_budget()
                 peer_id = _PEER_STATE.get("peer_id") or ""
                 if not peer_id:
-                    res = client.call_tool("storage_mesh_register_peer", {
+                    peer_tenant = _detect_tenant()
+                    reg_args = {
                         "node_id": node_id,
                         "hostname": wg_ip,
                         "wireguard_ip": wg_ip,
@@ -340,7 +372,10 @@ def _registration_loop(stop_evt: threading.Event, device_class: str) -> None:
                         "failure_domain": node_id,
                         "storage_tiers": ["warm", "cold"],
                         "scheme": "http",
-                    })
+                    }
+                    if peer_tenant:
+                        reg_args["tenant"] = peer_tenant
+                    res = client.call_tool("storage_mesh_register_peer", reg_args)
                     if isinstance(res, dict) and res.get("peer_id"):
                         _PEER_STATE["peer_id"] = str(res["peer_id"])
                 else:
