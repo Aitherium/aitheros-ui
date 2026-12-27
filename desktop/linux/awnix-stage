@@ -94,6 +94,7 @@ IGNORED_CLASSES = {
     "kdialog",
     "com.moonlight_stream.Moonlight",
     "com.moonlight_stream.moonlight",
+    "Moonlight",
     "moonlight",
     "awbeam",
 }
@@ -179,6 +180,7 @@ APP_GLYPHS: Tuple[Tuple[str, str], ...] = (
     ("obs", "●"),
     ("gimp", "✎"),
     ("swappy", "✎"),
+    ("artcraft", "✦"),
     ("aither", "✦"),
     ("awnix", "✦"),
 )
@@ -367,7 +369,12 @@ def load_layout_mode() -> str:
     return "cascade"
 
 
-def save_layout_mode(mode: str, *, manual: Optional[bool] = None) -> None:
+def save_layout_mode(
+    mode: str,
+    *,
+    manual: Optional[bool] = None,
+    hearth_opt_in: Optional[bool] = None,
+) -> None:
     if mode == "stage":
         mode = "cascade"
     if mode not in ("tile", "cascade", "zen", "activity"):
@@ -378,6 +385,14 @@ def save_layout_mode(mode: str, *, manual: Optional[bool] = None) -> None:
         payload["manual"] = bool(manual)
     elif mode == "tile" and prev.get("manual"):
         payload["manual"] = True
+    if mode == "cascade":
+        if hearth_opt_in is not None:
+            if hearth_opt_in:
+                payload["hearth_opt_in"] = True
+        elif manual is True and _is_hearth_ui_shell() and not _is_zen_desktop():
+            payload["hearth_opt_in"] = True
+        elif prev.get("hearth_opt_in"):
+            payload["hearth_opt_in"] = True
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
     tmp = STATE_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload), encoding="utf-8")
@@ -392,6 +407,21 @@ def _active_ui_shell() -> str:
     except Exception:
         pass
     return ""
+
+
+def _is_hearth_ui_shell() -> bool:
+    return _active_ui_shell() in ("hearth", "family", "seed", "aither-hearth")
+
+
+def _is_zen_desktop() -> bool:
+    cfg_p = Path.home() / ".config/awnix/desktop.json"
+    try:
+        if cfg_p.is_file():
+            lm = str(json.loads(cfg_p.read_text(encoding="utf-8")).get("layout_mode") or "").strip().lower()
+            return lm in ("zen", "minimal")
+    except Exception:
+        pass
+    return False
 
 
 def load_stage_config() -> Dict[str, Any]:
@@ -705,6 +735,8 @@ def clean_app_label(cls: str, title: str, max_len: int = 24) -> Tuple[str, str]:
         app = "Code"
     elif "strata" in low or "thunar" in low or "nautilus" in low:
         app = "Files"
+    elif "artcraft" in low:
+        app = "ArtCraft"
     else:
         app = cl.split(".")[-1].replace("awnix-app-", "").replace("-", " ").title()[:16] or "App"
     if not t:
@@ -783,6 +815,37 @@ def should_hide_stage_strip(
             # Hide when a wide/tiled window extends into the left Stage Strip zone so we never cover its sidebar
             if ax < (strip_right_x - 24) and aw >= 900:
                 return True
+    return False
+
+
+def needs_post_stage_reframe(
+    cur: Optional[Dict[str, Any]],
+    wa: Tuple[int, int, int, int],
+    *,
+    has_strip_items: bool = False,
+) -> bool:
+    """Return True if a newly staged window asynchronously resized/moved itself outside its Stage Frame."""
+    if not isinstance(cur, dict) or not cur.get("mapped", True):
+        return False
+    if int(cur.get("fullscreen") or 0) > 0 or int(cur.get("fullscreenClient") or 0) > 0:
+        return False
+    if not cur.get("floating"):
+        return True
+    wx, wy, ww, wh = wa
+    at = cur.get("at") or [0, 0]
+    sz = cur.get("size") or [0, 0]
+    cx, cy = int(at[0] or 0), int(at[1] or 0)
+    cw, ch = int(sz[0] or 0), int(sz[1] or 0)
+    if cw <= 0 or ch <= 0:
+        return False
+    if cw > (ww + 32) or ch > (wh + 32):
+        return True
+    if cx < (wx - 16) or cy < (wy - 16):
+        return True
+    if (cx + cw) > (wx + ww + 32) or (cy + ch) > (wy + wh + 24):
+        return True
+    if has_strip_items and cx < (wx - 8):
+        return True
     return False
 
 
@@ -1499,6 +1562,8 @@ def park_active_window(addr: str = "") -> Dict[str, Any]:
     taddr = str(target["address"])
     tcls = str(target.get("class") or "")
     ttitle = str(target.get("title") or "")
+    if hypr_batch is _HYPR_BATCH_DEFAULT and _is_hearth_ui_shell() and not _is_zen_desktop():
+        save_layout_mode("cascade", manual=True, hearth_opt_in=True)
     _add_explicit_park(taddr)
     if ws_id > 0:
         if _awnix_wm is not None:
@@ -1738,13 +1803,13 @@ def restore_all_staged_windows(*, retile: bool = True) -> Dict[str, Any]:
 
 
 def maybe_auto_activate_stage() -> bool:
-    """Activate Stage Manager (`cascade`) automatically unless user manually chose `tile` or active shell is Hearth."""
+    """Activate Stage Manager (`cascade`) automatically unless user manually chose `tile` or active non-Zen shell is Hearth without opt-in."""
     cfg = load_stage_config()
     if not bool(cfg.get("auto_activate", True)):
         return False
-    if _active_ui_shell() == "hearth":
-        return False
     raw = _read_layout_state_raw()
+    if _is_hearth_ui_shell() and not _is_zen_desktop() and not bool(raw.get("hearth_opt_in")):
+        return False
     mode = load_layout_mode()
     if mode == "tile" and raw.get("manual") is True:
         return False
@@ -3023,6 +3088,22 @@ def _run_daemon() -> int:
                                                     return
                                                 stage_workspace(ws_id=cur_ws, focus_addr=a)
                                                 GLib.idle_add(lambda: (_schedule_refresh(force=True, delay_ms=40), False)[1])
+                                                # Guard against Tauri/GTK/Electron apps that asynchronously call set_size/set_position
+                                                # right after mapping and blow past the Stage Frame or cover the Stage Strip.
+                                                time.sleep(0.45)
+                                                if load_layout_mode() == "cascade":
+                                                    cls_after = hypr_json(["clients"]) or []
+                                                    cur_after = next((c for c in cls_after if str(c.get("address") or "") == a), None)
+                                                    if cur_after and is_stageable_window(cur_after):
+                                                        ws_after = int((cur_after.get("workspace") or {}).get("id") or 0)
+                                                        if ws_after == cur_ws:
+                                                            _, stg_after = collect_workspace_stage_state(cur_ws, cls_after)
+                                                            min_after = collect_workspace_minimized_state(cur_ws, cls_after)
+                                                            has_strip_after = (len(stg_after) + len(min_after)) > 0
+                                                            wa_after = work_area(include_strip=has_strip_after)
+                                                            if needs_post_stage_reframe(cur_after, wa_after, has_strip_items=has_strip_after):
+                                                                stage_workspace(ws_id=cur_ws, focus_addr=a, capture_thumbs=False)
+                                                                GLib.idle_add(lambda: (_schedule_refresh(force=True, delay_ms=40), False)[1])
                                             threading.Thread(target=_stage_new, daemon=True).start()
                                         else:
                                             GLib.idle_add(lambda: (_schedule_refresh(delay_ms=80), False)[1])
@@ -3149,7 +3230,9 @@ def _run_daemon() -> int:
                     _osd("◫ Auto-Tile", "Stage Manager off · all windows restored")
                 return res
             if cmd == "toggle":
-                if load_layout_mode() == "cascade":
+                raw_st = _read_layout_state_raw()
+                hearth_suspended = _is_hearth_ui_shell() and not _is_zen_desktop() and not bool(raw_st.get("hearth_opt_in"))
+                if load_layout_mode() == "cascade" and not hearth_suspended:
                     return _handle_ipc_cmd({"cmd": "off", "announce": msg.get("announce", True)})
                 return _handle_ipc_cmd({"cmd": "on", "announce": msg.get("announce", True)})
             if cmd == "promote":
@@ -3317,7 +3400,9 @@ def main(argv: List[str]) -> int:
         print(json.dumps(res))
         return 0
     if cmd in ("toggle", "on", "off", "promote", "pair", "park", "next", "prev", "peek", "refresh", "autohide"):
-        _ensure_daemon_running()
+        # Never spawn `awnix-stage.service` just to execute `off` (prevents suspend/boot start+kill churn).
+        if cmd != "off":
+            _ensure_daemon_running()
         payload: Dict[str, Any] = {"cmd": cmd}
         if cmd == "off" and os.environ.get("AWNIX_STAGE_SUSPEND") == "1":
             payload["suspend"] = True
@@ -3330,7 +3415,9 @@ def main(argv: List[str]) -> int:
         res = send_ipc(payload, timeout=1.8)
         if res is None:
             # Direct fallback even if daemon couldn't start
-            if cmd == "on" or (cmd == "toggle" and load_layout_mode() != "cascade"):
+            raw_st = _read_layout_state_raw()
+            hearth_suspended = _is_hearth_ui_shell() and not _is_zen_desktop() and not bool(raw_st.get("hearth_opt_in"))
+            if cmd == "on" or (cmd == "toggle" and (load_layout_mode() != "cascade" or hearth_suspended)):
                 save_layout_mode("cascade", manual=True)
                 res = stage_workspace()
             elif cmd == "off" or cmd == "toggle":

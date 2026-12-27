@@ -18,8 +18,8 @@ WAIT_S="${AWDESK_DISPLAY_WAIT_S:-90}"
 
 dead() { printf 'awdesk-awnix: CANNOT JUDGE - %s\n' "$*" >&2; exit 2; }
 
-[ -x "$ELECTRON" ] || dead "no electron at $ELECTRON (run awdesk-awnix-sync.sh first)"
-[ -f "$APP_DIR/dist/index.html" ] || dead "no renderer build at $APP_DIR/dist (run awdesk-awnix-sync.sh)"
+[ -x "$ELECTRON" ] || dead "no electron at $ELECTRON (run install-awdesk-awnix.sh first)"
+[ -f "$APP_DIR/dist/index.html" ] || dead "no renderer build at $APP_DIR/dist (run install-awdesk-awnix.sh)"
 
 # WSLg publishes its X socket under /mnt/wslg/.X11-unix and links /tmp/.X11-unix to
 # it. awnix mounts a tmpfs on /tmp (systemd tmp.mount), which can land AFTER WSLg

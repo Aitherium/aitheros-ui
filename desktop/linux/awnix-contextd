@@ -38,17 +38,32 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
-_HERE = str(Path(__file__).resolve().parent)
-if _HERE not in sys.path:
-    sys.path.insert(0, _HERE)
+_here_dir = Path(__file__).resolve().parent
+_local_bin_dir = Path.home() / ".local" / "bin"
+if _here_dir.is_dir():
+    _here_s = str(_here_dir)
+    if _here_s in sys.path:
+        sys.path.remove(_here_s)
+    sys.path.insert(0, _here_s)
+if _local_bin_dir.is_dir() and str(_local_bin_dir) not in sys.path:
+    sys.path.append(str(_local_bin_dir))
 try:
     import awnix_vision_predict as _vp
 except Exception:
     _vp = None  # type: ignore[assignment]
+try:
+    import awnix_wm as _wm  # type: ignore
+except Exception:
+    _wm = None  # type: ignore[assignment]
+try:
+    import awnix_win_controls as _wc  # type: ignore
+except Exception:
+    _wc = None  # type: ignore[assignment]
 
 PORT = int(os.environ.get("AWNIX_CONTEXTD_PORT", "9447"))
 HOST = os.environ.get("AWNIX_CONTEXTD_HOST", "127.0.0.1")
 MAX_JSON_BODY_BYTES = 1024 * 1024
+MAX_POST_BYTES = MAX_JSON_BODY_BYTES
 RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
 SOCK_PATH = RUNTIME_DIR / "awnix-contextd.sock"
 MAIL_URL = os.environ.get("AITHER_MAIL_URL", "https://127.0.0.1:8205").rstrip("/")
@@ -133,6 +148,8 @@ def _is_valid_loopback_origin(origin_header: Optional[str]) -> bool:
 
 
 def _hypr_env() -> Dict[str, str]:
+    if _wm is not None and hasattr(_wm, "hypr_env"):
+        return _wm.hypr_env()
     env = dict(os.environ)
     if "HYPRLAND_INSTANCE_SIGNATURE" not in env:
         rt = Path(env.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "hypr"
@@ -144,6 +161,8 @@ def _hypr_env() -> Dict[str, str]:
 
 
 def _hypr_json(cmd: List[str]) -> Any:
+    if _wm is not None and hasattr(_wm, "hypr_json"):
+        return _wm.hypr_json(cmd)
     if not shutil.which("hyprctl"):
         return None
     try:
@@ -157,6 +176,35 @@ def _hypr_json(cmd: List[str]) -> Any:
         return json.loads(out)
     except Exception:
         return None
+
+
+def _cursor_pos() -> str:
+    if _wm is not None:
+        try:
+            out = (_wm.hypr_socket("cursorpos", timeout=0.5) or "").strip()
+            if out:
+                return out
+        except Exception:
+            pass
+        try:
+            data = _wm.hypr_json(["cursorpos"])
+            if isinstance(data, dict) and "x" in data and "y" in data:
+                return f"{data['x']}, {data['y']}"
+        except Exception:
+            pass
+        return ""
+    if not shutil.which("hyprctl"):
+        return ""
+    try:
+        return subprocess.check_output(
+            ["hyprctl", "cursorpos"],
+            env=_hypr_env(),
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=0.5,
+        ).strip()
+    except Exception:
+        return ""
 
 
 def detect_audio_mic_busy() -> Tuple[bool, bool]:
@@ -306,7 +354,12 @@ class ContextBus:
     def __init__(self, governor: Optional[AttentionGovernor] = None, vision_coord: Any = None) -> None:
         self.started_at = time.time()
         self.governor = governor or AttentionGovernor()
-        self.vision = vision_coord if vision_coord is not None else (_vp.VisionPredictCoordinator() if _vp is not None else None)
+        if vision_coord is False:
+            self.vision = None
+        elif vision_coord is not None:
+            self.vision = vision_coord
+        else:
+            self.vision = _vp.VisionPredictCoordinator() if _vp is not None else None
         self._lock = threading.Lock()
         self._events: Deque[Dict[str, Any]] = collections.deque(maxlen=100)
         self._subscribers: List[queue.Queue[Dict[str, Any]]] = []
@@ -486,14 +539,18 @@ def _make_handler(bus: ContextBus):
 
         def _send_json(self, code: int, obj: Any) -> None:
             raw = json.dumps(obj).encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Referrer-Policy", "no-referrer")
-            self.end_headers()
-            self.wfile.write(raw)
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.end_headers()
+                if getattr(self, "command", "GET") != "HEAD":
+                    self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
 
         def _check_host_origin(self, *, require_json_ct: bool = False) -> bool:
             if not _is_valid_loopback_host(self.headers.get("Host"), expected_port=self._server_port()):
@@ -545,19 +602,22 @@ def _make_handler(bus: ContextBus):
                 self._send_json(200, bus.attention(urgency=urg, consume=consume))
                 return
             if p == "/vision/config":
-                if bus.vision is None:
+                if not bus.vision or not hasattr(bus.vision, "config"):
                     self._send_json(503, {"ok": False, "error": "vision_module_unavailable"})
                     return
                 self._send_json(200, {"ok": True, "config": bus.vision.config(), "vision": bus.vision.snapshot()})
                 return
             if p == "/events":
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.send_header("Cache-Control", "no-cache")
-                self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header("Referrer-Policy", "no-referrer")
-                self.send_header("Connection", "keep-alive")
-                self.end_headers()
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Referrer-Policy", "no-referrer")
+                    self.send_header("Connection", "keep-alive")
+                    self.end_headers()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
                 q = bus.subscribe()
                 try:
                     snap_line = f"event: context.snapshot\ndata: {json.dumps(bus.snapshot())}\n\n".encode("utf-8")
@@ -579,6 +639,8 @@ def _make_handler(bus: ContextBus):
                 return
             self._send_json(404, {"ok": False, "error": "not found"})
 
+        do_HEAD = do_GET
+
         def do_POST(self) -> None:
             if not self._check_host_origin(require_json_ct=True):
                 return
@@ -598,7 +660,11 @@ def _make_handler(bus: ContextBus):
                 body: Any = {}
             else:
                 try:
-                    body = json.loads(self.rfile.read(n).decode("utf-8"))
+                    raw_bytes = self.rfile.read(n)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
+                try:
+                    body = json.loads(raw_bytes.decode("utf-8"))
                 except (UnicodeDecodeError, ValueError, RecursionError):
                     self._send_json(400, {"ok": False, "error": "invalid json"})
                     return
@@ -614,7 +680,7 @@ def _make_handler(bus: ContextBus):
                 self._send_json(200, {"ok": True, "event": ev})
                 return
             if p == "/vision/config":
-                if bus.vision is None:
+                if not bus.vision or not hasattr(bus.vision, "update_config"):
                     self._send_json(503, {"ok": False, "error": "vision_module_unavailable"})
                     return
                 updated = bus.vision.update_config(body if isinstance(body, dict) else {})
@@ -622,7 +688,7 @@ def _make_handler(bus: ContextBus):
                 self._send_json(200, {"ok": True, "config": updated, "vision": bus.vision.snapshot()})
                 return
             if p == "/vision/look":
-                if bus.vision is None:
+                if not bus.vision or not hasattr(bus.vision, "look_now"):
                     self._send_json(503, {"ok": False, "error": "vision_module_unavailable"})
                     return
                 snap = bus.snapshot()
@@ -712,18 +778,11 @@ def _start_hypr_sensor(bus: ContextBus) -> None:
             bus.update_media(audio_b, mic_b)
             # Track real pointer / voice activity so idle_s reflects genuine absence (not just reading one window)
             try:
-                if shutil.which("hyprctl"):
-                    cp = subprocess.check_output(
-                        ["hyprctl", "cursorpos"],
-                        env=_hypr_env(),
-                        text=True,
-                        stderr=subprocess.DEVNULL,
-                        timeout=0.5,
-                    ).strip()
-                    if cp and cp != last_cursor:
-                        last_cursor = cp
-                        with bus._lock:
-                            bus._state["last_activity_at"] = time.time()
+                cp = _cursor_pos()
+                if cp and cp != last_cursor:
+                    last_cursor = cp
+                    with bus._lock:
+                        bus._state["last_activity_at"] = time.time()
             except Exception:
                 pass
             if mic_b:

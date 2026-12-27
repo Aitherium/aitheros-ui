@@ -304,25 +304,31 @@ function installCharacter(name) {
   // (content-rating.cjs) stays, because VRoid Hub models arrive with r15/r18
   // flags and honouring them is what keeps a downloaded roster safe.
   const source = path.join(ROSTER_DIR, name);
-  const model = path.join(source, "model.vrm");
+  const model = resolveModelFile(name) || path.join(source, "model.vrm");
 
   if (!fs.existsSync(model)) return false;
 
-  for (const assetDir of ASSET_DIRS) {
-    fs.mkdirSync(path.join(assetDir, "animations"), { recursive: true });
-    fs.copyFileSync(model, path.join(assetDir, "model.vrm"));
-    const animations = path.join(source, "animations");
-    if (fs.existsSync(animations)) {
-      for (const file of fs.readdirSync(animations)) {
-        if (file.endsWith(".vrma")) {
-          fs.copyFileSync(
-            path.join(animations, file),
-            path.join(assetDir, "animations", file),
-          );
+  // Packaged app.asar builds are read-only archives: never throw trying to copy
+  // into app.asar/{public,dist}/assets (main.cjs loads the active character
+  // directly from ROSTER_DIR via ?model= / resident-model event).
+  if (!IS_ASAR) {
+    for (const assetDir of ASSET_DIRS) {
+      fs.mkdirSync(path.join(assetDir, "animations"), { recursive: true });
+      fs.copyFileSync(model, path.join(assetDir, "model.vrm"));
+      const animations = path.join(source, "animations");
+      if (fs.existsSync(animations)) {
+        for (const file of fs.readdirSync(animations)) {
+          if (file.endsWith(".vrma")) {
+            fs.copyFileSync(
+              path.join(animations, file),
+              path.join(assetDir, "animations", file),
+            );
+          }
         }
       }
     }
   }
+  fs.mkdirSync(path.dirname(ACTIVE_FILE), { recursive: true });
   fs.writeFileSync(ACTIVE_FILE, `${name}\n`);
   rememberCharacter(name);
   return true;

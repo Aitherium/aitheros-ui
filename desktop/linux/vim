@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# vim — Classic Vim command shim for AitherOS / awnix immutable hosts.
+# Prefers native /usr/bin/vim when installed, falling back seamlessly to
+# Neovim (/usr/bin/nvim) or /usr/bin/vi so `vim` is always available on PATH.
+set -euo pipefail
+
+if [ -x /usr/bin/vim ]; then
+    exec /usr/bin/vim "$@"
+elif [ -x /usr/bin/nvim ]; then
+    exec /usr/bin/nvim "$@"
+elif [ -x /usr/bin/vi ]; then
+    exec /usr/bin/vi "$@"
+else
+    echo "vim: no vi/vim/nvim binary found in /usr/bin" >&2
+    exit 127
+fi

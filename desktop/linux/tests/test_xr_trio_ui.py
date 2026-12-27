@@ -80,7 +80,7 @@ def test_trio_pill_clean_when_xr_standby() -> None:
 
 def test_awnix_xr_service_memory_ceiling_and_delegation() -> None:
     svc = (LINUX_DIR / "awnix-xr.service").read_text(encoding="utf-8")
-    assert "MemoryHigh=512M" in svc
-    assert "MemoryMax=1G" in svc
+    assert "MemoryHigh=1536M" in svc
+    assert "MemoryMax=2G" in svc
     launcher = (LINUX_DIR / "awnix-xr").read_text(encoding="utf-8")
     assert "os.execv" in launcher and "AWNIX_XR_NO_DELEGATE" in launcher

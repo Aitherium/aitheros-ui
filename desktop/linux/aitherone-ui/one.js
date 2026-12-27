@@ -2,7 +2,7 @@
   "use strict";
 
   const $ = (id) => document.getElementById(id);
-  const VALID_TABS = new Set(["notebooks", "keep", "sheets", "slides", "databases", "proposals", "graph"]);
+  const VALID_TABS = new Set(["notebooks", "keep", "sheets", "slides", "databases", "studio", "proposals", "graph"]);
   const urlParams = new URLSearchParams(location.search || "");
   const initialProject = (urlParams.get("project") || "aitherium").toLowerCase().replace(/[^a-z0-9-]/g, "") || "aitherium";
 
@@ -65,6 +65,77 @@
     el.hidden = false;
     clearTimeout(showToast._t);
     showToast._t = setTimeout(() => { el.hidden = true; }, 4500);
+  }
+
+  function askInputModal(opts = {}) {
+    if (!opts.multiline && typeof window.showInputModal === "function") {
+      return window.showInputModal(opts);
+    }
+    return new Promise((resolve) => {
+      const existing = document.getElementById("one-inline-modal");
+      if (existing) existing.remove();
+      const backdrop = document.createElement("div");
+      backdrop.id = "one-inline-modal";
+      backdrop.className = "awnix-modal-backdrop open";
+      backdrop.setAttribute("role", "dialog");
+      backdrop.setAttribute("aria-modal", "true");
+      backdrop.style.cssText = "position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.62);z-index:450;padding:16px;";
+
+      const card = document.createElement("div");
+      card.style.cssText = "width:min(440px,94vw);background:#16181c;color:#e6e8ec;border:1px solid rgba(255,255,255,0.16);border-radius:10px;padding:16px;box-shadow:0 18px 48px rgba(0,0,0,0.55);display:flex;flex-direction:column;gap:10px;";
+
+      const titleEl = document.createElement("div");
+      titleEl.style.cssText = "font-size:14px;font-weight:600;color:#e6e8ec;";
+      titleEl.textContent = String(opts.title || "Input");
+
+      const msgEl = document.createElement("div");
+      msgEl.style.cssText = "font-size:12.5px;color:#9096a2;";
+      msgEl.textContent = String(opts.message || "");
+      if (!opts.message) msgEl.style.display = "none";
+
+      const inp = opts.multiline ? document.createElement("textarea") : document.createElement("input");
+      if (!opts.multiline) inp.type = "text";
+      else inp.rows = 6;
+      inp.value = opts.defaultValue != null ? String(opts.defaultValue) : "";
+      inp.placeholder = String(opts.placeholder || "");
+      inp.style.cssText = "width:100%;box-sizing:border-box;background:#111214;color:#e6e8ec;border:1px solid rgba(255,255,255,0.16);border-radius:6px;padding:8px 10px;font:inherit;font-size:12.5px;resize:vertical;";
+
+      const actions = document.createElement("div");
+      actions.style.cssText = "display:flex;justify-content:flex-end;gap:8px;margin-top:4px;";
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "one-btn-ghost";
+      cancelBtn.textContent = String(opts.cancelLabel || "Cancel");
+      const okBtn = document.createElement("button");
+      okBtn.type = "button";
+      okBtn.className = "one-btn-primary";
+      okBtn.textContent = String(opts.confirmLabel || "Confirm");
+
+      let settled = false;
+      const finish = (val) => {
+        if (settled) return;
+        settled = true;
+        backdrop.remove();
+        resolve(val);
+      };
+      cancelBtn.onclick = () => finish(null);
+      okBtn.onclick = () => finish(inp.value);
+      backdrop.onclick = (ev) => { if (ev.target === backdrop) finish(null); };
+      inp.onkeydown = (ev) => {
+        if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); finish(null); }
+        else if (ev.key === "Enter" && !opts.multiline) { ev.preventDefault(); ev.stopPropagation(); finish(inp.value); }
+      };
+
+      actions.appendChild(cancelBtn);
+      actions.appendChild(okBtn);
+      card.appendChild(titleEl);
+      card.appendChild(msgEl);
+      card.appendChild(inp);
+      card.appendChild(actions);
+      backdrop.appendChild(card);
+      document.body.appendChild(backdrop);
+      setTimeout(() => { inp.focus(); inp.select(); }, 0);
+    });
   }
 
   async function apiJson(url, opts = {}) {
@@ -817,6 +888,9 @@
     if (tab === "keep") {
       loadKeepNotes();
     }
+    if (tab === "studio") {
+      loadStudioPanel();
+    }
   }
 
   function syncTabFromHash() {
@@ -980,7 +1054,7 @@
     btn.addEventListener("click", () => setDocMode(btn.dataset.docMode));
   });
 
-  function applyDocFormat(fmt) {
+  async function applyDocFormat(fmt) {
     const ta = $("inp-edit-md");
     if (!ta || ta.disabled) return;
     const start = ta.selectionStart ?? ta.value.length;
@@ -1012,8 +1086,14 @@
       insert = `\n| Column A | Column B | Column C |\n| --- | --- | --- |\n| Value 1 | Value 2 | Value 3 |\n`;
       cursorOffset = insert.length;
     } else if (fmt === "link") {
-      const url = prompt("Enter URL (https://...):", "https://www.openaw.org");
-      if (!url) return;
+      const url = await askInputModal({
+        title: "Insert Link",
+        message: "Enter URL (https://...):",
+        defaultValue: "https://www.openaw.org",
+        placeholder: "https://...",
+        confirmLabel: "Insert",
+      });
+      if (!url || !url.trim()) return;
       insert = `[${sel || "Link text"}](${url.trim()})`;
       cursorOffset = insert.length;
     } else return;
@@ -1101,9 +1181,34 @@
     for (const id of [
       "inp-edit-title", "inp-edit-md", "inp-edit-summary", "btn-doc-save",
       "inp-comment", "btn-comment", "btn-doc-mode-edit", "btn-doc-mode-split",
-      "btn-doc-mode-preview", "btn-doc-print", "btn-promote-blog", "inp-doc-img"
+      "btn-doc-mode-preview", "btn-doc-print", "btn-promote-blog", "inp-doc-img",
+      "btn-doc-vim", "btn-doc-open-vim"
     ]) {
       if ($(id)) $(id).disabled = false;
+    }
+    const srcPill = $("doc-source-pill");
+    const pdfBox = $("doc-pdf-box");
+    const pdfFrame = $("doc-pdf-frame");
+    const srcPath = String(d.source_path || "").trim();
+    const isPdf = srcPath.toLowerCase().endsWith(".pdf");
+    if (srcPill) {
+      if (srcPath) {
+        srcPill.textContent = isPdf ? `PDF · ${srcPath}` : `Linked file · ${srcPath} (saves directly to disk)`;
+        srcPill.hidden = false;
+      } else {
+        srcPill.hidden = true;
+      }
+    }
+    if (pdfBox && pdfFrame) {
+      if (isPdf) {
+        pdfFrame.src = `/api/one/local/raw?path=${encodeURIComponent(srcPath)}`;
+        pdfBox.hidden = false;
+        $("inp-edit-md").hidden = true;
+        $("doc-preview-box").hidden = true;
+      } else {
+        pdfBox.hidden = true;
+        pdfFrame.removeAttribute("src");
+      }
     }
     document.querySelectorAll("#doc-toolbar [data-fmt]").forEach((b) => { b.disabled = false; });
 
@@ -1680,13 +1785,29 @@
       await navigator.clipboard.writeText(tsv);
       showToast(`Copied ${getSelectedRangeLabel()} as TSV.`);
     } catch {
-      prompt("Copy TSV range:", tsv);
+      await askInputModal({
+        title: "Copy TSV Range",
+        message: "Clipboard access was blocked. Copy the TSV range below:",
+        defaultValue: tsv,
+        confirmLabel: "Done",
+        multiline: true,
+      });
     }
   });
 
   $("btn-sh-paste").addEventListener("click", async () => {
     let text = "";
-    try { text = await navigator.clipboard.readText(); } catch { text = prompt("Paste TSV rows (tab-separated from Excel/Sheets):") || ""; }
+    try {
+      text = await navigator.clipboard.readText();
+    } catch {
+      text = (await askInputModal({
+        title: "Paste TSV Rows",
+        message: "Paste tab-separated rows from Excel/Sheets:",
+        placeholder: "Col A\tCol B",
+        confirmLabel: "Paste",
+        multiline: true,
+      })) || "";
+    }
     if (text) pasteTsvAtSelection(text);
   });
 
@@ -1771,10 +1892,15 @@
     STATE.rangeEnd = "A1";
     renderSheetGrid();
   });
-  $("btn-tab-rename").addEventListener("click", () => {
+  $("btn-tab-rename").addEventListener("click", async () => {
     const tab = getActiveTab();
     if (!tab) return;
-    const next = prompt("Rename worksheet tab:", tab.name);
+    const next = await askInputModal({
+      title: "Rename Worksheet Tab",
+      message: "Enter worksheet tab name:",
+      defaultValue: tab.name,
+      confirmLabel: "Rename",
+    });
     if (!next || !next.trim()) return;
     pushUndoSnapshot();
     tab.name = next.replace(/[\\/?*[\]:]/g, " ").trim().slice(0, 31) || tab.name;
@@ -2387,7 +2513,10 @@
     });
     if (!res.ok) { showToast((res.data && res.data.error && res.data.error.message) || "Sign in on openAW to save revisions."); return; }
     $("inp-edit-summary").value = "";
-    showToast(`Saved revision v${res.data.doc.version}.`);
+    const diskNote = res.data && res.data.disk_saved && res.data.doc && res.data.doc.source_path
+      ? ` · synced to ${res.data.doc.source_path}`
+      : "";
+    showToast(`Saved revision v${res.data.doc.version}${diskNote}.`);
     await loadWorkspace();
   });
 
@@ -3049,6 +3178,233 @@
     });
   }
 
+  // ── ArtCraft · Iris · Eusyra Creative Studio Tab ───────────────────────────
+  let lastStudioAsset = null;
+
+  function setStudioPill(id, label, online) {
+    const el = $(id);
+    if (!el) return;
+    el.textContent = `${label}: ${online ? "LIVE" : "OFFLINE"}`;
+    el.className = "one-pill " + (online ? "one-pill-ok" : "one-pill-warn");
+  }
+
+  async function loadStudioPanel() {
+    const [stRes, galRes] = await Promise.all([
+      apiJson("/api/artcraft/status"),
+      apiJson(`/api/artcraft/gallery?project=${encodeURIComponent(STATE.project)}&limit=24`)
+    ]);
+    if (stRes.ok && stRes.data) {
+      const s = stRes.data;
+      const b = s.backends || {};
+      setStudioPill("st-pill-bridge", "Bridge", !!s.bridge_online);
+      setStudioPill("st-pill-iris", "Iris", !!(b.iris && b.iris.online));
+      setStudioPill("st-pill-eusyra", "Eusyra", !!(b.eusyra_studio && b.eusyra_studio.online));
+      if ($("lnk-studio-eusyra") && s.eusyra_studio_url) $("lnk-studio-eusyra").href = s.eusyra_studio_url;
+      if ($("lnk-studio-iris") && s.iris_studio_url) $("lnk-studio-iris").href = s.iris_studio_url;
+      if ($("btn-studio-launch-artcraft")) {
+        $("btn-studio-launch-artcraft").disabled = !s.native_artcraft_installed;
+        $("btn-studio-launch-artcraft").title = s.native_artcraft_installed
+          ? `Launch native ${s.native_artcraft_bin}`
+          : "Native ArtCraft binary not installed on this host";
+      }
+    }
+    const galEl = $("out-studio-gallery");
+    const countEl = $("studio-gallery-count");
+    if (galEl && galRes.ok && galRes.data) {
+      const items = Array.isArray(galRes.data.items) ? galRes.data.items : [];
+      if (countEl) countEl.textContent = `${items.length} asset${items.length === 1 ? "" : "s"}`;
+      if (!items.length) {
+        galEl.innerHTML = '<div class="one-muted">No ArtCraft / Eusyra / AitherOne visuals yet. Generate one on the left or create inside native ArtCraft.</div>';
+      } else {
+        galEl.innerHTML = items.map((it, idx) => `
+          <div class="one-item" data-studio-idx="${idx}">
+            <div class="one-row-between" style="gap:8px;align-items:flex-start">
+              <div style="display:flex;gap:10px;align-items:center;min-width:0">
+                ${it.media_class === "image" && it.url ? `<img src="${esc(safeUrl(it.url))}" alt="" style="width:52px;height:52px;object-fit:cover;border-radius:4px;border:1px solid rgba(255,255,255,.1);flex-shrink:0">` : ""}
+                <div style="min-width:0">
+                  <div class="one-item-title">${esc(it.title || it.token)} <span class="one-pill">${esc(it.source || "artcraft")}</span></div>
+                  <div class="one-item-meta">${esc(it.model || "aither_local")}${it.eusyra_media_id ? " · Eusyra synced" : ""}</div>
+                </div>
+              </div>
+              <div class="one-btn-group" style="flex-shrink:0">
+                <button type="button" class="one-tb-btn" data-st-doc="${idx}">→ Doc</button>
+                <button type="button" class="one-tb-btn" data-st-slide="${idx}">→ Slide</button>
+                ${it.source === "artcraft" ? `<button type="button" class="one-tb-btn" data-st-eusyra="${idx}">→ Eusyra</button>` : ""}
+              </div>
+            </div>
+          </div>
+        `).join("");
+        galEl.querySelectorAll("[data-st-doc]").forEach((btn) => {
+          btn.addEventListener("click", () => insertStudioAssetIntoDoc(items[Number(btn.dataset.stDoc)]));
+        });
+        galEl.querySelectorAll("[data-st-slide]").forEach((btn) => {
+          btn.addEventListener("click", () => insertStudioAssetIntoSlide(items[Number(btn.dataset.stSlide)]));
+        });
+        galEl.querySelectorAll("[data-st-eusyra]").forEach((btn) => {
+          btn.addEventListener("click", () => sendStudioAssetToEusyra(items[Number(btn.dataset.stEusyra)]));
+        });
+      }
+    }
+  }
+
+  async function insertStudioAssetIntoDoc(asset) {
+    if (!asset) return;
+    const title = asset.title || asset.prompt || "ArtCraft Visual";
+    const imgUrl = asset.url || asset.remote_url || "";
+    const embed = asset.markdown_embed || (imgUrl ? `![${title.slice(0, 48)}](${imgUrl})` : "");
+    const res = await apiJson(`/api/one/docs?project=${encodeURIComponent(STATE.project)}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        project: STATE.project,
+        title: `Visual: ${title.slice(0, 64)}`,
+        content_md: `# ${title}\n\n${embed}\n\n${asset.prompt ? `> Prompt: ${asset.prompt}` : ""}`
+      })
+    });
+    if (res.ok) {
+      showToast("Inserted ArtCraft visual into a new AitherOne Doc.");
+      await loadWorkspace();
+    } else {
+      showToast("Failed to insert visual into Doc.");
+    }
+  }
+
+  async function insertStudioAssetIntoSlide(asset) {
+    if (!asset) return;
+    const title = asset.title || asset.prompt || "ArtCraft Visual";
+    const imgUrl = asset.url || asset.remote_url || "";
+    const res = await apiJson(`/api/one/slides?project=${encodeURIComponent(STATE.project)}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        project: STATE.project,
+        title: `Visual Deck: ${title.slice(0, 56)}`,
+        slides: [{
+          id: `s_${Date.now()}`,
+          layout: "image-right",
+          title: title.slice(0, 64),
+          subtitle: `Generated via ${asset.source || "ArtCraft + Iris"}`,
+          bullets: asset.prompt ? [asset.prompt.slice(0, 140)] : ["Synced from ArtCraft Creative Studio"],
+          image_url: imgUrl,
+          notes: `ArtCraft asset ${asset.media_token || asset.token || ""}`
+        }]
+      })
+    });
+    if (res.ok) {
+      showToast("Created AitherOne Slide Deck with ArtCraft visual.");
+      await loadWorkspace();
+    } else {
+      showToast("Failed to create Slide Deck.");
+    }
+  }
+
+  async function sendStudioAssetToEusyra(asset) {
+    const token = asset && (asset.media_token || asset.token);
+    if (!token) { showToast("Asset needs an ArtCraft media token to send to Eusyra."); return; }
+    const res = await apiJson("/api/artcraft/send-to-eusyra", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        media_token: token,
+        prompt: asset.prompt || asset.title || "ArtCraft Shot",
+        create_shot: false
+      })
+    });
+    if (res.ok && res.data && res.data.ok) {
+      showToast(`Synced to Eusyra Studio (media ${res.data.eusyra_media_id || "ok"}).`);
+      loadStudioPanel();
+    } else {
+      showToast(`Eusyra sync failed: ${(res.data && res.data.error) || res.status}`);
+    }
+  }
+
+  if ($("btn-studio-refresh")) {
+    $("btn-studio-refresh").addEventListener("click", () => loadStudioPanel());
+  }
+  if ($("btn-studio-launch-artcraft")) {
+    $("btn-studio-launch-artcraft").addEventListener("click", async () => {
+      const res = await apiJson("/api/artcraft/launch", { method: "POST" });
+      if (res.ok && res.data && res.data.launched) showToast("Launched native ArtCraft Studio.");
+      else showToast(`Launch failed: ${(res.data && res.data.error) || res.status}`);
+    });
+  }
+  if ($("btn-studio-enhance")) {
+    $("btn-studio-enhance").addEventListener("click", async () => {
+      const inp = $("inp-studio-prompt");
+      if (!inp || !inp.value.trim()) return;
+      const btn = $("btn-studio-enhance");
+      btn.disabled = true; btn.textContent = "Enhancing…";
+      try {
+        const res = await apiJson("/api/artcraft/enhance-prompt", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ prompt: inp.value.trim() })
+        });
+        if (res.ok && res.data && res.data.enhanced) {
+          inp.value = res.data.enhanced;
+          showToast(`Enhanced via ${res.data.source || "Iris"}.`);
+        }
+      } finally {
+        btn.disabled = false; btn.textContent = "Enhance with Iris";
+      }
+    });
+  }
+  if ($("form-studio-gen")) {
+    $("form-studio-gen").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const prompt = ($("inp-studio-prompt") && $("inp-studio-prompt").value.trim()) || "";
+      if (!prompt) return;
+      const btn = $("btn-studio-gen");
+      btn.disabled = true; btn.textContent = "Rendering via Iris…";
+      try {
+        const res = await apiJson("/api/artcraft/generate", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            prompt,
+            model: $("sel-studio-model") ? $("sel-studio-model").value : "flux_1_dev",
+            aspect_ratio: $("sel-studio-aspect") ? $("sel-studio-aspect").value : "wide_sixteen_by_nine",
+            workspace_id: STATE.project,
+            via: "artcraft"
+          })
+        });
+        if (res.ok && res.data && res.data.ok) {
+          lastStudioAsset = res.data;
+          const box = $("studio-result-box");
+          if (box) box.hidden = false;
+          if ($("studio-result-title")) {
+            $("studio-result-title").textContent = `Rendered (${res.data.source || "live"})${res.data.eusyra_media_id ? " · Eusyra Synced" : ""}`;
+          }
+          if ($("studio-result-preview")) {
+            if (res.data.svg) {
+              $("studio-result-preview").innerHTML = res.data.svg;
+            } else if (res.data.url) {
+              $("studio-result-preview").innerHTML = `<img src="${esc(safeUrl(res.data.url))}" alt="" style="max-width:100%;border-radius:6px;border:1px solid rgba(255,255,255,.1)">`;
+            }
+          }
+          if ($("studio-result-meta")) {
+            $("studio-result-meta").textContent = `source=${res.data.source || "?"} · asset=${res.data.asset_id || ""} · eusyra=${res.data.eusyra_media_id || "none"}`;
+          }
+          showToast(res.data.offline ? "Rendered offline Obsidian SVG fallback." : "Rendered live via Iris & synced to ArtCraft/Eusyra.");
+          loadStudioPanel();
+        } else {
+          showToast(`Generation failed: ${(res.data && res.data.error) || res.status}`);
+        }
+      } finally {
+        btn.disabled = false; btn.textContent = "Generate Visual";
+      }
+    });
+  }
+  if ($("btn-studio-to-doc")) {
+    $("btn-studio-to-doc").addEventListener("click", () => insertStudioAssetIntoDoc(lastStudioAsset));
+  }
+  if ($("btn-studio-to-slide")) {
+    $("btn-studio-to-slide").addEventListener("click", () => insertStudioAssetIntoSlide(lastStudioAsset));
+  }
+  if ($("btn-studio-to-eusyra")) {
+    $("btn-studio-to-eusyra").addEventListener("click", () => sendStudioAssetToEusyra(lastStudioAsset));
+  }
+
   function syncDesktopDetails(selector, query = "(min-width: 761px)") {
     const el = document.querySelector(selector);
     if (!el || typeof window.matchMedia !== "function") return;
@@ -3059,7 +3415,383 @@
     else if (typeof mq.addListener === "function") mq.addListener(apply);
   }
 
+  // ── Natural Vim Modal Editor Extension + Live Local File Opening (?open=) ──
+  const VIM_STORAGE_KEY = "aitherone:vim-mode:v1";
+  const VIM = {
+    enabled: false,
+    mode: "normal", // "normal" | "insert" | "visual" | "command"
+    pendingOp: "",
+    yankBuf: "",
+    lastSearch: "",
+    visualAnchor: 0,
+    undoStack: [],
+    lastOpenSeq: 0,
+  };
+
+  function vimLineBounds(text, pos) {
+    const start = text.lastIndexOf("\n", Math.max(0, pos - 1)) + 1;
+    let end = text.indexOf("\n", pos);
+    if (end === -1) end = text.length;
+    return { start, end };
+  }
+
+  function updateVimBar(msg) {
+    const bar = $("doc-vim-bar");
+    const modeEl = $("doc-vim-mode");
+    const msgEl = $("doc-vim-msg");
+    const posEl = $("doc-vim-pos");
+    const cmdEl = $("doc-vim-cmd");
+    const btn = $("btn-doc-vim");
+    if (btn) {
+      btn.textContent = VIM.enabled ? "Vim: ON" : "Vim: OFF";
+      btn.setAttribute("aria-pressed", VIM.enabled ? "true" : "false");
+    }
+    if (!bar) return;
+    bar.hidden = !VIM.enabled;
+    if (!VIM.enabled) return;
+    if (modeEl) {
+      modeEl.textContent = VIM.mode.toUpperCase();
+      modeEl.className = `one-vim-mode mode-${VIM.mode}`;
+    }
+    if (cmdEl) cmdEl.hidden = VIM.mode !== "command";
+    if (msgEl) {
+      msgEl.hidden = VIM.mode === "command";
+      if (msg !== undefined) msgEl.textContent = msg;
+    }
+    const ta = $("inp-edit-md");
+    if (ta && posEl) {
+      const before = (ta.value || "").slice(0, ta.selectionStart || 0);
+      const lines = before.split("\n");
+      posEl.textContent = `Ln ${lines.length}, Col ${lines[lines.length - 1].length + 1}`;
+    }
+  }
+
+  function setVimEnabled(on) {
+    VIM.enabled = Boolean(on);
+    VIM.mode = "normal";
+    VIM.pendingOp = "";
+    try { localStorage.setItem(VIM_STORAGE_KEY, VIM.enabled ? "1" : "0"); } catch (_) {}
+    updateVimBar(VIM.enabled ? "NORMAL · i insert · h/j/k/l w/b · dd/yy/p · u undo · :w save · /find" : "");
+  }
+
+  function vimPushUndo(ta) {
+    VIM.undoStack.push({ val: ta.value, pos: ta.selectionStart || 0 });
+    if (VIM.undoStack.length > 80) VIM.undoStack.shift();
+  }
+
+  function vimJumpSearch(ta, query) {
+    if (!query) return;
+    VIM.lastSearch = query;
+    const text = ta.value || "";
+    const from = (ta.selectionEnd || 0);
+    let idx = text.toLowerCase().indexOf(query.toLowerCase(), from);
+    if (idx === -1) idx = text.toLowerCase().indexOf(query.toLowerCase(), 0);
+    if (idx >= 0) {
+      ta.focus();
+      ta.setSelectionRange(idx, idx + query.length);
+      updateVimBar(`/${query} (matched at ${idx})`);
+    } else {
+      updateVimBar(`Pattern not found: ${query}`);
+    }
+  }
+
+  function vimMoveVertical(ta, delta) {
+    const text = ta.value || "";
+    const pos = ta.selectionStart || 0;
+    const cur = vimLineBounds(text, pos);
+    const col = pos - cur.start;
+    if (delta > 0) {
+      if (cur.end >= text.length) return;
+      const next = vimLineBounds(text, cur.end + 1);
+      const target = Math.min(next.end, next.start + col);
+      ta.setSelectionRange(VIM.mode === "visual" ? VIM.visualAnchor : target, target);
+    } else {
+      if (cur.start <= 0) return;
+      const prev = vimLineBounds(text, Math.max(0, cur.start - 1));
+      const target = Math.min(prev.end, prev.start + col);
+      ta.setSelectionRange(VIM.mode === "visual" ? VIM.visualAnchor : target, target);
+    }
+  }
+
+  if ($("btn-doc-vim")) {
+    $("btn-doc-vim").addEventListener("click", () => {
+      setVimEnabled(!VIM.enabled);
+      if (VIM.enabled && $("inp-edit-md")) $("inp-edit-md").focus();
+    });
+  }
+
+  if ($("btn-doc-open-vim")) {
+    $("btn-doc-open-vim").addEventListener("click", async () => {
+      if (!STATE.activeDocId) return;
+      const d = (STATE.activeDocData && STATE.activeDocData.doc) || {};
+      const res = await apiJson("/api/one/local/vim", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ doc_id: STATE.activeDocId, path: d.source_path || "" }),
+      });
+      if (res.ok && res.data && res.data.ok) {
+        showToast(`Opened in classic Vim: ${res.data.path}`);
+      } else {
+        showToast((res.data && res.data.error && res.data.error.message) || "Could not launch Vim.");
+      }
+    });
+  }
+
+  if ($("doc-vim-cmd")) {
+    $("doc-vim-cmd").addEventListener("keydown", (e) => {
+      const inp = e.currentTarget;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        VIM.mode = "normal";
+        inp.value = "";
+        updateVimBar("NORMAL");
+        if ($("inp-edit-md")) $("inp-edit-md").focus();
+        return;
+      }
+      if (e.key !== "Enter") return;
+      e.preventDefault();
+      const raw = (inp.value || "").trim();
+      inp.value = "";
+      VIM.mode = "normal";
+      const ta = $("inp-edit-md");
+      if (raw === ":w" || raw === ":write") {
+        $("form-doc-save").requestSubmit();
+        updateVimBar(":w — saved");
+      } else if (raw === ":wq" || raw === ":x") {
+        $("form-doc-save").requestSubmit();
+        updateVimBar(":wq — saved");
+      } else if (raw === ":q" || raw === ":q!") {
+        setVimEnabled(false);
+      } else if (raw.startsWith("/")) {
+        if (ta) vimJumpSearch(ta, raw.slice(1));
+      } else if (/^:\d+$/.test(raw) && ta) {
+        const lineNo = Math.max(1, parseInt(raw.slice(1), 10));
+        const lines = (ta.value || "").split("\n");
+        let off = 0;
+        for (let i = 0; i < Math.min(lineNo - 1, lines.length - 1); i++) off += lines[i].length + 1;
+        ta.focus();
+        ta.setSelectionRange(off, off);
+        updateVimBar(`Line ${lineNo}`);
+      } else {
+        updateVimBar(`Unknown command: ${raw}`);
+      }
+      if (ta) ta.focus();
+    });
+  }
+
+  if ($("inp-edit-md")) {
+    $("inp-edit-md").addEventListener("keyup", () => { if (VIM.enabled) updateVimBar(); });
+    $("inp-edit-md").addEventListener("click", () => { if (VIM.enabled) updateVimBar(); });
+    $("inp-edit-md").addEventListener("keydown", (e) => {
+      if (!VIM.enabled) return;
+      const ta = e.currentTarget;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        VIM.mode = "normal";
+        VIM.pendingOp = "";
+        const pos = ta.selectionStart || 0;
+        ta.setSelectionRange(pos, pos);
+        updateVimBar("-- NORMAL --");
+        return;
+      }
+      if (VIM.mode === "insert") return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      const text = ta.value || "";
+      const pos = ta.selectionStart || 0;
+      const key = e.key;
+
+      if (key === ":" || key === "/") {
+        e.preventDefault();
+        VIM.mode = "command";
+        VIM.pendingOp = "";
+        updateVimBar();
+        const cmdEl = $("doc-vim-cmd");
+        if (cmdEl) {
+          cmdEl.value = key;
+          cmdEl.focus();
+          cmdEl.setSelectionRange(1, 1);
+        }
+        return;
+      }
+
+      if (key.length === 1 || key === "Backspace" || key === "Enter") {
+        e.preventDefault();
+      } else {
+        return;
+      }
+
+      const cur = vimLineBounds(text, pos);
+      if (VIM.pendingOp === "g") {
+        VIM.pendingOp = "";
+        if (key === "g") {
+          ta.setSelectionRange(0, 0);
+          updateVimBar("Top");
+        }
+        return;
+      }
+      if (VIM.pendingOp === "d") {
+        VIM.pendingOp = "";
+        if (key === "d") {
+          vimPushUndo(ta);
+          const delEnd = cur.end < text.length ? cur.end + 1 : cur.end;
+          const delStart = cur.end >= text.length && cur.start > 0 ? cur.start - 1 : cur.start;
+          VIM.yankBuf = text.slice(cur.start, cur.end);
+          ta.value = text.slice(0, delStart) + text.slice(delEnd);
+          ta.setSelectionRange(cur.start, cur.start);
+          updateDocWordStats();
+          updateVimBar("1 line deleted");
+        }
+        return;
+      }
+      if (VIM.pendingOp === "y") {
+        VIM.pendingOp = "";
+        if (key === "y") {
+          VIM.yankBuf = text.slice(cur.start, cur.end);
+          updateVimBar("1 line yanked");
+        }
+        return;
+      }
+
+      if (key === "i") { VIM.mode = "insert"; updateVimBar("-- INSERT --"); return; }
+      if (key === "I") { VIM.mode = "insert"; ta.setSelectionRange(cur.start, cur.start); updateVimBar("-- INSERT --"); return; }
+      if (key === "a") { VIM.mode = "insert"; const np = Math.min(text.length, pos + 1); ta.setSelectionRange(np, np); updateVimBar("-- INSERT --"); return; }
+      if (key === "A") { VIM.mode = "insert"; ta.setSelectionRange(cur.end, cur.end); updateVimBar("-- INSERT --"); return; }
+      if (key === "o") {
+        vimPushUndo(ta);
+        ta.value = text.slice(0, cur.end) + "\n" + text.slice(cur.end);
+        ta.setSelectionRange(cur.end + 1, cur.end + 1);
+        VIM.mode = "insert";
+        updateDocWordStats();
+        updateVimBar("-- INSERT --");
+        return;
+      }
+      if (key === "O") {
+        vimPushUndo(ta);
+        ta.value = text.slice(0, cur.start) + "\n" + text.slice(cur.start);
+        ta.setSelectionRange(cur.start, cur.start);
+        VIM.mode = "insert";
+        updateDocWordStats();
+        updateVimBar("-- INSERT --");
+        return;
+      }
+      if (key === "v") {
+        VIM.mode = VIM.mode === "visual" ? "normal" : "visual";
+        VIM.visualAnchor = pos;
+        updateVimBar(VIM.mode === "visual" ? "-- VISUAL --" : "-- NORMAL --");
+        return;
+      }
+      if (key === "h") { const np = Math.max(0, pos - 1); ta.setSelectionRange(VIM.mode === "visual" ? Math.min(VIM.visualAnchor, np) : np, VIM.mode === "visual" ? Math.max(VIM.visualAnchor, np) : np); updateVimBar(); return; }
+      if (key === "l") { const np = Math.min(text.length, pos + 1); ta.setSelectionRange(VIM.mode === "visual" ? Math.min(VIM.visualAnchor, np) : np, VIM.mode === "visual" ? Math.max(VIM.visualAnchor, np) : np); updateVimBar(); return; }
+      if (key === "j") { vimMoveVertical(ta, 1); updateVimBar(); return; }
+      if (key === "k") { vimMoveVertical(ta, -1); updateVimBar(); return; }
+      if (key === "0" || key === "^") { ta.setSelectionRange(cur.start, cur.start); updateVimBar(); return; }
+      if (key === "$") { ta.setSelectionRange(cur.end, cur.end); updateVimBar(); return; }
+      if (key === "G") { ta.setSelectionRange(text.length, text.length); updateVimBar("Bottom"); return; }
+      if (key === "w") {
+        const m = text.slice(pos).match(/^\S*\s+/);
+        const np = m ? Math.min(text.length, pos + m[0].length) : text.length;
+        ta.setSelectionRange(np, np);
+        updateVimBar();
+        return;
+      }
+      if (key === "b") {
+        const left = text.slice(0, pos).replace(/\s+$/, "");
+        const idx = Math.max(left.lastIndexOf(" "), left.lastIndexOf("\n")) + 1;
+        ta.setSelectionRange(idx, idx);
+        updateVimBar();
+        return;
+      }
+      if (key === "x") {
+        if (pos < text.length) {
+          vimPushUndo(ta);
+          ta.value = text.slice(0, pos) + text.slice(pos + 1);
+          ta.setSelectionRange(pos, pos);
+          updateDocWordStats();
+          updateVimBar();
+        }
+        return;
+      }
+      if (key === "p") {
+        if (VIM.yankBuf) {
+          vimPushUndo(ta);
+          const ins = "\n" + VIM.yankBuf;
+          ta.value = text.slice(0, cur.end) + ins + text.slice(cur.end);
+          ta.setSelectionRange(cur.end + 1, cur.end + 1);
+          updateDocWordStats();
+          updateVimBar("Pasted");
+        }
+        return;
+      }
+      if (key === "u") {
+        const prev = VIM.undoStack.pop();
+        if (prev) {
+          ta.value = prev.val;
+          ta.setSelectionRange(prev.pos, prev.pos);
+          updateDocWordStats();
+          updateVimBar("Undid last change");
+        } else {
+          updateVimBar("Already at oldest change");
+        }
+        return;
+      }
+      if (key === "n" && VIM.lastSearch) { vimJumpSearch(ta, VIM.lastSearch); return; }
+      if (key === "g" || key === "d" || key === "y") {
+        VIM.pendingOp = key;
+        updateVimBar(`Operator: ${key}…`);
+      }
+    });
+  }
+
+  async function openLocalFilePath(filePath) {
+    const clean = String(filePath || "").trim();
+    if (!clean) return;
+    const res = await apiJson("/api/one/local/open", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ path: clean, project: STATE.project }),
+    });
+    if (!res.ok || !res.data || !res.data.doc) {
+      showToast((res.data && res.data.error && res.data.error.message) || `Could not open ${clean}`);
+      return;
+    }
+    setActiveTab("notebooks");
+    await loadWorkspace();
+    await openDoc(res.data.doc.id);
+    showToast(`Opened ${res.data.doc.title}`);
+  }
+
+  async function pollPendingLocalOpen() {
+    const res = await apiJson(`/api/one/local/pending?since=${VIM.lastOpenSeq}`);
+    if (!res.ok || !res.data || !res.data.event) return;
+    const ev = res.data.event;
+    if (ev.seq && ev.seq > VIM.lastOpenSeq) {
+      VIM.lastOpenSeq = ev.seq;
+      if (ev.doc_id) {
+        setActiveTab("notebooks");
+        await loadWorkspace();
+        await openDoc(ev.doc_id);
+        showToast(`Opened ${ev.title || ev.path}`);
+      }
+    }
+  }
+
+  try {
+    if (localStorage.getItem(VIM_STORAGE_KEY) === "1") setVimEnabled(true);
+  } catch (_) {}
+
   syncDesktopDetails(".one-info-wrap", "(min-width: 761px)");
   syncTabFromHash();
-  loadWorkspace();
+  (async () => {
+    await loadWorkspace();
+    const pendingRes = await apiJson("/api/one/local/pending?since=0");
+    if (pendingRes.ok && pendingRes.data && pendingRes.data.event && pendingRes.data.event.seq) {
+      VIM.lastOpenSeq = pendingRes.data.event.seq;
+    }
+    const openParam = urlParams.get("open");
+    if (openParam) {
+      await openLocalFilePath(openParam);
+    }
+    setInterval(pollPendingLocalOpen, 1200);
+  })();
 })();

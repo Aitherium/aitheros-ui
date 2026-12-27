@@ -1037,7 +1037,7 @@ def _strata_probe_urls() -> List[str]:
             doc = json.loads(mesh_cfg.read_text(encoding="utf-8"))
             if isinstance(doc, dict):
                 ep = (doc.get("endpoints") or {}).get("strata")
-                if isinstance(ep, str) and ep.strip().rstrip("/") not in urls and ep.strip():
+                if isinstance(ep, str) and ep.strip() and ep.strip().rstrip("/") not in urls:
                     urls.append(ep.strip().rstrip("/"))
                 for peer in doc.get("peers") or []:
                     if isinstance(peer, dict) and peer.get("service") == "strata" and peer.get("url"):
@@ -1046,6 +1046,16 @@ def _strata_probe_urls() -> List[str]:
                             urls.append(pu)
         except Exception:
             pass
+    mesh_host = ""
+    try:
+        from awnix_mesh_config import get_gpu_host
+        mesh_host = get_gpu_host()
+    except Exception:
+        mesh_host = os.environ.get("AWNIX_5090_HOST", "").strip()
+    if mesh_host:
+        mesh_url = f"https://{mesh_host}:8136"
+        if mesh_url not in urls:
+            urls.append(mesh_url)
     return urls
 
 
@@ -3385,6 +3395,16 @@ function showContextMenu(x, y, item) {
       addSep();
     }
     addBtn("↗", item.is_dir ? "Open Folder" : "Open", "Enter", isArch ? "" : "primary", () => openItem(item));
+    if (!item.is_dir && !["image", "video", "audio"].includes(item.kind) && !isArch) {
+      addBtn("📄", "Edit in AitherOne", "", "", async () => {
+        const r = await api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"open_aitherone", path: item.path})});
+        toast(r.msg || r.error);
+      });
+      addBtn(">_", "Open in Vim", "", "", async () => {
+        const r = await api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"open_vim", path: item.path})});
+        toast(r.msg || r.error);
+      });
+    }
     addBtn("i", "Inspect", "", "", () => setInspectorOpen(true));
     if (item.is_dir) {
       addBtn(">_", "Open Terminal Here", "", "", () => api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"terminal", path: item.path})}));
@@ -4103,6 +4123,36 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
             pass
         return PORT
 
+    def _cors_origin(self) -> str:
+        headers = getattr(self, "headers", None)
+        origin = str((headers.get("Origin") if headers else "") or "").strip()
+        if origin and _is_valid_origin(origin, expected_port=self._server_port()):
+            return origin
+        return ""
+
+    def do_OPTIONS(self) -> None:
+        if not self._check_request_security(require_auth=False):
+            return
+        origin = self._cors_origin()
+        try:
+            self.send_response(204 if (origin or not (self.headers.get("Origin") or "").strip()) else 403)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            if origin:
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+                self.send_header(
+                    "Access-Control-Allow-Headers",
+                    "Content-Type, Authorization, X-Awnix-Token, X-Aither-Workspace, X-Aither-Local-Token, X-Requested-With",
+                )
+                self.send_header("Access-Control-Max-Age", "600")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     def _send_bytes(
         self,
         code: int,
@@ -4120,6 +4170,10 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
             if ctype.lower().startswith("text/html"):
                 self.send_header("X-Frame-Options", "DENY")
                 self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+            origin = self._cors_origin()
+            if origin:
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
             if extra_headers:
                 for k, v in extra_headers.items():
                     self.send_header(k, v)
@@ -4594,8 +4648,34 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, "path": str(target), "msg": f"Moved {p.name} → {dst_dir.name}/"})
                 return
             if act == "open":
+                ext = p.suffix.lower()
+                doc_exts = {
+                    ".md", ".markdown", ".txt", ".docx", ".doc", ".odt", ".rtf",
+                    ".pdf", ".csv", ".tsv", ".xlsx", ".xls", ".pptx", ".rst", ".org",
+                    ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".log",
+                    ".py", ".js", ".ts", ".tsx", ".jsx", ".sh", ".rs", ".go", ".c", ".h", ".cpp", ".css", ".sql",
+                }
+                a1_bin = Path.home() / ".local/bin/awnix-aitherone"
+                if p.is_file() and ext in doc_exts and a1_bin.is_file():
+                    _launch_detached([str(a1_bin), str(p)])
+                    self._send_json(200, {"ok": True, "msg": f"Opened {p.name} in AitherOne"})
+                    return
                 _launch_detached(["xdg-open", str(p)])
                 self._send_json(200, {"ok": True, "msg": f"Opened {p.name}"})
+                return
+
+            if act == "open_aitherone":
+                a1_bin = Path.home() / ".local/bin/awnix-aitherone"
+                cmd = [str(a1_bin) if a1_bin.is_file() else "awnix-aitherone", str(p)]
+                _launch_detached(cmd)
+                self._send_json(200, {"ok": True, "msg": f"Opened {p.name} in AitherOne"})
+                return
+
+            if act == "open_vim":
+                vim_bin = Path.home() / ".local/bin/vim"
+                vcmd = str(vim_bin) if vim_bin.is_file() else ("nvim" if shutil.which("nvim") else "vi")
+                _launch_detached(["foot", "-T", f"Vim — {p.name}", "-e", vcmd, str(p)])
+                self._send_json(200, {"ok": True, "msg": f"Opened {p.name} in Vim"})
                 return
 
             if act == "terminal":

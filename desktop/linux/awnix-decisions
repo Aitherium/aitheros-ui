@@ -33,6 +33,105 @@ AWDESK_PORT = int(os.environ.get("AWDESK_BRIDGE_PORT", "47931"))
 AWDESK_BASE = os.environ.get("AWDESK_BRIDGE_URL", f"http://127.0.0.1:{AWDESK_PORT}").rstrip("/")
 MC_PORT = int(os.environ.get("AWNIX_MC_PORT", "9446"))
 MC_BASE = os.environ.get("AWNIX_MC_URL", f"http://127.0.0.1:{MC_PORT}").rstrip("/")
+WIN_CLASS_HINTS = ("decisions", "awnix-app-decisions")
+WIN_TITLE_HINTS = ("aitheros decisions", "decisions")
+WIN_CONTROLS_PATHS = (
+    "/api/win/close",
+    "/api/win/minimize",
+    "/api/win/fullscreen",
+    "/api/win/drag_start",
+    "/api/win/drag_move",
+)
+
+for _d in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
+    if _d.is_dir() and str(_d) not in sys.path:
+        sys.path.insert(0, str(_d))
+try:
+    import awnix_win_controls as _wc  # type: ignore
+except Exception:
+    _wc = None
+try:
+    import awnix_card_format as _cf  # type: ignore
+except Exception:
+    _cf = None
+
+_FALLBACK_WIN_CSS = (
+    ".win-controls{display:flex;align-items:center;gap:2px;margin-left:4px;padding-left:8px;"
+    "border-left:1px solid rgba(255,255,255,.08);flex-shrink:0}"
+    ".win-btn{width:28px;height:26px;display:inline-flex;align-items:center;justify-content:center;"
+    "background:transparent;color:#9096a2;border:none;border-radius:5px;font-size:12px;cursor:pointer;padding:0}"
+    ".win-btn:hover{background:#1f2228;color:#e6e8ec}"
+    ".win-btn.win-close:hover{background:#c94a53;color:#fff}"
+)
+_FALLBACK_WIN_HTML = (
+    '<div class="win-controls" aria-label="Window controls">'
+    '<button class="win-btn" id="btn-win-min" type="button" title="Minimize">─</button>'
+    '<button class="win-btn" id="btn-win-max" type="button" title="Maximize / Restore">□</button>'
+    '<button class="win-btn win-close" id="btn-win-close" type="button" title="Close (Ctrl+W)">✕</button>'
+    "</div>"
+)
+
+
+def _win_send_bytes(handler: Any, code: int, body: bytes, ctype: str) -> bool:
+    if _wc is not None and hasattr(_wc, "send_bytes_safe"):
+        return bool(_wc.send_bytes_safe(handler, code, body, ctype))
+    try:
+        handler.send_response(code)
+        handler.send_header("Content-Type", ctype)
+        handler.send_header("Content-Length", str(len(body)))
+        handler.send_header("Cache-Control", "no-store")
+        handler.end_headers()
+        handler.wfile.write(body)
+        return True
+    except (BrokenPipeError, ConnectionResetError, OSError):
+        return False
+
+
+def _safe_int(
+    val: Any,
+    default: Optional[int] = None,
+    *,
+    min_val: Optional[int] = None,
+    max_val: Optional[int] = None,
+) -> Optional[int]:
+    if val is None:
+        return default
+    if isinstance(val, (bool, float)):
+        return None
+    if isinstance(val, int):
+        n = val
+    elif isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        try:
+            n = int(s, 10)
+        except ValueError:
+            return None
+    else:
+        return None
+    if min_val is not None and n < min_val:
+        return None
+    if max_val is not None and n > max_val:
+        return None
+    return n
+
+
+def _win_handle(path: str) -> Tuple[int, Dict[str, Any]]:
+    if _wc is not None and hasattr(_wc, "handle_win_control"):
+        return _wc.handle_win_control(path, class_hints=WIN_CLASS_HINTS, title_hints=WIN_TITLE_HINTS)
+    return 503, {"ok": False, "error": "awnix_win_controls unavailable"}
+
+
+def _inject_win_controls(html: str) -> str:
+    css = getattr(_wc, "WIN_CONTROLS_CSS", _FALLBACK_WIN_CSS) if _wc is not None else _FALLBACK_WIN_CSS
+    controls = getattr(_wc, "WIN_CONTROLS_HTML", _FALLBACK_WIN_HTML) if _wc is not None else _FALLBACK_WIN_HTML
+    modal = getattr(_wc, "MODAL_HTML", "") if _wc is not None else ""
+    js = getattr(_wc, "WIN_CONTROLS_JS", "") if _wc is not None else ""
+    out = html.replace("</style>", f"{css}\n</style>", 1)
+    out = out.replace("<!--AWNIX_WIN_CONTROLS-->", controls, 1)
+    inject_tail = (f"{modal}\n" if modal else "") + (f"<script>{js}</script>\n" if js else "")
+    return out.replace("</body>", f"{inject_tail}</body>", 1)
 
 
 def _store_paths(home: Optional[Path] = None) -> Tuple[Path, Path, Path, Path]:
@@ -75,28 +174,50 @@ def _normalize_card(raw: Dict[str, Any], source: str) -> Optional[Dict[str, Any]
     status = str(raw.get("status") or "open").strip().lower()
     if status not in ("", "open", "pending", "waiting"):
         return None
-    opts_raw = raw.get("options") if isinstance(raw.get("options"), list) else []
-    options: List[Dict[str, str]] = []
-    for o in opts_raw:
-        if isinstance(o, dict):
-            key = str(o.get("key") or o.get("id") or o.get("label") or "").strip()
-            label = str(o.get("label") or o.get("title") or key).strip()
-            if key:
-                options.append({"key": key, "label": label or key})
-        elif isinstance(o, str) and o.strip():
-            options.append({"key": o.strip(), "label": o.strip()})
-    facts = [str(f) for f in (raw.get("facts") or []) if f] if isinstance(raw.get("facts"), list) else []
+    if _cf is not None:
+        title = _cf.sanitize_card_text(raw.get("title") or cid) or cid
+        summary = _cf.face_summary(raw.get("summary") or raw.get("why") or raw.get("body") or raw.get("detail") or "", title, limit=1200)
+        options = _cf.normalize_options(raw, max_options=8)
+        facts = [_cf.clip_word(_cf.sanitize_card_text(f), 320) for f in (raw.get("facts") or []) if f] if isinstance(raw.get("facts"), list) else []
+        facts = [f for f in facts if f]
+        agent, host = _cf.extract_source(raw, fallback_agent="aither")
+        links = _cf.extract_links(raw, max_links=4)
+        src_label = f"{agent} · {host}" if host else (agent or source)
+    else:
+        title = str(raw.get("title") or cid)
+        summary = str(raw.get("summary") or raw.get("why") or raw.get("body") or "")
+        opts_raw = raw.get("options") if isinstance(raw.get("options"), list) else []
+        options = []
+        for o in opts_raw:
+            if isinstance(o, dict):
+                key = str(o.get("key") or o.get("id") or o.get("label") or "").strip()
+                label = str(o.get("label") or o.get("title") or key).strip()
+                if key:
+                    options.append({
+                        "key": key,
+                        "label": label or key,
+                        "consequence": str(o.get("consequence") or "").strip(),
+                        "recommended": bool(o.get("recommended")),
+                    })
+            elif isinstance(o, str) and o.strip():
+                options.append({"key": o.strip(), "label": o.strip(), "consequence": "", "recommended": False})
+        facts = [str(f) for f in (raw.get("facts") or []) if f] if isinstance(raw.get("facts"), list) else []
+        raw_src = raw.get("source")
+        agent = str(raw_src.get("agent") if isinstance(raw_src, dict) else (raw.get("agent") or "aither"))
+        src_label = str(raw_src.get("agent") if isinstance(raw_src, dict) else (raw_src or source))
+        links = []
     return {
         "id": cid,
-        "title": str(raw.get("title") or cid),
-        "summary": str(raw.get("summary") or raw.get("why") or raw.get("body") or ""),
+        "title": title,
+        "summary": summary,
         "kind": str(raw.get("kind") or "decision"),
-        "agent": str(raw.get("agent") or "aither"),
+        "agent": agent,
         "urgency": str(raw.get("urgency") or raw.get("priority") or "normal").lower(),
         "blocking": bool(raw.get("blocking", False)),
         "options": options,
         "facts": facts,
-        "source": str(raw.get("source") or source),
+        "links": links,
+        "source": src_label,
         "created_at": raw.get("created_at") or raw.get("createdAt") or "",
         "status": "open",
     }
@@ -160,7 +281,15 @@ def list_local_decisions(
     except Exception:
         pass
 
-    # 2. Local JSON decision store (~/.aither/decisions.json & ~/.aither/state/decisions.json)
+    # 2. Local JSON decision store (~/.aither/decisions/d-*.json + decisions.json + state/decisions.json)
+    if _cf is not None:
+        local_cards = _cf.read_local_decision_cards(home)
+        if local_cards:
+            sources_ok["local_store"] = True
+            for raw in local_cards:
+                card = _normalize_card(raw, "local-store")
+                if card:
+                    by_id.setdefault(card["id"], card)
     for store_path in (primary_file, state_file):
         raw_store = _read_json_safe(store_path, None)
         if raw_store is None:
@@ -172,6 +301,26 @@ def list_local_decisions(
                 card = _normalize_card(raw, "local-store")
                 if card:
                     by_id.setdefault(card["id"], card)
+
+    # 2b. Local awsh harness daemon (:8362/decisions, bearer ~/.aither/harness_token)
+    try:
+        tok_path = (home or Path.home()) / ".aither" / "harness_token"
+        tok = tok_path.read_text(encoding="utf-8", errors="ignore").strip() if tok_path.is_file() else ""
+        if tok:
+            req = urllib.request.Request(
+                "http://127.0.0.1:8362/decisions",
+                headers={"Accept": "application/json", "Authorization": f"Bearer {tok}"},
+            )
+            with urllib.request.urlopen(req, timeout=1.0) as resp:
+                hd = json.loads(resp.read().decode("utf-8", "replace") or "{}")
+            hitems = hd.get("decisions") if isinstance(hd, dict) else []
+            for raw in (hitems or []):
+                if isinstance(raw, dict):
+                    card = _normalize_card(raw, "harness:8362")
+                    if card:
+                        by_id.setdefault(card["id"], card)
+    except Exception:
+        pass
 
     # 3. Optional local Mission Control (:9446/api/decisions)
     if include_mc and mc_base:
@@ -331,7 +480,12 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); f
 .card-title { font-weight: 700; font-size: 14px; }
 .card-sub { color: var(--muted); white-space: pre-wrap; }
 .facts { margin: 0; padding-left: 18px; color: var(--muted); font-size: 12px; }
-.opts { display: flex; flex-wrap: wrap; gap: 8px; }
+.opts { display: flex; flex-direction: column; gap: 8px; }
+.opt-btn { width: 100%; text-align: left; padding: 9px 12px; display: flex; flex-direction: column; gap: 2px; }
+.opt-btn.rec { background: #f4faff; color: #06101f; border-color: transparent; font-weight: 600; }
+.opt-cons { font-size: 11.5px; font-weight: 400; opacity: 0.78; line-height: 1.35; }
+.opt-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.fact-a { color: var(--accent); text-decoration: underline; }
 .custom-row { display: flex; gap: 8px; }
 input[type="text"] { flex: 1; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; font: inherit; }
 .empty { margin: 48px auto; max-width: 480px; text-align: center; border: 1px solid var(--border); border-radius: 10px; padding: 26px; background: var(--surface); color: var(--muted); }
@@ -352,6 +506,7 @@ input[type="text"] { flex: 1; background: var(--bg); color: var(--fg); border: 1
       <button class="btn" data-filter="blocking" type="button">Blocking</button>
       <button class="btn" data-filter="high" type="button">High</button>
       <button class="btn" id="btn-refresh" type="button">Refresh</button>
+      <!--AWNIX_WIN_CONTROLS-->
     </div>
   </header>
   <main class="content" id="cards"></main>
@@ -418,7 +573,24 @@ function render() {
     if (c.summary) card.appendChild(el("div", "card-sub", c.summary));
     if (Array.isArray(c.facts) && c.facts.length) {
       const ul = el("ul", "facts");
-      for (const f of c.facts) ul.appendChild(el("li", "", f));
+      for (const f of c.facts) {
+        const li = document.createElement("li");
+        const parts = String(f).split(/(https?:\/\/[^\s<>"'`)\]]+)/gi);
+        for (const p of parts) {
+          if (/^https?:\/\//i.test(p)) {
+            const a = document.createElement("a");
+            a.className = "fact-a";
+            a.href = p;
+            a.target = "_blank";
+            a.rel = "noopener noreferrer";
+            a.textContent = p;
+            li.appendChild(a);
+          } else if (p) {
+            li.appendChild(document.createTextNode(p));
+          }
+        }
+        ul.appendChild(li);
+      }
       card.appendChild(ul);
     }
     const opts = el("div", "opts");
@@ -426,15 +598,28 @@ function render() {
       ? c.options
       : [{ key: "approve", label: "Approve" }, { key: "reject", label: "Decline" }];
     for (const o of list) {
-      const b = el("button", "btn primary", o.label || o.key);
+      const b = el("button", "btn opt-btn" + (o.recommended ? " rec" : ""));
       b.type = "button";
+      b.appendChild(el("span", "", o.label || o.key));
+      if (o.consequence) b.appendChild(el("span", "opt-cons", o.consequence));
       b.onclick = () => answerCard(c.id, o.key);
       opts.appendChild(b);
+    }
+    const aux = el("div", "opt-row");
+    for (const lk of (Array.isArray(c.links) ? c.links : [])) {
+      const a = document.createElement("a");
+      a.className = "btn";
+      a.href = lk.url;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      a.textContent = lk.label || lk.url;
+      aux.appendChild(a);
     }
     const s15 = el("button", "btn", "Snooze 15m");
     s15.type = "button";
     s15.onclick = () => snoozeCard(c.id, 15);
-    opts.appendChild(s15);
+    aux.appendChild(s15);
+    opts.appendChild(aux);
     card.appendChild(opts);
 
     const row = el("div", "custom-row");
@@ -495,66 +680,97 @@ def make_handler(
             return
 
         def _send(self, code: int, body: bytes, ctype: str) -> None:
-            self.send_response(code)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(body)
+            _win_send_bytes(self, code, body, ctype)
 
         def _json(self, code: int, obj: Any) -> None:
             self._send(code, json.dumps(obj).encode("utf-8"), "application/json; charset=utf-8")
 
         def do_GET(self) -> None:
-            parsed = urllib.parse.urlparse(self.path)
-            p = parsed.path
-            if p in ("/", "/decisions", "/index.html"):
-                self._send(200, DECISIONS_HTML.encode("utf-8"), "text/html; charset=utf-8")
-                return
-            if p == "/health":
-                cards, sources = list_local_decisions(awdesk_base=awdesk_base, mc_base=mc_base, home=home)
-                self._json(200, {
-                    "ok": True,
-                    "service": "awnix-decisions",
-                    "port": port,
-                    "awdesk_base": awdesk_base,
-                    "open_count": len(cards),
-                    "sources": sources,
-                })
-                return
-            if p == "/api/decisions":
-                cards, sources = list_local_decisions(awdesk_base=awdesk_base, mc_base=mc_base, home=home)
-                self._json(200, {"ok": True, "decisions": cards, "count": len(cards), "sources": sources})
-                return
-            self._json(404, {"ok": False, "error": "not found"})
+            try:
+                parsed = urllib.parse.urlparse(self.path)
+                p = parsed.path
+                if p in ("/", "/decisions", "/index.html"):
+                    self._send(200, _inject_win_controls(DECISIONS_HTML).encode("utf-8"), "text/html; charset=utf-8")
+                    return
+                if p == "/health":
+                    cards, sources = list_local_decisions(awdesk_base=awdesk_base, mc_base=mc_base, home=home)
+                    self._json(200, {
+                        "ok": True,
+                        "service": "awnix-decisions",
+                        "port": port,
+                        "awdesk_base": awdesk_base,
+                        "open_count": len(cards),
+                        "sources": sources,
+                    })
+                    return
+                if p == "/api/decisions":
+                    cards, sources = list_local_decisions(awdesk_base=awdesk_base, mc_base=mc_base, home=home)
+                    self._json(200, {"ok": True, "decisions": cards, "count": len(cards), "sources": sources})
+                    return
+                self._json(404, {"ok": False, "error": "not found"})
+            except Exception:
+                self._json(500, {"ok": False, "error": "internal error"})
 
         def do_POST(self) -> None:
-            parsed = urllib.parse.urlparse(self.path)
-            p = parsed.path
-            length = int(self.headers.get("Content-Length", "0") or "0")
-            raw = self.rfile.read(length) if length > 0 else b"{}"
             try:
-                data = json.loads(raw.decode("utf-8", "replace") or "{}")
+                parsed = urllib.parse.urlparse(self.path)
+                p = parsed.path
+                raw_cl = self.headers.get("Content-Length")
+                if raw_cl is not None and str(raw_cl).strip() != "":
+                    cl_s = str(raw_cl).strip()
+                    if not (cl_s.isascii() and cl_s.isdigit()):
+                        self._json(400, {"ok": False, "error": "invalid content-length"})
+                        return
+                    length = int(cl_s)
+                    if length > 262144:
+                        self._json(413, {"ok": False, "error": "payload too large"})
+                        return
+                else:
+                    length = 0
+                try:
+                    raw = self.rfile.read(length) if length > 0 else b""
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
+                if raw.strip():
+                    try:
+                        text_body = raw.decode("utf-8")
+                    except UnicodeDecodeError:
+                        self._json(400, {"ok": False, "error": "invalid utf-8"})
+                        return
+                    try:
+                        data = json.loads(text_body)
+                    except Exception:
+                        self._json(400, {"ok": False, "error": "invalid json"})
+                        return
+                else:
+                    data = {}
+                if not isinstance(data, dict):
+                    self._json(400, {"ok": False, "error": "body must be object"})
+                    return
+                if p in WIN_CONTROLS_PATHS:
+                    code, res = _win_handle(p)
+                    self._json(code, res)
+                    return
+                if p.startswith("/api/decisions/") and p.endswith("/answer"):
+                    cid = urllib.parse.unquote(p[len("/api/decisions/"):-len("/answer")]).strip("/")
+                    choice = str(data.get("choice") or data.get("key") or data.get("answer") or "").strip()
+                    note = str(data.get("note") or "")
+                    res = answer_local_decision(cid, choice, note=note, awdesk_base=awdesk_base, home=home)
+                    self._json(200 if res.get("ok") else 400, res)
+                    return
+                if p.startswith("/api/decisions/") and p.endswith("/snooze"):
+                    cid = urllib.parse.unquote(p[len("/api/decisions/"):-len("/snooze")]).strip("/")
+                    raw_mins = data.get("minutes") if "minutes" in data else 15
+                    mins = _safe_int(raw_mins, default=15, min_val=1, max_val=525600)
+                    if mins is None:
+                        self._json(400, {"ok": False, "error": "invalid minutes"})
+                        return
+                    res = snooze_local_decision(cid, mins, awdesk_base=awdesk_base, home=home)
+                    self._json(200 if res.get("ok") else 400, res)
+                    return
+                self._json(404, {"ok": False, "error": "not found"})
             except Exception:
-                self._json(400, {"ok": False, "error": "invalid json"})
-                return
-            if not isinstance(data, dict):
-                self._json(400, {"ok": False, "error": "body must be object"})
-                return
-            if p.startswith("/api/decisions/") and p.endswith("/answer"):
-                cid = urllib.parse.unquote(p[len("/api/decisions/"):-len("/answer")]).strip("/")
-                choice = str(data.get("choice") or data.get("key") or data.get("answer") or "").strip()
-                note = str(data.get("note") or "")
-                res = answer_local_decision(cid, choice, note=note, awdesk_base=awdesk_base, home=home)
-                self._json(200 if res.get("ok") else 400, res)
-                return
-            if p.startswith("/api/decisions/") and p.endswith("/snooze"):
-                cid = urllib.parse.unquote(p[len("/api/decisions/"):-len("/snooze")]).strip("/")
-                mins = int(data.get("minutes") or 15)
-                res = snooze_local_decision(cid, mins, awdesk_base=awdesk_base, home=home)
-                self._json(200 if res.get("ok") else 400, res)
-                return
-            self._json(404, {"ok": False, "error": "not found"})
+                self._json(500, {"ok": False, "error": "internal error"})
 
     return AwnixDecisionsHandler
 

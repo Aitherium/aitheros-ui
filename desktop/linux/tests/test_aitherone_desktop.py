@@ -1368,3 +1368,164 @@ def test_keep_ui_assets_present_and_portable():
     assert ".keep-masonry" in css_txt
 
 
+def test_artcraft_bridge_iris_eusyra_integration(aitherone_env, monkeypatch: pytest.MonkeyPatch):
+    base, _mod, _up_port, _fake_home = aitherone_env
+    import base64
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from socketserver import ThreadingMixIn
+
+    class _Threaded(ThreadingMixIn, HTTPServer):
+        daemon_threads = True
+
+    tiny_png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+    bridge_calls = []
+
+    class _MockBridge(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def _send(self, obj, status=200):
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            bridge_calls.append(("GET", self.path))
+            if self.path == "/v1/aither/status":
+                self._send({
+                    "ok": True,
+                    "service": "aither-artcraft-bridge",
+                    "backends": {
+                        "iris": {"online": True, "status": 200, "latency_ms": 12},
+                        "eusyra_studio": {"online": True, "status": 200, "latency_ms": 8},
+                    },
+                    "eusyra_studio_url": "http://127.0.0.1:8765/eusyra-studio",
+                    "iris_studio_url": "http://127.0.0.1:9446/studio",
+                })
+                return
+            if self.path.startswith("/v1/aither/gallery"):
+                self._send({
+                    "ok": True,
+                    "count": 1,
+                    "items": [{
+                        "token": "m_test123",
+                        "media_class": "image",
+                        "filename": "render.png",
+                        "mime_type": "image/png",
+                        "title": "Obsidian Render",
+                        "prompt": "obsidian temple",
+                        "model": "flux_1_dev",
+                        "url": f"http://127.0.0.1:{self.server.server_port}/media/m_test123/render.png",
+                        "eusyra_media_id": "e_media_7",
+                        "created_at": "2026-12-25T00:00:00Z",
+                    }],
+                })
+                return
+            if self.path == "/media/m_test123/render.png":
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(tiny_png)))
+                self.end_headers()
+                self.wfile.write(tiny_png)
+                return
+            self._send({"ok": False}, 404)
+
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(ln).decode("utf-8")) if ln else {}
+            bridge_calls.append(("POST", self.path, body))
+            if self.path == "/v1/aither/enhance-prompt":
+                self._send({"ok": True, "enhanced": f"Cinematic {body.get('prompt', '')}", "enhanced_prompt": f"Cinematic {body.get('prompt', '')}"})
+                return
+            if self.path == "/v1/aither/generate":
+                self._send({
+                    "ok": True,
+                    "job_token": "jinf_1",
+                    "status": "complete_success",
+                    "media_token": "m_test123",
+                    "media_url": f"http://127.0.0.1:{self.server.server_port}/media/m_test123/render.png",
+                    "filename": "render.png",
+                    "mime_type": "image/png",
+                    "eusyra_media_id": "e_media_7",
+                    "prompt": body.get("prompt", ""),
+                })
+                return
+            if self.path == "/v1/aither/send-to-eusyra/m_test123":
+                self._send({"ok": True, "media_token": "m_test123", "eusyra_media_id": "e_media_7"})
+                return
+            self._send({"ok": False}, 404)
+
+    srv = _Threaded(("127.0.0.1", 0), _MockBridge)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv("AITHER_ARTCRAFT_URL", f"http://127.0.0.1:{port}")
+        # Simulate live Iris returning 404 on /api/studio/generate (real Iris exposes /op/txt2img)
+        monkeypatch.setenv("AITHER_IRIS_URL", f"http://127.0.0.1:{port}")
+
+        code, st = _http_json(f"{base}/api/artcraft/status")
+        assert code == 200 and st["bridge_online"] is True
+        assert st["backends"]["iris"]["online"] is True
+        assert st["backends"]["eusyra_studio"]["online"] is True
+
+        code, enh = _http_json(f"{base}/api/artcraft/enhance-prompt", method="POST", payload={"prompt": "glass citadel"})
+        assert code == 200 and enh["enhanced"] == "Cinematic glass citadel"
+
+        code, gen = _http_json(
+            f"{base}/api/artcraft/generate",
+            method="POST",
+            payload={"prompt": "glass citadel", "workspace_id": "aitherium", "via": "artcraft"},
+        )
+        assert code == 200 and gen["ok"] is True and gen["offline"] is False
+        assert gen["source"] == "artcraft-iris-live"
+        assert gen["eusyra_media_id"] == "e_media_7"
+        assert gen["url"].startswith("/api/one/media/")
+
+        code, imp = _http_json(
+            f"{base}/api/artcraft/import",
+            method="POST",
+            payload={
+                "filename": "pushed.png",
+                "mime_type": "image/png",
+                "title": "From ArtCraft",
+                "workspace_id": "aitherium",
+                "target": "doc",
+                "data_b64": base64.b64encode(tiny_png).decode("ascii"),
+            },
+        )
+        assert code == 201 and imp["ok"] is True and imp["created"]["kind"] == "doc"
+
+        code, gal = _http_json(f"{base}/api/artcraft/gallery?project=aitherium")
+        assert code == 200 and gal["bridge_online"] is True and gal["count"] >= 2
+
+        code, eus = _http_json(
+            f"{base}/api/artcraft/send-to-eusyra",
+            method="POST",
+            payload={"media_token": "m_test123", "create_shot": False},
+        )
+        assert code == 200 and eus["ok"] is True and eus["eusyra_media_id"] == "e_media_7"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_studio_ui_assets_present_and_portable():
+    ui_dir = LINUX_DIR / "aitherone-ui"
+    html_txt = (ui_dir / "one.html").read_text(encoding="utf-8")
+    js_txt = (ui_dir / "one.js").read_text(encoding="utf-8")
+    assert 'data-tab="studio"' in html_txt
+    assert 'id="panel-studio"' in html_txt
+    assert 'id="btn-studio-enhance"' in html_txt
+    assert 'id="btn-studio-launch-artcraft"' in html_txt
+    assert "/api/artcraft/status" in js_txt
+    assert "/api/artcraft/gallery" in js_txt
+    assert "/api/artcraft/send-to-eusyra" in js_txt
+    assert "/api/artcraft/launch" in js_txt
+
+
+

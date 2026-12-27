@@ -51,6 +51,60 @@ except Exception:
 
 APP_ID = "com.aitherium.AwnixMediaViewer"
 APP_TITLE = "Aither Media Viewer"
+WIN_CLASS_HINTS = (APP_ID, "awnix-media-viewer", "media-viewer")
+WIN_TITLE_HINTS = ("aither media viewer", "capture studio")
+WIN_CONTROLS_PATHS = (
+    "/api/win/close",
+    "/api/win/minimize",
+    "/api/win/fullscreen",
+    "/api/win/drag_start",
+    "/api/win/drag_move",
+)
+
+for _d in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
+    if _d.is_dir() and str(_d) not in sys.path:
+        sys.path.insert(0, str(_d))
+try:
+    import awnix_win_controls as _wc  # type: ignore
+except Exception:
+    _wc = None  # type: ignore[assignment]
+try:
+    import awnix_wm as _awnix_wm  # type: ignore
+except Exception:
+    _awnix_wm = None  # type: ignore[assignment]
+
+_FALLBACK_WIN_CSS = (
+    ".win-controls{display:flex;align-items:center;gap:2px;margin-left:4px;padding-left:8px;"
+    "border-left:1px solid rgba(255,255,255,.08);flex-shrink:0}"
+    ".win-btn{width:28px;height:26px;display:inline-flex;align-items:center;justify-content:center;"
+    "background:transparent;color:#9096a2;border:none;border-radius:5px;font-size:12px;cursor:pointer;padding:0}"
+    ".win-btn:hover{background:#1f2228;color:#e6e8ec}"
+    ".win-btn.win-close:hover{background:#c94a53;color:#fff}"
+)
+_FALLBACK_WIN_HTML = (
+    '<div class="win-controls" aria-label="Window controls">'
+    '<button class="win-btn" id="btn-win-min" type="button" title="Minimize">─</button>'
+    '<button class="win-btn" id="btn-win-max" type="button" title="Maximize / Restore">□</button>'
+    '<button class="win-btn win-close" id="btn-win-close" type="button" title="Close (Ctrl+W)">✕</button>'
+    "</div>"
+)
+
+
+def _win_handle(path: str) -> Tuple[int, Dict[str, Any]]:
+    if _wc is not None and hasattr(_wc, "handle_win_control"):
+        return _wc.handle_win_control(path, class_hints=WIN_CLASS_HINTS, title_hints=WIN_TITLE_HINTS)
+    return 503, {"ok": False, "error": "awnix_win_controls unavailable"}
+
+
+def _inject_win_controls(html: str) -> str:
+    css = getattr(_wc, "WIN_CONTROLS_CSS", _FALLBACK_WIN_CSS) if _wc is not None else _FALLBACK_WIN_CSS
+    controls = getattr(_wc, "WIN_CONTROLS_HTML", _FALLBACK_WIN_HTML) if _wc is not None else _FALLBACK_WIN_HTML
+    modal = getattr(_wc, "MODAL_HTML", "") if _wc is not None else ""
+    js = getattr(_wc, "WIN_CONTROLS_JS", "") if _wc is not None else ""
+    out = html.replace("</style>", f"{css}\n</style>", 1)
+    out = out.replace("<!--AWNIX_WIN_CONTROLS-->", controls, 1)
+    tail = (f"{modal}\n" if modal else "") + (f"<script>{js}</script>\n" if js else "")
+    return out.replace("</body>", f"{tail}</body>", 1)
 
 IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".bmp", ".avif"})
 VIDEO_EXTS = frozenset({".mp4", ".webm", ".mkv", ".mov", ".m4v", ".avi"})
@@ -122,20 +176,20 @@ def default_theme_for_shell(shell: str = "hearth") -> Dict[str, Any]:
             "name": "AitherOS",
             "kicker_brand": "AITHEROS",
             "kicker_glyph": "◈",
-            "bg_deep": "#05070c",
-            "bg_base": "#070b14",
-            "bg_surface": "#0d1422",
-            "bg_elevated": "#131d30",
-            "fg": "#f0f8ff",
-            "fg_dim": "#b8cde0",
-            "muted": "#6e86a0",
-            "accent": "#00e5ff",
-            "accent_alt": "#8b5cf6",
-            "good": "#52e5a8",
-            "warn": "#fbbf24",
-            "urgent": "#f87171",
-            "border": "#1d2d44",
-            "radius": 14,
+            "bg_deep": "#111214",
+            "bg_base": "#111214",
+            "bg_surface": "#16181c",
+            "bg_elevated": "#1f2228",
+            "fg": "#e6e8ec",
+            "fg_dim": "#b4bac4",
+            "muted": "#9096a2",
+            "accent": "#6ea8fe",
+            "accent_alt": "#6ea8fe",
+            "good": "#5cb874",
+            "warn": "#e5a83c",
+            "urgent": "#e06c75",
+            "border": "#272b33",
+            "radius": 10,
         }
     if s == "uprizeos":
         return {
@@ -1250,23 +1304,23 @@ VIEWER_HTML = r"""<!DOCTYPE html>
 <style>
   :root {
     color-scheme: dark;
-    --bg-deep: #040303;
-    --bg-base: #090706;
-    --bg-surface: #120e0b;
-    --bg-elevated: #1c1511;
-    --fg: #fffaf5;
-    --fg-dim: #decbc0;
-    --muted: #8b776b;
-    --accent: #f4a261;
-    --accent-alt: #e07a5f;
-    --good: #7ec8a0;
-    --warn: #ffcf5c;
-    --urgent: #f26d5b;
-    --border: #2a201a;
-    --radius: 14px;
-    --accent-rgb: 244, 162, 97;
-    --glass: rgba(16, 12, 10, 0.80);
-    --glass-hi: rgba(28, 21, 17, 0.88);
+    --bg-deep: #111214;
+    --bg-base: #111214;
+    --bg-surface: #16181c;
+    --bg-elevated: #1f2228;
+    --fg: #e6e8ec;
+    --fg-dim: #b4bac4;
+    --muted: #9096a2;
+    --accent: #6ea8fe;
+    --accent-alt: #6ea8fe;
+    --good: #5cb874;
+    --warn: #e5a83c;
+    --urgent: #e06c75;
+    --border: rgba(255, 255, 255, 0.08);
+    --radius: 10px;
+    --accent-rgb: 110, 168, 254;
+    --glass: #16181c;
+    --glass-hi: #1f2228;
     --font-sans: "Inter", "Plus Jakarta Sans", "Cantarell", system-ui, -apple-system, sans-serif;
     --font-mono: "JetBrains Mono", "Fira Code", ui-monospace, monospace;
   }
@@ -1274,7 +1328,7 @@ VIEWER_HTML = r"""<!DOCTYPE html>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
     width: 100%; height: 100%; overflow: hidden;
-    background: radial-gradient(ellipse at 50% 35%, var(--bg-surface) 0%, var(--bg-base) 42%, var(--bg-deep) 100%);
+    background: var(--bg-base);
     color: var(--fg);
     font-family: var(--font-sans);
     font-size: 13px;
@@ -1287,14 +1341,13 @@ VIEWER_HTML = r"""<!DOCTYPE html>
     position: relative;
   }
 
-  /* --- Top Dark Glass Bar --- */
+  /* --- Top Flat Neutral Bar --- */
   .topbar {
-    height: 54px; flex: 0 0 auto;
+    height: 48px; flex: 0 0 auto;
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    padding: 0 14px;
-    background: linear-gradient(180deg, rgba(10, 8, 7, 0.92), rgba(10, 8, 7, 0.68));
-    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
-    backdrop-filter: blur(18px);
+    padding: 0 12px;
+    background: var(--bg-surface);
+    border-bottom: 1px solid var(--border);
     z-index: 30;
   }
   .bar-group { display: flex; align-items: center; gap: 6px; min-width: 0; }
@@ -1388,16 +1441,14 @@ VIEWER_HTML = r"""<!DOCTYPE html>
     flex: 1 1 auto; position: relative; overflow: hidden;
     display: flex; align-items: center; justify-content: center;
     cursor: grab;
-    background-image:
-      radial-gradient(rgba(var(--accent-rgb), 0.065) 1px, transparent 1px);
-    background-size: 28px 28px;
+    background: var(--bg-base);
   }
   .image-stage.dragging { cursor: grabbing; }
   .image-stage img {
     max-width: none; max-height: none;
     transform-origin: center center;
-    border-radius: 6px;
-    box-shadow: 0 22px 68px rgba(0, 0, 0, 0.65);
+    border-radius: 4px;
+    border: 1px solid var(--border);
     will-change: transform;
     pointer-events: none;
     transition: opacity 150ms ease;
@@ -1435,19 +1486,17 @@ VIEWER_HTML = r"""<!DOCTYPE html>
   }
   .audio-card {
     display: flex; flex-direction: column; align-items: center; gap: 16px;
-    padding: 36px 48px; border-radius: 22px;
-    background: linear-gradient(145deg, rgba(var(--accent-rgb), 0.12), rgba(16, 13, 12, 0.85));
-    border: 1px solid rgba(var(--accent-rgb), 0.28);
-    box-shadow: 0 24px 72px rgba(0, 0, 0, 0.6);
+    padding: 32px 44px; border-radius: 12px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
     text-align: center; max-width: 520px;
   }
   .audio-orb {
-    width: 84px; height: 84px; border-radius: 50%;
+    width: 72px; height: 72px; border-radius: 50%;
     display: flex; align-items: center; justify-content: center;
-    font-size: 32px; color: var(--accent);
-    background: radial-gradient(circle, rgba(var(--accent-rgb), 0.30), rgba(var(--accent-rgb), 0.05));
-    border: 1px solid rgba(var(--accent-rgb), 0.45);
-    box-shadow: 0 0 40px rgba(var(--accent-rgb), 0.25);
+    font-size: 28px; color: var(--accent);
+    background: var(--bg-elevated);
+    border: 1px solid rgba(var(--accent-rgb), 0.35);
   }
   .audio-title { font-size: 16px; font-weight: 600; word-break: break-word; }
   .audio-sub { font-size: 12px; color: var(--fg-dim); font-family: var(--font-mono); }
@@ -1494,15 +1543,14 @@ VIEWER_HTML = r"""<!DOCTYPE html>
   }
   .scrub-fill {
     position: absolute; left: 0; top: 0; bottom: 0; width: 0%;
-    background: linear-gradient(90deg, var(--accent), var(--accent-alt));
+    background: var(--accent);
     border-radius: 999px;
   }
   .scrub-thumb {
     position: absolute; top: 50%; left: 0%;
-    width: 13px; height: 13px; border-radius: 50%;
+    width: 12px; height: 12px; border-radius: 50%;
     transform: translate(-50%, -50%);
     background: var(--fg); border: 2px solid var(--accent);
-    box-shadow: 0 0 12px rgba(var(--accent-rgb), 0.75);
     pointer-events: none;
   }
 
@@ -1538,7 +1586,6 @@ VIEWER_HTML = r"""<!DOCTYPE html>
   .film-item:hover { border-color: rgba(var(--accent-rgb), 0.55); transform: translateY(-1px); }
   .film-item.active {
     border-color: var(--accent);
-    box-shadow: 0 0 0 2px rgba(var(--accent-rgb), 0.28);
   }
   .film-item img { width: 100%; height: 100%; object-fit: cover; display: block; }
   .film-badge {
@@ -1644,9 +1691,9 @@ VIEWER_HTML = r"""<!DOCTYPE html>
   .review-bar {
     flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 10px;
     padding: 8px 14px; flex-wrap: wrap;
-    background: linear-gradient(180deg, rgba(16, 20, 28, 0.96), rgba(10, 13, 18, 0.94));
-    border-bottom: 1px solid rgba(var(--accent-rgb), 0.28);
-    backdrop-filter: blur(18px); z-index: 28;
+    background: var(--bg-surface);
+    border-bottom: 1px solid var(--border);
+    z-index: 28;
   }
   .review-left, .review-right { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; min-width: 0; }
   .review-status {
@@ -1673,14 +1720,14 @@ VIEWER_HTML = r"""<!DOCTYPE html>
   }
   .review-dir-pill:hover { border-color: rgba(var(--accent-rgb), 0.48); color: var(--fg); }
   .btn.save-cta {
-    background: linear-gradient(135deg, rgba(var(--accent-rgb), 0.30), rgba(var(--accent-rgb), 0.16));
-    border-color: rgba(var(--accent-rgb), 0.72); color: #fff; font-weight: 700;
+    background: rgba(var(--accent-rgb), 0.16);
+    border-color: rgba(var(--accent-rgb), 0.45); color: var(--accent); font-weight: 600;
   }
-  .btn.save-cta:hover { background: rgba(var(--accent-rgb), 0.36); }
+  .btn.save-cta:hover { background: rgba(var(--accent-rgb), 0.24); color: var(--fg); }
   .btn.canvas-cta {
-    background: rgba(139, 92, 246, 0.16); border-color: rgba(167, 139, 250, 0.48); color: #e9d5ff;
+    background: var(--bg-elevated); border-color: rgba(255, 255, 255, 0.14); color: var(--fg);
   }
-  .btn.canvas-cta:hover { background: rgba(139, 92, 246, 0.28); }
+  .btn.canvas-cta:hover { background: rgba(255, 255, 255, 0.10); }
 
   /* --- Full Built-In Markup & Annotation Canvas Studio --- */
   .markup-bar {
@@ -1698,13 +1745,13 @@ VIEWER_HTML = r"""<!DOCTYPE html>
     display: inline-flex; align-items: center; gap: 5px; transition: all 120ms ease;
   }
   .mtool:hover { background: rgba(255, 255, 255, 0.10); color: var(--fg); border-color: rgba(var(--accent-rgb), 0.38); }
-  .mtool.active { background: rgba(var(--accent-rgb), 0.22); border-color: var(--accent); color: #fff; box-shadow: 0 0 12px rgba(var(--accent-rgb), 0.20); }
+  .mtool.active { background: rgba(var(--accent-rgb), 0.16); border-color: var(--accent); color: var(--fg); }
   .swatch {
     width: 19px; height: 19px; border-radius: 999px; border: 2px solid rgba(255, 255, 255, 0.24);
     cursor: pointer; padding: 0; transition: transform 110ms ease;
   }
-  .swatch:hover { transform: scale(1.15); border-color: rgba(255, 255, 255, 0.8); }
-  .swatch.active { border-color: #fff; box-shadow: 0 0 0 2px rgba(var(--accent-rgb), 0.65); }
+  .swatch:hover { transform: scale(1.12); border-color: rgba(255, 255, 255, 0.8); }
+  .swatch.active { border-color: var(--fg); outline: 1px solid var(--accent); outline-offset: 1px; }
   .markup-wrap {
     position: relative; display: flex; align-items: center; justify-content: center;
     width: 100%; height: 100%; overflow: hidden;
@@ -1734,9 +1781,8 @@ VIEWER_HTML = r"""<!DOCTYPE html>
 
   /* --- Slide-Over Settings & Vision Drawers --- */
   .studio-drawer {
-    position: fixed; top: 54px; right: 0; bottom: 0; width: 390px; max-width: 92vw;
-    background: rgba(9, 11, 16, 0.97); border-left: 1px solid rgba(var(--accent-rgb), 0.30);
-    backdrop-filter: blur(24px); box-shadow: -18px 0 54px rgba(0, 0, 0, 0.72);
+    position: fixed; top: 48px; right: 0; bottom: 0; width: 390px; max-width: 92vw;
+    background: var(--bg-surface); border-left: 1px solid var(--border);
     z-index: 60; display: flex; flex-direction: column; overflow: hidden;
   }
   .drawer-head {
@@ -1845,6 +1891,7 @@ VIEWER_HTML = r"""<!DOCTYPE html>
       </div>
 
       <button id="btn-settings" class="btn icon-only" type="button" title="Capture & Save Settings">⚙</button>
+      <!--AWNIX_WIN_CONTROLS-->
     </div>
   </header>
 
@@ -1881,14 +1928,14 @@ VIEWER_HTML = r"""<!DOCTYPE html>
       <button class="mtool" data-mtool="crop" type="button" title="Interactive Crop (C)">⬚ Crop</button>
     </div>
     <div class="markup-group">
-      <button class="swatch active" data-color="#00E5FF" style="background:#00E5FF" title="Aither Cyan"></button>
+      <button class="swatch active" data-color="#6ea8fe" style="background:#6ea8fe" title="Accent Blue"></button>
       <button class="swatch" data-color="#FB7185" style="background:#FB7185" title="Rose Red"></button>
       <button class="swatch" data-color="#FBBF24" style="background:#FBBF24" title="Amber"></button>
       <button class="swatch" data-color="#34D399" style="background:#34D399" title="Emerald"></button>
-      <button class="swatch" data-color="#A78BFA" style="background:#A78BFA" title="Violet"></button>
+      <button class="swatch" data-color="#94A3B8" style="background:#94A3B8" title="Slate"></button>
       <button class="swatch" data-color="#FFFFFF" style="background:#FFFFFF" title="White"></button>
       <button class="swatch" data-color="#0B0E14" style="background:#0B0E14" title="Obsidian"></button>
-      <input id="markup-color-custom" type="color" value="#00E5FF" style="width:24px;height:24px;border:none;background:transparent;cursor:pointer;" title="Custom color" />
+      <input id="markup-color-custom" type="color" value="#6ea8fe" style="width:24px;height:24px;border:none;background:transparent;cursor:pointer;" title="Custom color" />
       <input id="markup-size" type="range" min="2" max="16" value="4" style="width:68px;accent-color:var(--accent);" title="Stroke width" />
       <button id="btn-markup-frame" class="mtool" type="button" title="Toggle Dark Glass presentation frame & rounded corners">✦ Frame</button>
       <button id="btn-markup-crop-apply" class="mtool active" type="button" hidden>✓ Apply Crop</button>
@@ -2867,7 +2914,7 @@ VIEWER_HTML = r"""<!DOCTYPE html>
     destDir: "",
     markupOn: false,
     tool: "arrow",
-    color: "#00E5FF",
+    color: "#6ea8fe",
     strokeWidth: 4,
     frameOn: false,
     items: [],
@@ -3070,7 +3117,7 @@ VIEWER_HTML = r"""<!DOCTYPE html>
       for (const sp of spotlights) {
         const rx = Math.min(sp.x1, sp.x2), ry = Math.min(sp.y1, sp.y2);
         const rw = Math.abs(sp.x2 - sp.x1), rh = Math.abs(sp.y2 - sp.y1);
-        ctx.strokeStyle = sp.color || "#00E5FF";
+        ctx.strokeStyle = sp.color || "#6ea8fe";
         ctx.lineWidth = Math.max(2, sp.width || 3);
         ctx.strokeRect(rx, ry, rw, rh);
       }
@@ -3081,8 +3128,8 @@ VIEWER_HTML = r"""<!DOCTYPE html>
       if (it.type === "spotlight") continue;
       ctx.save();
       const sw = Math.max(2, Number(it.width || 4));
-      ctx.strokeStyle = it.color || "#00E5FF";
-      ctx.fillStyle = it.color || "#00E5FF";
+      ctx.strokeStyle = it.color || "#6ea8fe";
+      ctx.fillStyle = it.color || "#6ea8fe";
       ctx.lineWidth = sw;
       ctx.lineCap = "round";
       ctx.lineJoin = "round";
@@ -3166,7 +3213,7 @@ VIEWER_HTML = r"""<!DOCTYPE html>
         ctx.strokeStyle = "#080b12";
         ctx.lineWidth = 2.5;
         ctx.stroke();
-        ctx.fillStyle = it.color === "#FFFFFF" || it.color === "#FBBF24" || it.color === "#00E5FF" || it.color === "#34D399" ? "#07090e" : "#ffffff";
+        ctx.fillStyle = it.color === "#FFFFFF" || it.color === "#FBBF24" || it.color === "#6ea8fe" || it.color === "#34D399" ? "#07090e" : "#ffffff";
         ctx.font = `800 ${Math.round(r * 1.15)}px Inter, sans-serif`;
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
@@ -3180,10 +3227,10 @@ VIEWER_HTML = r"""<!DOCTYPE html>
         ctx.beginPath();
         ctx.roundRect(it.x1 - padX, it.y1 - fs - padY + 4, tw + padX * 2, fs + padY * 2, 8);
         ctx.fill();
-        ctx.strokeStyle = it.color || "#00E5FF";
+        ctx.strokeStyle = it.color || "#6ea8fe";
         ctx.lineWidth = 2;
         ctx.stroke();
-        ctx.fillStyle = it.color || "#00E5FF";
+        ctx.fillStyle = it.color || "#6ea8fe";
         ctx.fillText(it.text, it.x1, it.y1);
       }
       ctx.restore();
@@ -3199,7 +3246,7 @@ VIEWER_HTML = r"""<!DOCTYPE html>
       ctx.rect(0, 0, cb.w, cb.h);
       ctx.rect(rx + rw, ry, -rw, rh);
       ctx.fill("evenodd");
-      ctx.strokeStyle = "#00E5FF";
+      ctx.strokeStyle = "#6ea8fe";
       ctx.lineWidth = 2.5;
       ctx.setLineDash([7, 5]);
       ctx.strokeRect(rx, ry, rw, rh);
@@ -3890,21 +3937,33 @@ class MediaViewerServer:
 
             def _send_json(self, code: int, payload: Dict[str, Any]) -> None:
                 raw = json.dumps(payload).encode("utf-8")
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(raw)))
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                self.wfile.write(raw)
+                if _wc is not None and hasattr(_wc, "send_bytes_safe"):
+                    _wc.send_bytes_safe(self, int(code), raw, "application/json; charset=utf-8")
+                    return
+                try:
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(raw)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
 
             def _send_bytes(self, code: int, ctype: str, data: bytes, *, head_only: bool = False) -> None:
-                self.send_response(code)
-                self.send_header("Content-Type", ctype)
-                self.send_header("Content-Length", str(len(data)))
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                if not head_only:
-                    self.wfile.write(data)
+                if not head_only and _wc is not None and hasattr(_wc, "send_bytes_safe"):
+                    _wc.send_bytes_safe(self, int(code), data, ctype)
+                    return
+                try:
+                    self.send_response(code)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    if not head_only:
+                        self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
 
             def _read_json_body(self, *, max_bytes: int = 1_048_576) -> Dict[str, Any]:
                 try:
@@ -3986,7 +4045,7 @@ class MediaViewerServer:
                     self._send_bytes(
                         HTTPStatus.OK,
                         "text/html; charset=utf-8",
-                        VIEWER_HTML.encode("utf-8"),
+                        _inject_win_controls(VIEWER_HTML).encode("utf-8"),
                         head_only=head_only,
                     )
                     return
@@ -4124,6 +4183,11 @@ class MediaViewerServer:
                 route = parsed.path
                 max_b = 40_000_000 if route == "/api/save-annotated" else 1_048_576
                 body = self._read_json_body(max_bytes=max_b)
+
+                if route in WIN_CONTROLS_PATHS:
+                    code, res = _win_handle(route)
+                    self._send_json(code, res)
+                    return
 
                 if route == "/api/window":
                     act = str(body.get("action") or "").strip().lower()
@@ -4708,15 +4772,14 @@ def _run_chromium_app_window(chrome_bin: str, local_url: str, server: MediaViewe
                 pass
             return True
         if action in ("toggle-fullscreen", "unfullscreen"):
-            try:
-                subprocess.Popen(
-                    ["hyprctl", "dispatch", "fullscreen", "0" if action == "unfullscreen" else "1"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-            except OSError:
-                pass
-            return True
+            if _awnix_wm is not None:
+                try:
+                    _awnix_wm.hypr_dispatch("fullscreen", "0" if action == "unfullscreen" else "1")
+                    return True
+                except Exception:
+                    return False
+            code, res = _win_handle("/api/win/fullscreen")
+            return bool(code == 200 and res.get("ok"))
         return True
 
     server.on_window_action = _handle_win_action

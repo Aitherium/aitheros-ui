@@ -20,6 +20,7 @@ import html
 import http.server
 import importlib.util
 import io
+import ipaddress
 import json
 import math
 import os
@@ -45,6 +46,135 @@ from typing import Any, Dict, List, Optional, Tuple
 
 HOST = os.environ.get("AITHERONE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("AITHERONE_PORT", "8224"))
+WIN_CLASS_HINTS = ("aitherone", "awnix-app-aitherone")
+WIN_TITLE_HINTS = ("aitherone",)
+WIN_CONTROLS_PATHS = (
+    "/api/win/close",
+    "/api/win/minimize",
+    "/api/win/fullscreen",
+    "/api/win/drag_start",
+    "/api/win/drag_move",
+)
+
+for _d in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
+    if _d.is_dir() and str(_d) not in sys.path:
+        sys.path.insert(0, str(_d))
+try:
+    import awnix_win_controls as _wc  # type: ignore
+except Exception:
+    _wc = None
+try:
+    import awnix_workspace_sync as _ws_sync  # type: ignore
+except Exception:
+    _ws_sync = None
+
+_FALLBACK_WIN_CSS = (
+    ".win-controls{display:flex;align-items:center;gap:2px;margin-left:4px;padding-left:8px;"
+    "border-left:1px solid rgba(255,255,255,.08);flex-shrink:0}"
+    ".win-btn{width:28px;height:26px;display:inline-flex;align-items:center;justify-content:center;"
+    "background:transparent;color:#9096a2;border:none;border-radius:5px;font-size:12px;cursor:pointer;padding:0}"
+    ".win-btn:hover{background:#1f2228;color:#e6e8ec}"
+    ".win-btn.win-close:hover{background:#c94a53;color:#fff}"
+)
+_FALLBACK_WIN_HTML = (
+    '<div class="win-controls" aria-label="Window controls">'
+    '<button class="win-btn" id="btn-win-min" type="button" title="Minimize">─</button>'
+    '<button class="win-btn" id="btn-win-max" type="button" title="Maximize / Restore">□</button>'
+    '<button class="win-btn win-close" id="btn-win-close" type="button" title="Close (Ctrl+W)">✕</button>'
+    "</div>"
+)
+_FALLBACK_MODAL_HTML = (
+    '<div id="awnix-modal" role="dialog" aria-modal="true" style="display:none;position:fixed;inset:0;'
+    'align-items:center;justify-content:center;background:rgba(0,0,0,.56);z-index:300">'
+    '<div style="width:min(400px,92vw);background:#16181c;border:1px solid rgba(255,255,255,.16);border-radius:8px;padding:16px">'
+    '<div id="awnix-modal-title" style="font-size:14px;font-weight:600;color:#e6e8ec"></div>'
+    '<div id="awnix-modal-msg" style="font-size:12.5px;color:#9096a2;display:none"></div>'
+    '<input id="awnix-modal-input" type="text" style="display:none;width:100%;margin-top:8px" />'
+    '<div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px">'
+    '<button id="awnix-modal-cancel" type="button">Cancel</button>'
+    '<button id="awnix-modal-ok" type="button">Confirm</button></div></div></div>'
+)
+
+
+def _win_handle(path: str) -> Tuple[int, Dict[str, Any]]:
+    if _wc is not None and hasattr(_wc, "handle_win_control"):
+        return _wc.handle_win_control(path, class_hints=WIN_CLASS_HINTS, title_hints=WIN_TITLE_HINTS)
+    return 503, {"ok": False, "error": "awnix_win_controls unavailable"}
+
+
+def _inject_win_controls(html: str) -> str:
+    css = getattr(_wc, "WIN_CONTROLS_CSS", _FALLBACK_WIN_CSS) if _wc is not None else _FALLBACK_WIN_CSS
+    controls = getattr(_wc, "WIN_CONTROLS_HTML", _FALLBACK_WIN_HTML) if _wc is not None else _FALLBACK_WIN_HTML
+    modal = getattr(_wc, "MODAL_HTML", _FALLBACK_MODAL_HTML) if _wc is not None else _FALLBACK_MODAL_HTML
+    js = getattr(_wc, "WIN_CONTROLS_JS", "") if _wc is not None else ""
+    out = html.replace("</head>", f"<style>{css}</style>\n</head>", 1) if "</head>" in html else html
+    if "<!--AWNIX_WIN_CONTROLS-->" in out:
+        out = out.replace("<!--AWNIX_WIN_CONTROLS-->", controls, 1)
+    tail = f"{modal}\n" + (f"<script>{js}</script>\n" if js else "")
+    return out.replace("</body>", f"{tail}</body>", 1) if "</body>" in out else out
+
+
+def _workspace_sync_status() -> Dict[str, Any]:
+    if _ws_sync is not None and hasattr(_ws_sync, "get_workspace_state"):
+        try:
+            st = dict(_ws_sync.get_workspace_state())
+            st.setdefault("ok", st.get("status") != "error")
+            return st
+        except Exception as exc:
+            return {
+                "ok": False,
+                "status": "error",
+                "authenticated": False,
+                "active_workspace": None,
+                "workspaces": [],
+                "portal_url": AITHER_APP_URL,
+                "last_synced_at": None,
+                "pending_changes": 0,
+                "error": str(exc)[:200],
+            }
+    return {
+        "ok": True,
+        "status": "local-only",
+        "authenticated": False,
+        "active_workspace": None,
+        "workspaces": [],
+        "portal_url": AITHER_APP_URL,
+        "last_synced_at": None,
+        "pending_changes": 0,
+        "error": None,
+    }
+
+
+def _workspace_sync_select(body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    ws_id = str(body.get("workspace_id") or body.get("id") or "").strip()
+    if not ws_id:
+        return 400, {"ok": False, "error": "workspace_id is required"}
+    if _ws_sync is not None and hasattr(_ws_sync, "set_active_workspace"):
+        try:
+            st = dict(
+                _ws_sync.set_active_workspace(
+                    ws_id,
+                    label=body.get("label") or body.get("name"),
+                    slug=body.get("slug"),
+                )
+            )
+            st.setdefault("ok", True)
+            return 200, st
+        except Exception as exc:
+            return 400, {"ok": False, "status": "error", "error": str(exc)[:200]}
+    return 503, {"ok": False, "status": "error", "error": "awnix_workspace_sync unavailable"}
+
+
+def _workspace_sync_now() -> Tuple[int, Dict[str, Any]]:
+    if _ws_sync is not None and hasattr(_ws_sync, "sync_workspace_now"):
+        try:
+            st = dict(_ws_sync.sync_workspace_now())
+            code = 200 if st.get("status") != "error" else 502
+            st.setdefault("ok", st.get("status") != "error")
+            return code, st
+        except Exception as exc:
+            return 502, {"ok": False, "status": "error", "error": str(exc)[:200]}
+    return 200, _workspace_sync_status()
 DATA_DIR = Path(os.environ.get("AITHERONE_DATA_DIR", str(Path.home() / ".local" / "share" / "aitherone")))
 DB_PATH = DATA_DIR / "aitherone.db"
 OPENAW_BASE = os.environ.get("OPENAW_API_URL", "https://www.openaw.org").rstrip("/")
@@ -63,7 +193,35 @@ def _resolve_iris_url() -> str:
     return raw
 
 
+def _resolve_artcraft_url() -> str:
+    return (os.environ.get("AITHER_ARTCRAFT_URL") or "http://127.0.0.1:12345").strip().rstrip("/")
+
+
+def _resolve_eusyra_url() -> str:
+    return (os.environ.get("AITHER_EUSYRA_URL") or "http://127.0.0.1:8765").strip().rstrip("/")
+
+
+def _resolve_iris_studio_url() -> str:
+    return (os.environ.get("AITHER_IRIS_STUDIO_URL") or "http://127.0.0.1:9446/studio").strip().rstrip("/")
+
+
+def _aither_internal_key() -> str:
+    for env_k in ("AITHER_INTERNAL_SECRET", "AITHER_MASTER_KEY"):
+        val = (os.environ.get(env_k) or "").strip()
+        if len(val) >= 12:
+            return val
+    try:
+        val = (Path.home() / ".aither" / "internal_key.txt").read_text(encoding="utf-8").strip()
+        if len(val) >= 12:
+            return val
+    except OSError:
+        pass
+    return ""
+
+
 IRIS_API_BASE = _resolve_iris_url()
+ARTCRAFT_API_BASE = _resolve_artcraft_url()
+EUSYRA_API_BASE = _resolve_eusyra_url()
 
 
 def _resolve_agent_url() -> str:
@@ -1433,6 +1591,7 @@ def init_db(conn: sqlite3.Connection) -> None:
         _ensure_col(tbl, "conflict_of", "TEXT NOT NULL DEFAULT ''")
         _ensure_col(tbl, "conflict_meta_json", "TEXT NOT NULL DEFAULT '{}'")
 
+    _ensure_col("docs", "source_path", "TEXT NOT NULL DEFAULT ''")
     _ensure_col("sheets", "tabs_json", "TEXT NOT NULL DEFAULT ''")
     _ensure_col("sheets", "styles_json", "TEXT NOT NULL DEFAULT '{}'")
     _ensure_col("db_rows", "local_dirty", "INTEGER NOT NULL DEFAULT 0")
@@ -1645,7 +1804,18 @@ KEEP_VALID_KINDS = frozenset({"note", "checklist"})
 KEEP_VALID_COLORS = frozenset({"obsidian", "indigo", "emerald", "amber", "rose", "slate"})
 _KEEP_BULLET_RE = re.compile(r"^\s*(?:(?:[-*•]\s+)?(?:\[[ xX]?\]|[☐☑✓])\s*|[-*•]\s+)")
 _KEEP_CHECKED_RE = re.compile(r"^\s*(?:[-*•]\s+)?(?:\[[xX]\]|[☑✓])\s*")
-_CLIPBOARD_STRATA_DEFAULT = os.environ.get("AITHER_CLIPBOARD_STRATA_URL", "https://127.0.0.1:8136").strip() or "https://127.0.0.1:8136"
+def _aitherone_mesh_gpu_host() -> str:
+    try:
+        from awnix_mesh_config import get_gpu_host
+        return get_gpu_host()
+    except Exception:
+        return os.environ.get("AWNIX_5090_HOST", "").strip()
+
+
+_CLIPBOARD_STRATA_DEFAULT = (
+    os.environ.get("AITHER_CLIPBOARD_STRATA_URL", "").strip()
+    or (f"https://{_aitherone_mesh_gpu_host()}:8136" if _aitherone_mesh_gpu_host() else "https://127.0.0.1:8136")
+)
 
 
 def _keep_clean_labels(labels: Any) -> List[str]:
@@ -3171,26 +3341,285 @@ def strata_save_object(name: str, content: str, workspace_id: str = "ws_default"
     }
 
 
-# ── ArtCraft Creative Studio (consolidated aitheros-iris :8786/api/studio/*, NEVER :8200) ─
+# ── ArtCraft Creative Studio (ArtCraft Bridge :12345 ↔ Iris :8786 ↔ Eusyra :8765, NEVER :8200) ─
+
+def _save_one_media_bytes(
+    raw: bytes,
+    filename: str,
+    content_type: str,
+    project_slug: str = "aitherium",
+    uploaded_by: str = "artcraft",
+) -> Optional[Dict[str, Any]]:
+    if not raw or len(raw) > 5 * 1024 * 1024:
+        return None
+    mid = make_id("med")
+    safe_fname = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(filename or f"{mid}.png").name)[:120] or f"{mid}.png"
+    b64_data = base64.b64encode(raw).decode("ascii")
+    ts = now_iso()
+    proj = slugify(project_slug or "aitherium")
+    with _DB_LOCK:
+        c = db()
+        c.execute(
+            "INSERT INTO one_media (id, project_slug, filename, content_type, byte_size, data_b64, uploaded_by, created_at) VALUES (?,?,?,?,?,?,?,?)",
+            (mid, proj, safe_fname, content_type or "image/png", len(raw), b64_data, uploaded_by, ts),
+        )
+        c.commit()
+    return {
+        "id": mid,
+        "filename": safe_fname,
+        "content_type": content_type or "image/png",
+        "byte_size": len(raw),
+        "url": f"/api/one/media/{mid}",
+    }
+
+
+def _http_json_probe(url: str, timeout: float = 2.0, headers: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    req = urllib.request.Request(url, headers=headers or {"Accept": "application/json"}, method="GET")
+    ctx = _SSL_UNVERIFIED if url.startswith("https://") else None
+    t0 = time.monotonic()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                body = json.loads(raw)
+            except Exception:
+                body = {"raw": raw[:200]}
+            return {"online": True, "status": resp.status, "url": url, "latency_ms": int((time.monotonic() - t0) * 1000), "body": body}
+    except Exception as exc:
+        return {"online": False, "url": url, "error": str(exc)[:160], "latency_ms": int((time.monotonic() - t0) * 1000)}
+
+
+def _native_artcraft_bin() -> Optional[str]:
+    for cand in (
+        Path.home() / ".local" / "bin" / "artcraft",
+        Path("/usr/local/bin/artcraft"),
+        Path("/usr/bin/artcraft"),
+    ):
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def artcraft_status() -> Dict[str, Any]:
+    art_base = _resolve_artcraft_url()
+    eusyra_base = _resolve_eusyra_url()
+    iris_base = _resolve_iris_url()
+    iris_studio = _resolve_iris_studio_url()
+    bridge = _http_json_probe(f"{art_base}/v1/aither/status", timeout=2.5)
+    backends: Dict[str, Any] = {}
+    if bridge.get("online") and isinstance(bridge.get("body"), dict) and isinstance(bridge["body"].get("backends"), dict):
+        backends = dict(bridge["body"]["backends"])
+    else:
+        ikey = _aither_internal_key()
+        ihdrs = {"Accept": "application/json", "X-Caller-Type": "platform"}
+        if ikey:
+            ihdrs["X-Internal-Key"] = ikey
+        backends["iris"] = _http_json_probe(f"{iris_base}/health", timeout=2.0, headers=ihdrs)
+        backends["eusyra_studio"] = _http_json_probe(f"{eusyra_base}/api/health", timeout=2.0)
+    native_bin = _native_artcraft_bin()
+    return {
+        "ok": True,
+        "bridge_online": bool(bridge.get("online")),
+        "artcraft_url": art_base,
+        "iris_url": (bridge.get("body") or {}).get("iris_url") if isinstance(bridge.get("body"), dict) else iris_base,
+        "iris_studio_url": (bridge.get("body") or {}).get("iris_studio_url") if isinstance(bridge.get("body"), dict) else iris_studio,
+        "eusyra_studio_url": (bridge.get("body") or {}).get("eusyra_studio_url") if isinstance(bridge.get("body"), dict) else f"{eusyra_base}/eusyra-studio",
+        "eusyra_sound_url": (bridge.get("body") or {}).get("eusyra_sound_url") if isinstance(bridge.get("body"), dict) else "http://127.0.0.1:4195",
+        "native_artcraft_installed": bool(native_bin),
+        "native_artcraft_bin": native_bin or "",
+        "backends": backends,
+    }
+
+
+def artcraft_gallery(project_slug: str = "aitherium", limit: int = 32) -> Dict[str, Any]:
+    art_base = _resolve_artcraft_url()
+    items: List[Dict[str, Any]] = []
+    bridge_online = False
+    probe = _http_json_probe(f"{art_base}/v1/aither/gallery?limit={max(1, min(100, int(limit)))}", timeout=4.0)
+    if probe.get("online") and isinstance(probe.get("body"), dict):
+        bridge_online = True
+        for it in probe["body"].get("items") or []:
+            if isinstance(it, dict):
+                items.append({
+                    "source": "artcraft",
+                    "token": it.get("token", ""),
+                    "title": it.get("title") or it.get("filename") or "ArtCraft Asset",
+                    "prompt": it.get("prompt") or "",
+                    "media_class": it.get("media_class") or "image",
+                    "mime_type": it.get("mime_type") or "image/png",
+                    "url": it.get("url") or "",
+                    "model": it.get("model") or "aither_local",
+                    "eusyra_media_id": it.get("eusyra_media_id"),
+                    "created_at": it.get("created_at") or "",
+                })
+    # Include local AitherOne media assets saved for this workspace
+    proj = slugify(project_slug or "aitherium")
+    with _DB_LOCK:
+        c = db()
+        rows = c.execute(
+            "SELECT id, filename, content_type, byte_size, uploaded_by, created_at FROM one_media WHERE project_slug=? ORDER BY created_at DESC LIMIT ?",
+            (proj, max(1, min(60, int(limit)))),
+        ).fetchall()
+    for r in rows:
+        items.append({
+            "source": "aitherone",
+            "token": r["id"],
+            "title": r["filename"],
+            "prompt": "",
+            "media_class": "video" if str(r["content_type"]).startswith("video/") else "image",
+            "mime_type": r["content_type"],
+            "url": f"/api/one/media/{r['id']}",
+            "model": r["uploaded_by"] or "aitherone",
+            "eusyra_media_id": None,
+            "created_at": r["created_at"],
+        })
+    return {"ok": True, "bridge_online": bridge_online, "count": len(items), "items": items}
+
+
+def artcraft_enhance_prompt(prompt: str) -> Dict[str, Any]:
+    clean = str(prompt or "").strip()
+    if not clean:
+        return {"ok": False, "error": "prompt is required"}
+    art_base = _resolve_artcraft_url()
+    req = urllib.request.Request(
+        f"{art_base}/v1/aither/enhance-prompt",
+        data=json.dumps({"prompt": clean}).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=18.0) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            enh = str(data.get("enhanced") or data.get("enhanced_prompt") or clean).strip()
+            return {"ok": True, "source": "artcraft-iris", "original": clean, "enhanced": enh, "enhanced_prompt": enh}
+    except Exception as exc:
+        return {"ok": True, "source": "passthrough", "original": clean, "enhanced": clean, "enhanced_prompt": clean, "error": str(exc)[:160]}
+
+
+def artcraft_import_asset(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Receive an ArtCraft/Iris/Eusyra render and persist it into AitherOne media + Strata (+ optional Doc/Slide/Canvas)."""
+    b64 = str(body.get("data_b64") or "").strip()
+    if not b64:
+        return {"ok": False, "error": "data_b64 is required"}
+    try:
+        raw = base64.b64decode(b64)
+    except Exception:
+        return {"ok": False, "error": "invalid base64 payload"}
+    ws = slugify(str(body.get("workspace_id") or body.get("project") or "aitherium"))
+    fname = str(body.get("filename") or "artcraft_asset.png").strip()
+    mime = str(body.get("mime_type") or "image/png").strip()
+    title = str(body.get("title") or fname).strip()
+    prompt = str(body.get("prompt") or "").strip()
+    target = str(body.get("target") or "strata").strip().lower()
+    sdir = _strata_dir(ws)
+    sdir.mkdir(parents=True, exist_ok=True)
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(fname).name)[:120] or f"{make_id('art')}.png"
+    out_path = sdir / safe_name
+    out_path.write_bytes(raw)
+    saved_media = _save_one_media_bytes(raw, safe_name, mime, project_slug=ws, uploaded_by="artcraft")
+    media_url = (saved_media or {}).get("url") or str(body.get("media_url") or "")
+    md_embed = f"![{title[:48]}]({media_url})" if media_url else f"![{title[:48]}](file://{out_path})"
+    created_item: Optional[Dict[str, Any]] = None
+    if target == "doc":
+        with _DB_LOCK:
+            c = db()
+            did = make_id("doc")
+            dslug = slugify(f"visual-{title[:48]}-{did[-4:]}")
+            ts = now_iso()
+            c.execute(
+                "INSERT INTO docs (id, project_slug, slug, title, icon, content_md, version, created_by, updated_by, created_at, updated_at) VALUES (?,?,?,?,?,?,1,'artcraft','artcraft',?,?)",
+                (did, ws, dslug, f"Visual: {title[:64]}", "🎨", f"# {title}\n\n{md_embed}\n\n{prompt}", ts, ts),
+            )
+            c.commit()
+            created_item = {"kind": "doc", "id": did, "slug": dslug}
+    elif target == "canvas":
+        with _DB_LOCK:
+            c = db()
+            nid = make_id("node")
+            ts = now_iso()
+            c.execute(
+                "INSERT INTO canvas_nodes (id, project_slug, title, kind, body, x, y, updated_at) VALUES (?,?,?,?,?,120,120,?)",
+                (nid, ws, f"ArtCraft: {title[:64]}", "artcraft", media_url or f"{ws}/{safe_name}", ts),
+            )
+            c.commit()
+            created_item = {"kind": "canvas", "id": nid}
+    return {
+        "ok": True,
+        "workspace": ws,
+        "media": saved_media,
+        "url": media_url,
+        "strata_key": f"{ws}/{safe_name}",
+        "path": str(out_path),
+        "markdown_embed": md_embed,
+        "created": created_item,
+    }
+
+
+def artcraft_send_to_eusyra(body: Dict[str, Any]) -> Dict[str, Any]:
+    token = str(body.get("media_token") or body.get("token") or "").strip()
+    if not token:
+        return {"ok": False, "error": "media_token is required"}
+    art_base = _resolve_artcraft_url()
+    payload = {
+        "prompt": str(body.get("prompt") or "").strip(),
+        "create_shot": bool(body.get("create_shot", False)),
+        "mode": str(body.get("mode") or "i2v"),
+        "quality": str(body.get("quality") or "draft"),
+    }
+    req = urllib.request.Request(
+        f"{art_base}/v1/aither/send-to-eusyra/{urllib.parse.quote(token, safe='')}",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20.0) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return data if isinstance(data, dict) else {"ok": True, "result": data}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:200]}
+
+
+def artcraft_launch_native() -> Dict[str, Any]:
+    native_bin = _native_artcraft_bin()
+    if not native_bin:
+        return {"ok": False, "error": "Native ArtCraft binary (~/.local/bin/artcraft) not found"}
+    try:
+        env = dict(os.environ)
+        env["AITHER_ARTCRAFT_PORT"] = str(urllib.parse.urlsplit(_resolve_artcraft_url()).port or 12345)
+        subprocess.Popen([native_bin], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return {"ok": True, "launched": True, "bin": native_bin}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:200]}
+
 
 def artcraft_generate(body: Dict[str, Any]) -> Dict[str, Any]:
     prompt = str(body.get("prompt") or "").strip()
     if not prompt:
         return {"ok": False, "error": "prompt is required"}
     style = str(body.get("style") or "obsidian-diagram").strip()
+    model = str(body.get("model") or "flux_1_dev").strip()
+    aspect_ratio = str(body.get("aspect_ratio") or "wide_sixteen_by_nine").strip()
     target_surface = str(body.get("target") or "doc").strip().lower()
-    ws = slugify(str(body.get("workspace_id") or "ws_default"))
+    ws = slugify(str(body.get("workspace_id") or body.get("project") or "ws_default"))
     iris_base = _resolve_iris_url()
+    art_base = _resolve_artcraft_url()
     url = f"{iris_base}/api/studio/generate"
     payload = {"prompt": prompt, "style": style, "target": target_surface, "workspace_id": ws}
     headers = {"Content-Type": "application/json", "Accept": "application/json", "X-Aither-Workspace": ws}
     tok = _local_agent_token()
     if tok:
         headers["X-Aither-Local-Token"] = tok
+    ikey = _aither_internal_key()
+    if ikey:
+        headers["X-Internal-Key"] = ikey
+        headers["X-Caller-Type"] = "platform"
     req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
     ctx = _SSL_UNVERIFIED if url.startswith("https://") else None
+    err = ""
+    iris_returned_404 = False
     try:
-        with urllib.request.urlopen(req, timeout=15.0, context=ctx) as resp:
+        with urllib.request.urlopen(req, timeout=8.0, context=ctx) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
             if isinstance(data, dict):
                 out = dict(data)
@@ -3199,8 +3628,82 @@ def artcraft_generate(body: Dict[str, Any]) -> Dict[str, Any]:
                 out["offline"] = False
                 out["iris_url"] = iris_base
                 return out
+    except urllib.error.HTTPError as he:
+        err = f"HTTP {he.code}: {he.reason}"
+        if he.code in (404, 405):
+            iris_returned_404 = True
     except Exception as exc:
         err = str(exc)
+
+    # Route through ArtCraft Local AI Bridge (:12345 -> consolidated Iris /op/txt2img + Eusyra sync)
+    # whenever Iris returned 404 (real Iris uses /op/txt2img, not /api/studio/generate),
+    # or when explicitly requested via AITHER_ARTCRAFT_URL / body["via"] == "artcraft".
+    use_bridge = iris_returned_404 or bool(os.environ.get("AITHER_ARTCRAFT_URL")) or str(body.get("via") or "").lower() == "artcraft"
+    if use_bridge:
+        bridge_req = urllib.request.Request(
+            f"{art_base}/v1/aither/generate",
+            data=json.dumps({
+                "prompt": prompt,
+                "model": model,
+                "aspect_ratio": aspect_ratio,
+                "style": style,
+                "target": target_surface,
+                "workspace_id": ws,
+                "enhance": bool(body.get("enhance", False)),
+                "wait_seconds": float(body.get("wait_seconds", 90.0)),
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(bridge_req, timeout=110.0) as bresp:
+                bdata = json.loads(bresp.read().decode("utf-8", errors="replace"))
+            if isinstance(bdata, dict) and bdata.get("ok") and bdata.get("media_url"):
+                media_url = str(bdata["media_url"])
+                saved_media = None
+                strata_key = ""
+                disk_path = ""
+                try:
+                    with urllib.request.urlopen(media_url, timeout=15.0) as mresp:
+                        raw_img = mresp.read()
+                    fname = str(bdata.get("filename") or f"{bdata.get('media_token') or make_id('art')}.png")
+                    mime = str(bdata.get("mime_type") or "image/png")
+                    saved_media = _save_one_media_bytes(raw_img, fname, mime, project_slug=ws, uploaded_by="artcraft-iris")
+                    sdir = _strata_dir(ws)
+                    sdir.mkdir(parents=True, exist_ok=True)
+                    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(fname).name)[:120]
+                    (sdir / safe_name).write_bytes(raw_img)
+                    strata_key = f"{ws}/{safe_name}"
+                    disk_path = str(sdir / safe_name)
+                except Exception:
+                    pass
+                final_url = (saved_media or {}).get("url") or media_url
+                return {
+                    "ok": True,
+                    "offline": False,
+                    "source": "artcraft-iris-live",
+                    "iris_url": iris_base,
+                    "artcraft_url": art_base,
+                    "asset_id": bdata.get("media_token") or bdata.get("job_token") or make_id("art"),
+                    "media_token": bdata.get("media_token"),
+                    "job_token": bdata.get("job_token"),
+                    "eusyra_media_id": bdata.get("eusyra_media_id"),
+                    "prompt": bdata.get("prompt") or prompt,
+                    "style": style,
+                    "model": model,
+                    "target": target_surface,
+                    "workspace": ws,
+                    "mime_type": bdata.get("mime_type") or "image/png",
+                    "url": final_url,
+                    "remote_url": media_url,
+                    "strata_key": strata_key,
+                    "path": disk_path,
+                    "markdown_embed": f"![{prompt[:48]}]({final_url})",
+                }
+            if isinstance(bdata, dict) and bdata.get("error"):
+                err = str(bdata["error"])
+        except Exception as exc:
+            err = f"{err}; bridge: {exc}" if err else str(exc)
 
     # Graceful offline fallback: deterministic Obsidian SVG artifact stored in ~/AitherOne/strata/<ws>/
     aid = make_id("art")
@@ -3217,11 +3720,14 @@ def artcraft_generate(body: Dict[str, Any]) -> Dict[str, Any]:
     )
     saved = strata_save_object(f"{aid}.svg", svg, workspace_id=ws, content_type="image/svg+xml")
     obj = saved.get("object") or {}
+    saved_media = _save_one_media_bytes(svg.encode("utf-8"), f"{aid}.svg", "image/svg+xml", project_slug=ws, uploaded_by="artcraft-offline")
+    embed_url = (saved_media or {}).get("url") or f"file://{obj.get('path', '')}"
     return {
         "ok": True,
         "offline": True,
         "source": "fallback",
         "iris_url": iris_base,
+        "artcraft_url": art_base,
         "error": err,
         "asset_id": aid,
         "prompt": prompt,
@@ -3230,9 +3736,10 @@ def artcraft_generate(body: Dict[str, Any]) -> Dict[str, Any]:
         "workspace": ws,
         "mime_type": "image/svg+xml",
         "svg": svg,
+        "url": embed_url,
         "strata_key": obj.get("key", ""),
         "path": obj.get("path", ""),
-        "markdown_embed": f"![{prompt[:48]}](file://{obj.get('path', '')})",
+        "markdown_embed": f"![{prompt[:48]}]({embed_url})",
     }
 
 
@@ -4273,6 +4780,229 @@ def render_docx_bytes(row: sqlite3.Row) -> bytes:
     ])
 
 
+_PENDING_OPEN_LOCK = threading.Lock()
+_PENDING_LOCAL_OPEN: Dict[str, Any] = {"seq": 0, "doc_id": "", "path": "", "kind": "", "title": "", "raw_url": "", "ts": ""}
+
+
+def _safe_local_doc_path(raw: str) -> Tuple[Optional[Path], str]:
+    """Validate and resolve a local user file path under $HOME or /tmp."""
+    s = str(raw or "").strip()
+    if not s:
+        return None, "Empty file path"
+    if s.startswith("file://"):
+        s = urllib.parse.unquote(urllib.parse.urlsplit(s).path)
+    try:
+        p = Path(s).expanduser().resolve()
+    except Exception as exc:
+        return None, f"Invalid path: {exc}"
+    home_res = Path.home().resolve()
+    tmp_res = Path("/tmp").resolve()
+    allowed = False
+    for root in (home_res, tmp_res):
+        try:
+            p.relative_to(root)
+            allowed = True
+            break
+        except ValueError:
+            continue
+    if not allowed:
+        return None, "Path must reside inside home directory or /tmp"
+    return p, ""
+
+
+_MAX_ODT_CONTENT_XML_BYTES = 25 * 1024 * 1024
+
+
+def _read_zip_member_bounded(
+    zf: zipfile.ZipFile,
+    member: str,
+    max_bytes: int = _MAX_ODT_CONTENT_XML_BYTES,
+) -> bytes:
+    """Read a ZIP member only after validating its uncompressed size cap."""
+    info = zf.getinfo(member)
+    if info.file_size > max_bytes:
+        raise ValueError(
+            f"Archive member '{member}' exceeds {max_bytes} byte decompression limit ({info.file_size} bytes)"
+        )
+    with zf.open(info, "r") as fp:
+        data = fp.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"Archive member '{member}' exceeds {max_bytes} byte decompression limit")
+    return data
+
+
+def _parse_odt_bytes(raw_bytes: bytes, fallback_title: str = "Imported ODT") -> Tuple[str, str]:
+    """Extract text and headings from an OpenDocument .odt ZIP archive via stdlib."""
+    if not raw_bytes or not raw_bytes.startswith(b"PK"):
+        raise ValueError("Invalid .odt file")
+    with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+        if "content.xml" not in zf.namelist():
+            raise ValueError("Invalid .odt archive: missing content.xml")
+        xml_bytes = _read_zip_member_bounded(zf, "content.xml", _MAX_ODT_CONTENT_XML_BYTES)
+    root = ET.fromstring(xml_bytes)
+    lines: List[str] = []
+    first_h = ""
+    for el in root.iter():
+        tag = el.tag.rsplit("}", 1)[-1]
+        if tag in ("h", "p"):
+            txt = "".join(el.itertext()).strip()
+            if not txt:
+                continue
+            if tag == "h":
+                if not first_h:
+                    first_h = txt
+                lines.append(f"# {txt}")
+            else:
+                lines.append(txt)
+    return first_h or fallback_title, "\n\n".join(lines)
+
+
+def _parse_rtf_text(raw_text: str) -> str:
+    """Best-effort stdlib RTF to readable text/Markdown converter."""
+    txt = re.sub(r"\\par[d]?\b", "\n", raw_text)
+    txt = re.sub(r"\\tab\b", "    ", txt)
+    txt = re.sub(r"\\'([0-9a-fA-F]{2})", lambda m: bytes.fromhex(m.group(1)).decode("latin1", errors="ignore"), txt)
+    txt = re.sub(r"\{\\\*?[^{}]*\}", "", txt)
+    txt = re.sub(r"\\[a-zA-Z]+-?\d* ?", "", txt)
+    txt = txt.replace("{", "").replace("}", "")
+    return "\n".join(ln.rstrip() for ln in txt.splitlines()).strip()
+
+
+def _write_doc_back_to_disk(src_path: str, title: str, md: str, version: int) -> Tuple[bool, str]:
+    """Atomically write an edited AitherOne doc back to its linked local file on disk."""
+    safe_p, err = _safe_local_doc_path(src_path)
+    if err or safe_p is None:
+        return False, err or "Invalid source_path"
+    ext = safe_p.suffix.lower()
+    if ext == ".pdf":
+        return False, ""
+    try:
+        safe_p.parent.mkdir(parents=True, exist_ok=True)
+        if ext == ".docx":
+            data = render_docx_bytes({"title": title, "content_md": md, "version": version})  # type: ignore[arg-type]
+        else:
+            data = md.encode("utf-8")
+        tmp = safe_p.parent / f".{safe_p.name}.aitherone.tmp.{os.getpid()}"
+        tmp.write_bytes(data)
+        os.replace(tmp, safe_p)
+        return True, ""
+    except Exception as exc:
+        return False, str(exc)
+
+
+def _open_local_file_into_db(
+    c: sqlite3.Connection,
+    raw_path: str,
+    proj: str,
+    actor: str,
+) -> Tuple[Dict[str, Any], int]:
+    """Read a local file on disk, upsert a linked AitherOne doc, and queue live focus event."""
+    safe_p, err = _safe_local_doc_path(raw_path)
+    if err or safe_p is None:
+        return {"ok": False, "error": {"message": err or "Invalid path"}}, 400
+    if not safe_p.is_file():
+        return {"ok": False, "error": {"message": f"File not found: {safe_p}"}}, 404
+    size = safe_p.stat().st_size
+    if size > 25 * 1024 * 1024:
+        return {"ok": False, "error": {"message": "File exceeds 25 MiB limit"}}, 413
+
+    ext = safe_p.suffix.lower()
+    title = safe_p.stem.replace("_", " ").replace("-", " ").strip() or safe_p.name
+    icon = "📄"
+    kind = "text"
+    raw_url = ""
+    md = ""
+
+    try:
+        if ext == ".docx":
+            title, md = parse_docx_bytes(safe_p.read_bytes(), fallback_title=title)
+            icon = "📝"
+            kind = "docx"
+        elif ext == ".odt":
+            title, md = _parse_odt_bytes(safe_p.read_bytes(), fallback_title=title)
+            icon = "📝"
+            kind = "odt"
+        elif ext == ".rtf":
+            md = _parse_rtf_text(safe_p.read_text(encoding="utf-8", errors="replace"))
+            icon = "📝"
+            kind = "rtf"
+        elif ext == ".pdf":
+            icon = "📕"
+            kind = "pdf"
+            raw_url = f"/api/one/local/raw?path={urllib.parse.quote(str(safe_p))}"
+            md = f"# {safe_p.name}\n\nPDF document opened from `{safe_p}` ({max(1, size // 1024)} KB).\n"
+        else:
+            raw_bytes = safe_p.read_bytes()
+            if b"\x00" in raw_bytes[:4096]:
+                return {"ok": False, "error": {"message": f"Binary file cannot be edited as text: {safe_p.name}"}}, 415
+            md = raw_bytes.decode("utf-8", errors="replace")
+            if ext in (".md", ".markdown"):
+                m_h1 = re.search(r"^#\s+(.+)$", md, re.MULTILINE)
+                if m_h1:
+                    title = m_h1.group(1).strip()[:120]
+            elif ext in (".py", ".js", ".ts", ".tsx", ".jsx", ".rs", ".go", ".c", ".h", ".cpp", ".sh", ".json", ".yaml", ".yml", ".toml", ".css", ".sql"):
+                icon = "⌘"
+                title = safe_p.name
+    except Exception as exc:
+        return {"ok": False, "error": {"message": f"Failed to read {safe_p.name}: {exc}"}}, 400
+
+    ts = now_iso()
+    src_str = str(safe_p)
+    existing = c.execute("SELECT * FROM docs WHERE source_path=? ORDER BY updated_at DESC LIMIT 1", (src_str,)).fetchone()
+    if existing is not None:
+        did = str(existing["id"])
+        nv = int(existing["version"] or 1) + 1
+        c.execute(
+            "UPDATE docs SET title=?, icon=?, content_md=?, version=?, updated_by=?, updated_at=?, project_slug=? WHERE id=?",
+            (title, icon, md, nv, actor, ts, proj, did),
+        )
+        c.execute(
+            "INSERT INTO doc_revisions (id, doc_id, version, title, content_md, edited_by, summary, created_at) VALUES (?,?,?,?,?,?,?,?)",
+            (make_id("rev"), did, nv, title, md, actor, f"Opened from {safe_p.name}", ts),
+        )
+        c.commit()
+    else:
+        did = make_id("doc")
+        sl = f"{slugify(title)}-{did[-4:]}"
+        nv = 1
+        c.execute(
+            "INSERT INTO docs (id, project_slug, slug, title, icon, content_md, version, created_by, updated_by, created_at, updated_at, local_dirty, remote_updated_at, sync_state, source_path) VALUES (?,?,?,?,?,?,?,?,?,?,?,1,'','local_only',?)",
+            (did, proj, sl, title, icon, md, nv, actor, actor, ts, ts, src_str),
+        )
+        c.execute(
+            "INSERT INTO doc_revisions (id, doc_id, version, title, content_md, edited_by, summary, created_at) VALUES (?,?,?,?,?,?,?,?)",
+            (make_id("rev"), did, nv, title, md, actor, f"Opened from {safe_p.name}", ts),
+        )
+        c.commit()
+
+    with _PENDING_OPEN_LOCK:
+        seq = int(_PENDING_LOCAL_OPEN.get("seq") or 0) + 1
+        _PENDING_LOCAL_OPEN.update({
+            "seq": seq,
+            "doc_id": did,
+            "path": src_str,
+            "kind": kind,
+            "title": title,
+            "raw_url": raw_url,
+            "ts": ts,
+        })
+
+    return {
+        "ok": True,
+        "kind": kind,
+        "raw_url": raw_url,
+        "doc": {
+            "id": did,
+            "project_slug": proj,
+            "title": title,
+            "icon": icon,
+            "content_md": md,
+            "version": nv,
+            "source_path": src_str,
+        },
+    }, 200
+
+
 def parse_docx_bytes(raw_bytes: bytes, fallback_title: str = "Imported Document") -> Tuple[str, str]:
     """Parse an OOXML .docx ZIP into (title, markdown_content) using Python stdlib."""
     if not raw_bytes or not raw_bytes.startswith(b"PK"):
@@ -4280,7 +5010,7 @@ def parse_docx_bytes(raw_bytes: bytes, fallback_title: str = "Imported Document"
     with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
         if "word/document.xml" not in zf.namelist():
             raise ValueError("Invalid .docx archive: missing word/document.xml")
-        doc_xml = zf.read("word/document.xml")
+        doc_xml = _read_zip_member_bounded(zf, "word/document.xml", _MAX_ODT_CONTENT_XML_BYTES)
     root = ET.fromstring(doc_xml)
     ns_w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
     body = root.find(f"{ns_w}body")
@@ -4541,7 +5271,7 @@ def parse_xlsx_bytes(raw_bytes: bytes) -> List[Dict[str, Any]]:
         names = set(zf.namelist())
         shared: List[str] = []
         if "xl/sharedStrings.xml" in names:
-            ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            ss_root = ET.fromstring(_read_zip_member_bounded(zf, "xl/sharedStrings.xml", _MAX_ODT_CONTENT_XML_BYTES))
             for si in ss_root.iter():
                 if si.tag.endswith("}si") or si.tag == "si":
                     parts = [el.text or "" for el in si.iter() if el.tag.endswith("}t") or el.tag == "t"]
@@ -4549,7 +5279,7 @@ def parse_xlsx_bytes(raw_bytes: bytes) -> List[Dict[str, Any]]:
 
         rel_map: Dict[str, str] = {}
         if "xl/_rels/workbook.xml.rels" in names:
-            r_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+            r_root = ET.fromstring(_read_zip_member_bounded(zf, "xl/_rels/workbook.xml.rels", _MAX_ODT_CONTENT_XML_BYTES))
             for rel in r_root.iter():
                 if rel.tag.endswith("}Relationship") or rel.tag == "Relationship":
                     rid = rel.attrib.get("Id") or ""
@@ -4559,7 +5289,7 @@ def parse_xlsx_bytes(raw_bytes: bytes) -> List[Dict[str, Any]]:
 
         sheet_specs: List[Tuple[str, str]] = []
         if "xl/workbook.xml" in names:
-            wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+            wb_root = ET.fromstring(_read_zip_member_bounded(zf, "xl/workbook.xml", _MAX_ODT_CONTENT_XML_BYTES))
             for sh in wb_root.iter():
                 if sh.tag.endswith("}sheet") or sh.tag == "sheet":
                     sname = sh.attrib.get("name") or f"Sheet{len(sheet_specs) + 1}"
@@ -4581,7 +5311,7 @@ def parse_xlsx_bytes(raw_bytes: bytes) -> List[Dict[str, Any]]:
 
         tabs: List[Dict[str, Any]] = []
         for idx, (sname, target) in enumerate(sheet_specs[:16], 1):
-            ws_root = ET.fromstring(zf.read(target))
+            ws_root = ET.fromstring(_read_zip_member_bounded(zf, target, _MAX_ODT_CONTENT_XML_BYTES))
             cells: Dict[str, str] = {}
             max_r, max_c = 16, 8
             for c_el in ws_root.iter():
@@ -5038,12 +5768,14 @@ UNIFIED_HTML = r"""<!doctype html>
         <option value="aitherium">s/aitherium</option>
         <option value="local">local</option>
       </select>
+      <button type="button" id="ws-sync-pill" class="badge" style="cursor:pointer;background:transparent" title="Workspace Link &amp; Sync — click to sync">Workspace: local-only</button>
       <span id="badge-sync-state" class="badge badge-ok">Synced</span>
       <button type="button" class="btn btn-primary" id="btn-sync-both">⇅ Sync Both Ways</button>
       <button type="button" class="btn btn-ghost" id="btn-sync-push">↑ Push Local (0)</button>
       <button type="button" class="btn btn-ghost" id="btn-sync-openaw">↓ Pull Cloud</button>
       <a class="btn btn-ghost" href="/one">Office SPA</a>
       <a class="btn btn-ghost" href="https://www.openaw.org/one?project=aitherium" target="_blank" rel="noopener">openAW</a>
+      <!--AWNIX_WIN_CONTROLS-->
     </div>
   </header>
 
@@ -5592,6 +6324,29 @@ UNIFIED_HTML = r"""<!doctype html>
     if (norm === "tables") loadTables();
   }
 
+  function renderWorkspaceSyncPill(st) {
+    const pill = $("ws-sync-pill");
+    if (!pill || !st) return;
+    const status = String(st.status || "local-only");
+    const active = st.active_workspace && (st.active_workspace.label || st.active_workspace.slug || st.active_workspace.id);
+    pill.textContent = active ? `WS: ${active} (${status})` : `Workspace: ${status}`;
+    pill.className = "badge" + (status === "online" ? " badge-ok" : status === "error" ? " badge-err" : "");
+  }
+
+  async function refreshWorkspaceSyncStatus() {
+    try {
+      const st = await api("/api/workspace/status");
+      renderWorkspaceSyncPill(st);
+      if (st && st.active_workspace && st.active_workspace.id) {
+        const sel = $("sel-workspace");
+        if (sel && Array.from(sel.options).some((o) => o.value === st.active_workspace.id)) {
+          sel.value = st.active_workspace.id;
+          state.workspace = st.active_workspace.id;
+        }
+      }
+    } catch (_) {}
+  }
+
   async function loadWorkspaces() {
     const data = await api("/api/workspaces");
     const sel = $("sel-workspace");
@@ -5601,9 +6356,28 @@ UNIFIED_HTML = r"""<!doctype html>
       state.workspace = data.workspaces[0].id;
       sel.value = state.workspace;
     }
+    refreshWorkspaceSyncStatus();
+  }
+  const _wsSyncPill = $("ws-sync-pill");
+  if (_wsSyncPill) {
+    _wsSyncPill.addEventListener("click", async () => {
+      _wsSyncPill.textContent = "Workspace: syncing…";
+      try {
+        const st = await api("/api/workspace/sync", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+        renderWorkspaceSyncPill(st);
+      } catch (_) {
+        refreshWorkspaceSyncStatus();
+      }
+    });
   }
   $("sel-workspace").addEventListener("change", (e) => {
     state.workspace = e.target.value || "ws_default";
+    const label = e.target.options && e.target.selectedIndex >= 0 ? e.target.options[e.target.selectedIndex].text : state.workspace;
+    api("/api/workspace/select", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ workspace_id: state.workspace, label }),
+    }).then(renderWorkspaceSyncPill).catch(() => {});
     const active = document.querySelector(".nav-btn.active");
     if (active) showTab(active.dataset.tab);
   });
@@ -6299,13 +7073,19 @@ UNIFIED_HTML = r"""<!doctype html>
         if (r.ok) loadPublish();
       }));
       socialEl.querySelectorAll(".btn-slot-pub").forEach((b) => b.addEventListener("click", async () => {
-        if (!confirm(`Publish ${b.dataset.ch.toUpperCase()} live right now?`)) return;
+        const okPub = typeof window.showConfirmModal === "function"
+          ? await window.showConfirmModal({ title: "Publish Post", message: `Publish ${b.dataset.ch.toUpperCase()} live right now?`, confirmLabel: "Publish" })
+          : false;
+        if (!okPub) return;
         const r = await api(`/api/publish/social/${encodeURIComponent(b.dataset.id)}/publish`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ channel: b.dataset.ch }) });
         toast(r.ok ? `Published ${b.dataset.ch}!` : (r.error || "Publish failed"));
         loadPublish();
       }));
       socialEl.querySelectorAll(".btn-item-del").forEach((b) => b.addEventListener("click", async () => {
-        if (!confirm(`Delete ${b.dataset.id}?`)) return;
+        const okDel = typeof window.showConfirmModal === "function"
+          ? await window.showConfirmModal({ title: "Delete Item", message: `Delete ${b.dataset.id}?`, confirmLabel: "Delete", danger: true })
+          : false;
+        if (!okDel) return;
         const r = await api(`/api/publish/social/${encodeURIComponent(b.dataset.id)}`, { method: "DELETE" });
         toast(r.deleted || r.ok ? `Deleted ${b.dataset.id}` : (r.error || "Delete failed"));
         loadPublish();
@@ -6355,7 +7135,10 @@ UNIFIED_HTML = r"""<!doctype html>
     }));
     blogEl.querySelectorAll(".btn-blog-pub").forEach((b) => b.addEventListener("click", async () => {
       const slug = b.dataset.slug;
-      if (!confirm(`Publish blog "${slug}" and notify Hera?`)) return;
+      const okBlog = typeof window.showConfirmModal === "function"
+        ? await window.showConfirmModal({ title: "Publish Blog", message: `Publish blog "${slug}" and notify Hera?`, confirmLabel: "Publish" })
+        : false;
+      if (!okBlog) return;
       const r = await api("/api/publish/blogs/publish", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ slug, broadcastViaHera: true }) });
       toast(r.ok ? `Published "${slug}"!` : (r.error || "Publish failed"));
       if (r.ok) loadPublish();
@@ -6738,36 +7521,670 @@ LOCAL_BRIDGE_JS = r"""
 """
 
 
+_AITHERONE_MCP_PROTOCOL_VERSION = "2025-03-26"
+_AITHERONE_MCP_TOOLS: List[Dict[str, Any]] = [
+    {
+        "name": "one_status",
+        "description": "Get local-first AitherOne workspace status and item counts for a project.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"project": {"type": "string", "default": "aitherium"}},
+        },
+    },
+    {
+        "name": "one_list_notebooks",
+        "description": "List local AitherOne notebooks in a project.",
+        "inputSchema": {"type": "object", "properties": {"project": {"type": "string", "default": "aitherium"}}},
+    },
+    {
+        "name": "one_create_notebook",
+        "description": "Create a local AitherOne notebook.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string", "default": "aitherium"},
+                "title": {"type": "string"},
+                "description": {"type": "string", "default": ""},
+            },
+            "required": ["title"],
+        },
+    },
+    {
+        "name": "one_list_docs",
+        "description": "List local AitherOne Markdown documents in a project.",
+        "inputSchema": {"type": "object", "properties": {"project": {"type": "string", "default": "aitherium"}}},
+    },
+    {
+        "name": "one_get_doc",
+        "description": "Read a local AitherOne document by id or slug.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"doc_id": {"type": "string"}},
+            "required": ["doc_id"],
+        },
+    },
+    {
+        "name": "one_create_doc",
+        "description": "Create a local-first Markdown document in AitherOne SQLite.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string", "default": "aitherium"},
+                "title": {"type": "string"},
+                "content_md": {"type": "string", "default": ""},
+                "icon": {"type": "string", "default": "📄"},
+            },
+            "required": ["title"],
+        },
+    },
+    {
+        "name": "one_propose_doc_edit",
+        "description": "Submit a reviewable agent edit proposal against an existing AitherOne document.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "doc_id": {"type": "string"},
+                "summary": {"type": "string"},
+                "proposed_md": {"type": "string"},
+                "proposer": {"type": "string", "default": "gobbonet-agent"},
+            },
+            "required": ["doc_id", "summary", "proposed_md"],
+        },
+    },
+    {
+        "name": "one_list_sheets",
+        "description": "List local AitherOne spreadsheets in a project.",
+        "inputSchema": {"type": "object", "properties": {"project": {"type": "string", "default": "aitherium"}}},
+    },
+    {
+        "name": "one_create_sheet",
+        "description": "Create a local AitherOne spreadsheet.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string", "default": "aitherium"},
+                "title": {"type": "string"},
+                "description": {"type": "string", "default": ""},
+            },
+            "required": ["title"],
+        },
+    },
+    {
+        "name": "one_list_slides",
+        "description": "List local AitherOne slide decks in a project.",
+        "inputSchema": {"type": "object", "properties": {"project": {"type": "string", "default": "aitherium"}}},
+    },
+    {
+        "name": "one_create_slides",
+        "description": "Create a local AitherOne slide deck.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string", "default": "aitherium"},
+                "title": {"type": "string"},
+                "slides": {"type": "array", "items": {"type": "object"}},
+            },
+            "required": ["title"],
+        },
+    },
+    {
+        "name": "one_list_databases",
+        "description": "List typed local AitherOne databases/tables in a project.",
+        "inputSchema": {"type": "object", "properties": {"project": {"type": "string", "default": "aitherium"}}},
+    },
+    {
+        "name": "one_import_artcraft_asset",
+        "description": "Fetch a media asset by media_token from local ArtCraft Bridge (:12345) and store it in AitherOne local media.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "media_token": {"type": "string", "description": "ArtCraft media_token."},
+                "project": {"type": "string", "default": "aitherium"},
+                "artcraft_url": {"type": "string", "description": "Optional override for ArtCraft bridge URL."},
+            },
+            "required": ["media_token"],
+        },
+    },
+    {
+        "name": "one_drive_artcraft",
+        "description": "Invoke a tool on the local ArtCraft Bridge MCP endpoint (:12345/mcp) directly from AitherOne.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tool": {"type": "string", "default": "artcraft_generate_image"},
+                "arguments": {"type": "object", "default": {}},
+            },
+            "required": ["tool"],
+        },
+    },
+    {
+        "name": "one_relay_send",
+        "description": "Post a message to a local AitherRelay / Messenger room (stored in local relay_messages and forwarded to awrelay if available).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "channel": {"type": "string", "default": "#company-room"},
+                "body": {"type": "string"},
+                "author": {"type": "string", "default": "aither"},
+            },
+            "required": ["body"],
+        },
+    },
+    {
+        "name": "one_relay_inbox",
+        "description": "Read recent messages from a local AitherRelay / Messenger room.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "channel": {"type": "string", "default": "#company-room"},
+                "limit": {"type": "integer", "default": 20},
+            },
+        },
+    },
+    {
+        "name": "one_openaw_genesis",
+        "description": "Return the openAW.org Genesis + Managed DevOps/PM connection status for this local AitherOne Space.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"project": {"type": "string", "default": "aitherium"}},
+        },
+    },
+]
+
+
+def _call_aitherone_mcp_tool(name: str, arguments: Dict[str, Any], actor: str = "mcp-agent") -> Dict[str, Any]:
+    args = arguments if isinstance(arguments, dict) else {}
+    proj = slugify(str(args.get("project") or "aitherium"))
+    ts = now_iso()
+    artcraft_base = (os.environ.get("AITHER_ARTCRAFT_URL") or "http://127.0.0.1:12345").rstrip("/")
+
+    if name == "one_status":
+        with _DB_LOCK:
+            c = db()
+            counts = {
+                "notebooks": c.execute("SELECT COUNT(*) FROM notebooks WHERE project_slug=?", (proj,)).fetchone()[0],
+                "docs": c.execute("SELECT COUNT(*) FROM docs WHERE project_slug=?", (proj,)).fetchone()[0],
+                "sheets": c.execute("SELECT COUNT(*) FROM sheets WHERE project_slug=?", (proj,)).fetchone()[0],
+                "slides": c.execute("SELECT COUNT(*) FROM slides WHERE project_slug=?", (proj,)).fetchone()[0],
+                "databases": c.execute("SELECT COUNT(*) FROM databases WHERE project_slug=?", (proj,)).fetchone()[0],
+                "pending_proposals": c.execute("SELECT COUNT(*) FROM doc_proposals WHERE project_slug=? AND status='pending'", (proj,)).fetchone()[0],
+                "media": c.execute("SELECT COUNT(*) FROM one_media WHERE project_slug=?", (proj,)).fetchone()[0],
+            }
+        return {
+            "ok": True,
+            "service": "AitherOne-Local",
+            "mode": "local-first-sqlite",
+            "project": proj,
+            "counts": counts,
+            "artcraft_url": artcraft_base,
+            "mcp_url": f"http://{HOST}:{PORT}/mcp",
+            "webmcp_url": f"http://{HOST}:{PORT}/webmcp.js",
+        }
+
+    if name == "one_list_notebooks":
+        with _DB_LOCK:
+            c = db()
+            rows = [dict(r) for r in c.execute("SELECT * FROM notebooks WHERE project_slug=? ORDER BY updated_at DESC", (proj,)).fetchall()]
+        return {"ok": True, "project": proj, "notebooks": rows}
+
+    if name == "one_create_notebook":
+        title = str(args.get("title") or "").strip()
+        if not title:
+            return {"ok": False, "error": "title is required"}
+        nid = make_id("nb")
+        desc = str(args.get("description") or "")
+        with _DB_LOCK:
+            c = db()
+            c.execute(
+                "INSERT INTO notebooks (id, project_slug, title, description, icon, color, owner_id, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                (nid, proj, title, desc, "📓", "#5FA8FF", actor, ts, ts),
+            )
+            c.commit()
+        return {"ok": True, "notebook": {"id": nid, "project_slug": proj, "title": title, "description": desc}}
+
+    if name == "one_list_docs":
+        with _DB_LOCK:
+            c = db()
+            rows = [
+                {"id": r["id"], "slug": r["slug"], "title": r["title"], "version": r["version"], "updated_at": r["updated_at"]}
+                for r in c.execute("SELECT id, slug, title, version, updated_at FROM docs WHERE project_slug=? ORDER BY updated_at DESC", (proj,)).fetchall()
+            ]
+        return {"ok": True, "project": proj, "docs": rows}
+
+    if name == "one_get_doc":
+        did = str(args.get("doc_id") or "").strip()
+        with _DB_LOCK:
+            c = db()
+            r = c.execute("SELECT * FROM docs WHERE id=? OR slug=? LIMIT 1", (did, did)).fetchone()
+        if not r:
+            return {"ok": False, "error": f"Document not found: {did}"}
+        return {"ok": True, "doc": dict(r)}
+
+    if name == "one_create_doc":
+        title = str(args.get("title") or "").strip()
+        if not title:
+            return {"ok": False, "error": "title is required"}
+        md = str(args.get("content_md") or "")
+        icon = str(args.get("icon") or "📄")
+        did = make_id("doc")
+        sl = f"{slugify(title)}-{did[-4:]}"
+        with _DB_LOCK:
+            c = db()
+            c.execute(
+                "INSERT INTO docs (id, project_slug, slug, title, icon, content_md, version, created_by, updated_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (did, proj, sl, title, icon, md, 1, actor, actor, ts, ts),
+            )
+            c.execute(
+                "INSERT INTO doc_revisions (id, doc_id, version, title, content_md, edited_by, summary, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                (make_id("rev"), did, 1, title, md, actor, "Created via local MCP", ts),
+            )
+            c.commit()
+        _trigger_core8_background_sync("mcp_create_doc")
+        return {"ok": True, "doc": {"id": did, "project_slug": proj, "slug": sl, "title": title, "version": 1, "url": f"http://{HOST}:{PORT}/?project={proj}#doc/{did}"}}
+
+    if name == "one_propose_doc_edit":
+        did = str(args.get("doc_id") or "").strip()
+        summary = str(args.get("summary") or "").strip()
+        proposed_md = str(args.get("proposed_md") or "")
+        proposer = str(args.get("proposer") or actor).strip()
+        if not did or not summary:
+            return {"ok": False, "error": "doc_id and summary are required"}
+        with _DB_LOCK:
+            c = db()
+            r = c.execute("SELECT id, project_slug FROM docs WHERE id=? OR slug=? LIMIT 1", (did, did)).fetchone()
+            if not r:
+                return {"ok": False, "error": f"Document not found: {did}"}
+            pid = make_id("prop")
+            c.execute(
+                "INSERT INTO doc_proposals (id, doc_id, project_slug, proposer, summary, proposed_md, status, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                (pid, r["id"], r["project_slug"], proposer, summary, proposed_md, "pending", ts),
+            )
+            c.commit()
+        return {"ok": True, "proposal": {"id": pid, "doc_id": r["id"], "proposer": proposer, "summary": summary, "status": "pending"}}
+
+    if name == "one_list_sheets":
+        with _DB_LOCK:
+            c = db()
+            rows = [dict(r) for r in c.execute("SELECT id, project_slug, title, description, updated_at FROM sheets WHERE project_slug=? ORDER BY updated_at DESC", (proj,)).fetchall()]
+        return {"ok": True, "project": proj, "sheets": rows}
+
+    if name == "one_create_sheet":
+        title = str(args.get("title") or "").strip()
+        if not title:
+            return {"ok": False, "error": "title is required"}
+        sid = make_id("sh")
+        desc = str(args.get("description") or "")
+        with _DB_LOCK:
+            c = db()
+            c.execute(
+                "INSERT INTO sheets (id, project_slug, title, description, icon, rows_count, cols_count, cells_json, owner_id, updated_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (sid, proj, title, desc, "▦", 16, 8, "{}", actor, actor, ts, ts),
+            )
+            c.commit()
+        return {"ok": True, "sheet": {"id": sid, "project_slug": proj, "title": title}}
+
+    if name == "one_list_slides":
+        with _DB_LOCK:
+            c = db()
+            rows = [dict(r) for r in c.execute("SELECT id, project_slug, title, description, theme, updated_at FROM slides WHERE project_slug=? ORDER BY updated_at DESC", (proj,)).fetchall()]
+        return {"ok": True, "project": proj, "slides": rows}
+
+    if name == "one_create_slides":
+        title = str(args.get("title") or "").strip()
+        if not title:
+            return {"ok": False, "error": "title is required"}
+        sl_id = make_id("sl")
+        slides_data = args.get("slides") if isinstance(args.get("slides"), list) else [{"title": title, "bullets": []}]
+        with _DB_LOCK:
+            c = db()
+            c.execute(
+                "INSERT INTO slides (id, project_slug, title, description, theme, slides_json, owner_id, updated_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (sl_id, proj, title, "", "obsidian", json.dumps(slides_data), actor, actor, ts, ts),
+            )
+            c.commit()
+        return {"ok": True, "deck": {"id": sl_id, "project_slug": proj, "title": title, "slides_count": len(slides_data)}}
+
+    if name == "one_list_databases":
+        with _DB_LOCK:
+            c = db()
+            rows = [dict(r) for r in c.execute("SELECT id, project_slug, name, description, updated_at FROM databases WHERE project_slug=? ORDER BY updated_at DESC", (proj,)).fetchall()]
+        return {"ok": True, "project": proj, "databases": rows}
+
+    if name == "one_import_artcraft_asset":
+        mt = str(args.get("media_token") or "").strip()
+        if not mt:
+            return {"ok": False, "error": "media_token is required"}
+        base = str(args.get("artcraft_url") or artcraft_base).rstrip("/")
+        try:
+            with urllib.request.urlopen(f"{base}/v1/aither/gallery?limit=100&sync_eusyra=false", timeout=10) as resp:
+                gal = json.loads(resp.read().decode("utf-8"))
+            item = next((x for x in (gal.get("items") or []) if x.get("token") == mt), None)
+            if not item:
+                return {"ok": False, "error": f"ArtCraft media_token not found in gallery: {mt}"}
+            media_url = str(item.get("url") or "")
+            with urllib.request.urlopen(media_url, timeout=20) as mresp:
+                raw_bytes = mresp.read(_MAX_MEDIA_BYTES + 1)
+            if len(raw_bytes) > _MAX_MEDIA_BYTES:
+                return {"ok": False, "error": f"Media exceeds {_MAX_MEDIA_BYTES} bytes", "artcraft_url": media_url}
+            mime = str(item.get("mime_type") or "image/png")
+            fname = re.sub(r"[^A-Za-z0-9._-]+", "_", str(item.get("filename") or f"{mt}.png"))[:120]
+            mid = make_id("med")
+            b64_data = base64.b64encode(raw_bytes).decode("ascii")
+            with _DB_LOCK:
+                c = db()
+                c.execute(
+                    "INSERT INTO one_media (id, project_slug, filename, content_type, byte_size, data_b64, uploaded_by, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                    (mid, proj, fname, mime, len(raw_bytes), b64_data, actor, ts),
+                )
+                c.commit()
+            return {"ok": True, "id": mid, "url": f"/api/one/media/{mid}", "filename": fname, "byte_size": len(raw_bytes), "source_token": mt}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    if name == "one_drive_artcraft":
+        tool = str(args.get("tool") or "").strip()
+        if not tool:
+            return {"ok": False, "error": "tool is required"}
+        rpc_body = json.dumps({
+            "jsonrpc": "2.0",
+            "id": int(time.time() * 1000),
+            "method": "tools/call",
+            "params": {"name": tool, "arguments": args.get("arguments") or {}},
+        }).encode("utf-8")
+        req = urllib.request.Request(f"{artcraft_base}/mcp", data=rpc_body, headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                j = json.loads(resp.read().decode("utf-8"))
+            res = j.get("result") or {}
+            if isinstance(res.get("structuredContent"), dict):
+                return res["structuredContent"]
+            return {"ok": not bool(res.get("isError")), "result": res}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    if name == "one_relay_send":
+        channel = str(args.get("channel") or "#company-room").strip()
+        body_txt = str(args.get("body") or "").strip()
+        author = str(args.get("author") or actor).strip()
+        if not body_txt:
+            return {"ok": False, "error": "body is required"}
+        mid = make_id("rel")
+        with _DB_LOCK:
+            c = db()
+            c.execute(
+                "INSERT INTO relay_messages (id, channel, author, body, source, created_at) VALUES (?,?,?,?,?,?)",
+                (mid, channel, author, body_txt, "local-mcp", ts),
+            )
+            c.commit()
+        return {"ok": True, "message": {"id": mid, "channel": channel, "author": author, "body": body_txt, "created_at": ts}}
+
+    if name == "one_relay_inbox":
+        channel = str(args.get("channel") or "#company-room").strip()
+        limit = max(1, min(100, int(args.get("limit") or 20)))
+        with _DB_LOCK:
+            c = db()
+            rows = [
+                dict(r)
+                for r in c.execute(
+                    "SELECT id, channel, author, body, source, created_at FROM relay_messages WHERE channel=? ORDER BY created_at DESC LIMIT ?",
+                    (channel, limit),
+                ).fetchall()
+            ]
+        return {"ok": True, "channel": channel, "count": len(rows), "messages": rows}
+
+    if name == "one_openaw_genesis":
+        return {
+            "ok": True,
+            "project": proj,
+            "openaw_genesis": OPENAW_BASE,
+            "openaw_mcp": f"{OPENAW_BASE}/mcp",
+            "openaw_webmcp": f"{OPENAW_BASE}/webmcp.js",
+            "space_url": f"{OPENAW_BASE}/s/{proj}",
+            "managed_platform_option": "Dev Experience + Project Management + DevOps + App Publishing",
+            "local_mcp": f"http://{HOST}:{PORT}/mcp",
+            "local_webmcp": f"http://{HOST}:{PORT}/webmcp.js",
+        }
+
+    raise ValueError(f"Unknown AitherOne MCP tool: {name}")
+
+
+def _handle_aitherone_mcp_rpc(payload: Dict[str, Any], actor: str = "mcp-agent") -> Dict[str, Any]:
+    rpc_id = payload.get("id")
+    method = str(payload.get("method") or "")
+    params = payload.get("params") or {}
+    if method == "initialize":
+        return {
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "result": {
+                "protocolVersion": _AITHERONE_MCP_PROTOCOL_VERSION,
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {"name": "aitherone-local", "version": "2.0.0"},
+            },
+        }
+    if method in ("notifications/initialized", "initialized"):
+        return {"jsonrpc": "2.0", "id": rpc_id, "result": {}}
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": rpc_id, "result": {"ok": True}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": rpc_id, "result": {"tools": _AITHERONE_MCP_TOOLS}}
+    if method == "tools/call":
+        tname = str(params.get("name") or "")
+        targs = params.get("arguments") or {}
+        try:
+            res = _call_aitherone_mcp_tool(tname, targs, actor=actor)
+            is_err = isinstance(res, dict) and res.get("ok") is False
+            return {
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(res, indent=2)}],
+                    "structuredContent": res,
+                    "isError": is_err,
+                },
+            }
+        except ValueError as exc:
+            return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32602, "message": str(exc)}}
+        except Exception as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": {"content": [{"type": "text", "text": json.dumps({"ok": False, "error": str(exc)})}], "isError": True},
+            }
+    return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+
+def _render_aitherone_webmcp_js() -> str:
+    specs_json = json.dumps(_AITHERONE_MCP_TOOLS)
+    return f"""/* AitherOne Local-First WebMCP — registers AitherOne + ArtCraft tools on navigator.modelContext */
+(function () {{
+  var SERVER_TOOLS = {specs_json};
+  function surface() {{
+    var mc = (typeof navigator !== 'undefined' && navigator.modelContext) ||
+      (typeof document !== 'undefined' && document.modelContext);
+    return mc && typeof mc.registerTool === 'function' ? mc : null;
+  }}
+  function callMcp(name, args) {{
+    return fetch('/mcp', {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify({{ jsonrpc: '2.0', id: Date.now(), method: 'tools/call', params: {{ name: name, arguments: args || {{}} }} }})
+    }}).then(function (r) {{ return r.json(); }}).then(function (j) {{
+      if (j && j.result) return j.result;
+      return {{ content: [{{ type: 'text', text: JSON.stringify(j || {{ error: 'mcp_failed' }}) }}], isError: true }};
+    }});
+  }}
+  function start(mc) {{
+    var controller = typeof AbortController === 'function' ? new AbortController() : null;
+    var uiTools = [
+      {{
+        name: 'one_ui_get_active_view',
+        description: 'Read the active tab and project currently open in the AitherOne browser window.',
+        inputSchema: {{ type: 'object', properties: {{}} }},
+        execute: function () {{
+          var activeBtn = document.querySelector('[data-tab].active, .nav-btn.active');
+          var tab = activeBtn ? (activeBtn.getAttribute('data-tab') || activeBtn.textContent.trim()) : 'docs';
+          return Promise.resolve({{ content: [{{ type: 'text', text: JSON.stringify({{ title: document.title, active_tab: tab, url: location.href }}) }}] }});
+        }}
+      }},
+      {{
+        name: 'one_ui_switch_tab',
+        description: 'Switch the visible tab in the active AitherOne window (e.g. docs, sheets, slides, artcraft, graph).',
+        inputSchema: {{ type: 'object', properties: {{ tab: {{ type: 'string' }} }}, required: ['tab'] }},
+        execute: function (input) {{
+          var tab = String((input && input.tab) || '').trim();
+          var btn = document.querySelector('[data-tab="' + tab + '"]');
+          if (btn) {{ btn.click(); return Promise.resolve({{ content: [{{ type: 'text', text: 'Switched to tab: ' + tab }}] }}); }}
+          return Promise.resolve({{ content: [{{ type: 'text', text: 'Tab not found: ' + tab }}], isError: true }});
+        }}
+      }}
+    ];
+    var allNames = [];
+    SERVER_TOOLS.forEach(function (t) {{
+      try {{
+        var def = {{ name: t.name, description: t.description, inputSchema: t.inputSchema, execute: function (input) {{ return callMcp(t.name, input); }} }};
+        if (controller) mc.registerTool(def, {{ signal: controller.signal }}); else mc.registerTool(def);
+        allNames.push(t.name);
+      }} catch (_e) {{}}
+    }});
+    uiTools.forEach(function (t) {{
+      try {{
+        if (controller) mc.registerTool(t, {{ signal: controller.signal }}); else mc.registerTool(t);
+        allNames.push(t.name);
+      }} catch (_e) {{}}
+    }});
+    window.__aitherOneWebMCP = {{ registered: allNames, call: callMcp }};
+  }}
+  if (surface()) {{ start(surface()); return; }}
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {{
+    window.addEventListener('modelcontextready', function () {{
+      var mc = surface();
+      if (mc) start(mc);
+    }}, {{ once: true }});
+  }}
+}})();
+"""
+
+
+class _BadRequestError(Exception):
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
 class AitherOneHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return  # quiet daemon logs
 
+    def do_OPTIONS(self) -> None:
+        if _wc is not None and hasattr(_wc, "handle_cors_preflight"):
+            _wc.handle_cors_preflight(self)
+            return
+        origin = str(self.headers.get("Origin") or "").strip()
+        allowed = bool(re.match(r"^(?:https?://(?:127\.0\.0\.1|localhost)(?::\d+)?|(?:chrome|moz|edge)-extension://[^/\s]+)$", origin, re.I))
+        try:
+            self.send_response(204 if allowed else 403)
+            if allowed:
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Aither-Workspace, X-Aither-Local-Token, X-Requested-With")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError):
+            return
+
     def _send(self, status: int, body: bytes, ctype: str, extra: Optional[Dict[str, str]] = None) -> None:
-        self.send_response(status)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        for k, v in (extra or {}).items():
-            self.send_header(k, v)
-        self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(body)
+        if not extra and self.command != "HEAD" and _wc is not None and hasattr(_wc, "send_bytes_safe"):
+            _wc.send_bytes_safe(self, status, body, ctype)
+            return
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            if _wc is not None and hasattr(_wc, "emit_loopback_cors_headers"):
+                _wc.emit_loopback_cors_headers(self)
+            else:
+                origin = str(self.headers.get("Origin") or "").strip()
+                if origin and re.match(r"^(?:https?://(?:127\.0\.0\.1|localhost)(?::\d+)?|(?:chrome|moz|edge)-extension://[^/\s]+)$", origin, re.I):
+                    self.send_header("Access-Control-Allow-Origin", origin)
+                    self.send_header("Vary", "Origin")
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            return
 
     def _json(self, data: Any, status: int = 200) -> None:
         self._send(status, json.dumps(data).encode("utf-8"), "application/json; charset=utf-8")
 
+    def _is_trusted_post_origin(self) -> bool:
+        sec_fetch = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sec_fetch == "cross-site":
+            return False
+        origin = str(self.headers.get("Origin") or "").strip()
+        if not origin:
+            return True
+        try:
+            parsed = urllib.parse.urlparse(origin)
+        except ValueError:
+            return False
+        if parsed.scheme in ("chrome-extension", "moz-extension", "edge-extension"):
+            return bool(parsed.netloc)
+        if parsed.scheme not in ("http", "https"):
+            return False
+        if parsed.username is not None or parsed.password is not None:
+            return False
+        host = (parsed.hostname or "").lower()
+        if host in ("127.0.0.1", "localhost", "::1"):
+            return True
+        try:
+            addr = ipaddress.ip_address(host)
+        except ValueError:
+            addr = None
+        if addr is not None:
+            if addr.is_loopback or addr.is_private:
+                return True
+            if isinstance(addr, ipaddress.IPv4Address) and addr in ipaddress.ip_network("100.64.0.0/10"):
+                return True
+            return False
+        if parsed.scheme == "https" and (host == "aitherium.com" or host.endswith(".aitherium.com")):
+            return True
+        return False
+
+    def _parse_content_length(self) -> int:
+        raw_cl = self.headers.get("Content-Length")
+        if raw_cl is None or not str(raw_cl).strip():
+            return 0
+        cl_s = str(raw_cl).strip()
+        if not (cl_s.isascii() and cl_s.isdigit()):
+            raise _BadRequestError(400, "Invalid Content-Length")
+        clen = int(cl_s)
+        if clen < 0:
+            raise _BadRequestError(400, "Invalid Content-Length")
+        return clen
+
     def _read_bytes(self, max_len: int = 8_000_000) -> bytes:
-        length = int(self.headers.get("Content-Length") or "0")
-        if length <= 0 or length > max_len:
+        length = self._parse_content_length()
+        if length <= 0:
             return b""
+        if length > max_len:
+            raise _BadRequestError(413, f"Payload exceeds {max_len} byte limit")
         return self.rfile.read(length)
 
     def _read_json(self) -> Dict[str, Any]:
         raw = self._read_bytes(5_000_000)
         if not raw:
             return {}
+        ctype = str(self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            raise _BadRequestError(415, "Content-Type must be application/json")
         try:
             parsed = json.loads(raw.decode("utf-8"))
             return parsed if isinstance(parsed, dict) else {}
@@ -6788,13 +8205,18 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
                 f = self._find_ui_asset("one.html")
                 if f is not None:
                     html_txt = f.read_text(encoding="utf-8")
-                    html_txt = html_txt.replace("</body>", '<script src="/local-bridge.js" defer></script>\n</body>')
+                    html_txt = html_txt.replace("</body>", '<script src="/local-bridge.js" defer></script>\n<script src="/webmcp.js" defer></script>\n</body>')
+                    html_txt = _inject_win_controls(html_txt)
                     self._send(200, html_txt.encode("utf-8"), "text/html; charset=utf-8")
                     return True
-            self._send(200, UNIFIED_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            unified = _inject_win_controls(UNIFIED_HTML).replace("</body>", '<script src="/webmcp.js" defer></script>\n</body>')
+            self._send(200, unified.encode("utf-8"), "text/html; charset=utf-8")
             return True
         if path == "/local-bridge.js":
             self._send(200, LOCAL_BRIDGE_JS.encode("utf-8"), "application/javascript; charset=utf-8")
+            return True
+        if path == "/webmcp.js":
+            self._send(200, _render_aitherone_webmcp_js().encode("utf-8"), "application/javascript; charset=utf-8")
             return True
         for name, ctype in (
             ("/one.css", "text/css; charset=utf-8"),
@@ -6833,8 +8255,36 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
                 "db": str(DB_PATH),
                 "fusion_base": FUSION_API_BASE,
                 "strata_base": (os.environ.get("AITHER_STRATA_URL") or STRATA_API_BASE).rstrip("/"),
+                "artcraft_base": _resolve_artcraft_url(),
+                "eusyra_base": _resolve_eusyra_url(),
+                "iris_base": _resolve_iris_url(),
                 "agent_url": _resolve_agent_url(),
+                "mcp_url": f"http://{HOST}:{PORT}/mcp",
+                "webmcp_url": f"http://{HOST}:{PORT}/webmcp.js",
             })
+            return
+
+        if p == "/mcp":
+            self._json({
+                "ok": True,
+                "name": "aitherone-local",
+                "version": "2.0.0",
+                "mode": "local-first-sqlite",
+                "transport": "streamable-http",
+                "protocolVersion": _AITHERONE_MCP_PROTOCOL_VERSION,
+                "tools_count": len(_AITHERONE_MCP_TOOLS),
+                "tools": [t["name"] for t in _AITHERONE_MCP_TOOLS],
+                "webmcp_url": f"http://{HOST}:{PORT}/webmcp.js",
+            })
+            return
+
+        if p == "/api/artcraft/status":
+            self._json(artcraft_status())
+            return
+
+        if p == "/api/artcraft/gallery":
+            lim = int((qs.get("limit") or ["32"])[0] or 32)
+            self._json(artcraft_gallery(project_slug=proj, limit=lim))
             return
 
         if p == "/api/apps/aac/status":
@@ -6899,6 +8349,10 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
 
         if p == "/api/workspaces":
             self._json(workspaces_list())
+            return
+
+        if p == "/api/workspace/status":
+            self._json(_workspace_sync_status())
             return
 
         if p == "/api/strata/objects":
@@ -6980,9 +8434,11 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
             # 2. Fallback to local/mesh Genesis :8001/notebooks/
             if not notebooks:
                 ctx = ssl._create_unverified_context()
+                _mesh_gpu = _aitherone_mesh_gpu_host()
                 for g_base in (
                     os.environ.get("AITHER_GENESIS_URL", "").rstrip("/"),
                     "https://127.0.0.1:8001",
+                    f"https://{_mesh_gpu}:8001" if _mesh_gpu else "",
                 ):
                     if not g_base:
                         continue
@@ -7015,7 +8471,12 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
             st_code, data = _app_proxy("GET", f"/api/notebooks/{urllib.parse.quote(nb_id)}")
             if st_code != 200:
                 ctx = ssl._create_unverified_context()
-                for g_base in (os.environ.get("AITHER_GENESIS_URL", "").rstrip("/"), "https://127.0.0.1:8001"):
+                _mesh_gpu = _aitherone_mesh_gpu_host()
+                for g_base in (
+                    os.environ.get("AITHER_GENESIS_URL", "").rstrip("/"),
+                    "https://127.0.0.1:8001",
+                    f"https://{_mesh_gpu}:8001" if _mesh_gpu else "",
+                ):
                     if not g_base:
                         continue
                     try:
@@ -7076,14 +8537,17 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
                     raw_media = base64.b64decode(mr["data_b64"])
                 except Exception:
                     self._json({"ok": False, "error": {"message": "Corrupt media payload"}}, 500); return
-                self.send_response(200)
-                self.send_header("Content-Type", mr["content_type"])
-                self.send_header("Content-Length", str(len(raw_media)))
-                self.send_header("Cache-Control", "public, max-age=31536000, immutable")
-                self.send_header("X-Content-Type-Options", "nosniff")
-                self.end_headers()
-                if self.command != "HEAD":
-                    self.wfile.write(raw_media)
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", mr["content_type"])
+                    self.send_header("Content-Length", str(len(raw_media)))
+                    self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.end_headers()
+                    if self.command != "HEAD":
+                        self.wfile.write(raw_media)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
                 return
 
             if p == "/api/one/status":
@@ -7125,6 +8589,31 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
             if p == "/api/one/notebooks":
                 rows = [dict(r) for r in c.execute("SELECT * FROM notebooks WHERE project_slug=? ORDER BY updated_at DESC", (proj,)).fetchall()]
                 self._json({"ok": True, "project": proj, "notebooks": rows})
+                return
+
+            if p == "/api/one/local/pending":
+                since_raw = (qs.get("since") or ["0"])[0]
+                try:
+                    since = int(since_raw)
+                except ValueError:
+                    since = 0
+                with _PENDING_OPEN_LOCK:
+                    ev = dict(_PENDING_LOCAL_OPEN)
+                self._json({"ok": True, "has_new": ev.get("seq", 0) > since, "event": ev})
+                return
+
+            if p == "/api/one/local/raw":
+                raw_path = (qs.get("path") or [""])[0]
+                safe_p, err = _safe_local_doc_path(raw_path)
+                if err or safe_p is None:
+                    self._json({"ok": False, "error": {"message": err or "Invalid path"}}, 400); return
+                if not safe_p.is_file():
+                    self._json({"ok": False, "error": {"message": "File not found"}}, 404); return
+                if safe_p.stat().st_size > 25 * 1024 * 1024:
+                    self._json({"ok": False, "error": {"message": "File too large (>25 MiB)"}}, 413); return
+                ext = safe_p.suffix.lower()
+                ct = "application/pdf" if ext == ".pdf" else "text/plain; charset=utf-8"
+                self._send(200, safe_p.read_bytes(), ct, {"X-Content-Type-Options": "nosniff"})
                 return
 
             if p == "/api/one/docs":
@@ -7375,15 +8864,50 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
         self._json({"ok": False, "error": {"message": f"Not found: {p}"}}, 404)
 
     def do_POST(self) -> None:
+        if not self._is_trusted_post_origin():
+            self._json({"ok": False, "error": {"message": "Forbidden origin"}}, 403)
+            return
+        try:
+            self._handle_post()
+        except _BadRequestError as exc:
+            self._json({"ok": False, "error": {"message": exc.message}}, exc.status)
+
+    def _handle_post(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         p = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
         ts = now_iso()
         actor = os.environ.get("USER") or "local"
 
+        if p.rstrip("/") in WIN_CONTROLS_PATHS:
+            self._read_bytes(65536)
+            code, res = _win_handle(p)
+            self._json(res, code)
+            return
+
+        if p == "/api/workspace/select":
+            body = self._read_json()
+            code, res = _workspace_sync_select(body)
+            self._json(res, code)
+            return
+
+        if p == "/api/workspace/sync":
+            self._read_bytes(65536)
+            code, res = _workspace_sync_now()
+            self._json(res, code)
+            return
+
+        if p == "/mcp":
+            payload = self._read_json()
+            if not payload:
+                self._json({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}, 400)
+                return
+            self._json(_handle_aitherone_mcp_rpc(payload, actor=actor))
+            return
+
         # Binary / multipart / JSON upload routes (read raw bytes before JSON parsing)
         if p == "/api/one/media":
-            raw_len = int(self.headers.get("Content-Length") or "0")
+            raw_len = self._parse_content_length()
             if raw_len > 2_000_000:
                 self._json({"ok": False, "error": {"message": "Media upload exceeds 750 KB limit"}}, 413); return
             raw_body = self._read_bytes(2_000_000)
@@ -7570,6 +9094,28 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
             self._json(res, 200 if res.get("ok") else 400)
             return
 
+        if p == "/api/artcraft/enhance-prompt":
+            res = artcraft_enhance_prompt(str(body.get("prompt") or ""))
+            self._json(res, 200 if res.get("ok") else 400)
+            return
+
+        if p == "/api/artcraft/import":
+            if not body.get("workspace_id") and self.headers.get("X-Aither-Workspace"):
+                body["workspace_id"] = self.headers.get("X-Aither-Workspace")
+            res = artcraft_import_asset(body)
+            self._json(res, 201 if res.get("ok") else 400)
+            return
+
+        if p == "/api/artcraft/send-to-eusyra":
+            res = artcraft_send_to_eusyra(body)
+            self._json(res, 200 if res.get("ok") else 502)
+            return
+
+        if p == "/api/artcraft/launch":
+            res = artcraft_launch_native()
+            self._json(res, 200 if res.get("ok") else 404)
+            return
+
         if p == "/api/relay/messages":
             res = relay_post_message(str(body.get("channel") or "#company-room"), str(body.get("body") or body.get("message") or ""), str(body.get("author") or actor))
             self._json(res, 201 if res.get("ok") else 400)
@@ -7749,6 +9295,54 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
 
         with _DB_LOCK:
             c = db()
+            if p == "/api/one/local/open":
+                raw_path = str(body.get("path") or "").strip()
+                proj = slugify(body.get("project") or "aitherium")
+                res, status = _open_local_file_into_db(c, raw_path, proj, actor)
+                self._json(res, status)
+                return
+
+            if p == "/api/one/local/vim":
+                raw_path = str(body.get("path") or "").strip()
+                doc_id = str(body.get("doc_id") or "").strip()
+                target_path: Optional[Path] = None
+                if raw_path:
+                    sp, err = _safe_local_doc_path(raw_path)
+                    if err or sp is None:
+                        self._json({"ok": False, "error": {"message": err or "Invalid path"}}, 400); return
+                    target_path = sp
+                elif doc_id:
+                    r = c.execute("SELECT * FROM docs WHERE id=? OR slug=? LIMIT 1", (doc_id, doc_id)).fetchone()
+                    if r:
+                        sp_str = str(r["source_path"] or "").strip() if "source_path" in r.keys() else ""
+                        if sp_str:
+                            sp, err = _safe_local_doc_path(sp_str)
+                            if not err and sp is not None:
+                                target_path = sp
+                        if target_path is None:
+                            scratch_dir = Path.home() / ".local/share/aitherone/vim-drafts"
+                            scratch_dir.mkdir(parents=True, exist_ok=True)
+                            target_path = scratch_dir / f"{slugify(r['title'] or r['id'])}.md"
+                            target_path.write_text(str(r["content_md"] or ""), encoding="utf-8")
+                            c.execute("UPDATE docs SET source_path=? WHERE id=?", (str(target_path), r["id"]))
+                            c.commit()
+                if target_path is None:
+                    self._json({"ok": False, "error": {"message": "No file or document selected"}}, 400); return
+                vim_bin = Path.home() / ".local/bin/vim"
+                vcmd = str(vim_bin) if vim_bin.is_file() else (shutil.which("vim") or shutil.which("nvim") or "vi")
+                term = shutil.which("foot") or shutil.which("x-terminal-emulator") or "foot"
+                try:
+                    subprocess.Popen(
+                        [term, "-T", f"Vim — {target_path.name}", "-e", vcmd, str(target_path)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    self._json({"ok": True, "path": str(target_path), "editor": vcmd})
+                except Exception as exc:
+                    self._json({"ok": False, "error": {"message": str(exc)}}, 500)
+                return
+
             if p == "/api/one/notebooks":
                 proj = slugify(body.get("project") or "aitherium")
                 title = str(body.get("title") or "").strip()
@@ -7971,6 +9565,15 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
         self._json({"ok": False, "error": {"message": f"Not found: {p}"}}, 404)
 
     def do_PUT(self) -> None:
+        if not self._is_trusted_post_origin():
+            self._json({"ok": False, "error": {"message": "Forbidden origin"}}, 403)
+            return
+        try:
+            self._handle_put()
+        except _BadRequestError as exc:
+            self._json({"ok": False, "error": {"message": exc.message}}, exc.status)
+
+    def _handle_put(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         p = parsed.path
         body = self._read_json()
@@ -7998,8 +9601,13 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
                 c.execute("UPDATE docs SET title=?, content_md=?, version=?, updated_by=?, updated_at=?, local_dirty=1, sync_state=? WHERE id=?", (title, md, nv, actor, ts, next_state, r["id"]))
                 c.execute("INSERT INTO doc_revisions (id, doc_id, version, title, content_md, edited_by, summary, created_at) VALUES (?,?,?,?,?,?,?,?)", (make_id("rev"), r["id"], nv, title, md, actor, str(body.get("summary") or "Edited locally"), ts))
                 c.commit()
+                disk_saved = False
+                disk_error = ""
+                src_path = str(r["source_path"] or "").strip() if "source_path" in r.keys() else ""
+                if src_path:
+                    disk_saved, disk_error = _write_doc_back_to_disk(src_path, title, md, nv)
                 _trigger_core8_background_sync("doc_update")
-                self._json({"ok": True, "doc": {"id": r["id"], "title": title, "content_md": md, "version": nv, "updated_by": actor, "updated_at": ts, "local_dirty": 1, "sync_state": next_state}})
+                self._json({"ok": True, "disk_saved": disk_saved, "disk_error": disk_error, "doc": {"id": r["id"], "title": title, "content_md": md, "version": nv, "source_path": src_path, "updated_by": actor, "updated_at": ts, "local_dirty": 1, "sync_state": next_state}})
                 return
 
             m_sh = re.match(r"^/api/one/sheets/([^/]+)$", p)
@@ -8080,6 +9688,15 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
         self._json({"ok": False, "error": {"message": f"Not found: {p}"}}, 404)
 
     def do_PATCH(self) -> None:
+        if not self._is_trusted_post_origin():
+            self._json({"ok": False, "error": {"message": "Forbidden origin"}}, 403)
+            return
+        try:
+            self._handle_patch()
+        except _BadRequestError as exc:
+            self._json({"ok": False, "error": {"message": exc.message}}, exc.status)
+
+    def _handle_patch(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         p = parsed.path
         body = self._read_json()
@@ -8094,6 +9711,15 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
         self._json({"ok": False, "error": {"message": f"Not found: {p}"}}, 404)
 
     def do_DELETE(self) -> None:
+        if not self._is_trusted_post_origin():
+            self._json({"ok": False, "error": {"message": "Forbidden origin"}}, 403)
+            return
+        try:
+            self._handle_delete()
+        except _BadRequestError as exc:
+            self._json({"ok": False, "error": {"message": exc.message}}, exc.status)
+
+    def _handle_delete(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         p = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)

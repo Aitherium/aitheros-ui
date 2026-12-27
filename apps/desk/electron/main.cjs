@@ -752,7 +752,15 @@ const vamAvatar = require("./vam-avatar.cjs");
 const { resolveAddress } = require("./room-address.cjs");
 const {
   configureHyprlandWindow,
+  getHyprlandAvatarClient,
+  getHyprlandCursorPos,
+  getHyprlandLeftRailRect,
+  getHyprlandMonitors,
   getHyprlandWindowPlacement,
+  isHyprlandSession,
+  logicalMonitorRect,
+  moveHyprlandWindow,
+  setHyprlandWindowBounds,
 } = require("./hyprland-window.cjs");
 const { createAudioListener } = require("./audio-listener.cjs");
 const { isAllowedRendererNavigation } = require("./navigation-policy.cjs");
@@ -762,6 +770,8 @@ const { lendProcessSpawner, startKvLend } = require("./kv-lend-electron.cjs");
 const { createDeviceConnect } = require("./device-connect.cjs");
 const { createNearbyDevices } = require("./nearby-devices.cjs");
 const { createLocalStackWindow } = require("./local-stack-window.cjs");
+const { resolveLocalInstallTarget } = require("./local-stack.cjs");
+const { resolveSetupTarget } = require("./awnix-provision.cjs");
 const { DeskUpdater, installKind, safeReleaseUrl, updateTrayItems } = require("./desk-update.cjs");
 // Tenant mode (desk-tenant.cjs): the workspace host this Desk opens, from argv/env/the
 // config file, or adopted from the signed-in account (desk-tenant-auto.cjs). Read per
@@ -1078,15 +1088,366 @@ function saveSize(width, height) {
 /** Resize the overlay in place (top-left corner stays put), clamped to the
  *  display's work area so a saved size from a bigger monitor can't put the
  *  window partly off-screen on a smaller one. */
+let avatarLiveHyprBounds = null;
+let avatarBodyBoxes = [];
+let avatarDrawerTransition = false;
+let avatarZoomSaveTimer = null;
+let linuxInteractiveTimer = null;
+let linuxInteractiveLast = null;
+let linuxInteractiveBusy = false;
+let avatarDragActive = false;
+
+function readAvatarDockObj() {
+  try {
+    const parsed = JSON.parse(readAvatarDockFile());
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+const AVATAR_DRAWER_SCHEMA = 2;
+
+function isAvatarDrawerDocked() {
+  const obj = readAvatarDockObj();
+  if (Number(obj.drawerSchema || 0) >= AVATAR_DRAWER_SCHEMA && typeof obj.drawerDocked === "boolean") {
+    return obj.drawerDocked;
+  }
+  // Default (schema 2): Aither starts ONLY attached inside the left-hand side drawer
+  // on Linux (and whenever the encasing shell left rail is active), never duplicated
+  // as a second floating body on the desktop until the owner explicitly detaches her.
+  return process.platform === "linux" || Boolean(encasingShell && typeof encasingShell.isActive === "function" && encasingShell.isActive());
+}
+
+function ensureAvatarDrawerDefault() {
+  try {
+    const obj = readAvatarDockObj();
+    if (Number(obj.drawerSchema || 0) >= AVATAR_DRAWER_SCHEMA && typeof obj.drawerDocked === "boolean") return;
+    const defaultDocked = process.platform === "linux"
+      || Boolean(encasingShell && typeof encasingShell.isActive === "function" && encasingShell.isActive());
+    writeAvatarDockText(JSON.stringify({
+      ...obj,
+      drawerSchema: AVATAR_DRAWER_SCHEMA,
+      drawerDocked: defaultDocked,
+      updated_at: Date.now() / 1000,
+    }));
+  } catch { /* best-effort */ }
+}
+
+function writeAvatarDrawerState(drawerDocked, extra = {}) {
+  const cur = readAvatarDockObj();
+  writeAvatarDockText(JSON.stringify({
+    ...cur,
+    ...extra,
+    drawerSchema: AVATAR_DRAWER_SCHEMA,
+    drawerDocked: Boolean(drawerDocked),
+    updated_at: Date.now() / 1000,
+  }));
+}
+
+function notifyLinuxLeftRail(cmd = "expand") {
+  if (process.platform !== "linux") return;
+  try {
+    const rtDir = process.env.XDG_RUNTIME_DIR || (typeof process.getuid === "function" ? `/run/user/${process.getuid()}` : "");
+    const pidFile = rtDir ? path.join(rtDir, "awnix-shell-left.pid") : "";
+    const cmdFile = path.join(require("node:os").homedir(), ".local", "state", "awnix", "left-rail-cmd");
+    if (cmd) {
+      fs.mkdirSync(path.dirname(cmdFile), { recursive: true });
+      fs.writeFileSync(cmdFile, `${String(cmd).trim()}\n`, "utf-8");
+    }
+    if (pidFile && fs.existsSync(pidFile)) {
+      const pid = Number(fs.readFileSync(pidFile, "utf-8").trim());
+      if (Number.isInteger(pid) && pid > 1) {
+        try { process.kill(pid, "SIGUSR2"); } catch { /* rail may not be running */ }
+      }
+    }
+  } catch { /* best-effort */ }
+}
+
+function triggerDisplayFollow() {
+  try {
+    const s = orbWindow.displayModeState();
+    if (s && (s.mode === "both" || s.mode === "swarm")) orbWindow.setDisplayModeState(s);
+  } catch { /* orb not up */ }
+}
+
+function scheduleDebouncedSaveSize(width, height) {
+  if (avatarZoomSaveTimer) clearTimeout(avatarZoomSaveTimer);
+  avatarZoomSaveTimer = setTimeout(() => {
+    avatarZoomSaveTimer = null;
+    saveSize(Math.round(width), Math.round(height));
+    triggerDisplayFollow();
+  }, 180);
+  if (avatarZoomSaveTimer.unref) avatarZoomSaveTimer.unref();
+}
+
+function stopLinuxAvatarInteractiveWatcher() {
+  if (linuxInteractiveTimer) {
+    clearInterval(linuxInteractiveTimer);
+    linuxInteractiveTimer = null;
+  }
+  linuxInteractiveLast = null;
+  linuxInteractiveBusy = false;
+}
+
+function startLinuxAvatarInteractiveWatcher() {
+  if (process.platform !== "linux") return;
+  if (!avatarWindow || avatarWindow.isDestroyed()) return;
+  if (!isHyprlandSession()) {
+    // Plain X11 without Hyprland socket: Electron's { forward: true } is unsupported on Linux X11,
+    // so keep the avatar interactive rather than permanently deafening clicks/drags/wheel.
+    try { avatarWindow.setIgnoreMouseEvents(false); } catch { /* ignore */ }
+    return;
+  }
+  if (linuxInteractiveTimer) return;
+  const { isCursorOverAvatarWindow } = require("./window-size.cjs");
+  let lastBoundsRefresh = 0;
+  linuxInteractiveTimer = setInterval(async () => {
+    if (linuxInteractiveBusy) return;
+    if (!avatarWindow || avatarWindow.isDestroyed() || !avatarWindow.isVisible() || (avatarDock && avatarDock.isDocked())) {
+      return;
+    }
+    linuxInteractiveBusy = true;
+    try {
+      if (avatarDragActive || process.env.AITHER_DESK_CLICK_THROUGH === "0" || require("./toolkit.cjs").interactMode()) {
+        if (linuxInteractiveLast !== true) {
+          linuxInteractiveLast = true;
+          avatarInteractiveState = { interactive: true, at: Date.now() };
+          avatarWindow.setIgnoreMouseEvents(false);
+        }
+        return;
+      }
+      const now = Date.now();
+      if (!avatarLiveHyprBounds || now - lastBoundsRefresh > 1200) {
+        const live = await getHyprlandAvatarClient(process.pid);
+        if (live) avatarLiveHyprBounds = live;
+        lastBoundsRefresh = now;
+      }
+      const cur = await getHyprlandCursorPos();
+      if (!cur || !avatarLiveHyprBounds) {
+        if (linuxInteractiveLast !== true) {
+          linuxInteractiveLast = true;
+          avatarWindow.setIgnoreMouseEvents(false);
+        }
+        return;
+      }
+      const want = isCursorOverAvatarWindow(cur, avatarLiveHyprBounds, avatarBodyBoxes, { pad: 28 });
+      if (want !== linuxInteractiveLast) {
+        linuxInteractiveLast = want;
+        avatarInteractiveState = { interactive: want, at: Date.now() };
+        avatarWindow.setIgnoreMouseEvents(!want);
+      }
+    } catch { /* keep last state */ } finally {
+      linuxInteractiveBusy = false;
+    }
+  }, 50);
+  if (linuxInteractiveTimer.unref) linuxInteractiveTimer.unref();
+}
+
+async function resolveHyprWorkArea(pointOrBounds) {
+  const monitors = await getHyprlandMonitors();
+  if (!monitors.length) return null;
+  const rects = monitors.map((m) => ({ raw: m, rect: logicalMonitorRect(m) }));
+  let picked = rects[0];
+  if (pointOrBounds && Number.isFinite(Number(pointOrBounds.x)) && Number.isFinite(Number(pointOrBounds.y))) {
+    const px = Number(pointOrBounds.x) + (Number(pointOrBounds.width) || 0) / 2;
+    const py = Number(pointOrBounds.y) + (Number(pointOrBounds.height) || 0) / 2;
+    const hit = rects.find(({ rect: r }) => px >= r.x && px <= r.x + r.width && py >= r.y && py <= r.y + r.height);
+    if (hit) picked = hit;
+  }
+  const r = picked.rect;
+  return { x: r.workLeft, y: r.workTop, width: r.workWidth, height: r.workHeight };
+}
+
+async function applyAvatarZoomLive({ deltaY = 0, pinch = false, factor = null, reset = false } = {}) {
+  if (!avatarWindow || avatarWindow.isDestroyed()) return { ok: false, error: "avatar window unavailable" };
+  if (avatarDock && avatarDock.isDocked()) return { ok: false, error: "avatar is docked in browser" };
+  const { applyAvatarZoom, defaultSize, zoomFactorFromWheel, ZOOM_MIN_W, ZOOM_MIN_H } = require("./window-size.cjs");
+  try { avatarWindow.setMinimumSize(ZOOM_MIN_W, ZOOM_MIN_H); } catch { /* ignore */ }
+
+  if (isHyprlandSession()) {
+    const live = avatarLiveHyprBounds || (await getHyprlandAvatarClient(process.pid));
+    if (!live || !live.address) return { ok: false, error: "hyprland avatar window not found" };
+    avatarLiveHyprBounds = live;
+    const area = (await resolveHyprWorkArea(live)) || { x: 0, y: 0, width: 1920, height: 1200 };
+    let next;
+    if (reset) {
+      const def = defaultSize(area);
+      const cx = live.x + live.width / 2;
+      const cy = live.y + live.height / 2;
+      next = {
+        x: Math.max(area.x, Math.min(area.x + area.width - def.width, Math.round(cx - def.width / 2))),
+        y: Math.max(area.y, Math.min(area.y + area.height - def.height, Math.round(cy - def.height / 2))),
+        width: def.width,
+        height: def.height,
+      };
+    } else {
+      const f = Number.isFinite(Number(factor)) && Number(factor) > 0
+        ? Number(factor)
+        : zoomFactorFromWheel(deltaY, { pinch: Boolean(pinch) });
+      next = applyAvatarZoom(live, f, area);
+    }
+    avatarLiveHyprBounds = { ...live, ...next };
+    hyprlandLastPosition = { x: next.x, y: next.y };
+    await setHyprlandWindowBounds(live.address, next.x, next.y, next.width, next.height);
+    scheduleDebouncedSaveSize(next.width, next.height);
+    return { ok: true, bounds: next };
+  }
+
+  const bounds = avatarWindow.getBounds();
+  const area = screen.getDisplayMatching(bounds).workArea;
+  let next;
+  if (reset) {
+    const def = defaultSize(area);
+    next = applyAvatarZoom(bounds, def.height / Math.max(1, bounds.height), area);
+  } else {
+    const f = Number.isFinite(Number(factor)) && Number(factor) > 0
+      ? Number(factor)
+      : zoomFactorFromWheel(deltaY, { pinch: Boolean(pinch) });
+    next = applyAvatarZoom(bounds, f, area);
+  }
+  avatarWindow.setBounds(next, false);
+  scheduleDebouncedSaveSize(next.width, next.height);
+  return { ok: true, bounds: next };
+}
+
+function syncAvatarBoundsFromCompositor(arg) {
+  if (!arg || typeof arg !== "object") return { ok: false, error: "missing bounds" };
+  const x = Math.round(Number(arg.x));
+  const y = Math.round(Number(arg.y));
+  const width = Math.round(Number(arg.width));
+  const height = Math.round(Number(arg.height));
+  if (![x, y, width, height].every(Number.isFinite) || width < 80 || height < 80) {
+    return { ok: false, error: "invalid bounds" };
+  }
+  avatarLiveHyprBounds = {
+    ...(avatarLiveHyprBounds || {}),
+    x,
+    y,
+    width,
+    height,
+  };
+  hyprlandLastPosition = { x, y };
+  saveSize(width, height);
+  triggerDisplayFollow();
+  return { ok: true, bounds: { x, y, width, height } };
+}
+
+async function attachAvatarToDrawer() {
+  const curMode = displaySettingsNow().mode;
+  const preDrawerMode = curMode && curMode !== "fairy" ? curMode : (readAvatarDockObj().preDrawerMode || "avatar");
+  if (isHyprlandSession()) {
+    const live = await getHyprlandAvatarClient(process.pid);
+    if (live) {
+      avatarLiveHyprBounds = live;
+      hyprlandLastPosition = { x: live.x, y: live.y };
+    }
+  }
+  writeAvatarDrawerState(true, { preDrawerMode });
+  avatarDrawerTransition = true;
+  try {
+    stopLinuxAvatarInteractiveWatcher();
+    if (avatarWindow && !avatarWindow.isDestroyed()) {
+      try { avatarWindow.webContents.send("desk:event", { type: "drawer-drop-hint", active: false }); } catch { /* ignore */ }
+      if (avatarWindow.isVisible()) avatarWindow.hide();
+    }
+    try { getSwarmHost().showSwarm(false); } catch { /* optional */ }
+    try {
+      if (typeof orbWindow.hideAllForDrawer === "function") orbWindow.hideAllForDrawer();
+      else orbWindow.standDownForAvatar();
+    } catch { /* optional */ }
+    notifyLinuxLeftRail("expand");
+  } finally {
+    avatarDrawerTransition = false;
+  }
+  if (tray) refreshTrayMenu();
+  pushDeskState();
+  return { ok: true, drawerDocked: true };
+}
+
+async function detachAvatarFromDrawer(arg = null) {
+  const savedDock = readAvatarDockObj();
+  const restoreMode = savedDock.preDrawerMode && savedDock.preDrawerMode !== "fairy"
+    ? savedDock.preDrawerMode
+    : (displaySettingsNow().mode === "fairy" ? "avatar" : displaySettingsNow().mode);
+  writeAvatarDrawerState(false);
+  setAvatarHiddenByOwner(false);
+
+  const dropX = arg && Number.isFinite(Number(arg.x)) ? Math.round(Number(arg.x)) : null;
+  const dropY = arg && Number.isFinite(Number(arg.y)) ? Math.round(Number(arg.y)) : null;
+  const savedSz = avatarLiveHyprBounds
+    ? { width: avatarLiveHyprBounds.width, height: avatarLiveHyprBounds.height }
+    : loadSavedSize();
+
+  if (dropX != null && dropY != null) {
+    if (isHyprlandSession()) {
+      const area = (await resolveHyprWorkArea({ x: dropX, y: dropY })) || { x: 0, y: 0, width: 1920, height: 1200 };
+      const rail = await getHyprlandLeftRailRect();
+      const minX = rail && rail.expanded ? Math.max(area.x, rail.x + rail.width + 16) : area.x + 12;
+      const nx = Math.max(minX, Math.min(area.x + area.width - savedSz.width, Math.round(dropX - savedSz.width / 2)));
+      const ny = Math.max(area.y, Math.min(area.y + area.height - savedSz.height, Math.round(dropY - savedSz.height / 2)));
+      hyprlandLastPosition = { x: nx, y: ny };
+    } else if (avatarWindow && !avatarWindow.isDestroyed()) {
+      const b = avatarWindow.getBounds();
+      const area = screen.getDisplayNearestPoint({ x: dropX, y: dropY }).workArea;
+      const nx = Math.max(area.x, Math.min(area.x + area.width - b.width, Math.round(dropX - b.width / 2)));
+      const ny = Math.max(area.y, Math.min(area.y + area.height - b.height, Math.round(dropY - b.height / 2)));
+      avatarWindow.setBounds({ x: nx, y: ny, width: b.width, height: b.height }, false);
+    }
+  }
+
+  if (restoreMode === "both" || restoreMode === "swarm") {
+    try { orbWindow.returnFromAvatar(); } catch { /* optional */ }
+    await applyDisplayMode(restoreMode);
+  } else {
+    showBodyDirect();
+    if (tray) refreshTrayMenu();
+    pushDeskState();
+  }
+  if (isHyprlandSession()) {
+    setTimeout(async () => {
+      const live = await getHyprlandAvatarClient(process.pid);
+      if (live && live.address) {
+        const area = (await resolveHyprWorkArea(hyprlandLastPosition || live)) || { x: 0, y: 32, width: 1920, height: 1112 };
+        const w = Math.max(160, savedSz.width || live.width);
+        const h = Math.max(240, savedSz.height || live.height);
+        const tx = hyprlandLastPosition
+          ? hyprlandLastPosition.x
+          : Math.max(area.x, area.x + area.width - w - 24);
+        const ty = hyprlandLastPosition
+          ? hyprlandLastPosition.y
+          : Math.max(area.y, area.y + area.height - h - 24);
+        hyprlandLastPosition = { x: tx, y: ty };
+        await setHyprlandWindowBounds(live.address, tx, ty, w, h);
+        avatarLiveHyprBounds = { ...live, x: tx, y: ty, width: w, height: h };
+        startLinuxAvatarInteractiveWatcher();
+        triggerDisplayFollow();
+      }
+    }, 180).unref?.();
+  }
+  return { ok: true, drawerDocked: false, position: hyprlandLastPosition };
+}
+
+async function toggleAvatarDrawer(arg = null) {
+  return isAvatarDrawerDocked() ? detachAvatarFromDrawer(arg) : attachAvatarToDrawer();
+}
+
 function setWindowSize(width, height) {
   if (!avatarWindow || avatarWindow.isDestroyed()) return;
   // Docked, the browser rail owns the avatar's bounds (avatar-dock.cjs).
   if (avatarDock && avatarDock.isDocked()) return;
+  const { ZOOM_MIN_W, ZOOM_MIN_H } = require("./window-size.cjs");
   const bounds = avatarWindow.getBounds();
   const area = screen.getDisplayMatching(bounds).workAreaSize;
-  const w = Math.max(320, Math.min(Math.round(width), area.width));
-  const h = Math.max(480, Math.min(Math.round(height), area.height));
-  avatarWindow.setBounds({ x: bounds.x, y: bounds.y, width: w, height: h });
+  const w = Math.max(ZOOM_MIN_W, Math.min(Math.round(width), area.width));
+  const h = Math.max(ZOOM_MIN_H, Math.min(Math.round(height), area.height));
+  try { avatarWindow.setMinimumSize(ZOOM_MIN_W, ZOOM_MIN_H); } catch { /* ignore */ }
+  if (isHyprlandSession() && avatarLiveHyprBounds && avatarLiveHyprBounds.address) {
+    avatarLiveHyprBounds = { ...avatarLiveHyprBounds, width: w, height: h };
+    void setHyprlandWindowBounds(avatarLiveHyprBounds.address, avatarLiveHyprBounds.x, avatarLiveHyprBounds.y, w, h);
+  } else {
+    avatarWindow.setBounds({ x: bounds.x, y: bounds.y, width: w, height: h });
+  }
   saveSize(w, h);
 }
 
@@ -1333,15 +1694,23 @@ function scheduleHyprlandWindowConfiguration({
     hyprlandConfigurationTimer = null;
     if (!avatarWindow || avatarWindow.isDestroyed()) return;
     hyprlandConfiguring = true;
+    const savedHyprSize = avatarLiveHyprBounds
+      ? { width: avatarLiveHyprBounds.width, height: avatarLiveHyprBounds.height }
+      : loadSavedSize();
     hyprlandConfigured = await configureHyprlandWindow({
       pid: process.pid,
-      width: WINDOW_WIDTH,
-      height: WINDOW_HEIGHT,
+      width: savedHyprSize.width || WINDOW_WIDTH,
+      height: savedHyprSize.height || WINDOW_HEIGHT,
       onDebug: debugLog,
       position,
       reposition,
     });
     hyprlandConfiguring = false;
+    if (hyprlandConfigured) {
+      const live = await getHyprlandAvatarClient(process.pid);
+      if (live) avatarLiveHyprBounds = live;
+      startLinuxAvatarInteractiveWatcher();
+    }
     if (!hyprlandConfigured && attempt + 1 < delays.length) {
       scheduleHyprlandWindowConfiguration({
         attempt: attempt + 1,
@@ -1373,10 +1742,11 @@ function ensureAvatarOnScreen(win) {
       const oy = Math.min(b.y + b.height, w.y + w.height) - Math.max(b.y, w.y);
       return ox >= minVisible && oy >= minVisible;
     });
-    if (!onAny || b.width < 200 || b.height < 260) {
+    const { ZOOM_MIN_W, ZOOM_MIN_H } = require("./window-size.cjs");
+    if (!onAny || b.width < ZOOM_MIN_W || b.height < ZOOM_MIN_H) {
       const saved = loadSavedSize();
-      win.setMinimumSize(320, 480);
-      win.setSize(Math.max(320, saved.width), Math.max(480, saved.height), false);
+      win.setMinimumSize(ZOOM_MIN_W, ZOOM_MIN_H);
+      win.setSize(Math.max(ZOOM_MIN_W, saved.width), Math.max(ZOOM_MIN_H, saved.height), false);
       positionWindow(win);
     }
   } catch { /* screen unavailable in tests */ }
@@ -1399,13 +1769,20 @@ function showOverlay({ focus = false } = {}) {
   // starts back up"). The hide is saved to desk-companion.json; only an explicit owner
   // action (focus:true) shows it again, and that clears the saved hide.
   if (!focus && avatarHiddenByOwner()) return;
+  // Attached in the left-hand side drawer: stay tucked there until detached or explicitly focused.
+  if (!focus && typeof isAvatarDrawerDocked === "function" && isAvatarDrawerDocked()) return;
   // Never flash-open an avatar window that refreshTrayMenu() -> enforceActiveCharacterRating()
   // will immediately hide 25 lines later (prevents a 6x/s openwindow/closewindow storm on Wayland).
   if (!focus && typeof getActiveCharacter === "function" && typeof isHidden === "function") {
     const activeChar = getActiveCharacter();
     if (activeChar && isHidden(activeChar)) return;
   }
-  if (focus) setAvatarHiddenByOwner(false);
+  if (focus) {
+    setAvatarHiddenByOwner(false);
+    if (typeof isAvatarDrawerDocked === "function" && isAvatarDrawerDocked() && typeof writeAvatarDrawerState === "function") {
+      writeAvatarDrawerState(false);
+    }
+  }
   if (!avatarRendererReady) {
     avatarPendingShow = true;
     if (focus) avatarPendingFocus = true;
@@ -1580,15 +1957,47 @@ function rendererUrl() {
   );
 }
 
+/** Resolve the resident VRM character's file:// URL directly from ROSTER_DIR so
+ *  packaged read-only app.asar builds (which ship zero bundled VRM assets) render
+ *  the active character cleanly instead of 404ing on ./assets/model.vrm. */
+function residentAvatarModelUrl() {
+  const active = getActiveCharacter();
+  const candidates = [
+    active,
+    defaultAitherCharacter(),
+    ...(listCharacters() || []),
+  ].filter(Boolean);
+  for (const name of candidates) {
+    if (typeof isHidden === "function" && isHidden(name)) continue;
+    const url = characterModelUrl(name);
+    if (url) return url;
+  }
+  return null;
+}
+
+function avatarRendererUrl() {
+  const base = rendererUrl();
+  const modelUrl = residentAvatarModelUrl();
+  if (!modelUrl) return base;
+  try {
+    const parsed = new URL(base);
+    parsed.searchParams.set("model", modelUrl);
+    return parsed.href;
+  } catch {
+    return base;
+  }
+}
+
 function createWindow() {
   if (avatarWindow && !avatarWindow.isDestroyed()) return avatarWindow;
 
   const savedSize = loadSavedSize();
+  const { ZOOM_MIN_W, ZOOM_MIN_H } = require("./window-size.cjs");
   avatarWindow = new BrowserWindow({
     width: savedSize.width,
     height: savedSize.height,
-    minWidth: 320,
-    minHeight: 480,
+    minWidth: ZOOM_MIN_W,
+    minHeight: ZOOM_MIN_H,
     show: false,
     frame: false,
     transparent: true,
@@ -1653,7 +2062,8 @@ function createWindow() {
   // Grown from the fairy and then hidden some other way (tray, close, hotkey): the
   // fairy comes back, so the desk is never left with neither.
   avatarWindow.on("hide", () => {
-    if (avatarGrowing || avatarRecovering) return;
+    stopLinuxAvatarInteractiveWatcher();
+    if (avatarGrowing || avatarRecovering || avatarDrawerTransition || isAvatarDrawerDocked()) return;
     try {
       if (orbWindow.expanded()) {
         void orbWindow.collapseToFairy({ fromAvatar: true });
@@ -1662,6 +2072,7 @@ function createWindow() {
     } catch { /* cosmetic */ }
   });
   avatarWindow.on("closed", () => {
+    stopLinuxAvatarInteractiveWatcher();
     clearTimeout(hyprlandConfigurationTimer);
     hyprlandConfigurationTimer = null;
     hyprlandConfigured = false;
@@ -1689,6 +2100,10 @@ function createWindow() {
     const win = avatarWindow;
     if (!win || win.isDestroyed()) return;
     avatarRendererReady = true;
+    const liveModelUrl = residentAvatarModelUrl();
+    if (liveModelUrl) {
+      try { win.webContents.send("desk:event", { type: "resident-model", modelUrl: liveModelUrl }); } catch { /* ignore */ }
+    }
     dockedCssKey = null;
     if (avatarDock) void applyDockedCss();
     if (avatarLastBounds) {
@@ -1771,6 +2186,18 @@ function createWindow() {
   // Windows fractional DPI (150%/160% on a 4K panel), `setPosition()` grows a
   // frameless resizable BrowserWindow on every mousemove, blowing the avatar up.
   let dragOrigin = null;
+  let hyprDragTimer = null;
+  let hyprDragBusy = false;
+  let hyprDragState = null;
+  const clearHyprDrag = () => {
+    if (hyprDragTimer) {
+      clearInterval(hyprDragTimer);
+      hyprDragTimer = null;
+    }
+    hyprDragBusy = false;
+    hyprDragState = null;
+    avatarDragActive = false;
+  };
   ipcMain.removeAllListeners("desk:drag-start");
   ipcMain.removeAllListeners("desk:drag-move");
   ipcMain.removeAllListeners("desk:drag-end");
@@ -1781,14 +2208,86 @@ function createWindow() {
     const win = BrowserWindow.fromWebContents(event.sender);
     if (!win || win.isDestroyed()) return;
     if (win === avatarWindow && avatarDock && avatarDock.isDocked()) return;
+    clearHyprDrag();
     const bounds = win.getBounds();
     const cursor = screen.getCursorScreenPoint();
     const mode = payload && payload.mode === "resize" ? "resize" : "move";
-    dragOrigin = { cursor, bounds, mode, win, lastBounds: bounds };
+    dragOrigin = { cursor, bounds, mode, win, lastBounds: bounds, drawerDropActive: false };
+
+    if (win === avatarWindow && isHyprlandSession()) {
+      avatarDragActive = true;
+      try { win.setIgnoreMouseEvents(false); } catch { /* ignore */ }
+      void (async () => {
+        const [live, hCursor, railRect, monitors] = await Promise.all([
+          getHyprlandAvatarClient(process.pid),
+          getHyprlandCursorPos(),
+          getHyprlandLeftRailRect(),
+          getHyprlandMonitors(),
+        ]);
+        if (!dragOrigin || dragOrigin.win !== win || !live || !hCursor) return;
+        const monAreas = (monitors || []).map((m) => {
+          const r = logicalMonitorRect(m);
+          return { x: r.workLeft, y: r.workTop, width: r.workWidth, height: r.workHeight };
+        });
+        hyprDragState = {
+          address: live.address,
+          origin: {
+            cursor: hCursor,
+            bounds: { x: live.x, y: live.y, width: live.width, height: live.height },
+            mode,
+          },
+          areas: monAreas.length ? monAreas : [{ x: 0, y: 0, width: 1920, height: 1200 }],
+          railRect,
+          lastBounds: { x: live.x, y: live.y, width: live.width, height: live.height },
+          lastCursor: hCursor,
+          drawerDropActive: false,
+          nudgedRail: false,
+        };
+        const { applyWindowDrag, isInLeftDrawerDropZone, ZOOM_MIN_W, ZOOM_MIN_H } = require("./window-size.cjs");
+        hyprDragTimer = setInterval(async () => {
+          if (!hyprDragState || hyprDragBusy || !dragOrigin || dragOrigin.win !== win || win.isDestroyed()) return;
+          hyprDragBusy = true;
+          try {
+            const cur = await getHyprlandCursorPos();
+            if (!cur || !hyprDragState) return;
+            hyprDragState.lastCursor = cur;
+            const next = applyWindowDrag(hyprDragState.origin, cur, hyprDragState.areas, { minW: ZOOM_MIN_W, minH: ZOOM_MIN_H });
+            const prev = hyprDragState.lastBounds;
+            if (!prev || next.x !== prev.x || next.y !== prev.y || next.width !== prev.width || next.height !== prev.height) {
+              hyprDragState.lastBounds = next;
+              avatarLiveHyprBounds = { address: hyprDragState.address, ...next };
+              hyprlandLastPosition = { x: next.x, y: next.y };
+              if (mode === "resize") {
+                await setHyprlandWindowBounds(hyprDragState.address, next.x, next.y, next.width, next.height);
+              } else {
+                await moveHyprlandWindow(hyprDragState.address, next.x, next.y);
+              }
+            }
+            if (mode === "move") {
+              const inZone = isInLeftDrawerDropZone(cur, hyprDragState.railRect, hyprDragState.areas[0]);
+              if (inZone !== hyprDragState.drawerDropActive) {
+                hyprDragState.drawerDropActive = inZone;
+                try { win.webContents.send("desk:event", { type: "drawer-drop-hint", active: inZone }); } catch { /* ignore */ }
+                if (inZone && !hyprDragState.nudgedRail) {
+                  hyprDragState.nudgedRail = true;
+                  notifyLinuxLeftRail("expand");
+                  const refreshedRail = await getHyprlandLeftRailRect();
+                  if (refreshedRail && hyprDragState) hyprDragState.railRect = refreshedRail;
+                }
+              }
+            }
+          } finally {
+            hyprDragBusy = false;
+          }
+        }, 16);
+        if (hyprDragTimer.unref) hyprDragTimer.unref();
+      })();
+    }
   });
   ipcMain.on("desk:drag-move", () => {
     if (!dragOrigin || dragOrigin.win.isDestroyed()) return;
-    const { applyWindowDrag } = require("./window-size.cjs");
+    if (dragOrigin.win === avatarWindow && isHyprlandSession()) return;
+    const { applyWindowDrag, isInLeftDrawerDropZone } = require("./window-size.cjs");
     const cursor = screen.getCursorScreenPoint();
     const areas = dragOrigin.mode === "resize"
       ? [screen.getDisplayMatching(dragOrigin.bounds).workArea]
@@ -1796,24 +2295,61 @@ function createWindow() {
     const next = applyWindowDrag(dragOrigin, cursor, areas);
     dragOrigin.lastBounds = next;
     dragOrigin.win.setBounds(next, false);
+    if (dragOrigin.win === avatarWindow && dragOrigin.mode === "move") {
+      const inZone = isInLeftDrawerDropZone(cursor, null, areas[0]);
+      if (inZone !== dragOrigin.drawerDropActive) {
+        dragOrigin.drawerDropActive = inZone;
+        try { dragOrigin.win.webContents.send("desk:event", { type: "drawer-drop-hint", active: inZone }); } catch { /* ignore */ }
+      }
+    }
   });
   ipcMain.on("desk:drag-end", () => {
-    if (
-      dragOrigin &&
-      dragOrigin.mode === "resize" &&
-      dragOrigin.win === avatarWindow &&
-      !dragOrigin.win.isDestroyed() &&
-      dragOrigin.lastBounds
-    ) {
-      saveSize(dragOrigin.lastBounds.width, dragOrigin.lastBounds.height);
-    }
+    const endedDrag = dragOrigin;
+    const endedHypr = hyprDragState;
+    clearHyprDrag();
     dragOrigin = null;
+    if (endedDrag && endedDrag.win === avatarWindow && !endedDrag.win.isDestroyed()) {
+      try { endedDrag.win.webContents.send("desk:event", { type: "drawer-drop-hint", active: false }); } catch { /* ignore */ }
+    }
+    const finalBounds = (endedHypr && endedHypr.lastBounds) || (endedDrag && endedDrag.lastBounds);
+    if (endedDrag && endedDrag.win === avatarWindow && !endedDrag.win.isDestroyed() && finalBounds) {
+      if (endedDrag.mode === "resize") {
+        saveSize(finalBounds.width, finalBounds.height);
+      }
+      if (endedHypr) {
+        hyprlandLastPosition = { x: finalBounds.x, y: finalBounds.y };
+        avatarLiveHyprBounds = { address: endedHypr.address, ...finalBounds };
+      }
+      const shouldAttach = Boolean(
+        endedDrag.mode === "move" && ((endedHypr && endedHypr.drawerDropActive) || endedDrag.drawerDropActive),
+      );
+      if (shouldAttach) {
+        void attachAvatarToDrawer();
+      } else {
+        triggerDisplayFollow();
+      }
+    }
+  });
+
+  ipcMain.removeAllListeners("desk:avatar-zoom");
+  ipcMain.on("desk:avatar-zoom", (event, payload) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win || win !== avatarWindow || win.isDestroyed()) return;
+    void applyAvatarZoomLive(payload && typeof payload === "object" ? payload : {});
+  });
+  ipcMain.removeAllListeners("desk:avatar-boxes");
+  ipcMain.on("desk:avatar-boxes", (event, boxes) => {
+    if (!avatarWindow || avatarWindow.isDestroyed() || event.sender !== avatarWindow.webContents) return;
+    if (Array.isArray(boxes)) avatarBodyBoxes = boxes;
   });
 
   // Click-through (src/hooks/clickThrough.ts, customer report 2026-10-20): the transparent avatar
   // window caught every click in its 600x950 rect, painted or not. The renderer says
   // whether something is drawn under the cursor; forward:true keeps mouse moves flowing
   // while ignored so it can say "interactive" again. Sender-scoped like the drag above.
+  // NOTE (Linux X11): Electron ignores { forward: true } on Linux X11, so calling
+  // setIgnoreMouseEvents(true) permanently deafens the avatar window. On Linux the
+  // Hyprland cursorpos watcher above owns avatarWindow click-through instead.
   ipcMain.removeAllListeners("desk:avatar-pick");
   ipcMain.on("desk:avatar-pick", (_event, pick) => {
     avatarPickState = { hover: (pick && pick.hover) || null, selected: (pick && pick.selected) || null, at: Date.now() };
@@ -1822,6 +2358,10 @@ function createWindow() {
   ipcMain.on("desk:set-interactive", (event, interactive) => {
     const win = BrowserWindow.fromWebContents(event.sender);
     if (!win || win.isDestroyed()) return;
+    if (process.platform === "linux" && win === avatarWindow) {
+      startLinuxAvatarInteractiveWatcher();
+      return;
+    }
     if (process.env.AITHER_DESK_CLICK_THROUGH === "0") return win.setIgnoreMouseEvents(false);
     // Interact mode (toolkit.cjs): the desk holds the mouse until Esc / Ctrl+Alt+Y.
     if (require("./toolkit.cjs").interactMode()) return win.setIgnoreMouseEvents(false);
@@ -1865,7 +2405,7 @@ function createWindow() {
   // loadURL throws "Error processing argument at index 0, conversion failure"
   // (a rename collision, caught 2026-08-25), which aborts the whenReady chain:
   // blank avatar, never shown, deck never created.
-  void avatarWindow.loadURL(rendererUrl());
+  void avatarWindow.loadURL(avatarRendererUrl());
   return avatarWindow;
 }
 
@@ -5610,6 +6150,7 @@ function commandContext() {
     // Visual neurons (neurons-model.cjs): does the registry row read checked?
     neurons: (() => { try { return orbWindow.neuronsOn(); } catch { return false; } })(),
     avatarDocked: Boolean(avatarDock && avatarDock.isDocked()),
+    avatarDrawerDocked: isAvatarDrawerDocked(),
     kvLend: Boolean(kvLendRuntime && kvLendRuntime.lend.settings().enabled),
     copilotKey: intentBarMemory.copilotKey(),
     deadAccels: [...deadAccels],
@@ -6303,6 +6844,8 @@ function runCommand(id, arg, { surface = "menu", slotId = null } = {}) {
     case "app.aither-beadspace":
     case "app.aether-beadspace":
     case "app.aitherone":
+    case "app.nexus":
+    case "app.relay":
     case "app.mediaforge":
     case "app.iris":
     case "app.eusyra":
@@ -6326,9 +6869,16 @@ function runCommand(id, arg, { surface = "menu", slotId = null } = {}) {
     case "shell.user-hub":
     case "terminal.pwsh":
       return void (encasingShell && typeof encasingShell.dispatchAction === "function" && encasingShell.dispatchAction(id, arg));
+    case "app.secrets":
+    case "app.lockbox":
+      return void createSecretsWindow();
     case "device.connect": return void (deviceConnect && deviceConnect.open());
     case "device.nearby": return void (nearbyDevices && nearbyDevices.open());
-    case "local.install": return void (localStack && localStack.open());
+    case "local.install":
+      if (resolveLocalInstallTarget(process.platform) === "setup.open") {
+        return void runCommand("setup.open", arg, { surface, slotId });
+      }
+      return void (localStack && localStack.open());
     case "kvlend.toggle": {
       if (!kvLendRuntime) return;
       const on = !kvLendRuntime.lend.settings().enabled;
@@ -6373,6 +6923,38 @@ function runCommand(id, arg, { surface = "menu", slotId = null } = {}) {
         : { ok: false, error: `1 option "${text}" is not on ${spec.id} — nothing was answered` };
     }
     case "avatar.toggle": return void toggleOverlay();
+    case "avatar.drawer.attach": return attachAvatarToDrawer();
+    case "avatar.drawer.detach": {
+      let parsed = arg && typeof arg === "object" ? arg : null;
+      if (!parsed && typeof arg === "string" && arg.trim().startsWith("{")) {
+        try { parsed = JSON.parse(arg); } catch { parsed = null; }
+      }
+      return detachAvatarFromDrawer(parsed);
+    }
+    case "avatar.drawer.toggle": {
+      let parsed = arg && typeof arg === "object" ? arg : null;
+      if (!parsed && typeof arg === "string" && arg.trim().startsWith("{")) {
+        try { parsed = JSON.parse(arg); } catch { parsed = null; }
+      }
+      return toggleAvatarDrawer(parsed);
+    }
+    case "avatar.zoom": {
+      let parsed = arg && typeof arg === "object" ? arg : {};
+      if (typeof arg === "string" && arg.trim()) {
+        const s = arg.trim();
+        if (s === "reset") parsed = { reset: true };
+        else if (s.startsWith("{")) { try { parsed = JSON.parse(s); } catch { parsed = {}; } }
+        else if (Number.isFinite(Number(s)) && Number(s) > 0) parsed = { factor: Number(s) };
+      }
+      return applyAvatarZoomLive(parsed);
+    }
+    case "avatar.bounds.sync": {
+      let parsed = arg && typeof arg === "object" ? arg : null;
+      if (!parsed && typeof arg === "string" && arg.trim().startsWith("{")) {
+        try { parsed = JSON.parse(arg); } catch { parsed = null; }
+      }
+      return syncAvatarBoundsFromCompositor(parsed);
+    }
     case "companion.fairy": return void setCompanionMode("fairy");
     case "companion.avatar": return void setCompanionMode("avatar");
     case "display.mode.avatar": return void applyDisplayMode("avatar");
@@ -6550,7 +7132,15 @@ function runCommand(id, arg, { surface = "menu", slotId = null } = {}) {
     case "avatar.from-fairy": return void orbWindow.expandToAvatar();
     case "aither.body.female": return void setAitherBody("female");
     case "aither.body.male": return void setAitherBody("male");
-    case "setup.open": return void setupWindow().createSetupWindow({ openAwsh: () => openConsole() });
+    case "setup.open": {
+      if (resolveSetupTarget({ platform: process.platform }) === "local-stack") {
+        const enrolled = Boolean(kvLendRuntime && kvLendRuntime.identity && kvLendRuntime.identity.enrolled());
+        if (!enrolled && deviceConnect) deviceConnect.open();
+        if (localStack) localStack.open();
+        return;
+      }
+      return void setupWindow().createSetupWindow({ openAwsh: () => openConsole() });
+    }
     case "about": return void showAboutDesk();
     case "aeon.state": return runAeonStateCommand({ surface });
     case "awconnect.setup": return runAwconnectSetupCommand({ surface });
@@ -8867,6 +9457,8 @@ function phoneLinkActions() {
       });
       return { ok: true, count: synced.apps.length };
     },
+    // Core 6 desktop suite bridge (AitherOne, Strata, Nexus, Lockbox metadata-only, Relay, ArtCraft)
+    ...require("./phone-suite-handlers.cjs").createSuiteHandlers(),
   };
 }
 
@@ -8903,25 +9495,28 @@ function startPhoneLink() {
         }
       }
     } catch { /* ignore */ }
-    // Mirror Phone Fairy cards to live sibling AitherMesh harness nodes (user-configured via AITHER_MESH_PEERS or ~/.aither/mesh.json)
-    const peerHosts = [];
-    for (const raw of String(process.env.AITHER_MESH_PEERS || "").split(",")) {
-      const h = raw.trim();
-      if (h && !peerHosts.includes(h)) peerHosts.push(h);
+    // Mirror Phone Fairy cards to live sibling AitherMesh harness nodes configured via env or ~/.aither/mesh.json (excluding self)
+    const knownMeshPeers = [];
+    const envPeers = String(process.env.AITHER_MESH_PEERS || "").trim();
+    if (/^(off|none|0|false)$/i.test(envPeers)) {
+      return [];
     }
-    try {
-      const mpath = path.join(require("node:os").homedir(), ".aither", "mesh.json");
-      if (fs.existsSync(mpath)) {
-        const doc = JSON.parse(fs.readFileSync(mpath, "utf8"));
-        for (const p of (doc && Array.isArray(doc.peers) ? doc.peers : [])) {
-          const h = String((p && (p.host || p.ip)) || "").trim();
-          if (h && !peerHosts.includes(h)) peerHosts.push(h);
-        }
-      }
-    } catch { /* ignore */ }
-    return peerHosts
-      .filter((ip) => !selfIps.has(ip))
-      .map((ip) => (ip.includes("://") ? ip : `http://${ip}:8362`));
+    if (envPeers) {
+      for (const p of envPeers.split(",").map((s) => s.trim()).filter(Boolean)) knownMeshPeers.push(p);
+    } else {
+      try {
+        const meshCfg = JSON.parse(fs.readFileSync(path.join(require("node:os").homedir(), ".aither", "mesh.json"), "utf8"));
+        const cfgPeers = [
+          ...(Array.isArray(meshCfg?.primary_peers) ? meshCfg.primary_peers : []),
+          ...(Array.isArray(meshCfg?.peers) ? meshCfg.peers.map((p) => (typeof p === "string" ? p : (p?.url || p?.host || p?.ip || ""))) : []),
+          ...(Array.isArray(meshCfg?.nodes) ? meshCfg.nodes.map((n) => (typeof n === "string" ? n : (n?.url || n?.host || n?.ip || ""))) : []),
+        ].filter(Boolean);
+        for (const p of cfgPeers) knownMeshPeers.push(String(p).trim());
+      } catch { /* no mesh.json configured */ }
+    }
+    return [...new Set(knownMeshPeers)]
+      .filter((host) => host && !selfIps.has(host))
+      .map((host) => (/^https?:\/\//i.test(host) ? host : `http://${host}:8362`));
   };
 
   phoneNotifications = createPhoneNotifications({
@@ -10429,6 +11024,8 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
         // Aither (female) / Aither (male) on the fairy's menu (aither-body.cjs).
         aitherBodies: () => aitherBody.rows(aitherBodyFacts()),
         pickAitherBody: (id) => setAitherBody(id),
+        avatarDrawerDocked: () => isAvatarDrawerDocked(),
+        avatarDrawerToggle: () => toggleAvatarDrawer(),
         focusSession: async (id) => {
           const r = await deckSessionAct({ id, action: "focus" });
           if (r && !r.ok && /ended/i.test(String(r.note || ""))) return deckSessionAct({ id, action: "resume" });
@@ -10536,8 +11133,16 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
     // the screen. The renderer is told the resolved mode at once; a body mode then
     // raises the window, and applyDisplayMode reports back what the screen really got.
     {
+      ensureAvatarDrawerDefault();
       const boot = displaySettingsNow();
-      if (boot.mode === "fairy") orbWindow.setDisplayModeState(boot);
+      if (isAvatarDrawerDocked()) {
+        orbWindow.setDisplayModeState(boot);
+        try { getSwarmHost().showSwarm(false); } catch { /* optional */ }
+        try {
+      if (typeof orbWindow.hideAllForDrawer === "function") orbWindow.hideAllForDrawer();
+      else orbWindow.standDownForAvatar();
+    } catch { /* optional */ }
+      } else if (boot.mode === "fairy") orbWindow.setDisplayModeState(boot);
       else {
         // applyDisplayMode reports what the screen really got and sets the renderer's
         // state itself; a failure leaves the fairy up rather than a blank desk.
@@ -11025,6 +11630,7 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
           awavatar: {
             ok: true,
             docked: Boolean(avatarDock && avatarDock.isDocked()),
+            drawerDocked: isAvatarDrawerDocked(),
             wantsDock: Boolean(avatarDock && avatarDock.wantsDock()),
             hiddenByOs: browserWindow.isAvatarHiddenByOs(),
           },
@@ -11259,47 +11865,40 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
         return { ok: true, opened: true, url: verdict.url };
       },
       terminalHandler: (opts) => require("./terminal-window.cjs").openTerminalWindow(opts || {}),
-      cmdHandler: (req) => {
-        const act = String((req && (req.action || req.cmd)) || "").trim().toLowerCase();
-        const cwd = String((req && req.cwd) || "").trim();
-        const rawUrl = String((req && req.url) || "").trim();
-        if (act === "terminal" || act === "shell") {
-          return require("./terminal-window.cjs").openTerminalWindow({ harness: "terminal", cwd });
-        }
-        if (act === "awsh") {
-          return require("./terminal-window.cjs").openTerminalWindow({ harness: "awsh", cwd });
-        }
-        if (act === "browser") {
-          browserWindow.createBrowserWindow({ askAgent: browserAskAgent });
-          return { ok: true, action: "browser" };
-        }
-        if (act === "open-url" && rawUrl) {
-          const verdict = browserPolicy.sanitizeUrl(rawUrl);
-          if (!verdict.ok) return { ok: false, error: verdict.reason };
-          browserWindow.createBrowserWindow({ askAgent: browserAskAgent, url: verdict.url });
-          return { ok: true, action: "open-url", url: verdict.url };
-        }
-        if (act === "files") {
-          const os = require("node:os");
-          if (process.platform === "linux") {
-            const { spawn } = require("node:child_process");
-            const strata = path.join(os.homedir(), ".local", "bin", "awnix-strata-files");
-            try {
-              const child = spawn(fs.existsSync(strata) ? strata : "xdg-open", fs.existsSync(strata) ? [] : [cwd || os.homedir()], { detached: true, stdio: "ignore" });
-              child.unref();
-              return { ok: true, action: "files" };
-            } catch (err) {
-              return { ok: false, error: String((err && err.message) || err) };
-            }
+      cmdHandler: (() => {
+        const handleFilesCmd = require("./cmd-files-guard.cjs").createFilesCmdHandler({
+          openPathFn: (target) => { void shell.openPath(target); },
+          logger: (msg, rec) => { console.warn("[desk]", msg, JSON.stringify(rec)); },
+        });
+        return (req, meta) => {
+          const act = String((req && (req.action || req.cmd)) || "").trim().toLowerCase();
+          const cwd = String((req && req.cwd) || "").trim();
+          const rawUrl = String((req && req.url) || "").trim();
+          if (act === "terminal" || act === "shell") {
+            return require("./terminal-window.cjs").openTerminalWindow({ harness: "terminal", cwd });
           }
-          void shell.openPath(cwd || os.homedir());
-          return { ok: true, action: "files" };
-        }
-        if (act === "settings" || act === "console" || act === "user-hub") {
-          return { ok: openConsole(act === "settings" ? "settings" : "inbox") !== false, action: act };
-        }
-        return { ok: false, error: `unsupported action: ${act || "(empty)"}` };
-      },
+          if (act === "awsh") {
+            return require("./terminal-window.cjs").openTerminalWindow({ harness: "awsh", cwd });
+          }
+          if (act === "browser") {
+            browserWindow.createBrowserWindow({ askAgent: browserAskAgent });
+            return { ok: true, action: "browser" };
+          }
+          if (act === "open-url" && rawUrl) {
+            const verdict = browserPolicy.sanitizeUrl(rawUrl);
+            if (!verdict.ok) return { ok: false, error: verdict.reason };
+            browserWindow.createBrowserWindow({ askAgent: browserAskAgent, url: verdict.url });
+            return { ok: true, action: "open-url", url: verdict.url };
+          }
+          if (act === "files") {
+            return handleFilesCmd(req, meta);
+          }
+          if (act === "settings" || act === "console" || act === "user-hub") {
+            return { ok: openConsole(act === "settings" ? "settings" : "inbox") !== false, action: act };
+          }
+          return { ok: false, error: `unsupported action: ${act || "(empty)"}` };
+        };
+      })(),
       // card: the credential card a remote "Open secure prompt" tap named (phone, /decide,
       // awconnect via the harness daemon). Without it the Inbox opened on whatever card it
       // showed last and the masked field the owner asked for was not in front (2026-11-01).
@@ -11314,6 +11913,7 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
         present: { mode: presentState.present, gpu: presentState.gpu },
         // The RENDERER's frame rate (S1): what the stage actually drew, not what main saw.
         render: { fps: renderStats.fps, p95GapMs: renderStats.p95GapMs, at: renderStats.at || null },
+        drawerDocked: isAvatarDrawerDocked(),
         // Global shortcut health: loud visibility if Windows/another app refused any core hotkey.
         shortcuts: { refused: [...deadAccels], fallbacks: { ...liveAccels } },
       }),
@@ -11348,10 +11948,21 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
       },
       // POST /roster/capture (bearer): full-body frames for the rater. GET: progress.
       rosterCaptureHandler: (req) => (req.method === "GET" ? captureRosterStatus() : captureRoster(req)),
-      avatarBoundsProvider: () =>
-        avatarWindow && !avatarWindow.isDestroyed() && avatarWindow.isVisible()
-          ? avatarWindow.getBounds()
-          : null,
+      avatarBoundsProvider: () => {
+        if (!avatarWindow || avatarWindow.isDestroyed() || !avatarWindow.isVisible()) return null;
+        if (isHyprlandSession() && avatarLiveHyprBounds) {
+          return {
+            x: avatarLiveHyprBounds.x,
+            y: avatarLiveHyprBounds.y,
+            width: avatarLiveHyprBounds.width,
+            height: avatarLiveHyprBounds.height,
+          };
+        }
+        return avatarWindow.getBounds();
+      },
+      panelModeProvider: () => {
+        try { return browserWindow.getPanelMode(); } catch { return "desk"; }
+      },
       // POST /desktop/overlay from another program (the browser extension, the harness
       // daemon): a REQUEST trigger -- Do not disturb refuses it (overlay-policy.cjs).
       desktopHandler: (mode) => {
@@ -11534,10 +12145,9 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
       void encasingShell.restoreSavedState();
     }
     if (process.argv.includes("--inference")) runCommand("inference.open");
-    if (process.argv.includes("--setup")) runCommand("setup.open");
-    // Not set up yet? Open "Set up Aither" by itself -- only when awnix is already
-    // RUNNING (a status read never boots it) and reports configured:false.
-    else if (!deskPostureState.customer) setTimeout(() => {
+    // `--setup` is dispatched after deviceConnect and localStack are initialized below
+    // so macOS and non-awnix Linux route cleanly to local-stack instead of seeing null.
+    if (!process.argv.includes("--setup") && !deskPostureState.customer) setTimeout(() => {
       setupWindow().maybeAutoOpen({ openAwsh: () => openConsole() })
         .catch((error) => console.warn("[desk] setup auto-open check failed:", error?.message || error));
     }, 15_000);
@@ -11882,6 +12492,7 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
       if (!deskPostureState.customer && !process.argv.some((a) => a.startsWith("desk://enroll"))) deviceConnect.maybeOpenFirstRun();
       nearbyDevices = createNearbyDevices({ BrowserWindow, ipcMain, shell });
       localStack = createLocalStackWindow({ BrowserWindow, ipcMain, shell, dataDir: app.getPath("userData"),
+        openSetup: () => runCommand("setup.open"),
         log: (line) => console.log(`[desk] ${line}`) });
       // Connected before this version existed (the Steam Deck on 0.1.9): the first launch
       // after the update is the "first launch after Connect".
@@ -11889,6 +12500,12 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
     } catch (e) {
       console.warn(`[desk] lend memory unavailable: ${e && e.message}`);
     }
+    if (!localStack) {
+      localStack = createLocalStackWindow({ BrowserWindow, ipcMain, shell, dataDir: app.getPath("userData"),
+        openSetup: () => runCommand("setup.open"),
+        log: (line) => console.log(`[desk] ${line}`) });
+    }
+    if (process.argv.includes("--setup")) runCommand("setup.open");
     handleProtocolArgv(process.argv);
     try {
       startPhoneLink();
@@ -11980,7 +12597,7 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
       // owner's typing ("stealing context"). The window is alwaysOnTop, so it
       // is seen either way; the owner's own gestures (tray "Show avatar", a
       // second launch, macOS activate) still pass { focus: true } below.
-      showOverlay();
+      if (!isAvatarDrawerDocked()) showOverlay();
     }
     if (deckIsRequested) createDeckWindow();
     if (consoleIsRequested) openConsole();

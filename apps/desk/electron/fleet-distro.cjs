@@ -7,13 +7,15 @@
  * AitherOS/dev/tests/test_fleet_distro_resolvers.py runs both on the same fixtures:
  *   1. env AITHER_FLEET_DISTRO, then AITHER_WSL_DISTRO, FLEET_DISTRO, AWDESK_FLEET_DISTRO
  *   2. nodes.<debian-fleet>.fleet_distro in AitherOS/config/nodes.yaml
- *      (path override: env AITHER_NODES_YAML; or relative to this file / AITHEROS_ROOT)
+ *      (path override: env AITHER_NODES_YAML; the repo is found relative to this
+ *      file, then AITHEROS_ROOT, then ~/.aither/nodes.yaml for a packaged desk)
  *   3. "awnix"
  *
  * CLI (used by the parity test):  node fleet-distro.cjs [--json]
  */
 
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 
 const DEFAULT_FLEET_DISTRO = "awnix";
@@ -25,6 +27,7 @@ function defaultNodesYaml() {
   const candidates = [
     path.resolve(__dirname, "..", "..", "..", "AitherOS", "config", "nodes.yaml"),
     process.env.AITHEROS_ROOT ? path.join(process.env.AITHEROS_ROOT, "AitherOS", "config", "nodes.yaml") : null,
+    path.join(os.homedir(), ".aither", "nodes.yaml"),
   ].filter(Boolean);
   return candidates.find((p) => { try { return fs.statSync(p).isFile(); } catch { return false; } }) || candidates[0];
 }

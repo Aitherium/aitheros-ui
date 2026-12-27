@@ -86,6 +86,8 @@ def test_aither_desktop_syncs_browser_rails_on_zen_command_toggle(tmp_path, monk
     monkeypatch.setattr(ad, "_close_web_overlay_windows", lambda *a, **kw: None)
     monkeypatch.setattr(ad, "_close_embed_taskbar_windows", lambda *a, **kw: None)
     monkeypatch.setattr(ad, "_ensure_spawn", lambda *a, **kw: None)
+    monkeypatch.setattr(ad, "_api", lambda *a, **kw: {"ok": True})
+    monkeypatch.setattr(ad.subprocess, "run", lambda *a, **kw: None)
     monkeypatch.setattr(ad, "shutil", type("S", (), {"which": staticmethod(lambda _: None)})())
     cfg_path = tmp_path / ".config" / "awnix" / "desktop.json"
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
@@ -93,3 +95,25 @@ def test_aither_desktop_syncs_browser_rails_on_zen_command_toggle(tmp_path, monk
     ad.apply_layout_command("command", cfg_path=cfg_path, home=tmp_path, live=True, sync_daemon=True)
     ad.apply_layout_command("zen", cfg_path=cfg_path, home=tmp_path, live=True, sync_daemon=True)
     assert seen == ["command", "zen"]
+
+
+def test_apply_layout_command_isolated_home_never_hits_live_daemon_api(tmp_path, monkeypatch):
+    """Regression lock: isolated tmp_path tests must NEVER fire unmocked HTTP POST /config to live :47936."""
+    ad = _load_script("aither-desktop")
+    urlopen_calls = []
+    monkeypatch.setattr(ad.urllib.request, "urlopen", lambda *a, **kw: (urlopen_calls.append(a) or None))
+    monkeypatch.setattr(ad, "_sync_awdesk_browser_rails", lambda *a, **kw: False)
+    monkeypatch.setattr(ad, "_sync_waybar_config_with_change", lambda *a, **kw: (None, False))
+    monkeypatch.setattr(ad, "_write_waybar_css_if_changed", lambda *a, **kw: False)
+    monkeypatch.setattr(ad, "apply_monitor_reserved", lambda *a, **kw: None)
+    monkeypatch.setattr(ad, "_kill_matching_procs", lambda *a, **kw: None)
+    monkeypatch.setattr(ad, "_close_web_overlay_windows", lambda *a, **kw: None)
+    monkeypatch.setattr(ad, "_close_embed_taskbar_windows", lambda *a, **kw: None)
+    monkeypatch.setattr(ad, "_ensure_spawn", lambda *a, **kw: None)
+    monkeypatch.setattr(ad, "shutil", type("S", (), {"which": staticmethod(lambda _: None)})())
+    cfg_path = tmp_path / ".config" / "awnix" / "desktop.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(json.dumps({"layout_mode": "zen", "ui_shell": "aitheros", "modules": {}}))
+
+    ad.apply_layout_command("command", cfg_path=cfg_path, home=tmp_path, live=True, sync_daemon=True)
+    assert not urlopen_calls, f"Isolated tmp_path call leaked HTTP request to live aither-desktop daemon: {urlopen_calls}"

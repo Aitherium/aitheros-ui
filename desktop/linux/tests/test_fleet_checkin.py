@@ -109,7 +109,8 @@ def test_pull_converge_idempotent_and_selective_reload(tmp_path: Path, monkeypat
     )
     assert rc1 == 0
     assert rec1["status"] == "converged"
-    assert len(rec1["changed_files"]) == 10
+    assert len(rec1["changed_files"]) == 11
+    assert "mimeapps.list" in rec1["changed_files"]
     assert rec1["openaw_pack"]["version"] == "0.3.1"
     assert "daemon-reload" in rec1["reloaded_units"]
     assert "aither-one.service" in rec1["reloaded_units"]
@@ -1396,6 +1397,413 @@ def test_ensure_disk_headroom_prunes_above_warn_and_respects_dry_run(monkeypatch
     assert res_pruned["after_pct"] == 80.0
     assert res_pruned["pruned"] is True
     assert calls == [["podman", "image", "prune", "-af", "--filter", "until=24h"]]
+
+
+def test_sync_moonlight_xwayland_override_idempotent_and_preserves_custom_keys(tmp_path):
+    mod = _load_checkin_module()
+
+    # Not installed -> skipped cleanly
+    skip_res = mod.sync_moonlight_xwayland_override(tmp_path)
+    assert skip_res["status"] == "skipped_not_installed"
+    assert skip_res["changed"] is False
+
+    # Simulate user Flatpak Moonlight installed
+    (tmp_path / ".local" / "share" / "flatpak" / "app" / "com.moonlight_stream.Moonlight").mkdir(parents=True)
+    ovr = tmp_path / ".local" / "share" / "flatpak" / "overrides" / "com.moonlight_stream.Moonlight"
+
+    # Dry run does not write file
+    dry_res = mod.sync_moonlight_xwayland_override(tmp_path, dry_run=True)
+    assert dry_res["status"] == "would_update"
+    assert dry_res["changed"] is True
+    assert not ovr.exists()
+
+    # Pre-seed an existing override with custom device/socket/env keys to verify preservation
+    ovr.parent.mkdir(parents=True, exist_ok=True)
+    ovr.write_text(
+        "[Context]\n"
+        "devices=all;\n"
+        "sockets=wayland;pulseaudio;\n\n"
+        "[Environment]\n"
+        "CUSTOM_FLAG=1\n",
+        encoding="utf-8",
+    )
+
+    upd_res = mod.sync_moonlight_xwayland_override(tmp_path)
+    assert upd_res["status"] == "updated"
+    assert upd_res["changed"] is True
+    text = ovr.read_text(encoding="utf-8")
+    assert "devices=all;" in text
+    assert "sockets=pulseaudio;!wayland;x11;" in text
+    assert "CUSTOM_FLAG=1" in text
+    assert "SDL_VIDEODRIVER=x11" in text
+    assert "QT_QPA_PLATFORM=xcb" in text
+
+    # Second run is a clean idempotent no-op
+    noop_res = mod.sync_moonlight_xwayland_override(tmp_path)
+    assert noop_res["status"] == "up_to_date"
+    assert noop_res["changed"] is False
+
+
+def test_approval_required_timer_preserves_converged_git_rev(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    mod = _load_checkin_module("fc_preserve_rev")
+    bare, author = _init_mock_ui_repo(tmp_path)
+    _git(author, "checkout", "-b", "develop")
+    _git(author, "push", "origin", "develop")
+    mono = _seed_mock_monorepo(tmp_path / "mono")
+    monkeypatch.setenv("AITHER_UI_REPO", str(bare))
+    monkeypatch.delenv("AITHER_UI_BRANCH", raising=False)
+    monkeypatch.delenv("AITHER_FLEET_RING", raising=False)
+    monkeypatch.delenv("AITHER_FLEET_CHECKIN_ENABLED", raising=False)
+    monkeypatch.delenv("AITHER_FLEET_APPROVE", raising=False)
+    monkeypatch.setattr(mod.socket, "gethostname", lambda: "awnix-garg")
+
+    garg_home = tmp_path / "garg_home"
+    (garg_home / ".aither").mkdir(parents=True)
+    (garg_home / ".aither" / "desk-tenant.json").write_text(
+        json.dumps({"tenant_id": "tnt_garg", "host": "garg.aitherium.com", "ring": "dev"}),
+        encoding="utf-8",
+    )
+
+    def _fake_cmd(argv, timeout=45, env=None):
+        if argv and argv[0] in ("systemctl", "hyprctl"):
+            return (0, "", "")
+        return mod._default_run_cmd(argv, timeout=timeout, env=env)
+
+    # 1. Converge with approve=True
+    rc_ok, rec_ok = mod.run_checkin(
+        trigger="manual",
+        approve=True,
+        monorepo_dir=mono,
+        home=garg_home,
+        run_cmd=_fake_cmd,
+        heartbeat_fn=lambda u, r, t: (True, "http_200"),
+    )
+    assert rc_ok == 0
+    assert rec_ok["status"] == "converged"
+    expected_rev = rec_ok["git_rev"]
+    assert expected_rev and len(expected_rev) >= 7
+    assert rec_ok["last_converged_git_rev"] == expected_rev
+
+    # 2. Unapproved timer tick must preserve git_rev & last_converged_git_rev in return & on disk
+    rc_timer, rec_timer = mod.run_checkin(
+        trigger="timer",
+        approve=False,
+        monorepo_dir=mono,
+        home=garg_home,
+        run_cmd=_fake_cmd,
+        heartbeat_fn=lambda u, r, t: (True, "http_200"),
+    )
+    assert rc_timer == 0
+    assert rec_timer["status"] == "approval_required"
+    assert rec_timer["approved"] is False
+    assert rec_timer["git_rev"] == expected_rev
+    assert rec_timer["last_converged_git_rev"] == expected_rev
+    disk_rec = json.loads((garg_home / ".aither" / "state" / "fleet-checkin.json").read_text(encoding="utf-8"))
+    assert disk_rec["git_rev"] == expected_rev
+    assert disk_rec["last_converged_git_rev"] == expected_rev
+
+    # 3. Even if a prior legacy timer tick clobbered git_rev="", read-only repo_cache_dir fallback recovers it
+    disk_rec["git_rev"] = ""
+    disk_rec["last_converged_git_rev"] = ""
+    (garg_home / ".aither" / "state" / "fleet-checkin.json").write_text(json.dumps(disk_rec), encoding="utf-8")
+    rc_recov, rec_recov = mod.run_checkin(
+        trigger="timer",
+        approve=False,
+        monorepo_dir=mono,
+        home=garg_home,
+        run_cmd=_fake_cmd,
+        heartbeat_fn=lambda u, r, t: (True, "http_200"),
+    )
+    assert rc_recov == 0
+    assert rec_recov["git_rev"] == expected_rev
+    assert rec_recov["last_converged_git_rev"] == expected_rev
+
+
+def test_voice_remote_bootc_dropin_conditional_deploy_and_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    mod = _load_checkin_module("fc_voice_remote_dropin")
+    monkeypatch.delenv("AITHER_FLEET_CHECKIN_ENABLED", raising=False)
+    monkeypatch.setattr(mod.shutil, "which", lambda cmd: "/usr/bin/systemctl" if cmd == "systemctl" else None)
+
+    src_dropin = LINUX_DIR / "systemd-dropins" / "awnix-voice-remote.service.d" / "05-local-bin.conf"
+    assert src_dropin.is_file()
+    raw = src_dropin.read_bytes()
+    assert b"\r" not in raw
+    txt = raw.decode("utf-8")
+    assert "/home/wzns" not in txt
+    assert "ExecStart=%h/.local/bin/awnix-voice-remote" in txt or "%h/.local/bin/awnix-voice-remote" in txt
+    assert "05-local-bin.conf" in dict(mod.ACTIVE_UNIT_RESTART_TRIGGERS)["awnix-voice-remote.service"]
+
+    # Case A: bootc /usr/lib/systemd/user/awnix-voice-remote.service absent -> 05-local-bin.conf NOT deployed
+    empty_global = tmp_path / "empty_global"
+    empty_global.mkdir()
+    monkeypatch.setattr(mod, "GLOBAL_SYSTEMD_USER_DIR", empty_global)
+    plan_no_global = mod._collect_artifact_plan(LINUX_DIR, tmp_path / "h_no_global")
+    assert not any("05-local-bin.conf" in item[4] for item in plan_no_global)
+
+    # Case B: bootc global unit exists AND custom ~/.config/systemd/user/awnix-voice-remote.service exists (dgx-spark) -> NOT deployed
+    bootc_global = tmp_path / "bootc_global"
+    bootc_global.mkdir()
+    (bootc_global / "awnix-voice-remote.service").write_text("[Service]\nExecStart=/usr/bin/awnix-voice-remote\n", encoding="utf-8")
+    monkeypatch.setattr(mod, "GLOBAL_SYSTEMD_USER_DIR", bootc_global)
+    spark_home = tmp_path / "spark_home"
+    (spark_home / ".config" / "systemd" / "user").mkdir(parents=True)
+    (spark_home / ".config" / "systemd" / "user" / "awnix-voice-remote.service").write_text("[Service]\nExecStart=/custom/voice\n", encoding="utf-8")
+    plan_spark = mod._collect_artifact_plan(LINUX_DIR, spark_home)
+    assert not any("05-local-bin.conf" in item[4] for item in plan_spark)
+
+    # Case C: bootc global unit exists AND no custom user unit exists (garg-jason) -> deployed + restarts active service
+    jason_home = tmp_path / "jason_home"
+    # Pre-seed identical awnix-voice-remote binary so ONLY 05-local-bin.conf triggers the restart
+    bin_dst = jason_home / ".local" / "bin" / "awnix-voice-remote"
+    bin_dst.parent.mkdir(parents=True)
+    bin_dst.write_bytes((LINUX_DIR / "awnix-voice-remote").read_bytes())
+    bin_dst.chmod(0o755)
+
+    systemctl_calls = []
+
+    def fake_run_cmd(argv, timeout=45, env=None):
+        if argv and argv[0] == "systemctl":
+            systemctl_calls.append(list(argv))
+            if "is-active" in argv and argv[-1] == "awnix-voice-remote.service":
+                return (0, "active", "")
+            if "is-active" in argv:
+                return (3, "inactive", "")
+            return (0, "", "")
+        return mod._default_run_cmd(argv, timeout=timeout, env=env)
+
+    rc, rec = mod.run_checkin(
+        trigger="manual",
+        source_dir=LINUX_DIR.parent.parent,
+        home=jason_home,
+        run_cmd=fake_run_cmd,
+        heartbeat_fn=lambda u, r, t: (True, "http_200"),
+    )
+    assert rc == 0
+    assert (jason_home / ".config" / "systemd" / "user" / "awnix-voice-remote.service.d" / "05-local-bin.conf").is_file()
+    assert "daemon-reload" in rec["reloaded_units"]
+    assert "awnix-voice-remote.service" in rec["reloaded_units"]
+    assert ["systemctl", "--user", "restart", "awnix-voice-remote.service"] in systemctl_calls
+
+    # Case D: uid == 0 restarts active system units when their binaries change
+    monkeypatch.setattr(mod.os, "geteuid", lambda: 0)
+    root_home = tmp_path / "root_home"
+    sys_calls = []
+
+    def fake_root_cmd(argv, timeout=45, env=None):
+        if argv and argv[0] == "systemctl":
+            sys_calls.append(list(argv))
+            if "is-active" in argv and argv[-1] in ("awnix-mission-control.service", "awnix-voice-remote-pc.service") and "--user" not in argv:
+                return (0, "active", "")
+            if "is-active" in argv:
+                return (3, "inactive", "")
+            return (0, "", "")
+        return mod._default_run_cmd(argv, timeout=timeout, env=env)
+
+    rc_root, rec_root = mod.run_checkin(
+        trigger="manual",
+        source_dir=LINUX_DIR.parent.parent,
+        home=root_home,
+        run_cmd=fake_root_cmd,
+        heartbeat_fn=lambda u, r, t: (True, "http_200"),
+    )
+    assert rc_root == 0
+    assert "system:awnix-mission-control.service" in rec_root["reloaded_units"]
+    assert "system:awnix-voice-remote-pc.service" in rec_root["reloaded_units"]
+    assert ["systemctl", "restart", "awnix-mission-control.service"] in sys_calls
+    assert ["systemctl", "restart", "awnix-voice-remote-pc.service"] in sys_calls
+
+
+def test_watch_wake_loop_offline_receipt_does_not_debounce_network_reconnect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Regression test: if wake_clock_jump ends offline/ok=False, network_reconnect <30s later must NOT be debounced."""
+    import io
+    import threading
+    import time
+
+    mod = _load_checkin_module("fc_watch_wake_debounce")
+
+    fake_sock = tmp_path / "dbus_sys_sock"
+    fake_sock.write_text("", encoding="utf-8")
+    monkeypatch.setattr(mod, "DBUS_SYSTEM_BUS_SOCKET", fake_sock)
+    _orig_which = mod.shutil.which
+    monkeypatch.setattr(mod.shutil, "which", lambda cmd: "/usr/bin/dbus-monitor" if cmd == "dbus-monitor" else _orig_which(cmd))
+
+    # Jump wall clock +35s to trigger wake_clock_jump while real monotonic elapsed stays < 30s.
+    orig_time = time.time
+    wall_jumped = [False]
+    monkeypatch.setattr(mod.time, "time", lambda: orig_time() + (35.0 if wall_jumped[0] else 0.0))
+
+    class _FakeProc:
+        def __init__(self, lines: List[str]) -> None:
+            self.stdout = io.StringIO("".join(lines))
+
+        def terminate(self) -> None:
+            return None
+
+    nm_ready = threading.Event()
+    wake_done = threading.Event()
+    reconnect_done = threading.Event()
+    suppressed_probe_seen = threading.Event()
+
+    class _BlockingDbusStream:
+        def __init__(self) -> None:
+            self._idx = 0
+
+        def __iter__(self):
+            return self
+
+        def __next__(self) -> str:
+            if self._idx == 0:
+                if not nm_ready.wait(timeout=5.0):
+                    raise StopIteration
+                self._idx += 1
+                return "signal sender=:1.9 -> dest=(null destination) interface=org.freedesktop.NetworkManager; member=StateChanged\n"
+            if self._idx == 1:
+                self._idx += 1
+                return "   uint32 70\n"
+            if self._idx == 2:
+                # Wait until first network_reconnect succeeds (ok=True), then emit a second within <30s
+                if not reconnect_done.wait(timeout=5.0):
+                    raise StopIteration
+                self._idx += 1
+                return "signal sender=:1.9 -> dest=(null destination) interface=org.freedesktop.NetworkManager; member=StateChanged\n"
+            if self._idx == 3:
+                self._idx += 1
+                suppressed_probe_seen.set()
+                return "   uint32 70\n"
+            raise StopIteration
+
+    class _FakeNmProc:
+        def __init__(self) -> None:
+            self.stdout = _BlockingDbusStream()
+
+        def terminate(self) -> None:
+            nm_ready.set()
+            reconnect_done.set()
+
+    def fake_popen(argv, **_kwargs):
+        rule = argv[2] if len(argv) > 2 else ""
+        if "NetworkManager" in rule:
+            return _FakeNmProc()
+        return _FakeProc([])
+
+    monkeypatch.setattr(mod.subprocess, "Popen", fake_popen)
+
+    triggers: List[str] = []
+    rc_path = mod.receipt_path(tmp_path)
+
+    def fake_run_checkin(*, trigger: str = "timer", home: Path | None = None, **_kw):
+        triggers.append(trigger)
+        if trigger == "wake_clock_jump":
+            rec = {"ok": False, "status": "offline", "trigger": trigger, "error": "Could not resolve host: github.com"}
+            mod._atomic_write_json(rc_path, rec)
+            wake_done.set()
+            return mod.EXIT_OFFLINE, rec
+        rec = {"ok": True, "status": "up_to_date", "trigger": trigger}
+        mod._atomic_write_json(rc_path, rec)
+        reconnect_done.set()
+        return 0, rec
+
+    monkeypatch.setattr(mod, "run_checkin", fake_run_checkin)
+
+    stop = threading.Event()
+    loop_err: List[BaseException] = []
+
+    def _run_loop() -> None:
+        try:
+            mod.watch_wake_loop(
+                min_debounce_s=30.0,
+                settle_delay_s=0.0,
+                poll_interval_s=0.02,
+                sleep_jump_threshold_s=20.0,
+                network_wait_timeout_s=0.0,
+                home=tmp_path,
+                stop_event=stop,
+            )
+        except BaseException as exc:
+            loop_err.append(exc)
+
+    th = threading.Thread(target=_run_loop, daemon=True)
+    th.start()
+    try:
+        time.sleep(0.05)
+        wall_jumped[0] = True
+        assert wake_done.wait(timeout=5.0), "wake_clock_jump was not triggered"
+        assert triggers == ["wake_clock_jump"]
+
+        # Emit network_reconnect immediately (< 30s min_debounce_s!)
+        nm_ready.set()
+        assert reconnect_done.wait(timeout=5.0), "network_reconnect was wrongly suppressed by 30s debounce after offline receipt"
+        assert triggers == ["wake_clock_jump", "network_reconnect"]
+
+        # Second network_reconnect within <30s after an ok=True receipt MUST be debounced
+        assert suppressed_probe_seen.wait(timeout=5.0)
+        time.sleep(0.1)
+        assert triggers == ["wake_clock_jump", "network_reconnect"]
+    finally:
+        stop.set()
+        nm_ready.set()
+        reconnect_done.set()
+        th.join(timeout=3.0)
+    assert not loop_err
+
+
+def test_watch_wake_loop_waits_bounded_for_dns_before_checkin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """watch_wake_loop polls network reachability up to network_wait_timeout_s before calling run_checkin."""
+    import threading
+    import time
+
+    mod = _load_checkin_module("fc_watch_wake_dns_poll")
+    _orig_which = mod.shutil.which
+    monkeypatch.setattr(mod.shutil, "which", lambda cmd: None if cmd == "dbus-monitor" else _orig_which(cmd))
+
+    probe_calls = [0]
+    done = threading.Event()
+    triggers: List[Tuple[str, int]] = []
+
+    def fake_probe() -> bool:
+        probe_calls[0] += 1
+        return probe_calls[0] >= 3
+
+    def fake_on_trigger(reason: str):
+        triggers.append((reason, probe_calls[0]))
+        done.set()
+        return {"ok": True, "status": "up_to_date"}
+
+    orig_time = time.time
+    jumped = [False]
+    monkeypatch.setattr(mod.time, "time", lambda: orig_time() + (30.0 if jumped[0] else 0.0))
+
+    stop = threading.Event()
+    th = threading.Thread(
+        target=mod.watch_wake_loop,
+        kwargs={
+            "min_debounce_s": 30.0,
+            "settle_delay_s": 0.0,
+            "poll_interval_s": 0.03,
+            "sleep_jump_threshold_s": 20.0,
+            "network_wait_timeout_s": 2.0,
+            "network_poll_interval_s": 0.05,
+            "home": tmp_path,
+            "network_probe_fn": fake_probe,
+            "on_trigger": fake_on_trigger,
+            "stop_event": stop,
+        },
+        daemon=True,
+    )
+    th.start()
+    try:
+        time.sleep(0.06)
+        jumped[0] = True
+        assert done.wait(timeout=5.0), "wake_clock_jump did not fire after bounded DNS wait"
+        assert triggers == [("wake_clock_jump", 3)]
+    finally:
+        stop.set()
+        th.join(timeout=3.0)
+
+
+
 
 
 

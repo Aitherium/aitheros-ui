@@ -262,9 +262,10 @@ test("a page address loses its tracking parameters; off with the setting or on a
   assert.equal(ab.createAdblock({ dir, fetchImpl: null }).stripParams(), false, "the setting persists");
 });
 
-test("the session hooks: a page navigation is redirected clean, and requests carry Sec-GPC", () => {
+test("the session hooks: page navigation is redirected clean; GPC defaults off to preserve native HTTP/2 header order and toggles cleanly", () => {
   const b = ab.createAdblock({ dir: tmp(), fetchImpl: null });
   b.loadCached();
+  assert.equal(b.gpc(), false, "GPC defaults off so Electron does not re-sort HTTP/2 headers via onBeforeSendHeaders");
   const hooks = { before: null, headers: undefined };
   const ses = { webRequest: {
     onBeforeRequest: (_f, fn) => { hooks.before = fn; },
@@ -281,14 +282,34 @@ test("the session hooks: a page navigation is redirected clean, and requests car
   hooks.before({ url: "https://cdn.shop.test/a.js?utm_source=x", resourceType: "script", webContents: { getURL: () => "https://shop.test/" }, webContentsId: 3 }, (a) => { answer = a; });
   assert.deepEqual(answer, { cancel: false });
 
+  assert.equal(hooks.headers, null, "no onBeforeSendHeaders hook is installed while GPC is off");
+  b.setGpc(true);
   assert.equal(typeof hooks.headers, "function");
   let sent = null;
   hooks.headers({ requestHeaders: { Accept: "text/html" } }, (a) => { sent = a; });
   assert.deepEqual(sent, { requestHeaders: { Accept: "text/html", "Sec-GPC": "1", DNT: "1" } });
   b.setGpc(false);
   assert.equal(hooks.headers, null, "the listener is removed, not left adding nothing");
-  b.setGpc(true);
-  assert.equal(typeof hooks.headers, "function");
+});
+
+test("schema v1 -> v2 migration turns legacy gpc:true off once, then honours explicit v2 opt-ins", () => {
+  const dir = tmp();
+  const file = path.join(dir, "adblock.json");
+  // Legacy v1 config (no schema field) where gpc defaulted to true.
+  fs.writeFileSync(file, JSON.stringify({ enabled: true, offSites: ["news.test"], stripParams: false, gpc: true }));
+  const b1 = ab.createAdblock({ dir, fetchImpl: null });
+  assert.equal(b1.gpc(), false, "v1 default gpc:true migrates to false");
+  assert.equal(b1.enabled(), true);
+  assert.equal(b1.stripParams(), false);
+  assert.equal(b1.siteOff("https://news.test/a"), true);
+  const persisted = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.equal(persisted.schema, ab.SETTINGS_SCHEMA);
+  assert.equal(persisted.gpc, false);
+
+  // Explicit user opt-in on schema v2 survives reload.
+  b1.setGpc(true);
+  const b2 = ab.createAdblock({ dir, fetchImpl: null });
+  assert.equal(b2.gpc(), true, "explicit schema v2 opt-in is preserved");
 });
 
 test("the shield menu says what happened and offers the two pauses", () => {

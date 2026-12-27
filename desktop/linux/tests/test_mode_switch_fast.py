@@ -91,7 +91,7 @@ def test_hotbar_adaptive_pattern_and_multi_pid_kill(tmp_path: Path, monkeypatch:
         ("hearth", "command", False, False, False),
         ("aitheros", "zen", False, False, True),
         ("uprizeos", "zen", False, False, True),
-        ("hearth", "zen", False, False, False),
+        ("hearth", "zen", False, False, True),
     ],
 )
 def test_reconcile_modules_mode_matrix_and_batched_systemctl(
@@ -305,6 +305,35 @@ def test_awnix_bars_sync_uprizeos_stops_hotbar_and_zen_hearth_stop_stage(tmp_pat
     assert "awnix-shell-mode --bottom-dock" in killed_pats
     assert zen_disabled_act["cleared_bottom_reserve"] is True
 
+    # Zen Mode on Hearth MUST ALSO keep awnix-stage.service alive (never murder Stage Manager on boot/reconcile!)
+    killed_pats.clear()
+    hearth_zen_act = bs.sync_boot_surfaces(
+        {"ui_shell": "hearth", "is_zen": True, "top_bar_mode": "single", "canvas_enabled": True, "brand": "Hearth"},
+        home=tmp_path,
+        script_dir=LINUX_DIR,
+        sleep_fn=lambda _s: None,
+    )
+    assert "awnix-stage.service" not in hearth_zen_act["stopped_units"]
+    assert "awnix-stage" not in killed_pats
+    assert "awnix-hearth-desktop.service" in hearth_zen_act["stopped_units"]
+
+    # Explicit user Stage Manager opt-in inside Hearth Command Mode MUST also survive awnix-bars-sync!
+    cfg_dir = tmp_path / ".config" / "awnix"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "layout-mode.json").write_text(
+        json.dumps({"mode": "cascade", "manual": True, "hearth_opt_in": True}),
+        encoding="utf-8",
+    )
+    killed_pats.clear()
+    hearth_opt_act = bs.sync_boot_surfaces(
+        {"ui_shell": "hearth", "is_zen": False, "top_bar_mode": "single", "canvas_enabled": True, "brand": "Hearth"},
+        home=tmp_path,
+        script_dir=LINUX_DIR,
+        sleep_fn=lambda _s: None,
+    )
+    assert "awnix-stage.service" not in hearth_opt_act["stopped_units"]
+    assert "awnix-stage" not in killed_pats
+
 
 # ── 3. UprizeOS Hyprland emerald #10b981 active border & batched hyprctl ──────────────
 
@@ -499,13 +528,13 @@ def test_daemon_fast_ack_coalescing_and_zen_overlay_gate(tmp_path: Path):
         assert saved["theme"]["accent"] == "#10b981"
         assert saved["modules"]["mmo_hotbar"] is False
 
-        # Switching to AitherOS enables left_rail while keeping optional mmo_hotbar OFF unless user opted in
+        # Switching to AitherOS enables left_rail and default-ON Action Bar (mmo_hotbar) unless user opted out
         executed.clear()
         code, body, dt = _post("/stage", {"stage": "aitheros"})
         assert code == 200 and dt < 200.0
         assert ctx["wait_idle"](timeout=3.0) is True
         assert executed[-1]["ui_shell"] == "aitheros"
-        assert executed[-1]["mmo_hotbar"] is False
+        assert executed[-1]["mmo_hotbar"] is True
         assert executed[-1]["left_rail"] is True
 
         # Explicit allow_web_overlay=True enables zen_web_overlay on POST /stage zen
@@ -531,6 +560,63 @@ def test_daemon_fast_ack_coalescing_and_zen_overlay_gate(tmp_path: Path):
     finally:
         ctx["shutdown"]()
         t_srv.join(timeout=2.0)
+
+
+def test_reconcile_modules_batches_hearth_and_spatial_units(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    ad = _load_mod("ad_fast_batch_extra_test", AITHER_DESKTOP)
+    monkeypatch.delenv("AWKIT_UNIFIED_SHELL", raising=False)
+    fake_home = tmp_path
+    (fake_home / ".local" / "bin").mkdir(parents=True)
+    sysd_dir = fake_home / ".config" / "systemd" / "user"
+    sysd_dir.mkdir(parents=True)
+    for u in ("awnix-gobbonet.service", "awnix-stt.service", "awnix-a2ui-host.service"):
+        (sysd_dir / u).write_text("[Unit]\nDescription=test\n", encoding="utf-8")
+
+    monkeypatch.setattr(ad, "HOME", fake_home)
+    monkeypatch.setattr(ad, "CFG_DIR", fake_home / ".config" / "awnix")
+    monkeypatch.setattr(ad, "WAYBAR_DIR", fake_home / ".config" / "waybar")
+    monkeypatch.setattr(ad, "THEME_DIR", fake_home / ".config" / "awnix" / "theme")
+    monkeypatch.setattr(ad.shutil, "which", lambda c: f"/usr/bin/{c}" if c in ("systemctl", "hyprctl", "pkill") else None)
+    monkeypatch.setattr(ad, "focused_monitor_name", lambda _env=None: "eDP-1")
+    monkeypatch.setattr(ad, "_kill_matching_procs", lambda *_a, **_kw: [])
+    monkeypatch.setattr(ad, "_ensure_spawn", lambda *_a, **_kw: None)
+    monkeypatch.setattr(ad, "_ensure_hotbar_running_healthy", lambda _pid: 7777)
+    monkeypatch.setattr(ad, "_proc_running", lambda *_a, **_kw: None)
+    monkeypatch.setattr(ad, "_enforce_fairy_pins", lambda: 0)
+    monkeypatch.setattr(ad, "_close_embed_taskbar_windows", lambda env=None: None)
+
+    for shell_name in ("hearth", "uprizeos"):
+        run_calls: List[List[str]] = []
+
+        def fake_run(cmd, **_kwargs):
+            cmd_l = list(cmd)
+            run_calls.append(cmd_l)
+            if len(cmd_l) >= 4 and cmd_l[:3] == ["systemctl", "--user", "is-active"]:
+                out = "\n".join("inactive" for _ in cmd_l[3:]) + "\n"
+                return mock.Mock(returncode=0, stdout=out)
+            return mock.Mock(returncode=0, stdout="")
+
+        monkeypatch.setattr(ad.subprocess, "run", fake_run)
+        cfg = {
+            "schema": 1,
+            "ui_shell": shell_name,
+            "layout_mode": "command",
+            "top_bar_mode": "single",
+            "modules": {
+                "canvas": False,
+                "mmo_hotbar": False,
+                "left_rail": False,
+                "right_rail": False,
+                "bottom_dock": False,
+                "gestures": False,
+                "port9001": False,
+                "fairy_pin": False,
+            },
+            "theme": {"preset": "aitherium-obsidian", **ad.PRESETS["aitherium-obsidian"]},
+        }
+        ad.reconcile_modules(cfg, cfg_dir=fake_home / ".config" / "awnix", skip_waybar_sync=True, skip_monitor_reserved=True)
+        is_active_calls = [c for c in run_calls if c[:3] == ["systemctl", "--user", "is-active"]]
+        assert len(is_active_calls) == 1, f"{shell_name}: expected 1 batched is-active call, got {is_active_calls}"
 
 
 def test_mode_switch_files_hygiene():

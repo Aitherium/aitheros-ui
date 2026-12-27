@@ -29,38 +29,48 @@ LLMs are probabilistic; containment must be mechanical. Every agent surface in `
 
 ---
 
-## Quick Start
+## Quick Start & Binary Releases
 
-### 1. Prebuilt Cross-Platform Desktop (`apps/desk`)
-Download native installers from **[GitHub Releases](https://github.com/Aitherium/aitheros-ui/releases)** (`desk-v*.*.*` tags — Windows NSIS, macOS DMG/ZIP for `arm64` & `x64`, Linux AppImage & `.deb`, verified with `SHA256SUMS.txt`). The built-in setup wizard works in **Local-Only / Offline mode** without requiring an Aitherium account.
+### 1. Download Prebuilt Installers (Recommended)
+Prebuilt, SHA-256 verified installers for **Windows (`nsis`)**, **Linux (`AppImage`, `.deb`)**, and **macOS (`dmg`, `zip` `arm64` & `x64`)** are published under **[GitHub Releases](https://github.com/Aitherium/aitheros-ui/releases)** (`desk-v*.*.*` tags, verified with `SHA256SUMS.txt`). The built-in setup wizard works in **Local-Only / Offline mode** without requiring an Aitherium account.
 
-### 2. Run `apps/desk` from Source
-Requires **Node.js >= 24** (uses the castLabs Widevine-enabled Electron fork):
+- **Windows 11:** Install AitherOS Desk from [Releases](https://github.com/Aitherium/aitheros-ui/releases). To provision the optional `awnix` WSL2 runtime, run `irm https://aitherium.com/awnix.ps1 | iex` (or `irm https://a30.run/goodbye | iex`) in PowerShell, then open **Set up Aither**.
+- **macOS & standard Linux (Ubuntu / Fedora / Arch):** Install Desk from [Releases](https://github.com/Aitherium/aitheros-ui/releases) or run `curl -fsSL https://aitherium.com/install.sh | bash` to install the local user-space stack (`awdk`, `awnode`, `awsh`).
+- **`awnix` Linux:** Native Hyprland/Waybar shell and Mission Control ship directly from `desktop/linux/`.
+
+### 2. Build & Test from Source
+Requirements: **Node.js 24+** (uses the castLabs Widevine-enabled Electron fork), **npm**, and **Python 3.11+** (for `desktop/linux` tests).
+
 ```bash
+git clone https://github.com/Aitherium/aitheros-ui.git
+cd aitheros-ui
+
+# 1. Cross-platform Desktop app (apps/desk)
 cd apps/desk
-npm install
-npm run demo
-```
-Run headless Node tests and cross-OS shell parity checks without launching Electron:
-```bash
-cd apps/desk
+npm ci
 npm run test:node
 npm run awkit:check
-```
+npm run build        # or `npm run demo` to build & launch locally
 
-### 3. Linux `awnix` Desktop Shell (`desktop/linux/`)
-Linux shell binaries and Waybar/Hyprland configs are published under `ui-v*` tags and tested with Python 3.11+:
-```bash
+# 2. Shell parity & Windows launcher offline tests (from repo root)
+cd ../..
+node packages/awkit-shell/sync-awkit-shell.cjs --check
+AWKIT_UNIFIED_SHELL=1 node --test packages/awkit-shell/tests/parity-gate.test.cjs
+AWKIT_UNIFIED_SHELL=1 AITHER_TEST_OFFLINE=1 node --test desktop/windows/tests/test_*.cjs
+
+# 3. Linux desktop shell tests (Python 3.11+)
 uv run --with pytest --with pyyaml --with cryptography pytest -q desktop/linux/tests
 ```
 
-### 4. Local Consumption of `packages/awkit-theme` & `packages/awkit-shell`
-`packages/awkit-theme` (`@aitherium/awkit-theme`) and `packages/awkit-shell` (`@aitherium/awkit-shell`) are currently consumed directly from this monorepo (neither package is published to the public npm registry yet). After editing any file under `packages/awkit-shell/`, run:
+### 3. Local Consumption of `packages/awkit-theme` & `packages/awkit-shell`
+`packages/awkit-theme` (`@aitherium/awkit-theme`) and `packages/awkit-shell` (`@aitherium/awkit-shell`) are consumed directly from this monorepo. After editing any file under `packages/awkit-shell/`, run:
 ```bash
 node packages/awkit-shell/sync-awkit-shell.cjs
 node packages/awkit-shell/sync-awkit-shell.cjs --check
 ```
 
+### 4. Configuration
+Copy [`.env.example`](.env.example) to `.env` (or export variables in your shell) to customize ports, internal CA trust bundles, optional AitherMesh peers, or local checkout paths. All settings default cleanly for fresh external machines without hardcoded private IPs or developer paths.
 ---
 
 ## Repository Architecture

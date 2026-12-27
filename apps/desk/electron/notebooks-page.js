@@ -58,8 +58,14 @@
         ? "\n\n" + look.emptyTask + " of them have no prompt (recorded tool calls): each would start an agent with an EMPTY task."
         : "";
       // The owner decides: each of these cells runs an agent with full tools, a script or a call.
-      allow = window.confirm("A replay runs these cells, and each can change things:\n\n"
-        + list + empty + "\n\nRun it anyway?");
+      allow = typeof window.showConfirmModal === "function"
+        ? await window.showConfirmModal({
+          title: "Replay Acting Cells",
+          message: "A replay runs these cells, and each can change things:\n\n"
+            + list + empty + "\n\nRun it anyway?",
+          confirmLabel: "Run Replay",
+        })
+        : false;
       if (!allow) return say(out, "Not replayed — it would run " + list + ".", false);
     }
     say(out, "Replaying " + look.cellCount + " cells on the platform…", false);

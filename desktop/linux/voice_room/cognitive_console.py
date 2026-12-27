@@ -48,26 +48,26 @@ SAFE_RESTART_UNITS = frozenset({
 })
 
 SYSTEM_NEURONS: List[Dict[str, str]] = [
-    {"id": "window_context", "label": "WindowContext", "pillar": "P1", "color": "#00E5FF", "role": "Tracks active Hyprland window & domain shifts"},
-    {"id": "intent_effort",  "label": "IntentEffort",  "pillar": "P1", "color": "#38BDF8", "role": "Scores L1-L10 effort & confidence gate"},
-    {"id": "kv_prefix",      "label": "KVPrefix",      "pillar": "P2", "color": "#34D399", "role": "Monitors GPU KV+DeltaNet prefix reuse & headroom"},
-    {"id": "context_curator","label": "CtxCurator",    "pillar": "P2", "color": "#F59E0B", "role": "Executes surgical eviction, pinning & compaction"},
-    {"id": "mcts_router",    "label": "MCTSRouter",    "pillar": "P3", "color": "#A78BFA", "role": "Scores 3-node Blackwell routes & failover arms"},
-    {"id": "skill_adapter",  "label": "SkillAdapter",  "pillar": "P5", "color": "#C084FC", "role": "Re-ranks multi-row skills as desktop context shifts"},
-    {"id": "fairy_voice",    "label": "FairyVoice",    "pillar": "P4", "color": "#EC4899", "role": "Chatterbox-Turbo + natural card summarizer"},
-    {"id": "mesh_health",    "label": "MeshHealth",    "pillar": "P4", "color": "#22D3EE", "role": "Probes 5070 / 5090 / DGX Spark + circuit breaker"},
-    {"id": "decision_gate",  "label": "DecisionGate",  "pillar": "P6", "color": "#FACC15", "role": "Tracks B2 gates, open cards & human verdicts"},
+    {"id": "window_context", "label": "WindowContext", "pillar": "P1", "color": "#6ea8fe", "role": "Tracks active Hyprland window & domain shifts"},
+    {"id": "intent_effort",  "label": "IntentEffort",  "pillar": "P1", "color": "#79c0ff", "role": "Scores L1-L10 effort & confidence gate"},
+    {"id": "kv_prefix",      "label": "KVPrefix",      "pillar": "P2", "color": "#3fb950", "role": "Monitors GPU KV+DeltaNet prefix reuse & headroom"},
+    {"id": "context_curator","label": "CtxCurator",    "pillar": "P2", "color": "#d29922", "role": "Executes surgical eviction, pinning & compaction"},
+    {"id": "mcts_router",    "label": "MCTSRouter",    "pillar": "P3", "color": "#a371f7", "role": "Scores 3-node Blackwell routes & failover arms"},
+    {"id": "skill_adapter",  "label": "SkillAdapter",  "pillar": "P5", "color": "#b392f0", "role": "Re-ranks multi-row skills as desktop context shifts"},
+    {"id": "fairy_voice",    "label": "FairyVoice",    "pillar": "P4", "color": "#db61a2", "role": "Chatterbox-Turbo + natural card summarizer"},
+    {"id": "mesh_health",    "label": "MeshHealth",    "pillar": "P4", "color": "#56d4dd", "role": "Probes 5070 / 5090 / DGX Spark + circuit breaker"},
+    {"id": "decision_gate",  "label": "DecisionGate",  "pillar": "P6", "color": "#e3b341", "role": "Tracks B2 gates, open cards & human verdicts"},
 ]
 
 SPIRIT_NEURONS: List[Dict[str, str]] = [
-    {"id": "aither",   "label": "Aither",   "pillar": "P4", "color": "#00E5FF", "role": "Prime Orchestrator"},
-    {"id": "atlas",    "label": "Atlas",    "pillar": "P4", "color": "#F59E0B", "role": "Ops & Fleet Infra"},
-    {"id": "demiurge", "label": "Demiurge", "pillar": "P5", "color": "#8B5CF6", "role": "Code & Architecture"},
-    {"id": "lyra",     "label": "Lyra",     "pillar": "P6", "color": "#38BDF8", "role": "Research & Evidence"},
-    {"id": "iris",     "label": "Iris",     "pillar": "P5", "color": "#EC4899", "role": "Visual & Media"},
-    {"id": "vera",     "label": "Vera",     "pillar": "P3", "color": "#4ADE80", "role": "Specs & Contracts"},
-    {"id": "saga",     "label": "Saga",     "pillar": "P5", "color": "#FACC15", "role": "Story & Vision"},
-    {"id": "hera",     "label": "Hera",     "pillar": "P6", "color": "#FB7185", "role": "News & Broadcast"},
+    {"id": "aither",   "label": "Aither",   "pillar": "P4", "color": "#6ea8fe", "role": "Prime Orchestrator"},
+    {"id": "atlas",    "label": "Atlas",    "pillar": "P4", "color": "#d29922", "role": "Ops & Fleet Infra"},
+    {"id": "demiurge", "label": "Demiurge", "pillar": "P5", "color": "#a371f7", "role": "Code & Architecture"},
+    {"id": "lyra",     "label": "Lyra",     "pillar": "P6", "color": "#79c0ff", "role": "Research & Evidence"},
+    {"id": "iris",     "label": "Iris",     "pillar": "P5", "color": "#db61a2", "role": "Visual & Media"},
+    {"id": "vera",     "label": "Vera",     "pillar": "P3", "color": "#3fb950", "role": "Specs & Contracts"},
+    {"id": "saga",     "label": "Saga",     "pillar": "P5", "color": "#e3b341", "role": "Story & Vision"},
+    {"id": "hera",     "label": "Hera",     "pillar": "P6", "color": "#f85149", "role": "News & Broadcast"},
 ]
 
 NEURON_EDGES: List[Tuple[str, str]] = [
@@ -445,10 +445,10 @@ def build_cognitive_state(room: Any, a2a_mesh: Any, llm_port: str = "10000") -> 
                 "compactions": compactions,
                 "tokens_freed": tokens_freed,
                 "layers": [
-                    {"id": "system",     "label": "System & Grounding", "tokens": sys_toks,  "color": "#00E5FF", "toggleable": False, "enabled": True},
-                    {"id": "tools",      "label": "Tools & Skills",     "tokens": tools_toks,"color": "#A78BFA", "toggleable": True,  "enabled": "tools" not in disabled_layers},
-                    {"id": "telemetry",  "label": "Live Telemetry",     "tokens": telem_toks,"color": "#38BDF8", "toggleable": True,  "enabled": "telemetry" not in disabled_layers},
-                    {"id": "transcript", "label": "Room Transcript",    "tokens": hist_toks, "color": "#F59E0B", "toggleable": True,  "enabled": "transcript" not in disabled_layers},
+                    {"id": "system",     "label": "System & Grounding", "tokens": sys_toks,  "color": "#6ea8fe", "toggleable": False, "enabled": True},
+                    {"id": "tools",      "label": "Tools & Skills",     "tokens": tools_toks,"color": "#a371f7", "toggleable": True,  "enabled": "tools" not in disabled_layers},
+                    {"id": "telemetry",  "label": "Live Telemetry",     "tokens": telem_toks,"color": "#56d4dd", "toggleable": True,  "enabled": "telemetry" not in disabled_layers},
+                    {"id": "transcript", "label": "Room Transcript",    "tokens": hist_toks, "color": "#d29922", "toggleable": True,  "enabled": "transcript" not in disabled_layers},
                 ],
                 "messages": msg_blocks,
             },
@@ -834,107 +834,116 @@ BRAIN_HTML = r"""<!DOCTYPE html>
 <title>AitherOS — Six Pillars Cognitive Spine & Process Manager</title>
 <style>
   :root {
-    --bg:#07080B; --panel:#0C0E13; --card:#10141F; --line:#1E2433;
-    --ink:#E6ECF8; --muted:#7E8BA8; --cyan:#00E5FF; --green:#34D399;
-    --amber:#F59E0B; --red:#FB7185; --violet:#A78BFA; --blue:#38BDF8;
+    --bg:#111214; --panel:#16181c; --card:#1b1e24; --surface-2:#1f2228;
+    --line:rgba(255,255,255,.08); --line-strong:rgba(255,255,255,.14);
+    --ink:#e6e8ec; --muted:#8b919d; --accent:#6ea8fe; --cyan:#6ea8fe;
+    --green:#3fb950; --amber:#d29922; --red:#f85149; --violet:#a371f7; --blue:#79c0ff;
   }
-  * { box-sizing:border-box; margin:0; padding:0; scrollbar-width:thin; scrollbar-color:rgba(148,163,184,0.28) #07080B; }
-  html,body { background:var(--bg); color:var(--ink); font-family:Inter,system-ui,sans-serif; min-height:100vh; font-size:13px; }
+  * { box-sizing:border-box; margin:0; padding:0; scrollbar-width:thin; scrollbar-color:rgba(139,145,157,0.28) #111214; }
+  html,body { background:var(--bg); color:var(--ink); font-family:Inter,system-ui,-apple-system,sans-serif; min-height:100vh; font-size:13px; }
   .mono { font-family:'JetBrains Mono',ui-monospace,monospace; }
   .topbar {
     position:sticky; top:0; z-index:20; display:flex; align-items:center; justify-content:space-between; gap:10px;
-    padding:10px 16px; background:#0A0D14; border-bottom:1px solid var(--line); flex-wrap:wrap;
+    padding:9px 14px; background:var(--panel); border-bottom:1px solid var(--line); flex-wrap:wrap;
   }
-  .brand { font-weight:800; font-size:13.5px; letter-spacing:.08em; color:var(--cyan); display:flex; align-items:center; gap:8px; }
-  .nav { display:flex; gap:6px; flex-wrap:wrap; }
+  .brand { font-weight:600; font-size:13px; letter-spacing:.01em; color:var(--ink); display:flex; align-items:center; gap:8px; }
+  .brand-dot { width:7px; height:7px; border-radius:50%; background:var(--accent); display:inline-block; }
+  .topbar-right { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+  .nav { display:flex; gap:4px; flex-wrap:wrap; }
   .nav a, .btn {
-    text-decoration:none; background:#121725; color:var(--ink); border:1px solid var(--line);
-    border-radius:8px; padding:5px 11px; font-size:12px; font-weight:600; cursor:pointer; display:inline-flex; align-items:center; gap:5px;
+    text-decoration:none; background:var(--surface-2); color:#c5cad3; border:1px solid var(--line);
+    border-radius:7px; padding:5px 10px; font-size:11.5px; font-weight:500; cursor:pointer; display:inline-flex; align-items:center; gap:5px;
+    transition:border-color .14s ease, background .14s ease, color .14s ease;
   }
-  .nav a.active, .btn.pri { background:rgba(0,229,255,.14); border-color:rgba(0,229,255,.55); color:var(--cyan); }
-  .btn.grn { background:rgba(52,211,153,.14); border-color:rgba(52,211,153,.5); color:var(--green); }
-  .btn.amb { background:rgba(245,158,11,.14); border-color:rgba(245,158,11,.5); color:var(--amber); }
-  .btn.red { background:rgba(251,113,133,.12); border-color:rgba(251,113,133,.45); color:var(--red); }
-  .btn:hover, .nav a:hover { border-color:var(--cyan); color:#FFF; }
+  .nav a.active, .btn.pri { background:rgba(110,168,254,.15); border-color:rgba(110,168,254,.45); color:#b7d4ff; }
+  .btn.grn { background:rgba(63,185,80,.13); border-color:rgba(63,185,80,.42); color:#7ee787; }
+  .btn.amb { background:rgba(210,153,34,.13); border-color:rgba(210,153,34,.42); color:#e3b341; }
+  .btn.red { background:rgba(248,81,73,.12); border-color:rgba(248,81,73,.4); color:#ffa198; }
+  .btn:hover, .nav a:hover { border-color:var(--line-strong); background:#252932; color:var(--ink); }
 
-  .wrap { max-width:1440px; margin:0 auto; padding:14px 16px 32px; display:flex; flex-direction:column; gap:14px; }
-  .pillars-grid { display:grid; grid-template-columns:repeat(6, minmax(0, 1fr)); gap:10px; }
+  .wrap { max-width:1440px; margin:0 auto; padding:14px 16px 32px; display:flex; flex-direction:column; gap:12px; }
+  .pillars-grid { display:grid; grid-template-columns:repeat(6, minmax(0, 1fr)); gap:8px; }
   @media (max-width:1100px) { .pillars-grid { grid-template-columns:repeat(3, 1fr); } }
   @media (max-width:680px)  { .pillars-grid { grid-template-columns:repeat(2, 1fr); } }
 
-  .pcard { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:10px 12px; display:flex; flex-direction:column; gap:5px; }
-  .ptag { font-size:10px; font-weight:800; letter-spacing:.1em; text-transform:uppercase; display:flex; justify-content:space-between; }
-  .pval { font-size:16px; font-weight:800; color:#F8FAFC; }
+  .pcard { background:var(--panel); border:1px solid var(--line); border-radius:9px; padding:10px 12px; display:flex; flex-direction:column; gap:5px; }
+  .ptag { font-size:10px; font-weight:600; letter-spacing:.08em; text-transform:uppercase; color:var(--muted); display:flex; justify-content:space-between; }
+  .pval { font-size:15px; font-weight:600; color:var(--ink); }
   .psub { font-size:11px; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 
-  .section { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:14px 16px; display:flex; flex-direction:column; gap:12px; }
+  .section { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:13px 15px; display:flex; flex-direction:column; gap:11px; }
   .sec-top { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; }
-  .sec-title { font-size:12px; font-weight:800; letter-spacing:.09em; text-transform:uppercase; color:var(--cyan); display:flex; align-items:center; gap:8px; }
+  .sec-title { font-size:11.5px; font-weight:600; letter-spacing:.06em; text-transform:uppercase; color:#c5cad3; display:flex; align-items:center; gap:8px; }
 
   /* Surgical Context Flame Graph */
   .flame-bar {
-    width:100%; height:34px; border-radius:8px; overflow:hidden; display:flex;
-    background:#090C12; border:1px solid var(--line);
+    width:100%; height:30px; border-radius:7px; overflow:hidden; display:flex;
+    background:var(--bg); border:1px solid var(--line);
   }
   .flame-seg {
     height:100%; display:flex; align-items:center; justify-content:center;
-    font-size:10.5px; font-weight:700; color:#07080B; white-space:nowrap; overflow:hidden;
-    padding:0 5px; transition:width .25s ease; cursor:pointer; border-right:1px solid rgba(7,8,11,.6);
+    font-size:10.5px; font-weight:600; color:#0d0f12; white-space:nowrap; overflow:hidden;
+    padding:0 6px; transition:width .25s ease; cursor:pointer; border-right:1px solid rgba(17,18,20,.65);
   }
-  .flame-seg.free { background:#111622; color:var(--muted); cursor:default; }
-  .flame-legend { display:flex; flex-wrap:wrap; gap:8px; align-items:center; font-size:11.5px; }
+  .flame-seg.free { background:var(--card); color:var(--muted); cursor:default; }
+  .flame-legend { display:flex; flex-wrap:wrap; gap:6px; align-items:center; font-size:11px; }
   .layer-chip {
-    display:inline-flex; align-items:center; gap:6px; padding:4px 9px; border-radius:8px;
-    border:1px solid var(--line); background:#0D111B; cursor:pointer; font-size:11.5px;
+    display:inline-flex; align-items:center; gap:6px; padding:4px 9px; border-radius:7px;
+    border:1px solid var(--line); background:var(--bg); cursor:pointer; font-size:11px; color:#c5cad3;
   }
+  .layer-chip:hover { border-color:var(--line-strong); }
   .layer-chip.off { opacity:.45; text-decoration:line-through; }
-  .dot { width:8px; height:8px; border-radius:50%; display:inline-block; }
+  .dot { width:7px; height:7px; border-radius:50%; display:inline-block; }
 
   .msg-flame { display:flex; flex-direction:column; gap:6px; max-height:240px; overflow-y:auto; padding-right:4px; }
   .mblock {
     display:grid; grid-template-columns:86px 1fr 70px 128px; align-items:center; gap:10px;
-    padding:7px 10px; border-radius:8px; background:var(--card); border:1px solid var(--line);
+    padding:7px 10px; border-radius:8px; background:var(--bg); border:1px solid var(--line);
   }
-  .mblock.pinned { border-color:rgba(52,211,153,.55); background:rgba(52,211,153,.06); }
-  .mbar-wrap { display:flex; flex-direction:column; gap:3px; min-width:0; }
-  .mprev { font-size:12px; color:#DCE5F5; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .mbar-bg { height:5px; border-radius:99px; background:#151B2B; overflow:hidden; }
+  .mblock.pinned { border-color:rgba(63,185,80,.45); background:rgba(63,185,80,.06); }
+  .mbar-wrap { display:flex; flex-direction:column; gap:4px; min-width:0; }
+  .mprev { font-size:12px; color:var(--ink); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .mbar-bg { height:4px; border-radius:99px; background:var(--surface-2); overflow:hidden; }
   .mbar-fill { height:100%; border-radius:99px; }
 
   /* Active Neurons Canvas + Feed */
-  .two-col { display:grid; grid-template-columns:1.35fr 1fr; gap:14px; }
+  .two-col { display:grid; grid-template-columns:1.35fr 1fr; gap:12px; }
   @media (max-width:980px) { .two-col { grid-template-columns:1fr; } }
-  canvas#neuron-canvas { width:100%; height:310px; display:block; background:#080B11; border:1px solid var(--line); border-radius:10px; }
-  .feed-box { max-height:310px; overflow-y:auto; display:flex; flex-direction:column; gap:5px; }
-  .ev-row { display:flex; gap:8px; font-size:11.5px; padding:5px 8px; border-radius:7px; background:#0A0E17; border:1px solid rgba(255,255,255,.04); }
+  canvas#neuron-canvas { width:100%; height:310px; display:block; background:var(--bg); border:1px solid var(--line); border-radius:9px; }
+  .feed-box { max-height:310px; overflow-y:auto; display:flex; flex-direction:column; gap:4px; }
+  .ev-row { display:flex; gap:8px; font-size:11.5px; padding:5px 8px; border-radius:7px; background:var(--bg); border:1px solid var(--line); }
   .ev-ts { color:var(--muted); flex-shrink:0; }
-  .ev-tag { color:var(--cyan); font-weight:700; flex-shrink:0; min-width:92px; }
+  .ev-tag { color:var(--accent); font-weight:600; flex-shrink:0; min-width:96px; }
 
   /* Process & Agent Task Manager */
-  .three-col { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:12px; }
+  .three-col { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:10px; }
   @media (max-width:1040px) { .three-col { grid-template-columns:1fr; } }
-  .tcol { background:#090C12; border:1px solid var(--line); border-radius:10px; padding:10px 12px; display:flex; flex-direction:column; gap:8px; max-height:360px; overflow-y:auto; }
-  .tcol-hdr { font-size:11px; font-weight:800; letter-spacing:.08em; text-transform:uppercase; color:var(--muted); display:flex; justify-content:space-between; }
-  .trow { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:6px 8px; border-radius:7px; background:var(--card); border:1px solid rgba(255,255,255,.05); font-size:11.5px; }
+  .tcol { background:var(--bg); border:1px solid var(--line); border-radius:9px; padding:10px 11px; display:flex; flex-direction:column; gap:7px; max-height:360px; overflow-y:auto; }
+  .tcol-hdr { font-size:10.5px; font-weight:600; letter-spacing:.07em; text-transform:uppercase; color:var(--muted); display:flex; justify-content:space-between; }
+  .trow { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:6px 8px; border-radius:7px; background:var(--panel); border:1px solid var(--line); font-size:11.5px; }
   .trow-main { min-width:0; flex:1; }
-  .trow-title { font-weight:600; color:#F1F5F9; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .trow-title { font-weight:500; color:var(--ink); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .trow-sub { font-size:10.5px; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .st-ok { color:var(--green); } .st-warn { color:var(--amber); } .st-bad { color:var(--red); }
 
-  .toast { position:fixed; bottom:18px; right:18px; background:#0F172A; border:1px solid var(--cyan); color:#F8FAFC; padding:8px 14px; border-radius:9px; font-size:12px; display:none; z-index:99; }
+  .toast { position:fixed; bottom:18px; right:18px; background:var(--surface-2); border:1px solid var(--line-strong); color:var(--ink); padding:8px 14px; border-radius:8px; font-size:12px; display:none; z-index:99; }
+  /*__AWNIX_WIN_CSS__*/
 </style>
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand"><span>✦</span> AITHEROS SIX PILLARS COGNITIVE SPINE <span id="model-badge" class="mono" style="font-size:11px;color:var(--green);font-weight:600">loading…</span></div>
-    <nav class="nav">
-      <a href="/">🎙 Voice Room</a>
-      <a href="/chat">✦ AitherChat DMs</a>
-      <a href="/aeon">⌘ Aeon Ops</a>
-      <a href="/brain" id="nav-brain" class="active">◈ 6-Pillars & Flame Graph</a>
-      <a href="/tasks" id="nav-tasks">⚙ Processes & Agents</a>
-      <a href="/decisions">✓ Decisions</a>
-    </nav>
+  <header class="topbar" data-awnix-drag="1">
+    <div class="brand"><span class="brand-dot"></span> Six Pillars Cognitive Spine <span id="model-badge" class="mono" style="font-size:11px;color:var(--muted);font-weight:500">loading…</span></div>
+    <div class="topbar-right">
+      <nav class="nav">
+        <a href="/">Voice Room</a>
+        <a href="/chat">AitherChat DMs</a>
+        <a href="/aeon">Aeon Ops</a>
+        <a href="/brain" id="nav-brain" class="active">6-Pillars</a>
+        <a href="/tasks" id="nav-tasks">Processes</a>
+        <a href="/decisions">Decisions</a>
+      </nav>
+      <!--__AWNIX_WIN_HTML__-->
+    </div>
   </header>
 
   <main class="wrap">
@@ -999,6 +1008,20 @@ if (location.pathname === "/tasks") {
   document.getElementById("nav-brain").classList.remove("active");
   document.getElementById("nav-tasks").classList.add("active");
   setTimeout(() => document.getElementById("tasks").scrollIntoView({behavior:"smooth"}), 120);
+}
+
+function esc(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function safeColor(c, fb = "#94A3B8") {
+  const s = String(c ?? "").trim();
+  return /^#[0-9a-fA-F]{3,8}$/.test(s) ? s : fb;
 }
 
 function toast(m) {
@@ -1069,7 +1092,7 @@ function renderCognitive(d) {
     const seg = document.createElement("div");
     seg.className = "flame-seg mono";
     seg.style.width = `${Math.max(4, (kvT / maxT) * 100)}%`;
-    seg.style.background = "#34D399";
+    seg.style.background = "#3fb950";
     seg.textContent = `KV ${kvT}t`;
     seg.title = `GPU KV+DeltaNet Cached Prefix: ${kvT} tokens (0ms re-prefill)`;
     fb.appendChild(seg);
@@ -1079,7 +1102,7 @@ function renderCognitive(d) {
     const seg = document.createElement("div");
     seg.className = "flame-seg mono";
     seg.style.width = `${Math.max(3, (l.tokens / maxT) * 100)}%`;
-    seg.style.background = l.color;
+    seg.style.background = safeColor(l.color, "#6ea8fe");
     seg.textContent = `${l.id} ${l.tokens}t`;
     seg.title = `${l.label}: ${l.tokens} tokens${l.toggleable ? " (click to mute/unmute)" : ""}`;
     if (l.toggleable) seg.onclick = () => curate("toggle_layer", {layer: l.id});
@@ -1097,7 +1120,8 @@ function renderCognitive(d) {
   (p2.layers || []).forEach(l => {
     const ch = document.createElement("div");
     ch.className = "layer-chip mono" + (l.enabled ? "" : " off");
-    ch.innerHTML = `<span class="dot" style="background:${l.color}"></span><span>${l.label}: <b>${l.tokens}t</b></span>${l.toggleable ? `<span style="opacity:.6">(${l.enabled ? "on" : "muted"})</span>` : ""}`;
+    const lCol = safeColor(l.color, "#6ea8fe");
+    ch.innerHTML = `<span class="dot" style="background:${lCol}"></span><span>${esc(l.label)}: <b>${esc(l.tokens)}t</b></span>${l.toggleable ? `<span style="opacity:.6">(${l.enabled ? "on" : "muted"})</span>` : ""}`;
     if (l.toggleable) ch.onclick = () => curate("toggle_layer", {layer: l.id});
     lg.appendChild(ch);
   });
@@ -1111,16 +1135,19 @@ function renderCognitive(d) {
     const row = document.createElement("div");
     row.className = "mblock" + (m.pinned ? " pinned" : "");
     const pct = Math.min(100, Math.max(4, Math.round((m.tokens / maxM) * 100)));
+    const mCol = safeColor(m.color, "#94A3B8");
+    const fillCol = m.pinned ? "#34D399" : mCol;
+    const mTok = Number(m.tokens) || 0;
     row.innerHTML = `
-      <div class="mono" style="font-size:11px;font-weight:700;color:${m.color};overflow:hidden;text-overflow:ellipsis;white-space:nowrap">#${m.id} ${m.name}</div>
+      <div class="mono" style="font-size:11px;font-weight:700;color:${mCol};overflow:hidden;text-overflow:ellipsis;white-space:nowrap">#${esc(m.id)} ${esc(m.name)}</div>
       <div class="mbar-wrap">
         <div class="mprev"></div>
-        <div class="mbar-bg"><div class="mbar-fill" style="width:${pct}%;background:${m.pinned ? '#34D399' : m.color}"></div></div>
+        <div class="mbar-bg"><div class="mbar-fill" style="width:${pct}%;background:${fillCol}"></div></div>
       </div>
-      <div class="mono" style="font-size:11px;color:var(--muted);text-align:right">${m.tokens}t</div>
+      <div class="mono" style="font-size:11px;color:var(--muted);text-align:right">${mTok}t</div>
       <div style="display:flex;gap:5px;justify-content:flex-end">
-        <button class="btn" style="padding:3px 7px;font-size:10.5px" data-pin="${m.id}">${m.pinned ? "📌 Pinned" : "Pin"}</button>
-        <button class="btn red" style="padding:3px 7px;font-size:10.5px" data-ev="${m.id}">✕</button>
+        <button class="btn" style="padding:3px 7px;font-size:10.5px" data-pin="${esc(m.id)}">${m.pinned ? "📌 Pinned" : "Pin"}</button>
+        <button class="btn red" style="padding:3px 7px;font-size:10.5px" data-ev="${esc(m.id)}">✕</button>
       </div>
     `;
     row.querySelector(".mprev").textContent = m.preview;
@@ -1136,7 +1163,7 @@ function renderCognitive(d) {
     const r = document.createElement("div");
     r.className = "ev-row";
     const dt = new Date((ev.ts || 0) * 1000).toTimeString().slice(0, 8);
-    r.innerHTML = `<span class="ev-ts">${dt}</span><span class="ev-tag">${ev.neuron}</span><span style="color:#DCE5F5"></span>`;
+    r.innerHTML = `<span class="ev-ts">${esc(dt)}</span><span class="ev-tag">${esc(ev.neuron)}</span><span style="color:#DCE5F5"></span>`;
     r.lastElementChild.textContent = ev.detail;
     cf.appendChild(r);
   });
@@ -1176,7 +1203,7 @@ function drawNeurons() {
     ctx.beginPath();
     ctx.moveTo(pa.x, pa.y);
     ctx.lineTo(pb.x, pb.y);
-    ctx.strokeStyle = hot ? "rgba(0,229,255,0.45)" : "rgba(148,163,184,0.14)";
+    ctx.strokeStyle = hot ? "rgba(110,168,254,0.45)" : "rgba(139,145,157,0.16)";
     ctx.lineWidth = hot ? 1.8 : 1;
     ctx.stroke();
     if (hot) {
@@ -1184,8 +1211,8 @@ function drawNeurons() {
       const px = pa.x + (pb.x - pa.x) * u;
       const py = pa.y + (pb.y - pa.y) * u;
       ctx.beginPath();
-      ctx.arc(px, py, 3.2, 0, Math.PI * 2);
-      ctx.fillStyle = pa.n.color || "#00E5FF";
+      ctx.arc(px, py, 3.0, 0, Math.PI * 2);
+      ctx.fillStyle = pa.n.color || "#6ea8fe";
       ctx.fill();
     }
   });
@@ -1194,29 +1221,29 @@ function drawNeurons() {
   Object.values(nodePositions).forEach(({x, y, n}) => {
     const r = n.id === "aither" ? 15 : 10;
     if (n.hot) {
-      const pulse = r + 4 + Math.sin(animT * 3) * 3.5;
+      const pulse = r + 4 + Math.sin(animT * 3) * 3.0;
       ctx.beginPath();
       ctx.arc(x, y, pulse, 0, Math.PI * 2);
       ctx.strokeStyle = n.color;
-      ctx.globalAlpha = 0.45;
-      ctx.lineWidth = 2;
+      ctx.globalAlpha = 0.35;
+      ctx.lineWidth = 1.6;
       ctx.stroke();
       ctx.globalAlpha = 1;
     }
     ctx.beginPath();
     ctx.arc(x, y, r, 0, Math.PI * 2);
-    ctx.fillStyle = n.hot ? n.color : "#141B2D";
+    ctx.fillStyle = n.hot ? n.color : "#1f2228";
     ctx.fill();
     ctx.strokeStyle = n.color;
-    ctx.lineWidth = 1.8;
+    ctx.lineWidth = 1.6;
     ctx.stroke();
 
-    ctx.fillStyle = "#E6ECF8";
-    ctx.font = "600 10px 'JetBrains Mono', monospace";
+    ctx.fillStyle = "#e6e8ec";
+    ctx.font = "500 10px 'JetBrains Mono', monospace";
     ctx.textAlign = "center";
     ctx.fillText(n.label, x, y + r + 12);
     if (n.fires > 0) {
-      ctx.fillStyle = "#7E8BA8";
+      ctx.fillStyle = "#8b919d";
       ctx.font = "500 9px 'JetBrains Mono', monospace";
       ctx.fillText(`${n.fires}x`, x, y + r + 22);
     }
@@ -1258,13 +1285,13 @@ async function loadTasks() {
       const r = document.createElement("div");
       r.className = "trow";
       const cls = s.state === "speaking" ? "st-ok" : (s.state === "thinking" ? "st-warn" : "");
-      r.innerHTML = `<div class="trow-main"><div class="trow-title">✦ Spirit: ${s.id}</div><div class="trow-sub mono ${cls}">${s.state}</div></div>`;
+      r.innerHTML = `<div class="trow-main"><div class="trow-title">✦ Spirit: ${esc(s.id)}</div><div class="trow-sub mono ${cls}">${esc(s.state)}</div></div>`;
       fgEl.appendChild(r);
     });
     wins.forEach(w => {
       const r = document.createElement("div");
       r.className = "trow";
-      r.innerHTML = `<div class="trow-main"><div class="trow-title"></div><div class="trow-sub mono">WS ${w.workspace} · PID ${w.pid} · ${w.rss_mb}MB · ${w.cpu}%</div></div>
+      r.innerHTML = `<div class="trow-main"><div class="trow-title"></div><div class="trow-sub mono">WS ${esc(w.workspace)} · PID ${esc(w.pid)} · ${esc(w.rss_mb)}MB · ${esc(w.cpu)}%</div></div>
         <div style="display:flex;gap:4px"><button class="btn" style="padding:2px 7px;font-size:10.5px" data-f>Focus</button><button class="btn red" style="padding:2px 6px;font-size:10.5px" data-x>✕</button></div>`;
       r.querySelector(".trow-title").textContent = w.title;
       r.querySelector("[data-f]").onclick = () => taskAct("focus", {address: w.address});
@@ -1282,7 +1309,7 @@ async function loadTasks() {
       const r = document.createElement("div");
       r.className = "trow";
       const cls = u.active === "active" ? "st-ok" : "st-bad";
-      r.innerHTML = `<div class="trow-main"><div class="trow-title mono">${u.unit}</div><div class="trow-sub mono ${cls}">${u.active} (${u.sub})</div></div>`
+      r.innerHTML = `<div class="trow-main"><div class="trow-title mono">${esc(u.unit)}</div><div class="trow-sub mono ${cls}">${esc(u.active)} (${esc(u.sub)})</div></div>`
         + (u.can_restart ? `<button class="btn" style="padding:2px 7px;font-size:10.5px" data-r>↻</button>` : "");
       if (u.can_restart) r.querySelector("[data-r]").onclick = () => taskAct("restart_unit", {unit: u.unit});
       bgEl.appendChild(r);
@@ -1290,7 +1317,7 @@ async function loadTasks() {
     procs.slice(0, 10).forEach(p => {
       const r = document.createElement("div");
       r.className = "trow";
-      r.innerHTML = `<div class="trow-main"><div class="trow-title mono">${p.comm} (${p.pid})</div><div class="trow-sub mono">${p.cpu}% CPU · ${p.rss_mb}MB · ${p.cmd}</div></div>
+      r.innerHTML = `<div class="trow-main"><div class="trow-title mono">${esc(p.comm)} (${esc(p.pid)})</div><div class="trow-sub mono">${esc(p.cpu)}% CPU · ${esc(p.rss_mb)}MB · ${esc(p.cmd)}</div></div>
         <button class="btn red" style="padding:2px 6px;font-size:10.5px" data-k>Stop</button>`;
       r.querySelector("[data-k]").onclick = () => taskAct("kill_pid", {pid: p.pid});
       bgEl.appendChild(r);
@@ -1306,14 +1333,14 @@ async function loadTasks() {
       const r = document.createElement("div");
       r.className = "trow";
       const cls = n.status === "online" ? "st-ok" : (n.status === "cooldown" ? "st-warn" : "st-bad");
-      r.innerHTML = `<div class="trow-main"><div class="trow-title">${n.label}</div><div class="trow-sub mono ${cls}">${n.status} · ${n.detail}</div></div>`;
+      r.innerHTML = `<div class="trow-main"><div class="trow-title">${esc(n.label)}</div><div class="trow-sub mono ${cls}">${esc(n.status)} · ${esc(n.detail)}</div></div>`;
       rmEl.appendChild(r);
     });
     ph.forEach(h => {
       const r = document.createElement("div");
       r.className = "trow";
       const cls = h.failed > 0 ? "st-bad" : (h.stale ? "st-warn" : "st-ok");
-      r.innerHTML = `<div class="trow-main"><div class="trow-title mono">Pulse · ${h.host}</div><div class="trow-sub mono ${cls}">${h.units} units · fail ${h.failed} · ${h.age_s ?? "?"}s ago</div></div>`;
+      r.innerHTML = `<div class="trow-main"><div class="trow-title mono">Pulse · ${esc(h.host)}</div><div class="trow-sub mono ${cls}">${esc(h.units)} units · fail ${esc(h.failed)} · ${esc(h.age_s ?? "?")}s ago</div></div>`;
       rmEl.appendChild(r);
     });
   } catch (e) {}
@@ -1325,6 +1352,7 @@ drawNeurons();
 setInterval(loadCognitive, 2500);
 setInterval(loadTasks, 6000);
 </script>
+<!--__AWNIX_WIN_JS__-->
 </body>
 </html>
 """

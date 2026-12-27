@@ -798,3 +798,36 @@ test("fresh active-session decisions beat day-old orphan credentials of equal le
   assert.equal(p2.act, "nudge");
   assert.equal(p2.card.id, "d-blk1", "a fresh blocking session card always jumps straight to #1");
 });
+
+test("whisperView sanitizes raw HTML/base64/CSS, preserves full option consequences, and formats object sources", () => {
+  const dirty = card({
+    id: "d-9jcz",
+    title: "Delivery team (?, lead): A quick update on your parcel",
+    summary: 'Who: Delivery team <support@cb-stay.online> -- ? (no tenant), NOT a known customer (lead).\n'
+      + 'Subject: A quick update on your parcel\n'
+      + 'They wrote: "<IMG style="HEIGHT: 110px; WIDTH: 611px" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAABGQAAADLCAYAAAAocUXt…"\n'
+      + 'Diagnosis: False positive inbound spam email with embedded image.\n'
+      + 'Severity: low. Recommended: Close as not-a-bug.',
+    facts: [
+      "from: Delivery team <support@cb-stay.online>",
+      "report: a.trustifiDeviceButton:visited { color: #ffffff; text-decoration: none; } #trustifiTracking_0 { display: none !important; } Fw: Return request",
+    ],
+    options: [
+      {
+        key: "fix",
+        label: "Dispatch a fix agent",
+        consequence: "The GitHub issue gets agent:demiurge (agent:atlas removed) so local-agent-worker picks it up on the local pool; it opens a PR, merging stays your call. A comment records who decided.",
+      },
+    ],
+    source: { agent: "feedback-triage", host: "DESKTOP-EG38V5F" },
+  });
+  const v = fa.whisperView({ card: dirty, level: 2 }, NOW);
+  assert.doesNotMatch(v.summary, /iVBORw0KGgo|data:image|<IMG/i, "raw base64 and HTML tags stripped from face summary");
+  assert.match(v.summary, /\[embedded image\]/, "embedded image replaced with clean placeholder");
+  assert.match(v.summary, /Diagnosis: False positive/, "diagnosis surfaces on card face instead of hidden behind base64");
+  assert.doesNotMatch(v.summary, /^Subject:/m, "redundant Subject line repeating title is dropped on face");
+  assert.doesNotMatch(v.facts[1], /trustifiDeviceButton|text-decoration/i, "leaked email CSS stripped from facts");
+  assert.match(v.options[0].consequence, /A comment records who decided\.$/, "option consequence not chopped mid-word into 'A commen'");
+  assert.equal(v.details.source, "feedback-triage", "object card.source resolves to agent name, never [object Object]");
+  assert.equal(v.details.host, "DESKTOP-EG38V5F", "object card.source.host resolves cleanly");
+});

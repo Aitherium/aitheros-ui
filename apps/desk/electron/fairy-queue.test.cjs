@@ -144,3 +144,17 @@ test("a repeat row explains its own suggestion", () => {
   assert.match(queue.suggestedLine(real), /suggests “Fix it”/);
   assert.doesNotMatch(queue.suggestedLine(real), /changes nothing/);
 });
+
+test("queueView sanitizes raw HTML/base64 summaries and resolves object card.source", () => {
+  const dirty = card({
+    id: "d-9jcz",
+    agent: "",
+    source: { agent: "feedback-triage", host: "DESKTOP-EG38V5F" },
+    title: "Delivery team (?, lead): A quick update on your parcel",
+    summary: 'They wrote: "<IMG src="data:image/png;base64,iVBORw0KGgoAAA"\nDiagnosis: False positive spam.',
+  });
+  const view = queue.queueView([dirty]);
+  assert.equal(view.entries[0].source, "feedback-triage");
+  assert.doesNotMatch(view.entries[0].summary, /iVBORw0KGgo|<IMG/i);
+  assert.match(view.entries[0].summary, /Diagnosis: False positive spam\./);
+});

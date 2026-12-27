@@ -495,7 +495,7 @@ function probe(target, { timeoutMs = 4000, now = () => Date.now(), connect = net
     try {
       if (target.tls) {
         socket = tlsConnect({ host: target.host, port: target.port, servername: net.isIP(target.host) ? undefined : target.host,
-          rejectUnauthorized: false, ...(ca ? { ca } : {}) });
+          ...(ca ? { ca } : {}) });
         socket.once("secureConnect", () => done({ ok: true, trusted: socket.authorized === true,
           note: socket.authorized ? undefined : `certificate not verified (${socket.authorizationError || "unknown"})` }));
       } else {

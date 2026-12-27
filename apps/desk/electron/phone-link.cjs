@@ -44,6 +44,17 @@ const MESH_PORT = 47938;
 /** A mesh/remote session with no call for this long must say hello again. */
 const IDLE_MS = 15 * 60_000;
 
+/** Core 6 desktop suite actions bridged to awmobile over DeskLink. */
+const SUITE_ACTIONS = Object.freeze([
+  "suite.status",
+  "aitherone.docs", "aitherone.create",
+  "strata.list", "strata.upload",
+  "nexus.search", "nexus.ingest",
+  "lockbox.list",
+  "relay.messages", "relay.send",
+  "artcraft.status", "artcraft.generate",
+]);
+
 /** What a linked phone may do. The handler for each comes from main.cjs. */
 const ACTIONS = Object.freeze(new Set([
   "state",
@@ -61,6 +72,8 @@ const ACTIONS = Object.freeze(new Set([
   "phone.notify.push", "phone.notify.removed", "phone.notify.sync", "phone.commands.poll",
   // Virtual Phone Twin app drawer sync (2026-12-20)
   "phone.apps.sync",
+  // Core 6 desktop suite bridge (2026-12-26)
+  ...SUITE_ACTIONS,
 ]));
 
 function audienceOf(deskId) {
@@ -433,7 +446,12 @@ function createPhoneLink({ dataDir, deskId, deskName = "", enrollment, approve, 
       return send(403, { error: `action not allowed: ${action.slice(0, 40)}` });
     }
     try {
-      const args = (body && typeof body.args === "object" && body.args) || {};
+      // Accept both `{ action, args: { ... } }` and flat `{ action, ...payload }` bodies.
+      const args = (body && typeof body.args === "object" && body.args && !Array.isArray(body.args))
+        ? body.args
+        : (body && typeof body === "object" && !Array.isArray(body)
+          ? Object.fromEntries(Object.entries(body).filter(([k]) => k !== "action" && k !== "args"))
+          : {});
       const meta = {
         deviceId: who.deviceId,
         serial: ctx.kind === "cable" ? ctx.serial : "",
@@ -682,6 +700,6 @@ function trayItems(phones, links, { use, unlink, forget }) {
 }
 
 module.exports = {
-  ACTIONS, IDLE_MS, MESH_PORT, lanAddressesOf, meshAddressOf, trayItems, CLOCK_SKEW_S, HELLO_DOMAIN, PinStore, adkEnrollment, audienceOf, createFileShelf,
+  ACTIONS, SUITE_ACTIONS, MAX_FILE_BODY, IDLE_MS, MESH_PORT, lanAddressesOf, meshAddressOf, trayItems, CLOCK_SKEW_S, HELLO_DOMAIN, PinStore, adkEnrollment, audienceOf, createFileShelf,
   createPhoneLink, helloMessage, parseHelloHeader, safeFileName, verifySig,
 };

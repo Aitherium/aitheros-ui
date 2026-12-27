@@ -1553,6 +1553,16 @@ def _is_stage_exempt_client(c: Dict[str, Any]) -> bool:
     )
 
 
+def _filter_send_all_clients(clients: List[Dict[str, Any]], active_ws: int) -> List[Dict[str, Any]]:
+    """Return workspace windows eligible for hotbar `send-all`, preserving stage-exempt streams (e.g. awbeam/Moonlight)."""
+    return [
+        c for c in clients
+        if int((c.get("workspace") or {}).get("id") or 0) == active_ws
+        and not _is_ignored_shell_client(c)
+        and not _is_stage_exempt_client(c)
+    ]
+
+
 def _focus_window_respecting_stage(
     addr: str,
     clients: Optional[List[Dict[str, Any]]] = None,
@@ -1913,6 +1923,10 @@ def _normalize_slot_cmd(slot: Dict[str, str]) -> bool:
     if "awnix-open-browser" in cmd and slot.get("match") == "chromium-browser":
         slot["match"] = ""
         changed = True
+    # Migrate legacy mesh stream hotbar slots onto awnix-remote connect (which enforces XWayland + --absolute-mouse)
+    if "mesh stream " in cmd:
+        slot["cmd"] = "~/.local/bin/awnix-remote connect --webui" if "--webui" in cmd else "~/.local/bin/awnix-remote connect"
+        changed = True
     return changed
 
 
@@ -2072,6 +2086,17 @@ def _load_cfg() -> Dict[str, List[Dict[str, str]]]:
                                 migrated = True
     except Exception:
         pass
+    # Self-heal legacy migration where all 10 crew slots collapsed to identical "awsh"
+    crew_slots = cfg.get("crew") or []
+    if (
+        len(crew_slots) == 10
+        and all(
+            isinstance(s, dict) and str(s.get("label") or "").strip().lower() == "awsh"
+            for s in crew_slots
+        )
+    ):
+        cfg["crew"] = [dict(x) for x in DEFAULT_PAGES["crew"]]
+        migrated = True
     if is_cust:
         for k in cfg:
             for slot in cfg[k]:
@@ -2969,11 +2994,7 @@ def _direct_dock_action(act: str, *, target_addr: str = "") -> Dict[str, Any]:
             active_ws = int(json.loads(_hyprctl("activeworkspace", "-j") or "{}").get("id") or 1)
         except Exception:
             active_ws = 1
-        ws_clients = [
-            c for c in _list_hypr_clients()
-            if int((c.get("workspace") or {}).get("id") or 0) == active_ws
-            and not _is_ignored_shell_client(c)
-        ]
+        ws_clients = _filter_send_all_clients(_list_hypr_clients(), active_ws)
         for c in ws_clients:
             if c.get("address"):
                 _record_minimized_home(str(c["address"]), active_ws, str(c.get("class") or ""), str(c.get("title") or ""))
@@ -4495,7 +4516,7 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
             except Exception:
                 active_ws = 1
             clients = _list_hypr_clients()
-            ws_clients = [c for c in clients if int((c.get("workspace") or {}).get("id") or 0) == active_ws]
+            ws_clients = _filter_send_all_clients(clients, active_ws)
             if not ws_clients:
                 return 0
             cmds = []
@@ -5026,6 +5047,158 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
                     if val:
                         nav.focus_verb(val)
                     _commit_activity_nav(nav, active=True)
+            elif act == "list-slots":
+                mag_cur_ls = state.get("magnify_state") if isinstance(state.get("magnify_state"), dict) else _read_magnify_state()
+                mag_on_ls = bool(mag_cur_ls.get("active")) and not bool(state.get("magnify_deck_bypass"))
+                act_cur_ls = state.get("activity_state") if isinstance(state.get("activity_state"), dict) else _read_activity_state()
+                act_on_ls = (not mag_on_ls) and bool(act_cur_ls.get("active")) and not bool(state.get("activity_deck_bypass"))
+                wing_items_ls = list(state.get("wing_items") or [])
+                left_out = [
+                    {"pos": f"left:{i+1}", "id": str(it.get("id") or ""), "label": str(it.get("label") or ""), "cmd": str(it.get("cmd") or "")}
+                    for i, it in enumerate(wing_items_ls[:3])
+                ]
+                right_out = [
+                    {"pos": f"right:{i+1}", "id": str(it.get("id") or ""), "label": str(it.get("label") or ""), "cmd": str(it.get("cmd") or "")}
+                    for i, it in enumerate(wing_items_ls[3:7])
+                ]
+                center_out: List[Dict[str, Any]] = []
+                if mag_on_ls:
+                    for i, ms in enumerate(build_magnify_deck_slots(mag_cur_ls)):
+                        center_out.append({"key": f"F{i+1}", "id": f"magnify:{ms.get('action','')}", "label": str(ms.get("label") or ""), "action": str(ms.get("action") or "")})
+                elif act_on_ls:
+                    for i, asl in enumerate(build_activity_deck_slots(act_cur_ls)):
+                        center_out.append({"key": f"F{i+1}", "id": str(asl.get("node_id") or f"act_{i+1}"), "label": str(asl.get("label") or ""), "action": str(asl.get("action") or "")})
+                elif isinstance(state.get("a2ui_projected_deck"), dict):
+                    for i, asl in enumerate((state["a2ui_projected_deck"].get("slots") or [])[:10]):
+                        center_out.append({"key": f"F{i+1}", "id": str(asl.get("id") or f"a2ui_{i+1}"), "label": str(asl.get("label") or "")})
+                elif bool(state.get("adaptive_context_deck")):
+                    for i in range(10):
+                        asl = state["adaptive_deck_ctrl"].slot(i) or {}
+                        center_out.append({"key": f"F{i+1}", "id": str(asl.get("id") or f"ctx_{i+1}"), "label": str(asl.get("label") or "")})
+                else:
+                    layer_ls = state["layer"]
+                    meta_ls = LEVEL_META[layer_ls - 1]
+                    if meta_ls["kind"] in ("adaptive_skills", "skills_packs"):
+                        ranked_ls = state.get("adaptive_skills") or _ranked_adaptive_skills(state.get("active_domain", "web"))
+                        chunk_ls = ranked_ls[:10] if meta_ls["kind"] == "adaptive_skills" else ranked_ls[10:20]
+                        for i, it in enumerate(chunk_ls):
+                            center_out.append({"key": f"F{i+1}", "id": str(it.get("id") or ""), "label": str(it.get("label") or "")})
+                    elif meta_ls["kind"] == "dock":
+                        for i, ent in enumerate(_get_dock_page(layer_ls)):
+                            if ent:
+                                center_out.append({"key": f"F{i+1}", "id": str(ent.get("address") or ent.get("ws") or ""), "label": str(ent.get("label") or ent.get("title") or "")})
+                    else:
+                        items_ls = (state.get("smart_layer1") or cfg[meta_ls["key"]]) if layer_ls == SMART_APPS_LAYER else cfg[meta_ls["key"]]
+                        for i, it in enumerate(items_ls[:10]):
+                            center_out.append({"key": f"F{i+1}", "id": str(it.get("id") or ""), "label": str(it.get("label") or "")})
+                return {
+                    "ok": True,
+                    "left_wing": left_out,
+                    "center_deck": center_out,
+                    "right_wing": right_out,
+                    "magnify_deck_active": mag_on_ls,
+                    "dock_mode": state.get("dock_mode", "bottom"),
+                    "adaptive_mode": bool(state.get("adaptive_mode", True)),
+                    "left_wing_page": int(state.get("left_wing_page") or 0) + 1,
+                    "right_wing_page": int(state.get("right_wing_page") or 0) + 1,
+                    "right_domain": state.get("right_domain_override") or state.get("active_domain") or "web",
+                }
+            elif act == "invoke-slot":
+                raw_q = str(cmd.get("value") or "").strip()
+                norm_q = re.sub(r"[^a-z0-9:+]+", " ", raw_q.lower()).strip()
+                norm_compact = re.sub(r"[^a-z0-9]+", "", raw_q.lower())
+                if not norm_q:
+                    return {"ok": False, "error": "empty slot query"}
+                # 0) Bar controls (dock edge cycle, adaptive toggle, wing/deck cycling)
+                if norm_q in ("control:dock-cycle", "dock cycle", "bot", "cycle dock"):
+                    _cycle_dock_mode()
+                    return {"ok": True, "label": f"Dock {state.get('dock_mode','bottom').upper()}", "dock_mode": state.get("dock_mode")}
+                if norm_q in ("control:adaptive-toggle", "adaptive toggle", "toggle adaptive"):
+                    _set_adaptive_mode("off" if state.get("adaptive_mode", True) else "on", announce=True)
+                    return {"ok": True, "label": "Adaptive ON" if state.get("adaptive_mode") else "Adaptive OFF", "adaptive_mode": bool(state.get("adaptive_mode"))}
+                # 1) Direct magnify:<action> dispatch (works regardless of deck bypass)
+                if norm_q.startswith("magnify:"):
+                    mag_act = norm_q.split(":", 1)[1].strip()
+                    if mag_act in ("out", "cycle", "in", "loupe", "size", "freeze", "read", "copy", "ask_ai", "reset", "toggle"):
+                        subprocess.Popen(
+                            [str(Path.home() / ".local/bin/awnix-magnify"), mag_act],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            start_new_session=True,
+                        )
+                        return {"ok": True, "label": f"Magnify {mag_act}", "via": "magnify"}
+                # 2) Direct F1..F10 slot reference
+                m_f = re.fullmatch(r"f\s*([1-9]|10)", norm_q)
+                if m_f:
+                    idx_f = int(m_f.group(1)) - 1
+                    _activate_slot(idx_f)
+                    return {"ok": True, "label": f"F{idx_f + 1}", "slot": idx_f + 1}
+                # 3) Explicit wing index (left:1..3 / right:1..4)
+                m_w = re.fullmatch(r"(left|right):([1-4])", norm_q)
+                if m_w:
+                    side_w, pos_w = m_w.group(1), int(m_w.group(2)) - 1
+                    wi_t = pos_w if side_w == "left" else (3 + pos_w)
+                    witems = state.get("wing_items") or []
+                    if 0 <= wi_t < len(witems):
+                        it = witems[wi_t]
+                        if wi_t < len(wing_slots):
+                            wb = wing_slots[wi_t]["btn"]
+                            wb.add_css_class("flash")
+                            GLib.timeout_add(190, lambda _b=wb: (_b.remove_css_class("flash"), False)[1])
+                        _launch(str(it.get("cmd") or ""), match_hint=str(it.get("match") or ""))
+                        return {"ok": True, "label": str(it.get("label") or norm_q), "via": "wing"}
+                # 4) Active Magnify deck match first when Magnify is live
+                mag_cur_iv = state.get("magnify_state") if isinstance(state.get("magnify_state"), dict) else _read_magnify_state()
+                if bool(mag_cur_iv.get("active")) and not bool(state.get("magnify_deck_bypass")):
+                    for i, ms in enumerate(build_magnify_deck_slots(mag_cur_iv)):
+                        cand_l = re.sub(r"[^a-z0-9]+", "", str(ms.get("label") or "").lower())
+                        cand_a = re.sub(r"[^a-z0-9]+", "", str(ms.get("action") or "").lower())
+                        if norm_compact in (cand_l, cand_a) or (norm_q == "read" and cand_a == "read"):
+                            _activate_slot(i)
+                            return {"ok": True, "label": str(ms.get("label") or cand_a), "slot": i + 1, "via": "magnify_deck"}
+                # 5) Currently visible left/right wing match by id or label
+                for wi, it in enumerate(state.get("wing_items") or []):
+                    iid = str(it.get("id") or "").lower()
+                    ilbl = re.sub(r"[^a-z0-9]+", "", str(it.get("label") or "").lower())
+                    if norm_q == iid or norm_compact == re.sub(r"[^a-z0-9]+", "", iid) or (ilbl and norm_compact == ilbl):
+                        if wi < len(wing_slots):
+                            wb = wing_slots[wi]["btn"]
+                            wb.add_css_class("flash")
+                            GLib.timeout_add(190, lambda _b=wb: (_b.remove_css_class("flash"), False)[1])
+                        _record_skill_use(str(it.get("id") or ""), str(it.get("label") or ""), str(state.get("active_domain") or "web"))
+                        _launch(str(it.get("cmd") or ""), match_hint=str(it.get("match") or ""))
+                        return {"ok": True, "label": str(it.get("label") or iid), "via": "wing"}
+                # 6) Currently visible center deck match (Activity / A2UI / Adaptive Context / Active Layer)
+                act_cur_iv = state.get("activity_state") if isinstance(state.get("activity_state"), dict) else _read_activity_state()
+                if bool(act_cur_iv.get("active")) and not bool(state.get("activity_deck_bypass")):
+                    for i, asl in enumerate(build_activity_deck_slots(act_cur_iv)):
+                        cl = re.sub(r"[^a-z0-9]+", "", str(asl.get("label") or "").lower())
+                        if cl and (norm_compact == cl or norm_compact in cl):
+                            _activate_slot(i)
+                            return {"ok": True, "label": str(asl.get("label") or ""), "slot": i + 1, "via": "activity_deck"}
+                if bool(state.get("adaptive_context_deck")):
+                    for i in range(10):
+                        asl = state["adaptive_deck_ctrl"].slot(i) or {}
+                        cl = re.sub(r"[^a-z0-9]+", "", str(asl.get("label") or "").lower())
+                        ci = re.sub(r"[^a-z0-9]+", "", str(asl.get("id") or "").lower())
+                        if norm_compact in (cl, ci):
+                            _activate_slot(i)
+                            return {"ok": True, "label": str(asl.get("label") or ""), "slot": i + 1, "via": "adaptive_deck"}
+                # 7) Full ADAPTIVE_SKILL_POOL + DEFAULT_PAGES catalog fallback (works even if slot is on another page!)
+                for sk in ADAPTIVE_SKILL_POOL:
+                    sid = str(sk.get("id") or "").lower()
+                    slbl = re.sub(r"[^a-z0-9]+", "", str(sk.get("label") or "").lower())
+                    if norm_q == sid or norm_compact == re.sub(r"[^a-z0-9]+", "", sid) or (slbl and norm_compact == slbl):
+                        _record_skill_use(sid, str(sk.get("label") or ""), str(state.get("active_domain") or "web"))
+                        _launch(str(sk.get("cmd") or ""))
+                        return {"ok": True, "label": str(sk.get("label") or sid), "via": "skill_pool"}
+                for page_items in DEFAULT_PAGES.values():
+                    for it in page_items:
+                        ilbl = re.sub(r"[^a-z0-9]+", "", str(it.get("label") or "").lower())
+                        if ilbl and norm_compact == ilbl:
+                            _launch(str(it.get("cmd") or ""), match_hint=str(it.get("match") or ""))
+                            return {"ok": True, "label": str(it.get("label") or ""), "via": "default_pages"}
+                return {"ok": False, "error": f"no hotbar slot matching '{raw_q}'"}
             elif act == "activity_exit":
                 state["activity_state"] = {"active": False}
                 state["activity_explicit_ipc"] = False
@@ -5174,6 +5347,38 @@ def _parse_monitor_arg(argv: List[str]) -> Tuple[Optional[str], List[str]]:
     return monitor_name, rest
 
 
+def _direct_invoke_slot_fallback(query: str) -> Dict[str, Any]:
+    """Direct CLI fallback for `invoke-slot` when the GTK hotbar overlay daemon is restarting."""
+    raw_q = str(query or "").strip()
+    norm_q = re.sub(r"[^a-z0-9:+]+", " ", raw_q.lower()).strip()
+    norm_compact = re.sub(r"[^a-z0-9]+", "", raw_q.lower())
+    if not norm_q:
+        return {"ok": False, "error": "empty slot query"}
+    if norm_q.startswith("magnify:"):
+        mag_act = norm_q.split(":", 1)[1].strip()
+        if mag_act in ("out", "cycle", "in", "loupe", "size", "freeze", "read", "copy", "ask_ai", "reset", "toggle"):
+            subprocess.Popen(
+                [str(Path.home() / ".local/bin/awnix-magnify"), mag_act],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return {"ok": True, "label": f"Magnify {mag_act}", "via": "direct_magnify"}
+    for sk in ADAPTIVE_SKILL_POOL:
+        sid = str(sk.get("id") or "").lower()
+        slbl = re.sub(r"[^a-z0-9]+", "", str(sk.get("label") or "").lower())
+        if norm_q == sid or norm_compact == re.sub(r"[^a-z0-9]+", "", sid) or (slbl and norm_compact == slbl):
+            _launch(str(sk.get("cmd") or ""))
+            return {"ok": True, "label": str(sk.get("label") or sid), "via": "direct_skill_pool"}
+    for page_items in DEFAULT_PAGES.values():
+        for it in page_items:
+            ilbl = re.sub(r"[^a-z0-9]+", "", str(it.get("label") or "").lower())
+            if ilbl and norm_compact == ilbl:
+                _launch(str(it.get("cmd") or ""), match_hint=str(it.get("match") or ""))
+                return {"ok": True, "label": str(it.get("label") or ""), "via": "direct_default_pages"}
+    return {"ok": False, "error": f"hotbar daemon offline and no direct slot match for '{raw_q}'"}
+
+
 def main(argv: List[str]) -> int:
     monitor_name, adaptive_flag, clean_argv = _parse_cli_flags(argv)
     if len(clean_argv) == 1:
@@ -5205,6 +5410,10 @@ def main(argv: List[str]) -> int:
     if res is None:
         if act in ("send-active", "send-all", "recall", "recall-all"):
             fb = _direct_dock_action(act, target_addr=target_addr)
+            print(json.dumps(fb))
+            return 0 if fb.get("ok") else 1
+        if act == "invoke-slot":
+            fb = _direct_invoke_slot_fallback(str(payload.get("value") or ""))
             print(json.dumps(fb))
             return 0 if fb.get("ok") else 1
         print(json.dumps({"ok": False, "error": "awnix-mmo-hotbar daemon not running"}))

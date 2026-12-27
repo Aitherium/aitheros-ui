@@ -121,7 +121,7 @@ def test_aither_desktop_hearth_side_by_side_switching(tmp_path: Path):
     res_a = ad.apply_ui_shell("aitheros", open_surface=False, cfg_path=cfg_p, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR, home=tmp_path, live=False)
     assert res_a["ui_shell"] == "aitheros"
     d_cfg_a = json.loads(cfg_p.read_text(encoding="utf-8"))
-    assert d_cfg_a["modules"]["mmo_hotbar"] is False
+    assert d_cfg_a["modules"]["mmo_hotbar"] is True
     assert d_cfg_a["modules"]["bottom_dock"] is False
     assert d_cfg_a["modules"]["left_rail"] is True
     assert ad._should_reserve_bottom(d_cfg_a) is False
@@ -131,18 +131,39 @@ def test_aither_desktop_hearth_side_by_side_switching(tmp_path: Path):
     assert d_cfg_z["modules"]["bottom_dock"] is False
     assert d_cfg_z["modules"]["mmo_hotbar"] is False
 
-    # Schema 1 -> 2 one-time migration clears legacy default hotbar/dock without clobbering opt-in
+    # Schema 1->2->3 one-time migration clears legacy default bottom_dock and restores Action Bar (mmo_hotbar)
+    # ON by default for AitherOS Command without clobbering explicit opt-outs or non-AitherOS shells.
     legacy_p = tmp_path / "legacy-desktop.json"
     legacy_p.write_text(json.dumps({"schema": 1, "modules": {"mmo_hotbar": True, "bottom_dock": True}}), encoding="utf-8")
     mig = ad.load_config(legacy_p)
-    assert mig["schema"] == 2
-    assert mig["modules"]["mmo_hotbar"] is False
+    assert mig["schema"] == 3
+    assert mig["modules"]["mmo_hotbar"] is True
     assert mig["modules"]["bottom_dock"] is False
+
+    s2_cmd_p = tmp_path / "schema2-aitheros.json"
+    s2_cmd_p.write_text(json.dumps({"schema": 2, "ui_shell": "aitheros", "layout_mode": "command", "modules": {"mmo_hotbar": False, "bottom_dock": False}}), encoding="utf-8")
+    mig_s2 = ad.load_config(s2_cmd_p)
+    assert mig_s2["schema"] == 3
+    assert mig_s2["modules"]["mmo_hotbar"] is True
+
+    s2_optout_p = tmp_path / "schema2-optout.json"
+    s2_optout_p.write_text(json.dumps({"schema": 2, "ui_shell": "aitheros", "layout_mode": "command", "mmo_hotbar_user_disabled": True, "modules": {"mmo_hotbar": False}}), encoding="utf-8")
+    mig_optout = ad.load_config(s2_optout_p)
+    assert mig_optout["schema"] == 3
+    assert mig_optout["modules"]["mmo_hotbar"] is False
+
+    for other_sh in ("hearth", "uprizeos", "fairies"):
+        sh_p = tmp_path / f"schema2-{other_sh}.json"
+        sh_p.write_text(json.dumps({"schema": 2, "ui_shell": other_sh, "modules": {"mmo_hotbar": False}}), encoding="utf-8")
+        mig_sh = ad.load_config(sh_p)
+        assert mig_sh["schema"] == 3
+        assert mig_sh["modules"]["mmo_hotbar"] is False
+        assert ad._is_hotbar_wanted(mig_sh, has_hotbar_bin=True) is False
 
     optin_p = tmp_path / "optin-desktop.json"
     optin_p.write_text(json.dumps({"schema": 1, "mmo_hotbar_user_enabled": True, "bottom_dock_user_enabled": True, "modules": {"mmo_hotbar": True, "bottom_dock": True}}), encoding="utf-8")
     mig_opt = ad.load_config(optin_p)
-    assert mig_opt["schema"] == 2
+    assert mig_opt["schema"] == 3
     assert mig_opt["modules"]["mmo_hotbar"] is True
     assert mig_opt["modules"]["bottom_dock"] is True
 
@@ -649,19 +670,19 @@ def test_reconciled_four_modes_progression_and_retired_gtk_pill(tmp_path: Path, 
     assert prof_h["palette"]["primary"].lower() == "#f4a261"
     assert prof_h["bottom_pad"] == 0
 
-    # Stage 2: AitherOS (Command · Expanded from Seed) — cyan #00e5ff, bottom_pad 0 when optional hotbar is OFF
+    # Stage 2: AitherOS (Command · Expanded from Seed) — cyan #00e5ff, bottom_pad 64px for default-ON Action Bar
     ad.apply_ui_shell("aitheros", open_surface=False, cfg_path=cfg_p, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR, home=tmp_path, live=False)
     prof_a = hd.load_active_shell_profile(home=tmp_path)
     assert prof_a["stage"] == "aitheros"
     assert prof_a["tier"] == "Command"
     assert prof_a["palette"]["primary"].lower() == "#00e5ff"
-    assert prof_a["bottom_pad"] == 0
-    # When user explicitly opts into optional mmo_hotbar, bottom_pad expands to 64px to clear it
+    assert prof_a["bottom_pad"] == 64
+    # When user explicitly opts out of mmo_hotbar, bottom_pad collapses back to 0px
     cfg_opt_a = json.loads(cfg_p.read_text(encoding="utf-8"))
-    cfg_opt_a["mmo_hotbar_user_enabled"] = True
-    cfg_opt_a["modules"]["mmo_hotbar"] = True
+    cfg_opt_a["mmo_hotbar_user_disabled"] = True
+    cfg_opt_a["modules"]["mmo_hotbar"] = False
     cfg_p.write_text(json.dumps(cfg_opt_a), encoding="utf-8")
-    assert hd.load_active_shell_profile(home=tmp_path)["bottom_pad"] == 64
+    assert hd.load_active_shell_profile(home=tmp_path)["bottom_pad"] == 0
 
     # Stage 3: UprizeOS (Spatial · 3D) — emerald transition
     ad.apply_ui_shell("uprizeos", open_surface=False, cfg_path=cfg_p, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR, home=tmp_path, live=False)

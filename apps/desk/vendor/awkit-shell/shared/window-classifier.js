@@ -135,7 +135,7 @@
       return { kind: "aither", label: "6-Pillars", stripLabel: "6-Pillars", icon: "brain", color: "#34D399" };
     }
     if (hay.includes("command center") || hay.includes("mission control") || cl === "chrome-127.0.0.1__-default") {
-      return { kind: "aither", label: "CmdCtr", stripLabel: "CmdCtr", icon: "compass", color: "#00E5FF" };
+      return { kind: "aither", label: "CmdCtr", stripLabel: "CmdCtr", icon: "compass", color: "#6EA8FE" };
     }
     if (hay.includes("control center")) {
       return { kind: "aither", label: "CtrlCtr", stripLabel: "CtrlCtr", icon: "grid", color: "#94A3B8" };
@@ -238,7 +238,7 @@
         actionHint = `Click or F${(i % 10) + 1} to restore · Right-click to close`;
       } else if (focused) {
         stateClass = "focused-win";
-        color = "#00E5FF";
+        color = "#6EA8FE";
         stateHeader = wsId > 0 ? `● ACTIVE (Desktop ${wsId})` : "● ACTIVE";
         actionHint = "Click to minimize to dock · Right-click to close";
       } else if (wsId > 0 && activeWorkspace > 0 && wsId !== activeWorkspace) {

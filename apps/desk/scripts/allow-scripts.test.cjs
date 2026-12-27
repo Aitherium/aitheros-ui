@@ -45,6 +45,27 @@ test("this repo: npm 12 may fetch the git dependency (allow-git)", () => {
   assert.deepEqual(a.blockedGitDependencies(npmrc, pkg, lock), []);
 });
 
+test("this repo: package-lock.json has no git+ssh:// or ssh:// dependency URLs", () => {
+  assert.deepEqual(a.sshGitDependencies(lock), []);
+  const raw = fs.readFileSync(path.join(root, "package-lock.json"), "utf8");
+  assert.equal(/\b(?:git\+)?ssh:\/\//i.test(raw), false, "package-lock.json must use HTTPS git URLs");
+});
+
+test("sshGitDependencies catches git+ssh:// and ssh:// entries while allowing git+https://", () => {
+  const sample = {
+    packages: {
+      "node_modules/ssh-git": { resolved: `git+ssh://git@github.com/castlabs/electron-releases.git#${SHA}` },
+      "node_modules/plain-ssh": { resolved: "ssh://git@github.com/org/repo.git#abc1234" },
+      "node_modules/https-git": { resolved: `git+https://github.com/castlabs/electron-releases.git#${SHA}` },
+      "node_modules/esbuild": REG_ESBUILD,
+    },
+  };
+  assert.deepEqual(
+    a.sshGitDependencies(sample).map((e) => e.where),
+    ["node_modules/ssh-git", "node_modules/plain-ssh"],
+  );
+});
+
 test("npm 12 refuses a git dependency unless allow-git is root (direct only) or all", () => {
   const p = { devDependencies: { electron: "git+https://github.com/castlabs/electron-releases.git#v39.8.10+wvcus" } };
   const l = { packages: { "node_modules/electron": GIT_ELECTRON, "node_modules/esbuild": REG_ESBUILD } };

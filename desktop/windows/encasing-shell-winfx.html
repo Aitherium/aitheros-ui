@@ -2,8 +2,9 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'unsafe-inline';" />
 <title>AitherOS Window FX</title>
+<link rel="stylesheet" href="./darkglass-theme.css" />
 <style>
   html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: transparent; pointer-events: none; }
   canvas { display: block; width: 100%; height: 100%; }
@@ -15,7 +16,7 @@
 const canvas = document.getElementById("fx");
 const ctx = canvas.getContext("2d");
 let dpr = window.devicePixelRatio || 1;
-let accent = "#00E5FF";
+let accent = getComputedStyle(document.documentElement).getPropertyValue("--accent-primary").trim() || "#6ea8fe";
 function resize() {
   dpr = window.devicePixelRatio || 1;
   canvas.width = Math.floor(window.innerWidth * dpr);
@@ -31,7 +32,7 @@ let rafId = 0;
 
 function hexToRgb(hex) {
   const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || "").trim());
-  if (!m) return [0, 229, 255];
+  if (!m) return [110, 168, 254];
   const n = parseInt(m[1], 16);
   return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
 }

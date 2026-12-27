@@ -149,7 +149,10 @@ export function AvatarPicker() {
           if (box) next.push(box);
         }
       }
-      if (anyBoxMoved(boxes, next, BOX_MOVE_EPSILON_PX)) movedAt = now;
+      if (anyBoxMoved(boxes, next, BOX_MOVE_EPSILON_PX)) {
+        movedAt = now;
+        try { window.deskBridge?.reportAvatarBoxes?.(next); } catch { /* ignore */ }
+      }
       boxes = next;
     };
 

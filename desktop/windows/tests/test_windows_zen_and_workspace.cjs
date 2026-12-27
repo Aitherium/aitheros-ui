@@ -185,9 +185,9 @@ test("Zen mode state transitions, Win32 AppBar unregister/re-register lifecycle,
   });
 
   try {
-    // 1. Default openShell leaves optional hotbar/winStrip OFF; explicit opt-in opens full Command Cockpit
+    // 1. Default openShell opens AitherOS Action Bar / hotbar ON by default (winStrip stays optional/OFF)
     await sh.openShell();
-    assert.equal(sh.getState().hotbarOpen, false, "hotbar is optional and OFF by default");
+    assert.equal(sh.getState().hotbarOpen, true, "actionbar/hotbar is ON by default in AitherOS Command");
     assert.equal(sh.getState().winStripOpen, false, "winStrip is optional and OFF by default");
     await sh.openShell({ withRight: true, withHotbar: true, withWinStrip: true });
     await sh.setLeftOverlay(true);
@@ -508,6 +508,11 @@ test("workbench-layout, preload, main.cjs tray/shortcuts, and awkit-shell surfac
   assert.match(topHtml, /updateConsolidatedPill/);
   assert.match(wsMenuHtml, /modeZen/);
   assert.match(wsMenuHtml, /modeUprizeos/);
+  assert.match(wsMenuHtml, /id="toggleHotbarBtn"/, "Windows workspace menu must expose 1-click Action Bar / Hotbar toggle (awnix0 #62 parity)");
+  assert.match(wsMenuHtml, /id="toggleRightBtn"/, "Windows workspace menu must expose 1-click Right Rail toggle");
+  const checkinPs1 = fs.readFileSync(path.join(UI_ROOT, "desktop", "windows", "aither-windows-fleet-checkin.ps1"), "utf8");
+  assert.match(checkinPs1, /Test-DeskProcessStale/, "Windows fleet-checkin must detect and restart stale Electron processes behind HEAD");
+  assert.match(checkinPs1, /running_desk_commit/, "Windows fleet-checkin receipt must track running_desk_commit");
   assert.match(topHtml, /id:\s*"hearth"/);
   assert.match(topHtml, /id:\s*"gold"/);
 

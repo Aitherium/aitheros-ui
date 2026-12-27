@@ -346,6 +346,19 @@ def test_swipe_down_closer_live_implode_cancel_handoff_and_zen_taskbar_protectio
     assert g._is_pinch_ignored_client(desk_shell) is True
     assert g._is_pinch_ignored_client(aither_browser) is False
 
+    # SSO-launched web apps share the local-handoff Chrome app_id class but MUST remain
+    # first-class manageable/stageable/minimizable apps (only Aither taskbar is protected).
+    sso_fairies = {
+        "address": "0xfair",
+        "class": "chrome-app.aitherium.com__api_auth_local-handoff-Default",
+        "title": "FAIRIES — Frontier Artificial Intelligence Research in Ethical Sciences",
+        "pinned": False,
+        "workspace": {"id": 2, "name": "2"},
+    }
+    assert g._is_pinch_ignored_client(sso_fairies) is False
+    assert g._is_minimizable_client(sso_fairies) is True
+    assert g._is_closable_client(sso_fairies) is True
+
     dispatches: list[tuple[str, str]] = []
     batches: list[list[str]] = []
     monkeypatch.setattr(g, "load_config", lambda: dict(g.DEFAULT_CONFIG))

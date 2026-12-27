@@ -22,6 +22,7 @@
  */
 
 const { callTool, parseMaybeJson } = require("./gateway-mcp.cjs");
+const { internalCaOptionsForHost } = require("./internal-ca.cjs");
 
 const _http = require("node:http");
 const _https = require("node:https");
@@ -89,10 +90,8 @@ function postBase64Stt(targetUrl, b64, format, {
       method: "POST",
       headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) },
       timeout: effectiveTimeout,
+      ...(isHttps ? internalCaOptionsForHost(u.hostname) : {}),
     };
-    if (isHttps && (u.hostname === "127.0.0.1" || u.hostname === "localhost")) {
-      opts.rejectUnauthorized = false;
-    }
     const req = mod.request(opts, (res) => {
       let t = ""; res.setEncoding("utf8");
       res.on("data", (c) => { t += c; });
@@ -298,8 +297,8 @@ function _awnixVoiceHttpOk(urlStr, isHttps, timeoutMs = 1500) {
       const opts = {
         hostname: u.hostname, port: Number(u.port) || (isHttps ? 443 : 80),
         path: u.pathname + u.search, method: "GET", timeout: timeoutMs,
+        ...(isHttps ? internalCaOptionsForHost(u.hostname) : {}),
       };
-      if (isHttps) opts.rejectUnauthorized = false;
       req = mod.request(opts, (res) => { res.resume(); resolve(Number(res.statusCode) >= 200 && Number(res.statusCode) < 400); });
       req.on("timeout", () => { try { req.destroy(); } catch { /* ignore */ } resolve(false); });
       req.on("error", () => resolve(false));

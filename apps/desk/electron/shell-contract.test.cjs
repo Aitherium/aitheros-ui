@@ -28,7 +28,13 @@ test("shell-contract.json is valid and aligns main.cjs, living-desktop-window.cj
   assert.equal(contract.version, "1.0.0");
   assert.equal(contract.layers.shell.canonical_electron_entry, "apps/desk/electron/main.cjs");
   assert.equal(contract.layers.shell.primary_bridge_port, 47931);
+  assert.equal(contract.layers.shell.linux_overlay_unit, "awnix-shell-ui.service");
   assert.equal(contract.layers.runtime.awsh_port, 8362);
+  assert.equal(contract.layers.runtime.user_daemon_unit, "aitherd-user.service");
+  assert.equal(contract.layers.runtime.user_sock, "$XDG_RUNTIME_DIR/aither/user.sock");
+  assert.equal(contract.layers.runtime.user_port_default, 10001);
+  assert.equal(contract.layers.runtime.stt_unit, "awnix-stt.service");
+  assert.equal(contract.layers.runtime.stt_sock, "$XDG_RUNTIME_DIR/aither/stt.sock");
   assert.deepEqual(contract.native_desktop_hosts, ["desk", "awnix"]);
 
   // Duplicate unified fork must stay retired (single canonical Electron entrypoint)
@@ -43,12 +49,13 @@ test("shell-contract.json is valid and aligns main.cjs, living-desktop-window.cj
 
 test("bridge-server /terminal/open and /cmd honor first-party *.aitherium.com origins with PNA and reject evil origins", async (context) => {
   const calls = [];
+  const metas = [];
   const bridge = createBridgeServer({
     port: 0,
     onEvent: () => {},
     bridgeToken: "t",
     terminalHandler: (opts) => { calls.push(["terminal", opts]); return { ok: true, windowId: 1 }; },
-    cmdHandler: (req) => { calls.push(["cmd", req]); return { ok: true, action: req.action || req.cmd }; },
+    cmdHandler: (req, meta) => { calls.push(["cmd", req]); metas.push(meta); return { ok: true, action: req.action || req.cmd }; },
   });
   const address = await bridge.listen();
   context.after(() => bridge.close());
@@ -75,11 +82,29 @@ test("bridge-server /terminal/open and /cmd honor first-party *.aitherium.com or
   const openFiles = await requestServer(address, {
     path: "/cmd",
     method: "POST",
-    headers: { origin: "https://app.aitherium.com", "content-type": "application/json" },
-    body: JSON.stringify({ action: "files", cmd: "files" }),
+    headers: {
+      origin: "https://app.aitherium.com",
+      referer: "https://app.aitherium.com/os?token=should-strip#frag",
+      "user-agent": "ShellContractTest/1.0",
+      "sec-fetch-site": "cross-site",
+      "sec-fetch-mode": "cors",
+      authorization: "Bearer never-log-this",
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ action: "files", cmd: "files", source: "taskbar" }),
   });
   assert.equal(openFiles.status, 200);
   assert.equal(JSON.parse(openFiles.body).action, "files");
+  assert.equal(metas.length, 1);
+  assert.equal(metas[0].origin, "https://app.aitherium.com");
+  assert.equal(metas[0].referer, "https://app.aitherium.com/os");
+  assert.equal(metas[0].userAgent, "ShellContractTest/1.0");
+  assert.equal(metas[0].secFetchSite, "cross-site");
+  assert.equal(metas[0].secFetchMode, "cors");
+  assert.equal(metas[0].source, "taskbar");
+  assert.equal(JSON.stringify(metas[0]).includes("should-strip"), false);
+  assert.equal(JSON.stringify(metas[0]).includes("never-log-this"), false);
+  assert.deepEqual(calls[1][1], { action: "files", cmd: "files", url: "", cwd: "" });
 
   // Untrusted origin stays 403 fail-closed
   const evil = await requestServer(address, {

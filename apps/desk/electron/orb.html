@@ -676,9 +676,16 @@
   #nudge.expanded #n-extra { display: block; }
   #n-details { display: none; margin-top: 8px; padding: 9px 10px; border-radius: 10px;
     background: rgba(15,23,42,0.72); border: 1px solid rgba(148,163,184,0.22);
-    max-height: 280px; overflow-y: auto; scrollbar-width: thin;
+    max-height: 360px; overflow-y: auto; scrollbar-width: thin;
     scrollbar-color: rgba(255,255,255,0.2) transparent; }
   #nudge.details-open #n-details { display: block; }
+  #nudge.details-open #n-context { display: none; }
+  #n-sum .lbl, #n-details .nd-sum .lbl { font-weight: 600; color: #93c5fd; }
+  #n-nav { display: none; align-items: center; gap: 2px; flex: none; }
+  #n-nav.on { display: inline-flex; }
+  #n-nav button { border: 0; background: transparent; color: var(--fg-muted, #8b96ab); cursor: pointer;
+    font-size: 13px; line-height: 1; padding: 2px 5px; border-radius: 5px; }
+  #n-nav button:hover { background: rgba(255,255,255,0.08); color: var(--fg, #e6edf3); }
   #n-details .nd-meta { font: 10.5px/1.35 var(--font-mono, Consolas, monospace);
     color: var(--fg-muted, #94a3b8); margin-bottom: 6px; word-break: break-all; }
   #n-details .nd-sum { font: 12px/1.48 var(--font-sans, system-ui); color: #e2e8f0;
@@ -2122,6 +2129,8 @@
     document.body.innerHTML = '<div id="nudge" class="gone">'
       + '<div id="n-head"><span id="n-dot"></span><span id="n-lead"></span>'
       + '<span id="n-more" data-tip="See everything that is waiting" aria-label="See everything that is waiting"></span>'
+      + '<span id="n-nav"><button id="n-prev" type="button" data-tip="Previous card" aria-label="Previous card">&#8249;</button>'
+      + '<button id="n-next" type="button" data-tip="Next card" aria-label="Next card">&#8250;</button></span>'
       + '<button id="n-x" data-tip="Later: I will bring it back in an hour" aria-label="Later: I will bring it back in an hour">&#10005;</button></div>'
       + '<div id="n-title"></div><div id="n-old"></div><div id="n-need" data-tip="Open the card" aria-label="Open the card"></div><div id="n-why"></div>'
       + '<div id="n-context"><div id="n-sum"></div><ul id="n-facts"></ul></div>'
@@ -2264,6 +2273,26 @@
     const extraEl = document.getElementById("n-extra");
     const detailsEl = document.getElementById("n-details");
     const detailToggles = [];
+    const navEl = document.getElementById("n-nav");
+    const prevBtn = document.getElementById("n-prev");
+    const nextBtn = document.getElementById("n-next");
+    const SUMMARY_LBL_RE = /^(Who|Subject|They wrote|Diagnosis|Evidence|Open questions|Note|Severity|Recommended|FAILING|Impact|Error):\s*/i;
+    function appendStructuredText(parent, text) {
+      const lines = String(text || "").split("\n");
+      lines.forEach((line, idx) => {
+        if (idx > 0) parent.append(document.createTextNode("\n"));
+        const m = SUMMARY_LBL_RE.exec(line);
+        if (m) {
+          const span = document.createElement("span");
+          span.className = "lbl";
+          span.textContent = m[0];
+          parent.append(span);
+          appendLinkifiedText(parent, line.slice(m[0].length));
+        } else {
+          appendLinkifiedText(parent, line);
+        }
+      });
+    }
     function appendLinkifiedText(parent, text) {
       const urlRe = /https?:\/\/[^\s<>"'`)\]]+/gi;
       let lastIdx = 0;
@@ -2317,7 +2346,7 @@
       if (fullSum) {
         const sEl = document.createElement("div");
         sEl.className = "nd-sum";
-        appendLinkifiedText(sEl, fullSum);
+        appendStructuredText(sEl, fullSum);
         detailsEl.append(sEl);
       }
 
@@ -2362,7 +2391,6 @@
       foot.className = "nd-foot";
       foot.append(
         button("Open in Decisions", "link", () => api.nudgeAct("open"), "Open this card in the AitherOS Decisions window"),
-        button("Hide details", "link", () => setDetailsOpen(false), "Collapse inline details"),
       );
       detailsEl.append(foot);
     }
@@ -2389,6 +2417,7 @@
       // The true count ("99+" past that), and a door to the whole list.
       moreEl.textContent = v.more > 0 ? `${v.moreLabel || `${v.more > 99 ? "99+" : v.more} more waiting`} ›` : "";
       moreEl.style.display = v.more > 0 ? "" : "none";
+      navEl.classList.toggle("on", v.more > 0);
       const oldEl = document.getElementById("n-old");
       oldEl.textContent = v.old || "";
       oldEl.style.display = v.old ? "" : "none";
@@ -2409,7 +2438,8 @@
       const sumNorm = norm(rawSum);
       const titleNorm = norm(v.title);
       const showSum = rawSum && !(sumNorm && titleNorm && (sumNorm === titleNorm || titleNorm.startsWith(sumNorm)));
-      sumEl.textContent = showSum ? rawSum : "";
+      sumEl.textContent = "";
+      if (showSum) appendStructuredText(sumEl, rawSum);
       sumEl.style.display = showSum ? "" : "none";
       factsEl.textContent = "";
       const factUrlRe = /https?:\/\/[^\s<>"'`)\]]+/gi;
@@ -2606,6 +2636,8 @@
       });
     }
     moreEl.addEventListener("click", (e) => { e.stopPropagation(); api.nudgeAct("more"); });
+    prevBtn.addEventListener("click", (e) => { e.stopPropagation(); api.nudgeAct("prev"); });
+    nextBtn.addEventListener("click", (e) => { e.stopPropagation(); api.nudgeAct("next"); });
     needEl.addEventListener("click", (e) => { e.stopPropagation(); toggleInlineDetails(); });
     document.getElementById("n-x").addEventListener("click", (e) => { e.stopPropagation(); api.nudgeAct("later"); });
     // Drag to move the whisper card: left-drag on header bar OR middle-drag anywhere
@@ -2630,7 +2662,7 @@
     }
     headEl.addEventListener("pointerdown", (e) => {
       if (e.button !== 0) return;
-      if (e.target && e.target.closest && e.target.closest("#n-more, #n-x")) return;
+      if (e.target && e.target.closest && e.target.closest("#n-more, #n-nav, #n-x")) return;
       beginNudgeDrag(e, "move");
     });
     box.addEventListener("pointerdown", (e) => {

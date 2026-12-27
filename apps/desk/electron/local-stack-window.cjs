@@ -11,7 +11,7 @@ const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { LocalStack } = require("./local-stack.cjs");
 
-function createLocalStackWindow({ BrowserWindow, ipcMain, shell, dataDir, log = () => {} }) {
+function createLocalStackWindow({ BrowserWindow, ipcMain, shell, dataDir, openSetup, log = () => {} }) {
   let win = null;
   const stack = new LocalStack({
     spawn,
@@ -32,6 +32,11 @@ function createLocalStackWindow({ BrowserWindow, ipcMain, shell, dataDir, log = 
     return stack.snapshot();
   });
   ipcMain.on("local-stack:close", (event) => { if (mine(event)) win.close(); });
+  ipcMain.on("local-stack:open-setup", (event) => {
+    if (!mine(event)) return;
+    if (typeof openSetup === "function") openSetup();
+    if (win && !win.isDestroyed()) win.close();
+  });
 
   function open() {
     if (win && !win.isDestroyed()) {

@@ -27,6 +27,7 @@ Control socket ($XDG_RUNTIME_DIR/awnix-hearth-desktop.sock):
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import ctypes
 import http.server
 import importlib.machinery
@@ -40,6 +41,7 @@ import shutil
 import signal
 import socket
 import socketserver
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -65,6 +67,120 @@ for _lib in (
         break
     except OSError:
         continue
+
+_wm_self_dir = str(Path(__file__).resolve().parent)
+if _wm_self_dir in sys.path:
+    sys.path.remove(_wm_self_dir)
+sys.path.insert(0, _wm_self_dir)
+_wm_local_bin = Path.home() / ".local" / "bin"
+if _wm_local_bin.is_dir() and str(_wm_local_bin) not in sys.path:
+    sys.path.append(str(_wm_local_bin))
+try:
+    import awnix_wm as _awnix_wm  # type: ignore
+except Exception:
+    _awnix_wm = None
+
+try:
+    import awnix_win_controls as _wc  # type: ignore
+except Exception:
+    _wc = None
+
+WIN_CONTROLS_PATHS: Tuple[str, ...] = (
+    "/api/win/close",
+    "/api/win/minimize",
+    "/api/win/fullscreen",
+    "/api/win/drag_start",
+    "/api/win/drag_move",
+)
+WIN_CLASS_HINTS: Tuple[str, ...] = (
+    "awnix-hearth-desktop",
+    "com.aitherium.awnix.hearthdesktop",
+)
+WIN_TITLE_HINTS: Tuple[str, ...] = ("Aither Hearth",)
+
+_FALLBACK_WIN_CSS = (
+    ".win-controls{display:flex;align-items:center;gap:2px;margin-left:4px;padding-left:8px;"
+    "border-left:1px solid rgba(255,255,255,.08);flex-shrink:0}"
+    ".win-btn{width:28px;height:26px;display:inline-flex;align-items:center;justify-content:center;"
+    "background:transparent;color:#9096a2;border:none;border-radius:5px;font-size:12px;cursor:pointer;padding:0}"
+    ".win-btn:hover{background:#1f2228;color:#e6e8ec}"
+    ".win-btn.win-close:hover{background:#c94a53;color:#fff}"
+)
+_FALLBACK_WIN_HTML = (
+    '<div class="win-controls" aria-label="Window controls">'
+    '<button class="win-btn" id="btn-win-min" type="button" title="Minimize">─</button>'
+    '<button class="win-btn" id="btn-win-max" type="button" title="Maximize / Restore">□</button>'
+    '<button class="win-btn win-close" id="btn-win-close" type="button" title="Close (Ctrl+W)">✕</button>'
+    "</div>"
+)
+_FALLBACK_MODAL_HTML = (
+    '<div id="awnix-modal" role="dialog" aria-modal="true" style="display:none;position:fixed;inset:0;'
+    'align-items:center;justify-content:center;background:rgba(0,0,0,.56);z-index:300">'
+    '<div style="width:min(400px,92vw);background:#16181c;border:1px solid rgba(255,255,255,.16);border-radius:8px;padding:16px">'
+    '<div id="awnix-modal-title" style="font-size:14px;font-weight:600;color:#e6e8ec"></div>'
+    '<div id="awnix-modal-msg" style="font-size:12.5px;color:#9096a2;display:none"></div>'
+    '<input id="awnix-modal-input" type="text" style="display:none;width:100%;margin-top:8px" />'
+    '<div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px">'
+    '<button id="awnix-modal-cancel" type="button">Cancel</button>'
+    '<button id="awnix-modal-ok" type="button">Confirm</button></div></div></div>'
+)
+
+
+def _win_send_bytes(handler: Any, code: int, body: bytes, ctype: str = "application/json") -> bool:
+    if _wc is not None and hasattr(_wc, "send_bytes_safe"):
+        return bool(_wc.send_bytes_safe(handler, code, body, ctype))
+    try:
+        handler.send_response(code)
+        handler.send_header("Content-Type", ctype)
+        handler.send_header("Content-Length", str(len(body)))
+        handler.send_header("Cache-Control", "no-store")
+        handler.end_headers()
+        handler.wfile.write(body)
+        return True
+    except (BrokenPipeError, ConnectionResetError, OSError):
+        return False
+
+
+def _win_handle(path: str) -> Tuple[int, Dict[str, Any]]:
+    if _wc is not None and hasattr(_wc, "handle_win_control"):
+        return _wc.handle_win_control(
+            path,
+            class_hints=WIN_CLASS_HINTS,
+            title_hints=WIN_TITLE_HINTS,
+            wm_module=_awnix_wm,
+        )
+    return 503, {"ok": False, "error": "awnix_win_controls unavailable"}
+
+
+def _inject_win_controls(html_doc: str) -> str:
+    css = getattr(_wc, "WIN_CONTROLS_CSS", _FALLBACK_WIN_CSS) if _wc is not None else _FALLBACK_WIN_CSS
+    controls = getattr(_wc, "WIN_CONTROLS_HTML", _FALLBACK_WIN_HTML) if _wc is not None else _FALLBACK_WIN_HTML
+    modal = getattr(_wc, "MODAL_HTML", _FALLBACK_MODAL_HTML) if _wc is not None else _FALLBACK_MODAL_HTML
+    js = getattr(_wc, "WIN_CONTROLS_JS", "") if _wc is not None else ""
+    out = html_doc
+    if ".win-controls" not in out:
+        extra_css = (
+            css
+            + "\n.hearth-win-controls{position:fixed;top:38px;right:14px;z-index:90;"
+            "background:var(--surface,#16181c);border:1px solid var(--line,rgba(255,255,255,.08));"
+            "border-radius:8px;padding:2px 4px;opacity:.35;transition:opacity .15s ease}"
+            ".hearth-win-controls:hover{opacity:1}\n"
+        )
+        if "</head>" in out:
+            out = out.replace("</head>", f"<style>{extra_css}</style></head>", 1)
+    tail = ""
+    if 'id="btn-win-close"' not in out:
+        tail += f'<div class="hearth-win-controls">{controls}</div>'
+    if 'id="awnix-modal"' not in out:
+        tail += modal
+    if js and "__awnixWinControlsInit" not in out:
+        tail += f"<script>{js}</script>"
+    if tail:
+        if "</body>" in out:
+            out = out.replace("</body>", f"{tail}</body>", 1)
+        else:
+            out += tail
+    return out
 
 DEFAULT_LOCAL_PORT = int(os.environ.get("HEARTH_LOCAL_PORT", "47942"))
 AWDIVE_LOCAL_URL = os.environ.get("AWDIVE_LOCAL_URL", "http://127.0.0.1:9452").rstrip("/")
@@ -292,7 +408,12 @@ def _hex_rgb(hex_color: str, fallback: Tuple[float, float, float] = (0.96, 0.64,
 
 def is_trusted_hearth_origin(uri: str) -> bool:
     """Allow native Hearth bridge actions strictly from loopback 127.0.0.1 / localhost."""
-    parsed = urllib.parse.urlparse(str(uri or "").strip())
+    try:
+        parsed = urllib.parse.urlparse(str(uri or "").strip())
+    except ValueError:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
     host = (parsed.hostname or "").lower()
     return parsed.scheme in ("http", "https") and host in ("127.0.0.1", "localhost", "::1")
 
@@ -312,10 +433,15 @@ def resolve_hearth_web_dir(
         candidates.append(explicit)
     if env_dir:
         candidates.append(Path(env_dir).expanduser())
-    candidates.extend([
-        sdir / HEARTH_WEB_DIR_NAME,
-        h / ".local" / "share" / "awnix" / HEARTH_WEB_DIR_NAME,
-    ])
+    share_dir = h / ".local" / "share" / "awnix" / HEARTH_WEB_DIR_NAME
+    sibling_dir = sdir / HEARTH_WEB_DIR_NAME
+    if sdir.name == "bin":
+        # Installed binary (e.g. ~/.local/bin/awnix-hearth-desktop):
+        # fleet-checkin syncs hearth-web/ into ~/.local/share/awnix/hearth-web,
+        # so always prefer it over any legacy ~/.local/bin/hearth-web copy.
+        candidates.extend([share_dir, sibling_dir])
+    else:
+        candidates.extend([sibling_dir, share_dir])
     for cand in candidates:
         try:
             if cand.is_dir() and (cand / "index.html").is_file():
@@ -915,7 +1041,10 @@ SHELL_PROFILES: Dict[str, Dict[str, Any]] = {
         "stage": "hearth",
         "label": "HomeOS",
         "tier": "Home",
-        "subtitle": "Start with a seed",
+        "default_ai": "gobbonet",
+        "default_ai_label": "GobboNet",
+        "default_ai_url": "http://127.0.0.1:4196",
+        "subtitle": "GobboNet Local-First Companion",
         "bottom_pad": 0,
         "palette": {
             "bg_void": "#040303",
@@ -931,23 +1060,29 @@ SHELL_PROFILES: Dict[str, Dict[str, Any]] = {
         "stage": "aitheros",
         "label": "AitherOS",
         "tier": "Command",
-        "subtitle": "Expanded Command",
+        "default_ai": "awcopilot",
+        "default_ai_label": "awcopilot",
+        "default_ai_url": "http://127.0.0.1:47931",
+        "subtitle": "awcopilot · AitherOne · openAW",
         "bottom_pad": 64,
         "palette": {
-            "bg_void": "#05070c",
-            "bg_mid": "#060c14",
-            "bg_center": "#091826",
-            "primary": "#00e5ff",
-            "secondary": "#8b5cf6",
-            "highlight": "#67f0ff",
-            "card_bg": "rgba(9, 14, 24, 0.90)",
+            "bg_void": "#111214",
+            "bg_mid": "#16181c",
+            "bg_center": "#1f2228",
+            "primary": "#6ea8fe",
+            "secondary": "#9096a2",
+            "highlight": "#9cc2fe",
+            "card_bg": "rgba(22, 24, 28, 0.94)",
         },
     },
     "uprizeos": {
         "stage": "uprizeos",
         "label": "UprizeOS",
         "tier": "Spatial",
-        "subtitle": "3D Workspace",
+        "default_ai": "spatial-agentic",
+        "default_ai_label": "Spatial A2UI · awkit",
+        "default_ai_url": "http://127.0.0.1:47940",
+        "subtitle": "Spatial OS · Gesture · Voice · A2UI · awkit",
         "bottom_pad": 64,
         "palette": {
             "bg_void": "#030508",
@@ -957,6 +1092,27 @@ SHELL_PROFILES: Dict[str, Dict[str, Any]] = {
             "secondary": "#38bdf8",
             "highlight": "#6ee7b7",
             "card_bg": "rgba(8, 16, 18, 0.90)",
+        },
+    },
+    "fairies": {
+        "stage": "fairies",
+        "label": "FAIRIES",
+        "tier": "HPC",
+        "default_ai": "awzeal-cluster",
+        "default_ai_label": "awzeal-core · 3FS KV · MoLoRA",
+        "default_ai_url": "http://127.0.0.1:47942",
+        "hpc_url": "http://127.0.0.1:47942/hpc",
+        "web_url": "https://fairies.space/",
+        "subtitle": "Tier 4 HPC · Supercomputer Cluster OS (fairies.space)",
+        "bottom_pad": 0,
+        "palette": {
+            "bg_void": "#03040a",
+            "bg_mid": "#060917",
+            "bg_center": "#0d1228",
+            "primary": "#e8b04a",
+            "secondary": "#38bdf8",
+            "highlight": "#ffd479",
+            "card_bg": "rgba(10, 14, 28, 0.92)",
         },
     },
     "zen": {
@@ -1040,6 +1196,526 @@ def load_active_shell_profile(home: Optional[Path] = None) -> Dict[str, Any]:
     }
 
 
+_FAIRIES_HW_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}
+_FAIRIES_GENESIS_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}
+_HEARTH_MESH_GPU = ""
+try:
+    from awnix_mesh_config import get_gpu_host as _get_hearth_gpu_host
+    _HEARTH_MESH_GPU = _get_hearth_gpu_host()
+except Exception:
+    _HEARTH_MESH_GPU = os.environ.get("AWNIX_5090_HOST", "").strip()
+
+_GENESIS_DEFAULT_URLS = tuple(
+    u for u in (
+        f"https://{_HEARTH_MESH_GPU}:8001" if _HEARTH_MESH_GPU else "",
+        "https://127.0.0.1:8001",
+    ) if u
+)
+_MODELFORGE_DEFAULT_URLS = tuple(
+    u for u in (
+        f"http://{_HEARTH_MESH_GPU}:8242" if _HEARTH_MESH_GPU else "",
+        "http://127.0.0.1:8242",
+    ) if u
+)
+_VEIL_MESH_DEFAULT_URL = f"http://{_HEARTH_MESH_GPU}:3000" if _HEARTH_MESH_GPU else ""
+_VEIL_PUBLIC_DEFAULT_URL = "https://app.aitherium.com"
+
+
+def _fairies_tls_context(url: str) -> Optional[ssl.SSLContext]:
+    """Return an SSLContext trusting the Aither internal CA (or mesh/loopback TLS)."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https":
+        return None
+    for ca_path in (
+        Path("/etc/aither/tls/ca.crt"),
+        Path("/etc/aither/certs/ca.crt"),
+        Path.home() / ".aither" / "certs" / "ca.crt",
+    ):
+        try:
+            if ca_path.is_file():
+                return ssl.create_default_context(cafile=str(ca_path))
+        except Exception:
+            continue
+    host = (parsed.hostname or "").lower()
+    if host in ("127.0.0.1", "localhost", "::1") or host.startswith("100.64."):
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+    return ssl.create_default_context()
+
+
+def _fairies_http_get_json(url: str, timeout: float = 1.6) -> Optional[Dict[str, Any]]:
+    """Bounded GET JSON helper for live AitherGenesis / AitherModelForge discovery."""
+    try:
+        req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
+        ctx = _fairies_tls_context(url)
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            if resp.status != 200:
+                return None
+            raw = resp.read(262144).decode("utf-8", errors="ignore")
+        parsed = json.loads(raw or "{}")
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def _fairies_http_is_live(url: str, timeout: float = 1.0) -> bool:
+    """Fast liveness check for mesh-direct AitherVeil."""
+    try:
+        req = urllib.request.Request(url, headers={"Accept": "text/html,application/json"}, method="GET")
+        ctx = _fairies_tls_context(url)
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            return 200 <= int(resp.status) < 400
+    except Exception:
+        return False
+
+
+def _probe_production_genesis_and_veil(*, force: bool = False) -> Dict[str, Any]:
+    """Probe live production AitherGenesis (:8001), ModelForge (:8242), and AitherVeil (:3000)."""
+    now = time.monotonic()
+    if not force and _FAIRIES_GENESIS_CACHE["data"] is not None and (now - float(_FAIRIES_GENESIS_CACHE["ts"])) < 5.0:
+        return dict(_FAIRIES_GENESIS_CACHE["data"])
+
+    env_veil = (os.environ.get("AITHER_VEIL_URL") or "").strip().rstrip("/")
+    env_genesis = (os.environ.get("AITHER_GENESIS_URL") or os.environ.get("GENESIS_URL") or "").strip().rstrip("/")
+    env_mf = (os.environ.get("AITHER_MODELFORGE_URL") or "").strip().rstrip("/")
+
+    default_res: Dict[str, Any] = {
+        "genesis": {
+            "reachable": False,
+            "url": env_genesis or _GENESIS_DEFAULT_URLS[0],
+            "health": None,
+            "cluster_nodes": [],
+            "cluster_summary": None,
+            "gpu_fleet": None,
+            "os_tiers": None,
+            "fabric": None,
+        },
+        "veil": {
+            "base_url": env_veil or _VEIL_PUBLIC_DEFAULT_URL,
+            "fairies_url": f"{env_veil or _VEIL_PUBLIC_DEFAULT_URL}/fairies",
+            "fabric_url": f"{env_veil or _VEIL_PUBLIC_DEFAULT_URL}/fairies?tab=fabric",
+            "neuralnet_url": f"{env_veil or _VEIL_PUBLIC_DEFAULT_URL}/neuralnet",
+            "registry_url": f"{env_veil or _VEIL_PUBLIC_DEFAULT_URL}/registry",
+            "flow_url": f"{env_veil or _VEIL_PUBLIC_DEFAULT_URL}/os?app=flow",
+            "os_url": f"{env_veil or _VEIL_PUBLIC_DEFAULT_URL}/os",
+            "fleet_url": f"{env_veil or _VEIL_PUBLIC_DEFAULT_URL}/mission-control?tab=fleet",
+            "model_forge_url": f"{env_veil or _VEIL_PUBLIC_DEFAULT_URL}/forge/models",
+            "mesh_direct": False,
+        },
+    }
+
+    if os.environ.get("AITHER_TEST_OFFLINE") == "1" or (
+        not env_genesis and not env_veil and not shutil.which("tailscale")
+    ):
+        _FAIRIES_GENESIS_CACHE["ts"] = now
+        _FAIRIES_GENESIS_CACHE["data"] = default_res
+        return dict(default_res)
+
+    # 1. Discover live Genesis (:8001) + overlap Production AitherVeil check (:3000)
+    genesis_candidates = ([env_genesis] if env_genesis else []) + [
+        u for u in _GENESIS_DEFAULT_URLS if u != env_genesis
+    ]
+    live_genesis_url: Optional[str] = None
+    genesis_health: Optional[Dict[str, Any]] = None
+
+    cluster_nodes: List[Dict[str, Any]] = []
+    cluster_summary: Optional[Dict[str, Any]] = None
+    gpu_fleet: Optional[Dict[str, Any]] = None
+    os_tiers: Optional[Dict[str, Any]] = None
+    fabric: Optional[Dict[str, Any]] = None
+
+    veil_base = env_veil or _VEIL_PUBLIC_DEFAULT_URL
+    mesh_direct = False
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+        veil_fut = (
+            pool.submit(_fairies_http_is_live, f"{_VEIL_MESH_DEFAULT_URL}/fairies", 0.55)
+            if not env_veil
+            else None
+        )
+
+        for cand in genesis_candidates:
+            h = _fairies_http_get_json(f"{cand}/health", timeout=0.6)
+            if h is not None:
+                live_genesis_url = cand
+                genesis_health = h
+                break
+
+        if live_genesis_url:
+            f_nodes = pool.submit(_fairies_http_get_json, f"{live_genesis_url}/cluster/nodes", 0.85)
+            f_gpu = pool.submit(_fairies_http_get_json, f"{live_genesis_url}/gpu-fleet/status", 0.85)
+            f_tiers = pool.submit(_fairies_http_get_json, f"{live_genesis_url}/model-forge/os-tiers", 0.85)
+            f_fabric = pool.submit(_fairies_http_get_json, f"{live_genesis_url}/cluster/fabric", 0.85)
+
+            cn = f_nodes.result()
+            if isinstance(cn, dict):
+                if isinstance(cn.get("nodes"), list):
+                    cluster_nodes = cn["nodes"][:12]
+                if isinstance(cn.get("summary"), dict):
+                    cluster_summary = cn["summary"]
+            gf = f_gpu.result()
+            if isinstance(gf, dict) and isinstance(gf.get("fleet"), dict):
+                gpu_fleet = gf
+            ot = f_tiers.result()
+            if isinstance(ot, dict) and ot.get("ok"):
+                os_tiers = ot
+            fb = f_fabric.result()
+            if isinstance(fb, dict) and fb.get("ok"):
+                fabric = fb
+
+        if os_tiers is None:
+            mf_candidates = ([env_mf] if env_mf else []) + [u for u in _MODELFORGE_DEFAULT_URLS if u != env_mf]
+            for mf_u in mf_candidates:
+                ot = _fairies_http_get_json(f"{mf_u}/api/forge/os-tiers", timeout=0.6)
+                if isinstance(ot, dict) and ot.get("ok"):
+                    os_tiers = ot
+                    break
+
+        if veil_fut is not None:
+            try:
+                if veil_fut.result(timeout=0.7):
+                    veil_base = _VEIL_MESH_DEFAULT_URL
+                    mesh_direct = True
+            except Exception:
+                pass
+
+    result = {
+        "genesis": {
+            "reachable": live_genesis_url is not None,
+            "url": live_genesis_url or (env_genesis or _GENESIS_DEFAULT_URLS[0]),
+            "health": genesis_health,
+            "cluster_nodes": cluster_nodes,
+            "cluster_summary": cluster_summary,
+            "gpu_fleet": gpu_fleet,
+            "os_tiers": os_tiers,
+            "fabric": fabric,
+        },
+        "veil": {
+            "base_url": veil_base,
+            "fairies_url": f"{veil_base}/fairies",
+            "fabric_url": f"{veil_base}/fairies?tab=fabric",
+            "neuralnet_url": f"{veil_base}/neuralnet",
+            "registry_url": f"{veil_base}/registry",
+            "flow_url": f"{veil_base}/os?app=flow",
+            "os_url": f"{veil_base}/os",
+            "fleet_url": f"{veil_base}/mission-control?tab=fleet",
+            "model_forge_url": f"{veil_base}/forge/models",
+            "mesh_direct": mesh_direct,
+        },
+    }
+    _FAIRIES_GENESIS_CACHE["ts"] = now
+    _FAIRIES_GENESIS_CACHE["data"] = result
+    return dict(result)
+
+
+def _resolve_production_veil_url(path: str = "/fairies") -> str:
+    """Resolve the active production AitherVeil URL (mesh-direct or app.aitherium.com)."""
+    info = _probe_production_genesis_and_veil()
+    base = str((info.get("veil") or {}).get("base_url") or _VEIL_PUBLIC_DEFAULT_URL).rstrip("/")
+    clean = path if path.startswith("/") else f"/{path}"
+    return f"{base}{clean}"
+
+
+def _probe_local_hpc_hardware() -> Dict[str, Any]:
+    """Fast cached (<5s) local GPU/CPU/RAM probe for the FAIRIES Supercomputer Cluster HUD."""
+    now = time.monotonic()
+    if _FAIRIES_HW_CACHE["data"] is not None and (now - float(_FAIRIES_HW_CACHE["ts"])) < 5.0:
+        return dict(_FAIRIES_HW_CACHE["data"])
+    mem_total_gib = 0.0
+    mem_avail_gib = 0.0
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("MemTotal:"):
+                mem_total_gib = round(int(line.split()[1]) / (1024 * 1024), 1)
+            elif line.startswith("MemAvailable:"):
+                mem_avail_gib = round(int(line.split()[1]) / (1024 * 1024), 1)
+    except Exception:
+        pass
+    gpus: List[Dict[str, Any]] = []
+    if os.environ.get("AITHER_TEST_OFFLINE") != "1" and shutil.which("nvidia-smi"):
+        try:
+            out = subprocess.check_output(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu",
+                    "--format=csv,noheader,nounits",
+                ],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=1.2,
+            )
+            for row in out.strip().splitlines():
+                cols = [c.strip() for c in row.split(",")]
+                if len(cols) >= 5:
+                    gpus.append({
+                        "name": cols[0],
+                        "vram_used_mib": int(float(cols[1] or 0)),
+                        "vram_total_mib": int(float(cols[2] or 0)),
+                        "util_pct": int(float(cols[3] or 0)),
+                        "temp_c": int(float(cols[4] or 0)),
+                    })
+        except Exception:
+            pass
+    hw = {
+        "cpu_cores": int(os.cpu_count() or 0),
+        "ram_total_gib": mem_total_gib,
+        "ram_avail_gib": mem_avail_gib,
+        "ram_used_gib": round(max(0.0, mem_total_gib - mem_avail_gib), 1) if mem_total_gib else 0.0,
+        "gpus": gpus,
+    }
+    _FAIRIES_HW_CACHE["ts"] = now
+    _FAIRIES_HW_CACHE["data"] = hw
+    return dict(hw)
+
+
+def _rank_fairies_peer(peer: Dict[str, Any]) -> Tuple[int, int, str]:
+    """Prioritize heavy compute peers (DGX, desktops, awnix/garg nodes) ahead of infra relays."""
+    online_rank = 0 if peer.get("online", True) else 1
+    name = str(peer.get("name") or "").lower()
+    kind = str(peer.get("role") or "").lower()
+    if "dgx" in name or kind == "dgx":
+        tier = 0
+    elif "desktop" in name or "5090" in name or kind == "desktop":
+        tier = 1
+    elif "awnix" in name or "garg" in name or "mediaforge" in name:
+        tier = 2
+    elif "aws" in name or "mesh" in name or "subnet" in name:
+        tier = 4
+    else:
+        tier = 3
+    return (online_rank, tier, name)
+
+
+def build_fairies_cluster_payload(home: Optional[Path] = None) -> Dict[str, Any]:
+    """Return local FAIRIES Tier 4 HPC Cluster spec & verified silicon receipts merged with live telemetry."""
+    snap = collect_hearth_snapshot()
+    hw = _probe_local_hpc_hardware()
+    mesh = snap.get("mesh") if isinstance(snap.get("mesh"), dict) else {}
+    hostname = str(snap.get("hostname") or snap.get("host") or socket.gethostname())
+    peers_raw: List[Dict[str, Any]] = []
+    if isinstance(snap.get("devices"), list) and snap.get("devices"):
+        peers_raw = [d for d in snap["devices"] if isinstance(d, dict) and not d.get("self")]
+    elif isinstance(mesh.get("peers"), list) and mesh.get("peers"):
+        peers_raw = [p for p in mesh["peers"] if isinstance(p, dict) and not p.get("self")]
+    elif isinstance(mesh.get("nodes"), list) and mesh.get("nodes"):
+        peers_raw = [
+            n for n in mesh["nodes"]
+            if isinstance(n, dict) and not str(n.get("id") or "").startswith("local-")
+        ]
+    mesh_peers: List[Dict[str, Any]] = []
+    seen_peers: set = set()
+    for pr in peers_raw:
+        pname = str(pr.get("name") or pr.get("hostname") or pr.get("label") or pr.get("id") or "peer").strip()
+        if not pname or pname.lower() in seen_peers or pname.lower() == hostname.lower():
+            continue
+        seen_peers.add(pname.lower())
+        lat_raw = pr.get("latency_ms")
+        lat_val = round(float(lat_raw), 1) if isinstance(lat_raw, (int, float)) else None
+        mesh_peers.append({
+            "name": pname,
+            "ip": str(pr.get("ip") or pr.get("mesh_ip") or ""),
+            "online": bool(pr.get("online", True)),
+            "self": bool(pr.get("self", False)),
+            "role": str(pr.get("role") or pr.get("kind") or pr.get("os") or "compute"),
+            "latency_ms": lat_val,
+        })
+    mesh_peers.sort(key=_rank_fairies_peer)
+    mesh_peers = mesh_peers[:12]
+    prod = _probe_production_genesis_and_veil()
+    return {
+        "ok": True,
+        "source": "awnix-hearth-desktop-local",
+        "brand": "FAIRIES",
+        "full_name": "FAIRIES · AitherOS HPC & Supercomputer Cluster Edition (Local)",
+        "genesis": prod["genesis"],
+        "veil": prod["veil"],
+        "local_node": {
+            "hostname": hostname,
+            "online_peers": int(mesh.get("online_peers") or snap.get("online_peers") or sum(1 for p in mesh_peers if p.get("online"))),
+            "mesh_connected": bool(mesh.get("connected", False) or len(mesh_peers) > 0),
+            "peers": mesh_peers,
+            "hardware": hw,
+            "services": snap.get("services") or {},
+            "hpc_url": f"http://127.0.0.1:{DEFAULT_LOCAL_PORT}/hpc",
+            "desktop_url": f"http://127.0.0.1:{DEFAULT_LOCAL_PORT}/",
+        },
+        "silicon_receipts": [
+            {
+                "id": "h100-2x",
+                "label": "2× NVIDIA H100 (Datacenter Burst)",
+                "memory_gib": 160,
+                "interconnect": "NVLink / InfiniBand",
+                "model": "AitherApex-552B-PTQ1_0-MoTE (121 GiB) / LB2 (47.0 GiB)",
+                "batch1_tps": 68.9,
+                "batch1_range": "62.6–68.9 tok/s",
+                "notes": "Single-stream batch=1 measured decode on 552B MoE; zero PyTorch runtime overhead.",
+            },
+            {
+                "id": "pro6000-4x",
+                "label": "4× RTX PRO 6000 Blackwell Supernode",
+                "memory_gib": 384,
+                "interconnect": "NVLink · 7.17 TB/s aggregate HBM/GDDR7",
+                "model": "AitherApex-552B + Full Forge / Trainer / Media-Forge Offload",
+                "batch1_tps": 95.0,
+                "batch1_range": "supernode-offload profile (cluster.yaml)",
+                "notes": "Sovereign 64-core / 256 GiB RAM / 384 GiB VRAM supernode profile (4×96 GiB Blackwell).",
+            },
+            {
+                "id": "gb10-unified",
+                "label": "GB10 Unified Memory Node (ARM64 128 GiB)",
+                "memory_gib": 128,
+                "interconnect": "Coherent Unified Memory + 10.77.0.0/16 Mesh",
+                "model": "AitherZeal-35B (8.81 GiB) · AitherApex-284B (63.01 GiB) · Bonsai 2.5 27B",
+                "batch1_tps": 121.1,
+                "batch1_range": "60.0–121.1 tok/s (35B) · 23.8–24.3 tok/s (284B)",
+                "notes": "4×256K = 1.04M unified context in 17.38 GiB; CPU-only N=20 swarm hits 165.83 tok/s agg in 939.7 MiB PSS.",
+            },
+            {
+                "id": "blackwell-desktop",
+                "label": "Blackwell Desktop GPU Node (32 GiB sm_120)",
+                "memory_gib": 32,
+                "interconnect": "GDDR7 1.79 TB/s + 1 GbE/10 GbE LAN",
+                "model": "AitherZeal-35B v2 (8.81 GiB) · awzeal-d zero-libc ELF (15.8 KB)",
+                "batch1_tps": 174.37,
+                "batch1_range": "174.37 tok/s B=1 · 492.6 tok/s TensorCore prefill (12.3×)",
+                "notes": "9.97 GiB VRAM for 27B × 8 users × 32K = 262K ctx via 1.58-bit TurboQuant KV (7.76×).",
+            },
+            {
+                "id": "lan-3tier-284b",
+                "label": "Heterogeneous 3-Tier LAN Cluster (1 GbE)",
+                "memory_gib": 281,
+                "interconnect": "Ordinary 1 GbE LAN + WireGuard AitherMesh",
+                "model": "284B MoE Split Across 3 Memory Tiers",
+                "batch1_tps": 23.6,
+                "batch1_range": "23.6 tok/s B=1 (1–2% network transport cost)",
+                "notes": "Proves sparse MoE placement + awcache/KVHolder prefix reuse eliminates datacenter lock-in.",
+            },
+        ],
+        "kernel_planes": {
+            "os_provisioning": "awnix immutable bootc + awboot UEFI/iPXE HTTP boot (105 MB/s LAN · greenboot rollback)",
+            "inference_kernel": "awzeal-core (15.8 KB x86-64 / 8.76 KiB ARM64 static ELF · zero libc · CUDA/HIP/Vulkan)",
+            "tiered_kv_store": "awzeal-3fs (clean-room C11 io_uring + O_DIRECT + ReadBinPacker + AW3FSKV1 CRC32C + TurboQuant KV)",
+            "mesh_and_control": "AitherMesh (WireGuard 10.77.0.0/16) + awsh / awdk / awrun / awpool + AitherCore Certified MoLoRA",
+        },
+        "ts": round(time.time(), 2),
+    }
+
+
+def build_fairies_certifications_payload() -> Dict[str, Any]:
+    """Return verified FAIRIES Certified MoLoRA receipts plus live local cartridge presence check."""
+    local_cart = Path("/srv/aither-models/cartridges/fairies/sealed/fairies.lora.gguf")
+    local_present = local_cart.is_file()
+    local_bytes = local_cart.stat().st_size if local_present else 36404960
+    return {
+        "ok": True,
+        "source": "awnix-hearth-desktop-local",
+        "local_fairies_cartridge_present": local_present,
+        "base_model": {
+            "name": "AitherCore-14B-Hadamard-Mixed",
+            "file": "AitherCore-14B-Hadamard-Mixed.gguf",
+            "bytes": 6484511712,
+            "gib": 6.04,
+            "aitherbench_score": 0.6823,
+            "batch1_tps_rtx5070": 28.6,
+        },
+        "cartridges": [
+            {
+                "id": "fairies-hpc",
+                "credential": "FAIRIES-T4",
+                "title": "Tier 4 FAIRIES HPC Cluster Cartridge",
+                "alias": "aithercore/fairies",
+                "file": "fairies.lora.gguf",
+                "bytes": local_bytes,
+                "mib": round(local_bytes / (1024 * 1024), 2),
+                "before_pct": None,
+                "after_pct": None,
+                "delta_pp": None,
+                "sanity_before_pct": 100.0,
+                "sanity_after_pct": 100.0,
+                "overlap_items": 0,
+                "batch1_tps": 28.6,
+                "ttft_ms": 290.0,
+                "status": "PROMOTED" if local_present else "SEALED_RECEIPT",
+            },
+            {
+                "id": "coding",
+                "credential": "ACSE-1",
+                "title": "Software Engineering & Verification",
+                "alias": "aithercore/coding",
+                "file": "AitherCore-14B-Coding-LoRA.gguf",
+                "bytes": 121931456,
+                "mib": 116.28,
+                "before_pct": 41.67,
+                "after_pct": 69.44,
+                "delta_pp": 27.77,
+                "sanity_before_pct": 100.0,
+                "sanity_after_pct": 100.0,
+                "overlap_items": 345,
+                "batch1_tps": 28.19,
+                "ttft_ms": 323.89,
+                "status": "PROMOTED",
+            },
+            {
+                "id": "business-ops",
+                "credential": "ACBO-1",
+                "title": "Business Ops, CRM & Financial Controls",
+                "alias": "aithercore/business-ops",
+                "file": "AitherCore-14B-BusinessOps-LoRA.gguf",
+                "bytes": 121931456,
+                "mib": 116.28,
+                "before_pct": 38.46,
+                "after_pct": 50.0,
+                "delta_pp": 11.54,
+                "sanity_before_pct": 100.0,
+                "sanity_after_pct": 100.0,
+                "overlap_items": 345,
+                "batch1_tps": 27.97,
+                "ttft_ms": 283.3,
+                "status": "PROMOTED",
+            },
+            {
+                "id": "engineering",
+                "credential": "ACIE-1",
+                "title": "Infra, Security & Multi-Hardware Silicon",
+                "alias": "aithercore/engineering",
+                "file": "AitherCore-14B-Engineering-LoRA.gguf",
+                "bytes": 121931456,
+                "mib": 116.28,
+                "before_pct": 28.57,
+                "after_pct": 25.0,
+                "delta_pp": -3.57,
+                "sanity_before_pct": 100.0,
+                "sanity_after_pct": 100.0,
+                "overlap_items": 345,
+                "batch1_tps": 27.46,
+                "ttft_ms": 275.25,
+                "status": "RECERTIFY_QUEUED",
+            },
+            {
+                "id": "multimedia",
+                "credential": "ACME-1",
+                "title": "3D Render Pipelines & Data Visualization",
+                "alias": "aithercore/multimedia",
+                "file": "AitherCore-14B-Multimedia-LoRA.gguf",
+                "bytes": 121931456,
+                "mib": 116.28,
+                "before_pct": None,
+                "after_pct": None,
+                "delta_pp": None,
+                "sanity_before_pct": 100.0,
+                "sanity_after_pct": 100.0,
+                "overlap_items": 345,
+                "batch1_tps": None,
+                "ttft_ms": None,
+                "status": "FORGED_VERIFIED",
+            },
+        ],
+        "ts": round(time.time(), 2),
+    }
+
+
 def resolve_hearth_action(action: str, payload: Optional[Dict[str, Any]] = None, *, home: Optional[Path] = None) -> Optional[List[str]]:
     """Map allowlisted Hearth UI actions to safe argv lists (zero arbitrary shell execution)."""
     act = str(action or "").strip().lower()
@@ -1053,7 +1729,7 @@ def resolve_hearth_action(action: str, payload: Optional[Dict[str, Any]] = None,
         return [str(lbin / "awnix-a2ui-host"), "spawn", prompt]
     if act == "shell.switch":
         target = str(p.get("target") or "").strip().lower()
-        if target in ("aitheros", "hearth", "uprizeos"):
+        if target in ("aitheros", "hearth", "uprizeos", "fairies"):
             return [str(lbin / "aither-desktop"), "set-ui", target, "--open"]
         if target == "zen":
             return [str(lbin / "aither-desktop"), "set-layout", "zen"]
@@ -1083,9 +1759,15 @@ def resolve_hearth_action(action: str, payload: Optional[Dict[str, Any]] = None,
             "browser": [str(lbin / "awnix-browser")],
             "files": [str(lbin / "awnix-strata-files")],
             "aitherone": [str(lbin / "awnix-aitherone")],
+            "artcraft": [str(lbin / "awnix-artcraft")],
+            "iris": [str(lbin / "awnix-iris")],
+            "eusyra-studio": [str(lbin / "awnix-eusyra-studio")],
             "mail": [str(lbin / "awnix-open-app"), "https://127.0.0.1:8205/", "aither-mail"],
             "proton-mail": [str(lbin / "awnix-proton-mail")],
-            "chat": [str(lbin / "awnix-chat")],
+            "gobbonet": [str(lbin / "awnix-gobbonet")],
+            "awcopilot": [str(lbin / "awdesk")],
+            "copilot": [str(lbin / "awdesk")],
+            "chat": [str(lbin / "awnix-gobbonet")] if load_active_shell_profile().get("stage") == "hearth" else [str(lbin / "awdesk")],
             "decisions": [str(lbin / "awnix-decisions")],
             "theme-studio": [str(lbin / "awnix-theme-studio")],
             "wallpaper": [str(lbin / "awnix-theme-studio")],
@@ -1094,6 +1776,18 @@ def resolve_hearth_action(action: str, payload: Optional[Dict[str, Any]] = None,
             "record": [str(lbin / "awnix-record")],
             "system-care": [str(lbin / "awnix-settings"), "--tab", "care"],
             "stage-toggle": [str(lbin / "awnix-stage"), "toggle"],
+            "fairies-hpc": [str(lbin / "awnix-open-app"), "http://127.0.0.1:47942/hpc", "fairies-hpc"],
+            "fairies-veil": [str(lbin / "awnix-open-app"), _resolve_production_veil_url("/fairies"), "fairies-veil"],
+            "fairies-fabric": [str(lbin / "awnix-open-app"), _resolve_production_veil_url("/fairies?tab=fabric"), "fairies-fabric"],
+            "veil-neuralnet": [str(lbin / "awnix-open-app"), _resolve_production_veil_url("/neuralnet"), "aitherveil-neuralnet"],
+            "veil-registry": [str(lbin / "awnix-open-app"), _resolve_production_veil_url("/registry"), "aitherveil-registry"],
+            "veil-flow": [str(lbin / "awnix-open-app"), _resolve_production_veil_url("/os?app=flow"), "aitherveil-flow"],
+            "veil-os": [str(lbin / "awnix-open-app"), _resolve_production_veil_url("/os"), "aitherveil-os"],
+            "veil-fleet": [str(lbin / "awnix-open-app"), _resolve_production_veil_url("/mission-control?tab=fleet"), "aitherveil-fleet"],
+            "veil-model-forge": [str(lbin / "awnix-open-app"), _resolve_production_veil_url("/forge/models"), "aitherveil-model-forge"],
+            "fairies-web": [str(lbin / "awnix-open-app"), "https://fairies.space/", "fairies-space"],
+            "ops-board": [str(lbin / "awnix-open-app"), "http://127.0.0.1:9446/ops", "ops-board"],
+            "swarm-board": [str(lbin / "awnix-open-app"), "http://127.0.0.1:9446/swarm", "swarm-board"],
             "lock": ["hyprlock"],
         }
         return mapping.get(app)
@@ -1648,7 +2342,12 @@ def _hearth_salescompel_create_deal(body: Dict[str, Any], home: Optional[Path] =
         deal_payload = {
             "name": str(body.get("name") or body.get("title") or "New Deal").strip(),
             "account_name": str(body.get("account_name") or body.get("account") or body.get("company") or "").strip(),
-            "amount": float(body.get("amount") or body.get("value") or 0),
+            "amount": _hearth_safe_float(
+                body.get("amount") if body.get("amount") not in (None, "") else body.get("value"),
+                0.0,
+                min_val=0.0,
+                field="amount",
+            ),
             "stage": str(body.get("stage") or "prospecting").strip(),
             "owner": str(body.get("owner") or "").strip(),
             "notes": str(body.get("notes") or "").strip(),
@@ -1695,7 +2394,7 @@ def _hearth_search_web(body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
     q = str(body.get("query") or body.get("q") or "").strip()
     if not q:
         return 400, {"ok": False, "error": "query is required", "results": [], "count": 0}
-    limit = max(1, min(25, int(body.get("limit") or 8)))
+    limit = min(25, _hearth_safe_int(body.get("limit"), 8, min_val=1, field="limit"))
 
     def _fallback() -> Tuple[int, Dict[str, Any]]:
         ok_s, code_s, data_s = _http_json_local(
@@ -1713,7 +2412,7 @@ def _hearth_search_deep(body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
     q = str(body.get("query") or body.get("q") or "").strip()
     if not q:
         return 400, {"ok": False, "error": "query is required", "results": [], "count": 0}
-    limit = max(1, min(20, int(body.get("limit") or 8)))
+    limit = min(20, _hearth_safe_int(body.get("limit"), 8, min_val=1, field="limit"))
 
     def _fallback() -> Tuple[int, Dict[str, Any]]:
         ok_s, code_s, data_s = _http_json_local(
@@ -1744,7 +2443,7 @@ def _hearth_search_unified(
     else:
         scopes = ["personal", "company"]
     include = body.get("include") if isinstance(body.get("include"), list) else ["nexus", "awm", "awgraph", "web"]
-    limit = max(1, min(40, int(body.get("limit") or 12)))
+    limit = min(40, _hearth_safe_int(body.get("limit"), 12, min_val=1, field="limit"))
     payload: Dict[str, Any] = {"query": q, "scopes": scopes or ["personal"], "include": include, "limit": limit}
     if body.get("workspace_id"):
         payload["workspace_id"] = str(body["workspace_id"]).strip()
@@ -2359,6 +3058,64 @@ class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
 
 
+def _hearth_safe_int(
+    val: Any,
+    default: int,
+    *,
+    min_val: int = 1,
+    max_val: Optional[int] = None,
+    field: str = "value",
+) -> int:
+    if val is None or val == "":
+        v = int(default)
+    elif isinstance(val, bool):
+        raise ValueError(f"Invalid {field}")
+    elif isinstance(val, float):
+        if math.isnan(val) or math.isinf(val) or not val.is_integer():
+            raise ValueError(f"Invalid {field}")
+        v = int(val)
+    elif isinstance(val, int):
+        v = val
+    elif isinstance(val, str):
+        s = val.strip()
+        if not s:
+            v = int(default)
+        else:
+            try:
+                v = int(s, 10)
+            except ValueError as exc:
+                raise ValueError(f"Invalid {field}") from exc
+    else:
+        raise ValueError(f"Invalid {field}")
+    if v < min_val or (max_val is not None and v > max_val):
+        raise ValueError(f"Invalid {field}")
+    return v
+
+
+def _hearth_safe_float(
+    val: Any,
+    default: float = 0.0,
+    *,
+    min_val: Optional[float] = None,
+    max_val: Optional[float] = None,
+    field: str = "value",
+) -> float:
+    if val is None or val == "":
+        v = float(default)
+    elif isinstance(val, bool):
+        raise ValueError(f"Invalid {field}")
+    else:
+        try:
+            v = float(val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid {field}") from exc
+    if math.isnan(v) or math.isinf(v):
+        raise ValueError(f"Invalid {field}")
+    if (min_val is not None and v < min_val) or (max_val is not None and v > max_val):
+        raise ValueError(f"Invalid {field}")
+    return v
+
+
 class HearthLocalWebServer:
     """Loopback-only HTTP server for hearth-web/ static assets + SameSite/Origin-checked Spaces API."""
 
@@ -2413,8 +3170,14 @@ class HearthLocalWebServer:
             def _check_loopback_security(self, mutating: bool = False) -> bool:
                 host_hdr = str(self.headers.get("Host") or "").strip().lower()
                 if host_hdr:
-                    host_only = host_hdr.split(":")[0]
-                    if host_only not in ("127.0.0.1", "localhost", "[::1]"):
+                    if "@" in host_hdr or "/" in host_hdr or "\\" in host_hdr:
+                        self._send_json({"ok": False, "error": "Forbidden host"}, code=403)
+                        return False
+                    try:
+                        host_only = (urllib.parse.urlsplit("//" + host_hdr).hostname or "").strip().lower()
+                    except ValueError:
+                        host_only = ""
+                    if host_only not in ("127.0.0.1", "localhost", "::1"):
                         self._send_json({"ok": False, "error": "Forbidden host"}, code=403)
                         return False
                 if mutating:
@@ -2430,34 +3193,58 @@ class HearthLocalWebServer:
 
             def _send_json(self, payload: Dict[str, Any], code: int = 200) -> None:
                 raw = json.dumps(payload).encode("utf-8")
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("X-Content-Type-Options", "nosniff")
-                origin = str(self.headers.get("Origin") or "").strip()
-                if origin and is_trusted_hearth_origin(origin):
-                    self.send_header("Access-Control-Allow-Origin", origin)
-                    self.send_header("Vary", "Origin")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
+                try:
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    origin = str(self.headers.get("Origin") or "").strip()
+                    if origin and is_trusted_hearth_origin(origin):
+                        self.send_header("Access-Control-Allow-Origin", origin)
+                        self.send_header("Vary", "Origin")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
 
             def _send_text(self, text: str, content_type: str = "text/plain; charset=utf-8", code: int = 200) -> None:
                 raw = text.encode("utf-8")
-                self.send_response(code)
-                self.send_header("Content-Type", content_type)
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
+                try:
+                    self.send_response(code)
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
 
             def _read_json_body(self) -> Optional[Dict[str, Any]]:
-                try:
-                    length = int(self.headers.get("Content-Length") or 0)
-                except ValueError:
+                raw_cl = self.headers.get("Content-Length")
+                if raw_cl is not None and str(raw_cl).strip() != "":
+                    cl_s = str(raw_cl).strip()
+                    if not (cl_s.isascii() and cl_s.isdigit()):
+                        self._send_json({"ok": False, "error": "Invalid Content-Length"}, code=400)
+                        return None
+                    length = int(cl_s)
+                    if length > 262144:
+                        self._send_json({"ok": False, "error": "Payload too large"}, code=413)
+                        return None
+                else:
                     length = 0
-                raw = self.rfile.read(min(max(0, length), 262144)).decode("utf-8", errors="ignore")
+                try:
+                    raw = (
+                        self.rfile.read(length).decode("utf-8")
+                        if length > 0
+                        else ""
+                    )
+                except UnicodeDecodeError:
+                    self._send_json({"ok": False, "error": "Invalid UTF-8"}, code=400)
+                    return None
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return None
                 if not raw.strip():
                     return {}
                 try:
@@ -2472,17 +3259,20 @@ class HearthLocalWebServer:
 
             def do_OPTIONS(self) -> None:
                 origin = str(self.headers.get("Origin") or "").strip()
-                if origin and not is_trusted_hearth_origin(origin):
-                    self.send_response(403)
+                try:
+                    if origin and not is_trusted_hearth_origin(origin):
+                        self.send_response(403)
+                        self.end_headers()
+                        return
+                    self.send_response(204)
+                    if origin:
+                        self.send_header("Access-Control-Allow-Origin", origin)
+                        self.send_header("Vary", "Origin")
+                    self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+                    self.send_header("Access-Control-Allow-Headers", "Content-Type")
                     self.end_headers()
-                    return
-                self.send_response(204)
-                if origin:
-                    self.send_header("Access-Control-Allow-Origin", origin)
-                    self.send_header("Vary", "Origin")
-                self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type")
-                self.end_headers()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
 
             def do_GET(self) -> None:
                 if not self._check_loopback_security(mutating=False):
@@ -2647,11 +3437,24 @@ class HearthLocalWebServer:
                     self._send_json({"ok": True, "card": card, "data": data})
                     return
 
+                if path_clean == "/api/cluster":
+                    self._send_json(build_fairies_cluster_payload(home=outer.home))
+                    return
+
+                if path_clean == "/api/certifications":
+                    self._send_json(build_fairies_certifications_payload())
+                    return
+
                 # Serve static files from hearth-web/
                 if outer.web_dir is None or not outer.web_dir.is_dir():
                     self._send_text("hearth-web static assets not installed", code=404)
                     return
-                rel = urllib.parse.unquote(path_clean.lstrip("/")) or "index.html"
+                if path_clean in ("/hpc", "/hpc/"):
+                    rel = "hpc.html"
+                elif path_clean in ("/desktop", "/desktop/"):
+                    rel = "index.html"
+                else:
+                    rel = urllib.parse.unquote(path_clean.lstrip("/")) or "index.html"
                 candidate = (outer.web_dir / rel).resolve()
                 try:
                     candidate.relative_to(outer.web_dir)
@@ -2671,13 +3474,18 @@ class HearthLocalWebServer:
                 elif candidate.suffix == ".html":
                     ctype = "text/html; charset=utf-8"
                 raw = candidate.read_bytes()
-                self.send_response(200)
-                self.send_header("Content-Type", ctype or "application/octet-stream")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
+                if candidate.name in ("index.html", "hpc.html"):
+                    raw = _inject_win_controls(raw.decode("utf-8", errors="replace")).encode("utf-8")
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", ctype or "application/octet-stream")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
 
             def do_POST(self) -> None:
                 if not self._check_loopback_security(mutating=True):
@@ -2687,7 +3495,14 @@ class HearthLocalWebServer:
                 body = self._read_json_body()
                 if body is None:
                     return
+                try:
+                    self._handle_post(path_clean, body)
+                except ValueError as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, code=400)
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": f"internal error: {type(exc).__name__}"}, code=500)
 
+            def _handle_post(self, path_clean: str, body: Dict[str, Any]) -> None:
                 if path_clean in ("/api/grow", "/api/spaces"):
                     prompt = " ".join(str(body.get("prompt") or body.get("title") or "").split()).strip()
                     if not prompt:
@@ -2770,7 +3585,7 @@ class HearthLocalWebServer:
                     else:
                         scopes_list = ["personal", "company"]
                     ws_id = str(body.get("workspace_id") or "").strip()
-                    lim = int(body.get("limit") or 20)
+                    lim = _hearth_safe_int(body.get("limit"), 20, min_val=1, field="limit")
                     res = _hearth_brain_search(
                         q,
                         scopes=scopes_list,
@@ -2945,6 +3760,11 @@ class HearthLocalWebServer:
                     self._send_json(res_bd, code=code_bd)
                     return
 
+                if path_clean == "/api/win" or path_clean.startswith("/api/win/"):
+                    code_w, res_w = _win_handle(path_clean)
+                    self._send_json(res_w, code=code_w)
+                    return
+
                 if path_clean == "/api/action":
                     act = str(body.get("action") or "").strip()
                     pl = body.get("payload") if isinstance(body.get("payload"), dict) else {}
@@ -2989,14 +3809,24 @@ class HearthLocalWebServer:
                             card.pop("pos", None)
                             card_dirty = True
                         elif isinstance(pos, dict) and "nx" in pos and "ny" in pos:
+                            raw_nx, raw_ny = pos["nx"], pos["ny"]
+                            if isinstance(raw_nx, bool) or isinstance(raw_ny, bool):
+                                self._send_json({"ok": False, "error": "Invalid pos coordinates"}, code=400)
+                                return
                             try:
-                                card["pos"] = {
-                                    "nx": max(0.0, min(1.0, float(pos["nx"]))),
-                                    "ny": max(0.0, min(1.0, float(pos["ny"]))),
-                                }
-                                card_dirty = True
+                                nx_f = float(raw_nx)
+                                ny_f = float(raw_ny)
                             except (ValueError, TypeError):
-                                pass
+                                self._send_json({"ok": False, "error": "Invalid pos coordinates"}, code=400)
+                                return
+                            if not (math.isfinite(nx_f) and math.isfinite(ny_f)):
+                                self._send_json({"ok": False, "error": "Invalid pos coordinates"}, code=400)
+                                return
+                            card["pos"] = {
+                                "nx": max(0.0, min(1.0, nx_f)),
+                                "ny": max(0.0, min(1.0, ny_f)),
+                            }
+                            card_dirty = True
                     if isinstance(body.get("title"), str) and body["title"].strip():
                         card["title"] = body["title"].strip()[:36]
                         card_dirty = True
@@ -3062,16 +3892,10 @@ class HearthLocalWebServer:
 
 def _is_desktop_occluded() -> bool:
     """Return True when the active Hyprland workspace has a tiled or fullscreen window covering BOTTOM."""
-    if not shutil.which("hyprctl"):
+    if _awnix_wm is None:
         return False
     try:
-        ws_raw = subprocess.check_output(
-            ["hyprctl", "activeworkspace", "-j"],
-            text=True,
-            stderr=subprocess.DEVNULL,
-            timeout=0.35,
-        )
-        ws = json.loads(ws_raw or "{}")
+        ws = _awnix_wm.hypr_json(["activeworkspace"])
         if not isinstance(ws, dict):
             return False
         if ws.get("hasfullscreen"):
@@ -3079,13 +3903,7 @@ def _is_desktop_occluded() -> bool:
         if int(ws.get("windows") or 0) <= 0:
             return False
         ws_id = int(ws.get("id") or 0)
-        cl_raw = subprocess.check_output(
-            ["hyprctl", "clients", "-j"],
-            text=True,
-            stderr=subprocess.DEVNULL,
-            timeout=0.35,
-        )
-        for cl in json.loads(cl_raw or "[]"):
+        for cl in (_awnix_wm.list_clients() or []):
             if not isinstance(cl, dict) or not cl.get("mapped"):
                 continue
             c_ws = int((cl.get("workspace") or {}).get("id") or 0)
@@ -4061,15 +4879,20 @@ if _GTK_AVAILABLE:
                 bcr = cairo.Context(surf)
                 pat = cairo.RadialGradient(w * 0.50, h * 0.47, 12.0, w * 0.50, h * 0.48, max(w, h) * 0.64)
                 if stage == "aitheros":
-                    pat.add_color_stop_rgba(0.0, 0.035, 0.094, 0.149, 1.0)
-                    pat.add_color_stop_rgba(0.32, 0.024, 0.047, 0.078, 1.0)
-                    pat.add_color_stop_rgba(0.70, 0.020, 0.031, 0.059, 1.0)
-                    pat.add_color_stop_rgba(1.0, 0.020, 0.027, 0.047, 1.0)
+                    pat.add_color_stop_rgba(0.0, 0.122, 0.133, 0.157, 1.0)
+                    pat.add_color_stop_rgba(0.32, 0.086, 0.094, 0.110, 1.0)
+                    pat.add_color_stop_rgba(0.70, 0.075, 0.082, 0.094, 1.0)
+                    pat.add_color_stop_rgba(1.0, 0.067, 0.071, 0.078, 1.0)
                 elif stage == "uprizeos":
                     pat.add_color_stop_rgba(0.0, 0.031, 0.118, 0.110, 1.0)
                     pat.add_color_stop_rgba(0.35, 0.020, 0.051, 0.063, 1.0)
                     pat.add_color_stop_rgba(0.72, 0.016, 0.027, 0.039, 1.0)
                     pat.add_color_stop_rgba(1.0, 0.012, 0.018, 0.028, 1.0)
+                elif stage == "fairies":
+                    pat.add_color_stop_rgba(0.0, 0.051, 0.071, 0.157, 1.0)
+                    pat.add_color_stop_rgba(0.35, 0.024, 0.035, 0.090, 1.0)
+                    pat.add_color_stop_rgba(0.72, 0.016, 0.024, 0.063, 1.0)
+                    pat.add_color_stop_rgba(1.0, 0.012, 0.016, 0.039, 1.0)
                 else:
                     pat.add_color_stop_rgba(0.0, 0.082, 0.048, 0.032, 1.0)
                     pat.add_color_stop_rgba(0.32, 0.036, 0.023, 0.017, 1.0)
@@ -4082,7 +4905,13 @@ if _GTK_AVAILABLE:
                 step = 34
                 cx_g, cy_g = w * 0.50, h * 0.48
                 max_d = max(1.0, math.hypot(cx_g, cy_g))
-                dot_rgb = (0.0, 0.88, 1.0) if stage == "aitheros" else ((0.20, 0.83, 0.60) if stage == "uprizeos" else (0.96, 0.72, 0.46))
+                dot_rgb = (
+                    (0.431, 0.659, 0.996) if stage == "aitheros" else (
+                        (0.20, 0.83, 0.60) if stage == "uprizeos" else (
+                            (0.910, 0.690, 0.290) if stage == "fairies" else (0.96, 0.72, 0.46)
+                        )
+                    )
+                )
                 for gx in range(17, w, step):
                     dx = gx - cx_g
                     for gy in range(17, h, step):
@@ -4091,15 +4920,17 @@ if _GTK_AVAILABLE:
                         bcr.set_source_rgba(dot_rgb[0], dot_rgb[1], dot_rgb[2], alpha)
                         bcr.arc(gx, gy, 0.9, 0, math.tau)
                         bcr.fill()
-                if stage in ("aitheros", "uprizeos"):
+                if stage in ("aitheros", "uprizeos", "fairies"):
                     for si in range(72):
                         sx = ((si * 197 + 41) % max(1, w))
                         sy = ((si * 131 + 29) % max(1, h))
                         sr = 0.7 + (si % 3) * 0.45
                         if stage == "aitheros":
-                            scol = (0.96, 0.45, 0.71, 0.42) if si % 3 == 0 else (0.40, 0.94, 1.0, 0.48)
+                            scol = (0.565, 0.588, 0.635, 0.36) if si % 3 == 0 else (0.431, 0.659, 0.996, 0.42)
+                        elif stage == "fairies":
+                            scol = (0.910, 0.690, 0.290, 0.46) if si % 3 == 0 else (0.220, 0.741, 0.973, 0.42)
                         else:
-                            scol = (0.55, 0.36, 0.96, 0.44) if si % 3 == 0 else (0.20, 0.83, 0.60, 0.48)
+                            scol = (0.220, 0.741, 0.973, 0.42) if si % 3 == 0 else (0.20, 0.83, 0.60, 0.48)
                         bcr.set_source_rgba(*scol)
                         bcr.arc(sx, sy, sr, 0, math.tau)
                         bcr.fill()
@@ -4109,7 +4940,7 @@ if _GTK_AVAILABLE:
                 return surf
 
             def _draw_cairo_flame(cr: Any, fx: float, fy: float, t: float, mode: str) -> None:
-                """Multi-layer animated flame in Cairo (HomeOS warm hearth vs AitherOS electric cyan-blue + neon pink)."""
+                """Multi-layer animated flame in Cairo (HomeOS warm hearth vs AitherOS calm obsidian slate-blue)."""
                 is_aither = (mode == "aitheros")
                 flick1 = math.sin(t * 5.2) * 3.8 + math.cos(t * 8.4) * 1.6
                 flick2 = math.cos(t * 6.3 + 0.9) * 2.8
@@ -4117,8 +4948,8 @@ if _GTK_AVAILABLE:
                 # Outer aura
                 aura = cairo.RadialGradient(fx, fy - 12.0, 2.0, fx, fy - 12.0, 74.0 * breath)
                 if is_aither:
-                    aura.add_color_stop_rgba(0.0, 0.96, 0.45, 0.71, 0.42)
-                    aura.add_color_stop_rgba(0.45, 0.0, 0.89, 1.0, 0.22)
+                    aura.add_color_stop_rgba(0.0, 0.612, 0.761, 0.996, 0.36)
+                    aura.add_color_stop_rgba(0.45, 0.431, 0.659, 0.996, 0.20)
                     aura.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.0)
                 else:
                     aura.add_color_stop_rgba(0.0, 1.0, 0.82, 0.36, 0.44)
@@ -4143,9 +4974,9 @@ if _GTK_AVAILABLE:
                     cr.restore()
 
                 if is_aither:
-                    _tongue(1.08, flick1, 78.0, 32.0, [(0.0, (0.0, 0.72, 1.0, 0.90)), (0.55, (0.93, 0.28, 0.60, 0.82)), (1.0, (0.96, 0.45, 0.71, 0.05))])
-                    _tongue(0.78, -flick2, 60.0, 22.0, [(0.0, (0.0, 0.90, 1.0, 0.95)), (0.60, (0.55, 0.36, 0.96, 0.88)), (1.0, (0.96, 0.45, 0.71, 0.10))])
-                    _tongue(0.48, flick1 * 0.5, 42.0, 13.0, [(0.0, (1.0, 1.0, 1.0, 0.98)), (0.55, (0.40, 0.94, 1.0, 0.92)), (1.0, (0.98, 0.66, 0.83, 0.20))])
+                    _tongue(1.08, flick1, 78.0, 32.0, [(0.0, (0.310, 0.490, 0.780, 0.88)), (0.55, (0.431, 0.659, 0.996, 0.82)), (1.0, (0.565, 0.588, 0.635, 0.05))])
+                    _tongue(0.78, -flick2, 60.0, 22.0, [(0.0, (0.431, 0.659, 0.996, 0.94)), (0.60, (0.565, 0.588, 0.635, 0.84)), (1.0, (0.612, 0.761, 0.996, 0.10))])
+                    _tongue(0.48, flick1 * 0.5, 42.0, 13.0, [(0.0, (0.902, 0.910, 0.925, 0.98)), (0.55, (0.612, 0.761, 0.996, 0.90)), (1.0, (0.784, 0.804, 0.839, 0.20))])
                 else:
                     _tongue(1.06, flick1, 74.0, 30.0, [(0.0, (0.88, 0.34, 0.16, 0.90)), (0.52, (0.96, 0.60, 0.28, 0.86)), (1.0, (1.0, 0.82, 0.36, 0.06))])
                     _tongue(0.76, -flick2, 56.0, 21.0, [(0.0, (0.98, 0.64, 0.26, 0.95)), (0.60, (1.0, 0.84, 0.40, 0.90)), (1.0, (1.0, 0.95, 0.72, 0.14))])
@@ -4157,7 +4988,7 @@ if _GTK_AVAILABLE:
                     sx = fx + math.sin(t * 2.8 + sp_i * 1.9) * (10.0 + prog * 18.0)
                     sy = fy - 8.0 - prog * 96.0
                     sa = (1.0 - prog) * 0.85
-                    col = ((0.96, 0.45, 0.71, sa) if sp_i % 2 == 0 else (0.0, 0.90, 1.0, sa)) if is_aither else (1.0, 0.84, 0.46, sa)
+                    col = ((0.565, 0.588, 0.635, sa) if sp_i % 2 == 0 else (0.431, 0.659, 0.996, sa)) if is_aither else (1.0, 0.84, 0.46, sa)
                     cr.set_source_rgba(*col)
                     cr.arc(sx, sy, 1.4 + (1.0 - prog) * 1.6, 0, math.tau)
                     cr.fill()
@@ -4176,38 +5007,38 @@ if _GTK_AVAILABLE:
                 if is_empty_seed:
                     cx, cy = w * 0.50, h * 0.48
                     if stage == "aitheros":
-                        for rr, alpha, col in ((360.0, 0.055, (0.0, 0.90, 1.0)), (235.0, 0.08, (0.96, 0.45, 0.71)), (128.0, 0.13, (0.0, 0.90, 1.0))):
+                        for rr, alpha, col in ((360.0, 0.055, (0.431, 0.659, 0.996)), (235.0, 0.08, (0.565, 0.588, 0.635)), (128.0, 0.13, (0.431, 0.659, 0.996))):
                             cr.arc(cx, cy, rr, 0, math.tau)
                             cr.set_source_rgba(col[0], col[1], col[2], alpha)
                             cr.set_line_width(1.0)
                             cr.stroke()
-                        # Back half of dual cyan/pink planetary rings
+                        # Back half of dual calm-obsidian planetary rings
                         cr.save()
                         cr.translate(cx, cy + 6.0)
                         cr.rotate(-0.32)
                         cr.scale(1.0, 0.35)
                         cr.arc(0, 0, 86.0, math.pi, math.tau)
-                        cr.set_source_rgba(0.0, 0.90, 1.0, 0.56)
+                        cr.set_source_rgba(0.431, 0.659, 0.996, 0.56)
                         cr.set_line_width(1.8)
                         cr.stroke()
                         cr.arc(0, 0, 74.0, math.pi, math.tau)
-                        cr.set_source_rgba(0.96, 0.45, 0.71, 0.46)
+                        cr.set_source_rgba(0.565, 0.588, 0.635, 0.46)
                         cr.set_line_width(1.2)
                         cr.stroke()
                         cr.restore()
-                        # Obsidian crescent planet with cyan/pink rim light
+                        # Obsidian crescent planet with slate-blue rim light
                         pgrad = cairo.RadialGradient(cx - 14.0, cy - 8.0, 4.0, cx, cy + 6.0, 38.0)
-                        pgrad.add_color_stop_rgba(0.0, 0.07, 0.14, 0.23, 0.85)
-                        pgrad.add_color_stop_rgba(0.65, 0.04, 0.055, 0.11, 0.94)
-                        pgrad.add_color_stop_rgba(1.0, 0.93, 0.28, 0.60, 0.36)
+                        pgrad.add_color_stop_rgba(0.0, 0.122, 0.133, 0.157, 0.85)
+                        pgrad.add_color_stop_rgba(0.65, 0.086, 0.094, 0.110, 0.94)
+                        pgrad.add_color_stop_rgba(1.0, 0.431, 0.659, 0.996, 0.32)
                         cr.set_source(pgrad)
                         cr.arc(cx, cy + 6.0, 38.0, 0, math.tau)
                         cr.fill()
                         cr.arc(cx, cy + 6.0, 38.0, math.pi * 0.92, math.pi * 1.68)
-                        cr.set_source_rgba(0.40, 0.94, 1.0, 0.76)
+                        cr.set_source_rgba(0.612, 0.761, 0.996, 0.76)
                         cr.set_line_width(1.8)
                         cr.stroke()
-                        # Pink & blue plasma flame at planet heart
+                        # Calm slate-blue flame at planet heart
                         _draw_cairo_flame(cr, cx, cy - 4.0, ph, "aitheros")
                         # Front half of rings + orbiting moon
                         cr.save()
@@ -4215,27 +5046,27 @@ if _GTK_AVAILABLE:
                         cr.rotate(-0.32)
                         cr.scale(1.0, 0.35)
                         cr.arc(0, 0, 86.0, 0.0, math.pi)
-                        cr.set_source_rgba(0.0, 0.90, 1.0, 0.64)
+                        cr.set_source_rgba(0.431, 0.659, 0.996, 0.64)
                         cr.set_line_width(1.8)
                         cr.stroke()
                         cr.arc(0, 0, 74.0, 0.0, math.pi)
-                        cr.set_source_rgba(0.96, 0.45, 0.71, 0.52)
+                        cr.set_source_rgba(0.565, 0.588, 0.635, 0.52)
                         cr.set_line_width(1.2)
                         cr.stroke()
                         mx_p = math.cos(ph * 0.72) * 86.0
                         my_p = math.sin(ph * 0.72) * 86.0
                         cr.arc(mx_p, my_p, 8.0, 0, math.tau)
-                        cr.set_source_rgba(0.96, 0.45, 0.71, 0.88)
+                        cr.set_source_rgba(0.612, 0.761, 0.996, 0.88)
                         cr.fill()
                         cr.restore()
                         return
 
                     if stage == "uprizeos":
-                        # 3-arm emerald/cyan/violet spiral galaxy
+                        # 3-arm emerald/sky-blue/slate spiral galaxy
                         gcore = cairo.RadialGradient(cx, cy, 2.0, cx, cy, 190.0)
                         gcore.add_color_stop_rgba(0.0, 0.85, 1.0, 0.95, 0.55)
                         gcore.add_color_stop_rgba(0.28, 0.20, 0.83, 0.60, 0.26)
-                        gcore.add_color_stop_rgba(0.65, 0.55, 0.36, 0.96, 0.12)
+                        gcore.add_color_stop_rgba(0.65, 0.220, 0.741, 0.973, 0.12)
                         gcore.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.0)
                         cr.set_source(gcore)
                         cr.arc(cx, cy, 190.0, 0, math.tau)
@@ -4248,7 +5079,7 @@ if _GTK_AVAILABLE:
                                 a_arm = base_a + frac * 3.1
                                 px = cx + math.cos(a_arm) * r_arm
                                 py = cy + math.sin(a_arm) * r_arm * 0.62
-                                col = (0.20, 0.83, 0.60) if arm == 0 else ((0.0, 0.90, 1.0) if arm == 1 else (0.55, 0.36, 0.96))
+                                col = (0.20, 0.83, 0.60) if arm == 0 else ((0.220, 0.741, 0.973) if arm == 1 else (0.565, 0.588, 0.635))
                                 cr.set_source_rgba(col[0], col[1], col[2], (1.0 - frac) * 0.82)
                                 cr.arc(px, py, 1.4 + (1.0 - frac) * 2.6, 0, math.tau)
                                 cr.fill()

@@ -209,9 +209,24 @@ test("postBase64Stt preserves >= 50000 ms timeout for :8084 local AitherVoice fa
       return req;
     },
   };
-  const got = await postBase64Stt(LOCAL_AITHERVOICE_STT_URL, "UklGRg==", "wav", { httpsImpl: fakeHttps });
-  assert.equal(got, "hello from 8084");
-  assert.equal(seenOpts.length, 1);
-  assert.equal(seenOpts[0].timeout >= 50000, true, "postBase64Stt timeout must remain >= 50000ms");
-  assert.equal(seenOpts[0].rejectUnauthorized, false, "self-signed loopback cert allowed for 127.0.0.1:8084");
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vc-ca-"));
+  const caPath = path.join(tmpDir, "ca.pem");
+  fs.writeFileSync(caPath, "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n");
+  const prevCa = process.env.DESK_INTERNAL_CA;
+  process.env.DESK_INTERNAL_CA = caPath;
+  try {
+    const got = await postBase64Stt(LOCAL_AITHERVOICE_STT_URL, "UklGRg==", "wav", { httpsImpl: fakeHttps });
+    assert.equal(got, "hello from 8084");
+    assert.equal(seenOpts.length, 1);
+    assert.equal(seenOpts[0].timeout >= 50000, true, "postBase64Stt timeout must remain >= 50000ms");
+    assert.notEqual(seenOpts[0].rejectUnauthorized, false, "TLS verification must never be disabled");
+    assert.ok(Buffer.isBuffer(seenOpts[0].ca), "internal CA bundle must be wired into HTTPS request options");
+  } finally {
+    if (prevCa === undefined) delete process.env.DESK_INTERNAL_CA;
+    else process.env.DESK_INTERNAL_CA = prevCa;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

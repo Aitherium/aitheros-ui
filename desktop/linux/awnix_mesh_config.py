@@ -2,6 +2,8 @@
 """awnix_mesh_config.py — Shared zero-hardcoded-default mesh & tenant config helper.
 
 Reads optional user configuration from:
+  - Environment variables (AWNIX_SPARK_HOST, AWNIX_5090_HOST, AITHER_ROUTER_URL,
+    AITHER_MESH_PRIMARY_PEERS, AITHER_MESH_PEERS, AITHER_TENANTS_CONFIG, etc.)
   - ~/.aither/mesh.json
   - ~/.aither/fleet_nodes.json
   - ~/.config/awnix/fleet-peers.json
@@ -17,7 +19,7 @@ import json
 import os
 import socket
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 DEFAULT_MESH_TARGETS: Tuple[str, ...] = (
     "auto",
@@ -63,41 +65,69 @@ def _parse_mesh_env(path: Path) -> Dict[str, str]:
             k, v = line.split("=", 1)
             k = k.strip()
             v = v.strip().strip('"').strip("'")
-            if k:
+            if k and v:
                 out[k] = v
     except OSError:
         pass
     return out
 
 
-def load_mesh_config(home: Optional[Path] = None) -> Dict[str, Any]:
-    h = home if home is not None else Path.home()
-    cfg: Dict[str, Any] = {"peers": [], "hosts": {}, "endpoints": {}, "env": {}}
+_parse_env_file = _parse_mesh_env
 
-    mesh_json = h / ".aither" / "mesh.json"
-    if mesh_json.is_file():
-        try:
-            doc = json.loads(mesh_json.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(doc, dict):
-                if isinstance(doc.get("peers"), list):
-                    cfg["peers"].extend(p for p in doc["peers"] if isinstance(p, dict))
-                if isinstance(doc.get("hosts"), dict):
-                    cfg["hosts"].update(doc["hosts"])
-                if isinstance(doc.get("endpoints"), dict):
-                    cfg["endpoints"].update(doc["endpoints"])
-                if isinstance(doc.get("vision_endpoints"), list):
-                    cfg["vision_endpoints"] = [str(u).strip() for u in doc["vision_endpoints"] if str(u).strip()]
-                if isinstance(doc.get("default_send_peer"), str) and doc["default_send_peer"].strip():
-                    cfg["default_send_peer"] = doc["default_send_peer"].strip()
-        except Exception:
-            pass
+
+def _read_mesh_json(path: Path) -> Dict[str, Any]:
+    try:
+        if not path.is_file():
+            return {}
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _split_csv(val: str) -> List[str]:
+    if not val:
+        return []
+    low = val.strip().lower()
+    if low in ("off", "none", "0", "false"):
+        return []
+    return [part.strip() for part in val.split(",") if part.strip()]
+
+
+def load_mesh_config(
+    home: Optional[Path] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """Return normalized mesh configuration with zero hardcoded private IPs."""
+    h = Path(home) if home is not None else Path.home()
+    e: Mapping[str, str] = os.environ if env is None else env
+    file_env = _parse_mesh_env(h / ".config" / "awnix" / "mesh.env")
+    doc = _read_mesh_json(h / ".aither" / "mesh.json")
+
+    cfg: Dict[str, Any] = {
+        "peers": [],
+        "hosts": {},
+        "endpoints": {},
+        "env": file_env,
+    }
+
+    if isinstance(doc.get("peers"), list):
+        cfg["peers"].extend(p for p in doc["peers"] if isinstance(p, dict))
+    if isinstance(doc.get("hosts"), dict):
+        cfg["hosts"].update(doc["hosts"])
+    if isinstance(doc.get("endpoints"), dict):
+        cfg["endpoints"].update(doc["endpoints"])
+    if isinstance(doc.get("vision_endpoints"), list):
+        cfg["vision_endpoints"] = [str(u).strip() for u in doc["vision_endpoints"] if str(u).strip()]
+    if isinstance(doc.get("default_send_peer"), str) and doc["default_send_peer"].strip():
+        cfg["default_send_peer"] = doc["default_send_peer"].strip()
 
     for extra_path in (h / ".aither" / "fleet_nodes.json", h / ".config" / "awnix" / "fleet-peers.json"):
         if not extra_path.is_file():
             continue
         try:
-            doc = json.loads(extra_path.read_text(encoding="utf-8", errors="replace"))
-            rows = doc.get("nodes") if isinstance(doc, dict) else (doc if isinstance(doc, list) else [])
+            extra_doc = json.loads(extra_path.read_text(encoding="utf-8", errors="replace"))
+            rows = extra_doc.get("nodes") if isinstance(extra_doc, dict) else (extra_doc if isinstance(extra_doc, list) else [])
             if isinstance(rows, list):
                 for row in rows:
                     if isinstance(row, dict):
@@ -105,7 +135,68 @@ def load_mesh_config(home: Optional[Path] = None) -> Dict[str, Any]:
         except Exception:
             pass
 
-    cfg["env"] = _parse_mesh_env(h / ".config" / "awnix" / "mesh.env")
+    def _get(env_key: str, json_key: str) -> str:
+        val = str(e.get(env_key, "") or "").strip()
+        if val:
+            return val
+        val = str(file_env.get(env_key, "") or "").strip()
+        if val:
+            return val
+        raw = doc.get(json_key, "")
+        return str(raw).strip() if raw else ""
+
+    spark_host = _get("AWNIX_SPARK_HOST", "spark_host")
+    gpu_host = _get("AWNIX_5090_HOST", "gpu_host")
+    router_url = _get("AITHER_ROUTER_URL", "router_url")
+
+    peers_raw = (
+        str(e.get("AITHER_MESH_PRIMARY_PEERS", "") or "").strip()
+        or str(e.get("AITHER_MESH_PEERS", "") or "").strip()
+        or str(file_env.get("AITHER_MESH_PRIMARY_PEERS", "") or "").strip()
+        or str(file_env.get("AITHER_MESH_PEERS", "") or "").strip()
+    )
+    if peers_raw:
+        primary_peers = _split_csv(peers_raw)
+    else:
+        raw_peers = doc.get("primary_peers")
+        primary_peers = (
+            [str(p).strip() for p in raw_peers if str(p).strip()]
+            if isinstance(raw_peers, list)
+            else []
+        )
+
+    raw_nodes = doc.get("nodes")
+    nodes: List[Dict[str, str]] = []
+    if isinstance(raw_nodes, list):
+        for idx, item in enumerate(raw_nodes):
+            if isinstance(item, dict) and item.get("url"):
+                nodes.append({
+                    "id": str(item.get("id") or f"mesh-peer-{idx + 1}"),
+                    "label": str(item.get("label") or item.get("id") or f"Mesh Peer {idx + 1}"),
+                    "url": str(item["url"]).strip(),
+                })
+            elif isinstance(item, str) and item.strip():
+                host = item.strip()
+                url = host if host.startswith(("http://", "https://")) else f"http://{host}:8362"
+                nodes.append({
+                    "id": f"mesh-peer-{idx + 1}",
+                    "label": f"Mesh Peer ({host})",
+                    "url": url,
+                })
+    if not nodes and primary_peers:
+        for idx, host in enumerate(primary_peers):
+            url = host if host.startswith(("http://", "https://")) else f"http://{host}:8362"
+            nodes.append({
+                "id": f"mesh-peer-{idx + 1}",
+                "label": f"Mesh Peer ({host})",
+                "url": url,
+            })
+
+    cfg["spark_host"] = spark_host
+    cfg["gpu_host"] = gpu_host
+    cfg["router_url"] = router_url
+    cfg["primary_peers"] = primary_peers
+    cfg["nodes"] = nodes
     return cfg
 
 
@@ -118,9 +209,11 @@ def get_mesh_env_or_peer(
     scheme: str = "http",
     path: str = "",
     home: Optional[Path] = None,
+    env: Optional[Mapping[str, str]] = None,
 ) -> List[str]:
     """Return explicit env URLs plus matching user-configured peer URLs (empty by default)."""
     urls: List[str] = []
+    e: Mapping[str, str] = os.environ if env is None else env
 
     def _add(raw_val: str) -> None:
         s = str(raw_val or "").strip()
@@ -137,11 +230,11 @@ def get_mesh_env_or_peer(
         if s not in urls:
             urls.append(s)
 
-    cfg = load_mesh_config(home=home)
+    cfg = load_mesh_config(home=home, env=e)
     mesh_env = cfg.get("env") or {}
 
     for k in env_keys:
-        val = (os.environ.get(k) or mesh_env.get(k) or "").strip()
+        val = (str(e.get(k) or "") or str(mesh_env.get(k) or "")).strip()
         if not val:
             continue
         for part in val.split(","):
@@ -215,3 +308,23 @@ def load_tenant_profiles(home: Optional[Path] = None) -> Dict[str, Dict[str, Any
         except Exception:
             pass
     return {}
+
+
+def get_spark_host(home: Optional[Path] = None, env: Optional[Mapping[str, str]] = None) -> str:
+    return str(load_mesh_config(home=home, env=env)["spark_host"])
+
+
+def get_gpu_host(home: Optional[Path] = None, env: Optional[Mapping[str, str]] = None) -> str:
+    return str(load_mesh_config(home=home, env=env)["gpu_host"])
+
+
+def get_primary_peers(home: Optional[Path] = None, env: Optional[Mapping[str, str]] = None) -> List[str]:
+    return list(load_mesh_config(home=home, env=env)["primary_peers"])
+
+
+def get_mesh_nodes(home: Optional[Path] = None, env: Optional[Mapping[str, str]] = None) -> List[Dict[str, str]]:
+    return list(load_mesh_config(home=home, env=env)["nodes"])
+
+
+def get_router_url(home: Optional[Path] = None, env: Optional[Mapping[str, str]] = None) -> str:
+    return str(load_mesh_config(home=home, env=env)["router_url"])

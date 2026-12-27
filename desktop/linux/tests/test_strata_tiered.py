@@ -132,8 +132,16 @@ def test_strata_probe_urls_and_no_raw_hyprctl(monkeypatch, tmp_path):
     monkeypatch.delenv("AITHER_STRATA_URL", raising=False)
     monkeypatch.delenv("AITHER_STRATA_PEERS", raising=False)
     mod = _load_server_module("awnix_strata_probe_urls_test")
+    monkeypatch.delenv("AITHER_STRATA_URL", raising=False)
+    monkeypatch.delenv("AWNIX_5090_HOST", raising=False)
+    urls_default = mod._strata_probe_urls()
+    assert urls_default == ["https://127.0.0.1:8136"]
+    assert all("100.64.0." not in u for u in urls_default)
+    assert all(":8114" not in u for u in urls_default)
+    monkeypatch.setenv("AWNIX_5090_HOST", "198.51.100.2")
     urls = mod._strata_probe_urls()
-    assert urls == ["https://127.0.0.1:8136"]
+    assert "https://127.0.0.1:8136" in urls
+    assert "https://198.51.100.2:8136" in urls
     assert all("100.64.0." not in u for u in urls)
     assert all(":8114" not in u for u in urls)
     monkeypatch.setenv("AITHER_STRATA_URL", "https://100.64.254.2:8136")

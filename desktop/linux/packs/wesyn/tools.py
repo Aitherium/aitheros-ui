@@ -689,9 +689,13 @@ def wesyn_brain_query(
         return json.dumps(qdrant_res)
 
     # 3. Local TenantCompanyBrain fallback (matches core.appliance-ops)
-    env_aither_root = (os.environ.get("AITHEROS_ROOT") or os.environ.get("AITHER_REPO_ROOT") or "").strip()
-    extra_roots = [Path(env_aither_root).expanduser() / "AitherOS"] if env_aither_root else []
-    for root in extra_roots:
+    local_roots = []
+    for env_key in ("AITHEROS_ROOT", "AITHER_REPO_ROOT", "AITHEROS_REPO_ROOT"):
+        env_r = (os.environ.get(env_key) or "").strip()
+        if env_r:
+            local_roots.append(Path(env_r).expanduser() / "AitherOS")
+    local_roots.append(Path.home() / "AitherOS" / "AitherOS")
+    for root in local_roots:
         if root.exists() and str(root) not in sys.path:
             sys.path.insert(0, str(root))
     try:
@@ -888,6 +892,9 @@ def _locate_awzeal_tool_script(script_name: str, dest_dir: Path | None = None) -
     env_core = (os.environ.get("AWZEAL_CORE_DIR") or "").strip()
     if env_core:
         candidates.append(Path(env_core).expanduser() / "tools" / script_name)
+    env_aither = (os.environ.get("AITHEROS_ROOT") or os.environ.get("AITHER_REPO_ROOT") or "").strip()
+    if env_aither:
+        candidates.append(Path(env_aither).expanduser() / "awzeal-core" / "tools" / script_name)
     candidates.extend([
         Path.home() / ".aither" / "aitherzeal" / "tools" / script_name,
         Path("/opt/awzeal/tools") / script_name,

@@ -63,21 +63,47 @@ except Exception:
 STT_URL = f"http://127.0.0.1:{os.environ.get('AWNIX_STT_PORT', '10004')}/v1/audio/transcriptions"
 DESK_BASE = os.environ.get("AWDESK_URL", "http://127.0.0.1:47931").rstrip("/")
 DESK_DECISIONS_URL = f"{DESK_BASE}/decisions"
+AWXR_BASE = os.environ.get("AWXR_URL", f"http://127.0.0.1:{os.environ.get('AWXR_PORT', '9455')}").rstrip("/")
+AWXR_VOICE_CMD_URL = f"{AWXR_BASE}/api/xr/voice/command"
+AWXR_CONTEXT_URL = f"{AWXR_BASE}/api/xr/context"
 CLONER_URL = os.environ.get("AWVOICE_CLONER_URL", "http://127.0.0.1:8768").rstrip("/")
+def _fairy_mesh_hosts() -> Tuple[str, str]:
+    try:
+        from awnix_mesh_config import load_mesh_config
+        cfg = load_mesh_config()
+        return str(cfg.get("gpu_host") or ""), str(cfg.get("spark_host") or "")
+    except Exception:
+        return os.environ.get("AWNIX_5090_HOST", "").strip(), os.environ.get("AWNIX_SPARK_HOST", "").strip()
+
+
+_MESH_GPU_HOST, _MESH_SPARK_HOST = _fairy_mesh_hosts()
 AWZEAL_TTS_URL = (
     os.environ.get("AWNIX_AWZEAL_URL")
     or os.environ.get("AITHER_AWZEAL_AUDIO_URL")
-    or ""
+    or (f"http://{_MESH_GPU_HOST}:8098" if _MESH_GPU_HOST else "")
 ).strip().rstrip("/")
 if AWZEAL_TTS_URL.lower() in ("0", "off", "none", "false", "disabled"):
     AWZEAL_TTS_URL = ""
 AWZEAL_TTS_TIMEOUT_S = float(os.environ.get("AWNIX_AWZEAL_TIMEOUT_S", "25.0"))
 _AWZEAL_TTS_DOWN_UNTIL = 0.0
-MESH_CLONER_URLS: Tuple[str, ...] = tuple(
+_mesh_cloners: List[str] = [
     u.strip().rstrip("/")
     for u in (os.environ.get("AWVOICE_MESH_CLONER_URLS") or "").split(",")
     if u.strip()
-)
+]
+if _MESH_GPU_HOST:
+    for u in (
+        f"https://{_MESH_GPU_HOST}:8768",
+        f"http://{_MESH_GPU_HOST}:8768",
+        f"https://{_MESH_GPU_HOST}:8084",
+    ):
+        if u not in _mesh_cloners:
+            _mesh_cloners.append(u)
+if _MESH_SPARK_HOST:
+    u = f"http://{_MESH_SPARK_HOST}:8768"
+    if u not in _mesh_cloners:
+        _mesh_cloners.append(u)
+MESH_CLONER_URLS: Tuple[str, ...] = tuple(_mesh_cloners)
 HARNESS_PORTS = (8362, 10002)
 TOKEN_FILE = Path.home() / ".aither/harness_token"
 SESSION_BEARER_FILE = Path.home() / ".aither/session-bearer"
@@ -939,7 +965,10 @@ _INTERNAL_PW_NODE_PREFIXES = ("echo-cancel", "aither_echo_cancel", "pw-record", 
 _DICTATE_LAST_ACTIVE_MONO: float = 0.0
 _DICTATE_COOLDOWN_S: float = 4.0
 RELAY_API_BASE = os.environ.get("AITHER_RELAY_API_URL", "https://app.aitherium.com/api/relay").rstrip("/")
-MIRROR_CONTEXT_URL = os.environ.get("AITHER_MIRROR_CONTEXT_URL", "").strip()
+MIRROR_CONTEXT_URL = os.environ.get(
+    "AITHER_MIRROR_CONTEXT_URL",
+    f"http://{_MESH_GPU_HOST}:8209/context" if _MESH_GPU_HOST else "",
+).strip()
 CONTEXTD_URL = os.environ.get("AWNIX_CONTEXTD_URL", "http://127.0.0.1:9447/context")
 CONTEXTD_BASE = CONTEXTD_URL.rsplit("/", 1)[0] if "/context" in CONTEXTD_URL else CONTEXTD_URL.rstrip("/")
 VISION_LOOK_URL = f"{CONTEXTD_BASE}/vision/look"
@@ -1599,7 +1628,7 @@ def _fetch_active_session_context(timeout: float = 1.2) -> str:
     except Exception:
         pass
 
-    # 2b. Optional AitherMesh mirror context (configured via AITHER_MIRROR_CONTEXT_URL)
+    # 2b. Live AitherMesh Antigravity mirror context (when AITHER_MIRROR_CONTEXT_URL / mesh gpu_host is configured)
     if not relay_turns and MIRROR_CONTEXT_URL:
         try:
             with urllib.request.urlopen(MIRROR_CONTEXT_URL, timeout=min(0.8, timeout)) as mr:
@@ -1743,6 +1772,10 @@ def _ask_aither_agent(
             parts.append(prof_line)
         if extra_context:
             parts.append(extra_context[:900])
+        if "[Spatial Context:" not in (extra_context or ""):
+            spatial_hint = _fetch_awxr_spatial_context_hint()
+            if spatial_hint:
+                parts.append(spatial_hint)
         if "[VISUAL & SCREEN CONTEXT]" not in (extra_context or "") and "[LIVE CAMERA/SCREEN VIEW]" not in (extra_context or ""):
             try:
                 _vreq = urllib.request.Request("http://127.0.0.1:9447/vision/config", headers={"Accept": "application/json"})
@@ -1937,6 +1970,13 @@ def _mesh_genesis_urls() -> List[str]:
                     if ln.startswith("AWNIX_5090_HOST="):
                         mesh_host = ln.split("=", 1)[1].strip().strip('"').strip("'")
                         break
+        except Exception:
+            pass
+    if not mesh_host:
+        try:
+            mj = Path.home() / ".aither" / "mesh.json"
+            if mj.is_file():
+                mesh_host = str(json.loads(mj.read_text(encoding="utf-8")).get("gpu_host") or "").strip()
         except Exception:
             pass
     cands = [env_u, "https://127.0.0.1:8001"]
@@ -3286,6 +3326,14 @@ def _build_mesh_nudge_bubble(
 def clean_for_speech(text: str, max_chars: int = 210) -> str:
     """Turn raw card/alert text into crisp, natural display + spoken English (clean brand names, zero phonetics)."""
     s = str(text or "")
+    try:
+        import awnix_card_format as _cf  # type: ignore
+        s = _cf.sanitize_card_text(s)
+    except Exception:
+        s = re.sub(r"<(style|script)\b[^>]*>[\s\S]*?</\1>", " ", s, flags=re.I)
+        s = re.sub(r"<img\b[^>\n]*src\s*=\s*[\"']?data:image/[^\"'\s>\n]*[^>\n]*>?", "[embedded image]", s, flags=re.I)
+        s = re.sub(r"data:image/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=….-]*", "[embedded image]", s, flags=re.I)
+        s = re.sub(r"</?[a-zA-Z][a-zA-Z0-9:_-]*(?:\s+[^>\n]*)?>", " ", s)
     s = re.sub(r"<think>.*?</think>", " ", s, flags=re.S)
     # Strip Six Pillars internal scaffold lines ([INTENT], [PLAN+PREDICT], [ORCHESTRATE], [CREATE], etc.)
     if re.search(r"(?m)^\s*\[(?:INTENT|CONTEXT|PLAN\+PREDICT|PLAN|ORCHESTRATE|CREATE|LEARN)\]", s):
@@ -3605,6 +3653,36 @@ _DIRECT_DICTATE_RE = re.compile(
     r"(?:\s+(?:and\s+)?(?P<send>send|submit|press\s+enter))?\s*[.!?]*$",
     re.I,
 )
+_DIRECT_SPATIAL_RE = re.compile(
+    r"^\s*(?:(?:hey|hi|ok(?:ay)?)\s+)?(?:(?:aither|aether|ether)[\s,.:;-]+)?(?:please\s+)?"
+    r"(?:calibrate\s+(?:everything|all|eyes|gestures|my\s+pinch|pinch)(?:\s+by\s+reading)?|"
+    r"(?:start\s+|run\s+)?(?:reading\s+(?:eye\s+)?calibration|read\s+to\s+calibrate|tune\s+eyes\s+by\s+reading|read\s+paragraph\s+(?:to\s+(?:calibrate|tune\s+eyes)|calibration)|follow\s+my\s+eyes\s+reading|reading\s+eye\s+test)|"
+    r"(?:start\s+|run\s+)?(?:full\s+calibration|personal\s+calibration|calibration\s+wizard|setup\s+wizard)|"
+    r"train\s+eyes(?:\s+64(?:\s+points)?)?|"
+    r"64\s+point(?:\s+eye)?\s+calibration|"
+    r"(?:precision|full)\s+eye\s+calibration|"
+    r"(?:cancel|stop)\s+(?:eye\s+)?(?:training|calibration)|"
+    r"(?:center|recenter|reset)\s+(?:eye\s+)?gaze|"
+    r"(?:holographic|spatial|sci\s*fi|finger\s+gun)\s+mode|"
+    r"(?:enable|disable|turn\s+on|turn\s+off)\s+(?:room\s+control|point\s+to\s+control)|"
+    r"room\s+control\s+(?:on|off)|"
+    r"(?:auto\s+point|point\s+to\s+control)\s+(?:on|off|mode)|"
+    r"(?:lock|unlock)\s+(?:target|computer|screen)|"
+    r"(?:control|switch\s+to|focus)\s+(?:the\s+)?(?:desktop|main\s+computer|workstation|server|laptop|local\s+node)|"
+    r"(?:next|previous|prev)\s+(?:workspace|desktop|app|window|stage\s+app|deck|hotbar|bar|left\s+bar|right\s+bar|right\s+domain)|"
+    r"(?:minimize|maximize|close)\s+(?:this|window|app)|"
+    r"(?:restore\s+(?:window|windows|app|apps)|bring\s+(?:back\s+)?(?:apps|windows)(?:\s+back)?|unminimize)|"
+    r"(?:snap|tile)\s+(?:left|right)|"
+    r"scroll\s+(?:up|down|left|right)(?:\s+(?:a\s+lot|way|far|more|a\s+little|a\s+bit|\d+))?|"
+    r"(?:(?:left|right|double|middle)\s+)?click(?:\s+(?:on|at))?\s+(?:this|that|here|it|there)|"
+    r"(?:right|double|middle)[\s-]+click|"
+    r"(?:read\s+(?:aloud|screen|selection|this|lens|magnified|under\s+lens|card)|stop\s+reading|ocr\s+(?:read|copy))|"
+    r"(?:(?:toggle\s+|open\s+|close\s+|exit\s+)?(?:magnif(?:y|ier)|loupe)(?:\s+(?:in|out|full|size|level|off|ask\s+ai))?|mag\s+(?:2x|two\s+x)|magnifying\s+glass|zoom\s+lens(?:\s+(?:in|out))?|cycle\s+(?:magnify|zoom)|next\s+zoom\s+level|2x\s+zoom|cursor\s+loupe|loupe\s+(?:mode|size)|lens\s+(?:in|out|full|size)|resize\s+lens|size\s+(?:small|medium|large)|(?:un)?freeze(?:\s+(?:lens|magnify|magnifier|loupe))?|copy\s+(?:lens|magnified|under\s+lens)|stop\s+magnifying|full\s+screen\s+magnify)|"
+    r"(?:ask\s+(?:ai|vision|about\s+lens)|(?:open\s+|toggle\s+)?(?:agent(?:\s+do)?|code\s*fix|demi|(?:6|six)[\s-]+pillars|copilot|awcopilot|rolodex|deep\s+research|voice\s+council|decisions|decision\s+center|flame\s+graph|media\s+gen|strata\s+files|fleet\s+pulse|skill\s+hub)|touch\s+keys|on\s+screen\s+keyboard|screen\s+ai|snip(?:\s+region)?|clipboard(?:\s+history)?|(?:record\s+screen|(?:start|stop)\s+recording)|adk\s+doctor|warm\s+kv|compact\s+context|awbeam|awcast)|"
+    r"(?:(?:hotbar|bar|deck)\s+(?:(?:slot\s+)?f\s*(?:[1-9]|10)|slot\s+(?:[1-9]|10)|(?:dock\s+|move\s+)?(?:bottom|top|left|right|auto)|[a-z0-9][a-z0-9 _.-]{1,28})|slot\s+f\s*(?:[1-9]|10)|right\s+(?:bar|wing)\s+(?:auto|code|web|comms|files|ops)|(?:adaptive\s+hotbar\s+(?:on|off)|reset\s+adaptive\s+hotbar|toggle\s+adaptive\s+hotbar|cycle\s+hotbar\s+dock))|"
+    r"(?:gestures?\s+(?:on|off)|(?:enable|disable|turn\s+on|turn\s+off|start|stop)\s+(?:hand\s+)?gestures?))\s*[.!?]*$",
+    re.I,
+)
 _DICTATE_ACTION_RE = re.compile(
     r"^(?:please\s+)?(?:(?:start|begin|turn\s+on|launch)\s+(?:voice\s+)?dictation|dictate)"
     r"(?:\s+(?:and\s+)?(?P<send>send|submit|press\s+enter))?\s*[.!?]*$",
@@ -3718,6 +3796,111 @@ def parse_voice_desktop_intent(text: str) -> Optional[Dict[str, Any]]:
         }
 
     return None
+
+
+def _try_awxr_spatial_voice(
+    text: str,
+    *,
+    timeout: float = 0.35,
+    url: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Fail-soft <5ms bridge into local `awxr` (:9455) instant spatial/a11y/Jutsu command router.
+
+    Returns the `awxr` response dict ONLY when `ok` and `matched` are explicitly True;
+    otherwise returns None immediately so the utterance falls through untouched to
+    `awnix-fairy-voice`'s desktop-intent / vision / Aither agent / decision-card pipeline.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    body_txt, _had_wake = _strip_wake_prefix(raw)
+    cmd_text = body_txt or raw
+    endpoint = str(url or AWXR_VOICE_CMD_URL).strip()
+    if not endpoint:
+        return None
+    try:
+        payload = json.dumps(
+            {
+                "text": cmd_text,
+                "instant_only": True,
+                "speak": False,
+                "source": "fairy_voice",
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            endpoint,
+            data=payload,
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=float(timeout)) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+        if isinstance(data, dict) and data.get("ok") is True and data.get("matched") is True:
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def _fetch_awxr_spatial_context_hint(
+    *,
+    timeout: float = 0.15,
+    url: Optional[str] = None,
+) -> str:
+    """Fetch a compact `[Spatial Context: ...]` hint from `awxr` when gestures or head_gaze are active."""
+    endpoint = str(url or AWXR_CONTEXT_URL).strip()
+    if not endpoint:
+        return ""
+    try:
+        req = urllib.request.Request(endpoint, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=float(timeout)) as resp:
+            ctx = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+        if not isinstance(ctx, dict) or not ctx.get("ok", True):
+            return ""
+        mode = str(ctx.get("pointer_mode") or "").strip()
+        session_active = bool(ctx.get("session_active", False))
+        if not session_active and mode != "head_gaze":
+            return ""
+        bits: List[str] = []
+        if mode:
+            bits.append(f"mode={mode}")
+        if session_active:
+            bits.append("gestures=active")
+        pose = str(ctx.get("pose") or "").strip()
+        if pose and pose not in ("none", "idle", "standby"):
+            bits.append(f"pose={pose}")
+        preset = str(ctx.get("accessibility_preset") or "").strip()
+        if preset and preset != "standard":
+            bits.append(f"a11y={preset}")
+        if ctx.get("jutsu_armed"):
+            bits.append("jutsu=armed")
+        cursor = ctx.get("cursor")
+        if isinstance(cursor, dict) and cursor.get("x") is not None and cursor.get("y") is not None:
+            bits.append(f"cursor=({int(cursor['x'])},{int(cursor['y'])})")
+        elif isinstance(cursor, (list, tuple)) and len(cursor) >= 2:
+            bits.append(f"cursor=({int(cursor[0])},{int(cursor[1])})")
+        elif ctx.get("x") is not None and ctx.get("y") is not None:
+            bits.append(f"cursor=({int(ctx['x'])},{int(ctx['y'])})")
+        hovered_raw = ctx.get("hovered") or ctx.get("hovered_target")
+        hovered = ""
+        if isinstance(hovered_raw, dict):
+            h_name = str(hovered_raw.get("name") or hovered_raw.get("title") or hovered_raw.get("label") or "").strip()
+            h_role = str(hovered_raw.get("role") or "").strip()
+            hovered = f"{h_role}:{h_name}".strip(":") if (h_name or h_role) else ""
+        elif isinstance(hovered_raw, str):
+            hovered = hovered_raw.strip()
+        if hovered:
+            bits.append(f"hovered={hovered[:80]!r}")
+        active_win = ctx.get("active_window")
+        if isinstance(active_win, dict):
+            w_cls = str(active_win.get("class") or "").strip()
+            if w_cls:
+                bits.append(f"window={w_cls[:40]}")
+        if not bits:
+            return ""
+        return "[Spatial Context: " + ", ".join(bits) + "]"
+    except Exception:
+        return ""
 
 
 def _hypr_env() -> Dict[str, str]:
@@ -4162,63 +4345,89 @@ def _extract_card_provenance(card: Optional[Dict[str, Any]], fallback_source: st
             "options": [],
             "links": [],
         }
-    src_raw = card.get("source")
-    source_name = ""
-    host_name = ""
-    if isinstance(src_raw, dict):
-        source_name = str(
-            src_raw.get("service") or src_raw.get("app") or src_raw.get("name")
-            or src_raw.get("agent") or src_raw.get("origin") or ""
-        ).strip()
-        host_name = str(src_raw.get("host") or src_raw.get("node") or src_raw.get("machine") or "").strip()
-    elif src_raw:
-        source_name = str(src_raw).strip()
-    if not source_name:
-        source_name = str(
-            card.get("origin") or card.get("service") or card.get("app")
-            or card.get("agent") or fallback_source
-        ).strip()
-    if not host_name:
-        host_name = str(card.get("host") or card.get("node") or card.get("machine") or NODE_ID).strip()
+    try:
+        import awnix_card_format as _cf  # type: ignore
+    except Exception:
+        _cf = None
+
+    def _clean(v: Any) -> str:
+        return _cf.sanitize_card_text(v) if _cf is not None else str(v or "").strip()
+
+    if _cf is not None:
+        source_name, host_name = _cf.extract_source(card, fallback_agent=fallback_source)
+        if not host_name:
+            host_name = NODE_ID
+    else:
+        src_raw = card.get("source")
+        source_name = ""
+        host_name = ""
+        if isinstance(src_raw, dict):
+            source_name = str(
+                src_raw.get("service") or src_raw.get("app") or src_raw.get("name")
+                or src_raw.get("agent") or src_raw.get("origin") or ""
+            ).strip()
+            host_name = str(src_raw.get("host") or src_raw.get("node") or src_raw.get("machine") or "").strip()
+        elif src_raw:
+            source_name = str(src_raw).strip()
+        if not source_name:
+            source_name = str(
+                card.get("origin") or card.get("service") or card.get("app")
+                or card.get("agent") or fallback_source
+            ).strip()
+        if not host_name:
+            host_name = str(card.get("host") or card.get("node") or card.get("machine") or NODE_ID).strip()
 
     facts_out: List[str] = []
     for f in (card.get("facts") or []):
         if isinstance(f, dict):
-            k = str(f.get("label") or f.get("key") or "").strip()
-            v = str(f.get("value") or f.get("text") or "").strip()
+            k = _clean(f.get("label") or f.get("key") or "")
+            v = _clean(f.get("value") or f.get("text") or "")
             if k and v:
                 facts_out.append(f"{k}: {v}")
             elif v or k:
                 facts_out.append(v or k)
         elif f:
-            facts_out.append(str(f).strip())
+            cf_txt = _clean(f)
+            if cf_txt:
+                facts_out.append(cf_txt)
 
-    opts_out: List[Dict[str, Any]] = []
-    for o in (card.get("options") or []):
-        if isinstance(o, dict) and o.get("key"):
-            opts_out.append({
-                "key": str(o.get("key") or "").strip(),
-                "label": str(o.get("label") or o.get("key") or "").strip(),
-                "recommended": bool(o.get("recommended")),
-                "consequence": str(o.get("consequence") or "").strip(),
-            })
-
-    links_out: List[str] = []
-    for lk in (card.get("links") or []):
-        if isinstance(lk, dict) and lk.get("url"):
-            links_out.append(str(lk["url"]).strip())
-        elif isinstance(lk, str) and lk.strip():
-            links_out.append(lk.strip())
-    if card.get("url") and str(card.get("url")).strip() not in links_out:
-        links_out.append(str(card.get("url")).strip())
+    if _cf is not None:
+        opts_out = _cf.normalize_options(card, max_options=6)
+        links_out = [lk["url"] for lk in _cf.extract_links(card, max_links=4)]
+        title_clean = _clean(card.get("title") or "")
+        summary_clean = _cf.face_summary(
+            card.get("summary") or card.get("body") or card.get("context") or card.get("detail") or "",
+            title_clean,
+            limit=560,
+        )
+    else:
+        opts_out = []
+        for o in (card.get("options") or []):
+            if isinstance(o, dict) and o.get("key"):
+                opts_out.append({
+                    "key": str(o.get("key") or "").strip(),
+                    "label": _clean(o.get("label") or o.get("key") or ""),
+                    "recommended": bool(o.get("recommended")),
+                    "consequence": _clean(o.get("consequence") or ""),
+                })
+        links_out = []
+        for lk in (card.get("links") or []):
+            if isinstance(lk, dict) and lk.get("url"):
+                links_out.append(str(lk["url"]).strip())
+            elif isinstance(lk, str) and lk.strip():
+                links_out.append(lk.strip())
+        if card.get("url") and str(card.get("url")).strip() not in links_out:
+            links_out.append(str(card.get("url")).strip())
+        title_clean = _clean(card.get("title") or "")
+        summary_clean = _clean(card.get("summary") or card.get("body") or card.get("context") or "")
 
     return {
         "kind": "decision_card",
         "card_id": str(card.get("id") or "").strip(),
-        "title": str(card.get("title") or "").strip(),
+        "title": title_clean,
         "source": source_name or fallback_source,
         "host": host_name or NODE_ID,
-        "summary": str(card.get("summary") or card.get("body") or card.get("context") or "").strip(),
+        "summary": summary_clean,
         "facts": facts_out[:8],
         "options": opts_out[:6],
         "links": links_out[:4],
@@ -5098,25 +5307,40 @@ def _run_streaming_bubble(
 
             for _oi, o in enumerate(options):
                 lbl = str(o.get("label") or o.get("key") or "").strip()
+                cons = str(o.get("consequence") or "").strip()
                 if o.get("recommended") and not lbl.startswith("★"):
                     lbl = f"★ {lbl}"
                 ob = Gtk.Button()
                 ob.set_hexpand(True)
+                opt_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
                 opt_l = Gtk.Label(label=lbl)
                 opt_l.set_xalign(0.0)
                 opt_l.set_wrap(True)
                 opt_l.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
                 opt_l.set_lines(2)
                 opt_l.set_ellipsize(Pango.EllipsizeMode.END)
-                ob.set_child(opt_l)
+                opt_box.append(opt_l)
+                if cons:
+                    cons_l = Gtk.Label(label=cons[:180])
+                    cons_l.set_xalign(0.0)
+                    cons_l.set_wrap(True)
+                    cons_l.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                    cons_l.set_lines(2)
+                    cons_l.set_ellipsize(Pango.EllipsizeMode.END)
+                    cons_l.add_css_class("fb-sub")
+                    opt_box.append(cons_l)
+                    ob.set_tooltip_text(cons)
+                ob.set_child(opt_box)
                 ob.add_css_class("fb-opt")
                 if o.get("recommended"):
                     ob.add_css_class("rec")
-                if o.get("consequence"):
-                    ob.set_tooltip_text(str(o["consequence"]))
                 ob.connect("clicked", _on_option_click, o)
                 opt_buttons.append(ob)
-                opt_grid.attach(ob, _oi % 2, _oi // 2, 1, 1)
+                # Full-width stack when consequences are present (1:1 parity with Windows whisper cards)
+                if cons:
+                    opt_grid.attach(ob, 0, _oi, 2, 1)
+                else:
+                    opt_grid.attach(ob, _oi % 2, _oi // 2, 1, 1)
             box.append(opt_grid)
 
         # ── Row 5: Quick Reply / Steer Input ──
@@ -6844,6 +7068,7 @@ def _listen_one_utterance(max_wait_s: float = 10.0, active_convo: bool = False) 
         speaking = False
         hot_streak = 0
         silent_frames = 0
+        floor = 300.0
         thresh = 520.0
         while (time.monotonic() - t0) < max_wait_s:
             if _is_mic_muted() or _SPEAKING_EV.is_set() or time.monotonic() < _LAST_SPOKE_MONO:
@@ -6856,8 +7081,8 @@ def _listen_one_utterance(max_wait_s: float = 10.0, active_convo: bool = False) 
                 calib.append(rms)
                 pre_buf.append(chunk)
                 if len(calib) == 15:
-                    floor = sorted(calib)[len(calib) // 2]
-                    thresh = max(460.0, min(2600.0, floor * 2.8 + 180.0))
+                    floor = sorted(calib)[max(0, len(calib) // 5)]
+                    thresh = max(320.0, min(1150.0, floor * 1.65 + 110.0))
                 continue
             if not speaking:
                 pre_buf.append(chunk)
@@ -6873,19 +7098,19 @@ def _listen_one_utterance(max_wait_s: float = 10.0, active_convo: bool = False) 
                     hot_streak = 0
             else:
                 speech_frames.append(chunk)
-                if rms < thresh * 0.72:
+                if rms < thresh * 0.78:
                     silent_frames += 1
                 else:
                     silent_frames = 0
-                if silent_frames >= 42 or len(speech_frames) >= 350:
+                if silent_frames >= 28 or len(speech_frames) >= 350:
                     break
-        if speaking and len(speech_frames) >= 18:
+        if speaking and len(speech_frames) >= 16:
             import math as _m, struct as _st
             raw_pcm = b"".join(speech_frames)
             vals = _st.unpack(f"<{len(raw_pcm)//2}h", raw_pcm[:len(raw_pcm) - (len(raw_pcm) % 2)])
             rms_lin = _m.sqrt(sum(v * v for v in vals) / max(1, len(vals))) / 32768.0
             rms_db = round(20.0 * _m.log10(max(rms_lin, 1e-6)), 2)
-            floor_lin = max(1e-5, (thresh / 2.2) / 32768.0)
+            floor_lin = max(1e-5, floor / 32768.0)
             floor_db = round(20.0 * _m.log10(floor_lin), 2)
             snr_db, est_d = _hearth_estimate_distance(rms_db, floor_db, _ROOM_EAR._mic_gain_offset_db)
             arrival_ms = round(time.time() * 1000.0, 2)
@@ -7276,7 +7501,85 @@ def _self_test() -> int:
         globals()["_surface_visual_fairy_bubble"] = _orig_surface
         globals()["_synthesize_chatterbox"] = _orig_synth
         globals()["_log_history"] = _orig_log_hist
-    print("awnix-fairy-voice --self-test: PASS (provenance + persistence + voice-to-fairy + speech hygiene + spirit routing + :8768 liveness + hands-free voice actions + wake-gate/chime/brand + mesh-hydration/pill + native-input_audio + bubble-ui-polish + call-muted-silent-bubble verified)")
+
+    # awxr spatial voice bridge + live spatial context hint self-test (mock HTTP server, zero external deps)
+    import http.server as _http_srv
+
+    _xr_seen: List[Dict[str, Any]] = []
+
+    class _MockXrHandler(_http_srv.BaseHTTPRequestHandler):
+        def log_message(self, *_a: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if self.path == "/api/xr/context":
+                body = json.dumps(
+                    {
+                        "ok": True,
+                        "pointer_mode": "head_gaze",
+                        "session_active": False,
+                        "pose": "gaze",
+                        "accessibility_preset": "eyes_and_voice",
+                        "jutsu_armed": True,
+                        "cursor": [960, 540],
+                        "hovered": "Submit button",
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            n = int(self.headers.get("Content-Length") or "0")
+            req_d = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+            _xr_seen.append(req_d)
+            txt_l = str(req_d.get("text") or "").strip().lower()
+            if txt_l in ("head gaze mode", "gestures on", "cast shadow clone"):
+                resp = {
+                    "ok": True,
+                    "matched": True,
+                    "action": "pointer.calibrate" if "gaze" in txt_l else "session.set",
+                    "route": "instant",
+                    "reply": "Head gaze mode active." if "gaze" in txt_l else "Gestures on.",
+                    "silent": False,
+                }
+            else:
+                resp = {"ok": True, "matched": False}
+            body = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    _xr_srv = _http_srv.HTTPServer(("127.0.0.1", 0), _MockXrHandler)
+    _xr_port = _xr_srv.server_address[1]
+    _xr_th = threading.Thread(target=_xr_srv.serve_forever, daemon=True)
+    _xr_th.start()
+    try:
+        _cmd_u = f"http://127.0.0.1:{_xr_port}/api/xr/voice/command"
+        _ctx_u = f"http://127.0.0.1:{_xr_port}/api/xr/context"
+        xr_hit = _try_awxr_spatial_voice("Aither, head gaze mode", url=_cmd_u)
+        assert xr_hit is not None and xr_hit.get("matched") is True and xr_hit.get("reply") == "Head gaze mode active.", xr_hit
+        assert _xr_seen[-1]["instant_only"] is True and _xr_seen[-1]["speak"] is False and _xr_seen[-1]["source"] == "fairy_voice"
+        assert _xr_seen[-1]["text"] == "head gaze mode"
+        xr_miss = _try_awxr_spatial_voice("Aither, what is the weather today?", url=_cmd_u)
+        assert xr_miss is None, xr_miss
+        # Fail-soft when awxr port is down
+        assert _try_awxr_spatial_voice("gestures on", timeout=0.1, url="http://127.0.0.1:1/api/xr/voice/command") is None
+        hint = _fetch_awxr_spatial_context_hint(url=_ctx_u)
+        assert hint.startswith("[Spatial Context:") and "mode=head_gaze" in hint and "Submit button" in hint, hint
+        assert _fetch_awxr_spatial_context_hint(timeout=0.1, url="http://127.0.0.1:1/api/xr/context") == ""
+    finally:
+        _xr_srv.shutdown()
+        _xr_srv.server_close()
+
+    print("awnix-fairy-voice --self-test: PASS (provenance + persistence + voice-to-fairy + speech hygiene + spirit routing + :8768 liveness + hands-free voice actions + wake-gate/chime/brand + mesh-hydration/pill + native-input_audio + bubble-ui-polish + call-muted-silent-bubble + awxr-spatial-voice verified)")
     return 0
 
 
@@ -8409,7 +8712,7 @@ def main(argv: List[str]) -> int:
             continue
         txt = _normalize_aither_brand(txt)
         is_wake = _is_cold_wake_utterance(txt)
-        is_direct_cmd = bool(_DIRECT_DICTATE_RE.match(txt))
+        is_direct_cmd = bool(_DIRECT_DICTATE_RE.match(txt) or _DIRECT_SPATIAL_RE.match(txt))
         if REQUIRE_WAKEWORD and not is_wake and not is_direct_cmd and not in_window:
             continue
         if in_window and not is_wake and not is_direct_cmd and _is_tiny_garbled_followup(txt, has_active_card=bool(cards)):
@@ -8455,6 +8758,41 @@ def main(argv: List[str]) -> int:
 
         if is_wake or is_direct_cmd:
             _play_wake_chime_and_hud()
+
+        # Fast-path spatial/a11y/Jutsu voice bridge into local awxr (:9455) before desktop-intent / agent / cards
+        xr_res = _try_awxr_spatial_voice(txt)
+        if xr_res is not None:
+            won_xr, xr_winner = _ROOM_EAR.try_claim(
+                rms=float(_LAST_ACOUSTIC.get("rms_db", -30.0)),
+                noise_floor=float(_LAST_ACOUSTIC.get("noise_floor_db", -55.0)),
+                arrival_ts_ms=float(_LAST_ACOUSTIC.get("arrival_ts_ms", 0.0)),
+                bio_verified=bool(_LAST_ACOUSTIC.get("bio_verified", False)),
+                include_presence=True,
+            )
+            if not won_xr:
+                print(f"[awnix-fairy-voice] spatial/awxr command yielded to {xr_winner}: {txt!r}", flush=True)
+                continue
+            xr_act = str(xr_res.get("action") or xr_res.get("route") or "spatial")
+            xr_reply = str(xr_res.get("reply") or "").strip()
+            print(
+                f"[awnix-fairy-voice] routed spatial/a11y/jutsu command -> awxr: {xr_act!r} ({txt!r})",
+                flush=True,
+            )
+            _fairy_hud("acting", f"✦ Spatial ({xr_act})", xr_reply or f"You said: {txt}")
+            convo_until = time.monotonic() + FOLLOWUP_WINDOW_S if (is_wake or in_window) else 0.0
+            if xr_reply and not bool(xr_res.get("silent", False)):
+                xr_meta = {
+                    "kind": "voice_action",
+                    "source": "awxr",
+                    "host": ROOM_NODE_NAME,
+                    "title": f'You said: "{txt[:140]}"',
+                    "heard": txt,
+                }
+                try:
+                    speech_q.put_nowait(("aither", _normalize_aither_brand(clean_for_speech(xr_reply, max_chars=240)), xr_meta))
+                except queue.Full:
+                    pass
+            continue
 
         # Fast-path hands-free desktop voice action router (dictation, focus/nav, direct prompting)
         desktop_intent = parse_voice_desktop_intent(txt)

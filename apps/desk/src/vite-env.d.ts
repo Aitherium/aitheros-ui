@@ -40,6 +40,7 @@ type AvatarBridgeEvent =
   | { type: 'listener-status'; status: AudioListenerStatus }
   | { type: 'bridge-status'; connected: boolean }
   | { type: 'spawn-avatar'; slotId: string; modelUrl: string }
+  | { type: 'resident-model'; modelUrl: string }
   | { type: 'remove-avatar'; slotId: string }
   // Per-avatar context-menu actions (main -> renderer). focus-avatar with a slotId
   // frames THAT avatar only; slotId null frames everyone again. reset-avatar-layout
@@ -130,6 +131,7 @@ type AvatarBridgeEvent =
   // the deck's chat box was the only place the owner could speak from before.
   | { type: 'listen'; listening: boolean; oneShot?: boolean }
   | { type: 'open-mic'; on: boolean }
+  | { type: 'drawer-drop-hint'; active: boolean }
   // The content rater's full-body frames (main relays POST /roster/capture):
   // render each model whole and hand the JPEG back through
   // deck.saveCharacterFullBody. See src/thumbnails.ts renderVrmFullBody.
@@ -173,6 +175,14 @@ interface Window {
     stageSync?(positions: Record<string, number>): void;
     /** The picked body under the pointer / the selected one (main exposes it on GET /swarm). */
     reportPick?(state: { hover: string | null; selected: string | null }): void;
+    reportAvatarBoxes?(boxes: Array<{ x: number; y: number; w: number; h: number }>): void;
+    startWindowDrag?(mode?: 'move' | 'resize'): void;
+    moveWindowDrag?(): void;
+    endWindowDrag?(): void;
+    zoomAvatarWindow?(opts: { deltaY?: number; pinch?: boolean; factor?: number }): void;
+    drawerAttach?(): Promise<unknown>;
+    drawerDetach?(pos?: { x?: number; y?: number }): Promise<unknown>;
+    drawerToggle?(): Promise<unknown>;
     subscribe(listener: (event: AvatarBridgeEvent) => void): () => void;
     /** Mic clip -> gateway transcribe_audio -> text (or an "ERROR: …" string). */
     voiceTranscribe?(audioB64: string, format: string): Promise<string>;

@@ -276,8 +276,19 @@ def auto_raise(addr: str) -> None:
     if not target:
         return
 
+    portal_cmds = [
+        f"dispatch alterzorder top,address:{c['address']}"
+        for c in clients
+        if isinstance(c, dict)
+        and c.get("mapped", True)
+        and int((c.get("workspace") or {}).get("id") or 0) == ws_id
+        and _is_portal_win(c)
+        and c.get("address")
+        and str(c["address"]) != addr
+    ]
+
     if target.get("floating"):
-        hypr_batch([f"dispatch alterzorder top,address:{addr}"])
+        hypr_batch([f"dispatch alterzorder top,address:{addr}"] + portal_cmds)
         return
 
     overlapping_floats = [c for c in wins if str(c["address"]) != addr and c.get("floating") and _overlaps(target, c)]
@@ -290,7 +301,9 @@ def auto_raise(addr: str) -> None:
             f"dispatch resizewindowpixel exact {int(aw_w)} {int(aw_h)},address:{addr}",
             f"dispatch movewindowpixel exact {int(ax)} {int(ay)},address:{addr}",
             f"dispatch alterzorder top,address:{addr}",
-        ])
+        ] + portal_cmds)
+    elif portal_cmds:
+        hypr_batch(portal_cmds)
 
 
 def cycle_layer(direction: int = 1) -> Dict[str, Any]:

@@ -42,6 +42,8 @@ const LISTS = Object.freeze([
 ]);
 
 const REFRESH_MS = 7 * 24 * 60 * 60 * 1000;
+/** Persisted adblock.json schema version (v2: gpc defaults off to preserve native HTTP/2 header order). */
+const SETTINGS_SCHEMA = 2;
 
 /** Blocks the largest ad networks before the first list download lands. */
 const SEED = Object.freeze([
@@ -184,7 +186,10 @@ function createAdblock({ dir, fetchImpl = globalThis.fetch, now = () => Date.now
   let pageRules = [rulesMod.createRuleSet(), rulesMod.createRuleSet(), rulesMod.createRuleSet()];
   let cosmetic = cosmeticMod.createCosmeticIndex();
   let listStats = { hosts: blocked.size, rules: 0, exceptions: 0, cosmetic: 0, skipped: 0, parseMs: 0 };
-  let settings = { enabled: true, offSites: [], stripParams: true, gpc: true };
+  // gpc defaults off (schema v2): attaching Electron's webRequest.onBeforeSendHeaders
+  // forces Electron's C++ bridge to re-sort every HTTP/2 header alphabetically, breaking
+  // Chrome's JA4H fingerprint and triggering Cloudflare/WAF edge blocks.
+  let settings = { schema: SETTINGS_SCHEMA, enabled: true, offSites: [], stripParams: true, gpc: false };
   let loadedAt = 0;
   let refreshing = null;
   const counts = new Map(); // webContents id -> blocked requests on its current page
@@ -195,16 +200,6 @@ function createAdblock({ dir, fetchImpl = globalThis.fetch, now = () => Date.now
   // Memory only. It wins over offSites in InPrivate tabs and is unknown to the others.
   const privateSites = new Map();
 
-  try {
-    const s = JSON.parse(fsImpl.readFileSync(settingsFile, "utf8"));
-    settings = {
-      enabled: s.enabled !== false,
-      offSites: Array.isArray(s.offSites) ? s.offSites.filter((x) => typeof x === "string").slice(0, 500) : [],
-      stripParams: s.stripParams !== false,
-      gpc: s.gpc !== false,
-    };
-  } catch { /* defaults: on, no exceptions */ }
-
   function saveSettings() {
     try {
       fsImpl.mkdirSync(dir, { recursive: true });
@@ -213,6 +208,21 @@ function createAdblock({ dir, fetchImpl = globalThis.fetch, now = () => Date.now
       fsImpl.renameSync(tmp, settingsFile);
     } catch { /* the setting holds for this run */ }
   }
+
+  try {
+    const s = JSON.parse(fsImpl.readFileSync(settingsFile, "utf8"));
+    const prevSchema = Number(s.schema) || 1;
+    const migrated = prevSchema < SETTINGS_SCHEMA;
+    settings = {
+      schema: SETTINGS_SCHEMA,
+      enabled: s.enabled !== false,
+      offSites: Array.isArray(s.offSites) ? s.offSites.filter((x) => typeof x === "string").slice(0, 500) : [],
+      stripParams: s.stripParams !== false,
+      // One-time v1 -> v2 migration resets the old `gpc: true` default; explicit v2+ opt-ins stick.
+      gpc: migrated ? false : s.gpc === true,
+    };
+    if (migrated) saveSettings();
+  } catch { /* defaults: on, gpc off, no exceptions */ }
 
   function listFile(id) { return path.join(dir, `adblock-${id}.txt`); }
 
@@ -481,4 +491,4 @@ function createAdblock({ dir, fetchImpl = globalThis.fetch, now = () => Date.now
   };
 }
 
-module.exports = { LISTS, REFRESH_MS, SEED, createAdblock, hostOf, matches, parseAbp, parseHosts, shieldMenuSpec, siteOf };
+module.exports = { LISTS, REFRESH_MS, SEED, SETTINGS_SCHEMA, createAdblock, hostOf, matches, parseAbp, parseHosts, shieldMenuSpec, siteOf };

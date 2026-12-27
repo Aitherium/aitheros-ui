@@ -1541,7 +1541,9 @@ function clampPin(at) {
 
 /** Make the pin windows match the view: one per pinned agent that is live, none for the rest. */
 function syncPins() {
-  if (state.swarm !== true && display.mode !== "swarm") {
+  if (suppressed || (state.swarm !== true && display.mode !== "swarm")) {
+    for (const agent of [...swarmPinAgents]) destroyPin(agent);
+    swarmPinAgents = new Set();
     for (const agent of [...pinWindows.keys()]) destroyPin(agent);
     return;
   }
@@ -5636,6 +5638,14 @@ async function nudgeAct(action, key) {
     n.explicit = true;
     return { ok: true };
   }
+  if (what === "next" || what === "prev") {
+    if (attentionCards.length <= 1) return { ok: false, reason: "only one card waiting" };
+    const idx = attentionCards.findIndex((c) => c && c.id === card.id);
+    const step = what === "next" ? 1 : -1;
+    const nextIdx = idx < 0 ? 0 : (idx + step + attentionCards.length) % attentionCards.length;
+    const target = attentionCards[nextIdx];
+    return target ? peekCard(target.id, { explicit: true }) : { ok: false, reason: "no target card" };
+  }
   if (what === "open" || what === "more") {
     // "more" is the QUEUE, not "open some card": the Inbox opened on whatever it
     // last showed, which is how a card a session was blocked on stayed unfound
@@ -6435,6 +6445,9 @@ function orbMenu({ atFairy = false, at = null, page = 0 } = {}) {
     fairyVisible: orbVisible(), nowMs: Date.now(), avatar: avatarMode(),
     bodies: hookValue("aitherBodies") || [], swarm: allCompanions.length,
     display: displayMode.modeItems({ mode: displayModeInForce() }), displayMode: display.mode,
+    drawerDocked: typeof (attentionHooks && attentionHooks.avatarDrawerToggle) === "function"
+      ? Boolean(hookValue("avatarDrawerDocked"))
+      : null,
   });
   // "When I drop it…" for the ORB itself (fairy-drop.cjs, owner 2026-11-23), placed
   // just before the final "More…" door.
@@ -6600,6 +6613,7 @@ function orbPick(what) {
   }
   if (what === "expand") return expandToAvatar();
   if (what === "collapse") return collapseToFairy();
+  if (what === "drawer.toggle") return hookValue("avatarDrawerToggle") || { ok: false, error: "drawer toggle unavailable" };
   if (what.startsWith("body:")) return pickBody(what.slice(5));
   return { ok: false, error: `unknown menu item ${what}` };
 }
@@ -6689,6 +6703,29 @@ async function collapseToFairy({ fromAvatar = false } = {}) {
 // session, a room stage). The fairy must never float beside it: two surfaces is the
 // bug. She stands down, remembering the owner still wants her; when the body goes she
 // comes back to her resting spot. A grow (expandToAvatar) already does this itself.
+
+/** Attached inside the left-hand side drawer: hide the floating orb, swarm, AND every
+ *  pinned fairy window regardless of display.mode so ONLY the drawer Aither is shown. */
+function hideAllForDrawer() {
+  stoodDownForAvatar = true;
+  suppressed = true;
+  swarmAnchor = null;
+  releaseHover();
+  hideMenu();
+  hideTip();
+  if (nudging) endNudge("hidden");
+  for (const agent of [...swarmPinAgents]) destroyPin(agent);
+  swarmPinAgents = new Set();
+  for (const agent of [...pinWindows.keys()]) destroyPin(agent);
+  if (alive(bubbleWindow)) bubbleWindow.hide();
+  if (alive(orbWindow)) orbWindow.hide();
+  if (alive(swarmWindow)) swarmWindow.hide();
+  hideVeil();
+  try { updateToolFlights(); } catch { /* cosmetic */ }
+  syncForegroundProbe();
+  sendPanel();
+  return { ok: true, visible: false };
+}
 
 /** The body is up as its own surface: take the whole fairy cluster down, keep the switch. */
 function standDownForAvatar() {
@@ -7233,6 +7270,8 @@ function stopOrb() {
   stopMenuIdle();
   menuIdleMsOverride = 0;
   if (fgProbeImpl) { try { fgProbeImpl.stop(); } catch { /* gone */ } fgProbeImpl = null; }
+  for (const agent of [...swarmPinAgents]) destroyPin(agent);
+  swarmPinAgents = new Set();
   for (const agent of [...pinWindows.keys()]) destroyPin(agent);
   for (const win of [menuWindow, tipWindow, swarmWindow, nudgeWindow, veilWindow, bubbleWindow, orbWindow]) {
     try { if (alive(win)) win.destroy(); } catch { /* already gone */ }
@@ -7421,7 +7460,7 @@ module.exports = {
   expandToAvatar, collapseToFairy, avatarMode, expanded: () => expanded,
   // one companion surface: the body's own window stands the fairy down and back
   orbVisible, fairyWanted: () => state.visible === true, stoodDown: () => stoodDownForAvatar,
-  standDownForAvatar, returnFromAvatar, __suppressed: () => suppressed,
+  standDownForAvatar, hideAllForDrawer, returnFromAvatar, __suppressed: () => suppressed,
   stateFile, loadState, saveState, pump, queue: () => queue, state: () => state,
   // spirit
   go, sendHome, attachTo, detach, toggleAttach, cancelTrip, receiveDrop, pickResult, runHoldAction,

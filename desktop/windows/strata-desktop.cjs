@@ -23,6 +23,7 @@ function resolveServerScript() {
   const candidates = [
     path.resolve(__dirname, "..", "linux", "awnix-strata-server"),
     envUiDir ? path.join(envUiDir, "desktop", "linux", "awnix-strata-server") : "",
+    process.env.AITHER_UI_ROOT ? path.join(process.env.AITHER_UI_ROOT, "desktop", "linux", "awnix-strata-server") : "",
   ].filter(Boolean);
   for (const p of candidates) {
     try {

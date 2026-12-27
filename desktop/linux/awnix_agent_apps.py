@@ -61,8 +61,8 @@ FLAGSHIP_APPS: Dict[str, Dict[str, Any]] = {
         "name": "Atlas",
         "title": "Atlas · Fleet & Project Orchestrator",
         "subtitle": "Expeditions, Kanban & PM board, live Decision Cards, awrise schedules, and fleet telemetry",
-        "accent": "#38BDF8",
-        "accent_alt": "#00E5FF",
+        "accent": "#6ea8fe",
+        "accent_alt": "#79c0ff",
         "icon": "🧭",
         "launcher": "awnix-atlas",
         "cloud_url": "https://aitherium.com/?app=atlas-pm",
@@ -175,8 +175,8 @@ FLAGSHIP_APPS: Dict[str, Dict[str, Any]] = {
         "name": "Eusyra Studio",
         "title": "Eusyra Studio · Film, Sound DAW, Cast Stage & Creator Suite",
         "subtitle": "Unified creator studio: Film/Video workflows, Eusyra Sound DAW (:4195), Agents Cast & Chatterbox Voice, Creator Space (:4190)",
-        "accent": "#F472B6",
-        "accent_alt": "#00E5FF",
+        "accent": "#db61a2",
+        "accent_alt": "#6ea8fe",
         "icon": "🎬",
         "launcher": "awnix-eusyra-studio",
         "cloud_url": "https://studio.aitherium.com/",
@@ -194,8 +194,8 @@ FLAGSHIP_APPS: Dict[str, Dict[str, Any]] = {
         "name": "DarkMatter Engine",
         "title": "DarkMatter Engine · Deterministic 3D Physics & CAD Lab",
         "subtitle": "Real local darkmatter-core (:8480) — XPBD/FEA/PBF/MNA/Thermal/Blast solvers, Bob native 3D CAD & Streamable HTTP MCP",
-        "accent": "#00E5FF",
-        "accent_alt": "#34D399",
+        "accent": "#6ea8fe",
+        "accent_alt": "#3fb950",
         "icon": "⚛️",
         "launcher": "awnix-darkmatter-engine",
         "cloud_url": "http://127.0.0.1:8480/",
@@ -1078,8 +1078,14 @@ def get_app_state(app_id: str, *, home: Optional[Path] = None) -> Tuple[int, Dic
         dm_host = "127.0.0.1"
         up = _tcp_open("127.0.0.1", 8480)
         if not up:
-            # Optional failover to user-configured AitherMesh DarkMatter Core host
+            # Automatically fail over to configured AitherMesh DarkMatter Core host (env or ~/.aither/mesh.json)
             fleet_host = os.environ.get("AITHER_DARKMATTER_HOST", "").strip()
+            if not fleet_host:
+                try:
+                    from awnix_mesh_config import get_gpu_host
+                    fleet_host = get_gpu_host(home=home)
+                except Exception:
+                    fleet_host = ""
             if fleet_host and _tcp_open(fleet_host, 8480, timeout=0.6):
                 dm_host = fleet_host
                 up = True

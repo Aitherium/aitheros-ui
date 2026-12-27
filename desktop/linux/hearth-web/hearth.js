@@ -30,18 +30,18 @@
     },
     aitheros: {
       stage: "aitheros",
-      bgCenter: "#091826",
-      bgMid: "#060c14",
-      bgOuter: "#05080f",
-      bgVoid: "#05070c",
-      pri: [0, 229, 255],
-      sec: [139, 92, 246],
-      hi: [103, 240, 255],
-      coreWhite: [240, 252, 255],
-      dot: [72, 214, 248],
-      hexPri: "#00e5ff",
-      hexSec: "#8b5cf6",
-      hexHi: "#67f0ff",
+      bgCenter: "#1f2228",
+      bgMid: "#16181c",
+      bgOuter: "#131518",
+      bgVoid: "#111214",
+      pri: [110, 168, 254],
+      sec: [144, 150, 162],
+      hi: [156, 194, 254],
+      coreWhite: [230, 232, 236],
+      dot: [110, 168, 254],
+      hexPri: "#6ea8fe",
+      hexSec: "#9096a2",
+      hexHi: "#9cc2fe",
       bottomPad: 64,
     },
     uprizeos: {
@@ -59,6 +59,22 @@
       hexSec: "#38bdf8",
       hexHi: "#6ee7b7",
       bottomPad: 64,
+    },
+    fairies: {
+      stage: "fairies",
+      bgCenter: "#0d1228",
+      bgMid: "#060917",
+      bgOuter: "#040610",
+      bgVoid: "#03040a",
+      pri: [232, 176, 74],
+      sec: [56, 189, 248],
+      hi: [255, 212, 121],
+      coreWhite: [248, 250, 255],
+      dot: [56, 189, 248],
+      hexPri: "#e8b04a",
+      hexSec: "#38bdf8",
+      hexHi: "#ffd479",
+      bottomPad: 0,
     },
   };
 
@@ -306,6 +322,10 @@
 
   function effectiveScene() {
     if (state.scene === "mesh") return "mesh";
+    // Tier 4 FAIRIES is the sovereign HPC supercomputer cluster cockpit: always
+    // present the Compute Rack + 4-Layer Kernel Planes + Reactor HUD rather than
+    // HomeOS seed cards (preserving the user's HomeOS cards untouched for other tiers).
+    if (String(state.activeTheme || "").toLowerCase() === "fairies") return "seed";
     if (state.cards.length > 0) return "cards";
     return "seed";
   }
@@ -329,7 +349,7 @@
     state.shellProfile = profile;
     state.activeTheme = rawStage;
 
-    const shellAttr = rawStage === "aitheros" || rawStage === "uprizeos" ? rawStage : "hearth";
+    const shellAttr = ["aitheros", "uprizeos", "fairies"].includes(rawStage) ? rawStage : "hearth";
     dom.body.dataset.shell = shellAttr;
     document.documentElement.style.setProperty("--shell-bottom-pad", `${bottomPad}px`);
 
@@ -366,6 +386,12 @@
     if (nextSig !== anim.themeSig) {
       anim.themeSig = nextSig;
       rebuildDotCache();
+      if (dom.body && dom.cardsStage) {
+        renderScene([]);
+      }
+      if (rawStage === "fairies") {
+        fetchFairiesClusterTelemetry(true);
+      }
       requestAnimationFrame(() => layoutCardsInStage());
     }
   }
@@ -382,7 +408,7 @@
 
   function switchWorkspaceMode(target) {
     const t = String(target || "").toLowerCase();
-    if (!["hearth", "aitheros", "uprizeos", "zen"].includes(t)) return;
+    if (!["hearth", "aitheros", "uprizeos", "fairies", "zen"].includes(t)) return;
     if (t === state.activeTheme && t !== "zen") return;
 
     const sc = effectiveScene();
@@ -390,27 +416,44 @@
       ? { x: anim.w * 0.5, y: seedCenterY() }
       : seedSoilPos();
 
-    if (t === "aitheros") {
+    if (t === "fairies") {
+      spawnShockwave(origin.x, origin.y, 340, STAGE_THEMES.fairies.pri);
+      spawnShockwave(origin.x, origin.y, 240, STAGE_THEMES.fairies.sec);
+      spawnShockwave(origin.x, origin.y, 160, STAGE_THEMES.fairies.hi);
+      applyShellProfile({
+        stage: "fairies",
+        bottom_pad: 0,
+        palette: {
+          bg_void: "#03040a",
+          bg_mid: "#060917",
+          bg_center: "#0d1228",
+          primary: "#e8b04a",
+          secondary: "#38bdf8",
+          highlight: "#ffd479",
+        },
+      });
+      setTemporaryHeadline("Igniting Tier 4 FAIRIES · HPC Cluster OS…", 2600);
+    } else if (t === "aitheros") {
       spawnShockwave(origin.x, origin.y, 260, STAGE_THEMES.aitheros.pri);
       spawnShockwave(origin.x, origin.y, 170, STAGE_THEMES.aitheros.sec);
       applyShellProfile({
         stage: "aitheros",
         bottom_pad: 64,
         palette: {
-          bg_void: "#05070c",
-          bg_mid: "#060c14",
-          bg_center: "#091826",
-          primary: "#00e5ff",
-          secondary: "#8b5cf6",
-          highlight: "#67f0ff",
+          bg_void: "#111214",
+          bg_mid: "#16181c",
+          bg_center: "#1f2228",
+          primary: "#6ea8fe",
+          secondary: "#9096a2",
+          highlight: "#9cc2fe",
         },
       });
       setTemporaryHeadline("Expanding into AitherOS…", 2600);
     } else if (t === "uprizeos") {
       spawnSupernova(origin.x, origin.y);
       spawnShockwave(origin.x, origin.y, 340, STAGE_THEMES.uprizeos.pri);
-      spawnShockwave(origin.x, origin.y, 240, [0, 229, 255]);
-      spawnShockwave(origin.x, origin.y, 160, [244, 114, 182]);
+      spawnShockwave(origin.x, origin.y, 240, [110, 168, 254]);
+      spawnShockwave(origin.x, origin.y, 160, [144, 150, 162]);
       applyShellProfile({
         stage: "uprizeos",
         bottom_pad: 64,
@@ -450,20 +493,32 @@
 
   function updateHeadline() {
     const sc = effectiveScene();
-    const isPro = state.activeTheme === "aitheros";
-    let title = isPro
-      ? "AitherOS. Expanded from your seed."
-      : "An empty canvas. Nothing here until you ask.";
-    let sub = "";
+    const mode = String(state.activeTheme || "hearth").toLowerCase();
+    const isPro = mode === "aitheros";
+    const isFairies = mode === "fairies";
+    let title = isFairies
+      ? "FAIRIES · Frontier Artificial Intelligence Research in Ethical Sciences."
+      : (isPro
+        ? "AitherOS. Expanded from your seed."
+        : "An empty canvas. Nothing here until you ask.");
+    let sub = isFairies
+      ? "Supercomputer Cluster OS · Tier 4 HPC · awnix × awsh × awdk + Aitherium · awzeal-core + awzeal-3fs KV · Certified MoLoRA"
+      : "";
 
     if (state.headlineOverride) {
       title = state.headlineOverride;
     } else if (sc === "mesh") {
-      title = "The Aither family. From your PC to the mesh.";
-      sub = "Underneath it all: AitherMesh. Keep it 100% local for free — or reach into the mesh.";
+      title = isFairies
+        ? "FAIRIES Cluster Fabric · Bare Metal to Supernodes."
+        : "The Aither family. From your PC to the mesh.";
+      sub = isFairies
+        ? "4× RTX PRO 6000 NVLink (384 GiB) · 2× H100 (68.9 tok/s) · DGX Spark (1.04M ctx) · awzeal-3fs KV"
+        : "Underneath it all: AitherMesh. Keep it 100% local for free — or reach into the mesh.";
     } else if (sc === "cards") {
       const n = state.cards.length;
-      if (isPro) {
+      if (isFairies) {
+        title = "FAIRIES · Tier 4 HPC Cluster Command.";
+      } else if (isPro) {
         title = "AitherOS. Your seed, expanded.";
       } else if (n <= 2) {
         title = "No apps inside. Agents build what you ask for.";
@@ -472,6 +527,32 @@
       } else {
         title = "One spine. Everything grows from your seed.";
       }
+    }
+
+    const hpcTelEl = document.getElementById("hpc-telemetry-text");
+    if (hpcTelEl && state.telemetry) {
+      const host = String(state.telemetry.hostname || "local").trim();
+      const meshObj = state.telemetry.mesh || {};
+      const peers = Number(meshObj.online_peers ?? state.telemetry.online_peers ?? 0);
+      const localAi = state.telemetry.services && state.telemetry.services.awzeal && state.telemetry.services.awzeal.up ? "awzeal-d LIVE" : "awzeal-core ready";
+      hpcTelEl.textContent = `FAIRIES CLUSTER · ${host} · ${peers} mesh peer${peers === 1 ? "" : "s"} · ${localAi} · awzeal-3fs KV · /hpc Estimator`;
+    }
+    if (dom.promptInput && (!state.composerMode || state.composerMode === "grow")) {
+      const ph = isFairies
+        ? "Dispatch to FAIRIES cluster (e.g. 'benchmark 284B', 'inspect 3fs kv', 'open /hpc')…"
+        : "What do you want this to be?";
+      if (dom.promptInput.placeholder !== ph) {
+        dom.promptInput.placeholder = ph;
+        dom.promptInput.setAttribute("aria-label", ph);
+      }
+    }
+    if (dom.privacyCaption) {
+      dom.privacyCaption.textContent = isFairies
+        ? "FAIRIES Tier 4 · Sovereign HPC Cluster · $0 Local Silicon"
+        : "100% local · No account · Yours";
+    }
+    if (isFairies) {
+      scheduleFairiesClusterHydrate();
     }
 
     if (dom.headline.textContent !== title) {
@@ -987,6 +1068,84 @@
     bodyEl.appendChild(form);
   }
 
+  function openStudyRenameModal(currentLabel) {
+    if (typeof window.showInputModal === "function") {
+      return window.showInputModal({
+        title: "Rename Study Block",
+        message: "Enter a short subject label:",
+        defaultValue: String(currentLabel || ""),
+        placeholder: "Subject label",
+        confirmLabel: "Rename",
+      });
+    }
+    return new Promise((resolve) => {
+      const backdrop = document.createElement("div");
+      backdrop.className = "hearth-fallback-modal-backdrop";
+      backdrop.setAttribute("role", "dialog");
+      backdrop.setAttribute("aria-modal", "true");
+
+      const card = document.createElement("div");
+      card.className = "hearth-fallback-modal-card";
+
+      const titleEl = document.createElement("div");
+      titleEl.className = "hearth-fallback-modal-title";
+      titleEl.textContent = "Rename Study Block";
+
+      const inp = document.createElement("input");
+      inp.type = "text";
+      inp.className = "hearth-fallback-modal-input";
+      inp.value = String(currentLabel || "");
+      inp.placeholder = "Subject label";
+
+      const actions = document.createElement("div");
+      actions.className = "hearth-fallback-modal-actions";
+
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "hearth-fallback-modal-btn";
+      cancelBtn.textContent = "Cancel";
+
+      const okBtn = document.createElement("button");
+      okBtn.type = "button";
+      okBtn.className = "hearth-fallback-modal-btn primary";
+      okBtn.textContent = "Rename";
+
+      let settled = false;
+      const finish = (val) => {
+        if (settled) return;
+        settled = true;
+        backdrop.remove();
+        resolve(val);
+      };
+
+      cancelBtn.addEventListener("click", () => finish(null));
+      okBtn.addEventListener("click", () => finish(inp.value.trim()));
+      backdrop.addEventListener("click", (ev) => {
+        if (ev.target === backdrop) finish(null);
+      });
+      inp.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          finish(inp.value.trim());
+        } else if (ev.key === "Escape") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          finish(null);
+        }
+      });
+
+      actions.appendChild(cancelBtn);
+      actions.appendChild(okBtn);
+      card.appendChild(titleEl);
+      card.appendChild(inp);
+      card.appendChild(actions);
+      backdrop.appendChild(card);
+      document.body.appendChild(backdrop);
+      setTimeout(() => { inp.focus(); inp.select(); }, 0);
+    });
+  }
+
   function renderStudyPlannerWidget(card, data, bodyEl, badgeEl) {
     const days = Array.isArray(data.days) && data.days.length === 7 ? data.days : ["M", "T", "W", "T", "F", "S", "S"];
     const slots = Array.isArray(data.slots) && data.slots.length === 3 ? data.slots : ["AM", "PM", "Eve"];
@@ -1054,8 +1213,8 @@
       chip.className = "study-leg-chip";
       chip.title = "Click to rename subject";
       chip.innerHTML = `<span class="study-leg-dot" style="background:${escapeHtml(item.color)}"></span><span>${escapeHtml(item.label)}</span>`;
-      chip.addEventListener("click", () => {
-        const renamed = window.prompt("Rename study block label:", item.label);
+      chip.addEventListener("click", async () => {
+        const renamed = await openStudyRenameModal(item.label);
         if (renamed && renamed.trim()) {
           item.label = renamed.trim().slice(0, 18);
           state.spaces[card.id] = data;
@@ -2090,10 +2249,10 @@
     const haloR = isAither ? 92 : 84;
     const halo = ctx.createRadialGradient(cx, cy - 4, 2, cx, cy - 4, haloR);
     if (isAither) {
-      halo.addColorStop(0.0, "rgba(244, 114, 182, 0.34)");
-      halo.addColorStop(0.42, "rgba(0, 229, 255, 0.22)");
-      halo.addColorStop(0.75, "rgba(139, 92, 246, 0.08)");
-      halo.addColorStop(1.0, "rgba(5, 7, 12, 0)");
+      halo.addColorStop(0.0, "rgba(156, 194, 254, 0.30)");
+      halo.addColorStop(0.42, "rgba(110, 168, 254, 0.22)");
+      halo.addColorStop(0.75, "rgba(144, 150, 162, 0.08)");
+      halo.addColorStop(1.0, "rgba(17, 18, 20, 0)");
     } else {
       halo.addColorStop(0.0, "rgba(255, 214, 122, 0.42)");
       halo.addColorStop(0.42, "rgba(244, 162, 97, 0.22)");
@@ -2109,10 +2268,10 @@
     const outerH = 62 * stretch;
     const gOuter = ctx.createLinearGradient(cx, baseY, cx + sway1, baseY - outerH);
     if (isAither) {
-      gOuter.addColorStop(0.0, "rgba(0, 180, 255, 0.92)");
-      gOuter.addColorStop(0.45, "rgba(0, 229, 255, 0.86)");
-      gOuter.addColorStop(0.82, "rgba(236, 72, 153, 0.64)");
-      gOuter.addColorStop(1.0, "rgba(244, 114, 182, 0.0)");
+      gOuter.addColorStop(0.0, "rgba(84, 134, 214, 0.90)");
+      gOuter.addColorStop(0.45, "rgba(110, 168, 254, 0.84)");
+      gOuter.addColorStop(0.82, "rgba(144, 150, 162, 0.54)");
+      gOuter.addColorStop(1.0, "rgba(156, 194, 254, 0.0)");
     } else {
       gOuter.addColorStop(0.0, "rgba(224, 98, 62, 0.92)");
       gOuter.addColorStop(0.48, "rgba(244, 162, 97, 0.88)");
@@ -2128,9 +2287,9 @@
     const lickDx = -sway2 * 1.15 + Math.sin(t * 4.8) * 5.5;
     const gLick = ctx.createLinearGradient(cx, baseY - 2, cx + lickDx, baseY - lickH);
     if (isAither) {
-      gLick.addColorStop(0.0, "rgba(236, 72, 153, 0.82)");
-      gLick.addColorStop(0.6, "rgba(244, 114, 182, 0.62)");
-      gLick.addColorStop(1.0, "rgba(0, 229, 255, 0.0)");
+      gLick.addColorStop(0.0, "rgba(144, 150, 162, 0.78)");
+      gLick.addColorStop(0.6, "rgba(156, 194, 254, 0.58)");
+      gLick.addColorStop(1.0, "rgba(110, 168, 254, 0.0)");
     } else {
       gLick.addColorStop(0.0, "rgba(244, 140, 72, 0.78)");
       gLick.addColorStop(0.6, "rgba(255, 196, 92, 0.56)");
@@ -2140,14 +2299,14 @@
     flamePath(18, lickH, lickDx, 1.08);
     ctx.fill();
 
-    // 4. Mid vibrant flame body (pink-magenta in AitherOS, warm gold in HomeOS)
+    // 4. Mid vibrant flame body (calm slate-blue in AitherOS, warm gold in HomeOS)
     const midH = 46 * (0.96 + 0.08 * Math.cos(t * 5.1));
     const gMid = ctx.createLinearGradient(cx, baseY - 2, cx + sway2 * 0.7, baseY - midH);
     if (isAither) {
-      gMid.addColorStop(0.0, "rgba(56, 189, 248, 0.96)");
-      gMid.addColorStop(0.45, "rgba(244, 114, 182, 0.95)");
-      gMid.addColorStop(0.85, "rgba(251, 182, 206, 0.65)");
-      gMid.addColorStop(1.0, "rgba(255, 240, 248, 0.0)");
+      gMid.addColorStop(0.0, "rgba(110, 168, 254, 0.94)");
+      gMid.addColorStop(0.45, "rgba(156, 194, 254, 0.92)");
+      gMid.addColorStop(0.85, "rgba(200, 212, 232, 0.65)");
+      gMid.addColorStop(1.0, "rgba(230, 232, 236, 0.0)");
     } else {
       gMid.addColorStop(0.0, "rgba(255, 179, 87, 0.96)");
       gMid.addColorStop(0.55, "rgba(255, 218, 128, 0.94)");
@@ -2160,8 +2319,8 @@
     // 5. White-hot inner heart
     const coreH = 26 * (0.95 + 0.07 * Math.sin(t * 6.4));
     const gCore = ctx.createLinearGradient(cx, baseY - 4, cx + sway2 * 0.3, baseY - coreH);
-    gCore.addColorStop(0.0, isAither ? "rgba(235, 252, 255, 0.98)" : "rgba(255, 253, 245, 0.98)");
-    gCore.addColorStop(0.65, isAither ? "rgba(255, 214, 238, 0.88)" : "rgba(255, 238, 188, 0.86)");
+    gCore.addColorStop(0.0, isAither ? "rgba(230, 232, 236, 0.98)" : "rgba(255, 253, 245, 0.98)");
+    gCore.addColorStop(0.65, isAither ? "rgba(196, 216, 248, 0.86)" : "rgba(255, 238, 188, 0.86)");
     gCore.addColorStop(1.0, "rgba(255, 255, 255, 0.0)");
     ctx.fillStyle = gCore;
     flamePath(8.5, coreH, sway2 * 0.3, 0.96);
@@ -2178,7 +2337,7 @@
       const alpha = Math.sin(phase * Math.PI) * 0.85;
       const r = (1 - phase * 0.6) * (isAither ? 2.1 : 1.9);
       const col = isAither
-        ? (i % 2 === 0 ? [0, 229, 255] : [244, 114, 182])
+        ? (i % 2 === 0 ? [110, 168, 254] : [144, 150, 162])
         : (i % 2 === 0 ? [255, 214, 122] : [244, 162, 97]);
       ctx.fillStyle = rgbaStr(col, alpha);
       ctx.beginPath();
@@ -2192,10 +2351,10 @@
     const particles = [];
     const palette = [
       [52, 211, 153],  // Uprize emerald
-      [0, 229, 255],   // Aither cyan
-      [244, 114, 182], // Aither pink
-      [255, 245, 220], // starlight white
-      [139, 92, 246],  // nebula violet
+      [110, 168, 254], // Aither calm blue
+      [156, 194, 254], // Aither highlight
+      [230, 232, 236], // soft starlight
+      [144, 150, 162], // muted slate
     ];
     for (let i = 0; i < 120; i++) {
       const arm = i % 3;
@@ -2227,8 +2386,8 @@
       const fg = ctx.createRadialGradient(sn.cx, sn.cy, 2, sn.cx, sn.cy, 60 + p * 460);
       fg.addColorStop(0.0, `rgba(255, 255, 255, ${flashAlpha * 0.9})`);
       fg.addColorStop(0.3, `rgba(52, 211, 153, ${flashAlpha * 0.55})`);
-      fg.addColorStop(0.65, `rgba(0, 229, 255, ${flashAlpha * 0.28})`);
-      fg.addColorStop(1.0, "rgba(3, 5, 8, 0)");
+      fg.addColorStop(0.65, `rgba(110, 168, 254, ${flashAlpha * 0.28})`);
+      fg.addColorStop(1.0, "rgba(17, 18, 20, 0)");
       ctx.fillStyle = fg;
       ctx.beginPath();
       ctx.arc(sn.cx, sn.cy, 60 + p * 460, 0, Math.PI * 2);
@@ -2247,23 +2406,438 @@
     }
   }
 
+  let _fairiesClusterData = null;
+  let _fairiesClusterFetchedAt = 0;
+
+  function scheduleFairiesClusterHydrate(force = false) {
+    const now = Date.now();
+    if (!force && _fairiesClusterData && (now - _fairiesClusterFetchedAt) < 7500) return;
+    _fairiesClusterFetchedAt = now;
+    Promise.all([
+      fetch("/api/cluster", { headers: { Accept: "application/json" } }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+      fetch("/api/certifications", { headers: { Accept: "application/json" } }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+    ]).then(([cluster, certs]) => {
+      if (cluster && cluster.ok) {
+        _fairiesClusterData = cluster;
+        renderFairiesClusterHud(cluster, certs);
+      }
+    }).catch(() => {});
+  }
+
+  function renderFairiesClusterHud(cluster, certs) {
+    const ln = (cluster && cluster.local_node) || {};
+    const gen = (cluster && cluster.genesis) || {};
+    const veil = (cluster && cluster.veil) || {};
+    const gf = (gen.gpu_fleet && gen.gpu_fleet.fleet) || null;
+    const fab = gen.fabric || null;
+    const hw = ln.hardware || {};
+    const gpus = Array.isArray(hw.gpus) ? hw.gpus : [];
+    const peers = Array.isArray(ln.peers) ? ln.peers : [];
+    const host = String(ln.hostname || "local").trim();
+    const onlinePeers = Number(ln.online_peers || peers.filter((p) => p.online).length || 0);
+    const svcs = ln.services || {};
+    const gpu0 = gpus[0] || null;
+
+    const hpcTelText = document.getElementById("hpc-telemetry-text");
+    if (hpcTelText) {
+      const genTag = gen.reachable
+        ? `Genesis LIVE${gf ? ` · ${gf.total_vram_gb || 0} GiB` : ""}`
+        : "Genesis standby";
+      const regTag = fab && fab.registry && fab.registry.total_services
+        ? ` · Registry ${fab.registry.total_services} svcs`
+        : "";
+      const cometTag = fab && fab.comet && fab.comet.healthy
+        ? ` · Comet ${(fab.comet.targets || []).length}t`
+        : "";
+      const flowTag = fab && fab.flow && fab.flow.healthy ? " · Flow LIVE" : "";
+      const azTag = fab && fab.aitherzero && fab.aitherzero.playbook_count
+        ? ` · AitherZero ${fab.aitherzero.playbook_count}pb`
+        : "";
+      hpcTelText.textContent = `FAIRIES · ${genTag}${regTag}${cometTag}${flowTag}${azTag} · ${onlinePeers} mesh`;
+    }
+
+    const plComet = document.getElementById("fairies-plane-comet");
+    const plCometMeta = document.getElementById("fairies-plane-comet-meta");
+    if (plComet && fab && fab.comet) {
+      plComet.textContent = fab.comet.healthy ? "COMET LIVE" : "ARMED";
+      if (plCometMeta) {
+        const tCnt = Array.isArray(fab.comet.targets) ? fab.comet.targets.length : 0;
+        const pbCnt = fab.aitherzero && fab.aitherzero.playbook_count ? fab.aitherzero.playbook_count : 0;
+        plCometMeta.textContent = `${tCnt} Comet targets · ${pbCnt} AitherZero playbooks · PXE/Quadlet`;
+      }
+    }
+    const plRegMeta = document.getElementById("fairies-plane-reg-meta");
+    if (plRegMeta && fab && fab.registry && fab.registry.total_services) {
+      plRegMeta.textContent = `${fab.registry.total_services} services · ${fab.registry.total_groups || 0} groups · NeuralNet LIVE`;
+    }
+    const plFlowMeta = document.getElementById("fairies-plane-flow-meta");
+    if (plFlowMeta && fab && fab.flow && fab.flow.healthy) {
+      plFlowMeta.textContent = "WorkflowHub + PlaybookEngine LIVE · FAIRIES-T4 MoLoRA";
+    }
+
+    const kpiFab = document.getElementById("fairies-kpi-fabric");
+    const kpiFabS = document.getElementById("fairies-kpi-fabric-s");
+    if (kpiFab) {
+      if (gen.reachable && gf) {
+        kpiFab.textContent = `${gf.total_vram_gb || 0} GiB · ${Math.max(1, onlinePeers)} mesh`;
+      } else {
+        kpiFab.textContent = `${Math.max(1, onlinePeers)} node${onlinePeers === 1 ? "" : "s"} · ${host}`;
+      }
+    }
+    if (kpiFabS) {
+      kpiFabS.textContent = gen.reachable && gf
+        ? `Genesis LIVE · ${gf.healthy_pools || 0}/${gf.total_pools || 0} pools · ${gf.active_backends || 0} active`
+        : (ln.mesh_connected
+          ? "AitherMesh WireGuard ONLINE · 10.77/16"
+          : "Local Sovereign Node · Ready for Mesh");
+    }
+
+    const kpiGpu = document.getElementById("fairies-kpi-gpu");
+    const kpiGpuS = document.getElementById("fairies-kpi-gpu-s");
+    if (kpiGpu && kpiGpuS) {
+      if (gpu0) {
+        const shortName = String(gpu0.name || "GPU").replace(/^NVIDIA\s+GeForce\s+/i, "").replace(/^NVIDIA\s+/i, "");
+        const usedG = (Number(gpu0.vram_used_mib || 0) / 1024).toFixed(1);
+        const totG = (Number(gpu0.vram_total_mib || 0) / 1024).toFixed(1);
+        kpiGpu.textContent = `${shortName} (${usedG}/${totG} GiB)`;
+        kpiGpuS.textContent = `Util ${gpu0.util_pct}% · ${gpu0.temp_c}°C · ${hw.cpu_cores || "?"}c / ${hw.ram_total_gib || "?"} GiB RAM`;
+      } else {
+        kpiGpu.textContent = `${hw.cpu_cores || "?"} CPU · ${hw.ram_total_gib || "?"} GiB RAM`;
+        kpiGpuS.textContent = `Avail ${hw.ram_avail_gib || "?"} GiB · awzeal-core CPU/Vulkan`;
+      }
+    }
+
+    const plAw = document.getElementById("fairies-plane-awzeal");
+    if (plAw) {
+      plAw.textContent = (gf && Number(gf.active_backends || 0) > 0) || (svcs.awzeal && svcs.awzeal.up) || (svcs.router && svcs.router.up) ? "LIVE" : "ZERO-LIBC";
+    }
+    const plMesh = document.getElementById("fairies-plane-mesh");
+    if (plMesh) {
+      plMesh.textContent = gen.reachable ? "GENESIS LIVE" : (ln.mesh_connected ? `${onlinePeers} PEERS` : "LOCAL");
+    }
+    const plMol = document.getElementById("fairies-plane-molora");
+    const kpiCertS = document.getElementById("fairies-kpi-certs-s");
+    if (certs && certs.ok) {
+      const present = Boolean(certs.local_fairies_cartridge_present);
+      if (plMol) plMol.textContent = present ? "SEALED LIVE" : "CERTIFIED";
+      if (kpiCertS) {
+        const cnt = Array.isArray(certs.cartridges) ? certs.cartridges.length : 5;
+        kpiCertS.textContent = `${cnt} MoLoRA cartridges · ${present ? "FAIRIES-T4 on disk" : "awseal verified"}`;
+      }
+    }
+
+    const rackEl = document.getElementById("fairies-rack-list");
+    if (rackEl) {
+      const cards = [];
+      const vramPct = gpu0 && gpu0.vram_total_mib > 0
+        ? Math.min(100, Math.round((gpu0.vram_used_mib / gpu0.vram_total_mib) * 100))
+        : (hw.ram_total_gib > 0 ? Math.min(100, Math.round((hw.ram_used_gib / hw.ram_total_gib) * 100)) : 18);
+      const localSub = gpu0
+        ? `${gpu0.name.replace(/^NVIDIA\s+/i, "")} · ${(gpu0.vram_used_mib / 1024).toFixed(1)}/${(gpu0.vram_total_mib / 1024).toFixed(1)} GiB · ${gpu0.temp_c}°C`
+        : `${hw.cpu_cores || "?"} cores · ${hw.ram_used_gib || 0}/${hw.ram_total_gib || "?"} GiB RAM`;
+      cards.push(
+        `<div class="fairies-node-card is-self">` +
+        `<div class="fairies-node-top"><span class="fairies-node-name">⬡ ${escapeHtml(host)}</span><span class="fairies-node-badge live">HEAD NODE</span></div>` +
+        `<div class="fairies-node-sub">${escapeHtml(localSub)}</div>` +
+        `<div class="fairies-meter"><div class="fairies-meter-fill" style="width:${vramPct}%"></div></div>` +
+        `</div>`
+      );
+      const genNodes = gen.reachable && Array.isArray(gen.cluster_nodes)
+        ? gen.cluster_nodes.filter((n) => n && n.online).slice(0, 2)
+        : [];
+      for (const gn of genNodes) {
+        const gLabel = gn.name || gn.id || "Genesis Pool";
+        const gSub = [
+          gn.gpu || gn.role || "Genesis pool",
+          gn.vram_gb ? `${gn.vram_gb} GiB` : null,
+          typeof gn.active_backends === "number" ? `${gn.active_backends} active` : null,
+        ].filter(Boolean).join(" · ");
+        cards.push(
+          `<div class="fairies-node-card">` +
+          `<div class="fairies-node-top"><span class="fairies-node-name">◈ ${escapeHtml(gLabel)}</span><span class="fairies-node-badge live">GENESIS</span></div>` +
+          `<div class="fairies-node-sub">${escapeHtml(gSub)}</div>` +
+          `</div>`
+        );
+      }
+      const nonSelf = peers.filter((p) => !p.self && String(p.name || "").toLowerCase() !== host.toLowerCase()).slice(0, genNodes.length ? 2 : 3);
+      for (const p of nonSelf) {
+        const badgeCls = p.online ? "fairies-node-badge live" : "fairies-node-badge";
+        const rtt = typeof p.latency_ms === "number" ? ` · ${p.latency_ms.toFixed(1)} ms` : "";
+        cards.push(
+          `<div class="fairies-node-card">` +
+          `<div class="fairies-node-top"><span class="fairies-node-name">⬡ ${escapeHtml(p.name)}</span><span class="${badgeCls}">${p.online ? "ONLINE" : "IDLE"}</span></div>` +
+          `<div class="fairies-node-sub">${escapeHtml(p.ip || "100.64.x.x")} · ${escapeHtml(p.role || "AitherMesh peer")}${escapeHtml(rtt)}</div>` +
+          `</div>`
+        );
+      }
+      const receipts = Array.isArray(cluster.silicon_receipts) ? cluster.silicon_receipts.slice(0, Math.max(1, 4 - genNodes.length - nonSelf.length)) : [];
+      for (const r of receipts) {
+        cards.push(
+          `<div class="fairies-node-card">` +
+          `<div class="fairies-node-top"><span class="fairies-node-name">${escapeHtml(r.label)}</span><span class="fairies-node-badge gold">${escapeHtml(String(r.memory_gib))} GiB</span></div>` +
+          `<div class="fairies-node-sub">${escapeHtml(r.batch1_range)} · ${escapeHtml(r.interconnect)}</div>` +
+          `</div>`
+        );
+      }
+      rackEl.innerHTML = cards.join("");
+    }
+  }
+
+  function drawHexagon(x, y, r, rot = Math.PI / 6) {
+    ctx.beginPath();
+    for (let i = 0; i < 6; i++) {
+      const a = rot + (i * Math.PI) / 3;
+      const px = x + Math.cos(a) * r;
+      const py = y + Math.sin(a) * r;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+  }
+
+  function drawFairiesClusterCore(cx, cy, t) {
+    const outerR = Math.min(238, Math.max(150, Math.min(anim.w * 0.22, anim.h * 0.26)));
+    const ringR = outerR * 0.72;
+
+    // 1. Calibrated azimuthal telemetry ring + 72 precision ticks + dual radar sweeps
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, cy, outerR, 0, Math.PI * 2);
+    ctx.strokeStyle = "rgba(232, 176, 74, 0.22)";
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+
+    for (let i = 0; i < 72; i++) {
+      const a = (i * Math.PI * 2) / 72;
+      const major = i % 6 === 0;
+      const len = major ? 9 : 4;
+      ctx.beginPath();
+      ctx.moveTo(cx + Math.cos(a) * (outerR - len), cy + Math.sin(a) * (outerR - len));
+      ctx.lineTo(cx + Math.cos(a) * outerR, cy + Math.sin(a) * outerR);
+      ctx.strokeStyle = major ? "rgba(232, 176, 74, 0.50)" : "rgba(56, 189, 248, 0.22)";
+      ctx.lineWidth = major ? 1.4 : 0.8;
+      ctx.stroke();
+    }
+
+    // Counter-rotating fabric sweep arcs
+    ctx.beginPath();
+    ctx.arc(cx, cy, outerR + 7, t * 0.36, t * 0.36 + 1.05);
+    ctx.strokeStyle = "rgba(232, 176, 74, 0.62)";
+    ctx.lineWidth = 2.0;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(cx, cy, outerR + 7, -t * 0.28 + Math.PI, -t * 0.28 + Math.PI + 0.9);
+    ctx.strokeStyle = "rgba(56, 189, 248, 0.58)";
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+
+    // Inner dashed all-reduce interconnect ring
+    ctx.setLineDash([5, 7]);
+    ctx.beginPath();
+    ctx.arc(cx, cy, ringR, 0, Math.PI * 2);
+    ctx.strokeStyle = "rgba(56, 189, 248, 0.30)";
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+
+    // 2. Live Compute Node Topology Ring (6 hexagonal GPU/rack nodes + animated all-reduce & MoE packets)
+    const livePeers = (_fairiesClusterData && _fairiesClusterData.local_node && Array.isArray(_fairiesClusterData.local_node.peers))
+      ? _fairiesClusterData.local_node.peers
+      : [];
+    const localHost = (_fairiesClusterData && _fairiesClusterData.local_node && _fairiesClusterData.local_node.hostname)
+      ? String(_fairiesClusterData.local_node.hostname).toUpperCase()
+      : "LOCAL-NODE";
+    const defaultNodes = [
+      { tag: localHost, sub: "HEAD", col: [232, 176, 74], online: true },
+      { tag: "UNIFIED-128G", sub: "128G", col: [56, 189, 248], online: true },
+      { tag: "GPU-NODE", sub: "174t/s", col: [52, 211, 153], online: true },
+      { tag: "PRO6000×4", sub: "384G", col: [232, 176, 74], online: true },
+      { tag: "H100×2", sub: "552B", col: [167, 139, 250], online: true },
+      { tag: "3FS-KV", sub: "7.76×", col: [56, 189, 248], online: true },
+    ];
+    const nodes = defaultNodes.map((dn, idx) => {
+      if (idx > 0 && idx <= 2 && livePeers[idx - 1] && livePeers[idx - 1].name) {
+        return {
+          ...dn,
+          tag: String(livePeers[idx - 1].name).toUpperCase().slice(0, 12),
+          online: Boolean(livePeers[idx - 1].online),
+        };
+      }
+      return dn;
+    });
+
+    const nodePts = nodes.map((nd, i) => {
+      const a = -Math.PI / 2 + (i * Math.PI * 2) / nodes.length + Math.sin(t * 0.22 + i) * 0.03;
+      return { ...nd, x: cx + Math.cos(a) * ringR, y: cy + Math.sin(a) * ringR, ang: a };
+    });
+
+    // Draw all-reduce ring edges & radial MoE expert-routing spokes with animated tensor packets
+    for (let i = 0; i < nodePts.length; i++) {
+      const n1 = nodePts[i];
+      const n2 = nodePts[(i + 1) % nodePts.length];
+
+      // All-reduce ring segment
+      ctx.beginPath();
+      ctx.moveTo(n1.x, n1.y);
+      ctx.lineTo(n2.x, n2.y);
+      ctx.strokeStyle = "rgba(56, 189, 248, 0.22)";
+      ctx.lineWidth = 1.1;
+      ctx.stroke();
+
+      // Animated all-reduce packet pulsing along ring edge
+      const pRing = (t * 0.55 + i * 0.17) % 1;
+      const rxp = n1.x + (n2.x - n1.x) * pRing;
+      const ryp = n1.y + (n2.y - n1.y) * pRing;
+      ctx.fillStyle = "rgba(255, 212, 121, 0.90)";
+      ctx.beginPath();
+      ctx.arc(rxp, ryp, 2.3, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Radial MoE spoke from central tensor core to node
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.lineTo(n1.x, n1.y);
+      ctx.strokeStyle = rgbaStr(n1.col, 0.20);
+      ctx.lineWidth = 1.0;
+      ctx.stroke();
+
+      // Animated KV / expert routing packet moving outward/inward
+      const dirOut = i % 2 === 0;
+      const pSpoke = (t * 0.72 + i * 0.29) % 1;
+      const frac = dirOut ? pSpoke : (1 - pSpoke);
+      const sxp = cx + (n1.x - cx) * frac;
+      const syp = cy + (n1.y - cy) * frac;
+      ctx.fillStyle = rgbaStr(n1.col, 0.92);
+      ctx.beginPath();
+      ctx.arc(sxp, syp, 2.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Draw hexagonal compute nodes & crisp labels
+    ctx.save();
+    ctx.font = '600 9.5px "JetBrains Mono", ui-monospace, monospace';
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    for (const nd of nodePts) {
+      const glow = ctx.createRadialGradient(nd.x, nd.y, 2, nd.x, nd.y, 28);
+      glow.addColorStop(0, rgbaStr(nd.col, 0.34));
+      glow.addColorStop(1, "rgba(4, 6, 16, 0)");
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(nd.x, nd.y, 28, 0, Math.PI * 2);
+      ctx.fill();
+
+      drawHexagon(nd.x, nd.y, 17);
+      ctx.fillStyle = "rgba(9, 14, 30, 0.92)";
+      ctx.fill();
+      ctx.strokeStyle = rgbaStr(nd.col, nd.online ? 0.85 : 0.38);
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      drawHexagon(nd.x, nd.y, 9);
+      ctx.fillStyle = rgbaStr(nd.col, 0.25);
+      ctx.fill();
+
+      ctx.fillStyle = "#eef2ff";
+      ctx.fillText(nd.tag, nd.x, nd.y + 27);
+      ctx.fillStyle = rgbaStr(nd.col, 0.85);
+      ctx.fillText(nd.sub, nd.x, nd.y);
+    }
+    ctx.restore();
+
+    // 3. Central 3D Rotating Tensor Hypercube + Inner Octahedron Core
+    const rotY = t * 0.55;
+    const rotX = 0.42 + Math.sin(t * 0.35) * 0.18;
+    const cosY = Math.cos(rotY);
+    const sinY = Math.sin(rotY);
+    const cosX = Math.cos(rotX);
+    const sinX = Math.sin(rotX);
+    const proj = (x, y, z, scale) => {
+      const x1 = x * cosY - z * sinY;
+      const z1 = x * sinY + z * cosY;
+      const y2 = y * cosX - z1 * sinX;
+      const z2 = y * sinX + z1 * cosX;
+      const k = 260 / (260 + z2 * scale);
+      return { x: cx + x1 * scale * k, y: cy + y2 * scale * k, z: z2 };
+    };
+
+    const cubeVerts = [
+      [-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1],
+      [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1],
+    ].map(([vx, vy, vz]) => proj(vx, vy, vz, 34));
+    const cubeEdges = [
+      [0, 1], [1, 2], [2, 3], [3, 0],
+      [4, 5], [5, 6], [6, 7], [7, 4],
+      [0, 4], [1, 5], [2, 6], [3, 7],
+    ];
+    for (const [a, b] of cubeEdges) {
+      ctx.beginPath();
+      ctx.moveTo(cubeVerts[a].x, cubeVerts[a].y);
+      ctx.lineTo(cubeVerts[b].x, cubeVerts[b].y);
+      ctx.strokeStyle = "rgba(232, 176, 74, 0.62)";
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+    }
+    for (const v of cubeVerts) {
+      ctx.fillStyle = "rgba(255, 212, 121, 0.92)";
+      ctx.beginPath();
+      ctx.arc(v.x, v.y, 2.4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    const octVerts = [
+      [0, -1.25, 0], [0, 1.25, 0], [-1.15, 0, 0], [1.15, 0, 0], [0, 0, -1.15], [0, 0, 1.15],
+    ].map(([vx, vy, vz]) => proj(vx, vy, vz, 22));
+    const octEdges = [
+      [0, 2], [0, 3], [0, 4], [0, 5],
+      [1, 2], [1, 3], [1, 4], [1, 5],
+      [2, 4], [4, 3], [3, 5], [5, 2],
+    ];
+    for (const [a, b] of octEdges) {
+      ctx.beginPath();
+      ctx.moveTo(octVerts[a].x, octVerts[a].y);
+      ctx.lineTo(octVerts[b].x, octVerts[b].y);
+      ctx.strokeStyle = "rgba(56, 189, 248, 0.78)";
+      ctx.lineWidth = 1.3;
+      ctx.stroke();
+    }
+
+    // Core nuclear compute pulse
+    const corePulse = 14 + Math.sin(t * 2.8) * 2.5;
+    const cg = ctx.createRadialGradient(cx, cy, 1, cx, cy, corePulse * 2.6);
+    cg.addColorStop(0.0, "rgba(255, 250, 232, 0.96)");
+    cg.addColorStop(0.32, "rgba(232, 176, 74, 0.72)");
+    cg.addColorStop(0.68, "rgba(56, 189, 248, 0.30)");
+    cg.addColorStop(1.0, "rgba(4, 6, 16, 0)");
+    ctx.fillStyle = cg;
+    ctx.beginPath();
+    ctx.arc(cx, cy, corePulse * 2.6, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
   function drawSeedCore(cx, cy, t) {
     const th = anim.theme;
     const stage = String(state.activeTheme || "hearth").toLowerCase();
     const isAither = stage === "aitheros";
     const isUprize = stage === "uprizeos";
+    const isFairies = stage === "fairies";
 
-    // Subtle deep-space starfield nod for AitherOS & UprizeOS
-    if (isAither || isUprize) {
-      for (let i = 0; i < 42; i++) {
+    // Subtle deep-space starfield nod for AitherOS, UprizeOS & FAIRIES
+    if (isAither || isUprize || isFairies) {
+      const starCount = isFairies ? 58 : 42;
+      for (let i = 0; i < starCount; i++) {
         const ang = i * 2.399963229728653;
         const rad = 95 + ((i * 73) % 340);
         const sx = cx + Math.cos(ang + t * 0.015) * rad;
         const sy = cy + Math.sin(ang + t * 0.015) * rad * 0.68;
         const tw = 0.22 + 0.55 * (0.5 + 0.5 * Math.sin(t * (1.4 + (i % 5) * 0.4) + i));
-        const col = isAither
-          ? (i % 3 === 0 ? [244, 114, 182] : [165, 243, 252])
-          : (i % 2 === 0 ? [110, 231, 183] : [165, 243, 252]);
+        const col = isFairies
+          ? (i % 3 === 0 ? [232, 176, 74] : (i % 3 === 1 ? [56, 189, 248] : [167, 139, 250]))
+          : (isAither
+            ? (i % 3 === 0 ? [144, 150, 162] : [156, 194, 254])
+            : (i % 2 === 0 ? [110, 231, 183] : [156, 194, 254]));
         ctx.fillStyle = rgbaStr(col, tw);
         ctx.beginPath();
         ctx.arc(sx, sy, (i % 4 === 0) ? 1.5 : 0.95, 0, Math.PI * 2);
@@ -2280,7 +2854,7 @@
       ctx.beginPath();
       ctx.arc(cx, cy, rr + Math.sin(t * 0.6 + rr * 0.01) * 1.6, 0, Math.PI * 2);
       ctx.strokeStyle = isAither
-        ? rgbaStr(rr === 236 ? [244, 114, 182] : [0, 229, 255], alpha * 1.15)
+        ? rgbaStr(rr === 236 ? [144, 150, 162] : [110, 168, 254], alpha * 1.15)
         : rgbaStr(th.pri, alpha);
       ctx.lineWidth = 1;
       ctx.stroke();
@@ -2289,10 +2863,10 @@
     const pulse = 0.06 * Math.sin(t * 1.4);
     const outer = ctx.createRadialGradient(cx, cy, 4, cx, cy, 195);
     if (isAither) {
-      outer.addColorStop(0.0, `rgba(244, 114, 182, ${0.26 + pulse})`);
-      outer.addColorStop(0.32, "rgba(0, 229, 255, 0.18)");
-      outer.addColorStop(0.66, "rgba(139, 92, 246, 0.08)");
-      outer.addColorStop(1.0, "rgba(4, 3, 5, 0)");
+      outer.addColorStop(0.0, `rgba(156, 194, 254, ${0.22 + pulse})`);
+      outer.addColorStop(0.32, "rgba(110, 168, 254, 0.16)");
+      outer.addColorStop(0.66, "rgba(144, 150, 162, 0.08)");
+      outer.addColorStop(1.0, "rgba(17, 18, 20, 0)");
     } else {
       outer.addColorStop(0.0, rgbaStr(th.hi, 0.38 + pulse));
       outer.addColorStop(0.28, rgbaStr(th.pri, 0.19));
@@ -2304,7 +2878,13 @@
     ctx.arc(cx, cy, 195, 0, Math.PI * 2);
     ctx.fill();
 
-    // AitherOS nod to Planet / Space: subtle obsidian crescent planet + dual cyan/pink rings behind the plasma flame
+    // Tier 4 FAIRIES: Supercomputer Cluster Compute Fabric (3D tensor core + hexagonal GPU nodes + all-reduce KV packets)
+    if (isFairies) {
+      drawFairiesClusterCore(cx, cy, t);
+      return;
+    }
+
+    // AitherOS nod to Planet / Space: subtle obsidian crescent planet + calm slate-blue rings behind the plasma flame
     if (isAither) {
       const orbAng = t * 0.72;
       const rx = 86;
@@ -2319,14 +2899,14 @@
         ctx.translate(cx, cy + 6);
         ctx.rotate(tilt);
         const mg = ctx.createRadialGradient(moonX, moonY, 0.5, moonX, moonY, 14);
-        mg.addColorStop(0, "rgba(255, 245, 252, 0.98)");
-        mg.addColorStop(0.4, "rgba(244, 114, 182, 0.72)");
-        mg.addColorStop(1, "rgba(0, 229, 255, 0)");
+        mg.addColorStop(0, "rgba(230, 232, 236, 0.98)");
+        mg.addColorStop(0.4, "rgba(156, 194, 254, 0.68)");
+        mg.addColorStop(1, "rgba(110, 168, 254, 0)");
         ctx.fillStyle = mg;
         ctx.beginPath();
         ctx.arc(moonX, moonY, 14, 0, Math.PI * 2);
         ctx.fill();
-        ctx.fillStyle = "rgba(255, 255, 255, 0.98)";
+        ctx.fillStyle = "rgba(230, 232, 236, 0.98)";
         ctx.beginPath();
         ctx.arc(moonX, moonY, 3.8, 0, Math.PI * 2);
         ctx.fill();
@@ -2341,42 +2921,42 @@
       ctx.rotate(tilt);
       ctx.beginPath();
       ctx.ellipse(0, 0, rx, ry, 0, Math.PI, Math.PI * 2);
-      ctx.strokeStyle = "rgba(0, 229, 255, 0.52)";
+      ctx.strokeStyle = "rgba(110, 168, 254, 0.52)";
       ctx.lineWidth = 1.6;
       ctx.stroke();
       ctx.beginPath();
       ctx.ellipse(0, 0, rx - 11, ry - 4.5, 0, Math.PI, Math.PI * 2);
-      ctx.strokeStyle = "rgba(244, 114, 182, 0.42)";
+      ctx.strokeStyle = "rgba(144, 150, 162, 0.42)";
       ctx.lineWidth = 1.1;
       ctx.stroke();
       ctx.restore();
 
-      // Planet silhouette with cyan/pink atmospheric rim-light
+      // Planet silhouette with calm slate-blue rim-light
       const pR = 38;
       const pGrad = ctx.createRadialGradient(cx - 14, cy - 8, 4, cx, cy + 6, pR);
-      pGrad.addColorStop(0.0, "rgba(18, 36, 58, 0.82)");
-      pGrad.addColorStop(0.65, "rgba(10, 14, 28, 0.92)");
-      pGrad.addColorStop(1.0, "rgba(236, 72, 153, 0.34)");
+      pGrad.addColorStop(0.0, "rgba(31, 34, 40, 0.85)");
+      pGrad.addColorStop(0.65, "rgba(22, 24, 28, 0.94)");
+      pGrad.addColorStop(1.0, "rgba(110, 168, 254, 0.28)");
       ctx.fillStyle = pGrad;
       ctx.beginPath();
       ctx.arc(cx, cy + 6, pR, 0, Math.PI * 2);
       ctx.fill();
 
-      // Subtle cyan crescent highlight on planet rim
+      // Subtle slate-blue crescent highlight on planet rim
       ctx.save();
       ctx.beginPath();
       ctx.arc(cx, cy + 6, pR, Math.PI * 0.92, Math.PI * 1.68);
-      ctx.strokeStyle = "rgba(103, 240, 255, 0.72)";
+      ctx.strokeStyle = "rgba(156, 194, 254, 0.72)";
       ctx.lineWidth = 1.8;
       ctx.stroke();
       ctx.beginPath();
       ctx.arc(cx, cy + 6, pR, -Math.PI * 0.18, Math.PI * 0.42);
-      ctx.strokeStyle = "rgba(244, 114, 182, 0.52)";
+      ctx.strokeStyle = "rgba(144, 150, 162, 0.48)";
       ctx.lineWidth = 1.4;
       ctx.stroke();
       ctx.restore();
 
-      // Pink & Blue Plasma Flame burning at the planet's heart
+      // Calm slate-blue flame burning at the planet's heart
       drawAnimatedFlame(cx, cy - 4, t, "aitheros");
 
       // Front half of planetary rings
@@ -2385,12 +2965,12 @@
       ctx.rotate(tilt);
       ctx.beginPath();
       ctx.ellipse(0, 0, rx, ry, 0, 0, Math.PI);
-      ctx.strokeStyle = "rgba(0, 229, 255, 0.68)";
+      ctx.strokeStyle = "rgba(110, 168, 254, 0.64)";
       ctx.lineWidth = 1.7;
       ctx.stroke();
       ctx.beginPath();
       ctx.ellipse(0, 0, rx - 11, ry - 4.5, 0, 0, Math.PI);
-      ctx.strokeStyle = "rgba(244, 114, 182, 0.54)";
+      ctx.strokeStyle = "rgba(144, 150, 162, 0.50)";
       ctx.lineWidth = 1.15;
       ctx.stroke();
       ctx.restore();
@@ -4415,6 +4995,88 @@
     invokeNativeAction("control-center", {});
   });
 
+  const btnHpcSpaces = document.getElementById("btn-hpc-spaces");
+  if (btnHpcSpaces) {
+    btnHpcSpaces.addEventListener("click", () => {
+      if (typeof plantStarters === "function") {
+        plantStarters();
+      } else {
+        setScene("cards");
+      }
+    });
+  }
+  const btnHpcMesh = document.getElementById("btn-hpc-mesh");
+  if (btnHpcMesh) {
+    btnHpcMesh.addEventListener("click", () => {
+      setScene(effectiveScene() === "mesh" ? (state.cards.length ? "cards" : "seed") : "mesh");
+    });
+  }
+  const btnHpcVeil = document.getElementById("btn-hpc-veil");
+  if (btnHpcVeil) {
+    btnHpcVeil.addEventListener("click", () => {
+      invokeNativeAction("app.open", { app: "fairies-veil" });
+    });
+  }
+  const btnHpcFabric = document.getElementById("btn-hpc-fabric");
+  if (btnHpcFabric) {
+    btnHpcFabric.addEventListener("click", () => {
+      invokeNativeAction("app.open", { app: "fairies-fabric" });
+    });
+  }
+  const btnHpcNeuralNet = document.getElementById("btn-hpc-neuralnet");
+  if (btnHpcNeuralNet) {
+    btnHpcNeuralNet.addEventListener("click", () => {
+      invokeNativeAction("app.open", { app: "veil-neuralnet" });
+    });
+  }
+  const btnHpcRegistry = document.getElementById("btn-hpc-registry");
+  if (btnHpcRegistry) {
+    btnHpcRegistry.addEventListener("click", () => {
+      invokeNativeAction("app.open", { app: "veil-registry" });
+    });
+  }
+  const btnHpcFlow = document.getElementById("btn-hpc-flow");
+  if (btnHpcFlow) {
+    btnHpcFlow.addEventListener("click", () => {
+      invokeNativeAction("app.open", { app: "veil-flow" });
+    });
+  }
+  const btnHpcVeilOs = document.getElementById("btn-hpc-veil-os");
+  if (btnHpcVeilOs) {
+    btnHpcVeilOs.addEventListener("click", () => {
+      invokeNativeAction("app.open", { app: "veil-os" });
+    });
+  }
+  const btnHpcForge = document.getElementById("btn-hpc-forge");
+  if (btnHpcForge) {
+    btnHpcForge.addEventListener("click", () => {
+      invokeNativeAction("app.open", { app: "veil-model-forge" });
+    });
+  }
+  const btnHpcWeb = document.getElementById("btn-hpc-web");
+  if (btnHpcWeb) {
+    btnHpcWeb.addEventListener("click", () => {
+      invokeNativeAction("app.open", { app: "fairies-web" });
+    });
+  }
+  const btnHpcOps = document.getElementById("btn-hpc-ops");
+  if (btnHpcOps) {
+    btnHpcOps.addEventListener("click", () => {
+      invokeNativeAction("app.open", { app: "veil-fleet" });
+    });
+  }
+  const btnHpcSwarm = document.getElementById("btn-hpc-swarm");
+  if (btnHpcSwarm) {
+    btnHpcSwarm.addEventListener("click", () => {
+      invokeNativeAction("app.open", { app: "swarm-board" });
+    });
+  }
+  setInterval(() => {
+    if (!document.hidden && String(state.activeTheme || "").toLowerCase() === "fairies") {
+      scheduleFairiesClusterHydrate(true);
+    }
+  }, 8500);
+
   async function dispatchComposerSearch(rawQuery) {
     const raw = String(rawQuery || "").trim();
     const isDeep = /^(deep\s+research|research:|r:)\s*/i.test(raw);
@@ -4452,6 +5114,8 @@
       dispatchDriveAction("guide", val);
     } else if (state.composerMode === "search") {
       dispatchComposerSearch(val);
+    } else if (/^(\/hpc|open\s+\/hpc|hpc\s+spec|cluster\s+estimator)$/i.test(val)) {
+      window.location.href = "/hpc";
     } else if (/^(deep\s+research|research:|r:|search\s+the\s+web|search\s+for|search\s+|web:|w:|s:|look\s+up\s+|find\s+online\s+)/i.test(val)) {
       dispatchComposerSearch(val);
     } else if (/^(!\s*|drive:\s*|computer:\s*|click\s+|scroll\s+|go\s+to\s+https?:)/i.test(val)) {
@@ -4636,11 +5300,15 @@
 
     parts.push(`<div class="hearth-ctx-sec">Desktop Mode</div>`);
     parts.push(`<div class="hearth-ctx-modes">
-      <button type="button" class="hearth-ctx-mode${curStage === "hearth" ? " active" : ""}" data-ctx-mode="hearth">Hearth</button>
+      <button type="button" class="hearth-ctx-mode${curStage === "hearth" ? " active" : ""}" data-ctx-mode="hearth">HomeOS</button>
       <button type="button" class="hearth-ctx-mode${curStage === "aitheros" ? " active" : ""}" data-ctx-mode="aitheros">AitherOS</button>
       <button type="button" class="hearth-ctx-mode${curStage === "uprizeos" ? " active" : ""}" data-ctx-mode="uprizeos">UprizeOS</button>
+      <button type="button" class="hearth-ctx-mode${curStage === "fairies" ? " active" : ""}" data-ctx-mode="fairies">FAIRIES</button>
       <button type="button" class="hearth-ctx-mode" data-ctx-mode="zen">Zen</button>
     </div>`);
+    if (curStage === "fairies") {
+      parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="fairies-hpc"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">⚡</span>FAIRIES HPC Spec &amp; Estimator (/hpc)</span></button>`);
+    }
     parts.push(`<div class="hearth-ctx-sep"></div>`);
 
     parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="theme"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">◐</span>Theme Studio &amp; Wallpaper</span></button>`);
@@ -4753,6 +5421,8 @@
         dispatchDriveAction("toggle");
       } else if (act === "brain") {
         openBrainDrawer();
+      } else if (act === "fairies-hpc") {
+        window.location.href = "/hpc";
       } else if (act === "theme") {
         invokeNativeAction("app.open", { app: "theme-studio" });
       } else if (act === "stage-toggle") {

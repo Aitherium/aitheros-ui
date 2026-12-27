@@ -796,6 +796,8 @@ function createBridgeServer({
   // numbers). Reported on GET /health so a soak/perf script measures the desk's OWN
   // accounting instead of guessing from Task Manager. Null = field absent.
   memoryProvider = null,
+  // () => "desk" | "edge" | "float" for AitherBrowser's assistant panel posture.
+  panelModeProvider = null,
   // POST /roster/capture {names?, force?} (bearer: it writes into characters/)
   // renders a full-body frame per character for the content rater;
   // GET /roster/capture reports progress. Null = route absent (404).
@@ -858,40 +860,62 @@ function createBridgeServer({
       return;
     }
 
-    if (request.method === "GET" && request.url === "/health") {
-      response.writeHead(200, { "content-type": "application/json" });
-      // `avatar` = where the avatar window IS on screen (null when hidden), so a
-      // sibling surface can keep off it. The awask card window anchors bottom-
-      // right, exactly where the avatar lives, and covered it (owner, 2026-09-18:
-      // "the avatar is gone?? -- nvm it was hidden behind the awask decision card").
-      let avatar;
-      try {
-        avatar = avatarBoundsProvider ? avatarBoundsProvider() : null;
-      } catch {
-        avatar = null;
+    if (request.url === "/health") {
+      const cors = origin && deskOriginAllowed(origin)
+        ? { "access-control-allow-origin": origin, vary: "Origin" }
+        : {};
+      if (request.method === "OPTIONS") {
+        response.writeHead(204, {
+          ...cors,
+          "access-control-allow-methods": "GET, OPTIONS",
+          "access-control-allow-headers": "content-type",
+        });
+        response.end();
+        return;
       }
-      let stage;
-      try {
-        stage = stageStatusProvider ? stageStatusProvider() : null;
-      } catch {
-        stage = null;
+      if (request.method === "GET") {
+        response.writeHead(200, { ...cors, "content-type": "application/json" });
+        // `avatar` = where the avatar window IS on screen (null when hidden), so a
+        // sibling surface can keep off it. The awask card window anchors bottom-
+        // right, exactly where the avatar lives, and covered it (owner, 2026-09-18:
+        // "the avatar is gone?? -- nvm it was hidden behind the awask decision card").
+        let avatar;
+        try {
+          avatar = avatarBoundsProvider ? avatarBoundsProvider() : null;
+        } catch {
+          avatar = null;
+        }
+        let stage;
+        try {
+          stage = stageStatusProvider ? stageStatusProvider() : null;
+        } catch {
+          stage = null;
+        }
+        let memory;
+        try {
+          memory = memoryProvider ? memoryProvider() : null;
+        } catch {
+          memory = null;
+        }
+        let panelMode = null;
+        try {
+          const pm = panelModeProvider ? panelModeProvider() : null;
+          if (pm === "desk" || pm === "edge" || pm === "float") panelMode = pm;
+        } catch {
+          panelMode = null;
+        }
+        const wslHosts = activeWslServers.map((s) => s.address);
+        response.end(JSON.stringify({
+          ok: true,
+          lastState: lastStateEvent?.state ?? null,
+          avatar,
+          stage,
+          memory,
+          ...(panelMode ? { panelMode } : {}),
+          ...(wslHosts.length ? { wslHosts } : {}),
+        }));
+        return;
       }
-      let memory;
-      try {
-        memory = memoryProvider ? memoryProvider() : null;
-      } catch {
-        memory = null;
-      }
-      const wslHosts = activeWslServers.map((s) => s.address);
-      response.end(JSON.stringify({
-        ok: true,
-        lastState: lastStateEvent?.state ?? null,
-        avatar,
-        stage,
-        memory,
-        ...(wslHosts.length ? { wslHosts } : {}),
-      }));
-      return;
     }
 
     // Read-only decision queue for the web surfaces Desk hosts. Answering
@@ -1031,32 +1055,44 @@ function createBridgeServer({
         response.end();
         return;
       }
+      const cors = origin
+        ? { "access-control-allow-origin": origin, vary: "Origin" }
+        : {};
+      if (request.method === "OPTIONS") {
+        response.writeHead(204, {
+          ...cors,
+          "access-control-allow-methods": "GET, POST, OPTIONS",
+          "access-control-allow-headers": "content-type, authorization",
+        });
+        response.end();
+        return;
+      }
       if (desktopHandler == null) {
-        response.writeHead(404);
+        response.writeHead(404, cors);
         response.end();
         return;
       }
       const mode = request.url.slice("/desktop/".length).split("?")[0];
       const isStatus = mode === "status";
       if ((isStatus && request.method !== "GET") || (!isStatus && request.method !== "POST")) {
-        response.writeHead(405, { allow: isStatus ? "GET" : "POST" });
+        response.writeHead(405, { ...cors, allow: isStatus ? "GET" : "POST" });
         response.end();
         return;
       }
       if (!isStatus && mode !== "overlay" && mode !== "app") {
-        response.writeHead(404, { "content-type": "application/json" });
+        response.writeHead(404, { ...cors, "content-type": "application/json" });
         response.end(JSON.stringify({ ok: false, error: `unknown desktop surface "${mode}" (overlay | app)` }));
         return;
       }
       Promise.resolve()
         .then(() => desktopHandler(mode))
         .then((result) => {
-          response.writeHead(200, { "content-type": "application/json" });
+          response.writeHead(200, { ...cors, "content-type": "application/json" });
           response.end(JSON.stringify(result ?? { ok: true }));
         })
         .catch((error) => {
           if (response.headersSent) return;
-          response.writeHead(500, { "content-type": "application/json" });
+          response.writeHead(500, { ...cors, "content-type": "application/json" });
           response.end(JSON.stringify({ ok: false, error: error?.message || String(error) }));
         });
       return;
@@ -1238,12 +1274,24 @@ function createBridgeServer({
         return;
       }
       readJsonBody(request)
-        .then((body) => cmdHandler({
-          action: typeof body?.action === "string" ? body.action.trim().slice(0, 48) : "",
-          cmd: typeof body?.cmd === "string" ? body.cmd.trim().slice(0, 48) : "",
-          url: typeof body?.url === "string" ? body.url.trim().slice(0, 2048) : "",
-          cwd: typeof body?.cwd === "string" ? body.cwd.trim().slice(0, 1024) : "",
-        }))
+        .then((body) => {
+          const { sanitizeCallerMeta } = require("./cmd-files-guard.cjs");
+          const meta = sanitizeCallerMeta({
+            origin,
+            referer: request.headers.referer,
+            userAgent: request.headers["user-agent"],
+            secFetchSite: request.headers["sec-fetch-site"],
+            secFetchMode: request.headers["sec-fetch-mode"],
+            remoteAddress: request.socket?.remoteAddress,
+            source: body?.source,
+          });
+          return cmdHandler({
+            action: typeof body?.action === "string" ? body.action.trim().slice(0, 48) : "",
+            cmd: typeof body?.cmd === "string" ? body.cmd.trim().slice(0, 48) : "",
+            url: typeof body?.url === "string" ? body.url.trim().slice(0, 2048) : "",
+            cwd: typeof body?.cwd === "string" ? body.cwd.trim().slice(0, 1024) : "",
+          }, meta);
+        })
         .then((result) => {
           const ok = !result || result.ok !== false;
           response.writeHead(ok ? 200 : 400, { ...cors, "content-type": "application/json" });
@@ -1396,14 +1444,26 @@ function createBridgeServer({
         response.end();
         return;
       }
+      const cors = origin
+        ? { "access-control-allow-origin": origin, vary: "Origin" }
+        : {};
+      if (request.method === "OPTIONS") {
+        response.writeHead(204, {
+          ...cors,
+          "access-control-allow-methods": "GET, POST, OPTIONS",
+          "access-control-allow-headers": "content-type, authorization, x-a2a-peer, x-a2a-grant",
+        });
+        response.end();
+        return;
+      }
       if (commandsHandler == null) {
-        response.writeHead(404);
+        response.writeHead(404, cors);
         response.end();
         return;
       }
       const isRun = request.url === "/commands/run";
       if (request.method !== (isRun ? "POST" : "GET")) {
-        response.writeHead(405, { allow: isRun ? "POST" : "GET" });
+        response.writeHead(405, { ...cors, allow: isRun ? "POST" : "GET" });
         response.end();
         return;
       }
@@ -1412,12 +1472,12 @@ function createBridgeServer({
           .then(() => ({ ok: true, commands: commandsHandler.list() }))
           .then((result) => {
             if (response.headersSent) return;
-            response.writeHead(200, { "content-type": "application/json" });
+            response.writeHead(200, { ...cors, "content-type": "application/json" });
             response.end(JSON.stringify(result ?? { ok: true }));
           })
           .catch((error) => {
             if (response.headersSent) return;
-            response.writeHead(500, { "content-type": "application/json" });
+            response.writeHead(500, { ...cors, "content-type": "application/json" });
             response.end(JSON.stringify({ ok: false, error: error?.message || String(error) }));
           });
         return;
@@ -1434,13 +1494,13 @@ function createBridgeServer({
         } catch (error) {
           if (response.headersSent) return;
           if (error?.code === "BODY_TOO_LARGE") {
-            response.writeHead(413, { "content-type": "application/json" });
+            response.writeHead(413, { ...cors, "content-type": "application/json" });
             response.end(JSON.stringify({ ok: false, error: "Request body too large" }));
           } else if (error?.code === "INVALID_JSON") {
-            response.writeHead(400, { "content-type": "application/json" });
+            response.writeHead(400, { ...cors, "content-type": "application/json" });
             response.end(JSON.stringify({ ok: false, error: "Invalid JSON" }));
           } else {
-            response.writeHead(500, { "content-type": "application/json" });
+            response.writeHead(500, { ...cors, "content-type": "application/json" });
             response.end(JSON.stringify({ ok: false, error: error?.message || String(error) }));
           }
           return;
@@ -1460,7 +1520,7 @@ function createBridgeServer({
 
           const denied = (requiresCard, error) => {
             if (response.headersSent) return;
-            response.writeHead(403, { "content-type": "application/json" });
+            response.writeHead(403, { ...cors, "content-type": "application/json" });
             response.end(JSON.stringify({
               ok: false,
               allowed: false,
@@ -1509,17 +1569,21 @@ function createBridgeServer({
         }
 
         try {
+          const rawArg = body?.arg !== undefined ? body.arg : body?.args;
+          const cmdArg = rawArg == null
+            ? undefined
+            : (typeof rawArg === "object" ? rawArg : String(rawArg));
           const result = await commandsHandler.run(
             String(body?.id || ""),
-            body?.arg == null ? undefined : String(body.arg),
+            cmdArg,
           );
           if (response.headersSent) return;
           const refused = result && result.ok === false;
-          response.writeHead(refused ? 404 : 200, { "content-type": "application/json" });
+          response.writeHead(refused ? 404 : 200, { ...cors, "content-type": "application/json" });
           response.end(JSON.stringify(result ?? { ok: true }));
         } catch (error) {
           if (response.headersSent) return;
-          response.writeHead(500, { "content-type": "application/json" });
+          response.writeHead(500, { ...cors, "content-type": "application/json" });
           response.end(JSON.stringify({ ok: false, error: error?.message || String(error) }));
         }
       })();
@@ -2356,10 +2420,10 @@ function createBridgeServer({
               return replyBiz(200, await relayMessenger.setAimPresence(b, rOpts));
             }
             if (url.pathname === "/business/relay/messages") {
-              return replyBiz(200, await relayMessenger.sendChannelMessage(b.channel || "#general", b.content || "", rOpts));
+              return replyBiz(200, await relayMessenger.sendChannelMessage(b.channel || "#general", b.content || b.text || "", rOpts));
             }
             if (url.pathname === "/business/relay/dms") {
-              return replyBiz(200, await relayMessenger.sendDm(b.partner || b.to_nick || "", b.content || "", rOpts));
+              return replyBiz(200, await relayMessenger.sendDm(b.partner || b.to_nick || "", b.content || b.text || "", rOpts));
             }
             if (url.pathname === "/business/relay/forums/threads") {
               return replyBiz(200, await relayMessenger.createForumThread(b, rOpts));
@@ -2368,7 +2432,7 @@ function createBridgeServer({
             if (replyMatch) {
               return replyBiz(
                 200,
-                await relayMessenger.replyForumThread(decodeURIComponent(replyMatch[1]), b.content || "", rOpts),
+                await relayMessenger.replyForumThread(decodeURIComponent(replyMatch[1]), b.content || b.text || "", rOpts),
               );
             }
             if (url.pathname === "/business/relay/aitherchat") {

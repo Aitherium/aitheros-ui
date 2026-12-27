@@ -88,7 +88,14 @@
     else if (ev.kind === "line") addLog(ev.line);
     else if (ev.kind === "state") setState(ev.state);
   });
+  let unsupported = false;
   $("go").onclick = async () => {
+    if (unsupported) {
+      if (window.localStack && typeof window.localStack.openSetup === "function") {
+        window.localStack.openSetup();
+      }
+      return;
+    }
     steps = {};
     $("log").textContent = "";
     draw();
@@ -102,8 +109,10 @@
     draw();
     (s.log || []).forEach(addLog);
     if (!s.supported) {
-      $("go").disabled = true;
-      $("status").textContent = "On Windows, use 'Set up Aither' instead.";
+      unsupported = true;
+      $("go").disabled = false;
+      $("go").textContent = "Open Set up Aither";
+      $("status").textContent = "On Windows, 'Set up Aither' sets up your local stack.";
       return;
     }
     setState(s.state);

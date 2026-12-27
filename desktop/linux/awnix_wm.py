@@ -79,7 +79,6 @@ CHROME_CLASSES = frozenset({
     "awnix-keyhud",
     "awnix-osd",
     "awconnect",
-    "chrome-app.aitherium.com__api_auth_local-handoff-default",
 })
 
 STAGE_EXEMPT_APP_CLASSES = frozenset({
@@ -614,7 +613,15 @@ def classify_window(
     if (
         cls_low in PANEL_CLASSES
         or any(sub in cls_low for sub in PANEL_CLASS_SUBSTRINGS)
-        or (cls_low.startswith("chrome-") and title_low in TASKBAR_TITLES)
+        or (
+            cls_low.startswith("chrome-")
+            and (
+                title_low in TASKBAR_TITLES
+                or init_title_low in TASKBAR_TITLES
+                or title_low.startswith("aither taskbar")
+                or init_title_low.startswith("aither taskbar")
+            )
+        )
     ):
         return _result("panel")
 
@@ -657,6 +664,8 @@ def classify_window(
                 overrides[cap_key] = wm_block[cap_key]
             elif isinstance(meta.get(cap_key), bool):
                 overrides[cap_key] = meta[cap_key]
+        if cls_low in STAGE_EXEMPT_APP_CLASSES and "stageable" not in overrides:
+            overrides["stageable"] = False
         res = _result(role, extension_id=ext_id, **overrides)
         if pinned:
             if "manageable" not in overrides:

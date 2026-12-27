@@ -375,7 +375,7 @@ def test_a2ui_host_loopback_daemon_and_backend_fallback_chain(tmp_path: Path):
     dg_up.write_text(json.dumps({"ui_shell": "uprizeos", "kicker_brand": "UPRIZEOS", "accent": "#10b981"}), encoding="utf-8")
 
     spec_dev = a2.build_window_spec("Fleet health summary", home=aither_home, poster=lambda _u, _p, **_kw: None)
-    assert spec_dev["skin"] == "aitheros" and spec_dev["brand"] == "AitherOS" and spec_dev["accent"] == "#00E5FF"
+    assert spec_dev["skin"] == "aitheros" and spec_dev["brand"] == "AitherOS" and spec_dev["accent"] == "#6EA8FE"
     spec_up = a2.build_window_spec("Fleet health summary", home=uprize_home, poster=lambda _u, _p, **_kw: None)
     assert spec_up["skin"] == "uprizeos" and spec_up["brand"] == "UprizeOS" and spec_up["accent"] == "#10B981"
     assert "Aither" not in spec_up["title"] and "Aitherium" not in spec_up["subtitle"]
@@ -1200,4 +1200,86 @@ def test_uprize_local_server_strips_uprizeos_basepath_for_next_chunks_and_api(tm
             assert data.get("ok") is True
     finally:
         srv.stop()
+
+
+def test_uprize_local_server_fallback_html_and_win_invalid_route(tmp_path: Path):
+    """GET / serves calm-obsidian fallback HTML when web_dir is None and /api/win/<bad> returns 400."""
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+
+    ud = _load("uprize_desktop_fallback_and_win_test", "awnix-uprize-desktop")
+    srv = ud.UprizeLocalWebServer(web_dir=None, port=0)
+    base = srv.start()
+    try:
+        with urllib.request.urlopen(base, timeout=3.0) as r:
+            assert r.status == 200
+            assert "text/html" in (r.headers.get("Content-Type") or "")
+            html = r.read().decode("utf-8")
+        low = html.lower()
+        assert "#111214" in low
+        assert "#16181c" in low
+        assert "#6ea8fe" in low
+        assert "win-controls" in html
+        assert "btn-win-close" in html
+        assert "awnix-modal" in html
+        assert "showConfirmModal" in html or "showInputModal" in html
+
+        with urllib.request.urlopen(f"{base}workspace", timeout=3.0) as r_spa:
+            assert r_spa.status == 200
+            assert "win-controls" in r_spa.read().decode("utf-8")
+
+        with pytest.raises(urllib.error.HTTPError) as exc_404:
+            urllib.request.urlopen(f"{base}missing-asset.js", timeout=3.0)
+        assert exc_404.value.code == 404
+
+        with pytest.raises(urllib.error.HTTPError) as exc_api_404:
+            urllib.request.urlopen(f"{base}api/unknown", timeout=3.0)
+        assert exc_api_404.value.code == 404
+
+        # Raw TCP path traversal must return 403 even when web_dir is None
+        parsed_base = urllib.parse.urlparse(base)
+        for trav_path in ("/../etc/passwd", "/%2e%2e/etc/passwd", "/uprizeos/../etc/passwd", "/%2e%2e%5cetc%5cpasswd"):
+            with socket.create_connection((parsed_base.hostname, parsed_base.port), timeout=3.0) as sock:
+                sock.sendall(
+                    f"GET {trav_path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".encode("ascii")
+                )
+                resp_head = sock.recv(512).decode("utf-8", errors="replace").splitlines()[0]
+            assert " 403 " in resp_head, f"Expected 403 for {trav_path}, got {resp_head!r}"
+
+        req_bad = urllib.request.Request(
+            f"{base}api/win/invalid",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_400:
+            urllib.request.urlopen(req_bad, timeout=3.0)
+        assert exc_400.value.code == 400
+        body_400 = json.loads(exc_400.value.read().decode("utf-8"))
+        assert body_400.get("ok") is False
+        assert "unsupported window control path" in str(body_400.get("error") or "").lower()
+    finally:
+        srv.stop()
+
+    # Static web_dir HTML also injects win-controls when absent
+    web_dir = tmp_path / "uprizeos-web"
+    web_dir.mkdir(parents=True)
+    (web_dir / "index.html").write_text("<html><head></head><body><h1>Uprize</h1></body></html>", encoding="utf-8")
+    srv2 = ud.UprizeLocalWebServer(web_dir=web_dir, port=0)
+    base2 = srv2.start()
+    try:
+        with urllib.request.urlopen(base2, timeout=3.0) as r2:
+            assert r2.status == 200
+            html2 = r2.read().decode("utf-8")
+        assert "Uprize" in html2
+        assert "win-controls" in html2
+        assert "btn-win-close" in html2
+        assert "awnix-modal" in html2
+
+        with pytest.raises(urllib.error.HTTPError) as exc_api_404_2:
+            urllib.request.urlopen(f"{base2}api/unknown", timeout=3.0)
+        assert exc_api_404_2.value.code == 404
+    finally:
+        srv2.stop()
 

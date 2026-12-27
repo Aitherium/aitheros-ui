@@ -32,6 +32,8 @@ import re
 import shutil
 import signal
 import socket
+import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -40,6 +42,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import urllib.error
+import urllib.parse
 import urllib.request
 import zlib
 
@@ -61,6 +64,20 @@ DEFAULT_UPRIZEOS_WEB_TAR_URL = (
 )
 DEFAULT_UPRIZEOS_WEB_SHA_URL = f"{DEFAULT_UPRIZEOS_WEB_TAR_URL}.sha256"
 UPRIZEOS_WEB_DIR_NAME = "uprizeos-web"
+DEFAULT_DESK_NIGHTLY_MANIFEST_URL = (
+    "https://github.com/Aitherium/aitheros-ui/releases/download/desk-nightly-latest/awdesk-overlay.json"
+)
+DEFAULT_DESK_STABLE_MANIFEST_URL = (
+    "https://github.com/Aitherium/aitheros-ui/releases/download/desk-stable-latest/awdesk-overlay.json"
+)
+FLEET_CHECKIN_CONFIG_SCHEMA = 2
+RING_DEFAULT_DESK_CHANNELS: Dict[str, str] = {
+    "staging": "nightly",
+    "anchor": "nightly",
+    "dev": "stable",
+    "prod": "stable",
+}
+AWDESK_BRIDGE_HEALTH_URL = "http://127.0.0.1:47931/health"
 EXIT_OFFLINE = 2
 RING_DEFAULT_BRANCHES: Dict[str, str] = {
     "anchor": "main",
@@ -86,6 +103,7 @@ BIN_FILES: Tuple[str, ...] = (
     "awnix-aitherone-server",
     "awnix-aithersearch",
     "awnix-appify",
+    "awnix-artcraft",
     "awnix-widget-rail",
     "awnix-atlas",
     "awnix-bars-sync",
@@ -132,6 +150,7 @@ BIN_FILES: Tuple[str, ...] = (
     "awnix_audio_fix.py",
     "awnix_calendar_store.py",
     "awnix_capture_settings.py",
+    "awnix_card_format.py",
     "awnix_extensions.py",
     "awnix_hello_core.py",
     "awnix_hello_neural.py",
@@ -139,10 +158,13 @@ BIN_FILES: Tuple[str, ...] = (
     "awnix_stack_api.py",
     "awnix_studio_native.py",
     "awnix_window_classify.py",
+    "awnix_win_controls.py",
     "awnix_wm.py",
+    "awnix_workspace_sync.py",
     "awnix-layout-mode",
     "awnix-magnify",
     "awnix-manual",
+    "awnix-media-director",
     "awnix-media-viewer",
     "awnix-mesh-pill",
     "awnix-mission-control",
@@ -170,6 +192,7 @@ BIN_FILES: Tuple[str, ...] = (
     "awnix-strata-files",
     "awnix-strata-server",
     "awnix-stratagem",
+    "awnix-stt-shim",
     "awnix-studio",
     "awnix-support",
     "awnix-support-hud",
@@ -195,6 +218,7 @@ BIN_FILES: Tuple[str, ...] = (
     "awnix_mesh_controller.py",
     "awnix_sso.py",
     "awnix_vision_predict.py",
+    "awnix_workos_bridge.py",
     "awnix_xr_accessibility.py",
     "awnix_xr_gestures.py",
     "awnix_xr_input.py",
@@ -205,6 +229,7 @@ BIN_FILES: Tuple[str, ...] = (
     "dreams_sense_viewer.py",
     "hyprland-share-picker",
     "media-hub-gpu-lease",
+    "vim",
     "voice_room/a2a_mesh.py",
     "voice_room/cognitive_console.py",
 )
@@ -236,6 +261,7 @@ SYSTEMD_USER_FILES: Tuple[str, ...] = (
     "awnix-snapshot.service",
     "awnix-stage.service",
     "awnix-strata-files.service",
+    "awnix-stt-shim.service",
     "awnix-support-hud.service",
     "awnix-taskbar-top.service",
     "awnix-timezone-sync.service",
@@ -275,6 +301,7 @@ ENV_D_SUBDIR = "environment.d"
 BASHRC_D_SUBDIR = "bashrc.d"
 PWSH_PROFILE_SUBDIR = "pwsh"
 SYSTEMD_DROPINS_SUBDIR = "systemd-dropins"
+GLOBAL_SYSTEMD_USER_DIR = Path("/usr/lib/systemd/user")
 TOKENS_SUBDIR = "tokens"
 PACKS_SUBDIR = "packs"
 EXTENSIONS_SUBDIR = "extensions"
@@ -283,8 +310,647 @@ UI_SUBDIR = "aitherone-ui"
 HEARTH_WEB_SUBDIR = "hearth-web"
 AAC_COMMS_DST_DIR_NAME = "aither-aac"
 
+AITHERD_USER_UNIT = "aitherd-user.service"
+AITHERD_AGENT_UNIT = "aitherd-agent.service"
+AITHERD_HOST_UNIT = "aitherd-host.service"
+AITHERD_USER_ABSORBED_UNITS: frozenset[str] = frozenset(
+    {
+        "awsh-agent.service",
+        "awsh-harness.service",
+        "awnix-contextd.service",
+        "aither-execd.service",
+        "awnix-rc.service",
+        "awrise.timer",
+        "awrise.service",
+    }
+)
+AITHERD_AGENT_ABSORBED_UNITS: frozenset[str] = frozenset(
+    {
+        "awnix-agent-port9001.service",
+    }
+)
+AITHERD_HOST_ONDEMAND_UNITS: frozenset[str] = frozenset(
+    {
+        "awnix-console-ui.service",
+    }
+)
+AITHERD_HOST_FLEET_ABSORBED_UNITS: frozenset[str] = frozenset(
+    {
+        "aither-node-beat.service",
+    }
+)
+SHELL_UI_CONSOLIDATED_UNIT = "awnix-shell-ui.service"
+SHELL_UI_ABSORBED_UNITS: frozenset[str] = frozenset(
+    {
+        "awnix-radial.service",
+        "awnix-right-handle.service",
+        "awnix-window-fx.service",
+    }
+)
+STT_SOCK_UNIT = "awnix-stt.service"
+AITHERD_RETIRED_STATE_FILE = "aitherd-retired-units.json"
+DEFAULT_FLEET_ACTIVE_FILE = Path("/run/aitherd/fleet.active")
+DEFAULT_ENDPOINT_ENV_FILE = Path("/etc/aither/endpoint.env")
+DEFAULT_SHELL_UI_BIN = Path("/usr/bin/awnix-shell-ui")
+
+
+def _probe_unix_socket_live(sock_path: Path, timeout_s: float = 0.75) -> bool:
+    """Return True if AF_UNIX SOCK_STREAM ``sock_path`` accepts a connection."""
+    if not hasattr(socket, "AF_UNIX"):
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout_s)
+            s.connect(str(sock_path))
+        return True
+    except OSError:
+        return False
+
+
+def _shell_ui_has_visual_parity(shell_ui_bin: Path) -> bool:
+    """Return True only when ``awnix-shell-ui`` implements transparent CSS + particle/GPU FX parity.
+
+    The Phase-2 bootc ``/usr/bin/awnix-shell-ui`` scaffold had zero GTK4 CSS
+    transparency (flashing an opaque full-screen gray LayerShell window on every
+    ``awnix-window-fx`` burst) and replaced the GPU Nightcrawler smoke/particle
+    shader with a 2px rectangle stroke, alongside unstyled radial/right-handle stubs.
+    Gate consolidation until ``awnix-shell-ui`` declares parity or ships both
+    transparent CSS and real GPU/particle FX.
+    """
+    try:
+        if not (shell_ui_bin.is_file() and os.access(shell_ui_bin, os.X_OK)):
+            return False
+        raw = shell_ui_bin.read_bytes()[: 512 * 1024]
+    except OSError:
+        return False
+    if b"SHELL_UI_VISUAL_PARITY = True" in raw or b"AITHER_SHELL_UI_VISUAL_PARITY_V1" in raw:
+        return True
+    has_transparent_css = b"CssProvider" in raw and b"transparent" in raw
+    has_particle_fx = (
+        (b"GLArea" in raw and b"GLSL" in raw)
+        or b"ParticleBurst" in raw
+        or b"sample_particle" in raw
+    )
+    return bool(has_transparent_css and has_particle_fx)
+
+
+def _detect_aitherd_user_runtime(
+    *,
+    runtime_dir: Optional[Path] = None,
+    env: Optional[Dict[str, str]] = None,
+    run_cmd: Optional[Callable[..., Tuple[int, str, str]]] = None,
+    fleet_active_file: Path = DEFAULT_FLEET_ACTIVE_FILE,
+    endpoint_env_file: Path = DEFAULT_ENDPOINT_ENV_FILE,
+    shell_ui_bin: Path = DEFAULT_SHELL_UI_BIN,
+    global_user_units_dir: Path = GLOBAL_SYSTEMD_USER_DIR,
+    probe_sock_fn: Optional[Callable[[Path], bool]] = None,
+) -> Dict[str, Any]:
+    """Inspect whether Unix-first ``aitherd-user`` / ``aitherd-host`` / ``aitherd-agent`` / ``awnix-shell-ui`` are active."""
+    eff_env = env if env is not None else os.environ
+    rt = runtime_dir if runtime_dir is not None else Path(
+        eff_env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    )
+    user_sock = Path((eff_env.get("AITHERD_USER_SOCK") or "").strip() or (rt / "aither" / "user.sock"))
+    stt_sock = Path((eff_env.get("AWNIX_STT_SOCK") or "").strip() or (rt / "aither" / "stt.sock"))
+
+    def _is_priv_sock(p: Path) -> bool:
+        want_uid = os.getuid()
+        try:
+            st = os.lstat(p)
+            pst = os.lstat(p.parent)
+        except OSError:
+            return False
+        if (
+            stat.S_ISLNK(st.st_mode)
+            or not stat.S_ISSOCK(st.st_mode)
+            or (stat.S_IMODE(st.st_mode) & 0o077) != 0
+            or st.st_uid != want_uid
+        ):
+            return False
+        return (
+            not stat.S_ISLNK(pst.st_mode)
+            and stat.S_ISDIR(pst.st_mode)
+            and (stat.S_IMODE(pst.st_mode) & 0o022) == 0
+            and pst.st_uid == want_uid
+        )
+
+    def _unit_active(unit: str) -> bool:
+        if run_cmd is None:
+            return False
+        rc, out, _ = run_cmd(["systemctl", "--user", "is-active", unit], timeout=8, env=eff_env)
+        return rc == 0 and out.strip() == "active"
+
+    def _sys_unit_active(unit: str) -> bool:
+        if run_cmd is None:
+            return False
+        rc, out, _ = run_cmd(["systemctl", "is-active", unit], timeout=8, env=eff_env)
+        return rc == 0 and out.strip() == "active"
+
+    user_sock_present = _is_priv_sock(user_sock)
+    if user_sock_present:
+        user_sock_live = (
+            bool(probe_sock_fn(user_sock))
+            if probe_sock_fn is not None
+            else _probe_unix_socket_live(user_sock)
+        )
+    else:
+        user_sock_live = False
+
+    aitherd_host_active = _sys_unit_active(AITHERD_HOST_UNIT)
+    fleet_endpoint_active = False
+    if aitherd_host_active and fleet_active_file.is_file() and endpoint_env_file.is_file():
+        try:
+            fdoc = json.loads(fleet_active_file.read_text(encoding="utf-8", errors="replace"))
+            fleet_endpoint_active = bool(
+                isinstance(fdoc, dict)
+                and fdoc.get("active") is True
+                and fdoc.get("endpoint_active") is True
+            )
+        except Exception:
+            fleet_endpoint_active = False
+
+    wayland_display = str(eff_env.get("WAYLAND_DISPLAY") or "").strip()
+    if not wayland_display and run_cmd is not None:
+        rc_se, out_se, _ = run_cmd(["systemctl", "--user", "show-environment"], timeout=5, env=eff_env)
+        if rc_se == 0:
+            for ln in out_se.splitlines():
+                if ln.startswith("WAYLAND_DISPLAY="):
+                    wayland_display = ln.split("=", 1)[1].strip()
+                    break
+
+    shell_ui_unit_present = bool(
+        shell_ui_bin.is_file()
+        and os.access(shell_ui_bin, os.X_OK)
+        and (global_user_units_dir / SHELL_UI_CONSOLIDATED_UNIT).is_file()
+    )
+    shell_ui_visual_parity = _shell_ui_has_visual_parity(shell_ui_bin) if shell_ui_unit_present else False
+    shell_ui_available = bool(
+        shell_ui_unit_present
+        and shell_ui_visual_parity
+        and bool(wayland_display)
+    )
+
+    return {
+        "aitherd_user_active": _unit_active(AITHERD_USER_UNIT),
+        "user_sock_present": user_sock_present,
+        "user_sock_live": user_sock_live,
+        "user_sock": str(user_sock),
+        "stt_sock_present": _is_priv_sock(stt_sock),
+        "stt_sock": str(stt_sock),
+        "shell_ui_active": _unit_active(SHELL_UI_CONSOLIDATED_UNIT),
+        "shell_ui_available": shell_ui_available,
+        "shell_ui_visual_parity": shell_ui_visual_parity,
+        "shell_ui_stub_present": bool(shell_ui_unit_present and not shell_ui_visual_parity),
+        "wayland_display": wayland_display,
+        "stt_unit_active": _unit_active(STT_SOCK_UNIT),
+        "aitherd_agent_active": _sys_unit_active(AITHERD_AGENT_UNIT),
+        "aitherd_host_active": aitherd_host_active,
+        "aitherd_fleet_endpoint_active": fleet_endpoint_active,
+    }
+
+
+def _superseded_systemd_unit_names(aitherd_rt: Dict[str, Any]) -> set[str]:
+    """Return user unit filenames that must not be re-copied while superseded by aitherd."""
+    skip: set[str] = set()
+    if aitherd_rt.get("aitherd_user_active") and aitherd_rt.get("user_sock_present"):
+        skip.update(AITHERD_USER_ABSORBED_UNITS)
+    if aitherd_rt.get("aitherd_agent_active"):
+        skip.update(AITHERD_AGENT_ABSORBED_UNITS)
+    if aitherd_rt.get("aitherd_fleet_endpoint_active"):
+        skip.update(AITHERD_HOST_FLEET_ABSORBED_UNITS)
+    shell_ui_parity = bool(
+        aitherd_rt.get("shell_ui_visual_parity", aitherd_rt.get("shell_ui_available", False))
+    )
+    if shell_ui_parity and (
+        aitherd_rt.get("shell_ui_active")
+        or (
+            aitherd_rt.get("aitherd_user_active")
+            and aitherd_rt.get("user_sock_present")
+            and aitherd_rt.get("shell_ui_available")
+        )
+    ):
+        skip.update(SHELL_UI_ABSORBED_UNITS)
+    return skip
+
+
+def _reconcile_superseded_aitherd_units(
+    home_dir: Path,
+    *,
+    aitherd_rt: Dict[str, Any],
+    env: Dict[str, str],
+    run_cmd: Callable[..., Tuple[int, str, str]],
+    dry_run: bool = False,
+    global_user_units_dir: Path = GLOBAL_SYSTEMD_USER_DIR,
+    etc_user_units_dir: Path = Path("/etc/systemd/user"),
+) -> Dict[str, Any]:
+    """Conditionally retire superseded legacy user units when their aitherd replacement is live.
+
+    - Never touches pre-aitherd nodes where the replacement boundary is inactive.
+    - Uses unprivileged user-level masks (~/.config/systemd/user/<unit> -> /dev/null)
+      for units enabled globally under /etc/systemd/user so reboots stay clean.
+    - Records masked units in ~/.config/awnix/aitherd-retired-units.json and cleanly
+      unmasks them if a node ever rolls back to a pre-aitherd deployment.
+    - Performs fail-safe switchover to awnix-shell-ui.service with automatic rollback.
+    """
+    user_unit_dir = home_dir / ".config" / "systemd" / "user"
+    state_path = home_dir / ".config" / "awnix" / AITHERD_RETIRED_STATE_FILE
+    retired: List[str] = []
+    ondemand_disabled: List[str] = []
+    unmasked: List[str] = []
+    rewritten_units: List[str] = []
+    shell_ui_switched = False
+    shell_ui_rolled_back = False
+    need_reload = False
+
+    prev_state: Dict[str, List[str]] = {}
+    if state_path.is_file():
+        try:
+            raw_st = json.loads(state_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(raw_st, dict) and isinstance(raw_st.get("masked_by_boundary"), dict):
+                for bk, bv in raw_st["masked_by_boundary"].items():
+                    if isinstance(bv, list):
+                        prev_state[str(bk)] = [str(x) for x in bv if isinstance(x, str)]
+        except Exception:
+            prev_state = {}
+
+    next_state: Dict[str, List[str]] = {k: list(v) for k, v in prev_state.items()}
+
+    def _is_masked_local(unit: str) -> bool:
+        p = user_unit_dir / unit
+        try:
+            return p.is_symlink() and os.readlink(p) == "/dev/null"
+        except OSError:
+            return False
+
+    def _unit_present(unit: str) -> bool:
+        if (user_unit_dir / unit).exists() or (user_unit_dir / unit).is_symlink():
+            return True
+        if (global_user_units_dir / unit).exists():
+            return True
+        if (etc_user_units_dir / unit).exists():
+            return True
+        for wdir in (
+            user_unit_dir / "default.target.wants",
+            user_unit_dir / "graphical-session.target.wants",
+            user_unit_dir / "timers.target.wants",
+            etc_user_units_dir / "default.target.wants",
+            etc_user_units_dir / "graphical-session.target.wants",
+            etc_user_units_dir / "timers.target.wants",
+        ):
+            if (wdir / unit).exists() or (wdir / unit).is_symlink():
+                return True
+        rc_a, out_a, _ = run_cmd(["systemctl", "--user", "is-active", unit], timeout=8, env=env)
+        if rc_a == 0 or out_a.strip() in ("active", "activating", "failed", "reloading"):
+            return True
+        return False
+
+    def _retire_and_mask(unit: str) -> bool:
+        nonlocal need_reload
+        if not _unit_present(unit):
+            return False
+        rc_a, out_a, _ = run_cmd(["systemctl", "--user", "is-active", unit], timeout=8, env=env)
+        was_active = rc_a == 0 or out_a.strip() in ("active", "activating", "failed", "reloading")
+        local_p = user_unit_dir / unit
+        local_exists_regular = local_p.exists() and not _is_masked_local(unit)
+        already_masked = _is_masked_local(unit)
+        wants_exist = any(
+            (user_unit_dir / w / unit).exists() or (user_unit_dir / w / unit).is_symlink()
+            for w in ("default.target.wants", "graphical-session.target.wants", "timers.target.wants")
+        )
+        if already_masked and not was_active and not wants_exist:
+            return False
+        if dry_run:
+            return True
+        run_cmd(["systemctl", "--user", "disable", "--now", unit], timeout=12, env=env)
+        for w in ("default.target.wants", "graphical-session.target.wants", "timers.target.wants"):
+            wp = user_unit_dir / w / unit
+            if wp.is_symlink() or wp.exists():
+                try:
+                    wp.unlink()
+                except OSError:
+                    pass
+        if local_exists_regular:
+            try:
+                local_p.unlink()
+                need_reload = True
+            except OSError:
+                pass
+        if not _is_masked_local(unit):
+            user_unit_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                os.symlink("/dev/null", local_p)
+                need_reload = True
+            except OSError:
+                run_cmd(["systemctl", "--user", "mask", unit], timeout=10, env=env)
+                need_reload = True
+        run_cmd(["systemctl", "--user", "reset-failed", unit], timeout=8, env=env)
+        return True
+
+    def _unmask_boundary(boundary_key: str) -> None:
+        nonlocal need_reload
+        units = list(next_state.get(boundary_key) or [])
+        if not units:
+            return
+        for unit in units:
+            if _is_masked_local(unit):
+                if not dry_run:
+                    try:
+                        (user_unit_dir / unit).unlink()
+                        need_reload = True
+                    except OSError:
+                        run_cmd(["systemctl", "--user", "unmask", unit], timeout=10, env=env)
+                        need_reload = True
+                unmasked.append(unit)
+        next_state[boundary_key] = []
+
+    user_ready = bool(
+        aitherd_rt.get("aitherd_user_active")
+        and aitherd_rt.get("user_sock_present")
+        and aitherd_rt.get("user_sock_live", True)
+    )
+    agent_ready = bool(aitherd_rt.get("aitherd_agent_active"))
+    host_ready = bool(aitherd_rt.get("aitherd_host_active"))
+    fleet_ep_ready = bool(aitherd_rt.get("aitherd_fleet_endpoint_active"))
+
+    # 1. aitherd-user absorbed units + awsh-agent-tailnet Requires= rewrite
+    if user_ready:
+        tailnet_unit = user_unit_dir / "awsh-agent-tailnet.service"
+        if tailnet_unit.is_file() and not tailnet_unit.is_symlink():
+            try:
+                raw_tn = tailnet_unit.read_text(encoding="utf-8", errors="replace")
+                if "awsh-agent.service" in raw_tn:
+                    new_tn = raw_tn.replace(
+                        "Requires=awsh-agent.service", "Wants=aitherd-user.service"
+                    ).replace(
+                        "After=awsh-agent.service", "After=aitherd-user.service"
+                    )
+                    if new_tn != raw_tn:
+                        if not dry_run:
+                            _atomic_write_bytes(tailnet_unit, new_tn.encode("utf-8"), mode=0o644)
+                            need_reload = True
+                        rewritten_units.append("awsh-agent-tailnet.service")
+            except OSError:
+                pass
+
+        if need_reload and not dry_run:
+            run_cmd(["systemctl", "--user", "daemon-reload"], timeout=12, env=env)
+            need_reload = False
+
+        masked_u: List[str] = list(next_state.get("aitherd_user") or [])
+        for unit in sorted(AITHERD_USER_ABSORBED_UNITS):
+            if _retire_and_mask(unit):
+                retired.append(unit)
+            if _is_masked_local(unit) and unit not in masked_u:
+                masked_u.append(unit)
+        next_state["aitherd_user"] = sorted(set(masked_u))
+
+        if "awsh-agent-tailnet.service" in rewritten_units and not dry_run:
+            rc_tn, out_tn, _ = run_cmd(
+                ["systemctl", "--user", "is-active", "awsh-agent-tailnet.service"],
+                timeout=8,
+                env=env,
+            )
+            if rc_tn == 0 and out_tn.strip() == "active":
+                run_cmd(
+                    ["systemctl", "--user", "restart", "awsh-agent-tailnet.service"],
+                    timeout=12,
+                    env=env,
+                )
+    else:
+        _unmask_boundary("aitherd_user")
+
+    # 2. aitherd-agent absorbed units (:9001 socat bridge) + desktop.json one-time migration
+    if agent_ready:
+        masked_a: List[str] = list(next_state.get("aitherd_agent") or [])
+        for unit in sorted(AITHERD_AGENT_ABSORBED_UNITS):
+            if _retire_and_mask(unit):
+                retired.append(unit)
+            if _is_masked_local(unit) and unit not in masked_a:
+                masked_a.append(unit)
+        next_state["aitherd_agent"] = sorted(set(masked_a))
+
+        dcfg_p = home_dir / ".config" / "awnix" / "desktop.json"
+        if dcfg_p.is_file() and not dry_run:
+            try:
+                dcfg = json.loads(dcfg_p.read_text(encoding="utf-8"))
+                if isinstance(dcfg, dict):
+                    mods = dcfg.setdefault("modules", {})
+                    if isinstance(mods, dict) and (
+                        mods.get("port9001", True) is not False
+                        or not dcfg.get("aitherd_port9001_migrated")
+                    ):
+                        mods["port9001"] = False
+                        dcfg["aitherd_port9001_migrated"] = True
+                        _atomic_write_json(dcfg_p, dcfg, mode=0o600)
+                        rewritten_units.append("desktop.json:port9001=false")
+            except Exception:
+                pass
+    else:
+        _unmask_boundary("aitherd_agent")
+
+    # 3. aitherd-host on-demand console UI (disable auto-start, NEVER mask so click-launch works)
+    if host_ready and user_ready:
+        for unit in sorted(AITHERD_HOST_ONDEMAND_UNITS):
+            if not _unit_present(unit):
+                continue
+            rc_e, out_e, _ = run_cmd(["systemctl", "--user", "is-enabled", unit], timeout=8, env=env)
+            rc_a, out_a, _ = run_cmd(["systemctl", "--user", "is-active", unit], timeout=8, env=env)
+            is_en = rc_e == 0 and out_e.strip() == "enabled"
+            is_ac = rc_a == 0 and out_a.strip() in ("active", "activating")
+            if is_en or is_ac:
+                if not dry_run:
+                    run_cmd(["systemctl", "--user", "disable", "--now", unit], timeout=12, env=env)
+                ondemand_disabled.append(unit)
+
+    # 4. aitherd-host fleet endpoint (only when /run/aitherd/fleet.active + /etc/aither/endpoint.env live)
+    if fleet_ep_ready:
+        masked_f: List[str] = list(next_state.get("aitherd_fleet_endpoint") or [])
+        for unit in sorted(AITHERD_HOST_FLEET_ABSORBED_UNITS):
+            if _retire_and_mask(unit):
+                retired.append(unit)
+            if _is_masked_local(unit) and unit not in masked_f:
+                masked_f.append(unit)
+        next_state["aitherd_fleet_endpoint"] = sorted(set(masked_f))
+    else:
+        _unmask_boundary("aitherd_fleet_endpoint")
+
+    # 5. awnix-shell-ui.service fail-safe consolidation (radial + right-handle + window-fx -> 1 process)
+    #    ONLY cut over when awnix-shell-ui achieves visual + GPU particle FX parity.
+    #    When the bootc image ships the unstyled Phase-2 stub (missing CSS transparency -> full-screen
+    #    opaque gray overlay on every window-fx burst, no GPU Nightcrawler particle shader), stop & mask
+    #    the stub unit at user level so /etc/systemd/user/graphical-session.target.wants never respawns
+    #    it, unmask the native overlays, and restore awnix-window-fx + awnix-radial.
+    shell_ui_parity = bool(
+        aitherd_rt.get("shell_ui_visual_parity", aitherd_rt.get("shell_ui_available", False))
+    )
+    shell_ui_stub = bool(
+        aitherd_rt.get("shell_ui_stub_present")
+        or (aitherd_rt.get("shell_ui_active") and not shell_ui_parity)
+    )
+    shell_ui_stub_masked = False
+    restored_overlays: List[str] = []
+
+    if shell_ui_stub and not shell_ui_parity:
+        if _retire_and_mask(SHELL_UI_CONSOLIDATED_UNIT):
+            retired.append(SHELL_UI_CONSOLIDATED_UNIT)
+            shell_ui_stub_masked = True
+        masked_stub: List[str] = list(next_state.get("shell_ui_stub") or [])
+        if _is_masked_local(SHELL_UI_CONSOLIDATED_UNIT) and SHELL_UI_CONSOLIDATED_UNIT not in masked_stub:
+            masked_stub.append(SHELL_UI_CONSOLIDATED_UNIT)
+        next_state["shell_ui_stub"] = sorted(set(masked_stub))
+        aitherd_rt["shell_ui_active"] = False
+
+        _unmask_boundary("shell_ui")
+        for unit in sorted(SHELL_UI_ABSORBED_UNITS):
+            if _is_masked_local(unit):
+                if not dry_run:
+                    try:
+                        (user_unit_dir / unit).unlink()
+                        need_reload = True
+                    except OSError:
+                        run_cmd(["systemctl", "--user", "unmask", unit], timeout=10, env=env)
+                        need_reload = True
+                if unit not in unmasked:
+                    unmasked.append(unit)
+
+        if need_reload and not dry_run:
+            run_cmd(["systemctl", "--user", "daemon-reload"], timeout=12, env=env)
+            need_reload = False
+
+        has_wayland = bool(
+            str(aitherd_rt.get("wayland_display") or env.get("WAYLAND_DISPLAY") or "").strip()
+        )
+        if has_wayland and not dry_run:
+            for unit in ("awnix-window-fx.service", "awnix-radial.service"):
+                unit_p = user_unit_dir / unit
+                if not (unit_p.is_file() and not _is_masked_local(unit)):
+                    continue
+                rc_ov, out_ov, _ = run_cmd(["systemctl", "--user", "is-active", unit], timeout=8, env=env)
+                if rc_ov != 0 or out_ov.strip() != "active":
+                    rc_en, _, _ = run_cmd(["systemctl", "--user", "enable", "--now", unit], timeout=12, env=env)
+                    if rc_en == 0:
+                        restored_overlays.append(unit)
+    elif shell_ui_parity:
+        if next_state.get("shell_ui_stub") or _is_masked_local(SHELL_UI_CONSOLIDATED_UNIT):
+            _unmask_boundary("shell_ui_stub")
+            if _is_masked_local(SHELL_UI_CONSOLIDATED_UNIT):
+                if not dry_run:
+                    try:
+                        (user_unit_dir / SHELL_UI_CONSOLIDATED_UNIT).unlink()
+                        need_reload = True
+                    except OSError:
+                        run_cmd(["systemctl", "--user", "unmask", SHELL_UI_CONSOLIDATED_UNIT], timeout=10, env=env)
+                        need_reload = True
+                if SHELL_UI_CONSOLIDATED_UNIT not in unmasked:
+                    unmasked.append(SHELL_UI_CONSOLIDATED_UNIT)
+            if need_reload and not dry_run:
+                run_cmd(["systemctl", "--user", "daemon-reload"], timeout=12, env=env)
+                need_reload = False
+
+        if aitherd_rt.get("shell_ui_active"):
+            masked_s: List[str] = list(next_state.get("shell_ui") or [])
+            for unit in sorted(SHELL_UI_ABSORBED_UNITS):
+                if _retire_and_mask(unit):
+                    retired.append(unit)
+                if _is_masked_local(unit) and unit not in masked_s:
+                    masked_s.append(unit)
+            next_state["shell_ui"] = sorted(set(masked_s))
+        elif user_ready and aitherd_rt.get("shell_ui_available"):
+            prev_active_overlays: List[str] = []
+            for unit in sorted(SHELL_UI_ABSORBED_UNITS):
+                rc_ov, out_ov, _ = run_cmd(["systemctl", "--user", "is-active", unit], timeout=8, env=env)
+                if rc_ov == 0 and out_ov.strip() == "active":
+                    prev_active_overlays.append(unit)
+            if not dry_run:
+                switched_units: List[str] = []
+                for unit in sorted(SHELL_UI_ABSORBED_UNITS):
+                    if _retire_and_mask(unit):
+                        switched_units.append(unit)
+                run_cmd(["systemctl", "--user", "daemon-reload"], timeout=12, env=env)
+                need_reload = False
+                run_cmd(["systemctl", "--user", "start", SHELL_UI_CONSOLIDATED_UNIT], timeout=15, env=env)
+                rc_sui, out_sui, _ = run_cmd(
+                    ["systemctl", "--user", "is-active", SHELL_UI_CONSOLIDATED_UNIT],
+                    timeout=8,
+                    env=env,
+                )
+                if rc_sui == 0 and out_sui.strip() == "active":
+                    shell_ui_switched = True
+                    aitherd_rt["shell_ui_active"] = True
+                    retired.extend(switched_units)
+                    masked_s = list(next_state.get("shell_ui") or [])
+                    for unit in sorted(SHELL_UI_ABSORBED_UNITS):
+                        if _is_masked_local(unit) and unit not in masked_s:
+                            masked_s.append(unit)
+                    next_state["shell_ui"] = sorted(set(masked_s))
+                else:
+                    # Automatic fail-safe rollback: restore legacy overlays if awnix-shell-ui failed to stay up
+                    shell_ui_rolled_back = True
+                    for unit in sorted(SHELL_UI_ABSORBED_UNITS):
+                        if _is_masked_local(unit):
+                            try:
+                                (user_unit_dir / unit).unlink()
+                            except OSError:
+                                run_cmd(["systemctl", "--user", "unmask", unit], timeout=10, env=env)
+                    run_cmd(["systemctl", "--user", "daemon-reload"], timeout=12, env=env)
+                    for unit in prev_active_overlays:
+                        run_cmd(["systemctl", "--user", "enable", "--now", unit], timeout=12, env=env)
+            else:
+                shell_ui_switched = True
+                retired.extend(sorted(SHELL_UI_ABSORBED_UNITS))
+        elif not aitherd_rt.get("shell_ui_available"):
+            _unmask_boundary("shell_ui")
+    else:
+        _unmask_boundary("shell_ui")
+        _unmask_boundary("shell_ui_stub")
+
+    if need_reload and not dry_run:
+        run_cmd(["systemctl", "--user", "daemon-reload"], timeout=12, env=env)
+
+    has_any_state = any(bool(v) for v in next_state.values())
+    if not dry_run and (has_any_state or state_path.is_file()):
+        _atomic_write_json(
+            state_path,
+            {
+                "version": 1,
+                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "masked_by_boundary": next_state,
+            },
+            mode=0o644,
+        )
+
+    return {
+        "aitherd_user_ready": user_ready,
+        "aitherd_agent_ready": agent_ready,
+        "aitherd_host_ready": host_ready,
+        "aitherd_fleet_endpoint_ready": fleet_ep_ready,
+        "shell_ui_active": bool(aitherd_rt.get("shell_ui_active")),
+        "shell_ui_visual_parity": shell_ui_parity,
+        "shell_ui_stub_masked": shell_ui_stub_masked,
+        "shell_ui_switched": shell_ui_switched,
+        "shell_ui_rolled_back": shell_ui_rolled_back,
+        "restored_overlays": sorted(set(restored_overlays)),
+        "retired": sorted(set(retired)),
+        "ondemand_disabled": sorted(set(ondemand_disabled)),
+        "unmasked": sorted(set(unmasked)),
+        "rewritten_units": sorted(set(rewritten_units)),
+    }
+
+
 AITHER_ONE_RELOAD_TRIGGERS = frozenset({"awnix-aitherone-server", "aither-one.service"})
 ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
+    (
+        AITHERD_USER_UNIT,
+        frozenset({"aitherd-user.service", "awsh_fast_runner.py", "awnix-resolve-llm-env"}),
+    ),
+    (
+        SHELL_UI_CONSOLIDATED_UNIT,
+        frozenset({"awnix-shell-ui", "awnix-shell-ui.service", "awnix-radial", "awnix-window-fx", "awnix-shell-mode", "themes_12.json"}),
+    ),
+    (
+        STT_SOCK_UNIT,
+        frozenset({"awnix-voice", "awnix-stt.service"}),
+    ),
     (
         "awnix-mission-control.service",
         frozenset(
@@ -304,10 +970,11 @@ ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
         ),
     ),
     ("awnix-strata-files.service", frozenset({"awnix-strata-server", "awnix-strata-files.service"})),
+    ("awnix-stt-shim.service", frozenset({"awnix-stt-shim", "awnix-stt-shim.service"})),
     ("aither-nexus.service", frozenset({"awnix-nexus-server", "aither-nexus.service"})),
     ("aither-search.service", frozenset({"awnix-aithersearch", "aither-search.service"})),
-    ("awnix-fairy-voice.service", frozenset({"awnix-fairy-voice", "awnix_vision_predict.py", "awnix_hello_sync.py"})),
-    ("awnix-voice-remote.service", frozenset({"awnix-voice-remote"})),
+    ("awnix-fairy-voice.service", frozenset({"awnix-fairy-voice", "awnix_card_format.py", "awnix_vision_predict.py", "awnix_hello_sync.py"})),
+    ("awnix-voice-remote.service", frozenset({"awnix-voice-remote", "05-local-bin.conf"})),
     ("awnix-remote.service", frozenset({"awnix-remote", "awnix-remote.service", "awnix_xr_input.py"})),
     ("awnix-support-hud.service", frozenset({"awnix-support-hud", "awnix-support-hud.service"})),
     ("awnix-xr.service", frozenset({"awnix-xr", "awnix-xr.service", "awnix_xr_input.py", "awnix_xr_gestures.py", "awnix_xr_accessibility.py"})),
@@ -329,14 +996,14 @@ ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
     ),
     ("awnix-desktop-canvas.service", frozenset({"awnix-desktop-canvas"})),
     ("awnix-hearth-desktop.service", frozenset({"awnix-hearth-desktop", "awnix-hearth-desktop.service", "awnix_hearth_telemetry.py", "awnix_extensions_api.py", "awnix_enterprise_stack.py", "hearth-web"})),
-    ("awnix-uprize-desktop.service", frozenset({"awnix-uprize-desktop", "awnix-uprize-desktop.service", "awnix_extensions_api.py", "awnix_enterprise_stack.py", "uprizeos-web"})),
+    ("awnix-uprize-desktop.service", frozenset({"awnix-uprize-desktop", "awnix-uprize-desktop.service", "awnix_extensions_api.py", "awnix_enterprise_stack.py", "awnix_workos_bridge.py", "uprizeos-web"})),
     ("awnix-a2ui-host.service", frozenset({"awnix-a2ui-host", "awnix-a2ui-host.service", "awnix_enterprise_stack.py"})),
     ("aither-execd.service", frozenset({"awnix-execd", "aither-execd.service"})),
     ("awnix-calm.service", frozenset({"awnix-calm", "awnix-calm.service"})),
     ("awnix-clipboard-images.service", frozenset({"awnix-clipboard", "awnix-clipboard-images.service"})),
     ("awnix-clipboard-sync.service", frozenset({"awnix-clipboard", "awnix-clipboard-sync.service"})),
     ("awnix-contextd.service", frozenset({"awnix-contextd", "awnix-contextd.service", "awnix_vision_predict.py"})),
-    ("awnix-control-center.service", frozenset({"awnix-control-center", "awnix-control-center.service", "awnix_mesh_controller.py"})),
+    ("awnix-control-center.service", frozenset({"awnix-control-center", "awnix-control-center.service", "awnix_mesh_controller.py", "awnix_workspace_sync.py"})),
     ("awnix-mission-control.service", frozenset({"awnix-mission-control-server", "awnix-mission-control.service", "awnix_mesh_controller.py"})),
     ("awnix-gestures.service", frozenset({"awnix-gestures", "awnix-gestures.service", "awnix_window_classify.py", "awnix_wm.py"})),
     ("awnix-idle.service", frozenset({"awnix-power", "awnix-idle.service"})),
@@ -372,6 +1039,28 @@ ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
     ),
 )
 TASKBAR_RESTART_TRIGGERS = frozenset({"waybar-taskbar.jsonc", "waybar-taskbar.css", "awnix-taskbar-top.service"})
+SYSTEM_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
+    (
+        "awnix-mission-control.service",
+        frozenset(
+            {
+                "awnix-mission-control-server",
+                "awnix-mission-control.service",
+                "awnix_agent_apps.py",
+                "awnix_agent_apps_ui.py",
+                "awnix_calendar_store.py",
+                "awnix_stack_api.py",
+                "awnix_studio_native.py",
+                "awnix_sso.py",
+                "dreams_sense_viewer.py",
+                "a2a_mesh.py",
+                "cognitive_console.py",
+                "awnix_mesh_controller.py",
+            }
+        ),
+    ),
+    ("awnix-voice-remote-pc.service", frozenset({"awnix-voice-remote"})),
+)
 AWZEAL_SPECIALIST_LORAS: Tuple[Dict[str, Any], ...] = (
     {
         "name": "aitherzeal-voice-agent-v3-lora.gguf",
@@ -392,6 +1081,469 @@ MEDIA_VIEWER_MIME_TYPES: Tuple[str, ...] = (
     "video/webm",
     "video/x-matroska",
 )
+
+MOONLIGHT_FLATPAK_ID = "com.moonlight_stream.Moonlight"
+MOONLIGHT_XWAYLAND_ENV: Tuple[Tuple[str, str], ...] = (
+    ("SDL_VIDEODRIVER", "x11"),
+    ("QT_QPA_PLATFORM", "xcb"),
+)
+
+
+def _is_moonlight_flatpak_installed(home: Path) -> bool:
+    if (home / ".local" / "share" / "flatpak" / "app" / MOONLIGHT_FLATPAK_ID).is_dir():
+        return True
+    if home.resolve() == Path.home().resolve() and (Path("/var/lib/flatpak/app") / MOONLIGHT_FLATPAK_ID).is_dir():
+        return True
+    return False
+
+
+def sync_moonlight_xwayland_override(
+    home: Path,
+    *,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """Idempotently enforce XWayland for Flatpak Moonlight so Hyprland fractional scaling never clips cursors.
+
+    Under Hyprland fractional scaling (e.g. 1.33x), SDL2/3 native Wayland clips absolute pointers to a
+    1/scale invisible box. Writing the standard Flatpak user override (`sockets=!wayland;x11;` plus
+    `SDL_VIDEODRIVER=x11` and `QT_QPA_PLATFORM=xcb`) fixes every launch entry point (.desktop, palette,
+    hotbar, Control Center, and CLI) while preserving any existing user overrides.
+    """
+    override_path = home / ".local" / "share" / "flatpak" / "overrides" / MOONLIGHT_FLATPAK_ID
+    if not _is_moonlight_flatpak_installed(home):
+        return {
+            "status": "skipped_not_installed",
+            "changed": False,
+            "app_id": MOONLIGHT_FLATPAK_ID,
+            "override_path": str(override_path),
+        }
+
+    existing_text = ""
+    if override_path.is_file():
+        try:
+            existing_text = override_path.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+        except OSError:
+            existing_text = ""
+
+    # Parse into ordered (section_name, list[(key, raw_line)]) while preserving comments/unknown sections.
+    sections: List[Tuple[str, List[str]]] = []
+    cur_sec = ""
+    cur_lines: List[str] = []
+    for raw in existing_text.splitlines():
+        stripped = raw.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if cur_sec or cur_lines:
+                sections.append((cur_sec, cur_lines))
+            cur_sec = stripped[1:-1].strip()
+            cur_lines = []
+        else:
+            cur_lines.append(raw)
+    if cur_sec or cur_lines:
+        sections.append((cur_sec, cur_lines))
+
+    def _find_or_add_section(name: str) -> List[str]:
+        for sec_name, sec_lines in sections:
+            if sec_name == name:
+                return sec_lines
+        new_lines: List[str] = []
+        sections.append((name, new_lines))
+        return new_lines
+
+    changed = False
+
+    # 1. [Context] sockets=!wayland;x11; (preserve other sockets, drop bare `wayland`)
+    ctx_lines = _find_or_add_section("Context")
+    saw_sockets = False
+    for idx, line in enumerate(ctx_lines):
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        if k.strip() == "sockets":
+            saw_sockets = True
+            tokens = [t.strip() for t in v.split(";") if t.strip() and t.strip() != "wayland"]
+            if "!wayland" not in tokens:
+                tokens.append("!wayland")
+            if "x11" not in tokens:
+                tokens.append("x11")
+            want_line = "sockets=" + ";".join(tokens) + ";"
+            if line.strip() != want_line:
+                ctx_lines[idx] = want_line
+                changed = True
+            break
+    if not saw_sockets:
+        ctx_lines.append("sockets=!wayland;x11;")
+        changed = True
+
+    # 2. [Environment] SDL_VIDEODRIVER=x11 & QT_QPA_PLATFORM=xcb
+    env_lines = _find_or_add_section("Environment")
+    for env_k, env_v in MOONLIGHT_XWAYLAND_ENV:
+        found = False
+        want_line = f"{env_k}={env_v}"
+        for idx, line in enumerate(env_lines):
+            s = line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            k, _ = s.split("=", 1)
+            if k.strip() == env_k:
+                found = True
+                if line.strip() != want_line:
+                    env_lines[idx] = want_line
+                    changed = True
+                break
+        if not found:
+            env_lines.append(want_line)
+            changed = True
+
+    out_chunks: List[str] = []
+    for sec_name, sec_lines in sections:
+        cleaned = [ln for ln in sec_lines if ln.strip() != ""]
+        if sec_name:
+            out_chunks.append(f"[{sec_name}]\n" + "\n".join(cleaned))
+        elif cleaned:
+            out_chunks.append("\n".join(cleaned))
+    new_text = "\n\n".join(out_chunks) + "\n"
+
+    if changed and not dry_run:
+        override_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = override_path.parent / f".{override_path.name}.tmp.{os.getpid()}"
+        tmp.write_bytes(new_text.encode("utf-8"))
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, override_path)
+
+    return {
+        "status": ("would_update" if dry_run else "updated") if changed else "up_to_date",
+        "changed": changed,
+        "app_id": MOONLIGHT_FLATPAK_ID,
+        "override_path": str(override_path),
+    }
+
+
+AWBEAM_WRAPPER_MARKER = "# Managed by awnix-fleet-checkin: enforce XWayland for native awbeam/Moonlight"
+AWBEAM_NATIVE_WRAPPER_SCRIPT = (
+    "#!/usr/bin/env bash\n"
+    f"{AWBEAM_WRAPPER_MARKER}\n"
+    "if [ \"${AWBEAM_ALLOW_WAYLAND:-0}\" != \"1\" ]; then\n"
+    "  export SDL_VIDEODRIVER=x11\n"
+    "  export QT_QPA_PLATFORM=xcb\n"
+    "fi\n"
+    "exec \"$(dirname \"$0\")/awbeam.bin\" \"$@\"\n"
+)
+
+MOONLIGHT_DEFAULTS_SCHEMA = 1
+MOONLIGHT_DEFAULTS_STATE_FILE = "moonlight-defaults-migration.json"
+MOONLIGHT_DEFAULT_INI_VALUES: Tuple[Tuple[str, str], ...] = (
+    ("absolutemouse", "true"),
+    ("windowmode", "1"),
+)
+
+
+def _is_elf_binary(path: Path) -> bool:
+    try:
+        if not path.is_file() or path.is_symlink():
+            return False
+        with path.open("rb") as fh:
+            return fh.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
+def _is_native_awbeam_installed(home: Path) -> bool:
+    lbin = home / ".local" / "bin"
+    return (lbin / "awbeam").is_file() or (lbin / "awbeam.bin").is_file()
+
+
+def sync_native_awbeam_xwayland_wrapper(
+    home: Path,
+    *,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """Ensure native ~/.local/bin/awbeam ELF binary launches under XWayland (SDL_VIDEODRIVER=x11, QT_QPA_PLATFORM=xcb).
+
+    Relocates a raw ELF binary from ~/.local/bin/awbeam -> ~/.local/bin/awbeam.bin and installs a managed
+    wrapper script at ~/.local/bin/awbeam so direct invocations from CLI, launchers, or Control Center
+    never fall back to native Wayland under Hyprland fractional scaling.
+    """
+    lbin = home / ".local" / "bin"
+    wrapper_path = lbin / "awbeam"
+    binary_path = lbin / "awbeam.bin"
+
+    if _is_elf_binary(wrapper_path):
+        if dry_run:
+            return {
+                "status": "would_wrap",
+                "changed": True,
+                "wrapper_path": str(wrapper_path),
+                "binary_path": str(binary_path),
+            }
+        lbin.mkdir(parents=True, exist_ok=True)
+        os.replace(wrapper_path, binary_path)
+        os.chmod(binary_path, 0o755)
+        tmp = lbin / f".awbeam.wrapper.tmp.{os.getpid()}"
+        tmp.write_bytes(AWBEAM_NATIVE_WRAPPER_SCRIPT.encode("utf-8"))
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, wrapper_path)
+        return {
+            "status": "wrapped",
+            "changed": True,
+            "wrapper_path": str(wrapper_path),
+            "binary_path": str(binary_path),
+        }
+
+    if wrapper_path.is_file():
+        try:
+            existing = wrapper_path.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+        except OSError:
+            existing = ""
+        if AWBEAM_WRAPPER_MARKER in existing:
+            if existing == AWBEAM_NATIVE_WRAPPER_SCRIPT:
+                return {
+                    "status": "up_to_date",
+                    "changed": False,
+                    "wrapper_path": str(wrapper_path),
+                    "binary_path": str(binary_path),
+                }
+            if dry_run:
+                return {
+                    "status": "would_update",
+                    "changed": True,
+                    "wrapper_path": str(wrapper_path),
+                    "binary_path": str(binary_path),
+                }
+            tmp = lbin / f".awbeam.wrapper.tmp.{os.getpid()}"
+            tmp.write_bytes(AWBEAM_NATIVE_WRAPPER_SCRIPT.encode("utf-8"))
+            os.chmod(tmp, 0o755)
+            os.replace(tmp, wrapper_path)
+            return {
+                "status": "updated",
+                "changed": True,
+                "wrapper_path": str(wrapper_path),
+                "binary_path": str(binary_path),
+            }
+        return {
+            "status": "skipped_custom_script",
+            "changed": False,
+            "wrapper_path": str(wrapper_path),
+            "binary_path": str(binary_path),
+        }
+
+    if binary_path.is_file():
+        if dry_run:
+            return {
+                "status": "would_restore_wrapper",
+                "changed": True,
+                "wrapper_path": str(wrapper_path),
+                "binary_path": str(binary_path),
+            }
+        tmp = lbin / f".awbeam.wrapper.tmp.{os.getpid()}"
+        tmp.write_bytes(AWBEAM_NATIVE_WRAPPER_SCRIPT.encode("utf-8"))
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, wrapper_path)
+        return {
+            "status": "restored_wrapper",
+            "changed": True,
+            "wrapper_path": str(wrapper_path),
+            "binary_path": str(binary_path),
+        }
+
+    return {
+        "status": "skipped_not_installed",
+        "changed": False,
+        "wrapper_path": str(wrapper_path),
+        "binary_path": str(binary_path),
+    }
+
+
+def _patch_moonlight_general_ini(existing_text: str, defaults: Sequence[Tuple[str, str]]) -> Tuple[str, bool]:
+    """Patch only `[General]` keys in a Qt Moonlight.conf while preserving every other line verbatim."""
+    norm = existing_text.replace("\r\n", "\n")
+    if not norm.strip():
+        body = "[General]\n" + "\n".join(f"{k}={v}" for k, v in defaults) + "\n"
+        return body, True
+
+    lines = norm.splitlines()
+    gen_idx: Optional[int] = None
+    gen_end = len(lines)
+    for idx, ln in enumerate(lines):
+        st = ln.strip()
+        if st.startswith("[") and st.endswith("]"):
+            sec = st[1:-1].strip()
+            if gen_idx is None:
+                if sec == "General":
+                    gen_idx = idx
+            else:
+                gen_end = idx
+                break
+
+    changed = False
+    if gen_idx is None:
+        prefix = ["[General]", *(f"{k}={v}" for k, v in defaults), ""]
+        new_lines = prefix + lines
+        changed = True
+    else:
+        sec_lines = list(lines[gen_idx + 1 : gen_end])
+        # Track trailing blank lines inside [General] so inserted keys stay inside the section cleanly.
+        trail_blanks = 0
+        while trail_blanks < len(sec_lines) and sec_lines[len(sec_lines) - 1 - trail_blanks].strip() == "":
+            trail_blanks += 1
+        insert_pos = len(sec_lines) - trail_blanks
+
+        for want_k, want_v in defaults:
+            want_line = f"{want_k}={want_v}"
+            found = False
+            for i, ln in enumerate(sec_lines):
+                s = ln.strip()
+                if not s or s.startswith("#") or s.startswith(";") or "=" not in s:
+                    continue
+                k, _ = s.split("=", 1)
+                if k.strip().lower() == want_k.lower():
+                    found = True
+                    if s != want_line:
+                        sec_lines[i] = want_line
+                        changed = True
+                    break
+            if not found:
+                sec_lines.insert(insert_pos, want_line)
+                insert_pos += 1
+                changed = True
+        new_lines = lines[: gen_idx + 1] + sec_lines + lines[gen_end:]
+
+    new_text = "\n".join(new_lines) + "\n"
+    if new_text != norm:
+        changed = True
+    return new_text, changed
+
+
+def seed_moonlight_ini_defaults(
+    home: Path,
+    *,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """One-time schema-migrated seeder for Flatpak and native Moonlight.conf (`absolutemouse=true`, `windowmode=1`).
+
+    Tracks completed per-target migrations in ~/.config/awnix/moonlight-defaults-migration.json so
+    subsequent user opt-ins (e.g. changing windowmode or absolutemouse in Moonlight Settings) are never overwritten.
+    """
+    state_path = home / ".config" / "awnix" / MOONLIGHT_DEFAULTS_STATE_FILE
+    state: Dict[str, Any] = {"schema": MOONLIGHT_DEFAULTS_SCHEMA, "applied_targets": {}}
+    if state_path.is_file():
+        try:
+            loaded = json.loads(state_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(loaded, dict):
+                state["schema"] = int(loaded.get("schema") or MOONLIGHT_DEFAULTS_SCHEMA)
+                if isinstance(loaded.get("applied_targets"), dict):
+                    state["applied_targets"] = dict(loaded["applied_targets"])
+        except Exception:
+            pass
+
+    applied_targets: Dict[str, Any] = dict(state.get("applied_targets") or {})
+    targets: Tuple[Tuple[str, Path, bool], ...] = (
+        (
+            "flatpak",
+            home / ".var" / "app" / MOONLIGHT_FLATPAK_ID / "config" / "Moonlight Game Streaming Project" / "Moonlight.conf",
+            _is_moonlight_flatpak_installed(home),
+        ),
+        (
+            "native",
+            home / ".config" / "Moonlight Game Streaming Project" / "Moonlight.conf",
+            _is_native_awbeam_installed(home),
+        ),
+    )
+
+    results: Dict[str, Dict[str, Any]] = {}
+    changed_targets: List[str] = []
+    state_dirty = False
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    for target_name, conf_path, is_installed in targets:
+        rec = applied_targets.get(target_name)
+        applied_schema = int(rec.get("schema") or 0) if isinstance(rec, dict) else 0
+        if applied_schema >= MOONLIGHT_DEFAULTS_SCHEMA:
+            results[target_name] = {
+                "status": "already_migrated",
+                "changed": False,
+                "schema": applied_schema,
+                "path": str(conf_path),
+            }
+            continue
+
+        if not conf_path.is_file() and not is_installed:
+            results[target_name] = {
+                "status": "skipped_not_installed",
+                "changed": False,
+                "schema": 0,
+                "path": str(conf_path),
+            }
+            continue
+
+        existing_text = ""
+        if conf_path.is_file():
+            try:
+                existing_text = conf_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                existing_text = ""
+
+        new_text, file_changed = _patch_moonlight_general_ini(existing_text, MOONLIGHT_DEFAULT_INI_VALUES)
+        if dry_run:
+            results[target_name] = {
+                "status": "would_migrate" if file_changed else "would_record_migrated",
+                "changed": file_changed,
+                "schema": MOONLIGHT_DEFAULTS_SCHEMA,
+                "path": str(conf_path),
+            }
+            if file_changed:
+                changed_targets.append(target_name)
+            continue
+
+        if file_changed or not conf_path.is_file():
+            conf_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = conf_path.parent / f".{conf_path.name}.tmp.{os.getpid()}"
+            tmp.write_bytes(new_text.encode("utf-8"))
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, conf_path)
+            changed_targets.append(target_name)
+
+        applied_targets[target_name] = {
+            "schema": MOONLIGHT_DEFAULTS_SCHEMA,
+            "path": str(conf_path),
+            "migrated_at": now_iso,
+            "defaults": dict(MOONLIGHT_DEFAULT_INI_VALUES),
+        }
+        state_dirty = True
+        results[target_name] = {
+            "status": "migrated" if file_changed else "recorded_up_to_date",
+            "changed": file_changed,
+            "schema": MOONLIGHT_DEFAULTS_SCHEMA,
+            "path": str(conf_path),
+        }
+
+    if state_dirty and not dry_run:
+        state["schema"] = MOONLIGHT_DEFAULTS_SCHEMA
+        state["applied_targets"] = applied_targets
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_st = state_path.parent / f".{state_path.name}.tmp.{os.getpid()}"
+        tmp_st.write_bytes((json.dumps(state, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+        os.chmod(tmp_st, 0o644)
+        os.replace(tmp_st, state_path)
+
+    any_changed = bool(changed_targets)
+    overall = (
+        ("would_migrate" if dry_run else "migrated")
+        if any_changed
+        else (
+            "already_migrated"
+            if any(r.get("status") == "already_migrated" for r in results.values())
+            else ("recorded_up_to_date" if state_dirty else "skipped_not_installed")
+        )
+    )
+    return {
+        "status": overall,
+        "schema": MOONLIGHT_DEFAULTS_SCHEMA,
+        "changed": any_changed,
+        "changed_targets": changed_targets,
+        "state_path": str(state_path),
+        "targets": results,
+    }
 
 
 def _sha256_file(path: Path) -> str:
@@ -490,6 +1642,115 @@ def sync_media_viewer_mime_defaults(
         "status": "updated" if updated else "up_to_date",
         "updated": updated,
         "desktop": MEDIA_VIEWER_DESKTOP_ID,
+        "mimeapps": str(mimeapps),
+    }
+
+
+AITHERONE_DOC_DESKTOP_ID = "aitherone.desktop"
+AITHERONE_DOC_MIME_TYPES: Tuple[str, ...] = (
+    "text/plain",
+    "text/markdown",
+    "text/x-markdown",
+    "text/csv",
+    "text/rtf",
+    "application/rtf",
+    "application/pdf",
+    "application/msword",
+    "application/vnd.oasis.opendocument.text",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+)
+
+
+def sync_aitherone_doc_mime_defaults(
+    home: Path,
+    *,
+    dry_run: bool = False,
+    run_cmd: Optional[Callable[..., Tuple[int, str, str]]] = None,
+) -> Dict[str, Any]:
+    """Idempotently register aitherone.desktop as default XDG handler for documents & text files."""
+    desktop_file = home / ".local" / "share" / "applications" / AITHERONE_DOC_DESKTOP_ID
+    if not desktop_file.is_file():
+        return {"status": "skipped_not_installed", "updated": [], "desktop": AITHERONE_DOC_DESKTOP_ID}
+
+    mimeapps = home / ".config" / "mimeapps.list"
+    existing_text = ""
+    if mimeapps.is_file():
+        try:
+            existing_text = mimeapps.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+        except OSError:
+            existing_text = ""
+
+    lines = existing_text.splitlines()
+    out_lines: List[str] = []
+    in_defaults = False
+    saw_defaults = False
+    seen_mimes: set[str] = set()
+    updated: List[str] = []
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if in_defaults:
+                for mt in AITHERONE_DOC_MIME_TYPES:
+                    if mt not in seen_mimes:
+                        out_lines.append(f"{mt}={AITHERONE_DOC_DESKTOP_ID}")
+                        seen_mimes.add(mt)
+                        updated.append(mt)
+            in_defaults = stripped == "[Default Applications]"
+            if in_defaults:
+                saw_defaults = True
+            out_lines.append(line)
+            continue
+
+        if in_defaults and "=" in stripped and not stripped.startswith("#"):
+            key, val = stripped.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if key in AITHERONE_DOC_MIME_TYPES:
+                seen_mimes.add(key)
+                if val != AITHERONE_DOC_DESKTOP_ID:
+                    out_lines.append(f"{key}={AITHERONE_DOC_DESKTOP_ID}")
+                    updated.append(key)
+                else:
+                    out_lines.append(line)
+                continue
+        out_lines.append(line)
+
+    if in_defaults:
+        for mt in AITHERONE_DOC_MIME_TYPES:
+            if mt not in seen_mimes:
+                out_lines.append(f"{mt}={AITHERONE_DOC_DESKTOP_ID}")
+                seen_mimes.add(mt)
+                updated.append(mt)
+
+    if not saw_defaults:
+        if out_lines and out_lines[-1].strip():
+            out_lines.append("")
+        out_lines.append("[Default Applications]")
+        for mt in AITHERONE_DOC_MIME_TYPES:
+            out_lines.append(f"{mt}={AITHERONE_DOC_DESKTOP_ID}")
+            updated.append(mt)
+
+    new_text = "\n".join(out_lines) + "\n"
+    if updated and not dry_run:
+        mimeapps.parent.mkdir(parents=True, exist_ok=True)
+        tmp = mimeapps.parent / f".{mimeapps.name}.tmp.{os.getpid()}"
+        tmp.write_bytes(new_text.encode("utf-8"))
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, mimeapps)
+        if home.resolve() == Path.home().resolve():
+            runner = run_cmd or _default_run_cmd
+            if shutil.which("xdg-mime"):
+                runner(["xdg-mime", "default", AITHERONE_DOC_DESKTOP_ID, *AITHERONE_DOC_MIME_TYPES], timeout=8)
+            if shutil.which("update-desktop-database"):
+                runner(["update-desktop-database", str(home / ".local" / "share" / "applications")], timeout=8)
+
+    return {
+        "status": "updated" if updated else "up_to_date",
+        "updated": updated,
+        "desktop": AITHERONE_DOC_DESKTOP_ID,
         "mimeapps": str(mimeapps),
     }
 
@@ -1171,9 +2432,9 @@ def _atomic_write_bytes(dest: Path, data: bytes, mode: int = 0o644) -> None:
         raise
 
 
-def _atomic_write_json(dest: Path, payload: Dict[str, Any]) -> None:
+def _atomic_write_json(dest: Path, payload: Dict[str, Any], *, mode: int = 0o644) -> None:
     raw = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    _atomic_write_bytes(dest, raw, mode=0o644)
+    _atomic_write_bytes(dest, raw, mode=mode)
 
 
 def _normalize_bytes(data: bytes, path: Path) -> bytes:
@@ -1214,6 +2475,9 @@ def load_config(
         "uprizeos_web_url": DEFAULT_UPRIZEOS_WEB_TAR_URL,
         "uprizeos_web_sha_url": "",
         "uprizeos_web_local_dir": "",
+        "desk_asset_enabled": True,
+        "desk_channel": "auto",
+        "desk_manifest_url": "",
         "openaw_pack_dir": str(h / ".aither" / "packs" / "openaw"),
     }
 
@@ -1244,6 +2508,9 @@ def load_config(
             "uprizeos_web_url",
             "uprizeos_web_sha_url",
             "uprizeos_web_local_dir",
+            "desk_asset_enabled",
+            "desk_channel",
+            "desk_manifest_url",
         ):
             if k in fc_sec and fc_sec[k] is not None:
                 cfg[k] = fc_sec[k]
@@ -1270,6 +2537,9 @@ def load_config(
         "uprizeos_web_url",
         "uprizeos_web_sha_url",
         "uprizeos_web_local_dir",
+        "desk_asset_enabled",
+        "desk_channel",
+        "desk_manifest_url",
     ):
         if k in local_raw and local_raw[k] is not None:
             cfg[k] = local_raw[k]
@@ -1288,6 +2558,16 @@ def load_config(
         cfg["uprizeos_web_enabled"] = False
     elif env_uweb in ("1", "true", "yes", "on"):
         cfg["uprizeos_web_enabled"] = True
+
+    env_desk_en = (os.environ.get("AITHER_DESK_ASSET_ENABLED") or "").strip().lower()
+    if env_desk_en in ("0", "false", "no", "off"):
+        cfg["desk_asset_enabled"] = False
+    elif env_desk_en in ("1", "true", "yes", "on"):
+        cfg["desk_asset_enabled"] = True
+    if os.environ.get("AITHER_DESK_CHANNEL"):
+        cfg["desk_channel"] = os.environ["AITHER_DESK_CHANNEL"].strip().lower()
+    if os.environ.get("AITHER_DESK_MANIFEST_URL"):
+        cfg["desk_manifest_url"] = os.environ["AITHER_DESK_MANIFEST_URL"].strip()
 
     if os.environ.get("AITHER_UI_REPO"):
         cfg["repo_url"] = os.environ["AITHER_UI_REPO"].strip()
@@ -1422,6 +2702,13 @@ def load_config(
     cfg["manage_services"] = bool(cfg["manage_services"])
     cfg["bootc_auto_switch"] = bool(cfg["bootc_auto_switch"])
     cfg["uprizeos_web_enabled"] = bool(cfg["uprizeos_web_enabled"])
+    cfg["desk_asset_enabled"] = bool(cfg.get("desk_asset_enabled", True))
+    raw_desk_ch = str(cfg.get("desk_channel") or "auto").strip().lower()
+    if raw_desk_ch not in ("auto", "nightly", "stable"):
+        raw_desk_ch = "auto"
+    cfg["desk_channel"] = raw_desk_ch
+    cfg["desk_channel_resolved"] = resolve_desk_channel(cfg["ring"], raw_desk_ch)
+    cfg["desk_manifest_url"] = str(cfg.get("desk_manifest_url") or "").strip()
     cfg["git_timeout_s"] = max(5, min(300, int(cfg.get("git_timeout_s") or 45)))
     cfg["tenant"] = tenant_slug
     cfg["tenant_id"] = tenant_id
@@ -1470,6 +2757,159 @@ def _systemd_env() -> Dict[str, str]:
             if bus.exists() and not env.get("DBUS_SESSION_BUS_ADDRESS"):
                 env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
     return env
+
+
+AWBEAM_NOSCREENSHARE_MIN_VERSION: Tuple[int, int, int] = (0, 47, 0)
+AWBEAM_HYPR_RULE_V3_MIN_VERSION: Tuple[int, int, int] = (0, 53, 0)
+_AWBEAM_STAGED_NOSCREENSHARE_PREFIX = "# [Hyprland >= 0.47] "
+_HYPR_VER_RE = re.compile(r"\bv?(\d+)\.(\d+)\.(\d+)\b")
+_AWBEAM_V2_EFFECT_TO_V3: Dict[str, Tuple[str, str]] = {
+    "noscreenshare": ("no_screen_share", "true"),
+    "tile": ("tile", "true"),
+    "noborder": ("border_size", "0"),
+    "noanim": ("no_anim", "true"),
+}
+
+
+def _parse_hyprland_version(raw: str) -> Optional[Tuple[int, int, int]]:
+    """Parse ``hyprctl version -j``, ``hyprctl version``, or ``Hyprland --version`` output."""
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if text.startswith("{"):
+        try:
+            doc = json.loads(text)
+            if isinstance(doc, dict):
+                for key in ("version", "tag"):
+                    val = str(doc.get(key) or "").strip()
+                    m = _HYPR_VER_RE.search(val)
+                    if m:
+                        return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except Exception:
+            pass
+    for pat in (
+        r"(?i)\bHyprland\s+v?(\d+)\.(\d+)\.(\d+)\b",
+        r"(?i)\bTag:\s*v?(\d+)\.(\d+)\.(\d+)\b",
+    ):
+        m = re.search(pat, text)
+        if m:
+            return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    m = _HYPR_VER_RE.search(text)
+    if m:
+        return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    return None
+
+
+def _detect_hyprland_version(
+    *,
+    run_cmd: Optional[Callable[..., Tuple[int, str, str]]] = None,
+    env: Optional[Dict[str, str]] = None,
+) -> Optional[Tuple[int, int, int]]:
+    """Probe the local Hyprland version safely; fails closed to ``None`` if unavailable."""
+    runner = run_cmd if run_cmd is not None else _default_run_cmd
+    h_env = dict(env if env is not None else _systemd_env())
+    rt_dir = Path(h_env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    if not h_env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        h_root = rt_dir / "hypr"
+        if h_root.is_dir():
+            sigs = sorted(
+                (p for p in h_root.iterdir() if p.is_dir()),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if sigs:
+                h_env["HYPRLAND_INSTANCE_SIGNATURE"] = sigs[0].name
+    if not h_env.get("WAYLAND_DISPLAY"):
+        w_socks = sorted(
+            p.name
+            for p in rt_dir.glob("wayland-*")
+            if not p.name.endswith(".lock") and p.is_socket()
+        )
+        if w_socks:
+            h_env["WAYLAND_DISPLAY"] = w_socks[0]
+
+    probes: List[List[str]] = []
+    if shutil.which("hyprctl"):
+        probes.append(["hyprctl", "version", "-j"])
+        probes.append(["hyprctl", "version"])
+    if shutil.which("Hyprland"):
+        probes.append(["Hyprland", "--version"])
+    for argv in probes:
+        try:
+            rc, out, _ = runner(argv, timeout=4, env=h_env)
+        except Exception:
+            continue
+        if rc == 0 and out:
+            parsed = _parse_hyprland_version(out)
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def _windowrulev2_to_v3_block(rule_line: str, name: str) -> Optional[str]:
+    """Convert a simple ``windowrulev2 = <effect>, class:<rx>[, title:<rx>]`` line to Hyprland 0.53+ syntax."""
+    m = re.match(r"^\s*windowrulev2\s*=\s*([a-zA-Z0-9_]+)\s*,\s*(.+?)\s*$", rule_line)
+    if not m:
+        return None
+    effect_key = m.group(1).strip().lower()
+    v3_effect = _AWBEAM_V2_EFFECT_TO_V3.get(effect_key)
+    if v3_effect is None:
+        return None
+    rest = m.group(2).strip()
+    matches: List[Tuple[str, str]] = []
+    # Split clauses on ", class:" or ", title:" so commas inside regexes stay intact.
+    parts = re.split(r",\s*(?=(?:class|title):)", rest)
+    for part in parts:
+        pm = re.match(r"^(class|title):(.*)$", part.strip())
+        if not pm:
+            return None
+        matches.append((pm.group(1), pm.group(2).strip()))
+    if not matches:
+        return None
+    out = [f"windowrule {{", f"    name = {name}"]
+    for field, pattern in matches:
+        out.append(f"    match:{field} = {pattern}")
+    out.append(f"    {v3_effect[0]} = {v3_effect[1]}")
+    out.append("}")
+    return "\n".join(out)
+
+
+def _render_awbeam_hypr_conf(
+    raw_bytes: bytes,
+    hypr_version: Optional[Tuple[int, int, int]],
+) -> bytes:
+    """Version-gate ``noscreenshare`` privacy rules in ``85-awbeam.conf``.
+
+    - Hyprland ``< 0.47.0`` (or unknown): keep ``# [Hyprland >= 0.47]`` lines commented so
+      ``0.45.2`` nodes stay 100% error-free on ``hyprctl reload``.
+    - Hyprland ``0.47.0 .. 0.52.x``: uncomment staged ``windowrulev2 = noscreenshare, ...`` rules.
+    - Hyprland ``>= 0.53.0``: render canonical ``windowrule { ... no_screen_share = true }`` blocks
+      (and translate the awbeam/Moonlight ``windowrulev2`` rules to v0.53+ ``windowrule`` blocks).
+    """
+    if hypr_version is None or hypr_version < AWBEAM_NOSCREENSHARE_MIN_VERSION:
+        return raw_bytes
+    text = raw_bytes.decode("utf-8")
+    out_lines: List[str] = []
+    v3_mode = hypr_version >= AWBEAM_HYPR_RULE_V3_MIN_VERSION
+    shield_idx = 0
+    stream_idx = 0
+    for line in text.splitlines():
+        if line.startswith(_AWBEAM_STAGED_NOSCREENSHARE_PREFIX):
+            uncommented = line[len(_AWBEAM_STAGED_NOSCREENSHARE_PREFIX) :]
+            if v3_mode:
+                shield_idx += 1
+                block = _windowrulev2_to_v3_block(uncommented, f"awbeam-noscreenshare-{shield_idx}")
+                out_lines.append(block if block is not None else line)
+            else:
+                out_lines.append(uncommented)
+        elif v3_mode and line.lstrip().startswith("windowrulev2"):
+            stream_idx += 1
+            block = _windowrulev2_to_v3_block(line, f"awbeam-stream-{stream_idx}")
+            out_lines.append(block if block is not None else line)
+        else:
+            out_lines.append(line)
+    rendered = "\n".join(out_lines) + ("\n" if text.endswith("\n") else "")
+    return rendered.encode("utf-8")
 
 
 def _default_run_cmd(argv: Sequence[str], timeout: int = 45, env: Optional[Dict[str, str]] = None) -> Tuple[int, str, str]:
@@ -1700,6 +3140,19 @@ def _collect_artifact_plan(
             "lib/awnix-awsh-fastpath/awsh_fast_runner.py",
         ))
 
+    vr_lib_dir = home / ".local" / "lib" / "awnix-voice-room" / "voice_room"
+    if vr_lib_dir.is_dir():
+        for vr_name in ("a2a_mesh.py", "cognitive_console.py"):
+            vr_src = source_linux_dir / "voice_room" / vr_name
+            if vr_src.is_file():
+                plan.append((
+                    vr_src,
+                    vr_lib_dir / vr_name,
+                    0o644,
+                    "lib",
+                    f"lib/awnix-voice-room/voice_room/{vr_name}",
+                ))
+
     for name in SYSTEMD_USER_FILES:
         src = source_linux_dir / name
         if src.is_file():
@@ -1712,6 +3165,14 @@ def _collect_artifact_plan(
                 continue
             for src in sorted(d_dir.iterdir()):
                 if src.is_file() and not src.name.startswith("."):
+                    if (
+                        d_dir.name == "awnix-voice-remote.service.d"
+                        and src.name == "05-local-bin.conf"
+                    ):
+                        if not (GLOBAL_SYSTEMD_USER_DIR / "awnix-voice-remote.service").is_file():
+                            continue
+                        if (unit_dir / "awnix-voice-remote.service").exists():
+                            continue
                     plan.append((src, unit_dir / d_dir.name / src.name, 0o644, "systemd", f"systemd/{d_dir.name}/{src.name}"))
 
     for src in sorted(source_linux_dir.glob(DESKTOP_GLOB)):
@@ -2572,6 +4033,738 @@ def sync_uprizeos_web(
         "bundle_digest": digest,
         "preserved_existing": True,
     }
+
+
+def resolve_desk_channel(ring: str, explicit_channel: str = "auto") -> str:
+    """Resolve effective Desk release channel (`nightly` or `stable`) from ring and explicit user setting.
+
+    Explicit `nightly` / `stable` opt-ins always win. When set to `auto` or unset,
+    staging/anchor rings track `nightly`, while dev/prod/unknown rings track `stable`.
+    """
+    ch = str(explicit_channel or "").strip().lower()
+    if ch in ("nightly", "stable"):
+        return ch
+    norm_ring = str(ring or "").strip().lower()
+    return RING_DEFAULT_DESK_CHANNELS.get(norm_ring, "stable")
+
+
+def default_desk_manifest_url(channel: str) -> str:
+    """Return canonical GitHub release manifest URL for a Desk channel (`nightly` or `stable`)."""
+    return (
+        DEFAULT_DESK_NIGHTLY_MANIFEST_URL
+        if str(channel or "").strip().lower() == "nightly"
+        else DEFAULT_DESK_STABLE_MANIFEST_URL
+    )
+
+
+def migrate_fleet_checkin_config(
+    home: Optional[Path] = None,
+    *,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """One-time schema migration (`schema_version < 2 -> 2`) for ~/.config/awnix/fleet-checkin.json.
+
+    Seeds new persisted Desk asset settings (`desk_asset_enabled`, `desk_channel`) ONLY when
+    not already explicitly set in fleet-checkin.json or ~/.aither/settings.json (`fleet_checkin`),
+    and stamps `schema_version = 2` so subsequent explicit user opt-ins are never overwritten.
+    """
+    h = _home(home)
+    cfg_file = config_path(h)
+    cur = _read_json_dict(cfg_file)
+    try:
+        cur_schema = int(cur.get("schema_version") or 0)
+    except (TypeError, ValueError):
+        cur_schema = 0
+
+    if cur_schema >= FLEET_CHECKIN_CONFIG_SCHEMA:
+        return {
+            "status": "up_to_date",
+            "schema_version": cur_schema,
+            "changed": False,
+            "seeded_keys": [],
+            "path": str(cfg_file),
+        }
+
+    aw_raw = _read_json_dict(awsettings_path(h))
+    fc_sec = aw_raw.get("fleet_checkin") if isinstance(aw_raw.get("fleet_checkin"), dict) else {}
+
+    updated = dict(cur)
+    seeded: List[str] = []
+    if "desk_asset_enabled" not in updated and "desk_asset_enabled" not in fc_sec:
+        updated["desk_asset_enabled"] = True
+        seeded.append("desk_asset_enabled")
+    if "desk_channel" not in updated and "desk_channel" not in fc_sec:
+        updated["desk_channel"] = "auto"
+        seeded.append("desk_channel")
+    updated["schema_version"] = FLEET_CHECKIN_CONFIG_SCHEMA
+    updated["migrated_at"] = now_iso()
+
+    if dry_run:
+        return {
+            "status": "would_migrate",
+            "from_schema": cur_schema,
+            "schema_version": FLEET_CHECKIN_CONFIG_SCHEMA,
+            "changed": True,
+            "seeded_keys": seeded,
+            "path": str(cfg_file),
+        }
+
+    _atomic_write_json(cfg_file, updated)
+    return {
+        "status": "migrated",
+        "from_schema": cur_schema,
+        "schema_version": FLEET_CHECKIN_CONFIG_SCHEMA,
+        "changed": True,
+        "seeded_keys": seeded,
+        "path": str(cfg_file),
+    }
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _validate_asar_file(path: Path) -> Tuple[bool, str]:
+    """Validate Electron ASAR pickle header and verify root `package.json` entry exists."""
+    try:
+        st = path.stat()
+        if st.st_size < 16:
+            return False, "asar_too_small"
+        with path.open("rb") as fh:
+            prefix = fh.read(16)
+            h0, _h1, _h2, hlen = struct.unpack_from("<4I", prefix, 0)
+            if h0 != 4 or hlen == 0 or (16 + hlen) > st.st_size or hlen > 64 * 1024 * 1024:
+                return False, "invalid_asar_header"
+            hdr_bytes = fh.read(hlen)
+        hdr = json.loads(hdr_bytes.decode("utf-8"))
+        files = hdr.get("files") if isinstance(hdr, dict) else None
+        if not isinstance(files, dict) or "package.json" not in files:
+            return False, "asar_missing_package_json"
+        return True, "ok"
+    except Exception as exc:
+        return False, f"invalid_asar:{type(exc).__name__}"
+
+
+def _clone_tree_for_staging(src_dir: Path, dst_dir: Path, *, skip_rel: Optional[set[str]] = None) -> None:
+    """Clone an Electron runtime tree into staging using same-fs hardlinks (copy fallback across mounts)."""
+    skips = skip_rel or set()
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for root, dirs, files in os.walk(src_dir):
+        rel_root = Path(root).relative_to(src_dir)
+        target_root = dst_dir / rel_root
+        target_root.mkdir(parents=True, exist_ok=True)
+        for d in dirs:
+            s_d = Path(root) / d
+            t_d = target_root / d
+            if s_d.is_symlink():
+                os.symlink(os.readlink(s_d), t_d)
+            else:
+                t_d.mkdir(parents=True, exist_ok=True)
+        for f in files:
+            rel_posix = (rel_root / f).as_posix()
+            if rel_posix in skips:
+                continue
+            s_f = Path(root) / f
+            t_f = target_root / f
+            if s_f.is_symlink():
+                os.symlink(os.readlink(s_f), t_f)
+                continue
+            try:
+                os.link(s_f, t_f)
+            except OSError:
+                shutil.copy2(s_f, t_f)
+
+
+def _find_awdesk_main_pids(home: Path) -> List[int]:
+    """Return PIDs of running main Electron awdesk processes (excluding --type= child workers)."""
+    h = _home(home)
+    known = {
+        str(h / ".local" / "share" / "awdesk" / "current" / "aitheros"),
+        str(h / ".local" / "share" / "awdesk" / "current" / "desk"),
+        "/opt/awdesk/desk",
+        "/opt/awdesk/AppRun",
+    }
+    try:
+        resolved_cur = str((h / ".local" / "share" / "awdesk" / "current").resolve())
+        known.add(f"{resolved_cur}/aitheros")
+        known.add(f"{resolved_cur}/desk")
+    except OSError:
+        pass
+    pids: List[int] = []
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return pids
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            parts = (entry / "cmdline").read_bytes().split(b"\x00")
+        except OSError:
+            continue
+        if not parts or not parts[0]:
+            continue
+        exe = parts[0].decode("utf-8", "ignore")
+        args = [a.decode("utf-8", "ignore") for a in parts[1:] if a]
+        if any(a.startswith("--type=") for a in args):
+            continue
+        if exe in known:
+            pids.append(int(entry.name))
+    return pids
+
+
+def _probe_awdesk_health(
+    url: str = AWDESK_BRIDGE_HEALTH_URL,
+    *,
+    timeout_s: float = 2.0,
+) -> bool:
+    """Return True when the local awdesk bridge responds HTTP 200 with `{\"ok\": true}`."""
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "awnix-fleet-checkin/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            if int(getattr(resp, "status", 200)) != 200:
+                return False
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return bool(isinstance(data, dict) and data.get("ok") is True)
+    except Exception:
+        return False
+
+
+def _stop_awdesk_pids(pids: Sequence[int], wait_s: float = 4.0) -> None:
+    """Terminate main awdesk Electron PIDs cleanly with SIGTERM then SIGKILL fallback."""
+    if not pids:
+        return
+    for pid in pids:
+        try:
+            pgid = os.getpgid(pid)
+            if pgid == pid:
+                os.killpg(pgid, signal.SIGTERM)
+            else:
+                os.kill(pid, signal.SIGTERM)
+        except OSError:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline:
+        if not any(Path(f"/proc/{p}").exists() for p in pids):
+            return
+        time.sleep(0.1)
+    for pid in pids:
+        if Path(f"/proc/{pid}").exists():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+
+def _restart_awdesk_cleanly(
+    home: Path,
+    *,
+    run_cmd: Callable[..., Tuple[int, str, str]] = _default_run_cmd,
+    systemd_env: Optional[Dict[str, str]] = None,
+    health_probe_fn: Optional[Callable[[], bool]] = None,
+    health_timeout_s: float = 15.0,
+    force_start: bool = False,
+) -> Dict[str, Any]:
+    """Restart awdesk cleanly after swapping ~/.local/share/awdesk/current and verify bridge health."""
+    h = _home(home)
+    s_env = dict(systemd_env) if systemd_env is not None else _systemd_env()
+    running_pids = _find_awdesk_main_pids(h)
+    was_running = bool(running_pids)
+    if not was_running and not force_start:
+        return {"restarted": False, "was_running": False, "healthy": True, "method": "not_running"}
+
+    _stop_awdesk_pids(running_pids)
+
+    method = "none"
+    if shutil.which("systemctl"):
+        rc_act, out_act, _ = run_cmd(
+            ["systemctl", "--user", "is-active", "aither-desktop.service"],
+            timeout=10,
+            env=s_env,
+        )
+        if rc_act == 0 and out_act.strip() == "active":
+            rc_res, _, _ = run_cmd(
+                ["systemctl", "--user", "restart", "aither-desktop.service"],
+                timeout=15,
+                env=s_env,
+            )
+            if rc_res == 0:
+                method = "aither-desktop.service"
+
+    if method == "none":
+        desk_bin = None
+        for cand in (
+            h / ".local" / "share" / "awdesk" / "current" / "aitheros",
+            h / ".local" / "share" / "awdesk" / "current" / "desk",
+        ):
+            if cand.is_file() and os.access(cand, os.X_OK):
+                desk_bin = cand
+                break
+        if desk_bin is None:
+            return {"restarted": False, "was_running": was_running, "healthy": False, "method": "missing_bin"}
+        launch_env = dict(s_env)
+        launch_env.setdefault("DISPLAY", ":0")
+        launch_env["AWDESK_NO_UPDATE"] = "1"
+        launch_cmd = [str(desk_bin), f"--ozone-platform={launch_env.get('AWDESK_OZONE_PLATFORM', 'x11')}", "--background"]
+        if shutil.which("systemd-run"):
+            cmd = [
+                "systemd-run", "--user", "--scope", "--quiet", "--collect",
+                f"--unit=awdesk-headless-{int(time.time())}",
+                "--description=AitherOS awdesk headless bridge (:47931)",
+                "--",
+                *launch_cmd,
+            ]
+            method = "systemd-run"
+        else:
+            cmd = launch_cmd
+            method = "popen"
+        try:
+            subprocess.Popen(
+                cmd,
+                env=launch_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception as exc:
+            return {
+                "restarted": False,
+                "was_running": was_running,
+                "healthy": False,
+                "method": method,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+
+    probe = health_probe_fn or _probe_awdesk_health
+    deadline = time.monotonic() + max(1.0, float(health_timeout_s))
+    healthy = False
+    while time.monotonic() < deadline:
+        if probe():
+            healthy = True
+            break
+        time.sleep(0.3)
+    return {
+        "restarted": True,
+        "was_running": was_running,
+        "healthy": healthy,
+        "method": method,
+    }
+
+
+def rollback_desk_asset(
+    home: Path,
+    *,
+    dry_run: bool = False,
+    restart: bool = True,
+    run_cmd: Callable[..., Tuple[int, str, str]] = _default_run_cmd,
+    systemd_env: Optional[Dict[str, str]] = None,
+    health_probe_fn: Optional[Callable[[], bool]] = None,
+) -> Dict[str, Any]:
+    """Atomically roll back ~/.local/share/awdesk/current to ~/.local/share/awdesk/previous."""
+    h = _home(home)
+    base_dir = h / ".local" / "share" / "awdesk"
+    current_dir = base_dir / "current"
+    prev_dir = base_dir / "previous"
+    state_path = base_dir / ".desk-asset-state.json"
+
+    if not prev_dir.is_dir() or not (prev_dir / "resources" / "app.asar").is_file():
+        return {
+            "ok": False,
+            "status": "no_previous",
+            "rolled_back": False,
+            "error": "previous_snapshot_missing",
+        }
+    prev_ok, prev_reason = _validate_asar_file(prev_dir / "resources" / "app.asar")
+    if not prev_ok:
+        return {
+            "ok": False,
+            "status": "error",
+            "rolled_back": False,
+            "error": f"previous_invalid:{prev_reason}",
+        }
+    prev_sha = _sha256_file(prev_dir / "resources" / "app.asar")
+    if dry_run:
+        return {
+            "ok": True,
+            "status": "would_rollback",
+            "rolled_back": False,
+            "restored_sha256": prev_sha,
+        }
+
+    failed_dir = base_dir / f".rollback-displaced.{os.getpid()}.{time.monotonic_ns()}"
+    if current_dir.exists():
+        os.replace(current_dir, failed_dir)
+    try:
+        os.replace(prev_dir, current_dir)
+    except Exception:
+        if failed_dir.exists() and not current_dir.exists():
+            os.replace(failed_dir, current_dir)
+        raise
+    if failed_dir.exists():
+        shutil.rmtree(failed_dir, ignore_errors=True)
+
+    restart_info: Dict[str, Any] = {"restarted": False, "healthy": True, "method": "skipped"}
+    if restart:
+        restart_info = _restart_awdesk_cleanly(
+            h,
+            run_cmd=run_cmd,
+            systemd_env=systemd_env,
+            health_probe_fn=health_probe_fn,
+        )
+
+    state = _read_json_dict(state_path)
+    state["sha256"] = prev_sha
+    state["rolled_back_at"] = now_iso()
+    _atomic_write_json(state_path, state)
+    return {
+        "ok": bool(restart_info.get("healthy", True)),
+        "status": "rolled_back",
+        "rolled_back": True,
+        "restored_sha256": prev_sha,
+        "restart": restart_info,
+    }
+
+
+def sync_desk_asset(
+    home: Path,
+    *,
+    ring: str = "",
+    explicit_channel: str = "auto",
+    manifest_url: str = "",
+    enabled: bool = True,
+    dry_run: bool = False,
+    allow_remote: bool = True,
+    manage_services: bool = True,
+    timeout_s: int = 45,
+    http_opener: Optional[Callable[[urllib.request.Request, float], Any]] = None,
+    run_cmd: Callable[..., Tuple[int, str, str]] = _default_run_cmd,
+    systemd_env: Optional[Dict[str, str]] = None,
+    restart_fn: Optional[Callable[[Path], Dict[str, Any]]] = None,
+    verify_fn: Optional[Callable[[Path], bool]] = None,
+    health_probe_fn: Optional[Callable[[], bool]] = None,
+    fallback_runtime_dir: Optional[Path] = Path("/opt/awdesk"),
+) -> Dict[str, Any]:
+    """Ring-aware Desk app.asar pull with sha256 + ASAR verification, atomic swap, previous backup, and auto-rollback.
+
+    Staging/anchor rings track `nightly`; dev/prod/unknown rings track `stable` unless explicitly overridden.
+    Fails closed before touching `current/` on manifest, channel, size, sha256, or ASAR errors.
+    After an atomic swap, restarts awdesk cleanly and auto-rolls back to `previous/` if post-swap verification fails.
+    """
+    h = _home(home)
+    channel = resolve_desk_channel(ring, explicit_channel)
+    eff_manifest_url = (manifest_url or "").strip() or default_desk_manifest_url(channel)
+    base_dir = h / ".local" / "share" / "awdesk"
+    current_dir = base_dir / "current"
+    previous_dir = base_dir / "previous"
+    state_path = base_dir / ".desk-asset-state.json"
+    current_asar = current_dir / "resources" / "app.asar"
+    preserved_existing = current_asar.is_file()
+
+    def _result(status: str, **extra: Any) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "status": status,
+            "channel": channel,
+            "ring": str(ring or ""),
+            "manifest_url": eff_manifest_url,
+            "dest": str(current_dir),
+            "changed": False,
+            "restarted": False,
+            "rolled_back": False,
+            "preserved_existing": preserved_existing,
+        }
+        out.update(extra)
+        return out
+
+    if not enabled:
+        return _result("disabled")
+
+    has_current_runtime = current_dir.is_dir() and (
+        (current_dir / "aitheros").is_file()
+        or (current_dir / "desk").is_file()
+        or current_asar.is_file()
+    )
+    runtime_base: Optional[Path] = current_dir if has_current_runtime else None
+    if runtime_base is None and fallback_runtime_dir is not None:
+        fb = Path(fallback_runtime_dir)
+        if fb.is_dir() and ((fb / "aitheros").is_file() or (fb / "desk").is_file()):
+            runtime_base = fb
+    if runtime_base is None:
+        return _result("skipped_no_runtime")
+
+    if not allow_remote:
+        cur_sha = _sha256_file(current_asar) if current_asar.is_file() else ""
+        return _result("skipped_local_only", sha256=cur_sha)
+
+    if http_opener is None and os.environ.get("AITHER_TEST_OFFLINE") == "1":
+        return _result("offline", error="AITHER_TEST_OFFLINE=1")
+
+    opener = http_opener or (lambda req, timeout: urllib.request.urlopen(req, timeout=timeout))
+
+    def _http_get_bytes(url: str, req_timeout: float) -> Tuple[int, bytes]:
+        req = urllib.request.Request(url, headers={"User-Agent": "awnix-fleet-checkin/1.0"})
+        with opener(req, req_timeout) as resp:
+            return int(getattr(resp, "status", 200)), resp.read()
+
+    # 1. Fetch and validate release manifest (fail-closed)
+    try:
+        m_status, m_raw = _http_get_bytes(eff_manifest_url, min(float(timeout_s), 20.0))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return _result("no_release", error="manifest_http_404")
+        return _result("offline", error=f"manifest_http_{exc.code}")
+    except Exception as exc:
+        return _result("offline", error=f"manifest_fetch:{type(exc).__name__}: {exc}")
+
+    if m_status == 404:
+        return _result("no_release", error="manifest_http_404")
+    if not (200 <= m_status < 300):
+        return _result("offline", error=f"manifest_http_{m_status}")
+
+    try:
+        manifest = json.loads(m_raw.decode("utf-8"))
+    except Exception as exc:
+        return _result("error", error=f"invalid_manifest_json:{type(exc).__name__}")
+    if not isinstance(manifest, dict):
+        return _result("error", error="invalid_manifest_type")
+
+    expected_sha = str(manifest.get("sha256") or "").strip().lower()
+    asset_url = str(manifest.get("asset_url") or "").strip()
+    release_tag = str(manifest.get("release_tag") or "").strip()
+    version = str(manifest.get("version") or "").strip()
+    git_rev = str(manifest.get("git_rev") or "").strip()
+    manifest_channel = str(manifest.get("channel") or "").strip().lower()
+    expected_size_raw = manifest.get("size_bytes")
+
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+        return _result("error", error="invalid_manifest_sha256")
+    if not release_tag:
+        return _result("error", error="missing_manifest_release_tag")
+    parsed_asset = urllib.parse.urlparse(asset_url)
+    allowed_scheme = parsed_asset.scheme == "https" or (
+        parsed_asset.scheme == "http" and parsed_asset.hostname in ("127.0.0.1", "localhost", "::1")
+    )
+    if not asset_url or not allowed_scheme:
+        return _result("error", error="invalid_manifest_asset_url")
+    if manifest_channel and manifest_channel != channel:
+        return _result(
+            "error",
+            error=f"channel_mismatch:expected_{channel}_got_{manifest_channel}",
+            release_tag=release_tag,
+        )
+    expected_size: Optional[int] = None
+    if expected_size_raw is not None:
+        try:
+            expected_size = int(expected_size_raw)
+            if expected_size <= 0:
+                return _result("error", error="invalid_manifest_size_bytes")
+        except (TypeError, ValueError):
+            return _result("error", error="invalid_manifest_size_bytes")
+
+    # 2. Idempotent check against currently installed app.asar
+    current_sha = _sha256_file(current_asar) if current_asar.is_file() else ""
+    if current_sha and current_sha == expected_sha:
+        return _result(
+            "up_to_date",
+            release_tag=release_tag,
+            version=version,
+            git_rev=git_rev,
+            sha256=expected_sha,
+            asset_url=asset_url,
+            preserved_existing=True,
+        )
+
+    if dry_run:
+        return _result(
+            "would_converge",
+            changed=True,
+            release_tag=release_tag,
+            version=version,
+            git_rev=git_rev,
+            sha256=expected_sha,
+            current_sha256=current_sha,
+            asset_url=asset_url,
+        )
+
+    # 3. Download asset to temp file and verify size + sha256 + ASAR header (fail-closed)
+    base_dir.mkdir(parents=True, exist_ok=True)
+    tmp_asar = base_dir / f".download.{os.getpid()}.{time.monotonic_ns()}.asar.tmp"
+    staging_dir = base_dir / f".staging.{os.getpid()}.{time.monotonic_ns()}"
+    old_prev_dir = base_dir / f".previous-old.{os.getpid()}.{time.monotonic_ns()}"
+    try:
+        try:
+            req = urllib.request.Request(asset_url, headers={"User-Agent": "awnix-fleet-checkin/1.0"})
+            hasher = hashlib.sha256()
+            dl_size = 0
+            with opener(req, max(float(timeout_s), 30.0)) as resp, tmp_asar.open("wb") as out_fh:
+                a_status = int(getattr(resp, "status", 200))
+                if not (200 <= a_status < 300):
+                    return _result("offline", error=f"asset_http_{a_status}", release_tag=release_tag)
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    out_fh.write(chunk)
+                    hasher.update(chunk)
+                    dl_size += len(chunk)
+            actual_sha = hasher.hexdigest()
+        except urllib.error.HTTPError as exc:
+            return _result("offline", error=f"asset_http_{exc.code}", release_tag=release_tag)
+        except Exception as exc:
+            return _result("offline", error=f"asset_fetch:{type(exc).__name__}: {exc}", release_tag=release_tag)
+
+        if expected_size is not None and dl_size != expected_size:
+            return _result(
+                "error",
+                error=f"size_mismatch:{dl_size}!={expected_size}",
+                release_tag=release_tag,
+                sha256=actual_sha,
+                expected_sha256=expected_sha,
+            )
+        if actual_sha != expected_sha:
+            return _result(
+                "error",
+                error=f"sha256_mismatch:{actual_sha}!={expected_sha}",
+                release_tag=release_tag,
+                sha256=actual_sha,
+                expected_sha256=expected_sha,
+            )
+        asar_ok, asar_reason = _validate_asar_file(tmp_asar)
+        if not asar_ok:
+            return _result(
+                "error",
+                error=asar_reason,
+                release_tag=release_tag,
+                sha256=actual_sha,
+            )
+
+        # 4. Stage new runtime tree + atomic swap preserving `previous/`
+        _clone_tree_for_staging(runtime_base, staging_dir, skip_rel={"resources/app.asar"})
+        (staging_dir / "resources").mkdir(parents=True, exist_ok=True)
+        os.chmod(tmp_asar, 0o644)
+        os.replace(tmp_asar, staging_dir / "resources" / "app.asar")
+
+        had_current = current_dir.exists()
+        had_prev = previous_dir.exists()
+        if had_prev:
+            os.replace(previous_dir, old_prev_dir)
+        try:
+            if had_current:
+                os.replace(current_dir, previous_dir)
+            os.replace(staging_dir, current_dir)
+        except Exception:
+            if previous_dir.exists() and not current_dir.exists() and had_current:
+                os.replace(previous_dir, current_dir)
+            if old_prev_dir.exists() and not previous_dir.exists() and had_prev:
+                os.replace(old_prev_dir, previous_dir)
+            raise
+
+        # 5. Clean restart & post-swap health verification with automatic rollback on bad asset
+        restart_info: Dict[str, Any] = {"restarted": False, "healthy": True, "method": "skipped"}
+        is_live_home = h.resolve() == Path.home().resolve()
+        if restart_fn is not None:
+            restart_info = dict(restart_fn(current_dir) or {})
+        elif manage_services and is_live_home and run_cmd is _default_run_cmd:
+            restart_info = _restart_awdesk_cleanly(
+                h,
+                run_cmd=run_cmd,
+                systemd_env=systemd_env,
+                health_probe_fn=health_probe_fn,
+            )
+
+        post_ok = bool(restart_info.get("healthy", True))
+        if post_ok and verify_fn is not None:
+            try:
+                post_ok = bool(verify_fn(current_dir))
+            except Exception:
+                post_ok = False
+
+        if not post_ok:
+            # Auto-rollback: restore previous/ -> current/ and bring back the previous working awdesk
+            rb_failed = base_dir / f".failed.{os.getpid()}.{time.monotonic_ns()}"
+            if current_dir.exists():
+                os.replace(current_dir, rb_failed)
+            if previous_dir.exists() and had_current:
+                os.replace(previous_dir, current_dir)
+            if old_prev_dir.exists() and had_prev:
+                os.replace(old_prev_dir, previous_dir)
+            shutil.rmtree(rb_failed, ignore_errors=True)
+            if restart_fn is not None:
+                try:
+                    restart_fn(current_dir)
+                except Exception:
+                    pass
+            elif manage_services and is_live_home and run_cmd is _default_run_cmd:
+                _restart_awdesk_cleanly(
+                    h,
+                    run_cmd=run_cmd,
+                    systemd_env=systemd_env,
+                    health_probe_fn=health_probe_fn,
+                    force_start=bool(restart_info.get("was_running")),
+                )
+            return _result(
+                "rolled_back",
+                changed=False,
+                restarted=bool(restart_info.get("restarted")),
+                rolled_back=True,
+                release_tag=release_tag,
+                version=version,
+                git_rev=git_rev,
+                sha256=current_sha,
+                rejected_sha256=actual_sha,
+                error="post_swap_health_failed",
+                restart=restart_info,
+            )
+
+        if old_prev_dir.exists():
+            shutil.rmtree(old_prev_dir, ignore_errors=True)
+
+        prev_state = _read_json_dict(state_path)
+        _atomic_write_json(
+            state_path,
+            {
+                "channel": channel,
+                "release_tag": release_tag,
+                "version": version,
+                "git_rev": git_rev,
+                "sha256": actual_sha,
+                "size_bytes": dl_size,
+                "asset_url": asset_url,
+                "previous_sha256": current_sha,
+                "previous_tag": str(prev_state.get("release_tag") or ""),
+                "installed_at": now_iso(),
+            },
+        )
+        return _result(
+            "converged",
+            changed=True,
+            restarted=bool(restart_info.get("restarted")),
+            rolled_back=False,
+            release_tag=release_tag,
+            version=version,
+            git_rev=git_rev,
+            sha256=actual_sha,
+            previous_sha256=current_sha,
+            size_bytes=dl_size,
+            asset_url=asset_url,
+            preserved_existing=True,
+            previous_dir=str(previous_dir),
+            restart=restart_info,
+        )
+    finally:
+        if tmp_asar.exists():
+            try:
+                tmp_asar.unlink()
+            except OSError:
+                pass
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
 
 
 def _sync_dir_atomic(src_root: Path, dst_root: Path, *, dry_run: bool = False) -> Tuple[List[str], int]:
@@ -3442,7 +5635,14 @@ def sync_antigravity_mcp_config(home: Path, *, dry_run: bool = False) -> Tuple[b
     py3_bin = shutil.which("python3") or "/usr/bin/python3"
     awdk_py = _find_awdk_python(home)
     plugins_dir = home / ".gemini" / "config" / "plugins"
-    router_url = os.environ.get("AITHER_ROUTER_URL", "https://127.0.0.1:8150").strip() or "https://127.0.0.1:8150"
+    _mesh_router = ""
+    try:
+        from awnix_mesh_config import load_mesh_config
+        _mcfg = load_mesh_config(home=home)
+        _mesh_router = str(_mcfg.get("router_url") or (f"https://{_mcfg['gpu_host']}:8150" if _mcfg.get("gpu_host") else "")).strip()
+    except Exception:
+        pass
+    router_url = os.environ.get("AITHER_ROUTER_URL", "").strip() or _mesh_router or "https://127.0.0.1:8150"
 
     desired: Dict[str, Dict[str, Any]] = {
         "aitheros-awsh": {
@@ -4222,7 +6422,11 @@ def run_checkin(
     heartbeat_fn: Callable[[str, Dict[str, Any], float], Tuple[bool, str]] = _default_send_heartbeat,
     http_opener: Optional[Callable[[urllib.request.Request, float], Any]] = None,
     uprizeos_web_opener: Optional[Callable[[urllib.request.Request, float], Any]] = None,
+    desk_asset_opener: Optional[Callable[[urllib.request.Request, float], Any]] = None,
+    desk_restart_fn: Optional[Callable[[Path], Dict[str, Any]]] = None,
+    desk_verify_fn: Optional[Callable[[Path], bool]] = None,
     awzeal_probe_fn: Optional[Callable[[int], Tuple[bool, Dict[str, Any]]]] = None,
+    hypr_version: Optional[Tuple[int, int, int]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Execute one idempotent pull-and-converge checkin pass.
 
@@ -4230,6 +6434,7 @@ def run_checkin(
     Exit codes: ``0`` converged/up_to_date/disabled/approval_required, ``2`` offline/unreachable, ``1`` hard error.
     """
     h = _home(home)
+    config_migration = migrate_fleet_checkin_config(h, dry_run=dry_run)
     cfg = load_config(h, monorepo_dir=monorepo_dir)
     ts = now_iso()
     rc_path = receipt_path(h)
@@ -4262,10 +6467,34 @@ def run_checkin(
         return 0, receipt
 
     if cfg.get("approval_required") and not approved:
+        prev_rc = _read_json_dict(rc_path)
+        preserved_rev = str(prev_rc.get("last_converged_git_rev") or "").strip()
+        if not preserved_rev and prev_rc.get("status") in ("converged", "up_to_date"):
+            preserved_rev = str(prev_rc.get("git_rev") or "").strip()
+        if not preserved_rev:
+            ro_cache_dir = Path(cfg["repo_cache_dir"]).expanduser()
+            if (ro_cache_dir / ".git").exists():
+                rc_ro, out_ro, _ = run_cmd(["git", "-C", str(ro_cache_dir), "rev-parse", "HEAD"], timeout=10)
+                if rc_ro == 0 and out_ro.strip():
+                    preserved_rev = out_ro.strip()
+        preserved_ts = str(
+            prev_rc.get("last_converged_timestamp")
+            or (prev_rc.get("timestamp") if prev_rc.get("status") in ("converged", "up_to_date") else "")
+            or ""
+        )
         awzeal_snap = check_awzeal_posture(h, cfg, dry_run=True, probe_fn=awzeal_probe_fn)
         bootc_snap = check_bootc_lane(cfg, dry_run=True, converge_os=False, approved=False, run_cmd=run_cmd)
         packs_snap, skills_snap = sync_tenant_packs_and_skills(h, cfg, dry_run=True, http_opener=http_opener)
         uprizeos_web_snap = sync_uprizeos_web(h, dry_run=True, allow_remote=False)
+        desk_asset_snap = sync_desk_asset(
+            h,
+            ring=str(cfg.get("ring") or ""),
+            explicit_channel=str(cfg.get("desk_channel") or "auto"),
+            manifest_url=str(cfg.get("desk_manifest_url") or ""),
+            enabled=bool(cfg.get("desk_asset_enabled", True)),
+            dry_run=True,
+            allow_remote=False,
+        )
         receipt = {
             "ok": True,
             "status": "approval_required",
@@ -4277,16 +6506,21 @@ def run_checkin(
             "repo_url": cfg["repo_url"],
             "branch": cfg["branch"],
             "ring": cfg.get("ring", ""),
+            "desk_channel": cfg.get("desk_channel_resolved", "stable"),
+            "config_migration": config_migration,
             "tenant": cfg.get("tenant", "aitherium"),
             "tenant_id": cfg.get("tenant_id", "tnt_aitherium"),
             "approval_required": True,
             "approved": False,
-            "git_rev": "",
+            "git_rev": preserved_rev,
+            "last_converged_git_rev": preserved_rev,
+            "last_converged_timestamp": preserved_ts,
             "changed_files": [],
             "unchanged_count": 0,
             "reloaded_units": [],
             "openaw_pack": pack_info,
             "uprizeos_web": uprizeos_web_snap,
+            "desk_asset": desk_asset_snap,
             "packs": packs_snap,
             "skills": skills_snap,
             "awzeal": awzeal_snap,
@@ -4412,13 +6646,30 @@ def run_checkin(
     hypr_changed = False
     extensions_changed = False
 
+    aitherd_rt_pre: Dict[str, Any] = {}
+    superseded_unit_files: set[str] = set()
+    if cfg["manage_services"] and shutil.which("systemctl"):
+        aitherd_rt_pre = _detect_aitherd_user_runtime(env=_systemd_env(), run_cmd=run_cmd)
+        superseded_unit_files = _superseded_systemd_unit_names(aitherd_rt_pre)
+
+    hypr_version_checked = hypr_version is not None
+    detected_hypr_version = hypr_version
+
     for src, dst, mode, group, rel_label in plan:
         if dst.name == "config.jsonc" and top_bar_mode == "single":
             continue
+        if group == "systemd" and dst.name in superseded_unit_files:
+            unchanged_count += 1
+            continue
         src_bytes = _normalize_bytes(src.read_bytes(), src)
+        if group == "hypr-conf.d" and dst.name == "85-awbeam.conf":
+            if not hypr_version_checked:
+                detected_hypr_version = _detect_hyprland_version(run_cmd=run_cmd, env=_systemd_env())
+                hypr_version_checked = True
+            src_bytes = _render_awbeam_hypr_conf(src_bytes, detected_hypr_version)
         src_sha = _sha256(src_bytes)
         dst_matches = False
-        if dst.is_file():
+        if dst.is_file() and not dst.is_symlink():
             try:
                 cur_bytes = dst.read_bytes()
                 cur_mode = dst.stat().st_mode & 0o777
@@ -4560,6 +6811,22 @@ def run_checkin(
     global_no_root_guard: Dict[str, Any] = {"ok": True, "status": "skipped", "guarded": [], "pending": []}
     is_live_home = (home is None) or (h.resolve() == Path.home().resolve())
 
+    aitherd_retirement: Dict[str, Any] = {
+        "aitherd_user_ready": False,
+        "aitherd_agent_ready": False,
+        "aitherd_host_ready": False,
+        "aitherd_fleet_endpoint_ready": False,
+        "shell_ui_active": False,
+        "shell_ui_visual_parity": False,
+        "shell_ui_stub_masked": False,
+        "shell_ui_switched": False,
+        "shell_ui_rolled_back": False,
+        "restored_overlays": [],
+        "retired": [],
+        "ondemand_disabled": [],
+        "unmasked": [],
+        "rewritten_units": [],
+    }
     if cfg["manage_services"] and not dry_run and shutil.which("systemctl"):
         s_env = _systemd_env()
         if (legacy_env_removed or "60-awnix.conf" in changed_names) and canonical_env.is_file():
@@ -4598,7 +6865,10 @@ def run_checkin(
                                 systemd_changed = True
                         except Exception:
                             pass
-                for h_unit in ("awsh-agent.service", "adk-harness.service", "awsh-harness.service"):
+                cors_restart_units = [AITHERD_USER_UNIT, "adk-harness.service"]
+                if not (aitherd_rt_pre.get("aitherd_user_active") and aitherd_rt_pre.get("user_sock_present")):
+                    cors_restart_units.extend(["awsh-agent.service", "awsh-harness.service"])
+                for h_unit in cors_restart_units:
                     rc_hu, out_hu, _ = run_cmd(["systemctl", "--user", "is-active", h_unit], timeout=10, env=s_env)
                     if rc_hu == 0 and out_hu.strip() == "active":
                         run_cmd(["systemctl", "--user", "restart", h_unit], timeout=15, env=s_env)
@@ -4617,6 +6887,16 @@ def run_checkin(
             if global_no_root_guard.get("guarded"):
                 run_cmd(["systemctl", "--user", "daemon-reload"], timeout=15, env=s_env)
                 reloaded_units.append(f"global-no-root-guard({len(global_no_root_guard['guarded'])})")
+            power_bin = h / ".local" / "bin" / "awnix-power"
+            if power_bin.is_file():
+                rc_pl, out_pl, _ = run_cmd([sys.executable, str(power_bin), "sync-logind"], timeout=20, env=s_env)
+                if rc_pl == 0 and out_pl.strip():
+                    try:
+                        pl_res = json.loads(out_pl)
+                        if isinstance(pl_res, dict) and pl_res.get("changed"):
+                            reloaded_units.append("systemd-logind(HUP)")
+                    except Exception:
+                        pass
         else:
             global_no_root_guard = {"ok": True, "status": "skipped_non_live_home", "guarded": [], "pending": []}
 
@@ -4789,7 +7069,7 @@ def run_checkin(
                 if rc_ht_en == 0:
                     reloaded_units.append("awsh-harness-tailnet.service(started)")
 
-        if wake_changed and trigger != "wake":
+        if wake_changed and trigger not in ("wake", "wake_clock_jump", "network_reconnect"):
             rc_wa, out_wa, _ = run_cmd(["systemctl", "--user", "is-active", "awnix-fleet-checkin-wake.service"], timeout=10, env=s_env)
             if rc_wa == 0 and out_wa.strip() == "active":
                 run_cmd(["systemctl", "--user", "restart", "awnix-fleet-checkin-wake.service"], timeout=10, env=s_env)
@@ -4803,13 +7083,49 @@ def run_checkin(
         if aac_web_changed:
             restart_triggers.add("aither-aac")
 
+        aitherd_rt = _detect_aitherd_user_runtime(env=s_env, run_cmd=run_cmd)
+        aitherd_retirement = _reconcile_superseded_aitherd_units(
+            h,
+            aitherd_rt=aitherd_rt,
+            env=s_env,
+            run_cmd=run_cmd,
+            dry_run=dry_run,
+        )
+        for ret_u in aitherd_retirement.get("retired") or []:
+            reloaded_units.append(f"retired:{ret_u}")
+        for od_u in aitherd_retirement.get("ondemand_disabled") or []:
+            reloaded_units.append(f"ondemand:{od_u}")
+        for res_u in aitherd_retirement.get("restored_overlays") or []:
+            reloaded_units.append(f"restored:{res_u}")
+        if aitherd_retirement.get("shell_ui_switched"):
+            reloaded_units.append(f"{SHELL_UI_CONSOLIDATED_UNIT}(switched)")
+
+        skip_absorbed_units: set[str] = set()
+        if aitherd_rt["aitherd_user_active"] and aitherd_rt["user_sock_present"]:
+            skip_absorbed_units.update(AITHERD_USER_ABSORBED_UNITS)
+        if aitherd_rt.get("aitherd_agent_active"):
+            skip_absorbed_units.update(AITHERD_AGENT_ABSORBED_UNITS)
+        if aitherd_rt["shell_ui_active"]:
+            skip_absorbed_units.update(SHELL_UI_ABSORBED_UNITS)
+
         for unit_name, triggers in ACTIVE_UNIT_RESTART_TRIGGERS:
+            if unit_name in skip_absorbed_units:
+                continue
             if not (restart_triggers & triggers):
                 continue
             rc_u, out_u, _ = run_cmd(["systemctl", "--user", "is-active", unit_name], timeout=10, env=s_env)
             if rc_u == 0 and out_u.strip() == "active":
                 run_cmd(["systemctl", "--user", "restart", unit_name], timeout=15, env=s_env)
                 reloaded_units.append(unit_name)
+
+        if os.geteuid() == 0:
+            for sys_unit, triggers in SYSTEM_UNIT_RESTART_TRIGGERS:
+                if not (restart_triggers & triggers):
+                    continue
+                rc_su, out_su, _ = run_cmd(["systemctl", "is-active", sys_unit], timeout=10, env=s_env)
+                if rc_su == 0 and out_su.strip() == "active":
+                    run_cmd(["systemctl", "restart", sys_unit], timeout=15, env=s_env)
+                    reloaded_units.append(f"system:{sys_unit}")
 
         if "awnix-mission-control-server" in changed_names and shutil.which("hyprctl"):
             _close_windows_by_class_patterns(
@@ -4963,6 +7279,22 @@ def run_checkin(
     if media_mime_sync.get("updated"):
         changed_files.append("mimeapps.list")
 
+    doc_mime_sync = sync_aitherone_doc_mime_defaults(h, dry_run=dry_run, run_cmd=run_cmd)
+    if doc_mime_sync.get("updated") and "mimeapps.list" not in changed_files:
+        changed_files.append("mimeapps.list")
+
+    moonlight_xwayland_sync = sync_moonlight_xwayland_override(h, dry_run=dry_run)
+    if moonlight_xwayland_sync.get("changed"):
+        changed_files.append(f"flatpak-overrides/{MOONLIGHT_FLATPAK_ID}")
+
+    native_awbeam_sync = sync_native_awbeam_xwayland_wrapper(h, dry_run=dry_run)
+    if native_awbeam_sync.get("changed"):
+        changed_files.append("bin/awbeam(xwayland-wrapper)")
+
+    moonlight_ini_sync = seed_moonlight_ini_defaults(h, dry_run=dry_run)
+    for tgt in moonlight_ini_sync.get("changed_targets") or []:
+        changed_files.append(f"moonlight-ini/{tgt}")
+
     hello_audio_bootstrap = _bootstrap_aither_hello_and_audio(
         h,
         h / ".local" / "bin",
@@ -5004,9 +7336,37 @@ def run_checkin(
         run_cmd=run_cmd,
     )
 
+    allow_remote_desk_asset = bool(
+        cfg.get("desk_asset_enabled", True)
+        and (
+            (source_dir is None and is_remote_checkin)
+            or bool(os.environ.get("AITHER_DESK_MANIFEST_URL"))
+            or desk_asset_opener is not None
+        )
+    )
+    desk_asset_sync = sync_desk_asset(
+        h,
+        ring=str(cfg.get("ring") or ""),
+        explicit_channel=str(cfg.get("desk_channel") or "auto"),
+        manifest_url=str(cfg.get("desk_manifest_url") or ""),
+        enabled=bool(cfg.get("desk_asset_enabled", True)),
+        dry_run=dry_run,
+        allow_remote=allow_remote_desk_asset,
+        manage_services=bool(cfg.get("manage_services", True)),
+        timeout_s=int(cfg.get("git_timeout_s") or 45),
+        http_opener=desk_asset_opener,
+        run_cmd=run_cmd,
+        systemd_env=_systemd_env() if cfg.get("manage_services", True) else None,
+        restart_fn=desk_restart_fn,
+        verify_fn=desk_verify_fn,
+    )
+    if desk_asset_sync.get("restarted"):
+        reloaded_units.append("awdesk")
+
     any_plane_changed = bool(
         changed_files
         or uprizeos_web_sync.get("changed")
+        or desk_asset_sync.get("changed")
         or packs_sync.get("changed_files")
         or skills_sync.get("changed_files")
         or bootc_lane.get("switched")
@@ -5023,6 +7383,8 @@ def run_checkin(
         "repo_url": cfg["repo_url"],
         "branch": cfg["branch"],
         "ring": cfg.get("ring", ""),
+        "desk_channel": cfg.get("desk_channel_resolved", "stable"),
+        "config_migration": config_migration,
         "tenant": str(packs_sync.get("tenant") or cfg.get("tenant", "aitherium")),
         "tenant_id": str(packs_sync.get("tenant_id") or cfg.get("tenant_id", "tnt_aitherium")),
         "approval_required": bool(cfg.get("approval_required", False)),
@@ -5031,6 +7393,8 @@ def run_checkin(
         "layout_mode": layout_mode,
         "prev_git_rev": prev_rev,
         "git_rev": git_rev,
+        "last_converged_git_rev": git_rev,
+        "last_converged_timestamp": ts,
         "git_detail": git_detail,
         "changed_files": changed_files,
         "unchanged_count": unchanged_count,
@@ -5038,6 +7402,7 @@ def run_checkin(
         "aither_one_active": aither_one_active,
         "openaw_pack": pack_info,
         "uprizeos_web": uprizeos_web_sync,
+        "desk_asset": desk_asset_sync,
         "packs": packs_sync,
         "skills": skills_sync,
         "awzeal": awzeal_posture,
@@ -5046,10 +7411,14 @@ def run_checkin(
         "awzeal_loras": lora_sync,
         "awdive": awdive_sync,
         "media_mime_defaults": media_mime_sync,
+        "moonlight_xwayland": moonlight_xwayland_sync,
+        "native_awbeam_xwayland": native_awbeam_sync,
+        "moonlight_ini_defaults": moonlight_ini_sync,
         "extension_rules": ext_rules_sync,
         "hello_audio_bootstrap": hello_audio_bootstrap,
         "awsettings_pull": awsettings_pull,
         "global_no_root_guard": global_no_root_guard,
+        "aitherd_retirement": aitherd_retirement,
         "antigravity_daemon": agy_daemon_health,
         "disk_headroom": disk_headroom,
     }
@@ -5065,34 +7434,165 @@ def run_checkin(
     return 0, receipt
 
 
+DBUS_SYSTEM_BUS_SOCKET = Path("/run/dbus/system_bus_socket")
+
+
+def _probe_network_reachability(repo_url: str, timeout_s: float = 1.5) -> bool:
+    """Return True if repo host (or configured proxy) is DNS-resolvable and TCP-reachable."""
+    url = str(repo_url or "").strip()
+    if not url:
+        return True
+    proxy_url = (
+        os.environ.get("HTTPS_PROXY")
+        or os.environ.get("https_proxy")
+        or os.environ.get("ALL_PROXY")
+        or os.environ.get("all_proxy")
+        or ""
+    ).strip()
+    target_url = proxy_url or url
+    parsed = urllib.parse.urlparse(target_url)
+    host = parsed.hostname
+    if not host:
+        if "@" in target_url and ":" in target_url and not target_url.startswith("/"):
+            host = target_url.split("@", 1)[1].split(":", 1)[0].strip()
+            port = 22
+        else:
+            return True
+    else:
+        scheme = (parsed.scheme or "https").lower()
+        default_port = (
+            22 if scheme in ("ssh", "git+ssh")
+            else (80 if scheme == "http" else (9418 if scheme == "git" else 443))
+        )
+        port = parsed.port or default_port
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout_s):
+            return True
+    except OSError:
+        return False
+
+
 def watch_wake_loop(
     *,
     min_debounce_s: float = 30.0,
     settle_delay_s: float = 4.0,
     poll_interval_s: float = 15.0,
     sleep_jump_threshold_s: float = 20.0,
-    on_trigger: Optional[Callable[[str], None]] = None,
+    network_wait_timeout_s: float = 15.0,
+    network_poll_interval_s: float = 1.0,
+    home: Optional[Path] = None,
+    network_probe_fn: Optional[Callable[[], bool]] = None,
+    on_trigger: Optional[Callable[[str], Any]] = None,
     stop_event: Optional[threading.Event] = None,
 ) -> int:
     """Watch for resume-from-sleep (logind PrepareForSleep / clock jump) & NetworkManager reconnect."""
     stop = stop_event or threading.Event()
-    last_trigger_mono = [0.0]
+    last_trigger_mono: List[Optional[float]] = [None]
+    last_run_ok: List[Optional[bool]] = [None]
+    in_flight = [False]
+    pending_recovery: List[Optional[str]] = [None]
     trigger_lock = threading.Lock()
+
+    def _is_last_receipt_offline() -> bool:
+        if on_trigger is None:
+            rec = _read_json_dict(receipt_path(home))
+            if rec:
+                return rec.get("ok") is False or rec.get("status") == "offline"
+            return last_run_ok[0] is False
+        if last_run_ok[0] is not None:
+            return last_run_ok[0] is False
+        if home is not None:
+            rec = _read_json_dict(receipt_path(home))
+            if rec:
+                return rec.get("ok") is False or rec.get("status") == "offline"
+        return False
+
+    def _wait_for_network(reason: str) -> None:
+        if reason not in ("wake", "wake_clock_jump", "network_reconnect"):
+            return
+        if network_wait_timeout_s <= 0:
+            return
+        if network_probe_fn is None and on_trigger is not None:
+            return
+        probe = network_probe_fn
+        if probe is None:
+            cfg = load_config(home)
+            repo_url = str(cfg.get("repo_url") or DEFAULT_REPO_URL)
+
+            def _default_probe() -> bool:
+                return _probe_network_reachability(repo_url)
+
+            probe = _default_probe
+        deadline = time.monotonic() + network_wait_timeout_s
+        while not stop.is_set():
+            try:
+                if probe():
+                    return
+            except Exception:
+                pass
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            stop.wait(min(max(0.05, network_poll_interval_s), remaining))
 
     def _fire(reason: str) -> None:
         now_m = time.monotonic()
         with trigger_lock:
-            if (now_m - last_trigger_mono[0]) < min_debounce_s:
+            if in_flight[0]:
+                if reason in ("network_reconnect", "wake_clock_jump", "wake"):
+                    if pending_recovery[0] != "network_reconnect":
+                        pending_recovery[0] = reason
                 return
+            within_debounce = (
+                last_trigger_mono[0] is not None
+                and (now_m - last_trigger_mono[0]) < min_debounce_s
+            )
+            if within_debounce:
+                if not (reason in ("network_reconnect", "wake_clock_jump", "wake") and _is_last_receipt_offline()):
+                    return
             last_trigger_mono[0] = now_m
-        if settle_delay_s > 0:
-            stop.wait(settle_delay_s)
-        if stop.is_set():
-            return
-        if on_trigger is not None:
-            on_trigger(reason)
-        else:
-            run_checkin(trigger=reason)
+            in_flight[0] = True
+
+        cur_reason: Optional[str] = reason
+        try:
+            while cur_reason is not None and not stop.is_set():
+                if settle_delay_s > 0:
+                    stop.wait(settle_delay_s)
+                if stop.is_set():
+                    break
+                _wait_for_network(cur_reason)
+                if stop.is_set():
+                    break
+
+                run_ok: Optional[bool] = None
+                if on_trigger is not None:
+                    res = on_trigger(cur_reason)
+                    if isinstance(res, tuple) and len(res) == 2 and isinstance(res[1], dict):
+                        rc_val, rec_val = res
+                        run_ok = bool(rec_val.get("ok")) and rec_val.get("status") != "offline" and rc_val != EXIT_OFFLINE
+                    elif isinstance(res, dict):
+                        run_ok = bool(res.get("ok")) and res.get("status") != "offline"
+                    elif home is not None:
+                        disk_rec = _read_json_dict(receipt_path(home))
+                        if disk_rec:
+                            run_ok = bool(disk_rec.get("ok")) and disk_rec.get("status") != "offline"
+                else:
+                    rc_val, rec_val = run_checkin(trigger=cur_reason, home=home)
+                    run_ok = bool(rec_val.get("ok")) and rec_val.get("status") != "offline" and rc_val != EXIT_OFFLINE
+
+                with trigger_lock:
+                    last_trigger_mono[0] = time.monotonic()
+                    if run_ok is not None:
+                        last_run_ok[0] = run_ok
+                    pend = pending_recovery[0]
+                    pending_recovery[0] = None
+                    if pend is not None and _is_last_receipt_offline() and not stop.is_set():
+                        cur_reason = pend
+                    else:
+                        cur_reason = None
+        finally:
+            with trigger_lock:
+                in_flight[0] = False
 
     def _handle_sig(_signum: int, _frame: Any) -> None:
         stop.set()
@@ -5130,7 +7630,7 @@ def watch_wake_loop(
         except OSError:
             return
 
-    if shutil.which("dbus-monitor") and Path("/run/dbus/system_bus_socket").exists():
+    if shutil.which("dbus-monitor") and DBUS_SYSTEM_BUS_SOCKET.exists():
         t1 = threading.Thread(
             target=_dbus_watcher,
             args=(
@@ -5193,9 +7693,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     sub.add_parser("enable", help="Enable automatic pull-based fleet checkin")
     sub.add_parser("disable", help="Disable automatic pull-based fleet checkin")
     sub.add_parser("watch-wake", help="Stay resident and trigger checkin on sleep wake / network reconnect")
+    p_rb = sub.add_parser("desk-rollback", help="Roll back ~/.local/share/awdesk/current to previous snapshot")
+    p_rb.add_argument("--dry-run", action="store_true", help="Inspect rollback without modifying disk")
+    p_rb.add_argument("--no-restart", action="store_true", help="Do not restart awdesk after rollback")
 
     args = ap.parse_args(argv)
     cmd = args.cmd or "run"
+
+    if cmd == "desk-rollback":
+        res = rollback_desk_asset(
+            Path.home(),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            restart=not bool(getattr(args, "no_restart", False)),
+        )
+        print(json.dumps(res, indent=2, sort_keys=True))
+        return 0 if res.get("ok") else 1
 
     if cmd == "status":
         out = {

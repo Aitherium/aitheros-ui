@@ -262,14 +262,15 @@ app.whenReady().then(async () => {
   expect("resume everywhere: hidden again", await until(async () => !wc.isLoading() && (await shown("#box")) === "none", 6000), await shown("#box"));
 
   // Tracking: a page address loses its click identifiers before the request leaves,
-  // the other parameter and the fragment stay, and requests carry Sec-GPC and DNT.
+  // the other parameter and the fragment stay, and Sec-GPC / DNT stay off by default
+  // so Electron does not alphabetically re-sort HTTP/2 headers via onBeforeSendHeaders.
   seen.length = 0;
   await wc.loadURL(`${base}/find?utm_source=newsletter&id=7&fbclid=AbC123#top`).catch(() => {});
   await until(() => !wc.isLoading() && wc.getURL().includes("/find?"));
   expect("tracking parameters are stripped from the address", wc.getURL() === `${base}/find?id=7#top`, wc.getURL());
   const finds = seen.filter((r) => r.url.startsWith("/find"));
   expect("the server never sees them", finds.length >= 1 && finds.every((r) => r.url === "/find?id=7"), finds);
-  expect("requests carry Sec-GPC: 1 and DNT: 1", finds.length >= 1 && finds.every((r) => r.gpc === "1" && r.dnt === "1"), finds);
+  expect("requests omit Sec-GPC and DNT by default (native header order preserved)", finds.length >= 1 && finds.every((r) => r.gpc === undefined && r.dnt === undefined), finds);
 
   // Translate: a German page is offered (its lang attribute lies; the text decides),
   // and Translate rewrites the text in place and names the model that did it.

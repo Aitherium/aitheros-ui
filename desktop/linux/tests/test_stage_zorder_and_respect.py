@@ -197,3 +197,227 @@ def test_hotbar_and_window_strip_respect_stage_manager_and_raise_top():
     assert "if stage_on and not is_stage_exempt and stage_bin.exists():" in ws_src, (
         "awnix-window-strip must respect Stage Manager when switching between visible overlapping windows too"
     )
+
+
+def test_artcraft_extension_manifest_classification_and_stage_reframe(tmp_path: Path):
+    import json
+    import sys
+
+    if str(LINUX_DIR) not in sys.path:
+        sys.path.insert(0, str(LINUX_DIR))
+    import awnix_extensions as ext_reg
+    import awnix_wm
+
+    mf_path = LINUX_DIR / "extensions" / "artcraft.extension.json"
+    assert mf_path.is_file(), "artcraft.extension.json must be bundled for first-class Hyprland + Stage Manager support"
+    raw = mf_path.read_bytes()
+    assert b"\r\n" not in raw
+    ok, errs, norm = ext_reg.validate_manifest(json.loads(raw.decode("utf-8")))
+    assert ok and norm is not None, f"Invalid artcraft manifest: {errs}"
+    assert norm["role"] == "app" and norm["app_id"] == "artcraft"
+    assert norm["window"]["floating"] is True and norm["window"]["center"] is True
+    assert norm["window"]["width"] == 1400 and norm["window"]["height"] == 880
+
+    # Compiled rules must float + center + border ArtCraft on Hyprland
+    conf_path = ext_reg.compile_hypr_rules(home=tmp_path, reload=False, include_bundled=True)
+    conf_txt = conf_path.read_text(encoding="utf-8")
+    assert "# Extension: artcraft (ArtCraft Studio)" in conf_txt
+    assert "windowrulev2 = float, class:^(artcraft|ai\\.artcraft\\.app)$" in conf_txt
+    assert "windowrulev2 = size 1400 880, class:^(artcraft|ai\\.artcraft\\.app)$" in conf_txt
+
+    # WM classification treats ArtCraft as a first-class stageable, manageable app
+    info = awnix_wm.classify_window(
+        {"class": "artcraft", "initialClass": "artcraft", "title": "ArtCraft", "mapped": True, "floating": True},
+        home=tmp_path,
+    )
+    assert info["role"] == "app" and info["manageable"] is True and info["stageable"] is True
+
+    # Stage Manager recognizes ArtCraft label/glyph and detects post-map oversized drift
+    st = _load("awnix_stage_artcraft_mod", "awnix-stage")
+    assert st.glyph_for_class("artcraft") == "✦"
+    assert st.clean_app_label("artcraft", "ArtCraft")[0] == "ArtCraft"
+    wa_strip = (234, 40, 1678, 1092)
+    # Cleanly framed inside Stage Frame -> no reframe needed
+    assert st.needs_post_stage_reframe(
+        {"mapped": True, "floating": True, "fullscreen": 0, "fullscreenClient": 0, "at": [240, 42], "size": [1666, 1086]},
+        wa_strip,
+        has_strip_items=True,
+    ) is False
+    # Self-resized oversized 2400x1253 at (0,0) covering Stage Strip -> MUST reframe
+    assert st.needs_post_stage_reframe(
+        {"mapped": True, "floating": True, "fullscreen": 0, "fullscreenClient": 0, "at": [0, 0], "size": [2400, 1253]},
+        wa_strip,
+        has_strip_items=True,
+    ) is True
+    # Reverted to tiled -> MUST reframe
+    assert st.needs_post_stage_reframe(
+        {"mapped": True, "floating": False, "fullscreen": 0, "fullscreenClient": 0, "at": [13, 45], "size": [1894, 1142]},
+        wa_strip,
+        has_strip_items=True,
+    ) is True
+
+
+def test_gestures_fallback_auto_raise_when_stage_daemon_stopped_and_yields_when_live(monkeypatch, tmp_path: Path):
+    gs = _load("awnix_gestures_fallback_z_mod", "awnix-gestures")
+    dispatched: List[str] = []
+    stage_sock = tmp_path / "awnix-stage.sock"
+    stamp_file = tmp_path / "awnix-layout-self.ts"
+    monkeypatch.setattr(gs, "STAGE_SOCK", stage_sock)
+    monkeypatch.setattr(gs, "LAYOUT_SELF_STAMP", stamp_file)
+
+    clients = [
+        {
+            "address": "0xdesk",
+            "class": "Desk",
+            "title": "Workspace — AitherBrowser",
+            "initialTitle": "AitherBrowser",
+            "mapped": True,
+            "floating": True,
+            "workspace": {"id": 1, "name": "1"},
+            "at": [166, 40],
+            "size": [1599, 968],
+        },
+        {
+            "address": "0xart",
+            "class": "artcraft",
+            "title": "ArtCraft",
+            "initialTitle": "ArtCraft",
+            "mapped": True,
+            "floating": False,
+            "workspace": {"id": 1, "name": "1"},
+            "at": [13, 45],
+            "size": [1894, 1142],
+        },
+        {
+            "address": "0xpicker",
+            "class": "xdg-desktop-portal-gtk",
+            "title": "Open File",
+            "mapped": True,
+            "floating": True,
+            "workspace": {"id": 1, "name": "1"},
+            "at": [400, 200],
+            "size": [920, 600],
+        },
+    ]
+
+    monkeypatch.setattr(gs, "_hypr_json", lambda cmd: {"id": 1} if cmd == ["activeworkspace"] else (clients if cmd == ["clients"] else []))
+    monkeypatch.setattr(gs, "_hypr_batch", lambda cmds: dispatched.extend(cmds))
+
+    # 1. When awnix-stage.sock exists, gestures fallback yields 100% to awnix-stage
+    stage_sock.write_text("", encoding="utf-8")
+    res_skip = gs.fallback_auto_raise_window("0xart", sleep_fn=lambda _s: None)
+    assert res_skip["skipped"] == "stage_daemon_active"
+    assert dispatched == []
+
+    # 2. When awnix-stage.sock is absent (Hearth Command Mode), clicking tiled ArtCraft behind floating Desk
+    #    floats ArtCraft in place at exact rect and raises it above Desk while keeping Open File portal on top!
+    stage_sock.unlink()
+    res_tiled = gs.fallback_auto_raise_window("0xart", sleep_fn=lambda _s: None)
+    assert res_tiled["ok"] is True and res_tiled["action"] == "float_and_raise_tiled"
+    assert "dispatch setfloating address:0xart" in dispatched
+    assert "dispatch resizewindowpixel exact 1894 1142,address:0xart" in dispatched
+    assert "dispatch movewindowpixel exact 13 45,address:0xart" in dispatched
+    art_top = dispatched.index("dispatch alterzorder top,address:0xart")
+    picker_top = dispatched.index("dispatch alterzorder top,address:0xpicker")
+    assert picker_top > art_top, f"Open portal dialog must remain above raised app: {dispatched}"
+
+    # 3. Clicking floating Desk raises Desk to top while keeping portal on top
+    dispatched.clear()
+    res_float = gs.fallback_auto_raise_window("0xdesk", sleep_fn=lambda _s: None)
+    assert res_float["ok"] is True and res_float["action"] == "raise_float"
+    assert dispatched == [
+        "dispatch alterzorder top,address:0xdesk",
+        "dispatch alterzorder top,address:0xpicker",
+    ]
+
+
+def test_win_zorder_auto_raise_preserves_open_portal(monkeypatch):
+    wz = _load("awnix_win_zorder_portal_mod", "awnix-win-zorder")
+    dispatched: List[str] = []
+    clients = [
+        {
+            "address": "0xart",
+            "class": "artcraft",
+            "title": "ArtCraft",
+            "mapped": True,
+            "floating": True,
+            "workspace": {"id": 1, "name": "1"},
+            "at": [260, 160],
+            "size": [1400, 880],
+        },
+        {
+            "address": "0xpicker",
+            "class": "xdg-desktop-portal-gtk",
+            "title": "Open Files",
+            "mapped": True,
+            "floating": True,
+            "workspace": {"id": 1, "name": "1"},
+            "at": [400, 200],
+            "size": [920, 600],
+        },
+    ]
+    monkeypatch.setattr(wz, "hypr_json", lambda cmd: {"id": 1} if cmd == ["activeworkspace"] else (clients if cmd == ["clients"] else []))
+    monkeypatch.setattr(wz, "hypr_batch", lambda cmds: dispatched.extend(cmds))
+    wz.auto_raise("0xart")
+    assert dispatched == [
+        "dispatch alterzorder top,address:0xart",
+        "dispatch alterzorder top,address:0xpicker",
+    ]
+
+
+def test_artcraft_first_class_os_integration(tmp_path: Path):
+    import json
+
+    launcher = LINUX_DIR / "awnix-artcraft"
+    desktop_file = LINUX_DIR / "artcraft.desktop"
+    assert launcher.is_file(), "awnix-artcraft launcher must exist"
+    assert desktop_file.is_file(), "artcraft.desktop must exist"
+    assert b"\r\n" not in launcher.read_bytes(), "awnix-artcraft must use LF"
+    assert b"\r\n" not in desktop_file.read_bytes(), "artcraft.desktop must use LF"
+
+    desk_txt = desktop_file.read_text(encoding="utf-8")
+    assert "Exec=awnix-artcraft" in desk_txt
+    assert "StartupWMClass=artcraft" in desk_txt
+
+    ac = _load("awnix_artcraft_launcher_mod", "awnix-artcraft")
+    cfg = ac.ensure_env_config(home=tmp_path, port=12345)
+    assert json.loads(cfg.read_text(encoding="utf-8")) == {
+        "version": "1",
+        "storyteller_host": "localhost",
+        "storyteller_port": 12345,
+    }
+
+    # Stale oversized Wayland geometry snapshot must be cleaned before launch
+    state_dir = tmp_path / "Artcraft" / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    (state_dir / "window_size.json").write_text(json.dumps({"width": 4800, "height": 2506}), encoding="utf-8")
+    (state_dir / "window_position.json").write_text(json.dumps({"x": 0, "y": 0}), encoding="utf-8")
+    removed = ac.sanitize_wayland_window_state(home=tmp_path)
+    assert "window_size.json" in removed and "window_position.json" in removed
+    assert not (state_dir / "window_size.json").exists()
+
+    # Palette Quick Controls + Rolodex Create Deck + schema migration from v31 -> v32
+    pal = _load("awnix_palette_artcraft_mod", "awnix-palette")
+    assert pal.ROLODEX_SCHEMA_VERSION >= 32
+    hits = {r["id"]: r for r in pal.headless_search("artcraft")}
+    assert "ctrl-artcraft" in hits and "awnix-artcraft" in hits["ctrl-artcraft"]["cmd"]
+    by_id = {it["id"]: it for it in pal.DEFAULT_AWNIX_ROLODEX}
+    assert "artcraft" in by_id and by_id["artcraft"]["deck"] == "Create"
+    migrated = {it["id"]: it for it in pal.migrate_rolodex_list([], version=31, customer_tenant=False)}
+    assert "artcraft" in migrated
+
+    # Radial menu Media slice includes ArtCraft
+    rad_src = (LINUX_DIR / "awnix-radial").read_text(encoding="utf-8")
+    assert '"id": "media-artcraft"' in rad_src and "awnix-artcraft" in rad_src
+
+    # Hearth Desktop native app launch map includes ArtCraft
+    hd_src = (LINUX_DIR / "awnix-hearth-desktop").read_text(encoding="utf-8")
+    assert '"artcraft": [str(lbin / "awnix-artcraft")]' in hd_src
+
+    # Fleet checkin deploys both bin/awnix-artcraft and desktop/artcraft.desktop
+    fc = _load("awnix_fleet_checkin_artcraft_mod", "awnix-fleet-checkin")
+    assert "awnix-artcraft" in fc.BIN_FILES
+    plan = fc._collect_artifact_plan(LINUX_DIR, home=tmp_path)
+    labels = {item[4] for item in plan}
+    assert "bin/awnix-artcraft" in labels
+    assert "desktop/artcraft.desktop" in labels

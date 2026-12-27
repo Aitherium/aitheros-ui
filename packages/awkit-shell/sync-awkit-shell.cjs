@@ -37,8 +37,6 @@ function resolveDeskRoot(override) {
   if (fs.existsSync(path.join(inRepo, "package.json"))) return inRepo;
   const sibling = path.resolve(UI_ROOT, "..", "desk");
   if (fs.existsSync(path.join(sibling, "package.json"))) return sibling;
-  const winDefault = process.platform === "win32" ? "D:\\desk" : "/var/mnt/d/desk";
-  if (fs.existsSync(path.join(winDefault, "package.json"))) return winDefault;
   return inRepo;
 }
 
@@ -48,7 +46,7 @@ function buildSyncPairs(deskRoot = resolveDeskRoot()) {
   const sharedDir = path.join(PKG_ROOT, "shared");
   const deskVendorPkg = path.join(deskRoot, "vendor", "awkit-shell");
 
-  // Core package files -> D:\desk\vendor\awkit-shell\
+  // Core package files -> apps/desk/vendor/awkit-shell/
   for (const rel of ["package.json", "index.cjs"]) {
     pairs.push({
       src: path.join(PKG_ROOT, rel),
@@ -57,11 +55,13 @@ function buildSyncPairs(deskRoot = resolveDeskRoot()) {
     });
   }
 
-  // Shared modules & manifests
-  const sharedFiles = fs.readdirSync(sharedDir).filter((f) => /\.(js|cjs|json)$/i.test(f)).sort();
+  // Shared modules, styles & manifests
+  const sharedFiles = fs.readdirSync(sharedDir).filter((f) => /\.(js|cjs|json|css)$/i.test(f)).sort();
   for (const f of sharedFiles) {
     const src = path.join(sharedDir, f);
     pairs.push({ src, dst: path.join(deskVendorPkg, "shared", f), group: "vendor-shared" });
+    pairs.push({ src, dst: path.join(UI_ROOT, "desktop", "windows", "shared", f), group: "windows-shared" });
+    pairs.push({ src, dst: path.join(deskRoot, "electron", "shared", f), group: "desk-electron-shared" });
   }
 
   // Linux Hyprland / platform drop-ins (synced into vendor/awkit-shell/linux/)
@@ -74,7 +74,7 @@ function buildSyncPairs(deskRoot = resolveDeskRoot()) {
     }
   }
 
-  // Canonical hotbar manifest -> tokens/ and D:\desk\vendor\
+  // Canonical hotbar manifest -> tokens/ and apps/desk/vendor/
   const manifestSrc = path.join(sharedDir, "hotbar-manifest.json");
   pairs.push({
     src: manifestSrc,
@@ -109,13 +109,22 @@ function buildSyncPairs(deskRoot = resolveDeskRoot()) {
   return pairs;
 }
 
+function transformSurfaceForTarget(filename, group, buf) {
+  if ((group === "ui-windows" || group === "desk-electron") && /\.html$/i.test(filename)) {
+    const rewritten = buf.toString("utf8").replace(/(["'])\.\.\/shared\//g, "$1./shared/");
+    return Buffer.from(rewritten, "utf8");
+  }
+  return buf;
+}
+
 function runSync({ check = false, deskRoot = resolveDeskRoot() } = {}) {
   const pairs = buildSyncPairs(deskRoot);
   const drifted = [];
   const synced = [];
 
   for (const p of pairs) {
-    const srcBuf = fs.readFileSync(p.src);
+    const rawSrcBuf = fs.readFileSync(p.src);
+    const srcBuf = transformSurfaceForTarget(path.basename(p.src), p.group, rawSrcBuf);
     let dstBuf = null;
     try {
       dstBuf = fs.readFileSync(p.dst);
@@ -173,5 +182,6 @@ module.exports = {
   UI_ROOT,
   resolveDeskRoot,
   buildSyncPairs,
+  transformSurfaceForTarget,
   runSync,
 };

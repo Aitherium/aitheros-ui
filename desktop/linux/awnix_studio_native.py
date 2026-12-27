@@ -32,9 +32,19 @@ _SANA_ENGINE_PLAN = ""
 _SANA_LAST_USED = 0.0
 _SANA_IDLE_TTL_S = float(os.environ.get("AWNIX_SANA_IDLE_TTL_S", "120"))
 _SANA_REAPER_STARTED = False
+_SANA_MESH_GPU = os.environ.get("AWNIX_5090_HOST", "").strip()
+if not _SANA_MESH_GPU:
+    try:
+        from awnix_mesh_config import get_gpu_host
+        _SANA_MESH_GPU = get_gpu_host()
+    except Exception:
+        _SANA_MESH_GPU = ""
 _SANA_REMOTE_CANDIDATES = tuple(
     u.strip().rstrip("/")
-    for u in (os.environ.get("AWNIX_REMOTE_SANA_URL", "").split(","))
+    for u in (
+        *os.environ.get("AWNIX_REMOTE_SANA_URL", "").split(","),
+        f"http://{_SANA_MESH_GPU}:9446" if _SANA_MESH_GPU else "",
+    )
     if u and u.strip()
 )
 _SANA_PLAN_CANDIDATES = (
@@ -44,8 +54,8 @@ _SANA_PLAN_CANDIDATES = (
 _SANA_LIB_PATH = "/opt/awzeal/out-bonsai/libawzeal_sana.so"
 
 AGENTS_OF_AITHERIUM: List[Dict[str, str]] = [
-    {"id": "aither", "name": "Aither", "role": "Prime Spirit", "voice": "chatterbox:aither", "accent": "#00E5FF", "prompt": "Aither, silver-white tousled layered hair, gunmetal headband, glowing electric-cyan eyes, sleek obsidian tactical cyber-bodysuit with glowing cyan energy trim"},
-    {"id": "neon", "name": "Neon", "role": "Gemini 4 Neon", "voice": "chatterbox:iris", "accent": "#FF2BD6", "prompt": "Neon, sleek midnight-violet hair with glowing neon-magenta prism highlights, luminous violet-pink eyes, iridescent obsidian-and-chrome cyber-couture outfit"},
+    {"id": "aither", "name": "Aither", "role": "Prime Spirit", "voice": "chatterbox:aither", "accent": "#6ea8fe", "prompt": "Aither, silver-white tousled layered hair, gunmetal headband, glowing electric-cyan eyes, sleek obsidian tactical cyber-bodysuit with glowing cyan energy trim"},
+    {"id": "neon", "name": "Neon", "role": "Gemini 4 Neon", "voice": "chatterbox:iris", "accent": "#db61a2", "prompt": "Neon, sleek midnight-violet hair with glowing neon-magenta prism highlights, luminous violet-pink eyes, iridescent obsidian-and-chrome cyber-couture outfit"},
     {"id": "iris", "name": "Iris", "role": "Visual Artisan", "voice": "chatterbox:iris", "accent": "#EC4899", "prompt": "Iris, chromatic cyberpunk visual director woman with holographic prism highlights and dark studio couture jacket"},
     {"id": "lyra", "name": "Lyra", "role": "Research Librarian", "voice": "chatterbox:lyra", "accent": "#F59E0B", "prompt": "Lyra, silver hair, warm amber eyes, tailored cyberpunk obsidian leather jacket with gold geometric trim"},
     {"id": "atlas", "name": "Atlas", "role": "Fleet Orchestrator", "voice": "chatterbox:atlas", "accent": "#38BDF8", "prompt": "Atlas, commanding futuristic fleet strategist in dark obsidian coat with glowing cyan telemetry visor"},
@@ -60,7 +70,7 @@ AGENTS_OF_AITHERIUM: List[Dict[str, str]] = [
     {"id": "hydra", "name": "Hydra", "role": "Code Elemental", "voice": "chatterbox:lyra", "accent": "#06B6D4", "prompt": "Hydra, cyber-aquatic specialist with shimmering cyan-emerald fiber-optic trails"},
     {"id": "chaos", "name": "Chaos", "role": "Red Team Warden", "voice": "chatterbox:demiurge", "accent": "#EF4444", "prompt": "Chaos, cyberpunk red-team warden in jagged obsidian coat with glowing crimson glitch seams"},
     {"id": "love", "name": "Love", "role": "Resonance Spirit", "voice": "chatterbox:iris", "accent": "#F472B6", "prompt": "Love, radiant cyberpunk spirit woman in rose-quartz and obsidian couture with warm pink light halo"},
-    {"id": "genesis", "name": "Genesis", "role": "System Kernel & Root Architect", "voice": "chatterbox:aither", "accent": "#00E5FF", "prompt": "Genesis, luminous sovereign AI architect clad in white-gold and obsidian lattice armor with glowing cyan core"},
+    {"id": "genesis", "name": "Genesis", "role": "System Kernel & Root Architect", "voice": "chatterbox:aither", "accent": "#6ea8fe", "prompt": "Genesis, luminous sovereign AI architect clad in white-gold and obsidian lattice armor with glowing cyan core"},
     {"id": "aeon", "name": "Aeon", "role": "Multi-Agent Visionary & Memory Chorus", "voice": "chatterbox:aither", "accent": "#60A5FA", "prompt": "Aeon, serene cyber-ethereal visionary with starry silver-blue aura and translucent holographic mantle"},
     {"id": "prometheus", "name": "Prometheus", "role": "Infrastructure & Flame Bearer", "voice": "chatterbox:atlas", "accent": "#FB923C", "prompt": "Prometheus, sleek dark-iron cyber engineer with warm amber thermal conduits and glowing forge lantern"},
     {"id": "executive", "name": "Executive", "role": "Strategic Command Officer", "voice": "chatterbox:atlas", "accent": "#CBD5E1", "prompt": "Executive, sharp tailored obsidian cyber-suit strategist with minimalist platinum accents"},
@@ -87,7 +97,7 @@ AGENTS_OF_AITHERIUM: List[Dict[str, str]] = [
     {"id": "sloth", "name": "Sloth", "role": "Adversarial Auditor · Latency Detector", "voice": "chatterbox:lyra", "accent": "#94A3B8", "prompt": "Sloth, cool relaxed cyberpunk lounger in oversized dark tech hoodie with soft lavender glow"},
     {"id": "gluttony", "name": "Gluttony", "role": "Adversarial Auditor · Memory & Quota Watch", "voice": "chatterbox:atlas", "accent": "#F97316", "prompt": "Gluttony, bold cyberpunk data-devourer with glowing amber holographic streams and heavy dark tech jacket"},
     {"id": "plutus", "name": "Plutus", "role": "Treasury & FinOps Intelligence", "voice": "chatterbox:atlas", "accent": "#F59E0B", "prompt": "Plutus, refined cyber-treasury advisor in obsidian pinstripe tech coat with gold light accents"},
-    {"id": "prospero", "name": "Prospero", "role": "Alchemist of Simulation", "voice": "chatterbox:demiurge", "accent": "#8B5CF6", "prompt": "Prospero, cyber-mage technologist with holographic astrolabe and deep violet-obsidian cloak"},
+    {"id": "prospero", "name": "Prospero", "role": "Alchemist of Simulation", "voice": "chatterbox:demiurge", "accent": "#a371f7", "prompt": "Prospero, cyber-mage technologist with holographic astrolabe and deep violet-obsidian cloak"},
     {"id": "mrrobot", "name": "Mr. Robot", "role": "Systems Hacker & Kernel Sleuth", "voice": "chatterbox:demiurge", "accent": "#22C55E", "prompt": "Mr. Robot, sharp underground cyberpunk systems hacker in matte black jacket with green terminal reflections"},
     {"id": "jgames", "name": "JGames", "role": "Game Design & Interactive Arena Spirit", "voice": "chatterbox:saga", "accent": "#38BDF8", "prompt": "JGames, energetic cyberpunk game architect with neon visor and glowing arcade holo-deck"},
     {"id": "polyanalyst", "name": "PolyAnalyst", "role": "Forecasting & Probability Analyst", "voice": "chatterbox:lyra", "accent": "#06B6D4", "prompt": "PolyAnalyst, sharp data strategist woman framed by glowing cyan probability curves"},
@@ -500,43 +510,45 @@ def render_native_studio_html(nav_html: str) -> str:
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>Iris &amp; Eusyra Studio · Agents of Aitherium · AitherOS Native</title>
 <style>
-  :root {{ --bg:#07080B; --card:#0C0E13; --line:rgba(255,255,255,.08); --ink:#EDEFF5; --dim:#8B92A5; --cyan:#00E5FF; --pink:#FF2BD6; --ok:#34D399; --gold:#F59E0B; }}
+  :root {{ --bg:#111214; --card:#16181c; --surface-2:#1f2228; --line:rgba(255,255,255,.08); --line-strong:rgba(255,255,255,.14); --ink:#e6e8ec; --dim:#8b919d; --cyan:#6ea8fe; --pink:#db61a2; --ok:#3fb950; --gold:#d29922; }}
   * {{ box-sizing:border-box; }}
   body {{ margin:0; background:var(--bg); color:var(--ink); font:13px/1.5 Inter,system-ui,-apple-system,sans-serif; min-height:100vh; }}
-  .topbar {{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:10px 16px; border-bottom:1px solid var(--line); background:var(--card); position:sticky; top:0; z-index:10; }}
-  .brand {{ font:600 11px/1 "JetBrains Mono",ui-monospace,monospace; letter-spacing:.14em; text-transform:uppercase; color:var(--cyan); margin-right:8px; }}
-  .nav-pill {{ color:var(--dim); text-decoration:none; padding:5px 10px; border:1px solid transparent; border-radius:6px; font-size:12px; }}
-  .nav-pill:hover {{ color:var(--ink); border-color:var(--line); }}
-  .nav-pill.active {{ color:var(--ink); background:rgba(0,229,255,.1); border-color:rgba(0,229,255,.35); }}
-  .wrap {{ max-width:1280px; margin:0 auto; padding:18px 16px 40px; }}
+  .topbar {{ display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; padding:9px 14px; border-bottom:1px solid var(--line); background:var(--card); position:sticky; top:0; z-index:10; }}
+  .brand {{ font:600 12px/1 Inter,system-ui,sans-serif; letter-spacing:.02em; color:var(--ink); margin-right:8px; }}
+  .nav-pill {{ color:var(--dim); text-decoration:none; padding:5px 9px; border:1px solid transparent; border-radius:6px; font-size:12px; }}
+  .nav-pill:hover {{ color:var(--ink); border-color:var(--line); background:var(--surface-2); }}
+  .nav-pill.active {{ color:#b7d4ff; background:rgba(110,168,254,.14); border-color:rgba(110,168,254,.4); }}
+  .wrap {{ max-width:1280px; margin:0 auto; padding:16px 16px 40px; }}
   .hdr {{ display:flex; justify-content:space-between; align-items:flex-end; gap:12px; flex-wrap:wrap; margin-bottom:14px; }}
-  h1 {{ margin:0; font-size:20px; font-weight:600; }}
+  h1 {{ margin:0; font-size:18px; font-weight:600; }}
   .sub {{ color:var(--dim); font-size:12px; margin-top:4px; }}
-  .tabs {{ display:flex; gap:6px; flex-wrap:wrap; margin-bottom:14px; border-bottom:1px solid var(--line); padding-bottom:10px; }}
-  .tab {{ background:#0B0D12; color:var(--dim); border:1px solid var(--line); border-radius:6px; padding:6px 12px; cursor:pointer; font:600 11.5px/1 "JetBrains Mono",monospace; }}
-  .tab.active {{ color:var(--cyan); border-color:rgba(0,229,255,.55); background:rgba(0,229,255,.1); }}
-  .grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:10px; margin-bottom:14px; }}
-  .split {{ display:grid; grid-template-columns:380px 1fr; gap:14px; }}
+  .tabs {{ display:flex; gap:5px; flex-wrap:wrap; margin-bottom:12px; border-bottom:1px solid var(--line); padding-bottom:9px; }}
+  .tab {{ background:var(--card); color:var(--dim); border:1px solid var(--line); border-radius:7px; padding:6px 11px; cursor:pointer; font:500 11.5px/1 Inter,system-ui,sans-serif; }}
+  .tab.active {{ color:#b7d4ff; border-color:rgba(110,168,254,.45); background:rgba(110,168,254,.14); }}
+  .grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:9px; margin-bottom:12px; }}
+  .split {{ display:grid; grid-template-columns:380px 1fr; gap:12px; }}
   @media (max-width:920px) {{ .split {{ grid-template-columns:1fr; }} }}
-  .card {{ background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px; }}
-  .k {{ font:600 10px/1 "JetBrains Mono",monospace; letter-spacing:.12em; text-transform:uppercase; color:var(--dim); margin-bottom:6px; }}
+  .card {{ background:var(--card); border:1px solid var(--line); border-radius:10px; padding:13px; }}
+  .k {{ font:600 10px/1 "JetBrains Mono",monospace; letter-spacing:.09em; text-transform:uppercase; color:var(--dim); margin-bottom:6px; }}
   .v {{ font-size:16px; font-weight:600; }}
   .ok {{ color:var(--ok); }} .warn {{ color:var(--gold); }}
-  .btn {{ background:#111520; color:var(--ink); border:1px solid var(--line); border-radius:6px; padding:7px 12px; cursor:pointer; font:600 11.5px/1 "JetBrains Mono",monospace; text-decoration:none; display:inline-flex; align-items:center; gap:6px; }}
-  .btn:hover {{ border-color:rgba(0,229,255,.45); }}
-  .btn.primary {{ background:var(--cyan); color:#07080B; border-color:var(--cyan); }}
-  .btn.pink {{ background:var(--pink); color:#07080B; border-color:var(--pink); }}
-  input, select, textarea {{ width:100%; background:#07080B; color:var(--ink); border:1px solid var(--line); border-radius:6px; padding:8px 10px; font:12.5px/1.4 Inter,sans-serif; margin-bottom:8px; }}
+  .btn {{ background:var(--surface-2); color:#d6dae2; border:1px solid var(--line); border-radius:7px; padding:6px 11px; cursor:pointer; font:500 11.5px/1 Inter,system-ui,sans-serif; text-decoration:none; display:inline-flex; align-items:center; gap:6px; }}
+  .btn:hover {{ border-color:var(--line-strong); background:#272b33; color:var(--ink); }}
+  .btn.primary {{ background:rgba(110,168,254,.18); color:#b7d4ff; border-color:rgba(110,168,254,.45); font-weight:600; }}
+  .btn.pink {{ background:rgba(219,97,162,.16); color:#f2b5d4; border-color:rgba(219,97,162,.42); font-weight:600; }}
+  input, select, textarea {{ width:100%; background:var(--bg); color:var(--ink); border:1px solid var(--line-strong); border-radius:7px; padding:7px 10px; font:12.5px/1.4 Inter,sans-serif; margin-bottom:8px; outline:none; }}
+  input:focus, select:focus, textarea:focus {{ border-color:var(--cyan); }}
   .pill-grid {{ display:flex; flex-wrap:wrap; gap:6px; margin-bottom:10px; }}
-  .pill {{ background:#07080B; color:var(--dim); border:1px solid var(--line); border-radius:6px; padding:5px 9px; cursor:pointer; font:600 11px/1 "JetBrains Mono",monospace; }}
-  .pill.active {{ color:var(--ink); border-color:var(--cyan); background:rgba(0,229,255,.14); }}
-  .stage {{ min-height:280px; border:1px solid var(--line); border-radius:8px; background:#050608; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:14px; gap:10px; }}
-  .stage img, .stage video {{ max-width:100%; max-height:480px; border-radius:6px; }}
+  .pill {{ background:var(--bg); color:var(--dim); border:1px solid var(--line); border-radius:7px; padding:5px 9px; cursor:pointer; font:500 11px/1 "JetBrains Mono",monospace; }}
+  .pill.active {{ color:#b7d4ff; border-color:rgba(110,168,254,.45); background:rgba(110,168,254,.14); }}
+  .stage {{ min-height:280px; border:1px solid var(--line); border-radius:9px; background:var(--bg); display:flex; flex-direction:column; align-items:center; justify-content:center; padding:14px; gap:10px; }}
+  .stage img, .stage video {{ max-width:100%; max-height:480px; border-radius:7px; }}
   .status {{ font:11.5px/1.4 "JetBrains Mono",monospace; color:var(--cyan); margin-top:6px; white-space:pre-wrap; }}
+  /*__AWNIX_WIN_CSS__*/
 </style>
 </head>
 <body data-awnix-native-hub="studio" data-studio-marker="awnix-native-iris-eusyra-agents-v1">
-  <div class="topbar"><span class="brand">AITHEROS · NATIVE</span>{nav_html}</div>
+  <div class="topbar" data-awnix-drag="1"><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;"><span class="brand">Iris &amp; Eusyra Studio</span>{nav_html}</div><!--__AWNIX_WIN_HTML__--></div>
   <div class="wrap">
     <div class="hdr">
       <div>

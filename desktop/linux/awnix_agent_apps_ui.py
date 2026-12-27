@@ -15,85 +15,97 @@ from typing import Any, Dict
 def _shared_css(accent: str, accent_alt: str) -> str:
     return f"""
   :root {{
-    --bg-deep: #05070c;
-    --bg-base: #070b14;
-    --bg-surface: #0d1422;
-    --bg-elevated: #131d30;
-    --fg: #f0f8ff;
-    --fg-dim: #b8cde0;
-    --muted: #6e86a0;
-    --accent: {accent};
-    --accent-alt: {accent_alt};
-    --good: #34d399;
-    --warn: #fbbf24;
-    --urgent: #f87171;
-    --border: rgba(255,255,255,.09);
-    --radius: 12px;
+    --bg-deep: #111214;
+    --bg-base: #131518;
+    --bg-surface: #16181c;
+    --bg-elevated: #1f2228;
+    --fg: #e6e8ec;
+    --fg-dim: #b8bec9;
+    --muted: #8b919d;
+    --accent: #6ea8fe;
+    --accent-alt: #79c0ff;
+    --spirit-accent: {accent};
+    --spirit-alt: {accent_alt};
+    --good: #3fb950;
+    --warn: #d29922;
+    --urgent: #f85149;
+    --border: rgba(255,255,255,.08);
+    --border-strong: rgba(255,255,255,.14);
+    --radius: 10px;
   }}
-  * {{ box-sizing: border-box; }}
+  * {{ box-sizing: border-box; scrollbar-width: thin; scrollbar-color: rgba(139,145,157,.28) #111214; }}
   html, body {{ margin:0; padding:0; height:100%; background:var(--bg-deep); color:var(--fg); font:13px/1.5 Inter,system-ui,-apple-system,sans-serif; }}
   .app-shell {{ display:grid; grid-template-rows:auto 1fr; height:100vh; overflow:hidden; }}
-  .topbar {{ display:flex; align-items:center; justify-content:space-between; gap:12px; padding:10px 16px; background:var(--bg-surface); border-bottom:1px solid var(--border); }}
+  .topbar {{ display:flex; align-items:center; justify-content:space-between; gap:12px; padding:9px 14px; background:var(--bg-surface); border-bottom:1px solid var(--border); }}
   .brand-wrap {{ display:flex; align-items:center; gap:10px; min-width:0; }}
-  .badge-icon {{ width:32px; height:32px; border-radius:9px; display:flex; align-items:center; justify-content:center; font-size:17px; background:color-mix(in srgb, var(--accent) 18%, transparent); border:1px solid color-mix(in srgb, var(--accent) 45%, transparent); flex-shrink:0; }}
-  .brand-title {{ font-size:14.5px; font-weight:700; letter-spacing:.01em; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }}
+  .badge-icon {{ width:28px; height:28px; border-radius:7px; display:flex; align-items:center; justify-content:center; font-size:15px; background:var(--bg-elevated); border:1px solid var(--border); position:relative; flex-shrink:0; }}
+  .badge-icon::after {{ content:""; position:absolute; right:-2px; bottom:-2px; width:7px; height:7px; border-radius:50%; background:var(--spirit-accent); border:1.5px solid var(--bg-surface); }}
+  .brand-title {{ font-size:13.5px; font-weight:600; letter-spacing:.005em; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:var(--fg); }}
   .brand-sub {{ font:500 11px/1.2 "JetBrains Mono",ui-monospace,monospace; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }}
-  .top-actions {{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; }}
-  .pill-stat {{ display:inline-flex; align-items:center; gap:6px; padding:4px 9px; border-radius:999px; font:600 10.5px/1 "JetBrains Mono",monospace; background:rgba(255,255,255,.04); border:1px solid var(--border); color:var(--fg-dim); }}
-  .dot {{ width:7px; height:7px; border-radius:50%; background:var(--muted); display:inline-block; }}
-  .dot.ok {{ background:var(--good); box-shadow:0 0 8px var(--good); }}
+  .top-actions {{ display:flex; align-items:center; gap:7px; flex-wrap:wrap; }}
+  .pill-stat {{ display:inline-flex; align-items:center; gap:6px; padding:4px 9px; border-radius:999px; font:500 10.5px/1 "JetBrains Mono",monospace; background:var(--bg-deep); border:1px solid var(--border); color:var(--fg-dim); }}
+  .dot {{ width:6px; height:6px; border-radius:50%; background:var(--muted); display:inline-block; }}
+  .dot.ok {{ background:var(--good); }}
   .dot.warn {{ background:var(--warn); }}
   .dot.err {{ background:var(--urgent); }}
   .workspace {{ display:grid; grid-template-columns:1fr 370px; min-height:0; overflow:hidden; }}
   @media (max-width: 1020px) {{ .workspace {{ grid-template-columns:1fr; grid-template-rows:1fr 340px; }} }}
-  .main-pane {{ overflow-y:auto; padding:16px 18px 28px; min-height:0; }}
-  .chat-pane {{ display:flex; flex-direction:column; border-left:1px solid var(--border); background:var(--bg-base); min-height:0; }}
-  .chat-head {{ padding:11px 14px; border-bottom:1px solid var(--border); display:flex; align-items:center; justify-content:space-between; }}
-  .chat-log {{ flex:1; overflow-y:auto; padding:12px 14px; display:flex; flex-direction:column; gap:10px; }}
-  .msg {{ padding:9px 11px; border-radius:10px; font-size:12.5px; line-height:1.48; white-space:pre-wrap; word-break:break-word; }}
-  .msg.user {{ background:color-mix(in srgb, var(--accent) 16%, var(--bg-surface)); border:1px solid color-mix(in srgb, var(--accent) 36%, transparent); align-self:flex-end; max-width:92%; }}
-  .msg.assistant {{ background:var(--bg-surface); border:1px solid var(--border); align-self:flex-start; max-width:96%; }}
-  .msg-meta {{ font:600 10px/1 "JetBrains Mono",monospace; color:var(--muted); margin-bottom:4px; text-transform:uppercase; letter-spacing:.08em; }}
-  .chat-prompts {{ display:flex; gap:6px; flex-wrap:wrap; padding:8px 12px 0; }}
-  .prompt-chip {{ background:var(--bg-surface); color:var(--fg-dim); border:1px solid var(--border); border-radius:999px; padding:4px 9px; font-size:11px; cursor:pointer; text-align:left; }}
-  .prompt-chip:hover {{ border-color:var(--accent); color:var(--fg); }}
+  .main-pane {{ overflow-y:auto; padding:14px 16px 28px; min-height:0; background:var(--bg-deep); }}
+  .chat-pane {{ display:flex; flex-direction:column; border-left:1px solid var(--border); background:var(--bg-surface); min-height:0; }}
+  .chat-head {{ padding:10px 14px; border-bottom:1px solid var(--border); display:flex; align-items:center; justify-content:space-between; }}
+  .chat-log {{ flex:1; overflow-y:auto; padding:12px 14px; display:flex; flex-direction:column; gap:8px; }}
+  .msg {{ padding:8px 11px; border-radius:8px; font-size:12.5px; line-height:1.48; white-space:pre-wrap; word-break:break-word; }}
+  .msg.user {{ background:rgba(110,168,254,.14); border:1px solid rgba(110,168,254,.34); align-self:flex-end; max-width:92%; }}
+  .msg.assistant {{ background:var(--bg-deep); border:1px solid var(--border); align-self:flex-start; max-width:96%; }}
+  .msg-meta {{ font:600 10px/1 "JetBrains Mono",monospace; color:var(--muted); margin-bottom:4px; text-transform:uppercase; letter-spacing:.06em; }}
+  .chat-prompts {{ display:flex; gap:5px; flex-wrap:wrap; padding:8px 12px 0; }}
+  .prompt-chip {{ background:var(--bg-deep); color:var(--fg-dim); border:1px solid var(--border); border-radius:7px; padding:4px 9px; font-size:11px; cursor:pointer; text-align:left; }}
+  .prompt-chip:hover {{ border-color:var(--border-strong); background:var(--bg-elevated); color:var(--fg); }}
   .chat-form {{ padding:10px 12px 12px; border-top:1px solid var(--border); display:flex; gap:8px; }}
-  .chat-form textarea {{ flex:1; resize:none; height:44px; margin:0; }}
-  .tabs {{ display:flex; gap:6px; flex-wrap:wrap; margin-bottom:14px; border-bottom:1px solid var(--border); padding-bottom:10px; }}
-  .tab {{ background:var(--bg-surface); color:var(--fg-dim); border:1px solid var(--border); border-radius:8px; padding:7px 12px; cursor:pointer; font:600 11.5px/1 "JetBrains Mono",monospace; }}
-  .tab.active {{ color:var(--accent); border-color:color-mix(in srgb, var(--accent) 60%, transparent); background:color-mix(in srgb, var(--accent) 13%, transparent); }}
-  .cards {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(165px,1fr)); gap:10px; margin-bottom:14px; }}
-  .card {{ background:var(--bg-surface); border:1px solid var(--border); border-radius:var(--radius); padding:13px; }}
-  .k {{ font:600 10px/1 "JetBrains Mono",monospace; letter-spacing:.12em; text-transform:uppercase; color:var(--muted); margin-bottom:6px; }}
-  .v {{ font-size:17px; font-weight:700; }}
+  .chat-form textarea {{ flex:1; resize:none; height:42px; margin:0; }}
+  .tabs {{ display:flex; gap:5px; flex-wrap:wrap; margin-bottom:12px; border-bottom:1px solid var(--border); padding-bottom:9px; }}
+  .tab {{ background:var(--bg-surface); color:var(--muted); border:1px solid var(--border); border-radius:7px; padding:6px 11px; cursor:pointer; font:500 11.5px/1 Inter,system-ui,sans-serif; }}
+  .tab:hover {{ color:var(--fg); border-color:var(--border-strong); }}
+  .tab.active {{ color:#b7d4ff; border-color:rgba(110,168,254,.45); background:rgba(110,168,254,.14); }}
+  .cards {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:8px; margin-bottom:12px; }}
+  .card {{ background:var(--bg-surface); border:1px solid var(--border); border-radius:var(--radius); padding:12px 13px; }}
+  .k {{ font:600 10px/1 "JetBrains Mono",monospace; letter-spacing:.09em; text-transform:uppercase; color:var(--muted); margin-bottom:6px; }}
+  .v {{ font-size:16px; font-weight:600; color:var(--fg); }}
   .ok {{ color:var(--good); }} .warn {{ color:var(--warn); }} .err {{ color:var(--urgent); }}
-  .grid-2 {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:12px; }}
-  .split-2 {{ display:grid; grid-template-columns:340px 1fr; gap:12px; }}
+  .grid-2 {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:10px; }}
+  .split-2 {{ display:grid; grid-template-columns:340px 1fr; gap:10px; }}
   @media (max-width: 820px) {{ .split-2 {{ grid-template-columns:1fr; }} }}
-  .btn {{ background:var(--bg-elevated); color:var(--fg); border:1px solid var(--border); border-radius:8px; padding:7px 12px; cursor:pointer; font:600 11.5px/1 "JetBrains Mono",monospace; text-decoration:none; display:inline-flex; align-items:center; gap:6px; }}
-  .btn:hover {{ border-color:var(--accent); }}
-  .btn.primary {{ background:var(--accent); color:#05070c; border-color:var(--accent); }}
-  .btn.alt {{ background:color-mix(in srgb, var(--accent-alt) 22%, var(--bg-surface)); border-color:color-mix(in srgb, var(--accent-alt) 55%, transparent); color:var(--fg); }}
-  input, select, textarea {{ width:100%; background:var(--bg-deep); color:var(--fg); border:1px solid var(--border); border-radius:8px; padding:8px 10px; font:12.5px/1.45 Inter,sans-serif; margin-bottom:8px; }}
+  .btn {{ background:var(--bg-elevated); color:#d6dae2; border:1px solid var(--border); border-radius:7px; padding:6px 11px; cursor:pointer; font:500 11.5px/1 Inter,system-ui,sans-serif; text-decoration:none; display:inline-flex; align-items:center; gap:6px; }}
+  .btn:hover {{ border-color:var(--border-strong); background:#272b33; color:var(--fg); }}
+  .btn.primary {{ background:rgba(110,168,254,.18); color:#b7d4ff; border-color:rgba(110,168,254,.45); font-weight:600; }}
+  .btn.primary:hover {{ background:rgba(110,168,254,.28); color:#ffffff; }}
+  .btn.alt {{ background:var(--bg-elevated); border-color:var(--border-strong); color:var(--fg); }}
+  input, select, textarea {{ width:100%; background:var(--bg-deep); color:var(--fg); border:1px solid var(--border-strong); border-radius:7px; padding:7px 10px; font:12.5px/1.45 Inter,sans-serif; margin-bottom:8px; outline:none; }}
+  input:focus, select:focus, textarea:focus {{ border-color:var(--accent); }}
   pre, code {{ font-family:"JetBrains Mono",ui-monospace,monospace; }}
   pre.box {{ background:var(--bg-deep); border:1px solid var(--border); border-radius:8px; padding:10px; overflow:auto; max-height:320px; font-size:11.5px; color:var(--fg-dim); margin:0; white-space:pre-wrap; }}
-  .list {{ display:flex; flex-direction:column; gap:8px; }}
-  .row-item {{ background:var(--bg-deep); border:1px solid var(--border); border-radius:9px; padding:9px 11px; display:flex; justify-content:space-between; align-items:center; gap:10px; }}
+  .list {{ display:flex; flex-direction:column; gap:7px; }}
+  .row-item {{ background:var(--bg-deep); border:1px solid var(--border); border-radius:8px; padding:8px 11px; display:flex; justify-content:space-between; align-items:center; gap:10px; }}
   .row-item.clickable {{ cursor:pointer; }}
-  .row-item.clickable:hover {{ border-color:var(--accent); }}
+  .row-item.clickable:hover {{ border-color:var(--border-strong); background:var(--bg-elevated); }}
   .status-line {{ font:11.5px/1.4 "JetBrains Mono",monospace; color:var(--accent); margin-top:6px; white-space:pre-wrap; }}
-  .stage-box {{ min-height:260px; border:1px solid var(--border); border-radius:10px; background:#04060a; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:12px; gap:10px; }}
-  .stage-box img {{ max-width:100%; max-height:420px; border-radius:8px; }}
-  .embed-frame {{ width:100%; height:640px; border:1px solid var(--border); border-radius:10px; background:#04060a; }}
-  .gallery-grid {{ display:grid; grid-template-columns:repeat(auto-fill,minmax(140px,1fr)); gap:10px; }}
-  .gal-card {{ background:var(--bg-deep); border:1px solid var(--border); border-radius:9px; overflow:hidden; display:flex; flex-direction:column; }}
+  .stage-box {{ min-height:260px; border:1px solid var(--border); border-radius:9px; background:var(--bg-deep); display:flex; flex-direction:column; align-items:center; justify-content:center; padding:12px; gap:10px; }}
+  .stage-box img {{ max-width:100%; max-height:420px; border-radius:7px; }}
+  .embed-frame {{ width:100%; height:640px; border:1px solid var(--border); border-radius:9px; background:var(--bg-deep); }}
+  .gallery-grid {{ display:grid; grid-template-columns:repeat(auto-fill,minmax(140px,1fr)); gap:9px; }}
+  .gal-card {{ background:var(--bg-deep); border:1px solid var(--border); border-radius:8px; overflow:hidden; display:flex; flex-direction:column; }}
   .gal-card img {{ width:100%; height:112px; object-fit:cover; display:block; }}
   .gal-meta {{ padding:6px 8px; font-size:11px; display:flex; flex-direction:column; gap:4px; }}
-  .md-preview {{ background:var(--bg-deep); border:1px solid var(--border); border-radius:9px; padding:14px 16px; min-height:360px; overflow-y:auto; line-height:1.6; }}
-  .md-preview h1, .md-preview h2, .md-preview h3 {{ color:var(--accent); margin-top:12px; }}
+  .md-preview {{ background:var(--bg-deep); border:1px solid var(--border); border-radius:8px; padding:14px 16px; min-height:360px; overflow-y:auto; line-height:1.6; }}
+  .md-preview h1, .md-preview h2, .md-preview h3 {{ color:var(--fg); margin-top:12px; }}
   .pill-row {{ display:flex; flex-wrap:wrap; gap:6px; margin-bottom:10px; }}
-  .pill-btn {{ background:var(--bg-deep); color:var(--fg-dim); border:1px solid var(--border); border-radius:7px; padding:5px 9px; cursor:pointer; font:600 11px/1 "JetBrains Mono",monospace; }}
-  .pill-btn.active {{ color:var(--fg); border-color:var(--accent); background:color-mix(in srgb, var(--accent) 18%, transparent); }}
+  .pill-btn {{ background:var(--bg-deep); color:var(--fg-dim); border:1px solid var(--border); border-radius:7px; padding:5px 9px; cursor:pointer; font:500 11px/1 "JetBrains Mono",monospace; }}
+  .pill-btn.active {{ color:#b7d4ff; border-color:rgba(110,168,254,.45); background:rgba(110,168,254,.14); }}
+  .app-toast {{ position:fixed; bottom:16px; right:16px; background:var(--bg-elevated); border:1px solid var(--border-strong); color:var(--fg); padding:8px 13px; border-radius:8px; font-size:12px; display:none; z-index:99; }}
+  .win-controls {{ display:inline-flex; align-items:center; gap:2px; margin-left:4px; padding-left:6px; border-left:1px solid var(--border); }}
+  .win-btn {{ width:26px; height:24px; border-radius:6px; border:1px solid transparent; background:transparent; color:var(--muted); font-size:12px; cursor:pointer; display:inline-flex; align-items:center; justify-content:center; }}
+  .win-btn:hover {{ background:var(--bg-elevated); color:var(--fg); border-color:var(--border); }}
+  .win-btn.win-close:hover {{ background:rgba(248,81,73,.16); color:#ffa198; border-color:rgba(248,81,73,.4); }}
 """
 
 
@@ -530,8 +542,8 @@ def render_flagship_app_html(app_id: str, spec: Dict[str, Any]) -> str:
     name = _html.escape(str(spec.get("name") or app_id))
     cloud_url = _html.escape(str(spec.get("cloud_url") or "https://app.aitherium.com/"))
     cloud_label = _html.escape(str(spec.get("cloud_label") or "Open Cloud"))
-    accent = str(spec.get("accent") or "#00E5FF")
-    accent_alt = str(spec.get("accent_alt") or "#8B5CF6")
+    accent = str(spec.get("accent") or "#6ea8fe")
+    accent_alt = str(spec.get("accent_alt") or "#79c0ff")
     prompts_json = json.dumps(spec.get("quick_prompts") or [])
     spec_json = json.dumps(spec)
     body_markup = _app_body_markup(app_id)
@@ -546,9 +558,9 @@ def render_flagship_app_html(app_id: str, spec: Dict[str, Any]) -> str:
 <script src="/api/aither/os-sdk.js"></script>
 <style>{css}</style>
 </head>
-<body data-aither-app="{_html.escape(app_id)}" data-aither-marker="aitheros-flagship-app-v1">
+<body data-aither-app="{_html.escape(app_id)}" data-aither-marker="aitheros-flagship-app-v2-calm">
 <div class="app-shell">
-  <header class="topbar">
+  <header class="topbar" data-awnix-drag="1">
     <div class="brand-wrap">
       <div class="badge-icon">{icon}</div>
       <div style="min-width:0;">
@@ -561,6 +573,11 @@ def render_flagship_app_html(app_id: str, spec: Dict[str, Any]) -> str:
       <span class="pill-stat" id="pill-awsh"><span class="dot" id="dot-awsh"></span><span id="txt-awsh">awsh :8362</span></span>
       <button class="btn" onclick="refreshState()">Refresh</button>
       <a class="btn alt" href="{cloud_url}" target="_blank" rel="noreferrer">{cloud_label} ↗</a>
+      <div class="win-controls" aria-label="Window controls">
+        <button class="win-btn" type="button" title="Minimize" onclick="winCtl('minimize')">─</button>
+        <button class="win-btn" type="button" title="Maximize" onclick="winCtl('fullscreen')">□</button>
+        <button class="win-btn win-close" type="button" title="Close" onclick="winCtl('close')">✕</button>
+      </div>
     </div>
   </header>
 
@@ -583,8 +600,21 @@ def render_flagship_app_html(app_id: str, spec: Dict[str, Any]) -> str:
     </aside>
   </div>
 </div>
+<div id="app-toast" class="app-toast" role="status"></div>
 
 <script>
+function showAppToast(msg) {{
+  const t = document.getElementById('app-toast');
+  if (!t) return;
+  t.textContent = msg;
+  t.style.display = 'block';
+  clearTimeout(showAppToast._t);
+  showAppToast._t = setTimeout(() => {{ t.style.display = 'none'; }}, 2800);
+}}
+function winCtl(act) {{
+  fetch('/api/win/' + act, {{ method: 'POST', headers: {{ 'Content-Type': 'application/json' }}, body: '{{}}' }}).catch(() => {{}});
+  if (act === 'close') {{ try {{ window.close(); }} catch (_) {{}} }}
+}}
 const APP_SPEC = {spec_json};
 const APP_ID = APP_SPEC.id;
 const QUICK_PROMPTS = {prompts_json};
@@ -621,7 +651,7 @@ async function pinToCanvas(path, title) {{
     if (window.AitherOS.notify) window.AitherOS.notify(APP_SPEC.name, r.ok ? 'Pinned to Desktop Canvas' : (r.error || 'Pin failed'));
     return;
   }}
-  alert('Pin to Desktop Canvas requires awnix-host OS bridge.');
+  showAppToast('Pin to Desktop Canvas requires awnix-host OS bridge.');
 }}
 
 function renderKpis(rows) {{

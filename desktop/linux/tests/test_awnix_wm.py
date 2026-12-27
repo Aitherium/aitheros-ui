@@ -82,6 +82,8 @@ def test_classify_window_default_universal_unknown_app(tmp_path: Path):
     for client in (
         {"address": "0x1", "class": "brand-new-unknown-2027", "title": "Untitled Project"},
         {"address": "0x2", "class": "chrome-127.0.0.1__ext_my-custom-tool-Default", "title": "My Tool"},
+        {"address": "0x2b", "class": "chrome-app.aitherium.com__api_auth_local-handoff-Default", "title": "FAIRIES — Frontier Artificial Intelligence Research in Ethical Sciences"},
+        {"address": "0x2c", "class": "chrome-app.aitherium.com__api_auth_local-handoff-Default", "title": "UprizeOS — Spatial AI Operating System"},
         {"address": "0x3", "class": "foot", "title": "Terminal"},
         {"address": "0x4", "class": "Desk", "title": "AitherShell — Terminal", "size": [1100, 720]},
     ):
@@ -103,6 +105,8 @@ def test_classify_window_protected_chrome_panel_modal_pinned_and_stage_exempt(tm
         {"class": "chrome-127.0.0.1__copilot_sidepanel.html-Default", "title": "Copilot"},
         {"class": "awnix-stage", "title": "Stage Strip"},
         {"class": "chrome-127.0.0.1__custom-Default", "title": "Aither Taskbar"},
+        {"class": "chrome-app.aitherium.com__api_auth_local-handoff-Default", "title": "Aither taskbar"},
+        {"class": "chrome-app.aitherium.com__api_auth_local-handoff-Default", "title": "Aither taskbar · open"},
     ):
         info = wm.classify_window(panel_client, home=tmp_path)
         assert info["role"] == "panel"
@@ -167,6 +171,16 @@ def test_classify_window_protected_chrome_panel_modal_pinned_and_stage_exempt(tm
     # Stage-exempt streaming app (manageable/minimizable/closable, just not stageable)
     stream_info = wm.classify_window({"class": "com.moonlight_stream.Moonlight", "title": "awbeam"}, home=tmp_path)
     assert stream_info == {
+        "role": "app",
+        "manageable": True,
+        "stageable": False,
+        "minimizable": True,
+        "closable": True,
+        "extension_id": "awbeam",
+    }
+    # And without bundled extensions loaded, STAGE_EXEMPT_APP_CLASSES fallback still preserves stageable=False
+    stream_fallback = wm.classify_window({"class": "com.moonlight_stream.Moonlight", "title": "awbeam"}, ext_roles={})
+    assert stream_fallback == {
         "role": "app",
         "manageable": True,
         "stageable": False,

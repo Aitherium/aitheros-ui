@@ -23,6 +23,7 @@ function resolveServerScript() {
   const candidates = [
     path.resolve(__dirname, "..", "linux", "awnix-aitherone-server"),
     envUiDir ? path.join(envUiDir, "desktop", "linux", "awnix-aitherone-server") : "",
+    process.env.AITHER_UI_ROOT ? path.join(process.env.AITHER_UI_ROOT, "desktop", "linux", "awnix-aitherone-server") : "",
   ].filter(Boolean);
   for (const p of candidates) {
     try {

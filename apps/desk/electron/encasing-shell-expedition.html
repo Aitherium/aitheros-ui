@@ -2,28 +2,30 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'unsafe-inline';" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline';" />
 <title>AitherOS Expeditions</title>
 <link rel="stylesheet" href="./darkglass-theme.css" />
+<link rel="stylesheet" href="./shared/win-controls.css" />
+<script src="./shared/win-controls.js"></script>
 <style>
   :root {
-    --bg: #06080E;
-    --panel: #0A0E18;
-    --card: #0F1524;
-    --card-h: #151E33;
-    --line: rgba(148,163,184,0.16);
-    --line-hi: rgba(0,229,255,0.45);
-    --text: #E8F0F8;
-    --muted: #8B9BB4;
-    --cyan: #00E5FF;
-    --violet: #8B5CF6;
-    --green: #34D399;
-    --amber: #F59E0B;
-    --red: #FB7185;
+    --bg: var(--bg-deep, #111214);
+    --panel: var(--bg-base, #111214);
+    --card: var(--bg-surface, #16181c);
+    --card-h: var(--bg-elevated, #1f2228);
+    --line: rgba(255, 255, 255, 0.08);
+    --line-hi: rgba(110, 168, 254, 0.45);
+    --text: var(--text-primary, #e6e8ec);
+    --muted: var(--text-secondary, #9096a2);
+    --cyan: var(--accent-primary, #6ea8fe);
+    --violet: var(--accent-secondary, #9096a2);
+    --green: var(--accent-success, #5cb874);
+    --amber: var(--accent-warn, #e5a83c);
+    --red: var(--accent-danger, #e06c75);
   }
-  * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: rgba(148,163,184,0.28) #06080E; }
+  * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: rgba(148,163,184,0.28) #111214; }
   ::-webkit-scrollbar { width: 7px; height: 7px; }
-  ::-webkit-scrollbar-track { background: #06080E; }
+  ::-webkit-scrollbar-track { background: #111214; }
   ::-webkit-scrollbar-thumb { background: rgba(148,163,184,0.28); border-radius: 4px; }
   html, body {
     margin: 0; width: 100%; height: 100%; overflow: hidden;
@@ -37,12 +39,12 @@
   }
   .topbar {
     grid-column: 1 / -1; display: flex; align-items: center; gap: 10px; padding: 0 14px;
-    background: linear-gradient(180deg, #0D1322 0%, #090D17 100%);
+    background: linear-gradient(180deg, #16181c 0%, #111214 100%);
     border-bottom: 1px solid var(--line); -webkit-app-region: drag; user-select: none;
   }
   .topbar button, .topbar input { -webkit-app-region: no-drag; }
   .brand { display: flex; align-items: center; gap: 9px; }
-  .dot-glow { width: 9px; height: 9px; border-radius: 50%; background: var(--cyan); box-shadow: 0 0 10px rgba(0,229,255,0.75); }
+  .dot-glow { width: 9px; height: 9px; border-radius: 50%; background: var(--cyan); box-shadow: 0 0 10px rgba(110,168,254,0.75); }
   .brand-title { font-weight: 700; font-size: 13px; letter-spacing: 0.03em; color: #F8FAFC; }
   .brand-sub { font-size: 10px; color: var(--cyan); letter-spacing: 0.14em; text-transform: uppercase; }
   .sp { flex: 1; }
@@ -51,8 +53,8 @@
     border-radius: 7px; padding: 5px 11px; font-size: 12px; font-weight: 600; cursor: pointer;
     display: inline-flex; align-items: center; gap: 6px; transition: all .12s ease; white-space: nowrap;
   }
-  .btn:hover { background: rgba(0,229,255,0.12); border-color: var(--line-hi); color: #FFF; }
-  .btn.pri { background: rgba(0,229,255,0.14); border-color: rgba(0,229,255,0.48); color: var(--cyan); }
+  .btn:hover { background: rgba(110,168,254,0.12); border-color: var(--line-hi); color: #FFF; }
+  .btn.pri { background: rgba(110,168,254,0.14); border-color: rgba(110,168,254,0.48); color: var(--cyan); }
   .btn.ok { background: rgba(52,211,153,0.14); border-color: rgba(52,211,153,0.48); color: var(--green); }
   .btn.warn { background: rgba(245,158,11,0.14); border-color: rgba(245,158,11,0.5); color: var(--amber); }
   .btn.danger { border-color: rgba(251,113,133,0.4); color: var(--red); }
@@ -74,15 +76,15 @@
     flex: 1; background: #0B101D; border: 1px solid var(--line); border-radius: 6px;
     color: var(--muted); font-size: 10.5px; font-weight: 600; padding: 4px 6px; cursor: pointer; text-align: center;
   }
-  .ftab.on { color: var(--cyan); border-color: rgba(0,229,255,0.45); background: rgba(0,229,255,0.12); }
+  .ftab.on { color: var(--cyan); border-color: rgba(110,168,254,0.45); background: rgba(110,168,254,0.12); }
   .exp-list { flex: 1; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
   .exp-item {
     background: var(--card); border: 1px solid var(--line); border-radius: 9px;
     padding: 9px 10px; cursor: pointer; display: flex; flex-direction: column; gap: 4px;
     transition: all .12s ease;
   }
-  .exp-item:hover { background: var(--card-h); border-color: rgba(0,229,255,0.35); }
-  .exp-item.sel { background: rgba(0,229,255,0.11); border-color: var(--cyan); }
+  .exp-item:hover { background: var(--card-h); border-color: rgba(110,168,254,0.35); }
+  .exp-item.sel { background: rgba(110,168,254,0.11); border-color: var(--cyan); }
   .exp-item-t { font-weight: 650; font-size: 12px; color: #F1F5F9; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
   .exp-item-m { display: flex; align-items: center; gap: 6px; font-size: 10.5px; color: var(--muted); }
   .pill {
@@ -91,12 +93,12 @@
   }
   .pill.active { color: var(--green); border-color: rgba(52,211,153,0.4); background: rgba(52,211,153,0.12); }
   .pill.blocked, .pill.review { color: var(--amber); border-color: rgba(245,158,11,0.45); background: rgba(245,158,11,0.14); }
-  .pill.completed { color: var(--cyan); border-color: rgba(0,229,255,0.4); background: rgba(0,229,255,0.12); }
+  .pill.completed { color: var(--cyan); border-color: rgba(110,168,254,0.4); background: rgba(110,168,254,0.12); }
   .pill.failed, .pill.cancelled { color: var(--red); border-color: rgba(251,113,133,0.4); background: rgba(251,113,133,0.12); }
 
   .main {
     display: flex; flex-direction: column; min-width: 0; min-height: 0;
-    background: radial-gradient(circle at 18% 0%, rgba(0,229,255,0.045), transparent 48%), var(--bg);
+    background: radial-gradient(circle at 18% 0%, rgba(110,168,254,0.045), transparent 48%), var(--bg);
   }
   .detail-scroll { flex: 1; overflow-y: auto; padding: 18px 22px; display: flex; flex-direction: column; gap: 16px; }
   .hero {
@@ -122,7 +124,7 @@
     padding: 9px 11px; display: flex; flex-direction: column; gap: 4px;
   }
   .phase.completed { border-color: rgba(52,211,153,0.42); background: rgba(52,211,153,0.06); }
-  .phase.in_progress { border-color: rgba(0,229,255,0.55); background: rgba(0,229,255,0.08); }
+  .phase.in_progress { border-color: rgba(110,168,254,0.55); background: rgba(110,168,254,0.08); }
   .phase-n { font-size: 12px; font-weight: 650; color: #F1F5F9; }
   .phase-s { font-size: 10.5px; color: var(--muted); display: flex; justify-content: space-between; }
 
@@ -386,7 +388,15 @@
     });
   });
   document.getElementById("btnRefresh").addEventListener("click", refreshAll);
-  document.getElementById("btnClose").addEventListener("click", () => api.run?.("expedition.close"));
+  if (typeof window.initAwnixWinControls === "function") {
+    window.initAwnixWinControls({
+      closeBtnSelector: "#btnClose",
+      onClose: () => api.run?.("expedition.close"),
+      bindCtrlW: false,
+    });
+  } else {
+    document.getElementById("btnClose").addEventListener("click", () => api.run?.("expedition.close"));
+  }
   document.getElementById("btnSteer").addEventListener("click", async () => {
     const inp = document.getElementById("steerIn");
     const txt = inp.value.trim();
@@ -409,7 +419,15 @@
   });
   document.getElementById("btnCancel").addEventListener("click", async () => {
     if (!state.selectedId) return;
-    if (!confirm("Cancel this expedition?")) return;
+    const confirmed = typeof window.showConfirmModal === "function"
+      ? await window.showConfirmModal({
+        title: "Cancel Expedition",
+        message: "Cancel this expedition?",
+        confirmLabel: "Cancel Expedition",
+        danger: true,
+      })
+      : false;
+    if (!confirmed) return;
     const r = await api.expeditionAction?.(state.selectedId, "cancel");
     toast(r?.ok ? "Expedition cancelled" : (r?.error || "Cancel failed"));
     await refreshAll();

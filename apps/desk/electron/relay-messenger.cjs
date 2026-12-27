@@ -15,6 +15,7 @@ const http = require("node:http");
 const https = require("node:https");
 const os = require("node:os");
 const path = require("node:path");
+const { internalCaOptionsForHost } = require("./internal-ca.cjs");
 
 const DEFAULT_RELAY_URL = "https://relay.aitherium.com/api/relay/v1";
 const AIM_STATUSES = Object.freeze(["online", "away", "busy"]);
@@ -38,16 +39,23 @@ function resolveAitherHome(override) {
   return path.join(os.homedir(), ".aither");
 }
 
+function normalizeRelayBase(raw) {
+  const clean = String(raw || "").trim().replace(/\/+$/, "");
+  if (!clean) return "";
+  if (/\/api\/relay$/i.test(clean)) return `${clean}/v1`;
+  return clean;
+}
+
 function resolveRelayUrl(opts = {}) {
-  if (opts.relayUrl) return String(opts.relayUrl).trim().replace(/\/+$/, "");
+  if (opts.relayUrl) return normalizeRelayBase(opts.relayUrl);
   for (const key of ["AWRELAY_URL", "AITHER_RELAY_URL"]) {
-    const val = (process.env[key] || "").trim().replace(/\/+$/, "");
+    const val = normalizeRelayBase(process.env[key]);
     if (val) return val;
   }
   const home = resolveAitherHome(opts.aitherHome);
   try {
     const cfg = JSON.parse(fs.readFileSync(path.join(home, "relay.json"), "utf8"));
-    const u = String(cfg?.url || cfg?.relay_url || "").trim().replace(/\/+$/, "");
+    const u = normalizeRelayBase(cfg?.url || cfg?.relay_url);
     if (u) return u;
   } catch {
     // default
@@ -180,12 +188,7 @@ function saveAimPresence(status, awayMessage = "", opts = {}) {
   return payload;
 }
 
-function isLoopbackHost(hostname) {
-  const h = String(hostname || "").toLowerCase();
-  return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
-}
-
-function httpJson(method, fullUrl, { body = null, headers = {}, timeoutMs = 4000 } = {}) {
+function httpJson(method, fullUrl, { body = null, headers = {}, timeoutMs = 4000, httpImpl = http, httpsImpl = https } = {}) {
   return new Promise((resolve) => {
     let parsed;
     try {
@@ -195,7 +198,7 @@ function httpJson(method, fullUrl, { body = null, headers = {}, timeoutMs = 4000
       return;
     }
     const isHttps = parsed.protocol === "https:";
-    const mod = isHttps ? https : http;
+    const mod = isHttps ? httpsImpl : httpImpl;
     const rawBody = body !== null ? Buffer.from(JSON.stringify(body), "utf8") : null;
     const reqHeaders = {
       accept: "application/json",
@@ -214,10 +217,8 @@ function httpJson(method, fullUrl, { body = null, headers = {}, timeoutMs = 4000
       method,
       headers: reqHeaders,
       timeout: timeoutMs,
+      ...(isHttps ? internalCaOptionsForHost(parsed.hostname) : {}),
     };
-    if (isHttps && isLoopbackHost(parsed.hostname)) {
-      reqOpts.rejectUnauthorized = false;
-    }
     const req = mod.request(reqOpts, (res) => {
       const chunks = [];
       res.on("data", (c) => chunks.push(c));
@@ -570,6 +571,7 @@ module.exports = {
   fetchBuddyList,
   fetchChannelMessages,
   fetchDmMessages,
+  httpJson,
   listDmPartners,
   listForumCategories,
   listForumThreads,

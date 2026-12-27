@@ -140,7 +140,7 @@ function FullBodyCamera({
   // The person moved the camera (orbit, pan, wheel zoom): the fit watch leaves it alone until
   // the stage itself changes (the next frame() from the effect below).
   const userCamera = useRef(false);
-  const frame = useCallback((mustFit = false) => {
+  const frame = useCallback(() => {
     userCamera.current = false;
     const { camera, controls } = getThreeState();
     if (
@@ -158,19 +158,14 @@ function FullBodyCamera({
     }
     if (box.isEmpty()) return;
 
-    // 🚩 ZOOM FILLS THE FRAME WITH ONE PERSON; A GROUP MUST FIT. zoom 1.5 moves
-    // the camera a third closer than "everything fits", which is right for the
-    // resident alone and wrong the moment there are two: the union box is wide,
-    // a portrait overlay is width-bound, and the third that gets cropped is a
-    // BODY at the edge. Measured 2026-09-19 over CDP with three bodies in a
-    // 430x680 window: one clipped to a sliver, one entirely outside the frame,
-    // while the layout said all three stood within x = ±1.6.
+    // Fit the full head-to-toe bounding box (zoom=1, margin=1.12) for both solo
+    // and multi-avatar stages so zooming Aither's window never clips her head or feet.
     const framing = calculateFullBodyFraming(
       box,
       camera.fov,
       camera.aspect,
       1.12,
-      framed.length > 1 || mustFit ? 1 : 1.5,
+      1,
     );
     camera.position.copy(framing.position);
     camera.near = Math.max(0.01, framing.distance / 100);
@@ -218,10 +213,10 @@ function FullBodyCamera({
     const vec = fitVecScratch.current;
     for (const x of [box.min.x, box.max.x]) for (const y of [box.min.y, box.max.y]) for (const z of [box.min.z, box.max.z]) {
       const p = vec.set(x, y, z).project(camera);
-      corners.push(framed.length > 1 ? { x: p.x, y: p.y, z: p.z } : { x: p.x, y: 0, z: p.z });
+      corners.push({ x: p.x, y: p.y, z: p.z });
     }
     // A 2% allowance: the frame's own depth padding must not read as a clip and re-frame forever.
-    if (outsideView(corners, -0.02)) frame(true);
+    if (outsideView(corners, -0.02)) frame();
   });
   return null;
 }
@@ -660,14 +655,26 @@ function PlacedAvatar({ slotId, transform, onDrag, onDragMove, onDropped, onScal
             } | undefined;
             if (!event.nativeEvent.shiftKey && bridge?.startWindowDrag && bridge?.moveWindowDrag && bridge?.endWindowDrag) {
               // Pick up & move the whole 3D avatar window anywhere on screen (no invisible box wall).
+              // Capture the pointer immediately on pointerdown so fast drags across Wayland/XWayland
+              // boundaries never lose pointermove/pointerup or hand off to OrbitControls.
+              event.nativeEvent.stopImmediatePropagation?.();
               const startX = event.nativeEvent.clientX;
               const startY = event.nativeEvent.clientY;
+              const pointerId = event.nativeEvent.pointerId;
+              const captureEl = event.nativeEvent.target instanceof Element ? event.nativeEvent.target : null;
+              let captured = false;
+              if (captureEl && typeof captureEl.setPointerCapture === 'function' && typeof pointerId === 'number') {
+                try {
+                  captureEl.setPointerCapture(pointerId);
+                  captured = true;
+                } catch { /* ignore */ }
+              }
               let winDragActive = false;
               let ended = false;
               let stopAbort: () => void = () => {};
               const onWinMove = (move: PointerEvent) => {
                 if (!winDragActive) {
-                  if (Math.hypot(move.clientX - startX, move.clientY - startY) < 4) return;
+                  if (Math.hypot(move.clientX - startX, move.clientY - startY) < 3) return;
                   winDragActive = true;
                   document.body.style.cursor = 'grabbing';
                   bridge.startWindowDrag?.('move');
@@ -680,6 +687,9 @@ function PlacedAvatar({ slotId, transform, onDrag, onDragMove, onDropped, onScal
                 window.removeEventListener('pointermove', onWinMove);
                 window.removeEventListener('pointerup', onWinUp);
                 stopAbort();
+                if (captured && captureEl && typeof captureEl.releasePointerCapture === 'function' && typeof pointerId === 'number') {
+                  try { captureEl.releasePointerCapture(pointerId); } catch { /* ignore */ }
+                }
                 if (winDragActive) bridge.endWindowDrag?.();
                 document.body.style.cursor = '';
                 draggingRef.current = false;
@@ -716,6 +726,17 @@ function PlacedAvatar({ slotId, transform, onDrag, onDragMove, onDropped, onScal
           onWheel={(event) => {
             if (!isMine(event)) return;
             event.stopPropagation();
+            const bridge = window.deskBridge as unknown as {
+              zoomAvatarWindow?: (opts: { deltaY?: number; pinch?: boolean }) => void;
+            } | undefined;
+            if (!event.nativeEvent.shiftKey && bridge?.zoomAvatarWindow) {
+              event.nativeEvent.preventDefault();
+              bridge.zoomAvatarWindow({
+                deltaY: event.nativeEvent.deltaY,
+                pinch: event.nativeEvent.ctrlKey,
+              });
+              return;
+            }
             onScale(clampScale(transformRef.current.scale - event.nativeEvent.deltaY * 0.001));
           }}
           onPointerUp={(event) => {
@@ -938,9 +959,10 @@ export function Scene(props: SceneProps) {
     });
   }, [extraSlots]);
 
-  const allObjects = avatarScene
-    ? [avatarScene, ...Object.values(extraScenes)]
-    : [];
+  const allObjects = [
+    ...(avatarScene ? [avatarScene] : []),
+    ...Object.values(extraScenes),
+  ];
 
   // Per-avatar context-menu actions, delivered by main over the same desk:event wire
   // spawn/remove use. Subscribing HERE (not App) keeps every camera/layout write next
@@ -1020,6 +1042,81 @@ export function Scene(props: SceneProps) {
       }
     });
   }, [focusSlot, clearSlot, extraSlots, setPosition, setScale, setYaw, applyPlace]);
+
+  // Solo floating avatar: left-click-and-drag anywhere on Aither's interactive canvas
+  // moves her window smoothly across Wayland/XWayland monitors without pixel-pick misses
+  // or OrbitControls hijacking. Multi-avatar stages and Shift+drag still use PlacedAvatar.
+  useEffect(() => {
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.button !== 0 || e.shiftKey || extraSlots.length > 0) return;
+      const target = e.target instanceof Element ? e.target : null;
+      if (!target || target.tagName !== 'CANVAS') return;
+      if (target.closest('.beads, .speech-bubble, .gesture-hint, [data-no-drag="true"]')) return;
+      const bridge = window.deskBridge as unknown as {
+        startWindowDrag?: (mode?: string) => void;
+        moveWindowDrag?: () => void;
+        endWindowDrag?: () => void;
+      } | undefined;
+      if (!bridge?.startWindowDrag || !bridge?.moveWindowDrag || !bridge?.endWindowDrag) return;
+      e.stopImmediatePropagation();
+      setSelected('slot0');
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const pointerId = e.pointerId;
+      let captured = false;
+      if (typeof target.setPointerCapture === 'function' && typeof pointerId === 'number') {
+        try {
+          target.setPointerCapture(pointerId);
+          captured = true;
+        } catch { /* ignore */ }
+      }
+      let winDragActive = false;
+      let ended = false;
+      let stopAbort: () => void = () => {};
+      const onWinMove = (move: PointerEvent) => {
+        if (!winDragActive) {
+          if (Math.hypot(move.clientX - startX, move.clientY - startY) < 3) return;
+          winDragActive = true;
+          document.body.style.cursor = 'grabbing';
+          bridge.startWindowDrag?.('move');
+        }
+        bridge.moveWindowDrag?.();
+      };
+      const onWinUp = () => {
+        if (ended) return;
+        ended = true;
+        window.removeEventListener('pointermove', onWinMove);
+        window.removeEventListener('pointerup', onWinUp);
+        stopAbort();
+        if (captured && typeof target.releasePointerCapture === 'function' && typeof pointerId === 'number') {
+          try { target.releasePointerCapture(pointerId); } catch { /* ignore */ }
+        }
+        if (winDragActive) bridge.endWindowDrag?.();
+        document.body.style.cursor = '';
+      };
+      window.addEventListener('pointermove', onWinMove);
+      window.addEventListener('pointerup', onWinUp);
+      stopAbort = onDragAbort(onWinUp, onWinMove);
+    };
+    const onWheel = (e: WheelEvent) => {
+      if (e.shiftKey || extraSlots.length > 0) return;
+      const target = e.target instanceof Element ? e.target : null;
+      if (target && target.closest('.beads, .speech-bubble, .gesture-hint, [data-scrollable="true"]')) return;
+      const bridge = window.deskBridge as unknown as {
+        zoomAvatarWindow?: (opts: { deltaY?: number; pinch?: boolean }) => void;
+      } | undefined;
+      if (!bridge?.zoomAvatarWindow) return;
+      e.preventDefault();
+      e.stopPropagation();
+      bridge.zoomAvatarWindow({ deltaY: e.deltaY, pinch: e.ctrlKey });
+    };
+    window.addEventListener('pointerdown', onPointerDown, { capture: true });
+    window.addEventListener('wheel', onWheel, { capture: true, passive: false });
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, { capture: true });
+      window.removeEventListener('wheel', onWheel, { capture: true });
+    };
+  }, [extraSlots.length]);
 
   return (
     <Canvas
@@ -1149,7 +1246,8 @@ export function Scene(props: SceneProps) {
         enableDamping
         dampingFactor={0.08}
         enablePan={false}
-        enableZoom
+        enableRotate={extraSlots.length > 0}
+        enableZoom={extraSlots.length > 0}
         mouseButtons={ORBIT_MOUSE_BUTTONS}
         minDistance={1.4}
         maxDistance={12}

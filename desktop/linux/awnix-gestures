@@ -212,7 +212,6 @@ PINCH_IGNORED_CLASSES = {
     "chrome-127.0.0.1__embed_taskbar-Default",
     "chrome-hlmfknhcfhjjngckfpacgleffckpmphe__sidepanel.html-Default",
     "chrome-app.aitherium.com__embed_taskbar-Default",
-    "chrome-app.aitherium.com__api_auth_local-handoff-Default",
     "awnix-radial",
     "awnix-draw-type",
     "awnix-stage",
@@ -1185,25 +1184,132 @@ def _dispatch_pinch_zoom_shortcut(addr: str, direction: int) -> None:
     hypr_dispatch("sendshortcut", f"CTRL, {key}, address:{addr}")
 
 
+_AVATAR_OVERLAY_CLASSES: frozenset[str] = frozenset({"desk", "aitheros"})
+_AVATAR_OVERLAY_TITLES: frozenset[str] = frozenset({"aither", "aitheros"})
+AVATAR_ZOOM_MIN_W: int = 160
+AVATAR_ZOOM_MIN_H: int = 240
+AVATAR_ZOOM_ASPECT: float = 600.0 / 950.0
+
+
+def _is_avatar_overlay_client(c: dict[str, Any] | None) -> bool:
+    """Return True when Hyprland client *c* is the floating 3D Aither avatar overlay."""
+    if not isinstance(c, dict) or not c.get("mapped", True) or c.get("hidden"):
+        return False
+    cls = str(c.get("class") or "").strip().lower()
+    icls = str(c.get("initialClass") or "").strip().lower()
+    title = str(c.get("title") or "").strip().lower()
+    ititle = str(c.get("initialTitle") or "").strip().lower()
+    return (cls in _AVATAR_OVERLAY_CLASSES or icls in _AVATAR_OVERLAY_CLASSES) and (
+        title in _AVATAR_OVERLAY_TITLES or ititle in _AVATAR_OVERLAY_TITLES
+    )
+
+
+def _find_avatar_window_under_cursor(
+    clients: list[Any] | None = None,
+    cursor: tuple[int, int] | None = None,
+    *,
+    pad: int = 24,
+) -> dict[str, Any] | None:
+    """Return the floating 3D Aither avatar window if the cursor is over (or within *pad* px of) it."""
+    cx, cy = cursor if cursor is not None else _cursor_pos()
+    if cx <= 0 and cy <= 0:
+        return None
+    cl = clients if clients is not None else (_hypr_json(["clients"]) or [])
+    for c in cl:
+        if not _is_avatar_overlay_client(c):
+            continue
+        at = c.get("at") or [0, 0]
+        sz = c.get("size") or [0, 0]
+        if len(at) < 2 or len(sz) < 2:
+            continue
+        wx, wy = int(at[0] or 0), int(at[1] or 0)
+        ww, wh = int(sz[0] or 0), int(sz[1] or 0)
+        if ww <= 0 or wh <= 0:
+            continue
+        if (wx - pad) <= cx <= (wx + ww + pad) and (wy - pad) <= cy <= (wy + wh + pad):
+            return c
+    return None
+
+
+def compute_avatar_pinch_bounds(
+    start_x: int,
+    start_y: int,
+    start_w: int,
+    start_h: int,
+    scale: float,
+    work_area: tuple[int, int, int, int],
+) -> tuple[int, int, int, int]:
+    """Compute aspect-locked, center-anchored (x, y, w, h) for a 2F pinch over Aither."""
+    ax, ay, aw, ah = work_area
+    max_h = max(AVATAR_ZOOM_MIN_H, min(950, int(round(ah * 0.80))))
+    max_w = max(AVATAR_ZOOM_MIN_W, min(600, int(round(aw * 0.75))))
+    s = max(0.2, min(4.0, float(scale)))
+    nh = max(AVATAR_ZOOM_MIN_H, min(max_h, int(round(start_h * s))))
+    nw = int(round(nh * AVATAR_ZOOM_ASPECT))
+    if nw > max_w:
+        nw = max_w
+        nh = max(AVATAR_ZOOM_MIN_H, min(max_h, int(round(nw / AVATAR_ZOOM_ASPECT))))
+    elif nw < AVATAR_ZOOM_MIN_W:
+        nw = AVATAR_ZOOM_MIN_W
+        nh = max(AVATAR_ZOOM_MIN_H, min(max_h, int(round(nw / AVATAR_ZOOM_ASPECT))))
+    cx = start_x + start_w / 2.0
+    cy = start_y + start_h / 2.0
+    nx = int(round(cx - nw / 2.0))
+    ny = int(round(cy - nh / 2.0))
+    nx = max(ax, min(max(ax, ax + aw - nw), nx))
+    ny = max(ay, min(max(ay, ay + ah - nh), ny))
+    return nx, ny, nw, nh
+
+
+def _sync_avatar_bounds_async(x: int, y: int, w: int, h: int) -> None:
+    """Persist live Hyprland avatar zoom bounds back to awdesk (:47931) without blocking gestures."""
+    def _post() -> None:
+        try:
+            body = json.dumps({
+                "id": "avatar.bounds.sync",
+                "arg": {"x": int(x), "y": int(y), "width": int(w), "height": int(h)},
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                "http://127.0.0.1:47931/commands/run",
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=0.6):
+                pass
+        except Exception:
+            pass
+
+    threading.Thread(target=_post, daemon=True).start()
+
+
 class Pinch2FZoomer:
-    """Smooth live 2-finger pinch -> Ctrl+= / Ctrl+- zoom bridge for keyboard-zoom-only apps."""
+    """Smooth live 2-finger pinch zoom: 60Hz direct Hyprland zoom for Aither avatar,
+    or Ctrl+= / Ctrl+- zoom bridge for keyboard-zoom-only apps."""
 
     def __init__(
         self,
         *,
         dispatch_fn: Any = None,
         resolve_fn: Any = None,
+        avatar_resolve_fn: Any = None,
+        avatar_apply_fn: Any = None,
+        avatar_sync_fn: Any = None,
         cfg_fn: Any = None,
         osd_fn: Any = None,
     ) -> None:
         self._dispatch_fn = dispatch_fn
         self._resolve_fn = resolve_fn
+        self._avatar_resolve_fn = avatar_resolve_fn
+        self._avatar_apply_fn = avatar_apply_fn
+        self._avatar_sync_fn = avatar_sync_fn
         self._cfg_fn = cfg_fn
         self._osd_fn = osd_fn
         self.reset()
 
     def reset(self) -> None:
         self.active: bool = False
+        self.avatar_mode: bool = False
         self.addr: str = ""
         self.cls: str = ""
         self.title: str = ""
@@ -1213,11 +1319,50 @@ class Pinch2FZoomer:
         self.last_step_ts: float = 0.0
         self.last_osd_ts: float = 0.0
         self.steps_fired: int = 0
+        self.av_start_x: int = 0
+        self.av_start_y: int = 0
+        self.av_start_w: int = 320
+        self.av_start_h: int = 480
+        self.av_last_bounds: tuple[int, int, int, int] | None = None
+        self.av_work_area: tuple[int, int, int, int] = (0, 32, 1920, 1112)
 
     def begin(self, target: dict[str, Any] | None = None) -> bool:
         self.reset()
         _CLOSE_CONFIRM_GATE.disarm("other-gesture")
         cfg = self._cfg_fn() if self._cfg_fn is not None else load_config()
+
+        # Priority 1: 2-finger pinch directly over the floating 3D Aither avatar (even unfocused!).
+        av_win = None
+        if target is not None:
+            if _is_avatar_overlay_client(target):
+                av_win = target
+        else:
+            av_resolver = self._avatar_resolve_fn or _find_avatar_window_under_cursor
+            av_win = av_resolver()
+        if isinstance(av_win, dict) and str(av_win.get("address") or "").strip():
+            at = av_win.get("at") or [0, 0]
+            sz = av_win.get("size") or [320, 480]
+            self.active = True
+            self.avatar_mode = True
+            self.addr = str(av_win.get("address") or "")
+            self.cls = str(av_win.get("class") or "")
+            self.title = str(av_win.get("title") or "")
+            self.av_start_x = int(at[0] or 0)
+            self.av_start_y = int(at[1] or 0)
+            self.av_start_w = max(AVATAR_ZOOM_MIN_W, int(sz[0] or 320))
+            self.av_start_h = max(AVATAR_ZOOM_MIN_H, int(sz[1] or 480))
+            self.av_last_bounds = (self.av_start_x, self.av_start_y, self.av_start_w, self.av_start_h)
+            try:
+                mons = _hypr_json(["monitors"]) or []
+                mon_id = av_win.get("monitor")
+                mon = next((m for m in mons if isinstance(m, dict) and m.get("id") == mon_id), mons[0] if mons else None)
+                mx, my, mw, mh, res = _monitor_logical_rect(mon)
+                rl, rt, rr, rb = (res + [0, 0, 0, 0])[:4]
+                self.av_work_area = (mx + rl, my + rt, max(320, mw - rl - rr), max(240, mh - rt - rb))
+            except Exception:
+                self.av_work_area = (0, 32, 1920, 1112)
+            return True
+
         win = target
         if win is None:
             resolver = self._resolve_fn or (lambda: _resolve_active_user_window(prefer_cursor=True))
@@ -1239,9 +1384,34 @@ class Pinch2FZoomer:
         if not self.active or not self.addr:
             return 0
         s = float(scale)
-        if s <= 0.05 or self.anchor_scale <= 0.05:
+        if s <= 0.05:
             return 0
         ts = time.monotonic() if now is None else float(now)
+
+        if self.avatar_mode:
+            if self.last_step_ts > 0.0 and (ts - self.last_step_ts) < 0.016:
+                return 0
+            nx, ny, nw, nh = compute_avatar_pinch_bounds(
+                self.av_start_x, self.av_start_y, self.av_start_w, self.av_start_h, s, self.av_work_area,
+            )
+            prev = self.av_last_bounds
+            if prev == (nx, ny, nw, nh):
+                return 0
+            direction = 1 if (prev is None or nh >= prev[3]) else -1
+            self.av_last_bounds = (nx, ny, nw, nh)
+            self.last_step_ts = ts
+            self.steps_fired += 1
+            if self._avatar_apply_fn is not None:
+                self._avatar_apply_fn(self.addr, nx, ny, nw, nh)
+            else:
+                _hypr_batch([
+                    f"dispatch resizewindowpixel exact {nw} {nh},address:{self.addr}",
+                    f"dispatch movewindowpixel exact {nx} {ny},address:{self.addr}",
+                ])
+            return direction
+
+        if self.anchor_scale <= 0.05:
+            return 0
         if self.last_step_ts > 0.0 and (ts - self.last_step_ts) < self.min_interval_s:
             return 0
 
@@ -1267,7 +1437,15 @@ class Pinch2FZoomer:
 
     def end(self, *, cancelled: bool = False) -> int:
         steps = self.steps_fired
-        if self.active and steps > 0:
+        if self.active and self.avatar_mode and steps > 0 and self.av_last_bounds is not None:
+            nx, ny, nw, nh = self.av_last_bounds
+            sync_fn = self._avatar_sync_fn or _sync_avatar_bounds_async
+            sync_fn(nx, ny, nw, nh)
+            print(
+                f"[gesture] pinch_2f_zoom avatar end addr={self.addr} bounds=({nx},{ny},{nw}x{nh}) steps={steps}",
+                flush=True,
+            )
+        elif self.active and steps > 0:
             print(
                 f"[gesture] pinch_2f_zoom end addr={self.addr} cls={self.cls!r} steps={steps} cancelled={cancelled}",
                 flush=True,
@@ -1513,6 +1691,20 @@ def should_commit_swipe_down(
     return False
 
 
+def _restore_workspace_if_drifted(ws_before: int) -> bool:
+    """Snap back to ws_before if Hyprland's native 3F workspace_swipe drifted during a vertical 3F swipe."""
+    target_ws = int(ws_before or 0)
+    if target_ws <= 0:
+        return False
+    aw = _hypr_json(["activeworkspace"]) or {}
+    cur_ws = int(aw.get("id") or 0) if isinstance(aw, dict) else 0
+    if cur_ws > 0 and cur_ws != target_ws:
+        hypr_dispatch("workspace", str(target_ws))
+        print(f"[gesture] vertical_3f_snapback ws={cur_ws}->{target_ws}", flush=True)
+        return True
+    return False
+
+
 class SwipeDownMinimizer:
     """Force-directed animated 3-finger downward drag-to-minimize controller.
 
@@ -1544,11 +1736,13 @@ class SwipeDownMinimizer:
         self.last_vy = 0.0
         self.last_apply = 0.0
         self.commit_dist = SWIPE_DOWN_COMMIT_DIST
+        self.ws_before = 0
 
-    def begin(self) -> None:
+    def begin(self, *, ws_before: int = 0) -> None:
         with self._lock:
             self.reset()
             self.tracking = True
+            self.ws_before = int(ws_before or 0)
             cfg = load_config()
             self.commit_dist = float(cfg.get("swipe_3f_down_commit_dist", SWIPE_DOWN_COMMIT_DIST))
 
@@ -1837,9 +2031,11 @@ class SwipeDownMinimizer:
             work = self.work
             cur_alpha = self.cur_alpha
             was_floating = self.was_floating
+            ws_before = self.ws_before
             self.reset()
 
         _CLOSE_CONFIRM_GATE.disarm("other-gesture")
+        _restore_workspace_if_drifted(ws_before)
         if fs_only:
             if commit:
                 hypr_dispatch("exec", f"{_bin('awnix-layout-mode')} exit-fullscreen")
@@ -3169,6 +3365,135 @@ def _rects_overlap_win(a: dict[str, Any], b: dict[str, Any]) -> bool:
     return not (int(ax) + int(aw) <= int(bx) or int(bx) + int(bw) <= int(ax) or int(ay) + int(ah) <= int(by) or int(by) + int(bh) <= int(ay))
 
 
+def fallback_auto_raise_window(addr: str, *, sleep_fn: Any = time.sleep) -> dict[str, Any]:
+    """Ensure clicked windows NEVER stay buried behind floating windows when `awnix-stage.service` is stopped.
+
+    Yields immediately when `STAGE_SOCK` exists so `awnix-stage` remains the single source of truth
+    whenever Stage Manager / AitherOS / Zen daemon is running. In Hearth Command Mode (where
+    `awnix-stage.service` is stopped by default), focusing a floating window raises it to top and
+    focusing a tiled window covered by an overlapping floating window floats it in place at its exact
+    geometry and raises it above the overlapping window (preserving any open portal/modal dialogs on top).
+    """
+    clean = str(addr or "").strip()
+    if not clean:
+        return {"ok": False, "skipped": "empty_addr"}
+    if STAGE_SOCK.exists():
+        return {"ok": False, "skipped": "stage_daemon_active"}
+
+    aw = _hypr_json(["activeworkspace"]) or {}
+    ws_id = int(aw.get("id") or 1)
+    clients = _hypr_json(["clients"]) or []
+    if not isinstance(clients, list):
+        return {"ok": False, "skipped": "no_clients"}
+
+    portals = [
+        c for c in clients
+        if isinstance(c, dict)
+        and c.get("mapped", True)
+        and int((c.get("workspace") or {}).get("id") or 0) == ws_id
+        and _is_portal_window(c)
+        and c.get("address")
+    ]
+    portal_match = next((c for c in portals if str(c.get("address") or "") == clean), None)
+    if portal_match is not None:
+        _hypr_batch([f"dispatch alterzorder top,address:{clean}"])
+        return {"ok": True, "action": "raise_portal", "address": clean}
+
+    wins = [c for c in clients if _is_cycleable_user_window(c, ws_id)]
+    target = next((c for c in wins if str(c.get("address") or "") == clean), None)
+    if target is None:
+        return {"ok": False, "skipped": "not_manageable"}
+
+    _promote_in_layer_stack(ws_id, clean)
+    portal_cmds = [f"dispatch alterzorder top,address:{p['address']}" for p in portals if str(p.get("address") or "") != clean]
+
+    if target.get("floating"):
+        _touch_layout_self()
+        _hypr_batch([f"dispatch alterzorder top,address:{clean}"] + portal_cmds)
+        return {"ok": True, "action": "raise_float", "address": clean}
+
+    overlapping_floats = [
+        c for c in wins
+        if str(c.get("address") or "") != clean
+        and c.get("floating")
+        and _rects_overlap_win(target, c)
+    ]
+    if overlapping_floats:
+        ax, ay = target.get("at") or [20, 44]
+        aw_w, aw_h = target.get("size") or [1200, 800]
+        _touch_layout_self()
+        _hypr_batch([f"dispatch setfloating address:{clean}"])
+        sleep_fn(0.022)
+        _hypr_batch(
+            [
+                f"dispatch resizewindowpixel exact {int(aw_w)} {int(aw_h)},address:{clean}",
+                f"dispatch movewindowpixel exact {int(ax)} {int(ay)},address:{clean}",
+                f"dispatch alterzorder top,address:{clean}",
+            ]
+            + portal_cmds
+        )
+        return {"ok": True, "action": "float_and_raise_tiled", "address": clean}
+
+    if portal_cmds:
+        _hypr_batch(portal_cmds)
+    return {"ok": True, "action": "noop_unobstructed", "address": clean}
+
+
+def _fallback_zorder_socket2_watcher() -> None:
+    """Zero-polling Hyprland socket2 click-to-raise fallback active ONLY while `awnix-stage.sock` is absent."""
+    last_addr = ""
+    last_ts = 0.0
+    while True:
+        sig = _hypr_signature()
+        if not sig:
+            time.sleep(1.5)
+            continue
+        sock_p = RT_DIR / "hypr" / sig / ".socket2.sock"
+        if not sock_p.exists():
+            time.sleep(1.5)
+            continue
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.connect(str(sock_p))
+            buf = ""
+            while True:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk.decode("utf-8", errors="ignore")
+                while "\n" in buf:
+                    line, buf = buf.split("\n", 1)
+                    if not line.startswith("activewindowv2>>"):
+                        continue
+                    if STAGE_SOCK.exists():
+                        continue
+                    raw = line.split(">>", 1)[1].strip()
+                    if not raw or raw in ("0", ","):
+                        continue
+                    addr = raw if raw.startswith("0x") else f"0x{raw}"
+                    now = time.monotonic()
+                    if addr == last_addr and (now - last_ts) < 0.18:
+                        continue
+                    last_addr = addr
+                    last_ts = now
+                    try:
+                        if LAYOUT_SELF_STAMP.exists() and (time.time() - float(LAYOUT_SELF_STAMP.read_text().strip() or 0)) < 0.18:
+                            continue
+                    except Exception:
+                        pass
+                    try:
+                        fallback_auto_raise_window(addr)
+                    except Exception:
+                        pass
+        except OSError:
+            time.sleep(1.5)
+        finally:
+            try:
+                s.close()
+            except OSError:
+                pass
+
+
 def cycle_window_layer(direction: int = 1, *, now: float | None = None) -> dict[str, Any]:
     """Cycle windows forward (+1: pull back layer to front) or backward (-1: push top layer behind).
 
@@ -3639,6 +3964,7 @@ def trigger_swipe(
             if _scrubber_is_visible():
                 _scrubber_ipc({"cmd": "commit"})
                 return
+            _restore_workspace_if_drifted(ws_before)
             # 1) Hovering bottom MMO Hotbar + 3F Up -> summon hovered slot
             cx, cy = _cursor_pos()
             if _is_cursor_on_bottom_hotbar(cy):
@@ -3737,7 +4063,9 @@ def trigger_swipe(
             # Force-directed guard: never minimize/unfullscreen on a tiny accidental 3F brush
             down_commit = float(cfg.get("swipe_3f_down_commit_dist", SWIPE_DOWN_COMMIT_DIST))
             if dist < down_commit:
+                _restore_workspace_if_drifted(ws_before)
                 return
+            _restore_workspace_if_drifted(ws_before)
             # 3) ALWAYS exit fullscreen FIRST if any window on the active workspace has fullscreen or fullscreenClient > 0!
             if _has_workspace_fullscreen():
                 hypr_dispatch("exec", f"{_bin('awnix-layout-mode')} exit-fullscreen")
@@ -4396,6 +4724,7 @@ def main() -> int:
 
     threading.Thread(target=_action_worker, daemon=True).start()
     threading.Thread(target=_super_touchpad_watcher, args=(dev,), daemon=True).start()
+    threading.Thread(target=_fallback_zorder_socket2_watcher, daemon=True).start()
 
     proc = subprocess.Popen(
         ["stdbuf", "-oL", "libinput", "debug-events", "--device", dev],
@@ -4474,7 +4803,7 @@ def main() -> int:
                 else:
                     swipe_closer.reset()
                     if not _is_mt_pinch_suppressed() and not dwell_b:
-                        swipe_minimizer.begin()
+                        swipe_minimizer.begin(ws_before=swipe_ws_begin)
                     else:
                         swipe_minimizer.reset()
             else:

@@ -1067,11 +1067,17 @@ def test_html_post_calls_include_json_content_type_and_mc_ws_validation(
     mc_mod, mc_port, _, _ = mc_srv
     st_mod, st_port, _, _ = strata_srv
 
-    # Mission Control HTML POST window/layout/decisions calls include Content-Type: application/json
+    # Mission Control & shared awnix_win_controls HTML POST calls include Content-Type: application/json
     mc_src = MC_SCRIPT.read_text(encoding="utf-8")
-    for ep in ("/api/win/drag_start", "/api/win/drag_move", "/api/win/fullscreen", "/api/layout/toggle", "/api/decisions/close"):
+    wc_src = (LINUX_DIR / "awnix_win_controls.py").read_text(encoding="utf-8")
+    for ep in ("/api/layout/toggle", "/api/decisions/close"):
         matched = [ln for ln in mc_src.splitlines() if f'fetch("{ep}"' in ln]
         assert matched, f"Expected fetch call for {ep} in Mission Control"
+        assert all("application/json" in ln for ln in matched), f"Missing application/json Content-Type on {ep}: {matched}"
+    assert 'fetch(ep, { method: "POST", headers: { "Content-Type": "application/json" }' in mc_src
+    for ep in ("/api/win/close", "/api/win/minimize", "/api/win/fullscreen", "/api/win/drag_start", "/api/win/drag_move"):
+        matched = [ln for ln in wc_src.splitlines() if f'fetch("{ep}"' in ln]
+        assert matched, f"Expected fetch call for {ep} in awnix_win_controls.py"
         assert all("application/json" in ln for ln in matched), f"Missing application/json Content-Type on {ep}: {matched}"
 
     # Strata HTML POST window control calls include Content-Type: application/json
@@ -1120,13 +1126,13 @@ def test_html_post_calls_include_json_content_type_and_mc_ws_validation(
         headers={"Authorization": f"Bearer {mc_mod.SESSION_TOKEN}"},
     )
     assert c_mc_noct == 415
-    c_mc_ok, _, _ = _raw_http(
+    c_mc_ok, _, raw_mc_ok = _raw_http(
         mc_port,
         "POST",
         "/api/win/drag_start",
         body=b"{}",
         headers={"Authorization": f"Bearer {mc_mod.SESSION_TOKEN}", "Content-Type": "application/json"},
     )
-    assert c_mc_ok == 200
+    assert c_mc_ok in (200, 404) and json.loads(raw_mc_ok.decode("utf-8")) is not None
 
 

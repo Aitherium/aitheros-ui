@@ -225,6 +225,20 @@ def resolve_vision_endpoints(cfg: Optional[Dict[str, Any]] = None) -> List[Tuple
                         _add(str(peer["url"]), str(peer.get("model") or env_model or "aitherzeal-35b"))
         except Exception:
             pass
+    spark_host = ""
+    gpu_host = ""
+    try:
+        from awnix_mesh_config import load_mesh_config
+        mc = load_mesh_config()
+        spark_host = str(mc.get("spark_host") or "").strip()
+        gpu_host = str(mc.get("gpu_host") or "").strip()
+    except Exception:
+        spark_host = os.environ.get("AWNIX_SPARK_HOST", "").strip()
+        gpu_host = os.environ.get("AWNIX_5090_HOST", "").strip()
+    if spark_host:
+        _add(f"http://{spark_host}:8124/v1/chat/completions", "aitherzeal-35b-dgx")
+    if gpu_host:
+        _add(f"http://{gpu_host}:8126/v1/chat/completions", "aitherzeal-35b")
     return out
 
 

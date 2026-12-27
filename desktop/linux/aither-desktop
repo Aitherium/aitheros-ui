@@ -38,6 +38,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -53,8 +54,9 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 _wm_self_dir = str(Path(__file__).resolve().parent)
-if _wm_self_dir not in sys.path:
-    sys.path.insert(0, _wm_self_dir)
+if _wm_self_dir in sys.path:
+    sys.path.remove(_wm_self_dir)
+sys.path.insert(0, _wm_self_dir)
 _wm_local_bin = Path.home() / ".local" / "bin"
 if _wm_local_bin.is_dir() and str(_wm_local_bin) not in sys.path:
     sys.path.append(str(_wm_local_bin))
@@ -239,6 +241,11 @@ LEGACY_PRESETS: Dict[str, Dict[str, Any]] = {
         "accent": "#f4a261", "accent_alt": "#e07a5f",
         "good": "#7ec8a0", "warn": "#ffcf5c", "urgent": "#f26d5b", "border": "#2a201a", "opacity": 0.96, "radius": 14, "is_light": False,
     },
+    "fairies": {
+        "bg_deep": "#040610", "bg_base": "#060917", "bg_surface": "#0d1228", "bg_elevated": "#171e38",
+        "fg": "#eef2ff", "fg_dim": "#cbd5e1", "muted": "#8492b0", "accent": "#e8b04a", "accent_alt": "#38bdf8",
+        "good": "#34d399", "warn": "#ffd479", "urgent": "#fb7185", "border": "#242e4d", "opacity": 0.95, "radius": 12, "is_light": False,
+    },
 }
 
 # 3-Ring OS Product Ladder: Ring 0 (dev) = AitherOS -> Ring 1 (upstream/staging) = UprizeOS -> Ring 2 (prod) = Release
@@ -272,8 +279,8 @@ RING_PROFILES: Dict[str, Dict[str, str]] = {
     },
 }
 
-# Unified Living Progression: Home (Hearth Seed) <-> Pro (AitherOS Expanded) <-> Spatial (UprizeOS 3D)
-PROGRESSION_STAGE_ORDER: Tuple[str, ...] = ("hearth", "aitheros", "uprizeos")
+# Unified Living Progression: Home (Hearth) <-> Pro (AitherOS) <-> Spatial (UprizeOS) <-> HPC (FAIRIES)
+PROGRESSION_STAGE_ORDER: Tuple[str, ...] = ("hearth", "aitheros", "uprizeos", "fairies")
 
 PROGRESSION_STAGES: Dict[str, Dict[str, Any]] = {
     "hearth": {
@@ -283,8 +290,14 @@ PROGRESSION_STAGES: Dict[str, Dict[str, Any]] = {
         "glyph": "✿",
         "label": "HomeOS",
         "role": "Home",
-        "tagline": "Home · Start with a seed",
-        "description": "Empty warm OLED seed canvas that grows only what you ask",
+        "default_ai": "gobbonet",
+        "default_ai_label": "GobboNet",
+        "default_ai_url": "http://127.0.0.1:4196",
+        "default_ai_mcp": "http://127.0.0.1:4196/mcp",
+        "default_ai_bin": "awnix-gobbonet",
+        "default_services": ["awnix-gobbonet.service", "aither-artcraft-bridge.service", "aither-one.service"],
+        "tagline": "Home · GobboNet Local-First Companion",
+        "description": "Warm OLED seed canvas with local-first GobboNet (:4196) driving ArtCraft & AitherOne",
         "preset": "hearth",
         "accent": "#f4a261",
         "accent_alt": "#e07a5f",
@@ -297,8 +310,13 @@ PROGRESSION_STAGES: Dict[str, Dict[str, Any]] = {
         "glyph": "◈",
         "label": "AitherOS",
         "role": "Pro",
-        "tagline": "Expanded Command",
-        "description": "Same living seed & spaces expanding into AitherOS with cyan cockpit, MMO hotbar & rails",
+        "default_ai": "awcopilot",
+        "default_ai_label": "awcopilot",
+        "default_ai_url": "http://127.0.0.1:47931",
+        "default_ai_bin": "awdesk",
+        "default_services": ["awnix-right-handle.service", "aither-one.service"],
+        "tagline": "Pro · awcopilot + AitherOne + openAW",
+        "description": "Expanded AitherOS workstation with awcopilot right-rail, AitherRelay, Spaces & openAW Genesis",
         "preset": "aitherium-obsidian",
         "accent": "#00e5ff",
         "accent_alt": "#8b5cf6",
@@ -311,8 +329,26 @@ PROGRESSION_STAGES: Dict[str, Dict[str, Any]] = {
         "glyph": "▲",
         "label": "UprizeOS",
         "role": "Spatial",
-        "tagline": "Spatial · 3D Workspace",
-        "description": "Grows cleanly into UprizeOS 3D BeadSpace, Globe, emerald glass & Activity Rings",
+        "default_ai": "spatial-agentic",
+        "default_ai_label": "Spatial A2UI · MCP-to-UI · awkit",
+        "default_ai_url": "http://127.0.0.1:47940",
+        "a2ui_url": "http://127.0.0.1:9454",
+        "awdive_url": "http://127.0.0.1:9452",
+        "xr_url": "http://127.0.0.1:9455",
+        "default_services": [
+            "awnix-uprize-desktop.service",
+            "awnix-gestures.service",
+            "awnix-a2ui-host.service",
+            "awdive.service",
+            "awnix-stt.service",
+            "awnix-stt-shim.service",
+            "awnix-fairy-voice.service",
+            "awnix-xr.service",
+            "awnix-xr-overlay.service",
+        ],
+        "capabilities": ["spatial_3d", "gestures", "voice", "agentic", "a2ui", "mcp_to_ui", "awkit"],
+        "tagline": "Spatial OS · Gesture + Voice + A2UI + MCP-to-UI + awkit",
+        "description": "Full 3D Spatial OS with native touchpad/hand gestures, hands-free voice, A2UI & MCP-to-UI dynamic windows, and awkit",
         "preset": "uprizeos",
         "accent": "#10b981",
         "accent_alt": "#f97316",
@@ -322,12 +358,14 @@ PROGRESSION_STAGES: Dict[str, Dict[str, Any]] = {
 
 
 def normalize_progression_stage(target: str, current_shell: str = "hearth") -> str:
-    """Resolve stage names/aliases or relative steps (next|prev) along hearth -> aitheros -> uprizeos."""
+    """Resolve stage names/aliases or relative steps (next|prev) along hearth -> aitheros -> uprizeos -> fairies."""
     cur_raw = str(current_shell or "hearth").strip().lower()
     if cur_raw in ("hearth", "family", "seed", "home", "aither-hearth"):
         cur = "hearth"
     elif cur_raw in ("uprizeos", "uprize", "spatial", "activity", "new"):
         cur = "uprizeos"
+    elif cur_raw in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc"):
+        cur = "fairies"
     else:
         cur = "aitheros"
 
@@ -338,6 +376,8 @@ def normalize_progression_stage(target: str, current_shell: str = "hearth") -> s
         return "aitheros"
     if t in ("uprizeos", "uprize", "spatial", "3d", "activity", "new", "3"):
         return "uprizeos"
+    if t in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc", "4"):
+        return "fairies"
     idx = PROGRESSION_STAGE_ORDER.index(cur) if cur in PROGRESSION_STAGE_ORDER else 0
     if t == "next":
         return PROGRESSION_STAGE_ORDER[(idx + 1) % len(PROGRESSION_STAGE_ORDER)]
@@ -351,7 +391,7 @@ def get_progression_stage_status(
     *,
     cfg_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Return structured status of the 3-stage Home <-> Pro <-> Spatial progression (+ Zen overlay state)."""
+    """Return structured status of the 4-stage Home <-> Pro <-> Spatial <-> FAIRIES HPC progression (+ Zen overlay state)."""
     c = cfg if isinstance(cfg, dict) else load_config(cfg_path)
     stage_id = normalize_progression_stage(str(c.get("ui_shell") or "aitheros"), "aitheros")
     zen = is_zen_mode(c)
@@ -417,13 +457,13 @@ PRESETS: Dict[str, Dict[str, Any]] = _load_presets()
 KNOWN_MODULES = ("canvas", "mmo_hotbar", "left_rail", "right_rail", "bottom_dock", "gestures", "port9001", "fairy_pin")
 
 DEFAULT_CONFIG: Dict[str, Any] = {
-    "schema": 2,
+    "schema": 3,
     "layout_mode": "command",
     "top_bar_mode": "single",
     "activity_verbs_in_aitheros": False,
     "modules": {
         "canvas": True,
-        "mmo_hotbar": False,
+        "mmo_hotbar": True,
         "left_rail": True,
         "right_rail": True,
         "bottom_dock": False,
@@ -475,7 +515,7 @@ def _atomic_write(path: Path, text: str) -> None:
         raise
 
 
-def _hex_to_rgb(h: str, fallback: Tuple[int, int, int] = (0, 229, 255)) -> Tuple[int, int, int]:
+def _hex_to_rgb(h: str, fallback: Tuple[int, int, int] = (110, 168, 254)) -> Tuple[int, int, int]:
     if not isinstance(h, str) or not HEX_RE.match(h.strip()):
         return fallback
     s = h.strip()[1:]
@@ -488,7 +528,7 @@ def _rgba(h: str, alpha: float) -> str:
 
 
 def _hypr_rgb(h: str, alpha_hex: str = "ee") -> str:
-    s = h.strip().lstrip("#") if isinstance(h, str) and HEX_RE.match(h.strip()) else "00e5ff"
+    s = h.strip().lstrip("#") if isinstance(h, str) and HEX_RE.match(h.strip()) else "6ea8fe"
     return f"rgba({s.lower()}{alpha_hex})"
 
 
@@ -515,7 +555,7 @@ def effective_top_bar_mode(cfg: Dict[str, Any]) -> str:
     open-windows taskbar) even when `desktop.json` preserves `top_bar_mode='dual'` for
     Command Mode — otherwise Zen Mode has zero taskbar anywhere on screen.
     """
-    if is_zen_mode(cfg) or str(cfg.get("ui_shell") or "").strip().lower() == "hearth":
+    if is_zen_mode(cfg) or str(cfg.get("ui_shell") or "").strip().lower() in ("hearth", "fairies", "fairiesos", "fairies.space", "hpc"):
         return "single"
     return get_top_bar_mode(cfg)
 
@@ -553,7 +593,7 @@ def resolve_theme_dict(cfg: Dict[str, Any]) -> Dict[str, Any]:
     return {"preset": "aitherium-obsidian", **copy.deepcopy(PRESETS["aitherium-obsidian"])}
 
 
-def load_config(cfg_path: Optional[Path] = None) -> Dict[str, Any]:
+def load_config(cfg_path: Optional[Path] = None, *, aitherd_agent_active: Optional[bool] = None) -> Dict[str, Any]:
     """Non-destructive config load: preserves unknown keys (brand, tenant, left_rail_*, string theme)."""
     p = cfg_path or DESKTOP_CFG
     cfg = copy.deepcopy(DEFAULT_CONFIG)
@@ -570,28 +610,31 @@ def load_config(cfg_path: Optional[Path] = None) -> Dict[str, Any]:
                     for mk, mv in raw["modules"].items():
                         merged_mods[mk] = bool(mv)
                     cfg["modules"] = merged_mods
+                raw_mods = raw.get("modules") if isinstance(raw.get("modules"), dict) else {}
+                if "mmo_hotbar" not in raw_mods:
+                    sh_eff = str(cfg.get("ui_shell") or "aitheros").strip().lower()
+                    is_non_aither = sh_eff in (
+                        "hearth", "family", "seed", "aither-hearth",
+                        "uprizeos", "uprize", "activity", "spatial",
+                        "fairies", "fairiesos", "fairies.space", "hpc",
+                    )
+                    if (
+                        is_non_aither
+                        or (is_zen_mode(cfg) and not cfg.get("mmo_hotbar_user_enabled"))
+                        or cfg.get("mmo_hotbar_user_disabled")
+                    ):
+                        cfg["modules"]["mmo_hotbar"] = False
                 if isinstance(raw.get("theme"), str):
                     # Preserve legacy custom string theme verbatim!
                     cfg["theme"] = raw["theme"]
                 elif isinstance(raw.get("theme"), dict):
                     cfg["theme"] = resolve_theme_dict({"theme": raw["theme"]})
-                # Taskbars & bottom docks are optional (OFF by default across all OS modes;
-                # use Super+Space Launcher & Alt+Space Radial). Never force bottom_dock ON
-                # unless the user explicitly opted in, and run one-time schema 1 -> 2 migration
-                # AFTER preserving raw theme/keys so existing nodes drop legacy default hotbar/dock
-                # without clobbering custom string themes or explicit opt-ins.
+                # Action Bar (mmo_hotbar) is ON by default for AitherOS Command (opt-out via GUI;
+                # opt-in in Zen; OFF on Hearth/UprizeOS/FAIRIES). Optional bottom_dock stays OFF
+                # unless explicitly opted in. Run one-time schema 1->2->3 + aitherd migrations
+                # AFTER preserving raw theme/keys.
                 raw_schema = int(raw.get("schema") or 1)
-                if (
-                    cfg["modules"].get("bottom_dock", False)
-                    and not cfg.get("bottom_dock_user_enabled")
-                ):
-                    cfg["modules"]["bottom_dock"] = False
-                if raw_schema < 2:
-                    if not cfg.get("mmo_hotbar_user_enabled"):
-                        cfg["modules"]["mmo_hotbar"] = False
-                    if not cfg.get("bottom_dock_user_enabled"):
-                        cfg["modules"]["bottom_dock"] = False
-                    cfg["schema"] = 2
+                if _migrate_loaded_config(cfg, raw_schema, cfg_path, aitherd_agent_active):
                     try:
                         save_config(cfg, p)
                     except Exception:
@@ -701,7 +744,7 @@ DEFAULT_STANDALONE_WORKSPACE: Dict[str, Any] = {
     "portal_url": "",
     "api_base_url": "",
     "oidc_issuer": "",
-    "accent": "#00e5ff",
+    "accent": "#6ea8fe",
     "theme": "aitherium-obsidian",
     "tier": "local",
 }
@@ -858,7 +901,7 @@ def load_workspace_record(
 
     if explicit_standalone or (not authed and not has_explicit_ws):
         ui_sh = str(d_cfg.get("ui_shell") or "").strip().lower()
-        acc_def = "#f4a261" if ui_sh in ("hearth", "family", "seed", "aither-hearth") else ("#10b981" if ui_sh in ("uprizeos", "uprize", "activity") else DEFAULT_STANDALONE_WORKSPACE["accent"])
+        acc_def = "#f4a261" if ui_sh in ("hearth", "family", "seed", "aither-hearth") else ("#10b981" if ui_sh in ("uprizeos", "uprize", "activity") else ("#e8b04a" if ui_sh in ("fairies", "fairiesos", "fairies.space", "hpc") else DEFAULT_STANDALONE_WORKSPACE["accent"]))
         accent = ""
         for cand_acc in (ws_doc.get("accent"), cfg_ws_doc.get("accent"), d_cfg.get("accent")):
             if isinstance(cand_acc, str) and HEX_RE.match(cand_acc.strip()):
@@ -867,7 +910,7 @@ def load_workspace_record(
         if not accent:
             accent = acc_def
         raw_th = ws_doc.get("theme") or cfg_ws_doc.get("theme") or d_cfg.get("theme")
-        theme_def = "hearth" if ui_sh in ("hearth", "family", "seed", "aither-hearth") else ("uprizeos" if ui_sh in ("uprizeos", "uprize", "activity") else DEFAULT_STANDALONE_WORKSPACE["theme"])
+        theme_def = "hearth" if ui_sh in ("hearth", "family", "seed", "aither-hearth") else ("uprizeos" if ui_sh in ("uprizeos", "uprize", "activity") else ("fairies" if ui_sh in ("fairies", "fairiesos", "fairies.space", "hpc") else DEFAULT_STANDALONE_WORKSPACE["theme"]))
         theme_name = str(raw_th.get("preset") or theme_def) if isinstance(raw_th, dict) else str(raw_th or theme_def)
         return {
             "schema_version": 1,
@@ -1033,7 +1076,7 @@ def save_workspace_record(
         portal_url = ""
         api_base_url = ""
         oidc_issuer = ""
-        accent = _valid_hex(tdict.get("accent"), "#00e5ff")
+        accent = _valid_hex(tdict.get("accent"), "#6ea8fe")
         theme_name = str(tdict.get("theme") or "aitherium-obsidian")
         tier = "local"
     elif is_platform:
@@ -1068,7 +1111,7 @@ def save_workspace_record(
         portal_url = str(tdict.get("portal_url") or (f"https://{slug}.aitherium.com" if slug else "https://app.aitherium.com"))
         api_base_url = str(tdict.get("api_base_url") or "https://api.aitherium.com")
         oidc_issuer = str(tdict.get("oidc_issuer") or DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"]).strip() or DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"]
-        accent = _valid_hex(tdict.get("accent"), "#00e5ff")
+        accent = _valid_hex(tdict.get("accent"), "#6ea8fe")
         theme_name = str(tdict.get("theme") or "aitherium-obsidian")
         tier = str(tdict.get("tier") or "workspace")
 
@@ -1155,6 +1198,29 @@ def save_workspace_record(
     return ws_record
 
 
+PROGRESSION_STAGES["fairies"] = {
+    "stage": 4,
+    "id": "fairies",
+    "ui_shell": "fairies",
+    "glyph": "✦",
+    "label": "FAIRIES",
+    "role": "HPC",
+    "default_ai": "awzeal-cluster",
+    "default_ai_label": "awzeal-core · 3FS KV · MoLoRA",
+    "default_ai_url": "http://127.0.0.1:47942",
+    "hpc_url": "http://127.0.0.1:47942/hpc",
+    "web_url": "https://fairies.space/",
+    "default_services": ["awnix-hearth-desktop.service"],
+    "capabilities": ["hpc_cluster", "awzeal_3fs", "molora", "pxe_bootc", "cluster_estimator"],
+    "tagline": "Tier 4 HPC · Supercomputer Cluster OS (fairies.space)",
+    "description": "FAIRIES (fairies.space) HPC Supercomputer Cluster OS — local Living Cluster Desktop, /hpc Topology & Estimator, awzeal-3fs KV & MoLoRA receipts",
+    "preset": "fairies",
+    "accent": "#e8b04a",
+    "accent_alt": "#38bdf8",
+    "bottom_clearance_px": 0,
+}
+
+
 def resolve_brand_info(cfg: Optional[Dict[str, Any]] = None, *, home: Optional[Path] = None) -> Dict[str, Any]:
     """Resolve optional tenant brand metadata from workspace.json > ~/.config/awnix/workspace.json > active-workspace.json > desk-tenant.json > desktop.json."""
     h = home or HOME
@@ -1234,6 +1300,15 @@ def resolve_brand_info(cfg: Optional[Dict[str, Any]] = None, *, home: Optional[P
         subtitle = "Family Seed OS"
         if has_explicit_tenant and (not portal_url or "/uprize" in portal_url):
             portal_url = "https://aitherium.com/os/"
+    elif ui_shell_cfg in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc") and not is_garg_locked:
+        brand = "FAIRIES"
+        slug = "fairies"
+        if has_explicit_tenant and (not tenant or tenant.lower() in ("tnt_aitherium", "aitherium", "platform", "tnt_uprize")):
+            tenant = "tnt_aitherium"
+        accent = "#e8b04a"
+        subtitle = "HPC Supercomputer Cluster OS"
+        if has_explicit_tenant and (not portal_url or "/uprize" in portal_url or "app.aitherium.com" in portal_url):
+            portal_url = "https://fairies.space/"
 
     is_branded = bool(brand and brand.lower() not in ("aither", "aitheros", "aitherium", "on this pc", "local"))
 
@@ -1744,14 +1819,14 @@ def apply_monitor_reserved(
 
 
 def _is_hotbar_wanted(cfg: Dict[str, Any], *, has_hotbar_bin: bool = True) -> bool:
-    """Return True when mmo_hotbar should be active (Command opt-in, or explicit user opt-in in Zen)."""
+    """Return True when mmo_hotbar should be active (default ON for AitherOS Command, opt-in in Zen)."""
     sh = str(cfg.get("ui_shell") or "aitheros").strip().lower()
-    if sh in ("hearth", "family", "seed", "aither-hearth", "uprizeos", "uprize", "activity", "spatial"):
+    if sh in ("hearth", "family", "seed", "aither-hearth", "uprizeos", "uprize", "activity", "spatial", "fairies", "fairiesos", "fairies.space", "hpc"):
         return False
     mods = cfg.get("modules") or {}
     zen = is_zen_mode(cfg)
     return (
-        bool(mods.get("mmo_hotbar", False))
+        bool(mods.get("mmo_hotbar", True))
         and ((not zen) or bool(cfg.get("mmo_hotbar_user_enabled", False)))
         and (not bool(cfg.get("mmo_hotbar_user_disabled", False)))
         and has_hotbar_bin
@@ -1761,7 +1836,7 @@ def _is_hotbar_wanted(cfg: Dict[str, Any], *, has_hotbar_bin: bool = True) -> bo
 def _should_reserve_bottom(cfg: Dict[str, Any]) -> bool:
     """Return True only when Hyprland monitor addreserved needs 56px bottom clearance."""
     sh = str(cfg.get("ui_shell") or "").strip().lower()
-    if sh in ("hearth", "family", "seed", "aither-hearth", "uprizeos", "uprize", "activity", "spatial"):
+    if sh in ("hearth", "family", "seed", "aither-hearth", "uprizeos", "uprize", "activity", "spatial", "fairies", "fairiesos", "fairies.space", "hpc"):
         return False
     mods = cfg.get("modules") or {}
     has_hotbar_bin = (HOME / ".local/bin/awnix-mmo-hotbar").exists()
@@ -1819,22 +1894,21 @@ def _close_embed_taskbar_windows(env: Optional[Dict[str, str]] = None) -> None:
         r"/embed/taskbar",
     ):
         _kill_matching_procs(proc_pat)
-    if shutil.which("hyprctl"):
-        h_env = env or _hypr_env()
+    if _awnix_wm is not None:
         pats = (
-            r"class:^(chrome-aitherium\.com__os.*-Default)$",
-            r"class:^(chrome-[a-z0-9.-]+\.aitherium\.com__os.*-Default)$",
-            r"class:^(chrome-127\.0\.0\.1__embed_taskbar.*-Default)$",
-            r"class:^(chrome-[a-z0-9.-]+\.aitherium\.com__embed_taskbar.*-Default)$",
+            re.compile(r"^(chrome-aitherium\.com__os.*-Default)$"),
+            re.compile(r"^(chrome-[a-z0-9.-]+\.aitherium\.com__os.*-Default)$"),
+            re.compile(r"^(chrome-127\.0\.0\.1__embed_taskbar.*-Default)$"),
+            re.compile(r"^(chrome-[a-z0-9.-]+\.aitherium\.com__embed_taskbar.*-Default)$"),
         )
-        for pat in pats:
-            subprocess.run(
-                ["hyprctl", "dispatch", "closewindow", pat],
-                env=h_env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
+        try:
+            for cl in (_awnix_wm.list_clients() or []):
+                cls = str(cl.get("class") or "")
+                addr = str(cl.get("address") or "").strip()
+                if addr and any(p.match(cls) for p in pats):
+                    _awnix_wm.close_window(addr, force_allow_chrome=True)
+        except Exception:
+            pass
 
 
 def render_hyprland_conf(theme: Dict[str, Any]) -> str:
@@ -2293,10 +2367,10 @@ def _hex_rgb_ints(hex_color: str, fallback: Tuple[int, int, int] = (7, 8, 11)) -
 
 def render_theme_wallpaper_png(theme: Dict[str, Any], width: int = 640, height: int = 400) -> bytes:
     """Pure-stdlib PNG generator for Dark Glass OS wallpapers (UprizeOS emerald/orange, AitherOS cyan/violet, etc.)."""
-    bg_r, bg_g, bg_b = _hex_rgb_ints(theme.get("bg_deep", "#07080b"), (7, 8, 11))
-    sf_r, sf_g, sf_b = _hex_rgb_ints(theme.get("bg_surface", "#0c0e13"), (12, 14, 19))
-    a1_r, a1_g, a1_b = _hex_rgb_ints(theme.get("accent", "#00e5ff"), (0, 229, 255))
-    a2_r, a2_g, a2_b = _hex_rgb_ints(theme.get("accent_alt", "#8b5cf6"), (139, 92, 246))
+    bg_r, bg_g, bg_b = _hex_rgb_ints(theme.get("bg_deep", "#111214"), (17, 18, 20))
+    sf_r, sf_g, sf_b = _hex_rgb_ints(theme.get("bg_surface", "#16181c"), (22, 24, 28))
+    a1_r, a1_g, a1_b = _hex_rgb_ints(theme.get("accent", "#6ea8fe"), (110, 168, 254))
+    a2_r, a2_g, a2_b = _hex_rgb_ints(theme.get("accent_alt", "#9096a2"), (144, 150, 162))
     preset = str(theme.get("preset") or "").strip().lower()
     is_uprize = preset == "uprizeos"
     is_hearth = preset in ("hearth", "aither-hearth", "family", "seed")
@@ -2725,20 +2799,24 @@ def apply_theme(
     shell_low = str(ui_shell or "").strip().lower()
     is_uprize_preset = preset_low == "uprizeos"
     is_hearth_preset = preset_low in ("hearth", "aither-hearth", "family", "seed")
+    is_fairies_preset = preset_low in ("fairies", "fairiesos", "fairies.space", "hpc")
     brand_slug = str(brand_info.get("slug") or "").lower() if brand_info else ""
     is_uprize = is_uprize_preset or shell_low in ("uprizeos", "uprize", "activity", "spatial") or (brand_slug == "uprize" and preset_low in ("", "uprizeos"))
     is_hearth = is_hearth_preset or shell_low in ("hearth", "family", "seed", "aither-hearth") or (brand_slug == "hearth" and preset_low in ("", "hearth", "aither-hearth", "family", "seed"))
-    is_custom_brand = bool((brand_info and brand_info.get("is_branded")) or preset_low in ("obsidian-gold", "uprizeos", "hearth") or is_uprize or is_hearth)
+    is_fairies = is_fairies_preset or shell_low in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc") or (brand_slug == "fairies" and preset_low in ("", "fairies", "hpc"))
+    is_custom_brand = bool((brand_info and brand_info.get("is_branded")) or preset_low in ("obsidian-gold", "uprizeos", "hearth", "fairies") or is_uprize or is_hearth or is_fairies)
     kicker_brand = (
         "UPRIZEOS" if is_uprize else (
             "HEARTH" if is_hearth else (
-                str(brand_info.get("brand") or "AITHERIUM").upper()
-                if (brand_info and brand_info.get("is_branded"))
-                else "AITHERIUM"
+                "FAIRIES" if is_fairies else (
+                    str(brand_info.get("brand") or "AITHERIUM").upper()
+                    if (brand_info and brand_info.get("is_branded"))
+                    else "AITHERIUM"
+                )
             )
         )
     )
-    kicker_glyph = "▲" if is_uprize else ("✿" if is_hearth else ("◆" if (brand_info and brand_info.get("is_branded")) else "◈"))
+    kicker_glyph = "▲" if is_uprize else ("✿" if is_hearth else ("✦" if is_fairies else ("◆" if (brand_info and brand_info.get("is_branded")) else "◈")))
 
     dg_css = render_darkglass_css(theme)
     _atomic_write(tdir / "darkglass-themes.css", dg_css)
@@ -2841,7 +2919,7 @@ def apply_theme(
             "preset": preset,
             "id": preset,
             "name": (brand_info.get("brand") if brand_info and brand_info.get("is_branded") else preset),
-            "ui_shell": "uprizeos" if is_uprize else ("hearth" if is_hearth else "aitheros"),
+            "ui_shell": "uprizeos" if is_uprize else ("hearth" if is_hearth else ("fairies" if is_fairies else "aitheros")),
             "kicker_brand": kicker_brand,
             "kicker_glyph": kicker_glyph,
             "accent_primary": theme["accent"],
@@ -3154,6 +3232,73 @@ def _unit_active(unit: str) -> bool:
 _DEFAULT_UNIT_ACTIVE = _unit_active
 
 
+def _system_unit_active(unit: str) -> bool:
+    """Query whether a system systemd unit (e.g. aitherd-agent.service) is active."""
+    if _unit_active is not _DEFAULT_UNIT_ACTIVE:
+        return False
+    if not shutil.which("systemctl"):
+        return False
+    try:
+        r = subprocess.run(
+            ["systemctl", "is-active", unit],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        return r.returncode == 0 and (r.stdout or "").strip() == "active"
+    except Exception:
+        return False
+
+
+def _migrate_loaded_config(
+    cfg: Dict[str, Any],
+    raw_schema: int,
+    cfg_path: Optional[Path],
+    aitherd_agent_active: Optional[bool],
+) -> bool:
+    """Apply one-time schema 1->2->3 and aitherd-agent port9001 config migrations; return True if dirty."""
+    dirty = False
+    if cfg["modules"].get("bottom_dock", False) and not cfg.get("bottom_dock_user_enabled"):
+        cfg["modules"]["bottom_dock"] = False
+    if raw_schema < 2:
+        if not cfg.get("bottom_dock_user_enabled"):
+            cfg["modules"]["bottom_dock"] = False
+        dirty = True
+    if raw_schema < 3:
+        # One-time migration: restore Action Bar (mmo_hotbar) ON by default for AitherOS Command
+        # without clobbering explicit user opt-outs, Zen mode, or Hearth/UprizeOS/FAIRIES shells.
+        sh_m = str(cfg.get("ui_shell") or "aitheros").strip().lower()
+        is_non_aither_m = sh_m in (
+            "hearth", "family", "seed", "aither-hearth",
+            "uprizeos", "uprize", "activity", "spatial",
+            "fairies", "fairiesos", "fairies.space", "hpc",
+        )
+        if is_non_aither_m:
+            cfg["modules"]["mmo_hotbar"] = False
+        elif is_zen_mode(cfg):
+            if not cfg.get("mmo_hotbar_user_enabled"):
+                cfg["modules"]["mmo_hotbar"] = False
+        elif not cfg.get("mmo_hotbar_user_disabled"):
+            cfg["modules"]["mmo_hotbar"] = True
+        cfg["schema"] = 3
+        dirty = True
+    # One-time migration on aitherd-agent hosts: system aitherd-agent.service owns
+    # 127.0.0.1:9001, so retire the legacy port9001 socat module without clobbering
+    # pre-aitherd peers or explicit opt-ins.
+    eff_agent_active = (
+        bool(aitherd_agent_active)
+        if aitherd_agent_active is not None
+        else ((cfg_path is None or cfg_path == DESKTOP_CFG) and _system_unit_active("aitherd-agent.service"))
+    )
+    if eff_agent_active and not cfg.get("aitherd_port9001_migrated"):
+        if not cfg.get("port9001_user_enabled"):
+            cfg["modules"]["port9001"] = False
+        cfg["aitherd_port9001_migrated"] = True
+        dirty = True
+    return dirty
+
+
 def _batch_units_active(units: Sequence[str]) -> Dict[str, bool]:
     """Query active states for multiple systemd user units in ONE `systemctl --user is-active` call."""
     unit_list = list(dict.fromkeys(str(u) for u in units if u))
@@ -3206,8 +3351,8 @@ def _ensure_spawn(cmd: List[str], log_path: str) -> None:
 _LAST_AWDESK_CONVERGED_PID: Optional[int] = None
 
 
-def _desk_display_prefs(home: Optional[Path] = None) -> tuple[bool, bool]:
-    """Return (want_avatar, want_fairy) from ~/.config/Desk/avatar-dock.json (default both)."""
+def _desk_display_mode_flags(home: Optional[Path] = None) -> tuple[bool, bool, bool]:
+    """Return (want_avatar, want_fairy, want_swarm) from ~/.config/Desk/avatar-dock.json."""
     h = home or HOME
     dock_path = h / ".config" / "Desk" / "avatar-dock.json"
     mode = "both"
@@ -3216,19 +3361,54 @@ def _desk_display_prefs(home: Optional[Path] = None) -> tuple[bool, bool]:
             raw = json.loads(dock_path.read_text(encoding="utf-8", errors="ignore"))
             if isinstance(raw, dict):
                 m = str(raw.get("displayMode") or "both").strip().lower()
-                if m in ("both", "avatar", "fairy", "orb", "off", "none", "hidden"):
+                if m in ("both", "swarm", "avatar", "fairy", "orb", "off", "none", "hidden"):
                     mode = m
         except Exception:
             pass
-    want_avatar = mode in ("both", "avatar")
-    want_fairy = mode in ("both", "fairy", "orb")
+    want_avatar = mode in ("both", "swarm", "avatar")
+    want_fairy = mode in ("both", "swarm", "fairy", "orb")
+    want_swarm = mode == "swarm"
+    return want_avatar, want_fairy, want_swarm
+
+
+def _desk_display_prefs(home: Optional[Path] = None) -> tuple[bool, bool]:
+    """Return (want_avatar, want_fairy) from ~/.config/Desk/avatar-dock.json (default both)."""
+    want_avatar, want_fairy, _want_swarm = _desk_display_mode_flags(home)
     return want_avatar, want_fairy
+
+
+def _desk_avatar_explicitly_enabled(home: Optional[Path] = None) -> bool:
+    """True when Avatar/Both/Swarm is explicitly enabled via avatar-dock.json or fairy_pin."""
+    h = home or HOME
+    dock_path = h / ".config" / "Desk" / "avatar-dock.json"
+    if not dock_path.is_file():
+        return False
+    try:
+        raw = json.loads(dock_path.read_text(encoding="utf-8", errors="ignore"))
+        if not isinstance(raw, dict):
+            return False
+        mode = str(raw.get("displayMode") or "").strip().lower()
+        if mode not in ("both", "avatar", "swarm"):
+            return False
+        if raw.get("explicit") is True:
+            return True
+        # Honor Electron Desk's saved avatar/both/swarm preference when desktop.json has fairy_pin: true
+        dp = h / ".config" / "awnix" / "desktop.json"
+        if dp.is_file():
+            dcfg = json.loads(dp.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(dcfg, dict) and isinstance(dcfg.get("modules"), dict):
+                if dcfg["modules"].get("fairy_pin") is True:
+                    return True
+    except Exception:
+        pass
+    return False
 
 
 def converge_desk_headless_config(home: Optional[Path] = None) -> Dict[str, bool]:
     """Keep legacy Electron Desk in clean headless bridge mode on native awnix Linux.
 
-    Suppresses the duplicate golden orb / 6-dot swarm / amber whisper windows,
+    Suppresses the duplicate golden orb / 6-dot swarm / amber whisper windows unless
+    explicitly enabled (`displayMode: "swarm"` enables multi-fairy swarm orbs),
     sets `cast.json` `overlay.doNotDisturb = true` (which silences Electron OS
     card/P0 toasts even on ostree `/opt/awdesk/resources/app.asar` builds that
     predate `AWDESK_DISABLE_CARD_TOASTS`), and disables the redundant Electron
@@ -3241,7 +3421,7 @@ def converge_desk_headless_config(home: Optional[Path] = None) -> Dict[str, bool
     if comp_path.is_file():
         try:
             raw = json.loads(comp_path.read_text(encoding="utf-8", errors="ignore"))
-            want_avatar, want_fairy = _desk_display_prefs(h)
+            want_avatar, want_fairy, _want_swarm = _desk_display_mode_flags(h)
             if _hypr_mutes_desk_avatar(h):
                 want_avatar = False
             target_hidden = not want_avatar
@@ -3262,11 +3442,11 @@ def converge_desk_headless_config(home: Optional[Path] = None) -> Dict[str, bool
             raw = json.loads(orb_path.read_text(encoding="utf-8", errors="ignore"))
             if isinstance(raw, dict):
                 dirty = False
-                _wa, _wf = _desk_display_prefs(h)
+                _wa, _wf, _ws = _desk_display_mode_flags(h)
                 for k, v in (
                     ("visible", _wf),
-                    ("swarm", False),
-                    ("cluster", False),
+                    ("swarm", _ws),
+                    ("cluster", _ws),
                     ("desktopRing", False),
                     ("autoSpeak", False),
                     ("muteUntil", 4102444800000),
@@ -3377,6 +3557,19 @@ def _find_awdesk_main_pid() -> Optional[int]:
     return None
 
 
+def _awdesk_proc_disable_orb(pid: int) -> Optional[bool]:
+    """Inspect `/proc/<pid>/environ` to see whether running awdesk has AWDESK_DISABLE_ORB truthy."""
+    try:
+        raw = Path(f"/proc/{int(pid)}/environ").read_bytes()
+    except OSError:
+        return None
+    for entry in raw.split(b"\x00"):
+        if entry.startswith(b"AWDESK_DISABLE_ORB="):
+            val = entry.split(b"=", 1)[1].decode("utf-8", "ignore").strip().lower()
+            return val in ("1", "true", "yes", "on")
+    return None
+
+
 def _ensure_headless_awdesk_bridge() -> bool:
     """Keep awdesk running in clean headless `:47931` bridge mode on native awnix.
 
@@ -3392,9 +3585,11 @@ def _ensure_headless_awdesk_bridge() -> bool:
         return False
 
     desk_pid = _find_awdesk_main_pid()
+    _wa_e, _wf_e, _ws_e = _desk_display_mode_flags()
     # If a stale /opt/awdesk/desk is running while a newer user overlay exists,
     # or an atomic swap replaced the running binary on disk ("(deleted)"), upgrade it.
     stale_exe = False
+    env_orb_mismatch = False
     if desk_pid is not None:
         try:
             running_exe = (Path(f"/proc/{desk_pid}/cmdline").read_bytes().split(b"\x00")[0]).decode("utf-8", "ignore")
@@ -3409,11 +3604,20 @@ def _ensure_headless_awdesk_bridge() -> bool:
             )
         except OSError:
             pass
+        running_orb_disabled = _awdesk_proc_disable_orb(desk_pid)
+        if _wf_e and running_orb_disabled is True:
+            env_orb_mismatch = True
 
-    need_restart = bool(stale_exe or changed.get("orb_json") or changed.get("cast_json") or changed.get("companion_json"))
+    need_restart = bool(
+        stale_exe
+        or env_orb_mismatch
+        or changed.get("orb_json")
+        or changed.get("cast_json")
+        or changed.get("companion_json")
+    )
     if desk_pid is not None and not need_restart:
         return False
-    if desk_pid is not None and not stale_exe and desk_pid == _LAST_AWDESK_CONVERGED_PID:
+    if desk_pid is not None and not stale_exe and not env_orb_mismatch and desk_pid == _LAST_AWDESK_CONVERGED_PID:
         return False
 
     if desk_pid is not None:
@@ -3473,17 +3677,9 @@ def _ensure_headless_awdesk_bridge() -> bool:
     env["AWDESK_DISABLE_CARD_TOASTS"] = "1"
     env["AWDESK_DISABLE_TRAY"] = "1"
     env["AWKIT_UNIFIED_SHELL"] = "0"
-    # Always target canonical :8362 (adk-harness.service) when live, overriding any inherited
-    # bootc session AITHER_HARNESS_URL=http://127.0.0.1:10002 so AitherShell, Sessions, and
-    # the Live Context Bar share the exact same daemon as awcopilot and awsh.
-    try:
-        import socket as _sock
-        with _sock.create_connection(("127.0.0.1", 8362), timeout=0.15):
-            env["AITHER_HARNESS_URL"] = "http://127.0.0.1:8362"
-            env["AWDESK_HARNESS_URL"] = "http://127.0.0.1:8362"
-            env["AWNIX_HARNESS_PORT"] = "8362"
-    except OSError:
-        pass
+    # Prefer per-UID Unix-first aitherd-user (user.sock + stt.sock), falling back cleanly
+    # to legacy :8362 (adk-harness.service) when user.sock is absent.
+    _resolve_aitherd_user_env(env)
     launch_cmd = [str(desk_bin), f"--ozone-platform={env.get('AWDESK_OZONE_PLATFORM', 'x11')}", "--background"]
     if shutil.which("systemd-run"):
         # Place awdesk in its own transient user scope so restarting aither-desktop.service
@@ -3509,67 +3705,319 @@ def _ensure_headless_awdesk_bridge() -> bool:
         return False
 
 
+def _inspect_private_unix_sock(
+    sock_path: Path, expected_uid: Optional[int] = None
+) -> Tuple[bool, str]:
+    """Validate ``sock_path`` and its parent dir strictly via ``os.lstat``.
+
+    Mirrors ``adk.aitherd.client.validate_user_sock``:
+      - ``(True, "ok")`` iff ``sock_path`` is a real non-symlink Unix socket
+        owned by ``expected_uid`` with mode ``& 0o077 == 0``, AND its parent
+        directory is a real non-symlink directory owned by ``expected_uid``
+        with mode ``& 0o022 == 0``.
+      - ``(False, "missing")`` when ``sock_path`` does not exist on disk.
+      - ``(False, reason)`` when present but unsafe/tampered.
+    """
+    try:
+        st = os.lstat(sock_path)
+    except FileNotFoundError:
+        return False, "missing"
+    except NotADirectoryError:
+        return False, "unsafe_parent:not_a_dir"
+    except OSError as exc:
+        return False, f"stat_failed:{exc}"
+
+    if stat.S_ISLNK(st.st_mode):
+        return False, "symlink_refused"
+    if not stat.S_ISSOCK(st.st_mode):
+        return False, "not_a_socket"
+    mode = stat.S_IMODE(st.st_mode)
+    if (mode & 0o077) != 0:
+        return False, f"unsafe_mode:{oct(mode)}"
+    want_uid = os.getuid() if expected_uid is None else int(expected_uid)
+    if st.st_uid != want_uid:
+        return False, f"wrong_uid:{st.st_uid}!=expected:{want_uid}"
+
+    try:
+        pst = os.lstat(sock_path.parent)
+    except OSError as exc:
+        return False, f"unsafe_parent:stat_failed:{exc}"
+    if stat.S_ISLNK(pst.st_mode):
+        return False, "unsafe_parent:symlink_refused"
+    if not stat.S_ISDIR(pst.st_mode):
+        return False, "unsafe_parent:not_a_dir"
+    pmode = stat.S_IMODE(pst.st_mode)
+    if (pmode & 0o022) != 0:
+        return False, f"unsafe_parent:mode:{oct(pmode)}"
+    if pst.st_uid != want_uid:
+        return False, f"unsafe_parent:wrong_uid:{pst.st_uid}!=expected:{want_uid}"
+    return True, "ok"
+
+
+def _validate_private_unix_sock(sock_path: Path, expected_uid: Optional[int] = None) -> bool:
+    """Return True iff ``sock_path`` and its parent dir pass strict ``os.lstat`` validation."""
+    ok, _ = _inspect_private_unix_sock(sock_path, expected_uid=expected_uid)
+    return ok
+
+
+def _probe_pty_harness_health(port: int, timeout: float = 0.25) -> bool:
+    """Return True when ``127.0.0.1:<port>/health`` is a live PTY ``aithershell-harness`` daemon.
+
+    ``aitherd-user`` (:10001/harness) serves a metadata-only ``_LocalHarnessRuntime`` stub
+    whose ``/sessions/<id>/events`` and ``/stream`` SSE endpoints return HTTP 404.
+    When the real PTY ``aithershell-harness`` (:8362) is live, AitherShell / awdesk MUST
+    route harness URLs to :8362 while still exporting ``AITHERD_USER_SOCK`` / ``AWNIX_USER_PORT``.
+    """
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{int(port)}/health", method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return False
+            data = json.loads(resp.read(8192).decode("utf-8", errors="ignore") or "{}")
+    except Exception:
+        return False
+    if not isinstance(data, dict) or not data.get("ok"):
+        return False
+    if data.get("service") == "aithershell-harness":
+        return True
+    installed = data.get("harnesses_installed")
+    return isinstance(installed, list) and ("terminal" in installed or "awsh" in installed)
+
+
+def _resolve_aitherd_user_env(
+    env: Dict[str, str],
+    *,
+    runtime_dir: Optional[Path] = None,
+    uid: Optional[int] = None,
+    legacy_harness_port: int = 8362,
+) -> str:
+    """Prefer validated ``aitherd-user`` ``user.sock`` (plus ``stt.sock``), falling back to :8362.
+
+    Fails closed (returns ``"unsafe"`` without setting legacy ``:8362`` env vars)
+    whenever ``user.sock`` or ``stt.sock`` exists on disk but fails strict socket
+    or parent-directory validation. Only falls back to ``"legacy-8362"`` when
+    ``user.sock`` is genuinely missing or stale/refused.
+    """
+    eff_uid = os.getuid() if uid is None else int(uid)
+    rt = runtime_dir if runtime_dir is not None else Path(
+        env.get("XDG_RUNTIME_DIR") or f"/run/user/{eff_uid}"
+    )
+    user_sock = Path((env.get("AITHERD_USER_SOCK") or "").strip() or (rt / "aither" / "user.sock"))
+    stt_sock = Path((env.get("AWNIX_STT_SOCK") or "").strip() or (rt / "aither" / "stt.sock"))
+
+    user_ok, user_reason = _inspect_private_unix_sock(user_sock, expected_uid=eff_uid)
+    stt_ok, stt_reason = _inspect_private_unix_sock(stt_sock, expected_uid=eff_uid)
+
+    # Fail closed on any tampered/unsafe socket or parent directory — NEVER downgrade silently.
+    if (not user_ok and user_reason != "missing") or (not stt_ok and stt_reason != "missing"):
+        return "unsafe"
+
+    if stt_ok:
+        env["AWNIX_STT_SOCK"] = str(stt_sock)
+
+    if user_ok and hasattr(socket, "AF_UNIX"):
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        probe.settimeout(0.15)
+        try:
+            probe.connect(str(user_sock))
+            default_uport = (
+                10000 + (eff_uid - 1000) * 2 + 1 if 1000 <= eff_uid < 6000 else 10001
+            )
+            raw_uport = (env.get("AWNIX_USER_PORT") or "").strip()
+            uport = int(raw_uport) if raw_uport.isdigit() else default_uport
+            env["AITHERD_USER_SOCK"] = str(user_sock)
+            env["AWNIX_USER_PORT"] = str(uport)
+            if _probe_pty_harness_health(int(legacy_harness_port)):
+                env["AITHER_HARNESS_URL"] = f"http://127.0.0.1:{int(legacy_harness_port)}"
+                env["AWDESK_HARNESS_URL"] = f"http://127.0.0.1:{int(legacy_harness_port)}"
+                env["AWNIX_HARNESS_PORT"] = str(int(legacy_harness_port))
+            else:
+                env["AITHER_HARNESS_URL"] = f"http://127.0.0.1:{uport}/harness"
+                env["AWDESK_HARNESS_URL"] = f"http://127.0.0.1:{uport}/harness"
+                env["AWNIX_HARNESS_PORT"] = str(uport)
+            return "uds"
+        except OSError:
+            pass
+        finally:
+            probe.close()
+
+    try:
+        with socket.create_connection(("127.0.0.1", int(legacy_harness_port)), timeout=0.15):
+            env["AITHER_HARNESS_URL"] = f"http://127.0.0.1:{int(legacy_harness_port)}"
+            env["AWDESK_HARNESS_URL"] = f"http://127.0.0.1:{int(legacy_harness_port)}"
+            env["AWNIX_HARNESS_PORT"] = str(int(legacy_harness_port))
+            return "legacy-8362"
+    except OSError:
+        return "unmodified"
+
+
 def _hypr_mutes_desk_avatar(home: Optional[Path] = None) -> bool:
-    """Return True when Hyprland conf.d explicitly mutes Desk avatar ('Aither'/'AitherOS') to prevent click-eating."""
+    """Return True when Hyprland conf.d explicitly mutes Desk avatar ('Aither'/'AitherOS') to prevent click-eating.
+
+    If the user explicitly enabled Avatar/Both via the Companion toggle
+    (``avatar-dock.json`` ``explicit: true``), honor the user's explicit choice
+    instead of permanently banishing the Avatar window.
+    """
+    if _desk_avatar_explicitly_enabled(home):
+        return False
     h = home or HOME
     conf = h / ".config" / "hypr" / "conf.d" / "72-desk-avatar-clickthrough.conf"
     if not conf.is_file():
         return False
     try:
-        txt = conf.read_text(encoding="utf-8", errors="ignore")
-        return "special:desk-nudge-muted" in txt and "AitherOS" in txt
+        active_lines = [
+            ln.strip()
+            for ln in conf.read_text(encoding="utf-8", errors="ignore").splitlines()
+            if ln.strip() and not ln.lstrip().startswith("#")
+        ]
+        active_txt = "\n".join(active_lines)
+        return "special:desk-nudge-muted" in active_txt and "AitherOS" in active_txt
     except OSError:
         return False
 
 
-def _enforce_fairy_pins() -> int:
-    env = _hypr_env()
+def _clamp_overlay_to_monitor(
+    client: Dict[str, Any],
+    monitors: Optional[List[Dict[str, Any]]],
+    *,
+    margin: int = 16,
+) -> Optional[Tuple[int, int]]:
+    """Return clamped logical `(x, y)` if a floating overlay client sits outside its monitor work area."""
+    at = client.get("at")
+    sz = client.get("size")
+    if not (isinstance(at, (list, tuple)) and len(at) >= 2 and isinstance(sz, (list, tuple)) and len(sz) >= 2):
+        return None
+    try:
+        cx, cy = int(at[0]), int(at[1])
+        cw, ch = max(1, int(sz[0])), max(1, int(sz[1]))
+    except (TypeError, ValueError):
+        return None
+    mons = [m for m in (monitors or []) if isinstance(m, dict)]
+    if not mons:
+        return None
+    mon_id = client.get("monitor")
+    mon = next((m for m in mons if m.get("id") == mon_id), None)
+    if mon is None:
+        mon = next((m for m in mons if m.get("focused")), mons[0])
+    if _awnix_wm is not None and hasattr(_awnix_wm, "_monitor_logical_rect"):
+        mx, my, mw, mh, res = _awnix_wm._monitor_logical_rect(mon)
+    else:
+        sc = float(mon.get("scale") or 1.0)
+        if sc <= 0:
+            sc = 1.0
+        for num, den in ((4, 3), (5, 3), (5, 4), (3, 2), (7, 4)):
+            if abs(sc - (num / den)) < 0.006:
+                sc = num / den
+                break
+        transform = int(mon.get("transform") or 0)
+        raw_w = mon.get("height") if (transform % 2 == 1) else mon.get("width")
+        raw_h = mon.get("width") if (transform % 2 == 1) else mon.get("height")
+        mx, my = int(mon.get("x") or 0), int(mon.get("y") or 0)
+        mw = max(320, int(round(float(raw_w or 1920) / sc)))
+        mh = max(240, int(round(float(raw_h or 1080) / sc)))
+        res_raw = mon.get("reserved") or [8, 32, 0, 56]
+        res = [int(res_raw[i]) if i < len(res_raw) else 0 for i in range(4)]
+    work_l = mx + max(0, int(res[0]))
+    work_t = my + max(0, int(res[1]))
+    work_r = mx + mw - max(0, int(res[2]))
+    work_b = my + mh - max(0, int(res[3]))
+    max_x = max(work_l, work_r - cw - margin)
+    max_y = max(work_t, work_b - ch - margin)
+    if work_l <= cx and (cx + cw) <= work_r and work_t <= cy and (cy + ch) <= work_b:
+        return None
+    nx = max(work_l, min(max_x, cx))
+    ny = max(work_t, min(max_y, cy))
+    return (nx, ny)
+
+
+def _enforce_fairy_pins(home: Optional[Path] = None) -> int:
+    _env = _hypr_env()
     pinned = 0
-    want_avatar, want_fairy = _desk_display_prefs()
-    if _hypr_mutes_desk_avatar():
+    want_avatar, want_fairy, want_swarm = _desk_display_mode_flags(home)
+    if _hypr_mutes_desk_avatar(home):
         want_avatar = False
-    muted_titles = {"Aither swarm", "Aither nudge", "Needs you"}
+    muted_titles = {"Aither nudge", "Needs you"}
     visible_desk_titles = set()
     if want_avatar:
         visible_desk_titles.update({"Aither", "AitherOS"})
     elif not is_unified_shell_enabled():
         muted_titles.update({"Aither", "AitherOS"})
     if want_fairy:
-        visible_desk_titles.add("Aither spirit")
+        visible_desk_titles.update({"Aither spirit", "Aither pinned fairy"})
     elif not is_unified_shell_enabled():
         muted_titles.add("Aither spirit")
+    if want_swarm:
+        visible_desk_titles.add("Aither swarm")
+    elif not is_unified_shell_enabled():
+        muted_titles.add("Aither swarm")
+    if _awnix_wm is None:
+        return 0
     try:
-        out = subprocess.check_output(["hyprctl", "clients", "-j"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=1.5)
-        for c in json.loads(out or "[]"):
+        batch_cmds: List[str] = []
+        aw_ws: Optional[str] = None
+        monitors: Optional[List[Dict[str, Any]]] = None
+        for c in (_awnix_wm.list_clients() or []):
             title = str(c.get("title") or "")
             cls = str(c.get("class") or "").lower()
             addr = c.get("address")
-            if title == "Aither pinned fairy" and not c.get("pinned") and addr:
-                subprocess.run(["hyprctl", "dispatch", "pin", f"address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-                subprocess.run(["hyprctl", "dispatch", "alterzorder", f"top,address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-                pinned += 1
-            elif cls == "desk" and title in visible_desk_titles and addr:
+            if title == "Aither pinned fairy" and addr:
                 ws_name = str((c.get("workspace") or {}).get("name") or "")
                 if ws_name == "special:desk-nudge-muted":
-                    try:
-                        aw = json.loads(subprocess.check_output(["hyprctl", "activeworkspace", "-j"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=1.0) or "{}")
-                        target_ws = str(aw.get("id") or "1")
-                    except Exception:
-                        target_ws = "1"
-                    subprocess.run(["hyprctl", "dispatch", "movetoworkspacesilent", f"{target_ws},address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                    if aw_ws is None:
+                        try:
+                            aw = _awnix_wm.hypr_json(["activeworkspace"]) or {}
+                            aw_ws = str(aw.get("id") or "1")
+                        except Exception:
+                            aw_ws = "1"
+                    batch_cmds.append(f"dispatch movetoworkspacesilent {aw_ws},address:{addr}")
                 if not c.get("floating"):
-                    subprocess.run(["hyprctl", "dispatch", "setfloating", f"address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                    batch_cmds.append(f"dispatch setfloating address:{addr}")
                 if not c.get("pinned"):
-                    subprocess.run(["hyprctl", "dispatch", "pin", f"address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                    batch_cmds.append(f"dispatch pin address:{addr}")
+                    batch_cmds.append(f"dispatch alterzorder top,address:{addr}")
                     pinned += 1
-            elif cls == "desk" and title in muted_titles and addr:
+                if monitors is None:
+                    try:
+                        monitors = _awnix_wm.hypr_json(["monitors"]) or []
+                    except Exception:
+                        monitors = []
+                clamped = _clamp_overlay_to_monitor(c, monitors)
+                if clamped is not None:
+                    batch_cmds.append(f"dispatch movewindowpixel exact {clamped[0]} {clamped[1]},address:{addr}")
+            elif cls in ("desk", "aitheros") and title in visible_desk_titles and addr:
+                ws_name = str((c.get("workspace") or {}).get("name") or "")
+                if ws_name == "special:desk-nudge-muted":
+                    if aw_ws is None:
+                        try:
+                            aw = _awnix_wm.hypr_json(["activeworkspace"]) or {}
+                            aw_ws = str(aw.get("id") or "1")
+                        except Exception:
+                            aw_ws = "1"
+                    batch_cmds.append(f"dispatch movetoworkspacesilent {aw_ws},address:{addr}")
+                if not c.get("floating"):
+                    batch_cmds.append(f"dispatch setfloating address:{addr}")
+                if not c.get("pinned"):
+                    batch_cmds.append(f"dispatch pin address:{addr}")
+                    batch_cmds.append(f"dispatch alterzorder top,address:{addr}")
+                    pinned += 1
+                if monitors is None:
+                    try:
+                        monitors = _awnix_wm.hypr_json(["monitors"]) or []
+                    except Exception:
+                        monitors = []
+                clamped = _clamp_overlay_to_monitor(c, monitors)
+                if clamped is not None:
+                    batch_cmds.append(f"dispatch movewindowpixel exact {clamped[0]} {clamped[1]},address:{addr}")
+            elif cls in ("desk", "aitheros") and title in muted_titles and addr:
                 ws_name = str((c.get("workspace") or {}).get("name") or "")
                 is_pinned = bool(c.get("pinned"))
                 if ws_name != "special:desk-nudge-muted" or is_pinned:
                     if is_pinned:
-                        subprocess.run(["hyprctl", "dispatch", "pin", f"address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                        batch_cmds.append(f"dispatch pin address:{addr}")
                     if ws_name != "special:desk-nudge-muted":
-                        subprocess.run(["hyprctl", "dispatch", "movetoworkspacesilent", f"special:desk-nudge-muted,address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                        batch_cmds.append(f"dispatch movetoworkspacesilent special:desk-nudge-muted,address:{addr}")
+        if batch_cmds:
+            _awnix_wm.hypr_batch(batch_cmds)
     except Exception:
         pass
     return pinned
@@ -4354,7 +4802,24 @@ def reconcile_modules(
     cur_shell_svc = str(cfg.get("ui_shell") or "aitheros").strip().lower()
     is_uprize_shell = cur_shell_svc in ("uprizeos", "uprize", "activity", "spatial")
     is_hearth_shell = cur_shell_svc in ("hearth", "family", "seed", "aither-hearth")
-    is_aitheros_shell = (not is_hearth_shell) and (not is_uprize_shell)
+    is_fairies_shell = cur_shell_svc in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc")
+    is_aitheros_shell = (not is_hearth_shell) and (not is_uprize_shell) and (not is_fairies_shell)
+
+    spatial_units = [
+        "awnix-a2ui-host.service",
+        "awdive.service",
+        "awnix-stt.service",
+        "awnix-stt-shim.service",
+        "awnix-fairy-voice.service",
+        "awnix-xr.service",
+        "awnix-xr-overlay.service",
+    ]
+    installed_home: List[str] = []
+    installed_spatial: List[str] = []
+    if is_hearth_shell:
+        installed_home, _ = _find_installed_user_units(["awnix-gobbonet.service"])
+    elif is_uprize_shell:
+        installed_spatial, _ = _find_installed_user_units(spatial_units)
 
     managed_units = [
         "awnix-waybar-top.service",
@@ -4367,8 +4832,17 @@ def reconcile_modules(
         "awnix-mmo-hotbar.service",
         "awnix-right-handle.service",
         "awnix-stage.service",
+        "awnix-shell-ui.service",
+        *installed_home,
+        *installed_spatial,
     ]
     active_map = dict(unit_states) if unit_states is not None else _batch_units_active(managed_units)
+    aitherd_agent_owns_9001 = (
+        bool(unit_states.get("system:aitherd-agent.service", False))
+        if unit_states is not None
+        else _system_unit_active("aitherd-agent.service")
+    )
+    shell_ui_consolidated = bool(active_map.get("awnix-shell-ui.service", False))
     units_to_stop: List[str] = []
     units_to_start: List[str] = []
 
@@ -4412,9 +4886,9 @@ def reconcile_modules(
         bool(mods.get("canvas", True))
         and (not is_uprize_shell)
         and (not zen)
-        and (is_hearth_shell or (not use_legacy_cairo and has_hearth_bin))
+        and (is_hearth_shell or is_fairies_shell or (not use_legacy_cairo and has_hearth_bin))
     )
-    want_canvas = bool(mods.get("canvas", True)) and (not is_uprize_shell) and (not is_hearth_shell) and (not want_hearth_bg) and (not zen)
+    want_canvas = bool(mods.get("canvas", True)) and (not is_uprize_shell) and (not is_hearth_shell) and (not is_fairies_shell) and (not want_hearth_bg) and (not zen)
 
     if want_canvas:
         if not active_map.get("awnix-desktop-canvas.service"):
@@ -4447,8 +4921,13 @@ def reconcile_modules(
         _kill_matching_procs(r"awnix-hearth-desktop(?:\s|$)")
         st["hearth_desktop"] = False
 
-    # 2. Port 9001 local-node bridge
-    if mods.get("port9001", True):
+    # 2. Port 9001 local-node bridge (superseded when system aitherd-agent.service owns :9001)
+    if aitherd_agent_owns_9001:
+        if active_map.get("awnix-agent-port9001.service"):
+            units_to_stop.append("awnix-agent-port9001.service")
+        st["port9001"] = False
+        st["port9001_owner"] = "aitherd-agent.service"
+    elif mods.get("port9001", True):
         if not active_map.get("awnix-agent-port9001.service"):
             units_to_start.append("awnix-agent-port9001.service")
         st["port9001"] = True
@@ -4457,8 +4936,8 @@ def reconcile_modules(
             units_to_stop.append("awnix-agent-port9001.service")
         st["port9001"] = False
 
-    # 3. Touchpad gestures
-    if mods.get("gestures", True):
+    # 3. Touchpad gestures & Edition-default AI / Spatial OS services
+    if mods.get("gestures", True) or is_uprize_shell:
         if not active_map.get("awnix-gestures.service"):
             units_to_start.append("awnix-gestures.service")
         st["gestures"] = True
@@ -4467,10 +4946,51 @@ def reconcile_modules(
             units_to_stop.append("awnix-gestures.service")
         st["gestures"] = False
 
+    if is_hearth_shell:
+        st["default_ai"] = "gobbonet"
+        for u in installed_home:
+            if not active_map.get(u):
+                units_to_start.append(u)
+        st["gobbonet"] = bool(installed_home)
+    elif is_aitheros_shell:
+        st["default_ai"] = "awcopilot"
+        if not unified:
+            if shell_ui_consolidated:
+                st["awcopilot_rail"] = True
+                st["shell_ui_consolidated"] = True
+            else:
+                installed_cop, _ = _find_installed_user_units(["awnix-right-handle.service"])
+                for u in installed_cop:
+                    if not active_map.get(u):
+                        units_to_start.append(u)
+                st["awcopilot_rail"] = bool(installed_cop)
+    elif is_uprize_shell:
+        st["default_ai"] = "spatial-agentic"
+        for u in installed_spatial:
+            if not active_map.get(u):
+                units_to_start.append(u)
+        st["spatial_controls"] = {
+            "gestures": True,
+            "voice": True,
+            "a2ui": "awnix-a2ui-host.service" in installed_spatial,
+            "mcp_to_ui": True,
+            "awkit": True,
+            "xr": "awnix-xr.service" in installed_spatial,
+        }
+    elif is_fairies_shell:
+        st["default_ai"] = "awzeal-cluster"
+        st["hpc_url"] = "http://127.0.0.1:47942/hpc"
+
     if not unified:
-        # 3b. Stage Manager daemon (awnix-stage): active in AitherOS, UprizeOS, AND Zen Mode;
-        # only Hearth stops Stage Manager (gracefully restoring staged windows first).
-        want_stage = not is_hearth_shell
+        # 3b. Stage Manager daemon (awnix-stage): active in AitherOS, UprizeOS, AND Zen Mode
+        # (regardless of underlying ui_shell); only non-Zen Hearth stops Stage Manager by default,
+        # and NEVER murders an explicit user Stage Manager opt-in (`hearth_opt_in`).
+        eff_home = (
+            cfg_dir.parent.parent
+            if (cfg_dir is not None and cfg_dir.name == "awnix" and cfg_dir.parent.name == ".config")
+            else HOME
+        )
+        want_stage = zen or (not is_hearth_shell) or _stage_hearth_opt_in(eff_home)
         if want_stage:
             installed_stage, _ = _find_installed_user_units(["awnix-stage.service"])
             if installed_stage and not active_map.get("awnix-stage.service"):
@@ -4478,12 +4998,12 @@ def reconcile_modules(
             st["stage"] = bool(installed_stage or active_map.get("awnix-stage.service"))
         else:
             if active_map.get("awnix-stage.service"):
-                _graceful_stop_stage(home=HOME)
+                _graceful_stop_stage(home=eff_home)
                 units_to_stop.append("awnix-stage.service")
             _kill_matching_procs(r"awnix-stage(?:\s|$)")
             st["stage"] = False
 
-        # 4. MMO Hotbar / Action Bar — Optional (OFF by default across all OS modes; works in both Zen & Command once opted in)
+        # 4. MMO Hotbar / Action Bar — ON by default for AitherOS Command (opt-out via GUI; opt-in in Zen)
         hb_pid = _proc_running(r"awnix-mmo-hotbar(?:\s|$)")
         want_hotbar = _is_hotbar_wanted(cfg, has_hotbar_bin=True) and is_aitheros_shell
         if want_hotbar:
@@ -4509,6 +5029,7 @@ def reconcile_modules(
                     and (not bool(cfg.get("bottom_dock_user_disabled", False)))
                     and (not is_hearth_shell)
                     and (not is_uprize_shell)
+                    and (not is_fairies_shell)
                 )
             else:
                 want_mod = bool(mods.get(key, default_on)) and is_aitheros_shell and (not zen)
@@ -4539,16 +5060,24 @@ def reconcile_modules(
                 st[key] = False
 
         rh_pid = _proc_running("awnix-shell-mode --right-handle")
-        want_right_handle = is_aitheros_shell and (not zen) and (bool(mods.get("right_rail", True)) or True)
+        want_right_handle = (
+            is_aitheros_shell
+            and (not zen)
+            and (not shell_ui_consolidated)
+            and (bool(mods.get("right_rail", True)) or True)
+        )
         if want_right_handle:
             if not rh_pid:
                 _ensure_spawn([str(HOME / ".local/bin/awnix-shell-mode"), "--right-handle"], "/tmp/awnix-shell-right.log")
                 rh_pid = _proc_running("awnix-shell-mode --right-handle")
         else:
-            if active_map.get("awnix-right-handle.service"):
+            if (not shell_ui_consolidated) and active_map.get("awnix-right-handle.service"):
                 units_to_stop.append("awnix-right-handle.service")
             _kill_matching_procs("awnix-shell-mode --right-handle")
-        st["right_rail"] = want_right_handle and bool(mods.get("right_rail", True)) and bool(rh_pid)
+        st["right_rail"] = (
+            (shell_ui_consolidated and is_aitheros_shell and not zen)
+            or (want_right_handle and bool(mods.get("right_rail", True)) and bool(rh_pid))
+        )
 
     # Execute ALL unit stops in ONE batched --no-block call, then ALL unit starts in ONE batched --no-block call!
     if units_to_stop:
@@ -4762,7 +5291,7 @@ def create_daemon_server(
 
         if flags.get("restart_theme_surfaces"):
             sh = str(flags.get("restart_theme_shell") or cur_shell)
-            _restart_live_theme_surfaces(HOME / ".local/bin", ui_shell=sh)
+            _restart_live_theme_surfaces(HOME / ".local/bin", ui_shell=sh, is_zen=is_zen, home=HOME)
 
         return new_mods
 
@@ -4874,6 +5403,9 @@ def create_daemon_server(
                 sync_awdive=False,
             )
 
+    def _is_trusted_origin(origin: str) -> bool:
+        return bool(_allowed_origin(origin))
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             return
@@ -4944,7 +5476,11 @@ def create_daemon_server(
                 return {}
             try:
                 raw = self.rfile.read(clen)
-                data = json.loads(raw.decode("utf-8"))
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return None
+            try:
+                text = raw.decode("utf-8")
+                data = json.loads(text) if text.strip() else {}
             except (UnicodeDecodeError, ValueError, RecursionError):
                 self._send(400, b'{"ok":false,"error":"invalid json"}')
                 return None
@@ -4962,6 +5498,11 @@ def create_daemon_server(
             origin = (self.headers.get("Origin") or "").strip()
             allow = _allowed_origin(origin) if origin else ""
             try:
+                if origin and not allow:
+                    self.send_response(403)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 self.send_response(204)
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Content-Type-Options", "nosniff")
@@ -4973,6 +5514,7 @@ def create_daemon_server(
                     self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Internal-Key")
                     if self.headers.get("Access-Control-Request-Private-Network") == "true":
                         self.send_header("Access-Control-Allow-Private-Network", "true")
+                self.send_header("Content-Length", "0")
                 self.end_headers()
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
@@ -5049,8 +5591,20 @@ def create_daemon_server(
             else:
                 self._send(404, b'{"error":"not found"}')
 
+        def _is_trusted_post_origin(self) -> bool:
+            sec_fetch = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_fetch == "cross-site":
+                return False
+            origin = str(self.headers.get("Origin") or "").strip()
+            if not origin:
+                return True
+            return _is_trusted_origin(origin)
+
         def do_POST(self) -> None:
             if not self._check_request_security():
+                return
+            if not self._is_trusted_post_origin():
+                self._send(403, b'{"ok":false,"error":"forbidden origin"}', emit_cors=False)
                 return
             if not self._check_json_content_type():
                 return
@@ -5067,16 +5621,32 @@ def create_daemon_server(
                 data = self._read_json_post_body()
                 if data is None:
                     return
+                if path == "/gpu/lease/acquire":
+                    raw_vram = data.get("vram_mb")
+                    if raw_vram is None:
+                        vram_mb = 2048
+                    elif isinstance(raw_vram, bool):
+                        self._send(400, b'{"ok":false,"error":"invalid vram_mb"}')
+                        return
+                    elif isinstance(raw_vram, int):
+                        vram_mb = raw_vram
+                    elif isinstance(raw_vram, str) and raw_vram.strip():
+                        try:
+                            vram_mb = int(raw_vram.strip())
+                        except ValueError:
+                            self._send(400, b'{"ok":false,"error":"invalid vram_mb"}')
+                            return
+                    else:
+                        self._send(400, b'{"ok":false,"error":"invalid vram_mb"}')
+                        return
+                    if vram_mb <= 0:
+                        self._send(400, b'{"ok":false,"error":"invalid vram_mb"}')
+                        return
                 with lock:
                     leases = state.setdefault("gpu_leases", {})
                     if path == "/gpu/lease/acquire":
                         import secrets as _sec
                         tok = _sec.token_hex(16)
-                        try:
-                            vram_mb = int(data.get("vram_mb") or 2048)
-                        except (TypeError, ValueError):
-                            self._send(400, b'{"ok":false,"error":"invalid vram_mb"}')
-                            return
                         leases[tok] = {
                             "token": tok,
                             "vram_mb": vram_mb,
@@ -5205,8 +5775,8 @@ def create_daemon_server(
                                         state["config"]["mmo_hotbar_user_disabled"] = True
                     elif ui_shell_changed:
                         cur_sh_new = str(state["config"].get("ui_shell") or "aitheros")
-                        if cur_sh_new in ("hearth", "uprizeos"):
-                            # Neither Hearth nor UprizeOS spawns AitherOS MMO hotbar or AitherOS rails
+                        if cur_sh_new in ("hearth", "uprizeos", "fairies"):
+                            # Neither Hearth, UprizeOS, nor FAIRIES spawns AitherOS MMO hotbar or AitherOS rails
                             state["config"]["modules"]["left_rail"] = False
                             state["config"]["modules"]["right_rail"] = False
                             state["config"]["modules"]["mmo_hotbar"] = False
@@ -5214,9 +5784,16 @@ def create_daemon_server(
                             state["config"]["modules"]["canvas"] = not is_zen_mode(state["config"])
                         elif not is_zen_mode(state["config"]):
                             state["config"]["modules"]["left_rail"] = True
-                            state["config"]["modules"]["mmo_hotbar"] = bool(state["config"].get("mmo_hotbar_user_enabled", False))
+                            state["config"]["modules"]["mmo_hotbar"] = not bool(state["config"].get("mmo_hotbar_user_disabled", False))
                             state["config"]["modules"]["bottom_dock"] = bool(state["config"].get("bottom_dock_user_enabled", False))
                             state["config"]["modules"]["canvas"] = True
+                    if ui_shell_changed and str(state["config"].get("ui_shell") or "") == "hearth" and not is_zen_mode(state["config"]):
+                        eff_h_cfg = (
+                            eff_cfg_path.parent.parent.parent
+                            if (eff_cfg_path.parent.name == "awnix" and eff_cfg_path.parent.parent.name == ".config")
+                            else HOME
+                        )
+                        _clear_stage_hearth_opt_in(home=eff_h_cfg)
                     theme_changed = isinstance(data.get("theme"), dict)
                     if theme_changed:
                         _merge_theme_patch(state["config"], data["theme"])
@@ -5257,7 +5834,7 @@ def create_daemon_server(
                     if raw_tgt == "zen":
                         state["config"]["layout_mode"] = "zen"
                         cur_sh_low = cur_sh.strip().lower()
-                        is_non_aither_sh = cur_sh_low in ("hearth", "family", "seed", "aither-hearth", "uprizeos", "uprize", "activity", "spatial")
+                        is_non_aither_sh = cur_sh_low in ("hearth", "family", "seed", "aither-hearth", "uprizeos", "uprize", "activity", "spatial", "fairies", "fairiesos", "fairies.space", "hpc")
                         want_hotbar = (
                             (not is_non_aither_sh)
                             and bool(state["config"].get("mmo_hotbar_user_enabled", False))
@@ -5296,10 +5873,17 @@ def create_daemon_server(
                         stage_meta = PROGRESSION_STAGES[resolved]
                         preset_n = stage_meta["preset"]
                         state["config"]["ui_shell"] = resolved
-                        state["config"]["ui_mode"] = "hearth" if resolved == "hearth" else ("activity" if resolved == "uprizeos" else "power")
+                        state["config"]["ui_mode"] = "hearth" if resolved == "hearth" else ("activity" if resolved == "uprizeos" else ("fairies" if resolved == "fairies" else "power"))
                         state["config"]["layout_mode"] = "command"
-                        if resolved in ("hearth", "uprizeos"):
-                            # mmo_hotbar & AitherOS rails are for AitherOS Pro ONLY (never Hearth or UprizeOS!)
+                        if resolved == "hearth":
+                            eff_h_stage = (
+                                eff_cfg_path.parent.parent.parent
+                                if (eff_cfg_path.parent.name == "awnix" and eff_cfg_path.parent.parent.name == ".config")
+                                else HOME
+                            )
+                            _clear_stage_hearth_opt_in(home=eff_h_stage)
+                        if resolved in ("hearth", "uprizeos", "fairies"):
+                            # mmo_hotbar & AitherOS rails are for AitherOS Pro ONLY (never Hearth, UprizeOS, or FAIRIES!)
                             state["config"]["modules"]["left_rail"] = False
                             state["config"]["modules"]["right_rail"] = False
                             state["config"]["modules"]["mmo_hotbar"] = False
@@ -5307,7 +5891,7 @@ def create_daemon_server(
                             state["config"]["modules"]["canvas"] = True
                         else:
                             state["config"]["modules"]["left_rail"] = True
-                            state["config"]["modules"]["mmo_hotbar"] = bool(state["config"].get("mmo_hotbar_user_enabled", False))
+                            state["config"]["modules"]["mmo_hotbar"] = not bool(state["config"].get("mmo_hotbar_user_disabled", False))
                             state["config"]["modules"]["bottom_dock"] = bool(state["config"].get("bottom_dock_user_enabled", False))
                             state["config"]["modules"]["canvas"] = True
                         if preset_n in PRESETS:
@@ -5328,7 +5912,7 @@ def create_daemon_server(
                             sync_awdive=True,
                             close_web_overlay=True,
                             zen_web_overlay=False,
-                            poke_hearth=(resolved in ("hearth", "aitheros")),
+                            poke_hearth=(resolved in ("hearth", "aitheros", "fairies")),
                         )
                         body = {
                             **get_progression_stage_status(state["config"]),
@@ -5503,6 +6087,10 @@ def _api(method: str, path: str, payload: Optional[Dict[str, Any]] = None) -> Op
         return None
 
 
+_API_DEFAULT = _api
+_SUBPROCESS_RUN_DEFAULT = subprocess.run
+
+
 def _wait_surface_ready(
     health_url: str,
     layer_namespace: str,
@@ -5615,7 +6203,7 @@ def _raise_zen_outer_shell_if_empty(*, port: int = 47931, timeout: float = 0.6) 
             else:
                 cls = str(c.get("class") or "").lower()
                 title = str(c.get("title") or "")
-                if "local-handoff" in cls or title.startswith("Aither taskbar"):
+                if title.startswith("Aither taskbar"):
                     continue
             return False  # workspace already has a real window; do not steal focus
         import urllib.request
@@ -5712,7 +6300,7 @@ def apply_layout_command(
         else:
             cfg["modules"]["left_rail"] = True
             cfg["modules"]["right_rail"] = False
-            cfg["modules"]["mmo_hotbar"] = bool(cfg.get("mmo_hotbar_user_enabled", False))
+            cfg["modules"]["mmo_hotbar"] = not bool(cfg.get("mmo_hotbar_user_disabled", False))
             cfg["modules"]["bottom_dock"] = bool(cfg.get("bottom_dock_user_enabled", False))
             cfg["modules"]["canvas"] = True
 
@@ -5759,19 +6347,15 @@ def apply_layout_command(
                 ]
                 if not want_hotbar_zen:
                     zen_stop_units.append("awnix-mmo-hotbar.service")
-                if is_hearth_zen:
-                    if is_real_home:
-                        _graceful_stop_stage(home=eff_home or HOME)
-                    zen_stop_units.append("awnix-stage.service")
                 subprocess.run(
                     ["systemctl", "--user", "stop", "--no-block", *zen_stop_units],
                     check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
-                if not is_hearth_zen:
-                    subprocess.run(
-                        ["systemctl", "--user", "start", "--no-block", "awnix-stage.service"],
-                        check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    )
+                # Zen Mode ALWAYS keeps Stage Manager alive regardless of underlying ui_shell.
+                subprocess.run(
+                    ["systemctl", "--user", "start", "--no-block", "awnix-stage.service"],
+                    check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
             if is_real_home:
                 zen_kill_pats = [
                     "awnix-shell-mode --left-rail",
@@ -5781,8 +6365,6 @@ def apply_layout_command(
                 ]
                 if not want_hotbar_zen:
                     zen_kill_pats.append(r"awnix-mmo-hotbar(?:\s|$)")
-                if is_hearth_zen:
-                    zen_kill_pats.append(r"awnix-stage(?:\s|$)")
                 for d_pat in zen_kill_pats:
                     _kill_matching_procs(d_pat)
                 _close_web_overlay_windows()
@@ -5831,7 +6413,8 @@ def apply_layout_command(
                     use_legacy_cairo=use_legacy_cairo,
                     has_hearth_bin=has_hearth_bin,
                 )
-                if is_hearth_live:
+                stop_stage_for_hearth = is_hearth_live and (not _stage_hearth_opt_in(eff_home or HOME))
+                if stop_stage_for_hearth:
                     if is_real_home and theme_dir is None:
                         _graceful_stop_stage(home=eff_home or HOME)
                     subprocess.run(["systemctl", "--user", "stop", "--no-block", "awnix-stage.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -5842,8 +6425,9 @@ def apply_layout_command(
             lbin = HOME / ".local/bin"
             _close_embed_taskbar_windows()
             if is_hearth_live or is_uprize_live:
+                stop_stage_for_hearth = is_hearth_live and (not _stage_hearth_opt_in(eff_home or HOME))
                 stop_u = ["awnix-mmo-hotbar.service", "awnix-right-handle.service"]
-                if is_hearth_live:
+                if stop_stage_for_hearth:
                     stop_u.append("awnix-stage.service")
                 if shutil.which("systemctl"):
                     subprocess.run(
@@ -5857,7 +6441,7 @@ def apply_layout_command(
                         "awnix-shell-mode --bottom-dock",
                         r"awnix-mmo-hotbar(?:\s|$)",
                     ]
-                    if is_hearth_live:
+                    if stop_stage_for_hearth:
                         kill_pats.append(r"awnix-stage(?:\s|$)")
                     for d_pat in kill_pats:
                         _kill_matching_procs(d_pat)
@@ -5874,15 +6458,22 @@ def apply_layout_command(
                 if shutil.which("notify-send"):
                     subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "1800", "-h", "string:x-canonical-private-synchronous:layout-theme", "◫ Command Cockpit", "Left sidebar + MMO hotbar restored"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+        is_real_home_sync = (
+            theme_dir is None
+            and (eff_home is None or eff_home.resolve() == HOME.resolve())
+            and (cfg_path is None or cfg_path.resolve() == DESKTOP_CFG.resolve())
+        )
         if sync_daemon:
             _sync_awdesk_browser_rails("zen" if zen else "command")
-            res = _api("POST", "/config", {"layout_mode": target, "modules": cfg["modules"]})
-            if res is None:
-                apply_theme(resolve_theme_dict(cfg), sync_live_file=False)
-        if theme_dir is None and (eff_home is None or eff_home.resolve() == HOME.resolve()):
+            if is_real_home_sync or (_api is not _API_DEFAULT):
+                res = _api("POST", "/config", {"layout_mode": target, "modules": cfg["modules"]})
+                if res is None and is_real_home_sync:
+                    apply_theme(resolve_theme_dict(cfg), sync_live_file=False)
+        if is_real_home_sync:
             _sync_awdive_theme(resolve_theme_dict(cfg), cfg=cfg, home=eff_home)
-        subprocess.run(["pkill", "-RTMIN+11", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        subprocess.run(["pkill", "-RTMIN+12", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if is_real_home_sync or (subprocess.run is not _SUBPROCESS_RUN_DEFAULT):
+            subprocess.run(["pkill", "-RTMIN+11", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["pkill", "-RTMIN+12", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     return {"ok": True, "layout": target, "layout_mode": target, "zen": zen, "top_bar_mode": top_bar_mode, "effective_top_bar_mode": eff_mode, "theme": cfg.get("theme")}
 
@@ -6108,21 +6699,10 @@ def _query_web_overlay_status(timeout: float = 0.6) -> Dict[str, Any]:
 
 def _list_web_overlay_window_addrs(env: Optional[Dict[str, str]] = None) -> List[str]:
     """Return Hyprland addresses of any open Electron `aitherium.com/os/?mode=overlay` windows."""
-    if not shutil.which("hyprctl"):
+    if _awnix_wm is None:
         return []
     try:
-        if env is None and _awnix_wm is not None:
-            clients = _awnix_wm.hypr_json(["clients"]) or []
-        else:
-            clients = json.loads(
-                subprocess.check_output(
-                    ["hyprctl", "clients", "-j"],
-                    env=env or _hypr_env(),
-                    text=True,
-                    stderr=subprocess.DEVNULL,
-                    timeout=1.0,
-                ) or "[]"
-            )
+        clients = _awnix_wm.hypr_json(["clients"]) or []
         addrs: List[str] = []
         for cl in clients:
             if not isinstance(cl, dict) or not cl.get("mapped"):
@@ -6138,6 +6718,34 @@ def _list_web_overlay_window_addrs(env: Optional[Dict[str, str]] = None) -> List
         return addrs
     except Exception:
         return []
+
+
+def _stage_hearth_opt_in(home: Optional[Path] = None) -> bool:
+    """Return True when the user explicitly opted into Stage Manager while in Hearth."""
+    h = home or HOME
+    lm_path = h / ".config" / "awnix" / "layout-mode.json"
+    try:
+        if lm_path.is_file():
+            raw = json.loads(lm_path.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(raw, dict):
+                mode = str(raw.get("mode") or "").strip().lower()
+                return mode in ("cascade", "stage") and bool(raw.get("hearth_opt_in"))
+    except Exception:
+        pass
+    return False
+
+
+def _clear_stage_hearth_opt_in(home: Optional[Path] = None) -> None:
+    """Clear explicit Hearth Stage Manager opt-in when deliberately transitioning into Hearth."""
+    h = home or HOME
+    lm_path = h / ".config" / "awnix" / "layout-mode.json"
+    try:
+        if lm_path.is_file():
+            raw = json.loads(lm_path.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(raw, dict) and raw.pop("hearth_opt_in", None) is not None:
+                _atomic_write(lm_path, json.dumps(raw))
+    except Exception:
+        pass
 
 
 def _graceful_stop_stage(home: Optional[Path] = None) -> None:
@@ -6163,21 +6771,13 @@ def _graceful_stop_stage(home: Optional[Path] = None) -> None:
 
 def _close_web_overlay_windows(env: Optional[Dict[str, str]] = None) -> int:
     """Cleanly hide/close any visible Electron `aitherium.com/os/?mode=overlay` windows on Hyprland."""
-    h_env = env or _hypr_env()
-    addrs = _list_web_overlay_window_addrs(h_env)
-    if not addrs or not shutil.which("hyprctl"):
+    if _awnix_wm is None:
+        return 0
+    addrs = _list_web_overlay_window_addrs(env)
+    if not addrs:
         return 0
     for addr in addrs:
-        if env is None and _awnix_wm is not None:
-            _awnix_wm.close_window(addr, force_allow_chrome=True)
-        else:
-            subprocess.run(
-                ["hyprctl", "dispatch", "closewindow", f"address:{addr}"],
-                env=h_env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
+        _awnix_wm.close_window(addr, force_allow_chrome=True)
     return len(addrs)
 
 
@@ -6412,28 +7012,21 @@ def apply_overlay_command(
                     env=_hypr_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
                 )
         # Snap any XWayland Desk overlay window flush to 0,0 full logical monitor dimensions
-        if shutil.which("hyprctl"):
+        if _awnix_wm is not None:
             def _snap_web_overlay() -> None:
-                env = _hypr_env()
                 for delay in (0.15, 0.75, 1.8):
                     time.sleep(delay)
                     try:
-                        mons = json.loads(subprocess.check_output(["hyprctl", "monitors", "-j"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=1.0) or "[]")
+                        mons = _awnix_wm.hypr_json(["monitors"]) or []
                         mon = next((m for m in mons if m.get("focused")), mons[0] if mons else None)
                         mw = int(round((mon.get("width", 1920)) / max(0.5, float(mon.get("scale", 1.0))))) if mon else 1920
                         mh = int(round((mon.get("height", 1200)) / max(0.5, float(mon.get("scale", 1.0))))) if mon else 1200
-                        for addr in _list_web_overlay_window_addrs(env):
+                        for addr in _list_web_overlay_window_addrs():
                             snap_cmds = [
                                 f"dispatch resizewindowpixel exact {mw} {mh},address:{addr}",
                                 f"dispatch movewindowpixel exact 0 0,address:{addr}",
                             ]
-                            if _awnix_wm is not None:
-                                _awnix_wm.hypr_batch(snap_cmds)
-                            else:
-                                subprocess.run(
-                                    ["hyprctl", "--batch", "; ".join(snap_cmds)],
-                                    env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-                                )
+                            _awnix_wm.hypr_batch(snap_cmds)
                     except Exception:
                         pass
             threading.Thread(target=_snap_web_overlay, daemon=True, name="snap-web-overlay").start()
@@ -6464,41 +7057,66 @@ def _reload_waybar_smooth(*, force_restart: bool = False) -> None:
         )
 
 
-def _restart_live_theme_surfaces(lbin: Path, *, ui_shell: str = "aitheros") -> List[str]:
+def _restart_live_theme_surfaces(
+    lbin: Path,
+    *,
+    ui_shell: str = "aitheros",
+    is_zen: Optional[bool] = None,
+    home: Optional[Path] = None,
+) -> List[str]:
     """Smoothly refresh theme surfaces: Waybar via SIGUSR2 (zero flicker), background overlays async (--no-block), Stage Manager untouched."""
     restarted: List[str] = []
+    eff_home = home or HOME
     sh = str(ui_shell or "aitheros").strip().lower()
     is_hearth = sh in ("hearth", "family", "seed", "aither-hearth")
     is_uprize = sh in ("uprizeos", "uprize", "activity", "spatial")
+    if is_zen is None:
+        eff_zen = is_zen_mode(load_config(eff_home / ".config" / "awnix" / "desktop.json"))
+    else:
+        eff_zen = bool(is_zen)
+    stop_stage_for_hearth = is_hearth and (not eff_zen) and (not _stage_hearth_opt_in(eff_home))
     if shutil.which("systemctl"):
         # 1. Waybar: instant SIGUSR2 CSS live-reload (never tears down the top bar or jumps windows)
         _reload_waybar_smooth(force_restart=False)
         restarted.append("awnix-waybar-top.service")
 
-        # 2. Batched non-blocking stops/restarts for popups & shell-isolated units (Stage Manager untouched in non-Hearth)
+        # 2. Batched non-blocking stops/restarts for popups & shell-isolated units (Stage Manager untouched in Zen or when opted-in)
         units = [
             "awnix-control-center.service",
             "awnix-palette.service",
             "awnix-radial.service",
             "awnix-right-handle.service",
             "awnix-desktop-canvas.service",
+            "awnix-shell-ui.service",
         ]
         active_map = _batch_units_active(units)
+        shell_ui_active = bool(active_map.get("awnix-shell-ui.service"))
         to_stop: List[str] = []
         if active_map.get("awnix-desktop-canvas.service"):
             to_stop.append("awnix-desktop-canvas.service")
         if is_hearth:
-            to_stop.extend(["awnix-mmo-hotbar.service", "awnix-right-handle.service", "awnix-taskbar-top.service", "awnix-uprize-desktop.service", "awnix-stage.service"])
+            to_stop.extend(["awnix-mmo-hotbar.service", "awnix-taskbar-top.service", "awnix-uprize-desktop.service"])
+            if not shell_ui_active:
+                to_stop.append("awnix-right-handle.service")
+            if stop_stage_for_hearth:
+                to_stop.append("awnix-stage.service")
         elif is_uprize:
-            to_stop.extend(["awnix-mmo-hotbar.service", "awnix-right-handle.service", "awnix-hearth-desktop.service"])
+            to_stop.extend(["awnix-mmo-hotbar.service", "awnix-hearth-desktop.service"])
+            if not shell_ui_active:
+                to_stop.append("awnix-right-handle.service")
         stop_set = set(to_stop)
         bg_restart: List[str] = []
-        for unit in (
-            "awnix-control-center.service",
-            "awnix-palette.service",
-            "awnix-radial.service",
-            "awnix-right-handle.service",
-        ):
+        restart_candidates = (
+            ("awnix-control-center.service", "awnix-palette.service", "awnix-shell-ui.service")
+            if shell_ui_active
+            else (
+                "awnix-control-center.service",
+                "awnix-palette.service",
+                "awnix-radial.service",
+                "awnix-right-handle.service",
+            )
+        )
+        for unit in restart_candidates:
             if unit in stop_set:
                 continue
             if active_map.get(unit):
@@ -6516,7 +7134,7 @@ def _restart_live_theme_surfaces(lbin: Path, *, ui_shell: str = "aitheros") -> L
             "awnix-shell-mode --right-handle",
             "awnix-shell-mode --bottom-dock",
         ]
-        if is_hearth:
+        if stop_stage_for_hearth:
             kill_pats.append(r"awnix-stage(?:\s|$)")
         for pat in kill_pats:
             _kill_matching_procs(pat)
@@ -6554,6 +7172,8 @@ def build_awdive_theme_payload(
         ui_shell = "hearth"
     elif raw_shell in ("uprizeos", "uprize", "activity", "spatial"):
         ui_shell = "uprizeos"
+    elif raw_shell in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc"):
+        ui_shell = "fairies"
     else:
         ui_shell = "aitheros"
 
@@ -6562,17 +7182,21 @@ def build_awdive_theme_payload(
     eff_theme = copy.deepcopy(base_theme)
     if isinstance(theme, dict):
         eff_theme.update(theme)
-    preset = str(eff_theme.get("preset") or ("hearth" if ui_shell == "hearth" else ("uprizeos" if ui_shell == "uprizeos" else "aitherium-obsidian"))).strip().lower()
-    # Ensure Hearth preset palette stays warm OLED amber/terracotta unless user selected another explicit preset
-    if ui_shell == "hearth" and preset in ("", "aitheros", "aitherium-obsidian", "uprizeos"):
+    preset = str(eff_theme.get("preset") or ("hearth" if ui_shell == "hearth" else ("uprizeos" if ui_shell == "uprizeos" else ("fairies" if ui_shell == "fairies" else "aitherium-obsidian")))).strip().lower()
+    # Ensure edition preset palette stays aligned unless user selected another explicit preset
+    if ui_shell == "hearth" and preset in ("", "aitheros", "aitherium-obsidian", "uprizeos", "fairies"):
         preset = "hearth"
         eff_theme.update(copy.deepcopy(PRESETS["hearth"]))
         eff_theme["preset"] = "hearth"
-    elif ui_shell == "uprizeos" and preset in ("", "aitheros", "aitherium-obsidian", "hearth"):
+    elif ui_shell == "uprizeos" and preset in ("", "aitheros", "aitherium-obsidian", "hearth", "fairies"):
         preset = "uprizeos"
         eff_theme.update(copy.deepcopy(PRESETS["uprizeos"]))
         eff_theme["preset"] = "uprizeos"
-    elif ui_shell == "aitheros" and preset in ("", "hearth", "uprizeos"):
+    elif ui_shell == "fairies" and preset in ("", "aitheros", "aitherium-obsidian", "hearth", "uprizeos"):
+        preset = "fairies"
+        eff_theme.update(copy.deepcopy(PRESETS["fairies"]))
+        eff_theme["preset"] = "fairies"
+    elif ui_shell == "aitheros" and preset in ("", "hearth", "uprizeos", "fairies"):
         preset = "aitherium-obsidian"
         eff_theme.update(copy.deepcopy(PRESETS["aitherium-obsidian"]))
         eff_theme["preset"] = "aitherium-obsidian"
@@ -6586,6 +7210,9 @@ def build_awdive_theme_payload(
         elif ui_shell == "uprizeos":
             brand_name = "Zen · UprizeOS"
             kicker_brand = "ZEN · UPRIZEOS"
+        elif ui_shell == "fairies":
+            brand_name = "Zen · FAIRIES"
+            kicker_brand = "ZEN · FAIRIES"
         elif is_branded:
             brand_name = f"Zen · {binfo['brand']}"
             kicker_brand = f"ZEN · {str(binfo['brand']).upper()}"
@@ -6601,6 +7228,10 @@ def build_awdive_theme_payload(
         brand_name = "▲ UprizeOS"
         kicker_brand = "UPRIZEOS"
         kicker_glyph = "▲"
+    elif ui_shell == "fairies":
+        brand_name = "✦ FAIRIES"
+        kicker_brand = "FAIRIES"
+        kicker_glyph = "✦"
     elif is_branded:
         brand_name = str(binfo["brand"])
         kicker_brand = str(binfo["brand"]).upper()
@@ -6627,7 +7258,7 @@ def build_awdive_theme_payload(
     ):
         if k in eff_theme:
             payload[k] = eff_theme[k]
-    payload["accent_primary"] = str(payload.get("accent") or "#00e5ff")
+    payload["accent_primary"] = str(payload.get("accent") or "#6ea8fe")
     payload["accent_secondary"] = str(payload.get("accent_alt") or payload["accent_primary"])
     return payload
 
@@ -6751,18 +7382,23 @@ def apply_ui_shell(
     home: Optional[Path] = None,
     live: bool = True,
 ) -> Dict[str, Any]:
-    """Switch the ENTIRE OS desktop theme & UI shell between AitherOS ('aitheros'), Hearth Family ('hearth'), and UprizeOS ('uprizeos')."""
+    """Switch the ENTIRE OS desktop theme & UI shell between AitherOS ('aitheros'), Hearth Family ('hearth'), UprizeOS ('uprizeos'), and FAIRIES HPC ('fairies')."""
     h = home or HOME
     norm = (shell or "").strip().lower()
-    if norm in ("uprize", "uprizeos", "new", "activity"):
+    if norm in ("uprize", "uprizeos", "new", "activity", "spatial"):
         target = "uprizeos"
         ui_mode = "activity"
         preset = "uprizeos"
         layout = "command"
-    elif norm in ("hearth", "family", "seed", "aither-hearth"):
+    elif norm in ("hearth", "family", "seed", "aither-hearth", "home", "homeos"):
         target = "hearth"
         ui_mode = "hearth"
         preset = "hearth"
+        layout = "command"
+    elif norm in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc"):
+        target = "fairies"
+        ui_mode = "fairies"
+        preset = "fairies"
         layout = "command"
     else:
         target = "aitheros"
@@ -6775,8 +7411,8 @@ def apply_ui_shell(
         cfg["ui_shell"] = target
         cfg["ui_mode"] = ui_mode
         cfg["layout_mode"] = layout
-        if target in ("hearth", "uprizeos"):
-            # mmo_hotbar & AitherOS rails are for AitherOS Pro ONLY (never Hearth or UprizeOS)
+        if target in ("hearth", "uprizeos", "fairies"):
+            # mmo_hotbar & AitherOS rails are for AitherOS Pro ONLY (never Hearth, UprizeOS, or FAIRIES)
             cfg["modules"]["left_rail"] = False
             cfg["modules"]["right_rail"] = False
             cfg["modules"]["mmo_hotbar"] = False
@@ -6784,7 +7420,7 @@ def apply_ui_shell(
             cfg["modules"]["canvas"] = True
         else:
             cfg["modules"]["left_rail"] = True
-            cfg["modules"]["mmo_hotbar"] = bool(cfg.get("mmo_hotbar_user_enabled", False))
+            cfg["modules"]["mmo_hotbar"] = not bool(cfg.get("mmo_hotbar_user_disabled", False))
             cfg["modules"]["bottom_dock"] = bool(cfg.get("bottom_dock_user_enabled", False))
             cfg["modules"]["canvas"] = True
         if preset in PRESETS:
@@ -6865,14 +7501,18 @@ def apply_ui_shell(
                     [str(lbin / "awnix-radial"), "--set-mode", "power"],
                     env=_hypr_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
                 )
-            if shutil.which("hyprctl"):
-                for cls_re in (r"class:^chrome-uprize\.aitherium\.com", r"title:^UprizeOS"):
-                    subprocess.run(
-                        ["hyprctl", "dispatch", "closewindow", cls_re],
-                        env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-                    )
-        elif open_surface and target == "hearth":
-            # Start-Ready-Then-Retire: ensure Hearth is live & mapped BEFORE stopping UprizeOS!
+            if _awnix_wm is not None:
+                try:
+                    for cl in (_awnix_wm.list_clients() or []):
+                        cls = str(cl.get("class") or "")
+                        title_c = str(cl.get("title") or "")
+                        addr = str(cl.get("address") or "").strip()
+                        if addr and (re.match(r"^chrome-uprize\.aitherium\.com", cls) or re.match(r"^UprizeOS", title_c)):
+                            _awnix_wm.close_window(addr, force_allow_chrome=True)
+                except Exception:
+                    pass
+        elif open_surface and target in ("hearth", "fairies"):
+            # Start-Ready-Then-Retire: ensure Hearth / FAIRIES Living Desktop is live & mapped BEFORE stopping UprizeOS!
             if hearth_bg_bin.exists():
                 if shutil.which("systemctl") and (h / ".config/systemd/user/awnix-hearth-desktop.service").is_file():
                     if _unit_active("awnix-hearth-desktop.service"):
@@ -6887,29 +7527,33 @@ def apply_ui_shell(
                         env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
                     )
                     _wait_surface_ready("http://127.0.0.1:47942/health", "awnix-hearth-desktop", timeout_s=2.0, settle_s=0.10)
+            if target == "hearth":
+                _clear_stage_hearth_opt_in(home=h)
             if shutil.which("systemctl"):
-                _graceful_stop_stage(home=h)
-                _systemctl_batch(
-                    "stop",
-                    [
-                        "awnix-desktop-canvas.service",
-                        "awnix-uprize-desktop.service",
-                        "awnix-mmo-hotbar.service",
-                        "awnix-right-handle.service",
-                        "awnix-taskbar-top.service",
-                        "awnix-stage.service",
-                    ],
-                    no_block=True,
-                )
-            for stale_pat in (
+                stop_hf = [
+                    "awnix-desktop-canvas.service",
+                    "awnix-uprize-desktop.service",
+                    "awnix-mmo-hotbar.service",
+                    "awnix-right-handle.service",
+                    "awnix-taskbar-top.service",
+                ]
+                if target == "hearth":
+                    _graceful_stop_stage(home=h)
+                    stop_hf.append("awnix-stage.service")
+                else:
+                    _systemctl_batch("start", ["awnix-stage.service"], no_block=True)
+                _systemctl_batch("stop", stop_hf, no_block=True)
+            stale_hf = [
                 r"awnix-desktop-canvas(?:\s|$)",
                 r"awnix-uprize-desktop(?:\s|$)",
                 r"awnix-mmo-hotbar(?:\s|$)",
-                r"awnix-stage(?:\s|$)",
                 "awnix-shell-mode --left-rail",
                 "awnix-shell-mode --right-handle",
                 "awnix-shell-mode --bottom-dock",
-            ):
+            ]
+            if target == "hearth":
+                stale_hf.append(r"awnix-stage(?:\s|$)")
+            for stale_pat in stale_hf:
                 _kill_matching_procs(stale_pat)
             if (lbin / "awnix-radial").exists():
                 subprocess.Popen(
@@ -6952,12 +7596,15 @@ def apply_ui_shell(
                 "awnix-shell-mode --bottom-dock",
             ):
                 _kill_matching_procs(cpat)
-            if shutil.which("hyprctl"):
-                for cls_re in (r"class:^chrome-uprize\.aitherium\.com",):
-                    subprocess.run(
-                        ["hyprctl", "dispatch", "closewindow", cls_re],
-                        env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-                    )
+            if _awnix_wm is not None:
+                try:
+                    for cl in (_awnix_wm.list_clients() or []):
+                        cls = str(cl.get("class") or "")
+                        addr = str(cl.get("address") or "").strip()
+                        if addr and re.match(r"^chrome-uprize\.aitherium\.com", cls):
+                            _awnix_wm.close_window(addr, force_allow_chrome=True)
+                except Exception:
+                    pass
         # Notify live supervisor daemon (returns <50ms async ack) so in-memory state stays synced
         cfg_patch: Dict[str, Any] = {
             "ui_shell": target,
@@ -6976,6 +7623,9 @@ def apply_ui_shell(
             elif target == "hearth":
                 title = "✿ HomeOS · Hearth Seed"
                 body = "Warm OLED seed canvas — grows only what you ask, 100% local"
+            elif target == "fairies":
+                title = "✦ FAIRIES · HPC Supercomputer Cluster OS"
+                body = "Local fairies.space Tier 4 desktop, /hpc Topology & Estimator, awzeal-3fs & MoLoRA"
             else:
                 title = "◈ AitherOS · Pro Expanded"
                 body = "Same living seed expanded into AitherOS with cyan cockpit, MMO hotbar & rails"
@@ -7258,6 +7908,11 @@ def set_boot_profile(
 
 
 def main(argv: List[str]) -> int:
+    if len(argv) >= 1 and argv[0] in ("--sync-companion", "sync-companion"):
+        res = converge_desk_headless_config()
+        pinned = _enforce_fairy_pins()
+        print(json.dumps({"ok": True, "converged": res, "pinned": pinned}))
+        return 0
     ap = argparse.ArgumentParser(prog="aither-desktop", description="Consolidated AitherDesktop Supervisor & DarkGlass Theme Sync")
     sub = ap.add_subparsers(dest="cmd")
     sub.add_parser("daemon")
@@ -7268,16 +7923,27 @@ def main(argv: List[str]) -> int:
     p_lo.add_argument("layout", choices=["command", "desktop", "zen", "minimal"])
     sub.add_parser("toggle-layout")
     p_ui = sub.add_parser("set-ui")
-    p_ui.add_argument("shell", choices=["aitheros", "hearth", "family", "seed", "aither-hearth", "uprizeos", "uprize", "classic", "new", "activity"])
-    p_ui.add_argument("--open", action="store_true", help="Open the target shell's LayerShell desktop surface (default for hearth/uprizeos)")
+    p_ui.add_argument(
+        "shell",
+        choices=[
+            "aitheros", "hearth", "home", "homeos", "family", "seed", "aither-hearth",
+            "uprizeos", "uprize", "spatial", "classic", "new", "activity",
+            "fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc",
+        ],
+    )
+    p_ui.add_argument("--open", action="store_true", help="Open the target shell's LayerShell desktop surface (default for hearth/uprizeos/fairies)")
     p_ui.add_argument("--no-open", action="store_true", help="Switch the OS theme/shell without opening the shell desktop surface")
     p_st = sub.add_parser("stage")
     p_st.add_argument(
         "target",
         nargs="?",
         default="status",
-        choices=["hearth", "home", "seed", "aitheros", "pro", "uprizeos", "spatial", "zen", "next", "prev", "status"],
-        help="Switch or inspect the unified Home (Hearth) <-> Pro (AitherOS) <-> Spatial (UprizeOS) progression",
+        choices=[
+            "hearth", "home", "homeos", "seed", "aitheros", "pro", "uprizeos", "spatial",
+            "fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc",
+            "zen", "next", "prev", "status",
+        ],
+        help="Switch or inspect the unified Home (Hearth) <-> Pro (AitherOS) <-> Spatial (UprizeOS) <-> HPC (FAIRIES) progression",
     )
     p_st.add_argument("--no-open", action="store_true", help="Switch stage config/theme without restarting surface")
     p_tui = sub.add_parser("toggle-ui")
@@ -7371,7 +8037,7 @@ def main(argv: List[str]) -> int:
         if args.cmd == "set-ui":
             target_ui = args.shell
         else:
-            order = ("aitheros", "hearth", "uprizeos")
+            order = ("aitheros", "hearth", "uprizeos", "fairies")
             target_ui = order[(order.index(cur_ui) + 1) % len(order)] if cur_ui in order else "hearth"
         open_surf = not bool(getattr(args, "no_open", False))
         out = apply_ui_shell(target_ui, open_surface=open_surf, live=True)

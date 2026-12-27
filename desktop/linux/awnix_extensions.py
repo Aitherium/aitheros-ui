@@ -560,6 +560,34 @@ def validate_manifest(data: Any) -> Tuple[bool, List[str], Optional[Dict[str, An
             "no_display": no_display,
         }
 
+    raw_pack = data.get("pack")
+    pack_norm: Optional[str] = None
+    if raw_pack is not None:
+        if not isinstance(raw_pack, str) or not EXT_ID_RE.match(raw_pack.strip()):
+            errors.append("pack must match ^[a-z0-9][a-z0-9-]{1,48}$ when provided")
+        else:
+            pack_norm = raw_pack.strip()
+
+    raw_wm = data.get("wm")
+    wm_norm: Optional[Dict[str, bool]] = None
+    if raw_wm is not None:
+        if not isinstance(raw_wm, Mapping):
+            errors.append("wm must be an object when provided")
+        else:
+            allowed_wm_keys = {"manageable", "stageable", "minimizable", "closable"}
+            extra_wm = sorted(set(raw_wm.keys()) - allowed_wm_keys)
+            if extra_wm:
+                errors.append(f"wm contains unsupported keys: {', '.join(extra_wm)}")
+            else:
+                wm_clean: Dict[str, bool] = {}
+                for wk, wv in raw_wm.items():
+                    if not isinstance(wv, bool):
+                        errors.append(f"wm.{wk} must be a boolean")
+                    else:
+                        wm_clean[str(wk)] = wv
+                if wm_clean:
+                    wm_norm = wm_clean
+
     raw_prov = data.get("provenance")
     prov_norm: Optional[Dict[str, str]] = None
     if raw_prov is not None:
@@ -585,6 +613,10 @@ def validate_manifest(data: Any) -> Tuple[bool, List[str], Optional[Dict[str, An
         "smoke_cmd": smoke_cmd,
         "desktop_entry": desktop_norm,
     }
+    if pack_norm is not None:
+        normalized["pack"] = pack_norm
+    if wm_norm is not None:
+        normalized["wm"] = wm_norm
     if prov_norm is not None:
         normalized["provenance"] = prov_norm
     return True, [], normalized

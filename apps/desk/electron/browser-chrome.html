@@ -1308,8 +1308,40 @@
     eye: ico('<path d="M1.5 8S3.8 3.8 8 3.8 14.5 8 14.5 8 12.2 12.2 8 12.2 1.5 8 1.5 8z"/><circle cx="8" cy="8" r="2"/>'),
     wallet: ico('<rect x="2" y="4" width="12" height="9" rx="1.5"/><path d="M2 6.5h12"/><circle cx="11.5" cy="9.5" r="1"/>'),
     zap: ico('<path d="M8.5 1.5L3 9h4l-.5 5.5L13 7H9z"/>'),
+    briefcase: ico('<rect x="2" y="4.5" width="12" height="9" rx="1.5"/><path d="M5.5 4.5V3.5A1 1 0 0 1 6.5 2.5h3a1 1 0 0 1 1 1v1"/><path d="M2 8.5h12"/>'),
   };
-  const rowIcon = (row) => ICON_SVG[String((row && row.icon) || "")] || null;
+  // Fallback vector icon lookup by row id/path so Online apps & Workspace routes
+  // don't collapse into identical single-letter squares.
+  const ROW_ICON_BY_ID = {
+    briefing: "bell", decisions: "inbox", rooms: "chat", mail: "inbox",
+    aeon: "zap", aitherchat: "chat", "company-room": "users", relay: "chat",
+    pages: "book", members: "users", business: "briefcase", "business-desk": "briefcase",
+    aitherone: "layers", research: "search", learn: "book", academy: "book", classroom: "book",
+    agents: "agents", iris: "image", saga: "book", stage: "users", characters: "users",
+    "image-studio": "image", "media-forge": "zap", sprite: "image", spaces: "grid",
+    fleet: "server", nodes: "server", infrastructure: "server", devices: "desktop",
+    provision: "zap", "self-host": "home", network: "network", mesh: "network",
+    tunnel: "globe", secrets: "key", lockbox: "key", sentry: "shield", chaos: "zap",
+    shop: "wallet", services: "layers", wallet: "wallet", licenses: "key",
+    spend: "wallet", family: "home", connections: "network", strata: "database",
+    pulse: "activity", watch: "eye", flux: "zap", chronicle: "book",
+    "/workspace/mail": "inbox", "/workspace/one": "book", "/workspace/members": "users",
+    "/workspace/business": "briefcase", "/workspace/agents": "agents",
+    "/workspace/routines": "activity", "/workspace/runs": "zap", "/workspace/skills": "layers",
+    "/workspace/fleet": "server", "/workspace/fleet/provision": "zap",
+    "/workspace/nodes": "server", "/workspace/infrastructure": "server",
+    "/settings/connected-devices": "desktop", "/settings/wallet": "wallet",
+    "/workspace/self-host": "home", "/workspace/packs/licenses": "key",
+    "/chaos": "zap", "/relay": "chat",
+  };
+  const rowIcon = (row) => {
+    if (!row) return null;
+    const explicit = ICON_SVG[String(row.icon || "")];
+    if (explicit) return explicit;
+    const byId = ROW_ICON_BY_ID[String(row.id || "")] || ROW_ICON_BY_ID[String(row.canonical || "")];
+    if (byId && ICON_SVG[byId]) return ICON_SVG[byId];
+    return null;
+  };
   const initial = (label) => String(label || "?").replace(/^AitherOS\s+/, "").slice(0, 1).toUpperCase();
   // The two cap affordances share a shape: a glyph in the icon column plus a label.
   // The label lives in .l, so body.collapsed hides it and leaves the glyph reachable.
@@ -1941,7 +1973,9 @@
     }
     // The ONE control that reveals the destinations that are not primary -- and the way
     // back, so opening it is never a one-way door to the old wall.
-    const rest = (r.sections || []).filter((sec) => !sec.primary).length;
+    // Only count non-primary sections that actually have rows so the badge never
+    // advertises empty sections.
+    const rest = (r.sections || []).filter((sec) => !sec.primary && Array.isArray(sec.rows) && sec.rows.length > 0).length;
     if (all || rest > 0) {
       nav.append(moreRow("more-sections", all ? CHEVRON_UP : CHEVRON_DOWN,
         all ? "Fewer destinations" : `More destinations (${rest})`,

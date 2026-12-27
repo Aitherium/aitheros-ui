@@ -1038,15 +1038,19 @@ def _mesh_ssl_context(origin: str) -> Optional[ssl.SSLContext]:
         return None
     host = urllib.parse.urlsplit(origin).hostname or ""
     if host.startswith("100.64.") or host in ("127.0.0.1", "localhost"):
-        ca_cands = []
-        env_ca = (os.environ.get("AITHER_CA_BUNDLE") or "").strip()
-        if env_ca:
-            ca_cands.append(Path(env_ca).expanduser())
-        ca_cands.extend([
+        ca_candidates = [
             Path("/etc/aither/tls/ca-chain.pem"),
             Path.home() / ".aither" / "tls" / "ca-chain.pem",
-        ])
-        for ca in ca_cands:
+            Path.home() / ".aither" / "ca-chain.pem",
+        ]
+        for env_k in ("DESK_INTERNAL_CA", "AITHER_CA_BUNDLE"):
+            env_ca = (os.environ.get(env_k) or "").strip()
+            if env_ca:
+                ca_candidates.insert(0, Path(env_ca).expanduser())
+        env_root = os.environ.get("AITHEROS_ROOT", "").strip()
+        if env_root:
+            ca_candidates.append(Path(env_root) / "AitherOS" / "Library" / "Data" / "tls" / "ca-chain.pem")
+        for ca in ca_candidates:
             if ca.is_file():
                 try:
                     return ssl.create_default_context(cafile=str(ca))

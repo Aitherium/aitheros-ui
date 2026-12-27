@@ -50,6 +50,8 @@ RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()
 STATE_FILE = Path.home() / ".config/awnix/layout-mode.json"
 STAMP_FILE = RUNTIME_DIR / "awnix-layout-self.ts"
 STAGE_SOCK = RUNTIME_DIR / "awnix-stage.sock"
+_DEFAULT_STATE_FILE = STATE_FILE
+_DEFAULT_STAGE_SOCK = STAGE_SOCK
 WATCH_LOCK = RUNTIME_DIR / "awnix-stage-watch.lock"
 STAGE_WS_PREFIX = "special:stage-"
 
@@ -162,6 +164,10 @@ def hypr_batch(cmds: List[str]) -> None:
 
 
 def _stage_ipc(payload: Dict[str, Any], timeout: float = 0.6) -> Optional[Dict[str, Any]]:
+    # Isolation guard: when STATE_FILE is redirected (e.g. unit test tmp_path) without redirecting
+    # STAGE_SOCK, never leak IPC commands (`off`, `on`, etc.) into the live host Stage Manager daemon!
+    if STATE_FILE != _DEFAULT_STATE_FILE and STAGE_SOCK == _DEFAULT_STAGE_SOCK:
+        return None
     if not STAGE_SOCK.exists():
         return None
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
