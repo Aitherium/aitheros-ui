@@ -327,7 +327,7 @@ def _registration_loop(stop_evt: threading.Event, device_class: str) -> None:
                 total_b, free_b, used_b, contrib_b, count = _disk_budget()
                 peer_id = _PEER_STATE.get("peer_id") or ""
                 if not peer_id:
-                    res = client.call_tool("strata_mesh_register_peer", {
+                    res = client.call_tool("storage_mesh_register_peer", {
                         "node_id": node_id,
                         "hostname": wg_ip,
                         "wireguard_ip": wg_ip,
@@ -344,7 +344,7 @@ def _registration_loop(stop_evt: threading.Event, device_class: str) -> None:
                     if isinstance(res, dict) and res.get("peer_id"):
                         _PEER_STATE["peer_id"] = str(res["peer_id"])
                 else:
-                    res = client.call_tool("strata_mesh_heartbeat_peer", {
+                    res = client.call_tool("storage_mesh_heartbeat_peer", {
                         "peer_id": peer_id,
                         "free_bytes": free_b,
                         "used_bytes": used_b,
