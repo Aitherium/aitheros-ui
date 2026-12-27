@@ -453,8 +453,8 @@ def discover_file_roots() -> List[str]:
     env_roots = os.environ.get("AWSTORAGE_ROOTS", "").strip()
     if env_roots:
         return [r for r in env_roots.split() if os.path.isdir(r)]
+    # Index fast, high-value system/artifact/USB roots FIRST before full home dir.
     candidates: List[Path] = [
-        Path.home(),
         Path("/var/tmp"),
         Path("/var/lib/awboot"),
         Path("/var/home/wzns/awboot"),
@@ -469,6 +469,7 @@ def discover_file_roots() -> List[str]:
                         candidates.append(child)
             except OSError:
                 pass
+    candidates.append(Path.home())
     out: List[str] = []
     seen: set[str] = set()
     for p in candidates:
@@ -499,15 +500,22 @@ def _find_awstorage_python() -> Optional[str]:
 
 
 def _run_awstorage_patched(py: str, argv: List[str]) -> Tuple[int, str, str]:
-    """Run awstorage CLI ensuring User-Agent header is always set on GatewayClient."""
+    """Run awstorage CLI ensuring User-Agent header and remote-safe chunk limits."""
     shim = (
-        "import sys; import awstorage.remote as _r; "
-        "_orig = _r.GatewayClient._headers\n"
+        "import sys; import awstorage.remote as _r\n"
+        "_orig_h = _r.GatewayClient._headers\n"
         "def _h(self, with_session=True):\n"
-        "    h = _orig(self, with_session=with_session)\n"
+        "    h = _orig_h(self, with_session=with_session)\n"
         "    h.setdefault('User-Agent', 'awstorage/1.0')\n"
         "    return h\n"
         "_r.GatewayClient._headers = _h\n"
+        "_orig_pf = _r.push_files\n"
+        "def _pf(client, db, node_id, *, volumes=None, roots=None, max_bytes=1500000, max_rows=5000):\n"
+        "    if getattr(client, 'base_url', '').startswith('https://'):\n"
+        "        max_bytes = min(max_bytes, 1500000)\n"
+        "        max_rows = min(max_rows, 5000)\n"
+        "    return _orig_pf(client, db, node_id, volumes=volumes, roots=roots, max_bytes=max_bytes, max_rows=max_rows)\n"
+        "_r.push_files = _pf\n"
         "from awstorage.cli import main; sys.exit(main(sys.argv[1:]))"
     )
     proc = subprocess.run(
