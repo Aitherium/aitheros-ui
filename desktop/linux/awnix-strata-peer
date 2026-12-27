@@ -1,0 +1,397 @@
+#!/usr/bin/env python3
+"""awnix-strata-peer -- Zero-touch AitherStrata Mesh RAID Storage Peer Daemon.
+
+Binds strictly to the node's AitherMesh WireGuard IP (100.64.x.x:8138) so no
+LAN or WAN port is exposed. Automatically registers & heartbeats live disk
+capacity to central AitherStrata via the authenticated MCP gateway
+(`strata_mesh_register_peer` / `strata_mesh_heartbeat_peer` -- zero static
+fleet secrets stored on edge nodes!), and verifies every incoming shard
+write/read/delete Bearer token against central Strata's
+`/strata/mesh/token/introspect` endpoint (fail-closed, 60s cache).
+
+Contributed storage budget dynamically scales with real free space above a
+25 GiB safety floor (`min(50% of headroom, cap)`) so a mesh peer never fills
+an OS drive. Automatically enabled by `awnix-fleet-checkin` on every mesh node.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+from datetime import datetime, timezone
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Dict, Optional, Tuple
+
+PORT = int(os.environ.get("AWNIX_STRATA_PEER_PORT", "8138"))
+SHARD_ROOT = Path(os.environ.get("AWNIX_STRATA_SHARD_DIR") or (Path.home() / ".aither" / "strata-shards"))
+STRATA_ISSUER = os.environ.get("AITHER_STRATA_ISSUER_URL", "https://100.64.0.2:8136").rstrip("/")
+RESERVE_BYTES = int(os.environ.get("AWNIX_STRATA_RESERVE_GB", "25")) * 1024**3
+CONTRIBUTE_FRACTION = float(os.environ.get("AWNIX_STRATA_CONTRIBUTE_FRACTION", "0.50"))
+MAX_CONTRIBUTE_BYTES = int(os.environ.get("AWNIX_STRATA_MAX_CONTRIBUTE_GB", "1000")) * 1024**3
+HEARTBEAT_INTERVAL_S = int(os.environ.get("AWNIX_STRATA_HEARTBEAT_S", "60"))
+INTROSPECT_TTL_S = 60.0
+
+_VERDICT_CACHE: Dict[str, Tuple[float, Tuple[str, str]]] = {}
+_VERDICT_LOCK = threading.Lock()
+_PEER_STATE: Dict[str, Any] = {"peer_id": "", "node_id": "", "wg_ip": "", "port": PORT}
+
+
+def _tailscale_self() -> Tuple[str, str]:
+    """Return (node_id, wireguard_ip) from live tailscale status."""
+    node_id = os.environ.get("AWSTORAGE_NODE", "").strip()
+    wg_ip = os.environ.get("AWNIX_STRATA_BIND_IP", "").strip()
+    if shutil.which("tailscale"):
+        try:
+            proc = subprocess.run(
+                ["tailscale", "status", "--json"],
+                capture_output=True, text=True, timeout=4, check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                self_node = json.loads(proc.stdout).get("Self") or {}
+                if not node_id:
+                    for key in ("DNSName", "HostName"):
+                        val = str(self_node.get(key) or "").strip().rstrip(".")
+                        if val:
+                            node_id = val.split(".")[0]
+                            break
+                if not wg_ip:
+                    for ip in (self_node.get("TailscaleIPs") or []):
+                        if isinstance(ip, str) and ip.startswith("100."):
+                            wg_ip = ip
+                            break
+        except Exception:
+            pass
+    if not node_id:
+        node_id = socket.gethostname().split(".")[0]
+    return node_id, wg_ip
+
+
+def _disk_budget() -> Tuple[int, int, int, int]:
+    """Return (total_bytes, free_bytes, used_shard_bytes, contributed_bytes)."""
+    SHARD_ROOT.mkdir(parents=True, exist_ok=True)
+    du = shutil.disk_usage(SHARD_ROOT)
+    used_shards = 0
+    file_count = 0
+    for p in SHARD_ROOT.rglob("*"):
+        if p.is_file() and not p.name.endswith(".tmp"):
+            try:
+                used_shards += p.stat().st_size
+                file_count += 1
+            except OSError:
+                pass
+    eff_reserve = min(RESERVE_BYTES, int(du.total * 0.10))
+    headroom = max(0, int(du.free) - eff_reserve)
+    contributed = min(MAX_CONTRIBUTE_BYTES, int(headroom * CONTRIBUTE_FRACTION) + used_shards)
+    return int(du.total), int(du.free), used_shards, max(0, contributed), file_count
+
+
+def _safe_relpath(raw: str) -> Optional[Path]:
+    clean = urllib.parse.unquote(raw or "").lstrip("/")
+    if clean.startswith("aither://"):
+        clean = clean[len("aither://"):]
+    parts = [p for p in clean.split("/") if p]
+    if not parts or any(p in (".", "..") or "\\" in p or "\x00" in p for p in parts):
+        return None
+    target = (SHARD_ROOT / Path(*parts)).resolve()
+    root = SHARD_ROOT.resolve()
+    try:
+        target.relative_to(root)
+    except ValueError:
+        return None
+    return target
+
+
+def _introspect_bearer(token: str) -> Optional[Tuple[str, str]]:
+    """Verify an incoming endpoint:strata replica bearer with central Strata (fail-closed)."""
+    if not token:
+        return None
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    now = time.monotonic()
+    with _VERDICT_LOCK:
+        hit = _VERDICT_CACHE.get(digest)
+        if hit and hit[0] > now:
+            return hit[1]
+    ctx = ssl._create_unverified_context()
+    req = urllib.request.Request(
+        f"{STRATA_ISSUER}/strata/mesh/token/introspect",
+        data=json.dumps({"token": token}).encode("utf-8"),
+        headers={"Content-Type": "application/json", "User-Agent": "awnix-strata-peer/1.0"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
+            if resp.status != 200:
+                return None
+            body = json.loads(resp.read().decode("utf-8", "replace"))
+    except Exception:
+        return None
+    if not body.get("valid"):
+        return None
+    verdict = (str(body.get("tenant_id") or ""), str(body.get("node_id") or ""))
+    with _VERDICT_LOCK:
+        _VERDICT_CACHE[digest] = (now + INTROSPECT_TTL_S, verdict)
+    return verdict
+
+
+class _ShardHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        return  # quiet by default
+
+    def _send_json(self, code: int, payload: Dict[str, Any]) -> None:
+        data = json.dumps(payload).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _authorize(self) -> Optional[Tuple[str, str]]:
+        auth = self.headers.get("Authorization") or ""
+        if not auth.startswith("Bearer "):
+            self._send_json(401, {"error": "Bearer token required"})
+            return None
+        verdict = _introspect_bearer(auth[7:].strip())
+        if verdict is None:
+            self._send_json(403, {"error": "invalid or unverified replica bearer"})
+            return None
+        return verdict
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/health":
+            total_b, free_b, used_b, contrib_b, count = _disk_budget()
+            self._send_json(200, {
+                "status": "healthy",
+                "service": "awnix-strata-peer",
+                "node_id": _PEER_STATE["node_id"],
+                "peer_id": _PEER_STATE["peer_id"],
+                "wireguard_ip": _PEER_STATE["wg_ip"],
+                "port": _PEER_STATE["port"],
+                "free_bytes": free_b,
+                "contributed_bytes": contrib_b,
+                "shards_used_bytes": used_b,
+                "shards_count": count,
+            })
+            return
+
+        if parsed.path.startswith("/strata/read/"):
+            if self._authorize() is None:
+                return
+            rel = parsed.path[len("/strata/read/"):]
+            target = _safe_relpath(rel)
+            if target is None or not target.is_file():
+                self._send_json(404, {"error": "not found"})
+                return
+            try:
+                size = target.stat().st_size
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(size))
+                self.end_headers()
+                with target.open("rb") as fh:
+                    while True:
+                        chunk = fh.read(256 * 1024)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+            except OSError as exc:
+                self._send_json(500, {"error": str(exc)})
+            return
+
+        self._send_json(404, {"error": "not found"})
+
+    def do_POST(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path not in ("/strata/write", "/strata/write/stream"):
+            self._send_json(404, {"error": "not found"})
+            return
+        if self._authorize() is None:
+            return
+        clen = int(self.headers.get("Content-Length") or 0)
+        total_b, free_b, used_b, contrib_b, _ = _disk_budget()
+        if free_b - clen < min(RESERVE_BYTES, int(total_b * 0.10)):
+            self._send_json(507, {"error": "insufficient storage headroom"})
+            return
+
+        if parsed.path == "/strata/write":
+            raw = self.rfile.read(clen)
+            try:
+                body = json.loads(raw.decode("utf-8"))
+                target = _safe_relpath(str(body.get("path") or ""))
+                blob = base64.b64decode(body.get("content") or "")
+            except Exception as exc:
+                self._send_json(400, {"error": f"bad write payload: {exc}"})
+                return
+            if target is None:
+                self._send_json(400, {"error": "invalid path"})
+                return
+            want_hash = str(((body.get("metadata") or {}).get("content_hash")) or "").strip()
+            got_hash = hashlib.sha256(blob).hexdigest()
+            if want_hash and got_hash != want_hash:
+                self._send_json(400, {"error": "sha256 mismatch"})
+                return
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.parent / f".{target.name}.{os.getpid()}.tmp"
+            tmp.write_bytes(blob)
+            os.replace(tmp, target)
+            self._send_json(200, {"status": "ok", "size": len(blob), "sha256": got_hash})
+            return
+
+        # /strata/write/stream
+        qs = urllib.parse.parse_qs(parsed.query)
+        rel = (qs.get("path") or [""])[0]
+        want_hash = (qs.get("sha256") or qs.get("content_hash") or [""])[0].strip()
+        target = _safe_relpath(rel)
+        if target is None:
+            self._send_json(400, {"error": "invalid path"})
+            return
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.parent / f".{target.name}.{os.getpid()}.tmp"
+        h = hashlib.sha256()
+        remaining = clen
+        written = 0
+        try:
+            with tmp.open("wb") as out:
+                while remaining > 0:
+                    chunk = self.rfile.read(min(remaining, 256 * 1024))
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    h.update(chunk)
+                    written += len(chunk)
+                    remaining -= len(chunk)
+            got_hash = h.hexdigest()
+            if want_hash and got_hash != want_hash:
+                tmp.unlink(missing_ok=True)
+                self._send_json(400, {"error": "sha256 mismatch"})
+                return
+            os.replace(tmp, target)
+            self._send_json(200, {"status": "ok", "size": written, "sha256": got_hash})
+        except OSError as exc:
+            tmp.unlink(missing_ok=True)
+            self._send_json(500, {"error": str(exc)})
+
+    def do_DELETE(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        if not parsed.path.startswith("/strata/delete/"):
+            self._send_json(404, {"error": "not found"})
+            return
+        if self._authorize() is None:
+            return
+        target = _safe_relpath(parsed.path[len("/strata/delete/"):])
+        if target is None:
+            self._send_json(400, {"error": "invalid path"})
+            return
+        target.unlink(missing_ok=True)
+        self._send_json(200, {"status": "deleted"})
+
+
+def _load_indexer_connect():
+    for d in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
+        cand = d / "awnix-strata-indexer"
+        if cand.is_file():
+            import importlib.machinery
+            import importlib.util
+            loader = importlib.machinery.SourceFileLoader("_strata_idx", str(cand))
+            spec = importlib.util.spec_from_loader(loader.name, loader)
+            mod = importlib.util.module_from_spec(spec)
+            loader.exec_module(mod)
+            return mod
+    return None
+
+
+def _registration_loop(stop_evt: threading.Event, device_class: str) -> None:
+    idx = _load_indexer_connect()
+    while not stop_evt.is_set():
+        try:
+            node_id, wg_ip = _tailscale_self()
+            if idx and wg_ip:
+                gw = idx.resolve_gateway("")
+                client, _src = idx.connect_with_best_bearer(gw)
+                total_b, free_b, used_b, contrib_b, count = _disk_budget()
+                peer_id = _PEER_STATE.get("peer_id") or ""
+                if not peer_id:
+                    res = client.call_tool("strata_mesh_register_peer", {
+                        "node_id": node_id,
+                        "hostname": wg_ip,
+                        "wireguard_ip": wg_ip,
+                        "strata_port": _PEER_STATE["port"],
+                        "contributed_bytes": contrib_b,
+                        "free_bytes": free_b,
+                        "total_bytes": total_b,
+                        "disk_type": "nvme",
+                        "device_class": device_class,
+                        "failure_domain": node_id,
+                        "storage_tiers": ["warm", "cold"],
+                        "scheme": "http",
+                    })
+                    if isinstance(res, dict) and res.get("peer_id"):
+                        _PEER_STATE["peer_id"] = str(res["peer_id"])
+                else:
+                    res = client.call_tool("strata_mesh_heartbeat_peer", {
+                        "peer_id": peer_id,
+                        "free_bytes": free_b,
+                        "used_bytes": used_b,
+                        "contributed_bytes": contrib_b,
+                        "files_stored": count,
+                    })
+                    if isinstance(res, dict) and res.get("error"):
+                        _PEER_STATE["peer_id"] = ""  # re-register next tick
+        except Exception:
+            pass
+        stop_evt.wait(HEARTBEAT_INTERVAL_S)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="AitherStrata Mesh RAID Storage Peer Daemon")
+    ap.add_argument("--port", type=int, default=PORT)
+    ap.add_argument("--device-class", default=os.environ.get("AWNIX_STRATA_DEVICE_CLASS", "workstation"))
+    ap.add_argument("--self-test", action="store_true")
+    args = ap.parse_args()
+
+    if args.self_test:
+        assert _safe_relpath("cold/test/a.bin") is not None
+        assert _safe_relpath("../escape") is None
+        print("awnix-strata-peer: self-test OK")
+        return 0
+
+    node_id, wg_ip = _tailscale_self()
+    if not wg_ip:
+        print("[awnix-strata-peer] waiting for AitherMesh Tailscale IP (100.x.x.x)", file=sys.stderr)
+        return 2
+
+    _PEER_STATE.update({"node_id": node_id, "wg_ip": wg_ip, "port": args.port})
+    SHARD_ROOT.mkdir(parents=True, exist_ok=True)
+    stop_evt = threading.Event()
+    t = threading.Thread(target=_registration_loop, args=(stop_evt, args.device_class), daemon=True)
+    t.start()
+
+    srv = ThreadingHTTPServer((wg_ip, args.port), _ShardHandler)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop_evt.set()
+        srv.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

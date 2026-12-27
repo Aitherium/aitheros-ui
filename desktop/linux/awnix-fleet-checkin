@@ -191,6 +191,7 @@ BIN_FILES: Tuple[str, ...] = (
     "awnix-stage",
     "awnix-strata-files",
     "awnix-strata-indexer",
+    "awnix-strata-peer",
     "awnix-strata-server",
     "awnix-stratagem",
     "awnix-stt-shim",
@@ -266,6 +267,7 @@ SYSTEMD_USER_FILES: Tuple[str, ...] = (
     "awnix-strata-files.service",
     "awnix-strata-index.service",
     "awnix-strata-index.timer",
+    "awnix-strata-peer.service",
     "awnix-stt-shim.service",
     "awnix-support-hud.service",
     "awnix-taskbar-top.service",
@@ -7058,6 +7060,18 @@ def run_checkin(
                     rc_st_en, _, _ = run_cmd(["systemctl", "--user", "enable", "--now", strata_timer], timeout=15, env=s_env)
                     if rc_st_en == 0:
                         reloaded_units.append(f"{strata_timer}(started)")
+
+        # Auto-enable awnix-strata-peer.service whenever Tailscale AitherMesh is present
+        # so every mesh node automatically joins the self-configuring Strata RAID array.
+        if (
+            shutil.which("tailscale")
+            and (h / ".config" / "systemd" / "user" / "awnix-strata-peer.service").is_file()
+        ):
+            rc_sp, out_sp, _ = run_cmd(["systemctl", "--user", "is-active", "awnix-strata-peer.service"], timeout=10, env=s_env)
+            if rc_sp != 0 or out_sp.strip() != "active":
+                rc_sp_en, _, _ = run_cmd(["systemctl", "--user", "enable", "--now", "awnix-strata-peer.service"], timeout=15, env=s_env)
+                if rc_sp_en == 0:
+                    reloaded_units.append("awnix-strata-peer.service(started)")
 
         # Auto-enable awnix-timezone-sync.timer so traveling laptops keep local timezone synced automatically
         if (h / ".config" / "systemd" / "user" / "awnix-timezone-sync.timer").is_file():
