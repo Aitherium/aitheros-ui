@@ -1,15 +1,43 @@
 name: Release Desk
 
+run-name: "Release Desk (${{ inputs.promote_tag != '' && format('promote {0} -> {1}', inputs.promote_tag, inputs.channel || 'stable') || inputs.channel || (github.event_name == 'schedule' && 'nightly') || github.ref_name }}${{ inputs.train_id != '' && format(' · {0}', inputs.train_id) || '' }})"
+
 on:
   push:
     tags:
       - "desk-v*.*.*"
+  schedule:
+    # 02:00 PT (10:00 UTC); idempotent no-op when no apps/desk/ commits since last nightly.
+    - cron: "0 10 * * *"
   # Every `uses:` in this workflow stays within `actions/*` (no third-party
-  # release action). Tag pushes publish to Aitherium/aitheros-ui via GITHUB_TOKEN.
-  # workflow_dispatch runs the full build + install-smoke matrix without
-  # publishing unless mirror_to_awdesk + mirror_release_tag are explicitly supplied.
+  # release action). Tag pushes publish full 4-OS installers to Aitherium/aitheros-ui.
+  # schedule / workflow_dispatch / workflow_call drive the nightly/stable channel
+  # lane (Linux app.asar overlay + smoke-tested installers) and zero-rebuild promotion.
   workflow_dispatch:
     inputs:
+      channel:
+        description: "Release channel: nightly (pre-release) or stable"
+        type: choice
+        default: "nightly"
+        options:
+          - nightly
+          - stable
+      version:
+        description: "Optional version override for the release manifest (empty = derived)"
+        type: string
+        default: ""
+      dry_run:
+        description: "Build and run all gates/smoke tests without publishing a GitHub release"
+        type: boolean
+        default: false
+      promote_tag:
+        description: "Existing release tag (e.g. desk-nightly-20261227.1) to promote/rollback to channel without rebuilding"
+        type: string
+        default: ""
+      train_id:
+        description: "Optional nightly-train correlation ID surfaced in run-name"
+        type: string
+        default: ""
       mirror_to_awdesk:
         description: "B2-gated: mirror an existing Aitherium/aitheros-ui desk-v* release to Aitherium/awdesk"
         type: boolean
@@ -18,12 +46,52 @@ on:
         description: "Tag on Aitherium/aitheros-ui to mirror (e.g. desk-v0.1.50)"
         type: string
         default: ""
+  workflow_call:
+    inputs:
+      channel:
+        description: "Release channel: nightly or stable"
+        type: string
+        required: false
+        default: "nightly"
+      version:
+        description: "Optional version override for the release manifest"
+        type: string
+        required: false
+        default: ""
+      dry_run:
+        description: "Build and run all gates/smoke tests without publishing"
+        type: boolean
+        required: false
+        default: false
+      promote_tag:
+        description: "Existing release tag to promote or roll back to channel without rebuilding"
+        type: string
+        required: false
+        default: ""
+      train_id:
+        description: "Optional nightly-train correlation ID"
+        type: string
+        required: false
+        default: ""
+    outputs:
+      version:
+        description: "Published or promoted Desk version"
+        value: ${{ jobs.finalize-channel.outputs.version }}
+      release_tag:
+        description: "Published or promoted GitHub release tag"
+        value: ${{ jobs.finalize-channel.outputs.release_tag }}
+      sha256:
+        description: "SHA-256 of the primary awdesk-app-linux-x64.asar asset"
+        value: ${{ jobs.finalize-channel.outputs.sha256 }}
+      skipped:
+        description: "Whether the nightly build was skipped due to no apps/desk/ commits"
+        value: ${{ jobs.finalize-channel.outputs.skipped }}
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-desk-${{ github.ref }}
+  group: release-desk-${{ github.ref }}-${{ inputs.channel || (github.event_name == 'schedule' && 'nightly') || 'tag' }}
   cancel-in-progress: false
 
 defaults:
@@ -31,8 +99,143 @@ defaults:
     working-directory: apps/desk
 
 jobs:
+  plan:
+    name: Plan Desk release lane
+    runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.resolve.outputs.mode }}
+      channel: ${{ steps.resolve.outputs.channel }}
+      dry_run: ${{ steps.resolve.outputs.dry_run }}
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      skipped: ${{ steps.resolve.outputs.skipped }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      sha256: ${{ steps.resolve.outputs.sha256 }}
+      promote_tag: ${{ steps.resolve.outputs.promote_tag }}
+      matrix: ${{ steps.resolve.outputs.matrix }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release mode, skip gate, and build matrix
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_PROMOTE_TAG: ${{ inputs.promote_tag }}
+          INPUT_MIRROR: ${{ inputs.mirror_to_awdesk }}
+          RUN_NUMBER: ${{ github.run_number }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mode="channel"
+          if [ "$REF_TYPE" = "tag" ]; then
+            mode="tag"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_MIRROR" = "true" ]; then
+            mode="mirror"
+          elif [ -n "${INPUT_PROMOTE_TAG:-}" ]; then
+            mode="promote"
+          fi
+
+          channel="${INPUT_CHANNEL:-nightly}"
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            channel="nightly"
+          fi
+          if [ "$mode" = "channel" ] || [ "$mode" = "promote" ]; then
+            if [ "$channel" != "nightly" ] && [ "$channel" != "stable" ]; then
+              echo "::error::Invalid channel '$channel' (expected nightly or stable)."
+              exit 1
+            fi
+          fi
+
+          dry_run="false"
+          if [ "${INPUT_DRY_RUN:-false}" = "true" ]; then
+            dry_run="true"
+          fi
+
+          date_utc="$(date -u +%Y%m%d)"
+          pkg_ver="$(python3 -c "import json; print(json.load(open('package.json'))['version'])")"
+          should_build="false"
+          skipped="false"
+          release_tag=""
+          version=""
+          sha256=""
+
+          full_matrix='[{"name":"Linux x64","platform":"linux","runner":"ubuntu-latest","artifact":"desk-linux-x64","command":"npm run dist:linux"},{"name":"Windows x64","platform":"windows","runner":"windows-latest","artifact":"desk-windows-x64","command":"npm run dist:windows"},{"name":"macOS arm64","platform":"macos","runner":"macos-15","artifact":"desk-macos-arm64","command":"npm run dist:mac -- --arm64"},{"name":"macOS x64","platform":"macos","runner":"macos-15-intel","artifact":"desk-macos-x64","command":"npm run dist:mac -- --x64"}]'
+          linux_matrix='[{"name":"Linux x64","platform":"linux","runner":"ubuntu-latest","artifact":"desk-linux-x64","command":"npm run dist:linux"}]'
+          matrix="[]"
+
+          if [ "$mode" = "tag" ]; then
+            should_build="true"
+            release_tag="$REF_NAME"
+            version="${REF_NAME#desk-v}"
+            matrix="$full_matrix"
+          elif [ "$mode" = "promote" ]; then
+            release_tag="desk-${channel}-${date_utc}.${RUN_NUMBER}"
+            version="${INPUT_VERSION:-}"
+          elif [ "$mode" = "channel" ]; then
+            last_git_rev=""
+            last_tag=""
+            last_ver=""
+            last_sha=""
+            if [ "$channel" = "nightly" ] && [ "$dry_run" != "true" ]; then
+              mkdir -p /tmp/desk-plan
+              if gh release download "desk-nightly-latest" --repo "$REPO" -p "awdesk-overlay.json" -O /tmp/desk-plan/prev.json >/dev/null 2>&1; then
+                read -r last_git_rev last_tag last_ver last_sha < <(python3 -c "
+          import json
+          d = json.load(open('/tmp/desk-plan/prev.json'))
+          print(d.get('git_rev',''), d.get('release_tag',''), d.get('version',''), d.get('sha256',''))
+          ")
+              fi
+              if [ -n "$last_git_rev" ] && git cat-file -e "${last_git_rev}^{commit}" 2>/dev/null; then
+                if git diff --quiet "${last_git_rev}" HEAD -- .; then
+                  echo "No apps/desk/ commits since last nightly (${last_tag} @ ${last_git_rev}); skipping nightly build."
+                  skipped="true"
+                  should_build="false"
+                  release_tag="$last_tag"
+                  version="$last_ver"
+                  sha256="$last_sha"
+                else
+                  should_build="true"
+                fi
+              else
+                should_build="true"
+              fi
+            else
+              should_build="true"
+            fi
+
+            if [ "$should_build" = "true" ]; then
+              release_tag="desk-${channel}-${date_utc}.${RUN_NUMBER}"
+              version="${INPUT_VERSION:-${pkg_ver}-${channel}.${date_utc}.${RUN_NUMBER}}"
+              matrix="$linux_matrix"
+            fi
+          fi
+
+          {
+            echo "mode=${mode}"
+            echo "channel=${channel}"
+            echo "dry_run=${dry_run}"
+            echo "should_build=${should_build}"
+            echo "skipped=${skipped}"
+            echo "release_tag=${release_tag}"
+            echo "version=${version}"
+            echo "sha256=${sha256}"
+            echo "promote_tag=${INPUT_PROMOTE_TAG:-}"
+            echo "matrix=${matrix}"
+          } >> "$GITHUB_OUTPUT"
+
   release-gate:
     name: Validate release inputs
+    needs: plan
+    if: needs.plan.outputs.should_build == 'true' || needs.plan.outputs.mode == 'mirror'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -63,32 +266,12 @@ jobs:
 
   package:
     name: Package ${{ matrix.name }}
-    needs: release-gate
-    if: github.event_name != 'workflow_dispatch' || !inputs.mirror_to_awdesk
+    needs: [plan, release-gate]
+    if: needs.plan.outputs.should_build == 'true'
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: Linux x64
-            platform: linux
-            runner: ubuntu-latest
-            artifact: desk-linux-x64
-            command: npm run dist:linux
-          - name: Windows x64
-            platform: windows
-            runner: windows-latest
-            artifact: desk-windows-x64
-            command: npm run dist:windows
-          - name: macOS arm64
-            platform: macos
-            runner: macos-15
-            artifact: desk-macos-arm64
-            command: npm run dist:mac -- --arm64
-          - name: macOS x64
-            platform: macos
-            runner: macos-15-intel
-            artifact: desk-macos-x64
-            command: npm run dist:mac -- --x64
+        include: ${{ fromJson(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout
@@ -156,6 +339,37 @@ jobs:
           trap 'hdiutil detach /tmp/desk-smoke || true' EXIT
           /tmp/desk-smoke/AitherOS.app/Contents/MacOS/AitherOS --disable-gpu --smoke
 
+      - name: Stage Linux app.asar overlay
+        if: matrix.platform == 'linux'
+        run: |
+          set -euo pipefail
+          asar_src=""
+          if [ -f "release/linux-unpacked/resources/app.asar" ]; then
+            asar_src="release/linux-unpacked/resources/app.asar"
+          elif [ -f "/opt/AitherOS/resources/app.asar" ]; then
+            asar_src="/opt/AitherOS/resources/app.asar"
+          else
+            echo "::error::Linux app.asar not found under release/linux-unpacked/resources/ or /opt/AitherOS/resources/"
+            exit 1
+          fi
+          cp "$asar_src" release/awdesk-app-linux-x64.asar
+          python3 - <<'PY'
+          import json, struct
+          from pathlib import Path
+          p = Path("release/awdesk-app-linux-x64.asar")
+          raw = p.read_bytes()
+          if len(raw) < 16:
+              raise SystemExit("FATAL: app.asar too small")
+          h0, h1, h2, hlen = struct.unpack_from("<4I", raw, 0)
+          if h0 != 4 or hlen == 0 or 16 + hlen > len(raw):
+              raise SystemExit(f"FATAL: invalid ASAR pickle header ({h0}, {h1}, {h2}, {hlen})")
+          hdr = json.loads(raw[16:16 + hlen].decode("utf-8"))
+          files = hdr.get("files") if isinstance(hdr, dict) else None
+          if not isinstance(files, dict) or "package.json" not in files:
+              raise SystemExit("FATAL: ASAR header missing package.json")
+          print(f"Verified awdesk-app-linux-x64.asar: {len(raw)} bytes, {len(files)} top-level entries")
+          PY
+
       - name: Upload installers
         uses: actions/upload-artifact@v4
         with:
@@ -166,8 +380,314 @@ jobs:
             apps/desk/release/*.dmg
             apps/desk/release/*.exe
             apps/desk/release/*.zip
+            apps/desk/release/awdesk-app-linux-x64.asar
           if-no-files-found: error
           compression-level: 0
+
+  publish-channel:
+    name: Publish Desk ${{ needs.plan.outputs.channel }} release
+    needs: [plan, package]
+    if: needs.plan.outputs.mode == 'channel' && needs.plan.outputs.should_build == 'true' && needs.plan.outputs.dry_run != 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.publish.outputs.version }}
+      release_tag: ${{ steps.publish.outputs.release_tag }}
+      sha256: ${{ steps.publish.outputs.sha256 }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: desk-linux-x64
+          path: apps/desk/release-artifacts
+
+      - name: Generate manifest, checksums, and publish channel release
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+          RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
+          RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+          GIT_SHA: ${{ github.sha }}
+          TRAIN_ID: ${{ inputs.train_id }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          art_dir="release-artifacts"
+          asar="${art_dir}/awdesk-app-linux-x64.asar"
+          test -f "$asar" || { echo "::error::missing $asar"; exit 1; }
+
+          python3 - <<'PY'
+          import hashlib, json, os
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          art_dir = Path("release-artifacts")
+          asar = art_dir / "awdesk-app-linux-x64.asar"
+          channel = os.environ["CHANNEL"].strip()
+          tag = os.environ["RELEASE_TAG"].strip()
+          version = os.environ["RELEASE_VERSION"].strip()
+          git_sha = os.environ["GIT_SHA"].strip()
+          train_id = os.environ.get("TRAIN_ID", "").strip()
+          repo = os.environ["REPO"].strip()
+
+          def sha256_file(path: Path) -> str:
+              h = hashlib.sha256()
+              with path.open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          asar_sha = sha256_file(asar)
+          asar_size = asar.stat().st_size
+          now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          manifest = {
+              "schema_version": 1,
+              "channel": channel,
+              "release_tag": tag,
+              "version": version,
+              "git_rev": git_sha,
+              "asset_name": asar.name,
+              "asset_url": f"https://github.com/{repo}/releases/download/{tag}/{asar.name}",
+              "sha256": asar_sha,
+              "size_bytes": asar_size,
+              "built_at": now_utc,
+              "train_id": train_id,
+          }
+          (art_dir / "awdesk-overlay.json").write_text(
+              json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+              encoding="utf-8",
+          )
+
+          sum_lines = []
+          for p in sorted(art_dir.iterdir()):
+              if p.is_file() and p.name != "SHA256SUMS.txt":
+                  sum_lines.append(f"{sha256_file(p)}  {p.name}")
+          (art_dir / "SHA256SUMS.txt").write_text("\n".join(sum_lines) + "\n", encoding="utf-8")
+
+          out_path = Path(os.environ["GITHUB_OUTPUT"])
+          with out_path.open("a", encoding="utf-8") as out:
+              out.write(f"version={version}\n")
+              out.write(f"release_tag={tag}\n")
+              out.write(f"sha256={asar_sha}\n")
+          print(json.dumps(manifest, indent=2, sort_keys=True))
+          PY
+
+          rel_flags="--latest=false"
+          if [ "$CHANNEL" = "nightly" ]; then
+            rel_flags="--prerelease"
+          fi
+          notes="Automated Desk ${CHANNEL} release (${RELEASE_VERSION}) from ${GIT_SHA}. Verify downloads against awdesk-overlay.json / SHA256SUMS.txt."
+
+          if gh release view "${RELEASE_TAG}" --repo "${REPO}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" "${art_dir}"/* --repo "${REPO}" --clobber
+          else
+            gh release create "${RELEASE_TAG}" "${art_dir}"/* --repo "${REPO}" \
+              --title "AitherOS Desk ${CHANNEL} ${RELEASE_TAG}" \
+              --notes "${notes}" ${rel_flags}
+          fi
+
+          pointer_tag="desk-${CHANNEL}-latest"
+          if gh release view "${pointer_tag}" --repo "${REPO}" >/dev/null 2>&1; then
+            gh release upload "${pointer_tag}" "${art_dir}/awdesk-overlay.json" "${art_dir}/SHA256SUMS.txt" --repo "${REPO}" --clobber
+          else
+            gh release create "${pointer_tag}" "${art_dir}/awdesk-overlay.json" "${art_dir}/SHA256SUMS.txt" --repo "${REPO}" \
+              --title "AitherOS Desk ${CHANNEL} (latest pointer)" \
+              --notes "Floating manifest pointer for the Desk ${CHANNEL} channel. Always points to an immutable dated release." ${rel_flags}
+          fi
+
+  promote:
+    name: Promote/Rollback Desk release to ${{ needs.plan.outputs.channel }}
+    needs: plan
+    if: needs.plan.outputs.mode == 'promote'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.promote.outputs.version }}
+      release_tag: ${{ steps.promote.outputs.release_tag }}
+      sha256: ${{ steps.promote.outputs.sha256 }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify source asset and promote without rebuild
+        id: promote
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_TAG: ${{ needs.plan.outputs.promote_tag }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+          TARGET_TAG: ${{ needs.plan.outputs.release_tag }}
+          INPUT_VERSION: ${{ needs.plan.outputs.version }}
+          DRY_RUN: ${{ needs.plan.outputs.dry_run }}
+          TRAIN_ID: ${{ inputs.train_id }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p promote-src promote-out
+          gh release download "${SOURCE_TAG}" --repo "${REPO}" \
+            -p "awdesk-app-linux-x64.asar" \
+            -p "awdesk-overlay.json" \
+            --dir promote-src --clobber
+
+          python3 - <<'PY'
+          import hashlib, json, os, shutil, struct
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          src_dir = Path("promote-src")
+          out_dir = Path("promote-out")
+          asar_src = src_dir / "awdesk-app-linux-x64.asar"
+          manifest_src = src_dir / "awdesk-overlay.json"
+          if not asar_src.is_file() or not manifest_src.is_file():
+              raise SystemExit("FATAL: source tag missing awdesk-app-linux-x64.asar or awdesk-overlay.json")
+
+          src_meta = json.loads(manifest_src.read_text(encoding="utf-8"))
+          expected_sha = str(src_meta.get("sha256") or "").strip().lower()
+          raw = asar_src.read_bytes()
+          actual_sha = hashlib.sha256(raw).hexdigest()
+          if not expected_sha or actual_sha != expected_sha:
+              raise SystemExit(f"FATAL: SHA-256 mismatch on source {asar_src.name}: {actual_sha} != {expected_sha}")
+          if len(raw) < 16:
+              raise SystemExit("FATAL: source app.asar too small")
+          h0, _h1, _h2, hlen = struct.unpack_from("<4I", raw, 0)
+          if h0 != 4 or hlen == 0 or 16 + hlen > len(raw):
+              raise SystemExit("FATAL: invalid source ASAR header")
+          hdr = json.loads(raw[16:16 + hlen].decode("utf-8"))
+          if not isinstance(hdr.get("files"), dict) or "package.json" not in hdr["files"]:
+              raise SystemExit("FATAL: source ASAR missing package.json")
+
+          channel = os.environ["CHANNEL"].strip()
+          target_tag = os.environ["TARGET_TAG"].strip()
+          source_tag = os.environ["SOURCE_TAG"].strip()
+          repo = os.environ["REPO"].strip()
+          version = os.environ.get("INPUT_VERSION", "").strip() or str(src_meta.get("version") or target_tag)
+          now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+          shutil.copy2(asar_src, out_dir / asar_src.name)
+          promoted = {
+              "schema_version": 1,
+              "channel": channel,
+              "release_tag": target_tag,
+              "version": version,
+              "git_rev": str(src_meta.get("git_rev") or ""),
+              "asset_name": asar_src.name,
+              "asset_url": f"https://github.com/{repo}/releases/download/{target_tag}/{asar_src.name}",
+              "sha256": actual_sha,
+              "size_bytes": len(raw),
+              "built_at": str(src_meta.get("built_at") or now_utc),
+              "promoted_from": source_tag,
+              "promoted_at": now_utc,
+              "train_id": os.environ.get("TRAIN_ID", "").strip(),
+          }
+          (out_dir / "awdesk-overlay.json").write_text(
+              json.dumps(promoted, indent=2, sort_keys=True) + "\n",
+              encoding="utf-8",
+          )
+          manifest_sha = hashlib.sha256((out_dir / "awdesk-overlay.json").read_bytes()).hexdigest()
+          (out_dir / "SHA256SUMS.txt").write_text(
+              f"{actual_sha}  {asar_src.name}\n{manifest_sha}  awdesk-overlay.json\n",
+              encoding="utf-8",
+          )
+
+          out_path = Path(os.environ["GITHUB_OUTPUT"])
+          with out_path.open("a", encoding="utf-8") as out:
+              out.write(f"version={version}\n")
+              out.write(f"release_tag={target_tag}\n")
+              out.write(f"sha256={actual_sha}\n")
+          print(json.dumps(promoted, indent=2, sort_keys=True))
+          PY
+
+          if [ "${DRY_RUN}" = "true" ]; then
+            echo "dry_run=true: verified source bytes from ${SOURCE_TAG}; skipping GitHub release publish."
+            exit 0
+          fi
+
+          rel_flags="--latest=false"
+          if [ "$CHANNEL" = "nightly" ]; then
+            rel_flags="--prerelease"
+          fi
+          notes="Promoted verified Desk bytes from ${SOURCE_TAG} to ${CHANNEL} (${TARGET_TAG}) without rebuild."
+
+          gh release create "${TARGET_TAG}" promote-out/* --repo "${REPO}" \
+            --title "AitherOS Desk ${CHANNEL} ${TARGET_TAG}" \
+            --notes "${notes}" ${rel_flags}
+
+          pointer_tag="desk-${CHANNEL}-latest"
+          if gh release view "${pointer_tag}" --repo "${REPO}" >/dev/null 2>&1; then
+            gh release upload "${pointer_tag}" promote-out/awdesk-overlay.json promote-out/SHA256SUMS.txt --repo "${REPO}" --clobber
+          else
+            gh release create "${pointer_tag}" promote-out/awdesk-overlay.json promote-out/SHA256SUMS.txt --repo "${REPO}" \
+              --title "AitherOS Desk ${CHANNEL} (latest pointer)" \
+              --notes "Floating manifest pointer for the Desk ${CHANNEL} channel." ${rel_flags}
+          fi
+
+  finalize-channel:
+    name: Finalize Desk channel outputs
+    needs: [plan, release-gate, package, publish-channel, promote]
+    if: always() && (needs.plan.outputs.mode == 'channel' || needs.plan.outputs.mode == 'promote')
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: .
+    outputs:
+      version: ${{ steps.emit.outputs.version }}
+      release_tag: ${{ steps.emit.outputs.release_tag }}
+      sha256: ${{ steps.emit.outputs.sha256 }}
+      skipped: ${{ steps.emit.outputs.skipped }}
+    steps:
+      - name: Aggregate channel outputs and gate status
+        id: emit
+        env:
+          MODE: ${{ needs.plan.outputs.mode }}
+          SKIPPED: ${{ needs.plan.outputs.skipped }}
+          DRY_RUN: ${{ needs.plan.outputs.dry_run }}
+          GATE_RESULT: ${{ needs.release-gate.result }}
+          PKG_RESULT: ${{ needs.package.result }}
+          PUB_RESULT: ${{ needs.publish-channel.result }}
+          PROM_RESULT: ${{ needs.promote.result }}
+          PLAN_VER: ${{ needs.plan.outputs.version }}
+          PLAN_TAG: ${{ needs.plan.outputs.release_tag }}
+          PLAN_SHA: ${{ needs.plan.outputs.sha256 }}
+          PUB_VER: ${{ needs.publish-channel.outputs.version }}
+          PUB_TAG: ${{ needs.publish-channel.outputs.release_tag }}
+          PUB_SHA: ${{ needs.publish-channel.outputs.sha256 }}
+          PROM_VER: ${{ needs.promote.outputs.version }}
+          PROM_TAG: ${{ needs.promote.outputs.release_tag }}
+          PROM_SHA: ${{ needs.promote.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = "promote" ]; then
+            if [ "$PROM_RESULT" != "success" ]; then
+              echo "::error::promote job did not succeed (${PROM_RESULT})"
+              exit 1
+            fi
+            ver="$PROM_VER"
+            tag="$PROM_TAG"
+            sha="$PROM_SHA"
+          elif [ "$SKIPPED" = "true" ]; then
+            ver="$PLAN_VER"
+            tag="$PLAN_TAG"
+            sha="$PLAN_SHA"
+          else
+            if [ "$GATE_RESULT" != "success" ] || [ "$PKG_RESULT" != "success" ]; then
+              echo "::error::build gate/package did not succeed (gate=${GATE_RESULT}, package=${PKG_RESULT})"
+              exit 1
+            fi
+            if [ "$DRY_RUN" != "true" ] && [ "$PUB_RESULT" != "success" ]; then
+              echo "::error::publish-channel did not succeed (${PUB_RESULT})"
+              exit 1
+            fi
+            ver="${PUB_VER:-$PLAN_VER}"
+            tag="${PUB_TAG:-$PLAN_TAG}"
+            sha="${PUB_SHA:-$PLAN_SHA}"
+          fi
+          {
+            echo "version=${ver}"
+            echo "release_tag=${tag}"
+            echo "sha256=${sha}"
+            echo "skipped=${SKIPPED}"
+          } >> "$GITHUB_OUTPUT"
 
   publish:
     name: Publish GitHub release (Aitherium/aitheros-ui)

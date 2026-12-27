@@ -33,6 +33,7 @@ import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -63,6 +64,20 @@ DEFAULT_UPRIZEOS_WEB_TAR_URL = (
 )
 DEFAULT_UPRIZEOS_WEB_SHA_URL = f"{DEFAULT_UPRIZEOS_WEB_TAR_URL}.sha256"
 UPRIZEOS_WEB_DIR_NAME = "uprizeos-web"
+DEFAULT_DESK_NIGHTLY_MANIFEST_URL = (
+    "https://github.com/Aitherium/aitheros-ui/releases/download/desk-nightly-latest/awdesk-overlay.json"
+)
+DEFAULT_DESK_STABLE_MANIFEST_URL = (
+    "https://github.com/Aitherium/aitheros-ui/releases/download/desk-stable-latest/awdesk-overlay.json"
+)
+FLEET_CHECKIN_CONFIG_SCHEMA = 2
+RING_DEFAULT_DESK_CHANNELS: Dict[str, str] = {
+    "staging": "nightly",
+    "anchor": "nightly",
+    "dev": "stable",
+    "prod": "stable",
+}
+AWDESK_BRIDGE_HEALTH_URL = "http://127.0.0.1:47931/health"
 EXIT_OFFLINE = 2
 RING_DEFAULT_BRANCHES: Dict[str, str] = {
     "anchor": "main",
@@ -2460,6 +2475,9 @@ def load_config(
         "uprizeos_web_url": DEFAULT_UPRIZEOS_WEB_TAR_URL,
         "uprizeos_web_sha_url": "",
         "uprizeos_web_local_dir": "",
+        "desk_asset_enabled": True,
+        "desk_channel": "auto",
+        "desk_manifest_url": "",
         "openaw_pack_dir": str(h / ".aither" / "packs" / "openaw"),
     }
 
@@ -2490,6 +2508,9 @@ def load_config(
             "uprizeos_web_url",
             "uprizeos_web_sha_url",
             "uprizeos_web_local_dir",
+            "desk_asset_enabled",
+            "desk_channel",
+            "desk_manifest_url",
         ):
             if k in fc_sec and fc_sec[k] is not None:
                 cfg[k] = fc_sec[k]
@@ -2516,6 +2537,9 @@ def load_config(
         "uprizeos_web_url",
         "uprizeos_web_sha_url",
         "uprizeos_web_local_dir",
+        "desk_asset_enabled",
+        "desk_channel",
+        "desk_manifest_url",
     ):
         if k in local_raw and local_raw[k] is not None:
             cfg[k] = local_raw[k]
@@ -2534,6 +2558,16 @@ def load_config(
         cfg["uprizeos_web_enabled"] = False
     elif env_uweb in ("1", "true", "yes", "on"):
         cfg["uprizeos_web_enabled"] = True
+
+    env_desk_en = (os.environ.get("AITHER_DESK_ASSET_ENABLED") or "").strip().lower()
+    if env_desk_en in ("0", "false", "no", "off"):
+        cfg["desk_asset_enabled"] = False
+    elif env_desk_en in ("1", "true", "yes", "on"):
+        cfg["desk_asset_enabled"] = True
+    if os.environ.get("AITHER_DESK_CHANNEL"):
+        cfg["desk_channel"] = os.environ["AITHER_DESK_CHANNEL"].strip().lower()
+    if os.environ.get("AITHER_DESK_MANIFEST_URL"):
+        cfg["desk_manifest_url"] = os.environ["AITHER_DESK_MANIFEST_URL"].strip()
 
     if os.environ.get("AITHER_UI_REPO"):
         cfg["repo_url"] = os.environ["AITHER_UI_REPO"].strip()
@@ -2671,6 +2705,13 @@ def load_config(
     cfg["manage_services"] = bool(cfg["manage_services"])
     cfg["bootc_auto_switch"] = bool(cfg["bootc_auto_switch"])
     cfg["uprizeos_web_enabled"] = bool(cfg["uprizeos_web_enabled"])
+    cfg["desk_asset_enabled"] = bool(cfg.get("desk_asset_enabled", True))
+    raw_desk_ch = str(cfg.get("desk_channel") or "auto").strip().lower()
+    if raw_desk_ch not in ("auto", "nightly", "stable"):
+        raw_desk_ch = "auto"
+    cfg["desk_channel"] = raw_desk_ch
+    cfg["desk_channel_resolved"] = resolve_desk_channel(cfg["ring"], raw_desk_ch)
+    cfg["desk_manifest_url"] = str(cfg.get("desk_manifest_url") or "").strip()
     cfg["git_timeout_s"] = max(5, min(300, int(cfg.get("git_timeout_s") or 45)))
     cfg["tenant"] = tenant_slug
     cfg["tenant_id"] = tenant_id
@@ -3995,6 +4036,738 @@ def sync_uprizeos_web(
         "bundle_digest": digest,
         "preserved_existing": True,
     }
+
+
+def resolve_desk_channel(ring: str, explicit_channel: str = "auto") -> str:
+    """Resolve effective Desk release channel (`nightly` or `stable`) from ring and explicit user setting.
+
+    Explicit `nightly` / `stable` opt-ins always win. When set to `auto` or unset,
+    staging/anchor rings track `nightly`, while dev/prod/unknown rings track `stable`.
+    """
+    ch = str(explicit_channel or "").strip().lower()
+    if ch in ("nightly", "stable"):
+        return ch
+    norm_ring = str(ring or "").strip().lower()
+    return RING_DEFAULT_DESK_CHANNELS.get(norm_ring, "stable")
+
+
+def default_desk_manifest_url(channel: str) -> str:
+    """Return canonical GitHub release manifest URL for a Desk channel (`nightly` or `stable`)."""
+    return (
+        DEFAULT_DESK_NIGHTLY_MANIFEST_URL
+        if str(channel or "").strip().lower() == "nightly"
+        else DEFAULT_DESK_STABLE_MANIFEST_URL
+    )
+
+
+def migrate_fleet_checkin_config(
+    home: Optional[Path] = None,
+    *,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """One-time schema migration (`schema_version < 2 -> 2`) for ~/.config/awnix/fleet-checkin.json.
+
+    Seeds new persisted Desk asset settings (`desk_asset_enabled`, `desk_channel`) ONLY when
+    not already explicitly set in fleet-checkin.json or ~/.aither/settings.json (`fleet_checkin`),
+    and stamps `schema_version = 2` so subsequent explicit user opt-ins are never overwritten.
+    """
+    h = _home(home)
+    cfg_file = config_path(h)
+    cur = _read_json_dict(cfg_file)
+    try:
+        cur_schema = int(cur.get("schema_version") or 0)
+    except (TypeError, ValueError):
+        cur_schema = 0
+
+    if cur_schema >= FLEET_CHECKIN_CONFIG_SCHEMA:
+        return {
+            "status": "up_to_date",
+            "schema_version": cur_schema,
+            "changed": False,
+            "seeded_keys": [],
+            "path": str(cfg_file),
+        }
+
+    aw_raw = _read_json_dict(awsettings_path(h))
+    fc_sec = aw_raw.get("fleet_checkin") if isinstance(aw_raw.get("fleet_checkin"), dict) else {}
+
+    updated = dict(cur)
+    seeded: List[str] = []
+    if "desk_asset_enabled" not in updated and "desk_asset_enabled" not in fc_sec:
+        updated["desk_asset_enabled"] = True
+        seeded.append("desk_asset_enabled")
+    if "desk_channel" not in updated and "desk_channel" not in fc_sec:
+        updated["desk_channel"] = "auto"
+        seeded.append("desk_channel")
+    updated["schema_version"] = FLEET_CHECKIN_CONFIG_SCHEMA
+    updated["migrated_at"] = now_iso()
+
+    if dry_run:
+        return {
+            "status": "would_migrate",
+            "from_schema": cur_schema,
+            "schema_version": FLEET_CHECKIN_CONFIG_SCHEMA,
+            "changed": True,
+            "seeded_keys": seeded,
+            "path": str(cfg_file),
+        }
+
+    _atomic_write_json(cfg_file, updated)
+    return {
+        "status": "migrated",
+        "from_schema": cur_schema,
+        "schema_version": FLEET_CHECKIN_CONFIG_SCHEMA,
+        "changed": True,
+        "seeded_keys": seeded,
+        "path": str(cfg_file),
+    }
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _validate_asar_file(path: Path) -> Tuple[bool, str]:
+    """Validate Electron ASAR pickle header and verify root `package.json` entry exists."""
+    try:
+        st = path.stat()
+        if st.st_size < 16:
+            return False, "asar_too_small"
+        with path.open("rb") as fh:
+            prefix = fh.read(16)
+            h0, _h1, _h2, hlen = struct.unpack_from("<4I", prefix, 0)
+            if h0 != 4 or hlen == 0 or (16 + hlen) > st.st_size or hlen > 64 * 1024 * 1024:
+                return False, "invalid_asar_header"
+            hdr_bytes = fh.read(hlen)
+        hdr = json.loads(hdr_bytes.decode("utf-8"))
+        files = hdr.get("files") if isinstance(hdr, dict) else None
+        if not isinstance(files, dict) or "package.json" not in files:
+            return False, "asar_missing_package_json"
+        return True, "ok"
+    except Exception as exc:
+        return False, f"invalid_asar:{type(exc).__name__}"
+
+
+def _clone_tree_for_staging(src_dir: Path, dst_dir: Path, *, skip_rel: Optional[set[str]] = None) -> None:
+    """Clone an Electron runtime tree into staging using same-fs hardlinks (copy fallback across mounts)."""
+    skips = skip_rel or set()
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for root, dirs, files in os.walk(src_dir):
+        rel_root = Path(root).relative_to(src_dir)
+        target_root = dst_dir / rel_root
+        target_root.mkdir(parents=True, exist_ok=True)
+        for d in dirs:
+            s_d = Path(root) / d
+            t_d = target_root / d
+            if s_d.is_symlink():
+                os.symlink(os.readlink(s_d), t_d)
+            else:
+                t_d.mkdir(parents=True, exist_ok=True)
+        for f in files:
+            rel_posix = (rel_root / f).as_posix()
+            if rel_posix in skips:
+                continue
+            s_f = Path(root) / f
+            t_f = target_root / f
+            if s_f.is_symlink():
+                os.symlink(os.readlink(s_f), t_f)
+                continue
+            try:
+                os.link(s_f, t_f)
+            except OSError:
+                shutil.copy2(s_f, t_f)
+
+
+def _find_awdesk_main_pids(home: Path) -> List[int]:
+    """Return PIDs of running main Electron awdesk processes (excluding --type= child workers)."""
+    h = _home(home)
+    known = {
+        str(h / ".local" / "share" / "awdesk" / "current" / "aitheros"),
+        str(h / ".local" / "share" / "awdesk" / "current" / "desk"),
+        "/opt/awdesk/desk",
+        "/opt/awdesk/AppRun",
+    }
+    try:
+        resolved_cur = str((h / ".local" / "share" / "awdesk" / "current").resolve())
+        known.add(f"{resolved_cur}/aitheros")
+        known.add(f"{resolved_cur}/desk")
+    except OSError:
+        pass
+    pids: List[int] = []
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return pids
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            parts = (entry / "cmdline").read_bytes().split(b"\x00")
+        except OSError:
+            continue
+        if not parts or not parts[0]:
+            continue
+        exe = parts[0].decode("utf-8", "ignore")
+        args = [a.decode("utf-8", "ignore") for a in parts[1:] if a]
+        if any(a.startswith("--type=") for a in args):
+            continue
+        if exe in known:
+            pids.append(int(entry.name))
+    return pids
+
+
+def _probe_awdesk_health(
+    url: str = AWDESK_BRIDGE_HEALTH_URL,
+    *,
+    timeout_s: float = 2.0,
+) -> bool:
+    """Return True when the local awdesk bridge responds HTTP 200 with `{\"ok\": true}`."""
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "awnix-fleet-checkin/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            if int(getattr(resp, "status", 200)) != 200:
+                return False
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return bool(isinstance(data, dict) and data.get("ok") is True)
+    except Exception:
+        return False
+
+
+def _stop_awdesk_pids(pids: Sequence[int], wait_s: float = 4.0) -> None:
+    """Terminate main awdesk Electron PIDs cleanly with SIGTERM then SIGKILL fallback."""
+    if not pids:
+        return
+    for pid in pids:
+        try:
+            pgid = os.getpgid(pid)
+            if pgid == pid:
+                os.killpg(pgid, signal.SIGTERM)
+            else:
+                os.kill(pid, signal.SIGTERM)
+        except OSError:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline:
+        if not any(Path(f"/proc/{p}").exists() for p in pids):
+            return
+        time.sleep(0.1)
+    for pid in pids:
+        if Path(f"/proc/{pid}").exists():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+
+def _restart_awdesk_cleanly(
+    home: Path,
+    *,
+    run_cmd: Callable[..., Tuple[int, str, str]] = _default_run_cmd,
+    systemd_env: Optional[Dict[str, str]] = None,
+    health_probe_fn: Optional[Callable[[], bool]] = None,
+    health_timeout_s: float = 15.0,
+    force_start: bool = False,
+) -> Dict[str, Any]:
+    """Restart awdesk cleanly after swapping ~/.local/share/awdesk/current and verify bridge health."""
+    h = _home(home)
+    s_env = dict(systemd_env) if systemd_env is not None else _systemd_env()
+    running_pids = _find_awdesk_main_pids(h)
+    was_running = bool(running_pids)
+    if not was_running and not force_start:
+        return {"restarted": False, "was_running": False, "healthy": True, "method": "not_running"}
+
+    _stop_awdesk_pids(running_pids)
+
+    method = "none"
+    if shutil.which("systemctl"):
+        rc_act, out_act, _ = run_cmd(
+            ["systemctl", "--user", "is-active", "aither-desktop.service"],
+            timeout=10,
+            env=s_env,
+        )
+        if rc_act == 0 and out_act.strip() == "active":
+            rc_res, _, _ = run_cmd(
+                ["systemctl", "--user", "restart", "aither-desktop.service"],
+                timeout=15,
+                env=s_env,
+            )
+            if rc_res == 0:
+                method = "aither-desktop.service"
+
+    if method == "none":
+        desk_bin = None
+        for cand in (
+            h / ".local" / "share" / "awdesk" / "current" / "aitheros",
+            h / ".local" / "share" / "awdesk" / "current" / "desk",
+        ):
+            if cand.is_file() and os.access(cand, os.X_OK):
+                desk_bin = cand
+                break
+        if desk_bin is None:
+            return {"restarted": False, "was_running": was_running, "healthy": False, "method": "missing_bin"}
+        launch_env = dict(s_env)
+        launch_env.setdefault("DISPLAY", ":0")
+        launch_env["AWDESK_NO_UPDATE"] = "1"
+        launch_cmd = [str(desk_bin), f"--ozone-platform={launch_env.get('AWDESK_OZONE_PLATFORM', 'x11')}", "--background"]
+        if shutil.which("systemd-run"):
+            cmd = [
+                "systemd-run", "--user", "--scope", "--quiet", "--collect",
+                f"--unit=awdesk-headless-{int(time.time())}",
+                "--description=AitherOS awdesk headless bridge (:47931)",
+                "--",
+                *launch_cmd,
+            ]
+            method = "systemd-run"
+        else:
+            cmd = launch_cmd
+            method = "popen"
+        try:
+            subprocess.Popen(
+                cmd,
+                env=launch_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception as exc:
+            return {
+                "restarted": False,
+                "was_running": was_running,
+                "healthy": False,
+                "method": method,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+
+    probe = health_probe_fn or _probe_awdesk_health
+    deadline = time.monotonic() + max(1.0, float(health_timeout_s))
+    healthy = False
+    while time.monotonic() < deadline:
+        if probe():
+            healthy = True
+            break
+        time.sleep(0.3)
+    return {
+        "restarted": True,
+        "was_running": was_running,
+        "healthy": healthy,
+        "method": method,
+    }
+
+
+def rollback_desk_asset(
+    home: Path,
+    *,
+    dry_run: bool = False,
+    restart: bool = True,
+    run_cmd: Callable[..., Tuple[int, str, str]] = _default_run_cmd,
+    systemd_env: Optional[Dict[str, str]] = None,
+    health_probe_fn: Optional[Callable[[], bool]] = None,
+) -> Dict[str, Any]:
+    """Atomically roll back ~/.local/share/awdesk/current to ~/.local/share/awdesk/previous."""
+    h = _home(home)
+    base_dir = h / ".local" / "share" / "awdesk"
+    current_dir = base_dir / "current"
+    prev_dir = base_dir / "previous"
+    state_path = base_dir / ".desk-asset-state.json"
+
+    if not prev_dir.is_dir() or not (prev_dir / "resources" / "app.asar").is_file():
+        return {
+            "ok": False,
+            "status": "no_previous",
+            "rolled_back": False,
+            "error": "previous_snapshot_missing",
+        }
+    prev_ok, prev_reason = _validate_asar_file(prev_dir / "resources" / "app.asar")
+    if not prev_ok:
+        return {
+            "ok": False,
+            "status": "error",
+            "rolled_back": False,
+            "error": f"previous_invalid:{prev_reason}",
+        }
+    prev_sha = _sha256_file(prev_dir / "resources" / "app.asar")
+    if dry_run:
+        return {
+            "ok": True,
+            "status": "would_rollback",
+            "rolled_back": False,
+            "restored_sha256": prev_sha,
+        }
+
+    failed_dir = base_dir / f".rollback-displaced.{os.getpid()}.{time.monotonic_ns()}"
+    if current_dir.exists():
+        os.replace(current_dir, failed_dir)
+    try:
+        os.replace(prev_dir, current_dir)
+    except Exception:
+        if failed_dir.exists() and not current_dir.exists():
+            os.replace(failed_dir, current_dir)
+        raise
+    if failed_dir.exists():
+        shutil.rmtree(failed_dir, ignore_errors=True)
+
+    restart_info: Dict[str, Any] = {"restarted": False, "healthy": True, "method": "skipped"}
+    if restart:
+        restart_info = _restart_awdesk_cleanly(
+            h,
+            run_cmd=run_cmd,
+            systemd_env=systemd_env,
+            health_probe_fn=health_probe_fn,
+        )
+
+    state = _read_json_dict(state_path)
+    state["sha256"] = prev_sha
+    state["rolled_back_at"] = now_iso()
+    _atomic_write_json(state_path, state)
+    return {
+        "ok": bool(restart_info.get("healthy", True)),
+        "status": "rolled_back",
+        "rolled_back": True,
+        "restored_sha256": prev_sha,
+        "restart": restart_info,
+    }
+
+
+def sync_desk_asset(
+    home: Path,
+    *,
+    ring: str = "",
+    explicit_channel: str = "auto",
+    manifest_url: str = "",
+    enabled: bool = True,
+    dry_run: bool = False,
+    allow_remote: bool = True,
+    manage_services: bool = True,
+    timeout_s: int = 45,
+    http_opener: Optional[Callable[[urllib.request.Request, float], Any]] = None,
+    run_cmd: Callable[..., Tuple[int, str, str]] = _default_run_cmd,
+    systemd_env: Optional[Dict[str, str]] = None,
+    restart_fn: Optional[Callable[[Path], Dict[str, Any]]] = None,
+    verify_fn: Optional[Callable[[Path], bool]] = None,
+    health_probe_fn: Optional[Callable[[], bool]] = None,
+    fallback_runtime_dir: Optional[Path] = Path("/opt/awdesk"),
+) -> Dict[str, Any]:
+    """Ring-aware Desk app.asar pull with sha256 + ASAR verification, atomic swap, previous backup, and auto-rollback.
+
+    Staging/anchor rings track `nightly`; dev/prod/unknown rings track `stable` unless explicitly overridden.
+    Fails closed before touching `current/` on manifest, channel, size, sha256, or ASAR errors.
+    After an atomic swap, restarts awdesk cleanly and auto-rolls back to `previous/` if post-swap verification fails.
+    """
+    h = _home(home)
+    channel = resolve_desk_channel(ring, explicit_channel)
+    eff_manifest_url = (manifest_url or "").strip() or default_desk_manifest_url(channel)
+    base_dir = h / ".local" / "share" / "awdesk"
+    current_dir = base_dir / "current"
+    previous_dir = base_dir / "previous"
+    state_path = base_dir / ".desk-asset-state.json"
+    current_asar = current_dir / "resources" / "app.asar"
+    preserved_existing = current_asar.is_file()
+
+    def _result(status: str, **extra: Any) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "status": status,
+            "channel": channel,
+            "ring": str(ring or ""),
+            "manifest_url": eff_manifest_url,
+            "dest": str(current_dir),
+            "changed": False,
+            "restarted": False,
+            "rolled_back": False,
+            "preserved_existing": preserved_existing,
+        }
+        out.update(extra)
+        return out
+
+    if not enabled:
+        return _result("disabled")
+
+    has_current_runtime = current_dir.is_dir() and (
+        (current_dir / "aitheros").is_file()
+        or (current_dir / "desk").is_file()
+        or current_asar.is_file()
+    )
+    runtime_base: Optional[Path] = current_dir if has_current_runtime else None
+    if runtime_base is None and fallback_runtime_dir is not None:
+        fb = Path(fallback_runtime_dir)
+        if fb.is_dir() and ((fb / "aitheros").is_file() or (fb / "desk").is_file()):
+            runtime_base = fb
+    if runtime_base is None:
+        return _result("skipped_no_runtime")
+
+    if not allow_remote:
+        cur_sha = _sha256_file(current_asar) if current_asar.is_file() else ""
+        return _result("skipped_local_only", sha256=cur_sha)
+
+    if http_opener is None and os.environ.get("AITHER_TEST_OFFLINE") == "1":
+        return _result("offline", error="AITHER_TEST_OFFLINE=1")
+
+    opener = http_opener or (lambda req, timeout: urllib.request.urlopen(req, timeout=timeout))
+
+    def _http_get_bytes(url: str, req_timeout: float) -> Tuple[int, bytes]:
+        req = urllib.request.Request(url, headers={"User-Agent": "awnix-fleet-checkin/1.0"})
+        with opener(req, req_timeout) as resp:
+            return int(getattr(resp, "status", 200)), resp.read()
+
+    # 1. Fetch and validate release manifest (fail-closed)
+    try:
+        m_status, m_raw = _http_get_bytes(eff_manifest_url, min(float(timeout_s), 20.0))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return _result("no_release", error="manifest_http_404")
+        return _result("offline", error=f"manifest_http_{exc.code}")
+    except Exception as exc:
+        return _result("offline", error=f"manifest_fetch:{type(exc).__name__}: {exc}")
+
+    if m_status == 404:
+        return _result("no_release", error="manifest_http_404")
+    if not (200 <= m_status < 300):
+        return _result("offline", error=f"manifest_http_{m_status}")
+
+    try:
+        manifest = json.loads(m_raw.decode("utf-8"))
+    except Exception as exc:
+        return _result("error", error=f"invalid_manifest_json:{type(exc).__name__}")
+    if not isinstance(manifest, dict):
+        return _result("error", error="invalid_manifest_type")
+
+    expected_sha = str(manifest.get("sha256") or "").strip().lower()
+    asset_url = str(manifest.get("asset_url") or "").strip()
+    release_tag = str(manifest.get("release_tag") or "").strip()
+    version = str(manifest.get("version") or "").strip()
+    git_rev = str(manifest.get("git_rev") or "").strip()
+    manifest_channel = str(manifest.get("channel") or "").strip().lower()
+    expected_size_raw = manifest.get("size_bytes")
+
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+        return _result("error", error="invalid_manifest_sha256")
+    if not release_tag:
+        return _result("error", error="missing_manifest_release_tag")
+    parsed_asset = urllib.parse.urlparse(asset_url)
+    allowed_scheme = parsed_asset.scheme == "https" or (
+        parsed_asset.scheme == "http" and parsed_asset.hostname in ("127.0.0.1", "localhost", "::1")
+    )
+    if not asset_url or not allowed_scheme:
+        return _result("error", error="invalid_manifest_asset_url")
+    if manifest_channel and manifest_channel != channel:
+        return _result(
+            "error",
+            error=f"channel_mismatch:expected_{channel}_got_{manifest_channel}",
+            release_tag=release_tag,
+        )
+    expected_size: Optional[int] = None
+    if expected_size_raw is not None:
+        try:
+            expected_size = int(expected_size_raw)
+            if expected_size <= 0:
+                return _result("error", error="invalid_manifest_size_bytes")
+        except (TypeError, ValueError):
+            return _result("error", error="invalid_manifest_size_bytes")
+
+    # 2. Idempotent check against currently installed app.asar
+    current_sha = _sha256_file(current_asar) if current_asar.is_file() else ""
+    if current_sha and current_sha == expected_sha:
+        return _result(
+            "up_to_date",
+            release_tag=release_tag,
+            version=version,
+            git_rev=git_rev,
+            sha256=expected_sha,
+            asset_url=asset_url,
+            preserved_existing=True,
+        )
+
+    if dry_run:
+        return _result(
+            "would_converge",
+            changed=True,
+            release_tag=release_tag,
+            version=version,
+            git_rev=git_rev,
+            sha256=expected_sha,
+            current_sha256=current_sha,
+            asset_url=asset_url,
+        )
+
+    # 3. Download asset to temp file and verify size + sha256 + ASAR header (fail-closed)
+    base_dir.mkdir(parents=True, exist_ok=True)
+    tmp_asar = base_dir / f".download.{os.getpid()}.{time.monotonic_ns()}.asar.tmp"
+    staging_dir = base_dir / f".staging.{os.getpid()}.{time.monotonic_ns()}"
+    old_prev_dir = base_dir / f".previous-old.{os.getpid()}.{time.monotonic_ns()}"
+    try:
+        try:
+            req = urllib.request.Request(asset_url, headers={"User-Agent": "awnix-fleet-checkin/1.0"})
+            hasher = hashlib.sha256()
+            dl_size = 0
+            with opener(req, max(float(timeout_s), 30.0)) as resp, tmp_asar.open("wb") as out_fh:
+                a_status = int(getattr(resp, "status", 200))
+                if not (200 <= a_status < 300):
+                    return _result("offline", error=f"asset_http_{a_status}", release_tag=release_tag)
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    out_fh.write(chunk)
+                    hasher.update(chunk)
+                    dl_size += len(chunk)
+            actual_sha = hasher.hexdigest()
+        except urllib.error.HTTPError as exc:
+            return _result("offline", error=f"asset_http_{exc.code}", release_tag=release_tag)
+        except Exception as exc:
+            return _result("offline", error=f"asset_fetch:{type(exc).__name__}: {exc}", release_tag=release_tag)
+
+        if expected_size is not None and dl_size != expected_size:
+            return _result(
+                "error",
+                error=f"size_mismatch:{dl_size}!={expected_size}",
+                release_tag=release_tag,
+                sha256=actual_sha,
+                expected_sha256=expected_sha,
+            )
+        if actual_sha != expected_sha:
+            return _result(
+                "error",
+                error=f"sha256_mismatch:{actual_sha}!={expected_sha}",
+                release_tag=release_tag,
+                sha256=actual_sha,
+                expected_sha256=expected_sha,
+            )
+        asar_ok, asar_reason = _validate_asar_file(tmp_asar)
+        if not asar_ok:
+            return _result(
+                "error",
+                error=asar_reason,
+                release_tag=release_tag,
+                sha256=actual_sha,
+            )
+
+        # 4. Stage new runtime tree + atomic swap preserving `previous/`
+        _clone_tree_for_staging(runtime_base, staging_dir, skip_rel={"resources/app.asar"})
+        (staging_dir / "resources").mkdir(parents=True, exist_ok=True)
+        os.chmod(tmp_asar, 0o644)
+        os.replace(tmp_asar, staging_dir / "resources" / "app.asar")
+
+        had_current = current_dir.exists()
+        had_prev = previous_dir.exists()
+        if had_prev:
+            os.replace(previous_dir, old_prev_dir)
+        try:
+            if had_current:
+                os.replace(current_dir, previous_dir)
+            os.replace(staging_dir, current_dir)
+        except Exception:
+            if previous_dir.exists() and not current_dir.exists() and had_current:
+                os.replace(previous_dir, current_dir)
+            if old_prev_dir.exists() and not previous_dir.exists() and had_prev:
+                os.replace(old_prev_dir, previous_dir)
+            raise
+
+        # 5. Clean restart & post-swap health verification with automatic rollback on bad asset
+        restart_info: Dict[str, Any] = {"restarted": False, "healthy": True, "method": "skipped"}
+        is_live_home = h.resolve() == Path.home().resolve()
+        if restart_fn is not None:
+            restart_info = dict(restart_fn(current_dir) or {})
+        elif manage_services and is_live_home and run_cmd is _default_run_cmd:
+            restart_info = _restart_awdesk_cleanly(
+                h,
+                run_cmd=run_cmd,
+                systemd_env=systemd_env,
+                health_probe_fn=health_probe_fn,
+            )
+
+        post_ok = bool(restart_info.get("healthy", True))
+        if post_ok and verify_fn is not None:
+            try:
+                post_ok = bool(verify_fn(current_dir))
+            except Exception:
+                post_ok = False
+
+        if not post_ok:
+            # Auto-rollback: restore previous/ -> current/ and bring back the previous working awdesk
+            rb_failed = base_dir / f".failed.{os.getpid()}.{time.monotonic_ns()}"
+            if current_dir.exists():
+                os.replace(current_dir, rb_failed)
+            if previous_dir.exists() and had_current:
+                os.replace(previous_dir, current_dir)
+            if old_prev_dir.exists() and had_prev:
+                os.replace(old_prev_dir, previous_dir)
+            shutil.rmtree(rb_failed, ignore_errors=True)
+            if restart_fn is not None:
+                try:
+                    restart_fn(current_dir)
+                except Exception:
+                    pass
+            elif manage_services and is_live_home and run_cmd is _default_run_cmd:
+                _restart_awdesk_cleanly(
+                    h,
+                    run_cmd=run_cmd,
+                    systemd_env=systemd_env,
+                    health_probe_fn=health_probe_fn,
+                    force_start=bool(restart_info.get("was_running")),
+                )
+            return _result(
+                "rolled_back",
+                changed=False,
+                restarted=bool(restart_info.get("restarted")),
+                rolled_back=True,
+                release_tag=release_tag,
+                version=version,
+                git_rev=git_rev,
+                sha256=current_sha,
+                rejected_sha256=actual_sha,
+                error="post_swap_health_failed",
+                restart=restart_info,
+            )
+
+        if old_prev_dir.exists():
+            shutil.rmtree(old_prev_dir, ignore_errors=True)
+
+        prev_state = _read_json_dict(state_path)
+        _atomic_write_json(
+            state_path,
+            {
+                "channel": channel,
+                "release_tag": release_tag,
+                "version": version,
+                "git_rev": git_rev,
+                "sha256": actual_sha,
+                "size_bytes": dl_size,
+                "asset_url": asset_url,
+                "previous_sha256": current_sha,
+                "previous_tag": str(prev_state.get("release_tag") or ""),
+                "installed_at": now_iso(),
+            },
+        )
+        return _result(
+            "converged",
+            changed=True,
+            restarted=bool(restart_info.get("restarted")),
+            rolled_back=False,
+            release_tag=release_tag,
+            version=version,
+            git_rev=git_rev,
+            sha256=actual_sha,
+            previous_sha256=current_sha,
+            size_bytes=dl_size,
+            asset_url=asset_url,
+            preserved_existing=True,
+            previous_dir=str(previous_dir),
+            restart=restart_info,
+        )
+    finally:
+        if tmp_asar.exists():
+            try:
+                tmp_asar.unlink()
+            except OSError:
+                pass
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
 
 
 def _sync_dir_atomic(src_root: Path, dst_root: Path, *, dry_run: bool = False) -> Tuple[List[str], int]:
@@ -5652,6 +6425,9 @@ def run_checkin(
     heartbeat_fn: Callable[[str, Dict[str, Any], float], Tuple[bool, str]] = _default_send_heartbeat,
     http_opener: Optional[Callable[[urllib.request.Request, float], Any]] = None,
     uprizeos_web_opener: Optional[Callable[[urllib.request.Request, float], Any]] = None,
+    desk_asset_opener: Optional[Callable[[urllib.request.Request, float], Any]] = None,
+    desk_restart_fn: Optional[Callable[[Path], Dict[str, Any]]] = None,
+    desk_verify_fn: Optional[Callable[[Path], bool]] = None,
     awzeal_probe_fn: Optional[Callable[[int], Tuple[bool, Dict[str, Any]]]] = None,
     hypr_version: Optional[Tuple[int, int, int]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
@@ -5661,6 +6437,7 @@ def run_checkin(
     Exit codes: ``0`` converged/up_to_date/disabled/approval_required, ``2`` offline/unreachable, ``1`` hard error.
     """
     h = _home(home)
+    config_migration = migrate_fleet_checkin_config(h, dry_run=dry_run)
     cfg = load_config(h, monorepo_dir=monorepo_dir)
     ts = now_iso()
     rc_path = receipt_path(h)
@@ -5712,6 +6489,15 @@ def run_checkin(
         bootc_snap = check_bootc_lane(cfg, dry_run=True, converge_os=False, approved=False, run_cmd=run_cmd)
         packs_snap, skills_snap = sync_tenant_packs_and_skills(h, cfg, dry_run=True, http_opener=http_opener)
         uprizeos_web_snap = sync_uprizeos_web(h, dry_run=True, allow_remote=False)
+        desk_asset_snap = sync_desk_asset(
+            h,
+            ring=str(cfg.get("ring") or ""),
+            explicit_channel=str(cfg.get("desk_channel") or "auto"),
+            manifest_url=str(cfg.get("desk_manifest_url") or ""),
+            enabled=bool(cfg.get("desk_asset_enabled", True)),
+            dry_run=True,
+            allow_remote=False,
+        )
         receipt = {
             "ok": True,
             "status": "approval_required",
@@ -5723,6 +6509,8 @@ def run_checkin(
             "repo_url": cfg["repo_url"],
             "branch": cfg["branch"],
             "ring": cfg.get("ring", ""),
+            "desk_channel": cfg.get("desk_channel_resolved", "stable"),
+            "config_migration": config_migration,
             "tenant": cfg.get("tenant", "aitherium"),
             "tenant_id": cfg.get("tenant_id", "tnt_aitherium"),
             "approval_required": True,
@@ -5735,6 +6523,7 @@ def run_checkin(
             "reloaded_units": [],
             "openaw_pack": pack_info,
             "uprizeos_web": uprizeos_web_snap,
+            "desk_asset": desk_asset_snap,
             "packs": packs_snap,
             "skills": skills_snap,
             "awzeal": awzeal_snap,
@@ -6550,9 +7339,37 @@ def run_checkin(
         run_cmd=run_cmd,
     )
 
+    allow_remote_desk_asset = bool(
+        cfg.get("desk_asset_enabled", True)
+        and (
+            (source_dir is None and is_remote_checkin)
+            or bool(os.environ.get("AITHER_DESK_MANIFEST_URL"))
+            or desk_asset_opener is not None
+        )
+    )
+    desk_asset_sync = sync_desk_asset(
+        h,
+        ring=str(cfg.get("ring") or ""),
+        explicit_channel=str(cfg.get("desk_channel") or "auto"),
+        manifest_url=str(cfg.get("desk_manifest_url") or ""),
+        enabled=bool(cfg.get("desk_asset_enabled", True)),
+        dry_run=dry_run,
+        allow_remote=allow_remote_desk_asset,
+        manage_services=bool(cfg.get("manage_services", True)),
+        timeout_s=int(cfg.get("git_timeout_s") or 45),
+        http_opener=desk_asset_opener,
+        run_cmd=run_cmd,
+        systemd_env=_systemd_env() if cfg.get("manage_services", True) else None,
+        restart_fn=desk_restart_fn,
+        verify_fn=desk_verify_fn,
+    )
+    if desk_asset_sync.get("restarted"):
+        reloaded_units.append("awdesk")
+
     any_plane_changed = bool(
         changed_files
         or uprizeos_web_sync.get("changed")
+        or desk_asset_sync.get("changed")
         or packs_sync.get("changed_files")
         or skills_sync.get("changed_files")
         or bootc_lane.get("switched")
@@ -6569,6 +7386,8 @@ def run_checkin(
         "repo_url": cfg["repo_url"],
         "branch": cfg["branch"],
         "ring": cfg.get("ring", ""),
+        "desk_channel": cfg.get("desk_channel_resolved", "stable"),
+        "config_migration": config_migration,
         "tenant": str(packs_sync.get("tenant") or cfg.get("tenant", "aitherium")),
         "tenant_id": str(packs_sync.get("tenant_id") or cfg.get("tenant_id", "tnt_aitherium")),
         "approval_required": bool(cfg.get("approval_required", False)),
@@ -6586,6 +7405,7 @@ def run_checkin(
         "aither_one_active": aither_one_active,
         "openaw_pack": pack_info,
         "uprizeos_web": uprizeos_web_sync,
+        "desk_asset": desk_asset_sync,
         "packs": packs_sync,
         "skills": skills_sync,
         "awzeal": awzeal_posture,
@@ -6876,9 +7696,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     sub.add_parser("enable", help="Enable automatic pull-based fleet checkin")
     sub.add_parser("disable", help="Disable automatic pull-based fleet checkin")
     sub.add_parser("watch-wake", help="Stay resident and trigger checkin on sleep wake / network reconnect")
+    p_rb = sub.add_parser("desk-rollback", help="Roll back ~/.local/share/awdesk/current to previous snapshot")
+    p_rb.add_argument("--dry-run", action="store_true", help="Inspect rollback without modifying disk")
+    p_rb.add_argument("--no-restart", action="store_true", help="Do not restart awdesk after rollback")
 
     args = ap.parse_args(argv)
     cmd = args.cmd or "run"
+
+    if cmd == "desk-rollback":
+        res = rollback_desk_asset(
+            Path.home(),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            restart=not bool(getattr(args, "no_restart", False)),
+        )
+        print(json.dumps(res, indent=2, sort_keys=True))
+        return 0 if res.get("ok") else 1
 
     if cmd == "status":
         out = {
