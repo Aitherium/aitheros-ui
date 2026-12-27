@@ -453,14 +453,22 @@ def discover_file_roots() -> List[str]:
     env_roots = os.environ.get("AWSTORAGE_ROOTS", "").strip()
     if env_roots:
         return [r for r in env_roots.split() if os.path.isdir(r)]
-    # Index fast, high-value system/artifact/USB roots FIRST before full home dir.
+    # Index fast, high-value artifact/USB/user roots (avoiding multi-GB ~/.cache,
+    # ~/.local/share/containers, ~/.aither/strata-shards, and deep venv/git trees
+    # that bloat files.db past 1.5 GB and stall remote HTTPS chunk pushes).
+    home = Path.home()
     candidates: List[Path] = [
         Path("/var/tmp"),
         Path("/var/lib/awboot"),
-        Path("/var/home/wzns/awboot"),
+        home / "awboot",
+        home / "Downloads",
+        home / "Desktop",
+        home / "Documents",
+        home / "ISOs",
+        home / "Projects",
     ]
     # Also include any currently mounted removable media (USB sticks, SD cards).
-    user = os.environ.get("USER") or Path.home().name
+    user = os.environ.get("USER") or home.name
     for media_base in (Path("/run/media") / user, Path("/media") / user, Path("/media")):
         if media_base.is_dir():
             try:
@@ -469,7 +477,6 @@ def discover_file_roots() -> List[str]:
                         candidates.append(child)
             except OSError:
                 pass
-    candidates.append(Path.home())
     out: List[str] = []
     seen: set[str] = set()
     for p in candidates:
