@@ -77,7 +77,7 @@ async function runHarnessCommand(text, {
   fetchImpl = globalThis.fetch,
   daemon = process.env.AITHER_HARNESS_URL || DAEMON,
   token = undefined,
-  cwd = process.env.AWDESK_COMMAND_CWD || "C:\\AitherOS-Fresh",
+  cwd = process.env.AWDESK_COMMAND_CWD || process.env.AITHEROS_ROOT || require("node:os").homedir(),
   harness = DEFAULT_HARNESS(),
   modelProfile = process.env.AWDESK_FUSION_PROFILE || undefined,
   systemPromptAppend = BUILTIN_APPEND,

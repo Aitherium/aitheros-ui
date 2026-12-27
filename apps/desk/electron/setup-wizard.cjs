@@ -59,6 +59,29 @@ function mergeAuthStore(existingText, tokenBody, endpoint) {
   return `${JSON.stringify(store, null, 2)}\n`;
 }
 
+const AUTH_PROFILE_ORDER = Object.freeze(["portal", "cloud", "local"]);
+
+function resolveAuthProfile(storeOrText, { allowLocal = true } = {}) {
+  let store = storeOrText;
+  if (typeof storeOrText === "string") {
+    try { store = JSON.parse(storeOrText); } catch { return null; }
+  }
+  if (!store || typeof store !== "object") return null;
+  const profiles = store.profiles && typeof store.profiles === "object" ? store.profiles : {};
+  const order = [];
+  for (const name of [store.active_profile, ...AUTH_PROFILE_ORDER, ...Object.keys(profiles)]) {
+    if (typeof name === "string" && name && !order.includes(name)) order.push(name);
+  }
+  for (const name of order) {
+    if (!allowLocal && name === "local") continue;
+    const profile = profiles[name];
+    if (!profile || typeof profile !== "object") continue;
+    const accessToken = typeof profile.access_token === "string" ? profile.access_token.trim() : "";
+    if (accessToken) return { name, profile, accessToken };
+  }
+  return null;
+}
+
 /**
  * Build the seed aither-setup reads (plan_from_seed). Pure: validates the answers and
  * never carries a plaintext password (the hash is passed in).
@@ -67,9 +90,12 @@ function buildSeed(answers, { passwordHash = null, hostname = "" } = {}) {
   const a = answers || {};
   const name = String(a.name || "").trim();
   if (!USER_RE.test(name)) throw new WizardError("choose a user name: lowercase letters, digits, - and _", "bad_name");
-  const sudo = a.sudo === "nopasswd" ? "nopasswd" : "password";
+  const isLocalMac = a.mode === "local";
+  const sudo = (isLocalMac || a.sudo === "nopasswd") ? "nopasswd" : "password";
   let loginPassword;
-  if (a.locked) {
+  if (isLocalMac) {
+    loginPassword = "keep";
+  } else if (a.locked) {
     if (sudo !== "nopasswd") throw new WizardError("no Linux password is only possible with passwordless sudo", "locked_needs_nopasswd");
     loginPassword = "locked";
   } else if (passwordHash) {
@@ -109,10 +135,12 @@ function buildSeed(answers, { passwordHash = null, hostname = "" } = {}) {
       inference.companions = clean;
     }
   }
+  const skipLogin = Boolean(a.skipLogin || a.loginMode === "skip");
+  const restoreDefault = skipLogin ? Boolean(a.restore === true) : a.restore !== false;
   const seed = {
-    user, login: { mode: "skip" }, restore: a.restore !== false,
+    user, login: { mode: "skip" }, restore: restoreDefault,
     daemon: { enable: a.daemon !== false, identity: "aither" },
-    capability_packs: Array.isArray(a.packs) && a.packs.length ? a.packs.map(String) : ["customer-core"],
+    capability_packs: Array.isArray(a.packs) && a.packs.length ? a.packs.map(String) : ["aither-core"],
     agent_packs: Array.isArray(a.agentPacks) ? a.agentPacks.map(String) : [],
     inference, awsh_login: a.awsh !== false, hostname,
   };
@@ -135,6 +163,7 @@ class SetupWizard extends EventEmitter {
     this.prov = deps.provisioner || new Provisioner({ runner: deps.runner, log: (m) => this.emit("log", m) });
     this.identity = null;          // non-secret claims only
     this.sessions = null;          // {desk, awnix} device-token bodies (main process only)
+    this.skippedLogin = false;
     this.lastApply = null;
   }
 
@@ -215,6 +244,7 @@ class SetupWizard extends EventEmitter {
       const desk = await mint(`desk@${this.host()}`);
       const awnix = await mint(`awnix@${this.host()}`);
       this.sessions = { desk, awnix };
+      this.skippedLogin = false;
       this.prov.addSecrets(oidc.secretsOf(desk, awnix, bearer));
     } finally {
       bearer = null;
@@ -227,6 +257,14 @@ class SetupWizard extends EventEmitter {
       suggestedName: String(u.username || c.preferred_username || "").toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 32),
       via: got.via, expiresAt: this.sessions.awnix.expires_at || "",
     };
+    return this.identity;
+  }
+
+  /** Explicit offline / local-only opt-out of Aitherium sign-in. */
+  skipSignIn() {
+    this.sessions = null;
+    this.skippedLogin = true;
+    this.identity = { username: "", email: "", suggestedName: "", via: "skip", skipped: true };
     return this.identity;
   }
 
@@ -269,28 +307,38 @@ class SetupWizard extends EventEmitter {
    * the answers object; the renderer must not keep it either.
    */
   async apply(answers, onEvent = () => {}) {
-    if (!this.sessions) throw new WizardError("sign in first", "not_signed_in");
+    const a = answers || {};
+    const skipLogin = Boolean(a.skipLogin || a.loginMode === "skip" || this.skippedLogin);
+    if (!this.sessions && !skipLogin) throw new WizardError("sign in first", "not_signed_in");
     const lock = this.d.lock;
     const held = lock ? await lock.acquire() : true;
     if (!held) throw new WizardError("another setup or fleet maintenance is running; try again when it finishes", "locked");
     try {
       let passwordHash = null;
-      if (answers.password) {
+      if (a.password && this.prov.runner.kind !== "darwin") {
         onEvent({ event: "phase", phase: "password" });
-        passwordHash = await this.prov.hashPassword(answers.password);
+        passwordHash = await this.prov.hashPassword(a.password);
       }
-      answers.password = "";
-      const seed = buildSeed(answers, { passwordHash, hostname: "" });
+      if (answers && typeof answers === "object") answers.password = "";
+      const seed = buildSeed({ ...a, skipLogin }, { passwordHash, hostname: "" });
       onEvent({ event: "phase", phase: "engine" });
-      const done = await this.prov.apply(seed, this.sessions.awnix, onEvent);
+      const awnixToken = skipLogin ? null : this.sessions.awnix;
+      const done = await this.prov.apply(seed, awnixToken, onEvent);
       onEvent({ event: "phase", phase: "windows" });
-      const authFile = await this.writeWindowsAuth(this.sessions.desk);
-      onEvent({ event: "step", step: "windows sign-in", ok: true, note: `${authFile} (owner-only)` });
+      if (!skipLogin && this.sessions?.desk) {
+        const authFile = await this.writeWindowsAuth(this.sessions.desk);
+        onEvent({ event: "step", step: "windows sign-in", ok: true, note: `${authFile} (owner-only)` });
+      } else {
+        onEvent({ event: "step", step: "windows sign-in", ok: null, note: "skipped (local-only / offline mode)" });
+      }
       const du = await this.setDefaultUser(seed.user.name, seed.user.uid || 1000);
       onEvent({ event: "step", step: "default login", ok: du.ok, note: `${seed.user.name} via ${du.via}` });
-      this.lastApply = { user: seed.user.name, sudoMode: seed.user.sudo, adoptHome: seed.user.adopt_home || "",
-        uid: seed.user.uid || 1000, needsRestart: Boolean(done.needs_restart) || !du.ok,
-        restartReasons: [...(done.restart_reasons || []), ...(du.ok ? [] : ["default user needs a restart"])] };
+      this.lastApply = {
+        user: seed.user.name, sudoMode: seed.user.sudo, adoptHome: seed.user.adopt_home || "",
+        uid: seed.user.uid || 1000, skippedLogin: skipLogin, platform: this.d.platform,
+        needsRestart: Boolean(done.needs_restart) || !du.ok,
+        restartReasons: [...(done.restart_reasons || []), ...(du.ok ? [] : ["default user needs a restart"])],
+      };
       return { ...this.lastApply };
     } finally {
       // Seed + token go now. desk-present stays until the window closes: a failed apply
@@ -309,10 +357,19 @@ class SetupWizard extends EventEmitter {
     const la = this.lastApply;
     if (!la) throw new WizardError("nothing applied yet", "not_applied");
     const rows = await this.prov.verify(la);
-    const auth = path.join(this.d.homeDir, ".aither", "auth.json");
-    let ok;
-    try { ok = Boolean(JSON.parse(this.d.fsImpl.readFileSync(auth, "utf8")).profiles?.portal?.access_token); } catch { ok = false; }
-    rows.push({ id: "windows-auth", label: "signed in on Windows (adk, awsettings, AitherConnect)", ok, detail: ok ? auth : "missing" });
+    if (la.skippedLogin) {
+      rows.push({
+        id: "windows-auth",
+        label: "signed in locally (adk, awsettings, AitherConnect)",
+        ok: null,
+        detail: "skipped (local-only / offline mode)",
+      });
+    } else {
+      const auth = path.join(this.d.homeDir, ".aither", "auth.json");
+      let ok;
+      try { ok = Boolean(resolveAuthProfile(this.d.fsImpl.readFileSync(auth, "utf8"))); } catch { ok = false; }
+      rows.push({ id: "windows-auth", label: "signed in on Windows (adk, awsettings, AitherConnect)", ok, detail: ok ? auth : "missing" });
+    }
     return rows;
   }
 
@@ -353,6 +410,7 @@ function maintenanceLock({ file = MAINT_LOCK, fsImpl = fs, now = Date.now } = {}
 }
 
 module.exports = {
-  SetupWizard, WizardError, ProvisionError, buildSeed, mergeAuthStore, maintenanceLock,
-  MAINT_LOCK, BRAIN_PRESETS, COMPANION_IDS, AWNIX_INSTALL_COMMAND, AWNIX_ALT_INSTALL_COMMAND,
+  SetupWizard, WizardError, ProvisionError, buildSeed, mergeAuthStore, resolveAuthProfile,
+  AUTH_PROFILE_ORDER, maintenanceLock, MAINT_LOCK, BRAIN_PRESETS, COMPANION_IDS,
+  AWNIX_INSTALL_COMMAND, AWNIX_ALT_INSTALL_COMMAND,
 };

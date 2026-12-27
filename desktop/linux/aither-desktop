@@ -10,7 +10,7 @@ Theme IPC endpoint (`http://127.0.0.1:47936`) built to coordinate with `desk` & 
   - Supports Zen vs Command (`layout_mode`: "command"|"zen", legacy "desktop"|"minimal" aliases)
     with dynamic Hyprland `addreserved` (0,0,0,0 in Zen vs 0,56,0,0 in Command) and active theme preservation
   - Supports Unified Single Top Bar (`top_bar_mode`: "single" 32px vs "dual" 60px)
-  - Non-destructive config read-modify-write preserving brand, tenant, left_rail_*, and string themes (e.g. "gargbot")
+  - Non-destructive config read-modify-write preserving brand, tenant, left_rail_*, and custom string themes
 
 CLI usage:
   aither-desktop daemon
@@ -30,6 +30,7 @@ import argparse
 import contextlib
 import copy
 import fcntl
+import hmac
 import ipaddress
 import json
 import os
@@ -80,8 +81,12 @@ DARKGLASS_CSS = THEME_DIR / "darkglass-themes.css"
 AWKIT_CSS = THEME_DIR / "awkit.css"
 WAYBAR_CSS = THEME_DIR / "waybar.css"
 WAYBAR_UNIFIED_CSS = THEME_DIR / "waybar-unified.css"
+IPC_HOST = os.environ.get("AITHER_DESKTOP_HOST", "127.0.0.1")
 IPC_PORT = 47936
+MAX_JSON_BODY_BYTES = 65536
 HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+_AITHERIUM_HOST_RE = re.compile(r"^(?:[a-z0-9-]+\.)?aitherium\.com$")
+_AITHER_SCHEME_HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
 LEGACY_PRESETS: Dict[str, Dict[str, Any]] = {
     "aitherium-obsidian": {
@@ -126,7 +131,7 @@ LEGACY_PRESETS: Dict[str, Dict[str, Any]] = {
         "accent": "#f97316", "accent_alt": "#fb7185",
         "good": "#4ade80", "warn": "#facc15", "urgent": "#ef4444", "border": "#452723", "opacity": 0.92, "radius": 10, "is_light": False,
     },
-    "gargbot": {
+    "obsidian-gold": {
         "bg_deep": "#0d1117", "bg_base": "#161b22", "bg_surface": "#1c2230", "bg_elevated": "#262d3d",
         "fg": "#f0f4fa", "fg_dim": "#b6c0d0", "muted": "#7d8a9d",
         "accent": "#f4b740", "accent_alt": "#3b82f6",
@@ -151,7 +156,7 @@ LEGACY_PRESETS: Dict[str, Dict[str, Any]] = {
     },
 }
 
-# 3-Ring OS Product Ladder: Ring 0 (dev) = AitherOS -> Ring 1 (upstream/staging) = UprizeOS -> Ring 2 (prod) = GargBot
+# 3-Ring OS Product Ladder: Ring 0 (dev) = AitherOS -> Ring 1 (upstream/staging) = UprizeOS -> Ring 2 (prod) = Release
 RING_PROFILES: Dict[str, Dict[str, str]] = {
     "dev": {
         "ring": "dev",
@@ -173,10 +178,10 @@ RING_PROFILES: Dict[str, Dict[str, str]] = {
     },
     "prod": {
         "ring": "prod",
-        "brand": "GargBot",
-        "slug": "garg",
-        "tenant_id": "tnt_garg",
-        "theme": "gargbot",
+        "brand": "AitherOS",
+        "slug": "aitherium",
+        "tenant_id": "tnt_aitherium",
+        "theme": "aitherium-obsidian",
         "default_ui_mode": "zen",
         "branch": "release",
     },
@@ -528,7 +533,7 @@ def load_config(cfg_path: Optional[Path] = None, *, aitherd_agent_active: Option
                     ):
                         cfg["modules"]["mmo_hotbar"] = False
                 if isinstance(raw.get("theme"), str):
-                    # Preserve legacy string theme (e.g. "gargbot") verbatim!
+                    # Preserve legacy custom string theme verbatim!
                     cfg["theme"] = raw["theme"]
                 elif isinstance(raw.get("theme"), dict):
                     cfg["theme"] = resolve_theme_dict({"theme": raw["theme"]})
@@ -834,10 +839,12 @@ def load_workspace_record(
         }
 
     slug = raw_slug or _slugify_ws(tenant_id or name or brand or "aitherium")
+    t_reg_raw = _read_json_dict(h / ".aither" / "tenants.json")
+    t_reg_map = t_reg_raw.get("tenants") if isinstance(t_reg_raw.get("tenants"), dict) else t_reg_raw
+    t_reg = t_reg_map.get(slug) if isinstance(t_reg_map, dict) and isinstance(t_reg_map.get(slug), dict) else {}
 
-    is_garg = slug == "garg" or "garg" in tenant_id.lower() or brand.lower() in ("garg", "gargbot")
     is_uprize = (
-        not is_garg
+        not t_reg
         and (
             slug in ("uprize", "uprizeos", "rizeros")
             or "uprize" in tenant_id.lower()
@@ -845,7 +852,7 @@ def load_workspace_record(
         )
     )
     is_platform = (
-        not is_garg
+        not t_reg
         and not is_uprize
         and slug in ("aitherium", "aither", "aitheros", "platform", "local")
         and (not tenant_id or tenant_id.lower() in ("tnt_aitherium", "platform", "local"))
@@ -856,14 +863,6 @@ def load_workspace_record(
         name = "Aitherium"
         slug = "aitherium"
         tenant_id = _pick(ws_doc.get("tenant_id"), cfg_ws_doc.get("tenant_id"), aw_doc.get("tenant_id"), "tnt_aitherium")
-    elif is_garg:
-        slug = "garg"
-        if not tenant_id:
-            tenant_id = "tnt_garg"
-        if not brand or brand.lower() in ("garg", "gargbot", "aitherium", "aither", "aitheros"):
-            brand = "GargBot"
-        if not name or name.lower() in ("garg", "gargbot", "aitherium", "aither", "aitheros"):
-            name = brand
     elif is_uprize:
         slug = "uprize"
         if not tenant_id:
@@ -874,23 +873,23 @@ def load_workspace_record(
             name = brand
     else:
         if not name:
-            name = brand or slug.replace("-", " ").title() or "Aitherium"
+            name = _pick(t_reg.get("name"), t_reg.get("brand"), brand, slug.replace("-", " ").title(), "Aitherium")
         if not brand:
-            brand = name
+            brand = _pick(t_reg.get("brand"), t_reg.get("name"), name)
+        if not tenant_id:
+            tenant_id = _pick(t_reg.get("tenant_id"), f"tnt_{slug.replace('-', '_')}")
 
-    portal_default = (
-        "https://garg.aitherium.com"
-        if is_garg
-        else ("https://app.aitherium.com/uprize" if is_uprize else DEFAULT_PLATFORM_WORKSPACE["portal_url"])
+    portal_default = _pick(
+        t_reg.get("portal_url"),
+        "https://app.aitherium.com/uprize" if is_uprize else (DEFAULT_PLATFORM_WORKSPACE["portal_url"] if is_platform else f"https://{slug}.aitherium.com"),
     )
-    api_default = "https://garg-api.aitherium.com" if is_garg else DEFAULT_PLATFORM_WORKSPACE["api_base_url"]
-    oidc_default = DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"]
-    accent_default = "#f4b740" if is_garg else ("#10b981" if is_uprize else DEFAULT_PLATFORM_WORKSPACE["accent"])
-    theme_default = "gargbot" if is_garg else ("uprizeos" if is_uprize else DEFAULT_PLATFORM_WORKSPACE["theme"])
-    subtitle_default = (
-        "Garg Consulting"
-        if is_garg
-        else ("Human-First Sovereign OS" if is_uprize else ("AitherOS" if is_platform else "Workspace"))
+    api_default = _pick(t_reg.get("api_base_url"), DEFAULT_PLATFORM_WORKSPACE["api_base_url"])
+    oidc_default = _pick(t_reg.get("oidc_issuer"), DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"])
+    accent_default = _pick(t_reg.get("accent"), "#10b981" if is_uprize else DEFAULT_PLATFORM_WORKSPACE["accent"])
+    theme_default = _pick(t_reg.get("theme"), "uprizeos" if is_uprize else DEFAULT_PLATFORM_WORKSPACE["theme"])
+    subtitle_default = _pick(
+        t_reg.get("brand_subtitle"),
+        "Human-First Sovereign OS" if is_uprize else ("AitherOS" if is_platform else "Workspace"),
     )
 
     portal_url = _pick(ws_doc.get("portal_url"), cfg_ws_doc.get("portal_url"), aw_doc.get("portal_url"), dt_portal, d_cfg.get("portal_url"), portal_default)
@@ -926,7 +925,7 @@ def load_workspace_record(
         "oidc_issuer": oidc_issuer,
         "accent": accent,
         "theme": theme_name,
-        "tier": _pick(ws_doc.get("tier"), cfg_ws_doc.get("tier"), aw_doc.get("tier"), "prime" if is_platform else "workspace"),
+        "tier": _pick(ws_doc.get("tier"), cfg_ws_doc.get("tier"), aw_doc.get("tier"), t_reg.get("tier"), "prime" if is_platform else "workspace"),
         "updated_at": _pick(ws_doc.get("updated_at"), cfg_ws_doc.get("updated_at"), aw_doc.get("updatedAt"), datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
     }
     return rec
@@ -952,15 +951,17 @@ def save_workspace_record(
     raw_slug = str(tdict.get("slug") or "").strip().lower()
     raw_tid = str(tdict.get("tenant_id") or "").strip()
     slug = raw_slug or _slugify_ws(raw_tid or raw_name or "local")
+    t_reg_raw = _read_json_dict(h / ".aither" / "tenants.json")
+    t_reg_map = t_reg_raw.get("tenants") if isinstance(t_reg_raw.get("tenants"), dict) else t_reg_raw
+    t_reg = t_reg_map.get(slug) if isinstance(t_reg_map, dict) and isinstance(t_reg_map.get(slug), dict) else {}
     is_local = (
         bool(tdict.get("standalone"))
         or (slug == "local" and not raw_tid)
         or (raw_name.lower() in ("on this pc", "local", "standalone") and not raw_tid)
     )
-    is_garg = (not is_local) and (slug == "garg" or "garg" in raw_tid.lower() or raw_name.lower() in ("garg", "gargbot") or "garg" in raw_name.lower())
     is_uprize = (
         not is_local
-        and not is_garg
+        and not t_reg
         and (
             slug in ("uprize", "uprizeos", "rizeros")
             or "uprize" in raw_tid.lower()
@@ -968,7 +969,7 @@ def save_workspace_record(
             or "uprize" in raw_name.lower()
         )
     )
-    is_platform = (not is_local) and (not is_garg) and (not is_uprize) and slug in ("aitherium", "aither", "aitheros", "platform") and raw_name.lower() in ("aitherium", "aither", "aitheros", "")
+    is_platform = (not is_local) and (not t_reg) and (not is_uprize) and slug in ("aitherium", "aither", "aitheros", "platform") and raw_name.lower() in ("aitherium", "aither", "aitheros", "")
 
     def _valid_hex(val: Any, fallback: str) -> str:
         s = str(val or "").strip()
@@ -998,20 +999,6 @@ def save_workspace_record(
         accent = _valid_hex(tdict.get("accent"), "#00e5ff")
         theme_name = str(tdict.get("theme") or "aitherium-obsidian")
         tier = str(tdict.get("tier") or "prime")
-    elif is_garg:
-        slug = "garg"
-        name = raw_name if (raw_name and raw_name.lower() not in ("garg", "aitherium", "aither", "aitheros")) else "GargBot"
-        brand = str(tdict.get("brand") or name or "GargBot")
-        if brand.lower() in ("garg", "aitherium", "aither", "aitheros"):
-            brand = "GargBot"
-        tenant_id = raw_tid or "tnt_garg"
-        subtitle = str(tdict.get("brand_subtitle") or "Garg Consulting")
-        portal_url = str(tdict.get("portal_url") or "https://garg.aitherium.com")
-        api_base_url = str(tdict.get("api_base_url") or "https://garg-api.aitherium.com")
-        oidc_issuer = str(tdict.get("oidc_issuer") or DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"]).strip() or DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"]
-        accent = _valid_hex(tdict.get("accent"), "#f4b740")
-        theme_name = str(tdict.get("theme") or "gargbot")
-        tier = str(tdict.get("tier") or "tenant")
     elif is_uprize:
         slug = "uprize"
         name = "UprizeOS"
@@ -1186,11 +1173,7 @@ def resolve_brand_info(cfg: Optional[Dict[str, Any]] = None, *, home: Optional[P
         slug = re.sub(r"^tnt_", "", tenant.lower()).strip() if tenant else re.sub(r"[^a-z0-9]+", "-", brand.lower()).strip("-")
     if not slug and brand:
         slug = re.sub(r"[^a-z0-9]+", "-", brand.lower()).strip("-")
-    if not brand and (slug == "garg" or "garg" in tenant.lower()):
-        brand = "GargBot"
-        if not tenant:
-            tenant = "tnt_garg"
-    elif not brand and (slug in ("uprize", "uprizeos") or "uprize" in tenant.lower()):
+    if not brand and (slug in ("uprize", "uprizeos") or "uprize" in tenant.lower()):
         brand = "UprizeOS"
         slug = "uprize"
         if not tenant:
@@ -1201,11 +1184,13 @@ def resolve_brand_info(cfg: Optional[Dict[str, Any]] = None, *, home: Optional[P
         if not tenant:
             tenant = "tnt_uprize"
 
-    # Active UprizeOS or Hearth desktop UI shell switches the whole OS brand/chrome unless locked to GargBot/customer tenant
+    # Active UprizeOS or Hearth desktop UI shell switches the whole OS brand/chrome unless locked to a custom customer tenant
     ui_shell_cfg = str(c.get("ui_shell") or "").strip().lower()
-    is_garg_locked = slug == "garg" or "garg" in tenant.lower() or "garg" in brand.lower()
+    is_custom_tenant_locked = bool(
+        slug and slug not in ("aitherium", "aither", "aitheros", "platform", "local", "uprize", "uprizeos", "hearth")
+    )
     is_standalone = not has_explicit_tenant
-    if ui_shell_cfg in ("uprizeos", "uprize", "activity") and not is_garg_locked:
+    if ui_shell_cfg in ("uprizeos", "uprize", "activity") and not is_custom_tenant_locked:
         brand = "UprizeOS"
         slug = "uprize"
         if has_explicit_tenant and (not tenant or tenant.lower() in ("tnt_aitherium", "aitherium", "platform")):
@@ -1214,7 +1199,7 @@ def resolve_brand_info(cfg: Optional[Dict[str, Any]] = None, *, home: Optional[P
         subtitle = "Human-First Sovereign OS"
         if has_explicit_tenant and (not portal_url or "app.aitherium.com" in portal_url):
             portal_url = "https://app.aitherium.com/uprize"
-    elif ui_shell_cfg in ("hearth", "family", "seed", "aither-hearth") and not is_garg_locked:
+    elif ui_shell_cfg in ("hearth", "family", "seed", "aither-hearth") and not is_custom_tenant_locked:
         brand = "Hearth"
         slug = "hearth"
         if has_explicit_tenant and (not tenant or tenant.lower() in ("tnt_aitherium", "aitherium", "platform", "tnt_uprize")):
@@ -1235,16 +1220,7 @@ def resolve_brand_info(cfg: Optional[Dict[str, Any]] = None, *, home: Optional[P
 
     is_branded = bool(brand and brand.lower() not in ("aither", "aitheros", "aitherium", "on this pc", "local"))
 
-    if is_branded and slug == "garg":
-        if not subtitle:
-            subtitle = "Garg Consulting"
-        if not portal_url:
-            portal_url = "https://garg.aitherium.com"
-        if not api_base_url:
-            api_base_url = "https://garg-api.aitherium.com"
-        if not accent:
-            accent = "#f4b740"
-    elif is_branded and slug == "uprize":
+    if is_branded and slug == "uprize":
         if not subtitle:
             subtitle = "Human-First Sovereign OS"
         if has_explicit_tenant and not portal_url:
@@ -1262,6 +1238,13 @@ def resolve_brand_info(cfg: Optional[Dict[str, Any]] = None, *, home: Optional[P
             api_base_url = DEFAULT_PLATFORM_WORKSPACE["api_base_url"]
         if not accent:
             accent = "#f4a261"
+    elif is_branded:
+        if not subtitle:
+            subtitle = "Workspace"
+        if has_explicit_tenant and not portal_url and slug:
+            portal_url = f"https://{slug}.aitherium.com"
+        if has_explicit_tenant and not api_base_url:
+            api_base_url = DEFAULT_PLATFORM_WORKSPACE["api_base_url"]
     elif not is_branded:
         if has_explicit_tenant:
             if not portal_url:
@@ -1288,9 +1271,7 @@ def resolve_brand_info(cfg: Optional[Dict[str, Any]] = None, *, home: Optional[P
         wp_path = next((p for p in wp_cands if p is not None and p.is_file()), None)
         logo_cands = [
             Path(str(c["brand_logo"])).expanduser() if c.get("brand_logo") else None,
-            h / ".local/share/awnix/brand" / slug / "garg-logo.svg" if slug else None,
             h / ".local/share/awnix/brand" / slug / "logo.svg" if slug else None,
-            Path("/usr/share/awnix") / brand.lower() / "garg-logo.svg",
             Path("/usr/share/awnix") / brand.lower() / "logo.svg",
         ]
         logo_path = next((p for p in logo_cands if p is not None and p.is_file()), None)
@@ -1333,8 +1314,8 @@ def render_waybar_css(theme: Dict[str, Any]) -> str:
     hover_bg = _rgba(accent, 0.14)
     preset_low = str(theme.get("preset") or "").strip().lower()
     is_hearth_bar = preset_low in ("hearth", "aither-hearth", "family", "seed")
-    menu_color = accent if preset_low in ("gargbot", "uprizeos", "hearth") else accent
-    bar_bottom_border = "transparent" if is_hearth_bar else (_rgba(accent, 0.34) if preset_low in ("gargbot", "uprizeos") else border_hairline)
+    menu_color = accent
+    bar_bottom_border = "transparent" if is_hearth_bar else (_rgba(accent, 0.34) if preset_low in ("obsidian-gold", "uprizeos") else border_hairline)
     bar_bg = "transparent" if is_hearth_bar else _rgba(bg_deep, max(0.88, op - 0.01))
     return f"""/* GENERATED by aither-desktop (preset: {theme.get("preset", "aitherium-obsidian")}) */
 * {{
@@ -2731,22 +2712,19 @@ def apply_theme(
     is_uprize = is_uprize_preset or shell_low in ("uprizeos", "uprize", "activity", "spatial") or (brand_slug == "uprize" and preset_low in ("", "uprizeos"))
     is_hearth = is_hearth_preset or shell_low in ("hearth", "family", "seed", "aither-hearth") or (brand_slug == "hearth" and preset_low in ("", "hearth", "aither-hearth", "family", "seed"))
     is_fairies = is_fairies_preset or shell_low in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc") or (brand_slug == "fairies" and preset_low in ("", "fairies", "hpc"))
-    is_garg = preset_low == "gargbot" or (brand_slug == "garg" and preset_low in ("", "gargbot"))
-    is_custom_brand = bool((brand_info and brand_info.get("is_branded")) or preset_low in ("gargbot", "uprizeos", "hearth", "fairies") or is_uprize or is_hearth or is_fairies)
+    is_custom_brand = bool((brand_info and brand_info.get("is_branded")) or preset_low in ("obsidian-gold", "uprizeos", "hearth", "fairies") or is_uprize or is_hearth or is_fairies)
     kicker_brand = (
-        "GARGBOT" if is_garg else (
-            "UPRIZEOS" if is_uprize else (
-                "HEARTH" if is_hearth else (
-                    "FAIRIES" if is_fairies else (
-                        str(brand_info.get("brand") or "AITHERIUM").upper()
-                        if (brand_info and brand_info.get("is_branded"))
-                        else "AITHERIUM"
-                    )
+        "UPRIZEOS" if is_uprize else (
+            "HEARTH" if is_hearth else (
+                "FAIRIES" if is_fairies else (
+                    str(brand_info.get("brand") or "AITHERIUM").upper()
+                    if (brand_info and brand_info.get("is_branded"))
+                    else "AITHERIUM"
                 )
             )
         )
     )
-    kicker_glyph = "◆" if is_garg else ("▲" if is_uprize else ("✿" if is_hearth else ("✦" if is_fairies else "◈")))
+    kicker_glyph = "▲" if is_uprize else ("✿" if is_hearth else ("✦" if is_fairies else ("◆" if (brand_info and brand_info.get("is_branded")) else "◈")))
 
     dg_css = render_darkglass_css(theme)
     _atomic_write(tdir / "darkglass-themes.css", dg_css)
@@ -2755,7 +2733,7 @@ def apply_theme(
         wb_css = render_waybar_css(theme)
         _write_waybar_css_if_changed(wb_css, theme_dir=theme_dir)
 
-    # Full system theme sync for tenant/custom themes (e.g. gargbot, uprizeos) or explicit theme apply
+    # Full system theme sync for tenant/custom themes (e.g. obsidian-gold, uprizeos) or explicit theme apply
     if sync_live_file or is_custom_brand:
         _atomic_write(tdir / "current", f"{preset}\n")
         _atomic_write(tdir / "hyprland.conf", render_hyprland_conf(theme))
@@ -5066,9 +5044,101 @@ def _merge_theme_patch(cfg: Dict[str, Any], patch: Dict[str, Any]) -> Dict[str, 
     return th
 
 
+def _is_loopback_hostname(hostname: str) -> bool:
+    h = (hostname or "").strip().lower()
+    if not h:
+        return False
+    if h == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            return False
+        return ip.is_loopback
+    except ValueError:
+        return False
+
+
+def _is_valid_loopback_host(host_header: Optional[str], expected_port: Optional[int] = None) -> bool:
+    if not host_header:
+        return False
+    h = host_header.strip()
+    if not h or any(c in h for c in " \t\r\n/@\\"):
+        return False
+    port_num: Optional[int] = None
+    if h.startswith("["):
+        end = h.find("]")
+        if end < 0:
+            return False
+        host_part = h[1:end]
+        rest = h[end + 1 :]
+        if rest:
+            if not rest.startswith(":"):
+                return False
+            try:
+                port_num = int(rest[1:])
+            except ValueError:
+                return False
+    else:
+        if h.count(":") == 1:
+            host_part, port_str = h.split(":", 1)
+            try:
+                port_num = int(port_str)
+            except ValueError:
+                return False
+        elif ":" in h:
+            return False
+        else:
+            host_part = h
+    if not _is_loopback_hostname(host_part):
+        return False
+    if port_num is not None and not (1 <= port_num <= 65535):
+        return False
+    if expected_port is not None and port_num is not None and port_num != expected_port:
+        return False
+    return True
+
+
+def _allowed_origin(origin: str) -> str:
+    o = (origin or "").strip()
+    if not o or o.lower() == "null" or any(c in o for c in " \t\r\n"):
+        return ""
+    try:
+        u = urllib.parse.urlparse(o)
+        orig_port = u.port
+    except ValueError:
+        return ""
+    if u.username is not None or u.password is not None:
+        return ""
+    if u.params or u.query or u.fragment or u.path:
+        return ""
+    host = (u.hostname or "").lower()
+    if not host:
+        return ""
+    if u.scheme == "http":
+        if not _is_loopback_hostname(host):
+            return ""
+        if orig_port is not None and not (1 <= orig_port <= 65535):
+            return ""
+        return o
+    if u.scheme == "https":
+        if orig_port is not None:
+            return ""
+        if _AITHERIUM_HOST_RE.fullmatch(host):
+            return o
+        return ""
+    if u.scheme == "aither":
+        if orig_port is not None:
+            return ""
+        if _AITHER_SCHEME_HOST_RE.fullmatch(host):
+            return o
+        return ""
+    return ""
+
+
 def create_daemon_server(
     *,
-    bind_host: str = "0.0.0.0",
+    bind_host: Optional[str] = None,
     port: int = IPC_PORT,
     cfg_path: Optional[Path] = None,
     apply_executor: Optional[Callable[[Dict[str, Any], Dict[str, Any], int], Optional[Dict[str, Any]]]] = None,
@@ -5334,66 +5404,95 @@ def create_daemon_server(
             )
 
     def _is_trusted_origin(origin: str) -> bool:
-        o = str(origin or "").strip()
-        if not o:
-            return False
-        try:
-            parsed = urllib.parse.urlparse(o)
-        except ValueError:
-            return False
-        if parsed.username is not None or parsed.password is not None:
-            return False
-        scheme = (parsed.scheme or "").lower()
-        host = (parsed.hostname or "").lower()
-        if not host:
-            return False
-        if scheme == "aither":
-            return parsed.params == "" and parsed.query == "" and parsed.fragment == ""
-        if scheme in ("http", "https"):
-            if parsed.params or parsed.query or parsed.fragment or parsed.path not in ("", "/"):
-                return False
-            if host == "localhost":
-                return True
-            try:
-                if ipaddress.ip_address(host).is_loopback:
-                    return True
-            except ValueError:
-                pass
-            if scheme == "https" and parsed.port is None and re.fullmatch(r"(?:[a-z0-9-]+\.)?aitherium\.com", host):
-                return True
-        return False
-
-    def _allowed_origin(origin: str) -> str:
-        o = str(origin or "").strip()
-        if not o:
-            return ""
-        return o if _is_trusted_origin(o) else ""
+        return bool(_allowed_origin(origin))
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             return
 
-        def _send(self, code: int, body: bytes, ctype: str = "application/json") -> None:
-            origin = self.headers.get("Origin", "")
-            allow = _allowed_origin(origin)
+        def _server_port(self) -> Optional[int]:
+            try:
+                addr = getattr(self.server, "server_address", None)
+                if isinstance(addr, tuple) and len(addr) >= 2 and isinstance(addr[1], int):
+                    return addr[1]
+            except Exception:
+                pass
+            return port or IPC_PORT
+
+        def _send(self, code: int, body: bytes, ctype: str = "application/json", *, emit_cors: bool = True) -> None:
+            origin = (self.headers.get("Origin") or "").strip()
+            allow = _allowed_origin(origin) if (emit_cors and origin) else ""
             try:
                 self.send_response(code)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Referrer-Policy", "no-referrer")
                 if allow:
                     self.send_header("Access-Control-Allow-Origin", allow)
                     self.send_header("Vary", "Origin")
-                if self.headers.get("Access-Control-Request-Private-Network") == "true":
-                    self.send_header("Access-Control-Allow-Private-Network", "true")
+                    if self.headers.get("Access-Control-Request-Private-Network") == "true":
+                        self.send_header("Access-Control-Allow-Private-Network", "true")
                 self.end_headers()
                 self.wfile.write(body)
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
 
+        def _check_request_security(self) -> bool:
+            if not _is_valid_loopback_host(self.headers.get("Host"), expected_port=self._server_port()):
+                self._send(403, b'{"ok":false,"error":"forbidden host header"}', emit_cors=False)
+                return False
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin and not _allowed_origin(origin):
+                self._send(403, b'{"ok":false,"error":"cross-origin request blocked"}', emit_cors=False)
+                return False
+            return True
+
+        def _check_json_content_type(self) -> bool:
+            raw_ct = (self.headers.get("Content-Type") or "").strip()
+            ct = raw_ct.split(";", 1)[0].strip().lower() if raw_ct else ""
+            if ct != "application/json":
+                self._send(415, b'{"ok":false,"error":"Content-Type must be application/json"}')
+                return False
+            return True
+
+        def _read_json_post_body(self) -> Optional[Dict[str, Any]]:
+            raw_clen = (self.headers.get("Content-Length") or "0").strip()
+            if not raw_clen or not raw_clen.isascii() or not raw_clen.isdigit():
+                self._send(400, b'{"ok":false,"error":"invalid Content-Length"}')
+                return None
+            clen = int(raw_clen)
+            if clen > MAX_JSON_BODY_BYTES:
+                self._send(413, b'{"ok":false,"error":"request body too large"}')
+                return None
+            if not self._check_json_content_type():
+                return None
+            if clen == 0:
+                return {}
+            try:
+                raw = self.rfile.read(clen)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return None
+            try:
+                text = raw.decode("utf-8")
+                data = json.loads(text) if text.strip() else {}
+            except (UnicodeDecodeError, ValueError, RecursionError):
+                self._send(400, b'{"ok":false,"error":"invalid json"}')
+                return None
+            if not isinstance(data, dict):
+                self._send(400, b'{"ok":false,"error":"expected json object"}')
+                return None
+            return data
+
         def do_OPTIONS(self) -> None:
-            origin = str(self.headers.get("Origin") or "").strip()
-            allow = _allowed_origin(origin)
+            if not self._is_loopback():
+                self._send(403, b'{"ok":false,"error":"loopback only"}', emit_cors=False)
+                return
+            if not self._check_request_security():
+                return
+            origin = (self.headers.get("Origin") or "").strip()
+            allow = _allowed_origin(origin) if origin else ""
             try:
                 if origin and not allow:
                     self.send_response(403)
@@ -5401,13 +5500,16 @@ def create_daemon_server(
                     self.end_headers()
                     return
                 self.send_response(204)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Referrer-Policy", "no-referrer")
                 if allow:
                     self.send_header("Access-Control-Allow-Origin", allow)
                     self.send_header("Vary", "Origin")
-                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
-                if self.headers.get("Access-Control-Request-Private-Network") == "true":
-                    self.send_header("Access-Control-Allow-Private-Network", "true")
+                    self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                    self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Internal-Key")
+                    if self.headers.get("Access-Control-Request-Private-Network") == "true":
+                        self.send_header("Access-Control-Allow-Private-Network", "true")
                 self.send_header("Content-Length", "0")
                 self.end_headers()
             except (BrokenPipeError, ConnectionResetError, OSError):
@@ -5430,7 +5532,7 @@ def create_daemon_server(
                         for ln in env_p.read_text(encoding="utf-8", errors="ignore").splitlines():
                             if ln.startswith("AITHER_INTERNAL_SECRET="):
                                 want = ln.split("=", 1)[1].strip().strip("'\"")
-                                if want and got == want:
+                                if want and hmac.compare_digest(got, want):
                                     return True
                 except Exception:
                     pass
@@ -5438,11 +5540,13 @@ def create_daemon_server(
 
         def do_GET(self) -> None:
             if not self._is_loopback():
-                self._send(403, b'{"error":"loopback only"}')
+                self._send(403, b'{"ok":false,"error":"loopback only"}', emit_cors=False)
+                return
+            if not self._check_request_security():
                 return
             path = self.path.split("?", 1)[0]
             if path == "/health":
-                self._send(200, json.dumps({"ok": True, "service": "aither-desktop", "port": port}).encode())
+                self._send(200, json.dumps({"ok": True, "service": "aither-desktop", "port": self._server_port()}).encode())
             elif path == "/status":
                 with lock:
                     body = {
@@ -5493,52 +5597,30 @@ def create_daemon_server(
             return _is_trusted_origin(origin)
 
         def do_POST(self) -> None:
+            if not self._check_request_security():
+                return
             if not self._is_trusted_post_origin():
-                self._send(403, b'{"error":"forbidden origin"}')
+                self._send(403, b'{"ok":false,"error":"forbidden origin"}', emit_cors=False)
                 return
             path = self.path.split("?", 1)[0]
             if path in ("/gpu/lease/acquire", "/gpu/lease/heartbeat", "/gpu/lease/release"):
-                if not (self._is_loopback() or self._valid_internal_key()):
-                    self._send(403, b'{"error":"invalid internal key"}')
-                    return
-                raw_cl = self.headers.get("Content-Length")
-                if raw_cl is not None and str(raw_cl).strip() != "":
-                    try:
-                        clen = int(str(raw_cl).strip())
-                    except ValueError:
-                        self._send(400, b'{"error":"invalid content-length"}')
+                has_origin = bool((self.headers.get("Origin") or "").strip())
+                if has_origin:
+                    if not self._valid_internal_key():
+                        self._send(403, b'{"ok":false,"error":"invalid internal key"}')
                         return
-                    if clen < 0:
-                        self._send(400, b'{"error":"invalid content-length"}')
-                        return
-                    if clen > 65536:
-                        self._send(413, b'{"error":"payload too large"}')
-                        return
-                else:
-                    clen = 0
-                try:
-                    raw = self.rfile.read(clen) if clen > 0 else b"{}"
-                except (BrokenPipeError, ConnectionResetError, OSError):
+                elif not (self._is_loopback() or self._valid_internal_key()):
+                    self._send(403, b'{"ok":false,"error":"invalid internal key"}')
                     return
-                try:
-                    text = raw.decode("utf-8")
-                except UnicodeDecodeError:
-                    self._send(400, b'{"error":"invalid utf-8"}')
-                    return
-                try:
-                    data = json.loads(text) if text.strip() else {}
-                except ValueError:
-                    self._send(400, b'{"error":"invalid json"}')
-                    return
-                if not isinstance(data, dict):
-                    self._send(400, b'{"error":"expected json object"}')
+                data = self._read_json_post_body()
+                if data is None:
                     return
                 if path == "/gpu/lease/acquire":
                     raw_vram = data.get("vram_mb")
                     if raw_vram is None:
                         vram_mb = 2048
                     elif isinstance(raw_vram, bool):
-                        self._send(400, b'{"error":"invalid vram_mb"}')
+                        self._send(400, b'{"ok":false,"error":"invalid vram_mb"}')
                         return
                     elif isinstance(raw_vram, int):
                         vram_mb = raw_vram
@@ -5546,13 +5628,13 @@ def create_daemon_server(
                         try:
                             vram_mb = int(raw_vram.strip())
                         except ValueError:
-                            self._send(400, b'{"error":"invalid vram_mb"}')
+                            self._send(400, b'{"ok":false,"error":"invalid vram_mb"}')
                             return
                     else:
-                        self._send(400, b'{"error":"invalid vram_mb"}')
+                        self._send(400, b'{"ok":false,"error":"invalid vram_mb"}')
                         return
                     if vram_mb <= 0:
-                        self._send(400, b'{"error":"invalid vram_mb"}')
+                        self._send(400, b'{"ok":false,"error":"invalid vram_mb"}')
                         return
                 with lock:
                     leases = state.setdefault("gpu_leases", {})
@@ -5587,34 +5669,10 @@ def create_daemon_server(
                 return
 
             if not self._is_loopback():
-                self._send(403, b'{"error":"loopback only"}')
+                self._send(403, b'{"ok":false,"error":"loopback only"}', emit_cors=False)
                 return
-            raw_cl = self.headers.get("Content-Length")
-            if raw_cl is not None and str(raw_cl).strip() != "":
-                try:
-                    clen = int(str(raw_cl).strip())
-                except ValueError:
-                    self._send(400, b'{"error":"invalid content-length"}')
-                    return
-                if clen < 0:
-                    self._send(400, b'{"error":"invalid content-length"}')
-                    return
-                if clen > 65536:
-                    self._send(413, b'{"error":"payload too large"}')
-                    return
-            else:
-                clen = 0
-            try:
-                raw = self.rfile.read(clen) if clen > 0 else b"{}"
-            except (BrokenPipeError, ConnectionResetError, OSError):
-                return
-            try:
-                data = json.loads(raw.decode("utf-8") or "{}")
-            except Exception:
-                self._send(400, b'{"error":"invalid json"}')
-                return
-            if not isinstance(data, dict):
-                self._send(400, b'{"error":"expected json object"}')
+            data = self._read_json_post_body()
+            if data is None:
                 return
 
             if path == "/mem-relief":
@@ -5934,8 +5992,9 @@ def create_daemon_server(
             except Exception:
                 pass
 
+    eff_bind_host = bind_host if bind_host is not None else os.environ.get("AITHER_DESKTOP_HOST", IPC_HOST)
     ThreadingHTTPServer.allow_reuse_address = True
-    srv = ThreadingHTTPServer((bind_host, port), Handler)
+    srv = ThreadingHTTPServer((eff_bind_host, port), Handler)
 
     worker_t = threading.Thread(target=_apply_worker_loop, daemon=True, name="aither-desktop-apply")
     worker_t.start()
@@ -5971,6 +6030,7 @@ def create_daemon_server(
 
     return {
         "server": srv,
+        "bind_host": eff_bind_host,
         "port": srv.server_address[1],
         "state": state,
         "lock": lock,
@@ -5989,7 +6049,8 @@ def run_daemon() -> int:
             break
         time.sleep(0.5)
 
-    ctx = create_daemon_server(bind_host="0.0.0.0", port=IPC_PORT, start_watcher=True, initial_apply=True)
+    bind_host = os.environ.get("AITHER_DESKTOP_HOST", IPC_HOST)
+    ctx = create_daemon_server(bind_host=bind_host, port=IPC_PORT, start_watcher=True, initial_apply=True)
     srv = ctx["server"]
     stop_evt = ctx["stop_evt"]
 
@@ -6000,7 +6061,7 @@ def run_daemon() -> int:
     signal.signal(signal.SIGTERM, _sig)
     signal.signal(signal.SIGINT, _sig)
 
-    print(f"aither-desktop supervisor + DarkGlass IPC listening on http://127.0.0.1:{IPC_PORT}", flush=True)
+    print(f"aither-desktop supervisor + DarkGlass IPC listening on http://{bind_host}:{IPC_PORT}", flush=True)
     srv.serve_forever()
     return 0
 
@@ -6524,12 +6585,12 @@ def build_native_shell_stack_commands(
     profile: str = "aitheros",
     script_dir: Optional[Path] = None,
 ) -> List[Tuple[str, List[str], str]]:
-    """Shared AitherOS native shell helper stack parameterized by skin/profile (aitheros|uprizeos|gargbot).
+    """Shared AitherOS native shell helper stack parameterized by skin/profile (aitheros|uprizeos|tenant).
 
     Never auto-spawns the 2D Cairo sticky-note whiteboard (`awnix-desktop-canvas`) over the real desktop.
     """
     prof = str(profile or "aitheros").strip().lower()
-    if prof not in ("aitheros", "uprizeos", "gargbot"):
+    if prof not in ("aitheros", "uprizeos", "tenant"):
         prof = "aitheros"
     hotbar_bin = _resolve_native_bin("awnix-mmo-hotbar", lbin, script_dir)
     radial_bin = _resolve_native_bin("awnix-radial", lbin, script_dir)
@@ -7939,7 +8000,7 @@ def main(argv: List[str]) -> int:
     p_mc.add_argument("--auto-rejoin", choices=["on", "off"], default=None, help="Auto-run tailscale up when Headscale becomes reachable again")
     p_mc.add_argument("--rpc", choices=["auto", "on", "off"], default=None, help="Multi-node llama.cpp RPC pool (:50054) mode")
     p_mc.add_argument("--standby", choices=["auto", "force_on", "off"], default=None, help="Failover standby 5-service stack mode (mail :8205 is never touched)")
-    p_mc.add_argument("--primary-peers", default=None, help="Comma-separated primary mesh peer IPs/hostnames (e.g. 100.64.0.1,100.64.0.2)")
+    p_mc.add_argument("--primary-peers", default=None, help="Comma-separated primary mesh peer IPs/hostnames (e.g. peer-1,peer-2)")
     p_mc.add_argument("--headscale", default=None, help="Headscale coordination URL (default https://hs.aitherium.com)")
     p_mc.add_argument("--grace", type=int, default=None, help="Anti-flap grace seconds before shedding standby after primary returns")
     p_mc.add_argument("--vram-ceiling", type=int, default=None, help="GPU VRAM percent ceiling above which auto RPC pool yields")

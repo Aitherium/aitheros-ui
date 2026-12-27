@@ -35,7 +35,7 @@ def test_three_ring_profiles_and_uprizeos_tokens():
     assert mod.RING_PROFILES["staging"]["brand"] == "UprizeOS"
     assert mod.RING_PROFILES["staging"]["default_ui_mode"] == "activity"
     assert mod.RING_PROFILES["staging"]["theme"] == "uprizeos"
-    assert mod.RING_PROFILES["prod"]["brand"] == "GargBot"
+    assert mod.RING_PROFILES["prod"]["brand"] == "AitherOS"
     assert mod.RING_PROFILES["prod"]["default_ui_mode"] == "zen"
 
     up = mod.PRESETS["uprizeos"]

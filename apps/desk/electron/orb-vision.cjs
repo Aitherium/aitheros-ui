@@ -23,7 +23,7 @@
  *   both failures are reported, never swallowed.
  *
  * The gateway and the container share no filesystem; the canonical Library bind
- * is the bridge (host C:\AitherOS-Data\Library = gateway
+ * is the bridge (host <AITHER_LIBRARY_DIR> = gateway
  * /app/AitherOS/Library), so a host path is staged there and the CONTAINER path
  * is what the gateway is asked about (same rule as drop-router.cjs).
  *
@@ -312,7 +312,7 @@ function postJson(url, payload, timeoutMs, signal) {
 /**
  * Door 0 — local multimodal Bonsai (`http://127.0.0.1:8098/v1/chat/completions`,
  * `bonsai2.5-27b-5090`) with 4K->1024px JPEG downscaling via `imageDataUrl`.
- * Measured ~5.5s on DESKTOP-EG38V5F vs ~28s through MicroScheduler.
+ * Measured ~5.5s on desktop GPU vs ~28s through MicroScheduler.
  */
 async function askViaLocalBonsai(imagePath, question, opts = {}) {
   const post = opts.postJson || postJson;

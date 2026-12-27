@@ -19,10 +19,12 @@ const AITHERONE_HEALTH_URL = `http://127.0.0.1:${AITHERONE_PORT}/health`;
 const AITHERONE_REMOTE_FALLBACK = "https://one.aitherium.com/";
 
 function resolveServerScript() {
+  const envUiDir = (process.env.AITHEROS_UI_DIR || "").trim();
   const candidates = [
     path.resolve(__dirname, "..", "linux", "awnix-aitherone-server"),
-    ...(process.env.AITHER_UI_ROOT ? [path.join(process.env.AITHER_UI_ROOT, "desktop", "linux", "awnix-aitherone-server")] : []),
-  ];
+    envUiDir ? path.join(envUiDir, "desktop", "linux", "awnix-aitherone-server") : "",
+    process.env.AITHER_UI_ROOT ? path.join(process.env.AITHER_UI_ROOT, "desktop", "linux", "awnix-aitherone-server") : "",
+  ].filter(Boolean);
   for (const p of candidates) {
     try {
       if (fs.existsSync(p)) return p;

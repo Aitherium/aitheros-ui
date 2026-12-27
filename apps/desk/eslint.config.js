@@ -10,7 +10,7 @@ export default tseslint.config(
     // junk (old trees left by a 2026-08-24 session); they never exist in CI
     // but dominated the local lint output (4,2xx of 4,272 errors).
     ignores: [
-      // vendored verbatim from D:\aitheros-ui\packages\awkit-shell (byte-identical gate: npm run awkit:check)
+      // vendored verbatim from packages/awkit-shell (byte-identical gate: npm run awkit:check)
       'vendor/awkit-shell/**',
       // vendored verbatim from awdk/adk/webui/kvholder (linted there; kv-lend.test.cjs pins it)
       'electron/kvholder/**',

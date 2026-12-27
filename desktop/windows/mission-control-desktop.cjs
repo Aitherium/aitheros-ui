@@ -2,7 +2,7 @@
 
 /**
  * mission-control-desktop.cjs — Cross-OS local-first Mission Control & Six Pillars Brain
- * launcher for Windows/Electron (matches awnix0's http://127.0.0.1:9446/brain).
+ * launcher for Windows/Electron (matches awnix's http://127.0.0.1:9446/brain).
  */
 
 const fs = require("fs");
@@ -17,10 +17,12 @@ const MC_REMOTE_FALLBACK = "https://app.aitherium.com/workspace/brain";
 const MC_STUDIO_FALLBACK = "https://app.aitherium.com/studio?mode=media";
 
 function resolveServerScript() {
+  const envUiDir = (process.env.AITHEROS_UI_DIR || "").trim();
   const candidates = [
     path.resolve(__dirname, "..", "linux", "awnix-mission-control-server"),
-    ...(process.env.AITHER_UI_ROOT ? [path.join(process.env.AITHER_UI_ROOT, "desktop", "linux", "awnix-mission-control-server")] : []),
-  ];
+    envUiDir ? path.join(envUiDir, "desktop", "linux", "awnix-mission-control-server") : "",
+    process.env.AITHER_UI_ROOT ? path.join(process.env.AITHER_UI_ROOT, "desktop", "linux", "awnix-mission-control-server") : "",
+  ].filter(Boolean);
   for (const p of candidates) {
     try {
       if (fs.existsSync(p)) return p;

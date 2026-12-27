@@ -604,7 +604,7 @@ def test_aither_tui_and_wesyn_pack_converge_and_garg_tenant_isolation(tmp_path: 
     tinfo = tui_mod.detect_tenant(garg_home)
     assert tinfo["tenant_id"] == "tnt_garg"
     assert tinfo["skin"] == "garg"
-    assert tinfo["is_garg"] is True
+    assert tinfo["is_custom_tenant"] is True
     assert "wesyn" in tinfo["plugins"] and "aitheros" in tinfo["plugins"]
 
     cfg_path = tui_mod.ensure_config(
@@ -1175,10 +1175,11 @@ def test_desk_tenant_garg_without_local_yaml_preserves_tenant_and_prod_approval_
     (fake_home / ".aither" / "desk-tenant.json").write_text(
         json.dumps(
             {
-                "host": "garg.aitherium.com",
-                "name": "GargBot",
+                "host": "acme.aitherium.com",
+                "name": "AcmeBot",
                 "accent": "#f4b740",
-                "tenant_id": "tnt_garg",
+                "tenant_id": "tnt_acme",
+                "ring": "prod",
             }
         ),
         encoding="utf-8",
@@ -1200,8 +1201,8 @@ def test_desk_tenant_garg_without_local_yaml_preserves_tenant_and_prod_approval_
         lambda paths: orig_find([p for p in paths if not str(p).startswith("/etc/aitheros/")]),
     )
 
-    cfg = mod.load_config(home=fake_home, hostname="garg-jason")
-    assert cfg["tenant_id"] == "tnt_garg"
+    cfg = mod.load_config(home=fake_home, hostname="acme-node")
+    assert cfg["tenant_id"] == "tnt_acme"
     assert cfg["ring"] == "prod"
     assert cfg["approval_required"] is True
     assert cfg["auto_converge"] is False
@@ -1459,7 +1460,7 @@ def test_approval_required_timer_preserves_converged_git_rev(tmp_path: Path, mon
     garg_home = tmp_path / "garg_home"
     (garg_home / ".aither").mkdir(parents=True)
     (garg_home / ".aither" / "desk-tenant.json").write_text(
-        json.dumps({"tenant_id": "tnt_garg", "host": "garg.aitherium.com", "ring": "dev"}),
+        json.dumps({"tenant_id": "tnt_garg", "host": "garg.aitherium.com", "ring": "dev", "approval_required": True}),
         encoding="utf-8",
     )
 

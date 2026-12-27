@@ -128,7 +128,7 @@ function renderTopo(selfNode, peers) {
     html += `<text x="${x}" y="${y+3}" text-anchor="middle" fill="#F1F5F9" font-size="8.5" font-family="JetBrains Mono,Consolas,monospace">${esc(String(p.hostname||"").slice(0,10))}</text>`;
     html += `<text x="${x}" y="${y+27}" text-anchor="middle" fill="#94A3B8" font-size="8" font-family="JetBrains Mono,Consolas,monospace">${esc(p.ip4 || "")}</text>`;
   });
-  const sname = (selfNode && selfNode.hostname) || "desktop-wsl";
+  const sname = (selfNode && selfNode.hostname) || "local-host";
   const sip = (selfNode && selfNode.ip4) || "offline";
   const safeAccent = esc(accent);
   html += `<circle cx="${cx}" cy="${cy}" r="26" fill="#11151E" stroke="${safeAccent}" stroke-width="2.2"/>`;
@@ -140,14 +140,12 @@ async function refresh() {
   try {
     const d = await api.getMeshStatus();
     if (!d) return;
-    const isGarg = String(d.workspace || "").toLowerCase().includes("garg") || String(d.tenant_id || "").toLowerCase().includes("garg");
-    if (isGarg) {
-      document.documentElement.style.setProperty("--bg", "#0D1117");
-      document.documentElement.style.setProperty("--surf", "#111827");
-      document.documentElement.style.setProperty("--elev", "#161F30");
-      document.documentElement.style.setProperty("--line", "#263248");
-      document.documentElement.style.setProperty("--accent", "#F4B740");
-      document.getElementById("brandTitle").textContent = "GargBot · Mesh & Network";
+    if (d.accent && /^#[0-9a-fA-F]{6}$/.test(d.accent)) {
+      document.documentElement.style.setProperty("--accent", d.accent);
+    }
+    const customBrand = d.brand || (d.workspace && String(d.workspace).toLowerCase() !== "aitherium" ? d.workspace : "");
+    if (customBrand) {
+      document.getElementById("brandTitle").textContent = `${customBrand} · Mesh & Network`;
     }
     const m = d.mesh || {};
     const st = document.getElementById("statePill");

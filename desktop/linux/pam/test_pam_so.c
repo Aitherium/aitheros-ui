@@ -2,7 +2,7 @@
  * test_pam_so.c — Live dlopen + libpam verification harness for pam_aither_hello.so.
  *
  * Usage:
- *   ./test_pam_so --so ./pam_aither_hello.so --service sudo --user wzns -- socket=/tmp/hello.sock
+ *   ./test_pam_so --so ./pam_aither_hello.so --service sudo --user <username> -- socket=/tmp/hello.sock
  */
 #define _POSIX_C_SOURCE 200809L
 

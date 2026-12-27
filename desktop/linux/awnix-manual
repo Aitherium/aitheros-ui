@@ -98,26 +98,25 @@ AitherOS uses **Chatterbox-Turbo** (`chatterbox:aither`) served on `http://127.0
 
 - **Power Menu (`Super+Alt+P` / `awnix-power menu`):** Sleep, Hibernate, Lock, Reboot, Shut Down.
 - **Hibernate (`awnix-power arm-hibernate`):** Provisions a persistent swapfile/zram-safe resume offset and logind/sleep drop-ins (`60-awnix-power.conf`, `60-awnix-sleep.conf`). Surfaceable directly inside `awnix-control-center --tab display`.
-- **Wake-on-LAN (`awnix-power wake <host>`):** Sends UDP port 9 magic packets to configured AitherMesh peers.
+- **Wake-on-LAN (`awnix-power wake <host>`):** Sends UDP port 9 magic packets to configured hosts in `~/.aither/wol-hosts.json`.
 - **Fingerprint & FIDO2:** Checked live via `fprintd-list $USER` and `/dev/hidraw*` security keys inside Control Center.""",
     },
     {
         "id": "aithermesh",
         "title": "AitherMesh & GPU Fleet",
-        "summary": "Tailscale/Headscale AitherMesh peers (~/.aither/mesh.json), remote GPU inference (:8124/:8126/:8098), and Strata files.",
-        "keywords": "aithermesh tailscale mesh dgx spark gpu 8124 8126 8098 strata",
+        "summary": "Optional Tailscale/Headscale mesh peers (~/.aither/mesh.json), local LLM/voice endpoints, and Strata files.",
+        "keywords": "aithermesh tailscale mesh strata peers local gpu 8124 8126 8098",
         "commands": [
             ("Open Strata Mesh Files", "awnix-strata-files"),
             ("Check Mesh Status", "tailscale status"),
             ("Switch Model Posture", "awnix-posture pick"),
         ],
-        "body": """# AitherMesh, Tailscale & GPU Fleet
+        "body": """# AitherMesh, Tailscale & Local Fleet
 
-AitherOS machines join your private **AitherMesh** via Tailscale/Headscale and resolve optional peer hosts from `~/.aither/mesh.json` or `~/.config/awnix/mesh.env`:
+AitherOS devices work standalone on localhost and can optionally join a private **AitherMesh** (Tailscale/Headscale) configured in `~/.aither/mesh.json` or `~/.config/awnix/mesh.env`:
 
-- **Spark / Remote Planner Peer (`AWNIX_SPARK_HOST`):** Flagship vision/planner endpoint on `:8124` (and Apex on `:8131`).
-- **GPU Host Peer (`AWNIX_5090_HOST`):** Flagship inference on `:8126`, fast companion models on `:8098`.
-- **Local Machine (`127.0.0.1`):** `awsh-agent` on `:10001`, `chatterbox:aither` on `:8768`, `AitherDesktop` IPC on `:47936`, `AitherOne` on `:8224`.
+- **Local Device (`127.0.0.1`):** `awsh-agent` on `:10001`, local LLM on `:10000`, TTS on `:8768`, `AitherDesktop` IPC on `:47936`, `AitherOne` on `:8224`.
+- **Optional Mesh Peers (`~/.aither/mesh.json`):** Configure remote GPU or workstation endpoints via `awnix-control-center --tab wifi`, `~/.aither/mesh.json`, or `~/.config/awnix/mesh.env`.
 - Toggle or inspect AitherMesh status inside `awnix-control-center --tab wifi` or run `awnix-doctor`.""",
     },
     {
@@ -151,7 +150,7 @@ Because `awnix` runs on an immutable `bootc` OS base, **`awnix-install`** routes
 
 - **GUI Apps -> Flatpak (`--user` flathub):** `awnix-install obsidian`
 - **Fast Dev CLIs -> `~/.local/bin/` & `mise` / `uv`:** `btop`, `lazygit`, `lazydocker`, `fd`, `mise`, `node`, `python`, `rust`, `go`, `gh`, `jq`, `rg`
-- **AI Capabilities -> `adk pack install <name>`:** `awnix-install aither/research`
+- **AI Capabilities -> `adk pack install <name>`:** `awnix-install deep-research`
 - **Web Apps -> `awnix-appify --gui`:** Paste any URL -> fetches title & icon -> creates `.desktop`, Rolodex card & optional 10-slot MMO Hotbar pin (`Super+Alt+W` pops out active Chromium tab).
 - **Services -> Podman Quadlets (`~/.config/containers/systemd/`):** `awnix-install qdrant`""",
     },
@@ -173,7 +172,7 @@ Run `awnix-doctor --gui` (or CLI `awnix-doctor --json`) to inspect:
 2. Chatterbox-Turbo TTS (`http://127.0.0.1:8768/health`)
 3. `awsh-agent` (`:10001/health`) + `/usr/bin/awm doctor`
 4. Wi-Fi & Bluetooth adapter state
-5. Tailscale / AitherMesh + configured remote GPU peer probes (`~/.aither/mesh.json` / env)
+5. Tailscale / AitherMesh status & configured mesh peer probes (`~/.aither/mesh.json` / env)
 6. `awnix-snapshot status --json` & daemon liveness
 7. Critical user systemd units (`awnix-fairy-voice`, `awnix-idle`, `awnix-power-guard`, `awnix-palette`, etc.)
 8. Path/filename hygiene (zero hardcoded `/home/<user>/` paths or stale `.bak-*` clutter)
@@ -331,10 +330,14 @@ def _run_gui(initial_topic: Optional[str] = None, initial_query: str = "") -> in
             for p in (Path.home() / ".aither/workspace.json", Path.home() / ".aither/desk-tenant.json"):
                 if p.is_file():
                     d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
-                    if isinstance(d, dict) and "garg" in f"{d.get('slug','')} {d.get('tenant_id','')} {d.get('name','')}".lower():
-                        acc = "#F4B740"
-                        brand_k = "GARGBOT"
-                        break
+                    if isinstance(d, dict):
+                        raw_a = str(d.get("accent") or "").strip()
+                        if raw_a.startswith("#") and len(raw_a) == 7:
+                            acc = raw_a.upper()
+                        b = str(d.get("brand") or d.get("name") or "").strip()
+                        if b and b.lower() not in ("aitherium", "aither", "aitheros"):
+                            brand_k = b.upper()
+                            break
             dg_p = Path.home() / ".config/awnix/theme/darkglass-live.json"
             if dg_p.is_file():
                 dg = json.loads(dg_p.read_text(encoding="utf-8", errors="ignore"))
@@ -343,7 +346,7 @@ def _run_gui(initial_topic: Optional[str] = None, initial_query: str = "") -> in
                     if raw_a.startswith("#") and len(raw_a) == 7:
                         acc = raw_a.upper()
                     raw_kb = str(dg.get("kicker_brand") or "").strip()
-                    if raw_kb and brand_k != "GARGBOT":
+                    if raw_kb and brand_k == "AITHERIUM":
                         brand_k = raw_kb.upper()
         except Exception:
             pass

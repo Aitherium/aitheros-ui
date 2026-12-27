@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """awnix-support-hud — Zero-focus-stealing GTK4 + LayerShell Live Support HUD.
 
-Displays a lightweight top-center pill whenever an AitherOS or GargBot Live
+Displays a lightweight top-center pill whenever an AitherOS or custom tenant Live
 Support Assist session is active (`~/.local/state/awnix/support-assist-active.json`):
 
-    ◈ GargBot Live Support · 14:22 left · VIEW-ONLY [End]
+    ◈ AitherOS Live Support · 14:22 left · VIEW-ONLY [End]
 
 - Automatically hides when the state file is absent, malformed, `active=false`,
   or expired (`expires_at <= now`).
 - Switches border & badge to amber-red when `role == "control"` or
   `input_allowed == true` so elevated remote control is unmistakable.
-- Respects DarkGlass (`#00E5FF` / AitherOS) and GargBot (`#F4B740` / `tnt_garg`)
+- Respects DarkGlass (`#00E5FF` / AitherOS) and custom tenant workspace
   themes, with session `tenant` taking precedence when active.
 - Uses `KeyboardMode.NONE`, `Layer.OVERLAY`, `Edge.TOP` (top-center), and
   `exclusive_zone = 0` so it NEVER steals keyboard focus or shifts windows.
@@ -241,37 +241,56 @@ def resolve_theme_tokens(
     *,
     session_tenant: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Resolve DarkGlass vs GargBot (`#F4B740`, `◈`, `tnt_garg`) HUD theme tokens."""
+    """Resolve DarkGlass vs custom tenant workspace HUD theme tokens."""
     h = (home or Path.home()).expanduser()
     live = _read_json_dict(h / ".config" / "awnix" / "theme" / "darkglass-live.json")
     desk = _read_json_dict(h / ".config" / "awnix" / "desktop.json")
     desk_theme = desk.get("theme") if isinstance(desk.get("theme"), dict) else {}
+    tenants_raw = _read_json_dict(h / ".aither" / "tenants.json")
+    tenants_map = tenants_raw.get("tenants") if isinstance(tenants_raw.get("tenants"), dict) else tenants_raw
 
     tenant_slug = "aitherium"
+    tenant_id = "aitherium"
+    ws_brand = ""
+    ws_accent = ""
     sess_low = str(session_tenant or "").strip().lower()
-    if sess_low and ("garg" in sess_low or sess_low == "tnt_garg"):
-        tenant_slug = "gargbot"
-    elif sess_low and "uprize" in sess_low:
+    if sess_low and "uprize" in sess_low:
         tenant_slug = "uprizeos"
+        tenant_id = "uprizeos"
+    elif sess_low and sess_low not in ("aitherium", "tnt_aitherium", "aither", "aitheros", "platform", "local"):
+        tenant_slug = re.sub(r"^tnt_", "", sess_low)
+        tenant_id = sess_low
     else:
         for fname in ("workspace.json", "tenant.json", "desk-tenant.json"):
             doc = _read_json_dict(h / ".aither" / fname)
-            for key in ("slug", "active_slug", "activeSlug", "tenant", "tenant_id", "host", "portal_url", "brand"):
+            if not doc:
+                continue
+            if not ws_brand:
+                ws_brand = str(doc.get("brand") or doc.get("name") or "").strip()
+            if not ws_accent:
+                acc_v = str(doc.get("accent") or "").strip()
+                if re.fullmatch(r"#[0-9a-fA-F]{6}", acc_v):
+                    ws_accent = acc_v
+            for key in ("slug", "active_slug", "activeSlug", "tenant", "tenant_id"):
                 val = str(doc.get(key) or "").strip().lower()
                 if not val:
                     continue
-                if "garg" in val:
-                    tenant_slug = "gargbot"
-                    break
                 if "uprize" in val:
                     tenant_slug = "uprizeos"
+                    tenant_id = "uprizeos"
+                    break
+                clean_s = re.sub(r"^tnt_", "", val)
+                if clean_s not in ("aitherium", "aither", "aitheros", "platform", "local"):
+                    tenant_slug = clean_s
+                    tenant_id = str(doc.get("tenant_id") or val)
                     break
             if tenant_slug != "aitherium":
                 break
 
-        raw_brand = str(desk.get("brand") or "").strip()
-        if raw_brand.lower() == "gargbot" or str(desk.get("tenant") or "").strip().lower() == "tnt_garg":
-            tenant_slug = "gargbot"
+        desk_tid = str(desk.get("tenant") or "").strip()
+        if tenant_slug == "aitherium" and desk_tid and desk_tid.lower() not in ("aitherium", "tnt_aitherium", "aither", "aitheros", "platform", "local"):
+            tenant_slug = re.sub(r"^tnt_", "", desk_tid.lower())
+            tenant_id = desk_tid
         ui_shell_low = str(live.get("ui_shell") or desk.get("ui_shell") or "").strip().lower()
         preset = str(
             live.get("preset")
@@ -279,29 +298,15 @@ def resolve_theme_tokens(
             or (desk.get("theme") if isinstance(desk.get("theme"), str) else "")
             or "aitherium-obsidian"
         ).strip().lower()
-        if preset == "gargbot":
-            tenant_slug = "gargbot"
-        elif tenant_slug != "gargbot" and (preset == "uprizeos" or ui_shell_low in ("uprizeos", "uprize", "activity")):
+        if tenant_slug == "aitherium" and (preset == "uprizeos" or ui_shell_low in ("uprizeos", "uprize", "activity")):
             tenant_slug = "uprizeos"
+            tenant_id = "uprizeos"
 
-    if tenant_slug == "gargbot":
+    is_custom_tenant = tenant_slug not in ("aitherium", "uprizeos")
+    custom_cfg = tenants_map.get(tenant_slug) if isinstance(tenants_map, dict) and isinstance(tenants_map.get(tenant_slug), dict) else {}
+
+    if tenant_slug == "uprizeos":
         defaults: Dict[str, Any] = {
-            "tenant": "tnt_garg",
-            "theme_id": "gargbot",
-            "brand_name": "GargBot",
-            "glyph": "◈",
-            "bg_deep": "#0D1117",
-            "bg_surface": "#111827",
-            "fg": "#F8FAFC",
-            "fg_dim": "#CBD5E1",
-            "muted": "#94A3B8",
-            "accent": "#F4B740",
-            "control_border": CONTROL_BORDER_HEX,
-            "control_danger": CONTROL_DANGER_HEX,
-            "is_garg": True,
-        }
-    elif tenant_slug == "uprizeos":
-        defaults = {
             "tenant": "uprizeos",
             "theme_id": "uprizeos",
             "brand_name": "UprizeOS",
@@ -314,7 +319,27 @@ def resolve_theme_tokens(
             "accent": "#10B981",
             "control_border": CONTROL_BORDER_HEX,
             "control_danger": CONTROL_DANGER_HEX,
-            "is_garg": False,
+            "is_custom_tenant": False,
+        }
+    elif is_custom_tenant:
+        raw_brand = str(custom_cfg.get("brand") or desk.get("brand") or ws_brand or tenant_slug.replace("-", " ").title()).strip()
+        c_accent = str(custom_cfg.get("accent") or ws_accent or "#F4B740").strip()
+        if not re.fullmatch(r"#[0-9a-fA-F]{6}", c_accent):
+            c_accent = "#F4B740"
+        defaults = {
+            "tenant": tenant_id if tenant_id.startswith("tnt_") else f"tnt_{tenant_slug}",
+            "theme_id": str(custom_cfg.get("theme") or tenant_slug),
+            "brand_name": raw_brand,
+            "glyph": "◈",
+            "bg_deep": str(custom_cfg.get("bg_deep") or "#0D1117"),
+            "bg_surface": str(custom_cfg.get("bg_surface") or "#111827"),
+            "fg": "#F8FAFC",
+            "fg_dim": "#CBD5E1",
+            "muted": "#94A3B8",
+            "accent": c_accent,
+            "control_border": CONTROL_BORDER_HEX,
+            "control_danger": CONTROL_DANGER_HEX,
+            "is_custom_tenant": True,
         }
     else:
         raw_brand = str(desk.get("brand") or "").strip()
@@ -332,11 +357,11 @@ def resolve_theme_tokens(
             "accent": "#00E5FF",
             "control_border": CONTROL_BORDER_HEX,
             "control_danger": CONTROL_DANGER_HEX,
-            "is_garg": False,
+            "is_custom_tenant": False,
         }
 
     merged = dict(defaults)
-    if tenant_slug != "gargbot" and not bool(live.get("is_light", False)):
+    if not is_custom_tenant and not bool(live.get("is_light", False)):
         for k in ("bg_deep", "bg_surface", "fg", "fg_dim", "muted", "accent"):
             v = live.get(k) or desk_theme.get(k)
             if isinstance(v, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", v.strip()):
@@ -347,7 +372,7 @@ def resolve_theme_tokens(
 
 
 def format_pill_text(state: Dict[str, Any], theme: Dict[str, Any]) -> str:
-    """Format primary pill text: `◈ GargBot Live Support · 14:22 left · VIEW-ONLY`."""
+    """Format primary pill text: `◈ AitherOS Live Support · 14:22 left · VIEW-ONLY`."""
     glyph = str(theme.get("glyph") or "◈")
     brand = str(theme.get("brand_name") or "AitherOS")
     mode = str(state.get("mode_label") or ("CONTROL" if state.get("is_control") else "VIEW-ONLY"))
@@ -372,7 +397,7 @@ def format_pill_tooltip(state: Dict[str, Any], theme: Dict[str, Any]) -> str:
 
 
 def build_hud_css(theme: Dict[str, Any]) -> bytes:
-    """Generate GTK4 DarkGlass / GargBot stylesheet with amber-red control-active alert border."""
+    """Generate GTK4 DarkGlass / custom tenant stylesheet with amber-red control-active alert border."""
     accent = str(theme.get("accent") or "#00E5FF")
     fg = str(theme.get("fg") or "#F8FAFC")
     muted = str(theme.get("muted") or "#94A3B8")
@@ -732,7 +757,7 @@ def run_hud_daemon(
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="awnix-support-hud",
-        description="AitherOS & GargBot zero-focus-stealing Live Support Assist HUD.",
+        description="AitherOS zero-focus-stealing Live Support Assist HUD.",
     )
     p.add_argument("--daemon", action="store_true", help="Run persistent GTK4 LayerShell HUD daemon")
     p.add_argument("--status", action="store_true", help="Print live support session & HUD status JSON headlessly")

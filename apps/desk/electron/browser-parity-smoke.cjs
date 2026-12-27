@@ -322,7 +322,7 @@ app.whenReady().then(async () => {
   await wc.loadURL(`${base}/login`).catch(() => {});
   await loaded(wc, "/login");
   await sleep(400); // did-stop-loading has attached the capture listener
-  await wc.executeJavaScript("document.querySelector('[name=u]').value='david';document.querySelector('[name=p]').value='s3cret!\"x';document.getElementById('go').click();");
+  await wc.executeJavaScript("document.querySelector('[name=u]').value='alice';document.querySelector('[name=p]').value='s3cret!\"x';document.getElementById('go').click();");
   const offer = await until(() => { const n = bw.__noticeForTest(active()); return n && n.kind === "password-save" ? n : null; });
   expect("a submitted login is offered for saving", Boolean(offer), bw.__noticeForTest(active()));
   // The landing page asks for notifications on top of the offer: the prompt takes the
@@ -340,12 +340,12 @@ app.whenReady().then(async () => {
       && bw.getPermissionStore().list().length === 0, { early, still, list: bw.getPermissionStore().list() });
     await bw.noticeAction("dismiss");
     const back = await until(() => { const n = bw.__noticeForTest(active()); return n && n.kind === "password-save" ? n : null; });
-    expect("the save offer comes back after the prompt is answered", Boolean(back) && back.data.username === "david"
+    expect("the save offer comes back after the prompt is answered", Boolean(back) && back.data.username === "alice"
       && bw.getPermissionStore().list().length === 0, bw.__noticeForTest(active()));
   }
   if (bw.__noticeForTest(active())) await bw.noticeAction("password-save");
   const saved = bw.getVault().list();
-  expect("the password is saved for the origin", saved.length === 1 && saved[0].username === "david", saved);
+  expect("the password is saved for the origin", saved.length === 1 && saved[0].username === "alice", saved);
   const onDisk = fs.readFileSync(path.join(userData, "browser-passwords.json"), "utf8");
   expect("the vault file never holds the plaintext", !onDisk.includes("s3cret"), "plaintext found");
   await wc.loadURL(`${base}/login`).catch(() => {});

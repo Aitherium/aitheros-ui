@@ -481,7 +481,7 @@ WIN_CONTROLS_JS = r"""
 
   async function closeAppWindow() {
     try {
-      const resp = await fetch("/api/win/close", { method: "POST", body: "{}" });
+      const resp = await fetch("/api/win/close", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
       if (resp && resp.ok) {
         const data = await resp.json().catch(() => ({}));
         if (data && data.ok) return true;
@@ -499,13 +499,13 @@ WIN_CONTROLS_JS = r"""
     if (btnMin && !btnMin.dataset.awnixBound) {
       btnMin.dataset.awnixBound = "1";
       btnMin.addEventListener("click", () => {
-        fetch("/api/win/minimize", { method: "POST", body: "{}" }).catch(() => {});
+        fetch("/api/win/minimize", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => {});
       });
     }
     if (btnMax && !btnMax.dataset.awnixBound) {
       btnMax.dataset.awnixBound = "1";
       btnMax.addEventListener("click", () => {
-        fetch("/api/win/fullscreen", { method: "POST", body: "{}" }).catch(() => {});
+        fetch("/api/win/fullscreen", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => {});
       });
     }
     if (btnClose && !btnClose.dataset.awnixBound) {
@@ -542,13 +542,13 @@ WIN_CONTROLS_JS = r"""
           if (Math.hypot(e.clientX - startX, e.clientY - startY) < 5) return;
           dragStarted = true;
           bar.style.cursor = "grabbing";
-          fetch("/api/win/drag_start", { method: "POST", body: "{}" }).catch(() => {});
+          fetch("/api/win/drag_start", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => {});
           return;
         }
         const now = (typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now();
         if (now - lastSend < 16) return;
         lastSend = now;
-        fetch("/api/win/drag_move", { method: "POST", body: "{}" }).catch(() => {});
+        fetch("/api/win/drag_move", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => {});
       });
       const endDrag = () => {
         if (!pointerDown) return;
@@ -564,7 +564,7 @@ WIN_CONTROLS_JS = r"""
       bar.addEventListener("pointercancel", endDrag);
       bar.addEventListener("dblclick", (e) => {
         if (e.target && e.target.closest && e.target.closest(interactiveSel)) return;
-        fetch("/api/win/fullscreen", { method: "POST", body: "{}" }).catch(() => {});
+        fetch("/api/win/fullscreen", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => {});
       });
     }
   }

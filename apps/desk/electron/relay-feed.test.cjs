@@ -106,8 +106,9 @@ test("post joins the relay identity, sends over HTTP, and reports the verdict", 
   assert.equal(sent.detail, "");
   const send = calls.find((c) => c.urlPath.includes("/v1/channels/%23agents/messages"));
   assert.ok(send, "the message POST happened");
+  const expectedNick = (process.env.AITHER_RELAY_NICK || (() => { try { return require("node:os").userInfo().username; } catch { return ""; } })() || "user").trim();
   assert.equal(send.body.channel, "#agents");
-  assert.equal(send.body.nick, "david");
+  assert.equal(send.body.nick, expectedNick);
   assert.equal(send.body.content, "hello fleet");
 
   // a 403 refusal is an honest {ok:false} carrying the relay's OWN reason
@@ -211,7 +212,8 @@ test("postThreadReply replies over HTTP and reports the verdict", async () => {
   const reply = calls.find((c) => c.urlPath.includes("/thread"));
   assert.ok(reply, "the thread POST happened");
   assert.ok(reply.urlPath.includes("451a3460"), "the parent id is in the URL");
-  assert.equal(reply.body.nick, "david");
+  const expectedNick = (process.env.AITHER_RELAY_NICK || (() => { try { return require("node:os").userInfo().username; } catch { return ""; } })() || "user").trim();
+  assert.equal(reply.body.nick, expectedNick);
   assert.equal(reply.body.content, "nice catch");
 
   const refuse = fakeRequest((_m, urlPath) => {
@@ -581,7 +583,8 @@ test("gateway rung: a post whose loopback relay does not answer goes through rel
     assert.equal(sent.ok, true);
     assert.equal(sent.id, "gw-1", "the stored id still feeds loop protection");
     assert.equal(sent.via, "gateway");
-    assert.deepEqual(gw.calls[0], ["relay_send", { channel: "#agents", text: "from the laptop", kind: "MESSAGE", nick: "david" }]);
+    const expectedNick = (process.env.AITHER_RELAY_NICK || (() => { try { return require("node:os").userInfo().username; } catch { return ""; } })() || "user").trim();
+    assert.deepEqual(gw.calls[0], ["relay_send", { channel: "#agents", text: "from the laptop", kind: "MESSAGE", nick: expectedNick }]);
 
     // The gateway refusing says BOTH rungs' reasons.
     feed._setGatewayForTests(fakeRelayGateway({ relay_send: { error: "403: restricted to platform operators" } }));

@@ -1657,7 +1657,7 @@ def init_db(conn: sqlite3.Connection) -> None:
             "Instant local presentations on awnix with full-screen Presenter Mode.",
             "obsidian",
             json.dumps([
-                {"id": "s1", "layout": "title", "title": "AitherOne Local Office", "subtitle": "Docs · Sheets · Slides · Notebooks · Tables on awnix (:8224)", "bullets": ["Offline-first SQLite + openAW Cloud Sync + Lyra / Vera / Hera"], "notes": "Runs locally on awnix0 with zero cloud login friction."},
+                {"id": "s1", "layout": "title", "title": "AitherOne Local Office", "subtitle": "Docs · Sheets · Slides · Notebooks · Tables on awnix (:8224)", "bullets": ["Offline-first SQLite + openAW Cloud Sync + Lyra / Vera / Hera"], "notes": "Runs locally on awnix with zero cloud login friction."},
                 {"id": "s2", "layout": "two-col", "title": "AitherOne vs. ArtCraft", "subtitle": "Purpose-built suites", "bullets": ["AitherOne: Microsoft Office replacement (Word, Excel, PowerPoint, OneNote, CMS)", "ArtCraft: Photoshop / Adobe Creative replacement (2D/3D canvas, ComfyUI, video)"], "notes": "Clean separation between productivity and GPU creative apps."},
             ]),
             user, user, ts, ts,
@@ -1813,7 +1813,8 @@ def _aitherone_mesh_gpu_host() -> str:
 
 
 _CLIPBOARD_STRATA_DEFAULT = (
-    f"https://{_aitherone_mesh_gpu_host()}:8136" if _aitherone_mesh_gpu_host() else ""
+    os.environ.get("AITHER_CLIPBOARD_STRATA_URL", "").strip()
+    or (f"https://{_aitherone_mesh_gpu_host()}:8136" if _aitherone_mesh_gpu_host() else "https://127.0.0.1:8136")
 )
 
 
@@ -2131,7 +2132,7 @@ def keep_clipboard_search(body: Dict[str, Any]) -> Dict[str, Any]:
     tok = _openaw_token()
     local_tok = _local_agent_token()
 
-    # 1. Try configured Mesh Strata clipboard search (overrideable via AITHER_CLIPBOARD_STRATA_URL)
+    # 1. Try local/configured Strata clipboard search (overrideable via AITHER_CLIPBOARD_STRATA_URL)
     mesh_base = (os.environ.get("AITHER_CLIPBOARD_STRATA_URL") or _CLIPBOARD_STRATA_DEFAULT).strip().rstrip("/")
     if mesh_base:
         mesh_url = f"{mesh_base}/clipboard/search"

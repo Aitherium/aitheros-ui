@@ -31,6 +31,7 @@ import ctypes
 import socket
 import fcntl
 import html
+import ipaddress
 import json
 import os
 import re
@@ -48,7 +49,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 _wm_self_dir = str(Path(__file__).resolve().parent)
 if _wm_self_dir in sys.path:
@@ -871,10 +872,12 @@ def load_workspace_record(cfg_path: Optional[Path] = None, home: Optional[Path] 
         }
 
     slug = raw_slug or _slugify_ws(tenant_id or name or brand or "aitherium")
+    t_reg_raw = _read_json_dict(h / ".aither" / "tenants.json")
+    t_reg_map = t_reg_raw.get("tenants") if isinstance(t_reg_raw.get("tenants"), dict) else t_reg_raw
+    t_reg = t_reg_map.get(slug) if isinstance(t_reg_map, dict) and isinstance(t_reg_map.get(slug), dict) else {}
 
-    is_garg = slug == "garg" or "garg" in tenant_id.lower() or brand.lower() in ("garg", "gargbot")
     is_platform = (
-        not is_garg
+        not t_reg
         and slug in ("aitherium", "aither", "aitheros", "platform", "local")
         and (not tenant_id or tenant_id.lower() in ("tnt_aitherium", "platform", "local"))
         and (not brand or brand.lower() in ("aitherium", "aither", "aitheros"))
@@ -884,26 +887,20 @@ def load_workspace_record(cfg_path: Optional[Path] = None, home: Optional[Path] 
         name = "Aitherium"
         slug = "aitherium"
         tenant_id = _pick(ws_doc.get("tenant_id"), cfg_ws_doc.get("tenant_id"), aw_doc.get("tenant_id"), "tnt_aitherium")
-    elif is_garg:
-        slug = "garg"
-        if not tenant_id:
-            tenant_id = "tnt_garg"
-        if not brand or brand.lower() in ("garg", "gargbot", "aitherium", "aither", "aitheros"):
-            brand = "GargBot"
-        if not name or name.lower() in ("garg", "gargbot", "aitherium", "aither", "aitheros"):
-            name = brand
     else:
         if not name:
-            name = brand or slug.replace("-", " ").title() or "Aitherium"
+            name = _pick(t_reg.get("name"), t_reg.get("brand"), brand, slug.replace("-", " ").title(), "Aitherium")
         if not brand:
-            brand = name
+            brand = _pick(t_reg.get("brand"), t_reg.get("name"), name)
+        if not tenant_id:
+            tenant_id = _pick(t_reg.get("tenant_id"), f"tnt_{slug.replace('-', '_')}")
 
-    portal_default = "https://garg.aitherium.com" if is_garg else DEFAULT_PLATFORM_WORKSPACE["portal_url"]
-    api_default = "https://garg-api.aitherium.com" if is_garg else DEFAULT_PLATFORM_WORKSPACE["api_base_url"]
-    oidc_default = DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"]
-    accent_default = "#F4B740" if is_garg else DEFAULT_PLATFORM_WORKSPACE["accent"]
-    theme_default = "gargbot" if is_garg else DEFAULT_PLATFORM_WORKSPACE["theme"]
-    subtitle_default = "Garg Consulting" if is_garg else ("AitherOS" if is_platform else "Workspace")
+    portal_default = _pick(t_reg.get("portal_url"), DEFAULT_PLATFORM_WORKSPACE["portal_url"] if is_platform else f"https://{slug}.aitherium.com")
+    api_default = _pick(t_reg.get("api_base_url"), DEFAULT_PLATFORM_WORKSPACE["api_base_url"])
+    oidc_default = _pick(t_reg.get("oidc_issuer"), DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"])
+    accent_default = _pick(t_reg.get("accent"), DEFAULT_PLATFORM_WORKSPACE["accent"])
+    theme_default = _pick(t_reg.get("theme"), DEFAULT_PLATFORM_WORKSPACE["theme"])
+    subtitle_default = _pick(t_reg.get("brand_subtitle"), "AitherOS" if is_platform else "Workspace")
 
     portal_url = _pick(ws_doc.get("portal_url"), cfg_ws_doc.get("portal_url"), aw_doc.get("portal_url"), dt_portal, d_cfg.get("portal_url"), portal_default)
     api_base_url = _pick(ws_doc.get("api_base_url"), cfg_ws_doc.get("api_base_url"), aw_doc.get("api_base_url"), dt_doc.get("api_base_url"), d_cfg.get("api_base_url"), api_default)
@@ -935,7 +932,7 @@ def load_workspace_record(cfg_path: Optional[Path] = None, home: Optional[Path] 
         "oidc_issuer": oidc_issuer,
         "accent": accent,
         "theme": theme_name,
-        "tier": _pick(ws_doc.get("tier"), cfg_ws_doc.get("tier"), aw_doc.get("tier"), "prime" if is_platform else "workspace"),
+        "tier": _pick(ws_doc.get("tier"), cfg_ws_doc.get("tier"), aw_doc.get("tier"), t_reg.get("tier"), "prime" if is_platform else "workspace"),
         "updated_at": _pick(ws_doc.get("updated_at"), cfg_ws_doc.get("updated_at"), aw_doc.get("updatedAt"), datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
     }
 
@@ -959,8 +956,10 @@ def save_workspace_record(
     raw_slug = str(tdict.get("slug") or "").strip().lower()
     raw_tid = str(tdict.get("tenant_id") or "").strip()
     slug = raw_slug or _slugify_ws(raw_tid or raw_name or "aitherium")
-    is_garg = slug == "garg" or "garg" in raw_tid.lower() or raw_name.lower() in ("garg", "gargbot") or "garg" in raw_name.lower()
-    is_platform = (not is_garg) and slug in ("aitherium", "aither", "aitheros", "platform") and raw_name.lower() in ("aitherium", "aither", "aitheros", "")
+    t_reg_raw = _read_json_dict(h / ".aither" / "tenants.json")
+    t_reg_map = t_reg_raw.get("tenants") if isinstance(t_reg_raw.get("tenants"), dict) else t_reg_raw
+    t_reg = t_reg_map.get(slug) if isinstance(t_reg_map, dict) and isinstance(t_reg_map.get(slug), dict) else {}
+    is_platform = (not t_reg) and slug in ("aitherium", "aither", "aitheros", "platform") and raw_name.lower() in ("aitherium", "aither", "aitheros", "")
 
     if is_platform:
         slug = "aitherium"
@@ -973,29 +972,16 @@ def save_workspace_record(
         accent = _valid_hex_color(tdict.get("accent"), "#6ea8fe", upper=False)
         theme_name = str(tdict.get("theme") or "aitherium-obsidian")
         tier = str(tdict.get("tier") or "prime")
-    elif is_garg:
-        slug = "garg"
-        name = raw_name if (raw_name and raw_name.lower() not in ("garg", "aitherium", "aither", "aitheros")) else "GargBot"
-        brand = str(tdict.get("brand") or name or "GargBot")
-        if brand.lower() in ("garg", "aitherium", "aither", "aitheros"):
-            brand = "GargBot"
-        tenant_id = raw_tid or "tnt_garg"
-        subtitle = str(tdict.get("brand_subtitle") or "Garg Consulting")
-        portal_url = str(tdict.get("portal_url") or "https://garg.aitherium.com")
-        api_base_url = str(tdict.get("api_base_url") or "https://garg-api.aitherium.com")
-        accent = _valid_hex_color(tdict.get("accent"), "#F4B740", upper=True)
-        theme_name = str(tdict.get("theme") or "gargbot")
-        tier = str(tdict.get("tier") or "tenant")
     else:
-        name = raw_name or slug.replace("-", " ").title() or "Aitherium"
-        brand = str(tdict.get("brand") or name)
-        tenant_id = raw_tid or f"tnt_{slug.replace('-', '_')}"
-        subtitle = str(tdict.get("brand_subtitle") or "Workspace")
-        portal_url = str(tdict.get("portal_url") or (f"https://{slug}.aitherium.com" if slug else "https://app.aitherium.com"))
-        api_base_url = str(tdict.get("api_base_url") or "https://api.aitherium.com")
-        accent = _valid_hex_color(tdict.get("accent"), "#6ea8fe", upper=False)
-        theme_name = str(tdict.get("theme") or "aitherium-obsidian")
-        tier = str(tdict.get("tier") or "workspace")
+        name = raw_name or str(t_reg.get("name") or t_reg.get("brand") or "").strip() or slug.replace("-", " ").title() or "Aitherium"
+        brand = str(tdict.get("brand") or t_reg.get("brand") or name)
+        tenant_id = raw_tid or str(t_reg.get("tenant_id") or "") or f"tnt_{slug.replace('-', '_')}"
+        subtitle = str(tdict.get("brand_subtitle") or t_reg.get("brand_subtitle") or "Workspace")
+        portal_url = str(tdict.get("portal_url") or t_reg.get("portal_url") or (f"https://{slug}.aitherium.com" if slug else "https://app.aitherium.com"))
+        api_base_url = str(tdict.get("api_base_url") or t_reg.get("api_base_url") or "https://api.aitherium.com")
+        accent = _valid_hex_color(tdict.get("accent") or t_reg.get("accent"), "#6ea8fe", upper=False)
+        theme_name = str(tdict.get("theme") or t_reg.get("theme") or "aitherium-obsidian")
+        tier = str(tdict.get("tier") or t_reg.get("tier") or "workspace")
 
     oidc_issuer = str(tdict.get("oidc_issuer") or DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"]).strip() or DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"]
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1134,7 +1120,7 @@ def list_available_workspaces(home: Optional[Path] = None, cfg_path: Optional[Pa
         issuer = str(pval.get("oidc_issuer") or (ep if "idp." in ep else DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"])).strip()
         if tslug or (tid and tid != "tnt_aitherium"):
             sl = _slugify_ws(tslug or tid)
-            disp = "GargBot" if sl == "garg" else sl.replace("-", " ").title()
+            disp = sl.replace("-", " ").title()
             _add({
                 "id": sl,
                 "name": disp,
@@ -1143,7 +1129,7 @@ def list_available_workspaces(home: Optional[Path] = None, cfg_path: Optional[Pa
                 "tenant_id": tid or f"tnt_{sl.replace('-', '_')}",
                 "portal_url": f"https://{sl}.aitherium.com",
                 "oidc_issuer": issuer,
-                "accent": "#F4B740" if sl == "garg" else "#6ea8fe",
+                "accent": "#6ea8fe",
                 "profile": pname,
             })
 
@@ -1524,8 +1510,7 @@ def workspace_pill_payload(cfg_path: Optional[Path] = None, home: Optional[Path]
     oidc_issuer = str(ws.get("oidc_issuer") or DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"]).strip()
     is_platform = slug in ("aitherium", "aither", "aitheros", "platform", "local") and brand.lower() in ("aitherium", "aither", "aitheros", "")
     display = "Aitherium" if is_platform else brand
-    is_garg = slug == "garg" or "garg" in tid.lower() or display.lower() == "gargbot"
-    cls = "garg" if is_garg else ("branded" if not is_platform else "ws")
+    cls = "ws" if is_platform else "branded"
     label = mode_name if is_platform else f"{display}"
     return {
         "text": f"{mode_glyph} {label} ▾",
@@ -1669,10 +1654,6 @@ def load_brand_profile(cfg_path: Optional[Path] = None, home: Optional[Path] = N
     slug = _first(ws_doc.get("slug"), aw_doc.get("slug"))
     if not slug:
         slug = re.sub(r"^tnt_", "", tenant.lower()).strip() if tenant else re.sub(r"[^a-z0-9]+", "-", brand.lower()).strip("-")
-    if not brand and (slug == "garg" or "garg" in tenant.lower()):
-        brand = "GargBot"
-        if not tenant:
-            tenant = "tnt_garg"
     is_branded = bool(brand and brand.lower() not in ("aither", "aitheros", "aitherium"))
     if not is_branded:
         return {
@@ -1691,18 +1672,9 @@ def load_brand_profile(cfg_path: Optional[Path] = None, home: Optional[Path] = N
             "slug": "",
         }
 
-    if slug == "garg" or brand.lower() == "gargbot":
-        if not subtitle:
-            subtitle = "Garg Consulting"
-        if not portal_url:
-            portal_url = "https://garg.aitherium.com"
-        if not accent:
-            accent = "#F4B740"
-        accent_alt = accent_alt or "#3B82F6"
-    else:
-        accent = accent or "#F4B740"
-        accent_alt = accent_alt or "#3B82F6"
-        portal_url = portal_url or "https://aitherium.com"
+    accent = accent or "#F4B740"
+    accent_alt = accent_alt or "#3B82F6"
+    portal_url = portal_url or (f"https://{slug}.aitherium.com" if slug else "https://aitherium.com")
 
     avatar_cands = [
         Path(logo_override).expanduser() if logo_override else None,
@@ -1922,7 +1894,7 @@ scrollbar slider:hover {{ background-color: rgba({r}, {g}, {b}, 0.45); }}
 
 
 def render_brand_css_override(brand: Dict[str, Any]) -> bytes:
-    """Return CSS overrides applying tenant palette (e.g. GargBot Gold/Slate) over SHELL_CSS."""
+    """Return CSS overrides applying custom tenant palette over SHELL_CSS."""
     if not brand or not brand.get("is_branded"):
         return b""
     tokens = _resolve_darkglass_tokens(brand=brand)
@@ -5243,7 +5215,7 @@ def _run_left_rail() -> int:
                         fl_cls = "ok" if (live_n == len(hosts) and all_ok) else "warn"
                     else:
                         fl_text = "♥ 1/1"
-                        fl_tip = f"{telem_text}\nawnix0 · load {snap['load']}\nClick: Mission Control (:9446)"
+                        fl_tip = f"{telem_text}\n{socket.gethostname() or 'local'} · load {snap['load']}\nClick: Mission Control (:9446)"
                         fl_cls = "ok" if all_ok else "warn"
                     (st_dir / "top-fleet.json").write_text(json.dumps({
                         "text": fl_text,
@@ -6056,8 +6028,8 @@ def _focus_window_safely(addr: str) -> Dict[str, Any]:
     return out
 
 
-def _start_window_bridge() -> None:
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+def _make_window_bridge_handler():
+    from http.server import BaseHTTPRequestHandler
 
     def _list_windows() -> List[Dict[str, Any]]:
         try:
@@ -6101,137 +6073,246 @@ def _start_window_bridge() -> None:
         except Exception:
             return []
 
+    _ALLOWED_BRIDGE_STATIC_ORIGINS = frozenset({
+        "http://127.0.0.1:9446",
+        "http://localhost:9446",
+        "http://127.0.0.1:3000",
+    })
+    _BRIDGE_AITHERIUM_HOST_RE = re.compile(r"^(?:[a-z0-9-]+\.)?aitherium\.com$")
+
+    def _is_loopback_host(host_header: Optional[str], expected_port: Optional[int] = None) -> bool:
+        if not host_header:
+            return False
+        h = host_header.strip()
+        if not h or any(c in h for c in " \t\r\n/@\\"):
+            return False
+        port_num: Optional[int] = None
+        if h.startswith("["):
+            end = h.find("]")
+            if end < 0:
+                return False
+            host_part = h[1:end]
+            rest = h[end + 1 :]
+            if rest:
+                if not rest.startswith(":"):
+                    return False
+                try:
+                    port_num = int(rest[1:])
+                except ValueError:
+                    return False
+        else:
+            if h.count(":") == 1:
+                host_part, port_str = h.split(":", 1)
+                try:
+                    port_num = int(port_str)
+                except ValueError:
+                    return False
+            elif ":" in h:
+                return False
+            else:
+                host_part = h
+        hp = host_part.strip().lower()
+        if hp != "localhost":
+            try:
+                ip = ipaddress.ip_address(hp)
+                if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+                    return False
+                if not ip.is_loopback:
+                    return False
+            except ValueError:
+                return False
+        if port_num is not None and not (1 <= port_num <= 65535):
+            return False
+        if expected_port is not None and port_num is not None and port_num != expected_port:
+            return False
+        return True
+
+    def _allowed_bridge_origin(origin: str, *, expected_port: Optional[int] = None) -> str:
+        o = (origin or "").strip()
+        if not o or o.lower() == "null" or any(c in o for c in " \t\r\n"):
+            return ""
+        if o in _ALLOWED_BRIDGE_STATIC_ORIGINS:
+            return o
+        try:
+            u = urllib.parse.urlparse(o)
+            orig_port = u.port
+        except ValueError:
+            return ""
+        if u.username is not None or u.password is not None:
+            return ""
+        if u.params or u.query or u.fragment or u.path:
+            return ""
+        host = (u.hostname or "").lower()
+        if u.scheme == "http" and expected_port is not None and orig_port == expected_port:
+            if host in ("127.0.0.1", "localhost", "::1"):
+                return o
+        if u.scheme == "https" and orig_port is None and _BRIDGE_AITHERIUM_HOST_RE.fullmatch(host):
+            return o
+        return ""
+
     class _Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
             return
 
-        def _is_trusted_origin(self, origin: str) -> bool:
-            if not origin:
-                return True
+        def _server_port(self) -> Optional[int]:
             try:
-                parsed = urllib.parse.urlparse(origin.strip())
-            except ValueError:
-                return False
-            if parsed.username is not None or parsed.password is not None:
-                return False
-            host = (parsed.hostname or "").lower()
-            return parsed.scheme in ("http", "https") and host in ("127.0.0.1", "localhost", "::1")
+                addr = getattr(self.server, "server_address", None)
+                if isinstance(addr, tuple) and len(addr) >= 2 and isinstance(addr[1], int):
+                    return addr[1]
+            except Exception:
+                pass
+            return WIN_BRIDGE_PORT
 
-        def _cors(self):
-            origin = (self.headers.get("Origin") or "").strip()
-            if origin and (
-                self._is_trusted_origin(origin)
-                or re.match(r"^https://(?:[a-z0-9-]+\.)?aitherium\.com\Z", origin, flags=re.IGNORECASE)
-            ):
-                allow = origin
-            else:
-                allow = "http://127.0.0.1:9446"
-            self.send_header("Access-Control-Allow-Origin", allow)
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
-            self.send_header("Access-Control-Allow-Private-Network", "true")
-
-        def _send_json(self, code: int, obj: Any) -> bool:
+        def _send_json(self, code: int, obj: Any, *, emit_cors: bool = True) -> bool:
             body = json.dumps(obj).encode("utf-8")
             try:
                 self.send_response(code)
-                self._cors()
+                if emit_cors:
+                    self._cors()
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Referrer-Policy", "no-referrer")
                 self.end_headers()
                 self.wfile.write(body)
                 return True
             except (BrokenPipeError, ConnectionResetError, OSError):
                 return False
 
+        def _check_security(self, *, require_json: bool = False) -> bool:
+            srv_port = self._server_port()
+            if not _is_loopback_host(self.headers.get("Host"), expected_port=srv_port):
+                self._send_json(403, {"ok": False, "error": "forbidden host header"}, emit_cors=False)
+                return False
+            sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_fetch == "cross-site":
+                self._send_json(403, {"ok": False, "error": "cross-origin request blocked"}, emit_cors=False)
+                return False
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin and not _allowed_bridge_origin(origin, expected_port=srv_port):
+                self._send_json(403, {"ok": False, "error": "cross-origin request blocked"}, emit_cors=False)
+                return False
+            if require_json:
+                raw_ct = (self.headers.get("Content-Type") or "").strip()
+                ct = raw_ct.split(";", 1)[0].strip().lower() if raw_ct else ""
+                if ct != "application/json":
+                    self._send_json(415, {"ok": False, "error": "Content-Type must be application/json"})
+                    return False
+            return True
+
+        def _cors(self):
+            origin = (self.headers.get("Origin") or "").strip()
+            allow = _allowed_bridge_origin(origin, expected_port=self._server_port()) if origin else ""
+            if allow:
+                self.send_header("Access-Control-Allow-Origin", allow)
+                self.send_header("Vary", "Origin")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type")
+                if self.headers.get("Access-Control-Request-Private-Network") == "true":
+                    self.send_header("Access-Control-Allow-Private-Network", "true")
+
         def do_OPTIONS(self):
+            if not self._check_security(require_json=False):
+                return
             try:
                 self.send_response(204)
                 self._cors()
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Referrer-Policy", "no-referrer")
                 self.end_headers()
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
 
         def do_GET(self):
+            if not self._check_security(require_json=False):
+                return
             path = self.path.split("?", 1)[0]
             if path == "/health":
-                self._send_json(200, {"ok": True, "service": "awnix-taskbar-bridge", "port": WIN_BRIDGE_PORT})
+                self._send_json(200, {"ok": True, "service": "awnix-taskbar-bridge", "port": self._server_port()})
                 return
             if path == "/windows":
                 self._send_json(200, {"ok": True, "windows": _list_windows()})
                 return
-            try:
-                self.send_response(404)
-                self._cors()
-                self.end_headers()
-            except (BrokenPipeError, ConnectionResetError, OSError):
-                pass
+            self._send_json(404, {"ok": False, "error": "not found"})
 
         def do_POST(self):
-            origin = (self.headers.get("Origin") or "").strip()
-            sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
-            if sec_fetch == "cross-site" or (origin and not self._is_trusted_origin(origin)):
-                self._send_json(403, {"ok": False, "error": "Forbidden origin"})
+            if not self._check_security(require_json=False):
                 return
-            raw_cl = self.headers.get("Content-Length")
-            if raw_cl is not None and str(raw_cl).strip() != "":
-                try:
-                    ln = int(str(raw_cl).strip())
-                except ValueError:
-                    self._send_json(400, {"ok": False, "error": "Invalid Content-Length"})
-                    return
-                if ln < 0:
-                    self._send_json(400, {"ok": False, "error": "Invalid Content-Length"})
-                    return
-                if ln > 4096:
-                    self._send_json(413, {"ok": False, "error": "Payload too large"})
-                    return
-            else:
-                ln = 0
+            cl_raw = (self.headers.get("Content-Length") or "0").strip()
+            if not cl_raw or not cl_raw.isascii() or not cl_raw.isdigit():
+                self._send_json(400, {"ok": False, "error": "invalid Content-Length"})
+                return
+            ln = int(cl_raw)
+            if ln > 4096:
+                self._send_json(413, {"ok": False, "error": "request body too large"})
+                return
+            raw_ct = (self.headers.get("Content-Type") or "").strip()
+            ct = raw_ct.split(";", 1)[0].strip().lower() if raw_ct else ""
+            if (ln > 0 or ct) and ct != "application/json":
+                self._send_json(415, {"ok": False, "error": "Content-Type must be application/json"})
+                return
             if ln == 0:
-                data: Dict[str, Any] = {}
+                data: Any = {}
             else:
                 try:
                     raw = self.rfile.read(ln)
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     return
                 try:
-                    decoded = raw.decode("utf-8")
-                    parsed_json = json.loads(decoded)
-                except (UnicodeDecodeError, ValueError):
-                    self._send_json(400, {"ok": False, "error": "Invalid JSON"})
+                    data = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError, RecursionError):
+                    self._send_json(400, {"ok": False, "error": "invalid json"})
                     return
-                if not isinstance(parsed_json, dict):
-                    self._send_json(400, {"ok": False, "error": "JSON object required"})
-                    return
-                data = parsed_json
+            if not isinstance(data, dict):
+                self._send_json(400, {"ok": False, "error": "expected json object"})
+                return
             path = self.path.split("?", 1)[0]
             if path == "/api/win" or path.startswith("/api/win/"):
                 code, wres = _win_handle(path)
                 self._send_json(code, wres)
                 return
-            addr = str(data.get("address") or "")
+            addr = str(data.get("address") or "").strip()
+            valid_addr = bool(re.fullmatch(r"0x[0-9a-fA-F]{1,16}", addr))
             res: Dict[str, Any] = {"ok": True}
             if path == "/focus":
-                if addr.startswith("0x"):
+                if addr:
+                    if not valid_addr:
+                        self._send_json(400, {"ok": False, "error": "invalid window address"})
+                        return
                     res = _focus_window_safely(addr)
             elif path == "/close":
-                if addr.startswith("0x"):
-                    if _awnix_wm is not None:
-                        res = _awnix_wm.close_window(addr)
-                    else:
-                        res = {"ok": False, "error": "awnix_wm unavailable"}
+                if not valid_addr:
+                    self._send_json(400, {"ok": False, "error": "invalid window address"})
+                    return
+                if _awnix_wm is not None:
+                    res = _awnix_wm.close_window(
+                        addr,
+                        _hypr_json_fn=lambda args: json.loads(_hyprctl(*args, "-j") or "[]"),
+                        _hypr_dispatch_fn=lambda cmd, arg: _hyprctl("dispatch", cmd, arg),
+                    )
+                else:
+                    _hyprctl("dispatch", "closewindow", f"address:{addr}")
             elif path == "/cmd":
                 res = _dispatch_taskbar_cmd(data)
             else:
-                self._send_json(404, {"ok": False, "error": "Not found"})
+                self._send_json(404, {"ok": False, "error": "not found"})
                 return
             self._send_json(200 if res.get("ok", True) else 400, res)
+
+    return _Handler
+
+
+def _start_window_bridge() -> None:
+    from http.server import ThreadingHTTPServer
+
+    handler_cls = _make_window_bridge_handler()
 
     def _serve():
         try:
             ThreadingHTTPServer.allow_reuse_address = True
-            srv = ThreadingHTTPServer(("127.0.0.1", WIN_BRIDGE_PORT), _Handler)
+            srv = ThreadingHTTPServer(("127.0.0.1", WIN_BRIDGE_PORT), handler_cls)
             srv.serve_forever()
         except Exception:
             pass
@@ -7022,11 +7103,10 @@ def _run_user_hub_popup() -> int:
                 _launch(f"{_lbin('aither-desktop')} apply-brand")
                 subprocess.run(["pkill", "-RTMIN+11", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 slug_l = str(saved.get("slug") or "").strip().lower()
-                brand_l = str(saved.get("brand") or saved.get("name") or "").strip().lower()
-                if slug_l == "garg" or "garg" in brand_l:
-                    garg_html = Path(__file__).resolve().parent.parent / "windows" / "gargbot-shell.html"
-                    if garg_html.is_file():
-                        _launch(f"{_lbin('awnix-open-app')} {shlex.quote(garg_html.as_uri())}")
+                if slug_l and slug_l not in ("aitherium", "aither", "aitheros", "platform", "local"):
+                    tenant_html = Path(__file__).resolve().parent.parent / "windows" / "tenant-shell.html"
+                    if tenant_html.is_file():
+                        _launch(f"{_lbin('awnix-open-app')} {shlex.quote(tenant_html.as_uri())}")
                     elif saved.get("portal_url"):
                         _launch(f"{_lbin('awnix-open-app')} {saved['portal_url']}")
                 elif saved.get("portal_url"):
@@ -8072,7 +8152,7 @@ def _probe_tcp_port(port: int, timeout: float = 0.18) -> bool:
 
 
 def _probe_local_harness(timeout: float = 0.18) -> Tuple[bool, Optional[int]]:
-    """Probe local awsh/awdk harness daemon on both :8362 (primary) and :10002 (awnix0)."""
+    """Probe local awsh/awdk harness daemon on both :8362 (primary) and :10002 (local)."""
     for port in HARNESS_PORTS:
         if _probe_tcp_port(port, timeout=timeout):
             return (True, port)
@@ -8080,7 +8160,7 @@ def _probe_local_harness(timeout: float = 0.18) -> Tuple[bool, Optional[int]]:
 
 
 def _open_harness_cockpit(mode: str = "harness") -> int:
-    """Open the Harness/Sessions cockpit on Linux awnix0 (parity with Windows shell.harness)."""
+    """Open the Harness/Sessions cockpit on Linux (parity with Windows shell.harness)."""
     url = HARNESS_COCKPIT_URL
     if _probe_tcp_port(9446, timeout=0.25):
         _launch(f"{_lbin('awnix-open-app')} {shlex.quote(url)}")

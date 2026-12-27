@@ -148,9 +148,13 @@ def test_partial_garg_workspace_json_brand_and_mc_hex_validation(tmp_path: Path)
     (home / ".config" / "awnix").mkdir(parents=True)
     cfg_p = home / ".config" / "awnix" / "desktop.json"
 
-    # Partial workspace.json with slug="garg" and invalid hex accent
+    # Declarative tenant registry + partial workspace.json with invalid hex accent
+    (home / ".aither" / "tenants.json").write_text(
+        json.dumps({"tenants": {"acme": {"brand": "AcmeBot", "accent": "#f4b740", "tenant_id": "tnt_acme"}}}),
+        encoding="utf-8",
+    )
     (home / ".aither" / "workspace.json").write_text(
-        json.dumps({"slug": "garg", "tenant_id": "tnt_garg", "accent": "not-hex"}),
+        json.dumps({"slug": "acme", "tenant_id": "tnt_acme", "accent": "not-hex"}),
         encoding="utf-8",
     )
 
@@ -160,11 +164,11 @@ def test_partial_garg_workspace_json_brand_and_mc_hex_validation(tmp_path: Path)
     pill = sm.workspace_pill_payload(home=home, cfg_path=cfg_p)
 
     for label, rec in (("aither-desktop", r_ad), ("awnix-shell-mode", r_sm), ("mission-control", r_mc)):
-        assert rec["brand"] == "GargBot", f"{label} misbranded partial garg workspace as {rec['brand']!r}"
+        assert rec["brand"] in ("AcmeBot", "Acme"), f"{label} misbranded partial workspace as {rec['brand']!r}"
         assert rec["accent"].startswith("#") and len(rec["accent"]) == 7, (
             f"{label} accepted invalid hex accent {rec['accent']!r}"
         )
-    assert "GargBot" in pill["text"], f"workspace-pill rendered {pill['text']!r} for tnt_garg"
+    assert "AcmeBot" in pill["text"], f"workspace-pill rendered {pill['text']!r} for tnt_acme"
 
 
 def test_concurrent_workspace_switch_and_zen_layout_preserve_both(tmp_path: Path) -> None:

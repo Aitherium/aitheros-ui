@@ -17,7 +17,8 @@ const DEFAULT_PORT = 47931;
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_SESSION_BODY_BYTES = 1024 * 1024;
 const TRUSTED_ORIGIN =
-  /^(?:https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?|codex-app:\/\/[A-Za-z0-9._~-]*)$/i;
+  /^(?:https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d+))?|codex-app:\/\/[A-Za-z0-9._~-]*)$/i;
+const COPILOT_SESSION_ALLOWED_PORTS = new Set([9446, DEFAULT_PORT]);
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 const ANIMATIONS = new Set([
   "IDLE",
@@ -137,7 +138,23 @@ function normalizeEvent(value) {
 }
 
 function originAllowed(origin) {
-  return origin == null || TRUSTED_ORIGIN.test(origin);
+  if (origin == null) return true;
+  if (typeof origin !== "string" || origin.length === 0) return false;
+  const match = TRUSTED_ORIGIN.exec(origin);
+  if (!match) return false;
+  if (/^codex-app:\/\//i.test(origin)) return true;
+  const portStr = match[1];
+  if (portStr !== undefined) {
+    if (/^0/.test(portStr)) return false;
+    const portNum = Number(portStr);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return false;
+  }
+  try {
+    const parsed = new URL(origin);
+    return parsed.origin === origin;
+  } catch {
+    return false;
+  }
 }
 
 // The desk surfaces the pinned awconnect extension may also use.
@@ -145,6 +162,28 @@ const FIRST_PARTY_SHELL_ORIGIN = /^https:\/\/(?:[a-z0-9-]+\.)?aitherium\.com$/i;
 
 function deskOriginAllowed(origin, env = process.env) {
   return originAllowed(origin) || extensionOriginAllowed(origin, env);
+}
+
+function copilotSessionOriginAllowed(origin, { env = process.env, boundPort = null } = {}) {
+  if (typeof origin !== "string" || origin.length === 0) return false;
+  if (extensionOriginAllowed(origin, env)) return true;
+  if (!originAllowed(origin)) return false;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== "http:") return false;
+    if (parsed.origin !== origin) return false;
+    if (parsed.hostname !== "127.0.0.1" && parsed.hostname !== "localhost") return false;
+    if (!parsed.port || /^0/.test(parsed.port)) return false;
+    const portNum = Number(parsed.port);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return false;
+    if (COPILOT_SESSION_ALLOWED_PORTS.has(portNum)) return true;
+    if (Number.isInteger(boundPort) && boundPort >= 1 && boundPort <= 65535 && portNum === boundPort) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 function shellOriginAllowed(origin, env = process.env) {
@@ -168,9 +207,9 @@ function readBridgeToken({ env = process.env, home = os.homedir() } = {}) {
 }
 
 function bearerOk(request, token) {
-  if (!token) return false;
-  const header = String(request.headers.authorization || "");
-  const match = /^Bearer\s+(\S+)\s*$/i.exec(header);
+  if (typeof token !== "string" || !token.trim()) return false;
+  const header = typeof request?.headers?.authorization === "string" ? request.headers.authorization : "";
+  const match = /^Bearer (\S+)$/i.exec(header);
   if (!match) return false;
   const given = Buffer.from(match[1], "utf8");
   const want = Buffer.from(token, "utf8");
@@ -466,15 +505,17 @@ function matchesAnyGlob(value, patterns) {
 // Fails CLOSED: no configured token means no mutation, not open mutation.
 function denyUnlessBearer(request, response, token) {
   if (bearerOk(request, token)) return false;
-  const status = token ? 401 : 503;
+  const hasToken = typeof token === "string" && token.trim().length > 0;
+  const status = hasToken ? 401 : 503;
   response.writeHead(status, {
     "content-type": "application/json",
+    "cache-control": "no-store",
     ...(status === 401 ? { "www-authenticate": 'Bearer realm="awdesk"' } : {}),
   });
   response.end(
     JSON.stringify({
       ok: false,
-      error: token
+      error: hasToken
         ? "bearer required: Authorization: Bearer <AITHER_HARNESS_TOKEN or ~/.aither/harness_token>"
         : "no bridge token configured (start the adk daemon once, or set AITHER_HARNESS_TOKEN)",
     }),
@@ -1971,14 +2012,21 @@ function createBridgeServer({
       }
     }
 
-    if (request.url && (request.url.startsWith("/copilot/") || request.url === "/api/copilot-session")) {
-      if (origin && !deskOriginAllowed(origin) && !/^http:\/\/127\.0\.0\.1:(9446|47931)$/.test(origin)) {
-        response.writeHead(403);
-        response.end();
-        return;
-      }
-      if (request.url === "/api/copilot-session") {
+    const copilotPath = String(request.url || "").split("?")[0];
+    if (copilotPath && (copilotPath.startsWith("/copilot/") || copilotPath === "/api/copilot-session")) {
+      const hasOrigin = Object.prototype.hasOwnProperty.call(request.headers, "origin");
+      if (copilotPath === "/api/copilot-session") {
+        if (hasOrigin) {
+          const primaryAddr = server.address();
+          const boundPort = primaryAddr && typeof primaryAddr === "object" ? primaryAddr.port : null;
+          if (!copilotSessionOriginAllowed(origin, { env, boundPort })) {
+            response.writeHead(403);
+            response.end();
+            return;
+          }
+        }
         if (request.method !== "GET") { response.writeHead(405, { allow: "GET" }); response.end(); return; }
+        if (denyUnlessBearer(request, response, token)) return;
         Promise.resolve()
           .then(() => (typeof copilotSessionProvider === "function" ? copilotSessionProvider() : { authenticated: false, token: "" }))
           .then((sess) => {
@@ -1989,6 +2037,11 @@ function createBridgeServer({
             response.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
             response.end(JSON.stringify({ authenticated: false, token: "" }));
           });
+        return;
+      }
+      if (hasOrigin && !deskOriginAllowed(origin, env)) {
+        response.writeHead(403);
+        response.end();
         return;
       }
       if (request.method !== "GET" && request.method !== "HEAD") {
@@ -2888,6 +2941,7 @@ module.exports = {
   resolveDeskGatePath,
   matchesAnyGlob,
   remoteAllowedForInterface,
+  copilotSessionOriginAllowed,
   decisionsReadOriginAllowed,
   deskOriginAllowed,
   extensionOriginAllowed,

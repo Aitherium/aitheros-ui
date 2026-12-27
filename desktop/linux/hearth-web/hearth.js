@@ -2651,8 +2651,8 @@
       : "LOCAL-NODE";
     const defaultNodes = [
       { tag: localHost, sub: "HEAD", col: [232, 176, 74], online: true },
-      { tag: "DGX-SPARK", sub: "128G", col: [56, 189, 248], online: true },
-      { tag: "RTX-5090", sub: "174t/s", col: [52, 211, 153], online: true },
+      { tag: "UNIFIED-128G", sub: "128G", col: [56, 189, 248], online: true },
+      { tag: "GPU-NODE", sub: "174t/s", col: [52, 211, 153], online: true },
       { tag: "PRO6000×4", sub: "384G", col: [232, 176, 74], online: true },
       { tag: "H100×2", sub: "552B", col: [167, 139, 250], online: true },
       { tag: "3FS-KV", sub: "7.76×", col: [56, 189, 248], online: true },

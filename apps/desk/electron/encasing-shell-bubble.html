@@ -691,9 +691,9 @@
       }
       const p = activePayload || {};
       const ctxHdr = p.title || p.cardId ? `Context [${p.source || "awdesk"} · ${p.host || "local"}${p.cardId ? " · " + p.cardId : ""}]: ${p.title || ""}\n` : "";
-      const ctx = history.slice(-6).map((m) => `${m.role === "user" ? "David" : "Aither"}: ${m.text}`).join("\n");
+      const ctx = history.slice(-6).map((m) => `${m.role === "user" ? "User" : "Aither"}: ${m.text}`).join("\n");
       const prompt = history.length > 1
-        ? `${ctxHdr}Continue this live desktop conversation directly and concisely (2-3 sentences).\n\n${ctx}\n\nRespond to David's latest message.`
+        ? `${ctxHdr}Continue this live desktop conversation directly and concisely (2-3 sentences).\n\n${ctx}\n\nRespond to the user's latest message.`
         : `${ctxHdr}${text}`;
       const reply = await api.ask?.(prompt, true);
       const ans = String(reply || "I didn't get a response from the local model.").trim();

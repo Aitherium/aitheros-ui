@@ -103,7 +103,12 @@ def test_vision_endpoint_fallback_to_awsh_agent(tmp_path: Path, monkeypatch):
             raise urllib.error.URLError("connection refused")
         return _Resp(200, {"response": "Detected Hyprland terminal error."})
 
-    res = cap.ask_aither_vision(png, prompt="Explain error", token_file=tok_file, opener=fake_open)
+    res = cap.ask_aither_vision(
+        png,
+        prompt="Explain error",
+        token_file=tok_file,
+        opener=fake_open,
+    )
     assert res["ok"] is True
     assert res["backend"] == cap.LOCAL_AGENT_URL
     assert "Detected Hyprland terminal error." in res["answer"]

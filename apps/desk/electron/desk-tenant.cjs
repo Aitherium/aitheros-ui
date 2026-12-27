@@ -300,7 +300,7 @@ function overlayBaseUrl(tenant, fallback = APEX_URL) {
 /** The framed app window's `?shell=`. On the apex it is `apexShell` (Desktop Anywhere).
  *  In a tenant workspace (`base` is the tenant origin) it is "", so no `?shell=` is sent
  *  and the tenant's OWN stamped shell renders. 2026-11-12 (Garg): the window forced
- *  `?shell=aither-desktop` on garg.aitherium.com; that shell builds its launcher from the
+ *  `?shell=aither-desktop` on tenant.aitherium.com; that shell builds its launcher from the
  *  platform manifest and never reads the tenant's `/api/config/embed`, so the GARG window
  *  showed Terminal, Files, Web Browser and Settings instead of CertTrack and chat. */
 function appWindowShell(tenant, base, apexShell) {

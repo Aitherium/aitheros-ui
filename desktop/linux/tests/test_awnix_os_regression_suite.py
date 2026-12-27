@@ -548,8 +548,8 @@ def test_p11_environment_conf_nvidia_wayland_guards():
 def test_p13_mako_fairy_mode_and_headless_awdesk_hygiene(tmp_path: Path):
     ad = _load("aither_desktop_p13_mod", "aither-desktop")
 
-    # 1. Every rendered mako.conf (Obsidian, UprizeOS, GargBot) must preserve [mode=fairy-active]
-    for preset_name in ("aitherium-obsidian", "uprizeos", "gargbot"):
+    # 1. Every rendered mako.conf (Obsidian, UprizeOS, Obsidian Gold) must preserve [mode=fairy-active]
+    for preset_name in ("aitherium-obsidian", "uprizeos", "obsidian-gold"):
         theme = dict(ad.PRESETS[preset_name])
         theme["preset"] = preset_name
         mako_txt = ad.render_mako_conf(theme)

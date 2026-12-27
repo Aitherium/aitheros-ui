@@ -159,7 +159,7 @@ test("Linux loadSavedTheme prefers newest darkglass-live.json and theme-set mirr
       liveThemePath,
       watchDebounceMs: 30,
     });
-    sh.openGargbot();
+    sh.openTenantShell();
 
     const loaded = await handles.get("aither-shell:theme-get")();
     assert.equal(loaded.accent_primary, "#10b981");
@@ -211,7 +211,7 @@ test("Linux fs.watch handles missing parent dir, suppresses source='desk' loops,
 
     // Parent dir ~/.config/awnix/theme does not exist yet — must not throw
     assert.equal(fs.existsSync(path.dirname(liveThemePath)), false);
-    sh.openGargbot(); // wires IPC & watcher + opens a Desk surface window
+    sh.openTenantShell(); // wires IPC & watcher + opens a Desk surface window
     const win = windows[0];
     assert.ok(win);
 

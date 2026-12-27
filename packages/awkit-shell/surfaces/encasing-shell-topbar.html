@@ -229,7 +229,7 @@
     { id: "aither", preset: "aither", name: "Calm Obsidian", bg_base: "#111214", bg_surface: "#16181c", accent_primary: "#6ea8fe", accent_secondary: "#9096a2" },
     { id: "hearth", preset: "hearth", name: "Hearth Ember", bg_base: "#0A0604", bg_surface: "#140C08", accent_primary: "#FF8950", accent_secondary: "#F59E0B" },
     { id: "violet", preset: "violet", name: "Obsidian Violet", bg_base: "#090812", bg_surface: "#110f1f", accent_primary: "#907AE9", accent_secondary: "#38BDF8" },
-    { id: "gargbot", preset: "gargbot", name: "GargBot Gold", bg_base: "#0D1117", bg_surface: "#111827", accent_primary: "#E8B84B", accent_secondary: "#3B82F6" },
+    { id: "gold", preset: "obsidian-gold", name: "Obsidian Gold", bg_base: "#0D1117", bg_surface: "#111827", accent_primary: "#E8B84B", accent_secondary: "#3B82F6" },
     { id: "emerald", preset: "emerald-matrix", name: "Emerald Matrix", bg_base: "#070c0a", bg_surface: "#0d1612", accent_primary: "#22C55E", accent_secondary: "#6ea8fe" },
     { id: "sakura", preset: "sakura-neon", name: "Sakura Neon", bg_base: "#0c0810", bg_surface: "#140e1a", accent_primary: "#F472B6", accent_secondary: "#C084FC" },
   ];
@@ -469,10 +469,10 @@
   }
 
   let lastWorkspaceSlug = "";
-  const GARGBOT_SLATE_GOLD = {
-    id: "gargbot",
-    preset: "gargbot",
-    name: "GargBot Slate + Gold",
+  const TENANT_SLATE_GOLD = {
+    id: "gold",
+    preset: "obsidian-gold",
+    name: "Obsidian Gold",
     bg_base: "#0D1117",
     bg_surface: "#111827",
     accent_primary: "#E8B84B",
@@ -488,12 +488,10 @@
     accent_secondary: "#9096a2",
   };
 
-  function isGargBotWorkspace(ws) {
+  function isCustomTenantWorkspace(ws) {
     if (!ws || typeof ws !== "object") return false;
     const slug = String(ws.activeSlug || ws.slug || "").toLowerCase();
-    const name = String(ws.activeBrand || ws.active || ws.brand || ws.name || "").toLowerCase();
-    const tid = String(ws.tenant_id || ws.activeRecord?.tenant_id || "").toLowerCase();
-    return slug === "garg" || slug === "gargbot" || name.includes("garg") || tid.includes("garg");
+    return Boolean(slug && !["aitherium", "aither", "aitheros", "platform", "local"].includes(slug));
   }
 
   let latestWorkspace = null;
@@ -541,21 +539,24 @@
     if (hubLbl && ws.userLabel) hubLbl.textContent = String(ws.userLabel).slice(0, 12);
 
     const slug = String(ws.activeSlug || ws.slug || displayName || "").toLowerCase();
-    const isGarg = isGargBotWorkspace(ws);
-    const wasGarg = lastWorkspaceSlug === "garg" || lastWorkspaceSlug === "gargbot" || lastWorkspaceSlug.includes("garg");
-    document.body.classList.toggle("garg-mode", isGarg);
-    const switchedToGarg = isGarg && (Boolean(opts.userSwitched) || (lastWorkspaceSlug && lastWorkspaceSlug !== slug));
-    const switchedFromGarg = !isGarg && (Boolean(opts.userSwitched) || wasGarg);
-    if (isGarg) {
-      applyPalette(GARGBOT_SLATE_GOLD);
-      if (switchedToGarg) {
-        try { void api.setTheme?.(GARGBOT_SLATE_GOLD); } catch {}
-        api.run?.("gargbot.show");
+    const isCustom = isCustomTenantWorkspace(ws);
+    const wasCustom = Boolean(lastWorkspaceSlug && !["aitherium", "aither", "aitheros", "platform", "local"].includes(lastWorkspaceSlug));
+    document.body.classList.toggle("tenant-mode", isCustom);
+    const switchedToCustom = isCustom && (Boolean(opts.userSwitched) || (lastWorkspaceSlug && lastWorkspaceSlug !== slug));
+    const switchedFromCustom = !isCustom && (Boolean(opts.userSwitched) || wasCustom);
+    if (isCustom) {
+      const customPalette = ws.accent && /^#[0-9a-fA-F]{6}$/.test(ws.accent)
+        ? { ...TENANT_SLATE_GOLD, accent_primary: ws.accent }
+        : TENANT_SLATE_GOLD;
+      applyPalette(customPalette);
+      if (switchedToCustom) {
+        try { void api.setTheme?.(customPalette); } catch {}
+        api.run?.("tenant.show");
       }
-    } else if (switchedFromGarg) {
+    } else if (switchedFromCustom) {
       applyPalette(AITHERIUM_OBSIDIAN);
       try { void api.setTheme?.(AITHERIUM_OBSIDIAN); } catch {}
-      api.run?.("gargbot.hide");
+      api.run?.("tenant.hide");
     }
     lastWorkspaceSlug = slug;
   }

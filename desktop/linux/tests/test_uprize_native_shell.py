@@ -105,9 +105,12 @@ def test_aither_desktop_set_ui_uprizeos_restores_spatial_ui_without_whiteboard_h
         )
         assert res_ai["ui_shell"] == "aitheros"
         assert res_ai["native_stack_plan"] == []
-        garg_binfo = ad.resolve_brand_info({"schema": 1, "brand": "GargBot", "tenant": "tnt_garg", "theme": "gargbot"}, home=home)
-        assert garg_binfo["brand"] == "GargBot"
-        assert garg_binfo["accent"].lower() == "#f4b740"
+        custom_binfo = ad.resolve_brand_info(
+            {"schema": 1, "brand": "AcmeBot", "tenant": "tnt_acme", "theme": "obsidian-gold", "accent": "#f4b740"},
+            home=home,
+        )
+        assert custom_binfo["brand"] == "AcmeBot"
+        assert custom_binfo["accent"].lower() == "#f4b740"
 
     # uprizeos.desktop keeps canonical entrypoint and clean branding
     desk_txt = (LINUX_DIR / "uprizeos.desktop").read_text(encoding="utf-8")

@@ -528,7 +528,7 @@ function render(s) {
   const wrow = el("div", "wifi-row");
   const hostInp = document.createElement("input");
   hostInp.id = "wifi-host";
-  hostInp.placeholder = "192.168.1.121:41234";
+  hostInp.placeholder = "192.0.2.10:41234";
   hostInp.value = oldHost;
   const codeInp = document.createElement("input");
   codeInp.id = "wifi-code";

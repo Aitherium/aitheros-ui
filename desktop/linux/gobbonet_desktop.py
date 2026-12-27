@@ -5,7 +5,7 @@ client served on loopback (`http://127.0.0.1:4196/chat.html`), pre-wired to the
 local AitherOS LLM/multimodal stack:
 
   - Same-origin `/llm/*` streaming OpenAI-compatible proxy to:
-      1. `aitherzeal-35b-dgx`  (DGX Spark 100.64.0.1:8124 — flagship default)
+      1. `aitherzeal-35b-mesh`  (optional configured compute mesh peer — when configured)
       2. `bonsai-2.5-27b-local` (Onyx Zero 127.0.0.1:10000 — local 27B vision)
       3. `aither-agent-brain`   (Onyx Zero 127.0.0.1:10001/chat — persistent agent + 2,060 MCP tools)
   - Live `/active-model.json`, `/models-list.json`, `/swap-model`, `/swap-status`
@@ -59,10 +59,26 @@ class ModelBackend:
 
 
 def _default_backends() -> List[ModelBackend]:
-    spark_url = (os.environ.get("GOBBONET_SPARK_URL") or "http://100.64.0.1:8124").rstrip("/")
+    mesh_spark_host = ""
+    try:
+        from awnix_mesh_config import get_spark_host
+        mesh_spark_host = get_spark_host()
+    except Exception:
+        mesh_spark_host = os.environ.get("AWNIX_SPARK_HOST", "").strip()
+    spark_url = (
+        os.environ.get("GOBBONET_SPARK_URL")
+        or (f"http://{mesh_spark_host}:8124" if mesh_spark_host else "")
+    ).rstrip("/")
     local_url = (os.environ.get("GOBBONET_LOCAL_LLM_URL") or "http://127.0.0.1:10000").rstrip("/")
     agent_url = (os.environ.get("GOBBONET_AGENT_URL") or "http://127.0.0.1:10001").rstrip("/")
-    uncensored_url = (os.environ.get("GOBBONET_UNCENSORED_URL") or "http://100.64.0.1:8121").rstrip("/")
+    uncensored_url = (
+        os.environ.get("GOBBONET_UNCENSORED_URL")
+        or (f"http://{mesh_spark_host}:8121" if mesh_spark_host else "")
+    ).rstrip("/")
+    inkling_url = (
+        os.environ.get("GOBBONET_INKLING_URL")
+        or (f"http://{mesh_spark_host}:8122" if mesh_spark_host else "")
+    ).rstrip("/")
     local_only = os.environ.get("GOBBONET_LOCAL_ONLY", "0").strip().lower() in ("1", "true", "yes")
     backends = [
         ModelBackend(
@@ -92,46 +108,51 @@ def _default_backends() -> List[ModelBackend]:
         ),
     ]
     if not local_only:
-        backends.extend(
-            [
+        if spark_url:
+            backends.append(
                 ModelBackend(
                     id="aitherzeal-35b-dgx",
                     file="aitherzeal-35b-dgx.aither",
-                    name="AitherZeal 35B-A3B (DGX Spark Mesh)",
+                    name="AitherZeal 35B-A3B (Compute Mesh)",
                     family="qwen",
                     url=spark_url,
                     model_param="aitherzeal-35b-dgx",
                     max_ctx=131072,
                     default_ctx=32768,
                     thinking_format="deepseek",
-                    hint="Optional mesh tier: AitherZeal 35B MoTE on DGX Spark over AitherMesh.",
-                ),
+                    hint="Optional mesh tier: AitherZeal 35B MoTE over AitherMesh.",
+                )
+            )
+        if inkling_url:
+            backends.append(
                 ModelBackend(
                     id="inkling-2-mini-uncensored",
                     file="inkling-2-mini-uncensored.aither",
-                    name="Inkling 2 Mini Uncensored · 26B Looped MoE (DGX Spark Mesh)",
+                    name="Inkling 2 Mini Uncensored · 26B Looped MoE (Compute Mesh)",
                     family="inkling",
-                    url=(os.environ.get("GOBBONET_INKLING_URL") or "http://100.64.0.1:8122").rstrip("/"),
+                    url=inkling_url,
                     model_param="inkling-2-mini",
                     max_ctx=16384,
                     default_ctx=8192,
                     thinking_format="deepseek",
-                    hint="Optional mesh tier: Inkling 2 Mini (26B Looped MoE) on DGX Spark (:8122).",
-                ),
+                    hint="Optional mesh tier: Inkling 2 Mini (26B Looped MoE) over AitherMesh (:8122).",
+                )
+            )
+        if uncensored_url:
+            backends.append(
                 ModelBackend(
                     id="qwen3-14b-abliterated",
                     file="qwen3-14b-abliterated.aither",
-                    name="Qwen3 14B Abliterated · Private Roleplay (DGX Spark Mesh)",
+                    name="Qwen3 14B Abliterated · Private Roleplay (Compute Mesh)",
                     family="qwen",
                     url=uncensored_url,
                     model_param="qwen3-14b-abliterated",
                     max_ctx=16384,
                     default_ctx=8192,
                     thinking_format="deepseek",
-                    hint="Optional mesh tier: Qwen3-14B Q4_K_M on DGX Spark (:8121).",
-                ),
-            ]
-        )
+                    hint="Optional mesh tier: Qwen3-14B Q4_K_M over AitherMesh (:8121).",
+                )
+            )
     return backends
 
 
@@ -149,12 +170,13 @@ def _read_daemon_token() -> str:
 
 
 def _detect_static_root(explicit: Optional[str] = None) -> Path:
+    env_root = (os.environ.get("AITHEROS_ROOT") or os.environ.get("AITHER_REPO_ROOT") or "").strip()
     candidates = [
         Path(explicit) if explicit else None,
         Path(os.environ.get("GOBBONET_STATIC_DIR", "")) if os.environ.get("GOBBONET_STATIC_DIR") else None,
         Path.home() / ".local" / "share" / "awnix-gobbonet" / "web",
         Path("/opt/gobbonet"),
-        Path("/var/mnt/c/AitherOS-Fresh/.PRODUCTS/.GOBBONET/upstream"),
+        Path(env_root) / ".PRODUCTS" / ".GOBBONET" / "upstream" if env_root else None,
     ]
     for cand in candidates:
         if cand and (cand / "chat.html").is_file():

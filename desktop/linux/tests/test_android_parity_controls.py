@@ -61,7 +61,7 @@ def test_mesh_target_worker_lending_and_hearth_consent_persistence():
         home = Path(td)
 
         # 1. All 6 Android mesh targets + 4 postures persist atomically
-        for target in ("auto", "dgx-spark", "pc", "awnix0", "optiplex", "phone"):
+        for target in ("auto", "server", "pc", "laptop", "workstation", "phone"):
             res = mod.write_mesh_target(target=target, posture="heavy-moe", home=home)
             assert res["ok"] is True
             assert res["target"] == target
@@ -69,9 +69,9 @@ def test_mesh_target_worker_lending_and_hearth_consent_persistence():
         disk_mesh = json.loads((home / ".aither" / "mesh-target.json").read_text(encoding="utf-8"))
         assert disk_mesh["target"] == "phone"
         assert disk_mesh["posture"] == "heavy-moe"
-        assert mod.normalize_mesh_target("spark") == "dgx-spark"
+        assert mod.normalize_mesh_target("spark") == "server"
         assert mod.normalize_mesh_target("5090") == "pc"
-        assert mod.normalize_mesh_target("5070") == "awnix0"
+        assert mod.normalize_mesh_target("5070") == "laptop"
 
         # 2. Worker & KVHolder lending clamps parallel 1..4
         wl = mod.write_worker_lending(
@@ -101,7 +101,6 @@ def test_mesh_target_worker_lending_and_hearth_consent_persistence():
             ("aither", "#00E5FF"),
             ("hearth", "#FF8950"),
             ("violet", "#907AE9"),
-            ("gargbot", "#F4B740"),
         ):
             pal_res = mod.apply_wear_palette(pal_id, home=home)
             assert pal_res["ok"] is True

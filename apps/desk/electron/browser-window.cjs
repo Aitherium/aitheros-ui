@@ -4475,7 +4475,7 @@ function warmTenantEntitlement() {
 
 /**
  * Where Online app `id` opens in `mode` right now: the tenant host, or the platform for an app the
- * owner's workspace switch does not grant (garg.aitherium.com/solo/?app=aeon, owner 2026-11-17).
+ * owner's workspace switch does not grant (tenant.aitherium.com/solo/?app=aeon, owner 2026-11-17).
  * Never waits: an answer not read yet means the tenant, as before.
  */
 function placeOnlineApp(id, mode) {

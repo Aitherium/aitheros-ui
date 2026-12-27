@@ -261,3 +261,32 @@ def test_linux_surfaces_route_aitherium_apps_through_awnix_open_app_and_skip_loc
     fc_src = (LINUX_DIR / "awnix-fleet-checkin").read_text(encoding="utf-8")
     assert '"awnix-open-app"' in fc_src
     assert '"awnix_sso.py"' in fc_src
+
+
+def test_resolve_auth_profile_and_user_label_priority_order():
+    store = {
+        "version": 1,
+        "active_profile": "preferred",
+        "profiles": {
+            "api.aitherium.com": {"access_token": "tok_url", "user": {"display_name": "UrlUser"}},
+            "local": {"access_token": "tok_local", "user": {"display_name": "LocalUser"}},
+            "cloud": {"access_token": "tok_cloud", "user": {"display_name": "CloudUser"}},
+            "portal": {"access_token": "tok_portal", "user": {"display_name": "PortalUser"}},
+            "preferred": {"access_token": "tok_pref", "user": {"display_name": "PrefUser"}},
+        },
+    }
+    assert awnix_sso.resolve_auth_profile(store)["name"] == "preferred"
+    assert awnix_sso.resolve_auth_user_label(store) == "PrefUser"
+
+    del store["profiles"]["preferred"]
+    assert awnix_sso.resolve_auth_profile(store)["name"] == "portal"
+    assert awnix_sso.resolve_auth_user_label(store) == "PortalUser"
+
+    del store["profiles"]["portal"]
+    assert awnix_sso.resolve_auth_profile(store)["name"] == "cloud"
+    assert awnix_sso.resolve_auth_user_label(store) == "CloudUser"
+
+    del store["profiles"]["cloud"]
+    assert awnix_sso.resolve_auth_profile(store)["name"] == "local"
+    assert awnix_sso.resolve_auth_profile(store, allow_local=False)["name"] == "api.aitherium.com"
+    assert awnix_sso.resolve_auth_user_label(store) == "UrlUser"

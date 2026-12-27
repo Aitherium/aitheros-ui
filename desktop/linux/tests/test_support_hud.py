@@ -140,7 +140,7 @@ def test_gargbot_vs_darkglass_theme_tokens_and_css(tmp_path: Path):
     assert dg_theme["brand_name"] == "AitherOS"
     assert dg_theme["accent"] == "#00E5FF"
     assert dg_theme["glyph"] == "◈"
-    assert dg_theme["is_garg"] is False
+    assert dg_theme["is_custom_tenant"] is False
 
     # Custom DarkGlass live theme accent
     theme_dir = dg_home / ".config" / "awnix" / "theme"
@@ -150,32 +150,35 @@ def test_gargbot_vs_darkglass_theme_tokens_and_css(tmp_path: Path):
     assert dg_custom["accent"] == "#38BDF8"
     assert dg_custom["bg_deep"] == "#05070A"
 
-    # 2. GargBot via local desktop/workspace config
-    garg_home = tmp_path / "garg-home"
-    (garg_home / ".aither").mkdir(parents=True)
-    (garg_home / ".aither" / "workspace.json").write_text(json.dumps({"tenant_id": "tnt_garg", "brand": "GargBot"}), encoding="utf-8")
-    garg_theme = mod.resolve_theme_tokens(home=garg_home)
-    assert garg_theme["theme_id"] == "gargbot"
-    assert garg_theme["tenant"] == "tnt_garg"
-    assert garg_theme["brand_name"] == "GargBot"
-    assert garg_theme["accent"] == "#F4B740"
-    assert garg_theme["glyph"] == "◈"
-    assert garg_theme["is_garg"] is True
+    # 2. Custom tenant via local desktop/workspace config
+    tenant_home = tmp_path / "acme-home"
+    (tenant_home / ".aither").mkdir(parents=True)
+    (tenant_home / ".aither" / "workspace.json").write_text(
+        json.dumps({"tenant_id": "tnt_acme", "slug": "acme", "brand": "AcmeBot", "accent": "#F4B740"}),
+        encoding="utf-8",
+    )
+    tenant_theme = mod.resolve_theme_tokens(home=tenant_home)
+    assert tenant_theme["theme_id"] == "acme"
+    assert tenant_theme["tenant"] == "tnt_acme"
+    assert tenant_theme["brand_name"] == "AcmeBot"
+    assert tenant_theme["accent"] == "#F4B740"
+    assert tenant_theme["glyph"] == "◈"
+    assert tenant_theme["is_custom_tenant"] is True
 
-    # 3. GargBot session tenant overrides AitherOS host theme for the HUD pill
-    sess_garg = mod.resolve_theme_tokens(home=dg_home, session_tenant="tnt_garg")
-    assert sess_garg["accent"] == "#F4B740"
-    assert sess_garg["brand_name"] == "GargBot"
-    assert sess_garg["is_garg"] is True
+    # 3. Custom session tenant overrides AitherOS host theme for the HUD pill
+    sess_custom = mod.resolve_theme_tokens(home=dg_home, session_tenant="tnt_acme")
+    assert sess_custom["accent"] == "#F4B740"
+    assert sess_custom["brand_name"] == "Acme"
+    assert sess_custom["is_custom_tenant"] is True
 
     # 4. Pill text & CSS border styling for VIEW-ONLY vs CONTROL
     view_state = mod.parse_support_state(
-        {"active": True, "tenant": "tnt_garg", "role": "view", "input_allowed": False, "expires_at": 1_700_000_862},
+        {"active": True, "tenant": "tnt_acme", "role": "view", "input_allowed": False, "expires_at": 1_700_000_862},
         now=1_700_000_000.0,
     )
-    assert mod.format_pill_text(view_state, sess_garg) == "◈ GargBot Live Support · 14:22 left · VIEW-ONLY"
+    assert mod.format_pill_text(view_state, sess_custom) == "◈ Acme Live Support · 14:22 left · VIEW-ONLY"
 
-    css_text = mod.build_hud_css(sess_garg).decode("utf-8")
+    css_text = mod.build_hud_css(sess_custom).decode("utf-8")
     assert "#F4B740" in css_text
     assert ".sh-pill.control-active" in css_text
     assert "#F97316" in css_text
@@ -217,7 +220,7 @@ def test_headless_cli_flags_status_once_and_test_render(tmp_path: Path):
         assert payload["visible"] is True
         assert payload["active"] is True
         assert payload["theme"]["accent"] == "#F4B740"
-        assert payload["theme"]["brand_name"] == "GargBot"
+        assert payload["theme"]["brand_name"] == "Garg"
         assert "control-active" in payload["css_classes"]
         assert payload["border_color"] == "#F97316"
         assert payload["layer_shell"]["keyboard_mode"] == "NONE"
@@ -291,7 +294,7 @@ def test_palette_quick_controls_wire_live_support_and_discoverability():
     by_id = {item["id"]: item for item in pal_mod.QUICK_CONTROLS}
 
     assert "ctrl-live-support" in by_id
-    assert by_id["ctrl-live-support"]["title"] == "GargBot / AitherOS — Request 15-Min Live Support Assist"
+    assert by_id["ctrl-live-support"]["title"] == "AitherOS — Request 15-Min Live Support Assist"
     assert by_id["ctrl-live-support"]["cmd"] == "~/.local/bin/awnix-remote assist-request --ttl 15m"
 
     assert "ctrl-end-support" in by_id

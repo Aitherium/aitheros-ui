@@ -247,6 +247,7 @@ def test_mission_control_post_and_options_csrf_guard():
                     "Host": f"127.0.0.1:{port}",
                     "Origin": f"http://127.0.0.1:{port}",
                     "Sec-Fetch-Site": "same-origin",
+                    "Authorization": f"Bearer {mc.SESSION_TOKEN}",
                     "Content-Type": "application/json",
                 },
             )
@@ -257,7 +258,16 @@ def test_mission_control_post_and_options_csrf_guard():
 
             # Origin-less local POST passes
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-            conn.request("POST", "/api/win/minimize", body=b"{}", headers={"Host": f"127.0.0.1:{port}", "Content-Type": "application/json"})
+            conn.request(
+                "POST",
+                "/api/win/minimize",
+                body=b"{}",
+                headers={
+                    "Host": f"127.0.0.1:{port}",
+                    "Authorization": f"Bearer {mc.SESSION_TOKEN}",
+                    "Content-Type": "application/json",
+                },
+            )
             resp = conn.getresponse()
             resp.read()
             assert resp.status == 200

@@ -33,16 +33,32 @@ const { readKvSwarm, summarizeKvSwarm } = require("./kv-swarm.cjs");
 const { fleetDistro } = require("./fleet-distro.cjs");
 const { readBridgeToken } = require("./bridge-server.cjs");
 
-const DEFAULT_SCRIPT = "C:\\AitherOS-Fresh\\.DEPLOYMENT\\scripts\\llm-quiesce-distro.py";
-// ARC command and control -- the same script awsh and the terminal run, so a
-// verb means one thing everywhere (owner, 2026-09-19: "i need controls in awdesk
-// and awsh"). It runs in-distro here; from a Windows shell it hops itself.
-const DEFAULT_ARC_SCRIPT = "C:\\AitherOS-Fresh\\.DEPLOYMENT\\scripts\\arc-control.py";
-// The per-service half (owner, 2026-09-21: "a real way to see and manage running services
-// ... like an iDRAC"). The fleet script speaks only whole-fleet verbs; this one speaks
-// list/show/restart/stop/start/boot for ONE service, and refuses to touch a container no
-// quadlet owns rather than bouncing it into a state nothing supervises.
-const DEFAULT_SERVICES_SCRIPT = "C:\\AitherOS-Fresh\\.DEPLOYMENT\\scripts\\fleet-inventory-distro.py";
+function resolveDeployScript(envKey, filename) {
+  const explicit = (process.env[envKey] || "").trim();
+  if (explicit) return explicit;
+  const root = (process.env.AITHEROS_ROOT || process.env.AITHER_REPO_ROOT || "").trim();
+  if (root) {
+    const sep = root.includes("\\") ? "\\" : "/";
+    return `${root.replace(/[\\/]+$/, "")}${sep}.DEPLOYMENT${sep}scripts${sep}${filename}`;
+  }
+  return filename;
+}
+
+function resolveToolScript(envKey, filename) {
+  const explicit = (process.env[envKey] || "").trim();
+  if (explicit) return explicit;
+  const toolsDir = (process.env.AITHER_TOOLS_DIR || "").trim();
+  if (toolsDir) {
+    const sep = toolsDir.includes("\\") ? "\\" : "/";
+    return `${toolsDir.replace(/[\\/]+$/, "")}${sep}${filename}`;
+  }
+  const root = (process.env.AITHEROS_ROOT || process.env.AITHER_REPO_ROOT || "").trim();
+  if (root) {
+    const sep = root.includes("\\") ? "\\" : "/";
+    return `${root.replace(/[\\/]+$/, "")}${sep}AitherOS${sep}dev${sep}tools${sep}${filename}`;
+  }
+  return filename;
+}
 // The distro is RESOLVED, never a literal: env AITHER_FLEET_DISTRO (or the legacy
 // AWDESK_FLEET_DISTRO) > nodes.yaml debian-fleet.fleet_distro > "awnix".
 // Until 2026-09-27 this was the literal "Debian", which the awnix migration retired.
@@ -142,24 +158,13 @@ const ARC_ACTIONS = new Set(["arc-status", "arc-start", "arc-now", "arc-stop"]);
 const SERVICE_ACTIONS = new Set(["services", "services-sick", "services-boot"]);
 /** Host-side verbs: they run awmodels on Windows, never inside the distro. */
 const MODEL_ACTIONS = new Set(["models-status", "models-full-mesh", "models-pool-fast", "models-pool-lean"]);
-// Doubled backslashes: with single ones "\A" is just "A" and "\t" is a TAB, so the
-// old literal resolved to "C:AitherOS-FreshAitherOSdev<TAB>oolsawmodels.py".
-const DEFAULT_MODELS_SCRIPT = "C:\\AitherOS-Fresh\\AitherOS\\dev\\tools\\awmodels.py";
 /** Host-side verbs on the fleet host itself (fleet_host.py). */
 const HOST_ACTIONS = new Set(["host-status", "host-start", "host-stop", "host-restart", "host-reattach",
   "host-migrate-dryrun"]);
-const DEFAULT_FLEET_HOST_SCRIPT = "C:\\AitherOS-Fresh\\AitherOS\\dev\\tools\\fleet_host.py";
-const DEFAULT_FLEET_VERBS_SCRIPT = "C:\\AitherOS-Fresh\\AitherOS\\dev\\tools\\fleet_verbs.py";
 /** Every action that runs fleet_verbs.py (the verbs and their aliases). */
 const VERB_ACTION_NAMES = new Set([...Object.keys(VERB_ACTIONS), ...Object.keys(ALIAS_ONLY_ACTIONS),
   ...Object.keys(ALIASES)]);
-// ComfyUI runs WINDOWS-NATIVE (D:\ComfyUI on the host driver, 2026-09-27): the distro
-// script cannot see it. `stop` writes ~/.aither/gaming.lock first (the AitherOS-ComfyUI
-// supervisor task honours it); `start` clears it and adopts a running instance.
-// The owner's verbs (gpu/fleet sleep|wake|critical, and gaming/down/resume/up, their
-// aliases) now run the ComfyUI step INSIDE fleet_verbs.py, so every surface gets it; this
-// table is what the desk still runs itself, for an action that does NOT go through the core.
-const DEFAULT_COMFYUI_SCRIPT = "C:\\AitherOS-Fresh\\AitherOS\\dev\\tools\\comfyui_host.py";
+// ComfyUI host helper (optional, configured via AWDESK_COMFYUI_SCRIPT / AITHER_TOOLS_DIR / AITHEROS_ROOT).
 /** fleet action -> the Windows-side ComfyUI verb it implies. */
 const HOST_STEPS = Object.freeze({ gaming: "stop", down: "stop", resume: "start", up: "start" });
 const HOST_STEP_TIMEOUT_MS = Object.freeze({ stop: 120_000, start: 240_000 });
@@ -239,7 +244,7 @@ function toDistroPath(windowsPath) {
 }
 
 function scriptPath() {
-  return process.env.AWDESK_FLEET_SCRIPT || DEFAULT_SCRIPT;
+  return resolveDeployScript("AWDESK_FLEET_SCRIPT", "llm-quiesce-distro.py");
 }
 
 function distroName() {
@@ -273,11 +278,11 @@ function brainUrlFromEnv({ env = process.env, platform = process.platform } = {}
 }
 
 function arcScriptPath() {
-  return process.env.AWDESK_ARC_SCRIPT || DEFAULT_ARC_SCRIPT;
+  return resolveDeployScript("AWDESK_ARC_SCRIPT", "arc-control.py");
 }
 
 function servicesScriptPath() {
-  return process.env.AWDESK_SERVICES_SCRIPT || DEFAULT_SERVICES_SCRIPT;
+  return resolveDeployScript("AWDESK_SERVICES_SCRIPT", "fleet-inventory-distro.py");
 }
 
 /** True when this desk runs INSIDE the fleet host (awnix, under WSLg) rather than on
@@ -292,8 +297,8 @@ function buildCommand(action, { script = scriptPath(), arcScript = arcScriptPath
   if (!argv) throw new Error(`unknown fleet action "${action}" (one of ${ACTION_NAMES.join(", ")})`);
   if (VERB_ACTION_NAMES.has(action)) {
     // In-host (AWDESK_FLEET_LOCAL=1, the desk inside awnix): the same core, reached at its
-    // /mnt/c path; fleet_verbs.py picks the `local` transport itself off Windows.
-    const verbs = process.env.AWDESK_FLEET_VERBS_SCRIPT || DEFAULT_FLEET_VERBS_SCRIPT;
+    // /mnt path; fleet_verbs.py picks the `local` transport itself off Windows.
+    const verbs = resolveToolScript("AWDESK_FLEET_VERBS_SCRIPT", "fleet_verbs.py");
     return {
       file: process.env.AWDESK_PYTHON || (local ? "python3" : "python"),
       args: [local ? toDistroPath(verbs) : verbs, ...argv],
@@ -302,11 +307,11 @@ function buildCommand(action, { script = scriptPath(), arcScript = arcScriptPath
   if (HOST_ACTIONS.has(action)) {
     return {
       file: process.env.AWDESK_PYTHON || "python",
-      args: [process.env.AWDESK_FLEET_HOST_SCRIPT || DEFAULT_FLEET_HOST_SCRIPT, ...argv],
+      args: [resolveToolScript("AWDESK_FLEET_HOST_SCRIPT", "fleet_host.py"), ...argv],
     };
   }
   if (MODEL_ACTIONS.has(action)) {
-    const models = process.env.AWDESK_MODELS_SCRIPT || DEFAULT_MODELS_SCRIPT;
+    const models = resolveToolScript("AWDESK_MODELS_SCRIPT", "awmodels.py");
     return {
       file: process.env.AWDESK_PYTHON || (local ? "python3" : "python"),
       args: [local ? toDistroPath(models) : models, ...argv],
@@ -370,7 +375,7 @@ function hostStepCommand(action) {
   return {
     verb,
     file: process.env.AWDESK_PYTHON || "python",
-    args: [process.env.AWDESK_COMFYUI_SCRIPT || DEFAULT_COMFYUI_SCRIPT, verb, "--json"],
+    args: [resolveToolScript("AWDESK_COMFYUI_SCRIPT", "comfyui_host.py"), verb, "--json"],
   };
 }
 
@@ -723,7 +728,7 @@ class FleetControl extends EventEmitter {
               line: `status: cannot judge (${verdict.error || "no verdict"}) — retrying in ${Math.round(this.retryDelayMs / 1000)} s`,
               phase: "run",
             });
-            setTimeout(() => attempt(retriesLeft - 1), this.retryDelayMs).unref?.();
+            setTimeout(() => attempt(retriesLeft - 1), this.retryDelayMs);
             return;
           }
           if (action !== "status") {

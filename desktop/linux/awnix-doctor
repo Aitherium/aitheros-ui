@@ -327,7 +327,17 @@ def check_aithermesh(
     mesh_cfg = _load_configured_mesh(home=home)
     spark_host = str(mesh_cfg.get("spark_host") or "").strip()
     gpu_host = str(mesh_cfg.get("gpu_host") or "").strip()
-    if not spark_host and not gpu_host:
+    extra_peers: List[Tuple[str, str, int]] = []
+    for env_k, label in (("AWNIX_SPARK_PROBE_URL", "Compute"), ("AWNIX_5090_PROBE_URL", "GPU")):
+        raw_u = (os.environ.get(env_k) or "").strip()
+        if raw_u:
+            pu = urllib.parse.urlparse(raw_u if "://" in raw_u else f"http://{raw_u}")
+            if pu.hostname and pu.port:
+                extra_peers.append((label, pu.hostname, pu.port))
+    for peer in mesh_cfg.get("peers") or []:
+        if isinstance(peer, dict) and peer.get("host") and peer.get("port"):
+            extra_peers.append((str(peer.get("name") or peer["host"]), str(peer["host"]), int(peer["port"])))
+    if not spark_host and not gpu_host and not extra_peers:
         status = "pass" if ts_ok else "warn"
         return {
             "id": "aithermesh",
@@ -345,16 +355,21 @@ def check_aithermesh(
         spark8124_ok, spark8124_msg = (True, "skipped") if spark8131_ok else tcp_fn(spark_host, 8124, 1.0)
         spark_ok = spark8131_ok or spark8124_ok
         any_peer_ok = any_peer_ok or spark_ok
-        spark_label = "Spark:8131=OK" if spark8131_ok else ("Spark:8124=OK" if spark8124_ok else "Spark:8131/8124=OFF")
+        spark_label = "Compute:8131=OK" if spark8131_ok else ("Compute:8124=OK" if spark8124_ok else "Compute:8131/8124=OFF")
         parts.append(spark_label)
         details.append(spark8131_msg if spark8131_ok else spark8124_msg)
     if gpu_host:
-        gpu5090_ok, gpu5090_msg = tcp_fn(gpu_host, 8126, 1.0)
+        gpu_ok, gpu_msg = tcp_fn(gpu_host, 8126, 1.0)
         bonsai_ok, bonsai_msg = tcp_fn(gpu_host, 8098, 1.0)
-        any_peer_ok = any_peer_ok or gpu5090_ok
-        parts.append(f"5090:8126={'OK' if gpu5090_ok else 'OFF'}")
+        any_peer_ok = any_peer_ok or gpu_ok
+        parts.append(f"GPU:8126={'OK' if gpu_ok else 'OFF'}")
         parts.append(f":8098={'OK' if bonsai_ok else 'OFF'}")
-        details.extend([gpu5090_msg, bonsai_msg])
+        details.extend([gpu_msg, bonsai_msg])
+    for label, host, port in extra_peers:
+        p_ok, p_msg = tcp_fn(host, port, 1.0)
+        any_peer_ok = any_peer_ok or p_ok
+        parts.append(f"{label}:{port}={'OK' if p_ok else 'OFF'}")
+        details.append(f"{label}({host}:{port}): {p_msg}")
     if ts_ok and any_peer_ok:
         status = "pass"
     elif ts_ok:
@@ -363,7 +378,7 @@ def check_aithermesh(
         status = "fail"
     return {
         "id": "aithermesh",
-        "title": "AitherMesh & GPU Fleet",
+        "title": "AitherMesh & Fleet",
         "status": status,
         "summary": "; ".join(parts),
         "detail": " | ".join(details),
@@ -428,7 +443,16 @@ def check_critical_units(run_fn: Callable[..., Tuple[int, str]] = _run_cmd) -> D
     }
 
 
-LEGACY_USER_HOME = "/" + "home/" + "wzns/"
+_HARDCODED_HOME_RE = re.compile(r"/(?:var/)?home/([A-Za-z0-9_.-]+)/")
+
+
+def _has_foreign_home_path(text: str, home: Optional[Path] = None) -> bool:
+    """Return True when text contains a hardcoded /home/<other_user>/ path."""
+    cur_name = (home or Path.home()).name
+    for m in _HARDCODED_HOME_RE.finditer(text or ""):
+        if m.group(1) != cur_name:
+            return True
+    return False
 
 
 def _inspect_microsec_elf(bin_path: Path) -> Tuple[bool, bool, int]:
@@ -670,7 +694,7 @@ def check_hygiene(home: Optional[Path] = None) -> Dict[str, Any]:
                     raw = p.read_bytes()
                     if b"\x00" not in raw[:512]:
                         txt = raw.decode("utf-8", errors="ignore")
-                        if LEGACY_USER_HOME in txt:
+                        if _has_foreign_home_path(txt, home=h):
                             hardcoded.append(f".local/bin/{p.name}")
                 except OSError:
                     pass
@@ -681,7 +705,7 @@ def check_hygiene(home: Optional[Path] = None) -> Dict[str, Any]:
                     continue
                 if p.suffix in (".desktop", ".service") and (p.name.startswith(("awnix-", "aither", "dark-", "fusion-", "gobbonet", "iris-", "rolodex", "saga-"))):
                     try:
-                        if LEGACY_USER_HOME in p.read_text(encoding="utf-8", errors="ignore"):
+                        if _has_foreign_home_path(p.read_text(encoding="utf-8", errors="ignore"), home=h):
                             hardcoded.append(f"{sub.name}/{p.name}")
                     except OSError:
                         pass
@@ -1041,12 +1065,12 @@ def _validate_extension_manifest_doc(
     if isinstance(entry, str):
         if not entry.strip():
             errs.append("missing non-empty 'entry'")
-        elif LEGACY_USER_HOME in entry:
+        elif _HARDCODED_HOME_RE.search(entry):
             errs.append("entry contains hardcoded legacy home path")
     elif isinstance(entry, list):
         if not entry or not all(isinstance(x, str) and x.strip() for x in entry):
             errs.append("'entry' list must contain non-empty strings")
-        elif any(LEGACY_USER_HOME in x for x in entry):
+        elif any(_HARDCODED_HOME_RE.search(x) for x in entry):
             errs.append("entry contains hardcoded legacy home path")
     else:
         errs.append("missing 'entry' (expected command/path/URL string or argv list)")
@@ -1103,10 +1127,10 @@ def _validate_extension_manifest_doc(
         if isinstance(smoke_cmd, list):
             if smoke_cmd and not all(isinstance(x, str) and x.strip() for x in smoke_cmd):
                 errs.append("'smoke_cmd' list must contain non-empty strings")
-            elif any(LEGACY_USER_HOME in x for x in smoke_cmd):
+            elif any(_HARDCODED_HOME_RE.search(x) for x in smoke_cmd):
                 errs.append("smoke_cmd contains hardcoded legacy home path")
         elif isinstance(smoke_cmd, str):
-            if smoke_cmd and LEGACY_USER_HOME in smoke_cmd:
+            if smoke_cmd and _HARDCODED_HOME_RE.search(smoke_cmd):
                 errs.append("smoke_cmd contains hardcoded legacy home path")
         else:
             errs.append("'smoke_cmd' must be a list of strings or a string")
@@ -1943,7 +1967,7 @@ def capture_desktop_visual_audit(
     mesh_cfg = _load_configured_mesh(home=h)
     router_base = (mesh_cfg.get("router_url") or (f"https://{mesh_cfg['gpu_host']}:8150" if mesh_cfg.get("gpu_host") else "")).rstrip("/")
     candidates: List[Tuple[str, str, Dict[str, str]]] = [
-        (f"{v1_url}/chat/completions", os.environ.get("AITHER_LOCAL_VISION_MODEL", "aitherzeal-35b-5070"),
+        (f"{v1_url}/chat/completions", os.environ.get("AITHER_LOCAL_VISION_MODEL", "aitherzeal-35b-local"),
          {"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "AitherOS/awnix-doctor"}),
     ]
     if router_base:
@@ -2287,7 +2311,7 @@ def _run_gui() -> int:
 
 def self_test() -> int:
     c_mesh = check_aithermesh(
-        run_fn=lambda argv, timeout=1.5: (0, json.dumps({"BackendState": "Running", "Self": {"TailscaleIPs": ["100.64.0.3"]}})),
+        run_fn=lambda argv, timeout=1.5: (0, json.dumps({"BackendState": "Running", "Self": {"TailscaleIPs": ["100.64.254.3"]}})),
         tcp_fn=lambda host, port, timeout=1.0: (True, f"{host}:{port} ok"),
     )
     assert c_mesh["status"] == "pass"
@@ -2309,7 +2333,7 @@ def self_test() -> int:
         lb = home / ".local/bin"
         lb.mkdir(parents=True)
         (lb / "awnix-foo.bak-1").write_text("bak", encoding="utf-8")
-        (lb / "awnix-bar").write_text("#!/bin/sh\necho " + LEGACY_USER_HOME + "bad\n", encoding="utf-8")
+        (lb / "awnix-bar").write_text("#!/bin/sh\necho /home/otheruser/bad\n", encoding="utf-8")
         (lb / "awnix-bar").chmod(0o644)
         hy = check_hygiene(home=home)
         assert hy["status"] == "warn" and "stale .bak" in hy["summary"] and "hardcoded legacy home paths" in hy["summary"]

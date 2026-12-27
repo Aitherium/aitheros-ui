@@ -52,7 +52,7 @@ app.whenReady().then(async () => {
   expect("iframe note", snap.frames === 1 && /iframes/.test(snap.note), snap);
 
   const name = by("Name").ref;
-  const typed = await run("type", { target: { ref: name }, text: "David" });
+  const typed = await run("type", { target: { ref: name }, text: "Alice" });
   expect("type by ref, read back, returns label", typed.ok && typed.label === "Name", typed);
   const sel = await run("select", { target: { ref: by("Support topic").ref }, option: "Other" });
   expect("select by visible text", sel.ok && sel.selected === "Other", sel);
@@ -80,7 +80,7 @@ app.whenReady().then(async () => {
   expect("context lists the form's fields by label", fields.some((f) => f.label === "Password") && fields.some((f) => f.label === "Name"), ctx.forms);
   // The page URL is a data: URL holding the whole HTML, so judge what the script READ, not the URL.
   const read = JSON.stringify({ ...ctx, url: "", pathname: "" });
-  expect("context push carries no typed value or password", !read.includes("David") && !read.includes("hunter2") && !read.includes("nope"), read);
+  expect("context push carries no typed value or password", !read.includes("Alice") && !read.includes("hunter2") && !read.includes("nope"), read);
 
   // A navigation clears the refs: a stale ref must say so, never hit another element.
   await win.loadURL("data:text/html,<input aria-label=Other>");

@@ -296,10 +296,17 @@ class BridgeConfig:
         self.media_dir = self.data_dir / "media"
         self.db_path = self.data_dir / "bridge.db"
 
-        # Local multimedia backends (ordered: preferred local + mesh RTX 5090 fleet)
+        # Local multimedia backends (ordered: preferred local + optional configured mesh GPU host)
         # Standalone aitheros-mediaforge (:8200) is retired and embedded in aitheros-iris (:8786).
+        _mesh_gpu = ""
+        try:
+            from awnix_mesh_config import get_gpu_host
+            _mesh_gpu = get_gpu_host()
+        except Exception:
+            _mesh_gpu = os.environ.get("AWNIX_5090_HOST", "").strip()
         self.iris_url = (
-            os.environ.get("AITHER_IRIS_URL") or "https://100.64.0.2:8786"
+            os.environ.get("AITHER_IRIS_URL")
+            or (f"https://{_mesh_gpu}:8786" if _mesh_gpu else "http://127.0.0.1:8786")
         ).rstrip("/")
         self.mediaforge_url = (
             os.environ.get("AITHER_MEDIAFORGE_URL") or self.iris_url
@@ -311,10 +318,12 @@ class BridgeConfig:
             os.environ.get("AITHER_EUSYRA_SOUND_URL") or "http://127.0.0.1:4195"
         ).rstrip("/")
         self.comfyui_url = (
-            os.environ.get("AITHER_COMFYUI_URL") or "https://100.64.0.2:8188"
+            os.environ.get("AITHER_COMFYUI_URL")
+            or (f"https://{_mesh_gpu}:8188" if _mesh_gpu else "http://127.0.0.1:8188")
         ).rstrip("/")
         self.gpu_lease_url = (
-            os.environ.get("AITHER_GPU_LEASE_URL") or "https://100.64.0.2:8150/gpu/lease"
+            os.environ.get("AITHER_GPU_LEASE_URL")
+            or (f"https://{_mesh_gpu}:8150/gpu/lease" if _mesh_gpu else "http://127.0.0.1:8150/gpu/lease")
         ).rstrip("/")
         self.voice_url = (
             os.environ.get("AITHER_VOICE_URL") or "http://127.0.0.1:8768"
@@ -948,7 +957,7 @@ class LocalAIRouter:
 
     def _mf_candidates(self) -> List[str]:
         """Ordered MediaForge/Iris engines: local Onyx Zero MediaForge first if reachable,
-        plus DESKTOP-EG38V5F RTX 5090 Iris embedded MediaForge."""
+        plus local/mesh GPU Iris embedded MediaForge."""
         seen = []
         for url in (self.config.iris_url, self.config.mediaforge_url):
             if url and url not in seen:

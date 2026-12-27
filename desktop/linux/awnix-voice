@@ -798,7 +798,7 @@ req = urllib.request.Request(
     data=json.dumps({"text": text}).encode("utf-8"),
     headers={
         "Content-Type": "application/json",
-        "User-Agent": "AitherVoice/1.0 (Linux; awnix0)",
+        "User-Agent": "AitherVoice/1.0 (Linux; awnix)",
         "Cookie": f"aither_auth_token={tok}",
         "Authorization": f"Bearer {tok}",
     },
@@ -936,7 +936,7 @@ req = urllib.request.Request(
     data=body,
     headers={
         "Content-Type": f"multipart/form-data; boundary={boundary}",
-        "User-Agent": "AitherVoice/1.0 (Linux; awnix0)",
+        "User-Agent": "AitherVoice/1.0 (Linux; awnix)",
         "Cookie": f"aither_auth_token={tok}",
         "Authorization": f"Bearer {tok}",
     },
@@ -1583,7 +1583,7 @@ msgs = [
     {
         "role": "system",
         "content": (
-            f"You are Aither (spelled A-I-T-H-E-R), the Prime Spirit running locally on awnix0 (David's laptop). "
+            f"You are Aither (spelled A-I-T-H-E-R), the Prime Spirit running locally on this device. "
             f"Live system state — Local time: {now_local}. Battery: {bat_info}. Free RAM: {mem}. Posture: {posture}. "
             + (f"Active window: {act_win}. " if act_win else "")
             + "You have direct access to the local clock and system state above — use them when asked. "
@@ -1646,7 +1646,7 @@ ask_voice_room_json() {
     bat_pct=$(cat /sys/class/power_supply/BAT*/capacity 2>/dev/null | head -n1)
     [ -n "$bat_pct" ] && bat_info="${bat_pct}%" || bat_info="AC"
     act_win=$(hyprctl activewindow 2>/dev/null | awk -F": " "/title:/ {print \$2; exit}" | head -c 80)
-    host_name=$(hostname -s 2>/dev/null || echo "awnix0")
+    host_name=$(hostname -s 2>/dev/null || echo "awnix")
     PYTHONPATH="$vr_lib${PYTHONPATH:+:$PYTHONPATH}" "$py" -c 'import sys; from voice_room.room import _cli; raise SystemExit(_cli(sys.argv[1:]))' \
         --prompt "$prompt" \
         --port "$MODEL_PORT" \
@@ -2162,7 +2162,7 @@ cmd_stt_serve() {
 import base64, ctypes, gc, json, os, pathlib, re, sys, tempfile, threading, time, urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 # numpy's bundled OpenBLAS (mel features) otherwise spins one busy-wait thread per core
-# (24 on awnix0) on every clip; CTranslate2 has its own cpu_threads pool below.
+# (e.g. 24 threads) on every clip; CTranslate2 has its own cpu_threads pool below.
 for _blas_var in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
     os.environ.setdefault(_blas_var, "1")
 from faster_whisper import WhisperModel

@@ -61,7 +61,7 @@ _PLATFORM_BRANDS = frozenset({"", "aither", "aitheros", "aitherium"})
 
 
 def _load_live_theme_brand(home: Optional[Path] = None) -> Tuple[str, Tuple[float, float, float]]:
-    """Read live OS accent RGB + brand label from darkglass-live.json (UprizeOS/GargBot/Aither)."""
+    """Read live OS accent RGB + brand label from darkglass-live.json (UprizeOS/Custom Tenant/Aither)."""
     h = home or Path.home()
     brand = "AITHER"
     rgb = (0.0, 0.90, 1.0)
@@ -82,7 +82,7 @@ def _load_live_theme_brand(home: Optional[Path] = None) -> Tuple[str, Tuple[floa
 
 
 def is_customer_tenant(home: Optional[Path] = None) -> bool:
-    """True when this host is configured for a non-platform customer tenant (e.g. tnt_garg / GargBot)."""
+    """True when this host is configured for a non-platform customer tenant (custom tenant workspace)."""
     h = home or Path.home()
     for rel, brand_keys, tenant_keys in (
         (".config/awnix/desktop.json", ("brand",), ("tenant", "tenant_id")),
@@ -96,8 +96,6 @@ def is_customer_tenant(home: Optional[Path] = None) -> bool:
             data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
             if not isinstance(data, dict):
                 continue
-            if str(data.get("theme") or "").strip().lower() == "gargbot":
-                return True
             for tk in tenant_keys:
                 tv = str(data.get(tk) or "").strip().lower()
                 if tv and tv not in _PLATFORM_TENANTS:
@@ -1060,7 +1058,7 @@ def _run_radial(
                             max_w=112,
                         )
 
-                # Center Core Orb dynamically skinned by live OS brand/accent (AitherOS / UprizeOS / GargBot)
+                # Center Core Orb dynamically skinned by live OS brand/accent (AitherOS / UprizeOS / Custom Tenant)
                 live_brand, live_rgb = _load_live_theme_brand()
                 glyph = "▲" if live_brand == "UPRIZEOS" else "◈"
                 cr.arc(cx, cy, R_CENTER, 0, math.tau)

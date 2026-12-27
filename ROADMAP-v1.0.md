@@ -12,14 +12,14 @@
 
 ## M2 (Dec 15–19) — Declarative Tenant Profiles & Fleet Auto-Rollout
 - [x] Parameterize `api_base_url` and `portal_url` from `~/.aither/workspace.json` in `awnix-mission-control-server` (`1f1db8d`).
-- [x] Enforce tenant skinning (`tnt_garg` Slate+Gold vs `tnt_aitherium` Cyan) in `apply-brand` (`a739e0a`).
+- [x] Enforce declarative tenant skinning (custom workspace palette vs `tnt_aitherium` Cyan) in `apply-brand` (`a739e0a`).
 - [x] Unify `workspace.json` schema across Linux (`awnix`) and `apps/desk/` so all OSes read `portal_url`, `api_base_url`, `oidc_issuer`, `brand`, and `accent` identically.
 - [ ] Verify automated rollout via `ring_converger.py` + `awnix-fleet-checkin` across all fleet laptops with `approval_required: true` on `prod`.
 
 ## M3 (Dec 22–26) — Sovereign Appliance Cutover
 - [x] Declarative Podman Quadlet bundle for Framework Desktop (Strix Halo 128 GB) merged.
 - [x] Standalone offline Relay bypass & embedded SPA support merged.
-- [ ] Rebuild `ghcr.io/aitherium/gargbot` with fresh Vite `frontend-dist` baked in.
+- [ ] Rebuild tenant appliance container image with fresh Vite `frontend-dist` baked in.
 - [ ] Boot sovereign appliance, hydrate local storage, and pass 100% **WAN-unplugged** verification.
 
 ## M4 (Dec 29–Jan 1) — Freeze, Cross-OS 10-Point QA & Tag `v1.0.0`

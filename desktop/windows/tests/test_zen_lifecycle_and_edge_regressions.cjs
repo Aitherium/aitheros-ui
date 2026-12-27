@@ -231,12 +231,12 @@ test("REGRESSION: toggleMissionControl ('Aither' click target) and re-opened Gar
   });
   try {
     await sh2.setLayout("zen");
-    sh2.openGargbot();
+    sh2.openTenantShell();
     mock2.setWorkArea({ x: 0, y: 0, width: 800, height: 480 });
-    sh2.openGargbot();
-    const g = mock2.windows.find((w) => w.opts.title === "GargBot");
+    sh2.openTenantShell();
+    const g = mock2.windows.find((w) => w.opts.title === "Aither Workspace");
     const gb = g.getBounds();
-    assert.ok(gb.x + gb.width <= 800 && gb.y + gb.height <= 480, `Re-opened GargBot ${JSON.stringify(gb)} exceeds shrunk 800x480 workArea`);
+    assert.ok(gb.x + gb.width <= 800 && gb.y + gb.height <= 480, `Re-opened tenant shell ${JSON.stringify(gb)} exceeds shrunk 800x480 workArea`);
   } finally {
     await sh2.shutdown();
     fs.rmSync(tmpDir2, { recursive: true, force: true });

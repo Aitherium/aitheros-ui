@@ -108,13 +108,18 @@ def probe_sunshine_local(port: int = 47989) -> Optional[Dict[str, Any]]:
 
 def read_gpu_guard_state() -> Optional[Dict[str, Any]]:
     cands = []
-    lib_root = os.environ.get("AITHER_LIBRARY", "").strip()
-    if lib_root:
-        cands.append(Path(lib_root) / "Data" / "compute" / "host_vram" / "state.json")
-    data_root = os.environ.get("AITHEROS_DATA", "").strip()
-    if data_root:
-        cands.append(Path(data_root) / "Library" / "Data" / "compute" / "host_vram" / "state.json")
-        cands.append(Path(data_root) / "compute" / "host_vram" / "state.json")
+    for env_k, sub in (
+        ("AWDESK_LIBRARY_HOST", "Data/compute/host_vram/state.json"),
+        ("AITHER_LIBRARY_DIR", "Data/compute/host_vram/state.json"),
+        ("AITHER_LIBRARY", "Data/compute/host_vram/state.json"),
+        ("AITHER_DATA_DIR", "Library/Data/compute/host_vram/state.json"),
+        ("AITHEROS_DATA", "Library/Data/compute/host_vram/state.json"),
+        ("AITHEROS_DATA", "compute/host_vram/state.json"),
+    ):
+        val = (os.environ.get(env_k) or "").strip()
+        if val:
+            cands.append(Path(val).expanduser() / sub)
+    cands.append(Path.home() / ".aither" / "library" / "Data" / "compute" / "host_vram" / "state.json")
     cands.append(Path.home() / ".aither" / "compute" / "host_vram" / "state.json")
     for cand in cands:
         try:

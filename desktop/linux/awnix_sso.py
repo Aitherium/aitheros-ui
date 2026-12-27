@@ -4,7 +4,7 @@
 Matches apps/desk/electron/desk-session.cjs & encasing-shell.cjs semantics:
   - Multi-profile fallback across ~/.aither/auth.json (skips loopback `local` key,
     non-Aitherium endpoints, and tokens within 5 minutes of expiry).
-  - Fail-closed tenant isolation: customer tenant hosts (e.g. garg.aitherium.com)
+  - Fail-closed tenant isolation: customer tenant hosts (e.g. <tenant>.aitherium.com)
     NEVER inherit a foreign/platform token and mint handoffs scoped to their own
     origin with `expected_tenant`.
   - Fail-soft external SSO handoff URL upgrade via
@@ -25,6 +25,7 @@ import urllib.parse
 import urllib.request
 
 PROFILE_ORDER = ("portal", "cloud")
+CANONICAL_PROFILE_ORDER = ("portal", "cloud", "local")
 EXPIRY_SKEW_S = 5 * 60
 DEFAULT_IDP_BASE = "https://idp.aitherium.com"
 DEFAULT_HANDOFF_HOST = "https://app.aitherium.com"
@@ -276,6 +277,36 @@ def read_auth_store_tokens(
         return []
 
 
+def resolve_auth_profile(raw_auth: Any, *, allow_local: bool = True) -> Optional[Dict[str, Any]]:
+    """Resolve the highest-priority auth.json profile per Interface Contract §1:
+    active_profile -> portal -> cloud -> local (when allow_local) -> URL-keyed/other profiles.
+    """
+    auth = raw_auth
+    if isinstance(raw_auth, str):
+        try:
+            auth = json.loads(raw_auth)
+        except Exception:
+            return None
+    if not isinstance(auth, dict):
+        return None
+    profiles = auth.get("profiles") if isinstance(auth.get("profiles"), dict) else {}
+    raw_order = [auth.get("active_profile"), *CANONICAL_PROFILE_ORDER, *profiles.keys()]
+    seen = set()
+    for name in raw_order:
+        if not isinstance(name, str) or not name or name in seen:
+            continue
+        seen.add(name)
+        if not allow_local and name == "local":
+            continue
+        prof = profiles.get(name)
+        if not isinstance(prof, dict):
+            continue
+        tok = str(prof.get("access_token") or "").strip()
+        if tok:
+            return {"name": name, "profile": prof, "access_token": tok}
+    return None
+
+
 def resolve_auth_user_label(raw_auth: Any) -> str:
     """Resolve a human display label (userLabel) ignoring `local` and `root`."""
     auth = raw_auth
@@ -289,10 +320,10 @@ def resolve_auth_user_label(raw_auth: Any) -> str:
     profiles = auth.get("profiles") if isinstance(auth.get("profiles"), dict) else {}
     raw_order = [
         auth.get("active_profile"),
-        "api.aitherium.com",
-        "idp.aitherium.com",
         "portal",
         "cloud",
+        "api.aitherium.com",
+        "idp.aitherium.com",
         *profiles.keys(),
     ]
     seen = set()

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified local LLM lane dispatcher & switcher for awnix0 (:10000).
+"""Unified local LLM lane dispatcher & switcher (:10000).
 
 Reads ~/.config/awnix/model-lane.json (and ~/.aither/model-posture.json),
 synchronizes current.gguf + current-mmproj.gguf cleanly without alias pollution,

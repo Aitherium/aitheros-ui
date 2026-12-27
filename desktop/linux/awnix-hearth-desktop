@@ -1198,15 +1198,26 @@ def load_active_shell_profile(home: Optional[Path] = None) -> Dict[str, Any]:
 
 _FAIRIES_HW_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}
 _FAIRIES_GENESIS_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}
-_GENESIS_DEFAULT_URLS = (
-    "https://100.64.0.2:8001",
-    "https://127.0.0.1:8001",
+_HEARTH_MESH_GPU = ""
+try:
+    from awnix_mesh_config import get_gpu_host as _get_hearth_gpu_host
+    _HEARTH_MESH_GPU = _get_hearth_gpu_host()
+except Exception:
+    _HEARTH_MESH_GPU = os.environ.get("AWNIX_5090_HOST", "").strip()
+
+_GENESIS_DEFAULT_URLS = tuple(
+    u for u in (
+        f"https://{_HEARTH_MESH_GPU}:8001" if _HEARTH_MESH_GPU else "",
+        "https://127.0.0.1:8001",
+    ) if u
 )
-_MODELFORGE_DEFAULT_URLS = (
-    "http://100.64.0.2:8242",
-    "http://127.0.0.1:8242",
+_MODELFORGE_DEFAULT_URLS = tuple(
+    u for u in (
+        f"http://{_HEARTH_MESH_GPU}:8242" if _HEARTH_MESH_GPU else "",
+        "http://127.0.0.1:8242",
+    ) if u
 )
-_VEIL_MESH_DEFAULT_URL = "http://100.64.0.2:3000"
+_VEIL_MESH_DEFAULT_URL = f"http://{_HEARTH_MESH_GPU}:3000" if _HEARTH_MESH_GPU else ""
 _VEIL_PUBLIC_DEFAULT_URL = "https://app.aitherium.com"
 
 
@@ -1552,8 +1563,8 @@ def build_fairies_cluster_payload(home: Optional[Path] = None) -> Dict[str, Any]
                 "notes": "Sovereign 64-core / 256 GiB RAM / 384 GiB VRAM supernode profile (4×96 GiB Blackwell).",
             },
             {
-                "id": "dgx-spark",
-                "label": "NVIDIA DGX Spark (GB10 Unified ARM64)",
+                "id": "gb10-unified",
+                "label": "GB10 Unified Memory Node (ARM64 128 GiB)",
                 "memory_gib": 128,
                 "interconnect": "Coherent Unified Memory + 10.77.0.0/16 Mesh",
                 "model": "AitherZeal-35B (8.81 GiB) · AitherApex-284B (63.01 GiB) · Bonsai 2.5 27B",
@@ -1562,8 +1573,8 @@ def build_fairies_cluster_payload(home: Optional[Path] = None) -> Dict[str, Any]
                 "notes": "4×256K = 1.04M unified context in 17.38 GiB; CPU-only N=20 swarm hits 165.83 tok/s agg in 939.7 MiB PSS.",
             },
             {
-                "id": "rtx-5090",
-                "label": "RTX 5090 Blackwell Node (sm_120)",
+                "id": "blackwell-desktop",
+                "label": "Blackwell Desktop GPU Node (32 GiB sm_120)",
                 "memory_gib": 32,
                 "interconnect": "GDDR7 1.79 TB/s + 1 GbE/10 GbE LAN",
                 "model": "AitherZeal-35B v2 (8.81 GiB) · awzeal-d zero-libc ELF (15.8 KB)",

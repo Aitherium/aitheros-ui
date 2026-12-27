@@ -27,6 +27,7 @@ import json
 import os
 import platform
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -161,6 +162,7 @@ WantedBy=default.target
     "postgres": {
         "title": "PostgreSQL + pgvector",
         "subtitle": "Relational & vector database (:5432)",
+        "env_secret": "POSTGRES_PASSWORD",
         "unit": """[Unit]
 Description=PostgreSQL pgvector (awnix user quadlet)
 After=network-online.target
@@ -169,7 +171,7 @@ After=network-online.target
 Image=docker.io/pgvector/pgvector:pg17
 AutoUpdate=registry
 Environment=POSTGRES_USER=aither
-Environment=POSTGRES_PASSWORD=aither
+EnvironmentFile=%h/.config/containers/systemd/postgres.env
 Environment=POSTGRES_DB=aither
 PublishPort=127.0.0.1:5432:5432
 Volume=%h/.local/share/awnix/quadlets/postgres:/var/lib/postgresql/data:Z
@@ -256,9 +258,11 @@ CATALOG: List[Dict[str, str]] = [
     {"id": "kdenlive", "title": "Kdenlive", "subtitle": "Non-linear video editor (Flathub)", "lane": "flatpak", "target": "org.kde.kdenlive", "category": "Apps", "keywords": "video edit timeline"},
     {"id": "libreoffice", "title": "LibreOffice", "subtitle": "Offline document, spreadsheet & slide suite (Flathub)", "lane": "flatpak", "target": "org.libreoffice.LibreOffice", "category": "Apps", "keywords": "office docs"},
     # AI Packs (adk pack install)
-    {"id": "aither-research", "title": "Research Pack (Lyra)", "subtitle": "Evidence-grounded arXiv & deep-fetch AI pack", "lane": "pack", "target": "aither/research", "category": "AI Packs", "keywords": "lyra research arxiv"},
-    {"id": "aither-codegraph", "title": "CodeGraph Pack", "subtitle": "Call-graph-aware repository intelligence pack", "lane": "pack", "target": "aither/codegraph", "category": "AI Packs", "keywords": "code graph ast"},
-    {"id": "aither-voice", "title": "Voice & Audio Pack", "subtitle": "Chatterbox & STT voice workflow tools", "lane": "pack", "target": "aither/voice", "category": "AI Packs", "keywords": "tts stt voice"},
+    {"id": "aither-core", "title": "Aither Core", "subtitle": "The sovereign orchestrator — base AI agent pack", "lane": "pack", "target": "aither-core", "category": "AI Packs", "keywords": "aither core base agent"},
+    {"id": "aither-research", "title": "Deep Research Pack", "subtitle": "Cited multi-source research & arXiv/scholarly AI pack", "lane": "pack", "target": "deep-research", "category": "AI Packs", "keywords": "lyra research arxiv deep-research"},
+    {"id": "aither-codegraph", "title": "CodeGraph Pack", "subtitle": "Semantic code search & call-graph repository intelligence pack", "lane": "pack", "target": "codegraph", "category": "AI Packs", "keywords": "code graph ast codegraph"},
+    {"id": "aither-voice", "title": "Edge Voice Pack", "subtitle": "Offline CPU STT + TTS voice workflow tools", "lane": "pack", "target": "edge-voice", "category": "AI Packs", "keywords": "tts stt voice edge-voice"},
+    {"id": "opencopilot-dev", "title": "OpenCopilot Dev Pack", "subtitle": "Coding & repository automation capability pack", "lane": "pack", "target": "opencopilot-dev", "category": "AI Packs", "keywords": "opencopilot dev coding"},
     # Web Apps (awnix-appify)
     {"id": "openaw-web", "title": "openAW.org", "subtitle": "Isolated Wayland desktop window for openAW.org", "lane": "webapp", "target": "https://www.openaw.org/", "category": "Web Apps", "keywords": "openaw collaboration"},
     {"id": "linear-web", "title": "Linear", "subtitle": "Isolated Wayland desktop window for linear.app", "lane": "webapp", "target": "https://linear.app/", "category": "Web Apps", "keywords": "issues tasks project"},
@@ -271,6 +275,16 @@ CATALOG: List[Dict[str, str]] = [
 ]
 
 CATALOG_BY_ID: Dict[str, Dict[str, str]] = {c["id"]: c for c in CATALOG}
+CATALOG_BY_PACK_TARGET: Dict[str, Dict[str, str]] = {
+    c["target"].lower(): c for c in CATALOG if c["lane"] == "pack"
+}
+LEGACY_PACK_ALIASES: Dict[str, str] = {
+    "aither/research": "deep-research",
+    "aither/codegraph": "codegraph",
+    "aither/voice": "edge-voice",
+    "customer-core": "aither-core",
+    "opencopilot.dev": "opencopilot-dev",
+}
 
 
 def local_bin_dir(home: Optional[Path] = None) -> Path:
@@ -283,6 +297,35 @@ def quadlet_dir(home: Optional[Path] = None) -> Path:
     d = (home or Path.home()) / ".config" / "containers" / "systemd"
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+def _ensure_quadlet_secret_env(target: str, var_name: str, *, home: Optional[Path] = None) -> Path:
+    """Create or preserve a 0600 Quadlet EnvironmentFile with a random secret."""
+    qdir = quadlet_dir(home)
+    env_file = qdir / f"{target}.env"
+    if env_file.is_symlink():
+        raise PermissionError(f"Refusing to follow symlink for secret env file: {env_file}")
+    if env_file.is_file() and env_file.stat().st_size > 0:
+        os.chmod(env_file, 0o600)
+        return env_file
+    secret_val = secrets.token_urlsafe(32)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(env_file), flags, 0o600)
+    except FileExistsError:
+        if env_file.is_symlink():
+            raise PermissionError(f"Refusing to follow symlink for secret env file: {env_file}")
+        if env_file.is_file() and env_file.stat().st_size > 0:
+            os.chmod(env_file, 0o600)
+            return env_file
+        fd = os.open(str(env_file), os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        os.write(fd, f"{var_name}={secret_val}\n".encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.chmod(env_file, 0o600)
+    return env_file
 
 
 def _norm_arch(machine: Optional[str] = None) -> str:
@@ -302,7 +345,12 @@ def resolve_install_plan(name: str, lane: str = "auto") -> Dict[str, Any]:
         raise ValueError(f"Unsupported lane: {lane}")
 
     key = OFFICIAL_APP_ALIASES.get(raw.lower(), raw.lower())
+    alias_pack_target = LEGACY_PACK_ALIASES.get(raw.lower())
     entry = CATALOG_BY_ID.get(key)
+    if entry is None and alias_pack_target is not None:
+        entry = CATALOG_BY_PACK_TARGET.get(alias_pack_target.lower())
+    if entry is None:
+        entry = CATALOG_BY_PACK_TARGET.get(key)
 
     if req_lane == "auto":
         if raw.startswith(("http://", "https://")):
@@ -314,6 +362,8 @@ def resolve_install_plan(name: str, lane: str = "auto") -> Dict[str, Any]:
                 "target": entry["target"],
                 "title": entry["title"],
             }
+        if alias_pack_target is not None:
+            return {"name": alias_pack_target, "lane": "pack", "target": alias_pack_target, "title": alias_pack_target}
         if key in OFFICIAL_APP_SPECS:
             return {"name": key, "lane": "official", "target": key, "title": str(OFFICIAL_APP_SPECS[key]["title"])}
         if key in GITHUB_RELEASE_SPECS:
@@ -328,7 +378,11 @@ def resolve_install_plan(name: str, lane: str = "auto") -> Dict[str, Any]:
             return {"name": key, "lane": "mise", "target": "ripgrep" if key == "rg" else key, "title": raw}
         return {"name": raw, "lane": "uv", "target": raw, "title": raw}
 
-    target = entry["target"] if entry is not None and entry["lane"] == req_lane else (key if req_lane == "official" else raw)
+    target = entry["target"] if entry is not None and entry["lane"] == req_lane else (
+        alias_pack_target if req_lane == "pack" and alias_pack_target is not None else (
+            key if req_lane == "official" else raw
+        )
+    )
     if req_lane == "official" and key not in OFFICIAL_APP_SPECS:
         raise ValueError(f"No official verified 3rd-party app spec for {raw!r}")
     if req_lane == "ghbin" and key not in GITHUB_RELEASE_SPECS:
@@ -768,15 +822,26 @@ def install_item(
         appify_exe = str(local_bin_dir(home) / "awnix-appify") if (local_bin_dir(home) / "awnix-appify").is_file() else "awnix-appify"
         cmds.append([appify_exe, "install", target])
 
-    elif resolved_lane == "quadlet":
+    env_file_created: Optional[str] = None
+    if resolved_lane == "quadlet":
         tpl = QUADLET_TEMPLATES.get(target.lower())
         if tpl is None:
             return {"ok": False, "lane": "quadlet", "error": f"Unknown Quadlet template: {target}"}
-        qdir = quadlet_dir(home)
-        cfile = qdir / f"{target.lower()}.container"
         svc_name = f"{target.lower()}.service"
         if not dry_run:
-            cfile.write_text(tpl["unit"], encoding="utf-8")
+            qdir = quadlet_dir(home)
+            cfile = qdir / f"{target.lower()}.container"
+            if tpl.get("env_secret"):
+                secret_path = _ensure_quadlet_secret_env(target.lower(), tpl["env_secret"], home=home)
+                env_file_created = str(secret_path)
+            if cfile.is_symlink():
+                raise PermissionError(f"Refusing to write Quadlet unit through symlink: {cfile}")
+            unit_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+            unit_fd = os.open(str(cfile), unit_flags, 0o644)
+            with os.fdopen(unit_fd, "w", encoding="utf-8") as ufh:
+                ufh.write(tpl["unit"])
+                ufh.flush()
+                os.fsync(ufh.fileno())
             (home or Path.home()).joinpath(".local/share/awnix/quadlets", target.lower()).mkdir(parents=True, exist_ok=True)
         cmds.append(["systemctl", "--user", "daemon-reload"])
         cmds.append(["systemctl", "--user", "enable", "--now", svc_name])
@@ -787,14 +852,17 @@ def install_item(
         if out:
             logs.append(out)
         if rc != 0:
-            return {
+            err_res: Dict[str, Any] = {
                 "ok": False,
                 "lane": resolved_lane,
                 "target": target,
                 "commands": cmds,
                 "output": "\n".join(logs),
             }
-    return {
+            if env_file_created:
+                err_res["env_file"] = env_file_created
+            return err_res
+    ok_res: Dict[str, Any] = {
         "ok": True,
         "dry_run": dry_run,
         "lane": resolved_lane,
@@ -802,6 +870,9 @@ def install_item(
         "commands": cmds,
         "output": "\n".join(logs) or f"Installed {target} via {resolved_lane}",
     }
+    if env_file_created:
+        ok_res["env_file"] = env_file_created
+    return ok_res
 
 
 def _webapp_slug(target: str) -> str:
@@ -1134,7 +1205,10 @@ def self_test() -> int:
     assert resolve_install_plan("btop") == {"name": "btop", "lane": "ghbin", "target": "btop", "title": "btop++"}
     assert resolve_install_plan("node") == {"name": "node", "lane": "mise", "target": "node", "title": "Node.js"}
     assert resolve_install_plan("obsidian") == {"name": "obsidian", "lane": "flatpak", "target": "md.obsidian.Obsidian", "title": "Obsidian"}
-    assert resolve_install_plan("aither/research") == {"name": "aither/research", "lane": "pack", "target": "aither/research", "title": "aither/research"}
+    assert resolve_install_plan("deep-research")["lane"] == "pack"
+    assert resolve_install_plan("deep-research")["target"] == "deep-research"
+    assert resolve_install_plan("aither/research")["lane"] == "pack"
+    assert resolve_install_plan("aither/research")["target"] == "deep-research"
     assert resolve_install_plan("https://example.com") == {"name": "https://example.com", "lane": "webapp", "target": "https://example.com", "title": "https://example.com"}
     assert resolve_install_plan("qdrant") == {"name": "qdrant", "lane": "quadlet", "target": "qdrant", "title": "Qdrant Vector DB"}
     assert resolve_install_plan("ruff") == {"name": "ruff", "lane": "uv", "target": "ruff", "title": "Ruff"}

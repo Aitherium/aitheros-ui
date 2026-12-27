@@ -43,10 +43,26 @@ except Exception:
     _cap_cfg = None  # type: ignore
 
 
-def _default_capture_vision_endpoints() -> Tuple[Tuple[str, str], ...]:
+def _default_vision_endpoints() -> Tuple[Tuple[str, str], ...]:
     eps: List[Tuple[str, str]] = [
         ("http://127.0.0.1:10000/v1/chat/completions", os.environ.get("AWNIX_VISION_MODEL_LOCAL", "aitherzeal-35b-5070")),
     ]
+    model_def = os.environ.get("AWNIX_VISION_MODEL", "aitherzeal-35b")
+    for raw in (os.environ.get("AWVISION_URL") or "", os.environ.get("AWNIX_VISION_ENDPOINTS") or ""):
+        for part in raw.split(","):
+            u = part.strip()
+            if u and not any(x[0] == u for x in eps):
+                eps.append((u, model_def))
+    mesh_cfg = Path.home() / ".aither" / "mesh.json"
+    if mesh_cfg.is_file():
+        try:
+            doc = json.loads(mesh_cfg.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(doc, dict):
+                for ep in doc.get("vision_endpoints") or []:
+                    if isinstance(ep, str) and ep.strip() and not any(x[0] == ep.strip() for x in eps):
+                        eps.append((ep.strip(), model_def))
+        except Exception:
+            pass
     spark_host = os.environ.get("AWNIX_SPARK_HOST", "").strip()
     gpu_host = os.environ.get("AWNIX_5090_HOST", "").strip()
     if not spark_host or not gpu_host:
@@ -64,7 +80,8 @@ def _default_capture_vision_endpoints() -> Tuple[Tuple[str, str], ...]:
     return tuple(eps)
 
 
-VISION_ENDPOINTS: Tuple[Tuple[str, str], ...] = _default_capture_vision_endpoints()
+_default_capture_vision_endpoints = _default_vision_endpoints
+VISION_ENDPOINTS: Tuple[Tuple[str, str], ...] = _default_vision_endpoints()
 LOCAL_AGENT_URL = os.environ.get("AWNIX_AGENT_URL", "http://127.0.0.1:10001/chat")
 
 
@@ -1297,7 +1314,7 @@ def _load_gtk4():
 
 
 def _resolve_capture_darkglass(home: Optional[Path] = None) -> Dict[str, Any]:
-    """Resolve live DarkGlass theme tokens (Hearth amber / AitherOS cyan / UprizeOS emerald / GargBot gold)."""
+    """Resolve live DarkGlass theme tokens (Hearth amber / AitherOS cyan / UprizeOS emerald / custom tenant)."""
     h_dir = home or Path.home()
     ui_shell = "aitheros"
     try:
@@ -1356,13 +1373,6 @@ def _resolve_capture_darkglass(home: Optional[Path] = None) -> Dict[str, Any]:
             if p.is_file():
                 d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
                 if isinstance(d, dict):
-                    blob = f"{d.get('slug','')} {d.get('tenant_id','')} {d.get('name','')} {d.get('brand','')}".lower()
-                    if "garg" in blob:
-                        is_garg = True
-                        acc = "#F4B740"
-                        kicker_brand = "GARGBOT"
-                        kicker_glyph = "◈"
-                        break
                     if ui_shell == "aitheros":
                         raw_a = str(d.get("accent") or "").strip()
                         if raw_a.startswith("#") and len(raw_a) == 7:
@@ -2289,7 +2299,10 @@ def run_self_test() -> int:
                 raise urllib.error.URLError("offline")
             return _Resp(200, {"response": "Fallback vision answer ok"})
 
-        vis = ask_aither_vision(cropped, opener=fake_open)
+        vis = ask_aither_vision(
+            cropped,
+            opener=fake_open,
+        )
         assert vis["ok"] and vis["backend"] == LOCAL_AGENT_URL
         assert len(seen_urls) == len(VISION_ENDPOINTS) + 1
         assert seen_urls[0].startswith("http://127.0.0.1:10000/")

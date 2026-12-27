@@ -89,7 +89,7 @@ function registerCompat(ses) {
  * @returns {Promise<{ok: true, id, name, version, dir} | {ok: false, error}>}
  */
 async function loadAwconnect(ses, { dir = awconnectDir() } = {}) {
-  if (!dir) return { ok: false, error: "no awconnect build is staged (adk awconnect setup stages one)" };
+  if (!dir) return { ok: false, error: "no awconnect build is staged (adk awconnect install stages one)" };
   const api = ses && (ses.extensions || ses);
   if (!api || typeof api.loadExtension !== "function") return { ok: false, error: "this Electron cannot load extensions" };
   // Before the worker first starts: Electron lacks chrome.cookies/windows/storage.sync...

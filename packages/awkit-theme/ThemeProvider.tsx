@@ -101,7 +101,7 @@ export const DARKGLASS_PRESETS: readonly DarkGlassPreset[] = [
   { id: 'emerald-matrix', name: 'Emerald Matrix', palette: { bg_deep: '#050a07', bg_base: '#08100b', bg_surface: '#0d1711', bg_elevated: '#132219', accent_primary: '#22C55E', accent_secondary: '#00E5FF' } },
   { id: 'solar-amber', name: 'Solar Amber', palette: { bg_deep: '#0b0805', bg_base: '#110c08', bg_surface: '#19120d', bg_elevated: '#241a13', accent_primary: '#F59E0B', accent_secondary: '#FB7185' } },
   { id: 'crimson-forge', name: 'Crimson Forge', palette: { bg_deep: '#0b0507', bg_base: '#12080b', bg_surface: '#1a0d12', bg_elevated: '#26141b', accent_primary: '#F43F5E', accent_secondary: '#FB923C' } },
-  { id: 'gargbot-gold', name: 'GargBot Gold', palette: { bg_deep: '#080705', bg_base: '#0e0c08', bg_surface: '#15120d', bg_elevated: '#1f1a13', accent_primary: '#FACC15', accent_secondary: '#38BDF8' } },
+  { id: 'obsidian-gold', name: 'Obsidian Gold', palette: { bg_deep: '#080705', bg_base: '#0e0c08', bg_surface: '#15120d', bg_elevated: '#1f1a13', accent_primary: '#FACC15', accent_secondary: '#38BDF8' } },
 ] as const
 
 export function loadSavedDarkGlassPalette(): ThemePalette | null {

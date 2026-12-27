@@ -486,7 +486,7 @@ function createDeskMcpServer({
       {
         title: "The agent swarm roster",
         description:
-          "Every agent the owner runs, read live (Discord persona bots, Genesis fleet agents, awsh/Claude Code sessions, subagents, remote endpoints, GargBot's goblin), each with its colour, body, voice and current form (fairy or avatar). Read-only.",
+          "Every agent the owner runs, read live (Discord persona bots, Genesis fleet agents, awsh/Claude Code sessions, subagents, remote endpoints, the companion goblin), each with its colour, body, voice and current form (fairy or avatar). Read-only.",
         inputSchema: { refresh: z.boolean().optional().describe("Re-read every source now instead of the 15 s cache.") },
         annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       },
@@ -497,9 +497,9 @@ function createDeskMcpServer({
       {
         title: "Grow an agent into its avatar, or shrink it back to a fairy",
         description:
-          "setAgentForm: put one agent (or 'all') in the 'fairy' or 'avatar' form, with a smooth grow / shrink. 'all' + 'avatar' grows the Aitherium agents (light mode keeps terminals and remote endpoints small unless include is 'all'); GargBot's goblin is summoned with agent 'gargbot'.",
+          "setAgentForm: put one agent (or 'all') in the 'fairy' or 'avatar' form, with a smooth grow / shrink. 'all' + 'avatar' grows the Aitherium agents (light mode keeps terminals and remote endpoints small unless include is 'all'); the companion goblin is summoned with agent 'goblin'.",
         inputSchema: {
-          agent: z.string().min(1).max(64).describe("A roster id (aither, atlas, gargbot, session-xxxxxxxx ...) or 'all'."),
+          agent: z.string().min(1).max(64).describe("A roster id (aither, atlas, goblin, session-xxxxxxxx ...) or 'all'."),
           form: z.enum(["fairy", "avatar"]),
           include: z.enum(["all"]).optional().describe("With agent 'all': also grow terminals, subagents and remote endpoints."),
         },

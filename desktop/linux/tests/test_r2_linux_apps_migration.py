@@ -544,15 +544,15 @@ def test_r2_http_broken_pipe_head_and_post_validation(tmp_path: Path, monkeypatc
     try:
         st, hdrs, body = _raw_http(cd_port, "HEAD", "/health")
         assert st == 200 and body == b"" and int(hdrs["content-length"]) > 0
-        for raw_req in (
-            b"POST /event HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: abc\r\n\r\n",
-            b"POST /event HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: -1\r\n\r\n",
-            b"POST /event HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 99999999\r\n\r\n",
-            b"POST /event HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\n\r\n{bad",
-            b"POST /event HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\n\r\n[1,2]",
+        for raw_req, expected in (
+            (b"POST /event HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: abc\r\n\r\n", 400),
+            (b"POST /event HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: -1\r\n\r\n", 400),
+            (b"POST /event HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 99999999\r\n\r\n", 413),
+            (b"POST /event HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 4\r\n\r\n{bad", 400),
+            (b"POST /event HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 5\r\n\r\n[1,2]", 400),
         ):
             code, _ = _raw_wire_http(cd_port, raw_req)
-            assert code == 400, f"awnix-contextd expected 400 for {raw_req!r}, got {code}"
+            assert code == expected, f"awnix-contextd expected {expected} for {raw_req!r}, got {code}"
         _assert_oversized_no_body_fast_reject(cd_port, "/event")
         # ContextBus(vision_coord=False) must return clean 503 instead of crashing with AttributeError
         st_vc_get, _, raw_vc_get = _raw_http(cd_port, "GET", "/vision/config")
@@ -802,8 +802,8 @@ def test_r2_http_broken_pipe_head_and_post_validation(tmp_path: Path, monkeypatc
         for raw_req in (
             b"POST /theme HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: abc\r\n\r\n",
             b"POST /theme HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: -1\r\n\r\n",
-            b"POST /theme HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\n\r\n{bad",
-            b"POST /theme HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\n\r\n[1,2]",
+            b"POST /theme HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 4\r\n\r\n{bad",
+            b"POST /theme HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 5\r\n\r\n[1,2]",
         ):
             code, _ = _raw_wire_http(ad_port, raw_req)
             assert code == 400, f"aither-desktop expected 400 for {raw_req!r}, got {code}"
@@ -861,8 +861,9 @@ def test_r2_http_broken_pipe_head_and_post_validation(tmp_path: Path, monkeypatc
             _assert_win_csrf_guard(
                 ad_port,
                 ad_route,
+                extra_headers=b"Content-Type: application/json\r\n",
                 valid_codes=(200, 400),
-                check_valid_loopback=(ad_route != "/mem-relief"),
+                check_valid_loopback=(ad_route not in ("/mem-relief", "/gpu/lease/acquire")),
             )
         # Valid aither:// and same-origin loopback requests work on aither-desktop
         aither_code, aither_hdrs, _ = _raw_http(
@@ -906,22 +907,25 @@ def test_r2_http_broken_pipe_head_and_post_validation(tmp_path: Path, monkeypatc
         for raw_req in (
             b"POST /focus HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: abc\r\n\r\n",
             b"POST /focus HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: -1\r\n\r\n",
-            b"POST /focus HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\n\r\n{bad",
-            b"POST /focus HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\n\r\n[1,2]",
-            b"POST /focus HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\n\r\nnull",
-            b"POST /focus HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 3\r\n\r\n123",
-            b'POST /focus HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 3\r\n\r\n"x"',
-            b"POST /focus HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n\xff\xfe",
+            b"POST /focus HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 4\r\n\r\n{bad",
+            b"POST /focus HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 5\r\n\r\n[1,2]",
+            b"POST /focus HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 4\r\n\r\nnull",
+            b"POST /focus HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 3\r\n\r\n123",
+            b'POST /focus HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 3\r\n\r\n"x"',
+            b"POST /focus HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n\xff\xfe",
         ):
             code, _ = _raw_wire_http(sm_port, raw_req)
             assert code == 400, f"awnix-shell-mode expected 400 for {raw_req!r}, got {code}"
         # Preserve empty POST compatibility on /focus while rejecting unknown routes with 404
         empty_code, _ = _raw_wire_http(sm_port, b"POST /focus HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n")
         assert empty_code == 200
-        unk_code, _ = _raw_wire_http(sm_port, b"POST /unknown-bridge-route HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}")
+        unk_code, _ = _raw_wire_http(
+            sm_port,
+            b"POST /unknown-bridge-route HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+        )
         assert unk_code == 404
         _assert_oversized_no_body_fast_reject(sm_port, "/focus")
-        _assert_win_csrf_guard(sm_port, "/api/win/close")
+        _assert_win_csrf_guard(sm_port, "/api/win/close", extra_headers=b"Content-Type: application/json\r\n")
     finally:
         sm_srv.shutdown()
         sm_srv.server_close()
@@ -1320,28 +1324,46 @@ def test_r2_tier5_mission_control_and_sana_bridge_post_hardening(tmp_path: Path,
     sana_t = threading.Thread(target=sana_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
     sana_t.start()
     try:
+        auth_hdr = f"Authorization: Bearer {mc.SESSION_TOKEN}\r\n".encode("ascii")
+        json_hdr = b"Content-Type: application/json\r\n"
         # G4: MCHandler Content-Length & JSON guards (400/413, zero dropped connections)
         for raw_req, expected in (
-            (b"POST /api/os-tier HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: abc\r\n\r\n", 400),
-            ("POST /api/os-tier HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: \u00b2\r\n\r\n".encode("utf-8"), 400),
-            (b"POST /api/os-tier HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: -1\r\n\r\n", 400),
-            (b"POST /api/os-tier HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 99999999\r\n\r\n", 413),
-            (b"POST /api/os-tier HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 9\r\n\r\n{bad-json", 400),
-            (b"POST /api/os-tier HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\n\r\n[1,2]", 400),
-            (b"POST /api/win HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}", 400),
-            (b"POST /api/win/invalid HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}", 400),
-            (b"POST /api/win/close HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 9\r\n\r\n{bad-json", 400),
+            (b"POST /api/os-tier HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth_hdr + b"Content-Length: abc\r\n\r\n", 400),
+            (
+                b"POST /api/os-tier HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                + auth_hdr
+                + "Content-Length: \u00b2\r\n\r\n".encode("utf-8"),
+                400,
+            ),
+            (b"POST /api/os-tier HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth_hdr + b"Content-Length: -1\r\n\r\n", 400),
+            (b"POST /api/os-tier HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth_hdr + b"Content-Length: 99999999\r\n\r\n", 413),
+            (b"POST /api/os-tier HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth_hdr + json_hdr + b"Content-Length: 9\r\n\r\n{bad-json", 400),
+            (b"POST /api/os-tier HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth_hdr + json_hdr + b"Content-Length: 5\r\n\r\n[1,2]", 400),
+            (b"POST /api/win HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth_hdr + json_hdr + b"Content-Length: 2\r\n\r\n{}", 400),
+            (b"POST /api/win/invalid HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth_hdr + json_hdr + b"Content-Length: 2\r\n\r\n{}", 400),
+            (b"POST /api/win/close HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth_hdr + json_hdr + b"Content-Length: 9\r\n\r\n{bad-json", 400),
         ):
             code, _ = _raw_wire_http(mc_port, raw_req)
             assert code == expected, f"MCHandler expected {expected} for {raw_req!r}, got {code}"
 
         # G4: _SanaBridgeHandler Origin/Sec-Fetch-Site/CL/JSON guards
-        _assert_win_csrf_guard(sana_port, "/api/studio/sana/generate", valid_codes=(200, 400, 503))
+        _assert_win_csrf_guard(
+            sana_port,
+            "/api/studio/sana/generate",
+            extra_headers=auth_hdr + json_hdr,
+            valid_codes=(200, 400, 503),
+        )
         for raw_req, expected in (
-            (b"POST /api/studio/sana/generate HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: abc\r\n\r\n", 400),
-            (b"POST /api/studio/sana/generate HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: -1\r\n\r\n", 400),
-            (b"POST /api/studio/sana/generate HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 99999999\r\n\r\n", 413),
-            (b"POST /api/studio/sana/generate HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 9\r\n\r\n{bad-json", 400),
+            (b"POST /api/studio/sana/generate HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth_hdr + b"Content-Length: abc\r\n\r\n", 400),
+            (b"POST /api/studio/sana/generate HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth_hdr + b"Content-Length: -1\r\n\r\n", 400),
+            (b"POST /api/studio/sana/generate HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth_hdr + b"Content-Length: 99999999\r\n\r\n", 413),
+            (
+                b"POST /api/studio/sana/generate HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                + auth_hdr
+                + json_hdr
+                + b"Content-Length: 9\r\n\r\n{bad-json",
+                400,
+            ),
         ):
             code, _ = _raw_wire_http(sana_port, raw_req)
             assert code == expected, f"_SanaBridgeHandler expected {expected} for {raw_req!r}, got {code}"
@@ -1467,7 +1489,11 @@ def test_r2_tier5_g12_g13_g14_param_validation_hardening(
                 mc_port,
                 "POST",
                 path,
-                headers={"Content-Type": "application/json", "Content-Length": str(len(raw))},
+                headers={
+                    "Authorization": f"Bearer {mc.SESSION_TOKEN}",
+                    "Content-Type": "application/json",
+                    "Content-Length": str(len(raw)),
+                },
                 body=raw,
             )
             assert code == 400, f"G12 MC {path} {payload!r} -> {code}, expected 400"

@@ -468,11 +468,283 @@ try:
 except Exception:
     _dreams_viewer = None
 
-ROOM_IMAGE_DIR = Path("/tmp/awnix-room-images")
-ROOM_IMAGE_DIR.mkdir(parents=True, exist_ok=True)
+def _awnix_runtime_dir() -> Path:
+    candidates: List[Path] = []
+    base = (os.environ.get("XDG_RUNTIME_DIR") or "").strip()
+    if base:
+        candidates.append(Path(base) / "awnix-mission-control")
+    candidates.append(Path.home() / ".local" / "state" / "awnix-mission-control")
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    candidates.append(Path(tempfile.gettempdir()) / f"awnix-mission-control-{uid}")
+    for root in candidates:
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(root, 0o700)
+            except OSError:
+                pass
+            if os.access(root, os.W_OK):
+                return root
+        except OSError:
+            continue
+    return Path(tempfile.gettempdir()) / f"awnix-mission-control-{uid}"
+
+
+ROOM_IMAGE_DIR = _awnix_runtime_dir() / "room-images"
+try:
+    ROOM_IMAGE_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(ROOM_IMAGE_DIR, 0o700)
+except OSError:
+    pass
 
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("AWNIX_MC_PORT", "9446"))
+MAX_JSON_BODY_BYTES = 1 * 1024 * 1024
+PINNED_EXTENSION_ID = "hlmfknhcfhjjngckfpacgleffckpmphe"
+STORE_EXTENSION_ID = "peeojgjhjficedkncdejbfnacooodbak"
+_EXTENSION_ID_RE = re.compile(r"^[a-p]{32}$")
+_HYPR_ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{1,20}$")
+_SSH_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,252}$")
+_SESSION_COOKIE_NONCE = secrets.token_urlsafe(32)
+ALLOWED_ACTION_PRESETS = frozenset({
+    "open_strata",
+    "open_chat",
+    "open_decisions",
+    "open_terminal",
+    "open_console",
+    "open_mission_control",
+    "open_aitherone",
+    "open_aac",
+    "open_browser",
+    "open_wifi",
+    "open_palette",
+    "open_theme_studio",
+    "toggle_layout",
+    "power_menu",
+})
+
+
+def _mc_token_path() -> Path:
+    custom = (os.environ.get("AWNIX_MC_TOKEN_FILE") or "").strip()
+    if custom:
+        return Path(custom).expanduser()
+    return Path.home() / ".aither" / "mission-control.token"
+
+
+def _init_session_token(*, force_new: bool = False) -> str:
+    tpath = _mc_token_path()
+    tpath.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(tpath.parent, 0o700)
+    except OSError:
+        pass
+    explicit = (os.environ.get("AWNIX_MC_TOKEN") or "").strip()
+    if explicit:
+        if (os.environ.get("AWNIX_MC_TOKEN_FILE") or "").strip() or force_new:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(tpath), flags, 0o600)
+            try:
+                os.write(fd, (explicit + "\n").encode("utf-8"))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            try:
+                os.chmod(tpath, 0o600)
+            except OSError:
+                pass
+        return explicit
+    if not force_new and tpath.exists() and not tpath.is_symlink() and tpath.is_file():
+        try:
+            existing = tpath.read_text(encoding="utf-8").strip()
+            if len(existing) >= 16:
+                try:
+                    os.chmod(tpath, 0o600)
+                except OSError:
+                    pass
+                return existing
+        except OSError:
+            pass
+    tok = secrets.token_urlsafe(32)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(tpath), flags, 0o600)
+    try:
+        os.write(fd, (tok + "\n").encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    try:
+        os.chmod(tpath, 0o600)
+    except OSError:
+        pass
+    return tok
+
+
+SESSION_TOKEN: str = _init_session_token()
+
+
+def _trusted_extension_ids() -> List[str]:
+    raw = (
+        os.environ.get("AWNIX_TRUSTED_EXTENSION_IDS")
+        or os.environ.get("AWDESK_TRUSTED_EXTENSION_IDS")
+        or ""
+    ).strip()
+    if raw:
+        cands = [s.strip().lower() for s in raw.split(",") if s.strip()]
+    else:
+        cands = [PINNED_EXTENSION_ID, STORE_EXTENSION_ID]
+    return [cid for cid in cands if _EXTENSION_ID_RE.fullmatch(cid)]
+
+
+def _trusted_explicit_origins() -> set:
+    raw = (os.environ.get("AWNIX_TRUSTED_ORIGINS") or "").strip()
+    out = set()
+    for part in raw.split(","):
+        o = part.strip().rstrip("/")
+        if not o or o == "*" or "*" in o:
+            continue
+        u = urllib.parse.urlparse(o)
+        if u.scheme in ("http", "https") and u.hostname and not u.path and not u.query and not u.fragment:
+            out.add(o)
+        elif u.scheme == "chrome-extension" and u.hostname and _EXTENSION_ID_RE.fullmatch(u.hostname.lower()) and not u.path:
+            out.add(f"chrome-extension://{u.hostname.lower()}")
+    return out
+
+
+def _is_loopback_hostname(hostname: str) -> bool:
+    h = (hostname or "").strip().lower()
+    if not h:
+        return False
+    if h == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_valid_loopback_host(host_header: Optional[str], expected_port: Optional[int] = None) -> bool:
+    if not host_header:
+        return False
+    h = host_header.strip()
+    if not h or any(c in h for c in " \t\r\n/@\\"):
+        return False
+    port_num: Optional[int] = None
+    if h.startswith("["):
+        end = h.find("]")
+        if end < 0:
+            return False
+        host_part = h[1:end]
+        rest = h[end + 1 :]
+        if rest:
+            if not rest.startswith(":"):
+                return False
+            try:
+                port_num = int(rest[1:])
+            except ValueError:
+                return False
+    else:
+        if h.count(":") == 1:
+            host_part, port_str = h.split(":", 1)
+            try:
+                port_num = int(port_str)
+            except ValueError:
+                return False
+        elif ":" in h:
+            return False
+        else:
+            host_part = h
+    if not _is_loopback_hostname(host_part):
+        return False
+    if port_num is not None and not (1 <= port_num <= 65535):
+        return False
+    if expected_port is not None and port_num is not None and port_num != expected_port:
+        return False
+    return True
+
+
+def _is_valid_origin(
+    origin_header: Optional[str],
+    expected_port: Optional[int] = None,
+    *,
+    allow_pinned_extensions: bool = False,
+) -> bool:
+    if not origin_header:
+        return True
+    o = origin_header.strip()
+    if not o or o.lower() == "null" or any(c in o for c in " \t\r\n"):
+        return False
+    if o.rstrip("/") in _trusted_explicit_origins():
+        return True
+    u = urllib.parse.urlparse(o)
+    if u.params or u.query or u.fragment or u.path not in ("", "/"):
+        return False
+    if u.scheme == "http":
+        if not _is_loopback_hostname(u.hostname or ""):
+            return False
+        orig_port = u.port if u.port is not None else 80
+        if expected_port is not None and orig_port != expected_port:
+            return False
+        return True
+    if allow_pinned_extensions and u.scheme == "chrome-extension":
+        ext_id = (u.hostname or "").lower()
+        return bool(ext_id and _EXTENSION_ID_RE.fullmatch(ext_id) and ext_id in _trusted_extension_ids())
+    return False
+
+
+def _inject_token_bootstrap(html_doc: str, token: str) -> str:
+    if not token or "__AWNIX_MC_TOKEN_BOOTSTRAPPED__" in html_doc:
+        return html_doc
+    tok_js = json.dumps(token)
+    script = (
+        "<script>(function(){"
+        "if(window.__AWNIX_MC_TOKEN_BOOTSTRAPPED__)return;"
+        "window.__AWNIX_MC_TOKEN_BOOTSTRAPPED__=true;"
+        f"const _t={tok_js};"
+        "const _of=window.fetch;"
+        "if(typeof _of!=='function')return;"
+        "window.fetch=function(input,init){"
+        "try{"
+        "const raw=(typeof input==='string')?input:(input&&typeof input.url==='string'?input.url:'');"
+        "const u=new URL(raw,window.location.origin);"
+        "if(u.origin===window.location.origin&&(u.pathname.startsWith('/api/')||u.pathname==='/a2a'||(u.pathname.startsWith('/apps/')&&u.pathname.includes('/api/')))){"
+        "const opts=Object.assign({},init||{});"
+        "const h=new Headers(opts.headers||(typeof Request!=='undefined'&&input instanceof Request?input.headers:undefined));"
+        "if(!h.has('Authorization')&&!h.has('X-Awnix-Token'))h.set('Authorization','Bearer '+_t);"
+        "opts.headers=h;"
+        "return _of.call(this,input,opts);"
+        "}"
+        "}catch(_e){}"
+        "return _of.call(this,input,init);"
+        "};"
+        "})();</script>"
+    )
+    low = html_doc.lower()
+    idx = low.find("</head>")
+    if idx >= 0:
+        return html_doc[:idx] + script + html_doc[idx:]
+    idx = low.find("</body>")
+    if idx >= 0:
+        return html_doc[:idx] + script + html_doc[idx:]
+    return script + html_doc
+
+
+def _allowed_action_commands() -> Dict[str, List[str]]:
+    return {
+        "open_strata": [_mc_lbin("awnix-strata-files")],
+        "open_chat": [_mc_lbin("awnix-chat")],
+        "open_decisions": [_mc_lbin("awnix-decisions")],
+        "open_terminal": [_mc_lbin("awdesk"), "terminal"],
+        "open_console": [_mc_lbin("awnix-console-ui")],
+        "open_mission_control": [_mc_lbin("awnix-mission-control")],
+        "open_aitherone": [_mc_lbin("awnix-aitherone")],
+        "open_aac": [_mc_lbin("awnix-aac"), "--launch"],  # awnix-aac --launch
+        "open_browser": [_mc_lbin("awnix-open-browser")],
+        "open_wifi": [_mc_lbin("awnix-control-center"), "--tab", "wifi"],
+        "open_palette": [_mc_lbin("awnix-palette")],
+        "open_theme_studio": [_mc_lbin("awnix-theme-studio")],
+        "toggle_layout": [_mc_lbin("aither-desktop"), "toggle-layout"],
+        "power_menu": [_mc_lbin("awnix-power"), "menu"],
+    }
 LLM_PORT = os.environ.get("AWNIX_MODEL_PORT", "10000")
 LLM_URL = f"http://127.0.0.1:{LLM_PORT}/v1/chat/completions"
 AGENT_CHAT_URL = os.environ.get(
@@ -528,8 +800,9 @@ def _call_awdk_agent_room(
     tok = _read_daemon_token()
     if not tok:
         return None
+    local_host = socket.gethostname() or "local"
     prompt = (
-        f"[Command Center on awnix0 | {now_str} | Speaking as {sp['name']} ({sp['role']}) — "
+        f"[Command Center on {local_host} | {now_str} | Speaking as {sp['name']} ({sp['role']}) — "
         f"answer concisely in 1-3 spoken sentences grounded in live tool output, zero markdown.]\n"
         f"{raw_text}"
     )
@@ -557,7 +830,7 @@ def _call_awdk_agent_room(
             retry = (
                 "ANTI-LAZY STOP-GATE: You answered without calling any tool and claimed lack of visibility/memory. "
                 "You HAVE live shell_exec, aither_find_tools, aither_call, and web_search. "
-                f"Call a live tool RIGHT NOW to verify real state for David's request: {raw_text}"
+                f"Call a live tool RIGHT NOW to verify real state for the user's request: {raw_text}"
             )
             res2 = _post(retry)
             if isinstance(res2, dict) and str(res2.get("response") or "").strip():
@@ -575,7 +848,7 @@ def _call_awdk_agent_room(
         return {
             "reply": reply,
             "tag": tag,
-            "node_id": "awnix0-awdk",
+            "node_id": f"{local_host}-awdk",
             "model": str(res.get("model") or "Ternary-Bonsai-2.5-27B-PTQ1_0"),
             "tool_calls": tools,
             "latency_ms": latency_ms,
@@ -584,16 +857,16 @@ def _call_awdk_agent_room(
     except Exception as exc:
         print(f"[awnix-mission-control] :10001/chat fallback to :10000 ({exc})", flush=True)
         return None
-HOST_5090 = os.environ.get("AWNIX_5090_HOST", "desktop-wsl")
-HOST_SPARK = os.environ.get("AWNIX_SPARK_HOST", "dgx-spark")
-SPARK_LLM_URL = os.environ.get("AWNIX_SPARK_LLM_URL", f"http://{HOST_SPARK}:8124/v1/chat/completions")
+HOST_5090 = os.environ.get("AWNIX_5090_HOST", "").strip()
+HOST_SPARK = os.environ.get("AWNIX_SPARK_HOST", "").strip()
+SPARK_LLM_URL = os.environ.get("AWNIX_SPARK_LLM_URL", f"http://{HOST_SPARK}:8124/v1/chat/completions" if HOST_SPARK else "")
 SPARK_MODEL = os.environ.get("AWNIX_SPARK_MODEL", "deepseek-v4-flash")
-IMAGE_GEN_URL = os.environ.get("AWNIX_IMAGE_GEN_URL", f"http://{HOST_5090}:8098/v1/images/generations")
+IMAGE_GEN_URL = os.environ.get("AWNIX_IMAGE_GEN_URL", f"http://{HOST_5090}:8098/v1/images/generations" if HOST_5090 else "")
 STT_PORT = os.environ.get("AWNIX_STT_PORT", "10004")
 STT_URL = f"http://127.0.0.1:{STT_PORT}/v1/audio/transcriptions"
 TTS_URL = f"http://127.0.0.1:{STT_PORT}/v1/audio/speech"
 LOCAL_CLONER_URL = os.environ.get("AWVOICE_CLONER_URL", "http://127.0.0.1:8768").rstrip("/")
-CHATTERBOX_TTS_URL = os.environ.get("AWNIX_CHATTERBOX_TTS_URL", f"http://{HOST_5090}:8098/v1/audio/speech")
+CHATTERBOX_TTS_URL = os.environ.get("AWNIX_CHATTERBOX_TTS_URL", f"http://{HOST_5090}:8098/v1/audio/speech" if HOST_5090 else "")
 
 
 def _read_local_cloner_secret() -> str:
@@ -643,49 +916,49 @@ SPIRITS: List[Dict[str, Any]] = [
         "id": "aither", "name": "Aither", "role": "Orchestrator", "color": "#6ea8fe", "speed": 1.02,
         "aliases": ["aither"],
         "keywords": ["plan", "summary", "status", "overview", "coordinate", "time", "fleet"],
-        "sys": "You are Aither, Prime Spirit & Orchestrator in a live voice room with David and the team. Speak naturally, warmly, and concisely in 1-2 spoken sentences (no markdown, no bullet lists).",
+        "sys": "You are Aither, Prime Spirit & Orchestrator in a live voice room with the user and the team. Speak naturally, warmly, and concisely in 1-2 spoken sentences (no markdown, no bullet lists).",
     },
     {
         "id": "atlas", "name": "Atlas", "role": "Ops & Infra", "color": "#F59E0B", "speed": 0.96,
         "aliases": ["atlas"],
         "keywords": ["gpu", "vram", "systemd", "docker", "podman", "mesh", "tailscale", "deploy", "server", "infra", "fleet", "network"],
-        "sys": "You are Atlas, Ops & Infrastructure lead in a live voice room with David and the team. Speak naturally in 1-2 crisp spoken sentences focused on systems, hardware, and execution (no markdown).",
+        "sys": "You are Atlas, Ops & Infrastructure lead in a live voice room with the user and the team. Speak naturally in 1-2 crisp spoken sentences focused on systems, hardware, and execution (no markdown).",
     },
     {
         "id": "demiurge", "name": "Demiurge", "role": "Code & Arch", "color": "#9b87f5", "speed": 0.94,
         "aliases": ["demiurge", "demi"],
         "keywords": ["code", "bug", "python", "rust", "cuda", "api", "build", "compile", "refactor", "architecture", "test", "script", "fix"],
-        "sys": "You are Demiurge, Code & Systems Architect in a live voice room with David and the team. Speak naturally in 1-2 sharp spoken sentences focused on implementation and engineering tradeoffs (no markdown).",
+        "sys": "You are Demiurge, Code & Systems Architect in a live voice room with the user and the team. Speak naturally in 1-2 sharp spoken sentences focused on implementation and engineering tradeoffs (no markdown).",
     },
     {
         "id": "lyra", "name": "Lyra", "role": "Research", "color": "#38BDF8", "speed": 1.00,
         "aliases": ["lyra"],
         "keywords": ["research", "paper", "benchmark", "source", "verify", "data", "fact", "compare", "study"],
-        "sys": "You are Lyra, Research & Evidence lead in a live voice room with David and the team. Speak naturally in 1-2 crisp spoken sentences focused on evidence, facts, and verification (no markdown).",
+        "sys": "You are Lyra, Research & Evidence lead in a live voice room with the user and the team. Speak naturally in 1-2 crisp spoken sentences focused on evidence, facts, and verification (no markdown).",
     },
     {
         "id": "iris", "name": "Iris", "role": "Visual & Media", "color": "#EC4899", "speed": 1.05,
         "aliases": ["iris"],
         "keywords": ["design", "ui", "ux", "image", "video", "clip", "screenshot", "visual", "color", "animation", "render", "art"],
-        "sys": "You are Iris, Visual Artisan & UX/Media Director in a live voice room with David and the team. Speak naturally in 1-2 vivid spoken sentences focused on design, feel, and media (no markdown).",
+        "sys": "You are Iris, Visual Artisan & UX/Media Director in a live voice room with the user and the team. Speak naturally in 1-2 vivid spoken sentences focused on design, feel, and media (no markdown).",
     },
     {
         "id": "vera", "name": "Vera", "role": "Specs & Docs", "color": "#4ADE80", "speed": 0.99,
         "aliases": ["vera"],
         "keywords": ["spec", "doc", "docs", "contract", "edge case", "write", "checklist", "requirement"],
-        "sys": "You are Vera, Specs & Documentation lead in a live voice room with David and the team. Speak naturally in 1-2 clear spoken sentences focused on specs and edge cases (no markdown).",
+        "sys": "You are Vera, Specs & Documentation lead in a live voice room with the user and the team. Speak naturally in 1-2 clear spoken sentences focused on specs and edge cases (no markdown).",
     },
     {
         "id": "saga", "name": "Saga", "role": "Story & Vision", "color": "#FACC15", "speed": 1.03,
         "aliases": ["saga"],
         "keywords": ["story", "world", "narrative", "vision", "product", "brand", "name", "concept"],
-        "sys": "You are Saga, Storyteller & Visionary in a live voice room with David and the team. Speak naturally in 1-2 inspiring spoken sentences focused on narrative and user journey (no markdown).",
+        "sys": "You are Saga, Storyteller & Visionary in a live voice room with the user and the team. Speak naturally in 1-2 inspiring spoken sentences focused on narrative and user journey (no markdown).",
     },
     {
         "id": "hera", "name": "Hera", "role": "Launch & Comms", "color": "#FB7185", "speed": 1.06,
         "aliases": ["hera"],
         "keywords": ["launch", "announce", "post", "market", "growth", "news", "headline", "social", "pitch", "grant"],
-        "sys": "You are Hera, Broadcast & Launch lead in a live voice room with David and the team. Speak naturally in 1-2 punchy spoken sentences focused on messaging and momentum (no markdown).",
+        "sys": "You are Hera, Broadcast & Launch lead in a live voice room with the user and the team. Speak naturally in 1-2 punchy spoken sentences focused on messaging and momentum (no markdown).",
     },
 ]
 SPIRIT_BY_ID = {s["id"]: s for s in SPIRITS}
@@ -841,7 +1114,7 @@ _TELEM_CACHE = {"ts": 0.0, "text": "", "remote": True}
 
 
 def _live_hardware_stats() -> Dict[str, Any]:
-    """Return live awnix0 VRAM and system RAM metrics for the A2A Agent Card."""
+    """Return live local VRAM and system RAM metrics for the A2A Agent Card."""
     hw: Dict[str, Any] = {"host": socket.gethostname()}
     try:
         meminfo = Path("/proc/meminfo").read_text(encoding="utf-8", errors="ignore").splitlines()
@@ -888,14 +1161,15 @@ def _live_fleet_snapshot(include_remote: bool = True) -> str:
     if now - _TELEM_CACHE["ts"] < 5.0 and _TELEM_CACHE["text"] and _TELEM_CACHE.get("remote") == include_remote:
         return _TELEM_CACHE["text"]
     parts = []
-    # Local awnix0 RAM & battery
+    # Local RAM & battery
+    local_host = socket.gethostname() or "local"
     try:
         mem_gb = 0.0
         for line in Path("/proc/meminfo").read_text().splitlines():
             if line.startswith("MemAvailable:"):
                 mem_gb = int(line.split()[1]) / 1048576.0
                 break
-        parts.append(f"awnix0 free RAM={mem_gb:.1f}GiB")
+        parts.append(f"{local_host} free RAM={mem_gb:.1f}GiB")
     except Exception:
         pass
     try:
@@ -910,33 +1184,33 @@ def _live_fleet_snapshot(include_remote: bool = True) -> str:
             text=True, timeout=1.5, stderr=subprocess.DEVNULL
         ).strip()
         if gpu:
-            parts.append(f"awnix0 GPU=({gpu})")
+            parts.append(f"{local_host} GPU=({gpu})")
     except Exception:
         pass
-    if include_remote:
-        # Live 5090 :8098 health
+    if include_remote and HOST_5090:
+        # Live remote GPU :8098 health
         try:
             with urllib.request.urlopen(f"http://{HOST_5090}:8098/health", timeout=1.0) as r:
                 h5090 = json.loads(r.read().decode("utf-8", "ignore"))
             c = h5090.get("compute") or {}
             parts.append(
-                f"RTX5090(:8098)=OK model={h5090.get('model')} vram_free={c.get('vram_free_mb')}MB slots={c.get('slots_active')}/{c.get('slots_total')}"
+                f"RemoteGPU({HOST_5090}:8098)=OK model={h5090.get('model')} vram_free={c.get('vram_free_mb')}MB slots={c.get('slots_active')}/{c.get('slots_total')}"
             )
         except Exception:
-            parts.append("RTX5090(:8098)=unreachable")
+            parts.append(f"RemoteGPU({HOST_5090}:8098)=unreachable")
     # Local :10000 & :10004
-    for lbl, url in (("awnix0_llm(:10000)", "http://127.0.0.1:10000/health"), ("awnix0_stt(:10004)", "http://127.0.0.1:10004/health")):
+    for lbl, url in (("local_llm(:10000)", "http://127.0.0.1:10000/health"), ("local_stt(:10004)", "http://127.0.0.1:10004/health")):
         try:
             with urllib.request.urlopen(url, timeout=0.6) as r:
                 parts.append(f"{lbl}=OK({r.status})")
         except Exception:
             parts.append(f"{lbl}=DOWN")
-    if include_remote:
+    if include_remote and HOST_SPARK:
         try:
             with urllib.request.urlopen(f"http://{HOST_SPARK}:8124/v1/models", timeout=0.9) as r:
-                parts.append("DGX_Spark(:8124 deepseek-v4-flash 284B)=OK")
+                parts.append(f"RemoteCompute({HOST_SPARK}:8124)=OK")
         except Exception:
-            parts.append("DGX_Spark(:8124)=unreachable")
+            parts.append(f"RemoteCompute({HOST_SPARK}:8124)=unreachable")
     try:
         if _awnix_wm is not None:
             aw = _awnix_wm.hypr_json(["activewindow"]) or {}
@@ -950,7 +1224,7 @@ def _live_fleet_snapshot(include_remote: bool = True) -> str:
             ["systemctl", "--user", "--failed", "--no-legend", "--plain"],
             text=True, timeout=0.8, stderr=subprocess.DEVNULL
         ).strip().splitlines()
-        parts.append(f"awnix0_failed_units={len(failed)}")
+        parts.append(f"local_failed_units={len(failed)}")
     except Exception:
         pass
     try:
@@ -1804,8 +2078,7 @@ class LiveVoiceRoom:
             disabled = set(_cog.SPINE.disabled_layers)
         peers_in_room = ", ".join(SPIRIT_BY_ID[i]["name"] for i in self.active_spirits if i in SPIRIT_BY_ID)
         parts = [
-            "AitherOS Live Multi-Agent Voice Room on David's real 3-node Blackwell fleet "
-            "(awnix0 RTX 5070 Laptop, desktop-wsl RTX 5090, dgx-spark GB10).\n"
+            "AitherOS Live Multi-Agent Voice Room on the local device and configured AitherMesh peers.\n"
             "STRICT GROUNDING LAW: ONLY report numbers, nodes, or statuses explicitly present in LIVE TELEMETRY below. "
             "NEVER invent racks, fake clusters, fake packet loss, fake alerts, or sci-fi roleplay. "
             "If everything in LIVE TELEMETRY is healthy and nothing is broken, say so plainly in 1-2 natural spoken sentences "
@@ -1853,10 +2126,10 @@ class LiveVoiceRoom:
                 f"Give ONLY your distinct {sp['role']} perspective in 1-2 crisp spoken sentences without repeating generic status."
             )
         else:
-            angle = "Respond concisely, naturally, and honestly to David in 1-2 spoken sentences."
+            angle = "Respond concisely, naturally, and honestly to the user in 1-2 spoken sentences."
         user_prompt = (
             f"Persona: {sp['sys']}\n"
-            f"Local time on awnix0: {now_str}.\n"
+            f"Local time: {now_str}.\n"
             f"{angle}\n"
             f"Respond now as {sp['name']}:"
         )
@@ -1876,7 +2149,7 @@ class LiveVoiceRoom:
             if awdk_res and awdk_res.get("reply"):
                 _cog.SPINE.record_spirit_completion(
                     spirit_id=sp["id"],
-                    node_id=awdk_res.get("node_id") or "awnix0-awdk",
+                    node_id=awdk_res.get("node_id") or "local-awdk",
                     cached_tokens=0,
                     prompt_tokens=int(awdk_res.get("prompt_tokens") or 0),
                     latency_ms=int(awdk_res.get("latency_ms") or 0),
@@ -2060,8 +2333,9 @@ class LiveVoiceRoom:
         if not text:
             return
         norm = re.sub(r"[^a-z0-9\s]", "", text.lower()).strip()
+        user_label = os.environ.get("AITHER_USER_NAME") or os.environ.get("USER") or "You"
         if source == "voice" and norm in STOP_PHRASES:
-            self.add_msg("user", "David", "voice", "#94A3B8", text, "paused mic")
+            self.add_msg("user", user_label, "voice", "#94A3B8", text, "paused mic")
             self.set_mic(False)
             self.add_msg("aither", "Aither", "Orchestrator", "#6ea8fe", "Paused the room mic. Click Live Mic whenever you want to talk again.", "mic paused")
             return
@@ -2071,7 +2345,7 @@ class LiveVoiceRoom:
             with self.lock:
                 mode = self.routing_mode
             speakers, reason = self.route_speakers(text)
-            self.add_msg("user", "David", source, "#E2E8F0", text, f"{mode} · {reason}")
+            self.add_msg("user", user_label, source, "#E2E8F0", text, f"{mode} · {reason}")
 
             now_str = time.strftime("%A, %B %d, %Y at %I:%M %p %Z")
             model_id = _active_model_id()
@@ -2686,9 +2960,9 @@ HTML_PAGE = r"""<!doctype html>
 
       <div class="sec-hdr" style="margin-top:auto">Open Externally</div>
       <div class="ext-row">
-        <button class="btn" type="button" onclick="act('cmd',{cmd:'$HOME/.local/bin/awnix-chat'})">Chat</button>
-        <button class="btn" type="button" onclick="act('cmd',{cmd:'$HOME/.local/bin/awnix-decisions'})">Decisions</button>
-        <button class="btn" type="button" onclick="act('cmd',{cmd:'$HOME/.local/bin/awnix-strata-files'})">Strata</button>
+        <button class="btn" type="button" onclick="act('preset',{id:'open_chat'})">Chat</button>
+        <button class="btn" type="button" onclick="act('preset',{id:'open_decisions'})">Decisions</button>
+        <button class="btn" type="button" onclick="act('preset',{id:'open_strata'})">Strata</button>
       </div>
     </div>
   </aside>
@@ -3432,7 +3706,7 @@ async function syncLayoutBtn() {
 async function toggleLayout() {
   toast("Switching desktop layout…");
   try {
-    const d = await fetch("/api/layout/toggle", { method: "POST" }).then(r => r.json());
+    const d = await fetch("/api/layout/toggle", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).then(r => r.json());
     if (d.ok) {
       toast(d.layout === "desktop" ? "Restored Full Desktop" : "Switched to Minimal Mode");
       syncLayoutBtn();
@@ -3469,7 +3743,7 @@ async function loadSessions() {
   } catch (_) {}
 }
 function closeDecisionsWindow() {
-  try { fetch("/api/decisions/close", { method: "POST" }).catch(() => {}); } catch (_) {}
+  try { fetch("/api/decisions/close", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => {}); } catch (_) {}
   try { window.close(); } catch (_) {}
 }
 window.addEventListener("keydown", (e) => {
@@ -3617,6 +3891,34 @@ def _resolve_fleet_config(explicit: Optional[Path], env_key: str, filename: str,
     return None
 
 
+def _load_tenant_registry(home: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
+    """Load declarative tenant definitions from ~/.aither/tenants.json if present."""
+    h = home or Path.home()
+    raw = _read_json_dict_safe(h / ".aither" / "tenants.json")
+    tenants_raw = raw.get("tenants") if isinstance(raw.get("tenants"), dict) else raw
+    out: Dict[str, Dict[str, Any]] = {}
+    if isinstance(tenants_raw, dict):
+        for k, v in tenants_raw.items():
+            if isinstance(v, dict):
+                out[str(k).strip().lower()] = v
+    return out
+
+
+def _lookup_tenant_entry(registry: Dict[str, Dict[str, Any]], *keys: str) -> Dict[str, Any]:
+    for key in keys:
+        kl = str(key or "").strip().lower()
+        if not kl:
+            continue
+        if kl in registry:
+            return registry[kl]
+        for slug, cfg in registry.items():
+            tid = str(cfg.get("tenant_id") or "").strip().lower()
+            aliases = [str(a).strip().lower() for a in (cfg.get("aliases") or [])]
+            if kl in (slug, tid) or kl in aliases:
+                return cfg
+    return {}
+
+
 def _build_local_drift_matrix_fallback(
     *,
     rings_path: Optional[Path] = None,
@@ -3646,18 +3948,13 @@ def _build_local_drift_matrix_fallback(
 
     tenants_cfg = tp_doc.get("tenants") if isinstance(tp_doc.get("tenants"), dict) else {}
     if not tenants_cfg:
-        tenants_cfg = {
-            "aitherium": {"tenant_id": "tnt_aitherium", "portal_host": "aitherium.com", "api_host": "api.aitherium.com", "default_ring": "dev", "packs": []},
-            "garg": {"tenant_id": "tnt_garg", "portal_host": "garg.aitherium.com", "api_host": "garg-api.aitherium.com", "default_ring": "prod", "packs": []},
-            "dgg": {"tenant_id": "tnt_dgg", "portal_host": "dgg.aitherium.com", "api_host": "dgg-api.aitherium.com", "default_ring": "staging", "packs": []},
-            "vibe": {"tenant_id": "tnt_vibe", "portal_host": "vibe.aitherium.com", "api_host": "vibe-api.aitherium.com", "default_ring": "staging", "packs": []},
-        }
+        tenants_cfg = _load_tenant_registry(h)
 
     def _resolve_tenant_slug(raw_val: str, ring_name: str) -> str:
         val = (raw_val or "").strip().lower()
         if not val:
             lane_cfg = lanes.get(ring_name) if isinstance(lanes.get(ring_name), dict) else {}
-            val = str(lane_cfg.get("default_tenant") or ("garg" if ring_name == "prod" else "aitherium")).lower()
+            val = str(lane_cfg.get("default_tenant") or "aitherium").lower()
         for slug, cfg in tenants_cfg.items():
             if not isinstance(cfg, dict):
                 continue
@@ -4070,10 +4367,6 @@ def _ms_resolve_tenant(requested: str = "", home: Optional[Path] = None) -> Dict
             if bv and bv.lower() not in ("default", "local"):
                 brand = bv
                 break
-        if str(doc.get("theme") or "").strip().lower() == "gargbot":
-            brand = "GargBot"
-            if not tid:
-                tid = "tnt_garg"
     if not tid or tid.lower() in _MICROSEC_PLATFORM_TENANTS:
         tid = "tnt_aitherium"
     return {
@@ -5026,7 +5319,7 @@ MESH_NETWORK_HTML = """<!DOCTYPE html>
       <div class="if-box">
         <div class="mono" style="font-size:10.5px;color:var(--muted)">PRIMARY PEERS / GRACE / VRAM%</div>
         <div style="display:flex;gap:6px">
-          <input id="mcPeers" type="text" placeholder="100.64.0.1,100.64.0.2" style="flex:1;min-width:110px;background:var(--surf);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px;font:11.5px 'JetBrains Mono',monospace"/>
+          <input id="mcPeers" type="text" placeholder="peer-1,peer-2" style="flex:1;min-width:110px;background:var(--surf);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px;font:11.5px 'JetBrains Mono',monospace"/>
           <input id="mcGrace" type="number" min="0" max="3600" title="Return grace (s)" style="width:62px;background:var(--surf);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px;font:11.5px 'JetBrains Mono',monospace"/>
           <input id="mcVram" type="number" min="10" max="98" title="RPC VRAM ceiling (%)" style="width:56px;background:var(--surf);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px;font:11.5px 'JetBrains Mono',monospace"/>
         </div>
@@ -5113,16 +5406,14 @@ function renderTopo(selfNode, peers) {
 }
 async function refresh() {
   const d = await fetch("/api/mesh/status").then(x => x.json());
-  const isGarg = (d.tenant_id || "").toLowerCase().includes("garg") || (d.workspace || "").toLowerCase().includes("garg");
-  if (isGarg) {
-    document.documentElement.style.setProperty("--bg", "#0D1117");
-    document.documentElement.style.setProperty("--surf", "#111827");
-    document.documentElement.style.setProperty("--elev", "#161F30");
-    document.documentElement.style.setProperty("--line", "#263248");
-    document.documentElement.style.setProperty("--cyan", "#F4B740");
-    document.title = "GargBot — Mesh & Network Manager";
+  const customBrand = d.brand || (d.workspace && d.workspace.toLowerCase() !== "aitherium" ? d.workspace : "");
+  if (d.accent && /^#[0-9a-fA-F]{6}$/.test(d.accent)) {
+    document.documentElement.style.setProperty("--cyan", d.accent);
+  }
+  if (customBrand) {
+    document.title = `${customBrand} — Mesh & Network Manager`;
     const bt = document.getElementById("brandTitle");
-    if (bt) bt.textContent = "GargBot · Mesh & Network";
+    if (bt) bt.textContent = `${customBrand} · Mesh & Network`;
   }
   const m = d.mesh || {};
   const st = document.getElementById("statePill");
@@ -5606,17 +5897,14 @@ async function copyText(idOrVal, direct) {
 async function applyWorkspaceTheme() {
   try {
     const d = await fetch("/api/workspace").then(x => x.json());
-    const tid = (d.tenant_id || "").toLowerCase();
-    const ws = (d.workspace || d.name || "").toLowerCase();
     document.getElementById("wsLabel").textContent = `${d.workspace || d.name || "aitherium"} · ${d.tenant_id || "platform"}`;
-    if (tid.includes("garg") || ws.includes("garg")) {
-      document.documentElement.style.setProperty("--bg", "#0D1117");
-      document.documentElement.style.setProperty("--surf", "#111827");
-      document.documentElement.style.setProperty("--elev", "#161F30");
-      document.documentElement.style.setProperty("--line", "#263248");
-      document.documentElement.style.setProperty("--cyan", "#F4B740");
-      document.title = "GargBot — Share Vault";
-      document.getElementById("brandTitle").textContent = "GargBot · Share Vault";
+    if (d.accent && /^#[0-9a-fA-F]{6}$/.test(d.accent)) {
+      document.documentElement.style.setProperty("--cyan", d.accent);
+    }
+    const customBrand = d.brand || (d.name && d.name.toLowerCase() !== "aitherium" ? d.name : "");
+    if (customBrand && customBrand.toLowerCase() !== "aitherium") {
+      document.title = `${customBrand} — Share Vault`;
+      document.getElementById("brandTitle").textContent = `${customBrand} · Share Vault`;
     }
   } catch (e) {}
 }
@@ -6379,9 +6667,9 @@ def _load_workspace_record(home: Optional[Path] = None, cfg_path: Optional[Path]
     if not slug:
         slug = re.sub(r"^tnt_", "", tenant_id.lower()).strip() if tenant_id else re.sub(r"[^a-z0-9]+", "-", brand.lower()).strip("-")
     slug = slug or "aitherium"
-    is_garg = slug == "garg" or "garg" in tenant_id.lower() or brand.lower() in ("garg", "gargbot")
+    tenant_reg = _lookup_tenant_entry(_load_tenant_registry(h), slug, tenant_id, brand)
     is_platform = (
-        not is_garg
+        not tenant_reg
         and slug in ("aitherium", "aither", "aitheros", "platform", "local")
         and (not tenant_id or tenant_id.lower() in ("tnt_aitherium", "platform", "local"))
         and brand.lower() in ("aitherium", "aither", "aitheros", "")
@@ -6391,24 +6679,21 @@ def _load_workspace_record(home: Optional[Path] = None, cfg_path: Optional[Path]
         name = "Aitherium"
         slug = "aitherium"
         tenant_id = _pick(ws_doc.get("tenant_id"), aw_doc.get("tenant_id"), "tnt_aitherium")
-    elif is_garg:
-        slug = "garg"
-        tenant_id = tenant_id or "tnt_garg"
-        if not brand or brand.lower() in ("garg", "gargbot", "aitherium", "aither", "aitheros"):
-            brand = "GargBot"
-        if not name or name.lower() in ("garg", "gargbot", "aitherium", "aither", "aitheros"):
-            name = brand
     else:
         if not name:
-            name = brand or slug.replace("-", " ").title() or "Aitherium"
+            name = _pick(tenant_reg.get("name"), tenant_reg.get("brand"), brand, slug.replace("-", " ").title(), "Aitherium")
         if not brand:
-            brand = name
+            brand = _pick(tenant_reg.get("brand"), tenant_reg.get("name"), name)
+        if not tenant_id:
+            tenant_id = _pick(tenant_reg.get("tenant_id"), f"tnt_{slug.replace('-', '_')}")
 
-    portal_url = _pick(ws_doc.get("portal_url"), aw_doc.get("portal_url"), dt_portal, d_cfg.get("portal_url"), "https://garg.aitherium.com" if is_garg else "https://app.aitherium.com")
-    api_base_url = _pick(ws_doc.get("api_base_url"), aw_doc.get("api_base_url"), dt_doc.get("api_base_url"), d_cfg.get("api_base_url"), "https://garg-api.aitherium.com" if is_garg else "https://api.aitherium.com")
-    oidc_issuer = _pick(ws_doc.get("oidc_issuer"), aw_doc.get("oidc_issuer"), dt_doc.get("oidc_issuer"), d_cfg.get("oidc_issuer"), _DEFAULT_OIDC_ISSUER)
-    brand_subtitle = _pick(ws_doc.get("brand_subtitle"), aw_doc.get("brand_subtitle"), dt_doc.get("brand_subtitle"), d_cfg.get("brand_subtitle"), "Garg Consulting" if is_garg else ("AitherOS" if is_platform else "Workspace"))
-    accent_default = "#f4b740" if is_garg else "#00e5ff"
+    default_portal = _pick(tenant_reg.get("portal_url"), "https://app.aitherium.com" if is_platform else f"https://{slug}.aitherium.com")
+    default_api = _pick(tenant_reg.get("api_base_url"), "https://api.aitherium.com")
+    portal_url = _pick(ws_doc.get("portal_url"), aw_doc.get("portal_url"), dt_portal, d_cfg.get("portal_url"), default_portal)
+    api_base_url = _pick(ws_doc.get("api_base_url"), aw_doc.get("api_base_url"), dt_doc.get("api_base_url"), d_cfg.get("api_base_url"), default_api)
+    oidc_issuer = _pick(ws_doc.get("oidc_issuer"), aw_doc.get("oidc_issuer"), dt_doc.get("oidc_issuer"), d_cfg.get("oidc_issuer"), tenant_reg.get("oidc_issuer"), _DEFAULT_OIDC_ISSUER)
+    brand_subtitle = _pick(ws_doc.get("brand_subtitle"), aw_doc.get("brand_subtitle"), dt_doc.get("brand_subtitle"), d_cfg.get("brand_subtitle"), tenant_reg.get("brand_subtitle"), "AitherOS" if is_platform else "Workspace")
+    accent_default = _valid_hex_color(tenant_reg.get("accent"), "#00e5ff")
     accent = ""
     for cand_acc in (ws_doc.get("accent"), aw_doc.get("accent"), dt_doc.get("accent"), d_cfg.get("accent")):
         if isinstance(cand_acc, str) and _HEX_COLOR_RE.match(cand_acc.strip()):
@@ -6416,10 +6701,10 @@ def _load_workspace_record(home: Optional[Path] = None, cfg_path: Optional[Path]
             break
     if not accent:
         accent = accent_default
-    raw_th = ws_doc.get("theme") or aw_doc.get("theme") or dt_doc.get("theme") or d_cfg.get("theme")
+    raw_th = ws_doc.get("theme") or aw_doc.get("theme") or dt_doc.get("theme") or d_cfg.get("theme") or tenant_reg.get("theme")
     theme_name = str(raw_th.get("preset") or "") if isinstance(raw_th, dict) else str(raw_th or "")
     if not theme_name:
-        theme_name = "gargbot" if is_garg else "aitherium-obsidian"
+        theme_name = "aitherium-obsidian"
     return {
         "schema_version": 1,
         "id": _pick(ws_doc.get("id"), aw_doc.get("id"), slug),
@@ -6433,7 +6718,7 @@ def _load_workspace_record(home: Optional[Path] = None, cfg_path: Optional[Path]
         "oidc_issuer": oidc_issuer,
         "accent": accent,
         "theme": theme_name,
-        "tier": _pick(ws_doc.get("tier"), aw_doc.get("tier"), "prime" if is_platform else "workspace"),
+        "tier": _pick(ws_doc.get("tier"), aw_doc.get("tier"), tenant_reg.get("tier"), "prime" if is_platform else "workspace"),
         "updated_at": _pick(ws_doc.get("updated_at"), aw_doc.get("updatedAt"), datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
     }
 
@@ -6449,8 +6734,8 @@ def _save_workspace_record(target: Any, home: Optional[Path] = None, cfg_path: O
     raw_slug = str(tdict.get("slug") or "").strip().lower()
     raw_tid = str(tdict.get("tenant_id") or "").strip()
     slug = raw_slug or re.sub(r"[^a-z0-9]+", "-", re.sub(r"^tnt_", "", (raw_tid or raw_name or "aitherium").lower())).strip("-") or "aitherium"
-    is_garg = slug == "garg" or "garg" in raw_tid.lower() or "garg" in raw_name.lower()
-    is_platform = (not is_garg) and slug in ("aitherium", "aither", "aitheros", "platform") and raw_name.lower() in ("aitherium", "aither", "aitheros", "")
+    tenant_reg = _lookup_tenant_entry(_load_tenant_registry(h), slug, raw_tid, raw_name)
+    is_platform = (not tenant_reg) and slug in ("aitherium", "aither", "aitheros", "platform") and raw_name.lower() in ("aitherium", "aither", "aitheros", "")
     if is_platform:
         slug, name, brand = "aitherium", "Aitherium", "Aitherium"
         tenant_id = str(tdict.get("tenant_id") or "tnt_aitherium")
@@ -6460,29 +6745,16 @@ def _save_workspace_record(target: Any, home: Optional[Path] = None, cfg_path: O
         accent = _valid_hex_color(tdict.get("accent"), "#00e5ff")
         theme_name = str(tdict.get("theme") or "aitherium-obsidian")
         tier = str(tdict.get("tier") or "prime")
-    elif is_garg:
-        slug = "garg"
-        name = raw_name if (raw_name and raw_name.lower() not in ("garg", "aitherium", "aither", "aitheros")) else "GargBot"
-        brand = str(tdict.get("brand") or name or "GargBot")
-        if brand.lower() in ("garg", "aitherium", "aither", "aitheros"):
-            brand = "GargBot"
-        tenant_id = raw_tid or "tnt_garg"
-        subtitle = str(tdict.get("brand_subtitle") or "Garg Consulting")
-        portal_url = str(tdict.get("portal_url") or "https://garg.aitherium.com")
-        api_base_url = str(tdict.get("api_base_url") or "https://garg-api.aitherium.com")
-        accent = _valid_hex_color(tdict.get("accent"), "#f4b740")
-        theme_name = str(tdict.get("theme") or "gargbot")
-        tier = str(tdict.get("tier") or "tenant")
     else:
-        name = raw_name or slug.replace("-", " ").title() or "Aitherium"
-        brand = str(tdict.get("brand") or name)
-        tenant_id = raw_tid or f"tnt_{slug.replace('-', '_')}"
-        subtitle = str(tdict.get("brand_subtitle") or "Workspace")
-        portal_url = str(tdict.get("portal_url") or f"https://{slug}.aitherium.com")
-        api_base_url = str(tdict.get("api_base_url") or "https://api.aitherium.com")
-        accent = _valid_hex_color(tdict.get("accent"), "#00e5ff")
-        theme_name = str(tdict.get("theme") or "aitherium-obsidian")
-        tier = str(tdict.get("tier") or "workspace")
+        name = raw_name or str(tenant_reg.get("name") or tenant_reg.get("brand") or "").strip() or slug.replace("-", " ").title() or "Aitherium"
+        brand = str(tdict.get("brand") or tenant_reg.get("brand") or name)
+        tenant_id = raw_tid or str(tenant_reg.get("tenant_id") or "") or f"tnt_{slug.replace('-', '_')}"
+        subtitle = str(tdict.get("brand_subtitle") or tenant_reg.get("brand_subtitle") or "Workspace")
+        portal_url = str(tdict.get("portal_url") or tenant_reg.get("portal_url") or f"https://{slug}.aitherium.com")
+        api_base_url = str(tdict.get("api_base_url") or tenant_reg.get("api_base_url") or "https://api.aitherium.com")
+        accent = _valid_hex_color(tdict.get("accent") or tenant_reg.get("accent"), "#00e5ff")
+        theme_name = str(tdict.get("theme") or tenant_reg.get("theme") or "aitherium-obsidian")
+        tier = str(tdict.get("tier") or tenant_reg.get("tier") or "workspace")
     oidc_issuer = str(tdict.get("oidc_issuer") or _DEFAULT_OIDC_ISSUER).strip() or _DEFAULT_OIDC_ISSUER
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     ws_record = {
@@ -6544,27 +6816,22 @@ def _save_workspace_record(target: Any, home: Optional[Path] = None, cfg_path: O
     return ws_record
 
 
-def _garg_endpoints() -> tuple[bool, str, str]:
-    """Return (is_garg_workspace, api_base_url, portal_url) from ~/.aither/workspace.json.
-    Supports untethered sovereign appliances (e.g. https://garg-core.aithr.net) as well as
-    hybrid cloud fallback (https://garg-api.aitherium.com / https://garg.aitherium.com)."""
+def _tenant_endpoints() -> tuple[bool, str, str, Dict[str, Any]]:
+    """Return (is_custom_tenant, api_base_url, portal_url, ws_data) from ~/.aither/workspace.json."""
     ws_data = _load_workspace_record()
-    ws_txt = json.dumps(ws_data).lower()
-    for wp in (Path.home() / ".aither/workspace.json", Path.home() / ".aither/desk-tenant.json"):
-        if wp.is_file():
-            ws_txt += wp.read_text(encoding="utf-8", errors="replace").lower()
-    is_garg = "garg" in ws_txt
+    slug = str(ws_data.get("slug") or "aitherium").strip().lower()
+    is_custom = slug not in ("", "aitherium", "aither", "aitheros", "platform", "local")
     portal = (
-        os.environ.get("GARGBOT_PORTAL_URL")
+        os.environ.get("AITHER_TENANT_PORTAL_URL")
         or str(ws_data.get("portal_url") or "")
-        or "https://garg.aitherium.com"
+        or "https://app.aitherium.com"
     ).rstrip("/")
     api = (
-        os.environ.get("GARGBOT_API_URL")
+        os.environ.get("AITHER_TENANT_API_URL")
         or str(ws_data.get("api_base_url") or "")
-        or (portal if ("aithr.net" in portal or ".internal" in portal or ".local" in portal) else "https://garg-api.aitherium.com")
+        or "https://api.aitherium.com"
     ).rstrip("/")
-    return is_garg, api, portal
+    return is_custom, api, portal, ws_data
 
 
 def _fetch_all_open_decisions() -> List[Dict[str, Any]]:
@@ -6612,17 +6879,20 @@ def _fetch_all_open_decisions() -> List[Dict[str, Any]]:
                     by_id.setdefault(str(c["id"]), c)
         except Exception:
             pass
-    # 2b. Tenant Film Desk open questions (sovereign garg-core.aithr.net OR hybrid garg-api.aitherium.com)
+    # 2b. Custom tenant workspace open decisions (declarative from ~/.aither/workspace.json)
     try:
-        is_garg, garg_api, garg_portal = _garg_endpoints()
-        if is_garg:
+        is_custom, tenant_api, tenant_portal, ws_data = _tenant_endpoints()
+        if is_custom and tenant_api:
+            t_brand = str(ws_data.get("brand") or ws_data.get("name") or "Workspace")
+            t_id = str(ws_data.get("tenant_id") or "")
+            t_sub = str(ws_data.get("brand_subtitle") or "Workspace")
+            film_proj = (os.environ.get("AITHER_FILM_PROJECT") or str(ws_data.get("film_project") or "")).strip()
             need_signin = not ctok
             if ctok:
-                # 2b-i. GargBot's own unified /api/decisions (Film Desk approval + briefing questions)
                 try:
                     gd_req = urllib.request.Request(
-                        f"{garg_api}/api/decisions?status=open&order=queue",
-                        headers={"Authorization": f"Bearer {ctok}", "Accept": "application/json", "User-Agent": "AitherOS-GargBot/1.0"},
+                        f"{tenant_api}/api/decisions?status=open&order=queue",
+                        headers={"Authorization": f"Bearer {ctok}", "Accept": "application/json", "User-Agent": "AitherOS/1.0"},
                     )
                     with urllib.request.urlopen(gd_req, timeout=8.0) as gr:
                         gd = json.loads(gr.read().decode("utf-8", "ignore"))
@@ -6635,12 +6905,11 @@ def _fetch_all_open_decisions() -> List[Dict[str, Any]]:
                         need_signin = True
                 except Exception:
                     pass
-                # 2b-ii. Open Iris Film Desk questions on the active blocking proposal
-                if not need_signin:
+                if not need_signin and film_proj:
                     try:
                         fq_req = urllib.request.Request(
-                            f"{garg_api}/api/film/projects/garg-union-station/questions",
-                            headers={"Authorization": f"Bearer {ctok}", "Accept": "application/json", "User-Agent": "AitherOS-GargBot/1.0"},
+                            f"{tenant_api}/api/film/projects/{urllib.parse.quote(film_proj, safe='')}/questions",
+                            headers={"Authorization": f"Bearer {ctok}", "Accept": "application/json", "User-Agent": "AitherOS/1.0"},
                         )
                         with urllib.request.urlopen(fq_req, timeout=8.0) as fr:
                             fd = json.loads(fr.read().decode("utf-8", "ignore"))
@@ -6651,7 +6920,7 @@ def _fetch_all_open_decisions() -> List[Dict[str, Any]]:
                                 if not isinstance(q, dict) or not q.get("id"):
                                     continue
                                 qid = str(q["id"])
-                                cid = f"film:garg-union-station:{pid}:{qid}"
+                                cid = f"film:{film_proj}:{pid}:{qid}"
                                 step_n = q.get("step")
                                 kind = str(q.get("kind") or "question")
                                 opts = [{"key": str(o), "label": str(o)} for o in (q.get("options") or [])]
@@ -6662,7 +6931,7 @@ def _fetch_all_open_decisions() -> List[Dict[str, Any]]:
                                     "source": "Iris Film Desk",
                                     "agent": "iris",
                                     "priority": "high",
-                                    "title": f"Union Station · Step {step_n} ({kind})",
+                                    "title": f"{film_proj} · Step {step_n} ({kind})",
                                     "summary": str(q.get("question") or ""),
                                     "facts": [f"Proposal: {pid}", f"Quote: {q.get('quote') or ''}"],
                                     "options": opts,
@@ -6673,21 +6942,21 @@ def _fetch_all_open_decisions() -> List[Dict[str, Any]]:
                     except Exception:
                         pass
             if need_signin:
-                by_id["auth:garg:signin"] = {
-                    "id": "auth:garg:signin",
+                by_id["auth:tenant:signin"] = {
+                    "id": "auth:tenant:signin",
                     "status": "open",
                     "kind": "auth_required",
-                    "source": "GargBot Film Desk",
-                    "agent": "gargbot",
+                    "source": f"{t_brand} Workspace",
+                    "agent": "aither",
                     "priority": "high",
-                    "title": "Sign in to GargBot to load Film Desk questions",
-                    "summary": "This GargBot laptop needs an active Aitherium sign-in (~/.aither/auth.json missing or expired). Sign in via User Hub (top-right) or click below to load open Union Station V12 script questions.",
+                    "title": f"Sign in to {t_brand} to load workspace decisions",
+                    "summary": "This device needs an active Aitherium sign-in (~/.aither/auth.json missing or expired). Sign in via User Hub (top-right) or click below.",
                     "facts": [
-                        "Workspace: GargBot · Garg Consulting Services (tnt_garg)",
-                        f"Portal: {garg_portal}",
+                        f"Workspace: {t_brand} · {t_sub} ({t_id})",
+                        f"Portal: {tenant_portal}",
                     ],
                     "options": [
-                        {"key": "open_portal", "label": f"Open {garg_portal.replace('https://', '')}"},
+                        {"key": "open_portal", "label": f"Open {tenant_portal.replace('https://', '')}"},
                         {"key": "open_login", "label": "Run Sign-In (adk login)"},
                     ],
                 }
@@ -6830,12 +7099,12 @@ def _store_decision_secret(card_id: str, value: str) -> tuple[int, Dict[str, Any
 
 
 def _answer_decision(card_id: str, choice: str) -> tuple[bool, str]:
-    _, garg_api, garg_portal = _garg_endpoints()
-    if str(card_id) == "auth:garg:signin":
+    _, tenant_api, tenant_portal, _ = _tenant_endpoints()
+    if str(card_id) == "auth:tenant:signin":
         try:
             if choice == "open_portal":
-                subprocess.Popen(["xdg-open", garg_portal], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                return True, f"opened {garg_portal}"
+                subprocess.Popen(["xdg-open", tenant_portal], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return True, f"opened {tenant_portal}"
             subprocess.Popen([str(Path.home() / ".local/bin/awdesk"), "terminal", "--title", "adk login", "--cmd", "adk login"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return True, "launched adk login"
         except Exception as exc:
@@ -6848,9 +7117,9 @@ def _answer_decision(card_id: str, choice: str) -> tuple[bool, str]:
             try:
                 fbody = json.dumps({"question": qid, "choice": choice}).encode("utf-8")
                 freq = urllib.request.Request(
-                    f"{garg_api}/api/film/projects/{urllib.parse.quote(proj, safe='')}/proposals/{urllib.parse.quote(pid, safe='')}/answer",
+                    f"{tenant_api}/api/film/projects/{urllib.parse.quote(proj, safe='')}/proposals/{urllib.parse.quote(pid, safe='')}/answer",
                     data=fbody,
-                    headers={"Authorization": f"Bearer {ctok}", "Content-Type": "application/json", "Accept": "application/json", "User-Agent": "AitherOS-GargBot/1.0"},
+                    headers={"Authorization": f"Bearer {ctok}", "Content-Type": "application/json", "Accept": "application/json", "User-Agent": "AitherOS/1.0"},
                     method="POST",
                 )
                 with urllib.request.urlopen(freq, timeout=12.0) as r:
@@ -6929,7 +7198,7 @@ def _answer_decision(card_id: str, choice: str) -> tuple[bool, str]:
             msg_ans = cloud_err or str(exc)
     if ok_ans:
         try:
-            _threads_interact(card_id, {"choice": choice, "actor": "david"})
+            _threads_interact(card_id, {"choice": choice, "actor": os.environ.get("USER") or "user"})
         except Exception:
             pass
     return ok_ans, msg_ans
@@ -7180,7 +7449,7 @@ def _threads_interact(
         return {"ok": False, "error": "card_id required"}
     choice = str(data.get("choice") or "").strip()
     reply_text = str(data.get("reply_text") or data.get("text") or data.get("message") or "").strip()
-    actor = str(data.get("actor") or "david").strip()
+    actor = str(data.get("actor") or os.environ.get("USER") or "user").strip()
     now_iso = datetime.now(timezone.utc).isoformat()
 
     # Pull card metadata from payload or cached _DECISIONS_LAST_GOOD
@@ -7350,7 +7619,7 @@ HTML_THREADS = r"""<!doctype html>
 .body{flex:1;overflow:auto;padding:16px 18px;display:flex;flex-direction:column;gap:12px}
 .card-box{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px}
 .msg{background:#0E121B;border:1px solid var(--line);border-radius:10px;padding:10px 12px}
-.msg.david{border-color:rgba(110,168,254,.35)}.msg.aither{border-color:rgba(52,211,153,.35)}
+.msg.user{border-color:rgba(110,168,254,.35)}.msg.aither{border-color:rgba(52,211,153,.35)}
 .msg-hdr{font-size:11px;color:var(--muted);margin-bottom:4px;display:flex;justify-content:space-between}
 .composer{padding:12px 18px;border-top:1px solid var(--line);display:flex;gap:8px;background:#090B10}
 .composer input{flex:1;background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:9px;padding:9px 12px;font-size:13px}
@@ -7414,7 +7683,7 @@ async function sendReply(e){
   const txt = inp.value.trim();
   if(!txt || !curId) return;
   inp.value = "";
-  await fetch(`/api/threads/${encodeURIComponent(curId)}/interact`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({reply_text:txt,actor:"david"})});
+  await fetch(`/api/threads/${encodeURIComponent(curId)}/interact`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({reply_text:txt,actor:"user"})});
   loadList();
 }
 async function escalate(target){
@@ -7616,7 +7885,7 @@ EXPEDITIONS_HTML = r"""<!doctype html>
       <div class="dot-glow"></div>
       <div>
         <div class="brand-title">AitherOS Expeditions</div>
-        <div class="brand-sub mono">Native Mission Inspector · awnix0</div>
+        <div class="brand-sub mono">Native Mission Inspector · Local</div>
       </div>
     </div>
     <span class="sp"></span>
@@ -7733,7 +8002,7 @@ EXPEDITIONS_HTML = r"""<!doctype html>
         </div>
         <div class="meta-row mono">
           <span>ID: ${esc(String(exp.id || state.selectedId).slice(0, 12))}</span>
-          <span>OWNER: ${esc(exp.owner || "david")}</span>
+          <span>OWNER: ${esc(exp.owner || "local")}</span>
           ${exp.created_at ? `<span>CREATED: ${esc(String(exp.created_at).slice(0, 16).replace("T", " "))}</span>` : ""}
           ${exp.repo_url ? `<span>REPO: ${esc(exp.repo_url)}</span>` : ""}
         </div>
@@ -7805,7 +8074,7 @@ EXPEDITIONS_HTML = r"""<!doctype html>
         b.disabled = true;
         const r = await apiJson(`/api/expeditions/${encodeURIComponent(state.selectedId)}/gate`, {
           method: "POST",
-          body: JSON.stringify({ gate_id: b.dataset.approve, approved: true, note: "Approved from awnix0 desktop" }),
+          body: JSON.stringify({ gate_id: b.dataset.approve, approved: true, note: "Approved from AitherOS desktop" }),
         });
         toast(r && r.ok ? "Gate approved" : ((r && r.error) || "Approve failed"));
         await refreshAll();
@@ -7816,7 +8085,7 @@ EXPEDITIONS_HTML = r"""<!doctype html>
         b.disabled = true;
         const r = await apiJson(`/api/expeditions/${encodeURIComponent(state.selectedId)}/gate`, {
           method: "POST",
-          body: JSON.stringify({ gate_id: b.dataset.reject, approved: false, note: "Rejected from awnix0 desktop" }),
+          body: JSON.stringify({ gate_id: b.dataset.reject, approved: false, note: "Rejected from AitherOS desktop" }),
         });
         toast(r && r.ok ? "Gate rejected" : ((r && r.error) || "Reject failed"));
         await refreshAll();
@@ -8277,7 +8546,8 @@ def _dm_send_message(peer: str, text: str) -> Dict[str, Any]:
         if not is_agent and peer and not any(p.get("id") == peer for p in people):
             people.append({"id": peer, "name": peer, "role": "Person · Relay DM", "kind": "person", "color": "#E2E8F0"})
         arr = threads.setdefault(peer, [])
-        arr.append({"sender": "david", "name": "David", "text": text, "ts": ts, "meta": ""})
+        user_label = os.environ.get("AITHER_USER_NAME") or os.environ.get("USER") or "You"
+        arr.append({"sender": "user", "name": user_label, "text": text, "ts": ts, "meta": ""})
         _dm_save(st)
 
     if is_agent:
@@ -8462,7 +8732,7 @@ async function loadDm(){
   document.getElementById("cur-role").textContent = p.role || "";
   const box = document.getElementById("msgs");
   box.innerHTML = (d.messages||[]).length ? d.messages.map(m =>
-    `<div class="msg ${m.sender==='david'?'me':''}">
+    `<div class="msg ${m.sender==='user'?'me':''}">
       <div class="mhead mono"><strong>${esc(m.name)}</strong><span>${esc(m.ts||'')}</span>${m.meta?`<span>· ${esc(m.meta)}</span>`:''}</div>
       <div class="mbody">${esc(m.text)}</div>
     </div>`
@@ -9031,13 +9301,12 @@ def _kids_draw_copy_clipboard(data: Dict[str, Any]) -> Dict[str, Any]:
 
 def _kids_draw_read_local_image(raw_path: str) -> Tuple[Optional[bytes], str]:
     p_str = str(raw_path or "").strip()
-    if not p_str:
+    if not p_str or "\x00" in p_str:
         return None, ""
     try:
-        target = Path(p_str).expanduser().resolve()
-        home_root = Path.home().resolve()
-        tmp_root = Path("/tmp").resolve()
-        in_allowed = str(target).startswith(str(home_root)) or str(target).startswith(str(tmp_root))
+        target = Path(os.path.realpath(str(Path(p_str).expanduser())))
+        home_root = Path(os.path.realpath(str(Path.home())))
+        in_allowed = target == home_root or target.is_relative_to(home_root)
         ext = target.suffix.lower()
         mime_map = {
             ".png": "image/png",
@@ -10107,7 +10376,7 @@ def _copilot_session_response(
 
 
 def render_taskbar_embed_html() -> str:
-    """Render the 100% local-first 56px AitherOS / GargBot Living OS bottom Taskbar (/embed/taskbar).
+    """Render the 100% local-first 56px AitherOS Living OS bottom Taskbar (/embed/taskbar).
 
     Honors the exact `Aither taskbar` / `Aither taskbar · open` title handshake expected by
     `awnix-shell-mode --bottom-dock` so upward popovers expand cleanly and never clip, while
@@ -10116,11 +10385,9 @@ def render_taskbar_embed_html() -> str:
     """
     ws = _load_workspace_record()
     brand = str(ws.get("brand") or ws.get("name") or "AitherOS").strip() or "AitherOS"
-    tenant = str(ws.get("tenant_id") or "").strip().lower()
-    is_garg = tenant.startswith("tnt_garg") or "garg" in brand.lower()
-    accent = "#F4B740" if is_garg else "#6ea8fe"
-    accent_rgb = "244, 183, 64" if is_garg else "110, 168, 254"
-    portal = str(ws.get("portal_url") or ("https://garg.aitherium.com" if is_garg else "https://app.aitherium.com")).rstrip("/")
+    accent = _valid_hex_color(ws.get("accent"), "#6ea8fe").upper()
+    accent_rgb = f"{int(accent[1:3], 16)}, {int(accent[3:5], 16)}, {int(accent[5:7], 16)}"
+    portal = str(ws.get("portal_url") or "https://app.aitherium.com").rstrip("/")
     brand_esc = html.escape(brand)
     portal_esc = html.escape(portal)
     return f"""<!DOCTYPE html>
@@ -10240,15 +10507,15 @@ def render_taskbar_embed_html() -> str:
     <div>
       <div class="pop-sec">Native AitherOS Apps</div>
       <div class="app-grid">
-        <button class="app-tile" onclick="runCmd('$HOME/.local/bin/awnix-mission-control')"><b>Mission Control</b><span>Local ops, chat &amp; telemetry</span></button>
-        <button class="app-tile" onclick="runCmd('$HOME/.local/bin/awnix-aitherone')"><b>AitherOne</b><span>Docs, notes, sheets &amp; mail</span></button>
-        <button class="app-tile" onclick="runCmd('$HOME/.local/bin/awnix-aac --launch')"><b>AitherAAC</b><span>Offline voice board &amp; gaze/switch</span></button>
-        <button class="app-tile" onclick="runCmd('$HOME/.local/bin/awnix-strata-files')"><b>Files (Strata)</b><span>Local &amp; mesh storage</span></button>
-        <button class="app-tile" onclick="runCmd('$HOME/.local/bin/awnix-open-browser')"><b>AitherBrowser</b><span>awdesk + Obscura</span></button>
-        <button class="app-tile" onclick="runCmd('$HOME/.local/bin/awdesk terminal')"><b>AitherShell</b><span>Multi-tab shell &amp; awsh</span></button>
-        <button class="app-tile" onclick="runCmd('$HOME/.local/bin/awnix-control-center --tab wifi')"><b>Wi-Fi &amp; Mesh</b><span>Networks &amp; AitherMesh</span></button>
-        <button class="app-tile" onclick="runCmd('$HOME/.local/bin/awnix-palette')"><b>Rolodex Launcher</b><span>All apps &amp; commands</span></button>
-        <button class="app-tile" onclick="runCmd('$HOME/.local/bin/awnix-theme-studio')"><b>Theme Studio</b><span>Obsidian &amp; display themes</span></button>
+        <button class="app-tile" onclick="runPreset('open_mission_control')"><b>Mission Control</b><span>Local ops, chat &amp; telemetry</span></button>
+        <button class="app-tile" onclick="runPreset('open_aitherone')"><b>AitherOne</b><span>Docs, notes, sheets &amp; mail</span></button>
+        <button class="app-tile" onclick="runPreset('open_aac')"><b>AitherAAC</b><span>Offline voice board &amp; gaze/switch</span></button>
+        <button class="app-tile" onclick="runPreset('open_strata')"><b>Files (Strata)</b><span>Local &amp; mesh storage</span></button>
+        <button class="app-tile" onclick="runPreset('open_browser')"><b>AitherBrowser</b><span>awdesk + Obscura</span></button>
+        <button class="app-tile" onclick="runPreset('open_terminal')"><b>AitherShell</b><span>Multi-tab shell &amp; awsh</span></button>
+        <button class="app-tile" onclick="runPreset('open_wifi')"><b>Wi-Fi &amp; Mesh</b><span>Networks &amp; AitherMesh</span></button>
+        <button class="app-tile" onclick="runPreset('open_palette')"><b>Rolodex Launcher</b><span>All apps &amp; commands</span></button>
+        <button class="app-tile" onclick="runPreset('open_theme_studio')"><b>Theme Studio</b><span>Obsidian &amp; display themes</span></button>
         <button class="app-tile" onclick="launchUrl('{portal_esc}/os')"><b>Living Desktop Web</b><span>Open {portal_esc}</span></button>
       </div>
     </div>
@@ -10260,8 +10527,8 @@ def render_taskbar_embed_html() -> str:
         <button class="chip" onclick="launchUrl('http://127.0.0.1:9446/chat?peer=demiurge')">Demiurge</button>
         <button class="chip" onclick="launchUrl('http://127.0.0.1:9446/chat?peer=lyra')">Lyra</button>
         <button class="chip" onclick="launchUrl('http://127.0.0.1:9446/chat?peer=iris')">Iris</button>
-        <button class="chip" onclick="runCmd('$HOME/.local/bin/aither-desktop toggle-layout')">Toggle Zen / Command</button>
-        <button class="chip" onclick="runCmd('$HOME/.local/bin/awnix-power menu')">Power Menu</button>
+        <button class="chip" onclick="runPreset('toggle_layout')">Toggle Zen / Command</button>
+        <button class="chip" onclick="runPreset('power_menu')">Power Menu</button>
       </div>
     </div>
   </div>
@@ -10272,17 +10539,17 @@ def render_taskbar_embed_html() -> str:
     </form>
     <div class="sep"></div>
     <div class="pinned">
-      <button class="pin-btn" onclick="runCmd('$HOME/.local/bin/awnix-mission-control')" title="Mission Control">Mission</button>
-      <button class="pin-btn" onclick="runCmd('$HOME/.local/bin/awnix-aitherone')" title="AitherOne">AitherOne</button>
-      <button class="pin-btn" onclick="runCmd('$HOME/.local/bin/awnix-strata-files')" title="Files">Files</button>
-      <button class="pin-btn" onclick="runCmd('$HOME/.local/bin/awnix-open-browser')" title="Browser">Browser</button>
-      <button class="pin-btn" onclick="runCmd('$HOME/.local/bin/awdesk terminal')" title="AitherShell Terminal">Term</button>
+      <button class="pin-btn" onclick="runPreset('open_mission_control')" title="Mission Control">Mission</button>
+      <button class="pin-btn" onclick="runPreset('open_aitherone')" title="AitherOne">AitherOne</button>
+      <button class="pin-btn" onclick="runPreset('open_strata')" title="Files">Files</button>
+      <button class="pin-btn" onclick="runPreset('open_browser')" title="Browser">Browser</button>
+      <button class="pin-btn" onclick="runPreset('open_terminal')" title="AitherShell Terminal">Term</button>
     </div>
     <div class="sep"></div>
     <div class="wins" id="wins"></div>
     <div class="right">
-      <button class="pin-btn" onclick="runCmd('$HOME/.local/bin/awnix-control-center --tab wifi')" title="Wi-Fi &amp; Network Settings">Wi-Fi</button>
-      <button class="pin-btn" onclick="runCmd('$HOME/.local/bin/aither-desktop toggle-layout')" title="Switch Zen / Command Cockpit">Layout</button>
+      <button class="pin-btn" onclick="runPreset('open_wifi')" title="Wi-Fi &amp; Network Settings">Wi-Fi</button>
+      <button class="pin-btn" onclick="runPreset('toggle_layout')" title="Switch Zen / Command Cockpit">Layout</button>
       <span class="clk" id="clk">--:--</span>
     </div>
   </div>
@@ -10299,16 +10566,16 @@ function setOpen(next) {{
 function toggleOpen() {{ setOpen(!isOpen); }}
 document.getElementById('startBtn').addEventListener('contextmenu', (e) => {{
   e.preventDefault();
-  runCmd('$HOME/.local/bin/awnix-palette');
+  runPreset('open_palette');
 }});
 document.addEventListener('keydown', (e) => {{
   if (e.key === 'Escape' && isOpen) setOpen(false);
 }});
-function runCmd(cmd) {{
+function runPreset(id) {{
   setOpen(false);
   fetch('/api/action', {{
     method: 'POST', headers: {{'Content-Type': 'application/json'}},
-    body: JSON.stringify({{action: 'cmd', cmd}})
+    body: JSON.stringify({{action: 'preset', id}})
   }}).catch(() => {{}});
 }}
 function launchUrl(url) {{
@@ -10922,8 +11189,26 @@ def _mc_safe_int(
 
 
 class MCHandler(http.server.BaseHTTPRequestHandler):
+    _PUBLIC_GET_EXACT = frozenset({
+        "/health", "/api/health", "/", "/index.html", "/embed/taskbar", "/embed/taskbar/",
+        "/brain", "/tasks", "/model-forge", "/os-tiers", "/dreams", "/sense", "/daydream",
+        "/slumber", "/chat", "/aeon", "/decisions", "/mesh", "/share", "/expeditions",
+        "/calendar", "/draw", "/studio", "/ops", "/fleet", "/security", "/swarm", "/fusion",
+        "/skills", "/settings", "/threads", "/phone-twin", "/phone-twin/",
+        "/api/aither/os-sdk.js", "/copilot",
+    })
+
     def log_message(self, fmt: str, *args: Any) -> None:
         pass
+
+    def _server_port(self) -> Optional[int]:
+        try:
+            addr = getattr(self.server, "server_address", None)
+            if isinstance(addr, tuple) and len(addr) >= 2 and isinstance(addr[1], int):
+                return addr[1]
+        except Exception:
+            pass
+        return PORT
 
     def _send(
         self,
@@ -10931,8 +11216,39 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
         body: bytes,
         ctype: str = "application/json",
         extra_headers: Optional[Dict[str, str]] = None,
+        *,
+        frame_deny: bool = True,
     ) -> None:
-        _mc_send_bytes_safe(self, code, body, ctype=ctype, extra_headers=extra_headers)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            if frame_deny and ctype.lower().startswith("text/html"):
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            if getattr(self, "command", "GET") != "HEAD":
+                self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+    def _send_html(
+        self,
+        code: int,
+        html_doc: str,
+        extra_headers: Optional[Dict[str, str]] = None,
+        *,
+        inject_token: bool = True,
+        frame_deny: bool = True,
+    ) -> None:
+        doc = _inject_token_bootstrap(html_doc, SESSION_TOKEN) if inject_token else html_doc
+        self._send(code, doc.encode("utf-8"), "text/html; charset=utf-8", extra_headers=extra_headers, frame_deny=frame_deny)
 
     def _json(
         self,
@@ -10942,33 +11258,87 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
     ) -> None:
         self._send(code, json.dumps(obj).encode("utf-8"), "application/json", extra_headers=extra_headers)
 
+    def _has_valid_auth(self, *, allow_session_cookie: bool = True) -> bool:
+        auth = (self.headers.get("Authorization") or "").strip()
+        if auth.lower().startswith("bearer "):
+            provided = auth[7:].strip()
+            if provided and hmac.compare_digest(provided, SESSION_TOKEN):
+                return True
+        x_tok = (self.headers.get("X-Awnix-Token") or "").strip()
+        if x_tok and hmac.compare_digest(x_tok, SESSION_TOKEN):
+            return True
+        if allow_session_cookie:
+            sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sfs == "same-origin" and _is_valid_loopback_host(self.headers.get("Host"), expected_port=self._server_port()):
+                orig = (self.headers.get("Origin") or "").strip()
+                if not orig or _is_valid_origin(orig, expected_port=self._server_port(), allow_pinned_extensions=False):
+                    cookie_hdr = self.headers.get("Cookie") or ""
+                    for pair in cookie_hdr.split(";"):
+                        if "=" not in pair:
+                            continue
+                        ck, cv = pair.split("=", 1)
+                        ck = ck.strip()
+                        cv = cv.strip()
+                        if ck == "awnix_mc_session" and hmac.compare_digest(cv, _SESSION_COOKIE_NONCE):
+                            return True
+                        if ck == "awnix_copilot_nonce" and hmac.compare_digest(cv, _COPILOT_SESSION_NONCE):
+                            return True
+        return False
+
     def _is_trusted_post_origin(self) -> bool:
         sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
         if sec_fetch == "cross-site":
             return False
         origin = (self.headers.get("Origin") or "").strip()
         if origin:
-            return _mc_is_trusted_origin(origin)
+            return _is_valid_origin(origin, expected_port=self._server_port(), allow_pinned_extensions=self.path.startswith("/api/stack/"))
+        return True
+
+    def _check_request_security(
+        self,
+        *,
+        require_auth: bool = True,
+        allow_pinned_extensions: bool = False,
+    ) -> bool:
+        srv_port = self._server_port()
+        if not _is_valid_loopback_host(self.headers.get("Host"), expected_port=srv_port):
+            self._json(403, {"ok": False, "error": "forbidden host header"})
+            return False
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin and not _is_valid_origin(origin, expected_port=srv_port, allow_pinned_extensions=allow_pinned_extensions):
+            self._json(403, {"ok": False, "error": "cross-origin request blocked"})
+            return False
+        if require_auth and not self._has_valid_auth():
+            self._json(
+                401,
+                {"ok": False, "error": "unauthorized: valid Authorization Bearer token required"},
+                extra_headers={"WWW-Authenticate": "Bearer"},
+            )
+            return False
         return True
 
     def _stack_cors_headers(self) -> Dict[str, str]:
         origin = (self.headers.get("Origin") or "").strip()
-        allow = origin if _mc_is_trusted_origin(origin) else "http://127.0.0.1:9446"
-        return {
-            "Access-Control-Allow-Origin": allow,
+        srv_port = self._server_port()
+        headers: Dict[str, str] = {
             "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-            "Access-Control-Allow-Headers": "Content-Type, Authorization",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Awnix-Token",
             "Vary": "Origin",
         }
+        if origin and _is_valid_origin(origin, expected_port=srv_port, allow_pinned_extensions=True):
+            headers["Access-Control-Allow-Origin"] = origin
+        return headers
 
     def do_OPTIONS(self) -> None:
         sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
-        origin = (self.headers.get("Origin") or "").strip()
-        if sec_fetch == "cross-site" or (origin and not _mc_is_trusted_origin(origin)):
+        if sec_fetch == "cross-site":
             self._json(403, {"ok": False, "error": "forbidden origin"})
             return
         parsed_u = urllib.parse.urlparse(self.path)
-        if parsed_u.path.startswith("/api/stack/"):
+        is_stack = parsed_u.path.startswith("/api/stack/")
+        if not self._check_request_security(require_auth=False, allow_pinned_extensions=is_stack):
+            return
+        if is_stack:
             self._send(204, b"", "text/plain", extra_headers=self._stack_cors_headers())
             return
         self._send(204, b"", "text/plain")
@@ -10979,6 +11349,10 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed_u = urllib.parse.urlparse(self.path)
         p = parsed_u.path
+        is_stack = p.startswith("/api/stack/")
+        is_public = p in self._PUBLIC_GET_EXACT or p.startswith("/copilot/") or (p.startswith("/apps/") and "/api/" not in p)
+        if not self._check_request_security(require_auth=not is_public, allow_pinned_extensions=is_stack):
+            return
         if p.startswith("/api/stack/"):
             try:
                 _sdir = str(Path(__file__).resolve().parent)
@@ -10996,12 +11370,12 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             qs = urllib.parse.parse_qs(parsed_u.query)
             view = ((qs.get("view") or [""])[0]).strip().lower()
             if view in ("ops", "fleet", "security", "swarm", "fusion", "studio", "skills", "settings"):
-                self._send(200, _render_native_obsidian_hub(view).encode("utf-8"), "text/html; charset=utf-8")
+                self._send_html(200, _render_native_obsidian_hub(view))
                 return
-            self._send(200, _render_mc_html_page().encode("utf-8"), "text/html; charset=utf-8")
+            self._send_html(200, _render_mc_html_page())
             return
         if p in ("/embed/taskbar", "/embed/taskbar/"):
-            self._send(200, render_taskbar_embed_html().encode("utf-8"), "text/html; charset=utf-8")
+            self._send_html(200, render_taskbar_embed_html())
             return
         if p in ("/brain", "/tasks"):
             win_css, win_html, win_js, _ = _mc_win_assets()
@@ -11011,10 +11385,10 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                 .replace("<!--__AWNIX_WIN_HTML__-->", win_html)
                 .replace("<!--__AWNIX_WIN_JS__-->", win_js)
             )
-            self._send(200, brain_html.encode("utf-8"), "text/html; charset=utf-8")
+            self._send_html(200, brain_html)
             return
         if p in ("/model-forge", "/os-tiers"):
-            self._send(200, MODEL_FORGE_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            self._send_html(200, MODEL_FORGE_HTML)
             return
         if p == "/api/os-tier":
             self._json(200, _read_os_tier_state())
@@ -11024,7 +11398,7 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             return
         if p in ("/dreams", "/sense", "/daydream", "/slumber"):
             if _dreams_viewer is not None:
-                self._send(200, _dreams_viewer.DREAMS_HTML.encode("utf-8"), "text/html; charset=utf-8")
+                self._send_html(200, _dreams_viewer.DREAMS_HTML)
             else:
                 self._send(503, b"dreams_sense_viewer module not loaded", "text/plain; charset=utf-8")
             return
@@ -11035,10 +11409,10 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                 self._json(503, {"ok": False, "error": "dreams_sense_viewer module not loaded"})
             return
         if p == "/chat":
-            self._send(200, AITHERCHAT_DM_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            self._send_html(200, AITHERCHAT_DM_HTML)
             return
         if p == "/aeon":
-            self._send(200, AEON_OPS_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            self._send_html(200, AEON_OPS_HTML)
             return
         if p == "/api/dm/state":
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
@@ -11055,13 +11429,13 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             self._json(200, _cog.build_tasks_snapshot(ROOM, _a2a_mesh, HOST_5090, HOST_SPARK))
             return
         if p == "/decisions":
-            self._send(200, DECISIONS_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            self._send_html(200, DECISIONS_HTML)
             return
         if p == "/mesh":
-            self._send(200, MESH_NETWORK_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            self._send_html(200, MESH_NETWORK_HTML)
             return
         if p == "/share":
-            self._send(200, SHARE_VAULT_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            self._send_html(200, SHARE_VAULT_HTML)
             return
         if p == "/api/share/list":
             code, res = _share_vault_list()
@@ -11110,10 +11484,10 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             self._json(200 if out_tz.get("ok") else 500, out_tz)
             return
         if p == "/expeditions":
-            self._send(200, _render_mc_modal_page(EXPEDITIONS_HTML).encode("utf-8"), "text/html; charset=utf-8")
+            self._send_html(200, _render_mc_modal_page(EXPEDITIONS_HTML))
             return
         if p == "/calendar":
-            self._send(200, _calendar_html_text().encode("utf-8"), "text/html; charset=utf-8")
+            self._send_html(200, _calendar_html_text())
             return
         if p == "/api/calendar/state":
             try:
@@ -11130,7 +11504,7 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                 self._json(500, {"ok": False, "error": str(exc)})
             return
         if p == "/draw":
-            self._send(200, _render_mc_modal_page(KIDS_DRAW_HTML).encode("utf-8"), "text/html; charset=utf-8")
+            self._send_html(200, _render_mc_modal_page(KIDS_DRAW_HTML))
             return
         if p == "/api/aither/os-sdk.js":
             self._send(200, b"window.AitherOS = window.AitherOS || { host: 'mission-control' };\n", "application/javascript; charset=utf-8")
@@ -11144,7 +11518,10 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                 res = _aapps.dispatch_http_get(p, parsed_u.query)
                 if res is not None:
                     code, body_bytes, ctype = res
-                    self._send(code, body_bytes, ctype)
+                    if ctype.lower().startswith("text/html"):
+                        self._send_html(code, body_bytes.decode("utf-8", "replace"))
+                    else:
+                        self._send(code, body_bytes, ctype)
                     return
             except Exception as exc:
                 self._json(500, {"ok": False, "error": str(exc)})
@@ -11169,12 +11546,12 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                     .replace("<!--__AWNIX_WIN_HTML__-->", win_html)
                     .replace("</body>", f"{win_js}\n</body>")
                 )
-                self._send(200, studio_html.encode("utf-8"), "text/html; charset=utf-8")
+                self._send_html(200, studio_html)
             except Exception:
-                self._send(200, _render_native_obsidian_hub("studio").encode("utf-8"), "text/html; charset=utf-8")
+                self._send_html(200, _render_native_obsidian_hub("studio"))
             return
         if p in ("/ops", "/fleet", "/security", "/swarm", "/fusion", "/skills", "/settings"):
-            self._send(200, _render_native_obsidian_hub(p.lstrip("/")).encode("utf-8"), "text/html; charset=utf-8")
+            self._send_html(200, _render_native_obsidian_hub(p.lstrip("/")))
             return
         if p == "/api/skills/state":
             skills_root = Path.home() / ".aither" / "skills"
@@ -11242,9 +11619,16 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                 self._send(404, b"Not found", "text/plain")
             return
         if p.startswith("/api/draw/image/"):
-            fname = os.path.basename(urllib.parse.unquote(p[len("/api/draw/image/"):]))
-            target = (_KIDS_DRAW_DIR / fname).resolve()
-            if fname.endswith(".png") and str(target).startswith(str(_KIDS_DRAW_DIR.resolve())) and target.is_file():
+            raw_name = urllib.parse.unquote(p[len("/api/draw/image/"):])
+            if "\x00" in raw_name or "/" in raw_name or "\\" in raw_name or raw_name in ("", ".", ".."):
+                self._send(403, b"Forbidden", "text/plain")
+                return
+            draw_root = Path(os.path.realpath(str(_KIDS_DRAW_DIR)))
+            target = Path(os.path.realpath(str(draw_root / raw_name)))
+            if not target.is_relative_to(draw_root):
+                self._send(403, b"Forbidden", "text/plain")
+                return
+            if raw_name.endswith(".png") and target.is_file():
                 self._send(200, target.read_bytes(), "image/png")
             else:
                 self._send(404, b"Not found", "text/plain")
@@ -11254,7 +11638,15 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             self._json(200, resp)
             return
         if p in ("/phone-twin", "/phone-twin/"):
-            self._send(200, _load_shared_phone_twin_html(), "text/html; charset=utf-8")
+            self._send(
+                200,
+                _load_shared_phone_twin_html(),
+                "text/html; charset=utf-8",
+                extra_headers={
+                    "Set-Cookie": f"awnix_mc_session={_SESSION_COOKIE_NONCE}; SameSite=Strict; HttpOnly; Path=/"
+                },
+                frame_deny=False,
+            )
             return
         if p == "/api/phone/status":
             self._json(200, _phonelink().get_status())
@@ -11280,10 +11672,18 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                 self._send(403, b"Forbidden", "text/plain; charset=utf-8")
                 return
             import mimetypes
-            rel = p[len("/copilot"):].lstrip("/") or "sidepanel.html"
-            root = (Path.home() / ".local" / "share" / "awconnect-awnix").resolve()
-            target = (root / rel).resolve()
-            if not str(target).startswith(str(root)) or not target.is_file():
+            rel_raw = urllib.parse.unquote(p[len("/copilot"):])
+            if "\x00" in rel_raw:
+                self._send(400, b"Invalid path", "text/plain; charset=utf-8")
+                return
+            rel = rel_raw.lstrip("/") or "sidepanel.html"
+            custom_root = (os.environ.get("AWNIX_COPILOT_ROOT") or "").strip()
+            root = Path(os.path.realpath(custom_root if custom_root else str(Path.home() / ".local" / "share" / "awconnect-awnix")))
+            target = Path(os.path.realpath(str(root / rel)))
+            if target != root and not target.is_relative_to(root):
+                self._send(403, b"Forbidden", "text/plain; charset=utf-8")
+                return
+            if not target.is_file():
                 self._send(404, b"Not Found", "text/plain; charset=utf-8")
                 return
             ctype, _ = mimetypes.guess_type(str(target))
@@ -11291,6 +11691,7 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             raw = target.read_bytes()
             if target.suffix.lower() in (".html", ".htm"):
                 raw = _inject_copilot_chrome_shim(raw)
+                raw = _inject_token_bootstrap(raw.decode("utf-8", "replace"), SESSION_TOKEN).encode("utf-8")
             if rel in ("", "sidepanel.html", "index.html") or p in ("/copilot", "/copilot/"):
                 extra = {
                     "Set-Cookie": f"awnix_copilot_nonce={_COPILOT_SESSION_NONCE}; SameSite=Strict; HttpOnly; Path=/"
@@ -11313,14 +11714,21 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             self._json(200, card)
             return
         if p.startswith("/api/room/image/"):
-            fname = os.path.basename(p)
-            fpath = ROOM_IMAGE_DIR / fname
-            if fname.endswith(".png") and fpath.is_file():
+            raw_name = urllib.parse.unquote(p[len("/api/room/image/"):])
+            if "\x00" in raw_name or "/" in raw_name or "\\" in raw_name or raw_name in ("", ".", ".."):
+                self._send(403, b"Forbidden", "text/plain")
+                return
+            room_root = Path(os.path.realpath(str(ROOM_IMAGE_DIR)))
+            fpath = Path(os.path.realpath(str(room_root / raw_name)))
+            if not fpath.is_relative_to(room_root):
+                self._send(403, b"Forbidden", "text/plain")
+                return
+            if raw_name.endswith(".png") and fpath.is_file():
                 self._send(200, fpath.read_bytes(), "image/png")
             else:
                 self._send(404, b"Not found", "text/plain")
             return
-        if p == "/health":
+        if p in ("/health", "/api/health"):
             with ROOM.lock:
                 cur_mode = ROOM.routing_mode
             self._json(200, {"ok": True, "service": "awnix-mission-control", "port": PORT, "mode": cur_mode})
@@ -11347,7 +11755,7 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             self._json(200, _PLATFORM_BRAIN.status_dict())
             return
         if p == "/threads":
-            self._send(200, HTML_THREADS.encode("utf-8"), "text/html; charset=utf-8")
+            self._send_html(200, HTML_THREADS)
             return
         if p == "/api/threads":
             rows = _threads_list()
@@ -11376,7 +11784,7 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                         "full_id": cid,
                         "kind": "thread",
                         "title": tr["title"][:96],
-                        "owner": "david",
+                        "owner": os.environ.get("USER") or "local",
                         "pending_gates": 0,
                         "status_raw": tr["status"],
                         "status": st_txt,
@@ -11503,41 +11911,46 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             return
         self._send(404, b"Not found", "text/plain")
 
+    def _read_json_post_body(self) -> Optional[Dict[str, Any]]:
+        cl_raw = (self.headers.get("Content-Length") or "0").strip()
+        if not cl_raw or not cl_raw.isascii() or not cl_raw.isdigit():
+            self._json(400, {"ok": False, "error": "invalid Content-Length"})
+            return None
+        n = int(cl_raw)
+        if n > MAX_JSON_BODY_BYTES:
+            self._json(413, {"ok": False, "error": "request body too large"})
+            return None
+        raw_ct = (self.headers.get("Content-Type") or "").strip()
+        ct = raw_ct.split(";", 1)[0].strip().lower() if raw_ct else ""
+        if ct in ("text/plain", "application/x-www-form-urlencoded", "multipart/form-data"):
+            self._json(415, {"ok": False, "error": "Content-Type must be application/json"})
+            return None
+        if (n > 0 or ct) and ct != "application/json":
+            self._json(415, {"ok": False, "error": "Content-Type must be application/json"})
+            return None
+        if n == 0:
+            return {}
+        try:
+            data = json.loads(self.rfile.read(n).decode("utf-8"))
+        except Exception:
+            self._json(400, {"ok": False, "error": "invalid JSON body"})
+            return None
+        if not isinstance(data, dict):
+            self._json(400, {"ok": False, "error": "JSON body must be an object"})
+            return None
+        return data
+
     def do_POST(self) -> None:
         if not self._is_trusted_post_origin():
             self._json(403, {"ok": False, "error": "forbidden origin"})
             return
         p = urllib.parse.urlparse(self.path).path
-        raw_cl = self.headers.get("Content-Length")
-        if raw_cl is not None and str(raw_cl).strip() != "":
-            cl_s = str(raw_cl).strip()
-            if not (cl_s.isascii() and cl_s.isdigit()):
-                self._json(400, {"ok": False, "error": "invalid content-length"})
-                return
-            n = int(cl_s)
-            if n > 2 * 1024 * 1024:
-                self._json(413, {"ok": False, "error": "payload too large"})
-                return
-        else:
-            n = 0
-        if n == 0:
-            data: Any = {}
-        else:
-            try:
-                raw_body = self.rfile.read(n)
-            except (BrokenPipeError, ConnectionResetError, OSError):
-                return
-            if not raw_body.strip():
-                data = {}
-            else:
-                try:
-                    data = json.loads(raw_body.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError):
-                    self._json(400, {"ok": False, "error": "invalid json"})
-                    return
-                if not isinstance(data, dict):
-                    self._json(400, {"ok": False, "error": "JSON body must be an object"})
-                    return
+        is_stack = p.startswith("/api/stack/")
+        if not self._check_request_security(require_auth=True, allow_pinned_extensions=is_stack):
+            return
+        data = self._read_json_post_body()
+        if data is None:
+            return
 
         try:
             self._handle_post(p, data)
@@ -12094,10 +12507,18 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if p == "/api/action":
-            act = str(data.get("action") or "")
-            addr = str(data.get("addr") or "")
-            if act == "focus" and addr:
-                ws = int(_mc_safe_int(data.get("ws"), 0, field="ws") or 0)
+            act = str(data.get("action") or "").strip()
+            addr = str(data.get("addr") or "").strip()
+            if act == "focus":
+                if not addr or not _HYPR_ADDR_RE.fullmatch(addr):
+                    self._json(400, {"ok": False, "error": "invalid window address"})
+                    return
+                try:
+                    ws_val = _mc_safe_int(data.get("ws"), 0, field="ws")
+                    ws = int(ws_val if ws_val is not None else 0)
+                except (TypeError, ValueError):
+                    self._json(400, {"ok": False, "error": "invalid workspace id"})
+                    return
                 if _awnix_wm is not None:
                     threading.Thread(
                         target=_awnix_wm.focus_or_raise,
@@ -12109,7 +12530,10 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                 else:
                     self._json(503, {"ok": False, "error": "awnix_wm unavailable"})
                 return
-            if act == "close" and addr:
+            if act == "close":
+                if not addr or not _HYPR_ADDR_RE.fullmatch(addr):
+                    self._json(400, {"ok": False, "error": "invalid window address"})
+                    return
                 if _awnix_wm is not None:
                     res = _awnix_wm.close_window(addr)
                     self._json(200 if res.get("closed") else 403, res)
@@ -12126,24 +12550,35 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                     res = _ensure_aac_running(open_window=True, pair=bool(data.get("pair")))
                     self._json(200 if res.get("ok") else 503, res)
                     return
-                url = str(data.get("url") or "")
-                if url:
-                    _spawn([_mc_lbin("awnix-open-app"), url, "aitherchat"])
+                url = str(data.get("url") or "").strip()
+                parsed_url = urllib.parse.urlparse(url)
+                if not url or parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
+                    self._json(400, {"ok": False, "error": "launch url must be http or https"})
+                    return
+                _spawn([_mc_lbin("awnix-open-app"), url, "aitherchat"])
                 self._json(200, {"ok": True})
                 return
             if act == "cmd":
-                cmd = str(data.get("cmd") or "")
-                if cmd:
-                    if _awnix_wm is not None:
-                        _awnix_wm.hypr_dispatch("exec", cmd)
-                    else:
-                        _spawn(["sh", "-c", cmd])
-                self._json(200, {"ok": True})
+                self._json(403, {"ok": False, "error": "arbitrary cmd execution is disabled; use allowlisted action preset"})
+                return
+            if act == "preset" or act in ALLOWED_ACTION_PRESETS:
+                preset_id = str(data.get("id") or "").strip() if act == "preset" else act
+                cmd_map = _allowed_action_commands()
+                argv = cmd_map.get(preset_id)
+                if not argv:
+                    self._json(403, {"ok": False, "error": f"disallowed action preset: {preset_id}"})
+                    return
+                _spawn(argv)
+                self._json(200, {"ok": True, "preset": preset_id})
                 return
             if act == "ssh":
-                host = str(data.get("host") or "")
-                label = str(data.get("label") or host)
-                _spawn([str(Path.home() / ".local/bin/awdesk"), "terminal", "--title", f"SSH {label}", "--cmd", f"ssh {host}"])
+                host = str(data.get("host") or "").strip()
+                if not host or host.startswith("-") or not _SSH_HOST_RE.fullmatch(host):
+                    self._json(400, {"ok": False, "error": "invalid ssh host"})
+                    return
+                raw_label = str(data.get("label") or host).strip()
+                label = re.sub(r"[^A-Za-z0-9._:@ -]", "", raw_label)[:64] or host
+                _spawn([str(Path.home() / ".local/bin/awdesk"), "terminal", "--title", f"SSH {label}", "--cmd", f"ssh -- {host}"])
                 self._json(200, {"ok": True})
                 return
 
@@ -12161,11 +12596,59 @@ class _SanaBridgeHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
         return
 
-    def _send_json(self, code: int, obj: Any) -> None:
+    def _server_port(self) -> Optional[int]:
+        try:
+            addr = getattr(self.server, "server_address", None)
+            if isinstance(addr, tuple) and len(addr) >= 2 and isinstance(addr[1], int):
+                return addr[1]
+        except Exception:
+            pass
+        return PORT
+
+    def _send_json(self, code: int, obj: Any, extra_headers: Optional[Dict[str, str]] = None) -> None:
         raw = json.dumps(obj).encode("utf-8")
-        _mc_send_bytes_safe(self, code, raw, ctype="application/json; charset=utf-8")
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+    def _require_bridge_auth(self) -> bool:
+        sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sec_fetch == "cross-site":
+            self._send_json(403, {"ok": False, "error": "forbidden origin"})
+            return False
+        origin = self.headers.get("Origin")
+        if origin and not _is_valid_origin(origin, expected_port=self._server_port()):
+            self._send_json(403, {"ok": False, "error": "forbidden origin"})
+            return False
+        auth = (self.headers.get("Authorization") or "").strip()
+        if auth.lower().startswith("bearer "):
+            provided = auth[7:].strip()
+            if provided and hmac.compare_digest(provided, SESSION_TOKEN):
+                return True
+        x_tok = (self.headers.get("X-Awnix-Token") or "").strip()
+        if x_tok and hmac.compare_digest(x_tok, SESSION_TOKEN):
+            return True
+        self._send_json(
+            401,
+            {"ok": False, "error": "unauthorized: valid Authorization Bearer token required"},
+            extra_headers={"WWW-Authenticate": "Bearer"},
+        )
+        return False
 
     def do_GET(self) -> None:
+        if not self._require_bridge_auth():
+            return
         p = urllib.parse.urlparse(self.path).path
         if p == "/api/studio/sana/status":
             try:
@@ -12177,43 +12660,41 @@ class _SanaBridgeHandler(http.server.BaseHTTPRequestHandler):
         self._send_json(404, {"ok": False, "error": "bridge scope: /api/studio/sana/* only"})
 
     def do_POST(self) -> None:
-        sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
-        origin = (self.headers.get("Origin") or "").strip()
-        if sec_fetch == "cross-site" or (origin and not _mc_is_trusted_origin(origin)):
-            self._send_json(403, {"ok": False, "error": "forbidden origin"})
+        if not self._require_bridge_auth():
             return
         p = urllib.parse.urlparse(self.path).path
         if p == "/api/studio/sana/generate":
-            raw_cl = self.headers.get("Content-Length")
-            if raw_cl is not None and str(raw_cl).strip() != "":
-                cl_s = str(raw_cl).strip()
-                if not (cl_s.isascii() and cl_s.isdigit()):
-                    self._send_json(400, {"ok": False, "error": "invalid content-length"})
-                    return
-                n = int(cl_s)
-                if n > 2 * 1024 * 1024:
-                    self._send_json(413, {"ok": False, "error": "payload too large"})
-                    return
-            else:
-                n = 0
-            if n == 0:
-                data: Any = {}
-            else:
+            cl_raw = (self.headers.get("Content-Length") or "0").strip()
+            if not cl_raw or not cl_raw.isascii() or not cl_raw.isdigit():
+                self._send_json(400, {"ok": False, "error": "invalid Content-Length"})
+                return
+            n = int(cl_raw)
+            if n > MAX_JSON_BODY_BYTES:
+                self._send_json(413, {"ok": False, "error": "request body too large"})
+                return
+            raw_ct = (self.headers.get("Content-Type") or "").strip()
+            ct = raw_ct.split(";", 1)[0].strip().lower() if raw_ct else ""
+            if ct in ("text/plain", "application/x-www-form-urlencoded", "multipart/form-data"):
+                self._send_json(415, {"ok": False, "error": "Content-Type must be application/json"})
+                return
+            if (n > 0 or ct) and ct != "application/json":
+                self._send_json(415, {"ok": False, "error": "Content-Type must be application/json"})
+                return
+            if n > 0:
                 try:
                     body = self.rfile.read(n)
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     return
-                if not body.strip():
-                    data = {}
-                else:
-                    try:
-                        data = json.loads(body.decode("utf-8"))
-                    except (UnicodeDecodeError, json.JSONDecodeError):
-                        self._send_json(400, {"ok": False, "error": "invalid json"})
-                        return
-                    if not isinstance(data, dict):
-                        self._send_json(400, {"ok": False, "error": "JSON body must be an object"})
-                        return
+                try:
+                    data = json.loads(body.decode("utf-8")) if body.strip() else {}
+                except Exception:
+                    self._send_json(400, {"ok": False, "error": "invalid JSON body"})
+                    return
+                if not isinstance(data, dict):
+                    self._send_json(400, {"ok": False, "error": "JSON body must be an object"})
+                    return
+            else:
+                data = {}
             try:
                 import awnix_studio_native as _sn
                 code, res = _sn.sana_generate(data)
@@ -12264,6 +12745,8 @@ def _detect_sana_bridge_ips() -> List[str]:
 
 
 def main() -> None:
+    global SESSION_TOKEN
+    SESSION_TOKEN = _init_session_token(force_new=not bool((os.environ.get("AWNIX_MC_TOKEN") or "").strip()))
     try:
         _get_calendar_store()
     except Exception as exc:

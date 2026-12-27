@@ -169,9 +169,14 @@ elif [ -n "$SPARK_PROBE_BASE" ] && REMOTE_SPARK_MODEL="$(probe_remote_model "$SP
   DISPLAY_MODEL="$REMOTE_SPARK_MODEL"
   OFFLINE="0"
   _spark_host="${AWNIX_SPARK_HOST:-$(printf '%s' "$SPARK_PROBE_BASE" | sed -E 's#^https?://([^/:]+).*#\1#')}"
-  if [ -n "$_spark_host" ]; then
-    EXTRA_LINES="AITHER_APEX_LLM_URL=http://${_spark_host}:8131/v1
-AITHER_EMBED_URL=http://${_spark_host}:8229/v1"
+  _apex_url="${AWNIX_APEX_LLM_URL:-${_spark_host:+http://${_spark_host}:8131/v1}}"
+  _embed_url="${AWNIX_EMBED_URL:-${_spark_host:+http://${_spark_host}:8229/v1}}"
+  if [ -n "$_apex_url" ]; then
+    EXTRA_LINES="AITHER_APEX_LLM_URL=${_apex_url}"
+  fi
+  if [ -n "$_embed_url" ]; then
+    EXTRA_LINES="${EXTRA_LINES:+${EXTRA_LINES}
+}AITHER_EMBED_URL=${_embed_url}"
   fi
 elif [ -n "$HOST5090_PROBE_BASE" ] && REMOTE_5090_MODEL="$(probe_remote_model "$HOST5090_PROBE_BASE")" && [ -n "$REMOTE_5090_MODEL" ]; then
   LLM_URL="${HOST5090_PROBE_BASE}/v1"

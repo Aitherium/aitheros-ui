@@ -6,7 +6,7 @@
  * Implements the EXACT same window, virtual desktop, volume, audio-playback,
  * and installed-app contract as win-appbar.cjs / encasing-shell.cjs on Win32,
  * allowing ONE shared @aitherium/awkit-shell UI codebase to run identically on
- * Windows (awdesk) and Linux (awnix0 / Hyprland).
+ * Windows (awdesk) and Linux (awnix / Hyprland).
  */
 
 const fs = require("node:fs");

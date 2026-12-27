@@ -403,10 +403,10 @@ def test_mmo_hotbar_bridge_calibration_and_aither_click(tmp_path: Path, monkeypa
 
 
 def test_gargbot_shell_compact_height_scroll() -> None:
-    garg_src = (UI_ROOT / "packages/awkit-shell/surfaces/gargbot-shell.html").read_text(encoding="utf-8")
-    assert "@media (max-height: 600px)" in garg_src
-    assert "max-height: 100vh" in garg_src
-    assert "overflow-y: auto" in garg_src
+    tenant_src = (UI_ROOT / "packages/awkit-shell/surfaces/tenant-shell.html").read_text(encoding="utf-8")
+    assert "@media (max-height: 600px)" in tenant_src
+    assert "max-height: 100vh" in tenant_src
+    assert "overflow-y: auto" in tenant_src
 
 
 @pytest.mark.skipif(

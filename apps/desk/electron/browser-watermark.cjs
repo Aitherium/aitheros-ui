@@ -23,7 +23,7 @@ function dateOf(now = Date.now()) {
   return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
 }
 
-/** "david · acme · 2026-11-13": who is signed in, the workspace, the day. */
+/** "alice · acme · 2026-11-13": who is signed in, the workspace, the day. */
 function label({ user = "", tenant = "", now = Date.now() } = {}) {
   const printable = (ch) => ch.charCodeAt(0) >= 32 && ch.charCodeAt(0) !== 127;
   const clean = (s) => [...String(s || "")].filter(printable).join("").trim().slice(0, 80);

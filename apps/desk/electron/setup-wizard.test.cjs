@@ -358,7 +358,7 @@ test("buildSeed: password sudo needs a password; NOPASSWD and locked are explici
   assert.equal(locked.user.login_password, "locked");
   const hashed = buildSeed({ mode: "create", name: "alice" }, { passwordHash: "$6$x$y" });
   assert.equal(hashed.user.password_hash, "$6$x$y");
-  assert.equal(hashed.capability_packs[0], "customer-core");
+  assert.equal(hashed.capability_packs[0], "aither-core");
   assert.throws(() => buildSeed({ name: "a", sudo: "nopasswd", inference: { backend: "mesh", url: "javascript:x" } }), /http/);
 });
 
@@ -531,6 +531,206 @@ test("buildSeed carries validated local brain preset, model id, and companions",
   assert.match(html, /value="flagship"/);
   assert.match(html, /value="assistant"/);
   assert.doesNotMatch(html, /innerHTML/);
+});
+
+// ---- AUI-03 / AUI-06 / AUI-07: Offline skip-login, macOS DarwinRunner, Auth Order & Packaging ----
+const { DarwinRunner, createRunnerForPlatform } = require("./awnix-provision.cjs");
+const { resolveAuthProfile, WizardError } = require("./setup-wizard.cjs");
+
+test("apply without sign-in still rejects with not_signed_in unless explicitly skipped", async () => {
+  const runner = scriptedRunner({});
+  const wiz = new SetupWizard({ runner, homeDir: tmpHome() });
+  await assert.rejects(
+    wiz.apply({ mode: "create", name: "alice", password: "longenough1", sudo: "password" }),
+    (err) => err instanceof WizardError && err.code === "not_signed_in"
+  );
+});
+
+test("offline / skip-login flow passes login.mode=skip without writing auth.json or TOKEN_PATH", async () => {
+  const staged = {};
+  const runner = {
+    kind: "wsl", distro: "awnix",
+    run: async (cmd, opts = {}) => {
+      if (cmd[0] === "openssl") return { code: 0, stdout: "$6$salt$HASHEDVALUE\n", stderr: "" };
+      if (cmd[0] === "install") {
+        staged[cmd[cmd.length - 1]] = opts.input;
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("--seed")) {
+        const done = { event: "done", user: "alice", uid: 1000, sudo_mode: "password", signed_in: false, needs_restart: false, restart_reasons: [] };
+        if (opts.onStdoutLine) opts.onStdoutLine(JSON.stringify(done));
+        return { code: 0, stdout: JSON.stringify(done) + "\n", stderr: "" };
+      }
+      if (cmd[0] === "id") return { code: 0, stdout: "1000\n", stderr: "" };
+      if (cmd[0] === "cat" && cmd[1].endsWith("packs.json")) return { code: 0, stdout: JSON.stringify({ capability_profiles: ["aither-core"], packs: ["aither-core"] }), stderr: "" };
+      if (cmd[0] === "cat" && cmd[1].endsWith("agent.env")) return { code: 0, stdout: "AITHER_LLM_BACKEND=local\n", stderr: "" };
+      return { code: 0, stdout: "active\n", stderr: "" };
+    },
+    host: async () => ({ code: 0, stdout: "", stderr: "" }),
+  };
+
+  for (const mode of ["flag", "loginMode", "method"]) {
+    const h = tmpHome();
+    for (const k of Object.keys(staged)) delete staged[k];
+    const wiz = new SetupWizard({ runner, homeDir: h, platform: "linux" });
+    if (mode === "method") {
+      const ident = wiz.skipSignIn();
+      assert.equal(ident.skipped, true);
+    }
+    const ans = {
+      mode: "create", name: "alice", password: "longenough1", sudo: "password",
+      inference: { backend: "local" },
+      ...(mode === "flag" ? { skipLogin: true } : {}),
+      ...(mode === "loginMode" ? { loginMode: "skip" } : {}),
+    };
+    const res = await wiz.apply(ans);
+    assert.equal(res.skippedLogin, true);
+    const seed = JSON.parse(staged["/run/aither-setup/seed.json"]);
+    assert.deepEqual(seed.login, { mode: "skip" });
+    assert.deepEqual(seed.capability_packs, ["aither-core"]);
+    assert.equal(staged[TOKEN_PATH], undefined, "TOKEN_PATH must never be written on skip-login");
+    assert.equal(fs.existsSync(path.join(h, ".aither", "auth.json")), false, "auth.json must not be created when skipped");
+    const rows = await wiz.verify();
+    const authRow = rows.find((r) => r.id === "windows-auth");
+    assert.ok(authRow);
+    assert.equal(authRow.ok, null);
+    assert.match(authRow.detail, /skipped/i);
+  }
+});
+
+test("createRunnerForPlatform and macOS DarwinRunner offline & signed-in local-config flows", async () => {
+  assert.ok(createRunnerForPlatform("darwin") instanceof DarwinRunner);
+  assert.ok(createRunnerForPlatform("linux") instanceof LocalRunner);
+  assert.ok(createRunnerForPlatform("win32") instanceof WslRunner);
+  assert.equal(createRunnerForPlatform("freebsd"), null);
+
+  // 1. macOS offline (skip-login) flow
+  const macHome = tmpHome();
+  const catJson = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "vendor", "aither-setup", "aither-setup.json"), "utf8"));
+  const runner = new DarwinRunner({
+    homeDir: macHome,
+    user: "alice",
+    hostname: "macbook.local",
+    arch: "arm64",
+    which: (cmd) => (cmd === "awsh" ? "/usr/local/bin/awsh" : ""),
+    catalogue: {
+      default: catJson.default_capability_profiles,
+      profiles: Object.entries(catJson.capability_profiles).map(([id, v]) => ({ id, title: v.title })),
+      raw: catJson,
+    },
+  });
+  const wiz = new SetupWizard({ runner, homeDir: macHome, platform: "darwin" });
+  const pre = await wiz.preflight();
+  assert.equal(pre.ready, true);
+  assert.equal(pre.probe.platform, "darwin");
+  assert.equal(pre.probe.gpu, true);
+  assert.equal(pre.probe.suggestion.mode, "local");
+
+  const applied = await wiz.apply({
+    mode: "local", name: "alice", skipLogin: true, packs: ["aither-core"],
+    inference: { backend: "local", preset: "flagship" },
+  });
+  assert.equal(applied.needsRestart, false);
+  assert.equal(applied.skippedLogin, true);
+
+  const envFile = path.join(macHome, ".config", "aither", "agent.env");
+  const packsFile = path.join(macHome, ".aither", "packs.json");
+  const setupFile = path.join(macHome, ".aither", "setup.json");
+  for (const f of [envFile, packsFile, setupFile]) {
+    assert.equal(fs.existsSync(f), true, `missing ${f}`);
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(f).mode & 0o777, 0o600);
+    }
+  }
+  assert.equal(fs.existsSync(path.join(macHome, ".aither", "auth.json")), false);
+  const packsDoc = JSON.parse(fs.readFileSync(packsFile, "utf8"));
+  assert.deepEqual(packsDoc.packs, ["aither-core", "core-tools", "core-skills", "secrets-pack"]);
+  const setupDoc = JSON.parse(fs.readFileSync(setupFile, "utf8"));
+  assert.equal(setupDoc.platform, "darwin");
+  assert.equal(setupDoc.signed_in, false);
+  assert.equal(setupDoc.needs_restart, false);
+
+  const rows = await wiz.verify();
+  const byId = Object.fromEntries(rows.map((r) => [r.id, r]));
+  assert.equal(byId.setup.ok, true);
+  assert.equal(byId.packs.ok, true);
+  assert.equal(byId.awsh.ok, true);
+  assert.equal(byId["windows-auth"].ok, null);
+
+  // 2. macOS signed-in flow writes 0600 ~/.aither/auth.json
+  const macHome2 = tmpHome();
+  const runner2 = new DarwinRunner({ homeDir: macHome2, user: "alice", hostname: "macbook.local", arch: "arm64", which: () => "" });
+  const wiz2 = new SetupWizard({ runner: runner2, homeDir: macHome2, platform: "darwin" });
+  wiz2.sessions = {
+    desk: { access_token: "tok_mac_desk_12345678", user: { username: "alice" } },
+    awnix: { access_token: "tok_mac_awnix_12345678", user: { username: "alice" } },
+  };
+  await wiz2.apply({ mode: "local", name: "alice", packs: ["aither-core"], inference: { backend: "local" } });
+  const authPath = path.join(macHome2, ".aither", "auth.json");
+  assert.equal(fs.existsSync(authPath), true);
+  if (process.platform !== "win32") {
+    assert.equal(fs.statSync(authPath).mode & 0o777, 0o600);
+  }
+  const rows2 = await wiz2.verify();
+  assert.equal(rows2.find((r) => r.id === "windows-auth").ok, true);
+});
+
+test("resolveAuthProfile obeys Interface Contract §1 order (active_profile -> portal -> cloud -> local -> URL-keyed)", () => {
+  const store = {
+    version: 1,
+    active_profile: "custom",
+    profiles: {
+      "api.aitherium.com": { access_token: "tok_url" },
+      local: { access_token: "tok_local" },
+      cloud: { access_token: "tok_cloud" },
+      portal: { access_token: "tok_portal" },
+      custom: { access_token: "tok_custom" },
+    },
+  };
+  assert.equal(resolveAuthProfile(store).name, "custom");
+
+  delete store.profiles.custom;
+  assert.equal(resolveAuthProfile(store).name, "portal");
+
+  delete store.profiles.portal;
+  assert.equal(resolveAuthProfile(store).name, "cloud");
+
+  delete store.profiles.cloud;
+  assert.equal(resolveAuthProfile(store).name, "local");
+  assert.equal(resolveAuthProfile(store, { allowLocal: false }).name, "api.aitherium.com");
+});
+
+test("packaging, pack slugs, offline UI copy, license alignment, and setup-window portability", () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8"));
+  assert.equal(pkg.license, "LicenseRef-MITNC-1.0");
+  assert.ok(pkg.build.linux.extraResources.some((r) => r.to === "aither-setup/aither-setup.py"));
+  assert.ok(pkg.build.linux.extraResources.some((r) => r.to === "aither-setup/aither-setup.json"));
+  assert.ok(pkg.build.mac.extraResources.some((r) => r.to === "aither-setup/aither-setup.json"));
+
+  const seed = buildSeed({ name: "alice", sudo: "nopasswd", locked: true });
+  assert.deepEqual(seed.capability_packs, ["aither-core"]);
+
+  const html = fs.readFileSync(path.join(__dirname, "setup-window.html"), "utf8");
+  assert.match(html, /Skip sign-in \(Local-Only\)/);
+  assert.match(html, /api\.skipSignIn/);
+  assert.doesNotMatch(html, /customer-core/);
+
+  const preloadSrc = fs.readFileSync(path.join(__dirname, "setup-preload.cjs"), "utf8");
+  assert.match(preloadSrc, /skipSignIn:\s*\(\)\s*=>\s*ipcRenderer\.invoke\("desk:setup-skip-signin"\)/);
+
+  const winSrc = fs.readFileSync(path.join(__dirname, "setup-window.cjs"), "utf8");
+  assert.doesNotMatch(winSrc, /AitherOS-Fresh/);
+  assert.match(winSrc, /function catalogueSource\(/);
+
+  const setupPyPath = path.join(__dirname, "..", "vendor", "aither-setup", "aither-setup.py");
+  if (process.platform !== "win32") {
+    assert.ok((fs.statSync(setupPyPath).mode & 0o111) !== 0, "vendored aither-setup.py must be executable");
+  }
+
+  const themePkg = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "..", "..", "packages", "awkit-theme", "package.json"), "utf8"));
+  assert.equal(themePkg.license, "LicenseRef-MITNC-1.0");
+  assert.equal(themePkg.exports["./awkit-vars.css"], "./awkit-vars.css");
+  assert.equal(themePkg.exports["."], "./ThemeProvider.tsx");
 });
 
 test("UI-02: preflight detects wslMissing and distroMissing without offering installEngine", async () => {
@@ -722,7 +922,7 @@ test("T5-B05: Provisioner.verify never passes curl -k/--insecure and rejects inv
   assert.equal(badRows.find((r) => r.id === "backend").ok, false);
 });
 
-test("T5-B02: setup-window IPC handlers reject foreign event.sender across all 8 desk:setup-* channels", async () => {
+test("T5-B02: setup-window IPC handlers reject foreign event.sender across all desk:setup-* channels", async () => {
   const Module = require("node:module");
   const handles = new Map();
   const listeners = new Map();
@@ -771,6 +971,7 @@ test("T5-B02: setup-window IPC handlers reject foreign event.sender across all 8
       "desk:setup-preflight",
       "desk:setup-install-engine",
       "desk:setup-signin",
+      "desk:setup-skip-signin",
       "desk:setup-apply",
       "desk:setup-restart",
       "desk:setup-verify",

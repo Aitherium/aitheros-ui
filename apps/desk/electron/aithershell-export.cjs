@@ -107,16 +107,9 @@ function expandToAspect(box, frameWidth, frameHeight, targetWidth, targetHeight,
 }
 
 function shellAssetsDir() {
-  // C:\AitherOS-Fresh is the canonical deploy root (this repo's own storage-topology
-  // doctrine); D:\AitherOS-Fresh is a data-drive copy that can silently drift or miss
-  // newer files. Both happened to exist with the same contents when this was found
-  // 2026-08-24, so the old D: default never visibly failed — flagged in agent-avatars.cjs
-  // while fixing a related "wrong-drive default" there, fixed here too. AITHERSHELL_ASSETS
-  // still overrides for a machine laid out differently.
-  return (
-    process.env.AITHERSHELL_ASSETS ||
-    path.join("C:", "AitherOS-Fresh", ".PRODUCTS", ".AITHERSHELL", "cli", "assets")
-  );
+  if (process.env.AITHERSHELL_ASSETS) return process.env.AITHERSHELL_ASSETS;
+  const root = (process.env.AITHEROS_ROOT || process.env.AITHER_REPO_ROOT || "").trim();
+  return root ? path.join(root, ".PRODUCTS", ".AITHERSHELL", "cli", "assets") : "";
 }
 
 function sleep(ms) {

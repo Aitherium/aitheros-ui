@@ -14,11 +14,11 @@ const path = require("node:path");
 const { execFile } = require("node:child_process");
 const { BrowserWindow, ipcMain, shell } = require("electron");
 const { resolveFleetDistro } = require("./fleet-distro.cjs");
-const { WslRunner, LocalRunner, spawnRun, fallbackCycle, isAwnixHost, resolveSetupTarget, parseWslList } = require("./awnix-provision.cjs");
+const { createRunnerForPlatform, spawnRun, fallbackCycle, isAwnixHost, resolveSetupTarget, parseWslList } = require("./awnix-provision.cjs");
 const { SetupWizard, maintenanceLock } = require("./setup-wizard.cjs");
 
 const REPO_ROOT = process.env.AITHER_REPO_ROOT || process.env.AITHEROS_ROOT || process.env.AITHEROS_REPO_ROOT || "";
-const REPO_TOOLS = process.env.AITHER_REPO_TOOLS || (REPO_ROOT ? path.join(REPO_ROOT, "AitherOS", "dev", "tools") : "");
+const REPO_TOOLS = process.env.AITHER_TOOLS_DIR || process.env.AITHER_REPO_TOOLS || (REPO_ROOT ? path.join(REPO_ROOT, "AitherOS", "dev", "tools") : "");
 const FLEET_HOST_SCRIPT = process.env.AWDESK_FLEET_HOST_SCRIPT || (REPO_TOOLS ? path.join(REPO_TOOLS, "fleet_host.py") : "");
 const AW_OPS_SCRIPT = REPO_TOOLS ? path.join(REPO_TOOLS, "aw_ops.py") : "";
 const PYTHON = process.env.AWDESK_PYTHON || (process.platform === "win32" ? "python" : "python3");
@@ -42,18 +42,33 @@ function execFileP(file, args, opts = {}) {
   });
 }
 
-/** The engine this desk can push into an image that lacks a new-enough aither-setup. */
-function engineSource() {
-  const candidates = [
+/** Candidate directories that may contain aither-setup resources. */
+function setupResourceDirs() {
+  return [
     process.resourcesPath && path.join(process.resourcesPath, "aither-setup"),
     path.join(__dirname, "..", "vendor", "aither-setup"),
     path.join(__dirname, "..", "..", "standalone", "bootc"),
   ].filter(Boolean);
-  for (const dir of candidates) {
+}
+
+/** The engine this desk can push into an image that lacks a new-enough aither-setup. */
+function engineSource() {
+  for (const dir of setupResourceDirs()) {
     const script = path.join(dir, "aither-setup.py");
     const catalogue = path.join(dir, "aither-setup.json");
     if (fs.existsSync(script) && fs.existsSync(catalogue)) {
       return { script: fs.readFileSync(script, "utf8"), catalogue: fs.readFileSync(catalogue, "utf8") };
+    }
+  }
+  return null;
+}
+
+/** Bundled aither-setup.json catalogue, even on platforms (e.g. packaged macOS) without aither-setup.py. */
+function catalogueSource() {
+  for (const dir of setupResourceDirs()) {
+    const catalogue = path.join(dir, "aither-setup.json");
+    if (fs.existsSync(catalogue)) {
+      return fs.readFileSync(catalogue, "utf8");
     }
   }
   return null;
@@ -74,7 +89,9 @@ function setupLock() {
     },
     async release() {
       await m.release();
-      if (claimId && AW_OPS_SCRIPT) await execFileP(PYTHON, [AW_OPS_SCRIPT, "release", claimId]);
+      if (claimId && AW_OPS_SCRIPT && fs.existsSync(AW_OPS_SCRIPT)) {
+        await execFileP(PYTHON, [AW_OPS_SCRIPT, "release", claimId]);
+      }
       claimId = "";
     },
   };
@@ -105,9 +122,27 @@ function makeCycle(runner) {
 }
 
 function makeRunner() {
-  if (process.platform === "win32") return new WslRunner({ distro: resolveFleetDistro().name });
-  if (process.platform === "linux" && isAwnixHost()) return new LocalRunner();
-  return null;
+  const engine = engineSource();
+  const catText = (engine && engine.catalogue) || catalogueSource();
+  let catalogue = null;
+  if (catText) {
+    try {
+      const doc = JSON.parse(catText);
+      const defList = Array.isArray(doc.default_capability_profiles) && doc.default_capability_profiles.length
+        ? doc.default_capability_profiles
+        : ["aither-core"];
+      catalogue = {
+        default: defList,
+        profiles: Object.entries(doc.capability_profiles || {}).map(([id, v]) => ({ id, title: v.title || id })),
+        raw: doc,
+      };
+    } catch { /* fallback inside DarwinRunner */ }
+  }
+  if (process.platform === "linux" && !isAwnixHost()) return null;
+  return createRunnerForPlatform(process.platform, {
+    distro: process.platform === "win32" ? resolveFleetDistro().name : undefined,
+    catalogue,
+  });
 }
 
 function getWizard() {
@@ -153,6 +188,7 @@ function wireIpc() {
   ipcMain.handle("desk:setup-preflight", verb(() => need().preflight()));
   ipcMain.handle("desk:setup-install-engine", verb(() => need().installEngine()));
   ipcMain.handle("desk:setup-signin", verb(() => need().signIn()));
+  ipcMain.handle("desk:setup-skip-signin", verb(() => need().skipSignIn()));
   ipcMain.handle("desk:setup-apply", verb(async (answers) => {
     const a = answers && typeof answers === "object" ? { ...answers } : {};
     try {

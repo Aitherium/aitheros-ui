@@ -15,7 +15,7 @@
  * awsh tab in that folder (aither://terminal/?harness=...&cwd=...), a PR opens as a web
  * tab. Nothing here commits, pushes or merges.
  *
- * Last result first (owner screenshot 2026-11-16: the C:\AitherOS-Fresh card sat on a
+ * Last result first (measured 2026-11-16: a large monorepo card sat on a
  * bare "reading..." while `awgit state` counted 1,264 changed files). Every good read is
  * remembered (and kept next to the folder list, so a restart has it too); the page shows
  * it at once, with its age, and refreshes in the background. A repo never read before

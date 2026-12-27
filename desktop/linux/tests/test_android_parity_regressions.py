@@ -32,15 +32,15 @@ def test_invalid_mesh_target_does_not_overwrite_saved_target_to_auto():
     mod = _load_cc()
     with tempfile.TemporaryDirectory(prefix="awnix-mesh-reg-") as td:
         home = Path(td)
-        ok_res = mod.write_mesh_target("dgx-spark", "heavy-moe", home=home)
+        ok_res = mod.write_mesh_target("pc", "heavy-moe", home=home)
         assert ok_res["ok"] is True
-        assert ok_res["target"] == "dgx-spark"
+        assert ok_res["target"] == "pc"
 
         bad_res = mod.write_mesh_target("bogus-node", home=home)
         assert bad_res["ok"] is False
         assert "invalid mesh target" in str(bad_res.get("error") or "")
         persisted = mod.read_mesh_target(home=home)
-        assert persisted["target"] == "dgx-spark"
+        assert persisted["target"] == "pc"
         assert persisted["posture"] == "heavy-moe"
 
 
@@ -123,7 +123,7 @@ const {{ createEncasingShell }} = require({json.dumps(str(encasing_cjs))});
     getNeedsYou: () => [],
     readTelemetry: () => ({{}}),
   }});
-  sh1.openGargbot();
+  sh1.openTenantShell();
   const mcExec1 = handles1.get("aither-shell:mc-exec");
   const mcSnap1 = handles1.get("aither-shell:mc-snapshot");
 
@@ -159,7 +159,7 @@ const {{ createEncasingShell }} = require({json.dumps(str(encasing_cjs))});
     getNeedsYou: () => [],
     readTelemetry: () => ({{}}),
   }});
-  sh2.openGargbot();
+  sh2.openTenantShell();
   const mcExec2 = handles2.get("aither-shell:mc-exec");
   const bypass2 = await mcExec2(null, "hearth.consent child_device=false profile_kind=owner calendar_read_only=true");
   assert.equal(bypass2.ok, false);

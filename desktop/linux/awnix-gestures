@@ -3878,17 +3878,29 @@ def trigger_swipe(
                 _carry_target_window_workspace(+1, source="SUPER+3F", ws_before=ws_before)
             elif d == "U":
                 _osd("↗ Mesh Send / Strata Files")
-                hypr_dispatch(
-                    "exec",
-                    "bash -lc 'txt=$(wl-paste -n 2>/dev/null || true); "
-                    "if [ -n \"$txt\" ]; then "
-                    "  f=/tmp/awnix-mesh-send-$(date +%s).txt; printf \"%s\" \"$txt\" > \"$f\"; "
-                    "  tailscale file cp \"$f\" desktop-wsl: >/dev/null 2>&1 || true; "
-                    "  notify-send -a awnix \"Mesh Send -> desktop-wsl\" \"${txt:0:120}\"; "
-                    "else "
-                    f"  {_bin('awnix-strata-files')}; "
-                    "fi'",
-                )
+                mesh_peer = (os.environ.get("AITHER_MESH_SEND_PEER") or "").strip()
+                if not mesh_peer:
+                    try:
+                        _mcfg = Path.home() / ".aither" / "mesh.json"
+                        if _mcfg.is_file():
+                            _mdoc = json.loads(_mcfg.read_text(encoding="utf-8"))
+                            mesh_peer = str((_mdoc or {}).get("default_send_peer") or "").strip()
+                    except Exception:
+                        mesh_peer = ""
+                if mesh_peer and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", mesh_peer):
+                    hypr_dispatch(
+                        "exec",
+                        f"bash -lc 'txt=$(wl-paste -n 2>/dev/null || true); "
+                        "if [ -n \"$txt\" ]; then "
+                        "  f=$(mktemp \"${XDG_RUNTIME_DIR:-/tmp}/awnix-mesh-send-XXXXXX.txt\"); printf \"%s\" \"$txt\" > \"$f\"; "
+                        f"  tailscale file cp \"$f\" {mesh_peer}: >/dev/null 2>&1 || true; "
+                        f"  notify-send -a awnix \"Mesh Send -> {mesh_peer}\" \"${{txt:0:120}}\"; "
+                        "else "
+                        f"  {_bin('awnix-strata-files')}; "
+                        "fi'",
+                    )
+                else:
+                    hypr_dispatch("exec", _bin("awnix-strata-files"))
             elif d == "D":
                 if bool(cfg.get("super_3f_down_close", True)):
                     if dy > 0 and dist >= SWIPE_CLOSE_FLICK_MIN_DIST:

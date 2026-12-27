@@ -3,8 +3,8 @@
 
 Features:
 - 100% portable `~` paths (zero hardcoded usernames or personal credentials).
-- Auto-detects workspace tenant (`tnt_garg` -> GargBot Slate+Gold `garg` skin +
-  `WESYN_TENANT=tnt_garg`; platform -> Aitherium Obsidian `aither` skin).
+- Auto-detects workspace tenant from ~/.aither/workspace.json & desktop.json
+  (custom tenant skin or platform Aitherium Obsidian `aither` skin).
 - Local-first LLM auto-probe (`:10000` awnix laptop RTX 5070 -> `:8150` Aither Router ->
   `:8126` desktop awzeal-d -> `:10004` UID 1001 laptop -> AitherMesh fallback).
 - Enables both `aitheros` (5 thin orchestrator tools) and `wesyn` (16 Wesyn Security,
@@ -18,6 +18,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import ssl
@@ -144,23 +145,6 @@ def detect_tenant(home: Optional[Path] = None) -> Dict[str, Any]:
             brand = str(doc.get("brand") or doc.get("name") or "").strip().lower()
 
     host = socket.gethostname().lower()
-    is_garg = (
-        slug == "garg"
-        or "garg" in tenant_id
-        or brand in ("garg", "gargbot")
-        or host.startswith("garg")
-        or "-garg" in host
-    )
-    if is_garg:
-        return {
-            "tenant_id": tenant_id or "tnt_garg",
-            "slug": "garg",
-            "brand": "GargBot",
-            "skin": "garg",
-            "ring": "prod",
-            "is_garg": True,
-            "plugins": ["aitheros", "wesyn"],
-        }
     is_uprize = (
         slug in ("uprize", "uprizeos", "rizeros")
         or "uprize" in tenant_id
@@ -175,8 +159,26 @@ def detect_tenant(home: Optional[Path] = None) -> Dict[str, Any]:
             "brand": "UprizeOS",
             "skin": "uprize",
             "ring": "staging",
-            "is_garg": False,
+            "is_custom_tenant": False,
             "is_uprize": True,
+            "plugins": ["aitheros", "wesyn"],
+        }
+    clean_slug = slug or re.sub(r"^tnt_", "", tenant_id)
+    if clean_slug and clean_slug not in ("aitherium", "aither", "aitheros", "platform", "local"):
+        disp_brand = ""
+        for doc in (ws_doc, aw_doc, dt_doc, desk_doc):
+            b = str(doc.get("brand") or doc.get("name") or "").strip()
+            if b:
+                disp_brand = b
+                break
+        return {
+            "tenant_id": tenant_id or f"tnt_{clean_slug}",
+            "slug": clean_slug,
+            "brand": disp_brand or clean_slug.replace("-", " ").title(),
+            "skin": str(ws_doc.get("skin") or clean_slug),
+            "ring": str(ws_doc.get("ring") or "prod"),
+            "is_custom_tenant": True,
+            "is_uprize": False,
             "plugins": ["aitheros", "wesyn"],
         }
     return {
@@ -287,11 +289,15 @@ def resolve_llm_endpoint() -> Dict[str, Any]:
         ("Local awzeal-d (:8126)", "http://127.0.0.1:8126"),
         ("Local awzeal-d (:10004)", "http://127.0.0.1:10004"),
     ])
+    for raw_peer in (os.environ.get("AITHER_TUI_MESH_URLS") or "").split(","):
+        u = raw_peer.strip()
+        if u:
+            candidates.append((f"Mesh Peer ({u})", u))
     mesh_cfg = _load_tui_mesh_cfg()
     if mesh_cfg.get("gpu_host"):
         candidates.append(("AitherMesh Fleet (GPU)", f"http://{mesh_cfg['gpu_host']}:8126"))
     if mesh_cfg.get("spark_host"):
-        candidates.append(("AitherMesh Fleet (Spark)", f"http://{mesh_cfg['spark_host']}:8124"))
+        candidates.append(("AitherMesh Fleet (Compute)", f"http://{mesh_cfg['spark_host']}:8124"))
     for label, raw_url in candidates:
         hit = _probe_endpoint_models(raw_url)
         if hit is not None and hit[1]:
@@ -327,7 +333,7 @@ def ensure_fleet_nodes_config(home: Path) -> Path:
         return path
     path.parent.mkdir(parents=True, exist_ok=True)
     mesh_cfg = _load_tui_mesh_cfg(home=home)
-    default_nodes = {"nodes": list(mesh_cfg.get("nodes") or [])}
+    default_nodes: Dict[str, Any] = {"nodes": list(mesh_cfg.get("nodes") or [])}
     path.write_text(json.dumps(default_nodes, indent=2) + "\n", encoding="utf-8")
     return path
 
@@ -520,45 +526,52 @@ def ensure_config(
                             local_10k_entry["models"] = {mid: {} for mid in live_10k_models}
                             changed = True
                 probe_peer = mesh_probe_fn or _probe_mesh_peer
-                mesh_cfg = _load_tui_mesh_cfg(home=home)
-                spark_host = str(mesh_cfg.get("spark_host") or "").strip()
-                spark_tag = f"{spark_host}:8131" if spark_host else ""
-                spark_reachable = False
-                if spark_host:
-                    try:
-                        spark_reachable = bool(probe_peer(spark_host, 8131))
-                    except Exception:
-                        spark_reachable = False
-                has_spark_apex = any(
-                    isinstance(p, dict)
-                    and (
-                        (spark_tag and spark_tag in str(p.get("base_url") or ""))
-                        or ("DGX Spark AitherApex" in str(p.get("name") or ""))
-                    )
-                    for p in cprovs
-                )
-                if spark_host and spark_reachable and not has_spark_apex:
-                    cprovs.append({
-                        "name": f"DGX Spark AitherApex-552B ({spark_host}:8131)",
-                        "base_url": f"http://{spark_host}:8131/v1",
-                        "api_key": "local-sovereign",
-                        "models": ["aitherapex-552b"],
-                    })
-                    changed = True
-                elif not spark_reachable and has_spark_apex:
-                    # Prune unreachable DGX Spark peer entry when Mesh is Off so /model never stalls 9s.
-                    cprovs[:] = [
-                        p
+                apex_url = (os.environ.get("AITHER_MESH_APEX_URL") or "").strip().rstrip("/")
+                if not apex_url:
+                    mesh_cfg = _load_tui_mesh_cfg(home=home)
+                    spark_host = str(mesh_cfg.get("spark_host") or "").strip()
+                    if spark_host:
+                        apex_url = f"http://{spark_host}:8131"
+                if apex_url:
+                    parsed_apex = urllib.parse.urlparse(apex_url)
+                    apex_host = parsed_apex.hostname or ""
+                    apex_port = parsed_apex.port or (443 if parsed_apex.scheme == "https" else 80)
+                    apex_reachable = False
+                    if apex_host:
+                        try:
+                            apex_reachable = bool(probe_peer(apex_host, apex_port))
+                        except Exception:
+                            apex_reachable = False
+                    apex_v1 = apex_url if apex_url.endswith("/v1") else f"{apex_url}/v1"
+                    has_apex = any(
+                        isinstance(p, dict) and str(p.get("base_url") or "").rstrip("/") == apex_v1
                         for p in cprovs
-                        if not (
-                            isinstance(p, dict)
-                            and (
-                                (spark_tag and spark_tag in str(p.get("base_url") or ""))
-                                or ("DGX Spark AitherApex" in str(p.get("name") or ""))
-                            )
-                        )
-                    ]
-                    changed = True
+                    )
+                    if apex_reachable and not has_apex:
+                        cprovs.append({
+                            "name": f"Mesh Apex ({apex_host}:{apex_port})",
+                            "base_url": apex_v1,
+                            "api_key": "local-sovereign",
+                            "models": [os.environ.get("AITHER_MESH_APEX_MODEL", "aitherapex-552b")],
+                        })
+                        changed = True
+                # Prune unreachable tailnet (100.64.x.x) peer entries so /model never stalls when Mesh is Off
+                kept_cprovs = []
+                for p in cprovs:
+                    bu = str(p.get("base_url") or "") if isinstance(p, dict) else ""
+                    if bu.startswith("http://100.64.") or bu.startswith("https://100.64."):
+                        pu = urllib.parse.urlparse(bu)
+                        ph = pu.hostname or ""
+                        pp = pu.port or (443 if pu.scheme == "https" else 80)
+                        try:
+                            alive = bool(probe_peer(ph, pp)) if ph else False
+                        except Exception:
+                            alive = False
+                        if not alive:
+                            changed = True
+                            continue
+                    kept_cprovs.append(p)
+                cprovs[:] = kept_cprovs
                 _CLEAN_FUSION_PRESETS = [
                     "aither-fusion-sovereign",
                     "aither-fusion-balanced",
@@ -591,10 +604,10 @@ def ensure_config(
                         fusion_entry["models"] = list(_CLEAN_FUSION_PRESETS)
                         fusion_entry["models_discovered"] = False
                         changed = True
-                # Repair dead mesh :8124 fallback -> live local endpoint model
+                # Repair dead unreachable remote / mesh :8124 fallback -> live local endpoint model
                 fb = doc.get("fallback_model")
                 fb_url = str(fb.get("base_url") or "") if isinstance(fb, dict) else ""
-                if isinstance(fb, dict) and ":8124" in fb_url and endpoint.get("live"):
+                if isinstance(fb, dict) and (fb_url.startswith("http://100.64.") or ":8124" in fb_url) and endpoint.get("live"):
                     fb["base_url"] = endpoint["base_url"]
                     fb["model"] = endpoint["model"]
                     changed = True

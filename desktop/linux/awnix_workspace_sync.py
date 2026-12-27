@@ -260,12 +260,6 @@ def _normalize_workspace(
         default_portal = DEFAULT_PORTAL_URL
         default_api = DEFAULT_API_BASE_URL
         default_tid = raw_tid or "tnt_aitherium"
-    elif "garg" in slug or "garg" in raw_tid.lower():
-        slug = "garg"
-        default_name = "GargBot"
-        default_portal = "https://garg.aitherium.com"
-        default_api = "https://garg-api.aitherium.com"
-        default_tid = raw_tid or "tnt_garg"
     elif "uprize" in slug or "uprize" in raw_tid.lower():
         slug = "uprize"
         default_name = "UprizeOS"

@@ -325,50 +325,53 @@ test("unified ~/.aither/workspace.json includes oidc_issuer, omits layout_mode, 
       brand: "Aitherium",
     }, null, 2));
 
-    // Switch to Garg tenant
-    const gargState = encasingShellMod.saveActiveWorkspace("Garg", { homeDir: tmpHome });
-    assert.equal(gargState.active, "Garg");
-    assert.equal(gargState.activeBrand, "GargBot");
-    assert.equal(gargState.workspace.oidc_issuer, "https://idp.aitherium.com");
-    assert.equal(gargState.workspace.tenant_id, "tnt_garg");
-    assert.equal(gargState.workspace.portal_url, "https://garg.aitherium.com");
+    // Switch to custom tenant workspace
+    const tenantState = encasingShellMod.saveActiveWorkspace("Acme", {
+      homeDir: tmpHome,
+      overrides: { brand: "AcmeBot", accent: "#F4B740" },
+    });
+    assert.equal(tenantState.active, "Acme");
+    assert.equal(tenantState.activeBrand, "AcmeBot");
+    assert.equal(tenantState.workspace.oidc_issuer, "https://idp.aitherium.com");
+    assert.equal(tenantState.workspace.tenant_id, "tnt_acme");
+    assert.equal(tenantState.workspace.portal_url, "https://acme.aitherium.com");
 
     const wsJson = JSON.parse(fs.readFileSync(path.join(aitherDir, "workspace.json"), "utf8"));
     assert.equal(wsJson.schema_version, 1);
-    assert.equal(wsJson.slug, "garg");
-    assert.equal(wsJson.brand, "GargBot");
-    assert.equal(wsJson.tenant_id, "tnt_garg");
-    assert.equal(wsJson.portal_url, "https://garg.aitherium.com");
+    assert.equal(wsJson.slug, "acme");
+    assert.equal(wsJson.brand, "AcmeBot");
+    assert.equal(wsJson.tenant_id, "tnt_acme");
+    assert.equal(wsJson.portal_url, "https://acme.aitherium.com");
     assert.equal(wsJson.api_base_url, "https://api.aitherium.com");
     assert.equal(wsJson.oidc_issuer, "https://idp.aitherium.com");
     assert.equal(wsJson.accent, "#F4B740");
     assert.equal("layout_mode" in wsJson, false, "workspace.json MUST NOT contain layout_mode");
 
     const activeJson = JSON.parse(fs.readFileSync(path.join(aitherDir, "active-workspace.json"), "utf8"));
-    assert.equal(activeJson.name, "Garg");
+    assert.equal(activeJson.name, "Acme");
     assert.equal(activeJson.oidc_issuer, "https://idp.aitherium.com");
 
     const tenantJson = JSON.parse(fs.readFileSync(path.join(aitherDir, "desk-tenant.json"), "utf8"));
-    assert.equal(tenantJson.host, "garg.aitherium.com");
-    assert.equal(tenantJson.tenant_id, "tnt_garg");
+    assert.equal(tenantJson.host, "acme.aitherium.com");
+    assert.equal(tenantJson.tenant_id, "tnt_acme");
     assert.equal(tenantJson.oidc_issuer, "https://idp.aitherium.com");
 
     const desktopAfter = JSON.parse(fs.readFileSync(desktopCfgPath, "utf8"));
     assert.equal(desktopAfter.layout_mode, "zen", "workspace switch must NOT clobber device-local layout_mode");
     assert.equal(desktopAfter.top_bar_mode, "single", "workspace switch must NOT clobber top_bar_mode");
-    assert.equal(desktopAfter.brand, "GargBot");
-    assert.equal(desktopAfter.tenant, "tnt_garg");
+    assert.equal(desktopAfter.brand, "AcmeBot");
+    assert.equal(desktopAfter.tenant, "tnt_acme");
 
     // Authoritative read: custom oidc_issuer in workspace.json overrides legacy active-workspace.json
     fs.writeFileSync(path.join(aitherDir, "active-workspace.json"), JSON.stringify({ name: "Eusyra" }));
     fs.writeFileSync(path.join(aitherDir, "workspace.json"), JSON.stringify({
       ...wsJson,
-      name: "Garg",
-      oidc_issuer: "https://sso.garg.example",
+      name: "Acme",
+      oidc_issuer: "https://sso.acme.example",
     }));
     const loaded = encasingShellMod.loadAitherWorkspaces({ homeDir: tmpHome });
-    assert.equal(loaded.active, "Garg");
-    assert.equal(loaded.workspace.oidc_issuer, "https://sso.garg.example");
+    assert.equal(loaded.active, "Acme");
+    assert.equal(loaded.workspace.oidc_issuer, "https://sso.acme.example");
 
     // Switch back to platform Aitherium cleans up switcher desk-tenant.json
     const plat = encasingShellMod.saveActiveWorkspace("Aitherium", { homeDir: tmpHome });
@@ -376,16 +379,16 @@ test("unified ~/.aither/workspace.json includes oidc_issuer, omits layout_mode, 
     assert.equal(plat.activeBrand, "Aitherium");
     assert.equal(fs.existsSync(path.join(aitherDir, "desk-tenant.json")), false);
 
-    // Object form saveActiveWorkspace({ name: "Garg" }) works cleanly (never "[object Object]")
-    const objSaved = encasingShellMod.saveActiveWorkspace({ name: "Garg", oidc_issuer: "https://idp.obj.example" }, { homeDir: tmpHome });
-    assert.equal(objSaved.active, "Garg");
+    // Object form saveActiveWorkspace({ name: "Acme" }) works cleanly (never "[object Object]")
+    const objSaved = encasingShellMod.saveActiveWorkspace({ name: "Acme", oidc_issuer: "https://idp.obj.example" }, { homeDir: tmpHome });
+    assert.equal(objSaved.active, "Acme");
     assert.equal(objSaved.workspace.oidc_issuer, "https://idp.obj.example");
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });
 
-test("openGargbot and openNativeAppWindow clamp height and y cleanly on compact display (wa.height = 540)", async (t) => {
+test("openTenantShell and openNativeAppWindow clamp height and y cleanly on compact display (wa.height = 540)", async (t) => {
   if (!HAS_DESK) { t.skip("Desk repo unavailable in standalone CI"); return; }
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "awdesk-clamp-test-"));
   const { electron, windows } = createMockElectron({
@@ -406,12 +409,12 @@ test("openGargbot and openNativeAppWindow clamp height and y cleanly on compact 
     // Enter Zen so slim 30px topWin is open (topReserved = 30)
     await sh.setLayout("zen");
 
-    sh.openGargbot();
-    const gargWin = windows.find((w) => w.opts.title === "GargBot");
-    assert.ok(gargWin, "GargBot window must be created");
-    assert.ok(gargWin.opts.height <= 540 - 30 - 24, `GargBot height ${gargWin.opts.height} exceeded clamped max`);
-    assert.ok(gargWin.opts.y >= 30, `GargBot y=${gargWin.opts.y} overlapped top bar`);
-    assert.ok(gargWin.opts.y + gargWin.opts.height <= 540 - 12, `GargBot bottom ${gargWin.opts.y + gargWin.opts.height} clipped off-screen`);
+    sh.openTenantShell();
+    const tenantWin = windows.find((w) => w.opts.title === "Aither Workspace");
+    assert.ok(tenantWin, "Tenant workspace window must be created");
+    assert.ok(tenantWin.opts.height <= 540 - 30 - 24, `Tenant window height ${tenantWin.opts.height} exceeded clamped max`);
+    assert.ok(tenantWin.opts.y >= 30, `Tenant window y=${tenantWin.opts.y} overlapped top bar`);
+    assert.ok(tenantWin.opts.y + tenantWin.opts.height <= 540 - 12, `Tenant window bottom ${tenantWin.opts.y + tenantWin.opts.height} clipped off-screen`);
 
     const appWin = sh.openNativeAppWindow("https://example.local/app", null, { width: 1280, height: 840, title: "Compact Test", key: "compact-test" });
     assert.ok(appWin, "native app window must be created");
@@ -511,7 +514,7 @@ test("workbench-layout, preload, main.cjs tray/shortcuts, and awkit-shell surfac
   assert.match(checkinPs1, /Test-DeskProcessStale/, "Windows fleet-checkin must detect and restart stale Electron processes behind HEAD");
   assert.match(checkinPs1, /running_desk_commit/, "Windows fleet-checkin receipt must track running_desk_commit");
   assert.match(topHtml, /id:\s*"hearth"/);
-  assert.match(topHtml, /id:\s*"gargbot"/);
+  assert.match(topHtml, /id:\s*"gold"/);
 
   const leftHtml = fs.readFileSync(path.join(UI_ROOT, "packages", "awkit-shell", "surfaces", "encasing-shell-left.html"), "utf8");
   assert.match(leftHtml, /id="aitherTitleBtn"[^>]*data-cmd="app\.cmdctr"/);
@@ -535,16 +538,16 @@ test("win-appbar pins shell chrome across all virtual desktops and skips all DWM
   assert.doesNotMatch(appBarSrc, /cloaked\s*==\s*1\s*\|\|\s*cloaked\s*==\s*4/, "Must not leave DWM_CLOAKED_SHELL=2 windows unskipped");
 
   const topHtml = fs.readFileSync(path.join(UI_ROOT, "packages", "awkit-shell", "surfaces", "encasing-shell-topbar.html"), "utf8");
-  assert.match(topHtml, /AITHERIUM_OBSIDIAN/, "Topbar must restore Aitherium Obsidian palette when leaving GargBot workspace");
-  assert.match(topHtml, /gargbot\.hide/, "Topbar must hide GargBot when switching away from GargBot workspace");
+  assert.match(topHtml, /AITHERIUM_OBSIDIAN/, "Topbar must restore Aitherium Obsidian palette when leaving custom tenant workspace");
+  assert.match(topHtml, /tenant\.hide/, "Topbar must hide tenant shell when switching away from custom tenant workspace");
   assert.match(topHtml, /openWorkspaceMenu\?\.\(\)[\s\S]{0,80}userSwitched:\s*false/, "Opening workspace menu must not trigger userSwitched side-effects before selection");
 
   const mainSrc = fs.readFileSync(path.join(DESK_ELECTRON_DIR, "main.cjs"), "utf8");
-  assert.match(mainSrc, /function sendBubble[\s\S]{0,900}encasingShell\.showBubble\(/, "sendBubble must route spoken lines to unified awnix0 Fairy Card (encasingShell.showBubble)");
+  assert.match(mainSrc, /function sendBubble[\s\S]{0,900}encasingShell\.showBubble\(/, "sendBubble must route spoken lines to unified Fairy Card (encasingShell.showBubble)");
   assert.doesNotMatch(mainSrc, /function sendBubble[\s\S]{0,900}type:\s*"bubble"/, "sendBubble must not emit disembodied floating SpeechBubbleView boxes");
 });
 
-test("switching tenant workspace GargBot -> Aitherium restores Aitherium theme and hides GargBot", async (t) => {
+test("switching custom tenant workspace -> Aitherium restores Aitherium theme and hides tenant shell", async (t) => {
   if (!HAS_DESK) { t.skip("Desk repo unavailable"); return; }
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "awdesk-ws-switch-"));
   const statePath = path.join(tmpDir, "encasing-shell-state.json");
@@ -568,16 +571,16 @@ test("switching tenant workspace GargBot -> Aitherium restores Aitherium theme a
     const setWs = handles.get("aither-shell:set-workspace");
     assert.equal(typeof setWs, "function");
 
-    await setWs(null, "GargBot");
-    const gargTheme = sh.getTheme();
-    assert.equal(gargTheme.preset, "gargbot");
-    const gargWin = windows.find((w) => w.opts.title === "GargBot" && !w.isDestroyed());
-    assert.ok(gargWin && gargWin.isVisible(), "Switching to GargBot should show GargBot window");
+    await setWs(null, "Acme");
+    const customTheme = sh.getTheme();
+    assert.equal(customTheme.preset, "gold");
+    const tenantWin = windows.find((w) => w.opts.title === "Aither Workspace" && !w.isDestroyed());
+    assert.ok(tenantWin && tenantWin.isVisible(), "Switching to custom tenant should show Aither Workspace window");
 
     await setWs(null, "Aitherium");
     const aitherTheme = sh.getTheme();
     assert.equal(aitherTheme.preset, "aither", "Switching back to Aitherium must restore Aitherium theme");
-    assert.equal(gargWin.isVisible(), false, "Switching back to Aitherium must hide GargBot window");
+    assert.equal(tenantWin.isVisible(), false, "Switching back to Aitherium must hide Aither Workspace window");
   } finally {
     await sh.shutdown();
     fs.rmSync(tmpDir, { recursive: true, force: true });

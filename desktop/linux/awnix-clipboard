@@ -44,7 +44,7 @@ DEFAULT_CLIPBOARD_CONFIG: Dict[str, Any] = {
     "strip_tracking_urls": False,
     "mesh_sync": True,
     "sync_mode": "kb-pull",
-    "mesh_origin": "",
+    "mesh_origin": os.environ.get("AITHER_CLIPBOARD_MESH_ORIGIN", "").strip(),
     "fallback_origin": "https://app.aitherium.com",
     "sync_images": True,
     "sync_interval_seconds": 3,
@@ -1043,9 +1043,10 @@ def _mesh_ssl_context(origin: str) -> Optional[ssl.SSLContext]:
             Path.home() / ".aither" / "tls" / "ca-chain.pem",
             Path.home() / ".aither" / "ca-chain.pem",
         ]
-        env_ca = os.environ.get("DESK_INTERNAL_CA", "").strip()
-        if env_ca:
-            ca_candidates.insert(0, Path(env_ca))
+        for env_k in ("DESK_INTERNAL_CA", "AITHER_CA_BUNDLE"):
+            env_ca = (os.environ.get(env_k) or "").strip()
+            if env_ca:
+                ca_candidates.insert(0, Path(env_ca).expanduser())
         env_root = os.environ.get("AITHEROS_ROOT", "").strip()
         if env_root:
             ca_candidates.append(Path(env_root) / "AitherOS" / "Library" / "Data" / "tls" / "ca-chain.pem")

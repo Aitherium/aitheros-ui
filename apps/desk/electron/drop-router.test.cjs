@@ -32,6 +32,7 @@ const {
   analyzeImageLocalBonsai,
   transcribeAudio,
   kindOf,
+  resolveLibraryHost,
   LIBRARY_HOST,
   synthesizeVerdict,
   voiceSpeed,
@@ -592,6 +593,40 @@ async function okAsync(name, fn) {
       await server.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  await okAsync("resolveLibraryHost prefers AWDESK_LIBRARY_HOST > AITHER_LIBRARY_DIR > AITHER_DATA_DIR/Library > ~/.aither/library", async () => {
+    const home = "/home/alice";
+    assert.strictEqual(
+      resolveLibraryHost({
+        AWDESK_LIBRARY_HOST: "/custom/awdesk-lib",
+        AITHER_LIBRARY_DIR: "/custom/aither-lib",
+        AITHER_DATA_DIR: "/custom/data",
+      }, home),
+      "/custom/awdesk-lib",
+    );
+    assert.strictEqual(
+      resolveLibraryHost({
+        AITHER_LIBRARY_DIR: "/custom/aither-lib",
+        AITHER_DATA_DIR: "/custom/data",
+      }, home),
+      "/custom/aither-lib",
+    );
+    assert.strictEqual(
+      resolveLibraryHost({ AITHER_DATA_DIR: "/custom/data" }, home),
+      path.join("/custom/data", "Library"),
+    );
+    assert.strictEqual(
+      resolveLibraryHost({}, home),
+      path.join(home, ".aither", "library"),
+    );
+  });
+
+  await okAsync("drop-router.cjs and setup-window.cjs contain zero hardcoded owner drive paths", async () => {
+    const dropSrc = fs.readFileSync(path.join(__dirname, "drop-router.cjs"), "utf8");
+    assert.ok(!/AitherOS-Fresh|AitherOS-Data/i.test(dropSrc), "drop-router.cjs must not hardcode owner drive paths");
+    const setupWinSrc = fs.readFileSync(path.join(__dirname, "setup-window.cjs"), "utf8");
+    assert.ok(!/AitherOS-Fresh|AitherOS-Data|D:\\+aitheros-ui/i.test(setupWinSrc), "setup-window.cjs must not hardcode owner drive paths");
   });
 
   console.log(`drop-router: ${passed} checks passed`);

@@ -217,13 +217,28 @@ def _read_local_a2a_public_key() -> str:
     return ""
 
 
+def _local_node_id() -> str:
+    env_id = (os.environ.get("AITHER_NODE_ID") or "").strip()
+    if env_id:
+        return env_id
+    try:
+        import socket as _sock
+        hn = (_sock.gethostname() or "").strip()
+        if hn:
+            return hn
+    except OSError:
+        pass
+    return "local"
+
+
 def default_mesh_endpoints(local_model_id: str = "bonsai-selfhost") -> Dict[str, NodeEndpoint]:
-    """Return the default 3-node Blackwell mesh endpoints (env-overridable via ~/.config/awnix/mesh.env)."""
+    """Return local loopback + any explicitly configured mesh endpoints (env / ~/.config/awnix/mesh.env)."""
     _load_mesh_env()
     llm_port = os.environ.get("AWNIX_MODEL_PORT", "10000")
     agent_port = os.environ.get("AWNIX_AGENT_PORT", "10001")
-    host_5090 = os.environ.get("AWNIX_5090_HOST", "desktop-wsl")
-    host_spark = os.environ.get("AWNIX_SPARK_HOST", "dgx-spark")
+    host_5090 = os.environ.get("AWNIX_5090_HOST", "").strip()
+    host_spark = os.environ.get("AWNIX_SPARK_HOST", "").strip()
+    local_id = _local_node_id()
     local_chat = os.environ.get(
         "AWNIX_LOCAL_LLM_URL", f"http://127.0.0.1:{llm_port}/v1/chat/completions"
     )
@@ -232,24 +247,6 @@ def default_mesh_endpoints(local_model_id: str = "bonsai-selfhost") -> Dict[str,
     )
     local_a2a = os.environ.get("AWNIX_LOCAL_A2A_URL", f"http://127.0.0.1:{agent_port}")
     local_a2a_token = _read_local_daemon_token()
-    rtx5090_chat = os.environ.get(
-        "AWNIX_5090_LLM_URL", f"http://{host_5090}:8098/v1/chat/completions"
-    )
-    rtx5090_image = os.environ.get(
-        "AWNIX_IMAGE_GEN_URL", f"http://{host_5090}:8098/v1/images/generations"
-    )
-    rtx5090_a2a = os.environ.get("AWNIX_5090_A2A_URL", f"http://{host_5090}:8099")
-    rtx5090_a2a_token = os.environ.get("AWNIX_5090_A2A_TOKEN", "")
-    rtx5090_model = os.environ.get("AWNIX_5090_MODEL", "bonsai2.5-27b-5090")
-    spark_chat = os.environ.get(
-        "AWNIX_SPARK_LLM_URL", f"http://{host_spark}:8124/v1/chat/completions"
-    )
-    spark_a2a = os.environ.get("AWNIX_SPARK_A2A_URL", f"http://{host_spark}:10001")
-    spark_a2a_token = os.environ.get("AWNIX_SPARK_A2A_TOKEN", "")
-    spark_model = os.environ.get("AWNIX_SPARK_MODEL", "deepseek-v4-flash")
-    spark_image = os.environ.get(
-        "AWNIX_SPARK_IMAGE_GEN_URL", f"http://{host_spark}:8098/v1/images/generations"
-    )
 
     interactive_hdrs = {
         "Content-Type": "application/json",
@@ -257,11 +254,11 @@ def default_mesh_endpoints(local_model_id: str = "bonsai-selfhost") -> Dict[str,
         "X-Caller-Priority": "0",
     }
 
-    return {
+    endpoints: Dict[str, NodeEndpoint] = {
         "local_5070": NodeEndpoint(
             node_id="local_5070",
-            label="awnix0 RTX 5070",
-            tag="a2a→5070",
+            label=f"{local_id} (Local)",
+            tag="a2a→local",
             chat_url=local_chat,
             model=local_model_id or "bonsai-selfhost",
             temperature=0.2,
@@ -275,12 +272,21 @@ def default_mesh_endpoints(local_model_id: str = "bonsai-selfhost") -> Dict[str,
             a2a_base_url=local_a2a,
             a2a_token=local_a2a_token,
         ),
-        "rtx5090": NodeEndpoint(
+    }
+
+    rtx5090_chat_env = os.environ.get("AWNIX_5090_LLM_URL", "").strip()
+    if host_5090 or rtx5090_chat_env:
+        rtx5090_chat = rtx5090_chat_env or f"http://{host_5090}:8098/v1/chat/completions"
+        rtx5090_image = os.environ.get(
+            "AWNIX_IMAGE_GEN_URL", f"http://{host_5090}:8098/v1/images/generations" if host_5090 else ""
+        )
+        rtx5090_a2a = os.environ.get("AWNIX_5090_A2A_URL", f"http://{host_5090}:8099" if host_5090 else "")
+        endpoints["rtx5090"] = NodeEndpoint(
             node_id="rtx5090",
-            label="desktop-wsl RTX 5090",
-            tag="a2a→5090",
+            label=f"{host_5090 or 'mesh-gpu'} (Remote GPU)",
+            tag="a2a→remote-gpu",
             chat_url=rtx5090_chat,
-            model=rtx5090_model,
+            model=os.environ.get("AWNIX_5090_MODEL", "bonsai2.5-27b-5090"),
             temperature=0.2,
             presence_penalty=1.0,
             enable_thinking=False,
@@ -290,14 +296,22 @@ def default_mesh_endpoints(local_model_id: str = "bonsai-selfhost") -> Dict[str,
             is_local=False,
             image_url=rtx5090_image,
             a2a_base_url=rtx5090_a2a,
-            a2a_token=rtx5090_a2a_token,
-        ),
-        "spark": NodeEndpoint(
+            a2a_token=os.environ.get("AWNIX_5090_A2A_TOKEN", ""),
+        )
+
+    spark_chat_env = os.environ.get("AWNIX_SPARK_LLM_URL", "").strip()
+    if host_spark or spark_chat_env:
+        spark_chat = spark_chat_env or f"http://{host_spark}:8124/v1/chat/completions"
+        spark_a2a = os.environ.get("AWNIX_SPARK_A2A_URL", f"http://{host_spark}:10001" if host_spark else "")
+        spark_image = os.environ.get(
+            "AWNIX_SPARK_IMAGE_GEN_URL", f"http://{host_spark}:8098/v1/images/generations" if host_spark else ""
+        )
+        endpoints["spark"] = NodeEndpoint(
             node_id="spark",
-            label="dgx-spark GB10",
-            tag="a2a→spark-284b",
+            label=f"{host_spark or 'mesh-compute'} (Remote Compute)",
+            tag="a2a→compute",
             chat_url=spark_chat,
-            model=spark_model,
+            model=os.environ.get("AWNIX_SPARK_MODEL", "deepseek-v4-flash"),
             temperature=0.7,
             presence_penalty=0.0,
             enable_thinking=False,
@@ -307,9 +321,10 @@ def default_mesh_endpoints(local_model_id: str = "bonsai-selfhost") -> Dict[str,
             is_local=False,
             image_url=spark_image,
             a2a_base_url=spark_a2a,
-            a2a_token=spark_a2a_token,
-        ),
-    }
+            a2a_token=os.environ.get("AWNIX_SPARK_A2A_TOKEN", ""),
+        )
+
+    return endpoints
 
 
 def normalize_mode(mode: Optional[str]) -> str:
@@ -803,8 +818,9 @@ def build_agent_card(
     hardware: Optional[Mapping[str, Any]] = None,
     capabilities: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
-    """Build a canonical A2A Agent Card for `awnix0` Command Center (`:9446`)."""
+    """Build a canonical A2A Agent Card for the local Command Center (`:9446`)."""
     base = host_url.rstrip("/")
+    local_id = _local_node_id()
     caps = list(capabilities) if capabilities is not None else [
         "voice_io",
         "local_ui_control",
@@ -823,19 +839,19 @@ def build_agent_card(
         "local_ui_control": {
             "id": "local_ui_control",
             "name": "Local Hyprland Desktop & Window Control",
-            "description": "Live window inspection, workspace focus/move, app launching, and desktop telemetry on awnix0.",
+            "description": "Live window inspection, workspace focus/move, app launching, and desktop telemetry on the local device.",
             "tags": ["hyprland", "desktop", "ui", "windows"],
         },
         "fast_chat": {
             "id": "fast_chat",
-            "name": "3-Node Blackwell A2A Multi-Spirit Chat",
-            "description": "Role-aware routing across local RTX 5070 (:10000), RTX 5090 (:8098), and DGX Spark 284B (:8124) with live failover.",
-            "tags": ["chat", "a2a", "mesh", "blackwell", "multi-agent"],
+            "name": "Local & Mesh A2A Multi-Spirit Chat",
+            "description": "Role-aware routing across the local LLM (:10000) and any configured AitherMesh peers with live failover.",
+            "tags": ["chat", "a2a", "mesh", "multi-agent"],
         },
         "on_demand_sana": {
             "id": "on_demand_sana",
             "name": "On-Demand SANA Image Generation",
-            "description": "Fast SANA Sprint 0.6B image synthesis via RTX 5090 awzeal (:8098) or local awnix0 on-demand SANA.",
+            "description": "Fast SANA Sprint image synthesis via local on-demand SANA or a configured mesh peer.",
             "tags": ["image", "sana-sprint-0.6b", "awzeal_sana", "diffusion"],
         },
     }
@@ -846,13 +862,25 @@ def build_agent_card(
         for c in caps
     ]
 
+    mesh_nodes: Dict[str, str] = {
+        "local_5070": f"http://127.0.0.1:{os.environ.get('AWNIX_MODEL_PORT', '10000')}",
+    }
+    a2a_daemons: Dict[str, str] = {
+        "local_5070": f"http://127.0.0.1:{os.environ.get('AWNIX_AGENT_PORT', '10001')}",
+    }
+    host_5090 = os.environ.get("AWNIX_5090_HOST", "").strip()
+    if host_5090:
+        mesh_nodes["rtx5090"] = f"http://{host_5090}:8098"
+        a2a_daemons["rtx5090"] = f"http://{host_5090}:8099"
+    host_spark = os.environ.get("AWNIX_SPARK_HOST", "").strip()
+    if host_spark:
+        mesh_nodes["spark"] = f"http://{host_spark}:8124"
+        a2a_daemons["spark"] = f"http://{host_spark}:10001"
+
     card: Dict[str, Any] = {
         "protocolVersion": "0.3.0",
-        "name": "AitherOS awnix0 Command Center",
-        "description": (
-            "AitherOS Multi-Agent Voice Room and 3-Node Blackwell A2A Mesh Router "
-            "(awnix0 RTX 5070, desktop-wsl RTX 5090, dgx-spark GB10)."
-        ),
+        "name": f"AitherOS {local_id} Command Center",
+        "description": "AitherOS Multi-Agent Voice Room and Local/Mesh A2A Router.",
         "url": f"{base}/a2a",
         "version": "1.0.0",
         "provider": {
@@ -872,20 +900,12 @@ def build_agent_card(
         "preferredTransport": "JSONRPC",
         "skills": skills,
         "aither": {
-            "node_id": "awnix0",
+            "node_id": local_id,
             "routing_mode": mode,
             "capabilities": caps,
             "hardware": hw,
-            "mesh_nodes": {
-                "local_5070": f"http://127.0.0.1:{os.environ.get('AWNIX_MODEL_PORT', '10000')}",
-                "rtx5090": f"http://{os.environ.get('AWNIX_5090_HOST', 'desktop-wsl')}:8098",
-                "spark": f"http://{os.environ.get('AWNIX_SPARK_HOST', 'dgx-spark')}:8124",
-            },
-            "a2a_daemons": {
-                "local_5070": f"http://127.0.0.1:{os.environ.get('AWNIX_AGENT_PORT', '10001')}",
-                "rtx5090": f"http://{os.environ.get('AWNIX_5090_HOST', 'desktop-wsl')}:8099",
-                "spark": f"http://{os.environ.get('AWNIX_SPARK_HOST', 'dgx-spark')}:10001",
-            },
+            "mesh_nodes": mesh_nodes,
+            "a2a_daemons": a2a_daemons,
         },
     }
     pub_key = _read_local_a2a_public_key()

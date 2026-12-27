@@ -16,7 +16,7 @@
  * This module is that one file: `cast.json` under app.getPath("userData"),
  * read through a PURE validator and a FIELD-LEVEL resolver that reports WHY
  * every value is what it is. The pane has to be able to say "this agent sounds
- * like that because of authors.aitheros-fresh.seats[1]", not "because of a
+ * like that because of authors.aitheros-repo.seats[1]", not "because of a
  * hash somewhere".
  *
  * Shape (v1) and the resolution order are documented at validateCast() and
@@ -1345,8 +1345,8 @@ function originOf(row = {}) {
 /**
  * seatIndexFor — which seat a parallel session of one author occupies.
  *
- * Arrival-ordered and STICKY: the first Claude Code tab of `aitheros-fresh` is
- * seat 0 for as long as the desk runs, so `authors.aitheros-fresh.seats[1]`
+ * Arrival-ordered and STICKY: the first Claude Code tab of `aitheros-repo` is
+ * seat 0 for as long as the desk runs, so `authors.aitheros-repo.seats[1]`
  * means a stable second body rather than "whoever spoke last". `state` is the
  * caller's own object (start with {}); this mutates it.
  *
@@ -1814,7 +1814,7 @@ function resolveVoice(snapshot, { env = process.env } = {}) {
  * point of per-agent voices, while an explicitly authored voice.defaultVoice is
  * an owner's choice and does beat it.
  *
- * Every value carries `<field>From`, a string like `authors.aitheros-fresh.seats[1]`,
+ * Every value carries `<field>From`, a string like `authors.aitheros-repo.seats[1]`,
  * `actors["claude_code:7f3a"]`, `defaults.voice`, `env.DESK_VOICE_SPEED`,
  * `hash` or `builtin`. The pane must be able to say WHY.
  *

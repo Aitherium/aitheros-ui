@@ -184,6 +184,8 @@ def apply_pending_dreams() -> Dict[str, Any]:
             candidates.append(Path(root).expanduser() / "AitherOS" / "lib" / "memory" / "dream_cycle.py")
     candidates.extend([
         Path.home() / "AitherOS" / "AitherOS" / "lib" / "memory" / "dream_cycle.py",
+        Path.home() / "AitherOS" / "lib" / "memory" / "dream_cycle.py",
+        Path.home() / "dev" / "AitherOS" / "AitherOS" / "lib" / "memory" / "dream_cycle.py",
         Path.home() / ".aither" / "lib" / "memory" / "dream_cycle.py",
     ])
     script = next((p for p in candidates if p.is_file()), None)

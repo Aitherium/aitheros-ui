@@ -42,14 +42,25 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 DEFAULT_FAIRIES_IDENTITY_URL = "http://127.0.0.1:8115"
 DEFAULT_FAIRIES_SECRETS_URL = "http://127.0.0.1:8111"
-FAIRIES_IDENTITY_CANDIDATES: Tuple[str, ...] = (
-    "https://idp.aitherium.com",
-    "https://100.64.0.2:8115",
-    "http://127.0.0.1:8115",
+_WORKOS_MESH_GPU = ""
+try:
+    from awnix_mesh_config import get_gpu_host as _get_workos_gpu_host
+    _WORKOS_MESH_GPU = _get_workos_gpu_host()
+except Exception:
+    _WORKOS_MESH_GPU = os.environ.get("AWNIX_5090_HOST", "").strip()
+
+FAIRIES_IDENTITY_CANDIDATES: Tuple[str, ...] = tuple(
+    u for u in (
+        "https://idp.aitherium.com",
+        f"https://{_WORKOS_MESH_GPU}:8115" if _WORKOS_MESH_GPU else "",
+        "http://127.0.0.1:8115",
+    ) if u
 )
-FAIRIES_SECRETS_CANDIDATES: Tuple[str, ...] = (
-    "https://100.64.0.2:8111",
-    "http://127.0.0.1:8111",
+FAIRIES_SECRETS_CANDIDATES: Tuple[str, ...] = tuple(
+    u for u in (
+        f"https://{_WORKOS_MESH_GPU}:8111" if _WORKOS_MESH_GPU else "",
+        "http://127.0.0.1:8111",
+    ) if u
 )
 DISCOVERY_CACHE_TTL_S = 10.0
 DEFAULT_TENANT_ID = "default"

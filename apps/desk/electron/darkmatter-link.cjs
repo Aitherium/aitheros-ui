@@ -31,7 +31,7 @@
 const os = require("node:os");
 const path = require("node:path");
 
-const DEFAULT_ROOT = "C:\\AitherOS-Fresh";
+const DEFAULT_ROOT = "";
 const CLOUD_GATEWAY_URL = "https://mcp.aitherium.com";
 // The existing shop (product-launcher.cjs SHOP_BASE). A link only -- this app states no
 // price and no tier; the shop is the one place that does.
@@ -41,12 +41,13 @@ const DEFAULT_SETTINGS = Object.freeze({ model_mode: "local", harvest_pool_opt_i
 const KEY_SHAPE = /^aither_sk_[A-Za-z0-9_-]{8,}$/;
 
 function repoRoot(env = process.env) {
-  return String(env.AITHEROS_ROOT || DEFAULT_ROOT);
+  return String(env.AITHEROS_ROOT || env.AITHER_REPO_ROOT || DEFAULT_ROOT);
 }
 
-/** cwd for the runtime children (<repo>/AitherOS; an installed runtime does not care). */
+/** cwd for the runtime children (<repo>/AitherOS when configured, else user home). */
 function workDir(env = process.env) {
-  return path.join(repoRoot(env), "AitherOS");
+  const root = repoRoot(env).trim();
+  return root ? path.join(root, "AitherOS") : os.homedir();
 }
 
 function pythonFile(env = process.env) {

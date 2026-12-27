@@ -1,7 +1,7 @@
 "use strict";
 
 /**
- * goblin-window.cjs -- summon and dismiss GargBot's goblin on the owner's desk.
+ * goblin-window.cjs -- summon and dismiss the companion goblin on the desk.
  *
  * One small frameless always-on-top window (goblin.html). Summon grows it out of the
  * fairy's spot with avatar-grow.cjs's frames; dismiss shrinks it back into the fairy and
@@ -62,7 +62,7 @@ function createGoblin({ electron, onChange = () => {}, onDismissRequest = null, 
       win = new BrowserWindow({
         ...frames[0].bounds, show: false, frame: false, transparent: true, resizable: false, minimizable: false,
         maximizable: false, fullscreenable: false, skipTaskbar: true, alwaysOnTop: true, hasShadow: false,
-        focusable: false, title: "GargBot goblin", backgroundColor: "#00000000",
+        focusable: false, title: "Companion goblin", backgroundColor: "#00000000",
         webPreferences: { preload: path.join(__dirname, "goblin-preload.cjs"), contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true },
       });
       win.setAlwaysOnTop(true, "screen-saver");
