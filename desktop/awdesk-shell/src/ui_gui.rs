@@ -2,607 +2,620 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-//! Multi-window Native Windows Edge WebView2 Encasing Shell (`tao` + `wry` + `muda` + `tray-icon` + `global-hotkey`).
+//! Full-parity native Edge WebView2 Encasing Shell (`awdesk-shell` v0.3.0).
 //!
-//! Runs the entire AitherOS desktop overlay — Top Bar, Left Rail, Right `awcopilot` Sidecar,
-//! Transparent `Ctrl+Alt+R` Radial Constellation, On-Demand Mission Control / Launcher / Mesh /
-//! BeadSpace windows, and live System Tray — inside ONE tiny (~1.3 MB) Rust process!
-
-#![cfg(any(windows, feature = "linux-webview"))]
+//! Pixel-exact Electron geometry (`TOPBAR_HEIGHT=30`, `LEFT_WIDTH=236`, `RIGHT_WIDTH=416` DIPs)
+//! with native Win32 `SHAppBarMessage` work-area reservation, Workspace Menu popover,
+//! Right `awcopilot` Sidecar, Left Rail, transparent Radial Constellation (`Ctrl+Alt+R`),
+//! on-demand Mission Control / Launcher / Mesh / BeadSpace panels, dynamic red-badge System Tray,
+//! and real live event push across every WebView2 surface.
 
 use crate::bridge::build_awdesk_init_script;
 use crate::daemon::{
-    answer_decision_card, ask_aither_agent, fetch_decisions, load_notes, load_rolodex, load_theme,
-    probe_live_telemetry, save_notes, save_persisted_state, save_rolodex, save_theme,
+    fetch_host_telemetry_cached, fetch_waiting_count, load_theme, save_persisted_state,
     AwdeskDaemonHandle,
 };
-use global_hotkey::hotkey::{Code, HotKey, Modifiers};
-use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager};
-use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+use crate::win32_ops;
+use global_hotkey::{
+    hotkey::{Code, HotKey, Modifiers},
+    GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
+};
+use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
-use std::thread;
+use std::collections::HashMap;
 use std::time::Duration;
-use tao::dpi::{LogicalPosition, LogicalSize};
-use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopWindowTarget};
-use tao::window::{Window, WindowBuilder, WindowId};
-use tray_icon::TrayIconBuilder;
+use tao::{
+    dpi::{LogicalPosition, LogicalSize},
+    event::{Event, WindowEvent},
+    event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
+    window::{Window, WindowBuilder, WindowId},
+};
+use tray_icon::{Icon, TrayIconBuilder};
 use wry::{WebView, WebViewBuilder};
+
+#[cfg(windows)]
+use tao::platform::windows::WindowExtWindows;
+
+const TOPBAR_HEIGHT_DIP: f64 = 30.0;
+const LEFT_WIDTH_DIP: f64 = 236.0;
+const RIGHT_WIDTH_DIP: f64 = 416.0;
 
 #[derive(Debug, Clone)]
 enum UserEvent {
-    Ipc { role: String, raw: String },
-    Menu(String),
-    HotKey(u32),
-    PulseTick { decisions: usize, telemetry: Value },
+    TrayMenu(String),
+    Hotkey(u32),
+    IpcMessage(String),
+    PulseTick,
 }
 
 struct ManagedSurface {
-    role: String,
     window: Window,
     webview: WebView,
 }
 
-fn apply_click_through(window: &Window, ignore: bool) {
-    let _ = window.set_ignore_cursor_events(ignore);
-    #[cfg(windows)]
-    {
-        use tao::platform::windows::WindowExtWindows;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_TRANSPARENT,
-        };
-        let hwnd = window.hwnd() as *mut core::ffi::c_void;
-        unsafe {
-            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let next = if ignore {
-                ex | (WS_EX_LAYERED as isize) | (WS_EX_TRANSPARENT as isize)
-            } else {
-                (ex | (WS_EX_LAYERED as isize)) & !(WS_EX_TRANSPARENT as isize)
-            };
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
-        }
+impl ManagedSurface {
+    fn dispatch_js(&self, channel: &str, payload: &Value) {
+        let ch_json = serde_json::to_string(channel).unwrap_or_else(|_| "\"\"".to_string());
+        let p_json = serde_json::to_string(payload).unwrap_or_else(|_| "null".to_string());
+        let js = format!("window.__aitherDispatch && window.__aitherDispatch({ch_json}, {p_json});");
+        let _ = self.webview.evaluate_script(&js);
     }
 }
 
-fn build_aither_tray_icon() -> Option<tray_icon::Icon> {
-    const W: u32 = 32;
-    const H: u32 = 32;
-    let mut rgba = vec![0u8; (W * H * 4) as usize];
-    for y in 0..H {
-        for x in 0..W {
-            let dx = x as f32 - 15.5;
-            let dy = y as f32 - 15.5;
-            let r = (dx * dx + dy * dy).sqrt();
+/// Crisp 32×32 Aitherium Obsidian/Cyan diamond tray icon with live red decision count badge.
+fn build_aither_tray_icon(waiting: usize) -> Option<Icon> {
+    let w = 32usize;
+    let h = 32usize;
+    let mut rgba = vec![0u8; w * h * 4];
+    let cx = 15.5f32;
+    let cy = 15.5f32;
+
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x as f32 - cx;
+            let dy = y as f32 - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
             let manhattan = dx.abs() + dy.abs();
-            let idx = ((y * W + x) * 4) as usize;
-            if r <= 14.8 {
-                // Aitherium Obsidian disc (#0C0E13) with Cyan ring (#38BDF8) & Gold core (#E3B56A)
-                let (cr, cg, cb, ca) = if manhattan < 5.0 {
-                    (227, 181, 106, 255)
-                } else if manhattan < 9.5 || (r >= 12.2 && r <= 14.5) {
-                    (56, 189, 248, 255)
+            let idx = (y * w + x) * 4;
+
+            if dist <= 14.5 {
+                if dist >= 12.2 {
+                    // Electric cyan ring (#00E5FF)
+                    rgba[idx] = 0x00;
+                    rgba[idx + 1] = 0xE5;
+                    rgba[idx + 2] = 0xFF;
+                    rgba[idx + 3] = 0xFF;
+                } else if manhattan <= 6.2 {
+                    // Center Aitherium glyph diamond (#00E5FF -> #6EA8FE gradient)
+                    rgba[idx] = 0x00;
+                    rgba[idx + 1] = 0xE5;
+                    rgba[idx + 2] = 0xFF;
+                    rgba[idx + 3] = 0xFF;
+                } else if manhattan <= 8.2 {
+                    // Violet aura (#8B5CF6)
+                    rgba[idx] = 0x8B;
+                    rgba[idx + 1] = 0x5C;
+                    rgba[idx + 2] = 0xF6;
+                    rgba[idx + 3] = 0xE6;
                 } else {
-                    (12, 14, 19, 255)
-                };
-                rgba[idx] = cr;
-                rgba[idx + 1] = cg;
-                rgba[idx + 2] = cb;
-                rgba[idx + 3] = ca;
+                    // Obsidian disc (#090B10)
+                    rgba[idx] = 0x09;
+                    rgba[idx + 1] = 0x0B;
+                    rgba[idx + 2] = 0x10;
+                    rgba[idx + 3] = 0xFF;
+                }
             }
         }
     }
-    tray_icon::Icon::from_rgba(rgba, W, H).ok()
-}
 
-fn build_tray_menu(zen: bool, left_pinned: bool, right_pinned: bool, mouse_mode: bool) -> Menu {
-    let menu = Menu::new();
-    let tools_sub = Submenu::new("All Tools & Settings", true);
-    let _ = tools_sub.append_items(&[
-        &MenuItem::with_id("open:mission-control", "Mission Control", true, None),
-        &MenuItem::with_id("open:launcher", "Universal Launcher & Search", true, None),
-        &MenuItem::with_id("open:mesh", "AitherMesh & Fleet", true, None),
-        &MenuItem::with_id("open:beadspace", "Aither BeadSpace", true, None),
-        &PredefinedMenuItem::separator(),
-        &MenuItem::with_id("open:aitherium", "Open Aitherium Living OS (Browser)", true, None),
-        &MenuItem::with_id("open:darkmatter", "Open DarkMatter 3D World", true, None),
-        &MenuItem::with_id("copy:status-url", "Copy Local awdesk URL", true, None),
-    ]);
+    // Draw crisp red notification badge in bottom-right corner when decisions are waiting
+    if waiting > 0 {
+        let bx = 23.0f32;
+        let by = 23.0f32;
+        for y in 0..h {
+            for x in 0..w {
+                let d = ((x as f32 - bx).powi(2) + (y as f32 - by).powi(2)).sqrt();
+                let idx = (y * w + x) * 4;
+                if d <= 8.2 {
+                    if d >= 7.0 {
+                        // Subtle dark outline so badge pops on Windows taskbar
+                        rgba[idx] = 0x09;
+                        rgba[idx + 1] = 0x0B;
+                        rgba[idx + 2] = 0x10;
+                        rgba[idx + 3] = 0xFF;
+                    } else {
+                        // Signal red (#EF4444)
+                        rgba[idx] = 0xEF;
+                        rgba[idx + 1] = 0x44;
+                        rgba[idx + 2] = 0x44;
+                        rgba[idx + 3] = 0xFF;
+                    }
+                }
+            }
+        }
+        // Minimal 3x5 white pixel digit (1..9 or '+' for >9) centered at (23, 23)
+        let glyph: [&str; 5] = match waiting {
+            1 => [".#.", "##.", ".#.", ".#.", "###"],
+            2 => ["###", "..#", "###", "#..", "###"],
+            3 => ["###", "..#", "###", "..#", "###"],
+            4 => ["#.#", "#.#", "###", "..#", "..#"],
+            5 => ["###", "#..", "###", "..#", "###"],
+            6 => ["###", "#..", "###", "#.#", "###"],
+            7 => ["###", "..#", "..#", ".#.", ".#."],
+            8 => ["###", "#.#", "###", "#.#", "###"],
+            9 => ["###", "#.#", "###", "..#", "###"],
+            _ => ["...", ".#.", "###", ".#.", "..."],
+        };
+        for (ry, row) in glyph.iter().enumerate() {
+            for (rx, ch) in row.chars().enumerate() {
+                if ch == '#' {
+                    let px = 22 + rx;
+                    let py = 21 + ry;
+                    if px < w && py < h {
+                        let idx = (py * w + px) * 4;
+                        rgba[idx] = 0xFF;
+                        rgba[idx + 1] = 0xFF;
+                        rgba[idx + 2] = 0xFF;
+                        rgba[idx + 3] = 0xFF;
+                    }
+                }
+            }
+        }
+    }
 
-    let _ = menu.append_items(&[
-        &MenuItem::with_id("act:radial", "✦ Radial Constellation (Ctrl+Alt+R)", true, None),
-        &MenuItem::with_id(
-            "act:zen",
-            if zen {
-                "⇄ Exit Zen Mode → Command Cockpit (Ctrl+Alt+Shift+Z)"
-            } else {
-                "⇄ Enter Zen Mode (Ctrl+Alt+Shift+Z)"
-            },
-            true,
-            None,
-        ),
-        &MenuItem::with_id("act:standard", "▣ Switch to Standard Desktop (Ctrl+Alt+Shift+A)", true, None),
-        &MenuItem::with_id("act:sidecar", "◫ Toggle awcopilot Sidecar (Ctrl+Alt+Shift+C)", true, None),
-        &MenuItem::with_id(
-            "act:left-pin",
-            if left_pinned {
-                "📌 Left Rail: Pinned (click for Auto-Hide)"
-            } else {
-                "📌 Left Rail: Auto-Hide ON (click to Pin)"
-            },
-            true,
-            None,
-        ),
-        &MenuItem::with_id(
-            "act:right-pin",
-            if right_pinned {
-                "📌 awcopilot Sidecar: Pinned (click for Auto-Hide)"
-            } else {
-                "📌 awcopilot Sidecar: Auto-Hide ON (click to Pin)"
-            },
-            true,
-            None,
-        ),
-        &MenuItem::with_id(
-            "act:mouse-mode",
-            if mouse_mode {
-                "✋ Mouse Mode: ON (Click-Through)"
-            } else {
-                "✋ Mouse Mode: OFF (Interactive)"
-            },
-            true,
-            None,
-        ),
-        &PredefinedMenuItem::separator(),
-        &MenuItem::with_id("act:snip", "✂ Freeze-Frame Snip", true, None),
-        &MenuItem::with_id("act:voice", "◉ Talk to Aither (Voice / Ask)", true, None),
-        &MenuItem::with_id("act:inbox", "📥 Inbox & Decisions", true, None),
-        &PredefinedMenuItem::separator(),
-        &tools_sub,
-        &MenuItem::with_id("act:quit", "Quit AitherOS", true, None),
-    ]);
-    menu
+    Icon::from_rgba(rgba, w as u32, h as u32).ok()
 }
 
 fn spawn_surface(
-    target: &EventLoopWindowTarget<UserEvent>,
-    proxy: tao::event_loop::EventLoopProxy<UserEvent>,
+    event_loop: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
+    proxy: EventLoopProxy<UserEvent>,
+    port: u16,
     role: &str,
     title: &str,
-    url: &str,
-    port: u16,
-    pos: (f64, f64),
-    size: (f64, f64),
+    path: &str,
+    x_dip: f64,
+    y_dip: f64,
+    w_dip: f64,
+    h_dip: f64,
     transparent: bool,
-    decorations: bool,
     always_on_top: bool,
     visible: bool,
+    resizable: bool,
 ) -> Result<ManagedSurface, String> {
-    let mut wb = WindowBuilder::new()
+    let window = WindowBuilder::new()
         .with_title(title)
-        .with_position(LogicalPosition::new(pos.0, pos.1))
-        .with_inner_size(LogicalSize::new(size.0, size.1))
-        .with_decorations(decorations)
+        .with_decorations(false)
+        .with_transparent(transparent)
         .with_always_on_top(always_on_top)
-        .with_visible(visible);
+        .with_resizable(resizable)
+        .with_visible(visible)
+        .with_inner_size(LogicalSize::new(w_dip, h_dip))
+        .with_position(LogicalPosition::new(x_dip, y_dip))
+        .build(event_loop)
+        .map_err(|e| format!("Failed to build window {role}: {e}"))?;
 
-    if transparent {
-        wb = wb.with_transparent(true).with_resizable(false);
-    }
-
-    let window = wb
-        .build(target)
-        .map_err(|e| format!("build window {role}: {e}"))?;
-
-    let role_owned = role.to_string();
+    let url = format!("http://127.0.0.1:{port}{path}");
     let init_js = build_awdesk_init_script(role, port);
-    let mut wvb = WebViewBuilder::new()
-        .with_url(url)
+
+    let mut builder = WebViewBuilder::new()
+        .with_url(&url)
+        .with_transparent(transparent)
         .with_initialization_script(&init_js)
-        .with_ipc_handler(move |msg| {
-            let _ = proxy.send_event(UserEvent::Ipc {
-                role: role_owned.clone(),
-                raw: msg.body().to_string(),
-            });
+        .with_ipc_handler(move |req| {
+            let _ = proxy.send_event(UserEvent::IpcMessage(req.body().to_string()));
         });
 
-    if transparent {
-        wvb = wvb
-            .with_transparent(true)
-            .with_background_color((0, 0, 0, 0));
-    } else {
-        wvb = wvb.with_background_color((7, 8, 11, 255));
+    if !transparent {
+        builder = builder.with_background_color((9, 11, 16, 255));
     }
 
-    let webview = wvb
+    let webview = builder
         .build(&window)
-        .map_err(|e| format!("build webview {role}: {e}"))?;
+        .map_err(|e| format!("Failed to build webview {role}: {e}"))?;
 
-    Ok(ManagedSurface {
-        role: role.to_string(),
-        window,
-        webview,
-    })
+    Ok(ManagedSurface { window, webview })
 }
 
-fn eval_emit(wv: &WebView, channel: &str, payload: &Value) {
-    let ch = serde_json::to_string(channel).unwrap_or_else(|_| "\"\"".to_string());
-    let data = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_string());
-    let _ = wv.evaluate_script(&format!(
-        "window.__awdeskEmit && window.__awdeskEmit({ch}, {data});"
-    ));
-}
-
-pub fn run_awdesk_gui(daemon: &AwdeskDaemonHandle, start_zen: bool) -> Result<(), String> {
+pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
-    let proxy_ipc = event_loop.create_proxy();
-    let proxy_menu = event_loop.create_proxy();
-    let proxy_hk = event_loop.create_proxy();
-    let proxy_pulse = event_loop.create_proxy();
+    let proxy = event_loop.create_proxy();
 
-    let (mon_x, mon_y, mon_w, mon_h) = event_loop
+    // Primary monitor physical & logical geometry (exact DPI scaling!)
+    let (mon_x_phys, mon_y_phys, mon_w_phys, mon_h_phys, scale) = event_loop
         .primary_monitor()
         .map(|m| {
             let p = m.position();
             let s = m.size();
-            let sc = m.scale_factor();
-            (
-                p.x as f64 / sc,
-                p.y as f64 / sc,
-                s.width as f64 / sc,
-                s.height as f64 / sc,
-            )
+            (p.x, p.y, s.width as i32, s.height as i32, m.scale_factor().max(1.0))
         })
-        .unwrap_or((0.0, 0.0, 1920.0, 1080.0));
+        .unwrap_or((0, 0, 1920, 1080, 1.0));
 
-    let port = daemon.port;
-    let owns_47931 = daemon.owns_47931;
-    let state_arc = Arc::clone(&daemon.state);
-    let answered = Arc::new(Mutex::new(HashSet::<String>::new()));
+    let mon_x_dip = (mon_x_phys as f64) / scale;
+    let mon_y_dip = (mon_y_phys as f64) / scale;
+    let mon_w_dip = (mon_w_phys as f64) / scale;
+    let mon_h_dip = (mon_h_phys as f64) / scale;
+    let rail_y_dip = mon_y_dip + TOPBAR_HEIGHT_DIP;
+    let rail_h_dip = (mon_h_dip - TOPBAR_HEIGHT_DIP - 48.0).max(420.0);
 
-    if start_zen {
-        if let Ok(mut st) = state_arc.lock() {
-            st.zen_mode = true;
-            save_persisted_state(&st);
+    let initial_state = handle.state.lock().map(|s| s.clone()).unwrap_or_default();
+    let is_zen_initial = initial_state.layout_mode.eq_ignore_ascii_case("zen");
+    let show_left_initial = !is_zen_initial && !initial_state.auto_hide_left;
+    let show_right_initial = !is_zen_initial && initial_state.right_open;
+
+    // 1. Top Bar (30 DIPs tall, AppBar-reserved, ToolWindow, always visible unless Standard Desktop)
+    let top_visible = !initial_state.layout_mode.eq_ignore_ascii_case("standard");
+    let topbar = spawn_surface(
+        &event_loop,
+        proxy.clone(),
+        handle.port,
+        "topbar",
+        "AitherOS Top Bar",
+        "/",
+        mon_x_dip,
+        mon_y_dip,
+        mon_w_dip,
+        TOPBAR_HEIGHT_DIP,
+        false,
+        true,
+        top_visible,
+        false,
+    )?;
+
+    #[cfg(windows)]
+    {
+        let top_hwnd = topbar.window.hwnd();
+        win32_ops::appbar::make_dock_toolwindow(top_hwnd, true);
+        if top_visible {
+            let top_h_phys = (TOPBAR_HEIGHT_DIP * scale).round() as i32;
+            win32_ops::appbar::reserve_edge(
+                top_hwnd,
+                "top",
+                mon_x_phys,
+                mon_y_phys,
+                mon_x_phys + mon_w_phys,
+                mon_y_phys + top_h_phys,
+            );
         }
     }
 
-    let init_st = state_arc.lock().map(|s| s.clone()).unwrap_or_default();
-    let topbar_h = 36.0;
-    let left_w = 64.0;
-    let right_w = 400.0;
-    let work_h = (mon_h - topbar_h - 48.0).max(480.0);
+    // 2. Left Rail (236 DIPs wide — hidden in Zen / Auto-Hide mode)
+    let left_rail = spawn_surface(
+        &event_loop,
+        proxy.clone(),
+        handle.port,
+        "left",
+        "AitherOS Left Rail",
+        "/left",
+        mon_x_dip,
+        rail_y_dip,
+        LEFT_WIDTH_DIP,
+        rail_h_dip,
+        false,
+        true,
+        show_left_initial,
+        false,
+    )?;
+    #[cfg(windows)]
+    win32_ops::appbar::make_dock_toolwindow(left_rail.window.hwnd(), false);
+
+    // 3. Right awcopilot Sidecar (416 DIPs wide — hidden until toggled or Command Cockpit)
+    let right_rail = spawn_surface(
+        &event_loop,
+        proxy.clone(),
+        handle.port,
+        "right",
+        "AitherOS awcopilot",
+        "/right",
+        mon_x_dip + mon_w_dip - RIGHT_WIDTH_DIP,
+        rail_y_dip,
+        RIGHT_WIDTH_DIP,
+        rail_h_dip,
+        false,
+        true,
+        show_right_initial,
+        true,
+    )?;
+    #[cfg(windows)]
+    win32_ops::appbar::make_dock_toolwindow(right_rail.window.hwnd(), false);
+
+    // 4. Radial Constellation (fullscreen transparent overlay, click-through when closed)
+    let radial = spawn_surface(
+        &event_loop,
+        proxy.clone(),
+        handle.port,
+        "radial",
+        "Aither Radial Constellation",
+        "/radial",
+        mon_x_dip,
+        mon_y_dip,
+        mon_w_dip,
+        mon_h_dip,
+        true,
+        true,
+        false,
+        false,
+    )?;
+    #[cfg(windows)]
+    {
+        win32_ops::appbar::make_dock_toolwindow(radial.window.hwnd(), false);
+        win32_ops::appbar::set_click_through(radial.window.hwnd(), true);
+    }
+
+    // 5. Workspace Switcher Popover (encasing-shell-workspace-menu.html, opens under `✦ Zen ▾`)
+    let workspace_menu = spawn_surface(
+        &event_loop,
+        proxy.clone(),
+        handle.port,
+        "workspace-menu",
+        "AitherOS Workspace Switcher",
+        "/workspace-menu",
+        mon_x_dip + 6.0,
+        mon_y_dip + TOPBAR_HEIGHT_DIP + 4.0,
+        320.0,
+        500.0,
+        true,
+        true,
+        false,
+        false,
+    )?;
+    #[cfg(windows)]
+    win32_ops::appbar::make_dock_toolwindow(workspace_menu.window.hwnd(), false);
 
     let mut surfaces: HashMap<String, ManagedSurface> = HashMap::new();
     let mut win_to_role: HashMap<WindowId, String> = HashMap::new();
-
-    // 1. Topbar (always-on-top sleek AitherOS bar)
-    if let Ok(s) = spawn_surface(
-        &event_loop,
-        proxy_ipc.clone(),
-        "topbar",
-        "AitherOS Top Bar",
-        &format!("http://127.0.0.1:{port}/"),
-        port,
-        (mon_x, mon_y),
-        (mon_w, topbar_h),
-        true,
-        false,
-        true,
-        !init_st.zen_mode,
-    ) {
-        win_to_role.insert(s.window.id(), "topbar".to_string());
-        surfaces.insert("topbar".to_string(), s);
+    for (role, surf) in [
+        ("topbar", topbar),
+        ("left", left_rail),
+        ("right", right_rail),
+        ("radial", radial),
+        ("workspace-menu", workspace_menu),
+    ] {
+        win_to_role.insert(surf.window.id(), role.to_string());
+        surfaces.insert(role.to_string(), surf);
     }
 
-    // 2. Left Rail (docked left)
-    if let Ok(s) = spawn_surface(
-        &event_loop,
-        proxy_ipc.clone(),
-        "left",
-        "AitherOS Left Rail",
-        &format!("http://127.0.0.1:{port}/left"),
-        port,
-        (mon_x, mon_y + topbar_h),
-        (left_w, work_h),
-        true,
-        false,
-        true,
-        !init_st.zen_mode && init_st.left_pinned,
-    ) {
-        win_to_role.insert(s.window.id(), "left".to_string());
-        surfaces.insert("left".to_string(), s);
-    }
+    // System Tray Menu matching Electron awdesk parity
+    let menu = Menu::new();
+    let m_radial = MenuItem::new("✦ Radial Constellation (Ctrl+Alt+R)", true, None);
+    let m_zen_toggle = MenuItem::new("⇄ Toggle Zen / Command Cockpit (Ctrl+Alt+Shift+Z)", true, None);
+    let m_standard = MenuItem::new("◫ Switch to Standard Desktop (Ctrl+Alt+Shift+A)", true, None);
+    let m_sidecar = MenuItem::new("◧ Toggle awcopilot Sidecar (Ctrl+Alt+Shift+C)", true, None);
+    let m_left_pin = MenuItem::new("📌 Toggle Left Rail", true, None);
+    let m_mouse = MenuItem::new("✋ Cycle Mouse Mode (OFF / BROWSE / NAV)", true, None);
+    let m_snip = MenuItem::new("✂ Freeze-Frame Snip", true, None);
+    let m_voice = MenuItem::new("◉ Talk to Aither", true, None);
+    let m_inbox = MenuItem::new("Inbox & Decisions", true, None);
+    let m_mission = MenuItem::new("Mission Control", true, None);
+    let m_launcher = MenuItem::new("App Launcher & Rolodex", true, None);
+    let m_mesh = MenuItem::new("AitherMesh Status", true, None);
+    let m_quit = MenuItem::new("Quit AitherOS", true, None);
 
-    // 3. Right Sidecar (`awcopilot`)
-    if let Ok(s) = spawn_surface(
-        &event_loop,
-        proxy_ipc.clone(),
-        "right",
-        "AitherOS awcopilot Sidecar",
-        &format!("http://127.0.0.1:{port}/right"),
-        port,
-        (mon_x + mon_w - right_w, mon_y + topbar_h),
-        (right_w, work_h),
-        true,
-        false,
-        true,
-        init_st.right_visible,
-    ) {
-        win_to_role.insert(s.window.id(), "right".to_string());
-        surfaces.insert("right".to_string(), s);
-    }
+    let id_radial = m_radial.id().0.clone();
+    let id_zen = m_zen_toggle.id().0.clone();
+    let id_standard = m_standard.id().0.clone();
+    let id_sidecar = m_sidecar.id().0.clone();
+    let id_left_pin = m_left_pin.id().0.clone();
+    let id_mouse = m_mouse.id().0.clone();
+    let id_snip = m_snip.id().0.clone();
+    let id_voice = m_voice.id().0.clone();
+    let id_inbox = m_inbox.id().0.clone();
+    let id_mission = m_mission.id().0.clone();
+    let id_launcher = m_launcher.id().0.clone();
+    let id_mesh = m_mesh.id().0.clone();
+    let id_quit = m_quit.id().0.clone();
 
-    // 4. Radial Constellation Overlay (hidden + click-through until Ctrl+Alt+R!)
-    let mut radial_visible = false;
-    if let Ok(s) = spawn_surface(
-        &event_loop,
-        proxy_ipc.clone(),
-        "radial",
-        "Aither Radial Constellation",
-        &format!("http://127.0.0.1:{port}/radial"),
-        port,
-        (mon_x, mon_y),
-        (mon_w, mon_h),
-        true,
-        false,
-        true,
-        false,
-    ) {
-        apply_click_through(&s.window, true);
-        win_to_role.insert(s.window.id(), "radial".to_string());
-        surfaces.insert("radial".to_string(), s);
-    }
+    let _ = menu.append(&m_radial);
+    let _ = menu.append(&m_zen_toggle);
+    let _ = menu.append(&m_standard);
+    let _ = menu.append(&m_sidecar);
+    let _ = menu.append(&m_left_pin);
+    let _ = menu.append(&m_mouse);
+    let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(&m_snip);
+    let _ = menu.append(&m_voice);
+    let _ = menu.append(&m_inbox);
+    let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(&m_mission);
+    let _ = menu.append(&m_launcher);
+    let _ = menu.append(&m_mesh);
+    let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(&m_quit);
 
-    // 5. On-demand tool window (Mission Control / Launcher / Mesh / BeadSpace / Inbox)
-    if let Ok(s) = spawn_surface(
-        &event_loop,
-        proxy_ipc.clone(),
-        "panel",
-        "AitherOS Command Center",
-        &format!("http://127.0.0.1:{port}/mission-control"),
-        port,
-        (mon_x + (mon_w - 1160.0).max(40.0) * 0.5, mon_y + 72.0),
-        (1160.0, 740.0),
-        false,
-        true,
-        false,
-        false,
-    ) {
-        win_to_role.insert(s.window.id(), "panel".to_string());
-        surfaces.insert("panel".to_string(), s);
-    }
-
-    // Native System Tray
-    let tray_menu = build_tray_menu(
-        init_st.zen_mode,
-        init_st.left_pinned,
-        init_st.right_pinned,
-        init_st.mouse_mode,
+    let initial_waiting = fetch_waiting_count(handle.owns_47931, &handle.decisions);
+    let tooltip = format!(
+        "AitherOS — {} decisions waiting · House: {}",
+        initial_waiting, initial_state.house
     );
     let mut tray_builder = TrayIconBuilder::new()
-        .with_tooltip(format!("AitherOS — 0 decisions waiting · House: {}", init_st.house))
-        .with_menu(Box::new(tray_menu));
-    if let Some(icon) = build_aither_tray_icon() {
+        .with_menu(Box::new(menu))
+        .with_tooltip(&tooltip);
+    if let Some(icon) = build_aither_tray_icon(initial_waiting) {
         tray_builder = tray_builder.with_icon(icon);
     }
-    let tray_icon = tray_builder.build().ok();
+    let tray = tray_builder.build().ok();
+
+    let proxy_menu = proxy.clone();
+    MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
+        let _ = proxy_menu.send_event(UserEvent::TrayMenu(ev.id.0));
+    }));
 
     // Global Hotkeys
-    let mut hk_radial_id = 0u32;
-    let mut hk_sidecar_id = 0u32;
-    let mut hk_zen_id = 0u32;
-    let mut hk_std_id = 0u32;
-    let _hk_mgr = if let Ok(mgr) = GlobalHotKeyManager::new() {
-        let h_rad = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyR);
-        let h_side = HotKey::new(
-            Some(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT),
-            Code::KeyC,
-        );
-        let h_zen = HotKey::new(
-            Some(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT),
-            Code::KeyZ,
-        );
-        let h_std = HotKey::new(
-            Some(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT),
-            Code::KeyA,
-        );
-        if mgr.register(h_rad).is_ok() {
-            hk_radial_id = h_rad.id();
-        }
-        if mgr.register(h_side).is_ok() {
-            hk_sidecar_id = h_side.id();
-        }
-        if mgr.register(h_zen).is_ok() {
-            hk_zen_id = h_zen.id();
-        }
-        if mgr.register(h_std).is_ok() {
-            hk_std_id = h_std.id();
-        }
-        Some(mgr)
-    } else {
-        None
-    };
-
-    MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
-        let _ = proxy_menu.send_event(UserEvent::Menu(ev.id.0));
-    }));
-    GlobalHotKeyEvent::set_event_handler(Some(move |ev: GlobalHotKeyEvent| {
-        let _ = proxy_hk.send_event(UserEvent::HotKey(ev.id));
-    }));
-
-    // Live 5s background pulse thread (decisions + telemetry)
-    {
-        let st_bg = Arc::clone(&state_arc);
-        let ans_bg = Arc::clone(&answered);
-        thread::spawn(move || loop {
-            let house = st_bg
-                .lock()
-                .map(|s| s.house.clone())
-                .unwrap_or_else(|_| "Aitherium".to_string());
-            let decs = {
-                let guard = ans_bg.lock().unwrap_or_else(|e| e.into_inner());
-                fetch_decisions(owns_47931, &guard).len()
-            };
-            let tel = probe_live_telemetry(owns_47931, decs, &house);
-            let _ = proxy_pulse.send_event(UserEvent::PulseTick {
-                decisions: decs,
-                telemetry: tel,
-            });
-            thread::sleep(Duration::from_secs(5));
-        });
+    let hk_manager = GlobalHotKeyManager::new().ok();
+    let hk_radial = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyR);
+    let hk_sidecar = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT), Code::KeyC);
+    let hk_zen = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT), Code::KeyZ);
+    let hk_std = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT), Code::KeyA);
+    if let Some(ref mgr) = hk_manager {
+        let _ = mgr.register(hk_radial);
+        let _ = mgr.register(hk_sidecar);
+        let _ = mgr.register(hk_zen);
+        let _ = mgr.register(hk_std);
     }
+    let proxy_hk = proxy.clone();
+    GlobalHotKeyEvent::set_event_handler(Some(move |ev: GlobalHotKeyEvent| {
+        if ev.state == HotKeyState::Pressed {
+            let _ = proxy_hk.send_event(UserEvent::Hotkey(ev.id));
+        }
+    }));
 
-    let open_panel = move |surfaces: &HashMap<String, ManagedSurface>, route: &str, title: &str| {
-        if let Some(p) = surfaces.get("panel") {
-            p.window.set_title(title);
-            let _ = p.webview.load_url(&format!("http://127.0.0.1:{port}{route}"));
-            p.window.set_visible(true);
-            let _ = p.window.set_focus();
+    // Background 5-second pulse for live telemetry + tray badge updates
+    let proxy_tick = proxy.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(5));
+        if proxy_tick.send_event(UserEvent::PulseTick).is_err() {
+            break;
         }
-    };
+    });
 
-    let sync_shell_visibility = |surfaces: &HashMap<String, ManagedSurface>, st: &crate::daemon::ShellState| {
-        if let Some(top) = surfaces.get("topbar") {
-            top.window.set_visible(!st.zen_mode);
-        }
-        if let Some(left) = surfaces.get("left") {
-            left.window.set_visible(!st.zen_mode && st.left_pinned);
-        }
-        if let Some(right) = surfaces.get("right") {
-            right.window.set_visible(st.right_visible);
-        }
-        let st_json = serde_json::to_value(st).unwrap_or_else(|_| json!({}));
-        for surf in surfaces.values() {
-            eval_emit(&surf.webview, "aither-shell:shell-state", &st_json);
-        }
-    };
+    let port = handle.port;
+    let owns_47931 = handle.owns_47931;
+    let state_arc = handle.state.clone();
+    let decisions_arc = handle.decisions.clone();
+    let cache_arc = handle.cache.clone();
 
-    let refresh_tray = |tray: &Option<tray_icon::TrayIcon>, st: &crate::daemon::ShellState, decs: usize| {
-        if let Some(ref t) = tray {
-            let _ = t.set_tooltip(Some(format!(
-                "AitherOS — {decs} decisions waiting · House: {}",
-                st.house
-            )));
-            t.set_menu(Some(Box::new(build_tray_menu(
-                st.zen_mode,
-                st.left_pinned,
-                st.right_pinned,
-                st.mouse_mode,
-            ))));
-        }
-    };
+    let mut radial_open = false;
+    let mut workspace_menu_open = false;
+    let mut left_visible = show_left_initial;
+    let mut right_visible = show_right_initial;
+    let mut last_badge_count = initial_waiting;
 
-    let mut last_decisions_count = 0usize;
-
-    event_loop.run(move |event, _, control_flow| {
+    event_loop.run(move |event, elwt, control_flow| {
         *control_flow = ControlFlow::Wait;
 
-        let dispatch_command = |cmd: &str,
-                                surfaces: &HashMap<String, ManagedSurface>,
-                                radial_vis: &mut bool,
-                                control_flow: &mut ControlFlow| {
-            match cmd {
-                "app:quit" | "act:quit" => *control_flow = ControlFlow::Exit,
-                "radial.toggle" | "act:radial" => {
-                    *radial_vis = !*radial_vis;
-                    if let Some(r) = surfaces.get("radial") {
-                        apply_click_through(&r.window, !*radial_vis);
-                        r.window.set_visible(*radial_vis);
-                        if *radial_vis {
-                            let _ = r.window.set_focus();
-                            eval_emit(&r.webview, "radial:state", &json!({ "open": true }));
-                        }
-                    }
-                }
-                "chat.open" | "act:sidecar" | "act:voice" | "voice.talk" => {
-                    if let Ok(mut st) = state_arc.lock() {
-                        st.right_visible = !st.right_visible || cmd == "chat.open" || cmd == "act:voice";
-                        save_persisted_state(&st);
-                        sync_shell_visibility(surfaces, &st);
-                        refresh_tray(&tray_icon, &st, last_decisions_count);
-                    }
-                    if let Some(r) = surfaces.get("right") {
-                        let _ = r.window.set_focus();
-                    }
-                }
-                "act:zen" | "zen.toggle" | "shell.toggle" => {
-                    if let Ok(mut st) = state_arc.lock() {
-                        st.zen_mode = !st.zen_mode;
-                        save_persisted_state(&st);
-                        sync_shell_visibility(surfaces, &st);
-                        refresh_tray(&tray_icon, &st, last_decisions_count);
-                    }
-                }
-                "act:standard" => {
-                    if let Ok(mut st) = state_arc.lock() {
-                        st.zen_mode = true;
-                        st.right_visible = false;
-                        save_persisted_state(&st);
-                        sync_shell_visibility(surfaces, &st);
-                        refresh_tray(&tray_icon, &st, last_decisions_count);
-                    }
-                }
-                "act:left-pin" => {
-                    if let Ok(mut st) = state_arc.lock() {
-                        st.left_pinned = !st.left_pinned;
-                        save_persisted_state(&st);
-                        sync_shell_visibility(surfaces, &st);
-                        refresh_tray(&tray_icon, &st, last_decisions_count);
-                    }
-                }
-                "act:right-pin" => {
-                    if let Ok(mut st) = state_arc.lock() {
-                        st.right_pinned = !st.right_pinned;
-                        save_persisted_state(&st);
-                        refresh_tray(&tray_icon, &st, last_decisions_count);
-                    }
-                }
-                "act:mouse-mode" => {
-                    if let Ok(mut st) = state_arc.lock() {
-                        st.mouse_mode = !st.mouse_mode;
-                        if let Some(top) = surfaces.get("topbar") {
-                            apply_click_through(&top.window, st.mouse_mode);
-                        }
-                        if let Some(left) = surfaces.get("left") {
-                            apply_click_through(&left.window, st.mouse_mode);
-                        }
-                        save_persisted_state(&st);
-                        refresh_tray(&tray_icon, &st, last_decisions_count);
-                    }
-                }
-                "open:mission-control" | "app.cmdctr" | "inbox.open" | "act:inbox" => {
-                    open_panel(surfaces, "/mission-control", "AitherOS Mission Control & Inbox");
-                }
-                "open:launcher" | "launcher.open" | "rolodex.open" => {
-                    open_panel(surfaces, "/launcher", "AitherOS Universal Launcher");
-                }
-                "open:mesh" => open_panel(surfaces, "/mesh", "AitherMesh & Fleet"),
-                "open:beadspace" => open_panel(surfaces, "/beadspace", "Aither BeadSpace"),
-                "open:aitherium" | "desktop.overlay.toggle" => {
-                    let _ = open::that("https://aitherium.com");
-                }
-                "open:darkmatter" | "app.darkmatters" => {
-                    let _ = open::that("https://darkmatter-core.agentvs.ai");
-                }
-                "app.mediaforge" | "app.eusyra" | "spirit.iris" => {
-                    let _ = open::that("https://app.aitherium.com/studio?mode=media");
-                }
-                "app.aitherone" => {
-                    let _ = open::that("https://aitherium.com/?app=aitherone");
-                }
-                "copy:status-url" => {
-                    if let Ok(mut cb) = arboard::Clipboard::new() {
-                        let _ = cb.set_text(format!("http://127.0.0.1:{port}/health"));
-                    }
-                }
-                other if other.starts_with("launcher.open:") => {
-                    open_panel(surfaces, "/launcher", "AitherOS Universal Launcher");
-                }
-                _ => {}
+        let broadcast_state = |surfs: &HashMap<String, ManagedSurface>, st_val: &Value| {
+            for s in surfs.values() {
+                s.dispatch_js("shell-state", st_val);
             }
         };
+
+        let open_panel = |surfs: &mut HashMap<String, ManagedSurface>,
+                          wmap: &mut HashMap<WindowId, String>,
+                          role: &str,
+                          title: &str,
+                          path: &str,
+                          w: f64,
+                          h: f64| {
+            if let Some(existing) = surfs.get(role) {
+                existing.window.set_visible(true);
+                existing.window.set_focus();
+                return;
+            }
+            let x = mon_x_dip + ((mon_w_dip - w) / 2.0).max(20.0);
+            let y = mon_y_dip + ((mon_h_dip - h) / 2.0).max(TOPBAR_HEIGHT_DIP + 16.0);
+            if let Ok(surf) = spawn_surface(
+                elwt,
+                proxy.clone(),
+                port,
+                role,
+                title,
+                path,
+                x,
+                y,
+                w,
+                h,
+                false,
+                false,
+                true,
+                true,
+            ) {
+                wmap.insert(surf.window.id(), role.to_string());
+                surfs.insert(role.to_string(), surf);
+            }
+        };
+
+        let open_right_tab = |surfs: &HashMap<String, ManagedSurface>,
+                              right_vis: &mut bool,
+                              tab: Option<&str>| {
+            *right_vis = true;
+            if let Some(s) = surfs.get("right") {
+                s.window.set_visible(true);
+                s.window.set_focus();
+                if let Some(t) = tab {
+                    s.dispatch_js("tab", &json!(t));
+                }
+            }
+            if let Ok(mut st) = state_arc.lock() {
+                st.right_open = true;
+                save_persisted_state(&st);
+                let v = st.to_electron_json();
+                broadcast_state(surfs, &v);
+            }
+        };
+
+        let apply_layout_mode = |surfs: &HashMap<String, ManagedSurface>,
+                                 mode: &str,
+                                 left_vis: &mut bool,
+                                 right_vis: &mut bool| {
+            let m = mode.to_lowercase();
+            let top_on = m != "standard";
+            let is_zen = m == "zen";
+            *left_vis = m == "command";
+            if is_zen || !top_on {
+                *right_vis = false;
+            }
+            if let Some(top) = surfs.get("topbar") {
+                top.window.set_visible(top_on);
+                #[cfg(windows)]
+                {
+                    let hwnd = top.window.hwnd();
+                    if top_on {
+                        let top_h_phys = (TOPBAR_HEIGHT_DIP * scale).round() as i32;
+                        win32_ops::appbar::reserve_edge(
+                            hwnd,
+                            "top",
+                            mon_x_phys,
+                            mon_y_phys,
+                            mon_x_phys + mon_w_phys,
+                            mon_y_phys + top_h_phys,
+                        );
+                    } else {
+                        win32_ops::appbar::unregister_edge(hwnd);
+                    }
+                }
+            }
+            if let Some(l) = surfs.get("left") {
+                l.window.set_visible(*left_vis);
+            }
+            if let Some(r) = surfs.get("right") {
+                r.window.set_visible(*right_vis);
+            }
+            if let Ok(mut st) = state_arc.lock() {
+                st.layout_mode = m;
+                st.left_open = *left_vis;
+                st.right_open = *right_vis;
+                save_persisted_state(&st);
+                let v = st.to_electron_json();
+                broadcast_state(surfs, &v);
+            }
+        };
+
+        let set_radial_open = |surfs: &HashMap<String, ManagedSurface>, open: bool, flag: &mut bool| {
+            *flag = open;
+            if let Some(r) = surfs.get("radial") {
+                #[cfg(windows)]
+                win32_ops::appbar::set_click_through(r.window.hwnd(), !open);
+                r.window.set_visible(open);
+                if open {
+                    r.window.set_focus();
+                }
+                r.dispatch_js("radial:state", &json!({ "open": open, "visible": open }));
+            }
+        };
+
+        let set_workspace_menu_open =
+            |surfs: &HashMap<String, ManagedSurface>, open: bool, flag: &mut bool| {
+                *flag = open;
+                if let Some(wm) = surfs.get("workspace-menu") {
+                    wm.window.set_visible(open);
+                    if open {
+                        wm.window.set_focus();
+                        if let Ok(st) = state_arc.lock() {
+                            wm.dispatch_js("shell-state", &st.to_electron_json());
+                        }
+                        wm.dispatch_js("theme", &load_theme());
+                    }
+                }
+            };
 
         match event {
             Event::WindowEvent {
@@ -610,160 +623,381 @@ pub fn run_awdesk_gui(daemon: &AwdeskDaemonHandle, start_zen: bool) -> Result<()
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                // Closing an on-demand panel hides it instead of killing the tray daemon
+                if let Some(role) = win_to_role.get(&window_id).cloned() {
+                    if let Some(s) = surfaces.get(&role) {
+                        s.window.set_visible(false);
+                    }
+                    if role == "right" {
+                        right_visible = false;
+                    } else if role == "left" {
+                        left_visible = false;
+                    } else if role == "workspace-menu" {
+                        workspace_menu_open = false;
+                    }
+                }
+            }
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::Focused(false),
+                ..
+            } => {
                 if let Some(role) = win_to_role.get(&window_id) {
-                    if let Some(surf) = surfaces.get(role) {
-                        surf.window.set_visible(false);
-                        if role == "radial" {
-                            radial_visible = false;
-                            apply_click_through(&surf.window, true);
+                    if role == "workspace-menu" && workspace_menu_open {
+                        set_workspace_menu_open(&surfaces, false, &mut workspace_menu_open);
+                    }
+                }
+            }
+            Event::UserEvent(UserEvent::PulseTick) => {
+                let waiting = fetch_waiting_count(owns_47931, &decisions_arc);
+                let telem = fetch_host_telemetry_cached(&cache_arc, false);
+                for s in surfaces.values() {
+                    s.dispatch_js("telemetry-update", &telem);
+                }
+                let house = state_arc
+                    .lock()
+                    .map(|s| s.house.clone())
+                    .unwrap_or_else(|_| "Aitherium".to_string());
+                if let Some(ref t) = tray {
+                    let _ = t.set_tooltip(Some(format!(
+                        "AitherOS — {waiting} decisions waiting · House: {house}"
+                    )));
+                    if waiting != last_badge_count {
+                        last_badge_count = waiting;
+                        if let Some(icon) = build_aither_tray_icon(waiting) {
+                            let _ = t.set_icon(Some(icon));
                         }
                     }
                 }
             }
-            Event::UserEvent(UserEvent::PulseTick { decisions, telemetry }) => {
-                last_decisions_count = decisions;
-                if let Ok(st) = state_arc.lock() {
-                    if let Some(ref t) = tray_icon {
-                        let _ = t.set_tooltip(Some(format!(
-                            "AitherOS — {decisions} decisions waiting · House: {}",
-                            st.house
-                        )));
+            Event::UserEvent(UserEvent::Hotkey(id)) => {
+                if id == hk_radial.id() {
+                    set_radial_open(&surfaces, !radial_open, &mut radial_open);
+                } else if id == hk_sidecar.id() {
+                    right_visible = !right_visible;
+                    if let Some(s) = surfaces.get("right") {
+                        s.window.set_visible(right_visible);
+                        if right_visible {
+                            s.window.set_focus();
+                        }
                     }
-                }
-                for surf in surfaces.values() {
-                    eval_emit(&surf.webview, "aither-shell:telemetry-update", &telemetry);
+                    if let Ok(mut st) = state_arc.lock() {
+                        st.right_open = right_visible;
+                        save_persisted_state(&st);
+                        let v = st.to_electron_json();
+                        broadcast_state(&surfaces, &v);
+                    }
+                } else if id == hk_zen.id() {
+                    let cur_zen = state_arc
+                        .lock()
+                        .map(|s| s.layout_mode.eq_ignore_ascii_case("zen"))
+                        .unwrap_or(true);
+                    apply_layout_mode(
+                        &surfaces,
+                        if cur_zen { "command" } else { "zen" },
+                        &mut left_visible,
+                        &mut right_visible,
+                    );
+                } else if id == hk_std.id() {
+                    let cur_std = state_arc
+                        .lock()
+                        .map(|s| s.layout_mode.eq_ignore_ascii_case("standard"))
+                        .unwrap_or(false);
+                    apply_layout_mode(
+                        &surfaces,
+                        if cur_std { "zen" } else { "standard" },
+                        &mut left_visible,
+                        &mut right_visible,
+                    );
                 }
             }
-            Event::UserEvent(UserEvent::HotKey(id)) => {
-                if id == hk_radial_id && id != 0 {
-                    dispatch_command("act:radial", &surfaces, &mut radial_visible, control_flow);
-                } else if id == hk_sidecar_id && id != 0 {
-                    dispatch_command("act:sidecar", &surfaces, &mut radial_visible, control_flow);
-                } else if id == hk_zen_id && id != 0 {
-                    dispatch_command("act:zen", &surfaces, &mut radial_visible, control_flow);
-                } else if id == hk_std_id && id != 0 {
-                    dispatch_command("act:standard", &surfaces, &mut radial_visible, control_flow);
+            Event::UserEvent(UserEvent::TrayMenu(id)) => {
+                if id == id_quit {
+                    #[cfg(windows)]
+                    win32_ops::appbar::unregister_all();
+                    *control_flow = ControlFlow::Exit;
+                } else if id == id_radial {
+                    set_radial_open(&surfaces, !radial_open, &mut radial_open);
+                } else if id == id_zen {
+                    let cur_zen = state_arc
+                        .lock()
+                        .map(|s| s.layout_mode.eq_ignore_ascii_case("zen"))
+                        .unwrap_or(true);
+                    apply_layout_mode(
+                        &surfaces,
+                        if cur_zen { "command" } else { "zen" },
+                        &mut left_visible,
+                        &mut right_visible,
+                    );
+                } else if id == id_standard {
+                    apply_layout_mode(&surfaces, "standard", &mut left_visible, &mut right_visible);
+                } else if id == id_sidecar {
+                    right_visible = !right_visible;
+                    if let Some(s) = surfaces.get("right") {
+                        s.window.set_visible(right_visible);
+                        if right_visible {
+                            s.window.set_focus();
+                        }
+                    }
+                } else if id == id_left_pin {
+                    left_visible = !left_visible;
+                    if let Some(s) = surfaces.get("left") {
+                        s.window.set_visible(left_visible);
+                    }
+                } else if id == id_mouse {
+                    if let Ok(mut st) = state_arc.lock() {
+                        st.mouse_mode = match st.mouse_mode.as_str() {
+                            "off" => "browse",
+                            "browse" => "nav",
+                            _ => "off",
+                        }
+                        .to_string();
+                    }
+                } else if id == id_snip {
+                    win32_ops::open_snip();
+                } else if id == id_voice {
+                    open_right_tab(&surfaces, &mut right_visible, Some("connect"));
+                } else if id == id_inbox {
+                    open_right_tab(&surfaces, &mut right_visible, Some("inbox"));
+                } else if id == id_mission {
+                    open_panel(
+                        &mut surfaces,
+                        &mut win_to_role,
+                        "mission-control",
+                        "AitherOS Mission Control",
+                        "/mission-control",
+                        1160.0,
+                        780.0,
+                    );
+                } else if id == id_launcher {
+                    open_panel(
+                        &mut surfaces,
+                        &mut win_to_role,
+                        "launcher",
+                        "AitherOS App Launcher",
+                        "/launcher",
+                        760.0,
+                        600.0,
+                    );
+                } else if id == id_mesh {
+                    open_panel(
+                        &mut surfaces,
+                        &mut win_to_role,
+                        "mesh",
+                        "AitherMesh Status",
+                        "/mesh",
+                        960.0,
+                        680.0,
+                    );
                 }
             }
-            Event::UserEvent(UserEvent::Menu(id)) => {
-                dispatch_command(&id, &surfaces, &mut radial_visible, control_flow);
-            }
-            Event::UserEvent(UserEvent::Ipc { role, raw }) => {
-                if let Ok(msg) = serde_json::from_str::<Value>(&raw) {
-                    let id = msg.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let cmd = msg.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
-                    let payload = msg.get("payload").cloned().unwrap_or_else(|| json!({}));
-
-                    let result: Value = match cmd {
-                        "radial:close" => {
-                            radial_visible = false;
-                            if let Some(r) = surfaces.get("radial") {
-                                apply_click_through(&r.window, true);
-                                r.window.set_visible(false);
-                            }
-                            json!({ "ok": true })
-                        }
-                        "aither-shell:run" => {
-                            let c = payload.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
-                            if role == "radial" {
-                                radial_visible = false;
-                                if let Some(r) = surfaces.get("radial") {
-                                    apply_click_through(&r.window, true);
-                                    r.window.set_visible(false);
-                                }
-                            }
-                            dispatch_command(c, &surfaces, &mut radial_visible, control_flow);
-                            json!({ "ok": true, "cmd": c })
-                        }
-                        "aither-shell:ask" => {
-                            let p = payload.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
-                            ask_aither_agent(p, "Aither")
-                        }
-                        "aither-shell:telemetry" | "aither-shell:pulse" => {
-                            let house = state_arc
-                                .lock()
-                                .map(|s| s.house.clone())
-                                .unwrap_or_else(|_| "Aitherium".to_string());
-                            probe_live_telemetry(owns_47931, last_decisions_count, &house)
-                        }
-                        "aither-shell:get-state" => state_arc
-                            .lock()
-                            .map(|s| serde_json::to_value(&*s).unwrap_or_else(|_| json!({})))
-                            .unwrap_or_else(|_| json!({})),
-                        "aither-shell:toggle-zen" => {
-                            dispatch_command("act:zen", &surfaces, &mut radial_visible, control_flow);
-                            state_arc
-                                .lock()
-                                .map(|s| serde_json::to_value(&*s).unwrap_or_else(|_| json!({})))
-                                .unwrap_or_else(|_| json!({}))
-                        }
-                        "aither-shell:toggle-left-overlay" => {
-                            dispatch_command("act:left-pin", &surfaces, &mut radial_visible, control_flow);
-                            json!({ "ok": true })
-                        }
-                        "aither-shell:inbox" => {
-                            let ans = answered.lock().unwrap_or_else(|e| e.into_inner());
-                            let decs = fetch_decisions(owns_47931, &ans);
-                            json!({ "ok": true, "decisions": decs, "cards": decs, "count": decs.len() })
-                        }
-                        "aither-shell:answer-card" => {
-                            let cid = payload.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                            let key = payload.get("key").and_then(|v| v.as_str()).unwrap_or("");
-                            answer_decision_card(owns_47931, &answered, cid, key)
-                        }
-                        "aither-shell:notes-load" => json!({ "ok": true, "text": load_notes() }),
-                        "aither-shell:notes-save" => {
-                            let txt = payload.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                            json!({ "ok": save_notes(txt) })
-                        }
-                        "aither-shell:rolodex-get" => load_rolodex(),
-                        "aither-shell:rolodex-save" => {
-                            let items = payload.get("items").cloned().unwrap_or_else(|| json!([]));
-                            json!({ "ok": save_rolodex(&items) })
-                        }
-                        "aither-shell:theme-get" => load_theme(),
-                        "aither-shell:theme-set" => {
-                            let ok = save_theme(&payload);
-                            for surf in surfaces.values() {
-                                eval_emit(&surf.webview, "aither-shell:theme", &payload);
-                            }
-                            json!({ "ok": ok })
-                        }
-                        "aither-shell:workspaces" => json!({
-                            "ok": true,
-                            "active": state_arc.lock().map(|s| s.workspace.clone()).unwrap_or_else(|_| "Aitherium".to_string()),
-                            "workspaces": ["Aitherium", "Personal", "Engineering", "Studio"]
-                        }),
-                        "aither-shell:set-workspace" => {
-                            let name = payload.get("nameOrId").and_then(|v| v.as_str()).unwrap_or("Aitherium");
-                            if let Ok(mut st) = state_arc.lock() {
-                                st.workspace = name.to_string();
-                                save_persisted_state(&st);
-                            }
-                            json!({ "ok": true, "workspace": name })
-                        }
-                        "aither-shell:workspace-open-portal" => {
-                            if let Some(u) = payload.get("url").and_then(|v| v.as_str()) {
-                                if u.starts_with("https://") || u.starts_with("http://127.0.0.1:") {
-                                    let _ = open::that(u);
-                                }
-                            }
-                            json!({ "ok": true })
-                        }
-                        _ => json!({ "ok": true, "runtime": "rust-wry" }),
-                    };
-
-                    if id > 0 {
-                        if let Some(surf) = surfaces.get(&role) {
-                            let js = format!(
-                                "window.__awdeskResolve && window.__awdeskResolve({id}, {});",
-                                serde_json::to_string(&result).unwrap_or_else(|_| "{}".to_string())
+            Event::UserEvent(UserEvent::IpcMessage(raw)) => {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    let typ = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                    match typ {
+                        "radial:close" => set_radial_open(&surfaces, false, &mut radial_open),
+                        "shell:workspace-menu" => {
+                            set_workspace_menu_open(
+                                &surfaces,
+                                !workspace_menu_open,
+                                &mut workspace_menu_open,
                             );
-                            let _ = surf.webview.evaluate_script(&js);
                         }
+                        "shell:workspace-menu-close" => {
+                            set_workspace_menu_open(&surfaces, false, &mut workspace_menu_open);
+                        }
+                        "shell:set-layout" => {
+                            let mode = v.get("mode").and_then(|x| x.as_str()).unwrap_or("zen");
+                            apply_layout_mode(&surfaces, mode, &mut left_visible, &mut right_visible);
+                            set_workspace_menu_open(&surfaces, false, &mut workspace_menu_open);
+                        }
+                        "shell:set-ui-shell" => {
+                            apply_layout_mode(&surfaces, "command", &mut left_visible, &mut right_visible);
+                            set_workspace_menu_open(&surfaces, false, &mut workspace_menu_open);
+                        }
+                        "shell:toggle-left-overlay" => {
+                            left_visible = !left_visible;
+                            if let Some(s) = surfaces.get("left") {
+                                s.window.set_visible(left_visible);
+                            }
+                        }
+                        "shell:theme-changed" => {
+                            let pal = v.get("palette").cloned().unwrap_or_else(load_theme);
+                            for s in surfaces.values() {
+                                s.dispatch_js("theme", &pal);
+                            }
+                        }
+                        "shell:workspace-changed" => {
+                            if let Some(ws) = v.get("workspace") {
+                                for s in surfaces.values() {
+                                    s.dispatch_js("workspace-changed", ws);
+                                }
+                            }
+                        }
+                        "shell:open-url" => {
+                            if let Some(u) = v.get("url").and_then(|x| x.as_str()) {
+                                win32_ops::open_url(u);
+                            }
+                        }
+                        "radial:run" | "shell:run" => {
+                            if typ == "radial:run" {
+                                set_radial_open(&surfaces, false, &mut radial_open);
+                            }
+                            let cmd = v.get("cmd").and_then(|x| x.as_str()).unwrap_or("");
+                            let arg = v.get("arg");
+                            match cmd {
+                                "radial.open" => set_radial_open(&surfaces, !radial_open, &mut radial_open),
+                                "files.open" => win32_ops::open_files(),
+                                "app.strata" => win32_ops::open_url("https://app.aitherium.com/solo?app=strata"),
+                                "terminal.open" => {
+                                    let title = arg.and_then(|a| a.get("title")).and_then(|x| x.as_str());
+                                    win32_ops::open_terminal(false, title);
+                                }
+                                "terminal.pwsh" => win32_ops::open_terminal(true, None),
+                                "snip.region" | "capture.markup" | "shell.capture-markup" => win32_ops::open_snip(),
+                                "input.key.volume_up" => { let _ = win32_ops::adjust_volume(5); }
+                                "input.key.volume_down" => { let _ = win32_ops::adjust_volume(-5); }
+                                "input.key.volume_mute" => { let _ = win32_ops::toggle_volume_mute(); }
+                                "audio.mic.mute" => { let _ = win32_ops::toggle_mic_mute(); }
+                                "input.dictate" | "shell.voice-route" | "voice.route" => {
+                                    open_right_tab(&surfaces, &mut right_visible, Some("connect"));
+                                }
+                                "shell.xr" => win32_ops::open_url("https://app.aitherium.com/solo?app=xr"),
+                                "shell.handcam" => win32_ops::open_url("https://app.aitherium.com/solo?app=xr&mode=handcam"),
+                                "shell.system" | "shell.model-posture" => {
+                                    open_right_tab(&surfaces, &mut right_visible, Some("system"));
+                                }
+                                "shell.harness" | "shell.ops" | "shell.c2" => {
+                                    open_right_tab(&surfaces, &mut right_visible, Some("harness"));
+                                }
+                                "inbox.open" => {
+                                    open_right_tab(&surfaces, &mut right_visible, Some("inbox"));
+                                }
+                                "shell.relay" | "app.relay" => {
+                                    open_right_tab(&surfaces, &mut right_visible, Some("relay"));
+                                }
+                                "shell.sidecar" => {
+                                    right_visible = !right_visible;
+                                    if let Some(s) = surfaces.get("right") {
+                                        s.window.set_visible(right_visible);
+                                        if right_visible {
+                                            s.window.set_focus();
+                                        }
+                                    }
+                                }
+                                "shell.sidecar-close" => {
+                                    right_visible = false;
+                                    if let Some(s) = surfaces.get("right") {
+                                        s.window.set_visible(false);
+                                    }
+                                }
+                                "shell.zen" => apply_layout_mode(&surfaces, "zen", &mut left_visible, &mut right_visible),
+                                "shell.off" => apply_layout_mode(&surfaces, "standard", &mut left_visible, &mut right_visible),
+                                "shell.layout-toggle" => {
+                                    let cur_zen = state_arc
+                                        .lock()
+                                        .map(|s| s.layout_mode.eq_ignore_ascii_case("zen"))
+                                        .unwrap_or(true);
+                                    apply_layout_mode(
+                                        &surfaces,
+                                        if cur_zen { "command" } else { "zen" },
+                                        &mut left_visible,
+                                        &mut right_visible,
+                                    );
+                                }
+                                "shell.mouse-cycle" => {
+                                    let next_mode = if let Ok(mut st) = state_arc.lock() {
+                                        st.mouse_mode = match st.mouse_mode.as_str() {
+                                            "off" => "browse",
+                                            "browse" => "nav",
+                                            _ => "off",
+                                        }
+                                        .to_string();
+                                        st.mouse_mode.to_uppercase()
+                                    } else {
+                                        "OFF".to_string()
+                                    };
+                                    if let Some(top) = surfaces.get("topbar") {
+                                        let js = format!(
+                                            "var mp=document.getElementById('modePill');if(mp)mp.textContent={:?};",
+                                            next_mode
+                                        );
+                                        let _ = top.webview.evaluate_script(&js);
+                                    }
+                                }
+                                "app.calendar" | "app.calendar.web" => {
+                                    win32_ops::open_url("https://app.aitherium.com/solo?app=calendar");
+                                }
+                                "shell.user-hub" | "app.profile" | "app.aitherone" | "console.open" => {
+                                    win32_ops::open_url("https://app.aitherium.com/one");
+                                }
+                                "settings.open" | "app.cmdctr" | "mission-control" => {
+                                    open_panel(
+                                        &mut surfaces,
+                                        &mut win_to_role,
+                                        "mission-control",
+                                        "AitherOS Mission Control",
+                                        "/mission-control",
+                                        1160.0,
+                                        780.0,
+                                    );
+                                }
+                                "launcher.open" | "rolodex.open" | "app.rolodex" | "search.universal" => {
+                                    open_panel(
+                                        &mut surfaces,
+                                        &mut win_to_role,
+                                        "launcher",
+                                        "AitherOS App Launcher",
+                                        "/launcher",
+                                        760.0,
+                                        600.0,
+                                    );
+                                }
+                                "mesh.open" | "mesh" => {
+                                    open_panel(
+                                        &mut surfaces,
+                                        &mut win_to_role,
+                                        "mesh",
+                                        "AitherMesh Status",
+                                        "/mesh",
+                                        960.0,
+                                        680.0,
+                                    );
+                                }
+                                "beadspace" | "app.beadspace" => {
+                                    open_panel(
+                                        &mut surfaces,
+                                        &mut win_to_role,
+                                        "beadspace",
+                                        "Aither BeadSpace",
+                                        "/beadspace",
+                                        1240.0,
+                                        820.0,
+                                    );
+                                }
+                                "power.lock" | "app.lock" => win32_ops::lock_workstation(),
+                                "quit" => {
+                                    #[cfg(windows)]
+                                    win32_ops::appbar::unregister_all();
+                                    *control_flow = ControlFlow::Exit;
+                                }
+                                other => {
+                                    if other.starts_with("http://") || other.starts_with("https://") {
+                                        win32_ops::open_url(other);
+                                    } else if let Some(u) = arg.and_then(|a| a.as_str()) {
+                                        if u.starts_with("http://") || u.starts_with("https://") {
+                                            win32_ops::open_url(u);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
+            }
+            Event::LoopDestroyed => {
+                #[cfg(windows)]
+                win32_ops::appbar::unregister_all();
             }
             _ => {}
         }

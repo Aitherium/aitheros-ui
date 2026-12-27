@@ -6,17 +6,18 @@
 
 mod bridge;
 mod daemon;
+mod win32_ops;
 #[cfg(any(windows, feature = "linux-webview"))]
 mod ui_gui;
 
 use std::path::PathBuf;
 use std::time::Duration;
 
-fn parse_args() -> (Option<PathBuf>, Option<u16>, bool, bool) {
+fn parse_args() -> (Option<PathBuf>, Option<u16>, Option<bool>, bool) {
     let args: Vec<String> = std::env::args().collect();
     let mut ui_dir = None;
     let mut port = None;
-    let mut zen = false;
+    let mut zen_override = None;
     let mut smoke_server = false;
 
     let mut i = 1;
@@ -31,7 +32,11 @@ fn parse_args() -> (Option<PathBuf>, Option<u16>, bool, bool) {
                 i += 2;
             }
             "--zen" => {
-                zen = true;
+                zen_override = Some(true);
+                i += 1;
+            }
+            "--command" => {
+                zen_override = Some(false);
                 i += 1;
             }
             "--smoke-server" => {
@@ -41,7 +46,7 @@ fn parse_args() -> (Option<PathBuf>, Option<u16>, bool, bool) {
             _ => i += 1,
         }
     }
-    (ui_dir, port, zen, smoke_server)
+    (ui_dir, port, zen_override, smoke_server)
 }
 
 fn main() {
@@ -50,7 +55,7 @@ fn main() {
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."));
 
-    let (ui_override, port_override, start_zen, smoke_server) = parse_args();
+    let (ui_override, port_override, zen_override, smoke_server) = parse_args();
     let ui_dir = daemon::resolve_ui_dir(&exe_dir, ui_override.as_deref());
 
     let handle = match daemon::start_awdesk_daemon(ui_dir.clone(), port_override) {
@@ -60,6 +65,12 @@ fn main() {
             std::process::exit(1);
         }
     };
+
+    if let Some(z) = zen_override {
+        if let Ok(mut st) = handle.state.lock() {
+            st.layout_mode = if z { "zen" } else { "command" }.to_string();
+        }
+    }
 
     if smoke_server {
         let house = handle
@@ -73,9 +84,11 @@ fn main() {
                 "ok": true,
                 "service": "awdesk-shell",
                 "runtime": "rust-wry",
+                "version": env!("CARGO_PKG_VERSION"),
                 "port": handle.port,
                 "owns47931": handle.owns_47931,
                 "house": house,
+                "user": daemon::resolve_user_label(),
                 "uiDir": handle.ui_dir.to_string_lossy(),
             })
         );
@@ -86,7 +99,7 @@ fn main() {
 
     #[cfg(any(windows, feature = "linux-webview"))]
     {
-        if let Err(e) = ui_gui::run_awdesk_gui(&handle, start_zen) {
+        if let Err(e) = ui_gui::run_awdesk_gui(&handle) {
             eprintln!("[awdesk-shell] GUI error: {e}");
             std::process::exit(1);
         }
@@ -94,7 +107,6 @@ fn main() {
 
     #[cfg(not(any(windows, feature = "linux-webview")))]
     {
-        let _ = start_zen;
         eprintln!(
             "[awdesk-shell] Headless Linux daemon listening on http://127.0.0.1:{} (owns_47931={})",
             handle.port, handle.owns_47931

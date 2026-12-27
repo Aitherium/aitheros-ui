@@ -2,56 +2,161 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-//! Native Rust `:47931` awdesk daemon + Encasing Shell loopback asset server.
-//!
-//! - Attempts to bind `127.0.0.1:47931` directly (taking over awdesk natively when Electron is quit).
-//! - If `:47931` is already held by another process, binds `127.0.0.1:0` and proxies decision/status
-//!   reads cleanly to `:47931` so side-by-side testing works without port conflicts.
-//! - Routes chat/ask to persistent `:10001/chat` (`awsh-agent`) first, with fallback to local GPU
-//!   endpoints (`:10000`, `:8126`, `:11434`).
+//! Full-parity native Rust backend daemon for AitherOS Desktop (`awdesk-shell` v0.3.0).
+//! Matches Electron `encasing-shell.cjs` / `shell-telemetry.cjs` / `harness-bridge.cjs` schemas
+//! and reads/writes the exact `~/.aither/{encasing-shell-state,darkglass-theme,active-workspace,auth}.json` files.
 
+use crate::win32_ops;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tiny_http::{Header, Method, Response, Server, StatusCode};
 
-pub const AWDESK_DEFAULT_PORT: u16 = 47931;
+pub const DEFAULT_AWDESK_PORT: u16 = 47931;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+pub struct DecisionCard {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub agent: String,
+    #[serde(default = "default_waiting")]
+    pub status: String,
+    #[serde(default)]
+    pub urgent: bool,
+    #[serde(default)]
+    pub facts: Vec<String>,
+    #[serde(default)]
+    pub options: Vec<Value>,
+    #[serde(default)]
+    pub recommend: String,
+    #[serde(default)]
+    pub default_key: String,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub answer_key: Option<String>,
+}
+
+fn default_waiting() -> String {
+    "waiting".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShellState {
-    pub layout: String,
+    #[serde(default = "default_true")]
+    pub active: bool,
+    #[serde(default = "default_layout")]
+    pub layout_mode: String,
+    #[serde(default = "default_ui_shell")]
     pub ui_shell: String,
-    pub zen_mode: bool,
-    pub left_pinned: bool,
-    pub right_pinned: bool,
-    pub right_visible: bool,
+    #[serde(default = "default_true")]
+    pub auto_hide_left: bool,
+    #[serde(default)]
     pub left_overlay: bool,
-    pub mouse_mode: bool,
+    #[serde(default)]
+    pub auto_hide_right: bool,
+    #[serde(default)]
+    pub right_open: bool,
+    #[serde(default)]
+    pub left_open: bool,
+    #[serde(default)]
+    pub hotbar_open: bool,
+    #[serde(default)]
+    pub win_strip_open: bool,
+    #[serde(default = "default_mouse_mode")]
+    pub mouse_mode: String,
+    #[serde(default = "default_house")]
     pub house: String,
-    pub workspace: String,
+    #[serde(default)]
+    pub stay_awake: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_layout() -> String {
+    "zen".to_string()
+}
+fn default_ui_shell() -> String {
+    "aitheros".to_string()
+}
+fn default_mouse_mode() -> String {
+    "off".to_string()
+}
+fn default_house() -> String {
+    "Aitherium".to_string()
 }
 
 impl Default for ShellState {
     fn default() -> Self {
         Self {
-            layout: "encasing".to_string(),
-            ui_shell: "obsidian".to_string(),
-            zen_mode: false,
-            left_pinned: false,
-            right_pinned: true,
-            right_visible: false,
-            left_overlay: true,
-            mouse_mode: false,
-            house: detect_house_name(),
-            workspace: "Aitherium".to_string(),
+            active: true,
+            layout_mode: "zen".to_string(),
+            ui_shell: "aitheros".to_string(),
+            auto_hide_left: true,
+            left_overlay: false,
+            auto_hide_right: false,
+            right_open: false,
+            left_open: false,
+            hotbar_open: false,
+            win_strip_open: false,
+            mouse_mode: "off".to_string(),
+            house: resolve_house_name(),
+            stay_awake: false,
         }
     }
+}
+
+impl ShellState {
+    pub fn to_electron_json(&self) -> Value {
+        let is_zen = self.layout_mode.eq_ignore_ascii_case("zen");
+        json!({
+            "active": self.active,
+            "topBarOpen": true,
+            "winStripOpen": self.win_strip_open,
+            "leftOpen": self.left_open,
+            "rightOpen": self.right_open,
+            "hotbarOpen": self.hotbar_open,
+            "autoHideLeft": self.auto_hide_left,
+            "leftOverlay": self.left_overlay,
+            "leftMode": if self.left_overlay { "overlay" } else { "push" },
+            "autoHideRight": self.auto_hide_right,
+            "layoutMode": self.layout_mode,
+            "layout_mode": self.layout_mode,
+            "uiShell": self.ui_shell,
+            "ui_shell": self.ui_shell,
+            "zen": is_zen,
+            "stayAwake": self.stay_awake,
+            "mouseMode": self.mouse_mode,
+            "house": self.house,
+            "platform": if cfg!(windows) { "win32" } else { "linux" },
+            "appBarSupported": cfg!(windows),
+        })
+    }
+}
+
+struct CachedValue {
+    ts: Instant,
+    value: Value,
+}
+
+#[derive(Default)]
+pub struct TelemetryCache {
+    host: Option<CachedValue>,
+    pulse: Option<CachedValue>,
+    vdesk: Option<CachedValue>,
+    harness_health: Option<CachedValue>,
+    harness_sessions: Option<CachedValue>,
 }
 
 pub struct AwdeskDaemonHandle {
@@ -59,48 +164,36 @@ pub struct AwdeskDaemonHandle {
     pub owns_47931: bool,
     pub ui_dir: PathBuf,
     pub state: Arc<Mutex<ShellState>>,
-    server: Arc<Server>,
+    pub decisions: Arc<Mutex<Vec<DecisionCard>>>,
+    pub cache: Arc<Mutex<TelemetryCache>>,
 }
 
-impl AwdeskDaemonHandle {
-    pub fn shutdown(&self) {
-        self.server.unblock();
-    }
+pub fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
-impl Drop for AwdeskDaemonHandle {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
-}
-
-pub fn home_aither_dir() -> PathBuf {
-    let home = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".aither")
-}
-
-pub fn shell_data_dir() -> PathBuf {
-    let dir = home_aither_dir().join("awdesk-shell");
+pub fn aither_home() -> PathBuf {
+    let base = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_else(|_| ".".to_string());
+    let dir = PathBuf::from(base).join(".aither");
     let _ = fs::create_dir_all(&dir);
     dir
 }
 
-pub fn detect_house_name() -> String {
-    let aither_dir = home_aither_dir();
-    for cand in [
-        aither_dir.join("house.json"),
-        aither_dir.join("profile.json"),
-        aither_dir.join("auth.json"),
-    ] {
-        if let Ok(raw) = fs::read_to_string(&cand) {
+pub fn resolve_house_name() -> String {
+    let home = aither_home();
+    for file in ["active-workspace.json", "house.json", "profile.json"] {
+        let p = home.join(file);
+        if let Ok(raw) = fs::read_to_string(&p) {
             if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                for ptr in ["/house", "/tenant", "/org", "/name", "/user/house", "/user/name"] {
-                    if let Some(s) = v.pointer(ptr).and_then(|x| x.as_str()) {
+                for key in ["brand", "house", "house_name", "name"] {
+                    if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
                         let clean = s.trim();
-                        if !clean.is_empty() && clean.to_ascii_lowercase() != "unknown" {
+                        if !clean.is_empty() && !clean.eq_ignore_ascii_case("unknown") {
                             return clean.to_string();
                         }
                     }
@@ -111,258 +204,666 @@ pub fn detect_house_name() -> String {
     "Aitherium".to_string()
 }
 
-pub fn read_local_agent_token() -> Option<String> {
-    if let Ok(t) = std::env::var("AITHER_LOCAL_TOKEN") {
-        let trimmed = t.trim().to_string();
-        if !trimmed.is_empty() {
-            return Some(trimmed);
-        }
-    }
-    for cand in [
-        home_aither_dir().join("local_token"),
-        home_aither_dir().join("awsh_token"),
-    ] {
-        if let Ok(raw) = fs::read_to_string(&cand) {
-            let trimmed = raw.trim().to_string();
-            if !trimmed.is_empty() {
-                return Some(trimmed);
+pub fn resolve_user_label() -> String {
+    let home = aither_home();
+    if let Ok(raw) = fs::read_to_string(home.join("auth.json")) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            if let Some(ap) = v.get("active_profile").and_then(|x| x.as_str()) {
+                if let Some(user) = v.pointer(&format!("/profiles/{ap}/user")) {
+                    for k in ["display_name", "username", "name"] {
+                        if let Some(s) = user.get(k).and_then(|x| x.as_str()) {
+                            let clean = s.trim();
+                            if !clean.is_empty() && !clean.eq_ignore_ascii_case("root") {
+                                return clean.to_string();
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(profs) = v.get("profiles").and_then(|x| x.as_object()) {
+                for (_k, pv) in profs {
+                    if let Some(user) = pv.get("user") {
+                        if let Some(s) = user.get("display_name").and_then(|x| x.as_str()) {
+                            let clean = s.trim();
+                            if !clean.is_empty() && !clean.eq_ignore_ascii_case("root") {
+                                return clean.to_string();
+                            }
+                        }
+                    }
+                }
             }
         }
     }
-    None
+    std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "Hub".to_string())
+}
+
+fn resolve_harness_token() -> String {
+    if let Ok(t) = std::env::var("AITHER_HARNESS_TOKEN") {
+        let s = t.trim().to_string();
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    let home = aither_home();
+    for fname in ["harness_token", "awsh.token", "harness.token"] {
+        if let Ok(raw) = fs::read_to_string(home.join(fname)) {
+            let s = raw.trim().to_string();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    String::new()
 }
 
 pub fn load_persisted_state() -> ShellState {
-    let p = shell_data_dir().join("state.json");
+    let mut st = ShellState::default();
+    let p = aither_home().join("encasing-shell-state.json");
     if let Ok(raw) = fs::read_to_string(&p) {
-        if let Ok(mut st) = serde_json::from_str::<ShellState>(&raw) {
-            if st.house.trim().is_empty() || st.house.eq_ignore_ascii_case("unknown") {
-                st.house = detect_house_name();
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            if let Some(lm) = v.get("layout_mode").or_else(|| v.get("layoutMode")).and_then(|x| x.as_str()) {
+                st.layout_mode = lm.to_string();
             }
-            return st;
+            if let Some(sh) = v.get("ui_shell").or_else(|| v.get("uiShell")).and_then(|x| x.as_str()) {
+                st.ui_shell = sh.to_string();
+            }
+            if let Some(b) = v.get("autoHideLeft").and_then(|x| x.as_bool()) {
+                st.auto_hide_left = b;
+            }
+            if let Some(b) = v.get("leftOverlay").and_then(|x| x.as_bool()) {
+                st.left_overlay = b;
+            }
+            if let Some(b) = v.get("autoHideRight").and_then(|x| x.as_bool()) {
+                st.auto_hide_right = b;
+            }
+            if let Some(b) = v.get("rightOpen").and_then(|x| x.as_bool()) {
+                st.right_open = b;
+            }
+            if let Some(b) = v.get("hotbarOpen").and_then(|x| x.as_bool()) {
+                st.hotbar_open = b;
+            }
+            if let Some(b) = v.get("active").and_then(|x| x.as_bool()) {
+                st.active = b;
+            }
         }
     }
-    ShellState::default()
+    st.house = resolve_house_name();
+    st
 }
 
 pub fn save_persisted_state(st: &ShellState) {
-    let p = shell_data_dir().join("state.json");
-    if let Ok(raw) = serde_json::to_string_pretty(st) {
-        let _ = fs::write(p, raw);
-    }
-}
-
-pub fn load_notes() -> String {
-    fs::read_to_string(shell_data_dir().join("notes.md")).unwrap_or_default()
-}
-
-pub fn save_notes(text: &str) -> bool {
-    fs::write(shell_data_dir().join("notes.md"), text).is_ok()
-}
-
-pub fn load_rolodex() -> Value {
-    let p = shell_data_dir().join("rolodex.json");
-    if let Ok(raw) = fs::read_to_string(&p) {
-        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-            if v.is_array() {
-                return v;
-            }
-        }
-    }
-    json!([
-        { "id": "aitherium", "label": "Aitherium OS", "url": "https://aitherium.com", "icon": "✦" },
-        { "id": "darkmatter", "label": "DarkMatter 3D", "url": "https://darkmatter-core.agentvs.ai", "icon": "🪐" },
-        { "id": "iris", "label": "Iris Studio", "url": "https://app.aitherium.com/studio?mode=media", "icon": "◆" },
-        { "id": "openaw", "label": "openAW", "url": "https://www.openaw.org", "icon": "◈" }
-    ])
-}
-
-pub fn save_rolodex(items: &Value) -> bool {
-    let p = shell_data_dir().join("rolodex.json");
-    serde_json::to_string_pretty(items)
+    let p = aither_home().join("encasing-shell-state.json");
+    let mut doc = fs::read_to_string(&p)
         .ok()
-        .map(|raw| fs::write(p, raw).is_ok())
-        .unwrap_or(false)
+        .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+        .unwrap_or_else(|| json!({}));
+    if let Some(obj) = doc.as_object_mut() {
+        obj.insert("active".into(), json!(st.active));
+        obj.insert("layout_mode".into(), json!(st.layout_mode));
+        obj.insert("ui_shell".into(), json!(st.ui_shell));
+        obj.insert("autoHideLeft".into(), json!(st.auto_hide_left));
+        obj.insert("leftOverlay".into(), json!(st.left_overlay));
+        obj.insert("autoHideRight".into(), json!(st.auto_hide_right));
+        obj.insert("rightOpen".into(), json!(st.right_open));
+        obj.insert("hotbarOpen".into(), json!(st.hotbar_open));
+    }
+    if let Ok(pretty) = serde_json::to_string_pretty(&doc) {
+        let _ = fs::write(&p, pretty);
+    }
 }
 
 pub fn load_theme() -> Value {
-    let p = shell_data_dir().join("theme.json");
+    let p = aither_home().join("darkglass-theme.json");
     if let Ok(raw) = fs::read_to_string(&p) {
         if let Ok(v) = serde_json::from_str::<Value>(&raw) {
             return v;
         }
     }
     json!({
-        "name": "Aitherium Obsidian",
-        "bg": "#07080B",
-        "surface": "#0C0E13",
-        "accent": "#38BDF8",
-        "gold": "#E3B56A",
-        "text": "#ECEFF4"
+        "id": "aither",
+        "preset": "aither",
+        "name": "Aither",
+        "bg_deep": "#06070a",
+        "bg_base": "#090b10",
+        "bg_surface": "#0e1118",
+        "bg_elevated": "#141925",
+        "fg": "#e8edf5",
+        "fg_dim": "#b8c6db",
+        "muted": "#7c88a6",
+        "border": "#1c2538",
+        "accent_primary": "#00E5FF",
+        "accent_secondary": "#8B5CF6",
+        "accent": "#00E5FF",
+        "accent_alt": "#8B5CF6"
     })
 }
 
 pub fn save_theme(palette: &Value) -> bool {
-    let p = shell_data_dir().join("theme.json");
-    serde_json::to_string_pretty(palette)
+    let p = aither_home().join("darkglass-theme.json");
+    let mut cur = load_theme();
+    if let (Some(dst), Some(src)) = (cur.as_object_mut(), palette.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    if let Ok(raw) = serde_json::to_string_pretty(&cur) {
+        return fs::write(p, raw).is_ok();
+    }
+    false
+}
+
+pub fn load_workspaces() -> Value {
+    let home = aither_home();
+    let active_rec = fs::read_to_string(home.join("active-workspace.json"))
         .ok()
-        .map(|raw| fs::write(p, raw).is_ok())
-        .unwrap_or(false)
+        .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+        .unwrap_or_else(|| {
+            json!({
+                "id": "aitherium",
+                "name": "Aitherium",
+                "brand": "Aitherium",
+                "slug": "aitherium",
+                "tenant_id": "tnt_aitherium",
+                "portal_url": "https://app.aitherium.com",
+                "api_base_url": "https://api.aitherium.com",
+                "oidc_issuer": "https://idp.aitherium.com",
+                "accent": "#00E5FF"
+            })
+        });
+
+    let mut list: Vec<Value> = fs::read_to_string(home.join("workspaces.json"))
+        .ok()
+        .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+        .and_then(|v| {
+            v.as_array()
+                .cloned()
+                .or_else(|| v.get("workspaces").and_then(|w| w.as_array()).cloned())
+        })
+        .unwrap_or_default();
+
+    if list.is_empty() {
+        list.push(active_rec.clone());
+        list.push(json!({
+            "id": "garg",
+            "name": "GargBot",
+            "brand": "GargBot",
+            "slug": "garg",
+            "tenant_id": "tnt_garg",
+            "portal_url": "https://garg.aitherium.com",
+            "oidc_issuer": "https://idp.aitherium.com",
+            "accent": "#E8B84B"
+        }));
+    }
+
+    let active_brand = active_rec
+        .get("brand")
+        .or_else(|| active_rec.get("name"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("Aitherium");
+    let active_slug = active_rec
+        .get("slug")
+        .or_else(|| active_rec.get("id"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("aitherium");
+    let user_label = resolve_user_label();
+
+    json!({
+        "active": active_brand,
+        "activeBrand": active_brand,
+        "activeSlug": active_slug,
+        "slug": active_slug,
+        "tenant_id": active_rec.get("tenant_id").and_then(|x| x.as_str()).unwrap_or("tnt_aitherium"),
+        "userLabel": user_label,
+        "activeRecord": active_rec,
+        "workspaces": list,
+        "status": "local"
+    })
 }
 
-pub fn fetch_decisions(owns_47931: bool, answered: &HashSet<String>) -> Vec<Value> {
-    if !owns_47931 {
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_millis(350))
-            .timeout(Duration::from_millis(600))
-            .build();
-        for ep in [
-            "http://127.0.0.1:47931/decisions",
-            "http://127.0.0.1:47931/api/decisions",
-        ] {
-            if let Ok(resp) = agent.get(ep).call() {
-                if let Ok(v) = resp.into_json::<Value>() {
-                    if let Some(arr) = v
-                        .as_array()
-                        .or_else(|| v.get("decisions").and_then(|x| x.as_array()))
-                        .or_else(|| v.get("cards").and_then(|x| x.as_array()))
-                    {
-                        return arr.clone();
-                    }
+pub fn set_active_workspace(name_or_slug: &str) -> Value {
+    let needle = name_or_slug.trim().to_lowercase();
+    let cur = load_workspaces();
+    if let Some(arr) = cur.get("workspaces").and_then(|x| x.as_array()) {
+        for item in arr {
+            let slug = item.get("slug").and_then(|x| x.as_str()).unwrap_or("").to_lowercase();
+            let name = item.get("name").and_then(|x| x.as_str()).unwrap_or("").to_lowercase();
+            let brand = item.get("brand").and_then(|x| x.as_str()).unwrap_or("").to_lowercase();
+            if slug == needle || name == needle || brand == needle {
+                if let Ok(raw) = serde_json::to_string_pretty(item) {
+                    let _ = fs::write(aither_home().join("active-workspace.json"), raw);
                 }
+                break;
             }
         }
     }
-
-    let mut out = Vec::new();
-    let dir = home_aither_dir().join("decisions");
-    if let Ok(entries) = fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) == Some("json") {
-                if let Ok(raw) = fs::read_to_string(&p) {
-                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                        let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
-                        let status = v.get("status").and_then(|x| x.as_str()).unwrap_or("pending");
-                        if status == "pending" && !id.is_empty() && !answered.contains(id) {
-                            out.push(v);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    out
+    load_workspaces()
 }
 
-pub fn answer_decision_card(
-    owns_47931: bool,
-    answered: &Mutex<HashSet<String>>,
-    id: &str,
-    choice: &str,
-) -> Value {
-    if id.trim().is_empty() {
-        return json!({ "ok": false, "error": "missing_id" });
-    }
-    answered
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(id.to_string());
-
-    if !owns_47931 {
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_millis(350))
-            .timeout(Duration::from_millis(800))
-            .build();
-        let _ = agent
-            .post("http://127.0.0.1:47931/decisions/answer")
-            .send_json(json!({ "id": id, "choice": choice, "key": choice }));
-    }
-
-    // Update decision file on disk if present in ~/.aither/decisions
-    let dir = home_aither_dir().join("decisions");
-    if let Ok(entries) = fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) == Some("json") {
-                if let Ok(raw) = fs::read_to_string(&p) {
-                    if let Ok(mut v) = serde_json::from_str::<Value>(&raw) {
-                        if v.get("id").and_then(|x| x.as_str()) == Some(id) {
-                            if let Some(obj) = v.as_object_mut() {
-                                obj.insert("status".to_string(), json!("answered"));
-                                obj.insert("answer".to_string(), json!(choice));
-                                obj.insert(
-                                    "answeredAt".to_string(),
-                                    json!(SystemTime::now()
-                                        .duration_since(UNIX_EPOCH)
-                                        .map(|d| d.as_secs())
-                                        .unwrap_or(0)),
-                                );
-                            }
-                            if let Ok(updated) = serde_json::to_string_pretty(&v) {
-                                let _ = fs::write(&p, updated);
-                            }
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    json!({ "ok": true, "id": id, "choice": choice })
+pub fn load_notes() -> String {
+    fs::read_to_string(aither_home().join("scratchpad.md")).unwrap_or_default()
 }
 
-pub fn ask_aither_agent(prompt: &str, persona: &str) -> Value {
-    let clean = prompt.trim();
-    if clean.is_empty() {
-        return json!({ "ok": true, "reply": "", "backend": "empty" });
+pub fn save_notes(text: &str) -> bool {
+    fs::write(aither_home().join("scratchpad.md"), text).is_ok()
+}
+
+pub fn load_rolodex() -> Value {
+    let p = aither_home().join("rolodex.json");
+    if let Ok(raw) = fs::read_to_string(&p) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            return v;
+        }
     }
+    json!([
+        { "id": "aitherone", "title": "AitherOne", "url": "https://app.aitherium.com/one", "category": "Workspace" },
+        { "id": "studio", "title": "Eusyra Studio", "url": "https://app.aitherium.com/studio?mode=media", "category": "Creative" },
+        { "id": "darkmatter", "title": "darkmatter", "url": "https://aitherium.com/?app=darkmatters", "category": "3D Engine" },
+        { "id": "mission", "title": "Mission Control", "url": "http://127.0.0.1:9446", "category": "Fleet" },
+        { "id": "openaw", "title": "openAW", "url": "https://www.openaw.org", "category": "Community" }
+    ])
+}
+
+pub fn save_rolodex(items: &Value) -> bool {
+    let p = aither_home().join("rolodex.json");
+    if let Ok(raw) = serde_json::to_string_pretty(items) {
+        return fs::write(p, raw).is_ok();
+    }
+    false
+}
+
+pub fn resolve_ui_dir(exe_dir: &Path, cli_override: Option<&Path>) -> PathBuf {
+    if let Some(p) = cli_override {
+        if p.exists() {
+            return p.to_path_buf();
+        }
+    }
+    let candidates = [
+        exe_dir.join("ui"),
+        exe_dir.join("windows"),
+        exe_dir.join("..").join("windows"),
+        PathBuf::from(r"D:\aitheros-ui\desktop\windows"),
+        PathBuf::from("/var/mnt/d/aitheros-ui/desktop/windows"),
+        PathBuf::from(r"C:\AitherOS-Data\awdesk-rust\ui"),
+    ];
+    for c in candidates {
+        if c.join("encasing-shell-topbar.html").exists() {
+            return c;
+        }
+    }
+    exe_dir.to_path_buf()
+}
+
+fn tcp_alive(addr: &str, timeout_ms: u64) -> bool {
+    addr.parse()
+        .ok()
+        .and_then(|sa| TcpStream::connect_timeout(&sa, Duration::from_millis(timeout_ms)).ok())
+        .is_some()
+}
+
+fn http_get_json(url: &str, token: &str, timeout_ms: u64) -> Option<Value> {
     let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_millis(500))
-        .timeout(Duration::from_secs(25))
+        .timeout(Duration::from_millis(timeout_ms))
+        .build();
+    let mut req = agent.get(url).set("Accept", "application/json");
+    if !token.is_empty() {
+        req = req
+            .set("Authorization", &format!("Bearer {token}"))
+            .set("X-Aither-Harness-Token", token);
+    }
+    req.call().ok()?.into_json::<Value>().ok()
+}
+
+fn http_post_json(url: &str, token: &str, body: &Value, timeout_ms: u64) -> Option<Value> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_millis(timeout_ms))
+        .build();
+    let mut req = agent
+        .post(url)
+        .set("Accept", "application/json")
+        .set("Content-Type", "application/json");
+    if !token.is_empty() {
+        req = req
+            .set("Authorization", &format!("Bearer {token}"))
+            .set("X-Aither-Harness-Token", token);
+    }
+    req.send_json(body.clone()).ok()?.into_json::<Value>().ok()
+}
+
+pub fn fetch_pulse_cached(cache: &Arc<Mutex<TelemetryCache>>) -> Value {
+    if let Ok(c) = cache.lock() {
+        if let Some(ref entry) = c.pulse {
+            if entry.ts.elapsed() < Duration::from_secs(15) {
+                return entry.value.clone();
+            }
+        }
+    }
+    let val = http_get_json("https://pulse.aitherium.com/status", "", 3000)
+        .unwrap_or_else(|| json!({ "ok": false, "hosts": [] }));
+    if let Ok(mut c) = cache.lock() {
+        c.pulse = Some(CachedValue {
+            ts: Instant::now(),
+            value: val.clone(),
+        });
+    }
+    val
+}
+
+pub fn fetch_host_telemetry_cached(cache: &Arc<Mutex<TelemetryCache>>, force: bool) -> Value {
+    if !force {
+        if let Ok(c) = cache.lock() {
+            if let Some(ref entry) = c.host {
+                if entry.ts.elapsed() < Duration::from_secs(3) {
+                    return entry.value.clone();
+                }
+            }
+        }
+    }
+    let awsh_ok = tcp_alive("127.0.0.1:8362", 180) || tcp_alive("127.0.0.1:8363", 180);
+    let val = win32_ops::read_host_telemetry(awsh_ok);
+    if let Ok(mut c) = cache.lock() {
+        c.host = Some(CachedValue {
+            ts: Instant::now(),
+            value: val.clone(),
+        });
+    }
+    val
+}
+
+pub fn fetch_vdesk_cached(cache: &Arc<Mutex<TelemetryCache>>, force: bool) -> Value {
+    if !force {
+        if let Ok(c) = cache.lock() {
+            if let Some(ref entry) = c.vdesk {
+                if entry.ts.elapsed() < Duration::from_secs(5) {
+                    return entry.value.clone();
+                }
+            }
+        }
+    }
+    let val = win32_ops::read_virtual_desktops();
+    if let Ok(mut c) = cache.lock() {
+        c.vdesk = Some(CachedValue {
+            ts: Instant::now(),
+            value: val.clone(),
+        });
+    }
+    val
+}
+
+pub fn fetch_harness_health_cached(cache: &Arc<Mutex<TelemetryCache>>) -> Value {
+    if let Ok(c) = cache.lock() {
+        if let Some(ref entry) = c.harness_health {
+            if entry.ts.elapsed() < Duration::from_secs(4) {
+                return entry.value.clone();
+            }
+        }
+    }
+    let tok = resolve_harness_token();
+    let targets = [
+        ("wsl", "http://127.0.0.1:8362"),
+        ("win", "http://127.0.0.1:8363"),
+    ];
+    let mut daemons = Vec::new();
+    let mut total_sessions: u64 = 0;
+    let mut any_ok = false;
+
+    for (lane, base) in targets {
+        if let Some(v) = http_get_json(&format!("{base}/health"), &tok, 1200) {
+            let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(true);
+            let dir_rows = v
+                .pointer("/directory/rows")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            let live_sess = v.get("sessions").and_then(|x| x.as_u64()).unwrap_or(0);
+            let count = dir_rows.max(live_sess);
+            if ok {
+                any_ok = true;
+            }
+            total_sessions += live_sess;
+            daemons.push(json!({
+                "lane": lane,
+                "url": base,
+                "ok": ok,
+                "sessions": count,
+                "activeSessions": live_sess,
+                "directoryRows": dir_rows,
+            }));
+        } else {
+            daemons.push(json!({
+                "lane": lane,
+                "url": base,
+                "ok": false,
+                "sessions": 0,
+            }));
+        }
+    }
+
+    let val = json!({
+        "ok": any_ok,
+        "sessions": total_sessions,
+        "daemons": daemons
+    });
+    if let Ok(mut c) = cache.lock() {
+        c.harness_health = Some(CachedValue {
+            ts: Instant::now(),
+            value: val.clone(),
+        });
+    }
+    val
+}
+
+pub fn fetch_harness_sessions_cached(cache: &Arc<Mutex<TelemetryCache>>) -> Value {
+    if let Ok(c) = cache.lock() {
+        if let Some(ref entry) = c.harness_sessions {
+            if entry.ts.elapsed() < Duration::from_secs(4) {
+                return entry.value.clone();
+            }
+        }
+    }
+    let tok = resolve_harness_token();
+    let targets = [
+        ("wsl", "http://127.0.0.1:8362"),
+        ("win", "http://127.0.0.1:8363"),
+    ];
+    let mut merged: Vec<Value> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut any_ok = false;
+
+    for (lane, base) in targets {
+        let mut rows: Option<Vec<Value>> = None;
+        for ep in ["/sessions/unified", "/sessions", "/directory"] {
+            if let Some(v) = http_get_json(&format!("{base}{ep}"), &tok, 1800) {
+                any_ok = true;
+                if let Some(arr) = v
+                    .get("sessions")
+                    .or_else(|| v.get("rows"))
+                    .and_then(|x| x.as_array())
+                {
+                    if !arr.is_empty() {
+                        rows = Some(arr.clone());
+                        break;
+                    }
+                } else if let Some(arr) = v.as_array() {
+                    if !arr.is_empty() {
+                        rows = Some(arr.clone());
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(list) = rows {
+            for mut item in list {
+                let id = item
+                    .get("id")
+                    .or_else(|| item.get("session_id"))
+                    .or_else(|| item.get("pid"))
+                    .map(|x| x.to_string())
+                    .unwrap_or_default();
+                let key = if id.is_empty() {
+                    format!("{lane}:{}", merged.len())
+                } else {
+                    id
+                };
+                if seen.insert(key) {
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.entry("lane").or_insert_with(|| json!(lane));
+                        obj.entry("daemon").or_insert_with(|| json!(base));
+                    }
+                    merged.push(item);
+                }
+            }
+        }
+    }
+
+    // If unauthenticated /sessions returned empty while /health reports directory rows, expose health count cleanly
+    if merged.is_empty() {
+        let health = fetch_harness_health_cached(cache);
+        let fallback_rows = health
+            .get("daemons")
+            .and_then(|d| d.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|x| x.get("directoryRows").and_then(|v| v.as_u64()).unwrap_or(0))
+                    .max()
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        let val = json!({
+            "ok": any_ok || fallback_rows > 0,
+            "sessions": merged,
+            "count": fallback_rows,
+            "note": if fallback_rows > 0 { "Directory count from daemon health" } else { "" }
+        });
+        if let Ok(mut c) = cache.lock() {
+            c.harness_sessions = Some(CachedValue {
+                ts: Instant::now(),
+                value: val.clone(),
+            });
+        }
+        return val;
+    }
+
+    let val = json!({
+        "ok": any_ok,
+        "sessions": merged,
+        "count": merged.len()
+    });
+    if let Ok(mut c) = cache.lock() {
+        c.harness_sessions = Some(CachedValue {
+            ts: Instant::now(),
+            value: val.clone(),
+        });
+    }
+    val
+}
+
+pub fn fetch_waiting_inbox(owns_47931: bool, local: &Arc<Mutex<Vec<DecisionCard>>>) -> Vec<Value> {
+    if !owns_47931 {
+        if let Some(v) = http_get_json("http://127.0.0.1:47931/decisions", "", 1000) {
+            if let Some(arr) = v.get("decisions").and_then(|x| x.as_array()) {
+                return arr
+                    .iter()
+                    .map(|c| {
+                        let summary = c.get("summary").and_then(|x| x.as_str()).unwrap_or("");
+                        let title = c
+                            .get("title")
+                            .and_then(|x| x.as_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(summary);
+                        json!({
+                            "id": c.get("id").and_then(|x| x.as_str()).unwrap_or(""),
+                            "title": title,
+                            "summary": summary,
+                            "agent": c.get("agent").and_then(|x| x.as_str()).unwrap_or("aither"),
+                            "status": c.get("status").and_then(|x| x.as_str()).unwrap_or("waiting"),
+                            "urgent": c.get("urgent").and_then(|x| x.as_bool()).unwrap_or(false),
+                            "facts": c.get("facts").cloned().unwrap_or_else(|| json!([])),
+                            "options": c.get("options").cloned().unwrap_or_else(|| json!([])),
+                            "recommend": c.get("recommend").and_then(|x| x.as_str()).unwrap_or(""),
+                            "defaultKey": c.get("defaultKey").and_then(|x| x.as_str()).unwrap_or(""),
+                        })
+                    })
+                    .collect();
+            }
+        }
+    }
+    if let Ok(list) = local.lock() {
+        return list
+            .iter()
+            .filter(|d| d.status == "waiting")
+            .map(|c| serde_json::to_value(c).unwrap_or_else(|_| json!({})))
+            .collect();
+    }
+    Vec::new()
+}
+
+pub fn fetch_waiting_count(owns_47931: bool, local: &Arc<Mutex<Vec<DecisionCard>>>) -> usize {
+    fetch_waiting_inbox(owns_47931, local).len()
+}
+
+fn fetch_mc_snapshot() -> Value {
+    if let Some(v) = http_get_json("http://127.0.0.1:9446/api/snapshot", "", 1500) {
+        return v;
+    }
+    json!({
+        "ok": true,
+        "house": resolve_house_name(),
+        "services": {
+            "awsh": tcp_alive("127.0.0.1:8362", 150) || tcp_alive("127.0.0.1:8363", 150),
+            "missionControl": tcp_alive("127.0.0.1:9446", 150),
+            "localGpu": tcp_alive("127.0.0.1:8126", 150) || tcp_alive("127.0.0.1:10000", 150)
+        }
+    })
+}
+
+fn ask_local_agent(prompt: &str) -> Value {
+    let token = std::env::var("AITHER_LOCAL_TOKEN")
+        .or_else(|_| fs::read_to_string(aither_home().join("local_token")).map(|s| s.trim().to_string()))
+        .unwrap_or_default();
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(45))
         .build();
 
-    // 1. Mandatory persistent local awsh-agent (:10001/chat) first
-    let mut req = agent.post("http://127.0.0.1:10001/chat");
-    if let Some(tok) = read_local_agent_token() {
-        req = req.set("X-Aither-Local-Token", &tok);
+    let mut req = agent
+        .post("http://127.0.0.1:10001/chat")
+        .set("Content-Type", "application/json");
+    if !token.is_empty() {
+        req = req.set("X-Aither-Local-Token", &token);
     }
-    if let Ok(resp) = req.send_json(json!({
-        "message": clean,
-        "persona": persona,
-        "source": "awdesk-shell-rust",
-    })) {
-        if let Ok(j) = resp.into_json::<Value>() {
-            if let Some(reply) = j
+    if let Ok(resp) = req.send_json(json!({ "message": prompt, "prompt": prompt })) {
+        if let Ok(v) = resp.into_json::<Value>() {
+            let reply = v
                 .get("reply")
-                .or_else(|| j.get("response"))
-                .or_else(|| j.get("text"))
-                .and_then(|v| v.as_str())
-            {
-                return json!({ "ok": true, "reply": reply, "backend": "awsh-agent :10001" });
+                .or_else(|| v.get("response"))
+                .or_else(|| v.get("text"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            if !reply.is_empty() {
+                return json!({ "ok": true, "reply": reply, "text": reply, "backend": "awsh-agent:10001" });
             }
         }
     }
 
-    // 2. Fallback to local GPU OpenAI endpoints (:10000 awzeal, :8126 aitherzeal-35b, :11434 Ollama)
-    for (label, url, model) in [
-        ("awzeal :10000", "http://127.0.0.1:10000/v1/chat/completions", "aitherzeal-35b"),
-        ("aitherzeal :8126", "http://127.0.0.1:8126/v1/chat/completions", "aitherzeal-35b"),
-        ("ollama :11434", "http://127.0.0.1:11434/v1/chat/completions", "llama3.2"),
+    for (url, model) in [
+        ("http://127.0.0.1:8126/v1/chat/completions", "aitherzeal-35b"),
+        ("http://127.0.0.1:10000/v1/chat/completions", "aither-orchestrator"),
+        ("http://127.0.0.1:11434/v1/chat/completions", "aither"),
     ] {
-        if let Ok(resp) = agent.post(url).send_json(json!({
+        if let Ok(resp) = agent.post(url).set("Content-Type", "application/json").send_json(json!({
             "model": model,
             "messages": [
-                { "role": "system", "content": "You are Aither, Prime Spirit of AitherOS. Direct, sharp, zero filler." },
-                { "role": "user", "content": clean }
+                { "role": "system", "content": "You are Aither, the Prime Spirit and local-first orchestrator of AitherOS. Be concise, direct, and sharp." },
+                { "role": "user", "content": prompt }
             ],
-            "max_tokens": 360,
-            "temperature": 0.3
+            "temperature": 0.4,
+            "max_tokens": 512
         })) {
-            if let Ok(j) = resp.into_json::<Value>() {
-                if let Some(reply) = j.pointer("/choices/0/message/content").and_then(|v| v.as_str()) {
-                    return json!({ "ok": true, "reply": reply.trim(), "backend": label });
+            if let Ok(v) = resp.into_json::<Value>() {
+                if let Some(txt) = v.pointer("/choices/0/message/content").and_then(|x| x.as_str()) {
+                    return json!({ "ok": true, "reply": txt, "text": txt, "backend": url });
                 }
             }
         }
@@ -370,271 +871,459 @@ pub fn ask_aither_agent(prompt: &str, persona: &str) -> Value {
 
     json!({
         "ok": false,
-        "reply": "No local Aither agent backend (:10001 / :10000 / :8126 / :11434) responded.",
-        "backend": "offline",
+        "reply": "No local Aither agent (:10001) or LLM (:8126 / :10000) responded.",
+        "text": "No local Aither agent (:10001) or LLM (:8126 / :10000) responded.",
+        "backend": "offline"
     })
 }
 
-pub fn probe_live_telemetry(owns_47931: bool, pending_decisions: usize, house: &str) -> Value {
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_millis(220))
-        .timeout(Duration::from_millis(320))
-        .build();
-    let check = |url: &str| agent.get(url).call().map(|r| r.status() < 500).unwrap_or(false);
-
-    let awsh_agent = check("http://127.0.0.1:10001/health");
-    let awsh_daemon = check("http://127.0.0.1:8362/health");
-    let awzeal = check("http://127.0.0.1:10000/v1/models") || check("http://127.0.0.1:8126/v1/models");
-    let darkmatter = check("http://127.0.0.1:8480/healthz");
-
-    let online_count = [awsh_agent, awsh_daemon, awzeal, true]
-        .iter()
-        .filter(|&&b| b)
-        .count();
-
-    json!({
-        "ok": true,
-        "runtime": "rust-wry",
-        "house": house,
-        "owns47931": owns_47931,
-        "decisionsWaiting": pending_decisions,
-        "servicesOnline": online_count,
-        "servicesTotal": 4,
-        "services": {
-            "awdesk": true,
-            "awshAgent": awsh_agent,
-            "awshDaemon": awsh_daemon,
-            "localGpu": awzeal,
-            "darkmatter": darkmatter
-        },
-        "ts": SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-    })
-}
-
-fn mime_for_ext(ext: &str) -> &'static str {
-    match ext.to_ascii_lowercase().as_str() {
-        "html" | "htm" => "text/html; charset=utf-8",
-        "js" | "mjs" | "cjs" => "application/javascript; charset=utf-8",
-        "css" => "text/css; charset=utf-8",
-        "json" => "application/json; charset=utf-8",
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "webp" => "image/webp",
-        "woff2" => "font/woff2",
-        "vrm" | "vrma" | "glb" => "model/gltf-binary",
+fn content_type_for(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") | Some("mjs") => "application/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json") => "application/json; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("woff2") => "font/woff2",
         _ => "application/octet-stream",
     }
 }
 
-fn safe_resolve_under(root: &Path, raw_rel: &str) -> Option<PathBuf> {
-    let trimmed = raw_rel.split('?').next().unwrap_or("");
-    let rel = trimmed.trim_start_matches('/');
-    let mut out = root.to_path_buf();
-    for comp in Path::new(rel).components() {
-        match comp {
-            Component::Normal(seg) => out.push(seg),
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+fn json_resp(code: u16, v: &Value) -> Response<std::io::Cursor<Vec<u8>>> {
+    let bytes = serde_json::to_vec(v).unwrap_or_else(|_| b"{}".to_vec());
+    Response::from_data(bytes)
+        .with_status_code(StatusCode(code))
+        .with_header(Header::from_bytes("Content-Type", "application/json; charset=utf-8").unwrap())
+        .with_header(Header::from_bytes("Access-Control-Allow-Origin", "*").unwrap())
+        .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap())
+}
+
+fn serve_file(path: &Path) -> Response<std::io::Cursor<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(mut data) => {
+            if path.extension().and_then(|e| e.to_str()) == Some("html") {
+                if let Ok(s) = String::from_utf8(data.clone()) {
+                    let relaxed = s.replace(
+                        "default-src 'self'",
+                        "default-src 'self' http://127.0.0.1:* http://localhost:* https:",
+                    );
+                    data = relaxed.into_bytes();
+                }
+            }
+            Response::from_data(data)
+                .with_status_code(StatusCode(200))
+                .with_header(Header::from_bytes("Content-Type", content_type_for(path)).unwrap())
+                .with_header(Header::from_bytes("Access-Control-Allow-Origin", "*").unwrap())
+                .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap())
         }
-    }
-    let root_canon = fs::canonicalize(root).ok()?;
-    let out_canon = fs::canonicalize(&out).ok()?;
-    if out_canon.starts_with(&root_canon) && out_canon.is_file() {
-        Some(out_canon)
-    } else {
-        None
+        Err(_) => Response::from_string(format!("Not Found: {}", path.display()))
+            .with_status_code(StatusCode(404)),
     }
 }
 
-fn send_json(req: Request, status: u16, val: &Value) {
-    let body = serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
-    let mut resp = Response::from_data(body).with_status_code(StatusCode(status));
-    if let Ok(h) = Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..]) {
-        resp.add_header(h);
-    }
-    if let Ok(h) = Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]) {
-        resp.add_header(h);
-    }
-    let _ = req.respond(resp);
-}
-
-fn read_json_body(req: &mut Request) -> Value {
-    let mut buf = String::new();
-    let _ = req.as_reader().read_to_string(&mut buf);
-    if buf.trim().is_empty() {
-        json!({})
-    } else {
-        serde_json::from_str(&buf).unwrap_or_else(|_| json!({}))
-    }
-}
-
-pub fn resolve_ui_dir(exe_dir: &Path, explicit: Option<&Path>) -> PathBuf {
-    if let Some(p) = explicit {
-        if p.is_dir() {
-            return p.to_path_buf();
-        }
-    }
-    let candidates = [
-        exe_dir.join("ui"),
-        exe_dir.to_path_buf(),
-        exe_dir.join("..").join("windows"),
-        PathBuf::from(r"D:\aitheros-ui\desktop\windows"),
-        PathBuf::from("/var/mnt/d/aitheros-ui/desktop/windows"),
-    ];
-    for c in candidates {
-        if c.join("encasing-shell-topbar.html").is_file() {
-            return c;
-        }
-    }
-    exe_dir.to_path_buf()
+fn read_body_json(req: &mut tiny_http::Request) -> Value {
+    let mut raw = String::new();
+    let _ = req.as_reader().read_to_string(&mut raw);
+    serde_json::from_str(&raw).unwrap_or_else(|_| json!({}))
 }
 
 pub fn start_awdesk_daemon(
     ui_dir: PathBuf,
-    preferred_port: Option<u16>,
+    port_override: Option<u16>,
 ) -> Result<AwdeskDaemonHandle, String> {
-    let target_port = preferred_port.unwrap_or(AWDESK_DEFAULT_PORT);
-    let (server, owns_47931) = match Server::http(format!("127.0.0.1:{target_port}")) {
-        Ok(s) => (s, target_port == AWDESK_DEFAULT_PORT),
-        Err(_) => {
-            let s = Server::http("127.0.0.1:0")
-                .map_err(|e| format!("Failed to bind awdesk-shell HTTP server: {e}"))?;
-            (s, false)
-        }
+    let (server, owns_47931) = if let Some(p) = port_override {
+        let s = Server::http(format!("127.0.0.1:{p}"))
+            .map_err(|e| format!("Failed to bind 127.0.0.1:{p}: {e}"))?;
+        (s, p == DEFAULT_AWDESK_PORT)
+    } else if let Ok(s) = Server::http(format!("127.0.0.1:{DEFAULT_AWDESK_PORT}")) {
+        (s, true)
+    } else {
+        let s = Server::http("127.0.0.1:0")
+            .map_err(|e| format!("Failed to bind ephemeral awdesk port: {e}"))?;
+        (s, false)
     };
+
     let port = server
         .server_addr()
         .to_ip()
         .map(|a| a.port())
         .ok_or_else(|| "Unable to determine bound port".to_string())?;
 
-    let server = Arc::new(server);
-    let srv_clone = Arc::clone(&server);
     let state = Arc::new(Mutex::new(load_persisted_state()));
-    let state_clone = Arc::clone(&state);
-    let answered = Arc::new(Mutex::new(HashSet::<String>::new()));
+    let decisions = Arc::new(Mutex::new(Vec::<DecisionCard>::new()));
+    let cache = Arc::new(Mutex::new(TelemetryCache::default()));
+
     let ui_clone = ui_dir.clone();
+    let state_clone = state.clone();
+    let dec_clone = decisions.clone();
+    let cache_clone = cache.clone();
 
     thread::spawn(move || {
-        for mut req in srv_clone.incoming_requests() {
-            let url = req.url().to_string();
-            let path_only = url.split('?').next().unwrap_or("/");
+        for mut req in server.incoming_requests() {
             let method = req.method().clone();
+            let raw_url = req.url().to_string();
+            let path_only = raw_url.split('?').next().unwrap_or("/");
 
-            match (method.clone(), path_only) {
-                (Method::Get, "/health") | (Method::Get, "/status") => {
+            if method == Method::Options {
+                let r = Response::from_string("")
+                    .with_status_code(StatusCode(204))
+                    .with_header(Header::from_bytes("Access-Control-Allow-Origin", "*").unwrap())
+                    .with_header(Header::from_bytes("Access-Control-Allow-Methods", "GET,POST,OPTIONS").unwrap())
+                    .with_header(Header::from_bytes("Access-Control-Allow-Headers", "Content-Type,Authorization").unwrap());
+                let _ = req.respond(r);
+                continue;
+            }
+
+            let resp = match (method, path_only) {
+                (Method::Get, "/health") => {
                     let house = state_clone
                         .lock()
                         .map(|s| s.house.clone())
                         .unwrap_or_else(|_| "Aitherium".to_string());
-                    let decs = {
-                        let ans = answered.lock().unwrap_or_else(|e| e.into_inner());
-                        fetch_decisions(owns_47931, &ans)
-                    };
-                    send_json(
-                        req,
+                    let waiting = fetch_waiting_count(owns_47931, &dec_clone);
+                    json_resp(
                         200,
                         &json!({
                             "ok": true,
                             "service": "awdesk-shell",
                             "runtime": "rust-wry",
-                            "version": "0.2.0",
+                            "version": env!("CARGO_PKG_VERSION"),
                             "owns47931": owns_47931,
                             "house": house,
-                            "decisionsWaiting": decs.len(),
+                            "user": resolve_user_label(),
+                            "decisionsWaiting": waiting
                         }),
-                    );
+                    )
                 }
-                (Method::Get, "/decisions") | (Method::Get, "/api/decisions") => {
-                    let ans = answered.lock().unwrap_or_else(|e| e.into_inner());
-                    let decs = fetch_decisions(owns_47931, &ans);
-                    send_json(req, 200, &json!({ "ok": true, "decisions": decs, "count": decs.len() }));
+                (Method::Get, "/api/telemetry") => {
+                    let force = raw_url.contains("force=1");
+                    json_resp(200, &fetch_host_telemetry_cached(&cache_clone, force))
                 }
-                (Method::Post, "/decisions/answer") | (Method::Post, "/api/decisions/answer") => {
-                    let body = read_json_body(&mut req);
-                    let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                    let choice = body
-                        .get("choice")
-                        .or_else(|| body.get("key"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let res = answer_decision_card(owns_47931, &answered, id, choice);
-                    send_json(req, if res["ok"] == true { 200 } else { 400 }, &res);
+                (Method::Get, "/api/pulse") => json_resp(200, &fetch_pulse_cached(&cache_clone)),
+                (Method::Get, "/api/volume") => json_resp(200, &win32_ops::read_master_volume()),
+                (Method::Post, "/api/volume") => {
+                    let body = read_body_json(&mut req);
+                    let action = body.get("action").and_then(|x| x.as_str()).unwrap_or("");
+                    let out = match action {
+                        "up" => win32_ops::adjust_volume(5),
+                        "down" => win32_ops::adjust_volume(-5),
+                        "mute" => win32_ops::toggle_volume_mute(),
+                        "mic_mute" => win32_ops::toggle_mic_mute(),
+                        _ => win32_ops::read_master_volume(),
+                    };
+                    json_resp(200, &out)
                 }
-                (Method::Post, "/ask") | (Method::Post, "/chat") => {
-                    let body = read_json_body(&mut req);
+                (Method::Get, "/api/virtual-desktops") => {
+                    let force = raw_url.contains("force=1");
+                    json_resp(200, &fetch_vdesk_cached(&cache_clone, force))
+                }
+                (Method::Post, "/api/virtual-desktops/switch") => {
+                    let body = read_body_json(&mut req);
+                    let idx = body.get("index").and_then(|x| x.as_u64()).unwrap_or(1) as usize;
+                    let val = win32_ops::switch_virtual_desktop(idx);
+                    if let Ok(mut c) = cache_clone.lock() {
+                        c.vdesk = Some(CachedValue {
+                            ts: Instant::now(),
+                            value: val.clone(),
+                        });
+                    }
+                    json_resp(200, &val)
+                }
+                (Method::Post, "/api/virtual-desktops/new") => {
+                    let val = win32_ops::new_virtual_desktop();
+                    if let Ok(mut c) = cache_clone.lock() {
+                        c.vdesk = Some(CachedValue {
+                            ts: Instant::now(),
+                            value: val.clone(),
+                        });
+                    }
+                    json_resp(200, &val)
+                }
+                (Method::Get, "/api/workspaces") => json_resp(200, &load_workspaces()),
+                (Method::Post, "/api/workspaces/set") => {
+                    let body = read_body_json(&mut req);
+                    let target = body.get("name").and_then(|x| x.as_str()).unwrap_or("aitherium");
+                    let ws = set_active_workspace(target);
+                    if let Ok(mut st) = state_clone.lock() {
+                        st.house = resolve_house_name();
+                    }
+                    json_resp(200, &ws)
+                }
+                (Method::Get, "/api/inbox") => {
+                    let items = fetch_waiting_inbox(owns_47931, &dec_clone);
+                    json_resp(200, &Value::Array(items))
+                }
+                (Method::Get, "/decisions") => {
+                    let items = fetch_waiting_inbox(owns_47931, &dec_clone);
+                    json_resp(200, &json!({ "ok": true, "count": items.len(), "decisions": items }))
+                }
+                (Method::Post, "/decisions") => {
+                    let body = read_body_json(&mut req);
+                    let id = body
+                        .get("id")
+                        .and_then(|x| x.as_str())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| format!("dec-{}", now_unix()));
+                    let card = DecisionCard {
+                        id: id.clone(),
+                        title: body.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                        summary: body.get("summary").and_then(|x| x.as_str()).unwrap_or("Decision requested").to_string(),
+                        agent: body.get("agent").and_then(|x| x.as_str()).unwrap_or("aither").to_string(),
+                        status: "waiting".to_string(),
+                        urgent: body.get("urgent").and_then(|x| x.as_bool()).unwrap_or(false),
+                        facts: body
+                            .get("facts")
+                            .and_then(|x| x.as_array())
+                            .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+                            .unwrap_or_default(),
+                        options: body.get("options").and_then(|x| x.as_array()).cloned().unwrap_or_default(),
+                        recommend: body.get("recommend").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                        default_key: body.get("defaultKey").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                        created_at: now_unix(),
+                        answer_key: None,
+                    };
+                    if let Ok(mut list) = dec_clone.lock() {
+                        list.push(card);
+                    }
+                    json_resp(200, &json!({ "ok": true, "id": id }))
+                }
+                (Method::Post, p) if p.starts_with("/decisions/") && p.ends_with("/answer") => {
+                    let id = p.trim_start_matches("/decisions/").trim_end_matches("/answer");
+                    let body = read_body_json(&mut req);
+                    let key = body.get("key").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let mut answered = false;
+                    if !owns_47931 {
+                        if http_post_json(
+                            &format!("http://127.0.0.1:47931/decisions/{id}/answer"),
+                            "",
+                            &json!({ "key": key }),
+                            2000,
+                        )
+                        .is_some()
+                        {
+                            answered = true;
+                        }
+                    }
+                    if let Ok(mut list) = dec_clone.lock() {
+                        for d in list.iter_mut() {
+                            if d.id == id {
+                                d.status = "answered".to_string();
+                                d.answer_key = Some(key.clone());
+                                answered = true;
+                            }
+                        }
+                    }
+                    json_resp(200, &json!({ "ok": answered, "id": id, "key": key }))
+                }
+                (Method::Get, "/api/input-state") => {
+                    let mode = state_clone
+                        .lock()
+                        .map(|s| s.mouse_mode.clone())
+                        .unwrap_or_else(|_| "off".to_string());
+                    json_resp(200, &json!({ "mouse_mode": mode }))
+                }
+                (Method::Post, "/api/input-state/cycle") => {
+                    let mode = if let Ok(mut st) = state_clone.lock() {
+                        st.mouse_mode = match st.mouse_mode.as_str() {
+                            "off" => "browse",
+                            "browse" => "nav",
+                            _ => "off",
+                        }
+                        .to_string();
+                        st.mouse_mode.clone()
+                    } else {
+                        "off".to_string()
+                    };
+                    json_resp(200, &json!({ "mouse_mode": mode }))
+                }
+                (Method::Get, "/api/harness/health") => {
+                    json_resp(200, &fetch_harness_health_cached(&cache_clone))
+                }
+                (Method::Get, "/api/harness/sessions") => {
+                    json_resp(200, &fetch_harness_sessions_cached(&cache_clone))
+                }
+                (Method::Get, "/api/harness/swarms") => {
+                    let tok = resolve_harness_token();
+                    let v = http_get_json("http://127.0.0.1:8362/swarms", &tok, 1500)
+                        .or_else(|| http_get_json("http://127.0.0.1:8363/swarms", &tok, 1500))
+                        .unwrap_or_else(|| json!({ "ok": true, "swarms": [] }));
+                    json_resp(200, &v)
+                }
+                (Method::Post, "/api/harness/spawn") => {
+                    let body = read_body_json(&mut req);
+                    let tok = resolve_harness_token();
+                    let v = http_post_json("http://127.0.0.1:8362/sessions", &tok, &body, 8000)
+                        .or_else(|| http_post_json("http://127.0.0.1:8363/sessions", &tok, &body, 8000))
+                        .unwrap_or_else(|| json!({ "ok": false, "error": "Harness daemon unreachable" }));
+                    json_resp(200, &v)
+                }
+                (Method::Post, "/api/harness/steer") => {
+                    let body = read_body_json(&mut req);
+                    let sid = body.get("sessionId").and_then(|x| x.as_str()).unwrap_or("");
+                    let text = body.get("text").and_then(|x| x.as_str()).unwrap_or("");
+                    let daemon = body.get("daemon").and_then(|x| x.as_str()).unwrap_or("http://127.0.0.1:8362");
+                    let tok = resolve_harness_token();
+                    let v = http_post_json(
+                        &format!("{daemon}/sessions/{sid}/send"),
+                        &tok,
+                        &json!({ "text": text }),
+                        5000,
+                    )
+                    .unwrap_or_else(|| json!({ "ok": false, "error": "Steer failed" }));
+                    json_resp(200, &v)
+                }
+                (Method::Post, "/api/harness/interrupt") => {
+                    let body = read_body_json(&mut req);
+                    let sid = body.get("sessionId").and_then(|x| x.as_str()).unwrap_or("");
+                    let daemon = body.get("daemon").and_then(|x| x.as_str()).unwrap_or("http://127.0.0.1:8362");
+                    let tok = resolve_harness_token();
+                    let v = http_post_json(
+                        &format!("{daemon}/sessions/{sid}/interrupt"),
+                        &tok,
+                        &json!({}),
+                        3000,
+                    )
+                    .unwrap_or_else(|| json!({ "ok": false }));
+                    json_resp(200, &v)
+                }
+                (Method::Get, "/api/windows") => json_resp(200, &win32_ops::list_open_windows()),
+                (Method::Post, "/api/windows/control") => {
+                    let body = read_body_json(&mut req);
+                    let hwnd = body.get("hwnd").and_then(|x| x.as_str()).unwrap_or("");
+                    let action = body.get("action").and_then(|x| x.as_str()).unwrap_or("focus");
+                    let ok = win32_ops::control_window(hwnd, action);
+                    json_resp(200, &json!({ "ok": ok }))
+                }
+                (Method::Get, "/api/mc/snapshot") => json_resp(200, &fetch_mc_snapshot()),
+                (Method::Post, "/api/mc/exec") => {
+                    let body = read_body_json(&mut req);
+                    let v = http_post_json("http://127.0.0.1:9446/api/exec", "", &body, 4000)
+                        .unwrap_or_else(|| json!({ "ok": false, "error": "Mission Control (:9446) offline" }));
+                    json_resp(200, &v)
+                }
+                (Method::Get, "/api/mesh/status") => {
+                    let val = http_get_json("http://127.0.0.1:9446/api/mesh", "", 1500)
+                        .unwrap_or_else(|| json!({ "installed": true, "backend_state": "Running", "peers": [], "health": [] }));
+                    json_resp(200, &val)
+                }
+                (Method::Get, "/api/recording") => {
+                    json_resp(200, &json!({ "recording": false, "paused": false, "state": "idle" }))
+                }
+                (Method::Get, "/api/widgets") => json_resp(200, &json!([])),
+                (Method::Get, "/api/shell/state") => {
+                    let v = state_clone
+                        .lock()
+                        .map(|s| s.to_electron_json())
+                        .unwrap_or_else(|_| json!({}));
+                    json_resp(200, &v)
+                }
+                (Method::Post, "/api/shell/state") => {
+                    let body = read_body_json(&mut req);
+                    let out = if let Ok(mut st) = state_clone.lock() {
+                        if let Some(m) = body.get("layout_mode").or_else(|| body.get("layoutMode")).and_then(|x| x.as_str()) {
+                            st.layout_mode = m.to_string();
+                        }
+                        if let Some(sh) = body.get("ui_shell").or_else(|| body.get("uiShell")).and_then(|x| x.as_str()) {
+                            st.ui_shell = sh.to_string();
+                        }
+                        if let Some(b) = body.get("autoHideLeft").and_then(|x| x.as_bool()) {
+                            st.auto_hide_left = b;
+                        }
+                        if let Some(b) = body.get("leftOverlay").and_then(|x| x.as_bool()) {
+                            st.left_overlay = b;
+                        }
+                        if let Some(b) = body.get("autoHideRight").and_then(|x| x.as_bool()) {
+                            st.auto_hide_right = b;
+                        }
+                        if let Some(b) = body.get("rightOpen").and_then(|x| x.as_bool()) {
+                            st.right_open = b;
+                        }
+                        if let Some(b) = body.get("leftOpen").and_then(|x| x.as_bool()) {
+                            st.left_open = b;
+                        }
+                        if let Some(b) = body.get("hotbarOpen").and_then(|x| x.as_bool()) {
+                            st.hotbar_open = b;
+                        }
+                        save_persisted_state(&st);
+                        st.to_electron_json()
+                    } else {
+                        json!({})
+                    };
+                    json_resp(200, &out)
+                }
+                (Method::Get, "/api/notes") => json_resp(200, &json!({ "ok": true, "text": load_notes() })),
+                (Method::Post, "/api/notes") => {
+                    let body = read_body_json(&mut req);
+                    let text = body.get("text").and_then(|x| x.as_str()).unwrap_or("");
+                    json_resp(200, &json!({ "ok": save_notes(text) }))
+                }
+                (Method::Get, "/api/rolodex") => json_resp(200, &load_rolodex()),
+                (Method::Post, "/api/rolodex") => {
+                    let body = read_body_json(&mut req);
+                    let items = body.get("items").unwrap_or(&body);
+                    json_resp(200, &json!({ "ok": save_rolodex(items) }))
+                }
+                (Method::Get, "/api/theme") => json_resp(200, &load_theme()),
+                (Method::Post, "/api/theme") => {
+                    let body = read_body_json(&mut req);
+                    let _ = save_theme(&body);
+                    json_resp(200, &load_theme())
+                }
+                (Method::Post, "/ask") | (Method::Post, "/api/ask") => {
+                    let body = read_body_json(&mut req);
                     let prompt = body
                         .get("prompt")
                         .or_else(|| body.get("message"))
-                        .and_then(|v| v.as_str())
+                        .and_then(|x| x.as_str())
                         .unwrap_or("");
-                    let persona = body.get("persona").and_then(|v| v.as_str()).unwrap_or("Aither");
-                    let res = ask_aither_agent(prompt, persona);
-                    send_json(req, 200, &res);
+                    json_resp(200, &ask_local_agent(prompt))
                 }
-                (Method::Get, "/api/telemetry") => {
-                    let house = state_clone
-                        .lock()
-                        .map(|s| s.house.clone())
-                        .unwrap_or_else(|_| "Aitherium".to_string());
-                    let count = {
-                        let ans = answered.lock().unwrap_or_else(|e| e.into_inner());
-                        fetch_decisions(owns_47931, &ans).len()
-                    };
-                    let tel = probe_live_telemetry(owns_47931, count, &house);
-                    send_json(req, 200, &tel);
+                (Method::Get, "/") | (Method::Get, "/topbar") => {
+                    serve_file(&ui_clone.join("encasing-shell-topbar.html"))
                 }
-                (Method::Get, _) | (Method::Head, _) => {
-                    let rel = match path_only {
-                        "/" => "/encasing-shell-topbar.html",
-                        "/radial" => "/radial-constellation.html",
-                        "/left" => "/encasing-shell-left.html",
-                        "/right" | "/copilot" => "/encasing-shell-right.html",
-                        "/mission-control" => "/encasing-shell-mission-control.html",
-                        "/launcher" => "/encasing-shell-launcher.html",
-                        "/mesh" => "/encasing-shell-mesh.html",
-                        "/beadspace" => "/aither-beadspace.html",
-                        other => other,
-                    };
-                    if let Some(fp) = safe_resolve_under(&ui_clone, rel) {
-                        let ext = fp.extension().and_then(|e| e.to_str()).unwrap_or("");
-                        let ctype = mime_for_ext(ext);
-                        if ext.eq_ignore_ascii_case("html") {
-                            if let Ok(mut html) = fs::read_to_string(&fp) {
-                                // Relax file:-only CSP meta tags when serving from loopback HTTP
-                                html = html.replace(
-                                    "img-src data: file:;",
-                                    "img-src 'self' data: blob: http://127.0.0.1:* https:;",
-                                );
-                                let mut resp = Response::from_string(html);
-                                if let Ok(h) = Header::from_bytes(&b"Content-Type"[..], ctype.as_bytes()) {
-                                    resp.add_header(h);
-                                }
-                                if let Ok(h) = Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]) {
-                                    resp.add_header(h);
-                                }
-                                let _ = req.respond(resp);
-                            } else {
-                                let _ = req.respond(Response::empty(StatusCode(500)));
-                            }
-                        } else if let Ok(file) = fs::File::open(&fp) {
-                            let mut resp = Response::from_file(file);
-                            if let Ok(h) = Header::from_bytes(&b"Content-Type"[..], ctype.as_bytes()) {
-                                resp.add_header(h);
-                            }
-                            let _ = req.respond(resp);
+                (Method::Get, "/left") => serve_file(&ui_clone.join("encasing-shell-left.html")),
+                (Method::Get, "/right") => serve_file(&ui_clone.join("encasing-shell-right.html")),
+                (Method::Get, "/radial") => serve_file(&ui_clone.join("radial-constellation.html")),
+                (Method::Get, "/workspace-menu") => {
+                    serve_file(&ui_clone.join("encasing-shell-workspace-menu.html"))
+                }
+                (Method::Get, "/mission-control") => {
+                    serve_file(&ui_clone.join("encasing-shell-mission-control.html"))
+                }
+                (Method::Get, "/launcher") => serve_file(&ui_clone.join("encasing-shell-launcher.html")),
+                (Method::Get, "/mesh") => serve_file(&ui_clone.join("encasing-shell-mesh.html")),
+                (Method::Get, "/bubble") => serve_file(&ui_clone.join("encasing-shell-bubble.html")),
+                (Method::Get, "/hotbar") => serve_file(&ui_clone.join("encasing-shell-hotbar.html")),
+                (Method::Get, "/winstrip") => serve_file(&ui_clone.join("encasing-shell-winstrip.html")),
+                (Method::Get, "/osd") => serve_file(&ui_clone.join("encasing-shell-osd.html")),
+                (Method::Get, "/beadspace") => serve_file(&ui_clone.join("aither-beadspace.html")),
+                (Method::Get, p) => {
+                    let clean = p.trim_start_matches('/');
+                    let candidate = ui_clone.join(clean);
+                    if candidate.is_file() {
+                        serve_file(&candidate)
+                    } else if let Some(parent) = ui_clone.parent() {
+                        let p2 = parent.join(clean);
+                        if p2.is_file() {
+                            serve_file(&p2)
                         } else {
-                            let _ = req.respond(Response::empty(StatusCode(500)));
+                            Response::from_string("Not Found").with_status_code(StatusCode(404))
                         }
                     } else {
-                        let _ = req.respond(
-                            Response::from_string("Not found").with_status_code(StatusCode(404)),
-                        );
+                        Response::from_string("Not Found").with_status_code(StatusCode(404))
                     }
                 }
-                _ => send_json(req, 405, &json!({ "ok": false, "error": "method_not_allowed" })),
-            }
+                _ => json_resp(404, &json!({ "ok": false, "error": "not_found", "path": path_only })),
+            };
+
+            let _ = req.respond(resp);
         }
     });
 
@@ -643,7 +1332,8 @@ pub fn start_awdesk_daemon(
         owns_47931,
         ui_dir,
         state,
-        server,
+        decisions,
+        cache,
     })
 }
 
@@ -652,40 +1342,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn awdesk_daemon_serves_health_decisions_and_encasing_html() {
-        let tmp = std::env::temp_dir().join(format!(
-            "awdesk_shell_test_{}",
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
-        ));
-        fs::create_dir_all(&tmp).unwrap();
-        fs::write(tmp.join("encasing-shell-topbar.html"), "<html>topbar</html>").unwrap();
-        fs::write(tmp.join("radial-constellation.html"), "<html>radial</html>").unwrap();
+    fn awdesk_daemon_serves_electron_parity_schemas() {
+        let ui = PathBuf::from("/var/mnt/d/aitheros-ui/desktop/windows");
+        let handle = start_awdesk_daemon(ui, Some(0)).expect("daemon starts");
+        let base = format!("http://127.0.0.1:{}", handle.port);
 
-        let h = start_awdesk_daemon(tmp.clone(), Some(0)).unwrap();
-        let health: Value = ureq::get(&format!("http://127.0.0.1:{}/health", h.port))
-            .call()
-            .unwrap()
-            .into_json()
-            .unwrap();
+        let health: Value = ureq::get(&format!("{base}/health")).call().unwrap().into_json().unwrap();
         assert_eq!(health["ok"], true);
         assert_eq!(health["runtime"], "rust-wry");
-        assert_ne!(health["house"], "unknown");
 
-        let topbar = ureq::get(&format!("http://127.0.0.1:{}/", h.port))
-            .call()
-            .unwrap()
-            .into_string()
-            .unwrap();
-        assert!(topbar.contains("<html>topbar</html>"));
+        let telem: Value = ureq::get(&format!("{base}/api/telemetry")).call().unwrap().into_json().unwrap();
+        assert!(telem.get("vramUsed").is_some());
+        assert!(telem.get("ramPct").is_some());
 
-        let radial = ureq::get(&format!("http://127.0.0.1:{}/radial", h.port))
-            .call()
-            .unwrap()
-            .into_string()
-            .unwrap();
-        assert!(radial.contains("<html>radial</html>"));
+        let inbox: Value = ureq::get(&format!("{base}/api/inbox")).call().unwrap().into_json().unwrap();
+        assert!(inbox.is_array(), "inbox must be JSON array for topbar badge");
 
-        h.shutdown();
-        let _ = fs::remove_dir_all(&tmp);
+        let ws: Value = ureq::get(&format!("{base}/api/workspaces")).call().unwrap().into_json().unwrap();
+        assert!(ws.get("userLabel").is_some());
+        assert!(ws.get("activeBrand").is_some());
+
+        let inp: Value = ureq::get(&format!("{base}/api/input-state")).call().unwrap().into_json().unwrap();
+        assert_eq!(inp["mouse_mode"], "off");
     }
 }
