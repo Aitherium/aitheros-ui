@@ -1,0 +1,106 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod bridge;
+mod daemon;
+#[cfg(any(windows, feature = "linux-webview"))]
+mod ui_gui;
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+fn parse_args() -> (Option<PathBuf>, Option<u16>, bool, bool) {
+    let args: Vec<String> = std::env::args().collect();
+    let mut ui_dir = None;
+    let mut port = None;
+    let mut zen = false;
+    let mut smoke_server = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--ui-dir" if i + 1 < args.len() => {
+                ui_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--port" if i + 1 < args.len() => {
+                port = args[i + 1].parse::<u16>().ok();
+                i += 2;
+            }
+            "--zen" => {
+                zen = true;
+                i += 1;
+            }
+            "--smoke-server" => {
+                smoke_server = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    (ui_dir, port, zen, smoke_server)
+}
+
+fn main() {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let (ui_override, port_override, start_zen, smoke_server) = parse_args();
+    let ui_dir = daemon::resolve_ui_dir(&exe_dir, ui_override.as_deref());
+
+    let handle = match daemon::start_awdesk_daemon(ui_dir.clone(), port_override) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("[awdesk-shell] {e}");
+            std::process::exit(1);
+        }
+    };
+
+    if smoke_server {
+        let house = handle
+            .state
+            .lock()
+            .map(|s| s.house.clone())
+            .unwrap_or_else(|_| "Aitherium".to_string());
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "service": "awdesk-shell",
+                "runtime": "rust-wry",
+                "port": handle.port,
+                "owns47931": handle.owns_47931,
+                "house": house,
+                "uiDir": handle.ui_dir.to_string_lossy(),
+            })
+        );
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    }
+
+    #[cfg(any(windows, feature = "linux-webview"))]
+    {
+        if let Err(e) = ui_gui::run_awdesk_gui(&handle, start_zen) {
+            eprintln!("[awdesk-shell] GUI error: {e}");
+            std::process::exit(1);
+        }
+    }
+
+    #[cfg(not(any(windows, feature = "linux-webview")))]
+    {
+        let _ = start_zen;
+        eprintln!(
+            "[awdesk-shell] Headless Linux daemon listening on http://127.0.0.1:{} (owns_47931={})",
+            handle.port, handle.owns_47931
+        );
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    }
+}
