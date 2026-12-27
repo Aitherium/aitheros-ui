@@ -190,6 +190,7 @@ BIN_FILES: Tuple[str, ...] = (
     "awnix-snapshot",
     "awnix-stage",
     "awnix-strata-files",
+    "awnix-strata-indexer",
     "awnix-strata-server",
     "awnix-stratagem",
     "awnix-stt-shim",
@@ -260,7 +261,11 @@ SYSTEMD_USER_FILES: Tuple[str, ...] = (
     "awnix-right-handle.service",
     "awnix-snapshot.service",
     "awnix-stage.service",
+    "awnix-strata-disks.service",
+    "awnix-strata-disks.timer",
     "awnix-strata-files.service",
+    "awnix-strata-index.service",
+    "awnix-strata-index.timer",
     "awnix-stt-shim.service",
     "awnix-support-hud.service",
     "awnix-taskbar-top.service",
@@ -7042,6 +7047,17 @@ def run_checkin(
                 rc_sg_en, _, _ = run_cmd(["systemctl", "--user", "enable", "--now", "awzeal-gpu-sleep-guard.service"], timeout=15, env=s_env)
                 if rc_sg_en == 0:
                     reloaded_units.append("awzeal-gpu-sleep-guard.service(started)")
+
+        # Auto-enable awnix-strata-disks.timer & awnix-strata-index.timer so every
+        # enrolled mesh node automatically indexes its disks, USBs, and files into
+        # the shared Strata/awstorage fleet catalog (zero manual setup).
+        for strata_timer in ("awnix-strata-disks.timer", "awnix-strata-index.timer"):
+            if (h / ".config" / "systemd" / "user" / strata_timer).is_file():
+                rc_st, out_st, _ = run_cmd(["systemctl", "--user", "is-active", strata_timer], timeout=10, env=s_env)
+                if rc_st != 0 or out_st.strip() != "active":
+                    rc_st_en, _, _ = run_cmd(["systemctl", "--user", "enable", "--now", strata_timer], timeout=15, env=s_env)
+                    if rc_st_en == 0:
+                        reloaded_units.append(f"{strata_timer}(started)")
 
         # Auto-enable awnix-timezone-sync.timer so traveling laptops keep local timezone synced automatically
         if (h / ".config" / "systemd" / "user" / "awnix-timezone-sync.timer").is_file():

@@ -1,0 +1,687 @@
+#!/usr/bin/env python3
+"""awnix-strata-indexer -- Automatic cross-mesh disk, USB, and file-index publisher.
+
+Runs automatically on every enrolled AitherMesh / awnix node via systemd timers
+(awnix-strata-disks.timer every 5 min, awnix-strata-files.timer every 30 min),
+installed and enabled by awnix-fleet-checkin and join-fleet-host-to-mesh.sh.
+
+What it keeps fresh in the shared Genesis/Strata mesh index (queryable by every
+agent via `storage_host_disks`, `storage_nodes`, `storage_files_search`,
+`storage_files_tree`, `storage_files_dupes`):
+  1. `--disks`: Live mounted volumes (NVMe/SSD/HDD/USB) + attached USB labels/models
+     pushed via `storage_ingest_host_disks` (pure stdlib, works even before
+     `awstorage` is installed).
+  2. `--files`: Incremental file index walk (`awstorage files scan`) + delta push
+     (`awstorage files push`) across home, `/var/tmp`, `/var/lib/awboot`, and
+     mounted removable media.
+  3. `--scan`: Bounded directory rollup snapshot (`awstorage scan` + `push`).
+  4. `--all`: Runs `--disks`, `--files`, and `--scan`.
+
+Design invariants:
+  - 100% portable `~` paths (never hardcoded `/home/<user>`).
+  - Never uses `verify=False` on HTTPS; sends explicit `User-Agent: awstorage/1.0`.
+  - Auto-resolves canonical AitherMesh `node_id` from `tailscale status --json`.
+  - Auto-refreshes `~/.aither/session-bearer` from `~/.aither/auth.json` when valid.
+  - Offline-safe: exits 2 (`SuccessExitStatus=2`) when gateway is unreachable.
+"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+from typing import Any, Dict, List, Optional, Tuple
+
+PROTOCOL_VERSION = "2025-06-18"
+USER_AGENT = "awstorage/1.0 awnix-strata-indexer/1.0"
+DEFAULT_REMOTE_GATEWAY = "https://gateway.aitherium.com/mcp"
+DEFAULT_LOCAL_GATEWAY = "http://127.0.0.1:8182/mcp"
+MIN_REAL_VOLUME_BYTES = 256 * 1024 * 1024  # 256 MiB (skip empty card readers / tiny EFI)
+SKIP_FS_TYPES = frozenset({
+    "tmpfs", "devtmpfs", "proc", "sysfs", "cgroup", "cgroup2", "devpts",
+    "securityfs", "pstore", "efivarfs", "bpf", "tracefs", "debugfs",
+    "configfs", "fusectl", "hugetlbfs", "mqueue", "autofs", "ramfs",
+    "squashfs", "overlay", "nsfs", "binfmt_misc", "rpc_pipefs",
+    "fuse.portal", "fuse.gvfsd-fuse",
+})
+PREFERRED_AUTH_PROFILES = (
+    "api.aitherium.com::platform",
+    "idp.aitherium.com",
+    "api.aitherium.com",
+)
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _safe_node_id(raw: str) -> str:
+    s = (raw or "").strip().split(".")[0]
+    s = "".join(c for c in s if c.isalnum() or c in "-_.")
+    return s.lstrip(".") or socket.gethostname().split(".")[0]
+
+
+def resolve_node_id(override: str = "") -> str:
+    if override.strip():
+        return _safe_node_id(override)
+    env_id = os.environ.get("AWSTORAGE_NODE", "").strip()
+    if env_id:
+        return _safe_node_id(env_id)
+    # Canonical identity on AitherMesh: Tailscale/Headscale short hostname.
+    if shutil.which("tailscale"):
+        try:
+            proc = subprocess.run(
+                ["tailscale", "status", "--json"],
+                capture_output=True, text=True, timeout=4, check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                data = json.loads(proc.stdout)
+                self_node = data.get("Self") or {}
+                for key in ("DNSName", "HostName"):
+                    val = str(self_node.get(key) or "").strip().rstrip(".")
+                    if val:
+                        return _safe_node_id(val)
+        except Exception:
+            pass
+    nid_file = Path.home() / ".aither" / "node_identity.json"
+    if nid_file.is_file():
+        try:
+            data = json.loads(nid_file.read_text(encoding="utf-8"))
+            for key in ("node_id", "hostname", "name"):
+                val = str(data.get(key) or "").strip()
+                if val:
+                    return _safe_node_id(val)
+        except Exception:
+            pass
+    return _safe_node_id(socket.gethostname())
+
+
+def resolve_gateway(override: str = "") -> str:
+    if override.strip():
+        return override.strip().rstrip("/")
+    env_gw = os.environ.get("AWSTORAGE_GATEWAY", "").strip()
+    if env_gw:
+        return env_gw.rstrip("/")
+    # Use loopback MCP gateway directly on the fleet host; remote mesh nodes use gateway.aitherium.com.
+    try:
+        with socket.create_connection(("127.0.0.1", 8182), timeout=0.6):
+            return DEFAULT_LOCAL_GATEWAY
+    except OSError:
+        return DEFAULT_REMOTE_GATEWAY
+
+
+def _parse_iso_expiry(raw: Any) -> Optional[float]:
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    s = raw.strip().replace("Z", "+00:00")
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _candidate_bearers(bearer_file: Optional[Path] = None) -> List[Tuple[str, str]]:
+    """Return ordered (source_label, token) candidates without logging token values."""
+    out: List[Tuple[str, str]] = []
+    seen: set[str] = set()
+    now = datetime.now(timezone.utc).timestamp()
+
+    def _add(label: str, tok: str) -> None:
+        t = (tok or "").strip()
+        if t and t not in seen:
+            seen.add(t)
+            out.append((label, t))
+
+    auth_file = Path.home() / ".aither" / "auth.json"
+    if auth_file.is_file():
+        try:
+            data = json.loads(auth_file.read_text(encoding="utf-8"))
+            profiles = data.get("profiles") if isinstance(data.get("profiles"), dict) else {}
+            order = list(PREFERRED_AUTH_PROFILES)
+            active = data.get("active_profile")
+            if isinstance(active, str) and active not in order:
+                order.append(active)
+            for name in profiles:
+                if name not in order:
+                    order.append(name)
+            for name in order:
+                prof = profiles.get(name)
+                if not isinstance(prof, dict):
+                    continue
+                exp = _parse_iso_expiry(prof.get("expires_at"))
+                if exp is not None and exp < now + 60:
+                    continue
+                tok = prof.get("access_token") or prof.get("token") or prof.get("bearer") or ""
+                _add(f"auth.json:{name}", str(tok))
+        except Exception:
+            pass
+
+    bf = bearer_file or Path(os.environ.get("AWSTORAGE_BEARER_FILE") or (Path.home() / ".aither" / "session-bearer"))
+    if bf.is_file():
+        try:
+            _add(str(bf), bf.read_text(encoding="utf-8").strip())
+        except OSError:
+            pass
+    return out
+
+
+def _ssl_context(url: str) -> Optional[ssl.SSLContext]:
+    if not url.lower().startswith("https://"):
+        return None
+    for cand in (
+        Path("/etc/aither/tls/ca-chain.pem"),
+        Path("/app/AitherOS/Library/Data/tls/ca-chain.pem"),
+    ):
+        if cand.is_file():
+            return ssl.create_default_context(cafile=str(cand))
+    return ssl.create_default_context()
+
+
+class _McpClient:
+    def __init__(self, base_url: str, token: str, timeout_s: float = 30.0) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.token = token
+        self.timeout_s = timeout_s
+        self.session_id: Optional[str] = None
+        self.ctx = _ssl_context(self.base_url)
+
+    def _post(self, body: Dict[str, Any], with_session: bool = True) -> Tuple[int, Any, bytes]:
+        headers = {
+            "User-Agent": USER_AGENT,
+            "MCP-Protocol-Version": PROTOCOL_VERSION,
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "Authorization": f"Bearer {self.token}",
+        }
+        if with_session and self.session_id:
+            headers["Mcp-Session-Id"] = self.session_id
+        req = urllib.request.Request(
+            self.base_url,
+            data=json.dumps(body).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_s, context=self.ctx) as resp:
+                return resp.status, resp.headers, resp.read()
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.headers, exc.read()
+
+    def connect(self) -> None:
+        status, headers, raw = self._post({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {"name": "awnix-strata-indexer", "version": "1.0"},
+            },
+        }, with_session=False)
+        if status in (401, 403):
+            raise PermissionError(f"HTTP {status}: {raw[:160].decode('utf-8', 'replace')}")
+        if status >= 400:
+            raise RuntimeError(f"MCP initialize HTTP {status}")
+        sid = headers.get("Mcp-Session-Id") if headers is not None else None
+        if not sid:
+            raise RuntimeError("MCP initialize returned no Mcp-Session-Id")
+        self.session_id = sid
+        self._post({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+
+    def call_tool(self, name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        status, _, raw = self._post({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        })
+        if status in (401, 403):
+            raise PermissionError(f"HTTP {status}")
+        if status >= 400:
+            raise RuntimeError(f"MCP tools/call {name} HTTP {status}: {raw[:200].decode('utf-8', 'replace')}")
+        text = raw.decode("utf-8", "replace").strip()
+        payload: Dict[str, Any] = {}
+        if text.startswith("event:") or "\ndata:" in text or text.startswith("data:"):
+            for line in text.splitlines():
+                if line.startswith("data:"):
+                    chunk = line[5:].strip()
+                    if chunk:
+                        payload = json.loads(chunk)
+        else:
+            payload = json.loads(text)
+        result = payload.get("result") or payload
+        content = result.get("content") if isinstance(result, dict) else None
+        if isinstance(content, list):
+            for item in content:
+                if isinstance(item, dict) and item.get("type") == "text":
+                    try:
+                        return json.loads(item["text"])
+                    except Exception:
+                        return {"raw": item["text"]}
+        return result if isinstance(result, dict) else {"result": result}
+
+
+def connect_with_best_bearer(gateway: str, bearer_file: Optional[Path] = None) -> Tuple[_McpClient, str]:
+    """Connect to MCP gateway trying fresh auth.json platform tokens first, syncing session-bearer."""
+    cands = _candidate_bearers(bearer_file)
+    if not cands:
+        raise PermissionError("no bearer token in ~/.aither/auth.json or ~/.aither/session-bearer")
+    last_err: Optional[Exception] = None
+    for label, tok in cands:
+        client = _McpClient(gateway, tok)
+        try:
+            client.connect()
+            # Keep ~/.aither/session-bearer synced to the working bearer so awstorage CLI uses it too.
+            sb = bearer_file or (Path.home() / ".aither" / "session-bearer")
+            try:
+                sb.parent.mkdir(parents=True, exist_ok=True)
+                existing = sb.read_text(encoding="utf-8").strip() if sb.is_file() else ""
+                if existing != tok:
+                    tmp = sb.parent / f".session-bearer.{os.getpid()}.tmp"
+                    tmp.write_text(tok, encoding="utf-8")
+                    os.chmod(tmp, 0o600)
+                    os.replace(tmp, sb)
+            except OSError:
+                pass
+            return client, label
+        except PermissionError as exc:
+            last_err = exc
+            continue
+    raise last_err or PermissionError("all bearer candidates refused")
+
+
+def _lsblk_rows() -> List[Dict[str, Any]]:
+    if not shutil.which("lsblk"):
+        return []
+    try:
+        proc = subprocess.run(
+            ["lsblk", "-J", "-b", "-o", "NAME,KNAME,TYPE,TRAN,RM,SIZE,MODEL,FSTYPE,LABEL,MOUNTPOINT"],
+            capture_output=True, text=True, timeout=6, check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return []
+        return json.loads(proc.stdout).get("blockdevices") or []
+    except Exception:
+        return []
+
+
+def _flatten_lsblk(nodes: List[Dict[str, Any]], parent_tran: str = "", parent_model: str = "", parent_rm: bool = False) -> List[Dict[str, Any]]:
+    flat: List[Dict[str, Any]] = []
+    for n in nodes:
+        tran = str(n.get("tran") or parent_tran or "").strip()
+        model = str(n.get("model") or parent_model or "").strip()
+        rm = bool(n.get("rm")) or parent_rm
+        item = {
+            "name": str(n.get("name") or ""),
+            "kname": str(n.get("kname") or ""),
+            "type": str(n.get("type") or ""),
+            "tran": tran,
+            "rm": rm,
+            "size": int(n.get("size") or 0),
+            "model": model,
+            "fstype": str(n.get("fstype") or ""),
+            "label": str(n.get("label") or ""),
+            "mountpoint": str(n.get("mountpoint") or ""),
+        }
+        flat.append(item)
+        children = n.get("children")
+        if isinstance(children, list) and children:
+            flat.extend(_flatten_lsblk(children, tran, model, rm))
+    return flat
+
+
+def collect_host_disks(node_id: str, floor_gb: float = 15.0) -> Dict[str, Any]:
+    """Collect real mounted volumes + attached USB block devices on Linux."""
+    flat = _flatten_lsblk(_lsblk_rows())
+    by_mount: Dict[str, Dict[str, Any]] = {}
+    usb_devices: List[Dict[str, Any]] = []
+    for item in flat:
+        mp = item["mountpoint"]
+        if mp and mp != "[SWAP]":
+            by_mount[mp] = item
+        if item["tran"].lower() == "usb" and item["size"] >= MIN_REAL_VOLUME_BYTES:
+            usb_devices.append({
+                "device": f"/dev/{item['name']}",
+                "type": item["type"],
+                "size_gb": round(item["size"] / (1024 ** 3), 2),
+                "model": item["model"],
+                "fstype": item["fstype"],
+                "label": item["label"],
+                "mountpoint": mp,
+            })
+
+    drives: Dict[str, Dict[str, Any]] = {}
+    seen_devs: set[Tuple[int, int]] = set()
+    mounts_to_check: List[Tuple[str, str, str]] = []  # (mount, fstype, dev)
+
+    proc_mounts = Path("/proc/mounts")
+    if proc_mounts.is_file():
+        for line in proc_mounts.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            dev, mp, fstype = parts[0], parts[1].replace("\\040", " "), parts[2]
+            if fstype in SKIP_FS_TYPES:
+                continue
+            if mp.startswith(("/proc", "/sys", "/dev", "/run/credentials", "/run/netns", "/snap")):
+                continue
+            if dev.startswith("/dev/loop") or dev.startswith("/dev/zram"):
+                continue
+            # Skip WSL2 9p mounts of Windows drives when scanning Linux WSL distro (Windows reports those).
+            if fstype == "9p" and (mp.startswith("/mnt/") or mp.startswith("/var/mnt/") or mp.startswith("/usr/lib/wsl")):
+                continue
+            mounts_to_check.append((mp, fstype, dev))
+    else:
+        mounts_to_check.append(("/", "unknown", ""))
+
+    # Prefer shorter canonical mountpoints when a btrfs subvolume is mounted multiple times.
+    mounts_to_check.sort(key=lambda t: (len(t[0]), t[0]))
+    for mp, fstype, dev in mounts_to_check:
+        try:
+            st = os.stat(mp)
+            du = shutil.disk_usage(mp)
+        except OSError:
+            continue
+        if du.total < MIN_REAL_VOLUME_BYTES:
+            continue
+        # Deduplicate bind/subvolume mounts sharing identical (st_dev, total) unless removable media.
+        is_removable = mp.startswith(("/run/media/", "/media/", "/mnt/"))
+        dev_key = (st.st_dev, du.total)
+        if dev_key in seen_devs and not is_removable and mp not in ("/", "/var/home", "/home"):
+            continue
+        seen_devs.add(dev_key)
+
+        total_gb = round(du.total / (1024 ** 3), 2)
+        free_gb = round(du.free / (1024 ** 3), 2)
+        eff_floor = min(floor_gb, round(total_gb * 0.1, 2))
+        if free_gb < eff_floor:
+            status = "critical"
+        elif free_gb < eff_floor * 1.5:
+            status = "warn"
+        else:
+            status = "ok"
+
+        blk = by_mount.get(mp) or {}
+        entry: Dict[str, Any] = {
+            "total_gb": total_gb,
+            "free_gb": free_gb,
+            "floor_gb": eff_floor,
+            "status": status,
+            "fstype": fstype,
+            "device": dev,
+            "label": blk.get("label") or "",
+            "model": blk.get("model") or "",
+            "transport": blk.get("tran") or "",
+            "removable": bool(blk.get("rm")) or is_removable,
+        }
+        drives[mp] = entry
+
+    if not drives:
+        du = shutil.disk_usage("/")
+        total_gb = round(du.total / (1024 ** 3), 2)
+        free_gb = round(du.free / (1024 ** 3), 2)
+        drives["/"] = {
+            "total_gb": total_gb,
+            "free_gb": free_gb,
+            "floor_gb": floor_gb,
+            "status": "critical" if free_gb < floor_gb else ("warn" if free_gb < floor_gb * 1.5 else "ok"),
+        }
+
+    return {
+        "schema": 1,
+        "measured_at": _now_iso(),
+        "host": socket.gethostname(),
+        "node_id": node_id,
+        "drives": drives,
+        "usb_devices": usb_devices,
+        "vhdx": [],
+    }
+
+
+def discover_file_roots() -> List[str]:
+    env_roots = os.environ.get("AWSTORAGE_ROOTS", "").strip()
+    if env_roots:
+        return [r for r in env_roots.split() if os.path.isdir(r)]
+    candidates: List[Path] = [
+        Path.home(),
+        Path("/var/tmp"),
+        Path("/var/lib/awboot"),
+        Path("/var/home/wzns/awboot"),
+    ]
+    # Also include any currently mounted removable media (USB sticks, SD cards).
+    user = os.environ.get("USER") or Path.home().name
+    for media_base in (Path("/run/media") / user, Path("/media") / user, Path("/media")):
+        if media_base.is_dir():
+            try:
+                for child in sorted(media_base.iterdir()):
+                    if child.is_dir():
+                        candidates.append(child)
+            except OSError:
+                pass
+    out: List[str] = []
+    seen: set[str] = set()
+    for p in candidates:
+        try:
+            rp = str(p.resolve())
+        except OSError:
+            continue
+        if os.path.isdir(rp) and rp not in seen:
+            seen.add(rp)
+            out.append(rp)
+    return out
+
+
+def _find_awstorage_python() -> Optional[str]:
+    for cand in (sys.executable, shutil.which("python3.11"), shutil.which("python3")):
+        if not cand:
+            continue
+        try:
+            rc = subprocess.run(
+                [cand, "-c", "import awstorage.cli"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False,
+            ).returncode
+            if rc == 0:
+                return cand
+        except Exception:
+            continue
+    return None
+
+
+def _run_awstorage_patched(py: str, argv: List[str]) -> Tuple[int, str, str]:
+    """Run awstorage CLI ensuring User-Agent header is always set on GatewayClient."""
+    shim = (
+        "import sys; import awstorage.remote as _r; "
+        "_orig = _r.GatewayClient._headers\n"
+        "def _h(self, with_session=True):\n"
+        "    h = _orig(self, with_session=with_session)\n"
+        "    h.setdefault('User-Agent', 'awstorage/1.0')\n"
+        "    return h\n"
+        "_r.GatewayClient._headers = _h\n"
+        "from awstorage.cli import main; sys.exit(main(sys.argv[1:]))"
+    )
+    proc = subprocess.run(
+        [py, "-c", shim, *argv],
+        capture_output=True, text=True, timeout=600, check=False,
+    )
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def run_disks(node_id: str, gateway: str, bearer_file: Optional[Path], quiet: bool = False) -> int:
+    report = collect_host_disks(node_id)
+    try:
+        client, source = connect_with_best_bearer(gateway, bearer_file)
+    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        if not quiet:
+            print(f"[awnix-strata-indexer] offline ({gateway}): {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(f"[awnix-strata-indexer] auth/connect error ({gateway}): {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        res = client.call_tool("storage_ingest_host_disks", {
+            "node_id": node_id,
+            "host_disks_json": json.dumps(report),
+        })
+    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        if not quiet:
+            print(f"[awnix-strata-indexer] push offline: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(f"[awnix-strata-indexer] host-disks push failed: {exc}", file=sys.stderr)
+        return 1
+
+    state_dir = Path.home() / ".aither" / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    receipt = {
+        "updated_at": _now_iso(),
+        "node_id": node_id,
+        "gateway": gateway,
+        "auth_source": source,
+        "drives": len(report["drives"]),
+        "usb_devices": len(report["usb_devices"]),
+        "result": res,
+    }
+    tmp = state_dir / f".strata-indexer-disks.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+    os.replace(tmp, state_dir / "strata-indexer-disks.json")
+
+    if not res.get("stored"):
+        print(f"[awnix-strata-indexer] host-disks rejected: {res}", file=sys.stderr)
+        return 1
+    if not quiet:
+        print(f"[awnix-strata-indexer] disks pushed node={node_id} drives={len(report['drives'])} usb={len(report['usb_devices'])}")
+    return 0
+
+
+def run_files(node_id: str, gateway: str, bearer_file: Optional[Path], with_scan: bool = False, quiet: bool = False) -> int:
+    # Ensure session-bearer is fresh before invoking awstorage CLI.
+    try:
+        connect_with_best_bearer(gateway, bearer_file)
+    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        if not quiet:
+            print(f"[awnix-strata-indexer] offline ({gateway}): {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(f"[awnix-strata-indexer] auth error ({gateway}): {exc}", file=sys.stderr)
+        return 1
+
+    py = _find_awstorage_python()
+    if not py:
+        print("[awnix-strata-indexer] awstorage python package not installed; skipping file walk", file=sys.stderr)
+        return 0
+
+    roots = discover_file_roots()
+    if not roots:
+        return 0
+    store_dir = Path.home() / ".aither" / "storage"
+    store_dir.mkdir(parents=True, exist_ok=True)
+    files_db = str(store_dir / "files.db")
+    catalog_db = str(store_dir / "catalog.db")
+    bf = str(bearer_file or (Path.home() / ".aither" / "session-bearer"))
+    hash_mode = os.environ.get("AWSTORAGE_FILES_HASH", "none")
+    budget = os.environ.get("AWSTORAGE_FILES_BUDGET", "180")
+
+    rc, out, err = _run_awstorage_patched(py, [
+        "files", "scan", *roots,
+        "--hash", hash_mode,
+        "--budget", budget,
+        "--node", node_id,
+        "--index", files_db,
+        "--quiet",
+    ])
+    if rc != 0:
+        print(f"[awnix-strata-indexer] files scan failed (rc={rc}): {err.strip()}", file=sys.stderr)
+        return 1
+
+    rc, out, err = _run_awstorage_patched(py, [
+        "files", "push",
+        "--node", node_id,
+        "--index", files_db,
+        "--gateway", gateway,
+        "--bearer-file", bf,
+    ])
+    if rc != 0:
+        print(f"[awnix-strata-indexer] files push failed (rc={rc}): {err.strip() or out.strip()}", file=sys.stderr)
+        return 1
+    if not quiet:
+        print(f"[awnix-strata-indexer] files pushed node={node_id} roots={len(roots)} {out.strip()}")
+
+    if with_scan:
+        for r in roots:
+            rc_s, _, err_s = _run_awstorage_patched(py, [
+                "scan", r, "--depth", "2", "--budget", "60",
+                "--node", node_id, "--catalog", catalog_db, "--quiet",
+            ])
+            if rc_s == 0:
+                _run_awstorage_patched(py, [
+                    "push", "--catalog", catalog_db, "--node", node_id, "--root", r,
+                    "--gateway", gateway, "--bearer-file", bf,
+                ])
+    return 0
+
+
+def _self_test() -> int:
+    nid = resolve_node_id("test-node.aither.local")
+    assert nid == "test-node", nid
+    rep = collect_host_disks(nid)
+    assert rep["measured_at"] and rep["drives"], rep
+    for mp, d in rep["drives"].items():
+        assert isinstance(d["total_gb"], (int, float)), mp
+        assert d["status"] in ("ok", "warn", "critical"), mp
+    print("awnix-strata-indexer: self-test OK")
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="Automatic AitherMesh Strata/awstorage disk & file indexer")
+    ap.add_argument("--disks", action="store_true", help="Collect & push live host disks + USB devices")
+    ap.add_argument("--files", action="store_true", help="Run incremental file index walk + delta push")
+    ap.add_argument("--scan", action="store_true", help="Include bounded directory rollup scan + push")
+    ap.add_argument("--all", action="store_true", help="Run disks + files + scan")
+    ap.add_argument("--node", default="", help="Override node_id (default: Tailscale/Headscale hostname)")
+    ap.add_argument("--gateway", default="", help="Override MCP gateway URL")
+    ap.add_argument("--bearer-file", default="", help="Override session bearer file path")
+    ap.add_argument("--json", action="store_true", help="Print collected host-disks JSON and exit (dry run)")
+    ap.add_argument("--quiet", action="store_true", help="Suppress routine stdout")
+    ap.add_argument("--self-test", action="store_true", help="Run self-test and exit")
+    args = ap.parse_args(argv)
+
+    if args.self_test:
+        return _self_test()
+
+    node_id = resolve_node_id(args.node)
+    if args.json:
+        print(json.dumps(collect_host_disks(node_id), indent=2))
+        return 0
+
+    gateway = resolve_gateway(args.gateway)
+    bf = Path(args.bearer_file) if args.bearer_file else None
+    do_disks = args.disks or args.all or (not args.files and not args.scan)
+    do_files = args.files or args.all or args.scan
+
+    rc = 0
+    if do_disks:
+        rc = run_disks(node_id, gateway, bf, quiet=args.quiet)
+        if rc == 2:
+            return 2
+    if do_files:
+        rc_f = run_files(node_id, gateway, bf, with_scan=(args.scan or args.all), quiet=args.quiet)
+        if rc_f != 0 and rc == 0:
+            rc = rc_f
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())
