@@ -444,6 +444,14 @@
 <script>
 (() => {
   const api = window.aitherShell || {};
+  function esc(s) {
+    return String(s ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
   const WEAR_PALETTES = [
     { id: "aither", name: "Aither", bg_base: "#111214", bg_surface: "#16181c", accent_primary: "#6ea8fe", accent_secondary: "#9096a2" },
     { id: "hearth", name: "Hearth", bg_base: "#0A0604", bg_surface: "#140C08", accent_primary: "#FF8950", accent_secondary: "#F59E0B" },
@@ -1407,9 +1415,9 @@
       if (t) {
         document.getElementById("hostBadge").textContent = `● ${t.hostname || "host"}`;
         document.getElementById("hwCard").innerHTML =
-          `<b>${(t.platform || "").toUpperCase()} · ${t.hostname || "host"}</b><br>` +
-          `RAM: <b>${t.ramUsedGb}/${t.ramTotGb} GB</b> (${t.ramPct}%) · CPUs: ${t.cpus || "?"}<br>` +
-          `GPU: <span style="color:#4ADE80">${t.gpuName || "GPU"}</span> ${t.vramUsed || 0}/${t.vramTot || 0} MiB · ${t.gpuUtil || 0}% · ${t.gpuTemp || 0}°C`;
+          `<b>${esc(String(t.platform || "").toUpperCase())} · ${esc(t.hostname || "host")}</b><br>` +
+          `RAM: <b>${esc(t.ramUsedGb)}/${esc(t.ramTotGb)} GB</b> (${esc(t.ramPct)}%) · CPUs: ${esc(t.cpus || "?")}<br>` +
+          `GPU: <span style="color:#4ADE80">${esc(t.gpuName || "GPU")}</span> ${Number(t.vramUsed || 0)}/${Number(t.vramTot || 0)} MiB · ${Number(t.gpuUtil || 0)}% · ${Number(t.gpuTemp || 0)}°C`;
         const procs = (t.procs || []).slice(0, 12);
         document.getElementById("procCard").textContent = procs.length
           ? procs.map((p) => `${String(p.pid).padStart(6)}  ${String(p.mb).padStart(5)}M  ${p.name}`).join("\n")
@@ -1420,7 +1428,7 @@
       if (p && Array.isArray(p.hosts) && p.hosts.length) {
         fc.innerHTML = "<b>FLEET PULSE (LIVE)</b><br>" + p.hosts.map((h) => {
           const col = h.stale ? "#F59E0B" : "#4ADE80";
-          return `<span style="color:${col}">●</span> <b>${h.host}</b> ${h.units_active ?? "?"}/${h.units_total ?? "?"} up · fail ${h.failed ?? 0} · ${h.age_s ?? "?"}s`;
+          return `<span style="color:${col}">●</span> <b>${esc(h.host)}</b> ${esc(h.units_active ?? "?")}/${esc(h.units_total ?? "?")} up · fail ${esc(h.failed ?? 0)} · ${esc(h.age_s ?? "?")}s`;
         }).join("<br>");
       } else {
         fc.textContent = `Fleet Pulse: ${(p && p.error) || "offline"}`;
@@ -1434,14 +1442,14 @@
       } else {
         for (const item of inb.slice(0, 10)) {
           const c = document.createElement("div"); c.className = "card";
-          const safeTitle = String(item.summary || item.title || item.id).replace(/</g, "&lt;");
+          const safeTitle = esc(item.summary || item.title || item.id);
           const urg = item.urgent ? `<span class="urg-tag">URGENT</span>` : "";
           const quorum = `<span class="quorum-tag">${Number(item.have ?? 0)} of ${Number(item.need ?? 1)}</span>`;
           const opts = Array.isArray(item.options) && item.options.length ? item.options.slice(0, 2) : [
             { key: "approve", label: "Approve", recommended: true },
             { key: "deny", label: "Deny", recommended: false },
           ];
-          c.innerHTML = `<div>${urg}${safeTitle}</div><div class="muted">${quorum} ${item.id || ""} · ${item.state || item.status || "waiting"}</div>`;
+          c.innerHTML = `<div>${urg}${safeTitle}</div><div class="muted">${quorum} ${esc(item.id || "")} · ${esc(item.state || item.status || "waiting")}</div>`;
           const row = document.createElement("div");
           row.className = "row";
           const errLbl = document.createElement("div");
@@ -1488,8 +1496,8 @@
         const mtCard = document.getElementById("meshTargetCard");
         if (mtCard) {
           mtCard.innerHTML = `<div class="pill-grid">${MESH_TARGET_CHOICES.map(([id, lbl]) =>
-            `<button type="button" class="mdm-pill${mt.target === id ? " active" : ""}" data-rmt="${id}"${disAttr}>${lbl}</button>`
-          ).join("")}</div><div class="muted">Posture: ${mt.posture}${restricted ? " · Child guard active" : ""}</div>`;
+            `<button type="button" class="mdm-pill${mt.target === id ? " active" : ""}" data-rmt="${esc(id)}"${disAttr}>${esc(lbl)}</button>`
+          ).join("")}</div><div class="muted">Posture: ${esc(mt.posture)}${restricted ? " · Child guard active" : ""}</div>`;
           mtCard.querySelectorAll("[data-rmt]").forEach((b) => b.addEventListener("click", async () => {
             await api.mcExec?.(`mesh.target ${b.dataset.rmt}`);
             refresh();
@@ -1517,8 +1525,8 @@
           hCard.innerHTML = `<div class="pill-grid">
             <button type="button" class="mdm-pill${hc.calendar_read_only ? " active" : ""}" data-rhc="calendar_read_only:${!hc.calendar_read_only}"${disAttr}>Calendar RO: ${hc.calendar_read_only ? "ON" : "OFF"}</button>
             <button type="button" class="mdm-pill${hc.mail_read_only ? " active" : ""}" data-rhc="mail_read_only:${!hc.mail_read_only}"${disAttr}>Mail RO: ${hc.mail_read_only ? "ON" : "OFF"}</button>
-            ${WEAR_PALETTES.map((wp) => `<button type="button" class="mdm-pill${hc.wear_style === wp.id ? " active" : ""}" data-rpal="${wp.id}">${wp.name}</button>`).join("")}
-          </div><div class="muted">Child/Lite Guard: ${restricted ? "ACTIVE" : "OFF"} · Profile: ${snap.devicePolicy?.profile_kind || "owner"}</div>`;
+            ${WEAR_PALETTES.map((wp) => `<button type="button" class="mdm-pill${hc.wear_style === wp.id ? " active" : ""}" data-rpal="${esc(wp.id)}">${esc(wp.name)}</button>`).join("")}
+          </div><div class="muted">Child/Lite Guard: ${restricted ? "ACTIVE" : "OFF"} · Profile: ${esc(snap.devicePolicy?.profile_kind || "owner")}</div>`;
           hCard.querySelectorAll("[data-rhc]").forEach((b) => b.addEventListener("click", async () => {
             const [k, v] = b.dataset.rhc.split(":");
             await api.mcExec?.(`hearth.consent ${k}=${v}`);

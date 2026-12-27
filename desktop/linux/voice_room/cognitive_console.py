@@ -1014,6 +1014,11 @@ function esc(s) {
     .replace(/'/g, "&#39;");
 }
 
+function safeColor(c, fb = "#94A3B8") {
+  const s = String(c ?? "").trim();
+  return /^#[0-9a-fA-F]{3,8}$/.test(s) ? s : fb;
+}
+
 function toast(m) {
   const t = document.getElementById("toast");
   t.textContent = m; t.style.display = "block";
@@ -1092,7 +1097,7 @@ function renderCognitive(d) {
     const seg = document.createElement("div");
     seg.className = "flame-seg mono";
     seg.style.width = `${Math.max(3, (l.tokens / maxT) * 100)}%`;
-    seg.style.background = l.color;
+    seg.style.background = safeColor(l.color, "#6ea8fe");
     seg.textContent = `${l.id} ${l.tokens}t`;
     seg.title = `${l.label}: ${l.tokens} tokens${l.toggleable ? " (click to mute/unmute)" : ""}`;
     if (l.toggleable) seg.onclick = () => curate("toggle_layer", {layer: l.id});
@@ -1110,7 +1115,8 @@ function renderCognitive(d) {
   (p2.layers || []).forEach(l => {
     const ch = document.createElement("div");
     ch.className = "layer-chip mono" + (l.enabled ? "" : " off");
-    ch.innerHTML = `<span class="dot" style="background:${l.color}"></span><span>${l.label}: <b>${l.tokens}t</b></span>${l.toggleable ? `<span style="opacity:.6">(${l.enabled ? "on" : "muted"})</span>` : ""}`;
+    const lCol = safeColor(l.color, "#6ea8fe");
+    ch.innerHTML = `<span class="dot" style="background:${lCol}"></span><span>${esc(l.label)}: <b>${esc(l.tokens)}t</b></span>${l.toggleable ? `<span style="opacity:.6">(${l.enabled ? "on" : "muted"})</span>` : ""}`;
     if (l.toggleable) ch.onclick = () => curate("toggle_layer", {layer: l.id});
     lg.appendChild(ch);
   });
@@ -1124,16 +1130,19 @@ function renderCognitive(d) {
     const row = document.createElement("div");
     row.className = "mblock" + (m.pinned ? " pinned" : "");
     const pct = Math.min(100, Math.max(4, Math.round((m.tokens / maxM) * 100)));
+    const mCol = safeColor(m.color, "#94A3B8");
+    const fillCol = m.pinned ? "#34D399" : mCol;
+    const mTok = Number(m.tokens) || 0;
     row.innerHTML = `
-      <div class="mono" style="font-size:11px;font-weight:700;color:${m.color};overflow:hidden;text-overflow:ellipsis;white-space:nowrap">#${m.id} ${m.name}</div>
+      <div class="mono" style="font-size:11px;font-weight:700;color:${mCol};overflow:hidden;text-overflow:ellipsis;white-space:nowrap">#${esc(m.id)} ${esc(m.name)}</div>
       <div class="mbar-wrap">
         <div class="mprev"></div>
-        <div class="mbar-bg"><div class="mbar-fill" style="width:${pct}%;background:${m.pinned ? '#34D399' : m.color}"></div></div>
+        <div class="mbar-bg"><div class="mbar-fill" style="width:${pct}%;background:${fillCol}"></div></div>
       </div>
-      <div class="mono" style="font-size:11px;color:var(--muted);text-align:right">${m.tokens}t</div>
+      <div class="mono" style="font-size:11px;color:var(--muted);text-align:right">${mTok}t</div>
       <div style="display:flex;gap:5px;justify-content:flex-end">
-        <button class="btn" style="padding:3px 7px;font-size:10.5px" data-pin="${m.id}">${m.pinned ? "📌 Pinned" : "Pin"}</button>
-        <button class="btn red" style="padding:3px 7px;font-size:10.5px" data-ev="${m.id}">✕</button>
+        <button class="btn" style="padding:3px 7px;font-size:10.5px" data-pin="${esc(m.id)}">${m.pinned ? "📌 Pinned" : "Pin"}</button>
+        <button class="btn red" style="padding:3px 7px;font-size:10.5px" data-ev="${esc(m.id)}">✕</button>
       </div>
     `;
     row.querySelector(".mprev").textContent = m.preview;
@@ -1149,7 +1158,7 @@ function renderCognitive(d) {
     const r = document.createElement("div");
     r.className = "ev-row";
     const dt = new Date((ev.ts || 0) * 1000).toTimeString().slice(0, 8);
-    r.innerHTML = `<span class="ev-ts">${dt}</span><span class="ev-tag">${ev.neuron}</span><span style="color:#DCE5F5"></span>`;
+    r.innerHTML = `<span class="ev-ts">${esc(dt)}</span><span class="ev-tag">${esc(ev.neuron)}</span><span style="color:#DCE5F5"></span>`;
     r.lastElementChild.textContent = ev.detail;
     cf.appendChild(r);
   });

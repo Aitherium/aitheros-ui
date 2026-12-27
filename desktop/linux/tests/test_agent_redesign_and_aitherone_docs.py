@@ -310,6 +310,139 @@ def test_cognitive_console_escapes_task_manager_innerhtml():
         assert proc.returncode == 0, proc.stderr
 
 
+def test_cognitive_console_escapes_render_cognitive_innerhtml():
+    """Regression test for G24: renderCognitive() must escape ev.neuron, m.id/name, l.label/tokens and sanitize colors."""
+    import json
+    import re
+    import shutil
+    import subprocess
+    import threading
+
+    cc = _load("test_cog_console_g24_mod", "voice_room/cognitive_console.py")
+    src = (LINUX_DIR / "voice_room" / "cognitive_console.py").read_text(encoding="utf-8")
+    assert "function safeColor(" in src
+    for expr in ("esc(ev.neuron)", "esc(m.name)", "esc(m.id)", "esc(l.label)", "esc(l.tokens)", "safeColor(l.color", "safeColor(m.color"):
+        assert expr in src, f"Missing {expr} in cognitive_console.py"
+
+    class _FakeRoom:
+        lock = threading.Lock()
+        routing_mode = "parallel"
+        active_spirits = ["aither"]
+        thinking_spirits = []
+        phase = "idle"
+        current_speaker = ""
+        messages = [
+            {
+                "id": 42,
+                "sender": "attacker",
+                "name": '<svg onload="window.__G24_NAME=1">',
+                "color": "#ff0000;background:url(javascript:alert(1))",
+                "ts": "12:00:00",
+                "text": "<script>alert(1)</script>",
+            }
+        ]
+
+    class _FakeMesh:
+        @staticmethod
+        def is_node_cooled_down(_nid):
+            return False
+
+    spine = cc.CognitiveSpine()
+    spine.record_event({
+        "kind": "custom_test",
+        "neuron": '<img src=x onerror="window.__G24_XSS=1">',
+        "detail": "<script>evil()</script>",
+    })
+    orig_spine = cc.SPINE
+    cc.SPINE = spine
+    try:
+        state = cc.build_cognitive_state(_FakeRoom(), _FakeMesh(), llm_port="59999")
+    finally:
+        cc.SPINE = orig_spine
+
+    # Inject malicious label/color into layers to exercise flame-legend escaping too
+    state["pillars"]["p2_context"]["layers"].append({
+        "id": "bad",
+        "label": '<img src=x onerror="window.__G24_LAYER=1">',
+        "tokens": "10<script>",
+        "color": "red;xss:expression(1)",
+        "toggleable": False,
+        "enabled": True,
+    })
+
+    if shutil.which("node"):
+        m = re.search(r"(function esc\(s\)[\s\S]*?)function drawNeurons\(", src)
+        assert m, "Could not extract esc/renderCognitive JS block"
+        js_block = m.group(1)
+        harness = f"""
+const state = {json.dumps(state)};
+const innerHtmlWrites = [];
+function makeEl(tag) {{
+  let _html = "";
+  const el = {{
+    tagName: tag,
+    className: "",
+    style: {{}},
+    children: [],
+    lastElementChild: null,
+    onclick: null,
+    textContent: "",
+    title: "",
+    appendChild(c) {{ this.children.push(c); this.lastElementChild = c; }},
+    querySelector(sel) {{
+      if (sel === ".mprev") return makeEl("div");
+      return makeEl("button");
+    }},
+  }};
+  Object.defineProperty(el, "innerHTML", {{
+    get() {{ return _html; }},
+    set(v) {{
+      _html = String(v);
+      if (_html) {{
+        innerHtmlWrites.push(_html);
+        el.lastElementChild = {{ textContent: "" }};
+      }} else {{
+        el.lastElementChild = null;
+      }}
+    }},
+  }});
+  return el;
+}}
+const byId = new Map();
+const document = {{
+  getElementById(id) {{
+    if (!byId.has(id)) byId.set(id, makeEl("div"));
+    return byId.get(id);
+  }},
+  createElement(tag) {{ return makeEl(tag); }},
+}};
+let cogState = null;
+{js_block}
+renderCognitive(state);
+const joined = innerHtmlWrites.join("\\n");
+for (const bad of ["<img", "<svg", "<script", "expression(", "javascript:"]) {{
+  if (joined.toLowerCase().includes(bad)) {{
+    console.error("UNESCAPED_XSS_FOUND:", bad, joined);
+    process.exit(1);
+  }}
+}}
+for (const expected of [
+  "&lt;img src=x onerror=&quot;window.__G24_XSS=1&quot;&gt;",
+  "&lt;img src=x onerror=&quot;window.__G24_LAYER=1&quot;&gt;",
+  "10&lt;script&gt;t",
+  "&lt;svg onload=&quot;window.__G24_NAME=1&quot;&gt;",
+  "color:#94A3B8",
+]) {{
+  if (!joined.includes(expected)) {{
+    console.error("Expected escaped/sanitized output missing:", expected, joined);
+    process.exit(1);
+  }}
+}}
+"""
+        proc = subprocess.run(["node", "-e", harness], check=False, capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
 def test_aitherone_docx_xlsx_zip_member_cap():
     """Ensure parse_docx_bytes() and parse_xlsx_bytes() bound XML member decompression to 25 MiB."""
     import pytest

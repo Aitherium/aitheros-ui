@@ -82,6 +82,14 @@
 </div>
 <script>
 const api = window.aitherShell || {};
+function esc(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
 const fmtBytes = (b) => {
   if (!b) return "0 B";
   const u = ["B","KB","MB","GB"]; let i = 0; let v = b;
@@ -117,14 +125,15 @@ function renderTopo(selfNode, peers) {
     const dash = p.link_mode === "direct" ? "" : 'stroke-dasharray="4 4"';
     html += `<line x1="${cx}" y1="${cy}" x2="${x}" y2="${y}" stroke="${col}" stroke-width="1.5" ${dash} opacity="0.8"/>`;
     html += `<circle cx="${x}" cy="${y}" r="16" fill="#0C0E13" stroke="${col}" stroke-width="1.8"/>`;
-    html += `<text x="${x}" y="${y+3}" text-anchor="middle" fill="#F1F5F9" font-size="8.5" font-family="JetBrains Mono,Consolas,monospace">${String(p.hostname||"").slice(0,10)}</text>`;
-    html += `<text x="${x}" y="${y+27}" text-anchor="middle" fill="#94A3B8" font-size="8" font-family="JetBrains Mono,Consolas,monospace">${p.ip4 || ""}</text>`;
+    html += `<text x="${x}" y="${y+3}" text-anchor="middle" fill="#F1F5F9" font-size="8.5" font-family="JetBrains Mono,Consolas,monospace">${esc(String(p.hostname||"").slice(0,10))}</text>`;
+    html += `<text x="${x}" y="${y+27}" text-anchor="middle" fill="#94A3B8" font-size="8" font-family="JetBrains Mono,Consolas,monospace">${esc(p.ip4 || "")}</text>`;
   });
   const sname = (selfNode && selfNode.hostname) || "desktop-wsl";
   const sip = (selfNode && selfNode.ip4) || "offline";
-  html += `<circle cx="${cx}" cy="${cy}" r="26" fill="#11151E" stroke="${accent}" stroke-width="2.2"/>`;
-  html += `<text x="${cx}" y="${cy-2}" text-anchor="middle" fill="${accent}" font-size="9.5" font-weight="700" font-family="JetBrains Mono,Consolas,monospace">${sname.slice(0,11)}</text>`;
-  html += `<text x="${cx}" y="${cy+10}" text-anchor="middle" fill="#CBD5E1" font-size="8" font-family="JetBrains Mono,Consolas,monospace">${sip}</text>`;
+  const safeAccent = esc(accent);
+  html += `<circle cx="${cx}" cy="${cy}" r="26" fill="#11151E" stroke="${safeAccent}" stroke-width="2.2"/>`;
+  html += `<text x="${cx}" y="${cy-2}" text-anchor="middle" fill="${safeAccent}" font-size="9.5" font-weight="700" font-family="JetBrains Mono,Consolas,monospace">${esc(sname.slice(0,11))}</text>`;
+  html += `<text x="${cx}" y="${cy+10}" text-anchor="middle" fill="#CBD5E1" font-size="8" font-family="JetBrains Mono,Consolas,monospace">${esc(sip)}</text>`;
   svg.innerHTML = html;
 }
 async function refresh() {
@@ -150,22 +159,27 @@ async function refresh() {
     const online = peers.filter(p => p.online).length;
     document.getElementById("peerCount").textContent = `${online}/${peers.length} online`;
     renderTopo(m.self, peers);
-    document.getElementById("peerRows").innerHTML = peers.length ? peers.map(p => {
+    const peerRowsEl = document.getElementById("peerRows");
+    peerRowsEl.innerHTML = peers.length ? peers.map(p => {
       const cls = !p.online ? "bad" : (p.link_mode === "direct" ? "good" : "warn");
       const tags = (p.tags || []).join(", ") || "—";
+      const safeIp = /^[0-9a-fA-F.:]+$/.test(String(p.ip4 || "")) ? String(p.ip4) : "";
       return `<tr>
-        <td><b>${p.hostname}</b><div class="mono" style="font-size:10px;color:var(--muted)">${p.os || ""}</div></td>
-        <td class="mono">${p.ip4 || "—"}</td>
-        <td><span class="pill ${cls}">${p.link_mode}${p.relay ? " · " + p.relay : ""}</span></td>
-        <td class="mono" style="font-size:10.5px;color:var(--dim)">${tags}</td>
-        <td class="mono" style="font-size:10.5px;color:var(--dim)">${fmtBytes(p.rx_bytes)} / ${fmtBytes(p.tx_bytes)}</td>
-        <td>${p.ip4 ? `<button onclick="pingPeer('${p.ip4}', this)">Ping</button>` : "—"}</td>
+        <td><b>${esc(p.hostname)}</b><div class="mono" style="font-size:10px;color:var(--muted)">${esc(p.os || "")}</div></td>
+        <td class="mono">${esc(p.ip4 || "—")}</td>
+        <td><span class="pill ${cls}">${esc(p.link_mode)}${p.relay ? " · " + esc(p.relay) : ""}</span></td>
+        <td class="mono" style="font-size:10.5px;color:var(--dim)">${esc(tags)}</td>
+        <td class="mono" style="font-size:10.5px;color:var(--dim)">${esc(fmtBytes(p.rx_bytes))} / ${esc(fmtBytes(p.tx_bytes))}</td>
+        <td>${safeIp ? `<button type="button" data-ping-ip="${esc(safeIp)}">Ping</button>` : "—"}</td>
       </tr>`;
     }).join("") : `<tr><td colspan="6" style="color:var(--muted)">No mesh peers found.</td></tr>`;
+    peerRowsEl.querySelectorAll("[data-ping-ip]").forEach((btn) => {
+      btn.addEventListener("click", () => window.pingPeer(btn.dataset.pingIp, btn));
+    });
     document.getElementById("ifaceBox").innerHTML = (d.interfaces || []).map(i => `
       <div class="if-box">
-        <div style="display:flex;justify-content:space-between"><b class="mono">${i.name}</b><span class="pill ${i.state==='UP'?'good':''}">${i.state}</span></div>
-        <div class="mono" style="font-size:10.5px;color:var(--dim)">${(i.addrs || []).join(", ") || "no IP"}</div>
+        <div style="display:flex;justify-content:space-between"><b class="mono">${esc(i.name)}</b><span class="pill ${i.state==='UP'?'good':''}">${esc(i.state)}</span></div>
+        <div class="mono" style="font-size:10.5px;color:var(--dim)">${esc((i.addrs || []).join(", ") || "no IP")}</div>
       </div>`).join("") || `<div class="if-box"><span style="color:var(--muted)">No adapters reported</span></div>`;
   } catch (e) {
     showToast("Mesh status error: " + String(e));
