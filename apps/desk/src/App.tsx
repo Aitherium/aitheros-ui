@@ -598,14 +598,14 @@ function AvatarSceneApp() {
             pointerEvents: 'none',
             padding: '6px 12px',
             borderRadius: 999,
-            background: 'rgba(6, 14, 24, 0.92)',
-            border: '1px solid rgba(0, 229, 255, 0.72)',
-            color: '#e0faff',
+            background: 'rgba(22, 24, 28, 0.94)',
+            border: '1px solid rgba(110, 168, 254, 0.45)',
+            color: '#e6e8ec',
             fontSize: 11,
             fontWeight: 700,
             letterSpacing: '0.02em',
             whiteSpace: 'nowrap',
-            boxShadow: '0 6px 20px rgba(0, 229, 255, 0.28)',
+            boxShadow: '0 6px 20px rgba(110, 168, 254, 0.16)',
           }}
         >
           ↙ Release to attach to Left Drawer
