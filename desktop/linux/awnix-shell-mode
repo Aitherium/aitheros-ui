@@ -842,7 +842,12 @@ def load_workspace_record(cfg_path: Optional[Path] = None, home: Optional[Path] 
 
     if explicit_standalone or (not authed and not has_explicit_ws):
         ui_sh = str(d_cfg.get("ui_shell") or "").strip().lower()
-        acc_def = "#F4A261" if ui_sh in ("hearth", "family", "seed", "aither-hearth") else ("#10B981" if ui_sh in ("uprizeos", "uprize", "activity") else DEFAULT_STANDALONE_WORKSPACE["accent"])
+        acc_def = (
+            "#F4A261" if ui_sh in ("hearth", "family", "seed", "aither-hearth")
+            else ("#10B981" if ui_sh in ("uprizeos", "uprize", "activity")
+                  else ("#E8B04A" if ui_sh in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc")
+                        else DEFAULT_STANDALONE_WORKSPACE["accent"]))
+        )
         accent = ""
         for cand_acc in (ws_doc.get("accent"), cfg_ws_doc.get("accent"), d_cfg.get("accent")):
             if isinstance(cand_acc, str) and re.match(r"^#[0-9a-fA-F]{6}$", cand_acc.strip()):
@@ -851,7 +856,12 @@ def load_workspace_record(cfg_path: Optional[Path] = None, home: Optional[Path] 
         if not accent:
             accent = acc_def
         raw_th = ws_doc.get("theme") or cfg_ws_doc.get("theme") or d_cfg.get("theme")
-        theme_def = "hearth" if ui_sh in ("hearth", "family", "seed", "aither-hearth") else ("uprizeos" if ui_sh in ("uprizeos", "uprize", "activity") else DEFAULT_STANDALONE_WORKSPACE["theme"])
+        theme_def = (
+            "hearth" if ui_sh in ("hearth", "family", "seed", "aither-hearth")
+            else ("uprizeos" if ui_sh in ("uprizeos", "uprize", "activity")
+                  else ("fairies" if ui_sh in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc")
+                        else DEFAULT_STANDALONE_WORKSPACE["theme"]))
+        )
         theme_name = str(raw_th.get("preset") or theme_def) if isinstance(raw_th, dict) else str(raw_th or theme_def)
         return {
             "schema_version": 1,
