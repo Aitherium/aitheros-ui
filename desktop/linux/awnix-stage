@@ -631,7 +631,7 @@ def _keep_portals_on_top_cmds(
 def is_shell_ignored_class(cls: str) -> bool:
     cl = str(cls or "").strip().lower()
     if not cl:
-        return True
+        return False
     return (
         cls in IGNORED_CLASSES
         or cl in IGNORED_CLASSES
@@ -647,15 +647,20 @@ def is_transient_popup(c: Dict[str, Any]) -> bool:
     """True for right-click context menus, tooltips, dropdowns, and unnamed XWayland popups.
 
     Never treat native Wayland user windows with a known class (e.g. foot, chromium-browser,
-    antigravity) as transient popups just because their title is momentarily empty while updating.
+    antigravity) OR a non-empty app title (e.g. Chuzz / winit apps without Wayland app_id)
+    as transient popups.
     """
     cls = str(c.get("class") or "").strip()
-    if not cls:
-        return True
     title = str(c.get("title") or "").strip()
     init_title = str(c.get("initialTitle") or "").strip()
     sz = c.get("size") or [0, 0]
     w, h = int(sz[0] or 0), int(sz[1] or 0)
+    if not cls:
+        if not title and not init_title:
+            return True
+        if c.get("floating") and 0 < w < 260 and 0 < h < 220:
+            return True
+        return False
     if c.get("xwayland") and ((not title and not init_title) or (c.get("floating") and 0 < w < 260 and 0 < h < 220)):
         return True
     return False
@@ -3068,7 +3073,7 @@ def _run_daemon() -> int:
                                                 except Exception:
                                                     return
                                         threading.Thread(target=_reclamp_dialog, daemon=True).start()
-                                    elif load_layout_mode() == "cascade" and ocls.strip() and not is_shell_ignored_class(ocls):
+                                    elif load_layout_mode() == "cascade" and (ocls.strip() or otitle.strip()) and not is_shell_ignored_class(ocls):
                                         if load_stage_config().get("auto_park_on_open", True):
                                             def _stage_new(a: str = oaddr) -> None:
                                                 cur = None
