@@ -1803,3 +1803,47 @@ test("browser-window computePanelModeBounds places Edge on right workArea and Fl
   assert.ok(flt.y >= 24);
   assert.notEqual(flt.x, edge.x);
 });
+
+test("first-party *.aitherium.com and openaw.org get CORS + PNA on /health and /business/status but stay blocked on /api/copilot-session", async (context) => {
+  const bridge = createBridgeServer({
+    port: 0,
+    token: "secret-bridge-token",
+    copilotSessionProvider: () => ({ authenticated: true, token: "copilot-secret" }),
+  });
+  const address = await bridge.listen();
+  context.after(() => bridge.close());
+
+  for (const allowed of ["https://aitherium.com", "https://app.aitherium.com", "https://openaw.org", "https://www.openaw.org"]) {
+    const pre = await requestServer(address, {
+      path: "/health",
+      method: "OPTIONS",
+      headers: { origin: allowed },
+    });
+    assert.equal(pre.status, 204);
+    assert.equal(pre.headers["access-control-allow-origin"], allowed);
+    assert.equal(pre.headers["access-control-allow-private-network"], "true");
+
+    const biz = await requestServer(address, {
+      path: "/business/status",
+      method: "GET",
+      headers: { origin: allowed },
+    });
+    assert.equal(biz.status, 200);
+    assert.equal(biz.headers["access-control-allow-origin"], allowed);
+    assert.equal(biz.headers["access-control-allow-private-network"], "true");
+
+    const sess = await requestServer(address, {
+      path: "/api/copilot-session",
+      method: "GET",
+      headers: { origin: allowed, authorization: "Bearer secret-bridge-token" },
+    });
+    assert.equal(sess.status, 403, `${allowed} must NOT access /api/copilot-session`);
+  }
+
+  const foreignBiz = await requestServer(address, {
+    path: "/business/status",
+    method: "GET",
+    headers: { origin: "https://evil.example" },
+  });
+  assert.equal(foreignBiz.status, 403);
+});

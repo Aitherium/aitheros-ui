@@ -36,9 +36,51 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, Optional, Tuple
 
+DEFAULT_STRATA_ISSUER = "https://strata.aitherium.com"
+
+
+def _resolve_strata_issuer() -> str:
+    """Resolve central Strata token-introspection URL without hardcoded owner IPs."""
+    env_url = os.environ.get("AITHER_STRATA_ISSUER_URL", "").strip().rstrip("/")
+    if env_url:
+        return env_url
+    try:
+        script_dir = str(Path(__file__).resolve().parent)
+        if script_dir not in sys.path:
+            sys.path.insert(0, script_dir)
+        from awnix_mesh_config import get_mesh_env_or_peer, get_gpu_host
+        urls = get_mesh_env_or_peer(["AITHER_STRATA_ISSUER_URL", "AITHER_STRATA_URL"], service="strata")
+        if urls:
+            return urls[0].rstrip("/")
+        mesh_host = get_gpu_host()
+        if mesh_host:
+            return f"https://{mesh_host}:8136"
+    except Exception:
+        pass
+    mesh_cfg = Path.home() / ".aither" / "mesh.json"
+    if mesh_cfg.is_file():
+        try:
+            doc = json.loads(mesh_cfg.read_text(encoding="utf-8"))
+            if isinstance(doc, dict):
+                ep = (doc.get("endpoints") or {}).get("strata")
+                if isinstance(ep, str) and ep.strip():
+                    return ep.strip().rstrip("/")
+                for peer in doc.get("peers") or []:
+                    if isinstance(peer, dict) and peer.get("service") == "strata" and peer.get("url"):
+                        return str(peer["url"]).strip().rstrip("/")
+        except Exception:
+            pass
+    try:
+        with socket.create_connection(("127.0.0.1", 8136), timeout=0.4):
+            return "https://127.0.0.1:8136"
+    except OSError:
+        pass
+    return DEFAULT_STRATA_ISSUER
+
+
 PORT = int(os.environ.get("AWNIX_STRATA_PEER_PORT", "8138"))
 SHARD_ROOT = Path(os.environ.get("AWNIX_STRATA_SHARD_DIR") or (Path.home() / ".aither" / "strata-shards"))
-STRATA_ISSUER = os.environ.get("AITHER_STRATA_ISSUER_URL", "https://100.64.0.2:8136").rstrip("/")
+STRATA_ISSUER = _resolve_strata_issuer()
 RESERVE_BYTES = int(os.environ.get("AWNIX_STRATA_RESERVE_GB", "25")) * 1024**3
 CONTRIBUTE_FRACTION = float(os.environ.get("AWNIX_STRATA_CONTRIBUTE_FRACTION", "0.50"))
 MAX_CONTRIBUTE_BYTES = int(os.environ.get("AWNIX_STRATA_MAX_CONTRIBUTE_GB", "1000")) * 1024**3
@@ -320,7 +362,7 @@ def _detect_tenant() -> str:
     """Resolve tenant scope from env, /etc/awnix/brand.json, or /etc/awnix/tenant.conf.
 
     Platform nodes (aitherium/platform/unset) return "" to join the platform RAID pool.
-    Customer/tenant nodes (e.g. TENANT=garg -> tnt_garg) join their isolated tenant RAID pool.
+    Customer/tenant nodes (e.g. TENANT=acme -> tnt_acme) join their isolated tenant RAID pool.
     """
     env_t = os.environ.get("AWNIX_STRATA_TENANT", "").strip()
     if env_t:

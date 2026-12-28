@@ -2122,8 +2122,8 @@ function buildMenu(surface, run, { ctx = {}, submenus = {} } = {}) {
  * gets data and sends the id back.
  */
 // Consumer / platform-only Aitherium tasks that must NEVER leak onto a customer
-// tenant's Windows taskbar jump list (e.g., tnt_garg / Jason seeing Darkmatter Link,
-// Family, Sprite, Academy, Avatar, Image Studio on a GARG work machine).
+// tenant's Windows taskbar jump list (e.g., Darkmatter Link, Family, Sprite,
+// Academy, Avatar, Image Studio on a customer work machine).
 const CUSTOMER_HIDDEN_JUMPLIST = Object.freeze(new Set([
   "darkmatter.open",
   "osapp.family",

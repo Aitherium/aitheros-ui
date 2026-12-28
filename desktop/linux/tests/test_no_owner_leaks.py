@@ -116,7 +116,11 @@ def test_awnix_mesh_config_defaults_standalone_and_loads_user_mesh_json(tmp_path
 
 
 def test_linux_daemons_default_standalone_without_owner_peers(tmp_path: Path, monkeypatch):
+    import socket as _socket
+
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("AITHER_NODE_ID", raising=False)
+    monkeypatch.setattr(_socket, "gethostname", lambda: "test-workstation")
     for k in (
         "AWNIX_5090_HOST",
         "AWNIX_SPARK_HOST",
