@@ -2,9 +2,9 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-//! Full-parity native Rust backend daemon for AitherOS Desktop (`awdesk-shell` v0.3.0).
-//! Matches Electron `encasing-shell.cjs` / `shell-telemetry.cjs` / `harness-bridge.cjs` schemas
-//! and reads/writes the exact `~/.aither/{encasing-shell-state,darkglass-theme,active-workspace,auth}.json` files.
+//! Full-parity native Rust backend daemon for AitherOS Desktop (`awdesk-shell` v0.4.0).
+//! Matches Electron `encasing-shell.cjs` / `shell-telemetry.cjs` / `harness-bridge.cjs` / `fleet-power.cjs`
+//! and serves all 18 Encasing Shell HTML surfaces + native AitherBrowser chrome.
 
 use crate::win32_ops;
 use serde::{Deserialize, Serialize};
@@ -157,8 +157,11 @@ pub struct TelemetryCache {
     vdesk: Option<CachedValue>,
     harness_health: Option<CachedValue>,
     harness_sessions: Option<CachedValue>,
+    installed_apps: Option<CachedValue>,
+    mesh: Option<CachedValue>,
 }
 
+#[allow(dead_code)]
 pub struct AwdeskDaemonHandle {
     pub port: u16,
     pub owns_47931: bool,
@@ -284,6 +287,9 @@ pub fn load_persisted_state() -> ShellState {
             if let Some(b) = v.get("hotbarOpen").and_then(|x| x.as_bool()) {
                 st.hotbar_open = b;
             }
+            if let Some(b) = v.get("winStripOpen").and_then(|x| x.as_bool()) {
+                st.win_strip_open = b;
+            }
             if let Some(b) = v.get("active").and_then(|x| x.as_bool()) {
                 st.active = b;
             }
@@ -308,6 +314,7 @@ pub fn save_persisted_state(st: &ShellState) {
         obj.insert("autoHideRight".into(), json!(st.auto_hide_right));
         obj.insert("rightOpen".into(), json!(st.right_open));
         obj.insert("hotbarOpen".into(), json!(st.hotbar_open));
+        obj.insert("winStripOpen".into(), json!(st.win_strip_open));
     }
     if let Ok(pretty) = serde_json::to_string_pretty(&doc) {
         let _ = fs::write(&p, pretty);
@@ -591,6 +598,44 @@ pub fn fetch_vdesk_cached(cache: &Arc<Mutex<TelemetryCache>>, force: bool) -> Va
     val
 }
 
+pub fn fetch_installed_apps_cached(cache: &Arc<Mutex<TelemetryCache>>) -> Value {
+    if let Ok(c) = cache.lock() {
+        if let Some(ref entry) = c.installed_apps {
+            if entry.ts.elapsed() < Duration::from_secs(120) {
+                return entry.value.clone();
+            }
+        }
+    }
+    let val = win32_ops::scan_installed_apps();
+    if let Ok(mut c) = cache.lock() {
+        c.installed_apps = Some(CachedValue {
+            ts: Instant::now(),
+            value: val.clone(),
+        });
+    }
+    val
+}
+
+pub fn fetch_mesh_cached(cache: &Arc<Mutex<TelemetryCache>>, force: bool) -> Value {
+    if !force {
+        if let Ok(c) = cache.lock() {
+            if let Some(ref entry) = c.mesh {
+                if entry.ts.elapsed() < Duration::from_secs(8) {
+                    return entry.value.clone();
+                }
+            }
+        }
+    }
+    let val = win32_ops::read_mesh_status();
+    if let Ok(mut c) = cache.lock() {
+        c.mesh = Some(CachedValue {
+            ts: Instant::now(),
+            value: val.clone(),
+        });
+    }
+    val
+}
+
 pub fn fetch_harness_health_cached(cache: &Arc<Mutex<TelemetryCache>>) -> Value {
     if let Ok(c) = cache.lock() {
         if let Some(ref entry) = c.harness_health {
@@ -611,10 +656,7 @@ pub fn fetch_harness_health_cached(cache: &Arc<Mutex<TelemetryCache>>) -> Value 
     for (lane, base) in targets {
         if let Some(v) = http_get_json(&format!("{base}/health"), &tok, 1200) {
             let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(true);
-            let dir_rows = v
-                .pointer("/directory/rows")
-                .and_then(|x| x.as_u64())
-                .unwrap_or(0);
+            let dir_rows = v.pointer("/directory/rows").and_then(|x| x.as_u64()).unwrap_or(0);
             let live_sess = v.get("sessions").and_then(|x| x.as_u64()).unwrap_or(0);
             let count = dir_rows.max(live_sess);
             if ok {
@@ -714,34 +756,6 @@ pub fn fetch_harness_sessions_cached(cache: &Arc<Mutex<TelemetryCache>>) -> Valu
                 }
             }
         }
-    }
-
-    // If unauthenticated /sessions returned empty while /health reports directory rows, expose health count cleanly
-    if merged.is_empty() {
-        let health = fetch_harness_health_cached(cache);
-        let fallback_rows = health
-            .get("daemons")
-            .and_then(|d| d.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .map(|x| x.get("directoryRows").and_then(|v| v.as_u64()).unwrap_or(0))
-                    .max()
-                    .unwrap_or(0)
-            })
-            .unwrap_or(0);
-        let val = json!({
-            "ok": any_ok || fallback_rows > 0,
-            "sessions": merged,
-            "count": fallback_rows,
-            "note": if fallback_rows > 0 { "Directory count from daemon health" } else { "" }
-        });
-        if let Ok(mut c) = cache.lock() {
-            c.harness_sessions = Some(CachedValue {
-                ts: Instant::now(),
-                value: val.clone(),
-            });
-        }
-        return val;
     }
 
     let val = json!({
@@ -877,6 +891,90 @@ fn ask_local_agent(prompt: &str) -> Value {
     })
 }
 
+const AITHER_BROWSER_CHROME_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>AitherBrowser</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    height: 100%; width: 100%; overflow: hidden;
+    background: #07080b; color: #e8edf5;
+    font-family: Inter, "Segoe UI", system-ui, sans-serif;
+    user-select: none;
+  }
+  .bar {
+    height: 44px; display: flex; align-items: center; gap: 6px;
+    padding: 0 10px; background: #0c0e13; border-bottom: 1px solid #1c2538;
+  }
+  .brand {
+    font-size: 12px; font-weight: 700; letter-spacing: 0.04em;
+    color: #00e5ff; padding: 4px 8px; border: 1px solid rgba(0,229,255,0.28);
+    border-radius: 6px; background: rgba(0,229,255,0.08);
+  }
+  button {
+    background: #141925; color: #d8e2f0; border: 1px solid #1c2538;
+    border-radius: 6px; padding: 5px 9px; font-size: 12px; cursor: pointer;
+  }
+  button:hover { border-color: #00e5ff; color: #ffffff; }
+  #urlIn {
+    flex: 1; height: 28px; padding: 0 10px; border-radius: 6px;
+    background: #07080b; color: #f1f5f9; border: 1px solid #26324a;
+    font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; outline: none;
+  }
+  #urlIn:focus { border-color: #00e5ff; }
+  .pill { font-size: 11px; padding: 4px 8px; color: #94a3b8; }
+</style>
+</head>
+<body>
+<div class="bar">
+  <span class="brand">◈ AitherBrowser</span>
+  <button id="backBtn" title="Back">←</button>
+  <button id="fwdBtn" title="Forward">→</button>
+  <button id="relBtn" title="Reload">↻</button>
+  <input id="urlIn" type="text" value="https://app.aitherium.com/one" spellcheck="false" />
+  <button id="goBtn">Go</button>
+  <button class="pill" data-u="https://app.aitherium.com/one">AitherOne</button>
+  <button class="pill" data-u="https://aitherium.com/?app=darkmatters">darkmatter</button>
+  <button class="pill" data-u="https://www.openaw.org">openAW</button>
+  <button class="pill" data-u="http://127.0.0.1:9446">Mission Ctrl</button>
+</div>
+<script>
+(() => {
+  const inp = document.getElementById("urlIn");
+  function send(act, url) {
+    if (window.ipc && window.ipc.postMessage) {
+      window.ipc.postMessage(JSON.stringify({ type: "browser:ctl", action: act, url: url || "" }));
+    }
+  }
+  function nav(raw) {
+    let u = String(raw || "").trim();
+    if (!u) return;
+    if (u.startsWith("aither://")) {
+      const p = u.slice(9).toLowerCase();
+      if (p.startsWith("one")) u = "https://app.aitherium.com/one";
+      else if (p.startsWith("mission")) u = "http://127.0.0.1:9446";
+      else if (p.startsWith("studio")) u = "https://app.aitherium.com/studio?mode=media";
+      else u = "https://app.aitherium.com";
+    } else if (!/^https?:\/\//i.test(u)) {
+      u = u.includes(".") && !u.includes(" ") ? "https://" + u : "https://duckduckgo.com/?q=" + encodeURIComponent(u);
+    }
+    inp.value = u;
+    send("navigate", u);
+  }
+  document.getElementById("goBtn").addEventListener("click", () => nav(inp.value));
+  inp.addEventListener("keydown", (e) => { if (e.key === "Enter") nav(inp.value); });
+  document.getElementById("backBtn").addEventListener("click", () => send("back"));
+  document.getElementById("fwdBtn").addEventListener("click", () => send("forward"));
+  document.getElementById("relBtn").addEventListener("click", () => send("reload"));
+  document.querySelectorAll("[data-u]").forEach((b) => b.addEventListener("click", () => nav(b.dataset.u)));
+  window.__setBrowserUrl = (u) => { if (u) inp.value = u; };
+})();
+</script>
+</body>
+</html>"#;
+
 fn content_type_for(path: &Path) -> &'static str {
     match path
         .extension()
@@ -913,11 +1011,11 @@ fn serve_file(path: &Path) -> Response<std::io::Cursor<Vec<u8>>> {
                     let relaxed = s
                         .replace(
                             "default-src 'none'",
-                            "default-src 'self' http://127.0.0.1:* http://localhost:* https: data: blob:; connect-src 'self' http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* https:",
+                            "default-src 'self' http://127.0.0.1:* http://localhost:* https: data: blob:",
                         )
                         .replace(
                             "default-src 'self'",
-                            "default-src 'self' http://127.0.0.1:* http://localhost:* https: data: blob:; connect-src 'self' http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* https:",
+                            "default-src 'self' http://127.0.0.1:* http://localhost:* https: data: blob:",
                         );
                     data = relaxed.into_bytes();
                 }
@@ -931,6 +1029,25 @@ fn serve_file(path: &Path) -> Response<std::io::Cursor<Vec<u8>>> {
         Err(_) => Response::from_string(format!("Not Found: {}", path.display()))
             .with_status_code(StatusCode(404)),
     }
+}
+
+fn resolve_html(ui_dir: &Path, filename: &str) -> PathBuf {
+    let direct = ui_dir.join(filename);
+    if direct.is_file() {
+        return direct;
+    }
+    let fallbacks = [
+        PathBuf::from(r"D:\aitheros-ui\apps\desk\electron").join(filename),
+        PathBuf::from("/var/mnt/d/aitheros-ui/apps/desk/electron").join(filename),
+        PathBuf::from(r"D:\desk\electron").join(filename),
+        PathBuf::from("/var/mnt/d/desk/electron").join(filename),
+    ];
+    for f in fallbacks {
+        if f.is_file() {
+            return f;
+        }
+    }
+    direct
 }
 
 fn read_body_json(req: &mut tiny_http::Request) -> Value {
@@ -1025,6 +1142,19 @@ pub fn start_awdesk_daemon(
                     };
                     json_resp(200, &out)
                 }
+                (Method::Get, "/api/power") => {
+                    let stay = state_clone.lock().map(|s| s.stay_awake).unwrap_or(false);
+                    let hosts = win32_ops::load_wol_hosts(&aither_home());
+                    json_resp(200, &json!({ "ok": true, "stayAwake": stay, "wolHosts": hosts }))
+                }
+                (Method::Post, "/api/power/wol") => {
+                    let body = read_body_json(&mut req);
+                    let target = body.get("target").and_then(|x| x.as_str()).unwrap_or("");
+                    json_resp(200, &win32_ops::send_wol_magic_packet(&aither_home(), target))
+                }
+                (Method::Get, "/api/installed-apps") => {
+                    json_resp(200, &fetch_installed_apps_cached(&cache_clone))
+                }
                 (Method::Get, "/api/virtual-desktops") => {
                     let force = raw_url.contains("force=1");
                     json_resp(200, &fetch_vdesk_cached(&cache_clone, force))
@@ -1034,20 +1164,14 @@ pub fn start_awdesk_daemon(
                     let idx = body.get("index").and_then(|x| x.as_u64()).unwrap_or(1) as usize;
                     let val = win32_ops::switch_virtual_desktop(idx);
                     if let Ok(mut c) = cache_clone.lock() {
-                        c.vdesk = Some(CachedValue {
-                            ts: Instant::now(),
-                            value: val.clone(),
-                        });
+                        c.vdesk = Some(CachedValue { ts: Instant::now(), value: val.clone() });
                     }
                     json_resp(200, &val)
                 }
                 (Method::Post, "/api/virtual-desktops/new") => {
                     let val = win32_ops::new_virtual_desktop();
                     if let Ok(mut c) = cache_clone.lock() {
-                        c.vdesk = Some(CachedValue {
-                            ts: Instant::now(),
-                            value: val.clone(),
-                        });
+                        c.vdesk = Some(CachedValue { ts: Instant::now(), value: val.clone() });
                     }
                     json_resp(200, &val)
                 }
@@ -1214,10 +1338,33 @@ pub fn start_awdesk_daemon(
                     json_resp(200, &v)
                 }
                 (Method::Get, "/api/mesh/status") => {
-                    let val = http_get_json("http://127.0.0.1:9446/api/mesh", "", 1500)
-                        .unwrap_or_else(|| json!({ "installed": true, "backend_state": "Running", "peers": [], "health": [] }));
-                    json_resp(200, &val)
+                    let force = raw_url.contains("force=1");
+                    json_resp(200, &fetch_mesh_cached(&cache_clone, force))
                 }
+                (Method::Post, "/api/mesh/ping") => {
+                    let body = read_body_json(&mut req);
+                    let target = body.get("target").and_then(|x| x.as_str()).unwrap_or("");
+                    json_resp(200, &win32_ops::ping_mesh_peer(target))
+                }
+                (Method::Post, "/api/mesh/action") => {
+                    let body = read_body_json(&mut req);
+                    let action = body.get("action").and_then(|x| x.as_str()).unwrap_or("");
+                    json_resp(200, &win32_ops::run_mesh_action(action))
+                }
+                (Method::Get, "/api/hotbar/manifest") => json_resp(
+                    200,
+                    &json!({
+                        "apps": [
+                            { "id": "browser", "label": "Browser", "cmd": "browser.open" },
+                            { "id": "files", "label": "Files", "cmd": "files.open" },
+                            { "id": "term", "label": "Terminal", "cmd": "terminal.open" },
+                            { "id": "launcher", "label": "Apps", "cmd": "launcher.open" },
+                            { "id": "mission", "label": "Mission", "cmd": "settings.open" },
+                            { "id": "mesh", "label": "Mesh", "cmd": "mesh.open" },
+                            { "id": "fairy", "label": "Fairy", "cmd": "fairy.toggle" }
+                        ]
+                    }),
+                ),
                 (Method::Get, "/api/recording") => {
                     json_resp(200, &json!({ "recording": false, "paused": false, "state": "idle" }))
                 }
@@ -1256,6 +1403,9 @@ pub fn start_awdesk_daemon(
                         if let Some(b) = body.get("hotbarOpen").and_then(|x| x.as_bool()) {
                             st.hotbar_open = b;
                         }
+                        if let Some(b) = body.get("winStripOpen").and_then(|x| x.as_bool()) {
+                            st.win_strip_open = b;
+                        }
                         save_persisted_state(&st);
                         st.to_electron_json()
                     } else {
@@ -1290,25 +1440,34 @@ pub fn start_awdesk_daemon(
                         .unwrap_or("");
                     json_resp(200, &ask_local_agent(prompt))
                 }
+                (Method::Get, "/browser-chrome") => Response::from_string(AITHER_BROWSER_CHROME_HTML)
+                    .with_status_code(StatusCode(200))
+                    .with_header(Header::from_bytes("Content-Type", "text/html; charset=utf-8").unwrap())
+                    .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap()),
                 (Method::Get, "/") | (Method::Get, "/topbar") => {
-                    serve_file(&ui_clone.join("encasing-shell-topbar.html"))
+                    serve_file(&resolve_html(&ui_clone, "encasing-shell-topbar.html"))
                 }
-                (Method::Get, "/left") => serve_file(&ui_clone.join("encasing-shell-left.html")),
-                (Method::Get, "/right") => serve_file(&ui_clone.join("encasing-shell-right.html")),
-                (Method::Get, "/radial") => serve_file(&ui_clone.join("radial-constellation.html")),
+                (Method::Get, "/left") => serve_file(&resolve_html(&ui_clone, "encasing-shell-left.html")),
+                (Method::Get, "/right") => serve_file(&resolve_html(&ui_clone, "encasing-shell-right.html")),
+                (Method::Get, "/radial") => serve_file(&resolve_html(&ui_clone, "radial-constellation.html")),
                 (Method::Get, "/workspace-menu") => {
-                    serve_file(&ui_clone.join("encasing-shell-workspace-menu.html"))
+                    serve_file(&resolve_html(&ui_clone, "encasing-shell-workspace-menu.html"))
+                }
+                (Method::Get, "/calendar") => {
+                    serve_file(&resolve_html(&ui_clone, "encasing-shell-calendar.html"))
                 }
                 (Method::Get, "/mission-control") => {
-                    serve_file(&ui_clone.join("encasing-shell-mission-control.html"))
+                    serve_file(&resolve_html(&ui_clone, "encasing-shell-mission-control.html"))
                 }
-                (Method::Get, "/launcher") => serve_file(&ui_clone.join("encasing-shell-launcher.html")),
-                (Method::Get, "/mesh") => serve_file(&ui_clone.join("encasing-shell-mesh.html")),
-                (Method::Get, "/bubble") => serve_file(&ui_clone.join("encasing-shell-bubble.html")),
-                (Method::Get, "/hotbar") => serve_file(&ui_clone.join("encasing-shell-hotbar.html")),
-                (Method::Get, "/winstrip") => serve_file(&ui_clone.join("encasing-shell-winstrip.html")),
-                (Method::Get, "/osd") => serve_file(&ui_clone.join("encasing-shell-osd.html")),
-                (Method::Get, "/beadspace") => serve_file(&ui_clone.join("aither-beadspace.html")),
+                (Method::Get, "/launcher") => serve_file(&resolve_html(&ui_clone, "encasing-shell-launcher.html")),
+                (Method::Get, "/mesh") => serve_file(&resolve_html(&ui_clone, "encasing-shell-mesh.html")),
+                (Method::Get, "/bubble") => serve_file(&resolve_html(&ui_clone, "encasing-shell-bubble.html")),
+                (Method::Get, "/hotbar") => serve_file(&resolve_html(&ui_clone, "encasing-shell-hotbar.html")),
+                (Method::Get, "/winstrip") => serve_file(&resolve_html(&ui_clone, "encasing-shell-winstrip.html")),
+                (Method::Get, "/osd") => serve_file(&resolve_html(&ui_clone, "encasing-shell-osd.html")),
+                (Method::Get, "/beadspace") => serve_file(&resolve_html(&ui_clone, "aither-beadspace.html")),
+                (Method::Get, "/dictate") => serve_file(&resolve_html(&ui_clone, "encasing-shell-dictate.html")),
+                (Method::Get, "/stratagem") => serve_file(&resolve_html(&ui_clone, "encasing-shell-stratagem.html")),
                 (Method::Get, p) => {
                     let clean = p.trim_start_matches('/');
                     let candidate = ui_clone.join(clean);
@@ -1347,7 +1506,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn awdesk_daemon_serves_electron_parity_schemas() {
+    fn awdesk_daemon_serves_wave2_parity_schemas() {
         let ui = PathBuf::from("/var/mnt/d/aitheros-ui/desktop/windows");
         let handle = start_awdesk_daemon(ui, Some(0)).expect("daemon starts");
         let base = format!("http://127.0.0.1:{}", handle.port);
@@ -1356,18 +1515,17 @@ mod tests {
         assert_eq!(health["ok"], true);
         assert_eq!(health["runtime"], "rust-wry");
 
-        let telem: Value = ureq::get(&format!("{base}/api/telemetry")).call().unwrap().into_json().unwrap();
-        assert!(telem.get("vramUsed").is_some());
-        assert!(telem.get("ramPct").is_some());
+        let power: Value = ureq::get(&format!("{base}/api/power")).call().unwrap().into_json().unwrap();
+        assert_eq!(power["ok"], true);
+        assert!(power["wolHosts"].is_array());
 
-        let inbox: Value = ureq::get(&format!("{base}/api/inbox")).call().unwrap().into_json().unwrap();
-        assert!(inbox.is_array(), "inbox must be JSON array for topbar badge");
+        let apps: Value = ureq::get(&format!("{base}/api/installed-apps")).call().unwrap().into_json().unwrap();
+        assert!(apps.is_array());
 
-        let ws: Value = ureq::get(&format!("{base}/api/workspaces")).call().unwrap().into_json().unwrap();
-        assert!(ws.get("userLabel").is_some());
-        assert!(ws.get("activeBrand").is_some());
+        let hb: Value = ureq::get(&format!("{base}/api/hotbar/manifest")).call().unwrap().into_json().unwrap();
+        assert!(hb["apps"].is_array());
 
-        let inp: Value = ureq::get(&format!("{base}/api/input-state")).call().unwrap().into_json().unwrap();
-        assert_eq!(inp["mouse_mode"], "off");
+        let chrome = ureq::get(&format!("{base}/browser-chrome")).call().unwrap().into_string().unwrap();
+        assert!(chrome.contains("AitherBrowser"));
     }
 }

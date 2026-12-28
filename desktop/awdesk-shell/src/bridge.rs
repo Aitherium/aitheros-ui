@@ -3,9 +3,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 //! Full Electron-parity WebView2 JS Preload Shim (`window.aitherShell` + `window.aitherRadial`).
-//! Implements the exact API surface of `encasing-shell-preload.cjs` over native `window.ipc.postMessage`
-//! and local loopback HTTP (`http://127.0.0.1:<port>`).
 
+#[allow(dead_code)]
 pub fn build_awdesk_init_script(window_role: &str, port: u16) -> String {
     format!(
         r#"(function() {{
@@ -77,8 +76,8 @@ pub fn build_awdesk_init_script(window_role: &str, port: u16) -> String {
     getTelemetry: (force = false) => apiGet("/api/telemetry" + (force ? "?force=1" : ""), {{}}),
     onTelemetry: (cb) => addListener("telemetry-update", cb),
     getVolume: (force = false) => apiGet("/api/volume" + (force ? "?force=1" : ""), {{ ok: false, volume: null, muted: false }}),
-    getPowerStatus: async () => ({{ ok: true, stayAwake: false, wolHosts: [] }}),
-    wakeHost: async (target) => ({{ ok: false, error: "WoL target " + String(target || "") }}),
+    getPowerStatus: () => apiGet("/api/power", {{ ok: true, stayAwake: false, wolHosts: [] }}),
+    wakeHost: (target) => apiPost("/api/power/wol", {{ target: String(target || "") }}, {{ ok: false }}),
     getRecordingState: () => apiGet("/api/recording", {{ recording: false, paused: false, state: "idle" }}),
     stopRecording: async () => ({{ ok: true, recording: false }}),
     onRecordingState: (cb) => addListener("recording-state", cb),
@@ -137,7 +136,7 @@ pub fn build_awdesk_init_script(window_role: &str, port: u16) -> String {
     getInbox: () => apiGet("/api/inbox", []),
     answerCard: async (id, key) => {{
       const res = await apiPost("/decisions/" + encodeURIComponent(String(id || "")) + "/answer", {{ key: String(key || "") }}, {{ ok: false }});
-      postNative("shell:inbox-refresh", {{}});
+      postNative("shell:inbox-refresh", {{ id: String(id || ""), key: String(key || "") }});
       return res;
     }},
     fixCard: async (card, directive) => apiPost("/api/ask", {{ prompt: "Fix decision card " + JSON.stringify(card || {{}}) + " Directive: " + String(directive || "") }}, {{ ok: false }}),
@@ -151,7 +150,7 @@ pub fn build_awdesk_init_script(window_role: &str, port: u16) -> String {
     expeditionGateRespond: async () => ({{ ok: false }}),
     expeditionSteer: async () => ({{ ok: false }}),
     expeditionAction: async () => ({{ ok: false }}),
-    getInstalledApps: async () => [],
+    getInstalledApps: () => apiGet("/api/installed-apps", []),
 
     getInputState: () => apiGet("/api/input-state", {{ mouse_mode: "off" }}),
     listWindows: () => apiGet("/api/windows", []),
@@ -168,7 +167,7 @@ pub fn build_awdesk_init_script(window_role: &str, port: u16) -> String {
     saveRolodex: async (items) => (await apiPost("/api/rolodex", {{ items: Array.isArray(items) ? items : [] }}, {{ ok: false }})).ok,
     getAvatarUrl: async () => "https://aitherium.com/?app=fairies",
     getAvatarStageUrl: async () => "https://aitherium.com/?app=fairies",
-    getHotbarManifest: async () => ({{ apps: [] }}),
+    getHotbarManifest: () => apiGet("/api/hotbar/manifest", {{ apps: [] }}),
     getStratagems: async () => [],
     deployStratagem: async () => ({{ ok: false }}),
     onStratagemState: (cb) => addListener("stratagem-state", cb),
@@ -188,9 +187,9 @@ pub fn build_awdesk_init_script(window_role: &str, port: u16) -> String {
     onHotbarLayer: (cb) => addListener("hotbar-layer", cb),
     onWinFxEvent: (cb) => addListener("winfx-event", cb),
 
-    getMeshStatus: () => apiGet("/api/mesh/status", {{ installed: true, peers: [] }}),
-    pingMeshPeer: async () => ({{ ok: false }}),
-    runMeshAction: async () => ({{ ok: false }}),
+    getMeshStatus: (force = false) => apiGet("/api/mesh/status" + (force ? "?force=1" : ""), {{ installed: false, peers: [] }}),
+    pingMeshPeer: (target) => apiPost("/api/mesh/ping", {{ target: String(target || "") }}, {{ ok: false }}),
+    runMeshAction: (action) => apiPost("/api/mesh/action", {{ action: String(action || "") }}, {{ ok: false }}),
     appWindowControl: async () => ({{ ok: true }}),
 
     mcSnapshot: () => apiGet("/api/mc/snapshot", {{ ok: true }}),
@@ -244,9 +243,11 @@ mod tests {
             "getHarnessHealth",
             "listHarnessSessions",
             "openWorkspaceMenu",
-            "getPulse",
-            "getVolume",
-            "getInbox",
+            "getInstalledApps",
+            "getMeshStatus",
+            "wakeHost",
+            "onBubble",
+            "onOsd",
         ] {
             assert!(js.contains(needle), "missing {needle}");
         }

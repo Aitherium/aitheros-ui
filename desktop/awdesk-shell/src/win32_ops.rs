@@ -2,11 +2,22 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-//! Native OS integration for AitherOS Encasing Shell (Win32 AppBar, Virtual Desktops,
-//! CoreAudio Master Volume/Mute, GPU/RAM Telemetry, Window Enumeration, and OS Launchers).
-//! Zero PowerShell Add-Type spawns on hot paths.
+//! Native OS integration for AitherOS Encasing Shell v0.4.0:
+//! - Win32 AppBar (`SHAppBarMessage`) + `WS_POPUP` exact 30-DIP sizing + `RefitWindows`
+//! - Win11 Virtual Desktops (Registry GUIDs + `SendInput` Win+Ctrl+Arrow/D)
+//! - Win32 CoreAudio COM (`IAudioEndpointVolume` render volume/mute + capture mic mute)
+//! - Win32 `WH_MOUSE_LL` low-level hook (M4+M5 Mouse Mode chord) + `GetCursorPos` edge hover
+//! - Win32 `SetThreadExecutionState` Stay Awake + Pure Rust UDP Wake-on-LAN magic packets
+//! - Native Start Menu Installed Apps scanner + Live Tailscale/AitherMesh status & ping
+//! - Win32 `EnumWindows` + `DWMWA_CLOAKED` live window list & focus/min/max/close controls
 
 use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::fs;
+use std::net::UdpSocket;
+use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 use std::process::Command;
 
 #[cfg(windows)]
@@ -27,6 +38,7 @@ fn run_hidden(bin: &str, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+#[allow(dead_code)]
 pub fn spawn_detached(bin: &str, args: &[&str]) {
     let mut cmd = Command::new(bin);
     cmd.args(args);
@@ -35,21 +47,19 @@ pub fn spawn_detached(bin: &str, args: &[&str]) {
     let _ = cmd.spawn();
 }
 
+#[allow(dead_code)]
 pub fn open_url(url: &str) {
     let clean = url.trim();
     if clean.is_empty() {
         return;
     }
     #[cfg(windows)]
-    {
-        spawn_detached("cmd.exe", &["/C", "start", "", clean]);
-    }
+    spawn_detached("cmd.exe", &["/C", "start", "", clean]);
     #[cfg(not(windows))]
-    {
-        spawn_detached("xdg-open", &[clean]);
-    }
+    spawn_detached("xdg-open", &[clean]);
 }
 
+#[allow(dead_code)]
 pub fn open_files() {
     #[cfg(windows)]
     spawn_detached("explorer.exe", &[]);
@@ -57,6 +67,7 @@ pub fn open_files() {
     spawn_detached("xdg-open", &["."]);
 }
 
+#[allow(dead_code)]
 pub fn open_terminal(pwsh_only: bool, title: Option<&str>) {
     #[cfg(windows)]
     {
@@ -82,6 +93,7 @@ pub fn open_terminal(pwsh_only: bool, title: Option<&str>) {
     }
 }
 
+#[allow(dead_code)]
 pub fn open_snip() {
     #[cfg(windows)]
     open_url("ms-screenclip:");
@@ -89,12 +101,417 @@ pub fn open_snip() {
     spawn_detached("grim", &[]);
 }
 
+#[allow(dead_code)]
 pub fn lock_workstation() {
     #[cfg(windows)]
     spawn_detached("rundll32.exe", &["user32.dll,LockWorkStation"]);
     #[cfg(not(windows))]
     spawn_detached("loginctl", &["lock-session"]);
 }
+
+#[allow(dead_code)]
+pub fn sleep_workstation() {
+    #[cfg(windows)]
+    spawn_detached("rundll32.exe", &["powrprof.dll,SetSuspendState", "0,1,0"]);
+    #[cfg(not(windows))]
+    spawn_detached("systemctl", &["suspend"]);
+}
+
+#[allow(dead_code)]
+pub fn hibernate_workstation() {
+    #[cfg(windows)]
+    spawn_detached("shutdown.exe", &["/h"]);
+    #[cfg(not(windows))]
+    spawn_detached("systemctl", &["hibernate"]);
+}
+
+#[allow(dead_code)]
+pub fn open_power_settings() {
+    #[cfg(windows)]
+    open_url("ms-settings:powersleep");
+}
+
+#[allow(dead_code)]
+pub fn set_stay_awake(enabled: bool) -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Power::{
+            SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+        };
+        let flags = if enabled {
+            ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+        } else {
+            ES_CONTINUOUS
+        };
+        SetThreadExecutionState(flags) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        enabled
+    }
+}
+
+#[allow(dead_code)]
+pub fn toggle_fairies_companion() -> bool {
+    #[cfg(windows)]
+    {
+        // If FAIRIES.exe is already running, close it; otherwise launch our zero-Electron Rust FAIRIES.exe
+        if let Some(list) = run_hidden("tasklist.exe", &["/FI", "IMAGENAME eq FAIRIES.exe", "/NH"]) {
+            if list.to_ascii_lowercase().contains("fairies.exe") {
+                let _ = run_hidden("taskkill.exe", &["/IM", "FAIRIES.exe", "/F"]);
+                return false;
+            }
+        }
+        let candidates = [
+            r"C:\AitherOS-Data\Steamworks\builds\fairies-5986450-rust\win64\FAIRIES.exe",
+            r"C:\AitherOS-Data\awdesk-rust\FAIRIES.exe",
+        ];
+        for c in candidates {
+            if Path::new(c).is_file() {
+                spawn_detached(c, &[]);
+                return true;
+            }
+        }
+        open_url("https://aitherium.com/?app=fairies");
+        return true;
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Fleet Wake-on-LAN (Pure Rust UDP port 9 Magic Packet, ~/.aither/wol-hosts.json)
+// ---------------------------------------------------------------------------
+
+pub fn load_wol_hosts(aither_home: &Path) -> Vec<Value> {
+    let p = aither_home.join("wol-hosts.json");
+    if let Ok(raw) = fs::read_to_string(&p) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            if let Some(arr) = v.as_array() {
+                if !arr.is_empty() {
+                    return arr.clone();
+                }
+            } else if let Some(arr) = v.get("hosts").and_then(|x| x.as_array()) {
+                if !arr.is_empty() {
+                    return arr.clone();
+                }
+            }
+        }
+    }
+    vec![
+        json!({ "name": "awnix0", "mac": "9C:BF:0D:02:47:DD", "broadcast": "255.255.255.255" }),
+        json!({ "name": "garg-jason", "mac": "9C:BF:0D:02:47:DE", "broadcast": "255.255.255.255" }),
+        json!({ "name": "DESKTOP-EG38V5F", "mac": "A0:AD:9F:87:32:E9", "broadcast": "255.255.255.255" }),
+    ]
+}
+
+fn parse_mac(raw: &str) -> Option<[u8; 6]> {
+    let hex: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .collect();
+    if hex.len() != 12 {
+        return None;
+    }
+    let mut out = [0u8; 6];
+    for i in 0..6 {
+        out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+pub fn send_wol_magic_packet(aither_home: &Path, target: &str) -> Value {
+    let hosts = load_wol_hosts(aither_home);
+    let needle = target.trim().to_lowercase();
+    let (name, mac_str, bcast) = hosts
+        .iter()
+        .find_map(|h| {
+            let n = h.get("name").and_then(|x| x.as_str()).unwrap_or("");
+            let m = h.get("mac").and_then(|x| x.as_str()).unwrap_or("");
+            if n.to_lowercase() == needle || m.to_lowercase() == needle {
+                let b = h
+                    .get("broadcast")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("255.255.255.255");
+                Some((n.to_string(), m.to_string(), b.to_string()))
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| (target.to_string(), target.to_string(), "255.255.255.255".to_string()));
+
+    let Some(mac_bytes) = parse_mac(&mac_str) else {
+        return json!({ "ok": false, "error": format!("Unknown or invalid WoL target: {target}") });
+    };
+
+    let mut packet = [0xFFu8; 102];
+    for i in 0..16 {
+        packet[6 + i * 6..12 + i * 6].copy_from_slice(&mac_bytes);
+    }
+
+    match UdpSocket::bind("0.0.0.0:0") {
+        Ok(sock) => {
+            let _ = sock.set_broadcast(true);
+            match sock.send_to(&packet, format!("{bcast}:9")) {
+                Ok(_) => json!({ "ok": true, "target": name, "mac": mac_str, "broadcast": bcast }),
+                Err(e) => json!({ "ok": false, "error": format!("UDP send failed: {e}") }),
+            }
+        }
+        Err(e) => json!({ "ok": false, "error": format!("UDP bind failed: {e}") }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Installed Windows Apps Scanner (Start Menu .lnk walk, <5ms)
+// ---------------------------------------------------------------------------
+
+fn walk_lnk_dir(dir: &Path, depth: usize, out: &mut Vec<Value>, seen: &mut HashSet<String>) {
+    if depth > 3 || out.len() >= 180 {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            walk_lnk_dir(&path, depth + 1, out, seen);
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("lnk"))
+            .unwrap_or(false)
+        {
+            let name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let low = name.to_lowercase();
+            if name.is_empty()
+                || low.contains("uninstall")
+                || low.contains("readme")
+                || low.contains("help")
+                || !seen.insert(low)
+            {
+                continue;
+            }
+            out.push(json!({
+                "name": name,
+                "label": name,
+                "kind": "lnk",
+                "target": path.to_string_lossy(),
+                "category": "Installed App"
+            }));
+        }
+    }
+}
+
+pub fn scan_installed_apps() -> Value {
+    let mut apps: Vec<Value> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    #[cfg(windows)]
+    {
+        if let Ok(pd) = std::env::var("PROGRAMDATA") {
+            let d = PathBuf::from(pd).join(r"Microsoft\Windows\Start Menu\Programs");
+            walk_lnk_dir(&d, 0, &mut apps, &mut seen);
+        }
+        if let Ok(ad) = std::env::var("APPDATA") {
+            let d = PathBuf::from(ad).join(r"Microsoft\Windows\Start Menu\Programs");
+            walk_lnk_dir(&d, 0, &mut apps, &mut seen);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (&mut apps, &mut seen);
+    }
+    apps.sort_by(|a, b| {
+        let an = a.get("name").and_then(|x| x.as_str()).unwrap_or("");
+        let bn = b.get("name").and_then(|x| x.as_str()).unwrap_or("");
+        an.to_lowercase().cmp(&bn.to_lowercase())
+    });
+    Value::Array(apps)
+}
+
+// ---------------------------------------------------------------------------
+// Live Tailscale / AitherMesh Status, Ping, and Actions
+// ---------------------------------------------------------------------------
+
+pub fn read_mesh_status() -> Value {
+    let raw = run_hidden("tailscale", &["status", "--json"]).or_else(|| {
+        #[cfg(windows)]
+        {
+            run_hidden(
+                "wsl.exe",
+                &[
+                    "-d",
+                    "awnix",
+                    "-u",
+                    "root",
+                    "--",
+                    "podman",
+                    "exec",
+                    "aitheros-mesh-subnet-router",
+                    "tailscale",
+                    "status",
+                    "--json",
+                ],
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            run_hidden(
+                "podman",
+                &["exec", "aitheros-mesh-subnet-router", "tailscale", "status", "--json"],
+            )
+        }
+    });
+
+    let Some(txt) = raw else {
+        return json!({
+            "installed": false,
+            "backend_state": "Offline",
+            "self": null,
+            "peers": [],
+            "health": ["tailscale CLI / mesh router unavailable"]
+        });
+    };
+
+    let Ok(ts) = serde_json::from_str::<Value>(&txt) else {
+        return json!({
+            "installed": true,
+            "backend_state": "ParseError",
+            "self": null,
+            "peers": [],
+            "health": []
+        });
+    };
+
+    let backend_state = ts
+        .get("BackendState")
+        .and_then(|x| x.as_str())
+        .unwrap_or("Running");
+    let health = ts.get("Health").cloned().unwrap_or_else(|| json!([]));
+    let s = ts.get("Self").cloned().unwrap_or_else(|| json!({}));
+    let self_ip4 = s
+        .get("TailscaleIPs")
+        .and_then(|x| x.as_array())
+        .and_then(|a| a.iter().filter_map(|v| v.as_str()).find(|ip| ip.contains('.')))
+        .unwrap_or("");
+    let self_obj = json!({
+        "hostname": s.get("HostName").and_then(|x| x.as_str()).unwrap_or("localhost"),
+        "ip4": self_ip4,
+        "os": s.get("OS").and_then(|x| x.as_str()).unwrap_or("windows"),
+        "online": s.get("Online").and_then(|x| x.as_bool()).unwrap_or(true),
+        "tags": s.get("Tags").cloned().unwrap_or_else(|| json!([]))
+    });
+
+    let mut peers = Vec::new();
+    if let Some(map) = ts.get("Peer").and_then(|x| x.as_object()) {
+        for (_k, p) in map {
+            let ip4 = p
+                .get("TailscaleIPs")
+                .and_then(|x| x.as_array())
+                .and_then(|a| a.iter().filter_map(|v| v.as_str()).find(|ip| ip.contains('.')))
+                .unwrap_or("");
+            let online = p.get("Online").and_then(|x| x.as_bool()).unwrap_or(false);
+            let cur = p.get("CurAddr").and_then(|x| x.as_str()).unwrap_or("");
+            let rel = p.get("Relay").and_then(|x| x.as_str()).unwrap_or("");
+            let link_mode = if !online {
+                "offline"
+            } else if !cur.is_empty() {
+                "direct"
+            } else if !rel.is_empty() {
+                "relay"
+            } else {
+                "idle"
+            };
+            peers.push(json!({
+                "hostname": p.get("HostName").and_then(|x| x.as_str()).unwrap_or("peer"),
+                "ip4": ip4,
+                "os": p.get("OS").and_then(|x| x.as_str()).unwrap_or(""),
+                "online": online,
+                "relay": rel,
+                "link_mode": link_mode,
+                "rx_bytes": p.get("RxBytes").and_then(|x| x.as_u64()).unwrap_or(0),
+                "tx_bytes": p.get("TxBytes").and_then(|x| x.as_u64()).unwrap_or(0),
+                "tags": p.get("Tags").cloned().unwrap_or_else(|| json!([]))
+            }));
+        }
+    }
+    peers.sort_by(|a, b| {
+        let ao = a.get("online").and_then(|x| x.as_bool()).unwrap_or(false);
+        let bo = b.get("online").and_then(|x| x.as_bool()).unwrap_or(false);
+        bo.cmp(&ao)
+    });
+
+    json!({
+        "installed": true,
+        "backend_state": backend_state,
+        "self": self_obj,
+        "peers": peers,
+        "health": health
+    })
+}
+
+pub fn ping_mesh_peer(target: &str) -> Value {
+    let clean = target.trim();
+    if clean.is_empty() {
+        return json!({ "ok": false, "error": "empty target" });
+    }
+    let out = run_hidden("tailscale", &["ping", "-c", "1", clean]).or_else(|| {
+        #[cfg(windows)]
+        {
+            run_hidden(
+                "wsl.exe",
+                &[
+                    "-d",
+                    "awnix",
+                    "-u",
+                    "root",
+                    "--",
+                    "podman",
+                    "exec",
+                    "aitheros-mesh-subnet-router",
+                    "tailscale",
+                    "ping",
+                    "-c",
+                    "1",
+                    clean,
+                ],
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            run_hidden(
+                "podman",
+                &["exec", "aitheros-mesh-subnet-router", "tailscale", "ping", "-c", "1", clean],
+            )
+        }
+    });
+    if let Some(raw) = out {
+        let via = if raw.contains("via DERP") { "relay" } else { "direct" };
+        let rtt_ms = raw.split(" in ").nth(1).and_then(|s| {
+            let num: String = s.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+            num.parse::<f64>().ok()
+        });
+        return json!({ "ok": true, "rtt_ms": rtt_ms, "via": via, "raw": raw });
+    }
+    json!({ "ok": false, "error": "timeout" })
+}
+
+pub fn run_mesh_action(action: &str) -> Value {
+    let out = match action {
+        "up" | "reconnect" => run_hidden("tailscale", &["up"]),
+        "down" => run_hidden("tailscale", &["down"]),
+        "netcheck" => run_hidden("tailscale", &["netcheck"]),
+        _ => None,
+    };
+    json!({ "ok": out.is_some(), "output": out.unwrap_or_default() })
+}
+
+// ---------------------------------------------------------------------------
+// GPU + System Memory Telemetry
+// ---------------------------------------------------------------------------
 
 pub fn parse_nvidia_smi_csv(raw: &str) -> Option<(String, u64, u64, u64, u64)> {
     let line = raw.lines().next()?.trim();
@@ -131,7 +548,7 @@ pub fn read_system_memory() -> (u64, u64, u64) {
     }
     #[cfg(not(windows))]
     {
-        if let Ok(raw) = std::fs::read_to_string("/proc/meminfo") {
+        if let Ok(raw) = fs::read_to_string("/proc/meminfo") {
             let mut tot_kb = 0u64;
             let mut avail_kb = 0u64;
             for line in raw.lines() {
@@ -364,14 +781,14 @@ pub fn switch_virtual_desktop(target_one_based: usize) -> Value {
         .and_then(|v| v.as_u64())
         .unwrap_or(0) as isize
         + 1;
-    let delta = (target_one_based.max(1) as isize) - cur_one_based;
+    let _delta = (target_one_based.max(1) as isize) - cur_one_based;
     #[cfg(windows)]
-    if delta != 0 {
+    if _delta != 0 {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
             VK_CONTROL, VK_LEFT, VK_LWIN, VK_RIGHT,
         };
-        let arrow = if delta > 0 { VK_RIGHT } else { VK_LEFT };
-        let steps = delta.unsigned_abs().min(12);
+        let arrow = if _delta > 0 { VK_RIGHT } else { VK_LEFT };
+        let steps = _delta.unsigned_abs().min(12);
         for _ in 0..steps {
             send_key_chord(&[VK_LWIN, VK_CONTROL, arrow]);
             std::thread::sleep(std::time::Duration::from_millis(90));
@@ -591,36 +1008,108 @@ pub fn toggle_mic_mute() -> Value {
 }
 
 // ---------------------------------------------------------------------------
-// Native Win32 AppBar Work-Area Reservation (SHAppBarMessage)
+// Native Win32 AppBar Work-Area Reservation, Cursor Pos, & WH_MOUSE_LL Hook
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
 pub mod appbar {
     use std::collections::HashSet;
     use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, OnceLock};
-    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
     use windows_sys::Win32::UI::Shell::{
         SHAppBarMessage, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_NEW, ABM_QUERYPOS,
         ABM_REMOVE, ABM_SETPOS, APPBARDATA,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, IsZoomed,
-        SetWindowLongPtrW, SetWindowPos, SystemParametersInfoW, GWL_EXSTYLE, GWL_STYLE,
-        HWND_TOPMOST, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_NOZORDER, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+        CallNextHookEx, EnumWindows, GetClassNameW, GetCursorPos, GetMessageW, GetWindowLongPtrW,
+        GetWindowRect, IsWindowVisible, IsZoomed, SetWindowLongPtrW, SetWindowPos,
+        SetWindowsHookExW, SystemParametersInfoW, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, MSG,
+        MSLLHOOKSTRUCT, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, WH_MOUSE_LL, WM_XBUTTONDOWN, WM_XBUTTONUP, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        WS_POPUP, WS_VISIBLE,
     };
 
     static REGISTERED: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
+    static M4_DOWN: AtomicBool = AtomicBool::new(false);
+    static M5_DOWN: AtomicBool = AtomicBool::new(false);
+    static CHORD_FIRED: AtomicBool = AtomicBool::new(false);
+    static CHORD_CALLBACK: OnceLock<Mutex<Option<Box<dyn Fn() + Send + 'static>>>> = OnceLock::new();
 
     fn reg_set() -> &'static Mutex<HashSet<isize>> {
         REGISTERED.get_or_init(|| Mutex::new(HashSet::new()))
     }
 
-    /// Strips Win32 caption/thickframe styles to pure `WS_POPUP` so Windows NEVER enforces
-    /// `SM_CYMINTRACK` (~60px) minimum height on our 30-DIP top bar, and applies `WS_EX_TOOLWINDOW`.
+    pub fn get_cursor_pos() -> Option<(i32, i32)> {
+        unsafe {
+            let mut pt: POINT = std::mem::zeroed();
+            if GetCursorPos(&mut pt) != 0 {
+                Some((pt.x, pt.y))
+            } else {
+                None
+            }
+        }
+    }
+
+    unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if code >= 0 && lparam != 0 {
+            let info = &*(lparam as *const MSLLHOOKSTRUCT);
+            let xbtn = ((info.mouseData >> 16) & 0xFFFF) as u16;
+            match wparam as u32 {
+                WM_XBUTTONDOWN => {
+                    if xbtn == 1 {
+                        M4_DOWN.store(true, Ordering::Relaxed);
+                    } else if xbtn == 2 {
+                        M5_DOWN.store(true, Ordering::Relaxed);
+                    }
+                    if M4_DOWN.load(Ordering::Relaxed)
+                        && M5_DOWN.load(Ordering::Relaxed)
+                        && !CHORD_FIRED.swap(true, Ordering::SeqCst)
+                    {
+                        if let Some(lock) = CHORD_CALLBACK.get() {
+                            if let Ok(guard) = lock.lock() {
+                                if let Some(ref cb) = *guard {
+                                    cb();
+                                }
+                            }
+                        }
+                    }
+                }
+                WM_XBUTTONUP => {
+                    if xbtn == 1 {
+                        M4_DOWN.store(false, Ordering::Relaxed);
+                    } else if xbtn == 2 {
+                        M5_DOWN.store(false, Ordering::Relaxed);
+                    }
+                    if !M4_DOWN.load(Ordering::Relaxed) || !M5_DOWN.load(Ordering::Relaxed) {
+                        CHORD_FIRED.store(false, Ordering::SeqCst);
+                    }
+                }
+                _ => {}
+            }
+        }
+        CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+    }
+
+    /// Spawns a dedicated Win32 `WH_MOUSE_LL` message-pump thread that detects M4+M5 chord presses.
+    pub fn start_m4_m5_mouse_hook<F: Fn() + Send + 'static>(on_chord: F) {
+        let lock = CHORD_CALLBACK.get_or_init(|| Mutex::new(None));
+        if let Ok(mut g) = lock.lock() {
+            *g = Some(Box::new(on_chord));
+        }
+        std::thread::spawn(|| unsafe {
+            let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll_proc), std::ptr::null_mut(), 0);
+            if hook.is_null() {
+                return;
+            }
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {}
+        });
+    }
+
     pub fn make_dock_toolwindow(hwnd: isize, no_activate: bool) {
         unsafe {
             let h = hwnd as HWND;
@@ -649,7 +1138,6 @@ pub mod appbar {
         }
     }
 
-    /// Sets exact physical pixel position & size on a `WS_POPUP` dock window (zero min-height clamp).
     pub fn set_exact_bounds(hwnd: isize, x: i32, y: i32, w: i32, h: i32) {
         unsafe {
             SetWindowPos(
@@ -677,8 +1165,6 @@ pub mod appbar {
         }
     }
 
-    /// Reserves an edge of the primary monitor work area via SHAppBarMessage and positions the HWND.
-    /// `edge`: "top" | "left" | "right" | "bottom". Coordinates are in physical screen pixels.
     pub fn reserve_edge(hwnd: isize, edge: &str, left: i32, top: i32, right: i32, bottom: i32) {
         let u_edge = match edge {
             "left" => ABE_LEFT,
@@ -691,7 +1177,7 @@ pub mod appbar {
             let mut abd: APPBARDATA = std::mem::zeroed();
             abd.cbSize = std::mem::size_of::<APPBARDATA>() as u32;
             abd.hWnd = h;
-            abd.uCallbackMessage = 0x0400 + 42; // WM_USER + 42
+            abd.uCallbackMessage = 0x0400 + 42;
             abd.uEdge = u_edge;
             abd.rc = RECT {
                 left,
@@ -729,8 +1215,6 @@ pub mod appbar {
         }
     }
 
-    /// Clamps existing maximized and overlapping normal windows cleanly into `SPI_GETWORKAREA`
-    /// right after reserving an AppBar edge (matches `win-appbar.cjs` `RefitWindows`).
     pub fn refit_overlapping_windows(skip_hwnds: &[isize]) {
         struct Ctx<'a> {
             wa: RECT,
@@ -943,10 +1427,13 @@ pub fn list_open_windows() -> Value {
                 rows: Vec::new(),
             };
             EnumWindows(Some(enum_proc), &mut ctx as *mut Ctx as LPARAM);
-            return Value::Array(ctx.rows);
+            Value::Array(ctx.rows)
         }
     }
-    Value::Array(Vec::new())
+    #[cfg(not(windows))]
+    {
+        Value::Array(Vec::new())
+    }
 }
 
 pub fn control_window(hwnd_str: &str, action: &str) -> bool {

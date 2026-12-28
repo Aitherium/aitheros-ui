@@ -2,17 +2,23 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-//! Full-parity native Edge WebView2 Encasing Shell (`awdesk-shell` v0.3.0).
+//! Full-parity native Edge WebView2 Encasing Shell (`awdesk-shell` v0.4.0).
 //!
-//! Pixel-exact Electron geometry (`TOPBAR_HEIGHT=30`, `LEFT_WIDTH=236`, `RIGHT_WIDTH=416` DIPs)
-//! with native Win32 `SHAppBarMessage` work-area reservation, Workspace Menu popover,
-//! Right `awcopilot` Sidecar, Left Rail, transparent Radial Constellation (`Ctrl+Alt+R`),
-//! on-demand Mission Control / Launcher / Mesh / BeadSpace panels, dynamic red-badge System Tray,
-//! and real live event push across every WebView2 surface.
+//! Surfaces:
+//! - Top Bar (30 DIPs, WS_POPUP, Win32 AppBar + RefitWindows)
+//! - Left Rail (236 DIPs) + Right awcopilot Sidecar (416 DIPs) with Auto-Hide Edge Hover
+//! - Bottom Hotbar (60 DIPs) + Window Strip (30 DIPs) with live `windows-changed` push
+//! - Decision Card Bubble Toast (top-right transparent card, auto-pops on new decisions)
+//! - OSD HUD Pill (bottom-center click-through pill on Volume / Mouse Mode / Stay Awake / Layout)
+//! - Workspace Switcher Popover (`✦ Zen ▾`) + Clock Calendar Popover (`Sun 27 Dec`)
+//! - Transparent Click-Through Radial Constellation (`Ctrl+Alt+R`)
+//! - Native WebView2 AitherBrowser Window (chrome WebView2 + child content WebView2)
+//! - On-Demand Panels: Mission Control, App Launcher & Rolodex, AitherMesh, BeadSpace
+//! - Native Win32 `WH_MOUSE_LL` M4+M5 Mouse Mode Chord + 3D Fairy Companion Toggle
 
 use crate::bridge::build_awdesk_init_script;
 use crate::daemon::{
-    fetch_host_telemetry_cached, fetch_waiting_count, load_theme, save_persisted_state,
+    aither_home, fetch_host_telemetry_cached, fetch_waiting_inbox, load_theme, save_persisted_state,
     AwdeskDaemonHandle,
 };
 use crate::win32_ops;
@@ -22,8 +28,8 @@ use global_hotkey::{
 };
 use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::time::Duration;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 use tao::{
     dpi::{PhysicalPosition, PhysicalSize},
     event::{Event, WindowEvent},
@@ -31,14 +37,17 @@ use tao::{
     window::{Window, WindowBuilder, WindowId},
 };
 use tray_icon::{Icon, TrayIconBuilder};
-use wry::{WebView, WebViewBuilder};
+use wry::{Rect, WebView, WebViewBuilder};
 
 #[cfg(windows)]
 use tao::platform::windows::WindowExtWindows;
 
 const TOPBAR_HEIGHT_DIP: f64 = 30.0;
+const WINSTRIP_HEIGHT_DIP: f64 = 30.0;
 const LEFT_WIDTH_DIP: f64 = 236.0;
 const RIGHT_WIDTH_DIP: f64 = 416.0;
+const HOTBAR_HEIGHT_DIP: f64 = 60.0;
+const BROWSER_CHROME_DIP: f64 = 44.0;
 
 #[derive(Debug, Clone)]
 enum UserEvent {
@@ -46,6 +55,8 @@ enum UserEvent {
     Hotkey(u32),
     IpcMessage(String),
     PulseTick,
+    EdgeHoverTick,
+    MouseChordM4M5,
 }
 
 struct ManagedSurface {
@@ -62,7 +73,12 @@ impl ManagedSurface {
     }
 }
 
-/// Crisp 32×32 Aitherium Obsidian/Cyan diamond tray icon with live red decision count badge.
+struct NativeBrowserWindow {
+    window: Window,
+    chrome: WebView,
+    content: WebView,
+}
+
 fn build_aither_tray_icon(waiting: usize) -> Option<Icon> {
     let w = 32usize;
     let h = 32usize;
@@ -80,25 +96,21 @@ fn build_aither_tray_icon(waiting: usize) -> Option<Icon> {
 
             if dist <= 14.5 {
                 if dist >= 12.2 {
-                    // Electric cyan ring (#00E5FF)
                     rgba[idx] = 0x00;
                     rgba[idx + 1] = 0xE5;
                     rgba[idx + 2] = 0xFF;
                     rgba[idx + 3] = 0xFF;
                 } else if manhattan <= 6.2 {
-                    // Center Aitherium glyph diamond (#00E5FF -> #6EA8FE gradient)
                     rgba[idx] = 0x00;
                     rgba[idx + 1] = 0xE5;
                     rgba[idx + 2] = 0xFF;
                     rgba[idx + 3] = 0xFF;
                 } else if manhattan <= 8.2 {
-                    // Violet aura (#8B5CF6)
                     rgba[idx] = 0x8B;
                     rgba[idx + 1] = 0x5C;
                     rgba[idx + 2] = 0xF6;
                     rgba[idx + 3] = 0xE6;
                 } else {
-                    // Obsidian disc (#090B10)
                     rgba[idx] = 0x09;
                     rgba[idx + 1] = 0x0B;
                     rgba[idx + 2] = 0x10;
@@ -108,7 +120,6 @@ fn build_aither_tray_icon(waiting: usize) -> Option<Icon> {
         }
     }
 
-    // Draw crisp red notification badge in bottom-right corner when decisions are waiting
     if waiting > 0 {
         let bx = 23.0f32;
         let by = 23.0f32;
@@ -118,13 +129,11 @@ fn build_aither_tray_icon(waiting: usize) -> Option<Icon> {
                 let idx = (y * w + x) * 4;
                 if d <= 8.2 {
                     if d >= 7.0 {
-                        // Subtle dark outline so badge pops on Windows taskbar
                         rgba[idx] = 0x09;
                         rgba[idx + 1] = 0x0B;
                         rgba[idx + 2] = 0x10;
                         rgba[idx + 3] = 0xFF;
                     } else {
-                        // Signal red (#EF4444)
                         rgba[idx] = 0xEF;
                         rgba[idx + 1] = 0x44;
                         rgba[idx + 2] = 0x44;
@@ -133,7 +142,6 @@ fn build_aither_tray_icon(waiting: usize) -> Option<Icon> {
                 }
             }
         }
-        // Minimal 3x5 white pixel digit (1..9 or '+' for >9) centered at (23, 23)
         let glyph: [&str; 5] = match waiting {
             1 => [".#.", "##.", ".#.", ".#.", "###"],
             2 => ["###", "..#", "###", "#..", "###"],
@@ -216,11 +224,65 @@ fn spawn_surface(
     Ok(ManagedSurface { window, webview })
 }
 
+fn spawn_native_browser(
+    event_loop: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
+    proxy: EventLoopProxy<UserEvent>,
+    port: u16,
+    initial_url: &str,
+    mon_x_phys: i32,
+    mon_y_phys: i32,
+    mon_w_phys: i32,
+    mon_h_phys: i32,
+    scale: f64,
+) -> Result<NativeBrowserWindow, String> {
+    let w = ((mon_w_phys as f64) * 0.78).round() as i32;
+    let h = ((mon_h_phys as f64) * 0.80).round() as i32;
+    let x = mon_x_phys + (mon_w_phys - w) / 2;
+    let y = mon_y_phys + (mon_h_phys - h) / 2;
+    let chrome_h = (BROWSER_CHROME_DIP * scale).round() as i32;
+
+    let window = WindowBuilder::new()
+        .with_title("AitherBrowser")
+        .with_decorations(true)
+        .with_resizable(true)
+        .with_inner_size(PhysicalSize::new(w.max(640) as u32, h.max(480) as u32))
+        .with_position(PhysicalPosition::new(x, y))
+        .build(event_loop)
+        .map_err(|e| format!("Failed to build AitherBrowser window: {e}"))?;
+
+    let chrome_url = format!("http://127.0.0.1:{port}/browser-chrome");
+    let chrome = WebViewBuilder::new()
+        .with_url(&chrome_url)
+        .with_bounds(Rect {
+            position: PhysicalPosition::new(0, 0).into(),
+            size: PhysicalSize::new(w.max(640) as u32, chrome_h.max(36) as u32).into(),
+        })
+        .with_ipc_handler(move |req| {
+            let _ = proxy.send_event(UserEvent::IpcMessage(req.body().to_string()));
+        })
+        .build_as_child(&window)
+        .map_err(|e| format!("Failed to build AitherBrowser chrome: {e}"))?;
+
+    let content = WebViewBuilder::new()
+        .with_url(initial_url)
+        .with_bounds(Rect {
+            position: PhysicalPosition::new(0, chrome_h).into(),
+            size: PhysicalSize::new(w.max(640) as u32, (h - chrome_h).max(200) as u32).into(),
+        })
+        .build_as_child(&window)
+        .map_err(|e| format!("Failed to build AitherBrowser content: {e}"))?;
+
+    Ok(NativeBrowserWindow {
+        window,
+        chrome,
+        content,
+    })
+}
+
 pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
-    // Primary monitor exact physical pixels & DPI scale (zero LogicalPosition mismatch on 4K 150%!)
     let (mon_x_phys, mon_y_phys, mon_w_phys, mon_h_phys, scale) = event_loop
         .primary_monitor()
         .map(|m| {
@@ -232,8 +294,10 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
 
     let dip = |v: f64| -> i32 { (v * scale).round() as i32 };
     let top_h_phys = dip(TOPBAR_HEIGHT_DIP);
+    let winstrip_h_phys = dip(WINSTRIP_HEIGHT_DIP);
     let left_w_phys = dip(LEFT_WIDTH_DIP);
     let right_w_phys = dip(RIGHT_WIDTH_DIP);
+    let hotbar_h_phys = dip(HOTBAR_HEIGHT_DIP);
     let taskbar_pad_phys = dip(48.0);
     let rail_y_phys = mon_y_phys + top_h_phys;
     let rail_h_phys = (mon_h_phys - top_h_phys - taskbar_pad_phys).max(dip(420.0));
@@ -242,8 +306,10 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
     let is_zen_initial = initial_state.layout_mode.eq_ignore_ascii_case("zen");
     let show_left_initial = !is_zen_initial && !initial_state.auto_hide_left;
     let show_right_initial = !is_zen_initial && initial_state.right_open;
+    let show_hotbar_initial = !is_zen_initial && initial_state.hotbar_open;
+    let show_winstrip_initial = !is_zen_initial && initial_state.win_strip_open;
 
-    // 1. Top Bar (30 DIPs tall, WS_POPUP exact height, AppBar-reserved when owning :47931)
+    // 1. Top Bar (30 DIPs, WS_POPUP exact height, AppBar when owning :47931)
     let top_visible = !initial_state.layout_mode.eq_ignore_ascii_case("standard");
     let topbar = spawn_surface(
         &event_loop,
@@ -293,7 +359,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
         }
     }
 
-    // 2. Left Rail (236 DIPs wide — hidden in Zen / Auto-Hide mode)
+    // 2. Left Rail (236 DIPs)
     let left_rail = spawn_surface(
         &event_loop,
         proxy.clone(),
@@ -317,7 +383,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
         win32_ops::appbar::set_exact_bounds(h, mon_x_phys, rail_y_phys, left_w_phys, rail_h_phys);
     }
 
-    // 3. Right awcopilot Sidecar (416 DIPs wide — flush right edge)
+    // 3. Right awcopilot Sidecar (416 DIPs, flush right edge)
     let right_x_phys = mon_x_phys + mon_w_phys - right_w_phys;
     let right_rail = spawn_surface(
         &event_loop,
@@ -342,7 +408,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
         win32_ops::appbar::set_exact_bounds(h, right_x_phys, rail_y_phys, right_w_phys, rail_h_phys);
     }
 
-    // 4. Radial Constellation (fullscreen transparent overlay, click-through when closed)
+    // 4. Radial Constellation (fullscreen transparent, click-through when closed)
     let radial = spawn_surface(
         &event_loop,
         proxy.clone(),
@@ -367,7 +433,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
         win32_ops::appbar::set_click_through(h, true);
     }
 
-    // 5. Workspace Switcher Popover (encasing-shell-workspace-menu.html, opens cleanly under `✦ Zen ▾`)
+    // 5. Workspace Switcher Popover (under `✦ Zen ▾`)
     let wm_x_phys = mon_x_phys + dip(6.0);
     let wm_y_phys = mon_y_phys + top_h_phys + dip(4.0);
     let wm_w_phys = dip(320.0);
@@ -395,6 +461,142 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
         win32_ops::appbar::set_exact_bounds(h, wm_x_phys, wm_y_phys, wm_w_phys, wm_h_phys);
     }
 
+    // 6. Clock Calendar Popover (centered under TopBar clock)
+    let cal_w_phys = dip(316.0);
+    let cal_h_phys = dip(346.0);
+    let cal_x_phys = mon_x_phys + (mon_w_phys - cal_w_phys) / 2;
+    let cal_y_phys = mon_y_phys + top_h_phys + dip(6.0);
+    let calendar = spawn_surface(
+        &event_loop,
+        proxy.clone(),
+        handle.port,
+        "calendar",
+        "AitherOS Calendar",
+        "/calendar",
+        cal_x_phys,
+        cal_y_phys,
+        cal_w_phys,
+        cal_h_phys,
+        true,
+        true,
+        false,
+        false,
+    )?;
+    #[cfg(windows)]
+    {
+        let h = calendar.window.hwnd();
+        win32_ops::appbar::make_dock_toolwindow(h, false);
+        win32_ops::appbar::set_exact_bounds(h, cal_x_phys, cal_y_phys, cal_w_phys, cal_h_phys);
+    }
+
+    // 7. Decision Card Bubble Toast (top-right transparent toast)
+    let bub_w_phys = dip(440.0);
+    let bub_h_phys = dip(320.0);
+    let bub_x_phys = mon_x_phys + mon_w_phys - bub_w_phys - dip(18.0);
+    let bub_y_phys = mon_y_phys + top_h_phys + dip(14.0);
+    let bubble = spawn_surface(
+        &event_loop,
+        proxy.clone(),
+        handle.port,
+        "bubble",
+        "AitherOS Decision Bubble",
+        "/bubble",
+        bub_x_phys,
+        bub_y_phys,
+        bub_w_phys,
+        bub_h_phys,
+        true,
+        true,
+        false,
+        false,
+    )?;
+    #[cfg(windows)]
+    {
+        let h = bubble.window.hwnd();
+        win32_ops::appbar::make_dock_toolwindow(h, true);
+        win32_ops::appbar::set_exact_bounds(h, bub_x_phys, bub_y_phys, bub_w_phys, bub_h_phys);
+    }
+
+    // 8. OSD HUD Pill (bottom-center transparent, always click-through)
+    let osd_w_phys = dip(360.0);
+    let osd_h_phys = dip(76.0);
+    let osd_x_phys = mon_x_phys + (mon_w_phys - osd_w_phys) / 2;
+    let osd_y_phys = mon_y_phys + mon_h_phys - taskbar_pad_phys - osd_h_phys - dip(26.0);
+    let osd = spawn_surface(
+        &event_loop,
+        proxy.clone(),
+        handle.port,
+        "osd",
+        "AitherOS OSD",
+        "/osd",
+        osd_x_phys,
+        osd_y_phys,
+        osd_w_phys,
+        osd_h_phys,
+        true,
+        true,
+        false,
+        false,
+    )?;
+    #[cfg(windows)]
+    {
+        let h = osd.window.hwnd();
+        win32_ops::appbar::make_dock_toolwindow(h, true);
+        win32_ops::appbar::set_exact_bounds(h, osd_x_phys, osd_y_phys, osd_w_phys, osd_h_phys);
+        win32_ops::appbar::set_click_through(h, true);
+    }
+
+    // 9. Bottom Action Hotbar (60 DIPs tall)
+    let hb_w_phys = ((mon_w_phys as f64) * 0.56).round() as i32;
+    let hb_x_phys = mon_x_phys + (mon_w_phys - hb_w_phys) / 2;
+    let hb_y_phys = mon_y_phys + mon_h_phys - taskbar_pad_phys - hotbar_h_phys - dip(8.0);
+    let hotbar = spawn_surface(
+        &event_loop,
+        proxy.clone(),
+        handle.port,
+        "hotbar",
+        "AitherOS Hotbar",
+        "/hotbar",
+        hb_x_phys,
+        hb_y_phys,
+        hb_w_phys,
+        hotbar_h_phys,
+        true,
+        true,
+        show_hotbar_initial,
+        false,
+    )?;
+    #[cfg(windows)]
+    {
+        let h = hotbar.window.hwnd();
+        win32_ops::appbar::make_dock_toolwindow(h, true);
+        win32_ops::appbar::set_exact_bounds(h, hb_x_phys, hb_y_phys, hb_w_phys, hotbar_h_phys);
+    }
+
+    // 10. Window Strip (30 DIPs directly below Top Bar)
+    let winstrip = spawn_surface(
+        &event_loop,
+        proxy.clone(),
+        handle.port,
+        "winstrip",
+        "AitherOS Window Strip",
+        "/winstrip",
+        mon_x_phys,
+        mon_y_phys + top_h_phys,
+        mon_w_phys,
+        winstrip_h_phys,
+        false,
+        true,
+        show_winstrip_initial,
+        false,
+    )?;
+    #[cfg(windows)]
+    {
+        let h = winstrip.window.hwnd();
+        win32_ops::appbar::make_dock_toolwindow(h, true);
+        win32_ops::appbar::set_exact_bounds(h, mon_x_phys, mon_y_phys + top_h_phys, mon_w_phys, winstrip_h_phys);
+    }
+
     let mut surfaces: HashMap<String, ManagedSurface> = HashMap::new();
     let mut win_to_role: HashMap<WindowId, String> = HashMap::new();
     for (role, surf) in [
@@ -403,19 +605,30 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
         ("right", right_rail),
         ("radial", radial),
         ("workspace-menu", workspace_menu),
+        ("calendar", calendar),
+        ("bubble", bubble),
+        ("osd", osd),
+        ("hotbar", hotbar),
+        ("winstrip", winstrip),
     ] {
         win_to_role.insert(surf.window.id(), role.to_string());
         surfaces.insert(role.to_string(), surf);
     }
 
-    // System Tray Menu matching Electron awdesk parity
+    // Full System Tray Menu matching Electron awdesk parity
     let menu = Menu::new();
     let m_radial = MenuItem::new("✦ Radial Constellation (Ctrl+Alt+R)", true, None);
     let m_zen_toggle = MenuItem::new("⇄ Toggle Zen / Command Cockpit (Ctrl+Alt+Shift+Z)", true, None);
     let m_standard = MenuItem::new("◫ Switch to Standard Desktop (Ctrl+Alt+Shift+A)", true, None);
     let m_sidecar = MenuItem::new("◧ Toggle awcopilot Sidecar (Ctrl+Alt+Shift+C)", true, None);
-    let m_left_pin = MenuItem::new("📌 Toggle Left Rail", true, None);
-    let m_mouse = MenuItem::new("✋ Cycle Mouse Mode (OFF / BROWSE / NAV)", true, None);
+    let m_left_autohide = MenuItem::new("📌 Left Rail: Auto-Hide / Pin", true, None);
+    let m_right_autohide = MenuItem::new("📌 awcopilot Sidecar: Auto-Hide / Pin", true, None);
+    let m_mouse = MenuItem::new("✋ Cycle Mouse Mode (M4+M5 cycles)", true, None);
+    let m_hotbar = MenuItem::new("▭ Toggle Bottom Hotbar", true, None);
+    let m_winstrip = MenuItem::new("▤ Toggle Window Strip", true, None);
+    let m_browser = MenuItem::new("◈ Open AitherBrowser (Native WebView2)", true, None);
+    let m_fairy = MenuItem::new("✨ Toggle 3D Fairy Companion", true, None);
+    let m_stay_awake = MenuItem::new("☕ Toggle Stay Awake", true, None);
     let m_snip = MenuItem::new("✂ Freeze-Frame Snip", true, None);
     let m_voice = MenuItem::new("◉ Talk to Aither", true, None);
     let m_inbox = MenuItem::new("Inbox & Decisions", true, None);
@@ -428,8 +641,14 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
     let id_zen = m_zen_toggle.id().0.clone();
     let id_standard = m_standard.id().0.clone();
     let id_sidecar = m_sidecar.id().0.clone();
-    let id_left_pin = m_left_pin.id().0.clone();
+    let id_left_ah = m_left_autohide.id().0.clone();
+    let id_right_ah = m_right_autohide.id().0.clone();
     let id_mouse = m_mouse.id().0.clone();
+    let id_hotbar = m_hotbar.id().0.clone();
+    let id_winstrip = m_winstrip.id().0.clone();
+    let id_browser = m_browser.id().0.clone();
+    let id_fairy = m_fairy.id().0.clone();
+    let id_stay_awake = m_stay_awake.id().0.clone();
     let id_snip = m_snip.id().0.clone();
     let id_voice = m_voice.id().0.clone();
     let id_inbox = m_inbox.id().0.clone();
@@ -438,24 +657,39 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
     let id_mesh = m_mesh.id().0.clone();
     let id_quit = m_quit.id().0.clone();
 
-    let _ = menu.append(&m_radial);
-    let _ = menu.append(&m_zen_toggle);
-    let _ = menu.append(&m_standard);
-    let _ = menu.append(&m_sidecar);
-    let _ = menu.append(&m_left_pin);
-    let _ = menu.append(&m_mouse);
+    for item in [
+        &m_radial,
+        &m_zen_toggle,
+        &m_standard,
+        &m_sidecar,
+        &m_left_autohide,
+        &m_right_autohide,
+        &m_mouse,
+    ] {
+        let _ = menu.append(item);
+    }
     let _ = menu.append(&PredefinedMenuItem::separator());
-    let _ = menu.append(&m_snip);
-    let _ = menu.append(&m_voice);
-    let _ = menu.append(&m_inbox);
+    for item in [&m_browser, &m_fairy, &m_hotbar, &m_winstrip, &m_stay_awake] {
+        let _ = menu.append(item);
+    }
     let _ = menu.append(&PredefinedMenuItem::separator());
-    let _ = menu.append(&m_mission);
-    let _ = menu.append(&m_launcher);
-    let _ = menu.append(&m_mesh);
+    for item in [&m_snip, &m_voice, &m_inbox] {
+        let _ = menu.append(item);
+    }
+    let _ = menu.append(&PredefinedMenuItem::separator());
+    for item in [&m_mission, &m_launcher, &m_mesh] {
+        let _ = menu.append(item);
+    }
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&m_quit);
 
-    let initial_waiting = fetch_waiting_count(handle.owns_47931, &handle.decisions);
+    let initial_inbox = fetch_waiting_inbox(handle.owns_47931, &handle.decisions);
+    let initial_waiting = initial_inbox.len();
+    let mut seen_decision_ids: HashSet<String> = initial_inbox
+        .iter()
+        .filter_map(|c| c.get("id").and_then(|x| x.as_str()).map(|s| s.to_string()))
+        .collect();
+
     let tooltip = format!(
         "AitherOS — {} decisions waiting · House: {}",
         initial_waiting, initial_state.house
@@ -492,11 +726,29 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
         }
     }));
 
-    // Background 5-second pulse for live telemetry + tray badge updates
+    // Win32 WH_MOUSE_LL M4+M5 Mouse Mode Chord Hook
+    #[cfg(windows)]
+    {
+        let proxy_m = proxy.clone();
+        win32_ops::appbar::start_m4_m5_mouse_hook(move || {
+            let _ = proxy_m.send_event(UserEvent::MouseChordM4M5);
+        });
+    }
+
+    // Background 4-second telemetry + decisions + windows pulse
     let proxy_tick = proxy.clone();
     std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(5));
+        std::thread::sleep(Duration::from_secs(4));
         if proxy_tick.send_event(UserEvent::PulseTick).is_err() {
+            break;
+        }
+    });
+
+    // Background 140ms lightweight edge-hover + OSD auto-hide ticker
+    let proxy_edge = proxy.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(140));
+        if proxy_edge.send_event(UserEvent::EdgeHoverTick).is_err() {
             break;
         }
     });
@@ -509,9 +761,16 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
 
     let mut radial_open = false;
     let mut workspace_menu_open = false;
+    let mut calendar_open = false;
     let mut left_visible = show_left_initial;
+    let mut left_hover_revealed = false;
     let mut right_visible = show_right_initial;
+    let mut right_hover_revealed = false;
+    let mut hotbar_visible = show_hotbar_initial;
+    let mut winstrip_visible = show_winstrip_initial;
     let mut last_badge_count = initial_waiting;
+    let mut osd_hide_at: Option<Instant> = None;
+    let mut native_browser: Option<NativeBrowserWindow> = None;
 
     event_loop.run(move |event, elwt, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -519,6 +778,27 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
         let broadcast_state = |surfs: &HashMap<String, ManagedSurface>, st_val: &Value| {
             for s in surfs.values() {
                 s.dispatch_js("shell-state", st_val);
+            }
+        };
+
+        let show_osd = |surfs: &HashMap<String, ManagedSurface>,
+                        hide_slot: &mut Option<Instant>,
+                        text: &str,
+                        sub: &str| {
+            if let Some(o) = surfs.get("osd") {
+                o.window.set_visible(true);
+                o.dispatch_js(
+                    "osd",
+                    &json!({ "text": text, "sub": sub, "durationMs": 1600 }),
+                );
+                *hide_slot = Some(Instant::now() + Duration::from_millis(1700));
+            }
+        };
+
+        let show_bubble = |surfs: &HashMap<String, ManagedSurface>, payload: Value| {
+            if let Some(b) = surfs.get("bubble") {
+                b.window.set_visible(true);
+                b.dispatch_js("bubble", &payload);
             }
         };
 
@@ -559,6 +839,37 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
             }
         };
 
+        let open_browser = |browser_slot: &mut Option<NativeBrowserWindow>, url: &str| {
+            let target = if url.trim().is_empty() {
+                "https://app.aitherium.com/one"
+            } else {
+                url.trim()
+            };
+            if let Some(ref b) = browser_slot {
+                b.window.set_visible(true);
+                b.window.set_focus();
+                let _ = b.content.load_url(target);
+                let _ = b.chrome.evaluate_script(&format!(
+                    "window.__setBrowserUrl && window.__setBrowserUrl({:?});",
+                    target
+                ));
+                return;
+            }
+            if let Ok(nb) = spawn_native_browser(
+                elwt,
+                proxy.clone(),
+                port,
+                target,
+                mon_x_phys,
+                mon_y_phys,
+                mon_w_phys,
+                mon_h_phys,
+                scale,
+            ) {
+                *browser_slot = Some(nb);
+            }
+        };
+
         let open_right_tab = |surfs: &HashMap<String, ManagedSurface>,
                               right_vis: &mut bool,
                               tab: Option<&str>| {
@@ -578,14 +889,39 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
             }
         };
 
+        let cycle_mouse_mode = |surfs: &HashMap<String, ManagedSurface>,
+                                hide_slot: &mut Option<Instant>| {
+            let next_mode = if let Ok(mut st) = state_arc.lock() {
+                st.mouse_mode = match st.mouse_mode.as_str() {
+                    "off" => "browse",
+                    "browse" => "nav",
+                    _ => "off",
+                }
+                .to_string();
+                st.mouse_mode.to_uppercase()
+            } else {
+                "OFF".to_string()
+            };
+            if let Some(top) = surfs.get("topbar") {
+                let js = format!(
+                    "var mp=document.getElementById('modePill');if(mp)mp.textContent={:?};",
+                    next_mode
+                );
+                let _ = top.webview.evaluate_script(&js);
+            }
+            show_osd(surfs, hide_slot, &format!("Mouse Mode: {next_mode}"), "M4+M5 cycles");
+        };
+
         let apply_layout_mode = |surfs: &HashMap<String, ManagedSurface>,
+                                 hide_slot: &mut Option<Instant>,
                                  mode: &str,
                                  left_vis: &mut bool,
                                  right_vis: &mut bool| {
             let m = mode.to_lowercase();
             let top_on = m != "standard";
             let is_zen = m == "zen";
-            *left_vis = m == "command";
+            let auto_hide_l = state_arc.lock().map(|s| s.auto_hide_left).unwrap_or(true);
+            *left_vis = m == "command" && !auto_hide_l;
             if is_zen || !top_on {
                 *right_vis = false;
             }
@@ -595,7 +931,6 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                 {
                     let hwnd = top.window.hwnd();
                     if top_on {
-                        let top_h_phys = (TOPBAR_HEIGHT_DIP * scale).round() as i32;
                         if owns_47931 {
                             win32_ops::appbar::reserve_edge(
                                 hwnd,
@@ -627,13 +962,19 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                 r.window.set_visible(*right_vis);
             }
             if let Ok(mut st) = state_arc.lock() {
-                st.layout_mode = m;
+                st.layout_mode = m.clone();
                 st.left_open = *left_vis;
                 st.right_open = *right_vis;
                 save_persisted_state(&st);
                 let v = st.to_electron_json();
                 broadcast_state(surfs, &v);
             }
+            let label = match m.as_str() {
+                "zen" => "Zen Mode",
+                "standard" => "Standard Desktop",
+                _ => "Command Cockpit",
+            };
+            show_osd(surfs, hide_slot, label, "AitherOS Layout");
         };
 
         let set_radial_open = |surfs: &HashMap<String, ManagedSurface>, open: bool, flag: &mut bool| {
@@ -664,22 +1005,60 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                 }
             };
 
+        let set_calendar_open = |surfs: &HashMap<String, ManagedSurface>, open: bool, flag: &mut bool| {
+            *flag = open;
+            if let Some(cal) = surfs.get("calendar") {
+                cal.window.set_visible(open);
+                if open {
+                    cal.window.set_focus();
+                    cal.dispatch_js("theme", &load_theme());
+                }
+            }
+        };
+
         match event {
             Event::WindowEvent {
                 window_id,
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
+                if let Some(ref nb) = native_browser {
+                    if nb.window.id() == window_id {
+                        nb.window.set_visible(false);
+                        return;
+                    }
+                }
                 if let Some(role) = win_to_role.get(&window_id).cloned() {
                     if let Some(s) = surfaces.get(&role) {
                         s.window.set_visible(false);
                     }
-                    if role == "right" {
-                        right_visible = false;
-                    } else if role == "left" {
-                        left_visible = false;
-                    } else if role == "workspace-menu" {
-                        workspace_menu_open = false;
+                    match role.as_str() {
+                        "right" => right_visible = false,
+                        "left" => left_visible = false,
+                        "workspace-menu" => workspace_menu_open = false,
+                        "calendar" => calendar_open = false,
+                        _ => {}
+                    }
+                }
+            }
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::Resized(new_size),
+                ..
+            } => {
+                if let Some(ref nb) = native_browser {
+                    if nb.window.id() == window_id {
+                        let ch = (BROWSER_CHROME_DIP * scale).round() as u32;
+                        let w = new_size.width.max(320);
+                        let h = new_size.height.max(ch + 100);
+                        let _ = nb.chrome.set_bounds(Rect {
+                            position: PhysicalPosition::new(0, 0).into(),
+                            size: PhysicalSize::new(w, ch).into(),
+                        });
+                        let _ = nb.content.set_bounds(Rect {
+                            position: PhysicalPosition::new(0, ch as i32).into(),
+                            size: PhysicalSize::new(w, h.saturating_sub(ch)).into(),
+                        });
                     }
                 }
             }
@@ -691,14 +1070,109 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                 if let Some(role) = win_to_role.get(&window_id) {
                     if role == "workspace-menu" && workspace_menu_open {
                         set_workspace_menu_open(&surfaces, false, &mut workspace_menu_open);
+                    } else if role == "calendar" && calendar_open {
+                        set_calendar_open(&surfaces, false, &mut calendar_open);
+                    }
+                }
+            }
+            Event::UserEvent(UserEvent::MouseChordM4M5) => {
+                cycle_mouse_mode(&surfaces, &mut osd_hide_at);
+            }
+            Event::UserEvent(UserEvent::EdgeHoverTick) => {
+                if let Some(deadline) = osd_hide_at {
+                    if Instant::now() >= deadline {
+                        osd_hide_at = None;
+                        if let Some(o) = surfaces.get("osd") {
+                            o.window.set_visible(false);
+                        }
+                    }
+                }
+                #[cfg(windows)]
+                if let Some((cx, cy)) = win32_ops::appbar::get_cursor_pos() {
+                    let (auto_l, auto_r, is_std) = state_arc
+                        .lock()
+                        .map(|s| {
+                            (
+                                s.auto_hide_left,
+                                s.auto_hide_right,
+                                s.layout_mode.eq_ignore_ascii_case("standard"),
+                            )
+                        })
+                        .unwrap_or((true, false, false));
+                    if !is_std && cy > mon_y_phys + top_h_phys {
+                        // Left edge hover reveal/hide
+                        if auto_l {
+                            if cx <= mon_x_phys + 3 && !left_visible {
+                                left_visible = true;
+                                left_hover_revealed = true;
+                                if let Some(l) = surfaces.get("left") {
+                                    l.window.set_visible(true);
+                                }
+                            } else if left_hover_revealed && cx > mon_x_phys + left_w_phys + 48 {
+                                left_visible = false;
+                                left_hover_revealed = false;
+                                if let Some(l) = surfaces.get("left") {
+                                    l.window.set_visible(false);
+                                }
+                            }
+                        }
+                        // Right edge hover reveal/hide
+                        if auto_r {
+                            if cx >= mon_x_phys + mon_w_phys - 4 && !right_visible {
+                                right_visible = true;
+                                right_hover_revealed = true;
+                                if let Some(r) = surfaces.get("right") {
+                                    r.window.set_visible(true);
+                                }
+                            } else if right_hover_revealed
+                                && cx < mon_x_phys + mon_w_phys - right_w_phys - 48
+                            {
+                                right_visible = false;
+                                right_hover_revealed = false;
+                                if let Some(r) = surfaces.get("right") {
+                                    r.window.set_visible(false);
+                                }
+                            }
+                        }
                     }
                 }
             }
             Event::UserEvent(UserEvent::PulseTick) => {
-                let waiting = fetch_waiting_count(owns_47931, &decisions_arc);
+                let inbox = fetch_waiting_inbox(owns_47931, &decisions_arc);
+                let waiting = inbox.len();
+                // Auto-pop Decision Card Bubble when a brand-new decision arrives
+                for card in &inbox {
+                    if let Some(cid) = card.get("id").and_then(|x| x.as_str()) {
+                        if !cid.is_empty() && seen_decision_ids.insert(cid.to_string()) {
+                            show_bubble(
+                                &surfaces,
+                                json!({
+                                    "cardId": cid,
+                                    "title": card.get("title").and_then(|x| x.as_str()).unwrap_or("Decision Waiting"),
+                                    "text": card.get("summary").and_then(|x| x.as_str()).unwrap_or(""),
+                                    "spirit": card.get("agent").and_then(|x| x.as_str()).unwrap_or("aither"),
+                                    "facts": card.get("facts").cloned().unwrap_or_else(|| json!([])),
+                                    "options": card.get("options").cloned().unwrap_or_else(|| json!([])),
+                                    "persistent": true
+                                }),
+                            );
+                            break;
+                        }
+                    }
+                }
+
                 let telem = fetch_host_telemetry_cached(&cache_arc, false);
                 for s in surfaces.values() {
                     s.dispatch_js("telemetry-update", &telem);
+                }
+                if hotbar_visible || winstrip_visible {
+                    let wins = win32_ops::list_open_windows();
+                    if let Some(hb) = surfaces.get("hotbar") {
+                        hb.dispatch_js("windows-changed", &wins);
+                    }
+                    if let Some(ws) = surfaces.get("winstrip") {
+                        ws.dispatch_js("windows-changed", &wins);
+                    }
                 }
                 let house = state_arc
                     .lock()
@@ -721,6 +1195,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                     set_radial_open(&surfaces, !radial_open, &mut radial_open);
                 } else if id == hk_sidecar.id() {
                     right_visible = !right_visible;
+                    right_hover_revealed = false;
                     if let Some(s) = surfaces.get("right") {
                         s.window.set_visible(right_visible);
                         if right_visible {
@@ -740,6 +1215,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                         .unwrap_or(true);
                     apply_layout_mode(
                         &surfaces,
+                        &mut osd_hide_at,
                         if cur_zen { "command" } else { "zen" },
                         &mut left_visible,
                         &mut right_visible,
@@ -751,6 +1227,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                         .unwrap_or(false);
                     apply_layout_mode(
                         &surfaces,
+                        &mut osd_hide_at,
                         if cur_std { "zen" } else { "standard" },
                         &mut left_visible,
                         &mut right_visible,
@@ -771,34 +1248,114 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                         .unwrap_or(true);
                     apply_layout_mode(
                         &surfaces,
+                        &mut osd_hide_at,
                         if cur_zen { "command" } else { "zen" },
                         &mut left_visible,
                         &mut right_visible,
                     );
                 } else if id == id_standard {
-                    apply_layout_mode(&surfaces, "standard", &mut left_visible, &mut right_visible);
+                    apply_layout_mode(
+                        &surfaces,
+                        &mut osd_hide_at,
+                        "standard",
+                        &mut left_visible,
+                        &mut right_visible,
+                    );
                 } else if id == id_sidecar {
                     right_visible = !right_visible;
+                    right_hover_revealed = false;
                     if let Some(s) = surfaces.get("right") {
                         s.window.set_visible(right_visible);
                         if right_visible {
                             s.window.set_focus();
                         }
                     }
-                } else if id == id_left_pin {
-                    left_visible = !left_visible;
-                    if let Some(s) = surfaces.get("left") {
-                        s.window.set_visible(left_visible);
+                } else if id == id_left_ah {
+                    let next = if let Ok(mut st) = state_arc.lock() {
+                        st.auto_hide_left = !st.auto_hide_left;
+                        save_persisted_state(&st);
+                        st.auto_hide_left
+                    } else {
+                        true
+                    };
+                    left_visible = !next;
+                    if let Some(l) = surfaces.get("left") {
+                        l.window.set_visible(left_visible);
                     }
+                    show_osd(
+                        &surfaces,
+                        &mut osd_hide_at,
+                        if next { "Left Rail: Auto-Hide" } else { "Left Rail: Pinned" },
+                        "Hover left screen edge",
+                    );
+                } else if id == id_right_ah {
+                    let next = if let Ok(mut st) = state_arc.lock() {
+                        st.auto_hide_right = !st.auto_hide_right;
+                        save_persisted_state(&st);
+                        st.auto_hide_right
+                    } else {
+                        false
+                    };
+                    show_osd(
+                        &surfaces,
+                        &mut osd_hide_at,
+                        if next { "Sidecar: Auto-Hide" } else { "Sidecar: Pinned" },
+                        "Hover right screen edge",
+                    );
                 } else if id == id_mouse {
-                    if let Ok(mut st) = state_arc.lock() {
-                        st.mouse_mode = match st.mouse_mode.as_str() {
-                            "off" => "browse",
-                            "browse" => "nav",
-                            _ => "off",
+                    cycle_mouse_mode(&surfaces, &mut osd_hide_at);
+                } else if id == id_hotbar {
+                    hotbar_visible = !hotbar_visible;
+                    if let Some(hb) = surfaces.get("hotbar") {
+                        hb.window.set_visible(hotbar_visible);
+                        if hotbar_visible {
+                            hb.dispatch_js("windows-changed", &win32_ops::list_open_windows());
                         }
-                        .to_string();
                     }
+                    if let Ok(mut st) = state_arc.lock() {
+                        st.hotbar_open = hotbar_visible;
+                        save_persisted_state(&st);
+                        let v = st.to_electron_json();
+                        broadcast_state(&surfaces, &v);
+                    }
+                } else if id == id_winstrip {
+                    winstrip_visible = !winstrip_visible;
+                    if let Some(ws) = surfaces.get("winstrip") {
+                        ws.window.set_visible(winstrip_visible);
+                        if winstrip_visible {
+                            ws.dispatch_js("windows-changed", &win32_ops::list_open_windows());
+                        }
+                    }
+                    if let Ok(mut st) = state_arc.lock() {
+                        st.win_strip_open = winstrip_visible;
+                        save_persisted_state(&st);
+                        let v = st.to_electron_json();
+                        broadcast_state(&surfaces, &v);
+                    }
+                } else if id == id_browser {
+                    open_browser(&mut native_browser, "https://app.aitherium.com/one");
+                } else if id == id_fairy {
+                    let on = win32_ops::toggle_fairies_companion();
+                    show_osd(
+                        &surfaces,
+                        &mut osd_hide_at,
+                        if on { "3D Fairy Companion: ON" } else { "3D Fairy Companion: OFF" },
+                        "Zero-Electron WebView2 Stage",
+                    );
+                } else if id == id_stay_awake {
+                    let on = if let Ok(mut st) = state_arc.lock() {
+                        st.stay_awake = !st.stay_awake;
+                        win32_ops::set_stay_awake(st.stay_awake);
+                        st.stay_awake
+                    } else {
+                        false
+                    };
+                    show_osd(
+                        &surfaces,
+                        &mut osd_hide_at,
+                        if on { "Stay Awake: ON" } else { "Stay Awake: OFF" },
+                        "Display & Sleep Lock",
+                    );
                 } else if id == id_snip {
                     win32_ops::open_snip();
                 } else if id == id_voice {
@@ -841,6 +1398,27 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                 if let Ok(v) = serde_json::from_str::<Value>(&raw) {
                     let typ = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
                     match typ {
+                        "browser:ctl" => {
+                            let act = v.get("action").and_then(|x| x.as_str()).unwrap_or("");
+                            let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("");
+                            if let Some(ref nb) = native_browser {
+                                match act {
+                                    "navigate" if !url.is_empty() => {
+                                        let _ = nb.content.load_url(url);
+                                    }
+                                    "back" => {
+                                        let _ = nb.content.evaluate_script("history.back();");
+                                    }
+                                    "forward" => {
+                                        let _ = nb.content.evaluate_script("history.forward();");
+                                    }
+                                    "reload" => {
+                                        let _ = nb.content.evaluate_script("location.reload();");
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
                         "radial:close" => set_radial_open(&surfaces, false, &mut radial_open),
                         "shell:workspace-menu" => {
                             set_workspace_menu_open(
@@ -854,17 +1432,35 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                         }
                         "shell:set-layout" => {
                             let mode = v.get("mode").and_then(|x| x.as_str()).unwrap_or("zen");
-                            apply_layout_mode(&surfaces, mode, &mut left_visible, &mut right_visible);
+                            apply_layout_mode(
+                                &surfaces,
+                                &mut osd_hide_at,
+                                mode,
+                                &mut left_visible,
+                                &mut right_visible,
+                            );
                             set_workspace_menu_open(&surfaces, false, &mut workspace_menu_open);
                         }
                         "shell:set-ui-shell" => {
-                            apply_layout_mode(&surfaces, "command", &mut left_visible, &mut right_visible);
+                            apply_layout_mode(
+                                &surfaces,
+                                &mut osd_hide_at,
+                                "command",
+                                &mut left_visible,
+                                &mut right_visible,
+                            );
                             set_workspace_menu_open(&surfaces, false, &mut workspace_menu_open);
                         }
                         "shell:toggle-left-overlay" => {
                             left_visible = !left_visible;
                             if let Some(s) = surfaces.get("left") {
                                 s.window.set_visible(left_visible);
+                            }
+                        }
+                        "shell:inbox-refresh" => {
+                            if let Some(b) = surfaces.get("bubble") {
+                                b.dispatch_js("bubble-resolved", &v);
+                                b.window.set_visible(false);
                             }
                         }
                         "shell:theme-changed" => {
@@ -893,32 +1489,76 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                             let arg = v.get("arg");
                             match cmd {
                                 "radial.open" => set_radial_open(&surfaces, !radial_open, &mut radial_open),
+                                "browser.open" => {
+                                    let u = arg
+                                        .and_then(|a| {
+                                            a.as_str()
+                                                .or_else(|| a.get("url").and_then(|x| x.as_str()))
+                                        })
+                                        .unwrap_or("https://app.aitherium.com/one");
+                                    open_browser(&mut native_browser, u);
+                                }
+                                "fairy.toggle" | "avatar.toggle" => {
+                                    let on = win32_ops::toggle_fairies_companion();
+                                    show_osd(
+                                        &surfaces,
+                                        &mut osd_hide_at,
+                                        if on { "3D Fairy Companion: ON" } else { "3D Fairy Companion: OFF" },
+                                        "Zero-Electron WebView2 Stage",
+                                    );
+                                }
                                 "files.open" => win32_ops::open_files(),
-                                "app.strata" => win32_ops::open_url("https://app.aitherium.com/solo?app=strata"),
+                                "app.strata" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=strata"),
                                 "terminal.open" => {
                                     let title = arg.and_then(|a| a.get("title")).and_then(|x| x.as_str());
                                     win32_ops::open_terminal(false, title);
                                 }
                                 "terminal.pwsh" => win32_ops::open_terminal(true, None),
                                 "snip.region" | "capture.markup" | "shell.capture-markup" => win32_ops::open_snip(),
-                                "input.key.volume_up" => { let _ = win32_ops::adjust_volume(5); }
-                                "input.key.volume_down" => { let _ = win32_ops::adjust_volume(-5); }
-                                "input.key.volume_mute" => { let _ = win32_ops::toggle_volume_mute(); }
-                                "audio.mic.mute" => { let _ = win32_ops::toggle_mic_mute(); }
+                                "input.key.volume_up" => {
+                                    let res = win32_ops::adjust_volume(5);
+                                    if let Some(vol) = res.get("volume").and_then(|x| x.as_i64()) {
+                                        show_osd(&surfaces, &mut osd_hide_at, &format!("Volume {vol}%"), "Speaker");
+                                    }
+                                }
+                                "input.key.volume_down" => {
+                                    let res = win32_ops::adjust_volume(-5);
+                                    if let Some(vol) = res.get("volume").and_then(|x| x.as_i64()) {
+                                        show_osd(&surfaces, &mut osd_hide_at, &format!("Volume {vol}%"), "Speaker");
+                                    }
+                                }
+                                "input.key.volume_mute" => {
+                                    let res = win32_ops::toggle_volume_mute();
+                                    let muted = res.get("muted").and_then(|x| x.as_bool()).unwrap_or(false);
+                                    show_osd(
+                                        &surfaces,
+                                        &mut osd_hide_at,
+                                        if muted { "Speaker Muted" } else { "Speaker Live" },
+                                        "CoreAudio",
+                                    );
+                                }
+                                "audio.mic.mute" => {
+                                    let res = win32_ops::toggle_mic_mute();
+                                    let muted = res.get("micMuted").and_then(|x| x.as_bool()).unwrap_or(false);
+                                    show_osd(
+                                        &surfaces,
+                                        &mut osd_hide_at,
+                                        if muted { "Mic Muted" } else { "Mic Live" },
+                                        "CoreAudio",
+                                    );
+                                }
                                 "input.dictate" | "shell.voice-route" | "voice.route" => {
                                     open_right_tab(&surfaces, &mut right_visible, Some("connect"));
                                 }
-                                "shell.xr" => win32_ops::open_url("https://app.aitherium.com/solo?app=xr"),
-                                "shell.handcam" => win32_ops::open_url("https://app.aitherium.com/solo?app=xr&mode=handcam"),
+                                "shell.xr" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=xr"),
+                                "shell.handcam" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=xr&mode=handcam"),
                                 "shell.system" | "shell.model-posture" => {
                                     open_right_tab(&surfaces, &mut right_visible, Some("system"));
                                 }
                                 "shell.harness" | "shell.ops" | "shell.c2" => {
                                     open_right_tab(&surfaces, &mut right_visible, Some("harness"));
                                 }
-                                "inbox.open" => {
-                                    open_right_tab(&surfaces, &mut right_visible, Some("inbox"));
-                                }
+                                "inbox.open" => open_right_tab(&surfaces, &mut right_visible, Some("inbox")),
                                 "shell.relay" | "app.relay" => {
                                     open_right_tab(&surfaces, &mut right_visible, Some("relay"));
                                 }
@@ -937,8 +1577,17 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                                         s.window.set_visible(false);
                                     }
                                 }
-                                "shell.zen" => apply_layout_mode(&surfaces, "zen", &mut left_visible, &mut right_visible),
-                                "shell.off" => apply_layout_mode(&surfaces, "standard", &mut left_visible, &mut right_visible),
+                                "shell.hotbar" => {
+                                    hotbar_visible = !hotbar_visible;
+                                    if let Some(hb) = surfaces.get("hotbar") {
+                                        hb.window.set_visible(hotbar_visible);
+                                        if hotbar_visible {
+                                            hb.dispatch_js("windows-changed", &win32_ops::list_open_windows());
+                                        }
+                                    }
+                                }
+                                "shell.zen" => apply_layout_mode(&surfaces, &mut osd_hide_at, "zen", &mut left_visible, &mut right_visible),
+                                "shell.off" => apply_layout_mode(&surfaces, &mut osd_hide_at, "standard", &mut left_visible, &mut right_visible),
                                 "shell.layout-toggle" => {
                                     let cur_zen = state_arc
                                         .lock()
@@ -946,36 +1595,28 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                                         .unwrap_or(true);
                                     apply_layout_mode(
                                         &surfaces,
+                                        &mut osd_hide_at,
                                         if cur_zen { "command" } else { "zen" },
                                         &mut left_visible,
                                         &mut right_visible,
                                     );
                                 }
-                                "shell.mouse-cycle" => {
-                                    let next_mode = if let Ok(mut st) = state_arc.lock() {
-                                        st.mouse_mode = match st.mouse_mode.as_str() {
-                                            "off" => "browse",
-                                            "browse" => "nav",
-                                            _ => "off",
-                                        }
-                                        .to_string();
-                                        st.mouse_mode.to_uppercase()
-                                    } else {
-                                        "OFF".to_string()
-                                    };
-                                    if let Some(top) = surfaces.get("topbar") {
-                                        let js = format!(
-                                            "var mp=document.getElementById('modePill');if(mp)mp.textContent={:?};",
-                                            next_mode
-                                        );
-                                        let _ = top.webview.evaluate_script(&js);
+                                "shell.mouse-cycle" => cycle_mouse_mode(&surfaces, &mut osd_hide_at),
+                                "app.calendar" => set_calendar_open(&surfaces, !calendar_open, &mut calendar_open),
+                                "calendar.close" => set_calendar_open(&surfaces, false, &mut calendar_open),
+                                "app.calendar.web" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=calendar"),
+                                "bubble.close" | "bubble.dismiss" => {
+                                    if let Some(b) = surfaces.get("bubble") {
+                                        b.window.set_visible(false);
                                     }
                                 }
-                                "app.calendar" | "app.calendar.web" => {
-                                    win32_ops::open_url("https://app.aitherium.com/solo?app=calendar");
+                                "app.launch" => {
+                                    if let Some(tgt) = arg.and_then(|a| a.get("target")).and_then(|x| x.as_str()) {
+                                        win32_ops::open_url(tgt);
+                                    }
                                 }
                                 "shell.user-hub" | "app.profile" | "app.aitherone" | "console.open" => {
-                                    win32_ops::open_url("https://app.aitherium.com/one");
+                                    open_browser(&mut native_browser, "https://app.aitherium.com/one");
                                 }
                                 "settings.open" | "app.cmdctr" | "mission-control" => {
                                     open_panel(
@@ -998,6 +1639,11 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                                         760.0,
                                         600.0,
                                     );
+                                }
+                                "launcher.close" => {
+                                    if let Some(s) = surfaces.get("launcher") {
+                                        s.window.set_visible(false);
+                                    }
                                 }
                                 "mesh.open" | "mesh" => {
                                     open_panel(
@@ -1022,6 +1668,35 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                                     );
                                 }
                                 "power.lock" | "app.lock" => win32_ops::lock_workstation(),
+                                "power.sleep" => win32_ops::sleep_workstation(),
+                                "power.hibernate" => win32_ops::hibernate_workstation(),
+                                "power.settings" => win32_ops::open_power_settings(),
+                                "power.stay-awake" => {
+                                    let on = if let Ok(mut st) = state_arc.lock() {
+                                        st.stay_awake = !st.stay_awake;
+                                        win32_ops::set_stay_awake(st.stay_awake);
+                                        st.stay_awake
+                                    } else {
+                                        false
+                                    };
+                                    show_osd(
+                                        &surfaces,
+                                        &mut osd_hide_at,
+                                        if on { "Stay Awake: ON" } else { "Stay Awake: OFF" },
+                                        "Display & Sleep Lock",
+                                    );
+                                }
+                                c if c.starts_with("wol.wake:") => {
+                                    let target = c.trim_start_matches("wol.wake:").trim();
+                                    let res = win32_ops::send_wol_magic_packet(&aither_home(), target);
+                                    let ok = res.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                                    let msg = if ok {
+                                        format!("WoL Magic Packet → {target}")
+                                    } else {
+                                        format!("WoL failed: {target}")
+                                    };
+                                    show_osd(&surfaces, &mut osd_hide_at, &msg, "Fleet Power");
+                                }
                                 "quit" => {
                                     #[cfg(windows)]
                                     win32_ops::appbar::unregister_all();
@@ -1029,10 +1704,10 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                                 }
                                 other => {
                                     if other.starts_with("http://") || other.starts_with("https://") {
-                                        win32_ops::open_url(other);
+                                        open_browser(&mut native_browser, other);
                                     } else if let Some(u) = arg.and_then(|a| a.as_str()) {
                                         if u.starts_with("http://") || u.starts_with("https://") {
-                                            win32_ops::open_url(u);
+                                            open_browser(&mut native_browser, u);
                                         }
                                     }
                                 }
