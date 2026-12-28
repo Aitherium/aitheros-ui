@@ -1753,9 +1753,9 @@ function ensureAvatarOnScreen(win) {
 }
 
 function showOverlay({ focus = false } = {}) {
-  // Excised for customer tenant installs (awnix parity, 2026-12-03): the legacy
+  // Excised for customer / GargBot installs (awnix0 parity, 2026-12-03): the legacy
   // floating avatar menu window must never open or come back on customer desks.
-  if (deskPostureState.customer || process.argv.includes("--tenant-shell")) return;
+  if (deskPostureState.customer || process.argv.includes("--gargbot")) return;
   const window = createWindow();
   // Fairy mode (owner 2026-11-06: "awdesk keeps spawning these avatars when I am
   // intending to switch to FAIRIES"). ~20 AUTOMATIC callers -- the room stage, the
@@ -1820,7 +1820,7 @@ function showOverlay({ focus = false } = {}) {
  *  modes `both`/`swarm` (owner 2026-11-20) are the declared exception: the body and
  *  the ONE fairy cluster stand together, so showOverlay's stand-down must not run. */
 function showBodyDirect() {
-  if (deskPostureState.customer || process.argv.includes("--tenant-shell")) return;
+  if (deskPostureState.customer || process.argv.includes("--gargbot")) return;
   const win = createWindow();
   if (!avatarRendererReady) {
     avatarPendingShow = true;
@@ -2676,7 +2676,7 @@ function sendBubble(slotId, text, { muted = false, durationMs = 0 } = {}) {
     : Math.max(5000, Math.min(18000, Math.round(body.length * 65 + 2800)));
 
   // Route spoken lines through the unified Aither Fairy Card (encasing-shell-bubble.html,
-  // 1:1 parity with awnix) instead of a disembodied SpeechBubbleView box floating in mid-air.
+  // 1:1 parity with awnix0) instead of a disembodied SpeechBubbleView box floating in mid-air.
   if (encasingShell && typeof encasingShell.showBubble === "function") {
     try {
       encasingShell.showBubble(body, ttl, {
@@ -3549,7 +3549,7 @@ async function setCompanionMode(mode) {
 // "I can see, talk to and interact with EVERY agent I run, as a fairy swarm and as full
 // avatars." One live roster (agent-roster-live.cjs reads the awdiscord bots, Genesis, the
 // harness sessions and the remote endpoints), one cluster (the orb's own swarm window), one
-// stage (this file's avatar window, a slot per grown agent) and the companion 2D goblin.
+// stage (this file's avatar window, a slot per grown agent) and GargBot's 2D goblin.
 /** The body under the pointer / the selected one, as the avatar window's pixel pick reports it. */
 let avatarPickState = { hover: null, selected: null, at: 0 };
 /** The last click-through verdict the avatar window sent (true = it takes clicks right now). */
@@ -3564,7 +3564,7 @@ function getGoblin() {
   if (goblinInstance) return goblinInstance;
   goblinInstance = require("./goblin-window.cjs").createGoblin({
     electron: { BrowserWindow, screen },
-    onDismissRequest: () => { void getSwarmHost().setAgentForm("goblin", "fairy"); },
+    onDismissRequest: () => { void getSwarmHost().setAgentForm("gargbot", "fairy"); },
     onChange: (state) => {
       try { getSwarmHost().goblinChanged(state); } catch { /* the swarm is cosmetic */ }
       if (tray) refreshTrayMenu();
@@ -3576,7 +3576,7 @@ function getGoblin() {
     // Only the goblin's own window may send it back (review of #96).
     const win = getGoblin().window && getGoblin().window();
     if (!win || win.isDestroyed() || event.sender !== win.webContents) return; // fails closed (review of #96)
-    void getSwarmHost().setAgentForm("goblin", "fairy");
+    void getSwarmHost().setAgentForm("gargbot", "fairy");
   });
   return goblinInstance;
 }
@@ -3825,7 +3825,7 @@ async function swarmApi(req = {}) {
     }
     case "visemes":      return host.visemes(req.agent, req.weights === undefined ? null : req.weights, req.ttlMs);
     case "goblin":
-      return host.setAgentForm("goblin", req.on === false ? "fairy" : "avatar");
+      return host.setAgentForm("gargbot", req.on === false ? "fairy" : "avatar");
     case "perceive":
       return host.perceive(req.agent, req.view);
     case "act": {
@@ -3849,7 +3849,7 @@ async function swarmApi(req = {}) {
     case "look":
       return host.lookAt(req.agent, req.point === undefined ? undefined : req.point);
     case "register":
-      // The companion web overlay (or any page in the desk) names the goblin / agents it shows: they join
+      // GargBot's web overlay (or any page in the desk) names the goblin / agents it shows: they join
       // THIS roster, deduped by agent identity (one cluster). agents: [] forgets the source.
       return host.registerOverlay(req.source, req.agents);
     case "view":
@@ -3953,7 +3953,7 @@ function swarmTrayRows() {
       { label: "Fairy layout", submenu: swarmLayoutTrayRows(run) },
       { type: "separator" },
       { label: "Stage: join every grown agent", click: () => {
-        const bodies = state.bodies.map((b) => b.agent).filter((a) => a !== "goblin");
+        const bodies = state.bodies.map((b) => b.agent).filter((a) => a !== "gargbot");
         for (let i = 1; i < bodies.length; i += 1) swarmApi({ action: "stage", op: "join", agent: bodies[i], target: bodies[0] }).catch(() => {});
       } },
       { label: "Stage: split them apart", click: () => { for (const b of state.bodies) swarmApi({ action: "stage", op: "leave", agent: b.agent }).catch(() => {}); } },
@@ -4214,9 +4214,12 @@ function feedFairyCards() {
 
 function syncNeedsYouChip() {
   feedFairyCards();
+  // When the Encasing Shell Top Bar is active, its built-in red inbox badge owns attention
+  // counts — never float the duplicate red "Needs you" banner over the Top Bar or windows.
+  const shellOwnsBadge = Boolean(encasingShell && typeof encasingShell.isActive === "function" && encasingShell.isActive());
   // The fairy cluster carries needs-you cards in either companion mode (2026-11-16);
   // the separate needs-you chip is only for a desk whose cluster is off.
-  if (companionMode() === "fairy" || (() => { try { return orbWindow.carriesCards(); } catch { return false; } })()) {
+  if (shellOwnsBadge || companionMode() === "fairy" || (() => { try { return orbWindow.carriesCards(); } catch { return false; } })()) {
     try {
       const first = needsYou[0];
       orbWindow.setAttention(needsYou.length, first && (first.title || first.why || null));
@@ -4391,10 +4394,22 @@ function storeSecretViaAdk(secretName, value) {
 }
 
 function resolveAitherSecretScript() {
-  const override = String(
-    process.env.AWDESK_AITHER_SECRET_SCRIPT || process.env.AITHER_SECRET_TOOL || "",
-  ).trim();
+  const override = String(process.env.AWDESK_AITHER_SECRET_SCRIPT || "").trim();
   if (override && fs.existsSync(override)) return override;
+  const rel = ["AitherOS", "dev", "tools", "aither_secret.py"];
+  let dir = __dirname;
+  for (let i = 0; dir && i < 6; i += 1) {
+    const cand = path.join(dir, ...rel);
+    try { if (fs.existsSync(cand)) return cand; } catch { /* ignore */ }
+    const up = path.dirname(dir);
+    if (up === dir) break;
+    dir = up;
+  }
+  const envRoots = [process.env.AITHEROS_ROOT, process.env.AITHER_REPO_ROOT, process.env.AITHEROS_REPO_ROOT].filter(Boolean);
+  for (const root of envRoots) {
+    const fb = path.join(root, ...rel);
+    try { if (fs.existsSync(fb)) return fb; } catch { /* ignore */ }
+  }
   return "";
 }
 
@@ -4405,7 +4420,7 @@ function storeSecretViaPlatformVault(secretName, value) {
     }
     const script = resolveAitherSecretScript();
     if (!script) {
-      return resolve({ ok: false, error: "platform secret vault helper not configured (set AITHER_SECRET_TOOL)" });
+      return resolve({ ok: false, error: "aither_secret.py not found" });
     }
     const { spawn } = require("node:child_process");
     let python = "python";
@@ -4432,13 +4447,13 @@ function storeSecretViaPlatformVault(secretName, value) {
     child.stdin.on("error", () => { /* reported via close/error */ });
     child.on("error", (err) => {
       clearTimeout(timer);
-      resolve({ ok: false, error: err && err.message ? err.message : "secret vault helper spawn failed" });
+      resolve({ ok: false, error: err && err.message ? err.message : "aither_secret.py spawn failed" });
     });
     child.on("close", (code) => {
       clearTimeout(timer);
       if (code === 0) return resolve({ ok: true, target: "aither-secrets" });
       const raw = (errText || out).split(value).join("[redacted]").trim().slice(0, 180);
-      resolve({ ok: false, error: raw || `secret vault helper exited ${code}` });
+      resolve({ ok: false, error: raw || `aither_secret.py exited ${code}` });
     });
     try {
       child.stdin.write(String(value));
@@ -5415,7 +5430,7 @@ const voiceAsk = require("./voice-ask.cjs").createVoiceAsk({
 });
 
 // Track which decision card voiceAsk is currently waiting on so if the owner
-// answers that card on another device (Windows PC <-> awnix), the remote Desk
+// answers that card on another device (Windows PC <-> awnix0), the remote Desk
 // immediately cancels the 90s voice wait and dismisses the whisper card instead
 // of timing out with "I did not get that (no answer within 90s)".
 let voiceAskCardId = null;
@@ -9508,7 +9523,6 @@ function startPhoneLink() {
         const meshCfg = JSON.parse(fs.readFileSync(path.join(require("node:os").homedir(), ".aither", "mesh.json"), "utf8"));
         const cfgPeers = [
           ...(Array.isArray(meshCfg?.primary_peers) ? meshCfg.primary_peers : []),
-          ...(Array.isArray(meshCfg?.peers) ? meshCfg.peers.map((p) => (typeof p === "string" ? p : (p?.url || p?.host || p?.ip || ""))) : []),
           ...(Array.isArray(meshCfg?.nodes) ? meshCfg.nodes.map((n) => (typeof n === "string" ? n : (n?.url || n?.host || n?.ip || ""))) : []),
         ].filter(Boolean);
         for (const p of cfgPeers) knownMeshPeers.push(String(p).trim());
@@ -9851,8 +9865,8 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
       createFleetWindow();
       return;
     }
-    if (argv.includes("--tenant-shell")) {
-      encasingShell.openTenantShell();
+    if (argv.includes("--gargbot")) {
+      encasingShell.openGargbot();
       return;
     }
     if (argv.includes("--hotbar")) {
@@ -9939,7 +9953,7 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
     deadAccels.clear();
     for (const k of Object.keys(liveAccels)) delete liveAccels[k];
     for (const { id, accel, electron: key, fallback } of commandRegistry.shortcuts(loadHotkeyOverrides())) {
-      // On Windows, native DeskMouseHook owns Alt+Space -> Radial (awnix parity) when enabled,
+      // On Windows, native DeskMouseHook owns Alt+Space -> Radial (awnix0 parity) when enabled,
       // so skip Electron's globalShortcut for Alt+Space to avoid stealing it from the hook.
       if (process.platform === "win32" && String(key || "").toLowerCase() === "alt+space") {
         const b = ensureDesktopRightHook().getInputBindings();
@@ -9948,7 +9962,7 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
       // A desk hotkey while Ctrl+Alt is held is a CHORD, not hold-to-draw (ink-hold.cjs).
       const onPress = () => {
         try { require("./ink-window.cjs").noteHotkey(); } catch { /* ink not loaded */ }
-        if (id === "avatar.toggle" && encasingShell && (encasingShell.isActive?.() || deskPostureState.customer || process.argv.includes("--tenant-shell"))) {
+        if (id === "avatar.toggle" && encasingShell && (encasingShell.isActive?.() || deskPostureState.customer || process.argv.includes("--gargbot"))) {
           void encasingShell.toggleZen().then(() => refreshTrayMenu());
           return;
         }
@@ -10019,7 +10033,7 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
       if (!hooked.ok) console.warn(`[desk] desktop ring hook: ${hooked.error}`);
     }
     // Room Ear Arbitration (UDP :47942): coordinates active mic/voice ownership across
-    // desktop workstation and laptop peers so only one machine in the room answers.
+    // DESKTOP-EG38V5F, awnix0, and awnix-laptop so only one machine in the room answers.
     try {
       const roomEar = require("./room-ear.cjs").createRoomEar({
         getIdleSeconds: () => { try { return powerMonitor.getSystemIdleTime(); } catch { return 0; } },
@@ -11930,7 +11944,7 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
           // Per-process detail: the watchdog's numbers, by pid and type. A utility
           // process (the avatar-library seed) is visible here as its own row.
           // Which tab a renderer paints, and its cumulative CPU seconds: "which tab is burning
-          // CPU" is answerable from /health without CDP (2026-12-22 awnix hidden-tab runaway).
+          // CPU" is answerable from /health without CDP (2026-12-22 awnix0 hidden-tab runaway).
           list: (() => {
             let byPid = new Map();
             try { for (const r of browserWindow.tabRenderers()) if (!byPid.has(r.pid)) byPid.set(r.pid, r); } catch { byPid = new Map(); }
@@ -12138,7 +12152,7 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
     // Aither, Connect this computer). Each stays one click away on the tray.
     if (!deskPostureState.customer) maybePromptForFirstCharacter();
     if (process.argv.includes("--fleet")) createFleetWindow();
-    if (process.argv.includes("--tenant-shell")) encasingShell.openTenantShell();
+    if (process.argv.includes("--gargbot")) encasingShell.openGargbot();
     if (process.argv.includes("--hotbar")) void encasingShell.toggleHotbar();
     if (process.argv.includes("--encase")) void encasingShell.openShell();
     else if ((process.platform === "win32" || (process.platform === "linux" && encasingShell.isUnifiedLinuxShellEnabled())) && !smokeIsRequested && !deskPostureState.customer) {
@@ -12356,7 +12370,7 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
       onChange: (cards) => {
         openDecisions = cards;
         // If a card currently holding the voice listener or fairy whisper was answered
-        // on another machine (Windows PC <-> awnix), cancel the 90s voice wait now so
+        // on another machine (Windows PC <-> awnix0), cancel the 90s voice wait now so
         // this device dismisses cleanly instead of timing out with "no answer within 90s".
         if (voiceAsk.waiting && voiceAskCardId && !cards.some((c) => c && c.id === voiceAskCardId)) {
           const goneId = voiceAskCardId;
@@ -12588,7 +12602,7 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
       });
     }
 
-    if (!startInBackground && !deskPostureState.customer && !process.argv.includes("--tenant-shell") && companionMode() === "avatar") {
+    if (!startInBackground && !deskPostureState.customer && !process.argv.includes("--gargbot") && companionMode() === "avatar") {
       createWindow();
       // INACTIVE at launch. Nobody is waiting to type into the avatar when it
       // comes up: it is started by the logon shim, by restart_persona.py, or by
@@ -12606,8 +12620,8 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
 
 app.on("activate", () => {
   if (kidDeskMode().enabled) { openKidClassroom(); return; }
-  if (deskPostureState.customer || process.argv.includes("--tenant-shell")) {
-    encasingShell.openTenantShell();
+  if (deskPostureState.customer || process.argv.includes("--gargbot")) {
+    encasingShell.openGargbot();
     return;
   }
   showOverlay({ focus: true });

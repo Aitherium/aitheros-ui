@@ -334,8 +334,13 @@ public static class AitherAppBar {
     public static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
     [DllImport("user32.dll")]
     public static extern int GetSystemMetrics(int nIndex);
+    [DllImport("user32.dll")]
+    public static extern short GetAsyncKeyState(int vKey);
     public const uint ABM_SETSTATE = 0x0000000A;
     public const int ABS_AUTOHIDE = 0x00000001;
+    public static long TopBarHwnd = 0;
+    public static int TopBarBottom = 0;
+    public static bool TopBarYielded = false;
     public static long BottomBarHwnd = 0;
     public static int BottomBarTop = 0;
 
@@ -349,6 +354,63 @@ public static class AitherAppBar {
         SHAppBarMessage(ABM_SETSTATE, ref abd);
     }
 
+    private static void EnforceTopBarClearance() {
+        long th = TopBarHwnd;
+        int tb = TopBarBottom;
+        if (th == 0 || tb <= 0) return;
+        IntPtr topH = new IntPtr(th);
+        if (!IsWindow(topH)) return;
+        int screenW = GetSystemMetrics(0);
+        int screenH = GetSystemMetrics(1);
+        if (screenW <= 0 || screenH <= 0) return;
+        IntPtr fg = GetForegroundWindow();
+        bool isFullscreen = false;
+        if (fg != IntPtr.Zero && IsWindow(fg) && fg != topH) {
+            long fgv = fg.ToInt64();
+            bool isOurs = false;
+            lock (LockObj) { isOurs = Granted.ContainsKey(fgv); }
+            if (!isOurs) {
+                int ex = GetWindowLong(fg, GWL_EXSTYLE);
+                bool isTopmost = (ex & 0x00000008) != 0;
+                bool isTool = (ex & WS_EX_TOOLWINDOW) != 0;
+                var sb = new System.Text.StringBuilder(128);
+                GetClassName(fg, sb, 128);
+                string cls = sb.ToString();
+                bool isShell = (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" || cls == "Windows.UI.Core.CoreWindow");
+                RECT fr;
+                if (!isShell && !isTool && GetWindowRect(fg, out fr)) {
+                    int fw = fr.right - fr.left;
+                    int fh = fr.bottom - fr.top;
+                    // True borderless fullscreen app/video covering entire primary monitor
+                    if (!IsZoomed(fg) && fr.left <= 0 && fr.top <= 0 && fr.right >= screenW && fr.bottom >= screenH) {
+                        isFullscreen = true;
+                    } else if (!isTopmost && !IsZoomed(fg) && fw >= 260 && fh >= 160) {
+                        bool onPrimary = (fr.left < screenW - 60 && fr.right > 60 && fr.bottom > tb);
+                        bool dragging = (GetAsyncKeyState(0x01) & 0x8000) != 0;
+                        // Normal window stuck behind the Top Bar (e.g. Edge/Antigravity restored at y=0): clamp cleanly below TopBarBottom
+                        if (onPrimary && !dragging && fr.top < tb - 1 && fr.top > -32) {
+                            RECT wa;
+                            int maxH = screenH - tb;
+                            if (SystemParametersInfo(SPI_GETWORKAREA, 0, out wa, 0) && wa.bottom > tb) {
+                                maxH = Math.Max(200, wa.bottom - tb);
+                            }
+                            int nh = Math.Min(fh, maxH);
+                            SetWindowPos(fg, IntPtr.Zero, fr.left, tb, fw, nh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                        }
+                    }
+                }
+            }
+        }
+        // Yield z-order behind true fullscreen video/games; restore topmost otherwise
+        if (isFullscreen && !TopBarYielded) {
+            TopBarYielded = true;
+            SetWindowPos(topH, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        } else if (!isFullscreen && TopBarYielded) {
+            TopBarYielded = false;
+            SetWindowPos(topH, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        }
+    }
+
     public static void StartBottomWatcher() {
         if (WatcherRunning) return;
         WatcherRunning = true;
@@ -358,6 +420,7 @@ public static class AitherAppBar {
             while (WatcherRunning) {
                 int sleepMs = 200;
                 try {
+                    EnforceTopBarClearance();
                     long bh = BottomBarHwnd;
                     if (bh != 0) {
                         RECT rc;
@@ -503,6 +566,12 @@ public static class AitherAppBar {
             Edges[hwndVal] = edge;
             LastPos.Remove(hwndVal);
         }
+        if (edge == 1) {
+            TopBarHwnd = hwndVal;
+            TopBarBottom = exact.bottom;
+            TopBarYielded = false;
+            StartBottomWatcher();
+        }
         if (edge == 3) {
             BottomBarHwnd = hwndVal;
             BottomBarTop = exact.top;
@@ -518,6 +587,11 @@ public static class AitherAppBar {
             Granted.Remove(hwndVal);
             Edges.Remove(hwndVal);
             LastPos.Remove(hwndVal);
+        }
+        if (TopBarHwnd == hwndVal) {
+            TopBarHwnd = 0;
+            TopBarBottom = 0;
+            TopBarYielded = false;
         }
         if (BottomBarHwnd == hwndVal) {
             BottomBarHwnd = 0;

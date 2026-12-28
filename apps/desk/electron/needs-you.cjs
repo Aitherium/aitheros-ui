@@ -286,9 +286,9 @@ function needsYouSignature(needsYou) {
 
 /** The chip window's options: never focusable, never in the taskbar, no script. */
 function chipWindowOptions(workArea, { width = 380, height = 34 } = {}) {
-  // Under Linux XWayland (e.g., Hyprland + Waybar), Electron often reports workArea.y = 0
-  // ignoring LayerShell top bars; keep at least 44px top clearance so the chip never covers Waybar.
-  const topOffset = process.platform === "linux" && (workArea.y || 0) < 36 ? 44 : 12;
+  // Always clear top bars (Waybar on Linux XWayland or AitherOS Top Bar on Windows)
+  // so the floating chip can never sit on top of top-bar controls or browser tab strips.
+  const topOffset = (workArea.y || 0) < 36 ? 48 : 8;
   return {
     x: workArea.x + workArea.width - width - 16,
     y: workArea.y + topOffset,
