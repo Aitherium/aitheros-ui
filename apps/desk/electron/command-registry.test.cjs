@@ -232,6 +232,17 @@ test("Quit Aither is on the tray AND the taskbar jump list", () => {
   const main = fs.readFileSync(path.join(__dirname, "main.cjs"), "utf8");
   const jl = main.slice(main.indexOf("function refreshJumpList("), main.indexOf("function trayTemplateNow("));
   assert.match(jl, /row\.id === "quit" \? "--quit"/, "the jump-list Quit row must use --quit, which works on a hung Desk");
+  assert.match(jl, /isCustomerTenant/, "refreshJumpList must pass isCustomerTenant so customer jump lists never leak consumer Aitherium apps");
+});
+
+test("customer-tenant jump list hides consumer/platform Aitherium apps (no Darkmatter/Family/Sprite/Avatar/Image Studio)", () => {
+  const customerIds = new Set(rowsFor("jumplist", { isCustomerTenant: true }).map((r) => r.id));
+  for (const leaked of ["darkmatter.open", "osapp.family", "osapp.learn", "osapp.sprite", "osapp.academy", "osapp.spaces", "osapp.avatar", "osapp.control", "osapp.image-studio"]) {
+    assert.ok(!customerIds.has(leaked), `customer jump list must not include ${leaked}`);
+  }
+  assert.ok(customerIds.has("inbox.open"), "customer jump list keeps Inbox");
+  assert.ok(customerIds.has("localai.open"), "customer jump list keeps Local AI");
+  assert.ok(customerIds.has("quit"), "customer jump list keeps Quit");
 });
 
 test("main.cjs RENDERS the avatar menu from the registry too", () => {

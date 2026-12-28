@@ -2121,13 +2121,36 @@ function buildMenu(surface, run, { ctx = {}, submenus = {} } = {}) {
  * resolved label and icon. A page or a jump list cannot run a closure, so it
  * gets data and sends the id back.
  */
+// Consumer / platform-only Aitherium tasks that must NEVER leak onto a customer
+// tenant's Windows taskbar jump list (e.g., tnt_garg / Jason seeing Darkmatter Link,
+// Family, Sprite, Academy, Avatar, Image Studio on a GARG work machine).
+const CUSTOMER_HIDDEN_JUMPLIST = Object.freeze(new Set([
+  "darkmatter.open",
+  "osapp.family",
+  "osapp.learn",
+  "osapp.sprite",
+  "osapp.academy",
+  "osapp.spaces",
+  "osapp.avatar",
+  "osapp.control",
+  "osapp.image-studio",
+  "osapp.cinema",
+  "osapp.moe",
+  "strata.open",
+  "browser.open",
+  "desktop.overlay.toggle",
+]));
+
 function rowsFor(surface, ctx = {}) {
   // One taskbar owner (customer report 2026-10-20: "the side bar with the alert thing
   // really does just block my input ... this can almost be removed, I really enjoy the
   // bottom deskbar"). While the desktop overlay is on screen its dock carries the same
   // doors, so the floating bead rail is empty and draws nothing.
   if (surface === "beads" && ctx.overlayVisible) return [];
-  const wanted = commandsFor(surface).filter((command) => appliesTo(command, ctx) && !command.dynamic);
+  let wanted = commandsFor(surface).filter((command) => appliesTo(command, ctx) && !command.dynamic);
+  if (surface === "jumplist" && ctx.isCustomerTenant) {
+    wanted = wanted.filter((command) => !CUSTOMER_HIDDEN_JUMPLIST.has(command.id));
+  }
   return groupOrder(surface, wanted)
     .flatMap((group) => wanted.filter((command) => command.group === group))
     .map((command) => ({ id: command.id, label: labelOf(command, ctx), icon: command.icon || null, group: command.group }));
