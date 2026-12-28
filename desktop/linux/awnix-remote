@@ -29,19 +29,30 @@ from __future__ import annotations
 
 import argparse
 import base64
+import codecs
 import concurrent.futures
+import errno
+import fcntl
+import hashlib
+import hmac
 import http.server
+import io
 import json
 import os
+import pty
 import re
 import secrets
+import select
 import shlex
 import shutil
+import signal
 import socket
 import socketserver
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
 import urllib.error
@@ -584,6 +595,520 @@ def capture_jpeg(quality: int = 72, scale: float = 1.0) -> Optional[bytes]:
     return None
 
 
+def capture_frame(quality: int = 72, scale: float = 0.5, fmt: str = "jpeg") -> Tuple[Optional[bytes], str, Tuple[int, int]]:
+    """Capture focused monitor as JPEG or WebP bytes along with (width, height)."""
+    mon = _focused_monitor()
+    sc = max(0.25, min(1.0, float(scale)))
+    q = max(25, min(95, int(quality)))
+    mw = int(round(int(mon.get("width", 1920)) * sc))
+    mh = int(round(int(mon.get("height", 1080)) * sc))
+    jpg = capture_jpeg(quality=q, scale=sc)
+    if not jpg:
+        return None, "image/jpeg", (mw, mh)
+    want_webp = str(fmt or "jpeg").strip().lower() == "webp"
+    if want_webp:
+        try:
+            from PIL import Image  # type: ignore
+
+            with Image.open(io.BytesIO(jpg)) as im:
+                mw, mh = im.size
+                buf = io.BytesIO()
+                im.save(buf, format="WEBP", quality=q, method=0)
+                return buf.getvalue(), "image/webp", (mw, mh)
+        except Exception:
+            pass
+    return jpg, "image/jpeg", (mw, mh)
+
+
+# ---------------------------------------------------------------------------
+# Fail-closed HMAC-SHA256 Edge Ticket Auth (v1.<b64url(payload)>.<b64url(sig)>)
+# ---------------------------------------------------------------------------
+
+EDGE_ENV_PATH = Path(
+    os.environ.get("AWBEAM_EDGE_ENV_FILE")
+    or str(Path.home() / ".config" / "awnix" / "remote-bridge.env")
+)
+_EDGE_CFG_CACHE: Dict[str, Any] = {"mtime": -1.0, "key": "", "hosts": set()}
+_EDGE_CFG_LOCK = threading.Lock()
+_EXTERNAL_HOST_SUFFIXES = (".a30.link", ".aitherium.com", ".a30.services", ".a30.run")
+_PROXY_HEADERS = (
+    "CF-Connecting-IP",
+    "CF-Ray",
+    "CF-Visitor",
+    "X-Forwarded-For",
+    "X-Forwarded-Host",
+)
+
+
+def _b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(text: str) -> bytes:
+    pad = "=" * ((4 - (len(text) % 4)) % 4)
+    return base64.urlsafe_b64decode((text + pad).encode("ascii"))
+
+
+def _parse_env_file(path: Path) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    try:
+        for raw in path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                v = v[1:-1]
+            if k:
+                out[k] = v
+    except OSError:
+        pass
+    return out
+
+
+def _load_edge_config() -> Tuple[str, set]:
+    """Load AWBEAM_EDGE_SIGNING_KEY and allowed host set (reloads on env file change)."""
+    env_key = os.environ.get("AWBEAM_EDGE_SIGNING_KEY", "").strip()
+    env_hosts = os.environ.get("AWBEAM_ALLOWED_HOSTS", "").strip()
+    cfg_path = Path(os.environ.get("AWBEAM_EDGE_ENV_FILE") or str(EDGE_ENV_PATH))
+    key_file = os.environ.get("AWBEAM_EDGE_KEY_FILE", "").strip()
+
+    with _EDGE_CFG_LOCK:
+        mtime = -1.0
+        try:
+            if cfg_path.is_file():
+                mtime = cfg_path.stat().st_mtime
+        except OSError:
+            mtime = -1.0
+
+        file_vals: Dict[str, str] = {}
+        if mtime != _EDGE_CFG_CACHE["mtime"] or not _EDGE_CFG_CACHE["hosts"]:
+            if cfg_path.is_file():
+                file_vals = _parse_env_file(cfg_path)
+            key = env_key or file_vals.get("AWBEAM_EDGE_SIGNING_KEY", "").strip()
+            if not key and key_file:
+                try:
+                    key = Path(key_file).read_text(encoding="utf-8").strip()
+                except OSError:
+                    key = ""
+            hostname = socket.gethostname().strip().lower()
+            hosts = {
+                hostname,
+                f"beam-{hostname}.a30.link",
+                f"{hostname}.a30.link",
+                f"beam-{hostname}.aitherium.com",
+            }
+            raw_hosts = env_hosts or file_vals.get("AWBEAM_ALLOWED_HOSTS", "")
+            for h in raw_hosts.split(","):
+                h = h.strip().lower()
+                if h:
+                    hosts.add(h)
+            _EDGE_CFG_CACHE["mtime"] = mtime
+            _EDGE_CFG_CACHE["key"] = key
+            _EDGE_CFG_CACHE["hosts"] = hosts
+        elif env_key and env_key != _EDGE_CFG_CACHE["key"]:
+            _EDGE_CFG_CACHE["key"] = env_key
+        return str(_EDGE_CFG_CACHE["key"]), set(_EDGE_CFG_CACHE["hosts"])
+
+
+def mint_edge_ticket(
+    payload: Dict[str, Any],
+    *,
+    key: Optional[str] = None,
+) -> str:
+    """Mint v1.<b64url(payload_json)>.<b64url(hmac_sha256)> ticket."""
+    secret = (key if key is not None else _load_edge_config()[0]).strip()
+    if not secret:
+        raise ValueError("AWBEAM_EDGE_SIGNING_KEY is not configured")
+    payload_bytes = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    p_b64 = _b64url_encode(payload_bytes)
+    signing_input = f"v1.{p_b64}".encode("utf-8")
+    sig = hmac.new(secret.encode("utf-8"), signing_input, hashlib.sha256).digest()
+    return f"v1.{p_b64}.{_b64url_encode(sig)}"
+
+
+def verify_edge_ticket(
+    ticket: str,
+    *,
+    key: Optional[str] = None,
+    allowed_hosts: Optional[set] = None,
+    now: Optional[float] = None,
+) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+    """Fail-closed verification of v1.<payload_b64url>.<sig_b64url> HMAC-SHA256 ticket."""
+    cfg_key, cfg_hosts = _load_edge_config()
+    secret = (key if key is not None else cfg_key).strip()
+    if not secret:
+        return False, None, "edge signing key not configured"
+    raw = str(ticket or "").strip()
+    if not raw:
+        return False, None, "missing ticket"
+    parts = raw.split(".")
+    if len(parts) != 3 or parts[0] != "v1" or not parts[1] or not parts[2]:
+        return False, None, "malformed ticket"
+    _, payload_b64, sig_b64 = parts
+    if "=" in payload_b64 or "=" in sig_b64:
+        return False, None, "invalid base64url padding"
+    signing_input = f"v1.{payload_b64}".encode("utf-8")
+    expected_sig = _b64url_encode(
+        hmac.new(secret.encode("utf-8"), signing_input, hashlib.sha256).digest()
+    )
+    if not hmac.compare_digest(sig_b64, expected_sig):
+        return False, None, "invalid ticket signature"
+    try:
+        claims = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
+    except Exception:
+        return False, None, "invalid ticket payload"
+    if not isinstance(claims, dict):
+        return False, None, "invalid ticket claims"
+    ts_now = time.time() if now is None else float(now)
+    try:
+        exp = float(claims.get("exp", 0))
+    except (TypeError, ValueError):
+        return False, None, "invalid exp"
+    if exp <= ts_now:
+        return False, None, "ticket expired"
+    sub = str(claims.get("sub") or "").strip()
+    if not sub:
+        return False, None, "missing sub"
+    host = str(claims.get("host") or "").strip().lower()
+    valid_hosts = allowed_hosts if allowed_hosts is not None else cfg_hosts
+    if not host or (valid_hosts and host not in valid_hosts):
+        return False, None, f"host mismatch: {host or '<empty>'}"
+    return True, claims, ""
+
+
+def _ticket_is_readonly(claims: Optional[Dict[str, Any]]) -> bool:
+    if not claims:
+        return False
+    role = str(claims.get("role") or "viewer").strip().lower()
+    if role == "viewer":
+        return True
+    caps = claims.get("caps")
+    if isinstance(caps, list) and caps and role != "owner":
+        norm = {str(c).strip().lower() for c in caps}
+        write_caps = {"control", "input", "write", "pty", "shell", "admin", "interactive", "*"}
+        if not (norm & write_caps):
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python Wayland Virtual Keyboard (zwp_virtual_keyboard_v1)
+# ---------------------------------------------------------------------------
+
+_XKB_US_DESC = (
+    "xkb_keymap {\n"
+    '  xkb_keycodes  { include "evdev+aliases(qwerty)" };\n'
+    '  xkb_types     { include "complete" };\n'
+    '  xkb_compat    { include "complete" };\n'
+    '  xkb_symbols   { include "pc+us+inet(evdev)" };\n'
+    "};\n"
+)
+
+_EVDEV_CHAR_MAP: Dict[str, Tuple[int, bool]] = {
+    "1": (2, False), "!": (2, True),
+    "2": (3, False), "@": (3, True),
+    "3": (4, False), "#": (4, True),
+    "4": (5, False), "$": (5, True),
+    "5": (6, False), "%": (6, True),
+    "6": (7, False), "^": (7, True),
+    "7": (8, False), "&": (8, True),
+    "8": (9, False), "*": (9, True),
+    "9": (10, False), "(": (10, True),
+    "0": (11, False), ")": (11, True),
+    "-": (12, False), "_": (12, True),
+    "=": (13, False), "+": (13, True),
+    "\t": (15, False),
+    "q": (16, False), "Q": (16, True),
+    "w": (17, False), "W": (17, True),
+    "e": (18, False), "E": (18, True),
+    "r": (19, False), "R": (19, True),
+    "t": (20, False), "T": (20, True),
+    "y": (21, False), "Y": (21, True),
+    "u": (22, False), "U": (22, True),
+    "i": (23, False), "I": (23, True),
+    "o": (24, False), "O": (24, True),
+    "p": (25, False), "P": (25, True),
+    "[": (26, False), "{": (26, True),
+    "]": (27, False), "}": (27, True),
+    "\n": (28, False), "\r": (28, False),
+    "a": (30, False), "A": (30, True),
+    "s": (31, False), "S": (31, True),
+    "d": (32, False), "D": (32, True),
+    "f": (33, False), "F": (33, True),
+    "g": (34, False), "G": (34, True),
+    "h": (35, False), "H": (35, True),
+    "j": (36, False), "J": (36, True),
+    "k": (37, False), "K": (37, True),
+    "l": (38, False), "L": (38, True),
+    ";": (39, False), ":": (39, True),
+    "'": (40, False), '"': (40, True),
+    "`": (41, False), "~": (41, True),
+    "\\": (43, False), "|": (43, True),
+    "z": (44, False), "Z": (44, True),
+    "x": (45, False), "X": (45, True),
+    "c": (46, False), "C": (46, True),
+    "v": (47, False), "V": (47, True),
+    "b": (48, False), "B": (48, True),
+    "n": (49, False), "N": (49, True),
+    "m": (50, False), "M": (50, True),
+    ",": (51, False), "<": (51, True),
+    ".": (52, False), ">": (52, True),
+    "/": (53, False), "?": (53, True),
+    " ": (57, False),
+}
+
+_EVDEV_KEYNAME_MAP: Dict[str, int] = {
+    "escape": 1, "esc": 1,
+    "backspace": 14,
+    "tab": 15,
+    "enter": 28, "return": 28,
+    "control": 29, "ctrl": 29, "controlleft": 29,
+    "shift": 42, "shiftleft": 42,
+    "shiftright": 54,
+    "alt": 56, "altleft": 56,
+    "space": 57, " ": 57,
+    "capslock": 58,
+    "f1": 59, "f2": 60, "f3": 61, "f4": 62, "f5": 63,
+    "f6": 64, "f7": 65, "f8": 66, "f9": 67, "f10": 68,
+    "f11": 87, "f12": 88,
+    "home": 102, "arrowup": 103, "up": 103, "pageup": 104,
+    "arrowleft": 105, "left": 105, "arrowright": 106, "right": 106,
+    "end": 107, "arrowdown": 108, "down": 108, "pagedown": 109,
+    "insert": 110, "delete": 111, "del": 111,
+    "meta": 125, "super": 125, "os": 125,
+}
+
+_MOD_BITS = {
+    "shift": 0x01,
+    "caps": 0x02,
+    "ctrl": 0x04,
+    "control": 0x04,
+    "alt": 0x08,
+    "mod1": 0x08,
+    "super": 0x40,
+    "meta": 0x40,
+    "mod4": 0x40,
+}
+
+
+def _wl_pack_str(text: str) -> bytes:
+    raw = text.encode("utf-8") + b"\x00"
+    return struct.pack("<I", len(raw)) + raw + (b"\x00" * ((4 - len(raw) % 4) % 4))
+
+
+def _wl_pack_msg(oid: int, opcode: int, payload: bytes = b"") -> bytes:
+    return struct.pack("<II", oid, ((8 + len(payload)) << 16) | (opcode & 0xFFFF)) + payload
+
+
+class WaylandVirtualKeyboard:
+    """Zero-root pure-Python Wayland zwp_virtual_keyboard_v1 client."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._sock: Optional[socket.socket] = None
+        self._kbd_id: int = 0
+        self._next_id: int = 2
+        self._keymap_bytes: Optional[bytes] = None
+
+    def _compile_keymap(self) -> Optional[bytes]:
+        if self._keymap_bytes is not None:
+            return self._keymap_bytes
+        if not shutil.which("xkbcomp"):
+            return None
+        try:
+            r = subprocess.run(
+                ["xkbcomp", "-xkb", "-", "-"],
+                input=_XKB_US_DESC.encode("utf-8"),
+                capture_output=True,
+                timeout=3.0,
+                check=False,
+            )
+            if r.returncode == 0 and r.stdout:
+                self._keymap_bytes = r.stdout + b"\x00"
+                return self._keymap_bytes
+        except Exception:
+            pass
+        return None
+
+    def _close_locked(self) -> None:
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except Exception:
+                pass
+        self._sock = None
+        self._kbd_id = 0
+        self._next_id = 2
+
+    def _ensure_connected_locked(self) -> bool:
+        if self._sock is not None and self._kbd_id > 0:
+            return True
+        km = self._compile_keymap()
+        if not km:
+            return False
+        env = _hypr_env()
+        wdisp = env.get("WAYLAND_DISPLAY")
+        if not wdisp:
+            return False
+        sock_path = Path(env["XDG_RUNTIME_DIR"]) / wdisp
+        if not sock_path.exists():
+            return False
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(1.0)
+            s.connect(str(sock_path))
+            reg_id, sync_id = 2, 3
+            self._next_id = 4
+            s.sendall(
+                _wl_pack_msg(1, 1, struct.pack("<I", reg_id))
+                + _wl_pack_msg(1, 0, struct.pack("<I", sync_id))
+            )
+            buf = b""
+            deadline = time.monotonic() + 1.0
+            seat_name = vkm_name = None
+            sync_done = False
+            while time.monotonic() < deadline and not sync_done:
+                try:
+                    chunk = s.recv(8192)
+                    if not chunk:
+                        break
+                    buf += chunk
+                except socket.timeout:
+                    break
+                i = 0
+                while i + 8 <= len(buf):
+                    oid, sop = struct.unpack_from("<II", buf, i)
+                    sz, op = sop >> 16, sop & 0xFFFF
+                    if sz < 8 or i + sz > len(buf):
+                        break
+                    if oid == reg_id and op == 0 and sz >= 16:
+                        gname, slen = struct.unpack_from("<II", buf, i + 8)
+                        iface = buf[i + 16 : i + 16 + max(0, slen - 1)].decode("utf-8", "replace")
+                        if iface == "wl_seat":
+                            seat_name = gname
+                        elif iface == "zwp_virtual_keyboard_manager_v1":
+                            vkm_name = gname
+                    elif oid == sync_id and op == 0:
+                        sync_done = True
+                    i += sz
+                buf = buf[i:]
+
+            if seat_name is None or vkm_name is None:
+                s.close()
+                return False
+
+            seat_id = self._next_id; self._next_id += 1
+            vkm_id = self._next_id; self._next_id += 1
+            kbd_id = self._next_id; self._next_id += 1
+            s.sendall(
+                _wl_pack_msg(reg_id, 0, struct.pack("<I", seat_name) + _wl_pack_str("wl_seat") + struct.pack("<II", 1, seat_id))
+                + _wl_pack_msg(reg_id, 0, struct.pack("<I", vkm_name) + _wl_pack_str("zwp_virtual_keyboard_manager_v1") + struct.pack("<II", 1, vkm_id))
+                + _wl_pack_msg(vkm_id, 0, struct.pack("<II", seat_id, kbd_id))
+            )
+            # Send keymap (opcode=0: uint format=1, fd via SCM_RIGHTS, uint size)
+            fd = -1
+            try:
+                if hasattr(os, "memfd_create"):
+                    fd = os.memfd_create("awnix-vk-keymap")
+                else:
+                    tf = tempfile.TemporaryFile()
+                    fd = os.dup(tf.fileno())
+                    tf.close()
+                os.write(fd, km)
+                os.lseek(fd, 0, os.SEEK_SET)
+                msg = _wl_pack_msg(kbd_id, 0, struct.pack("<II", 1, len(km)))
+                s.sendmsg([msg], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", fd))])
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+            sync2 = self._next_id; self._next_id += 1
+            s.sendall(_wl_pack_msg(1, 0, struct.pack("<I", sync2)))
+            s.settimeout(0.3)
+            try:
+                s.recv(4096)
+            except socket.timeout:
+                pass
+            self._sock = s
+            self._kbd_id = kbd_id
+            return True
+        except Exception:
+            self._close_locked()
+            return False
+
+    def _send_locked(self, data: bytes) -> bool:
+        if not self._ensure_connected_locked() or self._sock is None:
+            return False
+        try:
+            self._sock.sendall(data)
+            return True
+        except OSError:
+            self._close_locked()
+            return False
+
+    def _now_ms(self) -> int:
+        return int(time.monotonic() * 1000.0) & 0xFFFFFFFF
+
+    def send_key(self, keycode: int, *, state: Optional[int] = None, mods_mask: int = 0) -> bool:
+        with self._lock:
+            if not self._ensure_connected_locked():
+                return False
+            t = self._now_ms()
+            pkts = bytearray()
+            if state is None:
+                if mods_mask:
+                    pkts += _wl_pack_msg(self._kbd_id, 2, struct.pack("<IIII", mods_mask, 0, 0, 0))
+                pkts += _wl_pack_msg(self._kbd_id, 1, struct.pack("<III", t, keycode, 1))
+                pkts += _wl_pack_msg(self._kbd_id, 1, struct.pack("<III", (t + 5) & 0xFFFFFFFF, keycode, 0))
+                if mods_mask:
+                    pkts += _wl_pack_msg(self._kbd_id, 2, struct.pack("<IIII", 0, 0, 0, 0))
+            else:
+                if mods_mask and state == 1:
+                    pkts += _wl_pack_msg(self._kbd_id, 2, struct.pack("<IIII", mods_mask, 0, 0, 0))
+                pkts += _wl_pack_msg(self._kbd_id, 1, struct.pack("<III", t, keycode, 1 if state else 0))
+                if mods_mask and state == 0:
+                    pkts += _wl_pack_msg(self._kbd_id, 2, struct.pack("<IIII", 0, 0, 0, 0))
+            return self._send_locked(bytes(pkts))
+
+    def type_text(self, text: str) -> bool:
+        with self._lock:
+            if not self._ensure_connected_locked():
+                return False
+            pkts = bytearray()
+            base_t = self._now_ms()
+            cur_shift = False
+            mapped = 0
+            for idx, ch in enumerate(text):
+                entry = _EVDEV_CHAR_MAP.get(ch)
+                if entry is None:
+                    continue
+                code, need_shift = entry
+                if need_shift != cur_shift:
+                    pkts += _wl_pack_msg(self._kbd_id, 2, struct.pack("<IIII", 1 if need_shift else 0, 0, 0, 0))
+                    cur_shift = need_shift
+                t = (base_t + idx * 4) & 0xFFFFFFFF
+                pkts += _wl_pack_msg(self._kbd_id, 1, struct.pack("<III", t, code, 1))
+                pkts += _wl_pack_msg(self._kbd_id, 1, struct.pack("<III", (t + 2) & 0xFFFFFFFF, code, 0))
+                mapped += 1
+            if cur_shift:
+                pkts += _wl_pack_msg(self._kbd_id, 2, struct.pack("<IIII", 0, 0, 0, 0))
+            if not mapped:
+                return False
+            return self._send_locked(bytes(pkts))
+
+
+_XR_VKEYBOARD: Optional[WaylandVirtualKeyboard] = None
+
+
+def _virtual_keyboard() -> WaylandVirtualKeyboard:
+    global _XR_VKEYBOARD
+    if _XR_VKEYBOARD is None:
+        _XR_VKEYBOARD = WaylandVirtualKeyboard()
+    return _XR_VKEYBOARD
+
+
 def _port_open(port: int, host: str = "127.0.0.1") -> bool:
     try:
         with socket.create_connection((host, port), timeout=0.35):
@@ -612,7 +1137,12 @@ def collect_status() -> Dict[str, Any]:
         "grim": bool(shutil.which("grim", path=tool_path)),
         "ydotool": bool(shutil.which("ydotool", path=tool_path)),
         "wtype": bool(shutil.which("wtype", path=tool_path)),
+        "virtual_pointer": bool(_virtual_pointer() is not None),
+        "virtual_keyboard": bool(shutil.which("xkbcomp", path=tool_path)),
+        "pty_ws": True,
+        "edge_auth_configured": bool(_load_edge_config()[0]),
         "sunshine": {
+            "installed": bool(shutil.which("sunshine", path=tool_path)),
             "running": sunshine_up,
             "webui_url": f"https://{mesh_ip or '127.0.0.1'}:47990",
             "moonlight_host": mesh_ip or "127.0.0.1",
@@ -659,40 +1189,97 @@ def _virtual_pointer() -> Optional[Any]:
     return None
 
 
-def dispatch_input(payload: Dict[str, Any]) -> Dict[str, Any]:
-    action = str(payload.get("action") or "").strip().lower()
-    mon = _focused_monitor()
+def _parse_mods_mask(raw_mods: Any) -> Tuple[int, str]:
+    if isinstance(raw_mods, (list, tuple)):
+        parts = [str(m).strip() for m in raw_mods if str(m).strip()]
+    else:
+        parts = [p.strip() for p in re.split(r"[\s,+]+", str(raw_mods or "")) if p.strip()]
+    mask = 0
+    norm_names: List[str] = []
+    for p in parts:
+        pl = p.lower()
+        bit = _MOD_BITS.get(pl, 0)
+        if bit:
+            mask |= bit
+            norm_names.append(p.upper())
+    return mask, " ".join(norm_names)
+
+
+def _resolve_target_xy(payload: Dict[str, Any], mon: Dict[str, Any]) -> Tuple[int, int, int, int]:
     mw = max(1, int(mon.get("width", 1920) / max(0.5, float(mon.get("scale", 1.0)))))
     mh = max(1, int(mon.get("height", 1080) / max(0.5, float(mon.get("scale", 1.0)))))
     ox = int(mon.get("x", 0))
     oy = int(mon.get("y", 0))
-
-    if action in ("move", "click", "rclick", "dblclick"):
+    if "nx" in payload or "ny" in payload:
         nx = max(0.0, min(1.0, float(payload.get("nx", 0.5))))
         ny = max(0.0, min(1.0, float(payload.get("ny", 0.5))))
-        tx = ox + int(round(nx * mw))
-        ty = oy + int(round(ny * mh))
-        _hyprctl("dispatch", "movecursor", str(tx), str(ty))
-        if action != "move":
-            vp = _virtual_pointer()
-            if vp is not None:
-                btn_name = "right" if action == "rclick" else "left"
+        return ox + int(round(nx * mw)), oy + int(round(ny * mh)), mw, mh
+    if "x" in payload and "y" in payload:
+        rx = float(payload.get("x", 0.0))
+        ry = float(payload.get("y", 0.0))
+        src_w = float(payload.get("width") or payload.get("frame_width") or 0.0)
+        src_h = float(payload.get("height") or payload.get("frame_height") or 0.0)
+        if src_w > 0 and src_h > 0:
+            nx = max(0.0, min(1.0, rx / src_w))
+            ny = max(0.0, min(1.0, ry / src_h))
+            return ox + int(round(nx * mw)), oy + int(round(ny * mh)), mw, mh
+        if 0.0 <= rx <= 1.0 and 0.0 <= ry <= 1.0 and (
+            isinstance(payload.get("x"), float) or isinstance(payload.get("y"), float)
+            or str(payload.get("coord_space") or "").lower() == "normalized"
+        ):
+            return ox + int(round(rx * mw)), oy + int(round(ry * mh)), mw, mh
+        tx = ox + max(0, min(mw - 1, int(round(rx))))
+        ty = oy + max(0, min(mh - 1, int(round(ry))))
+        return tx, ty, mw, mh
+    return ox + mw // 2, oy + mh // 2, mw, mh
+
+
+def _normalize_button(payload: Dict[str, Any], action: str) -> str:
+    if action == "rclick":
+        return "right"
+    raw = payload.get("button")
+    if raw in (2, "2", "right", "r"):
+        return "right"
+    if raw in (1, "1", "middle", "m"):
+        return "middle"
+    return "left"
+
+
+def dispatch_input(payload: Dict[str, Any]) -> Dict[str, Any]:
+    action = str(payload.get("type") or payload.get("action") or "").strip().lower()
+    mon = _focused_monitor()
+    tx, ty, mw, mh = _resolve_target_xy(payload, mon)
+
+    if action in ("move", "mousemove", "click", "rclick", "dblclick", "mousedown", "mouseup"):
+        has_coords = any(k in payload for k in ("nx", "ny", "x", "y"))
+        if has_coords or action in ("move", "mousemove"):
+            _hyprctl("dispatch", "movecursor", str(tx), str(ty))
+        if action in ("move", "mousemove"):
+            return {"ok": True, "action": "move", "x": tx, "y": ty, "backend": "hyprctl"}
+
+        btn_name = _normalize_button(payload, action)
+        vp = _virtual_pointer()
+        if vp is not None:
+            if action in ("mousedown", "mouseup"):
+                if vp.button(btn_name, pressed=(action == "mousedown")):
+                    return {"ok": True, "action": action, "button": btn_name, "x": tx, "y": ty, "click_backend": "zwlr_virtual_pointer_v1"}
+            else:
                 cnt = 2 if action == "dblclick" else 1
                 if vp.click(btn_name, count=cnt):
-                    return {"ok": True, "action": action, "x": tx, "y": ty, "click_backend": "zwlr_virtual_pointer_v1"}
-            hypr_env = _hypr_env()
-            if shutil.which("ydotool", path=hypr_env.get("PATH")):
-                btn = "0xC1" if action == "rclick" else "0xC0"
+                    return {"ok": True, "action": action, "button": btn_name, "x": tx, "y": ty, "click_backend": "zwlr_virtual_pointer_v1"}
+        hypr_env = _hypr_env()
+        if shutil.which("ydotool", path=hypr_env.get("PATH")):
+            btn = "0xC1" if btn_name == "right" else ("0xC2" if btn_name == "middle" else "0xC0")
+            subprocess.run(["ydotool", "click", btn], env=hypr_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            if action == "dblclick":
+                time.sleep(0.06)
                 subprocess.run(["ydotool", "click", btn], env=hypr_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-                if action == "dblclick":
-                    time.sleep(0.06)
-                    subprocess.run(["ydotool", "click", btn], env=hypr_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-                return {"ok": True, "action": action, "x": tx, "y": ty, "click_backend": "ydotool"}
-        return {"ok": True, "action": action, "x": tx, "y": ty, "click_backend": "cursor_only"}
+            return {"ok": True, "action": action, "button": btn_name, "x": tx, "y": ty, "click_backend": "ydotool"}
+        return {"ok": True, "action": action, "button": btn_name, "x": tx, "y": ty, "click_backend": "cursor_only"}
 
-    if action == "scroll":
-        dx = float(payload.get("dx", 0.0))
-        dy = float(payload.get("dy", 0.0))
+    if action in ("scroll", "wheel"):
+        dx = float(payload.get("delta_x", payload.get("dx", 0.0)))
+        dy = float(payload.get("delta_y", payload.get("dy", 0.0)))
         vp = _virtual_pointer()
         if vp is not None and vp.scroll(dx=dx, dy=dy):
             return {"ok": True, "action": "scroll", "dx": dx, "dy": dy, "backend": "zwlr_virtual_pointer_v1"}
@@ -705,18 +1292,52 @@ def dispatch_input(payload: Dict[str, Any]) -> Dict[str, Any]:
             return {"ok": True, "action": "workspace", "workspace": ws}
         return {"ok": False, "error": "invalid workspace"}
 
-    if action == "shortcut":
-        mods = str(payload.get("mods") or "").upper()
-        key = str(payload.get("key") or "")
-        if key:
-            _hyprctl("dispatch", "sendshortcut", f"{mods},{key},activewindow")
-            return {"ok": True, "action": "shortcut", "mods": mods, "key": key}
-        return {"ok": False, "error": "missing key"}
+    if action in ("key", "keydown", "keyup", "shortcut"):
+        key = str(payload.get("key") or "").strip()
+        if not key:
+            return {"ok": False, "error": "missing key"}
+        mods_mask, mods_str = _parse_mods_mask(payload.get("mods"))
+        if payload.get("ctrlKey") or payload.get("ctrl"):
+            mods_mask |= _MOD_BITS["ctrl"]
+            if "CTRL" not in mods_str:
+                mods_str = (mods_str + " CTRL").strip()
+        if payload.get("shiftKey") or payload.get("shift"):
+            mods_mask |= _MOD_BITS["shift"]
+            if "SHIFT" not in mods_str:
+                mods_str = (mods_str + " SHIFT").strip()
+        if payload.get("altKey") or payload.get("alt"):
+            mods_mask |= _MOD_BITS["alt"]
+            if "ALT" not in mods_str:
+                mods_str = (mods_str + " ALT").strip()
+        if payload.get("metaKey") or payload.get("super"):
+            mods_mask |= _MOD_BITS["super"]
+            if "SUPER" not in mods_str:
+                mods_str = (mods_str + " SUPER").strip()
 
-    if action == "type":
+        evdev_code: Optional[int] = None
+        if len(key) == 1 and key in _EVDEV_CHAR_MAP:
+            evdev_code, need_shift = _EVDEV_CHAR_MAP[key]
+            if need_shift:
+                mods_mask |= _MOD_BITS["shift"]
+        else:
+            evdev_code = _EVDEV_KEYNAME_MAP.get(key.lower())
+
+        if evdev_code is not None:
+            vk = _virtual_keyboard()
+            st = 1 if action == "keydown" else (0 if action == "keyup" else None)
+            if vk.send_key(evdev_code, state=st, mods_mask=mods_mask):
+                return {"ok": True, "action": action, "key": key, "mods": mods_str, "backend": "zwp_virtual_keyboard_v1"}
+
+        _hyprctl("dispatch", "sendshortcut", f"{mods_str},{key},activewindow")
+        return {"ok": True, "action": action, "key": key, "mods": mods_str, "backend": "hyprctl"}
+
+    if action in ("type", "text"):
         text = str(payload.get("text") or "")
         if not text:
             return {"ok": False, "error": "empty text"}
+        vk = _virtual_keyboard()
+        if vk.type_text(text):
+            return {"ok": True, "action": "type", "length": len(text), "backend": "zwp_virtual_keyboard_v1"}
         hypr_env = _hypr_env()
         if shutil.which("wtype", path=hypr_env.get("PATH")):
             subprocess.run(["wtype", text], env=hypr_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
@@ -725,7 +1346,7 @@ def dispatch_input(payload: Dict[str, Any]) -> Dict[str, Any]:
             subprocess.run(["wl-copy"], input=text, text=True, env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
             _hyprctl("dispatch", "sendshortcut", "CTRL SHIFT,V,activewindow")
             return {"ok": True, "action": "type", "backend": "wl-copy+paste"}
-        return {"ok": False, "error": "no wtype or wl-copy available"}
+        return {"ok": False, "error": "no virtual keyboard, wtype, or wl-copy available"}
 
     if action == "exec":
         preset = str(payload.get("preset") or "")
@@ -955,12 +1576,77 @@ setInterval(refreshStatus, 8000);
 """
 
 
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def _ws_encode_frame(opcode: int, payload: bytes) -> bytes:
+    header = bytearray([0x80 | (opcode & 0x0F)])
+    n = len(payload)
+    if n < 126:
+        header.append(n)
+    elif n < 65536:
+        header.append(126)
+        header.extend(struct.pack("!H", n))
+    else:
+        header.append(127)
+        header.extend(struct.pack("!Q", n))
+    return bytes(header) + payload
+
+
+def _ws_parse_frames(buf: bytearray) -> List[Tuple[int, bytes]]:
+    """Consume complete RFC 6455 frames from buf in-place."""
+    frames: List[Tuple[int, bytes]] = []
+    while True:
+        if len(buf) < 2:
+            break
+        b0, b1 = buf[0], buf[1]
+        opcode = b0 & 0x0F
+        masked = bool(b1 & 0x80)
+        length = b1 & 0x7F
+        pos = 2
+        if length == 126:
+            if len(buf) < pos + 2:
+                break
+            length = struct.unpack("!H", buf[pos : pos + 2])[0]
+            pos += 2
+        elif length == 127:
+            if len(buf) < pos + 8:
+                break
+            length = struct.unpack("!Q", buf[pos : pos + 8])[0]
+            pos += 8
+        mask_key = b""
+        if masked:
+            if len(buf) < pos + 4:
+                break
+            mask_key = bytes(buf[pos : pos + 4])
+            pos += 4
+        if len(buf) < pos + length:
+            break
+        raw = bytes(buf[pos : pos + length])
+        del buf[: pos + length]
+        if masked and mask_key:
+            raw = bytes(raw[i] ^ mask_key[i & 3] for i in range(len(raw)))
+        frames.append((opcode, raw))
+    return frames
+
+
+def _pty_set_winsize(fd: int, rows: int, cols: int) -> None:
+    r = max(5, min(200, int(rows)))
+    c = max(20, min(400, int(cols)))
+    try:
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", r, c, 0, 0))
+    except OSError:
+        pass
+
+
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
 
 class RemoteHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def log_message(self, fmt: str, *args: Any) -> None:
         return
 
@@ -968,15 +1654,16 @@ class RemoteHandler(http.server.BaseHTTPRequestHandler):
         origin = str(self.headers.get("Origin") or "").strip()
         if not origin:
             return ""
-        allowed = (
+        allowed_exact = (
+            "https://www.openaw.org",
+            "https://openaw.org",
+            "https://openaw-preview.aitherium.com",
             "https://aitherium.com",
             "https://app.aitherium.com",
             "https://aitherium.github.io",
             "https://uprize.aitherium.com",
-            "http://127.0.0.1:",
-            "http://localhost:",
         )
-        if origin in allowed[:4] or origin.startswith(allowed[4]) or origin.startswith(allowed[5]):
+        if origin in allowed_exact or origin.startswith("http://127.0.0.1:") or origin.startswith("http://localhost:"):
             return origin
         return ""
 
@@ -985,21 +1672,394 @@ class RemoteHandler(http.server.BaseHTTPRequestHandler):
         if orig:
             self.send_header("Access-Control-Allow-Origin", orig)
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Aither-Local-Token")
+            self.send_header(
+                "Access-Control-Allow-Headers",
+                "Content-Type, Authorization, X-OpenAW-CSRF, X-Aither-Local-Token",
+            )
+            self.send_header("Access-Control-Expose-Headers", "X-Frame-Width, X-Frame-Height")
             self.send_header("Vary", "Origin")
+
+    def _is_tunnel_request(self) -> bool:
+        for hdr in _PROXY_HEADERS:
+            if self.headers.get(hdr):
+                return True
+        host = str(self.headers.get("Host") or "").split(":", 1)[0].strip().lower()
+        return any(host.endswith(suf) for suf in _EXTERNAL_HOST_SUFFIXES)
+
+    def _is_loopback_direct(self) -> bool:
+        if self._is_tunnel_request():
+            return False
+        client_ip = str(self.client_address[0] if self.client_address else "")
+        return client_ip in ("127.0.0.1", "::1")
+
+    def _extract_ticket(self, qs: Dict[str, List[str]]) -> str:
+        auth = str(self.headers.get("Authorization") or "").strip()
+        if auth.lower().startswith("bearer "):
+            return auth[7:].strip()
+        toks = qs.get("ticket") or qs.get("token") or []
+        return str(toks[0]).strip() if toks else ""
+
+    def _authorize(
+        self,
+        path: str,
+        qs: Dict[str, List[str]],
+        *,
+        require_write: bool = False,
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Fail-closed auth gate.
+
+        - Tunnel / external requests (CF-*, X-Forwarded-*, *.a30.link, etc.):
+          ALWAYS require a valid HMAC-SHA256 ticket on EVERY route.
+        - Direct non-loopback (tailnet) requests without proxy headers:
+          allow GET /health for local mesh probes; require ticket on all other
+          routes whenever AWBEAM_EDGE_SIGNING_KEY is configured.
+        - Direct loopback (127.0.0.1) without proxy headers:
+          allow local user unless a ticket was explicitly provided (in which case
+          verify it and enforce its role).
+        """
+        is_tunnel = self._is_tunnel_request()
+        is_loopback = self._is_loopback_direct()
+        ticket = self._extract_ticket(qs)
+        key, _ = _load_edge_config()
+
+        if is_tunnel:
+            if not key:
+                self._send_json({"ok": False, "error": "edge auth key not configured"}, 503)
+                return False, None
+            ok, claims, reason = verify_edge_ticket(ticket)
+            if not ok:
+                self._send_json({"ok": False, "error": reason}, 401)
+                return False, None
+            if require_write and _ticket_is_readonly(claims):
+                self._send_json({"ok": False, "error": "read-only viewer session"}, 403)
+                return False, None
+            return True, claims
+
+        if not is_loopback:
+            if path == "/health" and not require_write:
+                return True, None
+            if key:
+                ok, claims, reason = verify_edge_ticket(ticket)
+                if not ok:
+                    self._send_json({"ok": False, "error": reason}, 401)
+                    return False, None
+                if require_write and _ticket_is_readonly(claims):
+                    self._send_json({"ok": False, "error": "read-only viewer session"}, 403)
+                    return False, None
+                return True, claims
+            return True, None
+
+        # Direct loopback: if caller supplied a ticket, validate and enforce role
+        if ticket:
+            ok, claims, reason = verify_edge_ticket(ticket)
+            if not ok:
+                self._send_json({"ok": False, "error": reason}, 401)
+                return False, None
+            if require_write and _ticket_is_readonly(claims):
+                self._send_json({"ok": False, "error": "read-only viewer session"}, 403)
+                return False, None
+            return True, claims
+        return True, None
+
+    def _ws_upgrade(self) -> bool:
+        if "websocket" not in str(self.headers.get("Upgrade") or "").lower():
+            return False
+        ws_key = str(self.headers.get("Sec-WebSocket-Key") or "").strip()
+        if not ws_key:
+            self._send_json({"ok": False, "error": "missing Sec-WebSocket-Key"}, 400)
+            return False
+        accept = base64.b64encode(
+            hashlib.sha1((ws_key + _WS_GUID).encode("ascii")).digest()
+        ).decode("ascii")
+        resp = (
+            "HTTP/1.1 101 Switching Protocols\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Accept: {accept}\r\n"
+            "\r\n"
+        ).encode("ascii")
+        self.connection.sendall(resp)
+        self.close_connection = True
+        return True
+
+    def _handle_pty_ws(self, qs: Dict[str, List[str]], claims: Optional[Dict[str, Any]]) -> None:
+        if not self._ws_upgrade():
+            return
+        readonly = _ticket_is_readonly(claims)
+        role = str((claims or {}).get("role") or "local")
+        exp = float((claims or {}).get("exp") or (time.time() + 86400))
+        raw_mode = (qs.get("raw") or ["0"])[0] in ("1", "true", "yes")
+        try:
+            cols = max(20, min(400, int((qs.get("cols") or ["120"])[0])))
+            rows = max(5, min(200, int((qs.get("rows") or ["36"])[0])))
+        except ValueError:
+            cols, rows = 120, 36
+
+        want_shell = str((qs.get("shell") or ["bash"])[0]).strip().lower()
+        shell_bin = "/bin/bash"
+        shell_args = ["-l"]
+        if want_shell == "awsh" and shutil.which("awsh"):
+            shell_bin = shutil.which("awsh") or "/bin/bash"
+            shell_args = []
+        elif not Path(shell_bin).exists():
+            shell_bin = shutil.which("bash") or "/bin/sh"
+            shell_args = []
+
+        master_fd, slave_fd = pty.openpty()
+        _pty_set_winsize(slave_fd, rows, cols)
+        pty_env = dict(os.environ)
+        pty_env.update(
+            {
+                "TERM": "xterm-256color",
+                "COLORTERM": "truecolor",
+                "COLUMNS": str(cols),
+                "LINES": str(rows),
+                "HOME": str(Path.home()),
+                "AWBEAM_ROLE": role,
+            }
+        )
+
+        def _preexec() -> None:
+            os.setsid()
+            try:
+                fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+            except OSError:
+                pass
+
+        proc = subprocess.Popen(
+            [shell_bin, *shell_args],
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            cwd=str(Path.home()),
+            env=pty_env,
+            preexec_fn=_preexec,
+            close_fds=True,
+        )
+        os.close(slave_fd)
+        os.set_blocking(master_fd, False)
+
+        sock = self.connection
+        sock.setblocking(False)
+        rx_buf = bytearray()
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+        def _send_ws_json(obj: Dict[str, Any]) -> None:
+            data = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+            sock.sendall(_ws_encode_frame(0x1, data))
+
+        def _send_ws_raw(opcode: int, data: bytes) -> None:
+            sock.sendall(_ws_encode_frame(opcode, data))
+
+        last_ping = time.monotonic()
+        try:
+            if not raw_mode:
+                _send_ws_json(
+                    {
+                        "type": "ready",
+                        "host": socket.gethostname(),
+                        "shell": os.path.basename(shell_bin),
+                        "role": role,
+                        "readonly": readonly,
+                        "cols": cols,
+                        "rows": rows,
+                    }
+                )
+            while True:
+                if time.time() >= exp:
+                    if not raw_mode:
+                        _send_ws_json({"type": "error", "error": "ticket expired"})
+                    _send_ws_raw(0x8, struct.pack("!H", 4001) + b"ticket expired")
+                    break
+
+                rlist, _, _ = select.select([sock, master_fd], [], [], 0.25)
+
+                if master_fd in rlist:
+                    try:
+                        chunk = os.read(master_fd, 8192)
+                    except OSError as exc:
+                        if exc.errno in (errno.EIO, errno.EBADF):
+                            chunk = b""
+                        elif exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                            chunk = None
+                        else:
+                            chunk = b""
+                    if chunk == b"":
+                        rc = proc.poll()
+                        if not raw_mode:
+                            _send_ws_json({"type": "exit", "code": 0 if rc is None else rc})
+                        _send_ws_raw(0x8, struct.pack("!H", 1000))
+                        break
+                    if chunk:
+                        text = decoder.decode(chunk, final=False)
+                        if text:
+                            if raw_mode:
+                                _send_ws_raw(0x1, text.encode("utf-8"))
+                            else:
+                                _send_ws_json({"type": "output", "data": text})
+
+                if sock in rlist:
+                    try:
+                        incoming = sock.recv(8192)
+                    except BlockingIOError:
+                        incoming = None
+                    except OSError:
+                        break
+                    if incoming == b"":
+                        break
+                    if incoming:
+                        rx_buf.extend(incoming)
+                        closed = False
+                        for opcode, payload in _ws_parse_frames(rx_buf):
+                            if opcode == 0x8:
+                                try:
+                                    _send_ws_raw(0x8, struct.pack("!H", 1000))
+                                except OSError:
+                                    pass
+                                closed = True
+                                break
+                            if opcode == 0x9:
+                                _send_ws_raw(0xA, payload)
+                                continue
+                            if opcode == 0xA:
+                                continue
+                            if opcode in (0x1, 0x2, 0x0):
+                                txt = payload.decode("utf-8", errors="replace")
+                                handled_json = False
+                                if txt.startswith("{"):
+                                    try:
+                                        msg = json.loads(txt)
+                                    except Exception:
+                                        msg = None
+                                    if isinstance(msg, dict) and "type" in msg:
+                                        handled_json = True
+                                        mtype = str(msg.get("type") or "").lower()
+                                        if mtype == "ping":
+                                            if not raw_mode:
+                                                _send_ws_json({"type": "pong"})
+                                        elif mtype == "resize":
+                                            nc = int(msg.get("cols") or cols)
+                                            nr = int(msg.get("rows") or rows)
+                                            _pty_set_winsize(master_fd, nr, nc)
+                                            try:
+                                                os.killpg(proc.pid, signal.SIGWINCH)
+                                            except OSError:
+                                                pass
+                                        elif mtype == "input":
+                                            if readonly:
+                                                if not raw_mode:
+                                                    _send_ws_json({"type": "error", "error": "read-only viewer session"})
+                                            else:
+                                                data_s = str(msg.get("data") or "")
+                                                if data_s:
+                                                    os.write(master_fd, data_s.encode("utf-8"))
+                                if not handled_json:
+                                    if readonly:
+                                        if not raw_mode:
+                                            _send_ws_json({"type": "error", "error": "read-only viewer session"})
+                                    else:
+                                        os.write(master_fd, payload)
+                        if closed:
+                            break
+
+                now_m = time.monotonic()
+                if now_m - last_ping >= 25.0:
+                    _send_ws_raw(0x9, b"hb")
+                    last_ping = now_m
+
+                if proc.poll() is not None:
+                    # Drain remaining PTY bytes before closing
+                    try:
+                        tail = os.read(master_fd, 8192)
+                        if tail:
+                            text = decoder.decode(tail, final=True)
+                            if text:
+                                if raw_mode:
+                                    _send_ws_raw(0x1, text.encode("utf-8"))
+                                else:
+                                    _send_ws_json({"type": "output", "data": text})
+                    except OSError:
+                        pass
+                    if not raw_mode:
+                        _send_ws_json({"type": "exit", "code": proc.returncode})
+                    _send_ws_raw(0x8, struct.pack("!H", 1000))
+                    break
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            try:
+                os.close(master_fd)
+            except OSError:
+                pass
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGHUP)
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        pass
+
+    def _handle_stream_ws(self, qs: Dict[str, List[str]], claims: Optional[Dict[str, Any]]) -> None:
+        if not self._ws_upgrade():
+            return
+        fps = max(1, min(10, int((qs.get("fps") or ["4"])[0])))
+        q = max(35, min(90, int((qs.get("q") or ["65"])[0])))
+        sc = float((qs.get("scale") or ["0.5"])[0])
+        fmt = str((qs.get("format") or ["jpeg"])[0])
+        exp = float((claims or {}).get("exp") or (time.time() + 86400))
+        interval = 1.0 / fps
+        sock = self.connection
+        sock.setblocking(False)
+        rx_buf = bytearray()
+        try:
+            while time.time() < exp:
+                t0 = time.monotonic()
+                data, _, _ = capture_frame(quality=q, scale=sc, fmt=fmt)
+                if data:
+                    sock.sendall(_ws_encode_frame(0x2, data))
+                # Drain any client pings/closes
+                rlist, _, _ = select.select([sock], [], [], 0.0)
+                if sock in rlist:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    rx_buf.extend(chunk)
+                    for op, pl in _ws_parse_frames(rx_buf):
+                        if op == 0x8:
+                            return
+                        if op == 0x9:
+                            sock.sendall(_ws_encode_frame(0xA, pl))
+                dt = time.monotonic() - t0
+                if dt < interval:
+                    time.sleep(interval - dt)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
 
     def do_OPTIONS(self) -> None:
         self.send_response(204)
         self._send_cors_headers()
+        self.send_header("Content-Length", "0")
         self.end_headers()
 
-    def _send_json(self, data: Dict[str, Any], code: int = 200) -> None:
+    def _send_json(self, data: Dict[str, Any], code: int = 200, *, close: bool = False) -> None:
         raw = json.dumps(data).encode("utf-8")
         try:
             self.send_response(code)
             self._send_cors_headers()
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
+            if close:
+                self.send_header("Connection", "close")
+                self.close_connection = True
             self.end_headers()
             self.wfile.write(raw)
         except (BrokenPipeError, ConnectionResetError):
@@ -1008,6 +2068,28 @@ class RemoteHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(parsed.query)
+
+        ok, claims = self._authorize(parsed.path, qs, require_write=False)
+        if not ok:
+            return
+
+        if parsed.path in ("/api/pty/ws", "/api/pty"):
+            if "websocket" in str(self.headers.get("Upgrade") or "").lower():
+                self._handle_pty_ws(qs, claims)
+                return
+            self._send_json(
+                {
+                    "ok": True,
+                    "endpoint": "/api/pty/ws",
+                    "protocol": "websocket",
+                    "readonly": _ticket_is_readonly(claims),
+                }
+            )
+            return
+
+        if parsed.path in ("/api/stream/ws", "/api/stream") and "websocket" in str(self.headers.get("Upgrade") or "").lower():
+            self._handle_stream_ws(qs, claims)
+            return
 
         if parsed.path in ("/", "/remote", "/phone"):
             raw = _inject_win_controls(REMOTE_HTML).encode("utf-8")
@@ -1039,7 +2121,12 @@ class RemoteHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if parsed.path in ("/health", "/api/status"):
-            self._send_json(collect_status())
+            st = collect_status()
+            if claims:
+                st["role"] = str(claims.get("role") or "viewer")
+                st["readonly"] = _ticket_is_readonly(claims)
+                st["caps"] = claims.get("caps") or []
+            self._send_json(st)
             return
 
         if parsed.path == "/api/phone/status":
@@ -1090,36 +2177,43 @@ class RemoteHandler(http.server.BaseHTTPRequestHandler):
             self._send_json({"ok": True, "text": text})
             return
 
-        if parsed.path == "/frame.jpg":
-            q = int((qs.get("q") or ["75"])[0])
-            sc = float((qs.get("scale") or ["0.75"])[0])
-            jpg = capture_jpeg(quality=q, scale=sc)
-            if not jpg:
+        if parsed.path in ("/frame.jpg", "/api/frame"):
+            q = int((qs.get("q") or ["72"])[0])
+            default_sc = "0.5" if parsed.path == "/api/frame" else "0.75"
+            sc = float((qs.get("scale") or [default_sc])[0])
+            fmt = str((qs.get("format") or ["jpeg"])[0])
+            data, ctype, (fw, fh) = capture_frame(quality=q, scale=sc, fmt=fmt)
+            if not data:
                 self._send_json({"ok": False, "error": "grim capture unavailable"}, 503)
                 return
             try:
                 self.send_response(200)
                 self._send_cors_headers()
-                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Type", ctype)
                 self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(jpg)))
+                self.send_header("X-Frame-Width", str(fw))
+                self.send_header("X-Frame-Height", str(fh))
+                self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
-                self.wfile.write(jpg)
+                self.wfile.write(data)
             except (BrokenPipeError, ConnectionResetError):
                 pass
             return
 
-        if parsed.path == "/stream.mjpeg":
+        if parsed.path in ("/stream.mjpeg", "/api/stream"):
             fps = max(1, min(10, int((qs.get("fps") or ["4"])[0])))
             q = max(35, min(90, int((qs.get("q") or ["65"])[0])))
             sc = float((qs.get("scale") or ["0.5"])[0])
+            exp = float((claims or {}).get("exp") or (time.time() + 86400))
             interval = 1.0 / fps
             self.send_response(200)
+            self._send_cors_headers()
             self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
+            self.close_connection = True
             try:
-                while True:
+                while time.time() < exp:
                     t0 = time.monotonic()
                     jpg = capture_jpeg(quality=q, scale=sc)
                     if jpg:
@@ -1140,8 +2234,14 @@ class RemoteHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(parsed.query)
         clen = int(self.headers.get("Content-Length") or "0")
         raw = self.rfile.read(min(clen, 1024 * 256)) if clen > 0 else b"{}"
+        if clen > 1024 * 256:
+            self.close_connection = True
+        ok, _claims = self._authorize(parsed.path, qs, require_write=True)
+        if not ok:
+            return
         try:
             body = json.loads(raw.decode("utf-8", errors="replace"))
         except Exception:
