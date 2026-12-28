@@ -3413,7 +3413,7 @@ def visible_wear_palette_ids(
     t_slug = str((theme or {}).get("tenant") or "").strip().lower()
     cur = str(current_wear or "").strip().lower()
     for cand in (t_slug, cur):
-        if cand and cand not in ("aitherium", "aither", "hearth", "violet", "uprizeos") and isinstance(t_map, dict) and cand in t_map:
+        if cand and cand not in ("aitherium", "aither", "hearth", "violet", "uprizeos", "fairies") and isinstance(t_map, dict) and cand in t_map:
             if cand not in base:
                 base.append(cand)
     return tuple(base)
@@ -3471,11 +3471,16 @@ def resolve_theme_and_brand(home: Optional[Path] = None) -> Dict[str, Any]:
         or (desk.get("theme") if isinstance(desk.get("theme"), str) else "")
         or "aitherium-obsidian"
     ).strip().lower()
-    is_custom_tenant = tenant_slug not in ("aitherium", "uprizeos", "hearth")
+    is_custom_tenant = tenant_slug not in ("aitherium", "uprizeos", "hearth", "fairies")
     if not is_custom_tenant and (preset == "uprizeos" or ui_shell_low in ("uprizeos", "uprize", "activity")):
         tenant_slug = "uprizeos"
     elif not is_custom_tenant and (preset in ("hearth", "aither-hearth") or ui_shell_low in ("hearth", "family", "seed", "aither-hearth")):
         tenant_slug = "hearth"
+    elif not is_custom_tenant and (
+        preset in ("fairies", "fairiesos", "hpc")
+        or ui_shell_low in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc")
+    ):
+        tenant_slug = "fairies"
 
     custom_cfg = tenants_map.get(tenant_slug) if isinstance(tenants_map, dict) and isinstance(tenants_map.get(tenant_slug), dict) else {}
 
@@ -3514,6 +3519,24 @@ def resolve_theme_and_brand(home: Optional[Path] = None) -> Dict[str, Any]:
             "warn": "#FFCF5C",
             "urgent": "#F26D5B",
             "radius": 14,
+        }
+    elif tenant_slug == "fairies":
+        brand_name = "FAIRIES"
+        brand_kicker = "FAIRIES // HPC CONTROL CENTER"
+        defaults = {
+            "bg_deep": "#040610",
+            "bg_base": "#060917",
+            "bg_surface": "#0D1228",
+            "bg_elevated": "#171E38",
+            "fg": "#EEF2FF",
+            "fg_dim": "#CBD5E1",
+            "muted": "#8492B0",
+            "accent": "#E8B04A",
+            "accent_alt": "#38BDF8",
+            "good": "#34D399",
+            "warn": "#FFD479",
+            "urgent": "#FB7185",
+            "radius": 12,
         }
     elif is_custom_tenant:
         brand_name = str(custom_cfg.get("brand") or raw_brand or tenant_slug.replace("-", " ").title()).strip()

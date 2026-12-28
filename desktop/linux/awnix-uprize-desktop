@@ -273,15 +273,23 @@ NATIVE_BRIDGE_INJECT_JS = """
       btn.className = "rounded-full px-3 py-1 font-medium transition border border-transparent text-slate-400 hover:bg-white/[0.05] hover:text-amber-200";
       btn.style.color = "#e8b04a";
       btn.textContent = "✦ FAIRIES";
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", async () => {
         btn.disabled = true;
-        const ok = window.uprizeNative && window.uprizeNative.switchStage("fairies");
-        if (!ok) {
-          fetch("/api/stage", {
+        try {
+          const resp = await fetch("/api/stage", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ target: "fairies" }),
-          }).catch(() => {});
+            body: JSON.stringify({ stage: "fairies", target: "fairies" }),
+            cache: "no-store",
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (resp.ok && data && data.ok !== false) {
+            setTimeout(() => { btn.disabled = false; }, 1600);
+            return;
+          }
+        } catch (_err) {}
+        if (window.uprizeNative && typeof window.uprizeNative.switchStage === "function") {
+          window.uprizeNative.switchStage("fairies");
         }
         setTimeout(() => { btn.disabled = false; }, 1600);
       });
@@ -5342,6 +5350,12 @@ if _GTK_AVAILABLE:
             sw_btn.set_tooltip_text("Switch back to Classic AitherOS shell")
             sw_btn.connect("clicked", lambda *_: _spawn_detached(resolve_bridge_action("shell.switch", {"target": "aitheros"}) or []))
             top.append(sw_btn)
+
+            fairies_btn = Gtk.Button(label="✦ FAIRIES")
+            fairies_btn.add_css_class("up-pill")
+            fairies_btn.set_tooltip_text("Switch to FAIRIES (Tier 4 HPC Supercomputer Cluster OS)")
+            fairies_btn.connect("clicked", lambda *_: _spawn_detached(resolve_bridge_action("shell.switch", {"target": "fairies"}) or []))
+            top.append(fairies_btn)
             shell.append(top)
 
             vsp1 = Gtk.Box()
@@ -6156,6 +6170,7 @@ if _WEBKIT_AVAILABLE:
                     menu.append(WebKit.ContextMenuItem.new_separator())
                     _add_cmd("ctx-hearth", "Switch Mode: Hearth", [str(lbin / "aither-desktop"), "set-ui", "hearth", "--open"])
                     _add_cmd("ctx-aitheros", "Switch Mode: AitherOS", [str(lbin / "aither-desktop"), "set-ui", "aitheros", "--open"])
+                    _add_cmd("ctx-fairies", "Switch Mode: FAIRIES", [str(lbin / "aither-desktop"), "set-ui", "fairies", "--open"])
                     _add_cmd("ctx-zen", "Switch Mode: Zen", [str(lbin / "aither-desktop"), "set-layout", "zen"])
                     menu.append(WebKit.ContextMenuItem.new_separator())
                     _add_cmd("ctx-theme", "Theme Studio & Wallpaper", [str(lbin / "awnix-theme-studio")])
@@ -6291,9 +6306,10 @@ def run_self_test() -> int:
         assert resolve_bridge_action("shell.switch", {"target": "hearth"})[1:] == ["stage", "hearth"]
         assert resolve_bridge_action("shell.switch", {"target": "aitheros"})[1:] == ["stage", "aitheros"]
         assert resolve_bridge_action("shell.switch", {"target": "uprizeos"})[1:] == ["stage", "uprizeos"]
+        assert resolve_bridge_action("shell.switch", {"target": "fairies"})[1:] == ["stage", "fairies"]
         assert resolve_bridge_action("shell.switch", {"target": "zen"})[1:] == ["stage", "zen"]
         captured: List[List[str]] = []
-        for stg in ("hearth", "aitheros", "uprizeos", "zen"):
+        for stg in ("hearth", "aitheros", "uprizeos", "fairies", "zen"):
             r_stg = dispatch_stage_switch({"stage": stg}, spawner=lambda a: (captured.append(a), True)[1])
             assert r_stg["ok"] is True and r_stg["stage"] == stg and r_stg["argv"][1:] == ["stage", stg]
         assert dispatch_stage_switch({"stage": "evil"}, spawner=lambda _a: True)["ok"] is False

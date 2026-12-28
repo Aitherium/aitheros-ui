@@ -463,7 +463,9 @@ def effective_top_bar_mode(cfg: Dict[str, Any]) -> str:
     open-windows taskbar) even when `desktop.json` preserves `top_bar_mode='dual'` for
     Command Mode — otherwise Zen Mode has zero taskbar anywhere on screen.
     """
-    if is_zen_mode(cfg) or str(cfg.get("ui_shell") or "").strip().lower() in ("hearth", "fairies", "fairiesos", "fairies.space", "hpc"):
+    if is_zen_mode(cfg) or str(cfg.get("ui_shell") or "").strip().lower() in (
+        "hearth", "fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc",
+    ):
         return "single"
     return get_top_bar_mode(cfg)
 
@@ -1184,10 +1186,10 @@ def resolve_brand_info(cfg: Optional[Dict[str, Any]] = None, *, home: Optional[P
         if not tenant:
             tenant = "tnt_uprize"
 
-    # Active UprizeOS or Hearth desktop UI shell switches the whole OS brand/chrome unless locked to a custom customer tenant
+    # Active UprizeOS, Hearth, or FAIRIES desktop UI shell switches the whole OS brand/chrome unless locked to a custom customer tenant
     ui_shell_cfg = str(c.get("ui_shell") or "").strip().lower()
     is_custom_tenant_locked = bool(
-        slug and slug not in ("aitherium", "aither", "aitheros", "platform", "local", "uprize", "uprizeos", "hearth")
+        slug and slug not in ("aitherium", "aither", "aitheros", "platform", "local", "uprize", "uprizeos", "hearth", "fairies")
     )
     is_standalone = not has_explicit_tenant
     if ui_shell_cfg in ("uprizeos", "uprize", "activity") and not is_custom_tenant_locked:
@@ -1208,7 +1210,7 @@ def resolve_brand_info(cfg: Optional[Dict[str, Any]] = None, *, home: Optional[P
         subtitle = "Family Seed OS"
         if has_explicit_tenant and (not portal_url or "/uprize" in portal_url):
             portal_url = "https://aitherium.com/os/"
-    elif ui_shell_cfg in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc") and not is_garg_locked:
+    elif ui_shell_cfg in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc") and not is_custom_tenant_locked:
         brand = "FAIRIES"
         slug = "fairies"
         if has_explicit_tenant and (not tenant or tenant.lower() in ("tnt_aitherium", "aitherium", "platform", "tnt_uprize")):
@@ -1238,6 +1240,15 @@ def resolve_brand_info(cfg: Optional[Dict[str, Any]] = None, *, home: Optional[P
             api_base_url = DEFAULT_PLATFORM_WORKSPACE["api_base_url"]
         if not accent:
             accent = "#f4a261"
+    elif is_branded and slug == "fairies":
+        if not subtitle:
+            subtitle = "HPC Supercomputer Cluster OS"
+        if has_explicit_tenant and not portal_url:
+            portal_url = "https://fairies.space/"
+        if has_explicit_tenant and not api_base_url:
+            api_base_url = DEFAULT_PLATFORM_WORKSPACE["api_base_url"]
+        if not accent:
+            accent = "#e8b04a"
     elif is_branded:
         if not subtitle:
             subtitle = "Workspace"
@@ -1729,7 +1740,11 @@ def apply_monitor_reserved(
 def _is_hotbar_wanted(cfg: Dict[str, Any], *, has_hotbar_bin: bool = True) -> bool:
     """Return True when mmo_hotbar should be active (default ON for AitherOS Command, opt-in in Zen)."""
     sh = str(cfg.get("ui_shell") or "aitheros").strip().lower()
-    if sh in ("hearth", "family", "seed", "aither-hearth", "uprizeos", "uprize", "activity", "spatial", "fairies", "fairiesos", "fairies.space", "hpc"):
+    if sh in (
+        "hearth", "family", "seed", "aither-hearth",
+        "uprizeos", "uprize", "activity", "spatial",
+        "fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc",
+    ):
         return False
     mods = cfg.get("modules") or {}
     zen = is_zen_mode(cfg)
@@ -1744,7 +1759,11 @@ def _is_hotbar_wanted(cfg: Dict[str, Any], *, has_hotbar_bin: bool = True) -> bo
 def _should_reserve_bottom(cfg: Dict[str, Any]) -> bool:
     """Return True only when Hyprland monitor addreserved needs 56px bottom clearance."""
     sh = str(cfg.get("ui_shell") or "").strip().lower()
-    if sh in ("hearth", "family", "seed", "aither-hearth", "uprizeos", "uprize", "activity", "spatial", "fairies", "fairiesos", "fairies.space", "hpc"):
+    if sh in (
+        "hearth", "family", "seed", "aither-hearth",
+        "uprizeos", "uprize", "activity", "spatial",
+        "fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc",
+    ):
         return False
     mods = cfg.get("modules") or {}
     has_hotbar_bin = (HOME / ".local/bin/awnix-mmo-hotbar").exists()
@@ -1769,7 +1788,11 @@ def apply_monitor_reserved_for_cfg(cfg: Dict[str, Any], monitor_name: Optional[s
     """Apply monitor bottom reserve matching active bottom bar (hotbar native vs bottom_dock taskbar)."""
     zen = is_zen_mode(cfg)
     sh = str(cfg.get("ui_shell") or "").strip().lower()
-    if sh in ("hearth", "family", "seed", "aither-hearth", "uprizeos", "uprize", "activity", "spatial"):
+    if sh in (
+        "hearth", "family", "seed", "aither-hearth",
+        "uprizeos", "uprize", "activity", "spatial",
+        "fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc",
+    ):
         apply_monitor_reserved(
             True,
             monitor_name=monitor_name,
@@ -2475,7 +2498,8 @@ def _brand_waybar_config_text(raw_text: str, brand_info: Optional[Dict[str, Any]
             slug_l = str(brand_info.get("slug") or "").lower()
             is_uprize_brand = slug_l == "uprize" or brand_name.lower() == "uprizeos"
             is_hearth_brand = slug_l == "hearth" or brand_name.lower() == "hearth"
-            glyph = "▲" if is_uprize_brand else ("✿" if is_hearth_brand else "◈")
+            is_fairies_brand = slug_l == "fairies" or brand_name.lower() == "fairies"
+            glyph = "▲" if is_uprize_brand else ("✿" if is_hearth_brand else ("✦" if is_fairies_brand else "◈"))
             menu["format"] = f"{glyph} {brand_name}"
             menu["tooltip-format"] = (
                 f"{brand_name} Activity Launcher (Super+Space) · Right-click: Telescoping Radial"
@@ -2483,7 +2507,11 @@ def _brand_waybar_config_text(raw_text: str, brand_info: Optional[Dict[str, Any]
                 else (
                     f"{brand_name} Family Seed Launcher (Super+Space) · Right-click: Radial"
                     if is_hearth_brand
-                    else f"{brand_name} Launcher (Super+Space) · Right-click: Radial"
+                    else (
+                        f"{brand_name} HPC Cluster OS Launcher (Super+Space) · Right-click: Radial"
+                        if is_fairies_brand
+                        else f"{brand_name} Launcher (Super+Space) · Right-click: Radial"
+                    )
                 )
             )
         files = parsed.get("custom/files")
@@ -5278,7 +5306,7 @@ def create_daemon_server(
         if _is_stale():
             return new_mods
 
-        if flags.get("poke_hearth") and (not is_zen) and cur_shell in ("hearth", "aitheros"):
+        if flags.get("poke_hearth") and (not is_zen) and cur_shell in ("hearth", "aitheros", "fairies"):
             _poke_hearth_desktop("reload")
 
         if flags.get("sync_awdive"):
@@ -5725,17 +5753,23 @@ def create_daemon_server(
                     ui_shell_changed = False
                     if isinstance(data.get("ui_shell"), str):
                         norm_u = data["ui_shell"].strip().lower()
-                        if norm_u in ("aitheros", "uprizeos", "uprize", "classic", "new", "activity", "spatial", "hearth", "family", "seed", "aither-hearth"):
+                        if norm_u in (
+                            "aitheros", "uprizeos", "uprize", "classic", "new", "activity", "spatial",
+                            "hearth", "family", "seed", "aither-hearth",
+                            "fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc",
+                        ):
                             if norm_u in ("uprizeos", "uprize", "new", "activity", "spatial"):
                                 new_shell = "uprizeos"
                             elif norm_u in ("hearth", "family", "seed", "aither-hearth"):
                                 new_shell = "hearth"
+                            elif norm_u in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc"):
+                                new_shell = "fairies"
                             else:
                                 new_shell = "aitheros"
                             if state["config"].get("ui_shell") != new_shell:
                                 ui_shell_changed = True
                             state["config"]["ui_shell"] = new_shell
-                    if isinstance(data.get("ui_mode"), str) and data["ui_mode"].strip().lower() in ("power", "activity", "hearth"):
+                    if isinstance(data.get("ui_mode"), str) and data["ui_mode"].strip().lower() in ("power", "activity", "hearth", "fairies"):
                         state["config"]["ui_mode"] = data["ui_mode"].strip().lower()
                     if "allow_web_overlay" in data:
                         state["config"]["allow_web_overlay"] = bool(data["allow_web_overlay"])
@@ -5828,7 +5862,11 @@ def create_daemon_server(
                     if raw_tgt == "zen":
                         state["config"]["layout_mode"] = "zen"
                         cur_sh_low = cur_sh.strip().lower()
-                        is_non_aither_sh = cur_sh_low in ("hearth", "family", "seed", "aither-hearth", "uprizeos", "uprize", "activity", "spatial", "fairies", "fairiesos", "fairies.space", "hpc")
+                        is_non_aither_sh = cur_sh_low in (
+                            "hearth", "family", "seed", "aither-hearth",
+                            "uprizeos", "uprize", "activity", "spatial",
+                            "fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc",
+                        )
                         want_hotbar = (
                             (not is_non_aither_sh)
                             and bool(state["config"].get("mmo_hotbar_user_enabled", False))
@@ -6150,7 +6188,10 @@ def _sync_desktop_surface_transition(
             ["systemctl", "--user", "stop", "awnix-desktop-canvas.service", "awnix-hearth-desktop.service"],
             check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
-    elif target_shell in ("hearth", "family", "seed", "aither-hearth") or (has_hearth_bin and not use_legacy_cairo):
+    elif target_shell in (
+        "hearth", "family", "seed", "aither-hearth",
+        "fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc",
+    ) or (has_hearth_bin and not use_legacy_cairo):
         if _unit_active("awnix-hearth-desktop.service"):
             _poke_hearth_desktop("reload")
         else:
@@ -6263,11 +6304,13 @@ def apply_layout_command(
         cur_shell_l = str(cfg.get("ui_shell") or "aitheros").strip().lower()
         is_hearth_l = cur_shell_l in ("hearth", "family", "seed", "aither-hearth")
         is_uprize_l = cur_shell_l in ("uprizeos", "uprize", "activity", "spatial")
+        is_fairies_l = cur_shell_l in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc")
         if zen:
             want_hotbar = (
                 bool(cfg.get("mmo_hotbar_user_enabled", False))
                 and (not is_hearth_l)
                 and (not is_uprize_l)
+                and (not is_fairies_l)
                 and (not bool(cfg.get("mmo_hotbar_user_disabled", False)))
             )
             want_dock = (
@@ -6275,6 +6318,7 @@ def apply_layout_command(
                 and bool(cfg.get("bottom_dock_user_enabled", False))
                 and (not is_hearth_l)
                 and (not is_uprize_l)
+                and (not is_fairies_l)
                 and (not bool(cfg.get("bottom_dock_user_disabled", False)))
             )
             cfg["modules"]["left_rail"] = False
@@ -6283,8 +6327,8 @@ def apply_layout_command(
             cfg["modules"]["bottom_dock"] = want_dock
             cfg["modules"]["canvas"] = False
             cfg["allow_web_overlay"] = False
-        elif is_hearth_l or is_uprize_l:
-            # Hearth & UprizeOS own their full-bleed spatial/seed desktops (never spawn AitherOS MMO hotbar or side rails)
+        elif is_hearth_l or is_uprize_l or is_fairies_l:
+            # Hearth, UprizeOS & FAIRIES own their full-bleed spatial/seed/cluster desktops (never spawn AitherOS MMO hotbar or side rails)
             cfg["modules"]["left_rail"] = False
             cfg["modules"]["right_rail"] = False
             cfg["modules"]["mmo_hotbar"] = False
@@ -6324,11 +6368,13 @@ def apply_layout_command(
         if zen:
             cur_shell_zen = str(cfg.get("ui_shell") or "aitheros").strip().lower()
             is_hearth_zen = cur_shell_zen in ("hearth", "family", "seed", "aither-hearth")
+            is_fairies_zen = cur_shell_zen in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc")
             is_real_home = (theme_dir is None) and ((eff_home is None) or (eff_home.resolve() == HOME.resolve()))
             want_hotbar_zen = (
                 bool(cfg.get("modules", {}).get("mmo_hotbar", False))
                 and bool(cfg.get("mmo_hotbar_user_enabled", False))
                 and (not is_hearth_zen)
+                and (not is_fairies_zen)
                 and (not bool(cfg.get("mmo_hotbar_user_disabled", False)))
             )
             if shutil.which("systemctl"):
@@ -6366,6 +6412,7 @@ def apply_layout_command(
                 (not want_hotbar_zen)
                 and bool(cfg.get("modules", {}).get("bottom_dock", False))
                 and (not is_hearth_zen)
+                and (not is_fairies_zen)
                 and (not bool(cfg.get("bottom_dock_user_disabled", False)))
             )
             if want_hotbar_zen:
@@ -6395,6 +6442,7 @@ def apply_layout_command(
             cur_shell = str(cfg.get("ui_shell") or "aitheros").strip().lower()
             is_hearth_live = cur_shell in ("hearth", "family", "seed", "aither-hearth")
             is_uprize_live = cur_shell in ("uprizeos", "uprize", "activity", "spatial")
+            is_fairies_live = cur_shell in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc")
             use_legacy_cairo = bool(cfg.get("legacy_cairo_canvas", False))
             has_hearth_bin = (HOME / ".local/bin/awnix-hearth-desktop").exists()
             if shutil.which("systemctl"):
@@ -6414,11 +6462,11 @@ def apply_layout_command(
                     subprocess.run(["systemctl", "--user", "stop", "--no-block", "awnix-stage.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 else:
                     subprocess.run(["systemctl", "--user", "start", "--no-block", "awnix-stage.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if cur_shell in ("hearth", "family", "seed", "aither-hearth", "aitheros") and has_hearth_bin and not use_legacy_cairo:
+            if (is_hearth_live or is_fairies_live or cur_shell == "aitheros") and has_hearth_bin and not use_legacy_cairo:
                 _poke_hearth_desktop("reload")
             lbin = HOME / ".local/bin"
             _close_embed_taskbar_windows()
-            if is_hearth_live or is_uprize_live:
+            if is_hearth_live or is_uprize_live or is_fairies_live:
                 stop_stage_for_hearth = is_hearth_live and (not _stage_hearth_opt_in(eff_home or HOME))
                 stop_u = ["awnix-mmo-hotbar.service", "awnix-right-handle.service"]
                 if stop_stage_for_hearth:
@@ -7064,6 +7112,7 @@ def _restart_live_theme_surfaces(
     sh = str(ui_shell or "aitheros").strip().lower()
     is_hearth = sh in ("hearth", "family", "seed", "aither-hearth")
     is_uprize = sh in ("uprizeos", "uprize", "activity", "spatial")
+    is_fairies = sh in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc")
     if is_zen is None:
         eff_zen = is_zen_mode(load_config(eff_home / ".config" / "awnix" / "desktop.json"))
     else:
@@ -7088,7 +7137,7 @@ def _restart_live_theme_surfaces(
         to_stop: List[str] = []
         if active_map.get("awnix-desktop-canvas.service"):
             to_stop.append("awnix-desktop-canvas.service")
-        if is_hearth:
+        if is_hearth or is_fairies:
             to_stop.extend(["awnix-mmo-hotbar.service", "awnix-taskbar-top.service", "awnix-uprize-desktop.service"])
             if not shell_ui_active:
                 to_stop.append("awnix-right-handle.service")
@@ -7120,8 +7169,8 @@ def _restart_live_theme_surfaces(
         if bg_restart:
             _systemctl_batch("restart", bg_restart, no_block=True)
             restarted.extend(bg_restart)
-    # Suppress AitherOS MMO hotbar & rails in Hearth AND UprizeOS
-    if is_hearth or is_uprize:
+    # Suppress AitherOS MMO hotbar & rails in Hearth, UprizeOS, AND FAIRIES
+    if is_hearth or is_uprize or is_fairies:
         kill_pats = [
             r"awnix-mmo-hotbar(?:\s|$)",
             "awnix-shell-mode --left-rail",
