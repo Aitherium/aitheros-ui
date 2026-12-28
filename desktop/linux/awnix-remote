@@ -783,15 +783,7 @@ def _ticket_is_readonly(claims: Optional[Dict[str, Any]]) -> bool:
     if not claims:
         return False
     role = str(claims.get("role") or "viewer").strip().lower()
-    if role == "viewer":
-        return True
-    caps = claims.get("caps")
-    if isinstance(caps, list) and caps and role != "owner":
-        norm = {str(c).strip().lower() for c in caps}
-        write_caps = {"control", "input", "write", "pty", "shell", "admin", "interactive", "*"}
-        if not (norm & write_caps):
-            return True
-    return False
+    return role in ("viewer", "readonly", "read_only", "ro", "")
 
 
 # ---------------------------------------------------------------------------

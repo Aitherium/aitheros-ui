@@ -159,6 +159,31 @@ class AwnixRemoteEdgeTest(unittest.TestCase):
         self.assertTrue(st["ok"])
         self.assertFalse(st["readonly"])
 
+        # Operator & user roles with openaw caps (awbeam/awtunnel/ssh) MUST be writable (readonly=False)
+        for rname in ("operator", "user"):
+            op_tok = self.mod.mint_edge_ticket(
+                {
+                    "host": "beam-garg-desktop.a30.link",
+                    "device_id": "dev_garg_desktop",
+                    "sub": "usr_jmorse",
+                    "login": "jmorse",
+                    "role": rname,
+                    "caps": ["awbeam", "awtunnel", "local_llm", "ssh"],
+                    "exp": int(time.time()) + 900,
+                },
+                key=self.secret,
+            )
+            code, _, body = self._req(
+                "/api/status",
+                headers={
+                    "Host": "beam-garg-desktop.a30.link",
+                    "CF-Connecting-IP": "203.0.113.5",
+                    "Authorization": f"Bearer {op_tok}",
+                },
+            )
+            self.assertEqual(code, 200)
+            self.assertFalse(json.loads(body)["readonly"], f"role={rname} must be writable")
+
         # Viewer ticket blocked on POST /api/input with 403
         vtok = self._mint(role="viewer")
         code, _, body = self._req(
