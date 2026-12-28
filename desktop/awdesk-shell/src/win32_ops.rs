@@ -597,16 +597,20 @@ pub fn toggle_mic_mute() -> Value {
 #[cfg(windows)]
 pub mod appbar {
     use std::collections::HashSet;
+    use std::ffi::c_void;
     use std::sync::{Mutex, OnceLock};
-    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
     use windows_sys::Win32::UI::Shell::{
         SHAppBarMessage, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_NEW, ABM_QUERYPOS,
         ABM_REMOVE, ABM_SETPOS, APPBARDATA,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+        EnumWindows, GetClassNameW, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, IsZoomed,
+        SetWindowLongPtrW, SetWindowPos, SystemParametersInfoW, GWL_EXSTYLE, GWL_STYLE,
+        HWND_TOPMOST, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
     };
 
     static REGISTERED: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
@@ -615,16 +619,48 @@ pub mod appbar {
         REGISTERED.get_or_init(|| Mutex::new(HashSet::new()))
     }
 
+    /// Strips Win32 caption/thickframe styles to pure `WS_POPUP` so Windows NEVER enforces
+    /// `SM_CYMINTRACK` (~60px) minimum height on our 30-DIP top bar, and applies `WS_EX_TOOLWINDOW`.
     pub fn make_dock_toolwindow(hwnd: isize, no_activate: bool) {
         unsafe {
             let h = hwnd as HWND;
+            let cur_style = GetWindowLongPtrW(h, GWL_STYLE);
+            let mut style = (WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS) as isize;
+            if (cur_style & (WS_VISIBLE as isize)) != 0 {
+                style |= WS_VISIBLE as isize;
+            }
+            SetWindowLongPtrW(h, GWL_STYLE, style);
+
             let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
             let mut next = ex | (WS_EX_TOOLWINDOW as isize);
             if no_activate {
                 next |= WS_EX_NOACTIVATE as isize;
             }
             SetWindowLongPtrW(h, GWL_EXSTYLE, next);
-            SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            SetWindowPos(
+                h,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+
+    /// Sets exact physical pixel position & size on a `WS_POPUP` dock window (zero min-height clamp).
+    pub fn set_exact_bounds(hwnd: isize, x: i32, y: i32, w: i32, h: i32) {
+        unsafe {
+            SetWindowPos(
+                hwnd as HWND,
+                HWND_TOPMOST,
+                x,
+                y,
+                w.max(1),
+                h.max(1),
+                SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
         }
     }
 
@@ -673,7 +709,6 @@ pub mod appbar {
                 SHAppBarMessage(ABM_NEW, &mut abd);
             }
             SHAppBarMessage(ABM_QUERYPOS, &mut abd);
-            // Re-assert exact requested thickness along the reserved edge
             match u_edge {
                 ABE_TOP => abd.rc.bottom = abd.rc.top + (bottom - top),
                 ABE_BOTTOM => abd.rc.top = abd.rc.bottom - (bottom - top),
@@ -689,8 +724,121 @@ pub mod appbar {
                 abd.rc.top,
                 (abd.rc.right - abd.rc.left).max(1),
                 (abd.rc.bottom - abd.rc.top).max(1),
-                SWP_NOACTIVATE,
+                SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
+        }
+    }
+
+    /// Clamps existing maximized and overlapping normal windows cleanly into `SPI_GETWORKAREA`
+    /// right after reserving an AppBar edge (matches `win-appbar.cjs` `RefitWindows`).
+    pub fn refit_overlapping_windows(skip_hwnds: &[isize]) {
+        struct Ctx<'a> {
+            wa: RECT,
+            skip: &'a [isize],
+        }
+        unsafe extern "system" fn enum_proc(h: HWND, lparam: LPARAM) -> BOOL {
+            let ctx = &*(lparam as *const Ctx<'_>);
+            if IsWindowVisible(h) == 0 {
+                return 1;
+            }
+            let hv = h as isize;
+            if ctx.skip.contains(&hv) {
+                return 1;
+            }
+            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+            if (ex & (WS_EX_TOPMOST as isize)) != 0 || (ex & (WS_EX_TOOLWINDOW as isize)) != 0 {
+                return 1;
+            }
+            let mut cloaked: u32 = 0;
+            if DwmGetWindowAttribute(
+                h,
+                DWMWA_CLOAKED as u32,
+                &mut cloaked as *mut u32 as *mut c_void,
+                std::mem::size_of::<u32>() as u32,
+            ) == 0
+                && cloaked != 0
+            {
+                return 1;
+            }
+            let mut cls_buf = [0u16; 128];
+            let cls_len = GetClassNameW(h, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+            if cls_len > 0 {
+                let cls = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
+                if matches!(
+                    cls.as_str(),
+                    "Progman"
+                        | "WorkerW"
+                        | "Shell_TrayWnd"
+                        | "Shell_SecondaryTrayWnd"
+                        | "Windows.UI.Core.CoreWindow"
+                ) {
+                    return 1;
+                }
+            }
+            let mut r: RECT = std::mem::zeroed();
+            if GetWindowRect(h, &mut r) == 0 {
+                return 1;
+            }
+            let rw = r.right - r.left;
+            let rh = r.bottom - r.top;
+            if rw < 300 || rh < 200 {
+                return 1;
+            }
+            let wa = ctx.wa;
+            let wa_w = wa.right - wa.left;
+            let wa_h = wa.bottom - wa.top;
+            let on_primary =
+                r.left < wa.right && r.right > wa.left - 500 && r.top < wa.bottom + 200 && r.bottom > wa.top;
+            if !on_primary {
+                return 1;
+            }
+            if IsZoomed(h) != 0 {
+                SetWindowPos(
+                    h,
+                    std::ptr::null_mut(),
+                    wa.left,
+                    wa.top,
+                    wa_w,
+                    wa_h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            } else if r.top < wa.top || r.left < wa.left || r.right > wa.right || r.bottom > wa.bottom {
+                let mut nx = r.left.max(wa.left);
+                let mut ny = r.top.max(wa.top);
+                let nw = rw.min(wa_w);
+                let nh = rh.min(wa_h);
+                if nx + nw > wa.right {
+                    nx = wa.left.max(wa.right - nw);
+                }
+                if ny + nh > wa.bottom {
+                    ny = wa.top.max(wa.bottom - nh);
+                }
+                SetWindowPos(
+                    h,
+                    std::ptr::null_mut(),
+                    nx,
+                    ny,
+                    nw,
+                    nh,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            1
+        }
+
+        unsafe {
+            let mut wa: RECT = std::mem::zeroed();
+            if SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut RECT as *mut c_void, 0) == 0 {
+                return;
+            }
+            if (wa.right - wa.left) < 400 || (wa.bottom - wa.top) < 300 {
+                return;
+            }
+            let ctx = Ctx {
+                wa,
+                skip: skip_hwnds,
+            };
+            EnumWindows(Some(enum_proc), &ctx as *const Ctx<'_> as LPARAM);
         }
     }
 

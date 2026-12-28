@@ -264,19 +264,34 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
     #[cfg(windows)]
     {
         let top_hwnd = topbar.window.hwnd();
+        let top_h_phys = (TOPBAR_HEIGHT_DIP * scale).round() as i32;
         win32_ops::appbar::make_dock_toolwindow(top_hwnd, true);
-        // Only register a Win32 AppBar when we own :47931 (i.e. Electron awdesk is not running).
-        // When running side-by-side with Electron, float cleanly at y=0 without stacking duplicate AppBars.
-        if top_visible && handle.owns_47931 {
-            let top_h_phys = (TOPBAR_HEIGHT_DIP * scale).round() as i32;
-            win32_ops::appbar::reserve_edge(
-                top_hwnd,
-                "top",
-                mon_x_phys,
-                mon_y_phys,
-                mon_x_phys + mon_w_phys,
-                mon_y_phys + top_h_phys,
-            );
+        topbar.window.set_inner_size(tao::dpi::PhysicalSize::new(
+            mon_w_phys.max(1) as u32,
+            top_h_phys.max(1) as u32,
+        ));
+        if top_visible {
+            if handle.owns_47931 {
+                // Full native takeover: register Win32 ABE_TOP AppBar AND refit overlapping windows below it
+                win32_ops::appbar::reserve_edge(
+                    top_hwnd,
+                    "top",
+                    mon_x_phys,
+                    mon_y_phys,
+                    mon_x_phys + mon_w_phys,
+                    mon_y_phys + top_h_phys,
+                );
+                win32_ops::appbar::refit_overlapping_windows(&[top_hwnd]);
+            } else {
+                // Side-by-side with Electron: enforce exact 30-DIP WS_POPUP height so zero overhang below WorkArea.Top!
+                win32_ops::appbar::set_exact_bounds(
+                    top_hwnd,
+                    mon_x_phys,
+                    mon_y_phys,
+                    mon_w_phys,
+                    top_h_phys,
+                );
+            }
         }
     }
 
@@ -560,16 +575,27 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                 #[cfg(windows)]
                 {
                     let hwnd = top.window.hwnd();
-                    if top_on && owns_47931 {
+                    if top_on {
                         let top_h_phys = (TOPBAR_HEIGHT_DIP * scale).round() as i32;
-                        win32_ops::appbar::reserve_edge(
-                            hwnd,
-                            "top",
-                            mon_x_phys,
-                            mon_y_phys,
-                            mon_x_phys + mon_w_phys,
-                            mon_y_phys + top_h_phys,
-                        );
+                        if owns_47931 {
+                            win32_ops::appbar::reserve_edge(
+                                hwnd,
+                                "top",
+                                mon_x_phys,
+                                mon_y_phys,
+                                mon_x_phys + mon_w_phys,
+                                mon_y_phys + top_h_phys,
+                            );
+                            win32_ops::appbar::refit_overlapping_windows(&[hwnd]);
+                        } else {
+                            win32_ops::appbar::set_exact_bounds(
+                                hwnd,
+                                mon_x_phys,
+                                mon_y_phys,
+                                mon_w_phys,
+                                top_h_phys,
+                            );
+                        }
                     } else {
                         win32_ops::appbar::unregister_edge(hwnd);
                     }
