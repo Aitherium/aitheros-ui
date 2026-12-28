@@ -102,6 +102,7 @@ ICON_MAP = (
     ("capture studio", "󰄀"),
     ("aitherone", "󰈙"),
     ("aitherium", "◈"),
+    ("chuzz", "󰖟"),
     ("chromium", "󰊯"),
     ("chrome", "󰊯"),
     ("foot", "󰆍"),
@@ -988,7 +989,7 @@ def format_slot_payload(
         restore_lbl = f"WS {hws}" if hws > 0 else f"WS {active_ws or 1}"
         raw_tip = (
             f"[{desk_lbl} · Minimized] {w['title']} ({w['class']})\n"
-            f"Minimized on {restore_lbl} — click to restore · Middle: Close"
+            f"Minimized on {restore_lbl} — click to restore · Right/Middle: close"
         )
     elif is_staged:
         action_hint = f"Jump to WS {stage_ws} & focus" if (active_ws > 0 and stage_ws != active_ws) else "Bring to Active Stage"
@@ -1544,6 +1545,30 @@ def main(argv: List[str]) -> int:
             release_minimized_homes([addr])
         _notify_waybar_strip()
     elif action == "minimize" and addr:
+        if w.get("minimized") or _is_docked_minimized(str(w.get("ws_name") or "")):
+            # Already minimized: right-click closes cleanly (so laptop touchpads never require 3F middle-click)
+            if _awnix_wm is not None:
+                _awnix_wm.close_window(
+                    addr,
+                    client={
+                        "address": addr,
+                        "class": w.get("class", ""),
+                        "title": w.get("title", ""),
+                        "workspace": {"id": w["ws_id"], "name": w.get("ws_name", "")},
+                    },
+                    _hypr_batch_fn=lambda cmds_b: subprocess.run(
+                        ["hyprctl", "--batch", " ; ".join(cmds_b)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    ) if cmds_b else None,
+                    _release_home_fn=lambda a: release_minimized_homes([a]),
+                )
+            else:
+                subprocess.run(["hyprctl", "dispatch", "closewindow", f"address:{addr}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                release_minimized_homes([addr])
+            _notify_waybar_strip()
+            return 0
         if _awnix_wm is not None:
             _awnix_wm.minimize_window(
                 addr,

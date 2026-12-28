@@ -137,19 +137,19 @@ def _hypr_json(args: List[str], timeout: float = 2.5) -> Any:
 
 def is_overlay_window(client: Dict[str, Any]) -> bool:
     cls = str(client.get("class") or client.get("initialClass") or "").strip().lower()
-    if not cls:
-        return True
+    title = str(client.get("title") or client.get("initialTitle") or "").strip().lower()
     if _awnix_wm is not None:
         info = _awnix_wm.classify_window(client)
         if not info.get("manageable", True):
             return True
+    if not cls and not title:
+        return True
     if cls in OVERLAY_EXACT_CLASSES:
         return True
     for sub in OVERLAY_CLASS_SUBSTRINGS:
         if sub in cls:
             return True
     if _awnix_wm is None:
-        title = str(client.get("title") or "").strip().lower()
         if _is_desk_chrome_window(client) or title in ("aither spirit", "aither taskbar"):
             return True
     return False

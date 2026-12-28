@@ -532,9 +532,23 @@ def _stage_ipc(payload: dict[str, Any], timeout: float = 0.4) -> dict[str, Any] 
 # ---------------------------------------------------------------------------
 
 _EVIOCGKEY = lambda n: (2 << 30) | (n << 16) | (ord("E") << 8) | 0x18
+_EVIOCGID = (2 << 30) | (8 << 16) | (ord("E") << 8) | 0x02
+_EVIOCGNAME = lambda n: (2 << 30) | (n << 16) | (ord("E") << 8) | 0x06
 _EVIOCGBIT = lambda ev, n: (2 << 30) | (n << 16) | (ord("E") << 8) | (0x20 + ev)
 _EVIOCGABS = lambda axis: (2 << 30) | (24 << 16) | (ord("E") << 8) | (0x40 + axis)
 _EVIOCGMTSLOTS = lambda n: (2 << 30) | (n << 16) | (ord("E") << 8) | 0x0A
+
+_BUS_VIRTUAL = 0x06
+_VIRTUAL_KBD_NAME_MARKERS = (
+    "ydotool",
+    "virtual device",
+    "virtual keyboard",
+    "xtest",
+    "evemu",
+    "wayvnc",
+    "wtype",
+    "dotool",
+)
 
 _EV_SYN, _EV_KEY, _EV_ABS = 0x00, 0x01, 0x03
 _SYN_REPORT, _SYN_DROPPED = 0x00, 0x03
@@ -552,28 +566,91 @@ _KEY_LEFTSHIFT, _KEY_RIGHTSHIFT = 42, 54
 
 _KBD_META_FDS: list[int] = []
 _KBD_PROBED: bool = False
+_KBD_LAST_PROBE_TS: float = 0.0
+_KBD_HAD_EACCES: bool = False
+_KBD_REPROBE_INTERVAL_S: float = 5.0
 
 
-def _probe_meta_keyboards() -> list[int]:
-    global _KBD_PROBED, _KBD_META_FDS
-    if _KBD_PROBED:
-        return _KBD_META_FDS
+def _is_virtual_keyboard_device(bustype: int, name: str) -> bool:
+    """Skip synthetic uinput/virtual injectors (e.g. ydotoold) so they never shadow physical keyboards or Super state fallback."""
+    if int(bustype or 0) == _BUS_VIRTUAL:
+        return True
+    low = str(name or "").strip().lower()
+    return any(marker in low for marker in _VIRTUAL_KBD_NAME_MARKERS)
+
+
+def _read_evdev_identity(fd: int) -> tuple[int, str]:
+    bustype = 0
+    name = ""
+    try:
+        id_buf = bytearray(8)
+        fcntl.ioctl(fd, _EVIOCGID, id_buf)
+        bustype = struct.unpack("<4H", id_buf)[0]
+    except OSError:
+        pass
+    try:
+        name_buf = bytearray(256)
+        nlen = fcntl.ioctl(fd, _EVIOCGNAME(len(name_buf)), name_buf)
+        raw = bytes(name_buf[:nlen]) if isinstance(nlen, int) and nlen > 0 else bytes(name_buf)
+        name = raw.split(b"\x00", 1)[0].decode("utf-8", errors="ignore").strip()
+    except OSError:
+        pass
+    return bustype, name
+
+
+def _close_kbd_fds() -> None:
+    global _KBD_META_FDS
+    for fd in _KBD_META_FDS:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    _KBD_META_FDS = []
+
+
+def _probe_meta_keyboards(*, force: bool = False) -> list[int]:
+    global _KBD_PROBED, _KBD_META_FDS, _KBD_LAST_PROBE_TS, _KBD_HAD_EACCES
+    now = time.monotonic()
+    if not force and _KBD_PROBED:
+        if _KBD_META_FDS and not _KBD_HAD_EACCES:
+            return _KBD_META_FDS
+        if (now - _KBD_LAST_PROBE_TS) < _KBD_REPROBE_INTERVAL_S:
+            return _KBD_META_FDS
+    _close_kbd_fds()
     _KBD_PROBED = True
+    _KBD_LAST_PROBE_TS = now
     fds: list[int] = []
+    had_eacces = False
     for p in sorted(glob.glob("/dev/input/event*")):
         try:
             fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK)
+        except PermissionError:
+            had_eacces = True
+            continue
+        except OSError:
+            continue
+        try:
             kbits = bytearray(96)
             fcntl.ioctl(fd, _EVIOCGBIT(1, len(kbits)), kbits)
-            if (kbits[_KEY_LEFTMETA // 8] & (1 << (_KEY_LEFTMETA % 8))) or (
-                kbits[_KEY_RIGHTMETA // 8] & (1 << (_KEY_RIGHTMETA % 8))
-            ):
-                fds.append(fd)
-            else:
+            has_meta = bool(
+                (kbits[_KEY_LEFTMETA // 8] & (1 << (_KEY_LEFTMETA % 8)))
+                or (kbits[_KEY_RIGHTMETA // 8] & (1 << (_KEY_RIGHTMETA % 8)))
+            )
+            if not has_meta:
                 os.close(fd)
+                continue
+            bustype, dev_name = _read_evdev_identity(fd)
+            if _is_virtual_keyboard_device(bustype, dev_name):
+                os.close(fd)
+                continue
+            fds.append(fd)
         except OSError:
-            pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     _KBD_META_FDS = fds
+    _KBD_HAD_EACCES = had_eacces
     return _KBD_META_FDS
 
 
@@ -583,6 +660,7 @@ def _evdev_keys_held(keycodes: tuple[int, ...]) -> bool | None:
         return None
     buf = bytearray(96)
     any_ok = False
+    had_io_err = False
     for fd in list(fds):
         try:
             fcntl.ioctl(fd, _EVIOCGKEY(len(buf)), buf)
@@ -591,8 +669,25 @@ def _evdev_keys_held(keycodes: tuple[int, ...]) -> bool | None:
                 if buf[kc // 8] & (1 << (kc % 8)):
                     return True
         except OSError:
-            pass
-    return False if any_ok else None
+            had_io_err = True
+    if had_io_err:
+        # Handle USB keyboard disconnect/re-enumeration (e.g. Framework 16 keyboard module wake)
+        fds = _probe_meta_keyboards(force=True)
+        if not fds:
+            return None
+        any_ok = False
+        for fd in list(fds):
+            try:
+                fcntl.ioctl(fd, _EVIOCGKEY(len(buf)), buf)
+                any_ok = True
+                for kc in keycodes:
+                    if buf[kc // 8] & (1 << (kc % 8)):
+                        return True
+            except OSError:
+                pass
+    if not any_ok or _KBD_HAD_EACCES:
+        return None
+    return False
 
 
 def _read_mod_state(path: Path, max_age_s: float = 8.0) -> bool:
@@ -1918,22 +2013,37 @@ class SwipeDownMinimizer:
                 _LAST_MIN_WS = int(resp.get("workspace") or min_ws_id or 0)
                 print(f"[gesture] swipe_down_min mode=stage addr={addr}", flush=True)
                 return
-            try:
-                r = subprocess.run(
-                    [_bin("awnix-stage"), "park", addr],
-                    env=_hypr_env(),
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    check=False,
-                    timeout=2.0,
-                )
-                if r.returncode == 0:
-                    _LAST_MIN_TS = time.monotonic()
-                    _LAST_MIN_WS = min_ws_id
-                    print(f"[gesture] swipe_down_min mode=stage-cli addr={addr}", flush=True)
-                    return
-            except Exception:
-                pass
+            if STAGE_SOCK.exists():
+                try:
+                    r = subprocess.run(
+                        [_bin("awnix-stage"), "park", addr],
+                        env=_hypr_env(),
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                        check=False,
+                        timeout=2.0,
+                    )
+                    cli_ok = False
+                    if r.returncode == 0:
+                        raw_out = (r.stdout or "").strip()
+                        if raw_out:
+                            try:
+                                cli_data = json.loads(raw_out.splitlines()[-1])
+                                cli_ok = bool(isinstance(cli_data, dict) and cli_data.get("ok"))
+                            except Exception:
+                                cli_ok = False
+                    if cli_ok:
+                        _LAST_MIN_TS = time.monotonic()
+                        _LAST_MIN_WS = min_ws_id
+                        print(f"[gesture] swipe_down_min mode=stage-cli addr={addr}", flush=True)
+                        return
+                    print(
+                        f"[gesture] swipe_down_min stage_rejected addr={addr} ipc={resp!r} cli_rc={r.returncode} fallback=dock",
+                        flush=True,
+                    )
+                except Exception:
+                    pass
 
         _LAST_MIN_TS = time.monotonic()
         _LAST_MIN_WS = min_ws_id
