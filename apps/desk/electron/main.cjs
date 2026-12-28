@@ -6359,7 +6359,12 @@ function refreshJumpList() {
   // In a dev run the executable is electron.exe and the app is its first argument.
   const prefix = app.isPackaged ? "" : `"${app.getAppPath()}" `;
   try {
-    app.setUserTasks(commandRegistry.rowsFor("jumplist", { deadAccels: [...deadAccels], liveAccels: { ...liveAccels } }).map((row) => ({
+    const isCustomerTenant = Boolean(deskPostureState.customer || (deskTenant.currentTenant() && !deskTenant.currentTenant().ownerSwitch));
+    app.setUserTasks(commandRegistry.rowsFor("jumplist", {
+      deadAccels: [...deadAccels],
+      liveAccels: { ...liveAccels },
+      isCustomerTenant,
+    }).map((row) => ({
       program: process.execPath,
       // Quit launches `--quit`, which also ends a Desk whose main thread is not answering
       // (quit-others.cjs); every other row is a command the running Desk performs.
