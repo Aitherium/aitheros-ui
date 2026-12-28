@@ -25,7 +25,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::time::Duration;
 use tao::{
-    dpi::{LogicalPosition, LogicalSize},
+    dpi::{PhysicalPosition, PhysicalSize},
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
     window::{Window, WindowBuilder, WindowId},
@@ -173,10 +173,10 @@ fn spawn_surface(
     role: &str,
     title: &str,
     path: &str,
-    x_dip: f64,
-    y_dip: f64,
-    w_dip: f64,
-    h_dip: f64,
+    x_phys: i32,
+    y_phys: i32,
+    w_phys: i32,
+    h_phys: i32,
     transparent: bool,
     always_on_top: bool,
     visible: bool,
@@ -189,8 +189,8 @@ fn spawn_surface(
         .with_always_on_top(always_on_top)
         .with_resizable(resizable)
         .with_visible(visible)
-        .with_inner_size(LogicalSize::new(w_dip, h_dip))
-        .with_position(LogicalPosition::new(x_dip, y_dip))
+        .with_inner_size(PhysicalSize::new(w_phys.max(1) as u32, h_phys.max(1) as u32))
+        .with_position(PhysicalPosition::new(x_phys, y_phys))
         .build(event_loop)
         .map_err(|e| format!("Failed to build window {role}: {e}"))?;
 
@@ -220,7 +220,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
-    // Primary monitor physical & logical geometry (exact DPI scaling!)
+    // Primary monitor exact physical pixels & DPI scale (zero LogicalPosition mismatch on 4K 150%!)
     let (mon_x_phys, mon_y_phys, mon_w_phys, mon_h_phys, scale) = event_loop
         .primary_monitor()
         .map(|m| {
@@ -230,19 +230,20 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
         })
         .unwrap_or((0, 0, 1920, 1080, 1.0));
 
-    let mon_x_dip = (mon_x_phys as f64) / scale;
-    let mon_y_dip = (mon_y_phys as f64) / scale;
-    let mon_w_dip = (mon_w_phys as f64) / scale;
-    let mon_h_dip = (mon_h_phys as f64) / scale;
-    let rail_y_dip = mon_y_dip + TOPBAR_HEIGHT_DIP;
-    let rail_h_dip = (mon_h_dip - TOPBAR_HEIGHT_DIP - 48.0).max(420.0);
+    let dip = |v: f64| -> i32 { (v * scale).round() as i32 };
+    let top_h_phys = dip(TOPBAR_HEIGHT_DIP);
+    let left_w_phys = dip(LEFT_WIDTH_DIP);
+    let right_w_phys = dip(RIGHT_WIDTH_DIP);
+    let taskbar_pad_phys = dip(48.0);
+    let rail_y_phys = mon_y_phys + top_h_phys;
+    let rail_h_phys = (mon_h_phys - top_h_phys - taskbar_pad_phys).max(dip(420.0));
 
     let initial_state = handle.state.lock().map(|s| s.clone()).unwrap_or_default();
     let is_zen_initial = initial_state.layout_mode.eq_ignore_ascii_case("zen");
     let show_left_initial = !is_zen_initial && !initial_state.auto_hide_left;
     let show_right_initial = !is_zen_initial && initial_state.right_open;
 
-    // 1. Top Bar (30 DIPs tall, AppBar-reserved, ToolWindow, always visible unless Standard Desktop)
+    // 1. Top Bar (30 DIPs tall, WS_POPUP exact height, AppBar-reserved when owning :47931)
     let top_visible = !initial_state.layout_mode.eq_ignore_ascii_case("standard");
     let topbar = spawn_surface(
         &event_loop,
@@ -251,10 +252,10 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
         "topbar",
         "AitherOS Top Bar",
         "/",
-        mon_x_dip,
-        mon_y_dip,
-        mon_w_dip,
-        TOPBAR_HEIGHT_DIP,
+        mon_x_phys,
+        mon_y_phys,
+        mon_w_phys,
+        top_h_phys,
         false,
         true,
         top_visible,
@@ -264,15 +265,13 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
     #[cfg(windows)]
     {
         let top_hwnd = topbar.window.hwnd();
-        let top_h_phys = (TOPBAR_HEIGHT_DIP * scale).round() as i32;
         win32_ops::appbar::make_dock_toolwindow(top_hwnd, true);
-        topbar.window.set_inner_size(tao::dpi::PhysicalSize::new(
+        topbar.window.set_inner_size(PhysicalSize::new(
             mon_w_phys.max(1) as u32,
             top_h_phys.max(1) as u32,
         ));
         if top_visible {
             if handle.owns_47931 {
-                // Full native takeover: register Win32 ABE_TOP AppBar AND refit overlapping windows below it
                 win32_ops::appbar::reserve_edge(
                     top_hwnd,
                     "top",
@@ -283,7 +282,6 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                 );
                 win32_ops::appbar::refit_overlapping_windows(&[top_hwnd]);
             } else {
-                // Side-by-side with Electron: enforce exact 30-DIP WS_POPUP height so zero overhang below WorkArea.Top!
                 win32_ops::appbar::set_exact_bounds(
                     top_hwnd,
                     mon_x_phys,
@@ -303,19 +301,24 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
         "left",
         "AitherOS Left Rail",
         "/left",
-        mon_x_dip,
-        rail_y_dip,
-        LEFT_WIDTH_DIP,
-        rail_h_dip,
+        mon_x_phys,
+        rail_y_phys,
+        left_w_phys,
+        rail_h_phys,
         false,
         true,
         show_left_initial,
         false,
     )?;
     #[cfg(windows)]
-    win32_ops::appbar::make_dock_toolwindow(left_rail.window.hwnd(), false);
+    {
+        let h = left_rail.window.hwnd();
+        win32_ops::appbar::make_dock_toolwindow(h, false);
+        win32_ops::appbar::set_exact_bounds(h, mon_x_phys, rail_y_phys, left_w_phys, rail_h_phys);
+    }
 
-    // 3. Right awcopilot Sidecar (416 DIPs wide — hidden until toggled or Command Cockpit)
+    // 3. Right awcopilot Sidecar (416 DIPs wide — flush right edge)
+    let right_x_phys = mon_x_phys + mon_w_phys - right_w_phys;
     let right_rail = spawn_surface(
         &event_loop,
         proxy.clone(),
@@ -323,17 +326,21 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
         "right",
         "AitherOS awcopilot",
         "/right",
-        mon_x_dip + mon_w_dip - RIGHT_WIDTH_DIP,
-        rail_y_dip,
-        RIGHT_WIDTH_DIP,
-        rail_h_dip,
+        right_x_phys,
+        rail_y_phys,
+        right_w_phys,
+        rail_h_phys,
         false,
         true,
         show_right_initial,
         true,
     )?;
     #[cfg(windows)]
-    win32_ops::appbar::make_dock_toolwindow(right_rail.window.hwnd(), false);
+    {
+        let h = right_rail.window.hwnd();
+        win32_ops::appbar::make_dock_toolwindow(h, false);
+        win32_ops::appbar::set_exact_bounds(h, right_x_phys, rail_y_phys, right_w_phys, rail_h_phys);
+    }
 
     // 4. Radial Constellation (fullscreen transparent overlay, click-through when closed)
     let radial = spawn_surface(
@@ -343,10 +350,10 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
         "radial",
         "Aither Radial Constellation",
         "/radial",
-        mon_x_dip,
-        mon_y_dip,
-        mon_w_dip,
-        mon_h_dip,
+        mon_x_phys,
+        mon_y_phys,
+        mon_w_phys,
+        mon_h_phys,
         true,
         true,
         false,
@@ -354,11 +361,17 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
     )?;
     #[cfg(windows)]
     {
-        win32_ops::appbar::make_dock_toolwindow(radial.window.hwnd(), false);
-        win32_ops::appbar::set_click_through(radial.window.hwnd(), true);
+        let h = radial.window.hwnd();
+        win32_ops::appbar::make_dock_toolwindow(h, false);
+        win32_ops::appbar::set_exact_bounds(h, mon_x_phys, mon_y_phys, mon_w_phys, mon_h_phys);
+        win32_ops::appbar::set_click_through(h, true);
     }
 
-    // 5. Workspace Switcher Popover (encasing-shell-workspace-menu.html, opens under `✦ Zen ▾`)
+    // 5. Workspace Switcher Popover (encasing-shell-workspace-menu.html, opens cleanly under `✦ Zen ▾`)
+    let wm_x_phys = mon_x_phys + dip(6.0);
+    let wm_y_phys = mon_y_phys + top_h_phys + dip(4.0);
+    let wm_w_phys = dip(320.0);
+    let wm_h_phys = dip(500.0);
     let workspace_menu = spawn_surface(
         &event_loop,
         proxy.clone(),
@@ -366,17 +379,21 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
         "workspace-menu",
         "AitherOS Workspace Switcher",
         "/workspace-menu",
-        mon_x_dip + 6.0,
-        mon_y_dip + TOPBAR_HEIGHT_DIP + 4.0,
-        320.0,
-        500.0,
+        wm_x_phys,
+        wm_y_phys,
+        wm_w_phys,
+        wm_h_phys,
         true,
         true,
         false,
         false,
     )?;
     #[cfg(windows)]
-    win32_ops::appbar::make_dock_toolwindow(workspace_menu.window.hwnd(), false);
+    {
+        let h = workspace_menu.window.hwnd();
+        win32_ops::appbar::make_dock_toolwindow(h, false);
+        win32_ops::appbar::set_exact_bounds(h, wm_x_phys, wm_y_phys, wm_w_phys, wm_h_phys);
+    }
 
     let mut surfaces: HashMap<String, ManagedSurface> = HashMap::new();
     let mut win_to_role: HashMap<WindowId, String> = HashMap::new();
@@ -510,15 +527,17 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                           role: &str,
                           title: &str,
                           path: &str,
-                          w: f64,
-                          h: f64| {
+                          w_dip: f64,
+                          h_dip: f64| {
             if let Some(existing) = surfs.get(role) {
                 existing.window.set_visible(true);
                 existing.window.set_focus();
                 return;
             }
-            let x = mon_x_dip + ((mon_w_dip - w) / 2.0).max(20.0);
-            let y = mon_y_dip + ((mon_h_dip - h) / 2.0).max(TOPBAR_HEIGHT_DIP + 16.0);
+            let pw = (w_dip * scale).round() as i32;
+            let ph = (h_dip * scale).round() as i32;
+            let x = mon_x_phys + ((mon_w_phys - pw) / 2).max(20);
+            let y = mon_y_phys + ((mon_h_phys - ph) / 2).max(top_h_phys + 20);
             if let Ok(surf) = spawn_surface(
                 elwt,
                 proxy.clone(),
@@ -528,8 +547,8 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                 path,
                 x,
                 y,
-                w,
-                h,
+                pw,
+                ph,
                 false,
                 false,
                 true,
