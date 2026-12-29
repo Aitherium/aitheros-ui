@@ -129,6 +129,7 @@ BIN_FILES: Tuple[str, ...] = (
     "awnix-control-center",
     "awnix-darkmatter-engine",
     "awnix-darkmatters",
+    "awnix-decision-mesh-sync",
     "awnix-decisions",
     "awnix-demi",
     "awnix-desktop-canvas",
@@ -263,6 +264,8 @@ SYSTEMD_USER_FILES: Tuple[str, ...] = (
     "awnix-clipboard-sync.service",
     "awnix-contextd.service",
     "awnix-control-center.service",
+    "awnix-decision-mesh-sync.service",
+    "awnix-decision-mesh-sync.timer",
     "awnix-fleet-checkin-wake.service",
     "awnix-fleet-checkin.service",
     "awnix-fleet-checkin.timer",
@@ -7811,6 +7814,18 @@ def run_checkin(
                     rc_tz_en, _, _ = run_cmd(["systemctl", "--user", "enable", "--now", "awnix-timezone-sync.timer"], timeout=15, env=s_env)
                     if rc_tz_en == 0:
                         reloaded_units.append("awnix-timezone-sync.timer(started)")
+
+        # Auto-enable awnix-decision-mesh-sync.timer so spoke nodes mirror cards <-> hub every 20s
+        if (
+            not _is_wsl_kernel()
+            and os.geteuid() != 0
+            and (h / ".config" / "systemd" / "user" / "awnix-decision-mesh-sync.timer").is_file()
+        ):
+            rc_dm, out_dm, _ = run_cmd(["systemctl", "--user", "is-active", "awnix-decision-mesh-sync.timer"], timeout=10, env=s_env)
+            if rc_dm != 0 or out_dm.strip() != "active":
+                rc_dm_en, _, _ = run_cmd(["systemctl", "--user", "enable", "--now", "awnix-decision-mesh-sync.timer"], timeout=15, env=s_env)
+                if rc_dm_en == 0:
+                    reloaded_units.append("awnix-decision-mesh-sync.timer(started)")
 
         # Auto-enable & start awsh-harness-tailnet.service whenever tailscale + socat are installed
         if (
