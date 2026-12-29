@@ -2701,6 +2701,27 @@ function surfaceDecisionCardForSpeech(text, origin) {
   }
 }
 
+function buildSpeechBubbleMeta(body, agent, muted, card) {
+  const linkedCard = (card && card.id) ? card : findMatchingOpenDecisionForSpeech(body);
+  const meta = {
+    agent,
+    source: muted ? "voice-muted" : "voice",
+    category: "speech",
+    persistent: Boolean(linkedCard && linkedCard.id),
+    autoSpeak: false,
+    sounds: false,
+  };
+  if (linkedCard && linkedCard.id) {
+    meta.cardId = String(linkedCard.id);
+    if (linkedCard.title) meta.title = String(linkedCard.title);
+    if (linkedCard.summary) meta.summary = String(linkedCard.summary);
+    if (Array.isArray(linkedCard.facts) && linkedCard.facts.length) meta.facts = linkedCard.facts;
+    if (Array.isArray(linkedCard.options) && linkedCard.options.length) meta.options = linkedCard.options;
+    meta.priority = String(linkedCard.urgency || "high").toLowerCase();
+  }
+  return meta;
+}
+
 function sendBubble(slotId, text, { muted = false, durationMs = 0, card = null } = {}) {
   const body = String(text == null ? "" : text).trim();
   if (!body) return 0;
@@ -2714,24 +2735,7 @@ function sendBubble(slotId, text, { muted = false, durationMs = 0, card = null }
   // 1:1 parity with awnix) instead of a disembodied SpeechBubbleView box floating in mid-air.
   if (encasingShell && typeof encasingShell.showBubble === "function") {
     try {
-      const linkedCard = (card && card.id) ? card : findMatchingOpenDecisionForSpeech(body);
-      const meta = {
-        agent,
-        source: muted ? "voice-muted" : "voice",
-        category: "speech",
-        persistent: Boolean(linkedCard && linkedCard.id),
-        autoSpeak: false,
-        sounds: false,
-      };
-      if (linkedCard && linkedCard.id) {
-        meta.cardId = String(linkedCard.id);
-        if (linkedCard.title) meta.title = String(linkedCard.title);
-        if (linkedCard.summary) meta.summary = String(linkedCard.summary);
-        if (Array.isArray(linkedCard.facts) && linkedCard.facts.length) meta.facts = linkedCard.facts;
-        if (Array.isArray(linkedCard.options) && linkedCard.options.length) meta.options = linkedCard.options;
-        meta.priority = String(linkedCard.urgency || "high").toLowerCase();
-      }
-      encasingShell.showBubble(body, ttl, meta);
+      encasingShell.showBubble(body, ttl, buildSpeechBubbleMeta(body, agent, muted, card));
       if (targetSlot === "slot0" && orbWindow.orbVisible && orbWindow.orbVisible()) {
         try { orbWindow.setSpeaker(agent, body); } catch { /* cosmetic */ }
       }
