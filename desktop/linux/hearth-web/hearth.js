@@ -129,18 +129,22 @@
   const COMPOSER_MODES = {
     grow: {
       placeholder: "What do you want this to be? (or say 'search ...' / '! open ...')",
-      sendTitle: "Grow from your seed, search via AitherSearch, or Drive (Enter)",
+      homePlaceholder: "What would you like to create today?",
+      sendTitle: "Grow from your seed, search locally, or ask for help (Enter)",
     },
     search: {
       placeholder: "Search local AitherSearch (:8114) / awfind (or 'deep research ...')...",
-      sendTitle: "Search locally via AitherSearch / awfind (Enter)",
+      homePlaceholder: "Search your spaces or look something up locally...",
+      sendTitle: "Search locally on this PC (Enter)",
     },
     drive: {
       placeholder: "Tell Drive what to do on your screen...",
+      homePlaceholder: "Tell Guide what you need help with...",
       sendTitle: "Run hands-free with Drive (Enter)",
     },
     guide: {
       placeholder: "Ask Guide to walk you through anything...",
+      homePlaceholder: "Ask Guide to walk you through anything step by step...",
       sendTitle: "Start step-by-step Guide (Enter)",
     },
   };
@@ -295,12 +299,20 @@
   function invokeNativeAction(action, payload = {}) {
     if (window.hearthNative && typeof window.hearthNative.invoke === "function") {
       if (window.hearthNative.invoke(action, payload)) {
-        return Promise.resolve({ ok: true });
+        return Promise.resolve({ ok: true, launched: true });
       }
     }
     return api("/api/action", {
       method: "POST",
       body: JSON.stringify({ action, payload }),
+    }).then((res) => {
+      if (!res || res.ok === false || res.launched === false) {
+        showHearthToast((res && res.error) || `Could not launch ${(payload && payload.app) || action}`);
+      }
+      return res;
+    }).catch(() => {
+      showHearthToast(`Action unavailable: ${(payload && payload.app) || action}`);
+      return { ok: false };
     });
   }
 
@@ -391,7 +403,16 @@
         renderScene([]);
       }
       if (rawStage === "fairies") {
-        fetchFairiesClusterTelemetry(true);
+        scheduleFairiesClusterHydrate(true);
+      }
+      if (rawStage !== "aitheros") {
+        state.aitherosShowSpaces = false;
+        delete dom.body.dataset.aitherosSpaces;
+      }
+      if (rawStage === "hearth" && state.composerMode === "drive") {
+        setComposerMode("grow");
+      } else {
+        setComposerMode(state.composerMode);
       }
       requestAnimationFrame(() => layoutCardsInStage());
     }
@@ -542,8 +563,8 @@
     }
     if (dom.promptInput && (!state.composerMode || state.composerMode === "grow")) {
       const ph = isFairies
-        ? "Dispatch to FAIRIES cluster (e.g. 'benchmark 284B', 'inspect 3fs kv', 'open /hpc')…"
-        : "What do you want this to be?";
+        ? "Dispatch to FAIRIES cluster (e.g. 'benchmark 284B', 'probe mesh', 'workos status', 'open /hpc')…"
+        : (mode === "hearth" ? "What would you like to create today?" : "What do you want this to be?");
       if (dom.promptInput.placeholder !== ph) {
         dom.promptInput.placeholder = ph;
         dom.promptInput.setAttribute("aria-label", ph);
@@ -2020,15 +2041,17 @@
 
   // --- Drive (awdive) Native Hearth Integration ---
   function setComposerMode(mode) {
-    const m = COMPOSER_MODES[mode] ? mode : "grow";
+    const isHome = String(state.activeTheme || "hearth").toLowerCase() === "hearth";
+    const m = COMPOSER_MODES[mode] ? (isHome && mode === "drive" ? "guide" : mode) : "grow";
     state.composerMode = m;
     if (dom.promptForm) {
       dom.promptForm.dataset.mode = m;
     }
     const spec = COMPOSER_MODES[m];
+    const ph = isHome && spec.homePlaceholder ? spec.homePlaceholder : spec.placeholder;
     if (dom.promptInput) {
-      dom.promptInput.placeholder = spec.placeholder;
-      dom.promptInput.setAttribute("aria-label", spec.placeholder);
+      dom.promptInput.placeholder = ph;
+      dom.promptInput.setAttribute("aria-label", ph);
     }
     if (dom.promptSend) {
       dom.promptSend.title = spec.sendTitle;
@@ -2038,7 +2061,7 @@
       btn.classList.toggle("active", isAct);
       btn.setAttribute("aria-selected", String(isAct));
     });
-    const isDriveLike = (m === "drive" || m === "guide");
+    const isDriveLike = !isHome && (m === "drive" || m === "guide");
     if (dom.driveTargetToggle) {
       dom.driveTargetToggle.hidden = !isDriveLike;
     }
@@ -2549,11 +2572,11 @@
         ? `${gpu0.name.replace(/^NVIDIA\s+/i, "")} · ${(gpu0.vram_used_mib / 1024).toFixed(1)}/${(gpu0.vram_total_mib / 1024).toFixed(1)} GiB · ${gpu0.temp_c}°C`
         : `${hw.cpu_cores || "?"} cores · ${hw.ram_used_gib || 0}/${hw.ram_total_gib || "?"} GiB RAM`;
       cards.push(
-        `<div class="fairies-node-card is-self">` +
+        `<button type="button" class="fairies-node-card is-self" data-fairies-op="cluster_scan" title="Click to rescan local silicon &amp; VRAM">` +
         `<div class="fairies-node-top"><span class="fairies-node-name">⬡ ${escapeHtml(host)}</span><span class="fairies-node-badge live">HEAD NODE</span></div>` +
         `<div class="fairies-node-sub">${escapeHtml(localSub)}</div>` +
         `<div class="fairies-meter"><div class="fairies-meter-fill" style="width:${vramPct}%"></div></div>` +
-        `</div>`
+        `</button>`
       );
       const genNodes = gen.reachable && Array.isArray(gen.cluster_nodes)
         ? gen.cluster_nodes.filter((n) => n && n.online).slice(0, 2)
@@ -2566,10 +2589,10 @@
           typeof gn.active_backends === "number" ? `${gn.active_backends} active` : null,
         ].filter(Boolean).join(" · ");
         cards.push(
-          `<div class="fairies-node-card">` +
+          `<button type="button" class="fairies-node-card" data-plane-action="fairies-veil" title="Inspect ${escapeHtml(gLabel)} in Production Veil + Genesis">` +
           `<div class="fairies-node-top"><span class="fairies-node-name">◈ ${escapeHtml(gLabel)}</span><span class="fairies-node-badge live">GENESIS</span></div>` +
           `<div class="fairies-node-sub">${escapeHtml(gSub)}</div>` +
-          `</div>`
+          `</button>`
         );
       }
       const nonSelf = peers.filter((p) => !p.self && String(p.name || "").toLowerCase() !== host.toLowerCase()).slice(0, genNodes.length ? 2 : 3);
@@ -2577,19 +2600,19 @@
         const badgeCls = p.online ? "fairies-node-badge live" : "fairies-node-badge";
         const rtt = typeof p.latency_ms === "number" ? ` · ${p.latency_ms.toFixed(1)} ms` : "";
         cards.push(
-          `<div class="fairies-node-card">` +
+          `<button type="button" class="fairies-node-card" data-fairies-op="mesh_discover" title="Probe AitherMesh peer ${escapeHtml(p.name)}">` +
           `<div class="fairies-node-top"><span class="fairies-node-name">⬡ ${escapeHtml(p.name)}</span><span class="${badgeCls}">${p.online ? "ONLINE" : "IDLE"}</span></div>` +
-          `<div class="fairies-node-sub">${escapeHtml(p.ip || "100.64.x.x")} · ${escapeHtml(p.role || "AitherMesh peer")}${escapeHtml(rtt)}</div>` +
-          `</div>`
+          `<div class="fairies-node-sub">${escapeHtml(p.ip || "10.77.x.x")} · ${escapeHtml(p.role || "AitherMesh peer")}${escapeHtml(rtt)}</div>` +
+          `</button>`
         );
       }
       const receipts = Array.isArray(cluster.silicon_receipts) ? cluster.silicon_receipts.slice(0, Math.max(1, 4 - genNodes.length - nonSelf.length)) : [];
       for (const r of receipts) {
         cards.push(
-          `<div class="fairies-node-card">` +
+          `<button type="button" class="fairies-node-card" data-fairies-cmd="open-hpc" title="Inspect ${escapeHtml(r.label)} in /hpc Cluster Estimator">` +
           `<div class="fairies-node-top"><span class="fairies-node-name">${escapeHtml(r.label)}</span><span class="fairies-node-badge gold">${escapeHtml(String(r.memory_gib))} GiB</span></div>` +
           `<div class="fairies-node-sub">${escapeHtml(r.batch1_range)} · ${escapeHtml(r.interconnect)}</div>` +
-          `</div>`
+          `</button>`
         );
       }
       rackEl.innerHTML = cards.join("");
@@ -4325,7 +4348,9 @@
   }
 
   function setBrainTab(tab) {
-    const t = ["memory", "search", "research", "graph"].includes(tab) ? tab : "memory";
+    const raw = String(tab || "").toLowerCase();
+    const norm = raw === "web" ? "search" : raw;
+    const t = ["memory", "search", "research", "graph"].includes(norm) ? norm : "memory";
     state.brainTab = t;
     if (dom.brainTabs) {
       dom.brainTabs.querySelectorAll("[data-brain-tab]").forEach((btn) => {
@@ -4719,18 +4744,28 @@
     }
     state.activeResearchJob = res;
     renderResearchJob(res);
-    const poll = async () => {
-      if (!state.activeResearchJob || state.activeResearchJob.job_id !== res.job_id) return;
-      const st = await api(`/api/research/status/${encodeURIComponent(res.job_id)}`);
-      if (st && st.ok) {
-        state.activeResearchJob = st;
-        if (state.brainTab === "research") renderResearchJob(st);
-        if (st.status === "running") {
-          state.researchPollTimer = setTimeout(poll, 1600);
+    const stInit = String(res.status || "").toLowerCase();
+    if (stInit === "running" || stInit === "queued" || stInit === "pending" || !stInit) {
+      const poll = async () => {
+        if (!state.activeResearchJob || state.activeResearchJob.job_id !== res.job_id) return;
+        const st = await api(`/api/research/status/${encodeURIComponent(res.job_id)}`);
+        if (st && st.ok) {
+          state.activeResearchJob = {
+            ...state.activeResearchJob,
+            ...st,
+            question: st.question || state.activeResearchJob.question,
+            report_md: st.report_md || state.activeResearchJob.report_md,
+            citations: (Array.isArray(st.citations) && st.citations.length) ? st.citations : state.activeResearchJob.citations,
+          };
+          if (state.brainTab === "research") renderResearchJob(state.activeResearchJob);
+          const nextSt = String(st.status || "").toLowerCase();
+          if (nextSt === "running" || nextSt === "queued" || nextSt === "pending") {
+            state.researchPollTimer = setTimeout(poll, 1600);
+          }
         }
-      }
-    };
-    state.researchPollTimer = setTimeout(poll, 1200);
+      };
+      state.researchPollTimer = setTimeout(poll, 1200);
+    }
   }
 
   async function loadCodeGraphStats() {
@@ -5024,20 +5059,97 @@
       setScene(effectiveScene() === "mesh" ? (state.cards.length ? "cards" : "seed") : "mesh");
     });
   }
+  const APP_TOAST_LABELS = {
+    gobbonet: "Opening GobboNet Family Chat…",
+    browser: "Opening Web Browser…",
+    photos: "Opening Photos & Media…",
+    media: "Opening Photos & Media…",
+    calendar: "Opening Calendar…",
+    artcraft: "Opening ArtCraft Studio…",
+    aitherone: "Opening AitherOne Workspace…",
+    calm: "Toggling Calm Mode…",
+    terminal: "Opening AitherShell Terminal…",
+    awcopilot: "Opening awcopilot & Companion Fairies…",
+    persona: "Opening Persona · Avatars & Fairies…",
+    "mission-control": "Opening Mission Control…",
+    expeditions: "Opening Expeditions…",
+    files: "Opening Strata Files…",
+    decisions: "Opening Decisions…",
+    vault: "Opening AitherSecrets Vault…",
+    "workos-fleet": "Opening WorkOS Control Plane (UprizeOS Fleet)…",
+    "fairies-veil": "Opening Production Veil + Genesis…",
+    "fairies-fabric": "Opening AitherComet · Flow · AitherZero…",
+    "veil-neuralnet": "Opening AitherNeuralNet Canvas…",
+    "veil-registry": "Opening AitherRegistry…",
+    "veil-flow": "Opening AitherFlow…",
+    "veil-os": "Opening Full AitherVeil OS…",
+    "veil-model-forge": "Opening Model Forge…",
+    "fairies-web": "Opening fairies.space…",
+    "veil-fleet": "Opening Fleet Operations…",
+    "swarm-board": "Opening Swarm Board…",
+  };
+
+  let _fairiesOpToastTimer = 0;
+  function showFairiesOpStatus(text, tone = "info") {
+    const el = document.getElementById("fairies-op-toast");
+    if (el) {
+      el.hidden = false;
+      el.className = `fairies-op-toast ${tone}`;
+      el.textContent = String(text || "");
+      if (_fairiesOpToastTimer) clearTimeout(_fairiesOpToastTimer);
+      _fairiesOpToastTimer = setTimeout(() => { el.hidden = true; }, 7500);
+    }
+    showHearthToast(text);
+  }
+
+  async function dispatchFairiesLocalAction(action, extraPayload = {}) {
+    showFairiesOpStatus(`Running ${action}…`, "info");
+    try {
+      const res = await api("/api/fairies/action", {
+        method: "POST",
+        body: JSON.stringify({ action, ...extraPayload }),
+      });
+      if (res && res.ok) {
+        showFairiesOpStatus(`✓ ${res.summary || action}`, "ok");
+        if (res.cluster && res.cluster.ok) {
+          _fairiesClusterData = res.cluster;
+          renderFairiesClusterHud(res.cluster, null);
+        } else {
+          scheduleFairiesClusterHydrate(true);
+        }
+        return res;
+      }
+      showFairiesOpStatus((res && res.error) || `FAIRIES action ${action} failed`, "err");
+      return res;
+    } catch (_) {
+      showFairiesOpStatus(`Network error running ${action}`, "err");
+      return { ok: false };
+    }
+  }
+
   const btnHpcWorkos = document.getElementById("btn-hpc-workos");
   if (btnHpcWorkos) {
     btnHpcWorkos.addEventListener("click", () => {
       invokeNativeAction("app.open", { app: "workos-fleet" });
-      showToast("Opening WorkOS Control Plane (UprizeOS Fleet)...");
+      showHearthToast(APP_TOAST_LABELS["workos-fleet"]);
     });
   }
   const btnAitherSpaces = document.getElementById("btn-aitheros-spaces");
   if (btnAitherSpaces) {
     btnAitherSpaces.addEventListener("click", () => {
       state.aitherosShowSpaces = !state.aitherosShowSpaces;
+      if (state.aitherosShowSpaces) {
+        dom.body.dataset.aitherosSpaces = "1";
+      } else {
+        delete dom.body.dataset.aitherosSpaces;
+      }
       btnAitherSpaces.textContent = state.aitherosShowSpaces ? "◈ Operator Launchpad" : "✿ Personal Spaces";
       renderScene([]);
       updateHeadline();
+      if (state.aitherosShowSpaces && state.cards.length === 0) {
+        showHearthToast("Personal Spaces ready — type a prompt below to grow a space");
+        if (dom.promptInput) dom.promptInput.focus();
+      }
     });
   }
   document.addEventListener("click", (e) => {
@@ -5057,29 +5169,54 @@
     }
     const famApp = e.target.closest("[data-family-app]");
     if (famApp) {
+      const appName = famApp.dataset.familyApp;
       togglePopover(false);
-      invokeNativeAction("app.open", { app: famApp.dataset.familyApp });
-      showToast("Opening GobboNet local companion...");
+      invokeNativeAction("app.open", { app: appName });
+      showHearthToast(APP_TOAST_LABELS[appName] || `Opening ${appName}…`);
       return;
     }
     const famGuide = e.target.closest("[data-family-guide]");
     if (famGuide) {
       setComposerMode("guide");
       dispatchDriveAction("guide");
+      showHearthToast("Guide Mode ready — ask a question below");
       if (dom.promptInput) dom.promptInput.focus();
       return;
     }
     const opApp = e.target.closest("[data-op-app]");
     if (opApp) {
+      const appName = opApp.dataset.opApp;
       togglePopover(false);
-      invokeNativeAction("app.open", { app: opApp.dataset.opApp });
+      invokeNativeAction("app.open", { app: appName });
+      showHearthToast(APP_TOAST_LABELS[appName] || `Opening ${appName}…`);
       return;
     }
     const fCmd = e.target.closest("[data-fairies-cmd]");
     if (fCmd) {
       togglePopover(false);
-      if (fCmd.dataset.fairiesCmd === "open-hpc") window.location.href = "/hpc";
-      else if (fCmd.dataset.fairiesCmd === "workos-fleet") invokeNativeAction("app.open", { app: "workos-fleet" });
+      if (fCmd.dataset.fairiesCmd === "open-hpc") {
+        window.location.href = "/hpc";
+      } else if (fCmd.dataset.fairiesCmd === "workos-fleet") {
+        invokeNativeAction("app.open", { app: "workos-fleet" });
+        showHearthToast(APP_TOAST_LABELS["workos-fleet"]);
+      }
+      return;
+    }
+    const planeAct = e.target.closest("[data-plane-action]");
+    if (planeAct) {
+      const pa = planeAct.dataset.planeAction;
+      if (pa === "open-models") {
+        openExtensionsDrawer("models");
+      } else if (pa) {
+        invokeNativeAction("app.open", { app: pa });
+        showHearthToast(APP_TOAST_LABELS[pa] || `Opening ${pa}…`);
+      }
+      return;
+    }
+    const fOp = e.target.closest("[data-fairies-op]");
+    if (fOp) {
+      const op = fOp.dataset.fairiesOp;
+      if (op) dispatchFairiesLocalAction(op);
     }
   });
 
@@ -5087,60 +5224,70 @@
   if (btnHpcVeil) {
     btnHpcVeil.addEventListener("click", () => {
       invokeNativeAction("app.open", { app: "fairies-veil" });
+      showHearthToast(APP_TOAST_LABELS["fairies-veil"]);
     });
   }
   const btnHpcFabric = document.getElementById("btn-hpc-fabric");
   if (btnHpcFabric) {
     btnHpcFabric.addEventListener("click", () => {
       invokeNativeAction("app.open", { app: "fairies-fabric" });
+      showHearthToast(APP_TOAST_LABELS["fairies-fabric"]);
     });
   }
   const btnHpcNeuralNet = document.getElementById("btn-hpc-neuralnet");
   if (btnHpcNeuralNet) {
     btnHpcNeuralNet.addEventListener("click", () => {
       invokeNativeAction("app.open", { app: "veil-neuralnet" });
+      showHearthToast(APP_TOAST_LABELS["veil-neuralnet"]);
     });
   }
   const btnHpcRegistry = document.getElementById("btn-hpc-registry");
   if (btnHpcRegistry) {
     btnHpcRegistry.addEventListener("click", () => {
       invokeNativeAction("app.open", { app: "veil-registry" });
+      showHearthToast(APP_TOAST_LABELS["veil-registry"]);
     });
   }
   const btnHpcFlow = document.getElementById("btn-hpc-flow");
   if (btnHpcFlow) {
     btnHpcFlow.addEventListener("click", () => {
       invokeNativeAction("app.open", { app: "veil-flow" });
+      showHearthToast(APP_TOAST_LABELS["veil-flow"]);
     });
   }
   const btnHpcVeilOs = document.getElementById("btn-hpc-veil-os");
   if (btnHpcVeilOs) {
     btnHpcVeilOs.addEventListener("click", () => {
       invokeNativeAction("app.open", { app: "veil-os" });
+      showHearthToast(APP_TOAST_LABELS["veil-os"]);
     });
   }
   const btnHpcForge = document.getElementById("btn-hpc-forge");
   if (btnHpcForge) {
     btnHpcForge.addEventListener("click", () => {
       invokeNativeAction("app.open", { app: "veil-model-forge" });
+      showHearthToast(APP_TOAST_LABELS["veil-model-forge"]);
     });
   }
   const btnHpcWeb = document.getElementById("btn-hpc-web");
   if (btnHpcWeb) {
     btnHpcWeb.addEventListener("click", () => {
       invokeNativeAction("app.open", { app: "fairies-web" });
+      showHearthToast(APP_TOAST_LABELS["fairies-web"]);
     });
   }
   const btnHpcOps = document.getElementById("btn-hpc-ops");
   if (btnHpcOps) {
     btnHpcOps.addEventListener("click", () => {
       invokeNativeAction("app.open", { app: "veil-fleet" });
+      showHearthToast(APP_TOAST_LABELS["veil-fleet"]);
     });
   }
   const btnHpcSwarm = document.getElementById("btn-hpc-swarm");
   if (btnHpcSwarm) {
     btnHpcSwarm.addEventListener("click", () => {
       invokeNativeAction("app.open", { app: "swarm-board" });
+      showHearthToast(APP_TOAST_LABELS["swarm-board"]);
     });
   }
   setInterval(() => {
@@ -5155,7 +5302,7 @@
     const cleaned = raw
       .replace(/^(deep\s+research|research:|r:|search\s+the\s+web\s+for|search\s+for|search|web:|w:|s:|look\s+up|find\s+online)\s*/i, "")
       .trim() || raw;
-    await openBrainDrawer(isDeep ? "research" : "web");
+    await openBrainDrawer(isDeep ? "research" : "search");
     if (dom.brainSearchInput) {
       dom.brainSearchInput.value = cleaned;
     }
@@ -5175,7 +5322,7 @@
       } else if (state.composerMode === "guide") {
         dispatchDriveAction("guide");
       } else if (state.composerMode === "search") {
-        openBrainDrawer("web");
+        openBrainDrawer("search");
       }
       return;
     }
@@ -5193,6 +5340,8 @@
     } else if (/^(!\s*|drive:\s*|computer:\s*|click\s+|scroll\s+|go\s+to\s+https?:)/i.test(val)) {
       const nlGoal = val.replace(/^(!|drive:|computer:)\s*/i, "").trim() || val;
       dispatchDriveAction("drive", nlGoal);
+    } else if (String(state.activeTheme || "").toLowerCase() === "fairies") {
+      dispatchFairiesLocalAction("conductor_dispatch", { goal: val });
     } else {
       growFromPrompt(val);
     }
@@ -5329,7 +5478,8 @@
     ctxTargetInput = editable || null;
     ctxTargetCardId = cardEl ? String(cardEl.dataset.cardId || cardEl.getAttribute("data-id") || "") : "";
 
-    const curStage = String((state.shellProfile && state.shellProfile.stage) || "hearth").toLowerCase();
+    const curStage = String(state.activeTheme || (state.shellProfile && state.shellProfile.stage) || "hearth").toLowerCase();
+    const isHome = curStage === "hearth";
     const parts = [];
 
     if (editable || hasSel) {
@@ -5355,20 +5505,38 @@
       parts.push(`<div class="hearth-ctx-sep"></div>`);
     }
 
-    parts.push(`<div class="hearth-ctx-sec">Launch &amp; Create</div>`);
-    parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="terminal"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">&gt;_</span>New Terminal</span><span class="hearth-ctx-kbd">Super+↵</span></button>`);
-    parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="browser"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">◎</span>New Browser</span></button>`);
-    parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="files"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">▤</span>Open Files (Strata)</span></button>`);
-    parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="palette"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">✦</span>Ask Aither / Palette</span><span class="hearth-ctx-kbd">Super+␣</span></button>`);
-    parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="new-seed"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">✿</span>Grow New Space</span></button>`);
-    parts.push(`<div class="hearth-ctx-sep"></div>`);
+    if (isHome) {
+      parts.push(`<div class="hearth-ctx-sec">Home Apps</div>`);
+      parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="gobbonet"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">💬</span>GobboNet Family Chat</span></button>`);
+      parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="browser"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">🌐</span>Web Browser</span></button>`);
+      parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="photos"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">🖼</span>Photos &amp; Media</span></button>`);
+      parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="calendar"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">📅</span>Calendar</span></button>`);
+      parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="files"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">▤</span>Open Files</span></button>`);
+      parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="new-seed"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">✿</span>Create New Space</span></button>`);
+      parts.push(`<div class="hearth-ctx-sep"></div>`);
 
-    parts.push(`<div class="hearth-ctx-sec">Capture &amp; Screen Agent</div>`);
-    parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="screenshot"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">▣</span>Screenshot</span><span class="hearth-ctx-kbd">Print</span></button>`);
-    parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="record"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">●</span>Screen Record</span></button>`);
-    parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="drive"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">◈</span>AitherDrive (Screen Agent)</span></button>`);
-    parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="brain"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">✧</span>Aither Brain &amp; Search</span></button>`);
-    parts.push(`<div class="hearth-ctx-sep"></div>`);
+      parts.push(`<div class="hearth-ctx-sec">Capture &amp; Help</div>`);
+      parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="screenshot"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">▣</span>Screenshot</span><span class="hearth-ctx-kbd">Print</span></button>`);
+      parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="record"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">●</span>Screen Record</span></button>`);
+      parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="guide"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">◎</span>Guide Me Safely</span></button>`);
+      parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="calm"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">🌙</span>Toggle Calm Mode</span></button>`);
+      parts.push(`<div class="hearth-ctx-sep"></div>`);
+    } else {
+      parts.push(`<div class="hearth-ctx-sec">Launch &amp; Create</div>`);
+      parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="terminal"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">&gt;_</span>New Terminal</span><span class="hearth-ctx-kbd">Super+↵</span></button>`);
+      parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="browser"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">◎</span>New Browser</span></button>`);
+      parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="files"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">▤</span>Open Files (Strata)</span></button>`);
+      parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="palette"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">✦</span>Ask Aither / Palette</span><span class="hearth-ctx-kbd">Super+␣</span></button>`);
+      parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="new-seed"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">✿</span>Grow New Space</span></button>`);
+      parts.push(`<div class="hearth-ctx-sep"></div>`);
+
+      parts.push(`<div class="hearth-ctx-sec">Capture &amp; Screen Agent</div>`);
+      parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="screenshot"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">▣</span>Screenshot</span><span class="hearth-ctx-kbd">Print</span></button>`);
+      parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="record"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">●</span>Screen Record</span></button>`);
+      parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="drive"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">◈</span>AitherDrive (Screen Agent)</span></button>`);
+      parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="brain"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">✧</span>Aither Brain &amp; Search</span></button>`);
+      parts.push(`<div class="hearth-ctx-sep"></div>`);
+    }
 
     parts.push(`<div class="hearth-ctx-sec">Desktop Mode</div>`);
     parts.push(`<div class="hearth-ctx-modes">
@@ -5384,9 +5552,13 @@
     parts.push(`<div class="hearth-ctx-sep"></div>`);
 
     parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="theme"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">◐</span>Theme Studio &amp; Wallpaper</span></button>`);
-    parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="stage-toggle"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">◧</span>Toggle Stage Manager</span></button>`);
-    parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="control-center"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">⚙</span>Display &amp; Control Center</span></button>`);
-    parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="system-care"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">♥</span>System Care &amp; Ops</span></button>`);
+    if (!isHome) {
+      parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="stage-toggle"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">◧</span>Toggle Stage Manager</span></button>`);
+    }
+    parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="control-center"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">⚙</span>${isHome ? "Settings &amp; Display" : "Display &amp; Control Center"}</span></button>`);
+    if (!isHome) {
+      parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="system-care"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">♥</span>System Care &amp; Ops</span></button>`);
+    }
     parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="refresh"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">↻</span>Refresh Desktop</span></button>`);
 
     ctxMenuEl.innerHTML = parts.join("");
@@ -5442,7 +5614,7 @@
           ? inp.value.slice(inp.selectionStart, inp.selectionEnd)
           : String(window.getSelection ? window.getSelection() : "");
         if (text && navigator.clipboard && navigator.clipboard.writeText) {
-          try { await navigator.clipboard.writeText(text); showToast("Copied to clipboard"); } catch (_) {}
+          try { await navigator.clipboard.writeText(text); showHearthToast("Copied to clipboard"); } catch (_) {}
         }
       } else if (act === "cut" && inp) {
         const s = inp.selectionStart, en = inp.selectionEnd;
@@ -5465,19 +5637,38 @@
         inp.focus();
         if (typeof inp.select === "function") inp.select();
       } else if (act === "card-open" && cid) {
-        const card = (state.cards || []).find((c) => String(c.id) === cid);
-        if (card) openCardWorkspace(card);
+        expandCard(cid);
       } else if (act === "card-popout" && cid) {
         const card = (state.cards || []).find((c) => String(c.id) === cid);
         if (card) invokeNativeAction("a2ui.spawn", { prompt: card.prompt || card.title || "" });
       } else if (act === "card-remove" && cid) {
-        if (typeof removeCard === "function") removeCard(cid);
+        const cardEl = dom.cardsStage && dom.cardsStage.querySelector(`.hearth-card[data-card-id="${CSS.escape(cid)}"]`);
+        pruneCard(cid, cardEl);
+      } else if (act === "gobbonet") {
+        invokeNativeAction("app.open", { app: "gobbonet" });
+        showHearthToast(APP_TOAST_LABELS.gobbonet);
+      } else if (act === "photos") {
+        invokeNativeAction("app.open", { app: "photos" });
+        showHearthToast(APP_TOAST_LABELS.photos);
+      } else if (act === "calendar") {
+        invokeNativeAction("app.open", { app: "calendar" });
+        showHearthToast(APP_TOAST_LABELS.calendar);
+      } else if (act === "calm") {
+        invokeNativeAction("app.open", { app: "calm" });
+        showHearthToast(APP_TOAST_LABELS.calm);
+      } else if (act === "guide") {
+        setComposerMode("guide");
+        dispatchDriveAction("guide");
+        if (dom.promptInput) dom.promptInput.focus();
       } else if (act === "terminal") {
         invokeNativeAction("app.open", { app: "terminal" });
+        showHearthToast(APP_TOAST_LABELS.terminal);
       } else if (act === "browser") {
         invokeNativeAction("app.open", { app: "browser" });
+        showHearthToast(APP_TOAST_LABELS.browser);
       } else if (act === "files") {
         invokeNativeAction("app.open", { app: "files" });
+        showHearthToast(APP_TOAST_LABELS.files);
       } else if (act === "palette") {
         invokeNativeAction("app.open", { app: "palette" });
       } else if (act === "new-seed") {
@@ -5506,7 +5697,7 @@
       } else if (act === "refresh") {
         hydrateFromServer(true);
         refreshTelemetry();
-        showToast("Desktop refreshed");
+        showHearthToast("Desktop refreshed");
       }
     });
   }

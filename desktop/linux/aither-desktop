@@ -5704,9 +5704,12 @@ def create_daemon_server(
                     body["applied_gen"] = state["applied_gen"]
                 self._send(200, json.dumps(body).encode())
             elif path == "/mem-status":
-                body = get_memory_pressure_status()
-                body["last_relief"] = _MEM_GUARD_STATE.get("last_result")
-                self._send(200, json.dumps(body).encode())
+                try:
+                    body = get_memory_pressure_status()
+                    body["last_relief"] = _MEM_GUARD_STATE.get("last_result")
+                    self._send(200, json.dumps(body).encode())
+                except Exception as exc:
+                    self._send(500, json.dumps({"ok": False, "error": str(exc)[:200]}).encode("utf-8"))
             elif path == "/darkglass-themes.css":
                 css = DARKGLASS_CSS.read_text(encoding="utf-8") if DARKGLASS_CSS.is_file() else render_darkglass_css(resolve_theme_dict(state["config"]))
                 self._send(200, css.encode("utf-8"), "text/css; charset=utf-8")
@@ -5722,10 +5725,13 @@ def create_daemon_server(
                 if "tier" not in q_map:
                     with lock:
                         q_map["tier"] = str(state["config"].get("ui_shell") or "aitheros")
-                code, body = os_mod.handle_http_os_request("GET", path, query=q_map, engine=os_eng)
-                self._send(code, json.dumps(body, ensure_ascii=False).encode("utf-8"))
+                try:
+                    code, body = os_mod.handle_http_os_request("GET", path, query=q_map, engine=os_eng)
+                    self._send(code, json.dumps(body, ensure_ascii=False).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, json.dumps({"ok": False, "error": str(exc)[:200]}).encode("utf-8"))
             else:
-                self._send(404, b'{"error":"not found"}')
+                self._send(404, b'{"ok":false,"error":"not found"}')
 
         def _is_trusted_post_origin(self) -> bool:
             sec_fetch = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
@@ -5818,8 +5824,11 @@ def create_daemon_server(
             if path == "/mem-relief":
                 lvl = "hard" if (bool(data.get("hard")) or str(data.get("level") or "").strip().lower() == "hard") else "soft"
                 dry = bool(data.get("dry_run", False))
-                res = run_memory_relief(level=lvl, dry_run=dry, notify=not dry)
-                self._send(200, json.dumps(res).encode())
+                try:
+                    res = run_memory_relief(level=lvl, dry_run=dry, notify=not dry)
+                    self._send(200, json.dumps(res).encode())
+                except Exception as exc:
+                    self._send(500, json.dumps({"ok": False, "error": str(exc)[:200]}).encode("utf-8"))
                 return
 
             if path in ("/os/control", "/os/confirm", "/os/undo"):
@@ -5831,8 +5840,11 @@ def create_daemon_server(
                 if not req_payload.get("tier"):
                     with lock:
                         req_payload["tier"] = str(state["config"].get("ui_shell") or "aitheros")
-                code, body = os_mod.handle_http_os_request("POST", path, body=req_payload, engine=os_eng)
-                self._send(code, json.dumps(body, ensure_ascii=False).encode("utf-8"))
+                try:
+                    code, body = os_mod.handle_http_os_request("POST", path, body=req_payload, engine=os_eng)
+                    self._send(code, json.dumps(body, ensure_ascii=False).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, json.dumps({"ok": False, "error": str(exc)[:200]}).encode("utf-8"))
                 return
 
             resp_code = 200
@@ -5895,6 +5907,11 @@ def create_daemon_server(
                             if state["config"].get("ui_shell") != new_shell:
                                 ui_shell_changed = True
                             state["config"]["ui_shell"] = new_shell
+                            if not isinstance(data.get("ui_mode"), str):
+                                state["config"]["ui_mode"] = (
+                                    "hearth" if new_shell == "hearth"
+                                    else ("activity" if new_shell == "uprizeos" else ("fairies" if new_shell == "fairies" else "power"))
+                                )
                     if isinstance(data.get("ui_mode"), str) and data["ui_mode"].strip().lower() in ("power", "activity", "hearth", "fairies"):
                         state["config"]["ui_mode"] = data["ui_mode"].strip().lower()
                     if "allow_web_overlay" in data:
@@ -6053,12 +6070,9 @@ def create_daemon_server(
                             state["config"]["modules"]["mmo_hotbar"] = not bool(state["config"].get("mmo_hotbar_user_disabled", False))
                             state["config"]["modules"]["bottom_dock"] = bool(state["config"].get("bottom_dock_user_enabled", False))
                             state["config"]["modules"]["canvas"] = True
-                        if preset_n in PRESETS:
+                        if preset_n in PRESETS and not _is_custom_tenant_locked_cfg(state["config"]):
                             state["config"]["theme"] = {"preset": preset_n, **copy.deepcopy(PRESETS[preset_n])}
-                            t_low = str(state["config"].get("tenant") or "").lower()
-                            b_low = str(state["config"].get("brand") or "").lower()
-                            if "garg" not in t_low and "garg" not in b_low:
-                                state["config"]["accent"] = str(PRESETS[preset_n]["accent"])
+                            state["config"]["accent"] = str(PRESETS[preset_n]["accent"])
                         save_config(state["config"], eff_cfg_path)
                         watch_mtimes[eff_cfg_path] = eff_cfg_path.stat().st_mtime
                         gen = _schedule_apply_locked(
@@ -6099,7 +6113,7 @@ def create_daemon_server(
                     }).encode()
                 else:
                     resp_code = 404
-                    resp_body = b'{"error":"not found"}'
+                    resp_body = b'{"ok":false,"error":"not found"}'
 
             self._send(resp_code, resp_body)
 
@@ -8159,9 +8173,9 @@ def main(argv: List[str]) -> int:
     p_mr.add_argument("--dry-run", action="store_true", help="Report what would be shed without stopping any unit")
     p_mg = sub.add_parser("mem-guard-apply")
     p_mg.add_argument("--no-reload", action="store_true", help="Write drop-in files without calling systemctl --user daemon-reload")
-    p_prof = sub.add_parser("profile", help="Inspect or toggle lean/opt-in boot profiles (desktop, media-hub, fleet-standby)")
+    p_prof = sub.add_parser("profile", help="Inspect or toggle lean/opt-in boot profiles (desktop, media-hub, fleet-standby, enterprise-demo)")
     p_prof.add_argument("action", choices=["status", "enable", "disable"])
-    p_prof.add_argument("name", nargs="?", default="", help="Profile name: desktop | media-hub | fleet-standby")
+    p_prof.add_argument("name", nargs="?", default="", help="Profile name: desktop | media-hub | fleet-standby | enterprise-demo")
     p_prof.add_argument("--dry-run", action="store_true", help="Report planned unit actions without changing config or systemd")
     p_bk = sub.add_parser("backend", help="Inspect, probe, or switch local/cloud LLM backends & routing mode")
     p_bk.add_argument("action", nargs="?", default="status", choices=["status", "list", "switch", "mode", "probe"])

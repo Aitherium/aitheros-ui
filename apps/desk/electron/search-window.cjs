@@ -34,14 +34,18 @@ const APPS_FOLDER_ENV = "AWDESK_APPS_FOLDER_TARGET";
 const APPS_FOLDER_SCRIPT = `Start-Process -FilePath $env:${APPS_FOLDER_ENV} -ErrorAction Stop`;
 
 /** Open one AppsFolder entry. Resolves "" when it launched, a reason otherwise; never rejects. */
-function openAppsFolderEntry(target, { execFile = require("node:child_process").execFile, env = process.env } = {}) {
+function openAppsFolderEntry(target, { execFile = null, env = process.env, platform = process.platform } = {}) {
   const t = String(target || "");
   if (!t.startsWith(APPS_FOLDER_PREFIX) || t.includes('"') || [...t].some((c) => c.charCodeAt(0) < 0x20)) {
     return Promise.resolve("not an app id");
   }
+  if (!execFile && platform !== "win32") {
+    return Promise.resolve("Windows AppsFolder launch is Windows-only");
+  }
+  const runExec = execFile || require("node:child_process").execFile;
   return new Promise((resolve) => {
     try {
-      execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+      runExec("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
         "-EncodedCommand", encodedCommand(APPS_FOLDER_SCRIPT)],
       { windowsHide: true, timeout: 15_000, env: { ...env, [APPS_FOLDER_ENV]: t } },
       (error, _stdout, stderr) => resolve(error

@@ -467,6 +467,43 @@ def resolve_uprize_target(
     return ("native", "")
 
 
+def _sanitize_open_url(raw: Any) -> Optional[str]:
+    """Validate an http(s) URL passed through the desktop bridge before forwarding to the browser."""
+    s = str(raw or "").strip()
+    if not s or len(s) > 2048 or s.startswith("-"):
+        return None
+    if re.search(r"[\x00-\x20\x7f]", s):
+        return None
+    try:
+        p = urllib.parse.urlparse(s)
+    except ValueError:
+        return None
+    if p.scheme.lower() not in ("http", "https") or not p.hostname:
+        return None
+    return s
+
+
+def _resolve_terminal_cmd(lbin: Path) -> List[str]:
+    """Resolve an available Linux terminal command, preferring awnix-terminal then foot."""
+    term_bin = lbin / "awnix-terminal"
+    if term_bin.is_file():
+        return [str(term_bin)]
+    for cand in ("foot", "kitty", "ghostty", "alacritty", "wezterm", "xterm"):
+        found = shutil.which(cand)
+        if found:
+            return [found]
+    return ["foot"]
+
+
+def _resolve_browser_cmd(lbin: Path) -> List[str]:
+    """Resolve sovereign browser launcher, preferring awnix-open-browser when present."""
+    for name in ("awnix-open-browser", "awnix-browser"):
+        cand = lbin / name
+        if cand.is_file():
+            return [str(cand)]
+    return [str(lbin / "awnix-open-browser")]
+
+
 def resolve_bridge_action(
     action: str,
     payload: Optional[Dict[str, Any]] = None,
@@ -480,6 +517,11 @@ def resolve_bridge_action(
 
     if act == "app.open":
         app = str(p.get("app") or "").strip().lower()
+        safe_url = _sanitize_open_url(p.get("url"))
+        if app == "browser" and safe_url:
+            return [str(lbin / "awnix-open-browser"), safe_url]
+        if app in ("aitherbrowser", "aither-browser") and safe_url:
+            return [str(lbin / "awnix-open-browser"), "--aitherbrowser", safe_url]
         app_map: Dict[str, List[str]] = {
             "files": [str(lbin / "awnix-strata-files")],
             "strata": [str(lbin / "awnix-strata-files")],
@@ -491,7 +533,7 @@ def resolve_bridge_action(
             "rolodex": [str(lbin / "awnix-palette"), "--rolodex"],
             "mission-control": [str(lbin / "awnix-mission-control")],
             "cmdctr": [str(lbin / "awnix-mission-control")],
-            "decisions": [str(lbin / "awnix-inbox")],
+            "inbox": [str(lbin / "awnix-decisions")],
             "zeroauthy": [str(lbin / "awnix-a2ui-host"), "launch", "--app", "zeroauthy"],
             "salescompel": [str(lbin / "awnix-a2ui-host"), "launch", "--app", "salescompel"],
             "awcode": ["foot", "--app-id=awcode", "--title=AwCode", "-e", "bash", "-lc", "command -v awcode >/dev/null && exec awcode || exec awsh"],
@@ -2742,14 +2784,14 @@ def _platform_route_m4_m5(
             32,
         ) or "uprizeos"
         needs_vis = (
-            bool(body.get("needs_vision"))
+            bool(body.get("needs_vision") or body.get("require_vision"))
             if m == "POST"
-            else str((query.get("needs_vision") or ["0"])[0]).lower() in ("1", "true", "yes")
+            else str((query.get("needs_vision") or query.get("require_vision") or ["0"])[0]).lower() in ("1", "true", "yes")
         )
         needs_aud = (
-            bool(body.get("needs_audio"))
+            bool(body.get("needs_audio") or body.get("require_audio"))
             if m == "POST"
-            else str((query.get("needs_audio") or ["0"])[0]).lower() in ("1", "true", "yes")
+            else str((query.get("needs_audio") or query.get("require_audio") or ["0"])[0]).lower() in ("1", "true", "yes")
         )
         try:
             tok_est = int((body.get("token_estimate") if m == "POST" else None) or (query.get("token_estimate") or ["512"])[0])
@@ -2822,6 +2864,11 @@ def _platform_route_m4_m5(
             url_err = _validate_backend_base_url(base_url)
             if url_err:
                 return 400, {"ok": False, "error": url_err}
+        model_str = _clean_str(body.get("model"), 160)
+        label_str = _clean_str(body.get("label"), 80)
+        _blk_re = re.compile(r"(?:^|[/:\s._-])(?:anthropic|claude)(?:$|[/:\s._-]|-[0-9]|sonnet|opus|haiku)|api\.anthropic\.com", re.IGNORECASE)
+        if any(_blk_re.search(val) for val in (bid, base_url, model_str, label_str) if val):
+            return 403, {"ok": False, "blocked": True, "error": "provider_blocked", "message": "Anthropic/Claude is permanently blocked across AitherMesh policy."}
         raw_api_key = body.get("api_key")
         api_key_str = str(raw_api_key).strip() if isinstance(raw_api_key, str) and raw_api_key.strip() else None
         inv = platform_invoke(
@@ -2830,9 +2877,9 @@ def _platform_route_m4_m5(
             named={
                 "backend_id": bid,
                 "base_url": base_url or None,
-                "model": _clean_str(body.get("model"), 160) or None,
+                "model": model_str or None,
                 "api_key": api_key_str,
-                "label": _clean_str(body.get("label"), 80) or None,
+                "label": label_str or None,
                 "kind": _clean_str(body.get("kind"), 32) or None,
                 "enabled": body.get("enabled") if isinstance(body.get("enabled"), bool) else None,
             },
@@ -3527,6 +3574,113 @@ def render_zeroauthy_callback_html(res: Dict[str, Any]) -> str:
     return _inject_win_controls(doc, drag_selector=".za-hdr")
 
 
+def build_uprize_bootstrap_script(
+    *,
+    os_kind: str = "linux",
+    workspace: str = "ws_occupysaas",
+    track: str = "core",
+    github: str = "",
+) -> Tuple[str, str]:
+    """Generate cross-OS (Linux/macOS/Windows) bootstrap script matching Next.js /api/uprize/bootstrap."""
+    os_low = str(os_kind or "linux").strip().lower()
+    is_win = os_low in ("windows", "win", "ps1")
+    clean_ws = re.sub(r"[^a-zA-Z0-9_-]", "", str(workspace or "ws_occupysaas")) or "ws_occupysaas"
+    clean_track = str(track or "core").strip().lower()
+    track_repos: Dict[str, List[str]] = {
+        "core": [
+            "https://github.com/Aitherium/uprizeos.git",
+            "https://github.com/occupysaas/website.git",
+            "https://github.com/occupysaas/zeroauthy.git",
+        ],
+        "zeroauthy": [
+            "https://github.com/Aitherium/uprizeos.git",
+            "https://github.com/occupysaas/zeroauthy.git",
+        ],
+        "salescompel": [
+            "https://github.com/Aitherium/uprizeos.git",
+            "https://github.com/occupysaas/salescompel.git",
+        ],
+        "agents": [
+            "https://github.com/Aitherium/uprizeos.git",
+            "https://github.com/occupysaas/zeroauthy.git",
+            "https://github.com/occupysaas/salescompel.git",
+        ],
+    }
+    if clean_track not in track_repos:
+        clean_track = "core"
+    repos = track_repos[clean_track]
+    raw_gh = str(github or "").strip().lstrip("@")
+    clean_gh = raw_gh if re.fullmatch(r"[a-zA-Z0-9_-]{1,39}", raw_gh) else ""
+
+    if is_win:
+        clone_lines = "\n".join(
+            f'if (-not (Test-Path "$WorkDir\\{u.rsplit("/", 1)[-1].removesuffix(".git")}")) {{ git clone --depth 1 "{u}" "$WorkDir\\{u.rsplit("/", 1)[-1].removesuffix(".git")}" }}'
+            for u in repos
+        )
+        script = (
+            "# UprizeOS Self-Service Local Bootstrap & OccupySaaS Dev Connector (Windows PowerShell)\n"
+            "# Source: https://github.com/Aitherium/uprizeos (Apache-2.0)\n"
+            '$ErrorActionPreference = "Stop"\n\n'
+            '$UprizeHome = Join-Path $HOME ".uprizeos"\n'
+            '$WorkDir = Join-Path $HOME "occupysaas-dev"\n'
+            f'$Workspace = "{clean_ws}"\n'
+            f'$Track = "{clean_track}"\n'
+            f'$GhHandle = "{clean_gh}"\n\n'
+            'New-Item -ItemType Directory -Force -Path $UprizeHome, $WorkDir | Out-Null\n'
+            'if (-not (Get-Command git -ErrorAction SilentlyContinue)) {\n'
+            '  Write-Error "git is required. Install Git for Windows (winget install Git.Git) and re-run."\n'
+            "}\n"
+            f"{clone_lines}\n"
+            "@{\n"
+            '  workspace = $Workspace\n'
+            '  repo      = "https://github.com/Aitherium/uprizeos"\n'
+            '  host      = "https://occupysaas.aitherium.com"\n'
+            '  track     = $Track\n'
+            '  github    = $GhHandle\n'
+            '} | ConvertTo-Json | Set-Content -Path (Join-Path $UprizeHome "dev-profile.json")\n'
+            'Set-Location "$WorkDir\\uprizeos"\n'
+            "npm install\n"
+            "npm run dev\n"
+        )
+        return script, "uprizeos-setup.ps1"
+
+    os_label = "macOS" if os_low == "macos" else "Linux"
+    clone_lines = "\n".join(
+        f'if [ ! -d "$WORK_DIR/{u.rsplit("/", 1)[-1].removesuffix(".git")}" ]; then git clone --depth 1 "{u}" "$WORK_DIR/{u.rsplit("/", 1)[-1].removesuffix(".git")}"; fi'
+        for u in repos
+    )
+    script = (
+        "#!/usr/bin/env sh\n"
+        f"# UprizeOS Self-Service Local Bootstrap & OccupySaaS Dev Connector ({os_label})\n"
+        "# Source: https://github.com/Aitherium/uprizeos (Apache-2.0)\n"
+        "set -eu\n\n"
+        'UPRIZE_HOME="${UPRIZE_HOME:-$HOME/.uprizeos}"\n'
+        'WORK_DIR="${WORK_DIR:-$HOME/occupysaas-dev}"\n'
+        f'WORKSPACE="{clean_ws}"\n'
+        f'TRACK="{clean_track}"\n'
+        f'GH_HANDLE="{clean_gh}"\n\n'
+        'mkdir -p "$UPRIZE_HOME" "$WORK_DIR"\n'
+        "for cmd in git curl; do\n"
+        '  if ! command -v "$cmd" >/dev/null 2>&1; then\n'
+        '    echo "Missing required tool: $cmd — install it and re-run." >&2\n'
+        "    exit 1\n"
+        "  fi\n"
+        "done\n"
+        f"{clone_lines}\n"
+        'cat > "$UPRIZE_HOME/dev-profile.json" <<EOF\n'
+        "{\n"
+        '  "workspace": "${WORKSPACE}",\n'
+        '  "repo": "https://github.com/Aitherium/uprizeos",\n'
+        '  "host": "https://occupysaas.aitherium.com",\n'
+        '  "track": "${TRACK}",\n'
+        '  "github": "${GH_HANDLE}"\n'
+        "}\n"
+        "EOF\n"
+        'cd "$WORK_DIR/uprizeos" && npm install && npm run dev\n'
+    )
+    return script, "uprizeos-setup.sh"
+
+
 def _resolve_lbin(name: str) -> Path:
     return Path.home() / ".local" / "bin" / name
 
@@ -3658,12 +3812,21 @@ class UprizeLocalWebServer:
                 self._send_json(payload, code=code, cors_origin=cors)
                 return True
 
-            def _send_text(self, text: str, content_type: str = "text/plain; charset=utf-8", code: int = 200) -> None:
+            def _send_text(
+                self,
+                text: str,
+                content_type: str = "text/plain; charset=utf-8",
+                code: int = 200,
+                extra_headers: Optional[Dict[str, str]] = None,
+            ) -> None:
                 raw = text.encode("utf-8")
                 try:
                     self.send_response(code)
                     self.send_header("Content-Type", content_type)
                     self.send_header("Cache-Control", "no-store")
+                    if extra_headers:
+                        for hk, hv in extra_headers.items():
+                            self.send_header(hk, hv)
                     self.send_header("Content-Length", str(len(raw)))
                     self.end_headers()
                     self.wfile.write(raw)
@@ -3672,10 +3835,11 @@ class UprizeLocalWebServer:
 
             def do_OPTIONS(self) -> None:
                 parsed_o = urllib.parse.urlparse(self.path)
+                path_o = self._strip_basepath(parsed_o.path or "/")
                 try:
-                    if is_platform_api_path(parsed_o.path or "/"):
+                    if is_platform_api_path(path_o):
                         origin = (self.headers.get("Origin") or "").strip()
-                        if check_platform_request(parsed_o.path, self.headers.get) is not None or (origin and not is_loopback_origin(origin)):
+                        if check_platform_request(path_o, self.headers.get) is not None or (origin and not is_loopback_origin(origin)):
                             self.send_response(403)
                             self.send_header("Content-Length", "0")
                             self.end_headers()
@@ -3795,8 +3959,20 @@ class UprizeLocalWebServer:
                     self._send_json(collect_uprize_telemetry(force=force_tel))
                     return
                 if path_clean == "/api/uprize/bootstrap":
+                    qs = urllib.parse.parse_qs(parsed.query or "", keep_blank_values=False)
+                    os_q = (qs.get("os") or ["linux"])[0]
+                    ws_q = (qs.get("workspace") or ["ws_occupysaas"])[0]
+                    tr_q = (qs.get("track") or ["core"])[0]
+                    gh_q = (qs.get("github") or [""])[0]
+                    dl_q = str((qs.get("download") or [""])[0]).lower() in ("1", "true", "yes")
+                    script_txt, fname = build_uprize_bootstrap_script(
+                        os_kind=os_q, workspace=ws_q, track=tr_q, github=gh_q
+                    )
+                    disp = "attachment" if dl_q else "inline"
                     self._send_text(
-                        "#!/usr/bin/env sh\nset -eu\ngit clone --depth 1 https://github.com/Aitherium/uprizeos.git \"$HOME/occupysaas-dev/uprizeos\" || true\ncd \"$HOME/occupysaas-dev/uprizeos\" && npm install && npm run dev\n"
+                        script_txt,
+                        "text/plain; charset=utf-8",
+                        extra_headers={"Content-Disposition": f'{disp}; filename="{fname}"'},
                     )
                     return
 
@@ -5733,13 +5909,13 @@ if _GTK_AVAILABLE:
 
         def _build_context_menu(self, win: Gtk.ApplicationWindow) -> Gtk.PopoverMenu:
             lbin = Path.home() / ".local" / "bin"
-            term_bin = lbin / "awnix-terminal"
-            term_cmd = [str(term_bin)] if term_bin.exists() else ["kitty"]
+            term_cmd = _resolve_terminal_cmd(lbin)
+            browser_cmd = _resolve_browser_cmd(lbin)
             menu = Gio.Menu()
             sections: List[List[Tuple[str, str, Optional[List[str]]]]] = [
                 [
                     ("ctx-term", "New Terminal", term_cmd),
-                    ("ctx-browser", "New Browser", [str(lbin / "awnix-browser")]),
+                    ("ctx-browser", "New Browser", browser_cmd),
                     ("ctx-files", "Open Files (Strata)", [str(lbin / "awnix-strata-files")]),
                     ("ctx-palette", "Ask Aither / Command Palette", [str(lbin / "awnix-palette")]),
                 ],
@@ -5751,6 +5927,7 @@ if _GTK_AVAILABLE:
                 [
                     ("ctx-hearth", "Switch Mode: Hearth", [str(lbin / "aither-desktop"), "set-ui", "hearth", "--open"]),
                     ("ctx-aitheros", "Switch Mode: AitherOS", [str(lbin / "aither-desktop"), "set-ui", "aitheros", "--open"]),
+                    ("ctx-fairies", "Switch Mode: FAIRIES", [str(lbin / "aither-desktop"), "set-ui", "fairies", "--open"]),
                     ("ctx-zen", "Switch Mode: Zen", [str(lbin / "aither-desktop"), "set-layout", "zen"]),
                 ],
                 [
@@ -6191,8 +6368,8 @@ if _WEBKIT_AVAILABLE:
                 """Replace bare WebKit browser menu with full AitherOS / UprizeOS desktop context menu."""
                 try:
                     lbin = Path.home() / ".local" / "bin"
-                    term_bin = lbin / "awnix-terminal"
-                    term_cmd = [str(term_bin)] if term_bin.exists() else ["kitty"]
+                    term_cmd = _resolve_terminal_cmd(lbin)
+                    browser_cmd = _resolve_browser_cmd(lbin)
                     is_editable = bool(hit and hit.context_is_editable())
                     has_sel = bool(hit and hit.context_is_selection())
 
@@ -6223,7 +6400,7 @@ if _WEBKIT_AVAILABLE:
                         menu.append(WebKit.ContextMenuItem.new_from_gaction(act, label, None))
 
                     _add_cmd("ctx-term", "New Terminal", term_cmd)
-                    _add_cmd("ctx-browser", "New Browser", [str(lbin / "awnix-browser")])
+                    _add_cmd("ctx-browser", "New Browser", browser_cmd)
                     _add_cmd("ctx-files", "Open Files (Strata)", [str(lbin / "awnix-strata-files")])
                     _add_cmd("ctx-palette", "Ask Aither / Command Palette", [str(lbin / "awnix-palette")])
                     menu.append(WebKit.ContextMenuItem.new_separator())

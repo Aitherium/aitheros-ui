@@ -583,6 +583,10 @@ function runDeskCmd(cmd, label) {
 function openExternalTarget(url) {
   if (window.aitherShell && typeof window.aitherShell.openExternal === "function") {
     window.aitherShell.openExternal(url);
+  } else if (window.aitherShell && typeof window.aitherShell.openUrl === "function") {
+    window.aitherShell.openUrl(url);
+  } else if (window.aitherShell && typeof window.aitherShell.run === "function") {
+    window.aitherShell.run("open.url", url);
   } else {
     window.open(url, "_blank", "noopener,noreferrer");
   }
@@ -707,13 +711,16 @@ function renderInspector(clearOutput = false) {
     const h63List = Array.isArray(LIVE.awsh63.data?.harnesses_installed) ? LIVE.awsh63.data.harnesses_installed.length : 0;
     stClass = !upAny ? "down" : (LIVE.awsh62.ok && LIVE.awsh63.ok ? "up" : "warn");
     stText = upAny ? `${total} SESSIONS` : "UNREACHABLE";
+    const remoteUrl = String(
+      LIVE.awsh62.data?.tunnel_url || LIVE.awsh63.data?.tunnel_url || "https://app.aitherium.com/remote"
+    ).trim();
     metrics = [
       `win :8362 -> ${LIVE.awsh62.ok ? `UP (${s62} sessions · ${h62List} harnesses)` : "UNREACHABLE"}`,
       `wsl :8363 -> ${LIVE.awsh63.ok ? `UP (${s63} sessions · ${h63List} harnesses)` : "UNREACHABLE"}`,
-      `total live sessions: ${total} · remote: https://tunnel.aitherium.com/r/bold-ridge-b150`,
+      `total live sessions: ${total} · remote: ${remoteUrl}`,
     ].join("\n");
     if (actionsEl) {
-      addActionButton(actionsEl, "↗ Open Remote Control", "violet", () => openExternalTarget("https://tunnel.aitherium.com/r/bold-ridge-b150"));
+      addActionButton(actionsEl, "↗ Open Remote Control", "violet", () => openExternalTarget(remoteUrl));
       if (hasDeskShell) {
         addActionButton(actionsEl, "⚡ Harness Cockpit", "", () => runDeskCmd("shell.harness", "Harness Cockpit"));
         addActionButton(actionsEl, "☽ Quiet Status", "", () => runDeskCmd("aw.quiet.status", "Quiet Status"));

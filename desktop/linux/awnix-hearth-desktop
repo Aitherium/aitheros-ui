@@ -1828,32 +1828,51 @@ def resolve_hearth_action(action: str, payload: Optional[Dict[str, Any]] = None,
     if act == "app.open":
         app = str(p.get("app") or "").strip().lower()
         term_bin = lbin / "awnix-terminal"
-        term_cmd = [str(term_bin)] if term_bin.exists() else ["kitty"]
+        awdesk_bin = lbin / "awdesk"
+        if term_bin.exists():
+            term_cmd = [str(term_bin)]
+        elif awdesk_bin.exists() or shutil.which("awdesk"):
+            term_cmd = [str(awdesk_bin), "terminal"]
+        else:
+            fallback_term = next(
+                (t for t in ("foot", "kitty", "alacritty", "ghostty", "wezterm", "x-terminal-emulator") if shutil.which(t)),
+                None,
+            )
+            term_cmd = [fallback_term] if fallback_term else [str(awdesk_bin), "terminal"]
         mapping = {
             "terminal": term_cmd,
+            "terminal-awsh": [str(awdesk_bin), "terminal", "--awsh"],
             "browser": [str(lbin / "awnix-browser")],
             "files": [str(lbin / "awnix-strata-files")],
             "aitherone": [str(lbin / "awnix-aitherone")],
             "artcraft": [str(lbin / "awnix-artcraft")],
             "iris": [str(lbin / "awnix-iris")],
             "eusyra-studio": [str(lbin / "awnix-eusyra-studio")],
+            "photos": [str(lbin / "awnix-media-viewer")],
+            "media": [str(lbin / "awnix-media-viewer")],
+            "calendar": [str(lbin / "awnix-open-app"), "http://127.0.0.1:9446/calendar", "calendar"],
+            "calm": [str(lbin / "awnix-calm"), "toggle"],
             "mail": [str(lbin / "awnix-open-app"), "https://127.0.0.1:8205/", "aither-mail"],
             "proton-mail": [str(lbin / "awnix-proton-mail")],
             "gobbonet": [str(lbin / "awnix-gobbonet")],
             "awcopilot": [str(lbin / "awdesk")],
             "copilot": [str(lbin / "awdesk")],
+            "persona": [str(lbin / "awdesk"), "persona"],
+            "fairies-companions": [str(lbin / "awdesk"), "persona"],
             "chat": [str(lbin / "awnix-gobbonet")] if load_active_shell_profile().get("stage") == "hearth" else [str(lbin / "awdesk")],
             "decisions": [str(lbin / "awnix-decisions")],
             "theme-studio": [str(lbin / "awnix-theme-studio")],
             "wallpaper": [str(lbin / "awnix-theme-studio")],
             "palette": [str(lbin / "awnix-palette")],
             "screenshot": [str(lbin / "awnix-capture")],
-            "record": [str(lbin / "awnix-record")],
-            "system-care": [str(lbin / "awnix-settings"), "--tab", "care"],
+            "record": [str(lbin / "awnix-record"), "hud"],
+            "system-care": [str(lbin / "awnix-settings"), "--tab", "aither"],
             "stage-toggle": [str(lbin / "awnix-stage"), "toggle"],
             "fairies-hpc": [str(lbin / "awnix-open-app"), "http://127.0.0.1:47942/hpc", "fairies-hpc"],
             "fairies-veil": [str(lbin / "awnix-open-app"), _resolve_production_veil_url("/fairies"), "fairies-veil"],
             "fairies-fabric": [str(lbin / "awnix-open-app"), _resolve_production_veil_url("/fairies?tab=fabric"), "fairies-fabric"],
+            "vault": [str(lbin / "awnix-open-app"), _resolve_production_veil_url("/fairies?tab=vault"), "fairies-vault"],
+            "secrets": [str(lbin / "awnix-open-app"), _resolve_production_veil_url("/fairies?tab=vault"), "fairies-vault"],
             "veil-neuralnet": [str(lbin / "awnix-open-app"), _resolve_production_veil_url("/neuralnet"), "aitherveil-neuralnet"],
             "veil-registry": [str(lbin / "awnix-open-app"), _resolve_production_veil_url("/registry"), "aitherveil-registry"],
             "veil-flow": [str(lbin / "awnix-open-app"), _resolve_production_veil_url("/os?app=flow"), "aitherveil-flow"],
@@ -1866,7 +1885,12 @@ def resolve_hearth_action(action: str, payload: Optional[Dict[str, Any]] = None,
             "mission-control": [str(lbin / "awnix-open-app"), "http://127.0.0.1:9446/", "mission-control"],
             "expeditions": [str(lbin / "awnix-open-app"), "http://127.0.0.1:9446/expeditions", "expeditions"],
             "workos-fleet": [str(lbin / "aither-desktop"), "set-ui", "uprizeos", "--open"],
-            "lock": ["hyprlock"],
+            "workos-enroll": [str(lbin / "aither-desktop"), "set-ui", "uprizeos", "--open"],
+            "lock": (
+                [lock_bin]
+                if (lock_bin := next((b for b in ("hyprlock", "swaylock") if shutil.which(b)), None))
+                else ["loginctl", "lock-session"]
+            ),
         }
         return mapping.get(app)
     return None
@@ -3113,6 +3137,81 @@ def _hearth_backends_probe(body: Dict[str, Any], *, home: Optional[Path] = None)
     return 200, {"ok": True, "backend_id": bid, "reachable": False, "latency_ms": 0, "discovered_models": [], "fallback": True}
 
 
+def _hearth_fairies_action(body: Dict[str, Any], *, home: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+    """Execute allowlisted local FAIRIES Dual-Plane cluster & control-plane probes safely."""
+    act = str(body.get("action") or "").strip().lower()
+    if not act:
+        return 400, {"ok": False, "error": "action is required"}
+    if act == "cluster_scan":
+        _FAIRIES_HW_CACHE["ts"] = 0.0
+        _FAIRIES_GENESIS_CACHE["ts"] = 0.0
+        cluster = build_fairies_cluster_payload(home=home)
+        ln = cluster.get("local_node") or {}
+        hw = ln.get("hardware") or {}
+        gpus = hw.get("gpus") or []
+        gpu_txt = f"{gpus[0]['name']} ({gpus[0].get('vram_total_mib', 0) // 1024} GiB)" if gpus else f"{hw.get('cpu_cores', '?')} CPU"
+        peers_n = int(ln.get("online_peers") or 0)
+        return 200, {
+            "ok": True,
+            "action": act,
+            "summary": f"Cluster scan complete · {gpu_txt} · {peers_n} mesh peer(s)",
+            "result": {"status": "scanned", "online_peers": peers_n, "gpu_count": len(gpus)},
+            "cluster": cluster,
+        }
+    if act == "mesh_discover":
+        snap = collect_hearth_snapshot(force=True)
+        mesh = snap.get("mesh") or {}
+        online_n = int(mesh.get("online_peers") or snap.get("online_peers") or 0)
+        total_n = int(mesh.get("total_peers") or online_n)
+        return 200, {
+            "ok": True,
+            "action": act,
+            "summary": f"AitherMesh probe: {online_n}/{max(online_n, total_n)} peer(s) online",
+            "result": {"status": "discovered", "online_peers": online_n, "total_peers": total_n},
+        }
+    if act == "workos_status":
+        cp = _probe_fairies_control_plane(home=home)
+        return 200, {
+            "ok": True,
+            "action": act,
+            "summary": str(cp.get("workos_summary") or "FAIRIES Server OS Control Plane ready"),
+            "result": cp,
+        }
+    if act == "benchmark_probe":
+        hw = _probe_local_hpc_hardware()
+        gpus = hw.get("gpus") or []
+        awzeal_up = False if os.environ.get("AITHER_TEST_OFFLINE") == "1" else (_probe_port(10000, 0.12) or _probe_port(8124, 0.12))
+        router_up = False if os.environ.get("AITHER_TEST_OFFLINE") == "1" else _probe_port(8150, 0.12)
+        g_label = gpus[0]["name"] if gpus else f"{hw.get('cpu_cores', '?')}-core CPU"
+        engine = "awzeal-d :10000 LIVE" if awzeal_up else ("Router :8150 LIVE" if router_up else "awzeal-core standby")
+        return 200, {
+            "ok": True,
+            "action": act,
+            "summary": f"Silicon probe: {g_label} · {engine} · {hw.get('ram_avail_gib', 0)}/{hw.get('ram_total_gib', 0)} GiB RAM free",
+            "result": {"status": "probed", "awzeal_up": awzeal_up, "router_up": router_up, "hardware": hw},
+        }
+    if act == "conductor_dispatch":
+        goal = " ".join(str(body.get("goal") or body.get("prompt") or "").split()).strip()[:280]
+        if not goal:
+            return 400, {"ok": False, "error": "goal is required"}
+        low = goal.lower()
+        if any(k in low for k in ("workos", "identity", "enroll", "sso", "rbac", "vault")):
+            return _hearth_fairies_action({"action": "workos_status"}, home=home)
+        if any(k in low for k in ("mesh", "peer", "node", "discover")):
+            return _hearth_fairies_action({"action": "mesh_discover"}, home=home)
+        if any(k in low for k in ("bench", "3fs", "kv", "gpu", "vram", "284b", "552b", "tok")):
+            return _hearth_fairies_action({"action": "benchmark_probe"}, home=home)
+        cluster = build_fairies_cluster_payload(home=home)
+        return 200, {
+            "ok": True,
+            "action": act,
+            "summary": f"Cluster command queued: {goal[:96]}",
+            "result": {"status": "queued_local", "goal": goal},
+            "cluster": cluster,
+        }
+    return 400, {"ok": False, "error": f"Unknown FAIRIES action: {act}"}
+
+
 def _hearth_backends_delete(body: Dict[str, Any], *, home: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
     bid = str(body.get("backend_id") or body.get("id") or "").strip()
     if not bid:
@@ -3846,6 +3945,11 @@ class HearthLocalWebServer:
                     self._send_json(res_bd, code=code_bd)
                     return
 
+                if path_clean == "/api/fairies/action":
+                    code_fa, res_fa = _hearth_fairies_action(body, home=outer.home)
+                    self._send_json(res_fa, code=code_fa)
+                    return
+
                 if path_clean == "/api/win" or path_clean.startswith("/api/win/"):
                     code_w, res_w = _win_handle(path_clean)
                     self._send_json(res_w, code=code_w)
@@ -4288,8 +4392,52 @@ if _WEBKIT_AVAILABLE:
             def _on_terminated(_wv: Any, _reason: Any) -> None:
                 GLib.timeout_add_seconds(2, lambda: (self.webview.load_uri(self._local_url) if self.webview else None, False)[1])
 
+            def _open_external_uri(uri: str) -> None:
+                u = str(uri or "").strip()
+                if not u.startswith(("http://", "https://")):
+                    return
+                lbin = Path.home() / ".local" / "bin"
+                open_app = lbin / "awnix-open-app"
+                browser_bin = lbin / "awnix-browser"
+                if open_app.is_file():
+                    _spawn_detached([str(open_app), u, "hearth-link"])
+                elif browser_bin.is_file():
+                    _spawn_detached([str(browser_bin), u])
+                elif shutil.which("xdg-open"):
+                    _spawn_detached(["xdg-open", u])
+
+            def _on_decide_policy(_wv: Any, decision: Any, decision_type: Any) -> bool:
+                try:
+                    if decision_type in (
+                        WebKit.PolicyDecisionType.NAVIGATION_ACTION,
+                        WebKit.PolicyDecisionType.NEW_WINDOW_ACTION,
+                    ):
+                        nav = decision.get_navigation_action() if hasattr(decision, "get_navigation_action") else None
+                        req = nav.get_request() if nav is not None else None
+                        uri = req.get_uri() if req is not None else ""
+                        if uri and (decision_type == WebKit.PolicyDecisionType.NEW_WINDOW_ACTION or not is_trusted_hearth_origin(uri)):
+                            if uri.startswith(("http://", "https://")):
+                                _open_external_uri(uri)
+                                decision.ignore()
+                                return True
+                except Exception:
+                    pass
+                return False
+
+            def _on_create_window(_wv: Any, nav_action: Any) -> Any:
+                try:
+                    req = nav_action.get_request() if nav_action is not None else None
+                    uri = req.get_uri() if req is not None else ""
+                    if uri:
+                        _open_external_uri(uri)
+                except Exception:
+                    pass
+                return None
+
             webview.connect("load-failed", _on_load_failed)
             webview.connect("web-process-terminated", _on_terminated)
+            webview.connect("decide-policy", _on_decide_policy)
+            webview.connect("create", _on_create_window)
             # Suppress WebKit's bare browser context menu; hearth.js renders the full desktop context menu.
             webview.connect("context-menu", lambda *_a: True)
 
@@ -5378,6 +5526,7 @@ if _GTK_AVAILABLE:
             _pop_act("✿ HomeOS (Hearth · Seed)", lambda: _spawn_detached(resolve_hearth_action("shell.switch", {"target": "hearth"}) or []))
             _pop_act("◈ AitherOS (Expanded Command)", lambda: _spawn_detached(resolve_hearth_action("shell.switch", {"target": "aitheros"}) or []))
             _pop_act("▲ UprizeOS (Spatial · 3D)", lambda: _spawn_detached(resolve_hearth_action("shell.switch", {"target": "uprizeos"}) or []))
+            _pop_act("✦ FAIRIES (Server & HPC Cluster)", lambda: _spawn_detached(resolve_hearth_action("shell.switch", {"target": "fairies"}) or []))
             _pop_act("✦ Zen Mode (aitherium.com/os)", lambda: _spawn_detached(resolve_hearth_action("shell.switch", {"target": "zen"}) or []))
             pop.set_child(pop_box)
             menu_btn.set_popover(pop)

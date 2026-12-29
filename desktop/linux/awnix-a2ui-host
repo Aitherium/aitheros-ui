@@ -1840,13 +1840,43 @@ def _render_native_gtk_window(spec_path: Path) -> int:
         ref_entry.connect("activate", _do_refine)
         ref_btn.connect("clicked", _do_refine)
 
+        def _dispatch_action(btn_w: Any, c_str: str) -> None:
+            if c_str.startswith("mcp-invoke:"):
+                tname = c_str.split(":", 1)[1].strip()
+                if not tname:
+                    return
+                btn_w.set_sensitive(False)
+                s_lbl.set_text(f"Invoking MCP tool {tname}…")
+
+                def _mcp_worker() -> None:
+                    code, res = invoke_mcp_tool(tname, {}, pack=str(spec.get("pack") or ""))
+                    summary_txt = str(res.get("summary") or res.get("error") or json.dumps(res)[:240])
+                    def _mcp_done() -> bool:
+                        spec.setdefault("sections", []).append({
+                            "heading": f"MCP · {tname} ({'ok' if res.get('ok') else f'HTTP {code}'})",
+                            "items": [summary_txt[:240]],
+                        })
+                        try:
+                            spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+                        except OSError:
+                            pass
+                        _populate_sections()
+                        s_lbl.set_text(f"{spec.get('brand', 'UprizeOS')} · {tname} ({'ok' if res.get('ok') else 'offline/error'})")
+                        btn_w.set_sensitive(True)
+                        return False
+                    GLib.idle_add(_mcp_done)
+
+                threading.Thread(target=_mcp_worker, daemon=True).start()
+                return
+            subprocess.Popen(["/bin/sh", "-c", c_str], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
         act_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         for act in spec.get("actions") or []:
             b = Gtk.Button(label=str(act.get("label") or "Run"))
             b.add_css_class("a2ui-btn")
             cmd_str = str(act.get("cmd") or "")
             if cmd_str:
-                b.connect("clicked", lambda _b, c=cmd_str: subprocess.Popen(["/bin/sh", "-c", c], start_new_session=True))
+                b.connect("clicked", lambda btn_w, c=cmd_str: _dispatch_action(btn_w, c))
             act_row.append(b)
         spacer = Gtk.Box()
         spacer.set_hexpand(True)

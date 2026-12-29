@@ -253,7 +253,7 @@ _VIEWER_HTML = """<!doctype html>
   button.primary{border-color:rgba(34,211,238,.55);color:var(--cyan)}
 </style></head><body>
 <header>
-  <div class="row"><strong>awbeam Rescue Viewer</strong><span id="host" class="badge">loading...</span><span id="nvenc" class="badge">checking NVENC...</span></div>
+  <div class="row"><strong>awbeam Rescue Viewer</strong><span id="host" class="badge">loading...</span><span id="nvenc" class="badge">checking NVENC...</span><span id="inputState" class="badge">view-only</span></div>
   <div class="row"><button class="primary" onclick="refreshFrame()">Refresh Frame</button><button onclick="toggleStream()" id="streamBtn">Start Live</button></div>
 </header>
 <main>
@@ -261,6 +261,12 @@ _VIEWER_HTML = """<!doctype html>
 </main>
 <script>
 let timer=null;
+function setInputBadge(txt, cls){
+  const el=document.getElementById('inputState');
+  if(!el) return;
+  el.textContent=txt;
+  el.className='badge'+(cls ? ' '+cls : '');
+}
 async function pollStatus(){
   try{
     const r=await fetch('/api/status'); const d=await r.json();
@@ -269,6 +275,8 @@ async function pollStatus(){
     if(d.sunshine && d.sunshine.nvenc_capable){nb.textContent='Sunshine NVENC: OK';nb.className='badge ok';}
     else if(d.sunshine){nb.textContent='Sunshine: SOFTWARE FALLBACK';nb.className='badge warn';}
     else{nb.textContent='Sunshine: OFFLINE (CPU Rescue Active)';nb.className='badge warn';}
+    if(d.assist && d.assist.mode==='control'){setInputBadge('control active','ok');}
+    else{setInputBadge('view-only','');}
   }catch{}
 }
 function refreshFrame(){document.getElementById('stage').src='/frame.jpg?t='+Date.now();}
@@ -279,9 +287,20 @@ function toggleStream(){
 }
 document.getElementById('stage').addEventListener('click', async (ev)=>{
   const rect=ev.target.getBoundingClientRect();
+  if(!rect.width || !rect.height) return;
   const x=(ev.clientX-rect.left)/rect.width, y=(ev.clientY-rect.top)/rect.height;
-  await fetch('/api/input',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({type:'click',x,y,button:'left'})});
-  setTimeout(refreshFrame, 250);
+  try{
+    const resp=await fetch('/api/input',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({type:'click',x,y,button:'left'})});
+    const out=await resp.json().catch(()=>({}));
+    if(!resp.ok || out.ok===false){
+      setInputBadge(resp.status===403 ? 'view-only (grant control assist to click)' : (out.error || 'click blocked'), 'warn');
+      return;
+    }
+    setInputBadge('click sent','ok');
+    setTimeout(refreshFrame, 250);
+  }catch{
+    setInputBadge('rescue host unreachable','warn');
+  }
 });
 pollStatus(); setInterval(pollStatus, 8000);
 </script></body></html>"""

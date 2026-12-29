@@ -523,10 +523,15 @@ def _run_ui(ctx: Dict[str, str]) -> int:
 
         def _on_pin(*_: Any) -> None:
             ce_m = _load_ctx_mod()
-            win_cls = str(ctx.get("class") or "")
-            if ce_m is not None and win_cls:
+            win_cls = str(ctx.get("class") or "").strip()
+            if not win_cls:
+                _osd("Context Pin", "No active app window detected to pin")
+                return
+            if ce_m is not None:
                 res = ce_m.pin_awdive_context(window=win_cls)
                 _osd("Context Pinned", f"Scoped to {win_cls}" if res.get("ok") else str(res.get("error") or "awdive offline"))
+            else:
+                _osd("Context Pin", "Context helper unavailable")
 
         btn_pin.connect("clicked", _on_pin)
 
@@ -564,12 +569,24 @@ def _run_ui(ctx: Dict[str, str]) -> int:
         entry = Gtk.Entry()
         entry.add_css_class("ado-entry")
         entry.set_hexpand(True)
-        entry.set_placeholder_text("Ask, guide:, drive:, or spawn window: ...")
+        if str(ctx.get("tier") or "").strip().lower() == "hearth":
+            entry.set_placeholder_text("Ask GobboNet or say 'show me where...'...")
+        else:
+            entry.set_placeholder_text("Ask, guide:, drive:, or spawn window: ...")
 
         btn_mic = Gtk.Button(label="Dictate")
         btn_mic.add_css_class("ado-chip")
         btn_mic.set_tooltip_text("Dictate into prompt with voice")
-        btn_mic.connect("clicked", lambda *_: subprocess.Popen([str(Path.home() / ".local/bin/awnix-dictate"), "toggle"], env=_hypr_env()))
+
+        def _on_dictate(*_: Any) -> None:
+            dict_bin = Path.home() / ".local/bin/awnix-dictate"
+            exe = str(dict_bin) if dict_bin.is_file() else shutil.which("awnix-dictate")
+            if not exe:
+                _osd("Voice Dictation", "awnix-dictate is not installed")
+                return
+            subprocess.Popen([exe, "toggle"], env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        btn_mic.connect("clicked", _on_dictate)
 
         btn_go = Gtk.Button(label="Run")
         btn_go.add_css_class("ado-go")

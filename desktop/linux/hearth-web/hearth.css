@@ -146,9 +146,10 @@ body[data-shell="aitheros"] .pop-section-row[data-tier-scope="pro-only"] {
   display: flex !important;
 }
 
-/* HomeOS safe calm composer: hide autonomous Drive & engine switcher by default */
+/* HomeOS safe calm composer & cards: hide autonomous Drive, engine switcher, and enterprise Company Brain share */
 body[data-shell="hearth"] [data-cmode="drive"],
-body[data-shell="hearth"] .drive-target-toggle {
+body[data-shell="hearth"] .drive-target-toggle,
+body[data-shell="hearth"] [data-act="share-brain"] {
   display: none !important;
 }
 
@@ -214,19 +215,26 @@ body[data-shell="hearth"] .drive-target-toggle {
   z-index: 10;
 }
 
-body[data-shell="aitheros"][data-scene="seed"] .aitheros-operator-hud {
+body[data-shell="aitheros"][data-scene="seed"]:not([data-aitheros-spaces="1"]) .aitheros-operator-hud {
   display: flex !important;
 }
 
-body[data-shell="aitheros"]:not([data-scene="seed"]) .aitheros-operator-hud {
+body[data-shell="aitheros"]:not([data-scene="seed"]) .aitheros-operator-hud,
+body[data-shell="aitheros"][data-aitheros-spaces="1"] .aitheros-operator-hud {
   display: none !important;
 }
 
 .op-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(240px, 340px));
+  grid-template-columns: repeat(3, minmax(210px, 290px));
   gap: 14px;
   pointer-events: auto;
+}
+
+@media (max-width: 960px) {
+  .op-grid {
+    grid-template-columns: repeat(2, minmax(180px, 1fr));
+  }
 }
 
 .op-card {
@@ -415,17 +423,81 @@ body[data-shell="fairies"][data-scene="seed"] .fairies-cluster-hud {
 
 .fairies-node-card,
 .fairies-plane-card {
+  width: 100%;
+  text-align: left;
+  font-family: inherit;
+  color: inherit;
   padding: 8px 10px;
   border-radius: 10px;
   background: rgba(13, 18, 40, 0.74);
   border: 1px solid rgba(255, 255, 255, 0.08);
-  transition: border-color 0.16s ease, background 0.16s ease;
+  cursor: pointer;
+  transition: border-color 0.16s ease, background 0.16s ease, transform 0.12s ease;
 }
 
 .fairies-node-card:hover,
 .fairies-plane-card:hover {
-  border-color: rgba(232, 176, 74, 0.42);
-  background: rgba(19, 26, 54, 0.90);
+  border-color: rgba(232, 176, 74, 0.48);
+  background: rgba(19, 26, 54, 0.92);
+  transform: translateY(-1px);
+}
+
+.fairies-op-bar {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+  margin-top: 2px;
+}
+
+.fairies-op-btn {
+  padding: 5px 6px;
+  border-radius: 8px;
+  background: rgba(13, 18, 40, 0.86);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  color: #e2e8f0;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, transform 0.12s ease;
+}
+
+.fairies-op-btn:hover {
+  border-color: rgba(232, 176, 74, 0.68);
+  background: rgba(24, 34, 68, 0.95);
+  transform: translateY(-1px);
+}
+
+.fairies-op-btn.fairies-op-gold {
+  border-color: rgba(232, 176, 74, 0.48);
+  color: #ffd479;
+}
+
+.fairies-op-toast {
+  margin-top: 4px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.35;
+  background: rgba(13, 18, 40, 0.92);
+  border: 1px solid rgba(56, 189, 248, 0.36);
+  color: #e2e8f0;
+}
+
+.fairies-op-toast.ok {
+  border-color: rgba(52, 211, 153, 0.56);
+  color: #6ee7b7;
+}
+
+.fairies-op-toast.warn {
+  border-color: rgba(232, 176, 74, 0.56);
+  color: #ffd479;
+}
+
+.fairies-op-toast.err {
+  border-color: rgba(224, 108, 117, 0.62);
+  color: #fca5a5;
 }
 
 .fairies-node-card.is-self {

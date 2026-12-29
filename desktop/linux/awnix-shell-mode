@@ -4445,13 +4445,13 @@ def _run_left_rail() -> int:
 
         btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         btn_row.set_homogeneous(True)
-        if brand["is_branded"]:
+        if brand["is_branded"] and brand.get("portal_url"):
             portal_btn = Gtk.Button(label=f"✦ {brand['name']}")
             portal_btn.set_hexpand(True)
             portal_btn.set_size_request(0, -1)
             portal_btn.add_css_class("primary-pill")
             portal_btn.set_tooltip_text(f"Open {brand['name']} ({brand['portal_url']})")
-            portal_btn.connect("clicked", lambda *_, _u=brand["portal_url"]: _launch(f"{_lbin('awnix-open-app')} '{_u}'"))
+            portal_btn.connect("clicked", lambda *_, _u=brand["portal_url"]: _launch(f"{_lbin('awnix-open-app')} {shlex.quote(_u)}"))
             cop_btn = Gtk.Button(label="◈ awcopilot")
             cop_btn.set_hexpand(True)
             cop_btn.set_size_request(0, -1)
@@ -5944,7 +5944,9 @@ def _dispatch_taskbar_cmd(data: Dict[str, Any]) -> Dict[str, Any]:
         _launch(shlex.quote(_lbin("awnix-palette")))
     elif act in ("user-hub", "account", "profile"):
         _launch(f"{shlex.quote(_lbin('awnix-shell-mode'))} user-hub")
-    elif act in ("hud", "calendar", "clock", "models", "gpu"):
+    elif act in ("calendar", "clock"):
+        _launch(f"{shlex.quote(_lbin('awnix-open-app'))} http://127.0.0.1:9446/calendar")
+    elif act in ("hud", "models", "gpu"):
         _launch(f"{shlex.quote(_lbin('awnix-shell-mode'))} hud")
     elif act in ("copilot", "chat"):
         _launch(f"{shlex.quote(_lbin('awnix-shell-mode'))} copilot")
@@ -7235,11 +7237,12 @@ def _run_user_hub_popup() -> int:
                 )
             )
         else:
+            _awdesk_bin = _lbin("awdesk") if Path(_lbin("awdesk")).is_file() else (shutil.which("awdesk") or "/usr/bin/awdesk")
             ws_actions.append(
                 _hub_btn(
                     "Open Workspace",
-                    f"{_lbin('awnix-open-app')} {ws_url}",
-                    "/usr/bin/awdesk",
+                    f"{_lbin('awnix-open-app')} {shlex.quote(ws_url)}",
+                    _awdesk_bin,
                     f"Open {ws_url} (Right-click: AitherDesktop)",
                     primary=True,
                 )
@@ -7273,10 +7276,15 @@ def _run_user_hub_popup() -> int:
         ugrid = Gtk.Grid(column_spacing=6, row_spacing=6)
         ugrid.set_column_homogeneous(True)
         ugrid.set_hexpand(True)
+        _ws_settings_cmd = (
+            f"{_lbin('awnix-open-app')} {shlex.quote(ws_url.rstrip('/') + '/workspace/settings')}"
+            if ws_url
+            else f"{_lbin('awnix-control-center')} --tab aither"
+        )
         ugrid.attach(
             _hub_btn(
                 "Workspace Settings",
-                f"{_lbin('awnix-open-app')} {ws_url.rstrip('/')}/workspace/settings",
+                _ws_settings_cmd,
                 f"{_lbin('awnix-open-app')} http://127.0.0.1:9446/decisions",
                 "Workspace & Profile Settings (Right-click: Decisions)",
             ),
@@ -7669,8 +7677,28 @@ VISION_CONFIG_PATH = Path.home() / ".config/awnix/vision-sense.json"
 VOICE_SENSE_CONFIG_PATH = Path.home() / ".config/awnix/voice-sense.json"
 VOICE_PROFILE_PATH = Path.home() / ".config/awnix/voice-profile.json"
 FAIRY_VOICE_CONFIG_PATH = Path.home() / ".config/awnix/fairy-alerts.json"
-CONTEXTD_VISION_URL = "http://127.0.0.1:9447/vision/config"
-CONTEXTD_VISION_LOOK_URL = "http://127.0.0.1:9447/vision/look"
+CONTEXTD_BASE_URL = os.environ.get("AWNIX_CONTEXTD_URL", "http://127.0.0.1:9447").rstrip("/")
+CONTEXTD_VISION_URL = f"{CONTEXTD_BASE_URL}/vision/config"
+CONTEXTD_VISION_LOOK_URL = f"{CONTEXTD_BASE_URL}/vision/look"
+_CONTEXTD_NEG_CACHE_FILE = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "awnix" / "contextd-vision-offline.ts"
+
+
+def _contextd_neg_cached() -> bool:
+    try:
+        if _CONTEXTD_NEG_CACHE_FILE.is_file():
+            ts = float(_CONTEXTD_NEG_CACHE_FILE.read_text(encoding="utf-8").strip() or "0")
+            return (time.time() - ts) < 30.0
+    except Exception:
+        pass
+    return False
+
+
+def _mark_contextd_offline() -> None:
+    try:
+        _CONTEXTD_NEG_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _CONTEXTD_NEG_CACHE_FILE.write_text(f"{time.time():.3f}\n", encoding="utf-8")
+    except Exception:
+        pass
 
 
 def _read_vision_config() -> Dict[str, Any]:
@@ -7681,15 +7709,20 @@ def _read_vision_config() -> Dict[str, Any]:
         "screen_watch_enabled": True,
         "screen_on_demand_enabled": True,
     }
-    try:
-        req = urllib.request.Request(CONTEXTD_VISION_URL, headers={"Accept": "application/json"})
-        with urllib.request.urlopen(req, timeout=0.45) as resp:
-            d = json.loads(resp.read().decode("utf-8", errors="replace"))
-            if isinstance(d, dict) and isinstance(d.get("config"), dict):
-                cfg.update(d["config"])
-                return cfg
-    except Exception:
-        pass
+    if not _contextd_neg_cached():
+        try:
+            req = urllib.request.Request(CONTEXTD_VISION_URL, headers={"Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=0.35) as resp:
+                d = json.loads(resp.read().decode("utf-8", errors="replace"))
+                if isinstance(d, dict) and isinstance(d.get("config"), dict):
+                    cfg.update(d["config"])
+                    try:
+                        _CONTEXTD_NEG_CACHE_FILE.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    return cfg
+        except Exception:
+            _mark_contextd_offline()
     try:
         if VISION_CONFIG_PATH.is_file():
             raw = json.loads(VISION_CONFIG_PATH.read_text(encoding="utf-8", errors="replace"))
@@ -10224,9 +10257,9 @@ def _run_topbar_pulldown(kind: str) -> int:
             b_cc = Gtk.Button(label="Audio Settings…")
             b_cc.add_css_class("user-action-btn")
             b_cc.connect("clicked", lambda *_: (_launch(f"{_lbin('awnix-control-center')} --tab audio"), vu_stop_evt.set(), a.quit()))
-            b_pv = Gtk.Button(label="Mixer (pavucontrol)")
+            b_pv = Gtk.Button(label="Mixer (pavucontrol)" if shutil.which("pavucontrol") else "Audio Mixer…")
             b_pv.add_css_class("user-action-btn")
-            b_pv.connect("clicked", lambda *_: (_launch("pavucontrol"), vu_stop_evt.set(), a.quit()))
+            b_pv.connect("clicked", lambda *_: (_launch("pavucontrol" if shutil.which("pavucontrol") else f"{_lbin('awnix-control-center')} --tab audio"), vu_stop_evt.set(), a.quit()))
             arow_foot.append(b_cc)
             arow_foot.append(b_pv)
             p_audio.append(arow_foot)
@@ -11058,9 +11091,9 @@ def _run_topbar_pulldown(kind: str) -> int:
                     sb.connect("clicked", lambda *_, _id=sid: (subprocess.run(["wpctl", "set-default", _id], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL), a.quit()))
                     card.append(sb)
 
-            adv = Gtk.Button(label="Advanced Mixer (pavucontrol)…")
+            adv = Gtk.Button(label="Advanced Mixer (pavucontrol)…" if shutil.which("pavucontrol") else "Audio Settings…")
             adv.add_css_class("user-action-btn")
-            adv.connect("clicked", lambda *_: (_launch("pavucontrol"), a.quit()))
+            adv.connect("clicked", lambda *_: (_launch("pavucontrol" if shutil.which("pavucontrol") else f"{_lbin('awnix-control-center')} --tab audio"), a.quit()))
             card.append(adv)
 
         elif kind == "mic":
@@ -11475,7 +11508,7 @@ def _run_topbar_pulldown(kind: str) -> int:
                     card.append(nb)
             adv = Gtk.Button(label="Network Connections…")
             adv.add_css_class("user-action-btn")
-            adv.connect("clicked", lambda *_: (_launch("nm-connection-editor"), a.quit()))
+            adv.connect("clicked", lambda *_: (_launch("nm-connection-editor" if shutil.which("nm-connection-editor") else f"{_lbin('awnix-control-center')} --tab wifi"), a.quit()))
             card.append(adv)
 
         elif kind == "bluetooth":
@@ -11513,7 +11546,7 @@ def _run_topbar_pulldown(kind: str) -> int:
                     card.append(db)
             adv = Gtk.Button(label="Bluetooth Manager…")
             adv.add_css_class("user-action-btn")
-            adv.connect("clicked", lambda *_: (_launch("blueman-manager"), a.quit()))
+            adv.connect("clicked", lambda *_: (_launch("blueman-manager" if shutil.which("blueman-manager") else f"{_lbin('awnix-control-center')} --tab bluetooth"), a.quit()))
             card.append(adv)
 
         elif kind == "theme":
@@ -11785,13 +11818,14 @@ def _run_workspace_menu_popup() -> int:
             open_btn.connect("clicked", lambda *_: (_launch(_lbin("awnix-oobe")), a.quit()))
             card.append(open_btn)
         else:
+            _awdesk_bin = _lbin("awdesk") if Path(_lbin("awdesk")).is_file() else (shutil.which("awdesk") or "/usr/bin/awdesk")
             open_btn = Gtk.Button(label="Open Workspace Portal ↗")
             open_btn.add_css_class("primary-pill")
             open_btn.set_tooltip_text(f"Open {ws_url} (Right-click: AitherDesktop)")
             open_btn.connect("clicked", lambda *_: (_launch(f"{_lbin('awnix-open-app')} {shlex.quote(ws_url)}"), a.quit()))
             open_rc = Gtk.GestureClick.new()
             open_rc.set_button(3)
-            open_rc.connect("pressed", lambda *_a: (_launch("/usr/bin/awdesk"), a.quit()))
+            open_rc.connect("pressed", lambda *_a, _b=_awdesk_bin: (_launch(_b), a.quit()))
             open_btn.add_controller(open_rc)
             card.append(open_btn)
 
@@ -11834,9 +11868,9 @@ def _run_workspace_menu_popup() -> int:
 
         # 3. Unified Desktop Modes: Home (Hearth) · Pro (AitherOS) · Spatial (UprizeOS) · HPC (FAIRIES) · Zen
         cur_ui_shell = str(d_cfg.get("ui_shell") or "aitheros").strip().lower()
-        is_uprize_ui = cur_ui_shell in ("uprizeos", "uprize", "activity")
-        is_hearth_ui = cur_ui_shell in ("hearth", "family", "seed", "aither-hearth")
-        is_fairies_ui = cur_ui_shell in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc")
+        is_uprize_ui = cur_ui_shell in ("uprizeos", "uprize", "enterprise", "business", "activity", "spatial")
+        is_hearth_ui = cur_ui_shell in ("hearth", "homeos", "home", "family", "seed", "aither-hearth", "hearth-family")
+        is_fairies_ui = cur_ui_shell in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc", "server", "server-os")
         act_verbs_opt = bool(d_cfg.get("activity_verbs_in_aitheros", False))
         ui_hdr = Gtk.Label()
         ui_hdr.set_xalign(0.0)
@@ -11958,9 +11992,14 @@ def _run_workspace_menu_popup() -> int:
         act_hdr.set_markup("<span foreground='#64748B' size='x-small' weight='bold'>QUICK ACTIONS</span>")
         card.append(act_hdr)
 
+        _ws_settings_action = (
+            f"{_lbin('awnix-open-app')} {shlex.quote(ws_url.rstrip('/') + '/workspace/settings')}"
+            if ws_url
+            else f"{_lbin('awnix-control-center')} --tab aither"
+        )
         for lbl, cmd in (
             ("Sign In / Switch Account", "~/.local/bin/awdesk terminal --title 'Aither Sign In' --cmd 'adk login && adk mesh join'"),
-            ("Workspace Settings", f"{_lbin('awnix-open-app')} {shlex.quote(ws_url.rstrip('/') + '/workspace/settings')}"),
+            ("Workspace Settings", _ws_settings_action),
             ("Device Control Center", _lbin("awnix-control-center")),
         ):
             ab = Gtk.Button(label=lbl)
@@ -12143,22 +12182,51 @@ def _run_inbox_dropdown_popup() -> int:
         except Exception:
             return []
 
+    def _record_local_resolution(cid: str, choice_key: str) -> None:
+        try:
+            rf = Path.home() / ".aither" / "state" / "decisions-resolved.json"
+            rf.parent.mkdir(parents=True, exist_ok=True)
+            existing = json.loads(rf.read_text(encoding="utf-8", errors="ignore")) if rf.is_file() else {}
+            if not isinstance(existing, dict):
+                existing = {}
+            existing[str(cid)] = {
+                "choice": str(choice_key),
+                "source": "awnix-shell-mode",
+                "resolved_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+            tmp = rf.parent / f".{rf.name}.{os.getpid()}.tmp"
+            tmp.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, rf)
+        except Exception:
+            pass
+
     def _post_answer(cid: str, choice_key: str) -> bool:
         qcid = urllib.parse.quote(str(cid), safe="")
         payload = json.dumps({"key": choice_key, "choice": choice_key, "answer": choice_key}).encode("utf-8")
         ok_any = False
-        for url in (
-            f"http://127.0.0.1:9446/api/decisions/{qcid}/answer",
-            f"http://127.0.0.1:47931/decisions/{qcid}/answer",
+        harness_hdrs: Dict[str, str] = {"Content-Type": "application/json"}
+        try:
+            tok_f = Path.home() / ".aither" / "harness_token"
+            if tok_f.is_file():
+                tok = tok_f.read_text(encoding="utf-8", errors="ignore").strip()
+                if tok:
+                    harness_hdrs["Authorization"] = f"Bearer {tok}"
+        except Exception:
+            pass
+        for url, hdrs in (
+            (f"http://127.0.0.1:9446/api/decisions/{qcid}/answer", {"Content-Type": "application/json"}),
+            (f"http://127.0.0.1:47931/decisions/{qcid}/answer", {"Content-Type": "application/json"}),
+            (f"http://127.0.0.1:8362/decisions/{qcid}/answer", harness_hdrs),
         ):
             try:
-                req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+                req = urllib.request.Request(url, data=payload, headers=hdrs, method="POST")
                 with urllib.request.urlopen(req, timeout=1.8) as resp:
                     if 200 <= resp.status < 300:
                         ok_any = True
                         break
             except Exception:
                 continue
+        _record_local_resolution(cid, choice_key)
         subprocess.run(["pkill", "-RTMIN+12", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
         return ok_any
 
@@ -12236,10 +12304,15 @@ def _run_inbox_dropdown_popup() -> int:
 
         # Compact action bar
         tools = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        btn_mute = Gtk.Button(label="🔇 Mute Voice")
+        _mute_enabled = _read_fairy_alerts_enabled()
+        btn_mute = Gtk.Button(label="🔇 Mute Voice" if _mute_enabled else "🔊 Unmute Voice")
         btn_mute.add_css_class("inbox-toolbar-btn")
         btn_mute.set_hexpand(True)
-        btn_mute.connect("clicked", lambda *_: _launch(f"{_lbin('awnix-fairy-voice')} --toggle-mute"))
+        def _on_toggle_mute(*_):
+            subprocess.run([_lbin("awnix-fairy-voice"), "--toggle-mute"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            now_on = _read_fairy_alerts_enabled()
+            btn_mute.set_label("🔇 Mute Voice" if now_on else "🔊 Unmute Voice")
+        btn_mute.connect("clicked", _on_toggle_mute)
         tools.append(btn_mute)
 
         btn_clear = Gtk.Button(label="🧹 Clear Stale")
@@ -12248,6 +12321,7 @@ def _run_inbox_dropdown_popup() -> int:
         def _on_clear_stale(*_):
             btn_clear.set_sensitive(False)
             def _bg():
+                cleared_remote = False
                 try:
                     req = urllib.request.Request(
                         "http://127.0.0.1:9446/api/decisions/clear-stale",
@@ -12255,9 +12329,21 @@ def _run_inbox_dropdown_popup() -> int:
                         headers={"Content-Type": "application/json"},
                         method="POST",
                     )
-                    urllib.request.urlopen(req, timeout=2.0).close()
+                    with urllib.request.urlopen(req, timeout=1.5) as resp:
+                        cleared_remote = 200 <= resp.status < 300
                 except Exception:
-                    pass
+                    cleared_remote = False
+                if not cleared_remote:
+                    # Fallback when Mission Control has no /clear-stale endpoint: dismiss open non-urgent/stale cards cleanly
+                    for c in _fetch_cards():
+                        if not isinstance(c, dict):
+                            continue
+                        cid = str(c.get("id") or "").strip()
+                        if not cid:
+                            continue
+                        is_urgent = bool(c.get("urgent")) or str(c.get("priority") or c.get("urgency") or "").lower() in ("urgent", "high", "critical")
+                        if not is_urgent:
+                            _post_answer(cid, "dismiss")
                 subprocess.run(["pkill", "-RTMIN+12", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
                 fresh = _fetch_cards()
                 GLib.idle_add(lambda: (btn_clear.set_sensitive(True), _render_cards(fresh), False)[2])
@@ -12704,11 +12790,11 @@ def main(argv: List[str]) -> int:
         return 0
     if cmd in ("harness", "awstack", "sessions"):
         return _open_harness_cockpit(cmd)
-    if cmd in ("system", "spirits", "notes"):
+    if cmd in ("system", "spirits", "notes", "hud"):
         if _pid_alive(RIGHT_PID_FILE):
             _kill_pidfile(RIGHT_PID_FILE)
             return 0
-        _spawn_self(f"--hud={cmd}")
+        _spawn_self(f"--hud={'system' if cmd == 'hud' else cmd}")
         return 0
     if cmd in ("fleet", "fleet-drop", "pulse"):
         return _toggle_pulse_dropdown()

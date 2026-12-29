@@ -145,7 +145,11 @@ function createAssistUtils({
     const runner = code === 3 ? await use(["PowerToys.exe"], "powertoys") : null;
     if (runner && !runner.ok) return { ok: false, error: runner.error };
     if (code === 3 && runner) {
-      try { spawn(runner.path, [], { detached: true, stdio: "ignore", windowsHide: false }).unref(); } catch { return { ok: false, error: "Could not start PowerToys." }; }
+      try {
+        const ptChild = spawn(runner.path, [], { detached: true, stdio: "ignore", windowsHide: false });
+        if (ptChild && typeof ptChild.on === "function") ptChild.on("error", () => {});
+        if (ptChild && typeof ptChild.unref === "function") ptChild.unref();
+      } catch { return { ok: false, error: "Could not start PowerToys." }; }
       for (let i = 0; i < 14 && code !== 0; i += 1) { await sleep(700); code = await run(); }
       if (code === 0) return { ok: true, startedRunner: true };
     }
@@ -233,7 +237,10 @@ function createAssistUtils({
       if (!exe.ok) return { ok: false, error: exe.error };
       try {
         awakeChild = spawn(exe.path, ["--time-limit", String(seconds), "--display-on"], { detached: false, stdio: "ignore", windowsHide: true });
-        awakeChild.on("exit", () => { awakeChild = null; });
+        if (awakeChild && typeof awakeChild.on === "function") {
+          awakeChild.on("error", () => { awakeChild = null; });
+          awakeChild.on("exit", () => { awakeChild = null; });
+        }
       } catch (error) { return { ok: false, error: `Could not start Awake: ${String((error && error.message) || error)}` }; }
       return { ok: true, note: `PowerToys Awake keeps this PC and its screen awake for ${Math.round(seconds / 60)} min.` };
     },
@@ -249,7 +256,11 @@ function createAssistUtils({
       const exe = await use(["procexp64.exe", "procexp.exe"], "sysinternals");
       if (!exe) return { ok: false, error: "Needs Sysinternals Process Explorer." };
       if (!exe.ok) return { ok: false, error: exe.error };
-      try { spawn(exe.path, ["/accepteula"], { detached: true, stdio: "ignore" }).unref(); } catch (error) { return { ok: false, error: String((error && error.message) || error) }; }
+      try {
+        const peChild = spawn(exe.path, ["/accepteula"], { detached: true, stdio: "ignore" });
+        if (peChild && typeof peChild.on === "function") peChild.on("error", () => {});
+        if (peChild && typeof peChild.unref === "function") peChild.unref();
+      } catch (error) { return { ok: false, error: String((error && error.message) || error) }; }
       return { ok: true, note: "Process Explorer opened." };
     },
     resize: runResize,

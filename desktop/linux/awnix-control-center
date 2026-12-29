@@ -79,12 +79,25 @@ DOMAIN_TAB_MAP = {
     "phone": "wifi",
     "phonelink": "wifi",
     "phone_link": "wifi",
+    "mesh": "wifi",
+    "tailscale": "wifi",
     "fairies": "bluetooth",
+    "voice": "bluetooth",
+    "alerts": "bluetooth",
     "local_ai": "audio",
     "local-ai": "audio",
     "ai": "audio",
+    "models": "audio",
+    "vram": "audio",
     "system": "display",
     "input": "display",
+    "care": "display",
+    "calm": "display",
+    "system-care": "display",
+    "power": "display",
+    "privacy": "display",
+    "security": "display",
+    "microsec": "display",
     "time": "display",
     "timezone": "display",
     "clock": "display",
@@ -201,6 +214,39 @@ def _launch_detached(cmd: List[str]) -> None:
         )
     except Exception:
         pass
+
+
+def _bin_available(name: str) -> bool:
+    p = _resolve_bin(name)
+    return Path(p).is_file() or bool(shutil.which(p))
+
+
+def _resolve_terminal_argv(inner_cmd: List[str], *, app_id: str = "awnix-float") -> List[str]:
+    """Build a portable Wayland/X11 terminal invocation without assuming only `foot` is installed."""
+    if shutil.which("foot"):
+        return ["foot", f"--app-id={app_id}", "-e", *inner_cmd]
+    for term_bin, flag in (
+        ("kitty", "-e"),
+        ("alacritty", "-e"),
+        ("ghostty", "-e"),
+        ("wezterm", "start"),
+        ("xterm", "-e"),
+    ):
+        found = shutil.which(term_bin)
+        if found:
+            if term_bin == "wezterm":
+                return [found, "start", "--", *inner_cmd]
+            return [found, flag, *inner_cmd]
+    return [_resolve_bin("awdesk"), "terminal", "--cmd", " ".join(inner_cmd)]
+
+
+def _build_gaming_app_cmd(flatpak_id: str) -> List[str]:
+    """Prefer `awnix-apps launch <id>`, falling back cleanly to `flatpak run <id>` on fresh hosts."""
+    if _bin_available("awnix-apps"):
+        return [_resolve_bin("awnix-apps"), "launch", flatpak_id]
+    if shutil.which("flatpak"):
+        return ["flatpak", "run", flatpak_id]
+    return [_resolve_bin("awnix-apps"), "launch", flatpak_id]
 
 
 def probe_awdive_status(port: Optional[int] = None, timeout: float = 0.22) -> Dict[str, Any]:
@@ -2272,9 +2318,33 @@ def write_fairy_alerts_cfg(
     return {"ok": True, "muted": not bool(enabled), **doc}
 
 
+def resolve_wear_palette(style_id: str, *, home: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    """Resolve a built-in or custom-tenant wear palette without raising KeyError."""
+    sid = str(style_id or "aither").strip().lower()
+    if sid in WEAR_PALETTES:
+        return dict(WEAR_PALETTES[sid])
+    h = (home or Path.home()).expanduser()
+    reg = _read_json_dict(h / ".aither" / "tenants.json")
+    t_map = reg.get("tenants") if isinstance(reg.get("tenants"), dict) else reg
+    if isinstance(t_map, dict) and isinstance(t_map.get(sid), dict):
+        tc = t_map[sid]
+        acc = str(tc.get("accent") or tc.get("accent_primary") or "#00E5FF").strip()
+        acc2 = str(tc.get("accent_alt") or tc.get("accent_secondary") or acc).strip()
+        return {
+            "id": sid,
+            "name": str(tc.get("brand") or tc.get("name") or sid.replace("-", " ").title()).strip(),
+            "theme_id": str(tc.get("theme_id") or sid),
+            "bg_base": str(tc.get("bg_base") or "#090b10"),
+            "bg_surface": str(tc.get("bg_surface") or "#0e1118"),
+            "accent_primary": acc,
+            "accent_secondary": acc2,
+        }
+    return None
+
+
 def apply_wear_palette(style_id: str, *, home: Optional[Path] = None) -> Dict[str, Any]:
     sid = str(style_id or "aither").strip().lower()
-    pal = WEAR_PALETTES.get(sid)
+    pal = resolve_wear_palette(sid, home=home)
     if not pal:
         return {"ok": False, "error": f"unknown palette: {style_id}"}
     consent = write_hearth_consent({"wear_style": sid}, home=home)
@@ -3123,23 +3193,33 @@ class ControlCenterSocketServer:
 # ---------------------------------------------------------------------------
 
 
-def _toggle_nightlight(enable: bool) -> None:
+def _toggle_nightlight(enable: bool) -> Dict[str, Any]:
     if enable:
         if shutil.which("hyprsunset"):
             _launch_detached(["hyprsunset", "-t", "3800"])
-            return
+            return {"ok": True, "enabled": True, "backend": "hyprsunset"}
         if shutil.which("wlsunset"):
             _launch_detached(["wlsunset", "-T", "3800", "-t", "3800"])
-            return
+            return {"ok": True, "enabled": True, "backend": "wlsunset"}
         shader_path = _rt_dir() / "awnix-nightlight.glsl"
-        shader_path.write_text(render_nightlight_shader(3800), encoding="utf-8")
+        try:
+            shader_path.parent.mkdir(parents=True, exist_ok=True)
+            shader_path.write_text(render_nightlight_shader(3800), encoding="utf-8")
+        except OSError as exc:
+            return {"ok": False, "enabled": False, "backend": "hyprland_shader", "error": str(exc)}
         if shutil.which("hyprctl"):
             _launch_detached(["hyprctl", "keyword", "decoration:screen_shader", str(shader_path)])
+            return {"ok": True, "enabled": True, "backend": "hyprland_shader", "shader_path": str(shader_path)}
+        return {"ok": False, "enabled": False, "backend": "none", "error": "no nightlight backend (hyprsunset/wlsunset/hyprctl) available"}
     else:
-        _launch_detached(["pkill", "-x", "hyprsunset"])
-        _launch_detached(["pkill", "-x", "wlsunset"])
+        if shutil.which("pkill"):
+            if shutil.which("hyprsunset"):
+                _launch_detached(["pkill", "-x", "hyprsunset"])
+            if shutil.which("wlsunset"):
+                _launch_detached(["pkill", "-x", "wlsunset"])
         if shutil.which("hyprctl"):
             _launch_detached(["hyprctl", "keyword", "decoration:screen_shader", "[[EMPTY]]"])
+        return {"ok": True, "enabled": False, "backend": "cleared"}
 
 
 def _focused_gdk_monitor(display: Any) -> Any:
@@ -4316,6 +4396,11 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
         "phone_status_msg": "",
         "ext_status": "",
         "ext_busy": False,
+        "bt_status": "",
+        "bt_status_kind": "info",
+        "bt_scanning": False,
+        "stack_summary": None,
+        "stack_loading": False,
     }
 
     def _on_activate(a: Gtk.Application) -> None:
@@ -4545,6 +4630,13 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
             except Exception:
                 _gm_active = False
             tab_counts["gaming"].set_text("ON" if _gm_active else ("NT" if os.path.exists("/dev/ntsync") else "GPU"))
+            if "aither" in tab_counts:
+                _st_s = state.get("stack_summary") if isinstance(state.get("stack_summary"), dict) else {}
+                _st_dec = int(((_st_s.get("decisions") or {}).get("open_count")) or 0) if _st_s else 0
+                if _st_dec > 0:
+                    tab_counts["aither"].set_text(str(_st_dec))
+                else:
+                    tab_counts["aither"].set_text(str(len(list_os_extensions())))
 
             status_pill.remove_css_class("warn")
             status_pill.remove_css_class("muted")
@@ -5987,7 +6079,17 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 cv_btn.connect("clicked", lambda *_: (write_hearth_consent({"continuous_voice": not cv_on}), cache.refresh_async(), _render_tab()))
                 inb_btn = Gtk.Button(label="Decisions")
                 inb_btn.add_css_class("cc-pill")
-                inb_btn.connect("clicked", lambda *_: (_launch_detached([_resolve_bin("awnix-mission-control")]), _hide_window()))
+                inb_btn.connect(
+                    "clicked",
+                    lambda *_: (
+                        _launch_detached(
+                            [_resolve_bin("awnix-decisions")]
+                            if _bin_available("awnix-decisions")
+                            else [_resolve_bin("awnix-mission-control")]
+                        ),
+                        _hide_window(),
+                    ),
+                )
                 fv_row.append(cv_btn)
                 fv_row.append(inb_btn)
                 body_box.append(fv_row)
@@ -5998,24 +6100,85 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 if bt["enabled"]:
                     tbtn.add_css_class("accent")
                 tbtn.set_hexpand(True)
-                tbtn.connect(
-                    "clicked",
-                    lambda *_, _en=(not bt["enabled"]): threading.Thread(
-                        target=lambda: (toggle_bluetooth_radio(_en), time.sleep(0.35), cache.refresh_async()),
-                        daemon=True,
-                    ).start(),
-                )
-                sbtn = Gtk.Button(label="Scan (8s)")
+
+                def _on_tog_bt(_b: Any, _en: bool = (not bt["enabled"])) -> None:
+                    state["bt_status"] = "Turning Bluetooth ON…" if _en else "Turning Bluetooth OFF…"
+                    state["bt_status_kind"] = "info"
+                    _render_tab()
+
+                    def _bg_bt_tog() -> None:
+                        res = toggle_bluetooth_radio(_en)
+                        time.sleep(0.35)
+                        cache.refresh_async()
+                        GLib.idle_add(
+                            lambda: (
+                                state.update({
+                                    "bt_status": str(res.get("detail") or ""),
+                                    "bt_status_kind": "good" if res.get("ok") else "err",
+                                }),
+                                _render_tab(),
+                                False,
+                            )[2]
+                        )
+
+                    threading.Thread(target=_bg_bt_tog, daemon=True).start()
+
+                tbtn.connect("clicked", _on_tog_bt)
+                sbtn = Gtk.Button(label="Scanning…" if state.get("bt_scanning") else "Scan (8s)")
                 sbtn.add_css_class("cc-pill")
-                sbtn.connect("clicked", lambda *_: (threading.Thread(target=lambda: (_run_cmd(["bluetoothctl", "--timeout", "8", "scan", "on"], timeout=10.0), cache.refresh_async()), daemon=True).start()))
+                sbtn.set_sensitive(bool(bt["enabled"]) and not bool(state.get("bt_scanning")))
+                if not bt["enabled"]:
+                    sbtn.set_tooltip_text("Turn Bluetooth ON to scan for nearby devices")
+
+                def _on_bt_scan(_b: Any) -> None:
+                    if state.get("bt_scanning"):
+                        return
+                    state["bt_scanning"] = True
+                    state["bt_status"] = "Scanning nearby Bluetooth devices (8s)…"
+                    state["bt_status_kind"] = "info"
+                    _render_tab()
+
+                    def _bg_bt_scan() -> None:
+                        rc_s, out_s = _run_cmd(["bluetoothctl", "--timeout", "8", "scan", "on"], timeout=10.0)
+                        cache.refresh_async()
+                        msg = (
+                            "Bluetooth scan complete."
+                            if rc_s == 0
+                            else (out_s.strip().splitlines()[-1][:110] if out_s.strip() else "Bluetooth scan failed")
+                        )
+                        GLib.idle_add(
+                            lambda: (
+                                state.update({
+                                    "bt_scanning": False,
+                                    "bt_status": msg,
+                                    "bt_status_kind": "good" if rc_s == 0 else "err",
+                                }),
+                                _render_tab(),
+                                False,
+                            )[2]
+                        )
+
+                    threading.Thread(target=_bg_bt_scan, daemon=True).start()
+
+                sbtn.connect("clicked", _on_bt_scan)
                 top.append(tbtn)
                 top.append(sbtn)
                 body_box.append(top)
 
+                if state.get("bt_status"):
+                    bt_st_lbl = Gtk.Label(label=str(state["bt_status"]))
+                    bt_st_lbl.add_css_class("cc-status-banner")
+                    if state.get("bt_status_kind") in ("good", "err"):
+                        bt_st_lbl.add_css_class(str(state["bt_status_kind"]))
+                    bt_st_lbl.set_xalign(0.0)
+                    bt_st_lbl.set_wrap(True)
+                    bt_st_lbl.set_max_width_chars(46)
+                    body_box.append(bt_st_lbl)
+
                 _section_lbl("PAIRED & NEARBY DEVICES")
                 devs = bt["devices"]
                 if not devs:
-                    el = Gtk.Label(label="No Bluetooth devices found")
+                    el = Gtk.Label(label="Bluetooth is OFF — click Bluetooth: OFF above to enable." if not bt["enabled"] else "No Bluetooth devices found — click Scan (8s).")
                     el.add_css_class("cc-sub")
                     el.set_xalign(0.0)
                     body_box.append(el)
@@ -6036,13 +6199,47 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
 
                     def _on_bt(_b: Any, _d: Dict[str, Any] = dev) -> None:
                         mac = _d["mac"]
+                        name = str(_d.get("name") or mac)
                         if _d["connected"]:
                             cmds = [["bluetoothctl", "disconnect", mac]]
+                            verb = f"Disconnecting {name}…"
+                            done_msg = f"Disconnected {name}."
                         elif _d["paired"]:
                             cmds = [["bluetoothctl", "connect", mac]]
+                            verb = f"Connecting to {name}…"
+                            done_msg = f"Connected to {name}."
                         else:
                             cmds = [["bluetoothctl", "pair", mac], ["bluetoothctl", "trust", mac], ["bluetoothctl", "connect", mac]]
-                        threading.Thread(target=lambda: ([_run_cmd(c, timeout=6.0) for c in cmds], cache.refresh_async()), daemon=True).start()
+                            verb = f"Pairing with {name}…"
+                            done_msg = f"Paired and connected to {name}."
+                        state["bt_status"] = verb
+                        state["bt_status_kind"] = "info"
+                        _render_tab()
+
+                        def _bg_bt_dev() -> None:
+                            last_rc, last_out = 0, ""
+                            for c in cmds:
+                                last_rc, last_out = _run_cmd(c, timeout=8.0)
+                                if last_rc != 0:
+                                    break
+                            cache.refresh_async()
+                            msg = (
+                                done_msg
+                                if last_rc == 0
+                                else (last_out.strip().splitlines()[-1][:110] if last_out.strip() else f"Bluetooth action failed for {name}")
+                            )
+                            GLib.idle_add(
+                                lambda: (
+                                    state.update({
+                                        "bt_status": msg,
+                                        "bt_status_kind": "good" if last_rc == 0 else "err",
+                                    }),
+                                    _render_tab(),
+                                    False,
+                                )[2]
+                            )
+
+                        threading.Thread(target=_bg_bt_dev, daemon=True).start()
 
                     ab.connect("clicked", _on_bt)
                     row.append(dl)
@@ -6118,7 +6315,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 osc.set_draw_value(False)
                 osc.set_hexpand(True)
                 osc.connect("value-changed", lambda sc: (olbl.set_text(f"{int(sc.get_value())}%"), _launch_detached(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{int(sc.get_value())}%"])))
-                omute.connect("clicked", lambda *_: (_launch_detached(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]), GLib.timeout_add(250, lambda: (cache.refresh_async(), False)[1])))
+                omute.connect("clicked", lambda *_: (_launch_detached(["sh", "-c", "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle && pkill -RTMIN+10 waybar || true"]), GLib.timeout_add(250, lambda: (cache.refresh_async(), False)[1])))
                 orow.append(omute)
                 orow.append(osc)
                 orow.append(olbl)
@@ -6232,7 +6429,19 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 nl_btn.add_css_class("cc-pill")
                 if dp["nightlight"]:
                     nl_btn.add_css_class("accent")
-                nl_btn.connect("clicked", lambda *_: (_toggle_nightlight(not dp["nightlight"]), GLib.timeout_add(300, lambda: (cache.refresh_async(), False)[1])))
+
+                def _on_toggle_nl(_b: Any, _next: bool = (not dp["nightlight"])) -> None:
+                    res_nl = _toggle_nightlight(_next)
+                    if res_nl.get("ok"):
+                        dp["nightlight"] = _next
+                        nl_btn.set_label(f"Night Light: {'ON' if _next else 'OFF'}")
+                        if _next:
+                            nl_btn.add_css_class("accent")
+                        else:
+                            nl_btn.remove_css_class("accent")
+                    GLib.timeout_add(300, lambda: (cache.refresh_async(), False)[1])
+
+                nl_btn.connect("clicked", _on_toggle_nl)
                 brow.append(bsc)
                 brow.append(blbl)
                 brow.append(nl_btn)
@@ -6335,16 +6544,28 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 matched_tzs = [z for z in all_tzs if not tz_q or tz_q in z.lower()][:24]
                 if not matched_tzs:
                     matched_tzs = [tz_cur]
+                tz_choices_ref: List[List[str]] = [list(matched_tzs)]
 
-                tz_dd = Gtk.DropDown.new_from_strings(matched_tzs)
-                if tz_cur in matched_tzs:
-                    tz_dd.set_selected(matched_tzs.index(tz_cur))
+                tz_dd = Gtk.DropDown.new_from_strings(tz_choices_ref[0])
+                if tz_cur in tz_choices_ref[0]:
+                    tz_dd.set_selected(tz_choices_ref[0].index(tz_cur))
                 tz_dd.set_hexpand(True)
 
                 def _on_tz_filter_changed(ent: Gtk.Entry) -> None:
-                    state["tz_filter"] = ent.get_text()
-                    _render_tab()
+                    q_now = ent.get_text()
+                    state["tz_filter"] = q_now
+                    q_low = q_now.strip().lower()
+                    filt = [z for z in all_tzs if not q_low or q_low in z.lower()][:24]
+                    if not filt:
+                        filt = [tz_cur]
+                    tz_choices_ref[0] = filt
+                    try:
+                        tz_dd.set_model(Gtk.StringList.new(filt))
+                        tz_dd.set_selected(filt.index(tz_cur) if tz_cur in filt else 0)
+                    except Exception:
+                        _render_tab()
 
+                tz_filter_ent.connect("changed", _on_tz_filter_changed)
                 tz_filter_ent.connect("activate", _on_tz_filter_changed)
                 tz_apply_btn = Gtk.Button(label="Set TZ")
                 tz_apply_btn.add_css_class("cc-pill")
@@ -6352,8 +6573,9 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 tz_apply_btn.set_sensitive(not bool(state.get("tz_busy")))
 
                 def _apply_selected_tz(*_a: Any) -> None:
+                    cur_list = tz_choices_ref[0]
                     idx = int(tz_dd.get_selected())
-                    chosen = matched_tzs[idx] if 0 <= idx < len(matched_tzs) else tz_cur
+                    chosen = cur_list[idx] if 0 <= idx < len(cur_list) else tz_cur
                     _run_tz_bg(lambda: set_system_timezone(chosen, disable_auto=True, source="manual"), f"Setting timezone to {chosen}...")
 
                 tz_apply_btn.connect("clicked", _apply_selected_tz)
@@ -6662,7 +6884,9 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 pal_row.set_homogeneous(True)
                 cur_wear = hc.get("wear_style", "aither")
                 for sid in visible_wear_palette_ids(theme, current_wear=cur_wear):
-                    spal = WEAR_PALETTES[sid]
+                    spal = resolve_wear_palette(sid)
+                    if not spal:
+                        continue
                     pb = Gtk.Button(label=spal["name"])
                     pb.add_css_class("cc-pill")
                     if cur_wear == sid:
@@ -6706,17 +6930,20 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
 
                 qgrid = Gtk.Grid(column_spacing=6, row_spacing=6)
                 qgrid.set_column_homogeneous(True)
+                fp_enroll_ok = bool(au_hw.get("fingerprint_available")) and bool(shutil.which("fprintd-enroll"))
                 actions = [
-                    ("Power Menu", [_resolve_bin("awnix-power"), "menu"]),
-                    ("Save Snapshot", [_resolve_bin("awnix-snapshot"), "save", "--reason", "control-center"]),
-                    ("Arm Hibernate", ["foot", "--app-id=awnix-float", "-e", _resolve_bin("awnix-power"), "arm-hibernate"]),
-                    ("Enroll FP", ["foot", "--app-id=awnix-float", "-e", "fprintd-enroll"]),
-                    ("Theme Studio", [_resolve_bin("awnix-theme-studio")]),
-                    ("Install Dev Tools", ["foot", "--app-id=awnix-float", "-e", _resolve_bin("awnix-install"), *DEV_TOOLS]),
+                    ("Power Menu", [_resolve_bin("awnix-power"), "menu"], True, "Open Lock / Suspend / Reboot / Power Off menu"),
+                    ("Save Snapshot", [_resolve_bin("awnix-snapshot"), "save", "--reason", "control-center"], True, "Create a system snapshot"),
+                    ("Arm Hibernate", _resolve_terminal_argv([_resolve_bin("awnix-power"), "arm-hibernate"]), True, "Prepare encrypted hibernate resume"),
+                    ("Enroll FP", _resolve_terminal_argv(["fprintd-enroll"]), fp_enroll_ok, "Enroll a fingerprint sensor finger" if fp_enroll_ok else "No fingerprint reader detected on this device"),
+                    ("Theme Studio", [_resolve_bin("awnix-theme-studio")], True, "Customize DarkGlass colors & themes"),
+                    ("Install Dev Tools", _resolve_terminal_argv([_resolve_bin("awnix-install"), *DEV_TOOLS]), True, "Install btop, lazygit, lazydocker, mise"),
                 ]
-                for i, (lbl, cmd) in enumerate(actions):
+                for i, (lbl, cmd, enabled_act, tip_act) in enumerate(actions):
                     qb = Gtk.Button(label=lbl)
                     qb.add_css_class("cc-pill")
+                    qb.set_sensitive(enabled_act)
+                    qb.set_tooltip_text(tip_act)
                     qb.connect("clicked", lambda _b, _c=cmd: (_launch_detached(_c), _hide_window()))
                     qgrid.attach(qb, i % 2, i // 2, 1, 1)
                 body_box.append(qgrid)
@@ -6736,7 +6963,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 except Exception:
                     gm_ref = 0
                 gm_status = (
-                    f"dGPU: {'RTX 5070 Ready' if gpu_ok else 'iGPU'} · "
+                    f"dGPU: {'NVIDIA dGPU Ready' if gpu_ok else 'iGPU'} · "
                     f"Kernel ntsync: {'ON' if ntsync_ok else 'OFF'} · "
                     f"VRAM Handoff: {'ACTIVE (' + str(len(yielded_units)) + ' yielded)' if gm_ref > 0 else 'Ready'}"
                 )
@@ -6745,9 +6972,13 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 gm_lbl.add_css_class("cc-sub")
                 body_box.append(gm_lbl)
 
+                gm_avail = _bin_available("awnix-gamemode")
                 gm_launch_btn = Gtk.Button(label="Launch SteamOS Game Mode (Gamescope)")
                 gm_launch_btn.add_css_class("cc-pill")
                 gm_launch_btn.add_css_class("accent")
+                gm_launch_btn.set_sensitive(gm_avail)
+                if not gm_avail:
+                    gm_launch_btn.set_tooltip_text("Install awnix-gamemode / gamescope to launch SteamOS Game Mode")
                 gm_launch_btn.connect("clicked", lambda *_: (_launch_detached([_resolve_bin("awnix-gamemode")]), _hide_window()))
                 body_box.append(gm_launch_btn)
 
@@ -6755,10 +6986,10 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 gm_grid = Gtk.Grid(column_spacing=6, row_spacing=6)
                 gm_grid.set_column_homogeneous(True)
                 gm_apps = [
-                    ("Steam", [_resolve_bin("awnix-apps"), "launch", "com.valvesoftware.Steam"]),
-                    ("Heroic (Epic / GOG)", [_resolve_bin("awnix-apps"), "launch", "com.heroicgameslauncher.hgl"]),
-                    ("Moonlight (5090 Stream)", [_resolve_bin("awnix-apps"), "launch", "com.moonlight_stream.Moonlight"]),
-                    ("ProtonUp-Qt (GE-Proton)", [_resolve_bin("awnix-apps"), "launch", "net.davidotek.pupgui2"]),
+                    ("Steam", _build_gaming_app_cmd("com.valvesoftware.Steam")),
+                    ("Heroic (Epic / GOG)", _build_gaming_app_cmd("com.heroicgameslauncher.hgl")),
+                    ("Moonlight (Game Stream)", _build_gaming_app_cmd("com.moonlight_stream.Moonlight")),
+                    ("ProtonUp-Qt (GE-Proton)", _build_gaming_app_cmd("net.davidotek.pupgui2")),
                 ]
                 for gi, (glbl, gcmd) in enumerate(gm_apps):
                     gb = Gtk.Button(label=glbl)
@@ -6768,14 +6999,29 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 body_box.append(gm_grid)
 
             elif cur == "aither":
-                _sdir = str(Path(__file__).resolve().parent)
-                if _sdir not in sys.path:
-                    sys.path.insert(0, _sdir)
-                try:
-                    import awnix_stack_api as _sapi  # type: ignore
-                    snap = _sapi.get_stack_summary()
-                except Exception as exc:
-                    snap = {"ok": False, "error": str(exc)}
+                if not state.get("stack_loading"):
+                    state["stack_loading"] = True
+
+                    def _bg_stack() -> None:
+                        _sdir = str(Path(__file__).resolve().parent)
+                        if _sdir not in sys.path:
+                            sys.path.insert(0, _sdir)
+                        try:
+                            import awnix_stack_api as _sapi  # type: ignore
+                            res_s = _sapi.get_stack_summary()
+                        except Exception as exc:
+                            res_s = {"ok": False, "error": str(exc)}
+                        GLib.idle_add(
+                            lambda: (
+                                state.update({"stack_summary": res_s, "stack_loading": False}),
+                                (_render_tab() if win.get_visible() and state["active_tab"] == "aither" else None),
+                                False,
+                            )[2]
+                        )
+
+                    threading.Thread(target=_bg_stack, name="awnix-cc-stack", daemon=True).start()
+
+                snap = state.get("stack_summary") if isinstance(state.get("stack_summary"), dict) else {}
 
                 _section_lbl("AITHERDESK · AVATAR · DECISIONS")
                 desk_info = snap.get("awdesk") or {}
@@ -7034,7 +7280,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
         ftr_div.add_css_class("cc-divider")
         card.append(ftr_div)
         ftr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        ftr_hint = Gtk.Label(label="1-5 Tabs  ·  / Filter  ·  Esc Close")
+        ftr_hint = Gtk.Label(label="1-6 Tabs  ·  / Filter  ·  Esc Close")
         ftr_hint.add_css_class("cc-footer-hint")
         ftr_hint.set_xalign(0.0)
         ftr_hint.set_hexpand(True)
