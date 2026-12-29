@@ -1394,12 +1394,28 @@ pub fn start_awdesk_daemon(
         let s = Server::http(format!("127.0.0.1:{p}"))
             .map_err(|e| format!("Failed to bind 127.0.0.1:{p}: {e}"))?;
         (s, p == DEFAULT_AWDESK_PORT)
-    } else if let Ok(s) = Server::http(format!("127.0.0.1:{DEFAULT_AWDESK_PORT}")) {
-        (s, true)
     } else {
-        let s = Server::http("127.0.0.1:0")
-            .map_err(|e| format!("Failed to bind ephemeral awdesk port: {e}"))?;
-        (s, false)
+        // Retry briefly when taking over :47931 right after an old process exits
+        let mut bound = None;
+        for attempt in 0..12 {
+            match Server::http(format!("127.0.0.1:{DEFAULT_AWDESK_PORT}")) {
+                Ok(s) => {
+                    bound = Some(s);
+                    break;
+                }
+                Err(_) if attempt < 11 => {
+                    thread::sleep(Duration::from_millis(200));
+                }
+                Err(_) => {}
+            }
+        }
+        if let Some(s) = bound {
+            (s, true)
+        } else {
+            let s = Server::http("127.0.0.1:0")
+                .map_err(|e| format!("Failed to bind ephemeral awdesk port: {e}"))?;
+            (s, false)
+        }
     };
 
     let port = server

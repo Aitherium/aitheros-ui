@@ -17,8 +17,93 @@ mod workspace_tools;
 #[cfg(any(windows, feature = "linux-webview"))]
 mod ui_gui;
 
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
+
+fn log_startup(msg: &str) {
+    eprintln!("[awdesk-shell] {msg}");
+    let log_path = daemon::aither_home().join("awdesk-shell-startup.log");
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path) {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "[{ts}] {msg}");
+    }
+}
+
+#[cfg(windows)]
+struct SingleInstanceGuard {
+    handle: *mut core::ffi::c_void,
+}
+
+#[cfg(windows)]
+impl SingleInstanceGuard {
+    fn acquire() -> Option<Self> {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateMutexW(
+                lp_mutex_attributes: *mut core::ffi::c_void,
+                b_initial_owner: i32,
+                lp_name: *const u16,
+            ) -> *mut core::ffi::c_void;
+            fn GetLastError() -> u32;
+            fn CloseHandle(h_object: *mut core::ffi::c_void) -> i32;
+        }
+        const ERROR_ALREADY_EXISTS: u32 = 183;
+        let name: Vec<u16> = "Local\\AitherOS_AwdeskShell_SingleInstance_v1\0"
+            .encode_utf16()
+            .collect();
+        unsafe {
+            let h = CreateMutexW(core::ptr::null_mut(), 0, name.as_ptr());
+            if h.is_null() {
+                // Fail-open if CreateMutexW somehow returned null
+                return Some(Self {
+                    handle: core::ptr::null_mut(),
+                });
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = CloseHandle(h);
+                return None;
+            }
+            Some(Self { handle: h })
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn CloseHandle(h_object: *mut core::ffi::c_void) -> i32;
+            }
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct SingleInstanceGuard {
+    _lock: std::net::TcpListener,
+}
+
+#[cfg(not(windows))]
+impl SingleInstanceGuard {
+    fn acquire() -> Option<Self> {
+        std::net::TcpListener::bind("127.0.0.1:47939")
+            .ok()
+            .map(|l| Self { _lock: l })
+    }
+}
 
 fn parse_args() -> (Option<PathBuf>, Option<u16>, Option<bool>, bool) {
     let args: Vec<String> = std::env::args().collect();
@@ -64,12 +149,12 @@ fn main() {
 
     let (ui_override, port_override, zen_override, smoke_server) = parse_args();
 
-    // Single-instance guard for GUI mode (kernel releases automatically on exit or crash)
+    // Single-instance guard for GUI mode (Win32 Named Mutex on Windows; zero TCP port collisions)
     let _single_instance_lock = if !smoke_server {
-        match std::net::TcpListener::bind("127.0.0.1:47939") {
-            Ok(l) => Some(l),
-            Err(_) => {
-                eprintln!("[awdesk-shell] Already running (single-instance lock on 127.0.0.1:47939).");
+        match SingleInstanceGuard::acquire() {
+            Some(g) => Some(g),
+            None => {
+                log_startup("Already running (single-instance guard held); exiting.");
                 return;
             }
         }
@@ -80,9 +165,18 @@ fn main() {
     let ui_dir = daemon::resolve_ui_dir(&exe_dir, ui_override.as_deref());
 
     let handle = match daemon::start_awdesk_daemon(ui_dir.clone(), port_override) {
-        Ok(h) => h,
+        Ok(h) => {
+            log_startup(&format!(
+                "Started awdesk-shell v{} on 127.0.0.1:{} (owns_47931={}, ui_dir={})",
+                env!("CARGO_PKG_VERSION"),
+                h.port,
+                h.owns_47931,
+                h.ui_dir.display()
+            ));
+            h
+        }
         Err(e) => {
-            eprintln!("[awdesk-shell] {e}");
+            log_startup(&format!("Daemon start failed: {e}"));
             std::process::exit(1);
         }
     };
@@ -121,7 +215,7 @@ fn main() {
     #[cfg(any(windows, feature = "linux-webview"))]
     {
         if let Err(e) = ui_gui::run_awdesk_gui(&handle) {
-            eprintln!("[awdesk-shell] GUI error: {e}");
+            log_startup(&format!("GUI error: {e}"));
             std::process::exit(1);
         }
     }
