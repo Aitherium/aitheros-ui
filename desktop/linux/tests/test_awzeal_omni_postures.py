@@ -470,6 +470,7 @@ def test_aithercore_omni_units_postures_and_fleet_checkin(tmp_path: Path) -> Non
     env = dict(os.environ)
     env.update({
         "HOME": str(tmp_path),
+        "XDG_CONFIG_HOME": str(tmp_path / ".config"),
         "AITHER_HOME": str(tmp_path / ".aither"),
         "AWZEAL_MODEL_DIR": str(model_dir),
         "AWPOOL_STATE_FILE": str(tmp_path / ".config" / "aither" / "active-posture.json"),
