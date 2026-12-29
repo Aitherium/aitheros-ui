@@ -83,15 +83,38 @@ def _load_activity_rings_mod():
 ACTIVITY_STATE_FILE = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "awnix-activity.state.json"
 
 
-def _current_ui_shell() -> str:
+def _load_context_envelope_mod() -> Any:
+    p = Path(__file__).resolve()
+    if str(p.parent) not in sys.path:
+        sys.path.insert(0, str(p.parent))
     try:
-        p = Path.home() / ".config/awnix/desktop.json"
-        if p.is_file():
-            d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
-            if isinstance(d, dict):
-                s = str(d.get("ui_shell") or "aitheros").strip().lower()
-                if s in ("uprizeos", "uprize", "new", "activity"):
-                    return "uprizeos"
+        import awnix_context_envelope as _ce  # type: ignore
+        return _ce
+    except Exception:
+        return None
+
+
+def _current_ui_shell(home: Optional[Path] = None) -> str:
+    ce = _load_context_envelope_mod()
+    if ce is not None:
+        try:
+            return str(ce.read_active_tier(home=home))
+        except Exception:
+            pass
+    h = home or Path.home()
+    try:
+        for cand in (h / ".config/aither/desktop.json", h / ".config/awnix/desktop.json"):
+            if cand.is_file():
+                d = json.loads(cand.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(d, dict):
+                    s = str(d.get("ui_shell") or d.get("os_tier") or "aitheros").strip().lower()
+                    if s in ("hearth", "homeos", "home", "family", "seed"):
+                        return "hearth"
+                    if s in ("uprizeos", "uprize", "new", "activity", "enterprise"):
+                        return "uprizeos"
+                    if s in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "server"):
+                        return "fairies"
+                    return "aitheros"
     except Exception:
         pass
     return "aitheros"
@@ -411,8 +434,13 @@ CONTEXT_DECKS: Dict[str, List[List[Dict[str, str]]]] = {
 A2UI_PROJECTION_FILE = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "awnix-a2ui" / "active-actions.json"
 
 
-def load_a2ui_projected_deck(path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
-    """Load the focused Dynamic AI Window's projected F1-F10 actions written by awnix-a2ui-host."""
+def load_a2ui_projected_deck(
+    path: Optional[Path] = None,
+    *,
+    max_age_s: float = 300.0,
+    now: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    """Load the focused Dynamic AI Window's projected F1-F10 actions written by awnix-a2ui-host (rejects stale)."""
     p = path if path is not None else A2UI_PROJECTION_FILE
     if not p.is_file():
         return None
@@ -421,6 +449,17 @@ def load_a2ui_projected_deck(path: Optional[Path] = None) -> Optional[Dict[str, 
     except (OSError, ValueError):
         return None
     if not isinstance(doc, dict):
+        return None
+    ts_now = time.time() if now is None else float(now)
+    try:
+        updated_at = float(doc.get("updated_at") or p.stat().st_mtime)
+    except (OSError, TypeError, ValueError):
+        updated_at = 0.0
+    try:
+        ttl = float(doc.get("ttl_s") or max_age_s)
+    except (TypeError, ValueError):
+        ttl = max_age_s
+    if updated_at <= 0 or (ts_now - updated_at) > max(5.0, ttl):
         return None
     accent = str(doc.get("accent") or "#10B981")
     title = str(doc.get("title") or "AI Window").strip()
@@ -503,11 +542,35 @@ def classify_focused_app_context(win_class: str, win_title: str = "") -> str:
 def read_active_window_context(
     *,
     contextd_sock: Optional[Path] = None,
-    contextd_url: str = "http://127.0.0.1:9447/context",
+    contextd_url: str = "",
+    user_sock: Optional[Path] = None,
     hypr_fetcher: Optional[Any] = None,
     http_timeout: float = 0.12,
 ) -> Dict[str, Any]:
-    """Read focused native window class/title from awnix-contextd (socket/HTTP) with hyprctl activewindow -j fallback."""
+    """Read focused native window class/title from aitherd-user user.sock first, with optional legacy contextd & hyprctl fallback."""
+    # 1. Live aitherd-user Unix socket ($XDG_RUNTIME_DIR/aither/user.sock) — 0ms retired :9447 penalty!
+    if contextd_sock is None:
+        ce = _load_context_envelope_mod()
+        if ce is not None:
+            try:
+                bus_doc = ce.read_aitherd_user_state(sock_path=user_sock, timeout=http_timeout)
+                st = bus_doc.get("state") if isinstance(bus_doc.get("state"), dict) else {}
+                raw_aw = str(st.get("active_window") or "").strip()
+                if raw_aw:
+                    if "," in raw_aw:
+                        cls, title = raw_aw.split(",", 1)
+                    else:
+                        cls, title = raw_aw, ""
+                    return {
+                        "class": cls.strip(),
+                        "title": title.strip(),
+                        "context": classify_focused_app_context(cls, title),
+                        "source": "aitherd-user",
+                        "raw": bus_doc,
+                    }
+            except Exception:
+                pass
+    # 2. Explicit legacy awnix-contextd Unix socket (if passed or present)
     sock_p = contextd_sock if contextd_sock is not None else (RT_DIR / "awnix-contextd.sock")
     if sock_p and sock_p.exists():
         try:
@@ -564,6 +627,68 @@ def read_active_window_context(
     except Exception:
         pass
     return {"class": "", "title": "", "context": "desktop", "source": "fallback", "raw": {}}
+
+
+TIER_ADAPTIVE_DECKS: Dict[str, Dict[str, Any]] = {
+    "hearth": {
+        "label": "HOMEOS",
+        "code": "✿ HOMEOS",
+        "color": "#F4A261",
+        "icon": "✿",
+        "slots": [
+            {"key": "F1",  "id": "hm_gobbo",   "icon": "✿", "color": "#F4A261", "label": "GobboNet",  "desc": "Ask your private on-device family assistant",       "cmd": "~/.local/bin/awnix-gobbonet"},
+            {"key": "F2",  "id": "hm_guide",   "icon": "◎", "color": "#FFCF5C", "label": "Guide Me",  "desc": "Show me where to click (gentle overlay, no clicks)", "cmd": "~/.local/bin/awdive guide"},
+            {"key": "F3",  "id": "hm_read",    "icon": "🔊","color": "#34D399", "label": "Read Aloud","desc": "Read selected text aloud gently",                   "cmd": "~/.local/bin/awnix-agent-do --read-clipboard"},
+            {"key": "F4",  "id": "hm_spaces",  "icon": "🏠","color": "#E07A5F", "label": "Spaces",    "desc": "Open Family Spaces (Recipes, Study, Budget)",        "cmd": "~/.local/bin/aither-desktop set-ui hearth --open"},
+            {"key": "F5",  "id": "hm_draw",    "icon": "🎨","color": "#FBBF24", "label": "ArtCraft",  "desc": "Open local creative studio & drawing canvas",        "cmd": "~/.local/bin/awnix-artcraft"},
+            {"key": "F6",  "id": "hm_files",   "icon": "📁","color": "#38BDF8", "label": "Files",     "desc": "Browse photos and family files",                    "cmd": "~/.local/bin/awnix-strata-files"},
+            {"key": "F7",  "id": "hm_browser", "icon": "🌐","color": "#60A5FA", "label": "Browser",   "desc": "Open web browser",                                  "cmd": "~/.local/bin/awnix-open-browser"},
+            {"key": "F8",  "id": "hm_notes",   "icon": "📝","color": "#A78BFA", "label": "Notes",     "desc": "Open family scratchpad & notes",                    "cmd": "~/.local/bin/awnix-palette --notes"},
+            {"key": "F9",  "id": "hm_calm",    "icon": "🌙","color": "#94A3B8", "label": "Calm Mode", "desc": "Toggle Calm Mode (quiet & low motion)",             "cmd": "~/.local/bin/awnix-calm toggle"},
+            {"key": "F10", "id": "hm_settings","icon": "⚙", "color": "#CBD5E1", "label": "Settings",  "desc": "Sound, Wi-Fi & screen settings",                    "cmd": "~/.local/bin/awnix-settings"},
+        ],
+    },
+    "fairies": {
+        "label": "FAIRIES CLUSTER",
+        "code": "✦ FAIRIES",
+        "color": "#E8B04A",
+        "icon": "✦",
+        "slots": [
+            {"key": "F1",  "id": "fr_topo",    "icon": "✦", "color": "#E8B04A", "label": "HPC Topo",  "desc": "Dual-Plane GPU/HPC cluster topology & 3FS",         "cmd": "~/.local/bin/awnix-mission-control --view fleet"},
+            {"key": "F2",  "id": "fr_workos",  "icon": "🛡","color": "#38BDF8", "label": "WorkOS C2", "desc": "Control Plane WorkOS / AitherIdentity fleet",        "cmd": "~/.local/bin/awnix-a2ui-host launch --app zeroauthy"},
+            {"key": "F3",  "id": "fr_forge",   "icon": "⚒", "color": "#F59E0B", "label": "Forge",     "desc": "Model Forge, MoLoRA cartridges & inference tiers",  "cmd": "~/.local/bin/awnix-model-forge"},
+            {"key": "F4",  "id": "fr_mesh",    "icon": "◉", "color": "#10B981", "label": "Mesh Probe","desc": "Probe AitherMesh peer GPUs & latency",              "cmd": "~/.local/bin/awnix-mesh-pill --open"},
+            {"key": "F5",  "id": "fr_term",    "icon": "❯", "color": "#22D3EE", "label": "ClusterSh", "desc": "Open AitherShell cluster terminal",                 "cmd": "~/.local/bin/awdesk terminal"},
+            {"key": "F6",  "id": "fr_drive",   "icon": "◎", "color": "#6EA8FE", "label": "awdive",    "desc": "Toggle computer-use agent (:9452)",                 "cmd": "~/.local/bin/awdive toggle"},
+            {"key": "F7",  "id": "fr_ctx",     "icon": "◈", "color": "#A78BFA", "label": "Context",   "desc": "Inspect active ContextEnvelope & ledger",           "cmd": "~/.local/bin/awnix-palette --context"},
+            {"key": "F8",  "id": "fr_files",   "icon": "📁","color": "#38BDF8", "label": "Strata",    "desc": "Open AitherStrata mesh files",                      "cmd": "~/.local/bin/awnix-strata-files"},
+            {"key": "F9",  "id": "fr_agent",   "icon": "⚡","color": "#34D399", "label": "Agent Do",  "desc": "Dispatch cluster-aware task",                       "cmd": "~/.local/bin/awnix-agent-do"},
+            {"key": "F10", "id": "fr_sysops",  "icon": "⚙", "color": "#94A3B8", "label": "SysOps",    "desc": "System HUD & service supervisor",                   "cmd": "~/.local/bin/awnix-shell-mode system"},
+        ],
+    },
+}
+
+
+def get_tier_adaptive_deck(tier: Optional[str] = None, context: str = "desktop", page: int = 0) -> Dict[str, Any]:
+    """Return a 10-slot adaptive deck tailored to the active OS tier (hearth/aitheros/uprizeos/fairies)."""
+    ce = _load_context_envelope_mod()
+    tid = ce.normalize_tier(tier) if (ce is not None and tier is not None) else (ce.read_active_tier() if ce is not None else _current_ui_shell())
+    if tid in TIER_ADAPTIVE_DECKS:
+        td = TIER_ADAPTIVE_DECKS[tid]
+        return {
+            "tier": tid,
+            "context": context,
+            "label": td["label"],
+            "code": td["code"],
+            "color": td["color"],
+            "icon": td["icon"],
+            "page": 0,
+            "page_count": 1,
+            "slots": [dict(s) for s in td["slots"][:10]],
+        }
+    deck = get_adaptive_context_deck(context, page=page)
+    deck["tier"] = tid
+    return deck
 
 
 def get_adaptive_context_deck(context: str, page: int = 0) -> Dict[str, Any]:
@@ -1811,9 +1936,56 @@ def _focus_existing_window(match_needle: str) -> bool:
     )
 
 
+def invoke_mcp_ui_action(
+    cmd: str,
+    *,
+    a2ui_url: str = "http://127.0.0.1:9454",
+    timeout: float = 4.0,
+    notify_fn: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Invoke a projected `mcp-invoke:<tool>` Action Bar command via awnix-a2ui-host (:9454/mcp-ui/invoke)."""
+    raw = str(cmd or "").strip()
+    tool_name = raw[len("mcp-invoke:"):].strip() if raw.startswith("mcp-invoke:") else raw
+    if not tool_name:
+        return {"ok": False, "error": "empty mcp tool name"}
+    import urllib.request
+    req = urllib.request.Request(
+        f"{a2ui_url.rstrip('/')}/mcp-ui/invoke",
+        data=json.dumps({"tool": tool_name, "arguments": {}}).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+            ok = 200 <= resp.status < 300 and (body.get("ok", True) if isinstance(body, dict) else True)
+            out = body if isinstance(body, dict) else {"ok": ok, "raw": body}
+            out.setdefault("ok", ok)
+    except Exception as exc:
+        out = {"ok": False, "tool": tool_name, "error": str(exc)}
+    msg = str(out.get("summary") or out.get("message") or ("OK" if out.get("ok") else out.get("error") or "failed"))[:140]
+    if callable(notify_fn):
+        notify_fn(f"MCP · {tool_name}", msg)
+    elif shutil.which("notify-send"):
+        try:
+            subprocess.Popen(
+                ["notify-send", "-a", "Aither Action Bar", "-t", "2600", f"MCP · {tool_name}", msg],
+                env=_hypr_env(),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError:
+            pass
+    return out
+
+
 def _launch(cmd: str, match_hint: str = "") -> None:
     cmd = (cmd or "").strip()
     if not cmd:
+        return
+    if cmd.startswith("mcp-invoke:"):
+        threading.Thread(target=invoke_mcp_ui_action, args=(cmd,), daemon=True).start()
         return
     if cmd == "awnix-mmo-hotbar --toggle-left" or cmd.endswith("awnix-mmo-hotbar --toggle-left"):
         subprocess.Popen(

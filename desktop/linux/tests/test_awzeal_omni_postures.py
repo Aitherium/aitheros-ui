@@ -439,7 +439,7 @@ def test_aithercore_omni_units_postures_and_fleet_checkin(tmp_path: Path) -> Non
     for size, expected_model, expected_vram in (
         ("3b", "aithercore-3b-omni", 3400),
         ("8b", "aithercore-8b-omni", 5200),
-        ("14b", "aithercore-14b-omni", 7800),
+        ("14b", "aithercore-14b-omni", 10200),
     ):
         unit = (LINUX_DIR / f"awzeal-aithercore-{size}-omni.service").read_text(encoding="utf-8")
         assert "/home/wzns" not in unit
@@ -479,7 +479,7 @@ def test_aithercore_omni_units_postures_and_fleet_checkin(tmp_path: Path) -> Non
     for size, expected_model, expected_vram in (
         ("3b", "aithercore-3b-omni", 3400),
         ("8b", "aithercore-8b-omni", 5200),
-        ("14b", "aithercore-14b-omni", 7800),
+        ("14b", "aithercore-14b-omni", 10200),
     ):
         r = subprocess.run([str(local_copy), "set", f"aithercore-{size}-omni"], env=env, capture_output=True, text=True, check=True)
         assert f"aithercore-{size}-omni" in r.stdout
@@ -494,3 +494,77 @@ def test_aithercore_omni_units_postures_and_fleet_checkin(tmp_path: Path) -> Non
     assert "AitherCore-14B-Anima-Spine-v3-Hadamard-Mixed.gguf" in env14
     rlist = subprocess.run([str(local_copy), "list"], env=env, capture_output=True, text=True, check=True)
     assert "aithercore-3b-omni" in rlist.stdout and "aithercore-14b-omni" in rlist.stdout
+
+    # Verify single-config convergence wrote model-lane.json for aithercore-14b-omni
+    lane_doc = json.loads((tmp_path / ".config" / "awnix" / "model-lane.json").read_text(encoding="utf-8"))
+    assert lane_doc["lane"] == "aithercore-14b-omni"
+    assert lane_doc["posture"] == "aithercore-14b-omni"
+
+
+def test_posture_auto_respects_hearth_os_tier_headroom_and_converges_backends(tmp_path: Path) -> None:
+    script = LINUX_DIR / "awzeal-model-posture"
+    local_copy = tmp_path / "awzeal-model-posture"
+    local_copy.write_bytes(script.read_bytes().replace(b"\r\n", b"\n"))
+    local_copy.chmod(0o755)
+
+    model_dir = tmp_path / "models"
+    model_dir.mkdir(parents=True)
+    for fname in (
+        "AitherZeal-35B-v2-128E-PTQ1_0-MoTE.gguf",
+        "AitherCore-14B-Anima-Spine-v3-Hadamard-Mixed.gguf",
+        "AitherCore-8B-Hadamard-Mixed.gguf",
+        "AitherBits-4B-v3-Hadamard-PTQ2_A32.gguf",
+    ):
+        with (model_dir / fname).open("wb") as fh:
+            fh.truncate(2 * 1024 * 1024)
+
+    aither_home = tmp_path / ".aither"
+    aither_home.mkdir(parents=True)
+    (aither_home / "backends.json").write_text(
+        json.dumps({"active_backend_id": "awzeal-local", "active_model": "aitherzeal-35b-v2-128e"}),
+        encoding="utf-8",
+    )
+    (aither_home / "config.json").write_text(
+        json.dumps({"model": "aitherzeal-35b-v2-128e", "inference_model": "aitherzeal-35b-v2-128e"}),
+        encoding="utf-8",
+    )
+
+    base_env = dict(os.environ)
+    base_env.update({
+        "HOME": str(tmp_path),
+        "AITHER_HOME": str(aither_home),
+        "AWZEAL_MODEL_DIR": str(model_dir),
+        "AWPOOL_STATE_FILE": str(tmp_path / ".config" / "aither" / "active-posture.json"),
+        "AWZEAL_SKIP_SYSTEMCTL": "1",
+        "AWZEAL_SKIP_WAYBAR_SIGNAL": "1",
+        "AWZEAL_FAKE_GPU_JSON": json.dumps({
+            "vendor": "nvidia",
+            "name": "RTX 5070 Laptop GPU",
+            "vram_total_mb": 12231,
+            "vram_free_mb": 11500,
+        }),
+        "AWZEAL_FAKE_RAM_GB": "32",
+    })
+
+    # HomeOS (hearth) on 12 GiB dGPU recommends VRAM-safe 8B omni instead of 35B/14B
+    env_hearth = dict(base_env, AWZEAL_OS_TIER="hearth")
+    r_hearth = subprocess.run([str(local_copy), "auto", "--json"], env=env_hearth, capture_output=True, text=True, check=True)
+    d_hearth = json.loads(r_hearth.stdout)
+    assert d_hearth["os_tier"] == "hearth"
+    assert d_hearth["recommended"] == "aithercore-8b-omni"
+
+    # AitherOS picks flagship 35B 128E when on disk
+    env_aither = dict(base_env, AWZEAL_OS_TIER="aitheros")
+    r_aither = subprocess.run([str(local_copy), "auto", "--json"], env=env_aither, capture_output=True, text=True, check=True)
+    d_aither = json.loads(r_aither.stdout)
+    assert d_aither["os_tier"] == "aitheros"
+    assert d_aither["recommended"] == "zeal-35b-128e-omni"
+
+    # Switching to aithercore-14b-omni converges backends.json + config.json inference_model + model-lane.json
+    subprocess.run([str(local_copy), "set", "aithercore-14b-omni"], env=base_env, capture_output=True, text=True, check=True)
+    assert json.loads((aither_home / "backends.json").read_text(encoding="utf-8"))["active_model"] == "aithercore-14b-omni"
+    cfg = json.loads((aither_home / "config.json").read_text(encoding="utf-8"))
+    assert cfg["model"] == "aithercore-14b-omni"
+    assert cfg["inference_model"] == "aithercore-14b-omni"
+    assert json.loads((tmp_path / ".config" / "awnix" / "model-lane.json").read_text(encoding="utf-8"))["lane"] == "aithercore-14b-omni"
+

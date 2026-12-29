@@ -241,12 +241,13 @@
     <div class="sec-hdr">WORKSPACES &amp; PROFILES</div>
     <div class="ws-list" id="wsList"></div>
 
-    <div class="sec-hdr">DESKTOP MODES · HOME ↔ COMMAND ↔ SPATIAL ↔ ZEN</div>
+    <div class="sec-hdr">4-TIER OS · HOME ↔ OPERATOR ↔ ENTERPRISE ↔ SERVER/HPC</div>
     <div class="modes-grid" id="modesGrid">
-      <button class="btn mode-btn" data-mode="hearth" id="modeHearth" title="HomeOS (Hearth) — warm OLED seed canvas">✿ HomeOS</button>
-      <button class="btn mode-btn" data-mode="aitheros" id="modeAitheros" title="AitherOS — Command Cockpit with hotbar &amp; rails">◈ AitherOS</button>
-      <button class="btn mode-btn" data-mode="uprizeos" id="modeUprizeos" title="UprizeOS — Spatial 3D BeadSpace &amp; Activity Rings">▲ UprizeOS</button>
-      <button class="btn mode-btn" data-mode="zen" id="modeZen" title="Zen Mode — distraction-free slim top bar (Ctrl+Shift+A)">✦ Zen Mode</button>
+      <button class="btn mode-btn" data-mode="hearth" id="modeHearth" title="Tier 1: HomeOS — Calm family desktop &amp; local GobboNet">✿ HomeOS</button>
+      <button class="btn mode-btn" data-mode="aitheros" id="modeAitheros" title="Tier 2: AitherOS — Sovereign AI operator workstation">◈ AitherOS</button>
+      <button class="btn mode-btn" data-mode="uprizeos" id="modeUprizeos" title="Tier 3: UprizeOS — Enterprise WorkOS, CRM, Backends &amp; Spatial XR">▲ UprizeOS</button>
+      <button class="btn mode-btn" data-mode="fairies" id="modeFairies" title="Tier 4: FAIRIES — Server &amp; Supercomputer Cluster OS (Control Plane + HPC)">✦ FAIRIES</button>
+      <button class="btn mode-btn" data-mode="zen" id="modeZen" style="grid-column:span 2" title="Zen Mode — distraction-free slim top bar (Ctrl+Shift+A)">✦ Zen Mode</button>
     </div>
 
     <div class="modes-grid" id="barsToggleGrid">
@@ -346,14 +347,16 @@
     if (!st || typeof st !== "object") return;
     const isZen = Boolean(st.zen || st.layoutMode === "zen" || st.layout_mode === "zen");
     const sh = String(st.ui_shell || st.uiShell || "aitheros").toLowerCase();
-    const isHearth = sh === "hearth" || sh === "homeos";
-    const isUprize = sh === "uprizeos" || sh === "uprize";
-    const isAith = !isHearth && !isUprize;
+    const isHearth = sh === "hearth" || sh === "homeos" || sh === "home" || sh === "family";
+    const isUprize = sh === "uprizeos" || sh === "uprize" || sh === "enterprise" || sh === "spatial";
+    const isFairies = sh === "fairies" || sh === "fairiesos" || sh === "fairies.space" || sh === "hpc" || sh === "cluster" || sh === "server";
+    const isAith = !isHearth && !isUprize && !isFairies;
 
     const map = [
       ["modeHearth", isHearth && !isZen, "✿ HomeOS"],
       ["modeAitheros", isAith && !isZen, "◈ AitherOS"],
       ["modeUprizeos", isUprize && !isZen, "▲ UprizeOS"],
+      ["modeFairies", isFairies && !isZen, "✦ FAIRIES"],
       ["modeZen", isZen, "✦ Zen Mode"],
     ];
     for (const [id, active, baseLbl] of map) {
@@ -406,6 +409,10 @@
   });
   document.getElementById("modeUprizeos")?.addEventListener("click", async () => {
     await api.setUiShell?.("uprizeos");
+    closeSelf();
+  });
+  document.getElementById("modeFairies")?.addEventListener("click", async () => {
+    await api.setUiShell?.("fairies");
     closeSelf();
   });
   document.getElementById("modeZen")?.addEventListener("click", async () => {

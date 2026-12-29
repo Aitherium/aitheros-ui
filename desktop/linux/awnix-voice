@@ -451,6 +451,28 @@ PY
     fi
     tts_url="${AWVOICE_TTS_URL:-$(load_voice_cfg_field tts_url)}"
 
+    if [ -z "$voice" ] || [ -z "$speed" ] || [ -z "$exag" ]; then
+        _py_tp=$(voice_python)
+        _tp_vals=$("$_py_tp" - "$SCRIPT_DIR" <<'PY' 2>/dev/null || true
+import pathlib, sys
+for d in (pathlib.Path(sys.argv[1]), pathlib.Path.home() / ".local" / "bin"):
+    if (d / "awnix_os_control.py").is_file():
+        sys.path.insert(0, str(d))
+        import awnix_os_control as aoc
+        tp = aoc.get_tier_voice_profile()
+        print(f"{tp.get('voice_id', 'chatterbox:aither')}\t{tp.get('tts_speed', tp.get('speed', 1.0))}\t{tp.get('tts_exaggeration', tp.get('exaggeration', 0.45))}")
+        break
+PY
+        )
+        if [ -n "$_tp_vals" ]; then
+            _tp_v=$(printf '%s' "$_tp_vals" | cut -f1)
+            _tp_s=$(printf '%s' "$_tp_vals" | cut -f2)
+            _tp_e=$(printf '%s' "$_tp_vals" | cut -f3)
+            [ -n "$voice" ] || voice="$_tp_v"
+            [ -n "$speed" ] || speed="$_tp_s"
+            [ -n "$exag" ] || exag="$_tp_e"
+        fi
+    fi
     [ -n "$voice" ] || voice="chatterbox:aither"
     [ -n "$speed" ] || speed="1.0"
     [ -n "$exag" ] || exag="0.5"
@@ -1000,6 +1022,28 @@ else:
 
 run_os_action() {
     ensure_wayland_env
+    # Tier-0 unified OS Control Registry (<50ms deterministic, tier-safe, confirmation + undo aware)
+    py=$(voice_python)
+    if _os_reply=$("$py" - "$SCRIPT_DIR" "$1" <<'PY' 2>/dev/null
+import pathlib, sys
+script_dir, utt = pathlib.Path(sys.argv[1]), sys.argv[2]
+for d in (script_dir, pathlib.Path.home() / ".local" / "bin"):
+    if (d / "awnix_os_control.py").is_file():
+        sys.path.insert(0, str(d))
+        import awnix_os_control as aoc
+        res = aoc.get_default_engine().dispatch_utterance(
+            utt, source="awnix-voice", capture="ptt", speaker_verified=True
+        )
+        if isinstance(res, dict) and res.get("matched") and res.get("spoken_reply"):
+            print(res["spoken_reply"])
+            raise SystemExit(0)
+        raise SystemExit(1)
+raise SystemExit(1)
+PY
+    ) && [ -n "$_os_reply" ]; then
+        printf '%s\n' "$_os_reply"
+        return 0
+    fi
     low=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
     posture_bin=$(command -v awnix-posture 2>/dev/null || printf '%s' "$HOME/.local/bin/awnix-posture")
 
@@ -1567,9 +1611,43 @@ ask_reply_text() {
     bat_pct=$(cat /sys/class/power_supply/BAT*/capacity 2>/dev/null | head -n1)
     [ -n "$bat_pct" ] && bat_info="${bat_pct}%" || bat_info="AC"
     act_win=$(hyprctl activewindow 2>/dev/null | awk -F": " "/title:/ {print \$2; exit}" | head -c 80)
-    reply=$("$py" - "$MODEL_PORT" "$prompt" "$cur_posture" "$mem_avail" "$HISTORY_JSON" "$now_local" "$bat_info" "$act_win" <<'PY' 2>/dev/null
+    reply=$("$py" - "$MODEL_PORT" "$prompt" "$cur_posture" "$mem_avail" "$HISTORY_JSON" "$now_local" "$bat_info" "$act_win" "$SCRIPT_DIR" <<'PY' 2>/dev/null
 import json, os, pathlib, re, sys, time, urllib.request
-port, prompt, posture, mem, hist_file, now_local, bat_info, act_win = sys.argv[1:9]
+port, prompt, posture, mem, hist_file, now_local, bat_info, act_win, script_dir = sys.argv[1:10]
+for _d in (pathlib.Path(script_dir), pathlib.Path.home() / ".local" / "bin"):
+    if _d.is_dir() and str(_d) not in sys.path:
+        sys.path.insert(0, str(_d))
+tier_hint = ""
+tier_id = None
+try:
+    import awnix_os_control as _aoc
+    _tp = _aoc.get_tier_voice_profile()
+    tier_id = _tp.get("tier")
+    tier_hint = str(_tp.get("system_prompt_hint") or "").strip()
+except Exception:
+    pass
+chat_url = f"http://127.0.0.1:{port}/v1/chat/completions"
+chosen_model = os.environ.get("AWNIX_VOICE_MODEL", "").strip()
+if not chosen_model:
+    try:
+        import awnix_model_router as _amr
+        _rt = _amr.select_route("voice_turn", os_tier=tier_id, needs_audio=False)
+        if isinstance(_rt, dict) and _rt.get("ok") and _rt.get("chat_url") and _rt.get("model"):
+            chat_url = str(_rt["chat_url"])
+            chosen_model = str(_rt["model"])
+    except Exception:
+        pass
+if not chosen_model:
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=0.45) as _mr:
+            _md = json.loads(_mr.read().decode("utf-8"))
+            _rows = _md.get("data") or []
+            if _rows and isinstance(_rows[0], dict) and _rows[0].get("id"):
+                chosen_model = str(_rows[0]["id"])
+    except Exception:
+        pass
+if not chosen_model:
+    chosen_model = "aithercore-14b-omni"
 hp = pathlib.Path(hist_file)
 turns = []
 try:
@@ -1579,11 +1657,12 @@ try:
             turns = [t for t in (hd.get("turns") or []) if t.get("role") in ("user", "assistant") and t.get("content")][-16:]
 except Exception:
     turns = []
+persona_line = tier_hint or "You are Aither (spelled A-I-T-H-E-R), the Prime Spirit running locally on this device."
 msgs = [
     {
         "role": "system",
         "content": (
-            f"You are Aither (spelled A-I-T-H-E-R), the Prime Spirit running locally on this device. "
+            f"{persona_line} "
             f"Live system state — Local time: {now_local}. Battery: {bat_info}. Free RAM: {mem}. Posture: {posture}. "
             + (f"Active window: {act_win}. " if act_win else "")
             + "You have direct access to the local clock and system state above — use them when asked. "
@@ -1594,7 +1673,7 @@ msgs = [
 msgs.extend(turns)
 msgs.append({"role": "user", "content": prompt})
 payload = {
-    "model": os.environ.get("AWNIX_VOICE_MODEL", "aitherbits-4b-v3-omni"),
+    "model": chosen_model,
     "messages": msgs,
     "max_tokens": 140,
     "temperature": 0.2,
@@ -1604,7 +1683,7 @@ payload = {
     "priority": "interactive",
 }
 req = urllib.request.Request(
-    f"http://127.0.0.1:{port}/v1/chat/completions",
+    chat_url,
     data=json.dumps(payload).encode("utf-8"),
     headers={
         "Content-Type": "application/json",
@@ -1949,6 +2028,16 @@ stop_and_process() {
             sleep 0.25
         fi
     fi
+    _mic_py=$(voice_python)
+    "$_mic_py" - "$SCRIPT_DIR" <<'PY' >/dev/null 2>&1 || true
+import pathlib, sys
+for d in (pathlib.Path(sys.argv[1]), pathlib.Path.home() / ".local" / "bin"):
+    if (d / "awnix_os_control.py").is_file():
+        sys.path.insert(0, str(d))
+        import awnix_os_control as aoc
+        aoc.release_mic_lock("awnix-voice")
+        break
+PY
 
     if [ -f "$WATCH_PID_FILE" ]; then
         wpid=$(cat "$WATCH_PID_FILE" 2>/dev/null || true)
@@ -2041,6 +2130,17 @@ cmd_toggle() {
     pw-record --format=s16 --rate=16000 --channels=1 "$WAV_FILE" >/dev/null 2>&1 &
     rec_pid=$!
     echo "$rec_pid" > "$PID_FILE"
+    # Claim shared mic-floor lock so fairy-voice & awdive yield cleanly during PTT capture
+    _mic_py=$(voice_python)
+    "$_mic_py" - "$SCRIPT_DIR" "$rec_pid" <<'PY' >/dev/null 2>&1 || true
+import pathlib, sys
+for d in (pathlib.Path(sys.argv[1]), pathlib.Path.home() / ".local" / "bin"):
+    if (d / "awnix_os_control.py").is_file():
+        sys.path.insert(0, str(d))
+        import awnix_os_control as aoc
+        aoc.acquire_mic_lock("awnix-voice", ttl_s=35.0, pid=int(sys.argv[2]))
+        break
+PY
     set_state "listening"
     note "Listening... speak and pause (${SILENCE_S}s) to send, or press Alt+V."
 

@@ -84,6 +84,7 @@ OBSIDIAN = {
 PREFIXES = {
     ">": "command",
     "?": "ask",
+    "!": "drive",
     "@": "spirit",
     "=": "calc",
     ":": "emoji",
@@ -95,6 +96,7 @@ PREFIX_LABELS = {
     "all": "ALL",
     "command": "> CMD",
     "ask": "? ASK",
+    "drive": "! DRIVE",
     "spirit": "@ SPIRIT",
     "calc": "= CALC",
     "emoji": ": ICON",
@@ -217,7 +219,8 @@ QUICK_CONTROLS: List[Dict[str, str]] = [
     {"id": "ctrl-aithermail", "title": "AitherMail (:8205 — Sovereign Email)", "subtitle": "Read, search, triage & send email via local AitherMail + Proton Bridge", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-open-app https://127.0.0.1:8205/ aither-mail"},
     {"id": "ctrl-salescompel", "title": "SalesCompel CRM (OccupySaaS)", "subtitle": "Launch open-source sovereign CRM workspace via A2UI", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-a2ui-host launch --app salescompel"},
     {"id": "ctrl-zeroauthy", "title": "ZeroAuthy IdP (Self-Hosted OIDC / MFA)", "subtitle": "Launch self-hosted identity & SSO admin console via A2UI", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-a2ui-host launch --app zeroauthy"},
-    {"id": "ctrl-awdive", "title": "awdive — Spatial 3D Workspace (:9452)", "subtitle": "Launch awdive spatial companion & desktop surface", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awdive"},
+    {"id": "ctrl-awdive", "title": "awdive — Voice & Vision Screen Agent (:9452)", "subtitle": "Toggle real-time hands-free computer-use & Guide Mode overlay (Ctrl+Space)", "group": "Quick Controls", "kind": "agent", "cmd": "~/.local/bin/awdive toggle"},
+    {"id": "ctrl-context-inspect", "title": "Context Inspector — Privacy Shield, Scope & Undo Ledger", "subtitle": "Inspect active window scope, redacted clipboard, token budget, pin/reset & rollback", "group": "Quick Controls", "kind": "action", "cmd": "awnix-palette --context"},
     {"id": "ctrl-awcode", "title": "AwCode — Agentic Coding Shell", "subtitle": "Launch AwCode / awsh coding terminal in AitherShell", "group": "Quick Controls", "kind": "agent", "cmd": "~/.local/bin/awdesk terminal --awsh --title 'AwCode'"},
     {"id": "ctrl-awdk-stack", "title": "awdk & awnode — Native aw* Stack Console", "subtitle": "Inspect adk, awnode, awsh-agent/harness, awm, awgit, awrise, and all installed aw* bricks", "group": "Quick Controls", "kind": "agent", "cmd": "~/.local/bin/awdesk terminal --title 'awnode · aw* Stack' --cmd 'awnix-agent-status 2>/dev/null || true; echo; adk --version'"},
     {"id": "ctrl-clipboard", "title": "Clipboard History (Super+V)", "subtitle": "Browse, search, pin, and paste Wayland clipboard history", "group": "Quick Controls", "kind": "action", "cmd": "awnix-palette --clipboard"},
@@ -1960,6 +1963,97 @@ def verify_extension_preflight(
     }
 
 
+def _context_envelope_mod() -> Any:
+    try:
+        sib = str(Path(__file__).resolve().parent)
+        if sib not in sys.path:
+            sys.path.insert(0, sib)
+        import awnix_context_envelope as _ce  # type: ignore[import-not-found]
+        return _ce
+    except Exception:
+        return None
+
+
+def _model_router_mod() -> Any:
+    try:
+        sib = str(Path(__file__).resolve().parent)
+        if sib not in sys.path:
+            sys.path.insert(0, sib)
+        import awnix_model_router as _mr  # type: ignore[import-not-found]
+        return _mr
+    except Exception:
+        return None
+
+
+_HOMEOS_HIDDEN_KEYWORDS: Tuple[str, ...] = (
+    "osint", "lora", "molora", "powershell", "pwsh", "darkmatter", "dark matters",
+    "microsec", "threatfeed", "awdk", "awnode", "awcode", "demiurge", "stratagem",
+    "mmo hotbar", "fusion center", "aithernet", "salescompel", "zeroauthy", "beadspace",
+    "awxr", "wol", "wake-on-lan", "company brain",
+)
+
+HOMEOS_QUICK_CONTROLS: List[Dict[str, str]] = [
+    {"id": "home-gobbonet", "title": "GobboNet — Private Family Assistant", "subtitle": "Ask questions or plan family tasks 100% locally on this device", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-gobbonet"},
+    {"id": "home-guide", "title": "Guide Me on This Screen", "subtitle": "Gentle visual highlights showing where to click (never auto-clicks)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awdive guide"},
+    {"id": "home-spaces", "title": "HomeOS Family Spaces", "subtitle": "Open Dinner Planner, Study Helper, Budget & Journal spaces", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/aither-desktop set-ui hearth --open"},
+    {"id": "home-artcraft", "title": "ArtCraft — Creative Drawing & Studio", "subtitle": "Create artwork, stories, and family projects locally", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-artcraft"},
+    {"id": "home-files", "title": "Files & Photos", "subtitle": "Browse documents, downloads, and family photos", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-strata-files"},
+    {"id": "home-browser", "title": "Web Browser", "subtitle": "Browse the web safely", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-open-browser"},
+    {"id": "home-read", "title": "Read Aloud", "subtitle": "Speak copied or highlighted text gently", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-agent-do --read-clipboard"},
+    {"id": "home-calm", "title": "Calm Mode", "subtitle": "Quiet notifications and reduce screen motion", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-calm toggle"},
+    {"id": "home-notes", "title": "Notes & Scratchpad", "subtitle": "Quick family notes stored privately on this computer", "group": "Quick Controls", "kind": "action", "cmd": "awnix-palette --notes"},
+    {"id": "home-settings", "title": "Sound, Wi-Fi & Screen Settings", "subtitle": "Adjust volume, brightness, Wi-Fi, and accessibility", "group": "Quick Controls", "kind": "action", "cmd": "awnix-settings"},
+]
+
+FAIRIES_QUICK_CONTROLS: List[Dict[str, str]] = [
+    {"id": "fairies-hpc", "title": "FAIRIES HPC Compute Plane — GPU & 3FS Topology", "subtitle": "Inspect supercomputer cluster nodes, GPUs, 3FS storage & MoLoRA pools", "group": "Cluster Ops", "kind": "action", "cmd": "~/.local/bin/awnix-mission-control --view fleet"},
+    {"id": "fairies-workos", "title": "FAIRIES Control Plane — WorkOS & AitherIdentity Fleet", "subtitle": "Manage enrolled UprizeOS workstations, SSO/SCIM & cluster audit logs", "group": "Cluster Ops", "kind": "action", "cmd": "~/.local/bin/awnix-a2ui-host launch --app zeroauthy"},
+    {"id": "fairies-forge", "title": "Model Forge & Cartridge Tiers", "subtitle": "Manage resident models, MoLoRA cartridges & live mesh inference lanes", "group": "Cluster Ops", "kind": "action", "cmd": "~/.local/bin/awnix-model-forge"},
+    {"id": "fairies-mesh", "title": "AitherMesh Peer Telemetry & Failover", "subtitle": "Inspect peer health, RTT latency & live model capacity", "group": "Cluster Ops", "kind": "action", "cmd": "~/.local/bin/awnix-mesh-pill --open"},
+]
+
+
+def _is_hidden_in_homeos(item: Dict[str, str]) -> bool:
+    hay = f"{item.get('id', '')} {item.get('title', '')} {item.get('subtitle', '')}".lower()
+    return any(tok in hay for tok in _HOMEOS_HIDDEN_KEYWORDS)
+
+
+def build_contextual_group(
+    envelope: Optional[Dict[str, Any]] = None,
+    *,
+    home: Optional[Path] = None,
+    tier_override: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Build a tier- and active-window-aware contextual suggestions group for the top of the palette."""
+    ce = _context_envelope_mod()
+    if ce is None:
+        return None
+    try:
+        env = envelope if isinstance(envelope, dict) else ce.capture_context_envelope(
+            source_surface="palette",
+            home=home,
+            tier_override=tier_override,
+            include_clipboard=True,
+        )
+        items = ce.suggest_actions_for_context(env)
+        if not items:
+            return None
+        focus = env.get("focus") if isinstance(env.get("focus"), dict) else {}
+        tier = str(env.get("tier") or "aitheros")
+        app_lbl = str(focus.get("app_class") or "").strip()
+        if tier == "hearth":
+            lbl = "For This Screen"
+        elif tier == "fairies":
+            lbl = "Cluster Ops"
+        elif app_lbl and not focus.get("sensitive"):
+            lbl = f"For {app_lbl}"
+        else:
+            lbl = "For This App"
+        return {"id": "contextual", "label": lbl, "items": items}
+    except Exception:
+        return None
+
+
 def build_catalog(
     *,
     bindings_path: Optional[Path] = None,
@@ -1968,8 +2062,21 @@ def build_catalog(
     extensions_home: Optional[Path] = None,
     include_bundled_extensions: bool = True,
     extensions_bundled_dir: Optional[Path] = None,
+    os_tier: Optional[str] = None,
 ) -> List[Dict[str, str]]:
+    ce = _context_envelope_mod()
+    eff_tier = ce.normalize_tier(os_tier) if (ce is not None and os_tier is not None) else (str(os_tier or "").strip().lower() or None)
     items: List[Dict[str, str]] = []
+    if eff_tier == "hearth":
+        for q in HOMEOS_QUICK_CONTROLS:
+            items.append({**q, "badge": "HOME", "dispatch": "exec"})
+        for a in load_desktop_apps(app_dirs):
+            if not _is_hidden_in_homeos(a):
+                items.append({**a, "badge": "APP"})
+        return items
+    if eff_tier == "fairies":
+        for fq in FAIRIES_QUICK_CONTROLS:
+            items.append({**fq, "badge": "HPC", "dispatch": "exec"})
     for r in load_rolodex_items(cfg_dir=rolodex_cfg_dir):
         deck_name = str(r.get("deck") or "App")
         items.append({
@@ -2037,9 +2144,10 @@ def search_grouped(
     *,
     cap: int = CAP,
     file_items: Optional[Sequence[Dict[str, str]]] = None,
+    contextual_group: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, str, List[Dict[str, Any]]]:
     mode, term = parse_query(query)
-    if mode in ("command", "ask", "spirit", "calc", "emoji"):
+    if mode in ("command", "ask", "drive", "spirit", "calc", "emoji"):
         return mode, term, []
     if mode == "files":
         hits = list(file_items) if file_items is not None else search_files(term)
@@ -2048,7 +2156,7 @@ def search_grouped(
         return mode, term, cap_groups([{"id": "files", "label": "Files", "items": hits}], cap=max(cap, 40))
     h_scores = _habit_scores_map() if not term else {}
     buckets: Dict[str, List[Tuple[int, int, Dict[str, str]]]] = {}
-    order = ("Rolodex", "Quick Controls", "Extensions", "Apps", "Keybindings", "Capture", "Themes", "System")
+    order = ("Cluster Ops", "Rolodex", "Quick Controls", "Extensions", "Apps", "Keybindings", "Capture", "Themes", "System")
     for idx, item in enumerate(catalog):
         score = fuzzy_score(term, item["title"], item.get("subtitle", ""), item.get("keywords", ""))
         if score <= 0:
@@ -2057,6 +2165,8 @@ def search_grouped(
         buckets.setdefault(grp, []).append((score, idx, item))
     ordered_groups = list(order) + [g for g in sorted(buckets) if g not in order and g != "Files"]
     raw_groups: List[Dict[str, Any]] = []
+    if not term and isinstance(contextual_group, dict) and contextual_group.get("items"):
+        raw_groups.append(contextual_group)
     for grp in ordered_groups:
         rows = buckets.get(grp)
         if not rows:
@@ -2119,17 +2229,82 @@ def run_item(item: Dict[str, str]) -> int:
     return 0
 
 
-def ask_local_model(prompt: str) -> str:
+def _discover_palette_local_model(base_v1_url: str, fallback: str = "aithercore-14b-omni") -> str:
+    try:
+        base = base_v1_url.split("/v1/", 1)[0].rstrip("/")
+        with urllib.request.urlopen(f"{base}/v1/models", timeout=1.0) as resp:
+            doc = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        rows = doc.get("data") if isinstance(doc, dict) else None
+        if isinstance(rows, list) and rows and isinstance(rows[0], dict):
+            mid = str(rows[0].get("id") or "").strip()
+            if mid:
+                return mid
+    except Exception:
+        pass
+    return fallback
+
+
+def ask_local_model(
+    prompt: str,
+    *,
+    include_context: bool = True,
+    os_tier: Optional[str] = None,
+    home: Optional[Path] = None,
+    context_envelope: Optional[Dict[str, Any]] = None,
+) -> str:
     port = os.environ.get("AWNIX_MODEL_PORT", "10000")
     url = f"http://127.0.0.1:{port}/v1/chat/completions"
+    model_id = ""
+    max_tokens = 256
+    ce = _context_envelope_mod()
+    eff_tier = (
+        ce.normalize_tier(os_tier)
+        if (ce is not None and os_tier is not None)
+        else (ce.read_active_tier(home=home) if ce is not None else "aitheros")
+    )
+
+    mr = _model_router_mod()
+    if mr is not None and callable(getattr(mr, "select_route", None)):
+        try:
+            route = mr.select_route("palette_ask", os_tier=eff_tier, home=home)
+            if isinstance(route, dict) and route.get("ok") and route.get("chat_url") and route.get("model"):
+                url = str(route["chat_url"])
+                model_id = str(route["model"])
+                max_tokens = int(route.get("max_tokens") or 256)
+        except Exception:
+            pass
+    if not model_id:
+        model_id = _discover_palette_local_model(url)
+
+    user_content = str(prompt or "").strip()
+    if include_context and ce is not None:
+        try:
+            env = context_envelope if isinstance(context_envelope, dict) else ce.capture_context_envelope(
+                source_surface="palette",
+                home=home,
+                tier_override=eff_tier,
+                include_clipboard=True,
+            )
+            fenced = ce.fence_context_for_prompt(env, max_chars=700)
+            if fenced:
+                user_content = f"{fenced}\n\nQuestion: {user_content}"
+        except Exception:
+            pass
+
+    sys_msg = (
+        "You are GobboNet on HomeOS. Answer in warm, plain, jargon-free English."
+        if eff_tier == "hearth"
+        else "You are Aither on awnix. Answer concisely in plain text using active context when helpful."
+    )
     payload = {
-        "model": "bonsai-selfhost",
+        "model": model_id,
         "messages": [
-            {"role": "system", "content": "You are Aither on awnix. Answer concisely in plain text."},
-            {"role": "user", "content": prompt},
+            {"role": "system", "content": sys_msg},
+            {"role": "user", "content": user_content},
         ],
-        "max_tokens": 240,
+        "max_tokens": max_tokens,
         "temperature": 0.2,
+        "chat_template_kwargs": {"enable_thinking": False},
     }
     req = urllib.request.Request(
         url,
@@ -2142,30 +2317,65 @@ def ask_local_model(prompt: str) -> str:
         msg = (data.get("choices") or [{}])[0].get("message") or {}
         return (msg.get("content") or "").strip() or "(empty reply)"
     except (urllib.error.URLError, OSError, ValueError, TimeoutError) as exc:
-        return f"Local model on :{port} did not answer ({exc}). Use Super+A for awsh."
+        return f"Local model ({model_id}) did not answer ({exc}). Use Super+A for awsh."
+
+
+def drive_with_context(
+    goal: str,
+    *,
+    mode: Optional[str] = None,
+    os_tier: Optional[str] = None,
+    home: Optional[Path] = None,
+    awdive_url: str = "http://127.0.0.1:9452",
+) -> Dict[str, Any]:
+    """Dispatch `! <goal>` from Palette directly to awdive (:9452) with redacted ContextEnvelope v1."""
+    ce = _context_envelope_mod()
+    if ce is None:
+        return {"ok": False, "error": "awnix_context_envelope unavailable"}
+    env = ce.capture_context_envelope(
+        source_surface="palette",
+        home=home,
+        tier_override=os_tier,
+        include_clipboard=True,
+    )
+    return ce.dispatch_awdive(
+        goal,
+        mode=mode,
+        context=env,
+        tier=env.get("tier"),
+        base_url=awdive_url,
+    )
 
 
 def read_theme_palette(home: Optional[Path] = None) -> Dict[str, str]:
-    """Return active Aitherium / UprizeOS / Custom Tenant Engineering Dark Glass tokens from darkglass-live.json."""
+    """Return active 4-tier (HomeOS / AitherOS / UprizeOS / FAIRIES) Dark Glass tokens from desktop.json + darkglass-live.json."""
     h = home or Path.home()
     pal = dict(OBSIDIAN)
-    pal["accent"] = "#00E5FF"
+    pal["accent"] = "#6EA8FE"
     pal["kicker_brand"] = "AITHER"
     pal["kicker_glyph"] = "◈"
     try:
-        desk_p = h / ".config/awnix/desktop.json"
-        if desk_p.is_file():
-            desk = json.loads(desk_p.read_text(encoding="utf-8", errors="ignore"))
+        desk_cands = [p for p in (h / ".config/aither/desktop.json", h / ".config/awnix/desktop.json") if p.is_file()]
+        desk_cands.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        if desk_cands:
+            desk = json.loads(desk_cands[0].read_text(encoding="utf-8", errors="ignore"))
             if isinstance(desk, dict):
-                sh_low = str(desk.get("ui_shell") or "").strip().lower()
-                if sh_low in ("uprizeos", "uprize", "activity"):
+                sh_low = str(desk.get("ui_shell") or desk.get("os_tier") or "").strip().lower()
+                if sh_low in ("hearth", "homeos", "home", "family", "seed"):
+                    pal["accent"] = "#F4A261"
+                    pal["accent_alt"] = "#E07A5F"
+                    pal["deep"] = "#040303"
+                    pal["surface"] = "#0D0A08"
+                    pal["kicker_brand"] = "HOMEOS"
+                    pal["kicker_glyph"] = "✿"
+                elif sh_low in ("uprizeos", "uprize", "activity", "enterprise"):
                     pal["accent"] = "#10B981"
                     pal["accent_alt"] = "#F97316"
                     pal["deep"] = "#080A0C"
                     pal["surface"] = "#141920"
                     pal["kicker_brand"] = "UPRIZEOS"
                     pal["kicker_glyph"] = "▲"
-                elif sh_low in ("fairies", "fairiesos", "fairies.space", "hpc"):
+                elif sh_low in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "server"):
                     pal["accent"] = "#E8B04A"
                     pal["accent_alt"] = "#38BDF8"
                     pal["deep"] = "#040610"
@@ -3934,10 +4144,11 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
             chip.remove_css_class("obsidian-chip")
             chip.remove_css_class("obsidian-chip-active")
             chip.add_css_class("obsidian-chip" if mode == "all" else "obsidian-chip-active")
-            if mode in ("command", "ask", "spirit"):
+            if mode in ("command", "ask", "drive", "spirit"):
                 prompt_hint = {
                     "command": f"Run `{term or '...'}` in AitherShell",
-                    "ask": f"Ask local model: {term or '...'}",
+                    "ask": f"Ask local model (with active context): {term or '...'}",
+                    "drive": f"Act on screen via awdive: {term or '...'}",
                     "spirit": f"Send to Spirit / awsh: {term or '...'}",
                 }[mode]
                 r = Gtk.ListBoxRow()
@@ -4050,7 +4261,8 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
                 return
 
             cached_hits = cached_file_hits.get(term) if len(term) >= 3 else None
-            _, _, groups = search_grouped(raw_text, catalog, file_items=cached_hits)
+            ctx_grp = build_contextual_group() if not term else None
+            _, _, groups = search_grouped(raw_text, catalog, file_items=cached_hits, contextual_group=ctx_grp)
             first_selectable: List[Optional[Gtk.ListBoxRow]] = [None]
             for grp in groups:
                 _render_group(grp, first_selectable)
@@ -4139,6 +4351,20 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
                         GLib.idle_add(lambda: (output_lbl.set_text(ans), False)[1])
 
                     threading.Thread(target=worker, daemon=True).start()
+                elif mode == "drive":
+                    output_lbl.set_text("Dispatching to awdive with redacted context…")
+                    output_lbl.set_visible(True)
+
+                    def drive_worker() -> None:
+                        res = drive_with_context(term)
+                        msg = (
+                            f"awdive ({res.get('mode', 'drive')}): {term}"
+                            if res.get("ok")
+                            else f"awdive unavailable: {res.get('error') or 'offline'}"
+                        )
+                        GLib.idle_add(lambda: (output_lbl.set_text(msg), False)[1])
+
+                    threading.Thread(target=drive_worker, daemon=True).start()
 
         listbox.connect("row-activated", lambda _lb, row: activate_row(row))
         entry.connect("changed", lambda _e: populate())
@@ -6353,6 +6579,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--clipboard", action="store_true", help="open directly in clipboard history view")
     ap.add_argument("--notes", action="store_true", help="open directly in scratchpad & notes view")
     ap.add_argument("--voice", action="store_true", help="open directly in Voice Studio (select, clone & tune)")
+    ap.add_argument("--context", action="store_true", help="inspect active ContextEnvelope v1 (privacy, scope, budget, pins)")
+    ap.add_argument("--context-pin", default=None, help="pin awdive window scope (e.g. antigravity) or 'clear'")
+    ap.add_argument("--context-reset", action="store_true", help="reset awdive context pins & rolling turn summary")
+    ap.add_argument("--rollback", action="store_true", help="safely undo the most recent reversible awdive action")
+    ap.add_argument("--json", action="store_true", help="emit JSON output for headless context/inspection commands")
     ap.add_argument("--auto-paste", action="store_true", help="paste into previously active window")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--print-actions", action="store_true")
@@ -6361,6 +6592,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = ap.parse_args(argv)
     if args.self_test:
         return self_test()
+    if args.context:
+        ce = _context_envelope_mod()
+        if ce is None:
+            print("awnix_context_envelope unavailable", file=sys.stderr)
+            return 1
+        env = ce.capture_context_envelope(source_surface="palette", include_clipboard=True, include_awdive=True)
+        print(json.dumps(env, indent=2) if args.json else ce.inspect_context_text(env))
+        return 0
+    if args.context_pin is not None:
+        ce = _context_envelope_mod()
+        if ce is None:
+            return 1
+        pin_arg = str(args.context_pin).strip()
+        res = ce.pin_awdive_context(clear=True) if pin_arg.lower() == "clear" else ce.pin_awdive_context(window=pin_arg)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if args.context_reset:
+        ce = _context_envelope_mod()
+        if ce is None:
+            return 1
+        res = ce.reset_awdive_context(clear_pins=True)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if args.rollback:
+        ce = _context_envelope_mod()
+        if ce is None:
+            return 1
+        res = ce.rollback_awdive_action()
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
     if args.auto_paste:
         return 0 if paste_into_active_window() else 1
     if args.rolodex and args.list:

@@ -111,6 +111,13 @@ def clipboard_config_path(override: Optional[Path] = None) -> Path:
     return base / "awnix" / "clipboard.json"
 
 
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
 def secret_marker_path(override: Optional[Path] = None) -> Path:
     if override is not None:
         return Path(override)
@@ -457,10 +464,74 @@ def _make_preview(text: str) -> str:
     return compact[: PREVIEW_LEN - 3] + "..."
 
 
-def _prune_history(conn: sqlite3.Connection) -> None:
-    conn.execute(
+def secret_status(
+    *,
+    marker_path: Optional[Path] = None,
+    now: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Return structured active secret-clipboard status for Context Envelope & Action Bar consumers."""
+    ts = time.time() if now is None else float(now)
+    marker = read_secret_marker(marker_path=marker_path, now=ts)
+    if not marker:
+        return {"active": False, "kind": "", "sha256": "", "remaining_s": 0}
+    exp = _safe_float(marker.get("expires_at"), ts)
+    return {
+        "active": True,
+        "kind": str(marker.get("kind") or "secret"),
+        "sha256": str(marker.get("sha256") or "")[:16],
+        "remaining_s": max(0, int(round(exp - ts))),
+    }
+
+
+def _is_awdive_paste_suppressed(*, suppress_path: Optional[Path] = None, now: Optional[float] = None) -> bool:
+    """Return True when awdive just injected clipboard text (<1.5s ago) to avoid polluting history."""
+    if suppress_path is not None:
+        sp = Path(suppress_path)
+    else:
+        rt = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+        base = Path(rt) if rt else Path(f"/run/user/{os.getuid()}")
+        sp = base / "awdive-paste-suppress.ts"
+    if not sp.is_file():
+        return False
+    ts = time.time() if now is None else float(now)
+    try:
+        raw = float(sp.read_text(encoding="utf-8", errors="ignore").strip() or "0")
+    except (OSError, ValueError):
+        return False
+    return 0.0 <= (ts - raw) < 1.5
+
+
+def _unlink_orphan_clipboard_images(
+    removed_contents: Sequence[str],
+    remaining_contents: Sequence[str],
+    *,
+    data_dir: Optional[Path] = None,
+) -> int:
+    """Unlink image files inside clipboard-images/ that are no longer referenced by any history row."""
+    imd = images_dir(data_dir).resolve()
+    still_referenced = {str(c) for c in remaining_contents if isinstance(c, str)}
+    removed = 0
+    for content in removed_contents:
+        if not is_image_content(content) or content in still_referenced:
+            continue
+        raw_p = content[len(IMAGE_PREFIX):].strip()
+        if not raw_p:
+            continue
+        try:
+            cand = Path(raw_p).resolve()
+            # Only unlink managed files inside clipboard-images/ (never touch ~/Screenshots or external files!)
+            if cand.parent == imd and cand.is_file():
+                cand.unlink(missing_ok=True)
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def _prune_history(conn: sqlite3.Connection, *, data_dir: Optional[Path] = None) -> int:
+    to_drop = conn.execute(
         """
-        DELETE FROM history
+        SELECT id, content FROM history
         WHERE pinned = 0
           AND id NOT IN (
               SELECT id FROM history WHERE pinned = 0
@@ -468,7 +539,16 @@ def _prune_history(conn: sqlite3.Connection) -> None:
           )
         """,
         (MAX_HISTORY,),
-    )
+    ).fetchall()
+    if not to_drop:
+        return 0
+    drop_ids = [int(r["id"]) for r in to_drop]
+    drop_contents = [str(r["content"] or "") for r in to_drop]
+    placeholders = ",".join("?" for _ in drop_ids)
+    conn.execute(f"DELETE FROM history WHERE id IN ({placeholders})", drop_ids)
+    rem_rows = conn.execute("SELECT content FROM history WHERE content LIKE ?", (f"{IMAGE_PREFIX}%",)).fetchall()
+    rem_contents = [str(r["content"] or "") for r in rem_rows]
+    return _unlink_orphan_clipboard_images(drop_contents, rem_contents, data_dir=data_dir)
 
 
 def store_text(
@@ -480,10 +560,13 @@ def store_text(
     strip_tracking: Optional[bool] = None,
     marker_path: Optional[Path] = None,
     cfg_path: Optional[Path] = None,
+    suppress_path: Optional[Path] = None,
 ) -> Optional[int]:
-    """Store clipboard text deduplicated by SHA-256; return row id or None if blank/secret."""
+    """Store clipboard text deduplicated by SHA-256; return row id or None if blank/secret/suppressed."""
     text = text.encode("utf-8", errors="replace").decode("utf-8")
     if not text or not text.strip():
+        return None
+    if _is_awdive_paste_suppressed(suppress_path=suppress_path):
         return None
     cfg = load_clipboard_config(cfg_path)
     use_secret_guard = cfg["secret_guard"] if secret_guard is None else bool(secret_guard)
@@ -526,17 +609,7 @@ def store_text(
             """,
             (digest, text, preview, now, now),
         )
-        conn.execute(
-            """
-            DELETE FROM history
-            WHERE pinned = 0
-              AND id NOT IN (
-                  SELECT id FROM history WHERE pinned = 0
-                  ORDER BY updated_at DESC, id DESC LIMIT ?
-              )
-            """,
-            (MAX_HISTORY,),
-        )
+        _prune_history(conn, data_dir=data_dir)
         conn.commit()
         row = conn.execute("SELECT id FROM history WHERE sha256 = ?", (digest,)).fetchone()
         rid = int(row["id"]) if row else None
@@ -608,7 +681,7 @@ def store_image_bytes(
             """,
             (digest, content, preview, ts, ts),
         )
-        _prune_history(conn)
+        _prune_history(conn, data_dir=data_dir)
         conn.commit()
         row = conn.execute("SELECT id FROM history WHERE sha256 = ?", (digest,)).fetchone()
         rid = int(row["id"]) if row else None

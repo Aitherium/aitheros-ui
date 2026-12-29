@@ -1483,6 +1483,21 @@ test("syncCloudShellPrefs converges stale GargBot/command Windows state to newer
     const stAfter = await setShell(null, "uprizeos");
     assert.equal(stAfter.ui_shell, "uprizeos");
     assert.equal(stAfter.layout_mode, "command");
+
+    // Tier 4 FAIRIES parity: normalizeUiShell & setUiShell preserve fairies + ui_mode="fairies"
+    const stFairies = await setShell(null, "hpc");
+    assert.equal(stFairies.ui_shell, "fairies");
+    assert.equal(stFairies.layout_mode, "command");
+    const desktopFairies = JSON.parse(fs.readFileSync(path.join(tmpHome, ".config", "awnix", "desktop.json"), "utf8"));
+    assert.equal(desktopFairies.ui_shell, "fairies");
+    assert.equal(desktopFairies.ui_mode, "fairies");
+
+    // Workspace menu & topbar surfaces expose all 4 tiers including FAIRIES
+    const wsMenuHtml = fs.readFileSync(path.join(__dirname, "encasing-shell-workspace-menu.html"), "utf8");
+    assert.match(wsMenuHtml, /id="modeFairies"/);
+    assert.match(wsMenuHtml, /setUiShell\?\.\("fairies"\)/);
+    const topbarHtml = fs.readFileSync(path.join(__dirname, "encasing-shell-topbar.html"), "utf8");
+    assert.match(topbarHtml, /modeName = "FAIRIES"/);
   } finally {
     await sh.shutdown();
     try { fs.rmSync(tmpHome, { recursive: true, force: true }); } catch { /* ignore */ }

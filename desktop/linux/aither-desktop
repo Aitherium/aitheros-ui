@@ -278,13 +278,13 @@ def normalize_progression_stage(target: str, current_shell: str = "hearth") -> s
         cur = "aitheros"
 
     t = str(target or "").strip().lower()
-    if t in ("hearth", "home", "seed", "family", "aither-hearth", "1"):
+    if t in ("hearth", "homeos", "home", "seed", "family", "aither-hearth", "1"):
         return "hearth"
-    if t in ("aitheros", "pro", "command", "expanded", "classic", "power", "2"):
+    if t in ("aitheros", "pro", "command", "expanded", "workstation", "classic", "power", "2"):
         return "aitheros"
-    if t in ("uprizeos", "uprize", "spatial", "3d", "activity", "new", "3"):
+    if t in ("uprizeos", "uprize", "enterprise", "business", "spatial", "3d", "activity", "new", "3"):
         return "uprizeos"
-    if t in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc", "4"):
+    if t in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "server", "server-os", "awnix-hpc", "4"):
         return "fairies"
     idx = PROGRESSION_STAGE_ORDER.index(cur) if cur in PROGRESSION_STAGE_ORDER else 0
     if t == "next":
@@ -1106,27 +1106,66 @@ def save_workspace_record(
     return ws_record
 
 
+try:
+    import awnix_tier_profiles as _tier_profiles
+except Exception:
+    _tier_profiles = None
+
+
 PROGRESSION_STAGES["fairies"] = {
     "stage": 4,
     "id": "fairies",
     "ui_shell": "fairies",
     "glyph": "✦",
     "label": "FAIRIES",
-    "role": "HPC",
+    "role": "Server & HPC",
     "default_ai": "awzeal-cluster",
     "default_ai_label": "awzeal-core · 3FS KV · MoLoRA",
     "default_ai_url": "http://127.0.0.1:47942",
     "hpc_url": "http://127.0.0.1:47942/hpc",
     "web_url": "https://fairies.space/",
     "default_services": ["awnix-hearth-desktop.service"],
-    "capabilities": ["hpc_cluster", "awzeal_3fs", "molora", "pxe_bootc", "cluster_estimator"],
-    "tagline": "Tier 4 HPC · Supercomputer Cluster OS (fairies.space)",
-    "description": "FAIRIES (fairies.space) HPC Supercomputer Cluster OS — local Living Cluster Desktop, /hpc Topology & Estimator, awzeal-3fs KV & MoLoRA receipts",
+    "capabilities": ["server_control_plane", "workos_fleet_host", "hpc_cluster", "awzeal_3fs", "molora", "pxe_bootc", "cluster_estimator"],
+    "tagline": "Tier 4 · FAIRIES Server & Supercomputer Cluster OS (Control Plane + HPC Fabric)",
+    "description": "FAIRIES (fairies.space) Server & Supercomputer Cluster OS — Control Plane (AitherIdentity/WorkOS enrollment, Secrets, Registry) + HPC Compute Plane (/hpc Estimator, awzeal-3fs KV & MoLoRA)",
     "preset": "fairies",
     "accent": "#e8b04a",
     "accent_alt": "#38bdf8",
     "bottom_clearance_px": 0,
 }
+
+if _tier_profiles is not None:
+    try:
+        for _tid in PROGRESSION_STAGE_ORDER:
+            _tp = _tier_profiles.get_tier_profile(_tid)
+            _st = PROGRESSION_STAGES.get(_tid)
+            if isinstance(_st, dict) and isinstance(_tp, dict):
+                for _k in (
+                    "level", "target_user", "domain", "planes", "companion_fairies_note",
+                    "default_apps", "hidden_surfaces", "flagship_demo_flow",
+                    "actionbar_profile", "model_policy_profile", "voice_ctrl_profile",
+                ):
+                    if _k in _tp:
+                        _st[_k] = copy.deepcopy(_tp[_k])
+                if _tid == "uprizeos":
+                    _st["tagline"] = str(_tp.get("tagline") or _st["tagline"])
+                    _st["description"] = str(_tp.get("description") or _st["description"])
+                    _st["capabilities"] = list(_tp.get("capabilities") or _st.get("capabilities") or [])
+    except Exception:
+        pass
+
+
+def _is_custom_tenant_locked_cfg(cfg: Dict[str, Any]) -> bool:
+    slug = str(cfg.get("slug") or "").strip().lower()
+    tenant = str(cfg.get("tenant") or cfg.get("tenant_id") or "").strip().lower()
+    brand = str(cfg.get("brand") or "").strip().lower()
+    if slug and slug not in ("aitherium", "aither", "aitheros", "platform", "local", "uprize", "uprizeos", "hearth", "fairies"):
+        return True
+    if "garg" in tenant or "garg" in brand:
+        return True
+    if tenant and tenant not in ("", "local", "tnt_aitherium", "aitherium", "platform", "tnt_uprize", "uprize", "tnt_hearth", "tnt_fairies"):
+        return True
+    return False
 
 
 def resolve_brand_info(cfg: Optional[Dict[str, Any]] = None, *, home: Optional[Path] = None) -> Dict[str, Any]:
@@ -5432,6 +5471,42 @@ def create_daemon_server(
     def _is_trusted_origin(origin: str) -> bool:
         return bool(_allowed_origin(origin))
 
+    def _get_os_control(server_port: Optional[int] = None) -> Tuple[Any, Any]:
+        """Lazily load `awnix_os_control` and return `(module, OSControlEngine)` bound to this server."""
+        mod = state.get("_os_control_mod")
+        if mod is None:
+            try:
+                _here = str(Path(__file__).resolve().parent)
+                if _here not in sys.path:
+                    sys.path.insert(0, _here)
+                import awnix_os_control as _aoc  # type: ignore
+
+                mod = _aoc
+                state["_os_control_mod"] = mod
+            except Exception:
+                return None, None
+        eff_port = int(server_port or port or IPC_PORT)
+        eng_key = f"_os_engine_{eff_port}"
+        eng = state.get(eng_key)
+        if eng is None:
+            eff_h_os = (
+                eff_cfg_path.parent.parent.parent
+                if (eff_cfg_path.parent.name in ("awnix", "aither") and eff_cfg_path.parent.parent.name == ".config")
+                else HOME
+            )
+            eff_rt_os = (eff_h_os / ".local" / "state" / "awnix" / "rt") if eff_h_os != HOME else None
+            eng = mod.OSControlEngine(
+                actuators=mod.SystemActuators(
+                    home=eff_h_os,
+                    rt_dir=eff_rt_os,
+                ),
+                desktop_url=f"http://127.0.0.1:{eff_port}",
+                home=eff_h_os,
+                rt_dir=eff_rt_os,
+            )
+            state[eng_key] = eng
+        return mod, eng
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             return
@@ -5603,6 +5678,31 @@ def create_daemon_server(
                         "applied_gen": state["applied_gen"],
                     }
                 self._send(200, json.dumps(body).encode())
+            elif path == "/tiers":
+                with lock:
+                    eff_h_tiers = (
+                        eff_cfg_path.parent.parent.parent
+                        if (eff_cfg_path.parent.name == "awnix" and eff_cfg_path.parent.parent.name == ".config")
+                        else HOME
+                    )
+                    if _tier_profiles is not None:
+                        body = _tier_profiles.build_tiers_payload(cfg=state["config"], home=eff_h_tiers)
+                    else:
+                        st_p = get_progression_stage_status(state["config"])
+                        body = {
+                            "ok": True,
+                            "version": "1.0.0",
+                            "active": st_p["stage"],
+                            "active_index": st_p["stage_index"],
+                            "layout_mode": st_p["layout_mode"],
+                            "zen": st_p["zen"],
+                            "order": st_p["order"],
+                            "current": st_p["current"],
+                            "tiers": st_p["stages"],
+                        }
+                    body["apply_gen"] = state["apply_gen"]
+                    body["applied_gen"] = state["applied_gen"]
+                self._send(200, json.dumps(body).encode())
             elif path == "/mem-status":
                 body = get_memory_pressure_status()
                 body["last_relief"] = _MEM_GUARD_STATE.get("last_result")
@@ -5610,6 +5710,20 @@ def create_daemon_server(
             elif path == "/darkglass-themes.css":
                 css = DARKGLASS_CSS.read_text(encoding="utf-8") if DARKGLASS_CSS.is_file() else render_darkglass_css(resolve_theme_dict(state["config"]))
                 self._send(200, css.encode("utf-8"), "text/css; charset=utf-8")
+            elif path in ("/os/controls", "/os/state", "/os/receipts/latest"):
+                os_mod, os_eng = _get_os_control(self._server_port())
+                if os_mod is None or os_eng is None:
+                    self._send(503, b'{"ok":false,"error":"os control registry unavailable"}')
+                    return
+                import urllib.parse as _up
+
+                raw_q = self.path.split("?", 1)[1] if "?" in self.path else ""
+                q_map = {k: v[-1] for k, v in _up.parse_qs(raw_q, keep_blank_values=False).items() if v}
+                if "tier" not in q_map:
+                    with lock:
+                        q_map["tier"] = str(state["config"].get("ui_shell") or "aitheros")
+                code, body = os_mod.handle_http_os_request("GET", path, query=q_map, engine=os_eng)
+                self._send(code, json.dumps(body, ensure_ascii=False).encode("utf-8"))
             else:
                 self._send(404, b'{"error":"not found"}')
 
@@ -5708,6 +5822,19 @@ def create_daemon_server(
                 self._send(200, json.dumps(res).encode())
                 return
 
+            if path in ("/os/control", "/os/confirm", "/os/undo"):
+                os_mod, os_eng = _get_os_control(self._server_port())
+                if os_mod is None or os_eng is None:
+                    self._send(503, b'{"ok":false,"error":"os control registry unavailable"}')
+                    return
+                req_payload = dict(data)
+                if not req_payload.get("tier"):
+                    with lock:
+                        req_payload["tier"] = str(state["config"].get("ui_shell") or "aitheros")
+                code, body = os_mod.handle_http_os_request("POST", path, body=req_payload, engine=os_eng)
+                self._send(code, json.dumps(body, ensure_ascii=False).encode("utf-8"))
+                return
+
             resp_code = 200
             resp_body: bytes = b'{"ok":true}'
 
@@ -5752,15 +5879,16 @@ def create_daemon_server(
                     if isinstance(data.get("ui_shell"), str):
                         norm_u = data["ui_shell"].strip().lower()
                         if norm_u in (
-                            "aitheros", "uprizeos", "uprize", "classic", "new", "activity", "spatial",
-                            "hearth", "family", "seed", "aither-hearth",
-                            "fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc",
+                            "aitheros", "pro", "command", "expanded", "workstation", "classic", "power",
+                            "uprizeos", "uprize", "enterprise", "business", "new", "activity", "spatial", "3d",
+                            "hearth", "homeos", "home", "family", "seed", "aither-hearth",
+                            "fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "server", "server-os", "awnix-hpc",
                         ):
-                            if norm_u in ("uprizeos", "uprize", "new", "activity", "spatial"):
+                            if norm_u in ("uprizeos", "uprize", "enterprise", "business", "new", "activity", "spatial", "3d"):
                                 new_shell = "uprizeos"
-                            elif norm_u in ("hearth", "family", "seed", "aither-hearth"):
+                            elif norm_u in ("hearth", "homeos", "home", "family", "seed", "aither-hearth"):
                                 new_shell = "hearth"
-                            elif norm_u in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc"):
+                            elif norm_u in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "server", "server-os", "awnix-hpc"):
                                 new_shell = "fairies"
                             else:
                                 new_shell = "aitheros"
@@ -5823,13 +5951,14 @@ def create_daemon_server(
                     theme_changed = isinstance(data.get("theme"), dict)
                     if theme_changed:
                         _merge_theme_patch(state["config"], data["theme"])
+                        th_acc = str((state["config"].get("theme") or {}).get("accent") or "").strip()
+                        if HEX_RE.match(th_acc) and not _is_custom_tenant_locked_cfg(state["config"]):
+                            state["config"]["accent"] = th_acc.lower()
                     elif ui_shell_changed:
                         cur_sh_new = str(state["config"].get("ui_shell") or "aitheros")
                         stage_meta = PROGRESSION_STAGES.get(cur_sh_new)
                         if stage_meta and stage_meta["preset"] in PRESETS:
-                            t_low = str(state["config"].get("tenant") or "").lower()
-                            b_low = str(state["config"].get("brand") or "").lower()
-                            if "garg" not in t_low and "garg" not in b_low:
+                            if not _is_custom_tenant_locked_cfg(state["config"]):
                                 preset_n = stage_meta["preset"]
                                 state["config"]["theme"] = {"preset": preset_n, **copy.deepcopy(PRESETS[preset_n])}
                                 state["config"]["accent"] = str(PRESETS[preset_n]["accent"])
@@ -7426,7 +7555,7 @@ def apply_ui_shell(
     """Switch the ENTIRE OS desktop theme & UI shell between AitherOS ('aitheros'), Hearth Family ('hearth'), UprizeOS ('uprizeos'), and FAIRIES HPC ('fairies')."""
     h = home or HOME
     norm = (shell or "").strip().lower()
-    if norm in ("uprize", "uprizeos", "new", "activity", "spatial"):
+    if norm in ("uprize", "uprizeos", "enterprise", "business", "new", "activity", "spatial", "3d"):
         target = "uprizeos"
         ui_mode = "activity"
         preset = "uprizeos"
@@ -7436,7 +7565,7 @@ def apply_ui_shell(
         ui_mode = "hearth"
         preset = "hearth"
         layout = "command"
-    elif norm in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc"):
+    elif norm in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "server", "server-os", "awnix-hpc"):
         target = "fairies"
         ui_mode = "fairies"
         preset = "fairies"

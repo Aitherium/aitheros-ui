@@ -42,12 +42,30 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DEFAULT_PROBE_TIMEOUT_S = 1.8
 LOCAL_TCP_TIMEOUT_S = 0.15
 LOCAL_MODELS_TIMEOUT_S = 0.45
 LOCAL_MODELS_CACHE_TTL_S = 8.0
 ROSTER_CACHE_TTL_S = 15.0
+
+BLOCKED_PROVIDERS: Set[str] = {"anthropic"}
+_BLOCKED_PROVIDER_RE = re.compile(
+    r"(?:^|[/:\s._-])(?:anthropic|claude)(?:$|[/:\s._-]|-[0-9]|sonnet|opus|haiku)",
+    re.I,
+)
+
+
+def is_blocked_provider(value: Optional[str]) -> bool:
+    """Enforce permanent AitherMesh policy blocking Anthropic/Claude providers & models."""
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return False
+    if raw in BLOCKED_PROVIDERS:
+        return True
+    if "api.anthropic.com" in raw or "anthropic/" in raw:
+        return True
+    return bool(_BLOCKED_PROVIDER_RE.search(raw))
 
 BACKEND_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 SECRET_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,95}$")
@@ -138,10 +156,13 @@ POSTURE_TO_OPENAI_MODEL_ID: Dict[str, str] = {
     "zeal-35b-128e-omni": "aitherzeal-35b-v2-128e",
     "awzeal-35b-5070": "aitherzeal-35b-5070",
     "zeal-35b-engineer": "aitherzeal-35b-engineer",
+    "aithercore-14b-omni": "aithercore-14b-omni",
     "aithercore-14b-molora": "aithercore-14b-mixed",
     "aithercore-14b-mixed": "aithercore-14b-mixed",
+    "aithercore-8b-omni": "aithercore-8b-omni",
     "aithercore-8b": "aithercore-8b-mixed",
     "aithercore-8b-mixed": "aithercore-8b-mixed",
+    "aithercore-3b-omni": "aithercore-3b-omni",
     "aithercore-3b": "aithercore-3b-ptq2",
     "aithercore-3b-mixed": "aithercore-3b-mixed",
     "skydive-4b-omni": "aitherbits-4b-v3-omni",
@@ -188,10 +209,13 @@ BUILTIN_BACKENDS: List[Dict[str, Any]] = [
         "base_url": "http://127.0.0.1:10000/v1",
         "model": _LOCAL_DEFAULT_MODEL_ID,
         "models": [
+            "aithercore-14b-omni",
             "aitherzeal-35b-v2-128e",
             "aithercore-14b-mixed",
+            "aithercore-8b-omni",
             "aithercore-8b-mixed",
             "aitherbits-4b-v3-omni",
+            "aithercore-3b-omni",
             "aithercore-3b-mixed",
             "bonsai2.5-27b",
         ],
@@ -286,6 +310,21 @@ BUILTIN_BACKENDS: List[Dict[str, Any]] = [
         "secret_key_name": "",
         "notes": "Local vLLM OpenAI-compatible inference server on :8000.",
     },
+    {
+        "id": "llamacpp",
+        "label": "llama.cpp Server (Local)",
+        "kind": "local",
+        "group": "local_mesh",
+        "provider": "llamacpp",
+        "base_url": "http://127.0.0.1:8080/v1",
+        "model": "default",
+        "models": ["default"],
+        "billing_badge": "$0 Sovereign Local",
+        "cost_label": "$0 Local",
+        "requires_key": False,
+        "secret_key_name": "",
+        "notes": "Local llama.cpp / GGUF OpenAI-compatible server on :8080.",
+    },
     # ── Cloud / BYOK ─────────────────────────────────────────────────────────
     {
         "id": "aitherium-cloud",
@@ -339,21 +378,6 @@ BUILTIN_BACKENDS: List[Dict[str, Any]] = [
         "notes": "DeepSeek V3 / R1 OpenAI-compatible API.",
     },
     {
-        "id": "anthropic",
-        "label": "Anthropic Claude",
-        "kind": "byok",
-        "group": "cloud_byok",
-        "provider": "anthropic",
-        "base_url": "https://api.anthropic.com/v1",
-        "model": "claude-sonnet-4-6",
-        "models": ["claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5"],
-        "billing_badge": "BYOK Cloud",
-        "cost_label": "BYOK",
-        "requires_key": True,
-        "secret_key_name": "ANTHROPIC_API_KEY",
-        "notes": "Anthropic Claude Messages API (BYOK key in OS keyring).",
-    },
-    {
         "id": "openai",
         "label": "OpenAI",
         "kind": "byok",
@@ -393,8 +417,8 @@ BUILTIN_BACKENDS: List[Dict[str, Any]] = [
         "model": "openrouter/auto",
         "models": [
             "openrouter/auto",
-            "anthropic/claude-sonnet-4",
             "deepseek/deepseek-r1",
+            "google/gemini-2.5-pro",
         ],
         "billing_badge": "BYOK Cloud",
         "cost_label": "BYOK",
@@ -907,20 +931,51 @@ def _read_awsettings_roster(home_dir: Path) -> List[Dict[str, Any]]:
 
 
 def _discover_mesh_peers(home_dir: Path, aither_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Discover non-loopback AitherMesh LLM endpoints from config.json and mesh_routes.json."""
+    """Discover non-loopback AitherMesh LLM endpoints from config.json, fleet_nodes.json, mesh.json, mesh.env, and mesh_routes.json."""
     discovered: Dict[str, Dict[str, Any]] = {}
-    candidate_urls: List[Tuple[str, str]] = []
+    candidate_urls: List[Tuple[str, str, str]] = []
 
     failover = aither_cfg.get("failover_inference_urls")
     if isinstance(failover, list):
         for u in failover:
             if isinstance(u, str) and u.strip():
-                candidate_urls.append(("config.json failover", u.strip()))
+                candidate_urls.append(("config.json failover", u.strip(), ""))
 
     for key in ("vision_inference_url", "peer_inference_url", "mesh_inference_url"):
         u = aither_cfg.get(key)
         if isinstance(u, str) and u.strip():
-            candidate_urls.append((f"config.json {key}", u.strip()))
+            candidate_urls.append((f"config.json {key}", u.strip(), ""))
+
+    fleet_doc = _read_json(_aither_dir(home_dir) / "fleet_nodes.json")
+    for node in (fleet_doc.get("nodes") or []):
+        if not isinstance(node, dict):
+            continue
+        nid = str(node.get("id") or "").strip().lower()
+        nlabel = str(node.get("label") or nid or "Mesh Peer").strip()
+        nurl = str(node.get("url") or "").strip()
+        if not nurl:
+            continue
+        p = urllib.parse.urlparse(nurl)
+        host = (p.hostname or "").strip()
+        if not host or host in ("127.0.0.1", "localhost", "::1"):
+            continue
+        if p.port == 10000:
+            candidate_urls.append(("fleet_nodes.json", f"http://{host}:10000/v1", f"{nlabel} (:10000)"))
+        elif "wsl" in nid or "5090" in nid:
+            candidate_urls.append(("fleet_nodes.json", f"https://{host}:8001/v1", f"{nlabel} Genesis (:8001)"))
+            candidate_urls.append(("fleet_nodes.json", f"https://{host}:8150/v1", f"{nlabel} Router (:8150)"))
+        elif "spark" in nid or "dgx" in nid:
+            candidate_urls.append(("fleet_nodes.json", f"http://{host}:8124/v1", f"{nlabel} Engineer (:8124)"))
+
+    mesh_json = _read_json(_aither_dir(home_dir) / "mesh.json")
+    _, mesh_env = _read_env_file(home_dir / ".config" / "awnix" / "mesh.env")
+    host_5090 = str(mesh_env.get("AWNIX_5090_HOST") or mesh_json.get("gpu_host") or "").strip()
+    if host_5090 and host_5090 not in ("127.0.0.1", "localhost"):
+        candidate_urls.append(("mesh.env", f"https://{host_5090}:8001/v1", f"AitherMesh 5090 Genesis ({host_5090}:8001)"))
+        candidate_urls.append(("mesh.env", f"https://{host_5090}:8150/v1", f"AitherMesh 5090 Router ({host_5090}:8150)"))
+    host_spark = str(mesh_env.get("AWNIX_SPARK_HOST") or mesh_json.get("spark_host") or "").strip()
+    if host_spark and host_spark not in ("127.0.0.1", "localhost"):
+        candidate_urls.append(("mesh.env", f"http://{host_spark}:8124/v1", f"AitherMesh Spark ({host_spark}:8124)"))
 
     mesh_routes = _read_json(_mesh_routes_path(home_dir))
     routes = mesh_routes.get("routes")
@@ -932,9 +987,9 @@ def _discover_mesh_peers(home_dir: Path, aither_cfg: Dict[str, Any]) -> List[Dic
             if any(skip in low for skip in ("sana", "voice", "video", "blender", "media", "iris", "comfy", "dust")):
                 continue
             if any(k in low for k in ("awzeal", "llm", "inference", "router", "ollama", "vllm")):
-                candidate_urls.append((f"mesh_routes:{svc}", u.strip()))
+                candidate_urls.append((f"mesh_routes:{svc}", u.strip(), ""))
 
-    for src, raw_url in candidate_urls:
+    for src, raw_url, custom_lbl in candidate_urls:
         ok, norm_url, _, _ = validate_backend_url(raw_url, resolve_dns=False)
         if not ok or _is_loopback_url(norm_url):
             continue
@@ -948,7 +1003,7 @@ def _discover_mesh_peers(home_dir: Path, aither_cfg: Dict[str, Any]) -> List[Dic
             continue
         discovered[slug] = {
             "id": slug,
-            "label": f"AitherMesh Peer ({host}:{port})",
+            "label": custom_lbl or f"AitherMesh Peer ({host}:{port})",
             "kind": "mesh",
             "group": "local_mesh",
             "provider": "mesh",
@@ -1545,6 +1600,60 @@ def list_backends(
         reachable_count = sum(1 for i in items if i["reachable"] is True)
         configured_count = sum(1 for i in items if i["configured"])
 
+        # Enrich with canonical model-router telemetry, OS-tier policy & task-class preview
+        router_meta: Dict[str, Any] = {}
+        try:
+            import importlib.util as _ilu
+            _rmod_path = Path(__file__).resolve().parent / "awnix_model_router.py"
+            if _rmod_path.is_file():
+                _rspec = _ilu.spec_from_file_location("awnix_model_router_shared", str(_rmod_path))
+                if _rspec and _rspec.loader:
+                    _rmod = _ilu.module_from_spec(_rspec)
+                    _rspec.loader.exec_module(_rmod)
+                    _os_tier = _rmod.resolve_os_tier(home_dir)
+                    _tpol = _rmod.get_tier_policy(_os_tier, home=home_dir)
+                    _tele = _rmod.get_live_telemetry(home_dir, force=False, probe_mesh=bool(probe))
+                    router_meta = {
+                        "os_tier": _os_tier,
+                        "tier_policy": {
+                            "os_tier": _tpol.get("os_tier"),
+                            "label": _tpol.get("label"),
+                            "default_lane": _tpol.get("default_lane"),
+                            "routing_mode": _tpol.get("routing_mode"),
+                            "max_tier_auto": _tpol.get("max_tier_auto"),
+                            "allow_cloud_byok": _tpol.get("allow_cloud_byok"),
+                            "allow_mesh_burst": _tpol.get("allow_mesh_burst"),
+                            "allow_edge_workers": _tpol.get("allow_edge_workers"),
+                            "allow_microagent_swarms": _tpol.get("allow_microagent_swarms"),
+                            "vram_guard": _tpol.get("vram_guard"),
+                            "privacy_guard": _tpol.get("privacy_guard"),
+                        },
+                        "vram_telemetry": {
+                            "vram_used_mb": _tele.get("vram_used_mb"),
+                            "vram_free_mb": _tele.get("vram_free_mb"),
+                            "vram_total_mb": _tele.get("vram_total_mb"),
+                            "vram_pressure": bool(_tele.get("vram_pressure")),
+                            "gpu_leased": bool(_tele.get("gpu_leased")),
+                            "local_slots_active": _tele.get("local_slots_active", 0),
+                            "local_slots_total": _tele.get("local_slots_total", 0),
+                            "local_vision_ready": bool(_tele.get("local_vision_ready")),
+                            "local_audio_ready": bool(_tele.get("local_audio_ready")),
+                        },
+                        "task_routing_preview": [
+                            {
+                                k: _r.get(k)
+                                for k in ("task_class", "tier", "tier_name", "backend_id", "model", "cost_badge", "cloud_egress", "fallback_reason")
+                            }
+                            for _r in (
+                                _rmod.select_route(tc, os_tier=_os_tier, home=home_dir, telemetry=_tele, secret_lister=secret_lister)
+                                for tc in ("os_control", "swarm_micro", "edge_worker", "voice_turn", "computer_use_vision", "enterprise_reasoning")
+                            )
+                        ],
+                        "usage_summary": _rmod.get_usage_summary(home_dir),
+                    }
+        except Exception:
+            router_meta = {}
+
         return {
             "ok": True,
             "http_status": 200,
@@ -1559,8 +1668,10 @@ def list_backends(
             "billing_badge": billing_badge,
             "dock_badge": dock_badge,
             "local_only_enforced": bool(routing_mode == "local_only"),
+            "blocked_providers": sorted(BLOCKED_PROVIDERS),
             "routing_modes": ROUTING_MODES_META,
             "fusion_presets": FUSION_PRESETS_META,
+            **router_meta,
             "counts": {
                 "total": len(items),
                 "local_mesh": local_count,
@@ -1667,6 +1778,18 @@ def configure_backend(
                 "http_status": 400,
                 "error": "invalid_backend_id",
                 "message": "backend_id must match ^[a-z0-9][a-z0-9._-]{0,63}$",
+                "backend_id": bid,
+            }
+        if (
+            is_blocked_provider(bid)
+            or is_blocked_provider(base_url)
+            or is_blocked_provider(model)
+        ):
+            return {
+                "ok": False,
+                "http_status": 403,
+                "error": "provider_blocked",
+                "message": "Anthropic/Claude is permanently blocked across AitherMesh policy.",
                 "backend_id": bid,
             }
 
@@ -1860,6 +1983,20 @@ def switch_backend(
         cur_active = by_id.get(cur_active_id) or items[0]
         cur_mode = _infer_routing_mode(cur_active, backends_cfg, env_vals)
 
+        # Permanent mesh policy blocklist check
+        if (
+            is_blocked_provider(backend_id)
+            or is_blocked_provider(model)
+            or is_blocked_provider(fallback_backend_id)
+        ):
+            return {
+                "ok": False,
+                "http_status": 403,
+                "error": "provider_blocked",
+                "message": "Anthropic/Claude is permanently blocked across AitherMesh policy.",
+                "backend_id": str(backend_id or ""),
+            }
+
         # Validate backend_id
         if backend_id is not None and str(backend_id).strip():
             target_id = str(backend_id).strip().lower()
@@ -1991,6 +2128,7 @@ def switch_backend(
             new_acfg["inference_url"] = target["base_url"]
             if target_model:
                 new_acfg["model"] = target_model
+                new_acfg["inference_model"] = target_model
             if fallback_item:
                 new_acfg["fallback_inference_url"] = fallback_item["base_url"]
             elif "fallback_inference_url" in new_acfg and fallback_backend_id == "":
@@ -2010,6 +2148,7 @@ def switch_backend(
             }
             if target_model:
                 env_updates["AITHER_LLM_MODEL"] = target_model
+                env_updates["AITHER_MODEL"] = target_model
             e_path = _env_file_path(home_dir)
             _write_env_updates(e_path, env_updates, mode=0o600)
             updated_files.append(str(e_path))
@@ -2179,6 +2318,65 @@ def delete_custom_backend(
         }
 
 
+def route_task(
+    task_class: str = "actionbar_intent",
+    *,
+    os_tier: Optional[str] = None,
+    needs_vision: Optional[bool] = None,
+    needs_audio: Optional[bool] = None,
+    token_estimate: int = 0,
+    routing_mode: Optional[str] = None,
+    probe: bool = False,
+    home: Optional[Any] = None,
+    secret_lister: Optional[Callable[[], Set[str]]] = None,
+) -> Dict[str, Any]:
+    """Delegate task-class model routing to canonical `awnix_model_router.select_route()`."""
+    try:
+        import importlib.util as _ilu
+        rmod_path = Path(__file__).resolve().parent / "awnix_model_router.py"
+        if not rmod_path.is_file():
+            return {"ok": False, "http_status": 503, "error": "model_router_unavailable"}
+        spec = _ilu.spec_from_file_location("awnix_model_router_shared", str(rmod_path))
+        if not spec or not spec.loader:
+            return {"ok": False, "http_status": 503, "error": "model_router_unavailable"}
+        mod = _ilu.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        res = mod.select_route(
+            task_class,
+            os_tier=os_tier,
+            needs_vision=needs_vision,
+            needs_audio=needs_audio,
+            token_estimate=token_estimate,
+            routing_mode=routing_mode,
+            probe=probe,
+            home=home,
+            secret_lister=secret_lister,
+        )
+        res.setdefault("http_status", 200 if res.get("ok") else (403 if res.get("blocked") else 400))
+        return res
+    except Exception as exc:
+        return {"ok": False, "http_status": 500, "error": "route_failed", "message": str(exc)[:240]}
+
+
+def get_usage_summary(home: Optional[Any] = None) -> Dict[str, Any]:
+    """Return rolling usage, quota, worker & microswarm telemetry via awnix_model_router."""
+    try:
+        import importlib.util as _ilu
+        rmod_path = Path(__file__).resolve().parent / "awnix_model_router.py"
+        if not rmod_path.is_file():
+            return {"ok": False, "http_status": 503, "error": "router_unavailable"}
+        spec = _ilu.spec_from_file_location("awnix_model_router_shared", str(rmod_path))
+        if not spec or not spec.loader:
+            return {"ok": False, "http_status": 503, "error": "router_load_failed"}
+        mod = _ilu.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        res = mod.get_usage_summary(home=home)
+        res.setdefault("http_status", 200 if res.get("ok") else 500)
+        return res
+    except Exception as exc:
+        return {"ok": False, "http_status": 500, "error": "usage_failed", "message": str(exc)[:240]}
+
+
 # ── Self-Test (Isolated TemporaryDirectory — Never Touches Real HOME) ────────
 
 def _self_test() -> int:
@@ -2233,14 +2431,16 @@ def _self_test() -> int:
                 "aitherium-cloud",
                 "proton-lumo",
                 "deepseek",
-                "anthropic",
                 "openai",
                 "gemini",
                 "openrouter",
                 "moonshot",
-                "mesh-100-64-0-1-8124",
+                "mesh-198-51-100-10-8124",
             ):
                 assert req_id in ids, f"missing backend {req_id}"
+            assert "anthropic" not in ids, "anthropic must be permanently blocked"
+            r_blk = configure_backend("anthropic", api_key="sk-ant-test", home=thome)
+            assert r_blk["ok"] is False and r_blk["http_status"] == 403 and r_blk["error"] == "provider_blocked"
 
             # 2. SSRF protection (metadata IPs, IPv6 metadata, GCP metadata, file://, userinfo@)
             for bad_url in (

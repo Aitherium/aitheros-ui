@@ -1344,11 +1344,12 @@ def awdive_pill_payload(
     brand, ui_shell, _is_zen = _resolve_awdive_brand(st, home=home, prefer_disk=live_poll)
 
     if not st or not st.get("ok"):
+        idle_lbl = "◎ Guide" if ui_shell == "hearth" else "◎ Dive"
         return {
-            "text": "◎ Dive",
+            "text": idle_lbl,
             "class": "offline",
             "tooltip": _pango_escape(
-                f"awdive · {brand} · Standby\n"
+                f"{'Family Guide' if ui_shell == 'hearth' else 'awdive'} · {brand} · Standby\n"
                 "Left-click: Start & Open HUD (Ctrl+Space)\n"
                 "Right-click: Guide Mode (Ctrl+Shift+Space)\n"
                 "Middle-click: Voice Command (Ctrl+Alt+Space)"
@@ -1356,7 +1357,7 @@ def awdive_pill_payload(
             "running": False,
             "active": False,
             "listening": False,
-            "mode": "drive",
+            "mode": "guide" if ui_shell == "hearth" else "drive",
             "brand": brand,
             "ui_shell": ui_shell,
         }
@@ -1484,14 +1485,23 @@ def workspace_pill_payload(cfg_path: Optional[Path] = None, home: Optional[Path]
     raw_layout = str(d_cfg.get("layout_mode") or "command").strip().lower()
     if raw_layout == "zen":
         mode_glyph, mode_name = "✦", "Zen"
-    elif raw_shell in ("hearth", "family", "seed", "aither-hearth", "homeos"):
+    elif raw_shell in ("hearth", "family", "seed", "aither-hearth", "homeos", "home"):
         mode_glyph, mode_name = "✿", "HomeOS"
-    elif raw_shell in ("uprizeos", "uprize", "activity", "spatial"):
+    elif raw_shell in ("uprizeos", "uprize", "enterprise", "business", "activity", "spatial"):
         mode_glyph, mode_name = "▲", "UprizeOS"
-    elif raw_shell in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc"):
+    elif raw_shell in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "server", "server-os", "awnix-hpc"):
         mode_glyph, mode_name = "✦", "FAIRIES"
     else:
         mode_glyph, mode_name = "◈", "AitherOS"
+
+    # Optional non-blocking tier/model/context pill hint for Action Bar & Waybar tooltip parity
+    tier_extra = ""
+    try:
+        import awnix_tier_profiles as _atp
+        _tp = _atp.get_tier_profile(raw_shell or "aitheros", home=h)
+        tier_extra = f"\n{_tp.get('level', '')} · {_tp.get('tagline', '')}".strip()
+    except Exception:
+        pass
 
     ws = load_workspace_record(cfg_path=cfg_path, home=home)
     slug = str(ws.get("slug") or "local").strip().lower()
@@ -1502,10 +1512,12 @@ def workspace_pill_payload(cfg_path: Optional[Path] = None, home: Optional[Path]
             "text": f"{mode_glyph} {mode_name} ▾",
             "class": "local",
             "tooltip": _pango_escape(
-                f"{mode_name} · On This PC (Standalone)\n"
-                "Left-click: Switch Mode & Workspace · Right-click: Palette · Middle: Radial"
+                f"{mode_name} · On This PC (Standalone)"
+                + (f"\n{tier_extra}" if tier_extra else "")
+                + "\nLeft-click: Switch Mode & Workspace · Right-click: Palette · Middle: Radial"
             ),
             "workspace": "On This PC",
+            "ui_shell": raw_shell or "aitheros",
             "slug": "local",
             "tenant_id": "",
             "standalone": True,
@@ -11828,7 +11840,7 @@ def _run_workspace_menu_popup() -> int:
         act_verbs_opt = bool(d_cfg.get("activity_verbs_in_aitheros", False))
         ui_hdr = Gtk.Label()
         ui_hdr.set_xalign(0.0)
-        ui_hdr.set_markup("<span foreground='#64748B' size='x-small' weight='bold'>DESKTOP MODES · HOME ↔ COMMAND ↔ SPATIAL ↔ FAIRIES</span>")
+        ui_hdr.set_markup("<span foreground='#64748B' size='x-small' weight='bold'>4-TIER OS · HOME ↔ OPERATOR ↔ ENTERPRISE ↔ SERVER/HPC</span>")
         card.append(ui_hdr)
 
         ui_grid = Gtk.Grid()
@@ -11841,22 +11853,22 @@ def _run_workspace_menu_popup() -> int:
         is_fairies_active = is_fairies_ui and (not is_zen)
 
         btn_ui_hearth = Gtk.Button(label=("✓ " if is_hearth_active else "") + "✿ HomeOS")
-        btn_ui_hearth.set_tooltip_text("Home · Start with a seed — empty warm OLED canvas that grows only what you ask")
+        btn_ui_hearth.set_tooltip_text("Tier 1: HomeOS — Calm family desktop, zero-jargon spaces & local GobboNet")
         btn_ui_hearth.add_css_class("primary-pill" if is_hearth_active else "user-action-btn")
         btn_ui_hearth.connect("clicked", lambda *_: (_launch(f"{_lbin('aither-desktop')} set-ui hearth --open"), a.quit()))
 
         btn_ui_aith = Gtk.Button(label=("✓ " if is_aith_active else "") + "◈ AitherOS")
-        btn_ui_aith.set_tooltip_text("AitherOS · Expanded Command — same living seed shifting to cyan with MMO hotbar & rails")
+        btn_ui_aith.set_tooltip_text("Tier 2: AitherOS — Sovereign AI operator workstation, DarkGlass cockpit & awcopilot")
         btn_ui_aith.add_css_class("primary-pill" if is_aith_active else "user-action-btn")
         btn_ui_aith.connect("clicked", lambda *_: (_launch(f"{_lbin('aither-desktop')} set-ui aitheros"), a.quit()))
 
         btn_ui_up = Gtk.Button(label=("✓ " if is_uprize_active else "") + "▲ UprizeOS")
-        btn_ui_up.set_tooltip_text("Spatial · 3D Workspace — grows into UprizeOS 3D BeadSpace, Globe & Activity Rings")
+        btn_ui_up.set_tooltip_text("Tier 3: UprizeOS — Enterprise Workstation OS (WorkOS AuthKit/Radar, CRM, Backends & Spatial XR)")
         btn_ui_up.add_css_class("primary-pill" if is_uprize_active else "user-action-btn")
         btn_ui_up.connect("clicked", lambda *_: (_launch(f"{_lbin('aither-desktop')} set-ui uprizeos --open"), a.quit()))
 
         btn_ui_fairies = Gtk.Button(label=("✓ " if is_fairies_active else "") + "✦ FAIRIES")
-        btn_ui_fairies.set_tooltip_text("Tier 4 HPC · Supercomputer Cluster OS (fairies.space local desktop + /hpc Estimator)")
+        btn_ui_fairies.set_tooltip_text("Tier 4: FAIRIES — Server & Supercomputer Cluster OS (Control Plane + HPC Compute Plane)")
         btn_ui_fairies.add_css_class("primary-pill" if is_fairies_active else "user-action-btn")
         btn_ui_fairies.connect("clicked", lambda *_: (_launch(f"{_lbin('aither-desktop')} set-ui fairies --open"), a.quit()))
 

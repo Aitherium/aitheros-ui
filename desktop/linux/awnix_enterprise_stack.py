@@ -1897,12 +1897,13 @@ def skydive_dispatch(
     home: Optional[Any] = None,
     awdive_url: Optional[str] = None,
     obscura_url: Optional[str] = None,
+    context: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Unified computer-use dispatch: `awdive` (local Wayland :9452) vs `skydive` (4B-Omni + Obscura :3000)."""
     home_dir = _home(home)
     tgt = str(target or "awdive").strip().lower()
     clean_task = _clean_text(task, 1000)
-    clean_mode = mode if mode in ("guide", "drive", "observe") else "guide"
+    clean_mode = mode if mode in ("guide", "drive", "observe", "background", "dry-run") else "guide"
     if tgt not in ("awdive", "skydive"):
         return {"ok": False, "target": tgt, "error": "target must be 'awdive' or 'skydive'"}
 
@@ -1910,21 +1911,29 @@ def skydive_dispatch(
         base = _clean_url(awdive_url) or _clean_url(os.environ.get("AWDIVE_URL")) or DEFAULT_AWDIVE_URL
         h = _http("GET", f"{base}/health", home_dir, timeout=PROBE_TIMEOUT_S)
         reachable = h["status"] == 200
-        if not clean_task:
+        if not clean_task and clean_mode != "observe":
             return {
                 "ok": True,
                 "target": "awdive",
                 "task": "",
                 "url": base,
                 "engine": "awdive",
+                "mode": clean_mode,
                 "reachable": reachable,
                 "dispatched": False,
                 "result": h.get("body") if isinstance(h.get("body"), dict) else {},
                 "error": "" if reachable else (h.get("error") or "awdive_offline"),
             }
         if not reachable:
-            return {"ok": False, "target": "awdive", "task": clean_task, "url": base, "engine": "awdive", "reachable": False, "dispatched": False, "error": h.get("error") or "awdive_offline"}
-        r = _http("POST", f"{base}/drive", home_dir, payload={"goal": clean_task, "mode": clean_mode}, timeout=4.0)
+            return {"ok": False, "target": "awdive", "task": clean_task, "url": base, "engine": "awdive", "mode": clean_mode, "reachable": False, "dispatched": False, "error": h.get("error") or "awdive_offline"}
+        if clean_mode == "observe":
+            r = _http("GET", f"{base}/observe", home_dir, timeout=4.0)
+        else:
+            endpoint = f"{base}/guide" if clean_mode == "guide" else f"{base}/drive"
+            payload: Dict[str, Any] = {"goal": clean_task, "mode": clean_mode}
+            if isinstance(context, dict) and context:
+                payload["context"] = dict(context)
+            r = _http("POST", endpoint, home_dir, payload=payload, timeout=4.0)
         ok_d = r["status"] in (200, 201, 202)
         return {
             "ok": ok_d,
@@ -1932,6 +1941,7 @@ def skydive_dispatch(
             "task": clean_task,
             "url": base,
             "engine": "awdive",
+            "mode": clean_mode,
             "reachable": True,
             "dispatched": ok_d,
             "result": r.get("body") if isinstance(r.get("body"), dict) else {},

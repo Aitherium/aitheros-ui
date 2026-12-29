@@ -25,12 +25,22 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-HEARTH_ALIASES = frozenset({"hearth", "family", "seed", "aither-hearth"})
-UPRIZE_ALIASES = frozenset({"uprizeos", "uprize", "activity"})
-FAIRIES_ALIASES = frozenset({"fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc"})
+HEARTH_ALIASES = frozenset({"hearth", "homeos", "home", "family", "seed", "aither-hearth"})
+UPRIZE_ALIASES = frozenset({"uprizeos", "uprize", "enterprise", "business", "activity", "spatial"})
+FAIRIES_ALIASES = frozenset({"fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "server", "server-os", "awnix-hpc"})
+
+try:
+    _bs_self_dir = str(Path(__file__).resolve().parent)
+    if _bs_self_dir not in sys.path:
+        sys.path.insert(0, _bs_self_dir)
+    import awnix_tier_profiles as _tier_profiles
+except Exception:
+    _tier_profiles = None
 
 
 def normalize_ui_shell(raw: Any) -> str:
+    if _tier_profiles is not None:
+        return _tier_profiles.normalize_tier_id(raw, default="aitheros")
     val = str(raw or "aitheros").strip().lower()
     if val in HEARTH_ALIASES:
         return "hearth"

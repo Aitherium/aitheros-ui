@@ -734,25 +734,49 @@ def synthesize_custom_space(prompt: str, card: Dict[str, Any], *, allow_llm: boo
     ) or any(k in prompt_low for k in ("journal", "diary", "gratitude")):
         return default_space_data(card)
 
-    # Fast local LLM synthesis on :8150 with strict 2.8s timeout so UI NEVER hangs
+    # Fast local LLM synthesis via awnix_model_router (local_only in HomeOS) -> :10000 awzeal-d -> :8150 fallback
     if (
         allow_llm
         and os.environ.get("AITHER_TEST_OFFLINE") != "1"
         and os.environ.get("HEARTH_LOCAL_LLM_ENABLED", "1") != "0"
     ):
-        router_url = os.environ.get("AITHER_ROUTER_URL", "http://127.0.0.1:8150").rstrip("/")
-        r_port = int(urllib.parse.urlparse(router_url).port or 8150)
-        if _probe_port(r_port, timeout=0.08):
+        cand_endpoints: List[Tuple[str, str]] = []
+        try:
+            import awnix_model_router as _amr
+            _tier_now = str(load_active_shell_profile().get("stage") or "hearth")
+            _route = _amr.select_route("hearth_card", os_tier=_tier_now, needs_vision=False, needs_audio=False)
+            if isinstance(_route, dict):
+                _rurl = str(_route.get("base_url") or _route.get("url") or "").strip().rstrip("/")
+                _rmod = str(_route.get("model") or "").strip()
+                if _rurl:
+                    _rurl = re.sub(r"/v1(?:/chat/completions)?$", "", _rurl)
+                    cand_endpoints.append((_rurl, _rmod))
+        except Exception:
+            pass
+        _awzeal_u = os.environ.get("AWZEAL_LOCAL_URL", "http://127.0.0.1:10000").rstrip("/")
+        _router_u = os.environ.get("AITHER_ROUTER_URL", "http://127.0.0.1:8150").rstrip("/")
+        for _u in (_awzeal_u, _router_u):
+            if _u and all(existing_u != _u for existing_u, _ in cand_endpoints):
+                cand_endpoints.append((_u, os.environ.get("HEARTH_LOCAL_MODEL", "")))
+
+        for router_url, hinted_model in cand_endpoints:
+            _p_url = urllib.parse.urlparse(router_url)
+            if (_p_url.hostname or "").lower() not in ("127.0.0.1", "localhost", "::1"):
+                continue
+            r_port = int(_p_url.port or (10000 if "10000" in router_url else 8150))
+            if not _probe_port(r_port, timeout=0.08):
+                continue
             try:
-                model_id = os.environ.get("HEARTH_LOCAL_MODEL", "aitherbits-4b")
-                try:
-                    with urllib.request.urlopen(f"{router_url}/v1/models", timeout=0.35) as mr:
-                        mj = json.loads(mr.read().decode("utf-8", errors="ignore"))
-                        data_models = mj.get("data") or []
-                        if data_models and isinstance(data_models[0], dict) and data_models[0].get("id"):
-                            model_id = str(data_models[0]["id"])
-                except Exception:
-                    pass
+                model_id = hinted_model or os.environ.get("HEARTH_LOCAL_MODEL", "default")
+                if not hinted_model:
+                    try:
+                        with urllib.request.urlopen(f"{router_url}/v1/models", timeout=0.35) as mr:
+                            mj = json.loads(mr.read().decode("utf-8", errors="ignore"))
+                            data_models = mj.get("data") or []
+                            if data_models and isinstance(data_models[0], dict) and data_models[0].get("id"):
+                                model_id = str(data_models[0]["id"])
+                    except Exception:
+                        pass
 
                 sys_msg = (
                     "Return ONLY compact JSON with keys: "
@@ -808,7 +832,7 @@ def synthesize_custom_space(prompt: str, card: Dict[str, Any], *, allow_llm: boo
                             "items": clean_items,
                         }
             except Exception:
-                pass
+                continue
 
     # Deterministic, domain-aware instant local fallback
     title = str(card.get("title") or "Workspace")
@@ -1488,8 +1512,49 @@ def _rank_fairies_peer(peer: Dict[str, Any]) -> Tuple[int, int, str]:
     return (online_rank, tier, name)
 
 
+def _probe_fairies_control_plane(home: Optional[Path] = None) -> Dict[str, Any]:
+    """Probe local/live FAIRIES Server OS Control Plane (WorkOS parity: AitherIdentity, Secrets, RBAC, Audit)."""
+    base: Dict[str, Any] = {
+        "label": "FAIRIES Server OS Control Plane",
+        "mode": "local-sovereign",
+        "fairies_reachable": False,
+        "identity_url": "",
+        "enrolled_workstations": 1,
+        "services": ["AitherIdentity (WorkOS Parity)", "AitherSecrets Vault", "AitherRegistry", "AitherFlow", "AitherComet"],
+        "workos_summary": "Local sovereign bricks (awiam/awbac/awseal/awdit) ready for UprizeOS enrollment",
+    }
+    if os.environ.get("AITHER_TEST_OFFLINE") == "1":
+        return base
+    try:
+        import awnix_workos_bridge as _wb
+        st = _wb.get_status(home=home)
+        if isinstance(st, dict):
+            mode = str(st.get("mode") or "local-sovereign")
+            fsrv = st.get("fairies_server") if isinstance(st.get("fairies_server"), dict) else {}
+            ident = fsrv.get("identity") if isinstance(fsrv.get("identity"), dict) else {}
+            reachable = bool(st.get("fairies_reachable") or fsrv.get("reachable") or ident.get("live"))
+            counts = st.get("counts") if isinstance(st.get("counts"), dict) else {}
+            sso_n = int(counts.get("sso_connections") or 0)
+            iam_n = int(counts.get("principals") or counts.get("users") or 0)
+            base.update({
+                "mode": mode,
+                "fairies_reachable": reachable,
+                "identity_url": str(ident.get("url") or fsrv.get("url") or ""),
+                "sso_connections": sso_n,
+                "iam_principals": iam_n,
+                "workos_summary": (
+                    f"FAIRIES Identity LIVE · {sso_n} SSO · {iam_n} IAM principals"
+                    if reachable
+                    else f"Local sovereign bricks · {sso_n} SSO · {iam_n} IAM principals"
+                ),
+            })
+    except Exception:
+        pass
+    return base
+
+
 def build_fairies_cluster_payload(home: Optional[Path] = None) -> Dict[str, Any]:
-    """Return local FAIRIES Tier 4 HPC Cluster spec & verified silicon receipts merged with live telemetry."""
+    """Return local FAIRIES Tier 4 Server & HPC Cluster spec & verified silicon receipts merged with live telemetry."""
     snap = collect_hearth_snapshot()
     hw = _probe_local_hpc_hardware()
     mesh = snap.get("mesh") if isinstance(snap.get("mesh"), dict) else {}
@@ -1524,11 +1589,21 @@ def build_fairies_cluster_payload(home: Optional[Path] = None) -> Dict[str, Any]
     mesh_peers.sort(key=_rank_fairies_peer)
     mesh_peers = mesh_peers[:12]
     prod = _probe_production_genesis_and_veil()
+    control_plane = _probe_fairies_control_plane(home=home)
     return {
         "ok": True,
         "source": "awnix-hearth-desktop-local",
         "brand": "FAIRIES",
-        "full_name": "FAIRIES · AitherOS HPC & Supercomputer Cluster Edition (Local)",
+        "full_name": "FAIRIES · Server & Supercomputer Cluster OS (Control Plane + HPC Compute Plane)",
+        "planes": {
+            "control_plane": control_plane,
+            "compute_plane": {
+                "label": "FAIRIES HPC Supercomputer Compute Plane",
+                "online_peers": int(mesh.get("online_peers") or snap.get("online_peers") or sum(1 for p in mesh_peers if p.get("online"))),
+                "genesis_reachable": bool((prod.get("genesis") or {}).get("reachable", False)),
+            },
+        },
+        "control_plane": control_plane,
         "genesis": prod["genesis"],
         "veil": prod["veil"],
         "local_node": {
@@ -1788,6 +1863,9 @@ def resolve_hearth_action(action: str, payload: Optional[Dict[str, Any]] = None,
             "fairies-web": [str(lbin / "awnix-open-app"), "https://fairies.space/", "fairies-space"],
             "ops-board": [str(lbin / "awnix-open-app"), "http://127.0.0.1:9446/ops", "ops-board"],
             "swarm-board": [str(lbin / "awnix-open-app"), "http://127.0.0.1:9446/swarm", "swarm-board"],
+            "mission-control": [str(lbin / "awnix-open-app"), "http://127.0.0.1:9446/", "mission-control"],
+            "expeditions": [str(lbin / "awnix-open-app"), "http://127.0.0.1:9446/expeditions", "expeditions"],
+            "workos-fleet": [str(lbin / "aither-desktop"), "set-ui", "uprizeos", "--open"],
             "lock": ["hyprlock"],
         }
         return mapping.get(app)
@@ -3443,6 +3521,14 @@ class HearthLocalWebServer:
 
                 if path_clean == "/api/certifications":
                     self._send_json(build_fairies_certifications_payload())
+                    return
+
+                if path_clean == "/api/tiers":
+                    try:
+                        import awnix_tier_profiles as _atp
+                        self._send_json(_atp.build_tiers_payload(home=outer.home))
+                    except Exception:
+                        self._send_json({"ok": True, "active": outer._active_shell_profile().get("stage", "hearth"), "tiers": list(SHELL_PROFILES.values())})
                     return
 
                 # Serve static files from hearth-web/

@@ -65,6 +65,55 @@ WORLD_DIR = HOME / ".local/state/awnix/awzeal/worldmodel"
 MMPROJ = MODELS_DIR / "current-mmproj.gguf"
 
 LANES: Dict[str, Dict[str, Any]] = {
+    "aithercore-14b-omni": {
+        "id": "aithercore-14b-omni",
+        "model_id": "aithercore-14b-omni",
+        "posture": "aithercore-14b-omni",
+        "label": "AitherCore-14B Anima Omni (Vision + Audio)",
+        "detail": "AitherCore-14B-Anima-Spine-v3 · ~10.2 GiB VRAM · Pixtral Vision + Whisper Audio",
+        "engine": "awzeal-d",
+        "gguf": "AitherCore-14B-Anima-Spine-v3-Hadamard-Mixed.gguf",
+        "gguf_fallbacks": ["AitherCore-14B-Hadamard-Mixed.gguf"],
+        "mmproj": "AitherCore-14B-Pixtral-mmproj-Q8_0.gguf",
+        "extra_aliases": "aithercore-14b,aithercore-14b-anima",
+        "ctx": 8192,
+        "kv_quant": "fp16",
+        "vision": True,
+        "audio": True,
+        "vram_gib": 10.2,
+    },
+    "aithercore-8b-omni": {
+        "id": "aithercore-8b-omni",
+        "model_id": "aithercore-8b-omni",
+        "posture": "aithercore-8b-omni",
+        "label": "AitherCore-8B Omni (Vision + Audio)",
+        "detail": "AitherCore-8B-Hadamard-Mixed · ~5.2 GiB VRAM · Pixtral Vision + Whisper Audio",
+        "engine": "awzeal-d",
+        "gguf": "AitherCore-8B-Hadamard-Mixed.gguf",
+        "mmproj": "AitherCore-8B-Pixtral-mmproj-Q8_0.gguf",
+        "extra_aliases": "aithercore-8b",
+        "ctx": 8192,
+        "kv_quant": "fp16",
+        "vision": True,
+        "audio": True,
+        "vram_gib": 5.2,
+    },
+    "aithercore-3b-omni": {
+        "id": "aithercore-3b-omni",
+        "model_id": "aithercore-3b-omni",
+        "posture": "aithercore-3b-omni",
+        "label": "AitherCore-3B Omni (Fast Vision + Audio)",
+        "detail": "AitherCore-3B-Hadamard-Mixed · ~3.4 GiB VRAM · <0.7s Pixtral Vision + Whisper Audio",
+        "engine": "awzeal-d",
+        "gguf": "AitherCore-3B-Hadamard-Mixed.gguf",
+        "mmproj": "AitherCore-3B-Pixtral-mmproj-Q8_0.gguf",
+        "extra_aliases": "aithercore-3b,aither-grounder",
+        "ctx": 8192,
+        "kv_quant": "fp16",
+        "vision": True,
+        "audio": True,
+        "vram_gib": 3.4,
+    },
     "aitherzeal-35b-v2-128e": {
         "id": "aitherzeal-35b-v2-128e",
         "model_id": "aitherzeal-35b-v2-128e",
@@ -123,6 +172,7 @@ LANES: Dict[str, Dict[str, Any]] = {
         "ctx": 8192,
         "kv_quant": "tq2",
         "vision": True,
+        "audio": True,
         "vram_gib": 2.6,
     },
     "bonsai2.5-27b": {
@@ -144,6 +194,8 @@ LANES: Dict[str, Dict[str, Any]] = {
 
 # Backward-compatible aliases from legacy UI buttons / posture slugs.
 LANE_ALIASES: Dict[str, str] = {
+    "aithercore-14b-anima": "aithercore-14b-omni",
+    "aithercore-14b-anima-omni": "aithercore-14b-omni",
     "aitherzeal-35b": "aitherzeal-35b-v2-128e",
     "aitherzeal-35b-5070": "aitherzeal-35b-v2-128e",
     "zeal-35b-128e-omni": "aitherzeal-35b-v2-128e",
@@ -168,26 +220,48 @@ def normalize_lane_id(lane_id: str) -> str:
     return LANE_ALIASES.get(clean, clean)
 
 
+def _resolve_lane_gguf(mdir: pathlib.Path, meta: Dict[str, Any], min_bytes: int = 1) -> pathlib.Path:
+    """Resolve primary GGUF or an accepted fallback GGUF for a lane."""
+    primary = mdir / str(meta["gguf"])
+    if primary.is_file() and primary.stat().st_size >= min_bytes:
+        return primary
+    for alt in meta.get("gguf_fallbacks") or ():
+        cand = mdir / str(alt)
+        if cand.is_file() and cand.stat().st_size >= min_bytes:
+            return cand
+    return primary
+
+
 def read_active_lane() -> str:
+    """Resolve active local lane from the freshest valid state file (model-lane.json vs model-posture.json)."""
+    candidates: List[tuple[float, str]] = []
     sf = _state_file()
     try:
         if sf.is_file():
             d = json.loads(sf.read_text(encoding="utf-8"))
-            lane = normalize_lane_id(str(d.get("lane") or ""))
-            if lane in LANES:
-                return lane
+            if isinstance(d, dict):
+                for key in ("lane", "model_id", "posture"):
+                    lane = normalize_lane_id(str(d.get(key) or ""))
+                    if lane in LANES:
+                        candidates.append((sf.stat().st_mtime, lane))
+                        break
     except Exception:
         pass
     pf = _posture_file()
     try:
         if pf.is_file():
             d = json.loads(pf.read_text(encoding="utf-8"))
-            for key in ("model_id", "posture"):
-                cand = normalize_lane_id(str(d.get(key) or ""))
-                if cand in LANES:
-                    return cand
+            if isinstance(d, dict):
+                for key in ("model_id", "posture"):
+                    cand = normalize_lane_id(str(d.get(key) or ""))
+                    if cand in LANES:
+                        candidates.append((pf.stat().st_mtime, cand))
+                        break
     except Exception:
         pass
+    if candidates:
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        return candidates[0][1]
     return DEFAULT_LANE
 
 
@@ -223,8 +297,8 @@ def status_dict() -> Dict[str, Any]:
     min_bytes = _min_gguf_bytes()
     items: List[Dict[str, Any]] = []
     for lid, meta in LANES.items():
-        gguf_path = mdir / meta["gguf"]
-        part_path = mdir / (meta["gguf"] + ".part")
+        gguf_path = _resolve_lane_gguf(mdir, meta, min_bytes=min_bytes)
+        part_path = mdir / (gguf_path.name + ".part")
         ready = gguf_path.is_file() and gguf_path.stat().st_size >= min_bytes
         downloading = part_path.is_file()
         size_gb = round(gguf_path.stat().st_size / (1024**3), 2) if ready else (
@@ -234,6 +308,7 @@ def status_dict() -> Dict[str, Any]:
         mmproj_ready = bool(mmproj_name and (mdir / mmproj_name).is_file())
         items.append({
             **meta,
+            "gguf_resolved": gguf_path.name,
             "active": lid == active,
             "ready": ready,
             "mmproj_ready": mmproj_ready,
@@ -250,9 +325,9 @@ def switch_lane(lane_id: str, restart: bool = True, dry_run: bool = False) -> Di
     meta = LANES[resolved_id]
     mdir = _models_dir()
     min_bytes = _min_gguf_bytes()
-    gguf_name = meta["gguf"]
     label = meta["label"]
-    gguf_path = mdir / gguf_name
+    gguf_path = _resolve_lane_gguf(mdir, meta, min_bytes=min_bytes)
+    gguf_name = gguf_path.name
     if not gguf_path.is_file() or gguf_path.stat().st_size < min_bytes:
         return {
             "ok": False,
@@ -326,11 +401,11 @@ def build_serve_cmd(lane_id: Optional[str] = None) -> List[str]:
     lid = normalize_lane_id(lane_id or read_active_lane())
     meta = LANES.get(lid, LANES[DEFAULT_LANE])
     mdir = _models_dir()
-    gguf_path = mdir / meta["gguf"]
+    gguf_path = _resolve_lane_gguf(mdir, meta)
     if not gguf_path.is_file():
         lid = DEFAULT_LANE
         meta = LANES[DEFAULT_LANE]
-        gguf_path = mdir / meta["gguf"]
+        gguf_path = _resolve_lane_gguf(mdir, meta)
 
     port = str(os.environ.get("AWNIX_MODEL_PORT") or "10000")
     mmproj_name = meta.get("mmproj")
@@ -498,6 +573,12 @@ def _auto_mmproj_for_gguf(gguf_path: pathlib.Path, arch: str) -> Optional[pathli
     cands: List[str] = []
     if arch == "qwen4exp" or "aitherzeal" in name_l or "qwen4" in name_l:
         cands = ["mmproj-Qwen4-35B-A3B-Q8_0.gguf"]
+    elif "aithercore-14b" in name_l:
+        cands = ["AitherCore-14B-Pixtral-mmproj-Q8_0.gguf"]
+    elif "aithercore-8b" in name_l:
+        cands = ["AitherCore-8B-Pixtral-mmproj-Q8_0.gguf"]
+    elif "aithercore-3b" in name_l:
+        cands = ["AitherCore-3B-Pixtral-mmproj-Q8_0.gguf"]
     elif "aitherbits-4b" in name_l or "bonsai-2-4b" in name_l:
         cands = ["Ternary-Bonsai-2-4B-mmproj-Q8_0.gguf"]
     elif "bonsai-2.5-27b" in name_l:
@@ -796,6 +877,20 @@ def sync_system_active_model(
             cfg_doc["local_inference_url"] = local_url
             _atomic_write_json(cfg_path, cfg_doc)
             updated.append(str(cfg_path))
+    except Exception:
+        pass
+
+    # 5. ~/.aither/backends.json (converge local active_model)
+    try:
+        backends_path = aither_dir / "backends.json"
+        if backends_path.is_file():
+            bdoc = _read_json(backends_path)
+            active_bid = str(bdoc.get("active_backend_id") or "awzeal-local").strip().lower()
+            if active_bid in ("awzeal-local", "aither-router", "") and bdoc.get("active_model") != alias:
+                bdoc["active_model"] = alias
+                bdoc["updated_at"] = now_iso
+                _atomic_write_json(backends_path, bdoc)
+                updated.append(str(backends_path))
     except Exception:
         pass
 

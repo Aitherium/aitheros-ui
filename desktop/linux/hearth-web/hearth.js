@@ -322,10 +322,11 @@
 
   function effectiveScene() {
     if (state.scene === "mesh") return "mesh";
-    // Tier 4 FAIRIES is the sovereign HPC supercomputer cluster cockpit: always
-    // present the Compute Rack + 4-Layer Kernel Planes + Reactor HUD rather than
-    // HomeOS seed cards (preserving the user's HomeOS cards untouched for other tiers).
+    // Tier 4 FAIRIES is the sovereign Server & HPC supercomputer cluster cockpit: always
+    // present the Dual-Plane Control + Compute Rack HUD rather than HomeOS seed cards.
     if (String(state.activeTheme || "").toLowerCase() === "fairies") return "seed";
+    // Tier 2 AitherOS opens on its Calm-Obsidian Operator Launchpad unless personal spaces were toggled open.
+    if (String(state.activeTheme || "").toLowerCase() === "aitheros" && !state.aitherosShowSpaces) return "seed";
     if (state.cards.length > 0) return "cards";
     return "seed";
   }
@@ -497,13 +498,15 @@
     const isPro = mode === "aitheros";
     const isFairies = mode === "fairies";
     let title = isFairies
-      ? "FAIRIES · Frontier Artificial Intelligence Research in Ethical Sciences."
+      ? "FAIRIES · Server & Supercomputer Cluster OS."
       : (isPro
-        ? "AitherOS. Expanded from your seed."
-        : "An empty canvas. Nothing here until you ask.");
+        ? "AitherOS · Sovereign AI Operator Workstation."
+        : "Your home canvas. Calm, private, and ready to help.");
     let sub = isFairies
-      ? "Supercomputer Cluster OS · Tier 4 HPC · awnix × awsh × awdk + Aitherium · awzeal-core + awzeal-3fs KV · Certified MoLoRA"
-      : "";
+      ? "Tier 4 Dual-Plane · Server Control Plane (WorkOS/AitherIdentity) + HPC Compute Plane (awzeal-3fs KV · MoLoRA)"
+      : (isPro
+        ? "DarkGlass multi-agent command · AitherShell, awcopilot, Mission Control & companion fairies"
+        : "100% on this PC · Plain English · Zero jargon");
 
     if (state.headlineOverride) {
       title = state.headlineOverride;
@@ -2454,6 +2457,16 @@
         ? ` · AitherZero ${fab.aitherzero.playbook_count}pb`
         : "";
       hpcTelText.textContent = `FAIRIES · ${genTag}${regTag}${cometTag}${flowTag}${azTag} · ${onlinePeers} mesh`;
+    }
+
+    const cp = (cluster && cluster.control_plane) || null;
+    const plCtrl = document.getElementById("fairies-plane-control");
+    const plCtrlMeta = document.getElementById("fairies-plane-control-meta");
+    if (plCtrl && cp) {
+      plCtrl.textContent = cp.fairies_reachable ? "WORKOS LIVE" : "SOVEREIGN";
+      if (plCtrlMeta && cp.workos_summary) {
+        plCtrlMeta.textContent = String(cp.workos_summary);
+      }
     }
 
     const plComet = document.getElementById("fairies-plane-comet");
@@ -5011,6 +5024,65 @@
       setScene(effectiveScene() === "mesh" ? (state.cards.length ? "cards" : "seed") : "mesh");
     });
   }
+  const btnHpcWorkos = document.getElementById("btn-hpc-workos");
+  if (btnHpcWorkos) {
+    btnHpcWorkos.addEventListener("click", () => {
+      invokeNativeAction("app.open", { app: "workos-fleet" });
+      showToast("Opening WorkOS Control Plane (UprizeOS Fleet)...");
+    });
+  }
+  const btnAitherSpaces = document.getElementById("btn-aitheros-spaces");
+  if (btnAitherSpaces) {
+    btnAitherSpaces.addEventListener("click", () => {
+      state.aitherosShowSpaces = !state.aitherosShowSpaces;
+      btnAitherSpaces.textContent = state.aitherosShowSpaces ? "◈ Operator Launchpad" : "✿ Personal Spaces";
+      renderScene([]);
+      updateHeadline();
+    });
+  }
+  document.addEventListener("click", (e) => {
+    const famDemo = e.target.closest("[data-family-demo]");
+    if (famDemo) {
+      const prompts = {
+        recipes: "Plan tonight's family dinner with simple recipes and grocery list",
+        study: "Create a calm weekly homework and reading helper for the kids",
+        budget: "Build a simple monthly household budget and savings tracker",
+      };
+      const pr = prompts[famDemo.dataset.familyDemo] || "Create a helpful local family space";
+      if (dom.promptInput) {
+        dom.promptInput.value = pr;
+        if (dom.promptForm) dom.promptForm.requestSubmit();
+      }
+      return;
+    }
+    const famApp = e.target.closest("[data-family-app]");
+    if (famApp) {
+      togglePopover(false);
+      invokeNativeAction("app.open", { app: famApp.dataset.familyApp });
+      showToast("Opening GobboNet local companion...");
+      return;
+    }
+    const famGuide = e.target.closest("[data-family-guide]");
+    if (famGuide) {
+      setComposerMode("guide");
+      dispatchDriveAction("guide");
+      if (dom.promptInput) dom.promptInput.focus();
+      return;
+    }
+    const opApp = e.target.closest("[data-op-app]");
+    if (opApp) {
+      togglePopover(false);
+      invokeNativeAction("app.open", { app: opApp.dataset.opApp });
+      return;
+    }
+    const fCmd = e.target.closest("[data-fairies-cmd]");
+    if (fCmd) {
+      togglePopover(false);
+      if (fCmd.dataset.fairiesCmd === "open-hpc") window.location.href = "/hpc";
+      else if (fCmd.dataset.fairiesCmd === "workos-fleet") invokeNativeAction("app.open", { app: "workos-fleet" });
+    }
+  });
+
   const btnHpcVeil = document.getElementById("btn-hpc-veil");
   if (btnHpcVeil) {
     btnHpcVeil.addEventListener("click", () => {
