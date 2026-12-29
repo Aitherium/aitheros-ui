@@ -34,9 +34,38 @@ const BRAIN_PRESETS = ["flagship", "assistant", "engineer", "private"];
 const COMPANION_IDS = ["vision", "voice", "image"];
 const OS_TIERS = Object.freeze(["homeos", "aitheros", "uprizeos", "fairies"]);
 const CREATE_ACCOUNT_URL = "https://app.aitherium.com/login?mode=register";
+const DEFAULT_JOIN_SERVER_URL = "http://127.0.0.1:47940";
+const JOIN_CODE_RE = /^UPRIZE-[A-Z0-9-]{4,48}$/;
+const SAFE_ORG_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const MODEL_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const AWNIX_INSTALL_COMMAND = "irm https://aitherium.com/awnix.ps1 | iex";
 const AWNIX_ALT_INSTALL_COMMAND = "irm https://a30.run/goodbye | iex";
+
+function validateJoinServerUrl(rawUrl) {
+  const s = String(rawUrl || "").trim().replace(/\/+$/, "");
+  if (!s) return DEFAULT_JOIN_SERVER_URL;
+  if (s.length > 512 || /[\r\n\0\s]/.test(s)) {
+    throw new WizardError("invalid UprizeOS server URL", "bad_server_url");
+  }
+  let parsed;
+  try {
+    parsed = new URL(s);
+  } catch {
+    throw new WizardError("malformed UprizeOS server URL", "bad_server_url");
+  }
+  if (parsed.username || parsed.password) {
+    throw new WizardError("server URL must not contain credentials", "bad_server_url");
+  }
+  const host = String(parsed.hostname || "").toLowerCase();
+  if (!host) throw new WizardError("server URL must include a hostname", "bad_server_url");
+  if (parsed.protocol === "https:") return parsed.origin + parsed.pathname.replace(/\/+$/, "");
+  if (parsed.protocol === "http:") {
+    const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+    if (isLoopback) return parsed.origin + parsed.pathname.replace(/\/+$/, "");
+    throw new WizardError("remote UprizeOS server URLs must use https:// (http:// is allowed on loopback only)", "bad_server_url");
+  }
+  throw new WizardError("server URL must use https:// or loopback http://", "bad_server_url");
+}
 
 class WizardError extends Error {
   constructor(message, code = "wizard") {
@@ -170,6 +199,7 @@ class SetupWizard extends EventEmitter {
     this.prov = deps.provisioner || new Provisioner({ runner: deps.runner, log: (m) => this.emit("log", m) });
     this.identity = null;          // non-secret claims only
     this.sessions = null;          // {desk, awnix} device-token bodies (main process only)
+    this.orgEnrollment = null;     // non-secret UprizeOS organization enrollment summary
     this.skippedLogin = false;
     this.lastApply = null;
   }
@@ -282,6 +312,104 @@ class SetupWizard extends EventEmitter {
     }
     await this.d.openExternal(CREATE_ACCOUNT_URL);
     return { opened: true, url: CREATE_ACCOUNT_URL };
+  }
+
+  /** Verify a signed UprizeOS Join Code, install org internal CA cert, and persist awsettings GPO. */
+  async joinOrg(opts = {}) {
+    const rawCode = String(opts?.code || "").trim().toUpperCase();
+    if (!JOIN_CODE_RE.test(rawCode)) {
+      throw new WizardError("enter a valid UprizeOS Join Code (e.g. UPRIZE-ACME-XXXX-XXXX)", "bad_join_code");
+    }
+    const baseUrl = validateJoinServerUrl(opts?.serverUrl ?? opts?.server_url ?? DEFAULT_JOIN_SERVER_URL);
+    if (typeof this.d.fetchImpl !== "function") {
+      throw new WizardError("HTTP client unavailable on this host", "no_fetch");
+    }
+    let user = "user";
+    try { user = os.userInfo().username || "user"; } catch { /* fallback */ }
+    let resp;
+    try {
+      resp = await this.d.fetchImpl(`${baseUrl}/api/server/join-codes/verify`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          code: rawCode,
+          hostname: this.host(),
+          os_name: this.d.platform,
+          user,
+        }),
+      });
+    } catch (err) {
+      throw new WizardError(`could not reach UprizeOS server at ${baseUrl}: ${err?.message || err}`, "join_unreachable");
+    }
+    let data;
+    try { data = await resp.json(); } catch { data = {}; }
+    if (!resp.ok || !data || !data.ok || !data.verified) {
+      throw new WizardError(String(data?.error || `server rejected join code (HTTP ${resp.status})`), "join_rejected");
+    }
+    const orgSlug = String(data.org || "").trim().toLowerCase();
+    if (!SAFE_ORG_SLUG_RE.test(orgSlug)) {
+      throw new WizardError("server returned an invalid organization identifier", "join_invalid_org");
+    }
+    const orgName = String(data.org_name || orgSlug).trim().slice(0, 120);
+    const internalDomain = String(data.internal_domain || `${orgSlug}.internal`).trim().toLowerCase();
+    const oidcUrl = String(data.zeroauthy_oidc_url || `https://auth.${internalDomain}/.well-known/openid-configuration`).trim();
+    const oidcIssuer = String(data.zeroauthy_issuer || `https://auth.${internalDomain}`).trim();
+    const caPem = String(data.org_ca_pem || "").trim();
+    const gpo = data.gpo && typeof data.gpo === "object" ? data.gpo : {};
+
+    const f = this.d.fsImpl;
+    const cfgDir = path.join(this.d.homeDir, ".config", "awnix");
+    let caPath = "";
+    if (caPem) {
+      const trustDir = path.join(cfgDir, "org-trust");
+      caPath = path.join(trustDir, `${orgSlug}-ca.crt`);
+      f.mkdirSync(trustDir, { recursive: true });
+      const tmpCa = `${caPath}.tmp`;
+      f.writeFileSync(tmpCa, `${caPem}\n`, { encoding: "utf8", mode: 0o644 });
+      f.renameSync(tmpCa, caPath);
+    }
+
+    const gpoPath = path.join(cfgDir, "org-gpo.json");
+    const enrolledAt = new Date().toISOString();
+    f.mkdirSync(cfgDir, { recursive: true });
+    const gpoDoc = {
+      schema: "awsettings.org-gpo.v1",
+      enrolled: true,
+      org: orgSlug,
+      org_name: orgName,
+      internal_domain: internalDomain,
+      server_url: baseUrl,
+      zeroauthy_issuer: oidcIssuer,
+      zeroauthy_oidc_url: oidcUrl,
+      ca_cert_path: caPath,
+      ca_fingerprint_sha256: String(data.org_ca_fingerprint || ""),
+      include_mesh: Boolean(data.include_mesh),
+      gpo,
+      enrolled_at: enrolledAt,
+    };
+    const tmpGpo = `${gpoPath}.tmp`;
+    f.writeFileSync(tmpGpo, `${JSON.stringify(gpoDoc, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+    f.renameSync(tmpGpo, gpoPath);
+    if (this.d.platform !== "win32") {
+      try { f.chmodSync(gpoPath, 0o600); } catch { /* best effort */ }
+    }
+
+    this.orgEnrollment = {
+      enrolled: true,
+      org: orgSlug,
+      orgName,
+      internalDomain,
+      serverUrl: baseUrl,
+      zeroauthyOidcUrl: oidcUrl,
+      zeroauthyIssuer: oidcIssuer,
+      caCertPath: caPath,
+      gpoPath,
+      gpo,
+      enrolledAt,
+    };
+    this.skippedLogin = true;
+    this.identity = { username: "", email: "", suggestedName: "", via: "org-join", org: orgSlug, orgName };
+    return { ...this.orgEnrollment };
   }
 
   /** %USERPROFILE%\.aither\auth.json for adk/awsettings/AitherConnect on Windows. */
@@ -429,5 +557,6 @@ function maintenanceLock({ file = MAINT_LOCK, fsImpl = fs, now = Date.now } = {}
 module.exports = {
   SetupWizard, WizardError, ProvisionError, buildSeed, mergeAuthStore, resolveAuthProfile,
   AUTH_PROFILE_ORDER, maintenanceLock, MAINT_LOCK, BRAIN_PRESETS, COMPANION_IDS, OS_TIERS,
-  CREATE_ACCOUNT_URL, AWNIX_INSTALL_COMMAND, AWNIX_ALT_INSTALL_COMMAND,
+  CREATE_ACCOUNT_URL, DEFAULT_JOIN_SERVER_URL, JOIN_CODE_RE, validateJoinServerUrl,
+  AWNIX_INSTALL_COMMAND, AWNIX_ALT_INSTALL_COMMAND,
 };

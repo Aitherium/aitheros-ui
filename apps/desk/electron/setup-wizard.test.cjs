@@ -14,7 +14,7 @@ const path = require("node:path");
 
 const oidc = require("./desk-oidc.cjs");
 const { Provisioner, WslRunner, LocalRunner, isAwnixHost, resolveSetupTarget, TOKEN_PATH, SEED_PATH, DESK_PRESENT } = require("./awnix-provision.cjs");
-const { SetupWizard, buildSeed, mergeAuthStore, maintenanceLock, OS_TIERS, CREATE_ACCOUNT_URL, AWNIX_INSTALL_COMMAND, AWNIX_ALT_INSTALL_COMMAND } = require("./setup-wizard.cjs");
+const { SetupWizard, buildSeed, mergeAuthStore, maintenanceLock, OS_TIERS, CREATE_ACCOUNT_URL, AWNIX_INSTALL_COMMAND, AWNIX_ALT_INSTALL_COMMAND, validateJoinServerUrl } = require("./setup-wizard.cjs");
 
 const OIDC_TOKEN = "oidc-ACCESS-secret-3c1f9e";
 const DESK_TOKEN = "desk-SESSION-secret-81aa20";
@@ -973,6 +973,7 @@ test("T5-B02: setup-window IPC handlers reject foreign event.sender across all d
       "desk:setup-signin",
       "desk:setup-skip-signin",
       "desk:setup-create-account",
+      "setup:joinOrg",
       "desk:setup-apply",
       "desk:setup-restart",
       "desk:setup-verify",
@@ -1091,4 +1092,103 @@ test("OOBE polish: HTML, preload, and window security/UX contracts hold", () => 
     assert.equal(raw.includes(Buffer.from("\r\n")), false, `CRLF found in ${fname}`);
     assert.doesNotMatch(raw.toString("utf8"), /\baether/i, `forbidden spelling in ${fname}`);
   }
+});
+
+test("UprizeOS 1-Code Join Organization: URL validation, IPC contract, CA/GPO persistence, and UI tokens/CSP", async () => {
+  // 1. Strict HTTPS / loopback-HTTP URL validation
+  assert.equal(validateJoinServerUrl("https://server.acme.internal/"), "https://server.acme.internal");
+  assert.equal(validateJoinServerUrl("http://127.0.0.1:47940/"), "http://127.0.0.1:47940");
+  assert.equal(validateJoinServerUrl("http://localhost:47940"), "http://localhost:47940");
+  assert.throws(() => validateJoinServerUrl("http://evil.example.com:47940"), (e) => e.code === "bad_server_url");
+  assert.throws(() => validateJoinServerUrl("javascript:alert(1)"), (e) => e.code === "bad_server_url");
+  assert.throws(() => validateJoinServerUrl("https://user:pass@server.acme.internal"), (e) => e.code === "bad_server_url");
+
+  // 2. End-to-end joinOrg against a fake UprizeOS Server loopback bridge
+  const seenBodies = [];
+  const srv = http.createServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    if (req.method === "POST" && req.url === "/api/server/join-codes/verify") {
+      const body = JSON.parse(raw || "{}");
+      seenBodies.push(body);
+      if (body.code === "UPRIZE-ACME-GOOD-1234") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          ok: true,
+          verified: true,
+          org: "acme",
+          org_name: "Acme Corp",
+          internal_domain: "acme.internal",
+          org_ca_pem: "-----BEGIN CERTIFICATE-----\nMIIFAKECERTDATA\n-----END CERTIFICATE-----\n",
+          org_ca_fingerprint: "deadbeef1234",
+          zeroauthy_issuer: "https://auth.acme.internal",
+          zeroauthy_oidc_url: "https://auth.acme.internal/.well-known/openid-configuration",
+          gpo: { ai_routing_mode: "local_first", require_awdit: true, trust_org_ca: true, pinned_apps: ["crm-salescompel"] },
+        }));
+        return;
+      }
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: false, verified: false, error: "join code has been revoked" }));
+      return;
+    }
+    res.writeHead(404);
+    res.end("{}");
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const serverUrl = `http://127.0.0.1:${srv.address().port}`;
+  try {
+    const home = tmpHome();
+    const wiz = new SetupWizard({ runner: scriptedRunner({}), homeDir: home, platform: "linux", hostname: "eng-laptop" });
+
+    // Invalid code format rejected client-side
+    await assert.rejects(
+      wiz.joinOrg({ code: "bad-code", serverUrl }),
+      (e) => e instanceof WizardError && e.code === "bad_join_code",
+    );
+
+    // Revoked code rejected by server
+    await assert.rejects(
+      wiz.joinOrg({ code: "UPRIZE-ACME-REVK-0000", serverUrl }),
+      (e) => e instanceof WizardError && e.code === "join_rejected" && /revoked/.test(e.message),
+    );
+
+    // Valid code persists CA cert + mode-0600 org-gpo.json & marks skippedLogin=true
+    const res = await wiz.joinOrg({ code: "uprize-acme-good-1234", serverUrl });
+    assert.equal(res.enrolled, true);
+    assert.equal(res.org, "acme");
+    assert.equal(res.orgName, "Acme Corp");
+    assert.equal(res.internalDomain, "acme.internal");
+    assert.equal(res.zeroauthyOidcUrl, "https://auth.acme.internal/.well-known/openid-configuration");
+    assert.equal(wiz.skippedLogin, true);
+    assert.equal(seenBodies.at(-1).hostname, "eng-laptop");
+
+    const caFile = path.join(home, ".config", "awnix", "org-trust", "acme-ca.crt");
+    const gpoFile = path.join(home, ".config", "awnix", "org-gpo.json");
+    assert.equal(fs.existsSync(caFile), true);
+    assert.match(fs.readFileSync(caFile, "utf8"), /BEGIN CERTIFICATE/);
+    assert.equal(fs.existsSync(gpoFile), true);
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(gpoFile).mode & 0o777, 0o600);
+    }
+    const gpoDoc = JSON.parse(fs.readFileSync(gpoFile, "utf8"));
+    assert.equal(gpoDoc.org, "acme");
+    assert.equal(gpoDoc.gpo.require_awdit, true);
+  } finally {
+    await new Promise((r) => srv.close(r));
+  }
+
+  // 3. UI & IPC contract checks (0 #hex, 0 innerHTML, strict CSP, setup:joinOrg wired)
+  const html = fs.readFileSync(path.join(__dirname, "setup-window.html"), "utf8");
+  const style = (html.match(/<style>[\s\S]*?<\/style>/) || [""])[0];
+  assert.deepEqual(style.match(/#[0-9a-fA-F]{3,8}\b/g) || [], [], "zero literal #hex colors in <style>");
+  assert.doesNotMatch(html, /innerHTML/);
+  assert.match(html, /id="join-org-panel"/);
+  assert.match(html, /Join an Organization \(UprizeOS Server\)/);
+  assert.match(html, /api\.joinOrg/);
+
+  const preloadSrc = fs.readFileSync(path.join(__dirname, "setup-preload.cjs"), "utf8");
+  assert.match(preloadSrc, /joinOrg:.*ipcRenderer\.invoke\("setup:joinOrg"/);
+
+  const winSrc = fs.readFileSync(path.join(__dirname, "setup-window.cjs"), "utf8");
+  assert.match(winSrc, /ipcMain\.handle\("setup:joinOrg",\s*verb\(/);
 });

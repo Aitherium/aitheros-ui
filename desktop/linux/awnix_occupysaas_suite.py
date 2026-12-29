@@ -2079,6 +2079,9 @@ def deploy_suite(
     }
 
 
+deploy_occupysaas_suite = deploy_suite
+
+
 def list_deploy_jobs(limit: int = 25, home: Optional[Any] = None) -> Dict[str, Any]:
     """Return local deploy run ledger merged with live awrun queue items."""
     home_dir = _home(home)
