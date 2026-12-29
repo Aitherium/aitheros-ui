@@ -64,7 +64,7 @@ STRIP_W = 208
 STRIP_MARGIN_L = 8
 STRIP_GAP = 10
 THUMB_W = 186
-THUMB_H = 104
+THUMB_H = 108
 
 _RATIONAL_SCALES: Tuple[Tuple[int, int], ...] = (
     (4, 3),
@@ -751,41 +751,289 @@ def clean_app_label(cls: str, title: str, max_len: int = 24) -> Tuple[str, str]:
     return app, t
 
 
-def _thumb_path(addr: str) -> Path:
+def _thumb_path(addr: str, pid: Optional[int] = None) -> Path:
     safe = re.sub(r"[^0-9a-fA-Fx_]", "", str(addr or "none"))
+    if pid is not None and int(pid) > 0:
+        return THUMBS_DIR / f"{safe}_p{int(pid)}.png"
     return THUMBS_DIR / f"{safe}.png"
 
 
-def capture_window_thumbnail(win: Dict[str, Any]) -> Optional[Path]:
-    """Capture a crisp scaled PNG thumbnail of a visible window via `grim` (~15ms)."""
-    if not load_stage_config().get("capture_thumbnails", True):
-        return None
-    addr = str(win.get("address") or "")
+def _thumb_path_for_client(win: Dict[str, Any]) -> Path:
+    addr = str(win.get("address") or "none")
+    try:
+        pid = int(win.get("pid") or 0)
+    except (TypeError, ValueError):
+        pid = 0
+    return _thumb_path(addr, pid=pid if pid > 0 else None)
+
+
+def remove_window_thumbnails(addr: str) -> int:
+    """Remove all cached thumbnails for a closed window address so Hyprland pointer reuse never leaks stale previews."""
+    safe = re.sub(r"[^0-9a-fA-Fx_]", "", str(addr or ""))
+    if not safe or not THUMBS_DIR.is_dir():
+        return 0
+    removed = 0
+    candidates = [THUMBS_DIR / f"{safe}.png", *THUMBS_DIR.glob(f"{safe}_p*.png")]
+    for p in candidates:
+        try:
+            if p.is_file():
+                p.unlink(missing_ok=True)
+                removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def cleanup_stale_thumbnails(clients: Optional[List[Dict[str, Any]]] = None) -> int:
+    """Delete cached thumbnails for closed/non-existent windows and legacy un-PIDed files."""
+    if not THUMBS_DIR.is_dir():
+        return 0
+    if clients is None:
+        clients = hypr_json(["clients"]) or []
+    live_names = {
+        _thumb_path_for_client(c).name
+        for c in clients
+        if isinstance(c, dict) and str(c.get("address") or "").strip()
+    }
+    removed = 0
+    for p in THUMBS_DIR.glob("*.png"):
+        if p.name.endswith(".tmp.png"):
+            continue
+        if p.name not in live_names:
+            try:
+                p.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+def _union_overlap_area(
+    base: Tuple[int, int, int, int],
+    rects: List[Tuple[int, int, int, int]],
+) -> int:
+    """Exact pixel-area union of `rects` clipped inside `base = (x0, y0, x1, y1)`."""
+    bx0, by0, bx1, by1 = base
+    clipped: List[Tuple[int, int, int, int]] = []
+    xs_set = set()
+    for rx0, ry0, rx1, ry1 in rects:
+        cx0 = max(bx0, rx0)
+        cy0 = max(by0, ry0)
+        cx1 = min(bx1, rx1)
+        cy1 = min(by1, ry1)
+        if cx1 > cx0 and cy1 > cy0:
+            clipped.append((cx0, cy0, cx1, cy1))
+            xs_set.add(cx0)
+            xs_set.add(cx1)
+    if not clipped:
+        return 0
+    xs = sorted(xs_set)
+    area = 0
+    for i in range(len(xs) - 1):
+        sx0, sx1 = xs[i], xs[i + 1]
+        if sx1 <= sx0:
+            continue
+        ys = sorted((cy0, cy1) for cx0, cy0, cx1, cy1 in clipped if cx0 <= sx0 and cx1 >= sx1)
+        if not ys:
+            continue
+        cur_y0, cur_y1 = ys[0]
+        covered_y = 0
+        for ny0, ny1 in ys[1:]:
+            if ny0 <= cur_y1:
+                if ny1 > cur_y1:
+                    cur_y1 = ny1
+            else:
+                covered_y += cur_y1 - cur_y0
+                cur_y0, cur_y1 = ny0, ny1
+        covered_y += cur_y1 - cur_y0
+        area += (sx1 - sx0) * covered_y
+    return area
+
+
+def _is_other_above_win(
+    win: Dict[str, Any],
+    other: Dict[str, Any],
+    *,
+    higher_z_addrs: Optional[set[str]] = None,
+) -> bool:
+    """True when `other` sits above `win` in Hyprland stacking order and can occlude `grim` capture."""
+    other_addr = str(other.get("address") or "")
+    if higher_z_addrs and other_addr in higher_z_addrs:
+        return True
+    win_pinned = bool(win.get("pinned"))
+    other_pinned = bool(other.get("pinned"))
+    if other_pinned != win_pinned:
+        return other_pinned
+    win_float = bool(win.get("floating"))
+    other_float = bool(other.get("floating"))
+    if other_float != win_float:
+        return other_float
+    # Same stacking layer: Hyprland focusHistoryID 0 = topmost focused; lower = higher z-order.
+    win_fh_raw = win.get("focusHistoryID")
+    other_fh_raw = other.get("focusHistoryID")
+    if other_fh_raw is not None:
+        try:
+            other_fh = int(other_fh_raw)
+            win_fh = int(win_fh_raw) if win_fh_raw is not None else -1
+            if other_fh >= 0 and (win_fh < 0 or other_fh < win_fh):
+                return True
+        except (TypeError, ValueError):
+            pass
+    return False
+
+
+def compute_window_capture_rect(
+    win: Dict[str, Any],
+    clients: Optional[List[Dict[str, Any]]] = None,
+    mons: Optional[List[Dict[str, Any]]] = None,
+    *,
+    active_ws_id: Optional[int] = None,
+    higher_z_addrs: Optional[set[str]] = None,
+    max_occlusion_ratio: float = 0.12,
+) -> Optional[Tuple[int, int, int, int]]:
+    """Compute a clean, unoccluded logical `(x0, y0, w, h)` rect for `grim` capture, or `None` if occluded.
+
+    Prevents Stage Manager previews from capturing a newly opened/covering window's pixels
+    or bleeding docked side-panels into an app's thumbnail.
+    """
+    addr = str(win.get("address") or "").strip()
     if not addr:
         return None
+    if win.get("mapped") is False or bool(win.get("hidden")):
+        return None
+    win_ws_obj = win.get("workspace") if isinstance(win.get("workspace"), dict) else {}
+    win_ws_id = int(win_ws_obj.get("id") or 0) if win_ws_obj else None
+    if active_ws_id is not None and win_ws_id is not None and win_ws_id != int(active_ws_id):
+        return None
+
     at = win.get("at") or [0, 0]
     sz = win.get("size") or [0, 0]
-    mons = hypr_json(["monitors"]) or []
-    mon = next((m for m in mons if m.get("focused")), mons[0] if mons else None)
+    if len(at) < 2 or len(sz) < 2:
+        return None
+
+    if mons is None:
+        mons = hypr_json(["monitors"]) or []
+    win_mon_id = win.get("monitor")
+    mon = None
+    if win_mon_id is not None:
+        mon = next((m for m in mons if m.get("id") == win_mon_id), None)
+    if mon is None:
+        mon = next((m for m in mons if m.get("focused")), mons[0] if mons else None)
     _, mx, my, mw, mh = monitor_logical_rect(mon)
     x0 = max(mx, int(at[0]))
     y0 = max(my, int(at[1]))
     x1 = min(mx + mw, int(at[0]) + int(sz[0]))
     y1 = min(my + mh, int(at[1]) + int(sz[1]))
+    if (x1 - x0) < 80 or (y1 - y0) < 60:
+        return None
+
+    if clients:
+        occluders: List[Tuple[int, int, int, int]] = []
+        # Pass 1: Trim edge-docked shell overlays (e.g. Copilot/GobboNet sidepanel, stage strip)
+        # so docked sidebars never bleed into an app's thumbnail preview.
+        for other in clients:
+            if not isinstance(other, dict):
+                continue
+            oaddr = str(other.get("address") or "").strip()
+            if not oaddr or oaddr == addr:
+                continue
+            if other.get("mapped") is False or bool(other.get("hidden")):
+                continue
+            ows_obj = other.get("workspace") if isinstance(other.get("workspace"), dict) else {}
+            ows_id = int(ows_obj.get("id") or 0) if ows_obj else None
+            if not bool(other.get("pinned")) and win_ws_id is not None and ows_id is not None and ows_id != win_ws_id:
+                continue
+            oat = other.get("at") or []
+            osz = other.get("size") or []
+            if len(oat) < 2 or len(osz) < 2:
+                continue
+            ox0, oy0 = int(oat[0]), int(oat[1])
+            ox1, oy1 = ox0 + int(osz[0]), oy0 + int(osz[1])
+            if ox1 <= x0 or ox0 >= x1 or oy1 <= y0 or oy0 >= y1:
+                continue
+            ocls = str(other.get("class") or "")
+            if is_shell_ignored_class(ocls):
+                trimmed = False
+                if ox1 >= (x1 - 28) and ox0 > (x0 + 120):
+                    x1 = min(x1, ox0)
+                    trimmed = True
+                elif ox0 <= (x0 + 28) and ox1 < (x1 - 120):
+                    x0 = max(x0, ox1)
+                    trimmed = True
+                elif oy1 >= (y1 - 28) and oy0 > (y0 + 100):
+                    y1 = min(y1, oy0)
+                    trimmed = True
+                elif oy0 <= (y0 + 28) and oy1 < (y1 - 100):
+                    y0 = max(y0, oy1)
+                    trimmed = True
+                if trimmed:
+                    continue
+            if _is_other_above_win(win, other, higher_z_addrs=higher_z_addrs):
+                occluders.append((ox0, oy0, ox1, oy1))
+
+        w, h = x1 - x0, y1 - y0
+        if w < 80 or h < 60:
+            return None
+        if occluders:
+            covered = _union_overlap_area((x0, y0, x1, y1), occluders)
+            if (float(covered) / float(w * h)) >= max_occlusion_ratio:
+                return None
+
     w, h = x1 - x0, y1 - y0
     if w < 80 or h < 60:
         return None
+    return (x0, y0, w, h)
+
+
+def capture_window_thumbnail(
+    win: Dict[str, Any],
+    *,
+    clients: Optional[List[Dict[str, Any]]] = None,
+    mons: Optional[List[Dict[str, Any]]] = None,
+    active_ws_id: Optional[int] = None,
+    higher_z_addrs: Optional[set[str]] = None,
+) -> Optional[Path]:
+    """Capture a crisp scaled PNG thumbnail of a visible, unoccluded window via `grim` (~15ms).
+
+    Fail-closed on occlusion: if another window already sits on top of `win` (e.g., a newly
+    launched app triggering auto-park), refuses to overwrite any clean cached thumbnail with
+    polluted pixels.
+    """
+    if not load_stage_config().get("capture_thumbnails", True):
+        return None
+    addr = str(win.get("address") or "").strip()
+    if not addr:
+        return None
+    out_path = _thumb_path_for_client(win)
+    if clients is None:
+        clients = hypr_json(["clients"]) or []
+    if mons is None:
+        mons = hypr_json(["monitors"]) or []
+    if active_ws_id is None and isinstance(win.get("workspace"), dict) and win["workspace"].get("id"):
+        aw_ws = hypr_json(["activeworkspace"]) or {}
+        aw_id = int(aw_ws.get("id") or 0)
+        if aw_id > 0:
+            active_ws_id = aw_id
+    rect = compute_window_capture_rect(
+        win,
+        clients=clients,
+        mons=mons,
+        active_ws_id=active_ws_id,
+        higher_z_addrs=higher_z_addrs,
+    )
+    if rect is None:
+        return out_path if out_path.is_file() else None
+    x0, y0, w, h = rect
     THUMBS_DIR.mkdir(parents=True, exist_ok=True)
-    out_path = _thumb_path(addr)
     tmp_path = out_path.with_suffix(".tmp.png")
-    scale = max(0.18, min(0.35, float(THUMB_W * 2) / float(max(w, 1))))
+    scale = max(0.24, min(0.50, float(THUMB_W * 2) / float(max(w, 1))))
     try:
         subprocess.run(
             ["grim", "-g", f"{x0},{y0} {w}x{h}", "-s", f"{scale:.3f}", "-t", "png", str(tmp_path)],
             env=_hypr_env(),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=0.30,
+            timeout=0.35,
             check=True,
         )
         if tmp_path.is_file() and tmp_path.stat().st_size > 100:
@@ -1424,10 +1672,18 @@ def stage_workspace(
     total_strip_items = max(0, total_staged) + len(minimized_wins)
 
     # Capture thumbnails of windows about to be parked BEFORE moving them off-screen
-    # (only when staging the currently visible workspace so we never capture another WS's pixels!)
+    # (only when staging the currently visible workspace AND only if unoccluded by target_active/other windows!)
     if capture_thumbs and ws_id == active_ws_id:
         for c in to_park:
-            capture_window_thumbnail(c)
+            try:
+                capture_window_thumbnail(
+                    c,
+                    clients=clients,
+                    active_ws_id=active_ws_id,
+                    higher_z_addrs=active_set,
+                )
+            except TypeError:
+                capture_window_thumbnail(c)
 
     sw_name = stage_ws_name(ws_id)
     phase1: List[str] = list(pre_cmds)
@@ -1585,7 +1841,10 @@ def park_active_window(addr: str = "") -> Dict[str, Any]:
                     check=False,
                 )
     if ws_id == active_ws_id:
-        capture_window_thumbnail(target)
+        try:
+            capture_window_thumbnail(target, clients=clients, active_ws_id=active_ws_id)
+        except TypeError:
+            capture_window_thumbnail(target)
     sw_name = stage_ws_name(ws_id)
     cmds = _unfullscreen_cmds(target)
     cmds.append(f"dispatch movetoworkspacesilent {sw_name},address:{taddr}")
@@ -2565,10 +2824,16 @@ def _run_daemon() -> int:
                 (not autohide and strip_total > 0) or peek_active
             )
 
+            prev_active_addrs = list(state.get("active_addrs") or [])
+            new_active_addrs = [str(c["address"]) for c in active_wins]
             state["ws_id"] = ws_id
             state["staged_count"] = len(staged_wins)
             state["minimized_count"] = len(minimized_wins)
-            state["active_addrs"] = [str(c["address"]) for c in active_wins]
+            state["active_addrs"] = new_active_addrs
+            if new_active_addrs and new_active_addrs != prev_active_addrs:
+                sched_thumb = state.get("schedule_thumb")
+                if callable(sched_thumb):
+                    sched_thumb(0.85, False)
 
             if not should_show:
                 if state["visible"]:
@@ -2580,7 +2845,15 @@ def _run_daemon() -> int:
                 "ws": ws_id,
                 "auto": autohide,
                 "active": [(c.get("address"), c.get("title")) for c in active_wins],
-                "staged": [(c.get("address"), c.get("title"), _thumb_path(str(c.get("address") or "")).stat().st_mtime if _thumb_path(str(c.get("address") or "")).is_file() else 0) for c in staged_wins],
+                "staged": [
+                    (
+                        c.get("address"),
+                        c.get("pid"),
+                        c.get("title"),
+                        _thumb_path_for_client(c).stat().st_mtime_ns if _thumb_path_for_client(c).is_file() else 0,
+                    )
+                    for c in staged_wins
+                ],
                 "minimized": [(c.get("address"), c.get("title"), c.get("home_ws"), c.get("orphaned")) for c in minimized_wins],
                 "other": [(wid, [(o.get("address"), o.get("title"), o.get("staged"), o.get("minimized")) for o in items]) for wid, items in other_desktops],
             })
@@ -2639,11 +2912,13 @@ def _run_daemon() -> int:
                     tframe.add_css_class("stage-thumb-frame")
                     tframe.set_overflow(Gtk.Overflow.HIDDEN)
                     tframe.set_size_request(THUMB_W, THUMB_H)
-                    tp = _thumb_path(addr)
+                    tp = _thumb_path_for_client(c)
                     if tp.is_file():
                         pic = Gtk.Picture.new_for_filename(str(tp))
-                        pic.set_content_fit(Gtk.ContentFit.COVER)
+                        pic.set_content_fit(Gtk.ContentFit.CONTAIN)
                         pic.set_can_shrink(True)
+                        pic.set_hexpand(True)
+                        pic.set_vexpand(True)
                         pic.set_size_request(THUMB_W, THUMB_H)
                         tframe.append(pic)
                     else:
@@ -2906,6 +3181,65 @@ def _run_daemon() -> int:
             ),
         )
 
+        # Proactive clean active-window thumbnail capture (captures while topmost & unoccluded
+        # so when another app opens on top of it, the staged preview is ALREADY crisp & accurate!)
+        _thumb_lock = threading.Lock()
+        _thumb_last_ts: Dict[str, float] = {}
+        _thumb_timer_ref: List[Optional[threading.Timer]] = [None]
+
+        def _capture_active_stage_thumbs(force: bool = False) -> None:
+            if load_layout_mode() != "cascade":
+                return
+            if not load_stage_config().get("capture_thumbnails", True):
+                return
+            if not _thumb_lock.acquire(blocking=False):
+                return
+            try:
+                aw_ws_now = hypr_json(["activeworkspace"]) or {}
+                ws_now = int(aw_ws_now.get("id") or 0)
+                if ws_now <= 0:
+                    return
+                cls_now = hypr_json(["clients"]) or []
+                if _has_open_modal_on_ws(ws_now, cls_now):
+                    return
+                act_now, _ = collect_workspace_stage_state(ws_now, cls_now)
+                if not act_now:
+                    return
+                mons_now = hypr_json(["monitors"]) or []
+                now_m = time.monotonic()
+                for c in act_now[:2]:
+                    tp = _thumb_path_for_client(c)
+                    key = tp.name
+                    last_t = _thumb_last_ts.get(key, 0.0)
+                    if not force and tp.is_file() and (now_m - last_t) < 9.5:
+                        continue
+                    res = capture_window_thumbnail(
+                        c,
+                        clients=cls_now,
+                        mons=mons_now,
+                        active_ws_id=ws_now,
+                    )
+                    if res is not None and res.is_file():
+                        _thumb_last_ts[key] = time.monotonic()
+            except Exception:
+                pass
+            finally:
+                _thumb_lock.release()
+
+        def _schedule_active_thumb_capture(delay_s: float = 0.75, force: bool = False) -> None:
+            old_t = _thumb_timer_ref[0]
+            if old_t is not None:
+                try:
+                    old_t.cancel()
+                except Exception:
+                    pass
+            t = threading.Timer(max(0.15, float(delay_s)), lambda: _capture_active_stage_thumbs(force=force))
+            t.daemon = True
+            _thumb_timer_ref[0] = t
+            t.start()
+
+        state["schedule_thumb"] = _schedule_active_thumb_capture
+
         # Hyprland socket2 event watcher (single source of truth for Stage Manager + auto-raise!)
         def _socket2_watcher() -> None:
             last_addr = ""
@@ -2930,10 +3264,16 @@ def _run_daemon() -> int:
                         buf += chunk.decode("utf-8", errors="ignore")
                         while "\n" in buf:
                             line, buf = buf.split("\n", 1)
+                            if line.startswith("closewindow>>"):
+                                raw_c = line.split(">>", 1)[1].strip()
+                                if raw_c:
+                                    caddr = raw_c if raw_c.startswith("0x") else f"0x{raw_c}"
+                                    remove_window_thumbnails(caddr)
                             if line.startswith(("workspace>>", "workspacev2>>", "focusedmon>>", "fullscreen>>", "closewindow>>", "movewindow>>", "movewindowv2>>")):
                                 GLib.idle_add(lambda: (_schedule_refresh(delay_ms=55), False)[1])
                                 _notify_waybar_strip()
                                 if line.startswith(("workspace>>", "workspacev2>>")) and load_layout_mode() == "cascade":
+                                    _schedule_active_thumb_capture(delay_s=0.80)
                                     def _stage_visited_ws() -> None:
                                         time.sleep(0.10)
                                         try:
@@ -3135,6 +3475,7 @@ def _run_daemon() -> int:
                                 elif mode == "cascade":
                                     enforce_stage_on_focus(addr)
                                     GLib.idle_add(lambda: (_schedule_refresh(delay_ms=60), False)[1])
+                                    _schedule_active_thumb_capture(delay_s=0.80)
                                 _notify_waybar_strip()
                 except OSError:
                     time.sleep(1.5)
@@ -3171,6 +3512,13 @@ def _run_daemon() -> int:
             return True
 
         GLib.timeout_add(160, _autohide_peek_tick)
+
+        def _periodic_active_thumb_tick() -> bool:
+            if load_layout_mode() == "cascade":
+                threading.Thread(target=_capture_active_stage_thumbs, daemon=True).start()
+            return True
+
+        GLib.timeout_add_seconds(10, _periodic_active_thumb_tick)
 
         # IPC command handler
         def _handle_ipc_cmd(msg: Dict[str, Any]) -> Dict[str, Any]:
@@ -3315,12 +3663,14 @@ def _run_daemon() -> int:
         def _startup_auto_stage() -> None:
             time.sleep(0.18)
             try:
+                cleanup_stale_thumbnails(hypr_json(["clients"]) or [])
                 if maybe_auto_activate_stage():
                     reconcile_orphaned_stage_workspaces()
                     GLib.idle_add(lambda: (_schedule_refresh(force=True, delay_ms=40), False)[1])
                 elif load_layout_mode() == "cascade":
                     reconcile_orphaned_stage_workspaces()
                     GLib.idle_add(lambda: (_schedule_refresh(force=True, delay_ms=40), False)[1])
+                _schedule_active_thumb_capture(delay_s=0.65, force=True)
             except Exception:
                 pass
 
