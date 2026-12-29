@@ -319,6 +319,7 @@ EXTENSIONS_SUBDIR = "extensions"
 DESKTOP_GLOB = "*.desktop"
 UI_SUBDIR = "aitherone-ui"
 HEARTH_WEB_SUBDIR = "hearth-web"
+OOBE_WEB_SUBDIR = "oobe-web"
 AAC_COMMS_DST_DIR_NAME = "aither-aac"
 
 AITHERD_USER_UNIT = "aitherd-user.service"
@@ -3208,6 +3209,13 @@ def _collect_artifact_plan(
         for src in sorted(hearth_web_src_dir.iterdir()):
             if src.is_file() and not src.name.startswith("."):
                 plan.append((src, hearth_web_dst_dir / src.name, 0o644, "hearth-web", f"hearth-web/{src.name}"))
+
+    oobe_web_src_dir = source_linux_dir / OOBE_WEB_SUBDIR
+    oobe_web_dst_dir = home / ".local" / "share" / "awnix" / OOBE_WEB_SUBDIR
+    if oobe_web_src_dir.is_dir():
+        for src in sorted(oobe_web_src_dir.iterdir()):
+            if src.is_file() and not src.name.startswith("."):
+                plan.append((src, oobe_web_dst_dir / src.name, 0o644, "oobe-web", f"oobe-web/{src.name}"))
 
     shell_contract_src_dir = source_linux_dir.parent.parent / "packages" / "shell-contract"
     shell_contract_dst_dir = home / ".local" / "share" / "awnix" / "shell-contract"

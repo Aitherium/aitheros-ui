@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <!--OOBE_META-->
+  <title>Welcome to AitherOS</title>
+  <link rel="stylesheet" href="./oobe.css">
+  <script src="./oobe.js" defer></script>
+</head>
+<body data-tier="hearth" data-tenant="aitheros">
+  <div class="ambient-bg" aria-hidden="true">
+    <div class="ambient-bloom ambient-bloom-a"></div>
+    <div class="ambient-bloom ambient-bloom-b"></div>
+    <div class="ambient-grid"></div>
+  </div>
+
+  <div class="oobe-frame" id="oobe-app">
+    <header class="oobe-topbar">
+      <div class="brand-lockup">
+        <span class="brand-glyph" id="topbar-glyph" aria-hidden="true">✿</span>
+        <div class="brand-meta">
+          <span class="brand-name" id="topbar-brand">AitherOS</span>
+          <span class="brand-sub" id="topbar-tier-pill">HomeOS · First-Boot Setup</span>
+        </div>
+      </div>
+
+      <nav class="stepper" id="oobe-stepper" aria-label="Setup steps"></nav>
+
+      <div class="topbar-actions">
+        <button class="btn btn-ghost btn-sm" id="btn-skip-top" type="button" title="Finish with defaults (Esc)">Skip</button>
+      </div>
+    </header>
+
+    <main class="stage-viewport" id="stage-viewport" aria-live="polite"></main>
+
+    <footer class="oobe-dock">
+      <div class="dock-left">
+        <span class="kbd-hint" id="dock-hint">Alt+← / Alt+→ to move · Esc to skip</span>
+        <span class="dock-toast" id="dock-toast" role="status" aria-live="polite"></span>
+      </div>
+      <div class="dock-right">
+        <button class="btn btn-secondary" id="btn-back" type="button">← Back</button>
+        <button class="btn btn-primary" id="btn-next" type="button">Continue →</button>
+      </div>
+    </footer>
+  </div>
+
+  <div class="modal-backdrop hidden" id="wifi-modal" role="dialog" aria-modal="true" aria-labelledby="wifi-modal-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h2 class="modal-title" id="wifi-modal-title">Wi-Fi Networks</h2>
+          <p class="modal-sub">Connect to Wi-Fi now or stay 100% offline — your choice.</p>
+        </div>
+        <button class="btn btn-ghost btn-icon" id="btn-wifi-close" type="button" aria-label="Close Wi-Fi dialog">✕</button>
+      </div>
+      <div class="modal-toolbar">
+        <span class="status-pill" id="wifi-modal-status">Checking network…</span>
+        <div class="modal-toolbar-actions">
+          <button class="btn btn-secondary btn-sm" id="btn-wifi-rescan" type="button">Refresh</button>
+          <button class="btn btn-secondary btn-sm" id="btn-wifi-settings" type="button">Full Wi-Fi Settings</button>
+        </div>
+      </div>
+      <div class="wifi-list" id="wifi-list"></div>
+      <div class="wifi-connect-box hidden" id="wifi-connect-box">
+        <div class="wifi-connect-head">
+          <span>Connect to <strong id="wifi-target-ssid"></strong></span>
+          <button class="btn btn-ghost btn-sm" id="btn-wifi-cancel-connect" type="button">Cancel</button>
+        </div>
+        <div class="input-row">
+          <input class="field-input" id="wifi-pw-input" type="password" autocomplete="off" placeholder="Wi-Fi password (leave blank if open)">
+          <button class="btn btn-primary btn-sm" id="btn-wifi-connect-go" type="button">Connect</button>
+        </div>
+      </div>
+      <div class="inline-feedback" id="wifi-feedback"></div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop hidden" id="skip-modal" role="dialog" aria-modal="true" aria-labelledby="skip-modal-title">
+    <div class="modal-card modal-card-sm">
+      <div class="modal-head">
+        <div>
+          <h2 class="modal-title" id="skip-modal-title">Finish with defaults?</h2>
+          <p class="modal-sub">Your current choices will be saved and you can reopen Welcome &amp; Guided Tour anytime from the Launcher.</p>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button class="btn btn-secondary" id="btn-skip-cancel" type="button">Keep Setting Up</button>
+        <button class="btn btn-primary" id="btn-skip-confirm" type="button">Finish &amp; Enter Desktop</button>
+      </div>
+    </div>
+  </div>
+</body>
+</html>
