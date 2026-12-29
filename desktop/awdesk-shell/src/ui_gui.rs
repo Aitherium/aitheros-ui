@@ -19,12 +19,14 @@
 
 use crate::bridge::build_awdesk_init_script;
 use crate::browser_engines;
+use crate::browser_extensions;
 use crate::browser_parity;
 use crate::daemon::{
     aither_home, fetch_host_telemetry_cached, fetch_waiting_inbox, load_theme, save_persisted_state,
     AwdeskDaemonHandle, BrowserApiState, BrowserTabMeta,
 };
 use crate::win32_ops;
+use crate::workspace_tools;
 use global_hotkey::{
     hotkey::{Code, HotKey, Modifiers},
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
@@ -62,6 +64,7 @@ enum UserEvent {
     IpcMessage(String),
     PulseTick,
     EdgeHoverTick,
+    #[cfg_attr(not(windows), allow(dead_code))]
     MouseChordM4M5,
 }
 
@@ -94,6 +97,8 @@ struct PopoutBrowserWindow {
 
 struct NativeBrowserWindow {
     window: Window,
+    #[cfg(target_os = "linux")]
+    gtk_fixed: gtk::Fixed,
     chrome: WebView,
     sidecar: WebView,
     sidecar_open: bool,
@@ -143,6 +148,14 @@ fn resolve_aither_url(raw: &str, port: u16) -> String {
             return format!("http://127.0.0.1:{port}/aither-page/history");
         } else if p.starts_with("downloads") {
             return format!("http://127.0.0.1:{port}/aither-page/downloads");
+        } else if p.starts_with("extensions") {
+            return format!("http://127.0.0.1:{port}/aither-page/extensions");
+        } else if p.starts_with("passwords") {
+            return format!("http://127.0.0.1:{port}/aither-page/passwords");
+        } else if p.starts_with("oobe") {
+            return format!("http://127.0.0.1:{port}/oobe");
+        } else if p.starts_with("pins") || p.starts_with("boards") {
+            return format!("http://127.0.0.1:{port}/pins-board");
         } else if p.starts_with("engines") || p.starts_with("settings") {
             return format!("http://127.0.0.1:{port}/aither-page/engines");
         } else if p.starts_with("one") {
@@ -172,11 +185,48 @@ fn is_safe_launch_target(raw: &str) -> bool {
         })
 }
 
-fn build_tab_init_script(port: u16) -> String {
+fn build_tab_init_script(port: u16, profile: &str) -> String {
     let adblock_cfg = browser_parity::load_adblock();
     let adblock_js = browser_parity::build_adblock_init_script(&adblock_cfg, port);
     let page_ctx_js = browser_parity::build_this_page_extract_js(port);
+    if profile == "human" {
+        let ext_js = browser_extensions::build_extensions_init_script();
+        if !ext_js.is_empty() {
+            return format!("{adblock_js}\n{page_ctx_js}\n{ext_js}");
+        }
+    }
     format!("{adblock_js}\n{page_ctx_js}")
+}
+
+fn build_window_webview<'a>(builder: WebViewBuilder<'a>, window: &'a Window) -> wry::Result<WebView> {
+    #[cfg(target_os = "linux")]
+    {
+        use tao::platform::unix::WindowExtUnix;
+        use wry::WebViewBuilderExtUnix;
+        let vbox = window
+            .default_vbox()
+            .ok_or(wry::Error::UnsupportedWindowHandle)?;
+        builder.build_gtk(vbox)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        builder.build(window)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn build_browser_child<'a>(
+    builder: WebViewBuilder<'a>,
+    _window: &'a Window,
+    fixed: &'a gtk::Fixed,
+) -> wry::Result<WebView> {
+    use wry::WebViewBuilderExtUnix;
+    builder.build_gtk(fixed)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn build_browser_child<'a>(builder: WebViewBuilder<'a>, window: &'a Window) -> wry::Result<WebView> {
+    builder.build_as_child(window)
 }
 
 fn tab_title_from_url(url: &str) -> String {
@@ -314,14 +364,14 @@ impl NativeBrowserWindow {
         let cw = sz.width.max(480).saturating_sub(sw);
         let ch_body = sz.height.max(ch + 160).saturating_sub(ch);
 
-        let init_js = build_tab_init_script(self.port);
+        let init_js = build_tab_init_script(self.port, clean_profile);
         let proxy_tab = self.proxy.clone();
         let ctx = match clean_profile {
             "agent" => &mut self.agent_ctx,
             "private" => &mut self.private_ctx,
             _ => &mut self.human_ctx,
         };
-        if let Ok(wv) = WebViewBuilder::with_web_context(ctx)
+        let wv_builder = WebViewBuilder::with_web_context(ctx)
             .with_url(target)
             .with_initialization_script(&init_js)
             .with_ipc_handler(move |req| {
@@ -330,9 +380,12 @@ impl NativeBrowserWindow {
             .with_bounds(Rect {
                 position: PhysicalPosition::new(0, ch as i32).into(),
                 size: PhysicalSize::new(cw, ch_body).into(),
-            })
-            .build_as_child(&self.window)
-        {
+            });
+        #[cfg(target_os = "linux")]
+        let wv_res = build_browser_child(wv_builder, &self.window, &self.gtk_fixed);
+        #[cfg(not(target_os = "linux"))]
+        let wv_res = build_browser_child(wv_builder, &self.window);
+        if let Ok(wv) = wv_res {
             let title = tab_title_from_url(target);
             if clean_profile != "private" {
                 browser_engines::record_history(target, &title, clean_profile);
@@ -489,21 +542,20 @@ impl NativeBrowserWindow {
             return;
         };
 
-        let init_js = build_tab_init_script(self.port);
+        let init_js = build_tab_init_script(self.port, &profile);
         let proxy_pop = self.proxy.clone();
         let ctx = match profile.as_str() {
             "agent" => &mut self.agent_ctx,
             "private" => &mut self.private_ctx,
             _ => &mut self.human_ctx,
         };
-        if let Ok(wv) = WebViewBuilder::with_web_context(ctx)
+        let pop_builder = WebViewBuilder::with_web_context(ctx)
             .with_url(&url)
             .with_initialization_script(&init_js)
             .with_ipc_handler(move |req| {
                 let _ = proxy_pop.send_event(UserEvent::IpcMessage(req.body().to_string()));
-            })
-            .build(&win)
-        {
+            });
+        if let Ok(wv) = build_window_webview(pop_builder, &win) {
             self.popouts.push(PopoutBrowserWindow {
                 window: win,
                 webview: wv,
@@ -673,8 +725,7 @@ fn spawn_surface(
         builder = builder.with_background_color((9, 11, 16, 255));
     }
 
-    let webview = builder
-        .build(&window)
+    let webview = build_window_webview(builder, &window)
         .map_err(|e| format!("Failed to build webview {role}: {e}"))?;
 
     Ok(ManagedSurface { window, webview })
@@ -723,9 +774,21 @@ fn spawn_native_browser(
     let mut agent_ctx = WebContext::new(Some(agent_dir));
     let mut private_ctx = WebContext::new(Some(private_dir.clone()));
 
+    #[cfg(target_os = "linux")]
+    let gtk_fixed = {
+        use gtk::prelude::*;
+        use tao::platform::unix::WindowExtUnix;
+        let fixed = gtk::Fixed::new();
+        if let Some(vbox) = window.default_vbox() {
+            vbox.pack_start(&fixed, true, true, 0);
+            fixed.show_all();
+        }
+        fixed
+    };
+
     let chrome_url = format!("http://127.0.0.1:{port}/browser-chrome");
     let proxy_chrome = proxy.clone();
-    let chrome = WebViewBuilder::new()
+    let chrome_builder = WebViewBuilder::new()
         .with_url(&chrome_url)
         .with_bounds(Rect {
             position: PhysicalPosition::new(0, 0).into(),
@@ -733,14 +796,18 @@ fn spawn_native_browser(
         })
         .with_ipc_handler(move |req| {
             let _ = proxy_chrome.send_event(UserEvent::IpcMessage(req.body().to_string()));
-        })
-        .build_as_child(&window)
+        });
+    #[cfg(target_os = "linux")]
+    let chrome = build_browser_child(chrome_builder, &window, &gtk_fixed)
+        .map_err(|e| format!("Failed to build AitherBrowser chrome: {e}"))?;
+    #[cfg(not(target_os = "linux"))]
+    let chrome = build_browser_child(chrome_builder, &window)
         .map_err(|e| format!("Failed to build AitherBrowser chrome: {e}"))?;
 
     let sidecar_url = format!("http://127.0.0.1:{port}/right");
     let sidecar_init = build_awdesk_init_script("right", port);
     let proxy_sc = proxy.clone();
-    let sidecar = WebViewBuilder::new()
+    let sidecar_builder = WebViewBuilder::new()
         .with_url(&sidecar_url)
         .with_initialization_script(&sidecar_init)
         .with_bounds(Rect {
@@ -749,21 +816,25 @@ fn spawn_native_browser(
         })
         .with_ipc_handler(move |req| {
             let _ = proxy_sc.send_event(UserEvent::IpcMessage(req.body().to_string()));
-        })
-        .build_as_child(&window)
+        });
+    #[cfg(target_os = "linux")]
+    let sidecar = build_browser_child(sidecar_builder, &window, &gtk_fixed)
+        .map_err(|e| format!("Failed to build AitherBrowser awconnect sidecar: {e}"))?;
+    #[cfg(not(target_os = "linux"))]
+    let sidecar = build_browser_child(sidecar_builder, &window)
         .map_err(|e| format!("Failed to build AitherBrowser awconnect sidecar: {e}"))?;
     let _ = sidecar.set_visible(false);
 
     let clean_profile = normalize_browser_profile(initial_profile);
     let resolved_initial = resolve_aither_url(initial_url, port);
-    let init_js = build_tab_init_script(port);
+    let init_js = build_tab_init_script(port, clean_profile);
     let proxy_tab = proxy.clone();
     let first_ctx = match clean_profile {
         "agent" => &mut agent_ctx,
         "private" => &mut private_ctx,
         _ => &mut human_ctx,
     };
-    let content = WebViewBuilder::with_web_context(first_ctx)
+    let content_builder = WebViewBuilder::with_web_context(first_ctx)
         .with_url(&resolved_initial)
         .with_initialization_script(&init_js)
         .with_ipc_handler(move |req| {
@@ -772,12 +843,18 @@ fn spawn_native_browser(
         .with_bounds(Rect {
             position: PhysicalPosition::new(0, chrome_h).into(),
             size: PhysicalSize::new(w.max(640) as u32, (h - chrome_h).max(200) as u32).into(),
-        })
-        .build_as_child(&window)
+        });
+    #[cfg(target_os = "linux")]
+    let content = build_browser_child(content_builder, &window, &gtk_fixed)
+        .map_err(|e| format!("Failed to build AitherBrowser initial tab: {e}"))?;
+    #[cfg(not(target_os = "linux"))]
+    let content = build_browser_child(content_builder, &window)
         .map_err(|e| format!("Failed to build AitherBrowser initial tab: {e}"))?;
 
     let nb = NativeBrowserWindow {
         window,
+        #[cfg(target_os = "linux")]
+        gtk_fixed,
         chrome,
         sidecar,
         sidecar_open: false,
@@ -1365,6 +1442,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
     let browser_arc = handle.browser_state.clone();
     let cp_bus = handle.control_plane.clone();
     let page_ctx_arc = handle.page_context.clone();
+    let recorder_arc = handle.recorder.clone();
 
     let mut radial_open = false;
     let mut command_center_open = false;
@@ -1372,8 +1450,10 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
     let mut workspace_menu_open = false;
     let mut calendar_open = false;
     let mut left_visible = show_left_initial;
+    #[cfg(windows)]
     let mut left_hover_revealed = false;
     let mut right_visible = show_right_initial;
+    #[cfg(windows)]
     let mut right_hover_revealed = false;
     let mut hotbar_visible = show_hotbar_initial;
     let mut winstrip_visible = show_winstrip_initial;
@@ -1786,6 +1866,72 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                             "/capture-studio",
                             1040.0,
                             720.0,
+                        );
+                    }
+                    "pins.open" | "board.new" | "boards.open" | "clipboard.open" => {
+                        open_panel(
+                            &mut surfaces,
+                            &mut win_to_role,
+                            "pins-board",
+                            "AitherOS Pins, Boards & Clipboard",
+                            "/pins-board",
+                            980.0,
+                            680.0,
+                        );
+                    }
+                    "oobe.open" | "setup.open" => {
+                        open_panel(
+                            &mut surfaces,
+                            &mut win_to_role,
+                            "oobe",
+                            "AitherOS First-Boot Setup",
+                            "/oobe",
+                            760.0,
+                            640.0,
+                        );
+                    }
+                    "record.region" | "record.start" => {
+                        let mode = arg
+                            .and_then(|a| {
+                                a.as_str()
+                                    .or_else(|| a.get("mode").and_then(|x| x.as_str()))
+                            })
+                            .unwrap_or("screen");
+                        let res = workspace_tools::start_recording(&recorder_arc, mode);
+                        cp_bus.push_event("recording", res.clone());
+                        for s in surfaces.values() {
+                            s.dispatch_js("recording-state", &res);
+                        }
+                        let ok = res.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                        let sub = res
+                            .get("error")
+                            .or_else(|| res.get("file"))
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("Screen Recorder");
+                        show_osd(
+                            &surfaces,
+                            &mut osd_hide_at,
+                            if ok { "Recording Started" } else { "Recorder Unavailable" },
+                            sub,
+                        );
+                    }
+                    "record.stop" => {
+                        let res = workspace_tools::stop_recording(&recorder_arc);
+                        cp_bus.push_event("recording", res.clone());
+                        for s in surfaces.values() {
+                            s.dispatch_js("recording-state", &res);
+                        }
+                        let ok = res.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                        let sub = res
+                            .get("file")
+                            .or_else(|| res.get("error"))
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("Screen Recorder");
+                        show_osd(
+                            &surfaces,
+                            &mut osd_hide_at,
+                            if ok { "Recording Saved" } else { "Not Recording" },
+                            sub,
                         );
                     }
                     "input.key.volume_up" => {
@@ -2237,7 +2383,10 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                     set_radial_open(&surfaces, !radial_open, 0, &mut radial_open);
                 } else if id == hk_sidecar.id() {
                     right_visible = !right_visible;
-                    right_hover_revealed = false;
+                    #[cfg(windows)]
+                    {
+                        right_hover_revealed = false;
+                    }
                     if let Some(s) = surfaces.get("right") {
                         s.window.set_visible(right_visible);
                         if right_visible {
@@ -2317,7 +2466,10 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                     );
                 } else if id == id_sidecar {
                     right_visible = !right_visible;
-                    right_hover_revealed = false;
+                    #[cfg(windows)]
+                    {
+                        right_hover_revealed = false;
+                    }
                     if let Some(s) = surfaces.get("right") {
                         s.window.set_visible(right_visible);
                         if right_visible {
@@ -2502,6 +2654,10 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                         }
                         "avatar:dock" => {
                             let docked = v.get("docked").and_then(|x| x.as_bool()).unwrap_or(false);
+                            if let Ok(mut st) = state_arc.lock() {
+                                st.avatar_docked = docked;
+                                save_persisted_state(&st);
+                            }
                             if let Some(av) = surfaces.get("avatar") {
                                 let target_x = if docked {
                                     mon_x_phys + dip(14.0)

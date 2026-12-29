@@ -3,12 +3,13 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 //! Native Zero-Electron Companion Avatar Stage, Chatterbox Voice Bridge,
-//! and Capture Markup Studio for `awdesk-shell` v0.7.0.
+//! and Capture Markup Studio for `awdesk-shell` v0.8.0.
 //!
 //! Exports:
 //! - Safe local `.vrm` / `.glb` avatar discovery (`list_local_avatars`, `resolve_avatar_file`)
 //! - Honest local `AitherVoice` (:8084 / `AITHER_VOICE_URL`) TTS bridge (`voice_status`, `speak_aither`)
-//! - Upgraded transparent companion stage HTML (`AITHER_AVATAR_STAGE_V2_HTML`) for `/avatar`
+//! - Combined avatar stage state summary (`avatar_stage_state_json`)
+//! - Upgraded GPU WebGL2 3D companion stage HTML (`AITHER_AVATAR_STAGE_V2_HTML`) for `/avatar`
 //! - Native Obsidian Capture Markup Studio HTML (`AITHER_CAPTURE_STUDIO_HTML`) for `/capture-studio`
 //! - Pure-Rust bounded PNG capture decoder & saver (`save_capture_png`)
 
@@ -616,6 +617,31 @@ pub fn speak_aither(text: &str, voice: Option<&str>) -> Value {
     speak_aither_at(&base, text, voice)
 }
 
+fn normalize_avatar_mode(mode: &str) -> &'static str {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "avatar" => "avatar",
+        "fairy" => "fairy",
+        "swarm" => "swarm",
+        _ => "both",
+    }
+}
+
+/// Returns a unified JSON snapshot of the companion avatar stage state, local `.vrm`/`.glb`
+/// discovery list, and live AitherVoice reachability for `GET /api/avatar/state`.
+#[allow(dead_code)]
+pub fn avatar_stage_state_json(mode: &str, docked: bool) -> Value {
+    let normalized_mode = normalize_avatar_mode(mode);
+    let avatars = list_local_avatars();
+    let voice = voice_status();
+    json!({
+        "ok": true,
+        "mode": normalized_mode,
+        "docked": docked,
+        "avatars": avatars,
+        "voice": voice,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // 3. Pure-Rust Base64 Codec & Bounded Capture PNG Persistence
 // ---------------------------------------------------------------------------
@@ -812,7 +838,7 @@ pub fn save_capture_png(base64_png: &str) -> Value {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Upgraded Companion Avatar & Fairy Stage HTML (`/avatar`)
+// 4. Upgraded GPU WebGL2 3D Companion Avatar & Fairy Stage HTML (`/avatar`)
 // ---------------------------------------------------------------------------
 
 pub const AITHER_AVATAR_STAGE_V2_HTML: &str = r##"<!doctype html>
@@ -820,7 +846,7 @@ pub const AITHER_AVATAR_STAGE_V2_HTML: &str = r##"<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Aither Companion Stage v2</title>
+<title>Aither Companion Stage v2 · WebGL2 3D</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
@@ -829,12 +855,16 @@ pub const AITHER_AVATAR_STAGE_V2_HTML: &str = r##"<!doctype html>
     display: grid; place-items: center; color: #e2e8f0;
   }
   .stage {
-    position: relative; width: 118px; height: 118px;
+    position: relative; width: 120px; height: 120px;
     display: grid; place-items: center;
+  }
+  .gl-stage {
+    position: absolute; inset: 2px; width: 116px; height: 116px;
+    pointer-events: none; z-index: 2; border-radius: 50%;
   }
   .voice-ring, .voice-ring-2 {
     position: absolute; inset: 4px; border-radius: 50%; pointer-events: none;
-    border: 1.5px solid rgba(0, 229, 255, 0.0);
+    border: 1.5px solid rgba(0, 229, 255, 0.0); z-index: 1;
     transform: scale(0.92); opacity: 0;
     transition: opacity 160ms ease, transform 160ms ease, border-color 160ms ease;
   }
@@ -842,23 +872,29 @@ pub const AITHER_AVATAR_STAGE_V2_HTML: &str = r##"<!doctype html>
     inset: 0px; border-color: rgba(139, 92, 246, 0.0);
   }
   .stage.speaking .voice-ring {
-    border-color: rgba(0, 229, 255, 0.85);
-    box-shadow: 0 0 18px rgba(0, 229, 255, 0.45);
+    border-color: rgba(0, 229, 255, 0.88);
+    box-shadow: 0 0 20px rgba(0, 229, 255, 0.5);
     opacity: 1;
-    animation: voicePulse 1.15s ease-out infinite;
+    animation: voicePulse 1.1s ease-out infinite;
   }
   .stage.speaking .voice-ring-2 {
-    border-color: rgba(139, 92, 246, 0.72);
-    opacity: 0.9;
-    animation: voicePulse 1.15s ease-out 0.38s infinite;
+    border-color: rgba(139, 92, 246, 0.76);
+    opacity: 0.92;
+    animation: voicePulse 1.1s ease-out 0.36s infinite;
+  }
+  .stage.decision-ping .voice-ring {
+    border-color: rgba(56, 189, 248, 0.95);
+    box-shadow: 0 0 22px rgba(56, 189, 248, 0.65);
+    opacity: 1;
+    animation: voicePulse 0.85s ease-out 2;
   }
   .halo {
-    position: absolute; inset: 10px; border-radius: 50%; pointer-events: none;
-    background: radial-gradient(circle, rgba(0,229,255,0.36) 0%, rgba(139,92,246,0.18) 54%, transparent 74%);
+    position: absolute; inset: 10px; border-radius: 50%; pointer-events: none; z-index: 0;
+    background: radial-gradient(circle, rgba(0,229,255,0.34) 0%, rgba(139,92,246,0.16) 54%, transparent 74%);
     animation: breathe 3.4s ease-in-out infinite;
   }
   .stage[data-mode="fairy"] .halo {
-    background: radial-gradient(circle, rgba(56,189,248,0.46) 0%, rgba(168,85,247,0.26) 55%, transparent 76%);
+    background: radial-gradient(circle, rgba(56,189,248,0.44) 0%, rgba(168,85,247,0.24) 55%, transparent 76%);
   }
   .stage[data-mode="avatar"] .halo {
     background: radial-gradient(circle, rgba(16,185,129,0.34) 0%, rgba(0,229,255,0.18) 56%, transparent 76%);
@@ -867,13 +903,14 @@ pub const AITHER_AVATAR_STAGE_V2_HTML: &str = r##"<!doctype html>
     background: radial-gradient(circle, rgba(245,158,11,0.34) 0%, rgba(0,229,255,0.20) 56%, transparent 76%);
   }
   .orbit {
-    position: absolute; inset: 12px; border-radius: 50%; pointer-events: none;
+    position: absolute; inset: 12px; border-radius: 50%; pointer-events: none; z-index: 1;
     animation: spinOrbit 9s linear infinite;
   }
+  .stage.gl-ready .orbit { opacity: 0.25; }
   .spark {
-    position: absolute; width: 7px; height: 7px; border-radius: 50%;
+    position: absolute; width: 6px; height: 6px; border-radius: 50%;
     background: #7dd3fc; box-shadow: 0 0 10px #00e5ff;
-    top: -2px; left: 50%; margin-left: -3.5px;
+    top: -2px; left: 50%; margin-left: -3px;
     opacity: 0.85;
   }
   .spark.s2, .spark.s3 { display: none; }
@@ -887,41 +924,53 @@ pub const AITHER_AVATAR_STAGE_V2_HTML: &str = r##"<!doctype html>
   }
   .stage[data-mode="avatar"] .spark { display: none; }
   .orb-btn {
-    position: relative; width: 62px; height: 62px; border-radius: 50%;
-    cursor: pointer; border: 1.5px solid rgba(255,255,255,0.62);
+    position: relative; z-index: 3; width: 66px; height: 66px; border-radius: 50%;
+    cursor: pointer; border: 1.5px solid rgba(255,255,255,0.58);
     background: radial-gradient(circle at 36% 30%, #ffffff 0%, #7dd3fc 30%, #00e5ff 58%, #101628 100%);
-    box-shadow: 0 0 24px rgba(0,229,255,0.58), inset 0 0 12px rgba(255,255,255,0.65);
-    display: grid; place-items: center; color: #070a12; font-size: 23px; font-weight: 800;
-    transition: transform 140ms ease, box-shadow 140ms ease, border-color 140ms ease;
+    box-shadow: 0 0 24px rgba(0,229,255,0.52), inset 0 0 12px rgba(255,255,255,0.62);
+    display: grid; place-items: center; color: #070a12; font-size: 22px; font-weight: 800;
+    transition: transform 140ms ease, box-shadow 140ms ease, border-color 140ms ease, background 140ms ease;
     outline: none;
   }
-  .stage[data-mode="avatar"] .orb-btn {
+  .stage.gl-ready .orb-btn {
+    background: transparent;
+    border-color: rgba(125, 211, 252, 0.22);
+    box-shadow: none;
+    color: transparent;
+  }
+  .stage.gl-ready .orb-btn:hover {
+    border-color: rgba(0, 229, 255, 0.72);
+    box-shadow: 0 0 18px rgba(0, 229, 255, 0.35);
+    transform: scale(1.04);
+  }
+  .stage[data-mode="avatar"]:not(.gl-ready) .orb-btn {
     background: radial-gradient(circle at 38% 30%, #ecfeff 0%, #34d399 36%, #0284c7 68%, #0b1020 100%);
     box-shadow: 0 0 22px rgba(52,211,153,0.52), inset 0 0 10px rgba(255,255,255,0.55);
   }
-  .stage[data-mode="swarm"] .orb-btn {
+  .stage[data-mode="swarm"]:not(.gl-ready) .orb-btn {
     background: radial-gradient(circle at 38% 30%, #fef3c7 0%, #38bdf8 38%, #6366f1 70%, #0b1020 100%);
   }
-  .orb-btn:hover { transform: scale(1.08); border-color: #ffffff; }
-  .orb-btn:active { transform: scale(0.96); }
-  .stage.speaking .orb-btn {
+  .orb-btn:hover { transform: scale(1.06); border-color: #ffffff; }
+  .orb-btn:active { transform: scale(0.95); }
+  .stage.speaking:not(.gl-ready) .orb-btn {
     box-shadow: 0 0 30px rgba(0,229,255,0.9), inset 0 0 14px rgba(255,255,255,0.85);
   }
   .badge {
-    position: absolute; top: 4px; right: 2px; min-width: 24px; height: 20px; padding: 0 6px;
+    position: absolute; top: 2px; right: 2px; z-index: 5;
+    min-width: 24px; height: 19px; padding: 0 6px;
     border-radius: 999px; background: rgba(11, 16, 28, 0.94); color: #38bdf8;
-    border: 1px solid rgba(56,189,248,0.72);
-    font: 700 10px/18px "JetBrains Mono", Consolas, monospace;
-    text-align: center; box-shadow: 0 4px 12px rgba(0,0,0,0.65);
+    border: 1px solid rgba(56,189,248,0.75);
+    font: 700 9.5px/17px "JetBrains Mono", Consolas, monospace;
+    text-align: center; box-shadow: 0 4px 12px rgba(0,0,0,0.68);
     display: none; pointer-events: none; white-space: nowrap;
   }
   .badge.on { display: inline-block; }
   .micro-btn {
-    position: absolute; height: 22px; min-width: 22px; padding: 0 5px;
+    position: absolute; z-index: 5; height: 21px; min-width: 21px; padding: 0 5px;
     border-radius: 999px; cursor: pointer;
     background: rgba(10, 14, 24, 0.92); color: #cbd5e1;
     border: 1px solid rgba(148, 163, 184, 0.36);
-    font: 700 9.5px/20px "JetBrains Mono", Consolas, monospace;
+    font: 700 9px/19px "JetBrains Mono", Consolas, monospace;
     display: inline-flex; align-items: center; justify-content: center;
     box-shadow: 0 4px 10px rgba(0,0,0,0.55);
     transition: border-color 120ms ease, color 120ms ease, transform 120ms ease, background 120ms ease;
@@ -931,22 +980,56 @@ pub const AITHER_AVATAR_STAGE_V2_HTML: &str = r##"<!doctype html>
     border-color: #00e5ff; color: #ffffff; background: rgba(0, 229, 255, 0.18);
     transform: scale(1.06);
   }
-  .dock-btn { top: 4px; left: 2px; }
+  .dock-btn { top: 2px; left: 2px; }
   .dock-btn.docked {
     border-color: rgba(0, 229, 255, 0.8); color: #00e5ff;
     background: rgba(0, 229, 255, 0.16);
   }
   .vrm-btn {
-    bottom: 22px; right: 0px; display: none;
-    border-color: rgba(168, 85, 247, 0.65); color: #e9d5ff;
+    bottom: 22px; right: 1px; display: none;
+    border-color: rgba(168, 85, 247, 0.7); color: #e9d5ff;
   }
   .vrm-btn.ready { display: inline-flex; }
+  .model-pill {
+    position: absolute; bottom: 22px; left: 1px; z-index: 5;
+    display: none; align-items: center;
+    max-width: 68px; height: 20px; padding: 0 5px;
+    border-radius: 999px; background: rgba(9, 13, 24, 0.94);
+    border: 1px solid rgba(56, 189, 248, 0.55);
+    box-shadow: 0 4px 10px rgba(0,0,0,0.6);
+  }
+  .model-pill.ready { display: inline-flex; }
+  .model-select {
+    width: 100%; max-width: 58px; border: none; background: transparent;
+    color: #bae6fd; outline: none; cursor: pointer;
+    font: 700 8.5px/1 "JetBrains Mono", Consolas, monospace;
+    text-overflow: ellipsis;
+  }
+  .model-select option { background: #0b101d; color: #e2e8f0; }
+  .vrm-meta {
+    position: absolute; top: 24px; left: 50%; transform: translateX(-50%);
+    z-index: 6; max-width: 114px; padding: 2px 6px; border-radius: 6px;
+    background: rgba(7, 10, 18, 0.92); border: 1px solid rgba(168, 85, 247, 0.52);
+    color: #e9d5ff; font: 600 8px/1.2 "JetBrains Mono", Consolas, monospace;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    pointer-events: none; opacity: 0; transition: opacity 150ms ease;
+  }
+  .stage:hover .vrm-meta.loaded, .vrm-meta.flash { opacity: 1; }
+  .sse-dot {
+    position: absolute; bottom: 5px; right: 6px; z-index: 5;
+    width: 6px; height: 6px; border-radius: 50%; pointer-events: none;
+    background: rgba(148, 163, 184, 0.45);
+    transition: background 200ms ease, box-shadow 200ms ease;
+  }
+  .sse-dot.live {
+    background: #34d399; box-shadow: 0 0 8px rgba(52, 211, 153, 0.9);
+  }
   .mode-chip {
-    position: absolute; bottom: 2px; left: 50%; transform: translateX(-50%);
+    position: absolute; bottom: 1px; left: 50%; transform: translateX(-50%); z-index: 5;
     padding: 2px 8px; border-radius: 999px; cursor: pointer;
     background: rgba(7, 9, 14, 0.92);
-    border: 1px solid rgba(0,229,255,0.38); color: #cbd5e1;
-    font: 700 9px/1.25 "JetBrains Mono", Consolas, monospace;
+    border: 1px solid rgba(0,229,255,0.42); color: #cbd5e1;
+    font: 700 8.5px/1.25 "JetBrains Mono", Consolas, monospace;
     letter-spacing: 0.08em; text-transform: uppercase; white-space: nowrap;
     outline: none; transition: border-color 120ms ease, color 120ms ease;
   }
@@ -975,30 +1058,68 @@ pub const AITHER_AVATAR_STAGE_V2_HTML: &str = r##"<!doctype html>
     <span class="spark s2"></span>
     <span class="spark s3"></span>
   </div>
+  <canvas id="glStage" class="gl-stage" width="232" height="232" aria-hidden="true"></canvas>
   <button type="button" class="micro-btn dock-btn" id="dockBtn" title="Toggle Left-Drawer Dock / Float" aria-label="Toggle Left-Drawer Dock or Float">◧</button>
   <button type="button" class="orb-btn" id="orbBtn" title="Click: Inbox & Decisions · Double-click: Cycle Mode · Right-click: Alt+Space Radial" aria-label="Aither Companion">✦</button>
   <div class="badge" id="badge" aria-live="polite">0 waiting</div>
-  <button type="button" class="micro-btn vrm-btn" id="vrmBtn" title="Launch 3D VRM / FAIRIES Stage" aria-label="Launch 3D VRM Stage">3D</button>
+  <div class="vrm-meta" id="vrmMeta" aria-live="polite"></div>
+  <div class="model-pill" id="modelPill" title="Select local VRM / GLB avatar model">
+    <select id="modelSelect" class="model-select" aria-label="Local 3D Avatar Model"></select>
+  </div>
+  <button type="button" class="micro-btn vrm-btn" id="vrmBtn" title="Launch full 3D VRM / FAIRIES.exe Stage" aria-label="Launch 3D VRM Stage">3D</button>
   <button type="button" class="mode-chip" id="modeTag" title="Click to cycle companion mode">BOTH</button>
+  <span class="sse-dot" id="sseDot" title="SSE Event Stream"></span>
 </div>
 <script>
 (() => {
   const MODES = ["both", "avatar", "fairy", "swarm"];
   const GLYPHS = { both: "✦", avatar: "◎", fairy: "✧", swarm: "❖" };
+  const MODE_PALETTES = {
+    both:   { a: [0.00, 0.90, 1.00], b: [0.55, 0.36, 0.96], eye: [0.92, 0.99, 1.00] },
+    avatar: { a: [0.16, 0.85, 0.62], b: [0.02, 0.65, 0.92], eye: [0.90, 1.00, 0.96] },
+    fairy:  { a: [0.22, 0.78, 0.98], b: [0.70, 0.36, 0.98], eye: [0.95, 0.94, 1.00] },
+    swarm:  { a: [0.96, 0.68, 0.16], b: [0.39, 0.42, 0.96], eye: [1.00, 0.97, 0.88] },
+  };
 
   const stage = document.getElementById("stage");
+  const glCanvas = document.getElementById("glStage");
   const orbBtn = document.getElementById("orbBtn");
   const badge = document.getElementById("badge");
   const modeTag = document.getElementById("modeTag");
   const dockBtn = document.getElementById("dockBtn");
   const vrmBtn = document.getElementById("vrmBtn");
+  const modelPill = document.getElementById("modelPill");
+  const modelSelect = document.getElementById("modelSelect");
+  const vrmMeta = document.getElementById("vrmMeta");
   const voiceRing = document.getElementById("voiceRing");
+  const sseDot = document.getElementById("sseDot");
 
   let currentMode = "both";
   let isDocked = false;
   let clickTimer = null;
   let voiceClearTimer = null;
+  let decisionPingTimer = null;
+  let metaFlashTimer = null;
   let discoveredModels = [];
+  let selectedModel = null;
+  let loadedModelMeta = null;
+  let modelFetchCtrl = null;
+  let eventSource = null;
+
+  // Live animation state shared with the 60fps WebGL2 renderer
+  const anim = {
+    targetYaw: 0,
+    targetPitch: 0,
+    curQuat: [0, 0, 0, 1],
+    pointerActiveAt: 0,
+    voiceTarget: 0,
+    voiceEnergy: 0,
+    speaking: false,
+    decisionGlow: 0,
+    blinkTimer: 2.8,
+    blinkAmount: 0,
+    vrmHueShift: 0,
+  };
 
   function post(type, extra) {
     if (window.ipc && window.ipc.postMessage) {
@@ -1030,28 +1151,74 @@ pub const AITHER_AVATAR_STAGE_V2_HTML: &str = r##"<!doctype html>
       : "Floating Companion (click to Dock Left Drawer)";
   }
 
+  function applyBadgeCount(count) {
+    const n = Math.max(0, Number(count || 0) || 0);
+    badge.textContent = n + " waiting";
+    badge.title = n + " waiting";
+    badge.classList.toggle("on", n > 0);
+  }
+
+  function triggerDecisionPing() {
+    anim.decisionGlow = 1.0;
+    stage.classList.remove("decision-ping");
+    void stage.offsetWidth;
+    stage.classList.add("decision-ping");
+    if (decisionPingTimer) clearTimeout(decisionPingTimer);
+    decisionPingTimer = setTimeout(() => {
+      stage.classList.remove("decision-ping");
+    }, 1750);
+  }
+
   function applyVoicePulse(payload) {
+    const p = payload || {};
+    const spokenText = typeof p.text === "string"
+      ? p.text
+      : (typeof p.spokenReply === "string" ? p.spokenReply : "");
     const active = Boolean(
-      payload && (payload.speaking || payload.active || Number(payload.level || 0) > 0.05)
+      p.speaking || p.active || Number(p.level || 0) > 0.05 || spokenText.trim().length > 0
     );
-    const level = payload && typeof payload.level === "number"
-      ? Math.max(0, Math.min(1, payload.level))
-      : (active ? 0.7 : 0);
+    const level = typeof p.level === "number"
+      ? Math.max(0, Math.min(1, p.level))
+      : (active ? 0.78 : 0);
+
+    anim.speaking = active;
+    anim.voiceTarget = active ? Math.max(0.32, level) : 0;
     stage.classList.toggle("speaking", active);
+
     if (active) {
       voiceRing.style.borderWidth = (1.5 + level * 2.0).toFixed(1) + "px";
       if (voiceClearTimer) clearTimeout(voiceClearTimer);
-      const ttl = Number(payload && payload.durationMs) || 3200;
-      if (payload && payload.speaking !== true) {
+      const estimatedMs = spokenText ? Math.max(1400, Math.min(9000, spokenText.length * 65)) : 3200;
+      const ttl = Number(p.durationMs) || estimatedMs;
+      if (p.speaking !== true || spokenText.length > 0) {
         voiceClearTimer = setTimeout(() => {
+          anim.speaking = false;
+          anim.voiceTarget = 0;
           stage.classList.remove("speaking");
-        }, Math.max(400, Math.min(15000, ttl)));
+        }, Math.max(450, Math.min(15000, ttl)));
       }
     } else if (voiceClearTimer) {
       clearTimeout(voiceClearTimer);
       voiceClearTimer = null;
     }
   }
+
+  // Track pointer for smooth 3D quaternion eye-tracking
+  window.addEventListener("pointermove", (e) => {
+    const rect = stage.getBoundingClientRect();
+    const cx = rect.left + rect.width * 0.5;
+    const cy = rect.top + rect.height * 0.5;
+    const nx = Math.max(-1, Math.min(1, (e.clientX - cx) / Math.max(48, rect.width * 0.75)));
+    const ny = Math.max(-1, Math.min(1, (e.clientY - cy) / Math.max(48, rect.height * 0.75)));
+    anim.targetYaw = nx * 0.58;
+    anim.targetPitch = ny * 0.42;
+    anim.pointerActiveAt = performance.now();
+  });
+
+  window.addEventListener("pointerleave", () => {
+    anim.targetYaw = 0;
+    anim.targetPitch = 0;
+  });
 
   // Left-click: Inbox/Decisions (debounced so double-click cleanly cycles mode)
   orbBtn.addEventListener("click", (e) => {
@@ -1091,13 +1258,13 @@ pub const AITHER_AVATAR_STAGE_V2_HTML: &str = r##"<!doctype html>
     post("avatar:dock", { docked: isDocked });
   });
 
-  // 3D VRM / Rust FAIRIES.exe stage launcher (shown when local .vrm/.glb exists)
+  // 1-click full 3D VRM / Rust FAIRIES.exe stage launcher
   vrmBtn.addEventListener("click", (e) => {
     e.stopPropagation();
-    const first = discoveredModels[0] || null;
+    const activeModel = selectedModel || discoveredModels[0] || null;
     post("shell:run", {
       cmd: "fairy.toggle",
-      arg: first ? { modelId: first.id, modelName: first.name } : undefined,
+      arg: activeModel ? { modelId: activeModel.id, modelName: activeModel.name } : undefined,
     });
   });
 
@@ -1109,18 +1276,166 @@ pub const AITHER_AVATAR_STAGE_V2_HTML: &str = r##"<!doctype html>
 
   window.__aitherDispatch = (ch, payload) => {
     if (ch === "avatar:badge" && payload) {
-      const n = Math.max(0, Number(payload.waiting || 0) || 0);
-      badge.textContent = n + " waiting";
-      badge.title = n + " waiting";
-      badge.classList.toggle("on", n > 0);
+      applyBadgeCount(payload.waiting);
       if (payload.mode) applyMode(payload.mode);
       if (typeof payload.docked === "boolean") applyDock(payload.docked);
     } else if (ch === "avatar:voice") {
       applyVoicePulse(payload || {});
     } else if (ch === "avatar:mode" && payload && payload.mode) {
       applyMode(payload.mode);
+    } else if (ch === "avatar:dock" && payload && typeof payload.docked === "boolean") {
+      applyDock(payload.docked);
     }
   };
+
+  // -------------------------------------------------------------------------
+  // Binary GLB / VRM Header & JSON Chunk Inspector (Pure JS, Zero CDN)
+  // -------------------------------------------------------------------------
+  function parseGlbMetadata(buffer, fallbackName) {
+    if (!buffer || buffer.byteLength < 20) {
+      return { title: fallbackName || "Avatar", author: "Local", bones: 0, format: "binary" };
+    }
+    const view = new DataView(buffer);
+    const magic = view.getUint32(0, true);
+    if (magic !== 0x46546C67) {
+      return { title: fallbackName || "Avatar", author: "Local", bones: 0, format: "raw" };
+    }
+    const version = view.getUint32(4, true);
+    const totalLen = Math.min(buffer.byteLength, view.getUint32(8, true));
+    let offset = 12;
+    let gltf = null;
+
+    while (offset + 8 <= totalLen) {
+      const chunkLen = view.getUint32(offset, true);
+      const chunkType = view.getUint32(offset + 4, true);
+      offset += 8;
+      if (offset + chunkLen > totalLen) break;
+      if (chunkType === 0x4E4F534A) {
+        const jsonBytes = new Uint8Array(buffer, offset, chunkLen);
+        const text = new TextDecoder("utf-8").decode(jsonBytes);
+        try {
+          gltf = JSON.parse(text);
+        } catch (_) {
+          gltf = null;
+        }
+        break;
+      }
+      offset += chunkLen;
+    }
+
+    if (!gltf || typeof gltf !== "object") {
+      return { title: fallbackName || "glTF", author: "Unknown", bones: 0, format: "glTF " + version };
+    }
+
+    const exts = gltf.extensions || {};
+    const vrm1 = exts.VRMC_vrm || null;
+    const vrm0 = exts.VRM || null;
+    const vrm1Meta = (vrm1 && vrm1.meta) || {};
+    const vrm0Meta = (vrm0 && vrm0.meta) || {};
+    const asset = gltf.asset || {};
+
+    const title = String(
+      vrm1Meta.name || vrm0Meta.title || (asset.extras && asset.extras.title) || fallbackName || "Aither VRM"
+    ).trim();
+
+    let author = "";
+    if (Array.isArray(vrm1Meta.authors) && vrm1Meta.authors.length > 0) {
+      author = vrm1Meta.authors.map((s) => String(s || "").trim()).filter(Boolean).join(", ");
+    } else if (typeof vrm0Meta.author === "string" && vrm0Meta.author.trim()) {
+      author = vrm0Meta.author.trim();
+    } else if (typeof asset.generator === "string" && asset.generator.trim()) {
+      author = asset.generator.trim();
+    } else {
+      author = "Local VRM";
+    }
+
+    let bones = 0;
+    if (vrm1 && vrm1.humanoid && vrm1.humanoid.humanBones && typeof vrm1.humanoid.humanBones === "object") {
+      bones = Object.keys(vrm1.humanoid.humanBones).length;
+    } else if (vrm0 && vrm0.humanoid && Array.isArray(vrm0.humanoid.humanBones)) {
+      bones = vrm0.humanoid.humanBones.length;
+    } else if (Array.isArray(gltf.skins) && gltf.skins[0] && Array.isArray(gltf.skins[0].joints)) {
+      bones = gltf.skins[0].joints.length;
+    } else if (Array.isArray(gltf.nodes)) {
+      bones = gltf.nodes.length;
+    }
+
+    const format = vrm1 ? "VRM 1.0" : (vrm0 ? "VRM 0.x" : ("glTF " + version));
+    return { title, author, bones, format };
+  }
+
+  function showModelMeta(meta, model) {
+    loadedModelMeta = meta;
+    const summary = meta.title + " · " + meta.bones + "b";
+    const fullTip = meta.title + " (" + meta.format + ") · by " + meta.author + " · " + meta.bones + " bones — click 3D to launch FAIRIES.exe";
+    vrmMeta.textContent = summary;
+    vrmMeta.title = fullTip;
+    vrmMeta.classList.add("loaded", "flash");
+    vrmBtn.title = fullTip;
+    if (model && typeof model.id === "string") {
+      let hash = 0;
+      for (let i = 0; i < model.id.length; i++) hash = ((hash * 31) + model.id.charCodeAt(i)) & 0xFFFF;
+      anim.vrmHueShift = ((hash % 100) / 100 - 0.5) * 0.14;
+    }
+    if (metaFlashTimer) clearTimeout(metaFlashTimer);
+    metaFlashTimer = setTimeout(() => {
+      vrmMeta.classList.remove("flash");
+    }, 3400);
+  }
+
+  async function inspectLocalModel(model) {
+    if (!model || !model.id) return;
+    selectedModel = model;
+    if (modelFetchCtrl) {
+      try { modelFetchCtrl.abort(); } catch (_) {}
+    }
+    modelFetchCtrl = typeof AbortController === "function" ? new AbortController() : null;
+    try {
+      const url = "/api/avatar/model?id=" + encodeURIComponent(model.id);
+      const resp = await fetch(url, {
+        cache: "no-store",
+        signal: modelFetchCtrl ? modelFetchCtrl.signal : undefined,
+      });
+      if (!resp.ok) return;
+      const buf = await resp.arrayBuffer();
+      const meta = parseGlbMetadata(buf, model.name || model.id);
+      showModelMeta(meta, model);
+    } catch (_) {
+      // Ignore abort or offline fetch cleanly
+    }
+  }
+
+  function renderModelSelector(models) {
+    while (modelSelect.firstChild) {
+      modelSelect.removeChild(modelSelect.firstChild);
+    }
+    models.forEach((m) => {
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      opt.textContent = String(m.name || m.id).replace(/\.(vrm|glb)$/i, "");
+      modelSelect.appendChild(opt);
+    });
+    const hasModels = models.length > 0;
+    modelPill.classList.toggle("ready", hasModels);
+    vrmBtn.classList.toggle("ready", hasModels);
+    if (hasModels) {
+      const lead = models[0];
+      modelSelect.value = lead.id;
+      vrmBtn.title = "3D Stage (" + models.length + " local models · " + String(lead.name || lead.id) + ")";
+      inspectLocalModel(lead);
+    } else {
+      selectedModel = null;
+      loadedModelMeta = null;
+      vrmMeta.textContent = "";
+      vrmMeta.classList.remove("loaded", "flash");
+    }
+  }
+
+  modelSelect.addEventListener("change", (e) => {
+    e.stopPropagation();
+    const chosen = discoveredModels.find((m) => m.id === modelSelect.value);
+    if (chosen) inspectLocalModel(chosen);
+  });
 
   async function discoverLocalModels() {
     try {
@@ -1129,21 +1444,553 @@ pub const AITHER_AVATAR_STAGE_V2_HTML: &str = r##"<!doctype html>
       const data = await resp.json();
       const list = Array.isArray(data) ? data : (Array.isArray(data.avatars) ? data.avatars : []);
       discoveredModels = list.filter((item) => item && typeof item.id === "string");
-      if (discoveredModels.length > 0) {
-        vrmBtn.classList.add("ready");
-        const lead = discoveredModels[0];
-        vrmBtn.title = "3D Stage (" + discoveredModels.length + " local models · " + String(lead.name || lead.id) + ")";
-      } else {
-        vrmBtn.classList.remove("ready");
-      }
+      renderModelSelector(discoveredModels);
     } catch (_) {
-      // Daemon offline or no models available; keep companion orb calm
+      // Daemon offline or no models available; keep 3D crystal stage calm
     }
+  }
+
+  async function refreshDecisionBadge() {
+    try {
+      const resp = await fetch("/decisions", { cache: "no-store" });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      const count = typeof data.count === "number"
+        ? data.count
+        : (Array.isArray(data.decisions) ? data.decisions.length : 0);
+      applyBadgeCount(count);
+    } catch (_) {}
+  }
+
+  // -------------------------------------------------------------------------
+  // Live SSE Subscription (`/events`) for Instant Badge, Voice & Mode Updates
+  // -------------------------------------------------------------------------
+  function safeParseJson(raw) {
+    try { return JSON.parse(raw); } catch (_) { return null; }
+  }
+
+  function handleSsePayload(kind, data) {
+    if (!data || typeof data !== "object") return;
+    if (kind === "voice" || data.speaking !== undefined || data.spokenReply !== undefined || data.voice !== undefined) {
+      applyVoicePulse(data);
+    }
+    if (kind === "decision") {
+      if (typeof data.waiting === "number") {
+        applyBadgeCount(data.waiting);
+      } else if (typeof data.count === "number") {
+        applyBadgeCount(data.count);
+      } else {
+        refreshDecisionBadge();
+      }
+      if (data.action !== "answered") {
+        triggerDecisionPing();
+      }
+    }
+    if (kind === "command" && typeof data.id === "string" && data.id.startsWith("display.mode.")) {
+      applyMode(data.id.slice("display.mode.".length));
+    }
+    if (typeof data.mode === "string" && MODES.includes(data.mode.toLowerCase())) {
+      applyMode(data.mode);
+    }
+    if (typeof data.docked === "boolean") {
+      applyDock(data.docked);
+    }
+    if (kind === "avatar" && data.reloadModels) {
+      discoverLocalModels();
+    }
+  }
+
+  function connectEventStream() {
+    if (typeof EventSource !== "function") return;
+    try {
+      if (eventSource) {
+        try { eventSource.close(); } catch (_) {}
+      }
+      eventSource = new EventSource("/events");
+      eventSource.onopen = () => {
+        sseDot.classList.add("live");
+        sseDot.title = "SSE /events connected";
+      };
+      eventSource.onerror = () => {
+        sseDot.classList.remove("live");
+        sseDot.title = "SSE /events reconnecting";
+      };
+      eventSource.addEventListener("decision", (e) => handleSsePayload("decision", safeParseJson(e.data)));
+      eventSource.addEventListener("voice", (e) => handleSsePayload("voice", safeParseJson(e.data)));
+      eventSource.addEventListener("command", (e) => handleSsePayload("command", safeParseJson(e.data)));
+      eventSource.addEventListener("avatar", (e) => handleSsePayload("avatar", safeParseJson(e.data)));
+      eventSource.onmessage = (e) => handleSsePayload("message", safeParseJson(e.data));
+    } catch (_) {
+      sseDot.classList.remove("live");
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Self-Contained GPU WebGL2 3D Holographic Aither Avatar & Spirit Renderer
+  // -------------------------------------------------------------------------
+  function initWebGL2Stage() {
+    const gl = glCanvas.getContext("webgl2", {
+      alpha: true,
+      antialias: true,
+      premultipliedAlpha: true,
+      powerPreference: "low-power",
+    });
+    if (!gl) return false;
+
+    const vsSrc = `#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNorm;
+uniform mat4 uMvp;
+uniform mat3 uNormalMat;
+uniform float uTime;
+uniform float uVoice;
+uniform float uBreath;
+uniform int uKind;
+out vec3 vNorm;
+out vec3 vLocal;
+void main() {
+  vec3 pos = aPos;
+  if (uKind == 0) {
+    float ripple = sin(pos.y * 7.0 + uTime * 10.0) * 0.045 * uVoice;
+    pos *= (1.0 + uBreath * 0.042 + ripple);
+  } else if (uKind == 1) {
+    pos *= (1.0 + uVoice * 0.14 + uBreath * 0.025);
+  } else if (uKind == 3) {
+    float wave = sin(pos.x * 18.0 + uTime * 16.0) * 0.5 + 0.5;
+    float openAmp = 0.18 + uVoice * (0.95 + wave * 0.65);
+    pos.y = pos.y * openAmp;
+  }
+  vNorm = normalize(uNormalMat * aNorm);
+  vLocal = aPos;
+  gl_Position = uMvp * vec4(pos, 1.0);
+}`;
+
+    const fsSrc = `#version 300 es
+precision highp float;
+in vec3 vNorm;
+in vec3 vLocal;
+uniform vec3 uColorA;
+uniform vec3 uColorB;
+uniform vec3 uEyeColor;
+uniform float uVoice;
+uniform float uGlow;
+uniform float uTime;
+uniform int uKind;
+out vec4 fragColor;
+void main() {
+  vec3 N = normalize(vNorm);
+  vec3 V = vec3(0.0, 0.0, 1.0);
+  vec3 L1 = normalize(vec3(0.42, 0.70, 0.85));
+  vec3 L2 = normalize(vec3(-0.62, -0.35, 0.65));
+  float ndl1 = max(dot(N, L1), 0.0);
+  float ndl2 = max(dot(N, L2), 0.0);
+  float fresnel = pow(1.0 - max(dot(N, V), 0.0), 2.2);
+  vec3 H = normalize(L1 + V);
+  float spec = pow(max(dot(N, H), 0.0), 28.0);
+
+  vec3 col;
+  float alpha = 0.92;
+  if (uKind == 0) {
+    float grad = clamp(vLocal.y * 0.65 + 0.5, 0.0, 1.0);
+    vec3 base = mix(uColorB, uColorA, grad);
+    col = base * (0.34 + ndl1 * 0.78 + ndl2 * 0.25)
+        + uColorA * fresnel * (0.85 + uVoice * 0.65 + uGlow * 0.55)
+        + vec3(1.0) * spec * 0.75;
+    alpha = 0.86 + fresnel * 0.14;
+  } else if (uKind == 1) {
+    float pulse = 0.65 + 0.35 * sin(uTime * 5.0 + vLocal.x * 6.0);
+    col = mix(uColorA, uColorB, 0.4) * (0.9 + uVoice * 0.7 + uGlow * 0.6) * pulse + vec3(0.4) * spec;
+    alpha = 0.72 + uVoice * 0.24;
+  } else if (uKind == 2) {
+    col = uEyeColor * (1.15 + uGlow * 0.4);
+    alpha = 0.98;
+  } else if (uKind == 3) {
+    col = mix(uColorA, vec3(1.0), 0.42 + uVoice * 0.45);
+    alpha = 0.55 + uVoice * 0.45;
+  } else {
+    col = mix(uColorA, vec3(1.0), 0.55) * (1.0 + uVoice * 0.5);
+    alpha = 0.92;
+  }
+  fragColor = vec4(col * alpha, alpha);
+}`;
+
+    function compile(type, src) {
+      const sh = gl.createShader(type);
+      gl.shaderSource(sh, src);
+      gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+        gl.deleteShader(sh);
+        return null;
+      }
+      return sh;
+    }
+
+    const vs = compile(gl.VERTEX_SHADER, vsSrc);
+    const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+    if (!vs || !fs) return false;
+    const prog = gl.createProgram();
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      gl.deleteProgram(prog);
+      return false;
+    }
+
+    const uMvp = gl.getUniformLocation(prog, "uMvp");
+    const uNormalMat = gl.getUniformLocation(prog, "uNormalMat");
+    const uTime = gl.getUniformLocation(prog, "uTime");
+    const uVoice = gl.getUniformLocation(prog, "uVoice");
+    const uBreath = gl.getUniformLocation(prog, "uBreath");
+    const uKind = gl.getUniformLocation(prog, "uKind");
+    const uColorA = gl.getUniformLocation(prog, "uColorA");
+    const uColorB = gl.getUniformLocation(prog, "uColorB");
+    const uEyeColor = gl.getUniformLocation(prog, "uEyeColor");
+    const uGlow = gl.getUniformLocation(prog, "uGlow");
+
+    function createMesh(verts) {
+      const vao = gl.createVertexArray();
+      gl.bindVertexArray(vao);
+      const vbo = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
+      gl.enableVertexAttribArray(1);
+      gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
+      gl.bindVertexArray(null);
+      return { vao, count: verts.length / 6 };
+    }
+
+    function pushTri(out, a, b, c) {
+      const ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
+      const vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
+      let nx = uy * vz - uz * vy;
+      let ny = uz * vx - ux * vz;
+      let nz = ux * vy - uy * vx;
+      const len = Math.hypot(nx, ny, nz) || 1;
+      nx /= len; ny /= len; nz /= len;
+      out.push(
+        a[0], a[1], a[2], nx, ny, nz,
+        b[0], b[1], b[2], nx, ny, nz,
+        c[0], c[1], c[2], nx, ny, nz
+      );
+    }
+
+    function norm3(v, r) {
+      const l = Math.hypot(v[0], v[1], v[2]) || 1;
+      return [(v[0] / l) * r, (v[1] / l) * r, (v[2] / l) * r];
+    }
+
+    function buildIcosphere(radius, depth) {
+      const t = (1 + Math.sqrt(5)) / 2;
+      const raw = [
+        [-1, t, 0], [1, t, 0], [-1, -t, 0], [1, -t, 0],
+        [0, -1, t], [0, 1, t], [0, -1, -t], [0, 1, -t],
+        [t, 0, -1], [t, 0, 1], [-t, 0, -1], [-t, 0, 1],
+      ].map((v) => norm3(v, radius));
+      let tris = [
+        [0,11,5],[0,5,1],[0,1,7],[0,7,10],[0,10,11],
+        [1,5,9],[5,11,4],[11,10,2],[10,7,6],[7,1,8],
+        [3,9,4],[3,4,2],[3,2,6],[3,6,8],[3,8,9],
+        [4,9,5],[2,4,11],[6,2,10],[8,6,7],[9,8,1],
+      ].map(([i, j, k]) => [raw[i], raw[j], raw[k]]);
+
+      for (let d = 0; d < depth; d++) {
+        const next = [];
+        for (const [a, b, c] of tris) {
+          const ab = norm3([(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5, (a[2] + b[2]) * 0.5], radius);
+          const bc = norm3([(b[0] + c[0]) * 0.5, (b[1] + c[1]) * 0.5, (b[2] + c[2]) * 0.5], radius);
+          const ca = norm3([(c[0] + a[0]) * 0.5, (c[1] + a[1]) * 0.5, (c[2] + a[2]) * 0.5], radius);
+          next.push([a, ab, ca], [b, bc, ab], [c, ca, bc], [ab, bc, ca]);
+        }
+        tris = next;
+      }
+      const out = [];
+      for (const [a, b, c] of tris) pushTri(out, a, b, c);
+      return createMesh(out);
+    }
+
+    function buildTorus(majorR, minorR, segU, segV) {
+      const out = [];
+      function pt(u, v) {
+        const cu = Math.cos(u), su = Math.sin(u);
+        const cv = Math.cos(v), sv = Math.sin(v);
+        const r = majorR + minorR * cv;
+        return [r * cu, minorR * sv, r * su];
+      }
+      for (let i = 0; i < segU; i++) {
+        const u0 = (i / segU) * Math.PI * 2;
+        const u1 = ((i + 1) / segU) * Math.PI * 2;
+        for (let j = 0; j < segV; j++) {
+          const v0 = (j / segV) * Math.PI * 2;
+          const v1 = ((j + 1) / segV) * Math.PI * 2;
+          const p00 = pt(u0, v0), p10 = pt(u1, v0), p11 = pt(u1, v1), p01 = pt(u0, v1);
+          pushTri(out, p00, p10, p11);
+          pushTri(out, p00, p11, p01);
+        }
+      }
+      return createMesh(out);
+    }
+
+    function buildDiamond(r) {
+      const top = [0, r * 1.4, 0], bot = [0, -r * 1.4, 0];
+      const ring = [[r, 0, 0], [0, 0, r], [-r, 0, 0], [0, 0, -r]];
+      const out = [];
+      for (let i = 0; i < 4; i++) {
+        const a = ring[i], b = ring[(i + 1) % 4];
+        pushTri(out, top, a, b);
+        pushTri(out, bot, b, a);
+      }
+      return createMesh(out);
+    }
+
+    function buildEyeDisc(r, segs) {
+      const out = [];
+      const center = [0, 0, 0];
+      for (let i = 0; i < segs; i++) {
+        const a0 = (i / segs) * Math.PI * 2;
+        const a1 = ((i + 1) / segs) * Math.PI * 2;
+        pushTri(out, center, [Math.cos(a0) * r, Math.sin(a0) * r, 0], [Math.cos(a1) * r, Math.sin(a1) * r, 0]);
+      }
+      return createMesh(out);
+    }
+
+    function buildMouthRibbon(segs) {
+      const out = [];
+      const halfW = 0.24;
+      const halfH = 0.048;
+      for (let i = 0; i < segs; i++) {
+        const t0 = i / segs;
+        const t1 = (i + 1) / segs;
+        const x0 = (t0 * 2 - 1) * halfW;
+        const x1 = (t1 * 2 - 1) * halfW;
+        const env0 = Math.sin(t0 * Math.PI);
+        const env1 = Math.sin(t1 * Math.PI);
+        const z0 = Math.sqrt(Math.max(0.05, 0.36 - x0 * x0)) * 0.22;
+        const z1 = Math.sqrt(Math.max(0.05, 0.36 - x1 * x1)) * 0.22;
+        const p00 = [x0, -halfH * env0, z0];
+        const p01 = [x0,  halfH * env0, z0];
+        const p10 = [x1, -halfH * env1, z1];
+        const p11 = [x1,  halfH * env1, z1];
+        pushTri(out, p00, p10, p11);
+        pushTri(out, p00, p11, p01);
+      }
+      return createMesh(out);
+    }
+
+    const coreMesh = buildIcosphere(0.58, 1);
+    const haloMesh = buildTorus(0.92, 0.032, 40, 10);
+    const sparkMesh = buildDiamond(0.085);
+    const eyeMesh = buildEyeDisc(0.068, 14);
+    const mouthMesh = buildMouthRibbon(20);
+
+    function mat4Perspective(fov, aspect, near, far) {
+      const f = 1 / Math.tan(fov * 0.5);
+      const nf = 1 / (near - far);
+      return new Float32Array([
+        f / aspect, 0, 0, 0,
+        0, f, 0, 0,
+        0, 0, (far + near) * nf, -1,
+        0, 0, 2 * far * near * nf, 0,
+      ]);
+    }
+
+    function mat4Mul(a, b) {
+      const out = new Float32Array(16);
+      for (let c = 0; c < 4; c++) {
+        for (let r = 0; r < 4; r++) {
+          out[c * 4 + r] =
+            a[0 * 4 + r] * b[c * 4 + 0] +
+            a[1 * 4 + r] * b[c * 4 + 1] +
+            a[2 * 4 + r] * b[c * 4 + 2] +
+            a[3 * 4 + r] * b[c * 4 + 3];
+        }
+      }
+      return out;
+    }
+
+    function quatFromEuler(pitch, yaw, roll) {
+      const cx = Math.cos(pitch * 0.5), sx = Math.sin(pitch * 0.5);
+      const cy = Math.cos(yaw * 0.5), sy = Math.sin(yaw * 0.5);
+      const cz = Math.cos(roll * 0.5), sz = Math.sin(roll * 0.5);
+      return [
+        sx * cy * cz - cx * sy * sz,
+        cx * sy * cz + sx * cy * sz,
+        cx * cy * sz - sx * sy * cz,
+        cx * cy * cz + sx * sy * sz,
+      ];
+    }
+
+    function quatNlerp(a, b, t) {
+      let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+      const s = dot < 0 ? -1 : 1;
+      const q = [
+        a[0] + (s * b[0] - a[0]) * t,
+        a[1] + (s * b[1] - a[1]) * t,
+        a[2] + (s * b[2] - a[2]) * t,
+        a[3] + (s * b[3] - a[3]) * t,
+      ];
+      const len = Math.hypot(q[0], q[1], q[2], q[3]) || 1;
+      return [q[0] / len, q[1] / len, q[2] / len, q[3] / len];
+    }
+
+    function mat4FromQuatTRS(q, tx, ty, tz, sx, sy, sz) {
+      const [x, y, z, w] = q;
+      const x2 = x + x, y2 = y + y, z2 = z + z;
+      const xx = x * x2, xy = x * y2, xz = x * z2;
+      const yy = y * y2, yz = y * z2, zz = z * z2;
+      const wx = w * x2, wy = w * y2, wz = w * z2;
+      return new Float32Array([
+        (1 - (yy + zz)) * sx, (xy + wz) * sx,       (xz - wy) * sx,       0,
+        (xy - wz) * sy,       (1 - (xx + zz)) * sy, (yz + wx) * sy,       0,
+        (xz + wy) * sz,       (yz - wx) * sz,       (1 - (xx + yy)) * sz, 0,
+        tx,                   ty,                   tz,                   1,
+      ]);
+    }
+
+    function normalMat3(m) {
+      return new Float32Array([
+        m[0], m[1], m[2],
+        m[4], m[5], m[6],
+        m[8], m[9], m[10],
+      ]);
+    }
+
+    function resizeCanvas() {
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const rect = glCanvas.getBoundingClientRect();
+      const w = Math.max(120, Math.round((rect.width || 116) * dpr));
+      const h = Math.max(120, Math.round((rect.height || 116) * dpr));
+      if (glCanvas.width !== w || glCanvas.height !== h) {
+        glCanvas.width = w;
+        glCanvas.height = h;
+      }
+      gl.viewport(0, 0, glCanvas.width, glCanvas.height);
+    }
+
+    function drawMesh(mesh, modelMat, vpMat, kind) {
+      const mvp = mat4Mul(vpMat, modelMat);
+      gl.uniformMatrix4fv(uMvp, false, mvp);
+      gl.uniformMatrix3fv(uNormalMat, false, normalMat3(modelMat));
+      gl.uniform1i(uKind, kind);
+      gl.bindVertexArray(mesh.vao);
+      gl.drawArrays(gl.TRIANGLES, 0, mesh.count);
+    }
+
+    gl.enable(gl.DEPTH_TEST);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    stage.classList.add("gl-ready");
+
+    let lastTs = performance.now();
+    function frame(now) {
+      const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) * 0.001));
+      lastTs = now;
+      const t = now * 0.001;
+
+      resizeCanvas();
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      gl.useProgram(prog);
+
+      // Smooth breathing physics + syllable-cadence lip-sync envelope
+      const breath = Math.sin(t * 1.9) * 0.5 + 0.5;
+      const speechMod = anim.speaking
+        ? (0.45 + 0.55 * Math.abs(Math.sin(t * 12.8) * Math.cos(t * 6.7)))
+        : 0.0;
+      const desiredVoice = anim.speaking ? anim.voiceTarget * speechMod : 0.0;
+      anim.voiceEnergy += (desiredVoice - anim.voiceEnergy) * Math.min(1, dt * 14);
+      anim.decisionGlow = Math.max(0, anim.decisionGlow - dt * 1.1);
+
+      // Natural eye blink every ~3.6 - 5.4s
+      anim.blinkTimer -= dt;
+      if (anim.blinkTimer <= 0) {
+        anim.blinkAmount = Math.sin(Math.min(1, -anim.blinkTimer / 0.14) * Math.PI);
+        if (anim.blinkTimer < -0.14) {
+          anim.blinkTimer = 3.4 + ((Math.sin(t * 17.3) * 0.5 + 0.5) * 2.0);
+          anim.blinkAmount = 0;
+        }
+      }
+
+      // Smooth quaternion eye-tracking with subtle idle sway
+      const idleAge = (now - anim.pointerActiveAt) * 0.001;
+      const idleYaw = idleAge > 2.2 ? Math.sin(t * 0.85) * 0.16 : 0;
+      const idlePitch = idleAge > 2.2 ? Math.cos(t * 0.65) * 0.09 : 0;
+      const desiredQ = quatFromEuler(
+        anim.targetPitch + idlePitch,
+        anim.targetYaw + idleYaw,
+        Math.sin(t * 1.1) * 0.05
+      );
+      anim.curQuat = quatNlerp(anim.curQuat, desiredQ, Math.min(1, dt * 8.5));
+
+      const pal = MODE_PALETTES[currentMode] || MODE_PALETTES.both;
+      const shift = anim.vrmHueShift;
+      gl.uniform3f(uColorA, Math.min(1, Math.max(0, pal.a[0] + shift)), pal.a[1], Math.min(1, Math.max(0, pal.a[2] - shift)));
+      gl.uniform3f(uColorB, pal.b[0], Math.min(1, Math.max(0, pal.b[1] + shift * 0.5)), pal.b[2]);
+      gl.uniform3f(uEyeColor, pal.eye[0], pal.eye[1], pal.eye[2]);
+      gl.uniform1f(uTime, t);
+      gl.uniform1f(uVoice, anim.voiceEnergy);
+      gl.uniform1f(uBreath, breath);
+      gl.uniform1f(uGlow, anim.decisionGlow);
+
+      const proj = mat4Perspective(0.86, glCanvas.width / Math.max(1, glCanvas.height), 0.1, 20.0);
+      const view = new Float32Array([
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        0, 0, -2.95, 1,
+      ]);
+      const vp = mat4Mul(proj, view);
+      const hoverY = Math.sin(t * 1.9) * 0.055;
+
+      // 1. Crystalline Aither Core
+      const coreMat = mat4FromQuatTRS(anim.curQuat, 0, hoverY, 0, 1, 1, 1);
+      drawMesh(coreMesh, coreMat, vp, 0);
+
+      // 2. Twin Eye-Tracking Luminous Eyes (mounted on core local frame)
+      const eyeScaleY = Math.max(0.12, 1.0 - anim.blinkAmount * 0.88);
+      const leftEyeLocal = mat4FromQuatTRS([0, 0, 0, 1], -0.175, 0.11, 0.57, 1.0, eyeScaleY, 1.0);
+      const rightEyeLocal = mat4FromQuatTRS([0, 0, 0, 1], 0.175, 0.11, 0.57, 1.0, eyeScaleY, 1.0);
+      drawMesh(eyeMesh, mat4Mul(coreMat, leftEyeLocal), vp, 2);
+      drawMesh(eyeMesh, mat4Mul(coreMat, rightEyeLocal), vp, 2);
+
+      // 3. Audio-Reactive 3D Lip-Sync Mouth-Wave Ribbon
+      const mouthLocal = mat4FromQuatTRS([0, 0, 0, 1], 0, -0.16, 0.49, 1.0, 1.0, 1.0);
+      drawMesh(mouthMesh, mat4Mul(coreMat, mouthLocal), vp, 3);
+
+      // 4. Orbital Holographic Halo Ring
+      const haloQ = quatFromEuler(0.62 + Math.sin(t * 0.9) * 0.12, t * 0.75, 0.25);
+      const haloMat = mat4FromQuatTRS(haloQ, 0, hoverY * 0.5, 0, 1, 1, 1);
+      drawMesh(haloMesh, haloMat, vp, 1);
+
+      // 5. Orbiting Spirit Sparks (fairy / both / swarm modes)
+      const sparkCount = currentMode === "swarm" ? 3 : (currentMode === "avatar" ? 0 : 1);
+      for (let i = 0; i < sparkCount; i++) {
+        const angle = t * (1.55 + i * 0.25) + (i * Math.PI * 2) / Math.max(1, sparkCount);
+        const radius = 0.98 + anim.voiceEnergy * 0.16;
+        const sx = Math.cos(angle) * radius;
+        const sy = Math.sin(angle * 1.4) * 0.34 + hoverY;
+        const sz = Math.sin(angle) * radius * 0.65;
+        const sq = quatFromEuler(t * 1.8, t * 2.2 + i, 0);
+        const sparkMat = mat4FromQuatTRS(sq, sx, sy, sz, 1, 1, 1);
+        drawMesh(sparkMesh, sparkMat, vp, 4);
+      }
+
+      requestAnimationFrame(frame);
+    }
+
+    requestAnimationFrame(frame);
+    return true;
   }
 
   applyMode("both");
   applyDock(false);
+  initWebGL2Stage();
   discoverLocalModels();
+  refreshDecisionBadge();
+  connectEventStream();
 })();
 </script>
 </body>
@@ -1899,5 +2746,56 @@ mod tests {
                 "AITHER_CAPTURE_STUDIO_HTML must not use {forbidden}"
             );
         }
+    }
+
+    #[test]
+    fn avatar_stage_v2_webgl2_sse_and_vrm_parser_wiring() {
+        for required in [
+            "id=\"glStage\"",
+            "getContext(\"webgl2\"",
+            "#version 300 es",
+            "new EventSource(\"/events\")",
+            "addEventListener(\"voice\"",
+            "addEventListener(\"decision\"",
+            "addEventListener(\"command\"",
+            "/api/avatar/model?id=",
+            "parseGlbMetadata",
+            "0x46546C67",
+            "0x4E4F534A",
+            "id=\"modelSelect\"",
+            "avatar:dock",
+            "quatNlerp",
+            "buildMouthRibbon",
+        ] {
+            assert!(
+                AITHER_AVATAR_STAGE_V2_HTML.contains(required),
+                "AITHER_AVATAR_STAGE_V2_HTML missing v0.8.0 3D/SSE token: {required}"
+            );
+        }
+
+        // Strict DOM-only safety (no eval / Function / innerHTML)
+        for forbidden in ["innerHTML", "outerHTML", "document.write", "eval(", "new Function"] {
+            assert!(
+                !AITHER_AVATAR_STAGE_V2_HTML.contains(forbidden),
+                "AITHER_AVATAR_STAGE_V2_HTML must not contain {forbidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn avatar_stage_state_json_returns_expected_schema() {
+        let state = avatar_stage_state_json("FAIRY", true);
+        assert_eq!(state["ok"], json!(true));
+        assert_eq!(state["mode"], json!("fairy"));
+        assert_eq!(state["docked"], json!(true));
+        assert!(state["avatars"].is_array(), "avatars must be a JSON array");
+        assert!(state["voice"].is_object(), "voice must be a JSON object");
+        assert!(state["voice"].get("endpoint").is_some());
+
+        // Unknown mode normalizes safely to "both"
+        let fallback = avatar_stage_state_json("invalid-mode", false);
+        assert_eq!(fallback["ok"], json!(true));
+        assert_eq!(fallback["mode"], json!("both"));
+        assert_eq!(fallback["docked"], json!(false));
     }
 }

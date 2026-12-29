@@ -266,6 +266,7 @@ pub fn send_wol_magic_packet(aither_home: &Path, target: &str) -> Value {
 // Installed Windows Apps Scanner (Start Menu .lnk walk, <5ms)
 // ---------------------------------------------------------------------------
 
+#[cfg(windows)]
 fn walk_lnk_dir(dir: &Path, depth: usize, out: &mut Vec<Value>, seen: &mut HashSet<String>) {
     if depth > 3 || out.len() >= 180 {
         return;

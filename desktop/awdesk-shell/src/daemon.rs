@@ -2,16 +2,19 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-//! Full-parity native Rust backend daemon for AitherOS Desktop (`awdesk-shell` v0.7.0).
+//! Full-parity native Rust backend daemon for AitherOS Desktop (`awdesk-shell` v0.8.0).
 //! Matches Electron `encasing-shell.cjs` / `bridge-server.cjs` / `shell-telemetry.cjs` / `harness-bridge.cjs` / `fleet-power.cjs`
-//! and serves all Encasing Shell HTML surfaces, Control Plane + MCP + SSE, AitherBrowser v2, Command Center, and Avatar/Capture Studio.
+//! and serves all Encasing Shell HTML surfaces, Control Plane + MCP + SSE, AitherBrowser v2 (+ MV3 Extensions, Vault, Sync),
+//! Command Center, WebGL2 3D Avatar/Capture Studio, Clipboard/Pins/Boards, Screen Recorder, `<50ms` Voice Router, and OOBE.
 
 use crate::avatar_stage;
 use crate::browser_engines;
+use crate::browser_extensions;
 use crate::browser_parity;
 use crate::command_center;
 use crate::control_plane::{self, ControlPlaneState};
 use crate::win32_ops;
+use crate::workspace_tools;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -87,6 +90,8 @@ pub struct ShellState {
     pub stay_awake: bool,
     #[serde(default = "default_avatar_mode")]
     pub avatar_mode: String,
+    #[serde(default)]
+    pub avatar_docked: bool,
 }
 
 fn default_true() -> bool {
@@ -125,6 +130,7 @@ impl Default for ShellState {
             house: resolve_house_name(),
             stay_awake: false,
             avatar_mode: "both".to_string(),
+            avatar_docked: false,
         }
     }
 }
@@ -148,6 +154,7 @@ impl ShellState {
             "uiShell": self.ui_shell,
             "ui_shell": self.ui_shell,
             "avatarMode": self.avatar_mode,
+            "avatarDocked": self.avatar_docked,
             "zen": is_zen,
             "stayAwake": self.stay_awake,
             "mouseMode": self.mouse_mode,
@@ -202,6 +209,7 @@ pub struct AwdeskDaemonHandle {
     pub browser_state: Arc<Mutex<BrowserApiState>>,
     pub control_plane: ControlPlaneState,
     pub page_context: browser_parity::SharedPageContext,
+    pub recorder: workspace_tools::RecorderState,
 }
 
 pub fn now_unix() -> u64 {
@@ -1136,6 +1144,62 @@ fn content_type_for(path: &Path) -> &'static str {
     }
 }
 
+fn is_sensitive_local_route(path: &str) -> bool {
+    path.starts_with("/api/browser/passwords")
+        || path.starts_with("/api/browser/extensions")
+        || path.starts_with("/api/browser/sync")
+        || path == "/api/browser/launch-chromium-ext"
+        || path.starts_with("/api/clipboard")
+        || path.starts_with("/api/recording")
+        || path == "/api/voice/command"
+        || path.starts_with("/api/pins")
+        || path.starts_with("/api/boards")
+        || path.starts_with("/api/oobe")
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let trimmed = origin.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let Some(authority) = trimmed.strip_prefix("http://") else {
+        return false;
+    };
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.contains('@')
+    {
+        return false;
+    }
+    let (host, port_opt) = if let Some(rest) = authority.strip_prefix("[::1]") {
+        if rest.is_empty() {
+            ("[::1]", None)
+        } else if let Some(p) = rest.strip_prefix(':') {
+            ("[::1]", Some(p))
+        } else {
+            return false;
+        }
+    } else if let Some((h, p)) = authority.split_once(':') {
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+
+    if !(host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") || host == "[::1]") {
+        return false;
+    }
+    if let Some(p) = port_opt {
+        if p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        matches!(p.parse::<u16>(), Ok(n) if n >= 1)
+    } else {
+        true
+    }
+}
+
 fn json_resp(code: u16, v: &Value) -> Response<std::io::Cursor<Vec<u8>>> {
     let bytes = serde_json::to_vec(v).unwrap_or_else(|_| b"{}".to_vec());
     Response::from_data(bytes)
@@ -1143,6 +1207,27 @@ fn json_resp(code: u16, v: &Value) -> Response<std::io::Cursor<Vec<u8>>> {
         .with_header(Header::from_bytes("Content-Type", "application/json; charset=utf-8").unwrap())
         .with_header(Header::from_bytes("Access-Control-Allow-Origin", "*").unwrap())
         .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap())
+}
+
+fn json_resp_private(
+    code: u16,
+    v: &Value,
+    loopback_origin: Option<&str>,
+) -> Response<std::io::Cursor<Vec<u8>>> {
+    let bytes = serde_json::to_vec(v).unwrap_or_else(|_| b"{}".to_vec());
+    let mut resp = Response::from_data(bytes)
+        .with_status_code(StatusCode(code))
+        .with_header(Header::from_bytes("Content-Type", "application/json; charset=utf-8").unwrap())
+        .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap())
+        .with_header(Header::from_bytes("Vary", "Origin").unwrap());
+    if let Some(orig) = loopback_origin {
+        if is_loopback_origin(orig) {
+            if let Ok(h) = Header::from_bytes("Access-Control-Allow-Origin", orig.as_bytes()) {
+                resp = resp.with_header(h);
+            }
+        }
+    }
+    resp
 }
 
 fn serve_file(path: &Path) -> Response<std::io::Cursor<Vec<u8>>> {
@@ -1329,6 +1414,7 @@ pub fn start_awdesk_daemon(
     let browser_state = Arc::new(Mutex::new(BrowserApiState::default()));
     let control_plane = ControlPlaneState::new();
     let page_context = browser_parity::new_page_context_store();
+    let recorder = workspace_tools::new_recorder_state();
 
     control_plane.push_event(
         "ready",
@@ -1347,22 +1433,53 @@ pub fn start_awdesk_daemon(
     let browser_clone = browser_state.clone();
     let cp_clone = control_plane.clone();
     let page_ctx_clone = page_context.clone();
+    let rec_clone = recorder.clone();
 
     thread::spawn(move || {
         for mut req in server.incoming_requests() {
             let method = req.method().clone();
             let raw_url = req.url().to_string();
             let path_only = raw_url.split('?').next().unwrap_or("/");
+            let req_origin: Option<String> = req
+                .headers()
+                .iter()
+                .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("Origin"))
+                .map(|h| h.value.as_str().trim().to_string());
+            let sensitive_route = is_sensitive_local_route(path_only);
+
+            if sensitive_route {
+                if let Some(ref orig) = req_origin {
+                    if !is_loopback_origin(orig) {
+                        let _ = req.respond(json_resp_private(
+                            403,
+                            &json!({ "ok": false, "error": "cross_origin_forbidden" }),
+                            None,
+                        ));
+                        continue;
+                    }
+                }
+            }
 
             if method == Method::Options {
-                let r = Response::from_string("")
+                let mut r = Response::from_string("")
                     .with_status_code(StatusCode(204))
-                    .with_header(Header::from_bytes("Access-Control-Allow-Origin", "*").unwrap())
                     .with_header(Header::from_bytes("Access-Control-Allow-Methods", "GET,POST,OPTIONS").unwrap())
                     .with_header(Header::from_bytes("Access-Control-Allow-Headers", "Content-Type,Authorization,Last-Event-ID").unwrap());
+                if sensitive_route {
+                    r = r.with_header(Header::from_bytes("Vary", "Origin").unwrap());
+                    if let Some(ref orig) = req_origin {
+                        if let Ok(h) = Header::from_bytes("Access-Control-Allow-Origin", orig.as_bytes()) {
+                            r = r.with_header(h);
+                        }
+                    }
+                } else {
+                    r = r.with_header(Header::from_bytes("Access-Control-Allow-Origin", "*").unwrap());
+                }
                 let _ = req.respond(r);
                 continue;
             }
+            let valid_loopback_origin = req_origin.as_deref().filter(|o| is_loopback_origin(o));
+            let priv_json = |code: u16, v: &Value| json_resp_private(code, v, valid_loopback_origin);
 
             // Non-blocking Server-Sent Events stream (`GET /events`)
             if method == Method::Get && path_only == "/events" {
@@ -1656,8 +1773,89 @@ pub fn start_awdesk_daemon(
                     }),
                 ),
                 (Method::Get, "/api/recording") => {
-                    json_resp(200, &json!({ "recording": false, "paused": false, "state": "idle" }))
+                    priv_json(200, &workspace_tools::recording_status(&rec_clone))
                 }
+                (Method::Post, "/api/recording/start") => {
+                    let body = read_body_json(&mut req);
+                    let mode = body
+                        .get("mode")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("screen");
+                    let res = workspace_tools::start_recording(&rec_clone, mode);
+                    cp_clone.push_event("recording", res.clone());
+                    priv_json(200, &res)
+                }
+                (Method::Post, "/api/recording/stop") => {
+                    let res = workspace_tools::stop_recording(&rec_clone);
+                    cp_clone.push_event("recording", res.clone());
+                    priv_json(200, &res)
+                }
+                // -----------------------------------------------------------
+                // v0.8.0 Workspace Tools: Clipboard, Pins, Boards, Voice Router & OOBE
+                // -----------------------------------------------------------
+                (Method::Get, "/api/clipboard") => {
+                    if raw_url.contains("sync=1") {
+                        if let Some(os_txt) = workspace_tools::read_os_clipboard() {
+                            if !os_txt.trim().is_empty() {
+                                let _ = workspace_tools::push_clipboard_text(&os_txt);
+                            }
+                        }
+                    }
+                    let entries = workspace_tools::load_clipboard_history();
+                    priv_json(
+                        200,
+                        &json!({ "ok": true, "count": entries.len(), "entries": entries }),
+                    )
+                }
+                (Method::Post, "/api/clipboard") => {
+                    let body = read_body_json(&mut req);
+                    let text = body.get("text").and_then(|x| x.as_str()).unwrap_or("");
+                    let copy_os = body.get("copy").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let mut res = workspace_tools::push_clipboard_text(text);
+                    if copy_os && res.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
+                        let copied = workspace_tools::write_os_clipboard(text);
+                        if let Some(obj) = res.as_object_mut() {
+                            obj.insert("copiedToOs".to_string(), json!(copied));
+                        }
+                    }
+                    priv_json(200, &res)
+                }
+                (Method::Post, "/api/clipboard/clear") => {
+                    priv_json(200, &workspace_tools::clear_clipboard_history())
+                }
+                (Method::Get, "/api/pins") => priv_json(200, &workspace_tools::list_pins()),
+                (Method::Post, "/api/pins") => {
+                    let body = read_body_json(&mut req);
+                    let kind = body.get("kind").and_then(|x| x.as_str()).unwrap_or("note");
+                    let title = body.get("title").and_then(|x| x.as_str()).unwrap_or("");
+                    let target = body.get("target").and_then(|x| x.as_str()).unwrap_or("");
+                    priv_json(200, &workspace_tools::add_pin(kind, title, target))
+                }
+                (Method::Post, "/api/pins/remove") => {
+                    let body = read_body_json(&mut req);
+                    let id = body.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                    priv_json(200, &workspace_tools::remove_pin(id))
+                }
+                (Method::Get, "/api/boards") => priv_json(200, &workspace_tools::list_boards()),
+                (Method::Post, "/api/boards") => {
+                    let body = read_body_json(&mut req);
+                    let id = body.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                    let title = body.get("title").and_then(|x| x.as_str()).unwrap_or("");
+                    let markdown = body.get("markdown").and_then(|x| x.as_str()).unwrap_or("");
+                    priv_json(200, &workspace_tools::save_board(id, title, markdown))
+                }
+                (Method::Post, "/api/boards/delete") => {
+                    let body = read_body_json(&mut req);
+                    let id = body.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                    priv_json(200, &workspace_tools::delete_board(id))
+                }
+                (Method::Get, "/pins-board") => html_resp(workspace_tools::AITHER_PINS_BOARD_HTML),
+                (Method::Get, "/api/oobe") => priv_json(200, &workspace_tools::oobe_status()),
+                (Method::Post, "/api/oobe") => {
+                    let body = read_body_json(&mut req);
+                    priv_json(200, &workspace_tools::complete_oobe(&body))
+                }
+                (Method::Get, "/oobe") => html_resp(workspace_tools::AITHER_OOBE_HTML),
                 (Method::Get, "/api/widgets") => json_resp(200, &json!([])),
                 (Method::Get, "/api/shell/state") => {
                     let v = state_clone
@@ -1972,6 +2170,56 @@ pub fn start_awdesk_daemon(
                     // Always register the running binary (`current_exe()`) — never accept caller-supplied exe paths.
                     json_resp(200, &browser_parity::register_default_browser_hkcu(""))
                 }
+                // -----------------------------------------------------------
+                // v0.8.0 Extensions, Encrypted Passwords Vault, Sync & Chromium Fallback
+                // -----------------------------------------------------------
+                (Method::Get, "/api/browser/extensions") => {
+                    priv_json(200, &browser_extensions::list_extensions())
+                }
+                (Method::Post, "/api/browser/extensions") => {
+                    let body = read_body_json(&mut req);
+                    let id = body.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                    let enabled = body.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true);
+                    priv_json(200, &browser_extensions::toggle_extension(id, enabled))
+                }
+                (Method::Get, "/api/browser/passwords") => {
+                    priv_json(200, &browser_extensions::list_credentials())
+                }
+                (Method::Post, "/api/browser/passwords") => {
+                    let body = read_body_json(&mut req);
+                    let origin = body.get("origin").and_then(|x| x.as_str()).unwrap_or("");
+                    let username = body.get("username").and_then(|x| x.as_str()).unwrap_or("");
+                    let password = body.get("password").and_then(|x| x.as_str()).unwrap_or("");
+                    priv_json(
+                        200,
+                        &browser_extensions::save_credential(origin, username, password),
+                    )
+                }
+                (Method::Post, "/api/browser/passwords/delete") => {
+                    let body = read_body_json(&mut req);
+                    let id = body.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                    priv_json(200, &browser_extensions::delete_credential(id))
+                }
+                (Method::Post, "/api/browser/passwords/reveal") => {
+                    let body = read_body_json(&mut req);
+                    let id = body.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                    priv_json(200, &browser_extensions::reveal_credential(id))
+                }
+                (Method::Get, "/api/browser/sync") => {
+                    priv_json(200, &browser_extensions::export_sync_bundle())
+                }
+                (Method::Post, "/api/browser/sync") => {
+                    let body = read_body_json(&mut req);
+                    priv_json(200, &browser_extensions::import_sync_bundle(&body))
+                }
+                (Method::Post, "/api/browser/launch-chromium-ext") => {
+                    let body = read_body_json(&mut req);
+                    let url = body.get("url").and_then(|x| x.as_str()).unwrap_or("");
+                    priv_json(
+                        200,
+                        &browser_extensions::launch_chromium_with_extensions(url),
+                    )
+                }
 
                 // -----------------------------------------------------------
                 // Command Center Universal Search (`/command-center`, `/api/search`)
@@ -2039,6 +2287,13 @@ pub fn start_awdesk_daemon(
                         json_resp(404, &json!({ "ok": false, "error": "avatar_not_found" }))
                     }
                 }
+                (Method::Get, "/api/avatar/state") => {
+                    let (mode, docked) = state_clone
+                        .lock()
+                        .map(|s| (s.avatar_mode.clone(), s.avatar_docked))
+                        .unwrap_or_else(|_| ("both".to_string(), false));
+                    json_resp(200, &avatar_stage::avatar_stage_state_json(&mode, docked))
+                }
                 (Method::Get, "/api/voice/status") => json_resp(200, &avatar_stage::voice_status()),
                 (Method::Post, "/api/voice/speak") => {
                     let body = read_body_json(&mut req);
@@ -2048,7 +2303,99 @@ pub fn start_awdesk_daemon(
                         .and_then(|x| x.as_str())
                         .unwrap_or("");
                     let voice = body.get("voice").and_then(|x| x.as_str());
-                    json_resp(200, &avatar_stage::speak_aither(text, voice))
+                    let res = avatar_stage::speak_aither(text, voice);
+                    if !text.trim().is_empty() {
+                        cp_clone.push_event(
+                            "voice",
+                            json!({
+                                "speaking": true,
+                                "text": text.trim(),
+                                "spokenReply": text.trim(),
+                                "voice": res.get("voice").cloned().unwrap_or_else(|| json!("chatterbox:aither")),
+                                "ok": res.get("ok").cloned().unwrap_or_else(|| json!(false)),
+                            }),
+                        );
+                    }
+                    json_resp(200, &res)
+                }
+                (Method::Post, "/api/voice/command") => {
+                    let body = read_body_json(&mut req);
+                    let transcript = body
+                        .get("transcript")
+                        .or_else(|| body.get("text"))
+                        .or_else(|| body.get("command"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("");
+                    let mut routed = workspace_tools::route_voice_transcript(transcript);
+                    let matched = routed
+                        .get("matched")
+                        .and_then(|x| x.as_bool())
+                        .unwrap_or(false);
+                    if matched {
+                        let cmd = routed
+                            .get("cmd")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let arg = routed.get("arg").cloned().unwrap_or(Value::Null);
+                        let spoken_reply = routed
+                            .get("spokenReply")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let exec_res = match cmd.as_str() {
+                            "record.region" => {
+                                let mode = arg.as_str().unwrap_or("screen");
+                                let r = workspace_tools::start_recording(&rec_clone, mode);
+                                cp_clone.push_event("recording", r.clone());
+                                r
+                            }
+                            "record.stop" => {
+                                let r = workspace_tools::stop_recording(&rec_clone);
+                                cp_clone.push_event("recording", r.clone());
+                                r
+                            }
+                            "shell.tier.hearth"
+                            | "shell.tier.aitheros"
+                            | "shell.tier.uprizeos"
+                            | "shell.tier.fairies" => {
+                                let tier = cmd.trim_start_matches("shell.tier.");
+                                if let Ok(mut st) = state_clone.lock() {
+                                    st.ui_shell = tier.to_string();
+                                    save_persisted_state(&st);
+                                }
+                                cp_clone.enqueue_cmd(&cmd, arg.clone());
+                                json!({ "ok": true, "id": cmd, "queued": true, "tier": tier })
+                            }
+                            "pins.open" | "board.new" | "oobe.open" => {
+                                cp_clone.enqueue_cmd(&cmd, arg.clone());
+                                json!({ "ok": true, "id": cmd, "queued": true })
+                            }
+                            _ => control_plane::handle_command_run(
+                                &cp_clone,
+                                &browser_clone,
+                                &json!({ "id": cmd, "arg": arg }),
+                            ),
+                        };
+                        cp_clone.push_event(
+                            "voice",
+                            json!({
+                                "speaking": true,
+                                "matched": true,
+                                "cmd": cmd,
+                                "arg": arg,
+                                "transcript": transcript.trim(),
+                                "spokenReply": spoken_reply,
+                            }),
+                        );
+                        if let Some(obj) = routed.as_object_mut() {
+                            obj.insert("ok".to_string(), json!(true));
+                            obj.insert("result".to_string(), exec_res);
+                        }
+                    } else if let Some(obj) = routed.as_object_mut() {
+                        obj.insert("ok".to_string(), json!(true));
+                    }
+                    priv_json(200, &routed)
                 }
                 (Method::Get, "/capture-studio") => html_resp(avatar_stage::AITHER_CAPTURE_STUDIO_HTML),
                 (Method::Post, "/api/capture/save") => {
@@ -2139,6 +2486,12 @@ pub fn start_awdesk_daemon(
                 (Method::Get, "/aither-page/downloads") => {
                     html_resp(browser_parity::render_downloads_page(port))
                 }
+                (Method::Get, "/aither-page/extensions") => {
+                    html_resp(browser_extensions::render_extensions_page(port))
+                }
+                (Method::Get, "/aither-page/passwords") => {
+                    html_resp(browser_extensions::render_passwords_page(port))
+                }
                 (Method::Get, p) if p.starts_with("/aither-page/") => {
                     let sec = p.trim_start_matches("/aither-page/");
                     html_resp(browser_engines::render_internal_page(sec, port))
@@ -2207,6 +2560,7 @@ pub fn start_awdesk_daemon(
         browser_state,
         control_plane,
         page_context,
+        recorder,
     })
 }
 
@@ -2223,7 +2577,7 @@ mod tests {
         let health: Value = ureq::get(&format!("{base}/health")).call().unwrap().into_json().unwrap();
         assert_eq!(health["ok"], true);
         assert_eq!(health["runtime"], "rust-wry");
-        assert_eq!(health["version"], "0.7.0");
+        assert_eq!(health["version"], "0.8.0");
 
         let power: Value = ureq::get(&format!("{base}/api/power")).call().unwrap().into_json().unwrap();
         assert_eq!(power["ok"], true);
@@ -2378,5 +2732,164 @@ mod tests {
 
         let cap_html = ureq::get(&format!("{base}/capture-studio")).call().unwrap().into_string().unwrap();
         assert!(cap_html.contains("/api/capture/save"));
+
+        // v0.8.0 Extensions, Vault, Sync, Workspace Tools, Recorder, Voice Router, Avatar State & OOBE
+        let ext_list: Value = ureq::get(&format!("{base}/api/browser/extensions")).call().unwrap().into_json().unwrap();
+        assert_eq!(ext_list["ok"], true);
+        assert!(ext_list["extensions"].is_array());
+
+        let ext_page = ureq::get(&format!("{base}/aither-page/extensions")).call().unwrap().into_string().unwrap();
+        assert!(ext_page.contains("/api/browser/extensions"));
+
+        let pw_list: Value = ureq::get(&format!("{base}/api/browser/passwords")).call().unwrap().into_json().unwrap();
+        assert_eq!(pw_list["ok"], true);
+        assert!(pw_list["credentials"].is_array());
+
+        let pw_page = ureq::get(&format!("{base}/aither-page/passwords")).call().unwrap().into_string().unwrap();
+        assert!(pw_page.contains("/api/browser/passwords"));
+
+        let sync_exp: Value = ureq::get(&format!("{base}/api/browser/sync")).call().unwrap().into_json().unwrap();
+        assert_eq!(sync_exp["ok"], true);
+        assert_eq!(sync_exp["vault_excluded"], true);
+
+        let bad_chrome: Value = ureq::post(&format!("{base}/api/browser/launch-chromium-ext"))
+            .send_json(json!({ "url": "javascript:alert(1)" }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(bad_chrome["ok"], false);
+
+        let clip_list: Value = ureq::get(&format!("{base}/api/clipboard")).call().unwrap().into_json().unwrap();
+        assert_eq!(clip_list["ok"], true);
+        assert!(clip_list["entries"].is_array());
+
+        let pins_list: Value = ureq::get(&format!("{base}/api/pins")).call().unwrap().into_json().unwrap();
+        assert_eq!(pins_list["ok"], true);
+        assert!(pins_list["pins"].is_array());
+
+        let boards_list: Value = ureq::get(&format!("{base}/api/boards")).call().unwrap().into_json().unwrap();
+        assert_eq!(boards_list["ok"], true);
+        assert!(boards_list["boards"].is_array());
+
+        let pins_html = ureq::get(&format!("{base}/pins-board")).call().unwrap().into_string().unwrap();
+        assert!(pins_html.contains("/api/pins"));
+
+        let rec_st: Value = ureq::get(&format!("{base}/api/recording")).call().unwrap().into_json().unwrap();
+        assert_eq!(rec_st["ok"], true);
+        assert_eq!(rec_st["recording"], false);
+
+        let rec_stop: Value = ureq::post(&format!("{base}/api/recording/stop"))
+            .send_json(json!({}))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(rec_stop["ok"], false);
+
+        let voice_cmd: Value = ureq::post(&format!("{base}/api/voice/command"))
+            .send_json(json!({ "transcript": "zen mode" }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(voice_cmd["ok"], true);
+        assert_eq!(voice_cmd["matched"], true);
+        assert_eq!(voice_cmd["cmd"], "shell.zen");
+
+        // Speak triggers SSE "voice" event for live 3D avatar lip-sync
+        let _speak_res: Value = ureq::post(&format!("{base}/api/voice/speak"))
+            .send_json(json!({ "text": "Aither online" }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        let sse_voice = ureq::get(&format!("{base}/events?oneshot=1")).call().unwrap().into_string().unwrap();
+        assert!(sse_voice.contains("event: voice"), "expected SSE voice event");
+
+        let av_state: Value = ureq::get(&format!("{base}/api/avatar/state")).call().unwrap().into_json().unwrap();
+        assert_eq!(av_state["ok"], true);
+        assert!(av_state["avatars"].is_array());
+
+        let oobe_st: Value = ureq::get(&format!("{base}/api/oobe")).call().unwrap().into_json().unwrap();
+        assert_eq!(oobe_st["ok"], true);
+
+        let oobe_html = ureq::get(&format!("{base}/oobe")).call().unwrap().into_string().unwrap();
+        assert!(oobe_html.contains("/api/oobe"));
+    }
+
+    #[test]
+    fn sensitive_local_routes_reject_cross_origin_and_never_emit_wildcard_cors() {
+        assert!(is_loopback_origin("http://127.0.0.1"));
+        assert!(is_loopback_origin("http://127.0.0.1:47931"));
+        assert!(is_loopback_origin("http://localhost"));
+        assert!(is_loopback_origin("http://localhost:47931"));
+        assert!(is_loopback_origin("http://[::1]"));
+        assert!(is_loopback_origin("http://[::1]:47931"));
+        assert!(!is_loopback_origin("null"));
+        assert!(!is_loopback_origin("https://evil.example"));
+        assert!(!is_loopback_origin("http://127.0.0.1.evil.example"));
+        assert!(!is_loopback_origin("http://localhost.evil.example"));
+        assert!(!is_loopback_origin("http://127.0.0.1@evil.example"));
+        assert!(!is_loopback_origin("http://127.0.0.1:0"));
+        assert!(!is_loopback_origin("http://127.0.0.1:47931/path"));
+
+        let ui = PathBuf::from("/var/mnt/d/aitheros-ui/desktop/windows");
+        let handle = start_awdesk_daemon(ui, Some(0)).expect("daemon starts");
+        let base = format!("http://127.0.0.1:{}", handle.port);
+
+        // 1. Untrusted origins rejected with 403 and NO Access-Control-Allow-Origin
+        for (method, path, origin) in [
+            ("GET", "/api/browser/passwords", "https://evil.example"),
+            ("GET", "/api/browser/passwords", "http://127.0.0.1.evil.example"),
+            ("POST", "/api/browser/passwords/reveal", "https://evil.example"),
+            ("POST", "/api/browser/passwords/reveal", "http://127.0.0.1.evil.example"),
+            ("GET", "/api/clipboard", "https://evil.example"),
+            ("GET", "/api/clipboard", "null"),
+            ("OPTIONS", "/api/browser/passwords/reveal", "https://evil.example"),
+            ("POST", "/api/voice/command", "https://evil.example"),
+        ] {
+            let req = match method {
+                "POST" => ureq::post(&format!("{base}{path}")).set("Origin", origin),
+                "OPTIONS" => ureq::request("OPTIONS", &format!("{base}{path}")).set("Origin", origin),
+                _ => ureq::get(&format!("{base}{path}")).set("Origin", origin),
+            };
+            let res = if method == "POST" {
+                req.send_json(json!({ "id": "test", "transcript": "zen mode" }))
+            } else {
+                req.call()
+            };
+            match res {
+                Err(ureq::Error::Status(code, resp)) => {
+                    assert_eq!(code, 403, "expected 403 for {method} {path} Origin={origin}");
+                    assert!(
+                        resp.header("Access-Control-Allow-Origin").is_none(),
+                        "must not emit ACAO on rejected {method} {path}"
+                    );
+                    let body: Value = resp.into_json().unwrap();
+                    assert_eq!(body["error"], "cross_origin_forbidden");
+                }
+                other => panic!("expected 403 for {method} {path} Origin={origin}, got {other:?}"),
+            }
+        }
+
+        // 2. Absent Origin succeeds (200) and NEVER emits Access-Control-Allow-Origin: *
+        let no_orig = ureq::get(&format!("{base}/api/browser/passwords")).call().unwrap();
+        assert_eq!(no_orig.status(), 200);
+        assert!(no_orig.header("Access-Control-Allow-Origin").is_none());
+
+        // 3. Valid loopback Origin succeeds and reflects only exact loopback Origin with Vary: Origin
+        let good_orig = format!("http://127.0.0.1:{}", handle.port);
+        let ok_resp = ureq::get(&format!("{base}/api/browser/passwords"))
+            .set("Origin", &good_orig)
+            .call()
+            .unwrap();
+        assert_eq!(ok_resp.status(), 200);
+        assert_eq!(ok_resp.header("Access-Control-Allow-Origin"), Some(good_orig.as_str()));
+        assert_eq!(ok_resp.header("Vary"), Some("Origin"));
+
+        let opt_ok = ureq::request("OPTIONS", &format!("{base}/api/clipboard"))
+            .set("Origin", "http://localhost:47931")
+            .call()
+            .unwrap();
+        assert_eq!(opt_ok.status(), 204);
+        assert_eq!(opt_ok.header("Access-Control-Allow-Origin"), Some("http://localhost:47931"));
+        assert_eq!(opt_ok.header("Vary"), Some("Origin"));
     }
 }

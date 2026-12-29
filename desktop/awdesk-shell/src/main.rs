@@ -7,11 +7,13 @@
 mod avatar_stage;
 mod bridge;
 mod browser_engines;
+mod browser_extensions;
 mod browser_parity;
 mod command_center;
 mod control_plane;
 mod daemon;
 mod win32_ops;
+mod workspace_tools;
 #[cfg(any(windows, feature = "linux-webview"))]
 mod ui_gui;
 

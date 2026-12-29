@@ -98,11 +98,66 @@ jobs:
           }
           Remove-Item "dist/smoke.out" -Force
 
-      - name: Upload Windows artifact
+      - name: Build Windows NSIS installer (AitherOS-Setup-x64.exe)
+        shell: pwsh
+        run: |
+          $cargoToml = Get-Content "desktop/awdesk-shell/Cargo.toml" -Raw
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Could not parse version from desktop/awdesk-shell/Cargo.toml"
+          }
+          $ver = $Matches[1]
+
+          $stage = Join-Path (Get-Location) "dist/nsis-stage"
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage "ui") | Out-Null
+          Copy-Item "dist/AitherOS.exe" (Join-Path $stage "AitherOS.exe")
+
+          Get-ChildItem "desktop/windows" -Exclude ".pytest_cache", "__pycache__", "tests" | ForEach-Object {
+            Copy-Item $_.FullName -Destination (Join-Path $stage "ui") -Recurse -Force
+          }
+
+          foreach ($opt in @("chuzz", "obscura")) {
+            $optSrc = Join-Path "dist/optional" $opt
+            if (Test-Path $optSrc) {
+              Copy-Item $optSrc -Destination (Join-Path $stage $opt) -Recurse -Force
+            }
+          }
+          if (Test-Path "dist/optional/FAIRIES.exe") {
+            Copy-Item "dist/optional/FAIRIES.exe" (Join-Path $stage "FAIRIES.exe")
+          }
+
+          $makensis = (Get-Command makensis.exe -ErrorAction SilentlyContinue)?.Source
+          if (-not $makensis) {
+            foreach ($cand in @("C:\Program Files (x86)\NSIS\makensis.exe", "C:\Program Files\NSIS\makensis.exe")) {
+              if (Test-Path $cand) { $makensis = $cand; break }
+            }
+          }
+          if (-not $makensis) {
+            choco install nsis -y --no-progress
+            $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          }
+          if (-not (Test-Path $makensis)) {
+            throw "makensis.exe not found"
+          }
+
+          $outFile = Join-Path (Get-Location) "dist/AitherOS-Setup-x64.exe"
+          & $makensis "/DVERSION=$ver" "/DSTAGE_DIR=$stage" "/DOUTFILE=$outFile" "desktop/awdesk-shell/installer/awdesk-shell.nsi"
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $outFile)) {
+            throw "makensis failed with exit code $LASTEXITCODE"
+          }
+          $bytes = [IO.File]::ReadAllBytes($outFile)
+          if ($bytes.Length -lt 100000 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
+            throw "Invalid NSIS PE binary at $outFile"
+          }
+          Write-Host "Built $outFile ($($bytes.Length) bytes)"
+
+      - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
           name: awdesk-shell-windows-x64
-          path: dist/AitherOS.exe
+          path: |
+            dist/AitherOS.exe
+            dist/AitherOS-Setup-x64.exe
           if-no-files-found: error
 
   build-linux:
@@ -181,9 +236,10 @@ jobs:
           set -euo pipefail
           cd release-artifacts
           test -f AitherOS.exe
+          test -f AitherOS-Setup-x64.exe
           test -f awdesk-shell-linux-x86_64-headless
           test -f awdesk-shell-linux-x86_64-webview
-          sha256sum AitherOS.exe awdesk-shell-linux-x86_64-headless awdesk-shell-linux-x86_64-webview > SHA256SUMS.txt
+          sha256sum AitherOS.exe AitherOS-Setup-x64.exe awdesk-shell-linux-x86_64-headless awdesk-shell-linux-x86_64-webview > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Upload combined release bundle
