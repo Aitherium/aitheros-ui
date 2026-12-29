@@ -1,0 +1,414 @@
+#!/usr/bin/env python3
+"""awnix-decision-mesh-sync — Bidirectional cross-mesh Decision Card sync.
+
+Keeps local ``~/.aither/decisions`` synchronized with the owner decision hub
+(``https://app.aitherium.com/api/decisions`` by default) so:
+  1. Cards raised on any spoke Linux node immediately mirror to the hub
+     (visible and answerable on phone ``/decide``, Android push, ``#decisions``
+     relay, Discord DM, and the hub desktop).
+  2. Answers/cancellations made on phone, hub desktop, relay, or Discord flow
+     back into the local card store (and deliver into the raising session's
+     steer mailbox when ``adk.decisions.store`` is available).
+  3. Open hub cards from other machines mirror locally so ``awdesk`` shows one
+     unified inbox across the mesh.
+
+Exits 0 on normal sync, offline skip, or non-operator skip (401/403) so systemd
+timers never enter a failed state on offline laptops or customer nodes.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import socket
+import ssl
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+DEFAULT_HUB_URL = "https://app.aitherium.com/api/decisions"
+RELAY_USER_AGENT = "aither-relay/1.0"
+LINKS_FILENAME = ".mesh-links.json"
+HUB_MIRROR_PREFIX = "hub-mirror:"
+TIMEOUT_S = float(os.environ.get("AITHER_DECISIONS_SYNC_TIMEOUT", "10"))
+Opener = Callable[[urllib.request.Request, float], Tuple[int, str]]
+
+
+def _is_wsl() -> bool:
+    try:
+        txt = Path("/proc/sys/kernel/osrelease").read_text(encoding="utf-8", errors="ignore").lower()
+        return "microsoft" in txt or "wsl" in txt
+    except OSError:
+        return False
+
+
+def _origin() -> str:
+    raw = os.environ.get("AITHER_DECISIONS_ORIGIN", "").strip() or socket.gethostname()
+    return "".join(ch for ch in raw if ch.isalnum() or ch in "_.:-")[:96] or "linux-node"
+
+
+def _hub_url(explicit: str = "") -> str:
+    if os.environ.get("AITHER_DECISIONS_HUB", "").strip().lower() in ("0", "false", "no", "off"):
+        return ""
+    if os.environ.get("AITHER_DECISIONS_IS_HUB", "").strip().lower() in ("1", "true", "yes", "on"):
+        return ""
+    return (explicit or os.environ.get("AITHER_DECISIONS_HUB_URL", "") or DEFAULT_HUB_URL).strip().rstrip("/")
+
+
+def _read_bearer(home: Path) -> str:
+    env_tok = os.environ.get("AITHER_DECISIONS_HUB_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    auth_p = Path(os.environ.get("AITHER_AUTH_FILE", "")).expanduser() if os.environ.get("AITHER_AUTH_FILE") else (home / ".aither" / "auth.json")
+    try:
+        raw = json.loads(auth_p.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            profiles = raw.get("profiles")
+            active = raw.get("active_profile")
+            prof = profiles.get(active) if isinstance(profiles, dict) and active else None
+            if isinstance(prof, dict):
+                tok = str(prof.get("access_token") or prof.get("token") or "").strip()
+                if tok:
+                    return tok
+            tok = str(raw.get("access_token") or raw.get("token") or "").strip()
+            if tok:
+                return tok
+    except (OSError, ValueError):
+        pass
+    try:
+        return (home / ".aither" / "session-bearer").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _default_opener(req: urllib.request.Request, timeout: float) -> Tuple[int, str]:
+    ctx = ssl.create_default_context()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            return resp.status, resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        try:
+            body = exc.read().decode("utf-8", errors="replace")
+        except OSError:
+            body = ""
+        return exc.code, body
+
+
+def _http_json(
+    method: str,
+    url: str,
+    *,
+    token: str,
+    body: Optional[Dict[str, Any]] = None,
+    opener: Optional[Opener] = None,
+) -> Tuple[int, Any]:
+    raw = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(url, data=raw, method=method)
+    req.add_header("Accept", "application/json")
+    req.add_header("User-Agent", RELAY_USER_AGENT)
+    if body is not None:
+        req.add_header("Content-Type", "application/json")
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    status, text = (opener or _default_opener)(req, TIMEOUT_S)
+    try:
+        parsed = json.loads(text) if text else {}
+    except ValueError:
+        parsed = {"raw": text[:200]}
+    return status, parsed
+
+
+def _load_json(path: Path) -> Dict[str, Any]:
+    try:
+        d = json.loads(path.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _apply_local_answer(decisions_dir: Path, card_id: str, hub_card: Dict[str, Any]) -> str:
+    """Apply a hub answer/cancel to a local card, delegating to adk.decisions.store if installed."""
+    hub_status = str(hub_card.get("status") or "").strip().lower()
+    choice = str(hub_card.get("answer") or "").strip()
+    note = str(hub_card.get("answer_note") or "").strip()
+    via = str(hub_card.get("answered_surface") or hub_card.get("answered_via") or "hub")
+
+    # Prefer canonical adk.decisions.store so steerback mailboxes fire cleanly.
+    try:
+        from adk.decisions.store import DecisionStore  # type: ignore
+
+        st = DecisionStore(decisions_dir)
+        if hub_status == "answered" and choice:
+            st.answer(card_id, choice, note=note, via=f"mesh:{via}", deliver=True)
+            return f"{card_id}:{choice}"
+        st.cancel(card_id, note=note or f"closed on hub ({hub_status})")
+        return f"{card_id}:{hub_status}"
+    except Exception:
+        pass
+
+    # Stdlib fallback when adk is not in this Python's site-packages.
+    p = decisions_dir / f"{card_id}.json"
+    card = _load_json(p)
+    if not card or card.get("status") != "open":
+        return ""
+    if hub_status == "answered" and choice:
+        card["status"] = "answered"
+        card["answer"] = choice
+        card["answer_note"] = note
+        card["answered_at"] = hub_card.get("answered_at") or time.time()
+        card["answered_via"] = f"mesh:{via}"
+        card["answered_surface"] = f"mesh:{via}"
+    else:
+        card["status"] = "cancelled"
+        card["answer_note"] = note or f"closed on hub ({hub_status})"
+        card["answered_at"] = hub_card.get("answered_at") or time.time()
+    _atomic_write_json(p, card)
+    return f"{card_id}:{choice or hub_status}"
+
+
+def sync_once(
+    *,
+    home: Optional[Path] = None,
+    hub_url: str = "",
+    token: Optional[str] = None,
+    opener: Optional[Opener] = None,
+    pull_mirrors: bool = True,
+    max_mirrors: int = 25,
+    skip_wsl: bool = True,
+) -> Dict[str, Any]:
+    if skip_wsl and _is_wsl():
+        return {"ok": True, "status": "skipped_wsl_hub"}
+    h = (home or Path.home()).expanduser()
+    base = _hub_url(hub_url)
+    if not base:
+        return {"ok": True, "status": "skipped_disabled"}
+    bearer = _read_bearer(h) if token is None else token
+    if not bearer:
+        return {"ok": True, "status": "skipped_no_auth"}
+
+    ddir = h / ".aither" / "decisions"
+    ddir.mkdir(parents=True, exist_ok=True)
+    links_p = ddir / LINKS_FILENAME
+    links = _load_json(links_p)
+    origin = _origin()
+
+    pushed_new: List[str] = []
+    pushed_answers: List[str] = []
+    pulled_answers: List[str] = []
+    pulled_mirrors: List[str] = []
+    errors: List[str] = []
+
+    # 1. Push any local open spoke cards UP to hub
+    local_cards: Dict[str, Dict[str, Any]] = {}
+    for fp in sorted(ddir.glob("d-*.json")):
+        c = _load_json(fp)
+        cid = str(c.get("id") or fp.stem)
+        if cid:
+            local_cards[cid] = c
+
+    links_dirty = False
+    for cid, card in local_cards.items():
+        if str(card.get("status") or "").lower() != "open":
+            continue
+        dkey = str(card.get("dedupe_key") or "")
+        if dkey.startswith((HUB_MIRROR_PREFIX, "mesh:")):
+            continue
+        if isinstance(links.get(cid), dict) and links[cid].get("hub_id"):
+            continue
+        src = card.get("source") if isinstance(card.get("source"), dict) else {}
+        facts = [str(f) for f in (card.get("facts") or []) if str(f).strip()]
+        ofact = f"Origin node: {origin} (local card: {cid})"
+        if ofact not in facts:
+            facts.append(ofact)
+        opts = [
+            {
+                "key": str(o.get("key") or ""),
+                "label": str(o.get("label") or o.get("key") or ""),
+                "consequence": str(o.get("consequence") or o.get("label") or ""),
+            }
+            for o in (card.get("options") or [])
+            if isinstance(o, dict) and o.get("key")
+        ]
+        # Skip non-actionable optionless non-credential/blocked cards
+        kind = str(card.get("kind") or "decision").lower()
+        if not opts and kind not in ("credential", "blocked"):
+            continue
+        payload = {
+            "title": str(card.get("title") or cid),
+            "kind": kind,
+            "urgency": str(card.get("urgency") or "normal"),
+            "summary": str(card.get("summary") or ""),
+            "facts": facts[:20],
+            "options": opts,
+            "default": str(card.get("default_key") or ""),
+            "raised_by": str(src.get("agent") or "mesh-spoke"),
+            "agent": str(src.get("agent") or "mesh-spoke"),
+            "session_id": str(src.get("session_id") or "") or None,
+            "cwd": str(src.get("cwd") or "") or None,
+            "via": f"mesh:{origin}",
+            "dedupe_key": f"mesh:{origin}:{cid}",
+        }
+        try:
+            st_code, resp = _http_json("POST", f"{base}/raise", token=bearer, body=payload, opener=opener)
+            if st_code in (401, 403):
+                return {"ok": True, "status": "skipped_not_operator", "http_status": st_code}
+            if st_code < 400 and isinstance(resp, dict):
+                hcard = resp.get("decision") if isinstance(resp.get("decision"), dict) else resp
+                hid = str((hcard or {}).get("id") or resp.get("id") or "").strip()
+                if hid:
+                    links[cid] = {"hub_id": hid, "origin": origin, "direction": "spoke"}
+                    links_dirty = True
+                    pushed_new.append(f"{cid}->{hid}")
+            else:
+                errors.append(f"push:{cid}:HTTP {st_code}")
+        except Exception as exc:
+            return {"ok": True, "status": "offline", "error": str(exc)[:160]}
+
+    # 2. Fetch hub open + recent history
+    try:
+        st_open, data_open = _http_json("GET", f"{base}?status=open&order=queue&limit=100", token=bearer, opener=opener)
+    except Exception as exc:
+        if links_dirty:
+            _atomic_write_json(links_p, links)
+        return {"ok": True, "status": "offline", "pushed_new": pushed_new, "error": str(exc)[:160]}
+
+    if st_open in (401, 403):
+        if links_dirty:
+            _atomic_write_json(links_p, links)
+        return {"ok": True, "status": "skipped_not_operator", "http_status": st_open}
+    if st_open >= 400 or not isinstance(data_open, dict):
+        if links_dirty:
+            _atomic_write_json(links_p, links)
+        return {"ok": False, "status": "error", "error": f"hub GET open HTTP {st_open}"}
+
+    hub_open = [c for c in (data_open.get("decisions") or []) if isinstance(c, dict) and c.get("id")]
+    hub_by_id: Dict[str, Dict[str, Any]] = {str(c["id"]): c for c in hub_open}
+    try:
+        st_all, data_all = _http_json("GET", f"{base}?status=all&limit=100", token=bearer, opener=opener)
+        if st_all < 400 and isinstance(data_all, dict):
+            for c in data_all.get("decisions") or []:
+                if isinstance(c, dict) and c.get("id"):
+                    hub_by_id.setdefault(str(c["id"]), c)
+    except Exception as exc:
+        errors.append(f"history:{exc}")
+
+    # 3. Reconcile linked cards both ways
+    for local_id, meta in list(links.items()):
+        if not isinstance(meta, dict):
+            continue
+        hub_id = str(meta.get("hub_id") or "").strip()
+        if not hub_id:
+            continue
+        lcard = local_cards.get(local_id)
+        if not lcard:
+            continue
+        hcard = hub_by_id.get(hub_id)
+        lstatus = str(lcard.get("status") or "").lower()
+        if hcard is None and lstatus == "open":
+            try:
+                st_one, one = _http_json("GET", f"{base}/{urllib.parse.quote(hub_id, safe='')}", token=bearer, opener=opener)
+                if st_one < 400 and isinstance(one, dict):
+                    hcard = one.get("decision") if isinstance(one.get("decision"), dict) else one
+            except Exception:
+                continue
+        if not isinstance(hcard, dict):
+            continue
+        hstatus = str(hcard.get("status") or "").lower()
+        if lstatus == "open" and hstatus != "open":
+            res_str = _apply_local_answer(ddir, local_id, hcard)
+            if res_str:
+                pulled_answers.append(res_str)
+        elif lstatus != "open" and hstatus == "open":
+            try:
+                if lstatus == "answered" and lcard.get("answer"):
+                    st_a, _ = _http_json(
+                        "POST",
+                        f"{base}/{urllib.parse.quote(hub_id, safe='')}/answer",
+                        token=bearer,
+                        body={"choice": str(lcard["answer"]), "note": str(lcard.get("answer_note") or ""), "via": f"mesh:{origin}"},
+                        opener=opener,
+                    )
+                    if st_a < 400:
+                        pushed_answers.append(f"{local_id}->{hub_id}:{lcard['answer']}")
+                elif lstatus == "cancelled":
+                    st_c, _ = _http_json(
+                        "POST",
+                        f"{base}/{urllib.parse.quote(hub_id, safe='')}/cancel",
+                        token=bearer,
+                        body={"note": str(lcard.get("answer_note") or f"cancelled on {origin}")},
+                        opener=opener,
+                    )
+                    if st_c < 400:
+                        pushed_answers.append(f"{local_id}->{hub_id}:cancelled")
+            except Exception as exc:
+                errors.append(f"push_ans:{hub_id}:{exc}")
+
+    # 4. Pull hub-originated open cards DOWN so local awdesk shows hub/other-node cards too
+    if pull_mirrors:
+        known_hub_ids = {str(m.get("hub_id") or "") for m in links.values() if isinstance(m, dict)}
+        mirrored = 0
+        for raw in hub_open:
+            if mirrored >= max_mirrors:
+                break
+            hid = str(raw.get("id") or "").strip()
+            if not hid or hid in known_hub_ids or hid in local_cards:
+                continue
+            if str(raw.get("dedupe_key") or "").startswith(f"mesh:{origin}:"):
+                continue
+            opts = raw.get("options") or []
+            kind = str(raw.get("kind") or "decision").lower()
+            if not opts and kind not in ("credential", "blocked"):
+                continue
+            target = ddir / f"{hid}.json"
+            if target.exists():
+                continue
+            mirror_doc = dict(raw)
+            mirror_doc["dedupe_key"] = f"{HUB_MIRROR_PREFIX}{hid}"
+            mirror_doc["status"] = "open"
+            _atomic_write_json(target, mirror_doc)
+            links[hid] = {"hub_id": hid, "origin": "hub", "direction": "hub"}
+            links_dirty = True
+            pulled_mirrors.append(hid)
+            mirrored += 1
+
+    if links_dirty:
+        _atomic_write_json(links_p, links)
+
+    return {
+        "ok": True,
+        "status": "synced",
+        "hub_url": base,
+        "hub_open_count": len(hub_open),
+        "pushed_new": pushed_new,
+        "pushed_answers": pushed_answers,
+        "pulled_answers": pulled_answers,
+        "pulled_mirrors": pulled_mirrors,
+        "errors": errors,
+    }
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="AitherOS cross-mesh Decision Card sync")
+    parser.add_argument("--quiet", action="store_true", help="Suppress JSON output on routine sync")
+    parser.add_argument("--hub-url", default="", help="Override hub decisions API URL")
+    parser.add_argument("--no-pull-mirrors", action="store_true", help="Do not pull remote hub cards down locally")
+    args = parser.parse_args(argv)
+    res = sync_once(hub_url=args.hub_url, pull_mirrors=not args.no_pull_mirrors)
+    if not args.quiet:
+        print(json.dumps(res, indent=2))
+    return 0 if res.get("ok") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
