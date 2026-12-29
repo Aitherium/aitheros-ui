@@ -51,7 +51,7 @@ function configureAudio(next = {}) {
 }
 
 function startStatePoll() {
-  if (pollTimer || process.platform !== "win32") return;
+  if (pollTimer || !["win32", "linux", "darwin"].includes(process.platform)) return;
   pollTimer = setInterval(() => { void refreshState({ announce: false }); }, STATE_POLL_MS);
   // Never hold the process open (tests, a quit that skips teardown).
   if (pollTimer && typeof pollTimer.unref === "function") pollTimer.unref();

@@ -236,7 +236,9 @@ async function hydrateReceipts() {
           const score =
             c.before_pct != null && c.after_pct != null
               ? `${c.before_pct}% → <strong>${c.after_pct}%</strong> (${c.delta_pp >= 0 ? "+" : ""}${c.delta_pp} pp)`
-              : "Forged · Eval Queued";
+              : (c.status === "PROMOTED"
+                ? "Sealed · Promoted"
+                : (c.status === "SEALED_RECEIPT" ? "Sealed Receipt" : "Forged · Eval Queued"));
           const speed = c.batch1_tps != null ? `${c.batch1_tps} tok/s · ${c.ttft_ms} ms` : "—";
           const pillCls = c.status === "PROMOTED" ? "status-pill" : "status-pill warn";
           return `
@@ -285,19 +287,56 @@ if (nodesSlider) {
   });
 }
 
+async function copyTextReliable(txt) {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(txt);
+      return true;
+    } catch {
+      // fall through to execCommand fallback for local HTTP / WebKitGTK
+    }
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = txt;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return Boolean(ok);
+  } catch {
+    return false;
+  }
+}
+
 document.querySelectorAll("[data-copy]").forEach((btn) => {
   btn.addEventListener("click", async () => {
     const txt = btn.getAttribute("data-copy") || "";
-    try {
-      await navigator.clipboard.writeText(txt);
-      const prev = btn.textContent;
-      btn.textContent = "Copied";
-      setTimeout(() => {
-        btn.textContent = prev;
-      }, 1500);
-    } catch {
-      btn.textContent = "Copy";
-    }
+    const prev = btn.dataset.origLabel || btn.textContent;
+    btn.dataset.origLabel = prev;
+    const ok = await copyTextReliable(txt);
+    btn.textContent = ok ? "Copied ✓" : "Copy failed";
+    setTimeout(() => {
+      btn.textContent = prev;
+    }, 1600);
+  });
+});
+
+document.querySelectorAll("[data-copy-target]").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    const tid = btn.getAttribute("data-copy-target") || "";
+    const el = tid ? document.getElementById(tid) : null;
+    const txt = el ? String(el.textContent || "") : "";
+    const prev = btn.dataset.origLabel || btn.textContent;
+    btn.dataset.origLabel = prev;
+    const ok = txt ? await copyTextReliable(txt) : false;
+    btn.textContent = ok ? "Copied ✓" : "Copy failed";
+    setTimeout(() => {
+      btn.textContent = prev;
+    }, 1600);
   });
 });
 

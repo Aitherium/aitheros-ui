@@ -396,19 +396,38 @@ def answer_local_decision(
             timeout=3.0,
         )
 
-    # Try local awdesk (:47931) endpoints
+    # Try local awdesk (:47931), Mission Control (:9446), and local harness (:8362) endpoints
     qcid = urllib.parse.quote(cid, safe="")
     awdesk_ok = False
     awdesk_resp: Dict[str, Any] = {}
     for ep, body in (
         (f"{awdesk_base.rstrip('/')}/decisions/{qcid}/answer", {"key": ans, "choice": ans, "answer": ans, "note": note}),
         (f"{awdesk_base.rstrip('/')}/commands/run", {"id": "card-answer", "arg": {"id": cid, "text": ans}}),
+        (f"{MC_BASE.rstrip('/')}/api/decisions/{qcid}/answer", {"key": ans, "choice": ans, "answer": ans, "note": note}),
     ):
         ok, resp = _http_post_json(ep, body, timeout=2.5)
         if ok:
             awdesk_ok = True
             awdesk_resp = resp
             break
+    if not awdesk_ok:
+        try:
+            tok_path = (home or Path.home()) / ".aither" / "harness_token"
+            tok = tok_path.read_text(encoding="utf-8", errors="ignore").strip() if tok_path.is_file() else ""
+            if tok:
+                raw_b = json.dumps({"key": ans, "choice": ans, "answer": ans, "note": note}).encode("utf-8")
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:8362/decisions/{qcid}/answer",
+                    data=raw_b,
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok}"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=2.0) as resp:
+                    if 200 <= resp.status < 300:
+                        awdesk_ok = True
+                        awdesk_resp = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+        except Exception:
+            pass
 
     # Always persist resolution to local decision store so offline/local cards resolve deterministically
     resolved = _read_json_safe(resolved_file, {})
@@ -563,21 +582,39 @@ function el(tag, cls, text) {
 }
 
 async function answerCard(id, choice, note = "") {
-  await jfetch(`/api/decisions/${encodeURIComponent(id)}/answer`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ choice, note }),
-  });
-  await refresh();
+  const bp = document.getElementById("bridge-pill");
+  try {
+    const res = await jfetch(`/api/decisions/${encodeURIComponent(id)}/answer`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ choice, note }),
+    });
+    if (res && res.ok === false) {
+      if (bp) { bp.className = "pill warn mono"; bp.textContent = `answer failed: ${res.error || "error"}`; }
+      return;
+    }
+    await refresh();
+  } catch (err) {
+    if (bp) { bp.className = "pill warn mono"; bp.textContent = `answer error: ${err?.message || "offline"}`; }
+  }
 }
 
 async function snoozeCard(id, minutes) {
-  await jfetch(`/api/decisions/${encodeURIComponent(id)}/snooze`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ minutes }),
-  });
-  await refresh();
+  const bp = document.getElementById("bridge-pill");
+  try {
+    const res = await jfetch(`/api/decisions/${encodeURIComponent(id)}/snooze`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ minutes }),
+    });
+    if (res && res.ok === false) {
+      if (bp) { bp.className = "pill warn mono"; bp.textContent = `snooze failed: ${res.error || "error"}`; }
+      return;
+    }
+    await refresh();
+  } catch (err) {
+    if (bp) { bp.className = "pill warn mono"; bp.textContent = `snooze error: ${err?.message || "offline"}`; }
+  }
 }
 
 function render() {
@@ -663,7 +700,14 @@ function render() {
     inp.placeholder = "Custom reply / instruction…";
     const send = el("button", "btn", "Reply");
     send.type = "button";
-    send.onclick = () => { if (inp.value.trim()) answerCard(c.id, inp.value.trim()); };
+    const doReply = () => {
+      const val = inp.value.trim();
+      if (!val) return;
+      inp.value = "";
+      void answerCard(c.id, val);
+    };
+    send.onclick = doReply;
+    inp.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); doReply(); } };
     row.appendChild(inp);
     row.appendChild(send);
     card.appendChild(row);

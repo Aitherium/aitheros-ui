@@ -163,6 +163,7 @@ function startWinFxOverlay() {
       windowsHide: true,
       stdio: ["ignore", "pipe", "ignore"],
     });
+    hookProc.on("error", () => { hookProc = null; });
     let buf = "";
     const recentKeys = new Map();
     let burstTimestamps = [];

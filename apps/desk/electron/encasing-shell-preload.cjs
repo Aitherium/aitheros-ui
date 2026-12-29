@@ -4,6 +4,22 @@ const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("aitherShell", {
   run: (cmd, arg) => ipcRenderer.send("aither-shell:run", { cmd: String(cmd || ""), arg }),
+  openExternal: (url) => {
+    const clean = String(url || "").trim();
+    if (/^https?:\/\//i.test(clean)) {
+      ipcRenderer.send("aither-shell:run", { cmd: "open.url", arg: clean });
+      return true;
+    }
+    return false;
+  },
+  openUrl: (url) => {
+    const clean = String(url || "").trim();
+    if (/^https?:\/\//i.test(clean)) {
+      ipcRenderer.send("aither-shell:run", { cmd: "open.url", arg: clean });
+      return true;
+    }
+    return false;
+  },
   ask: (prompt, speak, opts) => ipcRenderer.invoke("aither-shell:ask", {
     prompt: String(prompt || ""),
     speak: Boolean(speak),
@@ -131,4 +147,11 @@ contextBridge.exposeInMainWorld("aitherShell", {
     method: String((opts && opts.method) || "GET").toUpperCase(),
     body: opts && opts.body !== undefined ? opts.body : undefined,
   }),
+  getWidgets: () => ipcRenderer.invoke("aither-shell:widgets-get"),
+  undoWidget: () => ipcRenderer.invoke("aither-shell:widgets-undo"),
+  onWidgetsChanged: (cb) => {
+    const fn = (_e, items) => cb(items);
+    ipcRenderer.on("aither-shell:widgets-changed", fn);
+    return () => ipcRenderer.removeListener("aither-shell:widgets-changed", fn);
+  },
 });

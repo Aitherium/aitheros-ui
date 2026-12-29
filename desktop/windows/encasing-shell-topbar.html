@@ -181,7 +181,7 @@
     </button>
     <div class="vdesk-grp" id="vdeskGrp">
       <button class="ws on" data-vdesk="1" title="Desktop 1">1</button>
-      <button class="ws-add" id="vdeskAdd" title="New Virtual Desktop (Win+Ctrl+D)">+</button>
+      <button class="ws-add" id="vdeskAdd" title="New Virtual Desktop">+</button>
     </div>
   </div>
 
@@ -289,7 +289,7 @@
   });
   document.getElementById("termBtn")?.addEventListener("contextmenu", (e) => {
     e.preventDefault();
-    api.run?.("terminal.pwsh");
+    api.run?.("terminal.open", { title: "awsh", harness: "awsh" });
   });
   document.getElementById("clock")?.addEventListener("contextmenu", (e) => {
     e.preventDefault();
@@ -615,7 +615,10 @@
       const btn = document.createElement("button");
       btn.className = `w-pill ${String(it.tone || "cyan")}`;
       btn.textContent = String(it.text || it.label || "");
-      btn.title = `${it.tooltip || it.label || ""} · Right-click: Undo last widget change`;
+      btn.title = `${it.tooltip || it.label || ""} · Click: Refresh | Right-click: Undo last widget change`;
+      btn.addEventListener("click", () => {
+        api.getWidgets?.().then(renderWidgets).catch(() => {});
+      });
       btn.addEventListener("contextmenu", (e) => {
         e.preventDefault();
         api.undoWidget?.().then(() => api.getWidgets?.().then(renderWidgets)).catch(() => {});

@@ -454,7 +454,12 @@
     closeSelf();
   });
   document.getElementById("wsSettingsBtn")?.addEventListener("click", () => {
-    api.run?.("settings.open");
+    const base = String(activePortalUrl || "").trim().replace(/\/+$/, "");
+    if (/^https?:\/\//i.test(base) && typeof api.openWorkspacePortal === "function") {
+      api.openWorkspacePortal(`${base}/workspace/settings`);
+    } else {
+      api.run?.("settings.open");
+    }
     closeSelf();
   });
   document.getElementById("ctrlCenterBtn")?.addEventListener("click", () => {

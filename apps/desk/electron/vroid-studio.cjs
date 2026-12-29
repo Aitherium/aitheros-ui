@@ -82,6 +82,7 @@ function launch({ spawn = require("node:child_process").spawn, project = "", ...
   const args = project && /\.vroid$/i.test(project) && fs.existsSync(project) ? [project] : [];
   try {
     const child = spawn(found.exe, args, { detached: true, stdio: "ignore", windowsHide: false });
+    if (child && typeof child.on === "function") child.on("error", () => {});
     if (child && typeof child.unref === "function") child.unref();
     return { ok: true, ...found };
   } catch (error) {

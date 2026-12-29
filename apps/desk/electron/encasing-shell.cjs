@@ -1592,7 +1592,32 @@ function createEncasingShell({
   }
 
   function speakViaSapi(text) {
-    if (process.platform !== "win32" || !text) return false;
+    if (!text) return false;
+    if (process.platform === "darwin") {
+      try {
+        const child = spawn("say", [String(text)], { stdio: "ignore" });
+        readAloudProc = child;
+        child.on("exit", () => { if (readAloudProc === child) readAloudProc = null; });
+        child.on("error", () => { if (readAloudProc === child) readAloudProc = null; });
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    if (process.platform === "linux") {
+      const spBin = findLinuxBinary("spd-say") || findLinuxBinary("espeak-ng") || findLinuxBinary("espeak");
+      if (!spBin) return false;
+      try {
+        const child = spawn(spBin, [String(text)], { stdio: "ignore" });
+        readAloudProc = child;
+        child.on("exit", () => { if (readAloudProc === child) readAloudProc = null; });
+        child.on("error", () => { if (readAloudProc === child) readAloudProc = null; });
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    if (process.platform !== "win32") return false;
     try {
       const child = spawn(
         "powershell.exe",
@@ -1627,7 +1652,7 @@ function createEncasingShell({
           .catch(() => resolve(false));
         return;
       }
-      if (platform !== "win32") {
+      if (platform !== "win32" && platform !== "darwin" && platform !== "linux") {
         resolve(false);
         return;
       }
@@ -1640,39 +1665,52 @@ function createEncasingShell({
         const fmt = detectAudioFormat(buf, synth.format);
         const audioPath = path.join(os.tmpdir(), `aither-read-${process.pid}-${Date.now()}.${fmt}`);
         fs.writeFileSync(audioPath, buf);
-        const psCommand = fmt === "mp3"
-          ? [
-            "$ErrorActionPreference = 'Stop'",
-            "Add-Type -AssemblyName PresentationCore",
-            "$p = New-Object System.Windows.Media.MediaPlayer",
-            "try {",
-            "  $p.Open([uri]$env:AITHER_AUDIO)",
-            "  $deadline = (Get-Date).AddSeconds(6)",
-            "  while (-not $p.NaturalDuration.HasTimeSpan -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 30 }",
-            "  if (-not $p.NaturalDuration.HasTimeSpan) { throw 'Audio duration unavailable' }",
-            "  $dur = $p.NaturalDuration.TimeSpan",
-            "  $p.Play()",
-            "  $playDeadline = (Get-Date).AddSeconds([Math]::Min(180, [Math]::Ceiling($dur.TotalSeconds) + 4))",
-            "  while ($p.Position -lt $dur -and (Get-Date) -lt $playDeadline) { Start-Sleep -Milliseconds 60 }",
-            "} finally {",
-            "  try { $p.Close() } catch {}",
-            "  Remove-Item -LiteralPath $env:AITHER_AUDIO -ErrorAction SilentlyContinue",
-            "}",
-          ].join("; ")
-          : [
-            "$ErrorActionPreference = 'Stop'",
-            "$p = New-Object System.Media.SoundPlayer $env:AITHER_AUDIO",
-            "try { $p.PlaySync() } finally { Remove-Item -LiteralPath $env:AITHER_AUDIO -ErrorAction SilentlyContinue }",
-          ].join("; ");
-        const child = audioSpawner(
-          "powershell.exe",
-          ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", psCommand],
-          {
-            stdio: "ignore",
-            windowsHide: true,
-            env: { ...process.env, AITHER_AUDIO: audioPath },
-          },
-        );
+        let child;
+        if (platform === "darwin") {
+          child = audioSpawner("afplay", [audioPath], { stdio: "ignore" });
+        } else if (platform === "linux") {
+          const player = findLinuxBinary("pw-play") || findLinuxBinary("paplay") || findLinuxBinary("aplay");
+          if (!player) {
+            try { if (fs.existsSync(audioPath)) fs.unlinkSync(audioPath); } catch { /* ignore */ }
+            resolve(false);
+            return;
+          }
+          child = audioSpawner(player, [audioPath], { stdio: "ignore" });
+        } else {
+          const psCommand = fmt === "mp3"
+            ? [
+              "$ErrorActionPreference = 'Stop'",
+              "Add-Type -AssemblyName PresentationCore",
+              "$p = New-Object System.Windows.Media.MediaPlayer",
+              "try {",
+              "  $p.Open([uri]$env:AITHER_AUDIO)",
+              "  $deadline = (Get-Date).AddSeconds(6)",
+              "  while (-not $p.NaturalDuration.HasTimeSpan -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 30 }",
+              "  if (-not $p.NaturalDuration.HasTimeSpan) { throw 'Audio duration unavailable' }",
+              "  $dur = $p.NaturalDuration.TimeSpan",
+              "  $p.Play()",
+              "  $playDeadline = (Get-Date).AddSeconds([Math]::Min(180, [Math]::Ceiling($dur.TotalSeconds) + 4))",
+              "  while ($p.Position -lt $dur -and (Get-Date) -lt $playDeadline) { Start-Sleep -Milliseconds 60 }",
+              "} finally {",
+              "  try { $p.Close() } catch {}",
+              "  Remove-Item -LiteralPath $env:AITHER_AUDIO -ErrorAction SilentlyContinue",
+              "}",
+            ].join("; ")
+            : [
+              "$ErrorActionPreference = 'Stop'",
+              "$p = New-Object System.Media.SoundPlayer $env:AITHER_AUDIO",
+              "try { $p.PlaySync() } finally { Remove-Item -LiteralPath $env:AITHER_AUDIO -ErrorAction SilentlyContinue }",
+            ].join("; ");
+          child = audioSpawner(
+            "powershell.exe",
+            ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", psCommand],
+            {
+              stdio: "ignore",
+              windowsHide: true,
+              env: { ...process.env, AITHER_AUDIO: audioPath },
+            },
+          );
+        }
         readAloudProc = child;
         let settled = false;
         const finish = (ok) => {
@@ -1732,7 +1770,7 @@ function createEncasingShell({
       timeoutMs: 35_000,
       sapiFallback: false,
     });
-    if (synth && synth.ok && synth.audioBase64 && (platform === "win32" || Boolean(hyprAdapter))) {
+    if (synth && synth.ok && synth.audioBase64 && (platform === "win32" || platform === "darwin" || platform === "linux" || Boolean(hyprAdapter))) {
       const played = await playSynthWav(synth);
       if (played) return;
     }
@@ -1828,6 +1866,28 @@ function createEncasingShell({
         .then((data) => {
           if (data && data.ok) volCache = { ts: Date.now(), data };
           return data || volCache.data;
+        })
+        .catch(() => volCache.data);
+      try { return await volPending; } finally { volPending = null; }
+    }
+    if (platform === "darwin") {
+      const now = Date.now();
+      if (!force && volCache.ts && (now - volCache.ts) < 1500) return volCache.data;
+      if (volPending) return volPending;
+      volPending = runCmdAsync("osascript", ["-e", "get volume settings"], 1500)
+        .then((out) => {
+          const vm = out.match(/output volume:(\d+)/i);
+          const mm = out.match(/output muted:(true|false)/i);
+          if (vm) {
+            const data = {
+              ok: true,
+              volume: Math.max(0, Math.min(100, Number(vm[1]))),
+              muted: Boolean(mm && mm[1].toLowerCase() === "true"),
+            };
+            volCache = { ts: Date.now(), data };
+            return data;
+          }
+          return volCache.data;
         })
         .catch(() => volCache.data);
       try { return await volPending; } finally { volPending = null; }
@@ -2776,6 +2836,17 @@ function createEncasingShell({
     if (cmd === "shell.hotbar") { void toggleHotbar(); return; }
     if (cmd === "tenant.open" || cmd === "tenant.show") { openTenantShell(); return; }
     if (cmd === "tenant.hide") { hideTenantShell(); return; }
+    if (cmd === "uprizeos.hide") {
+      try {
+        const focused = BrowserWindow?.getFocusedWindow?.();
+        if (focused && !focused.isDestroyed()) {
+          focused.hide();
+          return;
+        }
+      } catch { /* ignore */ }
+      hideTenantShell();
+      return;
+    }
     if (
       cmd === "aw.settings.sync"
       || cmd === "aw.recover.list"
@@ -2913,6 +2984,7 @@ function createEncasingShell({
     }
     if (cmd === "shell.ops" || cmd === "shell.c2") { void openRight("ops"); return; }
     if (cmd === "shell.sidecar-close") { void closeRight(); return; }
+    if (cmd === "shell.copilot") { void toggleRight("connect"); return; }
     if (cmd === "shell.spirits") { void openRight("spirits"); return; }
     if (cmd === "shell.system") { void openRight("system"); return; }
     if (cmd === "shell.swarm" || cmd === "app.swarm") {
@@ -2924,8 +2996,20 @@ function createEncasingShell({
       try {
         if (process.platform === "win32") {
           spawn("wt.exe", ["new-tab", "powershell.exe", "-NoExit", "-Command", `awsh ${sub}`], { detached: true, stdio: "ignore" }).unref();
+        } else if (process.platform === "darwin") {
+          spawn("osascript", ["-e", `tell application "Terminal" to do script "awsh ${sub}"`], { detached: true, stdio: "ignore" }).unref();
         } else {
-          spawn("foot", ["-e", "bash", "-lc", `awsh ${sub}; exec bash`], { detached: true, stdio: "ignore" }).unref();
+          const awdeskBin = findLinuxBinary("awdesk", { homeDir });
+          if (awdeskBin) {
+            spawn(awdeskBin, ["terminal", "--title", `awsh ${sub}`, "--cmd", `awsh ${sub}`], { detached: true, stdio: "ignore" }).unref();
+          } else {
+            const termBin = findLinuxBinary("foot", { homeDir }) || findLinuxBinary("kitty", { homeDir }) || findLinuxBinary("xterm", { homeDir });
+            if (termBin) {
+              spawn(termBin, ["-e", "bash", "-lc", `awsh ${sub}; exec bash`], { detached: true, stdio: "ignore" }).unref();
+            } else {
+              runCommand("terminal.open", { title: `awsh ${sub}`, harness: "awsh" });
+            }
+          }
         }
       } catch { /* ignore */ }
       return;
@@ -2934,11 +3018,19 @@ function createEncasingShell({
       try {
         if (process.platform === "win32") {
           const psScript = path.join(rootDir, "..", "..", "desktop", "windows", "aither-windows-fleet-checkin.ps1");
+          if (!fs.existsSync(psScript)) {
+            showBubble("Windows fleet check-in script not installed on this device.", 4000, { title: "Fleet Check-In", source: "c2-ops", persistent: false, autoSpeak: false, sounds: false });
+            return;
+          }
           void runCmdAsync("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", psScript, "-Trigger", "manual"], 30000)
             .then((out) => showBubble(String(out || "Fleet check-in completed.").trim(), 5000, { title: "Fleet Check-In", source: "c2-ops", persistent: false, autoSpeak: false, sounds: false }))
             .catch(() => {});
         } else {
-          const bin = path.join(homeDir, ".local", "bin", "awnix-fleet-checkin");
+          const bin = findLinuxBinary("awnix-fleet-checkin", { homeDir });
+          if (!bin) {
+            showBubble("Fleet check-in CLI (awnix-fleet-checkin) is not installed on this host.", 4000, { title: "Fleet Check-In", source: "c2-ops", persistent: false, autoSpeak: false, sounds: false });
+            return;
+          }
           void runCmdAsync(bin, ["run", "--trigger", "manual"], 30000)
             .then((out) => showBubble(String(out || "Fleet check-in completed.").trim().slice(-240), 5000, { title: "Fleet Check-In", source: "c2-ops", persistent: false, autoSpeak: false, sounds: false }))
             .catch(() => {});
@@ -3135,23 +3227,55 @@ function createEncasingShell({
       openLocalMissionControl("/settings", /settings|hub|127\.0\.0\.1:9446\/settings/i, { width: 1200, height: 820, title: "AitherOS · User Hub", key: "user-hub" });
       return;
     }
-    if (cmd === "app.awsettings" && process.platform === "win32") {
-      try {
-        spawn("wt.exe", ["powershell.exe", "-NoExit", "-Command", "awsettings status; Write-Host ''; awsettings domains"], { detached: true, stdio: "ignore" }).unref();
+    if (cmd === "app.awsettings") {
+      if (process.platform === "win32") {
+        try {
+          spawn("wt.exe", ["powershell.exe", "-NoExit", "-Command", "awsettings status; Write-Host ''; awsettings domains"], { detached: true, stdio: "ignore" }).unref();
+          return;
+        } catch { /* fall through */ }
+      } else if (process.platform === "darwin") {
+        try {
+          spawn("osascript", ["-e", "tell application \"Terminal\" to do script \"awsettings status; echo ''; awsettings domains\""], { detached: true, stdio: "ignore" }).unref();
+          return;
+        } catch { /* fall through */ }
+      } else {
+        const awdeskBin = findLinuxBinary("awdesk", { homeDir });
+        if (awdeskBin) {
+          try {
+            spawn(awdeskBin, ["terminal", "--title", "awsettings", "--cmd", "awsettings status; echo ''; awsettings domains"], { detached: true, stdio: "ignore" }).unref();
+            return;
+          } catch { /* fall through */ }
+        }
+        dispatchAction("settings.open");
         return;
-      } catch { /* fall through */ }
+      }
     }
     if (cmd === "explorer.open") {
       if (process.platform === "win32") {
         try { require("./files-window.cjs").createFilesWindow(); return; } catch { /* fall through */ }
+      } else if (process.platform === "darwin") {
+        try { shell?.openPath?.(homeDir); return; } catch { /* fall through */ }
       } else {
         openStandaloneApp("http://127.0.0.1:9445/", /strata|127\.0\.0\.1:9445/i, { width: 1360, height: 880, title: "AitherStrata Files", key: "strata" });
         return;
       }
     }
-    if (cmd === "terminal.pwsh" && process.platform === "win32") {
-      try { spawn("wt.exe", ["powershell.exe"], { detached: true, stdio: "ignore" }).unref(); return; } catch {
-        try { spawn("powershell.exe", [], { detached: true, stdio: "ignore" }).unref(); return; } catch { /* fall through */ }
+    if (cmd === "terminal.pwsh") {
+      if (process.platform === "win32") {
+        try { spawn("wt.exe", ["powershell.exe"], { detached: true, stdio: "ignore" }).unref(); return; } catch {
+          try { spawn("powershell.exe", [], { detached: true, stdio: "ignore" }).unref(); return; } catch { /* fall through */ }
+        }
+      } else if (process.platform === "darwin") {
+        const pwshMac = findLinuxBinary("pwsh", { homeDir });
+        try {
+          spawn("osascript", ["-e", `tell application "Terminal" to do script "${pwshMac ? "pwsh" : "zsh"}"`], { detached: true, stdio: "ignore" }).unref();
+          return;
+        } catch { /* fall through */ }
+      } else {
+        const awdeskBin = findLinuxBinary("awdesk", { homeDir });
+        if (awdeskBin) {
+          try { spawn(awdeskBin, ["terminal", "--pwsh"], { detached: true, stdio: "ignore" }).unref(); return; } catch { /* fall through */ }
+        }
       }
     }
     if (cmd === "terminal.open") {
@@ -3186,8 +3310,23 @@ function createEncasingShell({
           wtArgs = ["-w", "0", "nt", "--title", tabTitle, "--suppressApplicationTitle", ...(cwd ? ["-d", cwd] : []), "powershell.exe"];
         }
         try { spawn("wt.exe", wtArgs, { detached: true, stdio: "ignore" }).unref(); return; } catch { /* fall through */ }
+      } else if (process.platform === "darwin") {
+        try {
+          if (arg && typeof arg === "object" && String(arg.harness || "").toLowerCase() === "awsh") {
+            spawn("osascript", ["-e", "tell application \"Terminal\" to do script \"awsh\""], { detached: true, stdio: "ignore" }).unref();
+          } else {
+            spawn("open", ["-a", "Terminal"], { detached: true, stdio: "ignore" }).unref();
+          }
+          return;
+        } catch { /* fall through */ }
       } else if (hyprAdapter && typeof hyprAdapter.openTerminal === "function") {
         if (hyprAdapter.openTerminal()) return;
+      } else {
+        const awdeskBin = findLinuxBinary("awdesk", { homeDir });
+        if (awdeskBin) {
+          const isAwsh = Boolean(arg && typeof arg === "object" && String(arg.harness || "").toLowerCase() === "awsh");
+          try { spawn(awdeskBin, isAwsh ? ["terminal", "--awsh"] : ["terminal"], { detached: true, stdio: "ignore" }).unref(); return; } catch { /* fall through */ }
+        }
       }
     }
     if (cmd === "app.pillars" || cmd === "app.brain") {
@@ -3229,7 +3368,28 @@ function createEncasingShell({
       return;
     }
     if (cmd === "app.cmdctr") { toggleMissionControl(); return; }
-    if (cmd === "app.aither-beadspace" || cmd === "app.aether-beadspace") { toggleBeadspaceWindow(); return; }
+    if (cmd === "app.beadspace" || cmd === "app.aither-beadspace" || cmd === "app.aether-beadspace") { toggleBeadspaceWindow(); return; }
+    if (cmd === "app.shop") {
+      openNativeAppWindow("https://app.aitherium.com/shop", /shop|packs/i, { width: 1280, height: 840, title: "Aither Shop & Packs", key: "shop" });
+      return;
+    }
+    if (cmd === "a2ui.prompt" || cmd === "a2ui.salescompel" || cmd === "a2ui.zeroauthy") {
+      const appSlug = cmd === "a2ui.salescompel" ? "salescompel" : (cmd === "a2ui.zeroauthy" ? "zeroauthy" : "");
+      if (process.platform === "linux") {
+        const a2uiBin = findLinuxBinary("awnix-a2ui-host", { homeDir });
+        if (a2uiBin && appSlug) {
+          try { spawn(a2uiBin, ["launch", "--app", appSlug], { detached: true, stdio: "ignore" }).unref(); return; } catch { /* fallback below */ }
+        }
+      }
+      if (appSlug === "zeroauthy") {
+        openNativeAppWindow("https://idp.aitherium.com/", /zeroauthy|idp\.aitherium/i, { width: 1200, height: 820, title: "ZeroAuthy IdP", key: "zeroauthy" });
+      } else if (appSlug === "salescompel") {
+        openNativeAppWindow("https://app.aitherium.com/crm", /salescompel|crm/i, { width: 1280, height: 840, title: "SalesCompel CRM", key: "salescompel" });
+      } else {
+        void toggleRight("connect");
+      }
+      return;
+    }
     if (cmd === "app.cmdctr.close") { closeMissionControl(); return; }
     if (cmd === "app.cmdctr.web" || cmd === "app.ops") {
       openLocalMissionControl("/ops", /mission control|ops|127\.0\.0\.1:9446\/ops/i, { width: 1360, height: 880, title: "Mission Control · Ops", key: "ops" });
@@ -3273,26 +3433,39 @@ function createEncasingShell({
       void toggleReadAloud();
       return;
     }
-    if (cmd === "app.magnify" && process.platform === "win32") {
-      const magExe = path.join(process.env.WINDIR || "C:\\Windows", "System32", "Magnify.exe");
-      try {
-        if (shell && typeof shell.openPath === "function") {
-          void Promise.resolve(shell.openPath(magExe)).then((err) => {
-            if (err) {
-              try {
-                spawn("cmd.exe", ["/c", "start", "", "magnify.exe"], { detached: true, stdio: "ignore", windowsHide: true }).unref();
-              } catch { /* ignore */ }
-            }
-          });
+    if (cmd === "app.magnify") {
+      if (process.platform === "win32") {
+        const magExe = path.join(process.env.WINDIR || "C:\\Windows", "System32", "Magnify.exe");
+        try {
+          if (shell && typeof shell.openPath === "function") {
+            void Promise.resolve(shell.openPath(magExe)).then((err) => {
+              if (err) {
+                try {
+                  spawn("cmd.exe", ["/c", "start", "", "magnify.exe"], { detached: true, stdio: "ignore", windowsHide: true }).unref();
+                } catch { /* ignore */ }
+              }
+            });
+            return;
+          }
+          spawn("cmd.exe", ["/c", "start", "", "magnify.exe"], { detached: true, stdio: "ignore", windowsHide: true }).unref();
           return;
-        }
-        spawn("cmd.exe", ["/c", "start", "", "magnify.exe"], { detached: true, stdio: "ignore", windowsHide: true }).unref();
+        } catch { /* ignore */ }
+      } else if (process.platform === "darwin") {
+        openExternalUrl("x-apple.systempreferences:com.apple.Accessibility-Settings.extension?Zoom");
         return;
-      } catch { /* ignore */ }
+      } else {
+        const magBin = findLinuxBinary("awnix-magnify", { homeDir });
+        if (magBin) {
+          try { spawn(magBin, ["toggle"], { detached: true, stdio: "ignore" }).unref(); return; } catch { /* ignore */ }
+        }
+        const ccBin = findLinuxBinary("awnix-control-center", { homeDir });
+        if (ccBin) {
+          try { spawn(ccBin, ["--tab", "display"], { detached: true, stdio: "ignore" }).unref(); return; } catch { /* ignore */ }
+        }
+      }
     }
     if (cmd === "app.calendar") { toggleCalendar(); return; }
     if (cmd === "app.mail") { openStandaloneApp("https://mail.aitherium.com/", /aithermail|mail\.aitherium/i, { width: 1260, height: 840 }); return; }
-    if (cmd === "app.relay") { openStandaloneApp("https://relay.aitherium.com/", /aitherrelay|relay\.aitherium/i, { width: 1240, height: 820 }); return; }
     if (cmd === "app.artcraft" || cmd === "app.draw") {
       const launcher = loadUiLauncher("artcraft-desktop.cjs");
       if (launcher && typeof launcher.launchOrResolveArtCraft === "function" && process.env.AITHER_TEST_OFFLINE !== "1") {
@@ -3414,11 +3587,45 @@ function createEncasingShell({
       });
       return;
     }
-    if (cmd === "app.obsidian") { openExternalUrl("obsidian://open?path=E%3A%5CAither-Media%5Cgarg-company-brain%5Cobsidian-vault"); return; }
+    if (cmd === "app.obsidian") {
+      const vaultPath = String(process.env.AITHER_OBSIDIAN_VAULT || "").trim();
+      openExternalUrl(vaultPath ? `obsidian://open?path=${encodeURIComponent(vaultPath)}` : "obsidian://open");
+      return;
+    }
     if (cmd === "app.music") { openStandaloneApp("https://music.youtube.com/", /youtube music/i, { width: 1180, height: 800 }); return; }
-    if (cmd === "app.bluetooth" && process.platform === "win32") { openExternalUrl("ms-settings:bluetooth"); return; }
+    if (cmd === "app.bluetooth") {
+      if (process.platform === "win32") {
+        openExternalUrl("ms-settings:bluetooth");
+        return;
+      }
+      if (process.platform === "darwin") {
+        openExternalUrl("x-apple.systempreferences:com.apple.BluetoothSettings");
+        return;
+      }
+      const ccBin = findLinuxBinary("awnix-control-center", { homeDir });
+      if (ccBin) {
+        try { spawn(ccBin, ["--tab", "bluetooth"], { detached: true, stdio: "ignore" }).unref(); return; } catch { /* ignore */ }
+      }
+      dispatchAction("settings.open");
+      return;
+    }
     if (cmd === "app.mesh" || cmd === "app.network") { toggleMeshWindow(); return; }
-    if (cmd === "app.network-settings" && process.platform === "win32") { openExternalUrl("ms-settings:network"); return; }
+    if (cmd === "app.network-settings") {
+      if (process.platform === "win32") {
+        openExternalUrl("ms-settings:network");
+        return;
+      }
+      if (process.platform === "darwin") {
+        openExternalUrl("x-apple.systempreferences:com.apple.Network-Settings.extension");
+        return;
+      }
+      const ccBin = findLinuxBinary("awnix-control-center", { homeDir });
+      if (ccBin) {
+        try { spawn(ccBin, ["--tab", "wifi"], { detached: true, stdio: "ignore" }).unref(); return; } catch { /* ignore */ }
+      }
+      dispatchAction("settings.open");
+      return;
+    }
     if (cmd === "media.playpause") { void inputCtrl.sendKey("media_play_pause"); return; }
     if (cmd === "app.expeditions") { openExpeditionInspector(""); return; }
     if (cmd === "expedition.open") {
@@ -3763,7 +3970,9 @@ function createEncasingShell({
       const ip = String(target || "").trim();
       if (!/^[a-zA-Z0-9._:-]+$/.test(ip)) return { ok: false, error: "Invalid target" };
       const bin = process.platform === "win32" ? "ping.exe" : "ping";
-      const args = process.platform === "win32" ? ["-n", "1", "-w", "2000", ip] : ["-c", "1", "-W", "2", ip];
+      const args = process.platform === "win32"
+        ? ["-n", "1", "-w", "2000", ip]
+        : (process.platform === "darwin" ? ["-c", "1", "-W", "2000", ip] : ["-c", "1", "-W", "2", ip]);
       return new Promise((resolve) => {
         execFile(bin, args, { timeout: 4000, windowsHide: true }, (err, stdout, stderr) => {
           const raw = String(stdout || stderr || "").trim();
@@ -3807,6 +4016,51 @@ function createEncasingShell({
       broadcastWorkspace(ws);
       void syncCloudShellPrefs({ workspace_slug: ws.activeSlug, workspace_name: ws.activeBrand || ws.active });
       return ws;
+    });
+    const widgetsFile = path.join(homeDir, ".config", "aitheros", "widgets.json");
+    const widgetsHistFile = path.join(homeDir, ".config", "aitheros", "widgets-history.json");
+    const readWidgetRailItems = () => {
+      try {
+        if (!fs.existsSync(widgetsFile)) return [];
+        const raw = JSON.parse(fs.readFileSync(widgetsFile, "utf8"));
+        const items = Array.isArray(raw) ? raw : (Array.isArray(raw?.widgets) ? raw.widgets : (Array.isArray(raw?.items) ? raw.items : []));
+        return items.filter((it) => it && typeof it === "object");
+      } catch {
+        return [];
+      }
+    };
+    const broadcastWidgets = (items) => {
+      try {
+        if (topWin && !topWin.isDestroyed()) topWin.webContents.send("aither-shell:widgets-changed", items);
+      } catch { /* ignore */ }
+    };
+    ipcMain.handle("aither-shell:widgets-get", () => readWidgetRailItems());
+    ipcMain.handle("aither-shell:widgets-undo", () => {
+      try {
+        if (process.platform === "linux") {
+          const wrBin = findLinuxBinary("awnix-widget-rail", { homeDir });
+          if (wrBin) {
+            return runCmdAsync(wrBin, ["undo"], 2500).then(() => {
+              const items = readWidgetRailItems();
+              broadcastWidgets(items);
+              return { ok: true, widgets: items };
+            });
+          }
+        }
+        if (fs.existsSync(widgetsHistFile)) {
+          const hist = JSON.parse(fs.readFileSync(widgetsHistFile, "utf8"));
+          if (Array.isArray(hist) && hist.length > 0) {
+            const prev = hist.pop();
+            writeJsonAtomic(widgetsHistFile, hist);
+            writeJsonAtomic(widgetsFile, prev);
+            const items = readWidgetRailItems();
+            broadcastWidgets(items);
+            return { ok: true, widgets: items };
+          }
+        }
+      } catch { /* ignore */ }
+      const items = readWidgetRailItems();
+      return { ok: true, unchanged: true, widgets: items };
     });
     ipcMain.on("aither-shell:workspace-menu-close", () => closeWorkspaceMenu());
     ipcMain.on("aither-shell:workspace-open-portal", (_e, url) => {

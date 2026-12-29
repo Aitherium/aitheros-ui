@@ -263,10 +263,80 @@
     desktop: ["Rings", "BeadSpace", "Earth 3D", "AI Win", "Files", "Terminal", "Browser", "Voice", "Rolodex", "Settings"],
   };
 
+  const FKEY_COMMANDS = {
+    "New Tab": "browser.open",
+    "Back": "browser.open",
+    "Reload": "browser.open",
+    "Find": "launcher.open",
+    "Bookmark": "rolodex.open",
+    "History": "browser.open",
+    "Downloads": "app.strata",
+    "Site Perms": "settings.open",
+    "Clear Data": "settings.open",
+    "Read Page": "app.read",
+    "Copilot": "shell.copilot",
+    "CmdPal": "launcher.open",
+    "QuickOpen": "launcher.open",
+    "Term": "terminal.open",
+    "AwCode": "terminal.open",
+    "Run Tests": "shell.harness",
+    "awGit": "shell.harness",
+    "Format": "agent.do",
+    "Agent Do": "agent.do",
+    "Save": "app.notes",
+    "New Term": "terminal.open",
+    "awsh": "shell.awsh-sessions",
+    "Copy": "app.clip",
+    "Paste": "app.clip",
+    "Clear": "terminal.open",
+    "Stop ^C": "shell.harness",
+    "Search ^R": "launcher.open",
+    "Dictate": "input.dictate",
+    "Sys HUD": "shell.system",
+    "Strata": "app.strata",
+    "Home": "app.strata",
+    "New Dir": "app.strata",
+    "Rename": "app.strata",
+    "Snip": "snip.region",
+    "Clip": "app.clip",
+    "Play": "input.key.media_play_pause",
+    "Prev": "input.key.media_prev",
+    "Next": "input.key.media_next",
+    "Vol -": "input.key.volume_down",
+    "Vol +": "input.key.volume_up",
+    "Mute": "input.key.volume_mute",
+    "Record": "record.toggle",
+    "Iris": "app.mediaforge",
+    "FullScr": "app.cmdctr",
+    "Talk": "voice.talk",
+    "Read Aloud": "app.read",
+    "Mic Mute": "audio.mic.mute",
+    "Voices": "settings.open",
+    "Rooms": "app.cmdctr",
+    "Decisions": "inbox.open",
+    "Rings": "shell.radial",
+    "BeadSpace": "app.beadspace",
+    "Earth 3D": "app.beadspace",
+    "Files": "app.strata",
+    "Terminal": "terminal.open",
+    "Browser": "browser.open",
+    "Voice": "voice.talk",
+    "Rolodex": "rolodex.open",
+    "Settings": "settings.open",
+  };
+
   let activeRing = 1;
   let activeCtx = "desktop";
 
   function dispatchItem(item) {
+    if (item.cmd === "a2ui.prompt") {
+      if (input) {
+        input.focus();
+        input.scrollIntoView({ block: "nearest" });
+      }
+      pushMsg("Type a prompt below to spawn a Dynamic AI Window (e.g. 'sales pipeline tracker').", false);
+      return;
+    }
     if (item.surface && !api.run) {
       window.open(item.surface, "_blank", "noopener");
       return;
@@ -331,7 +401,19 @@
       const t = document.createTextNode(label);
       b.appendChild(k);
       b.appendChild(t);
-      b.addEventListener("click", () => pushMsg(`[${activeCtx.toUpperCase()} F${idx + 1}] ${label}`, false));
+      b.addEventListener("click", () => {
+        if (label === "AI Win") {
+          void spawnDynamicWindow(`Quick ${activeCtx} workspace`);
+          return;
+        }
+        const mappedCmd = FKEY_COMMANDS[label];
+        if (mappedCmd && typeof api.run === "function") {
+          api.run(mappedCmd);
+          pushMsg(`[${activeCtx.toUpperCase()} F${idx + 1}] ${label} → ${mappedCmd}`, false);
+        } else {
+          pushMsg(`[${activeCtx.toUpperCase()} F${idx + 1}] ${label}`, false);
+        }
+      });
       grid.appendChild(b);
     });
   }

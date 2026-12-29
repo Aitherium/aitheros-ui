@@ -146,24 +146,31 @@ const PREF_KEY = ["HKCU", "Software", "Microsoft", "DirectX", "UserGpuPreference
  * the same executable ("Desk Lend.exe", no copy, same folder) that Windows lets use the
  * discrete GPU. It draws nothing on screen, so the stall that pinned Desk does not apply.
  */
-function lendProcessSpawner({ app, dataDir, log = console.log }) {
+function lendProcessSpawner({ app, dataDir, log = console.log, platform = process.platform }) {
   const exe = process.execPath;
   const link = path.join(path.dirname(exe), "Desk Lend" + path.extname(exe));
   return (settings) => {
     if (settings && settings.gpu === "low-power") return null; // the integrated GPU: stay in-process
-    try {
-      if (!fs.existsSync(link)) fs.linkSync(exe, link);
-    } catch (e) {
-      log(`kv-lend: no lend executable (${e.message}); using the integrated GPU`);
-    }
-    const bin = fs.existsSync(link) ? link : exe;
-    if (bin === link) {
-      execFile("reg", ["add", PREF_KEY, "/v", link, "/t", "REG_SZ", "/d", DISCRETE, "/f"],
-        { windowsHide: true }, () => {});
+    let bin = exe;
+    if (platform === "win32") {
+      try {
+        if (!fs.existsSync(link)) fs.linkSync(exe, link);
+      } catch (e) {
+        log(`kv-lend: no lend executable (${e.message}); using the integrated GPU`);
+      }
+      bin = fs.existsSync(link) ? link : exe;
+      if (bin === link) {
+        execFile("reg", ["add", PREF_KEY, "/v", link, "/t", "REG_SZ", "/d", DISCRETE, "/f"],
+          { windowsHide: true }, () => {});
+      }
     }
     const args = app.isPackaged ? [] : [app.getAppPath()];
     args.push(LEND_PROCESS_ARG + dataDir);
-    return spawn(bin, args, { stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+    const child = spawn(bin, args, { stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+    if (child && typeof child.on === "function") {
+      child.on("error", (err) => log(`kv-lend: engine process error (${err && err.message})`));
+    }
+    return child;
   };
 }
 

@@ -80,12 +80,132 @@ function toWslPath(winPath) {
   return `/mnt/${m[1].toLowerCase()}/${m[2].replace(/\\/g, "/")}`;
 }
 
+function findInPath(binName, env = process.env, platform = process.platform) {
+  const pathVar = String((env && (env.PATH || env.Path)) || "");
+  const sep = platform === "win32" ? ";" : ":";
+  const dirs = pathVar.split(sep).filter(Boolean);
+  if (platform !== "win32") {
+    const lbin = path.join(os.homedir(), ".local", "bin");
+    if (!dirs.includes(lbin)) dirs.unshift(lbin);
+  }
+  for (const dir of dirs) {
+    const full = path.join(dir, binName);
+    try {
+      if (fs.existsSync(full) && fs.statSync(full).isFile()) return full;
+    } catch { /* ignore */ }
+  }
+  return null;
+}
+
+function isValidSshTarget(host) {
+  const h = String(host || "").trim();
+  if (!h || h.length > 255 || h.startsWith("-")) return false;
+  return /^[A-Za-z0-9._@:[\]-]+$/.test(h);
+}
+
+/**
+ * Cross-OS terminal / SSH launcher for Files window actions (Windows, macOS, Linux).
+ * Always attaches an error listener so missing binaries never emit uncaught ENOENT.
+ */
+function launchTerminal({
+  cwd = null,
+  sshHost = null,
+  title = "",
+  platform = process.platform,
+  spawnImpl = spawn,
+  findBin = findInPath,
+} = {}) {
+  if (sshHost != null) {
+    const h = String(sshHost).trim();
+    if (!isValidSshTarget(h)) throw new Error("invalid ssh host");
+    const safeTitle = String(title || `SSH ${h}`).replace(/[\r\n"\\]/g, " ").trim();
+    if (platform === "win32") {
+      const wt = findBin("wt.exe", process.env, platform);
+      const [cmd, args] = wt
+        ? [wt, ["--title", safeTitle, "ssh", "--", h]]
+        : ["cmd.exe", ["/c", "start", safeTitle, "ssh", "--", h]];
+      const child = spawnImpl(cmd, args, { detached: true, stdio: "ignore", windowsHide: false });
+      if (child && typeof child.on === "function") child.on("error", () => {});
+      if (child && typeof child.unref === "function") child.unref();
+      return { ok: true, cmd, args };
+    }
+    if (platform === "darwin") {
+      const safeCmd = `ssh -- ${h}`.replace(/["\\]/g, "");
+      const child = spawnImpl("osascript", ["-e", `tell application "Terminal" to do script "${safeCmd}"`, "-e", 'tell application "Terminal" to activate'], { detached: true, stdio: "ignore" });
+      if (child && typeof child.on === "function") child.on("error", () => {});
+      if (child && typeof child.unref === "function") child.unref();
+      return { ok: true, cmd: "osascript", args: ["Terminal", h] };
+    }
+    const linuxCands = [
+      ["awdesk", ["terminal", "--title", safeTitle, "--cmd", `ssh -- ${h}`]],
+      ["foot", ["-T", safeTitle, "-e", "ssh", "--", h]],
+      ["kitty", ["--title", safeTitle, "ssh", "--", h]],
+      ["alacritty", ["-t", safeTitle, "-e", "ssh", "--", h]],
+      ["ghostty", ["-e", "ssh", "--", h]],
+      ["x-terminal-emulator", ["-e", "ssh", "--", h]],
+      ["gnome-terminal", ["--", "ssh", "--", h]],
+      ["konsole", ["-e", "ssh", "--", h]],
+      ["xterm", ["-T", safeTitle, "-e", "ssh", "--", h]],
+    ];
+    for (const [bin, args] of linuxCands) {
+      const resolved = findBin(bin, process.env, platform);
+      if (resolved) {
+        const child = spawnImpl(resolved, args, { detached: true, stdio: "ignore" });
+        if (child && typeof child.on === "function") child.on("error", () => {});
+        if (child && typeof child.unref === "function") child.unref();
+        return { ok: true, cmd: resolved, args };
+      }
+    }
+    throw new Error("no terminal emulator found on PATH");
+  }
+
+  const dir = String(cwd || os.homedir());
+  if (platform === "win32") {
+    const wt = findBin("wt.exe", process.env, platform);
+    const [cmd, args] = wt ? [wt, ["-d", dir]] : ["powershell.exe", ["-NoExit", "-Command", `Set-Location -LiteralPath '${dir.replace(/'/g, "''")}'`]];
+    const child = spawnImpl(cmd, args, { detached: true, stdio: "ignore", windowsHide: false });
+    if (child && typeof child.on === "function") child.on("error", () => {});
+    if (child && typeof child.unref === "function") child.unref();
+    return { ok: true, cmd, args };
+  }
+  if (platform === "darwin") {
+    const child = spawnImpl("open", ["-a", "Terminal", dir], { detached: true, stdio: "ignore" });
+    if (child && typeof child.on === "function") child.on("error", () => {});
+    if (child && typeof child.unref === "function") child.unref();
+    return { ok: true, cmd: "open", args: ["-a", "Terminal", dir] };
+  }
+  const linuxDirCands = [
+    ["awdesk", ["terminal", "--cwd", dir]],
+    ["foot", ["-D", dir]],
+    ["kitty", ["--directory", dir]],
+    ["alacritty", ["--working-directory", dir]],
+    ["ghostty", [`--working-directory=${dir}`]],
+    ["x-terminal-emulator", []],
+    ["gnome-terminal", ["--working-directory", dir]],
+    ["konsole", ["--workdir", dir]],
+    ["xterm", []],
+  ];
+  for (const [bin, args] of linuxDirCands) {
+    const resolved = findBin(bin, process.env, platform);
+    if (resolved) {
+      const child = spawnImpl(resolved, args, { detached: true, stdio: "ignore", cwd: dir });
+      if (child && typeof child.on === "function") child.on("error", () => {});
+      if (child && typeof child.unref === "function") child.unref();
+      return { ok: true, cmd: resolved, args };
+    }
+  }
+  throw new Error("no terminal emulator found on PATH");
+}
+
 async function getTailscaleStatusJson() {
   const winCand = "C:\\Program Files\\Tailscale\\tailscale.exe";
-  for (const [cmd, args] of [
-    [fs.existsSync(winCand) ? winCand : "tailscale", ["status", "--json"]],
-    ["wsl.exe", ["-e", "tailscale", "status", "--json"]],
-  ]) {
+  const attempts = [
+    [process.platform === "win32" && fs.existsSync(winCand) ? winCand : "tailscale", ["status", "--json"]],
+  ];
+  if (process.platform === "win32") {
+    attempts.push(["wsl.exe", ["-e", "tailscale", "status", "--json"]]);
+  }
+  for (const [cmd, args] of attempts) {
     const raw = await execText(cmd, args, 4000);
     if (!raw) continue;
     try {
@@ -433,14 +553,14 @@ function filesHandlers({
     "desk:files-ssh": (_e, host, label) => answer(() => {
       const h = s(host).trim();
       if (!h) throw new Error("missing host");
-      spawn("wt.exe", ["--title", `SSH ${s(label || h)}`, "ssh", h], { detached: true, stdio: "ignore" }).unref();
+      launchTerminal({ sshHost: h, title: `SSH ${s(label || h)}` });
       return { msg: `Opened SSH terminal to ${s(label || h)}` };
     }),
     "desk:files-term": (_e, rootId, rel) => answer(() => {
       const loc = files.locate(s(rootId), s(rel));
       let dir = loc.path;
       try { if (!fs.statSync(dir).isDirectory()) dir = path.dirname(dir); } catch { dir = os.homedir(); }
-      spawn("wt.exe", ["-d", dir], { detached: true, stdio: "ignore" }).unref();
+      launchTerminal({ cwd: dir });
       return { msg: `Opened terminal in ${dir}` };
     }),
     "desk:files-open-external": (_e, url) => answer(() => {
@@ -530,5 +650,5 @@ function isFilesWindowOpen() {
 module.exports = {
   ensureFilesIpc, createFilesWindow, closeFilesWindow, isFilesWindowOpen, filesHandlers,
   setFilesHandOff, handOffLine, wine, setFilesLaunchRouted, senderAllowed, guardHandlers, PAGE_FILE,
-  resolvePath, withinPath,
+  resolvePath, withinPath, launchTerminal, isValidSshTarget, findInPath,
 };

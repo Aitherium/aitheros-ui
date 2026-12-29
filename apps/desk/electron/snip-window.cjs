@@ -170,6 +170,7 @@ const GRAB_TIMEOUT_MS = 5000;
 let grabber = null; // { child, ready: Promise<boolean>, waiters: [], chain: Promise }
 
 function startGrabber() {
+  if (process.platform !== "win32") return null;
   if (grabber) return grabber;
   const os = require("node:os");
   const fs = require("node:fs");

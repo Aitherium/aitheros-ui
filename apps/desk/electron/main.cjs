@@ -3380,6 +3380,7 @@ function openAwnixNativeDecisions(cardId = null, { nowMode = false } = {}) {
       detached: true,
       stdio: "ignore",
     });
+    child.on?.("error", () => {});
     child.unref?.();
     return true;
   } catch {
@@ -6480,6 +6481,7 @@ function trayTemplateNow() {
         const bin = findLinuxBinary("aither-desktop") || "aither-desktop";
         try {
           const child = spawn(bin, ["toggle-layout"], { detached: true, stdio: "ignore" });
+          child.on("error", (err) => debugLog("aither-desktop toggle-layout error", err && err.message));
           child.unref();
           setTimeout(() => refreshTrayMenu(), 1200);
         } catch (err) {
@@ -6498,6 +6500,7 @@ function trayTemplateNow() {
         click: () => {
           try {
             const child = spawn(ccBin, [], { detached: true, stdio: "ignore" });
+            child.on("error", (err) => debugLog("awnix-control-center error", err && err.message));
             child.unref();
           } catch (err) {
             debugLog("awnix-control-center failed", err && err.message);
@@ -6512,6 +6515,7 @@ function trayTemplateNow() {
         click: () => {
           try {
             const child = spawn(tsBin, [], { detached: true, stdio: "ignore" });
+            child.on("error", (err) => debugLog("awnix-theme-studio error", err && err.message));
             child.unref();
           } catch (err) {
             debugLog("awnix-theme-studio failed", err && err.message);
@@ -6532,12 +6536,39 @@ function trayTemplateNow() {
       click: () => void encasingShell.toggleZen().then(() => refreshTrayMenu()),
     };
   })();
+  const osTierMenuRow = (() => {
+    const st = typeof encasingShell.getState === "function" ? encasingShell.getState() : null;
+    const curTier = String((st && st.uiShell) || "aitheros").toLowerCase();
+    const tiers = [
+      { id: "hearth", label: "✿ HomeOS (Hearth)" },
+      { id: "aitheros", label: "◈ AitherOS (Workstation)" },
+      { id: "uprizeos", label: "▲ UprizeOS (Enterprise)" },
+      { id: "fairies", label: "✦ FAIRIES (HPC)" },
+    ];
+    return {
+      label: "◈ OS Shell Tier",
+      submenu: tiers.map((t) => ({
+        label: t.label,
+        type: "radio",
+        checked: curTier === t.id,
+        click: () => {
+          try {
+            if (typeof encasingShell.setUiShell === "function") encasingShell.setUiShell(t.id);
+          } catch (err) {
+            debugLog("setUiShell failed", err && err.message);
+          }
+          refreshTrayMenu();
+        },
+      })),
+    };
+  })();
   const compact = [
     {
       label: "✦ Radial Constellation (Ctrl+Alt+R)",
       click: () => void encasingShell.toggleRadial(),
     },
     ...(layoutModeRow ? [layoutModeRow] : []),
+    osTierMenuRow,
     ...linuxQuickRows,
     {
       label: encasingShell.isActive()

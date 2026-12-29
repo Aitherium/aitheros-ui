@@ -2441,7 +2441,9 @@ function openInEdge(url) {
   // A workspace app stays in the managed browser: Edge has no policy, watermark or audit.
   if (getWorkspace().policy.governs(target)) return { ok: false, error: "1 workspace app stays in this browser — your workspace policy does not let it open in Edge" };
   try {
-    require("node:child_process").spawn(exe, [target], { detached: true, stdio: "ignore", windowsHide: false }).unref();
+    const child = require("node:child_process").spawn(exe, [target], { detached: true, stdio: "ignore", windowsHide: false });
+    if (child && typeof child.on === "function") child.on("error", () => {});
+    if (child && typeof child.unref === "function") child.unref();
     return { ok: true };
   } catch (error) {
     return { ok: false, error: String((error && error.message) || error) };
@@ -3042,16 +3044,23 @@ function launchExternalChromium(url) {
         stdio: "ignore",
         env: { ...process.env, AWNIX_BROWSER_REENTRY: "1" },
       });
+      if (child && typeof child.on === "function") child.on("error", () => {});
       if (child && typeof child.unref === "function") child.unref();
       return { ok: true, url: target, via: "awnix-open-browser --chromium" };
     }
+    const pathDirs = String(process.env.PATH || "/usr/local/bin:/usr/bin:/bin").split(":").filter(Boolean);
     for (const bin of ["chromium", "chromium-browser", "google-chrome"]) {
+      const found = pathDirs.map((d) => path.join(d, bin)).find((p) => {
+        try { return fs.existsSync(p) && fs.statSync(p).isFile(); } catch { return false; }
+      });
+      if (!found) continue;
       try {
-        const child = cp.spawn(bin, [target], {
+        const child = cp.spawn(found, [target], {
           detached: true,
           stdio: "ignore",
           env: { ...process.env, AWNIX_BROWSER_REENTRY: "1" },
         });
+        if (child && typeof child.on === "function") child.on("error", () => {});
         if (child && typeof child.unref === "function") child.unref();
         return { ok: true, url: target, via: bin };
       } catch { /* next */ }
@@ -3090,6 +3099,7 @@ function triggerDesktopCopilotRail() {
         if (fs.existsSync(bin)) {
           try {
             const c = require("node:child_process").spawn(bin, ["copilot"], { detached: true, stdio: "ignore" });
+            if (c && typeof c.on === "function") c.on("error", () => {});
             if (c && typeof c.unref === "function") c.unref();
             return { ok: true, via: "awnix-shell-mode" };
           } catch { /* ignore */ }
