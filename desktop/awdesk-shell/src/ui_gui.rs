@@ -17,6 +17,7 @@
 //! - Native Win32 `WH_MOUSE_LL` M4+M5 Mouse Mode Chord + 3D Fairy Companion Toggle
 
 use crate::bridge::build_awdesk_init_script;
+use crate::browser_engines;
 use crate::daemon::{
     aither_home, fetch_host_telemetry_cached, fetch_waiting_inbox, load_theme, save_persisted_state,
     AwdeskDaemonHandle, BrowserApiState, BrowserTabMeta,
@@ -93,6 +94,7 @@ struct NativeBrowserWindow {
     tabs: Vec<BrowserTab>,
     active_tab_id: u64,
     next_tab_id: u64,
+    zoom_pct: i32,
     scale: f64,
 }
 
@@ -209,10 +211,12 @@ impl NativeBrowserWindow {
             })
             .build_as_child(&self.window)
         {
+            let title = tab_title_from_url(target);
+            browser_engines::record_history(target, &title, clean_profile);
             self.tabs.push(BrowserTab {
                 id,
                 url: target.to_string(),
-                title: tab_title_from_url(target),
+                title,
                 profile: clean_profile.to_string(),
                 webview: wv,
             });
@@ -253,9 +257,25 @@ impl NativeBrowserWindow {
         if let Some(t) = self.tabs.iter_mut().find(|t| t.id == self.active_tab_id) {
             t.url = url.to_string();
             t.title = tab_title_from_url(url);
+            browser_engines::record_history(&t.url, &t.title, &t.profile);
             let _ = t.webview.load_url(url);
         }
         self.sync_state(api);
+    }
+
+    fn adjust_zoom(&mut self, delta: i32) {
+        self.zoom_pct = (self.zoom_pct + delta).clamp(50, 225);
+        let z = (self.zoom_pct as f64) / 100.0;
+        self.eval_active(&format!("document.documentElement.style.zoom = '{z:.2}';"));
+    }
+
+    fn find_in_active(&self, query: &str, backward: bool) {
+        if query.trim().is_empty() {
+            return;
+        }
+        let q = serde_json::to_string(query).unwrap_or_else(|_| "\"\"".to_string());
+        let back = if backward { "true" } else { "false" };
+        self.eval_active(&format!("window.find({q}, false, {back}, true, false, true, false);"));
     }
 
     fn eval_active(&self, js: &str) {
@@ -519,6 +539,7 @@ fn spawn_native_browser(
         }],
         active_tab_id: 1,
         next_tab_id: 2,
+        zoom_pct: 100,
         scale,
     };
     nb.sync_state(api);
@@ -1740,6 +1761,17 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                                     "switch-tab" => nb.switch_tab(tid, &browser_arc),
                                     "close-tab" => nb.close_tab(tid, &browser_arc),
                                     "toggle-sidecar" => nb.toggle_sidecar(&browser_arc),
+                                    "zoom-in" => nb.adjust_zoom(10),
+                                    "zoom-out" => nb.adjust_zoom(-10),
+                                    "zoom-reset" => {
+                                        nb.zoom_pct = 100;
+                                        nb.adjust_zoom(0);
+                                    }
+                                    "find" => {
+                                        let q = v.get("query").and_then(|x| x.as_str()).unwrap_or("");
+                                        let back = v.get("backward").and_then(|x| x.as_bool()).unwrap_or(false);
+                                        nb.find_in_active(q, back);
+                                    }
                                     "back" => nb.eval_active("history.back();"),
                                     "forward" => nb.eval_active("history.forward();"),
                                     "reload" => nb.eval_active("location.reload();"),

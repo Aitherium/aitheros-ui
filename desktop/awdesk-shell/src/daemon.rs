@@ -6,6 +6,7 @@
 //! Matches Electron `encasing-shell.cjs` / `shell-telemetry.cjs` / `harness-bridge.cjs` / `fleet-power.cjs`
 //! and serves all 18 Encasing Shell HTML surfaces + native AitherBrowser chrome.
 
+use crate::browser_engines;
 use crate::win32_ops;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -999,6 +1000,18 @@ const AITHER_BROWSER_CHROME_HTML: &str = r#"<!doctype html>
   }
   #urlIn:focus { border-color: #00e5ff; }
   .pill { font-size: 11px; padding: 4px 8px; color: #94a3b8; }
+  .eng-btn { font-size: 11px; padding: 4px 8px; display: inline-flex; align-items: center; gap: 5px; }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: #475569; display: inline-block; }
+  .dot.on { background: #22c55e; box-shadow: 0 0 6px #22c55e; }
+  .dot.warn { background: #f59e0b; box-shadow: 0 0 6px #f59e0b; }
+  #findWrap { display: none; align-items: center; gap: 4px; }
+  #findWrap.open { display: inline-flex; }
+  #findIn {
+    width: 140px; height: 26px; padding: 0 8px; border-radius: 6px;
+    background: #07080b; color: #f8fafc; border: 1px solid #00e5ff;
+    font: 11.5px "JetBrains Mono", Consolas, monospace; outline: none;
+  }
+  #starBtn.saved { color: #facc15; border-color: rgba(250,204,21,0.55); }
 </style>
 </head>
 <body>
@@ -1013,21 +1026,39 @@ const AITHER_BROWSER_CHROME_HTML: &str = r#"<!doctype html>
   <button id="fwdBtn" title="Forward">→</button>
   <button id="relBtn" title="Reload">↻</button>
   <input id="urlIn" type="text" value="https://app.aitherium.com/one" spellcheck="false" />
+  <button id="starBtn" title="Bookmark Page">☆</button>
   <button id="goBtn">Go</button>
-  <button class="pill" data-u="https://app.aitherium.com/one">AitherOne</button>
-  <button class="pill" data-u="https://www.openaw.org">openAW</button>
-  <button class="pill" data-u="http://127.0.0.1:9446">Mission Ctrl</button>
+  <div id="findWrap">
+    <input id="findIn" type="text" placeholder="Find in page…" spellcheck="false" />
+    <button id="findPrev" title="Previous">↑</button>
+    <button id="findNext" title="Next">↓</button>
+    <button id="findClose" title="Close Find">×</button>
+  </div>
+  <button id="findBtn" title="Find in Page (Ctrl+F)">⌕</button>
+  <button id="zoomOutBtn" title="Zoom Out">−</button>
+  <button id="zoomInBtn" title="Zoom In">+</button>
+  <button class="pill" data-u="aither://bookmarks" title="Bookmarks">★</button>
+  <button class="pill" data-u="aither://history" title="History">◷</button>
+  <button class="eng-btn" id="chuzzBtn" title="Open active URL in Chuzz (Native Rust/Blitz)"><span class="dot" id="chuzzDot"></span>Chuzz</button>
+  <button class="eng-btn" id="obscuraBtn" title="Route active URL to Obscura Stealth MCP (:3000)"><span class="dot" id="obscuraDot"></span>Obscura</button>
   <button id="sidecarBtn" title="Toggle awconnect Sidecar">◨ awconnect</button>
 </div>
 <script>
 (() => {
+  const API = window.location.origin;
   const inp = document.getElementById("urlIn");
   const tabStrip = document.getElementById("tabStrip");
   const newHumanBtn = document.getElementById("newHumanTab");
   const newAgentBtn = document.getElementById("newAgentTab");
   const profilePill = document.getElementById("profilePill");
   const sidecarBtn = document.getElementById("sidecarBtn");
+  const starBtn = document.getElementById("starBtn");
+  const findWrap = document.getElementById("findWrap");
+  const findIn = document.getElementById("findIn");
+  const chuzzDot = document.getElementById("chuzzDot");
+  const obscuraDot = document.getElementById("obscuraDot");
   let activeId = 1;
+  let bookmarkedUrls = new Set();
 
   function send(act, extra) {
     if (window.ipc && window.ipc.postMessage) {
@@ -1039,7 +1070,10 @@ const AITHER_BROWSER_CHROME_HTML: &str = r#"<!doctype html>
     if (!u) return "";
     if (u.startsWith("aither://")) {
       const p = u.slice(9).toLowerCase();
-      if (p.startsWith("one")) u = "https://app.aitherium.com/one";
+      if (p.startsWith("bookmarks")) u = API + "/aither-page/bookmarks";
+      else if (p.startsWith("history")) u = API + "/aither-page/history";
+      else if (p.startsWith("engines") || p.startsWith("settings")) u = API + "/aither-page/engines";
+      else if (p.startsWith("one")) u = "https://app.aitherium.com/one";
       else if (p.startsWith("mission")) u = "http://127.0.0.1:9446";
       else if (p.startsWith("studio")) u = "https://app.aitherium.com/studio?mode=media";
       else u = "https://app.aitherium.com";
@@ -1048,10 +1082,32 @@ const AITHER_BROWSER_CHROME_HTML: &str = r#"<!doctype html>
     }
     return u;
   }
+  function refreshStar() {
+    const saved = bookmarkedUrls.has(inp.value.trim());
+    starBtn.textContent = saved ? "★" : "☆";
+    starBtn.classList.toggle("saved", saved);
+  }
+  async function syncEnginesAndLibrary() {
+    try {
+      const [eng, lib] = await Promise.all([
+        fetch(API + "/api/browser/engines").then((r) => r.json()).catch(() => null),
+        fetch(API + "/api/browser/library").then((r) => r.json()).catch(() => null),
+      ]);
+      if (eng) {
+        chuzzDot.className = "dot" + (eng.chuzz && eng.chuzz.installed ? " on" : "");
+        obscuraDot.className = "dot" + (eng.obscura && eng.obscura.reachable ? " warn" : "");
+      }
+      if (lib && Array.isArray(lib.bookmarks)) {
+        bookmarkedUrls = new Set(lib.bookmarks.map((b) => b.url));
+        refreshStar();
+      }
+    } catch {}
+  }
   function nav(raw) {
     const u = normUrl(raw);
     if (!u) return;
     inp.value = u;
+    refreshStar();
     send("navigate", { url: u });
   }
   document.getElementById("goBtn").addEventListener("click", () => nav(inp.value));
@@ -1059,6 +1115,52 @@ const AITHER_BROWSER_CHROME_HTML: &str = r#"<!doctype html>
   document.getElementById("backBtn").addEventListener("click", () => send("back"));
   document.getElementById("fwdBtn").addEventListener("click", () => send("forward"));
   document.getElementById("relBtn").addEventListener("click", () => send("reload"));
+  document.getElementById("zoomOutBtn").addEventListener("click", () => send("zoom-out"));
+  document.getElementById("zoomInBtn").addEventListener("click", () => send("zoom-in"));
+  starBtn.addEventListener("click", async () => {
+    const u = inp.value.trim();
+    if (!u) return;
+    try {
+      const res = await fetch(API + "/api/browser/bookmarks", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: u, title: u.replace(/^https?:\/\//, "").split("/")[0] || u }),
+      }).then((r) => r.json());
+      if (res && Array.isArray(res.bookmarks)) {
+        bookmarkedUrls = new Set(res.bookmarks.map((b) => b.url));
+        refreshStar();
+      }
+    } catch {}
+  });
+  document.getElementById("findBtn").addEventListener("click", () => {
+    findWrap.classList.toggle("open");
+    if (findWrap.classList.contains("open")) { findIn.focus(); findIn.select(); }
+  });
+  document.getElementById("findClose").addEventListener("click", () => findWrap.classList.remove("open"));
+  document.getElementById("findNext").addEventListener("click", () => send("find", { query: findIn.value, backward: false }));
+  document.getElementById("findPrev").addEventListener("click", () => send("find", { query: findIn.value, backward: true }));
+  findIn.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") send("find", { query: findIn.value, backward: e.shiftKey });
+    else if (e.key === "Escape") findWrap.classList.remove("open");
+  });
+  document.getElementById("chuzzBtn").addEventListener("click", async () => {
+    const u = normUrl(inp.value);
+    try {
+      const r = await fetch(API + "/chuzz/open", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url: u }),
+      }).then((x) => x.json());
+      if (!r || !r.ok) nav("aither://engines");
+    } catch { nav("aither://engines"); }
+  });
+  document.getElementById("obscuraBtn").addEventListener("click", async () => {
+    const u = normUrl(inp.value);
+    try {
+      const r = await fetch(API + "/obscura/call", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tool: "browser_navigate", args: { url: u } }),
+      }).then((x) => x.json());
+      if (!r || !r.ok) nav("aither://engines");
+    } catch { nav("aither://engines"); }
+  });
   newHumanBtn.addEventListener("click", () => send("new-tab", { profile: "human", url: "https://app.aitherium.com/one" }));
   newAgentBtn.addEventListener("click", () => send("new-tab", { profile: "agent", url: "https://www.openaw.org" }));
   sidecarBtn.addEventListener("click", () => send("toggle-sidecar"));
@@ -1067,9 +1169,12 @@ const AITHER_BROWSER_CHROME_HTML: &str = r#"<!doctype html>
     if (e.ctrlKey && e.key.toLowerCase() === "t") { e.preventDefault(); send("new-tab", { profile: "human", url: "https://app.aitherium.com/one" }); }
     else if (e.ctrlKey && e.key.toLowerCase() === "w") { e.preventDefault(); send("close-tab", { id: activeId }); }
     else if (e.ctrlKey && e.key.toLowerCase() === "l") { e.preventDefault(); inp.focus(); inp.select(); }
+    else if (e.ctrlKey && e.key.toLowerCase() === "f") { e.preventDefault(); findWrap.classList.add("open"); findIn.focus(); findIn.select(); }
   });
+  syncEnginesAndLibrary();
+  setInterval(syncEnginesAndLibrary, 15000);
 
-  window.__setBrowserUrl = (u) => { if (u) inp.value = u; };
+  window.__setBrowserUrl = (u) => { if (u) { inp.value = u; refreshStar(); } };
   window.__setBrowserState = (st) => {
     if (!st || !Array.isArray(st.tabs)) return;
     activeId = st.activeTabId || 0;
@@ -1904,6 +2009,86 @@ pub fn start_awdesk_daemon(
                     }
                     json_resp(200, &json!({ "ok": true }))
                 }
+                (Method::Get, "/obscura/status") => json_resp(200, &browser_engines::obscura_status()),
+                (Method::Post, "/obscura/call") => {
+                    let body = read_body_json(&mut req);
+                    let tool = body.get("tool").and_then(|x| x.as_str()).unwrap_or("");
+                    let args = body.get("args").cloned().unwrap_or_else(|| json!({}));
+                    json_resp(200, &browser_engines::obscura_call(tool, args))
+                }
+                (Method::Post, "/obscura/sync-session") => {
+                    let body = read_body_json(&mut req);
+                    json_resp(200, &browser_engines::obscura_sync_session(body))
+                }
+                (Method::Get, "/chuzz/status") => json_resp(200, &browser_engines::chuzz_status()),
+                (Method::Post, "/chuzz/open") => {
+                    let body = read_body_json(&mut req);
+                    let url = body.get("url").and_then(|x| x.as_str()).unwrap_or("");
+                    let cmp = body.get("compareEngines").and_then(|x| x.as_bool()).unwrap_or(false);
+                    json_resp(200, &browser_engines::chuzz_open(url, cmp))
+                }
+                (Method::Post, "/chuzz/render") => {
+                    let body = read_body_json(&mut req);
+                    let url = body.get("url").and_then(|x| x.as_str()).unwrap_or("");
+                    let mode = body.get("mode").and_then(|x| x.as_str()).unwrap_or("text");
+                    json_resp(200, &browser_engines::chuzz_render(url, mode))
+                }
+                (Method::Get, "/api/browser/engines") => {
+                    let lib = browser_engines::load_library();
+                    json_resp(
+                        200,
+                        &json!({
+                            "ok": true,
+                            "defaultEngine": lib.default_engine,
+                            "webview2": { "available": true, "dualProfileIsolation": true },
+                            "chuzz": browser_engines::chuzz_status(),
+                            "obscura": browser_engines::obscura_status(),
+                        }),
+                    )
+                }
+                (Method::Post, "/api/browser/engine") => {
+                    let body = read_body_json(&mut req);
+                    let eng = body.get("engine").and_then(|x| x.as_str()).unwrap_or("webview2");
+                    let lib = browser_engines::set_default_engine(eng);
+                    json_resp(200, &json!({ "ok": true, "defaultEngine": lib.default_engine }))
+                }
+                (Method::Get, "/api/browser/library") => {
+                    let lib = browser_engines::load_library();
+                    json_resp(200, &json!({ "ok": true, "defaultEngine": lib.default_engine, "bookmarks": lib.bookmarks, "history": lib.history }))
+                }
+                (Method::Post, "/api/browser/bookmarks") => {
+                    let body = read_body_json(&mut req);
+                    let url = body.get("url").and_then(|x| x.as_str()).unwrap_or("");
+                    let title = body.get("title").and_then(|x| x.as_str()).unwrap_or("");
+                    let (saved, lib) = browser_engines::toggle_bookmark(url, title);
+                    json_resp(200, &json!({ "ok": true, "saved": saved, "bookmarks": lib.bookmarks }))
+                }
+                (Method::Post, "/api/browser/bookmarks/remove") => {
+                    let body = read_body_json(&mut req);
+                    let url = body.get("url").and_then(|x| x.as_str()).unwrap_or("");
+                    let lib = browser_engines::remove_bookmark(url);
+                    json_resp(200, &json!({ "ok": true, "bookmarks": lib.bookmarks }))
+                }
+                (Method::Post, "/api/browser/history") => {
+                    let body = read_body_json(&mut req);
+                    let url = body.get("url").and_then(|x| x.as_str()).unwrap_or("");
+                    let title = body.get("title").and_then(|x| x.as_str()).unwrap_or("");
+                    let prof = body.get("profile").and_then(|x| x.as_str()).unwrap_or("human");
+                    browser_engines::record_history(url, title, prof);
+                    json_resp(200, &json!({ "ok": true }))
+                }
+                (Method::Post, "/api/browser/history/clear") => {
+                    let _ = browser_engines::clear_history();
+                    json_resp(200, &json!({ "ok": true }))
+                }
+                (Method::Get, p) if p.starts_with("/aither-page/") => {
+                    let sec = p.trim_start_matches("/aither-page/");
+                    let html = browser_engines::render_internal_page(sec, port);
+                    Response::from_string(html)
+                        .with_status_code(StatusCode(200))
+                        .with_header(Header::from_bytes("Content-Type", "text/html; charset=utf-8").unwrap())
+                        .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap())
+                }
                 (Method::Get, "/browser-chrome") => Response::from_string(AITHER_BROWSER_CHROME_HTML)
                     .with_status_code(StatusCode(200))
                     .with_header(Header::from_bytes("Content-Type", "text/html; charset=utf-8").unwrap())
@@ -2011,5 +2196,24 @@ mod tests {
         let btabs: Value = ureq::get(&format!("{base}/api/browser/tabs")).call().unwrap().into_json().unwrap();
         assert_eq!(btabs["ok"], true);
         assert_eq!(btabs["dualProfileIsolation"], true);
+
+        let chuzz: Value = ureq::get(&format!("{base}/chuzz/status")).call().unwrap().into_json().unwrap();
+        assert_eq!(chuzz["ok"], true);
+        assert_eq!(chuzz["engine"], "chuzz");
+
+        let obs: Value = ureq::get(&format!("{base}/obscura/status")).call().unwrap().into_json().unwrap();
+        assert_eq!(obs["ok"], true);
+
+        let engs: Value = ureq::get(&format!("{base}/api/browser/engines")).call().unwrap().into_json().unwrap();
+        assert_eq!(engs["ok"], true);
+        assert_eq!(engs["webview2"]["dualProfileIsolation"], true);
+
+        let lib: Value = ureq::get(&format!("{base}/api/browser/library")).call().unwrap().into_json().unwrap();
+        assert_eq!(lib["ok"], true);
+        assert!(lib["bookmarks"].is_array());
+
+        let page = ureq::get(&format!("{base}/aither-page/engines")).call().unwrap().into_string().unwrap();
+        assert!(page.contains("Chuzz"));
+        assert!(page.contains("Obscura"));
     }
 }
