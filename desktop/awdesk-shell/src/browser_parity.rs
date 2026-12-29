@@ -1605,12 +1605,12 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r#"<!doctype html>
     try {
       const res = await fetch(API + "/browser/import-chromium", { method: "POST" }).then((r) => r.json());
       const added = Number(res && res.imported) || 0;
-      importBtn.textContent = added > 0 ? ("✓ +" + added) : "✓ Synced";
+      importBtn.textContent = added > 0 ? ("+" + added) : "Synced";
       syncEnginesAndLibrary();
     } catch {
       importBtn.textContent = "Import Err";
     }
-    setTimeout(() => { importBtn.textContent = "⇄ Import"; }, 2500);
+    setTimeout(() => { importBtn.textContent = "Import"; }, 2500);
   });
   document.getElementById("findBtn").addEventListener("click", () => {
     findWrap.classList.toggle("open");
@@ -1670,6 +1670,31 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r#"<!doctype html>
       findIn.select();
     }
   });
+  function reportChromeHeight() {
+    try {
+      const tabs = document.getElementById("tabStrip");
+      const bar = document.querySelector(".bar");
+      if (!tabs || !bar) return;
+      const neededCss = Math.ceil(tabs.getBoundingClientRect().height + bar.getBoundingClientRect().height);
+      send("chrome-height", {
+        neededCss,
+        innerHeight: window.innerHeight || 0,
+        dpr: Number(window.devicePixelRatio) || 1,
+      });
+    } catch {}
+  }
+  window.addEventListener("resize", () => setTimeout(reportChromeHeight, 30));
+  if (typeof ResizeObserver === "function") {
+    try {
+      const ro = new ResizeObserver(() => reportChromeHeight());
+      const tEl = document.getElementById("tabStrip");
+      const bEl = document.querySelector(".bar");
+      if (tEl) ro.observe(tEl);
+      if (bEl) ro.observe(bEl);
+    } catch {}
+  }
+  setTimeout(reportChromeHeight, 60);
+  setTimeout(reportChromeHeight, 350);
   syncEnginesAndLibrary();
   setInterval(syncEnginesAndLibrary, 15000);
 

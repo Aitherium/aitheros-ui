@@ -236,6 +236,14 @@ pub fn build_awdesk_init_script(window_role: &str, port: u16) -> String {
     close: () => postNative("radial:close", {{}})
   }};
 
+  const _origWindowClose = typeof window.close === "function" ? window.close.bind(window) : null;
+  window.close = function() {{
+    postNative("panel:close", {{}});
+    if (_origWindowClose) {{
+      try {{ _origWindowClose(); }} catch (_e) {{}}
+    }}
+  }};
+
   if (ROLE === "avatar" && !window.deskBridge) {{
     const deskListeners = [];
     const emitDesk = (ev) => {{

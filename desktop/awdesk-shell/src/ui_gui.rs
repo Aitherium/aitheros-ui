@@ -54,7 +54,7 @@ const WINSTRIP_HEIGHT_DIP: f64 = 30.0;
 const LEFT_WIDTH_DIP: f64 = 236.0;
 const RIGHT_WIDTH_DIP: f64 = 416.0;
 const HOTBAR_HEIGHT_DIP: f64 = 60.0;
-const BROWSER_CHROME_DIP: f64 = 84.0;
+const BROWSER_CHROME_DIP: f64 = 92.0;
 const BROWSER_SIDECAR_DIP: f64 = 360.0;
 
 #[derive(Debug, Clone)]
@@ -114,6 +114,7 @@ struct NativeBrowserWindow {
     next_tab_id: u64,
     zoom_pct: i32,
     scale: f64,
+    chrome_h_phys: u32,
     port: u16,
     proxy: EventLoopProxy<UserEvent>,
 }
@@ -260,7 +261,12 @@ impl NativeBrowserWindow {
 
     fn layout(&self, w_in: u32, h_in: u32) {
         let live_scale = self.window.scale_factor().max(self.scale).max(1.0);
-        let ch = (BROWSER_CHROME_DIP * live_scale).round().max(80.0) as u32;
+        let fallback_ch = (BROWSER_CHROME_DIP * live_scale).round().max(84.0) as u32;
+        let ch = if self.chrome_h_phys >= 72 {
+            self.chrome_h_phys
+        } else {
+            fallback_ch
+        };
         let w = w_in.max(480);
         let h = h_in.max(ch + 160);
         let content_h = h.saturating_sub(ch);
@@ -356,9 +362,14 @@ impl NativeBrowserWindow {
         self.next_tab_id += 1;
 
         let sz = self.window.inner_size();
-        let ch = (BROWSER_CHROME_DIP * self.scale).round().max(64.0) as u32;
+        let live_scale = self.window.scale_factor().max(self.scale).max(1.0);
+        let ch = if self.chrome_h_phys >= 72 {
+            self.chrome_h_phys
+        } else {
+            (BROWSER_CHROME_DIP * live_scale).round().max(84.0) as u32
+        };
         let sw = if self.sidecar_open {
-            ((BROWSER_SIDECAR_DIP * self.scale).round() as u32).min(sz.width.max(480) / 2)
+            ((BROWSER_SIDECAR_DIP * live_scale).round() as u32).min(sz.width.max(480) / 2)
         } else {
             0
         };
@@ -770,7 +781,10 @@ fn spawn_native_browser(
     let inner = window.inner_size();
     let w = (inner.width as i32).max(640);
     let h = (inner.height as i32).max(480);
-    let chrome_h = (BROWSER_CHROME_DIP * live_scale).round().max(80.0) as i32;
+    let chrome_h = (BROWSER_CHROME_DIP * live_scale).round().max(84.0) as i32;
+    crate::log_startup(&format!(
+        "AitherBrowser spawn: inner={w}x{h} scale={live_scale:.2} initial_chrome_h={chrome_h}"
+    ));
 
     let profiles_root = aither_home().join("browser-profiles");
     let human_dir = profiles_root.join("human");
@@ -816,6 +830,7 @@ fn spawn_native_browser(
     #[cfg(not(target_os = "linux"))]
     let chrome = build_browser_child(chrome_builder, &window)
         .map_err(|e| format!("Failed to build AitherBrowser chrome: {e}"))?;
+    let _ = chrome.zoom(1.0);
 
     let sidecar_url = format!("http://127.0.0.1:{port}/right");
     let sidecar_init = build_awdesk_init_script("right", port);
@@ -889,6 +904,7 @@ fn spawn_native_browser(
         next_tab_id: 2,
         zoom_pct: 100,
         scale: live_scale,
+        chrome_h_phys: chrome_h as u32,
         port,
         proxy,
     };
@@ -2154,6 +2170,51 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                             s.window.set_visible(false);
                         }
                     }
+                    "app.cmdctr.close" | "mission-control.close" | "settings.close" => {
+                        if let Some(s) = surfaces.get("mission-control") {
+                            s.window.set_visible(false);
+                        }
+                    }
+                    "mesh.close" => {
+                        if let Some(s) = surfaces.get("mesh") {
+                            s.window.set_visible(false);
+                        }
+                    }
+                    "beadspace.close" => {
+                        if let Some(s) = surfaces.get("beadspace") {
+                            s.window.set_visible(false);
+                        }
+                    }
+                    "bubble.close" => {
+                        if let Some(s) = surfaces.get("bubble") {
+                            s.window.set_visible(false);
+                        }
+                    }
+                    "calendar.close" => {
+                        set_calendar_open(&surfaces, false, &mut calendar_open);
+                    }
+                    "capture.close" | "capture-studio.close" => {
+                        if let Some(s) = surfaces.get("capture-studio") {
+                            s.window.set_visible(false);
+                        }
+                    }
+                    "pins.close" | "boards.close" => {
+                        if let Some(s) = surfaces.get("pins-board") {
+                            s.window.set_visible(false);
+                        }
+                    }
+                    "oobe.close" => {
+                        if let Some(s) = surfaces.get("oobe") {
+                            s.window.set_visible(false);
+                        }
+                    }
+                    "expedition.close" | "stratagem.close" => {
+                        for k in ["expedition", "stratagem", "mission-control"] {
+                            if let Some(s) = surfaces.get(k) {
+                                s.window.set_visible(false);
+                            }
+                        }
+                    }
                     "mesh.open" | "mesh" => {
                         open_panel(
                             &mut surfaces,
@@ -2730,6 +2791,28 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                                         nb.zoom_pct = 100;
                                         nb.adjust_zoom(0);
                                     }
+                                    "chrome-height" => {
+                                        let needed_css = v.get("neededCss").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                                        let inner_h = v.get("innerHeight").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                                        let dpr = v.get("dpr").and_then(|x| x.as_f64()).unwrap_or(nb.scale).clamp(1.0, 4.0);
+                                        if needed_css >= 40.0 {
+                                            let eff_scale = if inner_h > 20.0 && nb.chrome_h_phys > 20 {
+                                                ((nb.chrome_h_phys as f64) / inner_h).max(dpr)
+                                            } else {
+                                                dpr
+                                            };
+                                            let target = ((needed_css * eff_scale).ceil() as u32 + 4).clamp(76, 360);
+                                            if target != nb.chrome_h_phys {
+                                                crate::log_startup(&format!(
+                                                    "AitherBrowser chrome-height self-heal: neededCss={needed_css:.0} innerH={inner_h:.0} dpr={dpr:.2} eff={eff_scale:.2} -> {target}px (was {}px)",
+                                                    nb.chrome_h_phys
+                                                ));
+                                                nb.chrome_h_phys = target;
+                                                let sz = nb.window.inner_size();
+                                                nb.layout(sz.width, sz.height);
+                                            }
+                                        }
+                                    }
                                     "find" => {
                                         let q = v.get("query").and_then(|x| x.as_str()).unwrap_or("");
                                         let back = v.get("backward").and_then(|x| x.as_bool()).unwrap_or(false);
@@ -2755,6 +2838,21 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                             let _ = browser_parity::record_block(dom);
                             if let Some(ref nb) = native_browser {
                                 nb.sync_state(&browser_arc);
+                            }
+                        }
+                        "panel:close" => {
+                            let r = v.get("role").and_then(|x| x.as_str()).unwrap_or("");
+                            if !r.is_empty() {
+                                if let Some(s) = surfaces.get(r) {
+                                    s.window.set_visible(false);
+                                }
+                                if r == "workspace-menu" {
+                                    workspace_menu_open = false;
+                                } else if r == "calendar" {
+                                    calendar_open = false;
+                                } else if r == "command-center" {
+                                    command_center_open = false;
+                                }
                             }
                         }
                         "command-center:close" => {
