@@ -575,7 +575,58 @@ def _find_aitherzero_script(home_dir: Path) -> Tuple[Optional[Path], Optional[Pa
     return script_found, pb_found
 
 
-def _probe_comet_urls() -> Dict[str, Any]:
+def _discover_mesh_peer_hosts(home_dir: Optional[Path] = None) -> List[str]:
+    """Discover non-loopback mesh peer hosts dynamically from env & local user config (zero hardcoded IPs)."""
+    hd = _home(home_dir)
+    hosts: List[str] = []
+
+    def _add_url(raw: Any) -> None:
+        if not isinstance(raw, str) or not raw.strip():
+            return
+        s = raw.strip()
+        if "://" not in s:
+            host = s.split("/")[0].split(":")[0].strip()
+        else:
+            host = (urllib.parse.urlparse(s).hostname or "").strip()
+        if not host or host in ("127.0.0.1", "localhost", "::1", "0.0.0.0"):
+            return
+        if host not in hosts:
+            hosts.append(host)
+
+    for env_key in ("AITHER_FAIRIES_URL", "AITHER_GENESIS_URL", "AITHER_COMET_URL", "ZEROAUTHY_URL"):
+        _add_url(os.environ.get(env_key))
+    for raw_peer in (os.environ.get("AITHER_MESH_PEERS") or "").split(","):
+        _add_url(raw_peer)
+
+    # 1. Enrolled WorkOS / FAIRIES server config
+    workos_cfg = _read_json(hd / ".config" / "awnix" / "workos.json")
+    _add_url(workos_cfg.get("fairies_server_url"))
+
+    # 2. User mesh.json (awnix_mesh_config convention)
+    mesh_cfg = _read_json(hd / ".aither" / "mesh.json")
+    eps = mesh_cfg.get("endpoints")
+    if isinstance(eps, dict):
+        for v in eps.values():
+            _add_url(v)
+    m_peers = mesh_cfg.get("peers")
+    if isinstance(m_peers, list):
+        for p in m_peers:
+            if isinstance(p, dict):
+                _add_url(p.get("url") or p.get("host") or p.get("ip"))
+
+    # 3. User world-model.json peer registry
+    wm_cfg = _read_json(hd / ".aither" / "world-model.json")
+    _add_url(wm_cfg.get("peer_cuda_url"))
+    wm_peers = wm_cfg.get("peers")
+    if isinstance(wm_peers, dict):
+        for p in wm_peers.values():
+            if isinstance(p, dict):
+                _add_url(p.get("journal_url") or p.get("fast_url"))
+
+    return hosts[:6]
+
+
+def _probe_comet_urls(home_dir: Optional[Path] = None) -> Dict[str, Any]:
     candidates: List[str] = []
     env_c = _clean_url(os.environ.get("AITHER_COMET_URL"))
     if env_c:
@@ -583,9 +634,11 @@ def _probe_comet_urls() -> Dict[str, Any]:
     candidates.extend([
         "http://127.0.0.1:8125/comet",
         "http://127.0.0.1:8155",
-        "http://100.64.0.2:8125/comet",
-        "http://100.64.0.1:8125/comet",
     ])
+    for host in _discover_mesh_peer_hosts(home_dir):
+        url = f"http://{host}:8125/comet"
+        if url not in candidates:
+            candidates.append(url)
     for base in candidates:
         res = _http("GET", f"{base}/health", timeout=0.45)
         if res["status"] == 200:
@@ -639,14 +692,17 @@ def _probe_single_app(app_id: str, home_dir: Path) -> Dict[str, Any]:
     r = _http("GET", f"{url}{hpath}", timeout=PROBE_TIMEOUT_S)
     reachable = r["status"] is not None
     healthy = bool(r["status"] in (200, 204))
-    # Also check remote desktop-wsl ZeroAuthy on 100.64.0.2:8443 if loopback isn't running
+    # Check configured AitherMesh peers for ZeroAuthy (:8443) when local loopback isn't running
     mesh_fallback = ""
     if app_id == "zeroauthy" and not healthy and _is_loopback(url):
-        mr = _http("GET", "https://100.64.0.2:8443/healthz", timeout=0.5)
-        if mr["status"] in (200, 204):
-            reachable = True
-            healthy = True
-            mesh_fallback = "https://100.64.0.2:8443"
+        for host in _discover_mesh_peer_hosts(home_dir):
+            cand = f"https://{host}:8443"
+            mr = _http("GET", f"{cand}/healthz", timeout=0.45)
+            if mr["status"] in (200, 204):
+                reachable = True
+                healthy = True
+                mesh_fallback = cand
+                break
     q_path = home_dir / ".config" / "containers" / "systemd" / f"{spec['unit_name']}.container"
     org = _clean_org(None, home_dir)
     env_path = _enterprise_root(home_dir) / org / f"{app_id}.env"
@@ -686,7 +742,7 @@ def get_suite_status(home: Optional[Any] = None, org: Optional[str] = None) -> D
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         app_futs = {aid: pool.submit(_probe_single_app, aid, home_dir) for aid in OCCUPYSAAS_APP_ORDER}
-        comet_fut = pool.submit(_probe_comet_urls)
+        comet_fut = pool.submit(_probe_comet_urls, home_dir)
         awrun_fut = pool.submit(_probe_awrun_queue)
         strata_fut = pool.submit(_tcp_open, "127.0.0.1", 8119, 0.35)
         smtp_fut = pool.submit(_tcp_open, "127.0.0.1", 1025, 0.35)
@@ -1804,7 +1860,7 @@ def deploy_suite(
     az_script, _az_pb = _find_aitherzero_script(home_dir)
     pwsh_bin = _find_pwsh_bin()
     awrun_bin = _find_awrun_bin()
-    comet_probe = _probe_comet_urls()
+    comet_probe = _probe_comet_urls(home_dir)
     eff_comet = _clean_url(comet_url) or (comet_probe["url"] if comet_probe["reachable"] else "")
 
     engine_used = eng
