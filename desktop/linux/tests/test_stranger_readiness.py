@@ -138,6 +138,9 @@ def test_oobe_stranger_ready_hardware_agnostic_and_byok(tmp_path: Path):
     assert st["brand"]["tenant"] == ""
     assert st["sso"]["signed_in"] is False
     assert "hearth" in st.get("starting_modes", [])
+    assert "aitheros" in st.get("starting_modes", [])
+    assert "uprizeos" in st.get("starting_modes", [])
+    assert "fairies" in st.get("starting_modes", [])
     assert "desktop" in st.get("boot_profiles", [])
 
     r_self = subprocess.run([sys.executable, str(OOBE_BIN), "--self-test"], env=env, capture_output=True, text=True, check=False)
@@ -248,7 +251,13 @@ def test_bootc_containerfile_bakes_webkit_and_oomd_hardening_and_public_hygiene(
         "rtx5070-awnix0",
         "Aitherium/AitherOS.git",
     )
-    for p in (AITHER_DESKTOP, SHELL_MODE, CONTROL_CENTER, OOBE_BIN, TELEMETRY_PY, FLEET_CHECKIN, RECORD_BIN, HEARTH_JS):
+    oobe_web_files = (
+        LINUX_DIR / "oobe-web" / "index.html",
+        LINUX_DIR / "oobe-web" / "oobe.css",
+        LINUX_DIR / "oobe-web" / "oobe.js",
+        LINUX_DIR / "awnix-oobe.desktop",
+    )
+    for p in (AITHER_DESKTOP, SHELL_MODE, CONTROL_CENTER, OOBE_BIN, TELEMETRY_PY, FLEET_CHECKIN, RECORD_BIN, HEARTH_JS, *oobe_web_files):
         raw = p.read_bytes()
         assert b"\r\n" not in raw, f"CRLF in {p}"
         txt = raw.decode("utf-8")
