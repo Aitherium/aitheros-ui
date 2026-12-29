@@ -200,12 +200,72 @@ fn parse_obscura_tabs(text: &str) -> Vec<Value> {
     tabs
 }
 
+pub fn resolve_obscura_bin() -> Option<PathBuf> {
+    let home = user_home();
+    find_executable(
+        &["obscura"],
+        &[
+            std::env::var("OBSCURA_BIN").map(PathBuf::from).unwrap_or_default(),
+            PathBuf::from(r"C:\AitherOS-Data\obscura\obscura.exe"),
+            home.join(".local").join("bin").join("obscura"),
+        ],
+    )
+}
+
+pub fn obscura_start() -> Value {
+    let base = obscura_base_url();
+    if obscura_init(&base, 1200).is_ok() {
+        return json!({ "ok": true, "alreadyRunning": true, "url": base });
+    }
+    let Some(bin) = resolve_obscura_bin() else {
+        return json!({
+            "ok": false,
+            "error": "obscura binary not found (install C:\\AitherOS-Data\\obscura\\obscura.exe or ~/.local/bin/obscura)"
+        });
+    };
+    let mut cmd = Command::new(&bin);
+    cmd.args([
+        "mcp",
+        "--http",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "3000",
+        "--stealth",
+        "--platform",
+        if cfg!(windows) { "windows" } else { "linux" },
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    match cmd.spawn() {
+        Ok(child) => json!({
+            "ok": true,
+            "started": true,
+            "binary": bin.to_string_lossy(),
+            "pid": child.id(),
+            "url": base
+        }),
+        Err(e) => json!({ "ok": false, "error": format!("obscura launch failed: {e}") }),
+    }
+}
+
 pub fn obscura_status() -> Value {
     let base = obscura_base_url();
+    let bin_str = resolve_obscura_bin()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
     if let Err(err) = obscura_init(&base, 2000) {
         return json!({
             "ok": true,
             "reachable": false,
+            "installed": !bin_str.is_empty(),
+            "binary": bin_str,
             "url": base,
             "toolsCount": 0,
             "tabs": [],
@@ -231,6 +291,8 @@ pub fn obscura_status() -> Value {
     json!({
         "ok": true,
         "reachable": true,
+        "installed": !bin_str.is_empty(),
+        "binary": bin_str,
         "url": base,
         "toolsCount": tools_count,
         "tabs": tabs,
@@ -247,6 +309,10 @@ pub fn obscura_call(tool: &str, args: Value) -> Value {
         });
     }
     let base = obscura_base_url();
+    if obscura_init(&base, 1200).is_err() && resolve_obscura_bin().is_some() {
+        let _ = obscura_start();
+        std::thread::sleep(Duration::from_millis(1200));
+    }
     match obscura_call_raw(&base, name, args, 25_000) {
         Ok(v) => v,
         Err(e) => json!({ "ok": false, "error": e, "engine": "obscura" }),
@@ -727,6 +793,15 @@ async function load() {{
         await fetch(API + "/api/browser/engine", {{ method: "POST", headers: {{"Content-Type":"application/json"}}, body: JSON.stringify({{ engine: id }}) }});
         load();
       }};
+      if (id === "obscura" && !obs.reachable && obs.installed) {{
+        const startBtn = document.createElement("button");
+        startBtn.textContent = "Start Stealth MCP";
+        startBtn.onclick = async () => {{
+          await fetch(API + "/obscura/start", {{ method: "POST" }});
+          setTimeout(load, 1500);
+        }};
+        right.append(startBtn);
+      }}
       right.append(b, btn);
       c.append(right);
       root.append(c);

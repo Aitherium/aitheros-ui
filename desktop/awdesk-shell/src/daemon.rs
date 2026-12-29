@@ -2010,6 +2010,7 @@ pub fn start_awdesk_daemon(
                     json_resp(200, &json!({ "ok": true }))
                 }
                 (Method::Get, "/obscura/status") => json_resp(200, &browser_engines::obscura_status()),
+                (Method::Post, "/obscura/start") => json_resp(200, &browser_engines::obscura_start()),
                 (Method::Post, "/obscura/call") => {
                     let body = read_body_json(&mut req);
                     let tool = body.get("tool").and_then(|x| x.as_str()).unwrap_or("");
