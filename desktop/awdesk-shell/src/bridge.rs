@@ -270,8 +270,8 @@ pub fn build_awdesk_init_script(window_role: &str, port: u16) -> String {
       startWindowDrag: () => postNative("avatar:drag-start", {{}}),
       moveWindowDrag: () => {{}},
       endWindowDrag: () => {{}},
-      zoomAvatarWindow: () => {{}},
-      reportAvatarBoxes: () => {{}},
+      zoomAvatarWindow: (opts) => postNative("avatar:zoom", opts && typeof opts === "object" ? opts : {{}}),
+      reportAvatarBoxes: (boxes) => postNative("avatar:boxes", {{ boxes: Array.isArray(boxes) ? boxes : [] }}),
       drawerAttach: async () => {{ postNative("avatar:dock", {{ docked: true }}); return {{ ok: true }}; }},
       drawerDetach: async () => {{ postNative("avatar:dock", {{ docked: false }}); return {{ ok: true }}; }},
       drawerToggle: async () => {{ postNative("shell:toggle-left-overlay", {{}}); return {{ ok: true }}; }},
@@ -279,7 +279,9 @@ pub fn build_awdesk_init_script(window_role: &str, port: u16) -> String {
       bodyBroken: () => {{}},
       stageSync: () => {{}},
       reportPick: () => {{}},
-      setInteractive: (interactive) => postNative("avatar:interactive", {{ interactive: interactive === true }}),
+      // Dynamic Win32 cursor hit-test in ui_gui.rs owns click-through so the window
+      // never locks itself permanently WS_EX_TRANSPARENT without mouse forwarding.
+      setInteractive: () => {{}},
       reportFrame: () => {{}},
       reportWebglLost: () => {{}},
       subscribe: (cb) => {{

@@ -2463,6 +2463,195 @@ pub const AITHER_CAPTURE_STUDIO_HTML: &str = r##"<!doctype html>
 </body>
 </html>"##;
 
+pub const AITHER_FAIRY_ORB_HTML: &str = r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Aither Fairy</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: transparent !important;
+    user-select: none;
+    font-family: Inter, "Segoe UI", system-ui, sans-serif;
+  }
+  #orb {
+    position: absolute; left: 50%; top: 52%; width: 58px; height: 58px;
+    margin: -29px 0 0 -29px; border-radius: 50%; cursor: grab; background: transparent;
+    will-change: transform; animation: bob 3.2s ease-in-out infinite;
+  }
+  #orb:active { cursor: grabbing; }
+  #orb .halo {
+    position: absolute; inset: -6px; border-radius: 50%; pointer-events: none;
+    background: radial-gradient(circle,
+      rgba(255,255,255,0.78) 0%,
+      rgba(255,224,150,0.44) 20%,
+      rgba(255,200,87,0.22) 38%,
+      rgba(56,189,248,0.08) 54%,
+      rgba(255,255,255,0) 68%);
+    animation: pulse 2.6s ease-in-out infinite;
+  }
+  #orb .core {
+    position: absolute; left: 50%; top: 50%; width: 16px; height: 16px; margin: -8px 0 0 -8px;
+    border-radius: 50%; pointer-events: none;
+    background: radial-gradient(circle at 45% 40%, #fff 0%, #fff6dc 46%, rgba(255,236,186,0.92) 72%, rgba(255,255,255,0) 100%);
+    box-shadow: 0 0 6px 2px rgba(255,255,255,0.96), 0 0 11px 4px rgba(255,200,87,0.65);
+    filter: drop-shadow(0 0 1px rgba(8,12,20,0.55));
+    transition: transform 140ms ease;
+  }
+  #orb:hover .core { transform: scale(1.18); }
+  #orb .wing {
+    position: absolute; left: 50%; top: 50%; border-radius: 82% 18% 82% 18%; pointer-events: none;
+    background: radial-gradient(ellipse at 25% 50%, rgba(255,255,255,0.9), rgba(186,232,255,0.42) 68%, rgba(255,255,255,0.08));
+    border: 1px solid rgba(255,255,255,0.82); transform-origin: 0 50%;
+    animation: flap 0.42s ease-in-out infinite alternate;
+  }
+  #orb .wing.up { width: 18px; height: 9.5px; margin-top: -10.5px; }
+  #orb .wing.lo { width: 13px; height: 6.5px; margin-top: 1px; animation-delay: 0.05s; }
+  #orb .wing.r.up { transform: rotate(-26deg); }
+  #orb .wing.r.lo { transform: rotate(24deg); }
+  #orb .wing.l { transform-origin: 100% 50%; border-radius: 18% 82% 18% 82%; }
+  #orb .wing.l.up { margin-left: -18px; transform: rotate(26deg); }
+  #orb .wing.l.lo { margin-left: -13px; transform: rotate(-24deg); }
+  #orb .spark {
+    position: absolute; width: 3px; height: 3px; border-radius: 50%; background: #fff; pointer-events: none;
+    box-shadow: 0 0 4px 1px rgba(255,255,255,0.9); opacity: 0; animation: twinkle 2.8s ease-in-out infinite;
+  }
+  #orb .spark.a { left: 8px; top: 12px; }
+  #orb .spark.b { right: 6px; top: 30px; animation-delay: 1.1s; }
+  #orb .spark.c { left: 22px; bottom: 4px; animation-delay: 1.9s; }
+  #orb.busy .halo { animation-duration: 0.9s; }
+  #orb.busy .wing { animation-duration: 0.22s; }
+  @keyframes bob { 0%, 100% { transform: translateY(-2px); } 50% { transform: translateY(3px); } }
+  @keyframes pulse { 0%, 100% { opacity: 0.84; transform: scale(0.96); } 50% { opacity: 1; transform: scale(1.06); } }
+  @keyframes flap { from { scale: 1 1; } to { scale: 0.9 0.34; } }
+  @keyframes twinkle { 0%, 70%, 100% { opacity: 0; transform: scale(0.4); } 80% { opacity: 1; transform: scale(1); } }
+
+  #badge {
+    position: absolute; top: 4px; right: 4px; min-width: 34px; height: 19px; padding: 0 6px;
+    border-radius: 999px; border: none; cursor: pointer; display: none;
+    background: #8fb8ff; color: #06101f;
+    font: 700 11px/19px Inter, system-ui, sans-serif; text-align: center;
+    box-shadow: 0 0 0 1px rgba(255,255,255,0.65), 0 2px 8px rgba(0,0,0,0.55);
+    transition: transform 120ms ease, filter 120ms ease;
+  }
+  #badge.on { display: block; }
+  #badge.on::after { content: " >"; font-weight: 800; opacity: 0.88; }
+  #badge.on::before {
+    content: "WAITING"; position: absolute; left: 0; right: 0; top: 100%; margin-top: 2px;
+    font: 700 7px/1 Inter, system-ui, sans-serif; letter-spacing: 0.04em;
+    color: #fff; text-align: center; text-shadow: 0 1px 2px rgba(0,0,0,0.9);
+  }
+  #badge:hover { filter: brightness(1.14); transform: translateY(-1px) scale(1.05); }
+</style>
+</head>
+<body>
+<div id="orb" title="Aither Fairy - click: ask | drag: move | right-click: radial">
+  <i class="halo"></i>
+  <i class="wing l up"></i><i class="wing r up"></i>
+  <i class="wing l lo"></i><i class="wing r lo"></i>
+  <i class="core"></i>
+  <i class="spark a"></i><i class="spark b"></i><i class="spark c"></i>
+</div>
+<button id="badge" type="button" title="Decisions waiting - click to open Inbox">0</button>
+<script>
+(() => {
+  const BASE = window.location.origin;
+  const orb = document.getElementById("orb");
+  const badge = document.getElementById("badge");
+  let downPos = null;
+  let dragged = false;
+
+  function post(type, payload) {
+    try {
+      if (window.ipc && typeof window.ipc.postMessage === "function") {
+        window.ipc.postMessage(JSON.stringify({ type, role: "fairy", ...(payload || {}) }));
+      }
+    } catch (_) {}
+  }
+
+  function setWaiting(n) {
+    const count = Number(n) || 0;
+    badge.textContent = String(count);
+    badge.classList.toggle("on", count > 0);
+  }
+
+  async function refresh() {
+    try {
+      const r = await fetch(BASE + "/api/inbox", { cache: "no-store" });
+      if (r.ok) {
+        const arr = await r.json();
+        if (Array.isArray(arr)) setWaiting(arr.length);
+      }
+    } catch (_) {}
+  }
+
+  orb.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    downPos = { x: e.screenX, y: e.screenY };
+    dragged = false;
+  });
+
+  orb.addEventListener("pointermove", (e) => {
+    if (!downPos || dragged) return;
+    const dx = Math.abs(e.screenX - downPos.x);
+    const dy = Math.abs(e.screenY - downPos.y);
+    if (dx > 4 || dy > 4) {
+      dragged = true;
+      downPos = null;
+      post("fairy:drag-start", {});
+    }
+  });
+
+  orb.addEventListener("pointerup", (e) => {
+    if (e.button !== 0) return;
+    const wasDrag = dragged;
+    downPos = null;
+    dragged = false;
+    if (!wasDrag) {
+      post("shell:run", { cmd: "chat.open" });
+    }
+  });
+
+  badge.addEventListener("click", (e) => {
+    e.stopPropagation();
+    post("shell:run", { cmd: "inbox.open" });
+  });
+
+  window.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    post("radial:open", { page: 1 });
+  });
+
+  try {
+    const es = new EventSource(BASE + "/events");
+    es.addEventListener("decision", () => refresh());
+    es.addEventListener("voice", (ev) => {
+      try {
+        const d = JSON.parse(ev.data || "{}");
+        if (d.speaking) {
+          orb.classList.add("busy");
+          setTimeout(() => orb.classList.remove("busy"), 2600);
+        }
+      } catch (_) {}
+    });
+  } catch (_) {}
+
+  window.__aitherDispatch = (ch, payload) => {
+    if (ch === "avatar:badge" && payload && typeof payload.waiting === "number") {
+      setWaiting(payload.waiting);
+    }
+  };
+
+  refresh();
+  setInterval(refresh, 5000);
+})();
+</script>
+</body>
+</html>"##;
+
 // ---------------------------------------------------------------------------
 // 6. Comprehensive Unit Tests
 // ---------------------------------------------------------------------------

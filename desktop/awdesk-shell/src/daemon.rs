@@ -1774,7 +1774,26 @@ pub fn start_awdesk_daemon(
                     let ok = win32_ops::control_window(hwnd, action);
                     json_resp(200, &json!({ "ok": ok }))
                 }
-                (Method::Get, "/api/mc/snapshot") => json_resp(200, &fetch_mc_snapshot()),
+                (Method::Get, "/api/mc/snapshot") => {
+                    let mut snap = fetch_mc_snapshot();
+                    let tel = fetch_host_telemetry_cached(&cache_clone, false);
+                    let waiting = fetch_waiting_inbox(owns_47931, &dec_clone).len();
+                    if let Some(obj) = snap.as_object_mut() {
+                        let existing_vram = obj
+                            .pointer("/gpu/vram_used_gb")
+                            .and_then(|x| x.as_f64())
+                            .unwrap_or(0.0);
+                        if existing_vram <= 0.01 {
+                            if let Some(gpu) = tel.get("gpu") {
+                                obj.insert("gpu".to_string(), gpu.clone());
+                            }
+                        }
+                        if obj.get("waiting_decisions").and_then(|x| x.as_u64()).unwrap_or(0) == 0 && waiting > 0 {
+                            obj.insert("waiting_decisions".to_string(), json!(waiting));
+                        }
+                    }
+                    json_resp(200, &snap)
+                }
                 (Method::Post, "/api/mc/exec") => {
                     let body = read_body_json(&mut req);
                     let v = http_post_json("http://127.0.0.1:9446/api/exec", "", &body, 4000)
@@ -2553,6 +2572,7 @@ pub fn start_awdesk_daemon(
                 }
                 (Method::Get, "/browser-chrome") => html_resp(browser_parity::AITHER_BROWSER_CHROME_V2_HTML),
                 (Method::Get, "/quick-radial") => html_resp(AITHER_QUICK_RADIAL_HTML),
+                (Method::Get, "/fairy") => html_resp(avatar_stage::AITHER_FAIRY_ORB_HTML),
                 (Method::Get, "/avatar") => html_resp(avatar_stage::AITHER_AVATAR_STAGE_V2_HTML),
                 (Method::Get, p) if p == "/desk-vrm" || p.starts_with("/desk-vrm/") => {
                     if let Some(dist_root) = resolve_desk_dist_dir() {

@@ -1093,6 +1093,33 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
         win32_ops::appbar::set_exact_bounds(h, av_x_phys, av_y_phys, av_w_phys, av_h_phys);
     }
 
+    // 4c. Floating White-Gold Winged Fairy Orb (beside Aither, always interactive, draggable, right-click -> Alt+Space Radial)
+    let fairy_size_phys = dip(92.0);
+    let fairy_x_phys = (av_x_phys - dip(74.0)).max(mon_x_phys + dip(16.0));
+    let fairy_y_phys = (av_y_phys + dip(36.0)).max(mon_y_phys + top_h_phys + dip(12.0));
+    let fairy_orb = spawn_surface(
+        &event_loop,
+        proxy.clone(),
+        handle.port,
+        "fairy",
+        "Aither Fairy",
+        "/fairy",
+        fairy_x_phys,
+        fairy_y_phys,
+        fairy_size_phys,
+        fairy_size_phys,
+        true,
+        true,
+        true,
+        false,
+    )?;
+    #[cfg(windows)]
+    {
+        let h = fairy_orb.window.hwnd();
+        win32_ops::appbar::make_dock_toolwindow(h, false);
+        win32_ops::appbar::set_exact_bounds(h, fairy_x_phys, fairy_y_phys, fairy_size_phys, fairy_size_phys);
+    }
+
     // 5. Workspace Switcher Popover (under `✦ Zen ▾`)
     let wm_x_phys = mon_x_phys + dip(6.0);
     let wm_y_phys = mon_y_phys + top_h_phys + dip(4.0);
@@ -1294,6 +1321,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
         ("radial", radial),
         ("command-center", command_center),
         ("avatar", avatar_host),
+        ("fairy", fairy_orb),
         ("workspace-menu", workspace_menu),
         ("calendar", calendar),
         ("bubble", bubble),
@@ -1453,10 +1481,10 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
         }
     });
 
-    // Background 140ms lightweight edge-hover + OSD auto-hide ticker
+    // Background 60ms lightweight edge-hover, avatar hit-test & OSD auto-hide ticker
     let proxy_edge = proxy.clone();
     std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_millis(140));
+        std::thread::sleep(Duration::from_millis(60));
         if proxy_edge.send_event(UserEvent::EdgeHoverTick).is_err() {
             break;
         }
@@ -1475,6 +1503,10 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
     let mut radial_open = false;
     let mut command_center_open = false;
     let mut avatar_visible = true;
+    let mut fairy_visible = true;
+    #[cfg(windows)]
+    let mut avatar_click_through = false;
+    let mut avatar_boxes: Vec<(f64, f64, f64, f64)> = Vec::new();
     let mut workspace_menu_open = false;
     let mut calendar_open = false;
     let mut left_visible = show_left_initial;
@@ -1531,10 +1563,12 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                 existing.window.set_focus();
                 return;
             }
-            let pw = (w_dip * scale).round() as i32;
-            let ph = (h_dip * scale).round() as i32;
-            let x = mon_x_phys + ((mon_w_phys - pw) / 2).max(20);
-            let y = mon_y_phys + ((mon_h_phys - ph) / 2).max(top_h_phys + 20);
+            let max_w = ((mon_w_phys as f64) * 0.92).round() as i32;
+            let max_h = (((mon_h_phys - top_h_phys - taskbar_pad_phys) as f64) * 0.92).round() as i32;
+            let pw = ((w_dip * scale).round() as i32).min(max_w).max(480);
+            let ph = ((h_dip * scale).round() as i32).min(max_h).max(360);
+            let x = mon_x_phys + ((mon_w_phys - pw) / 2).max(16);
+            let y = mon_y_phys + top_h_phys + (((mon_h_phys - top_h_phys - taskbar_pad_phys) - ph) / 2).max(12);
             if let Ok(surf) = spawn_surface(
                 elwt,
                 proxy.clone(),
@@ -1858,23 +1892,33 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                             let v = st.to_electron_json();
                             broadcast_state(&surfaces, &v);
                         }
-                        avatar_visible = true;
+                        avatar_visible = mode == "avatar" || mode == "both" || mode == "swarm";
+                        fairy_visible = mode == "fairy" || mode == "both" || mode == "swarm";
                         if let Some(av) = surfaces.get("avatar") {
-                            av.window.set_visible(true);
+                            av.window.set_visible(avatar_visible);
                             av.dispatch_js("avatar:badge", &json!({ "waiting": last_badge_count, "mode": mode }));
                         }
-                        if mode == "avatar" || mode == "both" || mode == "swarm" {
-                            let _ = win32_ops::toggle_fairies_companion();
+                        if let Some(fy) = surfaces.get("fairy") {
+                            fy.window.set_visible(fairy_visible);
+                            fy.dispatch_js("avatar:badge", &json!({ "waiting": last_badge_count, "mode": mode }));
                         }
                         show_osd(&surfaces, &mut osd_hide_at, &format!("Companion Mode: {}", mode.to_uppercase()), "Zero-Electron Stage");
                     }
                     "fairy.toggle" | "avatar.toggle" => {
-                        let on = win32_ops::toggle_fairies_companion();
+                        let next = !(avatar_visible || fairy_visible);
+                        avatar_visible = next;
+                        fairy_visible = next;
+                        if let Some(av) = surfaces.get("avatar") {
+                            av.window.set_visible(avatar_visible);
+                        }
+                        if let Some(fy) = surfaces.get("fairy") {
+                            fy.window.set_visible(fairy_visible);
+                        }
                         show_osd(
                             &surfaces,
                             &mut osd_hide_at,
-                            if on { "3D Fairy Stage: ON" } else { "3D Fairy Stage: OFF" },
-                            "Zero-Electron WebView2 Stage",
+                            if next { "Aither & Fairy: ON" } else { "Aither & Fairy: Hidden" },
+                            "Right-click for Alt+Space Radial",
                         );
                     }
                     "files.open" => win32_ops::open_files(),
@@ -2090,8 +2134,8 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                             "mission-control",
                             "AitherOS Mission Control",
                             "/mission-control",
-                            1160.0,
-                            780.0,
+                            1540.0,
+                            960.0,
                         );
                     }
                     "launcher.open" | "rolodex.open" | "app.rolodex" => {
@@ -2298,6 +2342,41 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                 }
                 #[cfg(windows)]
                 if let Some((cx, cy)) = win32_ops::appbar::get_cursor_pos() {
+                    // Dynamic Win32 { forward: true } hit-test for the 3D VRM avatar window:
+                    // interactive whenever cursor is over the 3D body silhouette, click-through on empty alpha.
+                    if avatar_visible {
+                        if let Some(av) = surfaces.get("avatar") {
+                            if let Ok(pos) = av.window.outer_position() {
+                                let sz = av.window.outer_size();
+                                let sf = av.window.scale_factor().max(1.0);
+                                let lx = (cx - pos.x) as f64 / sf;
+                                let ly = (cy - pos.y) as f64 / sf;
+                                let lw = (sz.width as f64) / sf;
+                                let lh = (sz.height as f64) / sf;
+                                let in_win = lx >= 0.0 && ly >= 0.0 && lx <= lw && ly <= lh;
+                                let over_body = if !in_win {
+                                    false
+                                } else if !avatar_boxes.is_empty() {
+                                    avatar_boxes.iter().any(|(bx, by, bw, bh)| {
+                                        lx >= bx - 22.0
+                                            && lx <= bx + bw + 22.0
+                                            && ly >= by - 22.0
+                                            && ly <= by + bh + 22.0
+                                    })
+                                } else {
+                                    lx >= lw * 0.16
+                                        && lx <= lw * 0.84
+                                        && ly >= lh * 0.06
+                                        && ly <= lh * 0.96
+                                };
+                                let want_ct = !over_body;
+                                if want_ct != avatar_click_through {
+                                    avatar_click_through = want_ct;
+                                    win32_ops::appbar::set_click_through(av.window.hwnd(), want_ct);
+                                }
+                            }
+                        }
+                    }
                     let (auto_l, auto_r, is_std) = state_arc
                         .lock()
                         .map(|s| {
@@ -2569,14 +2648,19 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                 } else if id == id_browser {
                     open_browser(&mut native_browser, "https://app.aitherium.com/one", "human");
                 } else if id == id_fairy {
-                    avatar_visible = !avatar_visible;
+                    let next = !(avatar_visible || fairy_visible);
+                    avatar_visible = next;
+                    fairy_visible = next;
                     if let Some(av) = surfaces.get("avatar") {
                         av.window.set_visible(avatar_visible);
+                    }
+                    if let Some(fy) = surfaces.get("fairy") {
+                        fy.window.set_visible(fairy_visible);
                     }
                     show_osd(
                         &surfaces,
                         &mut osd_hide_at,
-                        if avatar_visible { "Aither Companion: ON" } else { "Aither Companion: Hidden" },
+                        if next { "Aither & Fairy: ON" } else { "Aither & Fairy: Hidden" },
                         "Right-click for Alt+Space Radial",
                     );
                 } else if id == id_stay_awake {
@@ -2616,8 +2700,8 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                         "mission-control",
                         "AitherOS Mission Control",
                         "/mission-control",
-                        1160.0,
-                        780.0,
+                        1540.0,
+                        960.0,
                     );
                 }
             }
@@ -2700,15 +2784,45 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                                 let _ = av.window.drag_window();
                             }
                         }
-                        "avatar:interactive" => {
-                            let interactive = v.get("interactive").and_then(|x| x.as_bool()).unwrap_or(true);
-                            #[cfg(windows)]
-                            if let Some(av) = surfaces.get("avatar") {
-                                win32_ops::appbar::set_click_through(av.window.hwnd(), !interactive);
+                        "fairy:drag-start" => {
+                            if let Some(fy) = surfaces.get("fairy") {
+                                let _ = fy.window.drag_window();
                             }
-                            #[cfg(not(windows))]
-                            let _ = interactive;
                         }
+                        "avatar:boxes" => {
+                            if let Some(arr) = v.get("boxes").and_then(|x| x.as_array()) {
+                                avatar_boxes = arr
+                                    .iter()
+                                    .filter_map(|b| {
+                                        let x = b.get("x")?.as_f64()?;
+                                        let y = b.get("y")?.as_f64()?;
+                                        let w = b.get("w")?.as_f64()?;
+                                        let h = b.get("h")?.as_f64()?;
+                                        if w > 2.0 && h > 2.0 {
+                                            Some((x, y, w, h))
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .collect();
+                            }
+                        }
+                        "avatar:zoom" => {
+                            if let Some(av) = surfaces.get("avatar") {
+                                let delta = v.get("delta").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                                let step = if delta > 0.0 { 1.08 } else if delta < 0.0 { 0.92 } else { 1.0 };
+                                let cur = av.window.outer_size();
+                                let sf = av.window.scale_factor().max(1.0);
+                                let cur_w_dip = (cur.width as f64) / sf;
+                                let next_w_dip = (cur_w_dip * step).clamp(220.0, 560.0);
+                                let next_h_dip = next_w_dip * (540.0 / 340.0);
+                                av.window.set_inner_size(PhysicalSize::new(
+                                    (next_w_dip * sf).round() as u32,
+                                    (next_h_dip * sf).round() as u32,
+                                ));
+                            }
+                        }
+                        "avatar:interactive" => {}
                         "radial:open" => {
                             let page = v.get("page").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
                             set_command_center_open(&surfaces, false, &mut command_center_open);
