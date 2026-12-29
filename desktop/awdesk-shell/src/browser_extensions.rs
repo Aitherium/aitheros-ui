@@ -465,9 +465,57 @@ fn extensions_state_path() -> PathBuf {
 fn discover_awconnect_dirs() -> Vec<PathBuf> {
     let home = user_home();
     vec![
+        aither_home().join("awconnect").join("current"),
         home.join(".local").join("share").join("awconnect-awnix"),
         PathBuf::from(r"C:\AitherOS-Data\awconnect"),
+        PathBuf::from(r"C:\AitherOS-Fresh\AitherOS\apps\awconnect-next\dist"),
     ]
+}
+
+/// Reports live `awconnect` / `awcopilot` extension discovery and pairing status
+/// without ever reading or returning secret token contents.
+pub fn awconnect_status() -> Value {
+    let paired = aither_home().join("awconnect").join("paired_tokens.json").is_file();
+    if let Some(dir) = find_unpacked_awconnect() {
+        let manifest = fs::read_to_string(dir.join("manifest.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+        let name = manifest
+            .as_ref()
+            .and_then(|m| m.get("name").and_then(|v| v.as_str()))
+            .unwrap_or("awconnect")
+            .to_string();
+        let version = manifest
+            .as_ref()
+            .and_then(|m| m.get("version").and_then(|v| v.as_str()))
+            .unwrap_or("0.0.0")
+            .to_string();
+        let has_sidepanel = dir.join("sidepanel.html").is_file();
+        let has_living_os = dir.join("content").join("living-os-bridge.js").is_file();
+        json!({
+            "ok": true,
+            "installed": true,
+            "name": name,
+            "version": version,
+            "path": dir.to_string_lossy().to_string(),
+            "paired": paired,
+            "hasSidepanel": has_sidepanel,
+            "hasLivingOsBridge": has_living_os,
+            "relayEndpoints": ["/chrome/status", "/chrome/next", "/chrome/result", "/terminal/open"],
+        })
+    } else {
+        json!({
+            "ok": true,
+            "installed": false,
+            "name": "awconnect",
+            "version": "",
+            "path": "",
+            "paired": paired,
+            "hasSidepanel": false,
+            "hasLivingOsBridge": false,
+            "relayEndpoints": ["/chrome/status", "/chrome/next", "/chrome/result", "/terminal/open"],
+        })
+    }
 }
 
 fn load_extensions_state_at(path: &Path) -> BTreeMap<String, bool> {

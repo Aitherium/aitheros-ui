@@ -22,7 +22,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
-fn log_startup(msg: &str) {
+pub(crate) fn log_startup(msg: &str) {
     eprintln!("[awdesk-shell] {msg}");
     let log_path = daemon::aither_home().join("awdesk-shell-startup.log");
     if let Some(parent) = log_path.parent() {

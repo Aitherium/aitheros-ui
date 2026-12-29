@@ -47,14 +47,14 @@ use tray_icon::{Icon, TrayIconBuilder};
 use wry::{Rect, WebContext, WebView, WebViewBuilder};
 
 #[cfg(windows)]
-use tao::platform::windows::WindowExtWindows;
+use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
 
 const TOPBAR_HEIGHT_DIP: f64 = 30.0;
 const WINSTRIP_HEIGHT_DIP: f64 = 30.0;
 const LEFT_WIDTH_DIP: f64 = 236.0;
 const RIGHT_WIDTH_DIP: f64 = 416.0;
 const HOTBAR_HEIGHT_DIP: f64 = 60.0;
-const BROWSER_CHROME_DIP: f64 = 76.0;
+const BROWSER_CHROME_DIP: f64 = 84.0;
 const BROWSER_SIDECAR_DIP: f64 = 360.0;
 
 #[derive(Debug, Clone)]
@@ -259,12 +259,13 @@ impl NativeBrowserWindow {
     }
 
     fn layout(&self, w_in: u32, h_in: u32) {
-        let ch = (BROWSER_CHROME_DIP * self.scale).round().max(64.0) as u32;
+        let live_scale = self.window.scale_factor().max(self.scale).max(1.0);
+        let ch = (BROWSER_CHROME_DIP * live_scale).round().max(80.0) as u32;
         let w = w_in.max(480);
         let h = h_in.max(ch + 160);
         let content_h = h.saturating_sub(ch);
         let sw = if self.sidecar_open {
-            ((BROWSER_SIDECAR_DIP * self.scale).round() as u32).min(w / 2)
+            ((BROWSER_SIDECAR_DIP * live_scale).round() as u32).min(w / 2)
         } else {
             0
         };
@@ -698,7 +699,7 @@ fn spawn_surface(
     visible: bool,
     resizable: bool,
 ) -> Result<ManagedSurface, String> {
-    let window = WindowBuilder::new()
+    let mut wb = WindowBuilder::new()
         .with_title(title)
         .with_decorations(false)
         .with_transparent(transparent)
@@ -706,7 +707,14 @@ fn spawn_surface(
         .with_resizable(resizable)
         .with_visible(visible)
         .with_inner_size(PhysicalSize::new(w_phys.max(1) as u32, h_phys.max(1) as u32))
-        .with_position(PhysicalPosition::new(x_phys, y_phys))
+        .with_position(PhysicalPosition::new(x_phys, y_phys));
+    #[cfg(windows)]
+    {
+        wb = wb
+            .with_skip_taskbar(true)
+            .with_undecorated_shadow(false);
+    }
+    let window = wb
         .build(event_loop)
         .map_err(|e| format!("Failed to build window {role}: {e}"))?;
 
@@ -748,7 +756,6 @@ fn spawn_native_browser(
     let h = ((mon_h_phys as f64) * 0.82).round() as i32;
     let x = mon_x_phys + (mon_w_phys - w) / 2;
     let y = mon_y_phys + (mon_h_phys - h) / 2;
-    let chrome_h = (BROWSER_CHROME_DIP * scale).round().max(64.0) as i32;
 
     let window = WindowBuilder::new()
         .with_title("AitherBrowser")
@@ -758,6 +765,12 @@ fn spawn_native_browser(
         .with_position(PhysicalPosition::new(x, y))
         .build(event_loop)
         .map_err(|e| format!("Failed to build AitherBrowser window: {e}"))?;
+
+    let live_scale = window.scale_factor().max(scale).max(1.0);
+    let inner = window.inner_size();
+    let w = (inner.width as i32).max(640);
+    let h = (inner.height as i32).max(480);
+    let chrome_h = (BROWSER_CHROME_DIP * live_scale).round().max(80.0) as i32;
 
     let profiles_root = aither_home().join("browser-profiles");
     let human_dir = profiles_root.join("human");
@@ -875,10 +888,11 @@ fn spawn_native_browser(
         active_tab_id: 1,
         next_tab_id: 2,
         zoom_pct: 100,
-        scale,
+        scale: live_scale,
         port,
         proxy,
     };
+    nb.layout(w as u32, h as u32);
     nb.sync_state(api);
     Ok(nb)
 }
@@ -895,6 +909,9 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
             (p.x, p.y, s.width as i32, s.height as i32, m.scale_factor().max(1.0))
         })
         .unwrap_or((0, 0, 1920, 1080, 1.0));
+    crate::log_startup(&format!(
+        "Monitor geometry: origin=({mon_x_phys},{mon_y_phys}) size={mon_w_phys}x{mon_h_phys} scale={scale:.2}"
+    ));
 
     let dip = move |v: f64| -> i32 { (v * scale).round() as i32 };
     let top_h_phys = dip(TOPBAR_HEIGHT_DIP);
@@ -1037,21 +1054,33 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
         win32_ops::appbar::set_click_through(h, true);
     }
 
-    // 4b. Native WebView2 Companion Fairy/Avatar Host (bottom-right, transparent, right-click -> Alt+Space Radial)
-    let av_size_phys = dip(124.0);
-    let av_x_phys = mon_x_phys + mon_w_phys - av_size_phys - dip(18.0);
-    let av_y_phys = mon_y_phys + mon_h_phys - taskbar_pad_phys - av_size_phys - dip(14.0);
+    // 4b. Native WebView2 Real 3D VRM Avatar Host (bottom-right, frameless transparent, right-click -> Alt+Space Radial)
+    let has_desk_vrm = crate::daemon::resolve_desk_dist_dir().is_some();
+    let (av_w_phys, av_h_phys, av_path) = if has_desk_vrm {
+        (
+            dip(340.0),
+            dip(540.0),
+            format!(
+                "/desk-vrm/index.html?model=http://127.0.0.1:{}/desk-vrm/assets/model-avreg-aither-v2.vrm",
+                handle.port
+            ),
+        )
+    } else {
+        (dip(110.0), dip(110.0), "/avatar".to_string())
+    };
+    let av_x_phys = mon_x_phys + mon_w_phys - av_w_phys - dip(18.0);
+    let av_y_phys = mon_y_phys + mon_h_phys - taskbar_pad_phys - av_h_phys - dip(10.0);
     let avatar_host = spawn_surface(
         &event_loop,
         proxy.clone(),
         handle.port,
         "avatar",
         "Aither Companion",
-        "/avatar",
+        &av_path,
         av_x_phys,
         av_y_phys,
-        av_size_phys,
-        av_size_phys,
+        av_w_phys,
+        av_h_phys,
         true,
         true,
         true,
@@ -1061,7 +1090,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
     {
         let h = avatar_host.window.hwnd();
         win32_ops::appbar::make_dock_toolwindow(h, false);
-        win32_ops::appbar::set_exact_bounds(h, av_x_phys, av_y_phys, av_size_phys, av_size_phys);
+        win32_ops::appbar::set_exact_bounds(h, av_x_phys, av_y_phys, av_w_phys, av_h_phys);
     }
 
     // 5. Workspace Switcher Popover (under `✦ Zen ▾`)
@@ -1276,31 +1305,30 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
         surfaces.insert(role.to_string(), surf);
     }
 
-    // Calm Zero-Clutter Doorbell Tray Menu (v0.7.0):
-    // 1-level submenus only for OS Shell Tier & Shell Layout, zero nested walls, zero stale awcopilot labels.
+    // Calm Zero-Clutter Doorbell Tray Menu (plain text only, zero emojis):
     let menu = Menu::new();
-    let m_command_center = MenuItem::new("✦ Command Center (Alt+Space)", true, None);
-    let m_radial = MenuItem::new("◎ Quick Radial (Ctrl+Alt+R)", true, None);
+    let m_command_center = MenuItem::new("Command Center (Alt+Space)", true, None);
+    let m_radial = MenuItem::new("Quick Radial (Ctrl+Alt+R)", true, None);
 
-    let sub_tier = Submenu::new("◈ OS Shell Tier", true);
-    let m_tier_hearth = MenuItem::new("✿ HomeOS (Hearth)", true, None);
-    let m_tier_aither = MenuItem::new("◈ AitherOS (Workstation)", true, None);
-    let m_tier_uprize = MenuItem::new("▲ UprizeOS (Enterprise)", true, None);
-    let m_tier_fairies = MenuItem::new("✦ FAIRIES (HPC)", true, None);
+    let sub_tier = Submenu::new("OS Shell Tier", true);
+    let m_tier_hearth = MenuItem::new("HomeOS (Hearth)", true, None);
+    let m_tier_aither = MenuItem::new("AitherOS (Workstation)", true, None);
+    let m_tier_uprize = MenuItem::new("UprizeOS (Enterprise)", true, None);
+    let m_tier_fairies = MenuItem::new("FAIRIES (HPC)", true, None);
     for it in [&m_tier_hearth, &m_tier_aither, &m_tier_uprize, &m_tier_fairies] {
         let _ = sub_tier.append(it);
     }
 
-    let sub_layout = Submenu::new("◫ Shell & Layout", true);
-    let m_zen_toggle = MenuItem::new("⇄ Toggle Zen / Command Cockpit (Ctrl+Alt+Shift+Z)", true, None);
-    let m_standard = MenuItem::new("◫ Switch to Standard Desktop (Ctrl+Alt+Shift+A)", true, None);
-    let m_sidecar = MenuItem::new("◧ Toggle awconnect Sidecar (Ctrl+Alt+Shift+C)", true, None);
-    let m_left_autohide = MenuItem::new("📌 Left Rail: Auto-Hide / Pin", true, None);
-    let m_right_autohide = MenuItem::new("📌 awconnect Sidecar: Auto-Hide / Pin", true, None);
-    let m_hotbar = MenuItem::new("▭ Toggle Bottom Hotbar", true, None);
-    let m_winstrip = MenuItem::new("▤ Toggle Window Strip", true, None);
-    let m_mouse = MenuItem::new("✋ Cycle Mouse Mode (M4+M5 cycles)", true, None);
-    let m_stay_awake = MenuItem::new("☕ Toggle Stay Awake", true, None);
+    let sub_layout = Submenu::new("Shell & Layout", true);
+    let m_zen_toggle = MenuItem::new("Toggle Zen / Command Cockpit (Ctrl+Alt+Shift+Z)", true, None);
+    let m_standard = MenuItem::new("Switch to Standard Desktop (Ctrl+Alt+Shift+A)", true, None);
+    let m_sidecar = MenuItem::new("Toggle awconnect Sidecar (Ctrl+Alt+Shift+C)", true, None);
+    let m_left_autohide = MenuItem::new("Left Rail: Auto-Hide / Pin", true, None);
+    let m_right_autohide = MenuItem::new("awconnect Sidecar: Auto-Hide / Pin", true, None);
+    let m_hotbar = MenuItem::new("Toggle Bottom Hotbar", true, None);
+    let m_winstrip = MenuItem::new("Toggle Window Strip", true, None);
+    let m_mouse = MenuItem::new("Cycle Mouse Mode (M4+M5)", true, None);
+    let m_stay_awake = MenuItem::new("Toggle Stay Awake", true, None);
     for it in [
         &m_zen_toggle,
         &m_standard,
@@ -1315,13 +1343,13 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
         let _ = sub_layout.append(it);
     }
 
-    let m_voice = MenuItem::new("◉ Talk to Aither", true, None);
-    let m_snip = MenuItem::new("✂ Freeze-Frame Snip", true, None);
-    let m_capture = MenuItem::new("✎ Capture Markup Studio", true, None);
-    let m_browser = MenuItem::new("◈ Open AitherBrowser", true, None);
-    let m_fairy = MenuItem::new("✨ Toggle Avatar / Fairy", true, None);
+    let m_voice = MenuItem::new("Talk to Aither", true, None);
+    let m_snip = MenuItem::new("Freeze-Frame Snip", true, None);
+    let m_capture = MenuItem::new("Capture Markup Studio", true, None);
+    let m_browser = MenuItem::new("Open AitherBrowser", true, None);
+    let m_fairy = MenuItem::new("Toggle Avatar / Fairy", true, None);
     let m_inbox = MenuItem::new("Inbox & Decisions", true, None);
-    let m_mission = MenuItem::new("⚙ Mission Control & Settings", true, None);
+    let m_mission = MenuItem::new("Mission Control & Settings", true, None);
     let m_quit = MenuItem::new("Quit AitherOS", true, None);
 
     let id_command_center = m_command_center.id().0.clone();
@@ -2666,6 +2694,20 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                                 };
                                 av.window.set_outer_position(PhysicalPosition::new(target_x, av_y_phys));
                             }
+                        }
+                        "avatar:drag-start" => {
+                            if let Some(av) = surfaces.get("avatar") {
+                                let _ = av.window.drag_window();
+                            }
+                        }
+                        "avatar:interactive" => {
+                            let interactive = v.get("interactive").and_then(|x| x.as_bool()).unwrap_or(true);
+                            #[cfg(windows)]
+                            if let Some(av) = surfaces.get("avatar") {
+                                win32_ops::appbar::set_click_through(av.window.hwnd(), !interactive);
+                            }
+                            #[cfg(not(windows))]
+                            let _ = interactive;
                         }
                         "radial:open" => {
                             let page = v.get("page").and_then(|x| x.as_u64()).unwrap_or(0) as usize;

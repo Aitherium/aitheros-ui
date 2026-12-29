@@ -1452,33 +1452,33 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r#"<!doctype html>
   <button class="tab-add private-btn" id="newPrivateTab" title="New InPrivate Ephemeral Tab (Ctrl+Shift+N)">+ Private</button>
 </div>
 <div class="bar">
-  <span class="brand">◈ AitherBrowser</span>
+  <span class="brand">AitherBrowser</span>
   <span class="profile-pill" id="profilePill">HUMAN</span>
-  <button id="backBtn" title="Back">←</button>
-  <button id="fwdBtn" title="Forward">→</button>
-  <button id="relBtn" title="Reload">↻</button>
+  <button id="backBtn" title="Back">&lt;</button>
+  <button id="fwdBtn" title="Forward">&gt;</button>
+  <button id="relBtn" title="Reload">Reload</button>
   <input id="urlIn" type="text" value="https://app.aitherium.com/one" spellcheck="false" />
-  <button id="starBtn" title="Bookmark Page">☆</button>
+  <button id="starBtn" title="Bookmark Page">Save</button>
   <button id="goBtn">Go</button>
   <div id="findWrap">
-    <input id="findIn" type="text" placeholder="Find in page…" spellcheck="false" />
-    <button id="findPrev" title="Previous">↑</button>
-    <button id="findNext" title="Next">↓</button>
-    <button id="findClose" title="Close Find">×</button>
+    <input id="findIn" type="text" placeholder="Find in page..." spellcheck="false" />
+    <button id="findPrev" title="Previous">Prev</button>
+    <button id="findNext" title="Next">Next</button>
+    <button id="findClose" title="Close Find">x</button>
   </div>
-  <button id="findBtn" title="Find in Page (Ctrl+F)">⌕</button>
-  <button id="zoomOutBtn" title="Zoom Out">−</button>
+  <button id="findBtn" title="Find in Page (Ctrl+F)">Find</button>
+  <button id="zoomOutBtn" title="Zoom Out">-</button>
   <button id="zoomInBtn" title="Zoom In">+</button>
-  <button class="pill" data-u="aither://bookmarks" title="Bookmarks">★</button>
-  <button class="pill" data-u="aither://history" title="History">◷</button>
-  <button class="pill" data-u="aither://downloads" title="Downloads">↓</button>
-  <button class="shield-btn on" id="shieldBtn" title="Toggle AitherShield Adblock & Tracker Blocker">🛡 <span id="shieldCount">0</span></button>
-  <button class="pill" id="importBtn" title="Import Bookmarks from Edge / Chrome">⇄ Import</button>
-  <button class="pill" id="splitBtn" title="Toggle Split-Pane View">◫ Split</button>
-  <button class="pill" id="popoutBtn" title="Pop Out Active Tab">↗ Pop</button>
+  <button class="pill" data-u="aither://bookmarks" title="Bookmarks">Bookmarks</button>
+  <button class="pill" data-u="aither://history" title="History">History</button>
+  <button class="pill" data-u="aither://downloads" title="Downloads">Downloads</button>
+  <button class="shield-btn on" id="shieldBtn" title="Toggle AitherShield Adblock & Tracker Blocker">Shield <span id="shieldCount">0</span></button>
+  <button class="pill" id="importBtn" title="Import Bookmarks from Edge / Chrome">Import</button>
+  <button class="pill" id="splitBtn" title="Toggle Split-Pane View">Split</button>
+  <button class="pill" id="popoutBtn" title="Pop Out Active Tab">Pop</button>
   <button class="eng-btn" id="chuzzBtn" title="Open active URL in Chuzz (Native Rust/Blitz)"><span class="dot" id="chuzzDot"></span>Chuzz</button>
   <button class="eng-btn" id="obscuraBtn" title="Route active URL to Obscura Stealth MCP (:3000)"><span class="dot" id="obscuraDot"></span>Obscura</button>
-  <button id="sidecarBtn" title="Toggle awconnect Sidecar">◨ awconnect</button>
+  <button id="sidecarBtn" title="Toggle awconnect Sidecar">awconnect</button>
 </div>
 <script>
 (() => {
@@ -2061,7 +2061,7 @@ mod tests {
             "chuzzBtn",
             "obscuraBtn",
             "sidecarBtn",
-            "◨ awconnect",
+            "awconnect",
         ] {
             assert!(html.contains(needle), "missing v0.6.0 control: {needle}");
         }
@@ -2072,17 +2072,17 @@ mod tests {
             "+ Private",
             "profile: \"private\"",
             "splitBtn",
-            "◫ Split",
+            "Split",
             "toggle-split",
             "popoutBtn",
-            "↗ Pop",
+            "Pop",
             "popout-tab",
             "shieldBtn",
             "shieldCount",
             "/api/browser/adblock",
             "aither://downloads",
             "importBtn",
-            "⇄ Import",
+            "Import",
             "/browser/import-chromium",
         ] {
             assert!(html.contains(needle), "missing v0.7.0 control: {needle}");

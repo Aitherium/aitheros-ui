@@ -1140,8 +1140,29 @@ fn content_type_for(path: &Path) -> &'static str {
         Some("png") => "image/png",
         Some("jpg") | Some("jpeg") => "image/jpeg",
         Some("woff2") => "font/woff2",
+        Some("vrm") | Some("vrma") | Some("glb") => "model/gltf-binary",
+        Some("gltf") => "model/gltf+json",
+        Some("wasm") => "application/wasm",
         _ => "application/octet-stream",
     }
+}
+
+pub fn resolve_desk_dist_dir() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("desk-dist"));
+        }
+    }
+    candidates.push(PathBuf::from(r"C:\AitherOS-Data\desk-dist"));
+    candidates.push(PathBuf::from(r"D:\aitheros-ui\apps\desk\dist"));
+    candidates.push(PathBuf::from("/var/mnt/d/aitheros-ui/apps/desk/dist"));
+    for c in candidates {
+        if c.join("index.html").is_file() {
+            return Some(c);
+        }
+    }
+    None
 }
 
 fn is_sensitive_local_route(path: &str) -> bool {
@@ -2512,9 +2533,48 @@ pub fn start_awdesk_daemon(
                     let sec = p.trim_start_matches("/aither-page/");
                     html_resp(browser_engines::render_internal_page(sec, port))
                 }
+                (Method::Get, "/api/awconnect/status") | (Method::Get, "/api/awcopilot/status") => {
+                    let mut st = browser_extensions::awconnect_status();
+                    let relay = control_plane::chrome_status(&cp_clone);
+                    if let Some(obj) = st.as_object_mut() {
+                        obj.insert("chromeRelay".to_string(), relay);
+                    }
+                    json_resp(200, &st)
+                }
+                (Method::Post, "/terminal/open") => {
+                    let body = read_body_json(&mut req);
+                    let title = body
+                        .get("title")
+                        .and_then(|x| x.as_str())
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty() && s.len() <= 80 && !s.chars().any(|c| c.is_control()));
+                    win32_ops::open_terminal(false, title);
+                    json_resp(200, &json!({ "ok": true, "opened": true }))
+                }
                 (Method::Get, "/browser-chrome") => html_resp(browser_parity::AITHER_BROWSER_CHROME_V2_HTML),
                 (Method::Get, "/quick-radial") => html_resp(AITHER_QUICK_RADIAL_HTML),
                 (Method::Get, "/avatar") => html_resp(avatar_stage::AITHER_AVATAR_STAGE_V2_HTML),
+                (Method::Get, p) if p == "/desk-vrm" || p.starts_with("/desk-vrm/") => {
+                    if let Some(dist_root) = resolve_desk_dist_dir() {
+                        let rel = p.trim_start_matches("/desk-vrm").trim_start_matches('/');
+                        let rel = if rel.is_empty() { "index.html" } else { rel };
+                        if rel.contains("..") || rel.contains('\\') || rel.contains('\0') {
+                            Response::from_string("Forbidden").with_status_code(StatusCode(403))
+                        } else if let (Ok(root_canon), Ok(target_canon)) =
+                            (fs::canonicalize(&dist_root), fs::canonicalize(dist_root.join(rel)))
+                        {
+                            if target_canon.starts_with(&root_canon) && target_canon.is_file() {
+                                serve_file(&target_canon)
+                            } else {
+                                Response::from_string("Not Found").with_status_code(StatusCode(404))
+                            }
+                        } else {
+                            Response::from_string("Not Found").with_status_code(StatusCode(404))
+                        }
+                    } else {
+                        Response::from_string("Desk VRM dist not found").with_status_code(StatusCode(404))
+                    }
+                }
                 (Method::Get, "/") | (Method::Get, "/topbar") => {
                     serve_file(&resolve_html(&ui_clone, "encasing-shell-topbar.html"))
                 }

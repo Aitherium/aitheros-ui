@@ -235,6 +235,79 @@ pub fn build_awdesk_init_script(window_role: &str, port: u16) -> String {
     run: (cmd) => postNative("radial:run", {{ cmd: String(cmd || "") }}),
     close: () => postNative("radial:close", {{}})
   }};
+
+  if (ROLE === "avatar" && !window.deskBridge) {{
+    const deskListeners = [];
+    const emitDesk = (ev) => {{
+      for (const fn of deskListeners.slice()) {{
+        try {{ fn(ev); }} catch (_e) {{}}
+      }}
+    }};
+    try {{
+      const es = new EventSource(BASE + "/events");
+      es.addEventListener("voice", (e) => {{
+        try {{
+          const d = JSON.parse(e.data || "{{}}");
+          emitDesk({{ type: "voice", speaking: Boolean(d.speaking), text: String(d.text || d.spokenReply || "") }});
+        }} catch (_e) {{}}
+      }});
+    }} catch (_e) {{}}
+    window.deskBridge = {{
+      getSnapshot: async () => ({{
+        ok: true,
+        runtime: "rust-wry",
+        modelUrl: BASE + "/desk-vrm/assets/model-avreg-aither-v2.vrm",
+        activeCharacter: "aither",
+        voice: {{ activity: "idle", phase: "inactive", microphoneMuted: false, outputMuted: false }},
+        beads: [],
+        cards: []
+      }}),
+      hide: () => postNative("shell:run", {{ cmd: "fairy.toggle" }}),
+      minimize: () => postNative("shell:run", {{ cmd: "fairy.toggle" }}),
+      close: () => postNative("shell:run", {{ cmd: "fairy.toggle" }}),
+      avatarContextMenu: () => postNative("radial:open", {{ page: 1 }}),
+      openRadialMenu: () => postNative("radial:open", {{ page: 1 }}),
+      startWindowDrag: () => postNative("avatar:drag-start", {{}}),
+      moveWindowDrag: () => {{}},
+      endWindowDrag: () => {{}},
+      zoomAvatarWindow: () => {{}},
+      reportAvatarBoxes: () => {{}},
+      drawerAttach: async () => {{ postNative("avatar:dock", {{ docked: true }}); return {{ ok: true }}; }},
+      drawerDetach: async () => {{ postNative("avatar:dock", {{ docked: false }}); return {{ ok: true }}; }},
+      drawerToggle: async () => {{ postNative("shell:toggle-left-overlay", {{}}); return {{ ok: true }}; }},
+      stageDrop: () => {{}},
+      bodyBroken: () => {{}},
+      stageSync: () => {{}},
+      reportPick: () => {{}},
+      setInteractive: (interactive) => postNative("avatar:interactive", {{ interactive: interactive === true }}),
+      reportFrame: () => {{}},
+      reportWebglLost: () => {{}},
+      subscribe: (cb) => {{
+        if (typeof cb === "function") deskListeners.push(cb);
+        return () => {{
+          const i = deskListeners.indexOf(cb);
+          if (i >= 0) deskListeners.splice(i, 1);
+        }};
+      }},
+      getMicDeviceId: async () => "",
+      voiceTranscribe: async () => "",
+      voiceHeard: async (text) => apiPost("/api/voice/command", {{ transcript: String(text || "") }}, {{ ok: false }}),
+      voiceListenState: () => {{}},
+      deck: {{
+        getState: async () => ({{ cards: [], beads: [] }}),
+        open: () => postNative("radial:open", {{ page: 0 }}),
+        close: () => {{}},
+        action: async (name, arg) => {{ postNative("shell:run", {{ cmd: String(name || ""), arg }}); return {{ ok: true }}; }},
+        commands: async () => [],
+      }},
+      gallery: {{ call: async () => ({{ ok: false }}) }},
+      space: {{ get: async () => ({{}}), universe: async () => ({{}}), verb: async () => ({{}}), explore: async () => ({{}}) }}
+    }};
+    window.addEventListener("contextmenu", (e) => {{
+      e.preventDefault();
+      postNative("radial:open", {{ page: 1 }});
+    }}, true);
+  }}
 }})();
 "#,
         port = port,

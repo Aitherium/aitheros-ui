@@ -1028,11 +1028,10 @@ pub mod appbar {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, EnumWindows, GetClassNameW, GetCursorPos, GetMessageW, GetWindowLongPtrW,
         GetWindowRect, IsWindowVisible, IsZoomed, SetWindowLongPtrW, SetWindowPos,
-        SetWindowsHookExW, SystemParametersInfoW, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, MSG,
+        SetWindowsHookExW, SystemParametersInfoW, GWL_EXSTYLE, HWND_TOPMOST, MSG,
         MSLLHOOKSTRUCT, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_NOZORDER, WH_MOUSE_LL, WM_XBUTTONDOWN, WM_XBUTTONUP, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-        WS_POPUP, WS_VISIBLE,
+        SWP_NOZORDER, WH_MOUSE_LL, WM_XBUTTONDOWN, WM_XBUTTONUP, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     };
 
     static REGISTERED: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
@@ -1115,19 +1114,14 @@ pub mod appbar {
     pub fn make_dock_toolwindow(hwnd: isize, no_activate: bool) {
         unsafe {
             let h = hwnd as HWND;
-            let cur_style = GetWindowLongPtrW(h, GWL_STYLE);
-            let mut style = (WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS) as isize;
-            if (cur_style & (WS_VISIBLE as isize)) != 0 {
-                style |= WS_VISIBLE as isize;
-            }
-            SetWindowLongPtrW(h, GWL_STYLE, style);
-
-            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
-            let mut next = ex | (WS_EX_TOOLWINDOW as isize);
+            // Preserve tao's frameless undecorated + DWM per-pixel alpha style;
+            // never overwrite GWL_STYLE or fire SWP_FRAMECHANGED (which forces Windows
+            // to paint a classic non-client title bar over transparent WebView2 surfaces).
             if no_activate {
-                next |= WS_EX_NOACTIVATE as isize;
+                let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+                let next = ex | (WS_EX_NOACTIVATE as isize);
+                SetWindowLongPtrW(h, GWL_EXSTYLE, next);
             }
-            SetWindowLongPtrW(h, GWL_EXSTYLE, next);
             SetWindowPos(
                 h,
                 HWND_TOPMOST,
@@ -1135,7 +1129,7 @@ pub mod appbar {
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
         }
     }
@@ -1149,7 +1143,7 @@ pub mod appbar {
                 y,
                 w.max(1),
                 h.max(1),
-                SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                SWP_NOACTIVATE,
             );
         }
     }
