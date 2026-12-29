@@ -116,7 +116,13 @@
     swarmBoostUntil: 0,
     extTab: "packs",
     extQuery: "",
-    selectedSpecialist: "aithercore/auto",
+    selectedSpecialist: (() => {
+      try {
+        return (window.localStorage && window.localStorage.getItem("hearth.selectedSpecialist")) || "aithercore/auto";
+      } catch (_err) {
+        return "aithercore/auto";
+      }
+    })(),
     brainTab: "memory", // "memory" | "search" | "research" | "graph"
     brainScope: "both",
     researchDepth: "standard",
@@ -124,6 +130,9 @@
     researchPollTimer: 0,
     pendingPromote: null,
     toastTimer: 0,
+    quotaData: null,
+    edgeStatus: null,
+    lastEdgeTriage: null,
   };
 
   const COMPOSER_MODES = {
@@ -133,7 +142,7 @@
       sendTitle: "Grow from your seed, search locally, or ask for help (Enter)",
     },
     search: {
-      placeholder: "Search local AitherSearch (:8114) / awfind (or 'deep research ...')...",
+      placeholder: "Search your spaces, notes, or the web...",
       homePlaceholder: "Search your spaces or look something up locally...",
       sendTitle: "Search locally on this PC (Enter)",
     },
@@ -154,6 +163,8 @@
     canvas: document.getElementById("hearth-canvas"),
     headline: document.getElementById("hearth-headline"),
     subhead: document.getElementById("hearth-subhead"),
+    hpcTierBar: document.getElementById("hpc-tier-bar"),
+    fairiesClusterHud: document.getElementById("fairies-cluster-hud"),
     leftRail: document.getElementById("left-rail"),
     rightRail: document.getElementById("right-rail"),
     leafList: document.getElementById("leaf-list"),
@@ -163,6 +174,7 @@
     meshStage: document.getElementById("mesh-stage"),
     meshSeedSummary: document.getElementById("mesh-seed-summary"),
     meshStatusText: document.getElementById("mesh-status-text"),
+    meshQuotaPill: document.getElementById("mesh-quota-pill"),
     modelFamilyGrid: document.getElementById("model-family-grid"),
     meshNodeBadges: document.getElementById("mesh-node-badges"),
     meshConstellationSpacer: document.getElementById("mesh-constellation-spacer"),
@@ -173,6 +185,8 @@
     localPopover: document.getElementById("local-popover"),
     localBadgeText: document.getElementById("local-badge-text"),
     popBackendBadge: document.getElementById("pop-backend-badge"),
+    popQuotaSummary: document.getElementById("pop-quota-summary"),
+    popEdgeBadge: document.getElementById("pop-edge-badge"),
     popDriveBadge: document.getElementById("pop-drive-badge"),
     popDriveStop: document.getElementById("pop-drive-stop"),
     stageToggle: document.getElementById("stage-toggle"),
@@ -181,6 +195,7 @@
     driveReadyDot: document.getElementById("drive-ready-dot"),
     driveWhisper: document.getElementById("drive-whisper"),
     driveWhisperText: document.getElementById("drive-whisper-text"),
+    skydivePlanCard: document.getElementById("skydive-plan-card"),
     btnDriveStop: document.getElementById("btn-drive-stop"),
     btnDriveVoice: document.getElementById("btn-drive-voice"),
     promptForm: document.getElementById("prompt-form"),
@@ -196,6 +211,7 @@
     extList: document.getElementById("ext-list"),
     extPosturePane: document.getElementById("ext-posture-pane"),
     extBackendsPane: document.getElementById("ext-backends-pane"),
+    extEdgePane: document.getElementById("ext-edge-pane"),
     extProtonPane: document.getElementById("ext-proton-pane"),
     postureHwTitle: document.getElementById("posture-hw-title"),
     postureActiveBadge: document.getElementById("posture-active-badge"),
@@ -296,7 +312,7 @@
     return data;
   }
 
-  function invokeNativeAction(action, payload = {}) {
+  async function invokeNativeAction(action, payload = {}) {
     if (window.hearthNative && typeof window.hearthNative.invoke === "function") {
       if (window.hearthNative.invoke(action, payload)) {
         return Promise.resolve({ ok: true, launched: true });
@@ -365,6 +381,17 @@
     const shellAttr = ["aitheros", "uprizeos", "fairies"].includes(rawStage) ? rawStage : "hearth";
     dom.body.dataset.shell = shellAttr;
     document.documentElement.style.setProperty("--shell-bottom-pad", `${bottomPad}px`);
+
+    const isFairiesShell = rawStage === "fairies";
+    if (dom.hpcTierBar) {
+      dom.hpcTierBar.hidden = !isFairiesShell;
+      dom.hpcTierBar.setAttribute("aria-hidden", String(!isFairiesShell));
+    }
+    if (dom.fairiesClusterHud) {
+      const showHud = isFairiesShell && effectiveScene() === "seed";
+      dom.fairiesClusterHud.hidden = !showHud;
+      dom.fairiesClusterHud.setAttribute("aria-hidden", String(!showHud));
+    }
 
     if (rawStage === "aitheros" && pal.primary) {
       document.documentElement.style.setProperty("--amber", hexPri);
@@ -513,28 +540,57 @@
     invokeNativeAction("shell.switch", { target: t });
   }
 
+  function restorePrivacyCaption() {
+    if (!dom.privacyCaption) return;
+    const mode = String(state.activeTheme || "hearth").toLowerCase();
+    if (mode === "fairies") {
+      dom.privacyCaption.textContent = "FAIRIES Tier 4 · Sovereign HPC Cluster · $0 Local Silicon";
+      return;
+    }
+    if (mode === "uprizeos") {
+      dom.privacyCaption.textContent = "UprizeOS Tier 3 · Spatial 3D Workspace · Sovereign Privacy";
+      return;
+    }
+    const q = state.quotaData || (state.telemetry && state.telemetry.quota) || null;
+    const rm = String((q && q.routing_mode) || "").toLowerCase();
+    if (rm === "cloud_primary") {
+      dom.privacyCaption.textContent = "Cloud / BYOK routing active · Local spaces yours";
+    } else if (rm === "hybrid_fusion") {
+      dom.privacyCaption.textContent = "Local-first · Hybrid mesh active · Yours";
+    } else {
+      dom.privacyCaption.textContent = "100% local · No account · Yours";
+    }
+  }
+
   function updateHeadline() {
     const sc = effectiveScene();
     const mode = String(state.activeTheme || "hearth").toLowerCase();
     const isPro = mode === "aitheros";
+    const isUprize = mode === "uprizeos";
     const isFairies = mode === "fairies";
     let title = isFairies
       ? "FAIRIES · Server & Supercomputer Cluster OS."
-      : (isPro
-        ? "AitherOS · Sovereign AI Operator Workstation."
-        : "Your home canvas. Calm, private, and ready to help.");
+      : (isUprize
+        ? "UprizeOS. Spatial 3D Workspace."
+        : (isPro
+          ? "AitherOS · Sovereign AI Operator Workstation."
+        : "Your home canvas. Calm, private, and ready to help."));
     let sub = isFairies
       ? "Tier 4 Dual-Plane · Server Control Plane (WorkOS/AitherIdentity) + HPC Compute Plane (awzeal-3fs KV · MoLoRA)"
-      : (isPro
-        ? "DarkGlass multi-agent command · AitherShell, awcopilot, Mission Control & companion fairies"
-        : "100% on this PC · Plain English · Zero jargon");
+      : (isUprize
+        ? "Spatial 3D BeadSpace · Enterprise WorkOS · Proton Privacy · XR HUD"
+        : (isPro
+          ? "DarkGlass multi-agent command · AitherShell, awcopilot, Mission Control & companion fairies"
+        : "100% on this PC · Plain English · Zero jargon"));
 
     if (state.headlineOverride) {
       title = state.headlineOverride;
     } else if (sc === "mesh") {
       title = isFairies
         ? "FAIRIES Cluster Fabric · Bare Metal to Supernodes."
-        : "The Aither family. From your PC to the mesh.";
+        : (isUprize
+          ? "UprizeOS Spatial Fabric · Enterprise Mesh & Nodes."
+          : "The Aither family. From your PC to the mesh.");
       sub = isFairies
         ? "4× RTX PRO 6000 NVLink (384 GiB) · 2× H100 (68.9 tok/s) · DGX Spark (1.04M ctx) · awzeal-3fs KV"
         : "Underneath it all: AitherMesh. Keep it 100% local for free — or reach into the mesh.";
@@ -542,6 +598,8 @@
       const n = state.cards.length;
       if (isFairies) {
         title = "FAIRIES · Tier 4 HPC Cluster Command.";
+      } else if (isUprize) {
+        title = "UprizeOS. Spatial 3D Workspace.";
       } else if (isPro) {
         title = "AitherOS. Your seed, expanded.";
       } else if (n <= 2) {
@@ -571,9 +629,7 @@
       }
     }
     if (dom.privacyCaption) {
-      dom.privacyCaption.textContent = isFairies
-        ? "FAIRIES Tier 4 · Sovereign HPC Cluster · $0 Local Silicon"
-        : "100% local · No account · Yours";
+      restorePrivacyCaption();
     }
     if (isFairies) {
       scheduleFairiesClusterHydrate();
@@ -938,6 +994,7 @@
   }
 
   function renderRecipesWidget(card, data, bodyEl, badgeEl) {
+    bodyEl.innerHTML = "";
     if (!Array.isArray(data.items)) data.items = [];
     const remaining = data.items.filter((i) => !i.done).length;
     badgeEl.textContent = `${data.items.length} saved`;
@@ -1011,6 +1068,7 @@
   }
 
   function renderInvoicesWidget(card, data, bodyEl, badgeEl) {
+    bodyEl.innerHTML = "";
     if (!Array.isArray(data.bills)) data.bills = [];
     const total = data.bills.reduce((acc, b) => acc + Number(b.amount || 0), 0);
     const unpaid = data.bills.filter((b) => !b.paid).reduce((acc, b) => acc + Number(b.amount || 0), 0);
@@ -1171,6 +1229,7 @@
   }
 
   function renderStudyPlannerWidget(card, data, bodyEl, badgeEl) {
+    bodyEl.innerHTML = "";
     const days = Array.isArray(data.days) && data.days.length === 7 ? data.days : ["M", "T", "W", "T", "F", "S", "S"];
     const slots = Array.isArray(data.slots) && data.slots.length === 3 ? data.slots : ["AM", "PM", "Eve"];
     if (!Array.isArray(data.grid) || data.grid.length !== 3) {
@@ -1252,6 +1311,7 @@
   }
 
   function renderBudgetWidget(card, data, bodyEl, badgeEl) {
+    bodyEl.innerHTML = "";
     if (!Array.isArray(data.categories)) data.categories = [];
     const totalSpent = data.categories.reduce((a, c) => a + Number(c.spent || 0), 0);
     const totalLimit = data.categories.reduce((a, c) => a + Math.max(1, Number(c.limit || 100)), 0);
@@ -1324,6 +1384,7 @@
   }
 
   function renderJournalWidget(card, data, bodyEl, badgeEl) {
+    bodyEl.innerHTML = "";
     if (!Array.isArray(data.entries)) data.entries = [];
     badgeEl.textContent = `${data.entries.length} notes`;
     badgeEl.hidden = false;
@@ -1391,6 +1452,7 @@
   }
 
   function renderWorkoutsWidget(card, data, bodyEl, badgeEl) {
+    bodyEl.innerHTML = "";
     const days = Array.isArray(data.days) && data.days.length === 7 ? data.days : ["M", "T", "W", "T", "F", "S", "S"];
     if (!Array.isArray(data.cells) || data.cells.length !== 3) {
       data.cells = [
@@ -1452,6 +1514,7 @@
   }
 
   function renderCustomChecklistWidget(card, data, bodyEl, badgeEl) {
+    bodyEl.innerHTML = "";
     if (!Array.isArray(data.items)) {
       data.items = [
         { id: "i1", text: card.summary || `Start ${card.title}`, tag: "LOCAL", done: false },
@@ -1581,6 +1644,11 @@
     dom.cardsStage.hidden = !showCards;
     dom.meshStage.hidden = !showMesh;
     dom.rightRail.hidden = !(showCards || showMesh);
+    if (dom.fairiesClusterHud) {
+      const showHud = String(state.activeTheme || "").toLowerCase() === "fairies" && sc === "seed";
+      dom.fairiesClusterHud.hidden = !showHud;
+      dom.fairiesClusterHud.setAttribute("aria-hidden", String(!showHud));
+    }
 
     anim.stemTarget = state.cards.length > 0 ? clamp(state.cards.length / 6, 0.28, 1.0) : 0;
 
@@ -1599,6 +1667,7 @@
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = `leaf-item${state.focusedCardId === card.id ? " active" : ""}`;
+      btn.dataset.cardId = card.id;
       const dotColor = state.activeTheme === "aitheros" ? anim.theme.hexHi : (card.accent || anim.theme.hexHi);
       btn.innerHTML = `
         <span class="leaf-dot" style="background:${escapeHtml(dotColor)}"></span>
@@ -1685,9 +1754,7 @@
         dom.promptInput.focus();
         dom.promptInput.select();
         dom.privacyCaption.textContent = `◎ Press Enter for ${mode === "drive" ? "Drive" : "Guide"} on ${card.title}`;
-        setTimeout(() => {
-          dom.privacyCaption.textContent = "100% local · No account · Yours";
-        }, 3600);
+        setTimeout(restorePrivacyCaption, 3600);
       });
       head.querySelector('[data-act="popout"]').addEventListener("click", (e) => {
         e.stopPropagation();
@@ -1745,7 +1812,7 @@
       btn.className = "device-card";
       const subTxt = online
         ? (dev.latency_ms ? `connected · ${Math.round(dev.latency_ms)}ms` : "connected")
-        : "standby";
+        : "offline";
       btn.title = `${dev.name}${dev.ip ? " (" + dev.ip + ")" : ""}${dev.os ? " · " + dev.os : ""}`;
       btn.innerHTML = `
         <div class="device-ico">${deviceIconSvg(dev.kind)}</div>
@@ -1801,8 +1868,9 @@
       dom.meshStatusText.textContent = `AitherMesh connected · ${onlinePeers}/${Math.max(onlinePeers, totalPeers)} peers`;
     } else {
       const bState = mesh.backend_state ? ` (${mesh.backend_state})` : "";
-      dom.meshStatusText.textContent = `100% local · Tailnet standby${bState}`;
+      dom.meshStatusText.textContent = `100% local · Mesh not connected${bState}`;
     }
+    updateQuotaSummaryViews((state.telemetry && state.telemetry.quota) || state.quotaData);
     if (mesh.health_note) {
       dom.meshStatusText.title = String(mesh.health_note);
     }
@@ -1838,7 +1906,7 @@
 
       const statusLabel = m.active_model
         ? `Live: ${m.active_model}`
-        : (m.status || (ready ? "Ready" : "Standby"));
+        : (m.status || (ready ? "Ready" : "Not ready"));
 
       card.innerHTML = `
         <div class="model-tier-head">
@@ -1910,7 +1978,7 @@
     try {
       const res = await api("/api/grow", {
         method: "POST",
-        body: JSON.stringify({ prompt: clean }),
+        body: JSON.stringify({ prompt: clean, specialist: state.selectedSpecialist || "aithercore/auto" }),
       });
       if (res && res.ok && res.state) {
         state.cards = res.state.cards || [];
@@ -1919,11 +1987,16 @@
           state.spaces[res.card.id] = res.space;
         }
         renderScene(res.card ? [res.card.id] : []);
-        dom.privacyCaption.textContent = `✿ Grew ${res.card?.title || "space"} · 100% local`;
-        setTimeout(() => {
-          dom.privacyCaption.textContent = "100% local · No account · Yours";
-        }, 3800);
+        dom.privacyCaption.textContent = `✿ Grew ${res.card?.title || "space"} · $0 local`;
+        setTimeout(restorePrivacyCaption, 3800);
+        setTimeout(refreshTelemetry, 500);
+      } else {
+        showHearthToast((res && res.error) || "Could not create space");
+        restorePrivacyCaption();
       }
+    } catch (_err) {
+      showHearthToast("Could not reach local Hearth server");
+      restorePrivacyCaption();
     } finally {
       state.busyGrowing = false;
       dom.promptSend.classList.remove("busy");
@@ -1963,14 +2036,20 @@
     const wasEmpty = state.cards.length === 0;
     if (wasEmpty) triggerFireflyPlanting();
     setTemporaryHeadline("Agents build what you ask for.", 3200);
-    const res = await api("/api/plant-starters", { method: "POST", body: "{}" });
-    if (res && res.ok && res.state) {
-      const prevIds = new Set(state.cards.map((c) => c.id));
-      state.cards = res.state.cards || [];
-      state.scene = "cards";
-      state.spaces = res.spaces || state.spaces;
-      const added = state.cards.map((c) => c.id).filter((id) => !prevIds.has(id));
-      renderScene(added.length ? added : state.cards.map((c) => c.id));
+    try {
+      const res = await api("/api/plant-starters", { method: "POST", body: "{}" });
+      if (res && res.ok && res.state) {
+        const prevIds = new Set(state.cards.map((c) => c.id));
+        state.cards = res.state.cards || [];
+        state.scene = "cards";
+        state.spaces = res.spaces || state.spaces;
+        const added = state.cards.map((c) => c.id).filter((id) => !prevIds.has(id));
+        renderScene(added.length ? added : state.cards.map((c) => c.id));
+      } else {
+        showHearthToast((res && res.error) || "Could not plant starter spaces");
+      }
+    } catch (_err) {
+      showHearthToast("Could not reach local Hearth server");
     }
   }
 
@@ -2010,6 +2089,7 @@
     state.spaces = res.spaces || {};
     if (res.telemetry) {
       state.telemetry = res.telemetry;
+      if (res.telemetry.quota) state.quotaData = res.telemetry.quota;
     }
     if (res.shell_profile) {
       applyShellProfile(res.shell_profile);
@@ -2022,12 +2102,16 @@
     renderScene(newlyAdded);
     updateLocalBadge();
     renderDriveState();
+    updateQuotaSummaryViews(state.quotaData);
   }
 
   async function refreshTelemetry() {
     const res = await api("/api/telemetry");
     if (!res || !res.ok) return;
     state.telemetry = res.telemetry || res;
+    if (state.telemetry && state.telemetry.quota) {
+      state.quotaData = state.telemetry.quota;
+    }
     if (res.shell_profile) {
       applyShellProfile(res.shell_profile);
     }
@@ -2037,6 +2121,7 @@
     }
     updateLocalBadge();
     renderDriveState();
+    updateQuotaSummaryViews(state.quotaData);
   }
 
   // --- Drive (awdive) Native Hearth Integration ---
@@ -2135,9 +2220,9 @@
         paused: "Paused",
         ready: "Ready",
         idle: "Ready",
-        offline: "Standby",
+        offline: "Offline",
       };
-      dom.popDriveBadge.textContent = labelMap[d.state] || (d.up ? "Ready" : "Standby");
+      dom.popDriveBadge.textContent = labelMap[d.state] || (d.up ? "Ready" : "Offline");
       dom.popDriveBadge.classList.toggle("ready", d.up && !isActive);
       dom.popDriveBadge.classList.toggle("active", isActive);
     }
@@ -2161,6 +2246,58 @@
     }
   }
 
+  function renderSkydivePlanCard(resSd) {
+    if (!dom.skydivePlanCard) return;
+    if (!resSd || !resSd.ok) {
+      dom.skydivePlanCard.hidden = true;
+      dom.skydivePlanCard.innerHTML = "";
+      return;
+    }
+    const inner = (resSd.result && typeof resSd.result === "object") ? resSd.result : resSd;
+    const plan = inner.grounding_plan !== undefined ? inner.grounding_plan : resSd.grounding_plan;
+    const preview = String(inner.text_preview || resSd.text_preview || inner.status_text || "").trim();
+    const lines = [];
+    if (preview) lines.push(preview);
+    if (Array.isArray(plan) && plan.length) {
+      plan.slice(0, 6).forEach((step, idx) => {
+        const s = typeof step === "string" ? step : (step && (step.action || step.goal || step.text || JSON.stringify(step)));
+        if (s) lines.push(`${idx + 1}. ${s}`);
+      });
+    } else if (plan && typeof plan === "object") {
+      lines.push(JSON.stringify(plan, null, 2).slice(0, 420));
+    } else if (typeof plan === "string" && plan.trim()) {
+      lines.push(plan.trim());
+    }
+    if (!lines.length && resSd.fallback_used) {
+      lines.push(`Local screen helper active (${resSd.engine || "awdive"}) — ${resSd.fallback_reason || "Obscura offline"}`);
+    }
+    if (!lines.length) {
+      dom.skydivePlanCard.hidden = true;
+      dom.skydivePlanCard.innerHTML = "";
+      return;
+    }
+    const title = resSd.fallback_used
+      ? "◎ Local Screen Helper Fallback"
+      : `◎ SkyDive Plan (${resSd.engine || "4B-Omni"})`;
+    dom.skydivePlanCard.innerHTML = `
+      <div class="skydive-plan-head">
+        <span>${escapeHtml(title)}</span>
+        <button type="button" class="skydive-plan-close" aria-label="Dismiss SkyDive plan">×</button>
+      </div>
+      <div class="skydive-plan-body">${escapeHtml(lines.join("\n").slice(0, 640))}</div>
+    `;
+    const closeBtn = dom.skydivePlanCard.querySelector(".skydive-plan-close");
+    if (closeBtn) {
+      closeBtn.addEventListener("click", () => {
+        if (dom.skydivePlanCard) {
+          dom.skydivePlanCard.hidden = true;
+          dom.skydivePlanCard.innerHTML = "";
+        }
+      });
+    }
+    dom.skydivePlanCard.hidden = false;
+  }
+
   async function dispatchDriveAction(action, promptText = "") {
     const act = String(action || "toggle").toLowerCase();
     const cleanPrompt = String(promptText || "").trim();
@@ -2171,8 +2308,10 @@
 
     if (act === "stop") {
       state.driveOptimistic = null;
-    } else if (act === "drive" || act === "guide" || act === "voice") {
-      const optState = act === "guide" ? "guiding" : act === "voice" ? "listening" : "driving";
+      if (dom.skydivePlanCard) dom.skydivePlanCard.hidden = true;
+    } else if (act === "drive" || act === "guide" || act === "voice" || (act === "toggle" && state.driveTarget === "skydive")) {
+      const isGuide = act === "guide" || (act === "toggle" && state.composerMode === "guide");
+      const optState = isGuide ? "guiding" : act === "voice" ? "listening" : "driving";
       state.driveOptimistic = {
         state: optState,
         label: cleanPrompt || (act === "voice" ? "Speak your command…" : "Starting…"),
@@ -2182,24 +2321,52 @@
     renderDriveState();
 
     try {
-      if (state.driveTarget === "skydive" && (act === "drive" || act === "guide")) {
+      if (state.driveTarget === "skydive" && (act === "drive" || act === "guide" || act === "toggle")) {
+        const sdMode = (act === "guide" || (act === "toggle" && state.composerMode === "guide")) ? "guide" : "drive";
         const resSd = await api("/api/skydive/run", {
           method: "POST",
-          body: JSON.stringify({ target: "skydive", task: cleanPrompt, mode: act }),
+          body: JSON.stringify({ target: "skydive", task: cleanPrompt, mode: sdMode }),
         });
-        if (resSd && resSd.ok) {
-          const eng = resSd.engine || "skydive-4b-omni";
-          dom.privacyCaption.textContent = resSd.dispatched
-            ? `◎ SkyDive (${eng}) active · 100% local`
-            : `◎ SkyDive (${eng}) standby — ready when Obscura/4B-Omni starts`;
-          setTimeout(() => {
-            dom.privacyCaption.textContent = "100% local · No account · Yours";
-          }, 4200);
-        } else {
+        const isReadyProbe = !cleanPrompt && resSd && resSd.ok && !resSd.dispatched
+          && (resSd.status === "ready" || resSd.status === "awdive_fallback_ready");
+        if (isReadyProbe) {
           state.driveOptimistic = null;
           renderDriveState();
-          showHearthToast((resSd && resSd.error) || "SkyDive dispatch failed");
+          if (dom.skydivePlanCard) dom.skydivePlanCard.hidden = true;
+          const readyMsg = resSd.status === "awdive_fallback_ready"
+            ? "Local screen helper ready (awdive)"
+            : "SkyDive ready";
+          showHearthToast(readyMsg);
+          if (dom.privacyCaption) {
+            dom.privacyCaption.textContent = resSd.status === "awdive_fallback_ready"
+              ? "◎ Local screen helper ready (awdive) · 100% local"
+              : "◎ SkyDive ready · 100% local";
+            setTimeout(restorePrivacyCaption, 3600);
+          }
+        } else if (!resSd || !resSd.ok || !resSd.dispatched) {
+          state.driveOptimistic = null;
+          renderDriveState();
+          if (dom.skydivePlanCard) dom.skydivePlanCard.hidden = true;
+          const errMsg = (resSd && (resSd.detail || resSd.error)) || "Screen helper unavailable — start awdive or Obscura";
+          showHearthToast(errMsg);
+          if (dom.privacyCaption) {
+            dom.privacyCaption.textContent = "◎ Screen helper unavailable";
+            setTimeout(restorePrivacyCaption, 3600);
+          }
+        } else {
+          const eng = resSd.engine || "skydive-4b-omni";
+          if (resSd.fallback_used) {
+            showHearthToast("SkyDive web helper offline — switched to local screen helper");
+            if (dom.privacyCaption) {
+              dom.privacyCaption.textContent = "◎ Local screen helper fallback active · 100% local";
+            }
+          } else if (dom.privacyCaption) {
+            dom.privacyCaption.textContent = `◎ SkyDive (${eng}) active · 100% local`;
+          }
+          renderSkydivePlanCard(resSd);
+          setTimeout(restorePrivacyCaption, 4200);
         }
+        setTimeout(refreshTelemetry, 700);
         return;
       }
       const res = await api("/api/drive", {
@@ -2214,16 +2381,12 @@
         } else if (act === "voice") {
           dom.privacyCaption.textContent = "◎ Drive listening for voice…";
         }
-        setTimeout(() => {
-          dom.privacyCaption.textContent = "100% local · No account · Yours";
-        }, 3800);
+        setTimeout(restorePrivacyCaption, 3800);
       } else {
         state.driveOptimistic = null;
         renderDriveState();
-        dom.privacyCaption.textContent = (res && res.error) ? `◎ ${res.error}` : "◎ Drive standby";
-        setTimeout(() => {
-          dom.privacyCaption.textContent = "100% local · No account · Yours";
-        }, 3600);
+        dom.privacyCaption.textContent = (res && res.error) ? `◎ ${res.error}` : "◎ Drive offline";
+        setTimeout(restorePrivacyCaption, 3600);
       }
     } catch (_) {
       state.driveOptimistic = null;
@@ -2468,7 +2631,7 @@
     if (hpcTelText) {
       const genTag = gen.reachable
         ? `Genesis LIVE${gf ? ` · ${gf.total_vram_gb || 0} GiB` : ""}`
-        : "Genesis standby";
+        : "Genesis offline";
       const regTag = fab && fab.registry && fab.registry.total_services
         ? ` · Registry ${fab.registry.total_services} svcs`
         : "";
@@ -2917,6 +3080,58 @@
     // Tier 4 FAIRIES: Supercomputer Cluster Compute Fabric (3D tensor core + hexagonal GPU nodes + all-reduce KV packets)
     if (isFairies) {
       drawFairiesClusterCore(cx, cy, t);
+      return;
+    }
+
+    // Tier 3 UprizeOS: Spatial 3D 3-arm spiral galaxy + orbital BeadSpace constellation
+    if (isUprize) {
+      const gCore = ctx.createRadialGradient(cx, cy, 2, cx, cy, 175);
+      gCore.addColorStop(0.0, "rgba(238, 255, 248, 0.72)");
+      gCore.addColorStop(0.28, "rgba(52, 211, 153, 0.34)");
+      gCore.addColorStop(0.64, "rgba(56, 189, 248, 0.14)");
+      gCore.addColorStop(1.0, "rgba(3, 5, 8, 0)");
+      ctx.fillStyle = gCore;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 175, 0, Math.PI * 2);
+      ctx.fill();
+
+      for (let arm = 0; arm < 3; arm++) {
+        const baseA = arm * ((Math.PI * 2) / 3) + t * 0.24;
+        const armCol = arm === 0 ? [52, 211, 153] : (arm === 1 ? [56, 189, 248] : [110, 231, 183]);
+        for (let pt = 0; pt < 26; pt++) {
+          const frac = pt / 26;
+          const rArm = 12 + frac * 155;
+          const aArm = baseA + frac * 3.05;
+          const px = cx + Math.cos(aArm) * rArm;
+          const py = cy + Math.sin(aArm) * rArm * 0.62;
+          ctx.fillStyle = rgbaStr(armCol, (1 - frac) * 0.84);
+          ctx.beginPath();
+          ctx.arc(px, py, 1.3 + (1 - frac) * 2.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      for (let oIdx = 0; oIdx < 2; oIdx++) {
+        const rxU = 84 + oIdx * 34;
+        const ryU = 30 + oIdx * 12;
+        const tiltU = oIdx === 0 ? -0.34 : 0.28;
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(tiltU);
+        ctx.beginPath();
+        ctx.ellipse(0, 0, rxU, ryU, 0, 0, Math.PI * 2);
+        ctx.strokeStyle = oIdx === 0 ? "rgba(52, 211, 153, 0.42)" : "rgba(56, 189, 248, 0.34)";
+        ctx.lineWidth = 1.25;
+        ctx.stroke();
+        const orbA = t * (oIdx === 0 ? 0.65 : -0.48) + oIdx * 1.9;
+        const ox = Math.cos(orbA) * rxU;
+        const oy = Math.sin(orbA) * ryU;
+        ctx.fillStyle = oIdx === 0 ? "rgba(110, 231, 183, 0.96)" : "rgba(56, 189, 248, 0.96)";
+        ctx.beginPath();
+        ctx.arc(ox, oy, 3.6, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
       return;
     }
 
@@ -3655,7 +3870,7 @@
   }
 
   function setExtTab(tab) {
-    const t = ["packs", "skills", "agents", "shop", "models", "backends", "proton"].includes(tab) ? tab : "packs";
+    const t = ["packs", "skills", "agents", "shop", "models", "backends", "edge", "proton"].includes(tab) ? tab : "packs";
     state.extTab = t;
     if (dom.extTabs) {
       dom.extTabs.querySelectorAll(".drawer-tab").forEach((btn) => {
@@ -3666,16 +3881,20 @@
     }
     const isModels = t === "models";
     const isBackends = t === "backends";
+    const isEdge = t === "edge";
     const isProton = t === "proton";
-    if (dom.extSearchRow) dom.extSearchRow.hidden = isModels || isBackends || isProton;
-    if (dom.extList) dom.extList.hidden = isModels || isBackends || isProton;
+    if (dom.extSearchRow) dom.extSearchRow.hidden = isModels || isBackends || isEdge || isProton;
+    if (dom.extList) dom.extList.hidden = isModels || isBackends || isEdge || isProton;
     if (dom.extPosturePane) dom.extPosturePane.hidden = !isModels;
     if (dom.extBackendsPane) dom.extBackendsPane.hidden = !isBackends;
+    if (dom.extEdgePane) dom.extEdgePane.hidden = !isEdge;
     if (dom.extProtonPane) dom.extProtonPane.hidden = !isProton;
     if (isModels) {
       loadPosturePlan();
     } else if (isBackends) {
       loadBackendsPane(false);
+    } else if (isEdge) {
+      loadEdgePane(false);
     } else if (isProton) {
       loadProtonSuitePane();
     } else {
@@ -3719,6 +3938,14 @@
       dom.extList.appendChild(empty);
       return;
     }
+    const EXT_PAST_VERBS = {
+      enable: "Enabled",
+      disable: "Disabled",
+      install: "Installed",
+      update: "Updated",
+      remove: "Removed",
+      info: "Info",
+    };
     items.forEach((item) => {
       const card = document.createElement("div");
       card.className = "ext-item-card";
@@ -3726,13 +3953,42 @@
       const name = String(item.name || item.title || id);
       const desc = String(item.description || item.summary || "AitherOS extension");
       const installed = Boolean(item.installed);
-      const enabled = item.enabled !== undefined ? Boolean(item.enabled) : installed;
+      const enabled = item.enabled !== undefined
+        ? Boolean(item.enabled)
+        : (installed && String(item.status || "").toLowerCase() !== "disabled");
       const itemKind = String(item.kind || tab);
       const badgeTxt = installed ? (enabled ? "Installed" : "Disabled") : (item.badge || item.category || "Catalog");
       const metaBits = [item.version ? `v${item.version}` : "", item.source || item.tier || ""].filter(Boolean).join(" · ");
-      const actList = Array.isArray(item.actions) && item.actions.length ? item.actions : [];
-      const actName = actList[0] || (installed ? (enabled ? "disable" : "enable") : (itemKind === "agent" || itemKind === "agents" ? "info" : "install"));
-      const actLabel = actName.charAt(0).toUpperCase() + actName.slice(1);
+      const hasActionsField = Array.isArray(item.actions);
+      const actList = hasActionsField
+        ? item.actions.map((a) => String(a || "").trim().toLowerCase()).filter(Boolean)
+        : [];
+      let actName = "";
+      if (hasActionsField) {
+        if (actList.length > 0) {
+          if (installed) {
+            if (enabled && actList.includes("disable")) actName = "disable";
+            else if (!enabled && actList.includes("enable")) actName = "enable";
+            else if (actList.includes("update")) actName = "update";
+            else if (actList.includes("remove")) actName = "remove";
+            else if (actList.includes("info")) actName = "info";
+            else actName = actList[0];
+          } else {
+            if (actList.includes("install")) actName = "install";
+            else if (actList.includes("info")) actName = "info";
+            else actName = actList[0];
+          }
+        }
+      } else {
+        actName = installed
+          ? (enabled ? "disable" : "enable")
+          : (itemKind === "agent" || itemKind === "agents" ? "info" : "install");
+      }
+      const actLabel = actName ? (actName.charAt(0).toUpperCase() + actName.slice(1)) : "";
+      const isLocalSkill = !actName && (itemKind === "skills" || itemKind === "skill" || String(item.source || "").includes("skills"));
+      const actionHtml = actName
+        ? `<button type="button" class="${installed ? "drawer-ghost-btn" : "drawer-primary-btn"} ext-act-btn">${escapeHtml(actLabel)}</button>`
+        : `<span class="ext-item-meta">${isLocalSkill ? "Local skill" : "Local item"}</span>`;
 
       card.innerHTML = `
         <div class="ext-item-top">
@@ -3744,7 +4000,7 @@
           <span class="ext-item-meta">${escapeHtml(metaBits || itemKind)}</span>
           <div class="brain-hit-actions">
             ${(itemKind === "packs" || itemKind === "pack") && installed ? '<button type="button" class="drawer-ghost-btn ext-project-btn" title="Project Dynamic MCP-to-UI surface &amp; F1-F10 hotbar">✦ UI</button>' : ""}
-            <button type="button" class="${installed ? "drawer-ghost-btn" : "drawer-primary-btn"} ext-act-btn">${escapeHtml(actLabel)}</button>
+            ${actionHtml}
           </div>
         </div>
       `;
@@ -3766,27 +4022,54 @@
         });
       }
       const btn = card.querySelector(".ext-act-btn");
-      btn.addEventListener("click", async () => {
-        btn.disabled = true;
-        btn.textContent = "Working…";
-        const r = await api("/api/extensions/action", {
-          method: "POST",
-          body: JSON.stringify({ kind: itemKind, item_id: id, action: actName }),
+      if (btn && actName) {
+        btn.addEventListener("click", async () => {
+          btn.disabled = true;
+          btn.textContent = "Working…";
+          const r = await api("/api/extensions/action", {
+            method: "POST",
+            body: JSON.stringify({ kind: itemKind, item_id: id, action: actName }),
+          });
+          if (r && r.ok) {
+            if (actName === "info") {
+              const tail = String(r.stdout_tail || r.detail || "").trim();
+              showHearthToast(tail ? `${name}: ${tail.slice(0, 180)}` : `${name}: info ready`);
+              btn.disabled = false;
+              btn.textContent = actLabel;
+            } else {
+              const verb = EXT_PAST_VERBS[actName] || `${actLabel}d`;
+              showHearthToast(`${verb} ${name}`);
+              loadExtensions(state.extTab, state.extQuery);
+            }
+          } else {
+            showHearthToast((r && r.error) || `Could not ${actName} ${name}`);
+            btn.disabled = false;
+            btn.textContent = actLabel;
+          }
         });
-        if (r && r.ok) {
-          showHearthToast(`${actLabel}ed ${name}`);
-          loadExtensions(state.extTab, state.extQuery);
-        } else {
-          showHearthToast((r && r.error) || `Could not ${actName} ${name}`);
-          btn.disabled = false;
-          btn.textContent = actLabel;
-        }
-      });
+      }
       dom.extList.appendChild(card);
     });
   }
 
+  function selectMoLoRASpecialist(sid, notify = true) {
+    const chosen = String(sid || "aithercore/auto").trim() || "aithercore/auto";
+    state.selectedSpecialist = chosen;
+    try {
+      if (window.localStorage) window.localStorage.setItem("hearth.selectedSpecialist", chosen);
+    } catch (_err) {}
+    if (dom.postureSpecialistChips) {
+      dom.postureSpecialistChips.querySelectorAll(".spec-chip").forEach((c) => {
+        c.classList.toggle("active", c.dataset.specialist === chosen);
+      });
+    }
+    if (notify) {
+      showHearthToast(`MoLoRA specialist active: ${chosen}`);
+    }
+  }
+
   async function loadPosturePlan() {
+    selectMoLoRASpecialist(state.selectedSpecialist, false);
     const res = await api("/api/posture");
     if (!res || !res.ok) return;
     const hw = res.hardware || {};
@@ -3850,14 +4133,7 @@
         btn.className = `spec-chip${state.selectedSpecialist === sid ? " active" : ""}`;
         btn.dataset.specialist = sid;
         btn.textContent = sp.verifier_lora_present ? `${shortName} ✓` : shortName;
-        btn.title = `${sid} — ${sp.role || "MoLoRA specialist"}${sp.available === false ? " (standby)" : ""}`;
-        btn.addEventListener("click", () => {
-          state.selectedSpecialist = sid;
-          dom.postureSpecialistChips.querySelectorAll(".spec-chip").forEach((c) => {
-            c.classList.toggle("active", c.dataset.specialist === sid);
-          });
-          showHearthToast(`MoLoRA specialist active: ${sid}`);
-        });
+        btn.title = `${sid} — ${sp.role || "MoLoRA specialist"}${sp.available === false ? " (offline)" : ""}`;
         dom.postureSpecialistChips.appendChild(btn);
       });
     }
@@ -3949,7 +4225,7 @@
       api("/api/proton/mail/inbox?limit=5"),
     ]);
     if (!st) {
-      dom.extProtonPane.innerHTML = '<div class="ext-item-card"><div class="ext-item-name">Proton Suite Standby</div><div class="ext-item-desc">Unable to reach local Proton status endpoint.</div></div>';
+      dom.extProtonPane.innerHTML = '<div class="ext-item-card"><div class="ext-item-name">Proton Suite Offline</div><div class="ext-item-desc">Unable to reach local Proton status endpoint.</div></div>';
       return;
     }
 
@@ -3975,6 +4251,7 @@
     dom.extProtonPane.innerHTML = "";
 
     // 1. Sovereign Overview, Doctor & Launchers
+    const cnt = (v) => (Array.isArray(v) ? v.length : (Number(v) || 0));
     const ov = document.createElement("div");
     ov.className = "ext-item-card";
     ov.innerHTML = `
@@ -3982,7 +4259,7 @@
         <span class="ext-item-name">🛡 Proton Suite · Sovereign Privacy</span>
         <span class="ext-badge">${sodOk ? "SoD Verified" : "SoD Check"}</span>
       </div>
-      <div class="ext-item-desc">${escapeHtml(sod.detail || "AitherSecrets-Mirror != Aither-Breakglass")} · Doctor: ${escapeHtml(doc.status || "ready")} (${Number(doc.warnings || 0)}w / ${Number(doc.errors || 0)}e)</div>
+      <div class="ext-item-desc">${escapeHtml(sod.detail || "AitherSecrets-Mirror != Aither-Breakglass")} · Doctor: ${escapeHtml(doc.status || "ready")} (${cnt(doc.warnings)}w / ${cnt(doc.errors)}e)</div>
       <div class="ext-item-foot">
         <div class="brain-hit-actions">
           <button type="button" class="drawer-primary-btn proton-open-mail">✉ Proton Mail</button>
@@ -4000,7 +4277,7 @@
       const dr = await api("/api/proton/doctor", { method: "POST", body: JSON.stringify({}) });
       b.disabled = false;
       b.textContent = "↻ Doctor";
-      showHearthToast(dr && dr.ok ? `Proton Doctor: ${dr.status || "ok"} (${dr.warnings || 0}w, ${dr.errors || 0}e)` : "Proton Doctor failed");
+      showHearthToast(dr && dr.ok ? `Proton Doctor: ${dr.status || "ok"} (${cnt(dr.warnings)}w, ${cnt(dr.errors)}e)` : "Proton Doctor failed");
       loadProtonSuitePane();
     });
     dom.extProtonPane.appendChild(ov);
@@ -4008,13 +4285,13 @@
     // 2. Mail & Bridge
     const mc = document.createElement("div");
     mc.className = "ext-item-card";
-    const mailBadge = mailRes && mailRes.online ? `${msgs.length} msgs` : (mail.bridge_imap_up ? "Bridge Up" : "Standby");
+    const mailBadge = mailRes && mailRes.online ? `${msgs.length} msgs` : (mail.bridge_imap_up ? "Bridge Up" : "Offline");
     mc.innerHTML = `
       <div class="ext-item-top">
         <span class="ext-item-name">✉ Mail &amp; Proton Bridge</span>
         <span class="ext-badge">${escapeHtml(mailBadge)}</span>
       </div>
-      <div class="ext-item-desc">AitherMail :8205 ${mail.aithermail_up ? "Online" : "Offline"} · IMAP :1143 ${mail.bridge_imap_up ? "Up" : "Standby"} · SMTP :1025 ${mail.bridge_smtp_up ? "Up" : "Standby"}</div>
+      <div class="ext-item-desc">AitherMail :8205 ${mail.aithermail_up ? "Online" : "Offline"} · IMAP :1143 ${mail.bridge_imap_up ? "Up" : "Offline"} · SMTP :1025 ${mail.bridge_smtp_up ? "Up" : "Offline"}</div>
     `;
     dom.extProtonPane.appendChild(mc);
 
@@ -4062,9 +4339,9 @@
     lc.innerHTML = `
       <div class="ext-item-top">
         <span class="ext-item-name">✦ Calendar · VPN · Lumo AI</span>
-        <span class="ext-badge">${vpn.connected ? `VPN ${escapeHtml(vpn.interface || "Up")}` : "VPN Standby"}</span>
+        <span class="ext-badge">${vpn.connected ? `VPN ${escapeHtml(vpn.interface || "Up")}` : "VPN Off"}</span>
       </div>
-      <div class="ext-item-desc">Calendar: ${cal.bridge_available ? "Bridge Ready" : "Web Ready"} · VPN CLI: ${vpn.cli_installed ? "Installed" : "Standby"} · Model: ${escapeHtml(lumoModel)}</div>
+      <div class="ext-item-desc">Calendar: ${cal.bridge_available ? "Bridge Ready" : "Web Ready"} · VPN CLI: ${vpn.cli_installed ? "Installed" : "Not installed"} · Model: ${escapeHtml(lumoModel)}</div>
       <div class="proton-toggle-row">
         <span class="proton-toggle-label">Proton Lumo AI</span>
         <div class="brain-hit-actions">
@@ -4081,6 +4358,104 @@
     dom.extProtonPane.appendChild(lc);
   }
 
+  function formatTokensCompact(n) {
+    const v = Number(n || 0);
+    if (!Number.isFinite(v) || v <= 0) return "0";
+    if (v >= 1000000) return `${(v / 1000000).toFixed(2)}M`;
+    if (v >= 1000) return `${(v / 1000).toFixed(1)}k`;
+    return String(Math.round(v));
+  }
+
+  function updateQuotaSummaryViews(quotaDoc) {
+    if (!quotaDoc || typeof quotaDoc !== "object") return;
+    state.quotaData = quotaDoc;
+    const loc = quotaDoc.local && typeof quotaDoc.local === "object" ? quotaDoc.local : {};
+    const cld = quotaDoc.cloud && typeof quotaDoc.cloud === "object" ? quotaDoc.cloud : {};
+    const locTok = formatTokensCompact(loc.tokens_total || 0);
+    const locReqs = Number(loc.requests_24h || 0);
+    const cloudLive = Boolean(cld.available && cld.spend_usd !== null && cld.spend_usd !== undefined && Number.isFinite(Number(cld.spend_usd)));
+    const cloudLabel = cloudLive
+      ? `$${Number(cld.spend_usd).toFixed(2)}`
+      : (cld.status === "disabled_local_only" ? "Off (Local Only)" : "Offline");
+
+    if (dom.popQuotaSummary) {
+      dom.popQuotaSummary.textContent = `Local: $0.00 (${locTok} tok · ${locReqs} req) · Cloud: ${cloudLabel}`;
+    }
+    if (dom.meshQuotaPill) {
+      dom.meshQuotaPill.textContent = cloudLive
+        ? `$0 on this PC (${locTok} tok) · Cloud $${Number(cld.spend_usd).toFixed(2)}`
+        : `$0 on this PC (${locTok} tok) · Cloud ${cloudLabel}`;
+    }
+    restorePrivacyCaption();
+  }
+
+  function buildQuotaTelemetryCard(quotaDoc) {
+    const q = quotaDoc && typeof quotaDoc === "object" ? quotaDoc : {};
+    const loc = q.local && typeof q.local === "object" ? q.local : {};
+    const cld = q.cloud && typeof q.cloud === "object" ? q.cloud : {};
+    const tq = q.tenant_quota && typeof q.tenant_quota === "object" ? q.tenant_quota : {};
+
+    const locTokens = formatTokensCompact(loc.tokens_total || 0);
+    const locReqs = Number(loc.requests_24h || 0);
+    const tpsStr = Number.isFinite(Number(loc.tokens_per_sec)) && Number(loc.tokens_per_sec) > 0
+      ? `${Number(loc.tokens_per_sec).toFixed(1)} tok/s`
+      : "—";
+    const locModel = String(loc.active_model || "").trim() || "Local model";
+    const locShare = Number.isFinite(Number(loc.local_share_pct)) ? ` · ${Number(loc.local_share_pct).toFixed(0)}% local` : "";
+
+    const cloudLive = Boolean(cld.available && cld.spend_usd !== null && cld.spend_usd !== undefined && Number.isFinite(Number(cld.spend_usd)));
+    const cloudBadgeText = cloudLive
+      ? `$${Number(cld.spend_usd).toFixed(2)} / ${Number(cld.window_hours || 24)}h`
+      : (cld.status === "disabled_local_only" ? "Not active" : "Reporting offline");
+    const cloudValText = cloudLive ? `$${Number(cld.spend_usd).toFixed(2)}` : (cld.status === "disabled_local_only" ? "Local Only" : "Offline");
+
+    const limitUsd = Number.isFinite(Number(cld.limit_usd)) && Number(cld.limit_usd) > 0 ? Number(cld.limit_usd) : 0;
+    const pct = limitUsd > 0 && cloudLive ? Math.min(100, Math.max(0, (Number(cld.spend_usd) / limitUsd) * 100)) : 0;
+    const providers = Array.isArray(cld.providers) ? cld.providers : [];
+    const provSummary = providers.length
+      ? providers.slice(0, 3).map((p) => `${p.provider}: $${Number(p.usd || 0).toFixed(2)}`).join(" · ")
+      : (cloudLive
+        ? `${Number(cld.requests_24h || 0)} reqs · ${formatTokensCompact(cld.tokens_total || 0)} tok`
+        : (cld.status === "disabled_local_only"
+          ? "Cloud egress disabled (local_only posture)"
+          : "Spend reporter unreachable (cloud USD not reported)"));
+
+    const resEntries = tq.available && tq.resources && typeof tq.resources === "object"
+      ? Object.entries(tq.resources).slice(0, 2).map(([k, rv]) => `${k}: ${rv.used ?? 0}/${rv.limit ?? "∞"}`).join(" · ")
+      : "";
+
+    const card = document.createElement("div");
+    card.id = "quota-telemetry-card";
+    card.className = "ext-item-card quota-card";
+    card.innerHTML = `
+      <div class="ext-item-top">
+        <span class="ext-item-name">◎ Usage &amp; Quotas</span>
+        <span class="ext-badge">${escapeHtml(q.routing_mode || "local_first")}</span>
+      </div>
+      <div class="quota-split-grid">
+        <div id="quota-local-col" class="quota-col local">
+          <div class="quota-col-head">
+            <span>Sovereign Local</span>
+            <span class="ext-badge quota-free">$0.00</span>
+          </div>
+          <div class="quota-val">$0.00</div>
+          <div id="quota-local-tokens" class="quota-sub">${escapeHtml(locTokens)} tok · ${locReqs} req/24h${escapeHtml(locShare)}</div>
+          <div id="quota-local-rate" class="quota-sub">${escapeHtml(tpsStr)} · ${escapeHtml(locModel)}</div>
+        </div>
+        <div id="quota-cloud-col" class="quota-col cloud">
+          <div class="quota-col-head">
+            <span>Cloud / BYOK</span>
+            <span id="quota-cloud-badge" class="ext-badge${cloudLive ? "" : " quota-off"}">${escapeHtml(cloudBadgeText)}</span>
+          </div>
+          <div class="quota-val">${escapeHtml(cloudValText)}</div>
+          ${limitUsd > 0 && cloudLive ? `<div class="quota-meter"><div class="quota-meter-fill" style="width:${pct.toFixed(1)}%"></div></div>` : ""}
+          <div id="quota-cloud-detail" class="quota-sub">${escapeHtml(provSummary)}${resEntries ? ` · ${escapeHtml(resEntries)}` : ""}</div>
+        </div>
+      </div>
+    `;
+    return card;
+  }
+
   function updatePopoverBackendBadge(data) {
     if (!dom.popBackendBadge || !data) return;
     const dock = String(data.dock_badge || "").trim();
@@ -4092,19 +4467,183 @@
 
   async function refreshBackendBadgeQuiet() {
     try {
-      const data = await api("/api/backends");
+      const [data, qRes] = await Promise.all([
+        api("/api/backends"),
+        api("/api/quota").catch(() => null),
+      ]);
       if (data && data.ok) updatePopoverBackendBadge(data);
+      if (qRes && qRes.ok) updateQuotaSummaryViews(qRes);
     } catch (_) {
       /* fail-soft */
     }
   }
 
+  function updateEdgeBadge(edgeData) {
+    if (!edgeData) return;
+    state.edgeStatus = edgeData;
+    if (!dom.popEdgeBadge) return;
+    const st = String(edgeData.status || "unreachable").toLowerCase();
+    const live = Number(edgeData.live_count || 0);
+    const tot = Number(edgeData.total_count || 0);
+    if (st === "live") {
+      dom.popEdgeBadge.textContent = `Live (${live}/${tot})`;
+      dom.popEdgeBadge.classList.add("ready");
+    } else if (st === "degraded") {
+      dom.popEdgeBadge.textContent = `Degraded (${live}/${tot})`;
+      dom.popEdgeBadge.classList.remove("ready");
+    } else if (st === "blocked_local_only") {
+      dom.popEdgeBadge.textContent = "Local Only";
+      dom.popEdgeBadge.classList.remove("ready");
+    } else {
+      dom.popEdgeBadge.textContent = "Offline";
+      dom.popEdgeBadge.classList.remove("ready");
+    }
+  }
+
+  async function refreshEdgeBadgeQuiet() {
+    try {
+      const data = await api("/api/edge/status?probe=0");
+      if (data && data.ok) updateEdgeBadge(data);
+    } catch (_) {
+      /* fail-soft */
+    }
+  }
+
+  function renderEdgePane(edgeData, triageRes = null) {
+    if (!dom.extEdgePane) return;
+    if (!edgeData || !edgeData.ok) {
+      dom.extEdgePane.innerHTML = '<div class="ext-item-card"><div class="ext-item-name">Edge Workers Unavailable</div><div class="ext-item-desc">Could not query local edge worker status.</div></div>';
+      return;
+    }
+    updateEdgeBadge(edgeData);
+    const st = String(edgeData.status || "unreachable").toLowerCase();
+    const dotCls = st === "live" ? "live" : (st === "degraded" ? "degraded" : "unreachable");
+    const workers = Array.isArray(edgeData.workers) ? edgeData.workers : [];
+
+    dom.extEdgePane.innerHTML = "";
+
+    const sumCard = document.createElement("div");
+    sumCard.id = "edge-summary-card";
+    sumCard.className = "ext-item-card";
+    sumCard.innerHTML = `
+      <div class="ext-item-top">
+        <span class="ext-item-name"><span class="edge-dot ${escapeHtml(dotCls)}"></span>Cloudflare Edge &amp; Swarm Workers</span>
+        <span class="ext-badge">${escapeHtml(st)}</span>
+      </div>
+      <div class="ext-item-desc">${escapeHtml(edgeData.summary || "Probing edge workers...")}${edgeData.local_only_enforced ? " · Local-only posture active" : ""}</div>
+      <div class="ext-item-foot">
+        <div class="brain-hit-actions">
+          <button type="button" id="btn-edge-probe" class="drawer-primary-btn">↻ Probe</button>
+          <button type="button" id="btn-edge-triage" class="drawer-ghost-btn">✦ Run Triage</button>
+          <button type="button" id="btn-edge-open-web" class="drawer-ghost-btn">Open fairies.space ↗</button>
+        </div>
+      </div>
+    `;
+    sumCard.querySelector("#btn-edge-probe").addEventListener("click", () => loadEdgePane(true));
+    sumCard.querySelector("#btn-edge-triage").addEventListener("click", () => runEdgeTriage("awzeal-swarm10k"));
+    sumCard.querySelector("#btn-edge-open-web").addEventListener("click", () => {
+      invokeNativeAction("app.open", { app: "fairies-web" });
+    });
+    dom.extEdgePane.appendChild(sumCard);
+
+    const triageBox = document.createElement("div");
+    triageBox.id = "edge-triage-result";
+    triageBox.className = "ext-item-card";
+    triageBox.setAttribute("aria-live", "polite");
+    const activeTriage = triageRes || state.lastEdgeTriage;
+    if (activeTriage) {
+      const trOk = Boolean(activeTriage.ok);
+      const trText = trOk
+        ? JSON.stringify(activeTriage.result || activeTriage, null, 2).slice(0, 720)
+        : `${activeTriage.status || "error"}: ${activeTriage.error || "Edge triage failed"}`;
+      triageBox.innerHTML = `
+        <div class="ext-item-top">
+          <span class="ext-item-name">✦ Edge Triage (${escapeHtml(activeTriage.worker || "swarm10k")})</span>
+          <span class="ext-badge">${escapeHtml(trOk ? `HTTP ${activeTriage.http_status || 200} · ${Math.round(Number(activeTriage.latency_ms || 0))}ms` : (activeTriage.status || "failed"))}</span>
+        </div>
+        <div class="edge-triage-box">${escapeHtml(trText)}</div>
+      `;
+    } else {
+      triageBox.innerHTML = `
+        <div class="ext-item-top">
+          <span class="ext-item-name">✦ Edge Triage</span>
+          <span class="ext-badge">Ready</span>
+        </div>
+        <div class="ext-item-desc">Run live WASM Swarm10K/100K triage or probe fairies.space without leaving Hearth.</div>
+      `;
+    }
+    dom.extEdgePane.appendChild(triageBox);
+
+    const listEl = document.createElement("div");
+    listEl.id = "edge-workers-list";
+    listEl.className = "posture-models-list";
+    workers.forEach((w) => {
+      const wst = String(w.status || "unreachable").toLowerCase();
+      const wDot = wst === "live" ? "live" : (wst === "degraded" ? "degraded" : "unreachable");
+      const latTxt = Number.isFinite(Number(w.latency_ms)) && Number(w.latency_ms) > 0
+        ? `${Math.round(Number(w.latency_ms))}ms`
+        : "";
+      const badgeTxt = wst === "live"
+        ? `Live${latTxt ? ` · ${latTxt}` : ""}`
+        : (wst === "blocked_local_only" ? "Local Only" : (wst === "offline_mode" ? "Offline Mode" : (wst === "degraded" ? "Degraded" : "Unreachable")));
+      const metaBits = [w.detail || "", w.colo ? `colo:${w.colo}` : "", w.error ? `err:${w.error}` : ""].filter(Boolean).join(" · ");
+
+      const wCard = document.createElement("div");
+      wCard.className = "ext-item-card edge-worker-card";
+      wCard.innerHTML = `
+        <div class="ext-item-top">
+          <span class="ext-item-name"><span class="edge-dot ${escapeHtml(wDot)}"></span>${escapeHtml(w.label || w.id)}</span>
+          <span class="ext-badge">${escapeHtml(badgeTxt)}</span>
+        </div>
+        <div class="ext-item-desc">${escapeHtml(w.url || "")}${metaBits ? ` · ${escapeHtml(metaBits)}` : ""}</div>
+        <div class="ext-item-foot">
+          <span class="ext-item-meta">${escapeHtml(w.id)}</span>
+          <button type="button" class="drawer-ghost-btn edge-worker-triage-btn">${w.id === "fairies-space" ? "Health Check" : "Run Triage"}</button>
+        </div>
+      `;
+      wCard.querySelector(".edge-worker-triage-btn").addEventListener("click", () => runEdgeTriage(w.id));
+      listEl.appendChild(wCard);
+    });
+    dom.extEdgePane.appendChild(listEl);
+  }
+
+  async function loadEdgePane(probe = true) {
+    if (!dom.extEdgePane) return;
+    dom.extEdgePane.innerHTML = `<div class="ext-item-card"><div class="ext-item-desc">${probe ? "Probing Cloudflare edge workers…" : "Loading edge worker posture…"}</div></div>`;
+    const data = await api(probe ? "/api/edge/status?probe=1" : "/api/edge/status?probe=0");
+    renderEdgePane(data);
+  }
+
+  async function runEdgeTriage(workerId = "awzeal-swarm10k") {
+    const mode = workerId === "fairies-space" ? "health" : "triage";
+    showHearthToast(`Running edge triage (${workerId})…`);
+    const res = await api("/api/edge/triage", {
+      method: "POST",
+      body: JSON.stringify({ worker: workerId, mode, query: "hearth showcase triage" }),
+    });
+    state.lastEdgeTriage = res;
+    if (res && res.ok) {
+      showHearthToast(`Edge triage live: ${workerId}`);
+    } else {
+      showHearthToast((res && (res.error || res.status)) || `Edge triage unavailable (${workerId})`);
+    }
+    const statusData = state.edgeStatus || await api("/api/edge/status?probe=1");
+    renderEdgePane(statusData, res);
+  }
+
   async function loadBackendsPane(probeAll = false) {
     if (!dom.extBackendsPane) return;
-    dom.extBackendsPane.innerHTML = `<div class="ext-item-card"><div class="ext-item-desc">${probeAll ? "Probing local & cloud model runtimes…" : "Loading model backends…"}</div></div>`;
-    const data = await api(probeAll ? "/api/backends?probe=1" : "/api/backends");
+    dom.extBackendsPane.innerHTML = `<div class="ext-item-card"><div class="ext-item-desc">${probeAll ? "Probing local & cloud model runtimes…" : "Loading model backends & quota…"}</div></div>`;
+    const [data, quotaRes] = await Promise.all([
+      api(probeAll ? "/api/backends?probe=1" : "/api/backends"),
+      api(`/api/quota${probeAll ? "?force=1" : ""}`).catch(() => null),
+    ]);
+    if (quotaRes && quotaRes.ok) {
+      updateQuotaSummaryViews(quotaRes);
+    }
     if (!data || !data.ok) {
-      dom.extBackendsPane.innerHTML = '<div class="ext-item-card"><div class="ext-item-name">Backends Standby</div><div class="ext-item-desc">Could not load local/cloud backend roster.</div></div>';
+      dom.extBackendsPane.innerHTML = '<div class="ext-item-card"><div class="ext-item-name">Backends Unavailable</div><div class="ext-item-desc">Could not load local/cloud backend roster.</div></div>';
+      if (quotaRes && quotaRes.ok) dom.extBackendsPane.prepend(buildQuotaTelemetryCard(quotaRes));
       return;
     }
     updatePopoverBackendBadge(data);
@@ -4123,6 +4662,7 @@
         ];
 
     dom.extBackendsPane.innerHTML = "";
+    dom.extBackendsPane.appendChild(buildQuotaTelemetryCard(quotaRes || state.quotaData || (state.telemetry && state.telemetry.quota)));
 
     // 1. Routing Mode + Fallback Control Card
     const ctrl = document.createElement("div");
@@ -4383,7 +4923,7 @@
       runWebSearch(q, false);
     } else if (dom.brainResults) {
       const hint = t === "search"
-        ? "Enter a query to search the live web locally via AitherSearch (:8114) with 1-click Obscura browse & Save to Brain."
+        ? "Enter a query to search the web locally with 1-click browse & Save to Brain."
         : "Enter a research question to run autonomous multi-source synthesis and save findings directly to Personal or Company Brain.";
       dom.brainResults.innerHTML = `<div class="brain-hit-card"><div class="ext-item-name">${t === "search" ? "Local Web Search Ready" : "Deep Research Engine Ready"}</div><div class="ext-item-desc">${escapeHtml(hint)}</div></div>`;
     }
@@ -4413,13 +4953,11 @@
   async function requestPromoteToCompany(item) {
     const isResearch = Boolean(item.isResearch);
     state.pendingPromote = { ...item, isResearch, promoteToken: "", resolvedMemoryId: item.memoryId || "" };
-    if (dom.extDrawer) dom.extDrawer.hidden = true;
-    if (dom.brainDrawer) dom.brainDrawer.hidden = false;
     if (dom.brainConfirmDesc) {
       dom.brainConfirmDesc.textContent = `${item.title || "Space"} — ${String(item.content || "").slice(0, 140)}`;
     }
     if (dom.brainConfirmBar) dom.brainConfirmBar.hidden = false;
-    bumpActivity();
+    await openBrainDrawer("memory");
     // Step 1 of two-step fail-closed promotion: acquire bound single-use promote_token (HTTP 428)
     const endpoint = isResearch ? "/api/research/save-to-brain" : "/api/brain/promote";
     const step1Body = isResearch
@@ -4589,7 +5127,7 @@
     if (!results.length) {
       const empty = document.createElement("div");
       empty.className = "brain-hit-card";
-      empty.innerHTML = `<div class="ext-item-name">${res && res.source === "offline" ? "Local Search Standby" : "No web results"}</div><div class="ext-item-desc">${escapeHtml((res && res.error) || "Start aither-search.service (:8114) or aither-nexus.service (:8225) for live local web search.")}</div>`;
+      empty.innerHTML = `<div class="ext-item-name">${res && res.source === "offline" ? "Local Search Offline" : "No web results"}</div><div class="ext-item-desc">${escapeHtml((res && res.error) || "Start local search or Nexus service for live web search.")}</div>`;
       dom.brainResults.appendChild(empty);
       return;
     }
@@ -4781,7 +5319,7 @@
       <div class="brain-hit-card">
         <div class="ext-item-top">
           <span class="ext-item-name">◈ Local Code Graph (awgraph)</span>
-          <span class="ext-badge">${res && res.ok ? "Indexed" : "Standby"}</span>
+          <span class="ext-badge">${res && res.ok ? "Indexed" : "Offline"}</span>
         </div>
         <div class="ext-item-desc">${escapeHtml(summary)}</div>
       </div>
@@ -4881,6 +5419,29 @@
   if (dom.btnExtRefresh) dom.btnExtRefresh.addEventListener("click", () => loadExtensions(state.extTab, state.extQuery));
   if (dom.btnPostureAutoTune) dom.btnPostureAutoTune.addEventListener("click", () => autoTunePosture(false));
   if (dom.btnPostureDryRun) dom.btnPostureDryRun.addEventListener("click", () => autoTunePosture(true));
+  if (dom.postureSpecialistChips) {
+    selectMoLoRASpecialist(state.selectedSpecialist, false);
+    dom.postureSpecialistChips.addEventListener("click", (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest(".spec-chip[data-specialist]") : null;
+      if (btn) selectMoLoRASpecialist(btn.dataset.specialist, true);
+    });
+  }
+  if (window.hearthNative) {
+    if (document.documentElement && document.documentElement.dataset) {
+      document.documentElement.dataset.hearthNative = "1";
+    }
+    const wcEl = document.querySelector(".hearth-win-controls");
+    if (wcEl) {
+      wcEl.hidden = true;
+      if (wcEl.style) wcEl.style.display = "none";
+    }
+    document.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && String(e.key || "").toLowerCase() === "w") {
+        e.preventDefault();
+        if (typeof e.stopImmediatePropagation === "function") e.stopImmediatePropagation();
+      }
+    }, true);
+  }
   if (dom.brainTabs) {
     dom.brainTabs.addEventListener("click", (e) => {
       const btn = e.target.closest("[data-brain-tab]");
@@ -4967,6 +5528,7 @@
       else if (cmd === "reset-seed") resetToEmptySeed();
       else if (cmd === "open-extensions") openExtensionsDrawer();
       else if (cmd === "open-backends") openExtensionsDrawer("backends");
+      else if (cmd === "open-edge") openExtensionsDrawer("edge");
       else if (cmd === "open-proton") openExtensionsDrawer("proton");
       else if (cmd === "open-brain") openBrainDrawer();
       else if (cmd === "toggle-mesh") setScene(effectiveScene() === "mesh" ? (state.cards.length ? "cards" : "seed") : "mesh");
@@ -5043,22 +5605,6 @@
     invokeNativeAction("control-center", {});
   });
 
-  const btnHpcSpaces = document.getElementById("btn-hpc-spaces");
-  if (btnHpcSpaces) {
-    btnHpcSpaces.addEventListener("click", () => {
-      if (typeof plantStarters === "function") {
-        plantStarters();
-      } else {
-        setScene("cards");
-      }
-    });
-  }
-  const btnHpcMesh = document.getElementById("btn-hpc-mesh");
-  if (btnHpcMesh) {
-    btnHpcMesh.addEventListener("click", () => {
-      setScene(effectiveScene() === "mesh" ? (state.cards.length ? "cards" : "seed") : "mesh");
-    });
-  }
   const APP_TOAST_LABELS = {
     gobbonet: "Opening GobboNet Family Chat…",
     browser: "Opening Web Browser…",
@@ -5269,25 +5815,10 @@
       showHearthToast(APP_TOAST_LABELS["veil-model-forge"]);
     });
   }
-  const btnHpcWeb = document.getElementById("btn-hpc-web");
-  if (btnHpcWeb) {
-    btnHpcWeb.addEventListener("click", () => {
-      invokeNativeAction("app.open", { app: "fairies-web" });
-      showHearthToast(APP_TOAST_LABELS["fairies-web"]);
-    });
-  }
-  const btnHpcOps = document.getElementById("btn-hpc-ops");
-  if (btnHpcOps) {
-    btnHpcOps.addEventListener("click", () => {
-      invokeNativeAction("app.open", { app: "veil-fleet" });
-      showHearthToast(APP_TOAST_LABELS["veil-fleet"]);
-    });
-  }
-  const btnHpcSwarm = document.getElementById("btn-hpc-swarm");
-  if (btnHpcSwarm) {
-    btnHpcSwarm.addEventListener("click", () => {
-      invokeNativeAction("app.open", { app: "swarm-board" });
-      showHearthToast(APP_TOAST_LABELS["swarm-board"]);
+  const btnHpcEdge = document.getElementById("btn-hpc-edge");
+  if (btnHpcEdge) {
+    btnHpcEdge.addEventListener("click", () => {
+      openExtensionsDrawer("edge");
     });
   }
   setInterval(() => {
@@ -5478,7 +6009,8 @@
     ctxTargetInput = editable || null;
     ctxTargetCardId = cardEl ? String(cardEl.dataset.cardId || cardEl.getAttribute("data-id") || "") : "";
 
-    const curStage = String(state.activeTheme || (state.shellProfile && state.shellProfile.stage) || "hearth").toLowerCase();
+    const shellStage = String((state.shellProfile && state.shellProfile.stage) || "").toLowerCase();
+    const curStage = shellStage === "zen" ? "zen" : String(state.activeTheme || shellStage || "hearth").toLowerCase();
     const isHome = curStage === "hearth";
     const parts = [];
 
@@ -5544,7 +6076,7 @@
       <button type="button" class="hearth-ctx-mode${curStage === "aitheros" ? " active" : ""}" data-ctx-mode="aitheros">AitherOS</button>
       <button type="button" class="hearth-ctx-mode${curStage === "uprizeos" ? " active" : ""}" data-ctx-mode="uprizeos">UprizeOS</button>
       <button type="button" class="hearth-ctx-mode${curStage === "fairies" ? " active" : ""}" data-ctx-mode="fairies">FAIRIES</button>
-      <button type="button" class="hearth-ctx-mode" data-ctx-mode="zen">Zen</button>
+      <button type="button" class="hearth-ctx-mode${curStage === "zen" ? " active" : ""}" data-ctx-mode="zen">Zen</button>
     </div>`);
     if (curStage === "fairies") {
       parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="fairies-hpc"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">⚡</span>FAIRIES HPC Spec &amp; Estimator (/hpc)</span></button>`);
@@ -5681,7 +6213,9 @@
       } else if (act === "record") {
         invokeNativeAction("app.open", { app: "record" });
       } else if (act === "drive") {
+        setComposerMode("drive");
         dispatchDriveAction("toggle");
+        if (dom.promptInput) dom.promptInput.focus();
       } else if (act === "brain") {
         openBrainDrawer();
       } else if (act === "fairies-hpc") {
@@ -5707,6 +6241,7 @@
   initSwarmMotes(48);
   hydrateFromServer(false);
   refreshBackendBadgeQuiet();
+  refreshEdgeBadgeQuiet();
   setInterval(() => {
     if (!isAnimationPaused()) {
       refreshTelemetry();

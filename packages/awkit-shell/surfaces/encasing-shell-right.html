@@ -33,7 +33,7 @@
   }
   .icon-btn { padding: 4px 8px; border-radius: 7px; color: #8A94B0; border: 1px solid transparent; }
   .icon-btn:hover { background: #141824; color: #FFF; border-color: #1E2433; }
-  .tabs { display: grid; grid-template-columns: repeat(7, 1fr); gap: 3px; }
+  .tabs { display: grid; grid-template-columns: repeat(8, 1fr); gap: 3px; }
   .tab {
     background: #0C0E13; border: 1px solid #1E2433; border-radius: 7px;
     padding: 5px 2px; color: #8A94B0; font-weight: 600; font-size: 10.5px;
@@ -224,7 +224,7 @@
       <button type="button" class="action-btn" data-cmd="app.artcraft" data-suite="artcraft" title="ArtCraft AI Creative Studio (:12345)">✦ ArtCraft</button>
     </div>
     <div class="thread" id="thread">
-      <div class="msg sys">✦ AitherOS awcopilot active. Ask Aither below, use @agent /skill or /aw &lt;verb&gt;, click 🎙 Dictate to speak into any Windows app with real-time awzeal AI cleanup, or link another device.</div>
+      <div class="msg sys">✦ AitherOS awcopilot active. Ask Aither below, use @agent /skill or /aw &lt;verb&gt;, click 🎙 Dictate to speak into any focused app with real-time awzeal AI cleanup, or link another device.</div>
     </div>
     <div class="row" style="align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px;">
       <label class="chk"><input type="checkbox" id="speakChk" /> Speak replies</label>
@@ -260,7 +260,7 @@
         <button type="button" class="action-btn" data-cmd="shell.fleet-checkin">↻ Fleet Sync Now</button>
       </div>
       <div class="row">
-        <button type="button" class="action-btn" data-cmd="app.aether-beadspace">✦ Aither BeadSpace</button>
+        <button type="button" class="action-btn" data-cmd="app.aither-beadspace">✦ Aither BeadSpace</button>
         <button type="button" class="action-btn" data-cmd="app.business">◈ Business Desk</button>
       </div>
       <div class="row">
@@ -271,14 +271,43 @@
     </div>
 
     <div class="sec">FUSION ROUTING &amp; MODEL POSTURE</div>
-    <div class="card" style="gap:6px;">
-      <div class="pill-grid">
-        <button type="button" class="mdm-pill" data-cmd="fusion.preset:sovereign">Sovereign ($0)</button>
-        <button type="button" class="mdm-pill active" data-cmd="fusion.preset:balanced">Balanced</button>
-        <button type="button" class="mdm-pill" data-cmd="fusion.preset:max">Max</button>
+    <div class="card" style="gap:6px;" id="modelRoutingCard">
+      <div class="pill-grid" id="routingModePills">
+        <button type="button" class="mdm-pill" data-route-mode="local_only">Local Only</button>
+        <button type="button" class="mdm-pill" data-route-mode="local_first">Local First</button>
+        <button type="button" class="mdm-pill" data-route-mode="hybrid_fusion">Hybrid</button>
+        <button type="button" class="mdm-pill" data-route-mode="cloud_primary">Cloud Primary</button>
+      </div>
+      <div class="pill-grid" id="fusionPresetPills">
+        <button type="button" class="mdm-pill" data-fusion-preset="sovereign" data-cmd="fusion.preset:sovereign">Sovereign ($0)</button>
+        <button type="button" class="mdm-pill" data-fusion-preset="balanced" data-cmd="fusion.preset:balanced">Balanced</button>
+        <button type="button" class="mdm-pill" data-fusion-preset="max" data-cmd="fusion.preset:max">Max</button>
         <button type="button" class="mdm-pill" data-cmd="shell.model-posture">Posture ▾</button>
       </div>
-      <div class="muted">Tier 0: AitherZeal-35B · Tier 1: DeepSeek 4.1 / AitherApex · Tier 2: Gemini 4</div>
+      <div class="muted mono" id="modelRouteSummary">Probing model route…</div>
+      <div class="pill-grid" id="modelHealthPills"></div>
+    </div>
+
+    <div class="sec">USAGE &amp; QUOTAS</div>
+    <div class="card" style="gap:6px;" id="quotaCard">
+      <div class="row" style="align-items:center;justify-content:space-between;">
+        <span class="mono" id="quotaLocalLbl">Local: $0.00 · checking…</span>
+        <button type="button" class="btn-xs" id="quotaRefreshBtn">↻</button>
+      </div>
+      <div class="muted mono" id="quotaCloudLbl">Cloud/BYOK: checking…</div>
+    </div>
+
+    <div class="sec">CLOUDFLARE EDGE WORKERS</div>
+    <div class="card" style="gap:6px;" id="edgeWorkersCard">
+      <div class="row" style="align-items:center;justify-content:space-between;">
+        <span class="muted mono" id="edgeSummaryLbl">Checking Cloudflare Workers…</span>
+        <div style="display:flex;gap:4px;">
+          <button type="button" class="btn-xs" id="edgeRefreshBtn">↻</button>
+          <button type="button" class="btn-xs accent" id="edgeTriageBtn">Triage</button>
+        </div>
+      </div>
+      <div class="pill-grid" id="edgeWorkerPills"></div>
+      <div class="muted mono" id="edgeTriageStatus"></div>
     </div>
 
     <div class="sec">ADMIN &amp; AW* STACK OPERATIONS</div>
@@ -356,7 +385,23 @@
       <div class="card muted">Loading live sessions…</div>
     </div>
 
-    <div class="sec" id="harnessSwarmsTitle">SWARMS (0)</div>
+    <div class="sec" id="harnessSwarmsTitle">SWARMS &amp; MICROAGENT DISPATCH (0)</div>
+    <div class="card" style="gap:6px;" id="swarmDispatchCard">
+      <div class="row">
+        <select id="swarmLaneSel" title="Select microagent swarm lane">
+          <option value="awsh">awsh (:8362)</option>
+          <option value="fusion">fusion (:8150)</option>
+          <option value="microsec">microsec (:8240)</option>
+          <option value="swarm10k">Swarm10K Edge</option>
+          <option value="swarm100k">Swarm100K Edge</option>
+          <option value="awdive">awdive (:9452)</option>
+        </select>
+        <input type="text" id="swarmGoalInput" placeholder="Swarm goal or triage target…" />
+        <button type="button" class="btn-xs accent" id="swarmDispatchBtn" style="padding:5px 9px;">Dispatch</button>
+      </div>
+      <div class="pill-grid" id="swarmTelemetryPills"></div>
+      <div class="muted mono" id="swarmDispatchStatus">Ready for microagent swarm dispatch.</div>
+    </div>
     <div id="harnessSwarmsList" style="display:flex;flex-direction:column;gap:5px;">
       <div class="card muted">No active swarms.</div>
     </div>
@@ -437,8 +482,8 @@
 
   <!-- TAB 5: NOTES -->
   <div class="pane" id="pane-notes">
-    <textarea id="notesBox" placeholder="Obsidian scratchpad — auto-saved to ~/.aither/notes.md…"></textarea>
-    <div class="muted" id="notesStatus">Auto-saved to ~/.aither/notes.md</div>
+    <textarea id="notesBox" placeholder="Obsidian scratchpad — auto-saved to local notes…"></textarea>
+    <div class="muted" id="notesStatus">Auto-saved to local notes (~/.aither/notes.md)</div>
   </div>
 </div>
 <script>
@@ -509,6 +554,20 @@
     }
   }
 
+  function webRelayHeaders(extra = {}) {
+    let tok = "";
+    try {
+      tok = new URLSearchParams(location.search).get("token")
+        || sessionStorage.getItem("aither_bridge_token")
+        || localStorage.getItem("aither_bridge_token")
+        || "";
+    } catch {}
+    return {
+      ...extra,
+      ...(tok ? { Authorization: `Bearer ${tok}` } : {}),
+    };
+  }
+
   async function refreshRelayPane() {
     const buddyEl = document.getElementById("relayBuddySummary");
     const feedEl = document.getElementById("relayFeed");
@@ -517,7 +576,11 @@
     try {
       const req = (route, opts) => (typeof api.relayRequest === "function"
         ? api.relayRequest(route, opts).catch(() => null)
-        : fetch(`http://127.0.0.1:47931${route}`, opts).then((r) => r.json()).catch(() => null));
+        : fetch(`http://127.0.0.1:47931${route}`, { ...opts, headers: webRelayHeaders(opts?.headers || {}) })
+          .then(async (r) => {
+            if (r.status === 401 || r.status === 403) return { ok: false, error: `HTTP ${r.status} — attach bridge token or open in Desk` };
+            return r.json().catch(() => ({ ok: r.ok }));
+          }).catch(() => null));
       const [bRes, mRes] = await Promise.all([
         req("/business/relay/buddies", { method: "GET" }),
         req(`/business/relay/messages?channel=${encodeURIComponent(ch)}&limit=25`, { method: "GET" }),
@@ -560,11 +623,16 @@
       if (typeof api.relayRequest === "function") {
         await api.relayRequest("/business/relay/messages", { method: "POST", body: { channel: ch, content: text } });
       } else {
-        await fetch("http://127.0.0.1:47931/business/relay/messages", {
+        const r = await fetch("http://127.0.0.1:47931/business/relay/messages", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: webRelayHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify({ channel: ch, content: text }),
         });
+        if (r.status === 401 || r.status === 403) {
+          const buddyEl = document.getElementById("relayBuddySummary");
+          if (buddyEl) buddyEl.textContent = `Relay write requires Desk IPC or Bearer token (HTTP ${r.status})`;
+          return;
+        }
       }
       await refreshRelayPane();
     } catch {}
@@ -1390,16 +1458,182 @@
   spawnBtn?.addEventListener("click", () => void doQuickSpawn());
   spawnPromptInput?.addEventListener("keydown", (e) => { if (e.key === "Enter") void doQuickSpawn(); });
 
+  function renderModelRouting(snap) {
+    if (!snap || typeof snap !== "object") return;
+    const mode = String(snap.routing_mode || "local_first");
+    const preset = String(snap.fusion_preset || "sovereign");
+    document.querySelectorAll("#routingModePills [data-route-mode]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.routeMode === mode);
+    });
+    document.querySelectorAll("#fusionPresetPills [data-fusion-preset]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.fusionPreset === preset);
+    });
+    const sum = document.getElementById("modelRouteSummary");
+    if (sum) {
+      const r = snap.route || {};
+      sum.textContent = r.selected_model
+        ? `Route: ${r.selected_model} · ${r.selected_endpoint || "local"} (${r.task_class || "ui_synthesis"})`
+        : `Mode: ${mode} · Preset: ${preset}`;
+    }
+    const pills = document.getElementById("modelHealthPills");
+    if (pills) {
+      pills.innerHTML = "";
+      const health = snap.health && typeof snap.health === "object" ? snap.health : {};
+      const keys = Object.keys(health);
+      if (!keys.length) {
+        const sp = document.createElement("span");
+        sp.className = "muted";
+        sp.textContent = "Endpoints ready (no active cooldowns)";
+        pills.appendChild(sp);
+      } else {
+        for (const k of keys) {
+          const st = health[k] || {};
+          const badge = document.createElement("span");
+          badge.className = `badge ${st.inCooldown ? "st-waiting" : "daemon-up"}`;
+          const ema = st.emaMs != null ? `${Math.round(st.emaMs)}ms` : "—";
+          badge.textContent = `${k}: ${st.inCooldown ? "cooldown" : ema}`;
+          pills.appendChild(badge);
+        }
+      }
+    }
+  }
+
+  async function refreshModelRouting() {
+    try {
+      const snap = await api.getModelRoute?.();
+      if (snap) renderModelRouting(snap);
+    } catch {}
+  }
+
+  document.querySelectorAll("#routingModePills [data-route-mode]").forEach((b) => {
+    b.addEventListener("click", async () => {
+      const routingMode = b.dataset.routeMode;
+      const next = await api.setModelRoute?.({ routingMode }).catch(() => null);
+      if (next) renderModelRouting(next);
+    });
+  });
+  document.querySelectorAll("#fusionPresetPills [data-fusion-preset]").forEach((b) => {
+    b.addEventListener("click", async () => {
+      const fusionPreset = b.dataset.fusionPreset;
+      const next = await api.setModelRoute?.({ fusionPreset }).catch(() => null);
+      if (next) renderModelRouting(next);
+    });
+  });
+
+  async function refreshQuotaStatus() {
+    const localEl = document.getElementById("quotaLocalLbl");
+    const cloudEl = document.getElementById("quotaCloudLbl");
+    try {
+      const q = await api.getQuotaStatus?.();
+      if (!q) return;
+      if (localEl && q.local) {
+        const parts = [`Local: $0.00`, `${Number(q.local.requests || 0)} reqs`];
+        if (q.local.tokens) parts.push(`${Number(q.local.tokens)} tok`);
+        if (q.local.rate_tps) parts.push(`${Number(q.local.rate_tps).toFixed(1)} tok/s`);
+        if (q.local.quota_remaining != null) parts.push(`rem ${q.local.quota_remaining}`);
+        localEl.textContent = parts.join(" · ");
+      }
+      if (cloudEl && q.cloud) {
+        if (q.cloud.ok) {
+          cloudEl.textContent = `Cloud/BYOK: $${Number(q.cloud.total_usd || 0).toFixed(2)} · ${Number(q.cloud.requests || 0)} reqs${q.cloud.stale ? " (cached)" : ""}`;
+        } else {
+          cloudEl.textContent = `Cloud/BYOK: ${q.cloud.reason || "unavailable"}`;
+        }
+      }
+    } catch {}
+  }
+
+  async function refreshEdgeWorkers() {
+    const sum = document.getElementById("edgeSummaryLbl");
+    const pills = document.getElementById("edgeWorkerPills");
+    try {
+      const res = await api.getEdgeStatus?.();
+      if (!res || !Array.isArray(res.workers)) return;
+      if (sum) {
+        const up = res.workers.filter((w) => w.ok).length;
+        sum.textContent = res.routing_mode === "local_only"
+          ? "Edge blocked (local_only)"
+          : `${up}/${res.workers.length} Workers live`;
+      }
+      if (pills) {
+        pills.innerHTML = "";
+        for (const w of res.workers) {
+          const b = document.createElement("span");
+          b.className = `badge ${w.ok ? "daemon-up" : "daemon-off"}`;
+          b.textContent = `${w.label || w.id}: ${w.status || "unreachable"}`;
+          if (w.reason) b.title = w.reason;
+          pills.appendChild(b);
+        }
+      }
+    } catch {}
+  }
+
+  async function runEdgeTriageAction() {
+    const statusEl = document.getElementById("edgeTriageStatus");
+    if (statusEl) statusEl.textContent = "Running edge triage…";
+    try {
+      const res = await api.runEdgeTriage?.({ worker: "awzeal-swarm10k", target: "desk-c2" });
+      if (statusEl) {
+        statusEl.textContent = res?.ok
+          ? `Edge triage OK (${res.worker}, ${res.latency_ms ?? 0}ms)`
+          : `Edge triage ${res?.status || "failed"}: ${res?.reason || res?.error || "unreachable"}`;
+      }
+    } catch (e) {
+      if (statusEl) statusEl.textContent = `Edge triage error: ${String(e)}`;
+    }
+  }
+
+  document.getElementById("quotaRefreshBtn")?.addEventListener("click", () => void refreshQuotaStatus());
+  document.getElementById("edgeRefreshBtn")?.addEventListener("click", () => void refreshEdgeWorkers());
+  document.getElementById("edgeTriageBtn")?.addEventListener("click", () => void runEdgeTriageAction());
+
+  function renderSwarmTelemetry(tel) {
+    const box = document.getElementById("swarmTelemetryPills");
+    if (!box || !tel || !tel.lanes) return;
+    box.innerHTML = "";
+    for (const lane of Object.values(tel.lanes)) {
+      const b = document.createElement("span");
+      b.className = `badge ${lane.ok ? "daemon-up" : "daemon-off"}`;
+      b.textContent = `${lane.lane}: ${lane.status || "unreachable"}`;
+      if (lane.reason) b.title = lane.reason;
+      box.appendChild(b);
+    }
+  }
+
+  async function doDispatchSwarm() {
+    const lane = String(document.getElementById("swarmLaneSel")?.value || "awsh");
+    const goalInput = document.getElementById("swarmGoalInput");
+    const statusEl = document.getElementById("swarmDispatchStatus");
+    const goal = String(goalInput?.value || "").trim();
+    if (!goal) {
+      if (statusEl) statusEl.textContent = "Enter a swarm goal first.";
+      return;
+    }
+    if (statusEl) statusEl.textContent = `Dispatching ${lane}…`;
+    const res = await api.dispatchSwarm?.({ lane, goal }).catch((e) => ({ ok: false, error: String(e) }));
+    if (res && res.ok) {
+      if (goalInput) goalInput.value = "";
+      if (statusEl) statusEl.textContent = `Dispatched ${lane} (${res.status || "ok"})`;
+      void refreshHarness(false);
+    } else if (statusEl) {
+      statusEl.textContent = `${lane} ${res?.status || "failed"}: ${res?.reason || res?.error || "unreachable"}`;
+    }
+  }
+  document.getElementById("swarmDispatchBtn")?.addEventListener("click", () => void doDispatchSwarm());
+  document.getElementById("swarmGoalInput")?.addEventListener("keydown", (e) => { if (e.key === "Enter") void doDispatchSwarm(); });
+
   async function refreshHarness(forceAwProbe) {
     try {
-      const [h, s, sw] = await Promise.all([
+      const [h, s, sw, swarmTel] = await Promise.all([
         api.getHarnessHealth?.().catch(() => null),
         api.listHarnessSessions?.().catch(() => null),
         api.listSwarms?.().catch(() => null),
+        api.getSwarmTelemetry?.().catch(() => null),
       ]);
       renderHarnessHealth(h);
       renderHarnessSessions(s);
       renderHarnessSwarms(sw);
+      if (swarmTel) renderSwarmTelemetry(swarmTel);
       if (forceAwProbe || !lastAwProbe) {
         const probe = await api.probeAwStack?.().catch(() => null);
         if (probe) renderAwStack(probe);
@@ -1423,6 +1657,9 @@
           ? procs.map((p) => `${String(p.pid).padStart(6)}  ${String(p.mb).padStart(5)}M  ${p.name}`).join("\n")
           : "No process rows";
       }
+      void refreshModelRouting();
+      void refreshQuotaStatus();
+      void refreshEdgeWorkers();
       const p = await api.getPulse?.();
       const fc = document.getElementById("fleetCard");
       if (p && Array.isArray(p.hosts) && p.hosts.length) {

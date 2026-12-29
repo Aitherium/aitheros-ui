@@ -230,11 +230,15 @@
     el.addEventListener("click", () => {
       const cmd = el.getAttribute("data-cmd");
       const url = el.getAttribute("data-url");
-      if (api.run) {
+      if (typeof api.run === "function") {
         const r = api.run(cmd);
-        if (url && r && typeof r.catch === "function") r.catch(() => api.openUrl ? api.openUrl(url) : (api.openExternal ? api.openExternal(url) : window.open(url, "_blank")));
+        if (url && r && typeof r.catch === "function") {
+          r.catch(() => (typeof api.openUrl === "function" ? api.openUrl(url) : (typeof api.openExternal === "function" ? api.openExternal(url) : window.open(url, "_blank"))));
+        }
       } else if (url) {
-        window.open(url, "_blank");
+        if (typeof api.openUrl === "function") api.openUrl(url);
+        else if (typeof api.openExternal === "function") api.openExternal(url);
+        else window.open(url, "_blank");
       }
     });
   });

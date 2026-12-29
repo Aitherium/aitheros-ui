@@ -802,6 +802,14 @@ function createBridgeServer({
   // renders a full-body frame per character for the content rater;
   // GET /roster/capture reports progress. Null = route absent (404).
   rosterCaptureHandler = null,
+  // D2 Showcase & Steering routes (null = 404 for test isolation):
+  // GET|POST /models/route, GET /os/state, POST /os/control, GET /quota,
+  // GET /edge/status, POST /edge/triage, GET /swarms/telemetry, POST /swarms/dispatch.
+  modelRouteHandler = null,
+  osControlHandler = null,
+  quotaHandler = null,
+  edgeHandler = null,
+  microSwarmHandler = null,
   // undefined = resolve from env/file at start; null = none configured (mutators 503).
   bridgeToken = undefined,
   // "auto" binds Windows vEthernet (WSL) adapter(s) alongside 127.0.0.1 (never 0.0.0.0/LAN);
@@ -2546,6 +2554,122 @@ function createBridgeServer({
         .then((body) => swarmHandler({ ...(body && typeof body === "object" ? body : {}), action: String((body && body.action) || url.pathname.split("/")[2] || "") }))
         .then(done, fail);
       return;
+    }
+
+    if (
+      request.url === "/models/route" || request.url.startsWith("/models/route?")
+      || request.url === "/os/state" || request.url.startsWith("/os/state?")
+      || request.url === "/os/control" || request.url.startsWith("/os/control?")
+      || request.url === "/quota" || request.url.startsWith("/quota?")
+      || request.url === "/edge/status" || request.url.startsWith("/edge/status?")
+      || request.url === "/edge/triage" || request.url.startsWith("/edge/triage?")
+      || request.url === "/swarms/telemetry" || request.url.startsWith("/swarms/telemetry?")
+      || request.url === "/swarms/dispatch" || request.url.startsWith("/swarms/dispatch?")
+    ) {
+      if (!deskOriginAllowed(origin)) {
+        response.writeHead(403);
+        response.end();
+        return;
+      }
+      const url = new URL(request.url, "http://127.0.0.1");
+      const cors = origin ? { "access-control-allow-origin": origin, vary: "Origin" } : {};
+      if (request.method === "OPTIONS") {
+        response.writeHead(204, {
+          ...cors,
+          "access-control-allow-methods": "GET, POST, OPTIONS",
+          "access-control-allow-headers": "content-type, authorization",
+        });
+        response.end();
+        return;
+      }
+      const replyJson = (status, body) => {
+        if (response.headersSent) return;
+        response.writeHead(status, { ...cors, "content-type": "application/json" });
+        response.end(JSON.stringify(body ?? { ok: true }));
+      };
+      const replyErr = (error) => {
+        const status = error?.code === "BODY_TOO_LARGE" ? 413 : error?.code === "INVALID_JSON" ? 400 : 500;
+        replyJson(status, { ok: false, error: error?.message || String(error) });
+      };
+
+      if (url.pathname === "/models/route") {
+        if (modelRouteHandler == null) { response.writeHead(404, cors); response.end(); return; }
+        if (request.method === "GET") {
+          Promise.resolve(modelRouteHandler("get", {
+            taskClass: url.searchParams.get("task_class") || undefined,
+            osTier: url.searchParams.get("os_tier") || undefined,
+          })).then((r) => replyJson(200, r), replyErr);
+          return;
+        }
+        if (request.method !== "POST") { response.writeHead(405, { ...cors, allow: "GET, POST" }); response.end(); return; }
+        if (denyUnlessBearer(request, response, token)) return;
+        readJsonBody(request)
+          .then((body) => modelRouteHandler("set", body && typeof body === "object" ? body : {}))
+          .then((r) => replyJson(r && r.ok === false ? 400 : 200, r), replyErr);
+        return;
+      }
+
+      if (url.pathname === "/os/state") {
+        if (osControlHandler == null) { response.writeHead(404, cors); response.end(); return; }
+        if (request.method !== "GET") { response.writeHead(405, { ...cors, allow: "GET" }); response.end(); return; }
+        Promise.resolve(osControlHandler("state", {
+          domain: url.searchParams.get("domain") || undefined,
+        })).then((r) => replyJson(200, r), replyErr);
+        return;
+      }
+
+      if (url.pathname === "/os/control") {
+        if (osControlHandler == null) { response.writeHead(404, cors); response.end(); return; }
+        if (request.method !== "POST") { response.writeHead(405, { ...cors, allow: "POST" }); response.end(); return; }
+        if (denyUnlessBearer(request, response, token)) return;
+        readJsonBody(request)
+          .then((body) => osControlHandler("control", body && typeof body === "object" ? body : {}))
+          .then((r) => replyJson(r && r.ok === false ? 400 : 200, r), replyErr);
+        return;
+      }
+
+      if (url.pathname === "/quota") {
+        if (quotaHandler == null) { response.writeHead(404, cors); response.end(); return; }
+        if (request.method !== "GET") { response.writeHead(405, { ...cors, allow: "GET" }); response.end(); return; }
+        const hours = Number(url.searchParams.get("hours") || 24) || 24;
+        const fresh = url.searchParams.get("fresh") === "1";
+        Promise.resolve(quotaHandler({ hours, fresh })).then((r) => replyJson(200, r), replyErr);
+        return;
+      }
+
+      if (url.pathname === "/edge/status") {
+        if (edgeHandler == null) { response.writeHead(404, cors); response.end(); return; }
+        if (request.method !== "GET") { response.writeHead(405, { ...cors, allow: "GET" }); response.end(); return; }
+        Promise.resolve(edgeHandler("status", {})).then((r) => replyJson(200, r), replyErr);
+        return;
+      }
+
+      if (url.pathname === "/edge/triage") {
+        if (edgeHandler == null) { response.writeHead(404, cors); response.end(); return; }
+        if (request.method !== "POST") { response.writeHead(405, { ...cors, allow: "POST" }); response.end(); return; }
+        if (denyUnlessBearer(request, response, token)) return;
+        readJsonBody(request)
+          .then((body) => edgeHandler("triage", body && typeof body === "object" ? body : {}))
+          .then((r) => replyJson(200, r), replyErr);
+        return;
+      }
+
+      if (url.pathname === "/swarms/telemetry") {
+        if (microSwarmHandler == null) { response.writeHead(404, cors); response.end(); return; }
+        if (request.method !== "GET") { response.writeHead(405, { ...cors, allow: "GET" }); response.end(); return; }
+        Promise.resolve(microSwarmHandler("telemetry", {})).then((r) => replyJson(200, r), replyErr);
+        return;
+      }
+
+      if (url.pathname === "/swarms/dispatch") {
+        if (microSwarmHandler == null) { response.writeHead(404, cors); response.end(); return; }
+        if (request.method !== "POST") { response.writeHead(405, { ...cors, allow: "POST" }); response.end(); return; }
+        if (denyUnlessBearer(request, response, token)) return;
+        readJsonBody(request)
+          .then((body) => microSwarmHandler("dispatch", body && typeof body === "object" ? body : {}))
+          .then((r) => replyJson(r && r.ok === false && r.status === "invalid_request" ? 400 : 200, r), replyErr);
+        return;
+      }
     }
 
     if (request.url === "/speak") {

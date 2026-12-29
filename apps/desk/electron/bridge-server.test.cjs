@@ -1847,3 +1847,69 @@ test("first-party *.aitherium.com and openaw.org get CORS + PNA on /health and /
   });
   assert.equal(foreignBiz.status, 403);
 });
+
+test("D2: /models/route, /os/state, /os/control, /quota, /edge/*, /swarms/* enforce 404/405/bearer and preserve VRM /swarm", async (context) => {
+  // 1. Unconfigured handlers return 404 cleanly (test isolation)
+  const bare = createBridgeServer({ port: 0, bridgeToken: "tok" });
+  const bareAddr = await bare.listen();
+  context.after(() => bare.close());
+  for (const p of ["/models/route", "/os/state", "/quota", "/edge/status", "/swarms/telemetry"]) {
+    const r = await requestServer(bareAddr, { path: p, method: "GET" });
+    assert.equal(r.status, 404, `${p} must return 404 when unconfigured`);
+  }
+
+  // 2. Configured handlers enforce bearer on POSTs and round-trip cleanly
+  const seen = [];
+  const full = createBridgeServer({
+    port: 0,
+    bridgeToken: "tok-d2",
+    swarmHandler: (req) => ({ ok: true, kind: "vrm", action: req.action }),
+    modelRouteHandler: (op, opts) => {
+      seen.push(["model", op, opts]);
+      return { ok: true, routing_mode: opts.routingMode || "local_first" };
+    },
+    osControlHandler: (op, opts) => {
+      seen.push(["os", op, opts]);
+      return { ok: true, op, os_tier: "homeos" };
+    },
+    quotaHandler: (opts) => ({ ok: true, local: { cost_usd: 0 }, hours: opts.hours }),
+    edgeHandler: (op, opts) => ({ ok: true, op, worker: opts.worker || "awzeal-swarm10k" }),
+    microSwarmHandler: (op, opts) => ({ ok: true, op, lane: opts.lane || "awsh" }),
+  });
+  const addr = await full.listen();
+  context.after(() => full.close());
+
+  // VRM /swarm untouched
+  const vrm = await requestServer(addr, { path: "/swarm", method: "GET" });
+  assert.equal(vrm.status, 200);
+  assert.equal(JSON.parse(vrm.body).kind, "vrm");
+
+  // GET routes succeed without bearer on loopback
+  for (const p of ["/models/route", "/os/state", "/quota", "/edge/status", "/swarms/telemetry"]) {
+    const r = await requestServer(addr, { path: p, method: "GET" });
+    assert.equal(r.status, 200, `GET ${p} should succeed`);
+  }
+
+  // Wrong methods return 405
+  assert.equal((await requestServer(addr, { path: "/quota", method: "POST" })).status, 405);
+  assert.equal((await requestServer(addr, { path: "/os/control", method: "GET" })).status, 405);
+
+  // POST mutators require bearer
+  for (const p of ["/models/route", "/os/control", "/edge/triage", "/swarms/dispatch"]) {
+    const unauth = await requestServer(addr, {
+      path: p,
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ test: 1 }),
+    });
+    assert.equal(unauth.status, 401, `POST ${p} without bearer must be 401`);
+
+    const auth = await requestServer(addr, {
+      path: p,
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer tok-d2" },
+      body: JSON.stringify({ routingMode: "local_only", worker: "fairies.space", lane: "fusion", goal: "check" }),
+    });
+    assert.equal(auth.status, 200, `POST ${p} with bearer must succeed`);
+  }
+});

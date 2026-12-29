@@ -221,7 +221,7 @@
 
   <div class="foot">
     <span>Super / Alt+Space: Concentric Rings</span>
-    <span id="hostHint">Local-First Standby</span>
+    <span id="hostHint">Local-First Mesh Ready</span>
   </div>
 </div>
 <script>
@@ -234,11 +234,11 @@
       { label: "◎ Browser", desc: "Local native browser", cmd: "browser.open", primary: false },
       { label: "⚙ Settings", desc: "UprizeOS system settings", cmd: "settings.open", primary: false },
       { label: "◉ Voice", desc: "Hands-free local voice control", cmd: "voice.talk", primary: false },
-      { label: "◫ Desktop", desc: "BeadSpace + 3D Planet Earth canvas", cmd: "app.beadspace", surface: "./aither-beadspace.html?skin=uprizeos", primary: false },
+      { label: "◫ Desktop", desc: "BeadSpace + 3D Planet Earth canvas", cmd: "app.aither-beadspace", surface: "./aither-beadspace.html?skin=uprizeos", primary: false },
     ],
     2: [
-      { label: "✦ BeadSpace & 3D Planet Earth", desc: "Spatial Nodes, Mesh, Tunnel, Fleet, Devices & AitherNet (:8240) globe", cmd: "app.beadspace", surface: "./aither-beadspace.html?skin=uprizeos", primary: true },
-      { label: "⚡ Copilot", desc: "Local AI desktop companion rail", cmd: "shell.copilot", primary: false },
+      { label: "✦ BeadSpace & 3D Planet Earth", desc: "Spatial Nodes, Mesh, Tunnel, Fleet, Devices & AitherNet (:8240) globe", cmd: "app.aither-beadspace", surface: "./aither-beadspace.html?skin=uprizeos", primary: true },
+      { label: "⚡ Copilot", desc: "Local AI desktop companion rail", cmd: "shell.sidecar", primary: false },
       { label: "◈ Rolodex", desc: "Synced workspace launcher deck", cmd: "rolodex.open", primary: false },
       { label: "⚡ Mission Control", desc: "Local :9446 Pulse, Watch, Flux, Chronicle, Sentry, Chaos & Ops", cmd: "app.cmdctr", primary: false },
       { label: "✓ Decisions", desc: "Local pending approvals & triage", cmd: "inbox.open", primary: false },
@@ -254,7 +254,7 @@
   };
 
   const CONTEXTS = {
-    browser: ["New Tab", "Back", "Reload", "Find", "Bookmark", "History", "Downloads", "Site Perms", "Clear Data", "Read Page", "Copilot", "AI Win"],
+    browser: ["New Tab", "Back", "Reload", "Find", "Bookmark", "History", "Downloads", "Site Perms", "Read Page", "AI Win"],
     code: ["CmdPal", "QuickOpen", "Term", "AwCode", "Run Tests", "awGit", "Format", "Agent Do", "AI Win", "Save"],
     terminal: ["New Term", "awsh", "Copy", "Paste", "Clear", "Stop ^C", "Search ^R", "Dictate", "AI Win", "Sys HUD"],
     files: ["Strata", "Home", "Downloads", "New Dir", "Rename", "Find", "Term", "Snip", "AI Win", "Clip"],
@@ -265,58 +265,58 @@
 
   const FKEY_COMMANDS = {
     "New Tab": "browser.open",
-    "Back": "browser.open",
-    "Reload": "browser.open",
+    "Back": "input.key.left",
+    "Reload": "input.key.f11",
     "Find": "launcher.open",
     "Bookmark": "rolodex.open",
     "History": "browser.open",
     "Downloads": "app.strata",
     "Site Perms": "settings.open",
     "Clear Data": "settings.open",
-    "Read Page": "app.read",
-    "Copilot": "shell.copilot",
+    "Read Page": "read.aloud",
+    "Copilot": "agent.do",
     "CmdPal": "launcher.open",
-    "QuickOpen": "launcher.open",
+    "QuickOpen": "search.universal",
     "Term": "terminal.open",
     "AwCode": "terminal.open",
     "Run Tests": "shell.harness",
     "awGit": "shell.harness",
     "Format": "agent.do",
     "Agent Do": "agent.do",
-    "Save": "app.notes",
+    "Save": "note.new",
     "New Term": "terminal.open",
-    "awsh": "shell.awsh-sessions",
-    "Copy": "app.clip",
-    "Paste": "app.clip",
-    "Clear": "terminal.open",
-    "Stop ^C": "shell.harness",
+    "awsh": "shell.harness",
+    "Copy": "input.key.copy",
+    "Paste": "input.key.paste",
+    "Clear": "desk.overlays.clear",
+    "Stop ^C": "input.key.escape",
     "Search ^R": "launcher.open",
     "Dictate": "input.dictate",
-    "Sys HUD": "shell.system",
+    "Sys HUD": "app.cmdctr",
     "Strata": "app.strata",
-    "Home": "app.strata",
-    "New Dir": "app.strata",
-    "Rename": "app.strata",
+    "Home": "files.open",
+    "New Dir": "files.open",
+    "Rename": "files.open",
     "Snip": "snip.region",
     "Clip": "app.clip",
-    "Play": "input.key.media_play_pause",
-    "Prev": "input.key.media_prev",
-    "Next": "input.key.media_next",
-    "Vol -": "input.key.volume_down",
-    "Vol +": "input.key.volume_up",
-    "Mute": "input.key.volume_mute",
-    "Record": "record.toggle",
-    "Iris": "app.mediaforge",
-    "FullScr": "app.cmdctr",
+    "Play": "media.playpause",
+    "Prev": "input.key.left",
+    "Next": "input.key.right",
+    "Vol -": "audio.volume.down",
+    "Vol +": "audio.volume.up",
+    "Mute": "audio.mute",
+    "Record": "record.region",
+    "Iris": "app.iris",
+    "FullScr": "input.key.f11",
     "Talk": "voice.talk",
-    "Read Aloud": "app.read",
+    "Read Aloud": "read.aloud",
     "Mic Mute": "audio.mic.mute",
-    "Voices": "settings.open",
-    "Rooms": "app.cmdctr",
+    "Voices": "stage.open",
+    "Rooms": "rooms.toggle",
     "Decisions": "inbox.open",
-    "Rings": "shell.radial",
-    "BeadSpace": "app.beadspace",
-    "Earth 3D": "app.beadspace",
+    "Rings": "radial.open",
+    "BeadSpace": "app.aither-beadspace",
+    "Earth 3D": "app.aither-beadspace",
     "Files": "app.strata",
     "Terminal": "terminal.open",
     "Browser": "browser.open",
@@ -325,24 +325,31 @@
     "Settings": "settings.open",
   };
 
+  const CONTEXT_COMMANDS = {
+    browser: ["browser.open", "input.key.left", "input.key.f11", "launcher.open", "app.nexus", "app.nexus", "app.strata", "settings.open", "read.aloud", "a2ui.prompt"],
+    code: ["launcher.open", "search.universal", "terminal.open", "terminal.open", "shell.harness", "terminal.open", "agent.do", "agent.do", "a2ui.prompt", "note.new"],
+    terminal: ["terminal.open", "shell.harness", "input.key.copy", "input.key.paste", "desk.overlays.clear", "input.key.escape", "launcher.open", "input.dictate", "a2ui.prompt", "app.cmdctr"],
+    files: ["app.strata", "files.open", "files.open", "note.new", "files.open", "search.universal", "terminal.open", "snip.region", "a2ui.prompt", "app.clip"],
+    media: ["media.playpause", "input.key.left", "input.key.right", "audio.volume.down", "audio.volume.up", "audio.mute", "record.region", "snip.region", "app.iris", "input.key.f11"],
+    chat: ["voice.talk", "input.dictate", "read.aloud", "audio.mic.mute", "stage.open", "rooms.toggle", "inbox.open", "app.clip", "a2ui.prompt", "radial.open"],
+    desktop: ["radial.open", "app.aither-beadspace", "app.aither-beadspace", "a2ui.prompt", "app.strata", "terminal.open", "browser.open", "voice.talk", "rolodex.open", "settings.open"],
+  };
+
   let activeRing = 1;
   let activeCtx = "desktop";
 
   function dispatchItem(item) {
-    if (item.cmd === "a2ui.prompt") {
-      if (input) {
-        input.focus();
-        input.scrollIntoView({ block: "nearest" });
-      }
-      pushMsg("Type a prompt below to spawn a Dynamic AI Window (e.g. 'sales pipeline tracker').", false);
-      return;
-    }
     if (item.surface && !api.run) {
       window.open(item.surface, "_blank", "noopener");
       return;
     }
     if (item.app) {
       void spawnDynamicWindow(`Launch ${item.label}`, item.app);
+      return;
+    }
+    if (item.cmd === "a2ui.prompt") {
+      const q = String(document.getElementById("prompt")?.value || "").trim() || "Workspace summary & system status";
+      void spawnDynamicWindow(q, "");
       return;
     }
     if (api.run && item.cmd) {
@@ -393,25 +400,31 @@
     document.getElementById("ctxBadge").textContent = `${activeCtx.toUpperCase()} · F1–F10`;
     const grid = document.getElementById("fkeyGrid");
     grid.innerHTML = "";
+    const cmds = CONTEXT_COMMANDS[activeCtx] || [];
     (CONTEXTS[activeCtx] || []).forEach((label, idx) => {
+      const cmd = cmds[idx] || "radial.open";
       const b = document.createElement("button");
       b.className = "fkey";
+      b.setAttribute("data-cmd", cmd);
       const k = document.createElement("span");
       k.textContent = `F${idx + 1}`;
       const t = document.createTextNode(label);
       b.appendChild(k);
       b.appendChild(t);
       b.addEventListener("click", () => {
-        if (label === "AI Win") {
-          void spawnDynamicWindow(`Quick ${activeCtx} workspace`);
+        if (cmd === "a2ui.prompt" || label === "AI Win") {
+          void spawnDynamicWindow(`${activeCtx} ${label}`, "");
           return;
         }
         const mappedCmd = FKEY_COMMANDS[label];
-        if (mappedCmd && typeof api.run === "function") {
+        if (cmd && typeof api.run === "function") {
+          api.run(cmd);
+          pushMsg(`[${activeCtx.toUpperCase()} F${idx + 1}] Dispatched ${label} (${cmd})`, false);
+        } else if (mappedCmd && typeof api.run === "function") {
           api.run(mappedCmd);
           pushMsg(`[${activeCtx.toUpperCase()} F${idx + 1}] ${label} → ${mappedCmd}`, false);
         } else {
-          pushMsg(`[${activeCtx.toUpperCase()} F${idx + 1}] ${label}`, false);
+          pushMsg(`[${activeCtx.toUpperCase()} F${idx + 1}] ${label} (${cmd})`, false);
         }
       });
       grid.appendChild(b);
@@ -455,15 +468,15 @@
     pushMsg(q, true);
     const pending = pushMsg("Synthesizing native Dynamic AI Window…", false);
     try {
-      const resp = await fetch("http://127.0.0.1:9452/spawn", {
+      const resp = await fetch("http://127.0.0.1:9452/run", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prompt: q, app, spawn_os_window: true }),
+        body: JSON.stringify({ goal: q, app, spawn_os_window: true }),
       });
       if (resp.ok) {
         const data = await resp.json();
-        const w = data.window || {};
-        pending.textContent = `Spawned native window ${w.title || w.id || ""} (${w.backend || "local"})`;
+        const w = data.window || data;
+        pending.textContent = `Spawned native window ${w.title || w.id || q} (${w.backend || "awdive"})`;
         return;
       }
     } catch {}
@@ -474,7 +487,10 @@
         return;
       }
     } catch {}
-    pending.textContent = `Local A2UI host (:9452) offline — queued native window spec for "${q}".`;
+    if (typeof api.run === "function") {
+      api.run("a2ui.prompt", { prompt: q, app });
+    }
+    pending.textContent = `Local awdive host (:9452/run) unreachable — routed "${q}" via local shell fallback.`;
   }
 
   async function send() {
@@ -517,9 +533,9 @@
       pill.className = "pill";
       hint.textContent = "Native Local Mesh Connected";
     } else {
-      pill.textContent = "● Offline Standby";
+      pill.textContent = "● Local Offline";
       pill.className = "pill warn";
-      hint.textContent = "Offline Fallback Active";
+      hint.textContent = "Local Daemons Offline";
     }
   }
 

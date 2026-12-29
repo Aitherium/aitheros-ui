@@ -195,7 +195,7 @@ _FALLBACK_TIERS: Dict[str, Dict[str, Any]] = {
         "id": "uprizeos",
         "ui_shell": "uprizeos",
         "ui_mode": "activity",
-        "aliases": ["uprizeos", "uprize", "enterprise", "business", "spatial", "3d", "activity", "new", "3"],
+        "aliases": ["uprizeos", "upriseos", "uprize", "enterprise", "business", "spatial", "3d", "activity", "new", "3"],
         "glyph": "▲",
         "label": "UprizeOS",
         "short_label": "UprizeOS",

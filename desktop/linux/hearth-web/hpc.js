@@ -302,9 +302,10 @@ async function copyTextReliable(txt) {
     ta.setAttribute("readonly", "");
     ta.style.position = "fixed";
     ta.style.opacity = "0";
+    ta.style.pointerEvents = "none";
     document.body.appendChild(ta);
     ta.select();
-    const ok = document.execCommand("copy");
+    const ok = typeof document.execCommand === "function" ? Boolean(document.execCommand("copy")) : false;
     ta.remove();
     return Boolean(ok);
   } catch {
@@ -339,6 +340,20 @@ document.querySelectorAll("[data-copy-target]").forEach((btn) => {
     }, 1600);
   });
 });
+
+if (typeof window !== "undefined" && window.hearthNative) {
+  const wcEl = document.querySelector(".hearth-win-controls");
+  if (wcEl) {
+    wcEl.hidden = true;
+    if (wcEl.style) wcEl.style.display = "none";
+  }
+  document.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && String(e.key || "").toLowerCase() === "w") {
+      e.preventDefault();
+      if (typeof e.stopImmediatePropagation === "function") e.stopImmediatePropagation();
+    }
+  }, true);
+}
 
 selectTopology("supernode");
 updateEstimator();

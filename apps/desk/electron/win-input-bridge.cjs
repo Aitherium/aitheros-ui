@@ -442,6 +442,7 @@ const WIN_SENDKEYS_MAP = {
   end: "{END}",
   pgup: "{PGUP}",
   pgdn: "{PGDN}",
+  f11: "{F11}",
   copy: "^c",
   paste: "^v",
   undo: "^z",
@@ -450,46 +451,220 @@ const WIN_SENDKEYS_MAP = {
   cut: "^x",
 };
 
-function sendKeysWin32(keysSpec) {
+const WIN_VK_MAP = {
+  volume_mute: 0xad,
+  volume_down: 0xae,
+  volume_up: 0xaf,
+  media_play_pause: 0xb3,
+};
+
+const LINUX_KEY_MAP = {
+  enter: ["Return", "28"],
+  return: ["Return", "28"],
+  backspace: ["BackSpace", "14"],
+  esc: ["Escape", "1"],
+  escape: ["Escape", "1"],
+  tab: ["Tab", "15"],
+  space: ["space", "57"],
+  left: ["Left", "105"],
+  up: ["Up", "103"],
+  down: ["Down", "108"],
+  right: ["Right", "106"],
+  home: ["Home", "102"],
+  end: ["End", "107"],
+  pgup: ["Prior", "104"],
+  pgdn: ["Next", "109"],
+  f11: ["F11", "87"],
+  copy: ["ctrl+c", "29:1 46:1 46:0 29:0"],
+  paste: ["ctrl+v", "29:1 47:1 47:0 29:0"],
+  undo: ["ctrl+z", "29:1 44:1 44:0 29:0"],
+  redo: ["ctrl+y", "29:1 21:1 21:0 29:0"],
+  select_all: ["ctrl+a", "29:1 30:1 30:0 29:0"],
+  cut: ["ctrl+x", "29:1 45:1 45:0 29:0"],
+};
+
+const DARWIN_KEYCODE_MAP = {
+  enter: 36,
+  return: 36,
+  backspace: 51,
+  esc: 53,
+  escape: 53,
+  tab: 48,
+  space: 49,
+  left: 123,
+  up: 126,
+  down: 125,
+  right: 124,
+  home: 115,
+  end: 119,
+  pgup: 116,
+  pgdn: 121,
+  f11: 103,
+};
+
+function runExecOk(execFn, bin, args, timeout = 3500) {
   return new Promise((resolve) => {
-    if (process.platform !== "win32") return resolve(false);
-    const escaped = String(keysSpec || "").replace(/'/g, "''");
-    const ps =
-      `Add-Type -AssemblyName System.Windows.Forms; ` +
-      `[System.Windows.Forms.SendKeys]::SendWait('${escaped}')`;
-    execFile("powershell.exe", ["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps], {
-      timeout: 3500,
-      windowsHide: true,
-    }, (err) => resolve(!err));
+    try {
+      execFn(bin, args, { timeout, windowsHide: true }, (err) => resolve(!err));
+    } catch {
+      resolve(false);
+    }
   });
 }
 
-function sendKeyOs(keyName) {
+function sendVkWin32(vkCode, { execFn = execFile } = {}) {
+  const vk = Number(vkCode);
+  if (!Number.isInteger(vk) || vk <= 0) return Promise.resolve(false);
+  const ps = [
+    "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class AwVk { [DllImport(\"user32.dll\")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra); }'",
+    `[AwVk]::keybd_event(${vk},0,0,[UIntPtr]::Zero); Start-Sleep -Milliseconds 16; [AwVk]::keybd_event(${vk},0,2,[UIntPtr]::Zero)`,
+  ].join("; ");
+  return runExecOk(execFn, "powershell.exe", ["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps]);
+}
+
+function sendKeysWin32(keysSpec, { execFn = execFile, platform = process.platform } = {}) {
+  if (platform !== "win32") return Promise.resolve(false);
+  const escaped = String(keysSpec || "").replace(/'/g, "''");
+  const ps =
+    `Add-Type -AssemblyName System.Windows.Forms; ` +
+    `[System.Windows.Forms.SendKeys]::SendWait('${escaped}')`;
+  return runExecOk(execFn, "powershell.exe", ["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps]);
+}
+
+async function sendKeyLinux(k, { execFn = execFile } = {}) {
+  if (k === "volume_mute") {
+    return (await runExecOk(execFn, "wpctl", ["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]))
+      || (await runExecOk(execFn, "pactl", ["set-sink-mute", "@DEFAULT_SINK@", "toggle"]));
+  }
+  if (k === "volume_up") {
+    return (await runExecOk(execFn, "wpctl", ["set-volume", "@DEFAULT_AUDIO_SINK@", "5%+", "-l", "1.0"]))
+      || (await runExecOk(execFn, "pactl", ["set-sink-volume", "@DEFAULT_SINK@", "+5%"]));
+  }
+  if (k === "volume_down") {
+    return (await runExecOk(execFn, "wpctl", ["set-volume", "@DEFAULT_AUDIO_SINK@", "5%-"]))
+      || (await runExecOk(execFn, "pactl", ["set-sink-volume", "@DEFAULT_SINK@", "-5%"]));
+  }
+  if (k === "media_play_pause") {
+    return runExecOk(execFn, "playerctl", ["play-pause"]);
+  }
+  if (k === "desktop_prev" || k === "desktop_next") {
+    const target = k === "desktop_prev" ? "e-1" : "e+1";
+    return runExecOk(execFn, "hyprctl", ["dispatch", "workspace", target]);
+  }
+  const mapped = LINUX_KEY_MAP[k];
+  if (!mapped) return false;
+  const [xName, ydoSpec] = mapped;
+  if (ydoSpec) {
+    const ydoArgs = ydoSpec.includes(":") ? ["key", ...ydoSpec.split(" ")] : ["key", `${ydoSpec}:1`, `${ydoSpec}:0`];
+    if (await runExecOk(execFn, "ydotool", ydoArgs)) return true;
+  }
+  if (!xName.includes("+") && await runExecOk(execFn, "wtype", ["-k", xName])) return true;
+  if (xName === "ctrl+c" && await runExecOk(execFn, "wtype", ["-M", "ctrl", "c", "-m", "ctrl"])) return true;
+  if (xName === "ctrl+v" && await runExecOk(execFn, "wtype", ["-M", "ctrl", "v", "-m", "ctrl"])) return true;
+  if (xName === "ctrl+z" && await runExecOk(execFn, "wtype", ["-M", "ctrl", "z", "-m", "ctrl"])) return true;
+  if (xName === "ctrl+y" && await runExecOk(execFn, "wtype", ["-M", "ctrl", "y", "-m", "ctrl"])) return true;
+  if (xName === "ctrl+a" && await runExecOk(execFn, "wtype", ["-M", "ctrl", "a", "-m", "ctrl"])) return true;
+  if (xName === "ctrl+x" && await runExecOk(execFn, "wtype", ["-M", "ctrl", "x", "-m", "ctrl"])) return true;
+  return runExecOk(execFn, "xdotool", ["key", xName]);
+}
+
+async function sendKeyDarwin(k, { execFn = execFile } = {}) {
+  if (k === "volume_mute") {
+    return runExecOk(execFn, "osascript", ["-e", "set volume output muted (not (output muted of (get volume settings)))"]);
+  }
+  if (k === "volume_up") {
+    return runExecOk(execFn, "osascript", ["-e", "set volume output volume ((output volume of (get volume settings)) + 5)"]);
+  }
+  if (k === "volume_down") {
+    return runExecOk(execFn, "osascript", ["-e", "set volume output volume ((output volume of (get volume settings)) - 5)"]);
+  }
+  if (k === "media_play_pause") {
+    return runExecOk(execFn, "osascript", ["-e", 'tell application "System Events" to key code 16 using {command down, option down}'])
+      || runExecOk(execFn, "osascript", ["-e", 'tell application "Music" to playpause']);
+  }
+  const cmdMap = { copy: "c", paste: "v", undo: "z", redo: "y", select_all: "a", cut: "x" };
+  if (cmdMap[k]) {
+    return runExecOk(execFn, "osascript", ["-e", `tell application "System Events" to keystroke "${cmdMap[k]}" using {command down}`]);
+  }
+  const code = DARWIN_KEYCODE_MAP[k];
+  if (!code) return false;
+  return runExecOk(execFn, "osascript", ["-e", `tell application "System Events" to key code ${code}`]);
+}
+
+function sendKeyOs(keyName, { platform = process.platform, execFn = execFile } = {}) {
   const k = String(keyName || "").toLowerCase();
-  if (process.platform === "win32") {
+  if (platform === "win32") {
+    if (WIN_VK_MAP[k]) return sendVkWin32(WIN_VK_MAP[k], { execFn });
     const spec = WIN_SENDKEYS_MAP[k];
     if (!spec) return Promise.resolve(false);
-    return sendKeysWin32(spec);
+    return sendKeysWin32(spec, { execFn, platform });
   }
+  if (platform === "linux") return sendKeyLinux(k, { execFn });
+  if (platform === "darwin") return sendKeyDarwin(k, { execFn });
   return Promise.resolve(false);
 }
 
 /**
  * Clipboard-preserving paste of arbitrary UTF-8 text into the currently focused OS app.
  */
-async function injectTextOs(text, { clipboard, pressEnter = false } = {}) {
+async function injectTextOs(text, { clipboard, pressEnter = false, platform = process.platform, execFn = execFile } = {}) {
   const s = String(text || "");
   if (!s) return false;
-  if (process.platform !== "win32" || !clipboard) return false;
+  if (platform === "linux") {
+    if (await runExecOk(execFn, "wtype", [s])) {
+      if (pressEnter) await sendKeyOs("enter", { platform, execFn });
+      return true;
+    }
+    if (await runExecOk(execFn, "ydotool", ["type", "--", s])) {
+      if (pressEnter) await sendKeyOs("enter", { platform, execFn });
+      return true;
+    }
+    if (clipboard) {
+      let prev = "";
+      try { prev = clipboard.readText(); } catch { /* ignore */ }
+      try {
+        clipboard.writeText(s);
+        await new Promise((r) => setTimeout(r, 35));
+        const pasted = await sendKeyOs("paste", { platform, execFn });
+        if (pasted && pressEnter) await sendKeyOs("enter", { platform, execFn });
+        setTimeout(() => { try { if (prev) clipboard.writeText(prev); } catch { /* ignore */ } }, 650);
+        return pasted;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+  if (platform === "darwin") {
+    if (clipboard) {
+      let prev = "";
+      try { prev = clipboard.readText(); } catch { /* ignore */ }
+      try {
+        clipboard.writeText(s);
+        await new Promise((r) => setTimeout(r, 35));
+        const pasted = await sendKeyOs("paste", { platform, execFn });
+        if (pasted && pressEnter) await sendKeyOs("enter", { platform, execFn });
+        setTimeout(() => { try { if (prev) clipboard.writeText(prev); } catch { /* ignore */ } }, 650);
+        return pasted;
+      } catch {
+        return false;
+      }
+    }
+    const escaped = s.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    const ok = await runExecOk(execFn, "osascript", ["-e", `tell application "System Events" to keystroke "${escaped}"`]);
+    if (ok && pressEnter) await sendKeyOs("enter", { platform, execFn });
+    return ok;
+  }
+  if (platform !== "win32" || !clipboard) return false;
   let prev = "";
   try { prev = clipboard.readText(); } catch { /* ignore */ }
   try {
     clipboard.writeText(s);
     await new Promise((r) => setTimeout(r, 35));
-    await sendKeysWin32("^v");
+    await sendKeysWin32("^v", { execFn, platform });
     if (pressEnter) {
       await new Promise((r) => setTimeout(r, 50));
-      await sendKeysWin32("{ENTER}");
+      await sendKeysWin32("{ENTER}", { execFn, platform });
     }
     setTimeout(() => {
       try { if (prev) clipboard.writeText(prev); } catch { /* ignore */ }

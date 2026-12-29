@@ -21,7 +21,7 @@ test("the registry lists Hearth on the tray and the palette", () => {
 });
 
 test("runCommand opens the desktop app on the hearth window", () => {
-  assert.match(read("main.cjs"), /case "hearth\.open": return void showDesktopApp\(\{ app: "hearth" \}\);/);
+  assert.match(read("main.cjs"), /case "hearth\.open":[\s\S]{0,200}openHomeOsShell\(\)[\s\S]{0,80}showDesktopApp\(\{ app: "hearth" \}\)/);
 });
 
 test("the desktop app URL carries ?app= and the first load uses it", () => {

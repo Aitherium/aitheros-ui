@@ -27,6 +27,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -108,6 +109,8 @@ _SKIP_SCAN_DIRS = {".git", "node_modules", ".venv", "__pycache__"}
 
 _CACHE_LOCK = threading.RLock()
 _SNAPSHOT_CACHE: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
+_USAGE_LEDGER_LOCK = threading.RLock()
+VALID_ROUTING_MODES = ("local_only", "local_first", "hybrid_fusion", "cloud_primary")
 
 
 def clear_telemetry_cache() -> None:
@@ -670,6 +673,27 @@ def _parse_awdesk(
     }
 
 
+def _opt_int(val: Any) -> Optional[int]:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return int(val)
+    try:
+        return int(str(val).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _opt_float(val: Any) -> Optional[float]:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        f = float(val)
+        return round(f, 4) if (f == f and abs(f) != float("inf")) else None
+    except (TypeError, ValueError):
+        return None
+
+
 def _parse_awzeal(
     res_10k: Tuple[bool, int, Any, Optional[float]],
     res_8124: Tuple[bool, int, Any, Optional[float]],
@@ -687,6 +711,13 @@ def _parse_awzeal(
     active_model = ""
     active_gguf = ""
     detail = "offline"
+    metrics: Dict[str, Any] = {
+        "requests": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "tokens_per_sec": None,
+        "vram_used_mib": None,
+    }
     if up:
         if isinstance(data, dict):
             st = str(data.get("status") or "").lower()
@@ -695,6 +726,42 @@ def _parse_awzeal(
             active_gguf = str(data.get("gguf") or "").strip()
             engine = str(data.get("engine") or "awzeal").strip()
             detail = f"{engine} · {active_model}" if active_model else engine
+            req_n = _opt_int(
+                data.get("requests")
+                if data.get("requests") is not None
+                else (data.get("requests_total") if data.get("requests_total") is not None else data.get("total_requests"))
+            )
+            pt_n = _opt_int(
+                data.get("prompt_tokens")
+                if data.get("prompt_tokens") is not None
+                else data.get("tokens_prompt")
+            )
+            ct_n = _opt_int(
+                data.get("completion_tokens")
+                if data.get("completion_tokens") is not None
+                else (data.get("tokens_generated") if data.get("tokens_generated") is not None else data.get("generated_tokens"))
+            )
+            tps_n = _opt_float(
+                data.get("tokens_per_sec")
+                if data.get("tokens_per_sec") is not None
+                else (
+                    data.get("tok_per_s")
+                    if data.get("tok_per_s") is not None
+                    else (data.get("batch1_tps") if data.get("batch1_tps") is not None else data.get("tps"))
+                )
+            )
+            vram_n = _opt_float(
+                data.get("vram_used_mib")
+                if data.get("vram_used_mib") is not None
+                else data.get("vram_mb")
+            )
+            metrics = {
+                "requests": max(0, req_n) if req_n is not None else 0,
+                "prompt_tokens": max(0, pt_n) if pt_n is not None else 0,
+                "completion_tokens": max(0, ct_n) if ct_n is not None else 0,
+                "tokens_per_sec": round(tps_n, 2) if tps_n is not None else None,
+                "vram_used_mib": round(vram_n, 1) if vram_n is not None else None,
+            }
         else:
             healthy = code == 200
             detail = f"port :{active_port}"
@@ -712,6 +779,7 @@ def _parse_awzeal(
         },
         "active_model": active_model,
         "active_gguf": active_gguf,
+        "metrics": metrics,
     }
 
 
@@ -1125,6 +1193,444 @@ def _compute_active_agents(awsh_info: Dict[str, Any], awdesk_info: Dict[str, Any
     return int(count), summary
 
 
+def _hearth_usage_path(home: Path) -> Path:
+    return home / ".config" / "awnix" / "hearth-usage.json"
+
+
+def _empty_local_usage() -> Dict[str, Any]:
+    return {
+        "schema": 1,
+        "requests_24h": 0,
+        "requests_total": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "tokens_total": 0,
+        "last_tokens_per_sec": None,
+        "last_latency_ms": None,
+        "last_model": "",
+        "updated_at": None,
+        "recent_events": [],
+    }
+
+
+def read_hearth_local_usage(home: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
+    """Read local Hearth $0 LLM token/rate usage ledger without failing on missing/corrupt files."""
+    resolved_home = Path(home).expanduser() if home is not None else Path.home()
+    fpath = _hearth_usage_path(resolved_home)
+    base = _empty_local_usage()
+    if not fpath.is_file():
+        return base
+    try:
+        with _USAGE_LEDGER_LOCK:
+            raw = json.loads(fpath.read_text(encoding="utf-8", errors="ignore"))
+    except Exception:
+        return base
+    if not isinstance(raw, dict):
+        return base
+    now_ts = time.time()
+    events_raw = raw.get("recent_events") if isinstance(raw.get("recent_events"), list) else []
+    recent_events: List[Dict[str, Any]] = []
+    req_24h = 0
+    for ev in events_raw[-200:]:
+        if not isinstance(ev, dict):
+            continue
+        ts_val = _opt_float(ev.get("ts"))
+        if ts_val is None:
+            continue
+        if (now_ts - ts_val) <= 86400.0:
+            req_24h += 1
+        norm_ev = dict(ev)
+        norm_ev["ts"] = ts_val
+        recent_events.append(norm_ev)
+    pt = max(0, _opt_int(raw.get("prompt_tokens")) or 0)
+    ct = max(0, _opt_int(raw.get("completion_tokens")) or 0)
+    tt = max(pt + ct, _opt_int(raw.get("tokens_total")) or 0)
+    rt = max(0, _opt_int(raw.get("requests_total")) or 0)
+    r24 = req_24h if recent_events else max(0, _opt_int(raw.get("requests_24h")) or 0)
+    return {
+        "schema": 1,
+        "requests_24h": r24,
+        "requests_total": max(rt, r24),
+        "prompt_tokens": pt,
+        "completion_tokens": ct,
+        "tokens_total": tt,
+        "last_tokens_per_sec": _opt_float(raw.get("last_tokens_per_sec")),
+        "last_latency_ms": _opt_float(raw.get("last_latency_ms")),
+        "last_model": str(raw.get("last_model") or "").strip(),
+        "updated_at": _opt_float(raw.get("updated_at")),
+        "recent_events": recent_events,
+    }
+
+
+def record_hearth_local_usage(
+    *,
+    model: str,
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
+    latency_ms: Optional[float] = None,
+    tokens_per_sec: Optional[float] = None,
+    home: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
+    """Atomically record a local $0 inference event to ~/.config/awnix/hearth-usage.json (mode 0600)."""
+    resolved_home = Path(home).expanduser() if home is not None else Path.home()
+    fpath = _hearth_usage_path(resolved_home)
+    pt = max(0, int(prompt_tokens or 0))
+    ct = max(0, int(completion_tokens or 0))
+    lat = round(float(latency_ms), 2) if isinstance(latency_ms, (int, float)) and latency_ms >= 0 else None
+    tps = round(float(tokens_per_sec), 2) if isinstance(tokens_per_sec, (int, float)) and tokens_per_sec > 0 else None
+    if tps is None and ct > 0 and lat is not None and lat > 0:
+        tps = round(ct / (lat / 1000.0), 2)
+    clean_model = str(model or "local").strip()[:120]
+    now_ts = round(time.time(), 2)
+
+    with _USAGE_LEDGER_LOCK:
+        cur = read_hearth_local_usage(resolved_home)
+        events = list(cur.get("recent_events") or [])
+        events.append({
+            "ts": now_ts,
+            "model": clean_model,
+            "prompt_tokens": pt,
+            "completion_tokens": ct,
+            "latency_ms": lat,
+            "tokens_per_sec": tps,
+        })
+        events = events[-200:]
+        req_24h = 0
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            ev_ts = _opt_float(ev.get("ts"))
+            if ev_ts is not None and (now_ts - ev_ts) <= 86400.0:
+                req_24h += 1
+        new_doc: Dict[str, Any] = {
+            "schema": 1,
+            "requests_24h": req_24h,
+            "requests_total": int(cur.get("requests_total") or 0) + 1,
+            "prompt_tokens": int(cur.get("prompt_tokens") or 0) + pt,
+            "completion_tokens": int(cur.get("completion_tokens") or 0) + ct,
+            "tokens_total": int(cur.get("tokens_total") or 0) + pt + ct,
+            "last_tokens_per_sec": tps if tps is not None else cur.get("last_tokens_per_sec"),
+            "last_latency_ms": lat if lat is not None else cur.get("last_latency_ms"),
+            "last_model": clean_model or cur.get("last_model") or "",
+            "updated_at": now_ts,
+            "recent_events": events,
+        }
+        fpath.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".hearth-usage.", suffix=".tmp", dir=str(fpath.parent))
+        try:
+            os.chmod(tmp, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(new_doc, indent=2) + "\n")
+            os.replace(tmp, fpath)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    return new_doc
+
+
+def _read_routing_posture(home: Path) -> Dict[str, Any]:
+    """Read active local-vs-cloud routing posture from ~/.aither/backends.json and awsh env."""
+    routing_mode = "local_first"
+    fusion_preset = "sovereign"
+    active_backend_id = "awzeal-local"
+    active_model = ""
+    env_offline = os.environ.get("AITHER_OFFLINE", "").strip() == "1"
+
+    env_path = home / ".aither" / "awsh-llm-resolved.env"
+    if env_path.is_file():
+        try:
+            for raw_line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip().strip('"').strip("'")
+                if k == "AITHER_OFFLINE" and v == "1":
+                    env_offline = True
+                elif k == "AITHER_ROUTING_MODE" and v in VALID_ROUTING_MODES:
+                    routing_mode = v
+                elif k == "AITHER_FUSION_PRESET" and v:
+                    fusion_preset = v
+        except Exception:
+            pass
+
+    bk_path = home / ".aither" / "backends.json"
+    if bk_path.is_file():
+        try:
+            doc = json.loads(bk_path.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(doc, dict):
+                rm = str(doc.get("routing_mode") or "").strip().lower()
+                if rm in VALID_ROUTING_MODES:
+                    routing_mode = rm
+                fp = str(doc.get("fusion_preset") or "").strip().lower()
+                if fp:
+                    fusion_preset = fp
+                ab = str(doc.get("active_backend_id") or "").strip()
+                if ab:
+                    active_backend_id = ab
+                am = str(doc.get("active_model") or "").strip()
+                if am:
+                    active_model = am
+        except Exception:
+            pass
+
+    if env_offline:
+        routing_mode = "local_only"
+
+    return {
+        "routing_mode": routing_mode,
+        "fusion_preset": fusion_preset,
+        "active_backend_id": active_backend_id,
+        "active_model": active_model,
+        "local_only_enforced": bool(routing_mode == "local_only" or env_offline),
+    }
+
+
+def _is_loopback_url(url: str) -> bool:
+    try:
+        host = (urllib.parse.urlparse(str(url or "").strip()).hostname or "").strip().lower()
+        return host in ("127.0.0.1", "localhost", "::1")
+    except Exception:
+        return False
+
+
+def collect_hearth_quota(
+    *,
+    home: Optional[Union[str, Path]] = None,
+    hours: int = 24,
+    tenant_id: str = "",
+    router_url: Optional[str] = None,
+    quota_url: Optional[str] = None,
+    force: bool = False,
+    awzeal_info: Optional[Dict[str, Any]] = None,
+    active_model: str = "",
+    prefetched_fusion: Optional[Tuple[bool, int, Any, Optional[float]]] = None,
+    prefetched_spend: Optional[Tuple[bool, int, Any, Optional[float]]] = None,
+    prefetched_quota: Optional[Tuple[bool, int, Any, Optional[float]]] = None,
+) -> Dict[str, Any]:
+    """Collect unified $0 Sovereign Local vs. Metered Cloud USD quota and usage telemetry."""
+    resolved_home = Path(home).expanduser() if home is not None else Path.home()
+    try:
+        clamped_hours = max(1, min(720, int(hours)))
+    except (TypeError, ValueError):
+        clamped_hours = 24
+    clean_tenant = re.sub(r"[^a-zA-Z0-9_.:@-]+", "", str(tenant_id or "").strip())[:64]
+
+    env_router = os.environ.get("AITHER_ROUTER_URL", "").strip()
+    env_quota = os.environ.get("AITHER_QUOTA_URL", "").strip()
+    router_base = (router_url or env_router or "http://127.0.0.1:8150").rstrip("/")
+    quota_base = (quota_url or env_quota or "http://127.0.0.1:8139").rstrip("/")
+
+    offline_flag = os.environ.get("AITHER_TEST_OFFLINE") == "1"
+    allow_router_http = not offline_flag or bool(router_url) or (bool(env_router) and _is_loopback_url(env_router))
+    allow_quota_http = not offline_flag or bool(quota_url) or (bool(env_quota) and _is_loopback_url(env_quota))
+    probe_timeout = 0.25 if (router_url or quota_url or env_router or env_quota) else HTTP_PROBE_TIMEOUT_S
+
+    posture = _read_routing_posture(resolved_home)
+    ledger = read_hearth_local_usage(resolved_home)
+
+    fusion_res = prefetched_fusion
+    spend_res = prefetched_spend
+    quota_res = prefetched_quota
+
+    if fusion_res is None or spend_res is None or quota_res is None:
+        q_suffix = f"?tenant_id={urllib.parse.quote(clean_tenant)}" if clean_tenant else ""
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+            fut_f = (
+                ex.submit(_http_get_json, f"{router_base}/v1/fusion/usage", timeout=probe_timeout)
+                if (fusion_res is None and allow_router_http)
+                else None
+            )
+            fut_s = (
+                ex.submit(_http_get_json, f"{router_base}/cloud/spend?hours={clamped_hours}", timeout=probe_timeout)
+                if (spend_res is None and allow_router_http)
+                else None
+            )
+            fut_q = (
+                ex.submit(_http_get_json, f"{quota_base}/quota/usage{q_suffix}", timeout=probe_timeout)
+                if (quota_res is None and allow_quota_http)
+                else None
+            )
+            if fusion_res is None:
+                fusion_res = fut_f.result() if fut_f is not None else (False, 0, None, None)
+            if spend_res is None:
+                spend_res = fut_s.result() if fut_s is not None else (False, 0, None, None)
+            if quota_res is None:
+                quota_res = fut_q.result() if fut_q is not None else (False, 0, None, None)
+
+    f_up, f_code, f_data, _ = fusion_res
+    s_up, s_code, s_data, _ = spend_res
+    q_up, q_code, q_data, _ = quota_res
+
+    fusion_ok = bool(f_up and f_code == 200 and isinstance(f_data, dict) and (
+        "tier_tokens" in f_data or "runs_24h" in f_data or "spend_usd" in f_data or "spend_24h_usd" in f_data
+    ))
+    spend_ok = bool(s_up and s_code == 200 and isinstance(s_data, dict) and (
+        "total_usd" in s_data or "providers" in s_data
+    ))
+    quota_ok = bool(q_up and q_code == 200 and isinstance(q_data, dict) and isinstance(q_data.get("resources"), dict))
+
+    awz_metrics = (awzeal_info or {}).get("metrics") if isinstance(awzeal_info, dict) else {}
+    if not isinstance(awz_metrics, dict):
+        awz_metrics = {}
+    awz_pt = max(0, _opt_int(awz_metrics.get("prompt_tokens")) or 0)
+    awz_ct = max(0, _opt_int(awz_metrics.get("completion_tokens")) or 0)
+    awz_reqs = max(0, _opt_int(awz_metrics.get("requests")) or 0)
+    awz_tps = _opt_float(awz_metrics.get("tokens_per_sec"))
+    awz_vram = _opt_float(awz_metrics.get("vram_used_mib"))
+
+    f_tiers = f_data.get("tier_tokens") if (fusion_ok and isinstance(f_data.get("tier_tokens"), dict)) else {}
+    f_local_tokens = max(0, _opt_int(f_tiers.get("tier0_local")) or 0)
+    f_runs_24h = max(0, _opt_int(f_data.get("runs_24h") if f_data.get("runs_24h") is not None else f_data.get("runs")) or 0) if fusion_ok else 0
+    f_local_share = _opt_float(f_tiers.get("local_share_pct"))
+
+    local_prompt = int(ledger.get("prompt_tokens") or 0) + awz_pt
+    local_completion = int(ledger.get("completion_tokens") or 0) + awz_ct
+    local_tokens = int(ledger.get("tokens_total") or 0) + awz_pt + awz_ct + f_local_tokens
+    local_reqs = int(ledger.get("requests_24h") or 0) + awz_reqs + f_runs_24h
+    local_tps = awz_tps if awz_tps is not None else ledger.get("last_tokens_per_sec")
+    resolved_model = str(
+        active_model
+        or ((awzeal_info or {}).get("active_model") if isinstance(awzeal_info, dict) else "")
+        or ledger.get("last_model")
+        or posture.get("active_model")
+        or ""
+    ).strip()
+
+    # Cloud USD telemetry — NEVER fake $0.00 when cloud spend reporting is offline
+    cloud_providers: List[Dict[str, Any]] = []
+    cloud_reqs: Optional[int] = None
+    cloud_tokens: Optional[int] = None
+    cloud_spend_usd: Optional[float] = None
+    cloud_limit_usd: Optional[float] = _opt_float(f_data.get("daily_cap_usd")) if fusion_ok else None
+    cloud_remaining_usd: Optional[float] = _opt_float(f_data.get("daily_remaining_usd")) if fusion_ok else None
+    cloud_balance_usd: Optional[float] = None
+
+    if spend_ok:
+        raw_provs = s_data.get("providers") if isinstance(s_data.get("providers"), list) else []
+        prov_reqs = 0
+        prov_toks = 0
+        for p in raw_provs:
+            if not isinstance(p, dict):
+                continue
+            p_pt = max(0, _opt_int(p.get("prompt_tokens")) or 0)
+            p_ct = max(0, _opt_int(p.get("completion_tokens")) or 0)
+            p_req = max(0, _opt_int(p.get("requests")) or 0)
+            p_usd = _opt_float(p.get("usd"))
+            prov_reqs += p_req
+            prov_toks += p_pt + p_ct
+            cloud_providers.append({
+                "provider": str(p.get("provider") or "cloud").strip(),
+                "usd": round(p_usd, 6) if p_usd is not None else 0.0,
+                "prompt_tokens": p_pt,
+                "completion_tokens": p_ct,
+                "requests": p_req,
+                "failed": max(0, _opt_int(p.get("failed")) or 0),
+                "models": list(p.get("models") or []) if isinstance(p.get("models"), list) else [],
+            })
+        tot = _opt_float(s_data.get("total_usd"))
+        cloud_spend_usd = round(tot, 6) if tot is not None else round(sum(x["usd"] for x in cloud_providers), 6)
+        bal = s_data.get("balance")
+        if isinstance(bal, dict):
+            cloud_balance_usd = _opt_float(bal.get("remaining_usd") if bal.get("remaining_usd") is not None else bal.get("balance_usd"))
+        else:
+            cloud_balance_usd = _opt_float(bal)
+        cloud_reqs = prov_reqs
+        cloud_tokens = prov_toks
+
+    if fusion_ok and cloud_spend_usd is None:
+        f_usd = _opt_float(f_data.get("spend_24h_usd") if f_data.get("spend_24h_usd") is not None else f_data.get("spend_usd"))
+        if f_usd is not None:
+            cloud_spend_usd = round(f_usd, 6)
+            t1 = max(0, _opt_int(f_tiers.get("tier1_flash")) or 0)
+            t2 = max(0, _opt_int(f_tiers.get("tier2_frontier")) or 0)
+            cloud_tokens = t1 + t2
+            cloud_reqs = f_runs_24h
+
+    if spend_ok or (fusion_ok and cloud_spend_usd is not None):
+        cloud_available = True
+        cloud_status = "live"
+    elif posture["local_only_enforced"]:
+        cloud_available = False
+        cloud_status = "disabled_local_only"
+        cloud_spend_usd = None
+    else:
+        cloud_available = False
+        cloud_status = "offline"
+        cloud_spend_usd = None
+
+    if f_local_share is not None:
+        local_share_pct: Optional[float] = round(f_local_share, 2)
+    elif posture["local_only_enforced"] or (local_tokens > 0 and (cloud_tokens or 0) == 0):
+        local_share_pct = 100.0
+    else:
+        local_share_pct = None
+
+    norm_resources: Dict[str, Dict[str, Any]] = {}
+    if quota_ok:
+        for rname, rval in (q_data.get("resources") or {}).items():
+            if not isinstance(rval, dict):
+                continue
+            used_v = _opt_float(rval.get("used"))
+            limit_v = _opt_float(rval.get("limit"))
+            rem_v = _opt_float(rval.get("remaining"))
+            if rem_v is None and used_v is not None and limit_v is not None:
+                rem_v = max(0.0, round(limit_v - used_v, 4))
+            pct_v = _opt_float(rval.get("pct"))
+            if pct_v is None and used_v is not None and limit_v and limit_v > 0:
+                pct_v = round((used_v / limit_v) * 100.0, 2)
+            norm_resources[str(rname)] = {
+                "used": used_v,
+                "limit": limit_v,
+                "remaining": rem_v,
+                "pct": pct_v,
+            }
+
+    return {
+        "schema": "aither.quota.v1",
+        "ts": round(time.time(), 2),
+        "routing_mode": posture["routing_mode"],
+        "fusion_preset": str(f_data.get("preset") or posture["fusion_preset"]) if fusion_ok else posture["fusion_preset"],
+        "local_only_enforced": posture["local_only_enforced"],
+        "local": {
+            "billing": "$0 Sovereign Local",
+            "available": True,
+            "cost_usd": 0.0,
+            "tokens_total": local_tokens,
+            "prompt_tokens": local_prompt,
+            "completion_tokens": local_completion,
+            "requests_24h": local_reqs,
+            "tokens_per_sec": local_tps,
+            "active_model": resolved_model,
+            "vram_used_mib": awz_vram,
+            "local_share_pct": local_share_pct,
+        },
+        "cloud": {
+            "billing": "Metered Cloud / BYOK",
+            "available": cloud_available,
+            "status": cloud_status,
+            "window_hours": clamped_hours,
+            "spend_usd": cloud_spend_usd,
+            "limit_usd": cloud_limit_usd,
+            "remaining_usd": cloud_remaining_usd,
+            "balance_usd": cloud_balance_usd,
+            "requests_24h": cloud_reqs,
+            "tokens_total": cloud_tokens,
+            "providers": cloud_providers,
+        },
+        "tenant_quota": {
+            "available": quota_ok,
+            "status": "live" if quota_ok else "offline",
+            "tenant_id": str(q_data.get("tenant_id") or clean_tenant or "default") if quota_ok else (clean_tenant or "default"),
+            "resources": norm_resources,
+        },
+    }
+
+
 def collect_hearth_telemetry(
     models_dir: Optional[Union[str, Path]] = None,
     *,
@@ -1159,10 +1665,18 @@ def collect_hearth_telemetry(
     token = _read_local_daemon_token(resolved_home)
     scan_dirs = [resolved_mdir] if resolved_mdir is not None else _default_model_dirs(resolved_home)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=15) as ex:
+    env_router = os.environ.get("AITHER_ROUTER_URL", "").strip()
+    env_quota = os.environ.get("AITHER_QUOTA_URL", "").strip()
+    router_base = (env_router or "http://127.0.0.1:8150").rstrip("/")
+    quota_base = (env_quota or "http://127.0.0.1:8139").rstrip("/")
+    offline_flag = os.environ.get("AITHER_TEST_OFFLINE") == "1"
+    allow_router_http = not offline_flag or (bool(env_router) and _is_loopback_url(env_router))
+    allow_quota_http = not offline_flag or (bool(env_quota) and _is_loopback_url(env_quota))
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=18) as ex:
         fut_ts = ex.submit(_read_tailscale_status)
-        fut_rmodels = ex.submit(_http_get_json, "http://127.0.0.1:8150/v1/models")
-        fut_rhealth = ex.submit(_http_get_json, "http://127.0.0.1:8150/health")
+        fut_rmodels = ex.submit(_http_get_json, f"{router_base}/v1/models") if allow_router_http else None
+        fut_rhealth = ex.submit(_http_get_json, f"{router_base}/health") if allow_router_http else None
         fut_gw = ex.submit(_probe_gateway)
         fut_a2ui = ex.submit(_probe_a2ui)
         fut_awsh_h = ex.submit(_http_get_json, "http://127.0.0.1:10001/health")
@@ -1183,9 +1697,15 @@ def collect_hearth_telemetry(
         fut_awdive_s = ex.submit(_http_get_json, "http://127.0.0.1:9452/status")
         fut_gguf = ex.submit(_scan_gguf_dirs, scan_dirs)
         fut_fleet = ex.submit(_load_known_fleet_peers, resolved_home)
+        fut_fusion_u = ex.submit(_http_get_json, f"{router_base}/v1/fusion/usage") if allow_router_http else None
+        fut_cloud_s = ex.submit(_http_get_json, f"{router_base}/cloud/spend?hours=24") if allow_router_http else None
+        fut_quota_u = ex.submit(_http_get_json, f"{quota_base}/quota/usage") if allow_quota_http else None
 
         ts_data = fut_ts.result()
-        router_info = _parse_router(fut_rmodels.result(), fut_rhealth.result())
+        router_info = _parse_router(
+            fut_rmodels.result() if fut_rmodels else (False, 0, None, None),
+            fut_rhealth.result() if fut_rhealth else (False, 0, None, None),
+        )
         gw_svc = fut_gw.result()
         a2ui_svc = fut_a2ui.result()
         awsh_info = _parse_awsh(fut_awsh_h.result(), fut_awsh_a.result() if fut_awsh_a else None)
@@ -1194,6 +1714,9 @@ def collect_hearth_telemetry(
         awdive_info = _parse_awdive(fut_awdive_h.result(), fut_awdive_s.result())
         local_ggufs = fut_gguf.result()
         known_peers = fut_fleet.result()
+        fusion_res = fut_fusion_u.result() if fut_fusion_u else (False, 0, None, None)
+        spend_res = fut_cloud_s.result() if fut_cloud_s else (False, 0, None, None)
+        quota_res = fut_quota_u.result() if fut_quota_u else (False, 0, None, None)
 
     services: Dict[str, Dict[str, Any]] = {
         "router": router_info["service"],
@@ -1223,6 +1746,15 @@ def collect_hearth_telemetry(
     )
 
     active_agents, agent_summary = _compute_active_agents(awsh_info, awdesk_info)
+    quota_doc = collect_hearth_quota(
+        home=resolved_home,
+        hours=24,
+        awzeal_info=awzeal_info,
+        active_model=active_model,
+        prefetched_fusion=fusion_res,
+        prefetched_spend=spend_res,
+        prefetched_quota=quota_res,
+    )
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
     snapshot: Dict[str, Any] = {
@@ -1242,6 +1774,7 @@ def collect_hearth_telemetry(
         "decisions_open": int(awdesk_info["decisions_open"]),
         "active_agents": active_agents,
         "agent_summary": agent_summary,
+        "quota": quota_doc,
     }
 
     with _CACHE_LOCK:
@@ -1254,10 +1787,14 @@ def get_overlay_telemetry_summary(
     *,
     force: bool = False,
     ttl: float = DEFAULT_CACHE_TTL_S,
+    home: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
     """Compact telemetry summary tailored for the top-center Living Overlay HUD."""
-    snap = collect_hearth_telemetry(force=force, ttl=ttl)
+    snap = collect_hearth_telemetry(force=force, ttl=ttl, home=home)
     active_tier_obj = next((m for m in snap["models"] if m["id"] == snap["active_tier"]), None)
+    quota = snap.get("quota") if isinstance(snap.get("quota"), dict) else {}
+    q_local = quota.get("local") if isinstance(quota.get("local"), dict) else {}
+    q_cloud = quota.get("cloud") if isinstance(quota.get("cloud"), dict) else {}
     return {
         "active_agents": snap["active_agents"],
         "agent_summary": snap["agent_summary"],
@@ -1276,6 +1813,13 @@ def get_overlay_telemetry_summary(
         "total_peers": int(snap["mesh"]["total_peers"]),
         "services_up": snap["services_up"],
         "services_total": snap["services_total"],
+        "routing_mode": quota.get("routing_mode", "local_first"),
+        "local_only_enforced": bool(quota.get("local_only_enforced", False)),
+        "local_cost_usd": float(q_local.get("cost_usd", 0.0)),
+        "local_tokens": int(q_local.get("tokens_total", 0)),
+        "cloud_spend_usd": q_cloud.get("spend_usd"),
+        "cloud_quota_status": q_cloud.get("status", "offline"),
+        "quota": quota,
         "ts": snap["ts"],
     }
 

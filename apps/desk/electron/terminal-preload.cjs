@@ -23,6 +23,7 @@ contextBridge.exposeInMainWorld("aitherTerminal", {
   /** Machines a node shell can open: ssh_config aliases + tailnet peers online now. */
   nodes: () => ipcRenderer.invoke("desk:terminal-nodes"),
   input: (id, text) => ipcRenderer.invoke("desk:terminal-input", String(id), String(text ?? "")),
+  write: (id, text) => ipcRenderer.invoke("desk:terminal-input", String(id), String(text ?? "")),
   resize: (id, rows, cols) => ipcRenderer.invoke("desk:terminal-resize", String(id), Number(rows), Number(cols)),
   interrupt: (id) => ipcRenderer.invoke("desk:terminal-interrupt", String(id)),
   close: (id) => ipcRenderer.invoke("desk:terminal-close", String(id)),

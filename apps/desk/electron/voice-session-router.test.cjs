@@ -91,3 +91,102 @@ test("passes open-mic capture flag so daemon enforces fail-closed safety gate", 
   assert.equal(res.ok, false);
   assert.equal(res.kind, "needs_confirmation");
 });
+
+test("routes deterministic OS control via osControlBridge with read-back and safety gate", async () => {
+  const ocb = require("./os-control-bridge.cjs");
+  const store = ocb.createControlledOsStateStore();
+  const osControlBridge = ocb.createOsControlBridge({ controlledState: store });
+  let daemonCalled = 0;
+
+  const router = createVoiceSessionRouter({
+    getToken: () => "tok-123",
+    osControlBridge,
+    fetchImpl: async () => {
+      daemonCalled += 1;
+      return { ok: true, status: 200, json: async () => ({ ok: true, kind: "delegate" }) };
+    },
+  });
+
+  const vol = await router.routeUtterance("set volume to 55%", { capture: "push-to-talk" });
+  assert.equal(vol.handled, true);
+  assert.equal(vol.ok, true);
+  assert.equal(vol.kind, "os_control");
+  assert.equal(vol.osControl.schema, "aither.os_control.v1");
+  assert.equal(vol.osControl.read_back_match, true);
+  assert.equal(store.read("audio").volume, 55);
+  assert.equal(daemonCalled, 0);
+
+  const gated = await router.routeUtterance("turn wifi off", { capture: "open-mic", speakerVerified: false });
+  assert.equal(gated.handled, true);
+  assert.equal(gated.ok, false);
+  assert.equal(gated.kind, "needs_confirmation");
+  assert.equal(store.read("connectivity").wifi, true);
+});
+
+test("falls back to intentBar.intentVoice when allowIntentFallback is enabled and daemon delegates", async () => {
+  let seenSpeakerVerified = null;
+  const router = createVoiceSessionRouter({
+    getToken: () => "tok-123",
+    allowIntentFallback: true,
+    intentBar: {
+      intentVoice: async (text, opts) => {
+        seenSpeakerVerified = opts.speakerVerified;
+        return {
+          ok: true,
+          steps: 1,
+          ran: [{ tool: "board.new", ok: true }],
+          spokenReply: `Opened ${text}`,
+          displayReply: `intent:${text}`,
+        };
+      },
+    },
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, kind: "delegate" }),
+    }),
+  });
+
+  const res = await router.routeUtterance("open a new board", { speakerVerified: true });
+  assert.equal(seenSpeakerVerified, true);
+  assert.equal(res.handled, true);
+  assert.equal(res.fallback, false);
+  assert.equal(res.kind, "intent_bar");
+  assert.equal(res.spokenReply, "Opened open a new board");
+});
+
+test("0-step deterministic fallback on open-ended questions passes through to CommandAgent", async () => {
+  const { createIntentBar } = require("./intent-bar.cjs");
+  const { createControlledOsStateStore, createOsControlBridge } = require("./os-control-bridge.cjs");
+  const mem = {
+    recent: () => [],
+    pinned: () => [],
+    touch: () => {},
+    togglePin: () => false,
+    copilotKey: () => true,
+    setCopilotKey: () => true,
+  };
+
+  const bar = createIntentBar({
+    memory: mem,
+    osControlBridge: createOsControlBridge({ controlledState: createControlledOsStateStore() }),
+    allowDeterministicFallback: true,
+    runTool: async () => ({ ok: true }),
+    chat: async () => ({ ok: false, error: "Could not reach MicroScheduler: ECONNREFUSED" }),
+  });
+  const router = createVoiceSessionRouter({
+    getToken: () => "tok-123",
+    allowIntentFallback: true,
+    intentBar: bar,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, kind: "delegate" }),
+    }),
+  });
+
+  const q = await router.routeUtterance("explain quantum entanglement");
+  assert.equal(q.handled, false);
+  assert.equal(q.fallback, true);
+  assert.equal(q.kind, "delegate");
+});

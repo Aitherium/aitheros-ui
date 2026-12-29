@@ -223,6 +223,8 @@ BUILTIN_BACKENDS: List[Dict[str, Any]] = [
         "cost_label": "$0 Local",
         "requires_key": False,
         "secret_key_name": "",
+        "api_format": "openai",
+        "tier_visibility": ["homeos", "aitheros", "uprizeos", "fairies"],
         "notes": "Native local AitherZeal OpenAI-compatible runtime on :10000.",
     },
     {
@@ -248,7 +250,26 @@ BUILTIN_BACKENDS: List[Dict[str, Any]] = [
         "cost_label": "$0 Local",
         "requires_key": False,
         "secret_key_name": "",
+        "api_format": "openai",
+        "tier_visibility": ["homeos", "aitheros", "uprizeos", "fairies"],
         "notes": "Local AitherMicroScheduler multi-tier inference router on :8150.",
+    },
+    {
+        "id": "bonsai-local",
+        "label": "Bonsai Local Fast",
+        "kind": "local",
+        "group": "local_mesh",
+        "provider": "bonsai",
+        "base_url": "http://127.0.0.1:8090/v1",
+        "model": "bonsai2-4b",
+        "models": ["bonsai2-4b", "aitherbits-4b-v3-omni"],
+        "billing_badge": "$0 Sovereign Local",
+        "cost_label": "$0 Local",
+        "requires_key": False,
+        "secret_key_name": "",
+        "api_format": "openai",
+        "tier_visibility": ["homeos", "aitheros", "uprizeos", "fairies"],
+        "notes": "Low-latency local 4B Bonsai runtime on :8090 for quick controls and voice turns.",
     },
     {
         "id": "adk-awrouter",
@@ -345,6 +366,8 @@ BUILTIN_BACKENDS: List[Dict[str, Any]] = [
         "cost_label": "Metered Cloud",
         "requires_key": True,
         "secret_key_name": "AITHERIUM_API_KEY",
+        "api_format": "openai",
+        "tier_visibility": ["homeos", "aitheros", "uprizeos", "fairies"],
         "notes": "Managed Aitherium frontier inference gateway.",
     },
     {
@@ -360,6 +383,8 @@ BUILTIN_BACKENDS: List[Dict[str, Any]] = [
         "cost_label": "Sovereign Cloud",
         "requires_key": True,
         "secret_key_name": "PROTON_LUMO_API_KEY",
+        "api_format": "openai",
+        "tier_visibility": ["homeos", "aitheros", "uprizeos", "fairies"],
         "notes": "Privacy-first Proton Lumo inference (synced with Proton settings).",
     },
     {
@@ -1326,6 +1351,8 @@ def _load_catalog(
             "builtin": True,
             "enabled": True,
             "source": "builtin",
+            "api_format": str(tmpl.get("api_format") or "openai"),
+            "tier_visibility": list(tmpl.get("tier_visibility") or ["aitheros", "uprizeos", "fairies"]),
             "reachable": None,
             "status": "unknown",
             "latency_ms": None,
@@ -1445,6 +1472,8 @@ def _load_catalog(
             "cost_label": cost_label,
             "requires_key": requires_key,
             "secret_key_name": secret_key_name,
+            "api_format": str(raw.get("api_format") or "openai").strip().lower(),
+            "tier_visibility": list(raw.get("tier_visibility") or ["aitheros", "uprizeos", "fairies"]),
             "notes": str(raw.get("notes") or "Custom OpenAI-compatible endpoint.").strip()[:200],
             "source": "custom",
             "builtin": False,
@@ -2376,6 +2405,98 @@ def get_usage_summary(home: Optional[Any] = None) -> Dict[str, Any]:
     except Exception as exc:
         return {"ok": False, "http_status": 500, "error": "usage_failed", "message": str(exc)[:240]}
 
+# ── Optimized Model Selection (aither.model_route.v1) ────────────────────────
+
+_BACKENDS_SELF_DIR = str(Path(__file__).resolve().parent)
+if _BACKENDS_SELF_DIR not in sys.path:
+    sys.path.insert(0, _BACKENDS_SELF_DIR)
+
+try:
+    import awnix_model_router as _model_router  # type: ignore
+
+    TASK_CLASSES = _model_router.VALID_TASK_CLASSES
+    ModelRouterState = _model_router.RouterHealthTracker
+except Exception:  # pragma: no cover
+    _model_router = None  # type: ignore
+    TASK_CLASSES = ("quick_control", "voice_turn", "ui_synthesis", "deep_reasoning", "vision_grounding")
+    ModelRouterState = None  # type: ignore
+
+
+def select_model_route(
+    task_class: str = "quick_control",
+    *,
+    os_tier: Optional[str] = None,
+    latency_budget_ms: Optional[int] = None,
+    routing_mode: Optional[str] = None,
+    allow_homeos_cloud: bool = False,
+    home: Optional[Any] = None,
+    tracker: Optional[Any] = None,
+    state_path: Optional[Path] = None,
+    probe: bool = True,
+    probe_fn: Optional[Callable[[str], Dict[str, Any]]] = None,
+    backends_override: Optional[List[Dict[str, Any]]] = None,
+    probe_timeout: float = 0.25,
+) -> Dict[str, Any]:
+    """Select the optimal model/endpoint (`aither.model_route.v1`) for task_class and os_tier."""
+    if _model_router is None:
+        return {
+            "schema": "aither.model_route.v1",
+            "task_class": str(task_class or "quick_control"),
+            "os_tier": str(os_tier or "aitheros"),
+            "latency_budget_ms": int(latency_budget_ms or 2000),
+            "selected_model": _LOCAL_DEFAULT_MODEL_ID,
+            "selected_backend_id": "awzeal-local",
+            "selected_endpoint": "http://127.0.0.1:10000/v1",
+            "fallback_chain": [],
+            "reason": "router_module_unavailable",
+            "fallback_used": False,
+            "local_only_enforced": False,
+        }
+    return _model_router.select_model_route(
+        task_class,
+        os_tier=os_tier,
+        latency_budget_ms=latency_budget_ms,
+        routing_mode=routing_mode,
+        allow_homeos_cloud=allow_homeos_cloud,
+        home=home,
+        tracker=tracker,
+        state_path=state_path,
+        probe=probe,
+        probe_fn=probe_fn,
+        backends_override=backends_override,
+        probe_timeout=probe_timeout,
+    )
+
+
+def record_model_outcome(
+    backend_id: str,
+    model: str = "",
+    *,
+    ok: bool,
+    latency_ms: Optional[float] = None,
+    status_code: Optional[int] = None,
+    tokens: Optional[int] = None,
+    error: str = "",
+    tracker: Optional[Any] = None,
+    state_path: Optional[Path] = None,
+    home: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Record latency EMA (alpha=0.35) and 90s cooldown state for a routed attempt."""
+    if _model_router is None:
+        return {"ok": ok}
+    return _model_router.record_route_outcome(
+        backend_id,
+        model,
+        ok=ok,
+        latency_ms=latency_ms,
+        status_code=status_code,
+        tokens=tokens,
+        error=error,
+        tracker=tracker,
+        state_path=state_path,
+        home=home,
+    )
+
 
 # ── Self-Test (Isolated TemporaryDirectory — Never Touches Real HOME) ────────
 
@@ -2415,7 +2536,7 @@ def _self_test() -> int:
                     "username": "tester",
                     "inference_url": "http://127.0.0.1:10000/v1",
                     "model": "aitherzeal-35b-v2-128e",
-                    "failover_inference_urls": ["http://198.51.100.10:8124/v1"],
+                    "failover_inference_urls": ["http://mesh-peer.local:8124/v1"],
                 },
                 mode=0o600,
             )
@@ -2427,6 +2548,7 @@ def _self_test() -> int:
             for req_id in (
                 "awzeal-local",
                 "aither-router",
+                "bonsai-local",
                 "ollama",
                 "aitherium-cloud",
                 "proton-lumo",
@@ -2581,11 +2703,23 @@ def _main(argv: List[str]) -> int:
     parser.add_argument("--fusion", dest="fusion_preset", default=None, help="Set fusion_preset")
     parser.add_argument("--dry-run", action="store_true", help="Preview switch without writing files")
     parser.add_argument("--allow-unconfigured", action="store_true", help="Allow cloud_primary without key")
+    parser.add_argument("--route", dest="route_task", default=None, help="Select optimal model route (aither.model_route.v1) for task_class")
+    parser.add_argument("--tier", dest="os_tier", default=None, help="OS tier override for --route")
+    parser.add_argument("--budget-ms", dest="budget_ms", type=int, default=None, help="Latency budget (ms) for --route")
     parser.add_argument("--self-test", action="store_true", help="Run isolated self-test suite")
     args = parser.parse_args(argv)
 
     if args.self_test:
         return _self_test()
+
+    if args.route_task:
+        res = select_model_route(
+            args.route_task,
+            os_tier=args.os_tier,
+            latency_budget_ms=args.budget_ms,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
 
     if args.switch_id or args.routing_mode or args.fallback_id is not None or args.fusion_preset:
         res = switch_backend(

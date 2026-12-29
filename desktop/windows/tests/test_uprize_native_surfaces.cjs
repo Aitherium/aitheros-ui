@@ -95,7 +95,7 @@ test("uprizeos-shell.html provides native Windows UprizeOS shell parity alongsid
     "AwCode",
     "Dynamic AI Window",
     "aither-beadspace.html",
-    "http://127.0.0.1:9452/spawn",
+    "http://127.0.0.1:9452/run",
     'data-cmd="aw.settings.sync"',
     'data-cmd="aw.recover.list"',
     'data-cmd="aw.share.status"',

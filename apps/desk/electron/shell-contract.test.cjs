@@ -116,3 +116,20 @@ test("bridge-server /terminal/open and /cmd honor first-party *.aitherium.com or
   assert.equal(evil.status, 403);
   assert.equal(calls.length, 2);
 });
+
+test("D2: tier-profiles.json and os-control-contract.json define all 4 tiers and 4 host platforms", () => {
+  const tierProfiles = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "packages", "shell-contract", "tier-profiles.json"), "utf8"));
+  const osContract = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "packages", "shell-contract", "os-control-contract.json"), "utf8"));
+  for (const tier of ["hearth", "aitheros", "uprizeos", "fairies"]) {
+    assert.ok(tierProfiles.tiers[tier], `tier-profiles.json missing tier ${tier}`);
+    assert.ok(tierProfiles.tiers[tier].ui_shell, `${tier} missing ui_shell`);
+  }
+  assert.ok(Array.isArray(tierProfiles.tiers.hearth.aliases) && tierProfiles.tiers.hearth.aliases.includes("homeos"));
+  for (const plat of ["linux", "win32", "darwin", "web"]) {
+    assert.ok(tierProfiles.platforms[plat], `tier-profiles.json missing platform ${plat}`);
+  }
+  assert.equal(osContract.schema, "aither.os_control.v1");
+  assert.equal(osContract.read_back_required, true);
+  assert.ok(osContract.domains.includes("shell"));
+  assert.ok(Array.isArray(osContract.bridge_domains) && osContract.bridge_domains.includes("os.tier"));
+});

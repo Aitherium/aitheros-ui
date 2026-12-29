@@ -1978,5 +1978,863 @@ def _cli(argv: Optional[Sequence[str]] = None) -> int:
     return 0 if res.get("ok") else 1
 
 
+
+# ── M1 Showcase Additive EMA/Cooldown Model Router API (aither.model_route.v1) ──
+
+
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+MODEL_ROUTE_SCHEMA = "aither.model_route.v1"
+EMA_ALPHA = 0.35
+COOLDOWN_SECONDS = 90.0
+
+VALID_TASK_CLASSES = (
+    "quick_control",
+    "voice_turn",
+    "ui_synthesis",
+    "deep_reasoning",
+    "vision_grounding",
+)
+
+DEFAULT_LATENCY_BUDGET_MS: Dict[str, int] = {
+    "quick_control": 600,
+    "voice_turn": 800,
+    "vision_grounding": 2500,
+    "ui_synthesis": 4000,
+    "deep_reasoning": 12000,
+}
+
+_TIER_ALIASES: Dict[str, str] = {
+    "homeos": "homeos",
+    "home": "homeos",
+    "hearth": "homeos",
+    "aitheros": "aitheros",
+    "aither": "aitheros",
+    "uprizeos": "uprizeos",
+    "upriseos": "uprizeos",
+    "uprize": "uprizeos",
+    "enterprise": "uprizeos",
+    "fairies": "fairies",
+    "fairiesos": "fairies",
+    "fairies.space": "fairies",
+    "hpc": "fairies",
+}
+
+_VISION_CLOUD_BACKENDS = {"aitherium-cloud", "openai", "anthropic", "gemini", "openrouter"}
+
+_DEFAULT_SECRET_KEYS: Dict[str, str] = {
+    "aitherium-cloud": "AITHERIUM_API_KEY",
+    "proton-lumo": "PROTON_LUMO_API_KEY",
+    "deepseek": "DEEPSEEK_API_KEY",
+    "anthropic": "ANTHROPIC_API_KEY",
+    "openai": "OPENAI_API_KEY",
+    "gemini": "GEMINI_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
+    "moonshot": "MOONSHOT_API_KEY",
+}
+
+LOCAL_LANE_SPECS: Dict[str, Dict[str, Any]] = {
+    "bonsai-local": {
+        "backend_id": "bonsai-local",
+        "base_url": "http://127.0.0.1:8090/v1",
+        "default_models": {
+            "quick_control": "bonsai2-4b",
+            "voice_turn": "bonsai2-4b",
+            "vision_grounding": "aitherbits-4b-v3-omni",
+            "ui_synthesis": "bonsai2-4b",
+            "deep_reasoning": "bonsai2-4b",
+        },
+        "default_latency_ms": 140.0,
+    },
+    "awzeal-local": {
+        "backend_id": "awzeal-local",
+        "base_url": "http://127.0.0.1:10000/v1",
+        "default_models": {
+            "quick_control": "aitherbits-4b-v3-omni",
+            "voice_turn": "aithercore-14b-mixed",
+            "vision_grounding": "aitherbits-4b-v3-omni",
+            "ui_synthesis": "aitherzeal-35b-v2-128e",
+            "deep_reasoning": "aitherzeal-35b-v2-128e",
+        },
+        "default_latency_ms": 380.0,
+    },
+    "aither-router": {
+        "backend_id": "aither-router",
+        "base_url": "http://127.0.0.1:8150/v1",
+        "default_models": {
+            "quick_control": "aither-fusion-fast",
+            "voice_turn": "aither-fusion-fast",
+            "vision_grounding": "aither-fusion-balanced",
+            "ui_synthesis": "aither-fusion-balanced",
+            "deep_reasoning": "aitherzeal-35b-v2-128e",
+        },
+        "default_latency_ms": 650.0,
+    },
+}
+
+_TASK_LANE_ORDER: Dict[str, List[str]] = {
+    "quick_control": ["bonsai-local", "awzeal-local", "aither-router"],
+    "voice_turn": ["bonsai-local", "awzeal-local", "aither-router"],
+    "vision_grounding": ["awzeal-local", "aither-router", "bonsai-local"],
+    "ui_synthesis": ["aither-router", "awzeal-local", "bonsai-local"],
+    "deep_reasoning": ["aither-router", "awzeal-local", "bonsai-local"],
+}
+
+
+def _m1_normalize_os_tier(raw: Any) -> str:
+    return _TIER_ALIASES.get(str(raw or "").strip().lower(), "aitheros")
+
+
+def _m1_normalize_task_class(raw: Any) -> str:
+    t = str(raw or "quick_control").strip().lower()
+    if t in VALID_TASK_CLASSES:
+        return t
+    aliases = {
+        "chat": "voice_turn",
+        "voice": "voice_turn",
+        "control": "quick_control",
+        "fast": "quick_control",
+        "ui": "ui_synthesis",
+        "reasoning": "deep_reasoning",
+        "deep": "deep_reasoning",
+        "vision": "vision_grounding",
+    }
+    return aliases.get(t, "quick_control")
+
+
+def _home_dir(home: Optional[Any] = None) -> Path:
+    if home is not None:
+        return Path(home).expanduser().resolve()
+    return Path.home().resolve()
+
+
+def default_router_state_path(home: Optional[Any] = None) -> Path:
+    return _home_dir(home) / ".aither" / "model-router-state.json"
+
+
+def _atomic_write_json(path: Path, data: Dict[str, Any], mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, str(path))
+        try:
+            os.chmod(str(path), mode)
+        except OSError:
+            pass
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+class RouterHealthTracker:
+    """Thread-safe EMA latency (alpha=0.35) and 90s cooldown tracker."""
+
+    def __init__(
+        self,
+        *,
+        alpha: float = EMA_ALPHA,
+        cooldown_s: float = COOLDOWN_SECONDS,
+        now_fn: Optional[Callable[[], float]] = None,
+    ) -> None:
+        self.alpha = float(alpha)
+        self.cooldown_s = float(cooldown_s)
+        self._now_fn = now_fn or time.time
+        self._lock = threading.RLock()
+        self._entries: Dict[str, Dict[str, Any]] = {}
+
+    @staticmethod
+    def _key(backend_id: str, model: str = "") -> str:
+        bid = str(backend_id or "").strip().lower()
+        mod = str(model or "").strip().lower()
+        return f"{bid}::{mod}" if mod else bid
+
+    def load_from_disk(self, state_path: Path) -> None:
+        if not state_path.is_file():
+            return
+        try:
+            doc = json.loads(state_path.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(doc, dict) and isinstance(doc.get("entries"), dict):
+                with self._lock:
+                    for k, v in doc["entries"].items():
+                        if isinstance(v, dict):
+                            self._entries[str(k)] = dict(v)
+        except Exception:
+            pass
+
+    def save_to_disk(self, state_path: Path) -> None:
+        with self._lock:
+            payload = {
+                "version": 1,
+                "alpha": self.alpha,
+                "cooldown_s": self.cooldown_s,
+                "updated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "entries": {k: dict(v) for k, v in self._entries.items()},
+            }
+        _atomic_write_json(state_path, payload, mode=0o600)
+
+    def record_outcome(
+        self,
+        backend_id: str,
+        model: str = "",
+        *,
+        ok: bool,
+        latency_ms: Optional[float] = None,
+        status_code: Optional[int] = None,
+        tokens: Optional[int] = None,
+        error: str = "",
+    ) -> Dict[str, Any]:
+        now = float(self._now_fn())
+        k_exact = self._key(backend_id, model)
+        k_base = self._key(backend_id, "")
+        failed = (not ok) or (status_code is not None and int(status_code) >= 500) or (tokens is not None and int(tokens) <= 0)
+        with self._lock:
+            rec = dict(self._entries.get(k_exact) or {})
+            prev_ema = rec.get("ema_latency_ms")
+            if latency_ms is not None and latency_ms >= 0:
+                obs = float(latency_ms)
+                if prev_ema is None:
+                    ema = obs
+                else:
+                    ema = (self.alpha * obs) + ((1.0 - self.alpha) * float(prev_ema))
+                rec["ema_latency_ms"] = round(ema, 2)
+                rec["last_latency_ms"] = round(obs, 2)
+
+            if failed:
+                rec["cooldown_until"] = now + self.cooldown_s
+                rec["error_count"] = int(rec.get("error_count") or 0) + 1
+                rec["last_error"] = str(error or f"status={status_code} tokens={tokens}")[:160]
+                rec["last_ok"] = False
+            else:
+                rec["cooldown_until"] = 0.0
+                rec["success_count"] = int(rec.get("success_count") or 0) + 1
+                rec["last_error"] = ""
+                rec["last_ok"] = True
+
+            rec["updated_ts"] = now
+            self._entries[k_exact] = rec
+
+            # Update backend-level aggregate EMA / cooldown summary when model-specific fails/succeeds
+            brec = dict(self._entries.get(k_base) or {})
+            if "ema_latency_ms" in rec and not failed:
+                b_prev = brec.get("ema_latency_ms")
+                obs_b = float(rec["last_latency_ms"])
+                brec["ema_latency_ms"] = round(
+                    obs_b if b_prev is None else (self.alpha * obs_b + (1.0 - self.alpha) * float(b_prev)),
+                    2,
+                )
+            if failed and not model:
+                brec["cooldown_until"] = now + self.cooldown_s
+                brec["last_error"] = rec["last_error"]
+            elif not failed:
+                brec["cooldown_until"] = 0.0
+            self._entries[k_base] = brec
+            return dict(rec)
+
+    def inspect(self, backend_id: str, model: str = "") -> Dict[str, Any]:
+        now = float(self._now_fn())
+        with self._lock:
+            rec = self._entries.get(self._key(backend_id, model))
+            if rec is None:
+                rec = self._entries.get(self._key(backend_id, "")) or {}
+            cd_until = float(rec.get("cooldown_until") or 0.0)
+            rem = max(0.0, cd_until - now)
+            return {
+                "ema_latency_ms": rec.get("ema_latency_ms"),
+                "cooldown_remaining_s": round(rem, 2),
+                "in_cooldown": rem > 0.0,
+                "last_error": str(rec.get("last_error") or ""),
+            }
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+
+_DEFAULT_TRACKER = RouterHealthTracker()
+
+
+def get_default_tracker() -> RouterHealthTracker:
+    return _DEFAULT_TRACKER
+
+
+def _resolve_os_tier_and_backends(
+    *,
+    home: Optional[Any] = None,
+    os_tier_override: Optional[str] = None,
+) -> Tuple[str, str, List[Dict[str, Any]]]:
+    h = _home_dir(home)
+    tier = ""
+    if os_tier_override:
+        tier = _m1_normalize_os_tier(os_tier_override)
+    else:
+        for p in (h / ".aither" / "os-tier.json",):
+            if p.is_file():
+                try:
+                    d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+                    if isinstance(d, dict) and d.get("tier"):
+                        tier = _m1_normalize_os_tier(d["tier"])
+                        break
+                except Exception:
+                    pass
+        if not tier:
+            dp = h / ".config" / "awnix" / "desktop.json"
+            if dp.is_file():
+                try:
+                    d = json.loads(dp.read_text(encoding="utf-8", errors="ignore"))
+                    if isinstance(d, dict) and (d.get("os_tier") or d.get("ui_shell")):
+                        tier = _m1_normalize_os_tier(d.get("os_tier") or d.get("ui_shell"))
+                except Exception:
+                    pass
+    tier = tier or "aitheros"
+
+    routing_mode = "local_first"
+    backends: List[Dict[str, Any]] = []
+    try:
+        import awnix_backends_api as _bapi  # type: ignore
+
+        inv = _bapi.list_backends(probe=False, home=h)
+        if inv.get("ok"):
+            routing_mode = str(inv.get("routing_mode") or "local_first").strip().lower()
+            backends = list(inv.get("backends") or [])
+    except Exception:
+        bcfg_p = h / ".aither" / "backends.json"
+        if bcfg_p.is_file():
+            try:
+                bcfg = json.loads(bcfg_p.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(bcfg, dict) and bcfg.get("routing_mode"):
+                    routing_mode = str(bcfg["routing_mode"]).strip().lower()
+            except Exception:
+                pass
+    return tier, routing_mode, backends
+
+
+def _default_probe_url(base_url: str, timeout: float = 0.25) -> Dict[str, Any]:
+    if not base_url:
+        return {"reachable": False, "latency_ms": None, "discovered_models": []}
+    clean = base_url.rstrip("/")
+    models_url = clean if clean.endswith("/models") else f"{clean}/models"
+    t0 = time.perf_counter()
+    try:
+        req = urllib.request.Request(models_url, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            dt = (time.perf_counter() - t0) * 1000.0
+            body = json.loads(resp.read().decode("utf-8", errors="replace"))
+        disc: List[str] = []
+        for item in (body.get("data") or []):
+            if isinstance(item, dict) and item.get("id"):
+                disc.append(str(item["id"]))
+        return {"reachable": 200 <= resp.status < 300, "latency_ms": round(dt, 2), "discovered_models": disc}
+    except Exception:
+        pass
+    # Secondary /health probe for servers that only expose /health
+    try:
+        parsed = urllib.parse.urlparse(clean)
+        health_url = f"{parsed.scheme}://{parsed.netloc}/health"
+        t1 = time.perf_counter()
+        req_h = urllib.request.Request(health_url, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req_h, timeout=timeout) as resp:
+            dt = (time.perf_counter() - t1) * 1000.0
+            data = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+        disc_h = [str(data["model"])] if isinstance(data, dict) and data.get("model") else []
+        return {"reachable": 200 <= resp.status < 300, "latency_ms": round(dt, 2), "discovered_models": disc_h}
+    except Exception:
+        return {"reachable": False, "latency_ms": None, "discovered_models": []}
+
+
+def _pick_model_for_lane(
+    lane_id: str,
+    task_class: str,
+    os_tier: str,
+    local_only_enforced: bool,
+    discovered: List[str],
+    backend_entry: Optional[Dict[str, Any]],
+) -> str:
+    spec = LOCAL_LANE_SPECS.get(lane_id)
+    if spec:
+        preferred = str(spec["default_models"].get(task_class) or "")
+        if lane_id == "aither-router" and os_tier == "homeos" and task_class in ("ui_synthesis", "deep_reasoning"):
+            preferred = "aither-fusion-sovereign"
+        elif lane_id == "aither-router" and local_only_enforced and task_class in ("ui_synthesis", "deep_reasoning"):
+            preferred = "aither-fusion-sovereign"
+        if discovered:
+            if preferred and preferred in discovered:
+                return preferred
+            # For vision or quick_control prefer 4b if discovered
+            if task_class in ("quick_control", "voice_turn", "vision_grounding"):
+                for m in discovered:
+                    if any(tag in m.lower() for tag in ("4b", "bonsai", "omni", "fast", "vision")):
+                        return m
+            if task_class == "deep_reasoning":
+                for m in discovered:
+                    if any(tag in m.lower() for tag in ("35b", "27b", "sovereign", "balanced", "max")):
+                        return m
+            # Keep deterministic default model ID unless a real matching discovered model is clearly appropriate
+        return preferred or str((backend_entry or {}).get("model") or "default")
+    if backend_entry:
+        return str(backend_entry.get("model") or "default")
+    return "default"
+
+
+def select_model_route(
+    task_class: str = "quick_control",
+    *,
+    os_tier: Optional[str] = None,
+    latency_budget_ms: Optional[int] = None,
+    routing_mode: Optional[str] = None,
+    allow_homeos_cloud: bool = False,
+    home: Optional[Any] = None,
+    tracker: Optional[RouterHealthTracker] = None,
+    state_path: Optional[Path] = None,
+    probe: bool = True,
+    probe_fn: Optional[Callable[[str], Dict[str, Any]]] = None,
+    backends_override: Optional[List[Dict[str, Any]]] = None,
+    probe_timeout: float = 0.25,
+) -> Dict[str, Any]:
+    """Select the optimal model/endpoint for `(task_class, os_tier, latency_budget_ms)`."""
+    t_cls = _m1_normalize_task_class(task_class)
+    budget = int(latency_budget_ms or DEFAULT_LATENCY_BUDGET_MS.get(t_cls, 2000))
+    resolved_tier, resolved_mode, catalog = _resolve_os_tier_and_backends(
+        home=home, os_tier_override=os_tier
+    )
+    eff_mode = str(routing_mode or resolved_mode or "local_first").strip().lower()
+    if backends_override is not None:
+        catalog = list(backends_override)
+    by_id: Dict[str, Dict[str, Any]] = {str(b.get("id") or ""): b for b in catalog if isinstance(b, dict) and b.get("id")}
+
+    # Cloud egress is strictly blocked in `local_only` or `homeos` (unless explicitly unlocked).
+    local_only_enforced = (eff_mode == "local_only") or (resolved_tier == "homeos" and not allow_homeos_cloud)
+
+    trk = tracker or _DEFAULT_TRACKER
+    eff_state_path = (
+        Path(state_path)
+        if state_path is not None
+        else (default_router_state_path(home=home) if home is not None else None)
+    )
+    if eff_state_path is not None and eff_state_path.is_file():
+        trk.load_from_disk(eff_state_path)
+
+    lane_order = list(_TASK_LANE_ORDER.get(t_cls, ["awzeal-local", "aither-router", "bonsai-local"]))
+    if resolved_tier == "fairies" and "aither-router" in lane_order:
+        # Cluster OS prioritizes :8150 Fusion / cluster router first.
+        lane_order = ["aither-router"] + [x for x in lane_order if x != "aither-router"]
+
+    raw_candidates: List[Dict[str, Any]] = []
+    for lid in lane_order:
+        spec = LOCAL_LANE_SPECS[lid]
+        b_entry = by_id.get(lid)
+        base_url = str((b_entry or {}).get("base_url") or spec["base_url"])
+        raw_candidates.append({
+            "backend_id": lid,
+            "base_url": base_url,
+            "group": "local_mesh",
+            "entry": b_entry,
+            "default_latency_ms": spec["default_latency_ms"],
+        })
+
+    # Additional configured local/mesh backends from catalog (e.g. mesh-* or custom local)
+    for b in catalog:
+        bid = str(b.get("id") or "")
+        if not bid or bid in LOCAL_LANE_SPECS or b.get("enabled") is False:
+            continue
+        if b.get("group") == "local_mesh" and b.get("base_url"):
+            raw_candidates.append({
+                "backend_id": bid,
+                "base_url": str(b["base_url"]),
+                "group": "local_mesh",
+                "entry": b,
+                "default_latency_ms": 500.0,
+            })
+
+    # Gated Cloud / BYOK candidates
+    if not local_only_enforced:
+        cloud_cands: List[Dict[str, Any]] = []
+        for b in catalog:
+            bid = str(b.get("id") or "")
+            if not bid or b.get("enabled") is False:
+                continue
+            if b.get("group") == "cloud_byok" and b.get("key_configured") is True:
+                if t_cls == "vision_grounding" and bid not in _VISION_CLOUD_BACKENDS:
+                    continue
+                cloud_cands.append({
+                    "backend_id": bid,
+                    "base_url": str(b.get("base_url") or ""),
+                    "group": "cloud_byok",
+                    "entry": b,
+                    "default_latency_ms": 1800.0,
+                })
+        # If cloud_primary mode is explicitly selected, promote configured cloud ahead of local fallbacks
+        if eff_mode == "cloud_primary" and cloud_cands:
+            raw_candidates = cloud_cands + raw_candidates
+        else:
+            raw_candidates.extend(cloud_cands)
+
+    # Probe and score candidates
+    evaluated: List[Dict[str, Any]] = []
+    for pos, cand in enumerate(raw_candidates):
+        bid = cand["backend_id"]
+        base_url = cand["base_url"]
+        entry = cand["entry"]
+        probe_res: Dict[str, Any] = {"reachable": True, "latency_ms": None, "discovered_models": []}
+        if cand["group"] == "local_mesh" and (probe or probe_fn is not None):
+            if probe_fn is not None:
+                try:
+                    probe_res = dict(probe_fn(base_url) or {})
+                except Exception:
+                    probe_res = {"reachable": False, "latency_ms": None, "discovered_models": []}
+            else:
+                probe_res = _default_probe_url(base_url, timeout=probe_timeout)
+        elif cand["group"] == "cloud_byok":
+            # Configured cloud/BYOK with key_configured=True is eligible without hammering remote DNS/TLS on every turn
+            probe_res = {"reachable": True, "latency_ms": cand["default_latency_ms"], "discovered_models": []}
+
+        reachable = bool(probe_res.get("reachable", False))
+        disc = list(probe_res.get("discovered_models") or [])
+        model_id = _pick_model_for_lane(bid, t_cls, resolved_tier, local_only_enforced, disc, entry)
+        h_info = trk.inspect(bid, model_id)
+        in_cooldown = bool(h_info["in_cooldown"])
+        available = reachable and (not in_cooldown)
+
+        obs_lat = probe_res.get("latency_ms")
+        ema_lat = h_info.get("ema_latency_ms")
+        eff_lat = float(ema_lat if ema_lat is not None else (obs_lat if obs_lat is not None else cand["default_latency_ms"]))
+
+        # Base priority score descends with planned order `pos`
+        score = 100.0 - (pos * 12.0)
+        # Latency budget optimization: fast local lanes gain bonus; lanes exceeding budget are penalized
+        if eff_lat <= budget:
+            score += max(0.0, (budget - eff_lat) / max(100.0, float(budget))) * 15.0
+        else:
+            over_ratio = min(5.0, (eff_lat - budget) / max(100.0, float(budget)))
+            score -= over_ratio * 28.0
+        if not available:
+            score -= 500.0
+
+        req_key = bool(entry.get("requires_key")) if isinstance(entry, dict) and "requires_key" in entry else (cand["group"] == "cloud_byok")
+        sec_name = str((entry or {}).get("secret_key_name") or (_DEFAULT_SECRET_KEYS.get(bid, "") if req_key else "")).strip()
+        api_fmt = str((entry or {}).get("api_format") or ("anthropic" if bid == "anthropic" else "openai")).strip().lower()
+        is_local = (cand["group"] == "local_mesh")
+
+        evaluated.append({
+            "backend_id": bid,
+            "model": model_id,
+            "base_url": base_url,
+            "group": cand["group"],
+            "is_local": is_local,
+            "requires_key": req_key,
+            "secret_key_name": sec_name,
+            "api_format": api_fmt,
+            "score": round(score, 2),
+            "available": available,
+            "reachable": reachable,
+            "in_cooldown": in_cooldown,
+            "cooldown_remaining_s": float(h_info["cooldown_remaining_s"]),
+            "ema_latency_ms": round(eff_lat, 2),
+            "planned_rank": pos,
+        })
+
+    # Always append deterministic static template as terminal fallback
+    evaluated.append({
+        "backend_id": "static-template",
+        "model": "deterministic-template",
+        "base_url": "",
+        "group": "static",
+        "is_local": True,
+        "requires_key": False,
+        "secret_key_name": "",
+        "api_format": "static",
+        "score": -999.0,
+        "available": True,
+        "reachable": True,
+        "in_cooldown": False,
+        "cooldown_remaining_s": 0.0,
+        "ema_latency_ms": 0.0,
+        "planned_rank": len(evaluated),
+    })
+
+    healthy = [c for c in evaluated if c["available"] and c["group"] != "static"]
+    if healthy:
+        healthy_sorted = sorted(healthy, key=lambda c: (-c["score"], c["ema_latency_ms"], c["planned_rank"]))
+        chosen = healthy_sorted[0]
+        fallback_used = chosen["planned_rank"] > 0
+        ordered_chain = healthy_sorted + [
+            c for c in evaluated if not c["available"] and c["group"] != "static"
+        ] + [evaluated[-1]]
+        if chosen["planned_rank"] == 0:
+            reason = f"primary {chosen['backend_id']} ({chosen['model']}) healthy within {budget}ms budget for {t_cls}/{resolved_tier}"
+        else:
+            skipped = [c for c in evaluated if c["planned_rank"] < chosen["planned_rank"]]
+            why_skip = ", ".join(
+                f"{c['backend_id']}:{'cooldown' if c['in_cooldown'] else ('slow' if c['available'] else 'offline')}"
+                for c in skipped
+            )
+            reason = f"fallback to {chosen['backend_id']} ({chosen['model']}) after [{why_skip}]"
+    else:
+        chosen = evaluated[-1]
+        fallback_used = True
+        ordered_chain = evaluated
+        reason = f"all inference lanes unavailable/in-cooldown for {t_cls}/{resolved_tier}; using deterministic static template"
+
+    return {
+        "schema": MODEL_ROUTE_SCHEMA,
+        "task_class": t_cls,
+        "os_tier": resolved_tier,
+        "latency_budget_ms": budget,
+        "selected_model": chosen["model"],
+        "selected_backend_id": chosen["backend_id"],
+        "selected_endpoint": chosen["base_url"],
+        "fallback_chain": [
+            {
+                "backend_id": c["backend_id"],
+                "model": c["model"],
+                "base_url": c["base_url"],
+                "group": c["group"],
+                "is_local": bool(c.get("is_local", False)),
+                "requires_key": bool(c.get("requires_key", False)),
+                "secret_key_name": str(c.get("secret_key_name") or ""),
+                "api_format": str(c.get("api_format") or "openai"),
+                "score": c["score"],
+                "available": c["available"],
+                "cooldown_remaining_s": c["cooldown_remaining_s"],
+                "ema_latency_ms": c["ema_latency_ms"],
+            }
+            for c in ordered_chain
+        ],
+        "reason": reason,
+        "fallback_used": fallback_used,
+        "local_only_enforced": local_only_enforced,
+    }
+
+
+def record_route_outcome(
+    backend_id: str,
+    model: str = "",
+    *,
+    ok: bool,
+    latency_ms: Optional[float] = None,
+    status_code: Optional[int] = None,
+    tokens: Optional[int] = None,
+    error: str = "",
+    tracker: Optional[RouterHealthTracker] = None,
+    state_path: Optional[Path] = None,
+    home: Optional[Any] = None,
+) -> Dict[str, Any]:
+    trk = tracker or _DEFAULT_TRACKER
+    rec = trk.record_outcome(
+        backend_id,
+        model,
+        ok=ok,
+        latency_ms=latency_ms,
+        status_code=status_code,
+        tokens=tokens,
+        error=error,
+    )
+    if state_path is not None or home is not None:
+        p = state_path if state_path is not None else default_router_state_path(home=home)
+        trk.save_to_disk(p)
+    return rec
+
+
+def _is_local_endpoint(base_url: str, cand: Optional[Dict[str, Any]] = None) -> bool:
+    if cand:
+        if "is_local" in cand:
+            return bool(cand["is_local"])
+        if cand.get("group") == "local_mesh":
+            return True
+        if cand.get("group") == "cloud_byok":
+            return False
+    try:
+        host = (urllib.parse.urlparse(base_url).hostname or "").lower()
+    except Exception:
+        host = ""
+    if host in ("127.0.0.1", "localhost", "::1"):
+        return True
+    parts = host.split(".")
+    return len(parts) == 4 and parts[0] == "100" and parts[1].isdigit() and 64 <= int(parts[1]) <= 127
+
+
+def resolve_candidate_api_key(
+    cand: Dict[str, Any],
+    *,
+    home: Optional[Any] = None,
+    secret_lookup: Optional[Callable[[str], str]] = None,
+) -> str:
+    """Resolve an API key/token for a routed candidate from env, ~/.aither/, or OS keyring."""
+    bid = str(cand.get("backend_id") or "").strip().lower()
+    sec_name = str(cand.get("secret_key_name") or _DEFAULT_SECRET_KEYS.get(bid, "")).strip()
+    if sec_name:
+        env_v = os.environ.get(sec_name, "").strip()
+        if env_v:
+            return env_v
+        if secret_lookup is not None:
+            try:
+                v = str(secret_lookup(sec_name) or "").strip()
+                if v:
+                    return v
+            except Exception:
+                pass
+    h = _home_dir(home)
+    if bid == "aitherium-cloud" or sec_name == "AITHERIUM_API_KEY":
+        for p in (h / ".aither" / "session-bearer",):
+            try:
+                if p.is_file():
+                    v = p.read_text(encoding="utf-8", errors="ignore").strip()
+                    if v:
+                        return v
+            except Exception:
+                pass
+        for jp, keys in (
+            (h / ".aither" / "config.json", ("token", "access_token")),
+            (h / ".aither" / "auth.json", ("access_token", "token", "bearer")),
+        ):
+            try:
+                if jp.is_file():
+                    d = json.loads(jp.read_text(encoding="utf-8", errors="ignore"))
+                    if isinstance(d, dict):
+                        for k in keys:
+                            v = str(d.get(k) or "").strip()
+                            if v:
+                                return v
+            except Exception:
+                pass
+    is_real_home = (home is None) or (h == Path.home().resolve())
+    if is_real_home and sec_name and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{1,95}", sec_name):
+        adk_bin = shutil.which("adk") or (str(h / ".local/bin/adk") if (h / ".local/bin/adk").is_file() else "")
+        if adk_bin:
+            try:
+                res = subprocess.run([adk_bin, "secret", "get", sec_name], capture_output=True, text=True, timeout=1.5, check=False)
+                if res.returncode == 0 and res.stdout.strip():
+                    return res.stdout.strip().splitlines()[-1].strip()
+            except Exception:
+                pass
+        st_bin = shutil.which("secret-tool")
+        if st_bin:
+            try:
+                res = subprocess.run([st_bin, "lookup", "key", sec_name], capture_output=True, text=True, timeout=1.5, check=False)
+                if res.returncode == 0 and res.stdout.strip():
+                    return res.stdout.strip()
+            except Exception:
+                pass
+    return ""
+
+
+_LOCAL_ONLY_EXTRA_BODY_KEYS = frozenset({"chat_template_kwargs", "reasoning_budget", "priority"})
+
+
+def build_chat_request_for_candidate(
+    cand: Dict[str, Any],
+    messages: List[Dict[str, Any]],
+    *,
+    max_tokens: int = 350,
+    temperature: float = 0.2,
+    extra_body: Optional[Dict[str, Any]] = None,
+    extra_headers: Optional[Dict[str, str]] = None,
+    home: Optional[Any] = None,
+    secret_lookup: Optional[Callable[[str], str]] = None,
+) -> Optional[Tuple[str, Dict[str, str], Dict[str, Any], str]]:
+    """Build `(url, headers, payload, api_format)` or return None if required auth is missing."""
+    base_url = str(cand.get("base_url") or "").rstrip("/")
+    bid = str(cand.get("backend_id") or "").strip().lower()
+    if not base_url or bid == "static-template":
+        return None
+    if is_blocked_provider(bid) or is_blocked_provider(str(cand.get("model") or "")) or is_blocked_provider(base_url):
+        return None
+    is_local = _is_local_endpoint(base_url, cand)
+    requires_key = bool(cand.get("requires_key", (not is_local) or cand.get("group") == "cloud_byok"))
+    api_format = str(cand.get("api_format") or ("anthropic" if bid == "anthropic" else "openai")).strip().lower()
+    if api_format not in ("openai", "anthropic"):
+        return None
+
+    api_key = resolve_candidate_api_key(cand, home=home, secret_lookup=secret_lookup)
+    if requires_key and not api_key:
+        return None
+
+    model = str(cand.get("model") or "default")
+    headers: Dict[str, str] = {"Content-Type": "application/json"}
+    if api_format == "anthropic":
+        url = base_url if base_url.endswith("/messages") else f"{base_url}/messages"
+        if api_key:
+            headers["x-api-key"] = api_key
+        headers["anthropic-version"] = "2023-06-01"
+        sys_parts: List[str] = []
+        non_sys: List[Dict[str, Any]] = []
+        for m in messages:
+            role = str(m.get("role") or "user")
+            content = m.get("content")
+            if role == "system":
+                if content:
+                    sys_parts.append(str(content))
+            else:
+                non_sys.append({"role": "assistant" if role == "assistant" else "user", "content": str(content or "")})
+        if not non_sys:
+            non_sys = [{"role": "user", "content": ""}]
+        payload: Dict[str, Any] = {
+            "model": model,
+            "messages": non_sys,
+            "max_tokens": int(max_tokens),
+            "temperature": float(temperature),
+        }
+        if sys_parts:
+            payload["system"] = "\n\n".join(sys_parts)
+    else:
+        url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        payload = {
+            "model": model,
+            "messages": list(messages),
+            "max_tokens": int(max_tokens),
+            "temperature": float(temperature),
+            "stream": False,
+        }
+        if is_local:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+        if extra_body:
+            if is_local:
+                payload.update(extra_body)
+            else:
+                filtered_extra = {k: v for k, v in extra_body.items() if k not in _LOCAL_ONLY_EXTRA_BODY_KEYS}
+                if filtered_extra:
+                    payload.update(filtered_extra)
+    if extra_headers:
+        headers.update(extra_headers)
+    return url, headers, payload, api_format
+
+
+def extract_chat_response_text(resp_doc: Dict[str, Any], api_format: str = "openai") -> str:
+    if not isinstance(resp_doc, dict):
+        return ""
+    if str(api_format).lower() == "anthropic":
+        parts = [
+            str(b.get("text") or "")
+            for b in (resp_doc.get("content") or [])
+            if isinstance(b, dict) and b.get("type") == "text"
+        ]
+        txt = "".join(parts).strip()
+        return txt or str(resp_doc.get("completion") or "").strip()
+    return str((((resp_doc.get("choices") or [{}])[0].get("message") or {}).get("content") or "")).strip()
+
+
+
 if __name__ == "__main__":
     raise SystemExit(_cli())

@@ -21,6 +21,7 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -39,10 +40,13 @@ except Exception:
     ZoneInfo = None  # type: ignore[assignment]
     _available_timezones = None
 
-for _ws_dir in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
-    _ws_s = str(_ws_dir)
-    if _ws_dir.is_dir() and _ws_s not in sys.path:
-        sys.path.insert(0, _ws_s)
+_CC_SELF_DIR = str(Path(__file__).resolve().parent)
+if _CC_SELF_DIR in sys.path:
+    sys.path.remove(_CC_SELF_DIR)
+sys.path.insert(0, _CC_SELF_DIR)
+_CC_LOCAL_BIN = Path.home() / ".local" / "bin"
+if _CC_LOCAL_BIN.is_dir() and str(_CC_LOCAL_BIN) not in sys.path:
+    sys.path.append(str(_CC_LOCAL_BIN))
 try:
     import awnix_workspace_sync as _ws_sync  # type: ignore[import-not-found]
 except Exception:
@@ -710,6 +714,34 @@ def parse_daemon_command(raw: str) -> Tuple[str, str]:
     if action not in ("toggle", "show", "hide", "bench", "ping"):
         return ("toggle", "wifi")
     return (action, tab)
+
+
+def parse_daemon_request(raw: str) -> Dict[str, Any]:
+    """Parse either a JSON-line request (`os_control`, `os_state`, `quota`) or legacy text command."""
+    s = (raw or "").strip()
+    if s.startswith("{"):
+        try:
+            obj = json.loads(s)
+            if isinstance(obj, dict) and obj.get("cmd"):
+                return {"kind": "json", "cmd": str(obj["cmd"]).strip().lower(), "payload": obj}
+        except Exception:
+            pass
+    parts = s.split(None, 1)
+    if parts:
+        head = parts[0].lower()
+        if head in ("os_control", "os-control") and len(parts) > 1:
+            try:
+                obj = json.loads(parts[1])
+                if isinstance(obj, dict):
+                    return {"kind": "json", "cmd": "os_control", "payload": obj}
+            except Exception:
+                return {"kind": "json", "cmd": "os_control", "payload": {"raw": parts[1]}}
+        if head in ("os_state", "os-state"):
+            return {"kind": "json", "cmd": "os_state", "payload": {}}
+        if head == "quota":
+            return {"kind": "json", "cmd": "quota", "payload": {}}
+    action, tab = parse_daemon_command(s)
+    return {"kind": "legacy", "action": action, "tab": tab}
 
 
 def _split_nmcli_escaped(line: str) -> List[str]:
@@ -2711,6 +2743,215 @@ def _decode_data_url_bytes(data_url: str) -> Optional[bytes]:
         return None
 
 
+def _quota_usage_path(home: Optional[Any] = None) -> Path:
+    h = Path(home).expanduser().resolve() if home is not None else Path.home().resolve()
+    return h / ".local" / "state" / "awnix" / "quota-usage.json"
+
+
+def _read_local_quota_counters(home: Optional[Any] = None) -> Dict[str, Any]:
+    p = _quota_usage_path(home)
+    base: Dict[str, Any] = {
+        "ok": True,
+        "cost_usd": 0.0,
+        "requests": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "tokens_total": 0,
+        "rate_per_min": 0.0,
+        "by_model": {},
+        "updated_at": 0.0,
+    }
+    if not p.is_file():
+        return base
+    try:
+        d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+        if isinstance(d, dict):
+            req_n = int(d.get("requests") or 0)
+            pt = int(d.get("prompt_tokens") or 0)
+            ct = int(d.get("completion_tokens") or 0)
+            base["requests"] = req_n
+            base["prompt_tokens"] = pt
+            base["completion_tokens"] = ct
+            base["tokens_total"] = pt + ct
+            base["rate_per_min"] = float(d.get("rate_per_min") or 0.0)
+            base["by_model"] = dict(d.get("by_model") or {})
+            base["updated_at"] = float(d.get("updated_at") or 0.0)
+    except Exception:
+        pass
+    return base
+
+
+_QUOTA_USAGE_LOCK = threading.RLock()
+
+
+def record_local_quota_usage(
+    model: str = "local",
+    *,
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
+    requests: int = 1,
+    home: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Atomically record local $0 inference token/request counters (thread + process safe)."""
+    p = _quota_usage_path(home)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    lock_p = p.parent / f".{p.name}.lock"
+    with _QUOTA_USAGE_LOCK:
+        with open(lock_p, "a+", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                cur = _read_local_quota_counters(home)
+                cur["requests"] = int(cur.get("requests") or 0) + max(0, int(requests))
+                cur["prompt_tokens"] = int(cur.get("prompt_tokens") or 0) + max(0, int(prompt_tokens))
+                cur["completion_tokens"] = int(cur.get("completion_tokens") or 0) + max(0, int(completion_tokens))
+                cur["tokens_total"] = cur["prompt_tokens"] + cur["completion_tokens"]
+                by_m = dict(cur.get("by_model") or {})
+                mkey = str(model or "local")[:80]
+                m_rec = dict(by_m.get(mkey) or {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0})
+                m_rec["requests"] = int(m_rec.get("requests") or 0) + max(0, int(requests))
+                m_rec["prompt_tokens"] = int(m_rec.get("prompt_tokens") or 0) + max(0, int(prompt_tokens))
+                m_rec["completion_tokens"] = int(m_rec.get("completion_tokens") or 0) + max(0, int(completion_tokens))
+                by_m[mkey] = m_rec
+                cur["by_model"] = by_m
+                cur["updated_at"] = time.time()
+                fd, tmp_name = tempfile.mkstemp(prefix=f".{p.name}.", suffix=".tmp", dir=str(p.parent))
+                try:
+                    os.fchmod(fd, 0o600)
+                    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                        fh.write(json.dumps(cur, indent=2) + "\n")
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    os.replace(tmp_name, str(p))
+                    os.chmod(str(p), 0o600)
+                except Exception:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+                    raise
+                return cur
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def _quota_http_get(url: str, timeout: float = 0.35) -> Optional[Dict[str, Any]]:
+    import urllib.request
+    try:
+        req = urllib.request.Request(url, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            d = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+        return d if isinstance(d, dict) else None
+    except Exception:
+        return None
+
+
+def collect_quota_telemetry(
+    *,
+    home: Optional[Any] = None,
+    fetcher: Optional[Callable[[str, float], Optional[Dict[str, Any]]]] = None,
+    timeout: float = 0.35,
+) -> Dict[str, Any]:
+    """Collect unified local $0 + AitherQuota (:8139) + Fusion (:8150) + Cloud spend telemetry (no fake zeros)."""
+    import concurrent.futures
+
+    local_block = _read_local_quota_counters(home)
+    get_fn = fetcher if callable(fetcher) else _quota_http_get
+    urls = {
+        "quota_usage": "http://127.0.0.1:8139/quota/usage",
+        "quota_limits": "http://127.0.0.1:8139/quota/limits",
+        "fusion_usage": "http://127.0.0.1:8150/v1/fusion/usage",
+        "cloud_spend": "http://127.0.0.1:8150/cloud/spend?hours=24",
+    }
+    results: Dict[str, Optional[Dict[str, Any]]] = {k: None for k in urls}
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+    futs = {pool.submit(get_fn, u, timeout): k for k, u in urls.items()}
+    try:
+        for fut in concurrent.futures.as_completed(futs, timeout=max(0.4, timeout * 2.5)):
+            k = futs[fut]
+            try:
+                results[k] = fut.result()
+            except Exception:
+                results[k] = None
+    except concurrent.futures.TimeoutError:
+        for fut, k in futs.items():
+            if fut.done():
+                try:
+                    results[k] = fut.result()
+                except Exception:
+                    results[k] = None
+            else:
+                fut.cancel()
+                results[k] = None
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    cs = results["cloud_spend"]
+    fu = results["fusion_usage"]
+    cs_ok = isinstance(cs, dict) and (cs.get("ok") is not False) and ("total_usd" in cs or "spend_usd" in cs)
+    fu_usd = fu.get("cloud_usd", fu.get("total_usd")) if isinstance(fu, dict) and fu.get("ok") is not False else None
+
+    if cs_ok and cs is not None:
+        cloud_block: Dict[str, Any] = {
+            "ok": True,
+            "status": "live",
+            "total_usd": float(cs.get("total_usd", cs.get("spend_usd"))),
+            "hours": int(cs.get("hours") or 24),
+            "by_provider": dict(cs.get("by_provider") or {}),
+            "source": "microscheduler:8150",
+        }
+    elif fu_usd is not None:
+        cloud_block = {
+            "ok": True,
+            "status": "live",
+            "total_usd": float(fu_usd),
+            "hours": 24,
+            "by_provider": dict((fu or {}).get("by_provider") or {}),
+            "source": "fusion:8150",
+        }
+    else:
+        # Strict no-fake-zeros rule: unreachable metered endpoints MUST NOT become $0.00!
+        cloud_block = {
+            "ok": False,
+            "status": "unavailable",
+            "total_usd": None,
+            "hours": 24,
+            "by_provider": {},
+            "source": "offline",
+        }
+
+    routing_mode = "local_first"
+    active_backend = "awzeal-local"
+    try:
+        _sdir = str(Path(__file__).resolve().parent)
+        if _sdir not in sys.path:
+            sys.path.insert(0, _sdir)
+        import awnix_backends_api as _bapi  # type: ignore
+
+        inv = _bapi.list_backends(probe=False, home=home)
+        if inv.get("ok"):
+            routing_mode = str(inv.get("routing_mode") or "local_first")
+            active_backend = str(inv.get("active_backend_id") or "awzeal-local")
+    except Exception:
+        pass
+
+    return {
+        "ok": True,
+        "local": local_block,
+        "cloud": cloud_block,
+        "aither_quota": {
+            "ok": isinstance(results["quota_usage"], dict) or isinstance(results["quota_limits"], dict),
+            "usage": results["quota_usage"],
+            "limits": results["quota_limits"],
+        },
+        "fusion": {
+            "ok": isinstance(fu, dict) and fu.get("ok") is not False,
+            "usage": fu,
+        },
+        "routing_mode": routing_mode,
+        "active_backend": active_backend,
+    }
+
+
 def collect_live_telemetry() -> Dict[str, Any]:
     """Collect full control-center telemetry snapshot (runs ONLY in background thread)."""
     _ensure_wayland_hypr_env()
@@ -2840,6 +3081,16 @@ def collect_live_telemetry() -> Dict[str, Any]:
     }
     microsec = read_microsec_shield_fast()
 
+    stack_open_decisions = 0
+    try:
+        _cc_dir = str(Path(__file__).resolve().parent)
+        if _cc_dir not in sys.path:
+            sys.path.insert(0, _cc_dir)
+        import awnix_stack_api as _sapi  # type: ignore
+        stack_open_decisions = int((_sapi.get_decisions_payload() or {}).get("count") or 0)
+    except Exception:
+        stack_open_decisions = 0
+
     return {
         "updated_at": time.time(),
         "wifi": {
@@ -2877,6 +3128,8 @@ def collect_live_telemetry() -> Dict[str, Any]:
         "awdive": probe_awdive_status(),
         "phone_link": probe_phone_link_status(),
         "mdm": mdm,
+        "quota": collect_quota_telemetry(),
+        "stack": {"open_decisions": stack_open_decisions},
     }
 
 
@@ -2915,6 +3168,16 @@ def _default_telemetry() -> Dict[str, Any]:
             "worker_lending": read_worker_lending(),
             "hearth_consent": read_hearth_consent(),
         },
+        "quota": {
+            "ok": True,
+            "local": _read_local_quota_counters(),
+            "cloud": {"ok": False, "status": "unavailable", "total_usd": None, "hours": 24, "by_provider": {}, "source": "offline"},
+            "aither_quota": {"ok": False, "usage": None, "limits": None},
+            "fusion": {"ok": False, "usage": None},
+            "routing_mode": "local_first",
+            "active_backend": "awzeal-local",
+        },
+        "stack": {"open_decisions": 0},
     }
 
 
@@ -3036,18 +3299,20 @@ def send_daemon_command(
 
 
 def send_daemon_json(
-    command: str, sock_path: Optional[Path] = None, timeout: float = 1.0
-) -> Tuple[Optional[Dict[str, Any]], float]:
-    """Send a JSON-returning socket command ('state', 'exec ...') to the daemon."""
+    command_or_payload: Any, sock_path: Optional[Path] = None, timeout: float = 1.5
+) -> Tuple[Any, Any]:
+    """Send a JSON-returning socket command ('state', 'exec ...', or JSON dict) to the daemon."""
+    is_dict_req = isinstance(command_or_payload, dict)
     path = sock_path or _socket_path()
     if not path.exists():
-        return None, 0.0
+        return (False, {"ok": False, "error": "socket_missing"}) if is_dict_req else (None, 0.0)
+    raw_req = json.dumps(command_or_payload) if is_dict_req else str(command_or_payload)
     t0 = time.perf_counter()
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         sock.settimeout(timeout)
         sock.connect(str(path))
-        sock.sendall((command.strip() + "\n").encode("utf-8"))
+        sock.sendall((raw_req.strip() + "\n").encode("utf-8"))
         chunks: List[bytes] = []
         while True:
             chunk = sock.recv(8192)
@@ -3059,11 +3324,15 @@ def send_daemon_json(
         dt_ms = (time.perf_counter() - t0) * 1000.0
         text = b"".join(chunks).decode("utf-8", errors="replace").strip()
         if not text:
-            return None, dt_ms
+            return (False, {"ok": False, "error": "empty_response"}) if is_dict_req else (None, dt_ms)
         parsed = json.loads(text)
+        if is_dict_req:
+            if isinstance(parsed, dict):
+                return bool(parsed.get("ok", True)), parsed
+            return False, {"ok": False, "error": "invalid_json_response"}
         return (parsed if isinstance(parsed, dict) else {"ok": True, "data": parsed}), dt_ms
-    except Exception:
-        return None, 0.0
+    except Exception as exc:
+        return (False, {"ok": False, "error": str(exc)[:160]}) if is_dict_req else (None, 0.0)
     finally:
         try:
             sock.close()
@@ -3079,8 +3348,10 @@ class ControlCenterSocketServer:
         on_command: Callable[[str, str, Optional[threading.Event]], None],
         sock_path: Optional[Path] = None,
         os_engine: Any = None,
+        on_json_command: Optional[Callable[[str, Dict[str, Any]], Dict[str, Any]]] = None,
     ) -> None:
         self._on_command = on_command
+        self._on_json_command = on_json_command
         self.sock_path = sock_path or _socket_path()
         self._os_engine = os_engine
         self._sock: Optional[socket.socket] = None
@@ -3118,6 +3389,26 @@ class ControlCenterSocketServer:
         self._thread = threading.Thread(target=self._serve, name="awnix-cc-sock", daemon=True)
         self._thread.start()
 
+    def _dispatch_json_cmd(self, cmd_name: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if callable(self._on_json_command):
+            return self._on_json_command(cmd_name, payload)
+        if cmd_name == "quota":
+            return collect_quota_telemetry()
+        _sdir = str(Path(__file__).resolve().parent)
+        if _sdir not in sys.path:
+            sys.path.insert(0, _sdir)
+        import awnix_os_control as _osc  # type: ignore
+        if cmd_name == "os_state":
+            return {"ok": True, "state": _osc.get_os_state()}
+        if cmd_name == "os_control":
+            dom = str(payload.get("domain") or "")
+            act = str(payload.get("action") or "")
+            prm = payload.get("params") if isinstance(payload.get("params"), dict) else {}
+            if act == "undo" and not dom:
+                return _osc.undo_last_control()
+            return _osc.execute_os_control(dom, act, prm)
+        return {"ok": False, "error": f"unknown_json_cmd:{cmd_name}"}
+
     def _serve(self) -> None:
         assert self._sock is not None
         while not self._stop.is_set():
@@ -3130,34 +3421,40 @@ class ControlCenterSocketServer:
             raw = ""
             try:
                 conn.settimeout(1.0)
-                raw = conn.recv(4096).decode("utf-8", errors="ignore")
-                action, tab = parse_daemon_command(raw)
-                if action == "ping":
-                    conn.sendall(b"ok\n")
-                elif action in ("state", "exec"):
-                    aoc = self._load_os_control()
-                    if aoc is None:
-                        conn.sendall(b'{"ok":false,"error":"os_control_unavailable"}\n')
-                    elif action == "state":
-                        q = {"tier": tab} if tab else {}
-                        _, payload = aoc.handle_http_os_request("GET", "/os/state", query=q, engine=self._os_engine)
-                        conn.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
-                    else:
-                        body: Dict[str, Any] = {}
-                        if tab.startswith("{"):
-                            parsed = json.loads(tab)
-                            if isinstance(parsed, dict):
-                                body = parsed
-                        elif tab:
-                            body = {"utterance": tab}
-                        body.setdefault("source", "control_center_sock")
-                        _, payload = aoc.handle_http_os_request("POST", "/os/control", body=body, engine=self._os_engine)
-                        conn.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+                conn.settimeout(1.0)
+                raw = conn.recv(8192).decode("utf-8", errors="ignore")
+                if raw.lstrip().startswith("{"):
+                    req = parse_daemon_request(raw)
+                    res = self._dispatch_json_cmd(req["cmd"], req["payload"])
+                    conn.sendall((json.dumps(res, ensure_ascii=False) + "\n").encode("utf-8"))
                 else:
-                    ack = threading.Event()
-                    self._on_command(action, tab, ack)
-                    ack.wait(timeout=0.35)
-                    conn.sendall(b"ok\n")
+                    action, tab = parse_daemon_command(raw)
+                    if action == "ping":
+                        conn.sendall(b"ok\n")
+                    elif action in ("state", "exec"):
+                        aoc = self._load_os_control()
+                        if aoc is None:
+                            conn.sendall(b'{"ok":false,"error":"os_control_unavailable"}\n')
+                        elif action == "state":
+                            q = {"tier": tab} if tab else {}
+                            _, payload = aoc.handle_http_os_request("GET", "/os/state", query=q, engine=self._os_engine)
+                            conn.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+                        else:
+                            body: Dict[str, Any] = {}
+                            if tab.startswith("{"):
+                                parsed = json.loads(tab)
+                                if isinstance(parsed, dict):
+                                    body = parsed
+                            elif tab:
+                                body = {"utterance": tab}
+                            body.setdefault("source", "control_center_sock")
+                            _, payload = aoc.handle_http_os_request("POST", "/os/control", body=body, engine=self._os_engine)
+                            conn.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+                    else:
+                        ack = threading.Event()
+                        self._on_command(action, tab, ack)
+                        ack.wait(timeout=0.35)
+                        conn.sendall(b"ok\n")
             except Exception as exc:
                 try:
                     err_b = (json.dumps({"ok": False, "error": str(exc)[:160]}) + "\n").encode("utf-8")
@@ -3625,9 +3922,9 @@ def resolve_theme_and_brand(home: Optional[Path] = None) -> Dict[str, Any]:
         or "aitherium-obsidian"
     ).strip().lower()
     is_custom_tenant = tenant_slug not in ("aitherium", "uprizeos", "hearth", "fairies")
-    if not is_custom_tenant and (preset == "uprizeos" or ui_shell_low in ("uprizeos", "uprize", "activity")):
+    if not is_custom_tenant and (preset in ("uprizeos", "upriseos") or ui_shell_low in ("uprizeos", "upriseos", "uprize", "activity")):
         tenant_slug = "uprizeos"
-    elif not is_custom_tenant and (preset in ("hearth", "aither-hearth") or ui_shell_low in ("hearth", "family", "seed", "aither-hearth")):
+    elif not is_custom_tenant and (preset in ("hearth", "aither-hearth", "homeos") or ui_shell_low in ("hearth", "homeos", "home", "family", "seed", "aither-hearth")):
         tenant_slug = "hearth"
     elif not is_custom_tenant and (
         preset in ("fairies", "fairiesos", "hpc")
@@ -3970,6 +4267,22 @@ def build_css(theme: Dict[str, Any]) -> bytes:
         font-family: "JetBrains Mono", monospace;
         font-size: 9.5px;
     }}
+    .cc-row-title {{
+        color: {fg};
+        font-family: "Inter", "Noto Sans", sans-serif;
+        font-size: 12px;
+        font-weight: 600;
+    }}
+    .cc-badge {{
+        background-color: rgba({ar}, {ag}, {ab}, 0.12);
+        border: 1px solid rgba({ar}, {ag}, {ab}, 0.34);
+        border-radius: 6px;
+        padding: 1px 6px;
+        color: {accent};
+        font-family: "JetBrains Mono", monospace;
+        font-size: 9px;
+        font-weight: 700;
+    }}
     .cc-row-cta {{
         background-color: rgba(255, 255, 255, 0.04);
         border: 1px solid rgba(255, 255, 255, 0.10);
@@ -4148,9 +4461,13 @@ def build_css(theme: Dict[str, Any]) -> bytes:
 def _load_extensions_module() -> Any:
     """Safely import awnix_extensions from sibling dir or ~/.local/bin."""
     try:
-        for cand in (str(Path(__file__).resolve().parent), str(Path.home() / ".local" / "bin")):
-            if cand and cand not in sys.path:
-                sys.path.insert(0, cand)
+        self_dir = str(Path(__file__).resolve().parent)
+        if self_dir in sys.path:
+            sys.path.remove(self_dir)
+        sys.path.insert(0, self_dir)
+        local_bin = str(Path.home() / ".local" / "bin")
+        if local_bin and local_bin not in sys.path:
+            sys.path.append(local_bin)
         import awnix_extensions as _ext  # type: ignore[import-not-found]
         return _ext
     except Exception:
@@ -4497,15 +4814,31 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
         tab_bar.set_homogeneous(True)
         tab_btns: Dict[str, Gtk.Button] = {}
         tab_counts: Dict[str, Gtk.Label] = {}
-        tab_titles = {"wifi": "Fleet", "bluetooth": "Fairies", "audio": "Local AI", "display": "System", "gaming": "Gaming", "aither": "Stack"}
-        tab_tips = {
-            "wifi": "Wi-Fi Networks, AitherMesh & Device Link (1)",
-            "bluetooth": "Fairies · Alerts, Voice Loop & Bluetooth (2)",
-            "audio": "Local AI · Worker Lending, KVHolder & Audio (3)",
-            "display": "System · Hearth Consent, Wear Palette & Display (4)",
-            "gaming": "Gaming · SteamOS Game Mode, RTX 5070 & Proton (5)",
-            "aither": "Aither Stack · awdesk, awavatar, Decisions, Routines, Browser, Rails, OS Extensions & awsettings (6)",
-        }
+        is_homeos_ui = (theme.get("tenant") == "hearth")
+        tab_titles = (
+            {"wifi": "Home", "bluetooth": "Voice & BT", "audio": "Local AI", "display": "System", "gaming": "Play", "aither": "Apps"}
+            if is_homeos_ui
+            else {"wifi": "Fleet", "bluetooth": "Fairies", "audio": "Local AI", "display": "System", "gaming": "Gaming", "aither": "Stack"}
+        )
+        tab_tips = (
+            {
+                "wifi": "Wi-Fi Networks, Home Hub & Device Link (1)",
+                "bluetooth": "Voice Assistant & Bluetooth Devices (2)",
+                "audio": "Local $0 AI & Audio Controls (3)",
+                "display": "Family Consent, Display & Time (4)",
+                "gaming": "Play Mode & Local Games (5)",
+                "aither": "HomeOS Apps, Routines & Extensions (6)",
+            }
+            if is_homeos_ui
+            else {
+                "wifi": "Wi-Fi Networks, AitherMesh & Device Link (1)",
+                "bluetooth": "Fairies · Alerts, Voice Loop & Bluetooth (2)",
+                "audio": "Local AI · Worker Lending, KVHolder & Audio (3)",
+                "display": "System · Hearth Consent, Wear Palette & Display (4)",
+                "gaming": "Gaming · SteamOS Game Mode, RTX 5070 & Proton (5)",
+                "aither": "Aither Stack · awdesk, awavatar, Decisions, Routines, Browser, Rails, OS Extensions & awsettings (6)",
+            }
+        )
 
         # Single Body ScrolledWindow (ZERO nested ScrolledWindows — eliminates GTK4 0x0 child allocation bug!)
         scroll = Gtk.ScrolledWindow()
@@ -4578,7 +4911,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                             pw_ssid=state.get("pw_ssid"),
                             hidden_open=bool(state.get("hidden_open")),
                             wifi_filter=str(state.get("wifi_filter") or ""),
-                            input_focused=False,
+                            input_focused=_input_widget_focused(),
                         ):
                             _render_tab()
                         return False
@@ -4651,11 +4984,16 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 status_pill.set_text("○ OFFLINE")
                 status_pill.add_css_class("warn")
 
-            mdm_strip.set_text(
-                f"MDM · Mesh: {mt.get('target', 'auto')} ({mt.get('posture', 'fleet-multi')}) · "
-                f"Worker: {'On (' + str(wl.get('parallel', 1)) + ')' if wl.get('worker_on') else 'Off'}"
-                f"{' · CHILD LITE' if child_restricted else ''}"
-            )
+            if is_homeos_ui:
+                mdm_strip.set_text(
+                    f"HomeOS · Local AI ($0) · {'Family Safe' if child_restricted else 'Home Mode'}"
+                )
+            else:
+                mdm_strip.set_text(
+                    f"MDM · Mesh: {mt.get('target', 'auto')} ({mt.get('posture', 'fleet-multi')}) · "
+                    f"Worker: {'On (' + str(wl.get('parallel', 1)) + ')' if wl.get('worker_on') else 'Off'}"
+                    f"{' · CHILD LITE' if child_restricted else ''}"
+                )
 
             if cur == "wifi":
                 w = snap["wifi"]
@@ -6033,10 +6371,28 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 pair_status.set_xalign(0.0)
 
                 def _do_pair(*_a: Any) -> None:
-                    res = submit_pair_code(pair_entry.get_text())
-                    pair_status.set_text(res.get("detail") or res.get("error") or "Done")
-                    if res.get("ok"):
-                        pair_entry.set_text("")
+                    code_txt = pair_entry.get_text()
+                    pair_btn.set_sensitive(False)
+                    pair_entry.set_sensitive(False)
+                    pair_status.set_text("Linking device…")
+
+                    def _worker() -> None:
+                        try:
+                            res = submit_pair_code(code_txt)
+                        except Exception as exc:
+                            res = {"ok": False, "error": str(exc)[:120]}
+
+                        def _done() -> bool:
+                            pair_btn.set_sensitive(not child_restricted)
+                            pair_entry.set_sensitive(not child_restricted)
+                            pair_status.set_text(res.get("detail") or res.get("error") or "Done")
+                            if res.get("ok"):
+                                pair_entry.set_text("")
+                            return False
+
+                        GLib.idle_add(_done)
+
+                    threading.Thread(target=_worker, name="awnix-cc-pair", daemon=True).start()
 
                 pair_entry.connect("activate", _do_pair)
                 pair_btn.connect("clicked", _do_pair)
@@ -6304,6 +6660,23 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                     par_row.append(pb)
                 body_box.append(par_row)
 
+                _section_lbl("USAGE & QUOTA")
+                q_snap = snap.get("quota") or {}
+                q_loc = q_snap.get("local") or {}
+                q_cld = q_snap.get("cloud") or {}
+                cld_str = f"${q_cld['total_usd']:.4f}" if q_cld.get("total_usd") is not None else "Unavailable"
+                q_lbl = Gtk.Label(
+                    label=(
+                        f"Local ($0): {q_loc.get('requests', 0)} req · {q_loc.get('tokens_total', 0)} tok · "
+                        f"Mode: {q_snap.get('routing_mode', 'local_first')} ({q_snap.get('active_backend', 'awzeal-local')}) · "
+                        f"Cloud 24h: {cld_str}"
+                    )
+                )
+                q_lbl.set_xalign(0.0)
+                q_lbl.set_wrap(True)
+                q_lbl.add_css_class("cc-sub")
+                body_box.append(q_lbl)
+
                 _section_lbl("MASTER OUTPUT & MICROPHONE")
                 orow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
                 omute = Gtk.Button(label="MUTED" if au["sink_muted"] else "OUT")
@@ -6550,6 +6923,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 if tz_cur in tz_choices_ref[0]:
                     tz_dd.set_selected(tz_choices_ref[0].index(tz_cur))
                 tz_dd.set_hexpand(True)
+                matched_tzs_box = [matched_tzs]
 
                 def _on_tz_filter_changed(ent: Gtk.Entry) -> None:
                     q_now = ent.get_text()
@@ -6928,16 +7302,24 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 hw_lbl.add_css_class("cc-sub")
                 body_box.append(hw_lbl)
 
+                def _term_cmd(title: str, cmd_parts: List[Any]) -> List[str]:
+                    awd = _resolve_bin("awdesk")
+                    if awd and (Path(awd).is_file() or shutil.which(awd)):
+                        cmd_str = " ".join(shlex.quote(str(p)) for p in cmd_parts)
+                        return [awd, "terminal", "--title", title, "--cmd", cmd_str]
+                    foot_bin = shutil.which("foot") or "foot"
+                    return [foot_bin, "--app-id=awnix-float", "-e", *(str(p) for p in cmd_parts)]
+
                 qgrid = Gtk.Grid(column_spacing=6, row_spacing=6)
                 qgrid.set_column_homogeneous(True)
                 fp_enroll_ok = bool(au_hw.get("fingerprint_available")) and bool(shutil.which("fprintd-enroll"))
                 actions = [
                     ("Power Menu", [_resolve_bin("awnix-power"), "menu"], True, "Open Lock / Suspend / Reboot / Power Off menu"),
                     ("Save Snapshot", [_resolve_bin("awnix-snapshot"), "save", "--reason", "control-center"], True, "Create a system snapshot"),
-                    ("Arm Hibernate", _resolve_terminal_argv([_resolve_bin("awnix-power"), "arm-hibernate"]), True, "Prepare encrypted hibernate resume"),
-                    ("Enroll FP", _resolve_terminal_argv(["fprintd-enroll"]), fp_enroll_ok, "Enroll a fingerprint sensor finger" if fp_enroll_ok else "No fingerprint reader detected on this device"),
+                    ("Arm Hibernate", _term_cmd("Arm Hibernate", [_resolve_bin("awnix-power"), "arm-hibernate"]), True, "Prepare encrypted hibernate resume"),
+                    ("Enroll FP", _term_cmd("Fingerprint Enroll", ["fprintd-enroll"]), fp_enroll_ok, "Enroll a fingerprint sensor finger" if fp_enroll_ok else "No fingerprint reader detected on this device"),
                     ("Theme Studio", [_resolve_bin("awnix-theme-studio")], True, "Customize DarkGlass colors & themes"),
-                    ("Install Dev Tools", _resolve_terminal_argv([_resolve_bin("awnix-install"), *DEV_TOOLS]), True, "Install btop, lazygit, lazydocker, mise"),
+                    ("Install Dev Tools", _term_cmd("Install Dev Tools", [_resolve_bin("awnix-install"), *DEV_TOOLS]), True, "Install btop, lazygit, lazydocker, mise"),
                 ]
                 for i, (lbl, cmd, enabled_act, tip_act) in enumerate(actions):
                     qb = Gtk.Button(label=lbl)
@@ -6949,7 +7331,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 body_box.append(qgrid)
 
             elif cur == "gaming":
-                _section_lbl("STEAMOS GAME MODE")
+                _section_lbl("HOMEOS PLAY MODE" if is_homeos_ui else "STEAMOS GAME MODE")
                 ntsync_ok = os.path.exists("/dev/ntsync")
                 gpu_ok = os.path.exists("/dev/nvidiactl")
                 gm_ref = 0
@@ -7008,12 +7390,12 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                             sys.path.insert(0, _sdir)
                         try:
                             import awnix_stack_api as _sapi  # type: ignore
-                            res_s = _sapi.get_stack_summary()
+                            stack_snap = _sapi.get_stack_summary()
                         except Exception as exc:
-                            res_s = {"ok": False, "error": str(exc)}
+                            stack_snap = {"ok": False, "error": str(exc)}
                         GLib.idle_add(
                             lambda: (
-                                state.update({"stack_summary": res_s, "stack_loading": False}),
+                                state.update({"stack_summary": stack_snap, "stack_loading": False}),
                                 (_render_tab() if win.get_visible() and state["active_tab"] == "aither" else None),
                                 False,
                             )[2]
@@ -7021,17 +7403,19 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
 
                     threading.Thread(target=_bg_stack, name="awnix-cc-stack", daemon=True).start()
 
-                snap = state.get("stack_summary") if isinstance(state.get("stack_summary"), dict) else {}
+                stack_snap = state.get("stack_summary") if isinstance(state.get("stack_summary"), dict) else {}
 
-                _section_lbl("AITHERDESK · AVATAR · DECISIONS")
-                desk_info = snap.get("awdesk") or {}
-                dec_info = snap.get("decisions") or {}
-                av_info = snap.get("awavatar") or {}
-                br_info = snap.get("browser") or {}
+                _section_lbl("HOMEOS APPS · VOICE · CARDS" if is_homeos_ui else "AITHERDESK · AVATAR · DECISIONS")
+                desk_info = stack_snap.get("awdesk") or {}
+                dec_info = stack_snap.get("decisions") or {}
+                av_info = stack_snap.get("awavatar") or {}
+                br_info = stack_snap.get("browser") or {}
                 obs_info = br_info.get("obscura") or {}
-                rt_info = snap.get("routines") or {}
-                rails_info = snap.get("rails") or {}
-                set_info = snap.get("settings") or {}
+                rt_info = stack_snap.get("routines") or {}
+                rails_info = stack_snap.get("rails") or {}
+                set_info = stack_snap.get("settings") or {}
+                os_exts = list_os_extensions()
+                tab_counts["aither"].set_text(str(dec_info.get("open_count") or len(os_exts)))
 
                 st_line = (
                     f"Desk: {'Online (' + str(desk_info.get('memory_mb', '?')) + 'MB)' if desk_info.get('online') else 'Offline'} · "
@@ -7128,7 +7512,22 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                     kl.add_css_class("cc-sub")
                     body_box.append(kl)
 
-                os_exts = list_os_extensions()
+                _section_lbl("USAGE & QUOTA")
+                q_a = snap.get("quota") or {}
+                q_aloc = q_a.get("local") or {}
+                q_acld = q_a.get("cloud") or {}
+                q_acld_s = f"${q_acld['total_usd']:.4f}" if q_acld.get("total_usd") is not None else "Unavailable"
+                q_albl = Gtk.Label(
+                    label=(
+                        f"Local ($0): {q_aloc.get('requests', 0)} req · {q_aloc.get('tokens_total', 0)} tok · "
+                        f"Cloud 24h: {q_acld_s} · Backend: {q_a.get('active_backend', 'awzeal-local')}"
+                    )
+                )
+                q_albl.set_xalign(0.0)
+                q_albl.set_wrap(True)
+                q_albl.add_css_class("cc-sub")
+                body_box.append(q_albl)
+
                 _add_divider()
                 _section_lbl(f"OS EXTENSIONS ({len(os_exts)})")
 
@@ -7519,11 +7918,41 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--tz-sync", action="store_true", help="Detect and apply timezone from network when auto-timezone is enabled")
     ap.add_argument("--force", action="store_true", help="Force sync even if auto-timezone is disabled")
     ap.add_argument("--quiet", action="store_true", help="Suppress JSON stdout for background timer runs")
+    ap.add_argument("--os-control", metavar="JSON", default=None, help="Execute aither.os_control.v1 JSON payload with read-back")
+    ap.add_argument("--os-state", action="store_true", help="Print live/controlled OS control state JSON")
+    ap.add_argument("--quota", action="store_true", help="Print local + cloud quota telemetry JSON")
     ap.add_argument("--self-test", action="store_true", help="Run built-in verification")
     args = ap.parse_args(argv)
 
     if args.self_test:
         return run_self_test()
+    if args.quota:
+        qres = collect_quota_telemetry()
+        if not args.quiet:
+            print(json.dumps(qres, indent=2))
+        return 0 if qres.get("ok") else 1
+    if args.os_state or args.os_control is not None:
+        _sdir = str(Path(__file__).resolve().parent)
+        if _sdir not in sys.path:
+            sys.path.insert(0, _sdir)
+        import awnix_os_control as _osc  # type: ignore
+        if args.os_state:
+            st = _osc.get_os_state()
+            if not args.quiet:
+                print(json.dumps(st, indent=2))
+            return 0
+        try:
+            payload = json.loads(args.os_control)
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": f"invalid_json: {exc}"}))
+            return 1
+        dom = str(payload.get("domain") or "")
+        act = str(payload.get("action") or "")
+        prm = payload.get("params") if isinstance(payload.get("params"), dict) else {}
+        res = _osc.undo_last_control() if (act == "undo" and not dom) else _osc.execute_os_control(dom, act, prm)
+        if not args.quiet:
+            print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
     if args.tz_status:
         res = get_timezone_status()
         if not args.quiet:

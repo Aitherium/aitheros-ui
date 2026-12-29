@@ -9,6 +9,8 @@ so Aither executes on the computer for you instead of you doing manual clicks.
 CLI:
   awnix-agent-do                     # open context-aware Obsidian Agent Bar
   awnix-agent-do --prompt "<text>"   # execute directly with active window context
+  awnix-agent-do --context-json      # print bounded, scrubbed aither.context.v1 JSON
+  awnix-agent-do --clear-context     # clear bounded context ring buffer
   awnix-agent-do --read-clipboard    # read current selection/clipboard aloud (A11y)
   awnix-agent-do --self-test         # verify daemon token & :10001/health
 """
@@ -22,9 +24,43 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+_SELF_DIR = str(Path(__file__).resolve().parent)
+if _SELF_DIR not in sys.path:
+    sys.path.insert(0, _SELF_DIR)
+_LOCAL_BIN = Path.home() / ".local/bin"
+if _LOCAL_BIN.is_dir() and str(_LOCAL_BIN) not in sys.path:
+    sys.path.append(str(_LOCAL_BIN))
+
+try:
+    import awnix_context_envelope as _ctx_env
+except Exception:
+    _ctx_env = None  # type: ignore
+
+try:
+    import awnix_model_router as _model_router
+except Exception:
+    _model_router = None  # type: ignore
+
+try:
+    import awnix_backends_api as _backends_api
+except Exception:
+    _backends_api = None  # type: ignore
+
+
+def _resolve_bin(name: str) -> str:
+    sib = Path(__file__).resolve().parent / name
+    if sib.is_file():
+        return str(sib)
+    local = Path.home() / ".local" / "bin" / name
+    if local.is_file():
+        return str(local)
+    return shutil.which(name) or str(local)
 
 RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
 AGENT_URL = "http://127.0.0.1:10001/chat"
@@ -146,6 +182,62 @@ def _detect_domain(cls_name: str, title: str) -> str:
     return "web"
 
 
+def capture_context_envelope(
+    *,
+    session_id: str = "awnix-agent-do",
+    active_verb: str = "",
+    home: Optional[Any] = None,
+    xdg_runtime_dir: Optional[Any] = None,
+    state_path: Optional[Path] = None,
+    hypr_runner: Optional[Any] = None,
+    clip_runner: Optional[Any] = None,
+    persist: bool = True,
+) -> Dict[str, Any]:
+    """Capture a bounded, secret-scrubbed `aither.context.v1` envelope."""
+    if _ctx_env is not None:
+        probed = _ctx_env.probe_desktop_context(
+            home=home,
+            xdg_runtime_dir=xdg_runtime_dir,
+            hypr_runner=hypr_runner,
+            clip_runner=clip_runner,
+        )
+        env_doc = _ctx_env.build_context_envelope(
+            session_id=session_id,
+            active_verb=active_verb,
+            probed=probed,
+            home=home,
+            xdg_runtime_dir=xdg_runtime_dir,
+            state_path=state_path,
+            persist=persist,
+        )
+        env_doc["_clipboard"] = probed.get("clipboard", "")
+        return env_doc
+    cls, title, ws = "", "", ""
+    try:
+        aw = json.loads(_hyprctl("activewindow", "-j") or "{}")
+        cls = str(aw.get("class") or "")
+        title = str(aw.get("title") or "")
+        ws = str((aw.get("workspace") or {}).get("name") or "")
+    except Exception:
+        pass
+    return {
+        "schema": "aither.context.v1",
+        "session_id": session_id,
+        "os_tier": "aitheros",
+        "workspace_id": ws,
+        "active_window": {"id": "", "title": title[:240], "app_id": cls[:120], "backend": "hyprctl"},
+        "active_verb": active_verb,
+        "recent_steps": [],
+        "token_budget": 4000,
+        "context_summary": f"app={cls} title={title}"[:4000],
+        "privacy_tier": "standard",
+        "scrubbed": True,
+        "scrub_redactions": 0,
+        "updated_at": "",
+        "_clipboard": "",
+    }
+
+
 def _capture_context(home: Optional[Path] = None, tier_override: Optional[str] = None) -> Dict[str, Any]:
     ce = _load_ctx_mod()
     if ce is not None:
@@ -179,12 +271,38 @@ def _capture_context(home: Optional[Path] = None, tier_override: Optional[str] =
         ws = str((aw.get("workspace") or {}).get("name") or "")
     except Exception:
         pass
-    clip = ""
-    if shutil.which("wl-paste"):
+    return {
+        "schema": "aither.context.v1",
+        "session_id": session_id,
+        "os_tier": "aitheros",
+        "workspace_id": ws,
+        "active_window": {"id": "", "title": title[:240], "app_id": cls[:120], "backend": "hyprctl"},
+        "active_verb": active_verb,
+        "recent_steps": [],
+        "token_budget": 4000,
+        "context_summary": f"app={cls} title={title}"[:4000],
+        "privacy_tier": "standard",
+        "scrubbed": True,
+        "scrub_redactions": 0,
+        "updated_at": "",
+        "_clipboard": "",
+    }
+
+
+def _capture_context() -> Dict[str, Any]:
+    env_doc = capture_context_envelope(persist=False)
+    aw = env_doc.get("active_window") if isinstance(env_doc.get("active_window"), dict) else {}
+    cls = str(aw.get("app_id") or "")
+    title = str(aw.get("title") or "")
+    ws = str(env_doc.get("workspace_id") or "")
+    clip = str(env_doc.get("_clipboard") or "")
+    if not clip and shutil.which("wl-paste"):
         try:
             r = subprocess.run(["wl-paste", "-n", "--type", "text/plain"], capture_output=True, text=True, timeout=0.6, env=_hypr_env())
             if r.returncode == 0:
-                clip = (r.stdout or "").strip()[:300]
+                clip = (r.stdout or "").strip()[:600]
+                if _ctx_env is not None:
+                    clip, _ = _ctx_env.scrub_text(clip)
         except Exception:
             pass
     return {
@@ -199,6 +317,7 @@ def _capture_context(home: Optional[Path] = None, tier_override: Optional[str] =
         "tier": "aitheros",
         "tier_policy": {},
         "envelope": {},
+        "context_envelope": {},
     }
 
 
@@ -252,7 +371,148 @@ def _chips_for_context(ctx: Dict[str, Any]) -> List[Tuple[str, str]]:
     return list(DOMAIN_CHIPS.get(str(ctx.get("domain") or "web"), DOMAIN_CHIPS["web"]))
 
 
-def _call_awsh_agent(prompt: str, ctx: Dict[str, Any], *, agent_url: str = AGENT_URL) -> str:
+
+def _scrub_for_prompt(text: str) -> str:
+    if _ctx_env is not None:
+        clean, _ = _ctx_env.scrub_text(text)
+        return clean
+    return text
+
+
+def _select_agent_model_route(prompt: str, *, os_tier: Optional[str] = None, home: Optional[Any] = None) -> Dict[str, Any]:
+    low = (prompt or "").strip().lower()
+    task_cls = "quick_control" if len(low) <= 80 and any(w in low for w in ("open", "switch", "set", "mute", "toggle", "pin", "clear", "volume", "brightness")) else "ui_synthesis"
+    if _model_router is not None:
+        return _model_router.select_model_route(task_cls, os_tier=os_tier, home=home, probe=True, probe_timeout=0.2)
+    return {
+        "schema": "aither.model_route.v1",
+        "task_class": task_cls,
+        "os_tier": os_tier or "aitheros",
+        "latency_budget_ms": 4000,
+        "selected_model": "aitherzeal-35b-v2-128e",
+        "selected_backend_id": "awzeal-local",
+        "selected_endpoint": "http://127.0.0.1:10000/v1",
+        "fallback_chain": [],
+        "reason": "default",
+        "fallback_used": False,
+        "local_only_enforced": False,
+    }
+
+
+def _record_agent_outcome(
+    bid: str,
+    model: str,
+    *,
+    ok: bool,
+    latency_ms: Optional[float] = None,
+    status_code: Optional[int] = None,
+    tokens: Optional[int] = None,
+    error: str = "",
+    home: Optional[Any] = None,
+) -> None:
+    if _backends_api is not None and hasattr(_backends_api, "record_model_outcome"):
+        try:
+            _backends_api.record_model_outcome(
+                bid,
+                model,
+                ok=ok,
+                latency_ms=latency_ms,
+                status_code=status_code,
+                tokens=tokens,
+                error=error,
+                home=home,
+            )
+            return
+        except Exception:
+            pass
+    if _model_router is not None:
+        _model_router.record_route_outcome(
+            bid,
+            model,
+            ok=ok,
+            latency_ms=latency_ms,
+            status_code=status_code,
+            tokens=tokens,
+            error=error,
+            home=home,
+        )
+
+
+def _call_routed_llm_fallback(
+    full_prompt: str,
+    route_doc: Dict[str, Any],
+    *,
+    home: Optional[Any] = None,
+    secret_lookup: Optional[Any] = None,
+) -> Optional[str]:
+    chain = list(route_doc.get("fallback_chain") or [])
+    messages = [
+        {"role": "system", "content": "You are Aither executing a desktop task concisely."},
+        {"role": "user", "content": full_prompt[:4000]},
+    ]
+    for cand in chain:
+        if not isinstance(cand, dict):
+            continue
+        if cand.get("available") is False:
+            continue
+        ep = str(cand.get("base_url") or "").rstrip("/")
+        bid = str(cand.get("backend_id") or "")
+        model = str(cand.get("model") or "default")
+        if not ep or bid == "static-template":
+            continue
+        if _model_router is not None and hasattr(_model_router, "build_chat_request_for_candidate"):
+            built = _model_router.build_chat_request_for_candidate(
+                cand,
+                messages,
+                max_tokens=350,
+                temperature=0.2,
+                home=home,
+                secret_lookup=secret_lookup,
+            )
+            if built is None:
+                continue
+            chat_ep, headers, body_obj, api_fmt = built
+        else:
+            if cand.get("requires_key") or cand.get("group") == "cloud_byok":
+                continue
+            api_fmt = "openai"
+            chat_ep = ep if ep.endswith("/chat/completions") else f"{ep}/chat/completions"
+            headers = {"Content-Type": "application/json"}
+            body_obj = {"model": model, "messages": messages, "max_tokens": 350, "temperature": 0.2, "stream": False}
+        payload = json.dumps(body_obj).encode("utf-8")
+        t0 = time.perf_counter()
+        try:
+            req = urllib.request.Request(chat_ep, data=payload, headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=15.0) as resp:
+                dt_ms = (time.perf_counter() - t0) * 1000.0
+                d = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if _model_router is not None and hasattr(_model_router, "extract_chat_response_text"):
+                txt = _model_router.extract_chat_response_text(d, api_fmt)
+            else:
+                txt = str((((d.get("choices") or [{}])[0].get("message") or {}).get("content") or "")).strip()
+            if txt:
+                _record_agent_outcome(bid, model, ok=True, latency_ms=dt_ms, tokens=max(1, len(txt.split())), home=home)
+                return txt
+            _record_agent_outcome(bid, model, ok=False, latency_ms=dt_ms, tokens=0, error="zero_tokens", home=home)
+        except urllib.error.HTTPError as herr:
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            _record_agent_outcome(bid, model, ok=False, latency_ms=dt_ms, status_code=herr.code, error=str(herr), home=home)
+        except Exception as exc:
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            _record_agent_outcome(bid, model, ok=False, latency_ms=dt_ms, error=str(exc), home=home)
+    return None
+
+
+def _call_awsh_agent(
+    prompt: str,
+    ctx: Dict[str, Any],
+    *,
+    home: Optional[Any] = None,
+    xdg_runtime_dir: Optional[Any] = None,
+    state_path: Optional[Path] = None,
+    agent_url: Optional[str] = None,
+    bus_emit: bool = True,
+) -> str:
     token = TOKEN_FILE.read_text(encoding="utf-8").strip() if TOKEN_FILE.is_file() else ""
     headers = {"Content-Type": "application/json"}
     if token:
@@ -260,34 +520,92 @@ def _call_awsh_agent(prompt: str, ctx: Dict[str, Any], *, agent_url: str = AGENT
 
     ce = _load_ctx_mod()
     env = ctx.get("envelope") if isinstance(ctx.get("envelope"), dict) else {}
+    raw_env = ctx.get("context_envelope") if isinstance(ctx.get("context_envelope"), dict) else None
+    if raw_env is None and not env:
+        raw_env = capture_context_envelope(
+            active_verb=ctx.get("domain", "web"),
+            home=home,
+            xdg_runtime_dir=xdg_runtime_dir,
+            state_path=state_path,
+            persist=True,
+        )
+    if raw_env is not None:
+        if _ctx_env is not None:
+            env_doc = _ctx_env.sanitize_context_envelope(raw_env)
+        else:
+            env_doc = dict(raw_env)
+        env_doc.pop("_clipboard", None)
+    else:
+        env_doc = dict(env)
+
+    clean_prompt = _scrub_for_prompt(prompt)
+    clean_title = _scrub_for_prompt(str(ctx.get("title") or ctx.get("class") or "unknown"))
+    clean_clip = _scrub_for_prompt(str(ctx.get("clipboard") or ""))
+
     if ce is not None and env:
         ctx_block = ce.fence_context_for_prompt(env, max_chars=900)
+        full_prompt = (
+            f"{ctx_block}\n\n"
+            f"[User Request]\n{clean_prompt}\n\n"
+            "Use live tools directly to execute or verify instead of guessing. Keep the final answer concise and actionable."
+        )
     else:
-        ctx_block = (
+        full_prompt = (
             f"[Active Desktop Context]\n"
-            f"Tier: {ctx.get('tier', 'aitheros')} | Domain: {ctx.get('domain', 'web')}\n"
-            f"Window: {'[REDACTED]' if ctx.get('sensitive') else (ctx.get('title') or ctx.get('class') or 'unknown')} "
+            f"Tier: {ctx.get('tier', env_doc.get('os_tier', 'aitheros'))} | Domain: {ctx.get('domain', 'web')}\n"
+            f"Window: {'[REDACTED]' if ctx.get('sensitive') else clean_title} "
             f"(class={ctx.get('class') or 'n/a'}, ws={ctx.get('workspace') or 'n/a'})\n"
         )
-        if ctx.get("clipboard") and not ctx.get("clipboard_redacted"):
-            ctx_block += f"Clipboard snippet: {str(ctx['clipboard'])[:220]}\n"
+        if clean_clip and not ctx.get("clipboard_redacted"):
+            full_prompt += f"Clipboard snippet: {clean_clip[:350]}\n"
         elif ctx.get("clipboard_redacted"):
-            ctx_block += "Clipboard: [REDACTED BY PRIVACY SHIELD]\n"
-    full_prompt = (
-        f"{ctx_block}\n\n"
-        f"[User Request]\n{prompt}\n\n"
-        "Use live tools directly to execute or verify instead of guessing. Keep the final answer concise and actionable."
-    )
-
+            full_prompt += "Clipboard: [REDACTED BY PRIVACY SHIELD]\n"
+        if env_doc.get("context_summary"):
+            full_prompt += f"Bounded Envelope ({env_doc.get('schema')}): {str(env_doc['context_summary'])[:800]}\n"
+        full_prompt += f"\n[User Request]\n{clean_prompt}\n\nUse live tools directly to execute or verify instead of guessing. Keep the final answer concise and actionable."
+    full_prompt = _scrub_for_prompt(full_prompt)[:4000]
+    route_doc = _select_agent_model_route(clean_prompt, os_tier=env_doc.get("os_tier") or ctx.get("tier"), home=home)
     body = json.dumps({
         "message": full_prompt,
-        "session_id": "awnix-agent-do",
+        "session_id": str(env_doc.get("session_id") or "awnix-agent-do"),
+        "context_envelope": env_doc,
+        "model_route": route_doc,
     }).encode("utf-8")
 
-    req = urllib.request.Request(agent_url, data=body, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=60.0) as resp:
-        data = json.loads(resp.read().decode("utf-8", errors="replace"))
-    return str(data.get("reply") or data.get("response") or data.get("content") or data.get("text") or json.dumps(data))
+    target_url = agent_url or AGENT_URL
+    reply = ""
+    outcome = "ok"
+    try:
+        req = urllib.request.Request(target_url, data=body, headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=60.0) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        reply = str(data.get("reply") or data.get("response") or data.get("content") or data.get("text") or json.dumps(data))
+    except Exception as exc:
+        fb_reply = _call_routed_llm_fallback(full_prompt, route_doc, home=home)
+        if fb_reply:
+            reply = fb_reply
+            outcome = "routed_fallback"
+        else:
+            outcome = "error"
+            reply = f"Offline deterministic plan for {ctx.get('domain', 'web')}: {clean_prompt[:140]} (awsh-agent unavailable: {exc})"
+
+    if _ctx_env is not None:
+        updated_env = _ctx_env.append_step(
+            env_doc,
+            action="agent_do",
+            target=str(ctx.get("class") or ctx.get("domain") or "desktop"),
+            summary=f"{clean_prompt[:120]} -> {reply[:120]}",
+            outcome=outcome,
+            state_path=state_path,
+            xdg_runtime_dir=xdg_runtime_dir,
+            home=home,
+            persist=True,
+        )
+        ctx["context_envelope"] = updated_env
+        if bus_emit:
+            _ctx_env.emit_context_to_bus(updated_env, xdg_runtime_dir=xdg_runtime_dir)
+
+    return reply
 
 
 def dispatch_request(
@@ -486,8 +804,12 @@ def _run_ui(ctx: Dict[str, str]) -> int:
             Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 100
         )
 
+        env_doc = ctx.get("context_envelope") if isinstance(ctx.get("context_envelope"), dict) else {}
+        os_tier_ui = str(env_doc.get("os_tier") or (_ctx_env.resolve_os_tier() if _ctx_env is not None else "aitheros")).strip().lower()
+        is_homeos_ui = (os_tier_ui == "homeos")
+
         win = Gtk.ApplicationWindow(application=a)
-        win.set_title("Aither Agent Do")
+        win.set_title("Ask Aither" if is_homeos_ui else "Aither Agent Do")
         win.set_decorated(False)
         win.set_default_size(640, 200)
 
@@ -551,6 +873,10 @@ def _run_ui(ctx: Dict[str, str]) -> int:
         btn_speak.add_css_class("ado-chip")
         btn_speak.set_active(True)
         btn_speak.set_tooltip_text("Narrate Aither's answer aloud")
+        btn_speak.connect(
+            "toggled",
+            lambda b: b.set_tooltip_text("Narrate Aither's answer aloud" if b.get_active() else "Silent text response (voice narration muted)"),
+        )
 
         btn_close = Gtk.Button(label="×")
         btn_close.add_css_class("ado-close")
@@ -578,15 +904,25 @@ def _run_ui(ctx: Dict[str, str]) -> int:
         btn_mic.add_css_class("ado-chip")
         btn_mic.set_tooltip_text("Dictate into prompt with voice")
 
-        def _on_dictate(*_: Any) -> None:
-            dict_bin = Path.home() / ".local/bin/awnix-dictate"
-            exe = str(dict_bin) if dict_bin.is_file() else shutil.which("awnix-dictate")
-            if not exe:
-                _osd("Voice Dictation", "awnix-dictate is not installed")
-                return
-            subprocess.Popen([exe, "toggle"], env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        def _on_dictate_clicked(*_a: Any) -> None:
+            dictate_bin = _resolve_bin("awnix-dictate")
+            exe = dictate_bin if Path(dictate_bin).is_file() else (shutil.which("awnix-dictate") or "")
+            if exe:
+                try:
+                    subprocess.Popen(
+                        [exe, "toggle"],
+                        env=_hypr_env(),
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    return
+                except Exception as exc:
+                    _osd("Voice Dictate", f"Could not start dictation: {exc}")
+                    return
+            _osd("Voice Dictate", "awnix-dictate is not installed on this device")
 
-        btn_mic.connect("clicked", _on_dictate)
+        btn_mic.connect("clicked", _on_dictate_clicked)
 
         btn_go = Gtk.Button(label="Run")
         btn_go.add_css_class("ado-go")
@@ -682,6 +1018,17 @@ def main(argv: List[str]) -> int:
         else:
             ce = _load_ctx_mod()
             print(ce.inspect_context_text(env) if ce is not None else json.dumps(env, indent=2))
+    if "--clear-context" in argv:
+        if _ctx_env is not None:
+            cleared = _ctx_env.clear_context_envelope()
+        else:
+            cleared = {"schema": "aither.context.v1", "recent_steps": [], "context_summary": "", "scrubbed": True}
+        print(json.dumps(cleared, indent=2))
+        return 0
+    if "--context-json" in argv:
+        env_doc = capture_context_envelope(persist=True)
+        out = {k: v for k, v in env_doc.items() if k != "_clipboard"}
+        print(json.dumps(out, indent=2))
         return 0
     if "--read-clipboard" in argv:
         ctx = _capture_context()

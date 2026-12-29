@@ -31,6 +31,7 @@ const SURFACE_MAP = Object.freeze({
   mesh: "encasing-shell-mesh.html",
   winfx: "encasing-shell-winfx.html",
   tenant: "tenant-shell.html",
+  homeos: "homeos-shell.html",
   uprizeos: "uprizeos-shell.html",
   aitherBeadspace: "aither-beadspace.html",
 });

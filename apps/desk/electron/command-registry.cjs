@@ -1739,11 +1739,13 @@ const COMMANDS = Object.freeze([
   Object.freeze({
     id: "explorer.open", label: "Windows Explorer (local files)", group: "go", icon: "folder",
     surfaces: ["palette"],
+    when: (ctx = {}) => ctx.platform === "win32",
     whySingle: "Explicit local Windows Explorer escape hatch; files.open and app.strata target Aither Strata (:9445).",
   }),
   Object.freeze({
     id: "terminal.pwsh", label: "PowerShell 7 terminal", group: "go", icon: "terminal",
     surfaces: ["palette"],
+    when: (ctx = {}) => ctx.platform === "win32",
     whySingle: "Opened from the TopBar or Ctrl+K palette when a native Windows PowerShell window is wanted instead of awsh.",
   }),
   Object.freeze({
