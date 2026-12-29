@@ -242,3 +242,119 @@ def test_uprize_bridge_and_control_center_fairies(tmp_path: Path):
     assert tb["tenant"] == "fairies"
     assert "FAIRIES" in tb["kicker"]
     assert tb["accent"].upper() == "#E8B04A"
+
+
+# ── 6. Canonical 4-Tier Contract, Dual-Plane FAIRIES, HomeOS Calm & Fleet Checkin ──
+
+
+def test_canonical_tier_profiles_contract_and_aither_desktop_tiers_endpoint(tmp_path: Path):
+    import awnix_tier_profiles as tp
+
+    contract_path = LINUX_DIR.parent.parent / "packages" / "shell-contract" / "tier-profiles.json"
+    assert contract_path.is_file(), "packages/shell-contract/tier-profiles.json must exist"
+    doc = json.loads(contract_path.read_text(encoding="utf-8"))
+    assert doc["order"] == ["hearth", "aitheros", "uprizeos", "fairies"]
+    assert "swarm_micro" in doc["task_classes"]["tier01_workers_microswarms"]
+    assert "edge_worker" in doc["task_classes"]["tier01_workers_microswarms"]
+    assert doc["tiers"]["hearth"]["model_policy_profile"]["allow_edge_workers"] is False
+    assert doc["tiers"]["fairies"]["model_policy_profile"]["allow_microagent_swarms"] is True
+
+    # Locked #13 semantics: HomeOS is strictly local_only (no mesh burst, no BYOK)
+    home_p = tp.get_tier_profile("homeos", home=tmp_path)
+    assert home_p["id"] == "hearth"
+    assert home_p["model_policy_profile"]["routing_mode"] == "local_only"
+    assert home_p["model_policy_profile"]["allow_cloud_byok"] is False
+    assert home_p["model_policy_profile"]["allow_mesh_burst"] is False
+    assert home_p["actionbar_profile"]["computer_use_default"] == "guide"
+
+    # Locked #13 semantics: FAIRIES is Tier 4 Dual-Plane Server & HPC Cluster OS
+    fa_p = tp.get_tier_profile("server-os", home=tmp_path)
+    assert fa_p["id"] == "fairies"
+    assert "control_plane" in fa_p["planes"]
+    assert "compute_plane" in fa_p["planes"]
+    assert fa_p["voice_ctrl_profile"]["persona"] == "cluster_commander"
+    assert fa_p["voice_ctrl_profile"]["audit_log"] is True
+
+    # Live desktop.json resolution checks ~/.config/awnix/desktop.json first, fallback ~/.config/aither/desktop.json
+    awnix_cfg = tmp_path / ".config" / "awnix" / "desktop.json"
+    awnix_cfg.parent.mkdir(parents=True, exist_ok=True)
+    awnix_cfg.write_text(json.dumps({"ui_shell": "uprizeos", "layout_mode": "command"}), encoding="utf-8")
+    act = tp.read_active_tier(home=tmp_path)
+    assert act["tier"] == "uprizeos"
+
+    # GET /tiers on aither-desktop daemon + accent sync on POST /config theme patch
+    ad = _load_mod("ad_tiers_http_test", AITHER_DESKTOP)
+    srv = ad.create_daemon_server(
+        bind_host="127.0.0.1",
+        port=0,
+        cfg_path=awnix_cfg,
+        apply_executor=lambda _cfg, _req: None,
+        start_watcher=False,
+        initial_apply=False,
+    )
+    t_srv = threading.Thread(target=srv["server"].serve_forever, daemon=True)
+    t_srv.start()
+    try:
+        base = f"http://127.0.0.1:{srv['port']}"
+        with urllib.request.urlopen(f"{base}/tiers", timeout=3) as resp:
+            assert resp.status == 200
+            tiers_doc = json.loads(resp.read().decode("utf-8"))
+        assert tiers_doc["ok"] is True
+        assert tiers_doc["order"] == ["hearth", "aitheros", "uprizeos", "fairies"]
+        assert tiers_doc["active"] == "uprizeos"
+        assert len(tiers_doc["tiers"]) == 4
+
+        # Theme patch via POST /config must also synchronize top-level accent (no desktop.json drift)
+        r_cfg = _post_json(
+            f"{base}/config",
+            {
+                "ui_shell": "fairies",
+                "ui_mode": "fairies",
+                "theme": {"preset": "fairies", "accent": "#e8b04a"},
+                "skip_reload": True,
+            },
+        )
+        assert r_cfg["ok"] is True
+        assert r_cfg["config"]["accent"].lower() == "#e8b04a"
+    finally:
+        srv["shutdown"]()
+
+
+def test_hearth_dual_plane_uprize_route_and_fleet_checkin_registration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("AITHER_TEST_OFFLINE", "1")
+    hd = _load_mod("hd_dual_plane_test", LINUX_DIR / "awnix-hearth-desktop")
+    cluster = hd.build_fairies_cluster_payload(home=tmp_path)
+    assert cluster["ok"] is True
+    assert "control_plane" in cluster
+    assert "planes" in cluster and "control_plane" in cluster["planes"] and "compute_plane" in cluster["planes"]
+
+    # Zero-jargon tier scoping in hearth-web/index.html + calm Operator HUD for AitherOS
+    idx_html = (LINUX_DIR / "hearth-web" / "index.html").read_text(encoding="utf-8")
+    assert 'id="homeos-starter-bar"' in idx_html
+    assert 'id="aitheros-operator-hud"' in idx_html
+    assert 'id="fairies-plane-control"' in idx_html
+    assert 'data-tier-scope="pro-only"' in idx_html
+    assert 'data-tier-scope="hearth-only"' in idx_html
+    assert 'data-tier-scope="fairies-only"' in idx_html
+
+    # UprizeOS /api/backends/route handler returns structured routing response
+    up = _load_mod("up_route_test", UPRIZE_DESKTOP)
+    code, route_doc = up.platform_route("GET", "/api/backends/route", {"task_class": ["actionbar_intent"], "os_tier": ["uprizeos"]}, {})
+    assert code == 200
+    assert route_doc["ok"] is True
+    assert route_doc["os_tier"] == "uprizeos"
+
+    # Fleet checkin registers all new Phase 2 modules & shell-contract JSONs
+    fc = _load_mod("fc_phase2_manifest_test", LINUX_DIR / "awnix-fleet-checkin")
+    for mod_name in ("awnix_tier_profiles.py", "awnix_model_router.py", "awnix_context_envelope.py", "awnix_os_control.py"):
+        assert mod_name in fc.BIN_FILES, f"{mod_name} must be registered in awnix-fleet-checkin BIN_FILES"
+    plan = fc._collect_artifact_plan(source_linux_dir=LINUX_DIR, home=tmp_path, top_bar_mode="single")
+    rel_labels = {entry[4] for entry in plan}
+    assert "shell-contract/tier-profiles.json" in rel_labels
+    assert "shell-contract/shell-contract.json" in rel_labels
+    unit_names = [u for (u, _) in fc.ACTIVE_UNIT_RESTART_TRIGGERS]
+    assert len(unit_names) == len(set(unit_names)), "Duplicate unit key in ACTIVE_UNIT_RESTART_TRIGGERS"
+    triggers = dict(fc.ACTIVE_UNIT_RESTART_TRIGGERS)
+    for unit_k in ("awnix-fairy-voice.service", "awnix-voice-remote.service"):
+        assert {"awnix_os_control.py", "awnix_model_router.py", "awnix_tier_profiles.py", "shell-contract"} <= set(triggers[unit_k])
+    assert "awnix_hello_sync.py" in triggers["awnix-fairy-voice.service"]

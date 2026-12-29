@@ -745,11 +745,13 @@ def test_m8_backends_routing_security_and_m8b_zero_hole_desktop(tmp_path: Path, 
     # Pre-existing config key must survive switch_backend untouched
     (aither_dir / "config.json").write_text(json.dumps({"tenant_custom_flag": "keep-me"}), encoding="utf-8")
 
-    # 1. Discovery
+    # 1. Discovery (Anthropic permanently blocked; >= 14 sovereign + allowed BYOK backends)
     listed = backends_mod.list_backends(probe=False, home=tmp_path)
     assert listed["ok"] is True and listed["counts"]["total"] >= 14
     ids = {b["id"] for b in listed["backends"]}
-    assert {"awzeal-local", "ollama", "proton-lumo", "deepseek", "anthropic", "openai", "gemini"} <= ids
+    assert {"awzeal-local", "ollama", "llamacpp", "proton-lumo", "deepseek", "openrouter", "openai", "gemini"} <= ids
+    assert "anthropic" not in ids
+    assert "anthropic" in (listed.get("blocked_providers") or [])
 
     # 2. SSRF metadata IP blocks -> 400
     for ssrf_url in (
@@ -782,14 +784,22 @@ def test_m8_backends_routing_security_and_m8b_zero_hole_desktop(tmp_path: Path, 
     assert "sk-test-never-write-to-disk-999" not in bfile.read_text(encoding="utf-8")
     assert (os.stat(bfile).st_mode & 0o077) == 0
 
-    # 4. Unconfigured cloud under cloud_primary -> 400 key_required
+    # 4. Unconfigured cloud under cloud_primary -> 400 key_required; Anthropic -> 403 provider_blocked
     r_req = backends_mod.switch_backend(
-        backend_id="anthropic",
+        backend_id="deepseek",
         routing_mode="cloud_primary",
         home=tmp_path,
         secret_lister=lambda: set(),
     )
     assert r_req["ok"] is False and r_req["http_status"] == 400
+
+    r_blk = backends_mod.switch_backend(
+        backend_id="anthropic",
+        routing_mode="cloud_primary",
+        home=tmp_path,
+        secret_lister=lambda: {"ANTHROPIC_API_KEY"},
+    )
+    assert r_blk["ok"] is False and r_blk["http_status"] == 403 and r_blk["error"] == "provider_blocked"
 
     # 5. Atomic switch: local_only (AITHER_OFFLINE=1) <-> hybrid_fusion (AITHER_OFFLINE=0) preserving config.json
     sw_loc = backends_mod.switch_backend(backend_id="awzeal-local", routing_mode="local_only", home=tmp_path)

@@ -395,10 +395,33 @@ def _read_local_token(home: Optional[Path] = None) -> str:
     return os.environ.get("AITHER_LOCAL_TOKEN", "").strip()
 
 
+def _load_context_envelope_mod() -> Any:
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    try:
+        import awnix_context_envelope as _ce  # type: ignore
+        return _ce
+    except Exception:
+        return None
+
+
+def _load_model_router_mod() -> Any:
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    try:
+        import awnix_model_router as _mr  # type: ignore
+        return _mr
+    except Exception:
+        return None
+
+
 def write_active_window_projection(
     spec: Dict[str, Any],
     *,
     path: Optional[Path] = None,
+    ttl_s: float = 300.0,
 ) -> Path:
     """Publish focused Dynamic AI Window actions for live F1-F10 projection on awnix-mmo-hotbar."""
     target = path if path is not None else ACTIVE_PROJECTION_FILE
@@ -416,8 +439,10 @@ def write_active_window_projection(
         "window_id": str(spec.get("id") or ""),
         "title": str(spec.get("title") or "Dynamic AI Window"),
         "kind": str(spec.get("kind") or "note"),
+        "tier": str(spec.get("tier") or ""),
         "accent": str(spec.get("accent") or "#10B981"),
         "updated_at": time.time(),
+        "ttl_s": float(max(30.0, ttl_s)),
         "actions": projected,
     }
     tmp = target.parent / f".{target.name}.{os.getpid()}.tmp"
@@ -510,14 +535,49 @@ def query_local_ai_backend(
     token: Optional[str] = None,
     poster: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
     timeout: float = 20.0,
+    os_tier: Optional[str] = None,
+    home: Optional[Path] = None,
 ) -> Tuple[str, str]:
-    """Query local :10000 (active awzeal model), :8150 (router), then :10001/chat."""
+    """Query sovereign model router (`a2ui_compact`) -> local :10000 -> :10001/chat -> standby :8150."""
     do_post = poster or _post_json
     tok = _read_local_token() if token is None else token
     sys_prompt = (
-        "You are UprizeOS A2UI Host running locally on AitherOS. "
+        "You are AitherOS/UprizeOS A2UI Host running locally. "
         "Reply directly with 3 concise plain-text bullet lines for a native OS window. No preamble, no thinking."
     )
+
+    # 0. Canonical sovereign model router (`awnix_model_router.select_route("a2ui_compact")`)
+    mr = _load_model_router_mod()
+    if mr is not None and callable(getattr(mr, "select_route", None)) and poster is None:
+        try:
+            route = mr.select_route("a2ui_compact", os_tier=os_tier, home=home)
+            if isinstance(route, dict) and route.get("ok") and route.get("chat_url") and route.get("model"):
+                r_url = str(route["chat_url"])
+                r_model = str(route["model"])
+                res_mr = do_post(
+                    r_url,
+                    {
+                        "model": r_model,
+                        "messages": [
+                            {"role": "system", "content": sys_prompt},
+                            {"role": "user", "content": prompt},
+                        ],
+                        "max_tokens": int(route.get("max_tokens") or 192),
+                        "temperature": 0.2,
+                        "chat_template_kwargs": {"enable_thinking": False},
+                    },
+                    headers={},
+                    timeout=timeout,
+                )
+                if isinstance(res_mr, dict):
+                    choices = res_mr.get("choices")
+                    if isinstance(choices, list) and choices:
+                        msg = (choices[0] or {}).get("message") or {}
+                        txt = msg.get("content") or (choices[0] or {}).get("text") or ""
+                        if isinstance(txt, str) and txt.strip():
+                            return txt.strip(), f"router:{route.get('backend_id', 'local')} ({r_model})"
+        except Exception:
+            pass
 
     # 1. Direct local awzeal (:10000/v1/chat/completions — auto-discovers active model ID)
     if local_url and poster is None:
@@ -609,11 +669,33 @@ def build_window_spec(
     router_url: str = ROUTER_CHAT_URL,
     poster: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
     timeout: float = 35.0,
+    context: Optional[Dict[str, Any]] = None,
+    tier: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Synthesize a complete native Dynamic AI Window specification dict inheriting active OS skin (AitherOS/UprizeOS/custom tenant)."""
+    """Synthesize a complete native Dynamic AI Window specification dict inheriting active OS skin (4-tier aware)."""
     wid = f"a2ui-{uuid.uuid4().hex[:8]}"
     now = time.time()
     skin = _read_active_brand_skin(home=home)
+    ce = _load_context_envelope_mod()
+    eff_tier = str(tier or (context.get("tier") if isinstance(context, dict) else "") or "").strip()
+    if ce is not None:
+        eff_tier = ce.normalize_tier(eff_tier or ce.read_active_tier(home=home))
+        tpol = ce.get_tier_policy(eff_tier, home=home)
+    else:
+        eff_tier = eff_tier or skin["skin"]
+        tpol = {}
+    ctx_summary = ""
+    fenced_ctx = ""
+    if isinstance(context, dict) and context:
+        if ce is not None:
+            fenced_ctx = ce.fence_context_for_prompt(context, max_chars=700)
+            foc = context.get("focus") if isinstance(context.get("focus"), dict) else {}
+            if foc.get("sensitive"):
+                ctx_summary = f"{eff_tier} · sensitive window (redacted)"
+            else:
+                ctx_summary = f"{eff_tier} · {foc.get('app_class') or 'desktop'} ({foc.get('domain') or 'desktop'})"
+        else:
+            ctx_summary = f"{eff_tier} · active context"
     app_key = str(app or "").strip().lower()
     if app_key and app_key in INTEGRATION_PRESETS:
         preset = INTEGRATION_PRESETS[app_key]
@@ -634,9 +716,11 @@ def build_window_spec(
             "kind": preset["kind"],
             "app": app_key,
             "skin": skin["skin"],
+            "tier": eff_tier,
             "brand": skin["brand"],
             "accent": preset["accent"],
             "prompt": prompt.strip() or f"Launch native {app_key}",
+            "context_summary": ctx_summary,
             "summary": enriched["summary"],
             "sections": list(enriched["sections"]),
             "actions": list(enriched["actions"]),
@@ -648,15 +732,19 @@ def build_window_spec(
 
     eff_prompt = str(prompt or "").strip() or f"New {skin['brand']} Dynamic AI Window"
     eff_kind = _infer_window_kind(eff_prompt, kind)
+    model_prompt = f"{fenced_ctx}\n\nRequest: {eff_prompt}" if fenced_ctx else eff_prompt
     reply, backend = query_local_ai_backend(
-        eff_prompt,
+        model_prompt,
         chat_url=chat_url,
         router_url=router_url,
         poster=poster,
         timeout=timeout,
+        os_tier=eff_tier,
+        home=home,
     )
     lines = [ln.strip(" •-*") for ln in reply.splitlines() if ln.strip()]
     eff_title = title.strip() or (eff_prompt[:46] + ("…" if len(eff_prompt) > 46 else ""))
+    eff_accent = str(tpol.get("accent") or skin["accent"]) if tier else skin["accent"]
     return {
         "id": wid,
         "title": f"{skin['glyph']} {eff_title}",
@@ -664,9 +752,11 @@ def build_window_spec(
         "kind": eff_kind,
         "app": app_key,
         "skin": skin["skin"],
+        "tier": eff_tier,
         "brand": skin["brand"],
-        "accent": skin["accent"],
+        "accent": eff_accent,
         "prompt": eff_prompt,
+        "context_summary": ctx_summary,
         "summary": lines[0] if lines else reply,
         "sections": [
             {"heading": "Generated Content", "items": lines or [reply]},
@@ -1200,6 +1290,8 @@ class A2UIWindowManager:
         kind: str = "auto",
         app: str = "",
         spawn_os_window: bool = True,
+        context: Optional[Dict[str, Any]] = None,
+        tier: Optional[str] = None,
     ) -> Dict[str, Any]:
         # Coalesce duplicate / rapid-fire clicks for the same (app, prompt) so one click
         # never spawns a storm of identical Dynamic AI Windows while synthesis is running.
@@ -1247,6 +1339,8 @@ class A2UIWindowManager:
                 chat_url=self.chat_url,
                 router_url=self.router_url,
                 poster=self.poster,
+                context=context,
+                tier=tier,
             )
             spec_file = self._spec_path(spec["id"])
             spec["spec_path"] = str(spec_file)
@@ -1312,6 +1406,7 @@ class A2UIWindowManager:
             self._spec_path(wid).unlink(missing_ok=True)
         except OSError:
             pass
+        clear_active_window_projection(wid)
         return True
 
     def health(self, port: int = DEFAULT_PORT) -> Dict[str, Any]:
@@ -1463,10 +1558,20 @@ def create_http_server(
                 kind = str(body.get("kind") or "auto")
                 app_name = str(body.get("app") or "")
                 spawn_gui = bool(body.get("spawn_os_window", True))
+                ctx_obj = body.get("context") if isinstance(body.get("context"), dict) else None
+                req_tier = str(body.get("tier") or "").strip() or None
                 if not prompt.strip() and not app_name.strip():
                     self._send_json(400, {"ok": False, "error": "prompt_or_app_required"})
                     return
-                spec = manager.spawn(prompt, title=title, kind=kind, app=app_name, spawn_os_window=spawn_gui)
+                spec = manager.spawn(
+                    prompt,
+                    title=title,
+                    kind=kind,
+                    app=app_name,
+                    spawn_os_window=spawn_gui,
+                    context=ctx_obj,
+                    tier=req_tier,
+                )
                 self._send_json(200, {"ok": True, "window": spec})
                 return
             if path == "/mcp-ui/project":

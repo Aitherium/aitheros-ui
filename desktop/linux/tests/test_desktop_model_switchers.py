@@ -240,6 +240,9 @@ def test_awzeal_local_lane_syncs_mmproj_avoids_alias_pollution_and_uses_posture_
 
     lane_mod = _load_mod("awzeal_local_lane_test", LANE_SCRIPT)
     assert set(lane_mod.LANES.keys()) == {
+        "aithercore-14b-omni",
+        "aithercore-8b-omni",
+        "aithercore-3b-omni",
         "aitherzeal-35b-v2-128e",
         "aithercore-14b-mixed",
         "aithercore-8b-mixed",
@@ -580,5 +583,68 @@ def test_build_gpu_dispatch_cmd_honors_awzeal_max_slots_and_no_mmproj(
     assert _flag_value(lane_mod.build_gpu_dispatch_cmd(q35_4b), "--mmproj") == str(q35_mmproj)
     monkeypatch.setenv("AWZEAL_GPU_MMPROJ", "none")
     assert "--mmproj" not in lane_mod.build_gpu_dispatch_cmd(q4_256e, alias="aitherzeal-35b-orchestrator")
+
+
+def test_local_lane_aithercore_omni_and_read_active_lane_mtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    model_dir = tmp_path / "models"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    g14 = model_dir / "AitherCore-14B-Anima-Spine-v3-Hadamard-Mixed.gguf"
+    g14.write_bytes(b"\x00" * 4096)
+    mm14 = model_dir / "AitherCore-14B-Pixtral-mmproj-Q8_0.gguf"
+    mm14.write_bytes(b"GGUF-mmproj")
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AITHER_HOME", str(tmp_path / ".aither"))
+    monkeypatch.setenv("AWZEAL_MODEL_DIR", str(model_dir))
+    monkeypatch.setenv("AWZEAL_LANE_MIN_BYTES", "1024")
+
+    lane_mod = _load_mod("awzeal_local_lane_omni_test", LANE_SCRIPT)
+    assert lane_mod._auto_mmproj_for_gguf(g14, "mistral3") == mm14
+
+    # Seed older model-lane.json (35B) then newer model-posture.json (14B omni)
+    lane_file = tmp_path / ".config" / "awnix" / "model-lane.json"
+    lane_file.parent.mkdir(parents=True, exist_ok=True)
+    lane_file.write_text(json.dumps({"lane": "aitherzeal-35b-v2-128e"}), encoding="utf-8")
+    os.utime(lane_file, (time.time() - 60, time.time() - 60))
+
+    posture_file = tmp_path / ".aither" / "model-posture.json"
+    posture_file.parent.mkdir(parents=True, exist_ok=True)
+    posture_file.write_text(json.dumps({"posture": "aithercore-14b-omni", "model_id": "aithercore-14b-omni"}), encoding="utf-8")
+
+    assert lane_mod.read_active_lane() == "aithercore-14b-omni"
+    st = lane_mod.status_dict()
+    assert st["active"] == "aithercore-14b-omni"
+    by_id = {x["id"]: x for x in st["lanes"]}
+    assert by_id["aithercore-14b-omni"]["ready"] is True
+    assert by_id["aithercore-14b-omni"]["mmproj_ready"] is True
+    assert by_id["aithercore-14b-omni"]["vram_gib"] == 10.2
+
+
+def test_backends_api_blocks_anthropic_permanently(tmp_path: Path) -> None:
+    bm = _load_mod("awnix_backends_block_test", BACKENDS_API)
+    inv = bm.list_backends(probe=False, home=tmp_path)
+    ids = {b["id"] for b in inv["backends"]}
+    assert "anthropic" not in ids
+    assert "anthropic" in (inv.get("blocked_providers") or [])
+
+    cfg_res = bm.configure_backend(
+        "anthropic",
+        base_url="https://api.anthropic.com/v1",
+        model="claude-3-7-sonnet",
+        home=tmp_path,
+    )
+    assert cfg_res["ok"] is False
+    assert cfg_res["http_status"] == 403
+    assert cfg_res["error"] == "provider_blocked"
+
+    sw_res = bm.switch_backend("openrouter", model="anthropic/claude-3.5-sonnet", home=tmp_path)
+    assert sw_res["ok"] is False
+    assert sw_res["http_status"] == 403
+    assert sw_res["error"] == "provider_blocked"
+
 
 

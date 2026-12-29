@@ -25,9 +25,40 @@ const https = require("node:https");
 
 const DEFAULT_TIMEOUT_MS = 90000;
 const MAX_TOKENS = 700;
+const BLOCKED_PROVIDER_RE = /(?:^|[:/_.-])(?:anthropic|claude)(?:$|[:/_.-])|api\.anthropic\.com/i;
+
+function isBlockedProvider(value) {
+  return BLOCKED_PROVIDER_RE.test(String(value || ""));
+}
+
+function normalizeBaseUrl(raw) {
+  return String(raw || "").trim().replace(/\/v1\/?$/i, "").replace(/\/+$/, "");
+}
 
 function schedulerUrl(env = process.env) {
-  return String(env.AITHER_MICROSCHEDULER_URL || "https://127.0.0.1:8150").replace(/\/+$/, "");
+  return normalizeBaseUrl(env.AITHER_MICROSCHEDULER_URL || "https://127.0.0.1:8150");
+}
+
+function fallbackUrls(env = process.env) {
+  const primary = schedulerUrl(env);
+  const raw = [
+    env.AITHER_FAST_LLM_URL,
+    env.AITHER_LOCAL_LLM_URL,
+    env.AITHER_LLM_URL,
+    env.AITHER_MESH_HEAVY_URL,
+  ];
+  if (env.AWDESK_ENABLE_LOCAL_FALLBACK !== "0" && /:8150$/i.test(primary)) {
+    raw.push("http://127.0.0.1:10000");
+  }
+  const seen = new Set([primary]);
+  const out = [];
+  for (const cand of raw) {
+    const clean = normalizeBaseUrl(cand);
+    if (!clean || seen.has(clean) || isBlockedProvider(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
 }
 
 function defaultPost(url, payload, timeoutMs) {
@@ -87,9 +118,16 @@ function pickModel(listBody) {
   let ids;
   try {
     const doc = JSON.parse(listBody || "{}");
-    ids = (doc.data || []).filter((m) => m && m.id && !/^byok[:/]/i.test(String(m.id)) && !(m.aither && m.aither.available === false)).map((m) => String(m.id));
+    ids = (doc.data || [])
+      .filter((m) => m && m.id && !/^byok[:/]/i.test(String(m.id)) && !isBlockedProvider(m.id) && !(m.aither && m.aither.available === false))
+      .map((m) => String(m.id));
   } catch { return ""; }
-  const rank = (id) => (/^bonsai2/i.test(id) ? 0 : /bonsai/i.test(id) ? 1 : /embed|vision|image|whisper|tts/i.test(id) ? 9 : 2);
+  const rank = (id) => (
+    /^(?:aithercore|aitherzeal|aitherbits|bonsai2)/i.test(id) ? 0
+      : /bonsai/i.test(id) ? 1
+        : /embed|vision|image|whisper|tts/i.test(id) ? 9
+          : 2
+  );
   const sorted = ids.slice().sort((a, b) => rank(a) - rank(b));
   return sorted.length && rank(sorted[0]) < 9 ? sorted[0] : "";
 }
@@ -117,37 +155,91 @@ function refusalText(status, bodyText, model) {
  */
 function createAssistLlm({ post = defaultPost, get = defaultGet, getSettings = () => ({}), gateway = null, env = process.env, now = Date.now } = {}) {
   let picked = { at: 0, id: "" };
-  async function resolveModel() {
-    if (env.AWDESK_ASSIST_MODEL) return String(env.AWDESK_ASSIST_MODEL);
-    if (now() - picked.at < 60000) return picked.id;
+  async function resolveModel(baseUrl = schedulerUrl(env), { useCache = true } = {}) {
+    if (env.AWDESK_ASSIST_MODEL && !isBlockedProvider(env.AWDESK_ASSIST_MODEL)) {
+      return String(env.AWDESK_ASSIST_MODEL);
+    }
+    if (useCache && now() - picked.at < 60000) return picked.id;
     let id = "";
     try {
-      const res = await get(`${schedulerUrl(env)}/v1/models`, 6000);
+      const res = await get(`${baseUrl}/v1/models`, 4000);
       if (res.status === 200) id = pickModel(res.body);
     } catch { id = ""; }
-    picked = { at: now(), id };
+    if (useCache) picked = { at: now(), id };
     return id;
   }
   async function chat({ messages, maxTokens = MAX_TOKENS, source = "assist:desk", model, temperature, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
     if (!Array.isArray(messages) || !messages.length) return { ok: false, error: "nothing to send" };
     const settings = getSettings() || {};
     const named = typeof model === "string" ? model : String(settings.model || "");
-    const chosen = named || await resolveModel();
-    const payload = {
-      messages, max_tokens: maxTokens, priority: "user", source,
-      ...(chosen ? { model: chosen } : {}),
-      ...(typeof temperature === "number" ? { temperature } : {}),
-    };
-    try {
-      const res = await post(`${schedulerUrl(env)}/v1/chat/completions`, payload, timeoutMs);
-      if (res.status !== 200) return { ok: false, via: "microscheduler", error: refusalText(res.status, res.body, chosen) };
-      const doc = JSON.parse(res.body || "{}");
-      const text = String(((doc.choices || [])[0] || {}).message?.content || "").trim();
-      if (!text) return { ok: false, via: "microscheduler", error: "The model answered with no text." };
-      return { ok: true, via: "microscheduler", text, model: doc.model || chosen || "default", usage: doc.usage || undefined };
-    } catch (error) {
-      return { ok: false, via: "microscheduler", error: `Could not reach MicroScheduler: ${String((error && error.message) || error)}` };
+    if (named && isBlockedProvider(named)) {
+      return {
+        ok: false,
+        via: "policy",
+        error: "Provider blocked by AitherMesh sovereignty policy: Anthropic/Claude is permanently prohibited.",
+      };
     }
+    const chosen = named || await resolveModel();
+    if (chosen && isBlockedProvider(chosen)) {
+      return {
+        ok: false,
+        via: "policy",
+        error: "Provider blocked by AitherMesh sovereignty policy: Anthropic/Claude is permanently prohibited.",
+      };
+    }
+    const isByok = /^byok[:/]/i.test(String(chosen || ""));
+    const primaryBase = schedulerUrl(env);
+    const makePayload = (mdl) => ({
+      messages, max_tokens: maxTokens, priority: "user", source,
+      ...(mdl ? { model: mdl } : {}),
+      ...(typeof temperature === "number" ? { temperature } : {}),
+    });
+
+    let primaryError;
+    try {
+      const res = await post(`${primaryBase}/v1/chat/completions`, makePayload(chosen), timeoutMs);
+      if (res.status === 200) {
+        const doc = JSON.parse(res.body || "{}");
+        const text = String(((doc.choices || [])[0] || {}).message?.content || "").trim();
+        if (!text) return { ok: false, via: "microscheduler", error: "The model answered with no text." };
+        return { ok: true, via: "microscheduler", text, model: doc.model || chosen || "default", usage: doc.usage || undefined };
+      }
+      // Never fail over BYOK refusals or client/policy refusals (4xx).
+      if (isByok || (res.status < 502 && res.status !== 429)) {
+        return { ok: false, via: "microscheduler", error: refusalText(res.status, res.body, chosen) };
+      }
+      primaryError = refusalText(res.status, res.body, chosen);
+    } catch (error) {
+      primaryError = `Could not reach MicroScheduler: ${String((error && error.message) || error)}`;
+    }
+
+    if (isByok) {
+      return { ok: false, via: "microscheduler", error: primaryError };
+    }
+
+    // Health-aware sovereign failover: try local :10000 / configured mesh peers on transport/502-504 failures.
+    for (const fbBase of fallbackUrls(env)) {
+      try {
+        const fbModel = named || await resolveModel(fbBase, { useCache: false });
+        const fbRes = await post(`${fbBase}/v1/chat/completions`, makePayload(fbModel || chosen), Math.min(timeoutMs, 45000));
+        if (fbRes.status === 200) {
+          const doc = JSON.parse(fbRes.body || "{}");
+          const text = String(((doc.choices || [])[0] || {}).message?.content || "").trim();
+          if (text) {
+            return {
+              ok: true,
+              via: /:10000$/i.test(fbBase) ? "local-fallback" : "mesh-fallback",
+              text,
+              model: doc.model || fbModel || chosen || "default",
+              usage: doc.usage || undefined,
+            };
+          }
+        }
+      } catch {
+        // Try next sovereign fallback lane; preserve original MicroScheduler error if all fail.
+      }
+    }
+    return { ok: false, via: "microscheduler", error: primaryError };
   }
 
   function toolText(result) {
@@ -180,4 +272,13 @@ function createAssistLlm({ post = defaultPost, get = defaultGet, getSettings = (
   };
 }
 
-module.exports = { createAssistLlm, pickModel, schedulerUrl, refusalText, DEFAULT_TIMEOUT_MS, MAX_TOKENS };
+module.exports = {
+  createAssistLlm,
+  pickModel,
+  schedulerUrl,
+  fallbackUrls,
+  isBlockedProvider,
+  refusalText,
+  DEFAULT_TIMEOUT_MS,
+  MAX_TOKENS,
+};

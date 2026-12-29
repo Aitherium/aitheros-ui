@@ -757,8 +757,9 @@ function createEncasingShell({
 
   function normalizeUiShell(raw) {
     const s = String(raw || "").trim().toLowerCase();
-    if (s === "hearth" || s === "homeos" || s === "family" || s === "seed" || s === "aither-hearth") return "hearth";
-    if (s === "uprizeos" || s === "uprize" || s === "activity" || s === "spatial") return "uprizeos";
+    if (s === "hearth" || s === "homeos" || s === "home" || s === "family" || s === "seed" || s === "aither-hearth") return "hearth";
+    if (s === "uprizeos" || s === "uprize" || s === "enterprise" || s === "business" || s === "activity" || s === "spatial") return "uprizeos";
+    if (s === "fairies" || s === "fairiesos" || s === "fairies.space" || s === "hpc" || s === "cluster" || s === "supercomputer" || s === "server" || s === "server-os" || s === "awnix-hpc") return "fairies";
     return "aitheros";
   }
 
@@ -1376,12 +1377,29 @@ function createEncasingShell({
     uiShell = next;
     try {
       const desktopCfgFile = path.join(homeDir, ".config", "awnix", "desktop.json");
-      const cur = readJsonObjSafe(desktopCfgFile) || { schema: 1 };
+      const cur = readJsonObjSafe(desktopCfgFile) || { schema: 3 };
       cur.ui_shell = next;
-      cur.ui_mode = next === "uprizeos" ? "activity" : (next === "hearth" ? "family" : "workstation");
+      cur.ui_mode = next === "uprizeos" ? "activity" : (next === "hearth" ? "hearth" : (next === "fairies" ? "fairies" : "power"));
       fs.mkdirSync(path.dirname(desktopCfgFile), { recursive: true });
       fs.writeFileSync(desktopCfgFile, JSON.stringify(cur, null, 2) + "\n", "utf8");
     } catch { /* ignore */ }
+    if (platform === "linux" && !process.env.AITHER_TEST_OFFLINE && !process.env.NODE_TEST_CONTEXT) {
+      try {
+        const body = JSON.stringify({ stage: next });
+        const req = http.request({
+          hostname: "127.0.0.1",
+          port: 47936,
+          path: "/stage",
+          method: "POST",
+          headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) },
+          timeout: 600,
+        }, () => {});
+        req.on("error", () => {});
+        req.on("timeout", () => req.destroy());
+        req.write(body);
+        req.end();
+      } catch { /* ignore */ }
+    }
     try {
       if (next === "hearth") {
         setTheme(WEAR_PALETTES.hearth);
@@ -3827,9 +3845,10 @@ function createEncasingShell({
           })),
           { type: "separator" },
           { label: "Desktop Modes", enabled: false },
-          { label: "✿ HomeOS (Hearth)", type: "radio", checked: !isZen && curShell === "hearth", click: () => { setUiShell("hearth", { pushCloud: false }); if (layoutMode === "zen") void setLayout("command"); void syncCloudShellPrefs({ ui_shell: "hearth", layout_mode: "command" }); } },
-          { label: "◈ AitherOS (Workstation)", type: "radio", checked: !isZen && curShell === "aitheros", click: () => { setUiShell("aitheros", { pushCloud: false }); if (layoutMode === "zen") void setLayout("command"); void syncCloudShellPrefs({ ui_shell: "aitheros", layout_mode: "command" }); } },
-          { label: "▲ UprizeOS (Spatial 3D)", type: "radio", checked: !isZen && curShell === "uprizeos", click: () => { setUiShell("uprizeos", { pushCloud: false }); if (layoutMode === "zen") void setLayout("command"); void syncCloudShellPrefs({ ui_shell: "uprizeos", layout_mode: "command" }); } },
+          { label: "✿ HomeOS (Family Calm)", type: "radio", checked: !isZen && curShell === "hearth", click: () => { setUiShell("hearth", { pushCloud: false }); if (layoutMode === "zen") void setLayout("command"); void syncCloudShellPrefs({ ui_shell: "hearth", layout_mode: "command" }); } },
+          { label: "◈ AitherOS (Operator Workstation)", type: "radio", checked: !isZen && curShell === "aitheros", click: () => { setUiShell("aitheros", { pushCloud: false }); if (layoutMode === "zen") void setLayout("command"); void syncCloudShellPrefs({ ui_shell: "aitheros", layout_mode: "command" }); } },
+          { label: "▲ UprizeOS (Enterprise & XR)", type: "radio", checked: !isZen && curShell === "uprizeos", click: () => { setUiShell("uprizeos", { pushCloud: false }); if (layoutMode === "zen") void setLayout("command"); void syncCloudShellPrefs({ ui_shell: "uprizeos", layout_mode: "command" }); } },
+          { label: "✦ FAIRIES (Server & HPC Cluster)", type: "radio", checked: !isZen && curShell === "fairies", click: () => { setUiShell("fairies", { pushCloud: false }); if (layoutMode === "zen") void setLayout("command"); void syncCloudShellPrefs({ ui_shell: "fairies", layout_mode: "command" }); } },
           { label: "✦ Zen Mode (Ctrl+Shift+A)", type: "radio", checked: isZen, click: () => void setLayout("zen").then(() => syncCloudShellPrefs({ layout_mode: "zen" })) },
           { type: "separator" },
           { label: "↻ Sync Workspace & Mode Across Fleet", click: () => void syncCloudShellPrefs(null, { applyLayout: true }) },

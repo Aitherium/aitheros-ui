@@ -977,6 +977,149 @@ CONTEXTD_ATTENTION_URL = f"{CONTEXTD_BASE}/attention"
 ACTIVE_SESSION_CTX_FILE = Path.home() / ".aither/active-session-context.json"
 _LATEST_VISION_FLAG: Dict[str, Any] = {}
 _VISION_FLAG_LOCK = threading.Lock()
+_CONTEXTD_DOWN_UNTIL: float = 0.0
+_CLONER_DOWN_UNTIL: float = 0.0
+_LIVE_AUDIO_METRICS: Dict[str, float] = {"ts": 0.0, "rms_db": -60.0, "peak_db": -60.0}
+_OS_CONTROL_MOD: Any = None
+_OS_CONTROL_ENG: Any = None
+
+
+def _contextd_get_json(url: str, *, timeout: float = 0.4) -> Optional[Dict[str, Any]]:
+    """Fetch JSON from local awnix-contextd (:9447) with 30s negative cache on failure."""
+    global _CONTEXTD_DOWN_UNTIL
+    now = time.monotonic()
+    if now < _CONTEXTD_DOWN_UNTIL:
+        return None
+    try:
+        req = urllib.request.Request(url, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.loads(r.read().decode("utf-8", errors="replace"))
+        _CONTEXTD_DOWN_UNTIL = 0.0
+        return data if isinstance(data, dict) else None
+    except Exception:
+        _CONTEXTD_DOWN_UNTIL = now + 30.0
+        return None
+
+
+def _load_os_control_module() -> Any:
+    global _OS_CONTROL_MOD
+    if _OS_CONTROL_MOD is not None:
+        return _OS_CONTROL_MOD
+    for cand in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
+        if (cand / "awnix_os_control.py").is_file():
+            s = str(cand)
+            if s not in sys.path:
+                sys.path.insert(0, s)
+            try:
+                import awnix_os_control as _aoc  # type: ignore
+
+                _OS_CONTROL_MOD = _aoc
+                return _OS_CONTROL_MOD
+            except Exception:
+                return None
+    return None
+
+
+def _get_os_control_engine() -> Any:
+    global _OS_CONTROL_ENG
+    if _OS_CONTROL_ENG is not None:
+        return _OS_CONTROL_ENG
+    mod = _load_os_control_module()
+    if mod is not None:
+        try:
+            _OS_CONTROL_ENG = mod.get_default_engine()
+        except Exception:
+            _OS_CONTROL_ENG = None
+    return _OS_CONTROL_ENG
+
+
+def _get_active_tier_voice_profile() -> Dict[str, Any]:
+    mod = _load_os_control_module()
+    if mod is not None:
+        try:
+            return dict(mod.get_tier_voice_profile())
+        except Exception:
+            pass
+    return {
+        "tier": "aitheros",
+        "persona": "tactical_operator",
+        "voice_id": "chatterbox:aither",
+        "tts_speed": 1.0,
+        "tts_exaggeration": 0.45,
+        "system_prompt_hint": "",
+    }
+
+
+def _has_pending_os_confirmation() -> bool:
+    mod = _load_os_control_module()
+    if mod is None:
+        return False
+    try:
+        p = mod.confirmations_path()
+        if not p.is_file():
+            return False
+        doc = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+        now = time.time()
+        return isinstance(doc, dict) and any(
+            isinstance(v, dict) and float(v.get("expires_at") or 0.0) > now
+            for v in doc.values()
+        )
+    except Exception:
+        return False
+
+
+def _try_os_control_voice(
+    text: str,
+    *,
+    is_wake: bool = True,
+    in_window: bool = False,
+    speaker_verified: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Tier-0 <50ms deterministic OS control dispatcher for voice utterances."""
+    eng = _get_os_control_engine()
+    if eng is None:
+        return None
+    capture = "wake" if is_wake else ("ambient" if not in_window else "wake")
+    try:
+        res = eng.dispatch_utterance(
+            text,
+            source="fairy_voice",
+            capture=capture,
+            speaker_verified=bool(speaker_verified),
+        )
+        if isinstance(res, dict) and res.get("matched"):
+            return res
+    except Exception as exc:
+        print(f"[awnix-fairy-voice] os_control dispatch error: {exc}", flush=True)
+    return None
+
+
+def _reap_stale_fairy_temp_files(*, max_age_s: float = 3600.0, tmp_root: Optional[Path] = None) -> int:
+    """Clean stale owned fairy temp audio/peek/scratch artifacts older than max_age_s."""
+    root = tmp_root or Path(tempfile.gettempdir())
+    now = time.time()
+    uid = os.getuid()
+    removed = 0
+    for pattern in ("awnix-fairy-*.wav", "awnix-peek-*.png", "fairy-*"):
+        try:
+            for item in root.glob(pattern):
+                try:
+                    st = item.lstat()
+                    if st.st_uid != uid:
+                        continue
+                    if (now - st.st_mtime) < max_age_s:
+                        continue
+                    if item.is_dir() and not item.is_symlink():
+                        shutil.rmtree(item, ignore_errors=True)
+                        removed += 1
+                    elif item.is_file() or item.is_symlink():
+                        item.unlink(missing_ok=True)
+                        removed += 1
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    return removed
 
 _CAMERA_VISION_RE = re.compile(
     r"(?i)\b(?:"
@@ -1596,19 +1739,15 @@ def _fetch_active_session_context(timeout: float = 1.2) -> str:
     """Fetch compact live workspace (awnix-contextd) + mirrored Antigravity session context from Relay."""
     lines: List[str] = []
 
-    # 1. Local awnix-contextd (:9447/context) -> active app + window title + awpredict visual context
-    try:
-        with urllib.request.urlopen(CONTEXTD_URL, timeout=min(0.45, timeout)) as r:
-            ctx = json.loads(r.read().decode("utf-8", errors="replace"))
-        if isinstance(ctx, dict):
-            app = str(ctx.get("active_app") or "").strip()
-            title = str(ctx.get("active_title") or "").strip()
-            if app or title:
-                lines.append(f"Active window: {app} — {title[:120]}")
-            vis_lines = _format_vision_context_lines(ctx.get("vision"))
-            lines.extend(vis_lines)
-    except Exception:
-        pass
+    # 1. Local awnix-contextd (:9447/context) with 30s negative cache when daemon is absent
+    ctx = _contextd_get_json(CONTEXTD_URL, timeout=min(0.45, timeout))
+    if isinstance(ctx, dict):
+        app = str(ctx.get("active_app") or "").strip()
+        title = str(ctx.get("active_title") or "").strip()
+        if app or title:
+            lines.append(f"Active window: {app} — {title[:120]}")
+        vis_lines = _format_vision_context_lines(ctx.get("vision"))
+        lines.extend(vis_lines)
 
     # 2. Local rolling cache (~/.aither/active-session-context.json) if present and fresh (<30m)
     relay_turns: List[str] = []
@@ -1763,9 +1902,12 @@ def _ask_aither_agent(
         return None
 
     def _build_msg(utext: str) -> str:
+        tier_prof = _get_active_tier_voice_profile()
+        tier_hint = str(tier_prof.get("system_prompt_hint") or "").strip()
         parts = [
-            f"[Voice mode on {ROOM_NODE_NAME} — reply in 1-3 crisp spoken sentences, zero markdown. "
-            "Sight rule: NEVER claim you see the user, a gesture, or their screen unless a [VISUAL & SCREEN CONTEXT] or [LIVE CAMERA/SCREEN VIEW] block is present below.]"
+            f"[Voice mode on {ROOM_NODE_NAME} (OS tier: {tier_prof.get('tier', 'aitheros')}) — reply in 1-3 crisp spoken sentences, zero markdown. "
+            + (f"Persona: {tier_hint} " if tier_hint else "")
+            + "Sight rule: NEVER claim you see the user, a gesture, or their screen unless a [VISUAL & SCREEN CONTEXT] or [LIVE CAMERA/SCREEN VIEW] block is present below.]"
         ]
         prof_line = _user_profile_context_line()
         if prof_line:
@@ -1777,11 +1919,9 @@ def _ask_aither_agent(
             if spatial_hint:
                 parts.append(spatial_hint)
         if "[VISUAL & SCREEN CONTEXT]" not in (extra_context or "") and "[LIVE CAMERA/SCREEN VIEW]" not in (extra_context or ""):
-            try:
-                _vreq = urllib.request.Request("http://127.0.0.1:9447/vision/config", headers={"Accept": "application/json"})
-                with urllib.request.urlopen(_vreq, timeout=0.4) as _vr:
-                    _vj = json.loads(_vr.read().decode("utf-8", errors="replace"))
-                _vis = (_vj or {}).get("vision") or {}
+            _vj = _contextd_get_json(f"{CONTEXTD_BASE}/vision/config", timeout=0.4)
+            if isinstance(_vj, dict):
+                _vis = _vj.get("vision") or {}
                 _cam = _vis.get("camera") or {}
                 _scr = _vis.get("screen") or {}
                 _vlines = []
@@ -1791,8 +1931,6 @@ def _ask_aither_agent(
                     _vlines.append(f"Screen ({_scr.get('age_s', '?')}s ago): {_scr['summary']}")
                 if _vlines:
                     parts.append("[VISUAL & SCREEN CONTEXT]\n" + "\n".join(_vlines))
-            except Exception:
-                pass
         if utext and _ACTION_OR_DIAG_RE.search(utext):
             win_summary = _hypr_windows_summary(limit=8)
             if win_summary:
@@ -3528,54 +3666,85 @@ def _try_awzeal_plane1_tts(text: str, agent: str = "aither", timeout: float = AW
     return None
 
 
-def _synthesize_chatterbox(text: str, agent: str = "aither") -> Optional[bytes]:
-    """Synthesize real Chatterbox-Turbo WAV from AitherMesh Plane-1 (:8098), local VoiceCloner (:8768), or peers before :10004."""
+def _synthesize_chatterbox(
+    text: str,
+    agent: str = "aither",
+    *,
+    speed: Optional[float] = None,
+    fast_ack: bool = False,
+) -> Optional[bytes]:
+    """Synthesize real Chatterbox-Turbo WAV from AitherMesh Plane-1 (:8098), local VoiceCloner (:8768), or warm :10004."""
+    global _CLONER_DOWN_UNTIL
     tts_text = _apply_tts_phonetics(text)
+    tier_prof = _get_active_tier_voice_profile() if agent == "aither" else {}
+    eff_voice_tag = str(tier_prof.get("voice_id") or f"chatterbox:{agent}")
+    eff_speed = float(speed if speed is not None else (tier_prof.get("tts_speed") or tier_prof.get("speed") or 1.0))
+
+    # Fast-ack path for instant OS control receipts: jump straight to warm local :10004 (~110ms)
+    # when Plane-1 or VoiceCloner are cooled down, avoiding 10s+ timeout stalls.
+    if fast_ack and (time.monotonic() < _AWZEAL_TTS_DOWN_UNTIL or time.monotonic() < _CLONER_DOWN_UNTIL):
+        try:
+            req_fast = urllib.request.Request(
+                LOCAL_TTS_FALLBACK_URL,
+                data=json.dumps({"input": tts_text, "voice": eff_voice_tag, "speed": max(0.5, min(2.0, eff_speed))}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_fast, timeout=6.0) as rf:
+                raw_f = rf.read()
+            if raw_f[:4] == b"RIFF":
+                return raw_f
+        except Exception:
+            pass
 
     # 1. Native CUDA/TRT Chatterbox-Turbo on AitherMesh Plane-1 (:8098) FIRST — zero local laptop VRAM contention.
     wav_p1 = _try_awzeal_plane1_tts(tts_text, agent=agent)
     if wav_p1:
         return wav_p1
 
-    sec = _read_cloner_secret()
-    hdrs = {"Content-Type": "application/json"}
-    if sec:
-        hdrs["X-Internal-Key"] = sec
-    voice_id = _resolve_cloner_voice_id(agent)
-    payload = json.dumps({
-        "text": tts_text,
-        "voice": voice_id,
-        "backend": "local",
-        "format": "wav",
-        "language": "en",
-    }).encode("utf-8")
-    try:
-        wav = _try_cloner_url(CLONER_URL, payload, hdrs, timeout=24.0)
-        if wav:
-            if _CLONER_HEALTH_STATE.get("ok") is False:
-                _report_cloner_health(force=True, reason="recovered")
-            return wav
-    except Exception as exc:
-        print(f"[awnix-fairy-voice] chatterbox :8768 synth error: {exc}", flush=True)
-        _report_cloner_health(reason=str(exc))
-
-    # AitherMesh Chatterbox peer fallback BEFORE degrading to legacy :10004 voice
-    for mesh_url in MESH_CLONER_URLS:
-        if mesh_url.rstrip("/") == CLONER_URL:
-            continue
+    # 2. Local VoiceCloner (:8768) + mesh peers (with 30s negative cache when local :8768 is down)
+    if time.monotonic() >= _CLONER_DOWN_UNTIL:
+        sec = _read_cloner_secret()
+        hdrs = {"Content-Type": "application/json"}
+        if sec:
+            hdrs["X-Internal-Key"] = sec
+        voice_id = _resolve_cloner_voice_id(agent)
+        payload = json.dumps({
+            "text": tts_text,
+            "voice": voice_id,
+            "backend": "local",
+            "format": "wav",
+            "language": "en",
+        }).encode("utf-8")
         try:
-            wav_m = _try_cloner_url(mesh_url, payload, hdrs, timeout=12.0)
-            if wav_m:
-                print(f"[awnix-fairy-voice] chatterbox mesh fallback ok ({mesh_url})", flush=True)
-                return wav_m
-        except Exception:
-            continue
+            wav = _try_cloner_url(CLONER_URL, payload, hdrs, timeout=6.0 if fast_ack else 24.0)
+            if wav:
+                _CLONER_DOWN_UNTIL = 0.0
+                if _CLONER_HEALTH_STATE.get("ok") is False:
+                    _report_cloner_health(force=True, reason="recovered")
+                return wav
+        except Exception as exc:
+            _CLONER_DOWN_UNTIL = time.monotonic() + 30.0
+            print(f"[awnix-fairy-voice] chatterbox :8768 synth error: {exc}", flush=True)
+            _report_cloner_health(reason=str(exc))
 
-    # Last-resort local fallback WAV (:10004) so audio STILL streams through the visual desktop fairy
+        if not fast_ack:
+            for mesh_url in MESH_CLONER_URLS:
+                if mesh_url.rstrip("/") == CLONER_URL:
+                    continue
+                try:
+                    wav_m = _try_cloner_url(mesh_url, payload, hdrs, timeout=12.0)
+                    if wav_m:
+                        print(f"[awnix-fairy-voice] chatterbox mesh fallback ok ({mesh_url})", flush=True)
+                        return wav_m
+                except Exception:
+                    continue
+
+    # Last-resort / warm local fallback WAV (:10004) so audio STILL streams through the visual desktop fairy
     try:
         req2 = urllib.request.Request(
             LOCAL_TTS_FALLBACK_URL,
-            data=json.dumps({"input": tts_text, "voice": f"chatterbox:{agent}", "speed": 1.0}).encode("utf-8"),
+            data=json.dumps({"input": tts_text, "voice": eff_voice_tag, "speed": max(0.5, min(2.0, eff_speed))}).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
         )
@@ -3610,7 +3779,7 @@ def _play_via_fairy_or_local(wav: bytes, agent: str = "aither") -> bool:
     tmp = None
     proc = None
     try:
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+        with tempfile.NamedTemporaryFile(prefix="awnix-fairy-play-", suffix=".wav", delete=False) as tf:
             tmp = tf.name
             tf.write(wav)
         proc = subprocess.Popen(["pw-play", tmp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -5884,7 +6053,10 @@ def speak_as_fairy(
     _surface_visual_fairy_bubble(spoken_text, agent=agent, card_id=eff_card_id, duration_s=est_dur, meta=meta)
     _SPEAKING_EV.set()
     try:
-        wav = _synthesize_chatterbox(spoken_text, agent=agent)
+        if bool((meta or {}).get("fast_ack", False)):
+            wav = _synthesize_chatterbox(spoken_text, agent=agent, fast_ack=True)
+        else:
+            wav = _synthesize_chatterbox(spoken_text, agent=agent)
         if wav:
             # Compute exact WAV playback duration from header (or 24kHz 16-bit mono estimate)
             dur_s = max(1.8, min(20.0, len(wav) / 48000.0))
@@ -6957,7 +7129,7 @@ def _transcribe_pcm(pcm_frames: List[bytes], *, snr_db: float = 20.0, tier: str 
 def _transcribe_pcm_tier(pcm_frames: List[bytes], *, snr_db: float = 20.0, tier: str = "full") -> str:
     tmp = None
     try:
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+        with tempfile.NamedTemporaryFile(prefix="awnix-fairy-stt-", suffix=".wav", delete=False) as tf:
             tmp = tf.name
         with wave.open(tmp, "wb") as wf:
             wf.setnchannels(1)
@@ -7027,8 +7199,16 @@ def _transcribe_pcm_tier(pcm_frames: List[bytes], *, snr_db: float = 20.0, tier:
 
 
 def _voice_room_active() -> bool:
-    """Yield the mic whenever Command Center Voice Room OR awnix-dictate is active."""
+    """Yield the mic whenever another voice surface (mic-floor lock, Voice Room, awdive, awnix-voice, dictate) is active."""
     rt = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
+    mod = _load_os_control_module()
+    if mod is not None:
+        try:
+            owned, _ = mod.is_mic_owned_by_other("fairy-voice", rt_dir=rt)
+            if owned:
+                return True
+        except Exception:
+            pass
     try:
         p = rt / "awnix-voice-room-active.ts"
         if p.is_file():
@@ -7070,13 +7250,22 @@ def _listen_one_utterance(max_wait_s: float = 10.0, active_convo: bool = False) 
         silent_frames = 0
         floor = 300.0
         thresh = 520.0
+        metric_tick = 0
         while (time.monotonic() - t0) < max_wait_s:
-            if _is_mic_muted() or _SPEAKING_EV.is_set() or time.monotonic() < _LAST_SPOKE_MONO:
+            if _is_mic_muted() or _SPEAKING_EV.is_set() or time.monotonic() < _LAST_SPOKE_MONO or _voice_room_active():
                 return None
             chunk = proc.stdout.read(FRAME_BYTES)
             if not chunk or len(chunk) < FRAME_BYTES:
                 break
             rms = _frame_rms(chunk)
+            metric_tick += 1
+            if (metric_tick % 8) == 0:
+                _arr_m = array.array("h")
+                _arr_m.frombytes(chunk)
+                _peak_m = max((abs(x) for x in _arr_m), default=1)
+                _LIVE_AUDIO_METRICS["ts"] = time.monotonic()
+                _LIVE_AUDIO_METRICS["rms_db"] = 20.0 * math.log10(max(1.0, rms) / 32768.0)
+                _LIVE_AUDIO_METRICS["peak_db"] = 20.0 * math.log10(max(1.0, float(_peak_m)) / 32768.0)
             if len(calib) < 15:
                 calib.append(rms)
                 pre_buf.append(chunk)
@@ -7160,14 +7349,46 @@ def _listen_one_utterance(max_wait_s: float = 10.0, active_convo: bool = False) 
 
 
 def _ambient_sentinel_worker(stop: Dict[str, bool]) -> None:
-    """Low-CPU ambient mic telemetry + away loud-sound sentinel (numeric dBFS only, zero raw audio uploaded)."""
+    """Low-CPU ambient mic telemetry + away loud-sound sentinel (reuses primary listener feed to avoid duplicate pw-record)."""
     floor_db = -58.0
     quiet_since = time.monotonic()
     last_post = 0.0
+    spike_ms = 0
+
+    def _consume_level(db_rms: float, db_peak: float) -> None:
+        nonlocal floor_db, quiet_since, last_post, spike_ms
+        if db_rms < floor_db + 6.0:
+            floor_db = floor_db * 0.96 + db_rms * 0.04
+        else:
+            floor_db = floor_db * 0.995 + db_rms * 0.005
+        now_m = time.monotonic()
+        is_loud = (db_peak >= -16.0 and (db_peak - floor_db) >= 20.0) or db_rms >= -24.0
+        if db_rms >= max(-45.0, floor_db + 10.0):
+            quiet_since = now_m
+        quiet_s = max(0.0, now_m - quiet_since)
+        spike_ms = (spike_ms + 250) if is_loud else 0
+        hp = _home_presence_state()
+        urgent_spike = is_loud and spike_ms >= 250 and bool(hp.get("acoustic_guard_armed"))
+        if urgent_spike or (now_m - last_post) >= 30.0:
+            last_post = now_m
+            _post_ambient_telemetry(
+                db_rms, db_peak, floor_db, quiet_s,
+                speech_detected=(db_rms >= -34.0 and not is_loud),
+                duration_ms=spike_ms,
+            )
+
     while not stop["flag"]:
         ext_busy, _ = _cached_external_call_busy()
-        if _is_mic_muted() or _SPEAKING_EV.is_set() or time.monotonic() < _LAST_SPOKE_MONO or not _alerts_enabled() or ext_busy:
+        if _is_mic_muted() or _SPEAKING_EV.is_set() or time.monotonic() < _LAST_SPOKE_MONO or not _alerts_enabled() or ext_busy or _voice_room_active():
             time.sleep(2.0)
+            continue
+        # Reuse primary listener audio metrics when active — zero duplicate pw-record CPU waste!
+        if (time.monotonic() - float(_LIVE_AUDIO_METRICS.get("ts") or 0.0)) < 1.5:
+            _consume_level(
+                float(_LIVE_AUDIO_METRICS.get("rms_db", -60.0)),
+                float(_LIVE_AUDIO_METRICS.get("peak_db", -60.0)),
+            )
+            time.sleep(0.25)
             continue
         proc = None
         try:
@@ -7178,10 +7399,17 @@ def _ambient_sentinel_worker(stop: Dict[str, bool]) -> None:
             assert proc.stdout is not None
             chunk_n = SAMPLE_RATE // 4  # 250ms window
             chunk_bytes = chunk_n * 2
-            spike_ms = 0
             while not stop["flag"]:
                 ext_busy_in, _ = _cached_external_call_busy()
-                if _is_mic_muted() or _SPEAKING_EV.is_set() or time.monotonic() < _LAST_SPOKE_MONO or not _alerts_enabled() or ext_busy_in:
+                if (
+                    _is_mic_muted()
+                    or _SPEAKING_EV.is_set()
+                    or time.monotonic() < _LAST_SPOKE_MONO
+                    or not _alerts_enabled()
+                    or ext_busy_in
+                    or _voice_room_active()
+                    or (time.monotonic() - float(_LIVE_AUDIO_METRICS.get("ts") or 0.0)) < 1.0
+                ):
                     break
                 buf = proc.stdout.read(chunk_bytes)
                 if not buf or len(buf) < chunk_bytes:
@@ -7192,30 +7420,7 @@ def _ambient_sentinel_worker(stop: Dict[str, bool]) -> None:
                 peak = max((abs(x) for x in arr), default=1)
                 db_rms = 20.0 * math.log10(max(1.0, rms) / 32768.0)
                 db_peak = 20.0 * math.log10(max(1.0, float(peak)) / 32768.0)
-                # Slowly track quiet ambient noise floor
-                if db_rms < floor_db + 6.0:
-                    floor_db = floor_db * 0.96 + db_rms * 0.04
-                else:
-                    floor_db = floor_db * 0.995 + db_rms * 0.005
-                now_m = time.monotonic()
-                is_loud = (db_peak >= -16.0 and (db_peak - floor_db) >= 20.0) or db_rms >= -24.0
-                if db_rms >= max(-45.0, floor_db + 10.0):
-                    quiet_since = now_m
-                quiet_s = max(0.0, now_m - quiet_since)
-                if is_loud:
-                    spike_ms += 250
-                else:
-                    spike_ms = 0
-                # Post immediately on loud anomaly while away, otherwise every 30s
-                hp = _home_presence_state()
-                urgent_spike = is_loud and spike_ms >= 250 and bool(hp.get("acoustic_guard_armed"))
-                if urgent_spike or (now_m - last_post) >= 30.0:
-                    last_post = now_m
-                    _post_ambient_telemetry(
-                        db_rms, db_peak, floor_db, quiet_s,
-                        speech_detected=(db_rms >= -34.0 and not is_loud),
-                        duration_ms=spike_ms,
-                    )
+                _consume_level(db_rms, db_peak)
         except Exception:
             time.sleep(4.0)
         finally:
@@ -8411,6 +8616,7 @@ def main(argv: List[str]) -> int:
             finally:
                 speech_q.task_done()
 
+    _reap_stale_fairy_temp_files()
     threading.Thread(target=_speech_worker, daemon=True, name="fairy-speech").start()
     threading.Thread(target=_dbus_alert_watcher, args=(speech_q, stop), daemon=True, name="fairy-dbus").start()
     threading.Thread(target=_mesh_continuous_thread_worker, args=(speech_q, stop), daemon=True, name="fairy-mesh-thread").start()
@@ -8712,7 +8918,10 @@ def main(argv: List[str]) -> int:
             continue
         txt = _normalize_aither_brand(txt)
         is_wake = _is_cold_wake_utterance(txt)
-        is_direct_cmd = bool(_DIRECT_DICTATE_RE.match(txt) or _DIRECT_SPATIAL_RE.match(txt))
+        is_confirm_reply = _has_pending_os_confirmation() and bool(
+            re.match(r"^\s*(?:confirm|yes(?:\s+(?:do\s+it|proceed|confirm))?|approve|go\s+ahead|cancel|abort|never\s*mind|no)\s*[.!?]*$", txt, re.I)
+        )
+        is_direct_cmd = bool(_DIRECT_DICTATE_RE.match(txt) or _DIRECT_SPATIAL_RE.match(txt) or is_confirm_reply)
         if REQUIRE_WAKEWORD and not is_wake and not is_direct_cmd and not in_window:
             continue
         if in_window and not is_wake and not is_direct_cmd and _is_tiny_garbled_followup(txt, has_active_card=bool(cards)):
@@ -8758,6 +8967,53 @@ def main(argv: List[str]) -> int:
 
         if is_wake or is_direct_cmd:
             _play_wake_chime_and_hud()
+
+        # Tier-0 <50ms deterministic OS Control Registry fast-path (9 domains, per-tier persona & risk gates, undo)
+        os_res = _try_os_control_voice(
+            txt,
+            is_wake=is_wake,
+            in_window=in_window,
+            speaker_verified=bool(_LAST_ACOUSTIC.get("bio_verified", False)),
+        )
+        if os_res is not None:
+            won_os, os_winner = _ROOM_EAR.try_claim(
+                rms=float(_LAST_ACOUSTIC.get("rms_db", -30.0)),
+                noise_floor=float(_LAST_ACOUSTIC.get("noise_floor_db", -55.0)),
+                arrival_ts_ms=float(_LAST_ACOUSTIC.get("arrival_ts_ms", 0.0)),
+                bio_verified=bool(_LAST_ACOUSTIC.get("bio_verified", False)),
+                include_presence=True,
+            )
+            if not won_os:
+                print(f"[awnix-fairy-voice] os_control command yielded to {os_winner}: {txt!r}", flush=True)
+                continue
+            os_cid = str(os_res.get("control_id") or "os_control")
+            os_status = str(os_res.get("status") or "executed")
+            os_reply = str(os_res.get("spoken_reply") or os_res.get("summary") or "").strip()
+            print(
+                f"[awnix-fairy-voice] os_control tier0 ({os_cid}, status={os_status}, {os_res.get('latency_ms')}ms): {txt!r}",
+                flush=True,
+            )
+            _fairy_hud("acting", f"✦ OS Control ({os_cid})", os_reply or f"You said: {txt}")
+            if os_status == "confirm_required":
+                convo_until = time.monotonic() + 15.0
+            else:
+                convo_until = time.monotonic() + FOLLOWUP_WINDOW_S if (is_wake or in_window) else 0.0
+            if os_reply:
+                os_meta = {
+                    "kind": "voice_action",
+                    "source": "os-control",
+                    "host": ROOM_NODE_NAME,
+                    "title": f'You said: "{txt[:140]}"',
+                    "heard": txt,
+                    "fast_ack": True,
+                    "control_id": os_cid,
+                    "status": os_status,
+                }
+                try:
+                    speech_q.put_nowait(("aither", _normalize_aither_brand(clean_for_speech(os_reply, max_chars=240)), os_meta))
+                except queue.Full:
+                    pass
+            continue
 
         # Fast-path spatial/a11y/Jutsu voice bridge into local awxr (:9455) before desktop-intent / agent / cards
         xr_res = _try_awxr_spatial_voice(txt)

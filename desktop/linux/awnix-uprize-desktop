@@ -785,20 +785,26 @@ def dispatch_awdive_request(
 
 _STAGE_ALIASES: Dict[str, str] = {
     "hearth": "hearth",
+    "homeos": "hearth",
     "home": "hearth",
     "seed": "hearth",
     "family": "hearth",
     "aitheros": "aitheros",
     "pro": "aitheros",
+    "workstation": "aitheros",
     "classic": "aitheros",
     "expanded": "aitheros",
     "uprizeos": "uprizeos",
     "uprize": "uprizeos",
+    "enterprise": "uprizeos",
+    "business": "uprizeos",
     "spatial": "uprizeos",
     "3d": "uprizeos",
     "fairies": "fairies",
     "fairiesos": "fairies",
     "fairies.space": "fairies",
+    "server": "fairies",
+    "server-os": "fairies",
     "hpc": "fairies",
     "cluster": "fairies",
     "supercomputer": "fairies",
@@ -2726,6 +2732,56 @@ def _platform_route_m4_m5(
         code, doc = _platform_payload(inv)
         return code, _strip_secret_fields(doc)
 
+    if path == "/api/backends/route" and m in ("GET", "POST"):
+        task_cls = _clean_str(
+            (body.get("task_class") if m == "POST" else None) or (query.get("task_class") or ["actionbar_intent"])[0],
+            64,
+        ) or "actionbar_intent"
+        os_tier = _clean_str(
+            (body.get("os_tier") if m == "POST" else None) or (query.get("os_tier") or ["uprizeos"])[0],
+            32,
+        ) or "uprizeos"
+        needs_vis = (
+            bool(body.get("needs_vision"))
+            if m == "POST"
+            else str((query.get("needs_vision") or ["0"])[0]).lower() in ("1", "true", "yes")
+        )
+        needs_aud = (
+            bool(body.get("needs_audio"))
+            if m == "POST"
+            else str((query.get("needs_audio") or ["0"])[0]).lower() in ("1", "true", "yes")
+        )
+        try:
+            tok_est = int((body.get("token_estimate") if m == "POST" else None) or (query.get("token_estimate") or ["512"])[0])
+        except Exception:
+            tok_est = 512
+        inv = platform_invoke(
+            "awnix_model_router",
+            ("select_route",),
+            named={
+                "task_class": task_cls,
+                "os_tier": os_tier,
+                "needs_vision": needs_vis,
+                "needs_audio": needs_aud,
+                "token_estimate": max(1, min(tok_est, 262144)),
+            },
+        )
+        if inv.get("ok") and isinstance(inv.get("result"), dict):
+            res = _strip_secret_fields(dict(inv["result"]))
+            res.setdefault("ok", True)
+            return 200, res
+        return 200, {
+            "ok": True,
+            "tier": 1,
+            "task_class": task_cls,
+            "os_tier": os_tier,
+            "backend_id": "local-awzeal",
+            "base_url": "http://127.0.0.1:10000/v1",
+            "model": "default",
+            "cost_badge": "$0 LOCAL",
+            "fallback_reason": "model_router_fallback",
+        }
+
     if path == "/api/backends/switch" and m == "POST":
         bid = _clean_str(body.get("backend_id") or body.get("id"), 80)
         if bid and not _SAFE_ID_RE.fullmatch(bid):
@@ -3726,6 +3782,13 @@ class UprizeLocalWebServer:
                     return
                 if path_clean == "/api/drive/status":
                     self._send_json({"ok": True, **fetch_awdive_status()})
+                    return
+                if path_clean == "/api/tiers":
+                    try:
+                        import awnix_tier_profiles as _atp
+                        self._send_json(_atp.build_tiers_payload())
+                    except Exception:
+                        self._send_json({"ok": True, "active": "uprizeos", "order": ["hearth", "aitheros", "uprizeos", "fairies"]})
                     return
                 if path_clean == "/api/telemetry":
                     force_tel = "force=1" in (parsed.query or "")

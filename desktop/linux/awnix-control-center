@@ -652,12 +652,15 @@ def _parse_tab_cli(raw: str) -> str:
 
 
 def parse_daemon_command(raw: str) -> Tuple[str, str]:
-    """Parse socket command: 'toggle [tab]', 'show [tab]', 'hide', 'bench [tab]', 'ping'."""
+    """Parse socket command: 'toggle [tab]', 'show [tab]', 'hide', 'bench [tab]', 'ping', 'state [tier]', 'exec <json|utterance>'."""
     parts = raw.strip().split(None, 1)
     if not parts:
         return ("toggle", "wifi")
     action = parts[0].lower()
-    tab = normalize_tab_or_domain(parts[1]) if len(parts) > 1 and parts[1].strip() else "wifi"
+    arg = parts[1].strip() if len(parts) > 1 else ""
+    if action in ("state", "exec"):
+        return (action, arg)
+    tab = normalize_tab_or_domain(arg) if arg else "wifi"
     if action not in ("toggle", "show", "hide", "bench", "ping"):
         return ("toggle", "wifi")
     return (action, tab)
@@ -2962,6 +2965,42 @@ def send_daemon_command(
             pass
 
 
+def send_daemon_json(
+    command: str, sock_path: Optional[Path] = None, timeout: float = 1.0
+) -> Tuple[Optional[Dict[str, Any]], float]:
+    """Send a JSON-returning socket command ('state', 'exec ...') to the daemon."""
+    path = sock_path or _socket_path()
+    if not path.exists():
+        return None, 0.0
+    t0 = time.perf_counter()
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(timeout)
+        sock.connect(str(path))
+        sock.sendall((command.strip() + "\n").encode("utf-8"))
+        chunks: List[bytes] = []
+        while True:
+            chunk = sock.recv(8192)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            if b"\n" in chunk:
+                break
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        text = b"".join(chunks).decode("utf-8", errors="replace").strip()
+        if not text:
+            return None, dt_ms
+        parsed = json.loads(text)
+        return (parsed if isinstance(parsed, dict) else {"ok": True, "data": parsed}), dt_ms
+    except Exception:
+        return None, 0.0
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
 class ControlCenterSocketServer:
     """Unix socket server listening on $XDG_RUNTIME_DIR/awnix-control-center.sock (0600)."""
 
@@ -2969,12 +3008,25 @@ class ControlCenterSocketServer:
         self,
         on_command: Callable[[str, str, Optional[threading.Event]], None],
         sock_path: Optional[Path] = None,
+        os_engine: Any = None,
     ) -> None:
         self._on_command = on_command
         self.sock_path = sock_path or _socket_path()
+        self._os_engine = os_engine
         self._sock: Optional[socket.socket] = None
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
+
+    def _load_os_control(self) -> Any:
+        try:
+            _here = str(Path(__file__).resolve().parent)
+            if _here not in sys.path:
+                sys.path.insert(0, _here)
+            import awnix_os_control as _aoc  # type: ignore
+
+            return _aoc
+        except Exception:
+            return None
 
     def start(self) -> None:
         self.sock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3005,20 +3057,41 @@ class ControlCenterSocketServer:
                 continue
             except OSError:
                 break
+            raw = ""
             try:
-                conn.settimeout(0.4)
-                raw = conn.recv(256).decode("utf-8", errors="ignore")
+                conn.settimeout(1.0)
+                raw = conn.recv(4096).decode("utf-8", errors="ignore")
                 action, tab = parse_daemon_command(raw)
                 if action == "ping":
                     conn.sendall(b"ok\n")
+                elif action in ("state", "exec"):
+                    aoc = self._load_os_control()
+                    if aoc is None:
+                        conn.sendall(b'{"ok":false,"error":"os_control_unavailable"}\n')
+                    elif action == "state":
+                        q = {"tier": tab} if tab else {}
+                        _, payload = aoc.handle_http_os_request("GET", "/os/state", query=q, engine=self._os_engine)
+                        conn.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+                    else:
+                        body: Dict[str, Any] = {}
+                        if tab.startswith("{"):
+                            parsed = json.loads(tab)
+                            if isinstance(parsed, dict):
+                                body = parsed
+                        elif tab:
+                            body = {"utterance": tab}
+                        body.setdefault("source", "control_center_sock")
+                        _, payload = aoc.handle_http_os_request("POST", "/os/control", body=body, engine=self._os_engine)
+                        conn.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
                 else:
                     ack = threading.Event()
                     self._on_command(action, tab, ack)
                     ack.wait(timeout=0.35)
                     conn.sendall(b"ok\n")
-            except Exception:
+            except Exception as exc:
                 try:
-                    conn.sendall(b"err\n")
+                    err_b = (json.dumps({"ok": False, "error": str(exc)[:160]}) + "\n").encode("utf-8")
+                    conn.sendall(err_b if raw.lstrip().lower().startswith(("state", "exec")) else b"err\n")
                 except OSError:
                     pass
             finally:
@@ -6335,15 +6408,29 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
 
                 _section_lbl("DESKTOP MODES · HOME ↔ PRO ↔ SPATIAL ↔ FAIRIES ↔ ZEN")
                 dcfg_cc: Dict[str, Any] = {}
+                _cc_tier_profiles: Dict[str, Dict[str, Any]] = {}
                 try:
+                    _here_cc = str(Path(__file__).resolve().parent)
+                    if _here_cc not in sys.path:
+                        sys.path.insert(0, _here_cc)
+                    import awnix_tier_profiles as _atp_cc  # type: ignore
+
+                    dp_cc = Path(_atp_cc.resolve_desktop_config_path())
+                    for _tp_item in _atp_cc.get_all_tier_profiles():
+                        if isinstance(_tp_item, dict) and _tp_item.get("id"):
+                            _cc_tier_profiles[str(_tp_item["id"])] = _tp_item
+                except Exception:
                     dp_cc = Path.home() / ".config/awnix/desktop.json"
+                    if not dp_cc.is_file() and (Path.home() / ".config/aither/desktop.json").is_file():
+                        dp_cc = Path.home() / ".config/aither/desktop.json"
+                try:
                     if dp_cc.is_file():
                         dcfg_cc = json.loads(dp_cc.read_text(encoding="utf-8", errors="ignore"))
                 except Exception:
                     dcfg_cc = {}
                 cc_shell = str(dcfg_cc.get("ui_shell") or "aitheros").strip().lower()
                 cc_is_uprize = cc_shell in ("uprizeos", "uprize", "activity")
-                cc_is_hearth = cc_shell in ("hearth", "family", "seed", "aither-hearth")
+                cc_is_hearth = cc_shell in ("hearth", "homeos", "home", "family", "seed", "aither-hearth")
                 cc_is_fairies = cc_shell in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc")
                 cc_is_zen = str(dcfg_cc.get("layout_mode") or "command").strip().lower() in ("zen", "minimal")
                 cc_av_opt = bool(dcfg_cc.get("activity_verbs_in_aitheros", False))
@@ -6351,11 +6438,35 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 ui_m_grid.set_column_homogeneous(True)
                 ui_m_grid.set_column_spacing(6)
                 ui_m_grid.set_row_spacing(6)
+                _tp_h = _cc_tier_profiles.get("hearth") or {}
+                _tp_a = _cc_tier_profiles.get("aitheros") or {}
+                _tp_u = _cc_tier_profiles.get("uprizeos") or {}
+                _tp_f = _cc_tier_profiles.get("fairies") or {}
                 for idx_m, (lbl_m, tip_m, is_act_m, cmd_m) in enumerate((
-                    ("✿ HomeOS", "Hearth · Start with a seed — empty warm OLED canvas that grows only what you ask", cc_is_hearth and (not cc_is_zen), [_resolve_bin("aither-desktop"), "set-ui", "hearth", "--open"]),
-                    ("◈ AitherOS", "Expanded Command — same living seed shifting to cyan with MMO hotbar & rails", (not cc_is_uprize) and (not cc_is_hearth) and (not cc_is_fairies) and (not cc_is_zen), [_resolve_bin("aither-desktop"), "set-ui", "aitheros"]),
-                    ("▲ UprizeOS", "Spatial · 3D Workspace — grows into UprizeOS 3D BeadSpace, Globe & Activity Rings", cc_is_uprize and (not cc_is_zen), [_resolve_bin("aither-desktop"), "set-ui", "uprizeos", "--open"]),
-                    ("✦ FAIRIES", "Tier 4 HPC · Supercomputer Cluster OS (fairies.space local desktop + /hpc Estimator)", cc_is_fairies and (not cc_is_zen), [_resolve_bin("aither-desktop"), "set-ui", "fairies", "--open"]),
+                    (
+                        f"{_tp_h['glyph']} {_tp_h['label']}" if (_tp_h.get("glyph") and _tp_h.get("label")) else "✿ HomeOS",
+                        str(_tp_h.get("description") or "Hearth · Start with a seed — empty warm OLED canvas that grows only what you ask"),
+                        cc_is_hearth and (not cc_is_zen),
+                        [_resolve_bin("aither-desktop"), "set-ui", "hearth", "--open"],
+                    ),
+                    (
+                        f"{_tp_a['glyph']} {_tp_a['label']}" if (_tp_a.get("glyph") and _tp_a.get("label")) else "◈ AitherOS",
+                        str(_tp_a.get("description") or "Expanded Command — sovereign DarkGlass workstation with awcopilot & rails"),
+                        (not cc_is_uprize) and (not cc_is_hearth) and (not cc_is_fairies) and (not cc_is_zen),
+                        [_resolve_bin("aither-desktop"), "set-ui", "aitheros"],
+                    ),
+                    (
+                        f"{_tp_u['glyph']} {_tp_u['label']}" if (_tp_u.get("glyph") and _tp_u.get("label")) else "▲ UprizeOS",
+                        str(_tp_u.get("description") or "Enterprise · WorkOS Identity, SalesCompel CRM, Backends & Spatial XR"),
+                        cc_is_uprize and (not cc_is_zen),
+                        [_resolve_bin("aither-desktop"), "set-ui", "uprizeos", "--open"],
+                    ),
+                    (
+                        f"{_tp_f['glyph']} {_tp_f['label']}" if (_tp_f.get("glyph") and _tp_f.get("label")) else "✦ FAIRIES",
+                        str(_tp_f.get("description") or "Tier 4 HPC · Dual-Plane Server & Supercomputer Cluster OS (/hpc Estimator)"),
+                        cc_is_fairies and (not cc_is_zen),
+                        [_resolve_bin("aither-desktop"), "set-ui", "fairies", "--open"],
+                    ),
                     ("✦ Zen Mode", "Zen Mode — distraction-free desktop with aitherium.com/os/?mode=overlay", cc_is_zen, [_resolve_bin("aither-desktop"), "set-layout", "zen"]),
                 )):
                     mb = Gtk.Button(label=lbl_m)

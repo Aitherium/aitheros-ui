@@ -176,12 +176,66 @@ if model_id:
     if cfg_json.is_file():
         try:
             cdoc = json.loads(cfg_json.read_text(encoding="utf-8"))
-            if isinstance(cdoc, dict) and cdoc.get("model") != model_id:
-                cdoc["model"] = model_id
-                tmp_c = cfg_json.with_name(f".{cfg_json.name}.tmp.{os.getpid()}")
-                tmp_c.write_text(json.dumps(cdoc, indent=2) + "\n", encoding="utf-8")
-                os.chmod(tmp_c, 0o600)
-                os.replace(tmp_c, cfg_json)
+            if isinstance(cdoc, dict):
+                cchanged = False
+                if cdoc.get("model") != model_id:
+                    cdoc["model"] = model_id
+                    cchanged = True
+                if cdoc.get("inference_model") != model_id:
+                    cdoc["inference_model"] = model_id
+                    cchanged = True
+                if vram_mb > 0 and cdoc.get("local_inference_url") != local_v1:
+                    cdoc["local_inference_url"] = local_v1
+                    cchanged = True
+                if cchanged:
+                    tmp_c = cfg_json.with_name(f".{cfg_json.name}.tmp.{os.getpid()}")
+                    tmp_c.write_text(json.dumps(cdoc, indent=2) + "\n", encoding="utf-8")
+                    os.chmod(tmp_c, 0o600)
+                    os.replace(tmp_c, cfg_json)
+        except Exception:
+            pass
+
+    # Converge ~/.config/awnix/model-lane.json so Console UI, Control Center, and awzeal_local_lane agree
+    try:
+        home_dir = pathlib.Path(os.environ.get("HOME") or str(pathlib.Path.home())).expanduser()
+        lane_file = home_dir / ".config" / "awnix" / "model-lane.json"
+        lane_doc = {}
+        if lane_file.is_file():
+            try:
+                parsed_lane = json.loads(lane_file.read_text(encoding="utf-8"))
+                if isinstance(parsed_lane, dict):
+                    lane_doc = parsed_lane
+            except Exception:
+                lane_doc = {}
+        lane_doc.update({
+            "lane": model_id,
+            "model_id": model_id,
+            "posture": awzeal_posture,
+            "engine": engine,
+            "unit": target_unit,
+            "url": local_v1,
+            "updated_at": ts,
+        })
+        lane_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp_lane = lane_file.with_name(f".{lane_file.name}.tmp.{os.getpid()}")
+        tmp_lane.write_text(json.dumps(lane_doc, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_lane, lane_file)
+    except Exception:
+        pass
+
+    # Converge ~/.aither/backends.json active_model when a local backend is active
+    backends_file = aither_home / "backends.json"
+    if backends_file.is_file():
+        try:
+            bdoc = json.loads(backends_file.read_text(encoding="utf-8"))
+            if isinstance(bdoc, dict):
+                active_bid = str(bdoc.get("active_backend_id") or "awzeal-local").strip().lower()
+                if active_bid in ("awzeal-local", "aither-router", "") and bdoc.get("active_model") != model_id:
+                    bdoc["active_model"] = model_id
+                    bdoc["updated_at"] = ts
+                    tmp_b = backends_file.with_name(f".{backends_file.name}.tmp.{os.getpid()}")
+                    tmp_b.write_text(json.dumps(bdoc, indent=2) + "\n", encoding="utf-8")
+                    os.replace(tmp_b, backends_file)
         except Exception:
             pass
 
@@ -757,13 +811,13 @@ CANDIDATES = [
     },
     {
         "posture": "aithercore-14b-omni", "family": "AitherCore", "tier_label": "AitherCore 14B Anima Omni",
-        "label": "AitherCore 14B Omni (Pixtral Vision + Whisper Audio + Anima Spine v3)", "needs_vram_mb": 7800, "needs_ram_gb": 12,
+        "label": "AitherCore 14B Omni (Pixtral Vision + Whisper Audio + Anima Spine v3)", "needs_vram_mb": 10200, "needs_ram_gb": 12,
         "gguf": ["AitherCore-14B-Anima-Spine-v3-Hadamard-Mixed.gguf", "AitherCore-14B-Hadamard-Mixed.gguf"],
         "mmproj": "AitherCore-14B-Pixtral-mmproj-Q8_0.gguf", "model_id": "aithercore-14b-omni",
         "pull_slug": "aithercore-14b-omni", "unit": "awzeal-aithercore-14b-omni.service",
         "vendors": ["nvidia"], "license": "ORRL-1.0",
         "loras": ["AitherCore-14B-Omni-AudioVisionGUI-LoRA.gguf", "AitherCore-14B-WhisperSmall-AudioProj.audioproj.gguf"],
-        "specialists": [], "headroom_note": "~7.8 GiB VRAM — flagship Western dense 14B Omni with native Pixtral vision + Whisper audio.",
+        "specialists": [], "headroom_note": "~10.2 GiB VRAM (incl. Pixtral Q8 mmproj + Whisper + FP16 KV; ~1.7 GiB headroom on 12 GiB dGPU) — flagship Western dense 14B Omni.",
     },
     {
         "posture": "aithercore-14b-molora", "family": "AitherCore", "tier_label": "AitherCore 14B MoLoRA",
@@ -895,6 +949,29 @@ for c in CANDIDATES:
     if c["family"] in ("AitherCore", "AitherBits", "AitherZeal", "AitherApex"):
         aither_family.append({"id": c["posture"], **cand_row})
 
+def detect_os_tier():
+    env_tier = (os.environ.get("AWZEAL_OS_TIER") or os.environ.get("AWNIX_OS_TIER") or "").strip().lower()
+    alias = {"home": "hearth", "homeos": "hearth", "hearth": "hearth", "aither": "aitheros", "aitheros": "aitheros", "uprize": "uprizeos", "uprizeos": "uprizeos", "fairies": "fairies"}
+    if env_tier in alias:
+        return alias[env_tier]
+    home = Path(os.environ.get("HOME") or str(Path.home())).expanduser()
+    cands = []
+    for rel in (".config/aither/desktop.json", ".config/awnix/desktop.json"):
+        p = home / rel
+        if p.is_file():
+            try:
+                d = json.loads(p.read_text(encoding="utf-8"))
+                raw = str(d.get("ui_shell") or d.get("os_tier") or d.get("tier") or "").strip().lower()
+                if raw in alias:
+                    cands.append((p.stat().st_mtime, alias[raw]))
+            except Exception:
+                pass
+    if cands:
+        cands.sort(key=lambda item: item[0], reverse=True)
+        return cands[0][1]
+    return "aitheros"
+
+os_tier = detect_os_tier()
 recommended, reason = "mesh-only", "No local GGUF fits this machine; route inference over AitherMesh or a BYOK key."
 if leased:
     cpu4b = next(c for c in out_cands if c["posture"] == "media-orchestrator-4b")
@@ -906,10 +983,26 @@ if leased:
     else:
         reason = f"dGPU is leased ({lease_src}) and no CPU GGUF is on disk; stay mesh-only until the lease is released."
 else:
-    for c in out_cands:
+    ordered_cands = list(out_cands)
+    if os_tier == "hearth" and 0 < hw["vram_total_mb"] <= 16384:
+        hearth_pref = [
+            "aithercore-8b-omni",
+            "skydive-4b-omni",
+            "aithercore-3b-omni",
+            "aithercore-14b-omni",
+            "aithercore-8b",
+            "aithercore-3b-mixed",
+            "aithercore-3b",
+            "media-orchestrator-4b",
+        ]
+        by_p = {c["posture"]: c for c in out_cands}
+        ordered_cands = [by_p[p] for p in hearth_pref if p in by_p] + [c for c in out_cands if c["posture"] not in hearth_pref]
+    for c in ordered_cands:
         if c["fits"]:
             recommended = c["posture"]
-            if c["needs_vram_mb"] > 0:
+            if os_tier == "hearth" and c["needs_vram_mb"] > 0 and hw["vram_total_mb"] <= 16384:
+                reason = f"HomeOS (hearth) local-only profile prefers VRAM-safe {c['tier_label']} ({c['needs_vram_mb']} MiB on {hw['gpu_name']}) to preserve media/compositor headroom."
+            elif c["needs_vram_mb"] > 0:
                 reason = f"{hw['gpu_name']} has {hw['vram_total_mb']} MiB VRAM (needs {c['needs_vram_mb']} MiB) and {c['gguf']} is on disk."
             elif c["posture"] in ("unified-192g-app", "aitherapex-552b"):
                 reason = f"{hw['ram_total_gb']} GB unified RAM supports {c['tier_label']}."
@@ -932,6 +1025,7 @@ specialists = [
 
 print(json.dumps({
     "ok": True,
+    "os_tier": os_tier,
     "recommended": recommended,
     "reason": reason,
     "current": current_posture,
@@ -1238,7 +1332,7 @@ case "$CMD" in
         gguf="$(require_gguf "aithercore-14b-omni" "aithercore-14b-omni" "AitherCore-14B-Anima-Spine-v3-Hadamard-Mixed.gguf" "AitherCore-14B-Hadamard-Mixed.gguf")" || exit $?
         mmproj="$(resolve_optional_file "AitherCore-14B-Pixtral-mmproj-Q8_0.gguf")"
         write_posture "aithercore-14b-omni" "awzeal-d" "aithercore-14b-omni" \
-          "$gguf" 7800 "--kv-fp16 --mmproj --audio-proj" \
+          "$gguf" 10200 "--kv-fp16 --mmproj --audio-proj" \
           "$mmproj" "8192" "fp16" "aithercore-14b,aithercore-14b-anima" "" "1" "" "awzeal-aithercore-14b-omni.service"
         if [[ "$DRY_RUN" -eq 0 ]]; then
           lora14="${MODEL_DIR}/AitherCore-14B-Omni-AudioVisionGUI-LoRA.gguf"
@@ -1252,7 +1346,7 @@ case "$CMD" in
           } > "${AITHER_HOME}/awzeal-omni-aithercore-14b.env"
         fi
         activate_unit_exclusive "awzeal-aithercore-14b-omni.service"
-        echo "awzeal-model-posture: switched to aithercore-14b-omni (AitherCore-14B Anima Omni: ~7.8 GiB VRAM, Pixtral Vision + Whisper Audio)"
+        echo "awzeal-model-posture: switched to aithercore-14b-omni (AitherCore-14B Anima Omni: ~10.2 GiB VRAM, Pixtral Vision + Whisper Audio)"
         ;;
       aithercore-8b)
         gguf="$(require_gguf "aithercore-8b" "aithercore-8b-ptq2" "AitherCore-8B-Hadamard-PTQ2_A32.gguf" "AitherCore-8B-Hadamard-Mixed.gguf")" || exit $?
@@ -1320,7 +1414,7 @@ case "$CMD" in
         echo "awzeal-model-posture: switched to mesh-only (0 MiB local VRAM/RAM)"
         ;;
       *)
-        echo "Unknown posture: '${POSTURE}'. Expected: aithercore-3b | aithercore-3b-mixed | skydive-4b-omni | aithercore-8b | aithercore-8b-mixed | aithercore-14b-molora | aithercore-14b-mixed | zeal-35b-128e-omni | awzeal-35b-5070 | zeal-35b-engineer | aitherapex-552b | media-orchestrator-4b | full-27b | unified-192g-app | mesh-only" >&2
+        echo "Unknown posture: '${POSTURE}'. Expected: aithercore-3b | aithercore-3b-mixed | aithercore-3b-omni | skydive-4b-omni | aithercore-8b | aithercore-8b-mixed | aithercore-8b-omni | aithercore-14b-molora | aithercore-14b-mixed | aithercore-14b-omni | zeal-35b-128e-omni | awzeal-35b-5070 | zeal-35b-engineer | aitherapex-552b | media-orchestrator-4b | full-27b | unified-192g-app | mesh-only" >&2
         exit 2
         ;;
     esac

@@ -17,18 +17,63 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import threading
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
 AGENT_URL = "http://127.0.0.1:10001/chat"
 AGENT_HEALTH = "http://127.0.0.1:10001/health"
+AWDIVE_URL = os.environ.get("AWDIVE_URL", "http://127.0.0.1:9452").rstrip("/")
+A2UI_URL = os.environ.get("AWNIX_A2UI_URL", "http://127.0.0.1:9454").rstrip("/")
 TOKEN_FILE = Path.home() / ".aither/daemon-token"
+
+
+def _load_ctx_mod() -> Any:
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    try:
+        import awnix_context_envelope as _ce  # type: ignore
+        return _ce
+    except Exception:
+        return None
+
+
+TIER_CHIPS: Dict[str, List[Tuple[str, str]]] = {
+    "hearth": [
+        ("Show Me Where", "guide: Highlight the main button or next step on this screen gently."),
+        ("Read Aloud", "Summarize the text on this screen in plain, friendly English."),
+        ("Family Plan", "Turn what I'm looking at into a simple step-by-step family checklist."),
+        ("Ask GobboNet", "Help me with this screen privately using only my local device."),
+    ],
+    "uprizeos": [
+        ("Spawn A2UI", "spawn window: Build an executive action summary for the active workspace."),
+        ("WorkOS / Trust", "Check enterprise identity, AuthKit/Radar status, and pending approvals."),
+        ("CRM Next Step", "Prepare the next SalesCompel CRM follow-up from the active context."),
+        ("Drive Screen", "drive: Complete the current workflow step on the focused window."),
+    ],
+    "fairies": [
+        ("HPC Topology", "Inspect Dual-Plane cluster compute nodes, GPUs, 3FS storage & active queues."),
+        ("WorkOS Fleet", "Check Control Plane AitherIdentity / WorkOS enrolled UprizeOS workstations."),
+        ("Model Forge", "Check resident models, MoLoRA cartridges & active mesh inference lanes."),
+        ("Cluster Logs", "Summarize recent cluster service errors or degraded mesh peers."),
+    ],
+}
+
+_SCREEN_CU_RE = re.compile(
+    r"^(?:drive:|guide:)|\b(?:click|double[- ]click|scroll|drag|highlight|show\s+me\s+where|point\s+to|guide\s+me|fill\s+out|type\s+into|press\s+the)\b",
+    re.I,
+)
+_A2UI_SPAWN_RE = re.compile(
+    r"^(?:a2ui:|spawn\s+window:)|\b(?:spawn\s+(?:an?\s+)?(?:ai|a2ui|dynamic)\s+window|create\s+(?:a\s+)?(?:dashboard|checklist|table)\s+window|mcp[- ]ui)\b",
+    re.I,
+)
 
 DOMAIN_CHIPS: Dict[str, List[Tuple[str, str]]] = {
     "code": [
@@ -101,7 +146,31 @@ def _detect_domain(cls_name: str, title: str) -> str:
     return "web"
 
 
-def _capture_context() -> Dict[str, str]:
+def _capture_context(home: Optional[Path] = None, tier_override: Optional[str] = None) -> Dict[str, Any]:
+    ce = _load_ctx_mod()
+    if ce is not None:
+        env = ce.capture_context_envelope(
+            source_surface="agentdo",
+            home=home,
+            tier_override=tier_override,
+            include_clipboard=True,
+        )
+        focus = env.get("focus") or {}
+        clip = env.get("clipboard") or {}
+        sel = env.get("selection") or {}
+        return {
+            "class": str(focus.get("app_class") or ""),
+            "title": str(focus.get("title") or ""),
+            "workspace": str(focus.get("workspace") or ""),
+            "domain": str(focus.get("domain") or "web"),
+            "sensitive": bool(focus.get("sensitive", False)),
+            "clipboard": "" if clip.get("kind") == "redacted" else str(clip.get("preview") or ""),
+            "clipboard_redacted": bool((env.get("privacy") or {}).get("clipboard_redacted", False)),
+            "selection": "" if sel.get("redacted") else str(sel.get("text") or ""),
+            "tier": str(env.get("tier") or "aitheros"),
+            "tier_policy": dict(env.get("tier_policy") or {}),
+            "envelope": env,
+        }
     cls, title, ws = "", "", ""
     try:
         aw = json.loads(_hyprctl("activewindow", "-j") or "{}")
@@ -113,9 +182,9 @@ def _capture_context() -> Dict[str, str]:
     clip = ""
     if shutil.which("wl-paste"):
         try:
-            r = subprocess.run(["wl-paste", "-n"], capture_output=True, text=True, timeout=0.6, env=_hypr_env())
+            r = subprocess.run(["wl-paste", "-n", "--type", "text/plain"], capture_output=True, text=True, timeout=0.6, env=_hypr_env())
             if r.returncode == 0:
-                clip = (r.stdout or "").strip()[:600]
+                clip = (r.stdout or "").strip()[:300]
         except Exception:
             pass
     return {
@@ -123,18 +192,33 @@ def _capture_context() -> Dict[str, str]:
         "title": title,
         "workspace": ws,
         "domain": _detect_domain(cls, title),
+        "sensitive": False,
         "clipboard": clip,
+        "clipboard_redacted": False,
+        "selection": "",
+        "tier": "aitheros",
+        "tier_policy": {},
+        "envelope": {},
     }
 
 
-def _speak_text(text: str) -> None:
+def _speak_text(text: str, *, tier: Optional[str] = None) -> None:
     clean = " ".join((text or "").split()).strip()[:650]
     if not clean:
         return
+    voice_id = "chatterbox:aither"
+    ce = _load_ctx_mod()
+    if ce is not None:
+        try:
+            pol = ce.get_tier_policy(tier)
+            if pol.get("voice_id"):
+                voice_id = str(pol["voice_id"])
+        except Exception:
+            pass
     try:
         req = urllib.request.Request(
             "http://127.0.0.1:9446/api/tts/speak",
-            data=json.dumps({"text": clean, "voice": "chatterbox:aither"}).encode("utf-8"),
+            data=json.dumps({"text": clean, "voice": voice_id}).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
         )
@@ -161,30 +245,135 @@ def _osd(title: str, body: str = "") -> None:
         pass
 
 
-def _call_awsh_agent(prompt: str, ctx: Dict[str, str]) -> str:
+def _chips_for_context(ctx: Dict[str, Any]) -> List[Tuple[str, str]]:
+    tier = str(ctx.get("tier") or "aitheros").strip().lower()
+    if tier in TIER_CHIPS:
+        return list(TIER_CHIPS[tier])
+    return list(DOMAIN_CHIPS.get(str(ctx.get("domain") or "web"), DOMAIN_CHIPS["web"]))
+
+
+def _call_awsh_agent(prompt: str, ctx: Dict[str, Any], *, agent_url: str = AGENT_URL) -> str:
     token = TOKEN_FILE.read_text(encoding="utf-8").strip() if TOKEN_FILE.is_file() else ""
     headers = {"Content-Type": "application/json"}
     if token:
         headers["X-Aither-Local-Token"] = token
 
+    ce = _load_ctx_mod()
+    env = ctx.get("envelope") if isinstance(ctx.get("envelope"), dict) else {}
+    if ce is not None and env:
+        ctx_block = ce.fence_context_for_prompt(env, max_chars=900)
+    else:
+        ctx_block = (
+            f"[Active Desktop Context]\n"
+            f"Tier: {ctx.get('tier', 'aitheros')} | Domain: {ctx.get('domain', 'web')}\n"
+            f"Window: {'[REDACTED]' if ctx.get('sensitive') else (ctx.get('title') or ctx.get('class') or 'unknown')} "
+            f"(class={ctx.get('class') or 'n/a'}, ws={ctx.get('workspace') or 'n/a'})\n"
+        )
+        if ctx.get("clipboard") and not ctx.get("clipboard_redacted"):
+            ctx_block += f"Clipboard snippet: {str(ctx['clipboard'])[:220]}\n"
+        elif ctx.get("clipboard_redacted"):
+            ctx_block += "Clipboard: [REDACTED BY PRIVACY SHIELD]\n"
     full_prompt = (
-        f"[Active Desktop Context]\n"
-        f"Domain: {ctx.get('domain', 'web')}\n"
-        f"Window: {ctx.get('title') or ctx.get('class') or 'unknown'} (class={ctx.get('class') or 'n/a'}, ws={ctx.get('workspace') or 'n/a'})\n"
+        f"{ctx_block}\n\n"
+        f"[User Request]\n{prompt}\n\n"
+        "Use live tools directly to execute or verify instead of guessing. Keep the final answer concise and actionable."
     )
-    if ctx.get("clipboard"):
-        full_prompt += f"Clipboard snippet: {ctx['clipboard'][:350]}\n"
-    full_prompt += f"\n[User Request]\n{prompt}\n\nUse live tools directly to execute or verify instead of guessing. Keep the final answer concise and actionable."
 
     body = json.dumps({
         "message": full_prompt,
         "session_id": "awnix-agent-do",
     }).encode("utf-8")
 
-    req = urllib.request.Request(AGENT_URL, data=body, headers=headers, method="POST")
+    req = urllib.request.Request(agent_url, data=body, headers=headers, method="POST")
     with urllib.request.urlopen(req, timeout=60.0) as resp:
         data = json.loads(resp.read().decode("utf-8", errors="replace"))
     return str(data.get("reply") or data.get("response") or data.get("content") or data.get("text") or json.dumps(data))
+
+
+def dispatch_request(
+    prompt: str,
+    ctx: Dict[str, Any],
+    *,
+    force_mode: Optional[str] = None,
+    awdive_url: str = AWDIVE_URL,
+    a2ui_url: str = A2UI_URL,
+    agent_url: str = AGENT_URL,
+) -> Dict[str, Any]:
+    """Smart Action Bar router: awdive (:9452) for UI actions, A2UI (:9454) for dynamic windows, awsh-agent (:10001) otherwise."""
+    raw = str(prompt or "").strip()
+    if not raw:
+        return {"ok": False, "route": "none", "reply": "Empty request."}
+    tier = str(ctx.get("tier") or "aitheros").strip().lower()
+    env = ctx.get("envelope") if isinstance(ctx.get("envelope"), dict) and ctx.get("envelope") else {"tier": tier, "source_surface": "agentdo"}
+    ce = _load_ctx_mod()
+
+    mode_req = str(force_mode or "").strip().lower()
+    low = raw.lower()
+    if not mode_req:
+        if low.startswith("guide:"):
+            mode_req = "guide"
+            raw = raw.split(":", 1)[1].strip()
+        elif low.startswith("drive:"):
+            mode_req = "guide" if tier == "hearth" else "drive"
+            raw = raw.split(":", 1)[1].strip()
+        elif _SCREEN_CU_RE.search(raw):
+            mode_req = "guide" if (tier == "hearth" or "guide" in low or "show me" in low or "highlight" in low) else "drive"
+        elif _A2UI_SPAWN_RE.search(raw):
+            mode_req = "a2ui"
+            if ":" in raw and low.startswith(("a2ui:", "spawn window:")):
+                raw = raw.split(":", 1)[1].strip()
+
+    if mode_req in ("drive", "guide"):
+        eff_mode = "guide" if (mode_req == "guide" or (tier == "hearth" and force_mode != "drive")) else "drive"
+        if ce is not None:
+            res = ce.dispatch_awdive(raw, mode=eff_mode, context=env, tier=tier, base_url=awdive_url)
+        else:
+            ep = f"{awdive_url.rstrip('/')}/{'guide' if eff_mode == 'guide' else 'drive'}"
+            req = urllib.request.Request(
+                ep,
+                data=json.dumps({"goal": raw, "mode": eff_mode, "context": env}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=4.0) as resp:
+                    res = json.loads(resp.read().decode("utf-8", errors="replace"))
+            except Exception as exc:
+                res = {"ok": False, "error": str(exc)}
+        if res.get("ok"):
+            return {
+                "ok": True,
+                "route": f"awdive:{eff_mode}",
+                "reply": f"Dispatched to awdive ({eff_mode}): {raw}",
+                "result": res,
+            }
+        return {
+            "ok": False,
+            "route": f"awdive:{eff_mode}",
+            "reply": f"awdive ({eff_mode}) unavailable: {res.get('error') or 'offline'}",
+            "result": res,
+        }
+
+    if mode_req == "a2ui":
+        req = urllib.request.Request(
+            f"{a2ui_url.rstrip('/')}/spawn",
+            data=json.dumps({"prompt": raw, "tier": tier, "context": env, "spawn_os_window": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=8.0) as resp:
+                res = json.loads(resp.read().decode("utf-8", errors="replace"))
+            wtitle = str((res.get("window") or {}).get("title") or raw[:48])
+            return {"ok": True, "route": "a2ui", "reply": f"Opened Dynamic AI Window: {wtitle}", "result": res}
+        except Exception as exc:
+            return {"ok": False, "route": "a2ui", "reply": f"A2UI Host (:9454) unavailable: {exc}"}
+
+    try:
+        reply = _call_awsh_agent(raw, ctx, agent_url=agent_url)
+        return {"ok": True, "route": "awsh-agent", "reply": reply}
+    except Exception as exc:
+        return {"ok": False, "route": "awsh-agent", "reply": f"Error reaching local awsh-agent (:10001/chat): {exc}"}
 
 
 CSS = b"""
@@ -316,14 +505,42 @@ def _run_ui(ctx: Dict[str, str]) -> int:
 
         # Header row
         hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        dom = ctx.get("domain", "web").upper()
-        title_lbl = Gtk.Label(label=f"AGENT DO · {dom}")
+        dom = str(ctx.get("domain", "web")).upper()
+        tpol = ctx.get("tier_policy") if isinstance(ctx.get("tier_policy"), dict) else {}
+        tglyph = str(tpol.get("glyph") or "◈")
+        tlabel = str(tpol.get("label") or ctx.get("tier") or "AitherOS")
+        title_lbl = Gtk.Label(label=f"{tglyph} {tlabel.upper()} · {dom}")
         title_lbl.add_css_class("ado-hdr")
-        ctx_short = (ctx.get("title") or ctx.get("class") or "Desktop")[:48]
+        ctx_short = ("[REDACTED · PRIVACY SHIELD]" if ctx.get("sensitive") else (ctx.get("title") or ctx.get("class") or "Desktop"))[:48]
         ctx_lbl = Gtk.Label(label=ctx_short)
         ctx_lbl.add_css_class("ado-ctx")
         ctx_lbl.set_hexpand(True)
         ctx_lbl.set_halign(Gtk.Align.START)
+
+        btn_pin = Gtk.Button(label="Pin")
+        btn_pin.add_css_class("ado-chip")
+        btn_pin.set_tooltip_text("Pin active window scope in awdive context")
+
+        def _on_pin(*_: Any) -> None:
+            ce_m = _load_ctx_mod()
+            win_cls = str(ctx.get("class") or "")
+            if ce_m is not None and win_cls:
+                res = ce_m.pin_awdive_context(window=win_cls)
+                _osd("Context Pinned", f"Scoped to {win_cls}" if res.get("ok") else str(res.get("error") or "awdive offline"))
+
+        btn_pin.connect("clicked", _on_pin)
+
+        btn_reset = Gtk.Button(label="Reset")
+        btn_reset.add_css_class("ado-chip")
+        btn_reset.set_tooltip_text("Reset awdive context pins & turn summary")
+
+        def _on_reset(*_: Any) -> None:
+            ce_m = _load_ctx_mod()
+            if ce_m is not None:
+                res = ce_m.reset_awdive_context(clear_pins=True)
+                _osd("Context Reset", "Cleared pins & rolling turns" if res.get("ok") else str(res.get("error") or "awdive offline"))
+
+        btn_reset.connect("clicked", _on_reset)
 
         btn_speak = Gtk.ToggleButton(label="Speak")
         btn_speak.add_css_class("ado-chip")
@@ -336,6 +553,8 @@ def _run_ui(ctx: Dict[str, str]) -> int:
 
         hdr.append(title_lbl)
         hdr.append(ctx_lbl)
+        hdr.append(btn_pin)
+        hdr.append(btn_reset)
         hdr.append(btn_speak)
         hdr.append(btn_close)
         card.append(hdr)
@@ -345,7 +564,7 @@ def _run_ui(ctx: Dict[str, str]) -> int:
         entry = Gtk.Entry()
         entry.add_css_class("ado-entry")
         entry.set_hexpand(True)
-        entry.set_placeholder_text("Tell Aither what to do on this window...")
+        entry.set_placeholder_text("Ask, guide:, drive:, or spawn window: ...")
 
         btn_mic = Gtk.Button(label="Dictate")
         btn_mic.add_css_class("ado-chip")
@@ -362,7 +581,7 @@ def _run_ui(ctx: Dict[str, str]) -> int:
 
         # Context-aware 1-click quick action chips
         chips_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        chips = DOMAIN_CHIPS.get(ctx.get("domain", "web"), DOMAIN_CHIPS["web"])
+        chips = _chips_for_context(ctx)
 
         # Output area (hidden until a task runs)
         sc = Gtk.ScrolledWindow()
@@ -380,20 +599,18 @@ def _run_ui(ctx: Dict[str, str]) -> int:
             if not p:
                 return
             sc.set_visible(True)
-            tv.get_buffer().set_text("Running via local awsh-agent (:10001/chat)...")
+            tv.get_buffer().set_text("Routing with redacted active context...")
             btn_go.set_sensitive(False)
 
             def _worker() -> None:
-                try:
-                    reply = _call_awsh_agent(p, ctx)
-                except Exception as exc:
-                    reply = f"Error reaching local awsh-agent (:10001/chat): {exc}"
+                res = dispatch_request(p, ctx)
+                reply = str(res.get("reply") or "")
 
                 def _done() -> bool:
                     tv.get_buffer().set_text(reply)
                     btn_go.set_sensitive(True)
-                    if btn_speak.get_active() and not reply.startswith("Error "):
-                        threading.Thread(target=_speak_text, args=(reply,), daemon=True).start()
+                    if btn_speak.get_active() and res.get("ok") and not reply.startswith("Error "):
+                        threading.Thread(target=_speak_text, args=(reply,), kwargs={"tier": ctx.get("tier")}, daemon=True).start()
                     return False
 
                 GLib.idle_add(_done)
@@ -440,22 +657,35 @@ def _self_test() -> int:
 def main(argv: List[str]) -> int:
     if "--self-test" in argv:
         return _self_test()
+    if "--context" in argv:
+        ctx = _capture_context()
+        env = ctx.get("envelope") or ctx
+        if "--json" in argv:
+            print(json.dumps(env, indent=2))
+        else:
+            ce = _load_ctx_mod()
+            print(ce.inspect_context_text(env) if ce is not None else json.dumps(env, indent=2))
+        return 0
     if "--read-clipboard" in argv:
         ctx = _capture_context()
-        txt = ctx.get("clipboard") or ""
+        if ctx.get("clipboard_redacted") or ctx.get("sensitive"):
+            _osd("Privacy Shield", "Secret or sensitive window active — reading aloud suppressed")
+            return 0
+        txt = str(ctx.get("selection") or ctx.get("clipboard") or "")
         if not txt:
             _osd("Read Aloud", "Clipboard is empty — copy text or use Magnify Read")
             return 0
         _osd("Reading Clipboard", txt[:140])
-        _speak_text(txt)
+        _speak_text(txt, tier=ctx.get("tier"))
         return 0
     ctx = _capture_context()
-    if "--prompt" in argv:
-        idx = argv.index("--prompt")
-        if idx + 1 < len(argv):
-            reply = _call_awsh_agent(argv[idx + 1], ctx)
-            print(reply)
-            return 0
+    for flag, fmode in (("--guide", "guide"), ("--drive", "drive"), ("--prompt", None)):
+        if flag in argv:
+            idx = argv.index(flag)
+            if idx + 1 < len(argv):
+                res = dispatch_request(argv[idx + 1], ctx, force_mode=fmode)
+                print(res.get("reply") or "")
+                return 0 if res.get("ok") else 1
     return _run_ui(ctx)
 
 

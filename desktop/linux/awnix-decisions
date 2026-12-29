@@ -356,12 +356,45 @@ def answer_local_decision(
     *,
     note: str = "",
     awdesk_base: str = AWDESK_BASE,
+    desktop_base: Optional[str] = None,
     home: Optional[Path] = None,
 ) -> Dict[str, Any]:
     cid = str(card_id or "").strip()
     ans = str(choice or "").strip()
     if not cid or not ans:
         return {"ok": False, "error": "card_id and choice are required"}
+
+    primary_file, state_file, resolved_file, _ = _store_paths(home)
+
+    # Detect OS-control confirmation cards (source == "os-control" or id prefix "osconf-")
+    is_os_control = cid.startswith("osconf-")
+    if not is_os_control:
+        for store_path in (primary_file, state_file):
+            raw_store = _read_json_safe(store_path, None)
+            items = (
+                raw_store.get("decisions")
+                if isinstance(raw_store, dict)
+                else (raw_store if isinstance(raw_store, list) else None)
+            )
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict) and str(item.get("id") or "") == cid:
+                        if str(item.get("source") or "").strip().lower() == "os-control":
+                            is_os_control = True
+                            break
+            if is_os_control:
+                break
+
+    os_control_ok = False
+    os_control_resp: Dict[str, Any] = {}
+    if is_os_control:
+        eff_desktop = (desktop_base or os.environ.get("AITHER_DESKTOP_BASE") or "http://127.0.0.1:47936").rstrip("/")
+        approved = ans.lower() in ("confirm", "yes", "approve", "allow", "ok", "1", "true", "proceed")
+        os_control_ok, os_control_resp = _http_post_json(
+            f"{eff_desktop}/os/confirm",
+            {"confirm_id": cid, "approved": approved, "source": "awnix-decisions", "note": note},
+            timeout=3.0,
+        )
 
     # Try local awdesk (:47931) endpoints
     qcid = urllib.parse.quote(cid, safe="")
@@ -378,7 +411,6 @@ def answer_local_decision(
             break
 
     # Always persist resolution to local decision store so offline/local cards resolve deterministically
-    primary_file, state_file, resolved_file, _ = _store_paths(home)
     resolved = _read_json_safe(resolved_file, {})
     if not isinstance(resolved, dict):
         resolved = {}
@@ -386,6 +418,7 @@ def answer_local_decision(
         "choice": ans,
         "note": note,
         "awdesk_synced": awdesk_ok,
+        "os_control_synced": os_control_ok,
         "resolved_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     }
     _write_json_atomic(resolved_file, resolved)
@@ -413,6 +446,8 @@ def answer_local_decision(
         "choice": ans,
         "awdesk_synced": awdesk_ok,
         "awdesk": awdesk_resp,
+        "os_control_synced": os_control_ok,
+        "os_control": os_control_resp,
     }
 
 
