@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-//! Full-parity native Edge WebView2 Encasing Shell (`awdesk-shell` v0.4.0).
+//! Full-parity native Edge WebView2 Encasing Shell (`awdesk-shell` v0.7.0).
 //!
 //! Surfaces:
 //! - Top Bar (30 DIPs, WS_POPUP, Win32 AppBar + RefitWindows)
@@ -11,13 +11,15 @@
 //! - Decision Card Bubble Toast (top-right transparent card, auto-pops on new decisions)
 //! - OSD HUD Pill (bottom-center click-through pill on Volume / Mouse Mode / Stay Awake / Layout)
 //! - Workspace Switcher Popover (`✦ Zen ▾`) + Clock Calendar Popover (`Sun 27 Dec`)
-//! - Transparent Click-Through Radial Constellation (`Ctrl+Alt+R`)
-//! - Native WebView2 AitherBrowser Window (chrome WebView2 + child content WebView2)
-//! - On-Demand Panels: Mission Control, App Launcher & Rolodex, AitherMesh, BeadSpace
-//! - Native Win32 `WH_MOUSE_LL` M4+M5 Mouse Mode Chord + 3D Fairy Companion Toggle
+//! - Universal Alt+Space Command Center Search Palette (`/command-center`, 680x480)
+//! - Transparent Click-Through Obsidian Radial Constellation (`Ctrl+Alt+R`, `Ctrl+Alt+Space`, Avatar Right-Click)
+//! - Native WebView2 AitherBrowser Window (Human/Agent/InPrivate tabs, Split Pane, Popout, Adblock, Page Context)
+//! - On-Demand Panels: Mission Control, App Launcher & Rolodex, AitherMesh, BeadSpace, Capture Markup Studio
+//! - Native Win32 `WH_MOUSE_LL` M4+M5 Mouse Mode Chord + Companion Avatar / 3D Fairy Stage
 
 use crate::bridge::build_awdesk_init_script;
 use crate::browser_engines;
+use crate::browser_parity;
 use crate::daemon::{
     aither_home, fetch_host_telemetry_cached, fetch_waiting_inbox, load_theme, save_persisted_state,
     AwdeskDaemonHandle, BrowserApiState, BrowserTabMeta,
@@ -30,6 +32,7 @@ use global_hotkey::{
 use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tao::{
@@ -84,18 +87,96 @@ struct BrowserTab {
     webview: WebView,
 }
 
+struct PopoutBrowserWindow {
+    window: Window,
+    webview: WebView,
+}
+
 struct NativeBrowserWindow {
     window: Window,
     chrome: WebView,
     sidecar: WebView,
     sidecar_open: bool,
+    split_open: bool,
+    split_tab_id: Option<u64>,
     human_ctx: WebContext,
     agent_ctx: WebContext,
+    private_ctx: WebContext,
+    private_dir: PathBuf,
     tabs: Vec<BrowserTab>,
+    popouts: Vec<PopoutBrowserWindow>,
     active_tab_id: u64,
     next_tab_id: u64,
     zoom_pct: i32,
     scale: f64,
+    port: u16,
+    proxy: EventLoopProxy<UserEvent>,
+}
+
+impl Drop for NativeBrowserWindow {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.private_dir);
+    }
+}
+
+fn normalize_browser_profile(profile: &str) -> &'static str {
+    if profile.eq_ignore_ascii_case("agent") {
+        "agent"
+    } else if profile.eq_ignore_ascii_case("private") || profile.eq_ignore_ascii_case("inprivate") {
+        "private"
+    } else {
+        "human"
+    }
+}
+
+fn resolve_aither_url(raw: &str, port: u16) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return "https://app.aitherium.com/one".to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("aither://") {
+        let p = rest.trim_matches('/');
+        if p.starts_with("bookmarks") {
+            return format!("http://127.0.0.1:{port}/aither-page/bookmarks");
+        } else if p.starts_with("history") {
+            return format!("http://127.0.0.1:{port}/aither-page/history");
+        } else if p.starts_with("downloads") {
+            return format!("http://127.0.0.1:{port}/aither-page/downloads");
+        } else if p.starts_with("engines") || p.starts_with("settings") {
+            return format!("http://127.0.0.1:{port}/aither-page/engines");
+        } else if p.starts_with("one") {
+            return "https://app.aitherium.com/one".to_string();
+        } else if p.starts_with("mission") {
+            return "http://127.0.0.1:9446".to_string();
+        } else if p.starts_with("studio") {
+            return "https://app.aitherium.com/studio?mode=media".to_string();
+        } else {
+            return "https://app.aitherium.com".to_string();
+        }
+    }
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        "https://app.aitherium.com/one".to_string()
+    }
+}
+
+fn is_safe_launch_target(raw: &str) -> bool {
+    let s = raw.trim();
+    !s.is_empty()
+        && s.len() <= 1024
+        && !s.chars().any(|c| {
+            c.is_control()
+                || matches!(c, ';' | '|' | '&' | '^' | '>' | '<' | '`' | '$')
+        })
+}
+
+fn build_tab_init_script(port: u16) -> String {
+    let adblock_cfg = browser_parity::load_adblock();
+    let adblock_js = browser_parity::build_adblock_init_script(&adblock_cfg, port);
+    let page_ctx_js = browser_parity::build_this_page_extract_js(port);
+    format!("{adblock_js}\n{page_ctx_js}")
 }
 
 fn tab_title_from_url(url: &str) -> String {
@@ -111,6 +192,22 @@ fn tab_title_from_url(url: &str) -> String {
 }
 
 impl NativeBrowserWindow {
+    fn resolved_split_tab(&self) -> Option<u64> {
+        if !self.split_open || self.tabs.len() < 2 {
+            return None;
+        }
+        if let Some(sid) = self.split_tab_id {
+            if sid != self.active_tab_id && self.tabs.iter().any(|t| t.id == sid) {
+                return Some(sid);
+            }
+        }
+        self.tabs
+            .iter()
+            .rev()
+            .find(|t| t.id != self.active_tab_id)
+            .map(|t| t.id)
+    }
+
     fn layout(&self, w_in: u32, h_in: u32) {
         let ch = (BROWSER_CHROME_DIP * self.scale).round().max(64.0) as u32;
         let w = w_in.max(480);
@@ -134,13 +231,28 @@ impl NativeBrowserWindow {
                 size: PhysicalSize::new(sw, content_h).into(),
             });
         }
+
+        let split_id = self.resolved_split_tab();
+        let left_w = if split_id.is_some() {
+            content_w / 2
+        } else {
+            content_w
+        };
+        let right_w = content_w.saturating_sub(left_w);
+
         for t in &self.tabs {
             let is_active = t.id == self.active_tab_id;
-            let _ = t.webview.set_visible(is_active);
+            let is_split = split_id == Some(t.id);
+            let _ = t.webview.set_visible(is_active || is_split);
             if is_active {
                 let _ = t.webview.set_bounds(Rect {
                     position: PhysicalPosition::new(0, ch as i32).into(),
-                    size: PhysicalSize::new(content_w, content_h).into(),
+                    size: PhysicalSize::new(left_w, content_h).into(),
+                });
+            } else if is_split {
+                let _ = t.webview.set_bounds(Rect {
+                    position: PhysicalPosition::new(left_w as i32, ch as i32).into(),
+                    size: PhysicalSize::new(right_w, content_h).into(),
                 });
             }
         }
@@ -162,10 +274,13 @@ impl NativeBrowserWindow {
             b.active_tab_id = self.active_tab_id;
             b.sidecar_open = self.sidecar_open;
         }
+        let adblock_cfg = browser_parity::load_adblock();
         let payload = json!({
             "tabs": metas,
             "activeTabId": self.active_tab_id,
             "sidecarOpen": self.sidecar_open,
+            "splitOpen": self.split_open && self.resolved_split_tab().is_some(),
+            "adblock": browser_parity::adblock_status_json(&adblock_cfg),
         });
         let js = format!(
             "window.__setBrowserState && window.__setBrowserState({});",
@@ -175,16 +290,17 @@ impl NativeBrowserWindow {
     }
 
     fn open_tab(&mut self, profile: &str, url: &str, api: &Arc<Mutex<BrowserApiState>>) {
-        let clean_profile = if profile.eq_ignore_ascii_case("agent") {
-            "agent"
-        } else {
-            "human"
-        };
+        let clean_profile = normalize_browser_profile(profile);
         let target = if url.trim().is_empty() {
-            "https://app.aitherium.com/one"
+            if clean_profile == "private" {
+                "https://duckduckgo.com".to_string()
+            } else {
+                "https://app.aitherium.com/one".to_string()
+            }
         } else {
-            url.trim()
+            resolve_aither_url(url, self.port)
         };
+        let target = target.as_str();
         let id = self.next_tab_id;
         self.next_tab_id += 1;
 
@@ -198,13 +314,19 @@ impl NativeBrowserWindow {
         let cw = sz.width.max(480).saturating_sub(sw);
         let ch_body = sz.height.max(ch + 160).saturating_sub(ch);
 
-        let ctx = if clean_profile == "agent" {
-            &mut self.agent_ctx
-        } else {
-            &mut self.human_ctx
+        let init_js = build_tab_init_script(self.port);
+        let proxy_tab = self.proxy.clone();
+        let ctx = match clean_profile {
+            "agent" => &mut self.agent_ctx,
+            "private" => &mut self.private_ctx,
+            _ => &mut self.human_ctx,
         };
         if let Ok(wv) = WebViewBuilder::with_web_context(ctx)
             .with_url(target)
+            .with_initialization_script(&init_js)
+            .with_ipc_handler(move |req| {
+                let _ = proxy_tab.send_event(UserEvent::IpcMessage(req.body().to_string()));
+            })
             .with_bounds(Rect {
                 position: PhysicalPosition::new(0, ch as i32).into(),
                 size: PhysicalSize::new(cw, ch_body).into(),
@@ -212,7 +334,10 @@ impl NativeBrowserWindow {
             .build_as_child(&self.window)
         {
             let title = tab_title_from_url(target);
-            browser_engines::record_history(target, &title, clean_profile);
+            if clean_profile != "private" {
+                browser_engines::record_history(target, &title, clean_profile);
+            }
+            let prev_active = self.active_tab_id;
             self.tabs.push(BrowserTab {
                 id,
                 url: target.to_string(),
@@ -221,6 +346,9 @@ impl NativeBrowserWindow {
                 webview: wv,
             });
             self.active_tab_id = id;
+            if self.split_open && self.split_tab_id.is_none() && prev_active != id {
+                self.split_tab_id = Some(prev_active);
+            }
             self.layout(sz.width, sz.height);
             self.sync_state(api);
         }
@@ -228,6 +356,9 @@ impl NativeBrowserWindow {
 
     fn switch_tab(&mut self, id: u64, api: &Arc<Mutex<BrowserApiState>>) {
         if self.tabs.iter().any(|t| t.id == id) {
+            if self.split_open && self.active_tab_id != id {
+                self.split_tab_id = Some(self.active_tab_id);
+            }
             self.active_tab_id = id;
             let sz = self.window.inner_size();
             self.layout(sz.width, sz.height);
@@ -243,9 +374,16 @@ impl NativeBrowserWindow {
         if let Some(pos) = self.tabs.iter().position(|t| t.id == id) {
             let removed = self.tabs.remove(pos);
             let _ = removed.webview.set_visible(false);
+            if self.split_tab_id == Some(id) {
+                self.split_tab_id = None;
+            }
             if self.active_tab_id == id {
                 let next_idx = pos.min(self.tabs.len().saturating_sub(1));
                 self.active_tab_id = self.tabs[next_idx].id;
+            }
+            if self.tabs.len() < 2 {
+                self.split_open = false;
+                self.split_tab_id = None;
             }
             let sz = self.window.inner_size();
             self.layout(sz.width, sz.height);
@@ -254,11 +392,14 @@ impl NativeBrowserWindow {
     }
 
     fn navigate_active(&mut self, url: &str, api: &Arc<Mutex<BrowserApiState>>) {
+        let resolved = resolve_aither_url(url, self.port);
         if let Some(t) = self.tabs.iter_mut().find(|t| t.id == self.active_tab_id) {
-            t.url = url.to_string();
-            t.title = tab_title_from_url(url);
-            browser_engines::record_history(&t.url, &t.title, &t.profile);
-            let _ = t.webview.load_url(url);
+            t.url = resolved.clone();
+            t.title = tab_title_from_url(&resolved);
+            if t.profile != "private" {
+                browser_engines::record_history(&t.url, &t.title, &t.profile);
+            }
+            let _ = t.webview.load_url(&resolved);
         }
         self.sync_state(api);
     }
@@ -288,6 +429,108 @@ impl NativeBrowserWindow {
         self.sidecar_open = !self.sidecar_open;
         let sz = self.window.inner_size();
         self.layout(sz.width, sz.height);
+        self.sync_state(api);
+    }
+
+    fn toggle_split(&mut self, api: &Arc<Mutex<BrowserApiState>>) {
+        if self.split_open {
+            self.split_open = false;
+            self.split_tab_id = None;
+            let sz = self.window.inner_size();
+            self.layout(sz.width, sz.height);
+            self.sync_state(api);
+            return;
+        }
+        if self.tabs.len() < 2 {
+            let prev = self.active_tab_id;
+            self.split_open = true;
+            self.split_tab_id = Some(prev);
+            self.open_tab("human", "https://app.aitherium.com/one", api);
+            return;
+        }
+        self.split_open = true;
+        self.split_tab_id = self
+            .tabs
+            .iter()
+            .rev()
+            .find(|t| t.id != self.active_tab_id)
+            .map(|t| t.id);
+        let sz = self.window.inner_size();
+        self.layout(sz.width, sz.height);
+        self.sync_state(api);
+    }
+
+    fn popout_tab(
+        &mut self,
+        elwt: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
+        tab_id: u64,
+        api: &Arc<Mutex<BrowserApiState>>,
+    ) {
+        let target_id = if tab_id > 0 { tab_id } else { self.active_tab_id };
+        let Some((url, title, profile)) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == target_id)
+            .map(|t| (t.url.clone(), t.title.clone(), t.profile.clone()))
+        else {
+            return;
+        };
+
+        let w = (1040.0 * self.scale).round() as u32;
+        let h = (740.0 * self.scale).round() as u32;
+        let pop_title = format!("AitherBrowser — {title}");
+        let Ok(win) = WindowBuilder::new()
+            .with_title(&pop_title)
+            .with_decorations(true)
+            .with_resizable(true)
+            .with_inner_size(PhysicalSize::new(w.max(640), h.max(480)))
+            .build(elwt)
+        else {
+            return;
+        };
+
+        let init_js = build_tab_init_script(self.port);
+        let proxy_pop = self.proxy.clone();
+        let ctx = match profile.as_str() {
+            "agent" => &mut self.agent_ctx,
+            "private" => &mut self.private_ctx,
+            _ => &mut self.human_ctx,
+        };
+        if let Ok(wv) = WebViewBuilder::with_web_context(ctx)
+            .with_url(&url)
+            .with_initialization_script(&init_js)
+            .with_ipc_handler(move |req| {
+                let _ = proxy_pop.send_event(UserEvent::IpcMessage(req.body().to_string()));
+            })
+            .build(&win)
+        {
+            self.popouts.push(PopoutBrowserWindow {
+                window: win,
+                webview: wv,
+            });
+            if self.tabs.len() > 1 {
+                self.close_tab(target_id, api);
+            }
+        }
+    }
+
+    fn sync_adblock(&self, api: &Arc<Mutex<BrowserApiState>>) {
+        let cfg = browser_parity::load_adblock();
+        let payload = json!({
+            "enabled": cfg.enabled,
+            "allowlist": cfg.allowlist,
+            "customBlocklist": cfg.custom_blocklist,
+        });
+        let js = format!(
+            "window.__aitherSetAdblock && window.__aitherSetAdblock({});",
+            serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string())
+        );
+        for t in &self.tabs {
+            let _ = t.webview.evaluate_script(&js);
+        }
+        for p in &self.popouts {
+            let _ = p.webview.evaluate_script(&js);
+        }
         self.sync_state(api);
     }
 }
@@ -468,10 +711,17 @@ fn spawn_native_browser(
     let profiles_root = aither_home().join("browser-profiles");
     let human_dir = profiles_root.join("human");
     let agent_dir = profiles_root.join("agent");
+    let private_dir = std::env::temp_dir().join(format!(
+        "aither-browser-private-{}-{}",
+        std::process::id(),
+        crate::daemon::now_unix()
+    ));
     let _ = std::fs::create_dir_all(&human_dir);
     let _ = std::fs::create_dir_all(&agent_dir);
+    let _ = std::fs::create_dir_all(&private_dir);
     let mut human_ctx = WebContext::new(Some(human_dir));
     let mut agent_ctx = WebContext::new(Some(agent_dir));
+    let mut private_ctx = WebContext::new(Some(private_dir.clone()));
 
     let chrome_url = format!("http://127.0.0.1:{port}/browser-chrome");
     let proxy_chrome = proxy.clone();
@@ -504,18 +754,21 @@ fn spawn_native_browser(
         .map_err(|e| format!("Failed to build AitherBrowser awconnect sidecar: {e}"))?;
     let _ = sidecar.set_visible(false);
 
-    let clean_profile = if initial_profile.eq_ignore_ascii_case("agent") {
-        "agent"
-    } else {
-        "human"
-    };
-    let first_ctx = if clean_profile == "agent" {
-        &mut agent_ctx
-    } else {
-        &mut human_ctx
+    let clean_profile = normalize_browser_profile(initial_profile);
+    let resolved_initial = resolve_aither_url(initial_url, port);
+    let init_js = build_tab_init_script(port);
+    let proxy_tab = proxy.clone();
+    let first_ctx = match clean_profile {
+        "agent" => &mut agent_ctx,
+        "private" => &mut private_ctx,
+        _ => &mut human_ctx,
     };
     let content = WebViewBuilder::with_web_context(first_ctx)
-        .with_url(initial_url)
+        .with_url(&resolved_initial)
+        .with_initialization_script(&init_js)
+        .with_ipc_handler(move |req| {
+            let _ = proxy_tab.send_event(UserEvent::IpcMessage(req.body().to_string()));
+        })
         .with_bounds(Rect {
             position: PhysicalPosition::new(0, chrome_h).into(),
             size: PhysicalSize::new(w.max(640) as u32, (h - chrome_h).max(200) as u32).into(),
@@ -528,19 +781,26 @@ fn spawn_native_browser(
         chrome,
         sidecar,
         sidecar_open: false,
+        split_open: false,
+        split_tab_id: None,
         human_ctx,
         agent_ctx,
+        private_ctx,
+        private_dir,
         tabs: vec![BrowserTab {
             id: 1,
-            url: initial_url.to_string(),
-            title: tab_title_from_url(initial_url),
+            url: resolved_initial.clone(),
+            title: tab_title_from_url(&resolved_initial),
             profile: clean_profile.to_string(),
             webview: content,
         }],
+        popouts: Vec::new(),
         active_tab_id: 1,
         next_tab_id: 2,
         zoom_pct: 100,
         scale,
+        port,
+        proxy,
     };
     nb.sync_state(api);
     Ok(nb)
@@ -559,7 +819,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
         })
         .unwrap_or((0, 0, 1920, 1080, 1.0));
 
-    let dip = |v: f64| -> i32 { (v * scale).round() as i32 };
+    let dip = move |v: f64| -> i32 { (v * scale).round() as i32 };
     let top_h_phys = dip(TOPBAR_HEIGHT_DIP);
     let winstrip_h_phys = dip(WINSTRIP_HEIGHT_DIP);
     let left_w_phys = dip(LEFT_WIDTH_DIP);
@@ -891,6 +1151,34 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
         win32_ops::appbar::set_exact_bounds(h, mon_x_phys, mon_y_phys + top_h_phys, mon_w_phys, winstrip_h_phys);
     }
 
+    // 11. Universal Alt+Space Command Center Search Palette (680x480 transparent frameless centered)
+    let cc_w_phys = dip(680.0);
+    let cc_h_phys = dip(480.0);
+    let cc_x_phys = mon_x_phys + (mon_w_phys - cc_w_phys) / 2;
+    let cc_y_phys = mon_y_phys + ((mon_h_phys - cc_h_phys) / 2).max(top_h_phys + dip(24.0));
+    let command_center = spawn_surface(
+        &event_loop,
+        proxy.clone(),
+        handle.port,
+        "command-center",
+        "Aither Command Center",
+        "/command-center",
+        cc_x_phys,
+        cc_y_phys,
+        cc_w_phys,
+        cc_h_phys,
+        true,
+        true,
+        false,
+        false,
+    )?;
+    #[cfg(windows)]
+    {
+        let h = command_center.window.hwnd();
+        win32_ops::appbar::make_dock_toolwindow(h, false);
+        win32_ops::appbar::set_exact_bounds(h, cc_x_phys, cc_y_phys, cc_w_phys, cc_h_phys);
+    }
+
     let mut surfaces: HashMap<String, ManagedSurface> = HashMap::new();
     let mut win_to_role: HashMap<WindowId, String> = HashMap::new();
     for (role, surf) in [
@@ -898,6 +1186,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
         ("left", left_rail),
         ("right", right_rail),
         ("radial", radial),
+        ("command-center", command_center),
         ("avatar", avatar_host),
         ("workspace-menu", workspace_menu),
         ("calendar", calendar),
@@ -910,10 +1199,11 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
         surfaces.insert(role.to_string(), surf);
     }
 
-    // Calm Zero-Clutter Doorbell Tray Menu (v0.5.0):
+    // Calm Zero-Clutter Doorbell Tray Menu (v0.7.0):
     // 1-level submenus only for OS Shell Tier & Shell Layout, zero nested walls, zero stale awcopilot labels.
     let menu = Menu::new();
-    let m_radial = MenuItem::new("✦ Quick Radial (Alt+Space)", true, None);
+    let m_command_center = MenuItem::new("✦ Command Center (Alt+Space)", true, None);
+    let m_radial = MenuItem::new("◎ Quick Radial (Ctrl+Alt+R)", true, None);
 
     let sub_tier = Submenu::new("◈ OS Shell Tier", true);
     let m_tier_hearth = MenuItem::new("✿ HomeOS (Hearth)", true, None);
@@ -950,12 +1240,14 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
 
     let m_voice = MenuItem::new("◉ Talk to Aither", true, None);
     let m_snip = MenuItem::new("✂ Freeze-Frame Snip", true, None);
+    let m_capture = MenuItem::new("✎ Capture Markup Studio", true, None);
     let m_browser = MenuItem::new("◈ Open AitherBrowser", true, None);
     let m_fairy = MenuItem::new("✨ Toggle Avatar / Fairy", true, None);
     let m_inbox = MenuItem::new("Inbox & Decisions", true, None);
     let m_mission = MenuItem::new("⚙ Mission Control & Settings", true, None);
     let m_quit = MenuItem::new("Quit AitherOS", true, None);
 
+    let id_command_center = m_command_center.id().0.clone();
     let id_radial = m_radial.id().0.clone();
     let id_tier_hearth = m_tier_hearth.id().0.clone();
     let id_tier_aither = m_tier_aither.id().0.clone();
@@ -973,16 +1265,18 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
     let id_fairy = m_fairy.id().0.clone();
     let id_stay_awake = m_stay_awake.id().0.clone();
     let id_snip = m_snip.id().0.clone();
+    let id_capture = m_capture.id().0.clone();
     let id_voice = m_voice.id().0.clone();
     let id_inbox = m_inbox.id().0.clone();
     let id_mission = m_mission.id().0.clone();
     let id_quit = m_quit.id().0.clone();
 
+    let _ = menu.append(&m_command_center);
     let _ = menu.append(&m_radial);
     let _ = menu.append(&sub_tier);
     let _ = menu.append(&sub_layout);
     let _ = menu.append(&PredefinedMenuItem::separator());
-    for item in [&m_voice, &m_snip, &m_browser, &m_fairy, &m_inbox] {
+    for item in [&m_voice, &m_snip, &m_capture, &m_browser, &m_fairy, &m_inbox] {
         let _ = menu.append(item);
     }
     let _ = menu.append(&PredefinedMenuItem::separator());
@@ -1069,8 +1363,11 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
     let decisions_arc = handle.decisions.clone();
     let cache_arc = handle.cache.clone();
     let browser_arc = handle.browser_state.clone();
+    let cp_bus = handle.control_plane.clone();
+    let page_ctx_arc = handle.page_context.clone();
 
     let mut radial_open = false;
+    let mut command_center_open = false;
     let mut avatar_visible = true;
     let mut workspace_menu_open = false;
     let mut calendar_open = false;
@@ -1152,22 +1449,18 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
         };
 
         let open_browser = |browser_slot: &mut Option<NativeBrowserWindow>, url: &str, profile: &str| {
-            let target = if url.trim().is_empty() {
-                "https://app.aitherium.com/one"
-            } else {
-                url.trim()
-            };
+            let target = resolve_aither_url(url, port);
             if let Some(ref mut b) = browser_slot {
                 b.window.set_visible(true);
                 b.window.set_focus();
-                b.open_tab(profile, target, &browser_arc);
+                b.open_tab(profile, &target, &browser_arc);
                 return;
             }
             if let Ok(nb) = spawn_native_browser(
                 elwt,
                 proxy.clone(),
                 port,
-                target,
+                &target,
                 profile,
                 mon_x_phys,
                 mon_y_phys,
@@ -1350,15 +1643,384 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
             }
         };
 
+        let set_command_center_open =
+            |surfs: &HashMap<String, ManagedSurface>, open: bool, flag: &mut bool| {
+                *flag = open;
+                if let Some(cc) = surfs.get("command-center") {
+                    cc.window.set_visible(open);
+                    if open {
+                        cc.window.set_focus();
+                        cc.dispatch_js("command-center:open", &json!({ "open": true }));
+                    }
+                }
+            };
+
+        macro_rules! dispatch_shell_cmd {
+            ($cmd_str:expr, $arg_opt:expr) => {{
+                let cmd: &str = $cmd_str;
+                let arg: Option<&Value> = $arg_opt;
+                match cmd {
+                    "radial.open" => {
+                        let page = arg
+                            .and_then(|a| a.get("page").and_then(|x| x.as_u64()))
+                            .unwrap_or(0) as usize;
+                        set_command_center_open(&surfaces, false, &mut command_center_open);
+                        set_radial_open(&surfaces, !radial_open, page, &mut radial_open);
+                    }
+                    "command-center.open" | "search.universal" => {
+                        set_radial_open(&surfaces, false, 0, &mut radial_open);
+                        set_command_center_open(&surfaces, !command_center_open, &mut command_center_open);
+                    }
+                    "browser.open" | "browser.agent-open" => {
+                        let default_prof = if cmd == "browser.agent-open" { "agent" } else { "human" };
+                        let u = arg
+                            .and_then(|a| {
+                                a.as_str()
+                                    .or_else(|| a.get("url").and_then(|x| x.as_str()))
+                            })
+                            .unwrap_or("https://app.aitherium.com/one");
+                        let prof = arg
+                            .and_then(|a| a.get("profile").and_then(|x| x.as_str()))
+                            .unwrap_or(default_prof);
+                        open_browser(&mut native_browser, u, prof);
+                    }
+                    "browser.switch" => {
+                        let tid = arg
+                            .and_then(|a| {
+                                a.as_u64()
+                                    .or_else(|| a.get("id").and_then(|x| x.as_u64()))
+                                    .or_else(|| a.get("tabId").and_then(|x| x.as_u64()))
+                            })
+                            .unwrap_or(0);
+                        if let Some(ref mut nb) = native_browser {
+                            nb.window.set_visible(true);
+                            nb.window.set_focus();
+                            nb.switch_tab(tid, &browser_arc);
+                        }
+                    }
+                    "chuzz.open" => {
+                        let u = arg
+                            .and_then(|a| {
+                                a.as_str()
+                                    .or_else(|| a.get("url").and_then(|x| x.as_str()))
+                            })
+                            .unwrap_or("");
+                        let res = browser_engines::chuzz_open(u, false);
+                        let ok = res.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                        show_osd(
+                            &surfaces,
+                            &mut osd_hide_at,
+                            if ok { "Chuzz Launched" } else { "Chuzz Not Installed" },
+                            "Rust / Blitz Engine",
+                        );
+                    }
+                    "obscura.start" => {
+                        let res = browser_engines::obscura_start();
+                        let ok = res.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                        show_osd(
+                            &surfaces,
+                            &mut osd_hide_at,
+                            if ok { "Obscura Stealth MCP: LIVE" } else { "Obscura Offline" },
+                            "Loopback :3000",
+                        );
+                    }
+                    "obscura.navigate" => {
+                        let u = arg
+                            .and_then(|a| {
+                                a.as_str()
+                                    .or_else(|| a.get("url").and_then(|x| x.as_str()))
+                            })
+                            .unwrap_or("");
+                        if !u.is_empty() {
+                            let res = browser_engines::obscura_call("browser_navigate", json!({ "url": u }));
+                            let ok = res.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                            show_osd(
+                                &surfaces,
+                                &mut osd_hide_at,
+                                if ok { "Obscura Navigated" } else { "Obscura Unavailable" },
+                                u,
+                            );
+                        }
+                    }
+                    "display.mode.avatar" | "display.mode.fairy" | "display.mode.both" | "display.mode.swarm" => {
+                        let mode = cmd.trim_start_matches("display.mode.");
+                        if let Ok(mut st) = state_arc.lock() {
+                            st.avatar_mode = mode.to_string();
+                            save_persisted_state(&st);
+                            let v = st.to_electron_json();
+                            broadcast_state(&surfaces, &v);
+                        }
+                        avatar_visible = true;
+                        if let Some(av) = surfaces.get("avatar") {
+                            av.window.set_visible(true);
+                            av.dispatch_js("avatar:badge", &json!({ "waiting": last_badge_count, "mode": mode }));
+                        }
+                        if mode == "avatar" || mode == "both" || mode == "swarm" {
+                            let _ = win32_ops::toggle_fairies_companion();
+                        }
+                        show_osd(&surfaces, &mut osd_hide_at, &format!("Companion Mode: {}", mode.to_uppercase()), "Zero-Electron Stage");
+                    }
+                    "fairy.toggle" | "avatar.toggle" => {
+                        let on = win32_ops::toggle_fairies_companion();
+                        show_osd(
+                            &surfaces,
+                            &mut osd_hide_at,
+                            if on { "3D Fairy Stage: ON" } else { "3D Fairy Stage: OFF" },
+                            "Zero-Electron WebView2 Stage",
+                        );
+                    }
+                    "files.open" => win32_ops::open_files(),
+                    "app.strata" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=strata", "human"),
+                    "terminal.open" => {
+                        let title = arg.and_then(|a| a.get("title")).and_then(|x| x.as_str());
+                        win32_ops::open_terminal(false, title);
+                    }
+                    "terminal.pwsh" => win32_ops::open_terminal(true, None),
+                    "snip.region" => win32_ops::open_snip(),
+                    "capture.studio" | "capture.markup" | "shell.capture-markup" => {
+                        open_panel(
+                            &mut surfaces,
+                            &mut win_to_role,
+                            "capture-studio",
+                            "AitherOS Capture Markup Studio",
+                            "/capture-studio",
+                            1040.0,
+                            720.0,
+                        );
+                    }
+                    "input.key.volume_up" => {
+                        let res = win32_ops::adjust_volume(5);
+                        if let Some(vol) = res.get("volume").and_then(|x| x.as_i64()) {
+                            show_osd(&surfaces, &mut osd_hide_at, &format!("Volume {vol}%"), "Speaker");
+                        }
+                    }
+                    "input.key.volume_down" => {
+                        let res = win32_ops::adjust_volume(-5);
+                        if let Some(vol) = res.get("volume").and_then(|x| x.as_i64()) {
+                            show_osd(&surfaces, &mut osd_hide_at, &format!("Volume {vol}%"), "Speaker");
+                        }
+                    }
+                    "input.key.volume_mute" => {
+                        let res = win32_ops::toggle_volume_mute();
+                        let muted = res.get("muted").and_then(|x| x.as_bool()).unwrap_or(false);
+                        show_osd(
+                            &surfaces,
+                            &mut osd_hide_at,
+                            if muted { "Speaker Muted" } else { "Speaker Live" },
+                            "CoreAudio",
+                        );
+                    }
+                    "audio.mic.mute" => {
+                        let res = win32_ops::toggle_mic_mute();
+                        let muted = res.get("micMuted").and_then(|x| x.as_bool()).unwrap_or(false);
+                        show_osd(
+                            &surfaces,
+                            &mut osd_hide_at,
+                            if muted { "Mic Muted" } else { "Mic Live" },
+                            "CoreAudio",
+                        );
+                    }
+                    "voice.talk" | "input.dictate" | "shell.voice-route" | "voice.route" => {
+                        open_right_tab(&surfaces, &mut right_visible, Some("connect"));
+                    }
+                    "shell.xr" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=xr", "human"),
+                    "shell.handcam" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=xr&mode=handcam", "human"),
+                    "shell.system" | "shell.model-posture" => {
+                        open_right_tab(&surfaces, &mut right_visible, Some("system"));
+                    }
+                    "shell.harness" | "shell.ops" | "shell.c2" => {
+                        open_right_tab(&surfaces, &mut right_visible, Some("harness"));
+                    }
+                    "inbox.open" => open_right_tab(&surfaces, &mut right_visible, Some("inbox")),
+                    "shell.relay" | "app.relay" => {
+                        open_right_tab(&surfaces, &mut right_visible, Some("relay"));
+                    }
+                    "shell.sidecar" => {
+                        right_visible = !right_visible;
+                        if let Some(s) = surfaces.get("right") {
+                            s.window.set_visible(right_visible);
+                            if right_visible {
+                                s.window.set_focus();
+                            }
+                        }
+                    }
+                    "shell.sidecar-close" => {
+                        right_visible = false;
+                        if let Some(s) = surfaces.get("right") {
+                            s.window.set_visible(false);
+                        }
+                    }
+                    "shell.hotbar" => {
+                        hotbar_visible = !hotbar_visible;
+                        if let Some(hb) = surfaces.get("hotbar") {
+                            hb.window.set_visible(hotbar_visible);
+                            if hotbar_visible {
+                                hb.dispatch_js("windows-changed", &win32_ops::list_open_windows());
+                            }
+                        }
+                    }
+                    "shell.zen" => apply_layout_mode(&surfaces, &mut osd_hide_at, "zen", &mut left_visible, &mut right_visible),
+                    "shell.command" => apply_layout_mode(&surfaces, &mut osd_hide_at, "command", &mut left_visible, &mut right_visible),
+                    "shell.standard" | "shell.off" => apply_layout_mode(&surfaces, &mut osd_hide_at, "standard", &mut left_visible, &mut right_visible),
+                    "shell.set-ui-shell" => {
+                        let tier = arg
+                            .and_then(|a| {
+                                a.as_str()
+                                    .or_else(|| a.get("shellId").and_then(|x| x.as_str()))
+                                    .or_else(|| a.get("uiShell").and_then(|x| x.as_str()))
+                                    .or_else(|| a.get("tier").and_then(|x| x.as_str()))
+                            })
+                            .unwrap_or("aitheros");
+                        set_ui_tier(&surfaces, &mut osd_hide_at, tier);
+                    }
+                    "shell.tier.hearth" | "shell.tier.aitheros" | "shell.tier.uprizeos" | "shell.tier.fairies" => {
+                        let tier = cmd.trim_start_matches("shell.tier.");
+                        set_ui_tier(&surfaces, &mut osd_hide_at, tier);
+                    }
+                    "shell.layout-toggle" => {
+                        let cur_zen = state_arc
+                            .lock()
+                            .map(|s| s.layout_mode.eq_ignore_ascii_case("zen"))
+                            .unwrap_or(true);
+                        apply_layout_mode(
+                            &surfaces,
+                            &mut osd_hide_at,
+                            if cur_zen { "command" } else { "zen" },
+                            &mut left_visible,
+                            &mut right_visible,
+                        );
+                    }
+                    "shell.mouse-cycle" => cycle_mouse_mode(&surfaces, &mut osd_hide_at),
+                    "app.calendar" => set_calendar_open(&surfaces, !calendar_open, &mut calendar_open),
+                    "calendar.close" => set_calendar_open(&surfaces, false, &mut calendar_open),
+                    "app.calendar.web" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=calendar", "human"),
+                    "bubble.close" | "bubble.dismiss" => {
+                        if let Some(b) = surfaces.get("bubble") {
+                            b.window.set_visible(false);
+                        }
+                    }
+                    "app.launch" => {
+                        if let Some(tgt) = arg.and_then(|a| a.get("target")).and_then(|x| x.as_str()) {
+                            if is_safe_launch_target(tgt) {
+                                win32_ops::open_url(tgt);
+                            }
+                        }
+                    }
+                    "shell.user-hub" | "app.profile" | "app.aitherone" | "console.open" => {
+                        open_browser(&mut native_browser, "https://app.aitherium.com/one", "human");
+                    }
+                    "settings.open" | "app.cmdctr" | "mission-control" => {
+                        open_panel(
+                            &mut surfaces,
+                            &mut win_to_role,
+                            "mission-control",
+                            "AitherOS Mission Control",
+                            "/mission-control",
+                            1160.0,
+                            780.0,
+                        );
+                    }
+                    "launcher.open" | "rolodex.open" | "app.rolodex" => {
+                        open_panel(
+                            &mut surfaces,
+                            &mut win_to_role,
+                            "launcher",
+                            "AitherOS App Launcher",
+                            "/launcher",
+                            760.0,
+                            600.0,
+                        );
+                    }
+                    "launcher.close" => {
+                        if let Some(s) = surfaces.get("launcher") {
+                            s.window.set_visible(false);
+                        }
+                    }
+                    "mesh.open" | "mesh" => {
+                        open_panel(
+                            &mut surfaces,
+                            &mut win_to_role,
+                            "mesh",
+                            "AitherMesh Status",
+                            "/mesh",
+                            960.0,
+                            680.0,
+                        );
+                    }
+                    "beadspace" | "app.beadspace" => {
+                        open_panel(
+                            &mut surfaces,
+                            &mut win_to_role,
+                            "beadspace",
+                            "Aither BeadSpace",
+                            "/beadspace",
+                            1240.0,
+                            820.0,
+                        );
+                    }
+                    "power.lock" | "app.lock" => win32_ops::lock_workstation(),
+                    "power.sleep" => win32_ops::sleep_workstation(),
+                    "power.hibernate" => win32_ops::hibernate_workstation(),
+                    "power.settings" => win32_ops::open_power_settings(),
+                    "power.stay-awake" => {
+                        let explicit = arg.and_then(|a| a.get("enabled").and_then(|x| x.as_bool()));
+                        let on = if let Ok(mut st) = state_arc.lock() {
+                            st.stay_awake = explicit.unwrap_or(!st.stay_awake);
+                            win32_ops::set_stay_awake(st.stay_awake);
+                            st.stay_awake
+                        } else {
+                            explicit.unwrap_or(false)
+                        };
+                        show_osd(
+                            &surfaces,
+                            &mut osd_hide_at,
+                            if on { "Stay Awake: ON" } else { "Stay Awake: OFF" },
+                            "Display & Sleep Lock",
+                        );
+                    }
+                    c if c.starts_with("wol.wake:") => {
+                        let target = c.trim_start_matches("wol.wake:").trim();
+                        let res = win32_ops::send_wol_magic_packet(&aither_home(), target);
+                        let ok = res.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                        let msg = if ok {
+                            format!("WoL Magic Packet → {target}")
+                        } else {
+                            format!("WoL failed: {target}")
+                        };
+                        show_osd(&surfaces, &mut osd_hide_at, &msg, "Fleet Power");
+                    }
+                    "quit" => {
+                        #[cfg(windows)]
+                        win32_ops::appbar::unregister_all();
+                        *control_flow = ControlFlow::Exit;
+                    }
+                    other => {
+                        if other.starts_with("http://") || other.starts_with("https://") {
+                            open_browser(&mut native_browser, other, "human");
+                        } else if let Some(u) = arg.and_then(|a| a.as_str()) {
+                            if u.starts_with("http://") || u.starts_with("https://") {
+                                open_browser(&mut native_browser, u, "human");
+                            }
+                        }
+                    }
+                }
+            }};
+        }
+
         match event {
             Event::WindowEvent {
                 window_id,
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                if let Some(ref nb) = native_browser {
+                if let Some(ref mut nb) = native_browser {
                     if nb.window.id() == window_id {
                         nb.window.set_visible(false);
+                        return;
+                    }
+                    let before = nb.popouts.len();
+                    nb.popouts.retain(|p| p.window.id() != window_id);
+                    if nb.popouts.len() != before {
                         return;
                     }
                 }
@@ -1371,6 +2033,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                         "left" => left_visible = false,
                         "workspace-menu" => workspace_menu_open = false,
                         "calendar" => calendar_open = false,
+                        "command-center" => command_center_open = false,
                         _ => {}
                     }
                 }
@@ -1396,6 +2059,8 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                         set_workspace_menu_open(&surfaces, false, &mut workspace_menu_open);
                     } else if role == "calendar" && calendar_open {
                         set_calendar_open(&surfaces, false, &mut calendar_open);
+                    } else if role == "command-center" && command_center_open {
+                        set_command_center_open(&surfaces, false, &mut command_center_open);
                     }
                 }
             }
@@ -1433,7 +2098,20 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                                 nb.toggle_sidecar(&browser_arc);
                             }
                         }
+                        "toggle-split" => {
+                            if let Some(ref mut nb) = native_browser {
+                                nb.toggle_split(&browser_arc);
+                            }
+                        }
                         _ => {}
+                    }
+                }
+                // Drain v0.7.0 control_plane UI commands (/commands/run, /cmd, /mcp, /os/control)
+                for item in cp_bus.drain_cmds() {
+                    let cmd = item.get("cmd").and_then(|x| x.as_str()).unwrap_or("");
+                    let arg = item.get("arg");
+                    if !cmd.is_empty() {
+                        dispatch_shell_cmd!(cmd, arg);
                     }
                 }
                 if let Some(deadline) = osd_hide_at {
@@ -1551,7 +2229,11 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                 }
             }
             Event::UserEvent(UserEvent::Hotkey(id)) => {
-                if id == hk_radial.id() || id == hk_alt_space.id() || id == hk_alt_space_fb.id() {
+                if id == hk_alt_space.id() {
+                    set_radial_open(&surfaces, false, 0, &mut radial_open);
+                    set_command_center_open(&surfaces, !command_center_open, &mut command_center_open);
+                } else if id == hk_radial.id() || id == hk_alt_space_fb.id() {
+                    set_command_center_open(&surfaces, false, &mut command_center_open);
                     set_radial_open(&surfaces, !radial_open, 0, &mut radial_open);
                 } else if id == hk_sidecar.id() {
                     right_visible = !right_visible;
@@ -1599,7 +2281,11 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                     #[cfg(windows)]
                     win32_ops::appbar::unregister_all();
                     *control_flow = ControlFlow::Exit;
+                } else if id == id_command_center {
+                    set_radial_open(&surfaces, false, 0, &mut radial_open);
+                    set_command_center_open(&surfaces, !command_center_open, &mut command_center_open);
                 } else if id == id_radial {
+                    set_command_center_open(&surfaces, false, &mut command_center_open);
                     set_radial_open(&surfaces, !radial_open, 0, &mut radial_open);
                 } else if id == id_tier_hearth {
                     set_ui_tier(&surfaces, &mut osd_hide_at, "hearth");
@@ -1729,6 +2415,16 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                     );
                 } else if id == id_snip {
                     win32_ops::open_snip();
+                } else if id == id_capture {
+                    open_panel(
+                        &mut surfaces,
+                        &mut win_to_role,
+                        "capture-studio",
+                        "AitherOS Capture Markup Studio",
+                        "/capture-studio",
+                        1040.0,
+                        720.0,
+                    );
                 } else if id == id_voice {
                     open_right_tab(&surfaces, &mut right_visible, Some("connect"));
                 } else if id == id_inbox {
@@ -1761,6 +2457,9 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                                     "switch-tab" => nb.switch_tab(tid, &browser_arc),
                                     "close-tab" => nb.close_tab(tid, &browser_arc),
                                     "toggle-sidecar" => nb.toggle_sidecar(&browser_arc),
+                                    "toggle-split" => nb.toggle_split(&browser_arc),
+                                    "popout-tab" => nb.popout_tab(elwt, tid, &browser_arc),
+                                    "adblock-sync" => nb.sync_adblock(&browser_arc),
                                     "zoom-in" => nb.adjust_zoom(10),
                                     "zoom-out" => nb.adjust_zoom(-10),
                                     "zoom-reset" => {
@@ -1779,8 +2478,42 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                                 }
                             }
                         }
+                        "browser:page-context" => {
+                            let _ = browser_parity::update_page_context_from_value(&page_ctx_arc, &v);
+                        }
+                        "browser:adblock-hit" => {
+                            let dom = v
+                                .get("domain")
+                                .or_else(|| v.get("host"))
+                                .or_else(|| v.get("url"))
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("tracker");
+                            let _ = browser_parity::record_block(dom);
+                            if let Some(ref nb) = native_browser {
+                                nb.sync_state(&browser_arc);
+                            }
+                        }
+                        "command-center:close" => {
+                            set_command_center_open(&surfaces, false, &mut command_center_open);
+                        }
+                        "command-center:radial" => {
+                            set_command_center_open(&surfaces, false, &mut command_center_open);
+                            set_radial_open(&surfaces, true, 0, &mut radial_open);
+                        }
+                        "avatar:dock" => {
+                            let docked = v.get("docked").and_then(|x| x.as_bool()).unwrap_or(false);
+                            if let Some(av) = surfaces.get("avatar") {
+                                let target_x = if docked {
+                                    mon_x_phys + dip(14.0)
+                                } else {
+                                    av_x_phys
+                                };
+                                av.window.set_outer_position(PhysicalPosition::new(target_x, av_y_phys));
+                            }
+                        }
                         "radial:open" => {
                             let page = v.get("page").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                            set_command_center_open(&surfaces, false, &mut command_center_open);
                             set_radial_open(&surfaces, true, page, &mut radial_open);
                         }
                         "radial:close" => set_radial_open(&surfaces, false, 0, &mut radial_open),
@@ -1807,7 +2540,8 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                         }
                         "shell:set-ui-shell" => {
                             let tier = v
-                                .get("uiShell")
+                                .get("shellId")
+                                .or_else(|| v.get("uiShell"))
                                 .or_else(|| v.get("tier"))
                                 .or_else(|| v.get("shell"))
                                 .and_then(|x| x.as_str())
@@ -1849,261 +2583,23 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                         }
                         "shell:open-url" => {
                             if let Some(u) = v.get("url").and_then(|x| x.as_str()) {
-                                win32_ops::open_url(u);
+                                let low = u.trim().to_ascii_lowercase();
+                                if is_safe_launch_target(u)
+                                    && (low.starts_with("http://") || low.starts_with("https://"))
+                                {
+                                    win32_ops::open_url(u.trim());
+                                }
                             }
                         }
-                        "radial:run" | "shell:run" => {
+                        "command-center:run" | "radial:run" | "shell:run" => {
                             if typ == "radial:run" {
                                 set_radial_open(&surfaces, false, 0, &mut radial_open);
+                            } else if typ == "command-center:run" {
+                                set_command_center_open(&surfaces, false, &mut command_center_open);
                             }
                             let cmd = v.get("cmd").and_then(|x| x.as_str()).unwrap_or("");
                             let arg = v.get("arg");
-                            match cmd {
-                                "radial.open" => set_radial_open(&surfaces, !radial_open, 0, &mut radial_open),
-                                "browser.open" => {
-                                    let u = arg
-                                        .and_then(|a| {
-                                            a.as_str()
-                                                .or_else(|| a.get("url").and_then(|x| x.as_str()))
-                                        })
-                                        .unwrap_or("https://app.aitherium.com/one");
-                                    let prof = arg
-                                        .and_then(|a| a.get("profile").and_then(|x| x.as_str()))
-                                        .unwrap_or("human");
-                                    open_browser(&mut native_browser, u, prof);
-                                }
-                                "display.mode.avatar" | "display.mode.fairy" | "display.mode.both" | "display.mode.swarm" => {
-                                    let mode = cmd.trim_start_matches("display.mode.");
-                                    if let Ok(mut st) = state_arc.lock() {
-                                        st.avatar_mode = mode.to_string();
-                                        save_persisted_state(&st);
-                                        let v = st.to_electron_json();
-                                        broadcast_state(&surfaces, &v);
-                                    }
-                                    avatar_visible = true;
-                                    if let Some(av) = surfaces.get("avatar") {
-                                        av.window.set_visible(true);
-                                        av.dispatch_js("avatar:badge", &json!({ "waiting": last_badge_count, "mode": mode }));
-                                    }
-                                    if mode == "avatar" || mode == "both" || mode == "swarm" {
-                                        let _ = win32_ops::toggle_fairies_companion();
-                                    }
-                                    show_osd(&surfaces, &mut osd_hide_at, &format!("Companion Mode: {}", mode.to_uppercase()), "Zero-Electron Stage");
-                                }
-                                "fairy.toggle" | "avatar.toggle" => {
-                                    let on = win32_ops::toggle_fairies_companion();
-                                    show_osd(
-                                        &surfaces,
-                                        &mut osd_hide_at,
-                                        if on { "3D Fairy Stage: ON" } else { "3D Fairy Stage: OFF" },
-                                        "Zero-Electron WebView2 Stage",
-                                    );
-                                }
-                                "files.open" => win32_ops::open_files(),
-                                "app.strata" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=strata", "human"),
-                                "terminal.open" => {
-                                    let title = arg.and_then(|a| a.get("title")).and_then(|x| x.as_str());
-                                    win32_ops::open_terminal(false, title);
-                                }
-                                "terminal.pwsh" => win32_ops::open_terminal(true, None),
-                                "snip.region" | "capture.markup" | "shell.capture-markup" => win32_ops::open_snip(),
-                                "input.key.volume_up" => {
-                                    let res = win32_ops::adjust_volume(5);
-                                    if let Some(vol) = res.get("volume").and_then(|x| x.as_i64()) {
-                                        show_osd(&surfaces, &mut osd_hide_at, &format!("Volume {vol}%"), "Speaker");
-                                    }
-                                }
-                                "input.key.volume_down" => {
-                                    let res = win32_ops::adjust_volume(-5);
-                                    if let Some(vol) = res.get("volume").and_then(|x| x.as_i64()) {
-                                        show_osd(&surfaces, &mut osd_hide_at, &format!("Volume {vol}%"), "Speaker");
-                                    }
-                                }
-                                "input.key.volume_mute" => {
-                                    let res = win32_ops::toggle_volume_mute();
-                                    let muted = res.get("muted").and_then(|x| x.as_bool()).unwrap_or(false);
-                                    show_osd(
-                                        &surfaces,
-                                        &mut osd_hide_at,
-                                        if muted { "Speaker Muted" } else { "Speaker Live" },
-                                        "CoreAudio",
-                                    );
-                                }
-                                "audio.mic.mute" => {
-                                    let res = win32_ops::toggle_mic_mute();
-                                    let muted = res.get("micMuted").and_then(|x| x.as_bool()).unwrap_or(false);
-                                    show_osd(
-                                        &surfaces,
-                                        &mut osd_hide_at,
-                                        if muted { "Mic Muted" } else { "Mic Live" },
-                                        "CoreAudio",
-                                    );
-                                }
-                                "input.dictate" | "shell.voice-route" | "voice.route" => {
-                                    open_right_tab(&surfaces, &mut right_visible, Some("connect"));
-                                }
-                                "shell.xr" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=xr", "human"),
-                                "shell.handcam" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=xr&mode=handcam", "human"),
-                                "shell.system" | "shell.model-posture" => {
-                                    open_right_tab(&surfaces, &mut right_visible, Some("system"));
-                                }
-                                "shell.harness" | "shell.ops" | "shell.c2" => {
-                                    open_right_tab(&surfaces, &mut right_visible, Some("harness"));
-                                }
-                                "inbox.open" => open_right_tab(&surfaces, &mut right_visible, Some("inbox")),
-                                "shell.relay" | "app.relay" => {
-                                    open_right_tab(&surfaces, &mut right_visible, Some("relay"));
-                                }
-                                "shell.sidecar" => {
-                                    right_visible = !right_visible;
-                                    if let Some(s) = surfaces.get("right") {
-                                        s.window.set_visible(right_visible);
-                                        if right_visible {
-                                            s.window.set_focus();
-                                        }
-                                    }
-                                }
-                                "shell.sidecar-close" => {
-                                    right_visible = false;
-                                    if let Some(s) = surfaces.get("right") {
-                                        s.window.set_visible(false);
-                                    }
-                                }
-                                "shell.hotbar" => {
-                                    hotbar_visible = !hotbar_visible;
-                                    if let Some(hb) = surfaces.get("hotbar") {
-                                        hb.window.set_visible(hotbar_visible);
-                                        if hotbar_visible {
-                                            hb.dispatch_js("windows-changed", &win32_ops::list_open_windows());
-                                        }
-                                    }
-                                }
-                                "shell.zen" => apply_layout_mode(&surfaces, &mut osd_hide_at, "zen", &mut left_visible, &mut right_visible),
-                                "shell.off" => apply_layout_mode(&surfaces, &mut osd_hide_at, "standard", &mut left_visible, &mut right_visible),
-                                "shell.layout-toggle" => {
-                                    let cur_zen = state_arc
-                                        .lock()
-                                        .map(|s| s.layout_mode.eq_ignore_ascii_case("zen"))
-                                        .unwrap_or(true);
-                                    apply_layout_mode(
-                                        &surfaces,
-                                        &mut osd_hide_at,
-                                        if cur_zen { "command" } else { "zen" },
-                                        &mut left_visible,
-                                        &mut right_visible,
-                                    );
-                                }
-                                "shell.mouse-cycle" => cycle_mouse_mode(&surfaces, &mut osd_hide_at),
-                                "app.calendar" => set_calendar_open(&surfaces, !calendar_open, &mut calendar_open),
-                                "calendar.close" => set_calendar_open(&surfaces, false, &mut calendar_open),
-                                "app.calendar.web" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=calendar", "human"),
-                                "bubble.close" | "bubble.dismiss" => {
-                                    if let Some(b) = surfaces.get("bubble") {
-                                        b.window.set_visible(false);
-                                    }
-                                }
-                                "app.launch" => {
-                                    if let Some(tgt) = arg.and_then(|a| a.get("target")).and_then(|x| x.as_str()) {
-                                        win32_ops::open_url(tgt);
-                                    }
-                                }
-                                "shell.user-hub" | "app.profile" | "app.aitherone" | "console.open" => {
-                                    open_browser(&mut native_browser, "https://app.aitherium.com/one", "human");
-                                }
-                                "settings.open" | "app.cmdctr" | "mission-control" => {
-                                    open_panel(
-                                        &mut surfaces,
-                                        &mut win_to_role,
-                                        "mission-control",
-                                        "AitherOS Mission Control",
-                                        "/mission-control",
-                                        1160.0,
-                                        780.0,
-                                    );
-                                }
-                                "launcher.open" | "rolodex.open" | "app.rolodex" | "search.universal" => {
-                                    open_panel(
-                                        &mut surfaces,
-                                        &mut win_to_role,
-                                        "launcher",
-                                        "AitherOS App Launcher",
-                                        "/launcher",
-                                        760.0,
-                                        600.0,
-                                    );
-                                }
-                                "launcher.close" => {
-                                    if let Some(s) = surfaces.get("launcher") {
-                                        s.window.set_visible(false);
-                                    }
-                                }
-                                "mesh.open" | "mesh" => {
-                                    open_panel(
-                                        &mut surfaces,
-                                        &mut win_to_role,
-                                        "mesh",
-                                        "AitherMesh Status",
-                                        "/mesh",
-                                        960.0,
-                                        680.0,
-                                    );
-                                }
-                                "beadspace" | "app.beadspace" => {
-                                    open_panel(
-                                        &mut surfaces,
-                                        &mut win_to_role,
-                                        "beadspace",
-                                        "Aither BeadSpace",
-                                        "/beadspace",
-                                        1240.0,
-                                        820.0,
-                                    );
-                                }
-                                "power.lock" | "app.lock" => win32_ops::lock_workstation(),
-                                "power.sleep" => win32_ops::sleep_workstation(),
-                                "power.hibernate" => win32_ops::hibernate_workstation(),
-                                "power.settings" => win32_ops::open_power_settings(),
-                                "power.stay-awake" => {
-                                    let on = if let Ok(mut st) = state_arc.lock() {
-                                        st.stay_awake = !st.stay_awake;
-                                        win32_ops::set_stay_awake(st.stay_awake);
-                                        st.stay_awake
-                                    } else {
-                                        false
-                                    };
-                                    show_osd(
-                                        &surfaces,
-                                        &mut osd_hide_at,
-                                        if on { "Stay Awake: ON" } else { "Stay Awake: OFF" },
-                                        "Display & Sleep Lock",
-                                    );
-                                }
-                                c if c.starts_with("wol.wake:") => {
-                                    let target = c.trim_start_matches("wol.wake:").trim();
-                                    let res = win32_ops::send_wol_magic_packet(&aither_home(), target);
-                                    let ok = res.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
-                                    let msg = if ok {
-                                        format!("WoL Magic Packet → {target}")
-                                    } else {
-                                        format!("WoL failed: {target}")
-                                    };
-                                    show_osd(&surfaces, &mut osd_hide_at, &msg, "Fleet Power");
-                                }
-                                "quit" => {
-                                    #[cfg(windows)]
-                                    win32_ops::appbar::unregister_all();
-                                    *control_flow = ControlFlow::Exit;
-                                }
-                                other => {
-                                    if other.starts_with("http://") || other.starts_with("https://") {
-                                        open_browser(&mut native_browser, other, "human");
-                                    } else if let Some(u) = arg.and_then(|a| a.as_str()) {
-                                        if u.starts_with("http://") || u.starts_with("https://") {
-                                            open_browser(&mut native_browser, u, "human");
-                                        }
-                                    }
-                                }
-                            }
+                            dispatch_shell_cmd!(cmd, arg);
                         }
                         _ => {}
                     }

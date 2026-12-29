@@ -1,0 +1,212 @@
+name: Release awdesk-shell
+
+on:
+  push:
+    tags:
+      - "awdesk-shell-v*.*.*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build, test, and generate SHA256SUMS.txt without publishing a GitHub release"
+        type: boolean
+        default: true
+      release_tag:
+        description: "Optional release tag when publishing via workflow_dispatch (e.g. awdesk-shell-v0.7.0)"
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-awdesk-shell-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify crate tests & release metadata
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate workflow files (W001/W002)
+        run: node apps/desk/scripts/check-workflows.cjs
+
+      - name: Ensure Rust stable toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Run awdesk-shell unit tests
+        run: cargo test --manifest-path desktop/awdesk-shell/Cargo.toml
+
+      - name: Verify tag matches Cargo.toml version
+        if: github.ref_type == 'tag'
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          crate_ver="$(python3 -c "import re, pathlib; m = re.search(r'^version\s*=\s*\"([^\"]+)\"', pathlib.Path('desktop/awdesk-shell/Cargo.toml').read_text(), re.M); assert m; print(m.group(1))")"
+          expected="awdesk-shell-v${crate_ver}"
+          if [ "$TAG_NAME" != "$expected" ]; then
+            echo "::error::Tag ${TAG_NAME} does not match desktop/awdesk-shell/Cargo.toml version (${expected})"
+            exit 1
+          fi
+          echo "Verified tag ${TAG_NAME} matches Cargo.toml version ${crate_ver}"
+
+  build-windows:
+    name: Build Windows x86_64 (AitherOS.exe)
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Ensure Rust MSVC target
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add x86_64-pc-windows-msvc
+          rustc --version
+
+      - name: Build release AitherOS.exe
+        shell: pwsh
+        run: |
+          cargo build --release --target x86_64-pc-windows-msvc --manifest-path desktop/awdesk-shell/Cargo.toml
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item desktop/awdesk-shell/target/x86_64-pc-windows-msvc/release/awdesk-shell.exe dist/AitherOS.exe
+          $bytes = [IO.File]::ReadAllBytes("dist/AitherOS.exe")
+          if ($bytes.Length -lt 100000 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
+            throw "Invalid PE binary at dist/AitherOS.exe"
+          }
+          Write-Host "Built dist/AitherOS.exe ($($bytes.Length) bytes)"
+
+      - name: Smoke test Windows daemon (--smoke-server)
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "dist/AitherOS.exe" -ArgumentList "--smoke-server", "--port", "0" -RedirectStandardOutput "dist/smoke.out" -PassThru
+          Start-Sleep -Seconds 2
+          Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+          $out = Get-Content "dist/smoke.out" -Raw
+          Write-Host $out
+          if ($out -notmatch '"ok":true' -or $out -notmatch '"runtime":"rust-wry"') {
+            throw "Smoke server output invalid: $out"
+          }
+          Remove-Item "dist/smoke.out" -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: awdesk-shell-windows-x64
+          path: dist/AitherOS.exe
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux x86_64 (headless + linux-webview)
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Ensure Rust Linux target
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add x86_64-unknown-linux-gnu
+          rustc --version
+
+      - name: Build headless daemon (x86_64-unknown-linux-gnu)
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cargo build --release --target x86_64-unknown-linux-gnu --manifest-path desktop/awdesk-shell/Cargo.toml
+          cp desktop/awdesk-shell/target/x86_64-unknown-linux-gnu/release/awdesk-shell dist/awdesk-shell-linux-x86_64-headless
+          chmod +x dist/awdesk-shell-linux-x86_64-headless
+
+      - name: Smoke test headless Linux daemon
+        run: |
+          set -euo pipefail
+          timeout 3 ./dist/awdesk-shell-linux-x86_64-headless --smoke-server --port 0 > /tmp/smoke.json || true
+          cat /tmp/smoke.json
+          python3 -c "import json; d = json.loads(open('/tmp/smoke.json').read().splitlines()[0]); assert d['ok'] is True and d['runtime'] == 'rust-wry'"
+
+      - name: Install WebKitGTK and tray dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            libxdo-dev
+
+      - name: Build GUI binary (--features linux-webview)
+        run: |
+          set -euo pipefail
+          cargo build --release --target x86_64-unknown-linux-gnu --features linux-webview --manifest-path desktop/awdesk-shell/Cargo.toml
+          cp desktop/awdesk-shell/target/x86_64-unknown-linux-gnu/release/awdesk-shell dist/awdesk-shell-linux-x86_64-webview
+          chmod +x dist/awdesk-shell-linux-x86_64-webview
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: awdesk-shell-linux-x64
+          path: |
+            dist/awdesk-shell-linux-x86_64-headless
+            dist/awdesk-shell-linux-x86_64-webview
+          if-no-files-found: error
+
+  publish:
+    name: Checksum & publish awdesk-shell release
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: awdesk-shell-*
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-artifacts
+          test -f AitherOS.exe
+          test -f awdesk-shell-linux-x86_64-headless
+          test -f awdesk-shell-linux-x86_64-webview
+          sha256sum AitherOS.exe awdesk-shell-linux-x86_64-headless awdesk-shell-linux-x86_64-webview > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload combined release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: awdesk-shell-release-bundle
+          path: release-artifacts/*
+          if-no-files-found: error
+
+      - name: Publish GitHub release
+        if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.dry_run != true && inputs.release_tag != '')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          extra=""
+          case "${TAG_NAME#awdesk-shell-}" in *-*) extra="--prerelease" ;; esac
+          if gh release view "${TAG_NAME}" --repo "${REPO}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" release-artifacts/* --repo "${REPO}" --clobber
+          else
+            gh release create "${TAG_NAME}" release-artifacts/* --repo "${REPO}" \
+              --title "AitherOS ${TAG_NAME} (Zero-Electron Rust Shell)" \
+              --generate-notes ${extra}
+          fi

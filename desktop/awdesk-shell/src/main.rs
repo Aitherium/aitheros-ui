@@ -4,8 +4,12 @@
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod avatar_stage;
 mod bridge;
 mod browser_engines;
+mod browser_parity;
+mod command_center;
+mod control_plane;
 mod daemon;
 mod win32_ops;
 #[cfg(any(windows, feature = "linux-webview"))]

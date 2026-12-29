@@ -2,16 +2,21 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-//! Full-parity native Rust backend daemon for AitherOS Desktop (`awdesk-shell` v0.4.0).
-//! Matches Electron `encasing-shell.cjs` / `shell-telemetry.cjs` / `harness-bridge.cjs` / `fleet-power.cjs`
-//! and serves all 18 Encasing Shell HTML surfaces + native AitherBrowser chrome.
+//! Full-parity native Rust backend daemon for AitherOS Desktop (`awdesk-shell` v0.7.0).
+//! Matches Electron `encasing-shell.cjs` / `bridge-server.cjs` / `shell-telemetry.cjs` / `harness-bridge.cjs` / `fleet-power.cjs`
+//! and serves all Encasing Shell HTML surfaces, Control Plane + MCP + SSE, AitherBrowser v2, Command Center, and Avatar/Capture Studio.
 
+use crate::avatar_stage;
 use crate::browser_engines;
+use crate::browser_parity;
+use crate::command_center;
+use crate::control_plane::{self, ControlPlaneState};
 use crate::win32_ops;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -195,6 +200,8 @@ pub struct AwdeskDaemonHandle {
     pub decisions: Arc<Mutex<Vec<DecisionCard>>>,
     pub cache: Arc<Mutex<TelemetryCache>>,
     pub browser_state: Arc<Mutex<BrowserApiState>>,
+    pub control_plane: ControlPlaneState,
+    pub page_context: browser_parity::SharedPageContext,
 }
 
 pub fn now_unix() -> u64 {
@@ -917,304 +924,6 @@ fn ask_local_agent(prompt: &str) -> Value {
     })
 }
 
-const AITHER_BROWSER_CHROME_HTML: &str = r#"<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<title>AitherBrowser</title>
-<style>
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  html, body {
-    height: 100%; width: 100%; overflow: hidden;
-    background: #07080b; color: #e8edf5;
-    font-family: Inter, "Segoe UI", system-ui, sans-serif;
-    user-select: none;
-  }
-  .tabs {
-    height: 34px; display: flex; align-items: center; gap: 4px;
-    padding: 4px 8px 0; background: #07080b; border-bottom: 1px solid #161d2d;
-    overflow-x: auto; scrollbar-width: none;
-  }
-  .tabs::-webkit-scrollbar { display: none; }
-  .tab {
-    height: 29px; max-width: 210px; min-width: 96px; display: flex; align-items: center; gap: 6px;
-    padding: 0 8px 0 10px; border-radius: 7px 7px 0 0; cursor: pointer;
-    background: #0d111a; color: #94a3b8; border: 1px solid #182033; border-bottom: none;
-    font-size: 11.5px; transition: background 80ms ease, color 80ms ease, border-color 80ms ease;
-  }
-  .tab:hover { background: #141b29; color: #e2e8f0; }
-  .tab.active {
-    background: #0c0e13; color: #ffffff; border-color: rgba(0,229,255,0.45);
-    box-shadow: inset 0 2px 0 #00e5ff;
-  }
-  .tab.agent { border-color: rgba(245,158,11,0.35); }
-  .tab.agent.active { border-color: rgba(245,158,11,0.75); box-shadow: inset 0 2px 0 #f59e0b; }
-  .tab .badge {
-    font: 700 9px/1 "JetBrains Mono", Consolas, monospace; padding: 2px 4px; border-radius: 4px;
-    flex-shrink: 0;
-  }
-  .tab.human .badge { color: #00e5ff; background: rgba(0,229,255,0.10); }
-  .tab.agent .badge { color: #fbbf24; background: rgba(245,158,11,0.14); }
-  .tab .title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .tab .close {
-    width: 16px; height: 16px; display: grid; place-items: center; border-radius: 4px;
-    font-size: 12px; color: #64748b; flex-shrink: 0;
-  }
-  .tab .close:hover { background: rgba(239,68,68,0.22); color: #fca5a5; }
-  .tab-add {
-    height: 24px; padding: 0 8px; border-radius: 6px; font-size: 11px; font-weight: 600;
-    background: #111622; color: #cbd5e1; border: 1px solid #1e293b; cursor: pointer; flex-shrink: 0;
-  }
-  .tab-add:hover { border-color: #00e5ff; color: #ffffff; }
-  .tab-add.agent-btn { color: #fbbf24; border-color: rgba(245,158,11,0.35); }
-  .tab-add.agent-btn:hover { border-color: #f59e0b; color: #fef3c7; }
-  .bar {
-    height: 42px; display: flex; align-items: center; gap: 6px;
-    padding: 0 10px; background: #0c0e13; border-bottom: 1px solid #1c2538;
-  }
-  .brand {
-    font-size: 11.5px; font-weight: 700; letter-spacing: 0.04em;
-    color: #00e5ff; padding: 4px 8px; border: 1px solid rgba(0,229,255,0.28);
-    border-radius: 6px; background: rgba(0,229,255,0.08); white-space: nowrap;
-  }
-  .profile-pill {
-    font: 700 10px/1 "JetBrains Mono", Consolas, monospace; padding: 4px 7px; border-radius: 999px;
-    border: 1px solid rgba(0,229,255,0.32); color: #00e5ff; background: rgba(0,229,255,0.08);
-    white-space: nowrap;
-  }
-  .profile-pill.agent {
-    border-color: rgba(245,158,11,0.55); color: #fbbf24; background: rgba(245,158,11,0.12);
-  }
-  button {
-    background: #141925; color: #d8e2f0; border: 1px solid #1c2538;
-    border-radius: 6px; padding: 5px 9px; font-size: 12px; cursor: pointer;
-  }
-  button:hover { border-color: #00e5ff; color: #ffffff; }
-  button.active-toggle {
-    border-color: #00e5ff; color: #00e5ff; background: rgba(0,229,255,0.12);
-  }
-  #urlIn {
-    flex: 1; height: 28px; padding: 0 10px; border-radius: 6px;
-    background: #07080b; color: #f1f5f9; border: 1px solid #26324a;
-    font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; outline: none;
-  }
-  #urlIn:focus { border-color: #00e5ff; }
-  .pill { font-size: 11px; padding: 4px 8px; color: #94a3b8; }
-  .eng-btn { font-size: 11px; padding: 4px 8px; display: inline-flex; align-items: center; gap: 5px; }
-  .dot { width: 6px; height: 6px; border-radius: 50%; background: #475569; display: inline-block; }
-  .dot.on { background: #22c55e; box-shadow: 0 0 6px #22c55e; }
-  .dot.warn { background: #f59e0b; box-shadow: 0 0 6px #f59e0b; }
-  #findWrap { display: none; align-items: center; gap: 4px; }
-  #findWrap.open { display: inline-flex; }
-  #findIn {
-    width: 140px; height: 26px; padding: 0 8px; border-radius: 6px;
-    background: #07080b; color: #f8fafc; border: 1px solid #00e5ff;
-    font: 11.5px "JetBrains Mono", Consolas, monospace; outline: none;
-  }
-  #starBtn.saved { color: #facc15; border-color: rgba(250,204,21,0.55); }
-</style>
-</head>
-<body>
-<div class="tabs" id="tabStrip">
-  <button class="tab-add" id="newHumanTab" title="New Human Tab (Ctrl+T)">+ Tab</button>
-  <button class="tab-add agent-btn" id="newAgentTab" title="New Isolated Agent Tab (Separate Cookies)">+ Agent</button>
-</div>
-<div class="bar">
-  <span class="brand">◈ AitherBrowser</span>
-  <span class="profile-pill" id="profilePill">HUMAN</span>
-  <button id="backBtn" title="Back">←</button>
-  <button id="fwdBtn" title="Forward">→</button>
-  <button id="relBtn" title="Reload">↻</button>
-  <input id="urlIn" type="text" value="https://app.aitherium.com/one" spellcheck="false" />
-  <button id="starBtn" title="Bookmark Page">☆</button>
-  <button id="goBtn">Go</button>
-  <div id="findWrap">
-    <input id="findIn" type="text" placeholder="Find in page…" spellcheck="false" />
-    <button id="findPrev" title="Previous">↑</button>
-    <button id="findNext" title="Next">↓</button>
-    <button id="findClose" title="Close Find">×</button>
-  </div>
-  <button id="findBtn" title="Find in Page (Ctrl+F)">⌕</button>
-  <button id="zoomOutBtn" title="Zoom Out">−</button>
-  <button id="zoomInBtn" title="Zoom In">+</button>
-  <button class="pill" data-u="aither://bookmarks" title="Bookmarks">★</button>
-  <button class="pill" data-u="aither://history" title="History">◷</button>
-  <button class="eng-btn" id="chuzzBtn" title="Open active URL in Chuzz (Native Rust/Blitz)"><span class="dot" id="chuzzDot"></span>Chuzz</button>
-  <button class="eng-btn" id="obscuraBtn" title="Route active URL to Obscura Stealth MCP (:3000)"><span class="dot" id="obscuraDot"></span>Obscura</button>
-  <button id="sidecarBtn" title="Toggle awconnect Sidecar">◨ awconnect</button>
-</div>
-<script>
-(() => {
-  const API = window.location.origin;
-  const inp = document.getElementById("urlIn");
-  const tabStrip = document.getElementById("tabStrip");
-  const newHumanBtn = document.getElementById("newHumanTab");
-  const newAgentBtn = document.getElementById("newAgentTab");
-  const profilePill = document.getElementById("profilePill");
-  const sidecarBtn = document.getElementById("sidecarBtn");
-  const starBtn = document.getElementById("starBtn");
-  const findWrap = document.getElementById("findWrap");
-  const findIn = document.getElementById("findIn");
-  const chuzzDot = document.getElementById("chuzzDot");
-  const obscuraDot = document.getElementById("obscuraDot");
-  let activeId = 1;
-  let bookmarkedUrls = new Set();
-
-  function send(act, extra) {
-    if (window.ipc && window.ipc.postMessage) {
-      window.ipc.postMessage(JSON.stringify(Object.assign({ type: "browser:ctl", action: act }, extra || {})));
-    }
-  }
-  function normUrl(raw) {
-    let u = String(raw || "").trim();
-    if (!u) return "";
-    if (u.startsWith("aither://")) {
-      const p = u.slice(9).toLowerCase();
-      if (p.startsWith("bookmarks")) u = API + "/aither-page/bookmarks";
-      else if (p.startsWith("history")) u = API + "/aither-page/history";
-      else if (p.startsWith("engines") || p.startsWith("settings")) u = API + "/aither-page/engines";
-      else if (p.startsWith("one")) u = "https://app.aitherium.com/one";
-      else if (p.startsWith("mission")) u = "http://127.0.0.1:9446";
-      else if (p.startsWith("studio")) u = "https://app.aitherium.com/studio?mode=media";
-      else u = "https://app.aitherium.com";
-    } else if (!/^https?:\/\//i.test(u)) {
-      u = u.includes(".") && !u.includes(" ") ? "https://" + u : "https://duckduckgo.com/?q=" + encodeURIComponent(u);
-    }
-    return u;
-  }
-  function refreshStar() {
-    const saved = bookmarkedUrls.has(inp.value.trim());
-    starBtn.textContent = saved ? "★" : "☆";
-    starBtn.classList.toggle("saved", saved);
-  }
-  async function syncEnginesAndLibrary() {
-    try {
-      const [eng, lib] = await Promise.all([
-        fetch(API + "/api/browser/engines").then((r) => r.json()).catch(() => null),
-        fetch(API + "/api/browser/library").then((r) => r.json()).catch(() => null),
-      ]);
-      if (eng) {
-        chuzzDot.className = "dot" + (eng.chuzz && eng.chuzz.installed ? " on" : "");
-        obscuraDot.className = "dot" + (eng.obscura && eng.obscura.reachable ? " warn" : "");
-      }
-      if (lib && Array.isArray(lib.bookmarks)) {
-        bookmarkedUrls = new Set(lib.bookmarks.map((b) => b.url));
-        refreshStar();
-      }
-    } catch {}
-  }
-  function nav(raw) {
-    const u = normUrl(raw);
-    if (!u) return;
-    inp.value = u;
-    refreshStar();
-    send("navigate", { url: u });
-  }
-  document.getElementById("goBtn").addEventListener("click", () => nav(inp.value));
-  inp.addEventListener("keydown", (e) => { if (e.key === "Enter") nav(inp.value); });
-  document.getElementById("backBtn").addEventListener("click", () => send("back"));
-  document.getElementById("fwdBtn").addEventListener("click", () => send("forward"));
-  document.getElementById("relBtn").addEventListener("click", () => send("reload"));
-  document.getElementById("zoomOutBtn").addEventListener("click", () => send("zoom-out"));
-  document.getElementById("zoomInBtn").addEventListener("click", () => send("zoom-in"));
-  starBtn.addEventListener("click", async () => {
-    const u = inp.value.trim();
-    if (!u) return;
-    try {
-      const res = await fetch(API + "/api/browser/bookmarks", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: u, title: u.replace(/^https?:\/\//, "").split("/")[0] || u }),
-      }).then((r) => r.json());
-      if (res && Array.isArray(res.bookmarks)) {
-        bookmarkedUrls = new Set(res.bookmarks.map((b) => b.url));
-        refreshStar();
-      }
-    } catch {}
-  });
-  document.getElementById("findBtn").addEventListener("click", () => {
-    findWrap.classList.toggle("open");
-    if (findWrap.classList.contains("open")) { findIn.focus(); findIn.select(); }
-  });
-  document.getElementById("findClose").addEventListener("click", () => findWrap.classList.remove("open"));
-  document.getElementById("findNext").addEventListener("click", () => send("find", { query: findIn.value, backward: false }));
-  document.getElementById("findPrev").addEventListener("click", () => send("find", { query: findIn.value, backward: true }));
-  findIn.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") send("find", { query: findIn.value, backward: e.shiftKey });
-    else if (e.key === "Escape") findWrap.classList.remove("open");
-  });
-  document.getElementById("chuzzBtn").addEventListener("click", async () => {
-    const u = normUrl(inp.value);
-    try {
-      const r = await fetch(API + "/chuzz/open", {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url: u }),
-      }).then((x) => x.json());
-      if (!r || !r.ok) nav("aither://engines");
-    } catch { nav("aither://engines"); }
-  });
-  document.getElementById("obscuraBtn").addEventListener("click", async () => {
-    const u = normUrl(inp.value);
-    try {
-      const r = await fetch(API + "/obscura/call", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ tool: "browser_navigate", args: { url: u } }),
-      }).then((x) => x.json());
-      if (!r || !r.ok) nav("aither://engines");
-    } catch { nav("aither://engines"); }
-  });
-  newHumanBtn.addEventListener("click", () => send("new-tab", { profile: "human", url: "https://app.aitherium.com/one" }));
-  newAgentBtn.addEventListener("click", () => send("new-tab", { profile: "agent", url: "https://www.openaw.org" }));
-  sidecarBtn.addEventListener("click", () => send("toggle-sidecar"));
-  document.querySelectorAll("[data-u]").forEach((b) => b.addEventListener("click", () => nav(b.dataset.u)));
-  window.addEventListener("keydown", (e) => {
-    if (e.ctrlKey && e.key.toLowerCase() === "t") { e.preventDefault(); send("new-tab", { profile: "human", url: "https://app.aitherium.com/one" }); }
-    else if (e.ctrlKey && e.key.toLowerCase() === "w") { e.preventDefault(); send("close-tab", { id: activeId }); }
-    else if (e.ctrlKey && e.key.toLowerCase() === "l") { e.preventDefault(); inp.focus(); inp.select(); }
-    else if (e.ctrlKey && e.key.toLowerCase() === "f") { e.preventDefault(); findWrap.classList.add("open"); findIn.focus(); findIn.select(); }
-  });
-  syncEnginesAndLibrary();
-  setInterval(syncEnginesAndLibrary, 15000);
-
-  window.__setBrowserUrl = (u) => { if (u) { inp.value = u; refreshStar(); } };
-  window.__setBrowserState = (st) => {
-    if (!st || !Array.isArray(st.tabs)) return;
-    activeId = st.activeTabId || 0;
-    sidecarBtn.classList.toggle("active-toggle", Boolean(st.sidecarOpen));
-    while (tabStrip.firstChild && tabStrip.firstChild !== newHumanBtn) {
-      tabStrip.removeChild(tabStrip.firstChild);
-    }
-    let activeTab = null;
-    for (const t of st.tabs) {
-      const isAgent = String(t.profile || "human") === "agent";
-      const el = document.createElement("div");
-      el.className = "tab " + (isAgent ? "agent" : "human") + (t.id === activeId ? " active" : "");
-      if (t.id === activeId) activeTab = t;
-      const badge = document.createElement("span");
-      badge.className = "badge";
-      badge.textContent = isAgent ? "AGENT" : "◈";
-      const title = document.createElement("span");
-      title.className = "title";
-      title.textContent = t.title || t.url || "Tab";
-      const close = document.createElement("span");
-      close.className = "close";
-      close.textContent = "×";
-      close.title = "Close Tab";
-      close.addEventListener("click", (ev) => { ev.stopPropagation(); send("close-tab", { id: t.id }); });
-      el.append(badge, title, close);
-      el.addEventListener("click", () => send("switch-tab", { id: t.id }));
-      tabStrip.insertBefore(el, newHumanBtn);
-    }
-    if (activeTab) {
-      if (document.activeElement !== inp && activeTab.url) inp.value = activeTab.url;
-      const isAgent = activeTab.profile === "agent";
-      profilePill.textContent = isAgent ? "AGENT ISOLATED" : "HUMAN";
-      profilePill.classList.toggle("agent", isAgent);
-    }
-  };
-})();
-</script>
-</body>
-</html>"#;
-
 const AITHER_QUICK_RADIAL_HTML: &str = r#"<!doctype html>
 <html lang="en">
 <head>
@@ -1361,7 +1070,16 @@ const AITHER_QUICK_RADIAL_HTML: &str = r#"<!doctype html>
       btn.className = "slice";
       btn.style.left = `${cx + r * Math.cos(rad)}px`;
       btn.style.top = `${cy + r * Math.sin(rad)}px`;
-      btn.innerHTML = `<span class="k">${idx + 1 <= 9 ? idx + 1 : "0"}</span><span class="g">${it.g}</span><span class="l">${it.l}</span>`;
+      const kSpan = document.createElement("span");
+      kSpan.className = "k";
+      kSpan.textContent = idx + 1 <= 9 ? String(idx + 1) : "0";
+      const gSpan = document.createElement("span");
+      gSpan.className = "g";
+      gSpan.textContent = it.g;
+      const lSpan = document.createElement("span");
+      lSpan.className = "l";
+      lSpan.textContent = it.l;
+      btn.append(kSpan, gSpan, lSpan);
       btn.addEventListener("mouseenter", () => {
         beam.style.transform = `rotate(${ang + 90}deg)`;
         beam.classList.add("on");
@@ -1394,88 +1112,6 @@ const AITHER_QUICK_RADIAL_HTML: &str = r#"<!doctype html>
     }
   };
   render();
-})();
-</script>
-</body>
-</html>"#;
-
-const AITHER_AVATAR_HOST_HTML: &str = r#"<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<title>Aither Companion</title>
-<style>
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  html, body {
-    width: 100%; height: 100%; overflow: hidden; background: transparent;
-    font-family: Inter, "Segoe UI", system-ui, sans-serif; user-select: none;
-    display: grid; place-items: center;
-  }
-  .wrap { position: relative; width: 108px; height: 108px; display: grid; place-items: center; cursor: pointer; }
-  .halo {
-    position: absolute; inset: 8px; border-radius: 50%;
-    background: radial-gradient(circle, rgba(0,229,255,0.34) 0%, rgba(139,92,246,0.16) 52%, transparent 74%);
-    animation: breathe 3.4s ease-in-out infinite;
-  }
-  .orb {
-    position: relative; width: 58px; height: 58px; border-radius: 50%;
-    background: radial-gradient(circle at 38% 32%, #ffffff 0%, #7dd3fc 32%, #00e5ff 62%, #1e1b4b 100%);
-    border: 1.5px solid rgba(255,255,255,0.65);
-    box-shadow: 0 0 24px rgba(0,229,255,0.62), inset 0 0 12px rgba(255,255,255,0.7);
-    display: grid; place-items: center; color: #07080b; font-size: 22px; font-weight: 800;
-    transition: transform 140ms ease;
-  }
-  .wrap:hover .orb { transform: scale(1.08); }
-  .badge {
-    position: absolute; top: 8px; right: 6px; min-width: 24px; height: 20px; padding: 0 6px;
-    border-radius: 999px; background: #0c1220; color: #38bdf8;
-    border: 1px solid rgba(56,189,248,0.65); font: 700 11px/18px "JetBrains Mono", monospace;
-    text-align: center; box-shadow: 0 4px 12px rgba(0,0,0,0.6); display: none;
-  }
-  .badge.on { display: block; }
-  .mode {
-    position: absolute; bottom: 4px; left: 50%; transform: translateX(-50%);
-    padding: 2px 7px; border-radius: 999px; background: rgba(7,9,14,0.88);
-    border: 1px solid rgba(0,229,255,0.32); color: #cbd5e1;
-    font: 700 9px/1.2 "JetBrains Mono", monospace; letter-spacing: 0.08em; text-transform: uppercase;
-    white-space: nowrap;
-  }
-  @keyframes breathe {
-    0%, 100% { transform: scale(0.95); opacity: 0.85; }
-    50% { transform: scale(1.08); opacity: 1; }
-  }
-</style>
-</head>
-<body>
-<div class="wrap" id="orbWrap" title="Left-click: Decisions & Chat · Right-click: Alt+Space Radial">
-  <div class="halo"></div>
-  <div class="orb">✦</div>
-  <div class="badge" id="badge">0</div>
-  <div class="mode" id="modeTag">AITHER</div>
-</div>
-<script>
-(() => {
-  const wrap = document.getElementById("orbWrap");
-  const badge = document.getElementById("badge");
-  const modeTag = document.getElementById("modeTag");
-  function post(type, extra) {
-    if (window.ipc && window.ipc.postMessage) {
-      window.ipc.postMessage(JSON.stringify(Object.assign({ type }, extra || {})));
-    }
-  }
-  wrap.addEventListener("click", () => post("shell:run", { cmd: "inbox.open" }));
-  wrap.addEventListener("contextmenu", (e) => {
-    e.preventDefault();
-    post("radial:open", { page: 1 });
-  });
-  window.__aitherDispatch = (ch, payload) => {
-    if (ch === "avatar:badge" && payload) {
-      const n = Number(payload.waiting || 0);
-      badge.textContent = String(n);
-      badge.classList.toggle("on", n > 0);
-      if (payload.mode) modeTag.textContent = String(payload.mode).toUpperCase();
-    }
-  };
 })();
 </script>
 </body>
@@ -1556,10 +1192,113 @@ fn resolve_html(ui_dir: &Path, filename: &str) -> PathBuf {
     direct
 }
 
-fn read_body_json(req: &mut tiny_http::Request) -> Value {
+fn html_resp(html: impl Into<String>) -> Response<std::io::Cursor<Vec<u8>>> {
+    Response::from_string(html.into())
+        .with_status_code(StatusCode(200))
+        .with_header(Header::from_bytes("Content-Type", "text/html; charset=utf-8").unwrap())
+        .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap())
+}
+
+const DEFAULT_MAX_BODY_BYTES: u64 = 2 * 1024 * 1024;
+const CAPTURE_MAX_BODY_BYTES: u64 = 24 * 1024 * 1024;
+
+fn read_body_json_capped(req: &mut tiny_http::Request, max_bytes: u64) -> Value {
     let mut raw = String::new();
-    let _ = req.as_reader().read_to_string(&mut raw);
+    let _ = req.as_reader().take(max_bytes).read_to_string(&mut raw);
     serde_json::from_str(&raw).unwrap_or_else(|_| json!({}))
+}
+
+fn read_body_json(req: &mut tiny_http::Request) -> Value {
+    read_body_json_capped(req, DEFAULT_MAX_BODY_BYTES)
+}
+
+struct SseStreamReader {
+    cp: ControlPlaneState,
+    last_id: u64,
+    buf: Vec<u8>,
+    pos: usize,
+    oneshot: bool,
+    started: Instant,
+    last_ping: Instant,
+    sent_initial: bool,
+    done: bool,
+}
+
+impl SseStreamReader {
+    fn new(cp: ControlPlaneState, last_id: u64, oneshot: bool) -> Self {
+        let now = Instant::now();
+        Self {
+            cp,
+            last_id,
+            buf: Vec::new(),
+            pos: 0,
+            oneshot,
+            started: now,
+            last_ping: now,
+            sent_initial: false,
+            done: false,
+        }
+    }
+}
+
+impl Read for SseStreamReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos < self.buf.len() {
+            let n = (self.buf.len() - self.pos).min(out.len());
+            out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+            self.pos += n;
+            if self.pos >= self.buf.len() {
+                self.buf.clear();
+                self.pos = 0;
+            }
+            return Ok(n);
+        }
+        if self.done {
+            return Ok(0);
+        }
+
+        if !self.sent_initial {
+            self.sent_initial = true;
+            let mut chunk = String::from(": awdesk-shell sse\n\n");
+            let evs = self.cp.events_since(self.last_id);
+            for (id, ev, data) in evs {
+                self.last_id = id;
+                chunk.push_str(&control_plane::format_sse_chunk(id, &ev, &data));
+            }
+            if self.oneshot {
+                self.done = true;
+            }
+            self.buf = chunk.into_bytes();
+            self.pos = 0;
+            return self.read(out);
+        }
+
+        // Stream live events in bounded 30s windows (EventSource auto-reconnects with Last-Event-ID).
+        while self.started.elapsed() < Duration::from_secs(30) {
+            let evs = self.cp.events_since(self.last_id);
+            if !evs.is_empty() {
+                let mut chunk = String::new();
+                for (id, ev, data) in evs {
+                    self.last_id = id;
+                    chunk.push_str(&control_plane::format_sse_chunk(id, &ev, &data));
+                }
+                self.buf = chunk.into_bytes();
+                self.pos = 0;
+                self.last_ping = Instant::now();
+                return self.read(out);
+            }
+            if self.last_ping.elapsed() >= Duration::from_secs(10) {
+                self.last_ping = Instant::now();
+                self.buf = b": keepalive\n\n".to_vec();
+                self.pos = 0;
+                return self.read(out);
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+
+        self.done = true;
+        Ok(0)
+    }
 }
 
 pub fn start_awdesk_daemon(
@@ -1588,12 +1327,26 @@ pub fn start_awdesk_daemon(
     let decisions = Arc::new(Mutex::new(Vec::<DecisionCard>::new()));
     let cache = Arc::new(Mutex::new(TelemetryCache::default()));
     let browser_state = Arc::new(Mutex::new(BrowserApiState::default()));
+    let control_plane = ControlPlaneState::new();
+    let page_context = browser_parity::new_page_context_store();
+
+    control_plane.push_event(
+        "ready",
+        json!({
+            "service": "awdesk-shell",
+            "version": env!("CARGO_PKG_VERSION"),
+            "port": port,
+            "owns47931": owns_47931,
+        }),
+    );
 
     let ui_clone = ui_dir.clone();
     let state_clone = state.clone();
     let dec_clone = decisions.clone();
     let cache_clone = cache.clone();
     let browser_clone = browser_state.clone();
+    let cp_clone = control_plane.clone();
+    let page_ctx_clone = page_context.clone();
 
     thread::spawn(move || {
         for mut req in server.incoming_requests() {
@@ -1606,8 +1359,35 @@ pub fn start_awdesk_daemon(
                     .with_status_code(StatusCode(204))
                     .with_header(Header::from_bytes("Access-Control-Allow-Origin", "*").unwrap())
                     .with_header(Header::from_bytes("Access-Control-Allow-Methods", "GET,POST,OPTIONS").unwrap())
-                    .with_header(Header::from_bytes("Access-Control-Allow-Headers", "Content-Type,Authorization").unwrap());
+                    .with_header(Header::from_bytes("Access-Control-Allow-Headers", "Content-Type,Authorization,Last-Event-ID").unwrap());
                 let _ = req.respond(r);
+                continue;
+            }
+
+            // Non-blocking Server-Sent Events stream (`GET /events`)
+            if method == Method::Get && path_only == "/events" {
+                let header_last_id = req
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("Last-Event-ID"))
+                    .and_then(|h| h.value.as_str().trim().parse::<u64>().ok());
+                let query_since = command_center::extract_query_param(&raw_url, "since")
+                    .parse::<u64>()
+                    .ok();
+                let last_id = query_since.or(header_last_id).unwrap_or(0);
+                let oneshot = raw_url.contains("oneshot=1");
+                let cp_sse = cp_clone.clone();
+                thread::spawn(move || {
+                    let reader = SseStreamReader::new(cp_sse, last_id, oneshot);
+                    let headers = vec![
+                        Header::from_bytes("Content-Type", "text/event-stream; charset=utf-8").unwrap(),
+                        Header::from_bytes("Cache-Control", "no-cache").unwrap(),
+                        Header::from_bytes("Connection", "keep-alive").unwrap(),
+                        Header::from_bytes("Access-Control-Allow-Origin", "*").unwrap(),
+                    ];
+                    let resp = Response::new(StatusCode(200), headers, reader, None, None);
+                    let _ = req.respond(resp);
+                });
                 continue;
             }
 
@@ -1729,6 +1509,7 @@ pub fn start_awdesk_daemon(
                     if let Ok(mut list) = dec_clone.lock() {
                         list.push(card);
                     }
+                    cp_clone.push_event("decision", json!({ "action": "created", "id": id }));
                     json_resp(200, &json!({ "ok": true, "id": id }))
                 }
                 (Method::Post, p) if p.starts_with("/decisions/") && p.ends_with("/answer") => {
@@ -1757,6 +1538,7 @@ pub fn start_awdesk_daemon(
                             }
                         }
                     }
+                    cp_clone.push_event("decision", json!({ "action": "answered", "id": id, "key": key }));
                     json_resp(200, &json!({ "ok": answered, "id": id, "key": key }))
                 }
                 (Method::Get, "/api/input-state") => {
@@ -1948,7 +1730,65 @@ pub fn start_awdesk_daemon(
                         .unwrap_or("");
                     json_resp(200, &ask_local_agent(prompt))
                 }
-                (Method::Get, "/api/browser/tabs") => {
+                // -----------------------------------------------------------
+                // v0.7.0 Control Plane, MCP, OS Control & Chrome Relay
+                // -----------------------------------------------------------
+                (Method::Post, "/mcp") => {
+                    let body = read_body_json(&mut req);
+                    json_resp(
+                        200,
+                        &control_plane::handle_mcp_rpc(
+                            &cp_clone,
+                            &state_clone,
+                            &dec_clone,
+                            &browser_clone,
+                            &body,
+                        ),
+                    )
+                }
+                (Method::Get, "/commands") => json_resp(200, &control_plane::list_commands()),
+                (Method::Post, "/commands/run") | (Method::Post, "/cmd") => {
+                    let body = read_body_json(&mut req);
+                    json_resp(
+                        200,
+                        &control_plane::handle_command_run(&cp_clone, &browser_clone, &body),
+                    )
+                }
+                (Method::Get, "/os/state") => {
+                    json_resp(200, &control_plane::handle_os_state(&state_clone))
+                }
+                (Method::Post, "/os/control") => {
+                    let body = read_body_json(&mut req);
+                    json_resp(
+                        200,
+                        &control_plane::handle_os_control(&cp_clone, &state_clone, &body),
+                    )
+                }
+                (Method::Get, "/needs-you") => {
+                    json_resp(200, &control_plane::needs_you_summary(&dec_clone))
+                }
+                (Method::Get, "/orb/context") => {
+                    json_resp(200, &control_plane::orb_context(&cp_clone))
+                }
+                (Method::Get, "/chrome/status") => {
+                    json_resp(200, &control_plane::chrome_status(&cp_clone))
+                }
+                (Method::Get, "/chrome/next") | (Method::Post, "/chrome/next") => {
+                    json_resp(200, &control_plane::chrome_next(&cp_clone))
+                }
+                (Method::Post, "/chrome/result") => {
+                    let body = read_body_json(&mut req);
+                    json_resp(200, &control_plane::chrome_result(&cp_clone, &body))
+                }
+                (Method::Post, "/obscura/sync-from-chrome") => {
+                    let body = read_body_json(&mut req);
+                    json_resp(200, &control_plane::obscura_sync_from_chrome(&body))
+                }
+
+                // -----------------------------------------------------------
+                // AitherBrowser Multi-Tab, Legacy Aliases & v0.7.0 Parity
+                // -----------------------------------------------------------
+                (Method::Get, "/api/browser/tabs") | (Method::Get, "/browser/tabs") => {
                     let v = browser_clone
                         .lock()
                         .map(|b| {
@@ -1963,31 +1803,53 @@ pub fn start_awdesk_daemon(
                         .unwrap_or_else(|_| json!({ "ok": false, "tabs": [] }));
                     json_resp(200, &v)
                 }
-                (Method::Post, "/api/browser/open") | (Method::Post, "/api/browser/agent-open") => {
+                (Method::Post, "/api/browser/open")
+                | (Method::Post, "/api/browser/agent-open")
+                | (Method::Post, "/browser/open")
+                | (Method::Post, "/browser/agent-open") => {
                     let body = read_body_json(&mut req);
                     let default_profile = if path_only.ends_with("agent-open") {
                         "agent"
                     } else {
                         "human"
                     };
-                    let profile = body
+                    let profile = match body
                         .get("profile")
                         .and_then(|x| x.as_str())
-                        .unwrap_or(default_profile);
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .as_deref()
+                    {
+                        Some("agent") => "agent",
+                        Some("private") | Some("inprivate") => "private",
+                        Some("human") => "human",
+                        _ => default_profile,
+                    };
                     let url = body
                         .get("url")
                         .and_then(|x| x.as_str())
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
                         .unwrap_or("https://app.aitherium.com/one");
-                    if let Ok(mut b) = browser_clone.lock() {
-                        b.pending_cmds.push(json!({
-                            "action": "new-tab",
-                            "profile": profile,
-                            "url": url
-                        }));
+                    let url_lower = url.to_ascii_lowercase();
+                    let valid_url = url.len() <= 2048
+                        && !url.chars().any(|c| c.is_control())
+                        && (url_lower.starts_with("http://")
+                            || url_lower.starts_with("https://")
+                            || url_lower.starts_with("aither://"));
+                    if !valid_url {
+                        json_resp(200, &json!({ "ok": false, "error": "invalid_url" }))
+                    } else {
+                        if let Ok(mut b) = browser_clone.lock() {
+                            b.pending_cmds.push(json!({
+                                "action": "new-tab",
+                                "profile": profile,
+                                "url": url
+                            }));
+                        }
+                        json_resp(200, &json!({ "ok": true, "queued": true, "profile": profile, "url": url }))
                     }
-                    json_resp(200, &json!({ "ok": true, "queued": true, "profile": profile, "url": url }))
                 }
-                (Method::Post, "/api/browser/switch") => {
+                (Method::Post, "/api/browser/switch") | (Method::Post, "/browser/switch") => {
                     let body = read_body_json(&mut req);
                     let id = body.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
                     if let Ok(mut b) = browser_clone.lock() {
@@ -1995,7 +1857,7 @@ pub fn start_awdesk_daemon(
                     }
                     json_resp(200, &json!({ "ok": true, "id": id }))
                 }
-                (Method::Post, "/api/browser/close") => {
+                (Method::Post, "/api/browser/close") | (Method::Post, "/browser/close") => {
                     let body = read_body_json(&mut req);
                     let id = body.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
                     if let Ok(mut b) = browser_clone.lock() {
@@ -2003,12 +1865,204 @@ pub fn start_awdesk_daemon(
                     }
                     json_resp(200, &json!({ "ok": true, "id": id }))
                 }
-                (Method::Post, "/api/browser/sidecar") => {
+                (Method::Post, "/api/browser/sidecar") | (Method::Post, "/browser/sidecar") => {
                     if let Ok(mut b) = browser_clone.lock() {
                         b.pending_cmds.push(json!({ "action": "toggle-sidecar" }));
                     }
                     json_resp(200, &json!({ "ok": true }))
                 }
+                (Method::Get, "/api/browser/adblock") => {
+                    let cfg = browser_parity::load_adblock();
+                    json_resp(200, &browser_parity::adblock_status_json(&cfg))
+                }
+                (Method::Post, "/api/browser/adblock") => {
+                    let body = read_body_json(&mut req);
+                    let cfg = if let Some(enabled) = body.get("enabled").and_then(|x| x.as_bool()) {
+                        browser_parity::toggle_adblock(enabled)
+                    } else if let Some(host) = body
+                        .get("allowHost")
+                        .or_else(|| body.get("toggleAllowHost"))
+                        .or_else(|| body.get("host"))
+                        .and_then(|x| x.as_str())
+                    {
+                        let (_allowed, updated) = browser_parity::toggle_site_allow(host);
+                        updated
+                    } else if let Some(dom) = body
+                        .get("domain")
+                        .or_else(|| body.get("blockedDomain"))
+                        .and_then(|x| x.as_str())
+                    {
+                        browser_parity::record_block(dom)
+                    } else {
+                        browser_parity::load_adblock()
+                    };
+                    json_resp(200, &browser_parity::adblock_status_json(&cfg))
+                }
+                (Method::Post, "/api/browser/adblock/hit") => {
+                    let body = read_body_json(&mut req);
+                    let dom = body
+                        .get("domain")
+                        .or_else(|| body.get("host"))
+                        .or_else(|| body.get("url"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("tracker");
+                    let cfg = browser_parity::record_block(dom);
+                    json_resp(200, &browser_parity::adblock_status_json(&cfg))
+                }
+                (Method::Get, "/api/browser/downloads") => {
+                    let list = browser_parity::load_downloads();
+                    json_resp(200, &json!({ "ok": true, "downloads": list }))
+                }
+                (Method::Post, "/api/browser/downloads") => {
+                    let body = read_body_json(&mut req);
+                    if body.get("action").and_then(|x| x.as_str()) == Some("clear") {
+                        let list = browser_parity::clear_downloads();
+                        json_resp(200, &json!({ "ok": true, "downloads": list }))
+                    } else {
+                        let url = body.get("url").and_then(|x| x.as_str()).unwrap_or("");
+                        let filename = body.get("filename").and_then(|x| x.as_str()).unwrap_or("");
+                        let path = body.get("path").and_then(|x| x.as_str()).unwrap_or("");
+                        let bytes = body.get("bytes").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let status = body.get("status").and_then(|x| x.as_str()).unwrap_or("completed");
+                        let entry = browser_parity::record_download(url, filename, path, bytes, status);
+                        json_resp(200, &json!({ "ok": true, "download": entry }))
+                    }
+                }
+                (Method::Post, "/api/browser/downloads/clear") => {
+                    let list = browser_parity::clear_downloads();
+                    json_resp(200, &json!({ "ok": true, "downloads": list }))
+                }
+                (Method::Get, "/api/browser/page-context") => {
+                    let snap = browser_parity::get_page_context(&page_ctx_clone);
+                    json_resp(
+                        200,
+                        &json!({
+                            "ok": true,
+                            "url": snap.url,
+                            "title": snap.title,
+                            "selection": snap.selection,
+                            "text_excerpt": snap.text_excerpt,
+                            "updated_at": snap.updated_at,
+                        }),
+                    )
+                }
+                (Method::Post, "/api/browser/page-context") => {
+                    let body = read_body_json(&mut req);
+                    let snap = browser_parity::update_page_context_from_value(&page_ctx_clone, &body);
+                    json_resp(
+                        200,
+                        &json!({
+                            "ok": true,
+                            "url": snap.url,
+                            "title": snap.title,
+                            "selection": snap.selection,
+                            "text_excerpt": snap.text_excerpt,
+                            "updated_at": snap.updated_at,
+                        }),
+                    )
+                }
+                (Method::Post, "/browser/import-chromium")
+                | (Method::Post, "/api/browser/import-chromium") => {
+                    json_resp(200, &browser_parity::import_chromium_bookmarks())
+                }
+                (Method::Get, "/api/browser/default") => {
+                    json_resp(200, &browser_parity::default_browser_status())
+                }
+                (Method::Post, "/api/browser/default") => {
+                    // Always register the running binary (`current_exe()`) — never accept caller-supplied exe paths.
+                    json_resp(200, &browser_parity::register_default_browser_hkcu(""))
+                }
+
+                // -----------------------------------------------------------
+                // Command Center Universal Search (`/command-center`, `/api/search`)
+                // -----------------------------------------------------------
+                (Method::Get, "/command-center") => html_resp(command_center::AITHER_COMMAND_CENTER_HTML),
+                (Method::Get, "/api/search") => {
+                    let query = command_center::extract_query_param(&raw_url, "q");
+                    let apps = fetch_installed_apps_cached(&cache_clone);
+                    let tabs = browser_clone
+                        .lock()
+                        .map(|b| b.tabs.clone())
+                        .unwrap_or_default();
+                    let decs = fetch_waiting_inbox(owns_47931, &dec_clone);
+                    let sessions = fetch_harness_sessions_cached(&cache_clone);
+                    json_resp(
+                        200,
+                        &command_center::search_everything(&query, &apps, &tabs, &decs, &sessions),
+                    )
+                }
+
+                // -----------------------------------------------------------
+                // Avatar 3D Discovery, Voice Bridge & Capture Markup Studio
+                // -----------------------------------------------------------
+                (Method::Get, "/api/avatar/list") => {
+                    json_resp(200, &avatar_stage::list_local_avatars_json())
+                }
+                (Method::Get, "/api/avatar/model") => {
+                    let id = {
+                        let q_id = command_center::extract_query_param(&raw_url, "id");
+                        if !q_id.is_empty() {
+                            q_id
+                        } else {
+                            command_center::extract_query_param(&raw_url, "name")
+                        }
+                    };
+                    if let Some(path) = avatar_stage::resolve_avatar_file(&id) {
+                        match fs::read(&path) {
+                            Ok(bytes) => Response::from_data(bytes)
+                                .with_status_code(StatusCode(200))
+                                .with_header(
+                                    Header::from_bytes("Content-Type", avatar_stage::content_type_for_avatar(&path)).unwrap(),
+                                )
+                                .with_header(Header::from_bytes("Access-Control-Allow-Origin", "*").unwrap())
+                                .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap()),
+                            Err(_) => json_resp(404, &json!({ "ok": false, "error": "avatar_read_failed" })),
+                        }
+                    } else {
+                        json_resp(404, &json!({ "ok": false, "error": "avatar_not_found" }))
+                    }
+                }
+                (Method::Get, p) if p.starts_with("/api/avatar/model/") => {
+                    let id = p.trim_start_matches("/api/avatar/model/");
+                    if let Some(path) = avatar_stage::resolve_avatar_file(id) {
+                        match fs::read(&path) {
+                            Ok(bytes) => Response::from_data(bytes)
+                                .with_status_code(StatusCode(200))
+                                .with_header(
+                                    Header::from_bytes("Content-Type", avatar_stage::content_type_for_avatar(&path)).unwrap(),
+                                )
+                                .with_header(Header::from_bytes("Access-Control-Allow-Origin", "*").unwrap())
+                                .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap()),
+                            Err(_) => json_resp(404, &json!({ "ok": false, "error": "avatar_read_failed" })),
+                        }
+                    } else {
+                        json_resp(404, &json!({ "ok": false, "error": "avatar_not_found" }))
+                    }
+                }
+                (Method::Get, "/api/voice/status") => json_resp(200, &avatar_stage::voice_status()),
+                (Method::Post, "/api/voice/speak") => {
+                    let body = read_body_json(&mut req);
+                    let text = body
+                        .get("text")
+                        .or_else(|| body.get("prompt"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("");
+                    let voice = body.get("voice").and_then(|x| x.as_str());
+                    json_resp(200, &avatar_stage::speak_aither(text, voice))
+                }
+                (Method::Get, "/capture-studio") => html_resp(avatar_stage::AITHER_CAPTURE_STUDIO_HTML),
+                (Method::Post, "/api/capture/save") => {
+                    let body = read_body_json_capped(&mut req, CAPTURE_MAX_BODY_BYTES);
+                    let raw_png = body
+                        .get("image")
+                        .or_else(|| body.get("dataUrl"))
+                        .or_else(|| body.get("png"))
+                        .or_else(|| body.get("base64"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("");
+                    json_resp(200, &avatar_stage::save_capture_png(raw_png))
+                }
+
                 (Method::Get, "/obscura/status") => json_resp(200, &browser_engines::obscura_status()),
                 (Method::Post, "/obscura/start") => json_resp(200, &browser_engines::obscura_start()),
                 (Method::Post, "/obscura/call") => {
@@ -2034,7 +2088,7 @@ pub fn start_awdesk_daemon(
                     let mode = body.get("mode").and_then(|x| x.as_str()).unwrap_or("text");
                     json_resp(200, &browser_engines::chuzz_render(url, mode))
                 }
-                (Method::Get, "/api/browser/engines") => {
+                (Method::Get, "/api/browser/engines") | (Method::Get, "/browser/engines") => {
                     let lib = browser_engines::load_library();
                     json_resp(
                         200,
@@ -2082,26 +2136,16 @@ pub fn start_awdesk_daemon(
                     let _ = browser_engines::clear_history();
                     json_resp(200, &json!({ "ok": true }))
                 }
+                (Method::Get, "/aither-page/downloads") => {
+                    html_resp(browser_parity::render_downloads_page(port))
+                }
                 (Method::Get, p) if p.starts_with("/aither-page/") => {
                     let sec = p.trim_start_matches("/aither-page/");
-                    let html = browser_engines::render_internal_page(sec, port);
-                    Response::from_string(html)
-                        .with_status_code(StatusCode(200))
-                        .with_header(Header::from_bytes("Content-Type", "text/html; charset=utf-8").unwrap())
-                        .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap())
+                    html_resp(browser_engines::render_internal_page(sec, port))
                 }
-                (Method::Get, "/browser-chrome") => Response::from_string(AITHER_BROWSER_CHROME_HTML)
-                    .with_status_code(StatusCode(200))
-                    .with_header(Header::from_bytes("Content-Type", "text/html; charset=utf-8").unwrap())
-                    .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap()),
-                (Method::Get, "/quick-radial") => Response::from_string(AITHER_QUICK_RADIAL_HTML)
-                    .with_status_code(StatusCode(200))
-                    .with_header(Header::from_bytes("Content-Type", "text/html; charset=utf-8").unwrap())
-                    .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap()),
-                (Method::Get, "/avatar") => Response::from_string(AITHER_AVATAR_HOST_HTML)
-                    .with_status_code(StatusCode(200))
-                    .with_header(Header::from_bytes("Content-Type", "text/html; charset=utf-8").unwrap())
-                    .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap()),
+                (Method::Get, "/browser-chrome") => html_resp(browser_parity::AITHER_BROWSER_CHROME_V2_HTML),
+                (Method::Get, "/quick-radial") => html_resp(AITHER_QUICK_RADIAL_HTML),
+                (Method::Get, "/avatar") => html_resp(avatar_stage::AITHER_AVATAR_STAGE_V2_HTML),
                 (Method::Get, "/") | (Method::Get, "/topbar") => {
                     serve_file(&resolve_html(&ui_clone, "encasing-shell-topbar.html"))
                 }
@@ -2128,18 +2172,22 @@ pub fn start_awdesk_daemon(
                 (Method::Get, "/stratagem") => serve_file(&resolve_html(&ui_clone, "encasing-shell-stratagem.html")),
                 (Method::Get, p) => {
                     let clean = p.trim_start_matches('/');
-                    let candidate = ui_clone.join(clean);
-                    if candidate.is_file() {
-                        serve_file(&candidate)
-                    } else if let Some(parent) = ui_clone.parent() {
-                        let p2 = parent.join(clean);
-                        if p2.is_file() {
-                            serve_file(&p2)
+                    if clean.contains("..") || clean.contains('\\') || clean.contains('\0') {
+                        Response::from_string("Forbidden").with_status_code(StatusCode(403))
+                    } else {
+                        let candidate = ui_clone.join(clean);
+                        if candidate.is_file() {
+                            serve_file(&candidate)
+                        } else if let Some(parent) = ui_clone.parent() {
+                            let p2 = parent.join(clean);
+                            if p2.is_file() {
+                                serve_file(&p2)
+                            } else {
+                                Response::from_string("Not Found").with_status_code(StatusCode(404))
+                            }
                         } else {
                             Response::from_string("Not Found").with_status_code(StatusCode(404))
                         }
-                    } else {
-                        Response::from_string("Not Found").with_status_code(StatusCode(404))
                     }
                 }
                 _ => json_resp(404, &json!({ "ok": false, "error": "not_found", "path": path_only })),
@@ -2157,6 +2205,8 @@ pub fn start_awdesk_daemon(
         decisions,
         cache,
         browser_state,
+        control_plane,
+        page_context,
     })
 }
 
@@ -2173,6 +2223,7 @@ mod tests {
         let health: Value = ureq::get(&format!("{base}/health")).call().unwrap().into_json().unwrap();
         assert_eq!(health["ok"], true);
         assert_eq!(health["runtime"], "rust-wry");
+        assert_eq!(health["version"], "0.7.0");
 
         let power: Value = ureq::get(&format!("{base}/api/power")).call().unwrap().into_json().unwrap();
         assert_eq!(power["ok"], true);
@@ -2187,16 +2238,22 @@ mod tests {
         let chrome = ureq::get(&format!("{base}/browser-chrome")).call().unwrap().into_string().unwrap();
         assert!(chrome.contains("AitherBrowser"));
         assert!(chrome.contains("newAgentTab"));
+        assert!(chrome.contains("newPrivateTab"));
+        assert!(chrome.contains("toggle-split"));
 
         let radial = ureq::get(&format!("{base}/quick-radial")).call().unwrap().into_string().unwrap();
         assert!(radial.contains("FAIRY & AVATAR"));
 
         let avatar = ureq::get(&format!("{base}/avatar")).call().unwrap().into_string().unwrap();
         assert!(avatar.contains("radial:open"));
+        assert!(avatar.contains("/api/avatar/list"));
 
         let btabs: Value = ureq::get(&format!("{base}/api/browser/tabs")).call().unwrap().into_json().unwrap();
         assert_eq!(btabs["ok"], true);
         assert_eq!(btabs["dualProfileIsolation"], true);
+
+        let legacy_tabs: Value = ureq::get(&format!("{base}/browser/tabs")).call().unwrap().into_json().unwrap();
+        assert_eq!(legacy_tabs["ok"], true);
 
         let chuzz: Value = ureq::get(&format!("{base}/chuzz/status")).call().unwrap().into_json().unwrap();
         assert_eq!(chuzz["ok"], true);
@@ -2209,6 +2266,9 @@ mod tests {
         assert_eq!(engs["ok"], true);
         assert_eq!(engs["webview2"]["dualProfileIsolation"], true);
 
+        let legacy_engs: Value = ureq::get(&format!("{base}/browser/engines")).call().unwrap().into_json().unwrap();
+        assert_eq!(legacy_engs["ok"], true);
+
         let lib: Value = ureq::get(&format!("{base}/api/browser/library")).call().unwrap().into_json().unwrap();
         assert_eq!(lib["ok"], true);
         assert!(lib["bookmarks"].is_array());
@@ -2216,5 +2276,107 @@ mod tests {
         let page = ureq::get(&format!("{base}/aither-page/engines")).call().unwrap().into_string().unwrap();
         assert!(page.contains("Chuzz"));
         assert!(page.contains("Obscura"));
+
+        // v0.7.0 Control Plane, MCP, SSE, Browser Parity, Command Center & Avatar/Capture routes
+        let cmds: Value = ureq::get(&format!("{base}/commands")).call().unwrap().into_json().unwrap();
+        assert_eq!(cmds["ok"], true);
+        assert!(cmds["commands"].is_array());
+
+        let run_cmd: Value = ureq::post(&format!("{base}/commands/run"))
+            .send_json(json!({ "id": "radial.open" }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(run_cmd["ok"], true);
+        assert_eq!(run_cmd["queued"], true);
+        assert!(!handle.control_plane.drain_cmds().is_empty());
+
+        let os_st: Value = ureq::get(&format!("{base}/os/state")).call().unwrap().into_json().unwrap();
+        assert_eq!(os_st["ok"], true);
+
+        let mcp: Value = ureq::post(&format!("{base}/mcp"))
+            .send_json(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert!(mcp["result"]["tools"].is_array());
+
+        let sse = ureq::get(&format!("{base}/events?oneshot=1")).call().unwrap().into_string().unwrap();
+        assert!(sse.contains("event: ready"));
+
+        let needs_you: Value = ureq::get(&format!("{base}/needs-you")).call().unwrap().into_json().unwrap();
+        assert_eq!(needs_you["ok"], true);
+
+        let orb: Value = ureq::get(&format!("{base}/orb/context")).call().unwrap().into_json().unwrap();
+        assert_eq!(orb["ok"], true);
+
+        let ch_st: Value = ureq::get(&format!("{base}/chrome/status")).call().unwrap().into_json().unwrap();
+        assert_eq!(ch_st["ok"], true);
+
+        let adb: Value = ureq::get(&format!("{base}/api/browser/adblock")).call().unwrap().into_json().unwrap();
+        assert_eq!(adb["ok"], true);
+
+        let dl: Value = ureq::get(&format!("{base}/api/browser/downloads")).call().unwrap().into_json().unwrap();
+        assert_eq!(dl["ok"], true);
+
+        let dl_page = ureq::get(&format!("{base}/aither-page/downloads")).call().unwrap().into_string().unwrap();
+        assert!(dl_page.contains("Downloads"));
+
+        let pc_post: Value = ureq::post(&format!("{base}/api/browser/page-context"))
+            .send_json(json!({ "url": "https://example.com", "title": "Example", "selection": "hi", "text_excerpt": "hello world" }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(pc_post["ok"], true);
+        let pc_get: Value = ureq::get(&format!("{base}/api/browser/page-context")).call().unwrap().into_json().unwrap();
+        assert_eq!(pc_get["title"], "Example");
+
+        let def_b: Value = ureq::get(&format!("{base}/api/browser/default")).call().unwrap().into_json().unwrap();
+        assert_eq!(def_b["ok"], true);
+
+        // /api/browser/open rejects unsafe URL schemes and normalizes profile
+        let bad_open: Value = ureq::post(&format!("{base}/api/browser/open"))
+            .send_json(json!({ "url": "javascript:alert(1)" }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(bad_open["ok"], false);
+        assert_eq!(bad_open["error"], "invalid_url");
+
+        let bad_file: Value = ureq::post(&format!("{base}/browser/open"))
+            .send_json(json!({ "url": "file:///etc/passwd" }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(bad_file["ok"], false);
+        assert_eq!(bad_file["error"], "invalid_url");
+
+        let good_open: Value = ureq::post(&format!("{base}/api/browser/open"))
+            .send_json(json!({ "url": "aither://downloads", "profile": "evil-profile" }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(good_open["ok"], true);
+        assert_eq!(good_open["profile"], "human");
+
+        let cc_html = ureq::get(&format!("{base}/command-center")).call().unwrap().into_string().unwrap();
+        assert!(cc_html.contains("command-center:run"));
+
+        let search_res: Value = ureq::get(&format!("{base}/api/search?q=go%20github.com")).call().unwrap().into_json().unwrap();
+        assert_eq!(search_res["ok"], true);
+        assert!(search_res["results"].is_array());
+
+        let av_list: Value = ureq::get(&format!("{base}/api/avatar/list")).call().unwrap().into_json().unwrap();
+        assert_eq!(av_list["ok"], true);
+
+        // Path traversal on /api/avatar/model must be rejected with 404
+        let trav = ureq::get(&format!("{base}/api/avatar/model?id=..%2Fetc%2Fpasswd")).call();
+        assert!(trav.is_err());
+
+        let voice: Value = ureq::get(&format!("{base}/api/voice/status")).call().unwrap().into_json().unwrap();
+        assert!(voice.get("endpoint").is_some());
+
+        let cap_html = ureq::get(&format!("{base}/capture-studio")).call().unwrap().into_string().unwrap();
+        assert!(cap_html.contains("/api/capture/save"));
     }
 }

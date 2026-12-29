@@ -192,6 +192,12 @@ pub fn build_awdesk_init_script(window_role: &str, port: u16) -> String {
     runMeshAction: (action) => apiPost("/api/mesh/action", {{ action: String(action || "") }}, {{ ok: false }}),
     appWindowControl: async () => ({{ ok: true }}),
 
+    searchCommandCenter: (q = "") => apiGet("/api/search?q=" + encodeURIComponent(String(q || "")), {{ ok: true, results: [] }}),
+    getPageContext: () => apiGet("/api/browser/page-context", {{ ok: true, url: "", title: "", selection: "", text_excerpt: "" }}),
+    getAdblockStatus: () => apiGet("/api/browser/adblock", {{ ok: true, enabled: true, blockedCount: 0 }}),
+    getVoiceStatus: () => apiGet("/api/voice/status", {{ ok: false, offline: true }}),
+    speak: (text, voice = "") => apiPost("/api/voice/speak", {{ text: String(text || ""), voice: voice || undefined }}, {{ ok: false }}),
+
     mcSnapshot: () => apiGet("/api/mc/snapshot", {{ ok: true }}),
     mcExec: (cmd) => apiPost("/api/mc/exec", {{ cmd: String(cmd || "") }}, {{ ok: false }}),
     setMeshTarget: (t, p = "") => apiPost("/api/mc/exec", {{ cmd: p ? `mesh.target ${{t}} ${{p}}` : `mesh.target ${{t}}` }}, {{ ok: false }}),
