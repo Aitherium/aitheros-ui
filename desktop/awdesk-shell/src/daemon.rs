@@ -1780,7 +1780,8 @@ pub fn start_awdesk_daemon(
                     let waiting = fetch_waiting_inbox(owns_47931, &dec_clone).len();
                     if let Some(obj) = snap.as_object_mut() {
                         let existing_vram = obj
-                            .pointer("/gpu/vram_used_gb")
+                            .get("gpu")
+                            .and_then(|g| g.get("vram_used_gb"))
                             .and_then(|x| x.as_f64())
                             .unwrap_or(0.0);
                         if existing_vram <= 0.01 {
