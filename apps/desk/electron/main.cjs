@@ -2701,7 +2701,7 @@ function surfaceDecisionCardForSpeech(text, origin) {
   }
 }
 
-function sendBubble(slotId, text, { muted = false, durationMs = 0 } = {}) {
+function sendBubble(slotId, text, { muted = false, durationMs = 0, card = null } = {}) {
   const body = String(text == null ? "" : text).trim();
   if (!body) return 0;
   const targetSlot = slotId || "slot0";
@@ -2714,14 +2714,24 @@ function sendBubble(slotId, text, { muted = false, durationMs = 0 } = {}) {
   // 1:1 parity with awnix) instead of a disembodied SpeechBubbleView box floating in mid-air.
   if (encasingShell && typeof encasingShell.showBubble === "function") {
     try {
-      encasingShell.showBubble(body, ttl, {
+      const linkedCard = (card && card.id) ? card : findMatchingOpenDecisionForSpeech(body);
+      const meta = {
         agent,
         source: muted ? "voice-muted" : "voice",
         category: "speech",
-        persistent: false,
+        persistent: Boolean(linkedCard && linkedCard.id),
         autoSpeak: false,
         sounds: false,
-      });
+      };
+      if (linkedCard && linkedCard.id) {
+        meta.cardId = String(linkedCard.id);
+        if (linkedCard.title) meta.title = String(linkedCard.title);
+        if (linkedCard.summary) meta.summary = String(linkedCard.summary);
+        if (Array.isArray(linkedCard.facts) && linkedCard.facts.length) meta.facts = linkedCard.facts;
+        if (Array.isArray(linkedCard.options) && linkedCard.options.length) meta.options = linkedCard.options;
+        meta.priority = String(linkedCard.urgency || "high").toLowerCase();
+      }
+      encasingShell.showBubble(body, ttl, meta);
       if (targetSlot === "slot0" && orbWindow.orbVisible && orbWindow.orbVisible()) {
         try { orbWindow.setSpeaker(agent, body); } catch { /* cosmetic */ }
       }
@@ -4354,7 +4364,7 @@ function announceP0(card) {
   if (!plan.speak) {
     // Silent desk: the words are the whole announcement. `muted` paces the caption by
     // reading speed because there is no audio to time against (sendBubble's own rule).
-    try { sendBubble("slot0", needsYouLib.p0Line(card), { muted: true }); } catch { /* cosmetic */ }
+    try { sendBubble("slot0", needsYouLib.p0Line(card), { muted: true, card }); } catch { /* cosmetic */ }
   }
   if (plan.toast) raiseP0Toast(card);
   if (plan.speak) {

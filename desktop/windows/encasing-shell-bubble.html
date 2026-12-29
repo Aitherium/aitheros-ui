@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline';" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'self' http://127.0.0.1:* http://localhost:*; img-src data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline';" />
 <title>Aither Fairy Action Card</title>
 <link rel="stylesheet" href="./darkglass-theme.css" />
 <link rel="stylesheet" href="./shared/win-controls.css" />
@@ -287,10 +287,77 @@
   const threadBtn = document.getElementById("threadBtn");
   const snoozeBtn = document.getElementById("snoozeBtn");
   const CARD_ACTION_RE = /^(?:@[A-Za-z0-9_-]+|\/[A-Za-z0-9_.:-]+)\b|\b(?:go\s+fix|fix\s+it|fix\s+this|fix\s+the|resolve(?:\s+it|\s+this)?|investigate(?:\s+it|\s+this)?|open\s+a\s+pr|make\s+a\s+pr|create\s+a\s+pr|file\s+an?\s+issue|handle\s+it|take\s+care\s+of|repair|patch(?:\s+it|\s+this)?|deploy(?:\s+it|\s+this)?|restart(?:\s+it|\s+this)?|debug(?:\s+it|\s+this)?)\b/i;
+  const APPROVE_REPLY_RE = /^(?:approve|approved|allow|allowed|yes|yep|yeah|ok|okay|confirm|confirmed|accept|accepted|lgtm|proceed|go\s+ahead)$/i;
+  const DENY_REPLY_RE = /^(?:deny|denied|reject|rejected|no|nope|block|blocked|cancel|decline|declined|stop)$/i;
   function isCardActionDirective(text) {
     const s = String(text || "").trim();
     return Boolean(s && CARD_ACTION_RE.test(s));
   }
+  function normalizeDecisionText(text) {
+    return String(text || "").trim().toLowerCase().replace(/[.!?,]+$/g, "").trim();
+  }
+  function parseDecisionReplyIntent(text) {
+    const norm = normalizeDecisionText(text);
+    if (!norm) return "";
+    if (APPROVE_REPLY_RE.test(norm)) return "approve";
+    if (DENY_REPLY_RE.test(norm)) return "deny";
+    return "";
+  }
+  function matchDecisionOption(text, options) {
+    const list = Array.isArray(options) ? options : [];
+    const norm = normalizeDecisionText(text);
+    if (!norm || !list.length) return null;
+    for (const o of list) {
+      const k = normalizeDecisionText(o?.key);
+      const l = normalizeDecisionText(o?.label);
+      if (k && norm === k) return o;
+      if (l && norm === l) return o;
+    }
+    const intent = parseDecisionReplyIntent(norm);
+    if (intent === "approve") {
+      return list.find((o) => /^(?:approve|allow|yes|confirm|accept|ok)\b/i.test(String(o?.key || "")))
+        || list.find((o) => /^(?:approve|allow|yes|confirm|accept|ok)\b/i.test(String(o?.label || "")))
+        || null;
+    }
+    if (intent === "deny") {
+      return list.find((o) => /^(?:deny|reject|no|block|cancel|decline|stop)\b/i.test(String(o?.key || "")))
+        || list.find((o) => /^(?:deny|reject|no|block|cancel|decline|stop)\b/i.test(String(o?.label || "")))
+        || null;
+    }
+    return null;
+  }
+  async function resolvePendingDecisionTarget(payload) {
+    const p = payload || {};
+    const cid = String(p.cardId || p.card_id || "").trim();
+    if (cid) {
+      return { id: cid, options: Array.isArray(p.options) ? p.options : [] };
+    }
+    if (typeof api.getInbox !== "function") return null;
+    try {
+      const inbox = await Promise.race([
+        Promise.resolve(api.getInbox()),
+        new Promise((resolve) => setTimeout(() => resolve([]), 3000)),
+      ]);
+      const cards = Array.isArray(inbox) ? inbox.filter((c) => c && c.id && String(c.status || "open").toLowerCase() !== "answered") : [];
+      if (!cards.length) return null;
+      const hay = `${p.title || ""} ${p.text || ""} ${p.summary || ""}`.trim();
+      const idMatch = hay.match(/\bd-[a-z0-9]{4,}\b/i);
+      if (idMatch) {
+        const byId = cards.find((c) => String(c.id).toLowerCase() === idMatch[0].toLowerCase());
+        if (byId) return { id: String(byId.id), options: Array.isArray(byId.options) ? byId.options : [] };
+      }
+      const cleanHay = hay.replace(/^aither\s+needs\s+you(?:\s+now)?\s*:\s*/i, "").trim().toLowerCase();
+      if (!cleanHay) return null;
+      for (const c of cards) {
+        const t = String(c.title || "").trim().toLowerCase();
+        if (t.length >= 10 && (cleanHay.includes(t) || t.includes(cleanHay.slice(0, 48)))) {
+          return { id: String(c.id), options: Array.isArray(c.options) ? c.options : [] };
+        }
+      }
+    } catch { /* ignore inbox lookup error */ }
+    return null;
+  }
+  let suppressNextFocusStatus = false;
 
   let stepTimer = null;
   let hideTimer = null;
@@ -391,7 +458,10 @@
     if (answered && !pinned && !busy) { if (!hideTimer) scheduleHide(1200, { afterAnswer: true }); return; }
     scheduleHide(4500);
   });
-  replyIn.addEventListener("focus", () => { engaged = true; answered = false; setPinned(true); subEl.textContent = "replying · pinned"; });
+  replyIn.addEventListener("focus", () => {
+    if (suppressNextFocusStatus) { suppressNextFocusStatus = false; return; }
+    engaged = true; answered = false; setPinned(true); subEl.textContent = "replying · pinned";
+  });
   window.initAwnixWinControls?.({ closeBtnSelector: "#closeBtn", closeCmd: "bubble.close", bindCtrlW: false });
   if (!window.initAwnixWinControls) {
     document.getElementById("closeBtn").addEventListener("click", () => api.run?.("bubble.close"));
@@ -681,36 +751,93 @@
     if (fixBtn) fixBtn.disabled = true;
     appendMsg("me", text);
     history.push({ role: "user", text });
-    const isAction = isCardActionDirective(text);
-    const waitEl = appendMsg("ai", isAction ? "Dispatching autonomous fix (Copilot Fusion + agents)…" : "Thinking…", "thinking");
-    subEl.textContent = isAction ? "dispatching…" : "thinking…";
+    const p = activePayload || {};
+    const decisionIntent = parseDecisionReplyIntent(text);
+    const directOption = matchDecisionOption(text, p.options);
+    const wantsDecisionResolve = Boolean(
+      typeof api.answerCard === "function" && (directOption || (decisionIntent && (p.cardId || p.category === "speech" || p.category === "decision" || /\(G\d+\)|needs you/i.test(`${p.title || ""} ${p.text || ""}`))))
+    );
+    const isAction = !wantsDecisionResolve && isCardActionDirective(text);
+    const waitEl = appendMsg(
+      "ai",
+      wantsDecisionResolve ? `Submitting '${text}'…` : (isAction ? "Dispatching autonomous fix (Copilot Fusion + agents)…" : "Thinking…"),
+      "thinking",
+    );
+    subEl.textContent = wantsDecisionResolve ? "submitting decision…" : (isAction ? "dispatching…" : "thinking…");
+    let didAnswerCard = false;
     try {
+      if (wantsDecisionResolve) {
+        const targetCard = await resolvePendingDecisionTarget(p);
+        if (targetCard && targetCard.id) {
+          const matchedOpt = matchDecisionOption(text, targetCard.options) || directOption;
+          const submitKey = String(matchedOpt?.key || decisionIntent || "").trim();
+          const submitLbl = String(matchedOpt?.label || submitKey || text).trim();
+          if (submitKey) {
+            optsRow.querySelectorAll("button").forEach((b) => { b.disabled = true; });
+            const ok = await Promise.race([
+              Promise.resolve(api.answerCard(targetCard.id, submitKey)),
+              new Promise((resolve) => setTimeout(() => resolve("__timeout__"), 15000)),
+            ]);
+            waitEl.classList.remove("thinking");
+            if (ok === "__timeout__") {
+              waitEl.textContent = `Timed out submitting '${submitLbl}' for ${targetCard.id} — retry or open awdesk Decisions.`;
+              subEl.textContent = "! Timed out · pinned";
+              optsRow.querySelectorAll("button").forEach((b) => { b.disabled = false; });
+            } else if (ok !== false && !(ok && typeof ok === "object" && ok.ok === false)) {
+              didAnswerCard = true;
+              waitEl.textContent = `Got it — '${submitLbl}' submitted (${targetCard.id}).`;
+              history.push({ role: "assistant", text: waitEl.textContent });
+              subEl.textContent = `✓ Answered: ${submitLbl} · Closing…`;
+              answered = true;
+              engaged = false;
+              setPinned(false);
+            } else {
+              const errTxt = (ok && typeof ok === "object" && (ok.error || ok.detail)) ? ` (${String(ok.error || ok.detail).slice(0, 100)})` : "";
+              waitEl.textContent = `Couldn't submit '${submitLbl}' for ${targetCard.id}${errTxt} — use the decision button or open app.aitherium.com/decide.`;
+              history.push({ role: "assistant", text: waitEl.textContent });
+              subEl.textContent = "! Submit failed · pinned";
+              optsRow.querySelectorAll("button").forEach((b) => { b.disabled = false; });
+            }
+            return;
+          }
+        }
+        waitEl.textContent = "Thinking…";
+        subEl.textContent = "thinking…";
+      }
       if (isAction && typeof api.fixCard === "function") {
         await dispatchAutonomousFix(text, waitEl);
         return;
       }
-      const p = activePayload || {};
       const ctxHdr = p.title || p.cardId ? `Context [${p.source || "awdesk"} · ${p.host || "local"}${p.cardId ? " · " + p.cardId : ""}]: ${p.title || ""}\n` : "";
       const ctx = history.slice(-6).map((m) => `${m.role === "user" ? "User" : "Aither"}: ${m.text}`).join("\n");
       const prompt = history.length > 1
         ? `${ctxHdr}Continue this live desktop conversation directly and concisely (2-3 sentences).\n\n${ctx}\n\nRespond to the user's latest message.`
         : `${ctxHdr}${text}`;
-      const reply = await api.ask?.(prompt, true);
-      const ans = String(reply || "I didn't get a response from the local model.").trim();
+      const ansRaw = await api.ask?.(prompt, true);
+      const isObj = Boolean(ansRaw && typeof ansRaw === "object");
+      const ans = isObj
+        ? String(ansRaw.reply || ansRaw.text || ansRaw.error || "I didn't get a response from the local model.").trim()
+        : String(ansRaw || "I didn't get a response from the local model.").trim();
+      const failedAsk = (isObj && ansRaw.ok === false) || /^Local model endpoint offline|^No local Aither agent/i.test(ans);
       waitEl.classList.remove("thinking");
       waitEl.textContent = ans;
       history.push({ role: "assistant", text: ans });
-      subEl.textContent = "pinned · Enter to reply";
+      subEl.textContent = failedAsk ? "offline · pinned" : "pinned · Enter to reply";
     } catch {
       waitEl.classList.remove("thinking");
-      waitEl.textContent = "Local model unavailable — try again or open awcopilot.";
+      waitEl.textContent = "Local model unavailable — try again or open awconnect.";
       subEl.textContent = "offline · pinned";
     } finally {
       busy = false;
       sendBtn.disabled = false;
       if (fixBtn) fixBtn.disabled = false;
       cardBody.scrollTop = cardBody.scrollHeight;
-      replyIn.focus();
+      if (didAnswerCard) {
+        scheduleHide(2400, { afterAnswer: true });
+      } else {
+        suppressNextFocusStatus = true;
+        replyIn.focus();
+      }
     }
   }
 
