@@ -536,6 +536,11 @@ def resolve_bridge_action(
             "inbox": [str(lbin / "awnix-decisions")],
             "zeroauthy": [str(lbin / "awnix-a2ui-host"), "launch", "--app", "zeroauthy"],
             "salescompel": [str(lbin / "awnix-a2ui-host"), "launch", "--app", "salescompel"],
+            "gidora": [str(lbin / "awnix-open-app"), "http://127.0.0.1:8084/", "gidora-issues"],
+            "signxline": [str(lbin / "awnix-open-app"), "https://127.0.0.1:8444/", "signxline-esign"],
+            "sophidora": [str(lbin / "awnix-open-app"), "http://127.0.0.1:8086/", "sophidora-wiki"],
+            "servidora": [str(lbin / "awnix-open-app"), "http://127.0.0.1:8088/", "servidora-itsm"],
+            "occupysaas": [str(lbin / "awnix-uprize-desktop"), "--scene", "occupysaas"],
             "awcode": ["foot", "--app-id=awcode", "--title=AwCode", "-e", "bash", "-lc", "command -v awcode >/dev/null && exec awcode || exec awsh"],
             "awsh": ["foot", "--app-id=awnix-awsh", "--title=awsh", "-e", "awsh"],
             "shell": ["foot", "--app-id=awnix-awsh", "--title=awsh", "-e", "awsh"],
@@ -1131,7 +1136,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument(
         "--scene",
         default="",
-        help="Switch running Spatial Desktop scene (beadspace|globe|rolodex|workspaces|brain|extensions|backends|salescompel|zeroauthy|proton|mcp-ui|search|research|close-drawers) and exit",
+        help="Switch running Spatial Desktop scene (beadspace|globe|rolodex|workspaces|brain|extensions|backends|salescompel|zeroauthy|workos|occupysaas|gidora|signxline|sophidora|servidora|deploy|proton|mcp-ui|search|research|close-drawers) and exit",
     )
     ap.add_argument(
         "--native-fallback",
@@ -1492,12 +1497,14 @@ EXTENSIONS_MODULE = "awnix_extensions_api"
 ENTERPRISE_MODULE = "awnix_enterprise_stack"
 BACKENDS_MODULE = "awnix_backends_api"
 WORKOS_MODULE = "awnix_workos_bridge"
+OCCUPYSAAS_MODULE = "awnix_occupysaas_suite"
 PLATFORM_API_PREFIXES = (
     "/api/extensions",
     "/api/posture",
     "/api/brain/",
     "/api/enterprise/",
     "/api/workos/",
+    "/api/occupysaas/",
     "/api/search/",
     "/api/research/",
     "/api/browse",
@@ -3141,7 +3148,156 @@ def platform_route(
         wos = _platform_route_workos(m, path, query, body)
         if wos is not None:
             return wos
+
+    # ── OccupySaaS 6-App Business Suite & Multi-Engine Deploy (awrun / AitherComet / AitherZero / Quadlets) ──
+    if path.startswith("/api/occupysaas/"):
+        occ = _platform_route_occupysaas(m, path, query, body)
+        if occ is not None:
+            return occ
     return 404, {"ok": False, "error": "not_found", "path": path, "method": m}
+
+
+def _platform_route_occupysaas(
+    m: str,
+    path: str,
+    query: Dict[str, List[str]],
+    body: Dict[str, Any],
+) -> Optional[Tuple[int, Dict[str, Any]]]:
+    """Route /api/occupysaas/* requests to awnix_occupysaas_suite (live apps + local ledger + deploy)."""
+    def q1(name: str, default: str = "") -> str:
+        vals = query.get(name) or []
+        return str(vals[0] if vals else default)
+
+    def _call(fn_name: str, named: Optional[Dict[str, Any]] = None) -> Tuple[int, Dict[str, Any]]:
+        inv = platform_invoke(OCCUPYSAAS_MODULE, (fn_name,), named=named or {})
+        code, res = _platform_payload(inv)
+        if isinstance(res, dict) and not res.get("ok") and code == 200:
+            code = 400
+        return code, res
+
+    if path == "/api/occupysaas/status" and m == "GET":
+        return _call("get_suite_status", {"org": q1("org") or None})
+
+    if path == "/api/occupysaas/integrations/wire" and m == "POST":
+        org = str(body.get("org") or "acme").strip().lower()
+        if not _SAFE_ORG_RE.fullmatch(org):
+            return 400, {"ok": False, "error": "invalid_org"}
+        return _call("wire_business_integrations", {
+            "org": org,
+            "integrations": body.get("integrations") if isinstance(body.get("integrations"), dict) else body,
+            "dry_run": bool(body.get("dry_run", False)),
+        })
+
+    if path == "/api/occupysaas/deploy" and m == "POST":
+        org = str(body.get("org") or "acme").strip().lower()
+        if not _SAFE_ORG_RE.fullmatch(org):
+            return 400, {"ok": False, "error": "invalid_org"}
+        raw_apps = body.get("apps")
+        apps_list = [str(a).strip().lower() for a in raw_apps] if isinstance(raw_apps, list) else None
+        return _call("deploy_suite", {
+            "org": org,
+            "bundle": str(body.get("bundle") or "full-suite"),
+            "apps": apps_list,
+            "engine": str(body.get("engine") or "auto"),
+            "integrations": body.get("integrations") if isinstance(body.get("integrations"), dict) else None,
+            "comet_url": str(body.get("comet_url") or ""),
+            "start_services": bool(body.get("start_services", False)),
+            "dry_run": body.get("dry_run", True) is not False,
+        })
+
+    if path == "/api/occupysaas/deploy/jobs" and m == "GET":
+        lim, err_lim = _safe_int_param(q1("limit"), 25, min_val=1, max_val=100, field="limit")
+        if err_lim is not None:
+            return err_lim
+        return _call("list_deploy_jobs", {"limit": lim})
+
+    if path.startswith("/api/occupysaas/apps/") and path.endswith("/control") and m == "POST":
+        app_id = path[len("/api/occupysaas/apps/"):-len("/control")].strip("/")
+        if not _SAFE_TOKEN_RE.fullmatch(app_id):
+            return 400, {"ok": False, "error": "invalid_app_id"}
+        return _call("control_suite_app", {
+            "app_id": app_id,
+            "action": str(body.get("action") or "status"),
+        })
+
+    if path == "/api/occupysaas/seed" and m == "POST":
+        org = str(body.get("org") or "acme").strip().lower()
+        if not _SAFE_ORG_RE.fullmatch(org):
+            return 400, {"ok": False, "error": "invalid_org"}
+        return _call("seed_occupysaas_workos_demo", {"org": org})
+
+    if path == "/api/occupysaas/sync-nexus" and m == "POST":
+        return _call("sync_record_to_nexus", {
+            "app_id": str(body.get("app") or body.get("app_id") or ""),
+            "record_id": str(body.get("record_id") or body.get("id") or ""),
+        })
+
+    # Gidora (Jira Cloud REST parity)
+    if path == "/api/occupysaas/gidora/issues":
+        if m == "GET":
+            return _call("gidora_list_issues", {
+                "status": q1("status") or None,
+                "project": q1("project") or None,
+            })
+        if m == "POST":
+            return _call("gidora_create_issue", {"payload": body})
+    if path.startswith("/api/occupysaas/gidora/issues/") and m == "PATCH":
+        iid = path[len("/api/occupysaas/gidora/issues/"):].strip("/")
+        if not _SAFE_ID_RE.fullmatch(iid) or "/" in iid:
+            return 400, {"ok": False, "error": "invalid_issue_id"}
+        return _call("gidora_update_issue", {"issue_id": iid, "patch": body})
+
+    # SignXLine (DocuSign eSignature REST parity)
+    if path == "/api/occupysaas/signxline/envelopes":
+        if m == "GET":
+            return _call("signxline_list_envelopes", {"status": q1("status") or None})
+        if m == "POST":
+            return _call("signxline_create_envelope", {"payload": body})
+    if path == "/api/occupysaas/signxline/from-deal" and m == "POST":
+        return _call("signxline_create_from_deal", {
+            "deal_id": str(body.get("deal_id") or ""),
+            "recipient_name": str(body.get("recipient_name") or ""),
+            "recipient_email": str(body.get("recipient_email") or ""),
+        })
+    if path.startswith("/api/occupysaas/signxline/envelopes/") and m == "PATCH":
+        eid = path[len("/api/occupysaas/signxline/envelopes/"):].strip("/")
+        if not _SAFE_ID_RE.fullmatch(eid) or "/" in eid:
+            return 400, {"ok": False, "error": "invalid_envelope_id"}
+        return _call("signxline_update_envelope", {"envelope_id": eid, "patch": body})
+
+    # Sophidora (Confluence Wiki parity)
+    if path == "/api/occupysaas/sophidora/pages":
+        if m == "GET":
+            return _call("sophidora_list_pages", {"space_key": q1("space_key") or None})
+        if m == "POST":
+            return _call("sophidora_create_page", {"payload": body})
+    if path.startswith("/api/occupysaas/sophidora/pages/") and m == "PATCH":
+        pid = path[len("/api/occupysaas/sophidora/pages/"):].strip("/")
+        if not _SAFE_ID_RE.fullmatch(pid) or "/" in pid:
+            return 400, {"ok": False, "error": "invalid_page_id"}
+        return _call("sophidora_update_page", {"page_id": pid, "patch": body})
+
+    # Servidora (ServiceNow ITSM Table API parity)
+    if path == "/api/occupysaas/servidora/incidents":
+        if m == "GET":
+            return _call("servidora_list_incidents", {"state": q1("state") or None})
+        if m == "POST":
+            return _call("servidora_create_incident", {"payload": body})
+    if path.startswith("/api/occupysaas/servidora/incidents/") and path.endswith("/escalate") and m == "POST":
+        inc_id = path[len("/api/occupysaas/servidora/incidents/"):-len("/escalate")].strip("/")
+        if not _SAFE_ID_RE.fullmatch(inc_id) or "/" in inc_id:
+            return 400, {"ok": False, "error": "invalid_incident_id"}
+        return _call("servidora_escalate_to_gidora", {
+            "incident_id": inc_id,
+            "project": str(body.get("project") or "ITSM"),
+        })
+    if path.startswith("/api/occupysaas/servidora/incidents/") and m == "PATCH":
+        inc_id = path[len("/api/occupysaas/servidora/incidents/"):].strip("/")
+        if not _SAFE_ID_RE.fullmatch(inc_id) or "/" in inc_id:
+            return 400, {"ok": False, "error": "invalid_incident_id"}
+        return _call("servidora_update_incident", {"incident_id": inc_id, "patch": body})
+
+    return None
 
 
 def _platform_route_workos(

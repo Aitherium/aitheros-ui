@@ -1243,6 +1243,49 @@ def get_beadspace_enterprise_graph(home: Optional[Any] = None) -> Dict[str, Any]
         if brain_items is not None and d.get("nexus_synced_at"):
             edges.append({"from": "brain:company", "to": nid, "kind": "indexed"})
 
+    # Merge OccupySaaS 6-app suite items (Gidora issues, SignXLine envelopes, Sophidora pages, Servidora incidents)
+    try:
+        import awnix_occupysaas_suite as _occ  # type: ignore
+        s_items = _occ.get_suite_beadspace_items(home=home_dir)
+        for iss in s_items.get("gidora_issues") or []:
+            iid = f"gidora:{iss.get('issue_key') or iss.get('id')}"
+            nodes.append({
+                "id": iid, "title": f"{iss.get('issue_key')}: {iss.get('title')}",
+                "cluster": "occupysaas:gidora", "status": "done" if iss.get("status") == "done" else ("in_progress" if iss.get("status") in ("in_progress", "in_review") else "open"),
+                "assignee": iss.get("assignee") or None, "source": "gidora", "kind": "issue",
+            })
+            if iss.get("linked_deal_id"):
+                edges.append({"from": f"deal:{iss.get('linked_deal_id')}", "to": iid, "kind": "tracks"})
+        for env in s_items.get("signxline_envelopes") or []:
+            eid = f"signxline:{env.get('id')}"
+            nodes.append({
+                "id": eid, "title": str(env.get("title") or "Envelope"),
+                "cluster": "occupysaas:signxline", "status": "done" if env.get("status") == "signed" else "in_progress",
+                "assignee": env.get("recipient_name") or None, "source": "signxline", "kind": "envelope",
+            })
+            if env.get("linked_deal_id"):
+                edges.append({"from": f"deal:{env.get('linked_deal_id')}", "to": eid, "kind": "contract"})
+        for pg in s_items.get("sophidora_pages") or []:
+            pid = f"sophidora:{pg.get('id')}"
+            nodes.append({
+                "id": pid, "title": f"[{pg.get('space_key')}] {pg.get('title')}",
+                "cluster": "occupysaas:sophidora", "status": "open", "assignee": pg.get("author") or None,
+                "source": "sophidora", "kind": "wiki",
+            })
+        for inc in s_items.get("servidora_incidents") or []:
+            inc_id = f"servidora:{inc.get('number') or inc.get('id')}"
+            nodes.append({
+                "id": inc_id, "title": f"{inc.get('number')} ({inc.get('priority')}): {inc.get('short_description')}",
+                "cluster": "occupysaas:servidora", "status": "done" if inc.get("state") in ("resolved", "closed") else "in_progress",
+                "assignee": inc.get("assigned_to") or None, "source": "servidora", "kind": "incident",
+            })
+            if inc.get("linked_gidora_key"):
+                edges.append({"from": inc_id, "to": f"gidora:{inc.get('linked_gidora_key')}", "kind": "escalated"})
+            if inc.get("linked_kb_page_id"):
+                edges.append({"from": inc_id, "to": f"sophidora:{inc.get('linked_kb_page_id')}", "kind": "runbook"})
+    except Exception:
+        pass
+
     agents = _agent_summary()
     for name in agents["registered"]:
         nodes.append({
