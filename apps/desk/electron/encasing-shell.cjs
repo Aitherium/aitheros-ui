@@ -306,15 +306,21 @@ function postJson(url, payload, headers = {}, timeoutMs = 18000) {
   return new Promise((resolve, reject) => {
     const u = new URL(url);
     const mod = u.protocol === "https:" ? https : http;
+    const isLoopback = u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "::1" || u.hostname === "[::1]";
     const body = Buffer.from(JSON.stringify(payload), "utf8");
-    const req = mod.request({
+    const reqOpts = {
       hostname: u.hostname,
       port: u.port || (u.protocol === "https:" ? 443 : 80),
       path: u.pathname + u.search,
       method: "POST",
       timeout: timeoutMs,
       headers: { "Content-Type": "application/json", "Content-Length": body.length, ...headers },
-    }, (res) => {
+    };
+    if (u.protocol === "https:" && isLoopback) {
+      // Local AitherNet loopback services (e.g. MicroScheduler :8150) present the internal CA cert.
+      reqOpts.rejectUnauthorized = false;
+    }
+    const req = mod.request(reqOpts, (res) => {
       let out = "";
       res.on("data", (c) => { out += c; });
       res.on("end", () => {
@@ -4151,14 +4157,41 @@ function createEncasingShell({
         return [];
       }
     };
+    const loadWidgetRail = () => {
+      for (const p of [
+        path.join(rootDir, "..", "..", "desktop", "windows", "widget-rail-win.cjs"),
+        path.join(__dirname, "..", "..", "..", "desktop", "windows", "widget-rail-win.cjs"),
+      ]) {
+        try { if (fs.existsSync(p)) return require(p); } catch { /* ignore */ }
+      }
+      return null;
+    };
     const broadcastWidgets = (items) => {
       try {
         if (topWin && !topWin.isDestroyed()) topWin.webContents.send("aither-shell:widgets-changed", items);
       } catch { /* ignore */ }
     };
-    ipcMain.handle("aither-shell:widgets-get", () => readWidgetRailItems());
-    ipcMain.handle("aither-shell:widgets-undo", () => {
+    ipcMain.handle("aither-shell:widgets-get", async () => {
       try {
+        const mod = loadWidgetRail();
+        if (mod && typeof mod.evaluateAll === "function") {
+          const live = await mod.evaluateAll();
+          if (Array.isArray(live)) return live;
+        }
+      } catch { /* fall back to local widget rail file */ }
+      return readWidgetRailItems();
+    });
+    ipcMain.handle("aither-shell:widgets-undo", async () => {
+      try {
+        const mod = loadWidgetRail();
+        if (mod && typeof mod.undoLastChange === "function") {
+          const res = mod.undoLastChange();
+          if (res && res.ok && typeof mod.evaluateAll === "function") {
+            const items = await mod.evaluateAll();
+            broadcastWidgets(items);
+          }
+          return res;
+        }
         if (process.platform === "linux") {
           const wrBin = findLinuxBinary("awnix-widget-rail", { homeDir });
           if (wrBin) {
@@ -4430,40 +4463,6 @@ function createEncasingShell({
     ipcMain.handle("aither-shell:swarm-dispatch", async (_e, opts = {}) => {
       try {
         return await edgeSwarm.dispatchSwarm(opts && typeof opts === "object" ? opts : {});
-      } catch (err) {
-        return { ok: false, error: String(err?.message || err) };
-      }
-    });
-    const loadWidgetRail = () => {
-      for (const p of [
-        path.join(rootDir, "..", "..", "desktop", "windows", "widget-rail-win.cjs"),
-        path.join(__dirname, "..", "..", "..", "desktop", "windows", "widget-rail-win.cjs"),
-      ]) {
-        try { if (fs.existsSync(p)) return require(p); } catch { /* ignore */ }
-      }
-      return null;
-    };
-    ipcMain.handle("aither-shell:widgets-get", async () => {
-      try {
-        const mod = loadWidgetRail();
-        if (!mod || typeof mod.evaluateAll !== "function") return [];
-        return await mod.evaluateAll();
-      } catch {
-        return [];
-      }
-    });
-    ipcMain.handle("aither-shell:widgets-undo", async () => {
-      try {
-        const mod = loadWidgetRail();
-        if (!mod || typeof mod.undoLastChange !== "function") return { ok: false, error: "widget_rail_unavailable" };
-        const res = mod.undoLastChange();
-        if (res && res.ok && typeof mod.evaluateAll === "function") {
-          const items = await mod.evaluateAll();
-          if (topWin && !topWin.isDestroyed()) {
-            try { topWin.webContents.send("aither-shell:widgets-changed", items); } catch { /* ignore */ }
-          }
-        }
-        return res;
       } catch (err) {
         return { ok: false, error: String(err?.message || err) };
       }
@@ -5075,6 +5074,8 @@ function createEncasingShell({
       }
       const endpoints = [
         { url: "http://127.0.0.1:8126/v1/chat/completions", model: "aitherzeal-35b" },
+        { url: "https://127.0.0.1:8150/v1/chat/completions", model: "aitherzeal-35b" },
+        { url: "http://127.0.0.1:8150/v1/chat/completions", model: "aitherzeal-35b" },
         { url: "http://127.0.0.1:8098/v1/chat/completions", model: "bonsai2.5-27b-5090" },
         { url: "http://127.0.0.1:10000/v1/chat/completions", model: "bonsai-selfhost" },
         { url: "http://127.0.0.1:8000/v1/chat/completions", model: "aither-orchestrator" },

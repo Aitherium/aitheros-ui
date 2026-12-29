@@ -878,6 +878,7 @@ fn ask_local_agent(prompt: &str) -> Value {
         .unwrap_or_default();
 
     let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(2))
         .timeout(Duration::from_secs(45))
         .build();
 
@@ -904,21 +905,34 @@ fn ask_local_agent(prompt: &str) -> Value {
 
     for (url, model) in [
         ("http://127.0.0.1:8126/v1/chat/completions", "aitherzeal-35b"),
+        ("http://127.0.0.1:8150/v1/chat/completions", "aitherzeal-35b"),
         ("http://127.0.0.1:10000/v1/chat/completions", "aither-orchestrator"),
         ("http://127.0.0.1:11434/v1/chat/completions", "aither"),
     ] {
-        if let Ok(resp) = agent.post(url).set("Content-Type", "application/json").send_json(json!({
-            "model": model,
-            "messages": [
-                { "role": "system", "content": "You are Aither, the Prime Spirit and local-first orchestrator of AitherOS. Be concise, direct, and sharp." },
-                { "role": "user", "content": prompt }
-            ],
-            "temperature": 0.4,
-            "max_tokens": 512
-        })) {
+        if let Ok(resp) = agent
+            .post(url)
+            .set("Content-Type", "application/json")
+            .set("X-Priority", "critical")
+            .set("X-Caller-Priority", "0")
+            .set("X-Caller-Source", "awdesk-bubble")
+            .send_json(json!({
+                "model": model,
+                "messages": [
+                    { "role": "system", "content": "You are Aither, the Prime Spirit and local-first orchestrator of AitherOS. Be concise, direct, and sharp." },
+                    { "role": "user", "content": prompt }
+                ],
+                "temperature": 0.4,
+                "max_tokens": 512,
+                "chat_template_kwargs": { "enable_thinking": false },
+                "reasoning_budget": 0
+            }))
+        {
             if let Ok(v) = resp.into_json::<Value>() {
                 if let Some(txt) = v.pointer("/choices/0/message/content").and_then(|x| x.as_str()) {
-                    return json!({ "ok": true, "reply": txt, "text": txt, "backend": url });
+                    let clean = txt.trim();
+                    if !clean.is_empty() {
+                        return json!({ "ok": true, "reply": clean, "text": clean, "backend": url });
+                    }
                 }
             }
         }
