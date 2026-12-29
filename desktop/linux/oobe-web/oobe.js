@@ -365,11 +365,9 @@
       backBtn.disabled = state.finishing;
     }
     if (nextBtn) {
-      const tier = getActiveTierObj();
-      if (state.step === STAGES.length - 1) {
-        nextBtn.textContent = state.finishing ? "Launching…" : tier.cta || `Enter ${tier.name} →`;
-        nextBtn.className = "btn btn-launch";
-      } else {
+      const isFinal = state.step === STAGES.length - 1;
+      nextBtn.classList.toggle("hidden", isFinal);
+      if (!isFinal) {
         nextBtn.textContent = state.step === 0 ? "Get Started →" : "Continue →";
         nextBtn.className = "btn btn-primary";
       }
@@ -1905,7 +1903,7 @@
       {
         label: "Local Computer Account",
         val: state.displayName || state.system.username,
-        sub: `@${state.system.username}@${state.system.hostname} · ${roleObj.title} · ${state.timezone}`,
+        sub: `${state.system.username}@${state.system.hostname} · ${roleObj.title} · ${state.timezone}`,
         editStep: 2,
       },
       {
