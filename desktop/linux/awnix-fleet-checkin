@@ -64,6 +64,14 @@ DEFAULT_UPRIZEOS_WEB_TAR_URL = (
 )
 DEFAULT_UPRIZEOS_WEB_SHA_URL = f"{DEFAULT_UPRIZEOS_WEB_TAR_URL}.sha256"
 UPRIZEOS_WEB_DIR_NAME = "uprizeos-web"
+DEFAULT_ARTCRAFT_LINUX_TAR_URL = (
+    "https://github.com/Aitherium/aitheros-ui/releases/download/artcraft-linux-latest/artcraft-linux-x86_64.tar.gz"
+)
+DEFAULT_ARTCRAFT_LINUX_SHA_URL = f"{DEFAULT_ARTCRAFT_LINUX_TAR_URL}.sha256"
+ARTCRAFT_WRAPPER_CONTENT = (
+    "#!/usr/bin/env bash\n"
+    'exec "$HOME/.local/opt/artcraft-app/squashfs-root/AppRun" "$@"\n'
+)
 DEFAULT_DESK_NIGHTLY_MANIFEST_URL = (
     "https://github.com/Aitherium/aitheros-ui/releases/download/desk-nightly-latest/awdesk-overlay.json"
 )
@@ -2494,6 +2502,11 @@ def load_config(
         "uprizeos_web_url": DEFAULT_UPRIZEOS_WEB_TAR_URL,
         "uprizeos_web_sha_url": "",
         "uprizeos_web_local_dir": "",
+        "artcraft_native_enabled": True,
+        "artcraft_native_url": DEFAULT_ARTCRAFT_LINUX_TAR_URL,
+        "artcraft_native_sha_url": "",
+        "artcraft_native_tar_path": "",
+        "artcraft_native_timeout_s": 180,
         "desk_asset_enabled": True,
         "desk_channel": "auto",
         "desk_manifest_url": "",
@@ -2527,6 +2540,11 @@ def load_config(
             "uprizeos_web_url",
             "uprizeos_web_sha_url",
             "uprizeos_web_local_dir",
+            "artcraft_native_enabled",
+            "artcraft_native_url",
+            "artcraft_native_sha_url",
+            "artcraft_native_tar_path",
+            "artcraft_native_timeout_s",
             "desk_asset_enabled",
             "desk_channel",
             "desk_manifest_url",
@@ -2556,6 +2574,11 @@ def load_config(
         "uprizeos_web_url",
         "uprizeos_web_sha_url",
         "uprizeos_web_local_dir",
+        "artcraft_native_enabled",
+        "artcraft_native_url",
+        "artcraft_native_sha_url",
+        "artcraft_native_tar_path",
+        "artcraft_native_timeout_s",
         "desk_asset_enabled",
         "desk_channel",
         "desk_manifest_url",
@@ -2577,6 +2600,18 @@ def load_config(
         cfg["uprizeos_web_enabled"] = False
     elif env_uweb in ("1", "true", "yes", "on"):
         cfg["uprizeos_web_enabled"] = True
+
+    env_art_en = (os.environ.get("AITHER_ARTCRAFT_NATIVE_ENABLED") or "").strip().lower()
+    if env_art_en in ("0", "false", "no", "off"):
+        cfg["artcraft_native_enabled"] = False
+    elif env_art_en in ("1", "true", "yes", "on"):
+        cfg["artcraft_native_enabled"] = True
+    if os.environ.get("AITHER_ARTCRAFT_NATIVE_URL"):
+        cfg["artcraft_native_url"] = os.environ["AITHER_ARTCRAFT_NATIVE_URL"].strip()
+    if os.environ.get("AITHER_ARTCRAFT_NATIVE_SHA_URL"):
+        cfg["artcraft_native_sha_url"] = os.environ["AITHER_ARTCRAFT_NATIVE_SHA_URL"].strip()
+    if os.environ.get("AITHER_ARTCRAFT_NATIVE_TAR_PATH"):
+        cfg["artcraft_native_tar_path"] = os.environ["AITHER_ARTCRAFT_NATIVE_TAR_PATH"].strip()
 
     env_desk_en = (os.environ.get("AITHER_DESK_ASSET_ENABLED") or "").strip().lower()
     if env_desk_en in ("0", "false", "no", "off"):
@@ -4065,6 +4100,629 @@ def sync_uprizeos_web(
         "unchanged_count": unchanged_count,
         "file_count": len(files_map),
         "bundle_digest": digest,
+        "preserved_existing": True,
+    }
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(262144)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _is_wsl_kernel() -> bool:
+    try:
+        rel = Path("/proc/sys/kernel/osrelease").read_text(encoding="utf-8", errors="ignore").lower()
+        return "microsoft" in rel or "wsl" in rel
+    except OSError:
+        return False
+
+
+def _ensure_artcraft_wrapper_and_icons(h: Path, dst_dir: Path, *, dry_run: bool = False) -> List[str]:
+    """Ensure portable ``$HOME`` ``~/.local/bin/artcraft`` wrapper and hicolor icons match ``dst_dir``."""
+    changed: List[str] = []
+    wrapper = h / ".local" / "bin" / "artcraft"
+    want_bytes = ARTCRAFT_WRAPPER_CONTENT.encode("utf-8")
+    need_wrapper = True
+    try:
+        if wrapper.is_file() and not wrapper.is_symlink():
+            if wrapper.read_bytes() == want_bytes and os.access(wrapper, os.X_OK):
+                need_wrapper = False
+    except OSError:
+        need_wrapper = True
+    if need_wrapper:
+        changed.append("bin/artcraft")
+        if not dry_run:
+            if wrapper.is_symlink():
+                wrapper.unlink(missing_ok=True)
+            _atomic_write_bytes(wrapper, want_bytes, mode=0o755)
+
+    for size in ("32x32", "128x128", "256x256@2"):
+        src_icon = dst_dir / "usr" / "share" / "icons" / "hicolor" / size / "apps" / "artcraft.png"
+        if not src_icon.is_file():
+            continue
+        dst_icon = h / ".local" / "share" / "icons" / "hicolor" / size / "apps" / "artcraft.png"
+        try:
+            src_bytes = src_icon.read_bytes()
+            if dst_icon.is_file() and dst_icon.read_bytes() == src_bytes:
+                continue
+        except OSError:
+            continue
+        changed.append(f"icons/{size}/artcraft.png")
+        if not dry_run:
+            _atomic_write_bytes(dst_icon, src_bytes, mode=0o644)
+    return changed
+
+
+def _safe_extract_appdir_tar_gz(tar_path: Path, staging_dir: Path) -> int:
+    """Safely extract a portable Linux AppDir ``.tar.gz`` into *staging_dir* preserving relative symlinks and modes."""
+    staging_resolved = staging_dir.resolve()
+    extracted_count = 0
+    with tarfile.open(tar_path, "r:gz") as tf:
+        members = tf.getmembers()
+        raw_names = [m.name.lstrip("./") for m in members if m.name and m.name not in (".", "./")]
+        strip_prefix = ""
+        if raw_names:
+            first_segs = {n.split("/", 1)[0] for n in raw_names if n}
+            if len(first_segs) == 1:
+                top = next(iter(first_segs))
+                if top == "squashfs-root" and all(n == top or n.startswith(f"{top}/") for n in raw_names):
+                    strip_prefix = f"{top}/"
+
+        deferred_links: List[Tuple[str, Path, str]] = []
+        for m in members:
+            if m.isdev() or m.ischr() or m.isblk() or m.isfifo():
+                raise ValueError(f"Unsafe special file in archive: {m.name}")
+            raw = m.name.lstrip("./")
+            if not raw or raw == ".":
+                continue
+            if strip_prefix:
+                if raw == strip_prefix.rstrip("/"):
+                    continue
+                if not raw.startswith(strip_prefix):
+                    raise ValueError(f"Unexpected member outside strip prefix: {m.name}")
+                rel = raw[len(strip_prefix):]
+            else:
+                rel = raw
+            if not rel:
+                continue
+            rel_posix = Path(rel)
+            if rel_posix.is_absolute() or ".." in rel_posix.parts or rel.startswith("/"):
+                raise ValueError(f"Unsafe path traversal in archive: {m.name}")
+            target = staging_dir / rel_posix
+            parent_resolved = target.parent.resolve()
+            try:
+                parent_resolved.relative_to(staging_resolved)
+            except ValueError as exc:
+                raise ValueError(f"Escaped staging dir in archive: {m.name}") from exc
+
+            if m.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+                os.chmod(target, 0o755)
+            elif m.isfile():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                src_fh = tf.extractfile(m)
+                if src_fh is None:
+                    continue
+                with src_fh, target.open("wb") as out_fh:
+                    shutil.copyfileobj(src_fh, out_fh, length=262144)
+                mode = (m.mode & 0o777) or 0o644
+                os.chmod(target, mode | 0o600)
+                extracted_count += 1
+            elif m.issym():
+                link_tgt = m.linkname or ""
+                if not link_tgt or link_tgt.startswith("/"):
+                    raise ValueError(f"Unsafe absolute symlink in archive: {m.name} -> {link_tgt}")
+                # Verify link target does not escape staging_dir
+                resolved_link = Path(os.path.normpath(str(target.parent / link_tgt))).resolve()
+                try:
+                    resolved_link.relative_to(staging_resolved)
+                except ValueError as exc:
+                    raise ValueError(f"Symlink escapes staging dir: {m.name} -> {link_tgt}") from exc
+                deferred_links.append(("sym", target, link_tgt))
+                extracted_count += 1
+            elif m.islnk():
+                link_raw = (m.linkname or "").lstrip("./")
+                if strip_prefix and link_raw.startswith(strip_prefix):
+                    link_raw = link_raw[len(strip_prefix):]
+                link_p = Path(link_raw)
+                if not link_raw or link_p.is_absolute() or ".." in link_p.parts:
+                    raise ValueError(f"Unsafe hardlink in archive: {m.name} -> {m.linkname}")
+                resolved_hard = (staging_dir / link_p).resolve()
+                try:
+                    resolved_hard.relative_to(staging_resolved)
+                except ValueError as exc:
+                    raise ValueError(f"Hardlink escapes staging dir: {m.name} -> {m.linkname}") from exc
+                deferred_links.append(("hard", target, str(staging_dir / link_p)))
+                extracted_count += 1
+            else:
+                raise ValueError(f"Unsupported tar entry type: {m.name}")
+
+        for kind, target, link_tgt in deferred_links:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists() or target.is_symlink():
+                target.unlink()
+            if kind == "sym":
+                os.symlink(link_tgt, target)
+            else:
+                os.link(link_tgt, target)
+
+    app_run = staging_dir / "AppRun"
+    native_elf = staging_dir / "usr" / "bin" / "artcraft"
+    if not app_run.is_file() or not native_elf.is_file():
+        raise ValueError("Refusing AppDir swap: missing AppRun or usr/bin/artcraft")
+    os.chmod(app_run, 0o755)
+    os.chmod(native_elf, 0o755)
+    os.chmod(staging_dir, 0o755)
+    return extracted_count
+
+
+def _atomic_swap_appdir(staging_dir: Path, dst_dir: Path) -> None:
+    """Atomically swap *staging_dir* into *dst_dir* with backup-and-rollback safety."""
+    dst_dir.parent.mkdir(parents=True, exist_ok=True)
+    backup: Optional[Path] = None
+    if dst_dir.is_symlink():
+        dst_dir.unlink()
+        os.replace(staging_dir, dst_dir)
+    elif dst_dir.exists():
+        backup = dst_dir.parent / f".{dst_dir.name}.bak.{os.getpid()}.{time.monotonic_ns()}"
+        os.replace(dst_dir, backup)
+        try:
+            os.replace(staging_dir, dst_dir)
+        except Exception:
+            if backup.exists() and not dst_dir.exists():
+                os.replace(backup, dst_dir)
+            raise
+        shutil.rmtree(backup, ignore_errors=True)
+    else:
+        os.replace(staging_dir, dst_dir)
+
+
+def sync_artcraft_native(
+    home: Path,
+    *,
+    dry_run: bool = False,
+    enabled: bool = True,
+    allow_remote: bool = True,
+    tar_url: str = DEFAULT_ARTCRAFT_LINUX_TAR_URL,
+    sha_url: Optional[str] = None,
+    local_tar_path: Optional[Path] = None,
+    timeout_s: int = 180,
+    http_opener: Optional[Callable[[urllib.request.Request, float], Any]] = None,
+    arch: Optional[str] = None,
+    is_root: Optional[bool] = None,
+    is_wsl: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Atomically converge the native ArtCraft Studio AppDir (``~/.local/opt/artcraft-app/squashfs-root``).
+
+    Guarantees portable ``$HOME`` ``~/.local/bin/artcraft`` + hicolor icons whenever the native AppDir is
+    installed, skips root/WSL2/non-x86_64 hosts cleanly, verifies SHA-256 before extraction, and never
+    modifies or removes an existing installation on offline/404/checksum/archive errors.
+    """
+    h = _home(home)
+    dst_dir = h / ".local" / "opt" / "artcraft-app" / "squashfs-root"
+    app_run = dst_dir / "AppRun"
+    native_elf = dst_dir / "usr" / "bin" / "artcraft"
+    meta_path = h / ".local" / "share" / "awnix" / ".artcraft-native-state.json"
+    preserved_existing = app_run.is_file() and native_elf.is_file()
+
+    if not enabled:
+        return {
+            "mode": "disabled",
+            "status": "disabled",
+            "dest": str(dst_dir),
+            "changed": False,
+            "changed_files": [],
+            "preserved_existing": preserved_existing,
+        }
+
+    machine = (arch if arch is not None else os.uname().machine).strip().lower()
+    if machine not in ("x86_64", "amd64"):
+        return {
+            "mode": "skipped",
+            "status": "skipped_unsupported_arch",
+            "arch": machine,
+            "dest": str(dst_dir),
+            "changed": False,
+            "changed_files": [],
+            "preserved_existing": preserved_existing,
+        }
+
+    eff_wsl = _is_wsl_kernel() if is_wsl is None else bool(is_wsl)
+    if eff_wsl:
+        return {
+            "mode": "skipped",
+            "status": "skipped_headless_wsl",
+            "dest": str(dst_dir),
+            "changed": False,
+            "changed_files": [],
+            "preserved_existing": preserved_existing,
+        }
+
+    eff_root = (os.geteuid() == 0) if is_root is None else bool(is_root)
+    if eff_root:
+        return {
+            "mode": "skipped",
+            "status": "skipped_root",
+            "dest": str(dst_dir),
+            "changed": False,
+            "changed_files": [],
+            "preserved_existing": preserved_existing,
+        }
+
+    support_changed: List[str] = []
+    if preserved_existing:
+        support_changed = _ensure_artcraft_wrapper_and_icons(h, dst_dir, dry_run=dry_run)
+
+    # 1. Optional local tarball override (for AitherMesh push or offline staging)
+    tar_path_cand: Optional[Path] = None
+    env_tar_path = (os.environ.get("AITHER_ARTCRAFT_NATIVE_TAR_PATH") or "").strip()
+    if local_tar_path is not None:
+        p = Path(local_tar_path).expanduser()
+        if p.is_file():
+            tar_path_cand = p.resolve()
+    elif env_tar_path:
+        p = Path(env_tar_path).expanduser()
+        if p.is_file():
+            tar_path_cand = p.resolve()
+
+    if tar_path_cand is not None:
+        got_sha = _sha256_file(tar_path_cand)
+        sidecar = Path(f"{tar_path_cand}.sha256")
+        if sidecar.is_file():
+            expected_local = _parse_sha256_text(sidecar.read_text(encoding="utf-8", errors="replace"))
+            if expected_local and expected_local != got_sha:
+                return {
+                    "mode": "local",
+                    "status": "error",
+                    "source": str(tar_path_cand),
+                    "dest": str(dst_dir),
+                    "changed": False,
+                    "changed_files": [],
+                    "preserved_existing": preserved_existing,
+                    "error": f"sha256_mismatch expected={expected_local[:12]} got={got_sha[:12]}",
+                }
+        meta = _read_json_dict(meta_path)
+        if preserved_existing and meta.get("tar_sha256") == got_sha and meta.get("binary_sha256") == _sha256_file(native_elf):
+            return {
+                "mode": "local",
+                "status": "converged" if support_changed else "up_to_date",
+                "source": str(tar_path_cand),
+                "sha256": got_sha,
+                "binary_sha256": meta.get("binary_sha256"),
+                "dest": str(dst_dir),
+                "changed": bool(support_changed),
+                "changed_files": support_changed,
+                "preserved_existing": True,
+            }
+        if dry_run:
+            return {
+                "mode": "local",
+                "status": "would_converge",
+                "source": str(tar_path_cand),
+                "sha256": got_sha,
+                "dest": str(dst_dir),
+                "changed": True,
+                "changed_files": [*support_changed, "opt/artcraft-app/squashfs-root"],
+                "preserved_existing": preserved_existing,
+            }
+        dst_dir.parent.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=".artcraft-staging.", dir=str(dst_dir.parent)))
+        try:
+            file_count = _safe_extract_appdir_tar_gz(tar_path_cand, staging)
+            _atomic_swap_appdir(staging, dst_dir)
+        except (ValueError, tarfile.TarError, EOFError, OSError, zlib.error) as exc:
+            return {
+                "mode": "local",
+                "status": "error",
+                "source": str(tar_path_cand),
+                "dest": str(dst_dir),
+                "changed": False,
+                "changed_files": [],
+                "preserved_existing": preserved_existing,
+                "error": f"invalid_archive: {exc}",
+            }
+        finally:
+            if staging.exists():
+                shutil.rmtree(staging, ignore_errors=True)
+        post_support = _ensure_artcraft_wrapper_and_icons(h, dst_dir, dry_run=False)
+        bin_sha = _sha256_file(native_elf)
+        _atomic_write_json(
+            meta_path,
+            {
+                "mode": "local",
+                "source": str(tar_path_cand),
+                "tar_sha256": got_sha,
+                "binary_sha256": bin_sha,
+                "file_count": file_count,
+                "updated_at": now_iso(),
+            },
+        )
+        return {
+            "mode": "local",
+            "status": "converged",
+            "source": str(tar_path_cand),
+            "sha256": got_sha,
+            "binary_sha256": bin_sha,
+            "dest": str(dst_dir),
+            "changed": True,
+            "changed_files": ["opt/artcraft-app/squashfs-root", *post_support],
+            "file_count": file_count,
+            "preserved_existing": True,
+        }
+
+    # 2. Remote release tarball convergence
+    tar_url_clean = (tar_url or "").strip()
+    if not allow_remote or not tar_url_clean:
+        return {
+            "mode": "local_only" if preserved_existing else "skipped",
+            "status": ("converged" if support_changed else "up_to_date") if preserved_existing else ("skipped_local_only" if not allow_remote else "unconfigured"),
+            "dest": str(dst_dir),
+            "changed": bool(support_changed),
+            "changed_files": support_changed,
+            "binary_sha256": _sha256_file(native_elf) if preserved_existing else None,
+            "preserved_existing": preserved_existing,
+        }
+
+    if http_opener is None and os.environ.get("AITHER_TEST_OFFLINE") == "1":
+        return {
+            "mode": "remote",
+            "status": ("converged" if support_changed else "up_to_date") if preserved_existing else "offline",
+            "url": tar_url_clean,
+            "dest": str(dst_dir),
+            "changed": bool(support_changed),
+            "changed_files": support_changed,
+            "preserved_existing": preserved_existing,
+            "error": None if preserved_existing else "AITHER_TEST_OFFLINE=1",
+        }
+
+    opener = http_opener or (lambda req, timeout: urllib.request.urlopen(req, timeout=timeout))
+    effective_sha_url = (f"{tar_url_clean}.sha256" if sha_url is None else sha_url).strip()
+
+    expected_sha = ""
+    if effective_sha_url:
+        try:
+            req_sha = urllib.request.Request(effective_sha_url, headers={"User-Agent": "awnix-fleet-checkin/1.0"})
+            with opener(req_sha, min(float(timeout_s), 15.0)) as resp_sha:
+                sha_status = int(getattr(resp_sha, "status", 200))
+                sha_raw = resp_sha.read()
+            if 200 <= sha_status < 300:
+                expected_sha = _parse_sha256_text(sha_raw.decode("utf-8", errors="replace"))
+                if not expected_sha:
+                    return {
+                        "mode": "remote",
+                        "status": "error",
+                        "url": tar_url_clean,
+                        "sha_url": effective_sha_url,
+                        "dest": str(dst_dir),
+                        "changed": bool(support_changed),
+                        "changed_files": support_changed,
+                        "preserved_existing": preserved_existing,
+                        "error": "invalid_sha256_sidecar",
+                    }
+            elif sha_status == 404 and preserved_existing:
+                return {
+                    "mode": "remote",
+                    "status": "converged" if support_changed else "up_to_date",
+                    "url": tar_url_clean,
+                    "dest": str(dst_dir),
+                    "changed": bool(support_changed),
+                    "changed_files": support_changed,
+                    "binary_sha256": _sha256_file(native_elf),
+                    "remote_status": "release_not_published",
+                    "preserved_existing": True,
+                }
+            elif sha_status != 404:
+                return {
+                    "mode": "remote",
+                    "status": "offline",
+                    "url": tar_url_clean,
+                    "sha_url": effective_sha_url,
+                    "dest": str(dst_dir),
+                    "changed": bool(support_changed),
+                    "changed_files": support_changed,
+                    "preserved_existing": preserved_existing,
+                    "error": f"sha256_http_{sha_status}",
+                }
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404 and preserved_existing:
+                return {
+                    "mode": "remote",
+                    "status": "converged" if support_changed else "up_to_date",
+                    "url": tar_url_clean,
+                    "dest": str(dst_dir),
+                    "changed": bool(support_changed),
+                    "changed_files": support_changed,
+                    "binary_sha256": _sha256_file(native_elf),
+                    "remote_status": "release_not_published",
+                    "preserved_existing": True,
+                }
+            if exc.code != 404:
+                return {
+                    "mode": "remote",
+                    "status": "offline",
+                    "url": tar_url_clean,
+                    "sha_url": effective_sha_url,
+                    "dest": str(dst_dir),
+                    "changed": bool(support_changed),
+                    "changed_files": support_changed,
+                    "preserved_existing": preserved_existing,
+                    "error": f"sha256_http_{exc.code}",
+                }
+        except Exception as exc:
+            return {
+                "mode": "remote",
+                "status": "offline",
+                "url": tar_url_clean,
+                "sha_url": effective_sha_url,
+                "dest": str(dst_dir),
+                "changed": bool(support_changed),
+                "changed_files": support_changed,
+                "preserved_existing": preserved_existing,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+
+    if expected_sha and preserved_existing:
+        meta = _read_json_dict(meta_path)
+        if meta.get("tar_sha256") == expected_sha:
+            cur_bin_sha = _sha256_file(native_elf)
+            if cur_bin_sha == meta.get("binary_sha256"):
+                return {
+                    "mode": "remote",
+                    "status": "converged" if support_changed else "up_to_date",
+                    "url": tar_url_clean,
+                    "sha256": expected_sha,
+                    "binary_sha256": cur_bin_sha,
+                    "dest": str(dst_dir),
+                    "changed": bool(support_changed),
+                    "changed_files": support_changed,
+                    "preserved_existing": True,
+                }
+
+    if dry_run:
+        return {
+            "mode": "remote",
+            "status": "would_converge",
+            "url": tar_url_clean,
+            "sha256": expected_sha or None,
+            "dest": str(dst_dir),
+            "changed": True,
+            "changed_files": [*support_changed, "opt/artcraft-app/squashfs-root"],
+            "preserved_existing": preserved_existing,
+        }
+
+    dst_dir.parent.mkdir(parents=True, exist_ok=True)
+    tmp_tar = Path(tempfile.mktemp(prefix=".artcraft-download.", suffix=".tar.gz", dir=str(dst_dir.parent)))
+    staging: Optional[Path] = None
+    try:
+        req_tar = urllib.request.Request(tar_url_clean, headers={"User-Agent": "awnix-fleet-checkin/1.0"})
+        hasher = hashlib.sha256()
+        with opener(req_tar, float(timeout_s)) as resp_tar:
+            tar_status = int(getattr(resp_tar, "status", 200))
+            if not (200 <= tar_status < 300):
+                if tar_status == 404 and preserved_existing:
+                    return {
+                        "mode": "remote",
+                        "status": "converged" if support_changed else "up_to_date",
+                        "url": tar_url_clean,
+                        "dest": str(dst_dir),
+                        "changed": bool(support_changed),
+                        "changed_files": support_changed,
+                        "binary_sha256": _sha256_file(native_elf),
+                        "remote_status": "release_not_published",
+                        "preserved_existing": True,
+                    }
+                return {
+                    "mode": "remote",
+                    "status": "offline" if tar_status >= 500 or tar_status == 404 else "error",
+                    "url": tar_url_clean,
+                    "dest": str(dst_dir),
+                    "changed": bool(support_changed),
+                    "changed_files": support_changed,
+                    "preserved_existing": preserved_existing,
+                    "error": f"http_{tar_status}",
+                }
+            with tmp_tar.open("wb") as out_fh:
+                while True:
+                    chunk = resp_tar.read(262144)
+                    if not chunk:
+                        break
+                    hasher.update(chunk)
+                    out_fh.write(chunk)
+        got_sha = hasher.hexdigest()
+        if expected_sha and got_sha != expected_sha:
+            return {
+                "mode": "remote",
+                "status": "error",
+                "url": tar_url_clean,
+                "dest": str(dst_dir),
+                "changed": bool(support_changed),
+                "changed_files": support_changed,
+                "preserved_existing": preserved_existing,
+                "error": f"sha256_mismatch expected={expected_sha[:12]} got={got_sha[:12]}",
+            }
+        staging = Path(tempfile.mkdtemp(prefix=".artcraft-staging.", dir=str(dst_dir.parent)))
+        file_count = _safe_extract_appdir_tar_gz(tmp_tar, staging)
+        _atomic_swap_appdir(staging, dst_dir)
+        staging = None
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404 and preserved_existing:
+            return {
+                "mode": "remote",
+                "status": "converged" if support_changed else "up_to_date",
+                "url": tar_url_clean,
+                "dest": str(dst_dir),
+                "changed": bool(support_changed),
+                "changed_files": support_changed,
+                "binary_sha256": _sha256_file(native_elf),
+                "remote_status": "release_not_published",
+                "preserved_existing": True,
+            }
+        return {
+            "mode": "remote",
+            "status": "offline",
+            "url": tar_url_clean,
+            "dest": str(dst_dir),
+            "changed": bool(support_changed),
+            "changed_files": support_changed,
+            "preserved_existing": preserved_existing,
+            "error": f"http_{exc.code}",
+        }
+    except (ValueError, tarfile.TarError, EOFError, zlib.error) as exc:
+        return {
+            "mode": "remote",
+            "status": "error",
+            "url": tar_url_clean,
+            "dest": str(dst_dir),
+            "changed": bool(support_changed),
+            "changed_files": support_changed,
+            "preserved_existing": preserved_existing,
+            "error": f"invalid_archive: {exc}",
+        }
+    except Exception as exc:
+        return {
+            "mode": "remote",
+            "status": "offline",
+            "url": tar_url_clean,
+            "dest": str(dst_dir),
+            "changed": bool(support_changed),
+            "changed_files": support_changed,
+            "preserved_existing": preserved_existing,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    finally:
+        tmp_tar.unlink(missing_ok=True)
+        if staging is not None and staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+
+    post_support = _ensure_artcraft_wrapper_and_icons(h, dst_dir, dry_run=False)
+    bin_sha = _sha256_file(native_elf)
+    _atomic_write_json(
+        meta_path,
+        {
+            "mode": "remote",
+            "url": tar_url_clean,
+            "tar_sha256": got_sha,
+            "binary_sha256": bin_sha,
+            "file_count": file_count,
+            "updated_at": now_iso(),
+        },
+    )
+    return {
+        "mode": "remote",
+        "status": "converged",
+        "url": tar_url_clean,
+        "sha256": got_sha,
+        "binary_sha256": bin_sha,
+        "dest": str(dst_dir),
+        "changed": True,
+        "changed_files": ["opt/artcraft-app/squashfs-root", *post_support],
+        "file_count": file_count,
         "preserved_existing": True,
     }
 
@@ -6456,6 +7114,7 @@ def run_checkin(
     heartbeat_fn: Callable[[str, Dict[str, Any], float], Tuple[bool, str]] = _default_send_heartbeat,
     http_opener: Optional[Callable[[urllib.request.Request, float], Any]] = None,
     uprizeos_web_opener: Optional[Callable[[urllib.request.Request, float], Any]] = None,
+    artcraft_native_opener: Optional[Callable[[urllib.request.Request, float], Any]] = None,
     desk_asset_opener: Optional[Callable[[urllib.request.Request, float], Any]] = None,
     desk_restart_fn: Optional[Callable[[Path], Dict[str, Any]]] = None,
     desk_verify_fn: Optional[Callable[[Path], bool]] = None,
@@ -6520,6 +7179,12 @@ def run_checkin(
         bootc_snap = check_bootc_lane(cfg, dry_run=True, converge_os=False, approved=False, run_cmd=run_cmd)
         packs_snap, skills_snap = sync_tenant_packs_and_skills(h, cfg, dry_run=True, http_opener=http_opener)
         uprizeos_web_snap = sync_uprizeos_web(h, dry_run=True, allow_remote=False)
+        artcraft_native_snap = sync_artcraft_native(
+            h,
+            dry_run=True,
+            enabled=bool(cfg.get("artcraft_native_enabled", True)),
+            allow_remote=False,
+        )
         desk_asset_snap = sync_desk_asset(
             h,
             ring=str(cfg.get("ring") or ""),
@@ -6554,6 +7219,7 @@ def run_checkin(
             "reloaded_units": [],
             "openaw_pack": pack_info,
             "uprizeos_web": uprizeos_web_snap,
+            "artcraft_native": artcraft_native_snap,
             "desk_asset": desk_asset_snap,
             "packs": packs_snap,
             "skills": skills_snap,
@@ -6840,6 +7506,35 @@ def run_checkin(
             "changed_files": [],
             "removed_files": [],
         }
+
+    allow_remote_artcraft_native = bool(
+        cfg.get("artcraft_native_enabled", True)
+        and (
+            (source_dir is None and is_remote_checkin)
+            or bool(os.environ.get("AITHER_ARTCRAFT_NATIVE_URL"))
+            or artcraft_native_opener is not None
+        )
+    )
+    local_artcraft_tar = (
+        Path(str(cfg["artcraft_native_tar_path"])).expanduser()
+        if str(cfg.get("artcraft_native_tar_path") or "").strip()
+        else None
+    )
+    artcraft_native_sync = sync_artcraft_native(
+        h,
+        dry_run=dry_run,
+        enabled=bool(cfg.get("artcraft_native_enabled", True)),
+        allow_remote=allow_remote_artcraft_native,
+        tar_url=str(cfg.get("artcraft_native_url") or DEFAULT_ARTCRAFT_LINUX_TAR_URL),
+        sha_url=(
+            str(cfg["artcraft_native_sha_url"]).strip()
+            if str(cfg.get("artcraft_native_sha_url") or "").strip()
+            else None
+        ),
+        local_tar_path=local_artcraft_tar,
+        timeout_s=int(cfg.get("artcraft_native_timeout_s") or 180),
+        http_opener=artcraft_native_opener,
+    )
 
     reloaded_units: List[str] = []
     if ext_rules_sync.get("reloaded"):
@@ -7428,6 +8123,7 @@ def run_checkin(
     any_plane_changed = bool(
         changed_files
         or uprizeos_web_sync.get("changed")
+        or artcraft_native_sync.get("changed")
         or desk_asset_sync.get("changed")
         or packs_sync.get("changed_files")
         or skills_sync.get("changed_files")
@@ -7464,6 +8160,7 @@ def run_checkin(
         "aither_one_active": aither_one_active,
         "openaw_pack": pack_info,
         "uprizeos_web": uprizeos_web_sync,
+        "artcraft_native": artcraft_native_sync,
         "desk_asset": desk_asset_sync,
         "packs": packs_sync,
         "skills": skills_sync,
