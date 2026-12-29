@@ -57,6 +57,7 @@ _TIER_ALIASES: Dict[str, str] = {
     "expanded": "aitheros",
     "2": "aitheros",
     "uprizeos": "uprizeos",
+    "upriseos": "uprizeos",
     "uprize": "uprizeos",
     "enterprise": "uprizeos",
     "business": "uprizeos",
@@ -901,6 +902,947 @@ def inspect_context_text(envelope: Mapping[str, Any]) -> str:
         f"Token Budget: {budget.get('used_tokens', 0)}/{budget.get('max_tokens', 600)} tok · transport={envelope.get('source_transport', 'aitherd-user')}",
     ]
     return "\n".join(lines)
+
+
+
+# ── M1 Showcase Additive Bounded Context Envelope API (aither.context.v1) ───
+
+
+import datetime
+import json
+import math
+import os
+import re
+import shutil
+import socket
+import stat
+import subprocess
+import tempfile
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+MAX_RECENT_STEPS = 6
+DEFAULT_TOKEN_BUDGET = 4000
+MAX_SUMMARY_CHARS = 4000
+MAX_TITLE_CHARS = 240
+MAX_STEP_SUMMARY_CHARS = 280
+REDACTED_MARKER = "[REDACTED_SECRET]"
+
+VALID_CONTEXT_TIERS = ("homeos", "aitheros", "uprizeos", "fairies")
+
+_M1_TIER_ALIASES: Dict[str, str] = {
+    "homeos": "homeos",
+    "home": "homeos",
+    "hearth": "homeos",
+    "aitheros": "aitheros",
+    "aither": "aitheros",
+    "uprizeos": "uprizeos",
+    "upriseos": "uprizeos",
+    "upriseos": "uprizeos",
+    "uprize": "uprizeos",
+    "enterprise": "uprizeos",
+    "fairies": "fairies",
+    "fairiesos": "fairies",
+    "fairies.space": "fairies",
+    "hpc": "fairies",
+}
+
+_PRIVACY_BY_TIER: Dict[str, str] = {
+    "homeos": "local_strict",
+    "aitheros": "standard",
+    "uprizeos": "enterprise",
+    "fairies": "standard",
+}
+
+# Ordered regexes for secret detection and scrubbing.
+_PEM_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----|[\s\S]*\Z)"
+)
+_JWT_RE = re.compile(
+    r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])"
+)
+_PREFIX_TOKEN_RE = re.compile(
+    r"(?:"
+    r"sk-ant-[A-Za-z0-9_-]{8,}|"
+    r"sk-proj-[A-Za-z0-9_-]{8,}|"
+    r"(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9_-]{8,}|"
+    r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}|"
+    r"gh[pousr]_[A-Za-z0-9]{16,}|"
+    r"github_pat_[A-Za-z0-9_]{16,}|"
+    r"(?:AKIA|ASIA)[0-9A-Z]{16}(?![0-9A-Z])|"
+    r"xox[bpars]-[A-Za-z0-9-]{10,}|"
+    r"aither_sk_[A-Za-z0-9_-]{8,}"
+    r")"
+)
+_KV_SECRET_RE = re.compile(
+    r"(?i)\b(password|passwd|pwd|api_key|apikey|secret|secret_key|access_token|auth_token)\b"
+    r"(\s*[:=]\s*)"
+    r"(\"[^\"\n]{1,512}\"|'[^'\n]{1,512}'|[^\s,;\"']{1,512})"
+)
+_BEARER_RE = re.compile(r"(?i)\b(Bearer)(\s+)([A-Za-z0-9._~+/=-]{12,})")
+_CANDIDATE_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9./-])[A-Za-z0-9+/=-]{20,}(?![A-Za-z0-9./-])")
+
+
+def _utc_now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _shannon_entropy(s: str) -> float:
+    if not s:
+        return 0.0
+    counts: Dict[str, int] = {}
+    for ch in s:
+        counts[ch] = counts.get(ch, 0) + 1
+    n = float(len(s))
+    ent = 0.0
+    for c in counts.values():
+        p = c / n
+        ent -= p * math.log2(p)
+    return ent
+
+
+def _has_mixed_high_entropy(s: str) -> bool:
+    if len(s) < 20:
+        return False
+    has_upper = any("A" <= c <= "Z" for c in s)
+    has_lower = any("a" <= c <= "z" for c in s)
+    has_digit = any("0" <= c <= "9" for c in s)
+    if not (has_upper and has_lower and has_digit):
+        return False
+    return _shannon_entropy(s) >= 3.0
+
+
+def looks_like_key_token(token: str) -> bool:
+    """Return True for >=20-char tokens (or `_`-delimited sub-tokens) mixing upper, lower, and digits with high entropy."""
+    t = str(token or "").strip()
+    if len(t) < 20:
+        return False
+    if t == REDACTED_MARKER:
+        return False
+    if "/" in t or "\\" in t or " " in t:
+        return False
+    for sub in t.split("_"):
+        if len(sub) < 20:
+            continue
+        if not (
+            any("A" <= c <= "Z" for c in sub)
+            and any("a" <= c <= "z" for c in sub)
+            and any("0" <= c <= "9" for c in sub)
+        ):
+            continue
+        if _has_mixed_high_entropy(sub):
+            return True
+        for i in range(0, len(sub) - 19):
+            if _has_mixed_high_entropy(sub[i : i + 20]):
+                return True
+    return False
+
+
+def _safe_budget(val: Any) -> int:
+    if val is None or isinstance(val, bool):
+        return DEFAULT_TOKEN_BUDGET
+    try:
+        parsed = int(val)
+    except (TypeError, ValueError):
+        return DEFAULT_TOKEN_BUDGET
+    if parsed <= 0:
+        return DEFAULT_TOKEN_BUDGET
+    return min(MAX_SUMMARY_CHARS, max(64, parsed))
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def scrub_text(text: Any) -> Tuple[str, int]:
+    """Replace secrets/tokens/JWTs/PEMs/credentials in `text` with '[REDACTED_SECRET]'."""
+    s = str(text or "")
+    if not s:
+        return "", 0
+    redactions = 0
+
+    def _sub(pattern: re.Pattern[str], repl: Any, target: str) -> str:
+        nonlocal redactions
+        out, n = pattern.subn(repl, target)
+        redactions += n
+        return out
+
+    s = _sub(_PEM_RE, REDACTED_MARKER, s)
+    s = _sub(_JWT_RE, REDACTED_MARKER, s)
+    s = _sub(_PREFIX_TOKEN_RE, REDACTED_MARKER, s)
+    s = _sub(_KV_SECRET_RE, lambda m: f"{m.group(1)}{m.group(2)}{REDACTED_MARKER}", s)
+    s = _sub(_BEARER_RE, lambda m: f"{m.group(1)}{m.group(2)}{REDACTED_MARKER}", s)
+
+    def _repl_hi(m: re.Match[str]) -> str:
+        nonlocal redactions
+        tok = m.group(0)
+        if looks_like_key_token(tok):
+            redactions += 1
+            return REDACTED_MARKER
+        return tok
+
+    s = _CANDIDATE_TOKEN_RE.sub(_repl_hi, s)
+    return s, redactions
+
+
+def looks_secret(text: Any) -> bool:
+    """Return True if `text` contains any secret pattern or high-entropy key token."""
+    s = str(text or "")
+    if not s:
+        return False
+    if _PEM_RE.search(s) or _JWT_RE.search(s) or _PREFIX_TOKEN_RE.search(s):
+        return True
+    if _KV_SECRET_RE.search(s) or _BEARER_RE.search(s):
+        return True
+    for m in _CANDIDATE_TOKEN_RE.finditer(s):
+        if looks_like_key_token(m.group(0)):
+            return True
+    return False
+
+
+def normalize_os_tier_context(raw: Any) -> str:
+    """Normalize OS tier into canonical context schema values: homeos|aitheros|uprizeos|fairies."""
+    key = str(raw or "").strip().lower()
+    return _M1_TIER_ALIASES.get(key, "aitheros")
+
+
+def _home_dir(home: Optional[Any] = None) -> Path:
+    if home is not None:
+        return Path(home).expanduser().resolve()
+    return Path.home().resolve()
+
+
+def _m1_runtime_dir(xdg_runtime_dir: Optional[Any] = None) -> Path:
+    if xdg_runtime_dir is not None:
+        return Path(xdg_runtime_dir).expanduser().resolve()
+    env_rt = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if env_rt:
+        return Path(env_rt).expanduser().resolve()
+    return Path(f"/run/user/{os.getuid()}")
+
+
+def resolve_os_tier(home: Optional[Any] = None) -> str:
+    """Resolve current OS tier from env / ~/.aither/os-tier.json / ~/.config/awnix/desktop.json."""
+    env_tier_file = os.environ.get("AWSETTINGS_OS_TIER_FILE", "").strip()
+    h = _home_dir(home)
+    candidates: List[Path] = []
+    if env_tier_file and home is None:
+        candidates.append(Path(env_tier_file))
+    candidates.append(h / ".aither" / "os-tier.json")
+    for p in candidates:
+        if p.is_file():
+            try:
+                doc = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(doc, dict) and doc.get("tier"):
+                    return normalize_os_tier_context(doc["tier"])
+            except Exception:
+                pass
+    desk_p = h / ".config" / "awnix" / "desktop.json"
+    if desk_p.is_file():
+        try:
+            doc = json.loads(desk_p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(doc, dict):
+                raw = doc.get("os_tier") or doc.get("ui_shell")
+                if raw:
+                    return normalize_os_tier_context(raw)
+        except Exception:
+            pass
+    return "aitheros"
+
+
+def default_envelope_path(
+    *,
+    xdg_runtime_dir: Optional[Any] = None,
+    home: Optional[Any] = None,
+) -> Path:
+    if xdg_runtime_dir is not None:
+        return _m1_runtime_dir(xdg_runtime_dir) / "aither" / "context-envelope.json"
+    if home is not None:
+        h = _home_dir(home)
+        try:
+            if h != Path.home().resolve():
+                return h / ".local" / "state" / "awnix" / "context-envelope.json"
+        except Exception:
+            return h / ".local" / "state" / "awnix" / "context-envelope.json"
+    rt = _m1_runtime_dir(None)
+    if rt.exists():
+        return rt / "aither" / "context-envelope.json"
+    return _home_dir(home) / ".local" / "state" / "awnix" / "context-envelope.json"
+
+
+def default_pinned_context_path(home: Optional[Any] = None) -> Path:
+    return _home_dir(home) / ".local" / "state" / "awnix" / "pinned-context.json"
+
+
+def _atomic_write_json(path: Path, data: Dict[str, Any], mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, str(path))
+        try:
+            os.chmod(str(path), mode)
+        except OSError:
+            pass
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _m1_hypr_env(xdg_runtime_dir: Optional[Any] = None) -> Dict[str, str]:
+    env = dict(os.environ)
+    rt = _m1_runtime_dir(xdg_runtime_dir)
+    env["XDG_RUNTIME_DIR"] = str(rt)
+    if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        hypr_dir = rt / "hypr"
+        if hypr_dir.is_dir():
+            sigs = sorted(
+                (p.name for p in hypr_dir.iterdir() if p.is_dir()),
+                key=lambda n: (hypr_dir / n).stat().st_mtime,
+                reverse=True,
+            )
+            if sigs:
+                env["HYPRLAND_INSTANCE_SIGNATURE"] = sigs[0]
+    return env
+
+
+def check_user_sock_safety(sock_path: Optional[Path] = None, *, xdg_runtime_dir: Optional[Any] = None) -> Dict[str, Any]:
+    """Verify `$XDG_RUNTIME_DIR/aither/user.sock` presence, uid ownership, and non-symlink safety."""
+    sp = sock_path if sock_path is not None else (_m1_runtime_dir(xdg_runtime_dir) / "aither" / "user.sock")
+    res: Dict[str, Any] = {"path": str(sp), "exists": False, "safe": False, "reason": "missing"}
+    try:
+        parent = sp.parent
+        if parent.is_symlink():
+            res["reason"] = "parent_is_symlink"
+            return res
+        if not sp.exists():
+            return res
+        res["exists"] = True
+        st = os.lstat(str(sp))
+        uid = os.getuid()
+        if st.st_uid != uid:
+            res["reason"] = "wrong_uid"
+            return res
+        if not stat.S_ISSOCK(st.st_mode):
+            res["reason"] = "not_a_socket"
+            return res
+        if (st.st_mode & 0o077) != 0:
+            res["reason"] = "unsafe_permissions"
+            return res
+        res["safe"] = True
+        res["reason"] = "ok"
+        return res
+    except OSError as exc:
+        res["reason"] = str(exc)[:120]
+        return res
+
+
+def probe_desktop_context(
+    *,
+    home: Optional[Any] = None,
+    xdg_runtime_dir: Optional[Any] = None,
+    contextd_sock: Optional[Path] = None,
+    contextd_url: str = "http://127.0.0.1:9447/context",
+    user_sock: Optional[Path] = None,
+    awdive_url: str = "http://127.0.0.1:9452/status",
+    hypr_runner: Optional[Callable[[List[str]], str]] = None,
+    clip_runner: Optional[Callable[[], str]] = None,
+    http_fetcher: Optional[Callable[[str, float], Optional[Dict[str, Any]]]] = None,
+    timeout: float = 0.25,
+) -> Dict[str, Any]:
+    """Probe active Wayland window/workspace/clipboard, contextd, user.sock, and optional awdive."""
+    rt = _m1_runtime_dir(xdg_runtime_dir)
+    os_tier = resolve_os_tier(home=home)
+    win_id = ""
+    win_title = ""
+    win_app_id = ""
+    win_backend = "fallback"
+    workspace_id = ""
+    clipboard_raw = ""
+    awdive_status: Dict[str, Any] = {"reachable": False}
+
+    def _fetch_json(url: str) -> Optional[Dict[str, Any]]:
+        if callable(http_fetcher):
+            return http_fetcher(url, timeout)
+        if not url:
+            return None
+        try:
+            req = urllib.request.Request(url, headers={"Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
+    def _run_hypr(args: List[str]) -> str:
+        if callable(hypr_runner):
+            return str(hypr_runner(args) or "")
+        if not shutil.which("hyprctl"):
+            return ""
+        try:
+            r = subprocess.run(
+                ["hyprctl", *args],
+                capture_output=True,
+                text=True,
+                timeout=min(1.2, max(0.2, timeout * 4.0)),
+                env=_m1_hypr_env(rt),
+            )
+            return (r.stdout or "").strip()
+        except Exception:
+            return ""
+
+    # 1. Probe awnix-contextd Unix socket -> HTTP :9447/context
+    sock_p = contextd_sock if contextd_sock is not None else (rt / "awnix-contextd.sock")
+    if sock_p and sock_p.exists():
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(timeout)
+                s.connect(str(sock_p))
+                s.sendall(b'{"cmd":"context"}\n')
+                raw = s.recv(8192).decode("utf-8", errors="replace").strip()
+            if raw:
+                data = json.loads(raw)
+                if isinstance(data, dict):
+                    win_app_id = str(data.get("active_app") or data.get("class") or "")
+                    win_title = str(data.get("active_title") or data.get("title") or "")
+                    win_id = str(data.get("window_id") or data.get("address") or "")
+                    workspace_id = str(data.get("workspace") or data.get("workspace_id") or "")
+                    win_backend = "awnix-contextd-sock"
+        except Exception:
+            pass
+
+    if win_backend == "fallback" and contextd_url:
+        cdata = _fetch_json(contextd_url)
+        if isinstance(cdata, dict) and (cdata.get("active_app") or cdata.get("class") or cdata.get("active_title") or cdata.get("title")):
+            win_app_id = str(cdata.get("active_app") or cdata.get("class") or "")
+            win_title = str(cdata.get("active_title") or cdata.get("title") or "")
+            win_id = str(cdata.get("window_id") or cdata.get("address") or "")
+            workspace_id = str(cdata.get("workspace") or cdata.get("workspace_id") or "")
+            win_backend = "awnix-contextd-http"
+
+    # 2. Probe Hyprland activewindow -j and activeworkspace -j
+    try:
+        aw_raw = _run_hypr(["activewindow", "-j"])
+        aw = json.loads(aw_raw) if aw_raw.strip() else {}
+        if isinstance(aw, dict) and (aw.get("class") or aw.get("title") or aw.get("address")):
+            if not win_app_id:
+                win_app_id = str(aw.get("class") or aw.get("initialClass") or "")
+            if not win_title:
+                win_title = str(aw.get("title") or "")
+            if not win_id:
+                win_id = str(aw.get("address") or "")
+            if not workspace_id:
+                ws_obj = aw.get("workspace") if isinstance(aw.get("workspace"), dict) else {}
+                workspace_id = str(ws_obj.get("name") or ws_obj.get("id") or "")
+            if win_backend == "fallback":
+                win_backend = "hyprctl"
+    except Exception:
+        pass
+
+    if not workspace_id:
+        try:
+            aws_raw = _run_hypr(["activeworkspace", "-j"])
+            aws = json.loads(aws_raw) if aws_raw.strip() else {}
+            if isinstance(aws, dict) and (aws.get("name") or aws.get("id")):
+                workspace_id = str(aws.get("name") or aws.get("id") or "")
+        except Exception:
+            pass
+
+    # 3. Optional awdive :9452/status
+    if awdive_url:
+        ad_data = _fetch_json(awdive_url)
+        if isinstance(ad_data, dict):
+            awdive_status = {"reachable": True, "active": bool(ad_data.get("active")), "mode": str(ad_data.get("mode") or "")}
+            if win_backend == "fallback" and (ad_data.get("active_window") or ad_data.get("window_title")):
+                win_title = str(ad_data.get("window_title") or ad_data.get("active_window") or "")
+                win_backend = "awdive"
+
+    # 4. Clipboard probe (scrubbed before slicing & return!)
+    if callable(clip_runner):
+        try:
+            clipboard_raw = str(clip_runner() or "")
+        except Exception:
+            clipboard_raw = ""
+    elif shutil.which("wl-paste"):
+        try:
+            r = subprocess.run(
+                ["wl-paste", "-n"],
+                capture_output=True,
+                text=True,
+                timeout=0.6,
+                env=_m1_hypr_env(rt),
+            )
+            if r.returncode == 0:
+                clipboard_raw = (r.stdout or "").strip()
+        except Exception:
+            pass
+
+    clean_title, r1 = scrub_text(win_title)
+    clean_clip, r2 = scrub_text(clipboard_raw)
+    clean_ws, r3 = scrub_text(workspace_id)
+    clean_id, r4 = scrub_text(win_id)
+    clean_app, r5 = scrub_text(win_app_id)
+    clean_backend, r6 = scrub_text(win_backend)
+    user_sock_info = check_user_sock_safety(user_sock, xdg_runtime_dir=rt)
+
+    return {
+        "os_tier": os_tier,
+        "workspace_id": clean_ws[:80],
+        "active_window": {
+            "id": clean_id[:80],
+            "title": clean_title[:MAX_TITLE_CHARS],
+            "app_id": clean_app[:120],
+            "backend": (clean_backend[:40] or "fallback"),
+        },
+        "clipboard": clean_clip[:600],
+        "scrub_redactions": r1 + r2 + r3 + r4 + r5 + r6,
+        "user_sock": user_sock_info,
+        "awdive": awdive_status,
+    }
+
+
+def _normalize_step(step: Any) -> Tuple[Dict[str, str], int]:
+    if not isinstance(step, dict):
+        s_txt, n = scrub_text(str(step or ""))
+        return {"ts": _utc_now(), "action": "step", "target": "", "summary": s_txt[:MAX_STEP_SUMMARY_CHARS], "outcome": "ok"}, n
+    act_s, n1 = scrub_text(str(step.get("action") or "step"))
+    tgt_s, n2 = scrub_text(str(step.get("target") or ""))
+    sum_s, n3 = scrub_text(str(step.get("summary") or ""))
+    out_s, n4 = scrub_text(str(step.get("outcome") or "ok"))
+    redactions = n1 + n2 + n3 + n4
+    return {
+        "ts": str(step.get("ts") or _utc_now())[:40],
+        "action": act_s[:80],
+        "target": tgt_s[:120],
+        "summary": sum_s[:MAX_STEP_SUMMARY_CHARS],
+        "outcome": out_s[:40],
+    }, redactions
+
+
+def _build_bounded_summary(
+    *,
+    os_tier: str,
+    workspace_id: str,
+    active_window: Dict[str, str],
+    active_verb: str,
+    recent_steps: List[Dict[str, str]],
+    clipboard: str = "",
+    pinned: Optional[Dict[str, Any]] = None,
+    budget: int = DEFAULT_TOKEN_BUDGET,
+) -> str:
+    cap = _safe_budget(budget)
+    parts: List[str] = [
+        f"tier={os_tier} ws={workspace_id or 'default'} app={active_window.get('app_id') or 'none'} "
+        f"title={active_window.get('title') or 'none'}"
+    ]
+    if active_verb:
+        parts.append(f"verb={active_verb}")
+    if pinned and pinned.get("summary"):
+        parts.append(f"pinned={str(pinned.get('summary'))[:240]}")
+    if clipboard:
+        parts.append(f"clip={clipboard[:280]}")
+    if recent_steps:
+        step_lines = [
+            f"- {st.get('action', '')}({st.get('target', '')}): {st.get('summary', '')} [{st.get('outcome', 'ok')}]"
+            for st in recent_steps[-MAX_RECENT_STEPS:]
+        ]
+        parts.append("steps:\n" + "\n".join(step_lines))
+    summary = "\n".join(parts)
+    if len(summary) > cap:
+        summary = summary[: max(0, cap - 3)] + "..."
+    return summary[:cap]
+
+
+def load_context_envelope(
+    *,
+    state_path: Optional[Path] = None,
+    xdg_runtime_dir: Optional[Any] = None,
+    home: Optional[Any] = None,
+) -> Optional[Dict[str, Any]]:
+    p = state_path if state_path is not None else default_envelope_path(xdg_runtime_dir=xdg_runtime_dir, home=home)
+    if not p.is_file():
+        return None
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+        if not isinstance(doc, dict) or doc.get("schema") != CONTEXT_SCHEMA:
+            return None
+        return sanitize_context_envelope(doc)
+    except Exception:
+        return None
+
+
+def sanitize_context_envelope(envelope: Dict[str, Any]) -> Dict[str, Any]:
+    """Enforce bounds, scrubbing, and exact `aither.context.v1` schema on any envelope dict."""
+    raw = dict(envelope or {})
+    os_tier = normalize_os_tier_context(raw.get("os_tier"))
+    budget = _safe_budget(raw.get("token_budget"))
+    redactions = _safe_int(raw.get("scrub_redactions"), 0)
+
+    aw_in = raw.get("active_window") if isinstance(raw.get("active_window"), dict) else {}
+    aw_id, n_id = scrub_text(aw_in.get("id") or "")
+    aw_title, n_t = scrub_text(aw_in.get("title") or "")
+    aw_app, n_a = scrub_text(aw_in.get("app_id") or "")
+    aw_backend, n_bk = scrub_text(aw_in.get("backend") or "fallback")
+    redactions += n_id + n_t + n_a + n_bk
+    active_window = {
+        "id": aw_id[:80],
+        "title": aw_title[:MAX_TITLE_CHARS],
+        "app_id": aw_app[:120],
+        "backend": (aw_backend[:40] or "fallback"),
+    }
+
+    ws_id, n_ws = scrub_text(raw.get("workspace_id") or "")
+    verb, n_vb = scrub_text(raw.get("active_verb") or "")
+    sess, n_ss = scrub_text(raw.get("session_id") or "awnix-linux-session")
+    redactions += n_ws + n_vb + n_ss
+
+    steps_out: List[Dict[str, str]] = []
+    for st in list(raw.get("recent_steps") or [])[-MAX_RECENT_STEPS:]:
+        clean_st, n_st = _normalize_step(st)
+        redactions += n_st
+        steps_out.append(clean_st)
+    steps_out = steps_out[-MAX_RECENT_STEPS:]
+
+    raw_sum = str(raw.get("context_summary") or "")
+    clean_sum, n_sum = scrub_text(raw_sum)
+    redactions += n_sum
+    if not clean_sum:
+        clean_sum = _build_bounded_summary(
+            os_tier=os_tier,
+            workspace_id=ws_id,
+            active_window=active_window,
+            active_verb=verb,
+            recent_steps=steps_out,
+            budget=budget,
+        )
+    if len(clean_sum) > min(MAX_SUMMARY_CHARS, budget):
+        clean_sum = clean_sum[: min(MAX_SUMMARY_CHARS, budget)]
+
+    privacy_tier = str(raw.get("privacy_tier") or _PRIVACY_BY_TIER.get(os_tier, "standard"))
+    return {
+        "schema": CONTEXT_SCHEMA,
+        "session_id": sess[:80] or "awnix-linux-session",
+        "os_tier": os_tier,
+        "workspace_id": ws_id[:80],
+        "active_window": active_window,
+        "active_verb": verb[:80],
+        "recent_steps": steps_out,
+        "token_budget": budget,
+        "context_summary": clean_sum,
+        "privacy_tier": privacy_tier,
+        "scrubbed": True,
+        "scrub_redactions": redactions,
+        "updated_at": str(raw.get("updated_at") or _utc_now()),
+    }
+
+
+def save_context_envelope(
+    envelope: Dict[str, Any],
+    *,
+    state_path: Optional[Path] = None,
+    xdg_runtime_dir: Optional[Any] = None,
+    home: Optional[Any] = None,
+) -> Path:
+    clean = sanitize_context_envelope(envelope)
+    p = state_path if state_path is not None else default_envelope_path(xdg_runtime_dir=xdg_runtime_dir, home=home)
+    _atomic_write_json(p, clean, mode=0o600)
+    return p
+
+
+def build_context_envelope(
+    *,
+    session_id: str = "awnix-linux-session",
+    os_tier: Optional[str] = None,
+    active_verb: str = "",
+    probed: Optional[Dict[str, Any]] = None,
+    previous: Optional[Dict[str, Any]] = None,
+    token_budget: int = DEFAULT_TOKEN_BUDGET,
+    privacy_tier: Optional[str] = None,
+    home: Optional[Any] = None,
+    xdg_runtime_dir: Optional[Any] = None,
+    state_path: Optional[Path] = None,
+    persist: bool = True,
+) -> Dict[str, Any]:
+    """Build (and optionally persist) a bounded, scrubbed `aither.context.v1` envelope."""
+    prior = previous if isinstance(previous, dict) else load_context_envelope(
+        state_path=state_path, xdg_runtime_dir=xdg_runtime_dir, home=home
+    )
+    probe = probed if isinstance(probed, dict) else probe_desktop_context(
+        home=home, xdg_runtime_dir=xdg_runtime_dir
+    )
+    tier = normalize_os_tier_context(os_tier or probe.get("os_tier") or resolve_os_tier(home=home))
+    budget = _safe_budget(token_budget)
+
+    aw = probe.get("active_window") if isinstance(probe.get("active_window"), dict) else {}
+    aw_id, n_id = scrub_text(aw.get("id") or "")
+    aw_title, n_t = scrub_text(aw.get("title") or "")
+    aw_app, n_a = scrub_text(aw.get("app_id") or "")
+    aw_backend, n_bk = scrub_text(aw.get("backend") or "fallback")
+    ws_id, n_ws = scrub_text(probe.get("workspace_id") or "")
+    verb, n_vb = scrub_text(active_verb or (prior or {}).get("active_verb") or "")
+    clip, n_cp = scrub_text(probe.get("clipboard") or "")
+    sess_clean, n_ss = scrub_text(session_id or "awnix-linux-session")
+    redactions = _safe_int(probe.get("scrub_redactions"), 0) + n_id + n_t + n_a + n_bk + n_ws + n_vb + n_cp + n_ss
+
+    steps: List[Dict[str, str]] = []
+    for st in list((prior or {}).get("recent_steps") or [])[-MAX_RECENT_STEPS:]:
+        clean_st, n_st = _normalize_step(st)
+        redactions += n_st
+        steps.append(clean_st)
+    steps = steps[-MAX_RECENT_STEPS:]
+
+    pinned = read_pinned_context(home=home)
+    active_win_doc = {
+        "id": aw_id[:80],
+        "title": aw_title[:MAX_TITLE_CHARS],
+        "app_id": aw_app[:120],
+        "backend": (aw_backend[:40] or "fallback"),
+    }
+    summary = _build_bounded_summary(
+        os_tier=tier,
+        workspace_id=ws_id,
+        active_window=active_win_doc,
+        active_verb=verb,
+        recent_steps=steps,
+        clipboard=clip,
+        pinned=pinned,
+        budget=budget,
+    )
+
+    env_doc = {
+        "schema": CONTEXT_SCHEMA,
+        "session_id": (sess_clean[:80] or "awnix-linux-session"),
+        "os_tier": tier,
+        "workspace_id": ws_id[:80],
+        "active_window": active_win_doc,
+        "active_verb": verb[:80],
+        "recent_steps": steps,
+        "token_budget": budget,
+        "context_summary": summary,
+        "privacy_tier": privacy_tier or _PRIVACY_BY_TIER.get(tier, "standard"),
+        "scrubbed": True,
+        "scrub_redactions": redactions,
+        "updated_at": _utc_now(),
+    }
+    if persist:
+        save_context_envelope(env_doc, state_path=state_path, xdg_runtime_dir=xdg_runtime_dir, home=home)
+    return env_doc
+
+
+def append_step(
+    envelope: Optional[Dict[str, Any]],
+    *,
+    action: str,
+    target: str = "",
+    summary: str = "",
+    outcome: str = "ok",
+    state_path: Optional[Path] = None,
+    xdg_runtime_dir: Optional[Any] = None,
+    home: Optional[Any] = None,
+    persist: bool = True,
+) -> Dict[str, Any]:
+    """Append a scrubbed step into the `<= 6` ring buffer and rebuild bounded summary."""
+    base = sanitize_context_envelope(envelope) if isinstance(envelope, dict) else build_context_envelope(
+        home=home, xdg_runtime_dir=xdg_runtime_dir, state_path=state_path, persist=False
+    )
+    step_raw = {
+        "ts": _utc_now(),
+        "action": action,
+        "target": target,
+        "summary": summary,
+        "outcome": outcome,
+    }
+    clean_step, n_red = _normalize_step(step_raw)
+    steps = list(base.get("recent_steps") or [])
+    steps.append(clean_step)
+    steps = steps[-MAX_RECENT_STEPS:]
+
+    base["recent_steps"] = steps
+    base["scrub_redactions"] = _safe_int(base.get("scrub_redactions"), 0) + n_red
+    base["scrubbed"] = True
+    base["updated_at"] = _utc_now()
+    if action:
+        base["active_verb"] = str(clean_step["action"])[:80]
+    base["context_summary"] = _build_bounded_summary(
+        os_tier=base["os_tier"],
+        workspace_id=base["workspace_id"],
+        active_window=base["active_window"],
+        active_verb=base["active_verb"],
+        recent_steps=steps,
+        pinned=read_pinned_context(home=home),
+        budget=_safe_budget(base.get("token_budget")),
+    )
+    if persist:
+        save_context_envelope(base, state_path=state_path, xdg_runtime_dir=xdg_runtime_dir, home=home)
+    return base
+
+
+def clear_context_envelope(
+    *,
+    state_path: Optional[Path] = None,
+    xdg_runtime_dir: Optional[Any] = None,
+    home: Optional[Any] = None,
+    session_id: str = "awnix-linux-session",
+    os_tier: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Reset the bounded context ring buffer and summary cleanly."""
+    tier = normalize_os_tier_context(os_tier or resolve_os_tier(home=home))
+    empty_env = {
+        "schema": CONTEXT_SCHEMA,
+        "session_id": str(session_id or "awnix-linux-session")[:80],
+        "os_tier": tier,
+        "workspace_id": "",
+        "active_window": {"id": "", "title": "", "app_id": "", "backend": "cleared"},
+        "active_verb": "",
+        "recent_steps": [],
+        "token_budget": DEFAULT_TOKEN_BUDGET,
+        "context_summary": "",
+        "privacy_tier": _PRIVACY_BY_TIER.get(tier, "standard"),
+        "scrubbed": True,
+        "scrub_redactions": 0,
+        "updated_at": _utc_now(),
+    }
+    save_context_envelope(empty_env, state_path=state_path, xdg_runtime_dir=xdg_runtime_dir, home=home)
+    return empty_env
+
+
+def pin_context(
+    label: str = "",
+    *,
+    envelope: Optional[Dict[str, Any]] = None,
+    summary: str = "",
+    active_window: Optional[Dict[str, Any]] = None,
+    workspace_id: str = "",
+    home: Optional[Any] = None,
+    pinned_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Pin scrubbed active desktop/task context to `~/.local/state/awnix/pinned-context.json`."""
+    p = pinned_path if pinned_path is not None else default_pinned_context_path(home=home)
+    env_doc = sanitize_context_envelope(envelope) if isinstance(envelope, dict) else {}
+    raw_lbl, r1 = scrub_text(label or "")
+    raw_sum, r2 = scrub_text(summary or env_doc.get("context_summary") or "")
+    aw_src = active_window if isinstance(active_window, dict) else (env_doc.get("active_window") or {})
+    aw_id, r_id = scrub_text(aw_src.get("id") or "")
+    aw_t, r3 = scrub_text(aw_src.get("title") or "")
+    aw_a, r4 = scrub_text(aw_src.get("app_id") or "")
+    aw_bk, r_bk = scrub_text(aw_src.get("backend") or "pin")
+    ws, r5 = scrub_text(workspace_id or env_doc.get("workspace_id") or "")
+
+    pinned_doc = {
+        "schema": CONTEXT_SCHEMA,
+        "pinned": True,
+        "label": (raw_lbl or aw_t or aw_a or "Pinned Desktop Context")[:120],
+        "summary": raw_sum[:1200],
+        "workspace_id": ws[:80],
+        "active_window": {
+            "id": aw_id[:80],
+            "title": aw_t[:MAX_TITLE_CHARS],
+            "app_id": aw_a[:120],
+            "backend": (aw_bk[:40] or "pin"),
+        },
+        "scrubbed": True,
+        "scrub_redactions": r1 + r2 + r3 + r4 + r5 + r_id + r_bk,
+        "pinned_at": _utc_now(),
+    }
+    _atomic_write_json(p, pinned_doc, mode=0o600)
+    return {"ok": True, "pinned": pinned_doc, "path": str(p)}
+
+
+def clear_pinned_context(
+    *,
+    home: Optional[Any] = None,
+    pinned_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    p = pinned_path if pinned_path is not None else default_pinned_context_path(home=home)
+    existed = p.is_file()
+    if existed:
+        try:
+            p.unlink()
+        except OSError as exc:
+            return {"ok": False, "cleared": False, "error": str(exc)[:120], "path": str(p)}
+    return {"ok": True, "cleared": True, "existed": existed, "path": str(p)}
+
+
+def read_pinned_context(
+    *,
+    home: Optional[Any] = None,
+    pinned_path: Optional[Path] = None,
+) -> Optional[Dict[str, Any]]:
+    p = pinned_path if pinned_path is not None else default_pinned_context_path(home=home)
+    if not p.is_file():
+        return None
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+        return doc if isinstance(doc, dict) else None
+    except Exception:
+        return None
+
+
+def emit_context_to_bus(
+    envelope: Dict[str, Any],
+    *,
+    user_sock: Optional[Path] = None,
+    contextd_url: str = "http://127.0.0.1:9447/events",
+    awdive_url: str = "http://127.0.0.1:9452/context",
+    xdg_runtime_dir: Optional[Any] = None,
+    poster: Optional[Callable[[str, Dict[str, Any], float], bool]] = None,
+    sock_sender: Optional[Callable[[Path, Dict[str, Any], float], bool]] = None,
+    timeout: float = 0.25,
+) -> Dict[str, Any]:
+    """Best-effort non-blocking propagation of scrubbed `aither.context.v1` to local buses."""
+    clean = sanitize_context_envelope(envelope)
+    rt = _m1_runtime_dir(xdg_runtime_dir)
+    sp = user_sock if user_sock is not None else (rt / "aither" / "user.sock")
+
+    def _default_post(url: str, body: Dict[str, Any], t: float) -> bool:
+        try:
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(body).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=t) as resp:
+                return 200 <= resp.status < 300
+        except Exception:
+            return False
+
+    def _default_sock(path: Path, body: Dict[str, Any], t: float) -> bool:
+        chk = check_user_sock_safety(path, xdg_runtime_dir=rt)
+        if not chk.get("safe"):
+            return False
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(t)
+                s.connect(str(path))
+                s.sendall((json.dumps({"op": "context", "envelope": body}) + "\n").encode("utf-8"))
+            return True
+        except Exception:
+            return False
+
+    post_fn = poster or _default_post
+    sock_fn = sock_sender or _default_sock
+
+    delivered = {
+        "user_sock": bool(sock_fn(sp, clean, timeout)) if sp else False,
+        "contextd": bool(post_fn(contextd_url, {"kind": "context_envelope", "envelope": clean}, timeout)) if contextd_url else False,
+        "awdive": bool(post_fn(awdive_url, clean, timeout)) if awdive_url else False,
+    }
+    return {"ok": True, "delivered": delivered, "envelope_schema": clean["schema"]}
+
 
 
 if __name__ == "__main__":

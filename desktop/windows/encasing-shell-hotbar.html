@@ -239,11 +239,16 @@
     share: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="2.5"/><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="19" r="2.5"/><line x1="8.3" y1="13.2" x2="15.7" y2="17.8"/><line x1="15.7" y1="6.2" x2="8.3" y2="10.8"/></svg>',
   };
 
-  // Left Wing (1:1 parity with awnix: Dictate | Read | Magnify — clear Windows key combos, zero collisions)
+  const _navPlat = typeof navigator !== "undefined" ? String(navigator.platform || navigator.userAgent || "") : "";
+  const IS_WIN_HOST = /win/i.test(_navPlat);
+  const IS_MAC_HOST = /mac/i.test(_navPlat);
+  const HK_MOD = IS_MAC_HOST ? "Cmd" : (IS_WIN_HOST ? "Win" : "Super");
+
+  // Left Wing (1:1 parity with awnix: Dictate | Read | Magnify — OS-aware key combos, zero collisions)
   const LEFT_WING_SLOTS = [
     { id: "voice_dictate", ic: "mic",    lb: "Dictate", cmd: "input.dictate", hk: "C+A+S+D", gesture: "3F-Hold", seq: "↓↑←→", title: "Dictate · Hotkey: Ctrl+Alt+Shift+D · Gesture: 3F-Hold · Stratagem: ↓↑←→" },
     { id: "read_aloud",    ic: "volume", lb: "Read",    cmd: "read.aloud",    hk: "C+A+S+R", gesture: "",        seq: "Alt+↑←→", title: "Read Aloud · Hotkey: Ctrl+Alt+Shift+R · Stratagem: Alt+↑←→ (click again to stop)" },
-    { id: "sys_magnify",   ic: "search", lb: "Magnify", cmd: "app.magnify",   hk: "Win++",   gesture: "",        seq: "Alt+↑↑",  title: "Magnify · Hotkey: Win++ · Stratagem: Alt+↑↑" },
+    { id: "sys_magnify",   ic: "search", lb: "Magnify", cmd: "app.magnify",   hk: `${HK_MOD}++`,   gesture: "",        seq: "Alt+↑↑",  title: `Magnify · Hotkey: ${HK_MOD}++ · Stratagem: Alt+↑↑` },
   ];
 
   // Right Wing Context Domains (1:1 parity with awnix — clear Windows key combos, every hotkey live-registered)
@@ -257,7 +262,7 @@
     read_card:     { id: "read_card",     ic: "volume", lb: "ReadCard",  cmd: "read.aloud",      hk: "C+A+V",   seq: "Alt+↑←→",  title: "ReadCard · Hotkey: Ctrl+Alt+V · Stratagem: Alt+↑←→" },
     decisions_hub: { id: "decisions_hub", ic: "check",  lb: "Decisions", cmd: "inbox.open",      hk: "C+A+S+5", seq: "↓↓←↑→",    title: "Decision Cards · Hotkey: Ctrl+Alt+Shift+5 · Stratagem: ↓↓←↑→" },
     media_gen:     { id: "media_gen",     ic: "image",  lb: "Studio",    cmd: "spirit.iris",     hk: "C+A+S+6", seq: "Shift+→↑→", title: "Iris Media Studio · Hotkey: Ctrl+Alt+Shift+6 · Stratagem: Shift+→↑→" },
-    strata_files:  { id: "strata_files",  ic: "folder", lb: "Strata",    cmd: "app.strata",      hk: "Win+E",   seq: "→↓→",      title: "AitherStrata Files · Hotkey: Win+E · Stratagem: →↓→" },
+    strata_files:  { id: "strata_files",  ic: "folder", lb: "Strata",    cmd: "app.strata",      hk: `${HK_MOD}+E`,   seq: "→↓→",      title: `AitherStrata Files · Hotkey: ${HK_MOD}+E · Stratagem: →↓→` },
     fleet_pulse:   { id: "fleet_pulse",   ic: "heart",  lb: "Pulse",     cmd: "app.pulse",       hk: "C+A+S+7", seq: "Shift+↓↓↑", title: "Fleet Pulse · Hotkey: Ctrl+Alt+Shift+7 · Stratagem: Shift+↓↓↑" },
   };
   const DOMAIN_WING_ORDER = {
@@ -310,7 +315,7 @@
     { id: "strata",     k: "F5",  ic: "folder",   lb: "Strata",     cmd: "app.strata",     c: "#F59E0B" },
     { id: "iris",       k: "F6",  ic: "image",    lb: "Iris",       cmd: "spirit.iris",    c: "#EC4899" },
     { id: "draw",       k: "F7",  ic: "edit",     lb: "Draw",       cmd: "app.draw",       c: "#F472B6", hk: "C+A+D" },
-    { id: "snip",       k: "F8",  ic: "scissors", lb: "Snip",       cmd: "snip.region",    c: "#22D3EE", hk: "Win+S+S" },
+    { id: "snip",       k: "F8",  ic: "scissors", lb: "Snip",       cmd: "snip.region",    c: "#22D3EE", hk: `${HK_MOD}+S+S` },
     { id: "radial",     k: "F9",  ic: "compass",  lb: "Radial",     cmd: "radial.open",    c: "#34D399", hk: "Alt+Spc", seq: "↑←→↓" },
     { id: "rolodex",    k: "F10", ic: "layers",   lb: "Rolodex",    cmd: "rolodex.open",   c: "#6EA8FE" },
   ];

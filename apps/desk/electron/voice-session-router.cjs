@@ -25,8 +25,24 @@ function createVoiceSessionRouter({
   getToken = harnessToken,
   fetchImpl = globalThis.fetch,
   timeoutMs = DEFAULT_TIMEOUT_MS,
+  osControlBridge = null,
+  intentBar = null,
+  allowIntentFallback = false,
 } = {}) {
   const base = String(daemonUrl || DAEMON).replace(/\/+$/, "");
+
+  function isHandledIntentBarResult(barRes) {
+    return Boolean(
+      barRes
+      && barRes.ok
+      && (
+        Boolean(barRes.os_control)
+        || Number(barRes.steps) > 0
+        || Boolean(barRes.pending)
+        || (Array.isArray(barRes.ran) && barRes.ran.length > 0)
+      ),
+    );
+  }
 
   async function daemonPost(pathname, body) {
     const token = typeof getToken === "function" ? String(getToken() || "").trim() : "";
@@ -75,6 +91,27 @@ function createVoiceSessionRouter({
     if (!clean) {
       return { handled: false, fallback: false, ok: false, kind: "error", spokenReply: "", reason: "empty" };
     }
+    if (osControlBridge && typeof osControlBridge.parseOsControlIntent === "function") {
+      const parsed = osControlBridge.parseOsControlIntent(clean);
+      if (parsed) {
+        const ctrl = await osControlBridge.executeIntent(parsed, { capture, speakerVerified, context });
+        return {
+          handled: true,
+          fallback: false,
+          ok: Boolean(ctrl && ctrl.ok),
+          kind: ctrl && ctrl.needs_confirmation ? "needs_confirmation" : "os_control",
+          spokenReply: String((ctrl && ctrl.spoken_reply) || ""),
+          displayReply: String((ctrl && ctrl.display_reply) || (ctrl && ctrl.spoken_reply) || ""),
+          targetSession: null,
+          activeTarget: null,
+          candidates: [],
+          osControl: ctrl,
+          actionResult: ctrl,
+          reason: ctrl && ctrl.needs_confirmation ? "needs_confirmation" : "os-control",
+          raw: ctrl,
+        };
+      }
+    }
     const resp = await daemonPost("/voice/route", {
       text: clean,
       surface,
@@ -84,10 +121,52 @@ function createVoiceSessionRouter({
       context: context && typeof context === "object" ? context : {},
     });
     if (!resp.ok) {
+      if (allowIntentFallback && intentBar) {
+        const barRes = typeof intentBar.intentVoice === "function"
+          ? await intentBar.intentVoice(clean, { surface, context, capture, speakerVerified })
+          : await intentBar.intent(clean, { surface, context, capture, speakerVerified });
+        if (isHandledIntentBarResult(barRes)) {
+          return {
+            handled: true,
+            fallback: false,
+            ok: true,
+            kind: "intent_bar",
+            spokenReply: String(barRes.spokenReply || barRes.say || "Done."),
+            displayReply: String(barRes.displayReply || barRes.say || "Done."),
+            targetSession: null,
+            activeTarget: null,
+            candidates: [],
+            actionResult: barRes,
+            reason: "intent-bar",
+            raw: barRes,
+          };
+        }
+      }
       return { handled: false, fallback: true, ok: false, kind: "delegate", spokenReply: "", reason: resp.reason };
     }
     const d = resp.data;
     if (d.kind === "delegate") {
+      if (allowIntentFallback && intentBar) {
+        const barRes = typeof intentBar.intentVoice === "function"
+          ? await intentBar.intentVoice(clean, { surface, context, capture, speakerVerified })
+          : await intentBar.intent(clean, { surface, context, capture, speakerVerified });
+        if (isHandledIntentBarResult(barRes)) {
+          return {
+            handled: true,
+            fallback: false,
+            ok: true,
+            kind: "intent_bar",
+            spokenReply: String(barRes.spokenReply || barRes.say || "Done."),
+            displayReply: String(barRes.displayReply || barRes.say || "Done."),
+            targetSession: null,
+            activeTarget: d.active_target || null,
+            candidates: [],
+            actionResult: barRes,
+            reason: "intent-bar",
+            raw: barRes,
+          };
+        }
+      }
       return {
         handled: false,
         fallback: true,

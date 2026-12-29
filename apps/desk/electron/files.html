@@ -250,7 +250,7 @@
       <div id="places"></div>
       <div style="display:flex;gap:5px;padding:4px 2px 0">
         <button class="peer-btn" id="btnAddRoot">+ Add Folder</button>
-        <button class="peer-btn" id="btnWinE">Win+E</button>
+        <button class="peer-btn" id="btnWinE">OS Files Hook</button>
       </div>
     </div>
 
@@ -673,11 +673,13 @@ async function loadRoots() {
 
 async function loadWinE() {
   const b = document.getElementById("btnWinE");
+  const isWin = /win/i.test(String(navigator.platform || navigator.userAgent || ""));
+  const hookLbl = isWin ? "Win+E" : "Files Key";
   try {
     const st = await files.wineStatus();
     state.wine = st;
-    if (st?.active) { b.textContent = "Win+E: Strata"; b.style.color = "var(--green)"; b.title = "Win+E opens AitherStrata (click to restore Windows Explorer)"; }
-    else { b.textContent = "Win+E: Off"; b.style.color = ""; b.title = "Make Win+E open AitherStrata"; }
+    if (st?.active) { b.textContent = `${hookLbl}: Strata`; b.style.color = "var(--green)"; b.title = `${hookLbl} opens AitherStrata (click to restore default file manager)`; }
+    else { b.textContent = `${hookLbl}: Off`; b.style.color = ""; b.title = `Make ${hookLbl} open AitherStrata`; }
   } catch {}
 }
 
@@ -770,10 +772,10 @@ document.getElementById("btnAddRoot").onclick = async () => {
 document.getElementById("btnWinE").onclick = async () => {
   if (state.wine?.active) {
     const r = await files.wineRestore();
-    toast(r?.ok ? "Win+E restored to Windows Explorer" : (r?.reason || "Restore failed"));
+    toast(r?.ok ? "File-open shortcut restored to OS default" : (r?.reason || "Restore failed"));
   } else {
     const r = await files.wineEnable(true);
-    toast(r?.ok ? "Win+E now opens AitherStrata" : (r?.reason || "Enable failed"));
+    toast(r?.ok ? "File-open shortcut now opens AitherStrata" : (r?.reason || "Enable failed"));
   }
   await loadWinE();
 };

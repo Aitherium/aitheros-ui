@@ -1503,3 +1503,107 @@ test("syncCloudShellPrefs converges stale GargBot/command Windows state to newer
     try { fs.rmSync(tmpHome, { recursive: true, force: true }); } catch { /* ignore */ }
   }
 });
+
+test("D2: HomeOS/UprizeOS/FAIRIES tier windows, dynamic model-posture Menu, and steering IPC handlers work cleanly", async () => {
+  const { EventEmitter } = require("node:events");
+  const { createModelRouter } = require("./model-router.cjs");
+  const { createEdgeSwarmClient } = require("./edge-swarm-client.cjs");
+  const { normalizeUiShell } = require("./encasing-shell.cjs");
+
+  assert.equal(normalizeUiShell("homeos"), "hearth");
+  assert.equal(normalizeUiShell("fairies"), "fairies");
+  assert.equal(normalizeUiShell("uprizeos"), "uprizeos");
+
+  const createdWins = [];
+  const menuTemplates = [];
+  const ipcHandlers = new Map();
+  class FakeWin extends EventEmitter {
+    constructor(opts) {
+      super();
+      this.opts = opts;
+      this.visible = opts.show !== false;
+      this.destroyed = false;
+      this.loadedFile = "";
+      this.webContents = { isDestroyed: () => false, send: () => {}, once: () => {}, setWindowOpenHandler: () => {} };
+      createdWins.push(this);
+    }
+    loadFile(p) { this.loadedFile = p; }
+    setBounds() {}
+    setAlwaysOnTop() {}
+    show() { this.visible = true; }
+    showInactive() { this.visible = true; }
+    hide() { this.visible = false; }
+    focus() {}
+    isMinimized() { return false; }
+    restore() {}
+    getBounds() { return this.opts || { x: 0, y: 0, width: 400, height: 400 }; }
+    close() { this.destroyed = true; this.emit("closed"); }
+    isDestroyed() { return this.destroyed; }
+    isVisible() { return this.visible; }
+  }
+  const fakeElectron = {
+    BrowserWindow: FakeWin,
+    screen: { getPrimaryDisplay: () => ({ bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 0, width: 1920, height: 1040 } }) },
+    ipcMain: {
+      handle: (ch, fn) => ipcHandlers.set(ch, fn),
+      on: () => {},
+    },
+    Menu: {
+      buildFromTemplate: (tpl) => {
+        menuTemplates.push(tpl);
+        return { popup: () => {} };
+      },
+    },
+    shell: { openExternal: () => {} },
+  };
+  const router = createModelRouter({ routingMode: "local_first", fusionPreset: "balanced" });
+  const edgeSwarm = createEdgeSwarmClient({
+    getRoutingMode: () => router.getSnapshot().routing_mode,
+    env: { AITHER_TEST_OFFLINE: "1" },
+  });
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "d2-shell-"));
+  const sh = createEncasingShell({
+    electron: fakeElectron,
+    platform: "win32",
+    homeDir: tmpHome,
+    statePath: path.join(tmpHome, "state.json"),
+    themePath: path.join(tmpHome, "theme.json"),
+    modelRouter: router,
+    edgeSwarmClient: edgeSwarm,
+    quotaClient: { getStatus: async () => ({ ok: true, local: { cost_usd: 0 }, cloud: { ok: false, reason: "offline" } }) },
+  });
+  try {
+    sh.setUiShell("hearth", { pushCloud: false });
+    const homeWin = createdWins.find((w) => w.loadedFile.endsWith("homeos-shell.html"));
+    assert.ok(homeWin, "setUiShell('hearth') must open homeos-shell.html");
+    assert.equal(homeWin.isVisible(), true);
+
+    sh.dispatchAction("homeos.hide");
+    assert.equal(homeWin.isVisible(), false);
+
+    sh.setUiShell("fairies", { pushCloud: false });
+    assert.equal(sh.getState().ui_shell, "fairies");
+
+    sh.dispatchAction("shell.model-posture");
+    assert.ok(menuTemplates.length >= 1);
+    const flatLabels = menuTemplates[0].map((i) => i.label).filter(Boolean);
+    assert.ok(flatLabels.some((l) => l.includes("Local Only")));
+    const localOnlyItem = menuTemplates[0].find((i) => i.label && i.label.includes("Local Only"));
+    localOnlyItem.click();
+    assert.equal(router.getSnapshot().routing_mode, "local_only");
+
+    const routeSet = ipcHandlers.get("aither-shell:model-route-set");
+    const routeRes = await routeSet(null, { routingMode: "hybrid_fusion", fusionPreset: "max" });
+    assert.equal(routeRes.ok, true);
+    assert.equal(routeRes.routing_mode, "hybrid_fusion");
+    assert.equal(routeRes.fusion_preset, "max");
+
+    const edgeSt = await ipcHandlers.get("aither-shell:edge-status")();
+    assert.equal(edgeSt.ok, false);
+    const qSt = await ipcHandlers.get("aither-shell:quota-status")();
+    assert.equal(qSt.local.cost_usd, 0);
+  } finally {
+    await sh.shutdown();
+    try { fs.rmSync(tmpHome, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+});

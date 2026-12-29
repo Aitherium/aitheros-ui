@@ -38,8 +38,13 @@
  */
 
 const { execFile, spawn } = require("node:child_process");
+const fs = require("node:fs");
+const http = require("node:http");
+const path = require("node:path");
 
 const MAX_TITLE = 300;
+const MAX_HTTP_BYTES = 256 * 1024;
+const DEFAULT_AWDIVE_OBSERVE_URL = "http://127.0.0.1:9452/observe?include_image=0&max_elements=0";
 
 // Persistent Windows helper script: compiles the user32 Add-Type ONCE and then
 // answers one JSON line per newline on stdin in ~2-5ms (avoiding a 2-6s
@@ -209,7 +214,93 @@ function parseLinuxXprop(activeOut, detailOut) {
     title: titleMatch ? cleanTitle(titleMatch[1].replace(/\\"/g, '"')) : "",
     exe: "",
     windowId,
+    backend: "x11:xprop",
   };
+}
+
+function isWaylandSession(env = process.env) {
+  const e = env && typeof env === "object" ? env : {};
+  const sessionType = String(e.XDG_SESSION_TYPE || "").trim().toLowerCase();
+  return sessionType === "wayland" || Boolean(e.WAYLAND_DISPLAY) || Boolean(e.HYPRLAND_INSTANCE_SIGNATURE);
+}
+
+function parseJsonPayload(payload) {
+  if (payload && typeof payload === "object") return payload;
+  const text = String(payload || "").trim();
+  if (!text) return null;
+  try {
+    const doc = JSON.parse(text);
+    return doc && typeof doc === "object" ? doc : null;
+  } catch {
+    return null;
+  }
+}
+
+function extractWorkspaceId(workspace) {
+  if (workspace == null) return "";
+  if (typeof workspace === "object") {
+    if (workspace.name != null && String(workspace.name).trim()) return cleanName(String(workspace.name));
+    if (workspace.id != null) return cleanName(String(workspace.id));
+    return "";
+  }
+  return cleanName(String(workspace));
+}
+
+/**
+ * Parse `hyprctl activewindow -j`.
+ * Empty `{}` means Hyprland answered and no window is focused (`empty: true`).
+ * Non-JSON / non-object returns null.
+ */
+function parseLinuxHyprctl(stdout) {
+  const row = parseJsonPayload(stdout);
+  if (!row || Array.isArray(row)) return null;
+  const pidNum = Number(row.pid);
+  const pid = Number.isFinite(pidNum) && pidNum > 0 ? pidNum : 0;
+  const app = cleanName(row.class || row.initialClass || "");
+  const title = cleanTitle(row.title || row.initialTitle || "");
+  const windowId = cleanName(row.address || "");
+  const workspaceId = extractWorkspaceId(row.workspace);
+  if (!pid && !app && !title && !windowId) {
+    return { pid: 0, app: "", title: "", exe: "", windowId: "", workspaceId, backend: "wayland:hyprland", empty: true };
+  }
+  return { pid, app, title, exe: "", windowId, workspaceId, backend: "wayland:hyprland" };
+}
+
+/**
+ * Parse `GET http://127.0.0.1:9452/observe?include_image=0&max_elements=0`.
+ */
+function parseAwdiveObserve(payload) {
+  const doc = parseJsonPayload(payload);
+  if (!doc || Array.isArray(doc) || doc.ok === false) return null;
+  const aw = doc.active_window;
+  if (!aw || typeof aw !== "object" || Array.isArray(aw)) return null;
+  const pidNum = Number(aw.pid);
+  const pid = Number.isFinite(pidNum) && pidNum > 0 ? pidNum : 0;
+  const frameApp = doc.frame && typeof doc.frame === "object" ? doc.frame.scoped_window : "";
+  const app = cleanName(aw.class || aw.initialClass || aw.app || frameApp || "");
+  const title = cleanTitle(aw.title || aw.initialTitle || "");
+  const windowId = cleanName(aw.address || aw.windowId || "");
+  const workspaceId = extractWorkspaceId(aw.workspace);
+  if (!pid && !app && !title) return null;
+  return { pid, app, title, exe: "", windowId, workspaceId, backend: "wayland:awdive" };
+}
+
+/**
+ * Parse `GET /context/live?compact=1` from `$XDG_RUNTIME_DIR/aither/user.sock`.
+ */
+function parseUserSockContext(payload) {
+  const doc = parseJsonPayload(payload);
+  if (!doc || Array.isArray(doc) || doc.ok === false) return null;
+  const d = doc.desktop;
+  if (!d || typeof d !== "object" || Array.isArray(d)) return null;
+  const pidNum = Number(d.pid);
+  const pid = Number.isFinite(pidNum) && pidNum > 0 ? pidNum : 0;
+  const app = cleanName(d.active_app || d.class || d.app || "");
+  const title = cleanTitle(d.active_title || d.title || "");
+  const windowId = cleanName(d.address || d.window_id || "");
+  const workspaceId = extractWorkspaceId(d.workspace);
+  if (!pid && !app && !title) return null;
+  return { pid, app, title, exe: "", windowId, workspaceId, backend: "wayland:user.sock" };
 }
 
 /** One line an agent can act on without reading a structure. */
@@ -236,6 +327,68 @@ const DEFAULT_RUN = (file, args, timeoutMs) =>
       (error, stdout) => (error ? reject(error) : resolve(String(stdout || ""))),
     );
   });
+
+function readBoundedHttpJson(req, timeoutMs) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+    req.setTimeout(timeoutMs, () => {
+      req.destroy();
+      done(null);
+    });
+    req.on("error", () => done(null));
+    req.on("response", (res) => {
+      if ((res.statusCode || 0) !== 200) {
+        res.resume();
+        done(null);
+        return;
+      }
+      const chunks = [];
+      let total = 0;
+      res.on("data", (chunk) => {
+        total += chunk.length;
+        if (total > MAX_HTTP_BYTES) {
+          req.destroy();
+          done(null);
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.on("end", () => {
+        done(parseJsonPayload(Buffer.concat(chunks).toString("utf8")));
+      });
+      res.on("error", () => done(null));
+    });
+    req.end();
+  });
+}
+
+const DEFAULT_FETCH_JSON = (url, timeoutMs) => {
+  try {
+    const req = http.request(url, { method: "GET" });
+    return readBoundedHttpJson(req, timeoutMs);
+  } catch {
+    return Promise.resolve(null);
+  }
+};
+
+const DEFAULT_QUERY_UNIX_JSON = (sockPath, reqPath, timeoutMs) => {
+  try {
+    if (!sockPath) return Promise.resolve(null);
+    const stat = fs.lstatSync(sockPath);
+    if (!stat.isSocket()) return Promise.resolve(null);
+    if (typeof process.getuid === "function" && stat.uid !== process.getuid()) return Promise.resolve(null);
+    if ((stat.mode & 0o077) !== 0) return Promise.resolve(null);
+    const req = http.request({ socketPath: sockPath, path: reqPath, method: "GET" });
+    return readBoundedHttpJson(req, timeoutMs);
+  } catch {
+    return Promise.resolve(null);
+  }
+};
 
 const PLATFORM_TIMEOUT_MS = 1800;
 const WIN_CACHE_TTL_MS = 350;
@@ -344,6 +497,7 @@ async function sampleHostContext(options = {}) {
   const run = options.run || DEFAULT_RUN;
   const timeoutMs = options.timeoutMs || PLATFORM_TIMEOUT_MS;
   const now = options.now || Date.now;
+  const env = options.env || process.env;
   const sampledAt = now();
 
   const fail = (reason) => ({ ok: false, platform, reason, sampledAt });
@@ -389,6 +543,60 @@ async function sampleHostContext(options = {}) {
     }
 
     if (platform === "linux") {
+      if (isWaylandSession(env)) {
+        const probeTimeout = Math.min(timeoutMs, 500);
+        const offline = env.AITHER_TEST_OFFLINE === "1" || process.env.AITHER_TEST_OFFLINE === "1";
+        let hyprEmpty = false;
+        try {
+          const hyprOut = await run("hyprctl", ["activewindow", "-j"], probeTimeout);
+          const parsedHypr = parseLinuxHyprctl(hyprOut);
+          if (parsedHypr) {
+            if (parsedHypr.empty) {
+              hyprEmpty = true;
+            } else {
+              return { ok: true, platform, ...parsedHypr, sampledAt };
+            }
+          }
+        } catch { /* fallback to awdive / user.sock */ }
+
+        const hasFetch = typeof options.fetchJson === "function";
+        const fetchJson = options.fetchJson || DEFAULT_FETCH_JSON;
+        if (hasFetch || (!hasCustomRun && !offline)) {
+          try {
+            const obs = await fetchJson(options.awdiveUrl || DEFAULT_AWDIVE_OBSERVE_URL, probeTimeout);
+            const parsedObs = parseAwdiveObserve(obs);
+            if (parsedObs) return { ok: true, platform, ...parsedObs, sampledAt };
+          } catch { /* fallback to user.sock */ }
+        }
+
+        const hasUnix = typeof options.queryUnixJson === "function";
+        const queryUnixJson = options.queryUnixJson || DEFAULT_QUERY_UNIX_JSON;
+        const sockPath = options.userSockPath || (env.XDG_RUNTIME_DIR ? path.join(env.XDG_RUNTIME_DIR, "aither", "user.sock") : "");
+        if (hasUnix || (!hasCustomRun && !offline && sockPath)) {
+          try {
+            const ctxDoc = await queryUnixJson(sockPath, "/context/live?compact=1", probeTimeout);
+            const parsedSock = parseUserSockContext(ctxDoc);
+            if (parsedSock) return { ok: true, platform, ...parsedSock, sampledAt };
+          } catch { /* exhausted */ }
+        }
+
+        if (hyprEmpty) {
+          return {
+            ok: true,
+            platform,
+            pid: 0,
+            app: "",
+            title: "",
+            exe: "",
+            windowId: "",
+            workspaceId: "",
+            backend: "wayland:hyprland",
+            sampledAt,
+          };
+        }
+        return fail("Wayland host-context unavailable (tried hyprctl, awdive :9452, user.sock)");
+      }
+
       const activeOut = await run("xprop", ["-root", "_NET_ACTIVE_WINDOW"], timeoutMs);
       const match = String(activeOut).match(
         /_NET_ACTIVE_WINDOW[^:]*:\s*(?:window id #\s*)?(0x[0-9a-fA-F]+)/,
@@ -424,8 +632,12 @@ module.exports = {
   brief,
   cleanTitle,
   dispose: () => resetWinWorker("disposed"),
+  isWaylandSession,
+  parseAwdiveObserve,
+  parseLinuxHyprctl,
   parseLinuxXprop,
   parseMacForeground,
+  parseUserSockContext,
   parseWindowsForeground,
   sampleHostContext,
 };

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import array
 import base64
+import fcntl
 import json
 import math
 import os
@@ -47,10 +48,13 @@ import wave
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
-for _wm_dir in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
-    _wm_s = str(_wm_dir)
-    if _wm_dir.is_dir() and _wm_s not in sys.path:
-        sys.path.insert(0, _wm_s)
+_FV_SELF_DIR = str(Path(__file__).resolve().parent)
+if _FV_SELF_DIR in sys.path:
+    sys.path.remove(_FV_SELF_DIR)
+sys.path.insert(0, _FV_SELF_DIR)
+_FV_LOCAL_BIN = Path.home() / ".local" / "bin"
+if _FV_LOCAL_BIN.is_dir() and str(_FV_LOCAL_BIN) not in sys.path:
+    sys.path.append(str(_FV_LOCAL_BIN))
 try:
     import awnix_wm as _awnix_wm
 except Exception:
@@ -59,6 +63,32 @@ try:
     import awnix_hello_sync as _awnix_hello_sync
 except Exception:
     _awnix_hello_sync = None
+try:
+    import awnix_os_control as _awnix_os_control
+except Exception:
+    _awnix_os_control = None  # type: ignore
+try:
+    import awnix_backends_api as _awnix_backends_api
+except Exception:
+    _awnix_backends_api = None  # type: ignore
+try:
+    import awnix_model_router as _awnix_model_router
+except Exception:
+    _awnix_model_router = None  # type: ignore
+try:
+    import awnix_context_envelope as _awnix_ctx_env
+except Exception:
+    _awnix_ctx_env = None  # type: ignore
+
+
+def _resolve_bin(name: str) -> str:
+    sib = Path(__file__).resolve().parent / name
+    if sib.is_file():
+        return str(sib)
+    local = Path.home() / ".local" / "bin" / name
+    if local.is_file():
+        return str(local)
+    return shutil.which(name) or str(local)
 
 STT_URL = f"http://127.0.0.1:{os.environ.get('AWNIX_STT_PORT', '10004')}/v1/audio/transcriptions"
 DESK_BASE = os.environ.get("AWDESK_URL", "http://127.0.0.1:47931").rstrip("/")
@@ -905,6 +935,231 @@ def _resolve_local_llm_model() -> str:
         pass
     _LOCAL_LLM_MODEL_CACHE.update({"ts": now, "model": m})
     return m
+
+
+def _select_voice_model_route(
+    task_class: str = "voice_turn",
+    *,
+    os_tier: Optional[str] = None,
+    home: Optional[Any] = None,
+    probe: bool = True,
+    probe_fn: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Select optimal `aither.model_route.v1` for voice turns / card triage / reasoning."""
+    if _awnix_backends_api is not None and hasattr(_awnix_backends_api, "select_model_route"):
+        return _awnix_backends_api.select_model_route(
+            task_class,
+            os_tier=os_tier,
+            home=home,
+            probe=probe,
+            probe_fn=probe_fn,
+            probe_timeout=0.2,
+        )
+    if _awnix_model_router is not None:
+        return _awnix_model_router.select_model_route(
+            task_class,
+            os_tier=os_tier,
+            home=home,
+            probe=probe,
+            probe_fn=probe_fn,
+            probe_timeout=0.2,
+        )
+    return {
+        "schema": "aither.model_route.v1",
+        "task_class": task_class,
+        "os_tier": os_tier or "aitheros",
+        "latency_budget_ms": 800,
+        "selected_model": _resolve_local_llm_model(),
+        "selected_backend_id": "awzeal-local",
+        "selected_endpoint": LOCAL_LLM_URL.split("/chat/completions", 1)[0],
+        "fallback_chain": [
+            {"backend_id": "awzeal-local", "model": _resolve_local_llm_model(), "base_url": LOCAL_LLM_URL.split("/chat/completions", 1)[0], "available": True}
+        ],
+        "reason": "router_unavailable_default",
+        "fallback_used": False,
+        "local_only_enforced": False,
+    }
+
+
+_VOICE_QUOTA_LOCK = threading.RLock()
+
+
+def _record_voice_quota_usage(model: str, data: Dict[str, Any], *, home: Optional[Any] = None) -> None:
+    try:
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        pt = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+        ct = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+        h = Path(home).expanduser().resolve() if home is not None else Path.home().resolve()
+        qp = h / ".local" / "state" / "awnix" / "quota-usage.json"
+        qp.parent.mkdir(parents=True, exist_ok=True)
+        lock_p = qp.parent / f".{qp.name}.lock"
+        with _VOICE_QUOTA_LOCK:
+            with open(lock_p, "a+", encoding="utf-8") as lf:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+                try:
+                    cur: Dict[str, Any] = {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0, "by_model": {}}
+                    if qp.is_file():
+                        try:
+                            old = json.loads(qp.read_text(encoding="utf-8", errors="ignore"))
+                            if isinstance(old, dict):
+                                cur.update(old)
+                        except Exception:
+                            pass
+                    cur["requests"] = int(cur.get("requests") or 0) + 1
+                    cur["prompt_tokens"] = int(cur.get("prompt_tokens") or 0) + pt
+                    cur["completion_tokens"] = int(cur.get("completion_tokens") or 0) + ct
+                    cur["tokens_total"] = cur["prompt_tokens"] + cur["completion_tokens"]
+                    by_m = dict(cur.get("by_model") or {})
+                    mk = str(model or "local")[:80]
+                    mr = dict(by_m.get(mk) or {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0})
+                    mr["requests"] = int(mr.get("requests") or 0) + 1
+                    mr["prompt_tokens"] = int(mr.get("prompt_tokens") or 0) + pt
+                    mr["completion_tokens"] = int(mr.get("completion_tokens") or 0) + ct
+                    by_m[mk] = mr
+                    cur["by_model"] = by_m
+                    cur["updated_at"] = time.time()
+                    fd, tmp_name = tempfile.mkstemp(prefix=f".{qp.name}.", suffix=".tmp", dir=str(qp.parent))
+                    try:
+                        os.fchmod(fd, 0o600)
+                        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                            fh.write(json.dumps(cur, indent=2) + "\n")
+                            fh.flush()
+                            os.fsync(fh.fileno())
+                        os.replace(tmp_name, str(qp))
+                        os.chmod(str(qp), 0o600)
+                    except Exception:
+                        try:
+                            os.unlink(tmp_name)
+                        except OSError:
+                            pass
+                        raise
+                finally:
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        pass
+
+
+def _extract_routed_chat_content(resp: Any, route: Optional[Dict[str, Any]] = None) -> str:
+    if not isinstance(resp, dict):
+        return ""
+    if _awnix_model_router is not None and hasattr(_awnix_model_router, "extract_chat_response_text"):
+        fmt = str((route or {}).get("api_format") or ("anthropic" if ("content" in resp and "choices" not in resp) else "openai"))
+        txt = _awnix_model_router.extract_chat_response_text(resp, fmt)
+        if txt:
+            return txt
+    return str((((resp.get("choices") or [{}])[0].get("message") or {}).get("content") or "")).strip()
+
+
+def _call_routed_chat(
+    task_class: str,
+    messages: List[Dict[str, str]],
+    *,
+    max_tokens: int = 200,
+    temperature: float = 0.2,
+    timeout: float = 6.0,
+    extra_body: Optional[Dict[str, Any]] = None,
+    extra_headers: Optional[Dict[str, str]] = None,
+    route_override: Optional[Dict[str, Any]] = None,
+    home: Optional[Any] = None,
+    secret_lookup: Optional[Any] = None,
+) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+    """Execute chat completion via `aither.model_route.v1` with ordered fallback & 90s cooldown recording."""
+    route = dict(route_override) if isinstance(route_override, dict) else _select_voice_model_route(task_class, home=home)
+    chain: List[Dict[str, Any]] = [dict(c) for c in (route.get("fallback_chain") or []) if isinstance(c, dict)]
+
+    # Respect explicit LOCAL_LLM_URL override (e.g., tests or custom port) if not already in chain
+    env_llm = str(LOCAL_LLM_URL or "").strip()
+    if env_llm:
+        env_base = env_llm.split("/chat/completions", 1)[0].rstrip("/")
+        if not any(str(c.get("base_url") or "").rstrip("/") == env_base for c in chain):
+            chain.append({
+                "backend_id": "awzeal-local-env",
+                "model": _resolve_local_llm_model(),
+                "base_url": env_base,
+                "available": True,
+                "is_local": True,
+                "requires_key": False,
+                "api_format": "openai",
+            })
+
+    for cand in chain:
+        bid = str(cand.get("backend_id") or "")
+        base_url = str(cand.get("base_url") or "").rstrip("/")
+        if not base_url or bid == "static-template":
+            continue
+        if cand.get("available") is False:
+            continue
+        model = str(cand.get("model") or _resolve_local_llm_model())
+        if _awnix_model_router is not None and hasattr(_awnix_model_router, "build_chat_request_for_candidate"):
+            built = _awnix_model_router.build_chat_request_for_candidate(
+                {**cand, "model": model},
+                messages,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                extra_body=extra_body,
+                extra_headers=extra_headers,
+                home=home,
+                secret_lookup=secret_lookup,
+            )
+            if built is None:
+                continue
+            chat_url, headers, body, api_fmt = built
+        else:
+            if cand.get("requires_key") or cand.get("group") == "cloud_byok":
+                continue
+            api_fmt = "openai"
+            chat_url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+            body = {
+                "model": model,
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+                "stream": False,
+                "chat_template_kwargs": {"enable_thinking": False},
+            }
+            if extra_body:
+                body.update(extra_body)
+            headers = {"Content-Type": "application/json"}
+            if extra_headers:
+                headers.update(extra_headers)
+
+        t0 = time.perf_counter()
+        try:
+            req = urllib.request.Request(chat_url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                dt_ms = (time.perf_counter() - t0) * 1000.0
+                d = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if _awnix_model_router is not None and hasattr(_awnix_model_router, "extract_chat_response_text"):
+                content = _awnix_model_router.extract_chat_response_text(d, api_fmt)
+            else:
+                content = str((((d.get("choices") or [{}])[0].get("message") or {}).get("content") or "")).strip()
+            if not content:
+                if _awnix_backends_api is not None and hasattr(_awnix_backends_api, "record_model_outcome"):
+                    _awnix_backends_api.record_model_outcome(bid, model, ok=False, latency_ms=dt_ms, tokens=0, error="zero_tokens", home=home)
+                continue
+            if _awnix_backends_api is not None and hasattr(_awnix_backends_api, "record_model_outcome"):
+                _awnix_backends_api.record_model_outcome(bid, model, ok=True, latency_ms=dt_ms, tokens=max(1, len(content.split())), home=home)
+            _record_voice_quota_usage(model, d, home=home)
+            used_route = dict(route)
+            used_route["selected_backend_id"] = bid
+            used_route["selected_model"] = model
+            used_route["selected_endpoint"] = base_url
+            used_route["api_format"] = api_fmt
+            used_route["fallback_used"] = bool(route.get("fallback_used")) or (bid != route.get("selected_backend_id"))
+            if isinstance(d, dict) and not d.get("choices"):
+                d = dict(d)
+                d["choices"] = [{"message": {"role": "assistant", "content": content}}]
+            return d, used_route
+        except urllib.error.HTTPError as herr:
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            if _awnix_backends_api is not None and hasattr(_awnix_backends_api, "record_model_outcome"):
+                _awnix_backends_api.record_model_outcome(bid, model, ok=False, latency_ms=dt_ms, status_code=herr.code, error=str(herr), home=home)
+        except Exception as exc:
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            if _awnix_backends_api is not None and hasattr(_awnix_backends_api, "record_model_outcome"):
+                _awnix_backends_api.record_model_outcome(bid, model, ok=False, latency_ms=dt_ms, error=str(exc), home=home)
+
+    return None, route
 _ENV_AGENT_CHAT_URL = os.environ.get("AWNIX_AGENT_CHAT_URL", "").strip()
 _ENV_AGENT_PORT = os.environ.get("AWNIX_AGENT_PORT", "").strip()
 AGENT_CHAT_URL = _ENV_AGENT_CHAT_URL or f"http://127.0.0.1:{_ENV_AGENT_PORT or '10001'}/chat"
@@ -1977,9 +2232,24 @@ def _ask_aither_agent(
         return "\n".join(parts)
 
     chat_url = _resolve_agent_chat_url()
+    agent_route = _select_voice_model_route("deep_reasoning", probe=False)
+    agent_ctx_env: Optional[Dict[str, Any]] = None
+    if _awnix_ctx_env is not None:
+        try:
+            agent_ctx_env = _awnix_ctx_env.load_context_envelope() or _awnix_ctx_env.build_context_envelope(
+                session_id=session_id, active_verb="voice_agent", persist=False
+            )
+        except Exception:
+            agent_ctx_env = None
 
     def _post(m: str, *, include_audio: bool = False) -> Tuple[Optional[Dict[str, Any]], str]:
-        body_obj: Dict[str, Any] = {"message": m, "session_id": session_id}
+        body_obj: Dict[str, Any] = {
+            "message": m,
+            "session_id": session_id,
+            "model_route": agent_route,
+        }
+        if agent_ctx_env is not None:
+            body_obj["context_envelope"] = agent_ctx_env
         if include_audio and raw_pcm:
             body_obj["input_audio"] = build_input_audio_payload(
                 raw_pcm, audio_format=audio_format, sample_rate=SAMPLE_RATE, channels=1
@@ -3886,6 +4156,199 @@ _FOCUS_APP_RE = re.compile(
     re.I,
 )
 
+_DIRECT_OS_CONTROL_RE = re.compile(
+    r"^\s*(?:(?:hey|hi|ok(?:ay)?|yo)\s+)?(?:(?:aither|aether|ether)[\s,.:;-]+)?(?:please\s+)?"
+    r"(?:"
+    r"(?:set|turn|raise|lower|increase|decrease|adjust|mute|unmute)\s+(?:the\s+)?(?:audio|sound|volume|speaker|speakers|mic|microphone)\b.*|"
+    r"(?:volume|brightness)\s+(?:to\s+)?(?:\d{1,3}\s*(?:%|percent)?|up|down|max|min)\b.*|"
+    r"(?:mute|unmute)(?:\s+the)?(?:\s+(?:audio|sound|volume|mic|microphone))?\s*$|"
+    r"(?:set|adjust|turn|raise|lower|increase|decrease)\s+(?:the\s+)?(?:screen\s+)?brightness\b.*|"
+    r"(?:turn\s+(?:on|off)|enable|disable|toggle|set)\s+(?:the\s+)?night\s*light\b.*|(?:turn\s+)?(?:the\s+)?night\s*light\s+(?:on|off|toggle)\b.*|"
+    r"(?:set|change)\s+(?:the\s+)?(?:display\s+)?scale\s+to\s+\d+(?:\.\d+)?|"
+    r"(?:keyboard\s+backlight|kbd\s+backlight)\s+(?:up|down|off|toggle|[0-3])|"
+    r"(?:set\s+)?top\s*bar\s+(?:mode\s+)?(?:to\s+)?(?:single|dual)|"
+    r"(?:turn\s+(?:on|off)|enable|disable|toggle)\s+(?:the\s+)?(?:wi-?fi|bluetooth|tailscale|aithermesh)\b.*|"
+    r"(?:turn\s+)?(?:the\s+)?(?:wi-?fi|bluetooth|tailscale|aithermesh)\s+(?:on|off|connect|disconnect)\b.*|"
+    r"(?:set\s+)?power\s+(?:mode|profile)\s+(?:to\s+)?(?:performance|balanced|power[\s-]?saver)|"
+    r"(?:save|take|create)\s+(?:a\s+)?(?:system\s+)?snapshot|"
+    r"(?:switch|set|change)\s+(?:the\s+)?(?:os\s+tier|tier|shell|ui|mode|desktop)\s+(?:to\s+)?(?:home\s*os|hearth|aither\s*os|uprize\s*os|uprise\s*os|fairies(?:\s+os)?|zen|command|desktop|minimal)\b.*|"
+    r"(?:switch|go)\s+to\s+(?:home\s*os|hearth(?:\s+mode)?|aither\s*os|uprize\s*os|uprise\s*os|fairies(?:\s+os)?|(?:zen|command|desktop|minimal)(?:\s+mode)?)\b.*|"
+    r"(?:set|switch|change)\s+(?:the\s+)?theme\s+(?:to\s+)?[a-z0-9 ._-]+|"
+    r"(?:switch|set|change|use)\s+(?:the\s+)?(?:ai\s+)?(?:model|backend|routing(?:\s+mode)?|route)\s+(?:to\s+)?[a-z0-9._ -]+|"
+    r"(?:pin|save|remember)\s+(?:(?:the|this)\s+)?(?:active\s+)?context(?:\s+as\s+.+)?|"
+    r"(?:clear|reset|forget)\s+(?:(?:the|this)\s+)?(?:active\s+)?context|"
+    r"adaptive\s+(?:hotbar|(?:context\s+)?deck)\s+(?:on|off|toggle)\b.*|"
+    r"hotbar\s+deck\s+(?:on|off|toggle)\b.*|"
+    r"(?:hotbar|action\s*bar)\s+(?:to\s+)?(?:layer|slot|dock|move|adaptive|deck|context|activate|run|invoke)\b.*|"
+    r"(?:activate|press|run|open)\s+(?:hotbar|action\s*bar)\s+slot\s+(?:f\s*)?(?:[1-9]|10)|"
+    r"undo\s+(?:last\s+)?(?:setting|os\s+control|change|action)"
+    r")\s*[.!?]*$",
+    re.I,
+)
+
+_LAST_OS_CONTROL_RECEIPT: Dict[str, Any] = {}
+
+
+def parse_voice_os_intent(text: str) -> Optional[Dict[str, Any]]:
+    """Deterministically parse voice OS config/control, tier, model, context, and hotbar intents."""
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    body, _had_wake = _strip_wake_prefix(raw)
+    if not body:
+        return None
+    low = re.sub(r"\s+", " ", body.lower()).strip(" .!?")
+
+    # 1. Undo
+    if re.fullmatch(r"(?:undo|revert)\s+(?:the\s+)?(?:last\s+)?(?:setting|os\s+control|control|change|action)", low):
+        return {"action": "os_control", "domain": "system", "os_action": "undo", "params": {}}
+
+    # 2. Audio (volume, mute, mic)
+    m_vol = re.search(r"(?:set\s+(?:the\s+)?)?(?:audio\s+|sound\s+|speaker\s+)?volume\s+(?:to\s+)?(\d{1,3})\s*(?:%|percent)?\b", low)
+    if m_vol and "mic" not in low:
+        return {"action": "os_control", "domain": "audio", "os_action": "set_volume", "params": {"sink_vol": max(0, min(120, int(m_vol.group(1))))}}
+    if re.search(r"\b(?:turn|raise|increase|bump)\s+(?:the\s+)?volume\s+up\b|\bvolume\s+up\b", low) and "mic" not in low:
+        return {"action": "os_control", "domain": "audio", "os_action": "step_volume", "params": {"sink_vol_delta": 10}}
+    if re.search(r"\b(?:turn|lower|decrease|drop)\s+(?:the\s+)?volume\s+down\b|\bvolume\s+down\b", low) and "mic" not in low:
+        return {"action": "os_control", "domain": "audio", "os_action": "step_volume", "params": {"sink_vol_delta": -10}}
+    if re.fullmatch(r"(?:mute)(?:\s+(?:the\s+)?(?:audio|sound|volume|speakers?))?", low):
+        return {"action": "os_control", "domain": "audio", "os_action": "set_mute", "params": {"sink_muted": True}}
+    if re.fullmatch(r"(?:unmute)(?:\s+(?:the\s+)?(?:audio|sound|volume|speakers?))?", low):
+        return {"action": "os_control", "domain": "audio", "os_action": "set_mute", "params": {"sink_muted": False}}
+    m_micv = re.search(r"(?:mic|microphone)\s+volume\s+(?:to\s+)?(\d{1,3})\s*(?:%|percent)?\b", low)
+    if m_micv:
+        return {"action": "os_control", "domain": "audio", "os_action": "set_mic_volume", "params": {"mic_vol": max(0, min(100, int(m_micv.group(1))))}}
+    if re.fullmatch(r"mute\s+(?:the\s+)?(?:mic|microphone)", low):
+        return {"action": "os_control", "domain": "audio", "os_action": "set_mic_mute", "params": {"mic_muted": True}}
+    if re.fullmatch(r"unmute\s+(?:the\s+)?(?:mic|microphone)", low):
+        return {"action": "os_control", "domain": "audio", "os_action": "set_mic_mute", "params": {"mic_muted": False}}
+
+    # 3. Display (brightness, nightlight, scale, kbd_backlight, top_bar_mode)
+    m_bri = re.search(r"(?:set\s+(?:the\s+)?)?(?:screen\s+)?brightness\s+(?:to\s+)?(\d{1,3})\s*(?:%|percent)?\b", low)
+    if m_bri:
+        return {"action": "os_control", "domain": "display", "os_action": "set_brightness", "params": {"brightness": max(5, min(100, int(m_bri.group(1))))}}
+    if re.search(r"\b(?:brightness\s+up|increase\s+brightness|raise\s+brightness)\b", low):
+        return {"action": "os_control", "domain": "display", "os_action": "step_brightness", "params": {"brightness_delta": 15}}
+    if re.search(r"\b(?:brightness\s+down|decrease\s+brightness|lower\s+brightness)\b", low):
+        return {"action": "os_control", "domain": "display", "os_action": "step_brightness", "params": {"brightness_delta": -15}}
+    m_nl = re.search(r"(?:turn\s+(on|off)\s+(?:the\s+)?night\s*light|turn\s+(?:the\s+)?night\s*light\s+(on|off)|night\s*light\s+(on|off)|(enable|disable|toggle)\s+(?:the\s+)?night\s*light)", low)
+    if m_nl:
+        tok_nl = next((g for g in m_nl.groups() if g), "toggle")
+        nl_val: Any = "toggle" if tok_nl == "toggle" else (tok_nl in ("on", "enable"))
+        return {"action": "os_control", "domain": "display", "os_action": "set_nightlight", "params": {"nightlight": nl_val}}
+    m_sc = re.search(r"(?:set|change)\s+(?:the\s+)?(?:display\s+)?scale\s+to\s+(\d(?:\.\d{1,2})?)", low)
+    if m_sc:
+        return {"action": "os_control", "domain": "display", "os_action": "set_scale", "params": {"scale": m_sc.group(1)}}
+    m_kb = re.search(r"(?:keyboard|kbd)\s+backlight\s+(up|down|off|toggle|[0-3])", low)
+    if m_kb:
+        return {"action": "os_control", "domain": "display", "os_action": "set_kbd_backlight", "params": {"kbd_backlight": m_kb.group(1)}}
+    m_tb = re.search(r"(?:set\s+)?top\s*bar\s+(?:mode\s+)?(?:to\s+)?(single|dual)", low)
+    if m_tb:
+        return {"action": "os_control", "domain": "display", "os_action": "set_top_bar_mode", "params": {"top_bar_mode": m_tb.group(1)}}
+
+    # 4. Connectivity (wifi, bluetooth, tailscale)
+    m_conn = re.search(
+        r"(?:(turn|enable|disable|toggle|connect|disconnect)\s+(?:the\s+)?(?:(on|off)\s+)?(wi-?fi|bluetooth|tailscale|aithermesh)(?:\s+(on|off))?|"
+        r"(wi-?fi|bluetooth|tailscale|aithermesh)\s+(on|off|connect|disconnect))",
+        low,
+    )
+    if m_conn:
+        if m_conn.group(3):
+            verb, st1, dev, st2 = m_conn.group(1), m_conn.group(2), m_conn.group(3), m_conn.group(4)
+            state_w = st1 or st2 or verb
+        else:
+            dev, state_w = m_conn.group(5), m_conn.group(6)
+        dev_norm = "wifi" if "wi" in dev else ("bluetooth" if "blue" in dev else "tailscale")
+        val_c: Any = "toggle" if state_w == "toggle" else (state_w in ("on", "enable", "connect"))
+        return {"action": "os_control", "domain": "connectivity", "os_action": f"set_{dev_norm}", "params": {dev_norm: val_c}}
+
+    # 5. Power
+    m_pm = re.search(r"(?:set\s+)?power\s+(?:mode|profile)\s+(?:to\s+)?(performance|balanced|power[\s-]?saver)", low)
+    if m_pm:
+        pm_val = "power-saver" if "saver" in m_pm.group(1) else m_pm.group(1)
+        return {"action": "os_control", "domain": "power", "os_action": "set_power_mode", "params": {"power_mode": pm_val}}
+    if re.search(r"\b(?:save|take|create)\s+(?:a\s+)?(?:system\s+)?snapshot\b", low):
+        return {"action": "os_control", "domain": "power", "os_action": "snapshot", "params": {"reason": "voice"}}
+
+    # 6. OS Tier & Layout Mode / UI Shell
+    m_tier = re.search(
+        r"(?:switch|set|change|go)\s+(?:the\s+)?(?:(?:os\s+)?tier\s+)?(?:to\s+)?(home\s*os|hearth(?:\s+mode)?|aither\s*os|uprize\s*os|uprise\s*os|fairies(?:\s+os)?)$",
+        low,
+    )
+    if m_tier:
+        t_raw = m_tier.group(1).replace(" mode", "").replace(" ", "").strip()
+        if "hearth" in t_raw or "home" in t_raw:
+            t_canon = "homeos"
+        elif "upriz" in t_raw or "upris" in t_raw:
+            t_canon = "uprizeos"
+        elif "fair" in t_raw:
+            t_canon = "fairies"
+        else:
+            t_canon = "aitheros"
+        return {"action": "os_control", "domain": "os.tier", "os_action": "set_tier", "params": {"tier": t_canon}}
+
+    m_lay = re.search(r"(?:switch|set|change|go)\s+(?:the\s+)?(?:layout(?:\s+mode)?\s+)?(?:to\s+)?(command|desktop|zen|minimal)(?:\s+mode)?$", low)
+    if m_lay:
+        return {"action": "os_control", "domain": "layout_mode", "os_action": "set_layout_mode", "params": {"layout_mode": m_lay.group(1)}}
+
+    # 7. Theme
+    m_th = re.search(r"(?:set|switch|change)\s+(?:the\s+)?theme\s+(?:to\s+)?([a-z0-9 ._-]+)$", low)
+    if m_th:
+        preset_norm = re.sub(r"\s+", "-", m_th.group(1).strip())
+        return {"action": "os_control", "domain": "theme", "os_action": "set_theme", "params": {"preset": preset_norm}}
+
+    # 8. Model Route
+    m_mod = re.search(
+        r"(?:switch|set|change|use)\s+(?:the\s+)?(?:ai\s+)?(?:model|backend|routing(?:\s+mode)?|route)\s+(?:to\s+)?([a-z0-9._ -]+)$",
+        low,
+    )
+    if m_mod:
+        alias = m_mod.group(1).strip().replace(" ", "_").replace("-", "_")
+        alias_map = {
+            "bonsai": "bonsai", "bonsai_local": "bonsai", "bonsai_2": "bonsai", "bonsai2": "bonsai",
+            "zeal": "zeal", "aitherzeal": "zeal", "35b": "35b", "awzeal": "awzeal",
+            "14b": "14b", "4b": "4b", "router": "router", "fusion": "fusion",
+            "local": "local", "local_only": "local_only", "offline": "local_only",
+            "local_first": "local_first", "hybrid": "hybrid", "hybrid_fusion": "hybrid_fusion",
+            "cloud": "cloud", "cloud_primary": "cloud_primary", "ollama": "ollama",
+        }
+        if alias in alias_map:
+            return {"action": "os_control", "domain": "model_route", "os_action": "set_model_route", "params": {"alias": alias_map[alias]}}
+        return {"action": "os_control", "domain": "model_route", "os_action": "set_model_route", "params": {"model": m_mod.group(1).strip()}}
+
+    # 9. Context pin / clear / status
+    m_pin = re.match(r"^(?:pin|save|remember)\s+(?:(?:the|this)\s+)?(?:active\s+)?context(?:\s+as\s+(.+))?$", low)
+    if m_pin:
+        lbl = (m_pin.group(1) or "").strip()
+        return {"action": "os_control", "domain": "context", "os_action": "pin", "params": {"label": lbl}}
+    if re.fullmatch(r"(?:clear|reset|forget)\s+(?:(?:the|this)\s+)?(?:active\s+)?context", low):
+        return {"action": "os_control", "domain": "context", "os_action": "clear", "params": {}}
+
+    # 10. Hotbar (layer, slot, invoke_slot, dock, adaptive, adaptive_deck, context)
+    m_hb_layer = re.search(r"(?:hotbar|action\s*bar)\s+(?:to\s+)?layer\s+(\d+|dock|apps|smart|input|nav|skills|pillars|brain|spirits|crew)\b", low)
+    if m_hb_layer:
+        return {"action": "os_control", "domain": "hotbar", "os_action": "layer", "params": {"layer": m_hb_layer.group(1)}}
+    m_hb_slot = re.search(r"(?:(?:activate|press|run|open)\s+)?(?:hotbar|action\s*bar)\s+slot\s+(?:f\s*)?([1-9]|10)\b", low)
+    if m_hb_slot:
+        return {"action": "os_control", "domain": "hotbar", "os_action": "slot", "params": {"slot": int(m_hb_slot.group(1))}}
+    m_hb_dock = re.search(r"(?:hotbar|action\s*bar)\s+(?:dock\s+|move\s+)?(?:to\s+)?(bottom|top|left|right|auto)\b", low)
+    if m_hb_dock:
+        return {"action": "os_control", "domain": "hotbar", "os_action": "dock", "params": {"dock": m_hb_dock.group(1)}}
+    m_hb_deck = re.search(r"(?:adaptive\s+(?:context\s+)?deck|hotbar\s+deck)\s+(on|off|toggle)", low)
+    if m_hb_deck:
+        return {"action": "os_control", "domain": "hotbar", "os_action": "adaptive_deck", "params": {"adaptive_deck": m_hb_deck.group(1)}}
+    m_hb_adapt = re.search(r"adaptive\s+hotbar\s+(on|off)", low)
+    if m_hb_adapt:
+        return {"action": "os_control", "domain": "hotbar", "os_action": "adaptive", "params": {"adaptive": m_hb_adapt.group(1)}}
+    m_hb_ctx = re.search(r"(?:hotbar|action\s*bar)\s+context\s+(browser|code|terminal|files|media|chat|desktop)\b", low)
+    if m_hb_ctx:
+        return {"action": "os_control", "domain": "hotbar", "os_action": "context", "params": {"context": m_hb_ctx.group(1)}}
+    m_hb_inv = re.search(r"(?:hotbar|action\s*bar)\s+(?:activate|run|invoke)\s+([a-z0-9 _.-]{2,32})$", low)
+    if m_hb_inv:
+        return {"action": "os_control", "domain": "hotbar", "os_action": "invoke_slot", "params": {"query": m_hb_inv.group(1).strip()}}
+
+    return None
+
 
 def _strip_wake_prefix(text: str) -> Tuple[str, bool]:
     s = (text or "").strip()
@@ -3905,6 +4368,11 @@ def parse_voice_desktop_intent(text: str) -> Optional[Dict[str, Any]]:
     m_dir = _DIRECT_DICTATE_RE.match(raw)
     if m_dir:
         return {"action": "dictate", "auto_send": bool(m_dir.group("send"))}
+
+    # 1b) Deterministic OS config / control / tier / model / context / hotbar intent
+    os_intent = parse_voice_os_intent(raw)
+    if os_intent is not None:
+        return os_intent
 
     body, had_wake = _strip_wake_prefix(raw)
     if not body:
@@ -4256,9 +4724,77 @@ def _launch_dictate_handsfree(*, auto_send: bool = False) -> bool:
         return False
 
 
-def _execute_voice_desktop_intent(intent: Dict[str, Any]) -> Tuple[bool, str]:
+def _execute_voice_os_intent_detailed(
+    intent: Dict[str, Any],
+    *,
+    home: Optional[Any] = None,
+    xdg_runtime_dir: Optional[Any] = None,
+    backend_mode: str = "auto",
+    state_file: Optional[Path] = None,
+    runner: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Execute an `os_control` voice intent and return full `aither.os_control.v1` receipt."""
+    global _LAST_OS_CONTROL_RECEIPT
+    if _awnix_os_control is None:
+        return {
+            "schema": "aither.os_control.v1",
+            "ok": False,
+            "domain": str(intent.get("domain") or ""),
+            "action": str(intent.get("os_action") or ""),
+            "read_back_match": False,
+            "receipt_id": "",
+            "spoken": "OS control module is unavailable.",
+        }
+    dom = str(intent.get("domain") or "")
+    os_act = str(intent.get("os_action") or "")
+    prm = dict(intent.get("params") or {})
+    if dom == "system" and os_act == "undo":
+        res = _awnix_os_control.undo_last_control(
+            home=home,
+            xdg_runtime_dir=xdg_runtime_dir,
+            backend_mode=backend_mode,
+            state_file=state_file,
+            runner=runner,
+        )
+    else:
+        res = _awnix_os_control.execute_os_control(
+            dom,
+            os_act,
+            prm,
+            home=home,
+            xdg_runtime_dir=xdg_runtime_dir,
+            backend_mode=backend_mode,
+            state_file=state_file,
+            runner=runner,
+        )
+    _LAST_OS_CONTROL_RECEIPT = dict(res)
+    return res
+
+
+def _execute_voice_desktop_intent(
+    intent: Dict[str, Any],
+    *,
+    home: Optional[Any] = None,
+    xdg_runtime_dir: Optional[Any] = None,
+    backend_mode: str = "auto",
+    state_file: Optional[Path] = None,
+    runner: Optional[Any] = None,
+) -> Tuple[bool, str]:
     """Execute a parsed voice desktop intent and return (ok, spoken_confirmation)."""
     act = intent.get("action")
+
+    if act == "os_control":
+        res = _execute_voice_os_intent_detailed(
+            intent,
+            home=home,
+            xdg_runtime_dir=xdg_runtime_dir,
+            backend_mode=backend_mode,
+            state_file=state_file,
+            runner=runner,
+        )
+        ok_rb = bool(res.get("ok") and res.get("read_back_match"))
+        spoken = str(res.get("spoken") or ("Done." if ok_rb else "Could not verify OS setting."))
+        return ok_rb, spoken
 
     if act == "dictate":
         auto_send = bool(intent.get("auto_send"))
@@ -5172,6 +5708,17 @@ def _run_streaming_bubble(
             "anim_id": 0,
             "hist_items": _load_bubble_history(),
             "hist_pos": -1,
+            "active_payload": {
+                "card_id": card_id,
+                "title": title,
+                "text": text,
+                "summary": summary,
+                "source": source,
+                "host": host,
+                "agent": agent,
+                "facts": list(facts),
+                "options": list(options),
+            },
         }
         anim = {"phase": 0.0, "speaking": True}
 
@@ -5381,8 +5928,10 @@ def _run_streaming_bubble(
 
         # ── Row 4: 1-Click Decision Card Option Buttons (flush 2-column grid) ──
         opt_buttons: List[Gtk.Button] = []
+        opt_grid_ref: List[Any] = [None]
         if options:
             opt_grid = Gtk.Grid()
+            opt_grid_ref[0] = opt_grid
             opt_grid.set_column_homogeneous(True)
             opt_grid.set_column_spacing(8)
             opt_grid.set_row_spacing(8)
@@ -5538,12 +6087,20 @@ def _run_streaming_bubble(
         def _on_copy(*_):
             st["engaged"] = True
             _cancel_close()
+            ap = st.get("active_payload") or {}
+            ap_cid = str(ap.get("card_id") or "")
+            ap_title = str(ap.get("title") or "")
+            ap_text = str(ap.get("text") or "")
+            ap_summary = str(ap.get("summary") or "")
+            ap_source = str(ap.get("source") or source)
+            ap_host = str(ap.get("host") or host)
+            ap_facts = list(ap.get("facts") or [])
             blob = "\n".join(filter(None, [
-                f"[{sp_lbl.upper()} · {source} · {host}" + (f" · {card_id}]" if card_id else "]"),
-                f"Title: {title}" if title else "",
-                f"Spoken: {text}",
-                f"Summary: {summary}" if (summary and summary != text) else "",
-                ("Facts:\n" + "\n".join(f"- {f}" for f in facts)) if facts else "",
+                f"[{sp_lbl.upper()} · {ap_source} · {ap_host}" + (f" · {ap_cid}]" if ap_cid else "]"),
+                f"Title: {ap_title}" if ap_title else "",
+                f"Spoken: {ap_text}",
+                f"Summary: {ap_summary}" if (ap_summary and ap_summary != ap_text) else "",
+                ("Facts:\n" + "\n".join(f"- {f}" for f in ap_facts)) if ap_facts else "",
             ]))
             try:
                 subprocess.run(["wl-copy"], input=blob.encode("utf-8"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0, check=False)
@@ -5557,8 +6114,16 @@ def _run_streaming_bubble(
         chat_btn.add_css_class("fb-hbtn")
         chat_btn.set_tooltip_text("Open full Chat with this card context copied")
         def _on_chat(*_):
+            ap = st.get("active_payload") or {}
+            ap_cid = str(ap.get("card_id") or "")
+            ap_title = str(ap.get("title") or "")
+            ap_text = str(ap.get("text") or "")
+            ap_summary = str(ap.get("summary") or "")
+            ap_agent = str(ap.get("agent") or agent)
+            ap_facts = list(ap.get("facts") or [])
+            ap_opts = list(ap.get("options") or [])
             _open_chat_handoff(
-                {"id": card_id, "title": title or text[:80], "agent": agent, "summary": summary or text, "facts": facts, "options": options},
+                {"id": ap_cid, "title": ap_title or ap_text[:80], "agent": ap_agent, "summary": ap_summary or ap_text, "facts": ap_facts, "options": ap_opts},
                 [],
                 "Opened from fairy bubble",
             )
@@ -5581,11 +6146,16 @@ def _run_streaming_bubble(
             open_thread_btn.set_tooltip_text("Open live tracked work thread in Command Center")
             open_thread_btn.set_visible(False)
             def _on_open_thread(*_):
-                url = str(st.get("thread_url") or f"http://127.0.0.1:9446/threads?id={urllib.parse.quote(card_id, safe='')}")
-                subprocess.Popen(
-                    [str(Path.home() / ".local/bin/awnix-open-app"), url],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
-                )
+                ap_cid = str((st.get("active_payload") or {}).get("card_id") or card_id)
+                url = str(st.get("thread_url") or f"http://127.0.0.1:9446/threads?id={urllib.parse.quote(ap_cid, safe='')}")
+                open_bin = _resolve_bin("awnix-open-app")
+                if Path(open_bin).is_file() or shutil.which(open_bin):
+                    subprocess.Popen(
+                        [open_bin, url],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                    )
+                else:
+                    status_l.set_text("! awnix-open-app unavailable")
             open_thread_btn.connect("clicked", _on_open_thread)
             ftr.append(open_thread_btn)
 
@@ -5594,7 +6164,9 @@ def _run_streaming_bubble(
             snooze_btn.add_css_class("fb-hbtn")
             snooze_btn.set_tooltip_text("Snooze this card for 15 minutes")
             def _on_snooze(*_):
-                _snooze_card_local(card_id, minutes=15)
+                ap_cid = str((st.get("active_payload") or {}).get("card_id") or card_id)
+                if ap_cid:
+                    _snooze_card_local(ap_cid, minutes=15)
                 _fly_out_and_quit(force=True)
             snooze_btn.connect("clicked", _on_snooze)
             ftr.append(snooze_btn)
@@ -5643,6 +6215,24 @@ def _run_streaming_bubble(
             p_cid = str(prev.get("card_id") or "")
             p_title = str(prev.get("title") or "")
             p_txt = str(prev.get("text") or "")
+            p_summary = str(prev.get("summary") or p_txt)
+            st["active_payload"] = {
+                "card_id": p_cid,
+                "title": p_title,
+                "text": p_txt,
+                "summary": p_summary,
+                "source": p_src,
+                "host": p_host,
+                "agent": str(prev.get("agent") or agent),
+                "facts": list(prev.get("facts") or []),
+                "options": list(prev.get("options") or []),
+            }
+            showing_orig = bool(card_id and p_cid == card_id and not st.get("answered"))
+            for b in opt_buttons:
+                b.set_sensitive(showing_orig)
+                b.set_visible(showing_orig)
+            if opt_grid_ref[0] is not None:
+                opt_grid_ref[0].set_visible(showing_orig)
             origin_l.set_text(_format_bubble_badge(p_src, p_host, p_cid))
             body_l.set_text((f"[{p_title}]\n" if p_title else "") + p_txt)
             status_l.set_text(f"↺ history {st['hist_pos'] + 1}/{len(items)} · pinned")
@@ -5691,22 +6281,30 @@ def _run_streaming_bubble(
             status_l.set_text("● pinned · Esc to close")
 
             def _reply_worker():
-                eff_cid = card_id
+                ap = dict(st.get("active_payload") or {})
+                eff_cid = str(ap.get("card_id") or "")
+                ap_title = str(ap.get("title") or title or "")
+                ap_text = str(ap.get("text") or text or "")
+                ap_summary = str(ap.get("summary") or summary or ap_text)
+                ap_source = str(ap.get("source") or source)
+                ap_host = str(ap.get("host") or host)
+                ap_facts = list(ap.get("facts") or [])
+                ap_opts = list(ap.get("options") or [])
                 if not eff_cid:
-                    m_cid = _DECISION_ID_RE.search(f"{title} {text}")
+                    m_cid = _DECISION_ID_RE.search(f"{ap_title} {ap_text}")
                     if m_cid:
                         eff_cid = m_cid.group(1).lower()
                 c_ctx = {
                     "id": eff_cid,
-                    "title": title or text[:140],
-                    "summary": summary or text,
-                    "source": source,
-                    "host": host,
-                    "facts": facts,
+                    "title": ap_title or ap_text[:140],
+                    "summary": ap_summary or ap_text,
+                    "source": ap_source,
+                    "host": ap_host,
+                    "facts": ap_facts,
                 }
                 submitted_opt_ok = False
                 if not is_autofix and eff_cid:
-                    eff_opts = list(options)
+                    eff_opts = ap_opts
                     if not eff_opts:
                         try:
                             live_cards = _fetch_open_cards()
@@ -6193,38 +6791,26 @@ def _summarize_card_with_llm(card: Dict[str, Any], include_options: bool = True)
         "NEVER read filenames, .py extensions, file paths, drive letters, timestamps, mtime, issue numbers, hashes, "
         "markdown, backticks, or code function names aloud."
     )
-    payload = {
-        "model": LOCAL_LLM_MODEL,
-        "messages": [
-            {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": user_blob},
-        ],
-        "max_tokens": 140,
-        "temperature": 0.25,
-        "presence_penalty": 0.6,
-        "reasoning_budget": 0,
-        "chat_template_kwargs": {"enable_thinking": False},
-        "priority": "interactive",
-    }
-    req = urllib.request.Request(
-        LOCAL_LLM_URL,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "X-Priority": "critical",
-            "X-Caller-Priority": "0",
-        },
-        method="POST",
-    )
     try:
-        with urllib.request.urlopen(req, timeout=4.5) as r:
-            d = json.loads(r.read().decode("utf-8", errors="replace"))
-        raw = str((((d.get("choices") or [{}])[0].get("message") or {}).get("content") or "")).strip()
-        raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
-        raw = raw.strip("\"' ")
-        cleaned = clean_for_speech(raw, max_chars=230)
-        if len(cleaned) >= 18:
-            return cleaned
+        d, _route = _call_routed_chat(
+            "voice_turn",
+            [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": user_blob},
+            ],
+            max_tokens=140,
+            temperature=0.25,
+            timeout=4.5,
+            extra_body={"presence_penalty": 0.6, "reasoning_budget": 0, "priority": "interactive"},
+            extra_headers={"X-Priority": "critical", "X-Caller-Priority": "0"},
+        )
+        if isinstance(d, dict):
+            raw = _extract_routed_chat_content(d, _route)
+            raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
+            raw = raw.strip("\"' ")
+            cleaned = clean_for_speech(raw, max_chars=230)
+            if len(cleaned) >= 18:
+                return cleaned
     except Exception:
         pass
     return None
@@ -6620,8 +7206,7 @@ def _submit_steer(card_id: str, note: str) -> bool:
                             return True
                 except Exception:
                     continue
-    ctok = _read_cloud_token()
-    if ctok:
+    for ctok in _read_cloud_tokens():
         origin = CLOUD_DECISIONS_URL.split("/api/")[0]
         for ep in (f"{CLOUD_DECISIONS_URL}/{card_id}/steer", f"{CLOUD_DECISIONS_URL}/{card_id}/note"):
             try:
@@ -6808,24 +7393,18 @@ def _converse_with_card(transcript: str, card: Dict[str, Any], history: List[Dic
             msgs.append({"role": "assistant", "content": json.dumps({"intent": "discuss", "reply": turn["assistant"]})})
     msgs.append({"role": "user", "content": f"User just said aloud: {transcript}"})
 
-    payload = json.dumps({
-        "model": _resolve_local_llm_model(),
-        "messages": msgs,
-        "temperature": 0.2,
-        "max_tokens": 520,
-        "stream": False,
-        "chat_template_kwargs": {"enable_thinking": False},
-    }).encode("utf-8")
     try:
-        req = urllib.request.Request(
-            LOCAL_LLM_URL,
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
+        res, _route = _call_routed_chat(
+            "ui_synthesis",
+            msgs,
+            max_tokens=520,
+            temperature=0.2,
+            timeout=14.0,
         )
-        with urllib.request.urlopen(req, timeout=14.0) as r:
-            res = json.loads(r.read().decode("utf-8", errors="replace"))
-        content = str(((res.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+        if isinstance(res, dict):
+            content = _extract_routed_chat_content(res, _route)
+        else:
+            content = ""
         # Strip optional <think>...</think> or code fences if model emits them
         content = re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()
         m = re.search(r"\{.*\}", content, flags=re.S)
@@ -7081,27 +7660,18 @@ def _judge_addressed_to_aither(
         f"Acoustic telemetry: snr={snr_db:.1f}dB, rms={rms_db:.1f}dBFS, est_distance={est_d:.2f}m, wake_word={is_wake}\n"
         f"Heard utterance: {s!r}"
     )
-    payload = json.dumps({
-        "model": _resolve_local_llm_model(),
-        "messages": [
-            {"role": "system", "content": sys_msg},
-            {"role": "user", "content": user_msg},
-        ],
-        "temperature": 0.0,
-        "max_tokens": 48,
-        "stream": False,
-        "chat_template_kwargs": {"enable_thinking": False},
-    }).encode("utf-8")
     try:
-        req = urllib.request.Request(
-            LOCAL_LLM_URL,
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
+        res, _route = _call_routed_chat(
+            "quick_control",
+            [
+                {"role": "system", "content": sys_msg},
+                {"role": "user", "content": user_msg},
+            ],
+            max_tokens=48,
+            temperature=0.0,
+            timeout=3.0,
         )
-        with urllib.request.urlopen(req, timeout=3.0) as r:
-            res = json.loads(r.read().decode("utf-8", errors="replace"))
-        content = str(((res.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+        content = _extract_routed_chat_content(res, _route) if isinstance(res, dict) else ""
         content = re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()
         m = re.search(r"\{.*\}", content, flags=re.S)
         if m:
@@ -8921,7 +9491,7 @@ def main(argv: List[str]) -> int:
         is_confirm_reply = _has_pending_os_confirmation() and bool(
             re.match(r"^\s*(?:confirm|yes(?:\s+(?:do\s+it|proceed|confirm))?|approve|go\s+ahead|cancel|abort|never\s*mind|no)\s*[.!?]*$", txt, re.I)
         )
-        is_direct_cmd = bool(_DIRECT_DICTATE_RE.match(txt) or _DIRECT_SPATIAL_RE.match(txt) or is_confirm_reply)
+        is_direct_cmd = bool(_DIRECT_DICTATE_RE.match(txt) or _DIRECT_SPATIAL_RE.match(txt) or is_confirm_reply or _DIRECT_OS_CONTROL_RE.match(txt))
         if REQUIRE_WAKEWORD and not is_wake and not is_direct_cmd and not in_window:
             continue
         if in_window and not is_wake and not is_direct_cmd and _is_tiny_garbled_followup(txt, has_active_card=bool(cards)):
@@ -9011,6 +9581,42 @@ def main(argv: List[str]) -> int:
                 }
                 try:
                     speech_q.put_nowait(("aither", _normalize_aither_brand(clean_for_speech(os_reply, max_chars=240)), os_meta))
+                except queue.Full:
+                    pass
+            continue
+
+        # Deterministic OS Config / Tier / Model / Context / Hotbar voice control runs BEFORE awxr spatial router
+        os_intent = parse_voice_os_intent(txt)
+        if os_intent is not None:
+            won_os, os_winner = _ROOM_EAR.try_claim(
+                rms=float(_LAST_ACOUSTIC.get("rms_db", -30.0)),
+                noise_floor=float(_LAST_ACOUSTIC.get("noise_floor_db", -55.0)),
+                arrival_ts_ms=float(_LAST_ACOUSTIC.get("arrival_ts_ms", 0.0)),
+                bio_verified=bool(_LAST_ACOUSTIC.get("bio_verified", False)),
+                include_presence=True,
+            )
+            if not won_os:
+                print(f"[awnix-fairy-voice] os_control yielded to {os_winner}: {txt!r}", flush=True)
+                continue
+            print(f"[awnix-fairy-voice] os_control voice intent: {os_intent!r} from {txt!r}", flush=True)
+            _fairy_hud("acting", f"OS Control ({os_intent.get('domain')})", f"You said: {txt}")
+            os_res = _execute_voice_os_intent_detailed(os_intent)
+            spoken_os = str(os_res.get("spoken") or "").strip()
+            convo_until = time.monotonic() + FOLLOWUP_WINDOW_S if (is_wake or in_window) else 0.0
+            if spoken_os:
+                os_meta = {
+                    "kind": "voice_action",
+                    "source": "awnix-os-control",
+                    "host": ROOM_NODE_NAME,
+                    "title": f'You said: "{txt[:140]}"',
+                    "heard": txt,
+                    "receipt_id": os_res.get("receipt_id", ""),
+                    "read_back_match": bool(os_res.get("read_back_match", False)),
+                    "domain": os_res.get("domain", ""),
+                    "action": os_res.get("action", ""),
+                }
+                try:
+                    speech_q.put_nowait(("aither", _normalize_aither_brand(spoken_os), os_meta))
                 except queue.Full:
                     pass
             continue

@@ -19,4 +19,13 @@ contextBridge.exposeInMainWorld("aitherSearch", {
   researchList: () => ipcRenderer.invoke("desk:research-list"),
   researchRead: (id) => ipcRenderer.invoke("desk:research-read", String(id ?? "")),
   openForge: () => ipcRenderer.invoke("desk:forge-open"),
+  everything: (query, phase = "all") => ipcRenderer.invoke("desk:usearch-run", String(query ?? ""), phase === "fast" ? "fast" : "all"),
+  launch: (key, query = "") => ipcRenderer.invoke("desk:usearch-launch", String(key ?? ""), String(query ?? "")),
+  askAither: (query) => ipcRenderer.invoke("desk:usearch-ask", String(query ?? "")),
+  hide: () => ipcRenderer.invoke("desk:usearch-hide"),
+  onFocus: (cb) => {
+    const fn = () => { try { cb(); } catch { /* ignore */ } };
+    ipcRenderer.on("desk:usearch-focus", fn);
+    return () => ipcRenderer.removeListener("desk:usearch-focus", fn);
+  },
 });

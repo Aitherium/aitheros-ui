@@ -64,7 +64,7 @@
     <button id="close" title="Close (Esc)">×</button>
   </header>
   <main>
-    <div class="status" id="status">Reading Windows audio…</div>
+    <div class="status" id="status">Reading system audio…</div>
 
     <section id="out-section">
       <div class="head">
@@ -91,13 +91,13 @@
         <button id="in-mute" title="Mute or unmute the microphone">Mute</button>
       </div>
       <div class="meter" id="meter"><div class="lvl" id="lvl"></div></div>
-      <div class="hint" id="meter-hint">The meter follows the Windows default microphone.</div>
+      <div class="hint" id="meter-hint">The meter follows the system default microphone.</div>
     </section>
   </main>
   <footer>
-    <span id="footer-note">Changes apply to Windows immediately.</span>
+    <span id="footer-note">Changes apply to the system immediately.</span>
     <span class="grow"></span>
-    <button id="refresh" title="Read the current Windows state again">Refresh</button>
+    <button id="refresh" title="Read the current system audio state again">Refresh</button>
   </footer>
 </div>
 <script>
@@ -145,7 +145,7 @@
   function renderState(next) {
     state = next || state;
     if (!state || !state.ok) {
-      setStatus((state && state.error) || "Windows audio is unavailable.", true);
+      setStatus((state && state.error) || "System audio is unavailable.", true);
       return;
     }
     // getUserMedia({audio:true}) follows the Windows default at acquisition:
@@ -251,7 +251,7 @@
     try {
       next = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
     } catch (error) {
-      if (gen === meterGen) $("meter-hint").textContent = `Microphone access is off — ${String((error && error.name) || "denied")}. Windows Settings ▸ Privacy ▸ Microphone must allow desktop apps.`;
+      if (gen === meterGen) $("meter-hint").textContent = `Microphone access is off — ${String((error && error.name) || "denied")}. OS Privacy ▸ Microphone settings must allow desktop apps.`;
       return;
     }
     // A rebind while getUserMedia was pending: throw this stream away, it is for
@@ -281,7 +281,7 @@
         raf = requestAnimationFrame(tick);
       };
       raf = requestAnimationFrame(tick);
-      $("meter-hint").textContent = "Live level · follows the Windows default microphone.";
+      $("meter-hint").textContent = "Live level · follows the system default microphone.";
     } catch {
       $("meter-hint").textContent = "The level meter is unavailable — audio analysis could not start.";
     }

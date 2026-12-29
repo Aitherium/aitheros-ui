@@ -147,6 +147,13 @@ contextBridge.exposeInMainWorld("aitherShell", {
     method: String((opts && opts.method) || "GET").toUpperCase(),
     body: opts && opts.body !== undefined ? opts.body : undefined,
   }),
+  getModelRoute: (opts = {}) => ipcRenderer.invoke("aither-shell:model-route-get", opts && typeof opts === "object" ? opts : {}),
+  setModelRoute: (patch = {}) => ipcRenderer.invoke("aither-shell:model-route-set", patch && typeof patch === "object" ? patch : {}),
+  getQuotaStatus: (opts = {}) => ipcRenderer.invoke("aither-shell:quota-status", opts && typeof opts === "object" ? opts : {}),
+  getEdgeStatus: () => ipcRenderer.invoke("aither-shell:edge-status"),
+  runEdgeTriage: (opts = {}) => ipcRenderer.invoke("aither-shell:edge-triage", opts && typeof opts === "object" ? opts : {}),
+  getSwarmTelemetry: () => ipcRenderer.invoke("aither-shell:swarm-telemetry"),
+  dispatchSwarm: (opts = {}) => ipcRenderer.invoke("aither-shell:swarm-dispatch", opts && typeof opts === "object" ? opts : {}),
   getWidgets: () => ipcRenderer.invoke("aither-shell:widgets-get"),
   undoWidget: () => ipcRenderer.invoke("aither-shell:widgets-undo"),
   onWidgetsChanged: (cb) => {

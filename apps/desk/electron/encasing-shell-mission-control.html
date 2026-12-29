@@ -260,7 +260,7 @@
         <circle id="gGpuArc" cx="20" cy="20" r="16" fill="none" stroke="#6ea8fe" stroke-width="4" stroke-linecap="round" stroke-dasharray="100.5" stroke-dashoffset="100.5" transform="rotate(-90 20 20)" />
       </svg>
       <div class="gauge-meta">
-        <div class="gauge-lbl">RTX 5090 VRAM</div>
+        <div class="gauge-lbl" id="gGpuLbl">Local GPU VRAM</div>
         <div class="gauge-val" id="gGpuVal">-- / -- GiB</div>
         <div class="gauge-sub" id="gGpuSub">probing local compute…</div>
       </div>
@@ -312,7 +312,7 @@
         <input class="search-in" id="q" placeholder="Filter panels, agents, alerts, or commands… (Enter to run)" />
         <button class="btn" id="btnRunSearch">Go</button>
       </div>
-      <div class="cluster-strip" id="clusterStrip" aria-label="Android OS Clusters"></div>
+      <div class="cluster-strip" id="clusterStrip" aria-label="Workspace Clusters"></div>
       <div class="sq-grid" id="sqGrid"></div>
       <div class="blade" id="blade">
         <div class="blade-hdr">
@@ -515,7 +515,7 @@
       title.textContent = "LOCAL GPU & MODEL SLOTS (VISUAL)";
       const units = s.gpuUnits || [];
       if (!units.length) {
-        body.innerHTML = `<div class="row-item"><span class="dot ok"></span><div class="ri-main"><div class="ri-t">${esc(s.gpuName || "RTX 5090")} · ${esc(s.vramUsed || "--")}/${esc(s.vramTotal || "--")} GiB</div><div class="ri-s">Posture: ${esc(s.posture || "awzeal-fusion")} · Run "gpu" in awsh below for nvidia-smi detail</div></div></div>`;
+        body.innerHTML = `<div class="row-item"><span class="dot ok"></span><div class="ri-main"><div class="ri-t">${esc(s.gpuName || "Local GPU")} · ${esc(s.vramUsed || "--")}/${esc(s.vramTotal || "--")} GiB</div><div class="ri-s">Posture: ${esc(s.posture || "awzeal-fusion")} · Run "gpu" in awsh below for GPU detail</div></div></div>`;
         return;
       }
       body.innerHTML = units.map((u) => {
@@ -526,7 +526,7 @@
       return;
     }
     if (activeBlade === "mdm") {
-      title.textContent = "DEVICE MDM · 4-DOMAIN ANDROID PARITY";
+      title.textContent = "DEVICE MDM · 4-DOMAIN CROSS-OS PARITY";
       const restricted = Boolean(s.childRestricted || s.devicePolicy?.child_restricted);
       const disAttr = restricted ? " disabled" : "";
       const mt = s.meshTarget || { target: "auto", posture: "fleet-multi" };
@@ -752,7 +752,9 @@
     const vramTotal = Number(snap.vramTotal || 32);
     const vramPct = vramTotal > 0 ? vramUsed / vramTotal : 0;
     document.getElementById("gGpuVal").textContent = vramTotal ? `${vramUsed.toFixed(1)} / ${vramTotal.toFixed(1)} GiB` : "Local GPU";
-    document.getElementById("gGpuSub").textContent = `${snap.gpuName || "RTX 5090"} · ${snap.gpuTemp ? snap.gpuTemp + "°C" : snap.posture || "active"}`;
+    const gGpuLbl = document.getElementById("gGpuLbl");
+    if (gGpuLbl && snap.gpuName) gGpuLbl.textContent = `${snap.gpuName} VRAM`;
+    document.getElementById("gGpuSub").textContent = `${snap.gpuName || "Local GPU"} · ${snap.gpuTemp ? snap.gpuTemp + "°C" : snap.posture || "active"}`;
     setArc("gGpuArc", vramPct, vramPct > 0.9 ? "#FB7185" : vramPct > 0.72 ? "#FBBF24" : "#6ea8fe");
     document.getElementById("pVram").textContent = `GPU: ${vramUsed.toFixed(1)}/${vramTotal.toFixed(0)}G`;
 

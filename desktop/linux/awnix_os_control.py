@@ -2921,5 +2921,1534 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     return 0
 
 
+
+# ── M1 Showcase Additive Read-Back OS Control API (aither.os_control.v1) ───
+
+
+import datetime
+import fcntl
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
+
+OS_CONTROL_SCHEMA = "aither.os_control.v1"
+MAX_RECEIPTS = 100
+
+_THIS_DIR = str(Path(__file__).resolve().parent)
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+
+VALID_SCALES = ("1.0", "1.25", "1.33", "1.5", "1.75", "2.0")
+VALID_LAYOUT_MODES = ("command", "desktop", "zen", "minimal")
+VALID_POWER_MODES = ("performance", "balanced", "power-saver")
+VALID_DOCK_MODES = ("bottom", "auto", "top", "left", "right")
+VALID_HOTBAR_CONTEXTS = ("browser", "code", "terminal", "files", "media", "chat", "desktop")
+
+# Canonical os-tier.json uses "upriseos" (matching awnix-model-forge & test_model_forge_os_tiers.py).
+_OS_TIER_MAP: Dict[str, str] = {
+    "homeos": "homeos",
+    "home": "homeos",
+    "hearth": "homeos",
+    "aitheros": "aitheros",
+    "aither": "aitheros",
+    "upriseos": "upriseos",
+    "uprizeos": "upriseos",
+    "uprize": "upriseos",
+    "enterprise": "upriseos",
+    "fairies": "fairies",
+    "fairiesos": "fairies",
+    "fairies.space": "fairies",
+    "hpc": "fairies",
+}
+
+_UI_SHELL_MAP: Dict[str, str] = {
+    "homeos": "hearth",
+    "home": "hearth",
+    "hearth": "hearth",
+    "aitheros": "aitheros",
+    "aither": "aitheros",
+    "uprizeos": "uprizeos",
+    "upriseos": "uprizeos",
+    "uprize": "uprizeos",
+    "enterprise": "uprizeos",
+    "fairies": "fairies",
+    "fairiesos": "fairies",
+    "fairies.space": "fairies",
+    "hpc": "fairies",
+}
+
+_THEME_ALIASES: Dict[str, str] = {
+    "obsidian": "aitherium-obsidian",
+    "aither": "aitherium-obsidian",
+    "aitheros": "aitherium-obsidian",
+    "aitherium": "aitherium-obsidian",
+    "aitherium-obsidian": "aitherium-obsidian",
+    "hearth": "hearth",
+    "homeos": "hearth",
+    "uprize": "uprizeos",
+    "uprizeos": "uprizeos",
+    "upriseos": "uprizeos",
+    "fairies": "fairies",
+    "ethereal": "ethereal",
+    "obsidian-gold": "obsidian-gold",
+    "dark": "aitherium-obsidian",
+}
+
+_MODEL_ROUTE_ALIASES: Dict[str, Dict[str, str]] = {
+    "bonsai": {"backend_id": "bonsai-local", "model": "bonsai2-4b", "routing_mode": "local_first"},
+    "bonsai-local": {"backend_id": "bonsai-local", "model": "bonsai2-4b", "routing_mode": "local_first"},
+    "zeal": {"backend_id": "awzeal-local", "model": "aitherzeal-35b-v2-128e", "routing_mode": "local_first"},
+    "35b": {"backend_id": "awzeal-local", "model": "aitherzeal-35b-v2-128e", "routing_mode": "local_first"},
+    "awzeal": {"backend_id": "awzeal-local", "model": "aitherzeal-35b-v2-128e", "routing_mode": "local_first"},
+    "14b": {"backend_id": "awzeal-local", "model": "aithercore-14b-mixed", "routing_mode": "local_first"},
+    "4b": {"backend_id": "awzeal-local", "model": "aitherbits-4b-v3-omni", "routing_mode": "local_first"},
+    "router": {"backend_id": "aither-router", "model": "auto", "routing_mode": "local_first"},
+    "fusion": {"backend_id": "aither-router", "model": "aither-fusion-balanced", "routing_mode": "hybrid_fusion"},
+    "local": {"backend_id": "awzeal-local", "routing_mode": "local_only"},
+    "local_only": {"backend_id": "awzeal-local", "routing_mode": "local_only"},
+    "offline": {"backend_id": "awzeal-local", "routing_mode": "local_only"},
+    "local_first": {"backend_id": "awzeal-local", "routing_mode": "local_first"},
+    "hybrid": {"backend_id": "aither-router", "routing_mode": "hybrid_fusion"},
+    "hybrid_fusion": {"backend_id": "aither-router", "routing_mode": "hybrid_fusion"},
+    "cloud": {"backend_id": "aitherium-cloud", "routing_mode": "cloud_primary"},
+    "cloud_primary": {"backend_id": "aitherium-cloud", "routing_mode": "cloud_primary"},
+    "ollama": {"backend_id": "ollama", "routing_mode": "local_first"},
+}
+
+
+def _utc_now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _m1_home_dir(home: Optional[Any] = None) -> Path:
+    if home is not None:
+        return Path(home).expanduser().resolve()
+    return Path.home().resolve()
+
+
+def _runtime_dir(xdg_runtime_dir: Optional[Any] = None) -> Path:
+    if xdg_runtime_dir is not None:
+        return Path(xdg_runtime_dir).expanduser().resolve()
+    env_rt = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if env_rt:
+        return Path(env_rt).expanduser().resolve()
+    return Path(f"/run/user/{os.getuid()}")
+
+
+def _is_isolated_home(home_dir: Path) -> bool:
+    try:
+        return home_dir.resolve() != Path.home().resolve()
+    except Exception:
+        return False
+
+
+def _atomic_write_text(path: Path, content: str, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, str(path))
+        try:
+            os.chmod(str(path), mode)
+        except OSError:
+            pass
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _m1_atomic_write_json(path: Path, data: Dict[str, Any], mode: int = 0o600) -> None:
+    _atomic_write_text(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", mode=mode)
+
+
+def _m1_read_json(path: Path) -> Dict[str, Any]:
+    try:
+        if path.is_file():
+            d = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(d, dict):
+                return d
+    except Exception:
+        pass
+    return {}
+
+
+def _default_runtime_state_path(home_dir: Path, state_file: Optional[Path] = None) -> Path:
+    if state_file is not None:
+        return Path(state_file)
+    env_sf = os.environ.get("AWNIX_OS_CONTROL_STATE", "").strip()
+    if env_sf and not _is_isolated_home(home_dir):
+        return Path(env_sf)
+    return home_dir / ".local" / "state" / "awnix" / "os-control-runtime.json"
+
+
+def _default_receipts_path(home_dir: Path) -> Path:
+    return home_dir / ".local" / "state" / "awnix" / "os-control-receipts.jsonl"
+
+
+def _default_runtime_state() -> Dict[str, Any]:
+    return {
+        "audio": {"sink_vol": 50, "sink_muted": False, "mic_vol": 50, "mic_muted": False},
+        "display": {
+            "brightness": 80,
+            "nightlight": False,
+            "scale": "1.0",
+            "kbd_backlight": 1,
+            "top_bar_mode": "single",
+        },
+        "connectivity": {"wifi": True, "bluetooth": False, "tailscale": False},
+        "power": {"power_mode": "balanced", "last_snapshot": "", "battery_pct": 88, "charging": True},
+        "hotbar": {"layer": 1, "slot": 1, "last_invoked": "", "dock": "bottom", "adaptive": True, "adaptive_deck": False, "context": "desktop"},
+    }
+
+
+def _load_controlled_state(path: Path) -> Dict[str, Any]:
+    base = _default_runtime_state()
+    disk = _m1_read_json(path)
+    for k, v in disk.items():
+        if isinstance(v, dict) and isinstance(base.get(k), dict):
+            base[k].update(v)
+        else:
+            base[k] = v
+    return base
+
+
+def _save_controlled_state(path: Path, state: Dict[str, Any]) -> None:
+    _m1_atomic_write_json(path, state, mode=0o600)
+
+
+def _desktop_cfg_path(home_dir: Path) -> Path:
+    return home_dir / ".config" / "awnix" / "desktop.json"
+
+
+def _read_desktop_cfg(home_dir: Path) -> Dict[str, Any]:
+    p = _desktop_cfg_path(home_dir)
+    d = _m1_read_json(p)
+    if not d:
+        return {
+            "schema": 3,
+            "ui_shell": "aitheros",
+            "os_tier": "aitheros",
+            "layout_mode": "command",
+            "top_bar_mode": "single",
+            "theme": {"preset": "aitherium-obsidian"},
+        }
+    return d
+
+
+def _write_desktop_cfg_locked(home_dir: Path, mutator: Callable[[Dict[str, Any]], None]) -> Dict[str, Any]:
+    p = _desktop_cfg_path(home_dir)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    lock_p = p.parent / "desktop.lock"
+    with open(lock_p, "w", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            cfg = _read_desktop_cfg(home_dir)
+            mutator(cfg)
+            _m1_atomic_write_json(p, cfg, mode=0o600)
+            return cfg
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def _parse_wpctl_volume(raw: str) -> Tuple[int, bool]:
+    s = str(raw or "")
+    m = re.search(r"Volume:\s*([0-9]+(?:\.[0-9]+)?)", s)
+    vol = int(round(float(m.group(1)) * 100)) if m else 50
+    muted = "[MUTED]" in s.upper()
+    return max(0, min(150, vol)), muted
+
+
+def _parse_brightness_m(raw: str) -> int:
+    s = str(raw or "").strip()
+    m = re.search(r"(\d{1,3})%", s)
+    if m:
+        return max(0, min(100, int(m.group(1))))
+    parts = s.split(",")
+    if len(parts) >= 5:
+        try:
+            cur = float(parts[2])
+            mx = max(1.0, float(parts[4]))
+            return max(0, min(100, int(round((cur / mx) * 100.0))))
+        except Exception:
+            pass
+    return 80
+
+
+def _default_runner(cmd: List[str], timeout: float = 2.5) -> Tuple[int, str]:
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        return int(r.returncode), ((r.stdout or "") + (("\n" + r.stderr) if r.stderr else "")).strip()
+    except Exception as exc:
+        return 1, str(exc)
+
+
+def _http_json(url: str, *, payload: Optional[Dict[str, Any]] = None, timeout: float = 0.6) -> Optional[Dict[str, Any]]:
+    try:
+        if payload is not None:
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+                method="POST",
+            )
+        else:
+            req = urllib.request.Request(url, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _hotbar_ipc(
+    cmd: Dict[str, Any],
+    *,
+    sock_path: Path,
+    timeout: float = 0.6,
+) -> Optional[Dict[str, Any]]:
+    if not sock_path.exists():
+        return None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(str(sock_path))
+            s.sendall((json.dumps(cmd) + "\n").encode("utf-8"))
+            raw = s.recv(16384).decode("utf-8", errors="replace").strip()
+        if raw:
+            d = json.loads(raw)
+            return d if isinstance(d, dict) else None
+    except Exception:
+        pass
+    return None
+
+
+def _resolve_backend_mode(
+    backend_mode: str,
+    *,
+    home_dir: Path,
+    state_file: Optional[Path],
+    runner: Optional[Callable[[List[str]], Tuple[int, str]]],
+) -> str:
+    bm = str(backend_mode or "auto").strip().lower()
+    if bm in ("real", "controlled"):
+        return bm
+    if runner is not None:
+        return "real"
+    if state_file is not None or os.environ.get("AWNIX_OS_CONTROL_STATE", "").strip():
+        return "controlled"
+    if _is_isolated_home(home_dir):
+        return "controlled"
+    return "real"
+
+
+def _append_receipt(receipts_path: Path, receipt: Dict[str, Any]) -> None:
+    receipts_path.parent.mkdir(parents=True, exist_ok=True)
+    existing: List[str] = []
+    if receipts_path.is_file():
+        try:
+            existing = [ln for ln in receipts_path.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
+        except Exception:
+            existing = []
+    existing.append(json.dumps(receipt, ensure_ascii=False))
+    trimmed = existing[-MAX_RECEIPTS:]
+    _atomic_write_text(receipts_path, "\n".join(trimmed) + "\n", mode=0o600)
+
+
+def list_receipts(*, home: Optional[Any] = None, limit: int = 20) -> List[Dict[str, Any]]:
+    p = _default_receipts_path(_m1_home_dir(home))
+    if not p.is_file():
+        return []
+    out: List[Dict[str, Any]] = []
+    for ln in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+        if not ln.strip():
+            continue
+        try:
+            d = json.loads(ln)
+            if isinstance(d, dict):
+                out.append(d)
+        except Exception:
+            pass
+    return out[-max(1, int(limit)):]
+
+
+def get_latest_receipt(*, home: Optional[Any] = None) -> Optional[Dict[str, Any]]:
+    recs = list_receipts(home=home, limit=1)
+    return recs[-1] if recs else None
+
+
+def normalize_os_tier_value(raw: Any) -> Tuple[str, str]:
+    """Return `(os_tier_json_canon, ui_shell_canon)` handling upriseos/uprizeos parity."""
+    k = str(raw or "").strip().lower()
+    if k not in _OS_TIER_MAP:
+        raise ValueError(f"Unknown OS tier: {raw!r}")
+    return _OS_TIER_MAP[k], _UI_SHELL_MAP[k]
+
+
+def _tier_equivalent(a: Any, b: Any) -> bool:
+    sa = str(a or "").strip().lower()
+    sb = str(b or "").strip().lower()
+    if sa == sb:
+        return True
+    if sa in _OS_TIER_MAP and sb in _OS_TIER_MAP:
+        return _OS_TIER_MAP[sa] == _OS_TIER_MAP[sb]
+    return False
+
+
+def _normalize_domains_filter(domains: Optional[Iterable[str]]) -> Optional[Set[str]]:
+    if domains is None:
+        return None
+    if isinstance(domains, str):
+        raw_items = [domains]
+    else:
+        raw_items = list(domains)
+    out: Set[str] = set()
+    for item in raw_items:
+        d = str(item or "").strip().lower()
+        if d in ("os_tier", "tier", "os.tier"):
+            out.add("os.tier")
+        elif d in ("layout_mode", "ui_shell"):
+            out.add("layout_mode")
+        elif d:
+            out.add(d)
+    return out
+
+
+def get_os_state(
+    *,
+    home: Optional[Any] = None,
+    xdg_runtime_dir: Optional[Any] = None,
+    backend_mode: str = "auto",
+    state_file: Optional[Path] = None,
+    runner: Optional[Callable[[List[str]], Tuple[int, str]]] = None,
+    domains: Optional[Iterable[str]] = None,
+) -> Dict[str, Any]:
+    """Read current verified state across all 10 (or selected) OS control domains."""
+    home_dir = _m1_home_dir(home)
+    rt_dir = _runtime_dir(xdg_runtime_dir)
+    mode = _resolve_backend_mode(backend_mode, home_dir=home_dir, state_file=state_file, runner=runner)
+    c_path = _default_runtime_state_path(home_dir, state_file)
+    c_state = _load_controlled_state(c_path)
+    run = runner or _default_runner
+    wanted = _normalize_domains_filter(domains)
+
+    def _want(name: str) -> bool:
+        return wanted is None or name in wanted
+
+    desk_cfg: Dict[str, Any] = (
+        _read_desktop_cfg(home_dir)
+        if (wanted is None or bool(wanted & {"display", "os.tier", "layout_mode", "theme"}))
+        else {}
+    )
+
+    out: Dict[str, Any] = {"backend_mode": mode}
+
+    # 1. Audio
+    if _want("audio"):
+        if mode == "real" and (runner is not None or shutil.which("wpctl")):
+            rc1, sv = run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"])
+            rc2, mv = run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@"])
+            s_vol, s_mut = _parse_wpctl_volume(sv) if rc1 == 0 else (c_state["audio"]["sink_vol"], c_state["audio"]["sink_muted"])
+            m_vol, m_mut = _parse_wpctl_volume(mv) if rc2 == 0 else (c_state["audio"]["mic_vol"], c_state["audio"]["mic_muted"])
+            audio_st = {"sink_vol": s_vol, "sink_muted": s_mut, "mic_vol": m_vol, "mic_muted": m_mut}
+        else:
+            audio_st = dict(c_state["audio"])
+        out["audio"] = audio_st
+
+    # 2. Display
+    if _want("display"):
+        display_st = dict(c_state["display"])
+        display_st["top_bar_mode"] = str(desk_cfg.get("top_bar_mode") or display_st.get("top_bar_mode") or "single")
+        if mode == "real":
+            if runner is not None or shutil.which("brightnessctl"):
+                rc_b, b_out = run(["brightnessctl", "-m"])
+                if rc_b == 0:
+                    display_st["brightness"] = _parse_brightness_m(b_out)
+            if runner is not None or shutil.which("pgrep"):
+                rc_nl1, _ = run(["pgrep", "-x", "hyprsunset"])
+                rc_nl2, _ = run(["pgrep", "-x", "wlsunset"])
+                display_st["nightlight"] = (rc_nl1 == 0) or (rc_nl2 == 0)
+            if runner is not None or shutil.which("hyprctl"):
+                rc_mon, mon_out = run(["hyprctl", "monitors", "-j"])
+                if rc_mon == 0 and mon_out.strip():
+                    try:
+                        mons = json.loads(mon_out)
+                        if isinstance(mons, list) and mons:
+                            sc = float(mons[0].get("scale") or 1.0)
+                            display_st["scale"] = f"{sc:.2f}".rstrip("0").rstrip(".") if "." in f"{sc:.2f}" else str(sc)
+                            if display_st["scale"] == "1":
+                                display_st["scale"] = "1.0"
+                    except Exception:
+                        pass
+        out["display"] = display_st
+
+    # 3. Connectivity
+    if _want("connectivity"):
+        conn_st = dict(c_state["connectivity"])
+        if mode == "real":
+            if runner is not None or shutil.which("nmcli"):
+                rc_w, w_out = run(["nmcli", "radio", "wifi"])
+                if rc_w == 0:
+                    conn_st["wifi"] = "enabled" in w_out.lower()
+            if runner is not None or shutil.which("bluetoothctl"):
+                rc_bt, bt_out = run(["bluetoothctl", "show"])
+                if rc_bt == 0:
+                    conn_st["bluetooth"] = "powered: yes" in bt_out.lower()
+            if runner is not None or shutil.which("tailscale"):
+                rc_ts, ts_out = run(["tailscale", "status", "--json"])
+                if rc_ts == 0 and ts_out.strip():
+                    try:
+                        conn_st["tailscale"] = str(json.loads(ts_out).get("BackendState") or "").lower() == "running"
+                    except Exception:
+                        pass
+        out["connectivity"] = conn_st
+
+    # 4. Power
+    if _want("power"):
+        power_st = dict(c_state["power"])
+        if mode == "real" and (runner is not None or shutil.which("powerprofilesctl")):
+            rc_pp, pp_out = run(["powerprofilesctl", "get"])
+            if rc_pp == 0 and pp_out.strip() in VALID_POWER_MODES:
+                power_st["power_mode"] = pp_out.strip()
+        out["power"] = power_st
+
+    # 5. os.tier
+    if _want("os.tier"):
+        tier_file = home_dir / ".aither" / "os-tier.json"
+        tier_doc = _m1_read_json(tier_file)
+        cur_tier = str(tier_doc.get("tier") or desk_cfg.get("os_tier") or desk_cfg.get("ui_shell") or "aitheros")
+        if cur_tier in _OS_TIER_MAP:
+            cur_tier = _OS_TIER_MAP[cur_tier]
+        out["os.tier"] = {"tier": cur_tier}
+
+    # 6. layout_mode / ui_shell
+    if _want("layout_mode"):
+        layout_mode = str(desk_cfg.get("layout_mode") or "command")
+        ui_shell = str(desk_cfg.get("ui_shell") or "aitheros")
+        out["layout_mode"] = {"layout_mode": layout_mode, "ui_shell": ui_shell}
+
+    # 7. theme
+    if _want("theme"):
+        th_obj = desk_cfg.get("theme") if isinstance(desk_cfg.get("theme"), dict) else {}
+        theme_preset = str(th_obj.get("preset") or "aitherium-obsidian")
+        out["theme"] = {"preset": theme_preset}
+
+    # 8. model_route
+    if _want("model_route"):
+        bcfg = _m1_read_json(home_dir / ".aither" / "backends.json")
+        out["model_route"] = {
+            "active_backend_id": str(bcfg.get("active_backend_id") or "awzeal-local"),
+            "active_model": str(bcfg.get("active_model") or "aitherzeal-35b-v2-128e"),
+            "routing_mode": str(bcfg.get("routing_mode") or "local_first"),
+            "fusion_preset": str(bcfg.get("fusion_preset") or "balanced"),
+        }
+
+    # 9. context
+    if _want("context"):
+        pinned_doc = _m1_read_json(home_dir / ".local" / "state" / "awnix" / "pinned-context.json")
+        try:
+            import awnix_context_envelope as _ctx_mod  # type: ignore
+            env_p = _ctx_mod.default_envelope_path(xdg_runtime_dir=xdg_runtime_dir, home=home_dir)
+        except Exception:
+            env_p = (
+                (rt_dir / "aither" / "context-envelope.json")
+                if (xdg_runtime_dir is not None or not _is_isolated_home(home_dir))
+                else (home_dir / ".local" / "state" / "awnix" / "context-envelope.json")
+            )
+        env_doc = _m1_read_json(env_p)
+        out["context"] = {
+            "pinned": bool(pinned_doc.get("pinned")),
+            "pinned_label": str(pinned_doc.get("label") or ""),
+            "recent_steps_count": len(env_doc.get("recent_steps") or []) if isinstance(env_doc.get("recent_steps"), list) else 0,
+        }
+
+    # 10. hotbar
+    if _want("hotbar"):
+        hotbar_st = dict(c_state["hotbar"])
+        iso_rt_none = (xdg_runtime_dir is None and _is_isolated_home(home_dir))
+        hb_sock = None if iso_rt_none else (rt_dir / "awnix-mmo-hotbar.sock")
+        if mode == "real" and hb_sock is not None and hb_sock.exists():
+            hb_live = _hotbar_ipc({"action": "status"}, sock_path=hb_sock)
+            if hb_live and hb_live.get("ok"):
+                hotbar_st["layer"] = int(hb_live.get("layer") or hotbar_st["layer"])
+                hotbar_st["slot"] = int(hb_live.get("selected") or hotbar_st["slot"])
+                hotbar_st["dock"] = str(hb_live.get("dock_mode") or hotbar_st["dock"])
+                hotbar_st["adaptive"] = bool(hb_live.get("adaptive_mode", hotbar_st["adaptive"]))
+                hotbar_st["adaptive_deck"] = bool(hb_live.get("adaptive_context_deck", hotbar_st["adaptive_deck"]))
+        out["hotbar"] = hotbar_st
+
+    return out
+
+
+def _make_response(
+    *,
+    ok: bool,
+    domain: str,
+    action: str,
+    applied: Dict[str, Any],
+    previous_state: Dict[str, Any],
+    verified_state: Dict[str, Any],
+    read_back_match: bool,
+    backend_mode: str,
+    spoken: str,
+    receipt_id: Optional[str] = None,
+    error: str = "",
+) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "schema": OS_CONTROL_SCHEMA,
+        "ok": bool(ok and read_back_match),
+        "domain": domain,
+        "action": action,
+        "applied": applied,
+        "previous_state": previous_state,
+        "verified_state": verified_state,
+        "read_back_match": bool(read_back_match),
+        "receipt_id": receipt_id or f"osc-{uuid.uuid4().hex[:12]}",
+        "backend_mode": backend_mode,
+        "spoken": spoken,
+        "ts": _utc_now(),
+    }
+    if error:
+        out["error"] = error
+    return out
+
+
+def execute_os_control(
+    domain: str,
+    action: str,
+    params: Optional[Dict[str, Any]] = None,
+    *,
+    home: Optional[Any] = None,
+    xdg_runtime_dir: Optional[Any] = None,
+    backend_mode: str = "auto",
+    state_file: Optional[Path] = None,
+    runner: Optional[Callable[[List[str]], Tuple[int, str]]] = None,
+    desktop_api_url: str = "http://127.0.0.1:47936",
+    record_receipt: bool = True,
+) -> Dict[str, Any]:
+    """Execute an OS configuration/control mutation with immediate read-back verification."""
+    dom = str(domain or "").strip().lower()
+    act = str(action or "").strip().lower()
+    prm = dict(params or {})
+
+    home_dir = _m1_home_dir(home)
+    rt_dir = _runtime_dir(xdg_runtime_dir)
+    ctx_rt = None if (xdg_runtime_dir is None and _is_isolated_home(home_dir)) else rt_dir
+    mode = _resolve_backend_mode(backend_mode, home_dir=home_dir, state_file=state_file, runner=runner)
+    c_path = _default_runtime_state_path(home_dir, state_file)
+    run = runner or _default_runner
+    use_desktop_http = (mode == "real" and not _is_isolated_home(home_dir) and bool(desktop_api_url))
+
+    def _read_before(dname: str) -> Dict[str, Any]:
+        return dict(get_os_state(
+            home=home_dir, xdg_runtime_dir=ctx_rt, backend_mode=mode, state_file=c_path, runner=runner, domains=(dname,)
+        ).get(dname) or {})
+
+    def _finalize(
+        *,
+        ok_apply: bool,
+        applied: Dict[str, Any],
+        prev: Dict[str, Any],
+        verified: Dict[str, Any],
+        match: bool,
+        spoken_ok: str,
+        spoken_fail: str = "",
+        err: str = "",
+    ) -> Dict[str, Any]:
+        if not match and not err:
+            err = "read_back_mismatch"
+        spoken = spoken_ok if (ok_apply and match) else (spoken_fail or f"Could not verify {dom} {act} change.")
+        res = _make_response(
+            ok=ok_apply,
+            domain=dom,
+            action=act,
+            applied=applied,
+            previous_state=prev,
+            verified_state=verified,
+            read_back_match=match,
+            backend_mode=mode,
+            spoken=spoken,
+            error=err,
+        )
+        if record_receipt and res["ok"]:
+            _append_receipt(_default_receipts_path(home_dir), res)
+        return res
+
+    # ── 1. audio ─────────────────────────────────────────────────────────────
+    if dom == "audio":
+        prev = _read_before("audio")
+        c_state = _load_controlled_state(c_path)
+        if act in ("set_volume", "step_volume"):
+            cur = int(prev.get("sink_vol", 50))
+            if act == "step_volume":
+                target_vol = max(0, min(120, cur + int(prm.get("sink_vol_delta", prm.get("delta", 10)))))
+            else:
+                target_vol = max(0, min(120, int(prm.get("sink_vol", prm.get("volume", cur)))))
+            applied = {"sink_vol": target_vol}
+            if mode == "real":
+                rc_s, _ = run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{target_vol}%"])
+                rc_r, r_out = run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"])
+                v_vol, v_mut = _parse_wpctl_volume(r_out) if rc_r == 0 else (-1, prev.get("sink_muted", False))
+                verified = {"sink_vol": v_vol, "sink_muted": v_mut, "mic_vol": prev.get("mic_vol", 50), "mic_muted": prev.get("mic_muted", False)}
+                match = (rc_s == 0 and rc_r == 0 and abs(v_vol - target_vol) <= 1)
+                return _finalize(ok_apply=(rc_s == 0), applied=applied, prev=prev, verified=verified, match=match,
+                                 spoken_ok=f"Volume set to {v_vol} percent.")
+            c_state["audio"]["sink_vol"] = target_vol
+            _save_controlled_state(c_path, c_state)
+            verified = dict(_load_controlled_state(c_path)["audio"])
+            match = (verified.get("sink_vol") == target_vol)
+            return _finalize(ok_apply=True, applied=applied, prev=prev, verified=verified, match=match,
+                             spoken_ok=f"Volume set to {target_vol} percent.")
+
+        if act in ("set_mute", "toggle_mute"):
+            raw_m = prm.get("sink_muted", "toggle" if act == "toggle_mute" else True)
+            target_muted = (not bool(prev.get("sink_muted"))) if raw_m == "toggle" else bool(raw_m)
+            applied = {"sink_muted": target_muted}
+            if mode == "real":
+                arg = "1" if target_muted else "0"
+                rc_s, _ = run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", arg])
+                rc_r, r_out = run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"])
+                v_vol, v_mut = _parse_wpctl_volume(r_out) if rc_r == 0 else (prev.get("sink_vol", 50), not target_muted)
+                verified = {"sink_vol": v_vol, "sink_muted": v_mut, "mic_vol": prev.get("mic_vol", 50), "mic_muted": prev.get("mic_muted", False)}
+                match = (rc_s == 0 and rc_r == 0 and v_mut is target_muted)
+                return _finalize(ok_apply=(rc_s == 0), applied=applied, prev=prev, verified=verified, match=match,
+                                 spoken_ok="Audio muted." if target_muted else "Audio unmuted.")
+            c_state["audio"]["sink_muted"] = target_muted
+            _save_controlled_state(c_path, c_state)
+            verified = dict(_load_controlled_state(c_path)["audio"])
+            match = (verified.get("sink_muted") is target_muted)
+            return _finalize(ok_apply=True, applied=applied, prev=prev, verified=verified, match=match,
+                             spoken_ok="Audio muted." if target_muted else "Audio unmuted.")
+
+        if act in ("set_mic_volume", "set_mic_mute", "toggle_mic_mute"):
+            if act == "set_mic_volume":
+                target_mv = max(0, min(100, int(prm.get("mic_vol", prm.get("volume", 50)))))
+                applied = {"mic_vol": target_mv}
+                if mode == "real":
+                    rc_s, _ = run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SOURCE@", f"{target_mv}%"])
+                    rc_r, r_out = run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@"])
+                    v_mv, v_mm = _parse_wpctl_volume(r_out) if rc_r == 0 else (-1, prev.get("mic_muted", False))
+                    verified = {**prev, "mic_vol": v_mv, "mic_muted": v_mm}
+                    match = (rc_s == 0 and rc_r == 0 and abs(v_mv - target_mv) <= 1)
+                    return _finalize(ok_apply=(rc_s == 0), applied=applied, prev=prev, verified=verified, match=match,
+                                     spoken_ok=f"Microphone volume set to {v_mv} percent.")
+                c_state["audio"]["mic_vol"] = target_mv
+                _save_controlled_state(c_path, c_state)
+                verified = dict(_load_controlled_state(c_path)["audio"])
+                return _finalize(ok_apply=True, applied=applied, prev=prev, verified=verified,
+                                 match=(verified.get("mic_vol") == target_mv),
+                                 spoken_ok=f"Microphone volume set to {target_mv} percent.")
+            raw_mm = prm.get("mic_muted", "toggle" if act == "toggle_mic_mute" else True)
+            target_mm = (not bool(prev.get("mic_muted"))) if raw_mm == "toggle" else bool(raw_mm)
+            applied = {"mic_muted": target_mm}
+            if mode == "real":
+                arg = "1" if target_mm else "0"
+                rc_s, _ = run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", arg])
+                rc_r, r_out = run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@"])
+                v_mv, v_mm = _parse_wpctl_volume(r_out) if rc_r == 0 else (prev.get("mic_vol", 50), not target_mm)
+                verified = {**prev, "mic_vol": v_mv, "mic_muted": v_mm}
+                match = (rc_s == 0 and rc_r == 0 and v_mm is target_mm)
+                return _finalize(ok_apply=(rc_s == 0), applied=applied, prev=prev, verified=verified, match=match,
+                                 spoken_ok="Microphone muted." if target_mm else "Microphone unmuted.")
+            c_state["audio"]["mic_muted"] = target_mm
+            _save_controlled_state(c_path, c_state)
+            verified = dict(_load_controlled_state(c_path)["audio"])
+            return _finalize(ok_apply=True, applied=applied, prev=prev, verified=verified,
+                             match=(verified.get("mic_muted") is target_mm),
+                             spoken_ok="Microphone muted." if target_mm else "Microphone unmuted.")
+
+    # ── 2. display ───────────────────────────────────────────────────────────
+    if dom == "display":
+        prev = _read_before("display")
+        c_state = _load_controlled_state(c_path)
+        if act in ("set_brightness", "step_brightness"):
+            cur_b = int(prev.get("brightness", 80))
+            if act == "step_brightness":
+                target_b = max(5, min(100, cur_b + int(prm.get("brightness_delta", prm.get("delta", 15)))))
+            else:
+                target_b = max(5, min(100, int(prm.get("brightness", cur_b))))
+            applied = {"brightness": target_b}
+            if mode == "real":
+                rc_s, _ = run(["brightnessctl", "set", f"{target_b}%"])
+                rc_r, r_out = run(["brightnessctl", "-m"])
+                vb = _parse_brightness_m(r_out) if rc_r == 0 else -1
+                verified = {**prev, "brightness": vb}
+                match = (rc_s == 0 and rc_r == 0 and abs(vb - target_b) <= 2)
+                return _finalize(ok_apply=(rc_s == 0), applied=applied, prev=prev, verified=verified, match=match,
+                                 spoken_ok=f"Brightness set to {vb} percent.")
+            c_state["display"]["brightness"] = target_b
+            _save_controlled_state(c_path, c_state)
+            verified = dict(_load_controlled_state(c_path)["display"])
+            return _finalize(ok_apply=True, applied=applied, prev=prev, verified=verified,
+                             match=(verified.get("brightness") == target_b),
+                             spoken_ok=f"Brightness set to {target_b} percent.")
+
+        if act in ("set_nightlight", "toggle_nightlight"):
+            raw_nl = prm.get("nightlight", "toggle" if act == "toggle_nightlight" else True)
+            target_nl = (not bool(prev.get("nightlight"))) if raw_nl == "toggle" else bool(raw_nl)
+            applied = {"nightlight": target_nl}
+            if mode == "real":
+                if target_nl:
+                    rc_s, _ = run(["hyprctl", "keyword", "decoration:screen_shader", str(home_dir / ".config/awnix/awnix-nightlight.glsl")])
+                    rc_r, sh_out = run(["hyprctl", "getoption", "decoration:screen_shader", "-j"])
+                    v_nl = (rc_r == 0 and "awnix-nightlight" in sh_out)
+                else:
+                    rc_s, _ = run(["hyprctl", "keyword", "decoration:screen_shader", "[[EMPTY]]"])
+                    rc_r, sh_out = run(["hyprctl", "getoption", "decoration:screen_shader", "-j"])
+                    v_nl = not (rc_r == 0 and "awnix-nightlight" in sh_out)
+                verified = {**prev, "nightlight": v_nl}
+                match = (rc_s == 0 and rc_r == 0 and v_nl is target_nl)
+                return _finalize(ok_apply=(rc_s == 0), applied=applied, prev=prev, verified=verified, match=match,
+                                 spoken_ok="Night light turned on." if target_nl else "Night light turned off.")
+            c_state["display"]["nightlight"] = target_nl
+            _save_controlled_state(c_path, c_state)
+            verified = dict(_load_controlled_state(c_path)["display"])
+            return _finalize(ok_apply=True, applied=applied, prev=prev, verified=verified,
+                             match=(verified.get("nightlight") is target_nl),
+                             spoken_ok="Night light turned on." if target_nl else "Night light turned off.")
+
+        if act == "set_scale":
+            raw_sc = str(prm.get("scale", "1.0")).strip()
+            if raw_sc not in VALID_SCALES:
+                return _finalize(ok_apply=False, applied={"scale": raw_sc}, prev=prev, verified=prev, match=False,
+                                 spoken_ok="", spoken_fail=f"Unsupported display scale {raw_sc}.", err="invalid_scale")
+            applied = {"scale": raw_sc}
+            if mode == "real":
+                rc_s, _ = run(["hyprctl", "keyword", "monitor", f",preferred,auto,{raw_sc}"])
+                rc_r, mon_out = run(["hyprctl", "monitors", "-j"])
+                v_sc = ""
+                if rc_r == 0 and mon_out.strip():
+                    try:
+                        mons = json.loads(mon_out)
+                        if isinstance(mons, list) and mons:
+                            v_sc = str(mons[0].get("scale") or "")
+                    except Exception:
+                        pass
+                match = (rc_s == 0 and rc_r == 0 and v_sc != "" and abs(float(v_sc) - float(raw_sc)) < 0.03)
+                verified = {**prev, "scale": v_sc or raw_sc}
+                return _finalize(ok_apply=(rc_s == 0), applied=applied, prev=prev, verified=verified, match=match,
+                                 spoken_ok=f"Display scale set to {raw_sc}.")
+            c_state["display"]["scale"] = raw_sc
+            _save_controlled_state(c_path, c_state)
+            verified = dict(_load_controlled_state(c_path)["display"])
+            return _finalize(ok_apply=True, applied=applied, prev=prev, verified=verified,
+                             match=(verified.get("scale") == raw_sc),
+                             spoken_ok=f"Display scale set to {raw_sc}.")
+
+        if act == "set_kbd_backlight":
+            cur_k = int(prev.get("kbd_backlight", 1))
+            raw_k = str(prm.get("kbd_backlight", "toggle")).strip().lower()
+            if raw_k == "up":
+                target_k = min(3, cur_k + 1)
+            elif raw_k == "down":
+                target_k = max(0, cur_k - 1)
+            elif raw_k == "off":
+                target_k = 0
+            elif raw_k == "toggle":
+                target_k = 0 if cur_k > 0 else 2
+            else:
+                target_k = max(0, min(3, int(raw_k)))
+            applied = {"kbd_backlight": target_k}
+            if mode == "real":
+                cc_path = Path(__file__).resolve().parent / "awnix-control-center"
+                if runner is not None:
+                    cmd_set = [str(cc_path), "--kbd-backlight", str(target_k)]
+                    cmd_get = [str(cc_path), "--kbd-backlight", "status"]
+                    rc_s, s_out = run(cmd_set)
+                    rc_r, r_out = (run(cmd_get) if rc_s == 0 else (1, ""))
+                elif cc_path.is_file():
+                    cmd_set = [sys.executable, str(cc_path), "--kbd-backlight", str(target_k)]
+                    cmd_get = [sys.executable, str(cc_path), "--kbd-backlight", "status"]
+                    rc_s, s_out = run(cmd_set)
+                    rc_r, r_out = (run(cmd_get) if rc_s == 0 else (1, ""))
+                elif shutil.which("brightnessctl"):
+                    rc_l, l_out = run(["brightnessctl", "-l", "-c", "leds"])
+                    kbd_dev = ""
+                    if rc_l == 0:
+                        for ln in l_out.splitlines():
+                            m_dev = re.search(r"Device '([^']*kbd_backlight[^']*)'", ln, re.I)
+                            if m_dev:
+                                kbd_dev = m_dev.group(1)
+                                break
+                    if not kbd_dev:
+                        return _finalize(
+                            ok_apply=False,
+                            applied=applied,
+                            prev=prev,
+                            verified=prev,
+                            match=False,
+                            spoken_ok="",
+                            spoken_fail="No keyboard backlight hardware backend available.",
+                            err="kbd_backlight_unavailable",
+                        )
+                    rc_s, s_out = run(["brightnessctl", "-d", kbd_dev, "set", str(target_k)])
+                    rc_r, r_out = (run(["brightnessctl", "-d", kbd_dev, "get"]) if rc_s == 0 else (1, ""))
+                    if rc_s == 0 and rc_r == 0 and r_out.strip().isdigit():
+                        v_k = int(r_out.strip())
+                        verified = {**prev, "kbd_backlight": v_k}
+                        return _finalize(
+                            ok_apply=True,
+                            applied=applied,
+                            prev=prev,
+                            verified=verified,
+                            match=(v_k == target_k),
+                            spoken_ok=f"Keyboard backlight set to level {target_k}.",
+                        )
+                    return _finalize(
+                        ok_apply=False,
+                        applied=applied,
+                        prev=prev,
+                        verified=prev,
+                        match=False,
+                        spoken_ok="",
+                        spoken_fail="Keyboard backlight command failed.",
+                        err=s_out[:120] or "kbd_backlight_failed",
+                    )
+                else:
+                    return _finalize(
+                        ok_apply=False,
+                        applied=applied,
+                        prev=prev,
+                        verified=prev,
+                        match=False,
+                        spoken_ok="",
+                        spoken_fail="Keyboard backlight backend unavailable.",
+                        err="kbd_backlight_unavailable",
+                    )
+
+                if rc_s != 0:
+                    err_msg = "kbd_backlight_unavailable"
+                    if s_out.strip():
+                        try:
+                            err_msg = str(json.loads(s_out).get("error") or err_msg)[:120]
+                        except Exception:
+                            err_msg = s_out.strip()[:120]
+                    return _finalize(
+                        ok_apply=False,
+                        applied=applied,
+                        prev=prev,
+                        verified=prev,
+                        match=False,
+                        spoken_ok="",
+                        spoken_fail=f"Keyboard backlight unavailable: {err_msg}",
+                        err=err_msg,
+                    )
+
+                v_k = -1
+                if rc_r == 0 and r_out.strip():
+                    try:
+                        v_k = int(json.loads(r_out).get("level", -1))
+                    except Exception:
+                        v_k = -1
+                verified = {**prev, "kbd_backlight": v_k}
+                return _finalize(ok_apply=(rc_s == 0), applied=applied, prev=prev, verified=verified,
+                                 match=(rc_s == 0 and rc_r == 0 and v_k == target_k),
+                                 spoken_ok=f"Keyboard backlight set to level {target_k}.")
+            c_state["display"]["kbd_backlight"] = target_k
+            _save_controlled_state(c_path, c_state)
+            verified = dict(_load_controlled_state(c_path)["display"])
+            return _finalize(ok_apply=True, applied=applied, prev=prev, verified=verified,
+                             match=(verified.get("kbd_backlight") == target_k),
+                             spoken_ok=f"Keyboard backlight set to level {target_k}.")
+
+        if act == "set_top_bar_mode":
+            tbm = str(prm.get("top_bar_mode", "single")).strip().lower()
+            if tbm not in ("single", "dual"):
+                return _finalize(ok_apply=False, applied={"top_bar_mode": tbm}, prev=prev, verified=prev, match=False,
+                                 spoken_ok="", spoken_fail=f"Unsupported top bar mode {tbm}.", err="invalid_top_bar_mode")
+            applied = {"top_bar_mode": tbm}
+            _write_desktop_cfg_locked(home_dir, lambda c: c.__setitem__("top_bar_mode", tbm))
+            c_state["display"]["top_bar_mode"] = tbm
+            _save_controlled_state(c_path, c_state)
+            re_cfg = _read_desktop_cfg(home_dir)
+            verified = {**prev, "top_bar_mode": re_cfg.get("top_bar_mode")}
+            return _finalize(ok_apply=True, applied=applied, prev=prev, verified=verified,
+                             match=(re_cfg.get("top_bar_mode") == tbm),
+                             spoken_ok=f"Top bar mode set to {tbm}.")
+
+    # ── 3. connectivity ──────────────────────────────────────────────────────
+    if dom == "connectivity":
+        prev = _read_before("connectivity")
+        c_state = _load_controlled_state(c_path)
+        if act in ("set_wifi", "toggle_wifi"):
+            raw_v = prm.get("wifi", "toggle" if act == "toggle_wifi" else True)
+            target_v = (not bool(prev.get("wifi"))) if raw_v == "toggle" else bool(raw_v)
+            applied = {"wifi": target_v}
+            if mode == "real":
+                rc_s, _ = run(["nmcli", "radio", "wifi", "on" if target_v else "off"])
+                rc_r, r_out = run(["nmcli", "radio", "wifi"])
+                v_w = "enabled" in r_out.lower() if rc_r == 0 else (not target_v)
+                verified = {**prev, "wifi": v_w}
+                return _finalize(ok_apply=(rc_s == 0), applied=applied, prev=prev, verified=verified,
+                                 match=(rc_s == 0 and rc_r == 0 and v_w is target_v),
+                                 spoken_ok="Wi-Fi turned on." if target_v else "Wi-Fi turned off.")
+            c_state["connectivity"]["wifi"] = target_v
+            _save_controlled_state(c_path, c_state)
+            verified = dict(_load_controlled_state(c_path)["connectivity"])
+            return _finalize(ok_apply=True, applied=applied, prev=prev, verified=verified,
+                             match=(verified.get("wifi") is target_v),
+                             spoken_ok="Wi-Fi turned on." if target_v else "Wi-Fi turned off.")
+
+        if act in ("set_bluetooth", "toggle_bluetooth"):
+            raw_v = prm.get("bluetooth", "toggle" if act == "toggle_bluetooth" else True)
+            target_v = (not bool(prev.get("bluetooth"))) if raw_v == "toggle" else bool(raw_v)
+            applied = {"bluetooth": target_v}
+            if mode == "real":
+                rc_s, _ = run(["bluetoothctl", "power", "on" if target_v else "off"])
+                rc_r, r_out = run(["bluetoothctl", "show"])
+                v_bt = ("powered: yes" in r_out.lower()) if rc_r == 0 else (not target_v)
+                verified = {**prev, "bluetooth": v_bt}
+                return _finalize(ok_apply=(rc_s == 0), applied=applied, prev=prev, verified=verified,
+                                 match=(rc_s == 0 and rc_r == 0 and v_bt is target_v),
+                                 spoken_ok="Bluetooth turned on." if target_v else "Bluetooth turned off.")
+            c_state["connectivity"]["bluetooth"] = target_v
+            _save_controlled_state(c_path, c_state)
+            verified = dict(_load_controlled_state(c_path)["connectivity"])
+            return _finalize(ok_apply=True, applied=applied, prev=prev, verified=verified,
+                             match=(verified.get("bluetooth") is target_v),
+                             spoken_ok="Bluetooth turned on." if target_v else "Bluetooth turned off.")
+
+        if act in ("set_tailscale", "toggle_tailscale"):
+            raw_v = prm.get("tailscale", "toggle" if act == "toggle_tailscale" else True)
+            target_v = (not bool(prev.get("tailscale"))) if raw_v == "toggle" else bool(raw_v)
+            applied = {"tailscale": target_v}
+            if mode == "real":
+                rc_s, _ = run(["tailscale", "up" if target_v else "down"])
+                rc_r, r_out = run(["tailscale", "status", "--json"])
+                v_ts = not target_v
+                if rc_r == 0 and r_out.strip():
+                    try:
+                        v_ts = str(json.loads(r_out).get("BackendState") or "").lower() == "running"
+                    except Exception:
+                        pass
+                verified = {**prev, "tailscale": v_ts}
+                return _finalize(ok_apply=(rc_s == 0), applied=applied, prev=prev, verified=verified,
+                                 match=(rc_s == 0 and rc_r == 0 and v_ts is target_v),
+                                 spoken_ok="AitherMesh connected." if target_v else "AitherMesh disconnected.")
+            c_state["connectivity"]["tailscale"] = target_v
+            _save_controlled_state(c_path, c_state)
+            verified = dict(_load_controlled_state(c_path)["connectivity"])
+            return _finalize(ok_apply=True, applied=applied, prev=prev, verified=verified,
+                             match=(verified.get("tailscale") is target_v),
+                             spoken_ok="AitherMesh connected." if target_v else "AitherMesh disconnected.")
+
+    # ── 4. power ─────────────────────────────────────────────────────────────
+    if dom == "power":
+        prev = _read_before("power")
+        c_state = _load_controlled_state(c_path)
+        if act == "set_power_mode":
+            pm = str(prm.get("power_mode", "balanced")).strip().lower()
+            if pm not in VALID_POWER_MODES:
+                return _finalize(ok_apply=False, applied={"power_mode": pm}, prev=prev, verified=prev, match=False,
+                                 spoken_ok="", spoken_fail=f"Unsupported power mode {pm}.", err="invalid_power_mode")
+            applied = {"power_mode": pm}
+            if mode == "real":
+                rc_s, _ = run(["powerprofilesctl", "set", pm])
+                rc_r, r_out = run(["powerprofilesctl", "get"])
+                v_pm = r_out.strip() if rc_r == 0 else ""
+                verified = {**prev, "power_mode": v_pm}
+                return _finalize(ok_apply=(rc_s == 0), applied=applied, prev=prev, verified=verified,
+                                 match=(rc_s == 0 and rc_r == 0 and v_pm == pm),
+                                 spoken_ok=f"Power mode set to {pm}.")
+            c_state["power"]["power_mode"] = pm
+            _save_controlled_state(c_path, c_state)
+            verified = dict(_load_controlled_state(c_path)["power"])
+            return _finalize(ok_apply=True, applied=applied, prev=prev, verified=verified,
+                             match=(verified.get("power_mode") == pm),
+                             spoken_ok=f"Power mode set to {pm}.")
+
+        if act == "snapshot":
+            reason = str(prm.get("reason") or "voice")[:40]
+            applied = {"snapshot_reason": reason}
+            if mode == "real" and runner is not None:
+                rc_s, s_out = run(["awnix-snapshot", "save", "--reason", reason])
+                rc_r, r_out = run(["awnix-snapshot", "status", "--json"])
+                verified = {**prev, "last_snapshot": r_out[:120] if rc_r == 0 else ""}
+                return _finalize(ok_apply=(rc_s == 0), applied=applied, prev=prev, verified=verified,
+                                 match=(rc_s == 0 and rc_r == 0),
+                                 spoken_ok="System snapshot saved.")
+            snap_id = f"snap-{_utc_now()}"
+            c_state["power"]["last_snapshot"] = snap_id
+            _save_controlled_state(c_path, c_state)
+            verified = dict(_load_controlled_state(c_path)["power"])
+            return _finalize(ok_apply=True, applied=applied, prev=prev, verified=verified,
+                             match=(verified.get("last_snapshot") == snap_id),
+                             spoken_ok="System snapshot saved.")
+
+        if act == "status":
+            return _finalize(ok_apply=True, applied={}, prev=prev, verified=prev, match=True,
+                             spoken_ok=f"Power mode is {prev.get('power_mode', 'balanced')}, battery {prev.get('battery_pct', '?')} percent.")
+
+    # ── 5. os.tier ───────────────────────────────────────────────────────────
+    if dom in ("os.tier", "os_tier", "tier"):
+        dom = "os.tier"
+        prev = _read_before("os.tier")
+        raw_tier = prm.get("tier") or prm.get("os_tier") or "aitheros"
+        try:
+            canon_tier, shell_canon = normalize_os_tier_value(raw_tier)
+        except ValueError as exc:
+            return _finalize(ok_apply=False, applied={"tier": str(raw_tier)}, prev=prev, verified=prev, match=False,
+                             spoken_ok="", spoken_fail=str(exc), err="invalid_os_tier")
+        applied = {"tier": canon_tier}
+        tier_path = home_dir / ".aither" / "os-tier.json"
+        if mode == "real" and shutil.which("awsettings") and not _is_isolated_home(home_dir):
+            run(["awsettings", "set", "os.tier", canon_tier])
+        _m1_atomic_write_json(tier_path, {"version": 1, "tier": canon_tier, "updated_at": _utc_now()}, mode=0o600)
+        # Keep desktop.json aligned (`ui_shell` + `os_tier`)
+        _write_desktop_cfg_locked(home_dir, lambda c: c.update({"os_tier": canon_tier, "ui_shell": shell_canon}))
+        if use_desktop_http:
+            _http_json(f"{desktop_api_url}/stage", payload={"stage": shell_canon}, timeout=0.5)
+
+        re_tier_doc = _m1_read_json(tier_path)
+        re_tier = str(re_tier_doc.get("tier") or "")
+        verified = {"tier": re_tier}
+        match = _tier_equivalent(re_tier, canon_tier)
+        spoken_label = {"homeos": "HomeOS", "aitheros": "AitherOS", "upriseos": "UprizeOS", "fairies": "FAIRIES"}.get(canon_tier, canon_tier)
+        return _finalize(ok_apply=True, applied=applied, prev=prev, verified=verified, match=match,
+                         spoken_ok=f"OS tier switched to {spoken_label}.")
+
+    # ── 6. layout_mode / ui_shell ────────────────────────────────────────────
+    if dom in ("layout_mode", "ui_shell"):
+        prev = _read_before("layout_mode")
+        if act == "set_ui_shell" or ("ui_shell" in prm and "layout_mode" not in prm):
+            dom = "ui_shell"
+            raw_sh = str(prm.get("ui_shell") or prm.get("shell") or "aitheros").strip().lower()
+            if raw_sh not in _UI_SHELL_MAP:
+                return _finalize(ok_apply=False, applied={"ui_shell": raw_sh}, prev=prev, verified=prev, match=False,
+                                 spoken_ok="", spoken_fail=f"Unknown UI shell {raw_sh}.", err="invalid_ui_shell")
+            shell_canon = _UI_SHELL_MAP[raw_sh]
+            tier_canon = _OS_TIER_MAP[raw_sh]
+            applied = {"ui_shell": shell_canon}
+            if use_desktop_http:
+                _http_json(f"{desktop_api_url}/stage", payload={"stage": shell_canon}, timeout=0.5)
+            _write_desktop_cfg_locked(home_dir, lambda c: c.update({"ui_shell": shell_canon, "os_tier": tier_canon}))
+            _m1_atomic_write_json(home_dir / ".aither" / "os-tier.json", {"version": 1, "tier": tier_canon, "updated_at": _utc_now()}, mode=0o600)
+            re_cfg = _read_desktop_cfg(home_dir)
+            verified = {"layout_mode": re_cfg.get("layout_mode", "command"), "ui_shell": re_cfg.get("ui_shell")}
+            match = (re_cfg.get("ui_shell") == shell_canon)
+            return _finalize(ok_apply=True, applied=applied, prev=prev, verified=verified, match=match,
+                             spoken_ok=f"Desktop shell switched to {shell_canon}.")
+
+        lm = str(prm.get("layout_mode") or prm.get("mode") or "command").strip().lower()
+        if lm not in VALID_LAYOUT_MODES:
+            return _finalize(ok_apply=False, applied={"layout_mode": lm}, prev=prev, verified=prev, match=False,
+                             spoken_ok="", spoken_fail=f"Unsupported layout mode {lm}.", err="invalid_layout_mode")
+        applied = {"layout_mode": lm}
+        if use_desktop_http:
+            _http_json(f"{desktop_api_url}/config", payload={"layout_mode": lm}, timeout=0.5)
+        _write_desktop_cfg_locked(home_dir, lambda c: c.__setitem__("layout_mode", lm))
+        re_cfg = _read_desktop_cfg(home_dir)
+        verified = {"layout_mode": re_cfg.get("layout_mode"), "ui_shell": re_cfg.get("ui_shell", "aitheros")}
+        match = (re_cfg.get("layout_mode") == lm)
+        return _finalize(ok_apply=True, applied=applied, prev=prev, verified=verified, match=match,
+                         spoken_ok=f"Layout mode switched to {lm}.")
+
+    # ── 7. theme ─────────────────────────────────────────────────────────────
+    if dom == "theme":
+        prev = _read_before("theme")
+        raw_p = str(prm.get("preset") or prm.get("theme") or "aitherium-obsidian").strip().lower()
+        preset = _THEME_ALIASES.get(raw_p, raw_p)
+        applied = {"preset": preset}
+        if use_desktop_http:
+            _http_json(f"{desktop_api_url}/theme", payload={"preset": preset}, timeout=0.5)
+
+        def _set_th(c: Dict[str, Any]) -> None:
+            th = dict(c.get("theme") or {}) if isinstance(c.get("theme"), dict) else {}
+            th["preset"] = preset
+            c["theme"] = th
+
+        _write_desktop_cfg_locked(home_dir, _set_th)
+        dg_p = home_dir / ".config" / "awnix" / "theme" / "darkglass-live.json"
+        dg = _m1_read_json(dg_p)
+        dg["preset"] = preset
+        _m1_atomic_write_json(dg_p, dg, mode=0o600)
+
+        re_cfg = _read_desktop_cfg(home_dir)
+        re_preset = str((re_cfg.get("theme") or {}).get("preset") or "")
+        verified = {"preset": re_preset}
+        match = (re_preset == preset)
+        return _finalize(ok_apply=True, applied=applied, prev=prev, verified=verified, match=match,
+                         spoken_ok=f"Theme switched to {preset}.")
+
+    # ── 8. model_route ───────────────────────────────────────────────────────
+    if dom == "model_route":
+        prev = _read_before("model_route")
+        import awnix_backends_api as _bapi  # type: ignore
+
+        alias = str(prm.get("alias") or "").strip().lower()
+        spec = dict(_MODEL_ROUTE_ALIASES.get(alias, {})) if alias else {}
+        backend_id = prm.get("backend_id") or spec.get("backend_id")
+        model = prm.get("model") or spec.get("model")
+        routing_mode = prm.get("routing_mode") or spec.get("routing_mode")
+        fusion_preset = prm.get("fusion_preset") or spec.get("fusion_preset")
+        allow_unconf = bool(prm.get("allow_unconfigured", False))
+
+        # Allow bonsai-local even if not in BUILTIN_BACKENDS by ensuring custom preset or using router API
+        if backend_id == "bonsai-local":
+            inv = _bapi.list_backends(probe=False, home=home_dir)
+            ids = {b["id"] for b in (inv.get("backends") or [])}
+            if "bonsai-local" not in ids:
+                _bapi.configure_backend(
+                    "bonsai-local",
+                    label="Bonsai Local",
+                    kind="local",
+                    base_url="http://127.0.0.1:8090/v1",
+                    model=str(model or "bonsai2-4b"),
+                    home=home_dir,
+                )
+
+        sw = _bapi.switch_backend(
+            backend_id=backend_id,
+            model=model,
+            routing_mode=routing_mode,
+            fusion_preset=fusion_preset,
+            allow_unconfigured=allow_unconf,
+            home=home_dir,
+        )
+        if not sw.get("ok"):
+            return _finalize(
+                ok_apply=False,
+                applied={"backend_id": backend_id, "model": model, "routing_mode": routing_mode},
+                prev=prev,
+                verified=prev,
+                match=False,
+                spoken_ok="",
+                spoken_fail=str(sw.get("message") or "Could not switch model route."),
+                err=str(sw.get("error") or "switch_failed"),
+            )
+
+        bcfg = _m1_read_json(home_dir / ".aither" / "backends.json")
+        verified = {
+            "active_backend_id": str(bcfg.get("active_backend_id") or ""),
+            "active_model": str(bcfg.get("active_model") or ""),
+            "routing_mode": str(bcfg.get("routing_mode") or ""),
+            "fusion_preset": str(bcfg.get("fusion_preset") or ""),
+        }
+        applied = {
+            "active_backend_id": sw["active_backend_id"],
+            "active_model": sw["active_model"],
+            "routing_mode": sw["routing_mode"],
+        }
+        match = (
+            verified["active_backend_id"] == sw["active_backend_id"]
+            and verified["active_model"] == sw["active_model"]
+            and verified["routing_mode"] == sw["routing_mode"]
+        )
+        return _finalize(
+            ok_apply=True,
+            applied=applied,
+            prev=prev,
+            verified=verified,
+            match=match,
+            spoken_ok=f"Switched model to {sw['active_model']} on {sw['active_backend_label']} ({sw['routing_mode'].replace('_', ' ')}).",
+        )
+
+    # ── 9. context ───────────────────────────────────────────────────────────
+    if dom == "context":
+        prev = _read_before("context")
+        import awnix_context_envelope as _ctx_mod  # type: ignore
+
+        if act == "pin":
+            env_cur = _ctx_mod.load_context_envelope(xdg_runtime_dir=ctx_rt, home=home_dir)
+            if env_cur is None:
+                env_cur = _ctx_mod.build_context_envelope(home=home_dir, xdg_runtime_dir=ctx_rt, persist=True)
+            label = str(prm.get("label") or prm.get("summary") or "")
+            summary = str(prm.get("summary") or env_cur.get("context_summary") or "")
+            pin_res = _ctx_mod.pin_context(label, envelope=env_cur, summary=summary, home=home_dir)
+            re_pin = _ctx_mod.read_pinned_context(home=home_dir) or {}
+            verified = {
+                "pinned": bool(re_pin.get("pinned")),
+                "pinned_label": str(re_pin.get("label") or ""),
+                "recent_steps_count": len(env_cur.get("recent_steps") or []),
+            }
+            applied = {"pinned": True, "pinned_label": pin_res["pinned"]["label"]}
+            match = bool(re_pin.get("pinned")) and re_pin.get("label") == pin_res["pinned"]["label"]
+            if mode == "real" and ctx_rt is not None:
+                _ctx_mod.emit_context_to_bus(env_cur, xdg_runtime_dir=ctx_rt)
+            return _finalize(ok_apply=True, applied=applied, prev=prev, verified=verified, match=match,
+                             spoken_ok=f"Pinned active context: {verified['pinned_label'][:48]}.")
+
+        if act == "clear":
+            _ctx_mod.clear_pinned_context(home=home_dir)
+            cleared = _ctx_mod.clear_context_envelope(xdg_runtime_dir=ctx_rt, home=home_dir)
+            re_env = _ctx_mod.load_context_envelope(xdg_runtime_dir=ctx_rt, home=home_dir) or {}
+            re_pin = _ctx_mod.read_pinned_context(home=home_dir)
+            verified = {
+                "pinned": bool(re_pin and re_pin.get("pinned")),
+                "pinned_label": "",
+                "recent_steps_count": len(re_env.get("recent_steps") or []),
+            }
+            applied = {"pinned": False, "recent_steps_count": 0}
+            match = (verified["pinned"] is False and verified["recent_steps_count"] == 0 and len(cleared.get("recent_steps") or []) == 0)
+            return _finalize(ok_apply=True, applied=applied, prev=prev, verified=verified, match=match,
+                             spoken_ok="Context cleared.")
+
+        if act == "status":
+            return _finalize(ok_apply=True, applied={}, prev=prev, verified=prev, match=True,
+                             spoken_ok=(f"Pinned context: {prev['pinned_label']}." if prev.get("pinned") else f"Context ready with {prev.get('recent_steps_count', 0)} recent steps."))
+
+    # ── 10. hotbar ───────────────────────────────────────────────────────────
+    if dom == "hotbar":
+        prev = _read_before("hotbar")
+        c_state = _load_controlled_state(c_path)
+        hb_sock = None if ctx_rt is None else (ctx_rt / "awnix-mmo-hotbar.sock")
+        ipc_payload: Optional[Dict[str, Any]] = None
+        expected_key = ""
+        expected_val: Any = None
+        spoken_msg = ""
+
+        if act == "layer":
+            val = prm.get("layer", 1)
+            name_map = {"dock": 1, "apps": 3, "smart": 3, "input": 5, "nav": 6, "skills": 7, "pillars": 9, "brain": 9, "spirits": 10, "crew": 11}
+            if isinstance(val, str) and val.strip().lower() in name_map:
+                target_l = name_map[val.strip().lower()]
+            else:
+                target_l = max(1, min(11, int(val)))
+            ipc_payload = {"action": "layer", "value": str(target_l)}
+            expected_key, expected_val = "layer", target_l
+            spoken_msg = f"Hotbar switched to layer {target_l}."
+        elif act == "slot":
+            target_s = max(1, min(10, int(prm.get("slot", 1))))
+            ipc_payload = {"action": "slot", "value": str(target_s)}
+            expected_key, expected_val = "slot", target_s
+            spoken_msg = f"Hotbar slot F{target_s} activated."
+        elif act == "invoke_slot":
+            query = str(prm.get("query") or prm.get("slot") or "").strip()
+            ipc_payload = {"action": "invoke-slot", "value": query}
+            expected_key, expected_val = "last_invoked", query
+            spoken_msg = f"Activated hotbar action {query}."
+        elif act == "dock":
+            dm = str(prm.get("dock") or "bottom").strip().lower()
+            if dm not in VALID_DOCK_MODES:
+                return _finalize(ok_apply=False, applied={"dock": dm}, prev=prev, verified=prev, match=False,
+                                 spoken_ok="", spoken_fail=f"Invalid dock edge {dm}.", err="invalid_dock")
+            ipc_payload = {"action": "dock", "value": dm}
+            expected_key, expected_val = "dock", dm
+            spoken_msg = f"Hotbar docked to {dm}."
+        elif act == "adaptive":
+            raw_a = prm.get("adaptive")
+            if raw_a is None:
+                av = "on"
+            elif isinstance(raw_a, bool):
+                av = "on" if raw_a else "off"
+            else:
+                av = str(raw_a).strip().lower() or "on"
+            if av == "toggle":
+                target_a = not bool(prev.get("adaptive"))
+            else:
+                target_a = True if av in ("on", "true", "1", "enable") else (False if av in ("off", "false", "0", "disable") else True)
+            ipc_payload = {"action": "adaptive", "value": "on" if target_a else "off"}
+            expected_key, expected_val = "adaptive", target_a
+            spoken_msg = f"Adaptive hotbar {'enabled' if target_a else 'disabled'}."
+        elif act in ("adaptive_deck", "deck"):
+            raw_d = prm.get("adaptive_deck") if ("adaptive_deck" in prm and prm.get("adaptive_deck") is not None) else prm.get("deck")
+            if raw_d is None:
+                dv = "on"
+            elif isinstance(raw_d, bool):
+                dv = "on" if raw_d else "off"
+            else:
+                dv = str(raw_d).strip().lower() or "on"
+            target_d = (not bool(prev.get("adaptive_deck"))) if dv == "toggle" else (dv in ("on", "true", "1", "enable"))
+            ipc_payload = {"action": "adaptive-deck", "value": "on" if target_d else "off"}
+            expected_key, expected_val = "adaptive_deck", target_d
+            spoken_msg = f"Adaptive context deck {'enabled' if target_d else 'disabled'}."
+        elif act == "context":
+            ctx_name = str(prm.get("context") or "desktop").strip().lower()
+            if ctx_name not in VALID_HOTBAR_CONTEXTS:
+                ctx_name = "desktop"
+            ipc_payload = {"action": "adaptive-context", "value": ctx_name}
+            expected_key, expected_val = "context", ctx_name
+            spoken_msg = f"Hotbar context deck set to {ctx_name}."
+
+        if ipc_payload is not None:
+            applied = {expected_key: expected_val}
+            if mode == "real" and hb_sock is not None and hb_sock.exists():
+                ipc_res = _hotbar_ipc(ipc_payload, sock_path=hb_sock)
+                st_res = _hotbar_ipc({"action": "status"}, sock_path=hb_sock)
+                if ipc_res and ipc_res.get("ok") and st_res and st_res.get("ok"):
+                    verified = {
+                        "layer": int(st_res.get("layer") or prev.get("layer", 1)),
+                        "slot": int(st_res.get("selected") or prev.get("slot", 1)),
+                        "last_invoked": expected_val if expected_key == "last_invoked" else prev.get("last_invoked", ""),
+                        "dock": str(st_res.get("dock_mode") or prev.get("dock", "bottom")),
+                        "adaptive": bool(st_res.get("adaptive_mode", prev.get("adaptive", True))),
+                        "adaptive_deck": bool(st_res.get("adaptive_context_deck", prev.get("adaptive_deck", False))),
+                        "context": str(((st_res.get("adaptive_deck") or {}).get("context")) or prev.get("context", "desktop")),
+                    }
+                    if expected_key == "slot":
+                        # socket `slot` activates slot without changing persistent selected; trust ok response
+                        verified["slot"] = expected_val
+                    match = (verified.get(expected_key) == expected_val)
+                    return _finalize(ok_apply=True, applied=applied, prev=prev, verified=verified, match=match, spoken_ok=spoken_msg)
+
+            # Controlled / headless state store + config persistence
+            c_state["hotbar"][expected_key] = expected_val
+            if expected_key == "context":
+                c_state["hotbar"]["adaptive_deck"] = True
+            _save_controlled_state(c_path, c_state)
+            if expected_key in ("dock", "adaptive"):
+                hb_cfg_p = home_dir / ".config" / "awnix" / "mmo-hotbar-v2.json"
+                hb_cfg = _m1_read_json(hb_cfg_p)
+                if expected_key == "dock":
+                    hb_cfg["dock_mode"] = expected_val
+                else:
+                    hb_cfg["adaptive_mode"] = expected_val
+                _m1_atomic_write_json(hb_cfg_p, hb_cfg, mode=0o600)
+            verified = dict(_load_controlled_state(c_path)["hotbar"])
+            match = (verified.get(expected_key) == expected_val)
+            return _finalize(ok_apply=True, applied=applied, prev=prev, verified=verified, match=match, spoken_ok=spoken_msg)
+
+    return _finalize(
+        ok_apply=False,
+        applied={},
+        prev={},
+        verified={},
+        match=False,
+        spoken_ok="",
+        spoken_fail=f"Unsupported OS control action {dom}.{act}.",
+        err="unsupported_action",
+    )
+
+
+def undo_last_control(
+    *,
+    home: Optional[Any] = None,
+    xdg_runtime_dir: Optional[Any] = None,
+    backend_mode: str = "auto",
+    state_file: Optional[Path] = None,
+    runner: Optional[Callable[[List[str]], Tuple[int, str]]] = None,
+    desktop_api_url: str = "http://127.0.0.1:47936",
+) -> Dict[str, Any]:
+    """Undo the most recent receipt in `os-control-receipts.jsonl` with read-back verification."""
+    home_dir = _m1_home_dir(home)
+    recs = list_receipts(home=home_dir, limit=20)
+    target: Optional[Dict[str, Any]] = None
+    for r in reversed(recs):
+        if r.get("ok") and r.get("action") != "undo":
+            target = r
+            break
+    if not target:
+        return _make_response(
+            ok=False,
+            domain="system",
+            action="undo",
+            applied={},
+            previous_state={},
+            verified_state={},
+            read_back_match=False,
+            backend_mode=_resolve_backend_mode(backend_mode, home_dir=home_dir, state_file=state_file, runner=runner),
+            spoken="There is no previous OS setting to undo.",
+            error="no_receipt_to_undo",
+        )
+
+    dom = str(target["domain"])
+    act = str(target["action"])
+    prev = dict(target.get("previous_state") or {})
+    undo_params: Dict[str, Any] = {}
+    undo_act = act
+
+    if dom == "audio":
+        if "sink_vol" in target.get("applied", {}):
+            undo_act = "set_volume"
+            undo_params = {"sink_vol": prev.get("sink_vol", 50)}
+        elif "sink_muted" in target.get("applied", {}):
+            undo_act = "set_mute"
+            undo_params = {"sink_muted": bool(prev.get("sink_muted", False))}
+        elif "mic_vol" in target.get("applied", {}):
+            undo_act = "set_mic_volume"
+            undo_params = {"mic_vol": prev.get("mic_vol", 50)}
+        elif "mic_muted" in target.get("applied", {}):
+            undo_act = "set_mic_mute"
+            undo_params = {"mic_muted": bool(prev.get("mic_muted", False))}
+    elif dom == "display":
+        if "brightness" in target.get("applied", {}):
+            undo_act = "set_brightness"
+            undo_params = {"brightness": prev.get("brightness", 80)}
+        elif "nightlight" in target.get("applied", {}):
+            undo_act = "set_nightlight"
+            undo_params = {"nightlight": bool(prev.get("nightlight", False))}
+        elif "scale" in target.get("applied", {}):
+            undo_act = "set_scale"
+            undo_params = {"scale": prev.get("scale", "1.0")}
+        elif "kbd_backlight" in target.get("applied", {}):
+            undo_act = "set_kbd_backlight"
+            undo_params = {"kbd_backlight": prev.get("kbd_backlight", 1)}
+        elif "top_bar_mode" in target.get("applied", {}):
+            undo_act = "set_top_bar_mode"
+            undo_params = {"top_bar_mode": prev.get("top_bar_mode", "single")}
+    elif dom == "connectivity":
+        for k, a_name in (("wifi", "set_wifi"), ("bluetooth", "set_bluetooth"), ("tailscale", "set_tailscale")):
+            if k in target.get("applied", {}):
+                undo_act = a_name
+                undo_params = {k: bool(prev.get(k, False))}
+                break
+    elif dom == "power":
+        undo_act = "set_power_mode"
+        undo_params = {"power_mode": prev.get("power_mode", "balanced")}
+    elif dom == "os.tier":
+        undo_act = "set_tier"
+        undo_params = {"tier": prev.get("tier", "aitheros")}
+    elif dom in ("layout_mode", "ui_shell"):
+        if "ui_shell" in target.get("applied", {}):
+            undo_act = "set_ui_shell"
+            undo_params = {"ui_shell": prev.get("ui_shell", "aitheros")}
+        else:
+            undo_act = "set_layout_mode"
+            undo_params = {"layout_mode": prev.get("layout_mode", "command")}
+    elif dom == "theme":
+        undo_act = "set_theme"
+        undo_params = {"preset": prev.get("preset", "aitherium-obsidian")}
+    elif dom == "model_route":
+        undo_act = "set_model_route"
+        undo_params = {
+            "backend_id": prev.get("active_backend_id", "awzeal-local"),
+            "model": prev.get("active_model", "aitherzeal-35b-v2-128e"),
+            "routing_mode": prev.get("routing_mode", "local_first"),
+        }
+    elif dom == "context":
+        undo_act = "clear" if not prev.get("pinned") else "pin"
+        undo_params = {"label": prev.get("pinned_label", "")}
+    elif dom == "hotbar":
+        for k in ("layer", "slot", "dock", "adaptive", "adaptive_deck", "context"):
+            if k in target.get("applied", {}):
+                undo_act = k
+                undo_params = {k: prev.get(k)}
+                break
+
+    res = execute_os_control(
+        dom,
+        undo_act,
+        undo_params,
+        home=home_dir,
+        xdg_runtime_dir=xdg_runtime_dir,
+        backend_mode=backend_mode,
+        state_file=state_file,
+        runner=runner,
+        desktop_api_url=desktop_api_url,
+        record_receipt=False,
+    )
+    res["undid_receipt_id"] = target.get("receipt_id")
+    if res.get("ok"):
+        res["spoken"] = f"Reverted {dom}: {res['spoken']}"
+        _append_receipt(_default_receipts_path(home_dir), {**res, "action": "undo"})
+    return res
+
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

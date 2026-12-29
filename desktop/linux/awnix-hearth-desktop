@@ -32,6 +32,7 @@ import ctypes
 import http.server
 import importlib.machinery
 import importlib.util
+import ipaddress
 import json
 import math
 import mimetypes
@@ -96,7 +97,7 @@ WIN_CLASS_HINTS: Tuple[str, ...] = (
     "awnix-hearth-desktop",
     "com.aitherium.awnix.hearthdesktop",
 )
-WIN_TITLE_HINTS: Tuple[str, ...] = ("Aither Hearth",)
+WIN_TITLE_HINTS: Tuple[str, ...] = ("Aither Hearth", "FAIRIES")
 
 _FALLBACK_WIN_CSS = (
     ".win-controls{display:flex;align-items:center;gap:2px;margin-left:4px;padding-left:8px;"
@@ -164,7 +165,8 @@ def _inject_win_controls(html_doc: str) -> str:
             + "\n.hearth-win-controls{position:fixed;top:38px;right:14px;z-index:90;"
             "background:var(--surface,#16181c);border:1px solid var(--line,rgba(255,255,255,.08));"
             "border-radius:8px;padding:2px 4px;opacity:.35;transition:opacity .15s ease}"
-            ".hearth-win-controls:hover{opacity:1}\n"
+            ".hearth-win-controls:hover{opacity:1}"
+            '[data-hearth-native="1"] .hearth-win-controls{display:none!important}\n'
         )
         if "</head>" in out:
             out = out.replace("</head>", f"<style>{extra_css}</style></head>", 1)
@@ -196,6 +198,11 @@ CACHE_DIR = Path.home() / ".cache" / "awnix" / "hearth-desktop-webkit"
 
 NATIVE_BRIDGE_INJECT_JS = """
 (() => {
+  try {
+    if (document.documentElement && document.documentElement.dataset) {
+      document.documentElement.dataset.hearthNative = "1";
+    }
+  } catch (_e) {}
   if (window.hearthNative) return;
   window.hearthNative = Object.freeze({
     platform: "awnix-wayland-layershell",
@@ -588,9 +595,15 @@ def default_space_data(card: Dict[str, Any]) -> Dict[str, Any]:
     kind = str(card.get("kind") or "lines").lower()
     title = str(card.get("title") or "Space")
     prompt_low = str(card.get("prompt") or title).lower()
+    local_meta = {
+        "engine": "local-structured",
+        "billing": "$0 Sovereign Local",
+        "cost_usd": 0.0,
+    }
 
     if kind == "tiles" or cid == "recipes":
         return {
+            **local_meta,
             "kind": "tiles",
             "items": [
                 {
@@ -622,6 +635,7 @@ def default_space_data(card: Dict[str, Any]) -> Dict[str, Any]:
 
     if kind == "bars" or cid == "invoices":
         return {
+            **local_meta,
             "kind": "bars",
             "bills": [
                 {"id": "b1", "label": "Fiber Internet", "amount": 75.0, "due": "May 04", "paid": True},
@@ -634,6 +648,7 @@ def default_space_data(card: Dict[str, Any]) -> Dict[str, Any]:
 
     if kind == "calendar" or cid == "study-planner":
         return {
+            **local_meta,
             "kind": "calendar",
             "days": ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
             "slots": ["AM", "PM", "Eve"],
@@ -652,6 +667,7 @@ def default_space_data(card: Dict[str, Any]) -> Dict[str, Any]:
 
     if kind == "progress" or cid == "budget":
         return {
+            **local_meta,
             "kind": "progress",
             "categories": [
                 {"id": "c1", "name": "Groceries", "spent": 480, "limit": 650, "color": "#f4a261"},
@@ -663,6 +679,7 @@ def default_space_data(card: Dict[str, Any]) -> Dict[str, Any]:
 
     if kind == "heatmap" or cid == "workouts":
         return {
+            **local_meta,
             "kind": "heatmap",
             "days": ["M", "T", "W", "T", "F", "S", "S"],
             "goal": "Daily 30m movement",
@@ -675,6 +692,7 @@ def default_space_data(card: Dict[str, Any]) -> Dict[str, Any]:
 
     if cid == "journal" or any(k in prompt_low for k in ("journal", "diary", "gratitude", "reflection")):
         return {
+            **local_meta,
             "kind": "journal",
             "entries": [
                 {
@@ -699,6 +717,7 @@ def default_space_data(card: Dict[str, Any]) -> Dict[str, Any]:
         }
 
     return {
+        **local_meta,
         "kind": "checklist",
         "metrics": [{"label": "Local", "value": "Ready"}],
         "items": [
@@ -717,11 +736,100 @@ def _probe_port(port: int, timeout: float = 0.14) -> bool:
         return False
 
 
-def synthesize_custom_space(prompt: str, card: Dict[str, Any], *, allow_llm: bool = True) -> Dict[str, Any]:
-    """Build interactive items/metrics for a custom prompt via fast local :8150 LLM or smart fallback."""
+_HEARTH_FAST_LOCAL_MODEL_PREFS: Tuple[str, ...] = (
+    "aitherbits",
+    "bonsai2-4b",
+    "aithercore-14b",
+    "aithercore-8b",
+    "aitherzeal-35b",
+)
+
+
+def _select_fast_local_model(models_data: List[Dict[str, Any]], fallback_id: str) -> str:
+    """Prefer fast $0 local models on :8150 rather than picking an arbitrary first/cloud model."""
+    candidates: List[str] = []
+    for item in models_data:
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get("id") or "").strip()
+        if not mid:
+            continue
+        meta = item.get("aither") if isinstance(item.get("aither"), dict) else {}
+        if meta.get("available", True) is False:
+            continue
+        billing = str(meta.get("billing") or item.get("billing") or "").lower()
+        if any(tok in billing for tok in ("cloud", "metered", "byok", "paid")):
+            continue
+        candidates.append(mid)
+    for pref in _HEARTH_FAST_LOCAL_MODEL_PREFS:
+        for mid in candidates:
+            if pref in mid.lower():
+                return mid
+    return candidates[0] if candidates else fallback_id
+
+
+def _call_local_openai_chat(
+    base_url: str,
+    model_id: str,
+    prompt: str,
+    *,
+    timeout: float = 2.8,
+) -> Optional[Tuple[Dict[str, Any], float]]:
+    sys_msg = (
+        "Return ONLY compact JSON with keys: "
+        '{"metrics":[{"label":"...","value":"..."}],'
+        '"items":[{"text":"...","tag":"...","done":false}]}. '
+        "Provide 4 concise, immediately useful items for the user's request. No markdown fences."
+    )
+    req_body = json.dumps({
+        "model": model_id,
+        "temperature": 0.3,
+        "max_tokens": 260,
+        "chat_template_kwargs": {"enable_thinking": False},
+        "messages": [
+            {"role": "system", "content": sys_msg},
+            {"role": "user", "content": f"Create a compact local family workspace card for: {prompt[:220]}"},
+        ],
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base_url}/v1/chat/completions",
+        data=req_body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    t0 = time.perf_counter()
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        body = json.loads(resp.read().decode("utf-8", errors="ignore"))
+    dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return (body if isinstance(body, dict) else {}), dt_ms
+
+
+def _safe_nonneg_int(val: Any) -> int:
+    if isinstance(val, bool) or val is None:
+        return 0
+    if isinstance(val, int):
+        return max(0, val)
+    if isinstance(val, float):
+        return max(0, int(val)) if (val == val and abs(val) != float("inf")) else 0
+    try:
+        return max(0, int(str(val).strip()))
+    except (TypeError, ValueError):
+        return 0
+
+
+def synthesize_custom_space(
+    prompt: str,
+    card: Dict[str, Any],
+    *,
+    allow_llm: bool = True,
+    home: Optional[Path] = None,
+    specialist: str = "",
+) -> Dict[str, Any]:
+    """Build interactive items/metrics for a custom prompt via fast local $0 LLM or smart fallback."""
     cid = sanitize_card_id(str(card.get("id") or ""))
     kind = str(card.get("kind") or "lines").lower()
     prompt_low = str(prompt or "").lower()
+    spec_clean = " ".join(str(specialist or "").split()).strip()[:64]
 
     # Known built-in interactive card families get their native structured widget immediately
     if kind in ("tiles", "bars", "calendar", "progress", "heatmap") or cid in (
@@ -732,76 +840,73 @@ def synthesize_custom_space(prompt: str, card: Dict[str, Any], *, allow_llm: boo
         "journal",
         "workouts",
     ) or any(k in prompt_low for k in ("journal", "diary", "gratitude")):
-        return default_space_data(card)
+        base_d = default_space_data(card)
+        if spec_clean:
+            base_d["specialist"] = spec_clean
+        return base_d
 
-    # Fast local LLM synthesis via awnix_model_router (local_only in HomeOS) -> :10000 awzeal-d -> :8150 fallback
+    # Fast local $0 LLM synthesis on :8150 -> fallback :10000 (awzeal) with strict 2.8s timeout
+    env_router = os.environ.get("AITHER_ROUTER_URL", "").strip()
+    env_awzeal = os.environ.get("AWZEAL_URL", "").strip()
+    allow_network_local = (
+        os.environ.get("AITHER_TEST_OFFLINE") != "1"
+        or bool(env_router)
+        or bool(env_awzeal)
+    )
     if (
         allow_llm
-        and os.environ.get("AITHER_TEST_OFFLINE") != "1"
+        and allow_network_local
         and os.environ.get("HEARTH_LOCAL_LLM_ENABLED", "1") != "0"
     ):
-        cand_endpoints: List[Tuple[str, str]] = []
-        try:
-            import awnix_model_router as _amr
-            _tier_now = str(load_active_shell_profile().get("stage") or "hearth")
-            _route = _amr.select_route("hearth_card", os_tier=_tier_now, needs_vision=False, needs_audio=False)
-            if isinstance(_route, dict):
-                _rurl = str(_route.get("base_url") or _route.get("url") or "").strip().rstrip("/")
-                _rmod = str(_route.get("model") or "").strip()
-                if _rurl:
-                    _rurl = re.sub(r"/v1(?:/chat/completions)?$", "", _rurl)
-                    cand_endpoints.append((_rurl, _rmod))
-        except Exception:
-            pass
-        _awzeal_u = os.environ.get("AWZEAL_LOCAL_URL", "http://127.0.0.1:10000").rstrip("/")
-        _router_u = os.environ.get("AITHER_ROUTER_URL", "http://127.0.0.1:8150").rstrip("/")
-        for _u in (_awzeal_u, _router_u):
-            if _u and all(existing_u != _u for existing_u, _ in cand_endpoints):
-                cand_endpoints.append((_u, os.environ.get("HEARTH_LOCAL_MODEL", "")))
+        router_url = (env_router or "http://127.0.0.1:8150").rstrip("/")
+        awzeal_url = (env_awzeal or os.environ.get("AWZEAL_LOCAL_URL", "") or "http://127.0.0.1:10000").rstrip("/")
+        default_model = os.environ.get("HEARTH_LOCAL_MODEL", "aitherbits-4b")
+        attempts: List[Tuple[str, str]] = []
 
-        for router_url, hinted_model in cand_endpoints:
-            _p_url = urllib.parse.urlparse(router_url)
-            if (_p_url.hostname or "").lower() not in ("127.0.0.1", "localhost", "::1"):
-                continue
-            r_port = int(_p_url.port or (10000 if "10000" in router_url else 8150))
-            if not _probe_port(r_port, timeout=0.08):
-                continue
+        if not env_router and not env_awzeal:
             try:
-                model_id = hinted_model or os.environ.get("HEARTH_LOCAL_MODEL", "default")
-                if not hinted_model:
-                    try:
-                        with urllib.request.urlopen(f"{router_url}/v1/models", timeout=0.35) as mr:
-                            mj = json.loads(mr.read().decode("utf-8", errors="ignore"))
-                            data_models = mj.get("data") or []
-                            if data_models and isinstance(data_models[0], dict) and data_models[0].get("id"):
-                                model_id = str(data_models[0]["id"])
-                    except Exception:
-                        pass
+                import awnix_model_router as _amr
+                _tier_now = str(load_active_shell_profile().get("stage") or "hearth")
+                _route = _amr.select_route("hearth_card", os_tier=_tier_now, needs_vision=False, needs_audio=False)
+                if isinstance(_route, dict):
+                    _rurl = str(_route.get("base_url") or _route.get("url") or "").strip().rstrip("/")
+                    _rmod = str(_route.get("model") or "").strip()
+                    if _rurl:
+                        _rurl = re.sub(r"/v1(?:/chat/completions)?$", "", _rurl)
+                        _rp = urllib.parse.urlparse(_rurl)
+                        _rport = int(_rp.port or (443 if _rp.scheme == "https" else 80))
+                        if (_rp.hostname or "").lower() in ("127.0.0.1", "localhost", "::1") and _probe_port(_rport, timeout=0.08):
+                            attempts.append((_rurl, _rmod or default_model))
+            except Exception:
+                pass
 
-                sys_msg = (
-                    "Return ONLY compact JSON with keys: "
-                    '{"metrics":[{"label":"...","value":"..."}],'
-                    '"items":[{"text":"...","tag":"...","done":false}]}. '
-                    "Provide 4 concise, immediately useful items for the user's request. No markdown fences."
-                )
-                req_body = json.dumps({
-                    "model": model_id,
-                    "temperature": 0.3,
-                    "max_tokens": 260,
-                    "chat_template_kwargs": {"enable_thinking": False},
-                    "messages": [
-                        {"role": "system", "content": sys_msg},
-                        {"role": "user", "content": f"Create a compact local family workspace card for: {prompt[:220]}"},
-                    ],
-                }).encode("utf-8")
-                req = urllib.request.Request(
-                    f"{router_url}/v1/chat/completions",
-                    data=req_body,
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=2.8) as resp:
-                    body = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        r_parsed = urllib.parse.urlparse(router_url)
+        r_port = int(r_parsed.port or (443 if r_parsed.scheme == "https" else 80))
+        if (r_parsed.hostname or "").lower() in ("127.0.0.1", "localhost", "::1") and _probe_port(r_port, timeout=0.08):
+            model_id = default_model
+            try:
+                with urllib.request.urlopen(f"{router_url}/v1/models", timeout=0.35) as mr:
+                    mj = json.loads(mr.read().decode("utf-8", errors="ignore"))
+                    data_models = mj.get("data") or []
+                    if isinstance(data_models, list):
+                        model_id = _select_fast_local_model(data_models, default_model)
+            except Exception:
+                pass
+            if all(existing_u != router_url for existing_u, _ in attempts):
+                attempts.append((router_url, model_id))
+
+        z_parsed = urllib.parse.urlparse(awzeal_url)
+        z_port = int(z_parsed.port or (443 if z_parsed.scheme == "https" else 80))
+        if (z_parsed.hostname or "").lower() in ("127.0.0.1", "localhost", "::1") and _probe_port(z_port, timeout=0.08):
+            attempts.append((awzeal_url, default_model))
+
+        for ep_url, chosen_model in attempts:
+            try:
+                llm_res = _call_local_openai_chat(ep_url, chosen_model, prompt, timeout=2.8)
+                if not llm_res:
+                    continue
+                body, dt_ms = llm_res
+                used_model = str(body.get("model") or chosen_model).strip()
                 raw = str(((body.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
                 raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I).strip()
                 start_i = raw.find("{")
@@ -819,18 +924,38 @@ def synthesize_custom_space(prompt: str, card: Dict[str, Any], *, allow_llm: boo
                                 "done": bool(it.get("done", False)),
                             })
                     if clean_items:
+                        usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
+                        pt = _safe_nonneg_int(usage.get("prompt_tokens"))
+                        ct = _safe_nonneg_int(usage.get("completion_tokens"))
+                        try:
+                            tmod = _load_telemetry_module()
+                            if tmod is not None and hasattr(tmod, "record_hearth_local_usage"):
+                                tmod.record_hearth_local_usage(
+                                    model=used_model,
+                                    prompt_tokens=pt,
+                                    completion_tokens=ct,
+                                    latency_ms=dt_ms,
+                                    home=home,
+                                )
+                        except Exception:
+                            pass
                         raw_metrics = parsed.get("metrics") or []
                         clean_metrics = [
                             {"label": str(m.get("label") or "Status")[:14], "value": str(m.get("value") or "Live")[:14]}
                             for m in raw_metrics[:2]
                             if isinstance(m, dict)
                         ]
-                        return {
+                        out_llm = {
                             "kind": "checklist",
-                            "engine": f"local-llm:{model_id}",
+                            "engine": f"local-llm:{used_model}",
+                            "billing": "$0 Sovereign Local",
+                            "cost_usd": 0.0,
                             "metrics": clean_metrics or [{"label": "Local AI", "value": f"{len(clean_items)} items"}],
                             "items": clean_items,
                         }
+                        if spec_clean:
+                            out_llm["specialist"] = spec_clean
+                        return out_llm
             except Exception:
                 continue
 
@@ -863,17 +988,22 @@ def synthesize_custom_space(prompt: str, card: Dict[str, Any], *, allow_llm: boo
         items = [
             {"id": "i1", "text": f"First step for {title}", "tag": "START", "done": False},
             {"id": "i2", "text": "Capture quick items or check off inline", "tag": "LIVE", "done": False},
-            {"id": "i3", "text": "Click ↗ to pop out a full AI app window", "tag": "A2UI", "done": False},
+            {"id": "i3", "text": "Pop out into its own window anytime", "tag": "POPOUT", "done": False},
             {"id": "i4", "text": "Stored 100% locally on this PC", "tag": "LOCAL", "done": True},
         ]
         metrics = [{"label": "Local", "value": "3 open"}]
 
-    return {
+    out_fb: Dict[str, Any] = {
         "kind": "checklist",
         "engine": "local-structured",
+        "billing": "$0 Sovereign Local",
+        "cost_usd": 0.0,
         "metrics": metrics,
         "items": items,
     }
+    if spec_clean:
+        out_fb["specialist"] = spec_clean
+    return out_fb
 
 
 def _space_file_path(card_id: str, spaces_dir: Optional[Path] = None) -> Path:
@@ -923,12 +1053,17 @@ def delete_space_data(card_id: str, spaces_dir: Optional[Path] = None) -> None:
         pass
 
 
-def collect_hearth_snapshot(models_dir: Optional[Path] = None, *, force: bool = False) -> Dict[str, Any]:
+def collect_hearth_snapshot(
+    models_dir: Optional[Path] = None,
+    *,
+    force: bool = False,
+    home: Optional[Path] = None,
+) -> Dict[str, Any]:
     """Collect real local hardware, AitherMesh peers, live :8150 models, and daemon liveness."""
     tmod = _load_telemetry_module()
     if tmod is not None and hasattr(tmod, "collect_hearth_telemetry"):
         try:
-            snap = tmod.collect_hearth_telemetry(models_dir=models_dir, force=force)
+            snap = tmod.collect_hearth_telemetry(models_dir=models_dir, force=force, home=home)
             if isinstance(snap, dict):
                 # Ensure legacy top-level keys stay populated for backwards compatibility
                 mesh = snap.get("mesh") or {}
@@ -1034,7 +1169,7 @@ def collect_hearth_snapshot(models_dir: Optional[Path] = None, *, force: bool = 
         "models": models,
         "mesh": {
             "connected": online_peers > 0,
-            "backend_state": "Running" if online_peers > 0 else "Standby",
+            "backend_state": "Running" if online_peers > 0 else "Unavailable",
             "tailnet": "",
             "online_peers": online_peers,
             "total_peers": total_peers,
@@ -1054,6 +1189,45 @@ def collect_hearth_snapshot(models_dir: Optional[Path] = None, *, force: bool = 
             "goal": "",
             "port": 9452,
             "status_text": "",
+        },
+        "quota": {
+            "schema": "aither.quota.v1",
+            "ts": round(time.time(), 2),
+            "routing_mode": "local_first",
+            "fusion_preset": "sovereign",
+            "local_only_enforced": False,
+            "local": {
+                "billing": "$0 Sovereign Local",
+                "available": True,
+                "cost_usd": 0.0,
+                "tokens_total": 0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "requests_24h": 0,
+                "tokens_per_sec": None,
+                "active_model": "",
+                "vram_used_mib": None,
+                "local_share_pct": None,
+            },
+            "cloud": {
+                "billing": "Metered Cloud / BYOK",
+                "available": False,
+                "status": "offline",
+                "window_hours": 24,
+                "spend_usd": None,
+                "limit_usd": None,
+                "remaining_usd": None,
+                "balance_usd": None,
+                "requests_24h": None,
+                "tokens_total": None,
+                "providers": [],
+            },
+            "tenant_quota": {
+                "available": False,
+                "status": "offline",
+                "tenant_id": "default",
+                "resources": {},
+            },
         },
         "online_peers": online_peers,
         "ts": round(time.time(), 2),
@@ -1827,6 +2001,7 @@ def resolve_hearth_action(action: str, payload: Optional[Dict[str, Any]] = None,
         return cli_map.get(sub)
     if act == "app.open":
         app = str(p.get("app") or "").strip().lower()
+        awdesk_bin = lbin / "awdesk"
         term_bin = lbin / "awnix-terminal"
         awdesk_bin = lbin / "awdesk"
         if term_bin.exists():
@@ -1880,6 +2055,7 @@ def resolve_hearth_action(action: str, payload: Optional[Dict[str, Any]] = None,
             "veil-fleet": [str(lbin / "awnix-open-app"), _resolve_production_veil_url("/mission-control?tab=fleet"), "aitherveil-fleet"],
             "veil-model-forge": [str(lbin / "awnix-open-app"), _resolve_production_veil_url("/forge/models"), "aitherveil-model-forge"],
             "fairies-web": [str(lbin / "awnix-open-app"), "https://fairies.space/", "fairies-space"],
+            "fairies-web-external": [str(lbin / "awnix-open-app"), "https://fairies.space/", "fairies-space"],
             "ops-board": [str(lbin / "awnix-open-app"), "http://127.0.0.1:9446/ops", "ops-board"],
             "swarm-board": [str(lbin / "awnix-open-app"), "http://127.0.0.1:9446/swarm", "swarm-board"],
             "mission-control": [str(lbin / "awnix-open-app"), "http://127.0.0.1:9446/", "mission-control"],
@@ -1904,19 +2080,21 @@ def dispatch_hearth_drive(
     home: Optional[Path] = None,
     on_spawn: Optional[Callable[[List[str]], bool]] = None,
     timeout: float = 1.4,
+    allow_cli_fallback: bool = True,
 ) -> Dict[str, Any]:
-    """Dispatch a Hearth Drive/Guide/Voice/Stop/Status request to awdive :9452 with CLI fallback."""
+    """Dispatch a Hearth Drive/Guide/Voice/Stop/Status request to awdive :9452 with optional CLI fallback."""
     act = str(action or "status").strip().lower()
     if act not in VALID_DRIVE_ACTIONS:
         return {"ok": False, "error": f"Invalid drive action: {act}"}
 
     clean_prompt = " ".join(str(prompt or "").split())[:420]
-    base = (awdive_url or os.environ.get("AWDIVE_LOCAL_URL") or AWDIVE_LOCAL_URL).rstrip("/")
+    env_awdive = (os.environ.get("AWDIVE_LOCAL_URL") or os.environ.get("AWDIVE_URL") or "").strip()
+    base = (awdive_url or env_awdive or AWDIVE_LOCAL_URL).rstrip("/")
     parsed_u = urllib.parse.urlparse(base)
     if (parsed_u.hostname or "").lower() not in ("127.0.0.1", "localhost", "::1"):
         return {"ok": False, "error": "Non-loopback awdive endpoint rejected"}
 
-    skip_http = os.environ.get("AITHER_TEST_OFFLINE") == "1" and awdive_url is None
+    skip_http = os.environ.get("AITHER_TEST_OFFLINE") == "1" and awdive_url is None and not env_awdive
     if act == "status":
         if not skip_http:
             for ep in ("/status", "/health"):
@@ -1953,6 +2131,15 @@ def dispatch_hearth_drive(
             }
         except Exception:
             pass
+
+    if not allow_cli_fallback:
+        return {
+            "ok": False,
+            "transport": "offline",
+            "action": act,
+            "prompt": clean_prompt,
+            "error": "awdive_http_unreachable",
+        }
 
     # Graceful fallback to awnix-shell-mode awdive-*
     argv = resolve_hearth_action(f"drive.{act}", {}, home=home)
@@ -2179,13 +2366,17 @@ def _hearth_get_posture(home: Optional[Path] = None) -> Dict[str, Any]:
 
 
 def _hearth_apply_posture(posture: str = "auto", *, dry_run: bool = False, home: Optional[Path] = None) -> Dict[str, Any]:
+    raw_posture = str(posture or "auto").strip().lower() or "auto"
+    norm_posture = {
+        "zeal-35b-5070": "awzeal-35b-5070",
+    }.get(raw_posture, raw_posture)
     mod = _load_peer_module("awnix_extensions_api.py", "awnix_extensions_api_hearth")
     if mod is not None and hasattr(mod, "apply_hardware_posture"):
         try:
             try:
-                res = mod.apply_hardware_posture(posture=posture, dry_run=dry_run, home=home)
+                res = mod.apply_hardware_posture(posture=norm_posture, dry_run=dry_run, home=home)
             except TypeError:
-                res = mod.apply_hardware_posture(posture=posture, dry_run=dry_run)
+                res = mod.apply_hardware_posture(posture=norm_posture, dry_run=dry_run)
             if isinstance(res, dict):
                 return res
         except Exception as exc:
@@ -2738,37 +2929,200 @@ def _hearth_skydive_run(
     url = str(body.get("url") or "").strip()
     mode = str(body.get("mode") or "guide").strip().lower()
     mod = _load_peer_module("awnix_enterprise_stack.py", "awnix_enterprise_stack_hearth")
-    if mod is not None and hasattr(mod, "skydive_dispatch"):
-        if target != "awdive" or os.environ.get("AITHER_TEST_OFFLINE") != "1":
-            try:
-                res = mod.skydive_dispatch(target=target, task=task, url=url, mode=mode, home=home)
-                if isinstance(res, dict):
-                    res.setdefault("ok", True)
-                    if res.get("ok") or target != "awdive":
-                        return (200 if res.get("ok") else 400), res
-            except Exception as exc:
-                return 500, {"ok": False, "error": str(exc)[:160]}
+
     if target == "awdive":
-        drv = dispatch_hearth_drive(mode if mode in VALID_DRIVE_ACTIONS else "guide", task, home=home, on_spawn=on_spawn)
-        return (200 if drv.get("ok") else 400), {
-            "ok": bool(drv.get("ok")),
+        awd_override = (os.environ.get("AWDIVE_LOCAL_URL") or os.environ.get("AWDIVE_URL") or "").strip() or None
+        if not task:
+            awd_st = dispatch_hearth_drive("status", home=home)
+            awd_up = bool(awd_st.get("up"))
+            awd_info = awd_st.get("awdive") if isinstance(awd_st.get("awdive"), dict) else {}
+            awd_err = ""
+            if not awd_up and mod is not None and hasattr(mod, "skydive_dispatch") and (
+                os.environ.get("AITHER_TEST_OFFLINE") != "1" or awd_override
+            ):
+                try:
+                    res = mod.skydive_dispatch(
+                        target="awdive",
+                        task="",
+                        url=url,
+                        mode=mode,
+                        home=home,
+                        awdive_url=awd_override,
+                    )
+                    if isinstance(res, dict):
+                        awd_up = bool(res.get("reachable"))
+                        if isinstance(res.get("result"), dict) and res["result"]:
+                            awd_info = res["result"]
+                        awd_err = str(res.get("error") or "")
+                except Exception as exc:
+                    awd_err = str(exc)[:160]
+            out_probe: Dict[str, Any] = {
+                "ok": awd_up,
+                "status": "ready" if awd_up else "unavailable",
+                "target": "awdive",
+                "requested_target": "awdive",
+                "task": "",
+                "url": url or awd_override or AWDIVE_LOCAL_URL,
+                "engine": "awdive",
+                "reachable": awd_up,
+                "awdive_reachable": awd_up,
+                "dispatched": False,
+                "capabilities": {"awdive": awd_up},
+                "result": awd_info,
+            }
+            if not awd_up:
+                out_probe["error"] = awd_err or "awdive_unavailable"
+            return 200, out_probe
+        if mod is not None and hasattr(mod, "skydive_dispatch") and (
+            os.environ.get("AITHER_TEST_OFFLINE") != "1" or awd_override
+        ):
+            try:
+                res = mod.skydive_dispatch(
+                    target="awdive",
+                    task=task,
+                    url=url,
+                    mode=mode,
+                    home=home,
+                    awdive_url=awd_override,
+                )
+                if isinstance(res, dict) and res.get("ok"):
+                    res.setdefault("requested_target", "awdive")
+                    res.setdefault("status", "dispatched" if res.get("dispatched") else "ready")
+                    return 200, res
+            except Exception:
+                pass
+        drv = dispatch_hearth_drive(
+            mode if mode in VALID_DRIVE_ACTIONS else "guide",
+            task,
+            home=home,
+            on_spawn=on_spawn,
+            allow_cli_fallback=True,
+        )
+        ok_drv = bool(drv.get("ok"))
+        return (200 if ok_drv else 400), {
+            "ok": ok_drv,
+            "status": "dispatched" if ok_drv else "unavailable",
             "target": "awdive",
+            "requested_target": "awdive",
             "task": task,
             "url": url,
             "engine": "awdive",
             "reachable": drv.get("transport") == "http",
-            "dispatched": bool(drv.get("ok")),
+            "dispatched": ok_drv,
             "result": drv,
         }
+
+    # target == "skydive": probe local awdive :9452 and Obscura :3000 without silent standby stubs
+    awdive_st = dispatch_hearth_drive("status", home=home)
+    awdive_reachable = bool(awdive_st.get("up"))
+
+    obscura_res: Dict[str, Any] = {}
+    env_obscura = (os.environ.get("AITHER_OBSCURA_URL") or "").strip()
+    if mod is not None and hasattr(mod, "skydive_dispatch") and (
+        os.environ.get("AITHER_TEST_OFFLINE") != "1" or env_obscura
+    ):
+        try:
+            raw_res = mod.skydive_dispatch(target="skydive", task=task, url=url, mode=mode, home=home)
+            if isinstance(raw_res, dict):
+                obscura_res = raw_res
+        except Exception as exc:
+            obscura_res = {"ok": False, "reachable": False, "dispatched": False, "error": str(exc)[:160]}
+
+    obscura_reachable = bool(obscura_res.get("reachable"))
+    obscura_dispatched = bool(obscura_res.get("dispatched") is True)
+    model_ready = bool(obscura_res.get("model_ready") or obscura_res.get("skydive_model_ready"))
+    lora_ready = bool(obscura_res.get("lora_ready") or obscura_res.get("molmoweb2_lora_ready"))
+    caps = {
+        "obscura": obscura_reachable,
+        "awdive": awdive_reachable,
+        "skydive_model": model_ready,
+        "molmoweb2_lora": lora_ready,
+    }
+
+    if not task:
+        any_ready = obscura_reachable or awdive_reachable
+        status_lbl = (
+            "ready" if obscura_reachable else ("awdive_fallback_ready" if awdive_reachable else "unavailable")
+        )
+        return 200, {
+            "ok": any_ready,
+            "status": status_lbl,
+            "target": "skydive",
+            "requested_target": "skydive",
+            "task": "",
+            "url": url,
+            "engine": "skydive-4b-omni+obscura",
+            "reachable": any_ready,
+            "obscura_reachable": obscura_reachable,
+            "awdive_reachable": awdive_reachable,
+            "dispatched": False,
+            "capabilities": caps,
+        }
+
+    if obscura_dispatched:
+        out_res = dict(obscura_res)
+        out_res.update({
+            "ok": True,
+            "status": "dispatched",
+            "target": "skydive",
+            "requested_target": "skydive",
+            "fallback_used": False,
+            "reachable": True,
+            "obscura_reachable": True,
+            "awdive_reachable": awdive_reachable,
+            "dispatched": True,
+            "capabilities": caps,
+        })
+        return 200, out_res
+
+    no_fallback = bool(body.get("no_fallback", False))
+    fallback_reason = str(obscura_res.get("error") or ("obscura_offline" if not obscura_reachable else "obscura_not_dispatched"))
+    if not no_fallback:
+        drive_prompt = f"{task} ({url})".strip() if url else task
+        drv = dispatch_hearth_drive(
+            mode if mode in ("drive", "guide") else "guide",
+            drive_prompt,
+            home=home,
+            on_spawn=on_spawn,
+            allow_cli_fallback=False,
+        )
+        if drv.get("ok") and drv.get("transport") == "http":
+            return 200, {
+                "ok": True,
+                "status": "dispatched_via_awdive",
+                "target": "awdive",
+                "requested_target": "skydive",
+                "task": task,
+                "url": url,
+                "engine": "awdive",
+                "requested_engine": "skydive-4b-omni+obscura",
+                "reachable": True,
+                "obscura_reachable": bool(obscura_reachable),
+                "awdive_reachable": True,
+                "dispatched": True,
+                "fallback_used": True,
+                "fallback_reason": fallback_reason,
+                "capabilities": {**caps, "awdive": True},
+                "result": drv.get("awdive") or drv,
+            }
+
     return 200, {
-        "ok": True,
+        "ok": False,
+        "status": "unavailable",
         "target": "skydive",
+        "requested_target": "skydive",
         "task": task,
         "url": url,
-        "engine": "skydive-4b-omni",
+        "engine": "skydive-4b-omni+obscura",
         "reachable": False,
+        "obscura_reachable": obscura_reachable,
+        "awdive_reachable": awdive_reachable,
         "dispatched": False,
-        "fallback": True,
+        "fallback_attempted": "none" if no_fallback else "awdive",
+        "fallback_used": False,
+        "error": "skydive_and_awdive_unavailable",
+        "detail": "Neither Obscura/SkyDive (:3000) nor local awdive (:9452) is reachable.",
+        "capabilities": caps,
     }
 
 
@@ -2974,11 +3328,34 @@ def _validate_backend_base_url(url: str) -> Tuple[bool, str]:
     parsed = urllib.parse.urlparse(u)
     if parsed.scheme not in ("http", "https"):
         return False, "invalid_url_scheme"
-    host = (parsed.hostname or "").strip().lower()
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
     if not host:
         return False, "missing_url_host"
-    if host in _BACKENDS_SSRF_HOSTS or host.startswith("169.254."):
+    host_clean = host.split("%", 1)[0]
+    if host in _BACKENDS_SSRF_HOSTS or host_clean in _BACKENDS_SSRF_HOSTS or host_clean.startswith("169.254."):
         return False, "ssrf_metadata_blocked"
+    try:
+        ip_obj: Any = ipaddress.ip_address(host_clean)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is None:
+        try:
+            packed = socket.inet_aton(host_clean)
+            ip_obj = ipaddress.IPv4Address(packed)
+        except OSError:
+            ip_obj = None
+    if ip_obj is not None:
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+            ip_obj = ip_obj.ipv4_mapped
+        if (
+            not ip_obj.is_loopback
+            and (
+                ip_obj.is_link_local
+                or ip_obj.is_unspecified
+                or str(ip_obj) in _BACKENDS_SSRF_HOSTS
+            )
+        ):
+            return False, "ssrf_metadata_blocked"
     return True, ""
 
 
@@ -3228,6 +3605,373 @@ def _hearth_backends_delete(body: Dict[str, Any], *, home: Optional[Path] = None
     return 503, {"ok": False, "error": "backends_api_unavailable", "retryable": True}
 
 
+# --- F8.1a Unified Local $0 vs Cloud USD Quota & Usage Telemetry ---
+
+def _hearth_quota_summary(
+    *,
+    home: Optional[Path] = None,
+    hours: int = 24,
+    tenant_id: str = "",
+    force: bool = False,
+) -> Tuple[int, Dict[str, Any]]:
+    tmod = _load_telemetry_module()
+    if tmod is not None and hasattr(tmod, "collect_hearth_quota"):
+        try:
+            qdoc = tmod.collect_hearth_quota(
+                home=home,
+                hours=hours,
+                tenant_id=tenant_id,
+                force=force,
+            )
+            if isinstance(qdoc, dict):
+                return 200, {"ok": True, **qdoc}
+        except Exception as exc:
+            return 500, {"ok": False, "error": str(exc)[:160]}
+
+    return 200, {
+        "ok": True,
+        "schema": "aither.quota.v1",
+        "ts": round(time.time(), 2),
+        "routing_mode": "local_first",
+        "fusion_preset": "sovereign",
+        "local_only_enforced": os.environ.get("AITHER_OFFLINE") == "1",
+        "local": {
+            "billing": "$0 Sovereign Local",
+            "available": True,
+            "cost_usd": 0.0,
+            "tokens_total": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "requests_24h": 0,
+            "tokens_per_sec": None,
+            "active_model": "",
+            "vram_used_mib": None,
+            "local_share_pct": None,
+        },
+        "cloud": {
+            "billing": "Metered Cloud / BYOK",
+            "available": False,
+            "status": "offline",
+            "window_hours": max(1, min(720, int(hours or 24))),
+            "spend_usd": None,
+            "limit_usd": None,
+            "remaining_usd": None,
+            "balance_usd": None,
+            "requests_24h": None,
+            "tokens_total": None,
+            "providers": [],
+        },
+        "tenant_quota": {
+            "available": False,
+            "status": "offline",
+            "tenant_id": str(tenant_id or "default"),
+            "resources": {},
+        },
+    }
+
+
+# --- F8.2a Cloudflare Edge Worker Status & Triage Hook ---
+
+def _is_loopback_host_url(url: str) -> bool:
+    try:
+        host = (urllib.parse.urlparse(str(url or "").strip()).hostname or "").strip().lower()
+        return host in ("127.0.0.1", "localhost", "::1")
+    except Exception:
+        return False
+
+
+def _is_local_only_routing(home: Optional[Path] = None) -> bool:
+    if os.environ.get("AITHER_OFFLINE", "").strip() == "1":
+        return True
+    h = home or Path.home()
+    bk = h / ".aither" / "backends.json"
+    if bk.is_file():
+        try:
+            doc = json.loads(bk.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(doc, dict) and str(doc.get("routing_mode") or "").strip().lower() == "local_only":
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _resolve_edge_worker_defs(urls: Optional[Dict[str, str]] = None) -> List[Dict[str, str]]:
+    ovr = urls if isinstance(urls, dict) else {}
+    return [
+        {
+            "id": "fairies-space",
+            "label": "FAIRIES Edge Portal",
+            "url": str(ovr.get("fairies-space") or os.environ.get("AITHER_FAIRIES_EDGE_URL") or "https://fairies.space").strip().rstrip("/"),
+            "health_path": "/api/health",
+            "open_url": "https://fairies.space/",
+            "detail": "Tier 4 HPC cluster portal",
+        },
+        {
+            "id": "awzeal-swarm10k",
+            "label": "Swarm10K Microagents",
+            "url": str(ovr.get("awzeal-swarm10k") or os.environ.get("AITHER_SWARM10K_URL") or "https://swarm10k.agentvs.ai").strip().rstrip("/"),
+            "health_path": "/health",
+            "open_url": "https://swarm10k.agentvs.ai/",
+            "detail": "Zero-libc WASM 10K microagent triage",
+        },
+        {
+            "id": "awzeal-swarm100k",
+            "label": "Swarm100K Microagents",
+            "url": str(ovr.get("awzeal-swarm100k") or os.environ.get("AITHER_SWARM100K_URL") or "https://swarm100k.agentvs.ai").strip().rstrip("/"),
+            "health_path": "/health",
+            "open_url": "https://swarm100k.agentvs.ai/",
+            "detail": "Zero-libc WASM 100K microagent triage",
+        },
+    ]
+
+
+def _edge_http_request(
+    full_url: str,
+    *,
+    method: str = "GET",
+    body: Optional[Dict[str, Any]] = None,
+    timeout: float = 1.5,
+) -> Tuple[int, Any, Optional[float], str]:
+    t0 = time.perf_counter()
+    raw_bytes = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {"Accept": "application/json"}
+    if raw_bytes is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(full_url, data=raw_bytes, headers=headers, method=method)
+    ctx = _fairies_tls_context(full_url)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            code = int(getattr(resp, "status", 200) or 200)
+            raw = resp.read(262144).decode("utf-8", errors="ignore")
+            dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            try:
+                parsed = json.loads(raw) if raw.strip() else None
+            except json.JSONDecodeError:
+                parsed = raw.strip()[:200]
+            return code, parsed, dt_ms, ""
+    except urllib.error.HTTPError as exc:
+        dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        try:
+            raw_err = exc.read(65536).decode("utf-8", errors="ignore")
+            parsed_err = json.loads(raw_err) if raw_err.strip().startswith("{") else raw_err.strip()[:200]
+        except Exception:
+            parsed_err = None
+        return int(exc.code), parsed_err, dt_ms, f"http_{exc.code}"
+    except Exception as exc:
+        dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return 0, None, dt_ms, str(exc)[:120] or type(exc).__name__
+
+
+def _hearth_edge_workers_status(
+    *,
+    probe: bool = True,
+    home: Optional[Path] = None,
+    urls: Optional[Dict[str, str]] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    local_only = _is_local_only_routing(home)
+    offline_env = os.environ.get("AITHER_TEST_OFFLINE") == "1"
+    defs = _resolve_edge_worker_defs(urls)
+
+    def _check_one(wdef: Dict[str, str]) -> Dict[str, Any]:
+        wid = wdef["id"]
+        base_url = wdef["url"]
+        ok_u, err_u = _validate_backend_base_url(base_url)
+        base_entry: Dict[str, Any] = {
+            "id": wid,
+            "label": wdef["label"],
+            "url": base_url,
+            "health_url": f"{base_url}{wdef['health_path']}" if base_url else "",
+            "open_url": wdef["open_url"],
+            "detail": wdef["detail"],
+            "status": "unreachable",
+            "reachable": False,
+            "http_status": None,
+            "latency_ms": None,
+            "error": "",
+        }
+        if not base_url or not ok_u:
+            base_entry["error"] = err_u or "missing_url"
+            return base_entry
+
+        is_loopback = _is_loopback_host_url(base_url)
+        explicit_test_override = bool((urls and wid in urls) or is_loopback)
+        if local_only and not is_loopback:
+            base_entry["status"] = "blocked_local_only"
+            base_entry["error"] = "local_only_mode"
+            return base_entry
+        if offline_env and not explicit_test_override:
+            base_entry["status"] = "offline_mode"
+            base_entry["error"] = "offline_mode_enabled"
+            return base_entry
+        if not probe:
+            base_entry["status"] = "unreachable"
+            base_entry["error"] = "not_probed"
+            return base_entry
+
+        code, data, dt_ms, err = _edge_http_request(f"{base_url}{wdef['health_path']}", method="GET", timeout=1.5)
+        base_entry["http_status"] = code if code > 0 else None
+        base_entry["latency_ms"] = dt_ms
+        if code == 200 and isinstance(data, dict) and data.get("ok") is True:
+            base_entry["status"] = "live"
+            base_entry["reachable"] = True
+            for meta_key in ("service", "colo", "ray", "wasm_bytes", "wasm_sha256", "runtime", "edition"):
+                if meta_key in data and data[meta_key] is not None:
+                    base_entry[meta_key] = data[meta_key]
+        elif code > 0:
+            base_entry["status"] = "degraded"
+            base_entry["error"] = err or "unhealthy_payload"
+        else:
+            base_entry["status"] = "unreachable"
+            base_entry["error"] = err or "unreachable"
+        return base_entry
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(defs)) as ex:
+        workers = list(ex.map(_check_one, defs))
+
+    statuses = {w["status"] for w in workers}
+    live_count = sum(1 for w in workers if w["status"] == "live")
+    if live_count == len(workers):
+        overall = "live"
+    elif live_count > 0 or "degraded" in statuses:
+        overall = "degraded"
+    elif statuses == {"blocked_local_only"}:
+        overall = "blocked_local_only"
+    elif statuses == {"offline_mode"}:
+        overall = "offline_mode"
+    else:
+        overall = "unreachable"
+
+    summary = f"{live_count}/{len(workers)} edge workers live ({overall})"
+    return 200, {
+        "ok": True,
+        "status": overall,
+        "reachable": live_count > 0,
+        "live_count": live_count,
+        "total_count": len(workers),
+        "local_only_enforced": local_only,
+        "summary": summary,
+        "workers": workers,
+        "ts": round(time.time(), 2),
+    }
+
+
+def _hearth_edge_triage(
+    body: Dict[str, Any],
+    *,
+    home: Optional[Path] = None,
+    urls: Optional[Dict[str, str]] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    worker_id = str(body.get("worker") or body.get("worker_id") or "awzeal-swarm10k").strip().lower()
+    defs = {d["id"]: d for d in _resolve_edge_worker_defs(urls)}
+    if worker_id not in defs:
+        return 400, {"ok": False, "error": f"Unknown edge worker: {worker_id}"}
+    wdef = defs[worker_id]
+    base_url = wdef["url"]
+    ok_u, err_u = _validate_backend_base_url(base_url)
+    if not base_url or not ok_u:
+        return 400, {"ok": False, "worker": worker_id, "error": err_u or "invalid_edge_url"}
+
+    default_mode = "health" if worker_id == "fairies-space" else "triage"
+    mode = str(body.get("mode") or default_mode).strip().lower()
+    if mode not in ("health", "search", "copilot", "triage"):
+        return 400, {"ok": False, "worker": worker_id, "error": f"Invalid edge triage mode: {mode}"}
+
+    query = str(body.get("query") or body.get("goal") or body.get("message") or "").strip()[:500]
+    items = body.get("items") if isinstance(body.get("items"), list) else None
+
+    is_loopback = _is_loopback_host_url(base_url)
+    local_only = _is_local_only_routing(home)
+    offline_env = os.environ.get("AITHER_TEST_OFFLINE") == "1"
+    explicit_test_override = bool((urls and worker_id in urls) or is_loopback)
+
+    if local_only and not is_loopback:
+        return 503, {
+            "ok": False,
+            "worker": worker_id,
+            "mode": mode,
+            "status": "blocked_local_only",
+            "error": "local_only_mode",
+            "retryable": False,
+        }
+    if offline_env and not explicit_test_override:
+        return 503, {
+            "ok": False,
+            "worker": worker_id,
+            "mode": mode,
+            "status": "offline_mode",
+            "error": "offline_mode_enabled",
+            "retryable": True,
+        }
+
+    req_method = "GET"
+    req_path = wdef["health_path"]
+    req_body: Optional[Dict[str, Any]] = None
+    if worker_id == "fairies-space":
+        if mode == "search":
+            req_method = "POST"
+            req_path = "/api/search"
+            req_body = {"query": query or "status", "scope": "all"}
+        elif mode == "copilot":
+            req_method = "POST"
+            req_path = "/api/copilot"
+            req_body = {"message": query or "Summarize edge cluster posture", "context": {"source": "hearth"}}
+        else:
+            req_method = "GET"
+            req_path = "/api/health"
+    else:
+        if mode == "health":
+            req_method = "GET"
+            req_path = "/health"
+        else:
+            req_method = "POST"
+            req_path = "/api/triage"
+            req_body = {
+                "items": items
+                if items is not None
+                else [{"agent_id": "hearth-0", "prev_mem": "genesis", "payload": {"query": query or "triage"}}]
+            }
+
+    code, data, dt_ms, err = _edge_http_request(
+        f"{base_url}{req_path}",
+        method=req_method,
+        body=req_body,
+        timeout=2.2,
+    )
+    if 200 <= code < 300 and isinstance(data, dict) and data.get("ok") is True:
+        return 200, {
+            "ok": True,
+            "worker": worker_id,
+            "mode": mode,
+            "status": "live",
+            "http_status": code,
+            "latency_ms": dt_ms,
+            "result": data,
+            "ts": round(time.time(), 2),
+        }
+    if code > 0:
+        return 502, {
+            "ok": False,
+            "worker": worker_id,
+            "mode": mode,
+            "status": "degraded",
+            "http_status": code,
+            "latency_ms": dt_ms,
+            "error": err or f"edge_http_{code}",
+            "retryable": True,
+            "result": data,
+        }
+    return 503, {
+        "ok": False,
+        "worker": worker_id,
+        "mode": mode,
+        "status": "unreachable",
+        "http_status": None,
+        "latency_ms": dt_ms,
+        "error": err or "unreachable",
+        "retryable": True,
+    }
+
+
 # --- Loopback HTTP + Persistent Interactive Spaces JSON API Server ---
 
 class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -3472,7 +4216,7 @@ class HearthLocalWebServer:
                     with outer._state_lock:
                         st = load_seed_state(outer.state_path)
                         spaces = outer._collect_spaces_map(st.get("cards") or [])
-                    snap = collect_hearth_snapshot()
+                    snap = collect_hearth_snapshot(home=outer.home)
                     profile = outer._active_shell_profile()
                     self._send_json({
                         "ok": True,
@@ -3487,9 +4231,33 @@ class HearthLocalWebServer:
                     return
 
                 if path_clean == "/api/telemetry":
-                    snap = collect_hearth_snapshot()
+                    snap = collect_hearth_snapshot(home=outer.home)
                     profile = outer._active_shell_profile()
                     self._send_json({"ok": True, "telemetry": snap, "shell_profile": profile})
+                    return
+
+                if path_clean in ("/api/quota", "/api/usage"):
+                    qs_q = urllib.parse.parse_qs(parsed.query)
+                    try:
+                        hours_q = max(1, min(720, int((qs_q.get("hours") or ["24"])[0])))
+                    except ValueError:
+                        hours_q = 24
+                    tenant_q = (qs_q.get("tenant_id") or [""])[0]
+                    force_q = (qs_q.get("force") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+                    code_q, res_q = _hearth_quota_summary(
+                        home=outer.home,
+                        hours=hours_q,
+                        tenant_id=tenant_q,
+                        force=force_q,
+                    )
+                    self._send_json(res_q, code=code_q)
+                    return
+
+                if path_clean in ("/api/edge/status", "/api/fairies/status"):
+                    qs_e = urllib.parse.parse_qs(parsed.query)
+                    want_probe = (qs_e.get("probe") or ["1"])[0].strip().lower() not in ("0", "false", "no")
+                    code_e, res_e = _hearth_edge_workers_status(probe=want_probe, home=outer.home)
+                    self._send_json(res_e, code=code_e)
                     return
 
                 if path_clean == "/api/drive":
@@ -3694,9 +4462,16 @@ class HearthLocalWebServer:
                         self._send_json({"ok": False, "error": "prompt is required"}, code=400)
                         return
                     allow_llm = bool(body.get("use_llm", True))
+                    specialist = " ".join(str(body.get("specialist") or "").split()).strip()[:64]
                     with outer._state_lock:
                         card, st = grow_seed_card(prompt, outer.state_path)
-                        space_data = synthesize_custom_space(prompt, card, allow_llm=allow_llm)
+                        space_data = synthesize_custom_space(
+                            prompt,
+                            card,
+                            allow_llm=allow_llm,
+                            home=outer.home,
+                            specialist=specialist,
+                        )
                         saved_space = save_space_data(card["id"], space_data, outer.spaces_dir)
                         all_spaces = outer._collect_spaces_map(st.get("cards") or [])
                     _hearth_sync_spaces_to_nexus_async(st.get("cards") or [], all_spaces, spaces_dir=outer.spaces_dir)
@@ -3704,7 +4479,15 @@ class HearthLocalWebServer:
                         argv = resolve_hearth_action("a2ui.spawn", {"prompt": card["prompt"]}, home=outer.home)
                         if argv:
                             outer._on_action(argv)
-                    self._send_json({"ok": True, "card": card, "space": saved_space, "state": st})
+                    self._send_json({
+                        "ok": True,
+                        "card": card,
+                        "space": saved_space,
+                        "state": st,
+                        "engine": str(saved_space.get("engine") or "local-structured"),
+                        "billing": str(saved_space.get("billing") or "$0 Sovereign Local"),
+                        "cost_usd": float(saved_space.get("cost_usd", 0.0)),
+                    })
                     return
 
                 if path_clean == "/api/scene":
@@ -3726,7 +4509,14 @@ class HearthLocalWebServer:
                         st = plant_starter_cards(outer.state_path)
                         spaces = outer._collect_spaces_map(st.get("cards") or [])
                     _hearth_sync_spaces_to_nexus_async(st.get("cards") or [], spaces, spaces_dir=outer.spaces_dir)
-                    self._send_json({"ok": True, "state": st, "spaces": spaces})
+                    self._send_json({
+                        "ok": True,
+                        "state": st,
+                        "spaces": spaces,
+                        "engine": "local-structured",
+                        "billing": "$0 Sovereign Local",
+                        "cost_usd": 0.0,
+                    })
                     return
 
                 if path_clean == "/api/reset":
@@ -3948,6 +4738,9 @@ class HearthLocalWebServer:
                 if path_clean == "/api/fairies/action":
                     code_fa, res_fa = _hearth_fairies_action(body, home=outer.home)
                     self._send_json(res_fa, code=code_fa)
+                if path_clean in ("/api/edge/triage", "/api/fairies/triage"):
+                    code_et, res_et = _hearth_edge_triage(body, home=outer.home)
+                    self._send_json(res_et, code=code_et)
                     return
 
                 if path_clean == "/api/win" or path_clean.startswith("/api/win/"):
@@ -4890,7 +5683,7 @@ if _GTK_AVAILABLE:
                 nm = Gtk.Label(label=str(dev.get("name") or "Device"), xalign=0.0)
                 nm.add_css_class("hearth-device-name")
                 st = Gtk.Label(
-                    label=("● connected" if dev.get("online") else "○ standby"),
+                    label=("● connected" if dev.get("online") else "○ offline"),
                     xalign=0.0,
                 )
                 st.add_css_class("hearth-device-on" if dev.get("online") else "hearth-device-off")
@@ -5317,6 +6110,41 @@ if _GTK_AVAILABLE:
                                 cr.set_source_rgba(col[0], col[1], col[2], (1.0 - frac) * 0.82)
                                 cr.arc(px, py, 1.4 + (1.0 - frac) * 2.6, 0, math.tau)
                                 cr.fill()
+                        return
+
+                    if stage == "fairies":
+                        # Tier 4 FAIRIES: 6-node HPC compute ring + central gold/sky tensor core
+                        ring_r = min(w, h) * 0.14
+                        core_g = cairo.RadialGradient(cx, cy, 2.0, cx, cy, 170.0)
+                        core_g.add_color_stop_rgba(0.0, 1.0, 0.96, 0.86, 0.65)
+                        core_g.add_color_stop_rgba(0.28, 0.910, 0.690, 0.290, 0.30)
+                        core_g.add_color_stop_rgba(0.68, 0.220, 0.741, 0.973, 0.14)
+                        core_g.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.0)
+                        cr.set_source(core_g)
+                        cr.arc(cx, cy, 170.0, 0, math.tau)
+                        cr.fill()
+                        pts = []
+                        for ni in range(6):
+                            ang = -math.pi / 2.0 + ni * (math.tau / 6.0) + math.sin(ph * 0.22 + ni) * 0.03
+                            pts.append((cx + math.cos(ang) * ring_r, cy + math.sin(ang) * ring_r))
+                        for ni, (nx, ny) in enumerate(pts):
+                            nx2, ny2 = pts[(ni + 1) % len(pts)]
+                            cr.move_to(nx, ny)
+                            cr.line_to(nx2, ny2)
+                            cr.set_source_rgba(0.220, 0.741, 0.973, 0.30)
+                            cr.set_line_width(1.2)
+                            cr.stroke()
+                            cr.move_to(cx, cy)
+                            cr.line_to(nx, ny)
+                            cr.set_source_rgba(0.910, 0.690, 0.290, 0.26)
+                            cr.stroke()
+                            col_n = (0.910, 0.690, 0.290) if ni % 2 == 0 else (0.220, 0.741, 0.973)
+                            cr.arc(nx, ny, 9.0, 0, math.tau)
+                            cr.set_source_rgba(col_n[0], col_n[1], col_n[2], 0.85)
+                            cr.fill()
+                        cr.arc(cx, cy, 16.0 + math.sin(ph * 2.4) * 2.0, 0, math.tau)
+                        cr.set_source_rgba(1.0, 0.831, 0.475, 0.90)
+                        cr.fill()
                         return
 
                     for rr, alpha in ((360.0, 0.045), (235.0, 0.075), (125.0, 0.12)):
@@ -5808,7 +6636,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--expand", default="", help="Focus/expand a grown card on canvas by id (or 'first')")
     ap.add_argument("--collapse", action="store_true", help="Collapse any focus-expanded card back to grid")
     ap.add_argument("--replay-intro", action="store_true", help="Replay the firefly-to-soil seed planting intro")
-    ap.add_argument("--open-extensions", nargs="?", const="default", default="", help="Open the Extensions & AitherShop drawer (optional tab: packs|skills|agents|shop|models|backends|proton)")
+    ap.add_argument("--open-extensions", nargs="?", const="default", default="", help="Open the Extensions & AitherShop drawer (optional tab: packs|skills|agents|shop|models|backends|edge|proton)")
     ap.add_argument("--close-extensions", action="store_true", help="Close the Extensions & AitherShop drawer")
     ap.add_argument("--open-brain", nargs="?", const="default", default="", help="Open the Brain & Search drawer (optional tab: memory|search|research|graph)")
     ap.add_argument("--close-brain", action="store_true", help="Close the Two-Tier Brain drawer")

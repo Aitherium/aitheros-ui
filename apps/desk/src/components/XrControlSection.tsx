@@ -124,7 +124,8 @@ export function XrControlView({
   const glassOn = Boolean(snap?.glasses_mode);
   const mirrorOn = cam?.mirror_x !== false;
   const devices = cam?.cameras ?? [];
-  const activeDevice = cam?.device || '/dev/video0';
+  const activeDevice = cam?.device || 'default-camera';
+  const isLinuxHost = typeof navigator !== 'undefined' && /linux/i.test(String(navigator.platform || navigator.userAgent || ''));
   const hudUrl = `${snap?.base || 'http://127.0.0.1:9455'}/`;
 
   return (
@@ -150,8 +151,8 @@ export function XrControlView({
       {snap && !online ? (
         <div className="deck-row deck-row-static">
           <span className="deck-row-label">
-            awxr offline ({snap.error || '127.0.0.1:9455'}) — run <code>awxr serve</code> or{' '}
-            <code>systemctl --user start awnix-xr</code>
+            awxr offline ({snap.error || '127.0.0.1:9455'}) — run <code>awxr serve</code>
+            {isLinuxHost ? <> or <code>systemctl --user start awnix-xr</code></> : null}
           </span>
         </div>
       ) : null}
@@ -389,9 +390,13 @@ export function XrControlSection() {
         });
       }}
       onCopyPhoneCmd={() => {
-        const cmd = snap?.cam?.phone_cam_cmd || 'scrcpy --video-source=camera --camera-facing=front --camera-size=640x480 --camera-fps=60 --no-audio --v4l2-sink=/dev/video2';
+        const isLinux = typeof navigator !== 'undefined' && /linux/i.test(String(navigator.platform || navigator.userAgent || ''));
+        const defaultCmd = isLinux
+          ? 'scrcpy --video-source=camera --camera-facing=front --camera-size=640x480 --camera-fps=60 --no-audio --v4l2-sink=/dev/video2'
+          : 'scrcpy --video-source=camera --camera-facing=front --camera-size=640x480 --camera-fps=60 --no-audio';
+        const cmd = snap?.cam?.phone_cam_cmd || defaultCmd;
         if (navigator.clipboard?.writeText) {
-          void navigator.clipboard.writeText(cmd).then(() => setNote('✓ Copied Phone-Cam scrcpy V4L2 command'));
+          void navigator.clipboard.writeText(cmd).then(() => setNote('✓ Copied Phone-Cam scrcpy command'));
         }
       }}
       onAdbBridge={() => void run((xr) => xr.adbBridge?.(), '🔌 USB-C ADB reverse :9455 configured')}

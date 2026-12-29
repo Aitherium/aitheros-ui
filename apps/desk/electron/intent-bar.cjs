@@ -44,6 +44,18 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { randomBytes } = require("node:crypto");
+const { looksSecret: defaultLooksSecret } = require("./clipboard-sync.cjs");
+const {
+  MAX_CONTEXT_CHARS,
+  createContextEnvelope,
+  hasSecret,
+  scrubText,
+} = require("./context-envelope.cjs");
+const {
+  classifyTaskClass,
+  createModelRouter,
+  readOsTier,
+} = require("./model-router.cjs");
 
 const EFFECTS = Object.freeze(["read", "ui", "write", "send", "spend"]);
 /** Effects that run without a confirm. */
@@ -244,21 +256,133 @@ function rankTools(query, tools, { pinned = [], recent = [], limit = 50 } = {}) 
  * (its ctx already empties a sensitive field), `host` host-context's sample,
  * `clipboard` the clipboard text. Returns {parts:[{kind,label,text}], dropped:[why]}.
  */
-function contextParts({ captured = null, host = null, clipboard = "", looksSecret = () => false, max = 4000 } = {}) {
+function contextParts({
+  captured = null,
+  host = null,
+  clipboard = "",
+  looksSecret = defaultLooksSecret,
+  max = MAX_CONTEXT_CHARS,
+  osTier,
+  workspaceId,
+  sessionId,
+  activeVerb = "",
+} = {}) {
+  const hasExplicitOsTier = osTier !== undefined && osTier !== null && String(osTier).trim() !== "";
+  const hasExplicitWorkspaceId = workspaceId !== undefined && workspaceId !== null && String(workspaceId).trim() !== "";
+  const hasExplicitSessionId = sessionId !== undefined && sessionId !== null && String(sessionId).trim() !== "";
+  const budget = Math.max(1, Number(max) || MAX_CONTEXT_CHARS);
   const parts = [];
   const dropped = [];
+  let used = 0;
   const c = captured && captured.ctx ? captured.ctx : null;
-  if (captured && (captured.refused || (c && c.sensitive))) dropped.push("a password / secret field is focused — nothing from it is read");
-  else if (c && String(c.selection || "").trim()) parts.push({ kind: "selection", label: `selection in ${c.app || "the app"}`, text: String(c.selection).slice(0, max) });
-  const app = (c && c.app) || (host && host.ok && host.app) || "";
-  const title = (c && c.title) || (host && host.ok && host.title) || "";
-  if (app || title) parts.push({ kind: "window", label: "active window", text: `${app}${title ? ` — ${title}` : ""}`.replace(/[\r\n]+/g, " ").slice(0, 240) });
+  const sensitive = Boolean(captured && (captured.refused || (c && c.sensitive)));
+  let selectionDroppedForSecret = false;
+  let windowDroppedForSecret = false;
+
+  if (sensitive) {
+    dropped.push("a password / secret field is focused — nothing from it is read");
+  } else if (c && String(c.selection || "").trim()) {
+    const rawSel = String(c.selection);
+    if (hasSecret(rawSel, looksSecret)) {
+      selectionDroppedForSecret = true;
+      dropped.push("the selection looks like a secret — not sent");
+    } else {
+      const rem = Math.max(0, budget - used);
+      if (rem <= 0) {
+        dropped.push("context budget reached — selection omitted");
+      } else {
+        const cleanSel = scrubText(rawSel, { looksSecret, maxLen: rem });
+        if (cleanSel) {
+          used += cleanSel.length;
+          parts.push({ kind: "selection", label: `selection in ${c.app || "the app"}`, text: cleanSel });
+        }
+      }
+    }
+  }
+
+  const app = (!sensitive && c && c.app) || (host && host.ok && host.app) || "";
+  const title = (!sensitive && c && c.title) || (host && host.ok && host.title) || "";
+  if (app || title) {
+    const rawWin = `${app}${title ? ` — ${title}` : ""}`.replace(/[\r\n]+/g, " ").trim();
+    if (hasSecret(rawWin, looksSecret)) {
+      windowDroppedForSecret = true;
+      dropped.push("the active window title looks like a secret — not sent");
+    } else {
+      const rem = Math.max(0, budget - used);
+      if (rem <= 0) {
+        dropped.push("context budget reached — active window omitted");
+      } else {
+        const cleanWin = scrubText(rawWin, { looksSecret, maxLen: Math.min(240, rem), singleLine: true });
+        if (cleanWin) {
+          used += cleanWin.length;
+          parts.push({ kind: "window", label: "active window", text: cleanWin });
+        }
+      }
+    }
+  }
+
   const clip = String(clipboard || "").trim();
   if (clip) {
-    if (looksSecret(clip)) dropped.push("the clipboard looks like a secret — not sent");
-    else parts.push({ kind: "clipboard", label: "clipboard", text: clip.slice(0, max) });
+    if (hasSecret(clip, looksSecret)) {
+      dropped.push("the clipboard looks like a secret — not sent");
+    } else {
+      const rem = Math.max(0, budget - used);
+      if (rem <= 0) {
+        dropped.push("context budget reached — clipboard omitted");
+      } else {
+        const cleanClip = scrubText(clip, { looksSecret, maxLen: rem });
+        if (cleanClip) {
+          used += cleanClip.length;
+          parts.push({ kind: "clipboard", label: "clipboard", text: cleanClip });
+        }
+      }
+    }
   }
-  return { parts, dropped };
+
+  const hostTitleSecret = Boolean(host && host.title && (windowDroppedForSecret || hasSecret(host.title, looksSecret)));
+  const hostAppSecret = Boolean(host && host.app && hasSecret(host.app, looksSecret));
+  const safeHost = host && (hostTitleSecret || hostAppSecret)
+    ? {
+        ...host,
+        ...(hostTitleSecret ? { title: "[REDACTED]" } : {}),
+        ...(hostAppSecret ? { app: "[REDACTED]" } : {}),
+      }
+    : host;
+
+  const capTitleSecret = Boolean(c && c.title && (windowDroppedForSecret || hasSecret(c.title, looksSecret)));
+  const capAppSecret = Boolean(c && c.app && hasSecret(c.app, looksSecret));
+  const safeCaptured = captured && c && (selectionDroppedForSecret || capTitleSecret || capAppSecret)
+    ? {
+        ...captured,
+        ctx: {
+          ...c,
+          ...(selectionDroppedForSecret ? { selection: "" } : {}),
+          ...(capTitleSecret ? { title: "[REDACTED]" } : {}),
+          ...(capAppSecret ? { app: "[REDACTED]" } : {}),
+        },
+      }
+    : captured;
+
+  const envBuilder = createContextEnvelope({
+    sessionId: hasExplicitSessionId ? sessionId : "desk-default",
+    osTier: hasExplicitOsTier ? osTier : "aitheros",
+    workspaceId: hasExplicitWorkspaceId ? workspaceId : "default",
+    tokenBudget: budget,
+    looksSecret,
+  });
+  envBuilder.update({ captured: safeCaptured, host: safeHost, activeVerb });
+  return {
+    parts,
+    dropped,
+    totalChars: used,
+    scrubbed: true,
+    envelope: envBuilder.snapshot(),
+    explicitMeta: {
+      osTier: hasExplicitOsTier,
+      workspaceId: hasExplicitWorkspaceId,
+      sessionId: hasExplicitSessionId,
+    },
+  };
 }
 
 // ── the planner ──────────────────────────────────────────────────────────────
@@ -302,7 +426,22 @@ function planMessages(text, tools, { context = { parts: [] }, nonce = randomByte
       ? ` args:{${Object.keys(t.schema.properties).join(",")}}` : "";
     return `${t.id} — ${t.label} [${t.effect}]${args}`;
   });
-  const ctx = (context.parts || []).map((p) => fence(p.label.toUpperCase(), p.text, nonce)).join("\n");
+  const fencedBlocks = [];
+  let remaining = MAX_CONTEXT_CHARS;
+  for (const p of context.parts || []) {
+    if (remaining <= 0) break;
+    const raw = String(p.text || "");
+    const sliced = raw.slice(0, remaining);
+    if (!sliced) continue;
+    const block = fence(String(p.label || p.kind || "context").toUpperCase(), sliced, nonce);
+    fencedBlocks.push(block);
+    remaining -= sliced.length;
+  }
+  if (context && context.envelopeSummary && remaining > 40) {
+    const summarySlice = String(context.envelopeSummary).slice(0, remaining);
+    fencedBlocks.push(fence("CONTEXT ENVELOPE", summarySlice, nonce));
+  }
+  const ctx = fencedBlocks.join("\n");
   return [
     { role: "system", content: `${PLAN_INSTRUCTIONS}\n\nTOOLS:\n${lines.join("\n")}` },
     { role: "user", content: `${ctx ? `${ctx}\n\n` : ""}REQUEST: ${String(text || "").replace(/[\r\n]+/g, " ").slice(0, 1000)}` },
@@ -380,36 +519,99 @@ function gatePlan(plan, { withContext = false } = {}) {
 
 /** Is this scheduler failure "the platform is down" (and so the local model may answer)? */
 function platformDown(result) {
+  if (result && result.platformDown === true) return true;
+  if (result && result.platformDown === false) return false;
   const e = String((result && result.error) || "");
-  return /^Could not reach MicroScheduler/.test(e) || /MicroScheduler answered (502|504)\b/.test(e);
+  return /^Could not reach (?:MicroScheduler|awzeal|bonsai_local|local-bonsai)\b/i.test(e)
+    || /\b(?:MicroScheduler|awzeal|bonsai_local|local-bonsai) answered (?:502|504)\b/i.test(e);
 }
 
 /**
  * The intent engine. `chat` is assist-llm's chat ({messages, source}) -> {ok, text, error};
  * `localChat` is local-ai's chat(messages) (user/assistant only) -> {ok, text, error}.
  */
-function createIntentEngine({ chat, localChat = null, maxTokens = 500 } = {}) {
+function createIntentEngine({
+  chat,
+  localChat = null,
+  maxTokens = 500,
+  router = null,
+  osTier = null,
+  allowDeterministicFallback = false,
+} = {}) {
   if (typeof chat !== "function") throw new Error("the intent engine needs the MicroScheduler chat");
+  const modelRouter = router || createModelRouter({ osTier });
+
   async function plan(text, tools, opts = {}) {
     const body = String(text || "").trim();
     if (!body) return { ok: false, error: "0 words — type what you want done" };
+    const taskClass = classifyTaskClass({ taskClass: opts.taskClass, source: "desk:intent-bar", text: body });
+    const resolvedTier = opts.osTier || osTier || undefined;
     const messages = planMessages(body, tools, opts);
     let via = "microscheduler";
-    let res = await chat({ messages, maxTokens, source: "desk:intent-bar", temperature: 0 });
+    let res = await chat({
+      messages,
+      maxTokens,
+      source: "desk:intent-bar",
+      temperature: 0,
+      taskClass,
+      osTier: resolvedTier,
+      promptText: body,
+      tools,
+    });
+    let route = res && res.route ? res.route : modelRouter.selectRoute({ taskClass, osTier: resolvedTier, source: "desk:intent-bar", text: body });
+    if (res && res.via) via = res.via;
+
     if (!res || !res.ok) {
-      if (!platformDown(res) || typeof localChat !== "function") {
-        return { ok: false, via, error: (res && res.error) || "MicroScheduler gave no answer" };
+      if (!platformDown(res)) {
+        return { ok: false, via, error: (res && res.error) || "MicroScheduler gave no answer", route };
       }
-      via = "local-bonsai";
-      // local-ai keeps user/assistant turns only: the instructions ride in the one user turn.
-      res = await localChat([{ role: "user", content: `${messages[0].content}\n\n${messages[1].content}` }]);
-      if (!res || !res.ok) return { ok: false, via, error: `The platform is down and the local model did not answer: ${(res && res.error) || "no answer"}` };
+      if (typeof localChat === "function") {
+        via = "local-bonsai";
+        // local-ai keeps user/assistant turns only: the instructions ride in the one user turn.
+        res = await localChat([{ role: "user", content: `${messages[0].content}\n\n${messages[1].content}` }]);
+        route = {
+          ...route,
+          selected_model: "bonsai-local",
+          selected_endpoint: "http://127.0.0.1:8090",
+          fallback_used: true,
+          reason: `${route.reason}; fallback-local-bonsai`,
+        };
+      }
+      if (!res || !res.ok) {
+        if (allowDeterministicFallback || opts.allowDeterministicFallback) {
+          const detJson = modelRouter.deterministicFallback({
+            taskClass,
+            osTier: route.os_tier,
+            text: body,
+            tools,
+          });
+          const parsedDet = parsePlan(detJson, tools);
+          if (parsedDet.ok) {
+            return {
+              ...parsedDet,
+              via: "deterministic",
+              model: "deterministic-template",
+              route: {
+                ...route,
+                selected_model: "deterministic-template",
+                selected_endpoint: "deterministic://local",
+                fallback_used: true,
+                reason: `${route.reason}; deterministic-fallback`,
+              },
+            };
+          }
+        }
+        if (typeof localChat !== "function") {
+          return { ok: false, via, error: (res && res.error) || "MicroScheduler gave no answer", route };
+        }
+        return { ok: false, via, error: `The platform is down and the local model did not answer: ${(res && res.error) || "no answer"}`, route };
+      }
     }
     const parsed = parsePlan(res.text, tools);
-    if (!parsed.ok) return { ok: false, via, error: parsed.error, raw: String(res.text || "").slice(0, 400) };
-    return { ...parsed, via, model: res.model || (via === "local-bonsai" ? "bonsai-local" : "") };
+    if (!parsed.ok) return { ok: false, via, error: parsed.error, raw: String(res.text || "").slice(0, 400), route };
+    return { ...parsed, via, model: res.model || (via === "local-bonsai" ? "bonsai-local" : ""), route };
   }
-  return { plan };
+  return { plan, router: modelRouter };
 }
 
 // ── running a plan ───────────────────────────────────────────────────────────
@@ -524,10 +726,37 @@ function createBarMemory({ file = barFile(), fsImpl = fs } = {}) {
  *
  * `runTool(id, args, {surface})` runs ONE tool; `ctx()` is main's commandContext().
  */
-function createIntentBar({ registry = require("./command-registry.cjs"), ctx = () => ({}), chat, localChat = null,
-  runTool, memory = createBarMemory(), now = () => Date.now() } = {}) {
-  const engine = createIntentEngine({ chat, localChat });
+function createIntentBar({
+  registry = require("./command-registry.cjs"),
+  ctx = () => ({}),
+  chat,
+  localChat = null,
+  runTool,
+  memory = createBarMemory(),
+  now = () => Date.now(),
+  router = null,
+  osTier = null,
+  osControlBridge = null,
+  contextEnvelope = null,
+  allowDeterministicFallback = false,
+} = {}) {
+  const modelRouter = router || createModelRouter({ osTier: osTier || readOsTier(), now });
+  const envelope = contextEnvelope || createContextEnvelope({ osTier: osTier || readOsTier(), now });
+  const engine = createIntentEngine({ chat, localChat, router: modelRouter, osTier, allowDeterministicFallback });
   const runners = new Map();
+
+  function recordRanSteps(ranList, surface) {
+    for (const r of ranList || []) {
+      envelope.recordStep({
+        tool: r.tool,
+        verb: r.tool,
+        summary: r.text || r.line || "",
+        ok: r.ok !== false,
+        surface,
+      });
+    }
+  }
+
   function runnerFor(surface) {
     if (!runners.has(surface)) {
       runners.set(surface, createPlanRunner({ runTool: (id, args) => runTool(id, args, { surface }), memory, now }));
@@ -543,20 +772,136 @@ function createIntentBar({ registry = require("./command-registry.cjs"), ctx = (
     return rankTools(query, tools(), { pinned: memory.pinned(), recent: memory.recent(), limit });
   }
   /** Plan an intent and run what may run now. `context` = contextParts() output. */
-  async function intent(text, { context = { parts: [], dropped: [] }, surface = "launcher", dryRun = false } = {}) {
+  async function intent(text, {
+    context = { parts: [], dropped: [] },
+    surface = "launcher",
+    dryRun = false,
+    capture = "push-to-talk",
+    speakerVerified = false,
+    osTier: callOsTier,
+    workspaceId,
+    sessionId,
+    activeVerb,
+  } = {}) {
+    const meta = context && context.explicitMeta;
+    const ctxOsTier = meta ? (meta.osTier ? context?.envelope?.os_tier : undefined) : context?.envelope?.os_tier;
+    const ctxWorkspace = meta ? (meta.workspaceId ? context?.envelope?.workspace_id : undefined) : context?.envelope?.workspace_id;
+    const ctxSession = meta ? (meta.sessionId ? context?.envelope?.session_id : undefined) : context?.envelope?.session_id;
+    envelope.update({
+      osTier: callOsTier || ctxOsTier,
+      workspaceId: workspaceId || ctxWorkspace,
+      sessionId: sessionId || ctxSession,
+      activeVerb,
+      privacyTier: context?.envelope?.privacy_tier === "strict" ? "strict" : undefined,
+      activeWindow: context?.envelope?.active_window || null,
+      captured: context?.captured || null,
+      host: context?.host || null,
+    });
+
+    if (osControlBridge && typeof osControlBridge.parseOsControlIntent === "function") {
+      const osIntent = osControlBridge.parseOsControlIntent(text);
+      if (osIntent) {
+        if (dryRun) {
+          const stepName = `${osIntent.domain}.${osIntent.action}`;
+          return {
+            ok: true,
+            via: "os-control",
+            say: `Preview: ${stepName}`,
+            ran: [],
+            plan: {
+              auto: osIntent.requiresConfirm ? [] : [stepName],
+              confirm: osIntent.requiresConfirm ? [stepName] : [],
+              steps: [osIntent],
+            },
+            os_control_preview: osIntent,
+            envelope: envelope.snapshot(),
+          };
+        }
+        const ctrl = await osControlBridge.executeIntent(osIntent, { capture, speakerVerified });
+        recordRanSteps([{
+          tool: `${ctrl.domain}.${ctrl.action}`,
+          line: ctrl.display_reply,
+          ok: ctrl.ok,
+          text: ctrl.spoken_reply,
+        }], surface);
+        return {
+          ok: Boolean(ctrl.ok),
+          via: "os-control",
+          say: ctrl.spoken_reply,
+          os_control: ctrl,
+          ran: [{ tool: `${ctrl.domain}.${ctrl.action}`, line: ctrl.display_reply, ok: ctrl.ok, text: ctrl.spoken_reply }],
+          pending: null,
+          steps: 1,
+          envelope: envelope.snapshot(),
+        };
+      }
+    }
+
+    const planContext = {
+      parts: Array.isArray(context?.parts) ? context.parts : [],
+      dropped: Array.isArray(context?.dropped) ? context.dropped : [],
+      envelopeSummary: envelope.formatSummary(MAX_CONTEXT_CHARS),
+    };
     const list = tools();
-    const planned = await engine.plan(text, list, { context, pinned: memory.pinned(), recent: memory.recent() });
+    const planned = await engine.plan(text, list, {
+      context: planContext,
+      pinned: memory.pinned(),
+      recent: memory.recent(),
+      osTier: callOsTier || envelope.snapshot().os_tier,
+    });
     if (!planned.ok) return planned;
-    const withContext = (context.parts || []).length > 0;
-    const base = { ok: true, via: planned.via, model: planned.model, say: planned.say, rejected: planned.rejected,
-      context: (context.parts || []).map((p) => p.label), dropped: context.dropped || [] };
+    const withContext = (planContext.parts || []).length > 0;
+    const base = {
+      ok: true,
+      via: planned.via,
+      model: planned.model,
+      route: planned.route,
+      say: planned.say,
+      rejected: planned.rejected,
+      context: (planContext.parts || []).map((p) => p.label),
+      dropped: planContext.dropped || [],
+    };
     if (dryRun) {
       const gated = gatePlan(planned, { withContext });
-      return { ...base, ran: [], plan: { auto: gated.auto.map(stepLine), confirm: gated.confirm.map(stepLine), steps: planned.steps } };
+      return {
+        ...base,
+        ran: [],
+        plan: { auto: gated.auto.map(stepLine), confirm: gated.confirm.map(stepLine), steps: planned.steps },
+        envelope: envelope.snapshot(),
+      };
     }
     const started = await runnerFor(surface).start(planned, { withContext });
-    return { ...base, ok: started.ok, ran: started.ran, pending: started.pending, steps: planned.steps.length };
+    recordRanSteps(started.ran, surface);
+    return {
+      ...base,
+      ok: started.ok,
+      ran: started.ran,
+      pending: started.pending,
+      steps: planned.steps.length,
+      envelope: envelope.snapshot(),
+    };
   }
+
+  /** Voice-optimized intent entrypoint returning spoken + visual verification. */
+  async function intentVoice(text, opts = {}) {
+    const res = await intent(text, { ...opts, surface: opts.surface || "voice" });
+    const spokenReply = String(
+      (res && res.os_control && res.os_control.spoken_reply)
+      || (res && res.say)
+      || (res && res.ran && res.ran[0] && res.ran[0].text)
+      || (res && res.error)
+      || "Done.",
+    );
+    const displayReply = String(
+      (res && res.os_control && res.os_control.display_reply)
+      || (res && res.say)
+      || (res && res.ran && res.ran[0] && res.ran[0].line)
+      || (res && res.error)
+      || "Done.",
+    );
+    return { ...res, spokenReply, displayReply };
+  }
+
   /** Run ONE named tool (an agent or the CLI). Non-auto effects need confirm:true. */
   async function run(id, args = {}, { confirm = false, surface = "mcp" } = {}) {
     const tool = tools().find((t) => t.id === String(id || ""));
@@ -570,14 +915,24 @@ function createIntentBar({ registry = require("./command-registry.cjs"), ctx = (
       return { ok: false, needsConfirm: true, effect, error: `${tool.label} ${effect}s — call again with confirm: true once the owner agreed` };
     }
     const ran = await runnerFor(surface).start({ steps: [{ tool: tool.id, label: tool.label, effect: "read", args: checked.args }] });
-    return { ok: ran.ok, effect, result: ran.ran[0] || null };
+    recordRanSteps(ran.ran, surface);
+    return { ok: ran.ok, effect, result: ran.ran[0] || null, envelope: envelope.snapshot() };
   }
   return {
-    tools, rank, intent, run,
-    confirm: (id, surface = "launcher") => runnerFor(surface).confirm(id),
+    tools, rank, intent, intentVoice, run,
+    confirm: async (id, surface = "launcher") => {
+      const res = await runnerFor(surface).confirm(id);
+      recordRanSteps(res.ran, surface);
+      return res;
+    },
     cancel: (id, surface = "launcher") => runnerFor(surface).cancel(id),
     togglePin: (id) => memory.togglePin(id),
     touch: (id) => memory.touch(id),
+    getContext: () => envelope.snapshot(),
+    updateContext: (patch) => envelope.update(patch),
+    clearContext: () => envelope.clear(),
+    pinContext: (on = true) => envelope.pin(on),
+    modelRouter,
     memory,
   };
 }

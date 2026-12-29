@@ -350,3 +350,147 @@ test("the desk MCP server exposes desk_tools / desk_tool_run / desk_intent over 
   await client.close();
   await server.close();
 });
+
+// ── D1: aither.context.v1, model_route.v1, and os_control.v1 integration ───
+
+test("contextParts enforces <=4000 total chars and scrubs secrets in selection and window title", () => {
+  const big = ib.contextParts({
+    captured: { ctx: { app: "Code", title: "app.js", selection: "a".repeat(3000) } },
+    clipboard: "b".repeat(3000),
+  });
+  const total = big.parts.reduce((sum, p) => sum + p.text.length, 0);
+  assert.ok(total <= 4000, `total context chars ${total} must be <= 4000`);
+  assert.equal(big.envelope.schema, "aither.context.v1");
+  assert.equal(big.scrubbed, true);
+
+  const secretSel = ib.contextParts({
+    captured: { ctx: { app: "bash", title: "secret token=ghp_1234567890abcdefghij1234567890", selection: "sk-ant-secretkey1234567890" } },
+    clipboard: "safe note",
+  });
+  assert.equal(secretSel.parts.some((p) => p.kind === "selection"), false);
+  assert.equal(secretSel.parts.some((p) => p.kind === "window"), false);
+  assert.ok(secretSel.dropped.some((d) => /selection/.test(d)));
+  assert.ok(secretSel.dropped.some((d) => /window/.test(d)));
+});
+
+test("createIntentBar tracks aither.context.v1 steps, isolates workspaces, supports deterministic fallback and intentVoice os-control", async () => {
+  const ocb = require("./os-control-bridge.cjs");
+  const store = ocb.createControlledOsStateStore();
+  const osBridge = ocb.createOsControlBridge({ controlledState: store });
+  const bar = ib.createIntentBar({
+    memory: tmpMemory().memory,
+    osControlBridge: osBridge,
+    allowDeterministicFallback: true,
+    runTool: async (id) => ({ ok: true, did: `${id} done` }),
+    chat: async () => ({ ok: false, error: "Could not reach MicroScheduler: offline" }),
+    localChat: async () => ({ ok: false, error: "local offline" }),
+  });
+
+  // Deterministic fallback matches safe UI tool when both MicroScheduler and localChat are offline
+  const det = await bar.intent("note", { workspaceId: "ws-alpha" });
+  assert.equal(det.ok, true);
+  assert.equal(det.via, "deterministic");
+  assert.equal(det.route.schema, "aither.model_route.v1");
+  assert.equal(det.route.fallback_used, true);
+  assert.equal(det.envelope.workspace_id, "ws-alpha");
+  assert.equal(det.envelope.recent_steps.length, 1);
+
+  // dryRun OS control previews without mutating state
+  const preview = await bar.intentVoice("switch to homeos", { dryRun: true });
+  assert.equal(preview.via, "os-control");
+  assert.equal(store.read("os.tier").tier, "aitheros");
+
+  // Live voice OS control applies and verifies read-back
+  const live = await bar.intentVoice("switch to homeos");
+  assert.equal(live.ok, true);
+  assert.equal(live.via, "os-control");
+  assert.equal(live.os_control.schema, "aither.os_control.v1");
+  assert.equal(live.os_control.read_back_match, true);
+  assert.equal(store.read("os.tier").tier, "homeos");
+  assert.match(live.spokenReply, /homeos/);
+
+  // Workspace isolation clears prior workspace steps
+  bar.updateContext({ workspaceId: "ws-beta" });
+  assert.equal(bar.getContext().recent_steps.length, 0);
+});
+
+test("contextParts sanitizes PEM secrets out of envelope and planMessages and preserves bar tier/workspace/steps across turns", async () => {
+  const alphaPem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEOWIBAAKCAQEAABCDEFGHIJKLMNO\n-----END RSA PRIVATE KEY-----";
+  const cp = ib.contextParts({
+    host: { ok: true, app: "Term", title: alphaPem, backend: "wayland:hyprland" },
+    captured: { ctx: { app: "Term", title: alphaPem, selection: alphaPem } },
+  });
+  assert.equal(cp.parts.length, 0);
+  assert.doesNotMatch(JSON.stringify(cp.envelope), /MIIEOWIBAAKCAQEA|END RSA PRIVATE KEY/);
+  const msgs = ib.planMessages("open notes", TOOLS, { context: cp, nonce: "n1" });
+  assert.doesNotMatch(JSON.stringify(msgs), /MIIEOWIBAAKCAQEA|END RSA PRIVATE KEY/);
+
+  const bar = ib.createIntentBar({
+    memory: tmpMemory().memory,
+    osTier: "homeos",
+    runTool: async (id) => ({ ok: true, did: `${id} done` }),
+    chat: async () => ({ ok: true, text: JSON.stringify({ say: "ok", steps: [{ tool: "note.new" }] }) }),
+  });
+  const first = await bar.intent("new note", { osTier: "homeos", workspaceId: "ws-alpha" });
+  assert.equal(first.ok, true);
+  assert.equal(first.envelope.os_tier, "homeos");
+  assert.equal(first.envelope.workspace_id, "ws-alpha");
+  assert.equal(first.envelope.recent_steps.length, 1);
+
+  const capCtx = ib.contextParts({ captured: { ctx: { app: "Editor", title: "notes.md" } } });
+  const second = await bar.intent("new note", { context: capCtx });
+  assert.equal(second.ok, true);
+  assert.equal(second.envelope.os_tier, "homeos");
+  assert.equal(second.envelope.workspace_id, "ws-alpha");
+  assert.equal(second.envelope.recent_steps.length, 2);
+  assert.equal(second.envelope.active_window.title, "notes.md");
+});
+
+test("createIntentBar + createAssistLlm respects 503 non-bypass and falls back cleanly to deterministic when all routed endpoints are down", async () => {
+  const { createAssistLlm } = require("./assist-llm.cjs");
+  const { createModelRouter } = require("./model-router.cjs");
+
+  // 503 with enableMultiEndpointFallback: false must NOT fall back to awzeal or localChat
+  let awzealCalled = false;
+  let localCalled = false;
+  const busyLlm = createAssistLlm({
+    enableMultiEndpointFallback: false,
+    env: {},
+    get: async () => ({ status: 404, body: "" }),
+    post: async (url) => {
+      if (url.includes(":10000")) awzealCalled = true;
+      return { status: 503, body: "{}" };
+    },
+  });
+  const busyBar = ib.createIntentBar({
+    memory: tmpMemory().memory,
+    allowDeterministicFallback: true,
+    runTool: async (id) => ({ ok: true, did: `${id} done` }),
+    chat: (o) => busyLlm.chat(o),
+    localChat: async () => { localCalled = true; return { ok: true, text: "{}" }; },
+  });
+  const busyRes = await busyBar.intent("open settings");
+  assert.equal(busyRes.ok, false);
+  assert.equal(awzealCalled, false);
+  assert.equal(localCalled, false);
+
+  // Routed createAssistLlm({ router }) where all endpoints are unreachable MUST trigger deterministic fallback
+  const downLlm = createAssistLlm({
+    router: createModelRouter({ env: {}, homeDir: os.tmpdir() }),
+    env: {},
+    get: async () => ({ status: 404, body: "" }),
+    post: async () => { throw new Error("ECONNREFUSED"); },
+    localChat: async () => ({ ok: false, error: "local down" }),
+  });
+  const downBar = ib.createIntentBar({
+    memory: tmpMemory().memory,
+    allowDeterministicFallback: true,
+    runTool: async (id) => ({ ok: true, did: `${id} done` }),
+    chat: (o) => downLlm.chat(o),
+    localChat: async () => ({ ok: false, error: "local down" }),
+  });
+  const detRes = await downBar.intent("open settings");
+  assert.equal(detRes.ok, true);
+  assert.equal(detRes.via, "deterministic");
+  assert.equal(detRes.ran[0].tool, "settings.open");
+});

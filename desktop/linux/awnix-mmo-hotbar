@@ -38,6 +38,7 @@ import ctypes
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -52,8 +53,9 @@ PID_FILE = RT_DIR / "awnix-mmo-hotbar.pid"
 SOCK_PATH = RT_DIR / "awnix-mmo-hotbar.sock"
 
 _wm_self_dir = str(Path(__file__).resolve().parent)
-if _wm_self_dir not in sys.path:
-    sys.path.insert(0, _wm_self_dir)
+if _wm_self_dir in sys.path:
+    sys.path.remove(_wm_self_dir)
+sys.path.insert(0, _wm_self_dir)
 _wm_local_bin = Path.home() / ".local/bin"
 if _wm_local_bin.is_dir() and str(_wm_local_bin) not in sys.path:
     sys.path.append(str(_wm_local_bin))
@@ -61,6 +63,21 @@ try:
     import awnix_wm as _awnix_wm
 except Exception:
     _awnix_wm = None
+
+try:
+    import awnix_context_envelope as _ctx_env
+except Exception:
+    _ctx_env = None  # type: ignore
+
+
+def _resolve_bin(name: str) -> str:
+    sib = Path(__file__).resolve().parent / name
+    if sib.is_file():
+        return str(sib)
+    local = Path.home() / ".local" / "bin" / name
+    if local.is_file():
+        return str(local)
+    return shutil.which(name) or str(local)
 
 
 def _load_activity_rings_mod():
@@ -110,7 +127,7 @@ def _current_ui_shell(home: Optional[Path] = None) -> str:
                     s = str(d.get("ui_shell") or d.get("os_tier") or "aitheros").strip().lower()
                     if s in ("hearth", "homeos", "home", "family", "seed"):
                         return "hearth"
-                    if s in ("uprizeos", "uprize", "new", "activity", "enterprise"):
+                    if s in ("uprizeos", "upriseos", "uprize", "new", "activity", "enterprise"):
                         return "uprizeos"
                     if s in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "server"):
                         return "fairies"
@@ -268,7 +285,7 @@ CONTEXT_DECKS: Dict[str, List[List[Dict[str, str]]]] = {
             {"key": "F6",  "id": "br_dictate",  "icon": "\uf130", "color": "#FB7185", "label": "Dictate",    "desc": "Voice dictate into focused input",               "cmd": "~/.local/bin/awnix-dictate toggle"},
             {"key": "F7",  "id": "br_clip",     "icon": "\uf328", "color": "#A3E635", "label": "Clipboard",  "desc": "Open clipboard history",                         "cmd": "~/.local/bin/awnix-palette --clipboard"},
             {"key": "F8",  "id": "br_globe",    "icon": "\uf57d", "color": "#10B981", "label": "Earth",      "desc": "Show 3D Planet Earth OSINT Globe",               "cmd": "hyprctl dispatch workspace empty"},
-            {"key": "F9",  "id": "br_radial",   "icon": "\uf192", "color": "#C084FC", "label": "Rings",      "desc": "Open UprizeOS concentric radial menu",           "cmd": "~/.local/bin/awnix-radial --rings"},
+            {"key": "F9",  "id": "br_radial",   "icon": "\uf192", "color": "#C084FC", "label": "Rings",      "desc": "Open concentric radial menu",                    "cmd": "~/.local/bin/awnix-radial --rings"},
             {"key": "F10", "id": "br_full",     "icon": "\uf065", "color": "#38BDF8", "label": "FullScr",    "desc": "Toggle Hyprland fullscreen",                     "cmd": "hyprctl dispatch fullscreen 1"},
         ],
     ],
@@ -294,7 +311,7 @@ CONTEXT_DECKS: Dict[str, List[List[Dict[str, str]]]] = {
             {"key": "F6",  "id": "cd_dictate",  "icon": "\uf130", "color": "#FB7185", "label": "Dictate",    "desc": "Dictate comments or prompts into editor",        "cmd": "~/.local/bin/awnix-dictate toggle"},
             {"key": "F7",  "id": "cd_snip",     "icon": "\uf0c4", "color": "#F87171", "label": "Snip Err",   "desc": "Capture error region for local Vision AI",       "cmd": "~/.local/bin/awnix-vision region"},
             {"key": "F8",  "id": "cd_strata",   "icon": "\uf07c", "color": "#38BDF8", "label": "Strata",     "desc": "Open local AitherStrata files",                  "cmd": "~/.local/bin/awnix-strata-files"},
-            {"key": "F9",  "id": "cd_radial",   "icon": "\uf192", "color": "#10B981", "label": "Rings",      "desc": "Open UprizeOS concentric radial menu",           "cmd": "~/.local/bin/awnix-radial --rings"},
+            {"key": "F9",  "id": "cd_radial",   "icon": "\uf192", "color": "#10B981", "label": "Rings",      "desc": "Open concentric radial menu",                    "cmd": "~/.local/bin/awnix-radial --rings"},
             {"key": "F10", "id": "cd_tile",     "icon": "\uf24d", "color": "#F59E0B", "label": "Float/Tile", "desc": "Toggle floating window state",                   "cmd": "hyprctl dispatch togglefloating"},
         ],
     ],
@@ -320,7 +337,7 @@ CONTEXT_DECKS: Dict[str, List[List[Dict[str, str]]]] = {
             {"key": "F6",  "id": "tm_strata",   "icon": "\uf07c", "color": "#38BDF8", "label": "Strata",     "desc": "Open Strata Files",                              "cmd": "~/.local/bin/awnix-strata-files"},
             {"key": "F7",  "id": "tm_mc",       "icon": "\uf14e", "color": "#00E5FF", "label": "CmdCtr",     "desc": "Open local Mission Control (:9446)",             "cmd": "~/.local/bin/awnix-mission-control"},
             {"key": "F8",  "id": "tm_awcode",   "icon": "\uf121", "color": "#10B981", "label": "AwCode",     "desc": "Launch AwCode CLI",                              "cmd": "~/.local/bin/awdesk terminal --title 'AwCode' --cmd 'command -v awcode >/dev/null && exec awcode || exec awsh'"},
-            {"key": "F9",  "id": "tm_radial",   "icon": "\uf192", "color": "#10B981", "label": "Rings",      "desc": "Open UprizeOS concentric radial menu",           "cmd": "~/.local/bin/awnix-radial --rings"},
+            {"key": "F9",  "id": "tm_radial",   "icon": "\uf192", "color": "#10B981", "label": "Rings",      "desc": "Open concentric radial menu",                    "cmd": "~/.local/bin/awnix-radial --rings"},
             {"key": "F10", "id": "tm_full",     "icon": "\uf065", "color": "#38BDF8", "label": "FullScr",    "desc": "Toggle terminal maximize",                       "cmd": "hyprctl dispatch fullscreen 1"},
         ],
     ],
@@ -346,7 +363,7 @@ CONTEXT_DECKS: Dict[str, List[List[Dict[str, str]]]] = {
             {"key": "F6",  "id": "fl_notes",    "icon": "\uf249", "color": "#FACC15", "label": "Notes",      "desc": "Open Quick Notes palette",                       "cmd": "~/.local/bin/awnix-palette --notes"},
             {"key": "F7",  "id": "fl_agent",    "icon": "\uf0e7", "color": "#00E5FF", "label": "Agent Do",   "desc": "Let local agent act on files",                   "cmd": "~/.local/bin/awnix-agent-do"},
             {"key": "F8",  "id": "fl_beads",    "icon": "\uf542", "color": "#10B981", "label": "BeadSpace",  "desc": "Show live BeadSpace desktop canvas",             "cmd": "hyprctl dispatch workspace empty"},
-            {"key": "F9",  "id": "fl_radial",   "icon": "\uf192", "color": "#10B981", "label": "Rings",      "desc": "Open UprizeOS concentric radial menu",           "cmd": "~/.local/bin/awnix-radial --rings"},
+            {"key": "F9",  "id": "fl_radial",   "icon": "\uf192", "color": "#10B981", "label": "Rings",      "desc": "Open concentric radial menu",                    "cmd": "~/.local/bin/awnix-radial --rings"},
             {"key": "F10", "id": "fl_refresh",  "icon": "\uf021", "color": "#22D3EE", "label": "Refresh",    "desc": "Reload directory view (F5)",                     "cmd": "wtype -k F5"},
         ],
     ],
@@ -372,7 +389,7 @@ CONTEXT_DECKS: Dict[str, List[List[Dict[str, str]]]] = {
             {"key": "F6",  "id": "md_strata",   "icon": "\uf07c", "color": "#38BDF8", "label": "Media Dir",  "desc": "Open local AitherStrata Files",                  "cmd": "~/.local/bin/awnix-strata-files"},
             {"key": "F7",  "id": "md_a2ui",     "icon": "\uf192", "color": "#C084FC", "label": "AI Window",  "desc": "Spawn Dynamic AI Window for storyboard/notes",   "cmd": "~/.local/bin/awnix-a2ui-host prompt"},
             {"key": "F8",  "id": "md_beads",    "icon": "\uf542", "color": "#10B981", "label": "BeadSpace",  "desc": "Focus BeadSpace canvas",                         "cmd": "hyprctl dispatch workspace empty"},
-            {"key": "F9",  "id": "md_radial",   "icon": "\uf192", "color": "#10B981", "label": "Rings",      "desc": "Open UprizeOS concentric radial menu",           "cmd": "~/.local/bin/awnix-radial --rings"},
+            {"key": "F9",  "id": "md_radial",   "icon": "\uf192", "color": "#10B981", "label": "Rings",      "desc": "Open concentric radial menu",                    "cmd": "~/.local/bin/awnix-radial --rings"},
             {"key": "F10", "id": "md_audio",    "icon": "\uf013", "color": "#94A3B8", "label": "Audio Cfg",  "desc": "Open native Aither Settings",                    "cmd": "~/.local/bin/awnix-settings"},
         ],
     ],
@@ -387,7 +404,7 @@ CONTEXT_DECKS: Dict[str, List[List[Dict[str, str]]]] = {
             {"key": "F7",  "id": "ch_snip",     "icon": "\uf0c4", "color": "#F87171", "label": "Snip",       "desc": "Capture screenshot to share in chat",            "cmd": "~/.local/bin/awnix-screenshot region"},
             {"key": "F8",  "id": "ch_micmute",  "icon": "\uf131", "color": "#FB7185", "label": "Mic Mute",   "desc": "Mute/unmute microphone for calls",               "cmd": "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle"},
             {"key": "F9",  "id": "ch_a2ui",     "icon": "\uf192", "color": "#C084FC", "label": "AI Window",  "desc": "Spawn Dynamic AI Window to draft/summarize",     "cmd": "~/.local/bin/awnix-a2ui-host prompt"},
-            {"key": "F10", "id": "ch_radial",   "icon": "\uf192", "color": "#10B981", "label": "Rings",      "desc": "Open UprizeOS concentric radial menu",           "cmd": "~/.local/bin/awnix-radial --rings"},
+            {"key": "F10", "id": "ch_radial",   "icon": "\uf192", "color": "#10B981", "label": "Rings",      "desc": "Open concentric radial menu",                    "cmd": "~/.local/bin/awnix-radial --rings"},
         ],
         [
             {"key": "F1",  "id": "ch_search",   "icon": "\uf002", "color": "#38BDF8", "label": "Find Chat",  "desc": "Quick jump / search chat (Ctrl+K)",              "cmd": "wtype -M ctrl -k k -m ctrl"},
@@ -404,7 +421,7 @@ CONTEXT_DECKS: Dict[str, List[List[Dict[str, str]]]] = {
     ],
     "desktop": [
         [
-            {"key": "F1",  "id": "dk_radial",   "icon": "\uf192", "color": "#10B981", "label": "Rings",      "desc": "Open UprizeOS concentric 3-ring radial menu",    "cmd": "~/.local/bin/awnix-radial --rings"},
+            {"key": "F1",  "id": "dk_radial",   "icon": "\uf192", "color": "#10B981", "label": "Rings",      "desc": "Open concentric 3-ring radial menu",             "cmd": "~/.local/bin/awnix-radial --rings"},
             {"key": "F2",  "id": "dk_beads",    "icon": "\uf542", "color": "#22D3EE", "label": "BeadSpace",  "desc": "Focus live agent BeadSpace desktop canvas",      "cmd": "hyprctl dispatch workspace empty"},
             {"key": "F3",  "id": "dk_globe",    "icon": "\uf57d", "color": "#10B981", "label": "Earth 3D",   "desc": "Focus interactive 3D Planet Earth OSINT globe",  "cmd": "hyprctl dispatch workspace empty"},
             {"key": "F4",  "id": "dk_a2ui",     "icon": "\uf0e7", "color": "#C084FC", "label": "AI Window",  "desc": "Spawn a native Dynamic AI OS Window",            "cmd": "~/.local/bin/awnix-a2ui-host prompt"},
@@ -691,8 +708,137 @@ def get_tier_adaptive_deck(tier: Optional[str] = None, context: str = "desktop",
     return deck
 
 
-def get_adaptive_context_deck(context: str, page: int = 0) -> Dict[str, Any]:
-    """Return the normalized 10-slot (F1-F10) adaptive action deck for the given focused app context and vertical page."""
+
+TIER_CONTEXT_OVERRIDES: Dict[str, Dict[str, Dict[int, Dict[str, str]]]] = {
+    "homeos": {
+        "desktop": {
+            0: {"id": "hm_hearth",  "icon": "\uf015", "color": "#F59E0B", "label": "Hearth",    "desc": "Open calm HomeOS Hearth workspace (:47942)", "cmd": "~/.local/bin/awnix-hearth-desktop"},
+            1: {"id": "hm_read",    "icon": "\uf028", "color": "#34D399", "label": "Read Aloud","desc": "Read text aloud gently ($0 local TTS)", "cmd": "~/.local/bin/awnix-read-aloud toggle"},
+            2: {"id": "hm_dictate", "icon": "\uf130", "color": "#FB7185", "label": "Dictate",   "desc": "Speak naturally into any box", "cmd": "~/.local/bin/awnix-dictate toggle"},
+            3: {"id": "hm_magnify", "icon": "\uf00e", "color": "#38BDF8", "label": "Magnify",   "desc": "Easy screen magnifier & OCR reader", "cmd": "~/.local/bin/awnix-magnify toggle"},
+            4: {"id": "hm_ask",     "icon": "\uf0e7", "color": "#60A5FA", "label": "Ask Aither","desc": "Calm $0 local assistant with bounded context", "cmd": "~/.local/bin/awnix-agent-do", "agent_prompt": "Help me gently with what is on my screen right now."},
+            5: {"id": "hm_strata",  "icon": "\uf07c", "color": "#FBBF24", "label": "Strata Home","desc": "Open family files & photos safely", "cmd": "~/.local/bin/awnix-strata-files"},
+        },
+        "browser": {
+            5: {"id": "br_read",    "icon": "\uf028", "color": "#34D399", "label": "Read Page", "desc": "Read this page aloud locally ($0)", "cmd": "~/.local/bin/awnix-read-aloud toggle"},
+            6: {"id": "hm_ask_web", "icon": "\uf0e7", "color": "#60A5FA", "label": "Ask Aither","desc": "Summarize this page safely in plain English", "cmd": "~/.local/bin/awnix-agent-do", "agent_prompt": "Summarize this page in 3 friendly sentences."},
+        },
+        "files": {
+            0: {"id": "hm_strata",  "icon": "\uf07c", "color": "#FBBF24", "label": "Strata Home","desc": "Browse HomeOS Strata files safely", "cmd": "~/.local/bin/awnix-strata-files"},
+        },
+        "chat": {
+            3: {"id": "hm_notes_c", "icon": "\uf249", "color": "#FACC15", "label": "Notes",      "desc": "Save a quick family note locally", "cmd": "~/.local/bin/awnix-palette --notes"},
+        },
+        "code": {
+            3: {"id": "hm_ask_cd",  "icon": "\uf0e7", "color": "#60A5FA", "label": "Ask Aither", "desc": "Ask local $0 assistant about this file", "cmd": "~/.local/bin/awnix-agent-do", "agent_prompt": "Explain what is on my screen in plain English."},
+            5: {"id": "hm_notes_cd","icon": "\uf249", "color": "#FACC15", "label": "Notes",      "desc": "Open quick notes", "cmd": "~/.local/bin/awnix-palette --notes"},
+            7: {"id": "hm_read_cd", "icon": "\uf028", "color": "#34D399", "label": "Read Aloud", "desc": "Read text aloud gently ($0)", "cmd": "~/.local/bin/awnix-read-aloud toggle"},
+        },
+        "terminal": {
+            1: {"id": "hm_ask_tm",  "icon": "\uf0e7", "color": "#60A5FA", "label": "Ask Aither", "desc": "Ask local $0 assistant for help", "cmd": "~/.local/bin/awnix-agent-do", "agent_prompt": "Help me with this terminal window gently."},
+        },
+    },
+    "aitheros": {
+        "code": {
+            3: {"id": "cd_awcode",  "icon": "\uf121", "color": "#10B981", "label": "AwCode",    "desc": "Open AwCode local coding harness", "cmd": "~/.local/bin/awdesk terminal --title 'AwCode' --cmd 'command -v awcode >/dev/null && exec awcode || exec awsh'"},
+            5: {"id": "cd_git",     "icon": "\uf126", "color": "#FB923C", "label": "awGit",     "desc": "Inspect semantic awgit status & leases", "cmd": "~/.local/bin/awdesk terminal --title 'awGit Status' --cmd 'git status -sb'"},
+            7: {"id": "cd_agent",   "icon": "\uf0e7", "color": "#00E5FF", "label": "Agent Do",  "desc": "Run local computer-use agent with aither.context.v1", "cmd": "~/.local/bin/awnix-agent-do", "agent_prompt": "Inspect the focused code window and suggest or apply the next fix."},
+            8: {"id": "cd_fusion",  "icon": "\uf542", "color": "#C084FC", "label": "Fusion",    "desc": "Route task via local Fusion :8150", "cmd": "~/.local/bin/awnix-mmo-hotbar swarm-dispatch fusion", "swarm_target": "fusion"},
+        },
+        "terminal": {
+            1: {"id": "tm_awsh",    "icon": "\uf544", "color": "#10B981", "label": "awsh",      "desc": "Open awsh local agent shell (:8362)", "cmd": "~/.local/bin/awdesk terminal --awsh"},
+            8: {"id": "tm_swarm",   "icon": "\uf0e7", "color": "#00E5FF", "label": "Swarm",     "desc": "Dispatch local awsh/microsec swarm triage", "cmd": "~/.local/bin/awnix-mmo-hotbar swarm-dispatch awsh", "swarm_target": "awsh"},
+        },
+    },
+    "uprizeos": {
+        "desktop": {
+            0: {"id": "dk_radial",  "icon": "\uf192", "color": "#10B981", "label": "Rings",     "desc": "Open UprizeOS concentric 3-ring radial menu", "cmd": "~/.local/bin/awnix-radial --rings"},
+            1: {"id": "dk_beads",   "icon": "\uf542", "color": "#22D3EE", "label": "BeadSpace", "desc": "Focus enterprise agent BeadSpace", "cmd": "hyprctl dispatch workspace empty"},
+            3: {"id": "dk_a2ui",    "icon": "\uf0e7", "color": "#C084FC", "label": "AI Window", "desc": "Spawn Dynamic AI OS Window", "cmd": "~/.local/bin/awnix-a2ui-host prompt"},
+            6: {"id": "up_auth",    "icon": "\uf023", "color": "#22D3EE", "label": "ZeroAuthy", "desc": "Launch ZeroAuthy enterprise identity window", "cmd": "~/.local/bin/awnix-a2ui-host launch --app zeroauthy"},
+            7: {"id": "up_crm",     "icon": "\uf0b1", "color": "#F59E0B", "label": "SalesCompel","desc": "Launch SalesCompel CRM integration window", "cmd": "~/.local/bin/awnix-a2ui-host launch --app salescompel"},
+            8: {"id": "dk_rolodex", "icon": "\uf02e", "color": "#F59E0B", "label": "Rolodex",   "desc": "Open enterprise Rolodex deck", "cmd": "~/.local/bin/awnix-palette --rolodex"},
+        },
+        "chat": {
+            3: {"id": "ch_decide",  "icon": "\uf0f3", "color": "#FACC15", "label": "Decisions", "desc": "Open enterprise Decisions Inbox", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/decisions"},
+            4: {"id": "ch_crm",     "icon": "\uf0b1", "color": "#F59E0B", "label": "SalesCompel","desc": "Launch SalesCompel window", "cmd": "~/.local/bin/awnix-a2ui-host launch --app salescompel"},
+            5: {"id": "ch_auth",    "icon": "\uf023", "color": "#22D3EE", "label": "ZeroAuthy", "desc": "Launch ZeroAuthy identity window", "cmd": "~/.local/bin/awnix-a2ui-host launch --app zeroauthy"},
+        },
+    },
+    "fairies": {
+        "desktop": {
+            0: {"id": "fa_hpc",     "icon": "\uf233", "color": "#F59E0B", "label": "Cluster",   "desc": "Open FAIRIES Cluster /hpc control plane", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:47942/hpc"},
+            1: {"id": "fa_microsec","icon": "\uf3ed", "color": "#34D399", "label": "MicroSec",  "desc": "Run awzeal-microsec triage check", "cmd": "~/.local/bin/awnix-mmo-hotbar swarm-dispatch microsec", "swarm_target": "microsec"},
+            2: {"id": "fa_s100k",   "icon": "\uf0e7", "color": "#38BDF8", "label": "Swarm100K", "desc": "Dispatch Swarm100K WASM microagent triage", "cmd": "~/.local/bin/awnix-mmo-hotbar swarm-dispatch swarm100k", "swarm_target": "swarm100k"},
+            3: {"id": "fa_s10k",    "icon": "\uf0e7", "color": "#C084FC", "label": "Swarm10K",  "desc": "Dispatch Swarm10K zero-libc microagent triage", "cmd": "~/.local/bin/awnix-mmo-hotbar swarm-dispatch swarm10k", "swarm_target": "swarm10k"},
+            4: {"id": "fa_fusion",  "icon": "\uf542", "color": "#10B981", "label": "Fusion",    "desc": "Balance workload across Fusion :8150 cluster", "cmd": "~/.local/bin/awnix-mmo-hotbar swarm-dispatch fusion", "swarm_target": "fusion"},
+            5: {"id": "fa_quota",   "icon": "\uf201", "color": "#FACC15", "label": "Quota HUD", "desc": "Inspect local + cloud quota telemetry", "cmd": "~/.local/bin/awnix-mmo-hotbar quota-status"},
+            6: {"id": "fa_awbeam",  "icon": "\uf108", "color": "#00E5FF", "label": "awbeam",    "desc": "Connect to cluster node via awbeam", "cmd": "~/.local/bin/awnix-remote connect"},
+        },
+        "terminal": {
+            7: {"id": "fa_s100k",   "icon": "\uf0e7", "color": "#38BDF8", "label": "Swarm100K", "desc": "Dispatch Swarm100K microagent triage", "cmd": "~/.local/bin/awnix-mmo-hotbar swarm-dispatch swarm100k", "swarm_target": "swarm100k"},
+            8: {"id": "fa_microsec","icon": "\uf3ed", "color": "#34D399", "label": "MicroSec",  "desc": "Inspect awzeal-microsec shield", "cmd": "~/.local/bin/awnix-mmo-hotbar swarm-dispatch microsec", "swarm_target": "microsec"},
+        },
+    },
+}
+
+TIER_CONTEXT_PAGE2_OVERRIDES: Dict[str, Dict[str, Dict[int, Dict[str, str]]]] = {
+    "homeos": {
+        "desktop": {
+            0: {"id": "hm_draw2",    "icon": "\uf303", "color": "#FBBF24", "label": "Draw",       "desc": "Open Kids Draw & Sketchbook", "cmd": "~/.local/bin/awnix-kids-draw"},
+            1: {"id": "hm_read2",    "icon": "\uf028", "color": "#34D399", "label": "Read Aloud", "desc": "Read text aloud gently ($0 local TTS)", "cmd": "~/.local/bin/awnix-read-aloud toggle"},
+            2: {"id": "hm_dictate2", "icon": "\uf130", "color": "#FB7185", "label": "Dictate",    "desc": "Speak naturally into any box", "cmd": "~/.local/bin/awnix-dictate toggle"},
+            3: {"id": "hm_ask2",     "icon": "\uf0e7", "color": "#60A5FA", "label": "Ask Aither", "desc": "Calm $0 local assistant with bounded context", "cmd": "~/.local/bin/awnix-agent-do", "agent_prompt": "Help me gently with what is on my screen right now."},
+            4: {"id": "hm_hearth2",  "icon": "\uf015", "color": "#F59E0B", "label": "Hearth",     "desc": "Open calm HomeOS Hearth workspace (:47942)", "cmd": "~/.local/bin/awnix-hearth-desktop"},
+            8: {"id": "hm_shell2",   "icon": "\uf0db", "color": "#F59E0B", "label": "HomeOS",     "desc": "Open HomeOS Settings & Shell", "cmd": "~/.local/bin/awnix-settings"},
+        },
+        "chat": {
+            3: {"id": "hm_ch_read",  "icon": "\uf028", "color": "#34D399", "label": "Read Aloud", "desc": "Read conversation aloud gently ($0)", "cmd": "~/.local/bin/awnix-read-aloud toggle"},
+            4: {"id": "hm_ch_dict",  "icon": "\uf130", "color": "#FB7185", "label": "Dictate",    "desc": "Speak your reply naturally", "cmd": "~/.local/bin/awnix-dictate toggle"},
+            5: {"id": "hm_ch_ask",   "icon": "\uf0e7", "color": "#60A5FA", "label": "Ask Aither", "desc": "Help draft a warm, clear reply ($0)", "cmd": "~/.local/bin/awnix-agent-do", "agent_prompt": "Help me write a friendly, clear reply to this message."},
+            6: {"id": "hm_ch_sum",   "icon": "\uf0e7", "color": "#60A5FA", "label": "Summarize",  "desc": "Summarize this chat in plain English", "cmd": "~/.local/bin/awnix-agent-do", "agent_prompt": "Summarize this conversation in 3 short sentences."},
+            7: {"id": "hm_ch_hearth","icon": "\uf015", "color": "#F59E0B", "label": "Hearth",     "desc": "Open calm HomeOS Hearth workspace", "cmd": "~/.local/bin/awnix-hearth-desktop"},
+        },
+        "browser": {
+            7: {"id": "hm_br_hearth","icon": "\uf015", "color": "#F59E0B", "label": "Hearth",     "desc": "Open HomeOS Hearth home hub", "cmd": "~/.local/bin/awnix-hearth-desktop"},
+        },
+        "files": {
+            6: {"id": "hm_fl_ask",   "icon": "\uf0e7", "color": "#60A5FA", "label": "Ask Aither", "desc": "Help organize family files safely ($0)", "cmd": "~/.local/bin/awnix-agent-do", "agent_prompt": "Help me organize these files cleanly."},
+            7: {"id": "hm_fl_hearth","icon": "\uf015", "color": "#F59E0B", "label": "Hearth",     "desc": "Open HomeOS Hearth home hub", "cmd": "~/.local/bin/awnix-hearth-desktop"},
+        },
+        "media": {
+            3: {"id": "hm_md_hearth","icon": "\uf015", "color": "#F59E0B", "label": "Hearth",     "desc": "Open HomeOS Hearth media & family hub", "cmd": "~/.local/bin/awnix-hearth-desktop"},
+            7: {"id": "hm_md_read",  "icon": "\uf028", "color": "#34D399", "label": "Read Aloud", "desc": "Read captions or notes aloud ($0)", "cmd": "~/.local/bin/awnix-read-aloud toggle"},
+        },
+        "code": {
+            3: {"id": "hm_cd2_read", "icon": "\uf028", "color": "#34D399", "label": "Read Aloud", "desc": "Read text aloud gently ($0)", "cmd": "~/.local/bin/awnix-read-aloud toggle"},
+            4: {"id": "hm_cd2_ask",  "icon": "\uf0e7", "color": "#60A5FA", "label": "Ask Aither", "desc": "Ask local $0 assistant gently", "cmd": "~/.local/bin/awnix-agent-do", "agent_prompt": "Explain this gently in plain English."},
+        },
+        "terminal": {
+            1: {"id": "hm_tm2_ask",  "icon": "\uf0e7", "color": "#60A5FA", "label": "Ask Aither", "desc": "Ask local $0 assistant gently", "cmd": "~/.local/bin/awnix-agent-do", "agent_prompt": "Help me with this window in plain English."},
+            6: {"id": "hm_tm2_hearth","icon": "\uf015","color": "#F59E0B", "label": "Hearth",     "desc": "Open HomeOS Hearth home hub", "cmd": "~/.local/bin/awnix-hearth-desktop"},
+            7: {"id": "hm_tm2_notes","icon": "\uf249", "color": "#FACC15", "label": "Notes",      "desc": "Open quick notes", "cmd": "~/.local/bin/awnix-palette --notes"},
+        },
+    },
+}
+
+
+_HOTBAR_TIER_ALIASES: Dict[str, str] = {
+    "homeos": "homeos", "home": "homeos", "hearth": "homeos",
+    "aitheros": "aitheros", "aither": "aitheros",
+    "uprizeos": "uprizeos", "upriseos": "uprizeos", "uprize": "uprizeos", "enterprise": "uprizeos",
+    "fairies": "fairies", "fairiesos": "fairies", "fairies.space": "fairies", "hpc": "fairies",
+}
+
+
+def _normalize_hotbar_os_tier(os_tier: Optional[str]) -> Optional[str]:
+    if os_tier is None or not str(os_tier).strip():
+        return None
+    return _HOTBAR_TIER_ALIASES.get(str(os_tier).strip().lower(), "aitheros")
+
+
+def get_adaptive_context_deck(context: str, page: int = 0, os_tier: Optional[str] = None) -> Dict[str, Any]:
+    """Return the normalized 10-slot (F1-F10) adaptive action deck for the given focused app context, page, and optional OS tier."""
     ctx = str(context or "desktop").strip().lower()
     if ctx not in CONTEXT_DECKS:
         ctx = "desktop"
@@ -700,7 +846,19 @@ def get_adaptive_context_deck(context: str, page: int = 0) -> Dict[str, Any]:
     p_idx = int(page) % len(pages)
     meta = CONTEXT_META[ctx]
     slots = [dict(s) for s in pages[p_idx][:10]]
-    return {
+
+    norm_tier = _normalize_hotbar_os_tier(os_tier)
+    if norm_tier is not None and p_idx in (0, 1):
+        ov_src = TIER_CONTEXT_OVERRIDES if p_idx == 0 else TIER_CONTEXT_PAGE2_OVERRIDES
+        overrides = (ov_src.get(norm_tier) or {}).get(ctx) or {}
+        for idx_ov, ov_slot in overrides.items():
+            if 0 <= int(idx_ov) < len(slots):
+                merged = dict(slots[int(idx_ov)])
+                merged.update(ov_slot)
+                merged["key"] = f"F{int(idx_ov) + 1}"
+                slots[int(idx_ov)] = merged
+
+    res: Dict[str, Any] = {
         "context": ctx,
         "label": meta["label"],
         "color": meta["color"],
@@ -710,12 +868,16 @@ def get_adaptive_context_deck(context: str, page: int = 0) -> Dict[str, Any]:
         "code": f"▲ {meta['label']} {p_idx + 1}/{len(pages)}",
         "slots": slots,
     }
+    if norm_tier is not None:
+        res["os_tier"] = norm_tier
+        res["code"] = f"▲ {norm_tier.upper()}·{meta['label']} {p_idx + 1}/{len(pages)}"
+    return res
 
 
 class AdaptiveDeckController:
-    """State machine for the UprizeOS Adaptive Action Bar (context-switching + 2D horizontal/vertical deck cycling)."""
+    """State machine for the Adaptive Action Bar (context-switching + 2D horizontal/vertical deck cycling + OS tier)."""
 
-    def __init__(self, initial_context: str = "desktop") -> None:
+    def __init__(self, initial_context: str = "desktop", os_tier: Optional[str] = None) -> None:
         ctx = initial_context if initial_context in CONTEXT_DECKS else "desktop"
         self.detected_context: str = ctx
         self.active_context: str = ctx
@@ -723,6 +885,11 @@ class AdaptiveDeckController:
         self.pages_by_context: Dict[str, int] = {k: 0 for k in CONTEXT_ORDER}
         self.last_win_class: str = ""
         self.last_win_title: str = ""
+        self.os_tier: Optional[str] = _normalize_hotbar_os_tier(os_tier)
+
+    def set_os_tier(self, os_tier: Optional[str]) -> Dict[str, Any]:
+        self.os_tier = _normalize_hotbar_os_tier(os_tier)
+        return self.current_deck()
 
     def on_focus_change(self, win_class: str, win_title: str = "") -> bool:
         """Update focused window context; returns True if the visible F1-F10 deck changed."""
@@ -771,7 +938,11 @@ class AdaptiveDeckController:
         return self.current_deck()
 
     def current_deck(self) -> Dict[str, Any]:
-        return get_adaptive_context_deck(self.active_context, self.pages_by_context.get(self.active_context, 0))
+        return get_adaptive_context_deck(
+            self.active_context,
+            self.pages_by_context.get(self.active_context, 0),
+            os_tier=self.os_tier,
+        )
 
     def slot(self, idx: int) -> Optional[Dict[str, str]]:
         slots = self.current_deck()["slots"]
@@ -781,7 +952,7 @@ class AdaptiveDeckController:
 
     def status(self) -> Dict[str, Any]:
         deck = self.current_deck()
-        return {
+        out: Dict[str, Any] = {
             "context": deck["context"],
             "detected_context": self.detected_context,
             "manual_override": self.manual_override,
@@ -790,6 +961,401 @@ class AdaptiveDeckController:
             "code": deck["code"],
             "win_class": self.last_win_class,
         }
+        if self.os_tier is not None:
+            out["os_tier"] = self.os_tier
+        return out
+
+
+# ── Context-Aware Slot Dispatch + Quota & Microagent Swarm Hooks (F5.1a, F8.1b, F8.3a) ──
+
+def _hotbar_http_json(
+    url: str,
+    *,
+    payload: Optional[Dict[str, Any]] = None,
+    timeout: float = 0.35,
+) -> Optional[Dict[str, Any]]:
+    import urllib.request
+    try:
+        if payload is not None:
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+                method="POST",
+            )
+        else:
+            req = urllib.request.Request(url, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            d = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+        return d if isinstance(d, dict) else None
+    except Exception:
+        return None
+
+
+def get_hotbar_quota_telemetry(
+    home: Optional[Any] = None,
+    *,
+    fetcher: Optional[Any] = None,
+    timeout: float = 0.35,
+) -> Dict[str, Any]:
+    """Collect local $0 token/rate counters + cloud USD quota telemetry without fake zeros."""
+    h = Path(home).expanduser().resolve() if home is not None else Path.home().resolve()
+    q_file = h / ".local" / "state" / "awnix" / "quota-usage.json"
+    local_data: Dict[str, Any] = {
+        "ok": True,
+        "cost_usd": 0.0,
+        "requests": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "tokens_total": 0,
+        "by_model": {},
+    }
+    if q_file.is_file():
+        try:
+            d = json.loads(q_file.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(d, dict):
+                local_data["requests"] = int(d.get("requests") or 0)
+                local_data["prompt_tokens"] = int(d.get("prompt_tokens") or 0)
+                local_data["completion_tokens"] = int(d.get("completion_tokens") or 0)
+                local_data["tokens_total"] = local_data["prompt_tokens"] + local_data["completion_tokens"]
+                local_data["by_model"] = dict(d.get("by_model") or {})
+        except Exception:
+            pass
+
+    get_fn = fetcher if callable(fetcher) else (lambda u, t=timeout: _hotbar_http_json(u, timeout=t))
+    aq_usage = get_fn("http://127.0.0.1:8139/quota/usage", timeout)
+    aq_limits = get_fn("http://127.0.0.1:8139/quota/limits", timeout)
+    fus_usage = get_fn("http://127.0.0.1:8150/v1/fusion/usage", timeout)
+    cloud_spend = get_fn("http://127.0.0.1:8150/cloud/spend?hours=24", timeout)
+
+    # Strict no-fake-zeros rule: if cloud spend endpoints are offline, total_usd MUST be None!
+    cloud_ok = isinstance(cloud_spend, dict) and (cloud_spend.get("ok") is not False) and ("total_usd" in cloud_spend or "spend_usd" in cloud_spend)
+    fusion_cloud_usd = None
+    if isinstance(fus_usage, dict) and ("cloud_usd" in fus_usage or "total_usd" in fus_usage):
+        fusion_cloud_usd = fus_usage.get("cloud_usd", fus_usage.get("total_usd"))
+
+    if cloud_ok:
+        cloud_block: Dict[str, Any] = {
+            "available": True,
+            "status": "live",
+            "total_usd": float(cloud_spend.get("total_usd", cloud_spend.get("spend_usd", 0.0))),
+            "hours": int(cloud_spend.get("hours") or 24),
+            "source": "microscheduler:8150",
+        }
+    elif fusion_cloud_usd is not None:
+        cloud_block = {
+            "available": True,
+            "status": "live",
+            "total_usd": float(fusion_cloud_usd),
+            "hours": 24,
+            "source": "fusion:8150",
+        }
+    else:
+        cloud_block = {
+            "available": False,
+            "status": "unavailable",
+            "total_usd": None,
+            "hours": 24,
+            "source": "offline",
+        }
+
+    return {
+        "ok": True,
+        "local": local_data,
+        "cloud": cloud_block,
+        "aither_quota": {
+            "available": isinstance(aq_usage, dict) or isinstance(aq_limits, dict),
+            "usage": aq_usage,
+            "limits": aq_limits,
+        },
+        "fusion_usage": fus_usage if isinstance(fus_usage, dict) else {"available": False, "status": "unavailable"},
+    }
+
+
+def get_hotbar_swarm_telemetry(
+    home: Optional[Any] = None,
+    *,
+    fetcher: Optional[Any] = None,
+    timeout: float = 0.35,
+) -> Dict[str, Any]:
+    """Probe live microagent swarm lanes: microsec (:8240), awsh (:8362), awdive (:9452), fusion (:8150), edge workers."""
+    h = Path(home).expanduser().resolve() if home is not None else Path.home().resolve()
+    get_fn = fetcher if callable(fetcher) else (lambda u, t=timeout: _hotbar_http_json(u, timeout=t))
+
+    microsec = get_fn("http://127.0.0.1:8240/health", timeout)
+    awsh = get_fn("http://127.0.0.1:8362/sessions", timeout)
+    awdive = get_fn("http://127.0.0.1:9452/status", timeout)
+    fusion = get_fn("http://127.0.0.1:8150/health", timeout)
+
+    # Edge workers config (never fabricate live status if offline)
+    edge_cfg_p = h / ".aither" / "edge-workers.json"
+    edge_cfg: Dict[str, Any] = {}
+    if edge_cfg_p.is_file():
+        try:
+            d = json.loads(edge_cfg_p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(d, dict):
+                edge_cfg = d
+        except Exception:
+            pass
+    s100k_url = str(edge_cfg.get("swarm100k_url") or os.environ.get("AITHER_SWARM100K_URL") or "").strip()
+    s10k_url = str(edge_cfg.get("swarm10k_url") or os.environ.get("AITHER_SWARM10K_URL") or "").strip()
+    fairies_url = str(edge_cfg.get("fairies_url") or os.environ.get("AITHER_FAIRIES_URL") or "").strip()
+
+    s100k_res = get_fn(f"{s100k_url.rstrip('/')}/health", timeout) if s100k_url else None
+    s10k_res = get_fn(f"{s10k_url.rstrip('/')}/health", timeout) if s10k_url else None
+
+    return {
+        "ok": True,
+        "microsec": {"available": isinstance(microsec, dict), "endpoint": "http://127.0.0.1:8240", "data": microsec},
+        "awsh": {
+            "available": isinstance(awsh, dict),
+            "endpoint": "http://127.0.0.1:8362",
+            "sessions": len((awsh or {}).get("sessions") or []) if isinstance(awsh, dict) else 0,
+        },
+        "awdive": {"available": isinstance(awdive, dict), "endpoint": "http://127.0.0.1:9452", "data": awdive},
+        "fusion": {"available": isinstance(fusion, dict), "endpoint": "http://127.0.0.1:8150", "data": fusion},
+        "swarm100k": {"available": isinstance(s100k_res, dict), "configured": bool(s100k_url), "endpoint": s100k_url or "unconfigured"},
+        "swarm10k": {"available": isinstance(s10k_res, dict), "configured": bool(s10k_url), "endpoint": s10k_url or "unconfigured"},
+        "fairies_space": {"configured": bool(fairies_url), "endpoint": fairies_url or "https://fairies.space"},
+    }
+
+
+def dispatch_swarm_hook(
+    target: str,
+    *,
+    prompt: str = "",
+    context_envelope: Optional[Dict[str, Any]] = None,
+    poster: Optional[Any] = None,
+    home: Optional[Any] = None,
+    xdg_runtime_dir: Optional[Any] = None,
+    state_path: Optional[Path] = None,
+    timeout: float = 0.6,
+) -> Dict[str, Any]:
+    """Dispatch a microagent swarm action (`swarm100k`, `swarm10k`, `microsec`, `fusion`, `awsh`, `awdive`)."""
+    tgt = str(target or "").strip().lower()
+    valid_targets = ("swarm100k", "swarm10k", "microsec", "fusion", "awsh", "awdive")
+    if tgt not in valid_targets:
+        return {"ok": False, "target": tgt, "status": "invalid_target", "error": f"Unknown swarm target: {tgt}"}
+
+    h = Path(home).expanduser().resolve() if home is not None else Path.home().resolve()
+    env_doc: Optional[Dict[str, Any]] = None
+    if isinstance(context_envelope, dict):
+        env_doc = _ctx_env.sanitize_context_envelope(context_envelope) if _ctx_env is not None else dict(context_envelope)
+    elif _ctx_env is not None:
+        env_doc = _ctx_env.load_context_envelope(state_path=state_path, xdg_runtime_dir=xdg_runtime_dir, home=h)
+
+    edge_cfg_p = h / ".aither" / "edge-workers.json"
+    edge_cfg: Dict[str, Any] = {}
+    if edge_cfg_p.is_file():
+        try:
+            d = json.loads(edge_cfg_p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(d, dict):
+                edge_cfg = d
+        except Exception:
+            pass
+
+    endpoint_map = {
+        "microsec": "http://127.0.0.1:8240/v1/triage",
+        "fusion": "http://127.0.0.1:8150/v1/fusion/run",
+        "awsh": "http://127.0.0.1:8362/sessions",
+        "awdive": "http://127.0.0.1:9452/swarm",
+        "swarm100k": str(edge_cfg.get("swarm100k_url") or os.environ.get("AITHER_SWARM100K_URL") or "").strip(),
+        "swarm10k": str(edge_cfg.get("swarm10k_url") or os.environ.get("AITHER_SWARM10K_URL") or "").strip(),
+    }
+    url = endpoint_map[tgt]
+    if tgt in ("swarm100k", "swarm10k") and url and not url.endswith("/api/triage"):
+        url = f"{url.rstrip('/')}/api/triage"
+
+    if not url:
+        return {
+            "ok": False,
+            "target": tgt,
+            "status": "unconfigured",
+            "endpoint": "",
+            "error": f"Swarm target {tgt} endpoint is not configured",
+        }
+
+    body: Dict[str, Any] = {
+        "target": tgt,
+        "prompt": str(prompt or f"Triage active desktop context via {tgt}")[:800],
+        "source": "awnix-mmo-hotbar",
+    }
+    if env_doc is not None:
+        body["context_envelope"] = env_doc
+
+    post_fn = poster if callable(poster) else (lambda u, p, t=timeout: _hotbar_http_json(u, payload=p, timeout=t))
+    res = post_fn(url, body, timeout)
+    if isinstance(res, dict) and res.get("ok", True) is not False:
+        if _ctx_env is not None and env_doc is not None:
+            _ctx_env.append_step(
+                env_doc,
+                action=f"swarm:{tgt}",
+                target=tgt,
+                summary=body["prompt"][:120],
+                outcome="ok",
+                state_path=state_path,
+                xdg_runtime_dir=xdg_runtime_dir,
+                home=h,
+                persist=True,
+            )
+        return {"ok": True, "target": tgt, "status": "dispatched", "endpoint": url, "response": res}
+    return {
+        "ok": False,
+        "target": tgt,
+        "status": "offline",
+        "endpoint": url,
+        "error": f"Swarm endpoint {url} unreachable or returned error",
+    }
+
+
+def dispatch_context_slot(
+    slot: Dict[str, Any],
+    *,
+    envelope: Optional[Dict[str, Any]] = None,
+    awdive_url: str = "http://127.0.0.1:9452/drive",
+    user_sock: Optional[Path] = None,
+    contextd_url: str = "http://127.0.0.1:9447/events",
+    agent_do_runner: Optional[Any] = None,
+    http_poster: Optional[Any] = None,
+    sock_sender: Optional[Any] = None,
+    cmd_runner: Optional[Any] = None,
+    home: Optional[Any] = None,
+    xdg_runtime_dir: Optional[Any] = None,
+    state_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Dispatch a CONTEXT_DECKS / tier slot with `aither.context.v1` propagation and semantic/wtype fallback."""
+    s = dict(slot or {})
+    sid = str(s.get("id") or "ctx_slot")
+    lbl = str(s.get("label") or sid)
+    cmd = str(s.get("cmd") or "").strip()
+
+    if _ctx_env is not None:
+        env_doc = (
+            _ctx_env.sanitize_context_envelope(envelope)
+            if isinstance(envelope, dict)
+            else _ctx_env.build_context_envelope(
+                session_id="awnix-mmo-hotbar",
+                active_verb=sid,
+                home=home,
+                xdg_runtime_dir=xdg_runtime_dir,
+                state_path=state_path,
+                persist=True,
+            )
+        )
+    else:
+        env_doc = dict(envelope or {"schema": "aither.context.v1", "recent_steps": []})
+
+    # 1. Swarm hook slots
+    if s.get("swarm_target"):
+        sw_res = dispatch_swarm_hook(
+            str(s["swarm_target"]),
+            prompt=str(s.get("desc") or lbl),
+            context_envelope=env_doc,
+            poster=http_poster,
+            home=home,
+            xdg_runtime_dir=xdg_runtime_dir,
+            state_path=state_path,
+        )
+        return {"ok": bool(sw_res.get("ok")), "slot_id": sid, "label": lbl, "via": "swarm_hook", "swarm": sw_res, "context_envelope": env_doc}
+
+    # 2. Agent-Do / user.sock semantic dispatch
+    is_agent_slot = ("awnix-agent-do" in cmd) or bool(s.get("agent_prompt"))
+    if is_agent_slot:
+        prompt_txt = str(s.get("agent_prompt") or s.get("desc") or lbl)
+        if _ctx_env is not None:
+            _ctx_env.emit_context_to_bus(
+                env_doc,
+                user_sock=user_sock,
+                contextd_url=contextd_url,
+                awdive_url="",
+                xdg_runtime_dir=xdg_runtime_dir,
+                poster=http_poster,
+                sock_sender=sock_sender,
+            )
+        if callable(agent_do_runner):
+            res_ad = agent_do_runner(prompt_txt, env_doc)
+            ok_ad = bool(res_ad.get("ok", True)) if isinstance(res_ad, dict) else bool(res_ad)
+        else:
+            agent_bin = str(Path(__file__).resolve().parent / "awnix-agent-do")
+            if not Path(agent_bin).is_file():
+                agent_bin = os.path.expanduser("~/.local/bin/awnix-agent-do")
+            if callable(cmd_runner):
+                ok_ad = bool(cmd_runner([agent_bin, "--prompt", prompt_txt], env_doc))
+            else:
+                _launch(f"{agent_bin} --prompt {json.dumps(prompt_txt)}")
+                ok_ad = True
+        if _ctx_env is not None:
+            env_doc = _ctx_env.append_step(
+                env_doc,
+                action="hotbar_agent_do",
+                target=sid,
+                summary=prompt_txt[:140],
+                outcome="ok" if ok_ad else "error",
+                state_path=state_path,
+                xdg_runtime_dir=xdg_runtime_dir,
+                home=home,
+                persist=True,
+            )
+        return {"ok": ok_ad, "slot_id": sid, "label": lbl, "via": "agent_do", "context_envelope": env_doc}
+
+    # 3. Context-aware awdive dispatch for wtype / UI actions when awdive is reachable
+    is_wtype = cmd.startswith("wtype ")
+    if (s.get("awdive_action") or is_wtype) and awdive_url:
+        post_fn = http_poster if callable(http_poster) else (lambda u, p, t=0.25: _hotbar_http_json(u, payload=p, timeout=t))
+        ad_payload = {
+            "goal": str(s.get("awdive_action") or s.get("desc") or lbl),
+            "slot_id": sid,
+            "context_envelope": env_doc,
+        }
+        ad_res = post_fn(awdive_url, ad_payload, 0.25)
+        if isinstance(ad_res, dict) and ad_res.get("ok") is True:
+            if _ctx_env is not None:
+                env_doc = _ctx_env.append_step(
+                    env_doc,
+                    action="hotbar_awdive",
+                    target=sid,
+                    summary=str(s.get("desc") or lbl)[:140],
+                    outcome="ok",
+                    state_path=state_path,
+                    xdg_runtime_dir=xdg_runtime_dir,
+                    home=home,
+                    persist=True,
+                )
+            return {"ok": True, "slot_id": sid, "label": lbl, "via": "awdive", "awdive": ad_res, "context_envelope": env_doc}
+
+    # 4. Standard / wtype fallback execution with bounded context step recording
+    if cmd:
+        if callable(cmd_runner):
+            ok_cmd = bool(cmd_runner(cmd, env_doc))
+        else:
+            _launch(cmd)
+            ok_cmd = True
+    else:
+        ok_cmd = False
+
+    via = "wtype_fallback" if is_wtype else "cmd"
+    if _ctx_env is not None:
+        env_doc = _ctx_env.append_step(
+            env_doc,
+            action=f"hotbar_{via}",
+            target=sid,
+            summary=str(s.get("desc") or lbl)[:140],
+            outcome="ok" if ok_cmd else "noop",
+            state_path=state_path,
+            xdg_runtime_dir=xdg_runtime_dir,
+            home=home,
+            persist=True,
+        )
+        _ctx_env.emit_context_to_bus(
+            env_doc,
+            user_sock=user_sock,
+            contextd_url=contextd_url,
+            awdive_url="",
+            xdg_runtime_dir=xdg_runtime_dir,
+            poster=http_poster,
+            sock_sender=sock_sender,
+        )
+    return {"ok": ok_cmd, "slot_id": sid, "label": lbl, "via": via, "context_envelope": env_doc}
 CFG_PATH = Path.home() / ".config/awnix/mmo-hotbar-v2.json"
 
 BAR_H = 56
@@ -1043,6 +1609,10 @@ ADAPTIVE_SKILL_POOL: List[Dict[str, Any]] = [
     {"id": "wing-copilot",  "icon": "\uf0e6", "color": "#38BDF8", "label": "Copilot",    "domains": ["code", "web", "files", "comms", "ops"], "base": 83, "desc": "Toggle live awcopilot browser & desktop agent rail", "cmd": "~/.local/bin/awnix-shell-mode copilot"},
     {"id": "awbeam",        "icon": "\uf108", "color": "#00E5FF", "label": "awbeam",     "domains": ["ops", "code", "files", "web", "comms"], "base": 86, "desc": "awbeam — 1-click AitherMesh Remote Desktop", "cmd": "~/.local/bin/awnix-remote connect"},
     {"id": "awcast",        "icon": "\uf519", "color": "#10B981", "label": "awcast",     "domains": ["ops", "comms", "code"],                 "base": 76, "desc": "awcast — Host Console & Screen Sharing", "cmd": "~/.local/bin/awnix-remote connect --webui"},
+    {"id": "swarm_triage",  "icon": "\uf0e7", "color": "#38BDF8", "label": "Swarm100K",  "domains": ["ops", "code", "web"],                   "base": 74, "desc": "Dispatch Swarm100K / Swarm10K zero-libc WASM microagent triage", "cmd": "~/.local/bin/awnix-mmo-hotbar swarm-dispatch swarm100k", "swarm_target": "swarm100k"},
+    {"id": "microsec_shield","icon": "\uf3ed","color": "#34D399", "label": "MicroSec",   "domains": ["ops", "code"],                          "base": 75, "desc": "Trigger awzeal-microsec (:8240) policy & safety triage", "cmd": "~/.local/bin/awnix-mmo-hotbar swarm-dispatch microsec", "swarm_target": "microsec"},
+    {"id": "fusion_router", "icon": "\uf542", "color": "#C084FC", "label": "Fusion",     "domains": ["code", "ops", "web"],                   "base": 75, "desc": "Route task across local/mesh Fusion (:8150) swarm", "cmd": "~/.local/bin/awnix-mmo-hotbar swarm-dispatch fusion", "swarm_target": "fusion"},
+    {"id": "quota_hud",     "icon": "\uf201", "color": "#FACC15", "label": "QuotaHUD",   "domains": ["ops", "code"],                          "base": 72, "desc": "Inspect local $0 token rate & cloud spend quotas", "cmd": "~/.local/bin/awnix-mmo-hotbar quota-status"},
 ]
 
 # Left Wing (3 slots/page, scrollable vertically & horizontally, customizable via Middle-click / Shift+Right-click)
@@ -1988,8 +2558,10 @@ def _launch(cmd: str, match_hint: str = "") -> None:
         threading.Thread(target=invoke_mcp_ui_action, args=(cmd,), daemon=True).start()
         return
     if cmd == "awnix-mmo-hotbar --toggle-left" or cmd.endswith("awnix-mmo-hotbar --toggle-left"):
+        import shlex as _shlex
+        _sm_bin = _shlex.quote(_resolve_bin("awnix-shell-mode"))
         subprocess.Popen(
-            ["bash", "-lc", "curl -fsS -X POST http://127.0.0.1:47935/left/toggle || ~/.local/bin/awnix-shell-mode toggle"],
+            ["bash", "-lc", f"curl -fsS -X POST http://127.0.0.1:47935/left/toggle || {_sm_bin} toggle"],
             env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
         )
         return
@@ -3299,8 +3871,8 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
         "active_win_class": "",
         "adaptive_skills": _ranked_adaptive_skills("web"),
         "adaptive_mode": _init_adaptive,
-        "adaptive_context_deck": bool(adaptive_deck) or (_current_ui_shell() == "uprizeos" and adaptive_deck),
-        "adaptive_deck_ctrl": AdaptiveDeckController(),
+        "adaptive_context_deck": bool(adaptive_deck),
+        "adaptive_deck_ctrl": AdaptiveDeckController(os_tier=(_ctx_env.resolve_os_tier() if _ctx_env is not None else None)),
         "dock_mode": _init_dock_mode,
         "current_edge": _init_edge,
         "last_edge_switch_ts": 0.0,
@@ -4500,13 +5072,16 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
             if bool(mag_st.get("active")) and not bool(state.get("magnify_deck_bypass")):
                 mag_slots = build_magnify_deck_slots(mag_st)
                 act_m = mag_slots[idx]["action"]
-                mag_bin = str(Path.home() / ".local/bin/awnix-magnify")
-                subprocess.Popen(
-                    [mag_bin, act_m],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
+                mag_bin = _resolve_bin("awnix-magnify")
+                if Path(mag_bin).is_file() or shutil.which(mag_bin):
+                    subprocess.Popen(
+                        [mag_bin, act_m],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                else:
+                    _osd("Magnify", f"awnix-magnify not found ({act_m})")
                 return
             act_st = state.get("activity_state") if isinstance(state.get("activity_state"), dict) else _read_activity_state()
             if bool(act_st.get("active")) and not bool(state.get("activity_deck_bypass")):
@@ -4544,9 +5119,9 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
                 return
             if bool(state.get("adaptive_context_deck")):
                 asl = state["adaptive_deck_ctrl"].slot(idx)
-                if asl and asl.get("cmd"):
+                if asl and (asl.get("cmd") or asl.get("agent_prompt") or asl.get("swarm_target")):
                     _record_hotbar_use(str(asl.get("id") or f"ctx_{idx}"), str(asl.get("label") or ""), 1.0)
-                    _launch(str(asl["cmd"]))
+                    dispatch_context_slot(asl)
                 _render()
                 return
             layer = state["layer"]
@@ -4796,8 +5371,9 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
             _osd("⬆ Restored Window", str(target.get("title") or target.get("class") or "App")[:48])
 
         def _pin_active_to_slot(idx: int) -> None:
+            idx = int(idx) if 0 <= int(idx) < 10 else 0
             meta = LEVEL_META[state["layer"] - 1]
-            page_key = meta["key"] if meta["kind"] != "dock" else "apps1"
+            page_key = meta["key"] if meta["key"] in cfg else "apps1"
             try:
                 aw = json.loads(_hyprctl("activewindow", "-j") or "{}")
             except Exception:
@@ -4862,6 +5438,29 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
             pop.popup()
 
         def _right_click_slot(idx: int) -> None:
+            idx = max(0, min(9, int(idx)))
+            mag_st = state.get("magnify_state") if isinstance(state.get("magnify_state"), dict) else _read_magnify_state()
+            if bool(mag_st.get("active")) and not bool(state.get("magnify_deck_bypass")):
+                mag_slots = build_magnify_deck_slots(mag_st)
+                ms = mag_slots[idx] if idx < len(mag_slots) else {}
+                _osd(f"🔍 {ms.get('label') or f'F{idx + 1}'}", str(ms.get("desc") or "Magnify deck action"))
+                return
+            act_st = state.get("activity_state") if isinstance(state.get("activity_state"), dict) else _read_activity_state()
+            if bool(act_st.get("active")) and not bool(state.get("activity_deck_bypass")):
+                act_slots = build_activity_deck_slots(act_st)
+                asl = act_slots[idx] if idx < len(act_slots) else {}
+                _osd(f"✦ {asl.get('label') or f'F{idx + 1}'}", str(asl.get("desc") or "Activity ring slot"))
+                return
+            a2ui_deck = state.get("a2ui_projected_deck")
+            if isinstance(a2ui_deck, dict):
+                a2_slots = a2ui_deck.get("slots") or []
+                a2_it = a2_slots[idx] if idx < len(a2_slots) else {}
+                _osd(f"✦ {a2_it.get('label') or f'F{idx + 1}'}", str(a2_it.get("desc") or "AI Window action"))
+                return
+            if bool(state.get("adaptive_context_deck")):
+                asl = state["adaptive_deck_ctrl"].slot(idx) or {}
+                _osd(f"▲ {asl.get('label') or f'F{idx + 1}'}", str(asl.get("desc") or "Adaptive action slot"))
+                return
             meta = LEVEL_META[state["layer"] - 1]
             if meta["kind"] in ("adaptive_skills", "skills_packs"):
                 ranked = state.get("adaptive_skills") or _ranked_adaptive_skills(state.get("active_domain", "web"))
@@ -4876,15 +5475,15 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
                     _launch(it.get("cmd", ""), match_hint=str(it.get("match") or ""))
             elif meta["kind"] == "dock":
                 entries = _get_dock_page(state["layer"])
-                ent = entries[idx]
+                ent = entries[idx] if idx < len(entries) else None
                 if ent and ent.get("address"):
                     _hyprctl("dispatch", "closewindow", f"address:{ent['address']}")
                     _refresh_clients()
             else:
                 if state["layer"] == SMART_APPS_LAYER:
-                    cur_items = state.get("smart_layer1") or cfg[meta["key"]]
+                    cur_items = state.get("smart_layer1") or cfg.get(meta["key"]) or []
                 else:
-                    cur_items = cfg[meta["key"]]
+                    cur_items = cfg.get(meta["key"]) or []
                 it = cur_items[idx] if idx < len(cur_items) else {}
                 m = str(it.get("match") or "").strip().lower()
                 c_str = str(it.get("cmd") or "").strip().lower()
@@ -5044,7 +5643,8 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
                     picked = max(0, min(9, int((cx - sx0) * 10 / max(1.0, sw0))))
             if picked is not None:
                 state["selected"] = picked
-            idx = state["selected"]
+            idx = state["selected"] if 0 <= state["selected"] < 10 else 0
+            state["selected"] = idx
             _flash_slot(idx)
             meta = LEVEL_META[state["layer"] - 1]
             if meta["kind"] in ("adaptive_skills", "skills_packs"):
@@ -5058,9 +5658,13 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
                     _record_skill_use(str(it.get("id") or it.get("label")), str(it.get("label") or ""), str(state.get("active_domain") or "web"))
                     state["adaptive_skills"] = _ranked_adaptive_skills(str(state.get("active_domain") or "web"))
                     _launch(it.get("cmd", ""), match_hint=str(it.get("match") or ""))
+                    lbl_sk = str(it.get("label") or f"F{idx + 1}")
+                    _osd("⬆ Opened", f"{lbl_sk} ({meta['code']})")
+                    return {"ok": True, "label": lbl_sk, "slot": idx + 1, "via": meta["kind"]}
+                return {"ok": False, "error": "empty slot", "slot": idx + 1}
             elif meta["kind"] == "dock":
                 entries = _get_dock_page(state["layer"])
-                ent = entries[idx]
+                ent = entries[idx] if idx < len(entries) else None
                 if ent and ent.get("kind") == "workspace":
                     _hyprctl("dispatch", "workspace", str(ent["ws"]))
                     return {"ok": True, "workspace": ent["ws"], "slot": idx + 1}
@@ -5079,7 +5683,8 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
                     return {"ok": True, "summoned": lbl, "slot": idx + 1, "ws": active_ws}
                 return {"ok": False, "error": "empty slot", "slot": idx + 1}
             _activate_slot(idx)
-            lbl = cfg[meta["key"]][idx].get("label", f"F{idx + 1}")
+            page_items = cfg.get(meta["key"]) or []
+            lbl = (page_items[idx].get("label") if idx < len(page_items) else None) or f"F{idx + 1}"
             _osd("⬆ Opened", f"{lbl} ({meta['code']})")
             return {"ok": True, "activated": idx + 1, "label": lbl}
 
@@ -5128,7 +5733,9 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
                 cnt = _recall_all_docked()
                 return {"ok": True, "restored": cnt, "layer": state["layer"], "levels": NUM_LEVELS, "docked_count": len(state["docked"])}
             elif act == "pin-active":
-                _pin_active_to_slot(state["selected"])
+                idx_pin = state["selected"] if 0 <= state["selected"] < 10 else 0
+                _pin_active_to_slot(idx_pin)
+                return {"ok": True, "pinned_slot": idx_pin + 1}
             elif act == "wing-scroll":
                 val = str(cmd.get("value") or "left:next").strip().lower()
                 side, _, direc = val.partition(":")
@@ -5186,6 +5793,35 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
                 state["adaptive_deck_ctrl"].set_context(str(cmd.get("value") or "desktop"))
                 state["adaptive_context_deck"] = True
                 _render()
+            elif act == "adaptive-tier":
+                tier_val = str(cmd.get("value") or "").strip() or (_ctx_env.resolve_os_tier() if _ctx_env is not None else "aitheros")
+                deck = state["adaptive_deck_ctrl"].set_os_tier(tier_val)
+                state["adaptive_context_deck"] = True
+                _render()
+                return {"ok": True, "os_tier": state["adaptive_deck_ctrl"].os_tier, "deck": deck}
+            elif act == "deck-status":
+                return {"ok": True, "adaptive_context_deck": bool(state.get("adaptive_context_deck")), "deck": state["adaptive_deck_ctrl"].current_deck(), "controller": state["adaptive_deck_ctrl"].status()}
+            elif act == "quota-status":
+                return get_hotbar_quota_telemetry()
+            elif act == "swarm-status":
+                return get_hotbar_swarm_telemetry()
+            elif act == "swarm-dispatch":
+                raw_sv = str(cmd.get("value") or "").strip()
+                sparts = raw_sv.split(None, 1)
+                stgt = sparts[0] if sparts else ""
+                sprm = sparts[1] if len(sparts) > 1 else ""
+                return dispatch_swarm_hook(stgt, prompt=sprm)
+            elif act == "context-sync":
+                if _ctx_env is not None:
+                    env_doc = _ctx_env.build_context_envelope(
+                        session_id="awnix-mmo-hotbar",
+                        os_tier=state["adaptive_deck_ctrl"].os_tier,
+                        active_verb=state["adaptive_deck_ctrl"].active_context,
+                        persist=True,
+                    )
+                    bus_res = _ctx_env.emit_context_to_bus(env_doc)
+                    return {"ok": True, "envelope": env_doc, "bus": bus_res}
+                return {"ok": False, "error": "awnix_context_envelope unavailable"}
             elif act == "magnify_update":
                 m_active = bool(cmd.get("active", False))
                 state["magnify_state"] = {
@@ -5292,13 +5928,16 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
                 if norm_q.startswith("magnify:"):
                     mag_act = norm_q.split(":", 1)[1].strip()
                     if mag_act in ("out", "cycle", "in", "loupe", "size", "freeze", "read", "copy", "ask_ai", "reset", "toggle"):
-                        subprocess.Popen(
-                            [str(Path.home() / ".local/bin/awnix-magnify"), mag_act],
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            start_new_session=True,
-                        )
-                        return {"ok": True, "label": f"Magnify {mag_act}", "via": "magnify"}
+                        mag_bin = _resolve_bin("awnix-magnify")
+                        if Path(mag_bin).is_file() or shutil.which(mag_bin):
+                            subprocess.Popen(
+                                [mag_bin, mag_act],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                start_new_session=True,
+                            )
+                            return {"ok": True, "label": f"Magnify {mag_act}", "via": "magnify"}
+                        return {"ok": False, "error": "awnix-magnify not found", "via": "magnify"}
                 # 2) Direct F1..F10 slot reference
                 m_f = re.fullmatch(r"f\s*([1-9]|10)", norm_q)
                 if m_f:
@@ -5529,13 +6168,44 @@ def _direct_invoke_slot_fallback(query: str) -> Dict[str, Any]:
     if norm_q.startswith("magnify:"):
         mag_act = norm_q.split(":", 1)[1].strip()
         if mag_act in ("out", "cycle", "in", "loupe", "size", "freeze", "read", "copy", "ask_ai", "reset", "toggle"):
-            subprocess.Popen(
-                [str(Path.home() / ".local/bin/awnix-magnify"), mag_act],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-            return {"ok": True, "label": f"Magnify {mag_act}", "via": "direct_magnify"}
+            mag_bin = _resolve_bin("awnix-magnify")
+            if Path(mag_bin).is_file() or shutil.which(mag_bin):
+                subprocess.Popen(
+                    [mag_bin, mag_act],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                return {"ok": True, "label": f"Magnify {mag_act}", "via": "direct_magnify"}
+            return {"ok": False, "error": "awnix-magnify not found", "via": "direct_magnify"}
+    cur_tier = _normalize_hotbar_os_tier(_ctx_env.resolve_os_tier() if _ctx_env is not None else _current_ui_shell())
+    if cur_tier:
+        for ov_src in (TIER_CONTEXT_OVERRIDES, TIER_CONTEXT_PAGE2_OVERRIDES):
+            for ov_map in (ov_src.get(cur_tier) or {}).values():
+                for ov_slot in ov_map.values():
+                    oid = str(ov_slot.get("id") or "").lower()
+                    olbl = re.sub(r"[^a-z0-9]+", "", str(ov_slot.get("label") or "").lower())
+                    if norm_q == oid or norm_compact == re.sub(r"[^a-z0-9]+", "", oid) or (olbl and norm_compact == olbl):
+                        res = dispatch_context_slot(ov_slot)
+                        return {"ok": bool(res.get("ok", True)), "label": str(ov_slot.get("label") or oid), "via": "direct_tier_override"}
+    for ctx_name, pages in CONTEXT_DECKS.items():
+        for p_idx in range(len(pages)):
+            deck = get_adaptive_context_deck(ctx_name, page=p_idx, os_tier=cur_tier)
+            for it in deck.get("slots") or []:
+                iid = str(it.get("id") or "").lower()
+                ilbl = re.sub(r"[^a-z0-9]+", "", str(it.get("label") or "").lower())
+                if norm_q == iid or norm_compact == re.sub(r"[^a-z0-9]+", "", iid) or (ilbl and norm_compact == ilbl):
+                    res = dispatch_context_slot(it)
+                    return {"ok": bool(res.get("ok", True)), "label": str(it.get("label") or iid), "via": "direct_context_deck"}
+    for ov_src in (TIER_CONTEXT_OVERRIDES, TIER_CONTEXT_PAGE2_OVERRIDES):
+        for tier_map in ov_src.values():
+            for ov_map in tier_map.values():
+                for ov_slot in ov_map.values():
+                    oid = str(ov_slot.get("id") or "").lower()
+                    olbl = re.sub(r"[^a-z0-9]+", "", str(ov_slot.get("label") or "").lower())
+                    if norm_q == oid or norm_compact == re.sub(r"[^a-z0-9]+", "", oid) or (olbl and norm_compact == olbl):
+                        res = dispatch_context_slot(ov_slot)
+                        return {"ok": bool(res.get("ok", True)), "label": str(ov_slot.get("label") or oid), "via": "direct_tier_override"}
     for sk in ADAPTIVE_SKILL_POOL:
         sid = str(sk.get("id") or "").lower()
         slbl = re.sub(r"[^a-z0-9]+", "", str(sk.get("label") or "").lower())
@@ -5565,6 +6235,28 @@ def main(argv: List[str]) -> int:
     if act == "--toggle-left":
         _launch("~/.local/bin/awnix-shell-mode left-mode toggle")
         return 0
+    if act == "quota-status":
+        q = get_hotbar_quota_telemetry()
+        print(json.dumps(q, indent=2))
+        return 0 if q.get("ok") else 1
+    if act == "swarm-status":
+        sw = get_hotbar_swarm_telemetry()
+        print(json.dumps(sw, indent=2))
+        return 0 if sw.get("ok") else 1
+    if act == "swarm-dispatch":
+        tgt = clean_argv[2] if len(clean_argv) >= 3 else ""
+        prm = " ".join(clean_argv[3:]) if len(clean_argv) >= 4 else ""
+        dr = dispatch_swarm_hook(tgt, prompt=prm)
+        print(json.dumps(dr, indent=2))
+        return 0 if dr.get("ok") else 1
+    if act == "context-sync":
+        if _ctx_env is not None:
+            env_doc = _ctx_env.build_context_envelope(session_id="awnix-mmo-hotbar", persist=True)
+            bus_res = _ctx_env.emit_context_to_bus(env_doc)
+            print(json.dumps({"ok": True, "envelope": env_doc, "bus": bus_res}, indent=2))
+            return 0
+        print(json.dumps({"ok": False, "error": "awnix_context_envelope unavailable"}))
+        return 1
     payload: Dict[str, Any] = {"action": act}
     if len(clean_argv) >= 3:
         payload["value"] = clean_argv[2]
@@ -5580,6 +6272,17 @@ def main(argv: List[str]) -> int:
         print(json.dumps(res))
         return 1
     if res is None:
+        if act == "deck-status":
+            tier = _ctx_env.resolve_os_tier() if _ctx_env is not None else None
+            aw = read_active_window_context()
+            ctrl = AdaptiveDeckController(initial_context=aw.get("context", "desktop"), os_tier=tier)
+            print(json.dumps({"ok": True, "daemon": "offline", "deck": ctrl.current_deck(), "controller": ctrl.status()}, indent=2))
+            return 0
+        if act == "adaptive-tier":
+            tier = str(payload.get("value") or "").strip() or (_ctx_env.resolve_os_tier() if _ctx_env is not None else "aitheros")
+            ctrl = AdaptiveDeckController(os_tier=tier)
+            print(json.dumps({"ok": True, "daemon": "offline", "os_tier": ctrl.os_tier, "deck": ctrl.current_deck()}, indent=2))
+            return 0
         if act in ("send-active", "send-all", "recall", "recall-all"):
             fb = _direct_dock_action(act, target_addr=target_addr)
             print(json.dumps(fb))

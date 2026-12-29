@@ -1,0 +1,452 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src data: file:;" />
+<title>HomeOS — Sovereign Family Seed</title>
+<link rel="stylesheet" href="./darkglass-theme.css" />
+<link rel="stylesheet" href="./shared/win-controls.css" />
+<script src="./shared/win-controls.js"></script>
+<style>
+  :root {
+    --bg-deep: #0A0604;
+    --bg-base: #140C08;
+    --bg-surface: #1C110C;
+    --accent-primary: #FF8950;
+    --accent-secondary: #F59E0B;
+    --text-primary: #FDF4EE;
+    --text-secondary: #D4B5A3;
+    --text-muted: #9C7D6B;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; width: 100%; height: 100%; max-height: 100vh; overflow: hidden;
+    background: var(--bg-deep); color: var(--text-primary); user-select: none;
+    font: 13px/1.45 var(--font-sans, "Inter", system-ui, sans-serif);
+  }
+  .shell {
+    display: flex; flex-direction: column; height: 100%; max-height: 100vh; overflow-y: auto;
+    padding: 14px; gap: 11px;
+    border: 1px solid rgba(255, 137, 80, 0.34);
+    background: radial-gradient(circle at top right, rgba(255, 137, 80, 0.14), transparent 48%), linear-gradient(180deg, var(--bg-base) 0%, var(--bg-deep) 100%);
+  }
+  .shell::-webkit-scrollbar { width: 5px; }
+  .shell::-webkit-scrollbar-thumb { background: rgba(255, 137, 80, 0.25); border-radius: 4px; }
+  .hdr {
+    display: flex; align-items: center; gap: 10px;
+    -webkit-app-region: drag;
+  }
+  .hdr button { -webkit-app-region: no-drag; }
+  .logo {
+    width: 36px; height: 36px; border-radius: 12px;
+    background: rgba(255, 137, 80, 0.18);
+    border: 1px solid rgba(255, 137, 80, 0.45);
+    color: var(--accent-primary); font-size: 18px; font-weight: 700;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .title-col { flex: 1; min-width: 0; }
+  .title { font-weight: 700; font-size: 15px; color: var(--text-primary); }
+  .sub { font-size: 11px; color: var(--text-muted); }
+  .badge-sovereign {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 5px 10px; border-radius: 999px;
+    background: rgba(245, 158, 11, 0.14);
+    border: 1px solid rgba(245, 158, 11, 0.42);
+    color: #FBBF24;
+    font: 600 10.5px/1 "JetBrains Mono", "Consolas", monospace;
+    white-space: nowrap;
+  }
+  button {
+    all: unset; box-sizing: border-box; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    transition: background 90ms ease, border-color 90ms ease, color 90ms ease;
+  }
+  .icon-btn {
+    width: 28px; height: 28px; border-radius: 8px;
+    border: 1px solid rgba(255, 137, 80, 0.24);
+    background: rgba(28, 17, 12, 0.9); color: var(--text-secondary); font-size: 13px;
+  }
+  .icon-btn:hover { color: #FFF; border-color: rgba(255, 137, 80, 0.65); }
+  .panel {
+    background: rgba(20, 12, 8, 0.92);
+    border: 1px solid rgba(255, 137, 80, 0.22);
+    border-radius: 12px; padding: 11px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .sec-hdr {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font: 700 10px/1 "JetBrains Mono", "Consolas", monospace;
+    letter-spacing: 0.7px; color: var(--text-muted); text-transform: uppercase;
+  }
+  .seed-row { display: flex; gap: 7px; }
+  input {
+    flex: 1; min-width: 0; height: 34px; padding: 0 11px;
+    border-radius: 9px; border: 1px solid rgba(255, 137, 80, 0.28);
+    background: #0D0705; color: var(--text-primary); font: inherit; outline: none;
+  }
+  input:focus { border-color: var(--accent-primary); }
+  .btn-warm {
+    height: 34px; padding: 0 13px; border-radius: 9px;
+    background: rgba(255, 137, 80, 0.20);
+    border: 1px solid rgba(255, 137, 80, 0.56);
+    color: #FFB088; font-weight: 700; font-size: 12px; white-space: nowrap;
+  }
+  .btn-warm:hover { background: rgba(255, 137, 80, 0.32); color: #FFF; }
+  .btn-soft {
+    height: 28px; padding: 0 10px; border-radius: 8px;
+    background: rgba(28, 17, 12, 0.95);
+    border: 1px solid rgba(255, 137, 80, 0.22);
+    color: var(--text-secondary); font-size: 11px; font-weight: 600;
+  }
+  .btn-soft:hover { border-color: rgba(255, 137, 80, 0.55); color: var(--text-primary); }
+  .btn-soft.active {
+    background: rgba(255, 137, 80, 0.18);
+    border-color: rgba(255, 137, 80, 0.58);
+    color: #FF8950;
+  }
+  .chip-row { display: flex; flex-wrap: wrap; gap: 6px; }
+  .cards-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(175px, 1fr)); gap: 8px;
+  }
+  .seed-card {
+    background: #140C08;
+    border: 1px solid rgba(255, 137, 80, 0.24);
+    border-radius: 10px; padding: 9px 10px;
+    display: flex; flex-direction: column; gap: 5px;
+    user-select: text;
+  }
+  .seed-card-top {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  }
+  .seed-tag {
+    font: 700 9.5px/1 "JetBrains Mono", "Consolas", monospace;
+    color: var(--accent-secondary);
+    background: rgba(245, 158, 11, 0.14);
+    border: 1px solid rgba(245, 158, 11, 0.35);
+    border-radius: 999px; padding: 2px 7px;
+  }
+  .seed-title { font-weight: 700; font-size: 12.5px; color: var(--text-primary); }
+  .seed-body { font-size: 11.5px; color: var(--text-secondary); line-height: 1.4; }
+  .seed-actions { display: flex; gap: 6px; margin-top: 2px; }
+  .launch-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; }
+  .launch-tile {
+    padding: 8px 6px; border-radius: 9px; flex-direction: column; gap: 3px;
+    background: #140C08; border: 1px solid rgba(255, 137, 80, 0.22);
+    color: var(--text-primary); font-size: 11px; font-weight: 600; text-align: center;
+  }
+  .launch-tile:hover { background: #1E120C; border-color: rgba(255, 137, 80, 0.56); }
+  .launch-ic { font-size: 15px; color: var(--accent-primary); }
+  .status-line { font-size: 11px; color: var(--text-muted); min-height: 15px; }
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="hdr">
+    <div class="logo">✿</div>
+    <div class="title-col">
+      <div class="title">HomeOS · Sovereign Seed</div>
+      <div class="sub">Calm family workspace · local-first memory &amp; voice</div>
+    </div>
+    <div class="badge-sovereign" id="sovereignBadge">$0 Local Sovereign</div>
+    <button class="icon-btn" id="closeBtn" title="Hide HomeOS">—</button>
+  </div>
+
+  <div class="panel">
+    <div class="sec-hdr">
+      <span>SEED-TO-CARD WORKSPACE</span>
+      <span id="cardCountLbl">0 cards</span>
+    </div>
+    <div class="seed-row">
+      <input id="seedInput" type="text" placeholder="Plant a seed idea (e.g. Weekly family dinner plan, June budget, Kid study log)…" autocomplete="off" />
+      <button class="btn-warm" id="growBtn">Grow Card</button>
+    </div>
+    <div class="chip-row">
+      <button class="btn-soft" id="plantStarterBtn">✿ Plant Starter Family Spaces</button>
+      <button class="btn-soft" id="tidyBtn">Tidy Layout</button>
+      <button class="btn-soft" id="speakSummaryBtn">◉ Speak Summary</button>
+      <button class="btn-soft" id="resetSeedsBtn">Reset</button>
+    </div>
+    <div class="chip-row" id="filterRow">
+      <button class="btn-soft active" data-filter="all">All</button>
+      <button class="btn-soft" data-filter="Recipes">Recipes</button>
+      <button class="btn-soft" data-filter="Invoices">Invoices</button>
+      <button class="btn-soft" data-filter="Study">Study</button>
+      <button class="btn-soft" data-filter="Budget">Budget</button>
+      <button class="btn-soft" data-filter="Journal">Journal</button>
+    </div>
+    <div class="cards-grid" id="cardsGrid"></div>
+    <div class="status-line" id="statusLine">Local-first HomeOS ready.</div>
+  </div>
+
+  <div class="panel">
+    <div class="sec-hdr">
+      <span>FAMILY CONSENT &amp; PRIVACY</span>
+      <span id="consentStateLbl">Owner Guard</span>
+    </div>
+    <div class="chip-row">
+      <button class="btn-soft" id="consentCalendarBtn" data-consent="calendar_read_only">Calendar RO: OFF</button>
+      <button class="btn-soft" id="consentMailBtn" data-consent="mail_read_only">Mail RO: OFF</button>
+      <button class="btn-soft" id="consentVoiceBtn" data-consent="continuous_voice">Calm Voice Loop: OFF</button>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="sec-hdr"><span>CALM QUICK LAUNCH</span><span>Sovereign Apps</span></div>
+    <div class="launch-grid">
+      <button class="launch-tile" data-cmd="app.aitherone"><span class="launch-ic">◇</span><span>One</span></button>
+      <button class="launch-tile" data-cmd="app.strata"><span class="launch-ic">◫</span><span>Strata</span></button>
+      <button class="launch-tile" data-cmd="app.mail"><span class="launch-ic">✉</span><span>Mail</span></button>
+      <button class="launch-tile" data-cmd="talk.toggle"><span class="launch-ic">◉</span><span>Talk</span></button>
+      <button class="launch-tile" data-cmd="shell.system"><span class="launch-ic">⚙</span><span>Control Center</span></button>
+    </div>
+  </div>
+</div>
+<script>
+(() => {
+  const api = window.aitherShell || {};
+  const STORAGE_KEY = "aither.homeos.seed_cards.v1";
+  const STARTER_SPACES = [
+    { id: "starter-recipes", space: "Recipes", title: "Recipes", summary: "Weeknight meals, pantry list & family favorites stored locally.", cmd: "app.aitherone" },
+    { id: "starter-invoices", space: "Invoices", title: "Invoices", summary: "Household utilities, receipts & due dates with private Strata archive.", cmd: "app.strata" },
+    { id: "starter-study", space: "Study", title: "Study", summary: "Homework planner, reading notes & calm timer check-ins.", cmd: "app.aitherone" },
+    { id: "starter-budget", space: "Budget", title: "Budget", summary: "Monthly family savings goals and zero-cloud expense ledger.", cmd: "app.aitherone" },
+    { id: "starter-journal", space: "Journal", title: "Journal", summary: "Evening reflections, milestones & voice-captured family notes.", cmd: "note.new" },
+  ];
+
+  let cards = [];
+  let activeFilter = "all";
+  let consentState = { calendar_read_only: false, mail_read_only: false, continuous_voice: false };
+
+  function setStatus(msg) {
+    const el = document.getElementById("statusLine");
+    if (el) el.textContent = String(msg || "");
+  }
+
+  function loadCards() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
+      if (Array.isArray(raw)) cards = raw.filter((c) => c && typeof c === "object");
+    } catch {
+      cards = [];
+    }
+    if (!cards.length) cards = STARTER_SPACES.slice();
+  }
+
+  function saveCards() {
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(cards)); } catch {}
+    if (typeof api.saveNotes === "function") {
+      try {
+        const md = cards.map((c) => `- [${c.space || "Seed"}] **${c.title}**: ${c.summary}`).join("\n");
+        void api.saveNotes(`# HomeOS Family Spaces\n${md}\n`);
+      } catch {}
+    }
+  }
+
+  function classifySeedSpace(text) {
+    const t = String(text || "").toLowerCase();
+    if (/recipe|meal|dinner|cook|grocery|pantry/.test(t)) return "Recipes";
+    if (/invoice|bill|receipt|tax|utility/.test(t)) return "Invoices";
+    if (/study|homework|school|learn|exam|book/.test(t)) return "Study";
+    if (/budget|money|saving|expense|cost/.test(t)) return "Budget";
+    if (/journal|diary|note|memory|gratitude/.test(t)) return "Journal";
+    return "Journal";
+  }
+
+  function renderCards() {
+    const grid = document.getElementById("cardsGrid");
+    const countLbl = document.getElementById("cardCountLbl");
+    if (!grid) return;
+    const filtered = activeFilter === "all" ? cards : cards.filter((c) => c.space === activeFilter);
+    if (countLbl) countLbl.textContent = `${filtered.length} card${filtered.length === 1 ? "" : "s"}`;
+    grid.innerHTML = "";
+    if (!filtered.length) {
+      const empty = document.createElement("div");
+      empty.className = "seed-body";
+      empty.textContent = "No cards in this space yet — grow a seed above.";
+      grid.appendChild(empty);
+      return;
+    }
+    for (const card of filtered) {
+      const el = document.createElement("div");
+      el.className = "seed-card";
+
+      const top = document.createElement("div");
+      top.className = "seed-card-top";
+      const title = document.createElement("div");
+      title.className = "seed-title";
+      title.textContent = String(card.title || "Family Card");
+      const tag = document.createElement("span");
+      tag.className = "seed-tag";
+      tag.textContent = String(card.space || "Seed");
+      top.append(title, tag);
+
+      const body = document.createElement("div");
+      body.className = "seed-body";
+      body.textContent = String(card.summary || "");
+
+      const acts = document.createElement("div");
+      acts.className = "seed-actions";
+      const openBtn = document.createElement("button");
+      openBtn.className = "btn-soft";
+      openBtn.textContent = "Open";
+      openBtn.addEventListener("click", () => {
+        const targetCmd = card.cmd || "app.aitherone";
+        api.run?.(targetCmd);
+        setStatus(`Opened ${card.title} via ${targetCmd}.`);
+      });
+
+      const speakBtn = document.createElement("button");
+      speakBtn.className = "btn-soft";
+      speakBtn.textContent = "Speak";
+      speakBtn.addEventListener("click", () => {
+        const spoken = `${card.title}. ${card.summary}`;
+        api.run?.("voice.speak", { text: spoken });
+        setStatus(`Speaking summary for ${card.title}.`);
+      });
+      acts.append(openBtn, speakBtn);
+      el.append(top, body, acts);
+      grid.appendChild(el);
+    }
+  }
+
+  async function growSeed() {
+    const input = document.getElementById("seedInput");
+    const raw = String(input?.value || "").trim();
+    if (!raw) {
+      setStatus("Enter a seed phrase first.");
+      return;
+    }
+    if (input) input.value = "";
+    const space = classifySeedSpace(raw);
+    const title = raw.length > 36 ? `${raw.slice(0, 33)}…` : raw;
+    let summary = `Local HomeOS card planted in ${space}.`;
+    setStatus(`Growing "${title}" locally…`);
+    if (typeof api.ask === "function") {
+      try {
+        const reply = await api.ask(`Summarize this HomeOS family seed into one warm 14-word card description: ${raw}`, false);
+        if (typeof reply === "string" && reply.trim() && !/offline|unavailable/i.test(reply)) {
+          summary = reply.trim().slice(0, 140);
+        }
+      } catch {}
+    }
+    cards.unshift({ id: `seed-${Date.now()}`, space, title, summary, cmd: space === "Invoices" ? "app.strata" : "app.aitherone" });
+    saveCards();
+    renderCards();
+    setStatus(`Planted "${title}" into ${space}.`);
+  }
+
+  function renderConsentButtons() {
+    const map = [
+      ["consentCalendarBtn", "calendar_read_only", "Calendar RO"],
+      ["consentMailBtn", "mail_read_only", "Mail RO"],
+      ["consentVoiceBtn", "continuous_voice", "Calm Voice Loop"],
+    ];
+    for (const [id, key, label] of map) {
+      const btn = document.getElementById(id);
+      if (!btn) continue;
+      const on = Boolean(consentState[key]);
+      btn.classList.toggle("active", on);
+      btn.textContent = `${label}: ${on ? "ON" : "OFF"}`;
+    }
+  }
+
+  async function refreshSovereignBadge() {
+    const badge = document.getElementById("sovereignBadge");
+    try {
+      const [routeRes, quotaRes, snap] = await Promise.all([
+        api.getModelRoute?.().catch(() => null),
+        api.getQuotaStatus?.().catch(() => null),
+        api.mcSnapshot?.().catch(() => null),
+      ]);
+      const mode = routeRes?.routing_mode || quotaRes?.local?.routing_mode || "local_only";
+      const localCost = quotaRes?.local?.cost_usd === 0 ? "$0" : "$0";
+      if (badge) {
+        badge.textContent = mode === "local_only"
+          ? `${localCost} Local Sovereign · Private`
+          : `${localCost} Local Sovereign (${mode})`;
+      }
+      if (snap && snap.hearthConsent) {
+        consentState = { ...consentState, ...snap.hearthConsent };
+        renderConsentButtons();
+      }
+    } catch {}
+  }
+
+  document.getElementById("growBtn")?.addEventListener("click", () => void growSeed());
+  document.getElementById("seedInput")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") void growSeed();
+  });
+  document.getElementById("plantStarterBtn")?.addEventListener("click", () => {
+    const existingIds = new Set(cards.map((c) => c.id));
+    for (const st of STARTER_SPACES) {
+      if (!existingIds.has(st.id)) cards.push({ ...st });
+    }
+    saveCards();
+    renderCards();
+    setStatus("Starter family spaces planted (Recipes, Invoices, Study, Budget, Journal).");
+  });
+  document.getElementById("tidyBtn")?.addEventListener("click", () => {
+    cards.sort((a, b) => String(a.space || "").localeCompare(String(b.space || "")) || String(a.title || "").localeCompare(String(b.title || "")));
+    saveCards();
+    renderCards();
+    setStatus("Family cards tidied by space.");
+  });
+  document.getElementById("speakSummaryBtn")?.addEventListener("click", () => {
+    const summary = `HomeOS has ${cards.length} family cards ready across ${new Set(cards.map((c) => c.space)).size} spaces.`;
+    api.run?.("voice.speak", { text: summary });
+    setStatus(summary);
+  });
+  document.getElementById("resetSeedsBtn")?.addEventListener("click", () => {
+    cards = STARTER_SPACES.slice();
+    activeFilter = "all";
+    document.querySelectorAll("#filterRow [data-filter]").forEach((b) => b.classList.toggle("active", b.dataset.filter === "all"));
+    saveCards();
+    renderCards();
+    setStatus("Reset to starter family spaces.");
+  });
+  document.querySelectorAll("#filterRow [data-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      activeFilter = btn.dataset.filter || "all";
+      document.querySelectorAll("#filterRow [data-filter]").forEach((b) => b.classList.toggle("active", b === btn));
+      renderCards();
+    });
+  });
+  document.querySelectorAll("[data-consent]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const key = btn.getAttribute("data-consent");
+      const nextVal = !Boolean(consentState[key]);
+      consentState[key] = nextVal;
+      renderConsentButtons();
+      const res = await api.mcExec?.(`hearth.consent ${key}=${nextVal}`).catch(() => null);
+      if (res && res.ok === false) {
+        consentState[key] = !nextVal;
+        renderConsentButtons();
+        setStatus(res.output || res.error || "Consent update blocked.");
+      } else {
+        setStatus(`Updated ${key} = ${nextVal ? "ON" : "OFF"}.`);
+      }
+    });
+  });
+  document.querySelectorAll("[data-cmd]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const cmd = btn.getAttribute("data-cmd");
+      if (cmd) api.run?.(cmd);
+    });
+  });
+  if (typeof window.initAwnixWinControls === "function") {
+    window.initAwnixWinControls({
+      closeBtnSelector: "#closeBtn",
+      onClose: () => api.run?.("homeos.hide"),
+      bindCtrlW: false,
+    });
+  } else {
+    document.getElementById("closeBtn")?.addEventListener("click", () => api.run?.("homeos.hide"));
+  }
+
+  loadCards();
+  renderCards();
+  renderConsentButtons();
+  void refreshSovereignBadge();
+})();
+</script>
+</body>
+</html>

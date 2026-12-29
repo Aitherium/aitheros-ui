@@ -250,3 +250,49 @@ test("Pulse page spend card: honest when absent, money only from a real report",
   // spend.html really loads its page script (browser-internal serves only named scripts).
   assert.match(fs.readFileSync(path.join(__dirname, "spend.html"), "utf8"), /<script src="spend-page\.js"><\/script>/);
 });
+
+test("D2: createUnifiedQuotaClient combines local $0.00 telemetry with honest cloud USD status", async () => {
+  const { createUnifiedQuotaClient } = require("./spend-client.cjs");
+  const { createModelRouter } = require("./model-router.cjs");
+  const router = createModelRouter({ routingMode: "local_only", fusionPreset: "sovereign" });
+
+  // Offline / not-deployed cloud must stay honest (never fake $0.00 for cloud)
+  const offlineSpend = createSpendClient({ call: fakeCall(new Error("Unknown tool: cloud_spend")).call });
+  const q1 = createUnifiedQuotaClient({
+    spendClient: offlineSpend,
+    modelRouter: router,
+    env: { AITHER_TEST_OFFLINE: "1" },
+  });
+  const s1 = await q1.getStatus();
+  assert.equal(s1.schema, "aither.quota.v1");
+  assert.equal(s1.local.cost_usd, 0);
+  assert.equal(s1.local.sovereign, true);
+  assert.equal(s1.local.routing_mode, "local_only");
+  assert.equal(s1.cloud.ok, false);
+  assert.equal(s1.cloud.notDeployed, true);
+
+  // Live local usage + live cloud spend
+  const liveSpend = createSpendClient({ call: fakeCall(contract()).call });
+  const q2 = createUnifiedQuotaClient({
+    spendClient: liveSpend,
+    modelRouter: router,
+    fetchImpl: async (url) => {
+      if (url.includes("/v1/fusion/usage")) {
+        return { ok: true, json: async () => ({ local_tokens: 4200, local_requests: 19, tok_s: 64.5 }) };
+      }
+      if (url.includes("/quota/usage")) {
+        return { ok: true, json: async () => ({ remaining: 950, limit: 1000 }) };
+      }
+      return { ok: false, status: 404 };
+    },
+  });
+  const s2 = await q2.getStatus();
+  assert.equal(s2.local.cost_usd, 0);
+  assert.equal(s2.local.tokens, 4200);
+  assert.equal(s2.local.requests, 19);
+  assert.equal(s2.local.rate_tps, 64.5);
+  assert.equal(s2.local.quota_remaining, 950);
+  assert.equal(s2.local.quota_limit, 1000);
+  assert.equal(s2.cloud.ok, true);
+  assert.equal(s2.cloud.total_usd, 1.2345);
+});

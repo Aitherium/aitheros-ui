@@ -290,8 +290,111 @@ function createBudgetStore({ file, fsImpl = require("node:fs") } = {}) {
   };
 }
 
+function createUnifiedQuotaClient({
+  spendClient = null,
+  modelRouter = null,
+  fetchImpl = null,
+  endpoints = {},
+  env = process.env,
+  now = () => Date.now(),
+} = {}) {
+  const fusionUsageUrl = String(endpoints.fusionUsageUrl || env.AITHER_FUSION_USAGE_URL || "http://127.0.0.1:8150/v1/fusion/usage");
+  const quotaUsageUrl = String(endpoints.quotaUsageUrl || env.AITHER_QUOTA_USAGE_URL || "http://127.0.0.1:8139/quota/usage");
+  const isOffline = String(env.AITHER_TEST_OFFLINE || "") === "1" && typeof fetchImpl !== "function";
+  const fetcher = typeof fetchImpl === "function" ? fetchImpl : globalThis.fetch;
+
+  async function probeJson(url, timeoutMs = 1100) {
+    if (isOffline || typeof fetcher !== "function") return { ok: false, offline: isOffline };
+    const ctl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const t = ctl ? setTimeout(() => ctl.abort(), timeoutMs) : null;
+    try {
+      const res = await fetcher(url, {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        ...(ctl ? { signal: ctl.signal } : {}),
+      });
+      if (!res || !res.ok) return { ok: false, status: res?.status || 0 };
+      const data = typeof res.json === "function" ? await res.json() : null;
+      return { ok: Boolean(data && typeof data === "object"), data };
+    } catch (err) {
+      return { ok: false, error: String(err?.message || err || "unreachable") };
+    } finally {
+      if (t) clearTimeout(t);
+    }
+  }
+
+  async function getStatus({ hours = 24, fresh = false } = {}) {
+    const snap = modelRouter && typeof modelRouter.getSnapshot === "function" ? modelRouter.getSnapshot() : null;
+    const health = snap && snap.health && typeof snap.health === "object" ? snap.health : {};
+    const healthEntries = Object.values(health);
+    const localRequests = healthEntries.reduce((acc, h) => acc + num(h?.successes) + num(h?.failures), 0);
+    const healthyEndpoints = healthEntries.filter((h) => !h?.inCooldown).length;
+    const totalEndpoints = snap?.endpoints ? Object.keys(snap.endpoints).length : healthEntries.length;
+
+    const [fusionRes, quotaRes, cloudRes] = await Promise.all([
+      probeJson(fusionUsageUrl),
+      probeJson(quotaUsageUrl),
+      spendClient && typeof spendClient.report === "function"
+        ? spendClient.report(hours, { fresh }).catch((err) => failure(err))
+        : Promise.resolve({ ok: false, notDeployed: true, reason: NOT_DEPLOYED_TEXT }),
+    ]);
+
+    const fData = fusionRes.ok ? fusionRes.data : {};
+    const qData = quotaRes.ok ? quotaRes.data : {};
+    const localTokens = num(fData.local_tokens ?? fData.tokens ?? qData.local_tokens ?? qData.tokens);
+    const localReqCount = Math.max(localRequests, num(fData.local_requests ?? fData.requests ?? qData.requests));
+    const rateTps = num(fData.tok_s ?? fData.rate_tps ?? qData.tok_s);
+    const quotaRemaining = qData.remaining != null ? num(qData.remaining) : (qData.quota_remaining != null ? num(qData.quota_remaining) : null);
+    const quotaLimit = qData.limit != null ? num(qData.limit) : (qData.quota_limit != null ? num(qData.quota_limit) : null);
+
+    const cloud = cloudRes && cloudRes.ok
+      ? {
+        ok: true,
+        total_usd: num(cloudRes.data?.total_usd),
+        requests: num(cloudRes.data?.requests),
+        prompt_tokens: num(cloudRes.data?.prompt_tokens),
+        completion_tokens: num(cloudRes.data?.completion_tokens),
+        unpriced_requests: num(cloudRes.data?.unpriced_requests),
+        providers: Array.isArray(cloudRes.data?.providers) ? cloudRes.data.providers : [],
+        balance: cloudRes.data?.balance || {},
+        stale: Boolean(cloudRes.stale),
+        reason: cloudRes.reason || "",
+      }
+      : {
+        ok: false,
+        notDeployed: Boolean(cloudRes?.notDeployed),
+        reason: String(cloudRes?.reason || NOT_DEPLOYED_TEXT),
+      };
+
+    return {
+      schema: "aither.quota.v1",
+      generated_at: new Date(now()).toISOString(),
+      window_hours: windowHours(hours),
+      offline: isOffline,
+      local: {
+        cost_usd: 0,
+        sovereign: true,
+        routing_mode: snap?.routing_mode || "local_first",
+        fusion_preset: snap?.fusion_preset || "sovereign",
+        tokens: localTokens,
+        requests: localReqCount,
+        rate_tps: rateTps,
+        healthy_endpoints: healthyEndpoints,
+        total_endpoints: totalEndpoints,
+        quota_remaining: quotaRemaining,
+        quota_limit: quotaLimit,
+        fusion_online: Boolean(fusionRes.ok),
+        quota_service_online: Boolean(quotaRes.ok),
+      },
+      cloud,
+    };
+  }
+
+  return { getStatus };
+}
+
 module.exports = {
   createBudgetStore, shapeBudget,
-  createSpendClient, shapeSpend, parseSpend, failure, spendTrayLabel, spendTrayItems, balanceText,
+  createSpendClient, createUnifiedQuotaClient, shapeSpend, parseSpend, failure, spendTrayLabel, spendTrayItems, balanceText,
   windowHours, WINDOWS, WINDOW_HOURS, CACHE_MS, NOT_DEPLOYED_TEXT,
 };

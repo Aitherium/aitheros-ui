@@ -268,17 +268,11 @@
   api.getTheme?.().then(applyPalette).catch(() => {});
   api.onTheme?.(applyPalette);
 
-  document.getElementById("themeBtn")?.addEventListener("click", () => { void cycleNextTheme(); });
-  document.getElementById("themeBtn")?.addEventListener("contextmenu", (e) => {
-    e.preventDefault();
-    void cycleNextTheme();
-  });
-
   document.querySelectorAll("[data-cmd]").forEach((b) => {
     b.addEventListener("click", () => {
       const cmd = b.getAttribute("data-cmd");
       api.run?.(cmd);
-      if (cmd === "input.key.volume_mute") setTimeout(() => refreshVolume(true), 220);
+      if (cmd === "audio.mute" || cmd === "input.key.volume_mute") setTimeout(() => refreshVolume(true), 220);
     });
   });
 
@@ -304,7 +298,7 @@
       return;
     }
     if (tgt && tgt.closest && (tgt.closest("#trioSpk") || tgt.closest("#volPct"))) {
-      api.run?.("input.key.volume_mute");
+      api.run?.("audio.mute");
       setTimeout(() => refreshVolume(true), 220);
       return;
     }
@@ -320,13 +314,13 @@
   trioPill?.addEventListener("auxclick", (e) => {
     if (e.button === 1) {
       e.preventDefault();
-      api.run?.("input.key.volume_mute");
+      api.run?.("audio.mute");
       setTimeout(() => refreshVolume(true), 220);
     }
   });
   trioPill?.addEventListener("wheel", (e) => {
     e.preventDefault();
-    api.run?.(e.deltaY < 0 ? "input.key.volume_up" : "input.key.volume_down");
+    api.run?.(e.deltaY < 0 ? "audio.volume.up" : "audio.volume.down");
     setTimeout(() => refreshVolume(true), 220);
   }, { passive: false });
 
@@ -440,6 +434,11 @@
   tickClock();
   setInterval(tickClock, 10000);
 
+  document.getElementById("vdeskAdd")?.addEventListener("click", async () => {
+    const next = await api.newDesktop?.();
+    if (next) renderVirtualDesktops(next);
+  });
+
   function renderVirtualDesktops(data) {
     const grp = document.getElementById("vdeskGrp");
     if (!grp || !data || !Array.isArray(data.desktops)) return;
@@ -460,7 +459,7 @@
     const addBtn = document.createElement("button");
     addBtn.className = "ws-add";
     addBtn.textContent = "+";
-    addBtn.title = "New Virtual Desktop (Win+Ctrl+D)";
+    addBtn.title = "New Virtual Desktop";
     addBtn.addEventListener("click", async () => {
       const next = await api.newDesktop?.();
       if (next) renderVirtualDesktops(next);

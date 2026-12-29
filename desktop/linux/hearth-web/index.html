@@ -50,6 +50,7 @@
           <button type="button" id="btn-hpc-flow" class="hpc-action-chip">⎇ AitherFlow</button>
           <a class="hpc-action-chip" href="/hpc">⚡ Topology (/hpc)</a>
           <button type="button" id="btn-hpc-forge" class="hpc-action-chip">⚙ Model Forge</button>
+          <button type="button" id="btn-hpc-edge" class="hpc-action-chip">☁ Edge Status</button>
           <button type="button" id="btn-hpc-veil-os" class="hpc-action-chip">◈ Full Veil OS</button>
         </div>
       </div>
@@ -186,6 +187,8 @@
           <span id="mesh-seed-summary">Your seed · On this PC — no account</span>
           <span class="mesh-sep">·</span>
           <span id="mesh-status-text">Checking AitherMesh…</span>
+          <span class="mesh-sep">·</span>
+          <span id="mesh-quota-pill" class="mesh-quota-pill">$0 on this PC</span>
         </div>
 
         <div id="model-family-grid" class="model-family-grid"></div>
@@ -288,11 +291,15 @@
             <button type="button" class="pop-item pop-backend-row" data-cmd="open-backends" data-tier-scope="pro-only" role="menuitem">
               <span class="pop-ico">⚡</span><span class="pop-backend-lbl">Model Backends</span><span id="pop-backend-badge" class="pop-drive-badge ready">⚡ Local $0</span>
             </button>
+            <div id="pop-quota-summary" class="pop-quota-summary">Local: $0.00 · Cloud: Checking</div>
+            <button type="button" class="pop-item pop-edge-row" data-cmd="open-edge" role="menuitem">
+              <span class="pop-ico">☁</span><span class="pop-backend-lbl">Edge Workers</span><span id="pop-edge-badge" class="pop-drive-badge">Checking</span>
+            </button>
             <button type="button" class="pop-item" data-cmd="open-proton" data-tier-scope="pro-only" role="menuitem">
               <span class="pop-ico">🛡</span><span>Proton Suite (Privacy &amp; Lumo)</span>
             </button>
             <button type="button" class="pop-item" data-cmd="open-brain" data-tier-scope="pro-only" role="menuitem">
-              <span class="pop-ico">🧠</span><span>Two-Tier Brain Search</span>
+              <span class="pop-ico">🧠</span><span>Memory &amp; Web Search</span>
             </button>
             <div class="pop-scope-row" data-tier-scope="pro-only" role="group" aria-label="Brain memory scope">
               <button type="button" class="pop-scope-btn" data-brain-scope="personal" title="Search Personal private spaces only">🔒 Personal</button>
@@ -306,7 +313,7 @@
             <div class="pop-divider" data-tier-scope="pro-only"></div>
             <div class="pop-section-row" data-tier-scope="pro-only">
               <span class="pop-section-label">Screen Agent (Drive)</span>
-              <span id="pop-drive-badge" class="pop-drive-badge">Standby</span>
+              <span id="pop-drive-badge" class="pop-drive-badge">Offline</span>
             </div>
             <div class="pop-target-row" data-tier-scope="pro-only" role="group" aria-label="Computer-use target">
               <button type="button" class="pop-target-btn active" data-drive-target="awdive" title="Local desktop automation via awdive (:9452)">awdive · Local</button>
@@ -368,6 +375,8 @@
           <button type="button" id="btn-drive-stop" class="drive-stop-btn" title="Stop Drive immediately">Stop</button>
         </div>
 
+        <div id="skydive-plan-card" class="skydive-plan-card" role="status" aria-live="polite" hidden></div>
+
         <form id="prompt-form" class="prompt-pill" autocomplete="off" data-mode="grow">
           <div id="composer-modes" class="composer-modes" role="tablist" aria-label="Composer mode">
             <button type="button" class="cmode-btn active" data-cmode="grow" role="tab" aria-selected="true" title="Grow a local interactive space on your seed">✿ Grow</button>
@@ -378,8 +387,8 @@
             <button type="button" class="cmode-btn" data-cmode="guide" role="tab" aria-selected="false" title="Guide — highlight and walk you through steps without moving your mouse">◎ Guide</button>
           </div>
           <div id="drive-target-toggle" class="drive-target-toggle" role="group" aria-label="Computer-use engine" hidden>
-            <button type="button" class="dtarget-btn active" data-drive-target="awdive" title="awdive — Local OS automation (:9452)">awdive</button>
-            <button type="button" class="dtarget-btn" data-drive-target="skydive" title="AitherSkyDive — 4B-Omni &amp; Obscura browser agent">SkyDive</button>
+            <button type="button" class="dtarget-btn active" data-drive-target="awdive" title="Local desktop screen helper">Local</button>
+            <button type="button" class="dtarget-btn" data-drive-target="skydive" title="Web &amp; browser helper (SkyDive)">SkyDive</button>
           </div>
           <input
             id="prompt-input"
@@ -450,6 +459,7 @@
       <button type="button" class="drawer-tab" data-ext-tab="shop" role="tab" aria-selected="false">Shop</button>
       <button type="button" class="drawer-tab" data-ext-tab="models" role="tab" aria-selected="false">Aither Models</button>
       <button type="button" class="drawer-tab" data-ext-tab="backends" role="tab" aria-selected="false">⚡ Backends</button>
+      <button type="button" class="drawer-tab" data-ext-tab="edge" role="tab" aria-selected="false">☁ Edge</button>
       <button type="button" class="drawer-tab" data-ext-tab="proton" role="tab" aria-selected="false">🛡 Proton</button>
     </div>
 
@@ -466,6 +476,8 @@
 
     <div id="ext-backends-pane" class="drawer-body" hidden></div>
 
+    <div id="ext-edge-pane" class="drawer-body" hidden></div>
+
     <div id="ext-proton-pane" class="drawer-body" hidden></div>
   </aside>
 
@@ -473,8 +485,8 @@
   <aside id="brain-drawer" class="hearth-drawer" aria-label="Aither Brain and Local Search" hidden>
     <div class="drawer-head">
       <div class="drawer-title-group">
-        <div class="drawer-title">✦ Aither Brain &amp; Search</div>
-        <div class="drawer-sub">Memory (awm+Nexus) · Web Search · Deep Research · Code Graph</div>
+        <div class="drawer-title">✦ Memory &amp; Web Search</div>
+        <div class="drawer-sub">Personal &amp; shared memory · Web Search · Deep Research · Code</div>
       </div>
       <span id="brain-status-pill" class="ext-badge">checking</span>
       <button type="button" id="btn-brain-close" class="drawer-close" title="Close (Esc)" aria-label="Close Brain drawer">×</button>

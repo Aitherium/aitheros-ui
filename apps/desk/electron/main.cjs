@@ -293,9 +293,39 @@ async function dispatchCardWork(card, directive, { emit = () => {} } = {}) {
   }
 }
 
+const sharedModelRouter = require("./model-router.cjs").createModelRouter();
+const sharedEdgeSwarmClient = require("./edge-swarm-client.cjs").createEdgeSwarmClient({
+  getRoutingMode: () => sharedModelRouter.getSnapshot().routing_mode,
+});
+let sharedQuotaClient = null;
+function getUnifiedQuotaClient() {
+  if (!sharedQuotaClient) {
+    sharedQuotaClient = require("./spend-client.cjs").createUnifiedQuotaClient({
+      spendClient: spendClient(),
+      modelRouter: sharedModelRouter,
+    });
+  }
+  return sharedQuotaClient;
+}
+let sharedOsControlBridge = null;
+function getOsControlBridge() {
+  if (!sharedOsControlBridge) {
+    sharedOsControlBridge = require("./os-control-bridge.cjs").createOsControlBridge({
+      modelRouter: sharedModelRouter,
+      shellBridge: encasingShell,
+      audioControl: audio,
+    });
+  }
+  return sharedOsControlBridge;
+}
+
 const encasingShell = require("./encasing-shell.cjs").createEncasingShell({
   electron: require("electron"),
   rootDir: path.join(__dirname, ".."),
+  modelRouter: sharedModelRouter,
+  osControlBridge: () => getOsControlBridge(),
+  quotaClient: () => getUnifiedQuotaClient(),
+  edgeSwarmClient: sharedEdgeSwarmClient,
   runCommand: (id) => runCommand(id, undefined, { surface: "shortcut" }),
   getNeedsYou: () => (Array.isArray(openDecisions) && openDecisions.length ? openDecisions : (Array.isArray(needsYou) ? needsYou : [])),
   answerCard: (id, key) => answerDeckCard(id, key, null),
@@ -454,13 +484,21 @@ const intentBarMemory = require("./intent-bar.cjs").createBarMemory();
 let intentBarInstance = null;
 function intentBar() {
   if (!intentBarInstance) {
-    const llm = require("./assist-llm.cjs").createAssistLlm({ gateway: require("./gateway-mcp.cjs") });
+    const localChatFn = (messages) => require("./local-ai.cjs").createLocalAi().chat(messages);
+    const llm = require("./assist-llm.cjs").createAssistLlm({
+      gateway: require("./gateway-mcp.cjs"),
+      router: sharedModelRouter,
+      enableMultiEndpointFallback: true,
+      localChat: localChatFn,
+    });
     intentBarInstance = require("./intent-bar.cjs").createIntentBar({
       registry: commandRegistry,
       ctx: () => commandContext(),
       memory: intentBarMemory,
       chat: (opts) => llm.chat(opts),
-      localChat: (messages) => require("./local-ai.cjs").createLocalAi().chat(messages),
+      localChat: localChatFn,
+      router: sharedModelRouter,
+      osControlBridge: getOsControlBridge(),
       runTool: (id, args, { surface }) => runBarTool(id, args, surface),
     });
   }
@@ -5302,10 +5340,14 @@ async function handleVoiceHeard(text, provenance) {
   }
   if (!browserWindow.hasVoiceFocus()) {
     try {
-      const voiceSessionRouter = require("./voice-session-router.cjs").createVoiceSessionRouter();
+      const voiceSessionRouter = require("./voice-session-router.cjs").createVoiceSessionRouter({
+        osControlBridge: getOsControlBridge(),
+        intentBar: intentBar(),
+        allowIntentFallback: true,
+      });
       let hostCtx = {};
       try {
-        const sampled = require("./host-context.cjs").sampleHostContext();
+        const sampled = await require("./host-context.cjs").sampleHostContext();
         if (sampled && sampled.ok) {
           hostCtx = { active_window: sampled.title || "", active_app: sampled.app || "" };
         }
@@ -5313,6 +5355,7 @@ async function handleVoiceHeard(text, provenance) {
       const routedSession = await voiceSessionRouter.routeUtterance(said, {
         surface: "awdesk",
         capture: explicitGesture ? "push-to-talk" : (openMicOn ? "open-mic" : "push-to-talk"),
+        speakerVerified: Boolean(provenance && typeof provenance === "object" && provenance.speakerVerified),
         context: hostCtx,
       });
       if (routedSession.handled) {
@@ -6881,8 +6924,17 @@ function runCommand(id, arg, { surface = "menu", slotId = null } = {}) {
     case "app.studio":
     case "app.swarm":
     case "app.aither-beadspace":
-    case "app.aether-beadspace":
     case "app.aitherone":
+    case "app.shop":
+    case "a2ui.prompt":
+    case "app.hearth":
+    case "homeos.open":
+    case "homeos.show":
+    case "homeos.hide":
+    case "uprizeos.open":
+    case "uprizeos.show":
+    case "uprizeos.hide":
+    case "shell.copilot":
     case "app.nexus":
     case "app.relay":
     case "app.mediaforge":
@@ -6908,6 +6960,7 @@ function runCommand(id, arg, { surface = "menu", slotId = null } = {}) {
     case "shell.user-hub":
     case "terminal.pwsh":
       return void (encasingShell && typeof encasingShell.dispatchAction === "function" && encasingShell.dispatchAction(id, arg));
+    case "secrets.open":
     case "app.secrets":
     case "app.lockbox":
       return void createSecretsWindow();
@@ -7145,7 +7198,10 @@ function runCommand(id, arg, { surface = "menu", slotId = null } = {}) {
     // AitherOS Online. `desktop.shell.*` is data on the record (default branch).
     case "desktop.overlay.toggle": return void toggleLivingDesktop();
     case "desktop.app.open": return void showDesktopApp();
-    case "hearth.open": return void showDesktopApp({ app: "hearth" });
+    case "hearth.open":
+      return void (encasingShell && typeof encasingShell.openHomeOsShell === "function"
+        ? encasingShell.openHomeOsShell()
+        : showDesktopApp({ app: "hearth" }));
     case "desktop.overlay.ghost": return void setGhostMode(!desktopStatus().overlay.ghost);
     case "desktop.overlay.solid": return void setSolidBackground(desktopStatus().overlay.transparent);
     case "desktop.overlay.reload": return void reloadLivingDesktop();
@@ -7187,6 +7243,7 @@ function runCommand(id, arg, { surface = "menu", slotId = null } = {}) {
       isQuitting = true;
       return void app.quit();
     case "desk.restart": return void restartDesk();
+    case "capture.open":
     case "snip.region": return void capture.startSnip({ mode: "region" });
     case "snip.screen": return void capture.startSnip({ mode: "screen" });
     case "clipboard.sync.toggle": return void capture.toggleClipboardSync();
@@ -7407,9 +7464,15 @@ function runCommand(id, arg, { surface = "menu", slotId = null } = {}) {
         || id === "open.url"
         || id === "avatar.both"
       )) {
-        return encasingShell.dispatchAction(id, arg);
+        const res = encasingShell.dispatchAction(id, arg);
+        if (res && res.unhandled) {
+          console.warn(`[desk] command ${id} has no handler`);
+          return res;
+        }
+        return res;
       }
       console.warn(`[desk] command ${id} has no handler`);
+      return { ok: false, unhandled: true, cmd: id };
     }
   }
 }
@@ -11858,6 +11921,47 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
       // off the request body (see speakAloud's own doc).
       speakHandler: ({ text, voice, speed, slot }) => speakAloud(text, voice, speed, slot, "bridge:/speak"),
       swarmHandler: (req) => swarmApi(req),
+      modelRouteHandler: (op, opts) => {
+        if (op === "set") {
+          const snap = sharedModelRouter.setPreference(opts || {});
+          return { ok: true, ...snap, route: sharedModelRouter.selectRoute({}) };
+        }
+        const snap = sharedModelRouter.getSnapshot();
+        return { ok: true, ...snap, route: sharedModelRouter.selectRoute(opts || {}) };
+      },
+      osControlHandler: async (op, opts = {}) => {
+        const bridgeOsc = getOsControlBridge();
+        if (op === "state") {
+          const snap = bridgeOsc.getStateSnapshot() || {};
+          const sh = encasingShell.getState();
+          const th = encasingShell.getTheme();
+          return {
+            ok: true,
+            schema: "aither.os_control.v1",
+            os_tier: sh.uiShell === "hearth" ? "homeos" : sh.uiShell,
+            layout_mode: sh.layoutMode,
+            theme: th?.preset || th?.id || "aither",
+            model_route: sharedModelRouter.getSnapshot(),
+            latest_receipt: bridgeOsc.latestReceipt(),
+            ...snap,
+          };
+        }
+        if (opts && typeof opts.utterance === "string" && opts.utterance.trim()) {
+          return bridgeOsc.execute(opts.utterance, {
+            capture: "push-to-talk",
+            confirmed: true,
+            speakerVerified: true,
+          });
+        }
+        return bridgeOsc.executeIntent(opts || {}, {
+          capture: "push-to-talk",
+          confirmed: true,
+          speakerVerified: true,
+        });
+      },
+      quotaHandler: (opts) => getUnifiedQuotaClient().getStatus(opts || {}),
+      edgeHandler: (op, opts) => (op === "triage" ? sharedEdgeSwarmClient.runEdgeTriage(opts || {}) : sharedEdgeSwarmClient.getEdgeStatus()),
+      microSwarmHandler: (op, opts) => (op === "dispatch" ? sharedEdgeSwarmClient.dispatchSwarm(opts || {}) : sharedEdgeSwarmClient.getSwarmTelemetry()),
       // The registry over loopback: what `awsh /desk` and `adk desk` list and run.
       // The browser overlay (AitherConnect) -> the same engine as the desk pop-up.
       assistHandler: (req) => assistMain().bridge(req),
