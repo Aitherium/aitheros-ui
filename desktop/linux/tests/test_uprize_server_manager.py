@@ -79,15 +79,23 @@ def test_catalog_embedded_and_external_plus_open_core_licensing(tmp_path: Path, 
     assert cat["ok"] is True
     assert cat["catalog_source"] == "embedded"
     assert cat["domain_controller"] == "zeroauthy-dc"
-    assert len(cat["core_roles"]) == 8
+    assert len(cat["core_roles"]) == 9
     assert len(cat["solutions"]) == 11
     assert len(cat["blueprints"]) == 4
+    role_ids = {r["id"] for r in cat["core_roles"]}
+    assert "patch-awpatch" in role_ids
+    patch_role = next(r for r in cat["core_roles"] if r["id"] == "patch-awpatch")
+    assert patch_role["license"] == "core" and patch_role["port"] == 8240 and patch_role["subdomain"] == "patches"
+    assert "awpatch" in patch_role["aw_bricks"] and "awseal" in patch_role["aw_bricks"]
     assert {b["id"] for b in cat["blueprints"]} == {
         "smb-in-a-box",
         "engineering-agency",
         "creative-studio",
         "it-compliance-core",
     }
+    bp_map = {b["id"]: b for b in cat["blueprints"]}
+    assert "patch-awpatch" in bp_map["smb-in-a-box"]["roles"]
+    assert "patch-awpatch" in bp_map["it-compliance-core"]["roles"]
 
     # Unlicensed server: ALL core items fail-open (entitled=True); ALL addon:* fail-closed (entitled=False)
     assert cat["license"]["status"] == "free_core"
@@ -131,6 +139,7 @@ def test_plan_deployment_transitive_closure_and_addon_nonblocking(tmp_path: Path
     monkeypatch.setenv("AWNIX_UPRIZE_SERVER_DIR", str(srv_dir))
     monkeypatch.setenv("AWNIX_SUITE_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("AWNIX_APPLIANCE_LIC", str(tmp_path / "no.lic"))
+    monkeypatch.setenv("AWNIX_UPRIZE_CATALOG", str(tmp_path / "no-ext-catalog.json"))
     mgr = _load_mod("awnix_server_manager", MGR_PATH)
 
     # 1. Free-core blueprint smb-in-a-box resolves exact closure with zero disk writes
@@ -138,11 +147,11 @@ def test_plan_deployment_transitive_closure_and_addon_nonblocking(tmp_path: Path
     assert plan["ok"] is True
     assert plan["dry_run"] is True
     assert plan["blocked_addons"] == []
-    assert set(plan["resolved_roles"]) == {"zeroauthy-dc", "ingress-caddy", "backup-recover", "workstation-fleet"}
+    assert set(plan["resolved_roles"]) == {"zeroauthy-dc", "ingress-caddy", "patch-awpatch", "backup-recover", "workstation-fleet"}
     assert set(plan["resolved_solutions"]) == {"crm-salescompel", "issues-gidora", "esign-signxline"}
     assert plan["total_ram_mb"] > 0 and plan["total_disk_gb"] > 0
-    assert {8443, 8080, 8084, 8444} <= set(plan["ports"])
-    assert {"awdit", "awseal", "awsettings", "awrun", "awrise"} <= set(plan["aw_bricks_activated"])
+    assert {8443, 8240, 8080, 8084, 8444} <= set(plan["ports"])
+    assert {"awpatch", "awdit", "awseal", "awsettings", "awrun", "awrise", "awrecover", "awwall", "awiam"} <= set(plan["aw_bricks_activated"])
     assert "auth.acme.internal {" in plan["caddyfile_preview"]
     assert "crm.acme.internal {" in plan["caddyfile_preview"]
     assert "issues.acme.internal {" in plan["caddyfile_preview"]
@@ -168,6 +177,7 @@ def test_apply_deployment_caddyfile_exposure_modes_and_zero_secret_leak(tmp_path
     monkeypatch.setenv("AWNIX_UPRIZE_SERVER_DIR", str(srv_dir))
     monkeypatch.setenv("AWNIX_SUITE_HOME", str(home_dir))
     monkeypatch.setenv("AWNIX_APPLIANCE_LIC", str(tmp_path / "no.lic"))
+    monkeypatch.setenv("AWNIX_UPRIZE_CATALOG", str(tmp_path / "no-ext-catalog.json"))
     mgr = _load_mod("awnix_server_manager", MGR_PATH)
 
     # Dry-run apply does NOT write state or Caddyfile
@@ -187,7 +197,7 @@ def test_apply_deployment_caddyfile_exposure_modes_and_zero_secret_leak(tmp_path
     assert applied["ok"] is True and applied["applied"] is True and applied["dry_run"] is False
     assert applied["audit_event_id"]
     assert set(applied["deployed_ids"]) == {
-        "zeroauthy-dc", "ingress-caddy", "backup-recover", "workstation-fleet",
+        "zeroauthy-dc", "ingress-caddy", "patch-awpatch", "backup-recover", "workstation-fleet",
         "crm-salescompel", "issues-gidora", "esign-signxline",
     }
 
@@ -362,6 +372,7 @@ def test_uprize_desktop_http_server_routes_and_oobe_one_code_join(tmp_path: Path
     monkeypatch.setenv("AWNIX_SUITE_HOME", str(home_dir))
     monkeypatch.setenv("AWNIX_PLATFORM_LIB_DIR", str(LINUX_DIR))
     monkeypatch.setenv("AWNIX_APPLIANCE_LIC", str(tmp_path / "no.lic"))
+    monkeypatch.setenv("AWNIX_UPRIZE_CATALOG", str(tmp_path / "no-ext-catalog.json"))
 
     up = _load_mod("uprize_server_http_test", UPRIZE_PATH)
     assert up.is_platform_api_path("/api/server/catalog") is True
@@ -386,7 +397,7 @@ def test_uprize_desktop_http_server_routes_and_oobe_one_code_join(tmp_path: Path
 
         # 1. GET /api/server/catalog
         c, cat = _req("GET", "api/server/catalog?org=acme&domain=acme.internal&probe_live=0")
-        assert c == 200 and cat["ok"] is True and len(cat["core_roles"]) == 8 and len(cat["solutions"]) == 11
+        assert c == 200 and cat["ok"] is True and len(cat["core_roles"]) == 9 and len(cat["solutions"]) == 11
 
         # 2. POST /api/server/plan (dry-run)
         c, plan = _req("POST", "api/server/plan", {"org": "acme", "internal_domain": "acme.internal", "blueprint_id": "smb-in-a-box"})
@@ -476,3 +487,169 @@ def test_fleet_checkin_and_oobe_web_register_server_manager_and_join_org():
     assert "Join an Organization (UprizeOS Server)" in oobe_js
     assert "/api/org/join" in oobe_js
     assert "innerHTML" not in oobe_js
+
+
+def test_awpatch_routes_prod_guard_bricks_and_gpo_signer_pin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    srv_dir = tmp_path / "srv"
+    home_dir = tmp_path / "home"
+    monkeypatch.setenv("AWNIX_UPRIZE_SERVER_DIR", str(srv_dir))
+    monkeypatch.setenv("AWNIX_SUITE_HOME", str(home_dir))
+    monkeypatch.setenv("AWNIX_PLATFORM_LIB_DIR", str(LINUX_DIR))
+    monkeypatch.setenv("AWNIX_UPRIZE_CATALOG", str(tmp_path / "no-ext-catalog.json"))
+
+    fake_key = "a" * 64
+    call_log = tmp_path / "awpatch-calls.jsonl"
+    fake_bin = tmp_path / "fake-awpatch"
+    fake_bin.write_text(
+        f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+with Path({str(call_log)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+sub = next((a for a in args if a in ("status", "verify", "apply", "rollback", "export-awpack")), "")
+if sub == "status":
+    print(json.dumps({{
+        "ok": True,
+        "mode": "enforce",
+        "signer_public_key_hex": {fake_key!r},
+        "threat_feed_url": "http://127.0.0.1:8240",
+        "hosts": ["local", "dgx-spark"],
+        "deployments": [{{"id": "dep-1", "mode": "enforce"}}],
+        "local_policy": {{
+            "awseal_present": True,
+            "awseal_verified": True,
+            "bundle_id": "mpb-20261229-test",
+            "mode": "enforce",
+            "policy_dir": "/etc/aither/microsec-rules",
+            "rules_count": 30,
+            "signer_public_key_hex": {fake_key!r},
+            "tree_digest": "b" * 64,
+            "updated_utc": "2026-12-29T18:00:00Z",
+            "snapshots": [{{"snapshot_id": "snap-001", "bundle_id": "mpb-prev", "mode": "enforce", "created_utc": "2026-12-28T00:00:00Z", "reason": "pre-apply", "tree_digest": "c" * 64, "files": ["manifest.json"]}}],
+        }},
+        "snapshots": [{{"snapshot_id": "snap-001", "bundle_id": "mpb-prev", "mode": "enforce", "created_utc": "2026-12-28T00:00:00Z", "reason": "pre-apply", "tree_digest": "c" * 64, "files": ["manifest.json"]}}],
+    }}))
+elif sub == "verify":
+    if "bad-bundle" in args:
+        print(json.dumps({{"ok": False, "verified": False, "error": "bad_signature"}}))
+        sys.exit(2)
+    print(json.dumps({{"ok": True, "verified": True, "red_patch_green": True, "signer_public_key_hex": {fake_key!r}}}))
+elif sub == "apply":
+    print(json.dumps({{"ok": True, "applied": True, "argv": args}}))
+elif sub == "rollback":
+    print(json.dumps({{"ok": True, "rolled_back": True, "argv": args}}))
+elif sub == "export-awpack":
+    out_idx = args.index("--out") + 1
+    out_p = Path(args[out_idx]) / "awpatch.rules-1.0.0.awpack"
+    out_p.write_text("pack", encoding="utf-8")
+    print(json.dumps({{"ok": True, "exported": True, "path": str(out_p), "argv": args}}))
+""",
+        encoding="utf-8",
+    )
+    fake_bin.chmod(0o755)
+
+    up = _load_mod("uprize_awpatch_http_test", UPRIZE_PATH)
+    srv = up.UprizeLocalWebServer(web_dir=None, port=0)
+    base = srv.start()
+    try:
+        def _req(method: str, rel: str, payload: Any = None):
+            data = json.dumps(payload).encode("utf-8") if payload is not None else None
+            req = urllib.request.Request(
+                base + rel,
+                data=data,
+                headers={"Content-Type": "application/json"},
+                method=method,
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=15.0) as r:
+                    return r.status, json.loads(r.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read().decode("utf-8") or "{}")
+
+        # 1. Missing binary reports honest available=False (never crashes or fakes success)
+        monkeypatch.setenv("AWNIX_AWPATCH_BIN", "")
+        c, st_miss = _req("GET", "api/server/patches/status?org=acme")
+        assert c == 200 and st_miss["ok"] is True and st_miss["available"] is False
+        c, v_miss = _req("POST", "api/server/patches/verify", {"org": "acme"})
+        assert c == 400 and v_miss["ok"] is False and v_miss["available"] is False
+
+        # 2. Live binary wired cleanly via AWNIX_AWPATCH_BIN
+        monkeypatch.setenv("AWNIX_AWPATCH_BIN", str(fake_bin))
+        c, st = _req("GET", "api/server/patches/status?org=acme")
+        assert c == 200 and st["ok"] is True and st["available"] is True
+        assert st["mode"] == "enforce" and st["awseal_verified"] is True
+        assert st["rules_count"] == 30 and st["signer_public_key_hex"] == fake_key
+        assert len(st["snapshots"]) == 1 and st["snapshots"][0]["snapshot_id"] == "snap-001"
+
+        # 3. GET /api/server/bricks reports full aw* substrate + binary path for awpatch
+        c, br = _req("GET", "api/server/bricks?org=acme")
+        assert c == 200 and br["ok"] is True and br["summary"]["total"] >= 30
+        bmap = {b["id"]: b for b in br["bricks"]}
+        for required_brick in (
+            "awiam", "awbac", "awwall", "awtunnel", "awport", "awpatch", "awrecover",
+            "awstorage", "awclassify", "awmail", "awrouter", "awnode", "awgov", "awpermit",
+            "awtoll", "awsettings", "awnboard", "awdesk", "awlert", "awflow", "awrun",
+            "awrise", "awshare", "awpack", "awseal", "awdit", "awbrain", "awm",
+            "awresearch", "awrelay", "awdiscourse", "awtax",
+        ):
+            assert required_brick in bmap, f"{required_brick} missing from /api/server/bricks"
+        assert bmap["awpatch"]["installed"] is True and bmap["awpatch"]["binary"] == str(fake_bin)
+        assert "patch-awpatch" in bmap["awpatch"]["roles"]
+
+        # 4. POST /api/server/patches/verify (valid & fail-closed)
+        c, vr_ok = _req("POST", "api/server/patches/verify", {"org": "acme", "expect_key": fake_key, "require_red_patch_green": True})
+        assert c == 200 and vr_ok["ok"] is True and vr_ok["verified"] is True and vr_ok["audit_event_id"]
+        c, vr_bad = _req("POST", "api/server/patches/verify", {"org": "acme", "source": "bad-bundle"})
+        assert c == 400 and vr_bad["ok"] is False and vr_bad["verified"] is False
+
+        # 5. POST /api/server/patches/apply: dry-run default does NOT execute CLI
+        calls_before = len(call_log.read_text(encoding="utf-8").splitlines())
+        c, ap_dry = _req("POST", "api/server/patches/apply", {"org": "acme", "mode": "audit", "targets": ["local"]})
+        assert c == 200 and ap_dry["ok"] is True and ap_dry["dry_run"] is True and ap_dry["applied"] is False
+        assert len(call_log.read_text(encoding="utf-8").splitlines()) == calls_before
+
+        # 6. FAIL-CLOSED PROD GUARD: include_prod without prod_approved + approval_card_id -> HTTP 403!
+        c, ap_no_card = _req("POST", "api/server/patches/apply", {"org": "acme", "mode": "enforce", "include_prod": True, "prod_approved": True, "approval_card_id": "", "dry_run": False})
+        assert c == 403 and ap_no_card["ok"] is False and ap_no_card["error"] == "prod_approval_required"
+        c, ap_no_flag = _req("POST", "api/server/patches/apply", {"org": "acme", "mode": "enforce", "include_prod": True, "prod_approved": False, "approval_card_id": "card-1", "dry_run": False})
+        assert c == 403 and ap_no_flag["ok"] is False and ap_no_flag["error"] == "prod_approval_required"
+        assert len(call_log.read_text(encoding="utf-8").splitlines()) == calls_before
+
+        # 7. Approved prod apply succeeds live
+        c, ap_live = _req("POST", "api/server/patches/apply", {
+            "org": "acme", "mode": "enforce", "targets": ["local", "dgx-spark"],
+            "include_prod": True, "prod_approved": True, "approval_card_id": "card-prod-007", "dry_run": False,
+        })
+        assert c == 200 and ap_live["ok"] is True and ap_live["applied"] is True and ap_live["audit_event_id"]
+
+        # 8. POST /api/server/patches/rollback (dry-run default, then live)
+        c, rb_dry = _req("POST", "api/server/patches/rollback", {"org": "acme", "snapshot_id": "snap-001"})
+        assert c == 200 and rb_dry["dry_run"] is True and rb_dry["rolled_back"] is False
+        c, rb_live = _req("POST", "api/server/patches/rollback", {"org": "acme", "snapshot_id": "snap-001", "dry_run": False})
+        assert c == 200 and rb_live["ok"] is True and rb_live["rolled_back"] is True and rb_live["audit_event_id"]
+
+        # 9. POST /api/server/patches/export-awpack (dry-run default, then live into <state_dir>/<org>/awpacks)
+        c, ex_dry = _req("POST", "api/server/patches/export-awpack", {"org": "acme", "pack_id": "awpatch.rules", "version": "1.0.0"})
+        assert c == 200 and ex_dry["dry_run"] is True and ex_dry["exported"] is False and ex_dry["out_dir"].endswith("/acme/awpacks")
+        c, ex_live = _req("POST", "api/server/patches/export-awpack", {"org": "acme", "pack_id": "awpatch.rules", "version": "1.0.0", "dry_run": False})
+        assert c == 200 and ex_live["ok"] is True and ex_live["exported"] is True
+        assert (srv_dir / "acme" / "awpacks" / "awpatch.rules-1.0.0.awpack").is_file()
+
+        # 10. GPO auto-populates awpatch_signer_pubkey + awpatch_mode across workstations, gpo & join-codes/verify
+        c, ws = _req("GET", "api/server/workstations?org=acme")
+        assert c == 200 and ws["gpo"]["awpatch_signer_pubkey"] == fake_key and ws["gpo"]["awpatch_mode"] == "enforce"
+
+        c, bad_gpo = _req("POST", "api/server/gpo", {"org": "acme", "awpatch_signer_pubkey": "not-a-hex-key"})
+        assert c == 400 and bad_gpo["ok"] is False
+
+        custom_key = "d" * 64
+        c, ok_gpo = _req("POST", "api/server/gpo", {"org": "acme", "awpatch_mode": "audit", "awpatch_signer_pubkey": custom_key})
+        assert c == 200 and ok_gpo["gpo"]["awpatch_mode"] == "audit" and ok_gpo["gpo"]["awpatch_signer_pubkey"] == custom_key
+
+        jc = _req("POST", "api/server/join-codes", {"org": "acme", "ttl_minutes": 30, "max_uses": 2})[1]["join_code"]["code"]
+        c, enr = _req("POST", "api/server/join-codes/verify", {"code": jc, "hostname": "ws-patch-01", "os_name": "linux", "user": "alice"})
+        assert c == 200 and enr["verified"] is True
+        assert enr["gpo"]["awpatch_mode"] == "audit" and enr["gpo"]["awpatch_signer_pubkey"] == custom_key
+    finally:
+        srv.stop()

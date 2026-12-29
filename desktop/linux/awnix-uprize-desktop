@@ -1705,7 +1705,7 @@ def _platform_payload(inv: Dict[str, Any], list_key: str = "items") -> Tuple[int
     if isinstance(res, dict):
         body = dict(res)
         body.setdefault("ok", True)
-        body["available"] = True
+        body.setdefault("available", True)
         return (200 if body.get("ok") is not False else 400), body
     if isinstance(res, (list, tuple)):
         return 200, {"ok": True, "available": True, list_key: list(res)}
@@ -3182,8 +3182,12 @@ def _platform_route_server(
     def _call(fn_name: str, named: Optional[Dict[str, Any]] = None) -> Tuple[int, Dict[str, Any]]:
         inv = platform_invoke(SERVER_MANAGER_MODULE, (fn_name,), named=named or {})
         code, res = _platform_payload(inv)
-        if isinstance(res, dict) and not res.get("ok") and code == 200:
-            code = 400
+        if isinstance(res, dict):
+            explicit_http = res.get("http_status")
+            if isinstance(explicit_http, int) and 400 <= explicit_http <= 599:
+                code = explicit_http
+            elif not res.get("ok") and code == 200:
+                code = 400
         return code, res
 
     if path == "/api/server/catalog" and m == "GET":
@@ -3278,6 +3282,72 @@ def _platform_route_server(
             return _call("get_oobe_state", {})
         if m == "POST":
             return _call("apply_oobe", {"payload": body})
+
+    if path == "/api/server/bricks" and m == "GET":
+        return _call("get_bricks_status", {"org": q1("org") or None})
+
+    if path == "/api/server/patches/status" and m == "GET":
+        try:
+            lim = int(q1("limit", "25") or "25")
+        except ValueError:
+            lim = 25
+        return _call("get_patch_status", {
+            "org": q1("org") or None,
+            "policy_dir": q1("policy_dir") or None,
+            "base_url": q1("base_url") or None,
+            "limit": lim,
+        })
+
+    if path == "/api/server/patches/verify" and m == "POST":
+        return _call("verify_patches", {
+            "source": body.get("source") or None,
+            "expect_key": body.get("expect_key") or None,
+            "require_red_patch_green": body.get("require_red_patch_green", True) is not False,
+            "expect_bundle_key": body.get("expect_bundle_key") or None,
+            "require_bundle_sig": bool(body.get("require_bundle_sig", False)),
+            "base_url": body.get("base_url") or None,
+            "org": body.get("org") or None,
+        })
+
+    if path == "/api/server/patches/apply" and m == "POST":
+        return _call("apply_patches", {
+            "mode": str(body.get("mode") or "audit"),
+            "targets": body.get("targets"),
+            "bundle": body.get("bundle") or None,
+            "expect_key": body.get("expect_key") or None,
+            "include_prod": bool(body.get("include_prod", False)),
+            "prod_approved": bool(body.get("prod_approved", False)),
+            "approval_card_id": str(body.get("approval_card_id") or ""),
+            "policy_dir": body.get("policy_dir") or None,
+            "local_only": bool(body.get("local_only", False)),
+            "dry_run": body.get("dry_run", True) is not False,
+            "base_url": body.get("base_url") or None,
+            "org": body.get("org") or None,
+        })
+
+    if path == "/api/server/patches/rollback" and m == "POST":
+        return _call("rollback_patches", {
+            "snapshot_id": body.get("snapshot_id") or None,
+            "mode": body.get("mode") or None,
+            "expect_key": body.get("expect_key") or None,
+            "policy_dir": body.get("policy_dir") or None,
+            "local_only": bool(body.get("local_only", False)),
+            "dry_run": body.get("dry_run", True) is not False,
+            "base_url": body.get("base_url") or None,
+            "org": body.get("org") or None,
+        })
+
+    if path == "/api/server/patches/export-awpack" and m == "POST":
+        return _call("export_awpack", {
+            "pack_id": str(body.get("pack_id") or "awpatch.rules"),
+            "version": str(body.get("version") or "0.1.0"),
+            "source": body.get("source") or None,
+            "expect_key": body.get("expect_key") or None,
+            "channel": str(body.get("channel") or "stable"),
+            "dry_run": body.get("dry_run", True) is not False,
+            "base_url": body.get("base_url") or None,
+            "org": body.get("org") or None,
+        })
 
     return None
 

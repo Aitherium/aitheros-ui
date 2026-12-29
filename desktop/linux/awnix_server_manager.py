@@ -58,22 +58,27 @@ DEPLOY_ENGINES = ("auto", "quadlet", "aitherzero", "awrun", "aithercomet")
 UPLINK_MODES = ("sovereign-offline", "aitherium-account", "fairies-cluster")
 GPO_AI_ROUTING_MODES = ("local_only", "local_first", "hybrid_fusion")
 GPO_SHELL_TIERS = ("hearth", "aitheros", "uprizeos", "fairies")
+AWPATCH_MODES = ("audit", "enforce")
+AWPATCH_CHANNELS = ("stable", "beta", "canary", "pinned")
 
 _ORG_RE = re.compile(r"^[a-z][a-z0-9-]{1,30}$")
 _DOMAIN_RE = re.compile(r"^(?=.{3,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 _HANDLE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{1,63}$")
 _ITEM_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
 _JOIN_CODE_RE = re.compile(r"^UPRIZE-[A-Z0-9-]{4,48}$")
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_SAFE_SLUG_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,119}$")
 _JOIN_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+DEFAULT_THREAT_FEED_URL = "http://127.0.0.1:8240"
 
 _STATE_LOCK = threading.RLock()
 
 
-# ── Canonical Embedded Catalog (8 Core Roles, 11 Solutions, 4 Blueprints) ────
+# ── Canonical Embedded Catalog (9 Core Roles, 11 Solutions, 4 Blueprints) ────
 
 EMBEDDED_UPRIZE_CATALOG: Dict[str, Any] = {
     "schema": "uprize.server.catalog.v1",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "edition": "UprizeOS Business & Organization Server OS",
     "tier": 3,
     "domain_controller": "zeroauthy-dc",
@@ -93,7 +98,7 @@ EMBEDDED_UPRIZE_CATALOG: Dict[str, Any] = {
             "disk_gb": 2,
             "requires_roles": [],
             "occupysaas_id": "zeroauthy",
-            "aw_bricks": ["awdit", "awseal"],
+            "aw_bricks": ["awiam", "awbac", "awdit", "awseal", "awnboard", "awscope"],
         },
         {
             "id": "ingress-caddy",
@@ -110,7 +115,25 @@ EMBEDDED_UPRIZE_CATALOG: Dict[str, Any] = {
             "disk_gb": 1,
             "requires_roles": [],
             "occupysaas_id": None,
-            "aw_bricks": ["awdit", "awseal"],
+            "aw_bricks": ["awwall", "awtunnel", "awport", "awdit"],
+        },
+        {
+            "id": "patch-awpatch",
+            "name": "Patch & Update Server (awpatch / WSUS)",
+            "provider": "awpatch",
+            "category": "Security & Patching",
+            "summary": "Cryptographically verified security-patch delivery (awseal Ed25519 + RED->PATCH->GREEN receipts), approval-gated rollout, 1-click atomic rollback snapshots, and signed .awpack workstation feeds.",
+            "license": "core",
+            "license_spdx": "Apache-2.0",
+            "port": 8240,
+            "scheme": "http",
+            "subdomain": "patches",
+            "health_path": "/healthz",
+            "ram_mb": 128,
+            "disk_gb": 2,
+            "requires_roles": ["zeroauthy-dc"],
+            "occupysaas_id": None,
+            "aw_bricks": ["awpatch", "awseal", "awpack", "awshare", "awlert", "awdecide", "awrise"],
         },
         {
             "id": "storage-strata",
@@ -127,7 +150,7 @@ EMBEDDED_UPRIZE_CATALOG: Dict[str, Any] = {
             "disk_gb": 20,
             "requires_roles": [],
             "occupysaas_id": None,
-            "aw_bricks": ["awdit", "awshare"],
+            "aw_bricks": ["awstorage", "awclassify", "awshare", "awrecover"],
         },
         {
             "id": "mail-smtp",
@@ -144,7 +167,7 @@ EMBEDDED_UPRIZE_CATALOG: Dict[str, Any] = {
             "disk_gb": 2,
             "requires_roles": [],
             "occupysaas_id": None,
-            "aw_bricks": ["awdit"],
+            "aw_bricks": ["awmail", "awdit", "awlert"],
         },
         {
             "id": "ai-local-engine",
@@ -161,7 +184,7 @@ EMBEDDED_UPRIZE_CATALOG: Dict[str, Any] = {
             "disk_gb": 8,
             "requires_roles": [],
             "occupysaas_id": None,
-            "aw_bricks": ["awdk", "awdecide", "awdit"],
+            "aw_bricks": ["awrouter", "awnode", "awdk", "awgov", "awpermit", "awtoll"],
         },
         {
             "id": "backup-recover",
@@ -178,13 +201,13 @@ EMBEDDED_UPRIZE_CATALOG: Dict[str, Any] = {
             "disk_gb": 15,
             "requires_roles": [],
             "occupysaas_id": None,
-            "aw_bricks": ["awrise", "awseal", "awdit"],
+            "aw_bricks": ["awrecover", "awstorage", "awrise", "awseal", "awlert"],
         },
         {
             "id": "workstation-fleet",
             "name": "Workstation Domain & GPO",
             "category": "Fleet & Governance",
-            "summary": "1-Code Workstation Domain Join issuer, awsettings Group Policy (GPO) server, and enrolled PC inventory.",
+            "summary": "1-Code Workstation Domain Join issuer, awsettings Group Policy (GPO) server, pinned awpatch signer key, and enrolled PC inventory.",
             "license": "core",
             "license_spdx": "Apache-2.0",
             "port": 47940,
@@ -195,13 +218,13 @@ EMBEDDED_UPRIZE_CATALOG: Dict[str, Any] = {
             "disk_gb": 1,
             "requires_roles": ["zeroauthy-dc", "ingress-caddy"],
             "occupysaas_id": None,
-            "aw_bricks": ["awseal", "awsettings", "awdit", "awshare"],
+            "aw_bricks": ["awsettings", "awnboard", "awseal", "awdesk", "awpatch", "awdit"],
         },
         {
             "id": "soc-microsec",
             "name": "Autonomous SOC (AitherMicroSec)",
             "category": "Security & SOC",
-            "summary": "Continuous threat telemetry, behavioral guardrails, compliance posture, and autonomous response.",
+            "summary": "Continuous threat telemetry, 3h ThreatFeed sweeps feeding patch-awpatch, behavioral guardrails, compliance posture, and autonomous response.",
             "license": "addon:microsec",
             "license_spdx": "Commercial",
             "port": 8460,
@@ -212,7 +235,7 @@ EMBEDDED_UPRIZE_CATALOG: Dict[str, Any] = {
             "disk_gb": 10,
             "requires_roles": ["zeroauthy-dc", "ingress-caddy"],
             "occupysaas_id": None,
-            "aw_bricks": ["awdit", "awdecide", "awrise"],
+            "aw_bricks": ["awpatch", "awlert", "awwall", "awdit", "awgov", "awrise"],
         },
     ],
     "solutions": [
@@ -231,7 +254,7 @@ EMBEDDED_UPRIZE_CATALOG: Dict[str, Any] = {
             "ram_mb": 512,
             "disk_gb": 5,
             "occupysaas_id": "salescompel",
-            "aw_bricks": ["awdit", "awrun", "awsettings"],
+            "aw_bricks": ["awgov", "awpermit", "awdit", "awrelay", "awrun"],
             "summary": "Salesforce API-compatible accounts, opportunities, pipeline, and CSV/JSON import.",
         },
         {
@@ -249,7 +272,7 @@ EMBEDDED_UPRIZE_CATALOG: Dict[str, Any] = {
             "ram_mb": 512,
             "disk_gb": 5,
             "occupysaas_id": "gidora",
-            "aw_bricks": ["awdit", "awrun", "awsettings"],
+            "aw_bricks": ["awgov", "awpermit", "awdit", "awrelay", "awrun"],
             "summary": "Jira Cloud REST API-compatible projects, sprints, boards, workflows, and automation.",
         },
         {
@@ -267,7 +290,7 @@ EMBEDDED_UPRIZE_CATALOG: Dict[str, Any] = {
             "ram_mb": 512,
             "disk_gb": 5,
             "occupysaas_id": "signxline",
-            "aw_bricks": ["awdit", "awseal", "awrun"],
+            "aw_bricks": ["awseal", "awdit", "awrun"],
             "summary": "DocuSign REST v2.1 wire-compatible e-signatures, cryptographic PDF seals, and webhooks.",
         },
         {
@@ -285,7 +308,7 @@ EMBEDDED_UPRIZE_CATALOG: Dict[str, Any] = {
             "ram_mb": 512,
             "disk_gb": 5,
             "occupysaas_id": "sophidora",
-            "aw_bricks": ["awdit", "awrun", "awshare"],
+            "aw_bricks": ["awbrain", "awclassify", "awdit", "awshare"],
             "summary": "Confluence-compatible team wiki, versioned pages, XML import, and operational runbooks.",
         },
         {
@@ -303,7 +326,7 @@ EMBEDDED_UPRIZE_CATALOG: Dict[str, Any] = {
             "ram_mb": 512,
             "disk_gb": 5,
             "occupysaas_id": "servidora",
-            "aw_bricks": ["awdit", "awrun", "awdecide"],
+            "aw_bricks": ["awgov", "awpermit", "awdit", "awrelay", "awdecide"],
             "summary": "ServiceNow Table API-compatible IT service desk, incidents, CMDB, and change tables.",
         },
         {
@@ -321,7 +344,7 @@ EMBEDDED_UPRIZE_CATALOG: Dict[str, Any] = {
             "ram_mb": 1024,
             "disk_gb": 10,
             "occupysaas_id": None,
-            "aw_bricks": ["awdit", "awrun"],
+            "aw_bricks": ["awdiscourse", "awdit", "awrun"],
             "summary": "Self-hosted organization forum, customer community, and long-form discussion hub.",
         },
         {
@@ -339,7 +362,7 @@ EMBEDDED_UPRIZE_CATALOG: Dict[str, Any] = {
             "ram_mb": 1024,
             "disk_gb": 10,
             "occupysaas_id": None,
-            "aw_bricks": ["awdit", "awshare", "awsettings"],
+            "aw_bricks": ["awstorage", "awclassify", "awshare", "awsettings", "awdit"],
             "summary": "Sovereign collaborative documents, spreadsheets, and slides backed by AitherStrata storage.",
         },
         {
@@ -357,7 +380,7 @@ EMBEDDED_UPRIZE_CATALOG: Dict[str, Any] = {
             "ram_mb": 384,
             "disk_gb": 3,
             "occupysaas_id": None,
-            "aw_bricks": ["awdit", "awseal"],
+            "aw_bricks": ["awseal", "awdit", "awrelay"],
             "summary": "Secure intake forms, customer surveys, and webhook-driven CRM/ITSM workflows.",
         },
         {
@@ -375,7 +398,7 @@ EMBEDDED_UPRIZE_CATALOG: Dict[str, Any] = {
             "ram_mb": 1536,
             "disk_gb": 15,
             "occupysaas_id": None,
-            "aw_bricks": ["awdk", "awdit", "awrise"],
+            "aw_bricks": ["awbrain", "awm", "awclassify", "awresearch", "awdit"],
             "summary": "Private semantic company search across wiki, CRM, tickets, contracts, and file buckets.",
         },
         {
@@ -393,7 +416,7 @@ EMBEDDED_UPRIZE_CATALOG: Dict[str, Any] = {
             "ram_mb": 1024,
             "disk_gb": 8,
             "occupysaas_id": None,
-            "aw_bricks": ["awdk", "awdecide", "awrun", "awdit"],
+            "aw_bricks": ["awflow", "awrun", "awrelay", "awgov", "awpermit", "awdit"],
             "summary": "Five turnkey SMB operations automation packs: scheduling, dispatch, invoicing, compliance, and QBRs.",
         },
         {
@@ -411,7 +434,7 @@ EMBEDDED_UPRIZE_CATALOG: Dict[str, Any] = {
             "ram_mb": 512,
             "disk_gb": 10,
             "occupysaas_id": None,
-            "aw_bricks": ["awseal", "awdit", "awshare"],
+            "aw_bricks": ["awtax", "awseal", "awdit", "awclassify"],
             "summary": "Sovereign ledger classification, receipt vaulting, and audit-sealed tax & bookkeeping prep.",
         },
     ],
@@ -420,9 +443,9 @@ EMBEDDED_UPRIZE_CATALOG: Dict[str, Any] = {
             "id": "smb-in-a-box",
             "label": "Small Business in a Box",
             "name": "Small Business in a Box",
-            "description": "100% Free Core turnkey stack: ZeroAuthy DC, Caddy split-horizon ingress, Recover backups, Workstation GPO, SalesCompel CRM, Gidora Issues, and SignXLine eSign.",
+            "description": "100% Free Core turnkey stack: ZeroAuthy DC, Caddy split-horizon ingress, awpatch WSUS, Recover backups, Workstation GPO, SalesCompel CRM, Gidora Issues, and SignXLine eSign.",
             "audience": "Small businesses, founders & growing teams",
-            "roles": ["zeroauthy-dc", "ingress-caddy", "backup-recover", "workstation-fleet"],
+            "roles": ["zeroauthy-dc", "ingress-caddy", "patch-awpatch", "backup-recover", "workstation-fleet"],
             "solutions": ["crm-salescompel", "issues-gidora", "esign-signxline"],
             "min_vcpu": 4,
             "footprint_label": "4 vCPU / 8 GiB RAM (100% Free Core)",
@@ -456,9 +479,9 @@ EMBEDDED_UPRIZE_CATALOG: Dict[str, Any] = {
             "id": "it-compliance-core",
             "label": "IT & Compliance Core",
             "name": "IT & Compliance Core",
-            "description": "Governed IT operations stack with ZeroAuthy DC, Workstation Domain & GPO, Servidora Service Desk, Sophidora Runbooks, and AitherMicroSec Autonomous SOC.",
+            "description": "Governed IT operations stack with ZeroAuthy DC, awpatch cryptographic WSUS, Workstation Domain & GPO, Servidora Service Desk, Sophidora Runbooks, and AitherMicroSec Autonomous SOC.",
             "audience": "Regulated teams, IT departments & security operators",
-            "roles": ["zeroauthy-dc", "ingress-caddy", "backup-recover", "workstation-fleet", "soc-microsec"],
+            "roles": ["zeroauthy-dc", "ingress-caddy", "patch-awpatch", "backup-recover", "workstation-fleet", "soc-microsec"],
             "solutions": ["itsm-servidora", "wiki-sophidora"],
             "min_vcpu": 8,
             "footprint_label": "8 vCPU / 16 GiB RAM (Core + addon:microsec)",
@@ -481,6 +504,8 @@ DEFAULT_GPO: Dict[str, Any] = {
     "trust_org_ca": True,
     "allow_cloud_byok": False,
     "default_shell_tier": "aitheros",
+    "awpatch_mode": "enforce",
+    "awpatch_signer_pubkey": "",
 }
 
 
@@ -2151,7 +2176,7 @@ def verify_and_enroll_join_code(
         ws_list = list(found_org_st.get("workstations") or [])
         ws_list.insert(0, ws_rec)
         found_org_st["workstations"] = ws_list[:500]
-        org_gpo = copy.deepcopy(found_org_st.get("gpo") or DEFAULT_GPO)
+        org_gpo = _hydrate_gpo(found_org_st.get("gpo"), home_dir=home_dir)
         org_name = str(found_org_st.get("org_name") or found_org.title())
         eff_public = str(found_org_st.get("public_domain") or "")
         srv_url = str(found_rec.get("server_url") or DEFAULT_SERVER_URL)
@@ -2269,7 +2294,7 @@ def get_workstations(
         eff_org = _clean_org(org, str(state.get("default_org") or DEFAULT_ORG))
         org_st = _ensure_org_state(state, eff_org)
         ws = copy.deepcopy(org_st.get("workstations") or [])
-        gpo = copy.deepcopy(org_st.get("gpo") or DEFAULT_GPO)
+        gpo = _hydrate_gpo(org_st.get("gpo"), home_dir=home_dir)
         eff_internal = org_st["internal_domain"]
 
     return {
@@ -2325,6 +2350,18 @@ def update_gpo(
                 return {"ok": False, "error": f"{bool_key} must be a boolean"}
             updates[bool_key] = patch[bool_key]
 
+    if "awpatch_mode" in patch:
+        pm = str(patch["awpatch_mode"] or "").strip().lower()
+        if pm not in AWPATCH_MODES:
+            return {"ok": False, "error": f"invalid awpatch_mode (expected {', '.join(AWPATCH_MODES)})"}
+        updates["awpatch_mode"] = pm
+
+    if "awpatch_signer_pubkey" in patch:
+        pk = str(patch["awpatch_signer_pubkey"] or "").strip().lower()
+        if pk and not _HEX64_RE.fullmatch(pk):
+            return {"ok": False, "error": "awpatch_signer_pubkey must be a 64-hex Ed25519 public key (or empty)"}
+        updates["awpatch_signer_pubkey"] = pk
+
     if not updates:
         return {"ok": False, "error": "no recognized GPO fields in patch"}
 
@@ -2332,7 +2369,7 @@ def update_gpo(
         state = _load_state(sdir)
         eff_org = _clean_org(org, str(state.get("default_org") or DEFAULT_ORG))
         org_st = _ensure_org_state(state, eff_org)
-        cur_gpo = copy.deepcopy(org_st.get("gpo") or DEFAULT_GPO)
+        cur_gpo = _hydrate_gpo(org_st.get("gpo"), home_dir=home_dir)
         cur_gpo.update(updates)
         cur_gpo["updated_at"] = _now_iso()
         org_st["gpo"] = cur_gpo
@@ -2499,4 +2536,852 @@ def apply_oobe(
         "oobe": oobe_doc,
         "deployment": deployment,
         "audit_event_id": audit_id,
+    }
+
+
+# ── awpatch Cryptographic Patch & Update Server (WSUS) + aw* Brick Stack ─────
+
+_BRICK_CATEGORIES: Dict[str, str] = {
+    "awiam": "Identity & Access",
+    "awbac": "Identity & Access",
+    "awnboard": "Identity & Access",
+    "awscope": "Identity & Access",
+    "awwall": "Networking & Firewall",
+    "awtunnel": "Networking & Firewall",
+    "awport": "Networking & Firewall",
+    "awpatch": "Patch & Security",
+    "awseal": "Trust & Audit",
+    "awdit": "Trust & Audit",
+    "awpack": "Patch & Security",
+    "awshare": "Storage & Sharing",
+    "awlert": "Alerts & Monitoring",
+    "awdecide": "Governance & Approvals",
+    "awrise": "Lifecycle & Automation",
+    "awrecover": "Backup & Recovery",
+    "awstorage": "Storage & Sharing",
+    "awclassify": "Storage & Sharing",
+    "awmail": "Communications",
+    "awrouter": "AI & Compute",
+    "awnode": "AI & Compute",
+    "awdk": "AI & Compute",
+    "awgov": "Governance & Approvals",
+    "awpermit": "Governance & Approvals",
+    "awtoll": "AI & Compute",
+    "awsettings": "Fleet & GPO",
+    "awdesk": "Fleet & GPO",
+    "awflow": "Automation & Apps",
+    "awrun": "Automation & Apps",
+    "awrelay": "Automation & Apps",
+    "awbrain": "Knowledge & Search",
+    "awm": "Knowledge & Search",
+    "awresearch": "Knowledge & Search",
+    "awdiscourse": "Business Solutions",
+    "awtax": "Business Solutions",
+}
+
+
+def _find_brick_binary(name: str, home_dir: Optional[Path] = None) -> str:
+    """Resolve a real installed aw* brick binary via PATH or ~/.local/bin/<name>."""
+    if not name or not _SAFE_SLUG_RE.fullmatch(name):
+        return ""
+    found = shutil.which(name)
+    if found:
+        return str(found)
+    h = _home_dir(home_dir)
+    for base in (h / ".local" / "bin", Path.home() / ".local" / "bin", Path("/usr/local/bin"), Path("/usr/bin")):
+        cand = base / name
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return ""
+
+
+def _find_awpatch_binary(home_dir: Optional[Path] = None) -> Optional[str]:
+    """Locate the real `awpatch` CLI binary. Respects AWNIX_AWPATCH_BIN override cleanly."""
+    if "AWNIX_AWPATCH_BIN" in os.environ:
+        override = os.environ.get("AWNIX_AWPATCH_BIN", "").strip()
+        if not override:
+            return None
+        p = Path(override).expanduser()
+        return str(p) if (p.is_file() and os.access(p, os.X_OK)) else None
+    found = _find_brick_binary("awpatch", home_dir=home_dir)
+    return found or None
+
+
+def _run_awpatch_cli(argv: List[str], *, timeout: float = 25.0) -> Dict[str, Any]:
+    """Execute the real `awpatch` CLI and parse its JSON stdout without raising."""
+    try:
+        proc = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "returncode": 124, "error": "awpatch_timeout", "stdout": "", "stderr": "awpatch timed out", "parsed": None}
+    except OSError as exc:
+        return {"ok": False, "returncode": 127, "error": "awpatch_exec_failed", "stdout": "", "stderr": str(exc)[:300], "parsed": None}
+
+    raw_out = (proc.stdout or "").strip()
+    raw_err = (proc.stderr or "").strip()
+    parsed: Optional[Dict[str, Any]] = None
+    for candidate in (raw_out, raw_err):
+        if not candidate:
+            continue
+        try:
+            obj = json.loads(candidate)
+            if isinstance(obj, dict):
+                parsed = obj
+                break
+        except ValueError:
+            idx = candidate.find("{")
+            if idx != -1:
+                try:
+                    obj = json.loads(candidate[idx:])
+                    if isinstance(obj, dict):
+                        parsed = obj
+                        break
+                except ValueError:
+                    pass
+
+    return {
+        "ok": proc.returncode == 0,
+        "returncode": proc.returncode,
+        "stdout": raw_out[:4000],
+        "stderr": raw_err[:1000],
+        "parsed": parsed,
+    }
+
+
+def _clean_safe_arg(raw: Optional[str], *, allow_url_or_path: bool = False) -> Optional[str]:
+    """Validate optional CLI arguments against flag injection and control chars."""
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return ""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in s):
+        return None
+    if s.startswith("-"):
+        return None
+    if not allow_url_or_path and not _SAFE_SLUG_RE.fullmatch(s):
+        return None
+    return s
+
+
+def _validate_base_url(raw: Optional[str]) -> Optional[str]:
+    if raw is None or not str(raw).strip():
+        return ""
+    s = str(raw).strip().rstrip("/")
+    parsed = urllib.parse.urlparse(s)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    if parsed.scheme == "http" and (parsed.hostname or "").lower() not in ("127.0.0.1", "localhost", "::1"):
+        return None
+    return s
+
+
+def _probe_live_awpatch_signer(home_dir: Optional[Path] = None) -> Tuple[str, str]:
+    """Return (signer_public_key_hex, mode) from live `awpatch status` when installed."""
+    awpatch_bin = _find_awpatch_binary(home_dir=home_dir)
+    if not awpatch_bin:
+        return "", ""
+    res = _run_awpatch_cli([awpatch_bin, "status", "--limit", "1"], timeout=5.0)
+    parsed = res.get("parsed")
+    if not isinstance(parsed, dict):
+        return "", ""
+    lp = parsed.get("local_policy") if isinstance(parsed.get("local_policy"), dict) else {}
+    pk = str(lp.get("signer_public_key_hex") or parsed.get("signer_public_key_hex") or "").strip().lower()
+    mode = str(lp.get("mode") or parsed.get("mode") or "").strip().lower()
+    if pk and not _HEX64_RE.fullmatch(pk):
+        pk = ""
+    if mode not in AWPATCH_MODES:
+        mode = ""
+    return pk, mode
+
+
+def _hydrate_gpo(raw_gpo: Optional[Dict[str, Any]], *, home_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """Merge persisted GPO with defaults and auto-populate live awpatch signer pubkey."""
+    out = copy.deepcopy(DEFAULT_GPO)
+    if isinstance(raw_gpo, dict):
+        out.update(copy.deepcopy(raw_gpo))
+    if out.get("awpatch_mode") not in AWPATCH_MODES:
+        out["awpatch_mode"] = DEFAULT_GPO["awpatch_mode"]
+    pk = str(out.get("awpatch_signer_pubkey") or "").strip().lower()
+    if not pk or not _HEX64_RE.fullmatch(pk):
+        live_pk, live_mode = _probe_live_awpatch_signer(home_dir=home_dir)
+        out["awpatch_signer_pubkey"] = live_pk
+        if live_mode and (not isinstance(raw_gpo, dict) or "awpatch_mode" not in raw_gpo):
+            out["awpatch_mode"] = live_mode
+    else:
+        out["awpatch_signer_pubkey"] = pk
+    return out
+
+
+def get_patch_status(
+    org: Optional[str] = None,
+    *,
+    policy_dir: Optional[str] = None,
+    base_url: Optional[str] = None,
+    limit: int = 25,
+    home: Optional[Any] = None,
+    state_dir: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Run live `awpatch status` and return normalized cryptographic patch posture."""
+    home_dir = _home_dir(home)
+    clean_url = _validate_base_url(base_url)
+    if clean_url is None:
+        return {"ok": False, "available": False, "error": "invalid_base_url"}
+    clean_pdir = _clean_safe_arg(policy_dir, allow_url_or_path=True)
+    if policy_dir and clean_pdir is None:
+        return {"ok": False, "available": False, "error": "invalid_policy_dir"}
+    eff_limit = max(1, min(int(limit or 25), 200))
+    eff_feed = clean_url or DEFAULT_THREAT_FEED_URL
+
+    awpatch_bin = _find_awpatch_binary(home_dir=home_dir)
+    if not awpatch_bin:
+        return {
+            "ok": True,
+            "available": False,
+            "error": "awpatch_not_installed",
+            "mode": "unavailable",
+            "awseal_verified": False,
+            "bundle_id": "",
+            "rules_count": 0,
+            "signer_public_key_hex": "",
+            "tree_digest": "",
+            "snapshots": [],
+            "hosts": [],
+            "deployments": [],
+            "threat_feed_url": eff_feed,
+            "local_policy": {
+                "awseal_present": False,
+                "awseal_verified": False,
+                "bundle_id": "",
+                "mode": "unavailable",
+                "policy_dir": clean_pdir or "/etc/aither/microsec-rules",
+                "rules_count": 0,
+                "signer_public_key_hex": "",
+                "tree_digest": "",
+                "updated_utc": "",
+                "snapshots": [],
+            },
+        }
+
+    argv = [awpatch_bin]
+    if clean_url:
+        argv.extend(["--base-url", clean_url])
+    argv.append("status")
+    if clean_pdir:
+        argv.extend(["--policy-dir", clean_pdir])
+    argv.extend(["--limit", str(eff_limit)])
+
+    run = _run_awpatch_cli(argv, timeout=15.0)
+    parsed = run.get("parsed") if isinstance(run.get("parsed"), dict) else {}
+    lp = parsed.get("local_policy") if isinstance(parsed.get("local_policy"), dict) else {}
+    snaps = parsed.get("snapshots") if isinstance(parsed.get("snapshots"), list) else (
+        lp.get("snapshots") if isinstance(lp.get("snapshots"), list) else []
+    )
+    return {
+        "ok": bool(run["ok"] and parsed),
+        "available": True,
+        "binary": awpatch_bin,
+        "mode": str(lp.get("mode") or parsed.get("mode") or "unknown"),
+        "awseal_verified": bool(lp.get("awseal_verified")),
+        "bundle_id": str(lp.get("bundle_id") or ""),
+        "rules_count": int(lp.get("rules_count") or 0),
+        "signer_public_key_hex": str(lp.get("signer_public_key_hex") or parsed.get("signer_public_key_hex") or ""),
+        "tree_digest": str(lp.get("tree_digest") or ""),
+        "snapshots": snaps,
+        "hosts": list(parsed.get("hosts") or []),
+        "deployments": list(parsed.get("deployments") or []),
+        "threat_feed_url": str(parsed.get("threat_feed_url") or eff_feed),
+        "local_policy": {
+            "awseal_present": bool(lp.get("awseal_present")),
+            "awseal_verified": bool(lp.get("awseal_verified")),
+            "bundle_id": str(lp.get("bundle_id") or ""),
+            "mode": str(lp.get("mode") or parsed.get("mode") or "unknown"),
+            "policy_dir": str(lp.get("policy_dir") or clean_pdir or "/etc/aither/microsec-rules"),
+            "rules_count": int(lp.get("rules_count") or 0),
+            "signer_public_key_hex": str(lp.get("signer_public_key_hex") or parsed.get("signer_public_key_hex") or ""),
+            "tree_digest": str(lp.get("tree_digest") or ""),
+            "updated_utc": str(lp.get("updated_utc") or ""),
+            "snapshots": list(lp.get("snapshots") or snaps),
+        },
+        "signed_patches_endpoint": parsed.get("signed_patches_endpoint") or {"available": False, "http": 0},
+        "deployments_endpoint": parsed.get("deployments_endpoint") or {"available": False, "http": 0},
+        **({"error": run.get("error") or run.get("stderr") or "awpatch_status_failed"} if not (run["ok"] and parsed) else {}),
+    }
+
+
+def verify_patches(
+    *,
+    source: Optional[str] = None,
+    expect_key: Optional[str] = None,
+    require_red_patch_green: bool = True,
+    expect_bundle_key: Optional[str] = None,
+    require_bundle_sig: bool = False,
+    base_url: Optional[str] = None,
+    org: Optional[str] = None,
+    home: Optional[Any] = None,
+    state_dir: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Fail-closed Ed25519 awseal + RED->PATCH->GREEN verification via `awpatch verify`."""
+    home_dir = _home_dir(home)
+    sdir = resolve_state_dir(home=home_dir, state_dir=state_dir)
+    clean_url = _validate_base_url(base_url)
+    if clean_url is None:
+        return {"ok": False, "verified": False, "error": "invalid_base_url"}
+    clean_src = _clean_safe_arg(source, allow_url_or_path=True)
+    if source and clean_src is None:
+        return {"ok": False, "verified": False, "error": "invalid_source"}
+    clean_key = str(expect_key or "").strip().lower()
+    if clean_key and not _HEX64_RE.fullmatch(clean_key):
+        return {"ok": False, "verified": False, "error": "expect_key must be a 64-hex Ed25519 public key"}
+    clean_bkey = str(expect_bundle_key or "").strip().lower()
+    if clean_bkey and not _HEX64_RE.fullmatch(clean_bkey):
+        return {"ok": False, "verified": False, "error": "expect_bundle_key must be a 64-hex Ed25519 public key"}
+
+    awpatch_bin = _find_awpatch_binary(home_dir=home_dir)
+    if not awpatch_bin:
+        audit_id = _audit(
+            "uprize.server.patches.verify",
+            target=clean_src or DEFAULT_THREAT_FEED_URL,
+            outcome="deny",
+            fields={"reason": "awpatch_not_installed", "org": org or DEFAULT_ORG},
+            home_dir=home_dir,
+            sdir=sdir,
+        )
+        return {
+            "ok": False,
+            "available": False,
+            "verified": False,
+            "error": "awpatch_not_installed",
+            "audit_event_id": audit_id,
+        }
+
+    argv = [awpatch_bin]
+    if clean_url:
+        argv.extend(["--base-url", clean_url])
+    argv.append("verify")
+    if clean_key:
+        argv.extend(["--expect-key", clean_key])
+    if clean_bkey:
+        argv.extend(["--expect-bundle-key", clean_bkey])
+    if require_bundle_sig:
+        argv.append("--require-bundle-sig")
+    if not require_red_patch_green:
+        argv.append("--allow-no-proofs")
+    if clean_src:
+        argv.append(clean_src)
+
+    run = _run_awpatch_cli(argv, timeout=25.0)
+    parsed = run.get("parsed") if isinstance(run.get("parsed"), dict) else {}
+    verified = bool(run["ok"] and parsed.get("ok", True) is not False and parsed.get("verified", True) is not False)
+    audit_id = _audit(
+        "uprize.server.patches.verify",
+        target=clean_src or clean_url or DEFAULT_THREAT_FEED_URL,
+        outcome="allow" if verified else "deny",
+        fields={
+            "org": org or DEFAULT_ORG,
+            "verified": verified,
+            "require_red_patch_green": bool(require_red_patch_green),
+            "returncode": run["returncode"],
+        },
+        home_dir=home_dir,
+        sdir=sdir,
+    )
+    return {
+        "ok": verified,
+        "available": True,
+        "verified": verified,
+        "require_red_patch_green": bool(require_red_patch_green),
+        "returncode": run["returncode"],
+        "result": parsed,
+        **({"error": str(parsed.get("error") or run.get("stderr") or run.get("error") or "verification_failed")} if not verified else {}),
+        "audit_event_id": audit_id,
+    }
+
+
+def apply_patches(
+    *,
+    mode: str = "audit",
+    targets: Optional[Any] = None,
+    bundle: Optional[str] = None,
+    expect_key: Optional[str] = None,
+    include_prod: bool = False,
+    prod_approved: bool = False,
+    approval_card_id: str = "",
+    policy_dir: Optional[str] = None,
+    local_only: bool = False,
+    dry_run: bool = True,
+    base_url: Optional[str] = None,
+    org: Optional[str] = None,
+    home: Optional[Any] = None,
+    state_dir: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Dry-run-first, fail-closed approval-gated patch rollout via `awpatch apply`."""
+    home_dir = _home_dir(home)
+    sdir = resolve_state_dir(home=home_dir, state_dir=state_dir)
+    clean_mode = str(mode or "audit").strip().lower()
+    if clean_mode not in AWPATCH_MODES:
+        return {"ok": False, "http_status": 400, "applied": False, "error": f"invalid mode (expected {', '.join(AWPATCH_MODES)})"}
+    clean_url = _validate_base_url(base_url)
+    if clean_url is None:
+        return {"ok": False, "http_status": 400, "applied": False, "error": "invalid_base_url"}
+    clean_bundle = _clean_safe_arg(bundle, allow_url_or_path=True)
+    if bundle and clean_bundle is None:
+        return {"ok": False, "http_status": 400, "applied": False, "error": "invalid_bundle"}
+    clean_pdir = _clean_safe_arg(policy_dir, allow_url_or_path=True)
+    if policy_dir and clean_pdir is None:
+        return {"ok": False, "http_status": 400, "applied": False, "error": "invalid_policy_dir"}
+    clean_key = str(expect_key or "").strip().lower()
+    if clean_key and not _HEX64_RE.fullmatch(clean_key):
+        return {"ok": False, "http_status": 400, "applied": False, "error": "expect_key must be a 64-hex Ed25519 public key"}
+
+    target_list: List[str] = []
+    if isinstance(targets, str):
+        raw_targets = [t.strip() for t in targets.split(",") if t.strip()]
+    elif isinstance(targets, list):
+        raw_targets = [str(t).strip() for t in targets if str(t).strip()]
+    else:
+        raw_targets = []
+    for t in raw_targets:
+        if not _SAFE_SLUG_RE.fullmatch(t):
+            return {"ok": False, "http_status": 400, "applied": False, "error": f"invalid target: {t!r}"}
+        if t not in target_list:
+            target_list.append(t)
+
+    clean_card = str(approval_card_id or "").strip()
+    if clean_card and not _SAFE_SLUG_RE.fullmatch(clean_card):
+        return {"ok": False, "http_status": 400, "applied": False, "error": "invalid approval_card_id"}
+
+    # Fail-closed production approval gate (enforced before both dry-run and live execution)
+    if include_prod and not (bool(prod_approved) and bool(clean_card)):
+        audit_id = _audit(
+            "uprize.server.patches.apply.refused",
+            target=",".join(target_list) or "fleet",
+            outcome="deny",
+            fields={
+                "org": org or DEFAULT_ORG,
+                "mode": clean_mode,
+                "include_prod": True,
+                "prod_approved": bool(prod_approved),
+                "has_approval_card_id": bool(clean_card),
+            },
+            home_dir=home_dir,
+            sdir=sdir,
+        )
+        return {
+            "ok": False,
+            "http_status": 403,
+            "error": "prod_approval_required",
+            "detail": "Production patch rollout requires prod_approved=true AND a valid approval_card_id (awdesk Decision Card ID).",
+            "dry_run": bool(dry_run),
+            "applied": False,
+            "audit_event_id": audit_id,
+        }
+
+    awpatch_bin = _find_awpatch_binary(home_dir=home_dir)
+    argv = [awpatch_bin or "awpatch"]
+    if clean_url:
+        argv.extend(["--base-url", clean_url])
+    argv.extend(["apply", "--mode", clean_mode])
+    if target_list:
+        argv.extend(["--targets", ",".join(target_list)])
+    if clean_bundle:
+        argv.extend(["--bundle", clean_bundle])
+    if clean_key:
+        argv.extend(["--expect-key", clean_key])
+    if include_prod:
+        argv.extend(["--include-prod", "--prod-approved", "--approval-card-id", clean_card])
+    if clean_pdir:
+        argv.extend(["--policy-dir", clean_pdir])
+    if local_only:
+        argv.append("--local-only")
+
+    would_actions = [
+        f"Verify Ed25519 awseal + RED->PATCH->GREEN receipts for {clean_bundle or (clean_url or DEFAULT_THREAT_FEED_URL)}",
+        f"Capture pre-apply atomic rollback snapshot before applying in mode={clean_mode}",
+        f"Roll out verified rules to targets={','.join(target_list) or 'local'}"
+        + (f" (prod approved via {clean_card})" if include_prod else ""),
+    ]
+
+    if dry_run:
+        return {
+            "ok": True,
+            "available": bool(awpatch_bin),
+            "dry_run": True,
+            "applied": False,
+            "mode": clean_mode,
+            "targets": target_list,
+            "bundle": clean_bundle or "",
+            "include_prod": bool(include_prod),
+            "prod_approved": bool(prod_approved),
+            "approval_card_id": clean_card,
+            "command": argv,
+            "would_actions": would_actions,
+        }
+
+    if not awpatch_bin:
+        audit_id = _audit(
+            "uprize.server.patches.apply",
+            target=",".join(target_list) or "local",
+            outcome="deny",
+            fields={"org": org or DEFAULT_ORG, "reason": "awpatch_not_installed"},
+            home_dir=home_dir,
+            sdir=sdir,
+        )
+        return {
+            "ok": False,
+            "http_status": 503,
+            "available": False,
+            "dry_run": False,
+            "applied": False,
+            "error": "awpatch_not_installed",
+            "audit_event_id": audit_id,
+        }
+
+    run = _run_awpatch_cli(argv, timeout=30.0)
+    parsed = run.get("parsed") if isinstance(run.get("parsed"), dict) else {}
+    applied = bool(run["ok"] and parsed.get("ok", True) is not False)
+    audit_id = _audit(
+        "uprize.server.patches.apply",
+        target=",".join(target_list) or "local",
+        outcome="allow" if applied else "deny",
+        fields={
+            "org": org or DEFAULT_ORG,
+            "mode": clean_mode,
+            "targets": target_list,
+            "include_prod": bool(include_prod),
+            "approval_card_id": clean_card,
+            "returncode": run["returncode"],
+        },
+        home_dir=home_dir,
+        sdir=sdir,
+    )
+    return {
+        "ok": applied,
+        "available": True,
+        "dry_run": False,
+        "applied": applied,
+        "mode": clean_mode,
+        "targets": target_list,
+        "returncode": run["returncode"],
+        "result": parsed,
+        **({"error": str(parsed.get("error") or run.get("stderr") or run.get("error") or "apply_failed")} if not applied else {}),
+        "audit_event_id": audit_id,
+    }
+
+
+def rollback_patches(
+    *,
+    snapshot_id: Optional[str] = None,
+    mode: Optional[str] = None,
+    expect_key: Optional[str] = None,
+    policy_dir: Optional[str] = None,
+    local_only: bool = False,
+    dry_run: bool = True,
+    base_url: Optional[str] = None,
+    org: Optional[str] = None,
+    home: Optional[Any] = None,
+    state_dir: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Dry-run-first Ed25519 re-verified atomic rollback via `awpatch rollback`."""
+    home_dir = _home_dir(home)
+    sdir = resolve_state_dir(home=home_dir, state_dir=state_dir)
+    clean_url = _validate_base_url(base_url)
+    if clean_url is None:
+        return {"ok": False, "http_status": 400, "rolled_back": False, "error": "invalid_base_url"}
+    clean_sid = _clean_safe_arg(snapshot_id, allow_url_or_path=False)
+    if snapshot_id and clean_sid is None:
+        return {"ok": False, "http_status": 400, "rolled_back": False, "error": "invalid snapshot_id"}
+    clean_mode = str(mode or "").strip().lower()
+    if clean_mode and clean_mode not in AWPATCH_MODES:
+        return {"ok": False, "http_status": 400, "rolled_back": False, "error": f"invalid mode (expected {', '.join(AWPATCH_MODES)})"}
+    clean_pdir = _clean_safe_arg(policy_dir, allow_url_or_path=True)
+    if policy_dir and clean_pdir is None:
+        return {"ok": False, "http_status": 400, "rolled_back": False, "error": "invalid_policy_dir"}
+    clean_key = str(expect_key or "").strip().lower()
+    if clean_key and not _HEX64_RE.fullmatch(clean_key):
+        return {"ok": False, "http_status": 400, "rolled_back": False, "error": "expect_key must be a 64-hex Ed25519 public key"}
+
+    awpatch_bin = _find_awpatch_binary(home_dir=home_dir)
+    argv = [awpatch_bin or "awpatch"]
+    if clean_url:
+        argv.extend(["--base-url", clean_url])
+    argv.append("rollback")
+    if clean_sid:
+        argv.extend(["--snapshot-id", clean_sid])
+    if clean_mode:
+        argv.extend(["--mode", clean_mode])
+    if clean_key:
+        argv.extend(["--expect-key", clean_key])
+    if clean_pdir:
+        argv.extend(["--policy-dir", clean_pdir])
+    if local_only:
+        argv.append("--local-only")
+
+    eff_sid = clean_sid or "latest"
+    would_actions = [
+        f"Re-verify Ed25519 signature and tree digest of snapshot {eff_sid}",
+        f"Atomically restore security policy snapshot {eff_sid}" + (f" in mode={clean_mode}" if clean_mode else ""),
+    ]
+
+    if dry_run:
+        return {
+            "ok": True,
+            "available": bool(awpatch_bin),
+            "dry_run": True,
+            "rolled_back": False,
+            "applied": False,
+            "snapshot_id": eff_sid,
+            "command": argv,
+            "would_actions": would_actions,
+        }
+
+    if not awpatch_bin:
+        audit_id = _audit(
+            "uprize.server.patches.rollback",
+            target=eff_sid,
+            outcome="deny",
+            fields={"org": org or DEFAULT_ORG, "reason": "awpatch_not_installed"},
+            home_dir=home_dir,
+            sdir=sdir,
+        )
+        return {
+            "ok": False,
+            "http_status": 503,
+            "available": False,
+            "dry_run": False,
+            "rolled_back": False,
+            "applied": False,
+            "error": "awpatch_not_installed",
+            "audit_event_id": audit_id,
+        }
+
+    run = _run_awpatch_cli(argv, timeout=30.0)
+    parsed = run.get("parsed") if isinstance(run.get("parsed"), dict) else {}
+    ok = bool(run["ok"] and parsed.get("ok", True) is not False)
+    audit_id = _audit(
+        "uprize.server.patches.rollback",
+        target=eff_sid,
+        outcome="allow" if ok else "deny",
+        fields={"org": org or DEFAULT_ORG, "snapshot_id": eff_sid, "returncode": run["returncode"]},
+        home_dir=home_dir,
+        sdir=sdir,
+    )
+    return {
+        "ok": ok,
+        "available": True,
+        "dry_run": False,
+        "rolled_back": ok,
+        "applied": ok,
+        "snapshot_id": eff_sid,
+        "returncode": run["returncode"],
+        "result": parsed,
+        **({"error": str(parsed.get("error") or run.get("stderr") or run.get("error") or "rollback_failed")} if not ok else {}),
+        "audit_event_id": audit_id,
+    }
+
+
+def export_awpack(
+    *,
+    pack_id: str = "awpatch.rules",
+    version: str = "0.1.0",
+    source: Optional[str] = None,
+    expect_key: Optional[str] = None,
+    channel: str = "stable",
+    dry_run: bool = True,
+    base_url: Optional[str] = None,
+    org: Optional[str] = None,
+    home: Optional[Any] = None,
+    state_dir: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Dry-run-first signed `.awpack` supply-chain bundle export into `<state_dir>/<org>/awpacks`."""
+    home_dir = _home_dir(home)
+    sdir = resolve_state_dir(home=home_dir, state_dir=state_dir)
+    with _STATE_LOCK:
+        state = _load_state(sdir)
+        eff_org = _clean_org(org, str(state.get("default_org") or DEFAULT_ORG))
+
+    clean_pack = _clean_safe_arg(pack_id or "awpatch.rules", allow_url_or_path=False)
+    if not clean_pack:
+        return {"ok": False, "http_status": 400, "exported": False, "error": "invalid pack_id"}
+    clean_ver = _clean_safe_arg(version or "0.1.0", allow_url_or_path=False)
+    if not clean_ver:
+        return {"ok": False, "http_status": 400, "exported": False, "error": "invalid version"}
+    clean_chan = str(channel or "stable").strip().lower()
+    if clean_chan not in AWPATCH_CHANNELS:
+        return {"ok": False, "http_status": 400, "exported": False, "error": f"invalid channel (expected {', '.join(AWPATCH_CHANNELS)})"}
+    clean_url = _validate_base_url(base_url)
+    if clean_url is None:
+        return {"ok": False, "http_status": 400, "exported": False, "error": "invalid_base_url"}
+    clean_src = _clean_safe_arg(source, allow_url_or_path=True)
+    if source and clean_src is None:
+        return {"ok": False, "http_status": 400, "exported": False, "error": "invalid_source"}
+    clean_key = str(expect_key or "").strip().lower()
+    if clean_key and not _HEX64_RE.fullmatch(clean_key):
+        return {"ok": False, "http_status": 400, "exported": False, "error": "expect_key must be a 64-hex Ed25519 public key"}
+
+    out_dir = sdir / eff_org / "awpacks"
+    awpatch_bin = _find_awpatch_binary(home_dir=home_dir)
+    argv = [awpatch_bin or "awpatch"]
+    if clean_url:
+        argv.extend(["--base-url", clean_url])
+    argv.extend([
+        "export-awpack",
+        "--out", str(out_dir),
+        "--pack-id", clean_pack,
+        "--version", clean_ver,
+        "--channel", clean_chan,
+    ])
+    if clean_key:
+        argv.extend(["--expect-key", clean_key])
+    if clean_src:
+        argv.append(clean_src)
+
+    would_actions = [
+        f"Verify inner Ed25519 awseal signatures from {clean_src or (clean_url or DEFAULT_THREAT_FEED_URL)}",
+        f"Package {clean_pack}@{clean_ver} ({clean_chan}) into {out_dir}",
+    ]
+
+    if dry_run:
+        return {
+            "ok": True,
+            "available": bool(awpatch_bin),
+            "dry_run": True,
+            "exported": False,
+            "applied": False,
+            "org": eff_org,
+            "pack_id": clean_pack,
+            "version": clean_ver,
+            "channel": clean_chan,
+            "out_dir": str(out_dir),
+            "command": argv,
+            "would_actions": would_actions,
+        }
+
+    if not awpatch_bin:
+        audit_id = _audit(
+            "uprize.server.patches.export_awpack",
+            target=f"{clean_pack}@{clean_ver}",
+            outcome="deny",
+            fields={"org": eff_org, "reason": "awpatch_not_installed"},
+            home_dir=home_dir,
+            sdir=sdir,
+        )
+        return {
+            "ok": False,
+            "http_status": 503,
+            "available": False,
+            "dry_run": False,
+            "exported": False,
+            "applied": False,
+            "out_dir": str(out_dir),
+            "error": "awpatch_not_installed",
+            "audit_event_id": audit_id,
+        }
+
+    out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    run = _run_awpatch_cli(argv, timeout=30.0)
+    parsed = run.get("parsed") if isinstance(run.get("parsed"), dict) else {}
+    ok = bool(run["ok"] and parsed.get("ok", True) is not False)
+    audit_id = _audit(
+        "uprize.server.patches.export_awpack",
+        target=f"{clean_pack}@{clean_ver}",
+        outcome="allow" if ok else "deny",
+        fields={
+            "org": eff_org,
+            "pack_id": clean_pack,
+            "version": clean_ver,
+            "out_dir": str(out_dir),
+            "returncode": run["returncode"],
+        },
+        home_dir=home_dir,
+        sdir=sdir,
+    )
+    return {
+        "ok": ok,
+        "available": True,
+        "dry_run": False,
+        "exported": ok,
+        "applied": ok,
+        "org": eff_org,
+        "pack_id": clean_pack,
+        "version": clean_ver,
+        "channel": clean_chan,
+        "out_dir": str(out_dir),
+        "returncode": run["returncode"],
+        "result": parsed,
+        **({"error": str(parsed.get("error") or run.get("stderr") or run.get("error") or "export_failed")} if not ok else {}),
+        "audit_event_id": audit_id,
+    }
+
+
+def get_bricks_status(
+    org: Optional[str] = None,
+    *,
+    home: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Return live `shutil.which` + binary path + roles/solutions served for every aw* brick in the catalog."""
+    home_dir = _home_dir(home)
+    cat, cat_source = load_catalog()
+
+    brick_roles: Dict[str, List[str]] = {}
+    brick_solutions: Dict[str, List[str]] = {}
+    ordered_bricks: List[str] = []
+
+    def _reg(bname: str) -> None:
+        bn = str(bname or "").strip().lower()
+        if not bn:
+            return
+        if bn not in ordered_bricks:
+            ordered_bricks.append(bn)
+            brick_roles.setdefault(bn, [])
+            brick_solutions.setdefault(bn, [])
+
+    for r in cat.get("core_roles") or []:
+        rid = str(r.get("id") or "")
+        for b in r.get("aw_bricks") or []:
+            _reg(b)
+            bn = str(b).strip().lower()
+            if rid and rid not in brick_roles[bn]:
+                brick_roles[bn].append(rid)
+
+    for s in cat.get("solutions") or []:
+        sid = str(s.get("id") or "")
+        for b in s.get("aw_bricks") or []:
+            _reg(b)
+            bn = str(b).strip().lower()
+            if sid and sid not in brick_solutions[bn]:
+                brick_solutions[bn].append(sid)
+
+    bricks: List[Dict[str, Any]] = []
+    installed_count = 0
+    for bn in ordered_bricks:
+        binary = _find_awpatch_binary(home_dir=home_dir) if bn == "awpatch" else _find_brick_binary(bn, home_dir=home_dir)
+        is_inst = bool(binary)
+        if is_inst:
+            installed_count += 1
+        bricks.append({
+            "id": bn,
+            "name": bn,
+            "installed": is_inst,
+            "binary": binary or "",
+            "category": _BRICK_CATEGORIES.get(bn, "Aither Brick"),
+            "roles": brick_roles.get(bn, []),
+            "solutions": brick_solutions.get(bn, []),
+        })
+
+    return {
+        "ok": True,
+        "org": _clean_org(org, DEFAULT_ORG),
+        "catalog_source": cat_source,
+        "bricks": bricks,
+        "summary": {
+            "total": len(bricks),
+            "installed": installed_count,
+            "missing": len(bricks) - installed_count,
+        },
     }
