@@ -816,15 +816,23 @@ def gidora_list_issues(
     with _DB_LOCK:
         conn = _connect(home_dir)
         try:
-            clauses, params = [], []
-            if st:
-                clauses.append("status = ?")
-                params.append(st)
-            if proj:
-                clauses.append("project = ?")
-                params.append(proj)
-            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-            rows = conn.execute(f"SELECT * FROM gidora_issues {where} ORDER BY updated_at DESC", params).fetchall()
+            if st and proj:
+                rows = conn.execute(
+                    "SELECT * FROM gidora_issues WHERE status = ? AND project = ? ORDER BY updated_at DESC",
+                    (st, proj),
+                ).fetchall()
+            elif st:
+                rows = conn.execute(
+                    "SELECT * FROM gidora_issues WHERE status = ? ORDER BY updated_at DESC",
+                    (st,),
+                ).fetchall()
+            elif proj:
+                rows = conn.execute(
+                    "SELECT * FROM gidora_issues WHERE project = ? ORDER BY updated_at DESC",
+                    (proj,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM gidora_issues ORDER BY updated_at DESC").fetchall()
         finally:
             conn.close()
     issues = [dict(r) for r in rows]
@@ -915,11 +923,30 @@ def gidora_update_issue(issue_id: str, patch: Dict[str, Any], home: Optional[Any
     with _DB_LOCK:
         conn = _connect(home_dir)
         try:
-            row = conn.execute("SELECT id, issue_key FROM gidora_issues WHERE id = ? OR issue_key = ?", (issue_id, issue_id)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM gidora_issues WHERE id = ? OR issue_key = ?",
+                (issue_id, issue_id),
+            ).fetchone()
             if not row:
                 return {"ok": False, "error": "issue_not_found"}
-            cols = ", ".join(f"{k} = ?" for k in updates)
-            conn.execute(f"UPDATE gidora_issues SET {cols} WHERE id = ?", (*updates.values(), row["id"]))
+            merged = dict(row)
+            merged.update(updates)
+            conn.execute(
+                """UPDATE gidora_issues
+                   SET title = ?, description = ?, status = ?, priority = ?,
+                       assignee = ?, sprint = ?, updated_at = ?
+                   WHERE id = ?""",
+                (
+                    merged["title"],
+                    merged["description"],
+                    merged["status"],
+                    merged["priority"],
+                    merged["assignee"],
+                    merged["sprint"],
+                    merged["updated_at"],
+                    row["id"],
+                ),
+            )
             conn.commit()
             updated = dict(conn.execute("SELECT * FROM gidora_issues WHERE id = ?", (row["id"],)).fetchone())
         finally:
@@ -1298,11 +1325,29 @@ def servidora_update_incident(incident_id: str, patch: Dict[str, Any], home: Opt
     with _DB_LOCK:
         conn = _connect(home_dir)
         try:
-            row = conn.execute("SELECT id, number FROM servidora_incidents WHERE id = ? OR number = ?", (incident_id, incident_id)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM servidora_incidents WHERE id = ? OR number = ?",
+                (incident_id, incident_id),
+            ).fetchone()
             if not row:
                 return {"ok": False, "error": "incident_not_found"}
-            cols = ", ".join(f"{k} = ?" for k in updates)
-            conn.execute(f"UPDATE servidora_incidents SET {cols} WHERE id = ?", (*updates.values(), row["id"]))
+            merged = dict(row)
+            merged.update(updates)
+            conn.execute(
+                """UPDATE servidora_incidents
+                   SET state = ?, priority = ?, assigned_to = ?, linked_kb_page_id = ?,
+                       short_description = ?, updated_at = ?
+                   WHERE id = ?""",
+                (
+                    merged["state"],
+                    merged["priority"],
+                    merged["assigned_to"],
+                    merged["linked_kb_page_id"],
+                    merged["short_description"],
+                    merged["updated_at"],
+                    row["id"],
+                ),
+            )
             conn.commit()
             updated = dict(conn.execute("SELECT * FROM servidora_incidents WHERE id = ?", (row["id"],)).fetchone())
         finally:
@@ -1369,17 +1414,24 @@ def sync_record_to_nexus(app_id: str, record_id: str, home: Optional[Any] = None
     if not _ID_RE.match(str(record_id or "")):
         return {"ok": False, "error": "invalid_record_id"}
 
-    table_map = {
-        "gidora": ("gidora_issues", "issue_key"),
-        "signxline": ("signxline_envelopes", "id"),
-        "sophidora": ("sophidora_pages", "id"),
-        "servidora": ("servidora_incidents", "number"),
+    _NEXUS_SELECT_SQL = {
+        "gidora": "SELECT * FROM gidora_issues WHERE id = ? OR issue_key = ?",
+        "signxline": "SELECT * FROM signxline_envelopes WHERE id = ? OR id = ?",
+        "sophidora": "SELECT * FROM sophidora_pages WHERE id = ? OR id = ?",
+        "servidora": "SELECT * FROM servidora_incidents WHERE id = ? OR number = ?",
     }
-    tbl, alt_col = table_map[app]
+    _NEXUS_UPDATE_SQL = {
+        "gidora": "UPDATE gidora_issues SET nexus_synced_at = ? WHERE id = ?",
+        "signxline": "UPDATE signxline_envelopes SET nexus_synced_at = ? WHERE id = ?",
+        "sophidora": "UPDATE sophidora_pages SET nexus_synced_at = ? WHERE id = ?",
+        "servidora": "UPDATE servidora_incidents SET nexus_synced_at = ? WHERE id = ?",
+    }
+    select_sql = _NEXUS_SELECT_SQL[app]
+    update_sql = _NEXUS_UPDATE_SQL[app]
     with _DB_LOCK:
         conn = _connect(home_dir)
         try:
-            row = conn.execute(f"SELECT * FROM {tbl} WHERE id = ? OR {alt_col} = ?", (record_id, record_id)).fetchone()
+            row = conn.execute(select_sql, (record_id, record_id)).fetchone()
             if not row:
                 return {"ok": False, "error": "record_not_found"}
             rec = dict(row)
@@ -1414,7 +1466,7 @@ def sync_record_to_nexus(app_id: str, record_id: str, home: Optional[Any] = None
     with _DB_LOCK:
         conn = _connect(home_dir)
         try:
-            conn.execute(f"UPDATE {tbl} SET nexus_synced_at = ? WHERE id = ?", (now, rec["id"]))
+            conn.execute(update_sql, (now, rec["id"]))
             conn.commit()
         finally:
             conn.close()
