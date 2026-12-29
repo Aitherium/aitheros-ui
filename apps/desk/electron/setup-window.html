@@ -3,169 +3,1396 @@
 <head>
 <meta charset="utf-8" />
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline' file:; script-src 'unsafe-inline'; img-src data:;" />
-<title>Set up Aither</title>
+<title>Welcome to AitherOS — Setup</title>
 <link rel="stylesheet" href="aither-tokens.css" />
 <style>
-  /* Colours and type come from aither-tokens.css (generated from Veil's tokens). */
+  /* Colours and typography come strictly from aither-tokens.css (zero literal hex values). */
   * { box-sizing: border-box; }
-  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font-family: var(--font-sans); font-size: 14px; }
-  body { display: grid; grid-template-rows: auto 1fr auto; height: 100vh; }
-  header { padding: 18px 24px 10px; border-bottom: 1px solid var(--line); }
-  header h1 { margin: 0; font-size: 20px; font-weight: 600; }
-  ol.steps { display: flex; gap: 6px; list-style: none; margin: 10px 0 0; padding: 0; flex-wrap: wrap; }
-  ol.steps li { color: var(--muted); font-size: 12px; padding: 2px 8px; border: 1px solid var(--line); border-radius: 999px; }
-  ol.steps li.on { color: var(--fg); border-color: var(--brand); }
-  ol.steps li.done { color: var(--success); }
-  main { overflow: auto; padding: 18px 24px; }
-  section { display: none; max-width: 640px; }
-  section.on { display: block; }
-  h2 { font-size: 16px; margin: 0 0 8px; }
-  p.lead { color: var(--muted); margin: 0 0 14px; line-height: 1.45; }
-  .facts { display: grid; grid-template-columns: 180px 1fr; gap: 6px 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px; }
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.5;
+  }
+  body {
+    display: grid;
+    grid-template-rows: auto 1fr auto;
+    height: 100vh;
+    background:
+      radial-gradient(720px 360px at 50% -100px, color-mix(in srgb, var(--brand) 14%, transparent), transparent 72%),
+      radial-gradient(520px 300px at 92% 108%, color-mix(in srgb, var(--brand-lavender) 9%, transparent), transparent 72%),
+      var(--bg);
+  }
+
+  /* ---- Header & Visual Progress Rail ---- */
+  header {
+    padding: 16px 28px 14px;
+    border-bottom: 1px solid var(--fk-hairline);
+    background: color-mix(in srgb, var(--bg) 82%, var(--panel));
+  }
+  .brand-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .brand-mark {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .emblem {
+    width: 30px;
+    height: 30px;
+    border-radius: 9px;
+    display: grid;
+    place-items: center;
+    color: var(--brand);
+    background: color-mix(in srgb, var(--brand) 14%, var(--panel));
+    border: 1px solid color-mix(in srgb, var(--brand) 36%, transparent);
+    box-shadow: 0 0 18px color-mix(in srgb, var(--fk-accent) 22%, transparent);
+  }
+  .brand-title {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 650;
+    letter-spacing: -0.015em;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .brand-pill {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--brand);
+    background: var(--fk-accent-wash);
+    border: 1px solid color-mix(in srgb, var(--brand) 30%, transparent);
+    padding: 2px 8px;
+    border-radius: 999px;
+  }
+  .step-counter {
+    font-size: 12px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .rail-track {
+    height: 3px;
+    width: 100%;
+    margin: 12px 0 10px;
+    border-radius: 999px;
+    background: var(--fk-hairline);
+    overflow: hidden;
+  }
+  .rail-fill {
+    height: 100%;
+    width: 12.5%;
+    border-radius: 999px;
+    background: var(--brand-gradient);
+    transition: width 320ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  ol.steps {
+    display: flex;
+    gap: 6px;
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    flex-wrap: wrap;
+  }
+  ol.steps li {
+    color: var(--muted);
+    font-size: 11.5px;
+    padding: 3px 9px;
+    border: 1px solid var(--fk-hairline);
+    border-radius: 999px;
+    background: var(--fk-raise);
+    transition: border-color 180ms ease, color 180ms ease, background 180ms ease;
+  }
+  ol.steps li.on {
+    color: var(--fg);
+    border-color: color-mix(in srgb, var(--brand) 60%, transparent);
+    background: var(--fk-accent-wash);
+    font-weight: 500;
+  }
+  ol.steps li.done {
+    color: var(--success);
+    border-color: color-mix(in srgb, var(--success) 32%, transparent);
+  }
+
+  /* ---- Main Stage & Transitions ---- */
+  main {
+    overflow-y: auto;
+    padding: 24px 32px 28px;
+  }
+  @keyframes stepIn {
+    from { opacity: 0; transform: translateY(8px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  section {
+    display: none;
+    max-width: 760px;
+    margin: 0 auto;
+  }
+  section.on {
+    display: block;
+    animation: stepIn 240ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  }
+  h2 {
+    font-size: 20px;
+    font-weight: 650;
+    letter-spacing: -0.02em;
+    margin: 0 0 6px;
+  }
+  h3 {
+    font-size: 13.5px;
+    font-weight: 600;
+    margin: 18px 0 8px;
+    color: var(--fg);
+  }
+  p.lead {
+    color: var(--muted);
+    margin: 0 0 16px;
+    line-height: 1.5;
+  }
+
+  /* ---- Step 1: Welcome Hero & Breathing Aither Halo ---- */
+  .hero {
+    text-align: center;
+    padding: 12px 12px 18px;
+  }
+  @keyframes orbBreath {
+    0%, 100% { transform: scale(1); opacity: 0.82; }
+    50% { transform: scale(1.07); opacity: 1; }
+  }
+  @keyframes haloSpin {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
+  }
+  .orb-wrap {
+    position: relative;
+    width: 88px;
+    height: 88px;
+    margin: 0 auto 16px;
+    display: grid;
+    place-items: center;
+  }
+  .orb-halo {
+    position: absolute;
+    inset: -10px;
+    border-radius: 50%;
+    background: radial-gradient(
+      circle,
+      color-mix(in srgb, var(--fk-accent) 34%, transparent) 0%,
+      color-mix(in srgb, var(--brand-lavender) 18%, transparent) 48%,
+      transparent 72%
+    );
+    animation: orbBreath 4.2s ease-in-out infinite;
+  }
+  .orb-ring {
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+    padding: 1.5px;
+    background: conic-gradient(
+      from 0deg,
+      color-mix(in srgb, var(--brand) 78%, transparent),
+      color-mix(in srgb, var(--brand-lavender) 55%, transparent),
+      color-mix(in srgb, var(--brand-blush) 65%, transparent),
+      color-mix(in srgb, var(--brand) 78%, transparent)
+    );
+    -webkit-mask: linear-gradient(var(--fg) 0 0) content-box, linear-gradient(var(--fg) 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+    animation: haloSpin 14s linear infinite;
+  }
+  .orb-core {
+    position: relative;
+    width: 68px;
+    height: 68px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    color: var(--brand);
+    background: radial-gradient(
+      circle at 35% 30%,
+      color-mix(in srgb, var(--brand) 22%, var(--panel)),
+      color-mix(in srgb, var(--bg) 92%, var(--brand-navy))
+    );
+    box-shadow: inset 0 0 18px color-mix(in srgb, var(--brand) 26%, transparent);
+  }
+  .hero h2 {
+    font-size: 28px;
+    font-weight: 700;
+    letter-spacing: -0.03em;
+    margin: 0 0 8px;
+    background: var(--brand-gradient);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+  .hero-sub {
+    max-width: 560px;
+    margin: 0 auto 18px;
+    font-size: 14.5px;
+    color: var(--muted);
+    line-height: 1.55;
+  }
+  .pillars {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+    margin: 0 0 18px;
+    text-align: left;
+  }
+  .pillar {
+    padding: 12px 14px;
+    border-radius: 12px;
+    background: color-mix(in srgb, var(--panel) 88%, var(--fg) 2%);
+    border: 1px solid var(--fk-hairline);
+  }
+  .pillar-title {
+    display: block;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--fg);
+    margin-bottom: 3px;
+  }
+  .pillar-sub {
+    display: block;
+    font-size: 12px;
+    color: var(--muted);
+    line-height: 1.38;
+  }
+
+  /* ---- Hardware Readiness Card & System Details ---- */
+  .card-panel {
+    background: color-mix(in srgb, var(--panel) 92%, var(--fg) 2%);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 14px 16px;
+    margin: 12px 0;
+  }
+  .readiness-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .readiness-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .status-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    flex: none;
+    background: var(--brand);
+    box-shadow: 0 0 10px color-mix(in srgb, var(--brand) 65%, transparent);
+  }
+  .status-dot.ready {
+    background: var(--success);
+    box-shadow: 0 0 10px color-mix(in srgb, var(--success) 55%, transparent);
+  }
+  .status-dot.warn {
+    background: var(--warning);
+    box-shadow: 0 0 10px color-mix(in srgb, var(--warning) 55%, transparent);
+  }
+  .status-dot.err {
+    background: var(--destructive);
+    box-shadow: 0 0 10px color-mix(in srgb, var(--destructive) 55%, transparent);
+  }
+  .readiness-title {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--fg);
+  }
+  .chip-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 10px;
+  }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    background: var(--fk-raise);
+    border: 1px solid var(--fk-hairline);
+    color: var(--fg);
+  }
+  .chip.accent {
+    color: var(--brand);
+    border-color: color-mix(in srgb, var(--brand) 36%, transparent);
+    background: var(--fk-accent-wash);
+  }
+  .chip.ok {
+    color: var(--success);
+    border-color: color-mix(in srgb, var(--success) 36%, transparent);
+    background: color-mix(in srgb, var(--success) 10%, transparent);
+  }
+  .chip.warn {
+    color: var(--warning);
+    border-color: color-mix(in srgb, var(--warning) 36%, transparent);
+    background: color-mix(in srgb, var(--warning) 10%, transparent);
+  }
+  details.sys-details, details.adv-details {
+    margin-top: 12px;
+    border-top: 1px solid var(--fk-hairline);
+    padding-top: 10px;
+  }
+  details.adv-details {
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: color-mix(in srgb, var(--panel) 88%, var(--fg) 1%);
+    padding: 10px 14px;
+    margin-top: 14px;
+  }
+  details summary {
+    cursor: pointer;
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--muted);
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    user-select: none;
+  }
+  details summary::-webkit-details-marker { display: none; }
+  details summary::before {
+    content: "▸";
+    display: inline-block;
+    margin-right: 6px;
+    transition: transform 160ms ease;
+    color: var(--brand);
+  }
+  details[open] summary::before { transform: rotate(90deg); }
+  .summary-label {
+    display: inline-flex;
+    align-items: center;
+    flex: 1;
+  }
+  .pill-mini {
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--fk-raise);
+    border: 1px solid var(--fk-hairline);
+    color: var(--muted);
+  }
+  .facts {
+    display: grid;
+    grid-template-columns: 160px 1fr;
+    gap: 6px 12px;
+    background: var(--bg-sunk);
+    border: 1px solid var(--fk-hairline);
+    border-radius: 8px;
+    padding: 10px 12px;
+    margin: 10px 0 0;
+    font-size: 12.5px;
+  }
   .facts dt { color: var(--muted); }
-  .facts dd { margin: 0; }
-  label.opt { display: flex; gap: 10px; align-items: flex-start; padding: 10px; border: 1px solid var(--line); border-radius: 8px; margin: 8px 0; background: var(--panel); cursor: pointer; }
-  label.opt small { display: block; color: var(--muted); margin-top: 2px; }
-  label.opt.disabled { opacity: .5; cursor: default; }
+  .facts dd { margin: 0; font-family: var(--font-mono); font-size: 12px; word-break: break-word; }
+
+  /* ---- Step 2: 3 Choice Cards (Optional Aitherium Account) ---- */
+  .choice-grid {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 12px;
+    margin: 14px 0;
+  }
+  .choice-card {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 16px 18px;
+    border-radius: 12px;
+    border: 1px solid var(--line);
+    background: color-mix(in srgb, var(--panel) 94%, var(--fg) 2%);
+    transition: border-color 180ms ease, background 180ms ease;
+  }
+  .choice-card:hover {
+    border-color: color-mix(in srgb, var(--brand) 48%, var(--line));
+  }
+  .choice-card.choice-local {
+    border-color: color-mix(in srgb, var(--pastel-mint) 34%, var(--line));
+    background: linear-gradient(135deg, color-mix(in srgb, var(--pastel-mint) 7%, var(--panel)), var(--panel));
+  }
+  .choice-card.choice-create {
+    border-color: color-mix(in srgb, var(--brand-lavender) 36%, var(--line));
+    background: linear-gradient(135deg, color-mix(in srgb, var(--brand-lavender) 7%, var(--panel)), var(--panel));
+  }
+  .choice-card.choice-signin {
+    border-color: color-mix(in srgb, var(--brand) 40%, var(--line));
+    background: linear-gradient(135deg, color-mix(in srgb, var(--brand) 8%, var(--panel)), var(--panel));
+  }
+  .choice-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .choice-head h3 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 650;
+  }
+  .choice-body {
+    margin: 0;
+    font-size: 13px;
+    color: var(--muted);
+    line-height: 1.48;
+  }
+  .benefit-list {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px 16px;
+    list-style: none;
+    margin: 2px 0;
+    padding: 0;
+    font-size: 12.5px;
+    color: var(--fg);
+  }
+  .benefit-list li {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+  }
+  .benefit-list li::before {
+    content: "✦";
+    color: var(--brand);
+    font-size: 11px;
+    flex: none;
+  }
+  .choice-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .step2-hint {
+    margin: 0;
+    font-size: 12px;
+    color: var(--muted);
+    padding: 7px 10px;
+    border-radius: 8px;
+    background: var(--fk-raise);
+    border: 1px solid var(--fk-hairline);
+  }
+  .banner-note {
+    margin-top: 10px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    background: var(--panel);
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+  .banner-note:empty { display: none; }
+  .banner-note.err {
+    color: var(--destructive);
+    border-color: color-mix(in srgb, var(--destructive) 42%, transparent);
+    background: color-mix(in srgb, var(--destructive) 8%, var(--panel));
+  }
+  .banner-note.ok {
+    color: var(--success);
+    border-color: color-mix(in srgb, var(--success) 42%, transparent);
+    background: color-mix(in srgb, var(--success) 8%, var(--panel));
+  }
+
+  /* ---- Step 3: Account, Avatar & Password Strength ---- */
+  .adopt-banner {
+    padding: 12px 14px;
+    border-radius: 12px;
+    border: 1px solid color-mix(in srgb, var(--brand) 38%, var(--line));
+    background: color-mix(in srgb, var(--brand) 7%, var(--panel));
+    margin-bottom: 14px;
+  }
+  .adopt-banner-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--brand);
+    margin: 0 0 8px;
+  }
+  .identity-row {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 16px;
+    align-items: center;
+  }
+  .avatar-circle {
+    width: 60px;
+    height: 60px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    color: var(--primary-foreground);
+    background: var(--brand-gradient);
+    box-shadow: 0 0 22px color-mix(in srgb, var(--fk-accent) 28%, transparent);
+    user-select: none;
+    flex: none;
+  }
+  .pw-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 8px;
+  }
+  .pw-head-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--fg);
+  }
+  .ghost-btn {
+    padding: 4px 10px;
+    font-size: 12px;
+    border-radius: 999px;
+    background: var(--fk-raise);
+    border: 1px solid var(--fk-hairline);
+    color: var(--muted);
+  }
+  .ghost-btn:hover {
+    color: var(--fg);
+    background: var(--btn);
+  }
+  .strength-wrap {
+    margin-top: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .strength-bars {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 6px;
+    height: 5px;
+  }
+  .strength-seg {
+    border-radius: 999px;
+    background: var(--fk-hairline);
+    transition: background 180ms ease;
+  }
+  .strength-wrap[data-level="1"] .strength-seg:nth-child(1) { background: var(--destructive); }
+  .strength-wrap[data-level="2"] .strength-seg:nth-child(-n+2) { background: var(--warning); }
+  .strength-wrap[data-level="3"] .strength-seg:nth-child(-n+3) { background: var(--brand); }
+  .strength-wrap[data-level="4"] .strength-seg { background: var(--success); }
+  .strength-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 12px;
+    min-height: 20px;
+  }
+  .strength-label { font-weight: 600; color: var(--muted); }
+  .strength-wrap[data-level="1"] .strength-label { color: var(--destructive); }
+  .strength-wrap[data-level="2"] .strength-label { color: var(--warning); }
+  .strength-wrap[data-level="3"] .strength-label { color: var(--brand); }
+  .strength-wrap[data-level="4"] .strength-label { color: var(--success); }
+  .match-pill {
+    font-size: 11.5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    display: none;
+  }
+  .match-pill.show { display: inline-flex; }
+  .match-pill.ok {
+    color: var(--success);
+    background: color-mix(in srgb, var(--success) 12%, transparent);
+    border: 1px solid color-mix(in srgb, var(--success) 34%, transparent);
+  }
+  .match-pill.mismatch {
+    color: var(--destructive);
+    background: color-mix(in srgb, var(--destructive) 12%, transparent);
+    border: 1px solid color-mix(in srgb, var(--destructive) 34%, transparent);
+  }
+
+  /* ---- Inputs, Option Cards & Grids ---- */
+  label.opt {
+    display: flex;
+    gap: 10px;
+    align-items: flex-start;
+    padding: 11px 13px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    margin: 8px 0;
+    background: color-mix(in srgb, var(--panel) 94%, var(--fg) 1%);
+    cursor: pointer;
+    transition: border-color 160ms ease, background 160ms ease;
+  }
+  label.opt:hover {
+    border-color: color-mix(in srgb, var(--brand) 44%, var(--line));
+  }
+  label.opt small {
+    display: block;
+    color: var(--muted);
+    margin-top: 3px;
+    line-height: 1.4;
+    font-size: 12px;
+  }
+  label.opt.disabled { opacity: 0.5; cursor: default; }
   /* Native radios/checkboxes render a near-invisible dot on this dark theme: colour them and
      outline the chosen card so the current choice is readable at a glance. */
-  label.opt input[type=radio], label.opt input[type=checkbox] { accent-color: var(--brand); width: 16px; height: 16px; margin: 2px 0 0; flex: none; }
-  label.opt:has(input:checked) { border-color: var(--brand); }
-  input[type=text], input[type=password], input[type=url] { width: 100%; padding: 7px 9px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); font: inherit; }
-  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 8px 0; }
+  label.opt input[type=radio], label.opt input[type=checkbox] {
+    accent-color: var(--brand);
+    width: 16px;
+    height: 16px;
+    margin: 2px 0 0;
+    flex: none;
+  }
+  label.opt:has(input:checked) {
+    border-color: var(--brand);
+    background: color-mix(in srgb, var(--brand) 9%, var(--panel));
+  }
+  .opt-body {
+    flex: 1;
+    min-width: 0;
+  }
+  .opt-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .opt-tags {
+    display: inline-flex;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+  .tag {
+    font-size: 10.5px;
+    font-weight: 500;
+    padding: 2px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--fk-hairline);
+    background: var(--fk-raise);
+    color: var(--muted);
+  }
+  .tag.sky {
+    color: var(--brand-sky);
+    border-color: color-mix(in srgb, var(--brand-sky) 35%, transparent);
+    background: color-mix(in srgb, var(--brand-sky) 10%, transparent);
+  }
+  .tag.mint {
+    color: var(--pastel-mint);
+    border-color: color-mix(in srgb, var(--pastel-mint) 35%, transparent);
+    background: color-mix(in srgb, var(--pastel-mint) 10%, transparent);
+  }
+  .tag.lav {
+    color: var(--pastel-lavender);
+    border-color: color-mix(in srgb, var(--pastel-lavender) 35%, transparent);
+    background: color-mix(in srgb, var(--pastel-lavender) 10%, transparent);
+  }
+  .tag.peach {
+    color: var(--pastel-peach);
+    border-color: color-mix(in srgb, var(--pastel-peach) 35%, transparent);
+    background: color-mix(in srgb, var(--pastel-peach) 10%, transparent);
+  }
+
+  /* ---- Step 4: OS Experience 4-Card Selector & Packs ---- */
+  .tier-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    margin: 10px 0 16px;
+  }
+  .tier-grid label.opt {
+    margin: 0;
+    padding: 13px 14px;
+    border-radius: 12px;
+  }
+  .tier-grid label.opt[data-tier="homeos"]:has(input:checked) {
+    border-color: var(--pastel-peach);
+    background: color-mix(in srgb, var(--pastel-peach) 10%, var(--panel));
+  }
+  .tier-grid label.opt[data-tier="aitheros"]:has(input:checked) {
+    border-color: var(--brand);
+    background: color-mix(in srgb, var(--brand) 10%, var(--panel));
+  }
+  .tier-grid label.opt[data-tier="uprizeos"]:has(input:checked) {
+    border-color: var(--pastel-mint);
+    background: color-mix(in srgb, var(--pastel-mint) 10%, var(--panel));
+  }
+  .tier-grid label.opt[data-tier="fairies"]:has(input:checked) {
+    border-color: var(--pastel-lavender);
+    background: color-mix(in srgb, var(--pastel-lavender) 10%, var(--panel));
+  }
+  .cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: 8px;
+  }
+  .cards label.opt { margin: 0; }
+  .pack-slug {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--muted);
+    background: var(--fk-raise);
+    padding: 1px 6px;
+    border-radius: 6px;
+    border: 1px solid var(--fk-hairline);
+  }
+
+  /* ---- Step 5: Brain Presets & Companions ---- */
+  .local-brain-wrap {
+    margin: 8px 0 14px 18px;
+    padding: 12px 14px;
+    border-left: 2px solid color-mix(in srgb, var(--brand) 42%, transparent);
+    border-radius: 0 10px 10px 0;
+    background: color-mix(in srgb, var(--panel) 55%, transparent);
+  }
+  .preset-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    margin: 8px 0 12px;
+  }
+  .preset-grid label.opt { margin: 0; }
+  .comp-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+    margin-top: 8px;
+  }
+  .comp-grid label.opt { margin: 0; padding: 10px 11px; }
+
+  input[type=text], input[type=password], input[type=url] {
+    width: 100%;
+    padding: 8px 11px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: var(--bg-sunk);
+    color: var(--fg);
+    font: inherit;
+    transition: border-color 160ms ease;
+  }
+  input[type=text]:focus, input[type=password]:focus, input[type=url]:focus {
+    outline: none;
+    border-color: var(--brand);
+  }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 8px 0; }
   .field { margin: 8px 0; }
   .field span { display: block; color: var(--muted); font-size: 12px; margin-bottom: 4px; }
-  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 8px; }
-  .note { color: var(--muted); font-size: 12px; line-height: 1.4; }
+  .note { color: var(--muted); font-size: 12.5px; line-height: 1.45; }
   .warn { color: var(--warning); }
   .err { color: var(--destructive); }
-  ul.log { list-style: none; padding: 0; margin: 0; }
-  ul.log li { display: grid; grid-template-columns: 22px 170px 1fr; gap: 8px; padding: 5px 0; border-bottom: 1px solid var(--line); }
-  .ok { color: var(--success); } .bad { color: var(--destructive); } .unk { color: var(--muted); }
-  footer { display: flex; gap: 8px; justify-content: flex-end; padding: 12px 24px; border-top: 1px solid var(--line); }
-  button { background: var(--btn); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: 7px 14px; font: inherit; cursor: pointer; }
-  button:hover { background: var(--btn-hi); }
-  button.primary { background: var(--brand); border-color: var(--brand); color: var(--primary-foreground); }
-  button:disabled { opacity: .5; cursor: default; }
-  #status { flex: 1; align-self: center; color: var(--muted); font-size: 12px; }
-  .install-guide { margin-top: 12px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
-  .cmd-box { margin: 6px 0 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); font-family: var(--font-mono); font-size: 12px; overflow-x: auto; user-select: all; }
+
+  /* ---- Step 6–8: Apply Progress, Restart & Celebratory Verify ---- */
+  @keyframes indeterminateSlide {
+    0% { transform: translateX(-100%); width: 42%; }
+    50% { transform: translateX(70%); width: 52%; }
+    100% { transform: translateX(250%); width: 42%; }
+  }
+  .apply-progress {
+    padding: 14px 16px;
+    border-radius: 12px;
+    border: 1px solid var(--line);
+    background: var(--panel);
+    margin: 12px 0 16px;
+  }
+  .apply-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 10px;
+    font-size: 13px;
+  }
+  .prog-track {
+    position: relative;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--fk-hairline);
+    overflow: hidden;
+  }
+  .prog-fill {
+    height: 100%;
+    width: 100%;
+    border-radius: 999px;
+    background: var(--brand-gradient);
+    transition: width 260ms ease, background 260ms ease;
+  }
+  .prog-fill.indeterminate {
+    width: 45%;
+    animation: indeterminateSlide 1.5s ease-in-out infinite;
+  }
+  .prog-fill.done {
+    width: 100%;
+    background: var(--success);
+  }
+  .prog-fill.failed {
+    width: 100%;
+    background: var(--destructive);
+  }
+  ul.log {
+    list-style: none;
+    padding: 0;
+    margin: 0;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: var(--panel);
+    overflow: hidden;
+  }
+  ul.log:empty { display: none; }
+  ul.log li {
+    display: grid;
+    grid-template-columns: 26px 200px 1fr;
+    gap: 10px;
+    align-items: baseline;
+    padding: 9px 14px;
+    border-bottom: 1px solid var(--fk-hairline);
+    font-size: 13px;
+  }
+  ul.log li:last-child { border-bottom: none; }
+  .ok { color: var(--success); font-weight: 700; }
+  .bad { color: var(--destructive); font-weight: 700; }
+  .unk { color: var(--muted); font-weight: 700; }
+
+  .restart-card {
+    padding: 18px 20px;
+    border-radius: 14px;
+    border: 1px solid color-mix(in srgb, var(--brand) 36%, var(--line));
+    background: linear-gradient(135deg, color-mix(in srgb, var(--brand) 7%, var(--panel)), var(--panel));
+    margin: 12px 0;
+  }
+  .finale-card {
+    text-align: center;
+    padding: 22px 20px 18px;
+    border-radius: 16px;
+    border: 1px solid color-mix(in srgb, var(--success) 38%, var(--line));
+    background:
+      radial-gradient(420px 180px at 50% 0%, color-mix(in srgb, var(--brand) 16%, transparent), transparent 72%),
+      color-mix(in srgb, var(--panel) 94%, var(--success) 3%);
+    margin-bottom: 16px;
+  }
+  .finale-orb {
+    width: 52px;
+    height: 52px;
+    border-radius: 50%;
+    margin: 0 auto 12px;
+    display: grid;
+    place-items: center;
+    color: var(--success);
+    background: color-mix(in srgb, var(--success) 16%, var(--panel));
+    border: 1px solid color-mix(in srgb, var(--success) 45%, transparent);
+    box-shadow: 0 0 24px color-mix(in srgb, var(--success) 28%, transparent);
+  }
+  .finale-card h2 {
+    font-size: 24px;
+    margin: 0 0 6px;
+    background: var(--brand-gradient);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+  .finale-card .chip-row { justify-content: center; margin-top: 12px; }
+
+  /* ---- Footer & Buttons ---- */
+  footer {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    justify-content: flex-end;
+    padding: 13px 28px;
+    border-top: 1px solid var(--fk-hairline);
+    background: color-mix(in srgb, var(--bg) 86%, var(--panel));
+  }
+  button {
+    background: var(--btn);
+    color: var(--fg);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 8px 15px;
+    font: inherit;
+    font-size: 13.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 140ms ease, border-color 140ms ease, opacity 140ms ease;
+  }
+  button:hover:not(:disabled) {
+    background: var(--btn-hi);
+    border-color: color-mix(in srgb, var(--brand) 42%, var(--line));
+  }
+  button.primary {
+    background: var(--brand);
+    border-color: var(--brand);
+    color: var(--primary-foreground);
+    font-weight: 600;
+  }
+  button.primary:hover:not(:disabled) {
+    background: var(--brand-sky-hover);
+    border-color: var(--brand-sky-hover);
+  }
+  button:disabled { opacity: 0.48; cursor: default; }
+  #status { flex: 1; align-self: center; color: var(--muted); font-size: 12.5px; }
+
+  .install-guide {
+    margin-top: 12px;
+    padding: 12px 14px;
+    border: 1px solid color-mix(in srgb, var(--warning) 36%, var(--line));
+    border-radius: 10px;
+    background: var(--bg-sunk);
+  }
+  .cmd-box {
+    margin: 6px 0 10px;
+    padding: 9px 11px;
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    overflow-x: auto;
+    user-select: all;
+  }
+
+  @media (max-width: 700px) {
+    main { padding: 18px 18px 24px; }
+    header, footer { padding-left: 18px; padding-right: 18px; }
+    .pillars, .tier-grid, .preset-grid, .comp-grid, .benefit-list, .row {
+      grid-template-columns: 1fr;
+    }
+    .local-brain-wrap { margin-left: 0; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    section.on, .orb-halo, .orb-ring, .prog-fill.indeterminate { animation: none; }
+    .rail-fill { transition: none; }
+  }
 </style>
 </head>
 <body>
 <header>
-  <h1>Set up Aither</h1>
+  <div class="brand-row">
+    <div class="brand-mark">
+      <div class="emblem" aria-hidden="true">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 2.5L14.8 9.2L21.5 12L14.8 14.8L12 21.5L9.2 14.8L2.5 12L9.2 9.2Z" />
+          <circle cx="12" cy="12" r="2.2" fill="currentColor" stroke="none" />
+        </svg>
+      </div>
+      <h1 class="brand-title">AitherOS <span class="brand-pill">First-Time Setup</span></h1>
+    </div>
+    <span class="step-counter" id="step-counter">Step 1 of 8</span>
+  </div>
+  <div class="rail-track" role="progressbar" aria-valuemin="1" aria-valuemax="8" aria-valuenow="1" id="rail-bar">
+    <div class="rail-fill" id="rail-fill"></div>
+  </div>
   <ol class="steps" id="steps">
-    <li data-s="welcome">Welcome</li><li data-s="signin">Sign in</li><li data-s="account">Account</li>
-    <li data-s="agents">Agent &amp; packs</li><li data-s="inference">Inference</li><li data-s="apply">Apply</li>
-    <li data-s="restart">Restart</li><li data-s="verify">Verify</li>
+    <li data-s="welcome">Welcome</li><li data-s="signin">Account Sync</li><li data-s="account">Account</li>
+    <li data-s="agents">OS &amp; Packs</li><li data-s="inference">AI Brain</li><li data-s="apply">Personalize</li>
+    <li data-s="restart">Restart</li><li data-s="verify">Ready</li>
   </ol>
 </header>
+
 <main>
+  <!-- Step 1: Arrival & OS Introduction -->
   <section data-s="welcome">
-    <h2>This machine</h2>
-    <p class="lead">Nothing has changed yet. This is what the setup found.</p>
-    <dl class="facts" id="facts"><dt>Checking</dt><dd>…</dd></dl>
-    <p class="note warn" id="engine-note" hidden></p>
-    <div class="install-guide" id="install-guide" hidden>
-      <p class="note">Open PowerShell and run:</p>
-      <pre class="cmd-box" id="install-cmd"></pre>
-      <p class="note">Or use the short installer mirror:</p>
-      <pre class="cmd-box" id="install-alt-cmd"></pre>
+    <div class="hero">
+      <div class="orb-wrap" aria-hidden="true">
+        <div class="orb-halo"></div>
+        <div class="orb-ring"></div>
+        <div class="orb-core">
+          <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2.5L15 9L21.5 12L15 15L12 21.5L9 15L2.5 12L9 9Z" />
+            <circle cx="12" cy="12" r="2.4" fill="currentColor" stroke="none" />
+          </svg>
+        </div>
+      </div>
+      <h2>Welcome to AitherOS</h2>
+      <p class="hero-sub">Your private, local-first AI operating system — runs on your hardware, answers to your voice, and works completely offline.</p>
+      <div class="pillars">
+        <div class="pillar">
+          <span class="pillar-title">Private On-Device AI &middot; $0</span>
+          <span class="pillar-sub">Runs locally on your GPU or CPU with zero cloud bills.</span>
+        </div>
+        <div class="pillar">
+          <span class="pillar-title">Voice &amp; Context Control</span>
+          <span class="pillar-sub">Talk naturally to your OS with live workspace awareness.</span>
+        </div>
+        <div class="pillar">
+          <span class="pillar-title">4 OS Experiences</span>
+          <span class="pillar-sub">HomeOS, AitherOS, UprizeOS, and FAIRIES cluster mode.</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="card-panel" id="readiness-card">
+      <div class="readiness-head">
+        <div class="readiness-left">
+          <span class="status-dot" id="readiness-dot"></span>
+          <span class="readiness-title" id="readiness-title">Checking your hardware readiness…</span>
+        </div>
+        <span class="pill-mini" id="readiness-badge">Read-only check</span>
+      </div>
+      <div class="chip-row" id="readiness-chips"></div>
+      <p class="note warn" id="engine-note" hidden></p>
+      <div class="install-guide" id="install-guide" hidden>
+        <p class="note">Open PowerShell and run:</p>
+        <pre class="cmd-box" id="install-cmd"></pre>
+        <p class="note">Or use the short installer mirror:</p>
+        <pre class="cmd-box" id="install-alt-cmd"></pre>
+      </div>
+      <details class="sys-details" id="sys-details">
+        <summary><span class="summary-label">System details</span><span class="pill-mini">Nothing changed yet</span></summary>
+        <dl class="facts" id="facts"><dt>Checking</dt><dd>…</dd></dl>
+      </details>
     </div>
   </section>
 
+  <!-- Step 2: Optional Aitherium Account -->
   <section data-s="signin">
-    <h2>Sign in with Aitherium</h2>
-    <p class="lead">Sign in with your Aitherium account (idp.aitherium.com), or skip sign-in to configure Local-Only / Offline mode (no account required).</p>
-    <p class="note" id="signin-note"></p>
+    <h2>Optional Aitherium Account</h2>
+    <p class="lead">AitherOS works 100% locally with no account required. Choose how you want to start — you can link or unlink an Aitherium account anytime later.</p>
+
+    <div class="choice-grid">
+      <div class="choice-card choice-local">
+        <div class="choice-head">
+          <h3>Stay 100% Local (No Account Needed)</h3>
+          <span class="tag mint">Sovereign &middot; Offline</span>
+        </div>
+        <p class="choice-body">Keep everything strictly on this computer. Zero sign-in, zero telemetry, zero cloud dependency — full local AI and offline operation from day one.</p>
+        <div class="choice-actions">
+          <button type="button" id="btn-skip-signin">Skip sign-in (Local-Only)</button>
+        </div>
+      </div>
+
+      <div class="choice-card choice-create">
+        <div class="choice-head">
+          <h3>Create a Free Aitherium Account</h3>
+          <span class="tag lav">Free &middot; Optional</span>
+        </div>
+        <ul class="benefit-list">
+          <li>Cross-device sync for settings &amp; memory</li>
+          <li>Private AitherMesh across your devices</li>
+          <li>Verified Packs &amp; Store capabilities</li>
+          <li>Optional Cloud Burst when you choose</li>
+        </ul>
+        <div class="choice-actions">
+          <button type="button" id="btn-create-account">Create Free Aitherium Account</button>
+        </div>
+        <p class="step2-hint">Step 2: Once you verify your email in the browser, click Sign In with Aitherium below.</p>
+      </div>
+
+      <div class="choice-card choice-signin">
+        <div class="choice-head">
+          <h3>Sign In with Existing Aitherium Account</h3>
+          <span class="tag sky">1-Click Browser PKCE</span>
+        </div>
+        <p class="choice-body">Opens idp.aitherium.com in your default browser and links this machine automatically via secure loopback PKCE, with automatic pairing fallback if needed.</p>
+        <div class="choice-actions">
+          <button type="button" id="btn-signin" class="primary">Sign In with Aitherium</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="banner-note" id="signin-note" role="status"></div>
   </section>
 
+  <!-- Step 3: Create Your Computer Account -->
   <section data-s="account">
-    <h2>Your Linux account</h2>
+    <h2>Create Your Computer Account</h2>
     <p class="lead" id="account-lead"></p>
-    <div id="adopt-box" hidden>
+
+    <div class="adopt-banner" id="adopt-box" hidden>
+      <p class="adopt-banner-title">Existing home directory detected on your data disk</p>
       <label class="opt"><input type="radio" name="mode" value="adopt" checked />
-        <span><b id="adopt-title"></b><small id="adopt-sub"></small></span></label>
+        <span class="opt-body"><b id="adopt-title"></b><small id="adopt-sub"></small></span></label>
       <label class="opt"><input type="radio" name="mode" value="create" />
-        <span>Create a new account instead</span></label>
+        <span class="opt-body"><b>Create a new account instead</b><small>Start fresh at uid 1000 with a new Linux username.</small></span></label>
     </div>
-    <div class="field"><span>User name</span><input type="text" id="name" autocomplete="off" spellcheck="false" /></div>
-    <h2 style="margin-top:18px">Admin access (sudo)</h2>
-    <label class="opt"><input type="radio" name="sudo" value="password" checked />
-      <span>sudo asks for a password<small>Set it here. Nobody else sees it: it is hashed inside awnix before it is stored.</small></span></label>
-    <div class="row" id="pw-row">
-      <div class="field"><span id="pw-label">Password</span><input type="password" id="pw" autocomplete="new-password" /></div>
-      <div class="field"><span>Confirm</span><input type="password" id="pw2" autocomplete="new-password" /></div>
+
+    <div class="card-panel">
+      <div class="identity-row">
+        <div class="avatar-circle" id="acct-avatar" aria-hidden="true">AO</div>
+        <div>
+          <div class="row">
+            <div class="field">
+              <span>Display name (optional)</span>
+              <input type="text" id="display-name" placeholder="Alex Rivera" autocomplete="name" />
+            </div>
+            <div class="field">
+              <span>Linux username</span>
+              <input type="text" id="name" placeholder="alex" autocomplete="off" spellcheck="false" />
+            </div>
+          </div>
+          <p class="note" id="name-hint">Lowercase letters, digits, hyphens (-) and underscores (_).</p>
+        </div>
+      </div>
     </div>
-    <label class="opt"><input type="radio" name="sudo" value="nopasswd" />
-      <span>Passwordless sudo<small>Anyone signed in to this Windows account can already become root in awnix; this password protects sudo inside Linux only.</small></span></label>
-    <label class="opt" id="locked-opt" hidden><input type="checkbox" id="locked" />
-      <span>No Linux password at all<small>The account is locked for password login; WSL logs you in.</small></span></label>
+
+    <div class="card-panel" id="pw-row">
+      <div class="pw-head">
+        <span class="pw-head-title" id="pw-label">Password</span>
+        <button type="button" class="ghost-btn" id="pw-toggle" aria-pressed="false">Show passwords</button>
+      </div>
+      <div class="row">
+        <div class="field"><span>Password</span><input type="password" id="pw" autocomplete="new-password" /></div>
+        <div class="field"><span>Confirm password</span><input type="password" id="pw2" autocomplete="new-password" /></div>
+      </div>
+      <div class="strength-wrap" id="pw-strength" data-level="0">
+        <div class="strength-bars" aria-hidden="true">
+          <div class="strength-seg"></div>
+          <div class="strength-seg"></div>
+          <div class="strength-seg"></div>
+          <div class="strength-seg"></div>
+        </div>
+        <div class="strength-meta">
+          <span class="strength-label" id="pw-strength-label">Enter at least 8 characters</span>
+          <span class="match-pill" id="pw-match"></span>
+        </div>
+      </div>
+      <p class="note">Hashed locally inside awnix before storage — your password never leaves this machine in plaintext.</p>
+    </div>
+
+    <details class="adv-details" id="sudo-details">
+      <summary>
+        <span class="summary-label">Advanced admin &amp; sudo options</span>
+        <span class="pill-mini" id="sudo-summary">Password required</span>
+      </summary>
+      <label class="opt"><input type="radio" name="sudo" value="password" checked />
+        <span class="opt-body"><b>sudo asks for a password</b><small>Set it above. Nobody else sees it: it is hashed inside awnix before it is stored.</small></span></label>
+      <label class="opt"><input type="radio" name="sudo" value="nopasswd" />
+        <span class="opt-body"><b>Passwordless sudo</b><small>Anyone signed in to this Windows account can already become root in awnix; this password protects sudo inside Linux only.</small></span></label>
+      <label class="opt" id="locked-opt" hidden><input type="checkbox" id="locked" />
+        <span class="opt-body"><b>No Linux password at all</b><small>The account is locked for password login; WSL logs you in automatically.</small></span></label>
+    </details>
+
     <p class="note err" id="account-err"></p>
   </section>
 
+  <!-- Step 4: Choose Your OS Experience & Packs -->
   <section data-s="agents">
-    <h2>Your agent</h2>
-    <label class="opt"><input type="checkbox" id="daemon" checked /><span>Run my agent in the background<small>A user service that starts at boot, even before you log in.</small></span></label>
-    <label class="opt"><input type="checkbox" id="awsh" checked /><span>Open awsh when I log in</span></label>
-    <label class="opt"><input type="checkbox" id="restore" checked /><span>Restore my settings, key names and memory<small>awsettings, your license, vault key NAMES (values stay in the vault) and your memory scope.</small></span></label>
-    <h2 style="margin-top:18px">Capability packs</h2>
+    <h2>Choose Your OS Experience &amp; Packs</h2>
+    <p class="lead">Pick the desktop experience that matches how you work — you can switch tiers anytime without losing your files or agents.</p>
+
+    <div class="tier-grid" id="os-tier-grid">
+      <label class="opt" data-tier="homeos">
+        <input type="radio" name="osTier" value="homeos" checked />
+        <span class="opt-body">
+          <span class="opt-head"><b>HomeOS</b><span class="tag peach">Calm Family Default</span></span>
+          <small>Warm, uncluttered everyday desktop with 100% local AI and safe voice guardrails.</small>
+        </span>
+      </label>
+      <label class="opt" data-tier="aitheros">
+        <input type="radio" name="osTier" value="aitheros" />
+        <span class="opt-body">
+          <span class="opt-head"><b>AitherOS</b><span class="tag sky">Sovereign AI</span></span>
+          <small>Sovereign AI workstation with universal Action Bar, Mission Control &amp; local coding.</small>
+        </span>
+      </label>
+      <label class="opt" data-tier="uprizeos">
+        <input type="radio" name="osTier" value="uprizeos" />
+        <span class="opt-body">
+          <span class="opt-head"><b>UprizeOS</b><span class="tag mint">Enterprise</span></span>
+          <small>Enterprise workstation with SSO/RBAC, team workspaces, CRM &amp; managed quotas.</small>
+        </span>
+      </label>
+      <label class="opt" data-tier="fairies">
+        <input type="radio" name="osTier" value="fairies" />
+        <span class="opt-body">
+          <span class="opt-head"><b>FAIRIES</b><span class="tag lav">Server &amp; Cluster OS</span></span>
+          <small>Tier-4 server &amp; cluster control plane with distributed inference and microagent swarms.</small>
+        </span>
+      </label>
+    </div>
+
+    <h3>Your background agent</h3>
+    <label class="opt"><input type="checkbox" id="daemon" checked />
+      <span class="opt-body"><b>Run my agent in the background</b><small>A user service that starts at boot, even before you log in.</small></span></label>
+    <label class="opt"><input type="checkbox" id="awsh" checked />
+      <span class="opt-body"><b>Open awsh when I log in</b><small>Starts your Aither shell automatically in new interactive sessions.</small></span></label>
+    <label class="opt"><input type="checkbox" id="restore" checked />
+      <span class="opt-body"><b>Restore my settings, key names and memory</b><small>Syncs awsettings, your license, vault key names (values stay private in your vault) and your memory scope.</small></span></label>
+
+    <h3>Capability packs</h3>
     <div class="cards" id="packs"></div>
   </section>
 
+  <!-- Step 5: On-Device AI Brain & Companions -->
   <section data-s="inference">
-    <h2>Where your agent thinks</h2>
-    <label class="opt" id="inf-local"><input type="radio" name="inf" value="local" checked /><span>On this machine<small id="inf-local-sub"></small></span></label>
-    <div id="local-brain-box" style="margin:6px 0 14px 22px">
-      <p class="note" style="margin:0 0 8px">Brain preset (sized automatically to your GPU, RAM and disk):</p>
-      <label class="opt"><input type="radio" name="preset" value="flagship" checked /><span>Aither Flagship (Recommended)<small>Best overall local cartridge for this hardware (AitherZeal-35B v2, Loyal 6GB, or AitherBits-4B v2).</small></span></label>
-      <label class="opt"><input type="radio" name="preset" value="assistant" /><span>Personal Assistant (Loyal 6GB)<small>Fast 27B assistant in 5.8 GiB VRAM — leaves room for Vision, Voice and Image Studio.</small></span></label>
-      <label class="opt"><input type="radio" name="preset" value="engineer" /><span>Engineer &amp; Coding Powerhouse<small>Highest-precision AitherZeal-35B MoTE coding cartridge for 16–32 GB GPUs and DGX Spark.</small></span></label>
-      <label class="opt"><input type="radio" name="preset" value="private" /><span>Private Uncensored Local<small>100% local, zero-cloud abliterated cartridge.</small></span></label>
-      <p class="note" style="margin:12px 0 6px">Local companions:</p>
-      <label class="opt"><input type="checkbox" id="comp-vision" value="vision" checked /><span>Vision projector (mmproj)<small>Read screenshots, PDFs and images locally.</small></span></label>
-      <label class="opt"><input type="checkbox" id="comp-voice" value="voice" checked /><span>Local Voice (STT + Aither TTS)<small>Hands-free offline speech (~139 MB).</small></span></label>
-      <label class="opt"><input type="checkbox" id="comp-image" value="image" /><span>SANA Image Studio<small>On-device 1024px image generation.</small></span></label>
+    <h2>On-Device AI Brain &amp; Companions</h2>
+    <p class="lead">Choose where your agent thinks. On-device cartridges run privately on your hardware with zero cloud fees.</p>
+
+    <label class="opt" id="inf-local">
+      <input type="radio" name="inf" value="local" checked />
+      <span class="opt-body">
+        <span class="opt-head"><b>On this machine</b><span class="tag mint">100% Private &middot; $0</span></span>
+        <small id="inf-local-sub"></small>
+      </span>
+    </label>
+
+    <div id="local-brain-box" class="local-brain-wrap">
+      <p class="note">Brain preset (sized automatically to your GPU, RAM and disk):</p>
+      <div class="preset-grid">
+        <label class="opt">
+          <input type="radio" name="preset" value="flagship" checked />
+          <span class="opt-body">
+            <span class="opt-head"><b>Aither Flagship</b><span class="opt-tags"><span class="tag sky">Recommended</span><span class="tag">Auto-Sized</span></span></span>
+            <small>Best overall local cartridge for this hardware (AitherZeal-35B v2, Loyal 6GB, or AitherBits-4B v2).</small>
+          </span>
+        </label>
+        <label class="opt">
+          <input type="radio" name="preset" value="assistant" />
+          <span class="opt-body">
+            <span class="opt-head"><b>Personal Assistant</b><span class="opt-tags"><span class="tag mint">5.8 GiB VRAM</span></span></span>
+            <small>Fast 27B Loyal 6GB assistant — leaves room for Vision, Voice and Image Studio.</small>
+          </span>
+        </label>
+        <label class="opt">
+          <input type="radio" name="preset" value="engineer" />
+          <span class="opt-body">
+            <span class="opt-head"><b>Engineer &amp; Coding</b><span class="opt-tags"><span class="tag lav">16–32 GB GPU</span></span></span>
+            <small>Highest-precision AitherZeal-35B MoTE coding cartridge for workstation GPUs and DGX Spark.</small>
+          </span>
+        </label>
+        <label class="opt">
+          <input type="radio" name="preset" value="private" />
+          <span class="opt-body">
+            <span class="opt-head"><b>Private Uncensored</b><span class="opt-tags"><span class="tag peach">Zero Cloud</span></span></span>
+            <small>100% local, zero-cloud abliterated cartridge.</small>
+          </span>
+        </label>
+      </div>
+
+      <p class="note">Local companions:</p>
+      <div class="comp-grid">
+        <label class="opt">
+          <input type="checkbox" id="comp-vision" value="vision" checked />
+          <span class="opt-body">
+            <span class="opt-head"><b>Vision</b><span class="tag">mmproj</span></span>
+            <small>Read screenshots, PDFs and images locally.</small>
+          </span>
+        </label>
+        <label class="opt">
+          <input type="checkbox" id="comp-voice" value="voice" checked />
+          <span class="opt-body">
+            <span class="opt-head"><b>Local Voice</b><span class="tag">~139 MB</span></span>
+            <small>Hands-free offline STT &amp; Aither TTS.</small>
+          </span>
+        </label>
+        <label class="opt">
+          <input type="checkbox" id="comp-image" value="image" />
+          <span class="opt-body">
+            <span class="opt-head"><b>SANA Studio</b><span class="tag">1024px</span></span>
+            <small>On-device 1024px image generation.</small>
+          </span>
+        </label>
+      </div>
     </div>
-    <label class="opt"><input type="radio" name="inf" value="mesh" /><span>DGX / mesh<small>An OpenAI-compatible endpoint on your network.</small></span></label>
-    <div class="field" id="mesh-row" hidden><span>Mesh URL</span><input type="url" id="mesh-url" placeholder="https://dgx.local:8000/v1" /></div>
-    <label class="opt"><input type="radio" name="inf" value="cloud" /><span>Cloud<small>Used only if your vault holds a provider key. Otherwise the setup keeps local and says so. Add a key in Vault to enable.</small></span></label>
+
+    <label class="opt">
+      <input type="radio" name="inf" value="mesh" />
+      <span class="opt-body">
+        <span class="opt-head"><b>DGX / Private Mesh</b><span class="tag sky">LAN &middot; Tailnet</span></span>
+        <small>An OpenAI-compatible inference endpoint running on your own network.</small>
+      </span>
+    </label>
+    <div class="field" id="mesh-row" hidden>
+      <span>Mesh URL</span>
+      <input type="url" id="mesh-url" placeholder="https://dgx.local:8000/v1" />
+    </div>
+
+    <label class="opt">
+      <input type="radio" name="inf" value="cloud" />
+      <span class="opt-body">
+        <span class="opt-head"><b>Cloud BYOK</b><span class="tag">Vault Key Only</span></span>
+        <small>Used only if your Vault holds a provider key. Otherwise setup keeps local and tells you. Add a key in Vault to enable.</small>
+      </span>
+    </label>
   </section>
 
+  <!-- Step 6: Personalizing -->
   <section data-s="apply">
-    <h2>Setting up</h2>
-    <p class="lead">The fleet is locked for maintenance while this runs.</p>
+    <h2>Personalizing your AitherOS workstation…</h2>
+    <p class="lead">Applying your account, OS experience, capability packs, and AI brain. The fleet is locked for maintenance while this runs.</p>
+    <div class="apply-progress">
+      <div class="apply-meta">
+        <span id="apply-phase">Preparing setup…</span>
+        <span class="pill-mini" id="apply-count">In progress</span>
+      </div>
+      <div class="prog-track">
+        <div class="prog-fill indeterminate" id="apply-bar"></div>
+      </div>
+    </div>
     <ul class="log" id="apply-log"></ul>
   </section>
 
+  <!-- Step 7: Restart -->
   <section data-s="restart">
-    <h2>Finish: restart awnix</h2>
-    <p class="lead" id="restart-lead"></p>
-    <p class="note">The restart re-attaches the fleet data disk before anything else starts. The fleet is offline for about a minute.</p>
-    <p class="note" id="restart-note"></p>
+    <h2>Finish with a quick restart</h2>
+    <div class="restart-card">
+      <p class="lead" id="restart-lead"></p>
+      <p class="note">Restarting re-attaches your fleet data disk cleanly before anything else starts and verifies that every service comes back smoothly. The fleet is offline for about a minute.</p>
+      <p class="note" id="restart-note"></p>
+    </div>
   </section>
 
+  <!-- Step 8: Celebratory Verify -->
   <section data-s="verify">
-    <h2>Check</h2>
+    <div class="finale-card">
+      <div class="finale-orb" aria-hidden="true">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="20 6 9 17 4 12" />
+        </svg>
+      </div>
+      <h2>Welcome to AitherOS</h2>
+      <p class="note" id="finale-sub">Your AitherOS workstation is configured and ready.</p>
+      <div class="chip-row" id="finale-chips"></div>
+    </div>
     <ul class="log" id="verify-log"></ul>
   </section>
 </main>
+
 <footer>
   <span id="status"></span>
   <button id="back">Back</button>
   <button id="alt" hidden></button>
   <button id="next" class="primary">Continue</button>
 </footer>
+
 <script>
 "use strict";
 const api = window.aitherSetup;
 const ORDER = ["welcome", "signin", "account", "agents", "inference", "apply", "restart", "verify"];
+const TIER_LABELS = { homeos: "HomeOS", aitheros: "AitherOS", uprizeos: "UprizeOS", fairies: "FAIRIES" };
+const PRESET_LABELS = { flagship: "Aither Flagship", assistant: "Personal Assistant", engineer: "Engineer & Coding", private: "Private Uncensored" };
 const $ = (id) => document.getElementById(id);
-const state = { step: "welcome", pre: null, who: null, applied: null, skipLogin: false };
+const state = {
+  step: "welcome",
+  pre: null,
+  who: null,
+  applied: null,
+  skipLogin: false,
+  usernameTouched: false,
+  applySteps: 0,
+};
 
-function el(tag, text, cls) { const e = document.createElement(tag); if (text !== undefined) e.textContent = text; if (cls) e.className = cls; return e; }
-function status(t, cls) { const s = $("status"); s.textContent = t || ""; s.className = cls || ""; }
+function el(tag, text, cls) {
+  const e = document.createElement(tag);
+  if (text !== undefined) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+}
+function status(t, cls) {
+  const s = $("status");
+  s.textContent = t || "";
+  s.className = cls || "";
+}
 function show(step) {
   state.step = step;
   for (const s of document.querySelectorAll("section")) s.classList.toggle("on", s.dataset.s === step);
@@ -174,11 +1401,24 @@ function show(step) {
     const j = ORDER.indexOf(li.dataset.s);
     li.className = j === i ? "on" : j < i ? "done" : "";
   }
-  $("back").hidden = !["account", "agents", "inference"].includes(step);
+  const pct = ((i + 1) / ORDER.length) * 100;
+  $("rail-fill").style.width = `${pct}%`;
+  $("rail-bar").setAttribute("aria-valuenow", String(i + 1));
+  $("step-counter").textContent = `Step ${i + 1} of ${ORDER.length}`;
+  $("back").textContent = "Back";
+  $("back").hidden = !["signin", "account", "agents", "inference"].includes(step);
   $("alt").hidden = true;
   $("next").disabled = false;
 }
-function busy(on, text) { $("next").disabled = on; $("back").disabled = on; status(on ? text : ""); }
+function busy(on, text) {
+  $("next").disabled = on;
+  $("back").disabled = on;
+  for (const id of ["btn-skip-signin", "btn-create-account", "btn-signin"]) {
+    const b = $(id);
+    if (b) b.disabled = on;
+  }
+  status(on ? text : "");
+}
 function mark(ok) { return ok === true ? ["✓", "ok"] : ok === false ? ["✗", "bad"] : ["–", "unk"]; }
 function logRow(list, label, ok, note) {
   const [m, c] = mark(ok);
@@ -186,26 +1426,96 @@ function logRow(list, label, ok, note) {
   li.append(el("span", m, c), el("span", label), el("span", note || "", "note"));
   $(list).append(li);
 }
+function addChip(parent, text, cls) {
+  parent.append(el("span", text, cls ? `chip ${cls}` : "chip"));
+}
+
+function enterSignIn() {
+  show("signin");
+  $("signin-note").textContent = "";
+  $("signin-note").className = "banner-note";
+  $("next").textContent = "Sign in with Aitherium";
+  $("alt").hidden = false;
+  $("alt").textContent = "Skip sign-in (Local-Only)";
+}
+
+async function doSkipSignIn() {
+  if (api.skipSignIn) {
+    await api.skipSignIn();
+  }
+  state.skipLogin = true;
+  state.who = null;
+  status("Local-only / offline mode (sign-in skipped)");
+  if (state.pre && state.pre.platform === "darwin") {
+    fillPacks(); show("agents"); return;
+  }
+  fillAccount(); syncSudo(); show("account");
+}
+
+async function doCreateAccount() {
+  if (!api.createAccount) return;
+  busy(true, "Opening Aitherium registration in your browser…");
+  const r = await api.createAccount();
+  busy(false);
+  if (!r || !r.ok) {
+    $("signin-note").textContent = (r && r.error) || "Could not open your browser. Visit app.aitherium.com to create a free account.";
+    $("signin-note").className = "banner-note err";
+    return;
+  }
+  $("signin-note").textContent = "Browser opened to create your free Aitherium account. Once you verify your email, click Sign In with Aitherium below.";
+  $("signin-note").className = "banner-note ok";
+  status("Registration page opened in your browser");
+}
+
+async function handleSignIn() {
+  if (await signIn()) {
+    if (state.pre && state.pre.platform === "darwin") {
+      fillPacks(); show("agents"); return;
+    }
+    fillAccount(); syncSudo(); show("account");
+  }
+}
 
 async function preflight() {
   busy(true, "Looking at this machine…");
+  $("readiness-dot").className = "status-dot";
+  $("readiness-title").textContent = "Checking your hardware readiness…";
+  $("readiness-badge").textContent = "Read-only check";
+  $("readiness-chips").textContent = "";
   const r = await api.preflight();
   busy(false);
   const f = $("facts"); f.textContent = "";
+  const chips = $("readiness-chips"); chips.textContent = "";
   $("engine-note").hidden = true;
   $("engine-note").className = "note warn";
   $("install-guide").hidden = true;
   $("alt").hidden = true;
   state.installCommand = "";
   const fact = (k, v) => { f.append(el("dt", k), el("dd", v)); };
-  if (!r.ok) { state.needEngine = false; state.pre = null; fact("Problem", r.error); $("next").textContent = "Try again"; return; }
+  if (!r.ok) {
+    state.needEngine = false;
+    state.pre = null;
+    $("readiness-dot").className = "status-dot err";
+    $("readiness-title").textContent = "Could not inspect this machine";
+    $("readiness-badge").textContent = "Needs attention";
+    $("sys-details").open = true;
+    fact("Problem", r.error);
+    $("next").textContent = "Try again";
+    return;
+  }
   const v = r.value;
   if (!v.ready) {
     state.pre = null;
+    $("readiness-dot").className = "status-dot warn";
+    $("readiness-title").textContent = "A quick step is needed before setup";
+    $("readiness-badge").textContent = "Action required";
+    $("sys-details").open = true;
     $("engine-note").hidden = false;
     $("engine-note").textContent = v.message;
     if (v.wslMissing || v.distroMissing) {
       state.needEngine = false;
+      addChip(chips, v.wslMissing ? "WSL2 not enabled yet" : "WSL2 ready", v.wslMissing ? "warn" : "ok");
+      addChip(chips, `${v.distro || "awnix"} distro not installed`, "warn");
       fact("WSL2", v.wslMissing ? "not installed or not enabled" : "available");
       fact(v.distro || "awnix", "not installed");
       const cmd = v.installCommand || "irm https://aitherium.com/awnix.ps1 | iex";
@@ -219,6 +1529,7 @@ async function preflight() {
       $("next").textContent = "Check again";
       return;
     }
+    addChip(chips, "Setup engine update available", "warn");
     fact("Setup engine", v.status.installed ? `missing: ${v.status.missingCaps.join(", ")}` : "not found");
     if (v.canInstallEngine) { $("next").textContent = "Install the setup engine from this desk"; state.needEngine = true; }
     else { state.needEngine = false; $("next").textContent = "Try again"; }
@@ -227,31 +1538,45 @@ async function preflight() {
   state.needEngine = false;
   state.pre = v.probe;
   const p = v.probe;
+  $("readiness-dot").className = "status-dot ready";
+  $("readiness-title").textContent = p.configured
+    ? `AitherOS is ready to reconfigure (${p.state && p.state.user ? p.state.user : "configured"})`
+    : "This machine is ready for AitherOS";
+  $("readiness-badge").textContent = "Hardware ready";
+  $("sys-details").open = false;
+
   if (p.platform === "darwin") {
+    addChip(chips, "macOS Local Config", "accent");
+    addChip(chips, p.gpu ? "Apple Silicon GPU Ready" : "CPU Mode Ready", p.gpu ? "ok" : "");
+    if (p.configured) addChip(chips, "Configured", "ok");
     fact("Platform", "macOS (local config)");
     fact("Config path", "~/.aither/");
     fact("Apple Silicon / GPU", p.gpu ? "yes" : "CPU / standard");
     fact("Already set up", p.configured ? `yes, for ${p.state && p.state.user}` : "no");
   } else {
+    addChip(chips, "awnix Engine Ready", "ok");
+    addChip(chips, p.gpu ? "GPU Acceleration Ready" : "CPU Local AI Ready", p.gpu ? "accent" : "");
+    if (p.data_mount) addChip(chips, "Data Disk Attached", "ok");
+    if (p.suggestion && p.suggestion.mode === "adopt") addChip(chips, `Existing Home: ${p.suggestion.name}`, "accent");
     fact("awnix", p.systemd ? `running (systemd ${p.systemd})` : "running");
     fact("Data disk", p.data_mount ? `attached at ${p.data_mount}` : "not attached");
     fact("uid 1000", p.uid1000 ? `${p.uid1000.name}${p.uid1000.service_account ? " (a service account; it moves)" : ""}` : "free");
-    fact("Your old home", p.suggestion.mode === "adopt" ? `${p.suggestion.adopt_home}` : "none found");
+    fact("Your old home", p.suggestion && p.suggestion.mode === "adopt" ? `${p.suggestion.adopt_home}` : "none found");
     fact("GPU", p.gpu ? "yes" : "none seen");
     fact("Already set up", p.configured ? `yes, for ${p.state && p.state.user}` : "no");
   }
-  $("next").textContent = p.configured ? "Reconfigure" : "Continue";
+  $("next").textContent = p.configured ? "Reconfigure" : "Get Started";
 }
 
 async function signIn() {
   busy(true, "Waiting for your browser…");
-  $("signin-note").className = "note";
+  $("signin-note").className = "banner-note";
   $("signin-note").textContent = "A browser tab opened. Come back here when it says “Signed in”.";
   const r = await api.signIn();
   busy(false);
   if (!r.ok) {
     $("signin-note").textContent = r.error;
-    $("signin-note").className = "note err";
+    $("signin-note").className = "banner-note err";
     $("next").textContent = "Try again";
     $("alt").hidden = false;
     $("alt").textContent = "Skip sign-in (Local-Only)";
@@ -261,6 +1586,81 @@ async function signIn() {
   state.who = r.value;
   status(`Signed in as ${r.value.username || r.value.email}`);
   return true;
+}
+
+function suggestUsername(display) {
+  const slug = String(display || "")
+    .toLowerCase()
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .replace(/^[^a-z_]+/, "")
+    .slice(0, 32);
+  return slug;
+}
+
+function initialsOf(display, username) {
+  const src = String(display || "").trim() || String(username || "").trim();
+  if (!src) return "AO";
+  const parts = src.split(/[\s._-]+/).filter(Boolean);
+  if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+  return src.slice(0, 2).toUpperCase();
+}
+
+function syncAvatarAndName() {
+  const dn = $("display-name").value;
+  const nm = $("name").value.trim();
+  $("acct-avatar").textContent = initialsOf(dn, nm);
+  const hint = $("name-hint");
+  if (!nm) {
+    hint.textContent = "Lowercase letters, digits, hyphens (-) and underscores (_).";
+    hint.className = "note";
+  } else if (/^[a-z_][a-z0-9_-]{0,31}$/.test(nm)) {
+    hint.textContent = `Linux account “${nm}” looks good ✓`;
+    hint.className = "note ok";
+  } else {
+    hint.textContent = "Must start with a lowercase letter or _ and use only a-z, 0-9, - or _.";
+    hint.className = "note err";
+  }
+}
+
+function evaluatePasswordStrength(pw) {
+  if (!pw) return { level: 0, label: state.keepable ? "Leave blank to keep your current password" : "Enter at least 8 characters" };
+  let score = 0;
+  if (pw.length >= 8) score += 1;
+  if (pw.length >= 12) score += 1;
+  const classes = [/[a-z]/, /[A-Z]/, /[0-9]/, /[^A-Za-z0-9]/].filter((re) => re.test(pw)).length;
+  if (classes >= 2) score += 1;
+  if (classes >= 3 && pw.length >= 12) score += 1;
+  if (pw.length >= 16 && classes >= 2) score = 4;
+  if (pw.length < 8) return { level: 1, label: "Weak — use at least 8 characters" };
+  if (score <= 1) return { level: 1, label: "Weak" };
+  if (score === 2) return { level: 2, label: "Fair" };
+  if (score === 3) return { level: 3, label: "Strong" };
+  return { level: 4, label: "Great" };
+}
+
+function syncPasswordFeedback() {
+  const pw = $("pw").value;
+  const pw2 = $("pw2").value;
+  const res = evaluatePasswordStrength(pw);
+  $("pw-strength").dataset.level = String(res.level);
+  $("pw-strength-label").textContent = res.label;
+  const pill = $("pw-match");
+  if (!pw && !pw2) {
+    pill.className = "match-pill";
+    pill.textContent = "";
+  } else if (!pw2) {
+    pill.className = "match-pill";
+    pill.textContent = "";
+  } else if (pw === pw2) {
+    pill.className = "match-pill show ok";
+    pill.textContent = "Passwords match ✓";
+  } else {
+    pill.className = "match-pill show mismatch";
+    pill.textContent = "Passwords don't match";
+  }
 }
 
 function fillAccount() {
@@ -279,9 +1679,20 @@ function fillAccount() {
       + (state.keepable ? " Leave the password empty to keep your current one."
         : (state.accountExists ? " It has no Linux password yet: set one, or choose passwordless sudo." : ""));
     if (state.keepable) $("pw-label").textContent = "New password (empty = keep)";
+    else $("pw-label").textContent = "Password";
+  } else {
+    $("pw-label").textContent = "Password";
   }
-  $("account-lead").textContent = adopt ? "Your migrated home was found." : "A new account is created at uid 1000.";
-  $("name").value = adopt ? sug.name : (state.who && state.who.suggestedName) || "";
+  $("sudo-details").open = Boolean(adopt && state.accountExists && !state.keepable);
+  $("account-lead").textContent = adopt
+    ? "Your migrated home was found. Confirm your username and password below."
+    : "Create your local Linux account at uid 1000. Everything stays private on this computer.";
+  const initialName = adopt ? sug.name : (state.who && state.who.suggestedName) || "";
+  $("name").value = initialName;
+  state.usernameTouched = Boolean(initialName);
+  $("account-err").textContent = "";
+  syncAvatarAndName();
+  syncPasswordFeedback();
   $("next").textContent = "Continue";
 }
 function sel(name) { const x = document.querySelector(`input[name=${name}]:checked`); return x ? x.value : ""; }
@@ -289,7 +1700,11 @@ function syncSudo() {
   const nop = sel("sudo") === "nopasswd";
   $("locked-opt").hidden = !nop;
   if (!nop) $("locked").checked = false;
-  $("pw-row").style.display = $("locked").checked ? "none" : "";
+  const locked = $("locked").checked;
+  $("pw-row").style.display = locked ? "none" : "";
+  $("sudo-summary").textContent = locked
+    ? "Locked (WSL auto-login)"
+    : (nop ? "Passwordless sudo" : "Password required");
 }
 function readAccount() {
   const mode = $("adopt-box").hidden ? "create" : sel("mode");
@@ -302,10 +1717,14 @@ function readAccount() {
   const keepable = state.keepable && (mode === "adopt" || state.pre.configured);
   if (sudo === "password" && !locked && !pw && !keepable) return { error: "Set a password: sudo will ask for it." };
   const sug = state.pre.suggestion || {};
-  return { mode, name, password: locked ? "" : pw, sudo, locked,
-    adoptHome: mode === "adopt" ? sug.adopt_home : "", uid: mode === "adopt" ? sug.uid : undefined,
-    gid: mode === "adopt" ? sug.gid : undefined, reconfigure: Boolean(state.pre.configured),
-    accountExists: Boolean(keepable) };
+  return {
+    mode, name, password: locked ? "" : pw, sudo, locked,
+    adoptHome: mode === "adopt" ? sug.adopt_home : "",
+    uid: mode === "adopt" ? sug.uid : undefined,
+    gid: mode === "adopt" ? sug.gid : undefined,
+    reconfigure: Boolean(state.pre.configured),
+    accountExists: Boolean(keepable),
+  };
 }
 
 function fillPacks() {
@@ -314,13 +1733,27 @@ function fillPacks() {
   for (const p of cat.profiles) {
     const l = el("label", undefined, "opt");
     const i = el("input"); i.type = "checkbox"; i.value = p.id; i.checked = cat.default.includes(p.id);
-    const s = el("span"); s.append(el("b", p.id), el("small", p.title));
+    const s = el("span", undefined, "opt-body");
+    const titleRaw = String(p.title || p.id);
+    const colon = titleRaw.indexOf(":");
+    const heading = colon > 0 ? titleRaw.slice(0, colon).trim() : titleRaw;
+    const desc = colon > 0 ? titleRaw.slice(colon + 1).trim() : "";
+    const head = el("span", undefined, "opt-head");
+    head.append(el("b", heading), el("span", p.id, "pack-slug"));
+    s.append(head);
+    if (desc) s.append(el("small", desc));
     l.append(i, s); box.append(l);
   }
+  const existingTier = state.pre && state.pre.state && String(state.pre.state.os_tier || "").toLowerCase();
+  if (existingTier && Object.prototype.hasOwnProperty.call(TIER_LABELS, existingTier)) {
+    const radio = document.querySelector(`input[name="osTier"][value="${existingTier}"]`);
+    if (radio) radio.checked = true;
+  }
   $("restore").checked = !state.skipLogin;
+  $("next").textContent = "Continue";
 }
 function fillInference() {
-  $("inf-local-sub").textContent = state.pre.gpu ? "A GPU was found on this machine." : "No GPU seen; small local models only.";
+  $("inf-local-sub").textContent = state.pre.gpu ? "A GPU was found on this machine." : "No GPU seen; fast compact local models recommended.";
   if (state.pre.mesh_url) $("mesh-url").value = state.pre.mesh_url;
   $("local-brain-box").hidden = sel("inf") !== "local";
 }
@@ -339,6 +1772,7 @@ async function apply() {
     }
     : readAccount();
   const packs = [...$("packs").querySelectorAll("input:checked")].map((i) => i.value);
+  const osTier = sel("osTier") || "homeos";
   const backend = sel("inf");
   let inference;
   if (backend === "mesh") {
@@ -353,6 +1787,7 @@ async function apply() {
   }
   answers = {
     ...acct,
+    osTier,
     packs,
     daemon: $("daemon").checked,
     awsh: $("awsh").checked,
@@ -363,21 +1798,37 @@ async function apply() {
   };
   // The password leaves the page with this call and is cleared from the fields now.
   $("pw").value = ""; $("pw2").value = "";
+  syncPasswordFeedback();
   show("apply");
   $("apply-log").textContent = "";
+  state.applySteps = 0;
+  $("apply-phase").textContent = "Personalizing your AitherOS workstation…";
+  $("apply-count").textContent = "In progress";
+  $("apply-bar").className = "prog-fill indeterminate";
   busy(true, "Applying…");
   const r = await api.apply(answers);
   answers.password = "";
   busy(false);
-  if (!r.ok) { logRow("apply-log", "Setup stopped", false, r.error); $("next").textContent = "Back to the start"; state.failed = true; return; }
+  if (!r.ok) {
+    $("apply-phase").textContent = "Setup paused — review the error below";
+    $("apply-count").textContent = "Stopped";
+    $("apply-bar").className = "prog-fill failed";
+    logRow("apply-log", "Setup stopped", false, r.error);
+    $("next").textContent = "Back to the start";
+    state.failed = true;
+    return;
+  }
+  $("apply-phase").textContent = "Workstation configured";
+  $("apply-count").textContent = "Complete";
+  $("apply-bar").className = "prog-fill done";
   state.applied = r.value;
   if (isDarwin && !r.value.needsRestart) {
     await verify();
     return;
   }
   $("restart-lead").textContent = r.value.needsRestart
-    ? "Required: some of this only takes hold after awnix restarts (" + r.value.restartReasons.join("; ") + ")."
-    : "Recommended: a restart proves everything still holds at boot.";
+    ? "Required: some changes take hold once awnix restarts (" + r.value.restartReasons.join("; ") + ")."
+    : "Recommended: a quick restart proves every service holds cleanly at boot.";
   show("restart");
   $("next").textContent = "Restart when idle";
   $("alt").hidden = false; $("alt").textContent = "Restart now";
@@ -394,8 +1845,26 @@ async function restart(mode) {
   }
   await verify();
 }
+function fillFinaleSummary() {
+  const chips = $("finale-chips");
+  chips.textContent = "";
+  if (answers && answers.name) addChip(chips, `Account: ${answers.name}`, "ok");
+  if (answers && answers.osTier) addChip(chips, `Experience: ${TIER_LABELS[answers.osTier] || answers.osTier}`, "accent");
+  if (state.skipLogin) addChip(chips, "Local-Only (Offline)", "ok");
+  else if (state.who && (state.who.username || state.who.email)) addChip(chips, `Aitherium: ${state.who.username || state.who.email}`, "accent");
+  if (answers && answers.inference) {
+    const inf = answers.inference;
+    const brain = inf.backend === "local"
+      ? `Local AI (${PRESET_LABELS[inf.preset] || inf.preset || "Flagship"})`
+      : (inf.backend === "mesh" ? "Private Mesh AI" : "Cloud BYOK");
+    addChip(chips, brain);
+  }
+  const tierName = (answers && TIER_LABELS[answers.osTier]) || "AitherOS";
+  $("finale-sub").textContent = `Your ${tierName} workstation is configured, verified, and ready to launch.`;
+}
 async function verify() {
   show("verify");
+  fillFinaleSummary();
   $("verify-log").textContent = "";
   busy(true, "Checking…");
   const r = await api.verify();
@@ -407,10 +1876,45 @@ async function verify() {
 }
 
 api.onProgress((ev) => {
-  if (ev.event === "step") logRow("apply-log", ev.step, ev.ok, ev.note);
-  else if (ev.event === "phase") status(ev.note || `Working: ${ev.phase}…`);
-  else if (ev.event === "signin-fallback") $("signin-note").textContent = "Approve this sign-in in the browser tab that opened (one click).";
+  if (ev.event === "step") {
+    state.applySteps += 1;
+    $("apply-count").textContent = `${state.applySteps} ${state.applySteps === 1 ? "step" : "steps"}`;
+    logRow("apply-log", ev.step, ev.ok, ev.note);
+  } else if (ev.event === "phase") {
+    const label = ev.note || `Personalizing: ${ev.phase}…`;
+    $("apply-phase").textContent = label;
+    status(label);
+  } else if (ev.event === "signin-fallback") {
+    $("signin-note").className = "banner-note";
+    $("signin-note").textContent = "Approve this sign-in in the browser tab that opened (one click).";
+  }
 });
+
+$("display-name").addEventListener("input", () => {
+  const mode = $("adopt-box").hidden ? "create" : sel("mode");
+  if (mode === "create" && !state.usernameTouched) {
+    $("name").value = suggestUsername($("display-name").value);
+  }
+  syncAvatarAndName();
+});
+$("name").addEventListener("input", () => {
+  state.usernameTouched = Boolean($("name").value.trim());
+  syncAvatarAndName();
+});
+$("pw").addEventListener("input", syncPasswordFeedback);
+$("pw2").addEventListener("input", syncPasswordFeedback);
+$("pw-toggle").addEventListener("click", () => {
+  const showing = $("pw").type === "text";
+  const nextType = showing ? "password" : "text";
+  $("pw").type = nextType;
+  $("pw2").type = nextType;
+  $("pw-toggle").textContent = showing ? "Show passwords" : "Hide passwords";
+  $("pw-toggle").setAttribute("aria-pressed", String(!showing));
+});
+
+$("btn-skip-signin").addEventListener("click", () => { void doSkipSignIn(); });
+$("btn-create-account").addEventListener("click", () => { void doCreateAccount(); });
+$("btn-signin").addEventListener("click", () => { void handleSignIn(); });
 
 document.addEventListener("change", (e) => {
   if (e.target.name === "sudo" || e.target.id === "locked") syncSudo();
@@ -418,26 +1922,44 @@ document.addEventListener("change", (e) => {
     $("mesh-row").hidden = sel("inf") !== "mesh";
     $("local-brain-box").hidden = sel("inf") !== "local";
   }
-  if (e.target.name === "mode") $("name").value = sel("mode") === "adopt" ? state.pre.suggestion.name : ((state.who && state.who.suggestedName) || "");
+  if (e.target.name === "mode") {
+    const mode = sel("mode");
+    const nextName = mode === "adopt"
+      ? state.pre.suggestion.name
+      : (suggestUsername($("display-name").value) || (state.who && state.who.suggestedName) || "");
+    $("name").value = nextName;
+    state.usernameTouched = mode === "adopt" || Boolean(nextName);
+    syncAvatarAndName();
+  }
 });
 
 $("back").addEventListener("click", () => {
   if (state.step === "restart") return void verify();
+  if (state.step === "signin") {
+    show("welcome");
+    $("next").textContent = state.pre && state.pre.configured ? "Reconfigure" : "Get Started";
+    return;
+  }
+  if (state.step === "account") return void enterSignIn();
+  if (state.step === "agents") {
+    if (state.pre && state.pre.platform === "darwin") return void enterSignIn();
+    show("account");
+    $("next").textContent = "Continue";
+    return;
+  }
+  if (state.step === "inference") {
+    show("agents");
+    $("next").textContent = "Continue";
+    return;
+  }
   const i = ORDER.indexOf(state.step);
-  if (i > 2) show(ORDER[i - 1]);
+  if (i > 0) show(ORDER[i - 1]);
 });
+
 $("alt").addEventListener("click", async () => {
   if (state.step === "signin") {
-    if (api.skipSignIn) {
-      await api.skipSignIn();
-    }
-    state.skipLogin = true;
-    state.who = null;
-    status("Local-only / offline mode (sign-in skipped)");
-    if (state.pre && state.pre.platform === "darwin") {
-      fillPacks(); show("agents"); return;
-    }
-    fillAccount(); syncSudo(); show("account"); return;
+    await doSkipSignIn();
+    return;
   }
   if (state.step === "welcome" && state.installCommand) {
     try {
@@ -451,6 +1973,7 @@ $("alt").addEventListener("click", async () => {
   if (state.step === "restart") return void restart("now");
   if (state.step === "verify") return void verify();
 });
+
 $("next").addEventListener("click", async () => {
   switch (state.step) {
     case "welcome":
@@ -469,19 +1992,10 @@ $("next").addEventListener("click", async () => {
         return void preflight();
       }
       if (!state.pre) return void preflight();
-      show("signin");
-      $("signin-note").textContent = "";
-      $("next").textContent = "Sign in with Aitherium";
-      $("alt").hidden = false;
-      $("alt").textContent = "Skip sign-in (Local-Only)";
+      enterSignIn();
       return;
     case "signin":
-      if (await signIn()) {
-        if (state.pre && state.pre.platform === "darwin") {
-          fillPacks(); show("agents"); return;
-        }
-        fillAccount(); syncSudo(); show("account");
-      }
+      await handleSignIn();
       return;
     case "account": {
       const a = readAccount();

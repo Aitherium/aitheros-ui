@@ -189,6 +189,7 @@ function wireIpc() {
   ipcMain.handle("desk:setup-install-engine", verb(() => need().installEngine()));
   ipcMain.handle("desk:setup-signin", verb(() => need().signIn()));
   ipcMain.handle("desk:setup-skip-signin", verb(() => need().skipSignIn()));
+  ipcMain.handle("desk:setup-create-account", verb(() => need().createAccount()));
   ipcMain.handle("desk:setup-apply", verb(async (answers) => {
     const a = answers && typeof answers === "object" ? { ...answers } : {};
     try {
@@ -219,8 +220,8 @@ function createSetupWindow(options = {}) {
     return win;
   }
   win = new BrowserWindow({
-    width: 760, height: 720, minWidth: 560, minHeight: 560, show: false,
-    title: "Set up Aither", backgroundColor: "#0f1218", autoHideMenuBar: true,
+    width: 880, height: 740, minWidth: 640, minHeight: 580, show: false,
+    title: "Welcome to AitherOS — Setup", backgroundColor: "#050507", autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, "setup-preload.cjs"),
       contextIsolation: true, nodeIntegration: false, sandbox: true,

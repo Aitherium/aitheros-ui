@@ -14,7 +14,7 @@ const path = require("node:path");
 
 const oidc = require("./desk-oidc.cjs");
 const { Provisioner, WslRunner, LocalRunner, isAwnixHost, resolveSetupTarget, TOKEN_PATH, SEED_PATH, DESK_PRESENT } = require("./awnix-provision.cjs");
-const { SetupWizard, buildSeed, mergeAuthStore, maintenanceLock, AWNIX_INSTALL_COMMAND, AWNIX_ALT_INSTALL_COMMAND } = require("./setup-wizard.cjs");
+const { SetupWizard, buildSeed, mergeAuthStore, maintenanceLock, OS_TIERS, CREATE_ACCOUNT_URL, AWNIX_INSTALL_COMMAND, AWNIX_ALT_INSTALL_COMMAND } = require("./setup-wizard.cjs");
 
 const OIDC_TOKEN = "oidc-ACCESS-secret-3c1f9e";
 const DESK_TOKEN = "desk-SESSION-secret-81aa20";
@@ -972,6 +972,7 @@ test("T5-B02: setup-window IPC handlers reject foreign event.sender across all d
       "desk:setup-install-engine",
       "desk:setup-signin",
       "desk:setup-skip-signin",
+      "desk:setup-create-account",
       "desk:setup-apply",
       "desk:setup-restart",
       "desk:setup-verify",
@@ -994,5 +995,100 @@ test("T5-B02: setup-window IPC handlers reject foreign event.sender across all d
   } finally {
     Module._load = origLoad;
     delete require.cache[modPath];
+  }
+});
+
+test("OOBE polish: createAccount opens pinned registration URL and ignores arbitrary args", async () => {
+  const opened = [];
+  const runner = scriptedRunner({});
+  const wiz = new SetupWizard({
+    runner,
+    openExternal: async (url) => { opened.push(url); },
+  });
+  const res = await wiz.createAccount("https://evil.example/phish");
+  assert.equal(CREATE_ACCOUNT_URL, "https://app.aitherium.com/login?mode=register");
+  assert.deepEqual(opened, [CREATE_ACCOUNT_URL]);
+  assert.deepEqual(res, { opened: true, url: CREATE_ACCOUNT_URL });
+
+  const noBrowser = new SetupWizard({ runner });
+  await assert.rejects(
+    noBrowser.createAccount(),
+    (err) => err instanceof WizardError && err.code === "no_browser",
+  );
+});
+
+test("OOBE polish: buildSeed validates optional osTier and omits it when unspecified", () => {
+  assert.deepEqual(OS_TIERS, ["homeos", "aitheros", "uprizeos", "fairies"]);
+
+  const omitted = buildSeed({ name: "alice", sudo: "nopasswd", locked: true });
+  assert.equal("os_tier" in omitted, false, "os_tier must be omitted when osTier is unspecified");
+
+  const empty = buildSeed({ name: "alice", sudo: "nopasswd", locked: true, osTier: "" });
+  assert.equal("os_tier" in empty, false, "os_tier must be omitted when osTier is blank");
+
+  for (const tier of OS_TIERS) {
+    const s = buildSeed({ name: "alice", sudo: "nopasswd", locked: true, osTier: tier });
+    assert.equal(s.os_tier, tier);
+  }
+
+  const normalized = buildSeed({ name: "alice", sudo: "nopasswd", locked: true, osTier: "  HomeOS " });
+  assert.equal(normalized.os_tier, "homeos");
+
+  assert.throws(
+    () => buildSeed({ name: "alice", sudo: "nopasswd", locked: true, osTier: "mystery-os" }),
+    (err) => err instanceof WizardError && err.code === "bad_os_tier",
+  );
+});
+
+test("OOBE polish: HTML, preload, and window security/UX contracts hold", () => {
+  const html = fs.readFileSync(path.join(__dirname, "setup-window.html"), "utf8");
+  const style = (html.match(/<style>[\s\S]*?<\/style>/) || [""])[0];
+  assert.deepEqual(style.match(/#[0-9a-fA-F]{3,8}\b/g) || [], [], "zero literal #hex colors in <style>");
+  assert.doesNotMatch(html, /innerHTML/);
+  assert.doesNotMatch(html, /access_token|device_code/);
+  assert.match(html, /Content-Security-Policy" content="default-src 'none'/);
+
+  // Welcome hero + 3 pillars + collapsible system details
+  assert.match(html, /Welcome to AitherOS/);
+  assert.match(html, /Private On-Device AI/);
+  assert.match(html, /Voice &amp; Context Control/);
+  assert.match(html, /4 OS Experiences/);
+  assert.match(html, /<details class="sys-details"/);
+
+  // Optional Aitherium account 3 choice cards
+  assert.match(html, /Stay 100% Local \(No Account Needed\)/);
+  assert.match(html, /Create Free Aitherium Account/);
+  assert.match(html, /api\.createAccount/);
+  assert.match(html, /Step 2: Once you verify your email in the browser, click Sign In with Aitherium below\./);
+
+  // Account step: live avatar, display name, password strength meter, match pill, show/hide toggle
+  assert.match(html, /id="acct-avatar"/);
+  assert.match(html, /id="display-name"/);
+  assert.match(html, /id="pw-strength"/);
+  assert.match(html, /id="pw-match"/);
+  assert.match(html, /id="pw-toggle"/);
+  for (const label of ["Weak", "Fair", "Strong", "Great"]) {
+    assert.ok(html.includes(label), `missing password strength label: ${label}`);
+  }
+
+  // 4 canonical OS experience tiers
+  for (const tier of ["homeos", "aitheros", "uprizeos", "fairies"]) {
+    assert.match(html, new RegExp(`name="osTier"\\s+value="${tier}"`), `missing osTier option ${tier}`);
+  }
+
+  // Preload & window contracts
+  const preloadSrc = fs.readFileSync(path.join(__dirname, "setup-preload.cjs"), "utf8");
+  assert.match(preloadSrc, /skipSignIn:\s*\(\)\s*=>\s*ipcRenderer\.invoke\("desk:setup-skip-signin"\)/);
+  assert.match(preloadSrc, /createAccount:\s*\(\)\s*=>\s*ipcRenderer\.invoke\("desk:setup-create-account"\)/);
+
+  const winSrc = fs.readFileSync(path.join(__dirname, "setup-window.cjs"), "utf8");
+  assert.match(winSrc, /width:\s*880,\s*height:\s*740,\s*minWidth:\s*640,\s*minHeight:\s*580/);
+  assert.match(winSrc, /ipcMain\.handle\("desk:setup-create-account",\s*verb\(/);
+
+  // Spelling & LF line-ending check across all setup-* files
+  for (const fname of ["setup-window.html", "setup-window.cjs", "setup-wizard.cjs", "setup-preload.cjs"]) {
+    const raw = fs.readFileSync(path.join(__dirname, fname));
+    assert.equal(raw.includes(Buffer.from("\r\n")), false, `CRLF found in ${fname}`);
+    assert.doesNotMatch(raw.toString("utf8"), /\baether/i, `forbidden spelling in ${fname}`);
   }
 });

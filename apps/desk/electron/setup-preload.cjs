@@ -10,6 +10,7 @@ contextBridge.exposeInMainWorld("aitherSetup", {
   installEngine: () => ipcRenderer.invoke("desk:setup-install-engine"),
   signIn: () => ipcRenderer.invoke("desk:setup-signin"),
   skipSignIn: () => ipcRenderer.invoke("desk:setup-skip-signin"),
+  createAccount: () => ipcRenderer.invoke("desk:setup-create-account"),
   apply: (answers) => ipcRenderer.invoke("desk:setup-apply", answers && typeof answers === "object" ? answers : {}),
   restart: (mode) => ipcRenderer.invoke("desk:setup-restart", mode === "now" ? "now" : "idle"),
   verify: () => ipcRenderer.invoke("desk:setup-verify"),

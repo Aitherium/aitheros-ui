@@ -32,6 +32,8 @@ const MAINT_LOCK = path.join(os.homedir(), ".aither", "wsl-maintenance.lock");
 const RENEW_BEFORE_MS = 7 * 24 * 3600 * 1000;
 const BRAIN_PRESETS = ["flagship", "assistant", "engineer", "private"];
 const COMPANION_IDS = ["vision", "voice", "image"];
+const OS_TIERS = Object.freeze(["homeos", "aitheros", "uprizeos", "fairies"]);
+const CREATE_ACCOUNT_URL = "https://app.aitherium.com/login?mode=register";
 const MODEL_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const AWNIX_INSTALL_COMMAND = "irm https://aitherium.com/awnix.ps1 | iex";
 const AWNIX_ALT_INSTALL_COMMAND = "irm https://a30.run/goodbye | iex";
@@ -144,6 +146,11 @@ function buildSeed(answers, { passwordHash = null, hostname = "" } = {}) {
     agent_packs: Array.isArray(a.agentPacks) ? a.agentPacks.map(String) : [],
     inference, awsh_login: a.awsh !== false, hostname,
   };
+  if (a.osTier !== undefined && a.osTier !== null && String(a.osTier).trim() !== "") {
+    const osTier = String(a.osTier).trim().toLowerCase();
+    if (!OS_TIERS.includes(osTier)) throw new WizardError(`unknown OS experience tier: ${osTier}`, "bad_os_tier");
+    seed.os_tier = osTier;
+  }
   if (a.reconfigure) seed.reconfigure = true;
   return seed;
 }
@@ -268,6 +275,15 @@ class SetupWizard extends EventEmitter {
     return this.identity;
   }
 
+  /** Open the pinned Aitherium account registration page in the system browser. */
+  async createAccount() {
+    if (typeof this.d.openExternal !== "function") {
+      throw new WizardError("cannot open browser on this host", "no_browser");
+    }
+    await this.d.openExternal(CREATE_ACCOUNT_URL);
+    return { opened: true, url: CREATE_ACCOUNT_URL };
+  }
+
   /** %USERPROFILE%\.aither\auth.json for adk/awsettings/AitherConnect on Windows. */
   async writeWindowsAuth(tokenBody) {
     const f = this.d.fsImpl;
@@ -336,6 +352,7 @@ class SetupWizard extends EventEmitter {
       this.lastApply = {
         user: seed.user.name, sudoMode: seed.user.sudo, adoptHome: seed.user.adopt_home || "",
         uid: seed.user.uid || 1000, skippedLogin: skipLogin, platform: this.d.platform,
+        ...(seed.os_tier ? { osTier: seed.os_tier } : {}),
         needsRestart: Boolean(done.needs_restart) || !du.ok,
         restartReasons: [...(done.restart_reasons || []), ...(du.ok ? [] : ["default user needs a restart"])],
       };
@@ -411,6 +428,6 @@ function maintenanceLock({ file = MAINT_LOCK, fsImpl = fs, now = Date.now } = {}
 
 module.exports = {
   SetupWizard, WizardError, ProvisionError, buildSeed, mergeAuthStore, resolveAuthProfile,
-  AUTH_PROFILE_ORDER, maintenanceLock, MAINT_LOCK, BRAIN_PRESETS, COMPANION_IDS,
-  AWNIX_INSTALL_COMMAND, AWNIX_ALT_INSTALL_COMMAND,
+  AUTH_PROFILE_ORDER, maintenanceLock, MAINT_LOCK, BRAIN_PRESETS, COMPANION_IDS, OS_TIERS,
+  CREATE_ACCOUNT_URL, AWNIX_INSTALL_COMMAND, AWNIX_ALT_INSTALL_COMMAND,
 };
