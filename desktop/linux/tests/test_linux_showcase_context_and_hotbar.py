@@ -390,8 +390,10 @@ def test_secret_scrubbing_underscore_padding_slice_boundaries_and_isolation(tmp_
 
     jwt_hdr = _b64(b'{"alg":"HS256","typ":"JWT"}')
     jwt_sig = _b64(b"signature_bytes_1234567890")
-    space_jwt = f"{jwt_hdr}.{_b64(b'{ \"sub\": \"1234567890\", \"name\": \"Alice\" }')}.{jwt_sig}"
-    pretty_jwt = f"{jwt_hdr}.{_b64(b'{\n  \"sub\": \"1234567890\"\n}')}.{jwt_sig}"
+    space_payload = _b64(b'{ "sub": "1234567890", "name": "Alice" }')
+    pretty_payload = _b64(b'{\n  "sub": "1234567890"\n}')
+    space_jwt = f"{jwt_hdr}.{space_payload}.{jwt_sig}"
+    pretty_jwt = f"{jwt_hdr}.{pretty_payload}.{jwt_sig}"
     assert space_jwt.split(".")[1].startswith("eyAi")
     assert pretty_jwt.split(".")[1].startswith("ewog")
 
