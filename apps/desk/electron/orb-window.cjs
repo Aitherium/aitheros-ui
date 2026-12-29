@@ -5914,19 +5914,16 @@ function moreMenu({ atFairy = false } = {}) {
   return showMenu("orb", { header: "Aither · more", items }, { atFairy, radial: true });
 }
 
-/** The old native "spirit menu" entry points (right click on the page, the bridge) now
- *  open THE pill menu: there is one fairy menu. */
+/** The old native "spirit menu" entry points (right click on the fairy/avatar,
+ *  the bridge) now open the ONE unified Alt+Space radial (quick-menu.cjs PAGES)
+ *  on the Fairy page — zero separate multi-page menu sprawl (owner 2026-12-29). */
 function spiritMenu() {
-  // Owner 2026-11-23: the orb's own right-click menu is retired into the ONE ring.
-  // "This fairy" is the page it opens on: one slice per open card, plus every control
-  // the old menu carried (Hide, Dock answers, display, sprite, desk doors, quit).
   hideMenu();
   hideTip();
   return openRing({
     at: orbCenter(),
     hold: false,
     fly: false,
-    pages: selfRingPages(),
     page: 1,
   });
 }
@@ -7006,7 +7003,7 @@ function handlers() {
       if (!win || !win.isVisible()) return hideTip();
       return showTip(text, point);
     }),
-    // Right click: a companion's menu, or the orb's. A pick is checked against the menu shown.
+    // Right click: a companion's menu, or legacy internal orbMenu hook (live avatar & fairy right-clicks use spiritMenu -> openRing).
     "desk:fairy-menu": guard((_sender, id, agent) => fairyMenuFor(id, agent)),
     "desk:orb-menu": guard(() => orbMenu()),
     "desk:menu-pick": guard((_sender, id) => menuPick(id)),

@@ -1,0 +1,52 @@
+[package]
+name = "awdesk-shell"
+version = "0.5.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-Electron native Rust desktop shell (Edge WebView2 + Multi-Tab Dual-Profile AitherBrowser + Native Avatar/Fairy Host + Unified Alt+Space Radial + 4-Tier OS Shell + :47931 daemon) for AitherOS."
+
+[[bin]]
+name = "awdesk-shell"
+path = "src/main.rs"
+
+[features]
+default = []
+linux-webview = ["dep:tao", "dep:wry", "dep:muda", "dep:tray-icon", "dep:global-hotkey"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tiny_http = "0.12"
+ureq = { version = "2", default-features = false, features = ["json", "tls"] }
+
+[target.'cfg(not(windows))'.dependencies]
+tao = { version = "0.30", optional = true }
+wry = { version = "0.47", optional = true }
+muda = { version = "0.15", optional = true }
+tray-icon = { version = "0.19", optional = true }
+global-hotkey = { version = "0.6", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+tao = "0.30"
+wry = "0.47"
+muda = "0.15"
+tray-icon = "0.19"
+global-hotkey = "0.6"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_System_Com",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

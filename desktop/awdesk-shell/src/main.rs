@@ -1,0 +1,132 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod bridge;
+mod daemon;
+mod win32_ops;
+#[cfg(any(windows, feature = "linux-webview"))]
+mod ui_gui;
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+fn parse_args() -> (Option<PathBuf>, Option<u16>, Option<bool>, bool) {
+    let args: Vec<String> = std::env::args().collect();
+    let mut ui_dir = None;
+    let mut port = None;
+    let mut zen_override = None;
+    let mut smoke_server = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--ui-dir" if i + 1 < args.len() => {
+                ui_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--port" if i + 1 < args.len() => {
+                port = args[i + 1].parse::<u16>().ok();
+                i += 2;
+            }
+            "--zen" => {
+                zen_override = Some(true);
+                i += 1;
+            }
+            "--command" => {
+                zen_override = Some(false);
+                i += 1;
+            }
+            "--smoke-server" => {
+                smoke_server = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    (ui_dir, port, zen_override, smoke_server)
+}
+
+fn main() {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let (ui_override, port_override, zen_override, smoke_server) = parse_args();
+
+    // Single-instance guard for GUI mode (kernel releases automatically on exit or crash)
+    let _single_instance_lock = if !smoke_server {
+        match std::net::TcpListener::bind("127.0.0.1:47939") {
+            Ok(l) => Some(l),
+            Err(_) => {
+                eprintln!("[awdesk-shell] Already running (single-instance lock on 127.0.0.1:47939).");
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
+    let ui_dir = daemon::resolve_ui_dir(&exe_dir, ui_override.as_deref());
+
+    let handle = match daemon::start_awdesk_daemon(ui_dir.clone(), port_override) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("[awdesk-shell] {e}");
+            std::process::exit(1);
+        }
+    };
+
+    if let Some(z) = zen_override {
+        if let Ok(mut st) = handle.state.lock() {
+            st.layout_mode = if z { "zen" } else { "command" }.to_string();
+        }
+    }
+
+    if smoke_server {
+        let house = handle
+            .state
+            .lock()
+            .map(|s| s.house.clone())
+            .unwrap_or_else(|_| "Aitherium".to_string());
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "service": "awdesk-shell",
+                "runtime": "rust-wry",
+                "version": env!("CARGO_PKG_VERSION"),
+                "port": handle.port,
+                "owns47931": handle.owns_47931,
+                "house": house,
+                "user": daemon::resolve_user_label(),
+                "uiDir": handle.ui_dir.to_string_lossy(),
+            })
+        );
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    }
+
+    #[cfg(any(windows, feature = "linux-webview"))]
+    {
+        if let Err(e) = ui_gui::run_awdesk_gui(&handle) {
+            eprintln!("[awdesk-shell] GUI error: {e}");
+            std::process::exit(1);
+        }
+    }
+
+    #[cfg(not(any(windows, feature = "linux-webview")))]
+    {
+        eprintln!(
+            "[awdesk-shell] Headless Linux daemon listening on http://127.0.0.1:{} (owns_47931={})",
+            handle.port, handle.owns_47931
+        );
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    }
+}

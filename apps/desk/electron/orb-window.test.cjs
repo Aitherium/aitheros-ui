@@ -1853,13 +1853,13 @@ test("right click on the orb: inbox, answer window, quiet 1 h (nudges held), set
   await invoke("desk:menu-pick", menuWin(), "more");
   assert.equal((await invoke("desk:menu-pick", menuWin(), "less")).ok, true);
   assert.ok(lastSent(menuWin(), "orb:menu").items.some((i) => i.id === "more"), "Back returns to the short menu");
-  // Owner 2026-11-23: the orb's own right-click menu is retired into the ONE ring.
+  // Owner 2026-12-29: the fairy's right-click opens the ONE unified Alt+Space ring.
   let openedRing = null;
   orbWindow.setRingOpener({ openRadial: (o) => { openedRing = o; if (typeof o.onDone === "function") o.onDone({ closed: true }); return { ok: true }; }, isVisible: () => false, hide() {} });
   const viaPage = await invoke("desk:spirit-menu", orbWin());
   assert.equal(viaPage.ok, true, "the fairy's right click opens the ONE ring");
-  assert.equal(openedRing.page, 1, "it opens on the This-fairy page");
-  assert.ok(openedRing.pages.some((p) => p.id === "self"), "with the fairy's own pages");
+  assert.equal(openedRing.page, 1, "it opens on the unified Alt+Space Fairy page");
+  assert.equal(openedRing.pages, undefined, "uses the unified Alt+Space radial PAGES");
   assert.equal(nativeMenuPopups, 0, "the old pill menu is not opened any more");
   orbWindow.setRingOpener(null);
   await invoke("desk:orb-menu", orbWin());
@@ -2038,8 +2038,8 @@ test("fairy.menu (palette / bridge): the keyboard's door opens the ONE ring on t
   const r = await orbWindow.run("menu");
   assert.equal(r.ok, true);
   assert.ok(opened, "the ring renderer was asked to open");
-  assert.equal(opened.page, 1, "it opens on the This-fairy page");
-  assert.ok(opened.pages.some((p) => p.id === "self"), "with the fairy's own pages");
+  assert.equal(opened.page, 1, "it opens on the unified Alt+Space Fairy page");
+  assert.equal(opened.pages, undefined, "it uses the unified Alt+Space radial PAGES instead of a separate custom menu");
   assert.equal(menuWin(), null, "the retired pill menu is not opened");
   orbWindow.setRingOpener(null);
   const reg = require("./command-registry.cjs");

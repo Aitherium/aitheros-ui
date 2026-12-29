@@ -2197,25 +2197,22 @@ function createWindow() {
       debugLog(`[renderer console] ${event.sourceId}:${event.lineNumber} — ${event.message}`);
     }
   });
-  // Right-click the avatar opens the DESK PANEL (the bead deck), not a native
-  // menu — owner redesign 2026-08-25: "move away from nested menus... on right
-  // click a full ui/ux opens up". Right-DRAG still pans the camera; the menu
-  // only pops on release. The renderer's camera controls preventDefault() the
-  // contextmenu event, so the preload relays it over IPC — keep the native
-  // handler too as a fallback. All the old submenus (decisions, talk, models,
-  // Aitheros Online, avatar slots, size) are now deck sections, one click deep
-  // instead of three.
-  avatarWindow.webContents.on("context-menu", () => {
-    try { orbWindow.orbMenu({ at: screen.getCursorScreenPoint() }); } catch { createDeckWindow(); }
-  });
+  // Right-click the avatar opens the unified Alt+Space radial (quick-menu.cjs via
+  // orbWindow.openRing) on the Fairy/Avatar page — NEVER the retired overlapping
+  // orb-radial-menu.cjs pill wheel (owner 2026-12-29).
+  const openAvatarRing = () => {
+    try {
+      const at = screen.getCursorScreenPoint();
+      void orbWindow.openRing({ at, hold: false, fly: false, page: 1 });
+    } catch {
+      try { quickMenu.openRadial({ at: screen.getCursorScreenPoint(), page: 1 }); } catch { createDeckWindow(); }
+    }
+  };
+  avatarWindow.webContents.on("context-menu", openAvatarRing);
   ipcMain.removeAllListeners("desk:context-menu");
-  ipcMain.on("desk:context-menu", () => {
-    try { orbWindow.orbMenu({ at: screen.getCursorScreenPoint() }); } catch { createDeckWindow(); }
-  });
+  ipcMain.on("desk:context-menu", openAvatarRing);
   ipcMain.removeAllListeners("desk:avatar-radial-menu");
-  ipcMain.on("desk:avatar-radial-menu", () => {
-    try { orbWindow.orbMenu({ at: screen.getCursorScreenPoint() }); } catch { popupAvatarMenu("slot0"); }
-  });
+  ipcMain.on("desk:avatar-radial-menu", openAvatarRing);
 
   // Measured: middle-mouse-drag moves the window, Shift+middle-drag resizes it
   // (preload.cjs sends these). Both start and move sample Electron's own DIP
@@ -6466,44 +6463,12 @@ function trayTemplateNow() {
   // The agent swarm's own submenu (agent-swarm-host.cjs): grow / shrink, stages, the goblin.
   try { trayTemplate.push(...swarmTrayRows()); } catch { /* the swarm is cosmetic */ }
   trayTemplate.unshift(...needsYouLib.trayRows(needsYou, (id) => openInbox(id)), ...companionRows, ...houseTrayRows());
-  // Collapse the 40+ flat rows into a clean 7-row tray doorbell:
-  // Radial Constellation + Switchable Encasing OS Shell + Freeze Snip + Voice + Inbox + All Tools submenu + Quit.
+  // True calm doorbell tray menu (owner 2026-12-29): zero "All Tools & Settings"
+  // nested submenu wall, zero 39-row Agent Swarm cascade, zero TOOL_UNAVAILABLE /
+  // HTTP 401 status dumps, and zero stale "awcopilot" labels. Everything deeper
+  // lives in the Alt+Space radial or Mission Control / Settings UI.
   const waitingCount = Array.isArray(needsYou) ? needsYou.length : 0;
   const quitRow = trayTemplate.find((r) => typeof r.label === "string" && r.label.startsWith("Quit "));
-  const rawRest = trayTemplate.filter((r) => {
-    if (r === quitRow) return false;
-    const lbl = String(r.label || "");
-    if (process.platform !== "win32" && /windows sandbox/i.test(lbl)) return false;
-    return true;
-  });
-  // Group the 35+ flat rows into 4 clean submenus by natural home so the tray menu is never a wall of items.
-  const companionGroup = [];
-  const voiceGroup = [];
-  const decisionsGroup = [];
-  const systemGroup = [];
-  const otherGroup = [];
-  for (const row of rawRest) {
-    if (row.type === "separator") continue;
-    const lbl = String(row.label || "").toLowerCase();
-    if (/companion|avatar|spirit|orb|stage|character|sprite|safe mode|show aither/.test(lbl)) {
-      companionGroup.push(row);
-    } else if (/speak|microphone|voice|sound|mute/.test(lbl)) {
-      voiceGroup.push(row);
-    } else if (/inbox|quiet|card|now\s+[—-]/.test(lbl)) {
-      decisionsGroup.push(row);
-    } else if (/house|posture|local ai|awsh|system|mission|fleet|canvas|spaces|aitheros|desktop|settings|search|windows sandbox/.test(lbl)) {
-      systemGroup.push(row);
-    } else {
-      otherGroup.push(row);
-    }
-  }
-  const restRows = [
-    ...(companionGroup.length ? [{ label: "Companion && Avatar", submenu: companionGroup }] : []),
-    ...(voiceGroup.length ? [{ label: "Voice && Audio", submenu: voiceGroup }] : []),
-    ...(decisionsGroup.length ? [{ label: "Decisions && Quiet", submenu: decisionsGroup }] : []),
-    ...(systemGroup.length ? [{ label: "System && Fleet", submenu: systemGroup }] : []),
-    ...(otherGroup.length ? [{ type: "separator" }, ...otherGroup] : []),
-  ];
   const { isLinuxZenLayout, findLinuxBinary } = require("./encasing-shell.cjs");
   const { spawn } = require("node:child_process");
   const linuxLayoutRow = (() => {
@@ -6605,13 +6570,8 @@ function trayTemplateNow() {
       })),
     };
   })();
-  const compact = [
-    {
-      label: "✦ Radial Constellation (Ctrl+Alt+R)",
-      click: () => void encasingShell.toggleRadial(),
-    },
+  const layoutSubmenu = [
     ...(layoutModeRow ? [layoutModeRow] : []),
-    osTierMenuRow,
     ...linuxQuickRows,
     {
       label: encasingShell.isActive()
@@ -6624,6 +6584,7 @@ function trayTemplateNow() {
       click: () => void encasingShell.toggleRight("connect"),
     },
     ...(process.platform === "win32" ? [
+      { type: "separator" },
       {
         label: encasingShell.getState().autoHideLeft
           ? "📌 Left Rail: Auto-Hide ON (click to Pin)"
@@ -6632,27 +6593,42 @@ function trayTemplateNow() {
       },
       {
         label: encasingShell.getState().autoHideRight
-          ? "📌 awcopilot Sidecar: Auto-Hide ON (click to Pin)"
-          : "📌 awcopilot Sidecar: Pinned (click for Auto-Hide)",
+          ? "📌 awconnect Sidecar: Auto-Hide ON (click to Pin)"
+          : "📌 awconnect Sidecar: Pinned (click for Auto-Hide)",
         click: () => void encasingShell.toggleAutoHideRight().then(() => refreshTrayMenu()),
       },
-    ] : []),
-    ...(process.platform === "win32" ? [{
-      label: `✋ Mouse Mode: ${(desktopRightHook?.handMode?.() || "browse").toUpperCase()} (M4+M5 cycles)`,
-      click: () => {
-        const h = ensureDesktopRightHook();
-        h.cycleHandMode();
-        refreshTrayMenu();
+      {
+        label: `✋ Mouse Mode: ${(desktopRightHook?.handMode?.() || "browse").toUpperCase()} (M4+M5 cycles)`,
+        click: () => {
+          const h = ensureDesktopRightHook();
+          h.cycleHandMode();
+          refreshTrayMenu();
+        },
       },
-    }] : []),
+    ] : []),
+  ];
+  const compact = [
+    {
+      label: "✦ Quick Radial (Alt+Space)",
+      click: () => void orbWindow.openRing({ hold: false }),
+    },
+    osTierMenuRow,
+    {
+      label: "◫ Shell && Layout",
+      submenu: layoutSubmenu,
+    },
     { type: "separator" },
+    {
+      label: "◉ Talk to Aither",
+      click: () => runCommand("voice.talk", undefined, { surface: "tray" }),
+    },
     {
       label: "✂ Freeze-Frame Snip",
       click: () => runCommand("snip.region", undefined, { surface: "tray" }),
     },
     {
-      label: "◉ Talk to Aither (Voice)",
-      click: () => runCommand("voice.talk", undefined, { surface: "tray" }),
+      label: "◈ Open AitherBrowser",
+      click: () => runCommand("browser.open", undefined, { surface: "tray" }),
     },
     {
       label: waitingCount > 0 ? `Inbox — ${waitingCount} waiting` : "Inbox && Decisions",
@@ -6660,8 +6636,8 @@ function trayTemplateNow() {
     },
     { type: "separator" },
     {
-      label: "All Tools && Settings",
-      submenu: restRows,
+      label: "⚙ Mission Control && Settings",
+      click: () => runCommand("console.open", undefined, { surface: "tray" }),
     },
     quitRow || { label: `Quit ${PRODUCT_NAME}`, click: () => app.quit() },
   ];
