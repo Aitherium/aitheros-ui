@@ -4,8 +4,7 @@
 Ensures the sovereign local AI bridge (`aither-artcraft-bridge.service` on :12345),
 ensures `~/Artcraft/settings/env_configs.json` targets `localhost:12345`, removes
 corrupt oversized Wayland window state, and launches the native ArtCraft desktop
-binary (falling back to the live bridge studio UI via `awnix-open-app` on nodes
-where the native binary is not installed).
+binary exclusively (fail-closed — no web Studio or browser fallback).
 """
 from __future__ import annotations
 
@@ -88,6 +87,7 @@ def find_native_artcraft_binary(home: Optional[Path] = None) -> Optional[Path]:
     h = home or Path.home()
     candidates = [
         h / ".local" / "bin" / "artcraft",
+        h / ".local" / "opt" / "artcraft-app" / "squashfs-root" / "AppRun",
         h / ".local" / "opt" / "artcraft-app" / "squashfs-root" / "usr" / "bin" / "artcraft",
         Path("/usr/local/bin/artcraft"),
         Path("/usr/bin/artcraft"),
@@ -120,10 +120,9 @@ def ensure_bridge_running() -> bool:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Launch AitherOS ArtCraft Studio (local AI)")
+    parser = argparse.ArgumentParser(description="Launch native AitherOS ArtCraft Studio (local AI)")
     parser.add_argument("--check-runtime", action="store_true", help="Print runtime & bridge diagnostics as JSON and exit")
     parser.add_argument("--status", action="store_true", help="Alias for --check-runtime")
-    parser.add_argument("--web", action="store_true", help="Open web Studio UI instead of native binary")
     args, extra = parser.parse_known_args(argv)
 
     home = Path.home()
@@ -132,7 +131,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.check_runtime or args.status:
         health = _bridge_health(timeout=1.5)
         payload = {
-            "ok": bool(native_bin or health),
+            "ok": bool(native_bin),
             "native_binary": str(native_bin) if native_bin else None,
             "bridge_url": BRIDGE_URL,
             "bridge_online": bool(health),
@@ -141,26 +140,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps(payload, indent=2))
         return 0 if payload["ok"] else 1
 
+    if not native_bin:
+        print(
+            "Native ArtCraft Studio binary not found. Run 'awnix-fleet-checkin run --force' to install it.",
+            file=sys.stderr,
+        )
+        return 1
+
     ensure_env_config(home)
     sanitize_wayland_window_state(home)
     ensure_bridge_running()
 
-    if native_bin and not args.web:
-        os.execv(str(native_bin), [str(native_bin), *extra])
-
-    open_app = home / ".local" / "bin" / "awnix-open-app"
-    target_url = f"{BRIDGE_URL}/studio"
-    if open_app.is_file() and os.access(open_app, os.X_OK):
-        os.execv(str(open_app), [str(open_app), target_url, "artcraft"])
-
-    browser = shutil.which("chromium-browser") or shutil.which("chromium") or shutil.which("xdg-open")
-    if browser:
-        if "chromium" in Path(browser).name:
-            os.execv(browser, [browser, "--ozone-platform=wayland", f"--app={target_url}"])
-        os.execv(browser, [browser, target_url])
-
-    print("ArtCraft binary not found and no fallback browser available.", file=sys.stderr)
-    return 1
+    os.execv(str(native_bin), [str(native_bin), *extra])
+    return 0
 
 
 if __name__ == "__main__":
