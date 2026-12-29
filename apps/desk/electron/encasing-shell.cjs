@@ -31,6 +31,7 @@ const voiceSynth = require("./voice-synth.cjs");
 const shellTelemetry = require("./shell-telemetry.cjs");
 const harnessBridge = require("./harness-bridge.cjs");
 const awCli = require("./aw-cli.cjs");
+const { internalCaOptionsForHost } = require("./internal-ca.cjs");
 
 function spawnDetached(bin, args, opts = {}) {
   try {
@@ -306,7 +307,6 @@ function postJson(url, payload, headers = {}, timeoutMs = 18000) {
   return new Promise((resolve, reject) => {
     const u = new URL(url);
     const mod = u.protocol === "https:" ? https : http;
-    const isLoopback = u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "::1" || u.hostname === "[::1]";
     const body = Buffer.from(JSON.stringify(payload), "utf8");
     const reqOpts = {
       hostname: u.hostname,
@@ -316,9 +316,8 @@ function postJson(url, payload, headers = {}, timeoutMs = 18000) {
       timeout: timeoutMs,
       headers: { "Content-Type": "application/json", "Content-Length": body.length, ...headers },
     };
-    if (u.protocol === "https:" && isLoopback) {
-      // Local AitherNet loopback services (e.g. MicroScheduler :8150) present the internal CA cert.
-      reqOpts.rejectUnauthorized = false;
+    if (u.protocol === "https:") {
+      Object.assign(reqOpts, internalCaOptionsForHost(u.hostname));
     }
     const req = mod.request(reqOpts, (res) => {
       let out = "";
