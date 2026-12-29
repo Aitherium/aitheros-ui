@@ -134,7 +134,12 @@
     avatarAccent: "amber",
     role: "personal",
     timezone: "UTC",
-    accountPath: "local", // "local" | "create" | "link"
+    accountPath: "local", // "local" | "create" | "link" | "join-org"
+    orgEnrollment: null, // { enrolled, org, org_name, internal_domain, server_url, zeroauthy_oidc_url, ca_cert_path, gpo_path, gpo }
+    orgJoinCode: "",
+    orgServerUrl: "http://127.0.0.1:47940",
+    orgBusy: false,
+    orgFeedback: { kind: "", text: "" },
     inferenceMode: "local_cpu",
     byokProvider: "neon",
     agentMode: "ondemand",
@@ -391,6 +396,9 @@
       const res = await api("/api/status");
       if (res && res.ok && res.stack) {
         state.stack = res.stack;
+        if (res.org_enrollment && res.org_enrollment.enrolled) {
+          state.orgEnrollment = res.org_enrollment;
+        }
         if (state.stack.signed_in && state.accountPath === "local") {
           state.accountPath = "link";
         }
@@ -1255,8 +1263,183 @@
       }
     }
     pathStack.appendChild(p3Card);
+
+    // Path 4: Join an Organization (UprizeOS Server 1-Code Domain Join)
+    const orgJoined = Boolean(state.orgEnrollment && state.orgEnrollment.enrolled);
+    const p4Sel = state.accountPath === "join-org" || orgJoined;
+    const p4Card = el(
+      "div",
+      { className: `path-card${p4Sel ? " is-selected" : ""}`, id: "card-join-org" },
+      el(
+        "div",
+        {
+          className: "path-head",
+          onClick: () => {
+            state.accountPath = "join-org";
+            render();
+          },
+        },
+        el(
+          "div",
+          null,
+          el(
+            "div",
+            { className: "path-title-row" },
+            el("span", { className: "path-radio" }, el("span", { className: "path-radio-dot" })),
+            el("span", { className: "path-title", text: "Join an Organization (UprizeOS Server)" })
+          ),
+          el("p", {
+            className: "path-desc",
+            text: "Enter a 1-time Join Code from your IT admin to trust your org CA, wire ZeroAuthy SSO, and apply awsettings Group Policy — zero terminal required.",
+          })
+        ),
+        el("span", {
+          className: `status-pill ${orgJoined ? "ok" : "accent"}`,
+          text: orgJoined ? `Joined · ${state.orgEnrollment.org_name || state.orgEnrollment.org}` : "1-Code Domain Join",
+        })
+      )
+    );
+
+    if (p4Sel) {
+      if (orgJoined) {
+        const oe = state.orgEnrollment;
+        const gpo = oe.gpo || {};
+        const pinnedCount = Array.isArray(gpo.pinned_apps) ? gpo.pinned_apps.length : 0;
+        const gpoBadges = el(
+          "div",
+          { className: "org-gpo-chips" },
+          el("span", { className: "mono-pill", text: `Domain: ${oe.internal_domain || oe.org + ".internal"}` }),
+          el("span", { className: "mono-pill", text: `AI Routing: ${gpo.ai_routing_mode || "local_first"}` }),
+          el("span", { className: "mono-pill", text: `Org CA: ${gpo.trust_org_ca !== false ? "Trusted ✓" : "Manual"}` }),
+          el("span", { className: "mono-pill", text: `awdit Audit: ${gpo.require_awdit !== false ? "Enforced ✓" : "Optional"}` }),
+          el("span", { className: "mono-pill", text: `Pinned Apps: ${pinnedCount}` })
+        );
+        p4Card.appendChild(
+          el(
+            "div",
+            { className: "org-joined-box", id: "org-joined-confirm" },
+            el(
+              "div",
+              { className: "card-head-row" },
+              el("span", { className: "status-pill ok" }, el("span", { className: "dot" }), `Enrolled in ${oe.org_name || oe.org}`),
+              el("button", {
+                type: "button",
+                className: "btn btn-ghost btn-sm",
+                text: "Leave Organization",
+                onClick: handleLeaveOrg,
+              })
+            ),
+            el("div", { className: "org-detail-line", text: `ZeroAuthy SSO: ${oe.zeroauthy_oidc_url || "https://auth." + oe.internal_domain}` }),
+            oe.ca_cert_path ? el("div", { className: "org-detail-line", text: `Org Internal CA installed: ${oe.ca_cert_path}` }) : null,
+            gpoBadges
+          )
+        );
+      } else {
+        const codeInput = el("input", {
+          type: "text",
+          className: "field-input",
+          id: "input-org-join-code",
+          autocomplete: "off",
+          spellcheck: "false",
+          value: state.orgJoinCode,
+          placeholder: "UPRIZE-ACME-XXXX-XXXX",
+          onInput: (e) => {
+            state.orgJoinCode = e.target.value;
+          },
+          onKeydown: (e) => {
+            if (e.key === "Enter") handleJoinOrg();
+          },
+        });
+        const srvInput = el("input", {
+          type: "url",
+          className: "field-input",
+          id: "input-org-server-url",
+          autocomplete: "off",
+          spellcheck: "false",
+          value: state.orgServerUrl,
+          placeholder: "http://127.0.0.1:47940 or https://server.acme.internal",
+          onInput: (e) => {
+            state.orgServerUrl = e.target.value;
+          },
+          onKeydown: (e) => {
+            if (e.key === "Enter") handleJoinOrg();
+          },
+        });
+        const joinBtn = el("button", {
+          type: "button",
+          className: "btn btn-primary btn-sm",
+          id: "btn-join-org",
+          disabled: state.orgBusy,
+          text: state.orgBusy ? "Verifying Join Code…" : "Join Organization →",
+          onClick: handleJoinOrg,
+        });
+        p4Card.appendChild(
+          el(
+            "div",
+            { className: "org-join-form" },
+            el(
+              "div",
+              { className: "org-join-fields" },
+              el("div", { className: "field-group" }, el("label", { className: "field-label", for: "input-org-join-code", text: "Join Code" }), codeInput),
+              el("div", { className: "field-group" }, el("label", { className: "field-label", for: "input-org-server-url", text: "UprizeOS Server URL" }), srvInput)
+            ),
+            el("div", { className: "btn-row" }, joinBtn),
+            state.orgFeedback.text
+              ? el("div", { className: `inline-feedback ${state.orgFeedback.kind}`, text: state.orgFeedback.text })
+              : null
+          )
+        );
+      }
+    }
+    pathStack.appendChild(p4Card);
     panel.appendChild(pathStack);
     return panel;
+  }
+
+  async function handleJoinOrg() {
+    if (state.orgBusy) return;
+    const code = String(state.orgJoinCode || "").trim().toUpperCase();
+    const serverUrl = String(state.orgServerUrl || "").trim() || "http://127.0.0.1:47940";
+    if (!code) {
+      state.orgFeedback = { kind: "err", text: "Enter the Join Code provided by your organization admin (e.g. UPRIZE-ACME-XXXX-XXXX)." };
+      render();
+      return;
+    }
+    state.orgBusy = true;
+    state.orgFeedback = { kind: "", text: "Verifying signed Join Bundle, installing Org CA & applying awsettings GPO…" };
+    render();
+    try {
+      const res = await api("/api/org/join", {
+        method: "POST",
+        body: { code, server_url: serverUrl },
+      });
+      if (!res.ok) {
+        state.orgFeedback = { kind: "err", text: res.error || "Could not verify organization Join Code." };
+      } else {
+        state.orgEnrollment = res;
+        state.orgJoinCode = "";
+        state.orgFeedback = { kind: "ok", text: `Joined ${res.org_name || res.org} — Org CA trusted & awsettings GPO applied.` };
+        showToast(`Joined ${res.org_name || res.org} (${res.internal_domain})`);
+      }
+    } catch (_e) {
+      state.orgFeedback = { kind: "err", text: "Could not reach local OOBE bridge." };
+    } finally {
+      state.orgBusy = false;
+      render();
+    }
+  }
+
+  async function handleLeaveOrg() {
+    const res = await api("/api/org/leave", { method: "POST", body: {} });
+    if (res.ok) {
+      state.orgEnrollment = null;
+      state.orgFeedback = { kind: "", text: "" };
+      state.accountPath = "local";
+      showToast("Left organization locally");
+      render();
+    } else {
+      showToast(res.error || "Could not leave organization", true);
+    }
   }
 
   async function startDeviceFlow() {
@@ -1880,7 +2063,10 @@
     const vsObj = VOICE_STYLES.find((v) => v.id === state.agentMode) || VOICE_STYLES[1];
     const vlObj = VISION_LEVELS.find((v) => v.id === state.visionLevel) || VISION_LEVELS[1];
 
-    const cloudVal = state.stack.signed_in
+    const orgJoined = Boolean(state.orgEnrollment && state.orgEnrollment.enrolled);
+    const cloudVal = orgJoined
+      ? `Organization · ${state.orgEnrollment.org_name || state.orgEnrollment.org}`
+      : state.stack.signed_in
       ? `Linked · ${state.stack.email || state.stack.username}`
       : "100% Local · No Account";
     const aiVal =
@@ -1907,9 +2093,13 @@
         editStep: 2,
       },
       {
-        label: "Aitherium Account",
+        label: "Account & Organization",
         val: cloudVal,
-        sub: state.stack.signed_in ? "Stored securely in ~/.aither/auth.json" : "Zero cloud dependency",
+        sub: orgJoined
+          ? `${state.orgEnrollment.internal_domain || state.orgEnrollment.org} · ZeroAuthy SSO & awsettings GPO applied`
+          : state.stack.signed_in
+          ? "Stored securely in ~/.aither/auth.json"
+          : "Zero cloud dependency",
         editStep: 3,
       },
       {
@@ -2006,7 +2196,12 @@
           role: state.role,
           avatar_accent: state.avatarAccent,
           timezone: state.timezone,
-          account_mode: state.stack.signed_in || state.accountPath === "link" ? "aitherium" : "local",
+          account_mode:
+            state.orgEnrollment && state.orgEnrollment.enrolled
+              ? "organization"
+              : state.stack.signed_in || state.accountPath === "link"
+              ? "aitherium"
+              : "local",
           inference_mode: state.inferenceMode,
           byok_provider: state.byokProvider,
           starting_mode: state.startingMode,
@@ -2271,7 +2466,15 @@
         state.inferenceMode = prof.inference_mode || inf.recommended || "local_cpu";
         const cfgByok = (inf.byok_providers || []).find((p) => p.configured);
         state.byokProvider = prof.byok_provider || (cfgByok ? cfgByok.id : "neon");
-        state.accountPath = state.stack.signed_in ? "link" : "local";
+        state.accountPath =
+          data.org_enrollment && data.org_enrollment.enrolled
+            ? "join-org"
+            : state.stack.signed_in
+            ? "link"
+            : "local";
+        if (data.org_enrollment && data.org_enrollment.enrolled) {
+          state.orgEnrollment = data.org_enrollment;
+        }
         if (typeof data.start_step === "number") {
           state.step = clampStep(data.start_step);
           state.visited.add(state.step);

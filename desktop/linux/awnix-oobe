@@ -25,6 +25,7 @@ Usage:
   awnix-oobe --native-fallback  # Force native GTK4 fallback UI
   awnix-oobe --reset            # Clear oobe-state.json so OOBE runs again on next login
   awnix-oobe --status           # Print JSON OOBE, profile, tiers & hardware inference status
+  awnix-oobe --join-code <CODE> [--server <URL>]  # 1-line Workstation Domain Join into UprizeOS Server
   awnix-oobe --self-test        # Headless verification (zero GUI required)
 """
 from __future__ import annotations
@@ -32,6 +33,7 @@ from __future__ import annotations
 import hmac
 import html
 import http.server
+import ipaddress
 import json
 import mimetypes
 import os
@@ -43,6 +45,7 @@ import select
 import shutil
 import socket
 import socketserver
+import ssl
 import subprocess
 import sys
 import threading
@@ -83,8 +86,8 @@ BYOK_PROVIDERS: Tuple[Dict[str, Any], ...] = (
 STARTING_MODES: Tuple[Tuple[str, str, str], ...] = (
     ("hearth", "✿ HomeOS · Hearth", "Calm, warm, zero-jargon family & personal desktop, 100% local AI, safe voice guardrails (default)."),
     ("aitheros", "◈ AitherOS · Workstation", "Sovereign DarkGlass AI workstation with Action Bar, Mission Control & local coding."),
-    ("uprizeos", "▲ UprizeOS · Enterprise", "Enterprise & team workstation with WorkOS SSO/RBAC, CRM, Usage/Quotas & FAIRIES enrollment."),
-    ("fairies", "✦ FAIRIES · Cluster OS", "Tier 4 Server & Supercomputer Cluster OS (Control Plane + HPC/3FS/MoLoRA + Microagent Swarms)."),
+    ("uprizeos", "▲ UprizeOS · Business Server OS", "Business & Organization Server OS (Server Core + Desktop Experience) with ZeroAuthy DC, OccupySaaS & Caddy Ingress."),
+    ("fairies", "✦ FAIRIES · AI Cluster OS", "Tier 4 AI Supercomputer & Multi-Node GPU Cluster OS (awboot PXE, awzeal-3fs KV, MoLoRA, Swarm100K)."),
 )
 
 OS_TIER_CATALOG: Tuple[Dict[str, Any], ...] = (
@@ -124,32 +127,32 @@ OS_TIER_CATALOG: Tuple[Dict[str, Any], ...] = (
         "id": "uprizeos",
         "os_tier": "upriseos",
         "name": "UprizeOS",
-        "badge": "Tier 3 · Enterprise",
+        "badge": "Tier 3 · Business Server",
         "glyph": "▲",
         "accent": "#34d399",
         "accent_rgb": "52, 211, 153",
         "cta": "Enter UprizeOS →",
-        "tagline": "Enterprise & team workstation built for organizations.",
+        "tagline": "Business & Organization Server OS (Server Core + Desktop Experience).",
         "highlights": [
-            "WorkOS SSO, RBAC & team governance",
-            "Built-in CRM, Usage & Quota controls",
-            "Seamless FAIRIES cluster enrollment",
+            "Pure Apache-2.0 ZeroAuthy DC & 1-Code Domain Join",
+            "Unified Server Manager & 6-app OccupySaaS Suite",
+            "Split-horizon Caddy Ingress & awsettings GPO",
         ],
     },
     {
         "id": "fairies",
         "os_tier": "fairies",
         "name": "FAIRIES",
-        "badge": "Tier 4 · Cluster",
+        "badge": "Tier 4 · AI Cluster",
         "glyph": "✦",
         "accent": "#e8b04a",
         "accent_rgb": "232, 176, 74",
         "cta": "Enter FAIRIES →",
-        "tagline": "Server & Supercomputer Cluster OS for distributed AI compute.",
+        "tagline": "AI Supercomputer & Multi-Node GPU Cluster OS for bare-metal fleets.",
         "highlights": [
-            "Dual-Plane Control Plane & live telemetry",
-            "HPC / 3FS / MoLoRA distributed pipelines",
-            "Autonomous Microagent Swarms orchestration",
+            "Bare-metal awboot PXE & multi-server orchestration",
+            "awzeal-3fs KV fabric & certified MoLoRA training",
+            "Swarm100K distributed microagent orchestration",
         ],
     },
 )
@@ -569,6 +572,206 @@ def sign_out_aitherium_account(auth_path: Optional[Path] = None) -> Tuple[bool, 
     except OSError as exc:
         return (False, f"Could not remove auth file: {exc}")
     return (True, "Signed out of Aitherium account.")
+
+
+DEFAULT_ORG_SERVER_URL = "http://127.0.0.1:47940"
+_JOIN_CODE_RE = re.compile(r"^UPRIZE-[A-Z0-9-]{4,48}$")
+_SAFE_ORG_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+
+
+def validate_org_server_url(raw_url: str) -> Tuple[bool, str]:
+    """Validate an UprizeOS Server URL: allow HTTPS anywhere, or HTTP strictly on loopback."""
+    u = str(raw_url or "").strip().rstrip("/")
+    if not u:
+        return (True, DEFAULT_ORG_SERVER_URL)
+    if len(u) > 512 or any(ch in u for ch in ("\r", "\n", "\x00", " ")):
+        return (False, "Invalid server URL.")
+    try:
+        parsed = urllib.parse.urlparse(u)
+    except ValueError:
+        return (False, "Malformed server URL.")
+    if parsed.username is not None or parsed.password is not None:
+        return (False, "Server URL must not contain embedded credentials.")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return (False, "Server URL must include a hostname.")
+    if parsed.scheme == "https":
+        return (True, u)
+    if parsed.scheme == "http":
+        is_lb = host == "localhost"
+        if not is_lb:
+            try:
+                is_lb = ipaddress.ip_address(host).is_loopback
+            except ValueError:
+                is_lb = False
+        if is_lb:
+            return (True, u)
+        return (False, "Use https:// for remote UprizeOS servers (http:// is allowed only on loopback).")
+    return (False, "Server URL must use https:// (or http://127.0.0.1 for local server).")
+
+
+def read_org_enrollment(cfg_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """Read local UprizeOS organization enrollment + awsettings GPO state."""
+    root = cfg_dir or CFG_DIR
+    doc = _read_json(root / "org-gpo.json")
+    if not doc or not doc.get("org"):
+        return {"enrolled": False}
+    return {
+        "enrolled": True,
+        "org": str(doc.get("org") or ""),
+        "org_name": str(doc.get("org_name") or doc.get("org") or ""),
+        "internal_domain": str(doc.get("internal_domain") or ""),
+        "server_url": str(doc.get("server_url") or ""),
+        "zeroauthy_oidc_url": str(doc.get("zeroauthy_oidc_url") or ""),
+        "zeroauthy_issuer": str(doc.get("zeroauthy_issuer") or ""),
+        "ca_cert_path": str(doc.get("ca_cert_path") or ""),
+        "gpo_path": str(root / "org-gpo.json"),
+        "gpo": doc.get("gpo") if isinstance(doc.get("gpo"), dict) else {},
+        "enrolled_at": str(doc.get("enrolled_at") or ""),
+    }
+
+
+def leave_organization(cfg_dir: Optional[Path] = None) -> Tuple[bool, str]:
+    """Remove local org GPO enrollment record (does not revoke on server)."""
+    root = cfg_dir or CFG_DIR
+    try:
+        (root / "org-gpo.json").unlink(missing_ok=True)
+        return (True, "Left organization locally.")
+    except OSError as exc:
+        return (False, f"Could not clear organization enrollment: {exc}")
+
+
+def join_organization(
+    code: str,
+    server_url: str = "",
+    *,
+    cfg_dir: Optional[Path] = None,
+    urlopen_fn: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    """Verify a signed UprizeOS Join Code, install org internal CA cert, and persist awsettings GPO."""
+    clean_code = str(code or "").strip().upper()
+    if not _JOIN_CODE_RE.fullmatch(clean_code):
+        return {
+            "ok": False,
+            "error": "Enter a valid UprizeOS Join Code (e.g. UPRIZE-ACME-XXXX-XXXX).",
+        }
+
+    ok_u, eff_server_or_err = validate_org_server_url(server_url)
+    if not ok_u:
+        return {"ok": False, "error": eff_server_or_err}
+    eff_server = eff_server_or_err
+
+    sys_id = detect_system_identity()
+    payload = {
+        "code": clean_code,
+        "hostname": sys_id["hostname"],
+        "os_name": "Linux (Awnix)",
+        "user": sys_id["username"],
+    }
+    endpoint = f"{eff_server}/api/server/join-codes/verify"
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "AitherOS-OOBE/1.0",
+        },
+        method="POST",
+    )
+
+    _open = urlopen_fn or urllib.request.urlopen
+    ctx: Optional[ssl.SSLContext] = None
+    if eff_server.startswith("https://") and urlopen_fn is None:
+        host = (urllib.parse.urlparse(eff_server).hostname or "").lower()
+        if host.endswith(".internal") or host in ("localhost", "127.0.0.1"):
+            ctx = ssl._create_unverified_context()
+        else:
+            ctx = ssl.create_default_context()
+
+    try:
+        open_kwargs: Dict[str, Any] = {"timeout": 10.0}
+        if ctx is not None and urlopen_fn is None:
+            open_kwargs["context"] = ctx
+        with _open(req, **open_kwargs) as resp:
+            status_code = int(getattr(resp, "status", 200))
+            raw = resp.read(262144).decode("utf-8", errors="replace")
+            body = json.loads(raw) if raw.strip() else {}
+    except urllib.error.HTTPError as exc:
+        err_raw = ""
+        try:
+            err_raw = exc.read(32768).decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        try:
+            err_doc = json.loads(err_raw) if err_raw.strip() else {}
+        except ValueError:
+            err_doc = {}
+        detail = str(err_doc.get("error") or err_doc.get("detail") or f"HTTP {exc.code}").strip()
+        return {"ok": False, "error": f"Server rejected join code: {detail[:180]}"}
+    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        return {"ok": False, "error": f"Could not reach UprizeOS Server at {eff_server} ({exc})."}
+    except ValueError:
+        return {"ok": False, "error": "Invalid JSON response from UprizeOS Server."}
+
+    if not isinstance(body, dict) or status_code >= 400 or not body.get("ok") or not body.get("verified"):
+        detail = str((body or {}).get("error") or f"HTTP {status_code}").strip()
+        return {"ok": False, "error": f"Organization join failed: {detail[:180]}"}
+
+    org_slug = str(body.get("org") or "").strip().lower()
+    if not _SAFE_ORG_SLUG_RE.fullmatch(org_slug):
+        return {"ok": False, "error": "Server returned an invalid organization identifier."}
+
+    org_name = str(body.get("org_name") or org_slug.title()).strip()[:120]
+    internal_domain = str(body.get("internal_domain") or f"{org_slug}.internal").strip().lower()
+    oidc_url = str(body.get("zeroauthy_oidc_url") or f"https://auth.{internal_domain}/.well-known/openid-configuration").strip()
+    oidc_issuer = str(body.get("zeroauthy_issuer") or f"https://auth.{internal_domain}").strip()
+    ca_pem = str(body.get("org_ca_pem") or "").strip()
+    gpo = body.get("gpo") if isinstance(body.get("gpo"), dict) else {}
+
+    root = cfg_dir or CFG_DIR
+    ca_path = root / "org-trust" / f"{org_slug}-ca.crt"
+    if ca_pem:
+        ca_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_ca = ca_path.parent / f".{ca_path.name}.{os.getpid()}.tmp"
+        tmp_ca.write_text(ca_pem + "\n", encoding="utf-8")
+        os.chmod(tmp_ca, 0o644)
+        os.replace(tmp_ca, ca_path)
+
+    gpo_path = root / "org-gpo.json"
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    gpo_doc = {
+        "schema": "awsettings.org-gpo.v1",
+        "enrolled": True,
+        "org": org_slug,
+        "org_name": org_name,
+        "internal_domain": internal_domain,
+        "server_url": eff_server,
+        "zeroauthy_issuer": oidc_issuer,
+        "zeroauthy_oidc_url": oidc_url,
+        "ca_cert_path": str(ca_path) if ca_pem else "",
+        "ca_fingerprint_sha256": str(body.get("org_ca_fingerprint") or ""),
+        "include_mesh": bool(body.get("include_mesh")),
+        "gpo": gpo,
+        "enrolled_at": now_iso,
+    }
+    _atomic_write_json(gpo_path, gpo_doc, mode=0o600)
+
+    return {
+        "ok": True,
+        "enrolled": True,
+        "org": org_slug,
+        "org_name": org_name,
+        "internal_domain": internal_domain,
+        "server_url": eff_server,
+        "zeroauthy_issuer": oidc_issuer,
+        "zeroauthy_oidc_url": oidc_url,
+        "ca_cert_path": str(ca_path) if ca_pem else "",
+        "gpo_path": str(gpo_path),
+        "gpo": gpo,
+        "workstation": body.get("workstation") if isinstance(body.get("workstation"), dict) else {},
+        "enrolled_at": now_iso,
+    }
 
 
 def is_allowed_external_url(url: str, *, extra_allowed: Optional[Tuple[str, ...]] = None) -> bool:
@@ -1399,7 +1602,7 @@ def apply_adaptation_profile(
     root = cfg_dir or CFG_DIR
     now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
-    clean_account = account_mode if account_mode in ("local", "aitherium") else "local"
+    clean_account = account_mode if account_mode in ("local", "aitherium", "organization") else "local"
     clean_inference = inference_mode if inference_mode in ("auto", "local_gpu", "local_cpu", "byok") else "auto"
     raw_starting = str(starting_mode or "hearth").strip().lower()
     clean_starting = _STARTING_MODE_ALIAS_MAP.get(raw_starting, "hearth")
@@ -2058,6 +2261,7 @@ class OobeLocalWebServer:
                             "existing_profile": _read_json(prof_p),
                             "tiers": list(OS_TIER_CATALOG),
                             "boot_profiles": [{"id": b[0], "label": b[1], "desc": b[2]} for b in BOOT_PROFILES],
+                            "org_enrollment": read_org_enrollment(outer.cfg_dir),
                             "stack": probe_local_stack(
                                 auth_path=outer.auth_path,
                                 voice_profile_path=vp_p,
@@ -2068,6 +2272,7 @@ class OobeLocalWebServer:
                     if path_clean == "/api/status":
                         self._send_json({
                             "ok": True,
+                            "org_enrollment": read_org_enrollment(outer.cfg_dir),
                             "stack": probe_local_stack(
                                 auth_path=outer.auth_path,
                                 voice_profile_path=outer.cfg_dir / "voice-profile.json",
@@ -2187,6 +2392,20 @@ class OobeLocalWebServer:
                 if path_clean == "/api/auth/signout":
                     ok_so, msg_so = sign_out_aitherium_account(outer.auth_path)
                     self._send_json({"ok": ok_so, "message": msg_so})
+                    return
+
+                if path_clean == "/api/org/join":
+                    res_org = join_organization(
+                        str(body.get("code") or ""),
+                        str(body.get("server_url") or ""),
+                        cfg_dir=outer.cfg_dir,
+                    )
+                    self._send_json(res_org, code=200 if res_org.get("ok") else 400)
+                    return
+
+                if path_clean == "/api/org/leave":
+                    ok_lo, msg_lo = leave_organization(outer.cfg_dir)
+                    self._send_json({"ok": ok_lo, "message": msg_lo})
                     return
 
                 if path_clean == "/api/ai/start-model":
@@ -3178,6 +3397,15 @@ def _run_oobe_gui(start_step: int = 0) -> int:
         dev_auth.stop_all()
 
 
+def _parse_flag_value(argv: List[str], flag: str) -> str:
+    for idx, arg in enumerate(argv):
+        if arg == flag and idx + 1 < len(argv):
+            return str(argv[idx + 1]).strip()
+        if arg.startswith(f"{flag}="):
+            return str(arg.split("=", 1)[1]).strip()
+    return ""
+
+
 def _parse_step_arg(argv: List[str]) -> int:
     if "--tour" in argv:
         return 5
@@ -3322,6 +3550,12 @@ def _self_test() -> int:
 def main(argv: List[str]) -> int:
     if "--self-test" in argv:
         return _self_test()
+    join_code = _parse_flag_value(argv, "--join-code")
+    if join_code:
+        srv_url = _parse_flag_value(argv, "--server") or DEFAULT_ORG_SERVER_URL
+        res = join_organization(join_code, srv_url)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
     if "--reset" in argv:
         OOBE_STATE_PATH.unlink(missing_ok=True)
         print(json.dumps({"ok": True, "reset": True}))

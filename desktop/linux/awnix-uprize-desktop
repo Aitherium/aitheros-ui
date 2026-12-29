@@ -350,7 +350,7 @@ _RUNTIME_AVAILABLE = _WEBKIT_AVAILABLE
 _RUNTIME_IMPORT_ERROR = _WEBKIT_IMPORT_ERROR
 
 _HEX_ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{1,20}$")
-_VALID_SCENES = frozenset({"beadspace", "globe", "rolodex", "workspaces", "prompt"})
+_VALID_SCENES = frozenset({"beadspace", "globe", "rolodex", "workspaces", "prompt", "server", "server-manager"})
 
 
 def is_trusted_bridge_origin(uri: str) -> bool:
@@ -541,6 +541,9 @@ def resolve_bridge_action(
             "sophidora": [str(lbin / "awnix-open-app"), "http://127.0.0.1:8086/", "sophidora-wiki"],
             "servidora": [str(lbin / "awnix-open-app"), "http://127.0.0.1:8088/", "servidora-itsm"],
             "occupysaas": [str(lbin / "awnix-uprize-desktop"), "--scene", "occupysaas"],
+            "server": [str(lbin / "awnix-uprize-desktop"), "--scene", "server-manager"],
+            "server-manager": [str(lbin / "awnix-uprize-desktop"), "--scene", "server-manager"],
+            "server_manager": [str(lbin / "awnix-uprize-desktop"), "--scene", "server-manager"],
             "awcode": ["foot", "--app-id=awcode", "--title=AwCode", "-e", "bash", "-lc", "command -v awcode >/dev/null && exec awcode || exec awsh"],
             "awsh": ["foot", "--app-id=awnix-awsh", "--title=awsh", "-e", "awsh"],
             "shell": ["foot", "--app-id=awnix-awsh", "--title=awsh", "-e", "awsh"],
@@ -1136,7 +1139,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument(
         "--scene",
         default="",
-        help="Switch running Spatial Desktop scene (beadspace|globe|rolodex|workspaces|brain|extensions|backends|salescompel|zeroauthy|workos|occupysaas|gidora|signxline|sophidora|servidora|deploy|proton|mcp-ui|search|research|close-drawers) and exit",
+        help="Switch running Spatial Desktop scene (beadspace|globe|rolodex|workspaces|server|server-manager|brain|extensions|backends|salescompel|zeroauthy|workos|occupysaas|gidora|signxline|sophidora|servidora|deploy|proton|mcp-ui|search|research|close-drawers) and exit",
     )
     ap.add_argument(
         "--native-fallback",
@@ -1498,6 +1501,7 @@ ENTERPRISE_MODULE = "awnix_enterprise_stack"
 BACKENDS_MODULE = "awnix_backends_api"
 WORKOS_MODULE = "awnix_workos_bridge"
 OCCUPYSAAS_MODULE = "awnix_occupysaas_suite"
+SERVER_MANAGER_MODULE = "awnix_server_manager"
 PLATFORM_API_PREFIXES = (
     "/api/extensions",
     "/api/posture",
@@ -1505,6 +1509,7 @@ PLATFORM_API_PREFIXES = (
     "/api/enterprise/",
     "/api/workos/",
     "/api/occupysaas/",
+    "/api/server/",
     "/api/search/",
     "/api/research/",
     "/api/browse",
@@ -1700,7 +1705,7 @@ def _platform_payload(inv: Dict[str, Any], list_key: str = "items") -> Tuple[int
     if isinstance(res, dict):
         body = dict(res)
         body.setdefault("ok", True)
-        body["available"] = True
+        body.setdefault("available", True)
         return (200 if body.get("ok") is not False else 400), body
     if isinstance(res, (list, tuple)):
         return 200, {"ok": True, "available": True, list_key: list(res)}
@@ -3154,7 +3159,197 @@ def platform_route(
         occ = _platform_route_occupysaas(m, path, query, body)
         if occ is not None:
             return occ
+
+    # ── UprizeOS Business & Organization Server Manager (/api/server/*) ──
+    if path.startswith("/api/server/"):
+        srv_res = _platform_route_server(m, path, query, body)
+        if srv_res is not None:
+            return srv_res
     return 404, {"ok": False, "error": "not_found", "path": path, "method": m}
+
+
+def _platform_route_server(
+    m: str,
+    path: str,
+    query: Dict[str, List[str]],
+    body: Dict[str, Any],
+) -> Optional[Tuple[int, Dict[str, Any]]]:
+    """Route /api/server/* requests to awnix_server_manager (roles, solutions, blueprints, Caddy, join codes, GPO, OOBE)."""
+    def q1(name: str, default: str = "") -> str:
+        vals = query.get(name) or []
+        return str(vals[0] if vals else default)
+
+    def _call(fn_name: str, named: Optional[Dict[str, Any]] = None) -> Tuple[int, Dict[str, Any]]:
+        inv = platform_invoke(SERVER_MANAGER_MODULE, (fn_name,), named=named or {})
+        code, res = _platform_payload(inv)
+        if isinstance(res, dict):
+            explicit_http = res.get("http_status")
+            if isinstance(explicit_http, int) and 400 <= explicit_http <= 599:
+                code = explicit_http
+            elif not res.get("ok") and code == 200:
+                code = 400
+        return code, res
+
+    if path == "/api/server/catalog" and m == "GET":
+        return _call("get_catalog", {
+            "org": q1("org") or None,
+            "internal_domain": q1("domain") or q1("internal_domain") or None,
+            "probe_live": q1("probe_live", "1") != "0",
+        })
+
+    if path == "/api/server/plan" and m == "POST":
+        raw_items = body.get("items")
+        items_list = [str(i).strip().lower() for i in raw_items] if isinstance(raw_items, list) else None
+        return _call("plan_deployment", {
+            "org": body.get("org") or None,
+            "internal_domain": body.get("internal_domain") or body.get("domain") or None,
+            "public_domain": body.get("public_domain"),
+            "blueprint_id": body.get("blueprint_id") or body.get("blueprint") or None,
+            "items": items_list,
+            "engine": str(body.get("engine") or "auto"),
+        })
+
+    if path == "/api/server/deploy" and m == "POST":
+        raw_items = body.get("items")
+        items_list = [str(i).strip().lower() for i in raw_items] if isinstance(raw_items, list) else None
+        return _call("apply_deployment", {
+            "org": body.get("org") or None,
+            "internal_domain": body.get("internal_domain") or body.get("domain") or None,
+            "public_domain": body.get("public_domain"),
+            "blueprint_id": body.get("blueprint_id") or body.get("blueprint") or None,
+            "items": items_list,
+            "engine": str(body.get("engine") or "auto"),
+            "dry_run": body.get("dry_run", True) is not False,
+            "start_services": bool(body.get("start_services", False)),
+            "enable_oidc": body.get("enable_oidc", True) is not False,
+            "enable_ingress": body.get("enable_ingress", True) is not False,
+        })
+
+    if path == "/api/server/exposure":
+        if m == "GET":
+            return _call("get_exposure", {"org": q1("org") or None})
+        if m == "POST":
+            return _call("set_exposure", {
+                "org": body.get("org") or None,
+                "item_id": str(body.get("item_id") or body.get("id") or ""),
+                "mode": str(body.get("mode") or "private"),
+                "public_domain": body.get("public_domain"),
+                "dry_run": body.get("dry_run", True) is not False,
+            })
+
+    if path == "/api/server/join-codes":
+        if m == "GET":
+            return _call("list_join_codes", {"org": q1("org") or None})
+        if m == "POST":
+            return _call("create_join_code", {
+                "org": body.get("org") or None,
+                "ttl_minutes": body.get("ttl_minutes", 60),
+                "max_uses": body.get("max_uses", 5),
+                "gpo_profile": str(body.get("gpo_profile") or "standard"),
+                "include_mesh": bool(body.get("include_mesh", False)),
+                "label": str(body.get("label") or ""),
+                "server_url": str(body.get("server_url") or ""),
+            })
+
+    if path == "/api/server/join-codes/verify" and m == "POST":
+        return _call("verify_and_enroll_join_code", {
+            "code": str(body.get("code") or ""),
+            "hostname": str(body.get("hostname") or ""),
+            "os_name": str(body.get("os_name") or ""),
+            "user": str(body.get("user") or ""),
+        })
+
+    if path == "/api/server/join-codes/revoke" and m == "POST":
+        return _call("revoke_join_code", {
+            "code_id": str(body.get("code_id") or body.get("id") or body.get("code") or ""),
+            "org": body.get("org") or None,
+        })
+
+    if path == "/api/server/workstations" and m == "GET":
+        return _call("get_workstations", {"org": q1("org") or None})
+
+    if path == "/api/server/gpo" and m == "POST":
+        patch = body.get("patch") if isinstance(body.get("patch"), dict) else (
+            body.get("gpo") if isinstance(body.get("gpo"), dict) else {k: v for k, v in body.items() if k != "org"}
+        )
+        return _call("update_gpo", {
+            "org": body.get("org") or None,
+            "patch": patch,
+        })
+
+    if path == "/api/server/oobe":
+        if m == "GET":
+            return _call("get_oobe_state", {})
+        if m == "POST":
+            return _call("apply_oobe", {"payload": body})
+
+    if path == "/api/server/bricks" and m == "GET":
+        return _call("get_bricks_status", {"org": q1("org") or None})
+
+    if path == "/api/server/patches/status" and m == "GET":
+        try:
+            lim = int(q1("limit", "25") or "25")
+        except ValueError:
+            lim = 25
+        return _call("get_patch_status", {
+            "org": q1("org") or None,
+            "policy_dir": q1("policy_dir") or None,
+            "base_url": q1("base_url") or None,
+            "limit": lim,
+        })
+
+    if path == "/api/server/patches/verify" and m == "POST":
+        return _call("verify_patches", {
+            "source": body.get("source") or None,
+            "expect_key": body.get("expect_key") or None,
+            "require_red_patch_green": body.get("require_red_patch_green", True) is not False,
+            "expect_bundle_key": body.get("expect_bundle_key") or None,
+            "require_bundle_sig": bool(body.get("require_bundle_sig", False)),
+            "base_url": body.get("base_url") or None,
+            "org": body.get("org") or None,
+        })
+
+    if path == "/api/server/patches/apply" and m == "POST":
+        return _call("apply_patches", {
+            "mode": str(body.get("mode") or "audit"),
+            "targets": body.get("targets"),
+            "bundle": body.get("bundle") or None,
+            "expect_key": body.get("expect_key") or None,
+            "include_prod": bool(body.get("include_prod", False)),
+            "prod_approved": bool(body.get("prod_approved", False)),
+            "approval_card_id": str(body.get("approval_card_id") or ""),
+            "policy_dir": body.get("policy_dir") or None,
+            "local_only": bool(body.get("local_only", False)),
+            "dry_run": body.get("dry_run", True) is not False,
+            "base_url": body.get("base_url") or None,
+            "org": body.get("org") or None,
+        })
+
+    if path == "/api/server/patches/rollback" and m == "POST":
+        return _call("rollback_patches", {
+            "snapshot_id": body.get("snapshot_id") or None,
+            "mode": body.get("mode") or None,
+            "expect_key": body.get("expect_key") or None,
+            "policy_dir": body.get("policy_dir") or None,
+            "local_only": bool(body.get("local_only", False)),
+            "dry_run": body.get("dry_run", True) is not False,
+            "base_url": body.get("base_url") or None,
+            "org": body.get("org") or None,
+        })
+
+    if path == "/api/server/patches/export-awpack" and m == "POST":
+        return _call("export_awpack", {
+            "pack_id": str(body.get("pack_id") or "awpatch.rules"),
+            "version": str(body.get("version") or "0.1.0"),
+            "source": body.get("source") or None,
+            "expect_key": body.get("expect_key") or None,
+            "channel": str(body.get("channel") or "stable"),
+            "dry_run": body.get("dry_run", True) is not False,
+            "base_url": body.get("base_url") or None,
+            "org": body.get("org") or None,
+        })
+
+    return None
 
 
 def _platform_route_occupysaas(

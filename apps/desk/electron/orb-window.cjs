@@ -7617,7 +7617,7 @@ module.exports = {
   __setWired: () => { wired = true; },
   __setTripLimitMs: (ms) => { TRIP_LIMIT_MS = Number(ms) || 120_000; },
   // The veil's layout AND the orb's move both leaked (2026-11-07); assert them directly.
-  __test: { clampRect, coverVeil, drawVeil, moveOrb, veilPlacement, veilRect },
+  __test: { clampRect, coverVeil, drawVeil, moveOrb, selfRingPages, veilPlacement, veilRect },
   __setAttentionHooks: (h) => { attentionHooks = { ...(h || {}) }; },
   __resetAttentionClock: () => { attentionLastAt = 0; attentionVoiceAt = 0; attentionOlderAt = 0; },
 };

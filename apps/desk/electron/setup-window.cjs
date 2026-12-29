@@ -190,6 +190,10 @@ function wireIpc() {
   ipcMain.handle("desk:setup-signin", verb(() => need().signIn()));
   ipcMain.handle("desk:setup-skip-signin", verb(() => need().skipSignIn()));
   ipcMain.handle("desk:setup-create-account", verb(() => need().createAccount()));
+  ipcMain.handle("setup:joinOrg", verb((opts) => {
+    const w = getWizard() || new SetupWizard({});
+    return w.joinOrg(opts && typeof opts === "object" ? opts : {});
+  }));
   ipcMain.handle("desk:setup-apply", verb(async (answers) => {
     const a = answers && typeof answers === "object" ? { ...answers } : {};
     try {

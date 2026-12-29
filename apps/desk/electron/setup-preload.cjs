@@ -11,6 +11,7 @@ contextBridge.exposeInMainWorld("aitherSetup", {
   signIn: () => ipcRenderer.invoke("desk:setup-signin"),
   skipSignIn: () => ipcRenderer.invoke("desk:setup-skip-signin"),
   createAccount: () => ipcRenderer.invoke("desk:setup-create-account"),
+  joinOrg: (opts) => ipcRenderer.invoke("setup:joinOrg", opts && typeof opts === "object" ? opts : {}),
   apply: (answers) => ipcRenderer.invoke("desk:setup-apply", answers && typeof answers === "object" ? answers : {}),
   restart: (mode) => ipcRenderer.invoke("desk:setup-restart", mode === "now" ? "now" : "idle"),
   verify: () => ipcRenderer.invoke("desk:setup-verify"),

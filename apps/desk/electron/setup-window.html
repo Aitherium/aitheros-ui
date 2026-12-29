@@ -435,6 +435,24 @@
     border-color: color-mix(in srgb, var(--brand) 40%, var(--line));
     background: linear-gradient(135deg, color-mix(in srgb, var(--brand) 8%, var(--panel)), var(--panel));
   }
+  .choice-card.choice-org {
+    border-color: color-mix(in srgb, var(--success) 38%, var(--line));
+    background: linear-gradient(135deg, color-mix(in srgb, var(--success) 8%, var(--panel)), var(--panel));
+  }
+  .org-join-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+  }
+  .org-join-confirm {
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid color-mix(in srgb, var(--success) 42%, transparent);
+    background: color-mix(in srgb, var(--success) 10%, var(--panel));
+    color: var(--fg);
+    font-size: 12.5px;
+  }
+  .org-join-confirm:empty { display: none; }
   .choice-head {
     display: flex;
     align-items: center;
@@ -1098,6 +1116,28 @@
           <button type="button" id="btn-signin" class="primary">Sign In with Aitherium</button>
         </div>
       </div>
+
+      <div class="choice-card choice-org" id="join-org-panel">
+        <div class="choice-head">
+          <h3>Join an Organization (UprizeOS Server)</h3>
+          <span class="tag mint">1-Code Domain Join</span>
+        </div>
+        <p class="choice-body">Enter the 1-time Join Code from your IT admin to install your org internal CA, wire ZeroAuthy SSO, and apply awsettings Group Policy.</p>
+        <div class="org-join-grid">
+          <div class="field">
+            <span>Join Code</span>
+            <input type="text" id="join-org-code" placeholder="UPRIZE-ACME-XXXX-XXXX" autocomplete="off" spellcheck="false" />
+          </div>
+          <div class="field">
+            <span>UprizeOS Server URL</span>
+            <input type="url" id="join-org-server" value="http://127.0.0.1:47940" placeholder="https://server.acme.internal" autocomplete="off" spellcheck="false" />
+          </div>
+        </div>
+        <div class="choice-actions">
+          <button type="button" id="btn-join-org">Join Organization</button>
+        </div>
+        <div class="org-join-confirm" id="join-org-result" role="status"></div>
+      </div>
     </div>
 
     <div class="banner-note" id="signin-note" role="status"></div>
@@ -1198,15 +1238,15 @@
       <label class="opt" data-tier="uprizeos">
         <input type="radio" name="osTier" value="uprizeos" />
         <span class="opt-body">
-          <span class="opt-head"><b>UprizeOS</b><span class="tag mint">Enterprise</span></span>
-          <small>Enterprise workstation with SSO/RBAC, team workspaces, CRM &amp; managed quotas.</small>
+          <span class="opt-head"><b>UprizeOS</b><span class="tag mint">Business Server OS</span></span>
+          <small>Business &amp; Organization Server OS (Server Core + Desktop Experience): ZeroAuthy DC, OccupySaaS Suite &amp; Caddy Ingress.</small>
         </span>
       </label>
       <label class="opt" data-tier="fairies">
         <input type="radio" name="osTier" value="fairies" />
         <span class="opt-body">
-          <span class="opt-head"><b>FAIRIES</b><span class="tag lav">Server &amp; Cluster OS</span></span>
-          <small>Tier-4 server &amp; cluster control plane with distributed inference and microagent swarms.</small>
+          <span class="opt-head"><b>FAIRIES</b><span class="tag lav">AI Cluster OS</span></span>
+          <small>Tier-4 AI Supercomputer &amp; Multi-Node GPU Cluster OS: awboot PXE, awzeal-3fs KV, MoLoRA &amp; Swarm100K.</small>
         </span>
       </label>
     </div>
@@ -1376,6 +1416,7 @@ const state = {
   step: "welcome",
   pre: null,
   who: null,
+  orgEnrollment: null,
   applied: null,
   skipLogin: false,
   usernameTouched: false,
@@ -1413,7 +1454,7 @@ function show(step) {
 function busy(on, text) {
   $("next").disabled = on;
   $("back").disabled = on;
-  for (const id of ["btn-skip-signin", "btn-create-account", "btn-signin"]) {
+  for (const id of ["btn-skip-signin", "btn-create-account", "btn-signin", "btn-join-org"]) {
     const b = $(id);
     if (b) b.disabled = on;
   }
@@ -1474,6 +1515,45 @@ async function handleSignIn() {
     }
     fillAccount(); syncSudo(); show("account");
   }
+}
+
+async function doJoinOrg() {
+  if (!api.joinOrg) return;
+  const code = $("join-org-code").value.trim().toUpperCase();
+  const serverUrl = $("join-org-server").value.trim() || "http://127.0.0.1:47940";
+  if (!code) {
+    $("signin-note").textContent = "Enter the UprizeOS Join Code provided by your organization admin.";
+    $("signin-note").className = "banner-note err";
+    return;
+  }
+  busy(true, "Verifying organization Join Code…");
+  $("signin-note").textContent = "";
+  $("signin-note").className = "banner-note";
+  const r = await api.joinOrg({ code, serverUrl });
+  busy(false);
+  if (!r || !r.ok) {
+    $("signin-note").textContent = (r && r.error) || "Could not verify organization Join Code.";
+    $("signin-note").className = "banner-note err";
+    return;
+  }
+  const v = r.value || {};
+  state.orgEnrollment = v;
+  state.skipLogin = true;
+  state.who = null;
+  const box = $("join-org-result");
+  box.textContent = "";
+  box.append(
+    el("div", `Joined ${v.orgName || v.org} (${v.internalDomain || ""})`),
+    el("div", `ZeroAuthy SSO: ${v.zeroauthyOidcUrl || ""}`, "note"),
+    el("div", `Org CA & awsettings GPO applied (${v.gpo && v.gpo.ai_routing_mode ? v.gpo.ai_routing_mode : "local_first"})`, "note"),
+  );
+  $("signin-note").textContent = `Enrolled in ${v.orgName || v.org}. Click Continue or proceed to set up your local workstation.`;
+  $("signin-note").className = "banner-note ok";
+  status(`Joined organization ${v.orgName || v.org}`);
+  if (state.pre && state.pre.platform === "darwin") {
+    fillPacks(); show("agents"); return;
+  }
+  fillAccount(); syncSudo(); show("account");
 }
 
 async function preflight() {
@@ -1850,7 +1930,8 @@ function fillFinaleSummary() {
   chips.textContent = "";
   if (answers && answers.name) addChip(chips, `Account: ${answers.name}`, "ok");
   if (answers && answers.osTier) addChip(chips, `Experience: ${TIER_LABELS[answers.osTier] || answers.osTier}`, "accent");
-  if (state.skipLogin) addChip(chips, "Local-Only (Offline)", "ok");
+  if (state.orgEnrollment && state.orgEnrollment.enrolled) addChip(chips, `Org: ${state.orgEnrollment.orgName || state.orgEnrollment.org}`, "ok");
+  else if (state.skipLogin) addChip(chips, "Local-Only (Offline)", "ok");
   else if (state.who && (state.who.username || state.who.email)) addChip(chips, `Aitherium: ${state.who.username || state.who.email}`, "accent");
   if (answers && answers.inference) {
     const inf = answers.inference;
@@ -1915,6 +1996,7 @@ $("pw-toggle").addEventListener("click", () => {
 $("btn-skip-signin").addEventListener("click", () => { void doSkipSignIn(); });
 $("btn-create-account").addEventListener("click", () => { void doCreateAccount(); });
 $("btn-signin").addEventListener("click", () => { void handleSignIn(); });
+$("btn-join-org").addEventListener("click", () => { void doJoinOrg(); });
 
 document.addEventListener("change", (e) => {
   if (e.target.name === "sudo" || e.target.id === "locked") syncSudo();
