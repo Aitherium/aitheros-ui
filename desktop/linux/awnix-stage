@@ -159,6 +159,25 @@ def is_desk_overlay_window(c: Dict[str, Any]) -> bool:
 
 APP_GLYPHS: Tuple[Tuple[str, str], ...] = (
     ("antigravity", "✦"),
+    ("calendar", "◷"),
+    ("strata", "▤"),
+    ("thunar", "▤"),
+    ("nautilus", "▤"),
+    ("zeroauthy", "⛨"),
+    ("uprize", "⛨"),
+    ("hearth", "⌂"),
+    ("homeos", "⌂"),
+    ("aithermail", "✉"),
+    ("whisperwell", "◉"),
+    ("greetwell", "◉"),
+    ("signxline", "✎"),
+    ("sophidora", "▤"),
+    ("salescompel", "◈"),
+    ("servidora", "◈"),
+    ("serenehr", "◈"),
+    ("datawell", "◈"),
+    ("gidora", "◈"),
+    ("a2ui", "✦"),
     ("chromium", "◈"),
     ("chrome", "◈"),
     ("firefox", "◎"),
@@ -170,9 +189,6 @@ APP_GLYPHS: Tuple[Tuple[str, str], ...] = (
     ("code", "⌘"),
     ("cursor", "⌘"),
     ("awcode", "⌘"),
-    ("thunar", "▤"),
-    ("nautilus", "▤"),
-    ("strata", "▤"),
     ("discord", "◉"),
     ("spotify", "♪"),
     ("vlc", "▶"),
@@ -184,6 +200,57 @@ APP_GLYPHS: Tuple[Tuple[str, str], ...] = (
     ("aither", "✦"),
     ("awnix", "✦"),
 )
+
+_CHROME_PWA_PROFILE_RE = re.compile(r"-(?:Default|Profile_\d+)$", re.I)
+_CHROME_PWA_RE = re.compile(
+    r"^chrome-([^_]+?)(?:__(.*))?$",
+    re.I,
+)
+_LOOPBACK_TITLE_RE = re.compile(
+    r"^(?:https?://)?(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d+))?(?:/.*|_/)?$",
+    re.I,
+)
+_CHROME_PWA_SLUGS: Dict[str, str] = {
+    "calendar": "Calendar",
+    "strata": "Files",
+    "capture-studio": "Capture Studio",
+    "capture_studio": "Capture Studio",
+    "uprize": "UprizeOS",
+    "uprizeos": "UprizeOS",
+    "hearth": "HomeOS",
+    "homeos": "HomeOS",
+    "fairies": "FAIRIES",
+    "mail": "AitherMail",
+    "aithermail": "AitherMail",
+    "command": "Command Center",
+    "mission-control": "Command Center",
+    "salescompel": "SalesCompel",
+    "zeroauthy": "ZeroAuthy",
+    "servidora": "Servidora",
+    "sophidora": "Sophidora",
+    "serenehr": "SereneHR",
+    "whisperwell": "Whisperwell",
+    "greetwell": "Greetwell",
+    "datawell": "DataWell",
+    "gidora": "Gidora",
+    "signxline": "SignXLine",
+}
+_LOOPBACK_PORT_APPS: Dict[str, str] = {
+    "47940": "UprizeOS",
+    "47936": "HomeOS",
+    "9446": "Command Center",
+    "8205": "AitherMail",
+    "8224": "AitherOne",
+    "8080": "SalesCompel",
+    "8443": "ZeroAuthy",
+    "8084": "Gidora",
+    "8086": "Sophidora",
+    "8088": "Servidora",
+    "8089": "SereneHR",
+    "8091": "Whisperwell",
+    "8093": "Greetwell",
+    "8095": "DataWell",
+}
 
 
 def _configure_gtk_renderer_env(env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
@@ -721,12 +788,35 @@ def clean_app_label(cls: str, title: str, max_len: int = 24) -> Tuple[str, str]:
     low = cl.lower()
     t = " ".join(str(title or "").split())
     tlow = t.lower()
+    pwa_m = _CHROME_PWA_RE.match(_CHROME_PWA_PROFILE_RE.sub("", cl)) if low.startswith("chrome-") else None
     if "aithershell" in tlow:
         app = "AitherShell"
     elif "aitherbrowser" in tlow or "aither browser" in tlow:
         app = "AitherBrowser"
     elif "capture-studio" in low or "capture studio" in tlow:
         app = "Capture Studio"
+    elif low in ("org.aitheros.a2ui", "a2ui") or low.endswith(".a2ui"):
+        app = "A2UI"
+    elif pwa_m is not None:
+        slug_raw = (pwa_m.group(2) or "").strip().strip("_/")
+        slug_key = re.sub(r"\.html?$", "", slug_raw, flags=re.I).lower()
+        t = re.sub(r"\s*[-—]\s*(Chromium|Google Chrome|Brave)$", "", t, flags=re.I)
+        if slug_key in _CHROME_PWA_SLUGS:
+            app = _CHROME_PWA_SLUGS[slug_key]
+        elif slug_key:
+            app = re.sub(r"[_-]+", " ", slug_key).strip().title()[:16] or "Web App"
+        elif "aither command" in tlow:
+            app = "Command Center"
+        elif "fleet & tenant" in tlow:
+            app = "Fleet Matrix"
+        elif "uprize" in tlow:
+            app = "UprizeOS"
+        elif "hearth" in tlow or "homeos" in tlow:
+            app = "HomeOS"
+        elif "aitheros" in tlow:
+            app = "AitherOS"
+        else:
+            app = "Aither Web"
     elif low in ("chromium-browser", "chromium", "google-chrome", "brave-browser"):
         app = "Browser"
         t = re.sub(r"\s*[-—]\s*(Chromium|Google Chrome|Brave)$", "", t, flags=re.I)
@@ -744,11 +834,38 @@ def clean_app_label(cls: str, title: str, max_len: int = 24) -> Tuple[str, str]:
         app = "ArtCraft"
     else:
         app = cl.split(".")[-1].replace("awnix-app-", "").replace("-", " ").title()[:16] or "App"
+
+    # Clean ugly loopback URLs / raw 127.0.0.1 titles and verbose DevTools URLs
+    if t.lower().startswith("devtools - 127.0.0.1") or t.lower().startswith("devtools - localhost"):
+        t = "DevTools"
+    else:
+        lb_m = _LOOPBACK_TITLE_RE.match(t.strip())
+        if lb_m is not None:
+            port = lb_m.group(1) or ""
+            t = _LOOPBACK_PORT_APPS.get(port, app)
+
     if not t:
         t = app
     if len(t) > max_len:
         t = t[: max_len - 1] + "…"
     return app, t
+
+
+def short_stack_label(cls: str, title: str, max_len: int = 17) -> str:
+    """Concise, human-readable app label for compact per-desktop stack rows."""
+    app, cleaned = clean_app_label(cls, title, max_len=64)
+    label = cleaned
+    for sep in (" — ", " · "):
+        if sep in label:
+            head = label.split(sep, 1)[0].strip()
+            if head:
+                label = head
+                break
+    if not label:
+        label = app
+    if len(label) > max_len:
+        label = label[: max_len - 1] + "…"
+    return label
 
 
 def _thumb_path(addr: str, pid: Optional[int] = None) -> Path:
@@ -1321,6 +1438,94 @@ def collect_other_desktop_windows(
         )
         out.append((wid, items))
     return out
+
+
+def build_other_desktop_stacks(
+    other_desktops: List[Tuple[int, List[Dict[str, Any]]]],
+    *,
+    max_stack_rows: int = 4,
+    thumb_path_fn: Optional[Any] = None,
+) -> List[Dict[str, Any]]:
+    """Group windows on other desktops into per-desktop stack cards with preview metadata and deduplicated app stacks.
+
+    Every other desktop is preserved (zero arbitrary 8-row global cutoff), duplicate same-app windows on the
+    same desktop collapse cleanly with a `count` badge (e.g. `ArtCraft ×4`) so distinct apps stay visible,
+    and cached preview thumbnails are prioritized active-first for each desktop's mini visual stack.
+    """
+    resolve_thumb = thumb_path_fn or _thumb_path_for_client
+    stacks: List[Dict[str, Any]] = []
+    for ows_id, oitems in other_desktops or []:
+        if not oitems:
+            continue
+        preview_thumbs: List[Tuple[Path, Dict[str, Any]]] = []
+        preview_glyphs: List[str] = []
+        seen_glyphs: set[str] = set()
+        grouped: List[Dict[str, Any]] = []
+        group_index: Dict[str, int] = {}
+
+        for oc in oitems:
+            ocls = str(oc.get("class") or "")
+            otitle_raw = str(oc.get("title") or "")
+            app_name, full_clean = clean_app_label(ocls, otitle_raw, max_len=48)
+            short_lbl = short_stack_label(ocls, otitle_raw, max_len=17)
+            glyph = glyph_for_class(ocls, otitle_raw)
+            if glyph not in seen_glyphs and len(preview_glyphs) < 4:
+                seen_glyphs.add(glyph)
+                preview_glyphs.append(glyph)
+
+            try:
+                tp = resolve_thumb(oc)
+                if tp is not None and Path(tp).is_file():
+                    preview_thumbs.append((Path(tp), oc))
+            except Exception:
+                pass
+
+            gkey = short_lbl.lower()
+            if gkey in group_index:
+                entry = grouped[group_index[gkey]]
+                entry["count"] += 1
+                entry["addresses"].append(str(oc.get("address") or ""))
+                if not oc.get("staged") and not oc.get("minimized"):
+                    entry["has_active"] = True
+            else:
+                group_index[gkey] = len(grouped)
+                grouped.append({
+                    "ws_id": ows_id,
+                    "address": str(oc.get("address") or ""),
+                    "addresses": [str(oc.get("address") or "")],
+                    "class": ocls,
+                    "app_name": app_name,
+                    "label": short_lbl,
+                    "full_title": full_clean,
+                    "raw_title": otitle_raw,
+                    "glyph": glyph,
+                    "staged": bool(oc.get("staged")),
+                    "minimized": bool(oc.get("minimized")),
+                    "has_active": (not bool(oc.get("staged")) and not bool(oc.get("minimized"))),
+                    "count": 1,
+                })
+
+        visible_items = grouped[: max(1, int(max_stack_rows))]
+        overflow_apps = sum(int(item["count"]) for item in grouped[max(1, int(max_stack_rows)) :])
+        primary_thumb = preview_thumbs[0][0] if preview_thumbs else None
+        primary_win = preview_thumbs[0][1] if preview_thumbs else oitems[0]
+
+        stacks.append({
+            "ws_id": int(ows_id),
+            "total_apps": len(oitems),
+            "distinct_apps": len(grouped),
+            "stack_depth": min(3, len(oitems)),
+            "primary_thumb": primary_thumb,
+            "preview_thumbs": [p for p, _ in preview_thumbs[:3]],
+            "primary_addr": str(primary_win.get("address") or ""),
+            "primary_staged": bool(primary_win.get("staged")),
+            "primary_minimized": bool(primary_win.get("minimized")),
+            "preview_glyphs": preview_glyphs,
+            "items": visible_items,
+            "all_items": grouped,
+            "overflow_apps": overflow_apps,
+        })
+    return stacks
 
 
 def _record_stage_homes(parked_wins: List[Dict[str, Any]], ws_id: int) -> None:
@@ -2555,6 +2760,129 @@ window, .background {
     font-weight: 500;
     color: #CBD5E1;
 }
+.stage-desk-card {
+    background-color: rgba(12, 15, 22, 0.92);
+    border: 1px solid rgba(148, 163, 184, 0.16);
+    border-radius: 9px;
+    padding: 5px;
+}
+.stage-desk-card:hover {
+    background-color: rgba(16, 22, 32, 0.96);
+    border-color: rgba(16, 185, 129, 0.48);
+}
+.stage-desk-hdr {
+    padding: 1px 2px 3px 2px;
+}
+.stage-desk-name {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 9.5px;
+    font-weight: 700;
+    color: #E2E8F0;
+}
+.stage-desk-count {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 8.5px;
+    font-weight: 600;
+    color: #94A3B8;
+    background-color: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 999px;
+    padding: 0px 5px;
+}
+.stage-stack-peek-2 {
+    margin-left: 14px;
+    margin-right: 14px;
+    min-height: 4px;
+    background-color: rgba(148, 163, 184, 0.09);
+    border-top: 1px solid rgba(148, 163, 184, 0.22);
+    border-left: 1px solid rgba(148, 163, 184, 0.16);
+    border-right: 1px solid rgba(148, 163, 184, 0.16);
+    border-radius: 4px 4px 0 0;
+}
+.stage-stack-peek-1 {
+    margin-left: 7px;
+    margin-right: 7px;
+    min-height: 4px;
+    background-color: rgba(148, 163, 184, 0.14);
+    border-top: 1px solid rgba(148, 163, 184, 0.28);
+    border-left: 1px solid rgba(148, 163, 184, 0.20);
+    border-right: 1px solid rgba(148, 163, 184, 0.20);
+    border-radius: 5px 5px 0 0;
+}
+.stage-desk-thumb {
+    background-color: #07080B;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 6px;
+    min-height: 62px;
+}
+.stage-desk-stack-badge {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 8.5px;
+    font-weight: 700;
+    color: #E2E8F0;
+    background-color: rgba(7, 8, 11, 0.86);
+    border: 1px solid rgba(0, 229, 255, 0.36);
+    border-radius: 4px;
+    padding: 1px 4px;
+}
+.stage-desk-glyphbar {
+    background-color: #07080B;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 6px;
+    padding: 4px 6px;
+    min-height: 26px;
+}
+.stage-desk-glyph-tile {
+    font-size: 12px;
+    color: #94A3B8;
+    background-color: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 4px;
+    padding: 1px 6px;
+}
+.stage-desk-apps {
+    margin-top: 3px;
+}
+.stage-desk-app-row {
+    background-color: rgba(255, 255, 255, 0.025);
+    border: 1px solid rgba(255, 255, 255, 0.05);
+    border-radius: 5px;
+    padding: 2px 5px;
+}
+.stage-desk-app-row:hover {
+    background-color: rgba(0, 229, 255, 0.12);
+    border-color: rgba(0, 229, 255, 0.42);
+}
+.stage-desk-app-lbl {
+    font-size: 10px;
+    font-weight: 500;
+    color: #CBD5E1;
+}
+.stage-desk-app-row.is-active .stage-desk-app-lbl {
+    color: #F1F5F9;
+    font-weight: 600;
+}
+.stage-desk-dup {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 8.5px;
+    font-weight: 700;
+    color: #00E5FF;
+    background-color: rgba(0, 229, 255, 0.10);
+    border: 1px solid rgba(0, 229, 255, 0.28);
+    border-radius: 4px;
+    padding: 0px 3px;
+}
+.stage-desk-tag {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 9px;
+    color: #64748B;
+}
+.stage-desk-more {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 9px;
+    color: #64748B;
+    padding: 1px 4px;
+}
 """
 
 
@@ -2855,7 +3183,23 @@ def _run_daemon() -> int:
                     for c in staged_wins
                 ],
                 "minimized": [(c.get("address"), c.get("title"), c.get("home_ws"), c.get("orphaned")) for c in minimized_wins],
-                "other": [(wid, [(o.get("address"), o.get("title"), o.get("staged"), o.get("minimized")) for o in items]) for wid, items in other_desktops],
+                "other": [
+                    (
+                        wid,
+                        [
+                            (
+                                o.get("address"),
+                                o.get("pid"),
+                                o.get("title"),
+                                o.get("staged"),
+                                o.get("minimized"),
+                                _thumb_path_for_client(o).stat().st_mtime_ns if _thumb_path_for_client(o).is_file() else 0,
+                            )
+                            for o in items
+                        ],
+                    )
+                    for wid, items in other_desktops
+                ],
             })
             if not force and state["visible"] and render_key == state["last_render_key"]:
                 return False
@@ -2880,7 +3224,7 @@ def _run_daemon() -> int:
                     _, title = clean_app_label(cls, str(c.get("title") or ""), max_len=20)
                     chip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
                     chip.add_css_class("stage-active-chip")
-                    lbl = Gtk.Label(label=f"{glyph_for_class(cls)} {title}", xalign=0.0)
+                    lbl = Gtk.Label(label=f"{glyph_for_class(cls, str(c.get('title') or ''))} {title}", xalign=0.0)
                     lbl.add_css_class("stage-active-title")
                     lbl.set_ellipsize(Pango.EllipsizeMode.END)
                     lbl.set_hexpand(True)
@@ -2922,7 +3266,7 @@ def _run_daemon() -> int:
                         pic.set_size_request(THUMB_W, THUMB_H)
                         tframe.append(pic)
                     else:
-                        gl = Gtk.Label(label=glyph_for_class(cls))
+                        gl = Gtk.Label(label=glyph_for_class(cls, str(c.get("title") or "")))
                         gl.add_css_class("stage-thumb-glyph")
                         gl.set_vexpand(True)
                         gl.set_valign(Gtk.Align.CENTER)
@@ -2933,7 +3277,7 @@ def _run_daemon() -> int:
                     foot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
                     meta = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
                     meta.set_hexpand(True)
-                    albl = Gtk.Label(label=f"{glyph_for_class(cls)} {app_name}", xalign=0.0)
+                    albl = Gtk.Label(label=f"{glyph_for_class(cls, str(c.get('title') or ''))} {app_name}", xalign=0.0)
                     albl.add_css_class("stage-card-app")
                     albl.set_ellipsize(Pango.EllipsizeMode.END)
                     tlbl = Gtk.Label(label=title, xalign=0.0)
@@ -3077,40 +3421,152 @@ def _run_daemon() -> int:
                         cards_box.append(mmore)
 
             if other_desktops:
-                total_other = sum(len(items) for _, items in other_desktops)
-                olbl = Gtk.Label(label=f"OTHER DESKTOPS  ·  {total_other}", xalign=0.0)
+                desk_stacks = build_other_desktop_stacks(other_desktops, max_stack_rows=4)
+                total_other = sum(d["total_apps"] for d in desk_stacks)
+                olbl = Gtk.Label(
+                    label=f"DESKTOPS  ·  {len(desk_stacks)}  ({total_other} APPS)",
+                    xalign=0.0,
+                )
                 olbl.add_css_class("stage-sec-lbl")
                 cards_box.append(olbl)
-                shown_other = 0
-                for ows_id, oitems in other_desktops:
-                    for oc in oitems:
-                        if shown_other >= 8:
-                            break
-                        shown_other += 1
-                        oaddr = str(oc["address"])
-                        ocls = str(oc.get("class") or "")
-                        otitle_raw = str(oc.get("title") or "")
-                        _, otitle = clean_app_label(ocls, otitle_raw, max_len=16)
-                        ostg = bool(oc.get("staged"))
-                        omin = bool(oc.get("minimized"))
-                        ochip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
-                        ochip.add_css_class("stage-other-chip")
-                        tag_txt = " ◧" if ostg else (" ⬇" if omin else "")
-                        ochip.set_tooltip_text(
-                            f"Desktop {ows_id}: {otitle_raw or ocls}"
-                            + (" (staged)" if ostg else (" (minimized)" if omin else ""))
-                            + " — click to jump & focus"
-                        )
-                        wb = Gtk.Label(label=f"D{ows_id}", xalign=0.0)
-                        wb.add_css_class("stage-other-ws")
-                        ochip.append(wb)
-                        tl = Gtk.Label(label=f"{glyph_for_class(ocls, otitle_raw)} {otitle}{tag_txt}", xalign=0.0)
-                        tl.add_css_class("stage-other-title")
-                        tl.set_ellipsize(Pango.EllipsizeMode.END)
-                        tl.set_hexpand(True)
-                        ochip.append(tl)
 
-                        def _jump_other(w_target: int = ows_id, a_target: str = oaddr, is_min_t: bool = omin, is_stg_t: bool = ostg) -> None:
+                for desk in desk_stacks:
+                    ows_id = int(desk["ws_id"])
+                    total_apps = int(desk["total_apps"])
+                    stack_depth = int(desk["stack_depth"])
+                    primary_thumb: Optional[Path] = desk["primary_thumb"]
+                    all_names = ", ".join(
+                        f"{it['label']}{' ×' + str(it['count']) if it['count'] > 1 else ''}"
+                        for it in desk["all_items"]
+                    )
+
+                    dcard = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+                    dcard.add_css_class("stage-desk-card")
+
+                    def _switch_desktop(w_target: int = ows_id) -> None:
+                        hypr_batch([f"dispatch workspace {w_target}"])
+                        _notify_waybar_strip()
+
+                    # 1. Clickable Desktop Header: [D1] Desktop 1   (3 apps)
+                    dhdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+                    dhdr.add_css_class("stage-desk-hdr")
+                    dhdr.set_tooltip_text(
+                        f"Desktop {ows_id} ({total_apps} {'app' if total_apps == 1 else 'apps'}): {all_names} — click to switch"
+                    )
+                    wb = Gtk.Label(label=f"D{ows_id}", xalign=0.0)
+                    wb.add_css_class("stage-other-ws")
+                    dhdr.append(wb)
+                    dname = Gtk.Label(label=f"Desktop {ows_id}", xalign=0.0)
+                    dname.add_css_class("stage-desk-name")
+                    dname.set_hexpand(True)
+                    dhdr.append(dname)
+                    dcnt = Gtk.Label(label=f"{total_apps} {'app' if total_apps == 1 else 'apps'}")
+                    dcnt.add_css_class("stage-desk-count")
+                    dhdr.append(dcnt)
+                    hdr_click = Gtk.GestureClick.new()
+                    hdr_click.connect("pressed", lambda _g, _n, _x, _y, fn=_switch_desktop: _async_action(fn))
+                    dhdr.add_controller(hdr_click)
+                    dcard.append(dhdr)
+
+                    # 2. Mini Visual App Stack Deck (layered peek cards + live thumbnail or glyph stack)
+                    deck = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+                    deck.set_tooltip_text(f"Switch to Desktop {ows_id} ({all_names})")
+                    if stack_depth >= 3:
+                        p2 = Gtk.Box()
+                        p2.add_css_class("stage-stack-peek-2")
+                        deck.append(p2)
+                    if stack_depth >= 2:
+                        p1 = Gtk.Box()
+                        p1.add_css_class("stage-stack-peek-1")
+                        deck.append(p1)
+
+                    if primary_thumb is not None and primary_thumb.is_file():
+                        dthumb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+                        dthumb.add_css_class("stage-desk-thumb")
+                        dthumb.set_overflow(Gtk.Overflow.HIDDEN)
+                        dthumb.set_size_request(THUMB_W - 10, 64)
+                        ov = Gtk.Overlay()
+                        pic = Gtk.Picture.new_for_filename(str(primary_thumb))
+                        pic.set_content_fit(Gtk.ContentFit.CONTAIN)
+                        pic.set_can_shrink(True)
+                        pic.set_hexpand(True)
+                        pic.set_vexpand(True)
+                        pic.set_size_request(THUMB_W - 10, 64)
+                        ov.set_child(pic)
+                        if total_apps > 1:
+                            sbadge = Gtk.Label(label=f"+{total_apps - 1} stacked")
+                            sbadge.add_css_class("stage-desk-stack-badge")
+                            sbadge.set_halign(Gtk.Align.END)
+                            sbadge.set_valign(Gtk.Align.END)
+                            sbadge.set_margin_end(4)
+                            sbadge.set_margin_bottom(4)
+                            ov.add_overlay(sbadge)
+                        dthumb.append(ov)
+                        deck.append(dthumb)
+                    else:
+                        gbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+                        gbar.add_css_class("stage-desk-glyphbar")
+                        for gch in desk["preview_glyphs"]:
+                            gt = Gtk.Label(label=gch)
+                            gt.add_css_class("stage-desk-glyph-tile")
+                            gbar.append(gt)
+                        if total_apps > len(desk["preview_glyphs"]):
+                            gmore = Gtk.Label(label=f"+{total_apps - len(desk['preview_glyphs'])}")
+                            gmore.add_css_class("stage-desk-tag")
+                            gmore.set_hexpand(True)
+                            gmore.set_xalign(1.0)
+                            gbar.append(gmore)
+                        deck.append(gbar)
+
+                    deck_click = Gtk.GestureClick.new()
+                    deck_click.connect("pressed", lambda _g, _n, _x, _y, fn=_switch_desktop: _async_action(fn))
+                    deck.add_controller(deck_click)
+                    dcard.append(deck)
+
+                    # 3. Compact Stack of Apps on This Desktop (click any app to jump & focus/promote!)
+                    apps_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                    apps_box.add_css_class("stage-desk-apps")
+                    for item in desk["items"]:
+                        oaddr = str(item["address"])
+                        ostg = bool(item["staged"])
+                        omin = bool(item["minimized"])
+                        oact = bool(item["has_active"])
+                        ocnt = int(item["count"])
+
+                        arow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+                        arow.add_css_class("stage-desk-app-row")
+                        if oact:
+                            arow.add_css_class("is-active")
+                        state_desc = "active" if oact else ("staged" if ostg else "minimized")
+                        arow.set_tooltip_text(
+                            f"Desktop {ows_id}: {item['full_title']}"
+                            + (f" ({ocnt} windows)" if ocnt > 1 else "")
+                            + f" [{state_desc}] — click to jump & focus"
+                        )
+
+                        al = Gtk.Label(label=f"{item['glyph']} {item['label']}", xalign=0.0)
+                        al.add_css_class("stage-desk-app-lbl")
+                        al.set_ellipsize(Pango.EllipsizeMode.END)
+                        al.set_hexpand(True)
+                        arow.append(al)
+
+                        if ocnt > 1:
+                            dupl = Gtk.Label(label=f"×{ocnt}")
+                            dupl.add_css_class("stage-desk-dup")
+                            arow.append(dupl)
+
+                        tag_txt = "◧" if (ostg and not oact) else ("⬇" if (omin and not oact) else "")
+                        if tag_txt:
+                            tl_tag = Gtk.Label(label=tag_txt)
+                            tl_tag.add_css_class("stage-desk-tag")
+                            arow.append(tl_tag)
+
+                        def _jump_other(
+                            w_target: int = ows_id,
+                            a_target: str = oaddr,
+                            is_min_t: bool = omin,
+                            is_stg_t: bool = ostg,
+                        ) -> None:
                             if is_min_t:
                                 restore_minimized_onto_stage(a_target, ws_id=w_target, pair=False)
                             elif is_stg_t:
@@ -3123,14 +3579,24 @@ def _run_daemon() -> int:
                                 ])
                                 _notify_waybar_strip()
 
-                        oclick = Gtk.GestureClick.new()
-                        oclick.connect("pressed", lambda _g, _n, _x, _y, fn=_jump_other: _async_action(fn))
-                        ochip.add_controller(oclick)
-                        cards_box.append(ochip)
-                if total_other > shown_other:
-                    omore = Gtk.Label(label=f"+{total_other - shown_other} more across desktops", xalign=0.0)
-                    omore.add_css_class("stage-empty-hint")
-                    cards_box.append(omore)
+                        aclick = Gtk.GestureClick.new()
+                        aclick.connect("pressed", lambda _g, _n, _x, _y, fn=_jump_other: _async_action(fn))
+                        arow.add_controller(aclick)
+                        apps_box.append(arow)
+
+                    if desk["overflow_apps"] > 0:
+                        dmore = Gtk.Label(
+                            label=f"+{desk['overflow_apps']} more on D{ows_id}",
+                            xalign=0.0,
+                        )
+                        dmore.add_css_class("stage-desk-more")
+                        mclick = Gtk.GestureClick.new()
+                        mclick.connect("pressed", lambda _g, _n, _x, _y, fn=_switch_desktop: _async_action(fn))
+                        dmore.add_controller(mclick)
+                        apps_box.append(dmore)
+
+                    dcard.append(apps_box)
+                    cards_box.append(dcard)
 
             state["visible"] = True
             win.set_visible(True)

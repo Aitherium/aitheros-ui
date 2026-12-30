@@ -205,6 +205,95 @@ def test_pid_keyed_thumbnails_prevent_pointer_reuse_and_gc_dead_entries(tmp_path
     assert not p_new.exists()
 
 
+def test_clean_app_label_parses_chrome_pwas_a2ui_and_loopback_titles():
+    """Chrome PWA classes and bare 127.0.0.1 titles must render human app names, never '1__Calendar Defa' or '127.0.0.1'."""
+    st = _load_stage()
+    app_cal, title_cal = st.clean_app_label("chrome-127.0.0.1__calendar-Default", "AitherOS Calendar & Clock")
+    assert app_cal == "Calendar"
+    assert "Calendar" in title_cal
+    assert "1__" not in app_cal
+    assert st.glyph_for_class("chrome-127.0.0.1__calendar-Default", "AitherOS Calendar & Clock") == "◷"
+
+    app_strata, title_strata = st.clean_app_label("chrome-127.0.0.1__strata-Default", "Strata — File Manager")
+    assert app_strata == "Files"
+    assert st.glyph_for_class("chrome-127.0.0.1__strata-Default", "Strata — File Manager") == "▤"
+
+    app_web, title_web = st.clean_app_label("chrome-127.0.0.1__-Default", "127.0.0.1")
+    assert app_web == "Aither Web"
+    assert title_web == "Aither Web"
+
+    app_br, title_br = st.clean_app_label("chromium-browser", "127.0.0.1 - Chromium")
+    assert app_br == "Browser"
+    assert title_br == "Browser"
+
+    app_up, title_up = st.clean_app_label("chromium-browser", "http://127.0.0.1:47940/")
+    assert title_up == "UprizeOS"
+
+    app_dt, title_dt = st.clean_app_label("chromium-browser", "DevTools - 127.0.0.1:47940/")
+    assert title_dt == "DevTools"
+
+    app_a2, title_a2 = st.clean_app_label("org.aitheros.a2ui", "SalesCompel — Native CRM Desk")
+    assert app_a2 == "A2UI"
+    assert st.short_stack_label("org.aitheros.a2ui", "SalesCompel — Native CRM Desk") == "SalesCompel"
+
+
+def test_build_other_desktop_stacks_groups_every_desktop_with_preview_and_deduped_apps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Every other desktop (D1..D8) must get its own stack card with preview thumb and deduplicated app rows."""
+    st = _load_stage()
+    monkeypatch.setattr(st, "THUMBS_DIR", tmp_path)
+
+    d1_active = {"address": "0x101", "pid": 101, "class": "chrome-127.0.0.1__-Default", "title": "127.0.0.1", "staged": False, "minimized": False}
+    d1_staged = {"address": "0x102", "pid": 102, "class": "org.aitheros.a2ui", "title": "ZeroAuthy — Sovereign OIDC & Passkeys", "staged": True, "minimized": False}
+    d3_cal = {"address": "0x301", "pid": 301, "class": "chrome-127.0.0.1__calendar-Default", "title": "AitherOS Calendar & Clock", "staged": False, "minimized": False}
+    d6_art = [
+        {"address": f"0x60{i}", "pid": 600 + i, "class": "artcraft", "title": "ArtCraft", "staged": True, "minimized": False}
+        for i in range(4)
+    ]
+    d6_sales = {"address": "0x610", "pid": 610, "class": "org.aitheros.a2ui", "title": "SalesCompel — Native CRM Desk", "staged": True, "minimized": False}
+    d6_zero = {"address": "0x611", "pid": 611, "class": "org.aitheros.a2ui", "title": "ZeroAuthy — Sovereign OIDC & Passkeys", "staged": True, "minimized": False}
+    d6_mat = {"address": "0x612", "pid": 612, "class": "chrome-127.0.0.1__-Default", "title": "Fleet & Tenant Drift Matrix · AitherOS Native", "staged": True, "minimized": False}
+    d8_cmd = {"address": "0x801", "pid": 801, "class": "chrome-127.0.0.1__-Default", "title": "Aither Command Center", "staged": False, "minimized": False}
+
+    # Seed thumbnails for D1 and D8
+    d1_thumb = st._thumb_path_for_client(d1_active)
+    d1_thumb.write_bytes(b"\x89PNG\r\n\x1a\nD1")
+    d8_thumb = st._thumb_path_for_client(d8_cmd)
+    d8_thumb.write_bytes(b"\x89PNG\r\n\x1a\nD8")
+
+    other_desktops = [
+        (1, [d1_active, d1_staged]),
+        (3, [d3_cal]),
+        (4, [{"address": "0x401", "pid": 401, "class": "", "title": "Chuzz", "staged": False, "minimized": False}]),
+        (5, [{"address": "0x501", "pid": 501, "class": "foot", "title": "~/dev", "staged": False, "minimized": False}]),
+        (6, [d6_zero, *d6_art, d6_sales, d6_mat]),
+        (8, [d8_cmd]),
+    ]
+
+    stacks = st.build_other_desktop_stacks(other_desktops, max_stack_rows=4)
+    # Zero arbitrary 8-item cap: ALL 6 desktops (1, 3, 4, 5, 6, 8) are represented!
+    assert [d["ws_id"] for d in stacks] == [1, 3, 4, 5, 6, 8]
+
+    d1 = stacks[0]
+    assert d1["total_apps"] == 2
+    assert d1["stack_depth"] == 2
+    assert d1["primary_thumb"] == d1_thumb
+    assert [it["label"] for it in d1["items"]] == ["Aither Web", "ZeroAuthy"]
+
+    # D6 collapses 4x ArtCraft so all 4 distinct apps on D6 fit with zero overflow!
+    d6 = stacks[4]
+    assert d6["total_apps"] == 7
+    assert d6["distinct_apps"] == 4
+    assert d6["stack_depth"] == 3
+    assert d6["overflow_apps"] == 0
+    art_entry = next(it for it in d6["items"] if it["label"] == "ArtCraft")
+    assert art_entry["count"] == 4
+    assert {it["label"] for it in d6["items"]} == {"ZeroAuthy", "ArtCraft", "SalesCompel", "Fleet & Tenant D…"}
+
+    d8 = stacks[5]
+    assert d8["primary_thumb"] == d8_thumb
+    assert d8["stack_depth"] == 1
+
+
 def test_stage_strip_uses_contain_fit_and_nanosecond_mtime():
     """Stage strip Picture widgets must use ContentFit.CONTAIN (no cropped previews) and st_mtime_ns."""
     src = STAGE_PATH.read_text(encoding="utf-8")
@@ -213,3 +302,6 @@ def test_stage_strip_uses_contain_fit_and_nanosecond_mtime():
     assert "st_mtime_ns" in src
     assert "remove_window_thumbnails(" in src
     assert "_capture_active_stage_thumbs" in src
+    assert "build_other_desktop_stacks(" in src
+    assert "stage-desk-card" in src
+    assert "stage-stack-peek-1" in src
