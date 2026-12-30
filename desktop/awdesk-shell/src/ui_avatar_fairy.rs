@@ -120,8 +120,8 @@ pub(crate) fn spawn_avatar_and_fairy(
     let has_desk_vrm = resolve_desk_dist_dir().is_some();
     let (av_w_phys, av_h_phys, av_path) = if has_desk_vrm {
         (
-            dip(360.0),
-            dip(580.0),
+            dip(380.0),
+            dip(620.0),
             format!(
                 "/desk-vrm/index.html?model=http://127.0.0.1:{}/desk-vrm/assets/model-avreg-aither-v2.vrm",
                 port
@@ -550,11 +550,11 @@ pub(crate) fn handle_avatar_fairy_ipc(
                 let cur = av.window.outer_size();
                 let sf = av.window.scale_factor().max(1.0);
                 let (wb_l, wb_t, wb_r, wb_b) = st.work_bounds;
-                let max_h_dip = (((wb_b - wb_t).max(360) as f64) / sf * 0.72).clamp(360.0, 740.0);
-                let max_w_dip = (max_h_dip * (360.0 / 580.0)).min(460.0);
+                let max_h_dip = (((wb_b - wb_t).max(360) as f64) / sf * 0.76).clamp(380.0, 780.0);
+                let max_w_dip = (max_h_dip * (380.0 / 620.0)).min(480.0);
                 let cur_w_dip = (cur.width as f64) / sf;
-                let next_w_dip = (cur_w_dip * step).clamp(300.0, max_w_dip);
-                let next_h_dip = next_w_dip * (580.0 / 360.0);
+                let next_w_dip = (cur_w_dip * step).clamp(340.0, max_w_dip);
+                let next_h_dip = next_w_dip * (620.0 / 380.0);
                 let next_w_phys = (next_w_dip * sf).round() as i32;
                 let next_h_phys = (next_h_dip * sf).round() as i32;
                 let ratio = if cur_w_dip > 1.0 { next_w_dip / cur_w_dip } else { 1.0 };
