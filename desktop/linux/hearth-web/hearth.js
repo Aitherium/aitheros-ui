@@ -455,10 +455,15 @@
     });
   }
 
+  let _stageSwitchLockUntil = 0;
+
   function switchWorkspaceMode(target) {
     const t = String(target || "").toLowerCase();
     if (!["hearth", "aitheros", "uprizeos", "fairies", "zen"].includes(t)) return;
     if (t === state.activeTheme && t !== "zen") return;
+    const nowMs = Date.now();
+    if (nowMs < _stageSwitchLockUntil) return;
+    _stageSwitchLockUntil = nowMs + 1400;
 
     const sc = effectiveScene();
     const origin = sc === "seed"
@@ -483,39 +488,18 @@
       });
       setTemporaryHeadline("Igniting Tier 4 FAIRIES · HPC Cluster OS…", 2600);
     } else if (t === "aitheros") {
+      // AitherOS runs on awnix-uprize-desktop (Spatial UI + Living 1M Particles).
+      // Do NOT morph Hearth's own DOM into a fake AitherOS surface while switching.
       spawnShockwave(origin.x, origin.y, 260, STAGE_THEMES.aitheros.pri);
       spawnShockwave(origin.x, origin.y, 170, STAGE_THEMES.aitheros.sec);
-      applyShellProfile({
-        stage: "aitheros",
-        bottom_pad: 64,
-        palette: {
-          bg_void: "#111214",
-          bg_mid: "#16181c",
-          bg_center: "#1f2228",
-          primary: "#6ea8fe",
-          secondary: "#9096a2",
-          highlight: "#9cc2fe",
-        },
-      });
-      setTemporaryHeadline("Expanding into AitherOS…", 2600);
+      setTemporaryHeadline("Switching to ◈ AitherOS (Spatial UI + Living Particles)…", 2200);
     } else if (t === "uprizeos") {
+      // UprizeOS runs on awnix-uprize-desktop (Spatial UI minus particles + Hydra Desk).
+      // Do NOT morph Hearth's own DOM into a fake "UprizeOS Spatial Fabric" ghost surface.
       spawnSupernova(origin.x, origin.y);
       spawnShockwave(origin.x, origin.y, 340, STAGE_THEMES.uprizeos.pri);
       spawnShockwave(origin.x, origin.y, 240, [110, 168, 254]);
-      spawnShockwave(origin.x, origin.y, 160, [144, 150, 162]);
-      applyShellProfile({
-        stage: "uprizeos",
-        bottom_pad: 64,
-        palette: {
-          bg_void: "#030508",
-          bg_mid: "#040c0d",
-          bg_center: "#061a16",
-          primary: "#34d399",
-          secondary: "#38bdf8",
-          highlight: "#6ee7b7",
-        },
-      });
-      setTemporaryHeadline("Igniting UprizeOS Universe…", 2600);
+      setTemporaryHeadline("Switching to ▲ UprizeOS (Spatial Business OS · Hydra Desk)…", 2200);
     } else if (t === "hearth") {
       spawnShockwave(origin.x, origin.y, 220, STAGE_THEMES.hearth.hi);
       spawnShockwave(origin.x, origin.y, 140, STAGE_THEMES.hearth.pri);

@@ -295,16 +295,17 @@ def test_build_other_desktop_stacks_groups_every_desktop_with_preview_and_dedupe
 
 
 def test_stage_strip_uses_contain_fit_and_nanosecond_mtime():
-    """Stage strip Picture widgets must use ContentFit.CONTAIN (no cropped previews) and st_mtime_ns."""
+    """Stage strip uses fixed-height Cairo top-anchored cover/fanned-stack previews (no 340px portrait blowouts) and st_mtime_ns."""
     src = STAGE_PATH.read_text(encoding="utf-8")
-    assert "Gtk.ContentFit.CONTAIN" in src
+    assert "_draw_cover_card" in src
+    assert "Gtk.DrawingArea" in src
     assert "Gtk.ContentFit.COVER" not in src
     assert "st_mtime_ns" in src
     assert "remove_window_thumbnails(" in src
     assert "_capture_active_stage_thumbs" in src
     assert "build_other_desktop_stacks(" in src
     assert "stage-desk-card" in src
-    assert "stage-stack-peek-1" in src
+    assert "DESK_STACK_H" in src
     assert "desk_scroller" in src
     # Guard against tofu glyphs (U+26E8 / U+270E) missing in Inter/JetBrains Mono
     st = _load_stage()

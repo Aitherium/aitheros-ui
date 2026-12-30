@@ -691,7 +691,8 @@ def test_reconciled_four_modes_progression_and_retired_gtk_pill(tmp_path: Path, 
     assert prof_u["tier"] == "Spatial"
     assert prof_u["palette"]["primary"].lower() == "#34d399"
 
-    # 3. awnix-bars-sync Stage 2 (AitherOS Pro) keeps living seed alive and stops legacy Cairo whiteboard
+    # 3. awnix-bars-sync Stage 2 (AitherOS Hybrid) uses Spatial UI + Living 1M Particles (awnix-uprize-desktop)
+    #    when available, and falls back to awnix-hearth-desktop if awnix-uprize-desktop is absent.
     (tmp_path / ".local" / "bin").mkdir(parents=True, exist_ok=True)
     (tmp_path / ".local" / "bin" / "awnix-hearth-desktop").write_text("#!/bin/sh\n", encoding="utf-8")
     (tmp_path / ".local" / "bin" / "awnix-uprize-desktop").write_text("#!/bin/sh\n", encoding="utf-8")
@@ -705,9 +706,20 @@ def test_reconciled_four_modes_progression_and_retired_gtk_pill(tmp_path: Path, 
         script_dir=LINUX_DIR,
         sleep_fn=lambda _s: None,
     )
-    assert "awnix-hearth-desktop.service" in aith_actions["started_units"]
+    assert "awnix-uprize-desktop.service" in aith_actions["started_units"]
     assert "awnix-desktop-canvas.service" in aith_actions["stopped_units"]
     assert "awnix-os-overlay.service" in aith_actions["stopped_units"]
+
+    # Fallback: when awnix-uprize-desktop binary is absent, AitherOS falls back cleanly to awnix-hearth-desktop
+    (tmp_path / ".local" / "bin" / "awnix-uprize-desktop").unlink()
+    aith_fb = bs.sync_boot_surfaces(
+        {"ui_shell": "aitheros", "is_zen": False, "top_bar_mode": "single", "canvas_enabled": True, "brand": "AitherOS"},
+        home=tmp_path,
+        script_dir=LINUX_DIR,
+        sleep_fn=lambda _s: None,
+    )
+    assert "awnix-hearth-desktop.service" in aith_fb["started_units"]
+    (tmp_path / ".local" / "bin" / "awnix-uprize-desktop").write_text("#!/bin/sh\n", encoding="utf-8")
 
     zen_actions = bs.sync_boot_surfaces(
         {"ui_shell": "hearth", "is_zen": True, "top_bar_mode": "dual", "canvas_enabled": True, "brand": "Hearth"},
