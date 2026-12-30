@@ -19,7 +19,7 @@ export function calculateFullBodyFraming(
   box: THREE.Box3,
   verticalFovDegrees: number,
   aspect: number,
-  margin = 1.12,
+  margin = 1.22,
   zoom = 1,
 ): FullBodyFraming {
   const size = box.getSize(new THREE.Vector3());

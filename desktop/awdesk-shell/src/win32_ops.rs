@@ -142,6 +142,18 @@ pub fn get_work_area(
 }
 
 #[allow(dead_code)]
+pub fn get_taskbar_top(mon_y: i32, mon_h: i32) -> i32 {
+    #[cfg(windows)]
+    {
+        appbar::get_taskbar_top_phys(mon_y, mon_h)
+    }
+    #[cfg(not(windows))]
+    {
+        mon_y + mon_h
+    }
+}
+
+#[allow(dead_code)]
 pub fn open_files() {
     #[cfg(windows)]
     spawn_detached("explorer.exe", &[]);
@@ -1300,6 +1312,36 @@ pub mod appbar {
         }
     }
 
+    /// Returns the monitor's usable bottom Y right above the Windows Taskbar (never
+    /// affected by our own `ABE_BOTTOM` AppBar reservation, preventing recursive shrink).
+    pub fn get_taskbar_top_phys(mon_y: i32, mon_h: i32) -> i32 {
+        let mon_bottom = mon_y + mon_h;
+        unsafe {
+            let mut abd: APPBARDATA = std::mem::zeroed();
+            abd.cbSize = std::mem::size_of::<APPBARDATA>() as u32;
+            let state = SHAppBarMessage(ABM_GETSTATE, &mut abd);
+            let tb_autohide = (state & (ABS_AUTOHIDE as usize)) != 0;
+            if tb_autohide {
+                return (mon_bottom - 4).max(mon_y + 240);
+            }
+            let cls: Vec<u16> = "Shell_TrayWnd\0".encode_utf16().collect();
+            let tray = FindWindowW(cls.as_ptr(), std::ptr::null());
+            if !tray.is_null() && IsWindowVisible(tray) != 0 {
+                let mut tr: RECT = std::mem::zeroed();
+                if GetWindowRect(tray, &mut tr) != 0
+                    && tr.top > mon_y + 300
+                    && tr.top < mon_bottom
+                    && tr.bottom >= mon_bottom - 8
+                {
+                    return tr.top;
+                }
+            }
+        }
+        get_work_area()
+            .map(|(_x, y, _w, h)| (y + h).min(mon_bottom))
+            .unwrap_or(mon_bottom)
+    }
+
     /// Returns the usable desktop work area clamped cleanly above a visible non-autohide
     /// Windows taskbar, or leaving a crisp 4px hover margin at the bottom edge when the
     /// taskbar is set to auto-hide so panels never trap taskbar reveal or clip underneath.
@@ -1513,6 +1555,28 @@ pub mod appbar {
     }
 
     pub fn reserve_edge(hwnd: isize, edge: &str, left: i32, top: i32, right: i32, bottom: i32) {
+        reserve_edge_with_bounds(
+            hwnd, edge, left, top, right, bottom, left, top, right, bottom,
+        );
+    }
+
+    /// Reserves a screen edge via Win32 `SHAppBarMessage(ABM_SETPOS)` using `(r_left..r_bottom)`
+    /// while positioning the actual shell window at `(w_left..w_bottom)`.
+    /// This lets a centered floating Hotbar reserve the full bottom monitor strip so maximized
+    /// apps stop cleanly above it without overlapping Left/Right rails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reserve_edge_with_bounds(
+        hwnd: isize,
+        edge: &str,
+        r_left: i32,
+        r_top: i32,
+        r_right: i32,
+        r_bottom: i32,
+        w_left: i32,
+        w_top: i32,
+        w_right: i32,
+        w_bottom: i32,
+    ) {
         let u_edge = match edge {
             "left" => ABE_LEFT,
             "right" => ABE_RIGHT,
@@ -1527,10 +1591,10 @@ pub mod appbar {
             abd.uCallbackMessage = 0x0400 + 42;
             abd.uEdge = u_edge;
             abd.rc = RECT {
-                left,
-                top,
-                right,
-                bottom,
+                left: r_left,
+                top: r_top,
+                right: r_right,
+                bottom: r_bottom,
             };
 
             let is_new = if let Ok(mut set) = reg_set().lock() {
@@ -1544,19 +1608,22 @@ pub mod appbar {
             SHAppBarMessage(ABM_QUERYPOS, &mut abd);
             match u_edge {
                 ABE_TOP => {
-                    abd.rc.top = top;
-                    abd.rc.bottom = top + (bottom - top);
+                    abd.rc.top = r_top;
+                    abd.rc.bottom = r_top + (r_bottom - r_top);
                 }
-                ABE_BOTTOM => abd.rc.top = abd.rc.bottom - (bottom - top),
+                ABE_BOTTOM => {
+                    abd.rc.bottom = r_bottom;
+                    abd.rc.top = r_bottom - (r_bottom - r_top);
+                }
                 ABE_LEFT => {
-                    abd.rc.top = top;
-                    abd.rc.bottom = bottom;
-                    abd.rc.right = abd.rc.left + (right - left);
+                    abd.rc.top = r_top;
+                    abd.rc.bottom = r_bottom;
+                    abd.rc.right = abd.rc.left + (r_right - r_left);
                 }
                 ABE_RIGHT => {
-                    abd.rc.top = top;
-                    abd.rc.bottom = bottom;
-                    abd.rc.left = abd.rc.right - (right - left);
+                    abd.rc.top = r_top;
+                    abd.rc.bottom = r_bottom;
+                    abd.rc.left = abd.rc.right - (r_right - r_left);
                 }
                 _ => {}
             }
@@ -1564,10 +1631,10 @@ pub mod appbar {
             SetWindowPos(
                 h,
                 HWND_TOPMOST,
-                left,
-                top,
-                (right - left).max(1),
-                (bottom - top).max(1),
+                w_left,
+                w_top,
+                (w_right - w_left).max(1),
+                (w_bottom - w_top).max(1),
                 SWP_NOACTIVATE,
             );
         }
@@ -1641,15 +1708,25 @@ pub mod appbar {
                 return 1;
             }
             if IsZoomed(h) != 0 {
-                SetWindowPos(
-                    h,
-                    std::ptr::null_mut(),
-                    wa.left,
-                    wa.top,
-                    wa_w,
-                    wa_h,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
+                // Only touch maximized windows when their frame actually overflows the
+                // reserved WorkArea box (tolerating the standard 8px Windows DWM frame).
+                let overflows = r.left < wa.left - 12
+                    || r.top < wa.top - 12
+                    || r.right > wa.right + 12
+                    || r.bottom > wa.bottom + 12
+                    || (wa.right - r.right) > 24
+                    || (wa.bottom - r.bottom) > 24;
+                if overflows {
+                    SetWindowPos(
+                        h,
+                        std::ptr::null_mut(),
+                        wa.left,
+                        wa.top,
+                        wa_w,
+                        wa_h,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
             } else if r.top < wa.top || r.left < wa.left || r.right > wa.right || r.bottom > wa.bottom {
                 let mut nx = r.left.max(wa.left);
                 let mut ny = r.top.max(wa.top);
@@ -1761,17 +1838,24 @@ pub fn list_open_windows() -> Value {
         use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             EnumWindows, GetForegroundWindow, GetWindowLongPtrW, GetWindowTextLengthW,
-            GetWindowTextW, IsIconic, IsWindowVisible, GWL_EXSTYLE, WS_EX_TOOLWINDOW,
+            GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE,
+            WS_EX_TOOLWINDOW,
         };
 
         struct Ctx {
             fg: HWND,
+            self_pid: u32,
             rows: Vec<Value>,
         }
 
         unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
             let ctx = &mut *(lparam as *mut Ctx);
             if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let mut win_pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut win_pid);
+            if win_pid == ctx.self_pid {
                 return 1;
             }
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -1798,7 +1882,14 @@ pub fn list_open_windows() -> Value {
                 return 1;
             }
             let title = String::from_utf16_lossy(&buf[..got as usize]).trim().to_string();
-            if title.is_empty() || title == "Program Manager" {
+            if title.is_empty()
+                || title == "Program Manager"
+                || title.starts_with("AitherOS ")
+                || matches!(
+                    title.as_str(),
+                    "Aither Companion" | "Aither Fairy" | "Aither Quick Radial" | "Aither Command Center"
+                )
+            {
                 return 1;
             }
             ctx.rows.push(json!({
@@ -1813,6 +1904,7 @@ pub fn list_open_windows() -> Value {
         unsafe {
             let mut ctx = Ctx {
                 fg: GetForegroundWindow(),
+                self_pid: std::process::id(),
                 rows: Vec::new(),
             };
             EnumWindows(Some(enum_proc), &mut ctx as *mut Ctx as LPARAM);

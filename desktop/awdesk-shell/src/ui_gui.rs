@@ -387,7 +387,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
         win32_ops::get_work_area(mon_x_phys, mon_y_phys, mon_w_phys, mon_h_phys);
     let mut wa_x_phys = wa_x_phys_init;
     let mut wa_w_phys = wa_w_phys_init;
-    let work_bottom_phys = Cell::new(wa_y_phys_init + wa_h_phys_init);
+    let work_bottom_phys = Cell::new(win32_ops::get_taskbar_top(mon_y_phys, mon_h_phys));
     crate::log_startup(&format!(
         "Monitor geometry: origin=({mon_x_phys},{mon_y_phys}) size={mon_w_phys}x{mon_h_phys} work_area=({wa_x_phys_init},{wa_y_phys_init},{wa_w_phys_init}x{wa_h_phys_init}) scale={scale:.2}"
     ));
@@ -679,13 +679,23 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
         win32_ops::appbar::set_click_through(h, true);
     }
 
-    // 9. Bottom Action Hotbar (70 DIPs tall, 76% width capped at 1940 DIPs so zero hotkey badges truncate)
-    let hb_w_phys = ((mon_w_phys as f64) * 0.76)
-        .min(1940.0 * scale)
-        .min((mon_w_phys - dip_init(40.0)) as f64)
-        .round() as i32;
-    let hb_x_phys = mon_x_phys + (mon_w_phys - hb_w_phys) / 2;
-    let hb_y_phys = work_bottom_phys.get() - hotbar_h_phys_init - dip_init(8.0);
+    // 9. Bottom Action Hotbar (70 DIPs tall, centered strictly inside [inner_left..inner_right] and
+    // reserving ABE_BOTTOM so maximized/normal apps fit cleanly above it with zero overlap)
+    let hb_strip_h_init = hotbar_h_phys_init + dip_init(8.0);
+    let vis_left_init = if show_left_initial {
+        mon_x_phys + left_w_phys
+    } else {
+        mon_x_phys
+    };
+    let vis_right_init = if show_right_initial {
+        mon_x_phys + mon_w_phys - right_w_phys
+    } else {
+        mon_x_phys + mon_w_phys
+    };
+    let hb_avail_w_init = (vis_right_init - vis_left_init - dip_init(12.0)).max(dip_init(560.0));
+    let hb_w_phys = hb_avail_w_init.min(dip_init(1940.0));
+    let hb_x_phys = vis_left_init + ((vis_right_init - vis_left_init) - hb_w_phys) / 2;
+    let hb_y_phys = work_bottom_phys.get() - hotbar_h_phys_init - dip_init(4.0);
     let hotbar = spawn_surface(
         &event_loop,
         proxy.clone(),
@@ -706,10 +716,29 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
     {
         let h = hotbar.window.hwnd();
         win32_ops::appbar::make_dock_toolwindow(h, false);
-        win32_ops::appbar::set_exact_bounds(h, hb_x_phys, hb_y_phys, hb_w_phys, hotbar_h_phys_init);
+        if show_hotbar_initial && handle.owns_47931 {
+            let tb_top = work_bottom_phys.get();
+            win32_ops::appbar::reserve_edge_with_bounds(
+                h,
+                "bottom",
+                mon_x_phys,
+                tb_top - hb_strip_h_init,
+                mon_x_phys + mon_w_phys,
+                tb_top,
+                hb_x_phys,
+                hb_y_phys,
+                hb_x_phys + hb_w_phys,
+                hb_y_phys + hotbar_h_phys_init,
+            );
+            win32_ops::appbar::refit_overlapping_windows(&[h]);
+        } else {
+            win32_ops::appbar::set_exact_bounds(h, hb_x_phys, hb_y_phys, hb_w_phys, hotbar_h_phys_init);
+        }
     }
 
-    // 10. Window Strip (30 DIPs directly below Top Bar)
+    // 10. Window Strip (30 DIPs directly below Top Bar, strictly inside [vis_left..vis_right])
+    let ws_x_init = vis_left_init;
+    let ws_w_init = (vis_right_init - vis_left_init).max(dip_init(480.0));
     let winstrip = spawn_surface(
         &event_loop,
         proxy.clone(),
@@ -717,9 +746,9 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
         "winstrip",
         "AitherOS Window Strip",
         "/winstrip",
-        mon_x_phys,
+        ws_x_init,
         mon_y_phys + top_h_phys,
-        mon_w_phys,
+        ws_w_init,
         winstrip_h_phys,
         false,
         true,
@@ -730,7 +759,23 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
     {
         let h = winstrip.window.hwnd();
         win32_ops::appbar::make_dock_toolwindow(h, false);
-        win32_ops::appbar::set_exact_bounds(h, mon_x_phys, mon_y_phys + top_h_phys, mon_w_phys, winstrip_h_phys);
+        if show_winstrip_initial && handle.owns_47931 {
+            win32_ops::appbar::reserve_edge_with_bounds(
+                h,
+                "top",
+                mon_x_phys,
+                mon_y_phys + top_h_phys,
+                mon_x_phys + mon_w_phys,
+                mon_y_phys + top_h_phys + winstrip_h_phys,
+                ws_x_init,
+                mon_y_phys + top_h_phys,
+                ws_x_init + ws_w_init,
+                mon_y_phys + top_h_phys + winstrip_h_phys,
+            );
+            win32_ops::appbar::refit_overlapping_windows(&[h]);
+        } else {
+            win32_ops::appbar::set_exact_bounds(h, ws_x_init, mon_y_phys + top_h_phys, ws_w_init, winstrip_h_phys);
+        }
     }
 
     // 11. Universal Alt+Space Command Center Search Palette (680x480 transparent frameless centered)
@@ -780,6 +825,38 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
     ] {
         win_to_role.insert(surf.window.id(), role.to_string());
         surfaces.insert(role.to_string(), surf);
+    }
+
+    // Align 3D Avatar & Fairy cleanly inside the initial inner workspace box (above Hotbar, clear of rails)
+    // and honor persisted `avatar_docked` so docked mode hides both floating overlays cleanly.
+    avatar_fairy.avatar_docked = initial_state.avatar_docked;
+    {
+        let inner_top_init = rail_y_init + if show_winstrip_initial { winstrip_h_phys } else { 0 };
+        let inner_bottom_init = work_bottom_phys.get()
+            - if show_hotbar_initial {
+                hb_strip_h_init
+            } else {
+                0
+            };
+        ui_avatar_fairy::align_avatar_to_box(
+            &surfaces,
+            &mut avatar_fairy,
+            vis_left_init,
+            inner_top_init,
+            vis_right_init,
+            inner_bottom_init,
+            scale,
+        );
+    }
+    #[cfg(windows)]
+    if handle.owns_47931 {
+        let mut init_skip = Vec::new();
+        for role in ["topbar", "left", "right", "hotbar", "winstrip"] {
+            if let Some(s) = surfaces.get(role) {
+                init_skip.push(s.window.hwnd());
+            }
+        }
+        win32_ops::appbar::refit_overlapping_windows(&init_skip);
     }
 
     // Calm Zero-Clutter Doorbell Tray Menu (plain text only, zero emojis):
@@ -988,6 +1065,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
     let mut last_badge_count = initial_waiting;
     let mut osd_hide_at: Option<Instant> = None;
     let mut bubble_snoozed_until: Option<Instant> = None;
+    let mut last_bubble_payload: Option<Value> = None;
     let mut native_browser: Option<NativeBrowserWindow> = None;
     let mut last_avatar_alive = Instant::now();
     let mut last_avatar_reload = Instant::now();
@@ -1015,7 +1093,11 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
             }
         };
 
-        let show_bubble = |surfs: &HashMap<String, ManagedSurface>, payload: Value| {
+        let show_bubble = |surfs: &HashMap<String, ManagedSurface>,
+                           last_slot: &mut Option<Value>,
+                           r_vis: bool,
+                           ws_vis: bool,
+                           payload: Value| {
             let has_title = payload
                 .get("title")
                 .and_then(|x| x.as_str())
@@ -1029,7 +1111,22 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
             if !has_title && !has_text {
                 return;
             }
+            *last_slot = Some(payload.clone());
             if let Some(b) = surfs.get("bubble") {
+                let bub_w = (440.0 * scale).round() as i32;
+                let bub_h = (320.0 * scale).round() as i32;
+                let vis_right = if r_vis && !right_dragged.get() {
+                    mon_x_phys + mon_w_phys - right_w_phys
+                } else {
+                    mon_x_phys + mon_w_phys
+                };
+                let bx = (vis_right - bub_w - (14.0 * scale).round() as i32).max(mon_x_phys + 8);
+                let by = rail_y_phys.get()
+                    + if ws_vis { winstrip_h_phys } else { 0 }
+                    + (12.0 * scale).round() as i32;
+                b.window.set_outer_position(PhysicalPosition::new(bx, by));
+                #[cfg(windows)]
+                win32_ops::appbar::set_exact_bounds(b.window.hwnd(), bx, by, bub_w, bub_h);
                 b.set_visible(true);
                 b.dispatch_js("bubble", &payload);
             }
@@ -1109,13 +1206,65 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                 );
             };
 
-        let sync_rail_appbars = |surfs: &HashMap<String, ManagedSurface>,
-                                 l_vis: bool,
-                                 r_vis: bool,
-                                 cur_rail_y: i32,
-                                 cur_rail_h: i32,
-                                 cur_left_w: i32,
-                                 cur_right_w: i32| {
+        let sync_shell_box = |surfs: &HashMap<String, ManagedSurface>,
+                              av_state: &mut ui_avatar_fairy::AvatarFairyState,
+                              l_vis: bool,
+                              r_vis: bool,
+                              hb_vis: bool,
+                              ws_vis: bool,
+                              cur_rail_y: i32,
+                              cur_rail_h: i32,
+                              cur_left_w: i32,
+                              cur_right_w: i32,
+                              force_refit: bool| {
+            let dip = |v: f64| -> i32 { (v * scale).round() as i32 };
+            let tb_top = work_bottom_phys.get();
+            let hotbar_h = dip(HOTBAR_HEIGHT_DIP);
+            let hotbar_strip_h = hotbar_h + dip(8.0);
+            let vis_left = if l_vis && !left_dragged.get() {
+                mon_x_phys + cur_left_w
+            } else {
+                mon_x_phys
+            };
+            let vis_right = if r_vis && !right_dragged.get() {
+                mon_x_phys + mon_w_phys - cur_right_w
+            } else {
+                mon_x_phys + mon_w_phys
+            };
+            let hb_avail_w = (vis_right - vis_left - dip(12.0)).max(dip(560.0));
+            let hb_w = hb_avail_w.min(dip(1940.0));
+            let hb_x = vis_left + ((vis_right - vis_left) - hb_w) / 2;
+            let hb_y = tb_top - hotbar_h - dip(4.0);
+            let ws_x = vis_left;
+            let ws_w = (vis_right - vis_left).max(dip(480.0));
+            let inner_top = cur_rail_y + if ws_vis { winstrip_h_phys } else { 0 };
+            let inner_bottom = tb_top - if hb_vis { hotbar_strip_h } else { 0 };
+
+            // Reposition visual Hotbar & Window Strip strictly inside [vis_left..vis_right]
+            if let Some(hb) = surfs.get("hotbar") {
+                hb.window.set_outer_position(PhysicalPosition::new(hb_x, hb_y));
+                hb.window.set_inner_size(PhysicalSize::new(
+                    hb_w.max(1) as u32,
+                    hotbar_h.max(1) as u32,
+                ));
+            }
+            if let Some(ws) = surfs.get("winstrip") {
+                ws.window.set_outer_position(PhysicalPosition::new(ws_x, cur_rail_y));
+                ws.window.set_inner_size(PhysicalSize::new(
+                    ws_w.max(1) as u32,
+                    winstrip_h_phys.max(1) as u32,
+                ));
+            }
+            ui_avatar_fairy::align_avatar_to_box(
+                surfs,
+                av_state,
+                vis_left,
+                inner_top,
+                vis_right,
+                inner_bottom,
+                scale,
+            );
+
             #[cfg(windows)]
             {
                 let (auto_l, overlay_l, auto_r, mode) = state_arc
@@ -1129,7 +1278,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                         )
                     })
                     .unwrap_or((true, false, false, "zen".to_string()));
-                let mut changed = false;
+                let mut changed = force_refit;
                 let mut skip = Vec::new();
                 if let Some(t) = surfs.get("topbar") {
                     skip.push(t.window.hwnd());
@@ -1173,17 +1322,80 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                         changed = true;
                     }
                 }
+                if let Some(hb) = surfs.get("hotbar") {
+                    let h = hb.window.hwnd();
+                    skip.push(h);
+                    let want_bottom_bar = owns_47931 && hb_vis && mode != "standard";
+                    if want_bottom_bar {
+                        win32_ops::appbar::reserve_edge_with_bounds(
+                            h,
+                            "bottom",
+                            mon_x_phys,
+                            tb_top - hotbar_strip_h,
+                            mon_x_phys + mon_w_phys,
+                            tb_top,
+                            hb_x,
+                            hb_y,
+                            hb_x + hb_w,
+                            hb_y + hotbar_h,
+                        );
+                        changed = true;
+                    } else {
+                        if win32_ops::appbar::unregister_edge(h) {
+                            changed = true;
+                        }
+                        if hb_vis {
+                            win32_ops::appbar::set_exact_bounds(h, hb_x, hb_y, hb_w, hotbar_h);
+                        }
+                    }
+                }
+                if let Some(ws) = surfs.get("winstrip") {
+                    let h = ws.window.hwnd();
+                    skip.push(h);
+                    let want_ws_bar = owns_47931 && ws_vis && mode != "standard";
+                    if want_ws_bar {
+                        win32_ops::appbar::reserve_edge_with_bounds(
+                            h,
+                            "top",
+                            mon_x_phys,
+                            cur_rail_y,
+                            mon_x_phys + mon_w_phys,
+                            cur_rail_y + winstrip_h_phys,
+                            ws_x,
+                            cur_rail_y,
+                            ws_x + ws_w,
+                            cur_rail_y + winstrip_h_phys,
+                        );
+                        changed = true;
+                    } else {
+                        if win32_ops::appbar::unregister_edge(h) {
+                            changed = true;
+                        }
+                        if ws_vis {
+                            win32_ops::appbar::set_exact_bounds(
+                                h,
+                                ws_x,
+                                cur_rail_y,
+                                ws_w,
+                                winstrip_h_phys,
+                            );
+                        }
+                    }
+                }
                 if changed {
                     win32_ops::appbar::refit_overlapping_windows(&skip);
                 }
             }
             #[cfg(not(windows))]
-            let _ = (surfs, l_vis, r_vis, cur_rail_y, cur_rail_h, cur_left_w, cur_right_w);
+            let _ = (cur_rail_h, force_refit);
         };
 
         let open_right_tab = |surfs: &HashMap<String, ManagedSurface>,
+                              av_state: &mut ui_avatar_fairy::AvatarFairyState,
                               left_vis: bool,
                               right_vis: &mut bool,
+                              hb_vis: bool,
+                              ws_vis: bool,
                               tab: Option<&str>| {
             *right_vis = true;
             if let Some(s) = surfs.get("right") {
@@ -1201,7 +1413,19 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
             }
             let cur_ry = rail_y_phys.get();
             let cur_rh = (work_bottom_phys.get() - cur_ry).max((420.0 * scale).round() as i32);
-            sync_rail_appbars(surfs, left_vis, *right_vis, cur_ry, cur_rh, left_w_phys, right_w_phys);
+            sync_shell_box(
+                surfs,
+                av_state,
+                left_vis,
+                *right_vis,
+                hb_vis,
+                ws_vis,
+                cur_ry,
+                cur_rh,
+                left_w_phys,
+                right_w_phys,
+                true,
+            );
         };
 
         let cycle_mouse_mode = |surfs: &HashMap<String, ManagedSurface>,
@@ -1228,24 +1452,29 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
         };
 
         let apply_layout_mode = |surfs: &HashMap<String, ManagedSurface>,
+                                 av_state: &mut ui_avatar_fairy::AvatarFairyState,
                                  hide_slot: &mut Option<Instant>,
                                  mode: &str,
                                  left_vis: &mut bool,
                                  right_vis: &mut bool,
+                                 hb_vis: &mut bool,
+                                 ws_vis: &mut bool,
                                  rail_y: &Cell<i32>| {
             let m = mode.to_lowercase();
             let top_on = m != "standard";
             let is_zen = m == "zen";
             left_dragged.set(false);
             right_dragged.set(false);
-            let (auto_hide_l, auto_hide_r) = state_arc
+            let (auto_hide_l, auto_hide_r, want_hb, want_ws) = state_arc
                 .lock()
-                .map(|s| (s.auto_hide_left, s.auto_hide_right))
-                .unwrap_or((true, false));
+                .map(|s| (s.auto_hide_left, s.auto_hide_right, s.hotbar_open, s.win_strip_open))
+                .unwrap_or((true, false, false, false));
             *left_vis = m == "command" && !auto_hide_l;
             if is_zen || !top_on || auto_hide_r {
                 *right_vis = false;
             }
+            *hb_vis = m == "command" && want_hb;
+            *ws_vis = m == "command" && want_ws;
             #[cfg(windows)]
             let mut top_removed = false;
             if let Some(top) = surfs.get("topbar") {
@@ -1277,9 +1506,9 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                     }
                 }
             }
-            let (_wax, way, _waw, wah) =
+            let (_wax, way, _waw, _wah) =
                 win32_ops::get_work_area(mon_x_phys, mon_y_phys, mon_w_phys, mon_h_phys);
-            work_bottom_phys.set(way + wah);
+            work_bottom_phys.set(win32_ops::get_taskbar_top(mon_y_phys, mon_h_phys));
             let new_rail_y = if top_on {
                 mon_y_phys + top_h_phys
             } else {
@@ -1314,16 +1543,11 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                 win32_ops::appbar::set_exact_bounds(r.window.hwnd(), rx, new_rail_y, right_w_phys, rail_h);
                 r.set_visible(*right_vis);
             }
+            if let Some(hb) = surfs.get("hotbar") {
+                hb.set_visible(*hb_vis);
+            }
             if let Some(ws) = surfs.get("winstrip") {
-                ws.window.set_outer_position(PhysicalPosition::new(mon_x_phys, new_rail_y));
-                #[cfg(windows)]
-                win32_ops::appbar::set_exact_bounds(
-                    ws.window.hwnd(),
-                    mon_x_phys,
-                    new_rail_y,
-                    mon_w_phys,
-                    winstrip_h_phys,
-                );
+                ws.set_visible(*ws_vis);
             }
             if let Ok(mut st) = state_arc.lock() {
                 st.layout_mode = m.clone();
@@ -1333,7 +1557,19 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                 let v = st.to_electron_json();
                 broadcast_state(surfs, &v);
             }
-            sync_rail_appbars(surfs, *left_vis, *right_vis, new_rail_y, rail_h, left_w_phys, right_w_phys);
+            sync_shell_box(
+                surfs,
+                av_state,
+                *left_vis,
+                *right_vis,
+                *hb_vis,
+                *ws_vis,
+                new_rail_y,
+                rail_h,
+                left_w_phys,
+                right_w_phys,
+                true,
+            );
             #[cfg(windows)]
             if top_removed {
                 win32_ops::appbar::refit_overlapping_windows(&[]);
@@ -1676,8 +1912,8 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                             false,
                         );
                     }
-                    "app.notes" => open_right_tab(&surfaces, left_visible, &mut right_visible, Some("notes")),
-                    "app.audio" => open_right_tab(&surfaces, left_visible, &mut right_visible, Some("connect")),
+                    "app.notes" => open_right_tab(&surfaces, &mut avatar_fairy, left_visible, &mut right_visible, hotbar_visible, winstrip_visible, Some("notes")),
+                    "app.audio" => open_right_tab(&surfaces, &mut avatar_fairy, left_visible, &mut right_visible, hotbar_visible, winstrip_visible, Some("connect")),
                     "app.secrets" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=lockbox", "human", left_visible),
                     "app.draw" | "app.clip" => {
                         open_panel(
@@ -1902,7 +2138,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                         }
                     }
                     "voice.talk" | "talk.toggle" | "shell.voice-route" | "voice.route" => {
-                        open_right_tab(&surfaces, left_visible, &mut right_visible, Some("connect"));
+                        open_right_tab(&surfaces, &mut avatar_fairy, left_visible, &mut right_visible, hotbar_visible, winstrip_visible, Some("connect"));
                         if let Some(s) = surfaces.get("right") {
                             s.dispatch_js("voice-toggle", &json!({ "cmd": cmd }));
                         }
@@ -1931,7 +2167,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                                 );
                             }
                         }
-                        open_right_tab(&surfaces, left_visible, &mut right_visible, Some("connect"));
+                        open_right_tab(&surfaces, &mut avatar_fairy, left_visible, &mut right_visible, hotbar_visible, winstrip_visible, Some("connect"));
                         if let Some(a) = arg {
                             if let Some(s) = surfaces.get("right") {
                                 s.dispatch_js("chat-context", a);
@@ -2002,7 +2238,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                             .unwrap_or("")
                             .trim()
                             .to_string();
-                        open_right_tab(&surfaces, left_visible, &mut right_visible, Some("connect"));
+                        open_right_tab(&surfaces, &mut avatar_fairy, left_visible, &mut right_visible, hotbar_visible, winstrip_visible, Some("connect"));
                         if !prompt.is_empty() {
                             if let Some(s) = surfaces.get("right") {
                                 s.dispatch_js("a2ui-prompt", &json!({ "prompt": prompt }));
@@ -2017,15 +2253,15 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                         }
                     }
                     "note.new" => {
-                        open_right_tab(&surfaces, left_visible, &mut right_visible, Some("notes"));
+                        open_right_tab(&surfaces, &mut avatar_fairy, left_visible, &mut right_visible, hotbar_visible, winstrip_visible, Some("notes"));
                     }
                     "shell.xr" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=xr", "human", left_visible),
                     "shell.handcam" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=xr&mode=handcam", "human", left_visible),
                     "shell.system" | "shell.model-posture" => {
-                        open_right_tab(&surfaces, left_visible, &mut right_visible, Some("system"));
+                        open_right_tab(&surfaces, &mut avatar_fairy, left_visible, &mut right_visible, hotbar_visible, winstrip_visible, Some("system"));
                     }
                     "shell.harness" | "shell.ops" | "shell.c2" | "shell.awsh-sessions" | "shell.awsh-rc" | "shell.swarm" | "shell.fleet-checkin" => {
-                        open_right_tab(&surfaces, left_visible, &mut right_visible, Some("harness"));
+                        open_right_tab(&surfaces, &mut avatar_fairy, left_visible, &mut right_visible, hotbar_visible, winstrip_visible, Some("harness"));
                         if let Some(s) = surfaces.get("right") {
                             s.dispatch_js("harness-action", &json!({ "cmd": cmd }));
                         }
@@ -2033,9 +2269,9 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                             show_osd(&surfaces, &mut osd_hide_at, "Fleet Sync Triggered", "AitherOS Fleet");
                         }
                     }
-                    "inbox.open" => open_right_tab(&surfaces, left_visible, &mut right_visible, Some("inbox")),
+                    "inbox.open" => open_right_tab(&surfaces, &mut avatar_fairy, left_visible, &mut right_visible, hotbar_visible, winstrip_visible, Some("inbox")),
                     "shell.relay" | "app.relay" => {
-                        open_right_tab(&surfaces, left_visible, &mut right_visible, Some("relay"));
+                        open_right_tab(&surfaces, &mut avatar_fairy, left_visible, &mut right_visible, hotbar_visible, winstrip_visible, Some("relay"));
                     }
                     "shell.sidecar" => {
                         right_visible = !right_visible;
@@ -2044,9 +2280,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                             right_leave_since = None;
                         }
                         let cur_ry = rail_y_phys.get();
-                        let (_wax, way, _waw, wah) =
-                            win32_ops::get_work_area(mon_x_phys, mon_y_phys, mon_w_phys, mon_h_phys);
-                        work_bottom_phys.set(way + wah);
+                        work_bottom_phys.set(win32_ops::get_taskbar_top(mon_y_phys, mon_h_phys));
                         let rail_h_now = (work_bottom_phys.get() - cur_ry).max((420.0 * scale).round() as i32);
                         if let Some(s) = surfaces.get("right") {
                             if right_visible && !right_dragged.get() {
@@ -2076,7 +2310,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                             let v = st.to_electron_json();
                             broadcast_state(&surfaces, &v);
                         }
-                        sync_rail_appbars(&surfaces, left_visible, right_visible, cur_ry, rail_h_now, left_w_phys, right_w_phys);
+                        sync_shell_box(&surfaces, &mut avatar_fairy, left_visible, right_visible, hotbar_visible, winstrip_visible, cur_ry, rail_h_now, left_w_phys, right_w_phys, true);
                     }
                     "shell.sidecar-close" => {
                         right_visible = false;
@@ -2095,7 +2329,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                         }
                         let cur_ry = rail_y_phys.get();
                         let rail_h_now = (work_bottom_phys.get() - cur_ry).max((420.0 * scale).round() as i32);
-                        sync_rail_appbars(&surfaces, left_visible, right_visible, cur_ry, rail_h_now, left_w_phys, right_w_phys);
+                        sync_shell_box(&surfaces, &mut avatar_fairy, left_visible, right_visible, hotbar_visible, winstrip_visible, cur_ry, rail_h_now, left_w_phys, right_w_phys, true);
                     }
                     "shell.autohide-left" => {
                         left_dragged.set(false);
@@ -2110,9 +2344,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                             true
                         };
                         let cur_ry = rail_y_phys.get();
-                        let (_wax, way, _waw, wah) =
-                            win32_ops::get_work_area(mon_x_phys, mon_y_phys, mon_w_phys, mon_h_phys);
-                        work_bottom_phys.set(way + wah);
+                        work_bottom_phys.set(win32_ops::get_taskbar_top(mon_y_phys, mon_h_phys));
                         let rail_h_now = (work_bottom_phys.get() - cur_ry).max((420.0 * scale).round() as i32);
                         #[cfg(windows)]
                         {
@@ -2158,7 +2390,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                                 l.set_visible(true);
                             }
                         }
-                        sync_rail_appbars(&surfaces, left_visible, right_visible, cur_ry, rail_h_now, left_w_phys, right_w_phys);
+                        sync_shell_box(&surfaces, &mut avatar_fairy, left_visible, right_visible, hotbar_visible, winstrip_visible, cur_ry, rail_h_now, left_w_phys, right_w_phys, true);
                         show_osd(
                             &surfaces,
                             &mut osd_hide_at,
@@ -2179,9 +2411,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                             false
                         };
                         let cur_ry = rail_y_phys.get();
-                        let (_wax, way, _waw, wah) =
-                            win32_ops::get_work_area(mon_x_phys, mon_y_phys, mon_w_phys, mon_h_phys);
-                        work_bottom_phys.set(way + wah);
+                        work_bottom_phys.set(win32_ops::get_taskbar_top(mon_y_phys, mon_h_phys));
                         let rail_h_now = (work_bottom_phys.get() - cur_ry).max((420.0 * scale).round() as i32);
                         let rx = mon_x_phys + mon_w_phys - right_w_phys;
                         #[cfg(windows)]
@@ -2237,7 +2467,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                                 r.set_visible(true);
                             }
                         }
-                        sync_rail_appbars(&surfaces, left_visible, right_visible, cur_ry, rail_h_now, left_w_phys, right_w_phys);
+                        sync_shell_box(&surfaces, &mut avatar_fairy, left_visible, right_visible, hotbar_visible, winstrip_visible, cur_ry, rail_h_now, left_w_phys, right_w_phys, true);
                         show_osd(
                             &surfaces,
                             &mut osd_hide_at,
@@ -2262,14 +2492,12 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                         }
                         let cur_ry = rail_y_phys.get();
                         let rail_h_now = (work_bottom_phys.get() - cur_ry).max((420.0 * scale).round() as i32);
-                        sync_rail_appbars(&surfaces, left_visible, right_visible, cur_ry, rail_h_now, left_w_phys, right_w_phys);
+                        sync_shell_box(&surfaces, &mut avatar_fairy, left_visible, right_visible, hotbar_visible, winstrip_visible, cur_ry, rail_h_now, left_w_phys, right_w_phys, true);
                     }
                     "shell.left-overlay" => {
                         left_dragged.set(false);
                         let cur_rail_y = rail_y_phys.get();
-                        let (_wax, way, _waw, wah) =
-                            win32_ops::get_work_area(mon_x_phys, mon_y_phys, mon_w_phys, mon_h_phys);
-                        work_bottom_phys.set(way + wah);
+                        work_bottom_phys.set(win32_ops::get_taskbar_top(mon_y_phys, mon_h_phys));
                         let rail_h_now =
                             (work_bottom_phys.get() - cur_rail_y).max((420.0 * scale).round() as i32);
                         if let Some(l) = surfaces.get("left") {
@@ -2297,7 +2525,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                         } else {
                             false
                         };
-                        sync_rail_appbars(&surfaces, left_visible, right_visible, cur_rail_y, rail_h_now, left_w_phys, right_w_phys);
+                        sync_shell_box(&surfaces, &mut avatar_fairy, left_visible, right_visible, hotbar_visible, winstrip_visible, cur_rail_y, rail_h_now, left_w_phys, right_w_phys, true);
                         show_osd(
                             &surfaces,
                             &mut osd_hide_at,
@@ -2305,34 +2533,25 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                             "AitherOS Layout",
                         );
                     }
-                    "avatar.drawer.toggle" | "avatar.drawer.detach" => {
-                        let docked = if cmd == "avatar.drawer.detach" {
-                            false
-                        } else if let Ok(st) = state_arc.lock() {
-                            !st.avatar_docked
-                        } else {
-                            false
+                    "avatar.drawer.toggle" | "avatar.drawer.detach" | "avatar.drawer.attach" => {
+                        let docked = match cmd {
+                            "avatar.drawer.detach" => false,
+                            "avatar.drawer.attach" => true,
+                            _ => !avatar_fairy.avatar_docked,
                         };
-                        if let Ok(mut st) = state_arc.lock() {
-                            st.avatar_docked = docked;
-                            save_persisted_state(&st);
-                            let v = st.to_electron_json();
-                            broadcast_state(&surfaces, &v);
-                        }
-                        if let Some(av) = surfaces.get("avatar") {
-                            let target_x = if docked {
-                                mon_x_phys + (14.0 * scale).round() as i32
-                            } else {
-                                avatar_fairy.av_x_phys
-                            };
-                            av.window
-                                .set_outer_position(PhysicalPosition::new(target_x, avatar_fairy.av_y_phys));
-                        }
+                        ui_avatar_fairy::apply_avatar_dock_state(
+                            &surfaces,
+                            &state_arc,
+                            &mut avatar_fairy,
+                            docked,
+                            scale,
+                            mon_x_phys,
+                        );
                         show_osd(
                             &surfaces,
                             &mut osd_hide_at,
-                            if docked { "Avatar Docked to Rail" } else { "Avatar Detached" },
-                            "3D Companion",
+                            if docked { "Aither & Fairy Docked" } else { "Aither & Fairy Detached" },
+                            if docked { "Inside Left Rail" } else { "Floating on Desktop" },
                         );
                     }
                     "shell.hotbar" => {
@@ -2343,6 +2562,15 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                                 hb.dispatch_js("windows-changed", &win32_ops::list_open_windows());
                             }
                         }
+                        if let Ok(mut st) = state_arc.lock() {
+                            st.hotbar_open = hotbar_visible;
+                            save_persisted_state(&st);
+                            let v = st.to_electron_json();
+                            broadcast_state(&surfaces, &v);
+                        }
+                        let cur_ry = rail_y_phys.get();
+                        let rail_h_now = (work_bottom_phys.get() - cur_ry).max((420.0 * scale).round() as i32);
+                        sync_shell_box(&surfaces, &mut avatar_fairy, left_visible, right_visible, hotbar_visible, winstrip_visible, cur_ry, rail_h_now, left_w_phys, right_w_phys, true);
                     }
                     "winstrip.compact" => {
                         let compact = arg.and_then(|a| a.as_bool()).unwrap_or(false);
@@ -2387,9 +2615,9 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                             let _ = win32_ops::control_window(&hwnd, act);
                         }
                     }
-                    "shell.zen" => apply_layout_mode(&surfaces, &mut osd_hide_at, "zen", &mut left_visible, &mut right_visible, &rail_y_phys),
-                    "shell.command" => apply_layout_mode(&surfaces, &mut osd_hide_at, "command", &mut left_visible, &mut right_visible, &rail_y_phys),
-                    "shell.standard" | "shell.off" => apply_layout_mode(&surfaces, &mut osd_hide_at, "standard", &mut left_visible, &mut right_visible, &rail_y_phys),
+                    "shell.zen" => apply_layout_mode(&surfaces, &mut avatar_fairy, &mut osd_hide_at, "zen", &mut left_visible, &mut right_visible, &mut hotbar_visible, &mut winstrip_visible, &rail_y_phys),
+                    "shell.command" => apply_layout_mode(&surfaces, &mut avatar_fairy, &mut osd_hide_at, "command", &mut left_visible, &mut right_visible, &mut hotbar_visible, &mut winstrip_visible, &rail_y_phys),
+                    "shell.standard" | "shell.off" => apply_layout_mode(&surfaces, &mut avatar_fairy, &mut osd_hide_at, "standard", &mut left_visible, &mut right_visible, &mut hotbar_visible, &mut winstrip_visible, &rail_y_phys),
                     "shell.set-ui-shell" => {
                         let tier = arg
                             .and_then(|a| {
@@ -2412,10 +2640,13 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                             .unwrap_or(true);
                         apply_layout_mode(
                             &surfaces,
+                            &mut avatar_fairy,
                             &mut osd_hide_at,
                             if cur_zen { "command" } else { "zen" },
                             &mut left_visible,
                             &mut right_visible,
+                            &mut hotbar_visible,
+                            &mut winstrip_visible,
                             &rail_y_phys,
                         );
                     }
@@ -2423,9 +2654,58 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                     "app.calendar" => set_calendar_open(&surfaces, !calendar_open, &mut calendar_open, &mut calendar_opened_at),
                     "calendar.close" => set_calendar_open(&surfaces, false, &mut calendar_open, &mut calendar_opened_at),
                     "app.calendar.web" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=calendar", "human", left_visible),
+                    "bubble.open" | "bubble.toggle" => {
+                        let currently_vis = surfaces
+                            .get("bubble")
+                            .map(|b| b.window.is_visible())
+                            .unwrap_or(false);
+                        if cmd == "bubble.toggle" && currently_vis {
+                            if let Some(b) = surfaces.get("bubble") {
+                                b.set_visible(false);
+                            }
+                        } else {
+                            let inbox = fetch_waiting_inbox(owns_47931, &decisions_arc);
+                            let payload = if let Some(card) = inbox.first() {
+                                let title = card.get("title").and_then(|x| x.as_str()).unwrap_or("Decision Waiting");
+                                let summary = card.get("summary").and_then(|x| x.as_str()).unwrap_or(title);
+                                json!({
+                                    "cardId": card.get("id").and_then(|x| x.as_str()).unwrap_or(""),
+                                    "title": title,
+                                    "text": if summary.trim().is_empty() { title } else { summary },
+                                    "summary": summary,
+                                    "agent": card.get("agent").and_then(|x| x.as_str()).unwrap_or("aither"),
+                                    "source": card.get("source").and_then(|x| x.as_str()).unwrap_or("awdesk"),
+                                    "priority": if card.get("urgent").and_then(|x| x.as_bool()).unwrap_or(false) { "high" } else { "normal" },
+                                    "facts": card.get("facts").cloned().unwrap_or_else(|| json!([])),
+                                    "options": card.get("options").cloned().unwrap_or_else(|| json!([])),
+                                    "persistent": true
+                                })
+                            } else if let Some(prev) = last_bubble_payload.clone() {
+                                prev
+                            } else {
+                                json!({
+                                    "title": "Aither Action Desk",
+                                    "text": "All clear — zero decisions waiting. Type below to ask Aither, steer an active run, or run Fix with Aither.",
+                                    "agent": "aither",
+                                    "source": "awdesk",
+                                    "persistent": true
+                                })
+                            };
+                            show_bubble(
+                                &surfaces,
+                                &mut last_bubble_payload,
+                                right_visible,
+                                winstrip_visible,
+                                payload,
+                            );
+                            if let Some(b) = surfaces.get("bubble") {
+                                b.window.set_focus();
+                            }
+                        }
+                    }
                     "bubble.close" | "bubble.dismiss" => {
                         if let Some(b) = surfaces.get("bubble") {
-                            b.window.set_visible(false);
+                            b.set_visible(false);
                         }
                     }
                     "bubble.snooze" => {
@@ -2626,7 +2906,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                     | "aw.repl"
                     | "aw.settings.sync"
                     | "aw.share.status" => {
-                        open_right_tab(&surfaces, left_visible, &mut right_visible, Some("harness"));
+                        open_right_tab(&surfaces, &mut avatar_fairy, left_visible, &mut right_visible, hotbar_visible, winstrip_visible, Some("harness"));
                         if let Some(s) = surfaces.get("right") {
                             s.dispatch_js("aw-verb", &json!({ "verb": cmd, "arg": arg }));
                         }
@@ -2714,6 +2994,9 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                                 s.window.set_visible(false);
                             }
                         }
+                        let cur_ry = rail_y_phys.get();
+                        let rail_h_now = (work_bottom_phys.get() - cur_ry).max((420.0 * scale).round() as i32);
+                        sync_shell_box(&surfaces, &mut avatar_fairy, left_visible, right_visible, hotbar_visible, winstrip_visible, cur_ry, rail_h_now, left_w_phys, right_w_phys, true);
                         show_osd(&surfaces, &mut osd_hide_at, "Overlays Cleared", "Desktop");
                     }
                     "desktop.overlay.toggle" => {
@@ -2724,6 +3007,9 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                                 hb.dispatch_js("windows-changed", &win32_ops::list_open_windows());
                             }
                         }
+                        let cur_ry = rail_y_phys.get();
+                        let rail_h_now = (work_bottom_phys.get() - cur_ry).max((420.0 * scale).round() as i32);
+                        sync_shell_box(&surfaces, &mut avatar_fairy, left_visible, right_visible, hotbar_visible, winstrip_visible, cur_ry, rail_h_now, left_w_phys, right_w_phys, true);
                         show_osd(
                             &surfaces,
                             &mut osd_hide_at,
@@ -2801,7 +3087,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                                 &mut command_center_opened_at,
                             );
                         } else {
-                            open_right_tab(&surfaces, left_visible, &mut right_visible, Some("connect"));
+                            open_right_tab(&surfaces, &mut avatar_fairy, left_visible, &mut right_visible, hotbar_visible, winstrip_visible, Some("connect"));
                             if let Some(s) = surfaces.get("right") {
                                 s.dispatch_js("a2ui-prompt", &json!({ "prompt": &prompt }));
                             }
@@ -2823,7 +3109,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                             720.0,
                             false,
                         );
-                        open_right_tab(&surfaces, left_visible, &mut right_visible, Some("connect"));
+                        open_right_tab(&surfaces, &mut avatar_fairy, left_visible, &mut right_visible, hotbar_visible, winstrip_visible, Some("connect"));
                         if let Some(s) = surfaces.get("right") {
                             s.dispatch_js("chat-context", &json!({ "mode": "ask-screen" }));
                         }
@@ -2927,8 +3213,16 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                                 let v = st.to_electron_json();
                                 broadcast_state(&surfaces, &v);
                             }
+                            let cur_ry = rail_y_phys.get();
+                            let rh = (work_bottom_phys.get() - cur_ry).max((420.0 * scale).round() as i32);
+                            sync_shell_box(&surfaces, &mut avatar_fairy, left_visible, right_visible, hotbar_visible, winstrip_visible, cur_ry, rh, left_w_phys, right_w_phys, true);
                         }
-                        "left" => left_visible = false,
+                        "left" => {
+                            left_visible = false;
+                            let cur_ry = rail_y_phys.get();
+                            let rh = (work_bottom_phys.get() - cur_ry).max((420.0 * scale).round() as i32);
+                            sync_shell_box(&surfaces, &mut avatar_fairy, left_visible, right_visible, hotbar_visible, winstrip_visible, cur_ry, rh, left_w_phys, right_w_phys, true);
+                        }
                         "workspace-menu" => workspace_menu_open = false,
                         "calendar" => calendar_open = false,
                         "command-center" => {
@@ -2970,6 +3264,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                                     right_w_phys,
                                     rail_h_now,
                                 );
+                                sync_shell_box(&surfaces, &mut avatar_fairy, left_visible, right_visible, hotbar_visible, winstrip_visible, cur_ry, rail_h_now, left_w_phys, right_w_phys, true);
                             }
                         }
                     }
@@ -2980,6 +3275,77 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                 event: WindowEvent::Moved(_),
                 ..
             } => {
+                // Windows' SPI_SETWORKAREA clamp shifts borderless AppBar windows into the
+                // shrunk work area immediately after ABM_SETPOS; snap topbar, winstrip, and
+                // hotbar right back into their reserved edge strips so zero gap or overlap forms.
+                if let Some(ws) = surfaces.get("winstrip") {
+                    if ws.window.id() == window_id && ws.window.is_visible() {
+                        let expected_ws_y = rail_y_phys.get();
+                        let vis_left = if left_visible && !left_dragged.get() {
+                            mon_x_phys + left_w_phys
+                        } else {
+                            mon_x_phys
+                        };
+                        let vis_right = if right_visible && !right_dragged.get() {
+                            mon_x_phys + mon_w_phys - right_w_phys
+                        } else {
+                            mon_x_phys + mon_w_phys
+                        };
+                        let ws_w = (vis_right - vis_left).max((480.0 * scale).round() as i32);
+                        let drifted = ws
+                            .window
+                            .outer_position()
+                            .map(|p| p.y != expected_ws_y || p.x != vis_left)
+                            .unwrap_or(false);
+                        if drifted {
+                            ws.window.set_outer_position(PhysicalPosition::new(vis_left, expected_ws_y));
+                            #[cfg(windows)]
+                            win32_ops::appbar::set_exact_bounds(
+                                ws.window.hwnd(),
+                                vis_left,
+                                expected_ws_y,
+                                ws_w,
+                                winstrip_h_phys,
+                            );
+                        }
+                    }
+                }
+                if let Some(hb) = surfaces.get("hotbar") {
+                    if hb.window.id() == window_id && hb.window.is_visible() {
+                        let dip = |v: f64| -> i32 { (v * scale).round() as i32 };
+                        let hotbar_h = dip(HOTBAR_HEIGHT_DIP);
+                        let vis_left = if left_visible && !left_dragged.get() {
+                            mon_x_phys + left_w_phys
+                        } else {
+                            mon_x_phys
+                        };
+                        let vis_right = if right_visible && !right_dragged.get() {
+                            mon_x_phys + mon_w_phys - right_w_phys
+                        } else {
+                            mon_x_phys + mon_w_phys
+                        };
+                        let hb_avail_w = (vis_right - vis_left - dip(12.0)).max(dip(560.0));
+                        let hb_w = hb_avail_w.min(dip(1940.0));
+                        let hb_x = vis_left + ((vis_right - vis_left) - hb_w) / 2;
+                        let hb_y = work_bottom_phys.get() - hotbar_h - dip(4.0);
+                        let drifted = hb
+                            .window
+                            .outer_position()
+                            .map(|p| (p.y - hb_y).abs() > 2 || (p.x - hb_x).abs() > 2)
+                            .unwrap_or(false);
+                        if drifted {
+                            hb.window.set_outer_position(PhysicalPosition::new(hb_x, hb_y));
+                            #[cfg(windows)]
+                            win32_ops::appbar::set_exact_bounds(
+                                hb.window.hwnd(),
+                                hb_x,
+                                hb_y,
+                                hb_w,
+                                hotbar_h,
+                            );
+                        }
+                    }
+                }
                 if let Some(tb) = surfaces.get("topbar") {
                     if tb.window.id() == window_id && tb.window.is_visible() {
                         let drifted = tb
@@ -3059,11 +3425,11 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                     mon_w_phys = mw;
                     mon_h_phys = mh;
                 }
-                let (wax, way, waw, wah) =
+                let (wax, way, waw, _wah) =
                     win32_ops::get_work_area(mon_x_phys, mon_y_phys, mon_w_phys, mon_h_phys);
                 wa_x_phys = wax;
                 wa_w_phys = waw;
-                work_bottom_phys.set(way + wah);
+                work_bottom_phys.set(win32_ops::get_taskbar_top(mon_y_phys, mon_h_phys));
                 top_h_phys = (TOPBAR_HEIGHT_DIP * scale).round() as i32;
                 winstrip_h_phys = (WINSTRIP_HEIGHT_DIP * scale).round() as i32;
                 left_w_phys = (LEFT_WIDTH_DIP * scale).round() as i32;
@@ -3460,6 +3826,9 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                                     );
                                 }
                                 l.set_visible(true);
+                                let cur_ry = rail_y_phys.get();
+                                let rh = (work_bottom_phys.get() - cur_ry).max((420.0 * scale).round() as i32);
+                                sync_shell_box(&surfaces, &mut avatar_fairy, left_visible, right_visible, hotbar_visible, winstrip_visible, cur_ry, rh, left_w_phys, right_w_phys, false);
                             }
                         } else if left_visible && !left_dragged.get() {
                             let inside = surfaces
@@ -3484,6 +3853,9 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                                     if let Some(l) = surfaces.get("left") {
                                         l.set_visible(false);
                                     }
+                                    let cur_ry = rail_y_phys.get();
+                                    let rh = (work_bottom_phys.get() - cur_ry).max((420.0 * scale).round() as i32);
+                                    sync_shell_box(&surfaces, &mut avatar_fairy, left_visible, right_visible, hotbar_visible, winstrip_visible, cur_ry, rh, left_w_phys, right_w_phys, false);
                                 }
                             }
                         } else {
@@ -3512,6 +3884,9 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                                     );
                                 }
                                 r.set_visible(true);
+                                let cur_ry = rail_y_phys.get();
+                                let rh = (work_bottom_phys.get() - cur_ry).max((420.0 * scale).round() as i32);
+                                sync_shell_box(&surfaces, &mut avatar_fairy, left_visible, right_visible, hotbar_visible, winstrip_visible, cur_ry, rh, left_w_phys, right_w_phys, false);
                             }
                         } else if right_visible && !right_dragged.get() {
                             let inside = surfaces
@@ -3536,6 +3911,9 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                                     if let Some(r) = surfaces.get("right") {
                                         r.set_visible(false);
                                     }
+                                    let cur_ry = rail_y_phys.get();
+                                    let rh = (work_bottom_phys.get() - cur_ry).max((420.0 * scale).round() as i32);
+                                    sync_shell_box(&surfaces, &mut avatar_fairy, left_visible, right_visible, hotbar_visible, winstrip_visible, cur_ry, rh, left_w_phys, right_w_phys, false);
                                 }
                             }
                         } else {
@@ -3560,6 +3938,9 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                             if !cid.is_empty() && seen_decision_ids.insert(cid.to_string()) {
                                 show_bubble(
                                     &surfaces,
+                                    &mut last_bubble_payload,
+                                    right_visible,
+                                    winstrip_visible,
                                     json!({
                                         "cardId": cid,
                                         "title": card.get("title").and_then(|x| x.as_str()).unwrap_or("Decision Waiting"),
@@ -3589,6 +3970,17 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                         ws.dispatch_js("windows-changed", &wins);
                     }
                 }
+                // Keep newly opened / freshly maximized apps cleanly inside the reserved WorkArea box
+                #[cfg(windows)]
+                if owns_47931 && (left_visible || right_visible || hotbar_visible || winstrip_visible) {
+                    let mut skip = Vec::new();
+                    for role in ["topbar", "left", "right", "hotbar", "winstrip"] {
+                        if let Some(s) = surfaces.get(role) {
+                            skip.push(s.window.hwnd());
+                        }
+                    }
+                    win32_ops::appbar::refit_overlapping_windows(&skip);
+                }
                 let (house, av_mode) = state_arc
                     .lock()
                     .map(|s| (s.house.clone(), s.avatar_mode.clone()))
@@ -3614,6 +4006,75 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                 }
                 if let Some(fy) = surfaces.get("fairy") {
                     fy.dispatch_js("avatar:badge", &json!({ "waiting": waiting, "mode": av_mode }));
+                }
+                // Keep winstrip & hotbar locked in their reserved edge strips (immune to SPI_SETWORKAREA clamp)
+                if winstrip_visible {
+                    if let Some(ws) = surfaces.get("winstrip") {
+                        let expected_ws_y = rail_y_phys.get();
+                        let vis_left = if left_visible && !left_dragged.get() {
+                            mon_x_phys + left_w_phys
+                        } else {
+                            mon_x_phys
+                        };
+                        let vis_right = if right_visible && !right_dragged.get() {
+                            mon_x_phys + mon_w_phys - right_w_phys
+                        } else {
+                            mon_x_phys + mon_w_phys
+                        };
+                        let ws_w = (vis_right - vis_left).max((480.0 * scale).round() as i32);
+                        if ws
+                            .window
+                            .outer_position()
+                            .map(|p| p.y != expected_ws_y || p.x != vis_left)
+                            .unwrap_or(false)
+                        {
+                            ws.window.set_outer_position(PhysicalPosition::new(vis_left, expected_ws_y));
+                            #[cfg(windows)]
+                            win32_ops::appbar::set_exact_bounds(
+                                ws.window.hwnd(),
+                                vis_left,
+                                expected_ws_y,
+                                ws_w,
+                                winstrip_h_phys,
+                            );
+                        }
+                    }
+                }
+                if hotbar_visible {
+                    if let Some(hb) = surfaces.get("hotbar") {
+                        let dip = |v: f64| -> i32 { (v * scale).round() as i32 };
+                        let hotbar_h = dip(HOTBAR_HEIGHT_DIP);
+                        let vis_left = if left_visible && !left_dragged.get() {
+                            mon_x_phys + left_w_phys
+                        } else {
+                            mon_x_phys
+                        };
+                        let vis_right = if right_visible && !right_dragged.get() {
+                            mon_x_phys + mon_w_phys - right_w_phys
+                        } else {
+                            mon_x_phys + mon_w_phys
+                        };
+                        let hb_avail_w = (vis_right - vis_left - dip(12.0)).max(dip(560.0));
+                        let hb_w = hb_avail_w.min(dip(1940.0));
+                        let hb_x = vis_left + ((vis_right - vis_left) - hb_w) / 2;
+                        let hb_y = work_bottom_phys.get() - hotbar_h - dip(4.0);
+                        if hb
+                            .window
+                            .outer_position()
+                            .map(|p| (p.y - hb_y).abs() > 2 || (p.x - hb_x).abs() > 2)
+                            .unwrap_or(false)
+                        {
+                            hb.window.set_outer_position(PhysicalPosition::new(hb_x, hb_y));
+                            #[cfg(windows)]
+                            win32_ops::appbar::set_exact_bounds(
+                                hb.window.hwnd(),
+                                hb_x,
+                                hb_y,
+                                hb_w,
+                                hotbar_h,
+                            );
+                        }
+                    }
                 }
                 if let Some(tb) = surfaces.get("topbar") {
                     if tb.window.is_visible()
@@ -3711,10 +4172,13 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                         .unwrap_or(false);
                     apply_layout_mode(
                         &surfaces,
+                        &mut avatar_fairy,
                         &mut osd_hide_at,
                         if cur_std { "zen" } else { "standard" },
                         &mut left_visible,
                         &mut right_visible,
+                        &mut hotbar_visible,
+                        &mut winstrip_visible,
                         &rail_y_phys,
                     );
                 }
@@ -3764,7 +4228,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                 } else if id == id_hotbar {
                     hotbar_visible = !hotbar_visible;
                     if let Some(hb) = surfaces.get("hotbar") {
-                        hb.window.set_visible(hotbar_visible);
+                        hb.set_visible(hotbar_visible);
                         if hotbar_visible {
                             hb.dispatch_js("windows-changed", &win32_ops::list_open_windows());
                         }
@@ -3775,6 +4239,9 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                         let v = st.to_electron_json();
                         broadcast_state(&surfaces, &v);
                     }
+                    let cur_ry = rail_y_phys.get();
+                    let rail_h_now = (work_bottom_phys.get() - cur_ry).max((420.0 * scale).round() as i32);
+                    sync_shell_box(&surfaces, &mut avatar_fairy, left_visible, right_visible, hotbar_visible, winstrip_visible, cur_ry, rail_h_now, left_w_phys, right_w_phys, true);
                 } else if id == id_winstrip {
                     winstrip_visible = !winstrip_visible;
                     if let Some(ws) = surfaces.get("winstrip") {
@@ -3789,6 +4256,9 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                         let v = st.to_electron_json();
                         broadcast_state(&surfaces, &v);
                     }
+                    let cur_ry = rail_y_phys.get();
+                    let rail_h_now = (work_bottom_phys.get() - cur_ry).max((420.0 * scale).round() as i32);
+                    sync_shell_box(&surfaces, &mut avatar_fairy, left_visible, right_visible, hotbar_visible, winstrip_visible, cur_ry, rail_h_now, left_w_phys, right_w_phys, true);
                 } else if id == id_browser {
                     open_browser(&mut native_browser, "aither://start", "human", left_visible);
                 } else if id == id_fairy {
@@ -3827,9 +4297,9 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                         false,
                     );
                 } else if id == id_voice {
-                    open_right_tab(&surfaces, left_visible, &mut right_visible, Some("connect"));
+                    open_right_tab(&surfaces, &mut avatar_fairy, left_visible, &mut right_visible, hotbar_visible, winstrip_visible, Some("connect"));
                 } else if id == id_inbox {
-                    open_right_tab(&surfaces, left_visible, &mut right_visible, Some("inbox"));
+                    open_right_tab(&surfaces, &mut avatar_fairy, left_visible, &mut right_visible, hotbar_visible, winstrip_visible, Some("inbox"));
                 } else if id == id_mission {
                     open_panel(
                         &mut surfaces,
@@ -4012,8 +4482,16 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                                             let st_v = st.to_electron_json();
                                             broadcast_state(&surfaces, &st_v);
                                         }
+                                        let cur_ry = rail_y_phys.get();
+                                        let rh = (work_bottom_phys.get() - cur_ry).max((420.0 * scale).round() as i32);
+                                        sync_shell_box(&surfaces, &mut avatar_fairy, left_visible, right_visible, hotbar_visible, winstrip_visible, cur_ry, rh, left_w_phys, right_w_phys, true);
                                     }
-                                    "left" => left_visible = false,
+                                    "left" => {
+                                        left_visible = false;
+                                        let cur_ry = rail_y_phys.get();
+                                        let rh = (work_bottom_phys.get() - cur_ry).max((420.0 * scale).round() as i32);
+                                        sync_shell_box(&surfaces, &mut avatar_fairy, left_visible, right_visible, hotbar_visible, winstrip_visible, cur_ry, rh, left_w_phys, right_w_phys, true);
+                                    }
                                     "radial" => avatar_fairy.radial_open = false,
                                     _ => {}
                                 }
@@ -4070,10 +4548,13 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                             let mode = v.get("mode").and_then(|x| x.as_str()).unwrap_or("zen");
                             apply_layout_mode(
                                 &surfaces,
+                                &mut avatar_fairy,
                                 &mut osd_hide_at,
                                 mode,
                                 &mut left_visible,
                                 &mut right_visible,
+                                &mut hotbar_visible,
+                                &mut winstrip_visible,
                                 &rail_y_phys,
                             );
                             set_workspace_menu_open(
@@ -4094,10 +4575,13 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                             set_ui_tier(&surfaces, &mut osd_hide_at, tier);
                             apply_layout_mode(
                                 &surfaces,
+                                &mut avatar_fairy,
                                 &mut osd_hide_at,
                                 "command",
                                 &mut left_visible,
                                 &mut right_visible,
+                                &mut hotbar_visible,
+                                &mut winstrip_visible,
                                 &rail_y_phys,
                             );
                             set_workspace_menu_open(
@@ -4110,8 +4594,11 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                         "shell:toggle-left-overlay" => {
                             left_visible = !left_visible;
                             if let Some(s) = surfaces.get("left") {
-                                s.window.set_visible(left_visible);
+                                s.set_visible(left_visible);
                             }
+                            let cur_ry = rail_y_phys.get();
+                            let rh = (work_bottom_phys.get() - cur_ry).max((420.0 * scale).round() as i32);
+                            sync_shell_box(&surfaces, &mut avatar_fairy, left_visible, right_visible, hotbar_visible, winstrip_visible, cur_ry, rh, left_w_phys, right_w_phys, true);
                         }
                         "shell:inbox-refresh" => {
                             if let Some(b) = surfaces.get("bubble") {

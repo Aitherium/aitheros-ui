@@ -31,6 +31,18 @@ pub fn build_awdesk_init_script_with_cap(
   // Must run BEFORE Three.js / R3F creates any WebGL context so gl.readPixels works reliably.
   if (ROLE === "avatar") {{
     try {{
+      // Clear any stale vertical offset / oversized persisted transform that would clip Aither's head
+      const rawLayout = window.localStorage && window.localStorage.getItem("desk.avatar-layout.v1");
+      if (rawLayout) {{
+        const parsed = JSON.parse(rawLayout);
+        const s0 = parsed && parsed.slot0;
+        if (s0 && ((Array.isArray(s0.position) && (Math.abs(Number(s0.position[1]) || 0) > 0.05 || Math.abs(Number(s0.position[0]) || 0) > 0.35)) || Number(s0.scale || 1) > 1.05)) {{
+          delete parsed.slot0;
+          window.localStorage.setItem("desk.avatar-layout.v1", JSON.stringify(parsed));
+        }}
+      }}
+    }} catch (_e) {{}}
+    try {{
       const origGetContext = HTMLCanvasElement.prototype.getContext;
       HTMLCanvasElement.prototype.getContext = function(kind, attrs) {{
         if (kind === "webgl" || kind === "webgl2" || kind === "experimental-webgl") {{

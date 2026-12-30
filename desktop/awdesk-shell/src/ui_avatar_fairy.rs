@@ -284,6 +284,89 @@ pub(crate) fn reflow_avatar_and_fairy(
     }
 }
 
+/// Repositions the 3D Avatar & Fairy cleanly inside the current inner workspace box
+/// (`inner_left..inner_right`, `inner_top..inner_bottom`) so Aither stands above the
+/// Bottom Hotbar and clear of the Right awcopilot Rail.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn align_avatar_to_box(
+    surfaces: &HashMap<String, ManagedSurface>,
+    st: &mut AvatarFairyState,
+    inner_left: i32,
+    inner_top: i32,
+    inner_right: i32,
+    inner_bottom: i32,
+    scale: f64,
+) {
+    let dip = |v: f64| -> i32 { (v * scale).round() as i32 };
+    let base_zoom = crate::ui_gui::base_webview_zoom();
+    st.work_bounds = (inner_left, inner_top, inner_right, inner_bottom);
+    let has_desk_vrm = resolve_desk_dist_dir().is_some();
+    let (av_w_phys, av_h_phys) = if has_desk_vrm {
+        (dip(360.0), dip(580.0))
+    } else {
+        (dip(128.0), dip(128.0))
+    };
+    let box_h = (inner_bottom - inner_top).max(dip(240.0));
+    let clamped_h = av_h_phys.min((box_h - dip(12.0)).max(dip(200.0)));
+    let clamped_w = if has_desk_vrm && clamped_h < av_h_phys {
+        ((clamped_h as f64) * (360.0 / 580.0)).round() as i32
+    } else {
+        av_w_phys
+    };
+    st.av_x_phys = (inner_right - clamped_w - dip(14.0)).max(inner_left + dip(8.0));
+    st.av_y_phys = (inner_bottom - clamped_h - dip(4.0)).max(inner_top + dip(4.0));
+    if let Some(av) = surfaces.get("avatar") {
+        let should_show = st.avatar_visible && !st.avatar_docked;
+        av.window
+            .set_outer_position(PhysicalPosition::new(st.av_x_phys, st.av_y_phys));
+        av.window.set_inner_size(PhysicalSize::new(
+            clamped_w.max(1) as u32,
+            clamped_h.max(1) as u32,
+        ));
+        #[cfg(windows)]
+        {
+            use tao::platform::windows::WindowExtWindows;
+            win32_ops::appbar::set_exact_bounds(
+                av.window.hwnd(),
+                st.av_x_phys,
+                st.av_y_phys,
+                clamped_w,
+                clamped_h,
+            );
+            if !should_show {
+                st.avatar_click_through = true;
+                win32_ops::appbar::set_click_through(av.window.hwnd(), true);
+            }
+        }
+        av.set_visible(should_show);
+        let _ = av.webview.zoom(base_zoom);
+    }
+    let fairy_size_phys = dip(92.0);
+    let fairy_x_phys = (st.av_x_phys - dip(74.0)).max(inner_left + dip(12.0));
+    let fairy_y_phys = (st.av_y_phys + dip(36.0)).clamp(
+        inner_top + dip(8.0),
+        (inner_bottom - fairy_size_phys - dip(8.0)).max(inner_top + dip(8.0)),
+    );
+    if let Some(fy) = surfaces.get("fairy") {
+        let should_show = st.fairy_visible && !st.avatar_docked;
+        fy.window
+            .set_outer_position(PhysicalPosition::new(fairy_x_phys, fairy_y_phys));
+        #[cfg(windows)]
+        {
+            use tao::platform::windows::WindowExtWindows;
+            win32_ops::appbar::set_exact_bounds(
+                fy.window.hwnd(),
+                fairy_x_phys,
+                fairy_y_phys,
+                fairy_size_phys,
+                fairy_size_phys,
+            );
+        }
+        fy.set_visible(should_show);
+        let _ = fy.webview.zoom(base_zoom);
+    }
+}
+
 pub(crate) fn set_radial_open(
     surfaces: &HashMap<String, ManagedSurface>,
     st: &mut AvatarFairyState,
@@ -346,9 +429,10 @@ pub(crate) fn set_display_mode(
     st.avatar_visible = normalized == "avatar" || normalized == "both" || normalized == "swarm";
     st.fairy_visible = normalized == "fairy" || normalized == "both" || normalized == "swarm";
     if let Some(av) = surfaces.get("avatar") {
-        av.window.set_visible(st.avatar_visible);
+        let show_av = st.avatar_visible && !st.avatar_docked;
+        av.set_visible(show_av);
         #[cfg(windows)]
-        if !st.avatar_visible {
+        if !show_av {
             use tao::platform::windows::WindowExtWindows;
             st.avatar_click_through = true;
             win32_ops::appbar::set_click_through(av.window.hwnd(), true);
@@ -357,7 +441,8 @@ pub(crate) fn set_display_mode(
         av.dispatch_js("avatar:mode", &json!({ "mode": normalized }));
     }
     if let Some(fy) = surfaces.get("fairy") {
-        fy.window.set_visible(st.fairy_visible);
+        let show_fy = st.fairy_visible && !st.avatar_docked;
+        fy.set_visible(show_fy);
         fy.dispatch_js("avatar:badge", &json!({ "waiting": waiting, "mode": normalized }));
         fy.dispatch_js("avatar:mode", &json!({ "mode": normalized }));
     }
@@ -368,34 +453,44 @@ pub(crate) fn toggle_avatar_fairy(
     surfaces: &HashMap<String, ManagedSurface>,
     st: &mut AvatarFairyState,
 ) -> bool {
-    let next = !(st.avatar_visible || st.fairy_visible);
+    let currently_shown = !st.avatar_docked && (st.avatar_visible || st.fairy_visible);
+    let next = !currently_shown;
+    if next {
+        st.avatar_docked = false;
+    }
     st.avatar_visible = next;
     st.fairy_visible = next;
     if let Some(av) = surfaces.get("avatar") {
-        av.window.set_visible(st.avatar_visible);
+        av.set_visible(next);
         #[cfg(windows)]
-        if !st.avatar_visible {
+        if !next {
             use tao::platform::windows::WindowExtWindows;
             st.avatar_click_through = true;
             win32_ops::appbar::set_click_through(av.window.hwnd(), true);
         }
     }
     if let Some(fy) = surfaces.get("fairy") {
-        fy.window.set_visible(st.fairy_visible);
+        fy.set_visible(next);
     }
     next
 }
 
-fn apply_avatar_dock_state(
+/// Docks or detaches BOTH the floating 3D Avatar and Winged Fairy into/out of the Left Rail.
+/// When `docked == true`, both floating desktop windows hide cleanly so only the Left Rail
+/// companion card is shown; when `docked == false`, both reappear inside the inner workspace box.
+pub(crate) fn apply_avatar_dock_state(
     surfaces: &HashMap<String, ManagedSurface>,
     state_arc: &Arc<Mutex<ShellState>>,
     st: &mut AvatarFairyState,
     docked: bool,
-    scale: f64,
-    mon_x_phys: i32,
+    _scale: f64,
+    _mon_x_phys: i32,
 ) {
-    let dip = |val: f64| -> i32 { (val * scale).round() as i32 };
     st.avatar_docked = docked;
+    if !docked {
+        st.avatar_visible = true;
+        st.fairy_visible = true;
+    }
     let state_json = if let Ok(mut s) = state_arc.lock() {
         s.avatar_docked = docked;
         save_persisted_state(&s);
@@ -404,18 +499,29 @@ fn apply_avatar_dock_state(
         None
     };
     if let Some(av) = surfaces.get("avatar") {
-        if !docked && !st.avatar_visible {
-            st.avatar_visible = true;
-            av.window.set_visible(true);
-        }
-        let target_x = if docked {
-            mon_x_phys + dip(14.0)
+        let show_av = !docked && st.avatar_visible;
+        if show_av {
+            av.window
+                .set_outer_position(PhysicalPosition::new(st.av_x_phys, st.av_y_phys));
+            let _ = av.webview.zoom(crate::ui_gui::base_webview_zoom());
         } else {
-            st.av_x_phys
-        };
-        av.window
-            .set_outer_position(PhysicalPosition::new(target_x, st.av_y_phys));
+            #[cfg(windows)]
+            {
+                use tao::platform::windows::WindowExtWindows;
+                st.avatar_click_through = true;
+                win32_ops::appbar::set_click_through(av.window.hwnd(), true);
+            }
+        }
+        av.set_visible(show_av);
         av.dispatch_js("avatar:dock", &json!({ "docked": docked }));
+    }
+    if let Some(fy) = surfaces.get("fairy") {
+        let show_fy = !docked && st.fairy_visible;
+        fy.set_visible(show_fy);
+        if show_fy {
+            let _ = fy.webview.zoom(crate::ui_gui::base_webview_zoom());
+        }
+        fy.dispatch_js("avatar:dock", &json!({ "docked": docked }));
     }
     if let Some(left) = surfaces.get("left") {
         left.dispatch_js("avatar:dock", &json!({ "docked": docked }));

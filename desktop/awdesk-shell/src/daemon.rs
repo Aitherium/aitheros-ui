@@ -734,6 +734,420 @@ fn tcp_alive(addr: &str, timeout_ms: u64) -> bool {
         .is_some()
 }
 
+fn resolve_relay_base_urls() -> Vec<String> {
+    let mut urls = Vec::new();
+    let normalize = |raw: &str| -> Option<String> {
+        let s = raw.trim().trim_end_matches('/');
+        if s.is_empty() {
+            return None;
+        }
+        if s.to_ascii_lowercase().ends_with("/api/relay") {
+            Some(format!("{s}/v1"))
+        } else {
+            Some(s.to_string())
+        }
+    };
+    for key in ["AWRELAY_URL", "AITHER_RELAY_URL"] {
+        if let Ok(v) = std::env::var(key) {
+            if let Some(u) = normalize(&v) {
+                urls.push(u);
+            }
+        }
+    }
+    if let Ok(raw) = fs::read_to_string(aither_home().join("relay.json")) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            for k in ["url", "relay_url"] {
+                if let Some(s) = v.get(k).and_then(|x| x.as_str()) {
+                    if let Some(u) = normalize(s) {
+                        if !urls.contains(&u) {
+                            urls.push(u);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for fallback in [
+        "https://relay.aitherium.com/api/relay/v1",
+        "http://127.0.0.1:3000/api/relay/v1",
+    ] {
+        let s = fallback.to_string();
+        if !urls.contains(&s) {
+            urls.push(s);
+        }
+    }
+    urls
+}
+
+fn resolve_relay_token() -> String {
+    for key in ["AWRELAY_TOKEN", "AITHER_RELAY_TOKEN"] {
+        if let Ok(v) = std::env::var(key) {
+            let t = v.trim();
+            if !t.is_empty() {
+                return t.to_string();
+            }
+        }
+    }
+    let home = aither_home();
+    if let Ok(raw) = fs::read_to_string(home.join("session-bearer")) {
+        let t = raw.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    if let Ok(raw) = fs::read_to_string(home.join("auth.json")) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            for k in ["relay_token", "access_token", "token", "bearer"] {
+                if let Some(s) = v.get(k).and_then(|x| x.as_str()) {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        return t.to_string();
+                    }
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn resolve_relay_nick() -> String {
+    for key in ["AWRELAY_NICK", "AITHER_RELAY_NICK"] {
+        if let Ok(v) = std::env::var(key) {
+            let t = v.trim();
+            if !t.is_empty() {
+                return t.to_string();
+            }
+        }
+    }
+    if let Ok(raw) = fs::read_to_string(aither_home().join("auth.json")) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            for k in ["nick", "username", "handle"] {
+                if let Some(s) = v.get(k).and_then(|x| x.as_str()) {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        return t.to_string();
+                    }
+                }
+            }
+        }
+    }
+    std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "operator".to_string())
+}
+
+fn relay_percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+fn relay_query_param(raw_url: &str, key: &str) -> Option<String> {
+    let q = raw_url.split_once('?')?.1;
+    for pair in q.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if k == key {
+            let mut decoded = String::new();
+            let bytes = v.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'%' && i + 2 < bytes.len() {
+                    if let Ok(hex) = u8::from_str_radix(
+                        std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""),
+                        16,
+                    ) {
+                        decoded.push(hex as char);
+                        i += 3;
+                        continue;
+                    }
+                } else if bytes[i] == b'+' {
+                    decoded.push(' ');
+                    i += 1;
+                    continue;
+                }
+                decoded.push(bytes[i] as char);
+                i += 1;
+            }
+            return Some(decoded);
+        }
+    }
+    None
+}
+
+fn relay_get_first(suffix: &str, token: &str, timeout_ms: u64) -> Option<(String, Value)> {
+    for base in resolve_relay_base_urls() {
+        let full = format!("{base}{suffix}");
+        if let Some(v) = http_get_json(&full, token, timeout_ms) {
+            if v.is_object() || v.is_array() {
+                return Some((base, v));
+            }
+        }
+    }
+    None
+}
+
+fn relay_post_first(suffix: &str, token: &str, body: &Value, timeout_ms: u64) -> Option<(String, Value)> {
+    for base in resolve_relay_base_urls() {
+        let full = format!("{base}{suffix}");
+        if let Some(v) = http_post_json(&full, token, body, timeout_ms) {
+            return Some((base, v));
+        }
+    }
+    None
+}
+
+fn handle_business_relay_get(path_only: &str, raw_url: &str) -> Value {
+    let tok = resolve_relay_token();
+    let nick = resolve_relay_nick();
+    match path_only {
+        "/business/relay/buddies" | "/business/relay/channels" => {
+            let ch_hit = relay_get_first("/channels", &tok, 3000)
+                .or_else(|| relay_get_first("/channels?scope=community", &tok, 3000));
+            let (relay_url, ch_data) = match ch_hit {
+                Some((u, v)) => (u, Some(v)),
+                None => (
+                    resolve_relay_base_urls()
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| "https://relay.aitherium.com/api/relay/v1".to_string()),
+                    None,
+                ),
+            };
+            let online = ch_data.is_some();
+            let raw_ch = ch_data
+                .as_ref()
+                .and_then(|v| v.get("channels").and_then(|c| c.as_array()).or_else(|| v.as_array()))
+                .cloned()
+                .unwrap_or_default();
+            let channels: Vec<Value> = raw_ch
+                .into_iter()
+                .filter_map(|c| {
+                    if let Some(s) = c.as_str() {
+                        let name = if s.starts_with('#') { s.to_string() } else { format!("#{s}") };
+                        return Some(json!({ "name": name, "topic": "", "here": 0 }));
+                    }
+                    let name = c
+                        .get("name")
+                        .or_else(|| c.get("channel"))
+                        .and_then(|x| x.as_str())?
+                        .trim();
+                    if name.is_empty() {
+                        return None;
+                    }
+                    let norm = if name.starts_with('#') { name.to_string() } else { format!("#{name}") };
+                    let topic = c.get("topic").and_then(|x| x.as_str()).unwrap_or("");
+                    let here = c
+                        .get("here")
+                        .or_else(|| c.get("users_online"))
+                        .or_else(|| c.get("member_count"))
+                        .or_else(|| c.get("online"))
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(0);
+                    Some(json!({ "name": norm, "topic": topic, "here": here }))
+                })
+                .collect();
+
+            let dm_partners = http_get_json(
+                &format!("{relay_url}/dms/partners?nick={}", relay_percent_encode(&nick)),
+                &tok,
+                2000,
+            )
+            .and_then(|v| v.get("partners").and_then(|p| p.as_array()).cloned())
+            .unwrap_or_default();
+
+            let users_raw = http_get_json(&format!("{relay_url}/presence"), &tok, 1800)
+                .or_else(|| http_get_json(&format!("{relay_url}/users"), &tok, 1800));
+            let mut people = Vec::new();
+            let mut agents = Vec::new();
+            if let Some(uv) = users_raw {
+                let arr = uv
+                    .get("users")
+                    .and_then(|x| x.as_array())
+                    .or_else(|| uv.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                for u in arr {
+                    let n = u
+                        .get("nick")
+                        .or_else(|| u.get("name"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if n.is_empty() || n.eq_ignore_ascii_case(&nick) {
+                        continue;
+                    }
+                    let is_agent = u.get("is_agent").and_then(|x| x.as_bool()).unwrap_or(false)
+                        || u.get("agent").and_then(|x| x.as_bool()).unwrap_or(false)
+                        || u.get("kind").and_then(|x| x.as_str()) == Some("agent");
+                    let status = u
+                        .get("status")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("online")
+                        .to_ascii_lowercase();
+                    let row = json!({
+                        "nick": n,
+                        "status": status,
+                        "online": status != "offline",
+                        "is_agent": is_agent,
+                        "unread": 0
+                    });
+                    if is_agent {
+                        agents.push(row);
+                    } else {
+                        people.push(row);
+                    }
+                }
+            }
+
+            json!({
+                "ok": online,
+                "online": online,
+                "relay_url": relay_url,
+                "nick": nick,
+                "aim_status": "online",
+                "away_message": "",
+                "channels": channels,
+                "people": people,
+                "agents": agents,
+                "dm_partners": dm_partners,
+                "error": if online { "" } else { "AitherRelay unreachable" }
+            })
+        }
+        "/business/relay/messages" => {
+            let raw_ch = relay_query_param(raw_url, "channel").unwrap_or_else(|| "#general".to_string());
+            let ch = if raw_ch.starts_with('#') { raw_ch } else { format!("#{raw_ch}") };
+            let limit: u32 = relay_query_param(raw_url, "limit")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(40)
+                .clamp(1, 100);
+            let suffix = format!("/channels/{}/messages?limit={limit}", relay_percent_encode(&ch));
+            match relay_get_first(&suffix, &tok, 3000) {
+                Some((_, v)) => {
+                    let msgs = v
+                        .get("messages")
+                        .and_then(|x| x.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    json!({ "ok": true, "channel": ch, "messages": msgs, "error": "" })
+                }
+                None => json!({ "ok": false, "channel": ch, "messages": [], "error": "AitherRelay unreachable" }),
+            }
+        }
+        "/business/relay/dms" => {
+            let suffix = format!("/dms/partners?nick={}", relay_percent_encode(&nick));
+            match relay_get_first(&suffix, &tok, 3000) {
+                Some((_, v)) => json!({
+                    "ok": true,
+                    "partners": v.get("partners").cloned().unwrap_or_else(|| json!([])),
+                    "error": ""
+                }),
+                None => json!({ "ok": false, "partners": [], "error": "AitherRelay unreachable" }),
+            }
+        }
+        p if p.starts_with("/business/relay/dms/") => {
+            let partner = p.trim_start_matches("/business/relay/dms/");
+            let limit: u32 = relay_query_param(raw_url, "limit")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(50)
+                .clamp(1, 100);
+            let suffix = format!(
+                "/dms/{}?nick={}&limit={limit}",
+                relay_percent_encode(partner),
+                relay_percent_encode(&nick)
+            );
+            match relay_get_first(&suffix, &tok, 3000) {
+                Some((_, v)) => json!({
+                    "ok": true,
+                    "partner": partner,
+                    "messages": v.get("messages").cloned().unwrap_or_else(|| json!([])),
+                    "error": ""
+                }),
+                None => json!({ "ok": false, "partner": partner, "messages": [], "error": "AitherRelay unreachable" }),
+            }
+        }
+        "/business/relay/forums/categories" => match relay_get_first("/forum/categories", &tok, 3000) {
+            Some((_, v)) => json!({
+                "ok": true,
+                "categories": v.get("categories").cloned().unwrap_or_else(|| json!([])),
+                "error": ""
+            }),
+            None => json!({ "ok": false, "categories": [], "error": "AitherRelay unreachable" }),
+        },
+        _ => json!({ "ok": false, "error": format!("unknown business relay route: {path_only}") }),
+    }
+}
+
+fn handle_business_relay_post(path_only: &str, body: &Value) -> Value {
+    let tok = resolve_relay_token();
+    let nick = resolve_relay_nick();
+    match path_only {
+        "/business/relay/messages" => {
+            let raw_ch = body.get("channel").and_then(|x| x.as_str()).unwrap_or("#general");
+            let ch = if raw_ch.starts_with('#') { raw_ch.to_string() } else { format!("#{raw_ch}") };
+            let text = body
+                .get("content")
+                .or_else(|| body.get("text"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim();
+            if text.is_empty() {
+                return json!({ "ok": false, "error": "message content cannot be empty" });
+            }
+            let suffix = format!("/channels/{}/messages", relay_percent_encode(&ch));
+            match relay_post_first(&suffix, &tok, &json!({ "nick": nick, "content": text }), 4000) {
+                Some((_, v)) => json!({ "ok": true, "channel": ch, "data": v, "error": "" }),
+                None => json!({ "ok": false, "channel": ch, "error": "Failed to send message to AitherRelay" }),
+            }
+        }
+        "/business/relay/dms" => {
+            let partner = body
+                .get("partner")
+                .or_else(|| body.get("to_nick"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim();
+            let text = body
+                .get("content")
+                .or_else(|| body.get("text"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim();
+            if partner.is_empty() || text.is_empty() {
+                return json!({ "ok": false, "error": "partner and content are required" });
+            }
+            let suffix = format!("/dms?nick={}", relay_percent_encode(&nick));
+            match relay_post_first(&suffix, &tok, &json!({ "to_nick": partner, "content": text }), 4000) {
+                Some((_, v)) => json!({ "ok": true, "partner": partner, "data": v, "error": "" }),
+                None => json!({ "ok": false, "partner": partner, "error": "Failed to send DM" }),
+            }
+        }
+        "/business/relay/presence" => {
+            let status = body.get("status").and_then(|x| x.as_str()).unwrap_or("online");
+            let away_message = body.get("away_message").and_then(|x| x.as_str()).unwrap_or("");
+            let synced = relay_post_first(
+                "/presence",
+                &tok,
+                &json!({ "nick": nick, "status": status, "away_message": away_message }),
+                2500,
+            )
+            .is_some();
+            json!({
+                "ok": true,
+                "synced": synced,
+                "presence": { "status": status, "away_message": away_message }
+            })
+        }
+        _ => json!({ "ok": false, "error": format!("unknown business relay route: {path_only}") }),
+    }
+}
+
 fn http_get_json(url: &str, token: &str, timeout_ms: u64) -> Option<Value> {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_millis(timeout_ms))
@@ -2863,7 +3277,7 @@ fn handle_http_request(mut req: tiny_http::Request, ctx: &DaemonCtx) {
                     let items = fetch_waiting_inbox(owns_47931, &dec_clone);
                     json_resp(200, &Value::Array(items))
                 }
-                (Method::Get, "/decisions") => {
+                (Method::Get, "/decisions") | (Method::Get, "/api/decisions") => {
                     let items = fetch_waiting_inbox(owns_47931, &dec_clone);
                     json_resp(200, &json!({ "ok": true, "count": items.len(), "decisions": items }))
                 }
@@ -3271,6 +3685,15 @@ fn handle_http_request(mut req: tiny_http::Request, ctx: &DaemonCtx) {
                     priv_json(200, &workspace_tools::complete_oobe(&body))
                 }
                 (Method::Get, "/oobe") => html_resp(workspace_tools::AITHER_OOBE_HTML),
+                (Method::Get, p) if p.starts_with("/business/relay/") => {
+                    let v = handle_business_relay_get(path_only, &raw_url);
+                    json_resp(200, &v)
+                }
+                (Method::Post, p) if p.starts_with("/business/relay/") => {
+                    let body = read_body_json(&mut req);
+                    let v = handle_business_relay_post(path_only, &body);
+                    json_resp(200, &v)
+                }
                 (Method::Get, "/api/widgets") => json_resp(200, &json!([])),
                 (Method::Get, "/api/shell/state") => {
                     let v = state_clone

@@ -229,7 +229,7 @@
     </div>
     <span class="spacer"></span>
     <div class="hdr-btns">
-      <button class="hbtn" id="readBtn" title="Read aloud via Aither Voice">🔊</button>
+      <button class="hbtn" id="readBtn" title="Read aloud via Aither Voice"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/></svg></button>
       <button class="hbtn" id="histBtn" title="Recall previous fairy message">↺</button>
       <button class="hbtn" id="pinBtn" title="Pin bubble so it stays open">Pin</button>
       <button class="hbtn" id="micBtn" title="Speak your reply (AI Voice Dictate)">◉</button>
@@ -860,6 +860,53 @@
     const why = String(info.reason || "Answered on another device").trim();
     subEl.textContent = `✓ ${why} · Closing…`;
     scheduleHide(1200, { afterAnswer: true });
+  });
+
+  // Never render a blank empty card body if opened before a push event arrived:
+  // auto-hydrate from /api/inbox so pending decisions (or a clean ready prompt) appear immediately.
+  async function hydrateFromInbox() {
+    if (activePayload && !activePayload.isFallback) return;
+    try {
+      const raw = await api.getInbox?.();
+      const list = Array.isArray(raw) ? raw : (Array.isArray(raw?.decisions) ? raw.decisions : []);
+      if (activePayload && !activePayload.isFallback) return;
+      if (list.length > 0) {
+        const c = list[0] || {};
+        const summary = String(c.summary || c.description || c.title || "Decision waiting for your input.").trim();
+        renderPayload({
+          cardId: c.id || "",
+          title: c.title || "Decision Waiting",
+          text: summary,
+          summary,
+          agent: c.agent || "aither",
+          source: c.source || "awdesk",
+          host: c.host || "",
+          priority: c.urgent ? "high" : (c.priority || "normal"),
+          facts: Array.isArray(c.facts) ? c.facts : [],
+          options: Array.isArray(c.options) ? c.options : [],
+          persistent: true,
+        }, { instant: true, record: true });
+        return;
+      }
+    } catch { /* fall through to ready state */ }
+    if (!activePayload) {
+      renderPayload({
+        title: "Aither Action Desk",
+        text: "All clear — zero decisions waiting. Type below to ask Aither, steer an active run, or run Fix with Aither.",
+        agent: "aither",
+        source: "awdesk",
+        persistent: true,
+        isFallback: true,
+      }, { instant: true, record: false });
+    }
+  }
+  setTimeout(() => { void hydrateFromInbox(); }, 180);
+  setTimeout(() => { void hydrateFromInbox(); }, 1200);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && (!activePayload || activePayload.isFallback)) void hydrateFromInbox();
+  });
+  window.addEventListener("focus", () => {
+    if (!activePayload || activePayload.isFallback) void hydrateFromInbox();
   });
 })();
 </script>
