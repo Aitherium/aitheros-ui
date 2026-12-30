@@ -9450,7 +9450,7 @@
         const comps = Array.isArray(stack && stack.components) ? stack.components : buildStaticConnectStack(wsSlug).components;
         const daemons = Array.isArray(stack && stack.daemons) ? stack.daemons : buildStaticConnectStack(wsSlug).daemons;
         const stackCmd = (stack && stack.stack_command) || `adk connect w/${wsSlug} --stack`;
-        const installCmd = "curl -fsSL https://a30.sh/install | sh";
+        const installCmd = "curl -fsSL https://a30.sh/install -o aither-install.sh && sh aither-install.sh";
         const storePath = (stack && stack.store_path) || "~/.aither/stack_bindings.json";
         const healthyCount = Number((stack && stack.healthy_count) || 0);
 
