@@ -119,6 +119,7 @@ function runHotbarScript(manifestPayload = null) {
     const el = Object.assign(Object.create(elProto), {
       id,
       className: "",
+      dataset: {},
       _innerHTML: "",
       textContent: "",
       title: "",

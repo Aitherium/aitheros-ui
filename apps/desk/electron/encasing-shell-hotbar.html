@@ -653,8 +653,13 @@
   function makeWingBtn(it) {
     const b = document.createElement("button");
     b.className = "slot";
-    b.dataset.cmd = it.cmd || "";
-    if (it.id) b.dataset.slotId = it.id;
+    if (b.dataset) {
+      b.dataset.cmd = it.cmd || "";
+      if (it.id) b.dataset.slotId = it.id;
+    } else if (typeof b.setAttribute === "function") {
+      b.setAttribute("data-cmd", it.cmd || "");
+      if (it.id) b.setAttribute("data-slot-id", it.id);
+    }
     const lines = [it.lb];
     if (it.hk) lines.push(`Hotkey: ${it.hk}`);
     if (it.gesture) lines.push(`Gesture: ${it.gesture}`);

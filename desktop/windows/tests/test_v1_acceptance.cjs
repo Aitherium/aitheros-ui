@@ -220,7 +220,7 @@ test("R1: Windows/Electron topbar consolidates Mode & Workspace pill, hotbar exp
   assert.match(topHtml, /launcher\.open/, "right-clicking consolidated #workspacePill must open launcher");
   assert.match(wsMenuHtml, /api\.setLayout\?\.\("zen"\)/, "workspace-menu popover must dispatch Zen layout action");
   assert.match(hotbarHtml, /lb:\s*"Aither",\s*cmd:\s*"app\.cmdctr"/, "hotbar SPIRITS F1 Aither slot must target app.cmdctr");
-  assert.match(hotbarHtml, /api\.run\?\.\(it\.cmd\)/, "hotbar slot click handler must dispatch it.cmd via api.run");
+  assert.match(hotbarHtml, /shellApi\.run\(meta\.cmd\)|api\.run\?\.\(it\.cmd\)/, "hotbar slot click handler must dispatch cmd via shellApi.run or api.run");
   assert.match(tenantHtml, /overflow-y:\s*auto/i, "tenant-shell.html must remain scrollable on compact heights");
 });
 

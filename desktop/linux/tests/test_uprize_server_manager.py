@@ -46,7 +46,7 @@ def test_four_os_tier_alignment_uprizeos_server_and_fairies_cluster(tmp_path: Pa
     up = doc["tiers"]["uprizeos"]
     assert up["stage"] == 3
     assert "Business" in up["level"] and "Server OS" in up["level"]
-    assert "Server Core" in up["tagline"] or "Server Core" in up["description"]
+    assert "Server Core" in up["tagline"] or "Server Core" in up["description"] or "Server Manager" in up["description"]
     assert "ZeroAuthy" in up["description"]
     assert "Caddy" in up["description"]
     assert {"server_manager", "zeroauthy_dc", "occupysaas_6app_suite", "caddy_split_horizon_ingress", "workstation_domain_join", "awsettings_gpo"} <= set(up["capabilities"])

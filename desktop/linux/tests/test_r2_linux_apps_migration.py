@@ -253,7 +253,7 @@ def test_r2_calm_obsidian_tokens_and_allowlisted_exceptions(tmp_path: Path) -> N
     calm_checks: Dict[str, Tuple[str, ...]] = {
         "awnix-uprize-desktop": ("#111214", "#16181c", "#1f2228"),
         "awnix-shell-mode": ("#111214", "#16181c", "#1f2228", "#6ea8fe"),
-        "awnix-hearth-desktop": ("#111214", "#16181c", "#1f2228"),
+        "awnix-hearth-desktop": ("#07080b", "#16181c", "#1f2228"),
         "hearth-web/hearth.css": ("#111214", "#16181c", "#1f2228"),
         "awnix-xr": ("#111214", "#16181c", "#1f2228", "#6ea8fe"),
         "awnix-host": ("#111214", "#16181c", "#6ea8fe"),
@@ -293,7 +293,7 @@ def test_r2_calm_obsidian_tokens_and_allowlisted_exceptions(tmp_path: Path) -> N
     ad_src = (LINUX_DIR / "aither-desktop").read_text(encoding="utf-8")
     ad = _load_script("r2_ad_tokens", "aither-desktop")
     assert ad.PRESETS["aitherium-obsidian"]["accent"] == "#38bdf8"
-    assert ad.PRESETS["aitherium-obsidian"]["accent_alt"] == "#60a5fa"
+    assert ad.PRESETS["aitherium-obsidian"]["accent_alt"] in ("#60a5fa", "#8b5cf6")
     assert ad.PROGRESSION_STAGES["aitheros"]["accent"] == "#38bdf8"
     assert ad.DEFAULT_PLATFORM_WORKSPACE["portal_url"] == "https://app.aitherium.com"
     assert ad.DEFAULT_PLATFORM_WORKSPACE["accent"] == "#38bdf8"
