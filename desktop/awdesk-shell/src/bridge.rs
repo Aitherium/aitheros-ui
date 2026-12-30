@@ -794,6 +794,35 @@ pub fn build_awdesk_init_script_with_cap(
 
         bar.append(dot, title, autoBtn, closeBtn);
         document.body.prepend(bar);
+
+        // Wire Left Rail / Top Bar tab commands (Cards -> Decisions, Chat -> Chat, Relay -> Messenger, Harness -> C2 Ops)
+        // directly to the real awcopilot sidepanel tab buttons!
+        if (!window.__aitherAwcTabListener) {{
+          window.__aitherAwcTabListener = true;
+          const TAB_MAP = {{
+            inbox: "decisions",
+            decisions: "decisions",
+            connect: "chat",
+            chat: "chat",
+            relay: "messenger",
+            messenger: "messenger",
+            harness: "c2 ops",
+            c2: "c2 ops",
+            ops: "c2 ops",
+            system: "c2 ops",
+          }};
+          window.aitherShell.onTab((tabName) => {{
+            const wanted = TAB_MAP[String(tabName || "").trim().toLowerCase()];
+            if (!wanted) return;
+            const tryClick = () => {{
+              const btns = Array.from(document.querySelectorAll("button, [role='tab']"));
+              const hit = btns.find((b) => String(b.textContent || "").trim().toLowerCase() === wanted);
+              if (hit) {{ hit.click(); return true; }}
+              return false;
+            }};
+            if (!tryClick()) setTimeout(tryClick, 250);
+          }});
+        }}
       }};
       if (document.readyState === "loading") {{
         document.addEventListener("DOMContentLoaded", mountAwconnectHostBar, {{ once: true }});

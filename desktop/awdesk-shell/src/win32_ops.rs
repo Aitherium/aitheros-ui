@@ -1887,7 +1887,11 @@ pub fn list_open_windows() -> Value {
                 || title.starts_with("AitherOS ")
                 || matches!(
                     title.as_str(),
-                    "Aither Companion" | "Aither Fairy" | "Aither Quick Radial" | "Aither Command Center"
+                    "Aither Companion"
+                        | "Aither Fairy"
+                        | "Aither Quick Radial"
+                        | "Aither Command Center"
+                        | "AitherBrowser Menu"
                 )
             {
                 return 1;
@@ -1922,20 +1926,60 @@ pub fn control_window(hwnd_str: &str, action: &str) -> bool {
     {
         use windows_sys::Win32::Foundation::HWND;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            IsIconic, PostMessageW, SetForegroundWindow, ShowWindow, SW_MAXIMIZE, SW_MINIMIZE,
-            SW_RESTORE, WM_CLOSE,
+            BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+            PostMessageW, SetForegroundWindow, ShowWindow, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+            SW_SHOW, WM_CLOSE,
         };
-        let Ok(raw) = hwnd_str.trim().parse::<isize>() else {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentThreadId() -> u32;
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn AttachThreadInput(id_attach: u32, id_attach_to: u32, f_attach: i32) -> i32;
+            fn AllowSetForegroundWindow(dw_process_id: u32) -> i32;
+        }
+        let trimmed = hwnd_str.trim();
+        let parsed = if let Some(hex) = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+        {
+            isize::from_str_radix(hex, 16)
+        } else {
+            trimmed.parse::<isize>()
+        };
+        let Ok(raw) = parsed else {
             return false;
         };
         let h = raw as HWND;
         unsafe {
             match action {
                 "focus" => {
+                    let _ = AllowSetForegroundWindow(u32::MAX);
+                    let fg = GetForegroundWindow();
+                    let cur_tid = GetCurrentThreadId();
+                    let fg_tid = if !fg.is_null() {
+                        GetWindowThreadProcessId(fg, std::ptr::null_mut())
+                    } else {
+                        0
+                    };
+                    let tgt_tid = GetWindowThreadProcessId(h, std::ptr::null_mut());
+                    let attached_fg = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+                    let attached_tgt = tgt_tid != 0 && tgt_tid != cur_tid && tgt_tid != fg_tid && AttachThreadInput(cur_tid, tgt_tid, 1) != 0;
                     if IsIconic(h) != 0 {
                         ShowWindow(h, SW_RESTORE);
+                    } else {
+                        ShowWindow(h, SW_SHOW);
                     }
-                    SetForegroundWindow(h) != 0
+                    let _ = BringWindowToTop(h);
+                    let ok = SetForegroundWindow(h) != 0;
+                    if attached_tgt {
+                        let _ = AttachThreadInput(cur_tid, tgt_tid, 0);
+                    }
+                    if attached_fg {
+                        let _ = AttachThreadInput(cur_tid, fg_tid, 0);
+                    }
+                    ok
                 }
                 "minimize" => ShowWindow(h, SW_MINIMIZE) != 0,
                 "maximize" => ShowWindow(h, SW_MAXIMIZE) != 0,

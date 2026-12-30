@@ -93,6 +93,44 @@ impl ManagedSurface {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn reposition_hotbar_surface(
+    surfs: &HashMap<String, ManagedSurface>,
+    l_vis: bool,
+    r_vis: bool,
+    left_dragged: bool,
+    right_dragged: bool,
+    mon_x_phys: i32,
+    mon_w_phys: i32,
+    work_bottom: i32,
+    scale: f64,
+    cur_left_w: i32,
+    cur_right_w: i32,
+) {
+    if let Some(hb) = surfs.get("hotbar") {
+        let pad = (8.0 * scale).round() as i32;
+        let hb_left = if l_vis && !left_dragged {
+            mon_x_phys + cur_left_w + pad
+        } else {
+            mon_x_phys + pad
+        };
+        let hb_right = if r_vis && !right_dragged {
+            mon_x_phys + mon_w_phys - cur_right_w - pad
+        } else {
+            mon_x_phys + mon_w_phys - pad
+        };
+        let hb_w = (hb_right - hb_left).max((640.0 * scale).round() as i32);
+        let hb_h = (HOTBAR_HEIGHT_DIP * scale).round() as i32;
+        let hb_y = work_bottom - hb_h - (6.0 * scale).round() as i32;
+        hb.window
+            .set_outer_position(PhysicalPosition::new(hb_left, hb_y));
+        hb.window
+            .set_inner_size(PhysicalSize::new(hb_w as u32, hb_h as u32));
+        #[cfg(windows)]
+        win32_ops::appbar::set_exact_bounds(hb.window.hwnd(), hb_left, hb_y, hb_w, hb_h);
+    }
+}
+
 fn is_safe_launch_target(raw: &str) -> bool {
     win32_ops::is_safe_open_target(raw)
 }
@@ -1058,6 +1096,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
     let mut left_leave_since: Option<Instant> = None;
     let mut right_visible = show_right_initial;
     let right_dragged = Cell::new(false);
+    let right_sticky_until: Cell<Option<Instant>> = Cell::new(None);
     #[cfg(windows)]
     let mut right_leave_since: Option<Instant> = None;
     let mut hotbar_visible = show_hotbar_initial;
@@ -1264,7 +1303,6 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                 inner_bottom,
                 scale,
             );
-
             #[cfg(windows)]
             {
                 let (auto_l, overlay_l, auto_r, mode) = state_arc
@@ -1398,9 +1436,16 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                               ws_vis: bool,
                               tab: Option<&str>| {
             *right_vis = true;
+            // Give 6s to cross the 4K screen when opened from Left Rail/Top Bar/Hotbar,
+            // and keep it open as long as it holds focus.
+            right_sticky_until.set(Some(Instant::now() + Duration::from_secs(6)));
             if let Some(s) = surfs.get("right") {
                 s.set_visible(true);
                 s.window.set_focus();
+                #[cfg(windows)]
+                {
+                    let _ = win32_ops::control_window(&s.window.hwnd().to_string(), "focus");
+                }
                 if let Some(t) = tab {
                     s.dispatch_js("tab", &json!(t));
                 }
@@ -2301,7 +2346,14 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                             }
                             s.set_visible(right_visible);
                             if right_visible {
+                                right_sticky_until.set(Some(Instant::now() + Duration::from_secs(6)));
                                 s.window.set_focus();
+                                #[cfg(windows)]
+                                {
+                                    let _ = win32_ops::control_window(&s.window.hwnd().to_string(), "focus");
+                                }
+                            } else {
+                                right_sticky_until.set(None);
                             }
                         }
                         if let Ok(mut st) = state_arc.lock() {
@@ -2556,6 +2608,19 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                     }
                     "shell.hotbar" => {
                         hotbar_visible = !hotbar_visible;
+                        reposition_hotbar_surface(
+                            &surfaces,
+                            left_visible,
+                            right_visible,
+                            left_dragged.get(),
+                            right_dragged.get(),
+                            mon_x_phys,
+                            mon_w_phys,
+                            work_bottom_phys.get(),
+                            scale,
+                            left_w_phys,
+                            right_w_phys,
+                        );
                         if let Some(hb) = surfaces.get("hotbar") {
                             hb.set_visible(hotbar_visible);
                             if hotbar_visible {
@@ -3434,7 +3499,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                 winstrip_h_phys = (WINSTRIP_HEIGHT_DIP * scale).round() as i32;
                 left_w_phys = (LEFT_WIDTH_DIP * scale).round() as i32;
                 right_w_phys = (RIGHT_WIDTH_DIP * scale).round() as i32;
-                let hotbar_h_phys = (HOTBAR_HEIGHT_DIP * scale).round() as i32;
+                let _hotbar_h_phys = (HOTBAR_HEIGHT_DIP * scale).round() as i32;
                 let top_vis = surfaces
                     .get("topbar")
                     .map(|s| s.window.is_visible())
@@ -3530,16 +3595,18 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                     osd_w,
                     osd_h,
                 );
-                let hb_w = ((mon_w_phys as f64) * 0.76)
-                    .min(1940.0 * scale)
-                    .min((mon_w_phys as f64) - (40.0 * scale))
-                    .round() as i32;
-                set_rect(
-                    "hotbar",
-                    mon_x_phys + (mon_w_phys - hb_w) / 2,
-                    work_bottom_phys.get() - hotbar_h_phys - (8.0 * scale).round() as i32,
-                    hb_w,
-                    hotbar_h_phys,
+                reposition_hotbar_surface(
+                    &surfaces,
+                    left_visible,
+                    right_visible,
+                    left_dragged.get(),
+                    right_dragged.get(),
+                    mon_x_phys,
+                    mon_w_phys,
+                    work_bottom_phys.get(),
+                    scale,
+                    left_w_phys,
+                    right_w_phys,
                 );
                 set_rect(
                     "winstrip",
@@ -3830,6 +3897,19 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                                 let rh = (work_bottom_phys.get() - cur_ry).max((420.0 * scale).round() as i32);
                                 sync_shell_box(&surfaces, &mut avatar_fairy, left_visible, right_visible, hotbar_visible, winstrip_visible, cur_ry, rh, left_w_phys, right_w_phys, false);
                             }
+                            reposition_hotbar_surface(
+                                &surfaces,
+                                left_visible,
+                                right_visible,
+                                left_dragged.get(),
+                                right_dragged.get(),
+                                mon_x_phys,
+                                mon_w_phys,
+                                work_bottom_phys.get(),
+                                scale,
+                                left_w_phys,
+                                right_w_phys,
+                            );
                         } else if left_visible && !left_dragged.get() {
                             let inside = surfaces
                                 .get("left")
@@ -3888,6 +3968,19 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                                 let rh = (work_bottom_phys.get() - cur_ry).max((420.0 * scale).round() as i32);
                                 sync_shell_box(&surfaces, &mut avatar_fairy, left_visible, right_visible, hotbar_visible, winstrip_visible, cur_ry, rh, left_w_phys, right_w_phys, false);
                             }
+                            reposition_hotbar_surface(
+                                &surfaces,
+                                left_visible,
+                                right_visible,
+                                left_dragged.get(),
+                                right_dragged.get(),
+                                mon_x_phys,
+                                mon_w_phys,
+                                work_bottom_phys.get(),
+                                scale,
+                                left_w_phys,
+                                right_w_phys,
+                            );
                         } else if right_visible && !right_dragged.get() {
                             let inside = surfaces
                                 .get("right")
@@ -3901,13 +3994,25 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                                     })
                                 })
                                 .unwrap_or(false);
-                            if inside || mouse_down {
+                            if inside {
+                                right_sticky_until.set(None);
+                            }
+                            let right_focused = surfaces
+                                .get("right")
+                                .map(|r| win32_ops::is_window_or_child_focused(r.window.hwnd()))
+                                .unwrap_or(false);
+                            let right_sticky = right_sticky_until
+                                .get()
+                                .map(|u| Instant::now() < u)
+                                .unwrap_or(false);
+                            if inside || mouse_down || right_focused || right_sticky {
                                 right_leave_since = None;
                             } else {
                                 let since = right_leave_since.get_or_insert_with(Instant::now);
                                 if since.elapsed() >= leave_dur {
                                     right_visible = false;
                                     right_leave_since = None;
+                                    right_sticky_until.set(None);
                                     if let Some(r) = surfaces.get("right") {
                                         r.set_visible(false);
                                     }

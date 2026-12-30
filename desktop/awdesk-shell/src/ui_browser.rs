@@ -1351,9 +1351,22 @@ pub(crate) fn open_browser(
 ) {
     let target = resolve_aither_url(url, port);
     if let Some(ref mut b) = browser_slot {
+        b.window.set_minimized(false);
         b.window.set_visible(true);
+        let _ = b.chrome.set_visible(true);
+        let sz = b.window.inner_size();
+        b.layout(sz.width, sz.height);
         b.window.set_focus();
-        b.open_tab(profile, &target, browser_arc);
+        #[cfg(windows)]
+        {
+            let _ = win32_ops::control_window(&b.window.hwnd().to_string(), "focus");
+        }
+        let is_default_start = url.trim().is_empty() || url.trim().eq_ignore_ascii_case("aither://start");
+        if !is_default_start || b.tabs.is_empty() {
+            b.open_tab(profile, &target, browser_arc);
+        } else {
+            b.sync_state(browser_arc);
+        }
         return;
     }
     if let Ok(nb) = spawn_native_browser(
