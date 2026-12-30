@@ -566,5 +566,93 @@ def test_tier_profiles_obsidian_amber_scrub_defaults_and_file_hygiene():
         "/api/packs-skills/action",
         "/api/platform/software-factory",
         "/api/platform/dispatch",
+        "/api/theme",
+        "/api/theme/darkglass.css",
     ):
         assert literal in hearth_src, f"Missing literal route {literal} in awnix-hearth-desktop"
+
+
+# ── 8. DarkGlass Theme Bridge (:47936 proxy + fallback) & Bundled .woff2 Fonts ─
+
+
+def test_darkglass_theme_bridge_and_woff2_fonts_on_both_daemons(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("AITHER_TEST_OFFLINE", "1")
+    br = _load("awnix_platform_bridge_theme_test", "awnix_platform_bridge.py")
+    hd = _load("awnix_hearth_theme_bridge_http_test", "awnix-hearth-desktop")
+    ud = _load("awnix_uprize_theme_bridge_http_test", "awnix-uprize-desktop")
+
+    # 1. Bundled OFL Inter & JetBrains Mono .woff2 fonts exist with valid wOF2 header
+    fonts_dir = LINUX_DIR / "hearth-web" / "fonts"
+    for fname in ("inter-var.woff2", "jetbrains-mono-var.woff2"):
+        fp = fonts_dir / fname
+        assert fp.is_file(), f"Missing bundled font {fp}"
+        raw_f = fp.read_bytes()
+        assert raw_f[:4] == b"wOF2" and len(raw_f) > 10000, f"Invalid wOF2 header in {fp}"
+
+    # 2. Pure bridge theme helpers: fallback, preset persistence, invalid preset rejection, live :47936 proxy
+    c_css, css_txt, css_src = br.get_darkglass_css(home=tmp_path)
+    assert c_css == 200 and css_src == "canonical-fallback"
+    assert "--dg-bg-deep: #07080b;" in css_txt
+    assert ':root[data-darkglass-theme="midnight-violet"]' in css_txt
+    assert ':root[data-darkglass-theme="fairies-frost"]' in css_txt
+    assert "#040303" not in css_txt.lower() and "#0a0605" not in css_txt.lower()
+
+    c_bad, r_bad = br.set_darkglass_theme("evil-preset-xyz", home=tmp_path)
+    assert c_bad == 400 and r_bad["ok"] is False
+
+    c_set, r_set = br.set_darkglass_theme("midnight-violet", home=tmp_path)
+    assert c_set == 200 and r_set["ok"] is True and r_set["preset"] == "midnight-violet"
+    c_get, r_get = br.get_darkglass_theme(home=tmp_path)
+    assert c_get == 200 and r_get["preset"] == "midnight-violet" and len(r_get["presets"]) == 8
+
+    # Mock live :47936 proxy path
+    c_live, r_live = br.get_darkglass_theme(
+        home=tmp_path,
+        probe_fn=lambda u, _t: (True, 200, {"theme": {"preset": "fairies-frost", "bg_deep": "#070b13", "accent": "#7dd3fc"}}, None),
+    )
+    assert c_live == 200 and r_live["source"] == "aither-desktop" and r_live["preset"] == "fairies-frost"
+
+    # 3. Live loopback HTTP on BOTH Hearth (:47942) and Uprize (:47940) including font/woff2 serving
+    hsrv = hd.HearthLocalWebServer(
+        web_dir=LINUX_DIR / "hearth-web",
+        port=0,
+        home=tmp_path,
+        state_path=tmp_path / "hearth-seed.json",
+        spaces_dir=tmp_path / "hearth-spaces",
+    )
+    hbase = hsrv.start()
+    try:
+        with urllib.request.urlopen(f"{hbase}api/theme/darkglass.css", timeout=4.0) as r_css:
+            assert r_css.status == 200
+            assert "text/css" in (r_css.headers.get("Content-Type") or "")
+            assert "--dg-accent:" in r_css.read().decode("utf-8")
+
+        c_t, r_t = _http_json(f"{hbase}api/theme")
+        assert c_t == 200 and r_t["ok"] is True and "aitherium-obsidian" in r_t["presets"]
+
+        c_p, r_p = _http_json(f"{hbase}api/theme", method="POST", body={"preset": "obsidian-blue"})
+        assert c_p == 200 and r_p["ok"] is True and r_p["preset"] == "obsidian-blue"
+
+        with urllib.request.urlopen(f"{hbase}fonts/inter-var.woff2", timeout=4.0) as r_f:
+            assert r_f.status == 200
+            assert "font/woff2" in (r_f.headers.get("Content-Type") or "")
+            assert r_f.read(4) == b"wOF2"
+    finally:
+        hsrv.stop()
+
+    usrv = ud.UprizeLocalWebServer(web_dir=None, port=0)
+    ubase = usrv.start()
+    try:
+        with urllib.request.urlopen(f"{ubase}api/theme/darkglass.css", timeout=4.0) as r_css2:
+            assert r_css2.status == 200
+            assert "text/css" in (r_css2.headers.get("Content-Type") or "")
+            assert "--dg-bg-deep:" in r_css2.read().decode("utf-8")
+
+        c_u, r_u = _http_json(f"{ubase}api/theme")
+        assert c_u == 200 and r_u["ok"] is True and "fairies-frost" in r_u["presets"]
+
+        c_up, r_up = _http_json(f"{ubase}api/theme", method="POST", body={"preset": "emerald-noir", "preview": True})
+        assert c_up == 200 and r_up["ok"] is True and r_up["preset"] == "emerald-noir"
+    finally:
+        usrv.stop()
+

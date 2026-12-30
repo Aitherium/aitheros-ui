@@ -1704,6 +1704,7 @@ PLATFORM_API_PREFIXES = (
     "/api/platform/",
     "/api/mcp/",
     "/api/packs-skills",
+    "/api/theme",
     "/api/openaw/",
     "/api/uprize/telemetry",
     "/api/uprize/triage",
@@ -3364,6 +3365,7 @@ def platform_route(
         "/api/packs-skills/action",
         "/api/platform/software-factory",
         "/api/platform/dispatch",
+        "/api/theme",
     ) or path.startswith("/api/mcp/decisions/"):
         bridge = _load_uprize_platform_bridge()
         if bridge is None:
@@ -4881,6 +4883,17 @@ class UprizeLocalWebServer:
                     self._send_json({"ok": False, "error": denied[1]}, code=denied[0], cors_origin="")
                     return True
                 query = urllib.parse.parse_qs(parsed.query or "", keep_blank_values=False)
+                if path == "/api/theme/darkglass.css":
+                    if method != "GET":
+                        self._send_json({"ok": False, "error": "method_not_allowed"}, code=405, cors_origin=cors)
+                        return True
+                    bridge = _load_uprize_platform_bridge()
+                    if bridge is None or not hasattr(bridge, "get_darkglass_css"):
+                        self._send_text("/* awnix_platform_bridge unavailable */\n", "text/css; charset=utf-8", code=503)
+                        return True
+                    code_css, css_txt, _src = bridge.get_darkglass_css()
+                    self._send_text(css_txt, "text/css; charset=utf-8", code=code_css)
+                    return True
                 if path == ZEROAUTHY_CALLBACK_PATH:
                     if method != "GET":
                         self._send_json({"ok": False, "error": "method_not_allowed"}, code=405, cors_origin="")
@@ -5172,6 +5185,14 @@ class UprizeLocalWebServer:
                     ctype = "text/css; charset=utf-8"
                 elif candidate.suffix == ".html":
                     ctype = "text/html; charset=utf-8"
+                elif candidate.suffix == ".woff2":
+                    ctype = "font/woff2"
+                elif candidate.suffix == ".woff":
+                    ctype = "font/woff"
+                elif candidate.suffix == ".ttf":
+                    ctype = "font/ttf"
+                elif candidate.suffix == ".svg":
+                    ctype = "image/svg+xml"
                 if candidate.suffix == ".html":
                     html_text = candidate.read_text(encoding="utf-8", errors="replace")
                     if 'id="btn-win-close"' not in html_text or 'id="awnix-modal"' not in html_text or "__awnixWinControlsInit" not in html_text:

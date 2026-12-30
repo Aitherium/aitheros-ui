@@ -5283,12 +5283,22 @@ class HearthLocalWebServer:
                     self._send_json(res_oa, code=code_oa)
                     return
 
+                if path_clean == "/api/theme/darkglass.css":
+                    bridge = _load_platform_bridge()
+                    if bridge is None or not hasattr(bridge, "get_darkglass_css"):
+                        self._send_text("/* awnix_platform_bridge unavailable */\n", content_type="text/css; charset=utf-8", code=503)
+                        return
+                    code_css, css_txt, _src = bridge.get_darkglass_css(home=outer.home)
+                    self._send_text(css_txt, content_type="text/css; charset=utf-8", code=code_css)
+                    return
+
                 if path_clean in (
                     "/api/platform/summary",
                     "/api/mcp/tools",
                     "/api/mcp/decisions",
                     "/api/packs-skills",
                     "/api/platform/software-factory",
+                    "/api/theme",
                 ):
                     bridge = _load_platform_bridge()
                     if bridge is None:
@@ -5393,6 +5403,14 @@ class HearthLocalWebServer:
                     ctype = "text/css; charset=utf-8"
                 elif candidate.suffix == ".html":
                     ctype = "text/html; charset=utf-8"
+                elif candidate.suffix == ".woff2":
+                    ctype = "font/woff2"
+                elif candidate.suffix == ".woff":
+                    ctype = "font/woff"
+                elif candidate.suffix == ".ttf":
+                    ctype = "font/ttf"
+                elif candidate.suffix == ".svg":
+                    ctype = "image/svg+xml"
                 raw = candidate.read_bytes()
                 if candidate.name in ("index.html", "hpc.html"):
                     raw = _inject_win_controls(raw.decode("utf-8", errors="replace")).encode("utf-8")
@@ -5776,6 +5794,7 @@ class HearthLocalWebServer:
                     "/api/mcp/call",
                     "/api/packs-skills/action",
                     "/api/platform/dispatch",
+                    "/api/theme",
                 ) or path_clean.startswith("/api/mcp/decisions/"):
                     bridge = _load_platform_bridge()
                     if bridge is None:

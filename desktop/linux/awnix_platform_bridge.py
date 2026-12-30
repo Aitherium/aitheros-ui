@@ -3293,6 +3293,361 @@ def dispatch_platform_action(
     }
 
 
+# ── Deliverable 7: Live DarkGlass Theme Bridge (:47936/theme & darkglass-themes.css) ──
+
+DARKGLASS_THEME_PRESETS: Dict[str, Dict[str, Any]] = {
+    "aitherium-obsidian": {
+        "preset": "aitherium-obsidian",
+        "bg_deep": "#07080b",
+        "bg_base": "#090b10",
+        "bg_surface": "#0c0e13",
+        "bg_elevated": "#141824",
+        "fg": "#f1f5f9",
+        "fg_dim": "#cbd5e1",
+        "muted": "#64748b",
+        "accent": "#38bdf8",
+        "accent_alt": "#8b5cf6",
+        "good": "#34d399",
+        "warn": "#f59e0b",
+        "urgent": "#f87171",
+        "border": "#1e2433",
+        "opacity": 0.94,
+        "radius": 10,
+        "is_light": False,
+    },
+    "aitherium-dark-glass": {
+        "preset": "aitherium-dark-glass",
+        "bg_deep": "#07080b",
+        "bg_base": "#090b10",
+        "bg_surface": "#0c0e13",
+        "bg_elevated": "#141824",
+        "fg": "#f1f5f9",
+        "fg_dim": "#cbd5e1",
+        "muted": "#64748b",
+        "accent": "#38bdf8",
+        "accent_alt": "#60a5fa",
+        "good": "#34d399",
+        "warn": "#f59e0b",
+        "urgent": "#f87171",
+        "border": "#1e2433",
+        "opacity": 0.94,
+        "radius": 10,
+        "is_light": False,
+    },
+    "obsidian-blue": {
+        "preset": "obsidian-blue",
+        "bg_deep": "#05070c",
+        "bg_base": "#0a0e18",
+        "bg_surface": "#141c2f",
+        "bg_elevated": "#1f2b45",
+        "fg": "#eef6ff",
+        "fg_dim": "#cbd8ee",
+        "muted": "#7d8aa8",
+        "accent": "#38bdf8",
+        "accent_alt": "#60a5fa",
+        "good": "#4ade80",
+        "warn": "#facc15",
+        "urgent": "#fb7185",
+        "border": "#1f2b45",
+        "opacity": 0.94,
+        "radius": 10,
+        "is_light": False,
+    },
+    "fairies-frost": {
+        "preset": "fairies-frost",
+        "bg_deep": "#070b13",
+        "bg_base": "#0a111d",
+        "bg_surface": "#0d1522",
+        "bg_elevated": "#142033",
+        "fg": "#edf6ff",
+        "fg_dim": "#9fbad6",
+        "muted": "#6885a6",
+        "accent": "#7dd3fc",
+        "accent_alt": "#93c5fd",
+        "good": "#6ee7b7",
+        "warn": "#fde047",
+        "urgent": "#fda4af",
+        "border": "#1d314d",
+        "opacity": 0.96,
+        "radius": 10,
+        "is_light": False,
+    },
+    "midnight-violet": {
+        "preset": "midnight-violet",
+        "bg_deep": "#090612",
+        "bg_base": "#110b21",
+        "bg_surface": "#22183d",
+        "bg_elevated": "#322456",
+        "fg": "#f3eeff",
+        "fg_dim": "#d5c8f0",
+        "muted": "#9384b8",
+        "accent": "#a855f7",
+        "accent_alt": "#ec4899",
+        "good": "#34d399",
+        "warn": "#fbbf24",
+        "urgent": "#f43f5e",
+        "border": "#322456",
+        "opacity": 0.92,
+        "radius": 12,
+        "is_light": False,
+    },
+    "emerald-noir": {
+        "preset": "emerald-noir",
+        "bg_deep": "#040d0a",
+        "bg_base": "#081713",
+        "bg_surface": "#122b24",
+        "bg_elevated": "#1c4036",
+        "fg": "#e8fff7",
+        "fg_dim": "#bce6d7",
+        "muted": "#78a698",
+        "accent": "#10b981",
+        "accent_alt": "#38bdf8",
+        "good": "#4ade80",
+        "warn": "#f59e0b",
+        "urgent": "#ef4444",
+        "border": "#1c4036",
+        "opacity": 0.93,
+        "radius": 10,
+        "is_light": False,
+    },
+    "hearth": {
+        "preset": "hearth",
+        "bg_deep": "#07080b",
+        "bg_base": "#0c0e14",
+        "bg_surface": "#13151a",
+        "bg_elevated": "#1b1f2a",
+        "fg": "#f8fafc",
+        "fg_dim": "#cbd5e1",
+        "muted": "#8b93a7",
+        "accent": "#f5a642",
+        "accent_alt": "#e07a5f",
+        "good": "#34d399",
+        "warn": "#ffcf5c",
+        "urgent": "#f87171",
+        "border": "#232836",
+        "opacity": 0.96,
+        "radius": 12,
+        "is_light": False,
+    },
+    "daylight": {
+        "preset": "daylight",
+        "bg_deep": "#eef2f6",
+        "bg_base": "#f8fafc",
+        "bg_surface": "#ffffff",
+        "bg_elevated": "#e2e8f0",
+        "fg": "#0f172a",
+        "fg_dim": "#334155",
+        "muted": "#64748b",
+        "accent": "#0284c7",
+        "accent_alt": "#7c3aed",
+        "good": "#16a34a",
+        "warn": "#d97706",
+        "urgent": "#dc2626",
+        "border": "#cbd5e1",
+        "opacity": 0.95,
+        "radius": 10,
+        "is_light": True,
+    },
+}
+
+_DESKTOP_THEME_URL = os.environ.get("AITHER_DESKTOP_URL", "http://127.0.0.1:47936").rstrip("/")
+
+
+def _bridge_theme_state_path(home: Optional[Path] = None) -> Path:
+    return _home_dir(home) / ".config" / "awnix" / "theme" / "bridge-theme.json"
+
+
+def _css_vars_block(selector: str, preset_name: str, th: Dict[str, Any]) -> str:
+    return (
+        f"{selector} {{\n"
+        f'  --dg-preset: "{preset_name}";\n'
+        f"  --dg-bg-deep: {th['bg_deep']};\n"
+        f"  --dg-bg-base: {th['bg_base']};\n"
+        f"  --dg-bg-surface: {th['bg_surface']};\n"
+        f"  --dg-bg-elevated: {th['bg_elevated']};\n"
+        f"  --dg-fg: {th['fg']};\n"
+        f"  --dg-fg-dim: {th['fg_dim']};\n"
+        f"  --dg-muted: {th['muted']};\n"
+        f"  --dg-accent: {th['accent']};\n"
+        f"  --dg-accent-alt: {th['accent_alt']};\n"
+        f"  --dg-good: {th['good']};\n"
+        f"  --dg-warn: {th['warn']};\n"
+        f"  --dg-urgent: {th['urgent']};\n"
+        f"  --dg-border: {th['border']};\n"
+        f"  --dg-opacity: {th['opacity']};\n"
+        f"  --dg-radius: {int(th['radius'])}px;\n"
+        f"}}\n"
+    )
+
+
+def render_darkglass_css(preset: str = "aitherium-obsidian", theme: Optional[Dict[str, Any]] = None) -> str:
+    """Render canonical DarkGlass --dg-* CSS tokens + per-preset data-darkglass-theme selectors."""
+    p_name = preset if preset in DARKGLASS_THEME_PRESETS else "aitherium-obsidian"
+    active = dict(DARKGLASS_THEME_PRESETS[p_name])
+    if isinstance(theme, dict):
+        for k in active:
+            if k in theme and theme[k] is not None:
+                active[k] = theme[k]
+    parts = [
+        "/* Canonical Aitherium DarkGlass theme tokens (awnix_platform_bridge) */\n",
+        _css_vars_block(":root", p_name, active),
+    ]
+    for pid, ptoks in DARKGLASS_THEME_PRESETS.items():
+        parts.append(_css_vars_block(f':root[data-darkglass-theme="{pid}"]', pid, ptoks))
+    return "\n".join(parts)
+
+
+def _read_local_saved_theme(home: Optional[Path] = None) -> Tuple[str, Dict[str, Any]]:
+    h = _home_dir(home)
+    for cand in (_bridge_theme_state_path(h), h / ".config" / "awnix" / "theme" / "darkglass-live.json"):
+        doc = _read_json_file(cand, None)
+        if isinstance(doc, dict):
+            raw_p = str(doc.get("preset") or "").strip().lower()
+            if raw_p in DARKGLASS_THEME_PRESETS:
+                return raw_p, copy.deepcopy(DARKGLASS_THEME_PRESETS[raw_p])
+    return "aitherium-obsidian", copy.deepcopy(DARKGLASS_THEME_PRESETS["aitherium-obsidian"])
+
+
+def get_darkglass_css(
+    *,
+    home: Optional[Path] = None,
+    desktop_url: str = _DESKTOP_THEME_URL,
+    fetcher: Optional[Callable[[str, float], Tuple[bool, str]]] = None,
+) -> Tuple[int, str, str]:
+    """Return (status_code, css_text, source) for GET /api/theme/darkglass.css."""
+    h = _home_dir(home)
+    preset_blocks = "\n".join(
+        _css_vars_block(f':root[data-darkglass-theme="{pid}"]', pid, ptoks)
+        for pid, ptoks in DARKGLASS_THEME_PRESETS.items()
+    )
+    url = f"{desktop_url.rstrip('/')}/darkglass-themes.css"
+    if fetcher is not None:
+        ok, css_body = fetcher(url, PROBE_TIMEOUT_S)
+        if ok and css_body.strip():
+            out = css_body if "data-darkglass-theme=" in css_body else f"{css_body.rstrip()}\n\n{preset_blocks}"
+            return 200, out, "aither-desktop"
+    elif not _is_test_offline():
+        try:
+            req = urllib.request.Request(url, headers={"Accept": "text/css", "User-Agent": "awnix-platform-bridge/1.0"})
+            with urllib.request.urlopen(req, timeout=PROBE_TIMEOUT_S) as resp:
+                if getattr(resp, "status", 200) == 200:
+                    css_body = resp.read(262144).decode("utf-8", errors="replace")
+                    if "--dg-" in css_body:
+                        out = css_body if "data-darkglass-theme=" in css_body else f"{css_body.rstrip()}\n\n{preset_blocks}"
+                        return 200, out, "aither-desktop"
+        except Exception:
+            pass
+
+    local_css = h / ".config" / "awnix" / "theme" / "darkglass-themes.css"
+    if local_css.is_file():
+        try:
+            txt = local_css.read_text(encoding="utf-8", errors="replace")
+            if "--dg-" in txt:
+                out = txt if "data-darkglass-theme=" in txt else f"{txt.rstrip()}\n\n{preset_blocks}"
+                return 200, out, "local-file"
+        except OSError:
+            pass
+
+    saved_preset, saved_theme = _read_local_saved_theme(home=h)
+    return 200, render_darkglass_css(saved_preset, saved_theme), "canonical-fallback"
+
+
+def get_darkglass_theme(
+    *,
+    home: Optional[Path] = None,
+    desktop_url: str = _DESKTOP_THEME_URL,
+    probe_fn: Optional[Callable[[str, float], Tuple[bool, int, Dict[str, Any], Optional[str]]]] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    """Proxy GET /api/theme to aither-desktop (:47936/theme) with canonical local fallback."""
+    h = _home_dir(home)
+    url = f"{desktop_url.rstrip('/')}/theme"
+    if probe_fn is not None:
+        ok, _code, data, _err = probe_fn(url, PROBE_TIMEOUT_S)
+    elif not _is_test_offline():
+        ok, _code, data, _err = _http_probe_json(url, timeout=PROBE_TIMEOUT_S)
+    else:
+        ok, data = False, {}
+
+    if ok and isinstance(data, dict) and isinstance(data.get("theme"), dict):
+        clean = _scrub_secrets(data)
+        th = dict(clean["theme"])
+        preset = str(th.get("preset") or "aitherium-obsidian").strip().lower()
+        merged_presets = copy.deepcopy(DARKGLASS_THEME_PRESETS)
+        if isinstance(clean.get("presets"), dict):
+            for k, v in clean["presets"].items():
+                if k in merged_presets and isinstance(v, dict) and k != "hearth":
+                    merged_presets[k] = {**merged_presets[k], **v, "preset": k}
+        return 200, {
+            "ok": True,
+            "source": "aither-desktop",
+            "preset": preset,
+            "theme": th,
+            "presets": merged_presets,
+        }
+
+    saved_preset, saved_theme = _read_local_saved_theme(home=h)
+    return 200, {
+        "ok": True,
+        "source": "local-fallback",
+        "preset": saved_preset,
+        "theme": saved_theme,
+        "presets": copy.deepcopy(DARKGLASS_THEME_PRESETS),
+    }
+
+
+def set_darkglass_theme(
+    preset: str,
+    *,
+    preview: bool = False,
+    home: Optional[Path] = None,
+    desktop_url: str = _DESKTOP_THEME_URL,
+    post_fn: Optional[Callable[[str, Dict[str, Any], float], Tuple[bool, int, Dict[str, Any], Optional[str]]]] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    """Apply an allowlisted DarkGlass theme preset via :47936/theme with graceful local fallback."""
+    h = _home_dir(home)
+    p_name = str(preset or "").strip().lower()
+    if p_name not in DARKGLASS_THEME_PRESETS:
+        return 400, {
+            "ok": False,
+            "error": "invalid_theme_preset",
+            "valid": sorted(DARKGLASS_THEME_PRESETS.keys()),
+        }
+
+    toks = copy.deepcopy(DARKGLASS_THEME_PRESETS[p_name])
+    payload = {"preset": p_name, "preview": bool(preview)}
+    url = f"{desktop_url.rstrip('/')}/theme"
+
+    upstream_ok = False
+    upstream_theme: Optional[Dict[str, Any]] = None
+    if post_fn is not None:
+        ok, _code, data, _err = post_fn(url, payload, PROBE_TIMEOUT_S)
+        if ok and isinstance(data, dict):
+            upstream_ok = True
+            if isinstance(data.get("theme"), dict):
+                upstream_theme = _scrub_secrets(dict(data["theme"]))
+    elif not _is_test_offline():
+        ok, _code, data, _err = _http_probe_json(url, method="POST", payload=payload, timeout=PROBE_TIMEOUT_S)
+        if ok and isinstance(data, dict):
+            upstream_ok = True
+            if isinstance(data.get("theme"), dict):
+                upstream_theme = _scrub_secrets(dict(data["theme"]))
+
+    if not preview:
+        try:
+            _atomic_write_json(_bridge_theme_state_path(h), {"preset": p_name, "updated_at": round(time.time(), 2)})
+        except OSError:
+            pass
+
+    return 200, {
+        "ok": True,
+        "source": "aither-desktop" if upstream_ok else "local-fallback",
+        "preset": p_name,
+        "theme": upstream_theme or toks,
+        "applied": True,
+        "preview": bool(preview),
+    }
+
+
 # ── Unified HTTP Router Entry Point (Mounted by Hearth :47942 & Uprize :47940) ──
 
 BRIDGE_ROUTE_PATHS: Tuple[str, ...] = (
@@ -3306,6 +3661,8 @@ BRIDGE_ROUTE_PATHS: Tuple[str, ...] = (
     "/api/packs-skills/action",
     "/api/platform/software-factory",
     "/api/platform/dispatch",
+    "/api/theme",
+    "/api/theme/darkglass.css",
 )
 
 
@@ -3451,6 +3808,16 @@ def dispatch_bridge_http(
             script_dir=script_dir,
             spawner=spawner,
             probe_fn=probe_fn,
+        )
+
+    if p == "/api/theme" and m == "GET":
+        return get_darkglass_theme(home=home, probe_fn=probe_fn)
+
+    if p == "/api/theme" and m == "POST":
+        return set_darkglass_theme(
+            str(b.get("preset") or ""),
+            preview=bool(b.get("preview", False)),
+            home=home,
         )
 
     return None

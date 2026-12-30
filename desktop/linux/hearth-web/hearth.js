@@ -7309,15 +7309,15 @@
       winEl.innerHTML = `
         <header class="in-os-win-head">
           <div class="in-os-win-head-left">
-            <button type="button" class="win-ctl-btn" data-win-back="${escapeHtml(winId)}">← Back</button>
+            <button type="button" class="win-ctl-btn" data-win-back="${escapeHtml(winId)}" title="Back">←</button>
             <strong class="win-title">${escapeHtml(opts.title || meta.title)}</strong>
             <span class="win-badge" data-win-badge>${escapeHtml(meta.badge)}</span>
           </div>
           <div class="in-os-win-head-right">
-            ${showPopout ? `<button type="button" class="win-ctl-btn win-ctl-popout" data-win-popout="${escapeHtml(winId)}">Pop out native ↗</button>` : ""}
+            ${showPopout ? `<button type="button" class="win-ctl-btn win-ctl-popout" data-win-popout="${escapeHtml(winId)}">Native ↗</button>` : ""}
             <button type="button" class="win-ctl-btn" data-win-min="${escapeHtml(winId)}" title="Minimize window">—</button>
             <button type="button" class="win-ctl-btn" data-win-max="${escapeHtml(winId)}" title="Maximize window">□</button>
-            <button type="button" class="win-ctl-btn win-ctl-close" data-win-close="${escapeHtml(winId)}" title="Close window">✕</button>
+            <button type="button" class="win-ctl-btn win-ctl-close" data-win-close="${escapeHtml(winId)}" title="Close window">×</button>
           </div>
         </header>
         <div class="in-os-win-body" data-win-body></div>
@@ -7335,25 +7335,67 @@
   async function mountInOsWindowContent(winId, bodyEl, badgeEl, opts = {}) {
     if (!bodyEl) return;
 
-    // ─── HomeOS: Family Hearth (Ask & Search, Chat, Feed, Spaces, Guide) ───
+    // ─── HomeOS: Family Hearth (Ask & Search, Chat, Feed, Spaces, Guide — Zero Empty Voids) ───
     if (winId === "family-hearth") {
       const sub = inOsWmState.subtabs[winId] || opts.subtab || "ask";
       inOsWmState.subtabs[winId] = sub;
+      const fhStarters = sub === "guide"
+        ? [
+            "Back up family photos safely to local storage",
+            "Organize monthly bills and recurring subscriptions",
+            "Set up a calm evening routine without phone notifications",
+            "Plan a weekend family day trip with packing list",
+          ]
+        : [
+            "Plan three quick healthy weeknight dinners",
+            "Summarize today's key science & world news",
+            "Compare best local-first home Wi-Fi mesh routers",
+            "Draft a kind thank-you note to a neighbor",
+          ];
       bodyEl.innerHTML = `
-        <div class="win-tabs">
-          <button type="button" class="win-tab-btn${sub === "ask" ? " active" : ""}" data-fh-tab="ask">✦ Ask &amp; Search</button>
-          <button type="button" class="win-tab-btn${sub === "chat" ? " active" : ""}" data-fh-tab="chat">💬 Chat</button>
-          <button type="button" class="win-tab-btn${sub === "feed" ? " active" : ""}" data-fh-tab="feed">◈ Feed</button>
-          <button type="button" class="win-tab-btn${sub === "spaces" ? " active" : ""}" data-fh-tab="spaces">⊞ Spaces</button>
-          <button type="button" class="win-tab-btn${sub === "guide" ? " active" : ""}" data-fh-tab="guide">◎ Guide</button>
+        <div class="dg-telemetry-strip">
+          <div class="dg-telemetry-metrics">
+            <span>HOMEOS · <strong>FAMILY HEARTH</strong></span>
+            <span>·</span>
+            <span>GOBBONET PRIVATE COMPANION</span>
+          </div>
+          <span class="dg-status-inline"><span class="dg-dot ok"></span>${isRemoteWebRuntime() ? "openaw web" : "100% local · $0"}</span>
         </div>
-        <form class="win-row" data-fh-form autocomplete="off">
-          <input class="win-input" style="flex:1 1 auto" data-fh-input type="text" value="${escapeHtml(opts.initialQuery || "")}" placeholder="${escapeHtml(
-            sub === "chat" ? "Chat with Family Hearth…" : sub === "spaces" ? "Describe a new space to grow…" : sub === "guide" ? "What would you like help doing step by step?" : "Ask anything or search OpenAW & local spaces…"
-          )}" />
-          <button type="submit" class="win-btn">${sub === "chat" ? "Send" : sub === "spaces" ? "+ Grow" : sub === "feed" ? "Refresh" : "Go"}</button>
-        </form>
-        <div class="win-list" data-fh-results></div>
+        <div class="win-tabs">
+          <button type="button" class="win-tab-btn${sub === "ask" ? " active" : ""}" data-fh-tab="ask">Ask &amp; Search</button>
+          <button type="button" class="win-tab-btn${sub === "chat" ? " active" : ""}" data-fh-tab="chat">Chat</button>
+          <button type="button" class="win-tab-btn${sub === "feed" ? " active" : ""}" data-fh-tab="feed">Feed</button>
+          <button type="button" class="win-tab-btn${sub === "spaces" ? " active" : ""}" data-fh-tab="spaces">Spaces</button>
+          <button type="button" class="win-tab-btn${sub === "guide" ? " active" : ""}" data-fh-tab="guide">Guide</button>
+        </div>
+        ${(sub === "ask" || sub === "guide") ? `
+          <div class="homeos-split">
+            <div class="homeos-panel">
+              <span class="homeos-eyebrow">${sub === "guide" ? "Guided Walkthroughs" : "Quick Starters"}</span>
+              <div class="homeos-suggest-list">
+                ${fhStarters.map((s) => `<button type="button" class="homeos-suggest-btn" data-fh-pick="${escapeHtml(s)}"><span>${escapeHtml(s)}</span><span class="homeos-suggest-arrow">↵</span></button>`).join("")}
+              </div>
+            </div>
+            <div class="homeos-panel">
+              <span class="homeos-eyebrow">${sub === "guide" ? "Step-by-Step Safe Guide" : "Ask &amp; Local Search"}</span>
+              <form class="win-row" data-fh-form autocomplete="off">
+                <input class="win-input" style="flex:1 1 auto" data-fh-input type="text" value="${escapeHtml(opts.initialQuery || "")}" placeholder="${escapeHtml(
+                  sub === "guide" ? "What would you like help doing step by step?" : "Ask anything or search OpenAW & local spaces…"
+                )}" />
+                <button type="submit" class="win-btn">Go</button>
+              </form>
+              <div class="dg-table" data-fh-results></div>
+            </div>
+          </div>
+        ` : `
+          <form class="win-row" data-fh-form autocomplete="off">
+            <input class="win-input" style="flex:1 1 auto" data-fh-input type="text" value="${escapeHtml(opts.initialQuery || "")}" placeholder="${escapeHtml(
+              sub === "chat" ? "Chat with Family Hearth…" : sub === "spaces" ? "Describe a new space to grow…" : "Filter or refresh your HomeOS feed…"
+            )}" />
+            <button type="submit" class="win-btn">${sub === "chat" ? "Send" : sub === "spaces" ? "+ Grow" : "Refresh"}</button>
+          </form>
+          <div class="dg-table" data-fh-results></div>
+        `}
       `;
       bodyEl.querySelectorAll("[data-fh-tab]").forEach((btn) => {
         btn.addEventListener("click", () => {
@@ -7366,20 +7408,20 @@
       const renderFh = async (qText = "") => {
         if (sub === "ask" || sub === "guide") {
           if (!qText) {
-            resEl.innerHTML = `<div class="win-list-item"><strong>${sub === "guide" ? "◎ Step-by-Step Safe Guide" : "✦ HomeOS Ask &amp; Search"}</strong><span>Ask any question, research a topic, or search your local spaces right inside HomeOS.</span></div>`;
+            resEl.innerHTML = `<div class="dg-row" style="grid-template-columns:1fr"><div class="dg-row-main"><span class="dg-row-name" style="font-family:var(--font-sans)">${sub === "guide" ? "Step-by-Step Safe Guide" : "HomeOS Ask &amp; Search"}</span><span class="dg-row-desc">Choose a quick starter on the left or ask any question above — stays private on your device.</span></div></div>`;
             return;
           }
-          resEl.innerHTML = `<div class="win-list-item"><span>Thinking &amp; searching…</span></div>`;
+          resEl.innerHTML = `<div class="dg-row" style="grid-template-columns:1fr"><span class="dg-row-desc">Thinking &amp; searching…</span></div>`;
           let res = isRemoteWebRuntime() ? { ok: false, offline: true } : await api("/api/openaw/ask", { method: "POST", body: JSON.stringify({ query: qText }) });
           if (!res || res.offline || res.ok === false) {
             res = await askRemoteOrParentAi(sub === "guide" ? `Give clear beginner-friendly step-by-step guidance for: ${qText}` : qText, { mode: sub, needWebSearch: true });
           }
           const blocks = [];
-          if (res && res.answer) blocks.push(`<div class="win-list-item"><strong>✦ ${escapeHtml(res.engine || "HomeOS")}</strong><span style="white-space:pre-wrap">${escapeHtml(res.answer)}</span></div>`);
+          if (res && res.answer) blocks.push(`<div class="dg-row" style="grid-template-columns:1fr"><div class="dg-row-main"><span class="dg-row-name" style="font-family:var(--font-sans)">${escapeHtml(res.engine || "HomeOS")}</span><span style="white-space:pre-wrap;font-size:12.5px;line-height:1.5;color:var(--dg-fg-dim)">${escapeHtml(res.answer)}</span></div></div>`);
           (res && Array.isArray(res.results) ? res.results : []).forEach((r) => {
-            blocks.push(`<div class="win-list-item"><strong>${escapeHtml(r.title || "Source")}</strong><span>${escapeHtml(r.snippet || r.url || "")}</span></div>`);
+            blocks.push(`<div class="dg-row" style="grid-template-columns:1fr"><div class="dg-row-main"><span class="dg-row-name" style="font-family:var(--font-sans)">${escapeHtml(r.title || "Source")}</span><span class="dg-row-desc">${escapeHtml(r.snippet || r.url || "")}</span></div></div>`);
           });
-          resEl.innerHTML = blocks.join("") || `<div class="win-list-item"><span>No answer returned right now.</span></div>`;
+          resEl.innerHTML = blocks.join("") || `<div class="dg-row" style="grid-template-columns:1fr"><span class="dg-row-desc">No answer returned right now.</span></div>`;
         } else if (sub === "chat") {
           if (inOsWmState.chatHistory.length === 0) {
             inOsWmState.chatHistory = lsGetJson("hearth.homeos.chat", []);
@@ -7387,7 +7429,7 @@
           if (qText) {
             inOsWmState.chatHistory.push({ role: "user", content: qText });
             lsSetJson("hearth.homeos.chat", inOsWmState.chatHistory.slice(-24));
-            resEl.innerHTML = inOsWmState.chatHistory.map((m) => `<div class="win-list-item"><strong>${escapeHtml(m.role === "user" ? "You" : (m.model || "HomeOS"))}</strong><span style="white-space:pre-wrap">${escapeHtml(m.content)}</span></div>`).join("") + `<div class="win-list-item"><span>Replying…</span></div>`;
+            resEl.innerHTML = inOsWmState.chatHistory.map((m) => `<div class="dg-row" style="grid-template-columns:1fr"><div class="dg-row-main"><span class="dg-row-name" style="font-family:var(--font-sans)">${escapeHtml(m.role === "user" ? "You" : (m.model || "HomeOS"))}</span><span style="white-space:pre-wrap;font-size:12.5px;color:var(--dg-fg-dim)">${escapeHtml(m.content)}</span></div></div>`).join("") + `<div class="dg-row" style="grid-template-columns:1fr"><span class="dg-row-desc">Replying…</span></div>`;
             let res = isRemoteWebRuntime() ? { ok: false, offline: true } : await api("/api/openaw/chat", { method: "POST", body: JSON.stringify({ message: qText, history: inOsWmState.chatHistory.slice(-6) }) });
             if (!res || res.offline || res.ok === false) {
               const aiRes = await askRemoteOrParentAi(qText, { mode: "chat", needWebSearch: true });
@@ -7396,9 +7438,9 @@
             inOsWmState.chatHistory.push({ role: "assistant", content: res.reply || res.answer || "Ready.", model: res.model || "HomeOS" });
             lsSetJson("hearth.homeos.chat", inOsWmState.chatHistory.slice(-24));
           }
-          resEl.innerHTML = inOsWmState.chatHistory.map((m) => `<div class="win-list-item"><strong>${escapeHtml(m.role === "user" ? "You" : (m.model || "HomeOS"))}</strong><span style="white-space:pre-wrap">${escapeHtml(m.content)}</span></div>`).join("") || `<div class="win-list-item"><span>Start a conversation in HomeOS Chat — messages persist locally and route through $0 local or OpenAW.</span></div>`;
+          resEl.innerHTML = inOsWmState.chatHistory.map((m) => `<div class="dg-row" style="grid-template-columns:1fr"><div class="dg-row-main"><span class="dg-row-name" style="font-family:var(--font-sans)">${escapeHtml(m.role === "user" ? "You" : (m.model || "HomeOS"))}</span><span style="white-space:pre-wrap;font-size:12.5px;color:var(--dg-fg-dim)">${escapeHtml(m.content)}</span></div></div>`).join("") || `<div class="dg-row" style="grid-template-columns:1fr"><span class="dg-row-desc">Start a conversation in HomeOS Chat — messages persist locally and route through $0 local or OpenAW.</span></div>`;
         } else if (sub === "feed") {
-          resEl.innerHTML = `<div class="win-list-item"><span>Loading feed…</span></div>`;
+          resEl.innerHTML = `<div class="dg-row" style="grid-template-columns:1fr"><span class="dg-row-desc">Loading feed…</span></div>`;
           let items = [];
           if (!isRemoteWebRuntime()) {
             const res = await api("/api/openaw/feed");
@@ -7417,7 +7459,7 @@
               }
             }
           }
-          resEl.innerHTML = items.map((it) => `<div class="win-list-item"><strong>${escapeHtml(it.title || "Feed")}</strong><small>${escapeHtml(it.author || "openaw")} · ${escapeHtml(it.kind || "item")}</small><span>${escapeHtml(it.body || "")}</span></div>`).join("") || `<div class="win-list-item"><span>No feed items yet — try creating a Space or asking a question.</span></div>`;
+          resEl.innerHTML = items.map((it) => `<div class="dg-row" style="grid-template-columns:minmax(0,1fr) auto"><div class="dg-row-main"><span class="dg-row-name" style="font-family:var(--font-sans)">${escapeHtml(it.title || "Feed")}</span><span class="dg-row-desc">${escapeHtml(it.body || "")}</span></div><span class="dg-row-meta">${escapeHtml(it.author || "openaw")} · ${escapeHtml(it.kind || "item")}</span></div>`).join("") || `<div class="dg-row" style="grid-template-columns:1fr"><span class="dg-row-desc">No feed items yet — try creating a Space or asking a question.</span></div>`;
         } else if (sub === "spaces") {
           if (qText) await growFromPrompt(qText);
           let localCards = [...(state.cards || [])];
@@ -7435,11 +7477,18 @@
             const pub = await fetch(`${OPENAW_WEB_ORIGIN}/api/spaces?limit=12`).then((r) => (r.ok ? r.json() : null)).catch(() => null);
             if (pub && Array.isArray(pub.spaces)) remoteSpaces = pub.spaces;
           }
-          const blocks = localCards.map((sp) => `<div class="win-list-item"><strong>✿ ${escapeHtml(sp.title || "Space")}</strong><span>${escapeHtml(sp.summary || sp.prompt || "")}</span></div>`);
-          remoteSpaces.forEach((sp) => blocks.push(`<div class="win-list-item"><strong>⊞ ${escapeHtml(sp.display_name || sp.handle || "Space")}</strong><span>@${escapeHtml(sp.handle || "")}</span></div>`));
-          resEl.innerHTML = blocks.join("") || `<div class="win-list-item"><span>Describe a new space above to grow it right inside HomeOS.</span></div>`;
+          const blocks = localCards.map((sp) => `<div class="dg-row" style="grid-template-columns:minmax(0,1fr) auto"><div class="dg-row-main"><span class="dg-row-name" style="font-family:var(--font-sans)">${escapeHtml(sp.title || "Space")}</span><span class="dg-row-desc">${escapeHtml(sp.summary || sp.prompt || "")}</span></div><span class="dg-row-meta">local space</span></div>`);
+          remoteSpaces.forEach((sp) => blocks.push(`<div class="dg-row" style="grid-template-columns:minmax(0,1fr) auto"><div class="dg-row-main"><span class="dg-row-name" style="font-family:var(--font-sans)">${escapeHtml(sp.display_name || sp.handle || "Space")}</span></div><span class="dg-row-meta">@${escapeHtml(sp.handle || "")}</span></div>`));
+          resEl.innerHTML = blocks.join("") || `<div class="dg-row" style="grid-template-columns:1fr"><span class="dg-row-desc">Describe a new space above to grow it right inside HomeOS.</span></div>`;
         }
       };
+      bodyEl.querySelectorAll("[data-fh-pick]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const picked = btn.dataset.fhPick || "";
+          if (inpEl) inpEl.value = picked;
+          renderFh(picked);
+        });
+      });
       bodyEl.querySelector("[data-fh-form]").addEventListener("submit", (ev) => {
         ev.preventDefault();
         const val = (inpEl && inpEl.value.trim()) || "";
@@ -7456,8 +7505,8 @@
       inOsWmState.subtabs[winId] = sub;
       bodyEl.innerHTML = `
         <div class="win-tabs">
-          <button type="button" class="win-tab-btn${sub === "mail" ? " active" : ""}" data-pm-tab="mail">✉ Mail Inbox &amp; Compose</button>
-          <button type="button" class="win-tab-btn${sub === "messages" ? " active" : ""}" data-pm-tab="messages">💬 Personal Messages</button>
+          <button type="button" class="win-tab-btn${sub === "mail" ? " active" : ""}" data-pm-tab="mail">Mail Inbox &amp; Compose</button>
+          <button type="button" class="win-tab-btn${sub === "messages" ? " active" : ""}" data-pm-tab="messages">Personal Messages</button>
         </div>
         <div data-pm-pane></div>
       `;
@@ -7495,7 +7544,7 @@
           }
           const rows = [
             ...sent.slice(-10).reverse().map((m) => `<div class="win-list-item"><strong>↗ To: ${escapeHtml(m.to || "")} · ${escapeHtml(m.subject || "")}</strong><span>${escapeHtml(m.body || "")}</span></div>`),
-            ...inbox.slice(0, 10).map((m) => `<div class="win-list-item"><strong>📥 ${escapeHtml(m.subject || "(No Subject)")}</strong><small>${escapeHtml(m.from || "Inbox")}</small><span>${escapeHtml(m.snippet || m.body || "")}</span></div>`),
+            ...inbox.slice(0, 10).map((m) => `<div class="win-list-item"><strong>↙ ${escapeHtml(m.subject || "(No Subject)")}</strong><small>${escapeHtml(m.from || "Inbox")}</small><span>${escapeHtml(m.snippet || m.body || "")}</span></div>`),
           ];
           listEl.innerHTML = rows.join("") || `<div class="win-list-item"><span>No messages yet — compose a note on the left.</span></div>`;
         };
@@ -7567,14 +7616,14 @@
         <div class="win-split">
           <div class="win-pane">
             <div class="win-row" style="justify-content:space-between">
-              <strong>✎ Personal Notes</strong>
+              <strong class="homeos-eyebrow">Personal Notes</strong>
               <button type="button" class="win-btn" data-nc-nmodal>+ New Note</button>
             </div>
             <div class="win-list" data-nc-nlist></div>
           </div>
           <div class="win-pane">
             <div class="win-row" style="justify-content:space-between">
-              <strong>📅 Family Calendar</strong>
+              <strong class="homeos-eyebrow">Family Calendar</strong>
               <button type="button" class="win-btn" data-nc-cmodal>+ New Event</button>
             </div>
             <div class="win-list" data-nc-clist></div>
@@ -7752,13 +7801,21 @@
     // ─── HomeOS: Files & Homestead ───
     if (winId === "files-homestead") {
       bodyEl.innerHTML = `
-        <div class="win-split">
-          <div class="win-pane">
-            <strong>▤ Homestead Files</strong>
-            <div class="win-list" data-fh-filelist></div>
+        <div class="dg-telemetry-strip">
+          <div class="dg-telemetry-metrics">
+            <span>HOMEOS · <strong>HOMESTEAD VAULT</strong></span>
+            <span>·</span>
+            <span>LOCAL ENCRYPTED STORAGE</span>
           </div>
-          <div class="win-pane">
-            <strong>Create / Edit File</strong>
+          <span class="dg-status-inline"><span class="dg-dot ok"></span>${isRemoteWebRuntime() ? "browser vault" : "on-device"}</span>
+        </div>
+        <div class="homeos-split">
+          <div class="homeos-panel">
+            <span class="homeos-eyebrow">Homestead Files</span>
+            <div class="dg-table" data-fh-filelist></div>
+          </div>
+          <div class="homeos-panel">
+            <span class="homeos-eyebrow">Create &amp; Edit Document</span>
             <input class="win-input" data-fh-fname placeholder="filename.md (e.g. home-checklist.md)" />
             <textarea class="win-code-editor" data-fh-fcontent placeholder="File contents…"></textarea>
             <div class="win-row">
@@ -7778,11 +7835,14 @@
         }
         const fList = bodyEl.querySelector("[data-fh-filelist]");
         fList.innerHTML = files.map((f) => `
-          <button type="button" class="win-list-item" style="text-align:left;cursor:pointer" data-fh-openfile="${escapeHtml(f.name)}">
-            <strong>📄 ${escapeHtml(f.name)}</strong>
-            <small>${Number(f.size_bytes || (f.content || "").length).toLocaleString()} bytes · ${escapeHtml(f.location || "Homestead")}</small>
-          </button>
-        `).join("");
+          <div class="dg-row" style="grid-template-columns:minmax(0,1fr) auto;cursor:pointer" data-fh-openfile="${escapeHtml(f.name)}">
+            <div class="dg-row-main">
+              <span class="dg-row-name">${escapeHtml(f.name)}</span>
+              <span class="dg-row-desc">${Number(f.size_bytes || (f.content || "").length).toLocaleString()} B · ${escapeHtml(f.location || "Homestead")}</span>
+            </div>
+            <span class="dg-row-act">Open ↵</span>
+          </div>
+        `).join("") || `<div class="dg-row" style="grid-template-columns:1fr"><span class="dg-row-desc">No files yet — save a document on the right.</span></div>`;
         fList.querySelectorAll("[data-fh-openfile]").forEach((b) => b.addEventListener("click", async () => {
           const name = b.dataset.fhOpenfile;
           bodyEl.querySelector("[data-fh-fname]").value = name;
@@ -7821,11 +7881,19 @@
       const sub = inOsWmState.subtabs[winId] || opts.subtab || "sound";
       inOsWmState.subtabs[winId] = sub;
       bodyEl.innerHTML = `
-        <div class="win-tabs">
-          <button type="button" class="win-tab-btn${sub === "sound" ? " active" : ""}" data-ms-tab="sound">◎ Ambient Sound &amp; Calm</button>
-          <button type="button" class="win-tab-btn${sub === "photos" ? " active" : ""}" data-ms-tab="photos">▤ Photos &amp; Media Preview</button>
+        <div class="dg-telemetry-strip">
+          <div class="dg-telemetry-metrics">
+            <span>HOMEOS · <strong>MEDIA &amp; AMBIENT AUDIO</strong></span>
+            <span>·</span>
+            <span>LOCAL WEBAUDIO SYNTH</span>
+          </div>
+          <span class="dg-status-inline"><span class="dg-dot ok"></span>zero telemetry</span>
         </div>
-        <div data-ms-pane></div>
+        <div class="win-tabs">
+          <button type="button" class="win-tab-btn${sub === "sound" ? " active" : ""}" data-ms-tab="sound">Ambient Sound &amp; Calm</button>
+          <button type="button" class="win-tab-btn${sub === "photos" ? " active" : ""}" data-ms-tab="photos">Photos &amp; Media Preview</button>
+        </div>
+        <div data-ms-pane style="display:flex;flex-direction:column;flex:1 1 auto;min-height:0"></div>
       `;
       bodyEl.querySelectorAll("[data-ms-tab]").forEach((b) => b.addEventListener("click", () => {
         inOsWmState.subtabs[winId] = b.dataset.msTab;
@@ -7833,21 +7901,46 @@
       }));
       const pane = bodyEl.querySelector("[data-ms-pane]");
       if (sub === "sound") {
+        const audioStarters = [
+          "Deep work lo-fi & ambient acoustic albums",
+          "Science & engineering weekly podcasts",
+          "Calm classical piano for evening reading",
+          "History & craft long-form documentaries",
+        ];
         pane.innerHTML = `
-          <div class="win-pane">
-            <strong>Calm Hearth &amp; Focus Soundscape (Local WebAudio)</strong>
-            <div class="win-row">
-              <button type="button" class="win-btn" data-sound-play="hearth">▶ Warm Hearth Drone</button>
-              <button type="button" class="win-btn" data-sound-play="rain">▶ Soft Rain</button>
-              <button type="button" class="win-btn win-btn-ghost" data-sound-stop>■ Stop Audio</button>
+          <div class="homeos-split">
+            <div class="homeos-panel">
+              <span class="homeos-eyebrow">Local Soundscape Generator</span>
+              <div class="win-row">
+                <button type="button" class="win-btn" data-sound-play="hearth">Warm Hearth</button>
+                <button type="button" class="win-btn win-btn-ghost" data-sound-play="rain">Soft Rain</button>
+                <button type="button" class="win-btn win-btn-ghost" data-sound-stop>Stop</button>
+              </div>
+              <label class="win-row" style="font-family:var(--font-mono);font-size:11px;color:var(--dg-muted)">
+                <span>GAIN</span>
+                <input type="range" min="1" max="100" value="30" style="flex:1 1 auto" data-sound-vol />
+              </label>
+              <div class="dg-telemetry-strip" data-sound-status>Idle · Select a local WebAudio soundscape above.</div>
+              <span class="homeos-eyebrow" style="margin-top:4px">Curated Listening Prompts</span>
+              <div class="homeos-suggest-list">
+                ${audioStarters.map((s) => `<button type="button" class="homeos-suggest-btn" data-listen-pick="${escapeHtml(s)}"><span>${escapeHtml(s)}</span><span class="homeos-suggest-arrow">↵</span></button>`).join("")}
+              </div>
             </div>
-            <label class="win-row"><span>Volume</span><input type="range" min="1" max="100" value="30" data-sound-vol /></label>
-            <div class="win-list-item" data-sound-status>Idle · Click a soundscape to play gently right inside HomeOS.</div>
-            <form class="win-row" data-listen-form autocomplete="off">
-              <input class="win-input" style="flex:1 1 auto" data-listen-q value="${escapeHtml(opts.initialQuery || "")}" placeholder="Search podcasts, albums, or calm audio topics…" />
-              <button type="submit" class="win-btn">Find Audio</button>
-            </form>
-            <div class="win-list" data-listen-results></div>
+            <div class="homeos-panel">
+              <span class="homeos-eyebrow">Discover Podcasts &amp; Albums</span>
+              <form class="win-row" data-listen-form autocomplete="off">
+                <input class="win-input" style="flex:1 1 auto" data-listen-q value="${escapeHtml(opts.initialQuery || "")}" placeholder="Search podcasts, albums, or calm audio topics…" />
+                <button type="submit" class="win-btn">Find Audio</button>
+              </form>
+              <div class="dg-table" data-listen-results>
+                <div class="dg-row" style="grid-template-columns:1fr">
+                  <div class="dg-row-main">
+                    <span class="dg-row-name" style="font-family:var(--font-sans)">Ready to discover audio</span>
+                    <span class="dg-row-desc">Choose a listening prompt on the left or search any mood, genre, or podcast topic.</span>
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
         `;
         const stopSound = () => {
@@ -7897,14 +7990,20 @@
           const q = String(qTxt || "").trim();
           const rEl = pane.querySelector("[data-listen-results]");
           if (!q || !rEl) return;
-          rEl.innerHTML = `<div class="win-list-item"><span>Finding audio for "${escapeHtml(q)}"…</span></div>`;
+          rEl.innerHTML = `<div class="dg-row" style="grid-template-columns:1fr"><span class="dg-row-desc">Finding audio for "${escapeHtml(q)}"…</span></div>`;
           let res = isRemoteWebRuntime() ? { ok: false, offline: true } : await api("/api/openaw/ask", { method: "POST", body: JSON.stringify({ query: `Recommend music, podcasts, or audio for: ${q}` }) });
           if (!res || res.offline || res.ok === false) res = await askRemoteOrParentAi(`Recommend music, podcasts, or audio for: ${q}`, { mode: "listen", needWebSearch: true });
           const rows = [];
-          if (res && res.answer) rows.push(`<div class="win-list-item"><strong>🎵 Audio Picks</strong><span style="white-space:pre-wrap">${escapeHtml(res.answer)}</span></div>`);
-          (res && Array.isArray(res.results) ? res.results : []).forEach((it) => rows.push(`<div class="win-list-item"><strong>${escapeHtml(it.title || it.url || "Audio")}</strong><span>${escapeHtml(it.snippet || "")}</span></div>`));
-          rEl.innerHTML = rows.join("") || `<div class="win-list-item"><span>No matches found.</span></div>`;
+          if (res && res.answer) rows.push(`<div class="dg-row" style="grid-template-columns:1fr"><div class="dg-row-main"><span class="dg-row-name" style="font-family:var(--font-sans)">Audio Picks</span><span style="white-space:pre-wrap;font-size:12.5px;line-height:1.5;color:var(--dg-fg-dim)">${escapeHtml(res.answer)}</span></div></div>`);
+          (res && Array.isArray(res.results) ? res.results : []).forEach((it) => rows.push(`<div class="dg-row" style="grid-template-columns:1fr"><div class="dg-row-main"><span class="dg-row-name" style="font-family:var(--font-sans)">${escapeHtml(it.title || it.url || "Audio")}</span><span class="dg-row-desc">${escapeHtml(it.snippet || "")}</span></div></div>`));
+          rEl.innerHTML = rows.join("") || `<div class="dg-row" style="grid-template-columns:1fr"><span class="dg-row-desc">No matches found.</span></div>`;
         };
+        pane.querySelectorAll("[data-listen-pick]").forEach((btn) => btn.addEventListener("click", () => {
+          const picked = btn.dataset.listenPick || "";
+          const qInp = pane.querySelector("[data-listen-q]");
+          if (qInp) qInp.value = picked;
+          runAudioFind(picked);
+        }));
         pane.querySelector("[data-listen-form]").addEventListener("submit", (ev) => {
           ev.preventDefault();
           runAudioFind(pane.querySelector("[data-listen-q]").value);
@@ -7912,10 +8011,12 @@
         if (opts.initialQuery) runAudioFind(opts.initialQuery);
       } else {
         pane.innerHTML = `
-          <div class="win-pane">
-            <strong>Photo &amp; Media Preview</strong>
+          <div class="homeos-panel">
+            <span class="homeos-eyebrow">Local Photo, Audio &amp; Video Preview</span>
             <input type="file" accept="image/*,audio/*,video/*" class="win-input" data-media-pick />
-            <div class="win-list" data-media-preview></div>
+            <div class="dg-table" data-media-preview>
+              <div class="dg-row" style="grid-template-columns:1fr"><span class="dg-row-desc">Choose a local file above to preview without uploading anything off-device.</span></div>
+            </div>
           </div>
         `;
         pane.querySelector("[data-media-pick]").addEventListener("change", (ev) => {
@@ -7924,18 +8025,18 @@
           if (!f || !prev) return;
           const url = URL.createObjectURL(f);
           if (f.type.startsWith("image/")) {
-            prev.innerHTML = `<div class="win-list-item"><strong>${escapeHtml(f.name)}</strong><img src="${url}" alt="${escapeHtml(f.name)}" style="max-width:100%;max-height:220px;border-radius:10px;object-fit:contain" /></div>`;
+            prev.innerHTML = `<div class="dg-row" style="grid-template-columns:1fr"><div class="dg-row-main"><span class="dg-row-name">${escapeHtml(f.name)}</span><img src="${url}" alt="${escapeHtml(f.name)}" style="max-width:100%;max-height:240px;border-radius:8px;object-fit:contain;margin-top:6px" /></div></div>`;
           } else if (f.type.startsWith("audio/")) {
-            prev.innerHTML = `<div class="win-list-item"><strong>${escapeHtml(f.name)}</strong><audio controls src="${url}" style="width:100%"></audio></div>`;
+            prev.innerHTML = `<div class="dg-row" style="grid-template-columns:1fr"><div class="dg-row-main"><span class="dg-row-name">${escapeHtml(f.name)}</span><audio controls src="${url}" style="width:100%;margin-top:6px"></audio></div></div>`;
           } else {
-            prev.innerHTML = `<div class="win-list-item"><strong>${escapeHtml(f.name)}</strong><video controls src="${url}" style="max-width:100%;max-height:220px;border-radius:10px"></video></div>`;
+            prev.innerHTML = `<div class="dg-row" style="grid-template-columns:1fr"><div class="dg-row-main"><span class="dg-row-name">${escapeHtml(f.name)}</span><video controls src="${url}" style="max-width:100%;max-height:240px;border-radius:8px;margin-top:6px"></video></div></div>`;
           }
         });
       }
       return;
     }
 
-    // ─── HomeOS: Life Verb Workspaces (Shop, Create, Research, News, Watch, Read, Fix, Locate, Finance) ───
+    // ─── HomeOS: Life Verb Workspaces (Refined 2-Column Hairline Layout — Zero Empty Dark Voids) ───
     if (winId.startsWith("verb-")) {
       const verb = winId.slice(5);
       const vMeta = HOME_VERB_META[verb] || HOME_VERB_META.research;
@@ -7944,36 +8045,134 @@
         watch: "Top recommended talks, science explainers, and documentaries",
         locate: "Check local weather forecast or search a place",
       };
+      const VERB_SUGGESTIONS = {
+        shop: [
+          "Compare noise-cancelling headphones under $250",
+          "Best quiet mechanical keyboards for home office",
+          "Compare 32-inch 4K OLED monitors specs & value",
+          "Reliable robot vacuum comparison without cloud lock-in",
+        ],
+        create: [
+          "Weekly family dinner menu & grocery list",
+          "Weekend cabin trip packing checklist",
+          "Birthday invitation note with schedule",
+          "Home maintenance seasonal checklist",
+        ],
+        research: [
+          "Solar + home battery payback analysis 2026",
+          "Compare open-source home router firmware options",
+          "Evidence-backed sleep hygiene checklist",
+          "Local-first backup strategy (3-2-1 rule)",
+        ],
+        news: [
+          "Today's top world, science, and technology headlines",
+          "Open-source AI and local hardware developments",
+          "Energy, grid, and climate breakthroughs this week",
+          "Personal privacy and digital security digest",
+        ],
+        watch: [
+          "Best science & engineering documentaries",
+          "Short practical home cooking technique guides",
+          "Calm architectural & nature films",
+          "Keynote talks on local-first computing",
+        ],
+        read: [
+          "Curated essays on calm technology & craft",
+          "Classic non-fiction reading list for the month",
+          "Clear explainer on how modern GPUs work",
+          "Long-form digest on personal finance basics",
+        ],
+        fix: [
+          "Wi-Fi drops intermittently in one room",
+          "Laptop fan loud while idle — step-by-step check",
+          "Dishwasher leaving cloudy glassware",
+          "Kitchen sink slow drain safe fix",
+        ],
+        locate: [
+          "Local 5-day weather & rain outlook",
+          "Quiet coffee shops or libraries nearby",
+          "Nearest parks and walking trails",
+          "Hardware store hours & essentials",
+        ],
+        finance: [
+          "Monthly household budget 50/30/20 breakdown",
+          "Emergency fund target calculator guide",
+          "Compare high-yield savings vs T-bills",
+          "Subscription audit checklist to cut waste",
+        ],
+      };
+      const suggestions = VERB_SUGGESTIONS[verb] || VERB_SUGGESTIONS.research;
       const isCreate = verb === "create";
       const isFinance = verb === "finance";
       bodyEl.innerHTML = `
-        <form class="win-row" data-hv-form autocomplete="off">
-          <input class="win-input" style="flex:1 1 auto" data-hv-input value="${escapeHtml(opts.initialQuery || "")}" placeholder="${escapeHtml(vMeta.placeholder)}" />
-          <button type="submit" class="win-btn">${isCreate ? "Create" : isFinance ? "Ask / Analyze" : "Go"}</button>
-        </form>
-        ${isFinance ? `
-          <div class="win-pane">
-            <strong>Monthly Budget &amp; Expense Tracker (Saved in HomeOS)</strong>
-            <div class="win-row">
-              <input class="win-input" style="flex:2 1 160px" data-fin-label placeholder="Item (e.g. Groceries, Electric)" />
-              <input class="win-input" style="flex:1 1 90px" type="number" step="0.01" data-fin-amt placeholder="Amount ($)" />
-              <button type="button" class="win-btn" data-fin-add>+ Add</button>
-            </div>
-            <div class="win-list" data-fin-list></div>
+        <div class="dg-telemetry-strip">
+          <div class="dg-telemetry-metrics">
+            <span>HOMEOS · <strong>${escapeHtml(vMeta.label.toUpperCase())}</strong></span>
+            <span>·</span>
+            <span>PRIVATE LOCAL WORKSPACE</span>
           </div>
-        ` : ""}
-        ${isCreate ? `
-          <div class="win-pane">
-            <strong>Draft &amp; Save to Homestead Vault</strong>
-            <input class="win-input" data-cr-name placeholder="creation.md" />
-            <textarea class="win-textarea" rows="5" data-cr-body placeholder="Generated draft appears here — edit freely and save…"></textarea>
-            <div class="win-row"><button type="button" class="win-btn" data-cr-save>Save to Homestead Files</button></div>
+          <span class="dg-status-inline"><span class="dg-dot ok"></span>${isRemoteWebRuntime() ? "openaw web" : "100% local · $0"}</span>
+        </div>
+        <div class="homeos-split">
+          <div class="homeos-panel">
+            ${isFinance ? `
+              <span class="homeos-eyebrow">Monthly Budget Tracker</span>
+              <div class="win-row">
+                <input class="win-input" style="flex:2 1 110px" data-fin-label placeholder="Item (e.g. Groceries)" />
+                <input class="win-input" style="flex:1 1 70px" type="number" step="0.01" data-fin-amt placeholder="$" />
+                <button type="button" class="win-btn" data-fin-add>+ Add</button>
+              </div>
+              <div class="win-list" data-fin-list></div>
+            ` : isCreate ? `
+              <span class="homeos-eyebrow">Draft &amp; Homestead Vault</span>
+              <input class="win-input" data-cr-name placeholder="creation.md" />
+              <textarea class="win-textarea" rows="6" data-cr-body placeholder="Generated draft appears here — edit freely and save…"></textarea>
+              <div class="win-row"><button type="button" class="win-btn" data-cr-save>Save to Homestead</button></div>
+            ` : `
+              <span class="homeos-eyebrow">Quick Starters</span>
+              <div class="homeos-suggest-list" data-hv-suggests>
+                ${suggestions.map((s) => `<button type="button" class="homeos-suggest-btn" data-hv-pick="${escapeHtml(s)}"><span>${escapeHtml(s)}</span><span class="homeos-suggest-arrow">↵</span></button>`).join("")}
+              </div>
+              <span class="homeos-eyebrow" style="margin-top:4px">Saved Shortlist</span>
+              <div class="win-list" data-hv-shortlist></div>
+            `}
           </div>
-        ` : ""}
-        <div class="win-list" data-hv-results></div>
+          <div class="homeos-panel">
+            <span class="homeos-eyebrow">${escapeHtml(vMeta.label)} Workspace</span>
+            <form class="win-row" data-hv-form autocomplete="off">
+              <input class="win-input" style="flex:1 1 auto" data-hv-input value="${escapeHtml(opts.initialQuery || "")}" placeholder="${escapeHtml(vMeta.placeholder)}" />
+              <button type="submit" class="win-btn">${isCreate ? "Create" : isFinance ? "Analyze" : "Search"}</button>
+            </form>
+            <div class="dg-table" data-hv-results></div>
+          </div>
+        </div>
       `;
       const resEl = bodyEl.querySelector("[data-hv-results]");
       const inpEl = bodyEl.querySelector("[data-hv-input]");
+      const shortlistEl = bodyEl.querySelector("[data-hv-shortlist]");
+      const shortlistKey = `hearth.homeos.shortlist.${verb}`;
+
+      const renderShortlist = () => {
+        if (!shortlistEl) return;
+        const saved = lsGetJson(shortlistKey, []);
+        shortlistEl.innerHTML = saved.length
+          ? saved.slice(0, 6).map((item, idx) => `
+              <div class="win-list-item">
+                <div class="win-row" style="justify-content:space-between">
+                  <span style="font-size:12px">${escapeHtml(item)}</span>
+                  <button type="button" class="win-ctl-btn" data-hv-sdel="${idx}" title="Remove">×</button>
+                </div>
+              </div>
+            `).join("")
+          : `<div class="win-list-item"><small style="color:var(--dg-muted)">Run a query or save picks here — stored locally on this device.</small></div>`;
+        shortlistEl.querySelectorAll("[data-hv-sdel]").forEach((b) => b.addEventListener("click", () => {
+          const cur = lsGetJson(shortlistKey, []);
+          cur.splice(Number(b.dataset.hvSdel), 1);
+          lsSetJson(shortlistKey, cur);
+          renderShortlist();
+        }));
+      };
+      renderShortlist();
 
       if (isFinance) {
         const renderBudget = () => {
@@ -7984,7 +8183,7 @@
             <div class="win-list-item">
               <div class="win-row" style="justify-content:space-between">
                 <span>${escapeHtml(r.label)} — <strong>$${Number(r.amount || 0).toFixed(2)}</strong></span>
-                <button type="button" class="win-ctl-btn" data-fin-del="${idx}">✕</button>
+                <button type="button" class="win-ctl-btn" data-fin-del="${idx}">×</button>
               </div>
             </div>
           `).join("");
@@ -8027,10 +8226,17 @@
       const runVerbQuery = async (rawQ) => {
         const q = String(rawQ || "").trim() || defaultQueries[verb] || "";
         if (!q) {
-          resEl.innerHTML = `<div class="win-list-item"><strong>${escapeHtml(vMeta.label)}</strong><span>${escapeHtml(vMeta.placeholder)}</span></div>`;
+          resEl.innerHTML = `
+            <div class="dg-row" style="grid-template-columns:1fr">
+              <div class="dg-row-main">
+                <span class="dg-row-name" style="font-family:var(--font-sans)">Ready for ${escapeHtml(vMeta.label)}</span>
+                <span class="dg-row-desc">${escapeHtml(vMeta.placeholder)} Choose a quick starter on the left or enter a query above.</span>
+              </div>
+            </div>
+          `;
           return;
         }
-        resEl.innerHTML = `<div class="win-list-item"><span>Working on ${escapeHtml(vMeta.label)}: "${escapeHtml(q)}"…</span></div>`;
+        resEl.innerHTML = `<div class="dg-row" style="grid-template-columns:1fr"><span class="dg-row-desc">Searching ${escapeHtml(vMeta.label.toLowerCase())} for "${escapeHtml(q)}"…</span></div>`;
         const verbPromptMap = {
           shop: `Compare top options, pros/cons, and typical prices for: ${q}`,
           create: `Create a clean, well-structured draft for: ${q}`,
@@ -8055,14 +8261,48 @@
         }
         const blocks = [];
         if (res && res.answer) {
-          blocks.push(`<div class="win-list-item"><strong>✦ ${escapeHtml(vMeta.label)} Result</strong><span style="white-space:pre-wrap">${escapeHtml(res.answer)}</span></div>`);
+          blocks.push(`
+            <div class="dg-row" style="grid-template-columns:1fr auto;align-items:start">
+              <div class="dg-row-main">
+                <span class="dg-row-name" style="font-family:var(--font-sans)">${escapeHtml(vMeta.label)} Synthesis</span>
+                <span style="white-space:pre-wrap;font-size:12.5px;line-height:1.5;color:var(--dg-fg-dim)">${escapeHtml(res.answer)}</span>
+              </div>
+              ${shortlistEl ? `<button type="button" class="dg-row-act" data-hv-save-q="${escapeHtml(q)}">Save +</button>` : ""}
+            </div>
+          `);
         }
         (res && Array.isArray(res.results) ? res.results : []).forEach((r) => {
-          blocks.push(`<div class="win-list-item"><strong>${escapeHtml(r.title || r.url || "Source")}</strong><small>${escapeHtml(r.url || "")}</small><span>${escapeHtml(r.snippet || "")}</span></div>`);
+          blocks.push(`
+            <div class="dg-row" style="grid-template-columns:1fr">
+              <div class="dg-row-main">
+                <span class="dg-row-name" style="font-family:var(--font-sans)">${escapeHtml(r.title || r.url || "Source")}</span>
+                <span class="dg-row-desc">${escapeHtml(r.snippet || r.url || "")}</span>
+              </div>
+            </div>
+          `);
         });
-        resEl.innerHTML = blocks.join("") || `<div class="win-list-item"><span>No results returned right now — try refining your query above.</span></div>`;
+        resEl.innerHTML = blocks.join("") || `<div class="dg-row" style="grid-template-columns:1fr"><span class="dg-row-desc">No results returned right now — refine your query above.</span></div>`;
+        const saveBtn = resEl.querySelector("[data-hv-save-q]");
+        if (saveBtn) {
+          saveBtn.addEventListener("click", () => {
+            const cur = lsGetJson(shortlistKey, []);
+            if (!cur.includes(q)) {
+              cur.unshift(q);
+              lsSetJson(shortlistKey, cur.slice(0, 12));
+              renderShortlist();
+              showHearthToast("Saved to shortlist");
+            }
+          });
+        }
       };
 
+      bodyEl.querySelectorAll("[data-hv-pick]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const picked = btn.dataset.hvPick || "";
+          if (inpEl) inpEl.value = picked;
+          runVerbQuery(picked);
+        });
+      });
       bodyEl.querySelector("[data-hv-form]").addEventListener("submit", (ev) => {
         ev.preventDefault();
         runVerbQuery(inpEl ? inpEl.value : "");
@@ -8071,58 +8311,145 @@
       return;
     }
 
-    // ─── HomeOS: Web Reader ───
+    // ─── HomeOS: Web Reader (2-Column Calm Reader — Zero Empty Void) ───
     if (winId === "browser") {
+      const readerStarters = [
+        "Today's science, engineering, and world briefing",
+        "How local-first AI runs privately on home hardware",
+        "Practical guide to home network privacy & DNS",
+        "Seasonal weeknight meal ideas under 30 minutes",
+      ];
       bodyEl.innerHTML = `
-        <form class="win-row" data-br-form autocomplete="off">
-          <input class="win-input" style="flex:1 1 auto" data-br-q placeholder="Enter a topic or question to read calmly without tabs…" />
-          <button type="submit" class="win-btn">Read</button>
-        </form>
-        <div class="win-list" data-br-out><div class="win-list-item"><span>Ask a topic above to get a clean, ad-free summary &amp; links right inside HomeOS.</span></div></div>
+        <div class="dg-telemetry-strip">
+          <div class="dg-telemetry-metrics">
+            <span>HOMEOS · <strong>CALM WEB READER</strong></span>
+            <span>·</span>
+            <span>ZERO ADS · ZERO TRACKERS</span>
+          </div>
+          <span class="dg-status-inline"><span class="dg-dot ok"></span>clean synthesis</span>
+        </div>
+        <div class="homeos-split">
+          <div class="homeos-panel">
+            <span class="homeos-eyebrow">Quick Topics</span>
+            <div class="homeos-suggest-list">
+              ${readerStarters.map((s) => `<button type="button" class="homeos-suggest-btn" data-br-pick="${escapeHtml(s)}"><span>${escapeHtml(s)}</span><span class="homeos-suggest-arrow">↵</span></button>`).join("")}
+            </div>
+            <span class="homeos-eyebrow" style="margin-top:4px">Reading List</span>
+            <div class="win-list" data-br-saved></div>
+          </div>
+          <div class="homeos-panel">
+            <span class="homeos-eyebrow">Ad-Free Reader</span>
+            <form class="win-row" data-br-form autocomplete="off">
+              <input class="win-input" style="flex:1 1 auto" data-br-q placeholder="Enter a topic or question to read calmly without tabs…" />
+              <button type="submit" class="win-btn">Read</button>
+            </form>
+            <div class="dg-table" data-br-out>
+              <div class="dg-row" style="grid-template-columns:1fr">
+                <div class="dg-row-main">
+                  <span class="dg-row-name" style="font-family:var(--font-sans)">Distraction-Free Reader</span>
+                  <span class="dg-row-desc">Pick a topic on the left or ask above to read a concise, ad-free synthesis with sources.</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
       `;
-      bodyEl.querySelector("[data-br-form]").addEventListener("submit", async (ev) => {
-        ev.preventDefault();
-        const q = bodyEl.querySelector("[data-br-q]").value.trim();
+      const savedEl = bodyEl.querySelector("[data-br-saved]");
+      const renderSaved = () => {
+        const items = lsGetJson("hearth.homeos.readingList", []);
+        savedEl.innerHTML = items.length
+          ? items.slice(0, 6).map((t, idx) => `
+              <div class="win-list-item">
+                <div class="win-row" style="justify-content:space-between">
+                  <span style="font-size:12px;cursor:pointer" data-br-reopen="${escapeHtml(t)}">${escapeHtml(t)}</span>
+                  <button type="button" class="win-ctl-btn" data-br-sdel="${idx}" title="Remove">×</button>
+                </div>
+              </div>
+            `).join("")
+          : `<div class="win-list-item"><small style="color:var(--dg-muted)">Saved articles &amp; topics appear here privately.</small></div>`;
+        savedEl.querySelectorAll("[data-br-sdel]").forEach((b) => b.addEventListener("click", () => {
+          const cur = lsGetJson("hearth.homeos.readingList", []);
+          cur.splice(Number(b.dataset.brSdel), 1);
+          lsSetJson("hearth.homeos.readingList", cur);
+          renderSaved();
+        }));
+        savedEl.querySelectorAll("[data-br-reopen]").forEach((s) => s.addEventListener("click", () => runRead(s.dataset.brReopen)));
+      };
+      const runRead = async (rawQ) => {
+        const q = String(rawQ || "").trim();
         if (!q) return;
+        const qInp = bodyEl.querySelector("[data-br-q]");
+        if (qInp) qInp.value = q;
         const out = bodyEl.querySelector("[data-br-out]");
-        out.innerHTML = `<div class="win-list-item"><span>Reading "${escapeHtml(q)}"…</span></div>`;
+        out.innerHTML = `<div class="dg-row" style="grid-template-columns:1fr"><span class="dg-row-desc">Reading "${escapeHtml(q)}"…</span></div>`;
         let res = isRemoteWebRuntime() ? { ok: false, offline: true } : await api("/api/openaw/ask", { method: "POST", body: JSON.stringify({ query: q }) });
         if (!res || res.offline || res.ok === false) res = await askRemoteOrParentAi(q, { mode: "search", needWebSearch: true });
         const cards = [];
-        if (res && res.answer) cards.push(`<div class="win-list-item"><strong>Summary</strong><span style="white-space:pre-wrap">${escapeHtml(res.answer)}</span></div>`);
+        if (res && res.answer) {
+          cards.push(`
+            <div class="dg-row" style="grid-template-columns:1fr auto;align-items:start">
+              <div class="dg-row-main">
+                <span class="dg-row-name" style="font-family:var(--font-sans)">Summary</span>
+                <span style="white-space:pre-wrap;font-size:12.5px;line-height:1.5;color:var(--dg-fg-dim)">${escapeHtml(res.answer)}</span>
+              </div>
+              <button type="button" class="dg-row-act" data-br-save-q="${escapeHtml(q)}">Save +</button>
+            </div>
+          `);
+        }
         (res && Array.isArray(res.results) ? res.results : []).forEach((r) => {
-          cards.push(`<div class="win-list-item"><strong>${escapeHtml(r.title || r.url || "Link")}</strong><span>${escapeHtml(r.snippet || "")}</span></div>`);
+          cards.push(`<div class="dg-row" style="grid-template-columns:1fr"><div class="dg-row-main"><span class="dg-row-name" style="font-family:var(--font-sans)">${escapeHtml(r.title || r.url || "Link")}</span><span class="dg-row-desc">${escapeHtml(r.snippet || "")}</span></div></div>`);
         });
-        out.innerHTML = cards.join("") || `<div class="win-list-item"><span>No summary returned.</span></div>`;
+        out.innerHTML = cards.join("") || `<div class="dg-row" style="grid-template-columns:1fr"><span class="dg-row-desc">No summary returned.</span></div>`;
+        const svBtn = out.querySelector("[data-br-save-q]");
+        if (svBtn) {
+          svBtn.addEventListener("click", () => {
+            const cur = lsGetJson("hearth.homeos.readingList", []);
+            if (!cur.includes(q)) {
+              cur.unshift(q);
+              lsSetJson("hearth.homeos.readingList", cur.slice(0, 12));
+              renderSaved();
+              showHearthToast("Saved to Reading List");
+            }
+          });
+        }
+      };
+      renderSaved();
+      bodyEl.querySelectorAll("[data-br-pick]").forEach((btn) => btn.addEventListener("click", () => runRead(btn.dataset.brPick)));
+      bodyEl.querySelector("[data-br-form]").addEventListener("submit", (ev) => {
+        ev.preventDefault();
+        runRead(bodyEl.querySelector("[data-br-q]").value);
       });
       return;
     }
 
-    // ─── AitherOS: OpenCopilot & ForgeIDE ───
+    // ─── AitherOS: OpenCopilot & ForgeIDE (Engineering Dark Glass) ───
     if (winId === "opencopilot") {
       bodyEl.innerHTML = `
-        <div class="aither-live-strip" data-ide-live>
-          <span>Probing awsh (:8362) &amp; $0 Sovereign Fusion…</span>
-          <div class="win-row">
-            <button type="button" class="win-btn" data-ide-launch="awcode">Launch awcode ↗</button>
-            <button type="button" class="win-btn win-btn-ghost" data-ide-launch="forge-ide">ForgeIDE ↗</button>
+        <div class="dg-telemetry-strip" data-ide-live>
+          <div class="dg-telemetry-metrics">
+            <span class="dg-dot"></span>
+            <span>PROBING AWSH :8362 · $0 Fusion</span>
+          </div>
+          <div class="dg-telemetry-actions">
+            <button type="button" class="dg-ghost-link" data-ide-launch="awcode">awcode ↗</button>
+            <button type="button" class="dg-ghost-link" data-ide-launch="forge-ide">ForgeIDE ↗</button>
           </div>
         </div>
         <div class="win-row">
           <select class="win-select" style="max-width:200px" data-ide-ws><option value="">Loading projects…</option></select>
           <input class="win-input" style="flex:1 1 140px" data-ide-fname value="scratch.ts" placeholder="file / doc name" />
           <button type="button" class="win-btn" data-ide-save>Save Doc</button>
-          <button type="button" class="win-btn win-btn-ghost" data-ide-refresh>↻ Sync</button>
-          <button type="button" class="win-btn win-btn-ghost" data-spawn-child="terminal">Open &gt;_ Shell</button>
-          <button type="button" class="win-btn win-btn-ghost" data-spawn-child="mcp-portal">Open MCP</button>
+          <button type="button" class="dg-ghost-link" data-ide-refresh>↻ Sync</button>
+          <button type="button" class="dg-ghost-link" data-spawn-child="terminal">&gt;_ Shell</button>
+          <button type="button" class="dg-ghost-link" data-spawn-child="mcp-portal">MCP</button>
         </div>
         <div class="win-split">
-          <div class="win-pane">
-            <strong>Workspace Files &amp; Docs</strong>
-            <div class="win-list" data-ide-files><div class="win-list-item"><span>Loading workspace…</span></div></div>
+          <div class="homeos-panel">
+            <span class="homeos-eyebrow">Workspace Files &amp; Docs</span>
+            <div class="dg-table" data-ide-files><div class="dg-row" style="grid-template-columns:1fr"><span class="dg-row-desc">Loading workspace…</span></div></div>
           </div>
-          <div class="win-pane">
-            <strong>Code &amp; Spec Editor</strong>
+          <div class="homeos-panel">
+            <span class="homeos-eyebrow">Code &amp; Spec Editor</span>
             <textarea class="win-code-editor" data-ide-editor placeholder="// Write or inspect code, specs, or patches here…"></textarea>
             <div class="win-row">
               <input class="win-input" style="flex:1 1 auto" data-ide-ai-q placeholder="Ask OpenCopilot to generate code, review, or create a diff…" />
@@ -8168,14 +8495,18 @@
         const isPrev = Boolean(sum && sum.preview);
         const fusionLabel = (rtxUp || sparkUp) ? "$0 Fusion LIVE" : (isPrev ? "$0 Fusion · Static Preview" : "$0 Fusion Ready");
         liveEl.innerHTML = `
-          <div class="win-row">
-            <span class="aither-pill ${awsh.ok ? "ok" : "preview"}">awsh :8362 · ${awsh.ok ? `${Number(awsh.active_sessions || 0)} live` : (isPrev ? "Preview" : "Idle")}</span>
-            <span class="aither-pill ${(rtxUp || sparkUp) ? "ok" : "warn"}">${escapeHtml(fusionLabel)}</span>
-            <span class="aither-pill">${escapeHtml(harnesses)}</span>
+          <div class="dg-telemetry-metrics">
+            <span class="dg-dot ${awsh.ok ? "ok" : ""}"></span>
+            <span><strong>AWSH :8362</strong> ${awsh.ok ? `${Number(awsh.active_sessions || 0)} LIVE` : (isPrev ? "PREVIEW" : "IDLE")}</span>
+            <span>·</span>
+            <span class="dg-dot ${(rtxUp || sparkUp) ? "ok" : "warn"}"></span>
+            <span><strong>${escapeHtml(fusionLabel)}</strong></span>
+            <span>·</span>
+            <span>${escapeHtml(harnesses)}</span>
           </div>
-          <div class="win-row">
-            <button type="button" class="win-btn" data-ide-launch="awcode">Launch awcode ↗</button>
-            <button type="button" class="win-btn win-btn-ghost" data-ide-launch="forge-ide">ForgeIDE ↗</button>
+          <div class="dg-telemetry-actions">
+            <button type="button" class="dg-ghost-link" data-ide-launch="awcode">awcode ↗</button>
+            <button type="button" class="dg-ghost-link" data-ide-launch="forge-ide">ForgeIDE ↗</button>
           </div>
         `;
         wireIdeLaunchers();
@@ -8198,10 +8529,10 @@
           const docs = (docsR && docsR.data && Array.isArray(docsR.data.docs)) ? docsR.data.docs : [];
           const repos = (devR && devR.data && Array.isArray(devR.data.repos)) ? devR.data.repos : ((prData.repos) || []);
           const items = [
-            ...docs.map((d) => `<button type="button" class="win-list-item" style="text-align:left;cursor:pointer" data-ide-doc="${escapeHtml(d.slug || d.id || "")}"><strong>📄 ${escapeHtml(d.title || d.slug || "Doc")}</strong><small>${escapeHtml(d.status || "doc")}</small></button>`),
-            ...repos.map((r) => `<div class="win-list-item"><strong>⎇ ${escapeHtml(r.name || r.slug || "repo")}</strong><small>${escapeHtml(r.path || r.default_branch || "git")}</small></div>`),
+            ...docs.map((d) => `<div class="dg-row" style="grid-template-columns:minmax(0,1fr) auto;cursor:pointer" data-ide-doc="${escapeHtml(d.slug || d.id || "")}"><div class="dg-row-main"><span class="dg-row-name">${escapeHtml(d.title || d.slug || "Doc")}</span><span class="dg-row-desc">${escapeHtml(d.status || "doc")}</span></div><span class="dg-row-act">Open ↵</span></div>`),
+            ...repos.map((r) => `<div class="dg-row" style="grid-template-columns:minmax(0,1fr) auto"><div class="dg-row-main"><span class="dg-row-name">⎇ ${escapeHtml(r.name || r.slug || "repo")}</span><span class="dg-row-desc">${escapeHtml(r.path || r.default_branch || "git")}</span></div><span class="dg-row-meta">git</span></div>`),
           ];
-          filesEl.innerHTML = items.join("") || `<div class="win-list-item"><span>No docs yet in ${escapeHtml(activeSlug)} — save one from the editor.</span></div>`;
+          filesEl.innerHTML = items.join("") || `<div class="dg-row" style="grid-template-columns:1fr"><span class="dg-row-desc">No docs yet in ${escapeHtml(activeSlug)} — save one from the editor.</span></div>`;
           filesEl.querySelectorAll("[data-ide-doc]").forEach((b) => b.addEventListener("click", async () => {
             const ds = b.dataset.ideDoc;
             fnameEl.value = ds;
@@ -8211,7 +8542,7 @@
           }));
         } else {
           const localDocs = lsGetJson("hearth.aitheros.ideFiles", { "scratch.ts": "// AitherOS ForgeIDE Scratchpad\nexport const status = 'sovereign';\n" });
-          filesEl.innerHTML = Object.keys(localDocs).map((fn) => `<button type="button" class="win-list-item" style="text-align:left;cursor:pointer" data-ide-local="${escapeHtml(fn)}"><strong>📄 ${escapeHtml(fn)}</strong></button>`).join("");
+          filesEl.innerHTML = Object.keys(localDocs).map((fn) => `<div class="dg-row" style="grid-template-columns:minmax(0,1fr) auto;cursor:pointer" data-ide-local="${escapeHtml(fn)}"><span class="dg-row-name">${escapeHtml(fn)}</span><span class="dg-row-act">Edit ↵</span></div>`).join("");
           filesEl.querySelectorAll("[data-ide-local]").forEach((b) => b.addEventListener("click", () => {
             fnameEl.value = b.dataset.ideLocal;
             editorEl.value = localDocs[b.dataset.ideLocal] || "";
@@ -8254,22 +8585,25 @@
       return;
     }
 
-    // ─── AitherOS: AitherShell & awnix ───
+    // ─── AitherOS: AitherShell & awnix (Engineering Dark Glass) ───
     if (winId === "terminal") {
       const sub = inOsWmState.subtabs[winId] || opts.subtab || "console";
       inOsWmState.subtabs[winId] = sub;
       bodyEl.innerHTML = `
-        <div class="aither-live-strip" data-sh-native-bar>
-          <span class="aither-pill" data-sh-status>awsh :8362 · Checking…</span>
-          <div class="win-row">
-            <button type="button" class="win-btn" data-sh-launch="awnix-awsh">awnix-awsh ↗</button>
-            <button type="button" class="win-btn win-btn-ghost" data-sh-launch="aither-tui">aither-tui ↗</button>
-            <button type="button" class="win-btn win-btn-ghost" data-sh-launch="awnix-awdk">awnix-awdk ↗</button>
+        <div class="dg-telemetry-strip" data-sh-native-bar>
+          <div class="dg-telemetry-metrics" data-sh-status>
+            <span class="dg-dot"></span>
+            <span>AWSH :8362 · PROBING…</span>
+          </div>
+          <div class="dg-telemetry-actions">
+            <button type="button" class="dg-ghost-link" data-sh-launch="awnix-awsh">awnix-awsh ↗</button>
+            <button type="button" class="dg-ghost-link" data-sh-launch="aither-tui">aither-tui ↗</button>
+            <button type="button" class="dg-ghost-link" data-sh-launch="awnix-awdk">awnix-awdk ↗</button>
           </div>
         </div>
         <div class="win-tabs">
-          <button type="button" class="win-tab-btn${sub === "console" ? " active" : ""}" data-sh-tab="console">▸_ Interactive Console &amp; aw* Bricks</button>
-          <button type="button" class="win-tab-btn${sub === "kernel" ? " active" : ""}" data-sh-tab="kernel">🐧 Live Linux Kernel (awnix)</button>
+          <button type="button" class="win-tab-btn${sub === "console" ? " active" : ""}" data-sh-tab="console">Interactive Console &amp; aw* Bricks</button>
+          <button type="button" class="win-tab-btn${sub === "kernel" ? " active" : ""}" data-sh-tab="kernel">Live Linux Kernel (awnix)</button>
         </div>
         <div data-sh-pane></div>
       `;
@@ -8288,10 +8622,11 @@
         const stEl = bodyEl.querySelector("[data-sh-status]");
         if (!stEl || !sum) return;
         const awsh = sum.awsh || {};
-        stEl.className = `aither-pill ${awsh.ok ? "ok" : "preview"}`;
-        stEl.textContent = awsh.ok
-          ? `awsh :8362 LIVE · ${Number(awsh.active_sessions || 0)} sessions`
-          : (sum.preview ? "Static Preview · Connect awnix0 for live PTY" : "awsh :8362 Ready");
+        stEl.innerHTML = awsh.ok
+          ? `<span class="dg-dot ok"></span><span><strong>AWSH :8362 LIVE</strong> · ${Number(awsh.active_sessions || 0)} SESSIONS</span>`
+          : (sum.preview
+            ? `<span class="dg-dot"></span><span>STATIC PREVIEW · CONNECT AWNIX0 FOR LIVE PTY</span>`
+            : `<span class="dg-dot ok"></span><span>AWSH :8362 READY</span>`);
       });
       bodyEl.querySelectorAll("[data-sh-tab]").forEach((b) => b.addEventListener("click", () => {
         inOsWmState.subtabs[winId] = b.dataset.shTab;
@@ -8301,8 +8636,8 @@
       if (sub === "kernel") {
         pane.innerHTML = `
           <div class="win-row" style="justify-content:space-between">
-            <small>Running embedded awnix Linux runtime (https://www.openaw.org/linux?embed=1)</small>
-            <button type="button" class="win-btn win-btn-ghost" data-sh-back-console>Switch to Interactive Console</button>
+            <small style="font-family:var(--font-mono);font-size:11px;color:var(--dg-muted)">Embedded awnix Linux runtime (openaw.org/linux?embed=1)</small>
+            <button type="button" class="dg-ghost-link" data-sh-back-console>Switch to Interactive Console</button>
           </div>
           <iframe class="win-preview-frame" style="height:290px" src="https://www.openaw.org/linux?embed=1" title="awnix Linux Shell"></iframe>
         `;
@@ -8313,13 +8648,13 @@
       } else {
         const quickBricks = ["awkno", "awfind", "awgraph", "awm", "awgit", "awrise"];
         pane.innerHTML = `
-          <div class="aither-brick-bar" role="group" aria-label="aw* brick quick-runner">
-            <span style="font-family:var(--font-mono);font-size:10.5px;opacity:0.72">aw* Bricks:</span>
-            ${quickBricks.map((bk) => `<button type="button" class="aw-brick-chip" data-brick-run="${escapeHtml(bk)}">▸ ${escapeHtml(bk)}</button>`).join("")}
+          <div class="dg-brick-strip" role="group" aria-label="aw* brick quick-runner">
+            <span class="homeos-eyebrow">aw* Bricks</span>
+            ${quickBricks.map((bk) => `<button type="button" class="dg-brick-btn" data-brick-run="${escapeHtml(bk)}">${escapeHtml(bk)}</button>`).join("")}
           </div>
           <div class="win-console-out" data-sh-out>${escapeHtml(inOsWmState.consoleLogs.join("\n"))}</div>
           <form class="win-row" data-sh-form autocomplete="off">
-            <span style="font-family:var(--font-mono);color:#38BDF8">$</span>
+            <span style="font-family:var(--font-mono);color:var(--dg-accent)">$</span>
             <input class="win-input" style="flex:1 1 auto;font-family:var(--font-mono)" data-sh-in placeholder="awkno · awfind · awgraph · awm · awgit · awrise · status · projects · fleet · mcp · clear" />
             <button type="submit" class="win-btn">Run</button>
           </form>
@@ -8402,23 +8737,29 @@
       return;
     }
 
-    // ─── AitherOS: MCP Portal & awpack (6-Layer 2,568-Tool Routed Architecture + 37 Packs / 112 Skills / 102 Bricks) ───
+    // ─── AitherOS: MCP Portal & awpack (Linear/Raycast Hairline Table — 6-Layer 2,568-Tool Routed Architecture) ───
     if (winId === "mcp-portal") {
       const sub = inOsWmState.subtabs[winId] || opts.subtab || "routed";
       inOsWmState.subtabs[winId] = sub;
       bodyEl.innerHTML = `
-        <div class="aither-live-strip" data-mp-metrics>
-          <span><strong>336</strong> MCP Modules · <strong>2,568</strong> Tools · 2-Hop <code>--routed</code> (Top 5–8 Cap)</span>
-          <span class="aither-pill ok" data-mp-hygiene>tool_reach 96.8% · 14 decoys quarantined</span>
+        <div class="dg-telemetry-strip" data-mp-metrics>
+          <div class="dg-telemetry-metrics">
+            <span><strong>336</strong> MODULES</span>
+            <span>·</span>
+            <span><strong>2,568</strong> TOOLS</span>
+            <span>·</span>
+            <span data-mp-hygiene>tool_reach 96.8% · 14 decoy_tools QUARANTINED</span>
+          </div>
+          <span class="dg-status-inline" data-mp-source><span class="dg-dot"></span>Probing :8182…</span>
         </div>
         <div class="win-tabs">
-          <button type="button" class="win-tab-btn${sub === "routed" ? " active" : ""}" data-mp-tab="routed">⬡ 2-Hop Routed MCP (2,568)</button>
-          <button type="button" class="win-tab-btn${sub === "packs" ? " active" : ""}" data-mp-tab="packs">⊞ awpack (37)</button>
-          <button type="button" class="win-tab-btn${sub === "skills" ? " active" : ""}" data-mp-tab="skills">✦ awskills (112)</button>
-          <button type="button" class="win-tab-btn${sub === "bricks" ? " active" : ""}" data-mp-tab="bricks">⬢ aw* Bricks (102)</button>
-          <button type="button" class="win-tab-btn${sub === "store" ? " active" : ""}" data-mp-tab="store">◈ Store &amp; Agents</button>
+          <button type="button" class="win-tab-btn${sub === "routed" ? " active" : ""}" data-mp-tab="routed">Routed MCP (2,568)</button>
+          <button type="button" class="win-tab-btn${sub === "packs" ? " active" : ""}" data-mp-tab="packs">awpack (37)</button>
+          <button type="button" class="win-tab-btn${sub === "skills" ? " active" : ""}" data-mp-tab="skills">awskills (112)</button>
+          <button type="button" class="win-tab-btn${sub === "bricks" ? " active" : ""}" data-mp-tab="bricks">aw* Bricks (102)</button>
+          <button type="button" class="win-tab-btn${sub === "store" ? " active" : ""}" data-mp-tab="store">Store &amp; Agents</button>
         </div>
-        <div class="win-list" data-mp-list><div class="win-list-item"><span>Loading MCP Portal…</span></div></div>
+        <div class="win-list" data-mp-list><div class="dg-table"><div class="dg-row" style="grid-template-columns:1fr"><span class="dg-row-desc">Loading MCP Portal…</span></div></div></div>
       `;
       bodyEl.querySelectorAll("[data-mp-tab]").forEach((b) => b.addEventListener("click", () => {
         inOsWmState.subtabs[winId] = b.dataset.mpTab;
@@ -8426,21 +8767,18 @@
       }));
       const listEl = bodyEl.querySelector("[data-mp-list]");
       const hygieneEl = bodyEl.querySelector("[data-mp-hygiene]");
+      const srcEl = bodyEl.querySelector("[data-mp-source]");
       const slug = await resolveActiveWorkspaceSlug();
 
       if (sub === "routed") {
         listEl.innerHTML = `
-          <div class="win-pane">
-            <div class="win-row" style="justify-content:space-between">
-              <small style="font-family:var(--font-mono);opacity:0.8">Meta-tools: <code>aither_find_tools</code> · <code>aither_call</code> · <code>aither_status</code></small>
-              <span class="aither-pill" data-mp-source>Probing :8182…</span>
-            </div>
-            <div class="mcp-envelope-bar" role="group" aria-label="Agent capability envelope filter" data-mp-envelopes>
-              ${AGENT_CAPABILITY_ENVELOPES.map((env) => `<button type="button" class="mcp-env-chip${bridgeCache.mcpLastAgent === env.id ? " active" : ""}" data-mp-agent="${escapeHtml(env.id)}" title="Namespaces: ${escapeHtml(env.namespaces.join(", "))}">${escapeHtml(env.label)}</button>`).join("")}
+          <div style="display:flex;flex-direction:column;gap:10px">
+            <div class="dg-envelope-strip" role="group" aria-label="Agent capability envelope filter" data-mp-envelopes>
+              ${AGENT_CAPABILITY_ENVELOPES.map((env) => `<button type="button" class="dg-env-btn${bridgeCache.mcpLastAgent === env.id ? " active" : ""}" data-mp-agent="${escapeHtml(env.id)}" title="Namespaces: ${escapeHtml(env.namespaces.join(", "))}">${escapeHtml(env.label)}</button>`).join("")}
             </div>
             <form class="win-row" data-mp-search-form autocomplete="off">
-              <input class="win-input" style="flex:1 1 200px" data-mp-q placeholder="Semantic 2-hop search across 336 modules / 2,568 tools (e.g. salescompel, codegraph, microsec)…" />
-              <select class="win-select" style="width:94px" data-mp-limit aria-label="Max returned tools (top 5-8 cap)">
+              <input class="win-input" style="flex:1 1 200px" data-mp-q placeholder="2-hop search (aither_find_tools · aither_call · aither_status) across 336 modules…" />
+              <select class="win-select" style="width:88px" data-mp-limit aria-label="Max returned tools (top 5-8 cap)">
                 <option value="5"${bridgeCache.mcpLastLimit === 5 ? " selected" : ""}>Top 5</option>
                 <option value="6"${bridgeCache.mcpLastLimit === 6 ? " selected" : ""}>Top 6</option>
                 <option value="8"${bridgeCache.mcpLastLimit === 8 ? " selected" : ""}>Top 8</option>
@@ -8448,14 +8786,13 @@
               <button type="submit" class="win-btn">Find Tools</button>
             </form>
             <div data-mp-delegate></div>
-            <div class="win-list" data-mp-tools></div>
+            <div class="dg-table" data-mp-tools></div>
             <div data-mp-exec-panel></div>
           </div>
         `;
         const toolsEl = listEl.querySelector("[data-mp-tools]");
         const delEl = listEl.querySelector("[data-mp-delegate]");
         const execEl = listEl.querySelector("[data-mp-exec-panel]");
-        const srcEl = listEl.querySelector("[data-mp-source]");
         const qInp = listEl.querySelector("[data-mp-q]");
         const limSel = listEl.querySelector("[data-mp-limit]");
 
@@ -8467,31 +8804,31 @@
           ];
           const toll = (res && res.awtoll) || null;
           const isPending = Boolean(res && res.status === "pending_approval" && res.decision_card_id);
-          const traceHtml = `<div class="mcp-lora-trace">${trace.map((st) => `
-            <div class="mcp-lora-step ${st.status === "ok" ? "ok" : (st.status === "pending" ? "pending" : "fail")}">
+          const traceHtml = `<div class="dg-lora-grid">${trace.map((st) => `
+            <div class="dg-lora-cell ${st.status === "ok" ? "ok" : (st.status === "pending" ? "pending" : "fail")}">
               <strong>Step ${escapeHtml(String(st.step || ""))} · ${escapeHtml(st.adapter || "")}</strong>
               <span>${escapeHtml(st.detail || st.status || "")}</span>
             </div>
           `).join("")}</div>`;
           const cardHtml = isPending ? `
-            <div class="mcp-decision-card" data-mcp-decision-card>
+            <div class="dg-decision-card" data-mcp-decision-card>
               <div class="win-row" style="justify-content:space-between">
-                <strong>◈ Write-Gated Decision Card · ${escapeHtml(res.decision_card_id)}</strong>
-                <span class="mcp-access-badge write">PENDING APPROVAL</span>
+                <strong style="font-size:12.5px;font-weight:500">Write-Gated Decision Card · <code>${escapeHtml(res.decision_card_id)}</code></strong>
+                <span class="dg-access"><span class="dg-dot warn"></span>PENDING APPROVAL</span>
               </div>
-              <small>${escapeHtml((res.decision_card && res.decision_card.summary) || `Approve to replay exact validated call to ${res.tool}.`)}</small>
+              <small style="color:var(--dg-muted)">${escapeHtml((res.decision_card && res.decision_card.summary) || `Approve to replay exact validated call to ${res.tool}.`)}</small>
               <pre class="win-console-out" style="min-height:48px;max-height:120px">${escapeHtml(JSON.stringify({ tool: res.tool, arguments: argsObj }, null, 2))}</pre>
               <div class="win-row">
-                <button type="button" class="win-btn" data-dc-approve>✓ Approve &amp; Replay Exact Call</button>
-                <button type="button" class="win-btn win-btn-ghost" data-dc-reject>✕ Reject</button>
+                <button type="button" class="win-btn" data-dc-approve>Approve &amp; Replay Exact Call</button>
+                <button type="button" class="win-btn win-btn-ghost" data-dc-reject>Reject</button>
               </div>
             </div>
           ` : "";
           execEl.innerHTML = `
-            <div class="win-pane">
+            <div class="homeos-panel">
               <div class="win-row" style="justify-content:space-between">
-                <strong>3-Step LoRA Pipeline · ${escapeHtml((res && res.tool) || toolObj.name)}</strong>
-                <span class="aither-pill ${res && res.ok ? "ok" : (isPending ? "warn" : "preview")}">${escapeHtml((res && res.status) || "done")}${toll ? ` · ${Number(toll.latency_ms || 0)}ms · ~${Number(toll.est_tokens || 0)} tok` : ""}</span>
+                <span class="homeos-eyebrow">3-Step LoRA Pipeline · ${escapeHtml((res && res.tool) || toolObj.name)}</span>
+                <span class="dg-status-inline"><span class="dg-dot ${res && res.ok ? "ok" : (isPending ? "warn" : "fail")}"></span>${escapeHtml((res && res.status) || "done")}${toll ? ` · ${Number(toll.latency_ms || 0)}ms · ~${Number(toll.est_tokens || 0)} tok` : ""}</span>
               </div>
               ${traceHtml}
               ${cardHtml}
@@ -8519,7 +8856,7 @@
             }
             if (rejBtn) {
               rejBtn.addEventListener("click", () => {
-                execEl.innerHTML = `<div class="win-list-item"><span>Decision Card ${escapeHtml(res.decision_card_id)} rejected — tool was NOT executed.</span></div>`;
+                execEl.innerHTML = `<div class="dg-telemetry-strip">Decision Card ${escapeHtml(res.decision_card_id)} rejected — tool was NOT executed.</div>`;
                 showHearthToast("Decision Card rejected");
               });
             }
@@ -8531,10 +8868,10 @@
           const props = (toolObj.input_schema && toolObj.input_schema.properties) || {};
           Object.keys(props).slice(0, 3).forEach((k) => { sampleArgs[k] = ""; });
           execEl.innerHTML = `
-            <div class="win-pane">
+            <div class="homeos-panel">
               <div class="win-row" style="justify-content:space-between">
-                <strong>Invoke <code>${escapeHtml(toolObj.name)}</code></strong>
-                <span class="mcp-access-badge ${toolObj.access === "write" ? "write" : "read"}">${toolObj.access === "write" ? "WRITE · Decision Card Gated" : "READ · Auto (<=4 hops)"}</span>
+                <span class="dg-row-name">Invoke ${escapeHtml(toolObj.name)}</span>
+                <span class="dg-access"><span class="dg-dot ${toolObj.access === "write" ? "warn" : "ok"}"></span>${toolObj.access === "write" ? "GATE · DECISION CARD" : "READ · AUTO"}</span>
               </div>
               <textarea class="win-code-editor" style="min-height:66px" data-mp-args>${escapeHtml(JSON.stringify(sampleArgs, null, 2))}</textarea>
               <div class="win-row">
@@ -8568,23 +8905,24 @@
           if (srcEl) {
             const isLiveGw = res.source === "gateway_live";
             const isLocalFallback = !isLiveGw && !isRemoteWebRuntime() && !res.preview;
-            srcEl.className = `aither-pill ${isLiveGw || isLocalFallback ? "ok" : "preview"}`;
-            srcEl.textContent = isLiveGw
+            const dotCls = (isLiveGw || isLocalFallback) ? "ok" : "";
+            const labelTxt = isLiveGw
               ? "Gateway :8182 LIVE"
               : (isLocalFallback
                 ? `awnix0 Local Catalog (${Number(res.total_tools || 2568).toLocaleString()} tools)`
                 : "Static Preview · Connect awnix0");
+            srcEl.innerHTML = `<span class="dg-dot ${dotCls}"></span>${escapeHtml(labelTxt)}`;
           }
           if (hygieneEl && res.hygiene) {
             const score = formatToolReachPct(res.hygiene.tool_reach_score);
             const decoys = Number(res.hygiene.decoy_quarantined_count || 0);
-            hygieneEl.textContent = `tool_reach ${score} · ${decoys} decoy_tools quarantined`;
+            hygieneEl.textContent = `tool_reach ${score} · ${decoys} decoy_tools QUARANTINED`;
           }
           if (res.delegate_to) {
             delEl.innerHTML = `
-              <div class="mcp-delegate-banner">
+              <div class="dg-delegate-strip">
                 <span><strong>A2A Envelope Handoff:</strong> ${escapeHtml(res.delegation_reason || `Delegate to @${res.delegate_to}`)}</span>
-                <button type="button" class="win-btn" data-mp-switch-agent="${escapeHtml(res.delegate_to)}">Switch to @${escapeHtml(res.delegate_to)}</button>
+                <button type="button" class="dg-ghost-link" data-mp-switch-agent="${escapeHtml(res.delegate_to)}">Switch to @${escapeHtml(res.delegate_to)} ↵</button>
               </div>
             `;
             const sw = delEl.querySelector("[data-mp-switch-agent]");
@@ -8598,19 +8936,16 @@
           }
           const tools = Array.isArray(res.tools) ? res.tools.slice(0, 8) : [];
           toolsEl.innerHTML = tools.map((t, idx) => `
-            <div class="win-list-item">
-              <div class="win-row" style="justify-content:space-between">
-                <div class="win-row">
-                  <strong><code>${escapeHtml(t.name)}</code></strong>
-                  <span class="aither-pill">${escapeHtml(t.module || "mcp")}</span>
-                  ${t.owner_agent ? `<span class="aither-pill">@${escapeHtml(t.owner_agent)}</span>` : ""}
-                  <span class="mcp-access-badge ${t.access === "write" ? "write" : "read"}">${t.access === "write" ? "WRITE · Gated" : "READ · Auto"}</span>
-                </div>
-                <button type="button" class="win-btn" data-mp-invoke="${idx}">${t.access === "write" ? "Stage" : "Run"}</button>
+            <div class="dg-row">
+              <div class="dg-row-main">
+                <span class="dg-row-name">${escapeHtml(t.name)}</span>
+                <span class="dg-row-desc">${escapeHtml(t.description || "")}</span>
               </div>
-              <small style="opacity:0.84">${escapeHtml(t.description || "")}</small>
+              <span class="dg-row-meta">${escapeHtml(t.module || "mcp")}${t.owner_agent ? ` · @${escapeHtml(t.owner_agent)}` : ""}</span>
+              <span class="dg-access"><span class="dg-dot ${t.access === "write" ? "warn" : "ok"}"></span>${t.access === "write" ? "GATE" : "READ"}</span>
+              <button type="button" class="dg-row-act" data-mp-invoke="${idx}">${t.access === "write" ? "Stage ↵" : "Run ↵"}</button>
             </div>
-          `).join("") || `<div class="win-list-item"><span>No tools matched inside this envelope — clear filter or switch agent envelope above.</span></div>`;
+          `).join("") || `<div class="dg-row" style="grid-template-columns:1fr"><span class="dg-row-desc">No tools matched inside this envelope — clear filter or switch agent envelope above.</span></div>`;
           toolsEl.querySelectorAll("[data-mp-invoke]").forEach((btn) => {
             btn.addEventListener("click", () => openToolInvoke(tools[Number(btn.dataset.mpInvoke)]));
           });
@@ -8632,7 +8967,7 @@
             <input class="win-input" style="flex:1 1 auto" data-ps-q placeholder="Filter ${escapeHtml(sub)}…" />
             <button type="submit" class="win-btn">Filter</button>
           </form>
-          <div class="win-list" data-ps-items></div>
+          <div class="dg-table" data-ps-items></div>
         `;
         const itemsEl = listEl.querySelector("[data-ps-items]");
         const psQ = listEl.querySelector("[data-ps-q]");
@@ -8643,24 +8978,26 @@
             const id = it.id || it.name || "";
             const isPack = sub === "packs";
             const enabled = Boolean(it.enabled);
+            const metaParts = [
+              it.version ? `v${it.version}` : "",
+              it.layer || "",
+              it.tool_count ? `${Number(it.tool_count)} tools` : "",
+            ].filter(Boolean).join(" · ");
             return `
-              <div class="win-list-item">
-                <div class="win-row" style="justify-content:space-between">
-                  <div class="win-row">
-                    <strong>${escapeHtml(it.name || id)}</strong>
-                    ${it.version ? `<span class="aither-pill">v${escapeHtml(it.version)}</span>` : ""}
-                    ${it.layer ? `<span class="aither-pill">${escapeHtml(it.layer)}</span>` : ""}
-                    ${it.tool_count ? `<span class="aither-pill">${Number(it.tool_count)} tools</span>` : ""}
-                  </div>
-                  <div class="win-row">
-                    ${isPack ? `<button type="button" class="win-btn" data-ps-act="${enabled ? "disable" : "enable"}" data-ps-id="${escapeHtml(id)}">${enabled ? "Disable" : "Enable"}</button>` : ""}
-                    <button type="button" class="win-btn win-btn-ghost" data-ps-act="info" data-ps-id="${escapeHtml(id)}">Info</button>
-                  </div>
+              <div class="dg-row">
+                <div class="dg-row-main">
+                  <span class="dg-row-name">${escapeHtml(it.name || id)}</span>
+                  <span class="dg-row-desc">${escapeHtml(it.summary || it.description || "")}</span>
                 </div>
-                <small style="opacity:0.84">${escapeHtml(it.summary || it.description || "")}</small>
+                <span class="dg-row-meta">${escapeHtml(metaParts)}</span>
+                <span class="dg-access">${isPack ? `<span class="dg-dot ${enabled ? "ok" : ""}"></span>${enabled ? "ON" : "OFF"}` : ""}</span>
+                <div class="win-row" style="gap:4px">
+                  ${isPack ? `<button type="button" class="dg-row-act" data-ps-act="${enabled ? "disable" : "enable"}" data-ps-id="${escapeHtml(id)}">${enabled ? "Disable" : "Enable"}</button>` : ""}
+                  <button type="button" class="dg-row-act" data-ps-act="info" data-ps-id="${escapeHtml(id)}">Info ↵</button>
+                </div>
               </div>
             `;
-          }).join("") || `<div class="win-list-item"><span>No ${escapeHtml(sub)} matched.</span></div>`;
+          }).join("") || `<div class="dg-row" style="grid-template-columns:1fr"><span class="dg-row-desc">No ${escapeHtml(sub)} matched.</span></div>`;
           itemsEl.querySelectorAll("[data-ps-act]").forEach((btn) => {
             btn.addEventListener("click", async () => {
               const res = await runPacksSkillsAction({ kind: sub, id: btn.dataset.psId, action: btn.dataset.psAct });
@@ -8679,15 +9016,15 @@
         const apps = (sr && sr.data && Array.isArray(sr.data.apps)) ? sr.data.apps : [];
         const tpl = (tr && tr.data && (tr.data.templates || tr.data.apps)) || [];
         const combined = [...apps, ...tpl];
-        listEl.innerHTML = combined.slice(0, 24).map((a) => `
-          <div class="win-list-item">
-            <div class="win-row" style="justify-content:space-between">
-              <strong>${escapeHtml(a.name || a.slug || "Item")}</strong>
-              ${a.id || a.slug ? `<button type="button" class="win-btn" data-mp-install="${escapeHtml(a.id || a.slug || "")}">${a.installed ? "Installed" : "Install"}</button>` : ""}
+        listEl.innerHTML = `<div class="dg-table">${combined.slice(0, 24).map((a) => `
+          <div class="dg-row" style="grid-template-columns:minmax(0,1fr) auto">
+            <div class="dg-row-main">
+              <span class="dg-row-name">${escapeHtml(a.name || a.slug || "Item")}</span>
+              <span class="dg-row-desc">${escapeHtml(a.description || a.role || "")}</span>
             </div>
-            <span>${escapeHtml(a.description || a.role || "")}</span>
+            ${a.id || a.slug ? `<button type="button" class="dg-row-act" data-mp-install="${escapeHtml(a.id || a.slug || "")}">${a.installed ? "Installed" : "Install ↵"}</button>` : ""}
           </div>
-        `).join("") || `<div class="win-list-item"><span>Connect OpenAW or awnix0 to browse store &amp; agent templates.</span></div>`;
+        `).join("") || `<div class="dg-row" style="grid-template-columns:1fr"><span class="dg-row-desc">Connect OpenAW or awnix0 to browse store &amp; agent templates.</span></div>`}</div>`;
         listEl.querySelectorAll("[data-mp-install]").forEach((b) => b.addEventListener("click", async () => {
           const aid = b.dataset.mpInstall;
           await workspaceFetch("/api/store/install", { method: "POST", body: JSON.stringify({ app_id: aid, workspace_id: slug || "local" }) });
@@ -8698,27 +9035,29 @@
       return;
     }
 
-    // ─── AitherOS: Aither Router & awzeal (Live Silicon Health + Sovereign $0 Routing Controls) ───
+    // ─── AitherOS: Aither Router & awzeal (Hairline 4-Column Silicon Strip + Sovereign $0 Routing) ───
     if (winId === "router") {
       const sub = inOsWmState.subtabs[winId] || opts.subtab || "playground";
       inOsWmState.subtabs[winId] = sub;
       bodyEl.innerHTML = `
-        <div class="silicon-grid" data-rt-silicon>
-          <div class="silicon-card"><strong>Probing silicon…</strong><small>RTX 5090 (:8126) · DGX Spark (:8124/:8131)</small></div>
+        <div class="dg-silicon-strip" data-rt-silicon>
+          <div class="dg-silicon-cell"><span class="dg-silicon-label">Probing silicon…</span><span class="dg-silicon-sub">RTX 5090 (:8126) · DGX Spark (:8124/:8131)</span></div>
         </div>
-        <div class="aither-live-strip" data-rt-routing>
-          <span style="font-family:var(--font-mono);font-size:11px">Sovereign $0 Routing:</span>
-          <div class="win-row">
-            <button type="button" class="win-tab-btn" data-rt-mode="local_only">Local Only ($0)</button>
-            <button type="button" class="win-tab-btn active" data-rt-mode="local_first">Local First</button>
-            <button type="button" class="win-tab-btn" data-rt-mode="hybrid_fusion">Hybrid Fusion</button>
-            <button type="button" class="win-btn win-btn-ghost" data-rt-refresh>↻ Refresh Silicon</button>
+        <div class="dg-telemetry-strip" data-rt-routing>
+          <div class="dg-telemetry-metrics">
+            <span>SOVEREIGN $0 ROUTING</span>
+            <div class="dg-envelope-strip" style="border-bottom:none">
+              <button type="button" class="dg-env-btn" data-rt-mode="local_only">Local Only ($0)</button>
+              <button type="button" class="dg-env-btn active" data-rt-mode="local_first">Local First</button>
+              <button type="button" class="dg-env-btn" data-rt-mode="hybrid_fusion">Hybrid Fusion</button>
+            </div>
           </div>
+          <button type="button" class="dg-ghost-link" data-rt-refresh>↻ Refresh Silicon</button>
         </div>
         <div class="win-tabs">
-          <button type="button" class="win-tab-btn${sub === "playground" ? " active" : ""}" data-rt-tab="playground">⚡ Inference Playground</button>
-          <button type="button" class="win-tab-btn${sub === "fleet" ? " active" : ""}" data-rt-tab="fleet">◈ Model Fleet &amp; Swarms</button>
-          <button type="button" class="win-tab-btn${sub === "bench" ? " active" : ""}" data-rt-tab="bench">◎ AitherBench Silicon</button>
+          <button type="button" class="win-tab-btn${sub === "playground" ? " active" : ""}" data-rt-tab="playground">Inference Playground</button>
+          <button type="button" class="win-tab-btn${sub === "fleet" ? " active" : ""}" data-rt-tab="fleet">Model Fleet &amp; Swarms</button>
+          <button type="button" class="win-tab-btn${sub === "bench" ? " active" : ""}" data-rt-tab="bench">AitherBench Silicon</button>
         </div>
         <div data-rt-pane></div>
       `;
@@ -8733,12 +9072,12 @@
           { key: "onyx_zero_local", label: "Onyx Zero Local", d: sil.onyx_zero_local || {} },
         ];
         silEl.innerHTML = lanes.map(({ label, d }) => `
-          <div class="silicon-card${d.ok ? " online" : ""}">
-            <div class="win-row" style="justify-content:space-between">
-              <strong style="font-size:12px">${escapeHtml(label)}</strong>
-              <span class="aither-pill ${d.ok ? "ok" : "preview"}">${d.ok ? "LIVE · $0" : (sum.preview ? "Preview" : "Idle")}</span>
+          <div class="dg-silicon-cell">
+            <div class="dg-silicon-label">
+              <span>${escapeHtml(label)}</span>
+              <span class="dg-dot ${d.ok ? "ok" : ""}" title="${d.ok ? "LIVE · $0" : (sum.preview ? "Preview" : "Idle")}"></span>
             </div>
-            <small style="opacity:0.84">${escapeHtml(d.model || d.gpu_name || "AitherZeal")}${d.active_slots ? ` · ${Number(d.active_slots)} slots` : ""}</small>
+            <span class="dg-silicon-sub">${d.ok ? "LIVE $0 · " : (sum.preview ? "PREVIEW · " : "IDLE · ")}${escapeHtml(d.model || d.gpu_name || "AitherZeal")}${d.active_slots ? ` · ${Number(d.active_slots)} slots` : ""}</span>
           </div>
         `).join("");
       };
@@ -8763,13 +9102,13 @@
       const pane = bodyEl.querySelector("[data-rt-pane]");
       if (sub === "playground") {
         pane.innerHTML = `
-          <div class="win-row">
-            <select class="win-select" style="max-width:220px" data-rt-model>
+          <div class="win-row" style="justify-content:space-between">
+            <select class="win-select" style="max-width:240px" data-rt-model>
               <option value="aitherzeal-35b">AitherZeal-35B ($0 Local)</option>
               <option value="aitherapex-284b">AitherApex-284B (Spark)</option>
               <option value="openaw-auto">OpenAW Sovereign Router</option>
             </select>
-            <span class="win-badge" data-rt-lat>Ready · $0.00</span>
+            <span class="dg-status-inline" data-rt-lat><span class="dg-dot ok"></span>Ready · $0.00</span>
           </div>
           <textarea class="win-textarea" rows="3" data-rt-prompt placeholder="Run a live prompt against Aither Router / awzeal / OpenAW…"></textarea>
           <div class="win-row"><button type="button" class="win-btn" data-rt-run>Run Inference</button></div>
@@ -8786,7 +9125,7 @@
           let res = !isRemoteWebRuntime() ? await api("/api/openaw/chat", { method: "POST", body: JSON.stringify({ message: pTxt, model: mod }) }) : null;
           if (!res || res.offline || res.ok === false) res = await askRemoteOrParentAi(pTxt, { mode: "infer", needWebSearch: false });
           const ms = Math.round(performance.now() - t0);
-          lat.textContent = `${ms} ms · $0.00`;
+          lat.innerHTML = `<span class="dg-dot ok"></span>${ms} ms · $0.00`;
           out.textContent = String((res && (res.reply || res.answer)) || "No response.");
         });
       } else if (sub === "fleet") {
@@ -8796,16 +9135,16 @@
         ]);
         const nodes = (fl && fl.data && (fl.data.nodes || fl.data.servers)) || [];
         const bks = (bk && bk.backends) || [];
-        pane.innerHTML = `<div class="win-list">${
-          [...bks.map((b) => `<div class="win-list-item"><strong>${escapeHtml(b.id || b.name)}</strong><small>${escapeHtml(b.model || "")} · ${escapeHtml(b.status || "ready")}</small></div>`),
-           ...nodes.map((n) => `<div class="win-list-item"><strong>${escapeHtml(n.hostname || n.name || "Node")}</strong><small>${escapeHtml(n.status || "online")}</small></div>`)].join("")
-          || `<div class="win-list-item"><strong>RTX 5090 · DGX Spark · OpenAW Router</strong><span>$0 Sovereign local-first pool ready.</span></div>`
+        pane.innerHTML = `<div class="dg-table">${
+          [...bks.map((b) => `<div class="dg-row" style="grid-template-columns:minmax(0,1fr) auto"><div class="dg-row-main"><span class="dg-row-name">${escapeHtml(b.id || b.name)}</span><span class="dg-row-desc">${escapeHtml(b.model || "")}</span></div><span class="dg-access"><span class="dg-dot ok"></span>${escapeHtml(b.status || "ready")}</span></div>`),
+           ...nodes.map((n) => `<div class="dg-row" style="grid-template-columns:minmax(0,1fr) auto"><div class="dg-row-main"><span class="dg-row-name">${escapeHtml(n.hostname || n.name || "Node")}</span></div><span class="dg-access"><span class="dg-dot ok"></span>${escapeHtml(n.status || "online")}</span></div>`)].join("")
+          || `<div class="dg-row" style="grid-template-columns:1fr"><div class="dg-row-main"><span class="dg-row-name">RTX 5090 · DGX Spark · OpenAW Router</span><span class="dg-row-desc">$0 Sovereign local-first pool ready.</span></div></div>`
         }</div>`;
       } else {
-        pane.innerHTML = `<div class="win-list">
-          <div class="win-list-item"><strong>RTX 5090 (awzeal CUDA · batch=1)</strong><span>174.4 tok/s decode · AitherZeal-35B QAT</span></div>
-          <div class="win-list-item"><strong>DGX Spark (Cluster Mesh · batch=1)</strong><span>121.1 tok/s decode · AitherZeal-35B-Engineer / AitherApex-284B</span></div>
-          <div class="win-list-item"><strong>2× H100 Fleet Node (batch=1)</strong><span>68.9 tok/s decode · 1.04M ctx 3FS Tiered KV (7.76×)</span></div>
+        pane.innerHTML = `<div class="dg-table">
+          <div class="dg-row" style="grid-template-columns:minmax(0,1fr) auto"><div class="dg-row-main"><span class="dg-row-name">RTX 5090 (awzeal CUDA · batch=1)</span><span class="dg-row-desc">AitherZeal-35B QAT</span></div><span class="dg-row-meta">174.4 tok/s</span></div>
+          <div class="dg-row" style="grid-template-columns:minmax(0,1fr) auto"><div class="dg-row-main"><span class="dg-row-name">DGX Spark (Cluster Mesh · batch=1)</span><span class="dg-row-desc">AitherZeal-35B-Engineer / AitherApex-284B</span></div><span class="dg-row-meta">121.1 tok/s</span></div>
+          <div class="dg-row" style="grid-template-columns:minmax(0,1fr) auto"><div class="dg-row-main"><span class="dg-row-name">2× H100 Fleet Node (batch=1)</span><span class="dg-row-desc">1.04M ctx 3FS Tiered KV (7.76×)</span></div><span class="dg-row-meta">68.9 tok/s</span></div>
         </div>`;
       }
       return;
@@ -8814,15 +9153,18 @@
     // ─── AitherOS: AitherMicroSec & awseal (Live :8240 Status + Native Launchers) ───
     if (winId === "microsec") {
       bodyEl.innerHTML = `
-        <div class="aither-live-strip" data-ms-live>
-          <span class="aither-pill" data-ms-status>MicroSec :8240 · Probing…</span>
-          <div class="win-row">
-            <button type="button" class="win-btn" data-ms-launch="aither-microsec">aither-microsec ↗</button>
-            <button type="button" class="win-btn win-btn-ghost" data-ms-launch="aither-decisions">aither-decisions ↗</button>
+        <div class="dg-telemetry-strip" data-ms-live>
+          <div class="dg-telemetry-metrics" data-ms-status>
+            <span class="dg-dot"></span>
+            <span>MICROSEC :8240 · PROBING…</span>
+          </div>
+          <div class="dg-telemetry-actions">
+            <button type="button" class="dg-ghost-link" data-ms-launch="aither-microsec">aither-microsec ↗</button>
+            <button type="button" class="dg-ghost-link" data-ms-launch="aither-decisions">aither-decisions ↗</button>
           </div>
         </div>
-        <div class="win-pane">
-          <strong>🛡 AitherMicroSec Payload &amp; URL Triage + awseal Receipt</strong>
+        <div class="homeos-panel">
+          <span class="homeos-eyebrow">AitherMicroSec Payload &amp; URL Triage · awseal Receipt</span>
           <textarea class="win-code-editor" style="min-height:110px" data-ms-in placeholder="Paste a URL, JSON config, HTTP header, or code snippet to audit for SSRF, secret leaks, and injection sinks…"></textarea>
           <div class="win-row">
             <button type="button" class="win-btn" data-ms-scan>Run MicroSec Scan</button>
@@ -8847,10 +9189,11 @@
         if (!stEl || !sum) return;
         const ms = sum.microsec || {};
         const adv = Number(ms.advisory_count || 0);
-        stEl.className = `aither-pill ${ms.ok ? "ok" : "preview"}`;
-        stEl.textContent = ms.ok
-          ? `MicroSec :8240 LIVE · ${adv} advisories · zero-libc ELF/WASM`
-          : (sum.preview ? `MicroSec :8240 · Static Preview (${adv} advisories)` : "MicroSec :8240 Ready");
+        stEl.innerHTML = ms.ok
+          ? `<span class="dg-dot ok"></span><span><strong>MICROSEC :8240 LIVE</strong> · ${adv} ADVISORIES · ZERO-LIBC ELF/WASM</span>`
+          : (sum.preview
+            ? `<span class="dg-dot"></span><span>MICROSEC :8240 · STATIC PREVIEW (${adv} ADVISORIES)</span>`
+            : `<span class="dg-dot ok"></span><span>MICROSEC :8240 READY</span>`);
       });
       const outEl = bodyEl.querySelector("[data-ms-out]");
       bodyEl.querySelector("[data-ms-scan]").addEventListener("click", async () => {
@@ -8882,23 +9225,25 @@
       const sub = inOsWmState.subtabs[winId] || opts.subtab || "build";
       inOsWmState.subtabs[winId] = sub;
       bodyEl.innerHTML = `
-        <div class="aither-live-strip">
-          <span style="font-family:var(--font-mono);font-size:11px">Native Workspaces &amp; Mesh:</span>
-          <div class="win-row">
-            <button type="button" class="win-btn" data-ba-launch="awnix-strata-files">awnix-strata-files ↗</button>
-            <button type="button" class="win-btn win-btn-ghost" data-ba-launch="awbeam">awbeam ↗</button>
-            <button type="button" class="win-btn win-btn-ghost" data-ba-launch="awdive">awdive ↗</button>
+        <div class="dg-telemetry-strip">
+          <div class="dg-telemetry-metrics">
+            <span>NATIVE WORKSPACES &amp; STRATA MESH</span>
+          </div>
+          <div class="dg-telemetry-actions">
+            <button type="button" class="dg-ghost-link" data-ba-launch="awnix-strata-files">awnix-strata-files ↗</button>
+            <button type="button" class="dg-ghost-link" data-ba-launch="awbeam">awbeam ↗</button>
+            <button type="button" class="dg-ghost-link" data-ba-launch="awdive">awdive ↗</button>
           </div>
         </div>
         <div class="win-row" style="justify-content:space-between">
-          <div class="win-tabs">
-            <button type="button" class="win-tab-btn${sub === "build" ? " active" : ""}" data-ba-tab="build">✦ Build App (WFP)</button>
-            <button type="button" class="win-tab-btn${sub === "repos" ? " active" : ""}" data-ba-tab="repos">⎇ Repos &amp; PRs</button>
-            <button type="button" class="win-tab-btn${sub === "docs" ? " active" : ""}" data-ba-tab="docs">▤ Docs &amp; Strata</button>
+          <div class="win-tabs" style="flex:1 1 auto">
+            <button type="button" class="win-tab-btn${sub === "build" ? " active" : ""}" data-ba-tab="build">Build App (WFP)</button>
+            <button type="button" class="win-tab-btn${sub === "repos" ? " active" : ""}" data-ba-tab="repos">Repos &amp; PRs</button>
+            <button type="button" class="win-tab-btn${sub === "docs" ? " active" : ""}" data-ba-tab="docs">Docs &amp; Strata</button>
           </div>
           <div class="win-row">
-            <button type="button" class="win-btn win-btn-ghost" data-spawn-child="terminal">Open &gt;_ Shell</button>
-            <button type="button" class="win-btn win-btn-ghost" data-spawn-child="mcp-portal">Open MCP</button>
+            <button type="button" class="dg-ghost-link" data-spawn-child="terminal">&gt;_ Shell</button>
+            <button type="button" class="dg-ghost-link" data-spawn-child="mcp-portal">MCP</button>
           </div>
         </div>
         <div data-ba-pane></div>
@@ -8928,12 +9273,12 @@
             <button type="button" class="win-btn win-btn-ghost" data-ba-deploy>Save / Deploy</button>
           </div>
           <div class="win-split">
-            <div class="win-pane">
-              <strong>App Source</strong>
+            <div class="homeos-panel">
+              <span class="homeos-eyebrow">App Source</span>
               <textarea class="win-code-editor" data-ba-src><!doctype html><html><body style="background:#07080b;color:#e4e8f0;font-family:sans-serif;padding:20px"><h2>AitherOS App Preview</h2><p>Edit code or generate an app above to live-preview right here.</p></body></html></textarea>
             </div>
-            <div class="win-pane">
-              <strong>Live Sandboxed Preview</strong>
+            <div class="homeos-panel">
+              <span class="homeos-eyebrow">Live Sandboxed Preview</span>
               <iframe class="win-preview-frame" sandbox="allow-scripts" data-ba-frame${opts.previewUrl ? ` src="${escapeHtml(opts.previewUrl)}"` : ""}></iframe>
             </div>
           </div>
@@ -8981,7 +9326,7 @@
           const repos = (pr && pr.data && pr.data.repos) || [];
           repoItems = repos.map((r) => ({ kind: "repo", title: r.name || r.slug, meta: "local git", detail: r.path || "Local repository" }));
         }
-        pane.innerHTML = `<div class="win-list">${repoItems.map((it, idx) => `<button type="button" class="win-list-item" style="text-align:left;cursor:pointer" data-rp-drill="${idx}"><strong>${it.kind === "workspace" ? "▣" : "⎇"} ${escapeHtml(it.title)}</strong><small>${escapeHtml(it.meta)}</small></button>`).join("") || `<div class="win-list-item"><span>No connected repos found yet.</span></div>`}</div>`;
+        pane.innerHTML = `<div class="dg-table">${repoItems.map((it, idx) => `<div class="dg-row" style="grid-template-columns:minmax(0,1fr) auto auto;cursor:pointer" data-rp-drill="${idx}"><div class="dg-row-main"><span class="dg-row-name">${it.kind === "workspace" ? "▣" : "⎇"} ${escapeHtml(it.title)}</span><span class="dg-row-desc">${escapeHtml(it.detail)}</span></div><span class="dg-row-meta">${escapeHtml(it.meta)}</span><span class="dg-row-act">Inspect ↵</span></div>`).join("") || `<div class="dg-row" style="grid-template-columns:1fr"><span class="dg-row-desc">No connected repos found yet.</span></div>`}</div>`;
         pane.querySelectorAll("[data-rp-drill]").forEach((btn) => btn.addEventListener("click", () => {
           const it = repoItems[Number(btn.dataset.rpDrill)];
           if (!it) return;
@@ -8998,7 +9343,7 @@
       } else {
         const docsR = slug ? await workspaceFetch(`/api/projects/${encodeURIComponent(slug)}/docs`) : await api("/api/openaw/notes");
         const docs = (docsR && docsR.data && docsR.data.docs) || (docsR && docsR.notes) || [];
-        pane.innerHTML = `<div class="win-list">${docs.map((d) => `<div class="win-list-item"><strong>▤ ${escapeHtml(d.title || d.slug || "Doc")}</strong><span>${escapeHtml(d.summary || d.content || "")}</span></div>`).join("") || `<div class="win-list-item"><span>No workspace docs yet.</span></div>`}</div>`;
+        pane.innerHTML = `<div class="dg-table">${docs.map((d) => `<div class="dg-row" style="grid-template-columns:1fr"><div class="dg-row-main"><span class="dg-row-name">${escapeHtml(d.title || d.slug || "Doc")}</span><span class="dg-row-desc">${escapeHtml(d.summary || d.content || "")}</span></div></div>`).join("") || `<div class="dg-row" style="grid-template-columns:1fr"><span class="dg-row-desc">No workspace docs yet.</span></div>`}</div>`;
       }
       return;
     }
@@ -9778,6 +10123,100 @@
     return { ok: true, preview: true, kind, id, action, detail: b ? `${b.name || b.id}: ${b.summary || b.description} [Static Preview · Connect awnix0 for live execution]` : `${id}: Static Preview` };
   }
 
+  // ── Canonical Aitherium DarkGlass Live Theme Engine (--dg-* + /api/theme/darkglass.css + /api/theme) ──
+  const DARKGLASS_PRESETS = {
+    "aitherium-obsidian":   { bg_deep: "#07080b", bg_mid: "#090b10", bg_center: "#141824", accent: "#38bdf8", accent_alt: "#60a5fa", is_light: false, appearance: "aither" },
+    "aitherium-dark-glass": { bg_deep: "#07080b", bg_mid: "#0a0c12", bg_center: "#161b26", accent: "#60a5fa", accent_alt: "#38bdf8", is_light: false, appearance: "aither" },
+    "obsidian-blue":        { bg_deep: "#05070c", bg_mid: "#0a0e18", bg_center: "#1a243b", accent: "#38bdf8", accent_alt: "#60a5fa", is_light: false, appearance: "aither" },
+    "fairies-frost":        { bg_deep: "#070b13", bg_mid: "#0d1522", bg_center: "#142033", accent: "#7dd3fc", accent_alt: "#93c5fd", is_light: false, appearance: "frost" },
+    "midnight-violet":      { bg_deep: "#090612", bg_mid: "#110b21", bg_center: "#261b44", accent: "#a855f7", accent_alt: "#ec4899", is_light: false, appearance: "aither" },
+    "emerald-noir":         { bg_deep: "#040d0a", bg_mid: "#081713", bg_center: "#17352c", accent: "#10b981", accent_alt: "#38bdf8", is_light: false, appearance: "aither" },
+    "hearth":               { bg_deep: "#07080b", bg_mid: "#090b10", bg_center: "#13151a", accent: "#f5a642", accent_alt: "#e87a45", is_light: false, appearance: "hearth" },
+    "daylight":             { bg_deep: "#f5f2eb", bg_mid: "#f7f3ea", bg_center: "#fffdf8", accent: "#0284c7", accent_alt: "#9a6300", is_light: true,  appearance: "daylight" },
+  };
+
+  let _userPinnedDgPreset = "";
+
+  function attachDarkGlassStylesheet() {
+    if (isRemoteWebRuntime()) return;
+    if (document.getElementById("dg-theme-css")) return;
+    try {
+      const link = document.createElement("link");
+      link.id = "dg-theme-css";
+      link.rel = "stylesheet";
+      link.href = "/api/theme/darkglass.css";
+      document.head.appendChild(link);
+    } catch (_) {}
+  }
+
+  function applyDarkGlassTheme(preset, opts = {}) {
+    const raw = String(preset || "").trim().toLowerCase();
+    const norm = DARKGLASS_PRESETS[raw] ? raw : (activeWmShell() === "aitheros" ? "aitherium-obsidian" : "hearth");
+    const spec = DARKGLASS_PRESETS[norm];
+    if (opts.userExplicit) {
+      _userPinnedDgPreset = norm;
+      try { if (window.localStorage) window.localStorage.setItem("aither.darkglassTheme", norm); } catch (_) {}
+    }
+    state.darkglassPreset = norm;
+    document.documentElement.dataset.darkglassTheme = norm;
+    if (spec.is_light) {
+      dom.body.dataset.appearance = "daylight";
+      document.documentElement.dataset.appearance = "daylight";
+    } else if (dom.body.dataset.appearance === "daylight" || opts.userExplicit) {
+      dom.body.dataset.appearance = spec.appearance;
+      document.documentElement.dataset.appearance = spec.appearance;
+    }
+    const pri = hexToRgbTuple(spec.accent, anim.theme.pri);
+    const sec = hexToRgbTuple(spec.accent_alt, anim.theme.sec);
+    anim.theme = {
+      ...anim.theme,
+      bgVoid: spec.bg_deep,
+      bgOuter: spec.bg_deep,
+      bgMid: spec.bg_mid,
+      bgCenter: spec.bg_center,
+      pri,
+      sec,
+      hi: pri,
+      dot: pri,
+      hexPri: spec.accent,
+      hexSec: spec.accent_alt,
+      hexHi: spec.accent,
+      isLight: spec.is_light,
+    };
+    rebuildDotCache();
+    document.querySelectorAll(".cc-theme-chip[data-dg-preset]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.dgPreset === norm);
+    });
+    if (opts.syncRemote && !isRemoteWebRuntime()) {
+      api("/api/theme", { method: "POST", body: JSON.stringify({ preset: norm }) }).catch(() => {});
+    }
+  }
+
+  async function hydrateDarkGlassTheme() {
+    attachDarkGlassStylesheet();
+    const urlTheme = String(INITIAL_THEME || "").trim().toLowerCase();
+    let saved = "";
+    try { saved = (window.localStorage && window.localStorage.getItem("aither.darkglassTheme")) || ""; } catch (_) {}
+    if (urlTheme && DARKGLASS_PRESETS[urlTheme]) {
+      _userPinnedDgPreset = urlTheme;
+      applyDarkGlassTheme(urlTheme, { syncRemote: false });
+      return;
+    }
+    if (saved && DARKGLASS_PRESETS[saved]) {
+      _userPinnedDgPreset = saved;
+      applyDarkGlassTheme(saved, { syncRemote: false });
+      return;
+    }
+    const defaultForShell = activeWmShell() === "aitheros" ? "aitherium-obsidian" : "hearth";
+    applyDarkGlassTheme(defaultForShell, { syncRemote: false });
+    if (!isRemoteWebRuntime() && !INITIAL_SHELL) {
+      const res = await api("/api/theme");
+      if (res && res.ok && res.preset && DARKGLASS_PRESETS[String(res.preset).toLowerCase()]) {
+        applyDarkGlassTheme(String(res.preset).toLowerCase(), { syncRemote: false });
+      }
+    }
+  }
+
   // ── Tier 1 HomeOS macOS Top Menu Bar, Quick Control Center, Glass Dock & Spotlight ──
   let _ccAmbientAudio = null;
 
@@ -9811,6 +10250,13 @@
       wcEl.hidden = true;
       if (wcEl.style) wcEl.style.display = "none";
     }
+    if (!_userPinnedDgPreset) {
+      const tierDg = isAither ? "aitherium-obsidian" : "hearth";
+      if (document.documentElement.dataset.darkglassTheme !== tierDg && state.themeMode !== "daylight") {
+        document.documentElement.dataset.darkglassTheme = tierDg;
+        state.darkglassPreset = tierDg;
+      }
+    }
     if (dom.macosOsMark) dom.macosOsMark.textContent = isAither ? "◈" : "✿";
     if (dom.macosOsName) dom.macosOsName.textContent = isAither ? "AitherOS" : "HomeOS";
     if (dom.macosActiveApp) {
@@ -9818,8 +10264,9 @@
       const meta = (actId && !inOsWmState.minimized[actId] && isWinInCurrentShell(actId)) ? IN_OS_WINDOW_META[actId] : null;
       dom.macosActiveApp.textContent = meta ? meta.title : "Desktop";
     }
-    document.querySelectorAll(".cc-theme-chip[data-cc-theme]").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.ccTheme === state.themeMode);
+    const activeDg = state.darkglassPreset || document.documentElement.dataset.darkglassTheme || (isAither ? "aitherium-obsidian" : "hearth");
+    document.querySelectorAll(".cc-theme-chip[data-dg-preset]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.dgPreset === activeDg);
     });
     if (dom.ccPrivacyPill) {
       const isRemote = isRemoteWebRuntime();
@@ -10095,7 +10542,7 @@
         { ico: "◈", title: "OpenCopilot & ForgeIDE", sub: "Multi-harness coding IDE & $0 Sovereign Fusion", badge: "AitherOS", run: () => { closeSpotlight(); openDevAppInOs("opencopilot"); } },
         { ico: "▸", title: "AitherShell & awnix Bricks", sub: "Interactive console + awkno/awfind/awgraph/awm/awgit/awrise", badge: "AitherOS", run: () => { closeSpotlight(); openDevAppInOs("terminal"); } },
         { ico: "⬡", title: "MCP Portal (336 Modules · 2,568 Tools)", sub: "2-hop routed discovery, 37 awpack, 112 skills, 102 bricks", badge: "AitherOS", run: () => { closeSpotlight(); openDevAppInOs("mcp-portal"); } },
-        { ico: "⚡", title: "Aither Router & Silicon Health", sub: "RTX 5090 (:8126) + DGX Spark (:8124/:8131) $0 controls", badge: "AitherOS", run: () => { closeSpotlight(); openDevAppInOs("router"); } },
+        { ico: "◎", title: "Aither Router & Silicon Health", sub: "RTX 5090 (:8126) + DGX Spark (:8124/:8131) $0 controls", badge: "AitherOS", run: () => { closeSpotlight(); openDevAppInOs("router"); } },
       );
     }
     const actionHits = quickActions.filter((a) => !ql || `${a.title} ${a.sub} ${a.badge}`.toLowerCase().includes(ql)).slice(0, 6);
@@ -10174,6 +10621,17 @@
   }
   if (dom.macosControlPopover) {
     dom.macosControlPopover.addEventListener("click", (e) => {
+      const dgBtn = e.target.closest("[data-dg-preset]");
+      if (dgBtn) {
+        const nextPreset = dgBtn.dataset.dgPreset || "aitherium-obsidian";
+        applyDarkGlassTheme(nextPreset, { userExplicit: true, syncRemote: true });
+        if (nextPreset === "daylight") {
+          applyShellProfile({ ...(state.shellProfile || {}), color_scheme: "daylight", is_light: true, _useCuratedPalette: true });
+        }
+        syncMacOsMenuBar();
+        showHearthToast(`Theme · ${dgBtn.textContent.trim()}`);
+        return;
+      }
       const thBtn = e.target.closest("[data-cc-theme]");
       if (!thBtn) return;
       const nextScheme = thBtn.dataset.ccTheme || "hearth";
@@ -10232,6 +10690,7 @@
   }
   syncMacOsClock();
   syncMacOsMenuBar();
+  hydrateDarkGlassTheme();
   setInterval(syncMacOsClock, 15000);
   window.addEventListener("resize", () => {
     if (dom.inOsWm && !dom.inOsWm.hidden) syncInOsWmVisibility();

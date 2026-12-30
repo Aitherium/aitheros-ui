@@ -996,3 +996,62 @@ def test_aitheros_tier2_floating_windows_bridge_and_6layer_mcp_parity() -> None:
     assert 'body[data-shell="hearth"] .hearth-win-controls' in hcss
     assert 'body[data-shell="aitheros"] .hearth-win-controls' in hcss
     assert ".homeos-dock-item:focus-visible .dock-tooltip" not in hcss
+
+
+def test_round2_darkglass_typography_live_theme_and_devibecoded_windows() -> None:
+    """Round 2 craft gate: bundled OFL Inter + JetBrains Mono @font-face, 8 canonical DarkGlass presets wired to /api/theme/darkglass.css & /api/theme, Linear/Raycast hairline tables, and zero cartoon emojis in HomeOS/AitherOS windows."""
+    linux_dir = Path(__file__).resolve().parent.parent
+    hw_dir = linux_dir / "hearth-web"
+    idx = (hw_dir / "index.html").read_text(encoding="utf-8")
+    hcss = (hw_dir / "hearth.css").read_text(encoding="utf-8")
+    hjs = (hw_dir / "hearth.js").read_text(encoding="utf-8")
+
+    # 1. Bundled OFL variable font files + @font-face declarations + antialiased OpenType typography
+    assert (hw_dir / "fonts" / "inter-var.woff2").is_file()
+    assert (hw_dir / "fonts" / "jetbrains-mono-var.woff2").is_file()
+    assert "@font-face" in hcss
+    assert "./fonts/inter-var.woff2" in hcss
+    assert "./fonts/jetbrains-mono-var.woff2" in hcss
+    assert "-webkit-font-smoothing: antialiased" in hcss
+    assert '"cv02"' in hcss and '"cv11"' in hcss
+
+    # 2. All 8 canonical DarkGlass theme presets in CSS, Control Center UI, and JS live bridge
+    presets = (
+        "aitherium-obsidian",
+        "aitherium-dark-glass",
+        "obsidian-blue",
+        "fairies-frost",
+        "midnight-violet",
+        "emerald-noir",
+        "hearth",
+        "daylight",
+    )
+    for preset in presets:
+        assert f':root[data-darkglass-theme="{preset}"]' in hcss, f"Missing DarkGlass CSS token block {preset}"
+        assert f'data-dg-preset="{preset}"' in idx, f"Missing Control Center theme button {preset}"
+        assert f'"{preset}"' in hjs, f"Missing DarkGlass preset spec {preset} in hearth.js"
+    assert "/api/theme/darkglass.css" in hjs
+    assert '"/api/theme"' in hjs
+    assert "attachDarkGlassStylesheet" in hjs and "applyDarkGlassTheme" in hjs and "hydrateDarkGlassTheme" in hjs
+
+    # 3. Linear / Raycast architectural hairline classes & 2-col HomeOS panels (zero empty dark voids)
+    for cls in (
+        ".dg-telemetry-strip",
+        ".dg-table",
+        ".dg-row",
+        ".dg-envelope-strip",
+        ".dg-lora-grid",
+        ".dg-decision-card",
+        ".dg-silicon-strip",
+        ".dg-brick-strip",
+        ".homeos-split",
+        ".homeos-panel",
+    ):
+        assert cls in hcss, f"Missing DarkGlass primitive {cls} in hearth.css"
+    assert "dg-table" in hjs and "dg-telemetry-strip" in hjs and "homeos-split" in hjs and "dg-silicon-strip" in hjs
+
+    # 4. Zero cartoon emojis in our upgraded HomeOS & AitherOS windows/dock/Spotlight
+    wm_section = hjs.split("async function mountInOsWindowContent(", 1)[1].split("if (dom.btnHomeosClose)", 1)[0]
+    for banned_emoji in ("🐧", "🛡", "📄", "📥", "🎵", "⚡", "🧭", "🎨", "📖", "🎮", "🌐"):
+        assert banned_emoji not in wm_section, f"Cartoon emoji {banned_emoji!r} still inside floating OS windows"
+
