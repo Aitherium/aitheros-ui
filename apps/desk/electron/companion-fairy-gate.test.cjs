@@ -45,6 +45,7 @@ function harness(saved) {
     let avatarRendererReady = true;
     let avatarPendingShow = false;
     let avatarPendingFocus = false;
+    const isAvatarDisabledByEnv = () => false;
     ${grab("readCompanionFile")}
     ${grab("avatarHiddenByOwner")}
     ${grab("setAvatarHiddenByOwner")}
