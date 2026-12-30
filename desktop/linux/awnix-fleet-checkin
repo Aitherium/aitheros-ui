@@ -731,6 +731,85 @@ def _reconcile_superseded_aitherd_units(
                 masked_u.append(unit)
         next_state["aitherd_user"] = sorted(set(masked_u))
 
+        # Ensure aitherd-user (:10001) has a real tool-capable agent backend wired via
+        # AWNIX_AGENT_BACKEND=http://127.0.0.1:10011 (+ local awnode hub :10003) instead of
+        # falling through to its in-process /chat no-op stub ({received_messages: 1}).
+        fast_runner = home_dir / ".local" / "lib" / "awnix-awsh-fastpath" / "awsh_fast_runner.py"
+        if fast_runner.is_file() and not dry_run:
+            hub_unit = user_unit_dir / "awnix-hub-local.service"
+            hub_body = (
+                "[Unit]\n"
+                "Description=awnode hub: local MCP endpoint for aw* bricks (loopback :10003)\n"
+                "ConditionUser=!root\n"
+                "After=network-online.target\n\n"
+                "[Service]\n"
+                "Type=simple\n"
+                "EnvironmentFile=-%h/.aither/hub-mesh.env\n"
+                "Environment=PYTHONUSERBASE=/nonexistent\n"
+                "Environment=PYTHONUNBUFFERED=1\n"
+                "Environment=AITHER_OFFLINE=0\n"
+                "ExecCondition=/usr/lib/awnix/components/awnode/current/bin/python -c \"import awnode.hub\"\n"
+                "ExecStart=/usr/lib/awnix/components/awnode/current/bin/python -m awnode.hub serve --port 10003\n"
+                "Restart=on-failure\n"
+                "RestartSec=5\n"
+                "NoNewPrivileges=yes\n\n"
+                "[Install]\n"
+                "WantedBy=default.target\n"
+            )
+            backend_unit = user_unit_dir / "awsh-agent-backend.service"
+            backend_body = (
+                "[Unit]\n"
+                "Description=AitherOS real tool-capable agent backend for aitherd-user (loopback :10011)\n"
+                "ConditionUser=!root\n"
+                "Wants=awnix-hub-local.service\n"
+                "After=network-online.target awnix-hub-local.service\n\n"
+                "[Service]\n"
+                "Type=simple\n"
+                "EnvironmentFile=-%h/.aither/hub-mesh.env\n"
+                "EnvironmentFile=-%h/.aither/awsh-agent.env\n"
+                "EnvironmentFile=-%h/.aither/awsh-llm-resolved.env\n"
+                "EnvironmentFile=-%h/.aither/awsh-backend-llm.env\n"
+                "Environment=PYTHONUNBUFFERED=1\n"
+                "Environment=AITHER_OFFLINE=0\n"
+                "Environment=AITHER_MCP_GATEWAY=http://127.0.0.1:10003\n"
+                "Environment=AITHER_MCP_GATEWAY_TRUSTED=1\n"
+                "Environment=AITHER_A2A_REQUIRE_TRUST=true\n"
+                "Environment=AITHER_BROWSER_HANDOFF=1\n"
+                "Environment=AITHER_CORS_ORIGINS=\n"
+                "Environment=PYTHONPATH=%h/.local/lib/python3.13/site-packages:%h/.local/lib/awnix-a2a-overlay:/usr/lib/awnix/components/awm/current/lib/python3.11/site-packages\n"
+                "ExecStartPre=-%h/.local/bin/awnix-resolve-llm-env\n"
+                "ExecStartPre=/bin/sh -c 'if curl -sf --max-time 1.2 http://100.64.0.2:8126/health >/dev/null 2>&1; then printf \"AITHER_LLM_URL=http://100.64.0.2:8126/v1\\nAITHER_LLM_BASE_URL=http://100.64.0.2:8126/v1\\nAITHER_LLM_MODEL=aitherzeal-35b\\nAITHER_MODEL=aitherzeal-35b\\nAWNIX_DISPLAY_MODEL=aitherzeal-35b\\n\" > \"$HOME/.aither/awsh-backend-llm.env\"; elif curl -sf --max-time 1.2 http://100.64.0.1:8124/health >/dev/null 2>&1; then printf \"AITHER_LLM_URL=http://100.64.0.1:8124/v1\\nAITHER_LLM_BASE_URL=http://100.64.0.1:8124/v1\\nAITHER_LLM_MODEL=aitherzeal-35b-engineer-mixed\\nAITHER_MODEL=aitherzeal-35b-engineer-mixed\\nAWNIX_DISPLAY_MODEL=aitherzeal-35b-engineer-mixed\\n\" > \"$HOME/.aither/awsh-backend-llm.env\"; else printf \"AITHER_LLM_URL=http://127.0.0.1:10000/v1\\nAITHER_LLM_BASE_URL=http://127.0.0.1:10000/v1\\nAITHER_LLM_MODEL=aithercore-14b-omni\\nAITHER_MODEL=aithercore-14b-omni\\nAWNIX_DISPLAY_MODEL=aithercore-14b-omni\\n\" > \"$HOME/.aither/awsh-backend-llm.env\"; fi'\n"
+                "ExecStart=/usr/sbin/python3 %h/.local/lib/awnix-awsh-fastpath/awsh_fast_runner.py --host 127.0.0.1 --port 10011 --backend vllm --identity aither\n"
+                "Restart=on-failure\n"
+                "RestartSec=3\n\n"
+                "[Install]\n"
+                "WantedBy=default.target\n"
+            )
+            dropin_dir = user_unit_dir / "aitherd-user.service.d"
+            dropin_file = dropin_dir / "60-agent-backend.conf"
+            dropin_body = (
+                "[Unit]\n"
+                "Wants=awnix-hub-local.service awsh-agent-backend.service\n"
+                "After=awnix-hub-local.service awsh-agent-backend.service\n\n"
+                "[Service]\n"
+                "Environment=AWNIX_AGENT_BACKEND=http://127.0.0.1:10011\n"
+            )
+            changed_backend = False
+            for target_p, content in ((hub_unit, hub_body), (backend_unit, backend_body), (dropin_file, dropin_body)):
+                try:
+                    target_p.parent.mkdir(parents=True, exist_ok=True)
+                    existing = target_p.read_text(encoding="utf-8", errors="replace") if target_p.is_file() else ""
+                    if existing != content and not (target_p == hub_unit and existing):
+                        _atomic_write_bytes(target_p, content.encode("utf-8"), mode=0o644)
+                        changed_backend = True
+                        rewritten_units.append(target_p.name)
+                except OSError:
+                    pass
+            if changed_backend:
+                run_cmd(["systemctl", "--user", "daemon-reload"], timeout=12, env=env)
+                run_cmd(["systemctl", "--user", "enable", "--now", "awnix-hub-local.service", "awsh-agent-backend.service"], timeout=15, env=env)
+                run_cmd(["systemctl", "--user", "restart", "aitherd-user.service"], timeout=15, env=env)
+
         if "awsh-agent-tailnet.service" in rewritten_units and not dry_run:
             rc_tn, out_tn, _ = run_cmd(
                 ["systemctl", "--user", "is-active", "awsh-agent-tailnet.service"],

@@ -636,13 +636,24 @@ def _install_patches() -> None:
             payload = _orig_build_payload(self, messages, *args, **kwargs)
             is_voice, voice_q = _is_voice_turn(messages)
             payload["priority"] = "interactive"
-            if is_voice and not _VOICE_DEEP_RE.search(voice_q or ""):
-                # Disable slow <think> reasoning on fast interactive voice replies!
+            allow_think = os.environ.get("AWSH_ALLOW_LOCAL_THINK", "").strip().lower() in ("1", "true", "yes")
+            # Extract latest user text to see if deep reasoning was explicitly requested
+            last_user_q = voice_q or ""
+            if not last_user_q and isinstance(messages, list):
+                for _m in reversed(messages):
+                    _role = _m.get("role") if isinstance(_m, dict) else getattr(_m, "role", "")
+                    if _role == "user":
+                        _c = _m.get("content") if isinstance(_m, dict) else getattr(_m, "content", "")
+                        last_user_q, _ = _content_to_text_and_audio_flag(_c)
+                        break
+            wants_deep = bool(_VOICE_DEEP_RE.search(last_user_q or ""))
+            if (is_voice and not wants_deep) or (not allow_think and not wants_deep):
+                # Disable slow <think> chains on interactive local turns (keeps TTFT ~1-3s instead of 15s+ stalls)
                 ctk = dict(payload.get("chat_template_kwargs") or {})
                 ctk["enable_thinking"] = False
                 payload["chat_template_kwargs"] = ctk
                 payload["reasoning_budget"] = 0
-                if int(payload.get("max_tokens") or 0) > 384:
+                if is_voice and int(payload.get("max_tokens") or 0) > 384:
                     payload["max_tokens"] = 384
             return payload
         OpenAIProvider._build_chat_payload = _fast_build_payload

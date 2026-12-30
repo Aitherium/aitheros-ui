@@ -2313,8 +2313,35 @@ def _ask_aither_agent(
                 print(f"[awnix-fairy-voice] :10001/chat error: {err_msg[:200]}", flush=True)
             return None
         _LAST_AGENT_CHAT_ERROR["msg"] = ""
-        reply = str(res.get("response") or "").strip()
+        reply = str(res.get("response") or res.get("reply") or res.get("text") or "").strip()
         tools = list(res.get("tool_calls") or [])
+        # Guard against aitherd-user stub responses ({ok:true, received_messages:1} with no response/reply):
+        # fail over directly to loopback awsh-agent-backend (:10011/chat) so voice never silently drops turns.
+        if not reply and isinstance(res.get("received_messages"), int):
+            print(f"[awnix-fairy-voice] WARNING: {chat_url} returned aitherd-user stub (no response); retrying :10011/chat", flush=True)
+            try:
+                _fb_body = json.dumps({
+                    "message": _build_msg(effective_text),
+                    "session_id": session_id,
+                    "model_route": agent_route,
+                }).encode("utf-8")
+                _fb_req = urllib.request.Request(
+                    "http://127.0.0.1:10011/chat",
+                    data=_fb_body,
+                    headers={"Content-Type": "application/json", "X-Aither-Local-Token": tok},
+                    method="POST",
+                )
+                with urllib.request.urlopen(_fb_req, timeout=timeout) as _fbr:
+                    _fb_res = json.loads(_fbr.read().decode("utf-8", errors="ignore") or "{}")
+                if isinstance(_fb_res, dict):
+                    _fb_reply = str(_fb_res.get("response") or _fb_res.get("reply") or _fb_res.get("text") or "").strip()
+                    if _fb_reply:
+                        res = _fb_res
+                        reply = _fb_reply
+                        tools = list(res.get("tool_calls") or [])
+            except Exception as _fb_exc:
+                _LAST_AGENT_CHAT_ERROR["msg"] = f"stub_failover_err: {_fb_exc}"
+                print(f"[awnix-fairy-voice] :10011/chat failover error: {_fb_exc}", flush=True)
         # Anti-Lazy Stop-Gate: if Aither deflected without running a tool on a diagnostic/action request, force one retry.
         if (not tools) and effective_text and _ACTION_OR_DIAG_RE.search(effective_text) and _PASSIVE_DEFLECTION_RE.search(reply):
             print(f"[awnix-fairy-voice] anti-lazy stop-gate triggered (0 tools on diag query), retrying :10001/chat", flush=True)
