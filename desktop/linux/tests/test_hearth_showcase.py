@@ -901,7 +901,8 @@ const sandbox = {
   setInterval: () => 0,
   requestAnimationFrame: () => 0,
   performance: { now: () => 1000 },
-  location: { href: "http://127.0.0.1:47942/" },
+  URLSearchParams,
+  location: { href: "http://127.0.0.1:47942/", hostname: "127.0.0.1", origin: "http://127.0.0.1:47942", search: "" },
   navigator: {},
   window: null,
   document: {
@@ -1065,13 +1066,13 @@ def test_f10_1_hearth_clickability_routes_and_handlers(tmp_path: Path, monkeypat
         assert bid in hearth_js, f"Static <button id={bid!r}> has no reference/listener in hearth.js"
 
     for href in idx_scan.links:
-        assert href in ("/hpc", "/") or href.startswith("https://"), f"Unexpected index.html href: {href}"
+        assert href in ("/hpc", "./hpc", "/") or href.startswith("https://"), f"Unexpected index.html href: {href}"
 
     for href in hpc_scan.links:
         if href.startswith("#"):
             assert href[1:] in hpc_scan.ids, f"Broken hpc.html anchor {href!r}"
         else:
-            assert href in ("/", "/api/cluster", "/api/certifications") or href.startswith("https://"), (
+            assert href in ("/", "./", "/api/cluster", "/api/certifications") or href.startswith("https://"), (
                 f"Unexpected hpc.html href: {href}"
             )
 
@@ -1407,7 +1408,8 @@ const sandbox = {
   setInterval: () => 0,
   requestAnimationFrame: () => 0,
   performance: { now: () => 1000 },
-  location: { href: "http://127.0.0.1:47942/" },
+  URLSearchParams,
+  location: { href: "http://127.0.0.1:47942/", hostname: "127.0.0.1", origin: "http://127.0.0.1:47942", search: "" },
   navigator: {},
   localStorage: {
     getItem: (k) => (lsStore.has(k) ? lsStore.get(k) : null),

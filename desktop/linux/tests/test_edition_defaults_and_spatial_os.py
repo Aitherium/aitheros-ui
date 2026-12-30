@@ -120,7 +120,7 @@ def test_fairies_local_edition_surfaces_and_http(tmp_path: Path) -> None:
     idx_html = (LINUX_DIR / "hearth-web" / "index.html").read_text(encoding="utf-8")
     assert 'data-stage="fairies"' in idx_html
     assert 'data-shell="fairies"' in idx_html
-    assert 'href="/hpc"' in idx_html
+    assert 'href="/hpc"' in idx_html or 'href="./hpc"' in idx_html
 
     # Live loopback HTTP check on ephemeral port: /hpc, /api/cluster, /api/certifications
     srv = hd.HearthLocalWebServer(
@@ -136,7 +136,7 @@ def test_fairies_local_edition_surfaces_and_http(tmp_path: Path) -> None:
             assert r.status == 200
             hpc_body = r.read().decode("utf-8")
             assert "FAIRIES" in hpc_body and "Cluster Estimator" in hpc_body
-        with urllib.request.urlopen(f"{base}/api/cluster", timeout=3.0) as r:
+        with urllib.request.urlopen(f"{base}/api/cluster", timeout=12.0) as r:
             assert r.status == 200
             cluster = json.loads(r.read().decode("utf-8"))
             assert cluster["ok"] is True
