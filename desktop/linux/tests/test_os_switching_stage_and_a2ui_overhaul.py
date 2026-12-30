@@ -704,6 +704,73 @@ def test_screenshot7_headless_awdesk_and_no_auto_gestures_xr(tmp_path: Path, mon
     xr_unit_txt = (repo_root / "desktop/linux/awnix-xr.service").read_text(encoding="utf-8")
     assert "awnix-gestures.service" not in xr_unit_txt
 
+    # 2c. Regression guard: layout/stage POST /config payloads carrying stale modules.gestures=False
+    # MUST NEVER disable native touchpad gestures or stamp gestures_user_disabled=True!
+    import threading as _th
+    import urllib.request as _ur
+
+    guard_home = tmp_path / "guard_home"
+    guard_cfg_p = guard_home / ".config" / "awnix" / "desktop.json"
+    guard_cfg_p.parent.mkdir(parents=True)
+    guard_cfg_p.write_text(
+        json.dumps({"schema": 3, "ui_shell": "aitheros", "layout_mode": "command", "modules": {"gestures": True, "canvas": True}}),
+        encoding="utf-8",
+    )
+    ctx_g = ad.create_daemon_server(
+        port=0,
+        cfg_path=guard_cfg_p,
+        apply_executor=lambda cfg, flags, gen: dict(cfg.get("modules") or {}),
+        start_watcher=False,
+        initial_apply=False,
+        coalesce_s=0.01,
+    )
+    srv_g = ctx_g["server"]
+    t_g = _th.Thread(target=srv_g.serve_forever, daemon=True)
+    t_g.start()
+    try:
+        base_g = f"http://127.0.0.1:{ctx_g['port']}"
+        for bad_payload in (
+            {"layout_mode": "zen", "modules": {"gestures": False, "canvas": False}},
+            {"ui_shell": "fairies", "layout_mode": "command", "modules": {"gestures": False, "canvas": True}},
+        ):
+            req = _ur.Request(
+                f"{base_g}/config",
+                data=json.dumps(bad_payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with _ur.urlopen(req, timeout=3) as r:
+                assert r.status == 200
+            persisted_g = json.loads(guard_cfg_p.read_text(encoding="utf-8"))
+            assert persisted_g["modules"]["gestures"] is True, f"Bulk switch payload poisoned gestures: {bad_payload}"
+            assert not persisted_g.get("gestures_user_disabled"), f"Bulk switch payload forged gestures_user_disabled: {bad_payload}"
+
+        # Explicit single-module disable (no layout_mode / ui_shell) still honors deliberate user opt-out
+        req_off = _ur.Request(
+            f"{base_g}/config",
+            data=json.dumps({"modules": {"gestures": False}, "explicit_gestures_toggle": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with _ur.urlopen(req_off, timeout=3) as r:
+            assert r.status == 200
+        persisted_off = json.loads(guard_cfg_p.read_text(encoding="utf-8"))
+        assert persisted_off["modules"]["gestures"] is False
+        assert persisted_off["gestures_user_disabled"] is True
+    finally:
+        srv_g.shutdown()
+        srv_g.server_close()
+
+    # 2d. Hardened awnix-gestures.service (never permanent start-limit-hit, >=60s Wayland wait)
+    # and suspend/resume touchpad re-enumeration watchdog inside awnix-gestures.
+    gest_unit_txt = (repo_root / "desktop/linux/awnix-gestures.service").read_text(encoding="utf-8")
+    assert "StartLimitIntervalSec=0" in gest_unit_txt
+    assert "seq 1 300" in gest_unit_txt
+    assert "Restart=always" in gest_unit_txt
+    gest_bin_txt = (repo_root / "desktop/linux/awnix-gestures").read_text(encoding="utf-8")
+    assert "_touchpad_device_watchdog" in gest_bin_txt
+    assert "following touchpad re-enum" in gest_bin_txt
+
     # 3. Zero banned teal/cyan tokens in awnix-fairy-voice and Electron desk theme/orb files
     banned_re = _re.compile(r"(#5ec9cc|#4fd8dc|#0b7a83|#a8faff|#00e5ff|#7adde0|#22d3ee|#2dd4bf)", _re.IGNORECASE)
     for rel in (

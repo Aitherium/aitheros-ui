@@ -4419,11 +4419,16 @@ def _super_touchpad_watcher(dev: str) -> None:
     fmt = "llHHi"
     ev_sz = struct.calcsize(fmt)
 
+    cur_dev = dev
     while True:
         try:
-            fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
+            fd = os.open(cur_dev, os.O_RDONLY | os.O_NONBLOCK)
         except OSError:
             _EVDEV_MT_ACTIVE = False
+            re_dev = find_touchpad_dev()
+            if re_dev and re_dev != cur_dev and Path(re_dev).exists():
+                print(f"[gesture] evdev MT watcher following touchpad re-enum {cur_dev} -> {re_dev}", flush=True)
+                cur_dev = re_dev
             time.sleep(2.0)
             continue
         _EVDEV_MT_ACTIVE = True
@@ -4843,6 +4848,47 @@ def main() -> int:
         text=True,
         preexec_fn=_set_pdeathsig_term,
     )
+
+    def _touchpad_device_watchdog() -> None:
+        """Self-heal after suspend/resume or HID/I2C touchpad re-enumeration."""
+        prev_wall = time.time()
+        prev_mono = time.monotonic()
+        while proc.poll() is None:
+            time.sleep(5.0)
+            if proc.poll() is not None:
+                return
+            now_wall = time.time()
+            now_mono = time.monotonic()
+            resumed = ((now_wall - prev_wall) - (now_mono - prev_mono)) > 15.0
+            prev_wall, prev_mono = now_wall, now_mono
+            if resumed:
+                _ensure_touchpad_scroll_unlocked()
+            dev_missing = not Path(dev).exists()
+            need_probe = dev_missing or resumed or (not _EVDEV_MT_ACTIVE)
+            if need_probe:
+                new_dev = find_touchpad_dev()
+                if dev_missing or (new_dev and new_dev != dev and Path(new_dev).exists()):
+                    print(
+                        f"[gesture] touchpad re-enumerated/lost ({dev} -> {new_dev}, resumed={resumed}); cycling for clean rebind",
+                        flush=True,
+                    )
+                    _restore_touchpad_scroll()
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    return
+                if resumed:
+                    # Rebind libinput cleanly after sleep/wake so I2C touchpad never stalls silently
+                    print(f"[gesture] resume detected; refreshing libinput session on {dev}", flush=True)
+                    _restore_touchpad_scroll()
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    return
+
+    threading.Thread(target=_touchpad_device_watchdog, daemon=True).start()
 
     def _shutdown_child(_signum: int, _frame: Any) -> None:
         _restore_touchpad_scroll()

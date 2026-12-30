@@ -7028,6 +7028,7 @@ def reconcile_memory_diet(
     )
 
     disabled_units: List[str] = []
+    enabled_desktop_units: List[str] = []
     need_reload = dropin_changed
     can_systemctl = manage_services and (run_cmd is not _default_run_cmd or bool(shutil.which("systemctl")))
     if can_systemctl:
@@ -7045,6 +7046,29 @@ def reconcile_memory_diet(
                 if not dry_run:
                     run_cmd(["systemctl", "--user", "disable", "--now", unit], timeout=12, env=env)
                 disabled_units.append(unit)
+        # On desktop nodes, native touchpad gestures are core laptop input infrastructure:
+        # keep awnix-gestures.service enabled (and active when Wayland is up) unless the user
+        # explicitly set gestures_user_disabled=True in desktop.json.
+        if eff_role == "desktop":
+            dcfg_desk = _read_json_dict(desktop_config_path(h))
+            gestures_opted_out = bool(dcfg_desk.get("gestures_user_disabled", False))
+            gestures_unit = "awnix-gestures.service"
+            if (not gestures_opted_out) and (user_unit_dir / gestures_unit).is_file():
+                rc_ge, out_ge, err_ge = run_cmd(["systemctl", "--user", "is-enabled", gestures_unit], timeout=8, env=env)
+                if not _is_systemd_bus_error(f"{err_ge}\n{out_ge}"):
+                    rc_ga, out_ga, _ = run_cmd(["systemctl", "--user", "is-active", gestures_unit], timeout=8, env=env)
+                    g_en = rc_ge == 0 and out_ge.strip() == "enabled"
+                    g_ac = rc_ga == 0 and out_ga.strip() in ("active", "activating")
+                    rt_dir = Path(str(env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"))
+                    has_wl = bool(str(env.get("WAYLAND_DISPLAY") or "").strip()) or any(rt_dir.glob("wayland-*"))
+                    if (not g_en) or (has_wl and not g_ac):
+                        if not dry_run:
+                            run_cmd(["systemctl", "--user", "reset-failed", gestures_unit], timeout=8, env=env)
+                            if has_wl:
+                                run_cmd(["systemctl", "--user", "enable", "--now", gestures_unit], timeout=12, env=env)
+                            else:
+                                run_cmd(["systemctl", "--user", "enable", gestures_unit], timeout=12, env=env)
+                        enabled_desktop_units.append(gestures_unit)
 
     system_cfg = (
         _sync_system_memory_configs(eff_role, dry_run=dry_run, etc_root=etc_root, run_cmd=run_cmd)
@@ -7059,6 +7083,7 @@ def reconcile_memory_diet(
         "malloc_arena_dropin": str(dropin_p),
         "malloc_arena_changed": dropin_changed,
         "disabled_units": disabled_units,
+        "enabled_desktop_units": enabled_desktop_units,
         "system_configs": system_cfg,
     }
 
