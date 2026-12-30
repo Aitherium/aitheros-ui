@@ -195,8 +195,12 @@
     focusBackdrop: document.getElementById("focus-backdrop"),
     cardsStage: document.getElementById("cards-stage"),
     inOsWm: document.getElementById("in-os-wm"),
+    inOsTopbar: document.getElementById("in-os-topbar"),
     inOsWmWindows: document.getElementById("in-os-wm-windows"),
     inOsDock: document.getElementById("in-os-dock"),
+    adaptivePopover: document.getElementById("adaptive-bar-popover"),
+    adaptiveOffChip: document.getElementById("adaptive-off-chip"),
+    hearthModalHost: document.getElementById("hearth-modal-host"),
     homeosPanel: document.getElementById("homeos-openaw-panel"),
     btnHomeosClose: document.getElementById("btn-homeos-openaw-close"),
     homeosForm: document.getElementById("homeos-openaw-form"),
@@ -737,6 +741,7 @@
 
     updateStageControls();
     updateHeadline();
+    if (typeof renderInOsDock === "function") renderInOsDock();
 
     if (nextSig !== anim.themeSig) {
       anim.themeSig = nextSig;
@@ -6259,6 +6264,31 @@
       openInOsWindow(winRestoreBtn.dataset.winRestore, { restore: true });
       return;
     }
+    const spawnChildBtn = e.target.closest("[data-spawn-child]");
+    if (spawnChildBtn) {
+      const targetChild = spawnChildBtn.dataset.spawnChild;
+      if (targetChild) openDevAppInOs(targetChild);
+      return;
+    }
+    const adaptiveItemBtn = e.target.closest("[data-adaptive-item]");
+    if (adaptiveItemBtn) {
+      launchAdaptiveItem(adaptiveItemBtn.dataset.adaptiveItem);
+      return;
+    }
+    const adaptiveToggleBtn = e.target.closest("[data-adaptive-toggle]");
+    if (adaptiveToggleBtn) {
+      e.stopPropagation();
+      toggleAdaptivePopover();
+      return;
+    }
+    const adaptiveReenableBtn = e.target.closest("[data-adaptive-reenable]");
+    if (adaptiveReenableBtn) {
+      setAdaptiveBarEnabled(true);
+      return;
+    }
+    if (dom.adaptivePopover && !dom.adaptivePopover.hidden && !e.target.closest("#adaptive-bar-popover")) {
+      dom.adaptivePopover.hidden = true;
+    }
     const winPopoutBtn = e.target.closest("[data-win-popout]");
     if (winPopoutBtn) {
       const wid = winPopoutBtn.dataset.winPopout;
@@ -6509,12 +6539,12 @@
     if (a === "opencopilot" || a === "forge-ide") return openInOsWindow("opencopilot");
     if (a === "terminal") return openInOsWindow("terminal");
     if (a === "mcp-portal" || a === "extensions") return openInOsWindow("mcp-portal");
-    if (a === "router") return openInOsWindow("router", { subtab: "playground" });
-    if (a === "aitherbench") return openInOsWindow("router", { subtab: "bench" });
+    if (a === "router") { recordAdaptiveUsage("router"); return openInOsWindow("router", { subtab: "playground" }); }
+    if (a === "aitherbench") { recordAdaptiveUsage("aitherbench"); return openInOsWindow("router", { subtab: "bench" }); }
     if (a === "microsec" || a === "vault") return openInOsWindow("microsec");
     if (a === "build-app") return openInOsWindow("build-app", { subtab: "build" });
-    if (a === "repos") return openInOsWindow("build-app", { subtab: "repos" });
-    if (a === "files" || a === "dev-docs") return openInOsWindow("build-app", { subtab: "docs" });
+    if (a === "repos") { recordAdaptiveUsage("repos"); return openInOsWindow("build-app", { subtab: "repos" }); }
+    if (a === "files" || a === "dev-docs") { recordAdaptiveUsage("dev-docs"); return openInOsWindow("build-app", { subtab: "docs" }); }
     if (a === "mission-control") return openInOsWindow("router", { subtab: "fleet" });
     if (a === "expeditions" || a === "decisions") return openInOsWindow("opencopilot");
     return openInOsWindow("opencopilot");
@@ -6571,11 +6601,14 @@
       return;
     }
     if (v === "listen") {
+      recordAdaptiveUsage("media-sound");
       return openInOsWindow("media-sound", { subtab: "sound", initialQuery });
     }
     if (v === "social") {
+      recordAdaptiveUsage("family-hearth");
       return openInOsWindow("family-hearth", { subtab: initialQuery ? "spaces" : "feed", initialQuery });
     }
+    recordAdaptiveUsage(`verb-${v}`);
     return openInOsWindow(`verb-${v}`, { verb: v, initialQuery });
   }
 
@@ -6604,6 +6637,67 @@
     if (inOsWmState.activeId) minimizeInOsWindow(inOsWmState.activeId);
   }
 
+  function closeHearthModal() {
+    if (!dom.hearthModalHost) return;
+    dom.hearthModalHost.hidden = true;
+    dom.hearthModalHost.innerHTML = "";
+  }
+
+  function openHearthModal(cfg = {}) {
+    if (!dom.hearthModalHost) return;
+    const fields = Array.isArray(cfg.fields) ? cfg.fields : [];
+    const vals = cfg.initialValues || {};
+    const extraBtns = Array.isArray(cfg.actions) ? cfg.actions : [];
+    dom.hearthModalHost.hidden = false;
+    dom.hearthModalHost.innerHTML = `
+      <div class="hearth-modal-card" data-hearth-modal="true" role="dialog" aria-modal="true" aria-label="${escapeHtml(cfg.title || "Details")}">
+        <div class="win-row" style="justify-content:space-between">
+          <strong>${escapeHtml(cfg.title || "Details")}</strong>
+          <button type="button" class="win-ctl-btn win-ctl-close" data-modal-close aria-label="Close modal">✕</button>
+        </div>
+        ${cfg.subtitle ? `<small style="opacity:0.78">${escapeHtml(cfg.subtitle)}</small>` : ""}
+        ${cfg.detailHtml ? `<div class="win-list">${cfg.detailHtml}</div>` : ""}
+        ${fields.length ? `
+          <form class="win-list" data-modal-form autocomplete="off">
+            ${fields.map((f) => {
+              const v = vals[f.name] !== undefined ? String(vals[f.name]) : "";
+              if (f.type === "textarea") {
+                return `<label style="display:flex;flex-direction:column;gap:4px"><small>${escapeHtml(f.label || f.name)}</small><textarea class="win-textarea" rows="4" name="${escapeHtml(f.name)}" placeholder="${escapeHtml(f.placeholder || "")}">${escapeHtml(v)}</textarea></label>`;
+              }
+              return `<label style="display:flex;flex-direction:column;gap:4px"><small>${escapeHtml(f.label || f.name)}</small><input class="win-input" type="${escapeHtml(f.type || "text")}" name="${escapeHtml(f.name)}" value="${escapeHtml(v)}" placeholder="${escapeHtml(f.placeholder || "")}" /></label>`;
+            }).join("")}
+            <div class="win-row" style="justify-content:flex-end;margin-top:4px">
+              <button type="button" class="win-btn win-btn-ghost" data-modal-close>Cancel</button>
+              <button type="submit" class="win-btn">${escapeHtml(cfg.submitLabel || "Save")}</button>
+            </div>
+          </form>
+        ` : `<div class="win-row" style="justify-content:flex-end">${extraBtns.map((a, idx) => `<button type="button" class="win-btn" data-modal-act="${idx}">${escapeHtml(a.label)}</button>`).join("")}<button type="button" class="win-btn win-btn-ghost" data-modal-close>Close</button></div>`}
+      </div>
+    `;
+    dom.hearthModalHost.querySelectorAll("[data-modal-close]").forEach((b) => b.addEventListener("click", closeHearthModal));
+    dom.hearthModalHost.addEventListener("click", (ev) => {
+      if (ev.target === dom.hearthModalHost) closeHearthModal();
+    }, { once: true });
+    dom.hearthModalHost.querySelectorAll("[data-modal-act]").forEach((b) => b.addEventListener("click", () => {
+      const act = extraBtns[Number(b.dataset.modalAct)];
+      closeHearthModal();
+      if (act && typeof act.onClick === "function") act.onClick();
+    }));
+    const mForm = dom.hearthModalHost.querySelector("[data-modal-form]");
+    if (mForm && typeof cfg.onSubmit === "function") {
+      mForm.addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        const out = {};
+        fields.forEach((f) => {
+          const inp = mForm.elements[f.name];
+          if (inp) out[f.name] = inp.value;
+        });
+        await cfg.onSubmit(out);
+        closeHearthModal();
+      });
+    }
+  }
+
   function syncInOsWmVisibility() {
     const visibleWins = inOsWmState.openOrder.filter((id) => !inOsWmState.minimized[id]);
     const active = visibleWins.includes(inOsWmState.activeId) ? inOsWmState.activeId : (visibleWins[visibleWins.length - 1] || "");
@@ -6615,6 +6709,17 @@
     } else {
       delete dom.body.dataset.inOsWin;
     }
+    if (dom.inOsTopbar && hasVisible) {
+      const meta = IN_OS_WINDOW_META[active] || { title: active };
+      const wsText = _cachedWsSlug ? `s/${_cachedWsSlug}` : (isRemoteWebRuntime() ? "OpenAW Workspace" : "Local Workspace");
+      const tierLbl = String(state.activeTheme || "hearth") === "aitheros" ? "AitherOS Dev" : "HomeOS";
+      const adStore = loadAdaptiveStore();
+      const offChip = adStore.enabled === false ? `<button type="button" class="win-ctl-btn" data-adaptive-reenable="true">✦ Adaptive (Off)</button>` : "";
+      dom.inOsTopbar.innerHTML = `
+        <span>👤 operator · ${escapeHtml(wsText)} · ${escapeHtml(tierLbl)}</span>
+        <span class="win-row">${offChip}<span>Active App: <strong>${escapeHtml(meta.title)}</strong> (${inOsWmState.openOrder.length} open)</span></span>
+      `;
+    }
     if (dom.inOsWmWindows) {
       Array.from(dom.inOsWmWindows.children).forEach((el) => {
         const wid = el.getAttribute("data-hearth-window");
@@ -6624,15 +6729,206 @@
     renderInOsDock();
   }
 
+  const ADAPTIVE_CATALOG = {
+    hearth: [
+      { id: "family-hearth",   label: "🏠 Family Hearth" },
+      { id: "personal-mail",   label: "✉ Personal Mail" },
+      { id: "notes-calendar",  label: "📅 Notes & Cal" },
+      { id: "files-homestead", label: "▤ Files" },
+      { id: "media-sound",     label: "🎵 Media" },
+      { id: "verb-shop",       label: "Shop" },
+      { id: "verb-create",     label: "Create" },
+      { id: "verb-research",   label: "Research" },
+      { id: "verb-news",       label: "News" },
+      { id: "verb-watch",      label: "Watch" },
+      { id: "verb-read",       label: "Read" },
+      { id: "verb-fix",        label: "Fix" },
+      { id: "verb-locate",     label: "Locate" },
+      { id: "verb-finance",    label: "Finance" },
+    ],
+    aitheros: [
+      { id: "opencopilot", label: "◈ OpenCopilot" },
+      { id: "terminal",    label: "▸_ AitherShell" },
+      { id: "mcp-portal",  label: "⬡ MCP Portal" },
+      { id: "router",      label: "⚡ Router" },
+      { id: "microsec",    label: "🛡 MicroSec" },
+      { id: "build-app",   label: "✦ Build App" },
+      { id: "repos",       label: "⎇ Repos & PRs" },
+      { id: "aitherbench", label: "◎ AitherBench" },
+      { id: "dev-docs",    label: "▤ Dev Docs" },
+    ],
+  };
+
+  function getAdaptiveScopeKey() {
+    const sh = String(state.activeTheme || "hearth").toLowerCase() === "aitheros" ? "aitheros" : "hearth";
+    const ws = _cachedWsSlug || "local";
+    return `${sh}:${ws}`;
+  }
+
+  function loadAdaptiveStore() {
+    const raw = lsGetJson("aither_adaptive_bar_v1", null);
+    if (raw && typeof raw === "object") {
+      if (typeof raw.enabled !== "boolean") raw.enabled = true;
+      if (!raw.scopes || typeof raw.scopes !== "object") raw.scopes = {};
+      return raw;
+    }
+    return { enabled: true, scopes: {} };
+  }
+
+  function getAdaptiveScopeEntry(store, scopeKey) {
+    const sh = scopeKey.startsWith("aitheros:") ? "aitheros" : "hearth";
+    const defaultPins = sh === "aitheros"
+      ? ["opencopilot", "terminal", "mcp-portal", "router"]
+      : ["family-hearth", "personal-mail", "notes-calendar", "media-sound"];
+    if (!store.scopes[scopeKey] || typeof store.scopes[scopeKey] !== "object") {
+      store.scopes[scopeKey] = { pinned: [...defaultPins], counts: {} };
+    }
+    const ent = store.scopes[scopeKey];
+    if (!Array.isArray(ent.pinned)) ent.pinned = [...defaultPins];
+    if (!ent.counts || typeof ent.counts !== "object") ent.counts = {};
+    return ent;
+  }
+
+  function saveAdaptiveStore(store) {
+    lsSetJson("aither_adaptive_bar_v1", store);
+  }
+
+  function recordAdaptiveUsage(itemId) {
+    const sh = String(state.activeTheme || "hearth").toLowerCase();
+    if (sh !== "hearth" && sh !== "aitheros") return;
+    const id = String(itemId || "").trim();
+    if (!id) return;
+    const store = loadAdaptiveStore();
+    const key = getAdaptiveScopeKey();
+    const ent = getAdaptiveScopeEntry(store, key);
+    const prev = ent.counts[id] || { count: 0, lastTs: 0 };
+    ent.counts[id] = { count: Number(prev.count || 0) + 1, lastTs: Date.now() };
+    saveAdaptiveStore(store);
+    renderInOsDock();
+  }
+
+  function getRankedAdaptiveItems(store, scopeKey) {
+    const sh = scopeKey.startsWith("aitheros:") ? "aitheros" : "hearth";
+    const cat = ADAPTIVE_CATALOG[sh] || ADAPTIVE_CATALOG.hearth;
+    const ent = getAdaptiveScopeEntry(store, scopeKey);
+    const pinSet = new Set(ent.pinned);
+    return cat
+      .map((item) => {
+        const stat = ent.counts[item.id] || { count: 0, lastTs: 0 };
+        const pinned = pinSet.has(item.id);
+        return { ...item, pinned, count: Number(stat.count || 0), lastTs: Number(stat.lastTs || 0) };
+      })
+      .sort((a, b) => {
+        if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+        if (b.count !== a.count) return b.count - a.count;
+        return b.lastTs - a.lastTs;
+      });
+  }
+
+  function launchAdaptiveItem(itemId) {
+    const id = String(itemId || "").trim();
+    if (!id) return;
+    if (id.startsWith("verb-")) {
+      return activateHomeVerb(id.slice(5));
+    }
+    const sh = String(state.activeTheme || "hearth").toLowerCase();
+    if (sh === "aitheros" || ADAPTIVE_CATALOG.aitheros.some((x) => x.id === id)) {
+      return openDevAppInOs(id);
+    }
+    return openInOsWindow(id);
+  }
+
+  function setAdaptiveBarEnabled(enabled) {
+    const store = loadAdaptiveStore();
+    store.enabled = Boolean(enabled);
+    saveAdaptiveStore(store);
+    if (!store.enabled && dom.adaptivePopover) dom.adaptivePopover.hidden = true;
+    renderInOsDock();
+    syncInOsWmVisibility();
+  }
+
+  function toggleAdaptivePopover() {
+    if (!dom.adaptivePopover) return;
+    if (!dom.adaptivePopover.hidden) {
+      dom.adaptivePopover.hidden = true;
+      return;
+    }
+    renderAdaptivePopover();
+    dom.adaptivePopover.hidden = false;
+  }
+
+  function renderAdaptivePopover() {
+    if (!dom.adaptivePopover) return;
+    const store = loadAdaptiveStore();
+    const scopeKey = getAdaptiveScopeKey();
+    const ranked = getRankedAdaptiveItems(store, scopeKey);
+    dom.adaptivePopover.innerHTML = `
+      <div class="win-row" style="justify-content:space-between">
+        <strong>✦ Adaptive Action Bar</strong>
+        <div class="win-row">
+          <button type="button" class="win-btn" data-adaptive-power>${store.enabled ? "Adaptive Bar: ON" : "Adaptive Bar: OFF"}</button>
+          <button type="button" class="win-ctl-btn" data-adaptive-reset>Reset Learned</button>
+        </div>
+      </div>
+      <div class="win-list">
+        ${ranked.map((it) => `
+          <div class="win-list-item">
+            <div class="win-row" style="justify-content:space-between">
+              <span><strong>${escapeHtml(it.label)}</strong> · <small>${it.pinned ? "Pinned" : `Frequent · ${it.count}×`}</small></span>
+              <button type="button" class="win-ctl-btn" data-adaptive-pin="${escapeHtml(it.id)}">${it.pinned ? "Unpin" : "Pin"}</button>
+            </div>
+          </div>
+        `).join("")}
+      </div>
+    `;
+    dom.adaptivePopover.querySelector("[data-adaptive-power]").addEventListener("click", () => {
+      setAdaptiveBarEnabled(!store.enabled);
+    });
+    dom.adaptivePopover.querySelector("[data-adaptive-reset]").addEventListener("click", () => {
+      const s = loadAdaptiveStore();
+      const ent = getAdaptiveScopeEntry(s, scopeKey);
+      ent.counts = {};
+      saveAdaptiveStore(s);
+      renderAdaptivePopover();
+      renderInOsDock();
+      showHearthToast("Adaptive learned usage reset");
+    });
+    dom.adaptivePopover.querySelectorAll("[data-adaptive-pin]").forEach((btn) => btn.addEventListener("click", () => {
+      const pid = btn.dataset.adaptivePin;
+      const s = loadAdaptiveStore();
+      const ent = getAdaptiveScopeEntry(s, scopeKey);
+      if (ent.pinned.includes(pid)) {
+        ent.pinned = ent.pinned.filter((x) => x !== pid);
+      } else {
+        ent.pinned = [...ent.pinned, pid].slice(0, 6);
+      }
+      saveAdaptiveStore(s);
+      renderAdaptivePopover();
+      renderInOsDock();
+    }));
+  }
+
   function renderInOsDock() {
     if (!dom.inOsDock) return;
-    if (inOsWmState.openOrder.length === 0) {
+    const sh = String(state.activeTheme || "hearth").toLowerCase();
+    const supportsAdaptive = sh === "hearth" || sh === "aitheros";
+    const store = loadAdaptiveStore();
+    const showAdaptive = supportsAdaptive && store.enabled !== false;
+    if (dom.adaptiveOffChip) {
+      dom.adaptiveOffChip.hidden = !(supportsAdaptive && store.enabled === false);
+    }
+    if (!showAdaptive && inOsWmState.openOrder.length === 0) {
       dom.inOsDock.hidden = true;
       dom.inOsDock.innerHTML = "";
       return;
     }
     dom.inOsDock.hidden = false;
-    dom.inOsDock.innerHTML = inOsWmState.openOrder.map((wid) => {
+    const scopeKey = getAdaptiveScopeKey();
+    const shortcuts = showAdaptive ? getRankedAdaptiveItems(store, scopeKey).slice(0, 5) : [];
+    const shortcutHtml = shortcuts.map((it) =>
+      `<button type="button" class="in-os-dock-pill" data-adaptive-item="${escapeHtml(it.id)}" title="${it.pinned ? "Pinned" : `Frequent · ${it.count}×`}">${escapeHtml(it.label)}</button>`
+    ).join("");
+    const winsHtml = inOsWmState.openOrder.map((wid) => {
       const meta = IN_OS_WINDOW_META[wid] || { title: wid };
       const isMin = Boolean(inOsWmState.minimized[wid]);
       const isAct = wid === inOsWmState.activeId && !isMin;
@@ -6642,6 +6938,11 @@
         <span class="in-os-dock-x" data-win-dock-close="${escapeHtml(wid)}" title="Close window">×</span>
       </button>`;
     }).join("");
+    const dividerHtml = (shortcutHtml && winsHtml) ? `<span class="in-os-dock-divider" aria-hidden="true"></span>` : "";
+    const rightHtml = supportsAdaptive
+      ? `<button type="button" class="in-os-dock-pill adaptive-toggle-pill" data-adaptive-toggle="true" aria-haspopup="dialog">✦ Adaptive</button>`
+      : "";
+    dom.inOsDock.innerHTML = `<div class="in-os-dock-items">${shortcutHtml}${dividerHtml}${winsHtml}</div>${rightHtml}`;
   }
 
   function minimizeInOsWindow(winId) {
@@ -6688,6 +6989,9 @@
     const meta = IN_OS_WINDOW_META[winId];
     if (!meta || !dom.inOsWmWindows) return;
     if (dom.homeosPanel) dom.homeosPanel.hidden = true;
+    if (!opts.restore && !winId.startsWith("verb-")) {
+      recordAdaptiveUsage(winId);
+    }
     if (!inOsWmState.openOrder.includes(winId)) {
       inOsWmState.openOrder.push(winId);
     }
@@ -6965,21 +7269,16 @@
       bodyEl.innerHTML = `
         <div class="win-split">
           <div class="win-pane">
-            <strong>✎ Personal Notes</strong>
-            <input class="win-input" data-nc-ntitle placeholder="Note title" />
-            <textarea class="win-textarea" rows="4" data-nc-nbody placeholder="Write a note…"></textarea>
-            <button type="button" class="win-btn" data-nc-nsave>Save Note</button>
+            <div class="win-row" style="justify-content:space-between">
+              <strong>✎ Personal Notes</strong>
+              <button type="button" class="win-btn" data-nc-nmodal>+ New Note</button>
+            </div>
             <div class="win-list" data-nc-nlist></div>
           </div>
           <div class="win-pane">
-            <strong>📅 Family Calendar</strong>
-            <div class="win-row">
-              <input class="win-input" style="flex:1 1 110px" type="date" value="${todayIso}" data-nc-cdate />
-              <input class="win-input" style="width:95px" type="time" value="09:00" data-nc-ctime />
-            </div>
-            <div class="win-row">
-              <input class="win-input" style="flex:1 1 auto" data-nc-ctitle placeholder="Event title (e.g. Dentist 3pm)" />
-              <button type="button" class="win-btn" data-nc-cadd>+ Add</button>
+            <div class="win-row" style="justify-content:space-between">
+              <strong>📅 Family Calendar</strong>
+              <button type="button" class="win-btn" data-nc-cmodal>+ New Event</button>
             </div>
             <div class="win-list" data-nc-clist></div>
           </div>
@@ -7008,16 +7307,17 @@
           }
         }
         const nList = bodyEl.querySelector("[data-nc-nlist]");
-        nList.innerHTML = notes.map((n) => `
-          <div class="win-list-item">
+        nList.innerHTML = notes.map((n, idx) => `
+          <div class="win-list-item" style="cursor:pointer" data-nc-ndrill="${idx}">
             <div class="win-row" style="justify-content:space-between">
               <strong>${escapeHtml(n.title || "Note")}</strong>
               <button type="button" class="win-ctl-btn" data-nc-ndel="${escapeHtml(n.id || "")}">✕</button>
             </div>
-            <span style="white-space:pre-wrap">${escapeHtml(n.content || "")}</span>
+            <small style="opacity:0.78">${escapeHtml(String(n.content || "").slice(0, 90))}</small>
           </div>
-        `).join("") || `<div class="win-list-item"><span>No notes saved yet.</span></div>`;
-        nList.querySelectorAll("[data-nc-ndel]").forEach((btn) => btn.addEventListener("click", async () => {
+        `).join("") || `<div class="win-list-item"><span>No notes saved yet — click + New Note.</span></div>`;
+        nList.querySelectorAll("[data-nc-ndel]").forEach((btn) => btn.addEventListener("click", async (ev) => {
+          ev.stopPropagation();
           const nid = btn.dataset.ncNdel;
           if (!isRemoteWebRuntime()) {
             await api("/api/openaw/notes", { method: "POST", body: JSON.stringify({ action: "delete", id: nid }) });
@@ -7026,10 +7326,33 @@
           }
           await loadNotesCal();
         }));
+        nList.querySelectorAll("[data-nc-ndrill]").forEach((el) => el.addEventListener("click", () => {
+          const n = notes[Number(el.dataset.ncNdrill)];
+          if (!n) return;
+          openHearthModal({
+            title: `Note · ${n.title || "Untitled"}`,
+            subtitle: "Deep drill-down & edit",
+            fields: [
+              { name: "title", label: "Title", placeholder: "Note title" },
+              { name: "content", label: "Content", type: "textarea", placeholder: "Note content…" },
+            ],
+            initialValues: { title: n.title || "", content: n.content || "" },
+            submitLabel: "Save Changes",
+            onSubmit: async (vals) => {
+              if (!isRemoteWebRuntime()) {
+                await api("/api/openaw/notes", { method: "POST", body: JSON.stringify({ title: vals.title, content: vals.content }) });
+              } else {
+                const cur = lsGetJson("hearth.homeos.notes", []).map((x) => String(x.id) === String(n.id) ? { ...x, title: vals.title, content: vals.content } : x);
+                lsSetJson("hearth.homeos.notes", cur);
+              }
+              await loadNotesCal();
+            },
+          });
+        }));
 
         const cList = bodyEl.querySelector("[data-nc-clist]");
-        cList.innerHTML = events.map((ev) => `
-          <div class="win-list-item">
+        cList.innerHTML = events.map((ev, idx) => `
+          <div class="win-list-item" style="cursor:pointer" data-nc-cdrill="${idx}">
             <div class="win-row" style="justify-content:space-between">
               <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
                 <input type="checkbox" ${ev.done ? "checked" : ""} data-nc-ctog="${escapeHtml(ev.id || "")}" />
@@ -7038,7 +7361,8 @@
               <button type="button" class="win-ctl-btn" data-nc-cdel="${escapeHtml(ev.id || "")}">✕</button>
             </div>
           </div>
-        `).join("") || `<div class="win-list-item"><span>No calendar events scheduled.</span></div>`;
+        `).join("") || `<div class="win-list-item"><span>No calendar events scheduled — click + New Event.</span></div>`;
+        cList.querySelectorAll("[data-nc-ctog]").forEach((cb) => cb.addEventListener("click", (e) => e.stopPropagation()));
         cList.querySelectorAll("[data-nc-ctog]").forEach((cb) => cb.addEventListener("change", async () => {
           const eid = cb.dataset.ncCtog;
           if (!isRemoteWebRuntime()) {
@@ -7049,7 +7373,8 @@
           }
           await loadNotesCal();
         }));
-        cList.querySelectorAll("[data-nc-cdel]").forEach((btn) => btn.addEventListener("click", async () => {
+        cList.querySelectorAll("[data-nc-cdel]").forEach((btn) => btn.addEventListener("click", async (e) => {
+          e.stopPropagation();
           const eid = btn.dataset.ncCdel;
           if (!isRemoteWebRuntime()) {
             await api("/api/openaw/calendar", { method: "POST", body: JSON.stringify({ action: "delete", id: eid }) });
@@ -7058,36 +7383,70 @@
           }
           await loadNotesCal();
         }));
+        cList.querySelectorAll("[data-nc-cdrill]").forEach((el) => el.addEventListener("click", () => {
+          const ev = events[Number(el.dataset.ncCdrill)];
+          if (!ev) return;
+          openHearthModal({
+            title: `Event · ${ev.title || "Schedule"}`,
+            subtitle: `${ev.date || todayIso} at ${ev.time || "09:00"} · ${ev.done ? "Completed" : "Upcoming"}`,
+            detailHtml: `<div class="win-list-item"><strong>${escapeHtml(ev.title || "")}</strong><span>Date: ${escapeHtml(ev.date || "")} · Time: ${escapeHtml(ev.time || "")}</span></div>`,
+            actions: [{
+              label: ev.done ? "Mark Upcoming" : "Mark Done",
+              onClick: async () => {
+                if (!isRemoteWebRuntime()) {
+                  await api("/api/openaw/calendar", { method: "POST", body: JSON.stringify({ action: "toggle", id: ev.id }) });
+                } else {
+                  lsSetJson("hearth.homeos.calendar", lsGetJson("hearth.homeos.calendar", []).map((x) => String(x.id) === String(ev.id) ? { ...x, done: !x.done } : x));
+                }
+                await loadNotesCal();
+              },
+            }],
+          });
+        }));
       };
-      bodyEl.querySelector("[data-nc-nsave]").addEventListener("click", async () => {
-        const title = bodyEl.querySelector("[data-nc-ntitle]").value.trim();
-        const content = bodyEl.querySelector("[data-nc-nbody]").value.trim();
-        if (!title && !content) return;
-        if (!isRemoteWebRuntime()) {
-          await api("/api/openaw/notes", { method: "POST", body: JSON.stringify({ title, content }) });
-        } else {
-          const notes = lsGetJson("hearth.homeos.notes", []);
-          notes.unshift({ id: `n_${Date.now()}`, title: title || content.slice(0, 32), content });
-          lsSetJson("hearth.homeos.notes", notes.slice(0, 40));
-        }
-        bodyEl.querySelector("[data-nc-ntitle]").value = "";
-        bodyEl.querySelector("[data-nc-nbody]").value = "";
-        await loadNotesCal();
+      bodyEl.querySelector("[data-nc-nmodal]").addEventListener("click", () => {
+        openHearthModal({
+          title: "New Personal Note",
+          fields: [
+            { name: "title", label: "Title", placeholder: "Note title" },
+            { name: "content", label: "Content", type: "textarea", placeholder: "Write your note…" },
+          ],
+          submitLabel: "Save Note",
+          onSubmit: async (vals) => {
+            if (!vals.title && !vals.content) return;
+            if (!isRemoteWebRuntime()) {
+              await api("/api/openaw/notes", { method: "POST", body: JSON.stringify({ title: vals.title, content: vals.content }) });
+            } else {
+              const cur = lsGetJson("hearth.homeos.notes", []);
+              cur.unshift({ id: `n_${Date.now()}`, title: vals.title || vals.content.slice(0, 32), content: vals.content });
+              lsSetJson("hearth.homeos.notes", cur.slice(0, 40));
+            }
+            await loadNotesCal();
+          },
+        });
       });
-      bodyEl.querySelector("[data-nc-cadd]").addEventListener("click", async () => {
-        const title = bodyEl.querySelector("[data-nc-ctitle]").value.trim();
-        const date = bodyEl.querySelector("[data-nc-cdate]").value || todayIso;
-        const timeVal = bodyEl.querySelector("[data-nc-ctime]").value || "09:00";
-        if (!title) return;
-        if (!isRemoteWebRuntime()) {
-          await api("/api/openaw/calendar", { method: "POST", body: JSON.stringify({ title, date, time: timeVal }) });
-        } else {
-          const list = lsGetJson("hearth.homeos.calendar", []);
-          list.push({ id: `ev_${Date.now()}`, title, date, time: timeVal, done: false });
-          lsSetJson("hearth.homeos.calendar", list);
-        }
-        bodyEl.querySelector("[data-nc-ctitle]").value = "";
-        await loadNotesCal();
+      bodyEl.querySelector("[data-nc-cmodal]").addEventListener("click", () => {
+        openHearthModal({
+          title: "New Calendar Event",
+          fields: [
+            { name: "title", label: "Event Title", placeholder: "e.g. Dentist 3pm" },
+            { name: "date", label: "Date", type: "date" },
+            { name: "time", label: "Time", type: "time" },
+          ],
+          initialValues: { date: todayIso, time: "09:00" },
+          submitLabel: "+ Add Event",
+          onSubmit: async (vals) => {
+            if (!vals.title) return;
+            if (!isRemoteWebRuntime()) {
+              await api("/api/openaw/calendar", { method: "POST", body: JSON.stringify({ title: vals.title, date: vals.date || todayIso, time: vals.time || "09:00" }) });
+            } else {
+              const cur = lsGetJson("hearth.homeos.calendar", []);
+              cur.push({ id: `ev_${Date.now()}`, title: vals.title, date: vals.date || todayIso, time: vals.time || "09:00", done: false });
+              lsSetJson("hearth.homeos.calendar", cur);
+            }
+            await loadNotesCal();
+          },
+        });
       });
       await loadNotesCal();
       return;
@@ -7446,10 +7805,12 @@
     if (winId === "opencopilot") {
       bodyEl.innerHTML = `
         <div class="win-row">
-          <select class="win-select" style="max-width:220px" data-ide-ws><option value="">Loading projects…</option></select>
-          <input class="win-input" style="flex:1 1 160px" data-ide-fname value="scratch.ts" placeholder="file / doc name" />
+          <select class="win-select" style="max-width:200px" data-ide-ws><option value="">Loading projects…</option></select>
+          <input class="win-input" style="flex:1 1 140px" data-ide-fname value="scratch.ts" placeholder="file / doc name" />
           <button type="button" class="win-btn" data-ide-save>Save Doc</button>
           <button type="button" class="win-btn win-btn-ghost" data-ide-refresh>↻ Sync</button>
+          <button type="button" class="win-btn win-btn-ghost" data-spawn-child="terminal">Open &gt;_ Shell</button>
+          <button type="button" class="win-btn win-btn-ghost" data-spawn-child="mcp-portal">Open MCP</button>
         </div>
         <div class="win-split">
           <div class="win-pane">
@@ -7682,25 +8043,39 @@
           if (cp && cp.data && cp.data.mcp_count) badgeEl.textContent = `${cp.data.mcp_count} MCP`;
         }
         listEl.innerHTML = `
-          <form class="win-row" data-mp-add autocomplete="off">
-            <input class="win-input" style="flex:1 1 140px" data-mp-name placeholder="Server name (e.g. local-mcp)" />
-            <input class="win-input" style="flex:2 1 200px" data-mp-url placeholder="Endpoint URL (https://…)" />
-            <button type="submit" class="win-btn">+ Add MCP</button>
-          </form>
-        ` + (servers.map((s) => `<div class="win-list-item"><strong>${escapeHtml(s.name || s.id || "MCP Server")}</strong><small>${escapeHtml(s.status || s.transport || "configured")}${s.tools ? ` · ${escapeHtml(String(s.tools))} tools` : ""}</small></div>`).join("") || `<div class="win-list-item"><span>No workspace MCP servers registered yet.</span></div>`);
-        listEl.querySelector("[data-mp-add]").addEventListener("submit", async (ev) => {
-          ev.preventDefault();
-          const name = listEl.querySelector("[data-mp-name]").value.trim();
-          const url = listEl.querySelector("[data-mp-url]").value.trim();
-          if (!name || !url) return;
-          if (slug) {
-            await workspaceFetch(`/api/workspaces/${encodeURIComponent(slug)}/mcp-servers`, { method: "POST", body: JSON.stringify({ name, url }) });
-            showHearthToast(`Added MCP server ${name}`);
-            mountInOsWindowContent(winId, bodyEl, badgeEl, {});
-          } else {
-            showHearthToast(`Probed MCP target ${name}`);
-          }
+          <div class="win-row" style="justify-content:space-between">
+            <strong>Workspace MCP Servers</strong>
+            <button type="button" class="win-btn" data-mp-modal-add>+ Add MCP Server</button>
+          </div>
+        ` + (servers.map((s, idx) => `<button type="button" class="win-list-item" style="text-align:left;cursor:pointer" data-mp-drill="${idx}"><strong>⬡ ${escapeHtml(s.name || s.id || "MCP Server")}</strong><small>${escapeHtml(s.status || s.transport || "configured")}${s.tools ? ` · ${escapeHtml(String(s.tools))} tools` : ""}</small></button>`).join("") || `<div class="win-list-item"><span>No workspace MCP servers registered yet.</span></div>`);
+        listEl.querySelector("[data-mp-modal-add]").addEventListener("click", () => {
+          openHearthModal({
+            title: "Add MCP Server",
+            fields: [
+              { name: "name", label: "Server Name", placeholder: "local-mcp" },
+              { name: "url", label: "Endpoint URL", placeholder: "https://mcp.example.com/sse" },
+            ],
+            submitLabel: "+ Add MCP",
+            onSubmit: async (vals) => {
+              if (!vals.name || !vals.url) return;
+              if (slug) {
+                await workspaceFetch(`/api/workspaces/${encodeURIComponent(slug)}/mcp-servers`, { method: "POST", body: JSON.stringify({ name: vals.name, url: vals.url }) });
+              }
+              showHearthToast(`Registered MCP server ${vals.name}`);
+              mountInOsWindowContent(winId, bodyEl, badgeEl, {});
+            },
+          });
         });
+        listEl.querySelectorAll("[data-mp-drill]").forEach((btn) => btn.addEventListener("click", () => {
+          const s = servers[Number(btn.dataset.mpDrill)];
+          if (!s) return;
+          openHearthModal({
+            title: `MCP · ${s.name || s.id || "Server"}`,
+            subtitle: `${s.transport || "http-mcp"} · Status: ${s.status || "configured"}`,
+            detailHtml: `<div class="win-list-item"><strong>Tools</strong><span>${escapeHtml(String(s.tools || "Auto-discovered on connect"))}</span></div>${s.url ? `<div class="win-list-item"><strong>Endpoint</strong><span>${escapeHtml(s.url)}</span></div>` : ""}`,
+            actions: [{ label: "Open >_ Shell", onClick: () => openDevAppInOs("terminal") }],
+          });
+        }));
       } else if (sub === "store") {
         const sr = await workspaceFetch("/api/store/apps");
         const apps = (sr && sr.data && Array.isArray(sr.data.apps)) ? sr.data.apps : [];
@@ -7841,10 +8216,16 @@
       const sub = inOsWmState.subtabs[winId] || opts.subtab || "build";
       inOsWmState.subtabs[winId] = sub;
       bodyEl.innerHTML = `
-        <div class="win-tabs">
-          <button type="button" class="win-tab-btn${sub === "build" ? " active" : ""}" data-ba-tab="build">✦ Build App (WFP)</button>
-          <button type="button" class="win-tab-btn${sub === "repos" ? " active" : ""}" data-ba-tab="repos">⎇ Repos &amp; PRs</button>
-          <button type="button" class="win-tab-btn${sub === "docs" ? " active" : ""}" data-ba-tab="docs">▤ Docs &amp; Strata</button>
+        <div class="win-row" style="justify-content:space-between">
+          <div class="win-tabs">
+            <button type="button" class="win-tab-btn${sub === "build" ? " active" : ""}" data-ba-tab="build">✦ Build App (WFP)</button>
+            <button type="button" class="win-tab-btn${sub === "repos" ? " active" : ""}" data-ba-tab="repos">⎇ Repos &amp; PRs</button>
+            <button type="button" class="win-tab-btn${sub === "docs" ? " active" : ""}" data-ba-tab="docs">▤ Docs &amp; Strata</button>
+          </div>
+          <div class="win-row">
+            <button type="button" class="win-btn win-btn-ghost" data-spawn-child="terminal">Open &gt;_ Shell</button>
+            <button type="button" class="win-btn win-btn-ghost" data-spawn-child="mcp-portal">Open MCP</button>
+          </div>
         </div>
         <div data-ba-pane></div>
       `;
@@ -7897,7 +8278,7 @@
           showHearthToast("App source saved in workspace");
         });
       } else if (sub === "repos") {
-        let rows = [];
+        let repoItems = [];
         if (slug) {
           const [gh, av, dv] = await Promise.all([
             workspaceFetch(`/api/projects/${encodeURIComponent(slug)}/github/overview`),
@@ -7906,16 +8287,29 @@
           ]);
           const repos = (gh && gh.data && gh.data.repos) || (av && av.data && av.data.repos) || [];
           const wss = (dv && dv.data && dv.data.workspaces) || [];
-          rows = [
-            ...repos.map((r) => `<div class="win-list-item"><strong>⎇ ${escapeHtml(r.full_name || r.name || "Repo")}</strong><small>${escapeHtml(r.default_branch || "main")}</small></div>`),
-            ...wss.map((w) => `<div class="win-list-item"><strong>▣ Dev Workspace: ${escapeHtml(w.name || w.id || "ws")}</strong><small>${escapeHtml(w.status || "ready")}</small></div>`),
+          repoItems = [
+            ...repos.map((r) => ({ kind: "repo", title: r.full_name || r.name || "Repo", meta: `branch: ${r.default_branch || "main"}`, detail: r.description || r.html_url || "GitHub repository" })),
+            ...wss.map((w) => ({ kind: "workspace", title: w.name || w.id || "Dev Workspace", meta: w.status || "ready", detail: w.image || "Isolated workspace container" })),
           ];
         } else {
           const pr = await workspaceFetch("/api/projects");
           const repos = (pr && pr.data && pr.data.repos) || [];
-          rows = repos.map((r) => `<div class="win-list-item"><strong>⎇ ${escapeHtml(r.name || r.slug)}</strong><small>${escapeHtml(r.path || "local")}</small></div>`);
+          repoItems = repos.map((r) => ({ kind: "repo", title: r.name || r.slug, meta: "local git", detail: r.path || "Local repository" }));
         }
-        pane.innerHTML = `<div class="win-list">${rows.join("") || `<div class="win-list-item"><span>No connected repos found yet.</span></div>`}</div>`;
+        pane.innerHTML = `<div class="win-list">${repoItems.map((it, idx) => `<button type="button" class="win-list-item" style="text-align:left;cursor:pointer" data-rp-drill="${idx}"><strong>${it.kind === "workspace" ? "▣" : "⎇"} ${escapeHtml(it.title)}</strong><small>${escapeHtml(it.meta)}</small></button>`).join("") || `<div class="win-list-item"><span>No connected repos found yet.</span></div>`}</div>`;
+        pane.querySelectorAll("[data-rp-drill]").forEach((btn) => btn.addEventListener("click", () => {
+          const it = repoItems[Number(btn.dataset.rpDrill)];
+          if (!it) return;
+          openHearthModal({
+            title: it.title,
+            subtitle: it.meta,
+            detailHtml: `<div class="win-list-item"><span>${escapeHtml(it.detail)}</span></div>`,
+            actions: [
+              { label: "Open in ForgeIDE", onClick: () => openDevAppInOs("opencopilot") },
+              { label: "Open >_ Shell", onClick: () => openDevAppInOs("terminal") },
+            ],
+          });
+        }));
       } else {
         const docsR = slug ? await workspaceFetch(`/api/projects/${encodeURIComponent(slug)}/docs`) : await api("/api/openaw/notes");
         const docs = (docsR && docsR.data && docsR.data.docs) || (docsR && docsR.notes) || [];
@@ -7984,7 +8378,11 @@
 
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
-      if (inOsWmState.activeId && dom.inOsWm && !dom.inOsWm.hidden) {
+      if (dom.adaptivePopover && !dom.adaptivePopover.hidden) {
+        dom.adaptivePopover.hidden = true;
+      } else if (dom.hearthModalHost && !dom.hearthModalHost.hidden) {
+        closeHearthModal();
+      } else if (inOsWmState.activeId && dom.inOsWm && !dom.inOsWm.hidden) {
         minimizeInOsWindow(inOsWmState.activeId);
       } else if (dom.homeosPanel && !dom.homeosPanel.hidden) {
         closeHomeOsPanel();
@@ -8364,6 +8762,7 @@
   if (INITIAL_SHELL) {
     show(INITIAL_SHELL);
   }
+  renderInOsDock();
   resizeCanvas();
   initSwarmMotes(48);
   hydrateFromServer(false);

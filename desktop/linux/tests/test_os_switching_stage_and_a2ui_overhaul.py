@@ -830,3 +830,7 @@ def test_hearth_web_desktop_to_web_embed_and_openaw_bridge() -> None:
     assert 'body[data-shell="hearth"] .home-verbs-bar[data-tier-scope="hearth-only"]' in hcss
     assert "scrollbar-width: none" in hcss and ".home-verbs-bar::-webkit-scrollbar" in hcss
     assert "detectHomeVerbFromText" in hjs and "activateHomeVerb" in hjs
+    assert 'id="in-os-topbar"' in idx and 'id="hearth-modal-host"' in idx
+    assert 'data-spawn-child' in hjs and 'data-hearth-modal="true"' in hjs and "openHearthModal" in hjs
+    assert 'data-adaptive-bar="true"' in idx and 'id="adaptive-bar-popover"' in idx and 'id="adaptive-off-chip"' in idx
+    assert "aither_adaptive_bar_v1" in hjs and 'data-adaptive-item="' in hjs and 'data-adaptive-toggle="true"' in hjs
