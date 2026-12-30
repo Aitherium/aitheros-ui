@@ -316,3 +316,44 @@ def test_a2ui_daemon_timeout_never_spawns_duplicate_and_renders_rich_html_table(
     assert "<table" in html and "RTX 5090" in html and "TechPowerUp" in html
     assert "winner-pill" in html
 
+
+def test_five_theme_appearance_bridge_never_clobbers_to_dark_or_toggle(tmp_path: Path) -> None:
+    """Regression: clicking any of the 5 curated palettes must propagate verbatim through both Hearth and UprizeOS hosts."""
+    hd = _load("hd_5theme_bridge_test", "awnix-hearth-desktop")
+    ud = _load("ud_5theme_bridge_test", "awnix-uprize-desktop")
+
+    # 1. Hearth resolve_hearth_action must pass all 5 palettes verbatim (never collapse to 'toggle'!)
+    for mode in ("obsidian", "stone", "nordic", "forest", "contrast"):
+        argv = hd.resolve_hearth_action("theme.scheme", {"scheme": mode}, home=tmp_path)
+        assert argv is not None and argv[-2:] == ["color-scheme", mode], f"Hearth collapsed {mode} -> {argv}"
+
+    # 2. Hearth load_active_shell_profile(override_scheme=...) must return matching palette & color_scheme
+    for mode, expected_bg in (
+        ("stone", "#e6ded1"),
+        ("nordic", "#232a38"),
+        ("forest", "#1c1511"),
+        ("contrast", "#000000"),
+    ):
+        prof = hd.load_active_shell_profile(home=tmp_path, override_stage="hearth", override_scheme=mode)
+        assert prof["color_scheme"] == mode
+        assert prof["is_light"] is (mode == "stone")
+        assert prof["palette"]["bg_void"] == expected_bg
+
+    # 3. UprizeOS _dispatch_appearance_js must preserve all 5 palettes (never collapse non-'light' to 'dark'!)
+    linux_dir = Path(__file__).resolve().parent.parent
+    uprize_src = (linux_dir / "awnix-uprize-desktop").read_text(encoding="utf-8")
+    assert 's = _normalize_theme_mode(scheme)' in uprize_src
+    assert 's = "light" if str(scheme or "").strip().lower() == "light" else "dark"' not in uprize_src
+    assert ud._normalize_theme_mode("stone") == "stone"
+    assert ud._normalize_theme_mode("nordic") == "nordic"
+    assert ud._normalize_theme_mode("forest") == "forest"
+    assert ud._normalize_theme_mode("contrast") == "contrast"
+    assert ud._normalize_theme_mode("obsidian") == "obsidian"
+
+    # 4. Hearth CSS must explicitly theme .tier-quick-chip & .tier-quick-warm on Warm Stone (zero dark-on-dark!)
+    hcss = (linux_dir / "hearth-web/hearth.css").read_text(encoding="utf-8")
+    assert 'body[data-appearance="stone"] .tier-quick-chip' in hcss
+    assert 'body[data-appearance="stone"] .tier-quick-chip.tier-quick-warm' in hcss
+    assert 'body[data-appearance="stone"] .hearth-headline' in hcss
+
+

@@ -359,24 +359,59 @@
     return "seed";
   }
 
+  const CURATED_CANVAS_PALETTES = {
+    obsidian: {
+      hearth: { bg_void: "#040303", bg_mid: "#0a0605", bg_center: "#130b07", primary: "#f4a261", secondary: "#e07a5f", highlight: "#ffcf5c" },
+      fairies: { bg_void: "#03040a", bg_mid: "#060917", bg_center: "#0d1228", primary: "#e8b04a", secondary: "#38bdf8", highlight: "#ffd479" },
+      aitheros: { bg_void: "#111214", bg_mid: "#16181c", bg_center: "#1f2228", primary: "#6ea8fe", secondary: "#9096a2", highlight: "#9cc2fe" },
+      uprizeos: { bg_void: "#030508", bg_mid: "#040c0d", bg_center: "#061a16", primary: "#34d399", secondary: "#38bdf8", highlight: "#6ee7b7" },
+    },
+    stone: {
+      hearth: { bg_void: "#e6ded1", bg_mid: "#ddd3c3", bg_center: "#f4eee4", primary: "#b84a1e", secondary: "#9a5510", highlight: "#c2410c" },
+      fairies: { bg_void: "#e4e0d8", bg_mid: "#dad5cb", bg_center: "#f3efe7", primary: "#9a5510", secondary: "#1d4ed8", highlight: "#b45309" },
+      aitheros: { bg_void: "#e2e0da", bg_mid: "#d8d5cd", bg_center: "#f4f2ec", primary: "#1d4ed8", secondary: "#6d28d9", highlight: "#0369a1" },
+      uprizeos: { bg_void: "#e2dcd0", bg_mid: "#d8d2c4", bg_center: "#f5f0e7", primary: "#0f6b4e", secondary: "#0c4a6e", highlight: "#047857" },
+    },
+    nordic: {
+      hearth: { bg_void: "#232a38", bg_mid: "#2b3446", bg_center: "#364158", primary: "#f09a59", secondary: "#6bc4ff", highlight: "#ffcf5c" },
+      fairies: { bg_void: "#1f273d", bg_mid: "#283350", bg_center: "#334166", primary: "#f3bd59", secondary: "#6bc4ff", highlight: "#ffd479" },
+      aitheros: { bg_void: "#1f2c3d", bg_mid: "#27374d", bg_center: "#314460", primary: "#6bc4ff", secondary: "#a78bfa", highlight: "#93c5fd" },
+      uprizeos: { bg_void: "#1d2f34", bg_mid: "#253c42", bg_center: "#2f4b53", primary: "#38d9a9", secondary: "#6bc4ff", highlight: "#6ee7b7" },
+    },
+    forest: {
+      hearth: { bg_void: "#1c1511", bg_mid: "#261d17", bg_center: "#33271f", primary: "#f49b56", secondary: "#d8a648", highlight: "#ffcf5c" },
+      fairies: { bg_void: "#13211a", bg_mid: "#1b2e24", bg_center: "#243d30", primary: "#e8b04a", secondary: "#52d6a8", highlight: "#ffd479" },
+      aitheros: { bg_void: "#111f1b", bg_mid: "#182c26", bg_center: "#223b33", primary: "#52d6a8", secondary: "#d8a648", highlight: "#6ee7b7" },
+      uprizeos: { bg_void: "#102119", bg_mid: "#172e23", bg_center: "#204031", primary: "#d8a648", secondary: "#34d399", highlight: "#f0c36d" },
+    },
+    contrast: {
+      hearth: { bg_void: "#000000", bg_mid: "#080706", bg_center: "#110f0d", primary: "#ffaa33", secondary: "#ffd84d", highlight: "#ffe082" },
+      fairies: { bg_void: "#000000", bg_mid: "#070914", bg_center: "#0f1428", primary: "#ffd84d", secondary: "#4ce8ff", highlight: "#fff0a6" },
+      aitheros: { bg_void: "#000000", bg_mid: "#080c14", bg_center: "#101724", primary: "#4ce8ff", secondary: "#d49bff", highlight: "#9eeeff" },
+      uprizeos: { bg_void: "#000000", bg_mid: "#06100b", bg_center: "#0c1d15", primary: "#34f5a5", secondary: "#4ce8ff", highlight: "#7efcd0" },
+    },
+  };
+
   // --- Theme-Adaptive Shell Profile (Hearth Home <-> AitherOS Pro <-> UprizeOS Spatial) ---
   function applyShellProfile(profile) {
     if (!profile || typeof profile !== "object") return;
     const rawStage = String(profile.stage || "hearth").toLowerCase();
     const base = STAGE_THEMES[rawStage] || STAGE_THEMES.hearth;
-    const pal = profile.palette || {};
+    const rawMode = String(profile.color_scheme || "").trim().toLowerCase();
+    const themeMode = (rawMode === "light" || rawMode === "stone" || rawMode === "daylight") ? "stone"
+      : (["obsidian", "nordic", "forest", "contrast"].includes(rawMode) ? rawMode : (profile.is_light ? "stone" : "obsidian"));
+    const stageKey = ["aitheros", "uprizeos", "fairies"].includes(rawStage) ? rawStage : "hearth";
+    const curatedPal = (CURATED_CANVAS_PALETTES[themeMode] && CURATED_CANVAS_PALETTES[themeMode][stageKey]) || {};
+    const pal = (profile.palette && !profile._useCuratedPalette) ? profile.palette : curatedPal;
     const bottomPad = Number.isFinite(Number(profile.bottom_pad)) ? Number(profile.bottom_pad) : base.bottomPad;
 
-    const hexPri = pal.primary || base.hexPri;
-    const hexSec = pal.secondary || base.hexSec;
-    const hexHi = pal.highlight || base.hexHi;
+    const hexPri = pal.primary || curatedPal.primary || base.hexPri;
+    const hexSec = pal.secondary || curatedPal.secondary || base.hexSec;
+    const hexHi = pal.highlight || curatedPal.highlight || base.hexHi;
     const pri = hexToRgbTuple(hexPri, base.pri);
     const sec = hexToRgbTuple(hexSec, base.sec);
     const hi = hexToRgbTuple(hexHi, base.hi);
 
-    const rawMode = String(profile.color_scheme || "").trim().toLowerCase();
-    const themeMode = (rawMode === "light" || rawMode === "stone" || rawMode === "daylight") ? "stone"
-      : (["obsidian", "nordic", "forest", "contrast"].includes(rawMode) ? rawMode : (profile.is_light ? "stone" : "obsidian"));
     const isLight = (themeMode === "stone");
     const nextSig = `${rawStage}:${bottomPad}:${themeMode}:${hexPri}:${hexSec}`;
     state.shellProfile = profile;
@@ -590,9 +625,9 @@
           ? "AitherOS · Sovereign AI Operator Workstation."
         : "Your home canvas. Calm, private, and ready to help."));
     let sub = isFairies
-      ? "Tier 4 Dual-Plane · Server Control Plane (WorkOS/AitherIdentity) + HPC Compute Plane (awzeal-3fs KV · MoLoRA)"
+      ? "Tier 4 Dual-Plane · Server Control Plane (UprizeOS/AitherIdentity) + HPC Compute Plane (awzeal-3fs KV · MoLoRA)"
       : (isUprize
-        ? "Spatial 3D BeadSpace · Enterprise WorkOS · Proton Privacy · XR HUD"
+        ? "Pure Business Spatial OS · 10-Headed Hydra · Proton Privacy · XR HUD"
         : (isPro
           ? "DarkGlass multi-agent command · AitherShell, awcopilot, Mission Control & companion fairies"
         : "100% on this PC · Plain English · Zero jargon"));
@@ -2935,27 +2970,27 @@
     ctx.textBaseline = "middle";
     for (const nd of nodePts) {
       const glow = ctx.createRadialGradient(nd.x, nd.y, 2, nd.x, nd.y, 28);
-      glow.addColorStop(0, rgbaStr(nd.col, 0.34));
-      glow.addColorStop(1, "rgba(4, 6, 16, 0)");
+      glow.addColorStop(0, rgbaStr(nd.col, state.isLight ? 0.22 : 0.34));
+      glow.addColorStop(1, state.isLight ? "rgba(228, 224, 216, 0)" : "rgba(4, 6, 16, 0)");
       ctx.fillStyle = glow;
       ctx.beginPath();
       ctx.arc(nd.x, nd.y, 28, 0, Math.PI * 2);
       ctx.fill();
 
       drawHexagon(nd.x, nd.y, 17);
-      ctx.fillStyle = "rgba(9, 14, 30, 0.92)";
+      ctx.fillStyle = state.isLight ? "rgba(244, 239, 231, 0.96)" : "rgba(9, 14, 30, 0.92)";
       ctx.fill();
-      ctx.strokeStyle = rgbaStr(nd.col, nd.online ? 0.85 : 0.38);
+      ctx.strokeStyle = state.isLight ? "rgba(23, 26, 38, 0.58)" : rgbaStr(nd.col, nd.online ? 0.85 : 0.38);
       ctx.lineWidth = 1.5;
       ctx.stroke();
 
       drawHexagon(nd.x, nd.y, 9);
-      ctx.fillStyle = rgbaStr(nd.col, 0.25);
+      ctx.fillStyle = rgbaStr(nd.col, state.isLight ? 0.20 : 0.25);
       ctx.fill();
 
-      ctx.fillStyle = "#eef2ff";
+      ctx.fillStyle = state.isLight ? "#171a26" : "#eef2ff";
       ctx.fillText(nd.tag, nd.x, nd.y + 27);
-      ctx.fillStyle = rgbaStr(nd.col, 0.85);
+      ctx.fillStyle = state.isLight ? "#78350f" : rgbaStr(nd.col, 0.85);
       ctx.fillText(nd.sub, nd.x, nd.y);
     }
     ctx.restore();
@@ -5531,7 +5566,7 @@
         if (pop) pop.hidden = true;
         const btnA = document.getElementById("btn-appearance");
         if (btnA) btnA.setAttribute("aria-expanded", "false");
-        applyShellProfile({ ...(state.shellProfile || {}), color_scheme: nextScheme, is_light: nextScheme === "stone" });
+        applyShellProfile({ ...(state.shellProfile || {}), color_scheme: nextScheme, is_light: nextScheme === "stone", _useCuratedPalette: true });
         invokeNativeAction("theme.scheme", { scheme: nextScheme });
         return;
       }
