@@ -1299,6 +1299,7 @@ def test_uprize_local_server_exposes_platform_bridge_routes(monkeypatch: pytest.
             "api/platform/software-factory",
             "api/theme",
             "api/connect/status?workspace=openaw",
+            "api/connect/stack?workspace=openaw",
         ):
             with urllib.request.urlopen(f"{base}{route}", timeout=4.0) as r:
                 assert r.status == 200

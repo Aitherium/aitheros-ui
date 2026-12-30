@@ -9393,14 +9393,19 @@
       return;
     }
 
-    // ─── Universal + Connect Workspace OS Window (Coding Agents · Remote MCP · Local mcp.json · External A2A/ACP) ───
+    // ─── Universal + Connect Workspace OS Window (Tab 1: Aither Stack · Coding Agents · Remote MCP · Local mcp.json · External A2A/ACP) ───
     if (winId === "connect-workspace") {
-      const sub = inOsWmState.subtabs[winId] || opts.subtab || "harnesses";
+      const sub = inOsWmState.subtabs[winId] || opts.subtab || "stack";
       inOsWmState.subtabs[winId] = sub;
       const wsSlug = (opts.workspace || _cachedWsSlug || "openaw").replace(/[^a-zA-Z0-9._-]/g, "") || "openaw";
-      const status = await fetchConnectStatus(wsSlug, Boolean(opts.force));
-      const mcpUrl = status.mcp_url || `https://mcp.aitherium.com/w/${wsSlug}/mcp`;
-      const isLive = !isRemoteWebRuntime() && !status.preview;
+      const [status, stack] = await Promise.all([
+        fetchConnectStatus(wsSlug, Boolean(opts.force)),
+        fetchConnectStack(wsSlug, Boolean(opts.force)),
+      ]);
+      const mcpUrl = (stack && stack.mcp_url) || status.mcp_url || `https://mcp.aitherium.com/w/${wsSlug}/mcp`;
+      const isLive = !isRemoteWebRuntime() && !status.preview && !(stack && stack.preview);
+      const stackConnected = Number((stack && stack.connected_count) || 0);
+      const stackTotal = Number((stack && stack.total) || 4);
       if (badgeEl) badgeEl.textContent = `w/${wsSlug} · --routed`;
 
       bodyEl.innerHTML = `
@@ -9417,6 +9422,7 @@
           </span>
         </div>
         <div class="win-tabs">
+          <button type="button" class="win-tab-btn${sub === "stack" ? " active" : ""}" data-conn-tab="stack">Aither Stack (${stackConnected}/${stackTotal})</button>
           <button type="button" class="win-tab-btn${sub === "harnesses" ? " active" : ""}" data-conn-tab="harnesses">Coding Agents (${Number((status.counts && status.counts.harnesses_connected) || 0)}/${(status.harnesses || []).length || 6})</button>
           <button type="button" class="win-tab-btn${sub === "remote-mcp" ? " active" : ""}" data-conn-tab="remote-mcp">Remote MCP (${(status.connected_mcps || []).length})</button>
           <button type="button" class="win-tab-btn${sub === "local-mcp" ? " active" : ""}" data-conn-tab="local-mcp">Local PC / mcp.json</button>
@@ -9438,7 +9444,117 @@
       const pane = bodyEl.querySelector("[data-conn-pane]");
       const reloadConnect = (force = true) => mountInOsWindowContent(winId, bodyEl, badgeEl, { workspace: wsSlug, force });
 
-      if (sub === "harnesses") {
+      if (sub === "stack") {
+        const STACK_GLYPHS = { awdk: "◈", awsh: ">_", awnode: "⬡", awdaemons: "◎" };
+        const STACK_PORTS = { awdk: ":8099", awsh: ":8362", awnode: ":8150/:8126", awdaemons: ":8182/:47931" };
+        const comps = Array.isArray(stack && stack.components) ? stack.components : buildStaticConnectStack(wsSlug).components;
+        const daemons = Array.isArray(stack && stack.daemons) ? stack.daemons : buildStaticConnectStack(wsSlug).daemons;
+        const stackCmd = (stack && stack.stack_command) || `adk connect w/${wsSlug} --stack`;
+        const installCmd = "curl -fsSL https://a30.sh/install | sh";
+        const storePath = (stack && stack.store_path) || "~/.aither/stack_bindings.json";
+        const healthyCount = Number((stack && stack.healthy_count) || 0);
+
+        pane.innerHTML = `
+          <div class="win-row" style="justify-content:space-between">
+            <span class="homeos-eyebrow">Sovereign Aither Stack · ${healthyCount}/${stackTotal} Healthy · ${escapeHtml(storePath)} (0600 · zero secrets)</span>
+            <div class="win-row">
+              <button type="button" class="win-btn" data-stack-connect="all">Connect Full Aither Stack</button>
+              <button type="button" class="dg-ghost-link" data-stack-copy-all>Copy --stack Cmd</button>
+              <button type="button" class="dg-ghost-link" data-stack-reprobe>Re-Probe</button>
+            </div>
+          </div>
+          <div class="dg-table">
+            ${comps.map((c) => {
+              const cid = String(c.id || "");
+              const st = String(c.status || (c.connected ? "connected" : (c.healthy ? "live" : "offline"))).toLowerCase();
+              const dotCls = (st === "connected" || st === "live") ? "ok" : (st === "detected" ? "accent" : "");
+              const stLabel = st.toUpperCase();
+              const glyph = STACK_GLYPHS[cid] || "◈";
+              const portText = STACK_PORTS[cid] || (c.port ? (String(c.port).startsWith(":") ? String(c.port) : `:${c.port}`) : "");
+              const roleLine = [c.role, c.detail].filter(Boolean).join(" · ");
+              const cmd = c.command || `adk connect w/${wsSlug} --${cid}`;
+              return `
+                <div class="dg-row">
+                  <div class="dg-row-main">
+                    <span class="dg-stack-title-row">
+                      <span class="dg-stack-glyph" aria-hidden="true">${escapeHtml(glyph)}</span>
+                      <span class="dg-row-name">${escapeHtml(c.name || cid)}</span>
+                      ${portText ? `<span class="dg-port-chip">${escapeHtml(portText)}</span>` : ""}
+                    </span>
+                    <span class="dg-row-desc">${escapeHtml(roleLine)}</span>
+                  </div>
+                  <span class="dg-row-meta">${escapeHtml(cmd)}</span>
+                  <span class="dg-access"><span class="dg-dot ${dotCls}"></span>${escapeHtml(stLabel)}</span>
+                  <div class="win-row" style="gap:4px">
+                    <button type="button" class="dg-row-act" data-stack-connect="${escapeHtml(cid)}">${c.connected ? "Re-Sync" : "Connect ↵"}</button>
+                    <button type="button" class="dg-row-act" data-stack-copy="${escapeHtml(cid)}">Copy Cmd</button>
+                  </div>
+                </div>
+              `;
+            }).join("")}
+          </div>
+          <span class="homeos-eyebrow">Sovereign Daemons Health (${daemons.filter((d) => d && d.healthy).length}/${daemons.length} Live)</span>
+          <div class="dg-daemon-strip" role="list" aria-label="Sovereign Daemons Health">
+            ${daemons.map((d) => `
+              <span class="dg-daemon-chip" role="listitem" title="${escapeHtml(d.role || d.name || d.id || "")}">
+                <span class="dg-dot ${d.healthy ? "ok" : ""}"></span>
+                <span>${escapeHtml(d.name || d.id || "")}</span>
+                <span class="dg-daemon-port">:${escapeHtml(String(d.port || ""))}</span>
+              </span>
+            `).join("")}
+          </div>
+          ${!isLive ? `
+            <div class="dg-connect-pair-box">
+              <span class="homeos-eyebrow">Run Locally on Linux / macOS / Windows (Zero Cloud Lock-In)</span>
+              <pre class="dg-connect-cmd">${escapeHtml(stackCmd)}</pre>
+              <div class="win-row" style="justify-content:space-between">
+                <span style="font-family:var(--font-mono);font-size:10.5px;color:var(--dg-muted)">Install Aither Stack CLI: <code>${escapeHtml(installCmd)}</code></span>
+                <button type="button" class="dg-ghost-link" data-stack-copy-install>Copy Install</button>
+              </div>
+            </div>
+          ` : ""}
+        `;
+
+        pane.querySelector("[data-stack-copy-all]").addEventListener("click", () => copyTextToClipboard(stackCmd, "adk connect --stack command"));
+        const instBtn = pane.querySelector("[data-stack-copy-install]");
+        if (instBtn) instBtn.addEventListener("click", () => copyTextToClipboard(installCmd, "Aither Stack install command"));
+        pane.querySelector("[data-stack-reprobe]").addEventListener("click", async () => {
+          if (isLive) {
+            await connectAitherStack("all", wsSlug, "probe");
+            showHearthToast("Re-probed local Aither Stack daemons");
+          } else {
+            showHearthToast("Cloud web mode — copy adk connect --stack to bind locally");
+          }
+          reloadConnect(true);
+        });
+        pane.querySelectorAll("[data-stack-copy]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const c = comps.find((x) => x.id === btn.dataset.stackCopy);
+            copyTextToClipboard((c && c.command) || `adk connect w/${wsSlug} --${btn.dataset.stackCopy}`, `${btn.dataset.stackCopy} command`);
+          });
+        });
+        pane.querySelectorAll("[data-stack-connect]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const comp = btn.dataset.stackConnect || "all";
+            if (!isLive) {
+              const targetCmd = comp === "all"
+                ? stackCmd
+                : ((comps.find((x) => x.id === comp) || {}).command || `adk connect w/${wsSlug} --${comp}`);
+              copyTextToClipboard(targetCmd, comp === "all" ? "--stack command" : `${comp} command`);
+              return;
+            }
+            btn.disabled = true;
+            const res = await connectAitherStack(comp, wsSlug, "connect");
+            btn.disabled = false;
+            if (res && res.ok) {
+              showHearthToast(comp === "all" ? `Connected Full Aither Stack to w/${wsSlug}` : `Connected ${comp} to w/${wsSlug}`);
+              reloadConnect(true);
+            } else {
+              showHearthToast((res && res.error) || `Could not connect ${comp}`);
+            }
+          });
+        });
+      } else if (sub === "harnesses") {
         const harnesses = Array.isArray(status.harnesses) ? status.harnesses : [];
         const sessions = Array.isArray(status.sessions) ? status.sessions : [];
         const mcpSnippetStr = JSON.stringify(status.mcp_json_snippet || { mcpServers: { [`aitherium-w-${wsSlug}`]: { type: "http", url: mcpUrl } } }, null, 2);
@@ -10629,7 +10745,7 @@
     const mcpUrl = `https://mcp.aitherium.com/w/${ws}/mcp`;
     const snippetObj = { mcpServers: { [`aitherium-w-${ws}`]: { type: "http", url: mcpUrl } } };
     const harnesses = [
-      { id: "antigravity", name: "Google Antigravity", installed: false, connected: false, config_path: "~/.gemini/config/mcp.json", command: `adk connect w/${ws} --antigravity` },
+      { id: "antigravity", name: "Google Antigravity", installed: false, connected: false, config_path: "~/.gemini/antigravity/mcp_config.json", command: `adk connect w/${ws} --antigravity` },
       { id: "claude",      name: "Claude Code",        installed: false, connected: false, config_path: "~/.claude.json",            command: `claude mcp add --transport http aitherium-w-${ws} ${mcpUrl}` },
       { id: "codex",       name: "Codex CLI",          installed: false, connected: false, config_path: "~/.codex/config.toml",      command: `adk connect w/${ws} --codex` },
       { id: "cursor",      name: "Cursor",             installed: false, connected: false, config_path: "~/.cursor/mcp.json",        command: `adk connect w/${ws} --cursor` },
@@ -10660,6 +10776,109 @@
         connected_agents: connected_agents.length,
       },
     };
+  }
+
+  function buildStaticConnectStack(workspace = "openaw") {
+    const ws = String(workspace || "openaw").replace(/[^a-zA-Z0-9._-]/g, "") || "openaw";
+    const mcpUrl = `https://mcp.aitherium.com/w/${ws}/mcp`;
+    return {
+      ok: true,
+      preview: true,
+      workspace: ws,
+      mcp_url: mcpUrl,
+      stack_command: `adk connect w/${ws} --stack`,
+      store_path: "~/.aither/stack_bindings.json",
+      connected_count: 0,
+      healthy_count: 0,
+      total: 4,
+      components: [
+        {
+          id: "awdk",
+          name: "awdk",
+          role: "SDK & Agent Runtime · 37 packs · 112 skills",
+          port: ":8099",
+          status: "offline",
+          healthy: false,
+          connected: false,
+          endpoint: "http://127.0.0.1:8099/health",
+          config_path: "~/.aither/stack_bindings.json",
+          command: `adk connect w/${ws} --awdk`,
+          detail: "Run locally to bind adk CLI & 0600 workspace profile",
+          metrics: {},
+        },
+        {
+          id: "awsh",
+          name: "awsh",
+          role: "Persistent PTY Agent Harness",
+          port: ":8362",
+          status: "offline",
+          healthy: false,
+          connected: false,
+          endpoint: "http://127.0.0.1:8362/health",
+          config_path: "~/.aither/stack_bindings.json",
+          command: `adk connect w/${ws} --awsh`,
+          detail: "Two-way live PTY sessions & multi-harness spool",
+          metrics: {},
+        },
+        {
+          id: "awnode",
+          name: "awnode",
+          role: "AitherMesh Node & Local Silicon ($0)",
+          port: ":8150/:8126",
+          status: "offline",
+          healthy: false,
+          connected: false,
+          endpoint: "http://127.0.0.1:8150/v1/models",
+          config_path: "~/.aither/stack_bindings.json",
+          command: `adk connect w/${ws} --awnode`,
+          detail: "AitherMesh 100.64.0.x · aitherzeal-35b / bonsai2.5-27b",
+          metrics: {},
+        },
+        {
+          id: "awdaemons",
+          name: "awdaemons",
+          role: "Sovereign Fleet Daemons & awrise",
+          port: ":8182/:47931",
+          status: "offline",
+          healthy: false,
+          connected: false,
+          endpoint: "http://127.0.0.1:8182",
+          config_path: "~/.aither/stack_bindings.json",
+          command: `adk connect w/${ws} --awdaemons`,
+          detail: "awdesk · aither-desktop · awnix-bridge · MCP · WorldModel · MicroSec",
+          metrics: {},
+        },
+      ],
+      daemons: [
+        { id: "awdesk",         name: "awdesk",         port: 47931, healthy: false, role: "Desktop Companion Bridge" },
+        { id: "aither-desktop", name: "aither-desktop", port: 47936, healthy: false, role: "Live DarkGlass Theme Daemon" },
+        { id: "awnix-bridge",   name: "awnix-bridge",   port: 47942, healthy: false, role: "Hearth & Platform Bridge" },
+        { id: "mcp-gateway",    name: "MCP Gateway",    port: 8182,  healthy: false, role: "2-Hop Routed MCP (2,568 tools)" },
+        { id: "world-model",    name: "WorldModel",     port: 8197,  healthy: false, role: "AitherWorldModel Simulation" },
+        { id: "microsec",       name: "MicroSec",       port: 8240,  healthy: false, role: "Zero-Libc Security Triage" },
+      ],
+    };
+  }
+
+  async function fetchConnectStack(workspace = "openaw", _force = false) {
+    const ws = String(workspace || "openaw").replace(/[^a-zA-Z0-9._-]/g, "") || "openaw";
+    if (!isRemoteWebRuntime()) {
+      const res = await api(`/api/connect/stack?workspace=${encodeURIComponent(ws)}`);
+      if (res && res.ok) return res;
+    }
+    return buildStaticConnectStack(ws);
+  }
+
+  async function connectAitherStack(component = "all", workspace = "openaw", action = "connect") {
+    const ws = String(workspace || "openaw").replace(/[^a-zA-Z0-9._-]/g, "") || "openaw";
+    if (!isRemoteWebRuntime()) {
+      const res = await api("/api/connect/stack", {
+        method: "POST",
+        body: JSON.stringify({ workspace: ws, component, action }),
+      });
+      if (res && !res.offline) return res;
+    }
+    return { ok: true, preview: true, action, component, stack: buildStaticConnectStack(ws) };
   }
 
   async function fetchConnectStatus(workspace = "openaw", _force = false) {

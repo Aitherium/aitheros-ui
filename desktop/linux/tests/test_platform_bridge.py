@@ -569,6 +569,7 @@ def test_tier_profiles_obsidian_amber_scrub_defaults_and_file_hygiene():
         "/api/theme",
         "/api/theme/darkglass.css",
         "/api/connect/status",
+        "/api/connect/stack",
         "/api/connect/harness",
         "/api/connect/mcp",
         "/api/connect/agent",
@@ -876,5 +877,169 @@ def test_connect_workspace_status_harness_mcp_agent_remove_and_security(
         assert c_uh == 200 and r_uh["ok"] is True and r_uh["dry_run"] is True
     finally:
         usrv.stop()
+
+
+# ── 10. Aither Stack Loopback Backend (GET/POST /api/connect/stack) ──────────
+
+
+def test_connect_stack_probes_bindings_permissions_validation_and_http_mounts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("AITHER_TEST_OFFLINE", "1")
+    br = _load("awnix_platform_bridge_stack_test", "awnix_platform_bridge.py")
+    br.clear_caches()
+
+    # Seed ~/.aither/auth.json with a sentinel secret that MUST NEVER be read/returned!
+    auth_file = tmp_path / ".aither" / "auth.json"
+    auth_file.parent.mkdir(parents=True)
+    auth_file.write_text(json.dumps({"access_token": "SUPER_SECRET_AUTH_TOKEN_99999"}), encoding="utf-8")
+
+    # Seed awrise job so awdaemons reports 1 wake
+    awrise_p = tmp_path / ".aither" / "awrise" / "jobs.json"
+    awrise_p.parent.mkdir(parents=True)
+    awrise_p.write_text(json.dumps({"jobs": {"stack_health": {"schedule": "*/15 * * * *", "enabled": True}}}), encoding="utf-8")
+
+    # Test antigravity config_path fallback vs plugin dir precedence
+    st_default = br.build_connect_status(workspace="openaw", home=tmp_path)
+    ag_def = next(h for h in st_default["harnesses"] if h["id"] == "antigravity")
+    assert ag_def["config_path"] == "~/.gemini/antigravity/mcp_config.json"
+    assert st_default["stack_summary"]["total"] == 4
+    assert st_default["stack_summary"]["stack_command"] == "adk connect w/openaw --stack"
+
+    (tmp_path / ".gemini" / "config" / "plugins" / "aitheros").mkdir(parents=True)
+    st_plug = br.build_connect_status(workspace="openaw", home=tmp_path)
+    ag_plug = next(h for h in st_plug["harnesses"] if h["id"] == "antigravity")
+    assert ag_plug["config_path"] == "~/.gemini/config/plugins/aitheros/mcp_config.json"
+
+    def fake_stack_probe(url: str, timeout: float):
+        assert timeout <= 1.2
+        if ":8099/health" in url:
+            return True, 200, {"ok": True}, None
+        if ":8362/health" in url:
+            return True, 200, {"ok": True, "sessions": 4, "harnesses_installed": ["awsh", "awdk"]}, None
+        if ":8150/v1/models" in url:
+            return True, 200, {"data": [{"id": "deepseek-v4-flash-pool"}, {"id": "aitherzeal-35b"}, {"id": "bonsai2.5-27b"}]}, None
+        if ":8126/health" in url:
+            return True, 200, {"ok": True, "gguf": "aitherzeal-35b-engineer-mixed.gguf"}, None
+        if ":47931/health" in url or ":47936/health" in url or ":47942/health" in url or ":8240/health" in url:
+            return True, 200, {"ok": True}, None
+        return False, 0, {}, "offline"
+
+    # 1. GET /api/connect/stack probe
+    st = br.build_connect_stack_status(
+        workspace="openaw",
+        home=tmp_path,
+        probe_fn=fake_stack_probe,
+        mesh_ip_fn=lambda: "100.64.0.3",
+    )
+    assert st["ok"] is True
+    assert st["workspace"] == "openaw"
+    assert st["mcp_url"] == "https://mcp.aitherium.com/w/openaw/mcp"
+    assert st["stack_command"] == "adk connect w/openaw --stack"
+    assert st["store_path"] == "~/.aither/stack_bindings.json"
+    assert st["total"] == 4
+    assert st["connected_count"] == 0
+    assert st["healthy_count"] == 4
+    assert [c["id"] for c in st["components"]] == ["awdk", "awsh", "awnode", "awdaemons"]
+    assert len(st["daemons"]) == 6
+    assert {d["id"] for d in st["daemons"]} == {"awdesk", "aither-desktop", "awnix-bridge", "mcpgateway", "worldmodel", "microsec"}
+    assert sum(1 for d in st["daemons"] if d["healthy"]) == 4
+
+    by_comp = {c["id"]: c for c in st["components"]}
+    assert by_comp["awdk"]["metrics"]["auth_present"] is True
+    assert by_comp["awdk"]["command"] == "adk connect w/openaw --awdk"
+    assert by_comp["awsh"]["metrics"]["active_sessions"] == 4
+    assert by_comp["awnode"]["metrics"]["mesh_ip"] == "100.64.0.3"
+    assert "aitherzeal-35b" in by_comp["awnode"]["metrics"]["active_spines"]
+    assert "deepseek-v4-flash-pool" not in json.dumps(st)
+    assert "SUPER_SECRET_AUTH_TOKEN_99999" not in json.dumps(st)
+
+    # 2. POST /api/connect/stack strict validation
+    for bad_ws in ("", "../etc/passwd", "Has Spaces", "UPPERCASE", "a/b"):
+        c_bw, r_bw = br.mutate_connect_stack(workspace=bad_ws, component="all", action="connect", home=tmp_path)
+        assert c_bw == 400 and r_bw["ok"] is False
+
+    c_bc, _ = br.mutate_connect_stack(workspace="openaw", component="evil-bin", action="connect", home=tmp_path)
+    assert c_bc == 400
+    c_ba, _ = br.mutate_connect_stack(workspace="openaw", component="all", action="rm-rf", home=tmp_path)
+    assert c_ba == 400
+
+    # 3. Connect full stack -> atomic 0600 files, routed=true, max_schema_cap=8, zero secrets
+    c_all, r_all = br.mutate_connect_stack(
+        workspace="openaw",
+        component="all",
+        action="connect",
+        home=tmp_path,
+        probe_fn=fake_stack_probe,
+        mesh_ip_fn=lambda: "100.64.0.3",
+    )
+    assert c_all == 200 and r_all["ok"] is True
+    assert r_all["stack"]["connected_count"] == 4
+    assert all(c["status"] == "connected" and c["connected"] is True for c in r_all["stack"]["components"])
+
+    sb_path = tmp_path / ".aither" / "stack_bindings.json"
+    ws_path = tmp_path / ".aither" / "workspaces" / "openaw.json"
+    assert sb_path.is_file() and (sb_path.stat().st_mode & 0o777) == 0o600
+    assert ws_path.is_file() and (ws_path.stat().st_mode & 0o777) == 0o600
+    sb_doc = json.loads(sb_path.read_text(encoding="utf-8"))
+    ws_doc = json.loads(ws_path.read_text(encoding="utf-8"))
+    assert sb_doc["routed"] is True and sb_doc["max_schema_cap"] == 8
+    assert ws_doc["routed"] is True and ws_doc["max_schema_cap"] == 8
+    assert ws_doc["stack_components"] == ["awdk", "awsh", "awnode", "awdaemons"]
+    assert "SUPER_SECRET_AUTH_TOKEN_99999" not in sb_path.read_text(encoding="utf-8")
+    assert "SUPER_SECRET_AUTH_TOKEN_99999" not in ws_path.read_text(encoding="utf-8")
+
+    # 4. Disconnect single component & probe without mutating
+    c_dis, r_dis = br.mutate_connect_stack(
+        workspace="openaw",
+        component="awsh",
+        action="disconnect",
+        home=tmp_path,
+        probe_fn=fake_stack_probe,
+        mesh_ip_fn=lambda: "100.64.0.3",
+    )
+    assert c_dis == 200 and r_dis["stack"]["connected_count"] == 3
+    c_pr, r_pr = br.mutate_connect_stack(
+        workspace="openaw",
+        component="awsh",
+        action="probe",
+        home=tmp_path,
+        probe_fn=fake_stack_probe,
+        mesh_ip_fn=lambda: "100.64.0.3",
+    )
+    assert c_pr == 200 and r_pr["stack"]["connected_count"] == 3
+
+    # 5. Live loopback HTTP on BOTH Hearth (:47942) and Uprize (:47940)
+    hd = _load("awnix_hearth_stack_http_test", "awnix-hearth-desktop")
+    ud = _load("awnix_uprize_stack_http_test", "awnix-uprize-desktop")
+
+    hsrv = hd.HearthLocalWebServer(
+        web_dir=None,
+        port=0,
+        home=tmp_path,
+        state_path=tmp_path / "hearth-seed.json",
+        spaces_dir=tmp_path / "hearth-spaces",
+    )
+    hbase = hsrv.start()
+    try:
+        c_hg, r_hg = _http_json(f"{hbase}api/connect/stack?workspace=openaw")
+        assert c_hg == 200 and r_hg["ok"] is True and r_hg["connected_count"] == 3
+        c_hp, r_hp = _http_json(f"{hbase}api/connect/stack", method="POST", body={"workspace": "openaw", "component": "awsh", "action": "connect"})
+        assert c_hp == 200 and r_hp["ok"] is True and r_hp["stack"]["connected_count"] == 4
+        c_hb, r_hb = _http_json(f"{hbase}api/connect/stack", method="POST", body={"workspace": "../evil", "component": "all", "action": "connect"})
+        assert c_hb == 400 and r_hb["ok"] is False
+    finally:
+        hsrv.stop()
+
+    usrv = ud.UprizeLocalWebServer(web_dir=None, port=0)
+    ubase = usrv.start()
+    try:
+        c_ug, r_ug = _http_json(f"{ubase}api/connect/stack?workspace=openaw")
+        assert c_ug == 200 and r_ug["ok"] is True and [c["id"] for c in r_ug["components"]] == ["awdk", "awsh", "awnode", "awdaemons"]
+        c_up, r_up = _http_json(f"{ubase}api/connect/stack", method="POST", body={"workspace": "openaw", "component": "all", "action": "probe"})
+        assert c_up == 200 and r_up["ok"] is True and r_up["action"] == "probe"
+    finally:
+        usrv.stop()
+
 
 

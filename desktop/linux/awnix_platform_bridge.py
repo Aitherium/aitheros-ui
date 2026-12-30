@@ -3690,8 +3690,20 @@ def set_darkglass_theme(
 
 # ── Deliverable 8: Universal + Connect Workspace Flow (/api/connect/*) ───────
 
-_SAFE_WORKSPACE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+_SAFE_WORKSPACE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 _SAFE_CONNECT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$")
+_STACK_PROBE_TIMEOUT_S = min(1.2, PROBE_TIMEOUT_S)
+STACK_COMPONENT_ORDER: Tuple[str, ...] = ("awdk", "awsh", "awnode", "awdaemons")
+STACK_ACTIONS = frozenset({"connect", "disconnect", "probe"})
+_RETIRED_SPINE_MODELS = frozenset({"deepseek-v4-flash-pool"})
+SOVEREIGN_DAEMON_SPECS: Tuple[Dict[str, Any], ...] = (
+    {"id": "awdesk", "name": "awdesk", "port": 47931, "role": "Desktop Companion & Decision Cards", "path": "/health"},
+    {"id": "aither-desktop", "name": "aither-desktop", "port": 47936, "role": "DarkGlass Theme & Shell Supervisor", "path": "/health"},
+    {"id": "awnix-bridge", "name": "awnix-bridge", "port": 47942, "role": "Native awnix Platform API Bridge", "path": "/health"},
+    {"id": "mcpgateway", "name": "AitherMCPGateway", "port": 8182, "role": "Routed 2,568-Tool MCP Gateway", "path": "/health"},
+    {"id": "worldmodel", "name": "AitherWorldModel", "port": 8197, "role": "JEPA Predictive World Model", "path": "/health"},
+    {"id": "microsec", "name": "AitherMicroSec", "port": 8240, "role": "Zero-Libc Autonomous SOC & ThreatFeed", "path": "/health"},
+)
 _SHELL_META_RE = re.compile(r"[;&|`$\x00\r\n<>]")
 _ALLOWED_STDIO_BINS = frozenset({
     "npx", "uvx", "node", "python", "python3", "awnode", "adk", "docker", "podman", "deno", "bun",
@@ -3750,10 +3762,29 @@ CONNECT_HARNESS_MAP: Dict[str, Dict[str, Any]] = {s["id"]: s for s in CONNECT_HA
 
 
 def _sanitize_workspace_slug(raw: Any, default: str = "openaw") -> str:
-    s = re.sub(r"[^a-z0-9_-]+", "-", str(raw or "").strip().lower()).strip("-_")[:48]
+    s = re.sub(r"[^a-z0-9_-]+", "-", str(raw or "").strip().lower()).strip("-_")[:63]
     if s and _SAFE_WORKSPACE_RE.fullmatch(s):
         return s
     return default
+
+
+def _validate_strict_workspace_slug(raw: Any, *, allow_empty: bool = False) -> Tuple[bool, str]:
+    val = str(raw or "").strip()
+    if not val:
+        return (True, "openaw") if allow_empty else (False, "")
+    if _SAFE_WORKSPACE_RE.fullmatch(val):
+        return True, val
+    return False, ""
+
+
+def _resolve_harness_config_rel(spec: Dict[str, Any], home: Path) -> str:
+    """Match cli_connect.py antigravity path precedence cleanly."""
+    if spec.get("id") == "antigravity":
+        plugin_dir = home / ".gemini" / "config" / "plugins" / "aitheros"
+        if plugin_dir.is_dir():
+            return ".gemini/config/plugins/aitheros/mcp_config.json"
+        return ".gemini/antigravity/mcp_config.json"
+    return str(spec["config_rel"])
 
 
 def _connected_mcps_path(home: Optional[Path] = None) -> Path:
@@ -3984,7 +4015,8 @@ def build_connect_status(
     commands: Dict[str, str] = {"all": f"adk connect w/{ws} --all"}
     for spec in CONNECT_HARNESS_SPECS:
         hid = spec["id"]
-        cfg_path = h / spec["config_rel"]
+        cfg_rel = _resolve_harness_config_rel(spec, h)
+        cfg_path = h / cfg_rel
         binary = _detect_harness_binary(spec["binaries"], h)
         connected, target = _inspect_harness_connected(cfg_path, ws, mcp_url)
         installed = bool(binary) or cfg_path.is_file() or cfg_path.parent.is_dir()
@@ -3996,7 +4028,7 @@ def build_connect_status(
             "installed": installed,
             "connected": connected,
             "connected_target": target,
-            "config_path": f"~/{spec['config_rel']}",
+            "config_path": f"~/{cfg_rel}",
             "binary": binary,
             "command": cmd,
             "snippet": _build_harness_snippet(spec, ws, mcp_url),
@@ -4005,6 +4037,13 @@ def build_connect_status(
     sessions = _collect_connected_sessions(home=h, probe_fn=probe_fn)
     connected_mcps = _load_connected_mcps(home=h)
     connected_agents = _load_connected_agents(home=h)
+    stack_doc = build_connect_stack_status(workspace=ws, home=h, probe_fn=probe_fn)
+    stack_summary = {
+        "connected_count": int(stack_doc["connected_count"]),
+        "healthy_count": int(stack_doc["healthy_count"]),
+        "total": int(stack_doc["total"]),
+        "stack_command": str(stack_doc["stack_command"]),
+    }
 
     return {
         "ok": True,
@@ -4015,6 +4054,7 @@ def build_connect_status(
         "meta_tools": list(META_TOOLS),
         "device_pair_url": f"https://a30.link/pair?workspace={ws}",
         "device_pair_command": f"adk login && adk connect w/{ws} --all",
+        "stack_summary": stack_summary,
         "mcp_json_snippet": {
             "mcpServers": {
                 f"aitherium-w-{ws}": {
@@ -4047,7 +4087,8 @@ def _wire_single_harness(
     dry_run: bool,
 ) -> Dict[str, Any]:
     hid = spec["id"]
-    cfg_path = home / spec["config_rel"]
+    cfg_rel = _resolve_harness_config_rel(spec, home)
+    cfg_path = home / cfg_rel
     key = f"aitherium-w-{workspace}"
     fmt = spec["format"]
     cmd = _build_harness_command(hid, workspace, mcp_url)
@@ -4104,7 +4145,7 @@ def _wire_single_harness(
         if cfg_path.is_file():
             bak = cfg_path.with_suffix(cfg_path.suffix + ".bak")
             shutil.copy2(cfg_path, bak)
-            backup_rel = f"~/{spec['config_rel']}.bak"
+            backup_rel = f"~/{cfg_rel}.bak"
         fd, tmp = tempfile.mkstemp(prefix=f".{cfg_path.name}.", suffix=".tmp", dir=str(cfg_path.parent))
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -4120,7 +4161,7 @@ def _wire_single_harness(
 
     return {
         "harness": hid,
-        "config_path": f"~/{spec['config_rel']}",
+        "config_path": f"~/{cfg_rel}",
         "backup_path": backup_rel,
         "command": cmd,
         "written": written,
@@ -4440,6 +4481,400 @@ def remove_connected_resource(
     return 200, {"ok": True, "kind": k, "id": iid, "removed": True, "error": None}
 
 
+# ── Deliverable 9: Aither Stack Loopback Backend (GET/POST /api/connect/stack) ──
+
+
+def _stack_bindings_path(home: Optional[Path] = None) -> Path:
+    return _home_dir(home) / ".aither" / "stack_bindings.json"
+
+
+def _workspace_binding_path(workspace: str, home: Optional[Path] = None) -> Path:
+    return _home_dir(home) / ".aither" / "workspaces" / f"{workspace}.json"
+
+
+def _load_stack_bindings(home: Optional[Path] = None) -> Dict[str, Any]:
+    raw = _read_json_file(_stack_bindings_path(home=home), None)
+    if isinstance(raw, dict) and isinstance(raw.get("workspaces"), dict):
+        return raw
+    return {"schema": 1, "routed": True, "max_schema_cap": MAX_SCHEMA_CAP, "workspaces": {}}
+
+
+def _is_component_bound(bindings: Dict[str, Any], workspace: str, comp_id: str, home: Path) -> bool:
+    ws_map = bindings.get("workspaces") if isinstance(bindings.get("workspaces"), dict) else {}
+    ws_entry = ws_map.get(workspace) if isinstance(ws_map.get(workspace), dict) else {}
+    comps = ws_entry.get("components") if isinstance(ws_entry.get("components"), dict) else {}
+    c_info = comps.get(comp_id)
+    if isinstance(c_info, dict) and "connected" in c_info:
+        return bool(c_info.get("connected"))
+    if isinstance(c_info, bool):
+        return c_info
+    ws_doc = _read_json_file(_workspace_binding_path(workspace, home=home), None)
+    if isinstance(ws_doc, dict) and isinstance(ws_doc.get("stack_components"), list):
+        return comp_id in ws_doc["stack_components"]
+    return False
+
+
+def _detect_local_mesh_ip() -> Optional[str]:
+    """Detect THIS host's local AitherMesh CGNAT IP (100.64.0.x), never peer routes."""
+    if _is_test_offline():
+        return None
+    ip_bin = shutil.which("ip")
+    if ip_bin:
+        try:
+            proc = subprocess.run(
+                [ip_bin, "-4", "-o", "addr", "show"],
+                capture_output=True,
+                text=True,
+                timeout=0.5,
+                check=False,
+            )
+            if proc.returncode == 0:
+                m = re.search(r"\b(100\.64\.\d{1,3}\.\d{1,3})/", proc.stdout)
+                if m:
+                    return m.group(1)
+        except Exception:
+            pass
+    # Fallback: parse only /32 host LOCAL entries from /proc/net/fib_trie
+    try:
+        lines = Path("/proc/net/fib_trie").read_text(encoding="utf-8", errors="ignore").splitlines()
+        for idx, line in enumerate(lines):
+            m = re.search(r"\b(100\.64\.\d{1,3}\.\d{1,3})\b", line)
+            if m and idx + 1 < len(lines) and "/32 host LOCAL" in lines[idx + 1]:
+                return m.group(1)
+    except OSError:
+        pass
+    return None
+
+
+def _loopback_stack_probe(
+    url: str,
+    *,
+    probe_fn: Optional[Callable[[str, float], Tuple[bool, int, Dict[str, Any], Optional[str]]]] = None,
+) -> Tuple[bool, Dict[str, Any], Optional[str]]:
+    if probe_fn is not None:
+        ok, _code, data, err = probe_fn(url, _STACK_PROBE_TIMEOUT_S)
+        return bool(ok), (_scrub_secrets(data) if isinstance(data, dict) else {}), err
+    if _is_test_offline():
+        return False, {}, "offline_test_mode"
+    ok, _code, data, err = _http_probe_json(url, timeout=_STACK_PROBE_TIMEOUT_S)
+    return bool(ok), (_scrub_secrets(data) if isinstance(data, dict) else {}), err
+
+
+def _extract_active_local_spines(models_doc: Dict[str, Any], zeal_doc: Dict[str, Any]) -> List[str]:
+    spines: List[str] = []
+    seen: set[str] = set()
+
+    def _add(raw_name: Any) -> None:
+        s = str(raw_name or "").strip()
+        if not s:
+            return
+        low = s.lower()
+        if any(ret in low for ret in _RETIRED_SPINE_MODELS):
+            return
+        if low.endswith(".gguf"):
+            s = s[:-5]
+            low = s.lower()
+        if low not in seen:
+            seen.add(low)
+            spines.append(s)
+
+    raw_models = models_doc.get("data") if isinstance(models_doc.get("data"), list) else (
+        models_doc.get("models") if isinstance(models_doc.get("models"), list) else []
+    )
+    for item in raw_models[:12]:
+        if isinstance(item, dict):
+            _add(item.get("id") or item.get("model") or item.get("name"))
+        elif isinstance(item, str):
+            _add(item)
+    if isinstance(zeal_doc, dict):
+        _add(zeal_doc.get("model") or zeal_doc.get("gguf"))
+    return spines[:6]
+
+
+def build_connect_stack_status(
+    *,
+    workspace: str = "openaw",
+    home: Optional[Path] = None,
+    probe_fn: Optional[Callable[[str, float], Tuple[bool, int, Dict[str, Any], Optional[str]]]] = None,
+    mesh_ip_fn: Optional[Callable[[], Optional[str]]] = None,
+) -> Dict[str, Any]:
+    """GET /api/connect/stack — fast loopback-only probe (<=1.2s) of awdk, awsh, awnode & awdaemons."""
+    h = _home_dir(home)
+    ws = _sanitize_workspace_slug(workspace, default="openaw")
+    mcp_url = f"https://mcp.aitherium.com/w/{ws}/mcp"
+    stack_cmd = f"adk connect w/{ws} --stack"
+    bindings = _load_stack_bindings(home=h)
+
+    probe_urls: Dict[str, str] = {
+        "awdk_8099": "http://127.0.0.1:8099/health",
+        "awsh_health": "http://127.0.0.1:8362/health",
+        "awnode_models": "http://127.0.0.1:8150/v1/models",
+        "awzeal_8126": "http://127.0.0.1:8126/health",
+    }
+    for dspec in SOVEREIGN_DAEMON_SPECS:
+        probe_urls[f"daemon:{dspec['id']}"] = f"http://127.0.0.1:{dspec['port']}{dspec['path']}"
+
+    probed: Dict[str, Tuple[bool, Dict[str, Any], Optional[str]]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
+        futs = {k: pool.submit(_loopback_stack_probe, u, probe_fn=probe_fn) for k, u in probe_urls.items()}
+        for k, fut in futs.items():
+            try:
+                probed[k] = fut.result(timeout=_STACK_PROBE_TIMEOUT_S + 0.3)
+            except Exception as exc:
+                probed[k] = (False, {}, str(exc)[:120])
+
+    # 1. awdk (NEVER reads or returns ~/.aither/auth.json content — presence check only!)
+    adk_bin = str(h / ".local" / "bin" / "adk") if (h / ".local" / "bin" / "adk").is_file() else shutil.which("adk")
+    auth_present = (h / ".aither" / "auth.json").is_file()
+    awdk_8099_ok, _awdk_doc, _awdk_err = probed["awdk_8099"]
+    awdk_bound = _is_component_bound(bindings, ws, "awdk", h)
+    awdk_healthy = bool(awdk_8099_ok or adk_bin)
+    awdk_status = "connected" if awdk_bound else ("live" if awdk_8099_ok else ("detected" if (adk_bin or auth_present) else "offline"))
+    awdk_detail_parts = []
+    if awdk_8099_ok:
+        awdk_detail_parts.append(":8099 live")
+    elif adk_bin:
+        awdk_detail_parts.append("adk installed")
+    else:
+        awdk_detail_parts.append("adk not installed")
+    if auth_present:
+        awdk_detail_parts.append("auth ready")
+    awdk_detail_parts.append(f"{len(CANONICAL_AWPACKS)} packs · {len(CANONICAL_AWSKILLS)} skills")
+    comp_awdk = {
+        "id": "awdk",
+        "name": "awdk",
+        "role": "Agent SDK, CLI & Toolpacks Runtime",
+        "port": 8099,
+        "status": awdk_status,
+        "healthy": awdk_healthy,
+        "connected": awdk_bound,
+        "endpoint": "http://127.0.0.1:8099",
+        "config_path": "~/.aither/stack_bindings.json",
+        "command": f"adk connect w/{ws} --awdk",
+        "detail": " · ".join(awdk_detail_parts),
+        "metrics": {
+            "adk_installed": bool(adk_bin),
+            "auth_present": auth_present,
+            "daemon_live": awdk_8099_ok,
+            "packs_count": len(CANONICAL_AWPACKS),
+            "skills_count": len(CANONICAL_AWSKILLS),
+        },
+    }
+
+    # 2. awsh
+    awsh_bin = str(h / ".local" / "bin" / "awsh") if (h / ".local" / "bin" / "awsh").is_file() else shutil.which("awsh")
+    awsh_ok, awsh_doc, _awsh_err = probed["awsh_health"]
+    awsh_sessions = int(awsh_doc.get("sessions") or 0)
+    if awsh_ok and awsh_sessions == 0 and isinstance(awsh_doc.get("swarm_capacity"), dict):
+        awsh_sessions = int(awsh_doc["swarm_capacity"].get("active_sessions") or 0)
+    awsh_bound = _is_component_bound(bindings, ws, "awsh", h)
+    awsh_status = "connected" if awsh_bound else ("live" if awsh_ok else ("detected" if awsh_bin else "offline"))
+    awsh_detail = (
+        f"{awsh_sessions} active sessions · :8362 live"
+        if awsh_ok
+        else ("awsh CLI installed · daemon standby" if awsh_bin else "awsh :8362 offline")
+    )
+    comp_awsh = {
+        "id": "awsh",
+        "name": "awsh",
+        "role": "Multi-Harness Shell & Session Orchestrator",
+        "port": 8362,
+        "status": awsh_status,
+        "healthy": awsh_ok,
+        "connected": awsh_bound,
+        "endpoint": "http://127.0.0.1:8362",
+        "config_path": "~/.aither/stack_bindings.json",
+        "command": f"adk connect w/{ws} --awsh",
+        "detail": awsh_detail,
+        "metrics": {
+            "awsh_installed": bool(awsh_bin),
+            "daemon_live": awsh_ok,
+            "active_sessions": awsh_sessions,
+            "harnesses_installed": list(awsh_doc.get("harnesses_installed") or []),
+        },
+    }
+
+    # 3. awnode
+    awnode_bin = str(h / ".local" / "bin" / "awnode") if (h / ".local" / "bin" / "awnode").is_file() else shutil.which("awnode")
+    mesh_ip = mesh_ip_fn() if mesh_ip_fn is not None else _detect_local_mesh_ip()
+    router_ok, models_doc, _router_err = probed["awnode_models"]
+    zeal_ok, zeal_doc, _zeal_err = probed["awzeal_8126"]
+    spines = _extract_active_local_spines(models_doc, zeal_doc)
+    awnode_live = bool(router_ok or zeal_ok)
+    awnode_bound = _is_component_bound(bindings, ws, "awnode", h)
+    awnode_healthy = bool(awnode_live or mesh_ip)
+    awnode_status = "connected" if awnode_bound else ("live" if awnode_live else ("detected" if (mesh_ip or awnode_bin) else "offline"))
+    awnode_parts: List[str] = []
+    if mesh_ip:
+        awnode_parts.append(f"mesh {mesh_ip}")
+    if spines:
+        awnode_parts.append(", ".join(spines[:2]))
+    elif awnode_live:
+        awnode_parts.append("aitherzeal-35b ready")
+    elif awnode_bin:
+        awnode_parts.append("awnode CLI installed")
+    else:
+        awnode_parts.append("local router :8150 standby")
+    comp_awnode = {
+        "id": "awnode",
+        "name": "awnode",
+        "role": "Local Hardware Body, AitherMesh & Model Spine",
+        "port": 8150,
+        "status": awnode_status,
+        "healthy": awnode_healthy,
+        "connected": awnode_bound,
+        "endpoint": "http://127.0.0.1:8150",
+        "config_path": "~/.aither/stack_bindings.json",
+        "command": f"adk connect w/{ws} --awnode",
+        "detail": " · ".join(awnode_parts),
+        "metrics": {
+            "awnode_installed": bool(awnode_bin),
+            "mesh_ip": mesh_ip,
+            "router_8150_live": router_ok,
+            "awzeal_8126_live": zeal_ok,
+            "active_spines": spines,
+        },
+    }
+
+    # 4. awdaemons
+    daemons: List[Dict[str, Any]] = []
+    for dspec in SOVEREIGN_DAEMON_SPECS:
+        d_ok, _d_doc, _d_err = probed[f"daemon:{dspec['id']}"]
+        daemons.append({
+            "id": dspec["id"],
+            "name": dspec["name"],
+            "port": int(dspec["port"]),
+            "healthy": bool(d_ok),
+            "role": dspec["role"],
+        })
+    live_daemons = sum(1 for d in daemons if d["healthy"])
+    awrise_jobs = _collect_awrise_jobs(home=h)
+    awdaemons_bound = _is_component_bound(bindings, ws, "awdaemons", h)
+    awdaemons_healthy = live_daemons > 0
+    awdaemons_status = "connected" if awdaemons_bound else ("live" if live_daemons > 0 else ("detected" if awrise_jobs else "offline"))
+    comp_awdaemons = {
+        "id": "awdaemons",
+        "name": "awdaemons",
+        "role": "Sovereign Fleet Daemons & Local Control Plane",
+        "port": 47942,
+        "status": awdaemons_status,
+        "healthy": awdaemons_healthy,
+        "connected": awdaemons_bound,
+        "endpoint": "http://127.0.0.1:47942",
+        "config_path": "~/.aither/stack_bindings.json",
+        "command": f"adk connect w/{ws} --awdaemons",
+        "detail": f"{live_daemons}/{len(daemons)} daemons live · {len(awrise_jobs)} awrise wakes",
+        "metrics": {
+            "daemons_live": live_daemons,
+            "daemons_total": len(daemons),
+            "awrise_wakes": len(awrise_jobs),
+        },
+    }
+
+    components = [comp_awdk, comp_awsh, comp_awnode, comp_awdaemons]
+    return {
+        "ok": True,
+        "ts": round(time.time(), 2),
+        "workspace": ws,
+        "mcp_url": mcp_url,
+        "routed": True,
+        "max_schema_cap": MAX_SCHEMA_CAP,
+        "stack_command": stack_cmd,
+        "store_path": "~/.aither/stack_bindings.json",
+        "connected_count": sum(1 for c in components if c["connected"]),
+        "healthy_count": sum(1 for c in components if c["healthy"]),
+        "total": len(components),
+        "components": components,
+        "daemons": daemons,
+    }
+
+
+def mutate_connect_stack(
+    *,
+    workspace: str,
+    component: str = "all",
+    action: str = "connect",
+    home: Optional[Path] = None,
+    probe_fn: Optional[Callable[[str, float], Tuple[bool, int, Dict[str, Any], Optional[str]]]] = None,
+    mesh_ip_fn: Optional[Callable[[], Optional[str]]] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    """POST /api/connect/stack — atomically bind/unbind/probe Aither Stack components (0600, zero secrets)."""
+    ok_ws, ws = _validate_strict_workspace_slug(workspace, allow_empty=False)
+    if not ok_ws:
+        return 400, {"ok": False, "error": "invalid_workspace_slug"}
+
+    comp = str(component or "all").strip().lower()
+    if comp != "all" and comp not in STACK_COMPONENT_ORDER:
+        return 400, {
+            "ok": False,
+            "error": "invalid_component",
+            "valid": ["all", *STACK_COMPONENT_ORDER],
+        }
+
+    act = str(action or "connect").strip().lower()
+    if act not in STACK_ACTIONS:
+        return 400, {
+            "ok": False,
+            "error": "invalid_action",
+            "valid": sorted(STACK_ACTIONS),
+        }
+
+    h = _home_dir(home)
+    if act in ("connect", "disconnect"):
+        bindings = _load_stack_bindings(home=h)
+        ws_map = bindings.setdefault("workspaces", {})
+        if not isinstance(ws_map, dict):
+            ws_map = {}
+            bindings["workspaces"] = ws_map
+        ws_entry = ws_map.get(ws)
+        if not isinstance(ws_entry, dict):
+            ws_entry = {}
+        comps_map = ws_entry.get("components")
+        if not isinstance(comps_map, dict):
+            comps_map = {}
+        now_ts = round(time.time(), 2)
+        targets = STACK_COMPONENT_ORDER if comp == "all" else (comp,)
+        want_conn = act == "connect"
+        for cid in targets:
+            comps_map[cid] = {"connected": want_conn, "updated_at": now_ts}
+        mcp_url = f"https://mcp.aitherium.com/w/{ws}/mcp"
+        ws_entry = {
+            "workspace": ws,
+            "mcp_url": mcp_url,
+            "routed": True,
+            "max_schema_cap": MAX_SCHEMA_CAP,
+            "components": comps_map,
+            "updated_at": now_ts,
+        }
+        ws_map[ws] = ws_entry
+        bindings["schema"] = 1
+        bindings["routed"] = True
+        bindings["max_schema_cap"] = MAX_SCHEMA_CAP
+        bindings["updated_at"] = now_ts
+        _atomic_write_json(_stack_bindings_path(home=h), bindings, mode=0o600)
+
+        active_comps = [cid for cid in STACK_COMPONENT_ORDER if bool((comps_map.get(cid) or {}).get("connected"))]
+        ws_doc = {
+            "schema": 1,
+            "workspace": ws,
+            "mcp_url": mcp_url,
+            "routed": True,
+            "max_schema_cap": MAX_SCHEMA_CAP,
+            "meta_tools": list(META_TOOLS),
+            "stack_components": active_comps,
+            "updated_at": now_ts,
+        }
+        _atomic_write_json(_workspace_binding_path(ws, home=h), ws_doc, mode=0o600)
+
+    stack_doc = build_connect_stack_status(workspace=ws, home=h, probe_fn=probe_fn, mesh_ip_fn=mesh_ip_fn)
+    return 200, {
+        "ok": True,
+        "action": act,
+        "component": comp,
+        "stack": stack_doc,
+    }
+
+
 # ── Unified HTTP Router Entry Point (Mounted by Hearth :47942 & Uprize :47940) ──
 
 BRIDGE_ROUTE_PATHS: Tuple[str, ...] = (
@@ -4456,6 +4891,7 @@ BRIDGE_ROUTE_PATHS: Tuple[str, ...] = (
     "/api/theme",
     "/api/theme/darkglass.css",
     "/api/connect/status",
+    "/api/connect/stack",
     "/api/connect/harness",
     "/api/connect/mcp",
     "/api/connect/agent",
@@ -4624,6 +5060,26 @@ def dispatch_bridge_http(
     if p == "/api/connect/status" and m == "GET":
         return 200, build_connect_status(
             workspace=q1("workspace", "openaw"),
+            home=home,
+            probe_fn=probe_fn,
+        )
+
+    if p == "/api/connect/stack" and m == "GET":
+        raw_ws = q1("workspace", "")
+        ok_ws, clean_ws = _validate_strict_workspace_slug(raw_ws, allow_empty=True)
+        if not ok_ws:
+            return 400, {"ok": False, "error": "invalid_workspace_slug"}
+        return 200, build_connect_stack_status(
+            workspace=clean_ws,
+            home=home,
+            probe_fn=probe_fn,
+        )
+
+    if p == "/api/connect/stack" and m == "POST":
+        return mutate_connect_stack(
+            workspace=str(b.get("workspace") or ""),
+            component=str(b.get("component") or "all"),
+            action=str(b.get("action") or "connect"),
             home=home,
             probe_fn=probe_fn,
         )
